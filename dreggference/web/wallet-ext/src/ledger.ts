@@ -1336,8 +1336,20 @@ export class Ledger {
         : venueMode(targetVenue?.proofMode, m.venueProofs, book, "orderbook");
       this.#requireProofVenue(n, book === null ? "clmm" : "orderbook", targetMode);
       if (targetVenue?.takersOnly || n.oneTime) {
-        if (limit !== undefined) throw new Error("This proof-settled venue supports a minimum payout but no price limit.");
-        const got = await this.#tradeOneTime(node, n, venue, m.asset, sell, amount, least);
+        if (limit !== undefined && (limit < 0n || limit >= (1n << (book === null ? 128n : 64n)))) throw new Error("Price limit outside the venue's range.");
+        if (book && m.books.some(b => b.address === book && b.house === false) && n.oneTime) {
+          if (limit === undefined) throw new Error("Give a price limit for the offer.");
+          const q = await node.marketQuote<{ pays: string }>({ venue: "book", address: book, sell, amount: String(amount) });
+          const paid = BigInt(q.pays);
+          if (paid < least) throw new Error("That offer does not pay your minimum.");
+          const slip = [sell ? 3n : 2n, amount, least, paid, limit, 0n, 0n, 0n];
+          const got = await this.#signedVenue<{ paid: string; filled?: boolean; proof?: VenueProof }>(node, n,
+            { listing: { market: venue, asset: m.asset, slip } },
+            { act: "order", venue: words(venue), sell, amount: new U64(amount), least: new U64(least), limit: String(limit) });
+          const { seq } = await this.#at(node, n, before.slot);
+          return { seq, ...(got.proof && { proof: got.proof }), detail: got.filled === false || BigInt(got.paid) === 0n ? "The offer did not fill." : `Filled for ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.` };
+        }
+        const got = await this.#tradeOneTime(node, n, venue, m.asset, sell, amount, least, limit);
         const { seq } = await this.#at(node, n, before.slot);
         const filled = got.filled ?? (BigInt(got.paid) > 0n && BigInt(got.paid) >= least);
         return { seq, ...(got.proof && { proof: got.proof }), detail: filled ? `Filled: ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.` : "Not filled: the price was past your limit. Only the fee was paid." };
@@ -1355,7 +1367,13 @@ export class Ledger {
   }
 
   /** Sign and submit a taker order (`step::orders::Order`) under the account's one-time key, rolling the key first via `change_key` when needed. */
-  async #tradeOneTime(node: Node, n: Network, venue: string, asset: string, sell: boolean, amount: bigint, least: bigint): Promise<{ paid: string; filled?: boolean; proof?: VenueProof }> {
+  async #tradeOneTime(node: Node, n: Network, venue: string, asset: string, sell: boolean, amount: bigint, least: bigint, limit?: bigint): Promise<{ paid: string; filled?: boolean; proof?: VenueProof }> {
+    const what = { order: { market: venue, asset, sell, amount, least, limit: limit === undefined ? null : [BigInt.asUintN(64, limit), limit >> 64n] } };
+    const order = { act: "order", venue: words(venue), sell, amount: new U64(amount), least: new U64(least), limit: limit === undefined ? null : String(limit) };
+    return this.#signedVenue(node, n, what, order);
+  }
+
+  async #signedVenue<T>(node: Node, n: Network, what: Record<string, unknown>, action: Record<string, unknown>): Promise<T> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
     let choice = 0, rotations = 0, retries = 0;
@@ -1365,7 +1383,7 @@ export class Ledger {
         update: {
           nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
           lamports: 0n, fee: FEE, maxFee: FEE,
-          what: { order: { market: venue, asset, sell, amount, least } },
+          what,
           until, salt,
         },
       }) as { auth: string[]; change: Change | null; until: string };
@@ -1387,13 +1405,12 @@ export class Ledger {
         }
       }
       const act = {
-        act: "order", venue: words(venue), owner_key: words(here), signer_pubkey_hex: "",
-        sell, amount: new U64(amount), least: new U64(least), limit: null,
+        ...action, owner_key: words(here), signer_pubkey_hex: "",
         fee: new U64(FEE), until: new U64(signed.until), signature_hex: signed.auth[0],
       };
       for (let sends = 1; ; sends++) {
         const slot = await this.#due(node);
-        try { return await node.market<{ paid: string; filled?: boolean; proof?: VenueProof }>(act); } catch (e) {
+        try { return await node.market<T>(act); } catch (e) {
           if (e instanceof Unanswered) throw new Unconfirmed(`This order may still fill in any batch up to slot ${signed.until} — wait until after slot ${signed.until} before placing another order.`);
           if (full(e) && sends < 4) { await this.#after(node, slot); continue; }
           const next = await failing(node.next()), late = /signature|Refused/.test(said(e));
@@ -1464,14 +1481,29 @@ export class Ledger {
     return this.#do(qty ? "Offer in an order book" : "Offer taken out", async () => {
       const { node, n, me, here } = await this.#pinned(), own = (m: Markets) => m.books.find(b => b.makers[0] === here), before = await node.state();
       const m = await this.#markets(node), book = own(m);
-      if ((book ?? m.books[0])?.takersOnly) {
+      if (book ? book.takersOnly : n.oneTime ? m.ownBookProofMode !== "l1_proof" : m.books[0]?.takersOnly) {
         throw new Error("This proof-settled order book is taker-only and does not accept resting maker quotes.");
       }
-      if (qty > 0n) this.#requireProofVenue(n, "orderbook", venueMode(book?.proofMode ?? m.books[0]?.proofMode, m.venueProofs, book?.address, "orderbook"));
+      if (qty > 0n) this.#requireProofVenue(n, "orderbook", venueMode(book ? book.proofMode : n.oneTime ? m.ownBookProofMode : m.books[0]?.proofMode, m.venueProofs, book?.address, "orderbook"));
       if (!book && !qty) throw new Error("You have no book with an offer.");
       const at = slot ?? (book ? book.slots.findIndex(s => s.maker === 0) : 0);
       const address = book ? book.address : (await node.marketQuote<{ address: string }>({ venue: "own_book", maker: here })).address;
       if (at < 0) throw new Error("Your book has eight offers, and room for no more. Take one out first.");
+      if (n.oneTime) {
+        const was = book?.slots[at];
+        const cost = (p: bigint, q: bigint) => (p * q + 999_999n) / 1_000_000n;
+        const oldCash = was ? (was.ask ? BigInt(was.owed) : cost(BigInt(was.price), BigInt(was.qty))) : 0n;
+        const oldTokens = was ? BigInt(was.ask ? was.qty : was.owed) : 0n;
+        const cash = oldCash - (ask ? 0n : cost(price, qty));
+        const tokens = oldTokens - (ask ? qty : 0n);
+        if ([cash, tokens].some(v => v <= -(1n << 62n) || v >= 1n << 62n)) throw new Error("Offer outside the ledger range.");
+        const slip = [ask ? 7n : 6n, price, qty, BigInt(at), 1n, BigInt.asUintN(64, cash), BigInt.asUintN(64, tokens), 0n];
+        const got = await this.#signedVenue<{ gained: [string, string]; proof?: VenueProof }>(node, n,
+          { listing: { market: address, asset: m.asset, slip } },
+          { act: "quote", book: words(address), slot: at, ask, price: new U64(price), qty: new U64(qty) });
+        const { seq } = await this.#at(node, n, before.slot);
+        return { seq, ...(got.proof && { proof: got.proof }), detail: `${qty ? "Offer posted" : "Offer cancelled"}. Account change before fees is ${got.gained[0]} lamports and ${got.gained[1]} units of asset ${m.asset}.` };
+      }
       const got = await this.#venue<{ gained: [string, string]; filled: boolean; proof?: VenueProof }>(node, async () => {
         const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
         const signed = await this.wallet.approve({ quote: { book: address + "00".repeat(18), asset: m.asset, maker: 1n, slot: BigInt(at), ask, price, qty, fee: FEE, until, owner: here, nonce: a.nonce } });

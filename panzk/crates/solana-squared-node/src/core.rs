@@ -2990,6 +2990,14 @@ pub(crate) fn proved_pool_shape() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), closing::MARKET)?)).clone())
 }
 
+pub(crate) fn listing_descriptor() -> Result<Arc<Descriptor>, String> {
+    use panzk_zkvm::solana_squared::fission_lob::personal;
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read { return Ok(d.clone()); }
+    Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), personal::NAME)?)).clone())
+}
+
 pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
     static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;

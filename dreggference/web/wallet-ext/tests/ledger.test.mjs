@@ -716,7 +716,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
   await overridden.ledger.trade(null, false, 100n, 1n).catch(() => {});
   assert.ok(overridden.approvals() >= 1, "dev override should allow unproved venue in tests");
 
-  // Taker-only proof-settled CLMM/orderbook venues refuse price limits and maker/range acts before wallet.approve,
+  // Taker-only proof-settled CLMM/orderbook venues refuse oversized price limits and maker/range acts before wallet.approve,
   // and sign taker orders via `update.what.order` with one-time keys (including optional key rotation).
   const takerOnly = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
   const prevTakerFetch = globalThis.fetch;
@@ -729,10 +729,60 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     }
     return prevTakerFetch(url, init);
   };
-  await assert.rejects(takerOnly.ledger.trade(null, false, 100n, 1n, 999n), /no price limit/);
-  await assert.rejects(takerOnly.ledger.trade(bookAddr, false, 100n, 1n, 999n), /no price limit/);
+  await assert.rejects(takerOnly.ledger.trade(null, false, 100n, 1n, 1n << 128n), /outside the venue/);
+  await assert.rejects(takerOnly.ledger.trade(bookAddr, false, 100n, 1n, 1n << 64n), /outside the venue/);
   await assert.rejects(takerOnly.ledger.rest(false, 10n, 5n), /taker-only/);
-  assert.equal(takerOnly.approvals(), 0, "price-limited and maker requests on takersOnly venues must refuse before wallet.approve");
+  assert.equal(takerOnly.approvals(), 0, "oversized limits and maker requests on takersOnly venues must refuse before wallet.approve");
+
+  // The first offer opens a personal book even when the house accepts only takers.
+  {
+    const net = { batches: 2, state: { slot: "9" } };
+    const { wallet } = played(net);
+    wallet.network = async () => ({ ...network, proved: true, oneTime: true });
+    const submitted = [], approved = [];
+    wallet.approve = async req => {
+      approved.push(req);
+      return { auth: ["aa".repeat(16)], change: null, until: String(req.update.until) };
+    };
+    const baseFetch = globalThis.fetch;
+    const address = "99".repeat(32);
+    let enabled = false;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/markets") {
+        const m = baseMarkets({ book: "l1_proof" });
+        m.books[0].takersOnly = true;
+        if (enabled) m.ownBookProofMode = "l1_proof";
+        return Response.json({ ok: m });
+      }
+      if (p === "/markets/quote") {
+        assert.equal(JSON.parse(init.body).venue, "own_book");
+        return Response.json({ ok: { address } });
+      }
+      if (p === "/market") {
+        submitted.push(JSON.parse(init.body));
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { gained: ["0", "-100"], filled: true } });
+      }
+      return baseFetch(url, init);
+    };
+    try {
+      const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+      await assert.rejects(ledger.rest(true, 1_000_000n, 100n), /taker-only/);
+      assert.equal(approved.length, 0);
+      enabled = true;
+      await ledger.rest(true, 1_000_000n, 100n);
+      assert.equal(approved.length, 1);
+      const listing = approved[0].update.what.listing;
+      assert.equal(listing.market, address);
+      assert.deepEqual(listing.slip, [7n, 1_000_000n, 100n, 0n, 1n, 0n, (1n << 64n) - 100n, 0n]);
+      assert.equal(submitted.length, 1);
+      assert.equal(submitted[0].act, "quote");
+      assert.equal(submitted[0].signer_pubkey_hex, "");
+      assert.equal(submitted[0].signature_hex, "aa".repeat(16));
+    } finally { globalThis.fetch = baseFetch; }
+  }
 
   // Direct one-time order (no key rotation) and rotated one-time order (change_key before /market).
   for (const withChange of [false, true]) {
@@ -772,7 +822,9 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       return baseFetch(url, init);
     };
     const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
-    const entry = await ledger.trade(withChange ? bookAddr : null, false, 100n, 50n);
+    const limit = withChange ? 999n : (21n << 64n) + 13n;
+    const entry = await ledger.trade(withChange ? bookAddr : null, false, 100n, 50n, limit);
+    assert.deepEqual(approved[0].update.what.order.limit, withChange ? [999n, 0n] : [13n, 21n]);
     assert.equal(entry.detail, "Filled: 250 units of asset 1.");
     assert.equal(approved.length, 1);
     assert.equal(approved[0].update.what.order.market, withChange ? bookAddr : clmmAddr);
@@ -784,13 +836,13 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       assert.equal(submitted[0].body.then, null);
       assert.equal(submitted[1].path, "/market");
       assert.equal(submitted[1].body.signer_pubkey_hex, "");
-      assert.equal(submitted[1].body.limit, null);
+      assert.equal(submitted[1].body.limit, String(limit));
       assert.equal(submitted[1].body.signature_hex, "aa".repeat(16));
     } else {
       assert.equal(submitted.length, 1);
       assert.equal(submitted[0].path, "/market");
       assert.equal(submitted[0].body.signer_pubkey_hex, "");
-      assert.equal(submitted[0].body.limit, null);
+      assert.equal(submitted[0].body.limit, String(limit));
       assert.equal(submitted[0].body.signature_hex, "aa".repeat(16));
     }
   }

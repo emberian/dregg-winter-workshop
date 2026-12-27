@@ -443,7 +443,7 @@ impl Book {
         }
         let at = (st.tx, wide(&f.order.market), f.order.asset);
         *self.ordered.borrow_mut().entry(at).or_default() += 1;
-        self.add(at, vec![f.slip()]);
+        self.add(at, f.slips());
         Ok(())
     }
 

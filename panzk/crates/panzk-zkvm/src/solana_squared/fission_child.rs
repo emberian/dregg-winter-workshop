@@ -121,8 +121,8 @@ impl ProvedPool {
     pub fn prove_clmm(
         key: &ClmmKey, shape: Root, pool: &ClmmPool, orders: &[ClmmOrder], entropy: [u8; 32],
     ) -> Result<(fission_clmm::Outcome, Self), SemVmError> {
-        if orders.len() > ORDERS || orders.iter().any(|o| o.limit.is_some()) {
-            return Err(SemVmError::Execution("expected signed taker orders without price limits".into()));
+        if orders.len() > ORDERS {
+            return Err(SemVmError::Execution("too many orders for the signed orders proof".into()));
         }
         let (outcome, exec) = fission_clmm::run(key, pool, orders)?;
         let p = LastWireProof::of(fission_clmm::book(), exec, LastOpening::ROOM, &clmm_room(), entropy)?;
@@ -133,8 +133,8 @@ impl ProvedPool {
     pub fn prove_orderbook(
         key: &LobKey, shape: Root, at: &Orderbook, ops: &[LobOp], entropy: [u8; 32],
     ) -> Result<(fission_lob::Outcome, Self), SemVmError> {
-        if ops.len() > ORDERS || !ops.iter().all(|op| matches!(op, LobOp::Take { limit: None, .. })) {
-            return Err(SemVmError::Execution("expected signed taker orders without price limits".into()));
+        if ops.len() > ORDERS || !ops.iter().all(|op| matches!(op, LobOp::Take { .. })) {
+            return Err(SemVmError::Execution("expected at most eight signed taker orders".into()));
         }
         let (outcome, exec) = fission_lob::run(key, at, ops)?;
         let p = LastWireProof::of(fission_lob::book(), exec, LastOpening::ROOM, &orderbook_room(), entropy)?;

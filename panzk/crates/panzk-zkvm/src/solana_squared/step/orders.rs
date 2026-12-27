@@ -39,7 +39,15 @@ pub struct Order {
 impl Order {
     /// The digest that the owner of the account `key` of the ledger `inst` signs, for the count `nonce` (Lean `Filled.blocks`).
     pub fn said(&self, inst: &Root, key: &Root, nonce: u64) -> Root {
-        chain(&[*inst, *key, self.market, [self.asset, self.sell as u64, self.amount, self.least], [self.fee, self.last, nonce, 20]])
+        self.said_with_limit(inst, key, nonce, None)
+    }
+
+    /// Bit one in the direction word commits to the presence of a price.
+    /// The two limbs follow the nonce block, in the venue's order.
+    pub fn said_with_limit(&self, inst: &Root, key: &Root, nonce: u64, limit: Option<u128>) -> Root {
+        let how = self.sell as u64 | ((limit.is_some() as u64) << 1);
+        let base = chain(&[*inst, *key, self.market, [self.asset, how, self.amount, self.least], [self.fee, self.last, nonce, 20]]);
+        limit.map_or(base, |p| h(base, [p as u64, (p >> 64) as u64, 0, 0]))
     }
 
     /// What the account's leg moves when the order is paid `paid`. `None` for numbers the program does not take.
@@ -64,6 +72,8 @@ pub struct Filled {
     pub commitment: Root,
     pub vk: Root,
     pub order: Order,
+    /// Q64.64 square-root price for a concentrated pool, integer price for a book.
+    pub limit: Option<u128>,
     pub paid: u64,
     pub slot: u64,
     pub signature: Signature,
@@ -86,12 +96,13 @@ impl Filled {
 
     /// Whether the owner signed the order for the ledger `inst`, and it is in time.
     pub fn good(&self, inst: &Root) -> bool {
-        self.slot <= self.order.last && sig_ok(&self.vk, self.signature.nonce, &self.order.said(inst, &self.key, self.signature.nonce), &self.signature)
+        self.slot <= self.order.last && sig_ok(&self.vk, self.signature.nonce, &self.order.said_with_limit(inst, &self.key, self.signature.nonce, self.limit), &self.signature)
     }
 
     /// The order with what it was paid, as the market's proof has it.
-    pub(in super::super) fn slip(&self) -> Root {
-        [self.order.sell as u64, self.order.amount, self.order.least, self.paid]
+    pub(in super::super) fn slips(&self) -> Vec<Root> {
+        let o = self.order;
+        super::super::fission::blocks(&super::super::fission::Ask { sell: o.sell, amount: o.amount, least: o.least }, self.limit, self.paid)
     }
 }
 
@@ -191,10 +202,10 @@ pub fn orders_book() -> &'static SemVmProgram {
     })
 }
 
-/// The run's heap (Lean `txAt`, `poolAt`, `assetAt`): what all orders are of, then twelve cells an order, then the signatures.
+/// The run's heap (Lean `txAt`, `poolAt`, `assetAt`): what all orders are of, then fourteen cells an order, then the signatures.
 pub(super) fn arena(tx: &Root, orders: &[Filled]) -> Option<Vec<u64>> {
     const HEAD: usize = 12;
-    const EACH: usize = 24;
+    const EACH: usize = 28;
     let first = &orders.first()?.order;
     let records = HEAD + EACH * orders.len();
     let roots: usize = orders.iter().map(|f| f.signature.shown.len() + f.signature.path.len()).sum();
@@ -206,7 +217,10 @@ pub(super) fn arena(tx: &Root, orders: &[Filled]) -> Option<Vec<u64>> {
         let (o, s) = (&f.order, &f.signature);
         let path = cell + 2 * s.shown.len() as u64;
         a.extend_from_slice([f.key, f.commitment, f.vk].as_flattened());
-        a.extend([s.nonce, f.slot, o.sell as u64, o.amount, o.least, f.paid, o.fee, o.last, s.salt, cell, path, 0]);
+        a.extend([s.nonce, f.slot, o.sell as u64, o.amount, o.least, f.paid, o.fee, o.last, s.salt, cell, path, u64::from(f.limit.is_some())]);
+        let limit = f.limit.unwrap_or_default();
+        // Digest pointers start at an even cell, including the next order and first signature.
+        a.extend([limit as u64, (limit >> 64) as u64, 0, 0]);
         cell = path + 2 * s.path.len() as u64;
     }
     for f in orders {
@@ -230,7 +244,7 @@ pub fn run(inst: &Root, tx: &Root, before: &Root, orders: &[Filled]) -> Result<S
     let legs = orders.iter().map(|f| f.claim(tx)?.digest(inst)).collect::<Option<Vec<_>>>().ok_or(StepError::Shape("an order that is not paid so"))?;
     let exec = execute(inst, before, arena(tx, orders).ok_or(StepError::Shape("no order"))?)?;
     let s = &exec.statement;
-    if s.settled_root != legs.iter().fold(*before, |a, y| h(a, *y)) || s.outs[10..] != chain(&orders.iter().map(Filled::slip).collect::<Vec<_>>()) {
+    if s.settled_root != legs.iter().fold(*before, |a, y| h(a, *y)) || s.outs[10..] != chain(&orders.iter().flat_map(Filled::slips).collect::<Vec<_>>()) {
         return Err(StepError::Shape("other legs than the program makes"));
     }
     Ok(exec)
@@ -253,7 +267,7 @@ fn full() -> Result<SemExecution, StepError> {
     let order = Order { market: [3, 0, 0, 0], asset: 1, sell: false, amount: 1, least: 1, fee: 0, last: 0 };
     let filled = |nonce| {
         let signature = keys.sign(nonce, &order.said(&inst, &key, nonce))?;
-        Some(Filled { key, commitment: ZERO, vk: keys.vk(), order, paid: 1, slot: 0, signature })
+        Some(Filled { key, commitment: ZERO, vk: keys.vk(), order, limit: None, paid: 1, slot: 0, signature })
     };
     let orders = (0..ORDERS as u64).map(filled).collect::<Option<Vec<_>>>().ok_or(StepError::Shape("a key for each order"))?;
     run(&inst, &ZERO, &ZERO, &orders)

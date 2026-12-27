@@ -151,6 +151,7 @@ export type PoolRange = { id: string; owner: string; house: boolean; lower: stri
   is: { lamports: string; tokens: string }; due: { lamports: string; tokens: string }; owed: { lamports: string; tokens: string } };
 /** What there is to trade on beside the constant-product pool. */
 export type Markets = {
+  ownBookProofMode?: ProofMode;
   l1Proved?: boolean;
   venueProofs?: VenueSettlement[];
   flowCurve?: VenueStatus & { cleared: ClearedFlow | null };

@@ -1130,6 +1130,8 @@ ledgers-inside	panzk-zkvm	lib	-	solana_squared::step::closing::tests::ledgers_in
 ledgers-inside	panzk-zkvm	test:solana_squared_e2e	-	root::a_ledger_inside_settles_in_the_same_proof	heavy	-	--nocapture
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::step::closing::tests::a_closed_swap_is_one_proof solana_squared::step::closing::tests::a_root_is_checked_as_l1_checks	heavy	-	--nocapture
 closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::a_market_settles_by_one_proof	heavy	-	--nocapture
+closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::signed_price_limits_settle_in_the_vault	heavy	GATE_GB=24	--exact --nocapture
+closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::one_time_maker_settles_fills_and_reclaims_in_the_vault	heavy	GATE_GB=24	--exact --nocapture
 private-l3-runtime	panzk-zkvm	test:solana_squared_private_l3	-	-	light	-	--nocapture
 closed-by-proofs	dsig-slab	lib	-	intmul::tests::a_mask_for_the_wider intmul::tests::the_transparent_shape	light	-	-
 closed-by-proofs	panzk-zkvm	lib	-	solana_squared::fission_child::	light	-	--nocapture

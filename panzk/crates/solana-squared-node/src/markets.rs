@@ -362,6 +362,7 @@ pub fn holding(owner: &[u8; 32], number: u64) -> Root {
 /// What does not change of the venues.
 #[derive(Clone, Debug)]
 pub struct MarketsEnv {
+    pub(crate) personal_shape: Option<Root>,
     pub proof_shapes: Option<[Root; 2]>,
     pub clmm_key: ClmmKey,
     pub clmm: Root,
@@ -423,6 +424,7 @@ impl MarketsEnv {
         let root_book = default_root_book(&hall, &c.goods)?;
         Ok(MarketsEnv {
             proof_shapes: c.proof_shapes,
+            personal_shape: c.proof_shapes.map(|_| crate::core::listing_descriptor().map(|s| s.digest())).transpose()?,
             clmm_key: ClmmKey { terms, asset: c.asset },
             clmm: at("clmm_address_hex", &c.clmm_address_hex)?,
             book: at("book_address_hex", &c.book_address_hex)?,
@@ -486,7 +488,7 @@ pub struct Listing {
 /// it changes nothing. One that was emptied does not come back, for its state has the fees of its takers.
 pub fn own_book(e: &MarketsEnv, l: &Ledger, maker: &Root) -> (Root, u64, Listing) {
     let key = LobKey { terms: e.terms, asset: e.asset, makers: vec![wide(maker)] };
-    let (vk, empty) = (vk_of(&VkDesc::FissionedOrderbook(key.clone())), Orderbook::EMPTY.commitment());
+    let (vk, empty) = e.listing_home(*maker).unwrap_or_else(|| (vk_of(&VkDesc::FissionedOrderbook(key.clone())), Orderbook::EMPTY.commitment()));
     let fresh = |k: &Root| l.get(k).and_then(Account::as_vk).is_none_or(|v| v.commitment == wide(&empty));
     let (at, number) = (0..).map(|n| (home_of(&vk, None, &empty, n), n)).find(|(k, _)| fresh(k)).expect("a number is left");
     (at, number, Listing { key, book: Orderbook::EMPTY })
@@ -573,7 +575,13 @@ impl Markets {
         if e.proof_shapes.is_some() && !self.fixed_openings(e) {
             return Err("positions outside the fixed venue proof".into());
         }
-        let books = self.books.iter().all(|(k, b)| is(k, &VkDesc::FissionedOrderbook(b.key.clone()), b.book.commitment()));
+        let books = self.books.iter().all(|(k, b)| {
+            if e.proof_shapes.is_some() && *k != e.book {
+                e.known_listing(k, b, l)
+            } else {
+                is(k, &VkDesc::FissionedOrderbook(b.key.clone()), b.book.commitment())
+            }
+        });
         let hall = is(&e.hall, &VkDesc::BasketMarket(Box::new(e.hall_key.clone())), short(&basket::commitment(&self.hall)));
         let ladder = self.dark_ladder.is_backed()
             && is(&e.dark_ladder, &VkDesc::DarkLadder(e.dark_ladder_key), short(&vault_commitment(&self.dark_ladder)));
@@ -2085,6 +2093,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "ranges": ranges::view(e, &m.clmm),
         },
         "books": books,
+        "ownBookProofMode": if env.proved && e.personal_shape.is_some() { ProofMode::L1Proof } else { ProofMode::CircuitChecked },
         "hall": {
             "proofMode": ProofMode::CommitteeChecked,
             "l1Proved": env.proved,
@@ -2218,7 +2227,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
             Ok(json!({ "pays": dec(paid), "proofSteps": steps, "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.pool.tick) }))
         }
-        MarketQuote::Range { .. } | MarketQuote::OwnBook { .. } if e.proof_shapes.is_some() =>
+        MarketQuote::Range { .. } if e.proof_shapes.is_some() =>
             Err("only taker orders can settle under this proof".into()),
         MarketQuote::Range { lower, upper, lamports, tokens, slack } => ranges::quote(&m.clmm, lower, upper, [lamports, tokens], *slack),
         MarketQuote::OwnBook { maker } => {
@@ -2229,7 +2238,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let at = key_of(&decode_hex_exact("a book", address)?);
             let b = m.books.get(&at).ok_or("no such book")?;
             let request = ask(*sell, amount)?;
-            let steps = e.proof_shapes.map(|_| m.proof_steps(e, at, &[request])).transpose()?;
+            let steps = e.proof_shapes.filter(|_| at == e.book).map(|_| m.proof_steps(e, at, &[request])).transpose()?;
             let (after, paid) = fission_lob::replay_asks(&b.key, &b.book, &[request]).ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
             let met = (0..SLOTS).filter(|i| after.slots[*i] != b.book.slots[*i]).count();

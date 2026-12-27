@@ -3,7 +3,7 @@
 
 use panzk_zkvm::solana_squared::fission::{Ask, Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::{Account as StepAccount, fission_child};
-use panzk_zkvm::solana_squared::step::closing::{self, OrdersLegs, ProvenKey, ProvenLeg, Shown, closing_book};
+use panzk_zkvm::solana_squared::step::closing::{self, OrdersLegs, Shown, closing_book};
 use panzk_zkvm::solana_squared::step::fold::{self, FoldBook, Keys as TreeKeys};
 use panzk_zkvm::solana_squared::step::orders::{self, Filled, Order};
 
@@ -17,18 +17,65 @@ const TOKEN: u64 = 77;
 /// without claims, with no account of claims and nobody's word. A proof of the same batch that leaves them does not settle so.
 #[test]
 fn a_market_settles_by_one_proof() {
+    settle_market(closing::MARKET, [21, 22]);
+}
+
+#[test]
+fn signed_price_limits_settle_in_the_vault() {
+    settle_market(fission_child::CLMM, [23, 24]);
+    settle_market(fission_child::ORDERBOOK, [25, 26]);
+}
+
+fn settle_market(venue: &str, seeds: [u8; 2]) {
+    use fission_child::{CLMM, ORDERBOOK, ProvedPool};
+    use panzk_zkvm::solana_squared::fission_clmm::{ClmmKey, ClmmOrder, ClmmPool, Tick};
+    use panzk_zkvm::solana_squared::fission_lob::{Answer, LobKey, LobOp, Orderbook, SCALE, Slot};
     let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
     let dir = sem_vm.join("verifier");
     let keys = TreeKeys::read(&dir).unwrap();
     let root = FoldBook::read_root(sem_vm, &keys).unwrap();
     let (vault, bob) = (L1::vault_address(), addr(&users().bob));
     let terms = Terms { fee: Rate { parts: 30, cap: 1 << 40 }, transfer: Rate { parts: 0, cap: 0 } };
-    let market_key = ProvenKey {
-        shapes: vec![closing::descriptor(&dir, closing::MARKET).unwrap().digest()],
-        terms: [terms.fee.parts, terms.fee.cap, terms.transfer.parts, terms.transfer.cap],
-        asset: TOKEN,
-    };
+    let shape = closing::descriptor(&dir, venue).unwrap();
+    let name = shape.digest();
+    let key = PoolKey { terms, asset: TOKEN };
+    let market_key = fission_child::key_of(&key, name);
     let pool = Pool { lamports: 1_000_000, tokens: 3_000_000, fees: 0, withheld: 0 };
+    let asks = [
+        Ask { sell: false, amount: 100_000, least: if venue == closing::MARKET { 200_000 } else { 80_000 } },
+        Ask { sell: true, amount: 40_000, least: 10_000 },
+    ];
+    let (before, after_market, gains, paid, limits, market) = match venue {
+        CLMM => {
+            let at = ClmmPool {
+                reserves: pool, sqrt_price: 1 << 64, liquidity: 2_000_000, tick: 0,
+                ticks: vec![Tick { sqrt_price: 1 << 63, net: 2_000_000 }, Tick { sqrt_price: 2 << 64, net: -2_000_000 }],
+            };
+            let limits = [Some(2u128 << 64), Some(1u128 << 63)];
+            let ops = [0, 1].map(|i| ClmmOrder { ask: asks[i], limit: limits[i] });
+            let (o, p) = ProvedPool::prove_clmm(&ClmmKey { terms, asset: TOKEN }, name, &at, &ops, [61; 32]).unwrap();
+            (at.commitment(), o.after.commitment(), o.gained, o.paid, limits, p)
+        }
+        ORDERBOOK => {
+            let mut at = Orderbook { reserves: pool, next: 2, ..Orderbook::EMPTY };
+            let prices = [SCALE + 1, SCALE - 1];
+            for i in 0..2 {
+                at.slots[i] = Slot { maker: 1, price: prices[i], qty: 200_000, seq: i as u64, owed: 0, ask: i == 0 };
+            }
+            assert!(at.backed());
+            let ops = [0, 1].map(|i| LobOp::Take { ask: asks[i], limit: Some(prices[i]) });
+            let k = LobKey { terms, asset: TOKEN, makers: vec![] };
+            let (o, p) = ProvedPool::prove_orderbook(&k, name, &at, &ops, [61; 32]).unwrap();
+            let paid = o.answers.into_iter().map(|a| match a { Answer::Paid(n) => n, _ => unreachable!() }).collect();
+            (at.commitment(), o.after.commitment(), o.gained, paid, prices.map(|n| Some(u128::from(n))), p)
+        }
+        closing::MARKET => {
+            let (o, p) = ProvedPool::prove(&key, name, &pool, &asks, [61; 32]).unwrap();
+            (pool.commitment(), o.after.commitment(), o.gained, o.paid, [None; 2], p)
+        }
+        _ => unreachable!(),
+    };
+    assert!(paid.iter().all(|p| *p > 0));
     let holding = |a: StepAccount, n: u64| match a {
         StepAccount::Vk(mut v) => {
             v.port = vec![(0, 0), (TOKEN, n as i128)];
@@ -37,11 +84,12 @@ fn a_market_settles_by_one_proof() {
         other => other,
     };
     let mut c = step_ledger(solana_key(&vault.to_bytes()));
+    c.keys = seeds.map(|n| Keys::new([n; 32]));
     let start = [1, 0, 0, 0];
     let accounts = vec![
         (root_of(&A), step::account(&c.keys[0].vk(), &start)),
         (root_of(&B), holding(step::account(&c.keys[1].vk(), &start), 50_000)),
-        (root_of(&MARKET), holding(step::account(&market_key.vk(), &pool.commitment()), pool.tokens)),
+        (root_of(&MARKET), holding(step::account(&market_key.vk(), &before), pool.tokens)),
     ];
     c.ledger = StepLedger::genesis(accounts, &[]).unwrap();
     let (genesis, inst) = (c.ledger.commitment(), c.chain.instance());
@@ -49,22 +97,19 @@ fn a_market_settles_by_one_proof() {
     let mut b = c.batch();
     b.deposit(root_of(&MARKET), pool.lamports).unwrap();
     b.deposit(root_of(&A), 5_000_000).unwrap();
-    let asks = [Ask { sell: false, amount: 100_000, least: 200_000 }, Ask { sell: true, amount: 40_000, least: 10_000 }];
-    let (out, market) = fission_child::prove(&PoolKey { terms, asset: TOKEN }, &pool, &asks, [61; 32]).unwrap();
-    assert!(out.paid.iter().all(|p| *p > 0));
     let salt = [900, 7, 0, 0];
     let names = [A, B, MARKET].map(|a| root_of(&a));
     let tx = tx_of(&salt, &[], names.into_iter());
     let filled: Vec<Filled> = (0..2)
         .map(|i| {
             let order = Order { market: names[2], asset: TOKEN, sell: asks[i].sell, amount: asks[i].amount, least: asks[i].least, fee: 0, last: 5 };
-            let signature = c.keys[i].sign(0, &order.said(&inst, &names[i], 0)).unwrap();
-            Filled { key: names[i], commitment: start, vk: c.keys[i].vk(), order, paid: out.paid[i], slot: 0, signature }
+            let signature = c.keys[i].sign(0, &order.said_with_limit(&inst, &names[i], 0, limits[i])).unwrap();
+            Filled { key: names[i], commitment: start, vk: c.keys[i].vk(), order, limit: limits[i], paid: paid[i], slot: 0, signature }
         })
         .collect();
     let claimed = |key, commitment, moves| StepLeg { key, commitment, moves, auth: Auth::Claimed };
     let mut legs: Vec<StepLeg> = filled.iter().map(|f| claimed(f.key, f.commitment, f.order.moves(f.paid).unwrap())).collect();
-    legs.push(claimed(names[2], out.after.commitment(), Moves { lamports: out.gained[0], asset: TOKEN, amount: out.gained[1] }));
+    legs.push(claimed(names[2], after_market, Moves { lamports: gains[0], asset: TOKEN, amount: gains[1] }));
     b.transaction(&Transaction { salt, legs, ..Transaction::default() }).unwrap();
     // The market's key signs nothing, and the account's key has signed its order: this is the next one's.
     let t = c.transaction(&b, &[(0, -1_000_000)], vec![Crossing::value(root_of(&bob), 1_000_000)]);
@@ -74,7 +119,11 @@ fn a_market_settles_by_one_proof() {
 
     let t = Instant::now();
     let order_legs = OrdersLegs { shape: closing::descriptor(&dir, closing::ORDERS).unwrap(), proof: orders::prove(&inst, &tx, &[0; 4], &filled, [62; 32]).unwrap() };
-    let leg = ProvenLeg { key: market_key, shape: closing::descriptor(&dir, closing::MARKET).unwrap(), proof: market };
+    let leg = if venue == closing::MARKET {
+        market.proven(&shape, &last).unwrap()
+    } else {
+        market.proven_venue(venue, &shape, &last).unwrap()
+    };
     let (child, after) = b.prove_child("open", [63; 32]).unwrap();
     let kids = t.elapsed();
     let t = Instant::now();
@@ -101,6 +150,9 @@ fn a_market_settles_by_one_proof() {
     assert_eq!(l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
 
     let words = proof.words().unwrap();
+    let bad = changed(&key.words, &programs.book, &words, words.len() - 2);
+    let (mutated, _) = l.upload(&key, &bad, 93);
+    assert!(refused_by(l.check(&key, mutated, &bad), Unchecked::Root));
     let (check, opened) = l.upload(&key, &words, 92);
     let (checked, [program, weight, openings]) = l.check(&key, check, &words).unwrap();
     assert!(checked.most <= CRANK_LIMIT as u64);
@@ -115,4 +167,112 @@ fn a_market_settles_by_one_proof() {
         8 * words.len(), opened.units + checked.units + told.units + settled.units, opened.calls + checked.calls + told.calls + 1,
         opened.units, checked.most, told.units, settled.units, 8 * key.words.len()
     );
+}
+
+#[test]
+fn one_time_maker_settles_fills_and_reclaims_in_the_vault() {
+    use panzk_zkvm::solana_squared::fission_lob::{Answer, LobOp, Orderbook, Quote, SCALE, personal};
+    use panzk_zkvm::solana_squared::step::closing::ProvenLeg;
+
+    let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let dir = sem_vm.join("verifier");
+    let keys = TreeKeys::read(&dir).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
+    let shape = closing::descriptor(&dir, personal::NAME).unwrap();
+    let none = Rate { parts: 0, cap: 0 };
+    let key = PoolKey { terms: Terms { fee: none, transfer: none }, asset: TOKEN };
+    let registration = fission_child::key_of(&key, shape.digest());
+    let mut c = step_ledger(solana_key(&L1::vault_address().to_bytes()));
+    c.keys = [71, 72].map(|n| Keys::new([n; 32]));
+    let [maker, taker] = [A, B].map(|a| root_of(&a));
+    let mut opening = personal::Listing { owner: maker, book: Orderbook::EMPTY };
+    let start = [1, 0, 0, 0];
+    let funded = |vk: Root, com: Root, tokens: i128| {
+        let mut account = step::account(&vk, &com);
+        let StepAccount::Vk(v) = &mut account else { unreachable!() };
+        v.port = vec![(0, 0), (TOKEN, tokens)];
+        account
+    };
+    c.ledger = StepLedger::genesis(vec![
+        (maker, funded(c.keys[0].vk(), start, 100_000)),
+        (taker, funded(c.keys[1].vk(), start, 0)),
+    ], &[]).unwrap();
+    let (inst, genesis) = (c.chain.instance(), c.ledger.commitment());
+    let mut b = c.batch();
+    b.deposit(taker, 100_000).unwrap();
+    b.register(registration.bound_vk()).unwrap();
+    let market = b.create(registration.bound_vk(), None, opening.commitment(), 0).unwrap();
+    let quote = |qty| LobOp::Quote { maker: 1, quote: Quote { slot: 0, ask: true, price: SCALE, qty } };
+    let buy = LobOp::Take { ask: Ask { sell: false, amount: 40_000, least: 40_000 }, limit: Some(SCALE) };
+    let mut shown = vec![];
+    for (j, (i, op, answer)) in [
+        (0, quote(100_000), Answer::Moved([0, -100_000])),
+        (1, buy, Answer::Paid(40_000)),
+        (0, quote(60_000), Answer::Moved([40_000, 0])),
+        (0, quote(0), Answer::Moved([0, 60_000])),
+    ].into_iter().enumerate() {
+        let actor = [maker, taker][i];
+        let a = personal::Action { market, actor, op };
+        let nonce = b.ledger().get(&actor).unwrap().as_vk().unwrap().nonce;
+        let count = b.ledger().get(&market).unwrap().as_vk().unwrap().nonce;
+        let (f, proof) = personal::prove(opening, &key, a, inst, count, b.ledger().slot, [81 + j as u8; 32]).unwrap();
+        assert_eq!(f.answer, answer);
+        let other = f.other(0).unwrap();
+        let word = b.leg_digest_until(&f.tx, &actor, &start, &other, nonce, 4).unwrap();
+        let by = Auth::SignedUntil(c.keys[i].sign(nonce, &word).unwrap(), 4);
+        let legs = vec![
+            StepLeg { key: market, commitment: f.after.commitment(), moves: f.moves, auth: Auth::Claimed },
+            StepLeg { key: actor, commitment: start, moves: other, auth: by },
+        ];
+        b.transaction(&Transaction { salt: f.salt, legs, ..Transaction::default() }).unwrap();
+        let leg = ProvenLeg { key: registration.clone(), shape: shape.clone(), proof };
+        shown.push(leg);
+        opening = f.after;
+    }
+    assert_eq!(opening.book.holds(), [0, 0]);
+    // Withdraw the actual proceeds to L1. No other leg has paid the maker cash.
+    let bob = addr(&users().bob);
+    let withdrawal = c.transaction(&b, &[(0, -40_000)], vec![Crossing::value(root_of(&bob), 40_000)]);
+    b.transaction(&withdrawal).unwrap();
+    let claims = b.claims().to_vec();
+    let (child, after) = b.prove_child("open", [91; 32]).unwrap();
+    let close = closing_book();
+    assert!(close.run(&inst, &keys, &child, &[]).is_err());
+    assert!(close.run(&inst, &keys, &child,
+        &[Shown::Bound(&claims[0], &shown[2]), Shown::Left, Shown::Left, Shown::Left]).is_err());
+    let mut all = child.clone();
+    for (i, call) in shown.iter().enumerate() {
+        let mut one = vec![Shown::Left; shown.len() - i];
+        one[0] = Shown::Bound(&claims[i], call);
+        all = close.prove_child(&inst, &keys, &all, &one, [92 + i as u8; 32]).unwrap();
+    }
+    assert!(all.claims.is_empty());
+    let proof = root.prove_l1(&inst, &keys, &all, Opening1::EVERYDAY, [96; 32]).unwrap();
+    let left = root.prove_l1(&inst, &keys, &child, Opening1::EVERYDAY, [97; 32]).unwrap();
+    let programs = room_programs(fold::ROOT);
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    l.deposit(100_000, B);
+    let key = l.seal(&proof, &programs);
+    let words = left.words().unwrap();
+    let (skip, _) = l.upload(&key, &words, 94);
+    l.check(&key, skip, &words).unwrap();
+    assert_eq!(l.tell(skip, &child.deposits, &child.exits, &[digest]).unwrap_err(), no(Unchecked::Claims));
+    let words = proof.words().unwrap();
+    let bad = changed(&key.words, &programs.book, &words, words.len() - 2);
+    let (mutated, _) = l.upload(&key, &bad, 95);
+    assert!(refused_by(l.check(&key, mutated, &bad), Unchecked::Root));
+    let (check, _) = l.upload(&key, &words, 96);
+    l.check(&key, check, &words).unwrap();
+    l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap();
+    let above = [Exit::pay(bob, 40_000)];
+    let good = header_of(&l, &genesis, after.commitment(), &above);
+    l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check]).unwrap();
+    // This withdrawal is below the rent deposit for a new system account.
+    let recipient = Pubkey::new_from_array(bob);
+    l.svm.airdrop(&recipient, 1_000_000).unwrap();
+    let before = l.svm.get_balance(&recipient).unwrap();
+    l.claim(&good, &above, 0, 40_000).unwrap();
+    assert_eq!(l.svm.get_balance(&recipient), Some(before + 40_000));
 }

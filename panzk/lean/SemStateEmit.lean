@@ -5,6 +5,7 @@ import PanZk.Zkvm.SolanaSquaredBook.SettleV3Facts
 import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
+import PanZk.Zkvm.ProofFission.OrderbookBound
 import PanZk.Zkvm.SamasikaBook.Sound
 import PanZk.Zkvm.SamasikaBook.SpanSound
 import PanZk.Zkvm.SamasikaBook.Vectors
@@ -40,6 +41,7 @@ def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
    ("cpmm_fission.semstate", ProofFission.Book.cpmmStateBook, ProofFission.Book.cpmmBookDigest),
    ("clmm_fission.semstate", ProofFission.Clmm.clmmStateBook, ProofFission.Clmm.clmmBookDigest),
    ("lob_fission.semstate", ProofFission.Lob.lobStateBook, ProofFission.Lob.lobBookDigest),
+   ("lob_personal.semstate", ProofFission.Lob.Personal.stateBook, ProofFission.Lob.Personal.bookDigest),
    ("samasika_block.semstate", Samasika.Book.samasikaStateBook, Samasika.Book.samasikaBookDigest),
    ("samasika_span.semstate", Samasika.Book.samasikaSpanStateBook, Samasika.Book.samasikaSpanBookDigest)]
 

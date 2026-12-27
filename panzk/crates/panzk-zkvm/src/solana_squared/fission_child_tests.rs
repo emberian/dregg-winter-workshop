@@ -103,7 +103,7 @@ fn a_receiver_takes_a_pools_leg_with_the_orders_that_it_filled() {
         .map(|i| {
             let order = Order { market, asset: key().asset, sell: asks[i].sell, amount: asks[i].amount, least: asks[i].least, fee: 25, last: 9 };
             let signature = owners[i].sign(0, &order.said(&inst, &at[i], 0)).unwrap();
-            Filled { key: at[i], commitment: ZERO, vk: owners[i].vk(), order, paid: out.paid[i], slot: b.ledger().slot, signature }
+            Filled { key: at[i], commitment: ZERO, vk: owners[i].vk(), order, limit: None, paid: out.paid[i], slot: b.ledger().slot, signature }
         })
         .collect();
     let claimed = |key, commitment, moves| StepLeg { key, commitment, moves, auth: Auth::Claimed };

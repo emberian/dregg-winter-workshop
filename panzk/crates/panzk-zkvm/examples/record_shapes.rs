@@ -101,6 +101,7 @@ fn run() -> Result<(), Failed> {
             }
             "keys" => std::fs::write(artifacts.join("sem_vm/verifier/keys.txt"), fold::Keys::read(&artifacts.join("sem_vm/verifier"))?.digest().map(|w| w.to_string()).join(" ") + "\n")?,
             "wallet-authority" => write("verifier/wallet-authority", &mut || Ok(panzk_zkvm::solana_squared::wallet_authority_account::shape_files()?))?,
+            "lob-personal" => write("verifier/lob-personal", &mut || Ok(panzk_zkvm::solana_squared::fission_lob::personal::shape_files()?))?,
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
             "root" => {
                 let sem_vm = artifacts.join("sem_vm");

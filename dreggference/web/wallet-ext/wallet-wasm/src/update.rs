@@ -82,7 +82,9 @@ choice! {
         /// deposit that was returned to its recovery key cannot fund this.
         ShieldReturn { account: H32, asset: Num, tokens: Num },
         /// An order to a proof-settled pool or order book (`step::orders::Order`), filled whole or not at all.
-        Order { market: H32, asset: Num, sell: bool, amount: Num, least: Num },
+        Order { market: H32, asset: Num, sell: bool, amount: Num, least: Num, limit: Option<[Num; 2]> },
+        /// Two receipt blocks for a personal book. The one-time leg binds the exact net moves.
+        Listing { market: H32, asset: Num, slip: [Num; 8] },
     }
 }
 
@@ -242,6 +244,22 @@ fn text(words: &[Num]) -> Option<(u64, String)> {
     Some((asks.0, text))
 }
 
+fn listing(slip: &[Num; 8]) -> Result<[i64; 2], String> {
+    let [tag, a, b, c, d, x, y, z] = slip.map(|n| n.0);
+    let bad = "Invalid order book receipt";
+    let lim = 1u64 << 62;
+    if a >= lim || b >= lim || z != 0 { return Err(bad.into()); }
+    let g = match tag {
+        6 | 7 if c < 8 && d == 1 && (a != 0 || b == 0) => [x as i64, y as i64],
+        2 | 3 if a != 0 && c != 0 && c < lim && c >= b && x == 0 && y == 0 => {
+            if tag == 3 { [c as i64, -(a as i64)] } else { [-(a as i64), c as i64] }
+        }
+        _ => return Err(bad.into()),
+    };
+    if g.iter().any(|v| v.unsigned_abs() >= lim) { return Err(bad.into()); }
+    Ok(g)
+}
+
 impl Update {
     /// The salt of its transaction. An agent's move has one that is of the move.
     fn salt(&self, me: &Root) -> Root {
@@ -267,8 +285,20 @@ impl Update {
                 (8, [&account.0[..], &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat()),
             What::Shield { account, order: None } => (6, account.0.to_vec()),
             What::Shield { account, order: Some(order) } => (7, [account.0, order.0].concat()),
-            What::Order { market, asset, sell, amount, least } =>
-                (9, [&market.0[..], &asset.0.to_le_bytes(), &[u8::from(*sell)], &amount.0.to_le_bytes(), &least.0.to_le_bytes()].concat()),
+            What::Listing { market, asset, slip } => {
+                let mut data = market.0.to_vec();
+                data.extend(asset.0.to_le_bytes());
+                for n in slip { data.extend(n.0.to_le_bytes()); }
+                (10, data)
+            }
+            What::Order { market, asset, sell, amount, least, limit } => {
+                let mut data = [&market.0[..], &asset.0.to_le_bytes(), &[u8::from(*sell)], &amount.0.to_le_bytes(), &least.0.to_le_bytes()].concat();
+                if let Some([lo, hi]) = limit {
+                    data.extend(lo.0.to_le_bytes());
+                    data.extend(hi.0.to_le_bytes());
+                }
+                (9, data)
+            }
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         if let Some(cap) = self.max_fee {
@@ -290,6 +320,12 @@ impl Update {
             What::Order { asset, amount, least, .. } if asset.0 == 0 || amount.0 == 0 || amount.0 >= 1 << 62 || least.0 >= 1 << 62 || self.fee.0 >= 1 << 62 || self.lamports.0 != 0 =>
                 return Err("An order needs a non-native asset, a positive amount, and amounts below the ledger limit.".into()),
             What::Order { .. } => {}
+            What::Listing { asset, slip, .. } if asset.0 != 0 && self.lamports.0 == 0 && self.fee.0 < 1 << 62 => {
+                if (listing(slip)?[0] - self.fee.0 as i64).unsigned_abs() >= 1 << 62 {
+                    return Err("Invalid order book receipt".into());
+                }
+            }
+            What::Listing { .. } => return Err("Invalid order book receipt".into()),
             _ if self.lamports.0 == 0 => return Err("not an amount".into()),
             _ => {}
         }
@@ -304,7 +340,7 @@ impl Update {
     /// Everywhere else it changes the key first and draws which comes next, and where a leg begins under it. The ledger takes an order at the account's own nonce and beside no change of key, so
     /// an order's place cannot be drawn: it is signed when the change is done.
     fn places(&self, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
-        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. }));
+        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. }));
         let of = now / GENERATION;
         // The choice that a nonce changes the key to, if it is for that.
         let chose = |n: u64| step::LEG_KEYS.checked_sub(place_of(n)).filter(|c| *c < u64::from(step::CHOICES)).map(|c| c as u32);
@@ -387,7 +423,28 @@ impl Update {
                     info("Private notes are held by", account(&solana_key(&at.0), &me.public_key.0)),
                 ],
             ),
-            What::Order { market, asset, sell, amount, least } => {
+            What::Listing { market, asset, slip } => {
+                let [tag, a, b, c, limit, ..] = slip.map(|n| n.0);
+                let mut e = vec![info("Venue", account(&solana_key(&market.0), &me.public_key.0))];
+                let title = if tag >= 6 {
+                    e.push(info("Slot", c.to_string()));
+                    e.push(info("Price per million units", a.to_string()));
+                    e.push(info("Quantity", of_asset(asset.0, b)));
+                    if b == 0 { "Cancel and collect" } else if tag == 7 { "Rest an ask" } else { "Rest a bid" }
+                } else {
+                    e.push(info("Limit per million units", limit.to_string()));
+                    "Fill an offer"
+                };
+                for (id, v) in [0, asset.0].into_iter().zip(listing(slip)?) {
+                    if v != 0 {
+                        let (level, label) = if v < 0 { (Level::Pay, "Pays") } else { (Level::Receive, "Receives") };
+                        e.push(effect(level, label, of_asset(id, v.unsigned_abs())));
+                    }
+                }
+                e.push(fee);
+                (title, e)
+            }
+            What::Order { market, asset, sell, amount, least, limit } => {
                 let (give, want) = if *sell { (asset.0, 0) } else { (0, asset.0) };
                 let mut e = vec![
                     info("Venue", account(&solana_key(&market.0), &me.public_key.0)),
@@ -395,7 +452,10 @@ impl Update {
                     effect(Level::Receive, "For at least", of_asset(want, least.0)),
                     effect(Level::Pay, "Fee, filled or not", sol(self.fee.0)),
                 ];
-                if least.0 == 0 {
+                if let Some([lo, hi]) = limit {
+                    let price = u128::from(lo.0) | (u128::from(hi.0) << 64);
+                    e.push(info(if *sell { "Minimum venue price" } else { "Maximum venue price" }, price.to_string()));
+                } else if least.0 == 0 {
                     e.push(danger("No limit", "the order takes any price"));
                 }
                 ("Swap on a proof-settled venue", e)
@@ -455,17 +515,42 @@ impl Update {
         } else {
             None
         };
-        if let What::Order { market, asset, sell, amount, least } = &self.what {
+        if let What::Listing { market, asset, slip } = &self.what {
+            let mine = next.as_ref().unwrap_or(now);
+            let tx = if let Some(nonce) = plan_leg {
+                let [a, b, c, d, e, f, g, h] = slip.map(|v| v.0);
+                let salt = chain(&[[a, b, c, d], [e, f, g, h]]);
+                let at = short(&here);
+                let tx = step::tx_of(&salt, &[], &[short(&market.0), at]);
+                let [cash, tokens] = listing(slip)?;
+                let state = short(&self.commitment.0);
+                let delta = [(cash - self.fee.0 as i64) as u64, asset.0, tokens as u64, 0];
+                let digest = chain(&[tx, at, state, delta, state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
+                let s = mine.sign(nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
+                if !step::sig_ok(&mine.vk(), nonce, &digest, &s) {
+                    return Err("The signature does not verify. Nothing was signed.".into());
+                }
+                auth.push(Bytes(s.to_bytes()));
+                uses.push(Use { account: Hex(here), nonce: Num(nonce), digest: Hex(bytes(&digest)) });
+                tx
+            } else { [0; 4] };
+            return Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(here), to: Some(*market), until: self.until, paid: None, returned: None });
+        }
+        if let What::Order { market, asset, sell, amount, least, limit } = &self.what {
             let mine = next.as_ref().unwrap_or(now);
             let tx = if let Some(nonce) = plan_leg {
                 // `panzk_zkvm::solana_squared::step::orders::Order::said` (Lean `Filled.blocks`).
-                let digest = chain(&[
+                let how = u64::from(*sell) | (u64::from(limit.is_some()) << 1);
+                let mut digest = chain(&[
                     inst,
                     short(&here),
                     short(&market.0),
-                    [asset.0, u64::from(*sell), amount.0, least.0],
+                    [asset.0, how, amount.0, least.0],
                     [self.fee.0, self.until.0, nonce, 20],
                 ]);
+                if let Some([lo, hi]) = limit {
+                    digest = dsig_solana_wire::ledger_run::compress(&digest, &[lo.0, hi.0, 0, 0]);
+                }
                 let s = mine.sign(nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
                 if !step::sig_ok(&mine.vk(), nonce, &digest, &s) {
                     return Err("The signature does not verify. Nothing was signed.".into());
@@ -481,7 +566,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } => None,
+            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -497,7 +582,7 @@ impl Update {
             What::Earn { .. } => (vec![own(n)], vec![]),
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
-            What::Order { .. } => unreachable!(),
+            What::Order { .. } | What::Listing { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();

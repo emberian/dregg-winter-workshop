@@ -387,6 +387,40 @@ theorem AppliedLeg.paid (nb : ¬ Book.Broken H Q) {market : Dg} {a : Word} (toke
   simp only [Filled.leg, legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq] at eq
   exact eq.2.1
 
+/-- A limited order contributes two blocks. The CPMM counts one block per
+order, so its count and digest can agree with the signed orders only if none
+of them carries a limit. The lane bounds its count before incrementing. -/
+private theorem cpmm_slips (os : List Filled) (small : os.length ≤ lim)
+    (same : w64 (os.flatMap Filled.slips).length = w64 os.length) :
+    os.flatMap Filled.slips = os.map Filled.slip ∧ ∀ o ∈ os, o.limited = false := by
+  have bounds : ∀ l : List Filled, l.length ≤ (l.flatMap Filled.slips).length ∧
+      (l.flatMap Filled.slips).length ≤ 2 * l.length := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons x xs ih =>
+      rw [List.flatMap_cons, List.length_append, List.length_cons]
+      cases e : x.limited <;> simp only [Filled.slips, Filled.extra, e, Bool.false_eq_true, ite_false, ite_true, List.length_cons, List.length_nil] <;> omega
+  have b := bounds os
+  unfold lim at small
+  have eq := w64_inj (by omega) (by omega) same
+  clear small same b
+  induction os with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.flatMap_cons, List.length_append, List.length_cons] at eq
+    have l := (bounds xs).1
+    have off : x.limited = false := by
+      cases e : x.limited
+      · rfl
+      · have two : x.slips.length = 2 := by simp [Filled.slips, Filled.extra, e]
+        omega
+    have one : x.slips = [x.slip] := by simp [Filled.slips, Filled.extra, off]
+    rw [one, List.length_singleton] at eq
+    obtain ⟨e, h⟩ := ih (by omega)
+    rw [List.flatMap_cons, one, e]
+    exact ⟨rfl, List.forall_mem_cons.2 ⟨off, h⟩⟩
+
 /-- The orders book binds owners to the stretch of executed claims following `prior`.
 Its numeric slips are joined to the pool by the digest in the pool's statement. Each signed
 order has its own kernel step in this same transaction, with its actual change of balances. -/
@@ -428,8 +462,8 @@ theorem orders_are_filled (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word
     have eu := Account.vk.inj (Option.some.inj (at_.symm.trans pool))
     subst u
     exact ⟨v, v.after (⟨wide market, wide com, deltasOf d0 asset d1, pr, skip⟩ : Leg P), pool, vk, prev, by rw [final]; simp [get_put], rfl, rfl⟩
-  obtain ⟨tx', market', a, all, ne, good, legs, c1, e1, c2, outs⟩ := signed
-  obtain ⟨-, outs⟩ := List.cons.inj outs
+  obtain ⟨tx', market', a, all, ne, small, good, legs, c1, e1, c2, outs⟩ := signed
+  obtain ⟨count, outs⟩ := List.cons.inj outs
   obtain ⟨t, outs⟩ := List.append_inj outs rfl
   obtain ⟨m, outs⟩ := List.append_inj outs rfl
   obtain ⟨ea, d⟩ := List.cons.inj outs
@@ -441,10 +475,16 @@ theorem orders_are_filled (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word
     apply List.append_cancel_left (as := prior)
     apply chain_eq nb hashed (ChainIn.append.2 ⟨(ChainIn.append.1 hashed).1, c1⟩)
     simpa only [chain, chainFrom_append] using e1
-  obtain ⟨_, _, p, q, ks, _, _, _, okp, f, _, _, _, dg, hin⟩ := pool_leg nb hl hk pools h
-  obtain rfl : ks = all.map Filled.slip := chain_eq nb hin c2 (dg.symm.trans digest)
+  obtain ⟨_, _, p, q, ks, _, _, _, okp, f, _, _, cnt, dg, hin⟩ := pool_leg nb hl hk pools h
+  have ek : ks = all.flatMap Filled.slips := chain_eq nb hin c2 (dg.symm.trans digest)
+  rw [ek] at cnt
+  obtain ⟨plain, off⟩ := cpmm_slips all small (cnt.symm.trans count)
+  rw [ek, plain] at f
   refine ⟨all, poolOf p, poolOf q, ne, okp, ?_, eq, fun left o right position => ?_⟩
-  · simp only [List.map_map] at f
+  · have same : all.map Filled.slip = all.map (fun o => (⟨o.sell, o.amount, o.least, o.paid⟩ : Dg)) :=
+      List.map_congr_left fun o m => by simp [Filled.slip, Filled.how, off o m]
+    rw [same] at f
+    simp only [List.map_map] at f
     exact f
   · have mem : o ∈ all := by rw [position]; exact List.mem_append_right _ List.mem_cons_self
     rw [eq, position, List.map_append, List.map_cons] at ran
@@ -485,25 +525,27 @@ theorem lobSays_of_accepted {t pre post : Dg} {outs : List Word} (h : Lob.Accept
   rw [statementAt_outs _ _ _ len]
   exact h
 
-/-- The signed-orders program emits one block per taker. Its direction is a
-bit, so that block cannot be parsed as a maker or the start of a limit order. -/
-def takerSlip (o : Filled) : Slip := ⟨o.slip, Dg.zero⟩
+/-- The direction bit and the price flag are signed together. The second
+block carries a Q64.64 square-root price, or the low word for a book price. -/
+def takerSlip (o : Filled) : Slip :=
+  ⟨o.slip, if o.limited then ⟨o.lo, o.hi, 0#64, 0#64⟩ else Dg.zero⟩
 
 theorem signed_taker {market : Dg} {a : Word} {o : Filled} (good : o.Good H Q inst market a) :
-    (takerSlip o).blocks = [o.slip] ∧
-    Clmm.orderOf (takerSlip o) = ⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat, none⟩ ∧
-    Lob.opOf (takerSlip o) = .take (o.sell.getLsbD 0) o.amount.toNat o.least.toNat none ∧
+    (takerSlip o).blocks = o.slips ∧ (takerSlip o).Canon ∧
+    Clmm.orderOf (takerSlip o) = ⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat,
+      if o.limited then some (Clmm.two o.lo o.hi) else none⟩ ∧
+    Lob.opOf (takerSlip o) = .take (o.sell.getLsbD 0) o.amount.toNat o.least.toNat (if o.limited then some o.lo.toNat else none) ∧
     Lob.answerOf (takerSlip o) = .paid o.paid.toNat := by
   have h := good.way
   have dir : o.sell = 0#64 ∨ o.sell = 1#64 := by
     have e : o.sell.toNat = 0 ∨ o.sell.toNat = 1 := by omega
     exact e.imp (fun h => BitVec.eq_of_toNat_eq h) (fun h => BitVec.eq_of_toNat_eq h)
-  have one : (takerSlip o).two = false := by
-    rcases dir with d | d <;> simp only [Slip.two, takerSlip, Filled.slip, d] <;> decide
-  have take : Lob.isQuote (takerSlip o).x.a = false := by
-    rcases dir with d | d <;> simp only [takerSlip, Filled.slip, d] <;> decide
-  simp only [Slip.blocks, Clmm.orderOf, Lob.opOf, Lob.answerOf, one, take, Bool.false_eq_true, ite_false]
-  exact ⟨rfl, rfl, rfl, rfl⟩
+  have bits : (takerSlip o).two = o.limited ∧ Lob.isQuote (takerSlip o).x.a = false ∧
+      (takerSlip o).x.a.getLsbD 0 = o.sell.getLsbD 0 := by
+    rcases dir with d | d <;> cases e : o.limited <;>
+      simp only [takerSlip, Filled.slip, Filled.how, Slip.two, d, e] <;> decide
+  simp only [Slip.blocks, Slip.Canon, Clmm.orderOf, Lob.opOf, Lob.answerOf, bits.1, bits.2.1, bits.2.2, Bool.false_eq_true, ite_false]
+  cases e : o.limited <;> simp [takerSlip, Filled.slips, Filled.extra, Filled.slip, Filled.how, e]
 
 /-- Common hypotheses of lane 16. The descriptor list, asset, rates, both
 commitments and both signed gains are those of the account's actual key and leg.
@@ -525,7 +567,7 @@ def SignedTakers (H : Comp) (Q : Asked) (inst tx market prior mid : Dg) (asset :
     mid = chainFrom H prior (os.map fun o => chain H (o.leg tx inst asset))
 
 private theorem flat_signed {os : List Filled} (good : ∀ o ∈ os, o.Good H Q inst market asset) :
-    flat (os.map takerSlip) = os.map Filled.slip := by
+    flat (os.map takerSlip) = os.flatMap Filled.slips := by
   induction os with
   | nil => rfl
   | cons o os ih =>
@@ -540,7 +582,7 @@ theorem TradedVenue.takers (nb : ¬ Book.Broken H Q) {A : Dg → Dg → Dg → L
   obtain ⟨l', t', name, ek, hk, hl, hm, says, g⟩ := v.shown
   obtain ⟨rfl, rfl, _⟩ := provenKey_inj nb v.names hl v.key hk ek
   have acc := v.books name hm S says
-  obtain ⟨tx', market', a, os, ne, good, _, _, e, blocks, outs⟩ := v.signed
+  obtain ⟨tx', market', a, os, ne, _, good, _, _, e, blocks, outs⟩ := v.signed
   obtain ⟨count, outs⟩ := List.cons.inj outs
   obtain ⟨t, outs⟩ := List.append_inj outs rfl
   obtain ⟨m, outs⟩ := List.append_inj outs rfl
@@ -551,8 +593,8 @@ theorem TradedVenue.takers (nb : ¬ Book.Broken H Q) {A : Dg → Dg → Dg → L
   have flatEq := flat_signed good
   refine ⟨os, ⟨ne, good, e⟩, ?_, by rw [flatEq]; exact blocks, ?_⟩
   · intro k mem
-    obtain ⟨o, _, rfl⟩ := List.mem_map.mp mem
-    exact fun _ => rfl
+    obtain ⟨o, m, rfl⟩ := List.mem_map.mp mem
+    exact (signed_taker (good o m)).2.1
   · rw [flatEq, ← d, ← count, ← g.lamports, ← g.amount, ← g.before, ← g.after, ← g.terms]
     exact acc
 
