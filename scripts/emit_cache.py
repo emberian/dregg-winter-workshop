@@ -243,11 +243,9 @@ COMMANDS = {
     "panzk/zklean-vaultfloor": "3592f7dfa6294b7a96874fc2",
     "panzk/zklean-word-ratchet": "96e41739c419a8ee795a35fc",
     "panzk/zklean-vkrefine": "291a6675fdc79e0eb406c9ba",
-    "panzk/recorded-shapes": "b4f3b457fba1ae7c8223185d",
     "panzk/recorded-children": "cd6c12b8718df3cf1f49d466",
     "panzk/recorded-rooms": "d1ceb87b22642177b55a2468",
     "panzk/recorded-custody": "73cdb180bde5a13f79195ede",
-    "panzk/verifier": "c80eea94fb6045413d1360e1",
     "panzk/recorded-fold": "31538781294037f33db82e24",
     "panzk/verifier-fold": "f16a3d42a63eb077b7ce4b62",
     "panzk/recorded-hiding": "750a61838d32a980f0bd86b9",
@@ -298,6 +296,30 @@ def rust_versions():
     return [subprocess.check_output([tool, "-vV"], timeout=10, text=True) for tool in ("rustc", "cargo")]
 
 
+def reviewed_command(job):
+    """Allow only the reviewed shell and its declared input families.
+    The complete row, including every selector, still enters the job key."""
+    name = job["name"]
+    d, target, args = job["row"][2:5]
+    if name == "panzk/recorded-shapes":
+        prefix = "-- @OUT@/panzk/crates/panzk-zkvm/artifacts "
+        if (d != "." or target != "cargo run --locked -q --profile test -p panzk-zkvm --example record_shapes"
+                or not args.startswith(prefix)):
+            return False
+        selectors = set(args[len(prefix):].split(" "))
+        if not selectors <= {"fp", "verifier", "legs", "general-ladder", "general-dealer", "general-gauge", "root-clearing"}:
+            return False
+        return ("root-clearing" not in selectors or "panzk/root-clearing-book" in job["deps"]) and (
+            not any(s.startswith("general-") for s in selectors) or "panzk/general-venue" in job["deps"])
+    if name == "panzk/verifier":
+        prefix = """sh -c 'lake build -q panzk-verifier-emit && .lake/build/bin/panzk-verifier-emit "$1" """
+        return bool(d == "panzk/lean" and args == "@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier"
+                    and "panzk/recorded-shapes" in job["deps"] and target.startswith(prefix)
+                    and re.fullmatch(r'''"\$1/[A-Za-z0-9_-]+"(?: "\$1/[A-Za-z0-9_-]+")*' emit''', target[len(prefix):]))
+    command = "\t".join((d, target, args))
+    return COMMANDS.get(name) == hashlib.sha256(command.encode()).hexdigest()[:24]
+
+
 def key(job, records, results, graph):
     name, cmd = job["name"], job["command"]
     inputs = [1, PLATFORM, job["row"]]
@@ -320,8 +342,7 @@ def key(job, records, results, graph):
     if "gzip" in cmd:
         inputs.append(source(shutil.which("gzip") or "gzip"))
     if job["kind"] == "cmd":
-        command = "\t".join(job["row"][2:5])
-        if COMMANDS.get(name) != hashlib.sha256(command.encode()).hexdigest()[:24]:
+        if not reviewed_command(job):
             raise ValueError("unlisted shell or runtime inputs")
         if name == "panzk/zolean-genesis":
             prefix = Path(subprocess.check_output(["lean", "--print-prefix"], cwd=job["dir"], text=True).strip())

@@ -330,6 +330,21 @@ mod tests {
             self.assertIn("1 verified in place", again)
             self.assertNotIn("lake build", again)
 
+    def test_recording_selectors_require_reviewed_inputs(self):
+        from emit_cache import reviewed_command
+        def approved(name, folder, target, args, *deps):
+            return reviewed_command(dict(name=name, row=[name, "cmd", folder, target, args], deps=set(deps)))
+        target = "cargo run --locked -q --profile test -p panzk-zkvm --example record_shapes"
+        args = "-- @OUT@/panzk/crates/panzk-zkvm/artifacts fp verifier legs general-ladder general-dealer general-gauge root-clearing"
+        deps = ("panzk/general-venue", "panzk/root-clearing-book")
+        self.assertTrue(approved("panzk/recorded-shapes", ".", target, args, *deps))
+        self.assertFalse(approved("panzk/recorded-shapes", ".", target, args, deps[0]))
+        self.assertFalse(approved("panzk/recorded-shapes", ".", target, args + " other", *deps))
+        target = """sh -c 'lake build -q panzk-verifier-emit && .lake/build/bin/panzk-verifier-emit "$1" "$1/small" "$1/general_dealer"' emit"""
+        args = "@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier"
+        self.assertTrue(approved("panzk/verifier", "panzk/lean", target, args, "panzk/recorded-shapes"))
+        self.assertFalse(approved("panzk/verifier", "panzk/lean", target.replace("small", "../other"), args, "panzk/recorded-shapes"))
+
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
         for value in ["old", "new"]:
