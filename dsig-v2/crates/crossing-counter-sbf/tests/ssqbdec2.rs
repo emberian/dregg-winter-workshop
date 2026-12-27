@@ -20,7 +20,7 @@ use dsig_solana_wire::bridge_vault::{
 use dsig_solana_wire::field::Ext3 as E;
 use dsig_solana_wire::keccak::HostKeccak256;
 use dsig_solana_wire::ssqbdec2::{
-    self, Error, Frame, PROOF_PREFIX, WiredCircuit, WiredCircuitBuilder, WiredConfig,
+    self, Error, Frame, PROOF_PREFIX, WiredCircuit, WiredConfig, decode_rows,
     WiredProverKey,
 };
 use litesvm::LiteSVM;
@@ -188,88 +188,8 @@ fn run_all_cranks(
     Ok(cus)
 }
 
-/// Build a test-only non-deterministic witness-checked `2^k`-gate sparse-wired circuit
-/// (independent of any runtime statement, fixed ONCE at keygen):
-/// - bit-decomposes public frame word 0 into 64 Boolean advice wires (`b * (b + 1) == 0`),
-/// - runs `2^k` sparse-wired `K192` gates absorbing all 32 `RootPublicFrame` words + bit gadgets
-///   into a nonlinear digest `H(frame)`,
-/// - allocates a non-deterministic private `K192` witness wire `priv_w` and asserts
-///   `priv_w * H(frame) + TARGET == 0` (`s_out = 0`), so empty advice (`eval_witness(&frame, &[])`)
-///   or a non-Boolean bit (`b = 2`) UNCONDITIONALLY fails `Error::Gate`!
-struct TestWitnessCircuit {
-    builder: WiredCircuitBuilder,
-    circuit: WiredCircuit,
-    w0_bits: [u32; 64],
-    digest_wire: u32,
-    priv_wire: u32,
-    target: E,
-}
-
-impl TestWitnessCircuit {
-    fn new(cfg: WiredConfig) -> Self {
-        let mut b = WiredCircuitBuilder::new(cfg.k);
-        let n = 1usize << cfg.k;
-        let w0_bits = b.decompose_word_64(0);
-        let bit_and = b.add_bit_and(w0_bits[0], w0_bits[1]);
-        let mut state = b.add_k192_gate(
-            WiredCircuitBuilder::ONE_WIRE,
-            bit_and,
-            0,
-            1,
-            E([0x517c_c1b7_2722_0a95, 7, 11]),
-            true,
-        );
-        for i in 0..32u32 {
-            state = b.add_k192_gate(state, state, i, (i + 13) % 32, E([u64::from(i) + 7, 1, 0]), true);
-        }
-        let mut prev = state;
-        while b.next_wire() + 6 <= n {
-            let step = b.next_wire() as u32;
-            let frame_w = step & 31;
-            let far_w = 34 + ((step.wrapping_mul(2654435761)) as usize % (b.next_wire() - 34)) as u32;
-            prev = b.add_k192_gate(
-                prev,
-                prev,
-                frame_w,
-                far_w,
-                E([u64::from(step) ^ 0xdead_beef, u64::from(step), 3]),
-                true,
-            );
-        }
-        let digest_wire = prev;
-        let priv_wire = b.add_advice();
-        let target = E([0x9e37_79b9_7f4a_7c15, 0xfeed_face_cafe_babe, 17 + u64::from(cfg.k)]);
-        // Assert: priv_w * H(frame) + target == 0  (requires non-deterministic witness priv_w = target / H(frame))
-        b.add_assert(
-            priv_wire,
-            digest_wire,
-            WiredCircuitBuilder::ZERO_WIRE,
-            target,
-            E::ZERO,
-            E::ZERO,
-        );
-        let circuit = b.clone().finish(cfg).unwrap();
-        Self {
-            builder: b,
-            circuit,
-            w0_bits,
-            digest_wire,
-            priv_wire,
-            target,
-        }
-    }
-
-    fn honest_advice(&self, frame: &Frame) -> Vec<(u32, E)> {
-        let word0 = u64::from_le_bytes(frame[0..8].try_into().unwrap());
-        let mut advice = Vec::with_capacity(65);
-        WiredCircuitBuilder::push_word_bits_advice(&mut advice, &self.w0_bits, word0);
-        let pre = self.builder.eval_witness(frame, &advice);
-        let h_val = pre[self.digest_wire as usize];
-        let priv_val = self.target * h_val.inverse();
-        advice.push((self.priv_wire, priv_val));
-        advice
-    }
-}
+#[path = "../../dsig-solana-wire/tests/ssqbdec2/fixture.rs"]
+mod fixture;
 
 #[test]
 fn ssqbwir1_honest_settle_vault_node_and_negative_controls() {
@@ -284,9 +204,9 @@ fn ssqbwir1_honest_settle_vault_node_and_negative_controls() {
 
     // Test both even k = 10 (1,024 gates, 6 fold2 stages) and odd k = 11 (2,048 gates, 6 fold2 + 1 tail1 stage)!
     for k in [10u32, 11u32] {
-        let cfg = WiredConfig::for_k(k);
         let t_key = Instant::now();
-        let tc = TestWitnessCircuit::new(cfg);
+        let tc = fixture::Fixture::load(k);
+        let cfg = tc.circuit.cfg;
         let key = WiredProverKey::new_with(&FastSha256, tc.circuit.clone()).unwrap();
         let key_ms = t_key.elapsed().as_millis();
 
@@ -406,25 +326,24 @@ fn ssqbwir1_honest_settle_vault_node_and_negative_controls() {
         };
         let frame: Frame = stmt.to_bytes();
         let advice = tc.honest_advice(&frame);
-        let builder = &tc.builder;
 
         // Negative control 0a: empty advice (forging without private witness) MUST FAIL!
-        let forged_empty = builder.eval_witness(&frame, &[]);
+        let forged_empty = key.circuit.eval_witness(&frame, &[]).unwrap();
         assert!(matches!(key.circuit.check_witness(&frame, &forged_empty), Err(Error::Gate(_))));
         // Negative control 0b: non-Boolean bit value (2) MUST FAIL `b*(b+1)=0`!
         let mut non_bool = advice.clone();
         for (w, v) in &mut non_bool {
-            if *w == tc.w0_bits[0] {
+            if *w == tc.bit_wires[0] {
                 *v = E([2, 0, 0]);
             }
         }
         assert!(matches!(
-            key.circuit.check_witness(&frame, &builder.eval_witness(&frame, &non_bool)),
+            key.circuit.check_witness(&frame, &key.circuit.eval_witness(&frame, &non_bool).unwrap()),
             Err(Error::Gate(_))
         ));
 
         // Build honest witness and prove!
-        let witness_v = builder.eval_witness(&frame, &advice);
+        let witness_v = key.circuit.eval_witness(&frame, &advice).unwrap();
         let t_prove = Instant::now();
         let payload = key.prove_with(&FastSha256, &frame, &witness_v).unwrap();
         let prove_ms = t_prove.elapsed().as_millis();
@@ -647,15 +566,15 @@ fn benchmark_wired_decider_vs_lastproof() {
     svm.airdrop(&payer.pubkey(), 20_000_000_000).unwrap();
 
     for k in [10u32, 14u32, 17u32, 18u32] {
-        let cfg = WiredConfig::for_k(k);
         let frame: Frame = core::array::from_fn(|i| (i.wrapping_mul(37).wrapping_add(k as usize)) as u8);
         let t_key = Instant::now();
-        let tc = TestWitnessCircuit::new(cfg);
+        let tc = fixture::Fixture::load(k);
+        let cfg = tc.circuit.cfg;
         let key = WiredProverKey::new_with(&FastSha256, tc.circuit.clone()).unwrap();
         let key_s = t_key.elapsed().as_secs_f64();
 
         let advice = tc.honest_advice(&frame);
-        let witness_v = tc.builder.eval_witness(&frame, &advice);
+        let witness_v = key.circuit.eval_witness(&frame, &advice).unwrap();
         let t_prove = Instant::now();
         let payload = key.prove_with(&FastSha256, &frame, &witness_v).unwrap();
         let prove_s = t_prove.elapsed().as_secs_f64();

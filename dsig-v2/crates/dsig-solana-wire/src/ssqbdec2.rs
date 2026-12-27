@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Host prover, circuit builder, and verifier for `SolanaLift.Decider.WiredSpec` (`SSQBWIR1`):
+//! Host prover, table evaluator, and verifier for `SolanaLift.Decider.WiredSpec` (`SSQBWIR1`):
 //! sparse-wired `2^k`-gate (`10 <= k <= 18`) `GF(2^192)` `MosaicPCS` circuits with PlonK
 //! copy-constraint wiring, unconditional binary quotient-tree grand product, direct 32-word
 //! `RootPublicFrame` binding, and 16-coset streaming Novel-Basis BaseFold (`O(2^k)` RAM!).
@@ -856,229 +856,104 @@ pub struct WiredProverKey {
     pub key_id: Digest,
 }
 
-/// Ergonomic builder for sparse-wired `2^k`-gate `GF(2^192)` circuits.
-/// Wires `0..32` are bound to the 32 LE `u64` words of `RootPublicFrame`;
-/// wire `32` is pinned to `0` and wire `33` is pinned to `1`.
-#[derive(Clone)]
-pub struct WiredCircuitBuilder {
-    k: u32,
-    n: usize,
-    addr_a: Vec<u32>,
-    addr_b: Vec<u32>,
-    addr_c: Vec<u32>,
-    k_const: Vec<E>,
-    s_out: Vec<E>,
-    q_a: Vec<E>,
-    q_c: Vec<E>,
-    next_row: usize,
-}
+/// One record of SolanaLift.Decider.Wired.Rows, in row-major order.
+/// The three W addresses precede the four tower coefficients K, S, qA, qC.
+pub type WiredRow = ([u32; 3], [E; 4]);
 
-impl WiredCircuitBuilder {
-    pub const ZERO_WIRE: u32 = 32;
-    pub const ONE_WIRE: u32 = 33;
-
-    pub fn new(k: u32) -> Self {
-        assert!((MIN_K..=MAX_K).contains(&k));
-        let n = 1usize << k;
-        let mut b = Self {
-            k,
-            n,
-            addr_a: vec![Self::ZERO_WIRE; n],
-            addr_b: vec![Self::ZERO_WIRE; n],
-            addr_c: vec![Self::ZERO_WIRE; n],
-            k_const: vec![Z; n],
-            s_out: vec![Z; n],
-            q_a: vec![Z; n],
-            q_c: vec![Z; n],
-            next_row: 34, // 0..32 public frame, 32 = ZERO, 33 = ONE
-        };
-        // Row 32 asserts W[32] == 0: 0*0 + 0 + 0 + 1*W[32] + 0 = 0
-        b.s_out[32] = U;
-        // Row 33 asserts W[33] == 1: 0*0 + 0 + 0 + 1*W[33] + 1 = 0
-        b.s_out[33] = U;
-        b.k_const[33] = U;
-        b
+pub fn decode_rows(bytes: &[u8]) -> Result<Vec<WiredRow>, Error> {
+    const SIZE: usize = 3 * 4 + 4 * 24;
+    if bytes.len() % SIZE != 0 {
+        return Err(Error::Layout);
     }
-
-    pub fn next_wire(&self) -> usize {
-        self.next_row
-    }
-
-    /// Add a gate row computing `W[r] = A*B + q_a*A + q_c*C + k_const` (when `s_out = 1`),
-    /// or asserting `A*B + q_a*A + q_c*C + k_const = 0` (when `s_out = 0`). Returns row index `r`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_row(
-        &mut self,
-        a: u32,
-        b: u32,
-        c: u32,
-        k_const: E,
-        s_out: E,
-        q_a: E,
-        q_c: E,
-    ) -> u32 {
-        let r = self.next_row;
-        assert!(r < self.n, "circuit exceeded 2^{} rows", self.k);
-        self.addr_a[r] = a;
-        self.addr_b[r] = b;
-        self.addr_c[r] = c;
-        self.k_const[r] = k_const;
-        self.s_out[r] = s_out;
-        self.q_a[r] = q_a;
-        self.q_c[r] = q_c;
-        self.next_row += 1;
-        r as u32
-    }
-
-    /// Add a fused multiply-add gate `W[r] = W[a]*W[b] + q_a*W[a] + q_c*W[c] + k_const`.
-    pub fn add_fma(&mut self, a: u32, b: u32, c: u32, k_const: E, q_a: E, q_c: E) -> u32 {
-        self.add_row(a, b, c, k_const, U, q_a, q_c)
-    }
-
-    /// Add a pure linear gate `W[r] = q_a*W[a] + q_c*W[c] + k_const` (wires `b` to `ZERO_WIRE`).
-    pub fn add_lin(&mut self, a: u32, c: u32, k_const: E, q_a: E, q_c: E) -> u32 {
-        self.add_row(a, Self::ZERO_WIRE, c, k_const, U, q_a, q_c)
-    }
-
-    /// Add an assertion row `W[a]*W[b] + q_a*W[a] + q_c*W[c] + k_const == 0` (`s_out = 0`).
-    pub fn add_assert(&mut self, a: u32, b: u32, c: u32, k_const: E, q_a: E, q_c: E) -> u32 {
-        self.add_row(a, b, c, k_const, Z, q_a, q_c)
-    }
-
-    /// Add an unconstrained non-deterministic advice/witness wire (returns its row index `r`).
-    pub fn add_advice(&mut self) -> u32 {
-        self.add_row(Self::ZERO_WIRE, Self::ZERO_WIRE, Self::ZERO_WIRE, Z, Z, Z, Z)
-    }
-
-    /// Assert that `W[wire]` is Boolean (`W[wire] * W[wire] + W[wire] == 0` in characteristic 2,
-    /// forcing `W[wire] ∈ {0, 1}` inside `GF(2^192)`).
-    pub fn add_bit_assert(&mut self, wire: u32) -> u32 {
-        self.add_assert(wire, wire, Self::ZERO_WIRE, Z, U, Z)
-    }
-
-    /// Assert equality `W[a] == W[c]` (`W[a] + W[c] == 0` in characteristic 2).
-    pub fn add_eq_assert(&mut self, a: u32, c: u32) -> u32 {
-        self.add_assert(a, Self::ZERO_WIRE, c, Z, U, U)
-    }
-
-    /// Compute bitwise AND `W[r] = W[a] * W[b]` on Boolean wires.
-    pub fn add_bit_and(&mut self, a: u32, b: u32) -> u32 {
-        self.add_fma(a, b, Self::ZERO_WIRE, Z, Z, Z)
-    }
-
-    /// Compute bitwise XOR `W[r] = W[a] + W[b]` on Boolean wires.
-    pub fn add_bit_xor(&mut self, a: u32, b: u32) -> u32 {
-        self.add_lin(a, b, Z, U, U)
-    }
-
-    /// Bit-decompose a 64-bit `GF2_64` word wire `word_wire` into 64 private advice bit wires
-    /// constrained by `b[i] * (b[i] + 1) == 0` and linearly packed `Σ_{i=0}^{63} (2^i) * b[i] == W[word_wire]`
-    /// (in the Wiedemann tower basis `e_i = Ext3([1 << i, 0, 0])`).
-    /// Returns the 64 bit wire indices `bits[0..64]` whose values must be supplied in `advice`.
-    pub fn decompose_word_64(&mut self, word_wire: u32) -> [u32; 64] {
-        let mut bits = [0u32; 64];
-        for b in &mut bits {
-            let w = self.add_advice();
-            self.add_bit_assert(w);
-            *b = w;
-        }
-        // Pack 2 bits per linear row into 32 pair sums, then sum into `word_wire`.
-        let mut acc = Self::ZERO_WIRE;
-        for i in 0..64usize {
-            let coeff = E([1u64 << i, 0, 0]);
-            acc = self.add_lin(acc, bits[i], Z, U, coeff);
-        }
-        self.add_eq_assert(acc, word_wire);
-        bits
-    }
-
-    /// Lower a 4-input `K192` arithmetic gate `[sv] V = r0*r1 + r2 + r3 + kappa` (in Wiedemann
-    /// tower basis; callers lowering polynomial-basis `Dsig.LastProof.Wired` `kappa: u64` constants
-    /// must convert via `semvm::machine::to_tower` before constructing `E([tower_u64, 0, 0])`)
-    /// into 1 or 2 `SSQBWIR1` rows. Returns the output wire when `sv = true`, or assertion row
-    /// when `sv = false`.
-    pub fn add_k192_gate(
-        &mut self,
-        r0: u32,
-        r1: u32,
-        r2: u32,
-        r3: u32,
-        kappa: E,
-        sv: bool,
-    ) -> u32 {
-        if r3 == Self::ZERO_WIRE {
-            self.add_row(r0, r1, r2, kappa, if sv { U } else { Z }, Z, U)
-        } else {
-            let sum = self.add_lin(r2, r3, kappa, U, U);
-            self.add_row(r0, r1, sum, Z, if sv { U } else { Z }, Z, U)
-        }
-    }
-
-    /// Helper: append the 64 Boolean advice assignments for a `u64` word returned by [`Self::decompose_word_64`].
-    pub fn push_word_bits_advice(advice: &mut Vec<(u32, E)>, bits: &[u32; 64], word: u64) {
-        for (i, &w) in bits.iter().enumerate() {
-            advice.push((w, if (word >> i) & 1 != 0 { U } else { Z }));
-        }
-    }
-
-    /// Finalize into a `WiredCircuit` with exact bijection cycle decomposition `sigma[0..4N]`.
-    pub fn finish(self, cfg: WiredConfig) -> Result<WiredCircuit, Error> {
-        if !cfg.ok() || cfg.k != self.k {
-            return Err(Error::Config);
-        }
-        let n = self.n;
-        let mut buckets: Vec<Vec<u32>> = (0..n).map(|w| vec![w as u32]).collect();
-        for r in 0..n {
-            buckets[self.addr_a[r] as usize].push((n + r) as u32);
-            buckets[self.addr_b[r] as usize].push((2 * n + r) as u32);
-            buckets[self.addr_c[r] as usize].push((3 * n + r) as u32);
-        }
-        let mut sigma = vec![0u32; 4 * n];
-        for cycle in buckets {
-            let len = cycle.len();
-            for i in 0..len {
-                sigma[cycle[i] as usize] = cycle[(i + 1) % len];
-            }
-        }
-        let mut s_gate = Vec::with_capacity(4 * n);
-        s_gate.extend_from_slice(&self.k_const);
-        s_gate.extend_from_slice(&self.s_out);
-        s_gate.extend_from_slice(&self.q_a);
-        s_gate.extend_from_slice(&self.q_c);
-        Ok(WiredCircuit { cfg, sigma, s_gate })
-    }
-
-    /// Evaluate the circuit forward on `frame` and optional advice assignments, returning full `4N` witness `V`.
-    pub fn eval_witness(&self, frame: &Frame, advice: &[(u32, E)]) -> Vec<E> {
-        let n = self.n;
-        let pub_words = frame_pub_table(frame);
-        let mut w = vec![Z; n];
-        w[..32].copy_from_slice(&pub_words);
-        w[32] = Z;
-        w[33] = U;
-        for &(wire, val) in advice {
-            w[wire as usize] = val;
-        }
-        for r in 34..self.next_row {
-            if self.s_out[r] == U {
-                let a = w[self.addr_a[r] as usize];
-                let b = w[self.addr_b[r] as usize];
-                let c = w[self.addr_c[r] as usize];
-                w[r] = a * b + self.q_a[r] * a + self.q_c[r] * c + self.k_const[r];
-            }
-        }
-        let mut v = vec![Z; 4 * n];
-        v[..n].copy_from_slice(&w);
-        for r in 0..n {
-            v[n + r] = w[self.addr_a[r] as usize];
-            v[2 * n + r] = w[self.addr_b[r] as usize];
-            v[3 * n + r] = w[self.addr_c[r] as usize];
-        }
-        v
-    }
+    Ok(bytes.chunks_exact(SIZE).map(|row| {
+        let reads = core::array::from_fn(|i| u32::from_le_bytes(row[4 * i..4 * i + 4].try_into().unwrap()));
+        let selectors = core::array::from_fn(|i| elem(&row[12 + 24 * i..]));
+        (reads, selectors)
+    }).collect())
 }
 
 impl WiredCircuit {
+    /// Transpose a complete Lean row table, including the public, constant
+    /// and padding rows. No rows or coefficients are inferred by the loader.
+    pub fn from_rows(cfg: WiredConfig, rows: &[WiredRow]) -> Result<Self, Error> {
+        if !cfg.ok() {
+            return Err(Error::Config);
+        }
+        let n = cfg.num_rows();
+        if rows.len() != n {
+            return Err(Error::Layout);
+        }
+        let mut sigma: Vec<u32> = (0..cfg.num_cells() as u32).collect();
+        let mut s_gate = vec![Z; cfg.num_cells()];
+        // Prepending reads in reverse order gives W -> A/B/C in increasing
+        // row order -> W, including repeated reads in the same row.
+        for (r, (reads, selectors)) in rows.iter().enumerate().rev() {
+            for (j, &wire) in reads.iter().enumerate().rev() {
+                let site = (j + 1) * n + r;
+                if wire as usize >= n {
+                    return Err(Error::Wiring(site));
+                }
+                sigma.swap(wire as usize, site);
+            }
+            for (j, &value) in selectors.iter().enumerate() {
+                s_gate[j * n + r] = value;
+            }
+        }
+        Ok(Self { cfg, sigma, s_gate })
+    }
+
+    /// Evaluate a forward table. S=0 rows retain their supplied advice
+    /// (zero by default). Assertions are checked separately by check_witness.
+    pub fn eval_witness(&self, frame: &Frame, advice: &[(u32, E)]) -> Result<Vec<E>, Error> {
+        if !self.cfg.ok() {
+            return Err(Error::Config);
+        }
+        let n = self.cfg.num_rows();
+        if self.sigma.len() != 4 * n || self.s_gate.len() != 4 * n {
+            return Err(Error::Layout);
+        }
+        let mut source = vec![usize::MAX; 3 * n];
+        for w in 0..n {
+            let mut p = self.sigma[w] as usize;
+            while p != w {
+                if !(n..4 * n).contains(&p) || source[p - n] != usize::MAX {
+                    return Err(Error::Wiring(p));
+                }
+                source[p - n] = w;
+                p = self.sigma[p] as usize;
+            }
+        }
+        let mut v = vec![Z; 4 * n];
+        v[..32].copy_from_slice(&frame_pub_table(frame));
+        for &(wire, value) in advice {
+            let w = wire as usize;
+            if !(32..n).contains(&w) || self.s_gate[n + w] != Z {
+                return Err(Error::Layout);
+            }
+            v[w] = value;
+        }
+        for r in 0..n {
+            let s = self.s_gate[n + r];
+            if s == Z {
+                continue;
+            }
+            let [i, j, l] = [source[r], source[n + r], source[2 * n + r]];
+            // The zero constant row reads its own initially zero value.
+            if s != U || r < 32 || [i, j, l].into_iter().any(|w| w >= r && !(r == 32 && w == r)) {
+                return Err(Error::Layout);
+            }
+            v[r] = v[i] * v[j] + self.s_gate[2 * n + r] * v[i]
+                + self.s_gate[3 * n + r] * v[l] + self.s_gate[r];
+        }
+        for (p, &w) in source.iter().enumerate() {
+            if w >= n {
+                return Err(Error::Wiring(n + p));
+            }
+            v[n + p] = v[w];
+        }
+        Ok(v)
+    }
+
     /// Build `S_perm` (`4N` elements): `S_perm[p] = towerWordElem(sigma[p])`.
     pub fn s_perm(&self) -> Vec<E> {
         self.sigma.iter().map(|&p| tower_word(p as u64)).collect()
@@ -1906,6 +1781,10 @@ pub fn verify(hash: Sha256, pinned_key: Digest, frame: &Frame, p: &[u8]) -> Resu
 }
 
 #[cfg(test)]
+#[path = "../tests/ssqbdec2/fixture.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1931,69 +1810,24 @@ mod tests {
         }
     }
 
-    /// Test-only non-deterministic witness-checked circuit exercising:
-    /// - 64-bit word decomposition with Boolean constraints `b * (b + 1) == 0`,
-    /// - private non-deterministic advice wires (`add_advice`),
-    /// - `Dsig.LastProof.Wired` `K192` arithmetic gates (`add_lastproof_gate`),
-    /// - final zero-output assertion binding the private witness computation to `RootPublicFrame`,
-    /// so `eval_witness(&frame, &[])` (with empty advice) CANNOT satisfy the circuit!
-    fn test_witness_checked_circuit(
-        cfg: WiredConfig,
-        frame: &Frame,
-        secret: E,
-    ) -> (WiredCircuitBuilder, WiredCircuit, Vec<(u32, E)>, u32) {
-        let mut b = WiredCircuitBuilder::new(cfg.k);
-        let n = 1usize << cfg.k;
-        // 1. Decompose public frame word 0 into 64 Boolean-constrained private bit wires.
-        let word0 = u64::from_le_bytes(frame[0..8].try_into().unwrap());
-        let w0_bits = b.decompose_word_64(0);
-        // 2. Allocate private non-deterministic witness wire `priv_w` + check a bitwise AND on word0 bits.
-        let priv_w = b.add_advice();
-        let bit_and = b.add_bit_and(w0_bits[0], w0_bits[1]);
-        let mut state = b.add_k192_gate(priv_w, priv_w, bit_and, 1, tower_word(0x517c_c1b7_2722_0a95), true);
-        // 3. Mix all 32 RootPublicFrame words with private witness across sparse-wired K192 gates.
-        for i in 0..32u32 {
-            let next = b.add_k192_gate(state, priv_w, i, (i + 13) % 32, tower_word(u64::from(i) + 7), true);
-            state = next;
-        }
-        let mut prev = state;
-        while b.next_wire() + 4 <= n {
-            let step = b.next_wire() as u32;
-            let frame_w = step & 31;
-            let far_w = 34 + ((step.wrapping_mul(2654435761)) as usize % (b.next_wire() - 34)) as u32;
-            let sq = b.add_k192_gate(prev, prev, frame_w, far_w, tower_word(u64::from(step) ^ 0xdead_beef), true);
-            prev = sq;
-        }
-        // 4. Compute exact target for this honest `(frame, secret)` and pin it via an assertion row
-        //    so any empty-advice or forged frame fails `add_assert` (`s_out = 0`)!
-        let mut advice = Vec::with_capacity(65);
-        WiredCircuitBuilder::push_word_bits_advice(&mut advice, &w0_bits, word0);
-        advice.push((priv_w, secret));
-        let pre_v = b.eval_witness(frame, &advice);
-        let expected_final = pre_v[prev as usize];
-        // Assert: prev + 0 + expected_final == 0  (i.e. W[prev] == expected_final)
-        let _ = b.add_assert(prev, WiredCircuitBuilder::ZERO_WIRE, WiredCircuitBuilder::ZERO_WIRE, expected_final, U, Z);
-        let circuit = b.clone().finish(cfg).unwrap();
-        (b, circuit, advice, w0_bits[0])
-    }
-
     #[test]
     fn wired_prover_and_verifier_end_to_end_even_and_odd_k() {
         let h: Sha256 = crate::keccak::host_keccak256;
         for k in [10u32, 11u32] {
-            let cfg = WiredConfig::for_k(k);
+            let fixture = fixture::Fixture::load(k);
+            let cfg = fixture.circuit.cfg;
             let frame: Frame = core::array::from_fn(|i| (i.wrapping_mul(19).wrapping_add(k as usize)) as u8);
-            let secret = E([0x1234_5678_9abc_def1, 0xfeed_face_cafe_babe, 7 + u64::from(k)]);
-            let (builder, circuit, advice, bit0_wire) = test_witness_checked_circuit(cfg, &frame, secret);
-            let key = WiredProverKey::new(h, circuit).unwrap();
-            let witness = builder.eval_witness(&frame, &advice);
+            let advice = fixture.honest_advice(&frame);
+            let bit0_wire = fixture.bit_wires[0];
+            let key = WiredProverKey::new(h, fixture.circuit).unwrap();
+            let witness = key.circuit.eval_witness(&frame, &advice).unwrap();
             let payload = key.prove(h, &frame, &witness).unwrap();
             assert_eq!(payload.len(), cfg.payload_bytes());
             let ver = verify(h, key.key_id, &frame, &payload).unwrap();
             assert_eq!(ver.key_id, key.key_id);
 
             // Negative control 0a: empty advice (forging without private witness) MUST FAIL!
-            let forged_w = builder.eval_witness(&frame, &[]);
+            let forged_w = key.circuit.eval_witness(&frame, &[]).unwrap();
             assert!(matches!(key.circuit.check_witness(&frame, &forged_w), Err(Error::Gate(_))));
             assert!(matches!(key.prove(h, &frame, &forged_w), Err(Error::Gate(_))));
 
@@ -2004,7 +1838,7 @@ mod tests {
                     *v = E([2, 0, 0]);
                 }
             }
-            let non_bool_w = builder.eval_witness(&frame, &non_bool_advice);
+            let non_bool_w = key.circuit.eval_witness(&frame, &non_bool_advice).unwrap();
             assert!(matches!(key.circuit.check_witness(&frame, &non_bool_w), Err(Error::Gate(_))));
 
             // Negative controls:

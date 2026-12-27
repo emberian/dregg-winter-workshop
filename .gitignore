@@ -1462,6 +1462,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/decider.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/wired_decider.so
+/dsig-v2/crates/dsig-solana-wire/artifacts/ssqbdec2/
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_handlers.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_parity.so
 /dsig-v2/crates/crossing-counter-sbf/artifacts/vault_note_out.so

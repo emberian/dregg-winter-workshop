@@ -411,7 +411,7 @@ pub fn name_along(vault: &Key, way: &[Key]) -> Key {
 /// Bytes of a sealed account before its data.
 pub const SEALED: usize = 64;
 
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 pub fn sealed_data(to: &Key, owner: &Key, data: &[u8]) -> alloc::vec::Vec<u8> {
     [&to[..], owner, data].concat()
 }

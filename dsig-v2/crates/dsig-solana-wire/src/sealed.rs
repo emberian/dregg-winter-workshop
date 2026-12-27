@@ -106,7 +106,7 @@ impl<'a> Outcome<'a> {
         matches!(self, Outcome::Opened { .. } | Outcome::None)
     }
 
-    #[cfg(feature = "std")]
+    #[cfg(any(test, feature = "std"))]
     pub fn write(&self, out: &mut alloc::vec::Vec<u8>) {
         match self {
             Outcome::Clear => out.push(CLEAR),

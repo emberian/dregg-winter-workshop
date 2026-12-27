@@ -6,7 +6,7 @@
 
 #![no_std]
 
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 extern crate alloc;
 
 pub mod blake3;
@@ -32,7 +32,8 @@ pub mod slab;
 pub mod slbc;
 #[cfg(feature = "std")]
 pub mod ssqbdec1;
-#[cfg(feature = "std")]
+// Native hosts already enable dsig-field/std. Keep allocation opt-in for wasm and Solana.
+#[cfg(any(feature = "std", not(any(target_arch = "wasm32", target_os = "solana"))))]
 pub mod ssqbdec2;
 pub mod transcript;
 pub mod vault_floor;

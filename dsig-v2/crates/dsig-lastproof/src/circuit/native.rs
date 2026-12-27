@@ -15,18 +15,15 @@
 
 use super::{Circuit, Gate, PUBLIC, STATEMENT};
 use crate::hashing::{Kind, RATE};
-use dsig_field::keccak::{PI_SRC, RC12, RHO};
 use dsig_solana_wire::field::Ext3 as E;
 use dsig_solana_wire::semvm::machine::{from_tower, to_tower};
-use dsig_solana_wire::ssqbdec2::{Frame, MAX_K, MIN_K, WiredCircuit, WiredCircuitBuilder as Builder, WiredConfig};
+use dsig_solana_wire::ssqbdec2::{Frame, MAX_K, MIN_K, WiredCircuit, WiredConfig, WiredRow, decode_rows};
 use std::collections::{HashMap, HashSet};
 
 const O: E = E::ZERO;
 const I: E = E::ONE;
-const ZERO: u32 = Builder::ZERO_WIRE;
-const ONE: u32 = Builder::ONE_WIRE;
-const Z: E = E([0, 1, 0]);
-const Z2: E = E([0, 0, 1]);
+const ZERO: u32 = 32;
+const ONE: u32 = 33;
 
 fn polynomial(w: u64) -> E {
     E([to_tower(w), 0, 0])
@@ -79,145 +76,218 @@ pub struct NativeRow {
     pub value: E,
 }
 
-struct Emit<'a> {
+// The block order is SolanaLift.Decider.Wired.Rows.nativeBlocks. Local
+// addresses 0..34 name the common prefix. The arguments and outputs follow.
+const INITIAL: usize = 0;
+const PAD: usize = 1;
+const BITS: usize = 2;
+const XOR: usize = 3;
+const PERMUTE: usize = 4;
+const RAW: usize = 5;
+const POLY: usize = 6;
+const TRIPLE: usize = 7;
+const EQUAL: usize = 8;
+const BASIS: usize = 9;
+const PRODUCT: usize = 10;
+
+struct Block {
+    arity: usize,
+    rows: Vec<WiredRow>,
+    parameter: usize,
+}
+
+struct Templates {
+    blocks: [Block; PRODUCT + 16],
+    bit_offsets: [usize; 64],
+    chi: usize,
+}
+
+fn templates() -> &'static Templates {
+    static BLOCKS: std::sync::OnceLock<Templates> = std::sync::OnceLock::new();
+    BLOCKS.get_or_init(|| {
+        let data = include_bytes!("../../../dsig-solana-wire/artifacts/ssqbdec2/native.rows");
+        let mut bytes = data.strip_prefix(b"SSQNAT01").expect("solift/wired-rows header");
+        fn word(bytes: &mut &[u8]) -> usize {
+            let (w, rest) = bytes.split_first_chunk().unwrap();
+            *bytes = rest;
+            u32::from_le_bytes(*w) as usize
+        }
+        let bit_offsets: [usize; 64] = std::array::from_fn(|_| word(&mut bytes));
+        let chi = word(&mut bytes);
+        let blocks = std::array::from_fn(|_| {
+            let (arity, n, parameter) = (word(&mut bytes), word(&mut bytes), word(&mut bytes));
+            let (body, rest) = bytes.split_at(n * 108);
+            bytes = rest;
+            assert!(parameter <= n);
+            Block { arity, rows: decode_rows(body).unwrap(), parameter }
+        });
+        assert!(bytes.is_empty());
+        assert_eq!(blocks[INITIAL].rows.len(), ONE as usize + 1);
+        assert!(bit_offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(bit_offsets.iter().all(|&i| blocks[BITS].rows[i].1[1] == O));
+        assert!(chi <= blocks[PERMUTE].rows.len());
+        Templates { blocks, bit_offsets, chi }
+    })
+}
+
+fn blocks() -> &'static [Block; PRODUCT + 16] {
+    &templates().blocks
+}
+
+struct Trace<'a> {
     visit: Option<&'a mut dyn FnMut(NativeRow)>,
     size: Size,
-    // No storage proportional to the expanded hash trace in size/audit mode.
-    builder: Option<Builder>,
+    // Audit and streaming retain only one block of intermediate values.
+    table: Option<Vec<WiredRow>>,
+    public: [Wire; 32],
+    local: Vec<Wire>,
     advice: Vec<(u32, E)>,
     check: bool,
     bad: Option<usize>,
 }
 
-impl Emit<'_> {
+impl Trace<'_> {
     fn new(cfg: Option<WiredConfig>, check: bool) -> Self {
+        let initial = &blocks()[INITIAL].rows;
         Self {
             visit: None,
-            size: Size { rows: ONE as usize + 1, ..Size::default() },
-            builder: cfg.map(|c| Builder::new(c.k)),
+            size: Size { rows: initial.len(), ..Size::default() },
+            table: cfg.map(|c| {
+                let mut rows = Vec::with_capacity(c.num_rows());
+                rows.extend_from_slice(initial);
+                rows
+            }),
+            public: [NIL; 32],
+            local: Vec::new(),
             advice: Vec::new(),
             check,
             bad: None,
         }
     }
 
-    // A B + qa A + qc C + s W + k = 0. Wire numbers depend only on the shape.
-    #[inline]
-    fn row(&mut self, [a, b, c]: [u32; 3], [k, s, qa, qc]: [E; 4], value: E) -> u32 {
-        let r = self.size.rows;
-        self.size.rows += 1;
-        if let Some(visit) = &mut self.visit {
-            visit(NativeRow { index: r as u32, reads: [a, b, c], selectors: [k, s, qa, qc], value });
+    fn circuit(&mut self, cfg: WiredConfig) -> Result<WiredCircuit, String> {
+        let mut rows = self.table.take().unwrap();
+        if rows.len() > cfg.num_rows() || rows.len() != self.size.rows {
+            return Err("incorrect native table size".into());
         }
-        if let Some(builder) = &mut self.builder {
-            assert_eq!(builder.add_row(a, b, c, k, s, qa, qc) as usize, r);
-        }
-        r as u32
+        rows.resize(cfg.num_rows(), blocks()[PAD].rows[0]);
+        WiredCircuit::from_rows(cfg, &rows).map_err(|err| format!("{err:?}"))
     }
 
-    fn input(&mut self, x: E) -> Wire {
-        let id = self.row([ZERO; 3], [O; 4], x);
-        if self.builder.is_some() {
-            self.advice.push((id, x));
+    // Relocate the emitted reads, substitute the source constant at the
+    // designated position, and evaluate the fixed rows in dependency order.
+    fn run(&mut self, id: usize, args: &[Wire], kappa: E, input: u64) -> &[Wire] {
+        let block = &blocks()[id];
+        assert_eq!(block.arity, args.len());
+        let advice: &[usize] = if id == BITS { &templates().bit_offsets } else { &[] };
+        let mut bit = 0;
+        let first = self.size.rows;
+        self.size.rows += block.rows.len();
+        self.local.clear();
+        self.local.extend_from_slice(args);
+        for (i, &(indices, mut selectors)) in block.rows.iter().enumerate() {
+            let index = (first + i) as u32;
+            let wires = indices.map(|addr| match addr {
+                0..ZERO => self.public[addr as usize],
+                ZERO => NIL,
+                ONE => Wire(ONE, I),
+                _ => self.local[(addr - ONE - 1) as usize],
+            });
+            if i + 1 == block.parameter {
+                selectors[0] = kappa;
+            }
+            let [k, s, qa, qc] = selectors;
+            let [a, b, c] = wires.map(|w| w.1);
+            let mul = |x: E, y: E| {
+                if x == O || y == O { O } else if x == I { y } else if y == I { x } else { x * y }
+            };
+            let result = mul(a, b) ^ mul(qa, a) ^ mul(qc, c) ^ k;
+            let value = if s == I {
+                result
+            } else {
+                if self.check && result != O {
+                    self.bad.get_or_insert(index as usize);
+                }
+                if advice.get(bit) == Some(&i) {
+                    let x = E::from_bit(input >> bit & 1 != 0);
+                    bit += 1;
+                    if self.table.is_some() {
+                        self.advice.push((index, x));
+                    }
+                    x
+                } else {
+                    O
+                }
+            };
+            let reads = wires.map(|w| w.0);
+            if let Some(visit) = &mut self.visit {
+                visit(NativeRow { index, reads, selectors, value });
+            }
+            if let Some(table) = &mut self.table {
+                table.push((reads, selectors));
+            }
+            self.local.push(Wire(index, value));
         }
-        self.size.advice += 1;
-        Wire(id, x)
+        &self.local[args.len()..]
     }
 
     fn bits(&mut self, x: u64) -> Word {
-        self.size.boolean += 64;
-        std::array::from_fn(|i| {
-            let b = x >> i & 1 != 0;
-            let w = self.input(E::from_bit(b)).0;
-            self.row([w, w, ZERO], [O, O, I, O], O);
-            Bit(w, b)
-        })
+        let offsets = &templates().bit_offsets;
+        self.size.boolean += blocks()[BITS].rows.len() - offsets.len();
+        self.size.advice += offsets.len();
+        let output = self.run(BITS, &[], O, x);
+        offsets.map(|i| output[i].bit())
     }
 
     fn xor(&mut self, a: Bit, c: Bit) -> Bit {
         self.size.xor += 1;
-        let v = a.1 ^ c.1;
-        Bit(self.row([a.0, ZERO, c.0], [O, I, I, I], E::from_bit(v)), v)
-    }
-
-    fn chi(&mut self, x: Bit, y: Bit, z: Bit, rc: bool) -> Bit {
-        self.size.chi += 1;
-        let v = x.1 ^ (!y.1 & z.1) ^ rc;
-        Bit(self.row([z.0, y.0, x.0], [E::from_bit(rc), I, I, I], E::from_bit(v)), v)
+        self.run(XOR, &[a.wire(), c.wire()], O, 0)[0].bit()
     }
 
     fn permute(&mut self, state: &mut [Word; 25]) {
         self.size.permutations += 1;
-        for rc in RC12 {
-            let parity: [Word; 5] =
-                std::array::from_fn(|x| std::array::from_fn(|u| (1..5).fold(state[x][u], |p, y| self.xor(p, state[x + 5 * y][u]))));
-            let d: [Word; 5] = std::array::from_fn(|x| std::array::from_fn(|u| self.xor(parity[(x + 4) % 5][u], parity[(x + 1) % 5][(u + 63) % 64])));
-            let rotated: [Word; 25] = std::array::from_fn(|l| {
-                let src = PI_SRC[l];
-                std::array::from_fn(|u| {
-                    let i = (u + 64 - RHO[src] as usize) % 64;
-                    self.xor(state[src][i], d[src % 5][i])
-                })
-            });
-            for (l, lane) in state.iter_mut().enumerate() {
-                for (u, bit) in lane.iter_mut().enumerate() {
-                    let at = |j: usize| rotated[(l + j) % 5 + 5 * (l / 5)][u];
-                    *bit = self.chi(at(0), at(1), at(2), l == 0 && rc >> u & 1 != 0);
-                }
-            }
+        self.size.chi += templates().chi;
+        self.size.xor += blocks()[PERMUTE].rows.len() - templates().chi;
+        let input: Vec<_> = state.as_flattened().iter().map(|b| b.wire()).collect();
+        let out = self.run(PERMUTE, &input, O, 0);
+        for (bit, w) in state.as_flattened_mut().iter_mut().zip(&out[out.len() - 1600..]) {
+            *bit = w.bit();
         }
-    }
-
-    fn lin(&mut self, a: Wire, c: Wire, qa: E, qc: E, k: E) -> Wire {
-        let v = qa * a.1 ^ qc * c.1 ^ k;
-        Wire(self.row([a.0, ZERO, c.0], [k, I, qa, qc], v), v)
     }
 
     fn equal(&mut self, a: Wire, c: Wire) {
-        let r = self.row([a.0, ZERO, c.0], [O, O, I, I], O);
-        if self.check && a.1 != c.1 {
-            self.bad.get_or_insert(r as usize);
-        }
+        self.run(EQUAL, &[a, c], O, 0);
     }
 
     fn pack(&mut self, bits: &Word, raw: bool) -> Wire {
-        // Bit zero has weight one in both bases.
-        let mut acc = Wire(bits[0].0, E::from_bit(bits[0].1));
-        for (i, &Bit(w, b)) in bits.iter().enumerate().skip(1) {
-            let weight = if raw { E([1 << i, 0, 0]) } else { polynomial(1 << i) };
-            let v = if b { acc.1 ^ weight } else { acc.1 };
-            acc = Wire(self.row([acc.0, ZERO, w], [O, I, I, weight], v), v);
-        }
-        self.size.packing += 63;
-        acc
+        let id = if raw { RAW } else { POLY };
+        self.size.packing += blocks()[id].rows.len();
+        *self.run(id, &bits.map(Bit::wire), O, 0).last().unwrap()
     }
 
-    fn triple(&mut self, [a, b, c]: [Wire; 3], k: E) -> Wire {
-        let lo = self.lin(a, b, I, Z, k);
-        self.lin(lo, c, I, Z2, O)
+    fn triple(&mut self, parts: [Wire; 3], k: E) -> Wire {
+        *self.run(TRIPLE, &parts, k, 0).last().unwrap()
     }
 
-    // A zero-product row needs only a linear combination. With a product
-    // there is one C slot, so only a second live addend needs an extra row.
-    fn gate(&mut self, [a, b, c, d]: [Wire; 4], k: E, save: bool) -> Wire {
-        let (a, b, c, qa) = if a.0 == ZERO || b.0 == ZERO {
-            (c, NIL, d, I)
-        } else {
-            let sum = if d.0 == ZERO {
-                c
-            } else if c.0 == ZERO {
-                d
-            } else {
-                self.lin(c, d, I, I, O)
-            };
-            (a, b, sum, O)
-        };
-        let v = a.1 * b.1 ^ qa * a.1 ^ c.1 ^ k;
-        let r = self.row([a.0, b.0, c.0], [k, E::from_bit(save), qa, I], if save { v } else { O });
-        if self.check && !save && v != O {
-            self.bad.get_or_insert(r as usize);
-        }
-        if save { Wire(r, v) } else { NIL }
+    fn product(&mut self, args: [Wire; 4], k: E, save: bool) -> Wire {
+        let [a, b, c, d] = args;
+        let mask = save as usize | (((a.0 == ZERO || b.0 == ZERO) as usize) << 1)
+            | (((c.0 == ZERO) as usize) << 2) | (((d.0 == ZERO) as usize) << 3);
+        let result = *self.run(PRODUCT + mask, &args, k, 0).last().unwrap();
+        if save { result } else { NIL }
+    }
+}
+
+impl Wire {
+    fn bit(self) -> Bit {
+        debug_assert!(self.1 == I || self.1 == O);
+        Bit(self.0, self.1 == I)
+    }
+}
+
+impl Bit {
+    fn wire(self) -> Wire {
+        Wire(self.0, E::from_bit(self.1))
     }
 }
 
@@ -237,7 +307,7 @@ impl Memory<'_> {
         self.words.get(a as usize).copied().unwrap_or(0)
     }
 
-    fn hashes(&mut self, e: &mut Emit) -> Result<(), String> {
+    fn hashes(&mut self, e: &mut Trace) -> Result<(), String> {
         let h = &self.source.hashing;
         let mut state = [[OFF; 64]; 25];
         for (r, row) in (h.base..).zip(h.schedule()) {
@@ -289,7 +359,7 @@ impl Memory<'_> {
         Ok(())
     }
 
-    fn word(&mut self, e: &mut Emit, a: u32) -> Result<Wire, String> {
+    fn word(&mut self, e: &mut Trace, a: u32) -> Result<Wire, String> {
         if let Some(&v) = self.limbs.get(&a) {
             return Ok(v);
         }
@@ -323,7 +393,7 @@ impl Memory<'_> {
         Err(format!("undefined word {a}"))
     }
 
-    fn value(&mut self, e: &mut Emit, a: u32) -> Result<Wire, String> {
+    fn value(&mut self, e: &mut Trace, a: u32) -> Result<Wire, String> {
         if let Some(&w) = self.values.get(&a) {
             return Ok(w);
         }
@@ -335,7 +405,7 @@ impl Memory<'_> {
 }
 
 impl Circuit {
-    fn lower(&self, e: &mut Emit, frame: &Frame, words: &[u64]) -> Result<(), String> {
+    fn lower(&self, e: &mut Trace, frame: &Frame, words: &[u64]) -> Result<(), String> {
         let h = &self.hashing;
         if self.statement.len() > 32 || h.base < 32 {
             return Err("expected the 32-word public layout".into());
@@ -356,19 +426,21 @@ impl Circuit {
             values: HashMap::new(),
             exports: exports.iter().copied().collect(),
         };
+        for (i, bytes) in frame.chunks_exact(8).enumerate() {
+            e.public[i] = Wire(i as u32, E([u64::from_le_bytes(bytes.try_into().unwrap()), 0, 0]));
+        }
         mem.hashes(e)?;
         // Zero and the three public basis values. Row zero must agree with zero.
         mem.values.insert(0, NIL);
         for i in 0..3 {
             mem.limbs.insert(i, NIL);
         }
-        let z = e.lin(NIL, NIL, O, O, Z);
-        let z2 = e.lin(NIL, NIL, O, O, Z2);
+        let [z, z2]: [Wire; 2] = e.run(BASIS, &[], O, 0).try_into().unwrap();
         for (i, w) in [Wire(ONE, I), z, z2].into_iter().enumerate() {
             mem.values.insert(32 * (PUBLIC + i) as u32, w);
         }
         let mut statement = [NIL; super::WORDS];
-        for (i, bytes) in frame.chunks_exact(8).enumerate() {
+        for i in 0..e.public.len() {
             let raw = if let Some(&off) = self.statement.get(i) {
                 let a = self.streams[0].at[off as usize];
                 let bits = mem.bits.get(&a).ok_or("statement is not absorbed")?;
@@ -378,7 +450,7 @@ impl Circuit {
             } else {
                 NIL
             };
-            e.equal(raw, Wire(i as u32, E([u64::from_le_bytes(bytes.try_into().unwrap()), 0, 0])));
+            e.equal(raw, e.public[i]);
         }
         for (i, chunk) in statement.chunks_exact(3).enumerate() {
             let base = (32 * (STATEMENT + i)) as u32;
@@ -402,7 +474,7 @@ impl Circuit {
                 e.size.copies += 1;
                 let parts = [mem.word(e, b)?, mem.word(e, c)?, mem.word(e, d)?];
                 let t = e.triple(parts, k);
-                if left.0 == ZERO && g.sv { t } else { e.gate([left, right, t, NIL], O, g.sv) }
+                if left.0 == ZERO && g.sv { t } else { e.product([left, right, t, NIL], O, g.sv) }
             } else {
                 let (u, v) = if g.cm {
                     e.size.compares += 1;
@@ -410,7 +482,7 @@ impl Circuit {
                 } else {
                     (mem.value(e, c)?, mem.value(e, d)?)
                 };
-                e.gate([left, right, u, v], k, g.sv)
+                e.product([left, right, u, v], k, g.sv)
             };
             if g.sv {
                 let addr = (32 * r) as u32;
@@ -447,7 +519,7 @@ impl Circuit {
     /// Same control flow as materialization. No witness or 4N allocations.
     pub fn native_size(&self) -> Result<Size, String> {
         self.check()?;
-        let mut e = Emit::new(None, false);
+        let mut e = Trace::new(None, false);
         self.lower(&mut e, &[0; 256], &[])?;
         Ok(e.size)
     }
@@ -457,7 +529,7 @@ impl Circuit {
     /// check only and never yields a proof or a receipt.
     pub fn native_audit(&self, frame: &Frame, streams: &[Vec<u64>]) -> Result<Size, String> {
         self.check()?;
-        let mut e = Emit::new(None, true);
+        let mut e = Trace::new(None, true);
         self.lower(&mut e, frame, &self.evaluated_words(streams)?.0)?;
         Ok(e.size)
     }
@@ -467,7 +539,7 @@ impl Circuit {
     /// or proof is allocated. See native_circuit for deployable shapes.
     pub fn native_trace(&self, frame: &Frame, streams: &[Vec<u64>], mut visit: impl FnMut(NativeRow)) -> Result<Size, String> {
         self.check()?;
-        let mut e = Emit::new(None, true);
+        let mut e = Trace::new(None, true);
         e.visit = Some(&mut visit);
         self.lower(&mut e, frame, &self.evaluated_words(streams)?.0)?;
         Ok(e.size)
@@ -476,20 +548,19 @@ impl Circuit {
     /// Compile the fixed circuit independently of the private inputs.
     pub fn native_circuit(&self) -> Result<WiredCircuit, String> {
         let cfg = self.native_size()?.config()?;
-        let mut e = Emit::new(Some(cfg), false);
+        let mut e = Trace::new(Some(cfg), false);
         self.lower(&mut e, &[0; 256], &[])?;
-        e.builder.unwrap().finish(cfg).map_err(|err| format!("{err:?}"))
+        e.circuit(cfg)
     }
 
     /// Translate private stream words into the four columns, with B1 checking
     /// the full assignment including every sigma edge before returning it.
     pub fn native_instance(&self, frame: &Frame, streams: &[Vec<u64>]) -> Result<(WiredCircuit, Vec<E>), String> {
         let cfg = self.native_size()?.config()?;
-        let mut e = Emit::new(Some(cfg), true);
+        let mut e = Trace::new(Some(cfg), true);
         self.lower(&mut e, frame, &self.evaluated_words(streams)?.0)?;
-        let builder = e.builder.unwrap();
-        let v = builder.eval_witness(frame, &e.advice);
-        let c = builder.finish(cfg).map_err(|err| format!("{err:?}"))?;
+        let c = e.circuit(cfg)?;
+        let v = c.eval_witness(frame, &e.advice).map_err(|err| format!("{err:?}"))?;
         c.check_witness(frame, &v).map_err(|err| format!("{err:?}"))?;
         Ok((c, v))
     }

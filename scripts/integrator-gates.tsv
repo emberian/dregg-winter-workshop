@@ -578,6 +578,8 @@ fi-demo	solana-squared-node	lib	-	front::tests faucet::tests confine::tests	ligh
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
 ssq-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec1	-	-	light	-	--nocapture
 ssq-wired-decider	dsig-solana-wire	lib	std	ssqbdec2::	light	-	-
+ssq-wired-decider	dsig-solana-wire	test:ssqbdec2	-	lean_	light	-	-
+ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	benchmark_wired_decider_vs_lastproof	heavy	-	--ignored --exact --nocapture
 ssq-wired-decider	path:dsig-v2/crates/crossing-counter-sbf	test:ssqbdec2	-	ssqbwir1_honest_settle_vault_node_and_negative_controls	light	-	--nocapture
 ssq-wired-decider	solana-squared-node	lib	-	vault_program::tests::four_row_demo_circuit_keys_are_refused_for_custody_vaults	light	-	-
 ssq-studio	panzk-zkvm	lib	-	solana_squared::collection::word_guest::tests::studio_words_match_the_registered_guests	heavy	GATE_GB=16	--exact --nocapture
