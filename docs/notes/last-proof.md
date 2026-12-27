@@ -146,7 +146,7 @@ is a row that copies three. Sixteen rows are public: `1`,
   `CWYZ26_AffineBaseFoldSound` as `verify_opening_sound` does for `GF(2^320)`. One side condition depends on the shape: `TwReg` of the code's
   table, decided by the kernel for folds 5, 4, 4, 3, for the earlier `large` with folds 6, 5, 5, and for the
   recorded rooms in the table below (`TransparentOpeningTwRegShape`).
-* **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment, which `SolanaLift.LastProof.Cap` makes from the rows (`circuitCap`: the fixed words' code on the first round's points and its tree; `capBytes_eq`: the transform and tasks that compute it give those bytes; `fixed_of_cells`: a table with the cells it commits to has `Fixed`).
+* **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment, which `SolanaLift.LastProof.Cap` makes from the rows (`circuitCap`: the fixed words' code on the first round's points and its tree; `capBytes_eq`: the transforms and the hashing on machine words that compute it, `Cap.capBytes`, give those bytes; `fixed_of_cells`: a table with the cells it commits to has `Fixed`).
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
   carry, a public word that is not the statement's, and rows that differ from the committed ones in one address are each stopped by the check meant for
@@ -396,7 +396,8 @@ scripts/emit-all solift/last-proof-custody
 proves one full batch of that room, records its shape, and writes to `dsig-v2/crates/dsig-lastproof/artifacts/` the rows
 (`last_proof.rows`), the program (`last_proof.so`) and the circuit's name (`last_proof.name`), all three of one commitment.
 
-The committing step makes this a job of about 8 minutes. Two machines wrote the same name for the book pinned as `085a247e…`: `8c9a1c3b…c6af`.
+The rows are written by a job of their own, `panzk/last-proof-custody-rows` (8 to 20 s), and the program and the name from them in some 35 s
+on eight threads, 8 GB, nearly all of it the commitment to the circuit's words (`Cap.capBytes`). Two machines wrote the same name for the book pinned as `085a247e…`: `8c9a1c3b…c6af`.
 
 `l1::external::custody::a_custody_batch_settles_by_the_proof_of_its_own_run` settles one batch by it on `vault_node.so` in LiteSVM: a deposit of
 lamports and one of tokens, which go back, past the force window and with no committee. A settlement that a committee approved has not run end to

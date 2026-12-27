@@ -304,7 +304,6 @@ COMMANDS = {
     "dregg/flappy-wasm": "2f6b1716591781d3f5661b15",
     "dregg/hfhss-wire-wasm": "538dfb69863199e6b8021f0b",
     "solift/last-proof": "258110c21b965cef5d03807e",
-    "solift/last-proof-custody": "732a219d2326920fbad498b9",
     "consensus/quorum-fixture": "7bea92556a5c2106b13bbacf",
     "hfhss/wire-wasm": "0ac76b339229775f08199c18",
     "dragons/studio-wasm": "2356b2d64abc1e6144991708",

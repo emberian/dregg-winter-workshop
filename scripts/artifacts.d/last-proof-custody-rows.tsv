@@ -1,0 +1,2 @@
+panzk/last-proof-custody-rows	cmd	panzk/lean	sh -c 'set -e; mkdir -p "$2"; lake build -q ssq-lastproof-emit; .lake/build/bin/ssq-lastproof-emit "$1" custody; mv "$1/lastproof.rows" "$2/last_proof.rows"' sh	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/last_proof/custody @OUT@/dsig-v2/crates/dsig-lastproof/artifacts	dsig-v2/crates/dsig-lastproof/artifacts/last_proof.rows	4	panzk/recorded-custody
+# reviewed-command	panzk/last-proof-custody-rows	059925867946d18803979195
