@@ -255,7 +255,7 @@ class Candidate(unittest.TestCase):
         def run(tmp, lane, base, applied, selected, logs):
             history.append((base, applied, selected))
             return 0, '1/1 Rust module tests ran' if selected == jobs else ''
-        with patch.object(c, 'published', return_value=verified.commit), patch.object(c, 'run_jobs', run):
+        with patch.object(c, 'published', return_value=verified.commit), patch.object(c, 'desk_errors', return_value=''), patch.object(c, 'run_jobs', run):
             rc, reason = c.check(self.scratch, 'name', parent.commit, tree, jobs + [gate], self.scratch)
         self.assertEqual(rc, 0)
         self.assertIn('1/1 Rust', reason)
@@ -266,6 +266,28 @@ class Candidate(unittest.TestCase):
         self.assertEqual(history[0][1].texts([code])[code], edited[code])
         self.assertEqual(history[1], (parent.commit, tree, [gate]))
 
+    def test_known_and_newly_discovered_obsolete_red(self):
+        code = 'a/src/pay.rs'
+        files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': 'mod pay; mod old;',
+                 code: '#[test] fn pay() {}\n', 'a/src/old.rs': 'Old::parse();', ARTS: '# no jobs\n'}
+        base, _ = self.make(files)
+        files.update({'a/src/old.rs': 'Old::from_bytes();', ARTS: 'job\tlean\tp\tgen\t-\ta/a.bin\t4\t-\n'})
+        parent, _ = self.make(files)
+        tree, _ = self.make(files | {code: files[code] + '// edit\n'})
+        jobs, _ = plan(tree, parent.commit, {code})
+        error = 'a/src/old.rs:195:39 error[E0599]: parse'
+        for known, expected in [(error, [parent.commit]), ('', [base.commit, parent.commit])]:
+            asked = []
+            def run(tmp, lane, rev, candidate, selected, logs):
+                asked.append(rev)
+                return (1, error) if rev == base.commit else (0, '1/1 Rust module tests ran')
+            with patch.object(c, 'published', return_value=base.commit), patch.object(c, 'desk_errors', return_value=known), patch.object(c, 'run_jobs', run):
+                status, reason = c.check(self.scratch, 'me', parent.commit, tree, jobs, self.scratch)
+            self.assertEqual(asked, expected)
+            self.assertEqual((status, reason), (0, '1/1 Rust module tests ran'))
+        self.assertIsNone(c.obsolete(base.commit, parent.commit, 'a/src/pay.rs:1:2 error'))
+        self.assertIsNone(c.obsolete(base.commit, parent.commit, error, ('other/',)))
+
     def test_newer_module_needs_emission(self):
         base, _ = self.make({ARTS: '# no jobs\n'})
         files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': 'mod x;',
@@ -273,7 +295,7 @@ class Candidate(unittest.TestCase):
         parent, _ = self.make(files)
         tree, _ = self.make(files | {'a/src/x.rs': files['a/src/x.rs'] + '// edit\n'})
         jobs, _ = plan(tree, parent.commit, {'a/src/x.rs'})
-        with patch.object(c, 'published', return_value=base.commit):
+        with patch.object(c, 'published', return_value=base.commit), patch.object(c, 'desk_errors', return_value=''):
             self.assertEqual(c.rust_base(self.scratch, parent.commit, tree, jobs), (None, 'job'))
 
     def test_quick_limit_and_stable_workspace(self):

@@ -497,6 +497,45 @@ def route(jobs, lane):
     return [pool_cargo(j) if j in candidates else j for j in jobs]
 
 
+def desk_errors(base):
+    """Read compiler diagnostics from desk generations pinned to this emission."""
+    from check import BASE, HOSTS, THERE, ours
+    query = """import json, pathlib, sys
+for path in sorted(pathlib.Path(sys.argv[1]).glob('rust-*-' + sys.argv[2][:9] + '.json'), reverse=True):
+    try:
+        d = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        continue
+    if d.get('commit') == sys.argv[2] and d.get('matched'):
+        if d.get('red'):
+            print(str(d.get('errors', ''))[:8192])
+        break"""
+
+    def read(host):
+        root = BASE if host == 'hbox' else Path(THERE[host]['at'])
+        command = shlex.join(['python3', '-c', query, str(root / 'gens'), base])
+        try:
+            return subprocess.check_output([*HOSTS[host][:-1], command], text=True,
+                                           timeout=5, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return ''
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        return '\n'.join(pool.map(read, [h for h in HOSTS if h == 'hbox' or ours(h)]))
+
+
+def obsolete(base, parent, diagnostic, roots=('',)):
+    """A red in a source superseded on main needs the current candidate."""
+    if not diagnostic:
+        return None
+    changed = set(git('diff', '--no-renames', '--name-only', '-z', base, parent).decode().split('\0'))
+    for path, line in LOC.findall(diagnostic):
+        path = path.removeprefix('/w/dww/').removeprefix('./')
+        if path in changed and path.startswith(roots):
+            return f'{path}:{line}'
+    return None
+
+
 def rust_base(tmp, parent, tree, jobs):
     """Backport the exact delta, never the main-based file contents. Only a
     check can use this commit. The registry gate and push keep their own tree."""
@@ -519,6 +558,10 @@ def rust_base(tmp, parent, tree, jobs):
     if not needed:
         return None, ''
     pending = ', '.join(sorted(needed))
+    if location := obsolete(base, parent, desk_errors(base), roots):
+        say(f'Rust: verified {base[:12]} failed at {location}, changed since. '
+            f'Checking main with keyed emission for {pending}')
+        return None, pending
     delta = patch(tmp, parent, tree.commit)
     files = set(git('diff', '--no-renames', '--name-only', '-z', parent, tree.commit).decode().split('\0')) - {''}
     env = dict(os.environ, GIT_INDEX_FILE=str(tmp / 'verified-index'))
@@ -570,6 +613,13 @@ def check(tmp, lane, parent, tree, jobs, logs):
     if fallback:
         base, applied, note = fallback
         status, reason = run_jobs(tmp, lane, base, applied, builds, logs)
+        # A follower may not have checked the crate yet, or only its library.
+        # Revisit a finished red only when the diagnostic points at stale code.
+        if status == 1 and (location := obsolete(base, parent, reason)):
+            say(f'Rust: {location} changed since {base[:12]}. Checking main with keyed emission for {pending}')
+            main_dir = logs / 'current'
+            main_dir.mkdir()
+            return current(tmp, lane, parent, tree, jobs, main_dir, pending)
         rest = [j for j in jobs if j not in builds]
         if not status and rest:
             main_dir = logs / 'main'
@@ -578,6 +628,10 @@ def check(tmp, lane, parent, tree, jobs, logs):
             if status:
                 reason = main_reason
         return status, ' · '.join(x for x in (reason, note) if x)
+    return current(tmp, lane, parent, tree, jobs, logs, pending)
+
+
+def current(tmp, lane, parent, tree, jobs, logs, pending):
     status, reason = run_jobs(tmp, lane, parent, tree, jobs, logs)
     if status == 2 and pending and ('emission' in reason or 'generated' in reason or "couldn't read" in reason):
         reason += ' (waiting for ' + pending + ')'
