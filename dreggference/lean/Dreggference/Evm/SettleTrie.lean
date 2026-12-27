@@ -32,6 +32,52 @@ theorem memberTrie_eq_stateTrie {st : State} (h : StateInv.NoEmpty st) :
   rw [stateTrie, stateWrites, keep]
   rfl
 
+/-- A path under the ordinary root determines the entire settlement
+read on an EIP-161 state. For inclusion, the checked RLP fields give
+the account word. For absence, the word is empty and the presence bit
+is false. The separation conditions refer only to nodes and addresses
+of this opening and its state. No auxiliary root is required. -/
+theorem settlementRead_of_state_root {st : State} {a : Address} {T P : Node}
+    {leaf : Option (AcctW × Raw)} (ht : StateHolds.Holds T st) (norm : StateInv.NoEmpty st)
+    (wf : Wf true P) (root : rootOf P = rootOf T)
+    (opened : P.get (addrKey a) = some (leaf.map fun (w, s) =>
+      TrieAcct.acctVal w.nonce w.balance s w.code))
+    (sizes : ∀ w s, leaf = some (w, s) →
+      w.nonce < 2 ^ 256 ∧ w.balance < 2 ^ 256 ∧ s.length = 32 ∧ w.code.length = 32)
+    (nodes : ¬ Clash (P.nodes ++ T.nodes)) (keys : ¬ Clash (a.toBytes :: addrBytes st)) :
+    settlementRead st a = (.acct ((leaf.map Prod.fst).getD emptyW), leaf.isSome) := by
+  have top : P.isStub = false := by cases P <;> first | rfl | simp [Node.get] at opened
+  have ref := (refines_of_root wf (canonRoot_wf ht.1 (by decide) (holds_vals ht)) top root).resolve_right nodes
+  have read := TrieCircuit.refines_get ref _ _ opened
+  cases leaf with
+  | none =>
+    have he : (st.get a).isEmpty := by
+      apply Classical.byContradiction
+      intro hn
+      obtain ⟨_, h, _⟩ := ht.2.2.1 a hn
+      rw [read] at h
+      cases h
+    have absent : ¬ AccountExists st a := fun h => (norm.exists_iff a).mp h he
+    simp only [settlementRead, view, acctW_of_isEmpty he, decide_eq_false absent]
+    rfl
+  | some p =>
+    obtain ⟨⟨n, b, c⟩, sr⟩ := p
+    have ne : ¬ (st.get a).isEmpty := by
+      intro he
+      have h := (holds_empty ht he).resolve_right keys
+      rw [read] at h
+      cases h
+    obtain ⟨v, hv, held⟩ := ht.2.2.1 a ne
+    have val : v = TrieAcct.acctVal n b sr c := Option.some.inj (Option.some.inj (hv.symm.trans read))
+    obtain ⟨hn, hb, hs, hc⟩ := sizes _ _ rfl
+    rw [val] at held
+    obtain ⟨en, eb, _, ec⟩ := acctHeld_fields hn hb hs hc held
+    have present := (norm.exists_iff a).mpr ne
+    simp only [settlementRead, view, acctW, en, eb, ec, decide_eq_true present]
+    rfl
+
+#assert_std_axioms settlementRead_of_state_root
+
 private theorem lookup_mem {ws : List (List Nat × Raw)} {k : List Nat} {v : Raw}
     (h : lookW ws k = some v) : (k, v) ∈ ws := by
   induction ws with
@@ -170,5 +216,37 @@ theorem settle_of_trie_replay {child : Frame} {Sc S : State} {x : Frame.Exit}
   obtain ⟨root, nodes, keys⟩ := roots st h
   exact ⟨P, wf, root, by rw [opened]; rfl, nodes, keys⟩
 
+/-- A present empty recipient and a missing one agree on the ordinary
+view and the entire filtered trie. Checking just those would accept
+the wrong touch on both the success and rollback paths. -/
+#tooth empty_word_requires_membership :
+    ∀ child : Frame,
+    let a := child.message.context.recipient
+    let missing := reState ∅ child.checkpoint
+    let present := (∅ : State).setPresent a .nil
+    view present (.acct a) = view ∅ (.acct a) ∧ stateTrie present = stateTrie ∅ ∧
+    (memberTrie present).get (addrKey a) = some (some (acctLeaf .nil)) ∧
+    (memberTrie ∅).get (addrKey a) = some none ∧
+    ¬ SettleAgree child ∅ present (.finished [] missing) ∧
+    ¬ SettleAgree { child with checkpoint := missing } present ∅ (.reverted [] missing) := by
+  intro child a missing present
+  have single : present.toList = [(a, Account.nil)] := rfl
+  have here : present[a]? = some Account.nil := by
+    simp [present, State.setPresent, State.writeAccount]
+  have notThere : ¬ accountExistsAndIsEmpty ∅ a := by
+    intro h
+    have h' : AccountExists ∅ a := h.1
+    simp [AccountExists] at h'
+  have empty : accountExistsAndIsEmpty present a :=
+    ⟨Option.isSome_iff_exists.mpr ⟨_, here⟩, by rw [StateInv.get_of_some here]; exact StateInv.nil_isEmpty⟩
+  refine ⟨?_, ?_, ?_, ?_, fun h => notThere (Iff.mp h empty), fun h => notThere (Iff.mp h empty)⟩
+  · simp only [view, StateInv.get_of_some here, StateInv.get_of_none (show (∅ : State)[a]? = none by rfl)]
+  · rw [stateTrie, stateWrites, single]
+    rfl
+  · simp only [memberTrie, memberWrites, single, List.map_cons, List.map_nil, putAll,
+      Node.put, Option.bind_some, Option.getD_some, get_leaf, ↓reduceIte]
+  · exact get_empty _
+
+#assert_std_axioms empty_word_requires_membership
 #assert_std_axioms memberTrie_eq_stateTrie accountExists_of_open settleAgree_of_open settle_of_trie_replay
 end Dreggference.Evm.Sym
