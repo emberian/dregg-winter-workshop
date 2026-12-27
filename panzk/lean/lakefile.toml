@@ -357,6 +357,12 @@ root = "PolytopeMarginEmit"
 name = "sovereign-mind-emit"
 root = "SovereignMindEmit"
 
+# The lane-18 Mind.vk hiding-child book (PanZk.Zkvm.SovereignBrainBook) and custom two-asset threshold-rebalancer `.slbc`/`.slrn` brains:
+# `lake exe sovereign-brain-emit <sem_vm_dir> <agent_mind_dir>`.
+[[lean_exe]]
+name = "sovereign-brain-emit"
+root = "SovereignBrainEmit"
+
 # The bound opening books (PanZk.Zkvm.FpPcs); the registered q22 parallel book is
 # `lake exe panzk-fp-pcs-emit --positional --parallel DIR 22 190 grammar0.txt,grammar3.txt source.txt`.
 [[lean_exe]]
