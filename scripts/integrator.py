@@ -2288,7 +2288,9 @@ def batch_loop():
                 ensure(e["commit"])
                 diff = changed(e["commit"], pick)
                 if needs_emission(diff) or lacks(pick):
-                    if not S["emit"] and e["commit"] != last and not lacks(e["commit"]):
+                    # A few failed jobs keep only their own readers from an answer: one red recorder had held back every heavy gate for an hour (2026-12-27).
+                    # Many mean that a crate did not compile, and what is built on that says nothing.
+                    if len(S["emit"]) < 10 and e["commit"] != last and not lacks(e["commit"]):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
                         doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(S['emit'])} jobs failed in the last one)")
