@@ -171,6 +171,27 @@ theorem Whole.custody {progs : List (List (VOp bin192))} {C : Circuit} {H : Hash
   · exact (by decide : ∀ i, i < 4 → Shown.custody.order.getD (8 + i) 0 = 11 + i) i hi
   · exact (by decide : ∀ i, i < 20 → Shown.custody.order.getD (12 + i) 0 = 19 + i) i hi
 
+/-- **What the receipt of a `custodySpanBook` circuit says**: identical 32-word `SettleStatementV3` layout
+to `Whole.custody`, with entry region `9` (`rSpanSettle`). -/
+theorem Whole.custodySpan {progs : List (List (VOp bin192))} {C : Circuit} {H : Hashing} {stmt : List Nat} {S : Streams}
+    (h : Whole progs C H stmt S) (hp : Shown.custodySpan.prog C.header ∈ progs) (hC : C.stmt = Shown.custodySpan.order.map (C.header + ·)) :
+    (∀ i, i < 4 → S 0 (C.header + (15 + i)) = BitVec.ofNat 64 (stmt.getD i 0)) ∧
+    (∀ i, i < 4 → S 0 (C.header + (4 + i)) = BitVec.ofNat 64 (stmt.getD (4 + i) 0)) ∧
+    (∀ i, i < 4 → S 0 (C.header + (11 + i)) = BitVec.ofNat 64 (stmt.getD (8 + i) 0)) ∧
+    (∀ i, i < 20 → S 0 (C.header + (19 + i)) = BitVec.ofNat 64 (stmt.getD (12 + i) 0)) ∧
+    S 0 C.header = 9#64 ∧ S 0 (C.header + 1) = 0#64 ∧ S 0 (C.header + 2) = 0#64 ∧ S 0 (C.header + 3) = 4294967296#64 ∧
+    S 0 (C.header + 10) = 0#64 := by
+  obtain ⟨a, b⟩ := h.shown _ hp hC
+  have w : ∀ j i, j < 32 → Shown.custodySpan.order.getD j 0 = i → S 0 (C.header + i) = BitVec.ofNat 64 (stmt.getD j 0) := fun j i hj e => by
+    rw [← e]; exact a j hj
+  refine ⟨fun i hi => w i _ (by omega) ?_, fun i hi => w (4 + i) _ (by omega) ?_, fun i hi => w (8 + i) _ (by omega) ?_,
+    fun i hi => w (12 + i) _ (by omega) ?_, b (0, 9) (by decide), b (1, 0) (by decide), b (2, 0) (by decide), b (3, 2 ^ 32) (by decide),
+    b (10, 0) (by decide)⟩
+  · exact (by decide : ∀ i, i < 4 → Shown.custodySpan.order.getD i 0 = 15 + i) i hi
+  · exact (by decide : ∀ i, i < 4 → Shown.custodySpan.order.getD (4 + i) 0 = 4 + i) i hi
+  · exact (by decide : ∀ i, i < 4 → Shown.custodySpan.order.getD (8 + i) 0 = 11 + i) i hi
+  · exact (by decide : ∀ i, i < 20 → Shown.custodySpan.order.getD (12 + i) 0 = 19 + i) i hi
+
 /-- **A table whose rows hold and whose cells are hashed holds a binary proof that its verifier accepts.** `p` is any number above 81
 below which the numbers are distinct in the field. -/
 theorem whole_of_table (progs : List (List (VOp bin192))) (C : Circuit) (H : Hashing) (hc : C.check progs = true)
@@ -285,6 +306,6 @@ theorem accepted_whole (progs : List (List (VOp bin192))) (C : Circuit) (H : Has
 
 end Accepted
 
-#assert_std_axioms gateAt_ok Whole.shown Whole.custody whole_of_table accepted_whole
+#assert_std_axioms gateAt_ok Whole.shown Whole.custody Whole.custodySpan whole_of_table accepted_whole
 
 end PanZk.Zkvm.LastProofSteps

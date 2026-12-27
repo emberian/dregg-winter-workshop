@@ -108,7 +108,7 @@ theorem result_of_decoded {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ p
   · exact .inr hit
 
 private theorem plan_layout (p : Plan) (hp : p ∈ plans) : Front.Layout p := by
-  have h : p ∈ [plan6, plan7, plan8] ++ [plan9, plan10, plan17, plan18] := hp
+  have h : p ∈ [plan6, plan7, plan8] ++ [plan9, plan10, plan17, plan18, plan19] := hp
   rcases List.mem_append.mp h with s | m
   · exact Sections.single_layout p s
   · exact Front.dimensions p ⟨p, m, rfl⟩
@@ -212,7 +212,7 @@ theorem one_call (p : Plan) (hp : p ∈ [plan6, plan7, plan8]) (cap : ByteArray)
       (totalWeight (OracleView.weight p (circuitName p cap) s.mem.byte) (ending p cap s.mem.byte)))
     (claim : (beforeClose p cap s.mem.byte).elts Front.claim = some (ending p cap s.mem.byte).claim) :
     Installed cap s.mem.byte ∧ Result p cap s.mem.byte := by
-  have plan : p ∈ plans := List.mem_append_left [plan9, plan10, plan17, plan18] hp
+  have plan : p ∈ plans := List.mem_append_left [plan9, plan10, plan17, plan18, plan19] hp
   obtain ⟨loaded, hf⟩ := verifier_accepts p cap (plans_one cap p hp) ha R hro hpc hfr hfp1 hfp2 hrun ok
   exact ⟨loaded, result_of_operands plan H loaded ok hf sent weight claim⟩
 

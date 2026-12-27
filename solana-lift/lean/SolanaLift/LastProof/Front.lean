@@ -68,7 +68,7 @@ def sent (p : Plan) (name : List UInt64) (I : Bytes) : SentH Ext :=
     sentHash p I, rawRows p I, sentHv p I, sentCol p I⟩
 
 /-- Static bounds for the emitted plan. -/
-def Layout (p : Plan) : Prop := 5 ≤ p.k ∧ p.k ≤ 18 ∧ p.nch ≤ 12 ∧
+def Layout (p : Plan) : Prop := 5 ≤ p.k ∧ p.k ≤ 19 ∧ p.nch ≤ 12 ∧
     capBytes p < 2 ^ 32 ∧ proofAt + p.cellsAt + 144 * p.n + 24 + p.bytes < 2 ^ 64 ∧
     rowsAddr p + 24 * (4 * p.k + 20) ≤ 2 ^ 64 ∧ colAddr p + 24 ≤ 2 ^ 64 ∧
     readsAddr p + 24 * (2 * (p.k + 5) + 7) ≤ 2 ^ 64 ∧
@@ -90,7 +90,7 @@ theorem fits (p : Plan) (hp : Layout p) (name : List UInt64) (I : Bytes)
 /-- With or without the columns transcript, the rows are left undisturbed through hashing. -/
 private theorem hash_keeps (E : Env) (I : Bytes) (p : Plan) (σ : VSt) (d : List UInt8)
     (h1 : σ.elts cellsN = some (natToRing 1)) (h0 : σ.elts (cellsN + 24) = some (natToRing 0))
-    (hd : σ.dig = d) (hk : p.k ≤ 18) (hf : colAddr p + 24 ≤ 2 ^ 64)
+    (hd : σ.dig = d) (hk : p.k ≤ 19) (hf : colAddr p + 24 ≤ 2 ^ 64)
     (σ' : VSt) (he : runS (Step.val E I) (hashSteps p) σ = σ') :
     HashVals p I d (hashN p) claim σ (Step.val E I (.part (fParts p) (hashBodyL p cellsN (cellsN + 24) claim (hashN p))) σ) ∧
     (σ'.facts → (Step.val E I (.part (fParts p) (hashBodyL p cellsN (cellsN + 24) claim (hashN p))) σ).facts) ∧

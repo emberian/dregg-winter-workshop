@@ -286,7 +286,7 @@ theorem opening_value {p : Plan} {L : Lay} {c i : Nat} {E : Env} {I : Bytes} {s 
     · exact co j hj
 
 theorem supported_layout (p : Plan) (hp : p ∈ plans) : Front.Layout p := by
-  have h : p ∈ [plan6, plan7, plan8] ++ [plan9, plan10, plan17, plan18] := hp
+  have h : p ∈ [plan6, plan7, plan8] ++ [plan9, plan10, plan17, plan18, plan19] := hp
   rcases List.mem_append.mp h with s | m
   · exact Sections.single_layout p s
   · exact Front.dimensions p ⟨p, m, rfl⟩
@@ -319,7 +319,7 @@ theorem emitted_table {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans
   have layout := supported_layout p hp
   have pos : 0 < p.rounds.length := by
     simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hp
-    rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+    rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
   obtain ⟨_, dig, _, _⟩ := Sections.claim_vals p layout cap I
   have h := opening_value (p := p) (L := layoutOf p) (c := Front.claim) (E := envOf p cap false)
     (I := I) (s := claimState p cap I) (i := p.rounds.length - 1) rfl

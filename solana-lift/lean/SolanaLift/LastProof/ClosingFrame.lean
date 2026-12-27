@@ -55,7 +55,7 @@ theorem checked_columns (p : Plan) (hp : p ∈ plans) (cols : Option (Nat × Nat
     checks q name (fast q name) = true := by
   dsimp only
   simp only [plans, List.mem_cons, List.mem_nil_iff, or_false] at hp
-  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
 
 private theorem fast_eq (p : Plan) (cap : ByteArray) :
@@ -125,7 +125,7 @@ def between (p : Plan) (cap : ByteArray) : List Step :=
 
 theorem layout (p : Plan) (hp : Listed p) : Front.Layout p := by
   obtain ⟨q, hq, he⟩ := hp
-  have hs : q ∈ [plan6, plan7, plan8] ++ [plan9, plan10, plan17, plan18] := hq
+  have hs : q ∈ [plan6, plan7, plan8] ++ [plan9, plan10, plan17, plan18, plan19] := hq
   rcases List.mem_append.mp hs with h | h
   · rw [he]
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at h

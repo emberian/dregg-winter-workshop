@@ -59,7 +59,7 @@ private theorem base_eq {p : Plan} (hp : p ∈ plans) (name : List UInt64) (I : 
     mle (OracleView.weight p name I) x = baseWeight p name I x := by
   have cols : p.cols = none := by
     simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hp
-    rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
   have fit := Front.fits p (supported_layout p hp) name I (by simp [cols])
   have xi : (Front.coins p name I).xi.length = 4 := by
     simp only [Front.coins, coinsXi, List.length_map, List.length_range]

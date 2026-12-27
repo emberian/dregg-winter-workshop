@@ -92,6 +92,53 @@ cores was not measured on a quiet machine.
 `span`. For a breakdown of the bytes at `standard128`, see
 [Where a batch's proof goes](../notes/proof-size.md).
 
+## Settle a custody span
+
+The Rust client can settle several consecutive batches with one LastProof.
+A network's ordinary prover does not select this path automatically. Use
+`solana-squared-runtime` with the `last-proof` feature and a vault that
+[registered the span verifier](monitoring.md) when it opened.
+
+```sh
+scripts/emit-all solift/last-proof-custody-span
+```
+
+In `dsig-v2/crates/dsig-lastproof/artifacts`, register the program built from
+`last_proof_span.so` with the circuit name in `last_proof_span.name`.
+Give `LastProver::new` the text of `wired-19.plan`, the bytes of
+`last_proof_span.rows` and that program's address. Keep the corresponding
+`panzk/crates/panzk-zkvm/artifacts/sem_vm` directory with the prover.
+
+1. Load `fold::Keys` from `sem_vm/verifier` and `CustodySpanBook` from
+   `sem_vm`. Make one child per batch. Close outstanding claims with
+   `ClosingBook` before settlement. A bounced call that still owes a
+   `Stuck` proof cannot settle this way.
+2. Give `closed::custody_span::fold_children` one to 64 children in order.
+   This limit applies to the driver's input list. The receipt commits to
+   the combined transition and carries no batch count.
+3. Construct `CustodySpan` from the root child, the vault and its opening,
+   the ledger before the first batch, the ordered records, the previous
+   inbox chain and the frame's reference slot. Save the chain before the
+   vault closes the records. The room allows up to 256 records, 256 exits
+   and eight committee members. The run must also fit the room's other
+   limits. Obtain approval for the whole statement unless the vault's
+   force window permits the entries alone.
+4. Call `VaultClient::prove_custody_span`, save the returned `LastProof`,
+   then call `VaultClient::settle_custody_span` with the same frame and
+   proof. Reuse those bytes if submission is interrupted. Check the vault
+   head before retrying a settlement whose reply was lost.
+
+The vault advances its settlement counter once. Keep the exits in batch
+order and use the settlement number for claims. The following LiteSVM
+tests print the transaction count, compute units and fees for the whole
+settlement, including any follow-up inbox closes. They exclude deposits
+and later claims. See [measured costs](monitoring.md#what-a-custody-span-costs).
+
+```sh
+cargo test --locked -p solana-squared-runtime --lib --features last-proof -- \
+  l1::external::custody_span::tests:: --include-ignored --nocapture --test-threads=1
+```
+
 ## What a prover can do wrong
 
 The sequencer checks a proof as the committee and Solana do. The worst that one of the operator's provers can do is waste its own lease, and then it is passed over for that batch while others ask. A stranger's lease keeps nobody out. A lease does not get longer by asking again. The operator's own provers say while they are at a proof, and keep it as long as they do, for ten minutes at most: so a proof that takes long on a busy machine is not made twice. `proving` in the sequencer's `/status` has the jobs that provers have in hand.
