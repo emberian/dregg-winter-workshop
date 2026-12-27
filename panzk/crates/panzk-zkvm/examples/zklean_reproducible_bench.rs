@@ -55,6 +55,7 @@
 //!     --budget-gb <G> --budget-s <S>               stop a proof whose process passes G GiB of resident
 //!                                                  memory or S seconds: it is logged as over budget and
 //!                                                  the process exits with 3 (run it again to go on)
+//!     --quiet                                     wait up to 180 s before each proof for load1 < 2
 //!     --repeat <N>                                 prove each selected declaration N times (the first
 //!                                                  proof of a process pays its one-time set-up)
 //!     --axioms declared                            admit every `#AX` of the file by its type (public
@@ -123,6 +124,7 @@ struct Cli {
     budget_gb: f64,
     budget_s: f64,
     repeat: usize,
+    quiet: bool,
 }
 
 fn parse_cli() -> Cli {
@@ -156,6 +158,7 @@ fn parse_cli() -> Cli {
         budget_gb: 0.0,
         budget_s: 0.0,
         repeat: 1,
+        quiet: false,
     };
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -232,6 +235,7 @@ fn parse_cli() -> Cli {
             "--proof-log" => cli.proof_log = args.next().map(PathBuf::from),
             "--budget-gb" => cli.budget_gb = args.next().and_then(|v| v.parse().ok()).expect("--budget-gb <GiB>"),
             "--budget-s" => cli.budget_s = args.next().and_then(|v| v.parse().ok()).expect("--budget-s <seconds>"),
+            "--quiet" => cli.quiet = true,
             "--repeat" => cli.repeat = args.next().and_then(|v| v.parse().ok()).expect("--repeat <N>"),
             "--env" => match args.next().as_deref() {
                 Some("cone") => cli.cone_env = true,
@@ -1946,7 +1950,20 @@ fn run_regime_cone(file: &LeanExportFile, cli: &Cli) {
                     let rows_n = wit.levels.len() + wit.exprs.len() + wit.facts.len();
                     reset_peak_rss();
                     let base_rss_kb = proc_status_kb("VmRSS:");
-                    let load = load1();
+                    // The preceding eight-thread proof can itself push the
+                    // one-minute average over the threshold. Cooldown stays
+                    // outside the timer. Never label missing samples quiet.
+                    let mut load = load1();
+                    if cli.quiet {
+                        let start = Instant::now();
+                        while !(0.0..2.0).contains(&load) {
+                            if !load.is_finite() || start.elapsed().as_secs() >= 180 {
+                                return Err(format!("quiet run requires load1 < 2, got {load}"));
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            load = load1();
+                        }
+                    }
                     let t0 = Instant::now();
                     let cert = ZoleanCert::prove_zklean_zk(&env.holo, &wit, BinZkProfile::Standard128, [(k & 0xFF) as u8; 32])
                         .map_err(|e| format!("prove: {e:?}"))?;
