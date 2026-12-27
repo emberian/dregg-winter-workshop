@@ -61,14 +61,24 @@ private theorem vec_mem {p : Dec α} {n i : Nat} {xs : List α}
   obtain ⟨_,_,_,hm⟩ := bind_inv h
   exact (many_inv hm).2
 
-theorem decoded (r : Row) (out : Output)
-    (h : decodeProof r.target.digestBytes bs = some out.pf) : WellFormed r out := by
+theorem leNat_width (xs : Bytes) : leNat xs < 256 ^ xs.length := by
+  induction xs with
+  | nil => decide
+  | cons x xs ih =>
+    change x.toNat + 256 * leNat xs < 256 ^ (xs.length + 1)
+    rw [Nat.pow_succ]
+    have := x.toNat_lt
+    omega
+
+private theorem decoded_fields {db : Nat} {proof : Proof}
+    (h : decodeProof db bs = some proof) :
+    proof.nonce < 2 ^ 64 ∧ (∀ a ∈ proof.lanes, a.length = 64) ∧
+      ∀ op ∈ proof.openings, ∀ s ∈ op.sibs, s.length = db := by
   unfold decodeProof at h
   dsimp only at h
   split at h <;> try contradiction
   rename_i pf hp
-  have e : pf = out.pf := Option.some.inj h
-  unfold WellFormed
+  have e : pf = proof := Option.some.inj h
   rw [← e]
   obtain ⟨_,_,hl,h1⟩ := bind_inv hp
   obtain ⟨_,_,_,h2⟩ := bind_inv h1
@@ -76,9 +86,21 @@ theorem decoded (r : Row) (out : Output)
   obtain ⟨_,_,_,h4⟩ := bind_inv h3
   obtain ⟨_,_,_,h5⟩ := bind_inv h4
   obtain ⟨_,_,ho,h6⟩ := bind_inv h5
-  obtain ⟨_,_,_,h7⟩ := bind_inv h6
+  obtain ⟨n,_,hw,h7⟩ := bind_inv h6
   obtain ⟨_,_,rfl⟩ := map_inv h7
-  constructor
+  refine ⟨?_,?_,?_⟩
+  · change n < 2 ^ 64
+    obtain ⟨xs,ht,rfl⟩ := map_inv hw
+    have len : xs.length = 8 := by
+      unfold Dec.take at ht
+      dsimp only at ht
+      split at ht
+      · rw [← (Prod.mk.inj (Option.some.inj ht)).1]
+        assumption
+      · contradiction
+    have hlt := leNat_width xs
+    rw [len] at hlt
+    exact hlt
   · intro a ha
     obtain ⟨_,_,hm⟩ := vec_mem hl a ha
     exact (many_inv hm).1
@@ -95,6 +117,20 @@ theorem decoded (r : Row) (out : Output)
     · rw [← (Prod.mk.inj (Option.some.inj ht)).1]
       assumption
     · contradiction
+
+theorem decoded (r : Row) (out : Output)
+    (h : decodeProof r.target.digestBytes bs = some out.pf) : WellFormed r out :=
+  (decoded_fields h).2
+
+/-- A decoded nonce is recoverable from the single absorbed word. -/
+theorem decodeProof_nonce_lt {db : Nat} {pf : Proof}
+    (h : decodeProof db bs = some pf) : pf.nonce < 2 ^ 64 :=
+  (decoded_fields h).1
+
+theorem decodeProof_nonce_word {db : Nat} {pf : Proof}
+    (h : decodeProof db bs = some pf) : (UInt64.ofNat pf.nonce).toNat = pf.nonce := by
+  exact Nat.mod_eq_of_lt (decodeProof_nonce_lt h)
+
 end Decoder
 
 theorem kinds_append (xs ys : List Cmd) : kinds (xs ++ ys) = kinds xs ++ kinds ys := by
@@ -306,5 +342,6 @@ theorem prefix_call_boundary :
     (compile (put (List.replicate 14 0)) initial).length = 1 ∧
     (compile (put (List.replicate 15 0)) initial).length = 2 := by decide +kernel
 
+#assert_std_axioms leNat_width decodeProof_nonce_lt decodeProof_nonce_word
 #assert_std_axioms decoded tape_paid commands_ready tape_cost prefix_call_boundary
 end Dsig.Spine.OpeningFs.Query.Schedule
