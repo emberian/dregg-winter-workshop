@@ -204,6 +204,11 @@ impl Taking {
     }
 }
 
+/// Whether the state before batch `n` is one to take for whoever has that before `next`, when L1 has settled `settled` batches and one in `every` is to be had whole.
+fn answers(n: u64, next: u64, settled: u64, every: u64) -> bool {
+    n > next && n.saturating_add(every.saturating_mul(2)) > settled
+}
+
 impl Common {
     /// The members that this node asks for what it lacks.
     fn asks(&self, m: WireMsg) -> Effects {
@@ -222,7 +227,7 @@ impl Common {
         match &mut states.taking {
             Some(t) => t.ask(now, retry, n, me),
             None => {
-                self.wants_whole = true;
+                self.wants_whole = Some(next);
                 self.asks(WireMsg::FetchWhole { above: next })
             }
         }
@@ -232,15 +237,21 @@ impl Common {
         self.states.as_ref().is_some_and(|s| s.taking.is_some())
     }
 
+    /// Whether the checked batch `s` answers [`WireMsg::FetchWhole`]: the state after it has a root, is past the one that this node asked for, and is one that the others still have. They keep the last two that
+    /// are settled ([`States::let_go`]). An older one is certified as well, and whoever sent it first each time would keep this node from every other.
+    pub(super) fn asked_whole(&self, s: &Strip) -> bool {
+        let settled = self.last_settled().map_or(0, |l| l + 1);
+        s.after.whole.is_some() && self.wants_whole.is_some_and(|next| answers(s.header.seq.saturating_add(1), next, settled, self.manifest.whole_every.get()))
+    }
+
     /// Begin to take the state after the checked batch `s`, if this node asked for one.
     pub(super) fn begin_taking(&mut self, s: &Strip, me: Option<u32>) -> Result<Effects, String> {
         let (now, retry, n) = (self.now_ms, self.retry_ms(), self.roster.len() as u64);
-        let Some(states) = self.states.as_mut().filter(|s| s.taking.is_none()) else { return Ok(vec![]) };
-        // A batch without one, published meanwhile, is no answer.
-        if !self.wants_whole || s.after.whole.is_none() {
+        if !self.asked_whole(s) {
             return Ok(vec![]);
         }
-        self.wants_whole = false;
+        let Some(states) = self.states.as_mut().filter(|s| s.taking.is_none()) else { return Ok(vec![]) };
+        self.wants_whole = None;
         let t = states.taking.insert(Taking::begin(states.dir.join("taking"), s.clone())?);
         Ok(t.ask(now, retry, n, me))
     }
@@ -361,6 +372,42 @@ impl Notes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that asks for a whole state takes none that is no further than what it has, and none that the others let go of long ago: whoever sent one of those first each time would keep it from the good ones.
+    #[test]
+    fn an_old_state_is_no_answer() {
+        use crate::again::After;
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        use crate::config::RoleConfig;
+        use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
+        use panzk_zkvm::solana_squared::batch::{Availability, publish};
+        use panzk_zkvm::solana_squared::operator::Certificate;
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let mut n = super::super::NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), &made.manifest).unwrap();
+        let c = &mut n.common;
+        let data = b"what a batch did".to_vec();
+        let cert = Certificate { members: vec![[1; 32]], stakes: vec![], signatures: vec![(0, [3; 64])] };
+        let strip = |seq: u64, whole: bool| Strip {
+            header: Header { seq, ..Header::from_bytes(&[0; HEADER_BYTES]) }, cert: cert.clone(),
+            availability: Availability::open_under(&[7; 50], &data, &publish(&data).unwrap().1).unwrap(), data: data.clone(), operator_sig: [4; 64],
+            after: After { made: [8; 50], records: [9; 50], whole: whole.then_some(Whole { bytes: 3 * PART as u64, root: [6; 50] }) },
+            after_cert: cert.clone(), records: BatchNotes::default(), script: None, shown: None,
+        };
+        c.begin_taking(&strip(191, true), None).unwrap();
+        assert!(!c.is_taking(), "nobody asked");
+        assert!(matches!(&c.take_whole(128, None)[..], [_]));
+        for (seq, whole) in [(0, true), (63, true), (127, true), (191, false), (u64::MAX, false)] {
+            assert!(c.begin_taking(&strip(seq, whole), None).unwrap().is_empty());
+            assert!(!c.is_taking(), "the state after batch {seq}");
+        }
+        assert_eq!(c.begin_taking(&strip(191, true), None).unwrap().len(), 3, "each part is asked for");
+        assert!(c.is_taking());
+
+        // The others keep the last two of those that are settled.
+        let good = |settled: u64| (0..=settled / 64).map(|i| 64 * i).filter(|n| answers(*n, 10, settled, 64)).collect::<Vec<_>>();
+        assert_eq!([good(64), good(200), good(256), good(1_000)], [vec![64], vec![128, 192], vec![192, 256], vec![896, 960]]);
+    }
 
     #[test]
     fn a_node_knows_which_notes_it_lacks() {

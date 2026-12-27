@@ -641,7 +641,7 @@ impl Follower {
             out.extend(self.next(c, c.maker(now / c.retry_ms()), true, me));
             return Ok(out);
         }
-        c.wants_whole = false;
+        c.wants_whole = None;
         let Some(settled) = c.last_settled() else { return Ok(vec![]) };
         let (at, lowest) = self.pass.unwrap_or((settled, None));
         let lacks = |seq: &u64| c.shelf.as_ref().is_some_and(|s| !s.has(*seq));

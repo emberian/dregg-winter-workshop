@@ -659,7 +659,7 @@ struct Common {
     before: BTreeMap<u64, Arc<DeskState>>,
     /// Those that a node which follows the ledger has on its disk, and whether it asked for a whole one.
     states: Option<States>,
-    wants_whole: bool,
+    wants_whole: Option<u64>,
     /// The number up to which this node is asked to know the ledger, when that is past what L1 has settled.
     until: u64,
     /// The records of notes, in the nodes that wallets ask.
@@ -1550,7 +1550,7 @@ impl Common {
     /// have come here when it was published.
     fn knows(&self, s: &Strip) -> bool {
         let seq = s.header.seq;
-        !(self.wants_whole && s.after.whole.is_some()) && self.shelf.as_ref().is_some_and(|f| f.has(seq) && (seq < self.wants() || f.has_script(seq)))
+        !self.asked_whole(s) && self.shelf.as_ref().is_some_and(|f| f.has(seq) && (seq < self.wants() || f.has_script(seq)))
     }
 
     /// Take a checked batch and keep it, and make the states after it and after those that go on from it, as far as they are here. The numbers of the batches whose states are new.
@@ -2117,7 +2117,7 @@ impl NodeCore {
             shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
             before: BTreeMap::new(),
             states: (!matches!(cfg.role, RoleKind::Prover | RoleKind::Watchtower)).then(|| States::open(cfg.wal_dir.join("states"))).transpose()?,
-            wants_whole: false,
+            wants_whole: None,
             until: 0,
             beside: false,
             checks: 0,
