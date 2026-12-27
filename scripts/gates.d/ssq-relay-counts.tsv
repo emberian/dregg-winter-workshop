@@ -1,0 +1,1 @@
+ssq-relay-counts	panzk-ledger	test:settle_relay	-	relay_room_counts_match_the_emitted_machine	light	DSIG_PIN=0 RAYON_NUM_THREADS=4	--exact
