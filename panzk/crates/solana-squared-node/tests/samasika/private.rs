@@ -667,3 +667,124 @@ fn nobody_calls_an_order_shut_before_its_batch_is_opened() {
     s.weather.clears();
     s.until("both are paid", 240_000, |s| s.producer(2).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
 }
+
+/// Row 6: a producer goes down right after locking a batch of private orders (`seals.all_but`),
+/// before opening it. When it comes back, L1 has settled the batch and nobody sends releases for it
+/// any more (`Keeps`, matching a producer that lacks `flow_caps` after settlement). It must take the
+/// certified settled strip (or `FetchWhole` when more than `2 * whole_every` batches behind) instead
+/// of wedging forever on `self.flight`.
+fn settled_private_batch_unblocks_flight(two_gear: bool, behind_batches: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let max_seqs = (behind_batches + 96).max(96);
+    let o = KeygenOptions { two_gear, ..options(&PUBLIC, max_seqs, 16, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    let p = PeerId::Producer;
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    let (mut buyer, mut seller) = (Trader::new(1), Trader::new(2));
+    let ids = [&mut buyer, &mut seller]
+        .map(|t| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) })
+        .map(|a| s.act(p(0), a));
+    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+    s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
+
+    // Take the first producer != p(0) down the instant it locks the batch with private orders and asks for releases.
+    s.seals.all_but = Some(p(0));
+    let gives = [buyer.largest(NATIVE), seller.largest(usd(s.producer(0)))];
+    let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &gives[0], SOL, 62, 1_000);
+    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &gives[1], 100_000_000, 32, 1_000);
+    s.act(p(1), buy);
+    s.act(p(3), sell);
+
+    s.until("a producer went down after locking the private batch", 240_000, |s| s.seals.died.is_some());
+    let (away, seq) = s.seals.died.unwrap();
+    s.seals.all_but = None;
+    s.until("the others settle it", 240_000, |s| s.settled() > seq);
+    if behind_batches > 1 {
+        let target = seq + behind_batches;
+        let locked_now = |s: &Sim| s.producer(0).chain().unwrap().locked();
+        while locked_now(&s) <= target {
+            let n = locked_now(&s);
+            s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+            s.until("one more batch", 400_000, |s| locked_now(s) > n);
+        }
+        s.until("L1 settles past target", 240_000, |s| s.settled() > target);
+    }
+    s.run(5_000);
+
+    // Block committee releases so `away` cannot open `seq` from its flight and must take the settled strip/state.
+    s.weather.now = s.now;
+    s.weather.takes(&super::scenario::Step::Keeps { who: (0..5).map(PeerId::Committee).collect(), ms: 120_000 });
+    s.up(away);
+    assert_eq!(s.nodes[&away].as_ref().unwrap().head().unwrap().seq, seq, "must restart at the locked unopened batch");
+    s.until("restarted producer recovers past settled private batch", 90_000, |s| {
+        s.nodes[&away].as_ref().unwrap().head().unwrap().seq > seq
+    });
+    s.until("restarted producer agrees with network", 120_000, Sim::agree);
+}
+
+#[test]
+fn a_settled_private_batch_unblocks_in_flight_producer_on_two_gears() {
+    settled_private_batch_unblocks_flight(true, 1);
+}
+
+#[test]
+fn a_settled_private_batch_unblocks_in_flight_producer_on_lottery() {
+    settled_private_batch_unblocks_flight(false, 1);
+}
+
+#[test]
+fn a_settled_private_batch_unblocks_in_flight_producer_via_whole_state() {
+    settled_private_batch_unblocks_flight(true, 132);
+}
+
+/// A producer goes down with a locked batch in flight and is away for more batches than anybody keeps. The members' answers about that batch come when its chain begins at a later block already, and by that it
+/// can check none of them.
+#[test]
+fn a_batch_in_flight_from_before_its_chain_began_holds_up_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { two_gear: true, ..options(&PUBLIC, 160, 16, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    let p = PeerId::Producer;
+    s.until("a first batch", 200_000, |s| !s.blocks().is_empty() && s.agree());
+    let (mut buyer, mut seller) = (Trader::new(1), Trader::new(2));
+    let ids = [&mut buyer, &mut seller].map(|t| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) }).map(|a| s.act(p(0), a));
+    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
+    s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
+    // The one that will be away hears nothing of what opens a batch.
+    let away = p(4);
+    let gives = [buyer.largest(NATIVE), seller.largest(usd(s.producer(0)))];
+    let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &gives[0], SOL, 62, 1_000);
+    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &gives[1], 100_000_000, 32, 1_000);
+    let from = s.blocks().len() as u64;
+    let keeps = |s: &mut Sim| {
+        s.weather.now = s.now;
+        s.weather.takes(&super::scenario::Step::Keeps { who: (0..5).map(PeerId::Committee).collect(), ms: 1 << 40 });
+    };
+    keeps(&mut s);
+    s.act(p(1), buy);
+    s.act(p(3), sell);
+    // It goes down when it has the lock of the batch with the sum, and has not opened it.
+    let summed = |s: &Sim| {
+        let n = s.nodes[&p(4)].as_ref().unwrap();
+        let k = n.chain().unwrap();
+        (from..k.locked()).find(|q| k.block(*q).and_then(|b| n.body(&b.batch)).is_some_and(|b| !PublicPart::from_bytes(&b.public).unwrap().flow_items.is_empty()) && n.head().unwrap().seq <= *q)
+    };
+    s.until("a lock of their sum that it has not opened", 240_000, |s| summed(s).is_some());
+    let seq = summed(&s).unwrap();
+    s.falls(away, false, 1 << 40);
+    s.weather.clears();
+    s.until("the others settle it", 240_000, |s| s.settled() > seq + 1 || s.settled() > seq);
+    // It begins again at a later block then, and has none of that batch's own.
+    while s.blocks().len() as u64 <= seq + 70 {
+        let n = s.blocks().len();
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 400_000, |s| s.blocks().len() > n);
+    }
+    s.until("L1 has it", 240_000, |s| s.settled() + 2 >= s.blocks().len() as u64);
+    // The answers about the old batch come when its chain begins later already.
+    keeps(&mut s);
+    s.up(away);
+    s.until("its chain begins later", 60_000, |s| s.nodes[&p(4)].as_ref().unwrap().chain().unwrap().first() > seq);
+    s.weather.clears();
+    s.until("it has the state", 90_000, |s| s.nodes[&p(4)].as_ref().unwrap().head().unwrap().seq + 3 > s.settled());
+}
