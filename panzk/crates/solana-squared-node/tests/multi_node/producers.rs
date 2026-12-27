@@ -171,3 +171,204 @@ fn one_command_starts_four_producers() {
     until("the batch to settle", || (n.see().seq > seq).then_some(()));
     println!("{:.1?}: it is on L1", begun.elapsed());
 }
+
+/// Count signatures as the runtime charges them, including failed calls.
+/// A balance delta would count the rent held between two settlements.
+fn paid(n: &Net) -> (u64, u64) {
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"solanasquared_cost","params":[]});
+    let (status, reply) = http("POST", &n.m().l1_rpc_url, &[("Content-Type", "application/json")], Some(request.to_string().as_bytes()));
+    assert_eq!(status, 200);
+    let body: Value = serde_json::from_reader(reply.into_reader()).unwrap();
+    let result = &body["result"];
+    (num(&result["transactions"]), num(&result["fees"]))
+}
+
+#[test]
+fn idle_five_producers_and_an_empty_purse() {
+    let n = Net::with_lease(Some(2_400), |o| {
+        o.execution = L1ExecutionKind::in_room("open");
+        o.producers = vec![30, 25, 20, 15, 10];
+        (o.slot_len, o.provers, o.max_seqs, o.pool) = (4, 2, 160, false);
+    }, |m| {
+        // Still votes and produces with its staked key. The separate payer
+        // is a new local account to which nobody sends any lamports.
+        let path = m.keys_dir.join("unfunded.key");
+        std::fs::write(&path, hex::encode([0x91u8; 32])).unwrap();
+        for (i, file) in m.producers.iter().enumerate() {
+            let mut c = RoleConfig::load(file).unwrap();
+            c.poll_interval_ms = 50;
+            c.round_timeout_ms = 500;
+            if i == 1 {
+                c.payer_key_file = Some(path.clone());
+            }
+            c.save(file).unwrap();
+        }
+    });
+    assert!(n.m().execution.takes_roots());
+    let empty = addr(&n.key("unfunded.key"));
+    assert_eq!(n.l1.balance(&empty).unwrap(), 0);
+    let producers: Vec<_> = n.of.processes.iter().filter(|p| p.name == "sequencer" || p.name.starts_with("producer-")).collect();
+    assert_eq!(producers.len(), 5);
+    let events: Vec<_> = producers.iter().map(|p| Events::of(&p.url)).collect();
+    // A proof or a block can occupy the state machine while we poll it.
+    // Retry that response only. Stop warping the clock while it is busy.
+    let status = |url: &str| {
+        until("status", || match ask("GET", &format!("{url}/status"), None) {
+            Ok(v) => Some(v),
+            Err(e) if e == "the state machine is busy" => None,
+            Err(e) => panic!("status of {url}: {e}"),
+        })
+    };
+    let step = || {
+        std::thread::sleep(Duration::from_millis(140));
+        n.l1.warp_slots_rpc(8).unwrap()
+    };
+    // Measure a singleton by letting its idle budget expire, before
+    // accelerating a full two hours at 400 ms per L1 slot.
+    let start = n.see().seq;
+    let before = paid(&n);
+    until("the first empty batch", || {
+        step();
+        (num(&status(&n.sequencer)["next_seq"]) > start).then_some(())
+    });
+    n.l1.warp_slots_rpc(301).unwrap();
+    let first = until("the timeout to settle", || Some(n.see()).filter(|s| s.seq > start));
+    let base = paid(&n);
+    println!("singleton control: {} batches, {} transactions, {} lamports", first.seq - start, base.0 - before.0, base.1 - before.1);
+    assert!(first.seq > start);
+    let (mut slot, mut seq) = (first.slot, first.seq);
+    let mut dry = std::collections::BTreeSet::new();
+    let began = Instant::now();
+    while slot - first.slot < 18_000 {
+        let s = n.see();
+        // Use a fast lottery clock. When proof work falls behind, let
+        // LiteSVM tick at the validator rate until the next settlement.
+        let pending = num(&status(&n.sequencer)["next_seq"]).saturating_sub(s.seq);
+        slot = if pending >= 6 || pending > 0 && s.slot >= s.last_settled_slot + s.lease_slots / 2 {
+            std::thread::sleep(Duration::from_millis(200));
+            s.slot
+        } else {
+            step()
+        };
+        assert!(!s.frozen && s.freezes_after().is_none_or(|end| s.slot <= end));
+        if seq < s.seq {
+            seq = s.seq;
+            println!("idle +{} slots, settled through {}, cost {:?}", slot - first.slot, seq - 1, paid(&n));
+        }
+        // Remember only final blocks. The light client serves the last
+        // eight and a single slot can have competing winners.
+        if let Some(bs) = status(&n.gateway)["producers"]["blocks"].as_array() {
+            dry.extend(bs.iter().filter(|b| b["producer"] == 1 && b["final"] == true).filter_map(|b| b["seq"].as_u64()));
+        }
+        assert!(began.elapsed() < Duration::from_secs(1_500));
+    }
+    let end = paid(&n);
+    let count = seq - first.seq;
+    // A cold first settlement can include competing payments and setup.
+    // Also compare with the steady pre-grouping run under the same load.
+    let single = (base.1 - before.1) / (first.seq - start);
+    // 25 settled singly in 5,471 transactions on the pre-grouping code.
+    let previous = 29_721_200 / 25;
+    println!("2 h, {count} batches, {} transactions, {} lamports, control {single} per batch, previous {previous}, dry maker {dry:?}", end.0 - base.0, end.1 - base.1);
+    assert!(count >= 12 && end.1 - base.1 < count * previous);
+    assert!(end.0 - base.0 < count * 5_471 / 25);
+    assert_eq!(n.l1.balance(&empty).unwrap(), 0);
+    let mut joined = 0;
+    let mut covered = 0;
+    for (node, feed) in producers.iter().zip(&events) {
+        for (a, b, _) in super::roots::settlements(feed) {
+            if a < first.seq || b >= seq { continue }
+            assert!(b - a < 4);
+            joined += usize::from(b > a);
+            if dry.contains(&b) {
+                // The last maker, not merely an earlier participant,
+                // would have submitted this particular settlement.
+                assert_ne!(node.name, "producer-1");
+                println!("{} settled {a}..={b} for producer-1", node.name);
+                covered += 1;
+            }
+        }
+    }
+    assert!(joined > 0 && covered > 0, "{joined} joined, {covered} taken over");
+    let dry_node = producers.iter().find(|p| p.name == "producer-1").unwrap();
+    let dry_status = status(&dry_node.url);
+    assert_eq!(dry_status["l1"]["payer_hours_left"], 0);
+
+    // A user joins. Accelerate only the draw for a submitted action.
+    // Do not age the deposit at the lottery rate while the funded batch
+    // is being proved. L1 still moves one slot every 400 ms throughout.
+    let submit = |action| {
+        let clock = SolanaRpcL1Client::from_manifest(n.m(), None, None).unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(250)) {
+                    clock.warp_slots_rpc(8).unwrap();
+                }
+            });
+            let result = n.post("/submit", &serde_json::to_value(action).unwrap()).map(|v| num(&v["seq"]));
+            drop(tx);
+            result
+        })
+    };
+    let alice = user(1);
+    let a = account_of(&alice);
+    let home = addr(&user(70));
+    n.l1.airdrop_rpc(&home, RENT).unwrap();
+    let create = || MempoolAction::CreateAccount {
+        vk: vk_of(&VkDesc::Signer(addr(&alice))), commitment: COMMITMENT, number: 0, signer_pubkey_hex: Some(hex::encode(addr(&alice)))
+    };
+    let opened = until("create account", || match submit(create()) {
+        Ok(seq) => Some(seq),
+        Err(e) if e == "the state machine is busy" => None,
+        Err(e) => panic!("create account: {e}"),
+    });
+    println!("account opened in {opened}");
+    n.l1.deposit(50_000_000, &solana_key(&address_of(&a)), None).unwrap();
+    until("Alice funded", || {
+        let v = ask("GET", &format!("{}/light/account/{}", n.gateway, hex_of(&a)), None).ok()?;
+        if !v.is_null() && num(&v["lamports"]) >= 50_000_000 {
+            return Some(());
+        }
+        let l = n.see();
+        if l.waited(l.inbox, l.slot).is_some_and(|age| age < 800) { step(); }
+        None
+    });
+    let deposit = until("deposit settled", || {
+        let l = n.see();
+        (l.inbox == l.deposits_total_count).then_some(l.seq)
+    });
+    println!("deposit settled through {}", deposit - 1);
+    // Catch a fresh empty suffix while its timer is running. Stop warping
+    // immediately after the exit receipt. The following settlement must
+    // include it even when there is no further draw.
+    let first_idle = until("an idle batch", || {
+        let l = n.see();
+        let head = num(&status(&n.sequencer)["next_seq"]);
+        if head == l.seq { step(); }
+        // No other actions have been offered since the deposit.
+        (1..4).contains(&head.saturating_sub(l.seq)).then_some(l.seq)
+    });
+    let exit = until("an exit", || {
+        submit(n.transfer(n.salt(), &alice, To::Above(home), 2_000_000, None, num(&status(&n.sequencer)["next_slot"]))).ok()
+    });
+    let t = Instant::now();
+    println!("exit receipt {exit}, idle since {first_idle}");
+    until("exit settled", || (n.see().seq > exit).then_some(()));
+    n.paid_out(exit, &[(home, 2_000_000)], &[RENT]);
+    assert_eq!(n.l1.balance(&home).unwrap(), RENT + 2_000_000);
+    let elapsed = t.elapsed();
+    // From the receipt, do not consume a fresh 300-slot idle wait.
+    assert!(elapsed < Duration::from_millis(300 * 400), "paid after {elapsed:?}");
+    let (from, _, _) = until("settlement of the exit", || {
+        events.iter().flat_map(super::roots::settlements).find(|&(_, b, _)| b == exit)
+    });
+    println!("exit {exit} paid in {elapsed:?} after receipt under proof from {from}");
+    // If another block took so long to win that the previous run had
+    // already timed out, a singleton is the only possible settlement.
+    if from == exit {
+        let idle = n.served(2, first_idle).header.tip.slot;
+        let last = n.served(2, exit).header.tip.slot;
+        assert!((last - idle) * n.m().slot_len >= 300 || exit - first_idle >= 4);
+    }
+}

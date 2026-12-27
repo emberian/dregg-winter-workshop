@@ -1262,3 +1262,4 @@ wallet-authority	wallet-authority	test:belt_device	-	charter_payment_uses_only_i
 wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_port	light	-	--nocapture
 wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_last_wire	heavy	-	--nocapture
 check-change	tree:scripts	node	-	test_change.test.mjs	light	-	-
+ssq-idle	solana-squared-node	test:multi_node_e2e	-	producers::idle_five_producers_and_an_empty_purse	heavy	GATE_GB=32	--exact --nocapture --test-threads=1

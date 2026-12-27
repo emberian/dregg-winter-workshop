@@ -65,6 +65,8 @@ struct Svm {
     landed: HashMap<Signature, Landed>,
     order: VecDeque<Signature>,
     last_units: u64,
+    charged: u64,
+    transactions: u64,
 }
 
 impl Svm {
@@ -94,6 +96,12 @@ impl Svm {
 
     fn remember(&mut self, signature: Signature, of: Landed) {
         self.last_units = of.units;
+        // Count actual fees, including executions that failed, independently
+        // of the bounded signature cache. Ignore synthetic faucet receipts.
+        if !of.tx.is_empty() && !self.landed.contains_key(&signature) {
+            self.charged = self.charged.saturating_add(of.fee);
+            self.transactions += 1;
+        }
         if self.landed.insert(signature, of).is_none() {
             self.order.push_back(signature);
         }
@@ -197,7 +205,7 @@ impl LiteSvmRpc {
         let mut svm = LiteSVM::new().with_mainnet_features().with_builtins().with_lamports(FAUCET).with_blockhash_check(false);
         svm.add_program(Pubkey::new_from_array(*program_id), so).map_err(|e| format!("the vault program: {e:?}"))?;
         add_ed25519(&mut svm);
-        Ok(LiteSvmRpc { svm: Mutex::new(Svm { svm, recent: VecDeque::new(), landed: HashMap::new(), order: VecDeque::new(), last_units: 0 }) })
+        Ok(LiteSvmRpc { svm: Mutex::new(Svm { svm, recent: VecDeque::new(), landed: HashMap::new(), order: VecDeque::new(), last_units: 0, charged: 0, transactions: 0 }) })
     }
 
     /// The cluster of a manifest: the vault program `so`, and each program that the ledger runs, fixed for good at its address.
@@ -472,6 +480,7 @@ impl LiteSvmRpc {
         let with = |value: Value| Ok(json!({ "context": { "slot": slot }, "value": value }));
         match method {
             "getHealth" => Ok(json!("ok")),
+            "solanasquared_cost" => Ok(json!({ "transactions": l.transactions, "fees": l.charged })),
             "getVersion" => Ok(json!({ "solana-core": "2.1.0", "feature-set": 1 })),
             "getSlot" | "getBlockHeight" => Ok(json!(slot)),
             "getLatestBlockhash" => {
