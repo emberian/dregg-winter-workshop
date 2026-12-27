@@ -89,10 +89,10 @@ async function visitor(who, does) {
   await page.locator("dt", { hasText: /^Public account$/ }).waitFor({ timeout: 300_000 });
   const initial = BigInt((await ask("/faucet")).lamports);
   assert.ok(initial > 0n, "the public faucet offers SOL");
-  const want = `${initial / 1_000_000_000n}.${String(initial % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
+  const want = sol(initial);
   await until(who + ": receives " + want, async () => await page.locator("p.balance").first().innerText({ timeout: 1_000 }).catch(() => "") === want);
   step("a one-time account funded with " + want + " from the faucet");
-  await does({ page, panel, said, press, step, shot, venue });
+  await does({ page, panel, said, press, step, shot, venue, initial });
   const pages = [["clmm", "Trade with the pool"], ["book", "Trade with this book"]];
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 900 });
@@ -117,8 +117,9 @@ async function visitor(who, does) {
   await context.close();
 }
 
+const sol = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
 const VISITS = {
- async hall({ page, panel, step, shot }) {
+ async hall({ page, panel, step, shot, initial }) {
     const m = await ask("/markets"), listing = m.bearerPartitions?.find(p =>
       p.proofMode === "l1_proof" && p.hall?.proofMode === "l1_proof" && !p.hall.cleared &&
       p.hall.orders.length < p.hall.maxOrders && BigInt(m.slot) + 1n < BigInt(p.hall.closes));
@@ -145,6 +146,7 @@ const VISITS = {
     assert.deepEqual([q.mask, q.sell, q.lots, q.limit, q.cash, q.units], [2, false, "1", "10000000", "10000000", ["0", "0"]]);
     const batches = (await ask("/state")).batches;
     await waitForSettlement(NODE, batches);
+    await panel("Your account").getByText(sol(initial - 10_005_000n), { exact: true }).waitFor();
     await shot("public-hall-bid");
     step("public bid for the second claim settled through batch " + (BigInt(batches) - 1n) + " in " + h.address);
  },

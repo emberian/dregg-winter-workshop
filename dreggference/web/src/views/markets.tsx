@@ -118,7 +118,7 @@ export function Markets(p: {
         ).map(v => v.hall!.address) : []}>{id => <PublicBid session={session} all={x()} id={id} ready={!!ready()} />}</For>
         <Show when={closed(x())}><p class="notice" role="status">
           <Show when={kind === "claims" && x().claims.some(c => c.of.address === address && c.dealer?.proofMode === "l1_proof")}
-            fallback={<>The batch proof does not cover trades through this form. <a href="#/markets/notes">Trade where you can</a></>}>
+            fallback={<>{kind === "claims" ? "Private claims below are outside the L1 batch proof." : "This market is outside the L1 batch proof."} <a href="#/markets/notes">Trade where you can</a></>}>
             Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
           </Show>
         </p></Show>
@@ -602,10 +602,14 @@ function PublicBid(p: { session: Session; all: All; id: string; ready: boolean }
   const send = doing(() => p.session.act(l => l.hallBid(p.id, BigInt(mask()), units(lots(), 0) ?? 0n, units(price(), 9) ?? 0n)));
   return <Panel title="Public partition hall">
     <Facts of={[["Hall", base58(p.id)], ["Orders", hall().orders.length], ["Closes at slot", hall().closes], ["Expiry slot", v().deadline]]} />
+    <p>The L1 batch proof covers this public bid. The outcome depends on a reported value at slot {v().publicationSlot}.</p>
     <p>{v().trust}</p>
+    <details><summary>Feed and reporter accounts</summary>
+      <Facts of={[["Feed", base58(v().feed.address)], ...v().feed.reporters.map((key, i) => ["Reporter " + (i + 1), base58(key)] as [string, string])]} />
+    </details>
     <Show when={open()} fallback={<p>This batch takes no more orders.</p>}>
       <label>Claims to buy<select value={mask()} onChange={e => choose(e.currentTarget.value)}>
-        <option value="1">{v().legs[0]}</option><option value="2">{v().legs[1]}</option><option value="3">Both claims</option>
+        <option value="1">{v().legs[0]} (below {v().cut})</option><option value="2">{v().legs[1]} ({v().cut} or above)</option><option value="3">Both claims</option>
       </select></label>
       <Field name="Lots to bid" value={lots()} set={size} numeric />
       <Field name="SOL per lot" value={price()} set={limit} numeric />

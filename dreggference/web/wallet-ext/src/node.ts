@@ -250,6 +250,7 @@ export type PoolRange = { id: string; owner: string; house: boolean; lower: stri
 /** What there is to trade on beside the constant-product pool. */
 export type BearerPartition = VenueStatus & {
   address: string; basisOf: string; name: string; legs: string[]; deadline: string; trust: string;
+  cut: string; publicationSlot: string; feed: { address: string; reporters: string[] };
   hall: (VenueStatus & {
     address: string; closes: string; lot: string; cleared: boolean; maxOrders: number;
     orders: { owner: string; sell: boolean; mask: number; lots: string; limit: string; cash: string; units: [string, string] }[];
