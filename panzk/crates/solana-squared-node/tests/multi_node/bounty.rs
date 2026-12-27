@@ -1,20 +1,100 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A contract that pays whoever makes its circuit cheaper, over a network's sockets: made, funded, improved twice by somebody its owner never heard
-//! of, and used by its owner all the while.
+//! A bound-program contract that pays whoever makes its circuit cheaper, over a proof-settled
+//! network's sockets: opened by `TreasuryOpen`, funded, improved twice by somebody its owner
+//! never heard of via `.zolean` derivations (`bounty_first`, `bounty_second`), paid out to the
+//! owner under every circuit (and the immutable first circuit), and settled on L1 by closing-book
+//! proofs (`AcrossProof::Contract`).
 
 use panzk_zkvm::ratchet_floor::Measure;
-use panzk_zkvm::solana_squared::bounty::{Contract, Offers, Terms};
-use panzk_zkvm::vk_refine::CircuitDesc;
-use solana_squared_node::wire::write_bounty_terms;
+use panzk_zkvm::solana_squared::step::closing::{ProgramCall, descriptor};
+use panzk_zkvm::solana_squared::step::contract::{
+    self, Contract, FIRST_FOLD, Finding, Leg, Move, Opening, Terms, With,
+};
+use panzk_zkvm::vk_refine::{CircuitDesc, Gate, Wire};
+use solana_squared_node::book::ProvenContractEnv;
+use solana_squared_node::treasury::Policy;
+use solana_squared_node::wire::{AcrossLeg, AcrossProof};
 
 use super::*;
 
-/// Lamports for a constraint row.
+/// Theorem of `zklean_ratchet_proofs.export` folding two rows of a payment into one.
+const SECOND_FOLD: &str = "PanZk.ZkLean.ParetoRatchetFloor.Export.bounty_second";
+/// Lamports per constraint row saved.
 const REWARD: u64 = 10_000_000;
+/// Exact payment released per draw (4 * 5 * 1_000_000).
 const PAYS: u64 = 20_000_000;
 
-/// The contract as its users know it.
+/// `share` times a million lamports a row, in `rows` rows.
+fn pays(share: u64, rows: u64) -> CircuitDesc {
+    let w = Wire::Wit(0);
+    CircuitDesc {
+        rows,
+        gates: vec![
+            Gate::Mul(Wire::Lit(1_000_000), Wire::Lit(share), w),
+            Gate::Add(Wire::Inp, w, Wire::Out),
+        ],
+    }
+}
+
+/// Submit an action to `path` (`/submit` or `/improve`) for the next batch's slot and wait for L1 settlement.
+#[track_caller]
+fn act_at(n: &Net, path: &str, make: impl Fn(u64) -> MempoolAction) -> u64 {
+    let mut last = String::new();
+    for _ in 0..4 {
+        let (_, slot) = n.still();
+        match n.post(path, &serde_json::to_value(make(slot)).unwrap()) {
+            Ok(r) => {
+                let seq = num(&r["seq"]);
+                let begun = Instant::now();
+                loop {
+                    let l1 = n.see();
+                    if l1.seq > seq {
+                        break;
+                    }
+                    assert!(
+                        begun.elapsed() < PATIENCE,
+                        "batch {seq} to settle on L1 (l1.seq={}, status={}): not in {PATIENCE:?}",
+                        l1.seq,
+                        n.status()
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                n.still();
+                return seq;
+            }
+            Err(e) => last = e,
+        }
+    }
+    panic!("the action on {path} is refused: {last}");
+}
+
+/// An action on `path` that must be refused without advancing the ledger.
+#[track_caller]
+fn refused_at(n: &Net, path: &str, what: &str, make: impl Fn(u64) -> MempoolAction) -> String {
+    let (seq, slot) = n.still();
+    let state = n.see().state;
+    let Err(why) = n.post(path, &serde_json::to_value(make(slot)).unwrap()) else {
+        panic!("accepted on {path}: {what}");
+    };
+    assert_eq!(n.still().0, seq, "{what}: no batch was made of it");
+    assert_eq!(n.see().state, state);
+    println!("  refused: {what}: {why}");
+    why
+}
+
+fn mutate_legs(action: &MempoolAction, change: impl FnOnce(&mut Vec<AcrossLeg>)) -> MempoolAction {
+    let MempoolAction::AcrossInstances { salt, legs, fee } = action else {
+        unreachable!("expected AcrossInstances");
+    };
+    let mut legs = legs.clone();
+    change(&mut legs);
+    MempoolAction::AcrossInstances { salt: *salt, legs, fee: *fee }
+}
+
+/// The bound contract as its users know it.
 struct Known {
+    shapes: [panzk_zkvm::verifier_machine::Descriptor; 2],
+    shape_digests: [Root; 2],
     terms: Terms,
     key: Root,
     address_hex: String,
@@ -23,169 +103,399 @@ struct Known {
 
 impl Known {
     fn vk(&self) -> Root {
-        vk_of(&VkDesc::Bounty(self.terms))
+        self.terms.key(self.shape_digests).bound_vk()
     }
 
-    /// What `who` signs of a transaction that moves `mine` lamports of its account, in the state the network shows.
-    fn signed(&self, n: &Net, who: &SigningKey, salt: Root, mine: i64, slot: u64) -> String {
-        let (a, s) = (account_of(who), n.shown(&account_of(who)));
-        let keys = if mine < 0 { [a, self.key] } else { [self.key, a] };
-        let m = n.leg(&tx_of(&salt, &[], keys.into_iter()), &a, &s, &vk_of(&VkDesc::Signer(addr(who))), &COMMITMENT, Moves::lamports(mine), s.nonce, slot);
-        hex::encode(who.sign(&wide(&m)).to_bytes())
-    }
-
-    fn fund(&self, n: &Net, from: &SigningKey, principal: u64, bounty: u64, salt: Root, slot: u64) -> MempoolAction {
-        MempoolAction::BountyFund {
-            address_hex: self.address_hex.clone(),
-            salt,
-            principal,
-            bounty,
-            fee: 0,
-            from: account_of(from),
-            from_new_commitment: COMMITMENT,
-            auth_hex: self.signed(n, from, salt, -((principal + bounty) as i64), slot),
-            signer_pubkey_hex: Some(hex::encode(addr(from))),
+    /// Prove a contract move and pair it with `other`'s one-time signature for batch slot `slot`.
+    fn move_action(
+        &self,
+        n: &Net,
+        action: Move,
+        keys: &Keys,
+        other: Root,
+        finding: Option<&Finding>,
+        slot: u64,
+        seed: [u8; 32],
+    ) -> (Contract, i64, MempoolAction) {
+        let nonce = n.shown(&self.key).nonce;
+        let other_s = n.shown(&other);
+        let with = With { other, first: false };
+        let (salt, place) = contract::place(
+            &self.terms,
+            &self.now,
+            &action,
+            self.vk(),
+            [self.key, n.inst],
+            [nonce, slot],
+            with,
+        )
+        .unwrap();
+        let (after, gain, leg) = Leg {
+            terms: &self.terms,
+            before: &self.now,
+            action: &action,
+            finding,
+            place: &place,
+            vk: self.vk(),
+            with: Some(with),
         }
-    }
-
-    fn improve(&self, n: &Net, by: &SigningKey, next: &CircuitDesc, cert: &[u8], prize: u64, salt: Root, slot: u64) -> MempoolAction {
-        MempoolAction::BountyImprove {
-            address_hex: self.address_hex.clone(),
-            salt,
-            next_circuit_code_hex: hex::encode(next.code()),
-            zolean_cert_hex: hex::encode(cert),
-            to: account_of(by),
-            to_new_commitment: COMMITMENT,
-            auth_hex: self.signed(n, by, salt, prize as i64, slot),
-            signer_pubkey_hex: Some(hex::encode(addr(by))),
-        }
-    }
-
-    /// The owner's payment of `lamports` to `to` on L1.
-    fn pay(&self, n: &Net, by: &SigningKey, to: &[u8; 32], lamports: u64, slot: u64) -> MempoolAction {
-        let s = n.shown(&self.key);
-        let after = Contract { released: self.now.released + lamports, principal: self.now.principal - lamports, ..self.now.clone() };
-        let tx = tx_of(&[s.nonce, 0, 0, 0], &[Crossing::value(key_of(to), lamports)], std::iter::once(self.key));
-        let m = n.leg(&tx, &self.key, &s, &self.vk(), &step::short(&after.commitment()), Moves::lamports(-(lamports as i64)), s.nonce, slot);
-        MempoolAction::BountyPay {
-            address_hex: self.address_hex.clone(),
-            to_hex: hex::encode(to),
+        .show(&self.shapes, seed)
+        .unwrap();
+        let opening = Opening {
+            terms: self.terms.clone(),
+            before: self.now.clone(),
+            action,
+        };
+        let digest = n.leg(
+            &place.tx,
+            &other,
+            &other_s,
+            &keys.vk(),
+            &COMMITMENT,
+            Moves::lamports(-gain),
+            other_s.nonce,
+            slot,
+        );
+        let signed = AcrossProof::OneTime(hex::encode(
+            keys.sign(other_s.nonce, &digest).unwrap().to_bytes(),
+        ));
+        let shown = AcrossProof::Contract {
+            opening_hex: hex::encode(opening.to_bytes()),
+            proof_hex: hex::encode(leg.node_bytes().unwrap()),
+        };
+        let leg = |account, commitment, lamports, shown| AcrossLeg {
+            account,
+            commitment,
             lamports,
-            wires_hex: None,
-            signature_hex: hex::encode(by.sign(&wide(&m)).to_bytes()),
-        }
+            asset: NATIVE,
+            amount: 0,
+            shown,
+        };
+        let tx = MempoolAction::AcrossInstances {
+            salt,
+            legs: vec![
+                leg(self.key, after.commitment(), gain, shown),
+                leg(other, COMMITMENT, -gain, signed),
+            ],
+            fee: 0,
+        };
+        (after, gain, tx)
     }
 
-    /// The account in the ledger is of the contract as it should be, and holds what the two books say; and the gateway tells wallets the same.
+    /// The account in the ledger is of the contract as it should be, and holds what the two books
+    /// say; the gateway reports the same under `provenContracts` with `proofMode == "l1_proof"`.
     #[track_caller]
     fn stands(&self, n: &Net) {
         let s = n.shown(&self.key);
         let v = s.account.as_vk().unwrap();
-        assert_eq!(step::narrow(&v.commitment), Some(step::short(&self.now.commitment())));
-        assert_eq!((step::narrow(&v.vk), s.lamports), (Some(self.vk()), self.now.principal + self.now.bounty));
+        assert_eq!(v.commitment, wide(&self.now.commitment()));
+        assert_eq!((v.vk, s.lamports), (wide(&self.vk()), self.now.principal + self.now.bounty));
         let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
-        let c = state["contracts"].as_array().unwrap().iter().find(|c| text(&c["address"]) == self.address_hex).expect("the contract").clone();
-        assert_eq!(["principal", "bounty", "released", "rows"].map(|k| num(&c[k])), [self.now.principal, self.now.bounty, self.now.released, self.now.circuit.rows]);
-        assert_eq!((num(&c["cost"]) as u128, unhex(&c["circuit"])), (Measure::of(&self.now.circuit).cost, self.now.circuit.code()));
+        let c = state["provenContracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| text(&c["address"]) == self.address_hex)
+            .expect("the proven contract")
+            .clone();
+        assert_eq!(c["proofMode"], json!("l1_proof"));
+        assert_eq!(c["l1Proved"], json!(true));
+        assert_eq!(c["improvementCheck"], json!("zolean"));
+        assert_eq!(
+            ["principal", "bounty", "released", "rows", "lamports", "nonce"].map(|k| num(&c[k])),
+            [
+                self.now.principal,
+                self.now.bounty,
+                self.now.released,
+                self.now.circuit.rows,
+                self.now.principal + self.now.bounty,
+                s.nonce,
+            ]
+        );
+        assert_eq!(
+            (num(&c["cost"]) as u128, unhex(&c["circuit"]), unhex(&c["first"])),
+            (
+                Measure::of(&self.now.circuit).cost,
+                self.now.circuit.code(),
+                self.terms.first.code()
+            )
+        );
+        assert_eq!(num(&c["treasury"]["cap"]), PAYS);
+        assert_eq!(c["treasury"]["flexible"], json!(false));
+        assert!(!unhex(&c["opening"]).is_empty());
+        assert!(
+            state["venueProofs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|vp| vp["venue"] == "provenContract"
+                    && vp["address"] == self.address_hex
+                    && vp["proofMode"] == "l1_proof"),
+            "provenContract missing from venueProofs: {}",
+            state["venueProofs"]
+        );
     }
 }
 
 #[test]
 fn a_contract_pays_strangers_for_a_cheaper_circuit() {
-    let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/solana-squared-certs"), PathBuf::from);
-    let o = timed("certificates at hand", || Offers::load(&artifacts(), Some(&kept)).unwrap());
-    let (owner, payer, stranger) = (user(0x51), user(0x52), user(0x53));
-    let terms = o.terms(&artifacts(), addr(&owner), REWARD, 0).unwrap();
-    let key = home_of(&vk_of(&VkDesc::Bounty(terms)), Some(&step::short(&terms.floor_digest())), &step::short(&Contract::new(o.genesis.circuit.clone()).commitment()), 0);
-    let mut c = Known { terms, key, address_hex: hex_of(&key), now: Contract::new(o.genesis.circuit.clone()) };
-    let n = Net::with(|o| o.pool = false);
+    let dir = artifacts();
+    let pinned = ProvenContractEnv::load_strict(&dir).unwrap();
+    let vdir = dir.join("sem_vm/verifier");
+    let shapes = [
+        descriptor(&vdir, contract::PLAIN).unwrap(),
+        descriptor(&vdir, contract::BETTER).unwrap(),
+    ];
+    assert_eq!([shapes[0].digest(), shapes[1].digest()], pinned.shapes);
 
-    // Made on the certificate of its first circuit, and on no other.
-    let make = |cert: &[u8], statement: &[u64], circuit: &CircuitDesc| {
-        let mut w = BinWriter::new();
-        write_bounty_terms(&mut w, &terms);
-        MempoolAction::BountyCreate {
-            terms_hex: hex::encode(w.finish()),
-            circuit_code_hex: hex::encode(circuit.code()),
-            statement_words: statement.to_vec(),
-            zolean_cert_hex: hex::encode(cert),
+    let (owner, payer, stranger) = (Keys::new([0x51; 32]), Keys::new([0x52; 32]), Keys::new([0x53; 32]));
+    let [mine, funder, finder] = [&owner, &payer, &stranger]
+        .map(|k| home_of(&k.vk(), None, &COMMITMENT, 0));
+
+    let n = Net::with(|o| {
+        o.pool = false;
+        // One prover avoids two workers duplicating ClosingBook + Root proofs after the 30s lease.
+        o.provers = 1;
+        o.relays = Some(0);
+    });
+    let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
+    assert_eq!(network["settledBy"], json!("proof"));
+    assert_eq!(network["programCalls"], json!(true));
+    assert_eq!(network["provenContracts"], json!(true));
+    assert_eq!(network["provenTreasuries"], json!(true));
+    assert!(
+        network.get("contracts").is_none() || network["contracts"] == json!(false),
+        "legacy committee contracts flag must remain disabled on L1ZkProof: {network}"
+    );
+
+    // Open one-time accounts for owner, payer and stranger; fund payer on L1.
+    for k in [&owner, &payer, &stranger] {
+        n.act(|_| MempoolAction::CreateAccount {
+            vk: k.vk(),
+            commitment: COMMITMENT,
+            number: 0,
+            signer_pubkey_hex: None,
+        });
+    }
+    n.deposit(&address_of(&funder), 1_000_000_000);
+
+    // Legacy Proof::Floor contract creation and malformed treasury policies are refused on L1ZkProof.
+    let legacy_err = n.refused("legacy Proof::Floor BountyCreate", |_| MempoolAction::BountyCreate {
+        terms_hex: "00".into(),
+        circuit_code_hex: "00".into(),
+        statement_words: vec![],
+        zolean_cert_hex: "00".into(),
+    });
+    assert!(
+        legacy_err.contains("not an action") || legacy_err.contains("Proof::Floor"),
+        "unexpected legacy refusal: {legacy_err}"
+    );
+    let policy = Policy {
+        owner: hex_of(&mine),
+        unit: 1_000_000,
+        share: 5,
+        rows: 4,
+        flexible: false,
+        reward: REWARD,
+        number: 0,
+    };
+    for (what, bad) in [
+        ("zero-row treasury policy", Policy { rows: 0, ..policy.clone() }),
+        ("multi-row flexible policy", Policy { flexible: true, rows: 4, ..policy.clone() }),
+    ] {
+        n.refused(what, |_| MempoolAction::TreasuryOpen(bad.clone()));
+    }
+
+    let terms = Terms {
+        owner: mine,
+        first: pays(5, 4),
+        reward: REWARD,
+        number: 0,
+        statement: pinned.statement,
+    };
+    let vk = terms.key(pinned.shapes).bound_vk();
+    let key = home_of(&vk, None, &terms.fresh().commitment(), 0);
+    let mut c = Known {
+        shapes,
+        shape_digests: pinned.shapes,
+        terms,
+        key,
+        address_hex: hex_of(&key),
+        now: Contract {
+            circuit: pays(5, 4),
+            released: 0,
+            principal: 0,
+            bounty: 0,
+        },
+    };
+
+    // Open the bound-program treasury on L1.
+    n.act(|_| MempoolAction::TreasuryOpen(policy.clone()));
+    c.stands(&n);
+
+    // Negative controls on live /improve & /submit before funding.
+    let (principal, bounty) = (3 * PAYS, 8 * REWARD);
+    let (_, slot0) = n.still();
+    let (funded_after, _, fund_tx) = c.move_action(
+        &n,
+        Move::Fund { principal, bounty },
+        &payer,
+        funder,
+        None,
+        slot0,
+        [1; 32],
+    );
+    let bad_commitment = mutate_legs(&fund_tx, |l| l[0].commitment[0] ^= 1);
+    assert!(refused_at(&n, "/improve", "tampered commitment", |_| bad_commitment.clone())
+        .contains("does not move what the contract does"));
+    let bad_lamports = mutate_legs(&fund_tx, |l| {
+        l[0].lamports -= 1;
+        l[1].lamports += 1;
+    });
+    assert!(refused_at(&n, "/improve", "tampered lamports", |_| bad_lamports.clone())
+        .contains("does not move what the contract does"));
+    let mutated_proof = mutate_legs(&fund_tx, |l| {
+        if let AcrossProof::Contract { proof_hex, .. } = &mut l[0].shown {
+            let mut raw = hex::decode(&*proof_hex).unwrap();
+            let pos = raw.len() - 64;
+            raw[pos] ^= 1;
+            ProgramCall::from_node_bytes(&raw).expect("mutated proof still parses as SSQREG01");
+            *proof_hex = hex::encode(raw);
         }
-    };
-    n.refused("a contract on the certificate of an improvement", |_| make(&o.first.cert, &o.genesis.statement, &o.genesis.circuit));
-    n.refused("a contract that begins with another circuit than its certificate is about", |_| make(&o.genesis.cert, &o.genesis.statement, &o.over.new));
-    n.act(|_| make(&o.genesis.cert, &o.genesis.statement, &o.genesis.circuit));
+    });
+    assert!(refused_at(&n, "/improve", "mutated contract proof", |_| mutated_proof.clone())
+        .contains("program proof refused"));
+    let bare_proven = mutate_legs(&fund_tx, |l| {
+        if let AcrossProof::Contract { proof_hex, .. } = &l[0].shown {
+            l[0].shown = AcrossProof::Proven(proof_hex.clone());
+        }
+    });
+    refused_at(&n, "/improve", "bare Proven on /improve", |_| bare_proven.clone());
     c.stands(&n);
 
-    // Somebody pays 0.1 SOL and a bounty into it. Its owner has no account here.
-    n.open_account(&payer);
-    n.open_account(&stranger);
-    n.deposit(&address_of(&account_of(&payer)), 1_000_000_000);
-    let (principal, bounty) = (5 * PAYS, 8 * REWARD);
-    let salt = n.salt();
-    // Neither what no payment of the circuit takes out again, nor a bounty beyond the prizes for all of its rows.
-    let all = REWARD * u64::try_from(Measure::of(&c.now.circuit).cost).unwrap();
-    for (p, b, why) in [(PAYS + 1, 0, "multiple of"), (0, all + 1, "nobody could ever take the rest out")] {
-        assert!(n.refused(why, |slot| c.fund(&n, &payer, p, b, salt, slot)).contains(why));
-    }
-    n.act(|slot| c.fund(&n, &payer, principal, bounty, salt, slot));
-    (c.now.principal, c.now.bounty) = (principal, bounty);
+    // Fund principal + bounty via real closing-book proof on /improve.
+    let payer_before = n.shown(&funder).lamports;
+    act_at(&n, "/improve", |slot| {
+        if slot == slot0 {
+            fund_tx.clone()
+        } else {
+            c.move_action(&n, Move::Fund { principal, bounty }, &payer, funder, None, slot, [1; 32]).2
+        }
+    });
+    c.now = funded_after;
     c.stands(&n);
+    assert_eq!(n.shown(&funder).lamports, payer_before - principal - bounty);
 
-    let (to, was) = ([0xB7; 32], n.balances(&[[0xB7; 32]]));
-    let owner_pays = |c: &mut Known, times: u64| {
-        let before = n.balances(&[to]);
-        let seq = n.act(|slot| c.pay(&n, &owner, &to, PAYS, slot));
-        n.paid_out(seq, &[(to, PAYS)], &before);
-        (c.now.released, c.now.principal) = (times * PAYS, principal - times * PAYS);
+    // Helper: owner draws PAYS into `mine`, verified by closing-book proof and settled on L1.
+    let owner_pays = |c: &mut Known, first: bool, seed: u8| {
+        let had = n.shown(&mine).lamports;
+        let expected = c.now.after(&c.terms, &Move::Pay { lamports: PAYS, first }).unwrap().0;
+        act_at(&n, "/improve", |slot| {
+            c.move_action(&n, Move::Pay { lamports: PAYS, first }, &owner, mine, None, slot, [seed; 32]).2
+        });
+        c.now = expected;
         c.stands(&n);
+        assert_eq!(n.shown(&mine).lamports, had + PAYS);
     };
-    owner_pays(&mut c, 1);
 
-    // What is not an improvement, or not shown to be one. Nothing changes, and why it is refused says what is missing.
-    let salt = n.salt();
-    let refused = |c: &Known, what: &str, next: &CircuitDesc, cert: &[u8], prize: u64, names: &str| {
-        let why = n.refused(what, |slot| c.improve(&n, &stranger, next, cert, prize, salt, slot));
-        assert!(why.contains(names), "{what}: {why}");
-        c.stands(&n);
-    };
-    let rows = |c: &CircuitDesc| Measure::of(c).cost as u64;
-    let saved = |a: &CircuitDesc, b: &CircuitDesc| rows(a).saturating_sub(rows(b)) * REWARD;
-    let first = saved(&o.first.old, &o.first.new);
-    refused(&c, "a circuit that pays a lamport more, with its certificate for a larger floor", &o.over.new, &o.over.cert, saved(&o.over.old, &o.over.new), "Within new old: a payment of 20000001 lamports");
-    let dead = CircuitDesc::from_code(&[&1u64.to_le_bytes()[..], &[0, 3], &1u64.to_le_bytes(), &[3], &0u64.to_le_bytes(), &[3], &0u64.to_le_bytes()].concat()).unwrap();
-    refused(&c, "a circuit that never pays", &dead, &o.first.cert, saved(&o.first.old, &dead), "Within old new: a payment of");
-    refused(&c, "the circuit in force again", &o.first.old, &o.first.cert, 0, "cost new < cost old: 12 constraint rows, where the circuit in force has 12");
-    refused(&c, "a cheaper circuit with the certificate of another", &o.second.new, &o.second.cert, saved(&o.first.old, &o.second.new), "no proof of this improvement");
-    refused(&c, "a cheaper circuit with a certificate in another environment", &o.first.new, &o.back.cert, first, "no proof of this improvement");
-    refused(&c, "a larger prize than there is", &o.first.new, &o.first.cert, first + 1, "");
-
-    // Two improvements by somebody without a role here, each paid in the batch that has it.
-    for (i, step) in [&o.first, &o.second].into_iter().enumerate() {
-        let (had, prize) = (n.shown(&account_of(&stranger)).lamports, saved(&step.old, &step.new).min(c.now.bounty));
-        assert!(prize > 0);
-        let salt = n.salt();
-        n.act(|slot| c.improve(&n, &stranger, &step.new, &step.cert, prize, salt, slot));
-        (c.now.circuit, c.now.bounty) = (step.new.clone(), c.now.bounty - prize);
-        c.stands(&n);
-        assert_eq!(n.shown(&account_of(&stranger)).lamports, had + prize);
-        println!("  {} constraint rows where there were {}, and {prize} lamports for it", rows(&step.new), rows(&step.old));
-        // The owner's payments are what they were.
-        owner_pays(&mut c, 2 + i as u64);
+    // A stranger cannot prove an owner payment, and cannot steal a finder-named derivation.
+    {
+        let (_, slot) = n.still();
+        let nonce = n.shown(&c.key).nonce;
+        let bad_pay = Move::Pay { lamports: PAYS, first: false };
+        let with = With { other: finder, first: false };
+        let (_, place) = contract::place(&c.terms, &c.now, &bad_pay, c.vk(), [c.key, n.inst], [nonce, slot], with).unwrap();
+        assert!(
+            Leg { terms: &c.terms, before: &c.now, action: &bad_pay, finding: None, place: &place, vk: c.vk(), with: Some(with) }
+                .run()
+                .is_err(),
+            "stranger must not be able to prove Move::Pay"
+        );
+        let stolen = Finding::read(&dir, FIRST_FOLD, &mine).unwrap();
+        let improve_two = Move::Improve { next: pays(10, 2) };
+        let (_, place) = contract::place(&c.terms, &c.now, &improve_two, c.vk(), [c.key, n.inst], [nonce, slot], with).unwrap();
+        assert!(
+            Leg { terms: &c.terms, before: &c.now, action: &improve_two, finding: Some(&stolen), place: &place, vk: c.vk(), with: Some(with) }
+                .run()
+                .is_err(),
+            "finder-named derivation for owner must not prove improvement for stranger"
+        );
+        let wrong_step = Finding::read(&dir, SECOND_FOLD, &finder).unwrap();
+        assert!(
+            Leg { terms: &c.terms, before: &c.now, action: &improve_two, finding: Some(&wrong_step), place: &place, vk: c.vk(), with: Some(with) }
+                .run()
+                .is_err(),
+            "2->1 derivation must not prove 4->2 improvement"
+        );
     }
-    // The first prize was whole; the second was what was left.
-    assert_eq!((c.now.bounty, c.now.principal), (0, principal - 3 * PAYS));
-    let salt = n.salt();
-    let why = n.refused("the four rows back in force, with a proof that they do the same", |slot| c.improve(&n, &stranger, &o.back.new, &o.back.cert, 0, salt, slot));
-    assert!(why.contains("cost new < cost old: 12 constraint rows, where the circuit in force has 3"), "{why}");
-    // The owner takes out the rest, and needs nobody for it.
-    let thief = n.refused("a payment that the owner did not sign", |slot| c.pay(&n, &stranger, &to, PAYS, slot));
-    assert!(thief.contains("the owner's signature"), "{thief}");
-    owner_pays(&mut c, 4);
-    owner_pays(&mut c, 5);
+
+    // Two improvements by a stranger with finder-named `.zolean` derivations: 4->2 rows, then 2->1 rows.
+    let rows = |cd: &CircuitDesc| Measure::of(cd).cost as u64;
+    let first_finding = timed("bounty_first finding", || Finding::read(&dir, FIRST_FOLD, &finder).unwrap());
+    let second_finding = timed("bounty_second finding", || Finding::read(&dir, SECOND_FOLD, &finder).unwrap());
+    let steps = [
+        (pays(10, 2), &first_finding, 6 * REWARD, 3u8, 4u8),
+        (pays(20, 1), &second_finding, 2 * REWARD, 5u8, 6u8),
+    ];
+    for (next_circuit, finding, expected_prize, imp_seed, pay_seed) in steps {
+        let had = n.shown(&finder).lamports;
+        let old_cost = rows(&c.now.circuit);
+        let action = Move::Improve { next: next_circuit.clone() };
+        let (expected_after, expected_gain) = c.now.after(&c.terms, &action).unwrap();
+        assert_eq!((-expected_gain) as u64, expected_prize);
+        act_at(&n, "/improve", |slot| {
+            c.move_action(&n, action.clone(), &stranger, finder, Some(finding), slot, [imp_seed; 32]).2
+        });
+        c.now = expected_after;
+        c.stands(&n);
+        assert_eq!(n.shown(&finder).lamports, had + expected_prize);
+        println!(
+            "  {} constraint rows where there were {}, and {expected_prize} lamports for it",
+            rows(&next_circuit),
+            old_cost
+        );
+        // Owner's payments continue under the newly installed circuit.
+        owner_pays(&mut c, false, pay_seed);
+    }
+    assert_eq!((c.now.bounty, c.now.principal, c.now.released), (0, PAYS, 2 * PAYS));
+
+    // Owner draws the final payment using the immutable first circuit (`first: true`), emptying the contract.
+    owner_pays(&mut c, true, 7);
+    assert_eq!((c.now.bounty, c.now.principal, c.now.released), (0, 0, principal));
     assert_eq!(n.shown(&c.key).lamports, 0);
+    assert_eq!(n.shown(&mine).lamports, principal);
+
+    // Owner withdraws all released principal out to L1 and confirms L1 payout.
+    let (to, was) = ([0xB7; 32], n.balances(&[[0xB7; 32]]));
+    let salt = n.salt();
+    let exit_seq = n.act(|slot| {
+        let exits = vec![Crossing::value(key_of(&to), principal)];
+        let tx = tx_of(&salt, &exits, std::iter::once(mine));
+        let s = n.shown(&mine);
+        let m = n.leg(&tx, &mine, &s, &owner.vk(), &COMMITMENT, Moves::lamports(-(principal as i64)), s.nonce, slot);
+        let auth_hex = hex::encode(owner.sign(s.nonce, &m).unwrap().to_bytes());
+        MempoolAction::TransferOrExit {
+            salt,
+            from: mine,
+            from_new_commitment: COMMITMENT,
+            to: None,
+            to_new_commitment: None,
+            to_new_vk: None,
+            exit_recipient_hex: Some(hex::encode(to)),
+            lamports: principal,
+            asset: NATIVE,
+            token_amount: 0,
+            fee: 0,
+            auth_hex,
+            signer_pubkey_hex: None,
+        }
+    });
+    n.paid_out(exit_seq, &[(to, principal)], &was);
     assert_eq!(n.balances(&[to])[0], was[0] + principal);
-    // The members agree on it from their own logs, after a restart too.
+
+    // The members agree on the proven contract from their own logs, after a restart too.
     n.of.kill("committee-1").unwrap();
     n.of.start("committee-1").unwrap();
+    n.still();
     c.stands(&n);
 }
