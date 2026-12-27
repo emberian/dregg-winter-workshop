@@ -306,6 +306,7 @@ impl Duplex {
     }
 
     /// Absorb words in order.
+    #[cfg(target_arch = "wasm32")]
     pub fn absorb_words(&mut self, words: &[u64]) {
         for &w in words {
             self.absorb(w);
@@ -337,6 +338,7 @@ impl Duplex {
     }
 
     /// Draw `K` words.
+    #[cfg(target_arch = "wasm32")]
     pub fn draw_words<const K: usize>(&mut self) -> [u64; K] {
         core::array::from_fn(|_| self.draw())
     }
@@ -443,11 +445,81 @@ impl Duplex {
     }
 }
 
+// Keep the compact scalar loops on the wallet. On native hosts the first word
+// of each piece handles direction changes and block boundaries in one place.
+#[cfg(not(target_arch = "wasm32"))]
+impl Duplex {
+    /// Leave the final block pending even when it is full. Only a following
+    /// absorb, draw or align determines which kind of call closes it.
+    pub fn absorb_words(&mut self, mut words: &[u64]) {
+        while let Some((&first, tail)) = words.split_first() {
+            self.absorb(first);
+            let n = tail.len().min(DUPLEX_BLOCK - self.len);
+            self.pending[self.len..self.len + n].copy_from_slice(&tail[..n]);
+            self.len += n;
+            words = &tail[n..];
+        }
+    }
+
+    /// Copy consecutive words of the current rate before the next permutation.
+    pub fn draw_words<const K: usize>(&mut self) -> [u64; K] {
+        let mut words = [0; K];
+        let mut out = words.as_mut_slice();
+        while let Some((first, tail)) = out.split_first_mut() {
+            *first = self.draw();
+            let n = tail.len().min(DUPLEX_RATE - self.pos);
+            tail[..n].copy_from_slice(&self.state[self.pos..self.pos + n]);
+            self.pos += n;
+            out = &mut tail[n..];
+        }
+        words
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keccak::turboshake256;
     use crate::rng::SplitMix64;
+
+    #[test]
+    #[cfg(feature = "std")]
+    fn buffered_words_match_scalar_calls_and_checkpoints() {
+        let run = |bulk| with_duplex_tap(|| {
+            let mut d = Duplex::new();
+            let mut history = Vec::new();
+            let mut draws = Vec::new();
+            let words = core::array::from_fn::<_, 65, _>(|i| i as u64 + 1);
+            for split in 0..=words.len() {
+                for part in [&words[..split], &words[split..]] {
+                    if bulk {
+                        d.absorb_words(part);
+                    } else {
+                        for &w in part { d.absorb(w); }
+                    }
+                    history.push(d.export());
+                    d = Duplex::import(history.last().unwrap()).unwrap();
+                }
+                if split % 3 == 0 { d.align(); }
+                if bulk {
+                    draws.extend(d.draw_words::<0>());
+                    draws.extend(d.draw_words::<5>());
+                    d.absorb_words(&[]);
+                    draws.extend(d.draw_words::<{ DUPLEX_RATE * 2 }>());
+                } else {
+                    draws.extend((0..5 + 2 * DUPLEX_RATE).map(|_| d.draw()));
+                }
+                history.push(d.export());
+            }
+            (draws, history)
+        });
+        let (actual, trace) = run(true);
+        let (expected, reference) = run(false);
+        assert_eq!(actual, expected);
+        assert_eq!(trace.calls, reference.calls);
+        assert_eq!(trace.absorbed, reference.absorbed);
+        assert_eq!(trace.squeezed, reference.squeezed);
+    }
 
     /// A duplex imported from its export continues exactly as the original, whether it was
     /// handed over absorbing mid-block or squeezing mid-rate; out-of-range words are refused.
