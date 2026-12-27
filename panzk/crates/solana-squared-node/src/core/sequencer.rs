@@ -1632,7 +1632,14 @@ impl Sequencer {
                 return Err(crate::book::ASKS_A_KEEPER.into());
             }
         }
-        if intent_of(&action).is_some_and(|n| self.summed.contains(&n)) {
+        if let Some(n) = intent_of(&action).filter(|n| self.summed.contains(n)) {
+            // Whoever lost the answer sends the order again, and the batch that opened it may still be on its way to L1: it hears what that batch did for it, with those who wait there.
+            if let Some(q) = self.behind.values_mut().find(|q| q.summed.contains(&n))
+                && let Some(item) = PublicPart::from_bytes(q.how.public_hex.as_slice())?.items.iter().position(|i| intent_of(&i.action) == Some(n))
+            {
+                q.waiting.push(Waiting { req_id, action, item: Some(item), own: None, at_risk: 0, promised: false, desk: true, signed: None });
+                return Ok(());
+            }
             return Err(SHUT.into());
         }
         if matches!(action, MempoolAction::SealedGgEnvelope { .. }) {
