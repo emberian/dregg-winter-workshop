@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dsig.Spine.OpeningChainCore
+import Dsig.Spine.OpeningScheduleBudget
 
 /-!
 # Merkle continuation, binding extraction, and prefix-invariance
@@ -31,12 +32,6 @@ open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 
 set_option autoImplicit false
 set_option maxHeartbeats 800000
-
-/-- Decoder invariants for `Proof`: every lane list has 64 elements and every Merkle sibling has
-`r.target.digestBytes` bytes. Definitionally equal to `Schedule.WellFormed`. -/
-def WellFormedProof (r : Row) (o : Output) : Prop :=
-  (∀ a ∈ o.pf.lanes, a.length = 64) ∧
-    ∀ op ∈ o.pf.openings, ∀ s ∈ op.sibs, s.length = r.target.digestBytes
 
 /-! ## Strategy monotonicity helper -/
 
@@ -1180,11 +1175,11 @@ theorem merkleGoStrat_within (db Q : Nat) (hdb : db ≤ 48) (pf : Proof)
         exact Nat.mul_le_mul_left 76 hitLen
       omega
 
-/-- **Call budget of `merkleCont`:** under `r.shapeOk = true`, `WellFormedProof r o`, and
+/-- **Call budget of `merkleCont`:** under `r.shapeOk = true`, `Schedule.WellFormed r o`, and
 `shapeBad = false`, `merkleCont r o c` fits inside `8645 * r.queries` queries for EVERY `c : Coins`
 (matching `Schedule.complete_within`). -/
 theorem merkleCont_within (r : Row) (o : Output) (hr : r.shapeOk = true)
-    (hw : WellFormedProof r o) (_hsh : shapeBad r o.claims o.pf = false) (c : Coins) :
+    (hw : Schedule.WellFormed r o) (_hsh : shapeBad r o.claims o.pf = false) (c : Coins) :
     (merkleCont r o c).Within (8645 * r.queries) := by
   have hdb : r.target.digestBytes ≤ 48 := by cases r.target <;> decide
   have hr' := hr
@@ -2021,7 +2016,7 @@ theorem extractStage_prefix_eq (hleft : ∀ x, pinv (p x) = x) (hright : ∀ y, 
 
 end Extraction
 
-/-! ## `merkle_binds_of_no_bad`: `Accepts` + `WellFormedProof` + `¬ badAfter` implies `BindsTo` -/
+/-! ## `merkle_binds_of_no_bad`: `Accepts` + `Schedule.WellFormed` + `¬ badAfter` implies `BindsTo` -/
 
 private theorem chunks_go_congr {α : Type} (k : Nat) (hk : 0 < k) :
     ∀ (f1 f2 : Nat) (xs : List α), xs.length ≤ f1 → xs.length ≤ f2 →
@@ -2354,7 +2349,7 @@ private theorem merkleGo_stagesAre (r : Row) (hr : r.shapeOk = true)
       rw [show 1 + off + 1 = 1 + (off + 1) by omega, hht_next] at hmg'
       exact ih rest (off + 1) hks_next hsts_next hmg'
 
-/-- **Main Merkle binding theorem:** under `r.shapeOk = true`, `WellFormedProof r o`, `Accepts p r o`,
+/-- **Main Merkle binding theorem:** under `r.shapeOk = true`, `Schedule.WellFormed r o`, `Accepts p r o`,
 `badAfter db p pinv C A = false`, and assuming `(C o).run`'s log contains the log of `merkleCont r o c`
 (supplied by `Schedule.continuation_run`), `BindsTo` holds with stage-0 `extract0` on `A`'s log
 and later stages `extractOracles` on the combined log `(finish C A).run`. -/
@@ -2363,7 +2358,7 @@ theorem merkle_binds_of_no_bad (r : Row) (hr : r.shapeOk = true)
     (A : Strategy Output) (C : Continuation)
     (hnobad : badAfter r.target.digestBytes p pinv C A = false)
     (hacc : Accepts p r (A.run p pinv).1)
-    (hwf : WellFormedProof r (A.run p pinv).1)
+    (hwf : Schedule.WellFormed r (A.run p pinv).1)
     (hmerkle_sub :
       let o := (A.run p pinv).1
       let c := coinsBoundP p (.turboShake r.target.digestBytes) r o.pf
