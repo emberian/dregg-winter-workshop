@@ -547,9 +547,9 @@ Summing independently drawn integer boxes gives a nonuniform distribution. `coOu
 
 To show $abs(w) <= "max_abs"$ for a shared $w$, `coOuterLab71` commits to 32 bits $b_i$ and derives public weights $W_i$ with $sum_i W_i = 2 dot "max_abs"$. It checks booleanity and $w = sum_i b_i W_i - "max_abs"$. `signed_subset_range_gate_sound` gives the implication over integers for any number of bits. The code caps $"max_abs"$ at $2^(30)$. The weights are $1, 2, 4, ...$ up to the largest power that fits, then a remainder, then zeros, so every subset sum from 0 to the span is reachable and nothing beyond it is. For $"max_abs" = 5$ the span is 10 and the weights are $(1, 2, 4, 3, 0, ...)$. Their subset sums are exactly ${0, ..., 10}$, so $w$ ranges over $[-5, 5]$.
 
-=== Sharing binary field elements with coZoda
+=== Sharing binary field elements with coZodaBinPcs
 
-In `coZoda` (`dsig-binfield/src/cosnark_zoda.rs`), $N >= 2$ seats hold XOR shares in $"GF"(2^(64))$. Reed–Solomon encoding commutes with that sharing. Each seat commits separately. The public verifier needs no secret shares or MAC keys, but the transcript binds $N$ and the proof carries evidence for every seat.
+In `coZodaBinPcs` (`dsig-binfield/src/cosnark_zoda.rs`), $N >= 2$ seats hold XOR shares in $"GF"(2^(64))$. Reed–Solomon encoding commutes with that sharing. Each seat commits separately. The public verifier needs no secret shares or MAC keys, but the transcript binds $N$ and the proof carries evidence for every seat.
 
 For tensor ZODA, `CoZodaStatement` fixes the plan and its security target, the seat count, evaluation point, expected value, linear constraints and optional hiding dimensions. `verify_co_zoda` authenticates sampled rows and columns against each seat's roots and checks their XOR combination. Each seat contributes three 48-byte roots. The commitment payload alone is $144 N$ bytes, or $864 N$ with five additional commitments per seat for the hiding mask. The sampled data, paths and sumcheck messages cost extra. Hiding mode restricts constraints to the data rectangle and requires at least five more padding rows and columns than the corresponding sample counts.
 
@@ -594,7 +594,7 @@ Before releasing commitments, the provers check a random combination of the witn
   "Committee proofs over shared witnesses",
   tag: "co_outerlab71 / cosnark_zoda",
   purpose: [Prove a public statement from a witness held in shares.],
-  inputs: [$N$ seats with additive shares over $"GF"(p_(61))$ (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZoda`); public statement; anti-rushing commitments.],
+  inputs: [$N$ seats with additive shares over $"GF"(p_(61))$ (`coOuterLab71`, $2 <= N <= 256$) or XOR shares in $"GF"(2^(64))$ (`coZodaBinPcs`); public statement; anti-rushing commitments.],
   outputs: [A `coOuterLab71` receipt under 64 KiB at `Standard128` in the measured cases, or a collaborative `CoZodaProof` or `CoPrefixProof` with per-seat openings.],
   law: [For `coOuterLab71` the commitments add, the tightened box has zero pRHL loss and the signed subset-sum range gate is sound for $"max_abs" <= 2^(30)$. The binary verifiers check the public statement and the seat evidence.],
   refusals: [Failed relation (`InvalidWitness` for `coOuterLab71`, `InvalidWitnessRelation` for the binary protocols), authenticated opening faults with identified seat, constraints outside the data region in hiding mode.],
