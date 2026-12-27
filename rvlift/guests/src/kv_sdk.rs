@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Fixed-footprint, allocator-free guest storage. The guest checks neither its rows nor
-//! who calls: that is for a KV book, which authenticates both sides of every row against
-//! one rolling root, each occupied slot under its full caller key, and caller and intent
-//! against the transaction. `--rvcfg-leg` and `--rvcfg-port-leg` check none of it and
-//! refuse these guests. Paths stay outside the CPU trace. A zero value denotes absence.
+//! Fixed-footprint, allocator-free guest storage. The registered KV book authenticates
+//! both sides of every row against one rolling root. Paths stay outside the CPU trace.
+//! A zero value denotes absence. Each occupied slot belongs to its full caller key.
 
 use core::marker::PhantomData;
 
