@@ -306,7 +306,7 @@ def PaymentsFrom (H : Comp) (Q : Asked) (mem : Heap) (inst acc first : Dg) (cnt 
     OrdersEnd mem (chainFrom H acc (l.map fun o => chain H (o.leg inst))) (paymentReceipt mem) (cnt + w64 l.length) ret
 
 def EntryOrders (H : Comp) (Q : Asked) (mem : Heap) (inst pre : Dg) (ret : Word) : Prop :=
-  OrdersFrom H Q mem inst pre Dg.zero 0#64 ret ∨
+  (assetAt mem ≠ 0#64 ∧ OrdersFrom H Q mem inst pre Dg.zero 0#64 ret) ∨
   (assetAt mem = 0#64 ∧ PaymentsFrom H Q mem inst pre Dg.zero 0#64 ret)
 
 def ordersContracts (H : Comp) (Q : Asked) : BookContracts ordersBook
@@ -421,7 +421,7 @@ theorem signedEntry_region : RegionSatisfiesContract ordersBook sponge (ordersCo
   rw [ite_eq_left (decide_eq_true az)] at c
   have c : OrdersFrom H Q mem (DW.v V (dwAt 6)) (DW.v V (dwAt 2)) (DW.v V ⟨zero, zero, zero, zero⟩) (V zero.id) (V r.id) := c.2
   rw [dw0 h0, h0] at c
-  exact ⟨hcs, .inl c⟩
+  exact ⟨hcs, .inl ⟨az, c⟩⟩
 
 set_option maxHeartbeats 4000000 in
 /-- **A lane of an order.** -/
@@ -732,18 +732,28 @@ def PaymentsSaid (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) 
 def Authorizations (H : Comp) (Q : Asked) (inst pre post : Dg) (outs : List Word) : Prop :=
   OrdersSaid H Q inst pre post outs ∨ PaymentsSaid H Q inst pre post outs
 
-/-- **An accepted run of the book's semantics** from region `0` with status `0`: its public words say so (`OrdersSaid`). -/
-theorem ordersBook_semantics (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec) (sem : BookSem ordersBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
-    Authorizations H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2)) := by
-  rcases (prove_sembook_sound ordersBook 0 ordersBook_anchors_ok sponge (ordersContracts H Q) (ordersBook_regions hs) mem rec sem entry ok).2 with ord | ⟨zero, group⟩
+/-- Keep the discriminator tested by the entry program. The nonzero asset
+branch signs orders and the zero branch signs a group of payments. -/
+theorem ordersBook_selected (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec) (sem : BookSem ordersBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    (assetAt mem ≠ 0#64 → OrdersSaid H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2))) ∧
+    (assetAt mem = 0#64 → PaymentsSaid H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2))) := by
+  rcases (prove_sembook_sound ordersBook 0 ordersBook_anchors_ok sponge (ordersContracts H Q) (ordersBook_regions hs) mem rec sem entry ok).2 with ⟨nz, ord⟩ | ⟨zero, group⟩
   · obtain ⟨l, ne, good, legs, c1, c2, e1, e2⟩ := ord
-    refine .inl ⟨txAt mem, poolAt mem, assetAt mem, l, ne, good, legs, c1, e1, c2, ?_⟩
+    refine ⟨fun _ => ⟨txAt mem, poolAt mem, assetAt mem, l, ne, good, legs, c1, e1, c2, ?_⟩, fun z => (nz z).elim⟩
     rw [e2, BitVec.zero_add]
     rfl
   · obtain ⟨l, ne, good, legs, c1, c2, target, e1, e2⟩ := group
     rw [← target] at good
-    refine .inr ⟨txAt mem, poolAt mem, paymentReceipt mem, l, ne, good, legs, c1, e1, c2, ?_⟩
+    refine ⟨fun nz => (nz zero).elim, fun _ => ⟨txAt mem, poolAt mem, paymentReceipt mem, l, ne, good, legs, c1, e1, c2, ?_⟩⟩
     rw [e2, BitVec.zero_add, zero]
+
+/-- An accepted run authorizes its public statement under the selected mode. -/
+theorem ordersBook_semantics (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec) (sem : BookSem ordersBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    Authorizations H Q (dgAt rec.carry 4) (dgAt rec.carry 0) (recAt mem (mem rec.ret).1) ((List.range 14).map (spineWord mem (mem rec.ret).2)) := by
+  obtain ⟨orders, payments⟩ := ordersBook_selected hs mem rec sem entry ok
+  by_cases zero : assetAt mem = 0#64
+  · exact .inr (payments zero)
+  · exact .inl (orders zero)
 
 /-- **What an owner is sure of.** Unfilled, its account loses the fee and nothing else. Filled, it loses the amount of what it gives and the fee, and has the least it takes or more of
 what it gets. The amounts are the signed words of its leg. -/
@@ -763,6 +773,6 @@ theorem Filled.Good.takes {inst pool : Dg} {asset : Word} {o : Filled} (g : o.Go
     · exact .inr ⟨e, by simp [Filled.lamports, h, e], by simp [Filled.tokens, h, e]⟩
     · exact .inl ⟨e, by simp [Filled.lamports, h, e], by simp [Filled.tokens, h, e]⟩
 
-#assert_std_axioms step_region_here signedEnd_region signedEntry_region signedOrder_region payment_region ordersBook_regions ordersBook_semantics Filled.Good.takes
+#assert_std_axioms step_region_here signedEnd_region signedEntry_region signedOrder_region payment_region ordersBook_regions ordersBook_selected ordersBook_semantics Filled.Good.takes
 
 end PanZk.Zkvm.SolanaSquared.Book
