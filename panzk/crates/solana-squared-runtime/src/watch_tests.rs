@@ -83,6 +83,49 @@ fn two_histories_of_one_batch_are_seen() {
     one(&w, Statement::OneHistory, &["settled 3 batches at slot 11", "4 at slot 10"]);
 }
 
+/// A custody vault counts settlements. Where one is of several batches L1 stands at the last of them, whether the nodes had shown it by then or not, and nothing is owed or broken. A state that no batch
+/// left is another history.
+#[test]
+fn a_custody_vault_stands_where_its_state_says() {
+    let custody = || Plan { execution: L1ExecutionKind::in_room(format!("custody:{}", "07".repeat(32))), ..plan() };
+    let at = |slot: u64, count: u64, last: u64| Vault { state: after(last), settled: vec![], ..vault(slot, count, slot) };
+    let show = |w: &mut Watch, seq: u64| w.header(seq, "light-client", seq, seq, &digest(seq), &after(seq));
+    let mut w = Watch::new(custody());
+    w.vault(1, Vault { settled: vec![], ..vault(10, 0, 10) });
+    (0..4).for_each(|n| show(&mut w, n));
+    // Batches 0 and 1 at once, then batch 2 alone.
+    w.vault(5, at(20, 1, 1));
+    assert_eq!(w.settled(), Some(2));
+    w.vault(6, at(30, 2, 2));
+    assert_eq!(w.settled(), Some(3));
+    none(&w);
+    // Batches 3 to 6 at once, of which nobody has shown the last yet.
+    (4..6).for_each(|n| show(&mut w, n));
+    w.vault(7, at(40, 3, 6));
+    assert_eq!(w.settled(), Some(4));
+    show(&mut w, 6);
+    w.vault(8, at(41, 3, 6));
+    assert_eq!(w.settled(), Some(7));
+    // It rests there for longer than a lease, and owes nothing.
+    w.vault(9, Vault { slot: 42 + 2 * LEASE, ..at(41, 3, 6) });
+    none(&w);
+    assert_eq!(w.settled(), Some(7));
+    // It goes on to a state that none of the batches left.
+    show(&mut w, 7);
+    let astray = |slot| Vault { state: vec![9; 50], ..at(slot, 4, 7) };
+    w.vault(10, astray(400));
+    w.vault(11, astray(400 + LEASE));
+    none(&w);
+    w.vault(12, astray(401 + LEASE));
+    one(&w, Statement::OneHistory, &["no batch", "since slot 400"]);
+    // And it does not go back.
+    let mut w = Watch::new(custody());
+    (0..4).for_each(|n| show(&mut w, n));
+    w.vault(5, at(20, 2, 3));
+    w.vault(6, at(21, 1, 1));
+    one(&w, Statement::OneHistory, &["settled 1 batches at slot 21"]);
+}
+
 #[test]
 fn a_network_that_stands_is_seen() {
     // A certified batch that L1 does not take. The lease is counted from the look after it was seen.

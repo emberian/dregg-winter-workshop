@@ -435,6 +435,8 @@ pub struct Watch {
     /// The first look at the vault, which what nobody may take is compared with, and the last.
     first: Option<Vault>,
     l1: Option<Vault>,
+    /// Of a custody vault: how many settlements it had at the last look, whether a batch is known that left its state, and if none is, the slot since when.
+    counted: Option<(u64, bool, u64)>,
     /// When L1 was first seen to have settled how many batches: the time, the slot, and the number.
     looks: VecDeque<(u64, u64, u64)>,
     batches: BTreeMap<u64, Batch>,
@@ -464,7 +466,7 @@ impl Watch {
     pub fn new(plan: Plan) -> Watch {
         let nodes = plan.nodes.iter().map(|n| (n.0.clone(), Node::default())).collect();
         let mut w = Watch {
-            plan, nodes, within: None, purse_hours: PURSE_HOURS, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
+            plan, nodes, within: None, purse_hours: PURSE_HOURS, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, counted: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
             makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), troubles: vec![], next_trouble: 0, disks: BTreeMap::new(), heard: None, receipts: 0, entries: BTreeSet::new(), slowest: 0,
         };
         w.works();
@@ -615,6 +617,24 @@ impl Watch {
 
     // --- L1 ---
 
+    /// Make `v.seq` the number of the batch that L1 goes on with, and say whether it is known. A custody vault counts settlements, and one may be of several batches ([`crate::quorum_seat::joined`]): the
+    /// last of them is the one that left the vault's state. Until somebody shows that one, it is at least as many further as there were settlements.
+    fn stands(&mut self, v: &mut Vault) -> bool {
+        if !self.plan.execution.custody_room() || v.seq == 0 {
+            return true;
+        }
+        let count = v.seq;
+        let (had, known, since) = self.counted.unwrap_or((0, true, v.slot));
+        let Some(more) = count.checked_sub(had) else { return false };
+        let least = self.l1.as_ref().map_or(0, |l| l.seq) + more;
+        let same = more == 0 && known && self.l1.as_ref().is_some_and(|l| l.state == v.state);
+        let last = self.batches.range(least - 1..).rev().find(|(_, b)| b.state.as_ref().is_some_and(|s| s.what == v.state)).map(|(seq, _)| *seq);
+        v.seq = last.map_or(least, |n| n + 1);
+        let now = same || last.is_some();
+        self.counted = Some((count, now, if known { v.slot } else { since }));
+        now
+    }
+
     /// A look at the vault, whose answer came at `ms`.
     pub fn vault(&mut self, ms: u64, mut v: Vault) {
         let most = self.within.unwrap_or(u64::MAX);
@@ -629,6 +649,7 @@ impl Watch {
         if self.l1.as_ref().is_some_and(|l| v.slot < l.slot) {
             return;
         }
+        let known = self.stands(&mut v);
         if let Some(l) = self.l1.as_ref().filter(|l| v.seq < l.seq) {
             let said = format!("L1 has settled {} batches at slot {}, and had settled {} at slot {}", v.seq, v.slot, l.seq, l.slot);
             self.breaks(ms, ms, Statement::OneHistory, format!("L1 back to {}", v.seq), Until::Never, said);
@@ -638,7 +659,16 @@ impl Watch {
             self.shows(ms, "L1", seq, Some(d), None);
         }
         if let Some(last) = v.seq.checked_sub(1) {
-            self.shows(ms, "L1", last, None, Some(&v.state));
+            if known {
+                self.shows(ms, "L1", last, None, Some(&v.state));
+            } else if let Some((_, _, since)) = self.counted
+                && v.slot > since.saturating_add(v.lease)
+                && self.batches.range(last..).any(|(_, b)| b.state.is_some())
+            {
+                let state = hex::encode(&v.state);
+                let said = format!("L1 stands at the state {state} since slot {since}, and no batch that anybody shows left it");
+                self.breaks(ms, ms, Statement::OneHistory, format!("the state {state} of L1"), Until::Never, said);
+            }
         }
         self.mends(ms, |u| match u {
             Until::Settled(seq) => v.seq > *seq,
