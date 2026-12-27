@@ -1,0 +1,1 @@
+confidential-launchpad-e2e	panzk-ledger	test:confidential_launchpad_e2e	-	confidential_launchpad_	light	DSIG_THREADS=1	--nocapture --test-threads=1

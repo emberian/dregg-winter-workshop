@@ -101,6 +101,7 @@ pub mod certified;
 pub mod clock;
 pub mod collection;
 pub mod compact_dark_order;
+pub mod confidential_bonding_launch;
 pub use panzk_notes::solana_squared::credentials;
 pub mod dark_ladder;
 pub mod dark_portfolio_rotation;
@@ -161,6 +162,7 @@ pub use panzk_notes::solana_squared::shielded_spend;
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod simulator;
 pub use panzk_tibe::solana_squared::lattice_tibe;
+pub mod stealth_ceiling_session;
 pub mod step;
 use panzk_sequencing::solana_squared::tape;
 pub use panzk_notes::solana_squared::tree;
