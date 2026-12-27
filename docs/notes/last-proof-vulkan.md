@@ -18,14 +18,15 @@ a network may have provers of both kinds and the vault cannot tell them apart.
 `core::check_keys(manifest, role, gpu)` runs when a prover or a sequencer
 starts, and `core::proves_for(manifest, gpu)` in `ops check`. With the
 setting, the node needs `last-proof` and `vulkan` in its build and a device
-that opens: it makes the circuit's key, opens the device once and lets both
-go, or ends there with `opening last-proof GPU: ...` (no device or driver) or
-`a device needs a build with the vulkan feature`. Without the setting, a node
-opens no device. `core::execute_prover_job` takes the same setting on the
-`ssq-prover` thread, which opens a device of its own at its first proof and
-keeps it. `core/custody.rs` keeps the key of each installed room for as long
-as the process runs: a room's rows and plan are read once, so new rows need a
-restart. A device that fails later fails that job with an error, and no path
+that opens: it makes the circuit's key and opens the device once, or ends
+there with `opening last-proof GPU: ...` (no device or driver) or `a device
+needs a build with the vulkan feature`. Without the setting, a node opens no
+device. `core::execute_prover_job` takes the same setting on the `ssq-prover`
+thread, which opens a device of its own at its first proof and keeps it.
+`core/custody.rs` keeps the key of each installed room for as long as the
+process runs, a prover's from its start on (a sequencer makes the key to know
+its name and lets it go): a room's rows and plan are read once, so new rows
+need a restart. A device that fails later fails that job with an error, and no path
 goes from the device's prover to the CPU's. `solana-squared prove --gpu`, the
 prover outside a network, has no check at its start and reports a missing
 device at each job. `LastProver::new` is the CPU constructor.
@@ -136,8 +137,9 @@ set to the sample CPU directory. Use that sample's rows as
 * Table fill (`Circuit::fill`) parallelizes hashing carries directly from the
   64-bit state words via bit-parallel full adders inside the row pass and
   uses `pclmulqdq` when the processor has it. The block values at beta are
-  computed from the table in host memory, where the device's 192 MiB of them
-  used to be downloaded. Total readback at `k = 18` went from 201.9 MB to
+  computed from the table in host memory by both provers (`wired::blocks_at`);
+  the device used to compute them and send 192 MiB back, and has no such
+  kernel now. Total readback at `k = 18` went from 201.9 MB to
   692 KB.
 * Circuit setup, transcript, rows/reads/wires checks, fixed column openings
   and final serialization remain on the CPU. The device meter counts
