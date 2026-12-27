@@ -179,7 +179,7 @@ Read from the processes of the public Devnet network: memory and processor time 
 | A prover for the room `open` | 880 MB | 15 minutes | 1 MB |
 | The same, where batches are [folded](provers.md#when-more-batches-come-than-solana-takes-one-by-one) | 8.5 GB | | |
 
-Those batches were nearly empty. A busier network costs its members and its sequencer more, and how much more is not measured: networks that run markets, agents and programs took up to 330 MB a member and 380 MB for the sequencer. The sequencer proves for the owners of private notes and for the faucet, and keeps the memory of its largest proof for the next one: 640 of those 950 MB, seen over 70 batches with some of everything. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
+Those 182 batches were nearly empty. Networks running markets, agents and programs used up to 330 MB per committee member and 380 MB for the sequencer. The sequencer proves for the owners of private notes and for the faucet, and keeps the memory of its largest proof for the next one: 640 of those 950 MB, seen over 70 batches with some of everything. A prover needs the same for an empty batch as for a full one; [what each room takes](provers.md#measure-a-machine).
 
 * What is on the disk of a node: `node.wal`, its log; `states/`, whole states, of which it keeps the last few; `batches/`, every published batch, with a script beside the newest, in a member and in the light client; `notes`, the records of all notes, in the light client and the sequencer. The batches and the notes grow with the network. A state is as large as the ledger, and a node writes one every 64 batches.
 * **Give a prover 9 GB or more** in a network that settles by proof. It folds when batches wait, and for every batch that has a ledger inside. Under a limit of 8 GB one such proof took 283 seconds in place of 11, and all that everybody was to be paid waited for it. `solana-squared check` says when it has less.
@@ -187,6 +187,39 @@ Those batches were nearly empty. A busier network costs its members and its sequ
 * **`threads`** in a node's file is how many threads it proves and verifies on, by default as many as there are cores. A prover keeps the cores it takes until it stops. Two provers on one machine need `threads` in both files, or the first takes every core.
 * To build and to emit the files takes more than to run: an emitter uses up to 16 GB, and `scripts/emit-all` runs as many at once as the memory holds, four at most. All of it was done under a limit of 14 GB.
 * Certificates for contracts that pay for their improvement take 10 to 14 GB, and those that replace a verifier more than most machines have: [replaceable verifiers](replaceable-verifiers.md).
+
+### Opening 1,000 accounts on a local network
+
+Both local networks settled **1,000 batches**, each opening one new Ed25519 account. The [resource tests](../../panzk/crates/solana-squared-node/tests/multi_node/resources.rs) ran once each on Linux host `dregg-burst-1` on 26 December 2026, at commit `0cf31d6886` with the `measure` profile, eight threads and a 36 GB memory limit. One sequencer kept up to 12 batches in flight. Three provers made `everyday80` proofs for the committee, whose signatures the vault checked in LiteSVM.
+
+Each column gives the largest reading for **one process** in that role. Peak resident memory (RSS) includes startup. The tests sampled each active `node.wal` before the first submission, after each submission and after settlement. Net growth is the final length less the initial 48 bytes, divided by 1,000.
+
+| Members | Process | Peak RSS (MB) | Sampled WAL peak (bytes) | Final WAL (bytes) | Net bytes per batch |
+|---:|---|---:|---:|---:|---:|
+| 4 | Sequencer | 141.9 | 6,490,956 | 3,572,489 | 3,572.4 |
+| 4 | Committee member | 182.9 | 858,188 | 577,813 | 577.8 |
+| 4 | Prover | 284.7 | 48 | 48 | 0.0 |
+| 4 | Light client | 84.7 | 48 | 48 | 0.0 |
+| 4 | Watchtower | 70.5 | 177,048 | 177,048 | 177.0 |
+| 7 | Sequencer | 159.9 | 6,901,840 | 4,309,952 | 4,309.9 |
+| 7 | Committee member | 187.9 | 783,978 | 577,465 | 577.4 |
+| 7 | Prover | 280.4 | 48 | 48 | 0.0 |
+| 7 | Light client | 85.7 | 48 | 48 | 0.0 |
+| 7 | Watchtower | 71.3 | 177,048 | 177,048 | 177.0 |
+
+Allow room for compaction. The tests recorded 15 drops in the sequencer's log size in each run. With seven members it reached 6.90 MB and finished at 4.31 MB. Net growth alone misses those peaks, the temporary copy during a rewrite and the separate storage for states, batches and notes.
+
+| Settlement and gateway measurements | 4 members (`devnet_resources`) | 7 members (`evaluation_resources`) |
+|---|---:|---:|
+| Mean CU per `SETTLE` transaction | 3,262.4 | 3,754.9 |
+| Peak CU per `SETTLE` transaction | 3,272 | 3,786 |
+| Least CU left of 1,400,000 | 1,396,728 | 1,396,214 |
+| Largest signed settlement (bytes) | 1,329 | 1,645 |
+| Largest `POST /submit` body (bytes) | 237 | 237 |
+| Largest submission receipt (bytes) | 314 | 314 |
+| Largest `GET /state` response (bytes) | 70,994 | 71,606 |
+
+The CU figures come from the transaction metadata for all 1,000 settlements per network. LiteSVM charges one CU for its Ed25519 builtin. Body sizes exclude HTTP headers. These runs did not use real Devnet or mainnet, private notes, proof folding or the 19-unit deployment. Use the separate figures above when sizing a prover that folds batches.
 
 ## Settings of the sequencer
 
