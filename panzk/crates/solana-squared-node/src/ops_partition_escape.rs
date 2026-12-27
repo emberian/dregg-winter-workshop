@@ -73,7 +73,6 @@ pub(super) fn escape(by: &Payer, address: Pubkey, to: Pubkey, code: &Path, from:
         return Err("no unspent note with a positive payout found for this wallet and market".into());
     }
     each(mine, |(leg, amount, owned)| {
-        has_room(&l1, to.as_array(), amount)?;
         let paid = l1.escape_partition(&m, &head.state, &market, &key, record, &owned, to.as_array(), crate::cli::fresh_secret()?)?;
         Ok(if paid { format!("leg {leg} paid {amount} lamports to {to}") } else { format!("leg {leg} was already paid") })
     })

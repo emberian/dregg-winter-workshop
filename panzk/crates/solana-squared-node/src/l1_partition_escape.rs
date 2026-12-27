@@ -46,6 +46,9 @@ impl<R: L1Rpc> VaultClient<R> {
         };
         let used = self.pda(&[b"SSQESCAP", &self.vault_address, &id]);
         let paid = self.account(&used)?.is_some_and(|a| a.owner == self.program_id && a.data.starts_with(b"SSQESCAP"));
+        if !paid {
+            crate::ops::has_room(self, to, amount)?;
+        }
         if let Some(old) = self.account(&run)?.filter(|a| !a.data.is_empty()) {
             let expected = item::statement(&self.vault_address, state, id, to, amount).to_bytes();
             if old.owner == program.to_bytes() && old.data.get(136..392) == Some(&expected[..]) {
