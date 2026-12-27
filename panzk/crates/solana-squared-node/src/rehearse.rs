@@ -164,6 +164,9 @@ pub struct Plan {
     /// Slots of Solana in one of the ledger's. Among many producers one of these in forty has a block, so there it is one unless the plan says otherwise: a block every 16 seconds.
     #[serde(default)]
     pub slot_len: Option<u64>,
+    /// Producers have the private lottery alone, with its empty blocks, as `keygen --lottery-only` makes them (default: they make batches on demand, as every new network's do).
+    #[serde(default)]
+    pub lottery_only: bool,
     /// Tickets of a slab, a power of two (default: as `keygen` has it). The members make the next slab when three quarters of one are given, which a rehearsal comes to with few.
     #[serde(default)]
     pub tickets: Option<u32>,
@@ -465,6 +468,7 @@ impl Plan {
             program_id: Some(at.vault),
             exit_verifier: Some(at.verifier),
             slot_len,
+            two_gear: !self.producers.is_empty() && !self.lottery_only,
             lease_slots: self.lease_slots,
             // A lease may be longer than an epoch, for a turn of one, and the time that a stake stays bound may not.
             unbond_slots: self.lease_slots.min(crate::cli::most_unbond(slot_len)),
