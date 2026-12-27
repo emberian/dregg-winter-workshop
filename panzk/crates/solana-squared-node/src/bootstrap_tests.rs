@@ -218,3 +218,20 @@ fn a_circuit_that_was_left_whole_is_slimmed_before_it_is_kept() {
     rpc.put(&address(&another, &digest).to_bytes(), &another, sealed_whole(&sealer.pubkey(), spend, &digest)).unwrap();
     assert_eq!([verifier, another].map(|p| l.seal_circuit(&p, spend, &digest).unwrap()), [verifier, another].map(|p| address(&p, &digest)));
 }
+
+/// What was lent for the sealing is waited for, and what does not come is said with both sums.
+#[test]
+fn what_was_lent_is_waited_for() {
+    let looks = std::cell::Cell::new(0);
+    let has = |all: u64, after: u32| {
+        looks.set(0);
+        come_home(10, std::time::Duration::ZERO, || {
+            looks.set(looks.get() + 1);
+            Ok(if looks.get() > after { all } else { 3 })
+        })
+    };
+    assert!(has(10, 0).is_ok() && looks.get() == 1);
+    assert!(has(11, 4).is_ok() && looks.get() == 5);
+    let e = has(9, 4).unwrap_err();
+    assert!(e.contains("10 lamports were lent to it and it has 9"), "{e}");
+}

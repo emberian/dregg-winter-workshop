@@ -48,6 +48,19 @@ pub(crate) fn pay(network: &Path, funder: &Path, to: &[u8; 32], lamports: u64) -
     fund(&l1, &load_solana_keypair(funder)?, &Pubkey::new_from_array(*to), lamports)
 }
 
+/// Wait until whoever sealed has all that was lent to it. The rent of the last key's source comes back in a transaction of its own, and a look right after that one can be of the block before it.
+fn come_home(lent: u64, every: std::time::Duration, mut has: impl FnMut() -> Result<u64, String>) -> Result<(), String> {
+    let mut now = has()?;
+    for _ in 0..60 {
+        if now >= lent {
+            return Ok(());
+        }
+        std::thread::sleep(every);
+        now = has()?;
+    }
+    if now >= lent { Ok(()) } else { Err(format!("{lent} lamports were lent to it and it has {now}. Nothing is lost: `bootstrap` again takes back what it has, and goes on")) }
+}
+
 /// Make the manifest's test token, unless it is there: its supply the operator's, and nobody can make more.
 fn make_token<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, keys: &Path, authority: &Keypair) -> Result<(), String> {
     let mint = Pubkey::new_from_array(m.dregg_mint()?);
@@ -189,7 +202,8 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
         println!("notes     the circuits of a spend and of a clearing are sealed");
         for p in bill.purses.iter().filter(|p| p.lent > 0) {
             // All of what was lent: the fees of the sealing are out of what it has for fees.
-            let back = p.lent.min(l1.balance(&p.to.to_bytes())?);
+            let back = p.lent;
+            come_home(back, std::time::Duration::from_secs(1), || l1.balance(&p.to.to_bytes())).map_err(|e| format!("the {} {}: {e}", p.whose, p.to))?;
             l1.send(&[transfer(&p.to, &funder.pubkey(), back)], &[&by], UNITS).map_err(|e| format!("what the {} was lent: {e}", p.whose))?;
             println!("purse     {} {} -{back} lamports", p.whose, p.to);
         }
