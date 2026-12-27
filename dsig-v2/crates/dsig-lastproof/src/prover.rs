@@ -427,6 +427,7 @@ pub(crate) trait Tree: Sized {
     fn along(&self, table: &[u8], by: &[E]) -> Result<Vec<E>, Self::Error>;
     fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Self::Error>;
     fn cell_table(&self, table: &[u8], values: &[E], tau: &[E], first: &[E], bind: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Self::Error>;
+    fn hashed(&self, table: &[u8], k: usize, digits: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Result<crate::hashed::Ended, Self::Error>;
     fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Self::Error>;
 }
 
@@ -441,6 +442,9 @@ impl Tree for Committed {
     fn blocks(&self, table: &[u8], betas: &[E]) -> Result<Vec<E>, Self::Error> { Ok(crate::wired::blocks_at(table, betas)) }
     fn cell_table(&self, table: &[u8], values: &[E], _: &[E], _: &[E], _: impl FnMut([E; 5]) -> E) -> Result<Vec<E>, Self::Error> {
         Ok(table.par_chunks_exact(8).with_min_len(LANE).map(|cells| values[class(cells.try_into().unwrap())]).collect())
+    }
+    fn hashed(&self, table: &[u8], k: usize, digits: bool, wire: &mut Wire, told: &mut dyn FnMut(&str, f64)) -> Result<crate::hashed::Ended, Self::Error> {
+        Ok(crate::hashed::check(table, k, digits, wire, told))
     }
     fn reveal(&self, read: &[usize], rows: &mut [Vec<u32>], siblings: &[(usize, usize)]) -> Result<Vec<[u8; 32]>, Self::Error> {
         Ok(self.open(read, rows, siblings))
