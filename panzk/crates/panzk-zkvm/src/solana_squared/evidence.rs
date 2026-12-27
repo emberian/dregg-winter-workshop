@@ -1565,6 +1565,8 @@ pub struct World {
     pub tree: Option<Arc<super::step::fold::Keys>>,
     /// The name of the shape of the proofs of markets' orders that a batch's proof takes in ([`fission_child`]).
     pub market: Option<Root>,
+    /// Independently pinned descriptor digests for CLMM and taker-only orderbook, in that order.
+    pub venue_shapes: Option<[Root; 2]>,
     /// The wallets' device keys.
     pub devices: DeviceKeys,
     /// The digest of the sealed key of the wallets' book, whose steps this receiver makes itself.
@@ -2041,7 +2043,7 @@ impl Backend<Proof> for Verifier<'_> {
             Proof::QwenGate(p) => self.check_qwen_gate(vk, st, p),
             Proof::FissionedPool(p) if self.name(&p.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.pool(st, p, of.profile)),
             Proof::ProvedPool(p) if step::wide(&fission_child::key_of(&p.key, p.shape).vk()) == *vk => {
-                self.step_ledger().and_then(|_| self.orders.proved(st, p, self.world.market.as_ref().ok_or("no shape of the proofs of a market's orders")?))
+                self.step_ledger().and_then(|_| self.orders.proved(st, p, self.world.market, self.world.venue_shapes))
             }
             Proof::Ordered(f) if step::wide(&f.vk) == *vk => self.step_ledger().and_then(|of| self.orders.ordered(&of.instance(), vk, st, f)),
             Proof::FissionedClmm(p) if self.name(&p.proof.key.digest()) == *vk => self.step_ledger().and_then(|of| self.orders.clmm(st, p, of.profile)),

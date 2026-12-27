@@ -552,9 +552,9 @@ impl Book {
         self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
     }
 
-    /// [`Self::pool`] for a market whose proof another takes in, of the shape called `shape`.
-    pub(super) fn proved(&self, st: &LegStatement, p: &ProvedPool, shape: &Root) -> Result<(), String> {
-        p.verify_leg(st, shape)?;
+    /// Match against the receiver's descriptor for the book that executed these orders.
+    pub(super) fn proved(&self, st: &LegStatement, p: &ProvedPool, cpmm: Option<Root>, venues: Option<[Root; 2]>) -> Result<(), String> {
+        p.verify_leg(st, cpmm, venues)?;
         self.taken.borrow_mut().insert((st.tx, st.key, p.key.asset));
         self.venue(st, p.key.asset, Proved { orders: p.orders, fills: p.fills, makers: Vec::new() })
     }

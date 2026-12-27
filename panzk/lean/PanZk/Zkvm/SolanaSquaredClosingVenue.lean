@@ -2,7 +2,8 @@
 import PanZk.Zkvm.SolanaSquaredClosingTree
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.SolanaSquaredBook.Queries
-import PanZk.Zkvm.ProofFission.Sound
+import PanZk.Zkvm.ProofFission.ClmmRangeLeg
+import PanZk.Zkvm.ProofFission.OrderbookSound
 
 /-!
 # The account of a market in a closed batch
@@ -444,5 +445,131 @@ theorem orders_are_filled (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word
 
 #assert_std_axioms tailed_is_not_one provenKey_is_not_one ledgerKey_is_not_one chainFrom_inj provenKey_inj ledgerKey_inj ledgerKey_is_no_program a_ledgers_leg_is_its_own pool_leg
   openings_of_discharges openings_of_found applied_of_legAllCfg applied_of_exec AppliedLeg.opened AppliedLegs.split signedAmounts AppliedLeg.paid orders_are_filled
+
+/-! ## Signed takers of the concentrated pool and the limit order book -/
+
+open PanZk.Zkvm.ProofFission (Slip flat movesTo)
+open PanZk.Zkvm.ProofFission.Book (legMoves)
+open PanZk.Zkvm.ProofFission
+
+/-- Both books export the same seven words. The meaning of the pre- and post-roots
+comes from the *selected book*, not from the shape of these words. -/
+def VenueSays (A : Dg → Dg → Dg → List Word → Prop) (S : Nat → Word) : Prop :=
+  A (dgS S (nameWords + preAt)) (dgS S (nameWords + instAt)) (dgS S (nameWords + settledAt))
+    ((List.range 7).map fun i => S (nameWords + (outsAt + i)))
+
+theorem clmmSays_of_accepted {t pre post : Dg} {outs : List Word} (h : Clmm.Accepted H Q pre t post outs) :
+    VenueSays (Clmm.Accepted H Q) (statementAt t pre post outs) := by
+  have len : outs.length = 7 := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ := h
+    rfl
+  unfold VenueSays
+  rw [statementAt_outs _ _ _ len]
+  exact h
+
+theorem lobSays_of_accepted {t pre post : Dg} {outs : List Word} (h : Lob.Accepted H Q pre t post outs) :
+    VenueSays (Lob.Accepted H Q) (statementAt t pre post outs) := by
+  have len : outs.length = 7 := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ := h
+    rfl
+  unfold VenueSays
+  rw [statementAt_outs _ _ _ len]
+  exact h
+
+/-- The signed-orders program emits one block per taker. Its direction is a
+bit, so that block cannot be parsed as a maker or the start of a limit order. -/
+def takerSlip (o : Filled) : Slip := ⟨o.slip, Dg.zero⟩
+
+theorem signed_taker {market : Dg} {a : Word} {o : Filled} (good : o.Good H Q inst market a) :
+    (takerSlip o).blocks = [o.slip] ∧
+    Clmm.orderOf (takerSlip o) = ⟨o.sell.getLsbD 0, o.amount.toNat, o.least.toNat, none⟩ ∧
+    Lob.opOf (takerSlip o) = .take (o.sell.getLsbD 0) o.amount.toNat o.least.toNat none ∧
+    Lob.answerOf (takerSlip o) = .paid o.paid.toNat := by
+  have h := good.way
+  have dir : o.sell = 0#64 ∨ o.sell = 1#64 := by
+    have e : o.sell.toNat = 0 ∨ o.sell.toNat = 1 := by omega
+    exact e.imp (fun h => BitVec.eq_of_toNat_eq h) (fun h => BitVec.eq_of_toNat_eq h)
+  have one : (takerSlip o).two = false := by
+    rcases dir with d | d <;> simp only [Slip.two, takerSlip, Filled.slip, d] <;> decide
+  have take : Lob.isQuote (takerSlip o).x.a = false := by
+    rcases dir with d | d <;> simp only [takerSlip, Filled.slip, d] <;> decide
+  simp only [Slip.blocks, Clmm.orderOf, Lob.opOf, Lob.answerOf, one, take, Bool.false_eq_true, ite_false]
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Common hypotheses of lane 16. The descriptor list, asset, rates, both
+commitments and both signed gains are those of the account's actual key and leg.
+The orders proof names the same transaction, market and fill digest. -/
+structure TradedVenue (H : Comp) (Q : Asked) (Says : Dg → (Nat → Word) → Prop) (A : Dg → Dg → Dg → List Word → Prop)
+    (l : List Dg) (S : Nat → Word) (inst tx market prior mid terms pre post : Dg) (asset d0 d1 : Word) : Prop where
+  names : ChainIn H Q Dg.zero l
+  key : ChainIn H Q (provenHead asset) (provenBlocks (chain H l) terms)
+  books : ∀ name ∈ l, ∀ st, Says name st → VenueSays A st
+  shown : ProvenBy H Q Says S (provenKey H (chain H l) terms asset) pre post d0 asset d1
+  signed : OrdersSaid H Q inst prior mid
+    (S (nameWords + outsAt) :: (tx.words ++ (market.words ++ (asset :: (dgS S (nameWords + (outsAt + 3))).words))))
+
+variable {Says : Dg → (Nat → Word) → Prop} {l : List Dg} {S : Nat → Word}
+  {market prior mid terms post : Dg} {asset d0 d1 : Word}
+
+def SignedTakers (H : Comp) (Q : Asked) (inst tx market prior mid : Dg) (asset : Word) (os : List Filled) : Prop :=
+  os ≠ [] ∧ (∀ o ∈ os, o.Good H Q inst market asset) ∧
+    mid = chainFrom H prior (os.map fun o => chain H (o.leg tx inst asset))
+
+private theorem flat_signed {os : List Filled} (good : ∀ o ∈ os, o.Good H Q inst market asset) :
+    flat (os.map takerSlip) = os.map Filled.slip := by
+  induction os with
+  | nil => rfl
+  | cons o os ih =>
+    rw [List.map_cons, flat_cons, (signed_taker (good o List.mem_cons_self)).1, ih (fun x h => good x (List.mem_cons_of_mem _ h))]
+    rfl
+
+theorem TradedVenue.takers (nb : ¬ Book.Broken H Q) {A : Dg → Dg → Dg → List Word → Prop} {pre : Dg}
+    (v : TradedVenue H Q Says A l S inst tx market prior mid terms pre post asset d0 d1) :
+    ∃ os, SignedTakers H Q inst tx market prior mid asset os ∧ (∀ k ∈ os.map takerSlip, k.Canon) ∧
+      ChainIn H Q Dg.zero (flat (os.map takerSlip)) ∧
+      A pre terms post (w64 os.length :: d0 :: d1 :: (chain H (flat (os.map takerSlip))).words) := by
+  obtain ⟨l', t', name, ek, hk, hl, hm, says, g⟩ := v.shown
+  obtain ⟨rfl, rfl, _⟩ := provenKey_inj nb v.names hl v.key hk ek
+  have acc := v.books name hm S says
+  obtain ⟨tx', market', a, os, ne, good, _, _, e, blocks, outs⟩ := v.signed
+  obtain ⟨count, outs⟩ := List.cons.inj outs
+  obtain ⟨t, outs⟩ := List.append_inj outs rfl
+  obtain ⟨m, outs⟩ := List.append_inj outs rfl
+  obtain ⟨ea, d⟩ := List.cons.inj outs
+  have et := dg_of_words t
+  have em := dg_of_words m
+  subst tx' market' a
+  have flatEq := flat_signed good
+  refine ⟨os, ⟨ne, good, e⟩, ?_, by rw [flatEq]; exact blocks, ?_⟩
+  · intro k mem
+    obtain ⟨o, _, rfl⟩ := List.mem_map.mp mem
+    exact fun _ => rfl
+  · rw [flatEq, ← d, ← count, ← g.lamports, ← g.amount, ← g.before, ← g.after, ← g.terms]
+    exact acc
+
+theorem clmm_traded (nb : ¬ Book.Broken H Q) {p : Clmm.ClmmPool} (ok : p.Ok) (fit : Clmm.Fits p) (asked : Clmm.PoolIn H Q p)
+    (v : TradedVenue H Q Says (Clmm.Accepted H Q) l S inst tx market prior mid terms (Clmm.poolRoot H p) post asset d0 d1) :
+    ∃ (os : List Filled) (q : Clmm.ClmmPool) (ht : (termsOf terms).Ok),
+      SignedTakers H Q inst tx market prior mid asset os ∧ q.Ok ∧ q.ticks = p.ticks ∧ wide post = Clmm.commitOf H q ∧
+      (Clmm.clmm (termsOf terms) ht).runs p ((os.map takerSlip).map Clmm.orderOf) =
+        (q, (os.map takerSlip).map fun k => (Clmm.orderOf k, Clmm.paidOf k)) ∧
+      legMoves asset d0 d1 = movesTo asset p.reserves q.reserves := by
+  obtain ⟨os, signed, canon, hashed, acc⟩ := v.takers nb
+  obtain ⟨q, ht, okq, ticks, com, _, ran, gain⟩ := Clmm.clmm_batch_fills nb ok fit asked canon hashed acc
+  exact ⟨os, q, ht, signed, okq, ticks, com, ran, gain asset⟩
+
+theorem orderbook_traded (nb : ¬ Book.Broken H Q) {b : Lob.Orderbook} (ok : b.Ok) (named : Lob.Named b)
+    (asked : ChainIn H Q Dg.zero (Lob.ownBlocks b))
+    (v : TradedVenue H Q Says (Lob.Accepted H Q) l S inst tx market prior mid terms (chain H (Lob.ownBlocks b)) post asset d0 d1) :
+    ∃ (os : List Filled) (q : Lob.Orderbook) (ht : (termsOf terms).Ok),
+      SignedTakers H Q inst tx market prior mid asset os ∧ q.Ok ∧ wide post = Lob.commitOf H q ∧
+      (Lob.lob (termsOf terms) ht).runs b ((os.map takerSlip).map Lob.opOf) =
+        (q, (os.map takerSlip).map fun k => (Lob.opOf k, Lob.answerOf k)) ∧
+      legMoves asset d0 d1 = movesTo asset b.reserves q.reserves := by
+  obtain ⟨os, signed, canon, hashed, acc⟩ := v.takers nb
+  obtain ⟨q, ht, okq, com, _, ran, gain⟩ := Lob.lob_batch_fills nb ok named asked canon hashed acc
+  exact ⟨os, q, ht, signed, okq, com, ran, gain asset⟩
+
+#assert_std_axioms clmmSays_of_accepted lobSays_of_accepted signed_taker TradedVenue.takers clmm_traded orderbook_traded
 
 end PanZk.Zkvm.SolanaSquared.Closing

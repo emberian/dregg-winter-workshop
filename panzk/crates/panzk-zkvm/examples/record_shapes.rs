@@ -14,7 +14,7 @@
 //! * `l1`: `solana_squared_l1/<room>`, every room L1 checks proofs in. The room `floor` is recorded from the certificate in
 //!   `ARTIFACTS/zklean_vaultfloor*`.
 //! * `verifier`: `verifier/<room>`, proofs on the last proof's wire in two rooms, whose descriptors the one verifier reads;
-//! * `legs`: `verifier/cpmm`, a constant-product pool's proof in its room, which the same verifier reads;
+//! * `legs`: `verifier/{cpmm,clmm,orderbook}`, market proofs in their rooms, which the same verifier reads;
 //! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors of a tree of proofs, which the root has as a constant;
 //! * `orders`: `verifier/orders`, the orders of a transaction on a market;
 //! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
@@ -129,7 +129,12 @@ fn run() -> Result<(), Failed> {
                 }
             }
             "custody" => write("last_proof/custody", &mut || Ok(closed::custody_room::ROOM.last_wire_files(LastOpening::ROOM)?))?,
-            "legs" => write("verifier/cpmm", &mut || Ok(fission_child::shape_files()?))?,
+            "legs" => {
+                write("verifier/cpmm", &mut || Ok(fission_child::shape_files()?))?;
+                for venue in [fission_child::CLMM, fission_child::ORDERBOOK] {
+                    write(&format!("verifier/{venue}"), &mut || Ok(fission_child::venue_shape_files(venue)?))?;
+                }
+            }
             "last" => {
                 for (name, room) in l1::ROOMS.into_iter().filter(|r| ["small", "large"].contains(&r.0)) {
                     write(&format!("solana_squared_l1/{name}-last"), &mut || Ok(room.last_wire_files(LastOpening::ROOM)?))?;

@@ -552,3 +552,169 @@ fn a_program_closes_before_the_recursive_root() {
     public.post[0] ^= 1;
     assert!(receipt.verify_closed(root, &keys, opening, &public, &frame, &vk).is_err());
 }
+
+/// A single open batch, two independently keyed venues and one signed order
+/// per venue. Each closing removes one contiguous pair of claims. Only the
+/// final root is presented to the same verifier used by the vault.
+#[test]
+fn signed_clmm_and_orderbook_settle_in_one_root() {
+    use super::super::claims::stripped;
+    use super::super::fold::{FoldBook, ROOT};
+    use super::super::l1::{Opening1, Programs, tests::check_in};
+    use super::super::span::recursive::{Discharge, RootStatement, Settlement, registration};
+    use crate::solana_squared::evidence::{Proof, StepChain, World};
+    use crate::solana_squared::fission_child::{CLMM, ORDERBOOK, ProvedPool, key_of};
+    use crate::solana_squared::fission_clmm::{ClmmKey, ClmmPool, Tick};
+    use crate::solana_squared::fission_lob::{Answer, LobKey, Orderbook, SCALE, Slot};
+    use dsig_solana_wire::bridge_vault::RootPublicFrame;
+    use dsig_solana_wire::ssqbdec1::Frame;
+
+    let of = StepChain { id: [7; 50], profile: E80, solana: None, floors: None };
+    let inst = of.instance();
+    let buyer = Signers::new([1; 32]);
+    let venues = [POOL, [3, 0, 0, 0]];
+    let shapes = [CLMM, ORDERBOOK].map(descriptor);
+    let names = shapes.each_ref().map(Descriptor::digest);
+    assert_ne!(names[0], names[1]);
+    let world = World { venue_shapes: Some(names), ..World::default() };
+    let pool_key = PoolKey { terms: TERMS, asset: TOKEN };
+    let clmm = ClmmPool {
+        reserves: pool(), sqrt_price: 1 << 64, liquidity: 3_000_000, tick: 0,
+        ticks: vec![
+            Tick { sqrt_price: 1 << 63, net: 3_000_000 },
+            Tick { sqrt_price: (1u128 << 64) + (1 << 54), net: -2_000_000 },
+            Tick { sqrt_price: 2 << 64, net: -1_000_000 },
+        ],
+    };
+    let mut book = Orderbook::EMPTY;
+    for i in 0..2 {
+        book.slots[i] = Slot { maker: 1, price: SCALE + i as u64, qty: 9_000, ask: true, seq: i as u64, owed: 0 };
+        book.reserves.tokens += book.slots[i].qty;
+        book.next += 1;
+    }
+    assert!(book.backed());
+    let before = [clmm.commitment(), book.commitment()];
+    let holds = [clmm.holds(), book.holds()];
+    let mut genesis = vec![(BUYER, account(&buyer.vk(), &ZERO))];
+    for i in 0..2 {
+        let mut hot = account(&key_of(&pool_key, names[i]).vk(), &before[i]);
+        let Account::Vk(v) = &mut hot else { unreachable!() };
+        v.port = vec![(NATIVE, 0), (TOKEN, i128::from(holds[i][1]))];
+        genesis.push((venues[i], hot));
+    }
+    let mut funded = Batch::new(inst, &Ledger::genesis(genesis, &[]).unwrap());
+    funded.deposit(venues[0], holds[0][0]).unwrap();
+    let mut b = Batch::new(inst, funded.ledger());
+    b.deposit(BUYER, 50_000).unwrap();
+    let ask = Ask { sell: false, amount: 10_000, least: 1 };
+    let (c, cl) = ProvedPool::prove_clmm(&ClmmKey { terms: TERMS, asset: TOKEN }, names[0], &clmm, &[ask.into()], [2; 32]).unwrap();
+    let (o, ob) = ProvedPool::prove_orderbook(&LobKey { terms: TERMS, asset: TOKEN, makers: vec![] }, names[1], &book, &[ask.into()], [3; 32]).unwrap();
+    assert!(c.steps > 1 && o.steps > 1);
+    let Answer::Paid(paid) = o.answers[0] else { unreachable!() };
+    let keys = keys();
+    let mut pairs = Vec::new();
+    let mut proofs = Vec::new();
+    for (i, (leg, com, gained, paid)) in [(cl, c.after.commitment(), c.gained, c.paid[0]), (ob, o.after.commitment(), o.gained, paid)].into_iter().enumerate() {
+        assert!(paid > 0);
+        let order = Order { market: venues[i], asset: TOKEN, sell: false, amount: ask.amount, least: ask.least, fee: 25, last: 9 };
+        let nonce = i as u64;
+        let signature = buyer.sign(nonce, &order.said(&inst, &BUYER, nonce)).unwrap();
+        let owner = Filled { key: BUYER, commitment: ZERO, vk: buyer.vk(), order, paid, slot: b.ledger().slot, signature };
+        let legs = vec![
+            StepLeg { key: BUYER, commitment: ZERO, moves: order.moves(paid).unwrap(), auth: Auth::Claimed },
+            StepLeg { key: venues[i], commitment: com, moves: Moves { lamports: gained[0], asset: TOKEN, amount: gained[1] }, auth: Auth::Claimed },
+        ];
+        let t = Transaction { salt: [42, nonce, 0, 0], legs, fee: order.fee, ..Transaction::default() };
+        let tx = t.digest();
+        b.transaction(&t).unwrap();
+        let claim = b.claims().last().unwrap();
+        let venue = [CLMM, ORDERBOOK][i];
+        let by = leg.proven_venue(venue, &shapes[i], claim).unwrap();
+        let mut changed = leg.clone();
+        let bytes = std::sync::Arc::make_mut(&mut changed.proof);
+        let at = bytes.len() / 2;
+        bytes[at] ^= 1;
+        assert!(changed.proven_venue(venue, &shapes[i], claim).is_err());
+        proofs.push(Proof::Ordered(Box::new(owner.clone())));
+        proofs.push(Proof::ProvedPool(Box::new(leg)));
+        let proof = orders::prove(&inst, &tx, &ZERO, &[owner], [8 + i as u8; 32]).unwrap();
+        pairs.push((OrdersLegs { shape: keys.orders().clone(), proof }, by));
+    }
+    assert!(stripped(&world, &of, b.claims(), &proofs).unwrap().is_empty());
+    assert!(stripped(&world, &of, b.claims(), &proofs[..3]).is_err());
+    let swapped = World { venue_shapes: Some([names[1], names[0]]), ..World::default() };
+    assert!(stripped(&swapped, &of, b.claims(), &proofs).is_err());
+    let tape = b.proving_tape();
+    let ds: Vec<_> = pairs.iter().map(|(o, p)| Discharge::Orders(o, p)).collect();
+    assert!(tape.prove_closed_child("open", &keys, &ds[..1], || panic!("missing leg reached the prover")).is_err());
+
+    // Bypass host checks. A missing record fails, leaving it in place
+    // retains the open claims, and altering an output inside the arena
+    // fails even though the original proof was valid.
+    let cb = closing_book();
+    let batch = tape.prove_child("open", [4; 32]).unwrap();
+    assert!(cb.run(&inst, &keys, &batch, &[]).is_err());
+    let skipped = cb.run(&inst, &keys, &batch, &[Shown::Left; 4]).unwrap();
+    assert_eq!(skipped.statement.outs[1..5], chain(&batch.claims));
+    assert_ne!(skipped.statement.outs[1..5], ZERO);
+    for (i, (signed, by)) in pairs.iter().enumerate() {
+        // On the untouched batch the second proof starts after the first
+        // two claims. In the final proof the first pair is already closed.
+        let at = 2 * i;
+        let claim = &b.claims()[at + 1];
+        let Claim::Leg { tx, .. } = claim else { unreachable!() };
+        let Proof::Ordered(filled) = &proofs[at] else { unreachable!() };
+        let second;
+        let signed = if at == 0 { signed } else {
+            let prefix = chain(&batch.claims[..at]);
+            let proof = orders::prove(&inst, tx, &prefix, std::slice::from_ref(filled.as_ref()), [6; 32]).unwrap();
+            second = OrdersLegs { shape: keys.orders().clone(), proof };
+            &second
+        };
+        let mut shown = [Shown::Left; 3];
+        shown[at] = Shown::Traded(signed, claim, by);
+        let exec = cb.run(&inst, &keys, &batch, &shown).unwrap();
+        let counts = SemTileCounts::of(&exec);
+        assert!(counts.fits(&room()), "{counts:?}");
+        let other = if at == 0 { &batch.claims[2..] } else { &batch.claims[..2] };
+        assert_eq!(exec.statement.outs[1..5], chain(other));
+        let heap = cb.arena(&keys, &batch, &shown).unwrap();
+        let record = 2 * heap[2] as usize + 8 * at;
+        assert_eq!(heap[record], TRADED);
+        let base = 2 * heap[record + 8 + 32] as usize;
+        let out = base + 2 * heap[base + 9] as usize + 4;
+        for index in [record, out + 11, out + 20, out + 21, out + 22] {
+            let mut corrupt = heap.clone();
+            if index == record { corrupt[index] = DONE; } else { corrupt[index] ^= 1; }
+            assert!(!cb.execute(&inst, &keys.digest(), batch.statement().pre_root, corrupt)
+                .is_ok_and(|e| e.statement.outcome == SemOutcome::Ok), "venue {i}, offset {index}");
+        }
+        for other in [names[1 - i], descriptor(MARKET).digest()] {
+            let mut wrong = by.clone();
+            wrong.key.shapes[0] = other;
+            let mut bad = [Shown::Left; 3];
+            bad[at] = Shown::Traded(signed, claim, &wrong);
+            assert!(cb.run(&inst, &keys, &batch, &bad).is_err());
+        }
+    }
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let root = FoldBook::read_root(dir, &keys).unwrap();
+    let mut public = RootStatement::from_told(&tape.told().unwrap()).unwrap();
+    assert_ne!(public.claims, ZERO);
+    let frame: Frame = RootPublicFrame {
+        pre_root: public.pre, post_root: public.post, inputs_chain: public.inputs, exits_root: public.exits, ..Default::default()
+    }.to_decider_words(inst, 0, [0; 6]).into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>().try_into().unwrap();
+    let opening = Opening1::EVERYDAY;
+    let mut n = 10u8;
+    let (receipt, told) = Settlement::prove_closed(root, &keys, opening, &frame, [(&tape, "open", ds.as_slice())], || {
+        n += 1;
+        [n; 32]
+    }).unwrap();
+    assert!(told.claims.is_empty());
+    let vk = registration().to_mosvk_bytes();
+    assert!(receipt.verify_closed(root, &keys, opening, &public, &frame, &vk).is_err());
+    public.claims = ZERO;
+    receipt.verify_closed(root, &keys, opening, &public, &frame, &vk).unwrap();
+    let programs = Programs::read(&dir.join("solana_squared_l1"), ROOT).unwrap();
+    check_in(&receipt.last.key(&programs).unwrap(), &programs.book, &receipt.last.words().unwrap(), 1_300_000, None).unwrap();
+}

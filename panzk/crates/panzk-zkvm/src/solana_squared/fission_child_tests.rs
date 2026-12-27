@@ -146,3 +146,19 @@ fn a_receiver_takes_a_pools_leg_with_the_orders_that_it_filled() {
     refused("a shape that the receiver does not know", &World { market: Some([5, 6, 7, 9]), ..World::default() }, shown(&filled, &leg));
     refused("a receiver that knows no shape", &World::default(), shown(&filled, &leg));
 }
+
+/// A caller that bypasses prove_orderbook still cannot post or cancel
+/// a quote in the taker descriptor. The real book accepts the quote, but
+/// it requires a maker activation which is absent from the proof room.
+#[test]
+fn the_taker_descriptor_has_no_maker_lane() {
+    let k = LobKey { terms: key().terms, asset: key().asset, makers: vec![[1; 50]] };
+    let quote = fission_lob::Quote { slot: 0, ask: true, price: fission_lob::SCALE, qty: 2_000 };
+    let op = [LobOp::Quote { maker: 1, quote }];
+    let (out, exec) = fission_lob::run(&k, &Orderbook::EMPTY, &op).unwrap();
+    assert_eq!(out.after.slots[0].qty, quote.qty);
+    assert_eq!(exec.activation_counts[2], 1);
+    assert_eq!(orderbook_room().activations[2], 0);
+    assert!(LastWireProof::of(fission_lob::book(), exec, LastOpening::ROOM, &orderbook_room(), [1; 32]).is_err());
+    assert!(ProvedPool::prove_orderbook(&k, [0; 4], &Orderbook::EMPTY, &op, [1; 32]).is_err());
+}
