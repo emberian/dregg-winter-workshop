@@ -307,7 +307,7 @@ fn what_has_ended_starts_again_beside_what_runs() {
 #[test]
 fn a_committee_that_shrinks_stops_and_its_users_leave_only_with_registered_evidence() {
     let mut wire = None;
-    let Some(c) = Counting::made(false, |made| wire = Some(Wire::before_the_sequencer(made))) else { return };
+    let c = Counting::made(false, |made| wire = Some(Wire::before_the_sequencer(made)));
     let (n, wire, hers) = (&c.n, wire.unwrap(), c.hers);
     let counter = Keypair::new_from_array([0xC1; 32]);
     let (k, bob) = (counter.pubkey(), user(61));

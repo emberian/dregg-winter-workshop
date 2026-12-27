@@ -926,37 +926,24 @@ struct Counting {
 const HAS: u64 = 5_000_000;
 
 impl Counting {
-    fn up(pool: bool) -> Option<Self> {
+    fn up(pool: bool) -> Self {
         Self::made(pool, |_| ())
     }
 
-    /// Exercise the actual program against the keys of a fresh proof network. Until the tree
-    /// includes guest evidence, even a correctly pinned deployment must fail before startup.
-    fn made(pool: bool, after: impl FnOnce(&GeneratedCluster)) -> Option<Self> {
+    /// Its batches are proved in the room that has places for what programs write.
+    fn made(pool: bool, after: impl FnOnce(&GeneratedCluster)) -> Self {
         let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"))
             .expect("scripts/emit-all panzk/crossing-counter-sbf");
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = KeygenOptions { pool, program_id: Some([97; 32]), ..KeygenOptions::new(dir.path().join("base")) };
-        let base = generate_cluster_configs(&options).unwrap();
-        assert_eq!(base.manifest.cipherclerk_network_json().unwrap()["settledBy"], "proof");
-        options.out_dir = dir.path().join("guest");
-        options.execution = base.manifest.execution;
-        options.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
-        if let Err(reason) = generate_cluster_configs(&options) {
-            assert_eq!(reason, "the proof vault needs its registered sBPF evidence key");
-            assert!(!options.out_dir.join("network.toml").exists());
-            println!("Counter deployment refused before startup: {reason}");
-            return None;
-        }
         let n = Net::made(|o| {
             o.pool = pool;
-            o.program_id = options.program_id;
-            o.programs = options.programs;
-            o.execution = options.execution;
+            o.program_id = Some([97; 32]);
+            o.programs = vec![ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
+            o.execution = L1ExecutionKind::in_room("claims");
         }, after);
+        assert_eq!(n.m().cipherclerk_network_json().unwrap()["settledBy"], "proof");
         let (alice, holder) = (user(60), Keypair::new_from_array([60; 32]));
         n.l1.airdrop_rpc(&addr(&alice), 1_000_000_000).unwrap();
-        Some(Counting { chain: n.m().solana_chain().unwrap().unwrap(), hers: addr(&alice), alice, holder, n })
+        Counting { chain: n.m().solana_chain().unwrap().unwrap(), hers: addr(&alice), alice, holder, n }
     }
 
     fn counted(&self, n: u64) -> Vec<u8> {
@@ -1038,7 +1025,7 @@ impl Counting {
 /// time is away meanwhile.
 #[test]
 fn a_counter_crosses_and_comes_home_only_with_registered_evidence() {
-    let Some(c) = Counting::up(true) else { return };
+    let c = Counting::up(true);
     let (n, hers, alice) = (&c.n, c.hers, &c.alice);
     let network = ask("GET", &format!("{}/network", n.gateway), None).unwrap();
     assert_eq!(text(&network["solana"]), hex::encode(c.chain.digest()));
@@ -1234,12 +1221,11 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     println!("the vault holds its rent, {} lamports, and nothing else", end.vault_lamports);
 }
 
-/// The committee and the sequencer of a network that runs programs stop for good. The watchtower winds the vault out, though it names no ledger: who
-/// opened it said that it may end. A counter comes home as it last was below, by what the light client has of it, and counts on; one that no batch
+/// The committee and the sequencer of a network that runs programs stop for good. The watchtower winds the vault out. A counter comes home as it last was below, by what the light client has of it, and counts on; one that no batch
 /// took in comes home as it left; a wallet has its lamports. What is left in the vault is its rent and the fees that messages paid.
 #[test]
 fn a_dead_committee_sends_the_accounts_home_only_with_registered_evidence() {
-    let Some(c) = Counting::up(false) else { return };
+    let c = Counting::up(false);
     let (n, hers) = (&c.n, c.hers);
     let rent = n.see().rent_exempt_minimum;
     let [below, late] = [0xC1, 0xC2].map(|b| Keypair::new_from_array([b; 32]));
@@ -1260,7 +1246,7 @@ fn a_dead_committee_sends_the_accounts_home_only_with_registered_evidence() {
     let index = n.see().deposits_total_count;
     c.leave(late.pubkey());
     let s = n.see();
-    assert_eq!((s.execution, s.vault_lamports), ([0; 32], rent + 100_000 + 2 * HAS));
+    assert_eq!((s.execution, s.vault_lamports), (solana_squared_node::l1::execution_name(n.m()).unwrap(), rent + 100_000 + 2 * HAS));
     n.l1.warp_slots_rpc(s.lease_slots + s.wind_slots / 2).unwrap();
     std::thread::sleep(Duration::from_secs(2));
     assert!(!n.see().frozen, "not early");
