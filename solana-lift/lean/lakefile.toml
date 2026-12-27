@@ -210,3 +210,8 @@ root = "SolanaCfgMappedTest"
 [[lean_exe]]
 name = "solana-token-frames"
 root = "SolanaTokenFrames"
+
+# Emit a public schedule and a mapped witness for the trjitt batch prover.
+[[lean_exe]]
+name = "solana-trjitt-batch"
+root = "SolanaTrjittBatch"

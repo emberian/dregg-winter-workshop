@@ -488,3 +488,6 @@ fn sparse_cost() {
         );
     }
 }
+
+#[path = "sbpf_cfg_cost/trjitt_runs.rs"]
+mod trjitt_runs;

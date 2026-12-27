@@ -14,6 +14,7 @@
 mod plan;
 mod proof;
 mod span;
+pub mod trjitt_batch;
 
 use crate::LoadedSlabCircuit;
 use crate::cfg_slab::Result;
