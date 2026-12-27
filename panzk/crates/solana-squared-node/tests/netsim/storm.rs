@@ -174,7 +174,7 @@ pub(super) struct Storm {
     at: (u64, u64),
 }
 
-/// A cluster of each kind, settled by its committee and by proofs.
+/// A cluster of each kind: one whose L1 is told that a proof is good, and one that makes and checks each.
 #[derive(Default)]
 pub(super) struct Made([[OnceLock<Arc<Cluster>>; 5]; 2]);
 
@@ -187,15 +187,13 @@ impl Made {
             Kind::Purse => (3, (4, 1), None, 192),
             _ => (0, (4, 1), None, 192),
         };
-        let options = |o: &mut KeygenOptions| {
-            (o.first_epoch, o.max_seqs, o.lease_slots) = (first, most, kind.lease());
-            if proved {
-                o.execution = L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
-                // Its people seal orders to the seats' own keys.
-                o.no_lattice_tibe = true;
-            }
+        let options = |o: &mut KeygenOptions| (o.first_epoch, o.max_seqs, o.lease_slots) = (first, most, kind.lease());
+        let make = || {
+            let mut c = cluster_with(of, options, |_| ());
+            Arc::get_mut(&mut c).expect("nobody else has it").prove = proved;
+            c
         };
-        self.0[usize::from(proved)][n].get_or_init(|| cluster_with(of, options, |_| ())).clone()
+        self.0[usize::from(proved)][n].get_or_init(make).clone()
     }
 }
 
