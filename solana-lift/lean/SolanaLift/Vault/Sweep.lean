@@ -261,8 +261,8 @@ theorem Span.has_look {x : Span} {c : Cell} (h : x.has c = true) {w : MemWidth} 
       have d : off_ o (size w) o' (size w') = true := by
         cases n <;> simp [Span.off, off_] at f h2 ⊢ <;> omega
       have n1 : ¬ (o = o' ∧ w = w') := by rintro ⟨rfl, rfl⟩; simp only [off_, Bool.or_eq_true, decide_eq_true_eq] at d; omega
-      simp [Sym.look, n1, d]
-    · simp [Sym.look, e]
+      simp [Sym.look_word, Sym.look_gone, Sym.look_tail, n1, d]
+    · simp [Sym.look_word, Sym.look_gone, Sym.look_tail, e]
   | gone r' o' k =>
     simp only [Span.has, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
     obtain ⟨⟨rfl, h1⟩, h2⟩ := h
@@ -270,16 +270,16 @@ theorem Span.has_look {x : Span} {c : Cell} (h : x.has c = true) {w : MemWidth} 
     · subst e
       have d : off_ o (size w) o' k = true := by
         cases n <;> simp [Span.off, off_] at f h2 ⊢ <;> omega
-      simp [Sym.look, d]
-    · simp [Sym.look, e]
+      simp [Sym.look_word, Sym.look_gone, Sym.look_tail, d]
+    · simp [Sym.look_word, Sym.look_gone, Sym.look_tail, e]
   | tail r' o' =>
     simp only [Span.has, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.isNone_iff_eq_none] at h
     obtain ⟨⟨⟨rfl, h1⟩, rfl⟩, -⟩ := h
     by_cases e : r = q
     · subst e
       have d : o + size w ≤ o' := by simp [Span.off] at f; omega
-      simp [Sym.look, d]
-    · simp [Sym.look, e]
+      simp [Sym.look_word, Sym.look_gone, Sym.look_tail, d]
+    · simp [Sym.look_word, Sym.look_gone, Sym.look_tail, e]
 
 theorem Span.has_range (L : Lay ε.base ε.ext U) {x : Span} (fx : x.fits U = true) {c : Cell} (h : x.has c = true) :
     (x.range ε.base ε.ext).1 ≤ (c.range ε.base ε.ext).1 ∧ ((c.range ε.base ε.ext).1 + (c.range ε.base ε.ext).2 ≤ (x.range ε.base ε.ext).1 + (x.range ε.base ε.ext).2) := by

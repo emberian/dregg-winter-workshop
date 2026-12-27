@@ -156,13 +156,13 @@ theorem fresh (F : Flat g) (L : Lay ε.base ε.ext U) {ws : List (Nat × V)} (t 
   · have : ∀ (l : List (Nat × V)), Sym.look w r o (l.map (fun x => .word .b8 0 x.1 x.2) ++ []) = some (.old w r o) := fun l => by
       induction l with
       | nil => rfl
-      | cons y l ih => simp only [List.map_cons, List.cons_append, Sym.look, e, ite_false]; exact ih
+      | cons y l ih => simp only [List.map_cons, List.cons_append, Sym.look_word, Sym.look_gone, Sym.look_tail, e, ite_false]; exact ih
     rw [this] at hl; cases hl; exact old rfl
 
 /-- What a word is, when that is known otherwise. -/
 theorem Holds.know (H : Holds ε U s g) {r o : Nat} {v : V} (k : ∀ x, g.load .b8 (ε.at_ r o) = some x → x = v.val ε) : Holds ε U { s with cells := .word .b8 r o v :: s.cells } g := by
   refine ⟨H.flat, H.flat0, H.lay, fun w r' o' u hr ho hl x hx => ?_, H.frame.mono fun x hx => List.mem_cons_of_mem _ hx, H.facts⟩
-  simp only [Sym.look] at hl
+  simp only [Sym.look_word, Sym.look_gone, Sym.look_tail] at hl
   split at hl
   · rename_i e
     split at hl
@@ -515,8 +515,8 @@ theorem create_ok (T : Tidy' S) (Y : SystemDoes S) (F : Flat g) {base ext : Nat 
           | cons c l ih =>
             have ih := ih (fun c hc => h1 c (List.mem_cons_of_mem _ hc)) (fun c hc => h2 c (List.mem_cons_of_mem _ hc)) (fun c hc => h3 c (List.mem_cons_of_mem _ hc))
             cases c with
-            | word w r o v => have := h1 _ List.mem_cons_self _ _ _ _ rfl; subst this; simp only [Sym.look, a0, ite_false]; exact ih
-            | gone r o n => have := h2 _ List.mem_cons_self _ _ _ rfl; subst this; simp only [Sym.look, a0, decide_false, Bool.false_and]; exact ih
+            | word w r o v => have := h1 _ List.mem_cons_self _ _ _ _ rfl; subst this; simp only [Sym.look_word, Sym.look_gone, Sym.look_tail, a0, ite_false]; exact ih
+            | gone r o n => have := h2 _ List.mem_cons_self _ _ _ rfl; subst this; simp only [Sym.look_word, Sym.look_gone, Sym.look_tail, a0, decide_false, Bool.false_and]; exact ih
             | tail r o => exact absurd rfl (h3 _ List.mem_cons_self r o)
         refine this _ (fun c hc w r o v e => ?_) (fun c hc r o n e => ?_) (fun c hc r o e => ?_)
         · have := cells c hc; subst e; simp only [Bool.and_eq_true, beq_iff_eq] at this; exact this.1

@@ -168,15 +168,83 @@ structure Lay (base ext : Nat → Nat) (U : List Nat) : Prop where
 /-- Whether the `n` bytes at `o` and the `m` at `p` have none in common. -/
 def off_ (o n p m : Nat) : Bool := o + n ≤ p || p + m ≤ o
 
-def Sym.look (w : MemWidth) (r o : Nat) : List Cell → Option V
+def Sym.lookOf (w : MemWidth) (r o : Nat) : List Cell → Option V
   | [] => some (.old w r o)
   | .word w' r' o' v :: l =>
     if r = r' then
       if o = o' && w = w' then some (if w = .b8 then v else .low w v)
-      else if off_ o (size w) o' (size w') then look w r o l else none
-    else look w r o l
-  | .gone r' o' n :: l => if r = r' && !off_ o (size w) o' n then none else look w r o l
-  | .tail r' o' :: l => if r = r' && !(o + size w ≤ o') then none else look w r o l
+      else if off_ o (size w) o' (size w') then lookOf w r o l else none
+    else lookOf w r o l
+  | .gone r' o' n :: l => if r = r' && !off_ o (size w) o' n then none else lookOf w r o l
+  | .tail r' o' :: l => if r = r' && !(o + size w ≤ o') then none else lookOf w r o l
+
+local macro "sel " b:term:max t:term:max e:term:max : term => `(Bool.rec (motive := fun _ => Option V) $e $t $b)
+
+/-- What it is given. The kernel unfolds a definition in a loop and reduces a recursor by a call of itself, so a walk that comes to this at each step has no depth. -/
+def Sym.onward (x : Option V) : Option V := x
+
+/-- `Sym.lookOf`, in the form that costs the kernel least: most of what it does in a run on symbols is to walk the writes to the word that is read. Recursors stand here in place of matches and of `if`, and the comparisons
+are those of numbers that it has built in. `look_nil` and the three after it say what it is, and are for proofs. -/
+noncomputable def Sym.look (w : MemWidth) (r o : Nat) (l : List Cell) : Option V :=
+  List.rec (motive := fun _ => Option V) (some (.old w r o)) (fun c _ rest =>
+    Cell.rec (motive := fun _ => Option V)
+      (fun w' r' o' v => sel (Nat.beq r r')
+        (sel (Nat.beq o o')
+          (sel (Nat.beq (size w) (size w')) (some (if w = .b8 then v else .low w v)) none)
+          (sel (Nat.ble (o + size w) o') (Sym.onward rest) (sel (Nat.ble (o' + size w') o) (Sym.onward rest) none)))
+        (Sym.onward rest))
+      (fun r' o' n => sel (Nat.beq r r') (sel (Nat.ble (o + size w) o') (Sym.onward rest) (sel (Nat.ble (o' + n) o) (Sym.onward rest) none)) (Sym.onward rest))
+      (fun r' o' => sel (Nat.beq r r') (sel (Nat.ble (o + size w) o') (Sym.onward rest) none) (Sym.onward rest)) c) l
+
+section
+variable {w : MemWidth} {r o : Nat} {l : List Cell}
+
+theorem sel_ite {c : Prop} [Decidable c] {b : Bool} (h : b = true ↔ c) (x y : Option V) : (sel b x y) = if c then x else y := by
+  cases b with
+  | true => rw [ite_eq_left (h.1 rfl)]
+  | false => rw [ite_eq_right fun k => Bool.false_ne_true (h.2 k)]
+
+theorem sel_off {n p m : Nat} (x : Option V) : (sel (Nat.ble (o + n) p) x (sel (Nat.ble (p + m) o) x none)) = if off_ o n p m then x else none := by
+  rw [sel_ite (c := o + n ≤ p) (by rw [Nat.ble_eq]), sel_ite (c := p + m ≤ o) (by rw [Nat.ble_eq])]
+  unfold off_
+  by_cases a : o + n ≤ p <;> by_cases b : p + m ≤ o <;> simp [a, b]
+
+theorem size_one {w w' : MemWidth} : Nat.beq (size w) (size w') = true ↔ w = w' := by cases w <;> cases w' <;> decide
+
+theorem Sym.look_nil : Sym.look w r o [] = some (.old w r o) := rfl
+theorem Sym.look_word {w' : MemWidth} {r' o' : Nat} {v : V} : Sym.look w r o (.word w' r' o' v :: l) =
+    if r = r' then
+      if o = o' && w = w' then some (if w = .b8 then v else .low w v)
+      else if off_ o (size w) o' (size w') then Sym.look w r o l else none
+    else Sym.look w r o l := by
+  show (sel (Nat.beq r r') (sel (Nat.beq o o') (sel (Nat.beq (size w) (size w')) (some (if w = .b8 then v else .low w v)) none)
+    (sel (Nat.ble (o + size w) o') (Sym.look w r o l) (sel (Nat.ble (o' + size w') o) (Sym.look w r o l) none))) (Sym.look w r o l)) = _
+  rw [sel_off, sel_ite (c := r = r') (by rw [Nat.beq_eq]), sel_ite (c := o = o') (by rw [Nat.beq_eq]), sel_ite (c := w = w') size_one]
+  by_cases a : o = o'
+  · subst a
+    by_cases b : w = w'
+    · simp [b]
+    · have : off_ o (size w) o (size w') = false := by
+        have := size_pos w; have := size_pos w'
+        simp only [off_, Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+      simp [b, this]
+  · simp [a]
+theorem Sym.look_gone {r' o' n : Nat} : Sym.look w r o (.gone r' o' n :: l) = if r = r' && !off_ o (size w) o' n then none else Sym.look w r o l := by
+  show (sel (Nat.beq r r') (sel (Nat.ble (o + size w) o') (Sym.look w r o l) (sel (Nat.ble (o' + n) o) (Sym.look w r o l) none)) (Sym.look w r o l)) = _
+  rw [sel_off, sel_ite (c := r = r') (by rw [Nat.beq_eq])]
+  by_cases a : r = r' <;> cases b : off_ o (size w) o' n <;> simp [a]
+theorem Sym.look_tail {r' o' : Nat} : Sym.look w r o (.tail r' o' :: l) = if r = r' && !(o + size w ≤ o') then none else Sym.look w r o l := by
+  show (sel (Nat.beq r r') (sel (Nat.ble (o + size w) o') (Sym.look w r o l) none) (Sym.look w r o l)) = _
+  rw [sel_ite (c := r = r') (by rw [Nat.beq_eq]), sel_ite (c := o + size w ≤ o') (by rw [Nat.ble_eq])]
+  by_cases a : r = r' <;> by_cases b : o + size w ≤ o' <;> simp [a, b]
+end
+
+/-- What is compiled is the plain one. -/
+@[csimp] theorem Sym.look_compiled : @Sym.look = @Sym.lookOf := by
+  funext w r o l
+  induction l with
+  | nil => rfl
+  | cons c l ih => cases c <;> simp only [Sym.look_word, Sym.look_gone, Sym.look_tail, Sym.lookOf, ih]
 
 /-- The place that a pointer and an offset name. -/
 def locOf (U : List Nat) (w : MemWidth) (a : V) (o : Nat) : Option (Nat × Nat) :=
@@ -353,7 +421,7 @@ theorem Holds.store (H : Holds ε U s g) {w : MemWidth} {r o : Nat} {v : V} (hr 
       cases List.mem_singleton.1 hy
       rw [at_nat H.lay hr' ho']
       exact apart_at H.lay hr' hr (.inr wr) ho' ho d
-    simp only [Sym.look] at hl
+    simp only [Sym.look_word, Sym.look_gone, Sym.look_tail] at hl
     split at hl
     · rename_i e
       split at hl
@@ -589,7 +657,7 @@ theorem look_lose {w : MemWidth} {r o : Nat} {v : V} : ∀ {l : List Span} {cs :
   | [], _, h => ⟨h, fun _ h => by cases h⟩
   | ⟨q, p, n⟩ :: l, cs, h => by
     have this : Span.off ⟨q, p, n⟩ r o w = true ∧ Sym.look w r o (l.map Span.cell ++ cs) = some v := by
-      cases n <;> simp only [List.map_cons, List.cons_append, Span.cell, Sym.look] at h <;> split at h
+      cases n <;> simp only [List.map_cons, List.cons_append, Span.cell, Sym.look_word, Sym.look_gone, Sym.look_tail] at h <;> split at h
       · cases h
       · rename_i c; refine ⟨?_, h⟩
         by_cases e : r = q
@@ -657,7 +725,7 @@ theorem look_before {k : Nat} {w : MemWidth} {r o : Nat} {v : V} : ∀ {l : List
   | [], _, h => by cases h; rfl
   | .word w' r' o' u :: l, b, h => by
     simp only [List.all_cons, Bool.and_eq_true] at b
-    simp only [Sym.look] at h
+    simp only [Sym.look_word, Sym.look_gone, Sym.look_tail] at h
     split at h
     · split at h
       · split at h <;> cases h <;> exact b.1
@@ -667,7 +735,7 @@ theorem look_before {k : Nat} {w : MemWidth} {r o : Nat} {v : V} : ∀ {l : List
     · exact look_before b.2 h
   | .gone .. :: l, b, h | .tail .. :: l, b, h => by
     simp only [List.all_cons, Bool.and_eq_true] at b
-    simp only [Sym.look] at h
+    simp only [Sym.look_word, Sym.look_gone, Sym.look_tail] at h
     split at h
     · cases h
     · exact look_before b.2 h
@@ -678,7 +746,7 @@ theorem Holds.give (H : Holds ε U s g) (sc : s.scoped = true) {r o : Nat} (hr :
   refine ⟨H.flat, H.flat0, H.lay, fun w r' o' v hr' ho' hl x hx => ?_, H.frame.mono fun x hx => List.mem_cons_of_mem _ hx, fun f hf => ?_⟩
   · have go : Sym.look w r' o' s.cells = some v → x = v.val (ε.with s.given ((g.load .b8 (ε.at_ r o)).getD 0)) := fun h => by
       rw [V.val_with (look_before sc.1 h)]; exact H.reads w r' o' v hr' ho' h x hx
-    simp only [Sym.give, Sym.look] at hl
+    simp only [Sym.give, Sym.look_word, Sym.look_gone, Sym.look_tail] at hl
     split at hl
     · rename_i e
       split at hl
@@ -801,7 +869,7 @@ theorem lay_of {c : Nat} {A L : Nat → Nat} {D l : Nat} {who : Nat → Nat} {g 
 theorem look_words {w : MemWidth} {o : Nat} {v : V} : ∀ {l : List (Nat × V)} {cs : List Cell}, Sym.look w 0 o (l.map (fun x => .word .b8 0 x.1 x.2) ++ cs) = some v → (∃ x ∈ l, x.1 = o ∧ w = .b8 ∧ x.2 = v) ∨ Sym.look w 0 o cs = some v
   | [], _, h => .inr h
   | y :: l, cs, h => by
-    simp only [List.map_cons, List.cons_append, Sym.look, ite_true] at h
+    simp only [List.map_cons, List.cons_append, Sym.look_word, Sym.look_gone, Sym.look_tail, ite_true] at h
     split at h
     · rename_i e
       simp only [Bool.and_eq_true, decide_eq_true_eq] at e
@@ -850,7 +918,7 @@ theorem start_holds {c : Nat} {A L : Nat → Nat} {D l : Nat} {who : Nat → Nat
   · have : ∀ (l : List (Nat × V)), Sym.look wd' r o (l.map (fun x => .word .b8 0 x.1 x.2) ++ []) = some (.old wd' r o) := fun l => by
       induction l with
       | nil => rfl
-      | cons y l ih => simp only [List.map_cons, List.cons_append, Sym.look, e, ite_false]; exact ih
+      | cons y l ih => simp only [List.map_cons, List.cons_append, Sym.look_word, Sym.look_gone, Sym.look_tail, e, ite_false]; exact ih
     rw [cells, this] at hl
     cases hl; show x = (g.load wd' _).getD 0; rw [show g.load wd' _ = some x from hx]; rfl
 

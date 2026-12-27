@@ -506,7 +506,7 @@ theorem noted_holds {base ext : Nat → Nat} {U : List Nat} {m : GuestMem} (F : 
   · have : ∀ (l : List (Nat × V)), Sym.look w r o (l.map (fun x => .word .b8 0 x.1 x.2) ++ []) = some (.old w r o) := fun l => by
       induction l with
       | nil => rfl
-      | cons y l ih => simp only [List.map_cons, List.cons_append, Sym.look, z, ite_false]; exact ih
+      | cons y l ih => simp only [List.map_cons, List.cons_append, Sym.look_word, Sym.look_gone, Sym.look_tail, z, ite_false]; exact ih
     rw [this] at hl
     cases hl; show x = (m.load w _).getD 0; rw [show m.load w _ = some x from hx]; rfl
 
