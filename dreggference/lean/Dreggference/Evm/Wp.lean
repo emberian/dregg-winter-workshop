@@ -7,8 +7,8 @@ import Dsig.Tactics.StdAxioms
 
 `EvmStraight` gives straight-line code over a fixed world its meaning. This module adds what a
 contract does to the world: a small statement language `Cmd` (word expressions over call data,
-storage, named memory words and Keccak; storage writes; branches; reverts; events; value transfers;
-message calls), its compiler `Cmd.comp` to `EvmStmt`, and `wp`, a weakest precondition over an
+storage, named memory words and Keccak; storage writes; branches; loops; reverts; events; value
+transfers; message calls; raw static calls, as a precompile takes them), its compiler `Cmd.comp` to `EvmStmt`, and `wp`, a weakest precondition over an
 abstract state of the 48 memory words and Jaune's world.
 
 `Cmd.sound`: if `wp ctx Z Rv c Q σ` holds, then running `c.comp` under Jaune from a frame state that
@@ -40,7 +40,7 @@ inductive Env where
   deriving DecidableEq, Repr
 
 inductive Bin where
-  | add | sub | mul | lt | gt | eq | and | or
+  | add | sub | mul | lt | gt | eq | and | or | xor
   /-- `shl a k = a <<< k`. -/
   | shl
   /-- `shr a k = a >>> k`. -/
@@ -65,6 +65,19 @@ inductive Args where
   | nil
   | cons (e : Exp) (r : Args)
 end
+
+/-- One piece of the input of a raw static call, of a length known when the statement is written. -/
+inductive Piece where
+  /-- The first `n` bytes of the words `a`. -/
+  | words (n : Nat) (a : Args)
+  /-- `n` bytes of the call data from `o` on, zero past its end. -/
+  | data (n : Nat) (o : Exp)
+  /-- `n` bytes: the `l` bytes of the call data from `o` on, cut or filled up with zeros to `n`. -/
+  | pad (n : Nat) (o l : Exp)
+
+/-- How many bytes a piece is. -/
+def Piece.len : Piece → Nat
+  | .words n _ | .data n _ | .pad n _ _ => n
 
 def Args.ofList : List Exp → Args
   | [] => .nil
@@ -95,6 +108,11 @@ inductive Cmd where
   failed call or a short reply reverts with the selector `err` and the words `ea`. -/
   | call (static : Bool) (to : Exp) (sel : Nat) (a : Args) (tail : Option (Exp × Exp))
       (out : List (Fin 48)) (err : Nat) (ea : Args := .nil)
+  /-- `STATICCALL` of the address `to` on the bytes of the pieces and nothing before them; the reply words
+  go to `out`. A failed call or a short reply reverts with the selector `err` and the words `ea`. -/
+  | raw (to : Nat) (input : List Piece) (out : List (Fin 48)) (err : Nat) (ea : Args := .nil)
+  /-- As long as `c` is not zero, `b`. -/
+  | loop (c : Exp) (b : Cmd)
 
 /-- Go on when `c` is not zero, revert otherwise. -/
 def Cmd.require (c : Exp) (sel : Nat) (a : Args := .nil) : Cmd := .ite c .skip (.revert sel a)
@@ -137,6 +155,7 @@ def Exp.comp : Exp → EvmStmt
     | .eq => .seq b.comp (.seq a.comp (opS 0x14))
     | .and => .seq b.comp (.seq a.comp (opS 0x16))
     | .or => .seq b.comp (.seq a.comp (opS 0x17))
+    | .xor => .seq b.comp (.seq a.comp (opS 0x18))
     | .shl => .seq a.comp (.seq b.comp (opS 0x1b))
     | .shr => .seq a.comp (.seq b.comp (opS 0x1c))
   | .hash len a => .seq a.comp (.seq (storeArgs 0x600 a.size)
@@ -177,6 +196,36 @@ def afterCall (n err : Nat) (ea : Args) (out : List (Fin 48)) : EvmStmt :=
   .seq (.seq (pushNat (32 * n)) (.seq (opS 0x90) (.seq (opS 0x10) (opS 0x15)))) (.seq (orRevert err ea)
     (.seq (orRevert err ea) (.seq (.seq (opS 0x50) (.seq (opS 0x50) (opS 0x50))) (loadOut 0xc00 out))))
 
+/-- What a piece takes from the stack. -/
+def Piece.args : Piece → Args
+  | .words _ a => a
+  | .data _ o => .cons o .nil
+  | .pad _ o l => .cons o (.cons l .nil)
+
+/-- The words of the pieces, those of the first on top. -/
+def evalPieces : List Piece → EvmStmt
+  | [] => .skip
+  | p :: ps => .seq (evalPieces ps) p.args.comp
+
+/-- `n` zero words from `b` on. -/
+def zeros : Nat → Nat → EvmStmt
+  | _, 0 => .skip
+  | b, n + 1 => .seq (.seq (pushNat 0) (putAt b)) (zeros (b + 32) n)
+
+/-- A piece at `b`, from its words on the stack. -/
+def Piece.write (b : Nat) : Piece → EvmStmt
+  | .words _ a => storeArgs b a.size
+  | .data n _ => seqList [pushNat n, opS 0x90, pushNat b, opS 0x37]
+  | .pad n _ _ => .seq (zeros b ((n + 31) / 32)) (seqList [pushNat b, opS 0x37])
+
+/-- The pieces one after another from `b` on. What a piece writes past its length, the next ones overwrite. -/
+def writePieces : Nat → List Piece → EvmStmt
+  | _, [] => .skip
+  | b, p :: ps => .seq (p.write b) (writePieces (b + p.len) ps)
+
+/-- How many bytes the pieces are. -/
+def piecesLen (ps : List Piece) : Nat := (ps.map Piece.len).sum
+
 def Cmd.comp : Cmd → EvmStmt
   | .skip => .skip
   | .seq a b => .seq a.comp b.comp
@@ -201,6 +250,10 @@ def Cmd.comp : Cmd → EvmStmt
         (seqList ([pushNat (32 * out.length), pushNat 0xc00, opS 0x82, pushNat 0x1000] ++
           if st then [opS 0x86] else [opS 0x85, opS 0x87]))
         (.seq (opS 0x5a) (.seq (.seq (opS (if st then 0xfa else 0xf1)) (opS 0x3d)) (afterCall out.length err ea out))))))))
+  | .raw to ps out err ea => .seq (evalPieces ps) (.seq (writePieces 0x1000 ps) (.seq
+      (seqList [pushNat 0, pushNat 0, pushNat 0, pushNat (32 * out.length), pushNat 0xc00, pushNat (piecesLen ps), pushNat 0x1000, pushNat to])
+      (.seq (opS 0x5a) (.seq (.seq (opS 0xfa) (opS 0x3d)) (afterCall out.length err ea out)))))
+  | .loop c b => .whileNz c.comp b.comp
 
 /-! ## Meaning -/
 
@@ -244,6 +297,7 @@ def Bin.ev : Bin → Nat → Nat → Nat
   | .eq, a, b => if a = b then 1 else 0
   | .and, a, b => a &&& b
   | .or, a, b => a ||| b
+  | .xor, a, b => a ^^^ b
   | .shl, a, b => (a <<< b) % 2 ^ 256
   | .shr, a, b => a >>> b
 
@@ -285,6 +339,11 @@ def Args.ok : Args → Bool
   | .cons e r => e.ok && r.ok
 end
 
+def Piece.ok : Piece → Bool
+  | .words n a => a.ok && decide (a.size ≤ 48) && decide (n ≤ 32 * a.size)
+  | .data _ o => o.ok
+  | .pad _ o l => o.ok && l.ok
+
 def Cmd.ok : Cmd → Bool
   | .skip | .stop => true
   | .seq a b => a.ok && b.ok
@@ -297,6 +356,9 @@ def Cmd.ok : Cmd → Bool
   | .pay a b _ => a.ok && b.ok
   | .call _ to _ a tail out _ ea => to.ok && a.ok && decide (a.size ≤ 16) && decide (out.length ≤ 8) && ea.ok && decide (ea.size ≤ 8) &&
       (match tail with | some (o, l) => o.ok && l.ok | none => true)
+  | .raw to ps out _ ea => ps.all Piece.ok && decide (piecesLen ps ≤ 2 ^ 16) && decide (to < 2 ^ 160) && decide (out.length ≤ 8) &&
+      ea.ok && decide (ea.size ≤ 8)
+  | .loop c b => c.ok && b.ok
 
 /-- `ceil (n / 32) * 32`. -/
 def pad32 (n : Nat) : Nat := (n + 31) / 32 * 32
@@ -304,6 +366,15 @@ def pad32 (n : Nat) : Nat := (n + 31) / 32 * 32
 /-- The input of a message call: a selector, ABI words, and a range padded with zeros. -/
 def callInput (sel : Nat) (l : List Nat) (tail : Bytes) : Bytes :=
   (word (sel * 2 ^ 224)).take 4 ++ abi l ++ tail ++ List.replicate (pad32 tail.length - tail.length) 0
+
+/-- The bytes of a piece. -/
+def Piece.ev (σ : St) : Piece → Bytes
+  | .words n a => (abi (a.ev ctx σ)).take n
+  | .data n o => cdRange ctx (o.ev ctx σ) n
+  | .pad n o l => (cdRange ctx (o.ev ctx σ) (l.ev ctx σ) ++ List.replicate n 0).take n
+
+/-- The input of a raw static call. -/
+def rawInput (σ : St) (ps : List Piece) : Bytes := ps.flatMap (Piece.ev ctx σ)
 
 /-- **A completed message call of the running frame**: Jaune's `CALL` or `STATICCALL`, from the
 world `w`, of the account `to` with value `val` on the bytes `input`, completes with success status,
@@ -325,7 +396,8 @@ def St.sets (σ : St) : List (Fin 48) → List Nat → St
   | _, _ => σ
 
 /-- **Weakest precondition.** `Z` is what a finished frame's output words and world must satisfy,
-`Rv` what a revert requires. -/
+`Rv` what a revert requires. A loop asks for an invariant and says nothing about its end: a run without
+one halts for gas. -/
 def wp (Z : List Nat → World → Prop) (Rv : Prop) : Cmd → (St → Prop) → St → Prop
   | .skip, Q, σ => Q σ
   | .seq a b, Q, σ => wp Z Rv a (wp Z Rv b Q) σ
@@ -343,5 +415,8 @@ def wp (Z : List Nat → World → Prop) (Rv : Prop) : Cmd → (St → Prop) →
         | some (o, l) => l.ev ctx σ < 2 ^ 64 ∧
             Ran ctx st σ.w w' (to.ev ctx σ) 0 (callInput sel (a.ev ctx σ) (cdRange ctx (o.ev ctx σ) (l.ev ctx σ))) outs) →
       Q ({ σ with w := w' }.sets out outs)
+  | .raw to ps out _ _, Q, σ => Rv ∧ ∀ w' outs, outs.length = out.length →
+      Ran ctx true σ.w w' to 0 (rawInput ctx σ ps) outs → Q ({ σ with w := w' }.sets out outs)
+  | .loop c b, Q, σ => ∃ I : St → Prop, I σ ∧ (∀ τ, I τ → c.ev ctx τ ≠ 0 → wp Z Rv b I τ) ∧ ∀ τ, I τ → c.ev ctx τ = 0 → Q τ
 
 end Dreggference.Evm.Wp

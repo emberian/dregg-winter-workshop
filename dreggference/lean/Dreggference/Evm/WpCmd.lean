@@ -85,6 +85,109 @@ theorem rd_inputMem (F : Nat → UInt8) (sel : Nat) (l : List Nat) (tail : Bytes
     rd_upd_apart _ _ _ _ _ (by omega), rd_upd_apart _ _ _ _ _ (by omega), rd_upd_apart _ _ _ _ _ (by omega), rd_head, tl,
     callInput, hz, Nat.add_sub_cancel_left]
 
+/-! ## The input of a raw static call -/
+
+theorem cdRange_length' (o n : Nat) : (cdRange ctx o n).length = n := by simp [cdRange, List.sliceD]
+
+theorem Piece.ev_length {p : Piece} (h : p.ok = true) (σ : St) : (p.ev ctx σ).length = p.len := by
+  cases p with
+  | words n a =>
+    simp only [Piece.ok, Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [Piece.ev, Piece.len, List.length_take, abi_length, Args.length_ev]; omega
+  | data n o => exact cdRange_length' _ _
+  | pad n o l => simp [Piece.ev, Piece.len]
+
+theorem zeros_run (cd : Bytes) (st : List Nat) : ∀ (n : Nat) (F : Nat → UInt8) (b : Nat), b + 32 * n < 2 ^ 256 →
+    prun cd (zeros b n) (F, st) = some (put F b (List.replicate n 0), st)
+  | 0, _, _, _ => rfl
+  | n + 1, F, b, h => by
+    simp only [zeros, prun]
+    rw [push_run _ _ _ (by omega), Option.bind_some, putAt_run _ _ (by omega), Option.bind_some, zeros_run cd st n _ _ (by omega)]
+    rfl
+
+theorem abi_zeros (n : Nat) : abi (List.replicate n 0) = List.replicate (32 * n) 0 := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [List.replicate_succ, abi, List.flatMap_cons, ← abi, ih, word_zero, List.replicate_append_replicate]
+    congr 1; omega
+
+/-- A piece written at `b`: its bytes are there, and nothing below `b` changed. -/
+theorem Piece.write_run {p : Piece} (h : p.ok = true) (σ : St) (F : Nat → UInt8) (st : List Nat) {b : Nat} (hb : b + p.len < 2 ^ 255) :
+    ∃ G, prun ctx.calldata (p.write b) (F, p.args.ev ctx σ ++ st) = some (G, st) ∧ rd G b p.len = p.ev ctx σ ∧ ∀ k, k < b → G k = F k := by
+  cases p with
+  | words n a =>
+    simp only [Piece.ok, Bool.and_eq_true, decide_eq_true_eq] at h
+    have hl := Args.length_ev (ctx := ctx) σ a
+    simp only [Piece.len] at hb
+    refine ⟨put F b (a.ev ctx σ), ?_, ?_, fun k hk => put_apart _ _ _ (.inl hk)⟩
+    · simp only [Piece.write, Piece.args]; rw [← hl, storeArgs_run _ _ _ _ _ (by omega)]
+    · rw [Piece.len, rd_take _ _ (show n ≤ 32 * (a.ev ctx σ).length by omega), rd_put]; rfl
+  | data n o =>
+    simp only [Piece.len] at hb
+    refine ⟨upd F b (cdRange ctx (o.ev ctx σ) n), ?_, ?_, fun k hk => upd_apart _ _ _ (.inl hk)⟩
+    · simp only [Piece.write, Piece.args, Args.ev, seqList, prun, List.cons_append, List.nil_append]
+      rw [push_run _ _ _ (by omega), Option.bind_some, swap1, Option.bind_some, push_run _ _ _ (by omega)]; rfl
+    · have := rd_upd_same F b (cdRange ctx (o.ev ctx σ) n)
+      rwa [cdRange_length'] at this
+  | pad n o l =>
+    simp only [Piece.len] at hb
+    let r := cdRange ctx (o.ev ctx σ) (l.ev ctx σ)
+    let G := put F b (List.replicate ((n + 31) / 32) 0)
+    have hr : r.length = l.ev ctx σ := cdRange_length' _ _
+    refine ⟨upd G b r, ?_, ?_, fun k hk => (upd_apart _ _ _ (.inl hk)).trans (put_apart _ _ _ (.inl hk))⟩
+    · simp only [Piece.write, Piece.args, Args.ev, seqList, prun, List.cons_append, List.nil_append]
+      rw [zeros_run _ _ _ _ _ (by omega), Option.bind_some, push_run _ _ _ (by omega)]; rfl
+    · show rd (upd G b r) b n = (r ++ List.replicate n 0).take n
+      have z : rd G b n = List.replicate n 0 := by
+        have := rd_put (List.replicate ((n + 31) / 32) 0) F b
+        rw [List.length_replicate, abi_zeros] at this
+        rw [rd_take _ _ (show n ≤ 32 * ((n + 31) / 32) by omega), this, List.take_replicate, Nat.min_eq_left (by omega)]
+      by_cases hn : n ≤ r.length
+      · rw [rd_take _ _ hn, rd_upd_same, List.take_append_of_le_length hn]
+      · obtain ⟨m, hm⟩ : ∃ m, n = r.length + m := ⟨n - r.length, by omega⟩
+        have tl : rd (upd G b r) (b + r.length) m = List.replicate m 0 := by
+          rw [rd_upd_apart _ _ _ _ _ (by omega)]
+          have := congrArg (List.drop r.length) z
+          rw [hm, rd_split, List.drop_left' (by simp [rd]), List.drop_replicate, Nat.add_sub_cancel_left] at this
+          exact this
+        rw [hm, rd_split, rd_upd_same, tl, List.take_append, List.take_of_length_le (by omega), List.take_replicate]
+        congr 2; omega
+
+theorem evalPieces_sound (hR : HaltOk R) : ∀ (ps : List Piece), ps.all Piece.ok = true → ∀ (σ : St) (st : List Nat),
+    EvmHoare fns ctx rank hidden (Rel σ st) (Rel σ (ps.flatMap (fun p => p.args.ev ctx σ) ++ st)) R (evalPieces ps)
+  | [], _, _, _ => hoare_skip fun _ h => h
+  | p :: ps, h, σ, st => by
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    have hp : p.args.ok = true := by
+      have := h.1
+      cases p <;> simp_all [Piece.ok, Piece.args, Args.ok]
+    rw [List.flatMap_cons, List.append_assoc]
+    exact hoare_seq (evalPieces_sound hR ps h.2 σ st) (p.args.sound hR hp σ _)
+
+theorem writePieces_run : ∀ (ps : List Piece), ps.all Piece.ok = true → ∀ (σ : St) (F : Nat → UInt8) (st : List Nat) (b : Nat),
+    b + piecesLen ps < 2 ^ 255 →
+    ∃ G, prun ctx.calldata (writePieces b ps) (F, ps.flatMap (fun p => p.args.ev ctx σ) ++ st) = some (G, st) ∧
+      rd G b (piecesLen ps) = rawInput ctx σ ps ∧ ∀ k, k < b → G k = F k
+  | [], _, _, F, _, _, _ => ⟨F, rfl, rfl, fun _ _ => rfl⟩
+  | p :: ps, h, σ, F, st, b, hb => by
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    have hs : piecesLen (p :: ps) = p.len + piecesLen ps := rfl
+    rw [hs] at hb ⊢
+    obtain ⟨G, g1, g2, g3⟩ := Piece.write_run (ctx := ctx) h.1 σ F (ps.flatMap (fun p => p.args.ev ctx σ) ++ st) (b := b) (by omega)
+    obtain ⟨H, h1, h2, h3⟩ := writePieces_run ps h.2 σ G st (b + p.len) (by omega)
+    refine ⟨H, ?_, ?_, fun k hk => (h3 k (by omega)).trans (g3 k hk)⟩
+    · rw [List.flatMap_cons, List.append_assoc, writePieces, prun, g1, Option.bind_some, h1]
+    · rw [rd_split, h2, rd_congr (F := G) fun k _ hk => h3 k (by omega), g2]; rfl
+
+theorem rawInput_length {ps : List Piece} (h : ps.all Piece.ok = true) (σ : St) : (rawInput ctx σ ps).length = piecesLen ps := by
+  induction ps with
+  | nil => rfl
+  | cons p ps ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at h
+    rw [rawInput, List.flatMap_cons, List.length_append, Piece.ev_length h.1]
+    exact congrArg (p.len + ·) (ih h.2)
+
 /-! ## The words of a reply -/
 
 @[simp] theorem sets_w : ∀ (is : List (Fin 48)) (xs : List Nat) (σ : St), (σ.sets is xs).w = σ.w
@@ -296,6 +399,32 @@ theorem Cmd.sound : ∀ (c : Cmd), c.ok = true → ∀ (Q : St → Prop) (σ : S
         refine hp good_halt (inputS_tail _ _ _ _ _ _ (by omega) hc) (fin _ _ ?_ (rd_inputMem _ _ _ _) fun w' outs ho hr => ?_)
         · exact ((((hv.upd (by omega) _).put (by omega) _).upd (by omega) _).upd (by omega) _)
         · exact h.2 w' outs ho ⟨hc, hr⟩
+
+  | .raw to ps out err ea, hk, Q, σ, h => by
+    simp only [Cmd.ok, Bool.and_eq_true, decide_eq_true_eq] at hk
+    obtain ⟨⟨⟨⟨⟨hps, hlen⟩, hto⟩, hout⟩, hea⟩, hes⟩ := hk
+    refine hoare_seq (evalPieces_sound good_halt ps hps σ []) (relOf fun F hv => ?_)
+    obtain ⟨G, g1, g2, g3⟩ := writePieces_run (ctx := ctx) ps hps σ F [] 0x1000 (by omega)
+    have hvG : Vars G σ.v := hv.congr fun k hk => g3 k (by omega)
+    have hin := rawInput_length (ctx := ctx) hps σ
+    refine hp good_halt g1 (hp good_halt (F' := G)
+      (st' := to :: 0x1000 :: (rawInput ctx σ ps).length :: 0xc00 :: 32 * out.length :: 0 :: 0 :: 0 :: []) ?_
+      (hoare_seq (P3OrdinaryFetch.line_gas good_halt _) (hoare_ex fun g => ?_)))
+    · simp only [seqList, prun, push_run _ _ _ (show 0 < 2 ^ 256 by omega), push_run _ _ _ (show 0xc00 < 2 ^ 256 by omega),
+        push_run _ _ _ (show 0x1000 < 2 ^ 256 by omega), push_run _ _ _ (show 32 * out.length < 2 ^ 256 by omega),
+        push_run _ _ _ (show piecesLen ps < 2 ^ 256 by omega), push_run _ _ _ (show to < 2 ^ 256 by omega), Option.bind_some, hin]
+    · exact call_tail good_halt good_err (good_rev h.1) true hvG g to 0 _ out err hea hes _ _ _ [] hout (by rw [hin]; exact g2) h.2
+  | .loop c b, hk, Q, σ, h => by
+    simp only [Cmd.ok, Bool.and_eq_true] at hk
+    obtain ⟨I, h0, hb, hq⟩ := h
+    refine hoare_weaken (rep_of h0) (fun _ h => h) (fun _ h => h) (hoare_while (Ib := Rep (fun τ => I τ ∧ c.ev ctx τ ≠ 0) []) good_halt good_err
+      (rep_stable I []) ?_ ?_)
+    · intro s ⟨τ, hi, hs⟩
+      refine hoare_weaken (fun _ h => h) (fun s hs => ?_) (fun _ h => h) (c.sound good_halt hk.1 τ []) s hs
+      obtain ⟨F, hv, hs⟩ := hs
+      exact branch_st (fun hc t ht => ⟨τ, ⟨hi, hc⟩, F, hv, ht⟩) (fun hc t ht => ⟨τ, hq τ hi hc, F, hv, ht⟩) hs
+    · intro s ⟨τ, ⟨hi, hc⟩, hs⟩
+      exact Cmd.sound b hk.2 I τ (hb τ hi hc) s hs
 
 /-! ## Bytes -/
 

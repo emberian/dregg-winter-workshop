@@ -82,7 +82,8 @@ theorem wp_dispatch_at {Q : St → Prop} {σ : St} {n : Nat} (hn : σ.v 0 = n) :
 def reads : Cmd → Bool
   | .skip | .stop | .set _ _ | .revert _ _ | .ret _ | .log _ _ => true
   | .seq a b | .ite _ a b => reads a && reads b
-  | .sstore _ _ | .pay _ _ _ | .call _ _ _ _ _ _ _ _ => false
+  | .loop _ b => reads b
+  | .sstore _ _ | .pay _ _ _ | .call _ _ _ _ _ _ _ _ | .raw _ _ _ _ _ => false
 
 theorem reads_wp {w : World} (hr : Rv) (hZ : ∀ l, Z l w) : ∀ (c : Cmd), reads c = true → ∀ (Q : St → Prop) (σ : St), σ.w = w →
     (∀ τ : St, τ.w = w → Q τ) → wp ctx Z Rv c Q σ
@@ -98,6 +99,8 @@ theorem reads_wp {w : World} (hr : Rv) (hZ : ∀ l, Z l w) : ∀ (c : Cmd), read
   | .stop, _, _, σ, h, _ => by show Z [] σ.w; rw [h]; exact hZ _
   | .ret _, _, _, σ, h, _ => by show Z _ σ.w; rw [h]; exact hZ _
   | .log _ _, _, _, σ, h, q => q σ h
+  | .loop _ b, hk, _, _, h, q =>
+    ⟨fun τ => τ.w = w, h, fun τ ht _ => reads_wp hr hZ b hk _ τ ht fun _ h => h, fun τ ht _ => q τ ht⟩
 
 theorem route_wp {Q : St → Prop} {σ : St} (inv : Inv (view ctx σ.w)) (pure : StaticPure ctx σ.w)
     (ht : ctx.block.timestamp.toNat < 2 ^ 63) (hq : ∀ τ : St, τ.w = σ.w → Q τ) (r : Nat × Cmd) (hr : r ∈ routes p) :
