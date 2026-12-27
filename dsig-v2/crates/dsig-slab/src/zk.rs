@@ -1917,7 +1917,8 @@ mod tests {
         let first = |backend: UniformBackend, params, profile, byte| {
             let mut t = BinTranscript::new(b"same outer protocol");
             let (plan, _) = backend.prepare(&layout, 0, BinExt::WORDS, profile, &params, &mut t)?;
-            let commitment = BinCommitment { root: [byte; dsig_binfield::BIN_DIGEST_BYTES] };
+            let mut commitment = BinCommitment { root: [0; dsig_binfield::BIN_DIGEST_BYTES] };
+            commitment.root[..plan.params.digest_width().bytes()].fill(byte);
             bind_uniform_statement(&mut t, &plan, &[], 40, b"stmt", &layout, profile, &commitment);
             Ok::<_, ZkSlabError<core::convert::Infallible>>(t.challenge_ext())
         };
@@ -1927,9 +1928,15 @@ mod tests {
         assert_ne!(challenge, first(row, PlanChoice::Pinned(params.clone()), profile, 2).unwrap());
         assert!(first(row, PlanChoice::Table(Destination::Chain), profile, 1).is_err());
         assert!(first(row, PlanChoice::Pinned(params.clone()), BinZkProfile::Everyday80, 1).is_err());
-        let daily = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Classical128, 18).unwrap();
-        assert_ne!(first(row, PlanChoice::Pinned(daily.clone()), BinZkProfile::Everyday80, 1).unwrap(), challenge);
-        assert!(first(row, PlanChoice::Pinned(daily), profile, 1).is_err());
+        // The old Quarter descriptor is still a row-lab shape, but no hiding
+        // profile now selects Classical128. Everyday80 has its own target.
+        let legacy = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Classical128, 18).unwrap();
+        assert!(pcs::row_lab::is_quarter(&legacy));
+        for wrong in [BinZkProfile::Everyday80, profile] {
+            assert!(matches!(first(row, PlanChoice::Pinned(legacy.clone()), wrong, 1), Err(ZkSlabError::ProfileMismatch)));
+        }
+        let daily = first(UniformBackend::Coset, PlanChoice::Table(Destination::Offchain), BinZkProfile::Everyday80, 1).unwrap();
+        assert_ne!(daily, challenge);
         assert!(first(row, PlanChoice::Pinned(params.with_encoding(pcs::OpeningEncoding::CanopyPaths)), profile, 1).is_err());
     }
 

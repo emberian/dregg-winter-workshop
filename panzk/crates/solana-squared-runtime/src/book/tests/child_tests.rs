@@ -34,11 +34,15 @@ fn an_account_goes_into_a_child_and_comes_home_without_its_operator() {
     let elf = std::fs::read(built).expect("scripts/emit-all panzk/crossing-counter-sbf");
     let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
     let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
-    // The guest has no registered evidence key. Keep the parent and child
-    // transitions in memory and never install the guest in a network.
+    // The generated tree can run this guest. Keep the same tree but remove
+    // its registered root for the refusal, then exercise both ledgers locally.
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    assert_eq!(crate::config::chain_of([0; 50], &m.execution, m.bin_profile(), &programs).err().unwrap(),
-        "the proof vault needs its registered sBPF evidence key");
+    let chain = |execution: &L1ExecutionKind| crate::config::chain_of([0; 50], execution, m.bin_profile(), &programs);
+    assert!(chain(&m.execution).unwrap().is_some());
+    let mut unregistered = m.execution.clone();
+    let L1ExecutionKind::L1ZkProof { root, .. } = &mut unregistered;
+    assert!(root.take().is_some());
+    assert_eq!(chain(&unregistered).err().as_deref(), Some("the proof vault needs its registered sBPF evidence key"));
     let env = |n: u8| {
         let mut e = Env::local_steps(&m, &dir.path().join(n.to_string()));
         let chain = crate::config::deployed_chain(e.of.id, e.profile(), &programs).unwrap().unwrap();
