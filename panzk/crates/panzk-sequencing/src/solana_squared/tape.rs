@@ -8,7 +8,7 @@
 use dsig_field::keccak::{RC12, State, round};
 
 #[derive(Default)]
-pub(super) struct Tape(pub Vec<u64>);
+pub struct Tape(pub Vec<u64>);
 
 /// `a + b + cin` and the word of its carries: bit `i` is the carry out of bit `i` (Lean `carryRow`).
 fn carries(a: u64, b: u64, cin: u64) -> (u64, u64) {

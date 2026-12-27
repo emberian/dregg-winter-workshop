@@ -5,7 +5,7 @@
 
 use dsig_field::keccak::digest50_framed as digest50;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/operator.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/operator.rs"]
 #[allow(dead_code)]
 pub mod operator;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/qwen_gate.rs"]
@@ -24,10 +24,10 @@ pub mod tree {
 #[allow(dead_code)]
 pub mod routed_nullifiers;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_curve.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/flow_curve.rs"]
 #[allow(dead_code)]
 pub mod flow_curve;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_keeper.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/flow_keeper.rs"]
 #[allow(dead_code)]
 pub mod flow_keeper;
 
@@ -62,13 +62,13 @@ pub mod held;
 pub mod credentials;
 
 /// Orders that are sealed to whoever makes a round's batch, their prices, and the encryption: a sender's side.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/blind_seq/order.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/blind_seq/order.rs"]
 #[allow(dead_code)]
 pub mod sealed_order;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/economics/price.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/economics/price.rs"]
 #[allow(dead_code)]
 pub mod price;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/slot_encrypt.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/slot_encrypt.rs"]
 #[allow(dead_code, unused_imports)]
 pub mod slot_encrypt;
 use evidence::Address;

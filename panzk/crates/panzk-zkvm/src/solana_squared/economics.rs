@@ -15,7 +15,7 @@ use super::evidence::{Address, Chain, Instruction, message};
 use super::operator::Bond;
 use crate::solana_slot::partial_zk::{STEP_BITS, SYSTEM_PROGRAM_ID};
 
-mod price;
+use panzk_sequencing::solana_squared::economics as price;
 use price::BPS;
 pub use price::{Prices, Quote, Usage, quote, sealed_fee, sealed_fees};
 

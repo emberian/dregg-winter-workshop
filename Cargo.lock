@@ -5403,6 +5403,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "panzk-sequencing"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "curve25519-dalek 4.1.3",
+ "dregg-authmesh",
+ "dreggference-wire",
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-realcrypto",
+ "dsig-slab",
+ "dsig-solana-wire",
+ "ed25519-dalek 2.2.0",
+ "libcrux-ml-kem",
+ "libm",
+ "pqtr-core",
+ "pqtr-sched",
+ "sha3 0.10.9",
+ "tee-verify-core",
+ "zeroize",
+]
+
+[[package]]
 name = "panzk-unimodular-clearing"
 version = "0.1.0"
 dependencies = [
@@ -5497,6 +5521,7 @@ dependencies = [
  "ml-dsa",
  "oblivious-naming",
  "panzk-passkey",
+ "panzk-sequencing",
  "panzk-unimodular-clearing",
  "panzk-zktls",
  "panzk-zkvm",
@@ -8449,8 +8474,8 @@ dependencies = [
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",
- "solana2-wallet",
  "solana2-names",
+ "solana2-wallet",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

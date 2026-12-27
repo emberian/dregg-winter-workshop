@@ -38,6 +38,7 @@ path = "src/bin/solana_squared_desk.rs"
 required-features = ["full"]
 
 [dependencies]
+panzk-sequencing = { workspace = true, optional = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
 dsig-mldsa = { workspace = true }
@@ -151,10 +152,11 @@ lean-native = []
 policy-spend = ["full", "dreggference-wire/evm-proof"]
 default = ["full", "cap-fold"]
 # Local signed projection experiment. No node or wire support.
-flow-clearing-search = ["full"]
+flow-clearing-search = ["full", "panzk-sequencing/flow-clearing-search"]
 # Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
 # `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
 full = [
+    "dep:panzk-sequencing",
     "dep:dsig-calltree",
     "dep:dark-pouw",
     "dep:dsig-dark-coord",
@@ -211,7 +213,7 @@ vulkan = ["dsig-slab/vulkan"]
 comparison-params = ["dsig-binfield/comparison-params"]
 # Opt-in reproducible fixed-seed ZK proving entry points (`*_with_fixed_seed_for_testing`) for
 # tests and deterministic benchmarks ONLY. Never enable in production!
-deterministic-testing = []
+deterministic-testing = ["panzk-sequencing?/deterministic-testing"]
 session-fixtures = ["full", "panzk-zktls/test-fixtures"]
 # The symmetric `MacKeyring` authenticator (`bushel_host::MacKeyring`), for tests and examples
 # ONLY: enabled by `[dev-dependencies]`, never by a deployment.

@@ -1,0 +1,52 @@
+[package]
+name = "panzk-sequencing"
+description = "Committee, sealed batches, slot encryption and flow orders for SolanaSquared"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { workspace = true, features = ["std"] }
+dsig-binfield = { workspace = true }
+dsig-realcrypto = { workspace = true }
+dsig-slab = { workspace = true }
+dregg-authmesh = { workspace = true, optional = true }
+dreggference-wire = { workspace = true, features = ["std"], optional = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
+curve25519-dalek = { version = "4.1", optional = true }
+blake3 = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+sha3 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+libm = { version = "0.2", optional = true }
+ed25519-dalek = { version = "2.2", optional = true }
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"], optional = true }
+tee-verify-core = { workspace = true, optional = true }
+
+[dev-dependencies]
+tee-verify-core = { workspace = true, features = ["insecure-synthetic-pki"] }
+
+[features]
+# The wallet includes a subset of these modules by path, without the native implementation.
+default = ["full"]
+full = [
+    "dep:dregg-authmesh",
+    "dep:dreggference-wire",
+    "dep:dsig-solana-wire",
+    "dep:curve25519-dalek",
+    "dep:blake3",
+    "dep:zeroize",
+    "dep:sha3",
+    "dep:chacha20poly1305",
+    "dep:libm",
+    "dep:ed25519-dalek",
+    "dep:pqtr-sched",
+    "dep:pqtr-core",
+    "dep:libcrux-ml-kem",
+    "dep:tee-verify-core",
+]
+flow-clearing-search = ["full"]
+deterministic-testing = []

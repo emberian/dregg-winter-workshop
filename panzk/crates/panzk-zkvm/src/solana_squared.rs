@@ -71,7 +71,11 @@
 //! port that would go below zero whatever the child's proof says. The one asset that an account may owe is a
 //! bearer asset of its own ([`Backend::sub_asset_owner`]): what it owes is what others hold.
 
-pub mod accountable_liveness;
+pub use panzk_sequencing::solana_squared::{
+    accountable_liveness, blind_seq, flow_curve, flow_handover, flow_keeper,
+    flow_share_proof, operator, pq_wallet, round_layer, slot_encrypt, venue_superposition, flow_zero_leak,
+};
+
 pub mod agent;
 pub mod agile;
 pub mod atomic;
@@ -79,7 +83,6 @@ pub mod autopoietic_venue;
 pub mod basket_market;
 pub mod batch;
 pub mod blind_combinatorial;
-pub mod blind_seq;
 pub mod bounty;
 pub mod bounty_hunter;
 pub mod word_ratchet;
@@ -104,13 +107,8 @@ pub mod fission_lob;
 #[cfg(test)]
 mod fission_properties;
 pub mod flow_admit;
-pub mod flow_curve;
-pub mod flow_handover;
-pub mod flow_keeper;
 pub mod flow_settle;
 pub mod frozen_escape;
-pub mod flow_share_proof;
-pub mod flow_zero_leak;
 #[cfg(test)]
 mod refusals;
 pub mod focil;
@@ -129,7 +127,6 @@ pub mod named_crosschain_invoice;
 pub mod note_box;
 pub mod reverse_order;
 pub mod oblivious_directory_account;
-pub mod operator;
 pub mod partition_hall;
 pub mod partition_key;
 pub mod partition_market;
@@ -137,10 +134,8 @@ pub mod partition_split;
 pub mod payword;
 pub mod polytope_margin;
 pub mod portfolio;
-pub mod pq_wallet;
 pub mod private_l3;
 pub mod qwen_gate;
-pub mod round_layer;
 pub mod routed_nullifiers;
 pub mod samasika;
 pub mod samasika_keys;
@@ -154,15 +149,13 @@ pub mod shielded_note;
 pub mod shielded_spend;
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod simulator;
-pub mod slot_encrypt;
 pub mod lattice_tibe;
 pub mod step;
-mod tape;
+use panzk_sequencing::solana_squared::tape;
 pub mod tree;
 pub mod universal_vk;
 pub mod vault;
 pub mod venue_circuit;
-pub mod venue_superposition;
 pub mod wallet_authority_account;
 pub mod wallet_book;
 
@@ -542,41 +535,7 @@ pub trait Backend<P> {
     }
 }
 
-/// Why the kernel refuses an action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refused {
-    /// The action touches no account, or leaves out one its transaction names; or the transaction's message
-    /// was not given.
-    NotItsAccounts,
-    /// The transaction was done before.
-    Done,
-    /// The evidence for the writes does not verify.
-    Evidence,
-    /// A write to or of a [`VkAccount`], or of a mint the ledger may not have.
-    Write,
-    /// No [`VkAccount`] is at the leg's or upgrade's address.
-    NoSuchKeyAccount,
-    /// The proof under the account's key does not verify.
-    Leg,
-    /// An account's port would go below zero.
-    Port,
-    /// What the action moves does not add up to nothing.
-    Unbalanced,
-    /// The vault above does not hold what would leave.
-    Vault,
-    /// The address is taken.
-    Taken,
-    NotRegistered,
-    Handover,
-    /// The key was not shown to refine the account's floor.
-    Floor,
-    /// There is no such deposit next, or no account can take it, or one can that is to be paid back.
-    Deposit,
-    /// An amount leaves 64 bits.
-    Amount,
-    /// The verifier was not given the part of the state the action needs.
-    NotWitnessed,
-}
+pub use panzk_sequencing::solana_squared::Refused;
 
 // --- The kernel ---
 

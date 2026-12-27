@@ -451,20 +451,12 @@ impl RootAdmissionKey {
 /// Exercise both layouts without generating a large proof or depending on a cached emitter run.
 #[test]
 fn full_rank_dealer_and_order_tapes() {
-    use super::{BasisChannel, dealer_statement, dealer_tape};
+    use super::BasisChannel;
     use dreggference_wire::pool5::DrgPool5Note;
     std::thread::Builder::new().stack_size(32 << 20).spawn(|| {
         let deal = FlowKeyDeal::deal_seeded([71; 32], 3, 2, 0, 0).unwrap();
         let key = &deal.epoch_key;
-        let cert = &deal.v3s_certs[0];
-        let b = &cert.b_dealer_ntt;
-        let public = dealer_statement(cert, &key.matrix_seed, b).unwrap();
-        let secret = cert.opening(&key.matrix_seed, b, &deal.seat_secrets[0]).unwrap();
-        let dealer = dealer_tape(&public, &secret).expect("dealer matrix and all projection rows");
-        // numWords of the Lean flow-dealer and root-admission circuits at rank 25.
-        assert_eq!(dealer.0.0.len(), 14_205_028);
-        assert_eq!(&dealer.0.0[..4], &public.stmt_hash);
-        drop(dealer);
+        panzk_sequencing::solana_squared::dealer::check_dealer_tape(&deal);
 
         let goods = [[0x30; 32], [0x31; 32]];
         let book = RootSystemFlowBook::new([7; 32], [2; 32], goods.to_vec(), vec![

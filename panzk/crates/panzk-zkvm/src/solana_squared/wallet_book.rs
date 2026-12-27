@@ -11,7 +11,6 @@
 
 use std::sync::OnceLock;
 
-use dsig_field::keccak::shake256;
 use dsig_solana_wire::claim_run::book_vk;
 use dsig_solana_wire::wind_out::exit_leg;
 use pqtr_sched::{Commitment, Release};
@@ -38,14 +37,7 @@ pub fn wallet_book() -> &'static SemVmProgram {
 /// The last block of a commitment (Lean `walletTag`).
 const TAG: Root = [22, 0, 0, 0];
 
-/// What a device goes by: the first 32 of the 64 bytes that FIPS 204 hashes its key to, as the ledger names a digest (Lean `deviceName`).
-pub fn device_name(pk: &[u8]) -> Digest {
-    let mut tr = [0; 64];
-    shake256(pk, &mut tr);
-    let mut d = [0; 50];
-    d[..32].copy_from_slice(&tr[..32]);
-    d
-}
+pub use super::pq_wallet::device_name;
 
 fn named(d: &Digest) -> Result<Root, String> {
     narrow(d).ok_or_else(|| "a device by another digest than its name".into())

@@ -40,10 +40,9 @@ def route(f):
     root = str(src(Z) / "solana_squared") + "/"
     if f.startswith(root):
         sub = f[len(root) :]
-        if (
-            sub in ("economics/price.rs", "tape.rs")
-            or sub.split("/")[0].removesuffix(".rs").removesuffix("_tests") in SEQ
-        ):
+        if sub in ("economics/price.rs", "tape.rs") or sub.split("/")[0].removesuffix(
+            ".rs"
+        ).removesuffix("_tests") in (*SEQ, "flow_zero_leak"):
             return f.replace("/" + Z + "/", "/" + Q + "/", 1)
     return f
 
@@ -365,7 +364,10 @@ deterministic-testing = []
     move(Z)
     lib = high.with_suffix(".rs")
     s = lib.read_text()
-    for m in SEQ:
+    # Older revisions predate this sibling of flow_curve. It uses its
+    # module-private API and must be compiled on the same side of the cut.
+    group = SEQ + (["flow_zero_leak"] if (low / "flow_zero_leak.rs").exists() else [])
+    for m in group:
         s = change(s, f"pub mod {m};\n", "")
     s, refused = take(
         s,
@@ -375,9 +377,9 @@ deterministic-testing = []
     )
     exports = (
         "pub use panzk_sequencing::solana_squared::{\n    "
-        + ", ".join(SEQ[:5])
+        + ", ".join(group[:5])
         + ",\n    "
-        + ", ".join(SEQ[5:])
+        + ", ".join(group[5:])
         + ",\n};\n\n"
     )
     write(lib, change(s, "pub mod agent;\n", exports + "pub mod agent;\n"))
@@ -400,7 +402,7 @@ use dregg_authmesh::digest50;
 pub use dregg_authmesh::Digest50 as Digest;
 
 """
-        + "".join("pub mod " + m + ";\n" for m in sorted([*SEQ, "batch", "economics"]))
+        + "".join("pub mod " + m + ";\n" for m in sorted([*group, "batch", "economics"]))
         + """
 pub mod evidence {
     pub type Address = [u8; 32];

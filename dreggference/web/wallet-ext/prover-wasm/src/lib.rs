@@ -40,15 +40,15 @@ pub mod shielded_spend;
 #[allow(dead_code)]
 pub mod shielded_consolidate;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_keeper.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/flow_keeper.rs"]
 #[allow(dead_code)]
 pub mod flow_keeper;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_curve.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/flow_curve.rs"]
 #[allow(dead_code)]
 pub mod flow_curve;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/tape.rs"]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/tape.rs"]
 #[allow(dead_code)]
 mod tape;
 #[cfg(feature = "spends")]

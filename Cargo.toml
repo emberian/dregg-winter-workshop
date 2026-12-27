@@ -36,6 +36,7 @@ members = [
     "panzk/crates/panzk-xorand",
     "panzk/crates/panzk-unimodular-clearing",
     "panzk/crates/panzk-zktls",
+    "panzk/crates/panzk-sequencing",
     "panzk/crates/panzk-zkvm",
     "panzk/crates/private-runtime",
     "panzk/crates/solana-squared-node",
@@ -162,6 +163,7 @@ panzk-voleith = { path = "panzk/crates/panzk-voleith" }
 panzk-xorand = { path = "panzk/crates/panzk-xorand" }
 panzk-unimodular-clearing = { path = "panzk/crates/panzk-unimodular-clearing" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
+panzk-sequencing = { path = "panzk/crates/panzk-sequencing" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
 private-runtime = { path = "panzk/crates/private-runtime" }
 solana-squared-node = { path = "panzk/crates/solana-squared-node" }
@@ -272,6 +274,7 @@ opt-level = 3
 # The crates at the top of the workspace are large and changed by almost every commit; their tests spend their time in the
 # field, hash and proof crates below, which keep 3. scripts/integrator.py compiles these incrementally (its QUICK).
 [profile.test.package]
+panzk-sequencing.opt-level = 1
 panzk-zkvm.opt-level = 1
 dreggference-node.opt-level = 1
 dreggference-sdk.opt-level = 1
@@ -289,6 +292,7 @@ debug-assertions = false
 overflow-checks = true
 
 [profile.measure.package]
+panzk-sequencing.opt-level = 3
 panzk-zkvm.opt-level = 3
 dreggference-node.opt-level = 3
 dreggference-sdk.opt-level = 3

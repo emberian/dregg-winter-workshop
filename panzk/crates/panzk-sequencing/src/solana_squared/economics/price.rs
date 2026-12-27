@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What an action pays (Lean `SequencerEconomics.quote`): a wallet has this file too.
 
-pub(super) const BPS: u128 = 10_000;
+pub const BPS: u128 = 10_000;
 
 /// Lean `up`.
 fn up(a: u128, b: u128) -> u128 {

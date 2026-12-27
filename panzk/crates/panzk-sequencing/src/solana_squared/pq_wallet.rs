@@ -27,7 +27,17 @@ use dsig_realcrypto::mldsa65_dovetail::{
 };
 
 use super::Digest;
-use crate::bushel_host::digest50;
+use dregg_authmesh::digest50;
+use dsig_field::keccak::shake256;
+
+/// What a device goes by: the first 32 of the 64 bytes that FIPS 204 hashes its key to, as the ledger names a digest (Lean `deviceName`).
+pub fn device_name(pk: &[u8]) -> Digest {
+    let mut tr = [0; 64];
+    shake256(pk, &mut tr);
+    let mut d = [0; 50];
+    d[..32].copy_from_slice(&tr[..32]);
+    d
+}
 
 /// Lean `walletCtx`: the FIPS 204 context string of every wallet signature.
 pub const WALLET_CTX: &[u8] = b"dregg/pq-wallet/v1";
@@ -72,12 +82,12 @@ impl Keyset {
 pub struct DeviceKeys(BTreeMap<Digest, Arc<KeyData>>);
 
 impl DeviceKeys {
-    /// Know the key `pk` (1,952 bytes), and return the digest it goes by. In wallets under a book's key it goes by its name ([`super::wallet_book::device_name`]), and is known by that too.
+    /// Know the key `pk` (1,952 bytes), and return the digest it goes by. In wallets under a book's key it goes by its name ([`device_name`]), and is known by that too.
     pub fn add(&mut self, pk: &[u8]) -> Option<Digest> {
         let d = device_digest(pk);
         if !self.0.contains_key(&d) {
             let key = KeyData::new(pk)?;
-            self.0.insert(super::wallet_book::device_name(pk), key.clone());
+            self.0.insert(device_name(pk), key.clone());
             self.0.insert(d, key);
         }
         Some(d)

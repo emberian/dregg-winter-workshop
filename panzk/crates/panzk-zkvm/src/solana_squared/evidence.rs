@@ -129,7 +129,7 @@ use crate::solana_slot::partial_zk::{
 };
 use crate::vk_registry::AdmittedVkRegistry;
 
-pub type Address = [u8; 32];
+pub use panzk_sequencing::solana_squared::evidence::Address;
 
 /// The kernel's own program: deposits into a child instance and exits to the one above.
 pub const BRIDGE_PROGRAM: Address = *b"SolanaSquared bridge program v1.";
