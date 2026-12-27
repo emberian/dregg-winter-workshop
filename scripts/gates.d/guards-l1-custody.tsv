@@ -1,0 +1,2 @@
+l1-way-out-external-guards	solana-squared-runtime	test:way_out_and_external_guards	-	way_out_refuses_mismatched_receipt_statement_and_wrong_owner way_out_token_refuses_mismatched_receipt_statement_and_wrong_owner drive_external_refuses_nonzero_receipt_guard_when_checked	light	-	--exact --test-threads=2
+custody-job-guards	solana-squared-runtime	lib	last-proof	core::custody::guards_tests::custody_job_refuses_mismatched_settlement_and_mismatched_approval_nonce	light	-	--exact --nocapture

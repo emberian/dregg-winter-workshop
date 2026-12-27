@@ -227,3 +227,7 @@ fn worker_uses_only_installed_approved_rooms_that_fit() {
     assert_eq!(pick(&[micro, small], &custody_room::SMALL.counts().unwrap()), small);
     assert_eq!(pick(&[micro, small], counts().unwrap()), primary);
 }
+
+#[cfg(test)]
+#[path = "custody_guards_tests.rs"]
+mod guards_tests;
