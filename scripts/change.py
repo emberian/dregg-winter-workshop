@@ -156,6 +156,10 @@ def result(rc, log, engine, tests=()):
     lines = text.strip().splitlines()
     end = lines[-1] if lines else ''
     desk = engine == 'desk'
+    # Failed generation may include diagnostics from a dependency. The selected
+    # Cargo check itself has not run and those diagnostics are not its verdict.
+    if rc and (blocked := next((l for l in reversed(lines) if 'emission unavailable' in l.lower()), None)):
+        return 2, blocked
     if (desk and end != f'check: END {"green" if rc == 0 else "red"} exit {rc}') or (
             not desk and end != f'lb: END {rc}') or rc < 0 or rc >= 124:
         cause = next((l for l in lines if l.startswith(('fatal:', 'error:', 'check: builder lacks', 'lb: could not'))), None)
@@ -274,6 +278,8 @@ def pool(tmp, parent, rev, jobs, lane, log):
                 cmd.append(f'(cd {d} && if test -f package-lock.json; then npm ci --ignore-scripts --no-fund --no-audit; fi)')
                 npm.add(d)
         command = shlex.join((('env', *job.env) if job.env else ()) + job.args)
+        if job.args[0] == 'cargo':
+            command = 'scripts/emit-all --guard -- ' + command
         if gate_only:
             command = f'python3 {prefix}/checker {rev}'
         cmd += ['echo ' + shlex.quote('change: run ' + str(job)), f'(cd {shlex.quote(job.cwd)} && {command})']

@@ -18,6 +18,11 @@ class Verdict(unittest.TestCase):
                          (0, 'check: green in 1 s\ncheck: END green exit 0')]:
             self.assertEqual(c.result(rc, text, 'desk', ['m::works'])[0], 2)
 
+    def test_generation_failure_is_no_answer_even_with_compiler_errors(self):
+        log = 'error: Tool.lean:3:2: unknown constant\nemission unavailable: generation failed. Cargo did not run.'
+        self.assertEqual(c.result(2, log + '\ncheck: END red exit 2', 'desk')[0], 2)
+        self.assertEqual(c.result(2, 'change: candidate ready\n' + log + '\nlb: END 2', 'lb')[0], 2)
+
     def test_real_failure_has_location(self):
         log = 'warning: old\n  --> stale.rs:1:1\nerror[E0308]: mismatch\n --> src/lib.rs:17:9\ncheck: END red exit 101'
         rc, text = c.result(101, log, 'desk')
