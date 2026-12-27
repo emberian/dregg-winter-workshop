@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Run in a built lane at the repo root. The generated artifacts of this
+# revision (including step, closing, verifier) must already be present.
+set -euo pipefail
+export SSQ_KV_WORK
+SSQ_KV_WORK=$(mktemp -d)
+trap 'rm -rf -- "$SSQ_KV_WORK"' EXIT
+(cd rvlift/lean && lake build -q rv-cfg-key rv-cfg-wit)
+(cd panzk/lean && lake build -q panzk-verifier-emit)
+(
+    cd rvlift/guests
+    RUSTC=$(../../scripts/riscv-rustc) RUSTFLAGS="-C target-feature=+c" \
+        cargo build --locked -j4 --release --target riscv64im-succinct-zkvm-elf --target-dir target/c --bin ssq_kv_vault --bin fib
+    cp target/c/riscv64im-succinct-zkvm-elf/release/ssq_kv_vault "$SSQ_KV_WORK/vault.elf"
+    cp target/c/riscv64im-succinct-zkvm-elf/release/fib "$SSQ_KV_WORK/fib.elf"
+)
+rvlift/lean/.lake/build/bin/rv-cfg-key "$SSQ_KV_WORK/vault.elf" "$SSQ_KV_WORK"
+mkdir -p "$SSQ_KV_WORK/fib"
+rvlift/lean/.lake/build/bin/rv-cfg-key "$SSQ_KV_WORK/fib.elf" "$SSQ_KV_WORK/fib"
+if panzk/lean/.lake/build/bin/panzk-verifier-emit --rvcfg-port-leg \
+    "$SSQ_KV_WORK/cfg.key" "$SSQ_KV_WORK/cfg.mosvk" 5 77 "$SSQ_KV_WORK/wrong-port.semstate"; then
+    echo "KV guest accepted by the ordinary port emitter" >&2
+    exit 1
+fi
+if panzk/lean/.lake/build/bin/panzk-verifier-emit --rvcfg-leg \
+    "$SSQ_KV_WORK/cfg.key" "$SSQ_KV_WORK/cfg.mosvk" 5 "$SSQ_KV_WORK/wrong-state.semstate"; then
+    echo "KV guest accepted by the ordinary state emitter" >&2
+    exit 1
+fi
+if panzk/lean/.lake/build/bin/panzk-verifier-emit --rvcfg-kv-leg \
+    "$SSQ_KV_WORK/fib/cfg.key" "$SSQ_KV_WORK/fib/cfg.mosvk" 1 77 "$SSQ_KV_WORK/wrong-kv.semstate"; then
+    echo "non-KV guest accepted by the KV emitter" >&2
+    exit 1
+fi
+for asset in 77 88; do
+    panzk/lean/.lake/build/bin/panzk-verifier-emit --rvcfg-kv-leg \
+        "$SSQ_KV_WORK/cfg.key" "$SSQ_KV_WORK/cfg.mosvk" 1 "$asset" "$SSQ_KV_WORK/$asset.semstate"
+done
+cargo test --locked -j8 -p panzk-zkvm --lib solana_squared::step::span::recursive::mosaic::kv::tests:: -- --include-ignored --nocapture --test-threads=1

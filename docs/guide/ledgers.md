@@ -69,6 +69,8 @@ solana-squared ledger accept $L --key them.key --payment payment.json
 
 ## Prove a program call in a child ledger
 
+For a Rust contract that keeps a sparse map and moves funds with signed callers, see [A timed token vault](rv-kv.md).
+
 A program account can change its own state without moving lamports or tokens. The network must accept recursive roots. This path uses the child ledger's proof. The custody vault's separate batch circuit does not accept these calls.
 
 The following local example registers a Surface payment program and proves one call. Its loop updates three balances held in program state. Start in a checkout with the usual node artifacts and the files from `scripts/emit-all solift/surface-slab`.

@@ -1,0 +1,40 @@
+# A timed token vault in a child ledger
+
+The [vault](../../rvlift/guests/src/timelock.rs) stores positions for many callers under one account commitment. A caller deposits SOL, a token, or both and chooses the first slot at which it can withdraw. More deposits can extend the lock. A partial withdrawal leaves the remaining position locked to the same caller. A full withdrawal frees its slot.
+
+From a built workshop checkout, run `scripts/check-rvcfg-kv` on a build host. It compiles the [guest](../../rvlift/guests/src/bin/ssq_kv_vault.rs), registers the ELF, confirms that `--rvcfg-port-leg` and `--rvcfg-leg` refuse the KV guest, emits `--rvcfg-kv-leg` books for two token IDs, and runs the [Rust example and refusal tests](../../panzk/crates/panzk-zkvm/src/solana_squared/step/kv/tests.rs). The example executes and proves a two-pair atomic transaction on token 77 (a deposit into one vault and a withdrawal from another sharing one registered room and bound account key) alongside a token 88 withdrawal in the same batch, and discharges all three `Shown::Bound` claims on `ClosingBook` lane 18 via `closing_book().run`. Each vault keeps its own sparse tree.
+
+An uncompressed `ssq_kv_vault` RV-CFG descriptor (609 steps, 777,488 descriptor words) exceeds `closing::room()`'s fixed child cap (`3,145,728` arena words, `4,608` region-7 activations), so calling `closing_book().prove_child` directly requires wrapping or folding the RV-CFG proof first.
+
+## Write a guest
+
+The SDK is [kv_sdk.rs](../../rvlift/guests/src/kv_sdk.rs). Implement the same function for native planning and RV execution. This example increments a per-caller access counter without moving funds.
+
+```rust
+use rvguests::kv_sdk::{ContractCtx, Error, KvStore, Map};
+
+fn count(ctx: &ContractCtx, db: &mut KvStore<'_>) -> Result<(), Error> {
+    if ctx.lamports != 0 || ctx.amount != 0 { return Err(Error::Refused); }
+    let id = u32::try_from(ctx.argument).map_err(|_| Error::Layout)?;
+    let counts = Map::<u32, u64>::new();
+    let old = counts.get(db, id)?.unwrap_or(0);
+    counts.insert(db, id, old.checked_add(1).ok_or(Error::Value)?)
+}
+
+fn run() -> usize { rvguests::kv_contract::<1>(count) }
+rvguests::entry!(run);
+```
+
+Use the guest entry attributes from the vault binary. A registration fixes the number of opened slots (1–8). The call names them in strictly increasing order. Read and write an opened slot as often as needed. An unopened slot is an error. Use disjoint slot ranges when implementing `Key` for different maps. A `Value` occupies four little-endian words. All zeroes mean absent, so use `remove` to clear a position. Occupied slots authenticate a full caller address. If two callers choose the same slot, the second must choose a vacant one.
+
+The vault packs its position ID in the low 32 bits of `argument` and an absolute unlock slot in the high 32 bits. Withdrawals set the high half to zero. The example cannot create locks beyond slot 4,294,967,295. Gains are signed from the vault's point of view.
+
+## Register, call and settle
+
+1. Build the ELF and derive `cfg.key` and `cfg.mosvk` with `rv-cfg-key`. Emit the state book with `panzk-verifier-emit --rvcfg-kv-leg cfg.key cfg.mosvk 1 77 vault.semstate`. The numeric arguments are the number of slots and the token ID. Use zero for SOL alone. Guests using `rvguests::kv_contract` embed the `SSQKV-CALLER-v01` ABI marker so `--rvcfg-port-leg` and `--rvcfg-leg` refuse accidental unauthenticated registration.
+2. Load that book with [step::span::recursive::mosaic::kv::Program](../../panzk/crates/panzk-zkvm/src/solana_squared/step/kv/proof.rs). Choose a fixed `SemTileCounts` room large enough for all supported branches. Record a representative proof in that room, write its `files()`, and run `panzk-verifier-emit --descriptor DIR`. Pin the descriptor from this local registration. Use `Registration::vk()` for the account key and `Store::default().root()` for a fresh account's commitment. Keep the tree available off chain.
+3. Make a [Bundle](../../panzk/crates/panzk-zkvm/src/solana_squared/step/kv.rs) from fresh salt and one to three intents. Every pair has two distinct accounts, a caller and its contract, with no repeated accounts across pairs. Under the current step book, all pairs in a single transaction share one non-native token ID beside SOL. Use separate bundles in the same batch for different token IDs. Each caller signs its own `signing_request` once, at the indicated nonce. The signed transaction commits to all the pairs, their order, amounts, assets, arguments and touched slots.
+4. For each intent call `prepare` on the corresponding snapshot, then `Guest::record` in a fresh private directory. This runs `rv-cfg-wit --steps` and retains the trace. Call `Registration::leg` with the account's pinned key and fresh proof randomness. Supply the caller signatures and proofs to `Bundle::append` in intent order.
+5. Prove the batch in a room that fits it and close each resulting claim with `Shown::Bound`. Verify the final proof against the expected registry, instance, ledger roots and an empty remaining claim list. Only then publish the corresponding `Witness::after()` snapshots. A refused batch leaves the old snapshots usable.
+
+Each row adds 32 sibling digests and one intermediate root to the private arena. The guest's instruction and memory trace is separate and can be much larger. The [entry](../../panzk/lean/PanZk/Zkvm/SolanaSquaredKvLeg.lean) verifies both paths at the same index with the same siblings. The guest only reads and writes rows. The public statement has four terms, the two roots and 17 outputs regardless of the total number of positions. The proof is transparent to the batch maker. Keep witness directories private.
