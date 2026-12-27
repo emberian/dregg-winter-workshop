@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import assert from "node:assert/strict";
+import test from "node:test";
+import { checkChange, checkSettlement } from "./kept-settlement.mjs";
+
+const key = "a".repeat(64), room = "b".repeat(64), root = "c".repeat(64);
+const execution = { room: "venues:" + room, root };
+const before = { key_hex: key, account: null, v2: null, doors_hex: key, studio_hex: key };
+const after = { key_hex: key, account: { key_hex: key, commitment_hex: root, seq: "7" },
+  v2: { count: 1, dirStateCommit: room }, doors_hex: root, studio_hex: room };
+for (const venue of ["directoryV2", "studio", "credentials"]) {
+  test(venue + " requires its own update and proof at the shared address", () => {
+    const row = { venue, address: key, proofMode: "l1_proof" };
+    assert.equal(checkChange(venue, before, after, [row]), 7n);
+    for (const rows of [[], [row, row], [{ ...row, address: root }], [{ ...row, proofMode: "committee_checked" }]]) {
+      assert.throws(() => checkChange(venue, before, after, rows));
+    }
+    assert.throws(() => checkChange(venue, before, { ...before, account: after.account }, [row]));
+    assert.throws(() => checkChange(venue, after, after, [row]));
+  });
+}
+
+test("the proof must be present, cover the opening and use a manifest key", () => {
+  const proof = { first: 6, seq: 8, by: "proof", proof_bytes: 123, key_digest: root };
+  const check = settled => checkSettlement(7n, execution, { seq: 7, settled });
+  check(proof);
+  check({ ...proof, first: 7, seq: 7, key_digest: room });
+  assert.throws(() => check(null));
+  for (const change of [{ first: 8 }, { seq: 6 }, { key_digest: key }, { by: "run" }, { by: "word" }, { proof_bytes: 0 }]) {
+    assert.throws(() => check({ ...proof, ...change }));
+  }
+});

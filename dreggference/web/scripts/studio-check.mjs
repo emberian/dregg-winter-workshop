@@ -8,6 +8,8 @@
 // `--gallery-only` checks a live gallery without opening a wallet or posting anything.
 // `--node` is the network that they look at, where the site has several.
 // `--chrome` is the installed Chrome, which has the machine's GPU.
+import { readyNode } from "./demo-checks.mjs";
+import { watchChange } from "./kept-settlement.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -20,12 +22,16 @@ if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(7) + " s  " + s);
 const until = async (what, f, within = PATIENCE) => { for (const end = Date.now() + within; Date.now() < end; await new Promise(r => setTimeout(r, 250))) { const x = await f(); if (x) return x; } throw new Error(what + ": not in " + within / 1000 + " s"); };
 
+const list = await fetch(SITE + "/networks").then(r => r.json()).catch(() => undefined);
+const path = list?.ok?.find(n => n.network.studio)?.at;
+const selected = arg("--node") || (path && SITE + path);
+const NODE = process.argv.includes("--gallery-only") ? selected : await readyNode(SITE, selected, PATIENCE);
 const browser = await playwright[arg("--browser") ?? "chromium"].launch(process.argv.includes("--chrome") ? { channel: "chrome", args: ["--enable-unsafe-webgpu"] } : {}), errors = [];
 async function person(who, at, phone = false) {
   const context = await browser.newContext({ viewport: phone ? { width: 390, height: 820 } : { width: Number(arg("--width") ?? 1280), height: 900 }, acceptDownloads: true });
   context.setDefaultTimeout(60_000);
   await context.addInitScript(() => { if (navigator.clipboard) navigator.clipboard.writeText = async t => { window.copied = t; }; });
-  if (arg("--node")) await context.addInitScript(n => { if (location.protocol !== "about:" && !localStorage.getItem("solana2/node")) localStorage.setItem("solana2/node", n); }, arg("--node"));
+  if (NODE) await context.addInitScript(n => { if (location.protocol !== "about:") localStorage.setItem("solana2/node", n); }, NODE);
   const page = await context.newPage(), sent = [];
   // Those of a worker too.
   context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));
@@ -35,9 +41,6 @@ async function person(who, at, phone = false) {
     if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text() + " " + m.location().url);
   });
   page.on("pageerror", e => errors.push(who + ": " + e));
-  // A site with several networks opens on its first. The names and the studio may be on another.
-  const list = await fetch(SITE + "/networks").then(r => r.json()).catch(() => undefined), has = list?.ok?.find(n => n.network.studio);
-  if (has) { await page.goto(SITE + "/"); await page.evaluate(u => localStorage.setItem("solana2/node", u), SITE + has.at); await page.goto(SITE + "/solana2.svg"); }
   const press = (name, in_ = page) => in_.getByRole("button", { name, exact: true }).first().click();
   const go = path => page.goto(SITE + "/#/" + path);
   const shot = async name => { if (shots) await page.screenshot({ path: `${shots}/${who}-${name}.png`, fullPage: true }); };
@@ -120,8 +123,10 @@ try {
   step("ana and ben have accounts");
 
   await ana.go("apps/names");
+  const named = await watchChange(NODE, "directoryV2", PATIENCE);
   await ana.page.locator("section[aria-label=\"Take a name\"] input").first().fill(name); await ana.press("Take it");
   await ana.shows(ana.page.getByText("It is yours."), "her name"); await ana.shot("1-has-a-name");
+  await named();
   step(`ana is @${name}`);
 
   // --- Looking her up ---
@@ -154,8 +159,10 @@ try {
   await new Promise(r => setTimeout(r, 500));
   const drawn = await ben.page.locator(".easel-picture canvas").evaluate(pixels);
   await ben.shot("2-draws");
+  const minted = await watchChange(NODE, "studio", PATIENCE);
   await ben.press("Mint it");
   await ben.shows(ben.page.getByRole("heading", { name: /^Bloom \d+ is yours$/ }), "his piece"); await ben.shot("3-minted");
+  await minted();
   step("ben minted a piece: " + await ben.page.locator(".minted p").first().innerText());
   await ben.press("Copy them");
   assert.equal(JSON.parse(await ben.page.evaluate(() => window.copied)).seed, seed);
@@ -184,10 +191,12 @@ try {
   step("eve sees no picture, and checked its proof and the gallery's file; another palette does not check");
 
   // --- To ana, by her name ---
+  const moved = await watchChange(NODE, "studio", PATIENCE);
   await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
   await until("the piece to be hers", async () => await ben.page.getByText("Kept private").count()); await ben.shot("5-gave-it");
   await ana.go("apps/studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && alike(await ana.page.locator("canvas").first().evaluate(pixels), drawn)); await ana.shot("2-has-the-piece");
   nowhere(ben, [seed, name]);
+  await moved();
   step(`ana has piece ${number}, and sees the picture that ben drew`);
   await ana.go("apps/studio"); await ana.shows(ana.page.locator(".wall li"), "the wall"); await ana.shot("3-studio");
   assert.deepEqual(errors.filter(e => !/WebSocket.*response code: 429|status of 400|WebGPU|powerPreference/.test(e)), [], "no error in any console");

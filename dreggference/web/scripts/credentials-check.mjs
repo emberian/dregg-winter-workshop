@@ -6,7 +6,8 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR] [--bad COMMAND]
 // --bad is a command that marks the note at the place in $PLACE bad, as `solana-squared credentials mark-bad` does.
 import assert from "node:assert/strict";
-import { doneAgain, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
+import { watchChange } from "./kept-settlement.mjs";
+import { readyNode, doneAgain, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
 import { execSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -16,8 +17,9 @@ import { preview } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
-const NODE = arg("--node"), dist = arg("--dist") ?? join(root, "dist"), shots = arg("--shots"), bad = arg("--bad");
-if (!NODE) throw new Error("Name the node with --node.");
+const requested = arg("--node"), dist = arg("--dist") ?? join(root, "dist"), shots = arg("--shots"), bad = arg("--bad");
+if (!requested) throw new Error("Name the node with --node.");
+const NODE = await readyNode("", requested);
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
 const ask = path => fetch(NODE + path).then(r => r.json()).then(v => { if (v.error) throw new Error(v.error); return v.ok; });
@@ -71,8 +73,10 @@ try {
   const own = panel("Your credential"), venue = panel("What a venue would get");
   const enroll = async (age, region) => {
     await own.getByLabel("Age").fill(age); await own.getByLabel("Region, by its ISO number").fill(region);
+    const enrolled = await watchChange(NODE, "credentials");
     await press("Get a test credential", own);
     await own.getByText("Get another test credential").waitFor();
+    await enrolled();
     const body = JSON.parse(sent.findLast(r => r.path === "/credentials/enroll").body);
     assert.deepEqual(Object.keys(body).sort(), ["attrs", "hold"], "the issuer gets no blinding factor");
     return body;
@@ -112,8 +116,10 @@ try {
 
   // --- One vote ---
   await press("The poll", own);
+  const voted = await watchChange(NODE, "credentials");
   const first = await outcome(poll.locator("li").first(), "Vote for this");
   assert.equal(first.is, "done", first.text);
+  await voted();
   const ballot = last("/credentials/vote");
   assert.deepEqual(Object.keys(ballot).sort(), ["admission", "choice", "poll"]);
   clean(JSON.stringify(ballot));
@@ -132,8 +138,10 @@ try {
   if (desk.faucet.lamports !== null) {
     await press("The faucet", own);
     const faucet = panel("The faucet, once a day for each credential");
+    const claimed = await watchChange(NODE, "credentials");
     const paid = await outcome(faucet, "Claim for my account");
     assert.equal(paid.is, "done", paid.text);
+    await claimed();
     const mine = last("/credentials/claim"), again = await outcome(faucet, "Claim again for a new address"), other = last("/credentials/claim");
     assert.deepEqual([again.is, again.text.includes(ACTED)], ["failed", true], again.text);
     assert(mine.to !== other.to && mine.admission !== other.admission);
