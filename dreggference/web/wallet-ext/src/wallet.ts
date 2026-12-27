@@ -4,7 +4,7 @@
 import { directoryTerms, evaluateName, type DirectoryQuote } from "./name-registration.ts";
 import type { Desk } from "./module.ts";
 import type { Account, Core, Review } from "./core.ts";
-import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, setsOf, treeOf } from "./credentials.ts";
+import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, treeOf } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
 import { type Attempt, type Kind, type Method, type Permissions, allowed, readPermissions } from "./gate.ts";
 import type { Mine } from "./pieces.ts";
@@ -586,13 +586,13 @@ export class Wallet {
     await this.#allow(origin, METHOD_OF[kind] ?? "signPqLeg");
     const { address } = await this.#unlocked(origin);
     if (r.account !== address) throw new Error("Unknown account.");
-    return this.#approved(origin, await this.#gated(request), r.chain);
+    return this.#approved(origin, request, r.chain);
   }
 
   /** What the wallet's own page asks for. It is read, shown and approved as a site's request is; the site is the wallet. */
   async approve(request: Record<string, unknown>): Promise<Record<string, unknown>> {
     await this.#unlocked(OWN);
-    return this.#approved(OWN, await this.#gated(JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>));
+    return this.#approved(OWN, JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>);
   }
 
   async directoryQuote(): Promise<DirectoryQuote> {
@@ -638,7 +638,7 @@ export class Wallet {
       }
       const current = await this.network();
       if (current?.instance !== net.instance || current.vault !== net.vault) throw new Error("The pinned directory changed.");
-      return await this.#approved(OWN, await this.#gated(req), undefined, reader);
+      return await this.#approved(OWN, req, undefined, reader);
     } finally {
       this.#evaluating.delete(reader);
       reader.call({ v2: "cancel" });
@@ -792,8 +792,6 @@ export class Wallet {
     const node = new Node(current.keeper === net.sequencer ? await privateNodeUrl(net) : current.keeper);
     const receipt = (settled: unknown) => ({
       spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled,
-      // The embedded wallet displays the admission it sent. Other sites get only the receipt.
-      ...(this.own && typeof order.body.admission === "string" ? { admission: order.body.admission } : {}),
     });
     if (recovering) {
       const state = await node.state();
@@ -873,14 +871,13 @@ export class Wallet {
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
     const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece" || kind === "frozenExit";
     if ((kind === "transaction" || kind === "custody") && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
-    const gated = !!(request[kind] as { gate?: unknown } | undefined)?.gate;
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
     try {
       // An order that cleared is settled without another question, in the wallet's own page: the user approved whom it pays and at what limit, and this names nobody else and spends nothing.
       const shown = kind === "settleFlowOrder" && review.refused === null && (this.own || origin === OWN) ? review.shown : await this.ask<string>("intent", { origin, review, network: name, proves, presents, submitsFlow: kind === "submitFlowOrder" }, undefined, proves ? work : undefined);
-      if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
-      if (review.refused !== null) throw new Error(presents || gated || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
+      if (review.refused !== null && presents && !this.own && origin !== OWN) throw new Error(DECLINED);
+      if (review.refused !== null) throw new Error(presents || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
       const what = update?.what as Record<string, unknown> | undefined;
       const network = what?.shield || what?.shieldReturn ? await this.network() : undefined;
@@ -1015,9 +1012,9 @@ export class Wallet {
         const flow = pins.flow as Network["flow"];
         if (!flow || typeof signed.flowCiphertext !== "string") throw new Error("The approved order has no flow market or ciphertext.");
         const parts = framed(proved);
-        if (parts.length !== (gated ? 3 : 2) || parts.some(p => !p.length)) throw new Error("Incomplete flow proof.");
+        if (parts.length !== 2 || parts.some(p => !p.length)) throw new Error("Incomplete flow proof.");
         const spend = hex(parts[0]!);
-        const flowAdmit = hex(parts[gated ? 2 : 1]!);
+        const flowAdmit = hex(parts[1]!);
         if (!journal) throw new Error("No flow submission journal.");
         const swap = request.submitFlowOrder as { useKeeper?: boolean; collectForMe?: boolean };
         const delegated = swap.collectForMe === true;
@@ -1026,8 +1023,7 @@ export class Wallet {
           until: signed.until, spend, flowAdmit, epochKey: flow.epochKey,
           ...(typeof signed.crowd === "string" ? { crowd: signed.crowd } : {}),
           ...((delegated || swap.useKeeper === true) && typeof signed.keeperCap === "string" ? { keeperCap: signed.keeperCap } : {}),
-          payout: signed.payout, change: signed.change,
-          ...(gated ? { admission: hex(parts[1]!) } : {}) };
+          payout: signed.payout, change: signed.change };
         return this.#submitFlow(journal.store, journal.key, { keeper: flow.keeper, delegated, clearingFee: String(signed.clearingFee ?? "0"), until: String(signed.until), spend, nullifier: String(signed.nullifier),
           ...(typeof signed.secondNullifier === "string" ? { secondNullifier: signed.secondNullifier } : {}), body }, false, journal.remember);
       }
@@ -1045,10 +1041,8 @@ export class Wallet {
       if (presents) return { ...signed, admission: hex(proved) };
       if (kind.startsWith("claims")) return { ...signed, proofs: framed(proved).map(hex) };
       if (kind === "shieldedConsolidate") {
-        // Alone, or with what the venue asks beside it.
-        const [consolidation, admission] = gated ? framed(proved) : [proved];
-        if (!consolidation?.length || (gated && !admission?.length)) throw new Error("Incomplete consolidation proof.");
-        return { ...signed, consolidation: hex(consolidation), ...(admission ? { admission: hex(admission) } : {}) };
+        if (!proved.length) throw new Error("Incomplete consolidation proof.");
+        return { ...signed, consolidation: hex(proved) };
       }
       if (kind === "piece") {
         // `art-wasm` bundles the hiding WordGuest proof beside `Given::On` under `SSQMVW01`.
@@ -1059,9 +1053,7 @@ export class Wallet {
         }
         return { ...signed, spend: hex(proved) };
       }
-      if (!gated) return { ...signed, spend: hex(proved) };
-      const [spend, admission] = framed(proved);
-      return { ...signed, spend: hex(spend!), admission: hex(admission!) };
+      return { ...signed, spend: hex(proved) };
     } finally { done(); }
   }
 
@@ -1424,14 +1416,6 @@ export class Wallet {
   }
   async #present(origin: string, { policy, act, boundAccount }: { policy: Policy; act: Act; boundAccount?: string }): Promise<Presented> {
     return await this.#approved(origin, { present: { policy, act, ...(boundAccount ? { boundAccount } : {}), ...await this.#holding(policy) } }) as Presented;
-  }
-
-  /** A spend at a venue that asks for more than the spend names the venue's policy as its `gate`. The wallet adds the credential, and what the node publishes. */
-  async #gated(request: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const kind = Object.keys(request)[0] ?? "", body = request[kind] as { gate?: Policy | null } | undefined;
-    if (METHOD_OF[kind] !== "spendNotes" || !body?.gate) return request;
-    const policy = body.gate, sets = policy.association === null ? null : setsOf(await (await this.#node()).associationSets());
-    return { [kind]: { ...body, gate: { policy, ...await this.#holding(policy), sets } } };
   }
 
   async pins(): Promise<Record<string, unknown>> {

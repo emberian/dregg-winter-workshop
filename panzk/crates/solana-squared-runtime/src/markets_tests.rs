@@ -353,7 +353,7 @@ fn a_shielded_note_pays_for_an_order_of_the_hall() {
     let (_, d) = t.open(e.market()).unwrap();
     let tx = tx_of(&basket::pay_in_salt(&wide(&e.hall), &[d], None, t.nonce()), &[], [pool.notes, e.hall].into_iter());
     let spend = n.state.notes.as_ref().unwrap().pay_out(&owned, d.amount + 5_000, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
-    let note = Some(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])), admission_hex: None }));
+    let note = Some(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])) }));
     let order = |lots: u64, fee: u64, owner: &User| MarketAct::Basket {
         note: note.clone(), signer_pubkey_hex: owner.hex(), batch: t.batch, limit: 75, lots, sell: false, basket: [0, 2], salt_hex: hex::encode(t.salt), fee, signatures: vec![],
     };
@@ -797,7 +797,7 @@ fn a_sealed_order_opens_when_nobody_can_answer_it() {
     let MempoolAction::Market { act: one } = act(&cheap) else { panic!("an act of a market") };
     assert!(sealed_bits(&n.member, &one, n.slot()).unwrap() <= cheap.order.bits);
     let MarketAct::Basket { signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee, signatures, .. } = one else { panic!("an order") };
-    let note = Some(Box::new(NotePays { spend_wire_hex: String::new(), change: None, admission_hex: None }));
+    let note = Some(Box::new(NotePays { spend_wire_hex: String::new(), change: None }));
     let noted = MarketAct::Basket { note, signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee, signatures };
     assert!(sealed_bits(&n.member, &noted, n.slot()).is_err());
     assert!(sealed_bits(&n.member, &MarketAct::Call {}, n.slot()).is_err());

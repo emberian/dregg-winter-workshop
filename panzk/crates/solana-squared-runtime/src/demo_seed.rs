@@ -3,15 +3,15 @@
 //! Solana² network (localnet or Devnet) is alive, liquid, and interactive for incognito visitors
 //! across every surface:
 //!
-//! 1. **Credentials & Doors** (`/credentials`, `/credentials/tree`, `/credentials/sets`):
+//! 1. **Credentials & Doors** (`/credentials`, `/credentials/tree`):
 //!    waits for the test issuer's initial signed word and enrolls one deterministic demo holder
 //!    so the issuer tree is non-empty and anonymity sets start > 1.
 //! 2. **Funded Keyless `SovereignAgent`** (`/agents`):
 //!    idempotently creates and funds the deterministic `Brain::letters()` agent (`Soonvar` ×
 //!    `FutamuraWordMembrane`), topping up ONLY any treasury deficit on repeat runs.
 //! 3. **Venue Liquidity & Resting `FlowCurveOrder` Maker** (`/state`, `/markets`, `/swap`):
-//!    checks reserves and places a funded order with a Flow admission proof. A gated pool
-//!    also requires a credential presentation. A resting order does not guarantee a match.
+//!    checks reserves and places a funded order with a Flow admission proof. A resting
+//!    order does not guarantee a match.
 //! 4. **Pareto / `SkewRatchet` Bounty Contracts** (`/state` `contracts`):
 //!    when contract offers (`offers.json` + `.zolean` certificates) are provided and no open
 //!    funded contract exists yet, creates and funds one idempotently.
@@ -36,12 +36,8 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{Address as Payee, Wallet};
 use ed25519_dalek::SigningKey;
-use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
 use panzk_zkvm::solana_squared::agent::{Agent, Beacon, Brain, Mind, Move, Terms};
 use panzk_zkvm::solana_squared::bounty::{Contract, Ratchets, Terms as BountyTerms, circuit_name};
-use panzk_zkvm::solana_squared::credentials::{
-    Credential, CredentialPolicy, admission_for_spend,
-};
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::flow_admit::{AdmitStatement, FLOW_ADMIT_MAX_LOTS, prove_flow_admission};
 use panzk_zkvm::solana_squared::flow_curve::{FlowEpochKey, FlowOrderSpec, FlowSide, encrypt_flow_limit_order};
@@ -53,11 +49,8 @@ use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
 use panzk_zkvm::solana_squared::step::{Moves, Root, home_of, narrow, short, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::FloorSpec;
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
-use panzk_zkvm::tab::{PqSignature, PqVerifierKey};
-use panzk_zkvm::uniform_blind_vc::{
-    IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, issuer_pk_digest, vc_held_leaf,
-    vc_hold,
-};
+use panzk_zkvm::tab::PqVerifierKey;
+use panzk_zkvm::uniform_blind_vc::{issuer_pk_digest, vc_held_leaf, vc_hold};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solana_address::Address as Pubkey;
@@ -68,7 +61,6 @@ use crate::cli::fresh_secret;
 use crate::config::{
     NetworkManifest, decode_hex_exact, load_secret_32, load_solana_keypair, write_secret_0600,
 };
-use crate::doors::SETS_DEPTH;
 use crate::holder::Holder;
 use crate::l1::{L1Adapter as _, SolanaRpcL1Client};
 use crate::wire::{
@@ -181,7 +173,6 @@ pub struct SeedReport {
 pub struct CredentialsSeedReport {
     pub status: String,
     pub enabled: bool,
-    pub gated_pool: bool,
     pub era: Option<u64>,
     pub enrolled: usize,
     pub faucet_lamports: Option<String>,
@@ -269,13 +260,6 @@ fn derive_holder_identity(secret: &[u8; 32], vault: &[u8; 32]) -> ([u64; 3], u64
     let s = digest50_framed(b"solana-squared.demo-holder-serial/v1", &[secret, vault]);
     let serial = u64::from_le_bytes(s[0..8].try_into().expect("8 bytes"));
     (blind, serial)
-}
-
-#[derive(Clone, Debug)]
-struct EnrolledHolder {
-    slot: u64,
-    attrs: [u64; 6],
-    blind: [u64; 3],
 }
 
 fn json_u64(v: &Value) -> Result<u64, String> {
@@ -551,21 +535,17 @@ impl Seeder {
         &self,
         dir: &Path,
         network: &Value,
-    ) -> Result<(CredentialsSeedReport, Option<EnrolledHolder>), String> {
+    ) -> Result<CredentialsSeedReport, String> {
         if network["credentials"] != Value::Bool(true) {
-            return Ok((
-                CredentialsSeedReport {
+            return Ok(CredentialsSeedReport {
                     status: "skipped_disabled".into(),
                     enabled: false,
-                    gated_pool: false,
                     era: None,
                     enrolled: 0,
                     faucet_lamports: None,
                     poll_options: 0,
                     seeded_holder_slot: None,
-                },
-                None,
-            ));
+            });
         }
 
         // Wait until `issuer_speaks` has posted at least Word 0 so `/credentials/tree` is live.
@@ -581,10 +561,7 @@ impl Seeder {
         let vault = self.m.vault_address()?;
         let secret = load_or_create_key(&dir.join("keys/demo-holder.key"))?;
         let (blind, serial) = derive_holder_identity(&secret, &vault);
-        let region = desk["venues"]["pool"]["shown"][1]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(756);
+        let region = 756;
         let attrs = [34, region, 1, 1, era, serial];
         let hold = vc_hold(&blind);
         let issuer_bytes = unhex("issuer", desk["issuer"].as_str().ok_or("no issuer")?)?;
@@ -628,32 +605,18 @@ impl Seeder {
         };
 
         let desk_after = self.ask("/credentials", None)?;
-        let gated_pool = desk_after["venues"]["pool"].is_object();
-        if gated_pool {
-            let sets = self.ask("/credentials/sets", None)?;
-            if sets["clean_root"].as_str().is_none() || sets["bad_gap_root"].as_str().is_none() {
-                return Err("/credentials/sets returned incomplete association set roots".into());
-            }
-        }
-
         let enrolled = desk_after["enrolled"].as_u64().unwrap_or(0) as usize;
         let poll_options = desk_after["poll"]["options"].as_array().map_or(0, Vec::len);
         let faucet_lamports = desk_after["faucet"]["lamports"].as_str().map(str::to_owned);
-        let holder = holder_slot.map(|slot| EnrolledHolder { slot, attrs, blind });
-
-        Ok((
-            CredentialsSeedReport {
+        Ok(CredentialsSeedReport {
                 status,
                 enabled: true,
-                gated_pool,
                 era: Some(era),
                 enrolled,
                 faucet_lamports,
                 poll_options,
                 seeded_holder_slot: holder_slot,
-            },
-            holder,
-        ))
+        })
     }
 
     /// Idempotently create and fund the default keyless `SovereignAgent` (`Brain::letters()`).
@@ -875,7 +838,6 @@ impl Seeder {
         &self,
         dir: &Path,
         network: &Value,
-        holder: Option<&EnrolledHolder>,
         enabled: bool,
         maker_lamports: u64,
     ) -> Result<FlowMakerSeedReport, String> {
@@ -908,7 +870,7 @@ impl Seeder {
         }
         // Whoever runs this once has said what it may take.
         let limits = maker::Limits { lamports: u64::MAX, orders: u64::MAX };
-        let p = self.place(dir, network, holder, &mut kept, None, maker_lamports, limits)?.ok_or("no bound was given, and one was reached")?;
+        let p = self.place(dir, network, &mut kept, None, maker_lamports, limits)?.ok_or("no bound was given, and one was reached")?;
         self.collect(dir, &mut kept)?;
         Ok(report(p.status, p.window_len, Some(p.side), None))
     }
@@ -970,7 +932,6 @@ impl Seeder {
         &self,
         dir: &Path,
         network: &Value,
-        holder: Option<&EnrolledHolder>,
         kept: &mut maker::Kept,
         want: Option<maker::Side>,
         maker_lamports: u64,
@@ -1102,10 +1063,6 @@ impl Seeder {
                 let seed = fresh_secret()?;
                 let spend = spending.prove_for(self.m.bin_profile(), seed, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
                 let mut body = json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_rec(&record), "rest": wallet_rec(&rest) });
-                if self.m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
-                    let h = holder.ok_or("gated_pool enabled but no enrolled demo credential available for maker admission")?;
-                    body["admission"] = Value::String(self.build_pool_admission(h, &spending, seed)?);
-                }
                 self.ask("/renew", Some(&body))?;
                 self.say(format_args!("maker: made a new note of one that was in a sum which paid nobody"));
             } else if sells {
@@ -1232,13 +1189,6 @@ impl Seeder {
         if pool_env.shielded.on_l1() {
             body["keeperCap"] = json!(hex::encode(cap.to_bytes()));
         }
-        // If the shielded pool is credential-gated, attach a real zero-knowledge Admission proof.
-        if self.m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
-            let h = holder.ok_or("gated_pool enabled but no enrolled demo credential available for maker admission")?;
-            let admission_hex = self.build_pool_admission(h, &spending, proof_seed)?;
-            body["admission"] = Value::String(admission_hex);
-        }
-
         let side = maker::Side::of(side);
         let intent = hex::encode(payout_rec.cm);
         // Kept before the POST, so that a lost response or a restart finds this order and does not send another.
@@ -1283,91 +1233,6 @@ impl Seeder {
         kept.save(dir)?;
         self.say(format_args!("maker {status} ({}, lots={lot_qty}, tick={limit_tick}, window={window_len})", side.name()));
         Ok(Some(Placed { status, window_len, side }))
-    }
-
-    fn build_pool_admission(
-        &self,
-        h: &EnrolledHolder,
-        spending: &Spending,
-        spend_seed: [u8; 32],
-    ) -> Result<String, String> {
-        let desk = self.ask("/credentials", None)?;
-        let tree_val = self.ask("/credentials/tree", None)?;
-        let sets_val = self.ask("/credentials/sets", None)?;
-
-        let p = &desk["venues"]["pool"];
-        let issuer_bytes = unhex("issuer", desk["issuer"].as_str().ok_or("no issuer")?)?;
-        let policy = CredentialPolicy {
-            venue: json_hash(&p["venue"])?,
-            issuer: PqVerifierKey::MlDsa44 { public_key: issuer_bytes.clone() },
-            schema_id: json_u64(&p["schema"])?,
-            must_show: json_u64(&p["must_show"])?,
-            shown: [
-                json_u64(&p["shown"][0])?,
-                json_u64(&p["shown"][1])?,
-                json_u64(&p["shown"][2])?,
-                json_u64(&p["shown"][3])?,
-                json_u64(&p["shown"][4])?,
-                json_u64(&p["shown"][5])?,
-            ],
-            range: (json_u64(&p["range"][0])?, json_u64(&p["range"][1])?),
-            association: p["association"].as_u64().map(|d| d as usize),
-            profile: match p["profile"].as_str() {
-                Some("everyday80") => BinZkProfile::Everyday80,
-                Some("standard128") | None => crate::doors::PROFILE,
-                Some(other) => return Err(format!("unknown pool credential profile: {other}")),
-            },
-        };
-
-        let mut cred_tree = QuadMerkleTree::new(UNIFORM_CRED_DEPTH);
-        for (i, l) in tree_val["leaves"].as_array().ok_or("no leaves")?.iter().enumerate() {
-            let leaf = json_hash(l)?;
-            if leaf != [0; 32] {
-                cred_tree.set_leaf(i, leaf).map_err(|e| format!("set_leaf: {e:?}"))?;
-            }
-        }
-        let att_val = &tree_val["attestation"];
-        let attestation = IssuerRootAttestation {
-            issuer_vk: PqVerifierKey::MlDsa44 { public_key: issuer_bytes },
-            issuer_epoch: json_u64(&att_val["issuer_epoch"])?,
-            cred_root: json_hash(&att_val["cred_root"])?,
-            signature: PqSignature::MlDsa44(unhex(
-                "attestation.signature",
-                att_val["signature"].as_str().ok_or("no signature")?,
-            )?),
-        };
-        let cred = Credential {
-            schema_id: json_u64(&desk["schema"])?,
-            attrs: h.attrs,
-            blind: h.blind,
-            slot: h.slot,
-            path: cred_tree.path(h.slot as usize).map_err(|e| format!("cred path: {e:?}"))?,
-            attestation,
-        };
-
-        let mut clean = CleanAssociationTree::new(SETS_DEPTH).map_err(|e| format!("{e:?}"))?;
-        for pair in sets_val["clean"].as_array().ok_or("no clean set")? {
-            clean
-                .insert_clean(json_u64(&pair[0])?, json_hash(&pair[1])?)
-                .map_err(|e| format!("insert_clean: {e:?}"))?;
-        }
-        let mut bad = BadDepositGapTree::new(SETS_DEPTH).map_err(|e| format!("{e:?}"))?;
-        for place in sets_val["bad"].as_array().ok_or("no bad set")? {
-            bad.sanction_deposit(json_u64(place)?)
-                .map_err(|e| format!("sanction_deposit: {e:?}"))?;
-        }
-
-        let era = json_u64(&desk["era"])?;
-        let admission = admission_for_spend(
-            &policy,
-            &cred,
-            era,
-            spending,
-            spend_seed,
-            Some((&clean, &bad)),
-            fresh_secret()?,
-        )?;
-        Ok(hex::encode(admission.to_bytes().map_err(|e| format!("{e:?}"))?))
     }
 
     /// Idempotently seed a funded Pareto bounty contract where the network supports contracts and offers exist.
@@ -1590,12 +1455,11 @@ pub fn seed_demo(args: &SeedDemoArgs) -> Result<SeedReport, String> {
 
     seeder.seed_markets(&args.dir)?;
     let markets = seeder.verify_markets(&network)?;
-    let (credentials, holder) = seeder.seed_credentials(&args.dir, &network)?;
+    let credentials = seeder.seed_credentials(&args.dir, &network)?;
     let agent = seeder.seed_agent(&args.dir, &network, args.agent_lamports, args.no_agent)?;
     let flow_maker = seeder.seed_flow_maker(
         &args.dir,
         &network,
-        holder.as_ref(),
         args.seed_flow_maker,
         args.maker_lamports,
     )?;

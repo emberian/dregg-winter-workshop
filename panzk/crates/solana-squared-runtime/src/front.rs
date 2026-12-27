@@ -220,7 +220,7 @@ const NOT_HERE: [(&str, &str); 32] = [
     ("port_turn", "a turn of a wallet's port goes to /custody/port"),
 ];
 /// The largest action: a transfer with two one-time signatures in hex is 67 KB, a spend of notes 210 KB, and the mint of a
-/// piece 0.9 to 1.05 MB. A trade in a gated pool is 890 KB: its spend, and the four proofs of its admission.
+/// piece 0.9 to 1.05 MB.
 pub const MOST: usize = 2 << 20;
 /// A ticket that is used once. Each asker has one of its own, and each that is given is gone, so it is counted as an action is.
 pub const TICKET: &str = "/ggm/ticket";
@@ -278,7 +278,7 @@ pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -1169,14 +1169,14 @@ follower = "http://127.0.0.1:18994"
         }
         assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"shield","notes":[]}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());
-        for p in ["/credentials", "/credentials/tree", "/credentials/sets"] {
+        for p in ["/credentials", "/credentials/tree"] {
             assert!(looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
         for p in ["/credentials/enroll", "/credentials/claim", "/credentials/vote"] {
             assert!(!looks(p) && acts(p, b"{}").is_ok(), "{p}");
         }
         // The faucet's own question, and what is not there.
-        for p in ["/credentials/check", "/credentials/", "/credentials/tree/0", "/credentials/journal"] {
+        for p in ["/credentials/check", "/credentials/", "/credentials/tree/0", "/credentials/sets", "/credentials/journal"] {
             assert!(!looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
         // What the rules name has a way through, and what they do not has none.

@@ -487,7 +487,7 @@ fn polytope_margin_cert_and_bands4_accepted_and_tampering_refused() {
     let tx = tx_of(&salt, &[], [pool.notes, at].into_iter());
     let from_note = |n: &Net, amount| {
         let spend = n.state.notes.as_ref().unwrap().pay_out(&owned, amount, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
-        cover(Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])), admission_hex: None })), Some(destinations.clone()))
+        cover(Payer::Note(Box::new(NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(crate::book::a_record(&spend.made[0])) })), Some(destinations.clone()))
     };
     let had = n.has(&pool.notes, NATIVE)[0];
     let fee_only = from_note(&n, FEE);

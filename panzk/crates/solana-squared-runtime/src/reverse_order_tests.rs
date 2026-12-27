@@ -89,7 +89,7 @@ fn a_reverse_order_pays_by_its_receipt_or_goes_back() {
         let (salt, out) = ([o.terms.nonce[0].into(), 0, 0, 0], LAMPORTS + 9);
         let tx = tx_of(&salt, &[], [pool.notes, o.terms.address()].into_iter());
         let x = n.state.notes.as_ref().unwrap().pay_out(owned, out, &tx, [6; 24], n.member.profile(), [7; 32]).unwrap();
-        let pays = NotePays { spend_wire_hex: hex::encode(x.to_bytes()), change: Some(crate::book::a_record(&x.made[0])), admission_hex: None };
+        let pays = NotePays { spend_wire_hex: hex::encode(x.to_bytes()), change: Some(crate::book::a_record(&x.made[0])) };
         MempoolAction::ReverseOrderFund { terms_hex: hex::encode(o.terms.to_bytes()), salt, pays, fee: 9 }
     };
     // A network that does not follow the chain takes no lamports for it.

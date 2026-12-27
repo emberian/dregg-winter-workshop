@@ -1464,9 +1464,6 @@ pub struct EvmPoolSpendWire {
     /// Optional change note record posted alongside the spend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change: Option<ShieldedRecordWire>,
-    /// Optional credential admission hex for gated pools.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_hex: Option<String>,
 }
 
 /// Mempool submission accepted by the Sequencer / Desk over HTTP/JSON-RPC or WebSocket.
@@ -1627,9 +1624,6 @@ pub enum MempoolAction {
         /// and no batch has it ([`crate::book::Draft::offer`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keeper_cap_hex: Option<String>,
-        /// What a gated pool asks for ([`crate::doors`]): `credentials::Admission::to_bytes`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admission_hex: Option<String>,
         /// Owner-bound privacy crowd rule (`private` default = K=3 non-public, `trade_now`, or `public_maker`).
         #[serde(default, skip_serializing_if = "crate::inputs::is_default_crowd", with = "crate::inputs::crowd_serde")]
         crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd,
@@ -1662,9 +1656,6 @@ pub enum MempoolAction {
         fee: u64,
         spend_wire_hex: String,
         change: Option<ShieldedRecordWire>,
-        /// With it the change is clean before a gated pool.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admission_hex: Option<String>,
     },
     /// Register a mint of L1, so that its tokens stay with the accounts of this ledger (`step::Batch::register_bridge`). Anybody may, and nobody signs: it says nothing but what the mint's address and its
     /// decimals are, and L1 names both with every deposit.
@@ -1692,9 +1683,6 @@ pub enum MempoolAction {
         to_hex: String,
         spend_wire_hex: String,
         change: Option<ShieldedRecordWire>,
-        /// With it the change is clean before a gated pool.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admission_hex: Option<String>,
     },
     /// Spend one or two shielded notes into two new ones of the account, of which nobody sees the amounts or the owners: `kept` and `rest` are their records, and every renewal has both,
     /// so that one that pays somebody is like one that merges notes or takes back an intent.
@@ -1702,17 +1690,11 @@ pub enum MempoolAction {
         spend_wire_hex: String,
         kept: ShieldedRecordWire,
         rest: ShieldedRecordWire,
-        /// With it the new note is clean before a gated pool.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admission_hex: Option<String>,
     },
     /// Merge 2 to 8 fragmented shielded notes of the same asset into 1 fresh standard note (`Pool5Consolidate`).
     ShieldedConsolidate {
         consolidation_wire_hex: String,
         kept: ShieldedRecordWire,
-        /// With it the merged note is clean before a gated pool: it shows every note that is merged innocent (`MergeAdmission`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        admission_hex: Option<String>,
     },
     /// Settle a batch of a child of this ledger ([`crate::child`]), by a message here that sends accounts down to it or takes them up.
     SettleChild {
@@ -3173,7 +3155,6 @@ pub enum RpcRequest {
 pub enum DoorsQuery {
     All,
     Tree,
-    Sets,
     Claim { tag_hex: String },
     Issued,
 }

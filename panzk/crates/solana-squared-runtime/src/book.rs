@@ -317,20 +317,11 @@ impl Env {
         env.proved = false;
         env.venues = false;
         env.room = None;
-        if let Some(d) = &mut env.doors {
-            d.bound = None;
-        }
         env.world.agents.shape = None;
         env
     }
 
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
-        doors::no_gated_pool(m)?;
-        Self::made(m, floors, dir)
-    }
-
-    /// [`Self::new`] of any manifest: the tests of the pool's door have one of a network that has it.
-    pub(crate) fn made(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
         let mut world = World::default();
         world.add_step(of);
@@ -413,15 +404,10 @@ impl Env {
             solana,
             doors: match &m.genesis_credentials {
                 Some(c) => {
-                    let doors_env = DoorsEnv::of(c, &of.instance(), pool.as_ref().map(|p| p.notes).as_ref())?;
-                    if let Some(b) = &doors_env.bound {
-                        let gen_ledger = m.genesis_ledger()?;
-                        let issuer_ok = gen_ledger.get(&b.issuer_acct).and_then(Account::as_vk).is_some_and(|v| {
-                            v.vk == wide(&b.issuer_first_vk) && v.commitment == wide(&doors::ISSUER_FRESH)
-                        });
-                        if !issuer_ok {
-                            return Err("genesis ledger issuer account does not match the pinned signature key".into());
-                        }
+                    let doors_env = DoorsEnv::of(c, &of.instance())?;
+                    let b = &doors_env.bound;
+                    if !m.genesis_ledger()?.get(&b.issuer_acct).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&b.issuer_first_vk) && v.commitment == wide(&doors::ISSUER_FRESH)) {
+                        return Err("genesis ledger issuer account does not match the pinned signature key".into());
                     }
                     Some(doors_env)
                 }
@@ -1125,8 +1111,6 @@ pub struct DeskState {
     /// The intents that no batch has filled so far, by their notes' commitments. What they ask is with whoever makes and checks batches, and not here: a
     /// state goes to everybody.
     pub window: Vec<Resting>,
-    /// Cleanliness flags (for `Doors`) carried by cleared keeperless flow escrows awaiting `FlowSelfSettle`.
-    pub pending_flow_clean: BTreeMap<Hash, bool>,
     /// The nullifiers of each note that an order of an opened sum would have spent and that no batch has spent since, the two of an order together. No sum takes such a note again
     /// ([`crate::inputs`], Lean `LockOpens.exchanged_orders_open_alike`): its owner makes a new note of it first.
     pub opened_notes: BTreeSet<[Hash; 2]>,
@@ -1981,7 +1965,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2007,9 +1991,8 @@ impl DeskState {
             || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.ledger, &env.bound_names) {
             return Err("the directory of names, the studio or the doors are not the ledger's".into());
         }
-        if let (Some(e), Some(d)) = (&env.doors, &self.doors)
-            && let Some(b) = &e.bound
-        {
+        if let (Some(e), Some(d)) = (&env.doors, &self.doors) {
+            let b = &e.bound;
             let ok = self.ledger.get(&b.account).and_then(Account::as_vk).is_some_and(|v| {
                 v.vk == wide(&b.key.bound_vk()) && v.commitment == wide(&d.leg_commitment(b))
             });
@@ -2172,7 +2155,7 @@ impl DeskState {
             admitted, agents, brains, svm, names, studio, doors,
             children, below, contracts, kernel_contracts, proven_contracts,
             evm_accounts, evm_circuits, cells,
-            window, pending_flow_clean, opened_notes, cleared,
+            window, opened_notes, cleared,
             markets, seats, epoch_keys, consumed_inbox,
         } = self;
         if seq != &other.seq { return Err("seq"); }
@@ -2249,7 +2232,6 @@ impl DeskState {
         }
         if cells != &other.cells { return Err("cells"); }
         if window != &other.window { return Err("window"); }
-        if pending_flow_clean != &other.pending_flow_clean { return Err("pending_flow_clean"); }
         if opened_notes != &other.opened_notes { return Err("opened_notes"); }
         if cleared != &other.cleared { return Err("cleared"); }
         if markets != &other.markets { return Err("markets"); }
@@ -2289,7 +2271,6 @@ impl DeskState {
             for (cm, clear) in n.pending() {
                 w.fixed(cm);
                 w.fixed(&clear.to_bytes());
-                w.u8(u8::from(*self.pending_flow_clean.get(cm).unwrap_or(&true)));
             }
             if reserve != [0; 2] {
                 reserve.into_iter().for_each(|v| w.u64(v));
@@ -2476,8 +2457,7 @@ impl DeskState {
                     .map(|_| {
                         let cm = r.fixed::<32>()?;
                         let clear = FlowClear::from_bytes(&r.fixed::<33>()?)?;
-                        let clean = r.u8()? != 0;
-                        Some((cm, clear, clean))
+                        Some((cm, clear))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 let reserve = if count >> 31 == 0 { [0; 2] } else { Some([r.u64()?, r.u64()?]).filter(|x| *x != [0; 2])? };
@@ -2609,7 +2589,7 @@ impl DeskState {
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?, &env.bound_names)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
-            let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?, leaves).map(Arc::new))?;
+            let doors = r.opt(|r| Doors::from_bytes(env.doors.as_ref()?, r.slice(MOST)?).map(Arc::new))?;
             // The optional funded clearing ends the markets encoding. Bound
             // that reader before it can consume the proved pool's four words
             // as a clearing when the two kinds of accounts coexist.
@@ -2625,7 +2605,7 @@ impl DeskState {
             r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
         };
         let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, proven_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, proven_contracts, evm_accounts, evm_circuits, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -2633,11 +2613,10 @@ impl DeskState {
             s.opened_notes = opened;
             let mut sh = Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?;
             let mut p_map = BTreeMap::new();
-            for (cm, clear, clean) in pending {
+            for (cm, clear) in pending {
                 if cm == [0; 32] || !clear.well_formed() || p_map.insert(cm, clear).is_some() {
                     return Err("not a state".into());
                 }
-                s.pending_flow_clean.insert(cm, clean);
             }
             sh.restore_pending(p_map);
             sh.restore_reserve(reserve);
@@ -3035,7 +3014,6 @@ struct Fill {
     ciphertext: Hash,
     payout: ShieldedRecordWire,
     change: Option<ShieldedRecordWire>,
-    clean: bool,
 }
 
 /// What an action does in a draft once that takes it.
@@ -3422,17 +3400,13 @@ impl Work {
         Ok(())
     }
 
-    /// Take the shielded account after a leg, and the notes and records that the leg made. `clean` is whether a gated pool may take them: what a spend that showed nothing makes is not
-    /// ([`Self::passes`]).
-    pub(crate) fn notes_made(&mut self, env: &Env, after: Shielded, made: impl IntoIterator<Item = Hash>, records: Vec<ShieldedRecordWire>, clean: bool) {
+    /// Take the shielded account after a leg, and the notes and records that the leg made.
+    pub(crate) fn notes_made(&mut self, after: Shielded, made: impl IntoIterator<Item = Hash>, records: Vec<ShieldedRecordWire>) {
         let leaves = &mut Arc::make_mut(&mut self.history.added).leaves;
         let start = leaves.len();
         let from = self.state.leaves.len() + start;
         leaves.extend(made);
         let made = &leaves[start..];
-        if let Some((d, e)) = self.state.doors.as_mut().zip(env.doors.as_ref()) {
-            self.book.notes(d, e, from as u64, made, clean);
-        }
         // A record counts where its commitment is a note that this leg made, and is of the first of them that is that note.
         let mut first = BTreeMap::new();
         if !records.is_empty() {
@@ -3448,16 +3422,6 @@ impl Work {
             }
         }
         self.state.notes = Some(Arc::new(after));
-    }
-
-    /// Whether the notes that `spend` makes are clean, by its admission ([`Doors::passes`]).
-    pub(crate) fn passes(&self, env: &Env, spend: &Spend, admission: Option<&str>, trades: bool) -> Result<bool, String> {
-        self.state.doors.as_ref().zip(env.doors.as_ref()).map_or(Ok(true), |(d, e)| d.passes(e, spend, admission, trades))
-    }
-
-    /// Whether the note that `merged` makes is clean, by its admission ([`Doors::passes_merge`]).
-    pub(crate) fn passes_merge(&self, env: &Env, merged: &Consolidation, admission: Option<&str>) -> Result<bool, String> {
-        self.state.doors.as_ref().zip(env.doors.as_ref()).map_or(Ok(true), |(d, e)| d.passes_merge(e, merged, admission))
     }
 
     pub(crate) fn spent(&mut self, key: &ShieldedKey, nfs: impl IntoIterator<Item = Hash>) {
@@ -3478,7 +3442,6 @@ impl Work {
         let tx = tx_of(&salt, &opening.exits, opening.keys.iter().copied());
         let binding = panzk_zkvm::solana_squared::shielded_note::pay_binding(&there.scope(), &tx, out);
         fresh_of(env, self, there, &s, (asset, out), &binding)?;
-        let clean = self.passes(env, &s, x.admission_hex.as_deref(), false)?;
         let (made, nfs) = (s.made, s.nullifiers);
         let paid = if asset == NATIVE {
             there.paid(s, out, salt, opening, self.slot())?
@@ -3490,7 +3453,7 @@ impl Work {
             return Err("shielded payment asset is not held by this pool".into());
         };
         let com = paid.after.commitment();
-        self.notes_made(env, paid.after, made, x.change.iter().cloned().collect(), clean);
+        self.notes_made(paid.after, made, x.change.iter().cloned().collect());
         self.spent(&pool.shielded, nfs);
         Ok((com, Proof::Shielded(Box::new(paid.leg))))
     }
@@ -3539,7 +3502,7 @@ impl Work {
         let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![n], nonce, Opening { exits: vec![], keys }, self.slot())?;
         let legs = vec![leg(at, b.commitment(), -takes, (NATIVE, 0), Auth::Claimed), leg(b.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
         let tx = Transaction { salt, legs, fee, ..Transaction::default() };
-        self.notes_made(env, m.after, [b.note], record.iter().cloned().collect(), true);
+        self.notes_made(m.after, [b.note], record.iter().cloned().collect());
         self.run(&tx, vec![Proof::NoteBox(b), Proof::Shielded(Box::new(m.leg))])?;
         Ok(json!({ "commitment": hex::encode(b.note) }))
     }
@@ -3618,7 +3581,7 @@ impl Work {
                 let salt = amm::shield_salt(&[note], nonce);
                 let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(vec![note], nonce, Opening { exits: vec![], keys: vec![at, t.notes] }, self.slot())?;
                 let legs = vec![theirs, leg(t.notes, m.after.commitment(), m.moved[0], (NATIVE, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, [t.refund], record.cloned().into_iter().collect(), true);
+                self.notes_made(m.after, [t.refund], record.cloned().into_iter().collect());
                 self.run(&Transaction { salt, legs, fee: t.fee, ..Transaction::default() }, vec![Proof::ReverseOrder(Box::new(l)), Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(t.refund), "lamports": dec(n) }))
             }
@@ -3716,7 +3679,7 @@ impl Work {
                             if !env.proved || env.code_below().is_err() {
                                 return Err("the vault takes no program proofs".into());
                             }
-                            if env.doors.as_ref().and_then(|d| d.bound.as_ref()).is_some_and(|b| b.account == l.account) {
+                            if env.doors.as_ref().is_some_and(|d| d.bound.account == l.account) {
                                 return Err("credential door updates must go through /credentials".into());
                             }
                             let proof = l.proof()?;
@@ -3757,7 +3720,7 @@ impl Work {
                         }
                         AcrossProof::Pass { until, admission_hex } => {
                             let e = env.doors.as_ref().ok_or("this network has no credentials")?;
-                            let b = e.bound.as_ref().filter(|b| b.account == l.account).ok_or("a pass is of the account of the network's doors")?;
+                            let b = Some(&e.bound).filter(|b| b.account == l.account).ok_or("a pass is of the account of the network's doors")?;
                             if legs.len() < 2 || legs.iter().filter(|x| x.account == l.account).count() != 1 {
                                 return Err("a pass goes with what it lets in".into());
                             }
@@ -3773,7 +3736,7 @@ impl Work {
                             let held = vk_account(self.batch.ledger(), &b.account)?;
                             let place = panzk_zkvm::solana_squared::step::closing::Place { tx: tx_of(salt, &[], keys.iter().copied()), nonce: held.nonce, slot: self.slot(), key: b.account, inst: env.inst };
                             let doors = self.state.doors.as_ref().ok_or("this network has no credentials")?;
-                            passed = Some((proofs.len(), doors.pass(e, b, place, *until, admission_hex, &*crate::core::credential_descriptor()?)?));
+                            passed = Some((proofs.len(), doors.pass(e, place, *until, admission_hex, &*crate::core::credential_descriptor()?)?));
                             commitment = doors.leg_commitment(b);
                             proofs.push(None);
                             Auth::Claimed
@@ -3818,7 +3781,7 @@ impl Work {
                     leg(*from, *from_new_commitment, -gone, if tokens == 0 { (NATIVE, 0) } else { (p.shielded.asset, -signed(tokens)?) }, auth),
                     leg(p.notes, m.after.commitment(), m.moved[0], (p.shielded.asset, m.moved[1]), Auth::Claimed),
                 ];
-                self.notes_made(env, m.after, cms.clone(), records.clone(), true);
+                self.notes_made(m.after, cms.clone(), records.clone());
                 self.run(&Transaction { salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([Proof::Shielded(Box::new(m.leg))]).collect())?;
                 Ok(json!({ "commitments": cms.iter().map(hex::encode).collect::<Vec<_>>() }))
             }
@@ -3852,42 +3815,39 @@ impl Work {
                 env.checked(|| terms.check_for(&[escrow_cm, money_cm, goods_cm], &flow_self_settle_binding(&notes.scope()), env.profile(), &proof, p.shielded.on_l1()))?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, SELF_SETTLE_SALT, 0, 0];
                 let m = notes.self_settled(FlowSelfSettle { escrow_cm, notes: [money_cm, goods_cm], amounts, proof, salt }, self.slot())?;
-                let clean = self.state.pending_flow_clean.remove(&escrow_cm).unwrap_or(true);
                 let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, [money_cm, goods_cm], vec![money_record.clone(), goods_record.clone()], clean);
+                self.notes_made(m.after, [money_cm, goods_cm], vec![money_record.clone(), goods_record.clone()]);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "escrow_cm": hex::encode(escrow_cm), "money": hex::encode(money_cm), "goods": hex::encode(goods_cm) }))
             }
-            MempoolAction::ShieldedRenew { kept, rest, admission_hex, .. } => {
+            MempoolAction::ShieldedRenew { kept, rest, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let spend = *beside.spend.ok_or("not a spend")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &spend.made[0])?;
                 recorded(Some(rest), &spend.made[1])?;
                 fresh(env, self, notes, &spend, 0, &renew_binding(&notes.scope()))?;
-                let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, RENEW_SALT, 0, 0];
                 let (made, nfs) = (spend.made, spend.nullifiers);
                 let m = notes.renewed(spend, salt, self.slot())?;
                 let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, made, vec![kept.clone(), rest.clone()], clean);
+                self.notes_made(m.after, made, vec![kept.clone(), rest.clone()]);
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(made[0]) }))
             }
-            MempoolAction::ShieldedConsolidate { kept, admission_hex, .. } => {
+            MempoolAction::ShieldedConsolidate { kept, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let consolidation = *beside.merge.ok_or("not a consolidation")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(Some(kept), &consolidation.out_cm)?;
                 fresh_consolidate(env, self, notes, &consolidation, &consolidate_binding(&notes.scope()))?;
-                let clean = self.passes_merge(env, &consolidation, admission_hex.as_deref())?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, CONSOLIDATE_SALT, 0, 0];
                 let out_cm = consolidation.out_cm;
                 let nfs = consolidation.active_nullifiers();
                 let m = notes.consolidated(consolidation, salt, self.slot())?;
                 let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
-                self.notes_made(env, m.after, [out_cm], vec![kept.clone()], clean);
+                self.notes_made(m.after, [out_cm], vec![kept.clone()]);
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(out_cm) }))
@@ -3904,7 +3864,7 @@ impl Work {
                 self.run(&Transaction { salt: *salt, legs, exits: vec![exit], fee: *fee, writes: vec![] }, shown.into_iter().collect())?;
                 none
             }
-            MempoolAction::ShieldedTokensOut { salt, mint_hex, decimals, amount, to_hex, change, admission_hex, .. } => {
+            MempoolAction::ShieldedTokensOut { salt, mint_hex, decimals, amount, to_hex, change, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let (exit, asset) = tokens_up(mint_hex, *decimals, *amount, to_hex)?;
                 if !p.shielded.allows_asset(asset) || asset == NATIVE {
@@ -3915,7 +3875,6 @@ impl Work {
                 recorded(change.as_ref(), &spend.made[0])?;
                 let tx = tx_of(salt, &[exit], std::iter::once(p.notes));
                 fresh_of(env, self, notes, &spend, (asset, *amount), &panzk_zkvm::solana_squared::shielded_note::pay_binding(&notes.scope(), &tx, *amount))?;
-                let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let (made, nfs) = (spend.made, spend.nullifiers);
                 let m = if p.shielded.is_masp() {
                     notes.paid_asset(asset, spend, *amount, *salt, Opening { exits: vec![exit], keys: vec![p.notes] }, self.slot())?
@@ -3924,24 +3883,23 @@ impl Work {
                 };
                 let delta_asset = m.deltas.iter().find(|d| d.asset == asset).map_or(m.moved[1], |d| d.delta);
                 let legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, delta_asset), Auth::Claimed)];
-                self.notes_made(env, m.after, made, change.iter().cloned().collect(), clean);
+                self.notes_made(m.after, made, change.iter().cloned().collect());
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt: *salt, legs, exits: vec![exit], ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitments": made.map(hex::encode) }))
             }
-            MempoolAction::ShieldedExit { to_hex, lamports, fee, change, admission_hex, .. } => {
+            MempoolAction::ShieldedExit { to_hex, lamports, fee, change, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let (to, spend) = (decode_hex_exact::<32>("to_hex", to_hex)?, *beside.spend.ok_or("not a spend")?);
                 let out = lamports.checked_add(*fee).filter(|n| *n < LIMIT && *lamports != 0).ok_or("an amount")?;
                 let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
                 recorded(change.as_ref(), &spend.made[0])?;
                 fresh(env, self, notes, &spend, out, &exit_binding(&notes.scope(), &key_of(&to), *lamports, *fee))?;
-                let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, EXIT_SALT, 0, 0];
                 let (made, nfs) = (spend.made, spend.nullifiers);
                 let m = notes.exited(spend, key_of(&to), *lamports, *fee, salt, self.slot())?;
                 let legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (p.shielded.asset, m.moved[1]), Auth::Claimed)];
-                self.notes_made(env, m.after, made, change.iter().cloned().collect(), clean);
+                self.notes_made(m.after, made, change.iter().cloned().collect());
                 self.spent(&p.shielded, nfs);
                 let t = Transaction { salt, legs, exits: vec![Crossing::value(key_of(&to), *lamports)], fee: *fee, writes: vec![] };
                 self.run(&t, vec![Proof::Shielded(Box::new(m.leg))])?;
@@ -4370,7 +4328,6 @@ impl Work {
                     let note_pays = NotePays {
                         spend_wire_hex: ps.spend_wire_hex.clone(),
                         change: ps.change.clone(),
-                        admission_hex: ps.admission_hex.clone(),
                     };
                     let (pool_com, pool_proof) = self.from_note(env, &note_pays, ps.out, *salt, Opening { exits: vec![], keys })?;
                     legs.push(leg(pool.notes, pool_com, -signed(ps.out)?, (pool.shielded.asset, 0), Auth::Claimed));
@@ -4475,11 +4432,7 @@ impl Work {
                 Ok(json!({ "piece": number.to_string() }))
             }
             MempoolAction::Door { act } => {
-                let e = env.doors.as_ref().ok_or("this network has no credentials")?;
-                if env.proved && e.bound.is_some() {
-                    return self.apply_credential(env, act);
-                }
-                self.book.door(self.state.doors.as_mut().ok_or("this network has no credentials")?, e, act)
+                self.apply_credential(env, act)
             }
             MempoolAction::ReserveBlindTicket { .. } | MempoolAction::SubmitBlindOrder { .. } => Err("not an action of the ledger".into()),
         }
@@ -4492,7 +4445,7 @@ impl Work {
             return Err("bound credential doors require a proof-settled network with recursive roots".into());
         }
         let e = env.doors.as_ref().ok_or("this network has no credentials")?;
-        let b = e.bound.as_ref().ok_or("this network has no bound credential door")?;
+        let b = &e.bound;
         if !e.has_proved_credentials(self.batch.ledger()) {
             return Err("credential door account is not bound to its pinned verifying key".into());
         }
@@ -4502,7 +4455,7 @@ impl Work {
         let cred_desc = crate::core::credential_descriptor()?;
         let cur_doors = self.state.doors.as_ref().ok_or("this network has no credentials")?;
         let mut next_doors = Doors::clone(cur_doors);
-        let (entry, told, prepared) = next_doors.act_bound(e, b, act, env.inst, nonce, slot, &cred_desc)?;
+        let (entry, told, prepared) = next_doors.act(e, act, env.inst, nonce, slot, &cred_desc)?;
         match &prepared {
             doors::BoundDoorPrepared::Word(cand, auth) => {
                 if let (Some(next_vk_hex), Some(change_sig_hex)) = (&auth.next_vk_hex, &auth.change_sig_hex) {
@@ -5073,7 +5026,7 @@ impl Work {
         let cms: Vec<Hash> = notes.iter().map(DrgPool5Note::commitment).collect();
         let m = self.state.notes.as_ref().ok_or("no shielded account")?.shield(notes, nonce, Opening { exits: vec![], keys }, self.slot())?;
         let legs = vec![pays, leg(p.notes, m.after.commitment(), m.moved[0], (p.shielded.asset, m.moved[1]), Auth::Claimed)];
-        self.notes_made(env, m.after, cms, records, true);
+        self.notes_made(m.after, cms, records);
         let proofs = vec![Proof::Signed { desc: VkDesc::Signer(p.faucet), signature }, Proof::Shielded(Box::new(m.leg))];
         self.run(&Transaction { salt, legs, ..Transaction::default() }, proofs)?;
         Ok(json!({ "lamports": dec(p.pays[0]), "tokens": dec(p.pays[1]) }))
@@ -5784,7 +5737,6 @@ impl Draft {
             flow_admit_hex,
             payout,
             change,
-            admission_hex,
             keeper_cap_hex,
             crowd,
         } = a
@@ -5850,7 +5802,6 @@ impl Draft {
         recorded(change.as_ref(), &spend.made[1])?;
         let ciphertext = flow_order_digest(&wire, *crowd);
         fresh(env, &self.w, notes, &spend, 0, &flow_order_binding_of(&notes.scope(), &venue_id, *until, &ciphertext))?;
-        let clean = self.w.passes(env, &spend, admission_hex.as_deref(), true)?;
         env.takes()?;
         let limit = notes.key.slots() * 64;
         // Replacing an earlier flow order on the same note requires a strictly later expiry slot.
@@ -5866,7 +5817,7 @@ impl Draft {
         Ok(FlowSwap {
             item: item_idx,
             intent: Intent { anchor: spend.anchor, nullifiers: spend.nullifiers, note: spend.made[0], until: *until, crowd: *crowd },
-            fill: Some(Box::new(Fill { spend, ciphertext, payout: payout.clone(), change: change.clone(), clean })),
+            fill: Some(Box::new(Fill { spend, ciphertext, payout: payout.clone(), change: change.clone() })),
         })
     }
 
@@ -6196,7 +6147,7 @@ impl Draft {
         fees.reserve_gain = [0, 1].map(|i| (i128::from(fees.reserve[i]) - i128::from(reserve[i])).clamp(i64::MIN.into(), i64::MAX.into()) as i64);
         fees.unclaimed = fees.paid.saturating_sub(fees.owed).saturating_sub(fees.reserve_gain.iter().map(|g| (*g).max(0) as u64).sum());
         // An owner finds both of its notes by one record: they have one salt.
-        let (mut records, mut clean) = (Vec::new(), true);
+        let mut records = Vec::new();
         for (order, (i, pair)) in kept_of.iter().zip(&pairs).enumerate() {
             let s = &self.swaps[*i];
             let f = s.fill.as_ref().ok_or("missing paid order")?;
@@ -6206,7 +6157,6 @@ impl Draft {
                 ..f.payout.clone()
             }));
             records.extend(f.change.clone());
-            clean &= f.clean;
             if let Some(r) = s.item.and_then(|at| self.results.get_mut(at)) {
                 *r = Ok(json!({ "money": hex::encode(pair[0]), "goods": hex::encode(pair[1]), "clearing_tick": clear.tick, "price": dec(clear.price), "size": dec(clear.size), "k_buy": clear.k_buy, "k_sell": clear.k_sell }));
             }
@@ -6215,13 +6165,11 @@ impl Draft {
             let s = &self.swaps[i];
             let f = s.fill.as_ref().ok_or("missing pending order")?;
             records.extend(f.change.clone());
-            clean &= f.clean;
-            self.w.state.pending_flow_clean.insert(s.intent.note, f.clean);
             if let Some(r) = s.item.and_then(|at| self.results.get_mut(at)) {
                 *r = Ok(json!({ "pendingSelfSettle": true, "escrowCm": hex::encode(s.intent.note), "clearing_tick": clear.tick, "price": dec(clear.price), "size": dec(clear.size), "k_buy": clear.k_buy, "k_sell": clear.k_sell }));
             }
         }
-        self.w.notes_made(env, m.after, cms, records, clean);
+        self.w.notes_made(m.after, cms, records);
         self.w.spent(&p.shielded, nfs);
         self.w.run_shown(&Transaction { salt, legs, fee: tx_fee, ..Transaction::default() }, proofs)?;
         if let Some(run) = bound_run {
@@ -6411,7 +6359,7 @@ impl Draft {
     /// Put down what a prover makes the proofs of the doors' legs from ([`crate::core::prove_span`]).
     fn show_doors(&mut self, env: &Env) -> Result<(), String> {
         for (idx, prepared) in std::mem::take(&mut self.w.pending_doors) {
-            let b = env.doors.as_ref().and_then(|e| e.bound.as_ref()).ok_or("no bound credential door")?;
+            let b = &env.doors.as_ref().ok_or("this network has no credentials")?.bound;
             let shapes = [b.word_shape, b.act_shape, b.pass_shape];
             let work = match prepared.as_ref() {
                 doors::BoundDoorPrepared::Word(c, _) => c.work(shapes),
@@ -7206,7 +7154,7 @@ impl Idle {
                     venue_id_hex: String::new(), until: 0, spend_wire_hex: String::new(),
                     flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
                     payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
-                    change: None, keeper_cap_hex: None, admission_hex: None, crowd: FlowOrderCrowd::Private,
+                    change: None, keeper_cap_hex: None, crowd: FlowOrderCrowd::Private,
                 }.into(),
             };
             p.items.push(item);

@@ -688,7 +688,7 @@ fn across_instances_shielded_pay_settles_on_l1_for_lamports_and_tokens() {
     };
     let sig_p1 = payer_sk.sign(&wide(&leg_p1.digest(&t.member.inst).unwrap())).to_bytes();
     let note_pays1 = crate::markets::NotePays {
-        spend_wire_hex: hex::encode(spend1.to_bytes()), change: Some(a_record(&spend1.made[0])), admission_hex: None,
+        spend_wire_hex: hex::encode(spend1.to_bytes()), change: Some(a_record(&spend1.made[0])),
     };
     let good_lam = MempoolAction::AcrossInstances {
         salt: salt1, fee: 0,
@@ -754,7 +754,7 @@ fn across_instances_shielded_pay_settles_on_l1_for_lamports_and_tokens() {
             AcrossLeg {
                 account: pool.notes, commitment: [0; 4], lamports: 0, asset: usd, amount: -1_500,
                 shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
-                    spend_wire_hex: hex::encode(spend2.to_bytes()), change: Some(a_record(&spend2.made[0])), admission_hex: None,
+                    spend_wire_hex: hex::encode(spend2.to_bytes()), change: Some(a_record(&spend2.made[0])),
                 }),
             },
         ],

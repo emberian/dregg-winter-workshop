@@ -386,9 +386,9 @@ export function followed(hex: string): RecordSpan[] {
 /** Public records belong to an endpoint, never to an invented ledger address. */
 export type ProofJob = ProofTask & { work?: ProofWork };
 export type Slab = { slab: number; epoch?: string; registered?: number; given?: number; wanted: boolean };
-export const doors = ["faucet", "poll", "pool"] as const;
+export const doors = ["faucet", "poll"] as const;
 export type Door = typeof doors[number];
-export const doorNames = { faucet: "Faucet", poll: "Poll", pool: "Gated pool" };
+export const doorNames = { faucet: "Faucet", poll: "Poll" };
 export type PublicRecord =
   | { kind: "job"; of: ProofJob }
   | { kind: "prover"; id: number }

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The page of credentials in Chromium against a node that runs, with an issuer of credentials and a gated pool in its configuration, and a faucet beside it.
-// A visitor who is too young gets nowhere, and nothing is sent. One who is old enough votes once and is paid once a day, whatever the address, and trades a
-// private note. What this script holds against the page is what the page sent: every request's body is read here.
+// The page of credentials in Chromium against a node that runs, with an issuer of credentials in its configuration, and a faucet beside it.
+// A visitor who is too young gets nowhere, and nothing is sent. One who is old enough votes once and is paid once a day, whatever the address. What this script holds against the page is what the page sent: every request's body is read here.
 //   npm run build:wasm && npm run build
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR] [--bad COMMAND]
-// --bad is a command that marks the note at the place in $PLACE bad, as `solana-squared credentials mark-bad` does.
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/credentials-check.mjs --node http://127.0.0.1:18902 [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
 import { watchChange } from "./kept-settlement.mjs";
 import { readyNode, doneAgain, clickOutcome, openDialogs, optionalLine, refusals } from "./demo-checks.mjs";
-import { execSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -17,7 +14,7 @@ import { preview } from "vite";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
-const requested = arg("--node"), dist = arg("--dist") ?? join(root, "dist"), shots = arg("--shots"), bad = arg("--bad");
+const requested = arg("--node"), dist = arg("--dist") ?? join(root, "dist"), shots = arg("--shots");
 if (!requested) throw new Error("Name the node with --node.");
 const NODE = await readyNode("", requested);
 if (shots) await mkdir(shots, { recursive: true });
@@ -45,27 +42,9 @@ try {
   const press = (name, at = page) => at.getByRole("button", { name, exact: true }).click(), panel = name => page.getByRole("region", { name });
   const shot = async name => { if (shots) await page.screenshot({ path: join(shots, name + ".png"), fullPage: true }); };
   const text = l => l.innerText();
-  const outcome = async (at, name, review) => {
-    const from = Date.now(), button = at.getByRole("button", { name, exact: true });
-    const result = clickOutcome(button, 120_000);
-    if (review) {
-      const dialog = page.locator("dialog main");
-      const early = await Promise.race([result, dialog.waitFor()]);
-      if (early) assert.equal(early.is, "failed", "a trade must be reviewed");
-      else {
-        const terms = await text(dialog);
-        if (review === "refuse") {
-          assert.match(terms, /in its bad one/);
-          await press("Close", dialog);
-        } else {
-          assert.match(terms, /^Submit a shielded flow order/);
-          assert.match(terms, /Gives at most\s+0\.1 SOL, of a shielded note/);
-          await press("Approve", dialog);
-          step("approved the gated order for at most 0.1 SOL");
-        }
-      }
-    }
-    return { ...await result, ms: Date.now() - from };
+  const outcome = async (at, name) => {
+    const from = Date.now();
+    return { ...await clickOutcome(at.getByRole("button", { name, exact: true }), 120_000), ms: Date.now() - from };
   };
 
   // On a one-time account network the header links to Accounts. Open
@@ -111,11 +90,6 @@ try {
   await venue.getByText("proved to be from 18 to 150, and not shown").waitFor();
   const faucetGets = await at("the faucet");
   assert.deepEqual([faucetGets.Region, faucetGets.Person, faucetGets.Accredited, faucetGets["Serial number"]], ["stays on this device", "shown as it is: yes", "stays on this device", "stays on this device"]);
-  if (desk.venues.pool) {
-    await press("The gated pool", own);
-    await venue.getByText("shown as it is: 756 (ISO 3166-1)").waitFor();
-    step("the pool would see the region too, and the page says so");
-  }
   await shot("3-what-a-venue-gets");
 
   /** What was handed in has nothing of the credential but what the venue asked for. */
@@ -162,48 +136,6 @@ try {
     step("paid once: a second claim for another address, by another proof, is refused: " + again.text);
   } else step("NOT CHECKED: this network's faucet pays no claims");
 
-  // --- The gated pool ---
-  if (desk.venues.pool) {
-    await page.goto(SITE + "/#/you/notes");
-    const notes = panel("Manage private notes");
-    // On a proof network the grant is public SOL. Fund the order from
-    // that payment, keeping enough for fees and a change note.
-    await press("Add SOL", notes);
-    await notes.getByLabel("Amount", { exact: true }).fill("0.15");
-    const got = await clickOutcome(notes.getByRole("button", { name: "Add to your private balance", exact: true }), 120_000);
-    assert.equal(got.is, "done", got.text);
-    await page.locator("ul.notes > li:not([data-spent]) strong").filter({ hasText: /^0\.15 SOL$/ }).waitFor();
-    step("funded a 0.15 SOL private note from the public grant");
-    await page.goto(SITE + "/#/apps/credentials");
-    await press("The gated pool", own);
-    const pool = panel("The gated pool");
-    if ((await ask("/state")).of.exit?.legs) {
-      const keeper = pool.getByLabel("Let a keeper collect for me");
-      assert.equal(await keeper.isChecked(), false, "collection by a keeper must be an explicit choice");
-      await keeper.check();
-    }
-    const traded = await outcome(pool, "Trade a private note", "approve");
-    assert.equal(traded.is, "done", traded.text);
-    const swap = last("/swap");
-    assert(swap.admission.length > ballot.admission.length, "with the note's proofs");
-    clean(JSON.stringify(swap));
-    // The wallet's notes by what the ledger publishes: none of their commitments is in what was handed in, beside the notes that the trade makes.
-    const leaves = (await ask("/credentials/sets")).clean.map(c => c[1]), old = leaves.filter(l => swap.admission.includes(l) || swap.spend.slice(384).includes(l));
-    assert.deepEqual(old, [], "no note of the ledger is named");
-    await left.getByText("756 (ISO 3166-1)").waitFor();
-    if (!await left.locator("details[open]").count()) await left.locator("summary").click();
-    await left.getByText(`The parts add up to ${(swap.admission.length / 2).toLocaleString("en-US")} bytes`).waitFor();
-    await shot("6-traded");
-    step(`a private note traded behind the door, from the press to the answer in ${traded.ms} ms with an admission of ${swap.admission.length / 2} bytes: ` + traded.text.slice(0, 120));
-    if (bad) {
-      const all = (await ask("/credentials/sets")).clean;
-      for (const [place] of all) execSync(bad, { env: { ...process.env, PLACE: place }, stdio: "inherit" });
-      const count = sent.filter(r => r.path === "/swap" || r.path === "/swap/keeper").length, none = await outcome(pool, "Trade a private note", "refuse");
-      assert.equal(none.is, "failed"); assert.match(none.text, /in its bad one/);
-      assert.equal(sent.filter(r => r.path === "/swap" || r.path === "/swap/keeper").length, count, "nothing was sent");
-      step("with every note marked bad the wallet proves nothing: " + none.text);
-    } else step("NOT CHECKED: a bad note (--bad)");
-  } else step("NOT CHECKED: this network has no gated pool");
   assert.deepEqual(denied.filter(r => !doneAgain(r) && !(/\/credentials\/(vote|claim) /.test(r) && r.includes(ACTED))), [], "refused for another reason than a second use");
   assert.deepEqual(errors, []);
   console.log("ok");

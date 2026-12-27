@@ -131,7 +131,7 @@ fn ordinary_trials_share_history_and_idle_net_still_prunes() {
     let append = |w: &mut Work, n: u8| {
         let cm = [n; 32];
         let notes = w.state.notes.as_deref().unwrap().clone();
-        w.notes_made(&env, notes, [cm], vec![a_record(&cm)], true);
+        w.notes_made(notes, [cm], vec![a_record(&cm)]);
         w.history.spend([[n + 1; 32]], 1);
     };
     append(&mut w, 3);
@@ -1308,7 +1308,6 @@ impl Trader {
             payout: wired(&payout_rec),
             change: Some(wired(&kept)),
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
-            admission_hex: None,
             crowd,
         };
         (action, spend)
@@ -1323,7 +1322,7 @@ impl Trader {
         let notes = t.state.notes.as_ref().unwrap();
         let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, [m; 24]), [0; 4], t.state.tip.slot + 1, t.member.profile(), [m; 32]);
         let amm::Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: a_record(&spend.made[1]), admission_hex: None }
+        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: a_record(&spend.made[1]) }
     }
 }
 
@@ -1937,7 +1936,7 @@ fn an_order_offered_again_unchanged_reads_nobody_elses() {
         let asset = [NATIVE, pool.shielded.asset][i];
         let (spending, [kept, rest]) = crate::flow_claim::renewal(&scope, (&owned, at), asset, &tree, &to).unwrap();
         let spend = spending.prove_for(t.member.profile(), [7 + i as u8; 32], pool.shielded.on_l1()).unwrap();
-        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: wired(&rest), admission_hex: None }
+        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: wired(&rest) }
     }).collect();
     assert!(t.batch(&[], back, &[]).results.iter().all(Result::is_ok));
     assert!(t.state.opened_notes.is_empty());
@@ -1995,7 +1994,7 @@ fn compact_flow_script_keeps_epoch_opening_positions_and_original_seal() {
         venue_id_hex: String::new(), until: 1, spend_wire_hex: "fa".repeat(1 << 20),
         flow_ciphertext_wire_hex: "01".into(), flow_admit_hex: Some("cd".repeat(1 << 20)),
         payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
-        change: None, keeper_cap_hex: None, admission_hex: None, crowd: FlowOrderCrowd::Private,
+        change: None, keeper_cap_hex: None, crowd: FlowOrderCrowd::Private,
     };
     let kept = MempoolAction::CreateAccount { vk: [1; 4], commitment: [2; 4], number: 3, signer_pubkey_hex: None };
     let mut part = PublicPart {
@@ -2319,7 +2318,6 @@ fn keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end() {
             payout: wired(&payout_rec),
             change: Some(wired(&kept)),
             keeper_cap_hex: None,
-            admission_hex: None,
             crowd: FlowOrderCrowd::Private,
         };
         (action, cap, wired(&payout_rec))
@@ -2939,7 +2937,7 @@ fn a_member_makes_the_sequencers_header_without_its_proofs() {
     let exits = |to: [u8; 32]| {
         let spend = notes.exit(&change, key_of(&to), SOL, 9, [0; 4], [5; 24], slot + 2, t.member.profile(), [6; 32]).unwrap();
         let amm::Op::Exit { spend, .. } = spend.leg.op else { panic!("an exit") };
-        (MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&spend.made[0])), admission_hex: None }, spend)
+        (MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(record(&spend.made[0])) }, spend)
     };
     let ((exit, spend), lost) = (exits(to), exits(t.member.instance).0);
     let bare = |with: Option<ShieldedRecordWire>| {
@@ -3575,7 +3573,6 @@ fn atomic_zksvm_zkevm_drgpool5_transaction_settles_and_refuses_imbalance_or_spoo
             spend_wire_hex: hex::encode(spend.to_bytes()),
             out: 530,
             change: Some(change_rec),
-            admission_hex: None,
         }),
     };
 
@@ -3778,7 +3775,7 @@ fn dollars_a_shielded_note_and_usdc_on_base_move_in_one_transaction() {
         payer: Some(EvmPayerWire {
             account: me, new_commitment: PLAIN, amount_delta: p.paid, lamports_delta: p.lamports, signer_pubkey_hex: hex::encode(pk), signature_hex: p.signature.clone(),
         }),
-        pool_spend: Some(EvmPoolSpendWire { spend_wire_hex: hex::encode(p.spend.to_bytes()), out: p.out, change: Some(a_record(&p.spend.made[0])), admission_hex: None }),
+        pool_spend: Some(EvmPoolSpendWire { spend_wire_hex: hex::encode(p.spend.to_bytes()), out: p.out, change: Some(a_record(&p.spend.made[0])) }),
     };
 
     // One part wrong at a time, each signed for what it says where the payer's part is.
@@ -4186,7 +4183,7 @@ fn atomic_zksvm_port_fixture_drgpool5_transport_settles_on_l1_proof() {
     let pool_across = AcrossLeg {
         account: pool_notes_key, commitment: [0; 4], lamports: -530, asset: NATIVE, amount: 0,
         shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
-            spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(change_rec), admission_hex: None,
+            spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(change_rec),
         }),
     };
     let call_req = Call {
@@ -4395,7 +4392,7 @@ fn dollars_shielded_note_and_port_fixture_token_transport_settle_on_l1_proof() {
         pool_spend: Some(AcrossLeg {
             account: pool.notes, commitment: [0; 4], lamports: -530, asset: NATIVE, amount: 0,
             shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
-                spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])), admission_hex: None,
+                spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])),
             }),
         }),
         previous_root_hex: Some(start_evm.root_hex.clone()), evm: Some(end_evm),
@@ -4419,7 +4416,7 @@ fn dollars_shielded_note_and_port_fixture_token_transport_settle_on_l1_proof() {
             AcrossLeg {
                 account: pool.notes, commitment: [0; 4], lamports: -(p.out as i64), asset: p.note_asset, amount: 0,
                 shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
-                    spend_wire_hex: hex::encode(p.spend.to_bytes()), change: Some(a_record(&p.spend.made[0])), admission_hex: None,
+                    spend_wire_hex: hex::encode(p.spend.to_bytes()), change: Some(a_record(&p.spend.made[0])),
                 }),
             },
         ],
@@ -4522,7 +4519,6 @@ fn shielded_consolidate_merges_fragmented_notes_in_a_batch() {
     let action = MempoolAction::ShieldedConsolidate {
         consolidation_wire_hex: hex::encode(consolidation.to_bytes()),
         kept: wired(&kept),
-        admission_hex: None,
     };
     let b = t.batch(&[], vec![action.clone()], &[]);
     assert!(b.results[0].is_ok(), "{:?}", b.results);
@@ -4597,7 +4593,6 @@ fn two_input_renew_merges_fragmented_notes_in_a_batch() {
             spend_wire_hex: hex::encode(spend.to_bytes()),
             kept: wired(&kept),
             rest: a_record(&spend.made[1]),
-            admission_hex: None,
         };
         let batch = t.batch(&[], vec![action.clone()], &[]);
         assert!(batch.results[0].is_ok(), "{:?}", batch.results);
@@ -4719,7 +4714,6 @@ fn zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end() {
             payout: wired(&payout_rec),
             change: Some(wired(&kept)),
             keeper_cap_hex: None,
-            admission_hex: None,
             crowd: FlowOrderCrowd::Private,
         };
         (action, cap, wired(&payout_rec))

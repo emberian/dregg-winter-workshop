@@ -359,7 +359,7 @@ pub(crate) mod tests {
         let pool_spend = AcrossLeg {
             account: notes_acc, commitment: [0; 4], lamports: -530, asset: NATIVE, amount: 0,
             shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
-                spend_wire_hex: "00".repeat(192), change: None, admission_hex: None,
+                spend_wire_hex: "00".repeat(192), change: None,
             }),
         };
         let make = |payer_lamports: i64| Call {

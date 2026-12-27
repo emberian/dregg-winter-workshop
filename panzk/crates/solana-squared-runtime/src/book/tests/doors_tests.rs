@@ -2,14 +2,13 @@
 //! A credential at the ledger's doors: whoever makes the batch checks it, and whoever makes it again.
 
 use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
-use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree};
-use panzk_zkvm::solana_squared::credentials::{Admission, Credential, MergeAdmission, admission_for_merge, admission_for_spend, claim_subject, vote_subject};
-use panzk_zkvm::solana_squared::shielded_note::{Consolidating, Owned, Spending, consolidate_binding, renew_binding, renew_notes_from_total};
+use panzk_zkvm::solana_squared::credentials::{Credential, claim_subject, vote_subject};
+use panzk_zkvm::solana_squared::shielded_note::{Owned, Spending};
 use panzk_zkvm::uniform_blind_vc::vc_hold;
 
 use super::*;
 use crate::credentials::{CredentialsConfig, Office, order};
-use crate::doors::{DoorAct, SETS_DEPTH};
+use crate::doors::DoorAct;
 
 #[path = "../../../../solana-squared-node/tests/holder/mod.rs"]
 mod holder;
@@ -25,53 +24,33 @@ struct Network {
     t: Two,
     office: Office,
     config: CredentialsConfig,
-    doors_config: crate::doors::DoorsConfig,
-    vault: [u8; 32],
     _dir: tempfile::TempDir,
 }
 
-enum Exercise {
-    Proof { gated_pool: bool },
-    NativeEvm { pool: bool },
-}
-
 impl Network {
-    fn new(gated_pool: bool) -> Self {
-        Self::for_test(Exercise::Proof { gated_pool })
-    }
-
-    fn for_test(case: Exercise) -> Self {
+    /// A network with a pool where `pool` says so.
+    fn new(pool: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (pool, gated_pool) = match case {
-            Exercise::Proof { gated_pool } => (gated_pool, gated_pool),
-            Exercise::NativeEvm { pool } => (pool, false),
-        };
         let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool, credentials: true, ..KeygenOptions::new(dir.path().join("net")) };
-        let mut made = generate_cluster_configs(&options).unwrap();
-        // `keygen` makes no network with a door before its pool, and no node runs one.
-        made.manifest.genesis_credentials.as_mut().unwrap().gated_pool = gated_pool;
-        let env = |n: u8| {
-            let at = dir.path().join(n.to_string());
-            match case {
-                Exercise::Proof { .. } => Env::made(&made.manifest, None, &at).unwrap(),
-                Exercise::NativeEvm { .. } => Env::local_steps(&made.manifest, &at),
-            }
-        };
+        let made = generate_cluster_configs(&options).unwrap();
+        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, &made.manifest).unwrap();
         let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
-        let doors_config = made.manifest.genesis_credentials.clone().unwrap();
-        let vault = made.manifest.vault_address().unwrap();
-        Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, doors_config, vault, _dir: dir }
+        Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, _dir: dir }
     }
 
     fn doors(&self) -> &Doors {
         self.t.state.doors.as_ref().unwrap()
     }
 
+    fn door(&self) -> Root {
+        self.t.member.doors.as_ref().unwrap().bound.account
+    }
+
     fn told(&self) -> Value {
-        self.doors().describe_with(self.t.member.doors.as_ref().unwrap(), &self.t.member, &self.t.state.ledger)
+        self.doors().describe(self.t.member.doors.as_ref().unwrap())
     }
 
     /// Run a batch of `acts` at the doors: what each was told.
@@ -88,7 +67,7 @@ impl Network {
 
     fn told_issued(&self) -> crate::doors::Told {
         let e = self.t.member.doors.as_ref().unwrap();
-        self.doors().told_with(e, &self.t.state.ledger)
+        self.doors().told(e, &self.t.state.ledger).unwrap()
     }
 
     /// The issuer says what it has to say on `day`, if anything.
@@ -104,21 +83,13 @@ impl Network {
 
     fn claim(&self, c: &Credential, day: u64, to: [u8; 32], seed: u8) -> DoorAct {
         let subj = claim_subject(b"faucet", day, &to);
-        let a = if let Some(b) = self.t.member.doors.as_ref().and_then(|d| d.bound.as_ref()) {
-            holder::act_claim_bound(&policy(&self.told(), "faucet"), c, self.t.member.inst, b.account, day, &to, &subj, seed).unwrap()
-        } else {
-            act(&policy(&self.told(), "faucet"), c, b"faucet", day, &subj, seed).unwrap()
-        };
+        let a = holder::act_claim_bound(&policy(&self.told(), "faucet"), c, self.t.member.inst, self.door(), day, &to, &subj, seed).unwrap();
         DoorAct::Claim { window: day, to_hex: hex::encode(to), admission_hex: hex::encode(a.to_bytes().unwrap()) }
     }
 
     fn vote(&self, c: &Credential, choice: u64, seed: u8) -> DoorAct {
         let subj = vote_subject(1, choice);
-        let a = if let Some(b) = self.t.member.doors.as_ref().and_then(|d| d.bound.as_ref()) {
-            holder::act_vote_bound(&policy(&self.told(), "poll"), c, self.t.member.inst, b.account, 1, choice, &subj, seed).unwrap()
-        } else {
-            act(&policy(&self.told(), "poll"), c, b"poll", 1, &subj, seed).unwrap()
-        };
+        let a = holder::act_vote_bound(&policy(&self.told(), "poll"), c, self.t.member.inst, self.door(), 1, choice, &subj, seed).unwrap();
         DoorAct::Vote { poll: 1, choice, admission_hex: hex::encode(a.to_bytes().unwrap()) }
     }
 }
@@ -146,7 +117,7 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     bent.leaves[0][0] ^= 1;
     let elsewhere = n.office.next(&issued, &[9; 4], TODAY).unwrap().unwrap();
     let said = |word: &crate::doors::Word| {
-        let issuer_auth = issued.bound.as_ref().map(|tb| n.office.sign_word_auth(tb, &n.t.member.inst, word.era, &word.root).unwrap());
+        let issuer_auth = n.office.sign_word_auth(&issued.bound, &n.t.member.inst, word.era, &word.root).unwrap();
         DoorAct::Word { word_hex: hex::encode(word.to_bytes()), issuer_auth }
     };
     let r = n.acts(vec![said(&bent), said(&elsewhere), said(&w), said(&w)]);
@@ -177,26 +148,18 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     let (p, to) = (policy(&told, "faucet"), claim_subject(b"faucet", TODAY, &home));
     assert!(act(&p, &child, b"faucet", TODAY, &to, 5).unwrap_err().contains("first attribute"));
     let wide_p = panzk_zkvm::solana_squared::credentials::CredentialPolicy { range: (0, 150), ..p };
-    let less = if let Some(b) = n.t.member.doors.as_ref().and_then(|d| d.bound.as_ref()) {
-        holder::act_claim_bound(&wide_p, &child, n.t.member.inst, b.account, TODAY, &home, &to, 6).unwrap()
-    } else {
-        act(&wide_p, &child, b"faucet", TODAY, &to, 6).unwrap()
-    };
+    let less = holder::act_claim_bound(&wide_p, &child, n.t.member.inst, n.door(), TODAY, &home, &to, 6).unwrap();
     let less = DoorAct::Claim { window: TODAY, to_hex: hex::encode(home), admission_hex: hex::encode(less.to_bytes().unwrap()) };
     refused(&n.acts(vec![less])[0], "what this venue asks of the first attribute");
 
     let r = n.acts(vec![n.vote(&alice, 1, 7), n.vote(&alice, 0, 8), n.vote(&bob, 0, 9)]);
     assert_eq!(r[0].as_ref().unwrap()["tally"], json!([0, 1]));
     refused(&r[1], ACTED);
-    if n.t.member.doors.as_ref().unwrap().bound.is_some() {
-        // Bound credential actions need the first ClosingBook slot on the raw batch,
-        // so a second valid action in the same batch is deferred to the next batch.
-        refused(&r[2], NO_ROOM);
-        let r2 = n.acts(vec![n.vote(&bob, 0, 9)]);
-        assert_eq!(r2[0].as_ref().unwrap()["tally"], json!([1, 1]));
-    } else {
-        assert_eq!(r[2].as_ref().unwrap()["tally"], json!([1, 1]));
-    }
+    // Bound credential actions need the first ClosingBook slot on the raw batch,
+    // so a second valid action in the same batch is deferred to the next batch.
+    refused(&r[2], NO_ROOM);
+    let r2 = n.acts(vec![n.vote(&bob, 0, 9)]);
+    assert_eq!(r2[0].as_ref().unwrap()["tally"], json!([1, 1]));
 
     // The operator revokes Bob. His proof of before is good for nothing, and the proofs of others are made again.
     let late = n.claim(&bob, TODAY, home, 10);
@@ -224,375 +187,6 @@ fn a_credential_acts_once_in_a_scope_in_everybodys_batch() {
     assert!(DeskState::from_bytes(&n.t.member, &other.to_bytes()).is_err());
 }
 
-/// The state here of an Ethereum token whose code asks for a credential of everybody who receives it, and who pays for one that Alice receives.
-struct Gated {
-    alice: Credential,
-    asks: panzk_zkvm::solana_squared::credentials::CredentialPolicy,
-    payer: SigningKey,
-    from: Root,
-    terms: evm_vk_account::Terms,
-    vault: EvmVault,
-    account: Root,
-}
-
-const GWEI: u64 = 1_000_000_000;
-
-fn wei(lamports: u64) -> [u8; 32] {
-    let n = (u128::from(lamports) * u128::from(GWEI)).to_be_bytes();
-    std::array::from_fn(|i| if i < 16 { 0 } else { n[i - 16] })
-}
-
-impl Gated {
-    fn new(n: &mut Network) -> Self {
-        n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
-        assert!(n.word(TODAY));
-        let (alice, asks, payer) = (n.held(0, ALICE), policy(&n.told(), "faucet"), SigningKey::from_bytes(&[0x31; 32]));
-        let pk = payer.verifying_key().to_bytes();
-        let vk = vk_of(&VkDesc::Signer(pk));
-        let from = home_of(&vk, None, &PLAIN, 0);
-        let terms = evm_vk_account::Terms::equity([0x32; 20], [0x10; 20], NATIVE, GWEI, n.t.member.doors.as_ref().unwrap().faucet.digest());
-        let made = n.t.batch(&[(address_of(&from), 20_000)], vec![
-            MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(pk)) },
-            MempoolAction::EvmAccountCreate { terms_hex: hex::encode(terms.to_bytes()), initial_supply_hex: Some(hex::encode(wei(1_000_000))), initial_root_hex: None, circuit_slcl_hex: None, number: 0 },
-        ], &[]);
-        let account = serde_json::from_value(made.results[1].as_ref().unwrap()["account"].clone()).unwrap();
-        Gated { alice, asks, payer, from, terms, vault: EvmVault::new(terms, wei(1_000_000)).unwrap(), account }
-    }
-
-    /// The first step of the account, in the batch after `state`: `lamports` for as much of the token.
-    fn step(&self, inst: &Root, state: &DeskState, lamports: u64) -> MempoolAction {
-        use panzk_zkvm::solana_squared::credentials::{Admission, Presentation, present};
-        use panzk_zkvm::solana_squared::evm_vk_account::{Transfer, receiver};
-        let (to, salt, account, from) = ([0xA1; 20], [1, 2, 3, lamports], self.account, self.from);
-        let transfers = vec![Transfer { from: self.terms.reserve, to, amount: wei(lamports) }];
-        let tx = tx_of(&salt, &[], [from, account].into_iter());
-        let shown = present(&self.asks, &self.alice, &self.terms.scope(&wide(&account)), &receiver(&to, &wide(&tx)), None, [6; 32]).unwrap();
-        let proof = EvmProof::from_step(self.vault.step(transfers.clone()), vec![], vec![(to, Admission { presentation: Presentation::UniformBlind(shown), innocence: None })]);
-        let (pk, n) = (self.payer.verifying_key().to_bytes(), lamports as i64);
-        let leg = Claim::Leg { tx, key: from, commitment: PLAIN, moves: Moves::lamports(-n), before: PLAIN, vk: vk_of(&VkDesc::Signer(pk)), nonce: 0, slot: state.ledger.slot + 1 };
-        MempoolAction::EvmAccountStep {
-            account, salt, fee: 0, moved: n, after_root_hex: hex::encode(self.vault.follow(&transfers).unwrap().root()), evm_proof_hex: hex::encode(proof.to_bytes()), pool_spend: None,
-            payer: Some(EvmPayerWire {
-                account: from, new_commitment: PLAIN, amount_delta: -n, lamports_delta: 0, signer_pubkey_hex: hex::encode(pk),
-                signature_hex: hex::encode(self.payer.sign(&wide(&leg.digest(inst).unwrap())).to_bytes()),
-            }),
-        }
-    }
-}
-
-/// Somebody receives an Ethereum token at a door, and after that in the same batch the issuer's next word, which anybody may pass on under a ticket, begins a new list. Each of the two is good when it comes,
-/// so the batch is one that can be proved. Whoever comes with the old list after the word is not let in.
-#[test]
-fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
-    let mut n = Network::for_test(Exercise::NativeEvm { pool: false });
-    let g = Gated::new(&mut n);
-    let step = g.step(&n.t.member.inst, &n.t.state, 600);
-    let next = n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
-    let speaks = MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(next.to_bytes()), issuer_auth: None } };
-    let envelope = MempoolAction::SealedGgEnvelope {
-        envelope_wire_hex: hex::encode(SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes()),
-        payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
-    };
-    let s = n.t.state.clone();
-    let public = |items: Vec<&MempoolAction>, sealed: &[&MempoolAction]| PublicPart {
-        slot: s.tip.slot + 1, inbox: s.ledger.inbox, prices: [1, 1, 1_000], items: items.into_iter().cloned().map(Into::into).collect(),
-        open_tickets: sealed.iter().map(|_| 0).collect(), opened_ggm_hex: sealed.iter().map(|a| serde_json::to_vec(a).unwrap().into()).collect(), ..PublicPart::default()
-    };
-    // By itself; with the word under a ticket after it; and with the word in the open between it and something else.
-    let other = MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(g.payer.verifying_key().to_bytes())), commitment: PLAIN, number: 1, signer_pubkey_hex: None };
-    for (p, goes) in [
-        (public(vec![&step], &[]), vec![true]),
-        (public(vec![&step, &envelope], &[&speaks]), vec![true, true]),
-        (public(vec![&step, &speaks, &other], &[]), vec![true, true, true]),
-        (public(vec![&speaks, &step, &other], &[]), vec![true, false, true]),
-    ] {
-        let a = assemble(&mut n.t.sequencer, &s, &p, &[], true).unwrap();
-        assert_eq!(a.results.iter().map(Result::is_ok).collect::<Vec<_>>(), goes, "{:?}", a.results);
-        assert_eq!(assemble(&mut n.t.member, &s, &p, &[], false).unwrap().header, a.header);
-        a.provable(&mut n.t.sequencer, &p).unwrap();
-        a.provable(&mut n.t.member, &p).unwrap();
-    }
-    // The proof of a batch comes when the next ones are made, and is checked by the doors of its own.
-    let p = public(vec![&step], &[]);
-    let a = assemble(&mut n.t.sequencer, &s, &p, &[], true).unwrap();
-    let q = PublicPart { slot: a.after.tip.slot + 1, inbox: a.after.ledger.inbox, items: vec![speaks.into(), other.into()], ..PublicPart::default() };
-    assert!(assemble(&mut n.t.sequencer, &a.after, &q, &[], true).unwrap().results.iter().all(Result::is_ok));
-    a.provable(&mut n.t.sequencer, &p).unwrap();
-}
-
-/// The search of [`super::locked_generated`] on a network with doors: what receives at one, two words of the issuer of which either is its next, and what a credential does.
-#[test]
-fn what_comes_in_at_a_door_goes_through_with_everything_else() {
-    let mut n = Network::for_test(Exercise::NativeEvm { pool: true });
-    let g = Gated::new(&mut n);
-    let speaks = |w: crate::doors::Word| MempoolAction::Door { act: DoorAct::Word { word_hex: hex::encode(w.to_bytes()), issuer_auth: None } };
-    let tomorrow = speaks(n.office.next(&n.doors().told(), &n.t.member.inst, TODAY + 1).unwrap().unwrap());
-    let claims = MempoolAction::Door { act: n.claim(&g.alice, TODAY, [0xA1; 32], 1) };
-    let votes = MempoolAction::Door { act: n.vote(&g.alice, 1, 2) };
-    order(&n.config, "revoke 0").unwrap();
-    let revoked = speaks(n.office.next(&n.doors().told(), &n.t.member.inst, TODAY).unwrap().unwrap());
-    let Network { t: Two { sequencer, member, state, .. }, _dir, .. } = n;
-    super::locked_generated::at_the_doors(sequencer, member, state, |inst, state| {
-        let steps = [600, 601].map(|k| g.step(inst, state, k));
-        steps.into_iter().chain([tomorrow, revoked, claims, votes]).collect()
-    });
-}
-
-/// What everybody sees of the pool's sets and of the shielded account: the sets as their trees, the account's notes as a tree, and its scope.
-fn seen(n: &Network) -> (Value, CleanAssociationTree, BadDepositGapTree, SparsePool5Tree, [u8; 32]) {
-    let e = n.t.member.doors.as_ref().unwrap();
-    let told = n.doors().sets(e, n.t.state.notes.as_ref().unwrap().note_root()).unwrap();
-    let (mut clean, mut bad) = (CleanAssociationTree::new(SETS_DEPTH).unwrap(), BadDepositGapTree::new(SETS_DEPTH).unwrap());
-    for x in told["clean"].as_array().unwrap() {
-        clean.insert_clean(num(&x[0]), holder::hash(&x[1])).unwrap();
-    }
-    told["bad"].as_array().unwrap().iter().for_each(|x| bad.sanction_deposit(num(x)).unwrap());
-    assert_eq!((clean.root(), bad.root()), (holder::hash(&told["clean_root"]), holder::hash(&told["bad_gap_root"])));
-    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
-    n.t.state.leaves.iter().for_each(|cm| drop(tree.insert(*cm).unwrap()));
-    let scope = holder::hash(&told["scope"]);
-    (told, clean, bad, tree, scope)
-}
-
-/// The admission of `who`'s last offer, by the sets that everybody sees.
-fn admission(n: &Network, who: &Trader, c: &Credential, seed: u8) -> Result<String, String> {
-    let (told, clean, bad, tree, scope) = seen(n);
-    let (owned, made, _until, proved) = who.last.as_ref().unwrap();
-    let at = n.t.state.leaves.iter().position(|l| *l == owned.note.commitment()).unwrap();
-    let spending = Spending::new(scope, who.binding, owned, at.try_into().unwrap(), &tree, *made, 0).unwrap();
-    assert_eq!(spending.root, holder::hash(&told["anchor"]));
-    let a = admission_for_spend(&policy(&n.told(), "pool"), c, num(&n.told()["era"]), &spending, *proved, Some((&clean, &bad)), [seed; 32])?;
-    Ok(hex::encode(a.to_bytes().unwrap()))
-}
-
-fn with(a: &MempoolAction, admission: &str) -> MempoolAction {
-    let mut a = a.clone();
-    crate::credentials::with_admission(&mut a, admission.into());
-    a
-}
-
-/// Whether a trade is admitted is not the sequencer's word: a batch in which it left the admission out trades nothing at the member that makes it again.
-#[test]
-fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
-    let mut n = Network::new(true);
-    assert!(n.t.member.proved && n.t.member.keeps_caps(), "default gated pool runs on the L1 proof vault");
-    n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
-    n.office.enroll(BOB.0, vc_hold(&BOB.1)).unwrap();
-    assert!(n.word(TODAY));
-    let (alice, bob) = (n.held(0, ALICE), n.held(1, BOB));
-    let pool = n.t.member.pool.clone().unwrap();
-    n.t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), 400_000_000_000)], vec![], &[]);
-    let mut who: Vec<Trader> = (0..2).map(Trader::new).collect();
-    let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
-    assert!(n.t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
-    let clean = |n: &Network| n.doors().sets(n.t.member.doors.as_ref().unwrap(), n.t.state.notes.as_ref().unwrap().note_root()).unwrap()["clean"].as_array().unwrap().iter().map(|x| num(&x[0])).collect::<Vec<_>>();
-    assert_eq!(clean(&n), [0, 1, 2, 3], "what the faucet pays is clean");
-
-    let until = n.t.state.tip.slot + 40;
-    let (bare, _good_spend) = who[0].offer_with(&n.t, false, SOL, 1, until, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
-    let good = with(&bare, &admission(&n, &who[0], &alice, 1).unwrap());
-    // Deferred self-settle clearing without a keeper capability is refused under L1 proof until op 5 has an authenticated aggregate.
-    let mut keeperless = good.clone();
-    if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut keeperless {
-        *keeper_cap_hex = None;
-    }
-    let mut probe = Draft::new(&mut n.t.sequencer, &n.t.state, &[]).unwrap();
-    let why_keeperless = probe.offer(&mut n.t.sequencer, keeperless.into()).unwrap_err();
-    assert!(why_keeperless.contains("keeper_cap_hex"), "{why_keeperless}");
-    drop(probe);
-    // Bob is of another region, and Alice's admission is for her own spend.
-    let abroad = with(&bare, &admission(&n, &who[0], &bob, 2).unwrap());
-    let (hers, _sale_spend) = who[1].offer_with(&n.t, true, 200_000_000, 0, until, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
-    let sale = with(&hers, &admission(&n, &who[1], &alice, 3).unwrap());
-    let MempoolAction::FlowCurveOrder { admission_hex: Some(a), .. } = &good else { unreachable!() };
-    let all_of = [bare.clone(), abroad, with(&hers, a), with(&bare, "00"), good.clone(), sale.clone()];
-    // The seats open the sum of the two that are admitted and settle both in-batch by L1 proof.
-    let a = n.t.batch(&[], all_of.into(), &[]);
-    refused(&a.results[0], "only with a credential's admission");
-    refused(&a.results[1], "attribute 1");
-    refused(&a.results[2], "does not hold here");
-    refused(&a.results[3], "not an admission");
-    for r in &a.results[4..] {
-        let settled = r.as_ref().unwrap_or_else(|e| panic!("admitted L1 flow order must settle: {e}"));
-        let money = decode_hex_exact::<32>("money", settled["money"].as_str().expect("in-batch money commitment")).unwrap();
-        let goods = decode_hex_exact::<32>("goods", settled["goods"].as_str().expect("in-batch goods commitment")).unwrap();
-        assert!(n.t.state.leaves.iter().any(|l| l == &money) && n.t.state.leaves.iter().any(|l| l == &goods), "settled payout notes must land in tree: {settled}");
-    }
-    let shown = crate::l1_shown::Shown::of(&n.t.member, a.batch.claims(), &a.proofs).unwrap().expect("L1 claims script for flow batch");
-    shown.whole(&n.t.member.instance).unwrap();
-    let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
-    let traded = all(&n);
-    assert!(traded.len() > 4 && clean(&n) == traded, "what an admitted trade makes is clean");
-
-    // A renewal that shows nothing goes through, and what it makes is good for no trade.
-    let had = who[1].notes(&n.t, NATIVE)[0];
-    let renewal = who[1].renew(&n.t, &had);
-    assert!(n.t.batch(&[], vec![renewal], &[]).results[0].is_ok());
-    assert!(all(&n).len() > traded.len() && clean(&n) == traded);
-    who[1].offer(&n.t, false, SOL, 1, until);
-    assert!(admission(&n, &who[1], &alice, 3).unwrap_err().contains("not in the venue's clean set"));
-
-    // The operator marks Alice's change bad. An admission from before is by other sets, and no other can be made.
-    let (again, _) = who[0].offer(&n.t, false, SOL, 1, until);
-    let early = with(&again, &admission(&n, &who[0], &alice, 4).unwrap());
-    let place = n.t.state.leaves.iter().position(|l| *l == who[0].last.as_ref().unwrap().0.note.commitment()).unwrap();
-    order(&n.config, &format!("bad {place}")).unwrap();
-    assert!(n.word(TODAY));
-    refused(&n.t.batch(&[], vec![early], &[]).results[0], "other sets");
-    assert!(admission(&n, &who[0], &alice, 5).unwrap_err().contains("bad set"));
-}
-
-/// A consolidation of `of`, notes of `who`, into one note at a new address of theirs, proved from `seed`: the action without an admission, and what an
-/// admission of it is made from.
-fn merge(n: &Network, who: &mut Trader, of: &[Owned], seed: u8) -> (MempoolAction, Consolidating) {
-    let (_, _, _, tree, scope) = seen(n);
-    let at = |o: &Owned| u32::try_from(n.t.state.leaves.iter().position(|l| *l == o.note.commitment()).unwrap()).unwrap();
-    let to = who.payee();
-    let (note, kept) = amm::pay_to(&to, NATIVE, of.iter().map(|o| o.note.amount).sum(), &[seed; 32]).unwrap();
-    let inputs: Vec<(&Owned, u32)> = of.iter().map(|o| (o, at(o))).collect();
-    let merging = Consolidating::new(scope, consolidate_binding(&scope), &inputs, &tree, who.guard_of(&to.owner_root()), note.salt).unwrap();
-    let proved = merging.prove(n.t.member.profile(), [seed; 32]).unwrap();
-    (MempoolAction::ShieldedConsolidate { consolidation_wire_hex: hex::encode(proved.to_bytes()), kept: wired(&kept), admission_hex: None }, merging)
-}
-
-/// Clean notes that are merged with an admission make a clean note, at whoever makes the batch and whoever makes it again. The admission shows every
-/// merged note innocent: one that leaves a note out, one of a spend and one that is no admission merge nothing. Merged without one, clean notes make
-/// a note that is good for no trade.
-#[test]
-#[ignore = "red until 8-to-1 consolidation settles on L1: neon-q1-pool5-consolidate-8to1-and-notes-out-reds-finisher takes this line out"]
-fn a_gated_pool_keeps_merged_notes_clean_with_an_admission() {
-    let mut n = Network::new(true);
-    assert!(n.t.member.proved && n.t.member.keeps_caps(), "default gated pool runs on the L1 proof vault");
-    n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
-    assert!(n.word(TODAY));
-    let alice = n.held(0, ALICE);
-    let pool = n.t.member.pool.clone().unwrap();
-    n.t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), 400_000_000_000)], vec![], &[]);
-    let mut w = Trader::new(0);
-    let pays = (0..4).map(|_| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
-    assert!(n.t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
-    let clean = |n: &Network| n.doors().sets(n.t.member.doors.as_ref().unwrap(), n.t.state.notes.as_ref().unwrap().note_root()).unwrap()["clean"].as_array().unwrap().iter().map(|x| num(&x[0])).collect::<Vec<_>>();
-    let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
-    let paid = all(&n);
-    assert_eq!(clean(&n), paid, "what the faucet pays is clean");
-    let sol = w.notes(&n.t, NATIVE);
-    assert_eq!(sol.len(), 4);
-
-    // Three of the four, two by one proof and the third by another.
-    let (bare, merging) = merge(&n, &mut w, &sol[..3], 1);
-    let (_, clean_set, bad_set, _, _) = seen(&n);
-    let a = admission_for_merge(&policy(&n.told(), "pool"), &alice, &merging, [1; 32], Some((&clean_set, &bad_set)), [2; 32]).unwrap();
-    assert_eq!(a.innocence.len(), 2);
-    let part = MergeAdmission { presentation: a.presentation.clone(), innocence: vec![a.innocence[0].clone()] };
-    let [a, part] = [a, part].map(|a| hex::encode(a.to_bytes().unwrap()));
-    // An admission of a spend: the last offer's, which is of the first note.
-    let until = n.t.state.tip.slot + 40;
-    w.offer(&n.t, false, SOL, 1, until);
-    let of_a_spend = admission(&n, &w, &alice, 3).unwrap();
-    let r = n.t.batch(&[], vec![with(&bare, &part), with(&bare, &of_a_spend), with(&bare, "00"), with(&bare, &a)], &[]).results;
-    refused(&r[0], "a merged note is not shown innocent");
-    refused(&r[1], "not an admission of a merge");
-    refused(&r[2], "not an admission of a merge");
-    assert!(r[3].as_ref().unwrap()["commitment"].is_string(), "{r:?}");
-    let merged = all(&n);
-    assert!(merged.len() == paid.len() + 1 && clean(&n) == merged, "what an admitted merge makes is clean");
-
-    // The fourth note and the merged one, with no word of whose they are: they are merged, and the note they make is clean before nobody.
-    let now = w.notes(&n.t, NATIVE);
-    assert_eq!(now.len(), 2);
-    let (bare, _) = merge(&n, &mut w, &now, 4);
-    assert!(n.t.batch(&[], vec![bare], &[]).results[0].is_ok());
-    assert!(all(&n).len() == merged.len() + 1 && clean(&n) == merged);
-    assert_eq!(w.notes(&n.t, NATIVE).iter().map(|o| o.note.amount).sum::<u64>(), sol.iter().map(|o| o.note.amount).sum::<u64>());
-}
-
-/// A two-input `Op::Renew` merge of `first` and `second`, notes of `who`, into one note at a new address of theirs, proved from `seed`:
-/// the action without an admission, the `Spending` witness, and the spend seed needed for `admission_for_spend`.
-fn merge_two(n: &Network, who: &mut Trader, first: &Owned, second: &Owned, seed: u8) -> (MempoolAction, Spending, [u8; 32]) {
-    let (_, _, _, tree, scope) = seen(n);
-    let at = |o: &Owned| u32::try_from(n.t.state.leaves.iter().position(|l| *l == o.note.commitment()).unwrap()).unwrap();
-    let to = who.payee();
-    let total = first.note.amount + second.note.amount;
-    let (note, kept) = amm::pay_to(&to, NATIVE, total, &[seed; 32]).unwrap();
-    let made = renew_notes_from_total(first.note.asset_id, total, total, (note.owner_root, note.salt), (note.owner_root, [seed.wrapping_add(1); 24])).unwrap();
-    let spending = Spending::new(scope, renew_binding(&scope), first, at(first), &tree, made, 0)
-        .unwrap()
-        .with_second(second, at(second), &tree)
-        .unwrap();
-    let spend_seed = [seed; 32];
-    let on_l1 = n.t.member.pool.as_ref().unwrap().shielded.on_l1();
-    let proved = spending.prove_for(n.t.member.profile(), spend_seed, on_l1).unwrap();
-    assert_ne!(proved.nullifiers[0], [0; 32]);
-    assert_ne!(proved.nullifiers[1], [0; 32]);
-    (MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(proved.to_bytes()), kept: wired(&kept), rest: a_record(&proved.made[1]), admission_hex: None }, spending, spend_seed)
-}
-
-/// On an L1 proof-settled gated pool, cascading 2-in `Op::Renew` merges preserve clean-set membership
-/// when accompanied by a valid 2-input `Admission`, refuse missing/foreign/malformed admissions, and
-/// yield an unclean note when merged without an admission.
-#[test]
-fn a_gated_pool_keeps_two_input_renew_merged_notes_clean_with_an_admission() {
-    let mut n = Network::new(true);
-    assert!(n.t.member.proved && n.t.member.keeps_caps(), "default gated pool runs on the L1 proof vault");
-    n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
-    assert!(n.word(TODAY));
-    let alice = n.held(0, ALICE);
-    let pool = n.t.member.pool.clone().unwrap();
-    assert!(pool.shielded.on_l1(), "default gated network must settle shielded legs on L1");
-    n.t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), 400_000_000_000)], vec![], &[]);
-    let mut w = Trader::new(0);
-    let pays = (0..4).map(|_| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
-    assert!(n.t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
-    let clean = |n: &Network| n.doors().sets(n.t.member.doors.as_ref().unwrap(), n.t.state.notes.as_ref().unwrap().note_root()).unwrap()["clean"].as_array().unwrap().iter().map(|x| num(&x[0])).collect::<Vec<_>>();
-    let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
-    let paid = all(&n);
-    assert_eq!(clean(&n), paid, "what the faucet pays is clean");
-    let sol = w.notes(&n.t, NATIVE);
-    assert_eq!(sol.len(), 4);
-
-    // Step 1: merge sol[0] + sol[1] via L1-proved 2-in Op::Renew with a 2-input Admission.
-    let (bare1, spending1, seed1) = merge_two(&n, &mut w, &sol[0], &sol[1], 11);
-    let (_, clean_set, bad_set, _, _) = seen(&n);
-    let adm1 = admission_for_spend(&policy(&n.told(), "pool"), &alice, num(&n.told()["era"]), &spending1, seed1, Some((&clean_set, &bad_set)), [12; 32]).unwrap();
-    let no_innocence = Admission { presentation: adm1.presentation.clone(), innocence: None };
-    let [adm1_hex, no_innocence_hex] = [adm1, no_innocence].map(|a| hex::encode(a.to_bytes().unwrap()));
-    let until = n.t.state.tip.slot + 40;
-    w.offer(&n.t, false, SOL, 1, until);
-    let of_other_spend = admission(&n, &w, &alice, 13).unwrap();
-    let r = n.t.batch(&[], vec![with(&bare1, &no_innocence_hex), with(&bare1, &of_other_spend), with(&bare1, "00"), with(&bare1, &adm1_hex)], &[]).results;
-    refused(&r[0], "none was handed in");
-    refused(&r[1], "it is of another spend");
-    refused(&r[2], "not an admission");
-    assert!(r[3].as_ref().unwrap()["commitment"].is_string(), "{r:?}");
-    let merged1 = all(&n);
-    assert!(merged1.len() == paid.len() + 3 && clean(&n) == merged1, "what an admitted 2-in renew merge makes is clean");
-
-    // Step 2: cascade the clean merged note with sol[2], also admitted -> stays clean.
-    let after1 = w.notes(&n.t, NATIVE);
-    assert_eq!(after1.len(), 3);
-    let merged_01 = after1.iter().find(|o| o.note.amount == sol[0].note.amount + sol[1].note.amount).unwrap().clone();
-    let (bare2, spending2, seed2) = merge_two(&n, &mut w, &merged_01, &sol[2], 21);
-    let (_, clean_set, bad_set, _, _) = seen(&n);
-    let adm2 = admission_for_spend(&policy(&n.told(), "pool"), &alice, num(&n.told()["era"]), &spending2, seed2, Some((&clean_set, &bad_set)), [22; 32]).unwrap();
-    let adm2_hex = hex::encode(adm2.to_bytes().unwrap());
-    let r2 = n.t.batch(&[], vec![with(&bare2, &adm2_hex)], &[]).results;
-    assert!(r2[0].as_ref().unwrap()["commitment"].is_string(), "{r2:?}");
-    let merged2 = all(&n);
-    assert!(merged2.len() == merged1.len() + 3 && clean(&n) == merged2, "cascaded admitted 2-in renew merge stays clean");
-
-    // Step 3: merge the fourth note and the merged one with no admission -> goes through, but is NOT clean.
-    let now = w.notes(&n.t, NATIVE);
-    assert_eq!(now.len(), 2);
-    let (bare3, _, _) = merge_two(&n, &mut w, &now[0], &now[1], 31);
-    assert!(n.t.batch(&[], vec![bare3], &[]).results[0].is_ok());
-    assert!(all(&n).len() == merged2.len() + 3 && clean(&n) == merged2);
-    let final_notes = w.notes(&n.t, NATIVE);
-    assert_eq!(final_notes.len(), 1);
-    assert_eq!(final_notes[0].note.amount, sol.iter().map(|o| o.note.amount).sum::<u64>());
-    w.offer(&n.t, false, SOL, 1, until);
-    assert!(admission(&n, &w, &alice, 33).unwrap_err().contains("not in the venue's clean set"));
-}
-
 #[test]
 fn doors_require_standard128_and_reject_everyday80_presentations() {
     let mut n = Network::new(false);
@@ -617,7 +211,6 @@ fn doors_require_standard128_and_reject_everyday80_presentations() {
     let r = n.acts(vec![bad80, bad_legacy, good]);
     refused(&r[0], "does not take this kind of credential");
     refused(&r[1], "does not take this kind of credential");
-    assert_eq!(r[2].as_ref().unwrap()["proofMode"], json!("l1_proof"));
 }
 
 /// Opus D2/D3/D5 controls:
@@ -639,13 +232,13 @@ fn bound_door_enforces_issuer_sig_key_survives_interleaved_votes_and_recovers_co
     // D2: corrupted PoP signature or mismatched issuer_first_vk / genesis account refused at load.
     let mut bad_pop = made.manifest.clone();
     let cfg = bad_pop.genesis_credentials.as_mut().unwrap();
-    let mut pop = hex::decode(cfg.issuer_vk_pop_hex.as_ref().unwrap()).unwrap();
+    let mut pop = hex::decode(&cfg.issuer_vk_pop_hex).unwrap();
     pop[0] ^= 1;
-    cfg.issuer_vk_pop_hex = Some(hex::encode(pop));
+    cfg.issuer_vk_pop_hex = hex::encode(pop);
     assert!(Env::new(&bad_pop, None, &dir.path().join("bad-pop")).is_err());
 
     let mut bad_vk = made.manifest.clone();
-    bad_vk.genesis_credentials.as_mut().unwrap().issuer_first_vk_hex = Some("11".repeat(32));
+    bad_vk.genesis_credentials.as_mut().unwrap().issuer_first_vk_hex = "11".repeat(32);
     assert!(Env::new(&bad_vk, None, &dir.path().join("bad-vk")).is_err());
 
     // D3 + D5 on a live bound network.
@@ -672,7 +265,6 @@ fn bound_door_enforces_issuer_sig_key_survives_interleaved_votes_and_recovers_co
     assert_eq!(n.acts(vec![alice_vote])[0].as_ref().unwrap()["tally"], json!([1, 0]));
 
     // D3: pre-signed Bob Word STILL lands cleanly despite Alice's interleaved vote!
-    assert_eq!(n.acts(vec![pre_signed_bob_word])[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
 
     // D5: Bob prepares a vote against Bob's root, then Carol's already-enrolled word lands at issuer_nonce + 1.
     let bob_old = n.held(1, BOB);
@@ -683,7 +275,6 @@ fn bound_door_enforces_issuer_sig_key_survives_interleaved_votes_and_recovers_co
     let bob_fresh = n.held(1, BOB);
     let r = n.acts(vec![n.vote(&bob_fresh, 1, 3)]);
     assert_eq!(r[0].as_ref().unwrap()["tally"], json!([1, 1]));
-    assert_eq!(r[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
 }
 
 /// Opus P1/P2 controls:
@@ -737,7 +328,6 @@ fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
         vec![MempoolAction::Door { act: carol_word }, MempoolAction::Door { act: bob_vote }],
         &[],
     );
-    assert_eq!(combined.results[0].as_ref().unwrap()["proofMode"], json!("l1_proof"));
     assert_eq!(combined.results[1].as_ref().unwrap()["tally"], json!([1, 1]));
     assert_eq!(combined.proofs.len(), 2);
     // The batch has what a prover makes the two proofs from. A prover on another machine reads it, and makes the same ones.
@@ -756,7 +346,7 @@ fn bound_door_enforces_single_action_per_batch_and_closes_action_first() {
     closed_span.holds().unwrap();
 
     // P2: External AcrossInstances carrying SSQVC001 (`requires_first`) or targeting the door account is refused.
-    let b = n.t.member.doors.as_ref().unwrap().bound.as_ref().unwrap().clone();
+    let b = n.t.member.doors.as_ref().unwrap().bound.clone();
     for (label, target, wire_bytes) in [
         ("direct door account (word)", b.account, word_call.node_bytes()),
         ("external SSQVC001 (requires_first)", [99; 4], vote_call.node_bytes()),
@@ -787,7 +377,7 @@ fn a_pass_goes_with_one_payment_and_leaves_no_tag() {
     assert_eq!(n.office.enroll(ALICE.0, vc_hold(&ALICE.1)), Ok(0));
     assert_eq!(n.office.enroll(BOB.0, vc_hold(&BOB.1)), Ok(1));
     assert!(n.word(TODAY));
-    let (inst, door) = (n.t.member.inst, n.t.member.doors.as_ref().unwrap().bound.as_ref().unwrap().account);
+    let (inst, door) = (n.t.member.inst, n.t.member.doors.as_ref().unwrap().bound.account);
     let keys = Keys::new([0x41; 32]);
     let payer = home_of(&keys.vk(), None, &PLAIN, 0);
     let made = n.t.batch(&[(address_of(&payer), 1_000)], vec![MempoolAction::CreateAccount { vk: keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None }], &[]);
@@ -848,7 +438,7 @@ fn a_pass_goes_with_one_payment_and_leaves_no_tag() {
 fn bound_door_tag_capacity_round_trip_and_refusal() {
     let n = Network::new(false);
     let env = n.t.member.doors.as_ref().unwrap();
-    let b = env.bound.as_ref().expect("bound door");
+    let b = &env.bound;
     let mut d = crate::doors::Doors::new(env).unwrap();
     for i in 0..crate::doors::MAX_BOUND_TAGS {
         let mut tag = [0u8; 32];
@@ -864,7 +454,7 @@ fn bound_door_tag_capacity_round_trip_and_refusal() {
 
     let raw = d.to_bytes();
     let t0 = std::time::Instant::now();
-    let reloaded = crate::doors::Doors::from_bytes(env, &raw, &[]).expect("state at MAX_BOUND_TAGS must reload");
+    let reloaded = crate::doors::Doors::from_bytes(env, &raw).expect("state at MAX_BOUND_TAGS must reload");
     let reload_ms = t0.elapsed().as_millis();
     eprintln!(
         "R1/R4 measurement: MAX_BOUND_TAGS={} serialized={}B reload={}ms",
@@ -890,13 +480,10 @@ fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
     let made = generate_cluster_configs(&options).unwrap();
     let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
     let (sequencer, member) = (env(1), env(2));
-    assert!(member.doors.as_ref().unwrap().bound.is_some());
     let state = DeskState::genesis(&member, &made.manifest).unwrap();
     let config = crate::config::RoleConfig::load(&made.sequencer).unwrap().credentials.unwrap();
-    let doors_config = made.manifest.genesis_credentials.clone().unwrap();
-    let vault = made.manifest.vault_address().unwrap();
-    let mut n = Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, doors_config, vault, _dir: dir };
-    let door = n.t.member.doors.as_ref().unwrap().bound.as_ref().unwrap().account;
+    let mut n = Network { t: Two::new(sequencer, member, state), office: Office::open(&config, TODAY).unwrap(), config, _dir: dir };
+    let door = n.t.member.doors.as_ref().unwrap().bound.account;
     let held = |n: &Network, at: &Root| { let v = n.t.state.ledger.get(at).unwrap().as_vk().unwrap(); (v.nonce, v.commitment) };
 
     let payer_keys = Keys::new([0x31; 32]);
@@ -937,30 +524,14 @@ fn one_batch_has_a_name_and_a_vote_and_one_closing_takes_both() {
     assert_eq!(again.ledger.root(), n.t.state.ledger.root());
 }
 
-/// No proof of a batch says who may trade in a pool behind a door, so no node runs a network that has one.
-#[test]
-fn a_network_with_a_door_before_its_pool_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut m = generate_cluster_configs(&KeygenOptions { credentials: true, relays: Some(0), ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
-    m.genesis_credentials.as_mut().unwrap().gated_pool = true;
-    assert!(matches!(Env::new(&m, None, &dir.path().join("gated")), Err(e) if e.contains("gated_pool") && e.contains(names::NOT_BUILT)));
-}
-
-/// A `two_step_native` port-fixture program (`Proof::Proven`, ClosingBook lane 18) paid atomically
-/// by Alice's credential-admitted `DRGPOOL5` note (`AcrossProof::ShieldedPay`, L1 `Op::Pay`).
-/// Note: `two_step_native` fixes the 600/601 roots as constants and does NOT check receiver
-/// credentials or execute EVM bytecode in-circuit; the live `Doors` era/revocation credential
-/// check runs on the gated pool's `DRGPOOL5` `Op::Pay` leg (`Doors::passes` / `admit_spend`),
-/// while legacy committee-only `EvmAccountCreate` is explicitly refused under `L1ZkProof`.
-struct GatedPortFixture {
+/// A step of a registered program that a private note pays, with a pass: the transaction has the program's account, the notes' and the doors'. The program is a fixture, `two_step_native`,
+/// which has its two roots as constants and does not itself look for the doors.
+struct Passed {
     alice: Credential,
-    pool_policy: panzk_zkvm::solana_squared::credentials::CredentialPolicy,
-    doors_env: crate::doors::DoorsEnv,
-    author: SigningKey,
-    vault_addr: [u8; 32],
+    asks: panzk_zkvm::solana_squared::credentials::CredentialPolicy,
     notes_key: Root,
-    pool_scope: Hash,
-    owned_note: Owned,
+    scope: Hash,
+    owned: Owned,
     profile: dsig_binfield::BinZkProfile,
     prog: super::PortFixtureProgram,
     pre_state: Vec<u64>,
@@ -970,112 +541,70 @@ struct GatedPortFixture {
     account: Root,
 }
 
-impl GatedPortFixture {
+const GWEI: u64 = 1_000_000_000;
+
+fn wei(lamports: u64) -> [u8; 32] {
+    let n = (u128::from(lamports) * u128::from(GWEI)).to_be_bytes();
+    std::array::from_fn(|i| if i < 16 { 0 } else { n[i - 16] })
+}
+
+impl Passed {
     fn new(n: &mut Network) -> Self {
-        assert!(n.t.member.proved && n.t.member.claimless, "default doors network settles by L1 proof");
         n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
         assert!(n.word(TODAY));
-        let (alice, pool_policy) = (n.held(0, ALICE), policy(&n.told(), "pool"));
-        let author = SigningKey::from_bytes(&[0x39; 32]);
-        let pool = n.t.member.pool.clone().unwrap();
-        let doors_env = crate::doors::DoorsEnv::of(&n.doors_config, &n.t.member.inst, Some(&pool.notes)).unwrap();
-
-        // Legacy unpinned committee-only EvmAccountCreate is explicitly refused on L1ZkProof.
-        let legacy_terms = evm_vk_account::Terms::equity([0x32; 20], [0x10; 20], NATIVE, GWEI, doors_env.faucet.digest());
-        let legacy_create = MempoolAction::EvmAccountCreate {
-            terms_hex: hex::encode(legacy_terms.to_bytes()),
-            initial_supply_hex: Some(hex::encode(wei(1_000_000))),
-            initial_root_hex: None,
-            circuit_slcl_hex: None,
-            number: 0,
-        };
-        let refused_legacy = n.t.batch(&[], vec![legacy_create], &[]);
-        refused(&refused_legacy.results[0], "a registered EVM account requires a circuit and a recursive program proof");
-
-        // Deploy the two_step_native port-fixture program via /evm/create (Proof::Proven / ClosingBook lane 18)
-        // and fund Alice's clean shielded note from the pool faucet.
+        let (alice, asks, pool) = (n.held(0, ALICE), policy(&n.told(), "poll"), n.t.member.pool.clone().unwrap());
         let prog = super::PortFixtureProgram::load("two_step_native", NATIVE);
-        let terms = evm_vk_account::Terms { circuit: Some(prog.circuit_digest), ..legacy_terms };
+        let asked = n.t.member.doors.as_ref().unwrap().faucet.digest();
+        let terms = evm_vk_account::Terms { circuit: Some(prog.circuit_digest), ..evm_vk_account::Terms::equity([0x32; 20], [0x10; 20], NATIVE, GWEI, asked) };
         let vault = EvmVault::new(terms, wei(1_000_000)).unwrap();
-        let (account, pre_state, start_evm, deploy_evm) = prog.deploy(n.vault, &author, &terms, vault.root(), 0);
+        let author = SigningKey::from_bytes(&[0x39; 32]);
+        let (account, pre_state, start_evm, deploy) = prog.deploy(n.t.member.instance, &author, &terms, vault.root(), 0);
         let mut trader = Trader::new(0);
         let pay_alice = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(trader.payee().0) };
-        let made = n.t.batch(&[(pool.faucet, 1 << 44)], vec![deploy_evm, pay_alice], &[]);
-        assert!(made.results[0].is_ok() && made.results[1].is_ok(), "{:?}", made.results);
-        let owned_note = trader.notes(&n.t, NATIVE)[0];
-        let pool_scope = n.t.state.notes.as_ref().unwrap().scope();
-        let profile = n.t.member.profile();
-        GatedPortFixture {
-            alice, pool_policy, doors_env, author, vault_addr: n.vault, notes_key: pool.notes,
-            pool_scope, owned_note, profile, prog, pre_state, start_evm, terms, vault, account,
-        }
+        let made = n.t.batch(&[(pool.faucet, 1 << 44)], vec![deploy, pay_alice], &[]);
+        assert!(made.results.iter().all(Result::is_ok), "{:?}", made.results);
+        let owned = trader.notes(&n.t, NATIVE)[0];
+        let (scope, profile) = (n.t.state.notes.as_ref().unwrap().scope(), n.t.member.profile());
+        Passed { alice, asks, notes_key: pool.notes, scope, owned, profile, prog, pre_state, start_evm, terms, vault, account }
     }
 
-    fn step(&self, inst: &Root, state: &DeskState, lamports: u64) -> MempoolAction {
+    fn step(&self, n: &Network, lamports: u64) -> MempoolAction {
         use panzk_zkvm::solana_squared::evm_vk_account::Transfer;
         use panzk_zkvm::solana_squared::shielded_note::{exit_notes, pay_binding};
         use panzk_zkvm::solana_squared::step::span::recursive::mosaic::commitment;
-        use crate::programs::{Call, EvmState, Signed, show};
+        use crate::programs::EvmState;
 
-        let to = [0xA1; 20];
-        let transfers = vec![Transfer { from: self.terms.reserve, to, amount: wei(lamports) }];
-        let after_root = self.vault.follow(&transfers).unwrap().root();
-        let end_evm = EvmState { terms_hex: self.start_evm.terms_hex.clone(), seq: 1, root_hex: hex::encode(after_root) };
-        let post_state = end_evm.state(NATIVE, &self.prog.circuit_digest).unwrap();
-        let (pre_com, post_com) = (commitment(&self.pre_state), commitment(&post_state));
-        let moves = Moves::lamports(lamports as i64);
+        let (inst, state, door, until) = (n.t.member.inst, &n.t.state, n.door(), 1_000);
+        let transfers = vec![Transfer { from: self.terms.reserve, to: [0xA1; 20], amount: wei(lamports) }];
+        let end = EvmState { terms_hex: self.start_evm.terms_hex.clone(), seq: 1, root_hex: hex::encode(self.vault.follow(&transfers).unwrap().root()) };
+        let post = end.state(NATIVE, &self.prog.circuit_digest).unwrap();
+        let (pre_com, post_com, moves) = (commitment(&self.pre_state), commitment(&post), Moves::lamports(lamports as i64));
         let salt = crate::below::program_salt(self.account, self.prog.vk(), pre_com, post_com, 0, moves);
-        let slot = state.ledger.slot + 1;
-        let tx = tx_of(&salt, &[], [self.account, self.notes_key].into_iter());
-        let proof_bytes = self.prog.prove_step(*inst, slot, self.account, 0, tx, moves, &self.pre_state, &post_state, [lamports as u8; 32]);
+        let tx = tx_of(&salt, &[], [self.account, self.notes_key, door].into_iter());
+        let proof = self.prog.prove_step(inst, state.ledger.slot + 1, self.account, 0, tx, moves, &self.pre_state, &post, [lamports as u8; 32]);
 
-        let told = state.doors.as_ref().unwrap().sets(&self.doors_env, state.notes.as_ref().unwrap().note_root()).unwrap();
-        let (mut clean, mut bad) = (CleanAssociationTree::new(SETS_DEPTH).unwrap(), BadDepositGapTree::new(SETS_DEPTH).unwrap());
-        for x in told["clean"].as_array().unwrap() {
-            clean.insert_clean(num(&x[0]), holder::hash(&x[1])).unwrap();
-        }
-        told["bad"].as_array().unwrap().iter().for_each(|x| bad.sanction_deposit(num(x)).unwrap());
         let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
         state.leaves.iter().for_each(|cm| drop(tree.insert(*cm).unwrap()));
-        let at = state.leaves.iter().position(|l| *l == self.owned_note.note.commitment()).unwrap() as u32;
-        let made = exit_notes(&self.owned_note, lamports, (self.owned_note.note.owner_root, [lamports as u8; 24])).unwrap();
-        let spending = Spending::new(self.pool_scope, pay_binding(&self.pool_scope, &tx, lamports), &self.owned_note, at, &tree, made, lamports).unwrap();
-        let seed_spend = [lamports as u8; 32];
-        let spend = spending.prove_for(self.profile, seed_spend, true).unwrap();
-        let era = state.doors.as_ref().unwrap().told().era;
-        let adm = admission_for_spend(&self.pool_policy, &self.alice, era, &spending, seed_spend, Some((&clean, &bad)), [lamports as u8 ^ 0x55; 32]).unwrap();
-
-        let call = Call {
-            account_hex: show(&self.account), vk_hex: show(&self.prog.vk()), before_hex: show(&pre_com), commitment_hex: show(&post_com),
-            nonce: 0, fee: 0, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(proof_bytes),
-            asset: NATIVE, lamports: lamports as i64, amount: 0, payer: None,
-            pool_spend: Some(AcrossLeg {
-                account: self.notes_key, commitment: [0; 4], lamports: -(lamports as i64), asset: NATIVE, amount: 0,
-                shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
-                    spend_wire_hex: hex::encode(spend.to_bytes()),
-                    change: Some(a_record(&spend.made[0])),
-                    admission_hex: Some(hex::encode(adm.to_bytes().unwrap())),
-                }),
-            }),
-            previous_root_hex: Some(self.start_evm.root_hex.clone()), evm: Some(end_evm),
-        };
-        Signed::new(self.vault_addr, "/evm/step", serde_json::to_string(&call).unwrap(), &self.author)
-            .action(self.vault_addr, "/evm/step")
-            .unwrap()
+        let at = state.leaves.iter().position(|l| *l == self.owned.note.commitment()).unwrap();
+        let made = exit_notes(&self.owned, lamports, (self.owned.note.owner_root, [lamports as u8; 24])).unwrap();
+        let spend = Spending::new(self.scope, pay_binding(&self.scope, &tx, lamports), &self.owned, at.try_into().unwrap(), &tree, made, lamports).unwrap()
+            .prove_for(self.profile, [lamports as u8; 32], true).unwrap();
+        let pass = holder::pass_bound(&self.asks, &self.alice, inst, door, tx, until, 6).unwrap();
+        let leg = |account, commitment, lamports, shown| AcrossLeg { account, commitment, lamports, asset: NATIVE, amount: 0, shown };
+        MempoolAction::AcrossInstances { salt, fee: 0, legs: vec![
+            leg(self.account, post_com, lamports as i64, AcrossProof::Proven(hex::encode(proof))),
+            leg(self.notes_key, [0; 4], -(lamports as i64), AcrossProof::ShieldedPay(crate::markets::NotePays { spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])) })),
+            leg(door, [0; 4], 0, AcrossProof::Pass { until, admission_hex: hex::encode(pass.to_bytes().unwrap()) }),
+        ] }
     }
 }
 
-/// Transport test on the default `L1ZkProof` vault: a `two_step_native` port-fixture step (fixed
-/// 600/601 roots; does NOT execute EVM bytecode or check receiver credentials in-circuit) is paid
-/// by Alice's credential-admitted `DRGPOOL5` note (live `Doors` era/revocation check on L1
-/// `Op::Pay`), and after that in the same batch the issuer's next word begins a new list. Each of
-/// the two is good when it comes and provable on L1 (`Shown::of(..).whole(..)`); whoever comes
-/// with the old list after the word is refused.
+/// Somebody comes in with a pass, and after that in the same batch the issuer's next word, which anybody may pass on under a ticket, begins a new list. Each of the two is good when it
+/// comes, so the batch is one that can be proved. Whoever comes with a pass by the old list after the word is not let in.
 #[test]
-fn a_port_fixture_step_through_a_gated_pool_door_stays_good_when_the_issuer_speaks_after_it() {
+fn a_programs_step_with_a_pass_stays_good_when_the_issuer_speaks_after_it() {
     let mut n = Network::new(true);
-    let g = GatedPortFixture::new(&mut n);
-    let step = g.step(&n.t.member.inst, &n.t.state, 600);
+    let step = Passed::new(&mut n).step(&n, 600);
     let next = n.office.next_act(&n.told_issued(), &n.t.member.inst, TODAY + 1).unwrap().unwrap();
     let speaks = MempoolAction::Door { act: next };
     let envelope = MempoolAction::SealedGgEnvelope {

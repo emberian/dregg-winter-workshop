@@ -2,7 +2,7 @@
 //! Optional collection at the HTTP node. Only /swap/keeper enters here. Strip
 //! the opening before submitting the ordinary encrypted order. In a later
 //! batch submit the same proof as the owner, without changing the clearing.
-use super::{MempoolAction, NetworkManifest, Reply, RpcRequest, Server, StatusCode, admitted, aside, flow_self_settle_action, parse, refuse, set, swap_action};
+use super::{MempoolAction, NetworkManifest, Reply, RpcRequest, Server, StatusCode, aside, flow_self_settle_action, parse, refuse, set, swap_action};
 use crate::{book::PoolEnv, config::write_private, flow_claim};
 use panzk_zkvm::solana_squared::{flow_keeper::KeeperFillCap, shielded_amm};
 use serde::{Deserialize, Serialize};
@@ -126,7 +126,7 @@ impl Server {
         let job = Job { opening, payout: order["payout"].clone(), until };
         let cm = job.escrow(&collector.pool).map_err(bad)?;
         let stripped = serde_json::to_vec(&order).map_err(|e| bad(e.to_string()))?;
-        let action = admitted(&stripped, |b| parse(b).map(swap_action)).map_err(bad)?;
+        let action = parse(&stripped).map(swap_action).map_err(bad)?;
         let MempoolAction::FlowCurveOrder { payout, spend_wire_hex, keeper_cap_hex: None, .. } = &action else {
             return Err(bad("expected a private order".into()));
         };

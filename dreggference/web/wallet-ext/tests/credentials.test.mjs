@@ -35,7 +35,7 @@ function played({ own = false, refused = null } = {}) {
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
     if (init.body) seen.bodies.push([path, JSON.parse(init.body)]);
-    const ok = { "/credentials": { issuer: ISSUER, schema: "7" }, "/credentials/tree": tree, "/credentials/enroll": { slot: "0", era: "40" }, "/credentials/sets": { depth: 6, clean: [["1", "02"]], bad: ["3"], clean_root: "c", bad_gap_root: "b", scope: "s", anchor: "a" } }[path];
+    const ok = { "/credentials": { issuer: ISSUER, schema: "7" }, "/credentials/tree": tree, "/credentials/enroll": { slot: "0", era: "40" } }[path];
     return new Response(JSON.stringify({ ok }));
   };
   return { wallet, kept, seen };
@@ -104,17 +104,6 @@ test("a site has a credential kept and shown, and never reads it", async () => {
   // A site gives no credential of its own, and cannot reach a presentation around its own permission.
   await assert.rejects(wallet.serve(site, { method: "sign", account: "me", request: { present: { policy: policyOf(ISSUER, asked), act } } }), /Not a request/);
   await assert.rejects(wallet.serve(site, { method: "present", policy: { ...policyOf(ISSUER, asked), issuer: "cd".repeat(1312) }, act }), /no credential of the issuer/);
-  // A note taken back at a venue: the site names the policy, and the wallet adds the credential and the sets it asked the node for.
-  const taken = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedRenew: { gate: { ...policyOf(ISSUER, asked), association: 6 } } } });
-  assert.deepEqual([taken.spend, taken.admission], ["0909", "07"]);
-  const { gate } = seen.calls.findLast(c => c.authorize).authorize.request.shieldedRenew;
-  assert.deepEqual([gate.credential.attrs, gate.sets], [attrs, { depth: 6, clean: [["1", "02"]], bad: ["3"] }]);
-  // A private payment to somebody is asked and shown in the same way.
-  const paid = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedPay: { to: "0a", lamports: "5", gate: { ...policyOf(ISSUER, asked), association: 6 } } } });
-  const pays = seen.calls.findLast(c => c.authorize).authorize.request.shieldedPay;
-  assert.deepEqual([paid.spend, paid.admission, pays.to, pays.lamports, pays.gate.credential.attrs], ["0909", "07", "0a", "5", attrs]);
-  const plain = await wallet.serve(site, { method: "sign", account: "me", request: { shieldedRenew: {} } });
-  assert.deepEqual([plain.spend.length, "admission" in plain], [22, false]);
 });
 
 test("only the wallet's own page is told why a credential does not do", async () => {

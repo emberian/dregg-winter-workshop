@@ -427,7 +427,7 @@ fn round_trip(token_order: bool) {
 
     let (to, lamports, fee) = ([0x51; 32], 20_000_000, 50_000);
     let (x, change, owned) = spend(&owned, exit_binding(&scope, &key_of(&to), lamports, fee), lamports + fee, 21);
-    save(&orders.join("exit.json"), &Intent::Cashout { to, lamports, fee, spend_wire_hex: hex::encode(&x), change: Some(change), admission_hex: None });
+    save(&orders.join("exit.json"), &Intent::Cashout { to, lamports, fee, spend_wire_hex: hex::encode(&x), change: Some(change) });
     wait("solver reimbursement", || (balance(payee) > before + request.amount / 2).then_some(()));
     let exit_path = state.join(format!("{}.exit", hex::encode(H.keccak256(&x))));
     let seq = wait("published exit journal", || fs::read(&exit_path).ok());
@@ -457,7 +457,7 @@ fn round_trip(token_order: bool) {
         let salt: Root = [i.into(), 0, 0, 0];
         let tx = tx_of(&salt, &[], [notes, t.address()].into_iter());
         let (x, change, next) = spend(owned, pay_binding(&scope, &tx, lamports + fee), lamports + fee, i + 1);
-        let pays = NotePays { spend_wire_hex: hex::encode(x), change: Some(change), admission_hex: None };
+        let pays = NotePays { spend_wire_hex: hex::encode(x), change: Some(change) };
         submit(&MempoolAction::ReverseOrderFund { terms_hex: hex::encode(t.to_bytes()), salt, pays, fee });
         // The answer is a promise of the sequencer. Whoever pays goes by the certified batch.
         wait("lamports locked in a certified batch", || stage(&t, Stage::Funded).then_some(()));

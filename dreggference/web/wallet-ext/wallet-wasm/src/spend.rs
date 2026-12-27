@@ -25,8 +25,6 @@ use crate::engine::shielded_note::{
     CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
     Offer, FlowOrderCrowd, asset_of_note, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, exit_notes_of_from_total, flow_order_binding_with, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes_from_total, scope, seal_flow_amount,
 };
-use crate::credentials::{Gate, Gated, Sets};
-use crate::engine::credentials::GatedSpend;
 use crate::engine::step::{Root, short};
 use crate::engine::{Digest, solana_key};
 use crate::intent::{Effect, Level, Pins, danger, effect, info, of_asset, pinned, warn};
@@ -139,8 +137,6 @@ record! {
         to: Option<Bytes>,
         /// The nullifiers of notes that other offers of this wallet are of: they are taken last.
         avoid: Option<Vec<Hex<32>>>,
-        /// What the account's venue asks beside the spend, where it asks for anything.
-        gate: Option<Gate>,
         /// Disclose to a keeper for a vault which follows every leg in the clearing batch.
         use_keeper: Option<bool>,
         /// Separate consent to give the receiving node a deferred collection job.
@@ -248,8 +244,6 @@ record! {
         second_nullifier: Option<Hex<32>>,
         asset: Option<Num>,
         avoid: Option<Vec<Hex<32>>>,
-        /// With it the new note is as clean at the venue as the old one(s).
-        gate: Option<Gate>,
     }
 }
 
@@ -265,8 +259,6 @@ record! {
         lamports: Num,
         /// Nullifiers of notes that wait in an offer, which are spent last.
         avoid: Option<Vec<Hex<32>>>,
-        /// With it both notes are as clean at the venue as the spent ones.
-        gate: Option<Gate>,
     }
 }
 
@@ -279,8 +271,6 @@ record! {
         fee: Num,
         /// Nullifiers of notes tied to pending offers; avoided when free notes cover the exit.
         avoid: Option<Vec<Hex<32>>>,
-        /// With it what is left of the note stays clean at the venue.
-        gate: Option<Gate>,
     }
 }
 
@@ -450,7 +440,6 @@ pub struct Plan {
     profile: BinZkProfile,
     circuit: Digest,
     spending: Spending,
-    gate: Option<Gated>,
     flow: Option<FlowJobMeta>,
 }
 
@@ -474,9 +463,9 @@ impl Plan {
         }
     }
 
-    /// The digest of what a venue is shown beside the spend, or nothing.
+    /// Who can read the order, where the spend is of one.
     fn asked(&self) -> Vec<u8> {
-        let mut asked = self.gate.as_ref().map_or(Vec::new(), |g| [&g.policy.digest()[..], &g.credential.leaf(), &g.credential.attestation.cred_root].concat());
+        let mut asked = Vec::new();
         // A change in who can read the order always requires fresh approval.
         if self.flow.is_some() {
             asked.push(u8::from(self.public.keeper_cap.is_some()));
@@ -488,11 +477,7 @@ impl Plan {
     /// The job for the prover on this device, and what the page gets beside its answer. `None` for parameters that no prover here has.
     pub fn job(self, seed: [u8; 32]) -> Option<(Zeroizing<Vec<u8>>, Public)> {
         let spend = Job { profile: self.profile, seed, circuit: self.circuit, spending: self.spending };
-        let bytes = match self.gate {
-            None => spend.to_bytes(),
-            Some(g) => GatedSpend { policy: g.policy, credential: g.credential, sets: g.sets, spend }.to_bytes(),
-        };
-        let bytes = bytes?;
+        let bytes = spend.to_bytes()?;
         let bytes = match self.flow {
             None => bytes,
             Some(f) => f.cap.admit_spend_job(f.money, f.goods, f.ladder, f.most, f.until, &f.enc_seed, &f.epoch_key.0, &bytes)?,
@@ -663,18 +648,13 @@ impl Shielded {
         })).collect()
     }
 
-    /// The least single note of this wallet that has `amount` of `asset` and that `sets` take;
-    /// if no single note suffices, the minimal-sum pair of distinct unspent clean notes (`2-input Pool5Spend`).
-    fn pick(&self, keys: &NoteKeys, scope: &[u8; 32], asset: u64, amount: u64, avoid: &[Hex<32>], sets: Option<&Sets>) -> Result<Pick, String> {
-        let all: Vec<Mine> = self
+    /// The least single note of this wallet that has `amount` of `asset`;
+    /// if no single note suffices, the minimal-sum pair of distinct unspent notes (`2-input Pool5Spend`).
+    fn pick(&self, keys: &NoteKeys, scope: &[u8; 32], asset: u64, amount: u64, avoid: &[Hex<32>]) -> Result<Pick, String> {
+        let eligible: Vec<Mine> = self
             .mine(keys, scope)
             .into_iter()
             .filter(|m| !m.spent && m.owned.note.asset_id == note_asset(asset))
-            .collect();
-        let eligible: Vec<Mine> = all
-            .iter()
-            .filter(|m| sets.is_none_or(|s| s.takes(m.at, &m.owned.note.commitment())))
-            .cloned()
             .collect();
         let is_avoid = |m: &Mine| avoid.iter().any(|n| n.0 == m.nullifier);
         let free: Vec<Mine> = eligible.iter().filter(|m| !is_avoid(m)).cloned().collect();
@@ -740,17 +720,10 @@ impl Shielded {
             return Ok(pair);
         }
 
-        // 3. Diagnose fragmentation (3+ eligible notes sum to >= amount) vs clean-set filtering vs insufficient balance.
+        // 3. Diagnose fragmentation (3+ eligible notes sum to >= amount) vs insufficient balance.
         let eligible_sum: u128 = eligible.iter().map(|m| u128::from(m.owned.note.amount)).sum();
         if eligible_sum >= u128::from(amount) {
             return Err(fragmented(eligible.len(), eligible_sum));
-        }
-        let all_has_1_or_2 = all.iter().any(|m| m.owned.note.amount >= amount)
-            || all.iter().enumerate().any(|(i, a)| {
-                all[i + 1..].iter().any(|b| a.at != b.at && a.owned.note.amount.checked_add(b.owned.note.amount).is_some_and(|s| s >= amount))
-            });
-        if all_has_1_or_2 {
-            return Err("the notes of this wallet that have as much are not in the venue's clean set, or are in its bad one".into());
         }
         Err(format!("no unspent note of this wallet has {}", of_asset(asset, amount)))
     }
@@ -770,7 +743,7 @@ impl Shielded {
         short(&self.account.0)
     }
 
-    /// The payment of `out` lamports of one or two notes in the ledger's transaction `tx`, of which `effects` say what it is for. It goes to no venue that asks for a credential.
+    /// The payment of `out` lamports of one or two notes in the ledger's transaction `tx`, of which `effects` say what it is for.
     pub fn pay(&self, out: u64, tx: &Root, title: &'static str, effects: Vec<Effect>, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
         self.pay_asset(0, out, tx, title, effects, pins, me, keys)
     }
@@ -783,7 +756,7 @@ impl Shielded {
         }
         let at = self.scope(pins)?;
         let binding = pay_binding(&at, tx, out);
-        let picked = self.pick(keys, &at, asset, out, &[], None)?;
+        let picked = self.pick(keys, &at, asset, out, &[])?;
         let total = picked.total()?;
         let fresh = Fresh::for_pick(keys, &picked, &binding, &[]);
         let (change, change_record) = fresh.change(asset, total - out)?;
@@ -805,7 +778,7 @@ impl Shielded {
             second_nullifier: picked.second_nullifier(),
             root: Hex(spending.root), locked: None,
         };
-        Ok(Plan { title, effects, public, profile: self.profile.of(), circuit: self.key().spend_circuit(), spending, gate: None, flow: None })
+        Ok(Plan { title, effects, public, profile: self.profile.of(), circuit: self.key().spend_circuit(), spending, flow: None })
     }
 }
 
@@ -844,18 +817,6 @@ impl<'a> Fresh<'a> {
     }
 }
 
-/// The sets that the venue of `gate` holds the note against, if there are any.
-fn sets_of(gate: &Option<Gate>) -> Result<Option<&Sets>, String> {
-    Ok(gate.as_ref().map(Gate::sets).transpose()?.flatten())
-}
-
-/// What the venue gets beside the spend. What that says of the user is added to `effects`.
-fn gated(gate: &Option<Gate>, effects: &mut Vec<Effect>) -> Result<Option<Gated>, String> {
-    let mut g = gate.as_ref().map(Gate::read).transpose()?;
-    effects.extend(g.iter_mut().flat_map(|g| std::mem::take(&mut g.effects)));
-    Ok(g)
-}
-
 fn spends(asset: u64, p: &Pick, gone: u64) -> Effect {
     match &p.second {
         None => {
@@ -884,7 +845,7 @@ impl Swap {
         }
         let at = self.of.scope(pins)?;
         let binding = swap_binding(&at, &self.of.key().digest(), self.until.0);
-        let picked = self.of.pick(keys, &at, give, self.amount.0, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
+        let picked = self.of.pick(keys, &at, give, self.amount.0, self.avoid.as_deref().unwrap_or(&[]))?;
         let total = picked.total()?;
         let terms = [&[self.sell as u8][..], &self.amount.0.to_le_bytes(), &self.least.0.to_le_bytes(), self.to.as_ref().map_or(&[], |t| &t.0)].concat();
         let fresh = Fresh::for_pick(keys, &picked, &binding, &terms);
@@ -907,7 +868,6 @@ impl Swap {
             info("Fee", "none for the offer. The rate it is paid at has the pool's fee and the batch's in it; the limit holds after both"),
             warn("Who learns the terms", "this site and the nodes that make and check the batch. The ledger shows neither the terms nor which note paid, and that an offer waits without saying whose"),
         ];
-        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None,
@@ -916,7 +876,7 @@ impl Swap {
             }),
             until: Some(self.until), crowd: None, payout: Some(record.into()), change: change_record, nullifier: Hex(picked.first.nullifier), second_nullifier: picked.second_nullifier(), root: Hex(spending.root), locked: None,
         };
-        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
+        Ok(Plan { title: "Swap a shielded note", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, flow: None })
     }
 }
 
@@ -1016,7 +976,7 @@ impl Swap {
             || committee.is_some_and(|c| seats < c.committee_size as usize) {
             return Err("The flow key does not cover the committee, or half of it could open an order.".into());
         }
-        let picked = self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
+        let picked = self.of.pick(keys, &scope, give, amount, self.avoid.as_deref().unwrap_or(&[]))?;
         let total = picked.total()?;
         let fresh = Fresh::for_pick(keys, &picked, &intent, &scope);
         let (cap, mut record) = order.payout(&fresh, self.to.as_ref())?;
@@ -1080,7 +1040,6 @@ impl Swap {
         if self.of.key().on_l1() {
             effects.push(info("Settlement", "The vault on Solana checks the spend and the keeper’s settlement."));
         }
-        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             offer: None,
@@ -1103,7 +1062,6 @@ impl Swap {
             profile: self.of.profile.of(),
             circuit: self.of.key().spend_circuit(),
             spending,
-            gate,
             flow: Some(FlowJobMeta {
                 cap,
                 enc_seed,
@@ -1171,7 +1129,6 @@ impl Renew {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
         let at = self.of.scope(pins)?;
         let binding = renew_binding(&at);
-        let sets = sets_of(&self.gate)?;
         let all = self.of.mine(keys, &at);
         let picked = match self.nullifier {
             Some(nf1) => {
@@ -1203,17 +1160,6 @@ impl Renew {
                         Some(sec)
                     }
                 };
-                if sets.is_some_and(|s| {
-                    !s.takes(first.at, &first.owned.note.commitment())
-                        || second.as_ref().is_some_and(|b| !s.takes(b.at, &b.owned.note.commitment()))
-                }) {
-                    return Err(if second.is_some() {
-                        "a note to merge is not in the venue's clean set, or is in its bad one"
-                    } else {
-                        "the offer's note is not in the venue's clean set, or is in its bad one"
-                    }
-                    .into());
-                }
                 Pick { first, second }
             }
             None => {
@@ -1233,7 +1179,6 @@ impl Renew {
                             && m.owned.note.is_standard()
                             && m.owned.note.amount > 0
                             && !avoid.iter().any(|n| n.0 == m.nullifier)
-                            && sets.is_none_or(|s| s.takes(m.at, &m.owned.note.commitment()))
                     })
                     .collect();
                 candidates.sort_by_key(|m| (m.owned.note.amount, m.at));
@@ -1281,7 +1226,6 @@ impl Renew {
                 info("Fee", "none"),
             ]
         };
-        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             offer: None,
@@ -1305,7 +1249,6 @@ impl Renew {
             profile: self.of.profile.of(),
             circuit: self.of.key().spend_circuit(),
             spending,
-            gate,
             flow: None,
         })
     }
@@ -1321,7 +1264,7 @@ impl Pay {
         let at = self.of.scope(pins)?;
         let binding = renew_binding(&at);
         let avoid = self.avoid.as_deref().unwrap_or(&[]);
-        let picked = self.of.pick(keys, &at, 0, out, avoid, sets_of(&self.gate)?)?;
+        let picked = self.of.pick(keys, &at, 0, out, avoid)?;
         let total = picked.total()?;
         // The amount and the payee are in what the notes are drawn from: another payment from the same note is of other notes.
         let to = digest50(b"solana2-wallet/pay/v1", &[&self.to.0, &out.to_le_bytes()]);
@@ -1341,7 +1284,6 @@ impl Pay {
             info("Fee", "none"),
             info("Everybody sees", "that notes were renewed. Not who paid, whom, or how much"),
         ]);
-        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             offer: None,
@@ -1356,7 +1298,7 @@ impl Pay {
             second_nullifier: picked.second_nullifier(),
             root: Hex(spending.root), locked: None,
         };
-        Ok(Plan { title: "Pay somebody privately", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
+        Ok(Plan { title: "Pay somebody privately", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, flow: None })
     }
 }
 
@@ -1365,7 +1307,7 @@ impl Exit {
         let out = self.lamports.0.checked_add(self.fee.0).filter(|n| self.lamports.0 != 0 && *n < LIMIT).ok_or("an exit of nothing, or of more than a ledger holds")?;
         let at = self.of.scope(pins)?;
         let binding = exit_binding(&at, &short(&self.to.0), self.lamports.0, self.fee.0);
-        let picked = self.of.pick(keys, &at, 0, out, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
+        let picked = self.of.pick(keys, &at, 0, out, self.avoid.as_deref().unwrap_or(&[]))?;
         let total = picked.total()?;
         let fresh = Fresh::for_pick(keys, &picked, &binding, &[]);
         let (change, change_record) = fresh.change(0, total - out)?;
@@ -1378,7 +1320,6 @@ impl Exit {
             spends(0, &picked, out),
             warn("Everybody sees", "the amount and the address, but not which note it was"),
         ];
-        let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
         let public = Public {
             offer: None,
@@ -1393,7 +1334,7 @@ impl Exit {
             second_nullifier: picked.second_nullifier(),
             root: Hex(spending.root), locked: None,
         };
-        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
+        Ok(Plan { title: "Take a shielded note out", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, flow: None })
     }
 }
 

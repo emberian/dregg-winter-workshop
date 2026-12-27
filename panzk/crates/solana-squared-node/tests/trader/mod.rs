@@ -163,7 +163,6 @@ impl Trader {
             payout: wired(&payout),
             change: Some(wired(&kept)),
             keeper_cap_hex: Some(hex::encode(cap.to_bytes())),
-            admission_hex: None,
             crowd,
         };
         (action, cap, nullifiers)
@@ -177,6 +176,6 @@ impl Trader {
         let (none, rest) = amm::pay_to(&to, asset, 0, &[!m; 32]).unwrap();
         let made = notes.renew(owned, owned.note.amount, (note.owner_root, note.salt), (none.owner_root, none.salt), [0; 4], slot(node), node.env().profile(), [m; 32]);
         let Op::Renew { spend, .. } = made.unwrap().leg.op else { panic!("a renewal") };
-        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: wired(&rest), admission_hex: None }
+        MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), rest: wired(&rest) }
     }
 }

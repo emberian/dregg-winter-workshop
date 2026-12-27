@@ -116,7 +116,7 @@ impl Street {
             notes.scope(), exit_binding(&notes.scope(), &key_of(&to), SOL - FEE, FEE), &self.note, notes.find(&self.note.note.commitment()).unwrap(), &tree,
             exit_notes(&self.note, SOL, (self.note.note.owner_root, [0x70; 24])).unwrap(), SOL,
         ).unwrap().prove_for(self.t.member.profile(), [9; 32], true).unwrap();
-        MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL - FEE, fee: FEE, change: Some(a_record(&spend.made[0])), spend_wire_hex: hex::encode(spend.to_bytes()), admission_hex: None }
+        MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports: SOL - FEE, fee: FEE, change: Some(a_record(&spend.made[0])), spend_wire_hex: hex::encode(spend.to_bytes()) }
     }
 
     /// One batch: a note is spent, one order is filled, and one asks for more than the pool gives.

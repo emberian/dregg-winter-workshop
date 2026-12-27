@@ -79,7 +79,7 @@ fn what_solana_cannot_be_shown_waits_and_exits_go_on() {
     let lamports = 1_000_000;
     let exit = t.state.notes.as_ref().unwrap().exit(&mine, key_of(&to), lamports, 9, [0; 4], [5; 24], t.state.tip.slot + 1, t.member.profile(), [6; 32]).unwrap();
     let amm::Op::Exit { spend, .. } = exit.leg.op else { panic!("an exit") };
-    let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])), admission_hex: None };
+    let exit = MempoolAction::ShieldedExit { to_hex: hex::encode(to), lamports, fee: 9, spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])) };
     let a = t.batch(&[], vec![order, renewal, exit], &[]);
     for r in &a.results[..2] {
         let e = r.as_ref().unwrap_err();

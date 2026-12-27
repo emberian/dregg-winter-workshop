@@ -1328,7 +1328,7 @@ test("takeName reads scoped paths and web handles by their own rules, and a bare
   assert.equal(approved[4].evaluatedOrigin, "ember.software");
 });
 
-test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cleanly on cutoff, and cascades exit and swap (including around open-order notes)", async () => {
+test("mergeNotes waits past cached /state, stops cleanly on cutoff, and cascades exit and swap (including around open-order notes)", async () => {
   let holdings = [
     { commitment: "aa".repeat(32), leafIndex: "0", asset: "0", amount: "4000000", spent: false },
     { commitment: "bb".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },
@@ -1343,7 +1343,6 @@ test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cl
   wallet.network = async () => ({ ...network, flow: { keeper: "http://keeper.test" } });
   const baseFetch = globalThis.fetch;
   const renews = [], exits = [];
-  let gated = true;
   globalThis.fetch = async (url, init) => {
     const p = new URL(url).pathname;
     if (p === "/state") {
@@ -1354,10 +1353,6 @@ test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cl
         pendingLeaves = []; pendingSpent = [];
       }
       return baseFetch(url, init);
-    }
-    if (p === "/credentials") {
-      if (!gated) return new Response(JSON.stringify({ error: "none" }), { status: 404 });
-      return Response.json({ ok: { issuer: h(32), venues: { pool: { venue: h(32), schema: "1", must_show: "0", shown: [null, null, null, null, null], range: ["18", "150"], association: 6, profile: "standard128" } } } });
     }
     if (p === "/renew") {
       const body = JSON.parse(init.body);
@@ -1391,7 +1386,7 @@ test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cl
         ...holdings.filter(x => !x.spent),
         { commitment: cm, leafIndex: String(10 + seqCounter), asset: n0.asset, amount: String(BigInt(n0.amount) + BigInt(n1.amount)), spent: false },
       ];
-      return { spend: nf, nullifier: nf, payout: { commitment: cm }, change: { commitment: "0a".repeat(32) }, admission: req.shieldedRenew.gate ? "ad" : undefined };
+      return { spend: nf, nullifier: nf, payout: { commitment: cm }, change: { commitment: "0a".repeat(32) } };
     }
     if (req.shieldedExit) {
       const avail = holdings.filter(x => !x.spent && x.asset === "0" && !req.shieldedExit.avoid?.includes(x.nullifier)).sort((a, b) => (BigInt(a.amount) < BigInt(b.amount) ? 1 : -1));
@@ -1416,19 +1411,16 @@ test("mergeNotes preserves gated cleanliness, waits past cached /state, stops cl
     throw new Error("unexpected request");
   };
 
-  // N1 + N2: On a gated pool, mergeNotes passes gate, waits past stale /state, and stops cleanly around open-offer note.
+  // N1 + N2: mergeNotes waits past stale /state, and stops cleanly around open-offer note.
   holdings[2].nullifier = "ee".repeat(32);
   const merged = await ledger.mergeNotes("0", 1);
   assert.equal(merged.status, "done");
   assert.equal(renews.length, 1);
   assert.deepEqual([renews[0].kept.commitment, renews[0].rest.commitment], ["f1".repeat(32), "0a".repeat(32)], "the merged note, and a second record as every renewal has");
-  assert.equal(renews[0].admission, "ad", "gated merge must carry credential admission so merged note stays clean");
-  assert.ok(approved[0].shieldedRenew.gate, "shieldedRenew must request gate on gated pool");
   assert.deepEqual(approved[0].shieldedRenew.avoid, ["ee".repeat(32)]);
 
   // Open-order note [5 (in open order), 3, 1, 1] with swap for 4.5: topTwo(all)=8 >= 4.5 so #ensureCoverable
   // does not pre-merge, submitFlowOrder refuses with "merge notes first", and swap() auto-merges 1+1 -> 2 avoiding 5.
-  gated = false;
   holdings = [
     { commitment: "e1".repeat(32), leafIndex: "0", asset: "0", amount: "5000000", spent: false, nullifier: "ee".repeat(32) },
     { commitment: "e2".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },

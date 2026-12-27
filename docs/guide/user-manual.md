@@ -198,8 +198,7 @@ A venue can have a door: only adults of one region, say, and only notes that are
 - The attributes that you show can say a lot by themselves, if few people have them.
 - The issuer of a blinded credential cannot compute your tags. The issuer of an SD-JWT or a driving licence can.
 - An SD-JWT is as strong as P-256, whatever the proof is. The network's own credential is under ML-DSA-44.
-- Solana does not check the door. It takes the committee's word that somebody was let in.
-- No node has a door before its shielded pool yet.
+- Solana checks the proof that somebody was let in: a vote, a claim, or a pass for one transaction.
 
 [Credentials](credentials.md) says how to run and how to pass one.
 

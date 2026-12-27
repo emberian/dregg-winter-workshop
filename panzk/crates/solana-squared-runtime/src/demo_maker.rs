@@ -303,10 +303,9 @@ impl Keeper<'_> {
             let how = format!("its order ({}) {how}", o.side.name());
             self.say(how);
         }
-        let holder = if self.seeder.m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) { self.seeder.seed_credentials(dir, &self.network)?.1 } else { None };
         // A purchase takes SOL. Where the day has no more of it, a sale takes what the faucet gives.
         for side in [side, Side::SellTusd] {
-            if let Some(p) = self.seeder.place(dir, &self.network, holder.as_ref(), &mut kept, Some(side), self.args.maker_lamports, self.limits)? {
+            if let Some(p) = self.seeder.place(dir, &self.network, &mut kept, Some(side), self.args.maker_lamports, self.limits)? {
                 self.say(format!("placed order {} of today ({}): {}. The day took {} lamports of the payer's", kept.orders, p.side.name(), p.status, kept.lamports));
                 self.looked = None;
                 return Ok(());

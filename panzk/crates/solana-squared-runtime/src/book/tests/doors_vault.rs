@@ -26,15 +26,7 @@ fn the_vault_settles_an_issuers_word_and_a_vote_by_their_proofs() {
     let mut issuer = Office::open(&config, 20_000).unwrap();
     let (attrs, blind) = ([34, 756, 1, 0, 20_000, 0xa11ce], [1, 2, 3]);
     let slot = issuer.enroll(attrs, vc_hold(&blind)).unwrap();
-    let bound_account = t
-        .member
-        .doors
-        .as_ref()
-        .unwrap()
-        .bound
-        .as_ref()
-        .expect("bound credential door enabled on L1ZkProof")
-        .account;
+    let bound_account = t.member.doors.as_ref().unwrap().bound.account;
     let modes = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
     assert!(
         modes.iter().any(|v| v["venue"] == "credentials"
@@ -45,7 +37,7 @@ fn the_vault_settles_an_issuers_word_and_a_vote_by_their_proofs() {
     );
     let issued_before = {
         let rules = t.member.doors.as_ref().unwrap();
-        t.state.doors.as_ref().unwrap().told_with(rules, &t.state.ledger)
+        t.state.doors.as_ref().unwrap().told(rules, &t.state.ledger).unwrap()
     };
     let enroll = issuer.next_act(&issued_before, &t.member.inst, 20_000).unwrap().unwrap();
     let t0 = std::time::Instant::now();
@@ -57,7 +49,7 @@ fn the_vault_settles_an_issuers_word_and_a_vote_by_their_proofs() {
 
     let told = {
         let rules = t.member.doors.as_ref().unwrap();
-        t.state.doors.as_ref().unwrap().describe_with(rules, &t.member, &t.state.ledger)
+        t.state.doors.as_ref().unwrap().describe(rules)
     };
     assert_eq!(told["account"], json!(hex::encode(address_of(&bound_account))));
     let credential = holder::credential(&told, &t.state.doors.as_ref().unwrap().tree().unwrap(), slot, attrs, blind);

@@ -65,7 +65,6 @@ use crate::prove::{self, Asker, Lease, Outsiders};
 use crate::prover_market::Event;
 use crate::seats::{Holder, Sitting};
 use crate::terms::KeyJob;
-use crate::credentials::admitted;
 use crate::wire::{DoorsQuery, MempoolAction, PeerId, ProverJob, ProverOutput, RpcRequest, RpcResponse, ShieldedRecordWire, WireMsg, WsEvent};
 
 #[path = "peer_frame.rs"]
@@ -1116,7 +1115,6 @@ fn swap_action(r: FlowSwapRequest) -> MempoolAction {
         payout: r.payout.into(),
         change: r.change.map(Into::into),
         keeper_cap_hex: r.keeper_cap,
-        admission_hex: None,
         crowd: r.crowd,
     }
 }
@@ -1131,15 +1129,15 @@ fn flow_self_settle_action(r: FlowSelfSettleRequest) -> MempoolAction {
 }
 
 fn renew_action(r: RenewRequest) -> MempoolAction {
-    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.into(), rest: r.rest.into(), admission_hex: None }
+    MempoolAction::ShieldedRenew { spend_wire_hex: r.spend, kept: r.kept.into(), rest: r.rest.into() }
 }
 
 fn consolidate_action(r: ConsolidateRequest) -> MempoolAction {
-    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: r.consolidation, kept: r.kept.into(), admission_hex: None }
+    MempoolAction::ShieldedConsolidate { consolidation_wire_hex: r.consolidation, kept: r.kept.into() }
 }
 
 fn exit_action(r: ExitRequest) -> MempoolAction {
-    MempoolAction::ShieldedExit { to_hex: r.to, lamports: r.lamports.0, fee: r.fee.0, spend_wire_hex: r.spend, change: r.change.map(Into::into), admission_hex: None }
+    MempoolAction::ShieldedExit { to_hex: r.to, lamports: r.lamports.0, fee: r.fee.0, spend_wire_hex: r.spend, change: r.change.map(Into::into) }
 }
 
 /// The key of an account in a path: its four words, little-endian.
@@ -1580,7 +1578,6 @@ impl Server {
             let what = match what {
                 "" => DoorsQuery::All,
                 "/tree" => DoorsQuery::Tree,
-                "/sets" => DoorsQuery::Sets,
                 w => match w.strip_prefix("/claim/") {
                     Some(tag) => DoorsQuery::Claim { tag_hex: tag.into() },
                     None => return refuse(StatusCode::NOT_FOUND, "no such thing here"),
@@ -2127,7 +2124,7 @@ impl Server {
                 Ok(of) => self.asked(RpcRequest::QuoteMarket { of }).await,
                 Err(e) => bad(e),
             },
-            "/market" => self.act(path, body, |b| admitted(b, |b| parse(b).map(|act| MempoolAction::Market { act }))).await,
+            "/market" => self.act(path, body, |b| parse(b).map(|act| MempoolAction::Market { act })).await,
             "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => {
                 if !self.program_calls {
                     return bad("programs require an L1 proof network with recursive roots".into());
@@ -2149,11 +2146,11 @@ impl Server {
             },
             "/faucet" => self.act(path, body, |b| parse::<FaucetRequest>(b).map(|r| MempoolAction::ShieldedFaucet { payment_address_hex: r.address })).await,
             "/swap/keeper" => self.delegate_flow(body).await.unwrap_or_else(|r| r),
-            "/swap" => self.act(path, body, |b| admitted(b, |b| parse(b).map(swap_action))).await,
+            "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
             "/flow-settle" | "/swap/settle" => self.act(path, body, |b| parse(b).map(flow_self_settle_action)).await,
-            "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
-            "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
-            "/consolidate" => self.act(path, body, |b| admitted(b, |b| parse(b).map(consolidate_action))).await,
+            "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
+            "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
+            "/consolidate" => self.act(path, body, |b| parse(b).map(consolidate_action)).await,
             "/praod/prepare" => {
                 if body.len() > 8192 { return bad("payment request exceeds 8 KiB".into()) }
                 let job = match parse::<crate::treasury::praod::Prepare>(&body) {
@@ -3181,17 +3178,16 @@ mod tests {
     }
 
     #[test]
-    fn flow_admission_is_required_even_with_a_credential_and_a_keeper() {
+    fn flow_admission_is_required_even_with_a_keeper() {
         let mut body = json!({
-            "until": "1", "spend": "00", "flowCiphertext": "01", "keeperCap": "02", "admission": "03",
+            "until": "1", "spend": "00", "flowCiphertext": "01", "keeperCap": "02",
             "payout": { "commitment": "04", "leafIndex": "0", "ciphertext": "05", "body": "06" }
         });
-        let read = |v: &Value| admitted(v.to_string().as_bytes(), |b| parse(b).map(swap_action));
+        let read = |v: &Value| parse(v.to_string().as_bytes()).map(swap_action);
         assert!(read(&body).is_err());
         body["flowAdmit"] = json!("07");
-        let MempoolAction::FlowCurveOrder { flow_admit_hex, admission_hex, keeper_cap_hex, .. } = read(&body).unwrap() else { panic!() };
+        let MempoolAction::FlowCurveOrder { flow_admit_hex, keeper_cap_hex, .. } = read(&body).unwrap() else { panic!() };
         assert_eq!(flow_admit_hex.as_deref(), Some("07"));
-        assert_eq!(admission_hex.as_deref(), Some("03"));
         assert_eq!(keeper_cap_hex.as_deref(), Some("02"));
     }
 

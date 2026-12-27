@@ -606,13 +606,3 @@ fn what_l1_can_be_shown_one_by_one_it_can_be_shown_together() {
     s.people(begins);
     search(&mut s, 40);
 }
-
-/// The network of [`super::doors_tests`], with everybody who is in the others.
-pub(super) fn at_the_doors(sequencer: Env, member: Env, state: DeskState, more: impl FnOnce(&Root, &DeskState) -> Vec<MempoolAction>) {
-    let boxed = DrgPool5Note::standard([0; 32], 40_000, [0x21; 32], [0x43; 24]);
-    let payers = [0x63, 0x64].map(|k| User(SigningKey::from_bytes(&[k; 32])));
-    let mut s = Street { sequencer, member, state, who: vec![], payers, boxed, agent: [0; 4], contract: [0; 4], more: vec![], _net: None };
-    s.people(vec![]);
-    s.more = more(&s.member.inst, &s.state);
-    search(&mut s, 40);
-}

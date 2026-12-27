@@ -2074,7 +2074,7 @@ impl Work {
             let records = plan.records.iter().map(|r| ShieldedRecordWire {
                 commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None,
             }).collect();
-            self.notes_made(env, after, plan.records.iter().map(|r| r.cm), records, true);
+            self.notes_made(after, plan.records.iter().map(|r| r.cm), records);
         }
         let c = &mut m.polytope_covers[i];
         c.position = Some(release.position);
@@ -2228,11 +2228,10 @@ impl Work {
         let there = self.state.notes.as_deref().ok_or("no shielded account")?;
         let tx = tx_of(&salt, &[], opening.keys.iter().copied());
         fresh(env, self, there, &s, out, &pay_binding(&there.scope(), &tx, out))?;
-        let clean = self.passes(env, &s, x.admission_hex.as_deref(), false)?;
         let (made, nfs) = (s.made, s.nullifiers);
         let paid = there.paid(s, out, salt, opening, self.slot())?;
         let com = paid.after.commitment();
-        self.notes_made(env, paid.after, made, x.change.iter().cloned().collect(), clean);
+        self.notes_made(paid.after, made, x.change.iter().cloned().collect());
         self.spent(&pool.shielded, nfs);
         Ok((com, Proof::Shielded(Box::new(paid.leg))))
     }

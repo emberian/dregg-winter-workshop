@@ -4,7 +4,6 @@
 
 use serde_json::{Value, json};
 use solana2_prover::credentials::{Admission, Innocence, SetLists, trees};
-use solana2_prover::shielded_spend::Spend;
 use solana2_prover::{check, prove};
 use solana2_wallet::engine::credentials::{HeldCheck, claim_subject, scope_id, vote_subject};
 use solana2_wallet::json::hex;
@@ -277,81 +276,6 @@ fn written(s: &SetLists) -> Value {
 }
 
 #[test]
-fn a_gated_swap_is_proved_with_its_admission_and_of_a_note_the_venue_takes() {
-    open(&mut [7; 32]);
-    let mut l = everybody();
-    let (tree, alice) = (l.tree(), l.credential(1, ALICE, 0xA11CE));
-    // The least note that is enough, of 3 SOL at 7, is bad, so the one of 5 SOL at 6 is taken.
-    let (of, sets) = shielded(&[], &[7]);
-    let swap = |sets: Option<&SetLists>, credential: &Value| {
-        json!({ "submitFlowOrder": { "of": of, "useKeeper": true, "sell": false, "amount": "2500000000", "least": "400", "until": "99",
-            "gate": { "policy": l.policy(Some(6)), "credential": credential, "tree": tree, "sets": sets.map(written) } } })
-    };
-    let request = swap(Some(&sets), &alice);
-    let text = text_of(&review(&request));
-    for says in ["a note of 5 SOL", "Age: proved to be from 18 to 150", "Region: shown as it is: 756", "No credential-specific tag is shared for this trade", "clean set and outside its bad set"] {
-        assert!(text.contains(says), "{says}: {text}");
-    }
-    let (out, told) = proved(&request, 5);
-    let out = parts(&out);
-    assert_eq!(out.len(), 3);
-    assert!(solana2_prover::flow_admit::FlowAdmissionProof::from_bytes(&out[2]).is_some());
-    let (spend, a) = (Spend::from_bytes(&out[0]).unwrap(), Admission::from_bytes(&out[1]).unwrap());
-    assert_eq!((spend.nullifiers[0], spend.anchor), (h32(&told["nullifier"]), h32(&told["root"])));
-    let p = a.presentation.uniform_blind().expect("of the venue's own issuer");
-    let (st, i) = (p.statement, a.innocence.as_ref().expect("the venue asks for it"));
-    assert_eq!((i.ownership.nf0, i.ownership.nf1), (spend.nullifiers[0], spend.nullifiers[1]));
-    assert_eq!((st.scope, st.scope_tag, st.disclosed_attrs), ([0; 32], [0; 32], [0, 756, 1, 0, 0, 0]));
-    let (clean, bad) = trees(&sets).unwrap();
-    let roots = solana2_prover::credentials::Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
-    let check = |roots: &_, memo: &_| i.check_held(6, roots, &i.ownership.pool_scope, &spend.anchor, memo, p.profile);
-    assert_eq!(check(&roots, &st.bus_port_commit), Ok(spend.nullifiers[0]));
-    assert!(check(&roots, &[9; 32]).is_err(), "it names this credential");
-    assert!(check(&solana2_prover::credentials::Sets { bad_gap_root: [9; 32], ..roots }, &st.bus_port_commit).is_err());
-    // Nobody is told which note: neither its commitment nor what opens it is in what leaves.
-    let commitment = un(&of["leaves"][6]);
-    assert!(!has(&out[0], &commitment) && !has(&out[1], &commitment) && !told.to_string().contains(&hex(&commitment)));
-
-    // What a venue does not take is refused before a proof.
-    let (_, none) = shielded(&[6, 7], &[]);
-    assert!(refused(&swap(Some(&none), &alice)).contains("not in the venue's clean set"));
-    let (_, both) = shielded(&[], &[6, 7]);
-    assert!(refused(&swap(Some(&both), &alice)).contains("in its bad one"));
-    assert!(refused(&swap(None, &alice)).contains("no sets of that depth"));
-    assert!(refused(&swap(Some(&sets), &l.credential(2, CHILD, 0xC41D))).contains("age from 18 to 150"));
-    // An offer that waits is taken back with the credential, so that the new note is as clean as the old one, if that one is.
-    let renew = |sets: &SetLists| {
-        let mut r = swap(Some(sets), &alice);
-        let gate = r["submitFlowOrder"]["gate"].take();
-        json!({ "shieldedRenew": { "of": of, "nullifier": told["nullifier"], "gate": gate } })
-    };
-    assert!(text_of(&review(&renew(&sets))).contains("Region: shown as it is: 756"));
-    assert!(refused(&renew(&none)).contains("not in the venue's clean set"));
-    // Two-input merge via shieldedRenew with a gate proves innocence for both merged notes,
-    // and refuses when fewer than two clean notes exist in the venue's clean set.
-    let gated_merge = |sets: &SetLists| {
-        let mut r = swap(Some(sets), &alice);
-        let gate = r["submitFlowOrder"]["gate"].take();
-        json!({ "shieldedRenew": { "of": of, "asset": "0", "gate": gate } })
-    };
-    let gm = review(&gated_merge(&sets));
-    assert_eq!(gm["refused"], Value::Null, "{gm}");
-    assert!(text_of(&gm).contains("Merges: 2 notes into") && text_of(&gm).contains("Region: shown as it is: 756"), "{}", text_of(&gm));
-    let gs = authorize(&gated_merge(&sets), &gm["shown"], 5).unwrap();
-    assert!(gs["nullifier"].is_string() && gs["secondNullifier"].is_string() && gs["nullifier"] != gs["secondNullifier"]);
-    let gjob = take_job().expect("gated 2-in renew job");
-    let gproved = parts(&prove(&gjob).unwrap());
-    assert_eq!(gproved.len(), 2, "gated 2-in renew emits both spend and admission proofs");
-    let (_, one_clean) = shielded(&[7, 9], &[]);
-    assert!(refused(&gated_merge(&one_clean)).contains("at least 2 unspent notes"));
-    // With no venue the same swap takes the note of 3 SOL, and what was shown with one does not approve it.
-    let mut plain = request.clone();
-    plain["submitFlowOrder"].as_object_mut().unwrap().remove("gate");
-    assert!(text_of(&review(&plain)).contains("a note of 3 SOL"));
-    assert!(authorize(&plain, &review(&request)["shown"], 1).unwrap_err().contains("not the one that was shown"));
-}
-
-#[test]
 fn a_reader_learns_that_a_note_is_innocent_and_not_which() {
     open(&mut [7; 32]);
     let (of, sets) = shielded(&[9], &[8]);
@@ -501,39 +425,6 @@ fn credentials_are_sealed_under_a_key_of_this_wallet() {
     let key = ask(json!("storeKey")).unwrap();
     open(&mut [8; 32]);
     assert_ne!(ask(json!("storeKey")).unwrap(), key);
-}
-
-#[test]
-fn two_input_gated_spend_proves_innocence_for_both_inputs() {
-    open(&mut [7; 32]);
-    let mut l = everybody();
-    let (tree, alice) = (l.tree(), l.credential(1, ALICE, 0xA11CE));
-    // Mark the 5 SOL note (leaf 6) bad so the 4 SOL swap must pair 3 SOL (leaf 7) + 2 SOL (leaf 9).
-    let (of, sets) = shielded(&[], &[6]);
-    let req = |sets: &SetLists| {
-        json!({ "submitFlowOrder": { "of": of, "useKeeper": true, "sell": false, "amount": "4000000000", "least": "400", "until": "99",
-            "gate": { "policy": l.policy(Some(6)), "credential": alice, "tree": tree, "sets": written(sets) } } })
-    };
-    let request = req(&sets);
-    let text = text_of(&review(&request));
-    assert!(text.contains("two notes of"), "{text}");
-    let (out, told) = proved(&request, 9);
-    let out = parts(&out);
-    assert_eq!(out.len(), 3);
-    assert!(solana2_prover::flow_admit::FlowAdmissionProof::from_bytes(&out[2]).is_some());
-    let (spend, a) = (Spend::from_bytes(&out[0]).unwrap(), Admission::from_bytes(&out[1]).unwrap());
-    assert_eq!(spend.nullifiers[0], h32(&told["nullifier"]));
-    assert_eq!(spend.nullifiers[1], h32(&told["secondNullifier"]));
-    let p = a.presentation.uniform_blind().expect("uniform blind");
-    let (st, i) = (p.statement, a.innocence.as_ref().expect("innocence"));
-    assert_eq!((i.ownership.nf0, i.ownership.nf1), (spend.nullifiers[0], spend.nullifiers[1]));
-    let (clean, bad) = trees(&sets).unwrap();
-    let roots = solana2_prover::credentials::Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
-    assert_eq!(i.check_held(6, &roots, &i.ownership.pool_scope, &spend.anchor, &st.bus_port_commit, p.profile), Ok(spend.nullifiers[0]));
-
-    // Marking the second note (leaf 9) bad too leaves only 3 SOL clean, so 4 SOL is refused before proving.
-    let (_, bad_second) = shielded(&[], &[6, 9]);
-    assert!(refused(&req(&bad_second)).contains("in its bad one"));
 }
 
 #[test]

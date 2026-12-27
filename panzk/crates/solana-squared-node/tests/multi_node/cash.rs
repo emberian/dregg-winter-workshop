@@ -219,7 +219,7 @@ fn leased_payment_funds_a_dark_flow_crossing() {
         venue_id_hex: hex::encode(amm::flow_venue(&env.shielded)), until: n.still().1 + 40,
         spend_wire_hex: String::new(), flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
         payout: wire(&rec),
-        change: None, keeper_cap_hex: None, admission_hex: None,
+        change: None, keeper_cap_hex: None,
         crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
     };
     let envelope = next.seal(None, &serde_json::to_vec(&nested).unwrap(), &[66; 32], |word| other.sign(word).to_bytes()).unwrap();

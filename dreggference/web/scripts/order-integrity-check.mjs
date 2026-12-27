@@ -352,7 +352,7 @@ try {
 
     const net2 = { name: "Test", vault: "01", rpc: "test", oneTime: true, tickets: a };
     const policy = { schema: "1", must_show: "4", shown: ["0","0","1"], venue: a, profile: "standard128", range: ["18","150"] };
-    const desk = { schema: "1", issuer: b, enrolled: 2, era: "3", venues: { faucet: policy, poll: policy, pool: policy },
+    const desk = { schema: "1", issuer: b, enrolled: 2, era: "3", venues: { faucet: policy, poll: policy },
       poll: { question: "Test?", acted: 1 }, faucet: { window: "3", lamports: "3", acted: 0 } };
     const agent = { address: "03".repeat(32), mind: { is: "brain", key: b, digest: a, name: "letters" }, memory: [],
       held: "30", treasury: "30", reserve: "10", spent: "2", epoch: "1", epoch_cap: "20", spent_epoch: "1", epoch_slots: "40",
@@ -360,7 +360,7 @@ try {
     const state2 = { agents: [agent], of: { account: b, pool: a, asset: "1", records: [], spent: [] }, slot: "8", batches: "2", pool: null,
       window: [{ intent: b, until: "10", shut: "Too few shares" }] };
     const node = { url: location.origin, account: async () => null, credentials: async () => desk, markets: async () => null,
-      associationSets: async () => ({ clean_root: a, bad_gap_root: b }), issuerList: async () => ({ era: "3", attestation: { issuer_epoch: "3", cred_root: a } }) };
+      issuerList: async () => ({ era: "3", attestation: { issuer_epoch: "3", cred_root: a } }) };
     const responses = { "/chains": { followed_hex: evm }, "/manifest": { ticket_slab: { epoch: 1, threshold: 1, roots_hex: [a] } },
       "/explore": { newest: [] } };
     const fetchReal = window.fetch;
@@ -449,9 +449,8 @@ try {
       root.innerText.includes("1 letter waiting") && root.textContent.includes("Epoch allowance spent0.000000002 SOL of 0.00000002 SOL") &&
       root.textContent.includes("The vault checks a batch proof") && !root.textContent.includes("accepts the committee certificate") &&
       el('a[href$="/agents/brain/' + b + '"]') && el('a[href$="/light/agent/' + agent.address + '"]'));
-    location.hash = "#/apps/credentials/pool";
-    await wait(() => root.textContent.includes("Clean set root"), "pool policy");
-    check("gated pool policy and both roots", root.innerText.includes("Standard128") && root.textContent.includes("Bad set gap root"));
+    location.hash = "#/apps/credentials/poll";
+    await wait(() => root.innerText.includes("Standard128"), "poll policy");
     el('a[href="#/apps/credentials/era/3"]').click();
     await wait(() => root.textContent.includes("Credential root"), "issuer era");
     const search = async (q, hash) => {

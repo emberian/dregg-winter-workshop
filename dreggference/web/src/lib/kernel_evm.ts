@@ -129,7 +129,7 @@ export function evmStep(a: EvmAccount, f: FormData) {
     lamports_delta: signed(f, "lamports_delta"), signer_pubkey_hex: bytes(f, "signer_pubkey_hex", 32), signature_hex: bytes(f, "signature_hex", 64),
   } : null;
   const pool_spend = f.has("pool_spend") ? {
-    spend_wire_hex: bytes(f, "spend_wire_hex"), out: positive(f, "out"), admission_hex: optional(f, "admission_hex"),
+    spend_wire_hex: bytes(f, "spend_wire_hex"), out: positive(f, "out"),
     change: f.has("change") ? { commitment_hex: bytes(f, "commitment_hex"), leaf_index: amount(f, "leaf_index"),
       ciphertext_hex: bytes(f, "ciphertext_hex"), body_hex: bytes(f, "body_hex"), sealed_hex: optional(f, "sealed_hex") } : null,
   } : null;

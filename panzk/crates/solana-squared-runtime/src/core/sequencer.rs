@@ -111,8 +111,8 @@ impl FlowLimit {
 
     fn fits(self, draft: &Draft, action: &MempoolAction) -> bool {
         fn bulk(a: &MempoolAction) -> Option<usize> {
-            let MempoolAction::FlowCurveOrder { spend_wire_hex, flow_ciphertext_wire_hex, flow_admit_hex, admission_hex, .. } = a else { return None };
-            Some(spend_wire_hex.len() + flow_ciphertext_wire_hex.len() + flow_admit_hex.as_ref().map_or(0, String::len) + admission_hex.as_ref().map_or(0, String::len))
+            let MempoolAction::FlowCurveOrder { spend_wire_hex, flow_ciphertext_wire_hex, flow_admit_hex, .. } = a else { return None };
+            Some(spend_wire_hex.len() + flow_ciphertext_wire_hex.len() + flow_admit_hex.as_ref().map_or(0, String::len))
         }
         let Some(next) = bulk(action) else { return true };
         let (n, bytes) = draft.items().iter().filter_map(|i| bulk(&i.action)).fold((0, next), |(n, sum), size| (n + 1, sum + size));
@@ -5611,7 +5611,7 @@ mod apart {
             venue_id_hex: String::new(), until, spend_wire_hex: "00".repeat(96) + &hex::encode(cm(i)),
             flow_ciphertext_wire_hex: String::new(), flow_admit_hex: None,
             payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
-            change: None, keeper_cap_hex: None, admission_hex: None, crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
+            change: None, keeper_cap_hex: None, crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
         };
         let pending: Vec<_> = (0..100).map(|i| order(i, 1)).chain((0..1000).map(|i| order(i, 2))).collect();
         let taken = BTreeMap::from([(cm(75), order(75, 3))]);

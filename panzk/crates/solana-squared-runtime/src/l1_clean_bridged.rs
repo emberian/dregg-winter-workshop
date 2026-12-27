@@ -163,7 +163,7 @@ fn a_bridged_token_goes_through_an_account_and_notes_and_out_of_the_reserve() {
     let amm::Op::Renew { spend, .. } = made.leg.op else { panic!("a renewal") };
     assert_eq!(spend.made[0], bob.note.commitment());
     assert_eq!(renew_notes(&mine, 250_000, (bob.note.owner_root, bob.note.salt), (mine.note.owner_root, [0x40; 24])).unwrap()[0], bob.note);
-    let give = MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: a_record(&spend.made[0]), rest: a_record(&spend.made[1]), admission_hex: None };
+    let give = MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: a_record(&spend.made[0]), rest: a_record(&spend.made[1]) };
     let a = batch(&mut env, &mut state, vec![give]);
     assert_eq!((has(&state, &notes), a.exits.len()), (400_000, 0));
 
@@ -175,7 +175,7 @@ fn a_bridged_token_goes_through_an_account_and_notes_and_out_of_the_reserve() {
     let tx = tx_of(&salt, &[up], std::iter::once(notes));
     let spend = state.notes.as_ref().unwrap().pay_right(&bob, 150_000, &tx, [0x60; 24], env.profile(), [4; 32]).unwrap();
     let leaves = |to: Address, amount: u64, mint: Address| MempoolAction::ShieldedTokensOut {
-        salt, mint_hex: hex::encode(mint), decimals: DECIMALS, amount, to_hex: hex::encode(to), spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])), admission_hex: None,
+        salt, mint_hex: hex::encode(mint), decimals: DECIMALS, amount, to_hex: hex::encode(to), spend_wire_hex: hex::encode(spend.to_bytes()), change: Some(a_record(&spend.made[0])),
     };
     for x in [leaves(payer, 150_000, USDC), leaves(dave, 150_001, USDC), leaves(dave, 150_000, [0x5D; 32])] {
         let public = PublicPart { slot: state.ledger.slot + 1, inbox: state.ledger.inbox, items: vec![PublicItem { action: x, seed_hex: None, paid_hex: None }], prices: [1, 1, 1_000], ..PublicPart::default() };

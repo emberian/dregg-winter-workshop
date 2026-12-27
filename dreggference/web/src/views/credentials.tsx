@@ -2,15 +2,13 @@
 // Credentials: a licence from this device's own wallet (`./device_credential.tsx`), and the test issuer's credential with the doors that ask for one.
 import { For, Match, Show, Switch, createMemo, createResource, createSignal, onCleanup } from "solid-js";
 import type { Review } from "../../wallet-ext/src/core";
-import { type Act, type Credential, type NodeDesk, type NodePolicy, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
+import { type Act, type Credential, type NodeDesk, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
 import { directoryProof } from "../lib/directory_proof";
 import { type Door, directory, doors as doorIds, recordLink } from "../objects";
 import { RecordLink } from "./explorer/parts";
-import { FlowSettlement } from "./flow_settlement";
-import { flowQuote } from "../flow-order";
 import type { Chain } from "../chain";
-import { base58, count, said, size, sol, some, units } from "../format";
+import { base58, count, said, size, sol, some } from "../format";
 import type { Session } from "../session";
 import {
   Choice,
@@ -30,7 +28,7 @@ import { Locked } from "./passkey";
 
 const NAMES = ["Age", "Region", "Person", "Accredited", "Day of issue", "Serial number"];
 const reads = (i: number, v: string) => i === 1 ? `${v} (ISO 3166-1)` : i === 2 || i === 3 ? (v === "1" ? "yes" : "no") : i === 4 ? new Date(Number(v) * 86_400_000).toLocaleDateString(undefined, { timeZone: "UTC" }) : v;
-const DOORS: Record<Door, string> = { faucet: "The faucet", poll: "The poll", pool: "The gated pool" };
+const DOORS: Record<Door, string> = { faucet: "The faucet", poll: "The poll" };
 
 type Listed = Awaited<ReturnType<Session["credentials"]["list"]>>;
 type Whole = Awaited<ReturnType<Session["credentials"]["whole"]>>;
@@ -109,18 +107,11 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
             <Panel title="Your credential">
               <div class="form">
                 <Choice name="Venue" of={doors().map(d => [d, DOORS[d]] as const)} value={door()} set={setDoor} />
-                <Show when={door() === "pool"} fallback={<div>
+                <div>
                   <h3>One use per credential</h3>
                   <p>{door() === "poll" ? "One vote in this poll." : "One faucet claim today."} Reusing a credential produces the same tag here, even from a new account.</p>
                   <p class="fine">To prevent repeat claims by one person, the issuer must limit each person to one credential. The test issuer allows more than one.</p>
-                </div>}>
-                  <div>
-                    <h3>Unlinkable market pass</h3>
-                    <p>Prove you qualify on every trade. The pool receives zero for both scope and tag, so it cannot match trades by credential.</p>
-                    <p class="fine">Committee members check admission to the gated pool separately from the poll and faucet proofs.</p>
-                    <p class="fine">Amounts, timing and rare disclosed details can still identify you. Check what the pool requests before trading.</p>
-                  </div>
-                </Show>
+                </div>
                 <Switch fallback={<p class="empty" role="status">Checking your wallet…</p>}>
                   <Match when={!session.me()}><p class="empty">{writable() ? "Open your wallet to get a test credential and preview what a venue will see." : "Open your wallet to review a stored credential."}</p>
                     <a href="#/you">Go to wallet</a></Match>
@@ -145,7 +136,6 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
                 <Facts of={[
                   ["Poll", d().poll.question],
                   ["Daily claim", d().faucet.lamports === null ? "Unavailable" : sol(d().faucet.lamports!)],
-                  ["Gated pool", d().venues.pool ? "Available" : "Unavailable"],
                 ]} />
                 <p class="fine">Use fictional details. The issuer knows them. Venues see only the attributes they request. A rare combination can identify you. <a href="#/docs/credentials">How credentials work</a></p>
               </Panel>
@@ -154,7 +144,6 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
               <Show when={writable() && door() === "faucet" && d().venues.faucet.schema === mine()?.summary?.schema}><Show when={d().faucet.lamports !== null} fallback={<p class="empty">The faucet on this network does not pay claims.</p>}>
                 <Faucet desk={d()} session={session} then={refetch} which={mine()?.whole?.slot} />
               </Show></Show>
-              <Show when={writable() && door() === "pool" && d().venues.pool?.schema === mine()?.summary?.schema && d().venues.pool}>{pool => <Pool session={session} chain={chain} asks={pool()} />}</Show>
               <Show when={session.credentials.handed()}>{a => <Left admission={a()} />}</Show>
             </Show>
           </div>
@@ -176,7 +165,7 @@ export function Credentials(p: { chain: Chain; session: Session; at: string }) {
         <div class="theorem-chips">
           <TheoremChip name="door_sound" path="panzk/lean/PanZk/Zkvm/CredentialGate.lean" />
           <TheoremChip name="door_sybil_bound" path="panzk/lean/PanZk/Zkvm/CredentialGate.lean" />
-          <TheoremChip name="gated_trade_sound" path="panzk/lean/PanZk/Zkvm/CredentialGate.lean" />
+          <TheoremChip name="act_sound" path="panzk/lean/PanZk/Zkvm/SolanaSquaredCredentialLegSound.lean" />
         </div>
       </div>
     </details>
@@ -198,15 +187,10 @@ function PolicyDetails(p: { chain: Chain; desk: NodeDesk; door: Door; showEra: b
   const policy = () => p.desk.venues[p.door]!;
   const network = p.chain.network;
   const source = () => [p.chain.url(), network()?.vault, p.desk.issuer, p.desk.era, p.desk.enrolled].join("/");
-  const setsSource = () => source() + "/" + p.chain.state()?.batches;
   const [tree, { refetch: retryTree }] = createResource(() => p.showEra && source(), async key => {
     const t = await p.chain.node().issuerList();
     if (t.era !== p.desk.era || t.attestation.issuer_epoch !== t.era) throw new Error("Issuer era changed.");
     return { key, root: t.attestation.cred_root };
-  });
-  const [sets, { refetch: retrySets }] = createResource(() => p.door === "pool" && setsSource(), async key => {
-    const s = await p.chain.node().associationSets();
-    return { key, clean: s.clean_root, bad: s.bad_gap_root };
   });
   const required = () => NAMES.flatMap((name, i) => BigInt(policy().must_show) & (1n << BigInt(i)) ?
     [name + " " + reads(i, policy().shown[i]!)] : []).join(", ");
@@ -215,14 +199,8 @@ function PolicyDetails(p: { chain: Chain; desk: NodeDesk; door: Door; showEra: b
       <Facts of={[
         ["Proof profile", policy().profile === "standard128" ? "Standard128" : policy().profile === "everyday80" ? "Everyday80" : policy().profile],
         ["Age range", policy().range.join(" to ")], ["Required attributes", required() || "None"],
-        ...(p.door === "poll" ? [["Votes", count(p.desk.poll.acted)]] : p.door === "faucet" ? [["Claims this day", count(p.desk.faucet.acted)]] : []),
+        ...(p.door === "poll" ? [["Votes", count(p.desk.poll.acted)]] : [["Claims this day", count(p.desk.faucet.acted)]]),
       ] as Fact[]} />
-      <Show when={p.door === "pool"}>
-        <Show when={!sets.error && sets.latest?.key === setsSource() && sets.latest} fallback={
-          sets.error ? <p role="alert">Association roots unavailable. <button type="button" class="text" onClick={() => void retrySets()}>Retry</button></p> : <p role="status">Reading association roots…</p>
-        }>{s => <details><summary>Note eligibility roots</summary><Facts of={[["Clean set root", <Copy text={s().clean} what="clean set root" />], ["Bad set gap root", <Copy text={s().bad} what="bad set gap root" />]]} /></details>}</Show>
-        <a href="#/markets/notes">Private swaps</a>
-      </Show>
     </>}>
       <Facts of={[["Schema", p.desk.schema], ["Faucet window", p.desk.faucet.window]]} />
       <Show when={!tree.error && tree.latest?.key === source() && tree.latest} fallback={
@@ -275,9 +253,7 @@ function At(p: { desk: NodeDesk; door: Door; session: Session; which: string | u
   const request = createMemo((): { policy: Policy; act: Act } => {
     const at = p.door, policy = policyOf(p.desk.issuer, p.desk.venues[at]!), zeros = "00".repeat(32);
     if (at === "faucet") return { policy, act: { faucet: { day: p.desk.faucet.window, to: zeros } } };
-    if (at === "poll") return { policy, act: { vote: { poll: p.desk.poll.id, choice: "0", question: p.desk.poll.question, option: p.desk.poll.options[0]! } } };
-    // Only use this dry run for attribute eligibility. A real swap binds the note and has zero scope.
-    return { policy: { ...policy, association: null }, act: { once: { kind: "door", window: p.desk.era, subject: zeros } } };
+    return { policy, act: { vote: { poll: p.desk.poll.id, choice: "0", question: p.desk.poll.question, option: p.desk.poll.options[0]! } } };
   });
   const [review] = createResource(() => JSON.stringify([p.which, p.desk.era, request()]), () => p.session.credentials.preview(request()).catch(e => ({ error: said(e) })));
   const named = (r: Review) => r.effects.filter(e => NAMES.includes(e.label)), tag = (r: Review) => r.effects.filter(e => ["The venue knows you by", "Which credential", "The issuer"].includes(e.label));
@@ -289,10 +265,8 @@ function At(p: { desk: NodeDesk; door: Door; session: Session; which: string | u
       <Match when={review.state === "ready" && review.latest === undefined}><p class="empty">Your wallet extension shows these details when you use the venue.</p></Match>
       <Match when={good(review.latest)?.refused}>{why => <p class="outcome" data-is="failed" role="status">This credential does not qualify because {why()}. No proof was sent.</p>}</Match>
       <Match when={good(review.latest)}>{r => <><Facts of={named(r()).map((e): Fact => [e.label, e.text, e.level === "warn" ? "bad" : /^proved/.test(e.text) ? "good" : "quiet"])} />
-        <Show when={p.door !== "pool"}>
-          <details><summary>Credential and scoped tag</summary><Facts of={tag(r()).map((e): Fact => [e.label, e.text])} /></details>
-        </Show>
-        <p class="fine">{p.door === "pool" ? "This preview checks only your attributes. The wallet checks the note when you trade. Pool trades have no identifying tag." : "Each credential has one tag per poll and one per faucet day. The venue sees the tag and the details marked as shown."} <a href="#/docs/credentials">Privacy limits</a></p></>}</Match>
+        <details><summary>Credential and scoped tag</summary><Facts of={tag(r()).map((e): Fact => [e.label, e.text])} /></details>
+        <p class="fine">Each credential has one tag per poll and one per faucet day. The venue sees the tag and the details marked as shown. <a href="#/docs/credentials">Privacy limits</a></p></>}</Match>
     </Switch></div>
   </Panel>;
 }
@@ -330,24 +304,6 @@ function Poll(p: Acts) {
   const vote = (i: number) => doing(async () => { await p.session.credentials.doors().vote(i, p.desk); await p.then(); return "Counted. This credential has voted in this poll."; });
   return <Panel title="A poll, one vote for each credential" note={p.desk.poll.question}>
     <ul class="log"><For each={p.desk.poll.options}>{(name, i) => { const go = vote(i()); return <li><strong>{name}</strong><span>{some(p.desk.poll.tally[i()] ?? 0, "vote")}</span><Go of={go} name="Vote for this" busy="Proving on this device…" quiet /></li>; }}</For></ul>
-  </Panel>;
-}
-
-function Pool(p: { session: Session; chain: Chain; asks: NodePolicy }) {
-  const [amount, setAmount] = createSignal("0.1"), [keeper, setKeeper] = createSignal(false);
-  const go = doing(async () => {
-    const n = units(amount(), 9);
-    if (!n) throw new Error("Enter an amount of SOL above zero.");
-    const state = p.chain.state(), pool = state?.pool, market = p.chain.network()?.flow;
-    const q = pool && market && flowQuote(market, false, n, BigInt(state?.flowBuyLotFee ?? "0"), BigInt(pool.lamports), BigInt(pool.tokens));
-    if (!q) throw new Error("This amount must fund a whole lot at the current price.");
-    return p.session.act(l => l.swap(false, n, q.pays * 99n / 100n, undefined, keeper()));
-  });
-  return <Panel title="The gated pool" note={`Ages ${p.asks.range[0]} to ${p.asks.range[1]}. Only eligible notes can trade.`}>
-    <div class="form"><Field name="Give" unit="SOL" value={amount()} set={setAmount} numeric />
-      <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
-      <p class="fine">The wallet sets the minimum at 99% of its local quote, rounded down. The venue sees your disclosed attributes and a proof tied to the note you spend, with no identifying tag. <a href="#/you/notes">View private notes</a></p>
-      <Go of={go} name="Trade a private note" busy="Proving on this device…" /></div>
   </Panel>;
 }
 

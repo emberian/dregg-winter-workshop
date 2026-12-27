@@ -113,17 +113,6 @@ record! {
 }
 
 record! {
-    /// What a venue asks beside a spend of a shielded note.
-    #[derive(Clone, Debug)]
-    pub struct Gate {
-        policy: Policy,
-        credential: Credential,
-        tree: Tree,
-        sets: Option<Sets>,
-    }
-}
-
-record! {
     /// How a credential stands with its issuer.
     #[derive(Clone, Debug)]
     pub struct Standing {
@@ -398,37 +387,5 @@ impl Sets {
     /// Whether the note at `at` can be shown to be clean and not bad.
     pub fn takes(&self, at: u32, commitment: &[u8; 32]) -> bool {
         self.clean.iter().any(|(n, cm)| n.0 == u64::from(at) && cm.0 == *commitment) && !self.bad.iter().any(|n| n.0 == u64::from(at))
-    }
-}
-
-/// What a gated venue gets beside a spend, read.
-pub struct Gated {
-    pub policy: CredentialPolicy,
-    pub credential: engine::Credential,
-    pub sets: Option<SetLists>,
-    pub effects: Vec<Effect>,
-}
-
-impl Gate {
-    /// The sets that the venue holds a note against.
-    pub fn sets(&self) -> Result<Option<&Sets>, String> {
-        match (self.policy.association, &self.sets) {
-            (None, _) => Ok(None),
-            (Some(d), Some(s)) if s.depth == d => Ok(Some(s)),
-            _ => Err("the venue asks that the note is clean, and the node shows no sets of that depth".into()),
-        }
-    }
-
-    pub fn read(&self) -> Result<Gated, String> {
-        let policy = self.policy.of()?;
-        self.policy.fits(&self.credential)?;
-        let (credential, among) = self.credential.at(&self.tree)?;
-        let sets = self.sets()?;
-        let mut effects = vec![info("The venue asks for a credential", hex(&policy.venue))];
-        effects.extend(self.policy.effects(&self.credential, &credential.tag(&UNLINKABLE_TRADE_SCOPE), "this trade", (self.tree.era.0, among)));
-        if sets.is_some() {
-            effects.push(info("The note", "is shown to be in the venue's clean set and outside its bad set, and to be yours. Which note it is, is not shown"));
-        }
-        Ok(Gated { policy, credential, sets: sets.map(Sets::lists), effects })
     }
 }

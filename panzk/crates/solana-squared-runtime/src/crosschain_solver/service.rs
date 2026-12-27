@@ -124,7 +124,6 @@ pub enum Intent {
         fee: u64,
         spend_wire_hex: String,
         change: Option<ShieldedRecordWire>,
-        admission_hex: Option<String>,
     },
 }
 
@@ -640,10 +639,10 @@ impl Solver {
             }
             Intent::Deliver { terms_hex } => self.deliver(seen, self.terms(&terms_hex)?),
             Intent::Refund { terms_hex, note, record } => self.refund(self.terms(&terms_hex)?, note, record),
-            Intent::Cashout { to, lamports, fee, spend_wire_hex, change, admission_hex } => {
+            Intent::Cashout { to, lamports, fee, spend_wire_hex, change } => {
                 let id = H.keccak256(&hex::decode(&spend_wire_hex).map_err(|e| e.to_string())?);
                 self.cashout(id, to, lamports, MempoolAction::ShieldedExit {
-                    to_hex: hex::encode(to), lamports, fee, spend_wire_hex, change, admission_hex,
+                    to_hex: hex::encode(to), lamports, fee, spend_wire_hex, change,
                 })
             }
         }

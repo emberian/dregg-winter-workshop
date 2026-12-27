@@ -337,8 +337,7 @@ function AppLinks(p: { chain: Chain }) {
     <li><a href="#/apps/credentials">Credentials</a><span>{p.chain.runs().credentials ? "Issuer and venues" : "Device only"}</span></li>
     <Show when={issuer()}>{d => <For each={doors.filter(id => d().venues[id])}>{id => {
       const link = recordLink({ kind: "door", id });
-      return <li><a href={link.href}>{link.text}</a><span>{id === "pool" ? "Credential required" :
-        id === "poll" ? count(d().poll.acted) + " votes" : count(d().faucet.acted) + " claims"}</span></li>;
+      return <li><a href={link.href}>{link.text}</a><span>{id === "poll" ? count(d().poll.acted) + " votes" : count(d().faucet.acted) + " claims"}</span></li>;
     }}</For>}</Show>
     <li><a href="#/apps/gate">Withdrawal policy</a><span>Demo</span></li>
   </>;

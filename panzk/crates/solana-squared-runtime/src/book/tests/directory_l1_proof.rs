@@ -1164,7 +1164,7 @@ fn an_upload_that_begins_before_the_setup_registers_a_name_when_it_is_whole() {
         vec![
             MempoolAction::Piece { given_hex: "00".into(), word_proof_hex: None },
             MempoolAction::Door {
-                act: crate::doors::DoorAct::Word { word_hex: "00".into(), issuer_auth: None },
+                act: crate::doors::DoorAct::Vote { poll: 1, choice: 0, admission_hex: "00".into() },
             },
         ],
         &[],

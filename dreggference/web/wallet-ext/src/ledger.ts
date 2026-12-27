@@ -9,7 +9,6 @@ import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
 import { CLEAN_VAULT_BYTES, CleanVault, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
-import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
@@ -724,13 +723,6 @@ export class Ledger {
     return s as NodeState & { of: NonNullable<NodeState["of"]> };
   }
 
-  /** What the shielded account's venue asks beside a spend, on a network where it asks for anything. */
-  async #gate(node: Node): Promise<Policy | undefined> {
-    // A node that has no credentials says so. One that says nothing may have them.
-    const desk = await node.credentials().catch(e => { if (e instanceof Unanswered) throw e; return undefined; });
-    return desk?.venues.pool ? policyOf(desk.issuer, desk.venues.pool) : undefined;
-  }
-
   // --- Shielded notes ---
 
   async quote(sell: boolean, amount: bigint, privateFlow = true): Promise<string> {
@@ -799,7 +791,6 @@ export class Ledger {
       const delegated = useKeeper && !needsKeeper;
       const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       if (!needsKeeper) await this.#note(id, { draft });
-      const gate = await this.#gate(node);
       let p!: Record<string, unknown>;
       for (let retry = 0; ; retry++) {
         const { of } = s0;
@@ -807,11 +798,11 @@ export class Ledger {
         const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
         try {
           p = await this.#withNotes(of, () => this.wallet.approve({ submitFlowOrder: { ...(!needsKeeper ? { receiptId: id } : {}), of, sell, amount, least, until, to, avoid, useKeeper: useKeeper && needsKeeper,
-            ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}), gate } }));
+            ...(delegated ? { collectForMe: true } : {}), ...(tradeNow ? { tradeNow: true } : {}) } }));
           break;
         } catch (e) {
           if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
-          const next = await this.#mergeOne(id, node, n, s0, giveAsset, avoid, gate, `Merging notes (${retry + 1}) before sending…`);
+          const next = await this.#mergeOne(id, node, n, s0, giveAsset, avoid, `Merging notes (${retry + 1}) before sending…`);
           if (!next) throw e;
           s0 = next;
         }
@@ -944,15 +935,13 @@ export class Ledger {
     });
   }
 
-  /** Take the note of an offer that was not filled back, whatever the node does with the offer. Where a venue asks for credentials, the new note is clean there only
-   *  if the wallet shows its credential with this (`shown`). */
-  renew(id: string, shown = false): Promise<Entry> {
+  /** Take the note of an offer that was not filled back, whatever the node does with the offer. */
+  renew(id: string): Promise<Entry> {
     return this.#do("Offer taken back", async () => {
       const { node, n } = await this.#pinned(), { of } = await this.#shielded(node, n), offer = (await this.activity()).find(a => a.id === id)?.offer;
       if (!offer) throw new Error("There is no such offer.");
-      const gate = shown ? await this.#gate(node) : undefined;
-      const p = await this.#withNotes(of, () => this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier, gate } }));
-      await node.desk("/renew", { spend: p.spend, kept: p.payout, rest: p.change, admission: p.admission });
+      const p = await this.#withNotes(of, () => this.wallet.approve({ shieldedRenew: { of, nullifier: offer.nullifier } }));
+      await node.desk("/renew", { spend: p.spend, kept: p.payout, rest: p.change });
       const s = await this.#shielded(node, n);
       return { seq: this.#checked(n, s)!.seq, detail: `Your note of ${offer.amount} ${offer.sell ? "units of asset " + of.asset : "lamports"} or more is a new note, and no batch can fill the offer.` };
     });
@@ -1018,37 +1007,35 @@ export class Ledger {
   /** Run one 2-in `/renew` merge avoiding `avoid` and wait until `/state` reflects it. Returns `null` if fewer than two free notes exist. */
   async #mergeOne(
     id: string, node: Node, n: Network, s: NodeState & { of: NonNullable<NodeState["of"]> },
-    asset: string, avoid: readonly string[], gate: Policy | undefined, detail: string | null,
+    asset: string, avoid: readonly string[], detail: string | null,
   ): Promise<(NodeState & { of: NonNullable<NodeState["of"]> }) | null> {
     if (detail !== null) await this.#note(id, { detail });
     let p: Record<string, unknown>;
     try {
-      p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } }));
+      p = await this.#withNotes(s.of, () => this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid } }));
     } catch (e) {
       if (said(e).includes(NEED_TWO_NOTES)) return null;
       throw e;
     }
-    const receipt = await node.desk<{ commitment?: string }>("/renew", { spend: p.spend, kept: p.payout, rest: p.change, admission: p.admission });
+    const receipt = await node.desk<{ commitment?: string }>("/renew", { spend: p.spend, kept: p.payout, rest: p.change });
     const nf = typeof p.nullifier === "string" ? p.nullifier : undefined;
     const cm = typeof receipt?.commitment === "string" ? receipt.commitment : (p.payout as { commitment?: string } | undefined)?.commitment;
     return this.#afterRenew(node, n, nf, cm);
   }
 
   /** Merge fragmented unspent notes of `asset` over `/renew` (`2-in / 3-out Op::Renew`, settled on L1).
-   *  Stops once at most `targetNotes` notes remain (default 2 so the full balance fits one spend without serializing on a single change note).
-   *  Always requests the pool's credential gate where one exists so clean notes are never silently turned unclean. */
+   *  Stops once at most `targetNotes` notes remain (default 2 so the full balance fits one spend without serializing on a single change note). */
   mergeNotes(asset: string, targetNotes = 2): Promise<Entry> {
     return this.#do("Merged private notes", async id => {
       const { node, n } = await this.#pinned();
       const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
-      const gate = await this.#gate(node);
       let s = await this.#shielded(node, n), merges = 0;
       const start = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n).length;
       const planned = Math.max(0, start - targetNotes);
       for (; merges < 32; merges++) {
         const held = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of))).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n);
         if (held.length <= targetNotes || held.length < 2) break;
-        const next = await this.#mergeOne(id, node, n, s, asset, avoid, gate, planned > 0 ? `Merging ${merges + 1} of ${planned}…` : null);
+        const next = await this.#mergeOne(id, node, n, s, asset, avoid, planned > 0 ? `Merging ${merges + 1} of ${planned}…` : null);
         if (!next) break;
         s = next;
       }
@@ -1057,13 +1044,11 @@ export class Ledger {
     });
   }
 
-  /** Where 3+ unspent notes cover `needed` but no 1 or 2 notes do, cascade 2-in `/renew` merges first so the subsequent spend succeeds on L1.
-   *  Always passes the pool's credential gate where one exists so clean notes stay clean. */
+  /** Where 3+ unspent notes cover `needed` but no 1 or 2 notes do, cascade 2-in `/renew` merges first so the subsequent spend succeeds on L1. */
   async #ensureCoverable(
     id: string, node: Node, n: Network, s0: NodeState & { of: NonNullable<NodeState["of"]> }, asset: string, needed: bigint, avoid: readonly string[],
   ): Promise<NodeState & { of: NonNullable<NodeState["of"]> }> {
     let s = s0;
-    let gate: Policy | undefined | null = null;
     for (let step = 0; step < 32; step++) {
       const amounts = (await this.#withNotes(s.of, () => this.wallet.holdings(s.of)))
         .filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n)
@@ -1074,18 +1059,16 @@ export class Ledger {
       if (topTwo >= needed) return s;
       const total = amounts.reduce((acc, v) => acc + v, 0n);
       if (total < needed) return s;
-      if (gate === null) gate = await this.#gate(node);
-      const next = await this.#mergeOne(id, node, n, s, asset, avoid, gate, `Merging notes (${step + 1}) before sending…`);
+      const next = await this.#mergeOne(id, node, n, s, asset, avoid, `Merging notes (${step + 1}) before sending…`);
       if (!next) return s;
       s = next;
     }
     return s;
   }
 
-  /** Have the wallet approve a spend of `needed` lamports of its notes, and merge notes first where no two of them have as much. `gate` is what a merge shows at a venue that asks for
-   *  credentials; with `null` it is asked for when a merge needs it. */
+  /** Have the wallet approve a spend of `needed` lamports of its notes, and merge notes first where no two of them have as much.  */
   async #outOfNotes(
-    id: string, node: Node, n: Network, s0: NodeState & { of: NonNullable<NodeState["of"]> }, needed: bigint, gate: Policy | undefined | null,
+    id: string, node: Node, n: Network, s0: NodeState & { of: NonNullable<NodeState["of"]> }, needed: bigint,
     request: (of: NonNullable<NodeState["of"]>, avoid: string[]) => Record<string, unknown>,
   ): Promise<{ s: NodeState & { of: NonNullable<NodeState["of"]> }; p: Record<string, unknown> }> {
     const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
@@ -1094,26 +1077,22 @@ export class Ledger {
       try { return { s, p: await this.#withNotes(s.of, () => this.wallet.approve(request(s.of, avoid))) }; }
       catch (e) {
         if (avoid.length === 0 || retry >= 32 || !/merge notes (?:two at a time )?first/i.test(said(e))) throw e;
-        if (gate === null) gate = await this.#gate(node);
-        const next = await this.#mergeOne(id, node, n, s, "0", avoid, gate, `Merging notes (${retry + 1}) before sending…`);
+        const next = await this.#mergeOne(id, node, n, s, "0", avoid, `Merging notes (${retry + 1}) before sending…`);
         if (!next) throw e;
         s = next;
       }
     }
   }
-
-  /** Lamports of a note to an address on L1, without a word on whose they were. With `shown` what is left of the note stays clean at a venue that asks for
-   *  credentials, and the node sees the credential's tag beside the address. */
-  exit(to: string, lamports: bigint, shown = false): Promise<Entry> {
+  /** Lamports of a note to an address on L1, without a word on whose they were. */
+  exit(to: string, lamports: bigint): Promise<Entry> {
     return this.#do("Shielded exit", async id => {
       const { node, n, solana } = await this.#pinned(), at = address32(to);
       await this.#opens(solana, lamports);
-      const gate = shown ? await this.#gate(node) : undefined;
-      const { s, p } = await this.#outOfNotes(id, node, n, await this.#shielded(node, n), lamports + FEE, shown ? gate : null,
-        of => ({ shieldedExit: { of, to: at, lamports, fee: FEE, gate } }));
+      const { s, p } = await this.#outOfNotes(id, node, n, await this.#shielded(node, n), lamports + FEE,
+        of => ({ shieldedExit: { of, to: at, lamports, fee: FEE } }));
       const { batches } = s;
       return this.#leaves(id, node, n, at, lamports, async () => {
-        await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });
+        await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change });
         return BigInt(batches);
       }, true);
     });
@@ -2817,9 +2796,8 @@ export class Ledger {
         await this.#update(await this.#mine(), lacks, FEE, { shield: { account: s.of.account } });
         await this.#appears(async () => { s = await this.#shielded(node, n); return await has(s) >= lamports ? true : null; });
       }
-      const gate = await this.#gate(node);
-      const { p } = await this.#outOfNotes(id, node, n, s, lamports, gate, (of, avoid) => ({ shieldedPay: { of, to: payment, name: to.name, lamports, avoid, gate } }));
-      await node.desk("/renew", { spend: p.spend, kept: p.payout, rest: p.change, admission: p.admission });
+      const { p } = await this.#outOfNotes(id, node, n, s, lamports, (of, avoid) => ({ shieldedPay: { of, to: payment, name: to.name, lamports, avoid } }));
+      await node.desk("/renew", { spend: p.spend, kept: p.payout, rest: p.change });
       const after = await this.#afterRenew(node, n, p.nullifier as string, (p.payout as { commitment: string }).commitment);
       return { seq: this.#checked(n, after)!.seq, ...(lacks > 0n ? { moved: String(-(lacks + FEE)) } : {}), detail: "A private payment. Only the two of you can read it." };
     });

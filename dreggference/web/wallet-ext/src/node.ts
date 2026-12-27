@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // A node of a SolanaSquared network, and a Solana RPC, over HTTP. What they answer is data: what it is worth is for `ledger.ts` to
 // find out with the wallet's module. A node that is reached through relays (`solana-squared onion-gateway`) has the gateway's URL here.
-import type { NodeDesk, NodeSets, NodeTree } from "./credentials.ts";
+import type { NodeDesk, NodeTree } from "./credentials.ts";
 import type { Published } from "./tape.ts";
 import { readState } from "./record-history.ts";
 import { encode } from "./wire.ts";
@@ -574,8 +574,6 @@ export class Node {
   }
   /** The issuer's list, whole. */
   issuerList(): Promise<NodeTree> { return this.#ask("/credentials/tree"); }
-  /** The gated pool's association sets, whole. */
-  associationSets(): Promise<NodeSets> { return this.#ask("/credentials/sets"); }
   enroll(body: { attrs: string[]; hold: string }): Promise<{ slot: string; era: string }> { return this.#ask("/credentials/enroll", JSON.stringify(body)); }
   claimOnce(body: { kind: string; window: string; to: string; admission: string }): Promise<{ tag: string; paid: Record<string, unknown> }> { return this.#ask("/credentials/claim", JSON.stringify(body)); }
   vote(body: { poll: string; choice: number; admission: string }): Promise<{ tag: string; tally: number[] }> { return this.#ask("/credentials/vote", JSON.stringify({ ...body, choice: String(body.choice) })); }

@@ -219,7 +219,7 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         add("directoryV2", address_of(&crate::names::account()), L1Proof);
     }
     if is_bound_credentials_account(env, &state.ledger)
-        && let Some(b) = env.doors.as_ref().and_then(|d| d.bound.as_ref())
+        && let Some(b) = env.doors.as_ref().map(|d| &d.bound)
     {
         add("credentials", address_of(&b.account), L1Proof);
     }

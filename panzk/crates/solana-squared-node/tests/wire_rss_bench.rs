@@ -207,7 +207,6 @@ fn build_fixture_json() -> (Vec<u8>, Vec<u8>) {
                 },
                 change: None,
                 keeper_cap_hex: None,
-                admission_hex: None,
                 crowd: Default::default(),
             })
         })

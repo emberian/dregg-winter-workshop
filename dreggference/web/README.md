@@ -77,8 +77,8 @@ it has a stand-in, with a passkey and with nothing. It takes about a minute wher
 
 `scripts/explorer-check.mjs URL` opens every page of the explorer of a served site at two widths, follows a payout to its batch and to Solana, and searches by each kind of name.
 
-`scripts/credentials-check.mjs --node URL` works the page of credentials against a node whose sequencer has `[credentials]` in its configuration, with a gated pool and a faucet that
-pays claims, and reads the body of every request the page makes. `--bad COMMAND` marks the notes bad and looks that the wallet then proves nothing.
+`scripts/credentials-check.mjs --node URL` works the page of credentials against a node whose sequencer has `[credentials]` in its configuration and a faucet that
+pays claims, and reads the body of every request the page makes.
 
 A real Phantom (26.49.0) was walked through by hand of a script on 2026-12-23: one signature opens the account, a withdrawal arrives at its address, and it signs a deposit. Phantom looks at
 mainnet until its Testnet Mode is on, and calls a Devnet transaction unsafe; the page says how to turn it on.

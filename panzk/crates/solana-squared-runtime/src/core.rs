@@ -2315,11 +2315,10 @@ impl Common {
             return if *what == DoorsQuery::All { Ok(Value::Null) } else { Err("this network has no credentials".into()) };
         };
         match what {
-            DoorsQuery::All => Ok(d.describe_with(e, &self.env, &s.ledger)),
+            DoorsQuery::All => Ok(d.describe(e)),
             DoorsQuery::Tree => d.tree(),
-            DoorsQuery::Sets => d.sets(e, s.notes.as_ref().ok_or("no pool of this network asks for an admission")?.note_root()),
             DoorsQuery::Claim { tag_hex } => d.claimed(&crate::config::decode_hex_exact("a tag", tag_hex)?),
-            DoorsQuery::Issued => serde_json::to_value(d.told_with(e, &s.ledger)).map_err(|e| e.to_string()),
+            DoorsQuery::Issued => serde_json::to_value(d.told(e, &s.ledger)?).map_err(|e| e.to_string()),
         }
     }
 
@@ -3807,13 +3806,11 @@ pub(crate) fn check_keys(manifest: &NetworkManifest, role: RoleKind, gpu: bool) 
         {
             return Err("this program proves a pool's orders in another shape than the network's pool names: prove with a build of the network's own commit (docs/guide/operating.md, Upgrade)".into());
         }
-        if let Some(c) = manifest.genesis_credentials.as_ref()
-            && let (Some(cd), Some(ws), Some(as_), Some(ps)) = (c.cred_desc_hex.as_deref(), c.word_shape_hex.as_deref(), c.act_shape_hex.as_deref(), c.pass_shape_hex.as_deref())
-        {
-            let cd = decode_hex_exact::<32>("cred_desc_hex", cd)?;
-            let ws = decode_hex_exact::<32>("word_shape_hex", ws)?;
-            let as_ = decode_hex_exact::<32>("act_shape_hex", as_)?;
-            let ps = decode_hex_exact::<32>("pass_shape_hex", ps)?;
+        if let Some(c) = &manifest.genesis_credentials {
+            let cd = decode_hex_exact::<32>("cred_desc_hex", &c.cred_desc_hex)?;
+            let ws = decode_hex_exact::<32>("word_shape_hex", &c.word_shape_hex)?;
+            let as_ = decode_hex_exact::<32>("act_shape_hex", &c.act_shape_hex)?;
+            let ps = decode_hex_exact::<32>("pass_shape_hex", &c.pass_shape_hex)?;
             let word = credential_word_descriptor()?.digest();
             let act = credential_leg_descriptor()?.digest();
             let pass = credential_pass_descriptor()?.digest();

@@ -30,10 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::book::{address_of, unhex};
-use crate::claims;
-use crate::markets::MarketAct;
 use crate::config::{NetworkManifest, RoleConfig, decode_hex_exact, load_secret_32, write_secret_0600};
-use crate::doors::{Attributes, DoorAct, ISSUER_FRESH, ISSUER_POP_LEAF, IssuerWordAuth, MOST_BAD, MOST_PEOPLE, SCHEMA, Told, ToldBound, Word, issuer_step_keys};
+use crate::doors::{Attributes, DoorAct, ISSUER_FRESH, ISSUER_POP_LEAF, IssuerWordAuth, MOST_PEOPLE, SCHEMA, Told, ToldBound, Word, issuer_step_keys};
 use crate::net::Num;
 use crate::wire::MempoolAction;
 
@@ -141,8 +139,6 @@ pub struct Office {
     secret: [u8; 32],
     /// What each of its people gave of the blinding factor.
     holds: Vec<Hash>,
-    /// The places of notes that the operator holds bad.
-    bad: Vec<u64>,
     journal: Journal,
     /// The operator's commands, and how many of them were carried out.
     orders: PathBuf,
@@ -168,7 +164,6 @@ impl Office {
             issuer,
             secret,
             holds: vec![],
-            bad: vec![],
             journal,
             orders: c.dir.join("operator"),
             done: 0,
@@ -202,9 +197,6 @@ impl Office {
         };
         for line in text.split_inclusive('\n').filter(|l| l.ends_with('\n')).skip(self.done) {
             match line.trim().split_once(' ').and_then(|(what, n)| Some((what, n.parse::<u64>().ok()?))) {
-                Some(("bad", place)) if self.bad.contains(&place) => {}
-                Some(("bad", place)) if place < 1 << 32 && self.bad.len() < MOST_BAD => self.bad.push(place),
-                Some(("bad", place)) => eprintln!("the bad set has no room for the place {place}"),
                 // After a restart its file has what the journal has.
                 Some(("revoke", slot)) => match self.issuer.leaves().get(slot as usize) {
                     Some(l) if *l != crate::doors::NOBODY => {
@@ -241,10 +233,10 @@ impl Office {
             self.issuer.advance(day)?;
         }
         let list = self.issuer.leaves();
-        Word::next(&mut self.issuer, at, inst, &list, &self.bad)
+        Word::next(&mut self.issuer, at, inst, &list)
     }
 
-    /// Sign the co-signed `issuer_acct` one-time step leg for `credential_word` when `at.bound` is present.
+    /// Sign the leg of the issuer's account in the transaction of a `credential_word`.
     pub fn sign_word_auth(&self, tb: &ToldBound, inst: &Root, new_era: u64, new_root: &Hash) -> Result<IssuerWordAuth, String> {
         let new_faucet_scope = scope_id(&tb.faucet_venue, b"faucet", new_era);
         let door_acct = words(&tb.door_account);
@@ -325,48 +317,40 @@ impl Office {
         Ok(())
     }
 
-    /// Build a complete `DoorAct::Word` (including `issuer_auth` on bound L1-proved doors).
-    /// On a bound door, retries at the same `issuer_nonce` reuse the persisted signed `Word`
+    /// The issuer's next word with its account's signature. Retries at the same `issuer_nonce` reuse the persisted signed `Word`
     /// so no one-time leaf ever signs two distinct digests.
     pub fn next_act(&mut self, at: &Told, inst: &Root, day: u64) -> Result<Option<DoorAct>, String> {
-        if let Some(tb) = &at.bound {
-            if let Some(p) = self.pending_word.clone() {
-                if tb.issuer_nonce > p.issuer_nonce {
-                    self.save_pending(None)?;
-                } else if tb.issuer_nonce == p.issuer_nonce {
-                    if (p.door_era, p.door_cred_root, p.door_faucet_scope)
-                        == (tb.door_era, tb.door_cred_root, tb.door_faucet_scope)
-                    {
-                        return Ok(Some(DoorAct::Word {
-                            word_hex: p.word_hex,
-                            issuer_auth: Some(p.issuer_auth),
-                        }));
-                    }
-                    return Err("bound door state moved without advancing issuer_nonce; refusing to re-sign one-time leaf".into());
-                } else {
-                    return Err("ledger issuer_nonce is behind persisted pending word; refusing to re-sign one-time leaf".into());
+        let tb = &at.bound;
+        if let Some(p) = self.pending_word.clone() {
+            if tb.issuer_nonce > p.issuer_nonce {
+                self.save_pending(None)?;
+            } else if tb.issuer_nonce == p.issuer_nonce {
+                if (p.door_era, p.door_cred_root, p.door_faucet_scope)
+                    == (tb.door_era, tb.door_cred_root, tb.door_faucet_scope)
+                {
+                    return Ok(Some(DoorAct::Word {
+                        word_hex: p.word_hex,
+                        issuer_auth: p.issuer_auth,
+                    }));
                 }
+                return Err("bound door state moved without advancing issuer_nonce; refusing to re-sign one-time leaf".into());
+            } else {
+                return Err("ledger issuer_nonce is behind persisted pending word; refusing to re-sign one-time leaf".into());
             }
         }
         let Some(w) = self.next(at, inst, day)? else {
             return Ok(None);
         };
         let word_hex = hex::encode(w.to_bytes());
-        let issuer_auth = match &at.bound {
-            Some(tb) => {
-                let auth = self.sign_word_auth(tb, inst, w.era, &w.root)?;
-                self.save_pending(Some(PendingWord {
-                    issuer_nonce: tb.issuer_nonce,
-                    door_era: tb.door_era,
-                    door_cred_root: tb.door_cred_root,
-                    door_faucet_scope: tb.door_faucet_scope,
-                    word_hex: word_hex.clone(),
-                    issuer_auth: auth.clone(),
-                }))?;
-                Some(auth)
-            }
-            None => None,
-        };
+        let issuer_auth = self.sign_word_auth(tb, inst, w.era, &w.root)?;
+        self.save_pending(Some(PendingWord {
+            issuer_nonce: tb.issuer_nonce,
+            door_era: tb.door_era,
+            door_cred_root: tb.door_cred_root,
+            door_faucet_scope: tb.door_faucet_scope,
+            word_hex: word_hex.clone(),
+            issuer_auth: issuer_auth.clone(),
+        }))?;
         Ok(Some(DoorAct::Word { word_hex, issuer_auth }))
     }
 }
@@ -514,53 +498,6 @@ impl Desk {
     }
 }
 
-/// The body of an action without its `admission`, and that.
-fn split(body: &[u8]) -> (Vec<u8>, Option<String>) {
-    const FIELD: &[u8] = b"\"admission\"";
-    if body.windows(FIELD.len()).any(|w| w == FIELD)
-        && let Ok(Value::Object(mut o)) = serde_json::from_slice::<Value>(body)
-        && let Some(a) = o.remove("admission").filter(|a| !a.is_null())
-    {
-        // One that is no text is none that verifies, and it is not taken for none.
-        return (Value::Object(o).to_string().into_bytes(), Some(a.as_str().unwrap_or_default().into()));
-    }
-    (body.to_vec(), None)
-}
-
-/// The action that `read` makes of a request to spend a note, with the `admission` that is a field beside its others.
-pub(crate) fn admitted(body: &[u8], read: impl FnOnce(&[u8]) -> Result<MempoolAction, String>) -> Result<MempoolAction, String> {
-    let (plain, admission) = split(body);
-    let mut action = read(&plain)?;
-    if let Some(a) = admission {
-        with_admission(&mut action, a);
-    }
-    Ok(action)
-}
-
-/// Put the admission that came beside `a` into it. An action that no gate looks at drops it.
-pub(crate) fn with_admission(a: &mut MempoolAction, admission: String) {
-    match a {
-        MempoolAction::FlowCurveOrder { admission_hex, .. }
-        | MempoolAction::ShieldedRenew { admission_hex, .. }
-        | MempoolAction::ShieldedExit { admission_hex, .. }
-        | MempoolAction::ShieldedTokensOut { admission_hex, .. }
-        | MempoolAction::ShieldedConsolidate { admission_hex, .. } => {
-            *admission_hex = Some(admission);
-        }
-        MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } }
-        | MempoolAction::Market {
-            act: MarketAct::Claims {
-                of: claims::Act::Split { payer: claims::Payer::Note(n), .. }
-                    | claims::Act::Bid { payer: claims::Payer::Note(n), .. }
-                    | claims::Act::DealerTrade { payer: claims::Payer::Note(n), .. },
-            },
-        } => {
-            n.admission_hex = Some(admission);
-        }
-        _ => {}
-    }
-}
-
 // --- The operator ---
 
 #[derive(Debug, Subcommand)]
@@ -569,14 +506,6 @@ pub enum CredentialsCmd {
     IssuerKey {
         #[arg(long)]
         file: PathBuf,
-    },
-    /// Mark the note at a place of the shielded account bad: whoever has it can show it innocent no more. The issuer says so to the ledger within seconds.
-    MarkBad {
-        /// The configuration of the node that has the issuer.
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        place: u64,
     },
     /// Revoke the credential in a slot of the issuer's tree. Whoever made a proof by an earlier list makes it again.
     Revoke {
@@ -620,12 +549,6 @@ pub fn run(cmd: CredentialsCmd) -> Result<(), String> {
         CredentialsCmd::IssuerKey { file } => {
             println!("{}", issuer_key(&file)?);
             Ok(())
-        }
-        CredentialsCmd::MarkBad { config, place } => {
-            if NetworkManifest::load(RoleConfig::load(&config)?.network_manifest)?.genesis_credentials.is_none_or(|c| !c.gated_pool) {
-                return Err("no pool is gated here".into());
-            }
-            order(&of(&config)?, &format!("bad {place}"))
         }
         CredentialsCmd::Revoke { config, slot } => order(&of(&config)?, &format!("revoke {slot}")),
     }

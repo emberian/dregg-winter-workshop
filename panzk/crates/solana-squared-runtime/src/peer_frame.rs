@@ -477,7 +477,7 @@ pub(super) fn burst() {
                 venue_id_hex: String::new(), until: 2 * i + j, spend_wire_hex: "12".repeat(1 << 20),
                 flow_ciphertext_wire_hex: "ab".repeat(96), flow_admit_hex: Some("34".repeat(1 << 20)),
                 payout: ShieldedRecordWire { commitment_hex: String::new(), leaf_index: 0, ciphertext_hex: String::new(), body_hex: String::new(), sealed_hex: None },
-                change: None, keeper_cap_hex: Some("private".into()), admission_hex: None, crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
+                change: None, keeper_cap_hex: Some("private".into()), crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
             };
             let start = Instant::now();
             let raw = public_order(&mut order).unwrap();
@@ -584,7 +584,6 @@ mod tests {
                 },
                 change: None,
                 keeper_cap_hex: None,
-                admission_hex: None,
                 crowd: panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::Private,
             };
             public.items.push(order.into());

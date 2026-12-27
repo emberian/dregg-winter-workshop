@@ -24,7 +24,6 @@ use panzk_zkvm::solana_squared::step::{Batch, Ledger, Root, wide};
 use panzk_zkvm::solana_squared::{Account, VkAccount};
 use serde_json::{Value, json};
 
-use crate::doors::{DoorAct, Doors, DoorsEnv};
 use crate::wire::{BinReader, BinWriter};
 
 /// Bytes of a piece without its proof, at most.
@@ -163,7 +162,7 @@ pub struct Book {
     ordered: Vec<([u8; 32], Outcome)>,
     /// The pieces minted and moved, without their proofs.
     pieces: Vec<Vec<u8>>,
-    /// What changed at the doors, in order.
+    /// What changed at the doors. Their account is not the directory's, so these are published and need no seal.
     doors: Vec<crate::doors::Entry>,
     acts: usize,
 }
@@ -183,30 +182,12 @@ impl Book {
         if self.acts < MOST { Ok(()) } else { Err("this batch has all the names, claims and votes it can: send it for the next".into()) }
     }
 
-    /// Do what somebody asks for at a door: what they are told.
-    pub fn door(&mut self, doors: &mut Arc<Doors>, env: &DoorsEnv, a: &DoorAct) -> Result<Value, String> {
-        self.room()?;
-        let mut next = Doors::clone(doors);
-        let (e, told) = next.act(env, a)?;
-        *doors = Arc::new(next);
-        self.doors.push(e);
-        self.acts += 1;
-        Ok(told)
-    }
-
-    /// Publish what a claim of the doors' own account changed.
+    /// What a leg of the doors did, for the batch's data.
     pub(crate) fn push_door_entry(&mut self, e: crate::doors::Entry) -> Result<(), String> {
         self.room()?;
         self.doors.push(e);
         self.acts += 1;
         Ok(())
-    }
-
-    /// Notes came to the shielded account at the places from `from` on.
-    pub fn notes(&mut self, doors: &mut Arc<Doors>, env: &DoorsEnv, from: u64, made: &[[u8; 32]], clean: bool) {
-        if env.pool.is_some() {
-            self.doors.extend(Arc::make_mut(doors).notes(env, from, made, clean));
-        }
     }
 
     pub(crate) fn record_studio(&mut self, body: Vec<u8>, pending: studio_bound::PendingStudio) {

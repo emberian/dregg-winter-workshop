@@ -234,7 +234,6 @@ impl MiniTrader {
             payout: to_wire(payout_rec),
             change: Some(to_wire(kept)),
             keeper_cap_hex: None,
-            admission_hex: None,
             crowd: FlowOrderCrowd::Private,
         };
         (action, escrow.commitment())

@@ -47,7 +47,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /studio/proof/<100 hex>` | yes | The mint of the piece with that process digest, with its proof, if it went through this node |
 | `GET /ledger/<64 hex>`, `/ledger/<64 hex>/<64 hex>` | yes | A ledger inside this one that settles by its own proof, by the addresses of the accounts that lead to it, up to eight, with its whole state ([Ledgers inside ledgers](ledgers.md)) |
 | `GET /child/<number>` | yes | A ledger that settles in this one, with its whole state |
-| `GET /credentials`, `/credentials/tree`, `/credentials/sets` | yes | The [credentials](credentials.md) that the network's faucet, poll and gated pool take: issuer, eras and offers; every leaf of the issuer's tree, from which a holder makes its own path; the clean and the bad set of notes |
+| `GET /credentials`, `/credentials/tree` | yes | The [credentials](credentials.md) that the network's faucet and poll take: the doors' account, issuer, eras and offers; every leaf of the issuer's tree, from which a holder makes its own path |
 | `GET /credentials/claim/<tag>` | no | Whom the faucet owes for a tag that claimed: `{window, to}` |
 | `GET /layers`, `/layers/trips/<id>`, `/layers/swaps/<id>` | yes | What a network started with `--layers` shows between ledgers: its child ledger; and how far an account's trip or a swap in two ledgers has come |
 | `GET /ready` | no | 200 or 503 with why |
@@ -128,7 +128,7 @@ One JSON object a message, by its `event`:
 | `POST /swap/keeper` | yes | Optional on a deferred network. The receiving node keeps the `keeperCap` opening, forwards the rest as `/swap` and submits the payout later. This discloses the terms. For owner collection send `/swap` without the opening. |
 | `POST /flow-settle` | yes | Collect an escrow in `pendingFlowSettles` with `{escrowCm, moneyRecord, goodsRecord, proof}`. Answers `{money, goods}` when the batch is certified. |
 | `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
-| `POST /consolidate` | yes | Refused where the vault checks proofs itself. Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. Before a pool that asks for credentials, `admission` shows every merged note clean, and the new note is clean then; without it the notes are merged and the new one is not |
+| `POST /consolidate` | yes | Refused where the vault checks proofs itself. Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. |
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
 | `POST /praod/prepare` | yes | Prepare an unsigned proof of funding or release for an exact payment floor. Send `opening`, `address`, `owner`, `nonce`, `slot`, `principal`, `bounty`, `pay`, `first`. Use integer lamports and zero the unused amounts. Limit 8 KiB. Returns the salt, movement, new commitment, opening and program proof for the wallet to pair with its own one-time leg at `/improve`. |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |

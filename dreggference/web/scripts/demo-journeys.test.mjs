@@ -5,7 +5,7 @@
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
-// The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// The rows: account, apps, private, credential, link, withdraw, name, citizen, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
@@ -329,15 +329,9 @@ row("apps: creation links and directory actions agree with this proof network", 
   await v.end();
 });
 
-row("credential: a test credential, a vote that is counted, and a claim that is paid", async (t, visitor) => {
-  const must = only?.includes("credential");
-  if (!net.credentials && !must) return t.skip("this network has no issuer of credentials");
-  assert.equal(net.credentials, true, "this network has no issuer of credentials");
-  const credProved = await supports("credentials");
-  if (!credProved && !must) return t.skip("no L1 proof for credential changes");
-  assert.equal(credProved, true, "no L1 proof for credential changes");
-  const v = await visitor("holder"), { page, panel } = v;
-  await v.account();
+/** The visitor `v` gets a test credential and votes for the first option of the poll, and the node counts it: the panel of the credential. */
+async function enrolledAndVoted(v) {
+  const { panel } = v;
   await v.go("apps/credentials");
   const mine = panel("Your credential");
   await mine.getByRole("button", { name: "Get a test credential", exact: true }).click();
@@ -349,6 +343,19 @@ row("credential: a test credential, a vote that is counted, and a claim that is 
   await panel("What left this device").getByText("Hidden, proved within 18 to 150").waitFor();
   const now = (await ask("/credentials")).poll;
   assert.equal(Number(now.tally[0]), Number(before.tally[0]) + 1, "the node counted the vote for option 0");
+  return mine;
+}
+
+row("credential: a test credential, a vote that is counted, and a claim that is paid", async (t, visitor) => {
+  const must = only?.includes("credential");
+  if (!net.credentials && !must) return t.skip("this network has no issuer of credentials");
+  assert.equal(net.credentials, true, "this network has no issuer of credentials");
+  const credProved = await supports("credentials");
+  if (!credProved && !must) return t.skip("no L1 proof for credential changes");
+  assert.equal(credProved, true, "no L1 proof for credential changes");
+  const v = await visitor("holder"), { page, panel } = v;
+  await v.account();
+  const mine = await enrolledAndVoted(v);
   const beforeFaucet = (await ask("/credentials")).faucet;
   if (must) assert.ok(beforeFaucet?.lamports != null, "DEMO_ONLY=credential requires a live credential faucet");
   if (beforeFaucet?.lamports != null) {
@@ -406,6 +413,29 @@ row("withdraw: SOL from the public account to an address on Solana", async (t, v
   await v.end();
 });
 
+const handleField = at => at.locator("input:not([type=checkbox])").first();
+/** The visitor `v`, who has an account, registers `name`: a wait until its batch is settled. */
+async function takesName(v, name) {
+  await v.go("apps/names");
+  const own = v.panel("Take a name"), register = own.getByRole("button", { name: "Register @" + name, exact: true });
+  await handleField(own).fill(name);
+  const names = await ask("/names"), state = await ask("/state");
+  assert.ok(names.v2, "directoryV2 l1_proof requires live v2 directory setup");
+  const policy = state.venueProofs?.find(p => p.venue === "directoryV2" && p.address === names.key_hex);
+  assert.equal(policy?.proofMode, "l1_proof", "directoryV2 must settle under l1_proof");
+  const settled = await watchChange(NODE, "directoryV2", T);
+  await until("the page can register @" + name, () => register.isEnabled());
+  const out = await register.locator("xpath=..").locator(".outcome").elementHandle();
+  await register.click();
+  const result = await until(`${v.who}: Register @${name}`, async () => {
+    const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
+    if (["done", "failed"].includes(now.is)) return now;
+    if (!now.here) throw new Error(`${v.who}: Register @${name}: the page dropped the form before it said what came of it`);
+  });
+  assert.equal(result.is, "done", `${v.who}: Register @${name}: ${result.text}`);
+  return settled;
+}
+
 row("name: a name is taken, and somebody with no wallet finds its account by it", async (t, visitor) => {
   const forced = only?.includes("name");
   if (!net.names) {
@@ -418,33 +448,33 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
   }
   const a = await visitor("owner"), c = await visitor("reader"), name = "gate" + Date.now().toString(36);
   await a.account();
-  await a.go("apps/names");
-  const own = a.panel("Take a name"), field = at => at.locator("input:not([type=checkbox])").first();
-  await field(own).fill(name);
-  const names = await ask("/names"), state = await ask("/state");
-  assert.ok(names.v2, "directoryV2 l1_proof requires live v2 directory setup");
-  const policy = state.venueProofs?.find(p => p.venue === "directoryV2" && p.address === names.key_hex);
-  assert.equal(policy?.proofMode, "l1_proof", "directoryV2 must settle under l1_proof");
-  const settled = await watchChange(NODE, "directoryV2", T);
-  const register = own.getByRole("button", { name: "Register @" + name, exact: true });
-  await until("the page can register @" + name, () => register.isEnabled());
-  const out = await register.locator("xpath=..").locator(".outcome").elementHandle();
-  await register.click();
-  const result = await until("owner: Register @" + name, async () => {
-    const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
-    if (["done", "failed"].includes(now.is)) return now;
-    if (!now.here) throw new Error(`owner: Register @${name}: the page dropped the form before it said what came of it`);
-  });
-  assert.equal(result.is, "done", `owner: Register @${name}: ${result.text}`);
+  const settled = await takesName(a, name);
   await settled();
   await c.go("apps/names");
-  await field(c.panel("Look somebody up")).fill("@" + name);
+  await handleField(c.panel("Look somebody up")).fill("@" + name);
   await c.page.getByRole("button", { name: "Look it up", exact: true }).click();
   await c.page.getByText(`@${name}`).first().waitFor();
   const { solana } = await a.addresses();
   // The reader sees the owner's address on Solana, shortened as the page shortens it: its beginning and its end.
   await c.page.locator(`button[title="${solana}"]`).first().waitFor();
   await a.end(); await c.end();
+});
+
+row("citizen: one browser takes a name, gets a credential and votes, and Solana has the proofs of all of it", async (t, visitor) => {
+  const must = only?.includes("citizen");
+  const lacks = !net.names || !await supports("directoryV2") ? "names" : !net.credentials || !await supports("credentials") ? "credentials" : undefined;
+  if (lacks && !must) return t.skip("this network proves no " + lacks);
+  assert.equal(lacks, undefined, "this network proves no " + lacks);
+  const v = await visitor("citizen"), name = "voter" + Date.now().toString(36);
+  await v.account();
+  await (await takesName(v, name))();
+  const voted = await watchChange(NODE, "credentials", T);
+  await enrolledAndVoted(v);
+  await voted();
+  // The name is still the visitor's, on the network where they voted.
+  await v.go("apps/names");
+  await v.panel("Your name").getByText("@" + name).first().waitFor();
+  await v.end();
 });
 
 row("agent: a letter to an agent that nobody has the key of, its inbox closed, and its episode run", async (t, visitor) => {

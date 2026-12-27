@@ -7,7 +7,6 @@
 //! * a flow order with its admission (SSQFLOW2), or a cleared order's owner payout (SSQSELF1);
 //! * a standard credential presentation (SSQVCJ01 for a trade, SSQVCJ02 for a scoped action);
 //! * a [`Presenting`]: what a credential shows at a venue, and nothing else of it (`solana_squared::credentials`);
-//! * a [`GatedSpend`]: a spend with what a venue asks beside it, which is a credential and that the note is innocent;
 //! * a [`ClaimJob`]: a set of a market of claims, and spends of its notes (`solana_squared::partition_split`);
 //! * [`HeldNotes`]: that notes which are held are innocent, for one reader, without saying which notes.
 //!
@@ -162,8 +161,8 @@ mod checked {
 
 #[cfg(feature = "spends")]
 use credentials::{
-    Admission, Credential, CredentialPolicy, GatedSpend, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets, admission_for_spend,
-    UNLINKABLE_TRADE_SCOPE, present, present_machine, trees,
+    Admission, Credential, CredentialPolicy, HeldCheck, HeldNotes, Innocence, Presentation, Presenting, Sets,
+    present, present_machine, trees,
 };
 #[cfg(feature = "spends")]
 use credentials::{context, door, no_grants};
@@ -197,7 +196,7 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
     Err(getrandom_02::Error::UNSUPPORTED)
 }
 
-/// Prove `job`: the bytes of a spend ([`shielded_spend::Spend`]) or of an [`Admission`]; for a [`GatedSpend`] the spend and the admission,
+/// Prove `job`: the bytes of a spend ([`shielded_spend::Spend`]) or of an [`Admission`];
 /// and for [`HeldNotes`] an [`Innocence`] of each, every one after its length in four bytes.
 pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(feature = "spends")]
@@ -226,8 +225,6 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         Some(vc_job::SCOPED) => vc_job::answer(&job[8..], false),
         #[cfg(feature = "spends")]
         Some(Presenting::TAG | Presenting::MACHINE_TAG) => prove_presentation(Presenting::from_bytes(job).map_err(bad)?),
-        #[cfg(feature = "spends")]
-        Some(GatedSpend::TAG) => prove_gated(GatedSpend::from_bytes(job).map_err(bad)?),
         #[cfg(feature = "spends")]
         Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
         #[cfg(feature = "spends")]
@@ -297,32 +294,14 @@ fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
         verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, job.profile)?;
         Ok(admit.to_bytes())
     };
-    if inner.starts_with(GatedSpend::TAG) {
-        let mut gated = GatedSpend::from_bytes(inner).map_err(|e| e.to_string())?;
-        let admit = match prove_admit(&gated.spend) {
-            Ok(a) => a,
-            Err(e) => {
-                wipe(&mut gated.spend);
-                forget(&mut gated.credential);
-                return Err(e);
-            }
-        };
-        let gated_bytes = prove_gated(gated)?;
-        // `prove_gated` returns framed `[spend, admission]`; append `admit` as the 3rd framed item.
-        let mut out = gated_bytes;
-        out.extend_from_slice(&(admit.len() as u32).to_le_bytes());
-        out.extend_from_slice(&admit);
-        Ok(out)
-    } else {
-        let mut job = Job::from_bytes(inner).ok_or("Invalid flow spend job.")?;
-        let res = (|| {
-            let admit = prove_admit(&job)?;
-            let spend = prove_spend(&job)?;
-            Ok(framed(&[spend, admit]))
-        })();
-        wipe(&mut job);
-        res
-    }
+    let mut job = Job::from_bytes(inner).ok_or("Invalid flow spend job.")?;
+    let res = (|| {
+        let admit = prove_admit(&job)?;
+        let spend = prove_spend(&job)?;
+        Ok(framed(&[spend, admit]))
+    })();
+    wipe(&mut job);
+    res
 }
 
 /// Job tag for sealing a timed forced L1 kind-3 entry (`seal_window_log2 in 1..=8`) using
@@ -603,25 +582,6 @@ fn framed(items: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(b);
     }
     out
-}
-
-#[cfg(feature = "spends")]
-fn prove_gated(mut g: GatedSpend) -> Result<Vec<u8>, String> {
-    let answer = (|| {
-        let (policy, s, seed) = (&g.policy, &g.spend.spending, g.spend.seed);
-        let sets = g.sets.as_ref().map(trees).transpose()?;
-        let era = g.credential.attestation.issuer_epoch;
-        let a = admission_for_spend(policy, &g.credential, era, s, seed, sets.as_ref().map(|(c, b)| (c, b)), seed)?;
-        let admission = checked(&a, policy, &UNLINKABLE_TRADE_SCOPE, &s.nullifier())?;
-        if let (Some(i), Some((clean, bad))) = (&a.innocence, &sets) {
-            let roots = Sets { clean_root: clean.root(), bad_gap_root: bad.root() };
-            i.check_held(clean.depth(), &roots, &s.scope, &s.root, &a.presentation.outputs().1, policy.profile).map_err(|e| e.to_string())?;
-        }
-        Ok(framed(&[prove_spend(&g.spend)?, admission]))
-    })();
-    wipe(&mut g.spend);
-    forget(&mut g.credential);
-    answer
 }
 
 /// The split's proof, if there is a split, and then each spend.

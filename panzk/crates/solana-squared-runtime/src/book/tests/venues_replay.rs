@@ -288,7 +288,7 @@ fn idle_only_private_orders_and_replay_guards() {
 
 /// On a non-checkpoint batch (`seq % EVERY != 0`), `Assembled::replays` catches
 /// divergences in every off-ledger `DeskState` side-car (`opened_notes`, `window`,
-/// `pending_flow_clean`, `cleared`, `admitted`, `seats`, `agents.draw`, untouched
+/// `cleared`, `admitted`, `seats`, `agents.draw`, untouched
 /// `notes.reserve`, `leaves`, `spent`, `names`, `markets`, `svm`, `pool`,
 /// `proved_pool`, `trail`, `tip`), and `finish_proofs` refuses missing producer
 /// proofs (`None` when `prove == true`) as well as orphan `ProvedPool` legs without
@@ -338,10 +338,6 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
     check_caught(&mut a, &mut env, &pre, &public, every, "window",
         |s| { s.window.push(Resting { intent: [0x11; 32], until: 999, crowd: FlowOrderCrowd::Private }); },
         |s| { s.window.pop(); },
-    );
-    check_caught(&mut a, &mut env, &pre, &public, every, "pending_flow_clean",
-        |s| { s.pending_flow_clean.insert([0x22; 32], false); },
-        |s| { s.pending_flow_clean.remove(&[0x22; 32]); },
     );
     check_caught(&mut a, &mut env, &pre, &public, every, "cleared",
         |s| {

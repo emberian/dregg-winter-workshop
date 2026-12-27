@@ -61,6 +61,7 @@ pub fn credential(told: &Value, tree: &Value, slot: u64, attrs: [u64; 6], blind:
 }
 
 /// An admission to one act: `kind` in `window`, for `subject`.
+#[allow(dead_code)]
 pub fn act(p: &CredentialPolicy, c: &Credential, kind: &[u8], window: u64, subject: &[u8; 32], seed: u8) -> Result<Admission, String> {
     let presentation = present(p, c, &scope_id(&p.venue, kind, window), subject, None, [seed; 32])?;
     Ok(Admission { presentation: Presentation::UniformBlind(presentation), innocence: None })

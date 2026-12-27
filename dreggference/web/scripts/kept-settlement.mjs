@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The account opening on /names is for a certified header. Wait through
+// The opening of an account is for a certified header. Wait through
 // that header, then ask the explorer which proof the vault accepted.
 import assert from "node:assert/strict";
 import { getJson, waitForSettlement } from "./demo-checks.mjs";
@@ -9,7 +9,9 @@ const digest = /^(?!0{64}$)[0-9a-f]{64}$/;
 function changed(venue, before, after) {
   if (venue === "directoryV2") return after.v2?.count > (before.v2?.count ?? 0)
     && !!after.v2.dirStateCommit && after.v2.dirStateCommit !== before.v2?.dirStateCommit;
-  const field = { studio: "studio", studioMove: "studio", credentials: "doors" }[venue];
+  // The doors' account is of nothing else.
+  if (venue === "credentials") return !!after.account && after.account.commitment_hex !== before.account?.commitment_hex;
+  const field = { studio: "studio", studioMove: "studio" }[venue];
   return !!field && !!after.boundFrame?.[field] && after.boundFrame[field] !== before.boundFrame?.[field];
 }
 
@@ -17,9 +19,9 @@ export function checkChange(venue, before, after, rows) {
   const key = after.key_hex;
   assert.match(key, digest);
   assert.equal(before.key_hex, key);
-  assert.equal(after.account?.key_hex, key, "missing opening of the shared account");
+  assert.equal(after.account?.key_hex, key, "missing opening of the account");
   assert.match(after.account.commitment_hex, digest);
-  assert.notEqual(after.account.commitment_hex, before.account?.commitment_hex, "the shared account did not change");
+  assert.notEqual(after.account.commitment_hex, before.account?.commitment_hex, "the account did not change");
   const seq = BigInt(after.account.seq);
   assert.ok(seq > BigInt(before.account?.seq ?? -1), "stale certified batch");
   assert.ok(changed(venue, before, after), "no change of " + venue);
@@ -43,14 +45,20 @@ export function checkSettlement(seq, execution, batch) {
 // Take the first snapshot immediately before a successful action. The
 // script checks its specific effect (piece, vote, etc.) in the page.
 export async function watchChange(url, venue, timeout = 300_000) {
-  const [before, manifest] = await Promise.all(["/names", "/manifest"].map(p => getJson(url + p)));
+  // The names and the studio are in the directory's account. The doors have their own.
+  const look = async () => {
+    if (venue !== "credentials") return getJson(url + "/names");
+    const { account } = await getJson(url + "/credentials");
+    return { key_hex: account, account: await getJson(url + "/light/account/" + account) };
+  };
+  const [before, manifest] = await Promise.all([look(), getJson(url + "/manifest")]);
   return async () => {
     const end = Date.now() + timeout;
-    const openingEnd = ["studio", "studioMove", "directoryV2"].includes(venue) ? end : Math.min(end, Date.now() + 15_000);
-    let after = await getJson(url + "/names");
+    const openingEnd = ["studio", "studioMove", "directoryV2", "credentials"].includes(venue) ? end : Math.min(end, Date.now() + 15_000);
+    let after = await look();
     while (!changed(venue, before, after) && Date.now() < openingEnd) {
       await new Promise(resolve => setTimeout(resolve, 500));
-      after = await getJson(url + "/names");
+      after = await look();
     }
     const seq = checkChange(venue, before, after, (await getJson(url + "/state")).venueProofs ?? []);
     await waitForProof(url, seq, manifest.execution, end - Date.now());

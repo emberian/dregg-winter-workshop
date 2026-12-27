@@ -49,13 +49,13 @@ ML-DSA-65 is available elsewhere as a key of an account: a quorum of devices und
 
 ## Put a door on a venue
 
-`solana_squared::credentials` in `panzk-zkvm` has what a receiver checks. A `CredentialPolicy` names the issuer and schema, the attributes that must be shown and their values, and bounds on the first. A `Venue` is that policy with the kinds of credential it takes: its own issuer's, and a `StandardPolicy` each for an SD-JWT and an mDL. `admit` checks a presentation of any of them and keeps the same two outputs (`CredentialGate.door_sound`), and `admit_spend` also checks that the note being spent is in the venue's clean set and outside its bad one.
+`solana_squared::credentials` in `panzk-zkvm` has what a receiver checks. A `CredentialPolicy` names the issuer and schema, the attributes that must be shown and their values, and bounds on the first. A `Venue` is that policy with the kinds of credential it takes: its own issuer's, and a `StandardPolicy` each for an SD-JWT and an mDL. `admit` checks a presentation of any of them and keeps the same two outputs (`CredentialGate.door_sound`).
 
-**A trade has no per-credential tag.** The generated pool uses `UNLINKABLE_TRADE_SCOPE`. Its scope and tag are both 32 zero bytes. Shown attributes can still identify a trader. Generated venues use the network's issuer unless the operator configures additional credential policies.
+**On a network, ask for a pass.** A program that settles by proof lets in whoever comes with a [pass](#what-solana-checks-for-the-doors). A pass has no scope and no tag, so nobody can match two of them by one. Shown attributes can still identify whoever comes.
 
-## What Solana checks for a poll or a faucet
+## What Solana checks for the doors
 
-Look up `account` in `GET /credentials`. In `GET /state`, find the `venueProofs` entry for `credentials` at that address. When its `proofMode` is `l1_proof`, the door has its own ledger account. Solana checks the proof of the batch that changes it. The demo uses blinded credentials for this door.
+The doors have an account of the ledger of their own: `account` in `GET /credentials`. Solana checks the proof of each batch that has a leg of it. They take blinded credentials.
 
 * **The issuer updates the list.** Its signing account authorizes the old and new tree roots, epochs and faucet scopes together. Within an epoch the faucet scope stays the same. An update leaves every spent tag, vote and claim in place.
 * **The holder votes or claims.** The wallet proves membership under the current root and epoch. The door checks the issuer, schema, scope, exact disclosure policy, capability and expiry. The demo checks that the holder is a person and that the hidden age is between 18 and 150 inclusive. A tag can be spent once in its scope. If the list changes before the proof arrives, the wallet needs a fresh path and proof.
@@ -67,7 +67,7 @@ A program of yours can ask for a pass without any setting of the network. It ope
 
 The three programs are `credential_word`, `credential_leg` and `credential_pass`. Their entry theorems are `word_sound`, `act_sound`, `verified_action` and `pass_sound` in `PanZk.Zkvm.SolanaSquaredCredentialLegSound`. The ledger step checks the issuer account signature. The proof of membership uses the holder's secret and the door's public capability.
 
-No network has a door before its shielded pool yet: `gated_pool` in a manifest is refused, because no proof of a batch says whom such a door let in. The committee signs whole snapshots, including the list of leaves and the lookup from claim tags to recipients. The proof commits to the list root and the claims log root. A reader using those lookups relies on the snapshot or can replay the published entries.
+The committee signs whole snapshots, including the list of leaves and the lookup from claim tags to recipients. The proof commits to the list root and the claims log root. A reader using those lookups relies on the snapshot or can replay the published entries.
 
 ## Run a network with credentials
 
@@ -81,14 +81,13 @@ solana-squared localnet up --dir net --credentials
 
 For a network that others join, `solana-squared keygen --credentials` writes the same files:
 
-* `[genesis_credentials]` in `network.toml`, which every node reads: the issuer's public key and `[genesis_credentials.poll]`. A network has it from its beginning. A node with another table makes other batches than the rest.
+* `[genesis_credentials]` in `network.toml`, which every node reads: the issuer's public key, its account, the four verifiers of the doors' proofs, and `[genesis_credentials.poll]`. A network has it from its beginning. A node with another table makes other batches than the rest.
 * `[credentials]` in the TOML file of the first node that makes batches: `issuer_key_file`, `dir` for the issuer's journal, and `faucet`, the URL of the process that pays claims. Start that one as in [A faucet](operating.md#a-faucet), at that address. Without `faucet` no claim is paid, and the poll works.
 
 To put your own issuer in, make its key with `solana-squared credentials issuer-key --file issuer.key`. It prints what `issuer_pubkey_hex` is.
 
 ```sh
-solana-squared credentials revoke   --config <sequencer.toml> --slot <place in the issuer's list>
-solana-squared credentials mark-bad --config <sequencer.toml> --place <place of the note>
+solana-squared credentials revoke --config <sequencer.toml> --slot <place in the issuer's list>
 ```
 
 The issuer signs an update for the next batch. Once a revocation takes effect, the old root no longer works.
@@ -97,14 +96,11 @@ Know these limits:
 
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
-* A batch takes up to sixteen names, claims and votes together. A proof-bound door takes at most one vote, faucet claim or pass in that batch. Its proof needs the first closing of the original batch.
-* A proof-bound door retains 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
-* An exit or a renewal needs no admission. The notes that it makes without one are not clean, and cannot be traded there.
-* A merge of up to eight notes needs none either, and the note it makes without one is not clean. With an admission that shows every merged note in the clean set and outside the bad one, two notes to a proof, the note it makes is clean (Lean `gated_merge_innocent`). The wallet merges only clean notes when it shows its credential.
+* A batch takes up to sixteen names, claims and votes together. The door takes at most one vote, faucet claim or pass in that batch. Its proof needs the first closing of the original batch.
+* The door keeps 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
 
 ## Whom you trust
 
 * **The issuer** decides who is enrolled and how often, and says which day it is. It knows every credential's attributes. Of the blinding factor it is given a hash, so neither it nor a venue can tell whose a tag is (`CredentialGate.unlinkable_by_issuer`). That holds on a network of ours too, where the issuer is a part of the first producer's node. Where few people have the attributes that a venue asks to see, those say a lot by themselves.
-* **Whoever publishes the clean and the bad set** decides which deposits are innocent. Here the ledger's rules make the clean one, and the issuer the bad one.
 * **The faucet** can fail to pay what the ledger says it owes. The ledger takes one claim a day from a credential, so there is no second one to pay.
 * **The venue** learns the shown attributes, plus a scope tag for a claim or vote.

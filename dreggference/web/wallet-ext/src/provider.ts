@@ -64,8 +64,6 @@ export type ProvedSpend = {
   /** The root, two nullifiers, three commitments and the proof (`shielded_spend::Spend::from_bytes`). */
   spend: Uint8Array;
   until: string | null; payout: NoteRecord | null; change: NoteRecord | null; nullifier: string; root: string;
-  /** What the venue asked for beside it, when the request named the venue's policy as its `gate`. */
-  admission?: Uint8Array;
 };
 /** The pinned node can report a waiting order, a cleared escrow to collect, or two immediate payouts. The opening stays out of this reply. */
 export type SubmittedOrder = { spend: Uint8Array; nullifier: string; secondNullifier?: string; until: string; settled: Record<string, unknown> };
@@ -85,15 +83,15 @@ export type ShieldedFeature = { readonly [Shielded]: {
   /** Order at most `amount` of the one for at least `least` of the other, until the slot `until`. Keep the terms, returned nullifiers and expiry for settlement.
    * Leave both flags absent for owner collection. Only useKeeper enables immediate settlement on a per-leg vault.
    * On a deferred vault, collectForMe instead asks to disclose the opening to the pinned node for unattended collection. */
-  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; useKeeper?: boolean; collectForMe?: boolean; tradeNow?: boolean; to?: Uint8Array; avoid?: readonly string[]; gate?: Policy }) => Promise<SubmittedOrder>;
+  readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; useKeeper?: boolean; collectForMe?: boolean; tradeNow?: boolean; to?: Uint8Array; avoid?: readonly string[] }) => Promise<SubmittedOrder>;
   /** Take back an offer that was not filled, or merge two unspent notes of `asset` via 2-in `Op::Renew` on L1. */
-  readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier?: string; secondNullifier?: string; asset?: string; avoid?: readonly string[]; gate?: Policy }) => Promise<ProvedSpend>;
+  readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier?: string; secondNullifier?: string; asset?: string; avoid?: readonly string[] }) => Promise<ProvedSpend>;
   /** Pay `lamports` of the wallet's notes to somebody's payment address `to`, privately: a renewal whose first note is theirs. `name` is what they were looked up by. */
-  readonly pay: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array | string; name?: string; lamports: bigint; avoid?: readonly string[]; gate?: Policy }) => Promise<ProvedSpend>;
+  readonly pay: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array | string; name?: string; lamports: bigint; avoid?: readonly string[] }) => Promise<ProvedSpend>;
   /** An order of the hall of baskets that a note pays for. */
   readonly basket: (input: { account: WalletAccount; of: ShieldedAccount; basket: Record<string, unknown> }) => Promise<ProvedSpend>;
   /** Take `lamports` out to the address `to` on L1. */
-  readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint; gate?: Policy }) => Promise<ProvedSpend>;
+  readonly exit: (input: { account: WalletAccount; of: ShieldedAccount; to: Uint8Array; lamports: bigint; fee: bigint }) => Promise<ProvedSpend>;
 } };
 /** Signed by one-time keys: of the account that pays, and of the one that is paid if it is in the ledger (`wallet-wasm/src/update.rs` `Signed`). */
 export type SignedUpdate = { auth: readonly Uint8Array[]; from: string; to: string | null; /** The last slot it is good in: send it again as it is until then. */ until: string; /** The transaction's digest: a batch that has the update has it. */ tx: string; readonly paid: Record<string, unknown> | null;
@@ -160,9 +158,8 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
     return out;
   }
   const spent = async (account: WalletAccount, request: Record<string, unknown>) => {
-    const r = await transport.request({ method: "sign", account: own(account).address, request }) as Omit<ProvedSpend, "spend" | "admission"> & { spend: string; admission?: string };
-    const { admission, ...rest } = r;
-    return { ...rest, spend: unhex(r.spend), ...(admission === undefined ? {} : { admission: unhex(admission) }) };
+    const r = await transport.request({ method: "sign", account: own(account).address, request }) as Omit<ProvedSpend, "spend"> & { spend: string };
+    return { ...r, spend: unhex(r.spend) };
   };
   return Object.freeze({
     version: "1.0.0" as const, name: WALLET_NAME, icon: ICON, chains: CHAINS as IdentifierArray,

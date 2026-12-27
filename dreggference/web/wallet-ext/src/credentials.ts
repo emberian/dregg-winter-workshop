@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Credentials beside the wallet's module (`wallet-wasm/src/credentials.rs`): what a node says of them, in the module's words, and what a page
-// does with them at a node's doors. A node gives an issuer's list and a venue's sets whole, so asking for them says nothing of who asks.
+// does with them at a node's doors. A node gives an issuer's list whole, so asking for it says nothing of who asks.
 import type { Node } from "./node.ts";
 
 /** A credential as the wallet keeps it, sealed. All of it but the issuer and the schema stays on this device, until the user shows some of it. */
@@ -20,17 +20,15 @@ export type Presented = { admission: string; tag: string; scope: string; subject
 export type Tree = { era: string; leaves: string[]; attestation: { issuerEpoch: string; credRoot: string; signature: string } };
 export type Sets = { depth: number; clean: [string, string][]; bad: string[] };
 
-/** The same from a node (`GET /credentials`, `/credentials/tree`, `/credentials/sets`). */
+/** The same from a node (`GET /credentials`, `/credentials/tree`). */
 export type NodePolicy = { venue: string; schema: string; must_show: string; shown: string[]; range: [string, string]; association: number | null; profile: string };
-export type NodeDesk = { account?: string; issuer: string; schema: string; era: string; enrolled: number; venues: { faucet: NodePolicy; poll: NodePolicy; pool: NodePolicy | null };
+export type NodeDesk = { account?: string; issuer: string; schema: string; era: string; enrolled: number; venues: { faucet: NodePolicy; poll: NodePolicy };
   faucet: { window: string; lamports: string | null; acted: number }; poll: { id: string; question: string; options: string[]; tally: number[]; acted: number } };
 export type NodeTree = { era: string; leaves: string[]; attestation: { issuer_epoch: string; cred_root: string; signature: string } };
-export type NodeSets = Sets & { clean_root: string; bad_gap_root: string; scope: string; anchor: string };
 
 export const policyOf = (issuer: string, p: NodePolicy): Policy =>
   ({ venue: p.venue, issuer, schema: p.schema, mustShow: p.must_show, shown: p.shown, range: p.range, association: p.association, profile: p.profile });
 export const treeOf = ({ era, leaves, attestation: a }: NodeTree): Tree => ({ era, leaves, attestation: { issuerEpoch: a.issuer_epoch, credRoot: a.cred_root, signature: a.signature } });
-export const setsOf = ({ depth, clean, bad }: NodeSets): Sets => ({ depth, clean, bad });
 
 /** The attributes of the demonstration issuer's schema, in order. */
 export const DEMO_SCHEMA = String(0x5351_4944_0000_0001n);

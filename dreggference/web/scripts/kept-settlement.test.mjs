@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkChange, checkSettlement, waitForProof } from "./kept-settlement.mjs";
+import { checkChange, checkSettlement, waitForProof, watchChange } from "./kept-settlement.mjs";
 
 const key = "a".repeat(64), room = "b".repeat(64), root = "c".repeat(64);
 const execution = { room: "venues:" + room, root };
-const before = { key_hex: key, account: null, v2: null, boundFrame: { doors: key, studio: key } };
+const before = { key_hex: key, account: null, v2: null, boundFrame: { studio: key } };
 const after = { key_hex: key, account: { key_hex: key, commitment_hex: root, seq: "7" },
-  v2: { count: 1, dirStateCommit: room }, boundFrame: { doors: root, studio: room } };
+  v2: { count: 1, dirStateCommit: room }, boundFrame: { studio: room } };
 for (const venue of ["directoryV2", "studio", "credentials"]) {
-  test(venue + " requires its own update and proof at the shared address", () => {
+  test(venue + " requires its own update and proof at its address", () => {
     const row = { venue, address: key, proofMode: "l1_proof" };
     assert.equal(checkChange(venue, before, after, [row]), 7n);
     for (const rows of [[], [row, row], [{ ...row, address: root }], [{ ...row, proofMode: "committee_checked" }]]) {
       assert.throws(() => checkChange(venue, before, after, rows));
     }
-    assert.throws(() => checkChange(venue, before, { ...before, account: after.account }, [row]));
+    // The names and the studio share an account, so that it moved does not say which of them did. The doors' is theirs alone.
+    if (venue !== "credentials") assert.throws(() => checkChange(venue, before, { ...before, account: after.account }, [row]));
     assert.throws(() => checkChange(venue, after, after, [row]));
   });
 }
@@ -43,6 +44,22 @@ test("a wallet receipt checks the exact batch under the span key", async t => {
   await waitForProof("/node", 7n, execution, 5_000);
   assert.deepEqual(seen, ["/node/status", "/node/explore/batch/7"]);
   await assert.rejects(waitForProof("/node", 8n, execution, 5_000));
+});
+
+test("a vote is seen at the doors' own account, and not at the directory's", async t => {
+  const doors = "d".repeat(64), asked = [];
+  let voted = false;
+  t.mock.method(globalThis, "fetch", async url => {
+    asked.push(url);
+    const held = { key_hex: doors, commitment_hex: voted ? root : room, seq: voted ? "7" : "6" };
+    return Response.json({ ok: { "/manifest": { execution }, "/credentials": { account: doors }, ["/light/account/" + doors]: held,
+      "/state": { venueProofs: [{ venue: "credentials", address: doors, proofMode: "l1_proof" }] }, "/status": { l1_seq: 9, settled_by: "proof" },
+      "/explore/batch/7": { seq: 7, settled: { first: 7, seq: 7, by: "proof", proof_bytes: 123, key_digest: root } } }[url] });
+  });
+  const settled = await watchChange("", "credentials", 5_000);
+  voted = true;
+  await settled();
+  assert.ok(!asked.includes("/names"));
 });
 
 test("agent settlement requires one policy for that account on a proof vault", async () => {

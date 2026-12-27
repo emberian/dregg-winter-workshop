@@ -112,7 +112,7 @@ fn records_are_of_the_first_note_of_their_leg() {
         let (mut from, mut want) = (before, vec![]);
         for (made, records) in legs {
             want.extend(records.iter().filter_map(|c| Some((*c, (from + made.iter().position(|l| l == c)?) as u64))));
-            w.notes_made(&env, notes.clone(), made.clone(), records.iter().map(a_record).collect(), true);
+            w.notes_made(notes.clone(), made.clone(), records.iter().map(a_record).collect());
             from += made.len();
         }
         let got: Vec<(Hash, u64)> = w.state.records.pool.iter().map(|r| (decode_hex_exact("commitment_hex", &r.commitment_hex).unwrap(), r.leaf_index)).collect();
