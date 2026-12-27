@@ -1337,9 +1337,13 @@ fn an_account_comes_down_is_changed_by_messages_and_leaves() {
         execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net"))
     };
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    // Exercise message semantics locally. The network rejects guest code
-    // until the proof can discharge its execution evidence.
-    assert!(crate::config::ledger_code(&m.execution, &m.profile, &programs).is_err());
+    // Key generation pins the evidence tree. A bare room still cannot admit
+    // this program. Keep the local message transition exercise below.
+    let code = crate::config::ledger_code(&m.execution, &m.profile, &programs).unwrap();
+    assert_ne!(code, crate::config::ledger_code(&m.execution, &m.profile, &[]).unwrap());
+    let bare = L1ExecutionKind::in_room(crate::cli::ROOM);
+    assert_eq!(crate::config::ledger_code(&bare, &m.profile, &programs).unwrap_err(),
+        "deployed programs require a pinned execution tree");
     let env = |n: u8| {
         let mut e = Env::local_steps(&m, &dir.path().join(n.to_string()));
         let chain = crate::config::deployed_chain(e.of.id, e.of.profile, &programs).unwrap().unwrap();
