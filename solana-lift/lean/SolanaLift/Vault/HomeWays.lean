@@ -50,19 +50,6 @@ def wayTo (d : Nat) (who : Nat → Nat) (ok : Trail → Bool) : Bool := match sw
   | some outs => outs.all fun o => absurd_ o.at_.sym || ok o
   | none => false
 def wayRuns (d : Nat) (who : Nat → Nat) : Bool := wayTo d who fun o => wayKeeps d who o && wayMarks d o
-/-- Two runs that each show one half. -/
-theorem way_both {d : Nat} {who : Nat → Nat} (a : wayTo d who (wayKeeps d who) = true) (b : wayTo d who (wayMarks d) = true) : wayRuns d who = true := by
-  unfold wayRuns
-  unfold wayTo at *
-  split at a
-  · rename_i outs e
-    rw [e] at b
-    refine List.all_eq_true.mpr fun o ho => ?_
-    have a := List.all_eq_true.mp a o ho
-    have b := List.all_eq_true.mp b o ho
-    simp only [Bool.or_eq_true, Bool.and_eq_true] at a b ⊢
-    exact a.elim .inl fun a => b.elim .inl fun b => .inr ⟨a, b⟩
-  · cases a
 theorem way_0 : wayRuns 0 id = true := by decide +kernel
 theorem way_0' : wayRuns 0 keyToo = true := by decide +kernel
 theorem way_1 : wayRuns 1 id = true := by decide +kernel
