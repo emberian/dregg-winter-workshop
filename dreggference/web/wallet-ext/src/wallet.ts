@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
-import { Desk } from "./module.ts";
+import type { Desk } from "./module.ts";
 import type { Account, Core, Review } from "./core.ts";
 import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, setsOf, treeOf } from "./credentials.ts";
 import type { Disclosure } from "./disclosure.ts";
@@ -145,6 +145,7 @@ type SubmittedFlow = { keeper: string; delegated?: boolean; clearingFee?: string
 
 export class Wallet {
   readonly core: Core;
+  readonly #noteReader: (() => Promise<Desk>) | undefined;
   readonly store: Store;
   readonly ask: Ask;
   readonly prove: Prove;
@@ -159,7 +160,8 @@ export class Wallet {
   #passed: string | undefined;
   /** One change of what is stored at a time. */
   #writes: Promise<unknown> = Promise.resolve();
-  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>) {
+  constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>, noteReader?: () => Promise<Desk>) {
+    this.#noteReader = noteReader;
     this.core = core; this.store = store; this.ask = ask; this.prove = prove; this.used = used; this.own = own; this.#assert = sign;
   }
 
@@ -319,6 +321,7 @@ export class Wallet {
     if (!diff.length) return true;
     if (await this.ask<boolean>("network", { diff, anchor }) !== true) return false;
     await this.#write(async () => { await this.store.set("permissions", {}); await this.store.set("network", next); });
+    if (now?.syncMirrors && this.#account) this.lock();
     return true;
   }
 
@@ -718,10 +721,11 @@ export class Wallet {
     return routes;
   }
 
-  async #active(n: Network, of: ShieldedAccount): Promise<ShieldedAccount> {
-    if (!Array.isArray(of.records) || of.recordsWhole !== true) throw new Error("Incomplete payment history.");
-    const records = of.records;
+  async #plan(n: Network, history?: ShieldedAccount) {
     const routes = await this.#syncRoutes(n), server = routes[0]!;
+    const of = history ?? (await server.state()).of;
+    if (!of || !Array.isArray(of.records) || of.recordsWhole !== true) throw new Error("Incomplete payment history.");
+    const records = of.records;
     const root = JSON.parse(new TextDecoder().decode(await server.octets("/sync/root"))).ok;
     if (!root || !/^[0-9]{1,20}$/.test(root.epoch)) throw new Error("No certified note epoch.");
     const { epoch, seq, pin, certificate } = root;
@@ -730,10 +734,16 @@ export class Wallet {
       anchor: n.anchor, now: String(Math.floor(Date.now() / 1000)), epoch, seq, pin, certificate,
       leaves: of.leaves, spent: of.spent, records, replies,
     } });
+    return { epoch, pin, indices, bytes, records, server };
+  }
+
+  async #active(n: Network, of: ShieldedAccount): Promise<ShieldedAccount> {
+    const { epoch, pin, indices, bytes, records, server } = await this.#plan(n, of);
     if (!records.length) return of;
+    if (!this.#noteReader) throw new Error("This wallet has no private note reader.");
     const table = unhex(bytes), width = table.length / records.length;
     const picks = Array.from({ length: 16 }, (_, i) => indices[i] ?? 0);
-    const reader = await Desk.load(await (await fetch(chrome.runtime.getURL("names.wasm"))).arrayBuffer());
+    const reader = await this.#noteReader();
     const random = hex(crypto.getRandomValues(new Uint8Array(32)));
     const ask = reader.call({ noteRead: { pin, random, width, picks } }, table);
     const { blob } = reader.call("noteFinish", await server.octets("/sync/vpir/" + epoch, ask.blob));
@@ -757,8 +767,9 @@ export class Wallet {
   async #receiving(nonce: string): Promise<{ address: string; ownerRoot: string }> {
     const n = await this.network();
     if (!n?.syncMirrors) return this.core.call({ address: { nonce } });
-    const [server] = await this.#syncRoutes(n);
-    const { epoch } = await server!.buckets("0");
+    // A bare epoch number from the node cannot choose the receiving keys.
+    if (!this.#noteReader) throw new Error("This wallet has no private note reader.");
+    const { epoch } = await this.#plan(n);
     return this.core.call({ mirrorAddress: { nonce, epoch, vault: n.vault, mirrors: n.syncMirrors.length } });
   }
 

@@ -3,6 +3,7 @@ import { ClerkRpc } from "./clerk-rpc.ts";
 import { PasskeyProofs, type Delegation } from "./passkey-proofs.ts";
 import type { AuthorityRegistration, SignedAssertion, CheckedPasskey } from "./passkey.ts";
 import { concat } from "./wire.ts";
+import { Desk } from "./module.ts";
 import { Core } from "./core.ts";
 import { type DcApiPresentRequest, DcApiSessions } from "./dcapi-core.ts";
 import type { Attempt } from "./gate.ts";
@@ -15,7 +16,7 @@ export type StartClerk = { port: MessagePort; wasm: ArrayBuffer; spends?: string
 
 /** Serve a private port in a dedicated worker. Only the page can show WebAuthn and approval dialogs. */
 export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_passkey.wasm", prepare?: () => Promise<unknown>,
-    naming?: (wallet: Wallet, request: unknown) => Promise<unknown>): void {
+    naming?: (wallet: Wallet, request: unknown) => Promise<unknown>, noteReader?: () => Promise<Desk>): void {
   const attempts = new Map<number, Attempt>();
   let serial = 0;
   const load = (url?: string) => async () => {
@@ -39,7 +40,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
   }, prove, () => {
     clearTimeout(timer);
     timer = setTimeout(() => { void rpc.call("expired"); }, LOCK_MINUTES * 60_000);
-  }, true, sign));
+  }, true, sign, noteReader ?? (start.names ? async () => Desk.load(await load(start.names)()) : undefined)));
   let queue: Promise<unknown> = Promise.resolve();
   const dispatch = async (method: string, [arg, second]: unknown[]): Promise<unknown> => {
     const w = await made;

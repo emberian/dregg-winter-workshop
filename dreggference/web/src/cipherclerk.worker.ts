@@ -5,7 +5,8 @@ import { openDirectory, proveRegistration, type WalletRequest } from "./lib/nami
 import { serveClerk, type StartClerk } from "../wallet-ext/src/clerk-host";
 import { answered, type Exports, moduleOf } from "../wallet-ext/src/prover";
 import type { Proving, Ran } from "../webgpu-prover/plan";
-import { compiled, prewarm, run, timed } from "../webgpu-prover/run";
+import { Desk } from "../wallet-ext/src/module";
+import { alone, compiled, prewarm, run, timed } from "../webgpu-prover/run";
 import passkeyModule from "../../../panzk/docs/panzk_passkey.wasm?url";
 import { provers } from "./provers";
 
@@ -48,5 +49,5 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
     const answer = await directory.call({ ...asked, ...(floor === undefined ? {} : { seen: floor }) });
     if (answer.witness !== undefined) seen.set(scope, answer.witness);
     return answer;
-  });
+  }, () => compiled(provers.names).then(alone).then(Desk.of));
 };

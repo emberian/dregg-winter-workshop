@@ -33,9 +33,10 @@ const store: Store = {
   async set(key, value) { await guarded; await chrome.storage.local.set({ [key]: value }); },
 };
 const LOCK = "lock";
+const openReader = async () => Desk.load(await fetched(chrome.runtime.getURL("names.wasm")));
 const wallet = (async () => new Wallet(await Core.load(await fetched(chrome.runtime.getURL("wallet.wasm"))), store,
-  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), typeof document === "undefined" ? offscreenProver() : prover(() => fetched(chrome.runtime.getURL("prover.wasm")), () => fetched(chrome.runtime.getURL("names.wasm")), () => fetched(chrome.runtime.getURL("art.wasm")), false, () => fetched(chrome.runtime.getURL("prover.credentials.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }))();
-const ledger = wallet.then(w => new Ledger(w, new Names(async () => Desk.load(await fetched(chrome.runtime.getURL("names.wasm"))))));
+  (kind, details, attempt, work) => decisions.ask(kind, details, attempt, work), typeof document === "undefined" ? offscreenProver() : prover(() => fetched(chrome.runtime.getURL("prover.wasm")), () => fetched(chrome.runtime.getURL("names.wasm")), () => fetched(chrome.runtime.getURL("art.wasm")), false, () => fetched(chrome.runtime.getURL("prover.credentials.wasm"))), () => { void chrome.alarms.create(LOCK, { delayInMinutes: LOCK_MINUTES }); }, false, undefined, openReader))();
+const ledger = wallet.then(w => new Ledger(w, new Names(openReader)));
 async function lock() {
   (await wallet).lock(); decisions.dismiss();
   await chrome.alarms.clear(LOCK);
