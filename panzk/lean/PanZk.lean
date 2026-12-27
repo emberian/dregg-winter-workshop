@@ -596,6 +596,7 @@ import PanZk.ZkLean.AgileVerifierShards
 import PanZk.Zkvm.ScoringDealer
 import PanZk.Zkvm.CanonicalMarkets
 import PanZk.Zkvm.FinancialNonGriefdomCapstone
+import PanZk.Zkvm.FrozenProgram
 import PanZk.Zkvm.FrozenVaultItems
 import PanZk.Zkvm.FrozenVaultItemsExample
 import PanZk.Zkvm.VenueFlowCrossing

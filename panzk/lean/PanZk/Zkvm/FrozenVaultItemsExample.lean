@@ -276,7 +276,7 @@ def times (slot : Word) : Prop := slot = 5#64
 
 variable {Q' : NotesAsked} {d : Nat}
 
-theorem reached : Reached7 comp asked reader vaultKey signs times HOLDER Q' d [pot] id frozen :=
+theorem reached : Reached7 comp asked reader vaultKey signs times HOLDER (fun _ _ => False) Q' d [pot] id frozen :=
   .then_ (.then_ (.then_ (.then_ (.opened Dg.zero) (.enqueue _ annKey 18 rfl)) (.enqueue _ annKey 9 rfl)) (.settle _ 1 [] root rfl (Nat.zero_le _) (by decide) (Nat.zero_le _))) (.freeze _ rfl)
 
 theorem under {v : Vault7} (h : v.book = { frozen.book with reclaimed := v.reclaimed }) : Under comp asked v.book ledger := by
@@ -295,18 +295,18 @@ theorem home_is : homeAt cfg false signerVk Dg.zero Dg.zero 0#64 = wide waitsKey
 def to : Dg := tag 91
 
 /-- **Three owners are paid all that they have, in turn**, and then the reserve is what no batch took and what the order in the pot is owed. -/
-theorem everybody_leaves : ∃ v, Reached7 comp asked reader vaultKey signs times HOLDER Q' d [pot] id v ∧ v.paid.map (·.n) = [5, 4, 3] ∧ v.reserve = 9 + 6 ∧ Under comp asked v.book ledger := by
+theorem everybody_leaves : ∃ v, Reached7 comp asked reader vaultKey signs times HOLDER (fun _ _ => False) Q' d [pot] id v ∧ v.paid.map (·.n) = [5, 4, 3] ∧ v.reserve = 9 + 6 ∧ Under comp asked v.book ledger := by
   have at_ : frozen.root = root := rfl
-  have ann : Pays comp asked reader vaultKey signs times HOLDER Q' d [pot] root (.account annKey) (slotOf annKey) to 3 := by
-    have p := a_solana_key_leaves (N := reader) (vault := vaultKey) (onTime := times) (signed := signs) (holds := fun x => x = tag 74) (Q' := Q') (d := d) (pots := [pot]) sound bc (under (v := frozen) rfl) (k := wide annKey) (l := 3)
+  have ann : Pays comp asked reader vaultKey signs times HOLDER (fun _ _ => False) Q' d [pot] root (.account annKey) (slotOf annKey) to 3 := by
+    have p := a_solana_key_leaves (N := reader) (vault := vaultKey) (onTime := times) (signed := signs) (holds := fun x => x = tag 74) (Says := fun _ _ => False) (Q' := Q') (d := d) (pots := [pot]) sound bc (under (v := frozen) rfl) (k := wide annKey) (l := 3)
       (by rw [bc.empty]; exact .head _) (by decide) (nar_wide _) to
     simpa only [nar_wide, at_] using p
-  have waits : Pays comp asked reader vaultKey signs times HOLDER Q' d [pot] root (.account waitsKey) (slotOf waitsKey) to 4 := by
-    have p := all_that_waits_leaves (N := reader) (vault := vaultKey) (onTime := times) (signed := signs) (holds := fun x => x = tag 74) (Q' := Q') (d := d) (pots := [pot]) (to := to) sound bc (under (v := frozen) rfl) (floored := false) (fun _ => rfl) home_asked (l := 4)
+  have waits : Pays comp asked reader vaultKey signs times HOLDER (fun _ _ => False) Q' d [pot] root (.account waitsKey) (slotOf waitsKey) to 4 := by
+    have p := all_that_waits_leaves (N := reader) (vault := vaultKey) (onTime := times) (signed := signs) (holds := fun x => x = tag 74) (Says := fun _ _ => False) (Q' := Q') (d := d) (pots := [pot]) (to := to) sound bc (under (v := frozen) rfl) (floored := false) (fun _ => rfl) home_asked (l := 4)
       (by rw [home_is, bc.empty]; exact .tail _ (.head _)) (by decide) (.inl ⟨0#400, rfl, by simp [reader], rfl⟩)
     simpa only [home_is, nar_wide, at_] using p
-  have book : Pays comp asked reader vaultKey signs times HOLDER Q' d [pot] root (.account bookKey) (slotOf bookKey) to 5 := by
-    have p := an_account_leaves_by_its_proofs (N := reader) (vault := vaultKey) (onTime := times) (signed := signs) (holds := fun x => x = tag 74) (Q' := Q') (d := d) (pots := [pot]) (to := to) sound (under (v := frozen) rfl) (k := wide bookKey) (w := bookAcc)
+  have book : Pays comp asked reader vaultKey signs times HOLDER (fun _ _ => False) Q' d [pot] root (.account bookKey) (slotOf bookKey) to 5 := by
+    have p := an_account_leaves_by_its_proofs (N := reader) (vault := vaultKey) (onTime := times) (signed := signs) (holds := fun x => x = tag 74) (Says := fun _ _ => False) (Q' := Q') (d := d) (pots := [pot]) (to := to) sound (under (v := frozen) rfl) (k := wide bookKey) (w := bookAcc)
       (.tail _ (.tail _ (.head _))) (n := 5) (by decide) (by decide) (.last _ Dg.zero (-5#64) _ 5#64 5 rfl (by decide) (by simp only [bookAcc, nar_wide, reader]; decide))
     simpa only [nar_wide, at_] using p
   have keys : annKey ≠ waitsKey ∧ annKey ≠ bookKey ∧ waitsKey ≠ bookKey := by decide
@@ -315,7 +315,7 @@ theorem everybody_leaves : ∃ v, Reached7 comp asked reader vaultKey signs time
   · simp [frozen, keys.2.1.symm, keys.2.2.symm]
 
 /-- What `frozen_vault_covers_every_item` says of that vault is not empty: six lamports of the notes' account are still there for the order. -/
-theorem the_order_is_covered (br : ¬ pot.Broken Q' d) : ∃ v, Reached7 comp asked reader vaultKey signs times HOLDER Q' d [pot] id v ∧ stays ledger.accounts (places v.paid) + 9 ≤ v.reserve ∧ 6 ≤ stays ledger.accounts (places v.paid) := by
+theorem the_order_is_covered (br : ¬ pot.Broken Q' d) : ∃ v, Reached7 comp asked reader vaultKey signs times HOLDER (fun _ _ => False) Q' d [pot] id v ∧ stays ledger.accounts (places v.paid) + 9 ≤ v.reserve ∧ 6 ≤ stays ledger.accounts (places v.paid) := by
   have hp : ∀ P ∈ [pot], P.In comp asked reader HOLDER Q' d ledger := fun P m => by obtain rfl := List.mem_singleton.1 m; exact pot_in Q' d
   have keys : ([pot].map (·.key)).Nodup := by simp
   rcases frozen_vault_covers_every_item sound reached (under (v := frozen) rfl) hp keys apart with ⟨-, c⟩ | ⟨P, m, b⟩
