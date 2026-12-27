@@ -222,7 +222,7 @@ pub struct Env {
     pub proved: bool,
     /// This room proves the closed batch itself. A separate L1 claim check cannot discharge a claim in it.
     custody_room: bool,
-    /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): the committee's word is for any, a proof has to have room for it, which a custody vault's last proof has not, and L1's own run knows no such item.
+    /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): a proof's room has to have a draw slot (including custody vaults via `custody_room::ROOM`), and L1's own run knows no such item.
     drawable: bool,
     /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
     below: Option<Code>,
@@ -395,13 +395,21 @@ impl Env {
             custody_room: m.execution.custody_room(),
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
-            // The last proof of a custody vault has no room for a draw yet (`custody_room::ROOM`): a batch with one would never settle.
-            drawable: m.proof_programs().is_none() && match &m.execution {
+            // Custody vaults always register `custody_room::ROOM` as their primary circuit (`core::custody::choose`, pinned by `last_proof.name` at genesis) and draw through its `draws: 1` slot; step-room vaults draw through `ROOMS`.
+            drawable: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } => {
                     // Mosaic uses the open step room, including its draw slot.
                     let name = crate::l1::room_name(room);
                     let step = if name == mosaic::ROOM { "open" } else { name };
-                    ROOMS.iter().any(|(room, r)| *room == step && r.draws > 0)
+                    let step_draws = ROOMS.iter().any(|(r, rm)| *r == step && rm.draws > 0);
+                    let custody_draws = panzk_zkvm::solana_squared::step::closed::custody_room::ROOM.actions.draws > 0;
+                    if m.execution.custody_room() {
+                        custody_draws
+                    } else if m.proof_programs().is_some() {
+                        custody_draws && step_draws
+                    } else {
+                        step_draws
+                    }
                 }
             },
             below: m.execution.tree()?.map(|tree| Code { tree }),

@@ -1197,19 +1197,24 @@ fn payment(n: u8) -> [u8; ADDRESS_BYTES] {
     w.address(&w.index(&[0; 8])).0
 }
 
-/// The fees are drawn from [`DRAW_FROM`] on, where the vault takes such a batch. On a custody vault they stay in the ledger however many they are: no proof that it settles by has room for a draw, and nothing after such
-/// a batch would settle.
+/// The fees are drawn from [`DRAW_FROM`] on, where the vault's room has a draw slot (including custody vaults via `custody_room::ROOM` with `draws: 1`).
 #[test]
 fn a_vault_that_cannot_take_a_draw_is_sent_none() {
-    for (custody, execution, takes) in [
+    let mut cases = vec![
         (false, L1ExecutionKind::in_room(format!("{}:{}", mosaic::ROOM, hex::encode([0x77; 32]))), true),
         (false, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), true),
         (false, L1ExecutionKind::in_room(format!("small:{}", hex::encode([0x77; 32]))), false),
-        (true, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), false),
-    ] {
+        (true, L1ExecutionKind::in_room(format!("{}:{}", mosaic::ROOM, hex::encode([0x77; 32]))), true),
+        (true, L1ExecutionKind::in_room(format!("open:{}", hex::encode([0x77; 32]))), true),
+        (true, L1ExecutionKind::in_room(format!("small:{}", hex::encode([0x77; 32]))), false),
+    ];
+    #[cfg(feature = "last-proof")]
+    cases.push((true, L1ExecutionKind::in_room(format!("custody:{}", hex::encode([0x77; 32]))), true));
+    for (custody, execution, takes) in cases {
         let dir = tempfile::tempdir().unwrap();
         let o = KeygenOptions { max_rounds: 1, ticket_bits: 0, tickets: 0, relays: Some(0), pool: false, custody, execution: execution.clone(), ..KeygenOptions::new(dir.path().join("net")) };
-        let env = Env::new(&generate_cluster_configs(&o).unwrap().manifest, None, dir.path()).unwrap();
+        let manifest = generate_cluster_configs(&o).unwrap().manifest;
+        let mut env = Env::new(&manifest, None, dir.path()).unwrap();
         let of = |fees, vault| {
             let mut l = Ledger::default();
             (l.fees, l.vault) = (fees, vault);
@@ -1230,6 +1235,26 @@ fn a_vault_that_cannot_take_a_draw_is_sent_none() {
             due,
             "custody: {custody}, {execution:?}",
         );
+
+        // Exercise live `Draft::new` automatic draw, room fit, `opening_fees`, and liveness boundaries.
+        let mut state = DeskState::genesis(&env, &manifest).unwrap();
+        (state.ledger.fees, state.ledger.vault) = (DRAW_FROM, 1 << 40);
+        let draft = Draft::new(&mut env, &state, &[]).unwrap();
+        if takes {
+            assert_eq!(draft.opening_fees, 0, "custody: {custody}, {execution:?}");
+            assert_eq!(draft.w.batch.ledger().fees, 0);
+            assert_eq!(draft.w.batch.exits(), &[Crossing::value(settler(), DRAW_FROM)]);
+        } else {
+            assert_eq!(draft.opening_fees, DRAW_FROM, "custody: {custody}, {execution:?}");
+            assert_eq!(draft.w.batch.ledger().fees, DRAW_FROM);
+            assert!(draft.w.batch.exits().is_empty());
+        }
+        for (bad_fees, bad_vault) in [(DRAW_FROM, DRAW_FROM - 1), (LIMIT, LIMIT)] {
+            (state.ledger.fees, state.ledger.vault) = (bad_fees, bad_vault);
+            let safe = Draft::new(&mut env, &state, &[]).unwrap();
+            assert_eq!(safe.opening_fees, bad_fees);
+            assert!(safe.w.batch.exits().is_empty());
+        }
     }
 }
 

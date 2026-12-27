@@ -642,6 +642,8 @@ pub struct Room {
     /// Entries of tokens of a registered mint above, which stay with an account, and exits of such tokens, in the first transaction.
     pub brings: usize,
     pub sends: usize,
+    /// Fees drawn for whoever settles ([`super::Batch::draw`]). A batch needs one at most.
+    pub draws: usize,
     /// Transactions of legs, and their exits.
     pub transactions: usize,
     pub exits: usize,
@@ -660,7 +662,7 @@ pub struct Room {
 }
 
 const NONE: Room = Room {
-    ticks: 0, credits: 0, deposits: 0, shared: 0, lamports: 0, tokens: 0, registers: 0, brings: 0, sends: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
+    ticks: 0, credits: 0, deposits: 0, shared: 0, lamports: 0, tokens: 0, registers: 0, brings: 0, sends: 0, draws: 0, transactions: 0, exits: 0, legs: 0, several: 0, signed: 0, agreed: 0, floors: 0, members: 0, signers: 0,
     panels: 0,
 };
 
@@ -736,6 +738,7 @@ impl Room {
         let funded = if of_several.is_empty() { payee(0) } else { holder(0) };
         (0..self.deposits).try_for_each(|_| enter(&mut b, funded, self.exits as u64, None))?;
         (0..self.brings).try_for_each(|_| enter(&mut b, funded, self.sends.max(1) as u64, Some(above)))?;
+        (0..self.draws).try_for_each(|_| b.draw(0))?;
         (0..self.shared).try_for_each(|_| b.deposit(other, 1))?;
         (0..self.registers as u64).try_for_each(|i| b.register([1 << 20 | i, 1, 0, 0]))?;
         let mut shown = Vec::new();

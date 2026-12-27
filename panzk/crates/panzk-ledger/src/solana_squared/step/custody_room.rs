@@ -36,12 +36,12 @@ pub const SMALL: Room = Room {
     ..MICRO
 };
 
-/// The full room. The rows of its last proof are 261,645 of the 262,144 that the largest plan holds, by what `ssq-lastproof-emit` prints. Tokens that stay and tokens that
+/// The full room. The rows of its last proof are 249,489 of the 262,144 that the largest plan holds (`k = 18`, with `draws: 1`), by what `ssq-lastproof-emit` prints. Tokens that stay and tokens that
 /// leave take about 5,900 of them however few a batch has, so it has two changes of key and not four. It cannot do without the tokens: anybody can have a mint registered and send some, no batch
 /// leaves out an entry, and one that has no room here is an entry past which the vault never settles.
 pub const ROOM: Room = Room {
     actions: super::Room {
-        ticks: 4, credits: 4, deposits: 4, registers: 4, brings: 2, sends: 2, transactions: 4, exits: 4, legs: 4, several: 4, signed: 1, agreed: 1, floors: 2, members: 5, signers: 3, ..NONE
+        ticks: 4, credits: 4, deposits: 4, registers: 4, brings: 2, sends: 2, draws: 1, transactions: 4, exits: 4, legs: 4, several: 4, signed: 1, agreed: 1, floors: 2, members: 5, signers: 3, ..NONE
     },
     tokens_back: 2,
     members: 5,
@@ -136,5 +136,73 @@ mod tests {
         oversized.hash_ops += 1;
         assert_eq!(select(&oversized, &[MICRO]).unwrap(), None);
         assert_eq!(select(&ROOM.counts().unwrap(), &[MICRO, SMALL, ROOM]).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn custody_room_draws_fees_to_settler_and_fits_room() {
+        use dsig_solana_wire::bridge_vault::SETTLER;
+        let settler = crate::solana_squared::step::settler();
+        let drawing = Room {
+            actions: super::super::Room { ticks: 1, deposits: 1, transactions: 1, legs: 1, draws: 1, ..NONE },
+            tokens_back: 0,
+            members: ROOM.members,
+            signers: ROOM.signers,
+        };
+        let batch = drawing.full().unwrap();
+        let exec = batch.run().unwrap();
+        let counts = SemTileCounts::of(&exec);
+        assert!(counts.fits(&ROOM.counts().unwrap()), "custody batch with Step.draw must fit ROOM: {counts:?}");
+        assert_eq!(select(&counts, &[MICRO, SMALL]).unwrap(), None, "MICRO/SMALL rooms must not accept a Step.draw batch");
+        assert_eq!(select(&counts, &[MICRO, SMALL, ROOM]).unwrap(), Some(2), "drawing batch must select large ROOM with draws=1");
+
+        // Differential check: identical custody batches drawing 0 vs DRAW_FROM (2_000_000) lamports
+        // must produce identical SemTileCounts (no value-dependent VM cost), zero Ledger.fees on full draw,
+        // exit strictly to SETTLER, and fit ROOM while being rejected by MICRO/SMALL.
+        let run_draw = |draw_amt: u64| {
+            let (vault, names, fee) = ([0x5b; 32], opening(&[0x5b; 32], [3; 50]), 2_000_000u64);
+            let keys = Keys::sizing();
+            let holder: Root = [1 << 24, 0, 0, 0];
+            let rec = InboxRecordV3 {
+                seq: 0, posted_slot: 0, mint: [0; 32], amount: fee, refund_to: [0xb0; 32],
+                l2_recipient: wide(&holder)[..32].try_into().unwrap(), kind: 0, decimals: 0, payload_hash: [0; 32], chain: [0; 32],
+            };
+            let x = crossing_of(&rec);
+            let back = root_at(&rec.refund_to, 0).expect("32 bytes");
+            let genesis = vec![(holder, Account::Vk(VkAccount { vk: wide(&keys.vk()), floor: None, commitment: wide(&ZERO), port: Vec::new(), nonce: 0 }))];
+            let mut b = Batch::new(names.instance(), &Ledger::genesis_of(genesis, &[], &[], &[]).unwrap());
+            b.tick();
+            b.deposit_back(x.to, x.n, back).unwrap();
+            let salt = [7, 0, 0, 0];
+            let moves = Moves::lamports(-(fee as i64));
+            let tx = tx_of(&salt, &[], std::iter::once(holder));
+            let m = b.leg_digest(&tx, &holder, &ZERO, &moves).unwrap();
+            let sig = keys.sign_change(0, &m).unwrap();
+            b.transaction(&Transaction {
+                salt,
+                legs: vec![StepLeg { key: holder, commitment: ZERO, moves, auth: Auth::Signed(sig) }],
+                exits: vec![],
+                writes: vec![],
+                fee,
+            }).unwrap();
+            assert_eq!(b.ledger().fees, fee);
+            b.draw(draw_amt).unwrap();
+            assert_eq!(b.ledger().fees, fee - draw_amt);
+            assert_eq!(b.exits(), &[Crossing::value(settler, draw_amt)]);
+            assert_eq!(&wide(&settler)[..32], &SETTLER);
+            let closed = Closed::of(b, names, &[]).unwrap();
+            let c = Custody::new(closed, vault, vec![rec], [0; 32], 1 << 20).unwrap();
+            let (rotation, data, nonce) = ([7; 32], [8; 32], 1);
+            let msg = c.signs(rotation, &data, nonce);
+            let csig = keys.sign_change(nonce, &msg).unwrap();
+            let members = (0..ROOM.members).map(|i| (keys.vk(), (i < ROOM.signers).then(|| csig.clone()))).collect();
+            let approved = c.approved(rotation, data, Approval { threshold: ROOM.signers as u64, members, nonce }).unwrap();
+            SemTileCounts::of(&approved.run().unwrap())
+        };
+        let zero_counts = run_draw(0);
+        let live_counts = run_draw(2_000_000);
+        assert_eq!(zero_counts, live_counts, "non-zero Step.draw must match draw(0) SemTileCounts exactly");
+        assert!(live_counts.fits(&ROOM.counts().unwrap()), "live non-zero fee draw custody batch must fit ROOM: {live_counts:?}");
+        assert_eq!(select(&live_counts, &[MICRO, SMALL]).unwrap(), None);
+        assert_eq!(select(&live_counts, &[MICRO, SMALL, ROOM]).unwrap(), Some(2));
     }
 }
