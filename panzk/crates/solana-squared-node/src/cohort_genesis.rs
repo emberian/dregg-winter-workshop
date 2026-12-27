@@ -184,7 +184,9 @@ mod tests {
         }).unwrap();
         assert!(gain < 0 && after.bounty < c.bounty);
         assert_eq!(i128::from(c.bounty - after.bounty), -gain);
-        assert!(cfg.claims.iter().filter(|c| c.rule_hex.is_some() && c.dealer.is_some()).count() >= 4);
+        // Two markets on Ethereum's price and one on Base's. The one on SOL is opened on slots whose anchors are given (`demo_cohort_markets`), and here are none.
+        assert_eq!(cfg.claims.iter().filter(|c| c.rule_hex.is_some() && c.dealer.is_some()).count(), 3);
+        assert!(cfg.chains.solana.is_empty());
         let cash = cfg.deposits().unwrap();
         for (to, n) in g.cash {
             assert!(n > 0);
