@@ -7,7 +7,7 @@ import SolanaLift.Whole.ReceiptWitnesses
 
 Read the source operands at their point of use. Flatten the call to the
 hashing function in exactly the same way as the defined-read check. The
-kernel checks the order and kinds of the updates on the four cut schedules,
+kernel checks the order and kinds of the updates on the cut schedules,
 including both choices for the column layout. No check reads the resulting
 accumulator or the final comparison.
 -/
@@ -138,13 +138,13 @@ private noncomputable def emitted (p : Plan) (name : List UInt64) :=
 
 set_option maxRecDepth 35000 in
 set_option maxHeartbeats 800000 in
-private theorem static (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18])
+private theorem static (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18, plan19])
     (cols : Option (Nat × Nat)) (name : List UInt64) :
     let p := {q with cols}
     kinds (Sections.EndCheck.weight p) (emitted p name) = schedule p := by
   dsimp only
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
 
 attribute [local irreducible] mainSteps runV beforeClose weightAddr
 

@@ -47,6 +47,8 @@ pub mod program;
 pub mod custody;
 #[path = "custody_room.rs"]
 pub mod custody_room;
+#[path = "custody_span.rs"]
+pub mod custody_span;
 
 use program::{Hint, Lane, ProgramKey};
 

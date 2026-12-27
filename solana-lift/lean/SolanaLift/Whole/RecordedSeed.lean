@@ -232,7 +232,7 @@ private theorem program_prefix {p : Plan} (hp : MultiPlan p) (name : List UInt64
   rw [he]
   generalize p.cols = cols
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
 
 private theorem bounds {p : Plan} (hp : MultiPlan p) :
     cellsN + 72 ≤ bAt p ∧ (layoutOf p).x + 24 * p.n ≤ bAt p ∧
@@ -246,7 +246,7 @@ private theorem bounds {p : Plan} (hp : MultiPlan p) :
     (powers q (gAt q)).all (middle (gAt q)) = true ∧
     (setup q).all (ClosingFrame.flat 0 (Sections.EndCheck.weight q)) = true
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> decide +kernel
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> decide +kernel
 
 private theorem prepared {p : Plan} (hp : MultiPlan p) (E : Env) (I : Bytes)
     (s : VSt) (xs : List Ext) (len : xs.length = p.n)

@@ -126,7 +126,7 @@ theorem point_sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
     change ((Opening.phases q).map foldCount).sum = q.n ∧
       ((Opening.phases q).map batchCount).sum = q.rounds.length - 1
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl <;> decide +kernel
+    rcases hq with rfl | rfl | rfl | rfl | rfl <;> decide +kernel
   let W : OracleView.Words := fun _ _ => []
   have h := counts p I W (Opening.phases p) (Sections.publicDigest p name I) (start W zero)
   have power (n : Nat) (x : Ext) : (Opening.powPt x n).length = n := by

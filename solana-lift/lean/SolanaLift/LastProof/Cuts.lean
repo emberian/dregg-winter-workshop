@@ -14,9 +14,9 @@ open Trjitt.Sbpf SolanaLift.Asm
 
 set_option autoImplicit false
 
-/-- The four chunked schedules, instantiated with the circuit's column rows. -/
+/-- The chunked schedules, instantiated with the circuit's column rows. -/
 def MultiPlan (p : Plan) : Prop :=
-  ∃ q ∈ [plan9, plan10, plan17, plan18], p = { q with cols := p.cols }
+  ∃ q ∈ [plan9, plan10, plan17, plan18, plan19], p = { q with cols := p.cols }
 
 /-- The non-final pieces of the emitted verifier. -/
 def pieces (p : Plan) (cap : ByteArray) : List (List Step × Nat) :=
@@ -55,7 +55,7 @@ private theorem plans_audited (p : Plan) (cap : ByteArray) (hp : MultiPlan p) :
   rw [CutTrace.build_eq, eq]
   generalize p.cols = cols
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨l, r⟩ <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨l, r⟩ <;> kernel_rfl
 
 private theorem plans_ordered (p : Plan) (cap : ByteArray) (hp : MultiPlan p) :
     orderedCuts (built p cap false).2.cuts.toList = true :=

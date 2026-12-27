@@ -71,6 +71,11 @@ impl LastProver {
         self.key.name
     }
 
+    /// The exact program and circuit that a custody vault must have registered.
+    pub(super) fn settle_key(&self) -> vault::SettleKeyV3 {
+        (self.program, self.key.name)
+    }
+
     /// The commitment to the circuit, which the program is written for.
     pub fn commitment(&self) -> Vec<u8> {
         self.key.cap()

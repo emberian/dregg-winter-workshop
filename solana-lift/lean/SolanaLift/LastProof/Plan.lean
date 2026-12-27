@@ -163,9 +163,10 @@ def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
 
 def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.roundOk
 
-/-- The plans, of circuits of `2^6` to `2^10`, `2^16`, `2^17` and `2^18` rows. The first table of the three large ones is encoded at rate `2^-4` and the second at
-`2^-6`: the prover's time is the size of those two codes. The last table has six variables, or seven: sending its coefficients is cheaper to check
-than one more round of rows. The three large checks are cut after the second round’s rows. `plan9` and `plan10` exercise two and three calls on small tables. -/
+/-- Schedules for tables of `2^6` through `2^10` and `2^16` through `2^19` rows.
+The last table has six or seven variables. Sending its coefficients is cheaper
+to check than one more round of rows. Plans 9 and 10 exercise two and three
+calls on small tables. Plans 16 through 18 cut after the second round's rows. -/
 def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
 def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
 def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
@@ -188,12 +189,17 @@ def plan17 : Plan :=
   ⟨17, [⟨6, 26, 55, 0, 12⟩, ⟨4, 24, 37, 0, 11⟩, ⟨4, 22, 28, 0, 11⟩, ⟨4, 20, 22, 0, 11⟩, ⟨4, 18, 19, 0, 11⟩], 6, 20, ⟨8, 5⟩, [.rows 1], none⟩
 def plan18 : Plan :=
   ⟨18, [⟨6, 27, 55, 0, 12⟩, ⟨4, 25, 37, 0, 11⟩, ⟨4, 23, 28, 0, 11⟩, ⟨4, 21, 22, 0, 11⟩, ⟨4, 19, 19, 0, 11⟩], 7, 20, ⟨8, 5⟩, [.rows 1], none⟩
+/-- The custody span schedule keeps the code domains of plan18. Its first
+round has rate `2^-3`, its second folds five variables, and the two cuts after
+rounds 0 and 1 divide the verification into three calls. -/
+def plan19 : Plan :=
+  ⟨19, [⟨6, 27, 70, 0, 12⟩, ⟨5, 25, 35, 0, 11⟩, ⟨4, 23, 27, 0, 11⟩, ⟨4, 21, 21, 0, 11⟩, ⟨4, 19, 18, 0, 11⟩], 7, 24, ⟨8, 5⟩, [.rows 0, .rows 1], none⟩
 
 /-- Sound parameters for a 65,536-row table. The shipped program list below
 is also the domain of the cut and dispatcher proofs. -/
 theorem plan16_sound : plan16.sound = true := by decide +kernel
 
-def plans : List Plan := [plan6, plan7, plan8, plan9, plan10, plan17, plan18]
+def plans : List Plan := [plan6, plan7, plan8, plan9, plan10, plan17, plan18, plan19]
 
 /-- Every round of every plan errs with probability at most `2^-128`. -/
 theorem plans_sound : plans.all Plan.sound = true := by decide +kernel

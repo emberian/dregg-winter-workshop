@@ -166,13 +166,13 @@ set_option maxHeartbeats 4000000
 
 /-- Each bit choice in the row-dependent part of `hashWeightsG` matches
 the actual operand address, with exactly the same surrounding code. -/
-private theorem emitted (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18])
+private theorem emitted (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18, plan19])
     (name : List UInt64) (x y : Nat) :
     ops {q with cols := some (x,y)} name = select (slots q name) (bits q x y) := by
   simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> kernel_rfl
+  rcases hq with rfl | rfl | rfl | rfl | rfl <;> kernel_rfl
 
-private theorem passes (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18])
+private theorem passes (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18, plan19])
     (cols : Option (Nat × Nat)) (cap : ByteArray) :
     let p := {q with cols}
     let name := circuitName p cap
@@ -180,11 +180,11 @@ private theorem passes (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18])
   dsimp only
   rcases cols with _ | ⟨x, y⟩
   · simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl <;> kernel_rfl
+    rcases hq with rfl | rfl | rfl | rfl | rfl <;> kernel_rfl
   · rw [emitted q hq _ x y]
     apply select_ok
     simp only [List.mem_cons, List.mem_nil_iff, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl <;> kernel_rfl
+    rcases hq with rfl | rfl | rfl | rfl | rfl <;> kernel_rfl
 
 end
 
