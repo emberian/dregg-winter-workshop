@@ -436,3 +436,9 @@ root = "DirectoryChildEmit"
 [[lean_exe]]
 name = "payword-leg-emit"
 root = "PanZk.Zkvm.PayWordLegEmit"
+
+# Verifiable ML-KEM-1024 delivery envelope, canvas-encryption seal, and custom collection SemVM books:
+# `lake exe studio-move-emit ../crates/panzk-zkvm/artifacts/studio_move`.
+[[lean_exe]]
+name = "studio-move-emit"
+root = "StudioMoveEmit"
