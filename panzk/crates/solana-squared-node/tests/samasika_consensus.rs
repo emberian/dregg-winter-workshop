@@ -59,6 +59,8 @@ mod storm;
 mod fast_clock;
 #[path = "samasika/two_gear.rs"]
 mod two_gear;
+#[path = "samasika/away.rs"]
+mod away;
 
 use scenario::Weather;
 
@@ -89,8 +91,9 @@ fn locked(n: &NodeCore) -> &[Block] {
 }
 
 /// Producers with these stakes, in a directory of `dir`.
+/// L1 goes by the members' signatures: a test that wants proofs says so.
 fn options(stakes: &[u64], max_seqs: u64, seats: u32, dir: &std::path::Path) -> KeygenOptions {
-    KeygenOptions { max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.join("net")) }
+    KeygenOptions { execution: solana_squared_node::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.join("net")) }
 }
 
 /// A prevote of a member that knew no quorum's prevotes for its number: the block, and the blocks that had reached the member by then.

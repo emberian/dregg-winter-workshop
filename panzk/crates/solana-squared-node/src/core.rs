@@ -657,6 +657,8 @@ struct Common {
     /// What the stake certified of it, in the nodes that follow it, and when this one last sent or asked again.
     finals: Option<Finals>,
     finals_ms: u64,
+    /// The number of the statement of the block that it was shown to begin again at, where it went past that one's certificate.
+    goes_back: Option<u64>,
     /// The number after the last block, the first that is not locked, the last block and the sight of L1's tables by which the votes were weighed last ([`Self::weigh`]).
     weighed: Option<(u64, u64, Root, u64)>,
     /// The number of the statement that L1 lacks next, since when this node could show it, and when it last did.
@@ -1185,6 +1187,7 @@ impl Common {
             return Err("more certificates than anybody sends".into());
         }
         let all = all.iter().map(|c| Certified::from_bytes(&unhex("a certificate", c)?).ok_or("not a certificate".to_string())).collect::<Result<Vec<_>, _>>()?;
+        let need = need.into_iter().chain(self.goes_back).min();
         let lacks = |c: &Self| c.finals.as_ref().zip(need).and_then(|(f, n)| f.lacks(n));
         let (was, mut out) = (lacks(self), vec![]);
         for c in &all {
@@ -1253,6 +1256,16 @@ impl Common {
         if let Some(b) = blocks.first().filter(|b| begins && self.chain.as_ref().is_some_and(|k| b.seq > k.next_seq())) {
             if let Some(ask) = self.uncertified(b.seq) {
                 return Ok(vec![send(from, ask)]);
+            }
+            // It may have gone on from the last statement that L1 took, past the certificate of this block. Where everything is settled that is so each time: whoever shows the chain begins at a block that
+            // has another one after it, and L1's last statement is of the last one.
+            if self.chain.as_ref().is_some_and(|k| !k.has_certificate(b.seq)) {
+                let Some(c) = self.finals.as_ref().and_then(|f| f.certified(b.seq + 1)) else {
+                    self.goes_back = Some(b.seq + 1);
+                    return Ok(vec![send(from, WireMsg::FetchStatements { from: b.seq + 1 })]);
+                };
+                self.goes_back = None;
+                self.chain.as_mut().ok_or("no chain")?.certify(b.seq, c.named.block)?;
             }
             self.chain.as_mut().ok_or("this network has one sequencer")?.anchor(b.clone())?;
         }
@@ -2233,7 +2246,7 @@ impl NodeCore {
             read: BTreeMap::new(),
             reads: 0,
             finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), &cfg.wal_dir.join("statements"))).transpose()?,
-            finals_ms: 0,
+            finals_ms: 0, goes_back: None,
             weighed: None,
             shown: None,
             chain: manifest.producers.as_ref().map(|p| Chain::open_for(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"), manifest.two_gear.is_some())).transpose()?,
@@ -2544,7 +2557,13 @@ impl NodeCore {
             NodeIn::Net { from, msg: WireMsg::ChainBlocks { blocks_hex, locks_hex, begins } } => {
                 let blocks = blocks_hex.iter().map(|b| Common::block_of(b)).collect::<Result<Vec<_>, _>>()?;
                 let locks = locks_hex.iter().map(|l| Common::lock_of(l)).collect::<Result<Vec<_>, _>>()?;
-                let out = c.take(from, &blocks, &locks, begins)?;
+                let had = c.chain.as_ref().map(|k| (k.locked(), k.next_seq()));
+                let mut out = c.take(from, &blocks, &locks, begins)?;
+                // An answer may end before the chain does ([`Chain::show`]).
+                let behind = |k: &Chain| blocks.len() > 1 || c.l1.as_ref().is_some_and(|l| l.seq > k.locked());
+                if c.chain.as_ref().is_some_and(|k| had.is_none_or(|h| h < (k.locked(), k.next_seq())) && behind(k)) {
+                    out.extend(c.ask_chain_of(from, None));
+                }
                 self.stirred(out)
             }
             NodeIn::Net { from, msg: WireMsg::LockedBlock { lock_cert_hex, block_hex, body } } => {

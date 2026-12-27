@@ -106,7 +106,8 @@ fn cluster(of: (u32, u32), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Clu
 fn cluster_with((n, f): (u32, u32), options: impl FnOnce(&mut KeygenOptions), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
     let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
     let dir = tempfile::tempdir().unwrap();
-    let mut o = KeygenOptions { committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
+    // L1 goes by the members' signatures: a test that wants proofs says so.
+    let mut o = KeygenOptions { execution: solana_squared_node::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
     options(&mut o);
     let made = generate_cluster_configs(&o).unwrap();
     let mut manifest = made.manifest.clone();
