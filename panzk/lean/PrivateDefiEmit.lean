@@ -75,6 +75,17 @@ def main (args : List String) : IO UInt32 := do
     emitBank "root order admission" out RootFlowAdmission.relationBodyM RootFlowAdmission.admitBankBase RootFlowAdmission.admitBankBlocks
   | ["flow-dealer", out] =>
     emitBank "flow dealer" out Dealer.relationBodyM Dealer.dealerBankBase Dealer.dealerBankBlocks
+  | ["root-clearing", slots, goods, circuit, order] =>
+    let some n := slots.toNat? | throw (IO.userError "expected a channel-tier count")
+    let some k := goods.toNat? | throw (IO.userError "expected a good count")
+    unless n > 0 && n ≤ 256 && k > 0 do throw (IO.userError "invalid packed book dimensions")
+    let s : PanZk.Zkvm.BlindCombinatorialClearing.Shape := ⟨n, k⟩
+    let c := s.report
+    IO.println s!"root clearing state words: {s.pending.length}"
+    let ds := c.schedule s.inputs
+    unless c.runOkFast (fun _ => none) s.inputs ds do throw (IO.userError "incomplete aggregate run order")
+    IO.FS.writeBinFile order (Dsig.Compiler.SlabCall.encodeRun c (s.inputs.map fun i => (i, i)) ds)
+    emit s!"account root clearing {n} by {k}" circuit c.base
   | ["combinatorial", n, k, circuit, order] =>
     let some n := n.toNat? | throw (IO.userError "expected an order count")
     let some k := k.toNat? | throw (IO.userError "expected a good count")

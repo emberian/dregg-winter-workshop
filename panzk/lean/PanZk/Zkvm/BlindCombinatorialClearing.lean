@@ -358,6 +358,9 @@ inductive Amount where
   | add (a b : Amount)
   | sub (a b : Amount)
   | mul (a b : Amount)
+  | scalar (i : Nat) (b : Amount)
+  | unsigned (i j : Nat)
+  | directed (i plus minus : Nat)
   deriving Inhabited
 
 def Amount.value (w : Nat → BitVec 64) : Amount → Int
@@ -366,6 +369,9 @@ def Amount.value (w : Nat → BitVec 64) : Amount → Int
   | .add a b => a.value w + b.value w
   | .sub a b => a.value w - b.value w
   | .mul a b => a.value w * b.value w
+  | .scalar i b => (w i).toNat * b.value w
+  | .unsigned i j => ((w i).toNat : Int) * (w j).toNat
+  | .directed i p n => ((w i).toNat : Int) * ((w p).toNat - ((w n).toNat : Int))
 
 abbrev SignedW := WWord × WWord
 def signedVal (w : Nat → BitVec 64) (x : SignedW) : Int :=
@@ -421,6 +427,31 @@ theorem timesM_sound (w) (a b : SignedW) : SlabSound w (timesM a b)
   simp only [signedVal, Int.sub_mul, Int.mul_sub]
   omega
 
+/-- A directed channel has incidence 0 or 1 at either endpoint. Check
+the bit before selecting its contribution, including on the negative side. -/
+private def bitProduct (z x b : WWord) : SlabM WWord := do
+  let one ← allocPrivWord
+  assertEqConstW one 1#64
+  assertLeW b one
+  selectMaskW (← isNonZeroMaskW b) x z
+
+private theorem bitProduct_sound (w) (z x b : WWord) (hz : z.val w = 0#64) :
+    SlabSound w (bitProduct z x b) (fun y => (y.val w).toNat = (x.val w).toNat * (b.val w).toNat) := by
+  unfold bitProduct
+  apply (allocPrivWord_sound w).step; intro one _
+  apply (assertEqConstW_sound w one _).step; intro _ ho
+  apply (assertLeW_sound w b one).step; intro _ hb
+  apply (isNonZeroMaskW_sound w b).step; intro mask hm
+  apply (selectMaskW_sound w mask x z).weaken; intro y hy
+  rw [ho] at hb
+  by_cases h : b.val w = 0#64
+  · rw [ite_eq_left h] at hm
+    rw [hy.2.2 hm, hz, h]; simp
+  · rw [ite_eq_right h] at hm
+    have nz : (b.val w).toNat ≠ 0 := fun e => h (BitVec.eq_of_toNat_eq e)
+    have e : (b.val w).toNat = 1 := by change (b.val w).toNat ≤ 1 at hb; omega
+    rw [hy.2.1 hm, e, Nat.mul_one]
+
 def Amount.emit (z : WWord) : Amount → SlabM SignedW
   | .word i => pure (⟨i⟩, z)
   | .zero => pure (z, z)
@@ -430,6 +461,11 @@ def Amount.emit (z : WWord) : Amount → SlabM SignedW
     let y ← b.emit z
     plusM x (y.2, y.1)
   | .mul a b => do timesM (← a.emit z) (← b.emit z)
+  | .unsigned i j => do return (← productM ⟨i⟩ ⟨j⟩, z)
+  | .scalar i b => do
+    let y ← b.emit z
+    return (← productM ⟨i⟩ y.1, ← productM ⟨i⟩ y.2)
+  | .directed i p n => do return (← bitProduct z ⟨i⟩ ⟨p⟩, ← bitProduct z ⟨i⟩ ⟨n⟩)
 
 theorem Amount.emit_sound (w) (z : WWord) (hz : z.val w = 0#64) (e : Amount) :
     SlabSound w (e.emit z) (fun r => signedVal w r = e.value w) := by
@@ -446,6 +482,25 @@ theorem Amount.emit_sound (w) (z : WWord) (hz : z.val w = 0#64) (e : Amount) :
   | mul a b ha hb =>
     apply ha.step; intro x hx; apply hb.step; intro y hy
     exact (timesM_sound w x y).weaken fun r hr => by rw [hr, hx, hy]; rfl
+
+  | unsigned i j =>
+    apply (productM_sound w ⟨i⟩ ⟨j⟩).step; intro x hx
+    apply SlabSound.pure
+    simp only [signedVal, Amount.value, hx, hz, Int.natCast_mul]
+    simp [WWord.val]
+  | scalar i b ih =>
+    apply ih.step; intro y hy
+    apply (productM_sound w ⟨i⟩ y.1).step; intro pp hp
+    apply (productM_sound w ⟨i⟩ y.2).step; intro nn hn
+    apply SlabSound.pure
+    simp only [Amount.value, ← hy, signedVal, hp, hn, Int.natCast_mul, Int.mul_sub]
+    rfl
+  | directed i p n =>
+    apply (bitProduct_sound w z ⟨i⟩ ⟨p⟩ hz).step; intro pp hp
+    apply (bitProduct_sound w z ⟨i⟩ ⟨n⟩ hz).step; intro nn hn
+    apply SlabSound.pure
+    simp only [signedVal, Amount.value, hp, hn, Int.natCast_mul, Int.mul_sub]
+    rfl
 
 /-- Each constraint is checked against the same witness, including the digests. -/
 inductive Constraint where
@@ -690,11 +745,13 @@ def noteTotals (s : Shape) (j : Nat) := eqRows
   (totalE s.orders fun i => .word (s.cell i j))
   (totalE s.orders fun i => .word (s.cell i j + 1))
 
-def header (s : Shape) : List Constraint :=
-  (List.range (s.goods+1)).flatMap s.noteTotals ++
+def priceRows (s : Shape) : List Constraint :=
   [.constant 0 1#64, .constant 1 0#64, .le (.word 0) (.word 2)] ++
   eqRows (totalE s.goods fun j => .word (priceIdx j)) (.mul (.word 2) (.word 3)) ++
   (List.range s.goods).map (fun j => .le (.word (priceIdx j)) (.mul (.word 2) (.word 3)))
+
+def header (s : Shape) : List Constraint :=
+  (List.range (s.goods+1)).flatMap s.noteTotals ++ s.priceRows
 
 def cashRow (s : Shape) (i : Nat) : CashRow :=
   ⟨.word 2, .word (s.fillIdx i), s.limit i, s.scaledQuote i,
@@ -728,6 +785,56 @@ def receiptRows (s : Shape) (i : Nat) := (s.cashRow i).rows ++ s.tagRows i ++
     eqRows (.sub (.word (s.cell i (j+1)+1)) (.word (s.cell i (j+1))))
       (.mul (.word (s.fillIdx i)) (s.flow i j))
 
+/-- The public clearing certificate is shared by the account and note paths.
+One row per channel tier, in packed order. Only the note path needs the
+sponge receipts. The account path exposes all the primary words to the
+receiver, including quantities, schedule, prices and allocation. -/
+def clearingRows (s : Shape) := s.priceRows ++ (List.range s.orders).flatMap s.dualRows ++
+  (List.range s.goods).flatMap s.balanceRows ++ eqRows (.mul (.word 2) s.primal) s.bound
+
+/-- The aggregate uses the same certificate equations as the note book.
+Specialize unsigned and incidence products in the public path so its
+transparent proof fits alongside the batch. The row projections stay fixed. -/
+def endpoints (s : Shape) : List Nat :=
+  (List.range s.orders).flatMap fun i => (List.range s.goods).map fun j => s.cell i (j+1) + 8
+
+private def multiply (es : List Nat) (x y : Amount) : Amount :=
+  match x, y with
+  | .word i, .word j => .unsigned i j
+  | .word i, .sub (.word p) (.word n) =>
+    if es.contains p then .directed i p n else .scalar i y
+  | .word i, _ => .scalar i y
+  | _, _ => .mul x y
+
+private theorem multiply_value (es) (x y : Amount) (w) :
+    (multiply es x y).value w = x.value w * y.value w := by
+  unfold multiply
+  split <;> first | rfl | split <;> rfl
+
+private def specialize (es : List Nat) : Amount → Amount
+  | .add a b => .add (specialize es a) (specialize es b)
+  | .sub a b => .sub (specialize es a) (specialize es b)
+  | .mul a b => multiply es (specialize es a) (specialize es b)
+  | a => a
+
+private theorem specialize_value (es) (w) (a : Amount) :
+    (specialize es a).value w = a.value w := by
+  induction a <;> simp_all only [specialize, Amount.value, multiply_value]
+
+private def specializeRow (es : List Nat) : Constraint → Constraint
+  | .le x y => .le (specialize es x) (specialize es y)
+  | c => c
+
+def publicClearing (s : Shape) :=
+  verifier (s.pubCount + s.orders * s.stride) 0 (s.clearingRows.map (specializeRow s.endpoints))
+
+def Clearing (s : Shape) (w : Nat → BitVec 64) := ∀ c ∈ s.clearingRows, c.Holds w
+
+theorem clearing_of_public (s : Shape) {io w} (h : s.publicClearing.Sat io w) : s.Clearing w := by
+  intro c hc
+  have ok := verifier_sound _ _ _ _ _ h _ (List.mem_map_of_mem (f := specializeRow s.endpoints) hc)
+  cases c <;> simpa only [specializeRow, Constraint.Holds, specialize_value] using ok
+
 def rows (s : Shape) := s.header ++ (List.range s.orders).flatMap s.dualRows ++
   (List.range s.goods).flatMap s.balanceRows ++ eqRows (.mul (.word 2) s.primal) s.bound ++
   (List.range s.orders).flatMap s.receiptRows
@@ -737,17 +844,24 @@ def circuit (s : Shape) := verifier s.pubCount (s.orders * s.stride) s.rows
 theorem accepted (s : Shape) {io w} (h : s.circuit.Sat io w) : ∀ c ∈ s.rows, c.Holds w :=
   verifier_sound _ _ _ _ _ h
 
-theorem simplex (s : Shape) {io w} (h : s.circuit.Sat io w) :
+theorem clearing_of_notes (s : Shape) {io w} (h : s.circuit.Sat io w) : s.Clearing w := by
+  intro c hc
+  apply s.accepted h
+  simp only [clearingRows, List.mem_append] at hc
+  simp only [rows, header, List.mem_append]
+  exact Or.inl (hc.imp_left (fun h => h.imp_left (fun h => h.imp_left Or.inr)))
+
+theorem clearing_simplex (s : Shape) {w} (h : s.Clearing w) :
     simplexRat (s.book w) (s.prices w) = true := by
-  have holds : ∀ c ∈ s.header, c.Holds w := fun c hc => s.accepted h c (by simp [rows, hc])
-  have ho := holds (.constant 0 1#64) (by simp [header])
-  have hd := holds (.le (.word 0) (.word 2)) (by simp [header])
+  have holds : ∀ c ∈ s.priceRows, c.Holds w := fun c hc => h c (by simp [clearingRows, hc])
+  have ho := holds (.constant 0 1#64) (by simp [priceRows])
+  have hd := holds (.le (.word 0) (.word 2)) (by simp [priceRows])
   change w 0 = 1#64 at ho
   change ((w 0).toNat : Int) ≤ (w 2).toNat at hd
   rw [ho] at hd
   change (1 : Int) ≤ (w 2).toNat at hd
   have hs := eqRows_sound w (totalE s.goods fun j => .word (priceIdx j)) (.mul (.word 2) (.word 3))
-    (fun c hc => holds c (by simp [header, hc]))
+    (fun c hc => holds c (by simp [priceRows, hc]))
   rw [totalE_value] at hs
   simp only [simplexRat, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
   refine ⟨⟨by change 0 < (w 2).toNat; omega, by simp [prices, book], ?_⟩, ?_⟩
@@ -766,21 +880,31 @@ theorem simplex (s : Shape) {io w} (h : s.circuit.Sat io w) :
     change (w (priceIdx j)).toNat ≤ (w 2).toNat * (w 3).toNat
     exact_mod_cast hj'
 
-theorem feasible_clear (s : Shape) {io w} (h : s.circuit.Sat io w) :
+theorem simplex (s : Shape) {io w} (h : s.circuit.Sat io w) :
+    simplexRat (s.book w) (s.prices w) = true := s.clearing_simplex (s.clearing_of_notes h)
+
+theorem balanced (s : Shape) {w} (h : s.Clearing w) (j : Nat) (hj : j < s.goods) :
+    net (s.book w) (s.allocation w) j = 0 := by
+  have hb := eqRows_sound w _ _ (fun c (hc : c ∈ s.balanceRows j) =>
+    h c (by simp only [clearingRows, List.mem_append, List.mem_flatMap]; exact .inl (.inr ⟨j, List.mem_range.mpr hj, hc⟩)))
+  rw [totalE_value] at hb
+  exact hb
+
+theorem clearing_feasible (s : Shape) {w} (h : s.Clearing w) :
     feasible (s.book w) (s.allocation w) = true := by
   simp only [feasible, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
   constructor
   · intro i hi
-    have hh := s.accepted h (.le (.word (s.fillIdx i)) (.word (s.cap i)))
-      (by simp only [rows, List.mem_append, List.mem_flatMap]; exact .inl (.inl (.inl (.inr ⟨i, hi, by simp [dualRows]⟩))))
+    have hh := h (.le (.word (s.fillIdx i)) (.word (s.cap i)))
+      (by simp only [clearingRows, List.mem_append, List.mem_flatMap]; exact .inl (.inl (.inr ⟨i, hi, by simp [dualRows]⟩)))
     change ((w (s.fillIdx i)).toNat : Int) ≤ (w (s.cap i)).toNat at hh
     change (w (s.fillIdx i)).toNat ≤ (w (s.cap i)).toNat
     omega
   · intro j hj
-    have hb := eqRows_sound w _ _ (fun c (hc : c ∈ s.balanceRows j) =>
-      s.accepted h c (by simp only [rows, List.mem_append, List.mem_flatMap]; exact .inl (.inl (.inr ⟨j, hj, hc⟩))))
-    rw [totalE_value] at hb
-    exact Int.le_of_eq hb
+    exact Int.le_of_eq (s.balanced h j (List.mem_range.mp hj))
+
+theorem feasible_clear (s : Shape) {io w} (h : s.circuit.Sat io w) :
+    feasible (s.book w) (s.allocation w) = true := s.clearing_feasible (s.clearing_of_notes h)
 
 theorem sum_le {A : Type} (l : List A) (f g : A → Int) (h : ∀ x ∈ l, f x ≤ g x) :
     total l f ≤ total l g := by
@@ -789,18 +913,17 @@ theorem sum_le {A : Type} (l : List A) (f g : A → Int) (h : ∀ x ∈ l, f x �
   | cons x xs ih =>
     exact Int.add_le_add (h x List.mem_cons_self) (ih fun y hy => h y (List.mem_cons_of_mem _ hy))
 
-theorem optimal (s : Shape) {io w} (h : s.circuit.Sat io w) {a : Allocation}
-    (ha : feasible (s.book w) a = true) : surplus (s.book w) a ≤ surplus (s.book w) (s.allocation w) := by
-  refine optimal_of_tight_bound _ _ (s.prices w) (s.simplex h) ?_ a ha
-  have ht := eqRows_sound w (.mul (.word 2) s.primal) s.bound (fun c hc => s.accepted h c (by simp [rows, hc]))
+theorem clearing_bound (s : Shape) {w} (h : s.Clearing w) :
+    scaledDualObjective (s.book w) (s.prices w) ≤ ((s.prices w).denom : Int) * surplus (s.book w) (s.allocation w) := by
+  have ht := eqRows_sound w (.mul (.word 2) s.primal) s.bound (fun c hc => h c (by simp [clearingRows, hc]))
   simp only [Amount.value, primal, bound, totalE_value] at ht
   have upper : scaledDualObjective (s.book w) (s.prices w) ≤ (s.bound.value w) := by
     unfold scaledDualObjective bound
     rw [totalE_value]
     apply sum_le
     intro i hi
-    have hm := s.accepted h (.le (.sub (.mul (.word 2) (s.limit i)) (s.scaledQuote i)) (.word (s.slack i)))
-      (by simp only [rows, List.mem_append, List.mem_flatMap]; exact .inl (.inl (.inl (.inr ⟨i, hi, by simp [dualRows]⟩))))
+    have hm := h (.le (.sub (.mul (.word 2) (s.limit i)) (s.scaledQuote i)) (.word (s.slack i)))
+      (by simp only [clearingRows, List.mem_append, List.mem_flatMap]; exact .inl (.inl (.inr ⟨i, hi, by simp [dualRows]⟩)))
     change ((w 2).toNat : Int) * (s.limit i).value w - (s.scaledQuote i).value w ≤ ((w (s.slack i)).toNat : Int) at hm
     rw [quote_value] at hm
     apply Int.mul_le_mul_of_nonneg_left _ (Int.natCast_nonneg _)
@@ -810,6 +933,76 @@ theorem optimal (s : Shape) {io w} (h : s.circuit.Sat io w) {a : Allocation}
   simp only [Amount.value]
   rw [← ht]
   simp [surplus, book, prices, allocation]
+
+theorem optimal (s : Shape) {io w} (h : s.circuit.Sat io w) {a : Allocation}
+    (ha : feasible (s.book w) a = true) : surplus (s.book w) a ≤ surplus (s.book w) (s.allocation w) :=
+  optimal_of_tight_bound _ _ _ (s.simplex h) (s.clearing_bound (s.clearing_of_notes h)) _ ha
+
+/-- Over the receiver's packed book the aggregate circuit proves the exact
+predicate used by the root solver. This does not authorize taking any
+individual user's escrow: the allocation and its payments need the signed
+group of account claims as well. -/
+theorem publicClearing_root (s : Shape) {io w} (h : s.publicClearing.Sat io w)
+    (b : RootSystemFlowBook) (qty : Fin b.channels → Fin b.tiers → Nat)
+    (size : b.goods = s.goods) (slots : b.channels * b.tiers = s.orders)
+    (caps : ∀ i < s.orders, (rootBook b qty (w 3).toNat).capacity i = (s.book w).capacity i)
+    (limits : ∀ i < s.orders, (rootBook b qty (w 3).toNat).limit i = (s.book w).limit i)
+    (ports : ∀ i < s.orders, ∀ j < s.goods, (rootBook b qty (w 3).toNat).flow i j = (s.book w).flow i j) :
+    checkRootClearing b qty (w 3).toNat (s.allocation w).lots (s.prices w) = true := by
+  have core : s.Clearing w := s.clearing_of_public h
+  let r := rootBook b qty (w 3).toNat
+  let a := s.allocation w
+  let p := s.prices w
+  have pricesOk : simplexRat r p = true := by
+    unfold simplexRat
+    rw [show r.outcomes = (s.book w).outcomes from size]
+    exact s.clearing_simplex core
+  have n : r.orders = (s.book w).orders := slots
+  have k : r.outcomes = (s.book w).outcomes := size
+  have zero : ∀ j < b.goods, net r a j = 0 := by
+    intro j hj
+    have hj' : j < s.goods := size ▸ hj
+    refine Eq.trans ?_ (s.balanced core j hj')
+    unfold net total
+    rw [n]
+    apply congrArg List.sum
+    apply List.map_congr_left
+    intro i hi
+    exact congrArg (fun x => (a.lots i : Int) * x) (ports i (List.mem_range.mp hi) j hj')
+  have can : feasible r a = true := by
+    have hf := s.clearing_feasible core
+    simp only [feasible, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hf ⊢
+    refine ⟨fun i hi => ?_, fun j hj => Int.le_of_eq (zero _ (List.mem_range.mp hj))⟩
+    rw [n] at hi
+    exact (caps i (List.mem_range.mp hi)).symm ▸ hf.1 i hi
+  have quoted : ∀ i < s.orders, quote r p.num i = quote (s.book w) p.num i := by
+    intro i hi
+    unfold quote total
+    rw [k]
+    apply congrArg List.sum
+    apply List.map_congr_left
+    intro j hj
+    exact congrArg (fun x => (atN p.num j : Int) * x) (ports i hi j (List.mem_range.mp hj))
+  have dual : scaledDualObjective r p = scaledDualObjective (s.book w) p := by
+    unfold scaledDualObjective total
+    rw [n]
+    apply congrArg List.sum
+    apply List.map_congr_left
+    intro i hi
+    have hi' : i < s.orders := List.mem_range.mp hi
+    rw [quoted i hi', show r.capacity i = _ from caps i hi', show r.limit i = _ from limits i hi']
+  have value : surplus r a = surplus (s.book w) a := by
+    unfold surplus total
+    rw [n, show r.scale = (s.book w).scale from rfl]
+    congr 2
+    apply List.map_congr_left
+    intro i hi
+    exact congrArg (fun x => (a.lots i : Int) * x) (limits i (List.mem_range.mp hi))
+  have tight : (p.denom : Int) * surplus r a = scaledDualObjective r p := by
+    rw [value, dual]
+    exact Int.le_antisymm (weak_duality_rat _ _ _ (s.clearing_simplex core) (s.clearing_feasible core)) (s.clearing_bound core)
+  simp only [checkRootClearing, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+  exact ⟨⟨⟨pricesOk, can⟩, fun j hj => zero j (List.mem_range.mp hj)⟩, tight⟩
 
 theorem settlement_sound (s : Shape) {io w} (h : s.circuit.Sat io w)
     {i : Nat} (hi : i ∈ List.range s.orders) : ∀ c ∈ s.receiptRows i, c.Holds w :=
@@ -822,8 +1015,7 @@ theorem note_conservation (s : Shape) {io w} (h : s.circuit.Sat io w)
   have sub : ∀ row ∈ s.noteTotals j, row ∈ s.header := by
     intro row hr
     unfold header
-    exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _
-      (List.mem_flatMap.mpr ⟨j, List.mem_range.mpr (by omega), hr⟩)))
+    exact List.mem_append_left _ (List.mem_flatMap.mpr ⟨j, List.mem_range.mpr (by omega), hr⟩)
   have eq := eqRows_sound w _ _ (fun c (hc : c ∈ s.noteTotals j) =>
     s.accepted h c (by have := sub c hc; simp [rows, *]))
   simpa only [totalE_value, Amount.value] using eq
@@ -857,6 +1049,81 @@ theorem integrity_solvency_optimality {s : Shape} {c ds} (key : s.compile = some
   obtain ⟨rfl, checked⟩ := compile_checked key
   exact ⟨checked, s.feasible_clear acceptedTrace, fun _ hi => s.settlement_sound acceptedTrace hi,
     s.note_conservation acceptedTrace, fun _ ha => s.optimal acceptedTrace ha⟩
+
+/-- The opened account batch. Keep the scale, venue, cash and asset identifiers
+and each tier's volume, signed marginal and directed flow. A zero result area
+denotes a pending book. A cleared book retains those inputs and records a
+nonzero phase, the rational price vector and the fills. -/
+def fixedWords (s : Shape) : List Nat :=
+  List.range' 3 9 ++ (List.range s.goods).flatMap (fun j => List.range' (12 + 5*j) 4) ++
+  (List.range s.orders).flatMap fun i => [s.cap i, s.start i + 3, s.start i + 4] ++
+    (List.range s.goods).flatMap fun j => [s.cell i (j+1) + 8, s.cell i (j+1) + 9]
+
+def results (s : Shape) : List Nat :=
+  [0, 2] ++ (List.range s.goods).map priceIdx ++ (List.range s.orders).map s.fillIdx
+
+def pending (s : Shape) := s.fixedWords ++ List.replicate s.results.length 1
+def cleared (s : Shape) := s.fixedWords ++ s.results
+
+theorem equal_states (s : Shape) : s.pending.length = s.cleared.length := by
+  simp [pending, cleared]
+
+/-- The Mosaic layout re-exposes the two projections of the same witness.
+The state words are indices of existing wires and cannot be supplied as a
+second independent statement. This book moves no assets on its own. -/
+def report (s : Shape) : Circuit :=
+  let c := s.publicClearing
+  { c with base := { c.base with pubIoWords := s.inputs ++ s.pending ++ s.cleared } }
+
+theorem report_sound (s : Shape) {io w} (h : s.report.Sat io w) :
+    io = s.inputs.map w ++ s.pending.map w ++ s.cleared.map w ∧
+    s.publicClearing.Sat (s.publicClearing.base.pubIoWords.map w) w := by
+  have e := ((sat_iff_pubIo _ _ _).1 h.1).1
+  refine ⟨by simpa only [report, List.map_append] using e, ?_⟩
+  exact ⟨⟨by simp, fun k hk _ => by simp, h.1.2.2⟩, h.2⟩
+
+/-- A receiver opens a pending account with the actual schedule and
+aggregated quantities. Only the words committed by that opening must
+agree with the witness. The post-state retains the schedule and identifies
+the allocation and prices for which the root clearing predicate holds. -/
+theorem report_clears_pending (s : Shape) {io w} (h : s.report.Sat io w)
+    (b : RootSystemFlowBook) (qty : Fin b.channels → Fin b.tiers → Nat)
+    (opened : Nat → BitVec 64) (pre : s.pending.map w = s.pending.map opened)
+    (size : b.goods = s.goods) (slots : b.channels * b.tiers = s.orders)
+    (caps : ∀ i < s.orders, (rootBook b qty (opened 3).toNat).capacity i = (s.book opened).capacity i)
+    (limits : ∀ i < s.orders, (rootBook b qty (opened 3).toNat).limit i = (s.book opened).limit i)
+    (ports : ∀ i < s.orders, ∀ j < s.goods, (rootBook b qty (opened 3).toNat).flow i j = (s.book opened).flow i j) :
+    checkRootClearing b qty (opened 3).toNat (s.allocation w).lots (s.prices w) = true ∧
+    s.cleared.map w = s.fixedWords.map opened ++
+      (1#64 :: w 2 :: (List.range s.goods).map (fun j => w (priceIdx j))) ++
+        (List.range s.orders).map (fun i => w (s.fillIdx i)) := by
+  have words : ∀ i ∈ s.fixedWords, w i = opened i :=
+    fun i hi => List.map_inj_left.mp pre i (List.mem_append_left _ hi)
+  have sc : w 3 = opened 3 := words 3 (by simp [fixedWords, List.range'])
+  have row (i) (hi : i < s.orders) : ∀ x ∈ [s.cap i, s.start i + 3, s.start i + 4] ++
+      (List.range s.goods).flatMap (fun j => [s.cell i (j+1) + 8, s.cell i (j+1) + 9]), w x = opened x :=
+    fun x hx => words x (List.mem_append_right _ (List.mem_flatMap.mpr ⟨i, List.mem_range.mpr hi, hx⟩))
+  have sat := (s.report_sound h).2
+  constructor
+  · rw [← sc]
+    apply s.publicClearing_root sat b qty size slots
+    · intro i hi
+      change _ = (w (s.cap i)).toNat
+      rw [sc, row i hi _ (by simp)]
+      exact caps i hi
+    · intro i hi
+      rw [sc, limits i hi]
+      simp only [book, limit, Amount.value, row i hi (s.start i + 3) (by simp), row i hi (s.start i + 4) (by simp)]
+    · intro i hi j hj
+      rw [sc, ports i hi j hj]
+      have e (x) (hx : x ∈ [s.cell i (j+1) + 8, s.cell i (j+1) + 9]) :=
+        row i hi x (List.mem_append_right _ (List.mem_flatMap.mpr ⟨j, List.mem_range.mpr hj, hx⟩))
+      simp only [book, flow, Amount.value, e (s.cell i (j+1) + 8) (by simp), e (s.cell i (j+1) + 9) (by simp)]
+  · have core : s.Clearing w := s.clearing_of_public sat
+    have one : w 0 = 1#64 := core (.constant 0 1#64) (by simp [clearingRows, priceRows])
+    simp only [cleared, results, List.map_append, List.map_cons, List.map_map,
+      List.map_inj_left.mpr words, one, List.cons_append, List.nil_append, List.append_assoc]
+    rfl
 
 end Shape
 
@@ -1964,7 +2231,7 @@ end Dealer
   productM_sound confidentiality plusM_sound timesM_sound Amount.emit_sound Constraint.sound emitAll_sound verifier_sound
   eqRows_sound CashRow.sound sumTerms_value optimal_of_tight_bound Shape.totalE_value Shape.price_at
   Shape.quote_value Shape.accepted Shape.simplex Shape.feasible_clear Shape.sum_le Shape.optimal
-  Shape.settlement_sound Shape.compile_checked
+  Shape.settlement_sound Shape.compile_checked Shape.publicClearing_root Shape.equal_states Shape.report_sound Shape.report_clears_pending
   Dealer.allocSlabDivWide_sound Dealer.divModW_sound Dealer.residue_sound Dealer.mulNoOverflowW_sound
   Dealer.subNoUnderflowW_sound Dealer.literal_sound Dealer.andW_sound Dealer.linW_sound
   Dealer.turboShakeWordsW_sound Dealer.assertAllLeW_sound Dealer.sumWordsW_sound Dealer.sumLanes16W_sound

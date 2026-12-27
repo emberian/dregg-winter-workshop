@@ -60,6 +60,9 @@ pub fn fill_message(inst: &Root, claims: &[Claim]) -> Result<Digest, String> {
 /// A different count, a missing leg or a reordered block cannot be used
 /// as an authorization of a prefix.
 pub(crate) fn verify_group(inst: &Root, claims: &[Claim], proofs: &[Proof]) -> Result<(), String> {
+    if claims.len() != proofs.len() {
+        return Err("one authorization is required per root fill leg".into());
+    }
     let message = fill_message(inst, claims)?;
     let mut checked = BTreeMap::new();
     for (claim, proof) in claims.iter().zip(proofs) {
@@ -174,11 +177,171 @@ impl super::RootSystemFlowBook {
     }
 }
 
+/// The aggregate statement of the account clearing. Each channel-tier is
+/// an order in Lean's BlindCombinatorialClearing.Shape. A single user can
+/// contribute to several of these orders. This certificate is separate
+/// from the owners' authorization of every payment in the batch.
+pub struct ClearingReport {
+    public: Vec<u64>,
+    states: usize,
+}
+
+impl super::RootSystemFlowBook {
+    /// Derive the primary words from the actual batch's recovered volumes.
+    /// Neither the directed basis nor the capacities come from the solver.
+    pub fn clearing_report(
+        &self, key: &super::FlowEpochKey, batch: &super::RootBatch, seq: u64,
+        shares: &[super::FlowBatchShare], scale: u64, price: &super::RatPrice, fills: &[u64],
+    ) -> Result<ClearingReport, String> {
+        let slots = self.quantities(key, batch, seq, shares).map_err(|e| format!("root quantities: {e:?}"))?;
+        self.report_slots(&slots[..self.channels.len() * self.tiers], scale, price, fills)
+    }
+
+    fn report_slots(
+        &self, slots: &[u64], scale: u64, price: &super::RatPrice, fills: &[u64],
+    ) -> Result<ClearingReport, String> {
+        let (k, n) = (self.goods(), self.channels.len() * self.tiers);
+        if (k, n) != (3, 48) {
+            return Err("the registered account root clearing requires three goods and 48 channel tiers".into());
+        }
+        if slots.len() != n || fills.len() != n || price.num.len() != k || scale == 0 || price.denom == 0 {
+            return Err("root clearing dimensions or scale".into());
+        }
+        // Shape.pubCount, Shape.stride. Unused note and salt fields stay zero.
+        let offset = 12 + 5 * k + 8 * n * (k + 1);
+        let stride = 13 + 4 * k + 10 * (k + 1);
+        let mut w = vec![0; offset + n * stride];
+        let hash = |d: &super::Hash| -> [u64; 4] {
+            std::array::from_fn(|j| u64::from_le_bytes(d[8*j..8*j+8].try_into().unwrap()))
+        };
+        w[..4].copy_from_slice(&[1, 0, price.denom, scale]);
+        w[4..8].copy_from_slice(&hash(&self.venue));
+        w[8..12].copy_from_slice(&hash(&self.cash));
+        let mut fixed = w[3..12].to_vec();
+        for (j, a) in self.assets.iter().enumerate() {
+            let at = 12 + 5*j;
+            w[at..at+4].copy_from_slice(&hash(a));
+            w[at+4] = price.num[j];
+            fixed.extend_from_slice(&w[at..at+4]);
+        }
+        for (i, (&capacity, &fill)) in slots.iter().zip(fills).enumerate() {
+            let channel = &self.channels[i / self.tiers];
+            let limit = channel.marginal[i % self.tiers];
+            let upper = (i128::from(price.denom) * i128::from(limit)).checked_sub(channel.spread(price))
+                .and_then(|v| u64::try_from(v.max(0)).ok()).ok_or("root clearing slack overflow")?;
+            let pos = limit.max(0) as u64;
+            let neg = limit.min(0).unsigned_abs();
+            let row = offset + i*stride;
+            w[row..row+5].copy_from_slice(&[capacity, fill, upper, pos, neg]);
+            fixed.extend([capacity, pos, neg]);
+            for j in 0..k {
+                let cell = row + 13 + 4*k + 10*(j+1);
+                let flow = [u64::from(channel.target == Some(j)), u64::from(channel.source == Some(j))];
+                w[cell+8..cell+10].copy_from_slice(&flow);
+                fixed.extend(flow);
+            }
+        }
+        // Shape.report is args ++ pending ++ cleared. These projections are
+        // re-read from the checked rows in the SemVM, including the phase bit.
+        let states = fixed.len() + 2 + k + n;
+        w.extend_from_slice(&fixed);
+        w.resize(w.len() + 2 + k + n, 0);
+        w.extend(fixed);
+        w.extend([1, price.denom]);
+        w.extend_from_slice(&price.num);
+        w.extend_from_slice(fills);
+        Ok(ClearingReport { public: w, states })
+    }
+}
+
+impl ClearingReport {
+    /// Check the registered 48-tier certificate against the primary words
+    /// reconstructed by the account receiver. Recompute and check every row.
+    /// This is an aggregate check and cannot authorize a transfer.
+    pub fn check_registered(&self) -> Result<(), String> {
+        static CIRCUIT: std::sync::OnceLock<Result<super::LoadedSlabCircuit, String>> = std::sync::OnceLock::new();
+        if self.states != STATES {
+            return Err("unregistered root clearing shape".into());
+        }
+        let circuit = CIRCUIT.get_or_init(|| {
+            super::LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../../../artifacts/private_defi/root_clearing_48x3.slbc"))
+                .map_err(|e| format!("root clearing circuit: {e:?}"))
+        }).as_ref().map_err(Clone::clone)?;
+        let order = include_bytes!("../../../artifacts/private_defi/root_clearing_48x3.slrn");
+        let witness = circuit.run(order, &self.public).map_err(|e| format!("root clearing witness: {e:?}"))?;
+        circuit.check_witness(&self.public, &witness).map_err(|e| format!("root clearing certificate: {e:?}"))
+    }
+
+    pub fn before(&self) -> Root {
+        super::super::step::span::recursive::mosaic::commitment(
+            &self.public[self.public.len() - 2*self.states..self.public.len() - self.states])
+    }
+
+    pub fn after(&self) -> Root {
+        super::super::step::span::recursive::mosaic::commitment(&self.public[self.public.len() - self.states..])
+    }
+}
+
+const STATES: usize = 506;
+
+#[cfg(test)]
+/// The standard market. A buyer hits the first sell tier in good zero.
+fn recording() -> Result<ClearingReport, String> {
+    use super::BasisChannel;
+    let mut channels = Vec::new();
+    for g in 0..3 {
+        channels.push(BasisChannel { source: None, target: Some(g), marginal: vec![80, 40, 20, 10] });
+        channels.push(BasisChannel { source: Some(g), target: None, marginal: vec![-10, -20, -40, -80] });
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            if i != j {
+                channels.push(BasisChannel { source: Some(i), target: Some(j), marginal: vec![40, 20, 0, -20] });
+            }
+        }
+    }
+    let book = super::RootSystemFlowBook::new([1; 32], [2; 32], vec![[3; 32], [4; 32], [5; 32]], channels, 1)
+        .map_err(|e| format!("standard market: {e:?}"))?;
+    let mut slots = [0; 48];
+    slots[0] = 11;
+    slots[4] = 9;
+    let (price, fills) = book.circulation(&slots, 100, &mut 4_096).ok_or("no clearing for the descriptor")?;
+    if fills[0] != 9 || fills[4] != 9 {
+        return Err("the recorded trades did not clear".into());
+    }
+    book.report_slots(&slots, 100, &price, &fills)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{BasisChannel, RatPrice, RootOrderSettlementOpening, RootSystemFlowBook};
     use crate::solana_squared::flow_curve::{FlowError, FlowKeyDeal};
     use dreggference_wire::pool5::DrgPool5Note;
+
+    #[test]
+    fn account_report_checks_the_price_fills_and_both_projections() {
+        use super::super::super::step::claims::Claim;
+        let empty = Claim::Leg { tx: [0; 4], key: [1; 4], commitment: [0; 4], before: [0; 4],
+            moves: Default::default(), vk: [0; 4], nonce: 0, slot: 0 };
+        let mut other = empty.clone();
+        if let Claim::Leg { key, .. } = &mut other { key[0] += 1; }
+        let claims = [empty, other];
+        super::fill_message(&[7; 4], &claims).unwrap();
+        assert!(super::verify_group(&[7; 4], &claims, &[]).is_err());
+
+        let mut report = super::recording().unwrap();
+        report.check_registered().unwrap();
+        assert_ne!(report.before(), report.after());
+        let end = report.public.len();
+        let cleared = end - report.states;
+        let pending = cleared - report.states;
+        // Even a consistent re-projection of an unbalanced fill fails.
+        for bad in [vec![pending], vec![cleared], vec![end - 48], vec![2], vec![16], vec![1564, end - 48]] {
+            for &i in &bad { report.public[i] ^= 1; }
+            assert!(report.check_registered().is_err(), "modified positions {bad:?}");
+            for &i in &bad { report.public[i] ^= 1; }
+        }
+    }
 
     #[test]
     fn funded_root_spread_clears_the_bottleneck_and_prices_partial_tiers_at_the_limit() {
