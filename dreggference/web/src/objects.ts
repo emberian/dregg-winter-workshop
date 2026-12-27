@@ -210,6 +210,18 @@ function make(chain: Chain) {
       if ("kind" in c && c.kind === "kernel") things.push({ kind: "kernel", address: c.address, of: c });
       else if ("cost" in c) things.push({ kind: "contract", address: c.address, of: c });
     }
+    for (const c of s.provenContracts ?? []) {
+      things.push({
+        kind: "contract",
+        address: c.address,
+        of: {
+          proofMode: c.proofMode ?? "l1_proof", l1Proved: c.l1Proved ?? true,
+          address: c.address, owner: c.owner, unit: "0", count: "0", reward: c.reward,
+          genesis: c.first, circuit: c.circuit, rows: c.rows, cost: c.cost, steps: c.steps, reads: c.reads,
+          released: c.released, principal: c.principal, bounty: c.bounty,
+        },
+      });
+    }
     for (const c of s.cells ?? []) things.push({ kind: "identity", address: c.address, of: c });
     for (const a of s.agents ?? []) things.push({ kind: "agent", address: a.address, of: a });
     const key = names?.key_hex ?? studio?.key_hex;

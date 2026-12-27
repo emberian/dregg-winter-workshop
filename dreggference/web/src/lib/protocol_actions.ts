@@ -168,12 +168,19 @@ function settlement(s: Row, depth = 1): Row {
     with: other, at, fee, proof_hex };
 }
 function acrossLeg(x: unknown) {
-  const l = row(x, "account commitment lamports asset amount shown"), proof = row(l.shown, "Signed Lane Panel Book");
+  const l = row(x, "account commitment lamports asset amount shown"), proof = row(l.shown, "Signed Lane Panel Book Proven Contract OneTime");
   const [tag] = Object.keys(proof);
   if (!tag || Object.keys(proof).length !== 1) return fail("Each leg needs exactly one proof.");
-  const signature = tag === "Signed" ? row(proof.Signed, "signer_pubkey_hex signature_hex") : null;
-  const shown = signature ? { Signed: { signer_pubkey_hex: bytes(signature.signer_pubkey_hex, "Signer", 32),
-    signature_hex: bytes(signature.signature_hex, "Signature", 64) } } : { [tag]: bytes(proof[tag], tag + " leg") };
+  let shown: Row;
+  if (tag === "Signed") {
+    const signature = row(proof.Signed, "signer_pubkey_hex signature_hex");
+    shown = { Signed: { signer_pubkey_hex: bytes(signature.signer_pubkey_hex, "Signer", 32), signature_hex: bytes(signature.signature_hex, "Signature", 64) } };
+  } else if (tag === "Contract") {
+    const contract = row(proof.Contract, "opening_hex proof_hex");
+    shown = { Contract: { opening_hex: bytes(contract.opening_hex, "Contract opening"), proof_hex: bytes(contract.proof_hex, "Contract proof") } };
+  } else {
+    shown = { [tag]: bytes(proof[tag], tag + " leg") };
+  }
   return { account: root(l.account, "Account"), commitment: root(l.commitment, "Commitment"), lamports: integer(l.lamports, "Lamport change", true),
     asset: integer(l.asset, "Asset"), amount: integer(l.amount, "Asset change", true), shown };
 }

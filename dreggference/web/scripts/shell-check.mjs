@@ -413,6 +413,14 @@ try {
     await app.getByLabel(/Encoded proof leg/).fill("aa");
     await send(await review("across_instances"));
     check("panel proof stays externally tagged", JSON.parse(calls[4][1]).legs[0].shown.Panel === "aa");
+    await app.getByRole("button", { name: "Edit request" }).click();
+    const phex = "22".repeat(32);
+    await app.getByLabel(/Proof type/).selectOption("Contract");
+    await app.getByLabel(/Contract opening/).fill("ccdd");
+    await app.getByLabel(/ClosingBook lane-18 proof/).fill("eeff");
+    await send(await review("across_instances"));
+    const cshown = JSON.parse(calls[5][1]).legs[0].shown.Contract;
+    check("proven contract move submits Contract opening and proof", cshown?.opening_hex === "ccdd" && cshown?.proof_hex === "eeff");
     await go("#/apps/treasury/new");
     await app.getByLabel(/Owner public key/).fill(hex);
     await app.getByLabel(/Floor digest/).fill("bb".repeat(50));
@@ -421,8 +429,17 @@ try {
     await app.getByLabel(/Admission certificate/).fill("1234");
     const vault = await review("treasury_create");
     check("treasury creation provides its public descriptor before sending", await vault.getByLabel(/Copy vault descriptor/).isVisible() &&
-      calls.length === 5 && await app.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      calls.length === 6 && await app.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await app.context().close();
+    data["/state"].contracts = [];
+    data["/state"].provenContracts = [{ proofMode: "l1_proof", l1Proved: true, improvementCheck: "zolean", address: phex, owner: hex,
+      shapes: [hex, phex], reward: "100", number: "1", statement: { root: ["1", "2", "3", "4", "5", "6"], depth: "7" },
+      first: "00".repeat(8), circuit: "00".repeat(8), cost: "6", rows: "2", steps: "2", reads: "0", released: "20000000", principal: "10000000", bounty: "400",
+      nonce: "3", lamports: "10000400" }];
+    const provenPage = await open("/#/apps/contract", "light", { width: 390, height: 820 }, capture);
+    await provenPage.getByText(/Settled in L1 batch proof/).first().waitFor();
+    check("proven contract page shows L1 proof settlement", await provenPage.locator("main").innerText().then(t => t.includes("Settled in L1 batch proof")));
+    await provenPage.context().close();
   }
 
   // The page's policy refuses a style attribute, and a view that no check opens reports none. A static `style` ends up in the markup of a compiled template.

@@ -115,7 +115,7 @@ export type VenueSettlement = VenueStatus & { venue: string; address: string };
 export type L1ProofsStatus = { room: string; target?: string; log_inv_rate?: number; venues?: { venue: string; vk: string }[] };
 export type NodeStatus = { role?: string; build?: string; settled_by?: "proof" | "committee"; l1Proved?: boolean; l1_proofs?: L1ProofsStatus };
 
-export type NodeState = { l1Proved?: boolean; flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
+export type NodeState = { l1Proved?: boolean; flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; provenContracts?: ProvenContract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 /** What a flow curve's clearing took beside the orders' own trades, each where the ledger has it (the node's `FlowFees`). The buy lots fund
  * `clearingFee`, included in the ledger credit `settlerFee`. The pool keeps `poolFee` on the residual. What it pays beyond the batch's
@@ -127,6 +127,11 @@ export type Cleared = VenueStatus & { seq: string; sell: boolean; amount: string
 /** A contract that pays whoever makes its circuit cheaper (`solana_squared::bounty`): what it is for good, and as the last batch has it. */
 export type Contract = VenueStatus & { address: string; owner: string; unit: string; count: string; reward: string; genesis: string; circuit: string;
   rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string };
+/** A contract with a bounty whose every move discharges on ClosingBook lane 18 (`step::contract`). */
+export type ProvenContract = VenueStatus & { address: string; owner: string; shapes: string[]; reward: string; number: string;
+  statement: { root: string[]; depth: string }; first: string; circuit: string;
+  rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string;
+  nonce: string; lamports: string; opening?: string; improvementCheck?: string };
 /** A verifier: a program of a small word machine, its rounds, and how a state is committed. `name` is of those that the node knows. */
 export type Verifier = { digest: string; name: "chain" | "tree" | "rounds" | null; steps: string; rounds: string; size: number; bytes: string; labels: string[] };
 /** An account whose verifier can be replaced (`solana_squared::agile`): what it is for good, what verifies it now, its state as each port reads it, and what was

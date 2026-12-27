@@ -81,7 +81,11 @@ function TransferRows(p: { cross: boolean; set: (value: string) => void }) {
     setRows(next);
     p.set(JSON.stringify(next.map(r => p.cross ? {
       account: r.account, commitment: r.commitment, lamports: r.lamports, amount: r.amount, asset: r.asset,
-      shown: r.proof === "Signed" ? { Signed: { signer_pubkey_hex: r.signer, signature_hex: r.signature } } : { [r.proof!]: r.leg },
+      shown: r.proof === "Signed"
+        ? { Signed: { signer_pubkey_hex: r.signer, signature_hex: r.signature } }
+        : r.proof === "Contract"
+          ? { Contract: { opening_hex: r.opening, proof_hex: r.proof_hex } }
+          : { [r.proof!]: r.leg },
     } : [r.to, r.lamports])));
   }
   change(rows());
@@ -99,11 +103,16 @@ function TransferRows(p: { cross: boolean; set: (value: string) => void }) {
           {field("lamports", "Lamport change", undefined, "Use a minus sign for a debit.")}
           <div class="pair">{field("asset", "Asset number", "number")}{field("amount", "Asset change")}</div>
           <label class="field"><span>Proof type</span><select value={r().proof} onChange={e => set("proof", e.currentTarget.value)}>
-            <option>Panel</option><option>Lane</option><option>Book</option><option>Signed</option>
+            <option>Panel</option><option>Lane</option><option>Book</option><option>Proven</option><option>Contract</option><option>OneTime</option><option>Signed</option>
           </select></label>
-          <Show when={r().proof === "Signed"} fallback={field("leg", "Encoded proof leg", "hex")}>
-            {field("signer", "Signer public key", "hex")}{field("signature", "Ed25519 signature", "hex")}
-          </Show>
+          <Switch fallback={field("leg", "Encoded proof leg", "hex")}>
+            <Match when={r().proof === "Signed"}>
+              {field("signer", "Signer public key", "hex")}{field("signature", "Ed25519 signature", "hex")}
+            </Match>
+            <Match when={r().proof === "Contract"}>
+              {field("opening", "Contract opening", "hex")}{field("proof_hex", "ClosingBook lane-18 proof", "hex")}
+            </Match>
+          </Switch>
         </Show>
       </div>;
     }}</Index>

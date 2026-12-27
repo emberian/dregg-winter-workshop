@@ -1068,7 +1068,12 @@ export class Ledger {
     const { n, node } = await this.#pinned(), s = await node.state();
     this.#checked(n, s);
     const c = s.contracts?.find(c => c.address === address);
-    if (!c) throw new Error("The network has no such contract.");
+    if (!c) {
+      if (s.provenContracts?.some(p => p.address === address)) {
+        throw new Error("This contract settles by ClosingBook lane-18 proof (AcrossProof::Contract), not committee bounty_fund.");
+      }
+      throw new Error("The network has no such contract.");
+    }
     return { contract: c, n, venueProofs: s.venueProofs };
   }
 
