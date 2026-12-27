@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { syncShieldedBuckets, verificationBuckets } from "../src/bucket-history.ts";
+import { rememberBuckets, replaceBuckets, resumeBuckets, syncShieldedBuckets, verificationBuckets } from "../src/bucket-history.ts";
 
 function reply(first_epoch, from, epoch, buckets) {
   return {
@@ -37,6 +37,7 @@ function makeStore(initial, opts = {}) {
         if (!state) return { from: "0", memory, closed: [], hasHead: false };
         return { from: state.epoch, memory, closed: state.closed.map(b => [...b]), hasHead: true };
       },
+      recorded: async () => state ? [...state.closed.flat(), ...state.open] : [],
       remember: async (_pool, b) => {
         rememberCalls++;
         if (opts.failRemember) throw opts.failRemember;
@@ -230,4 +231,93 @@ test("recovery atomic replace QuotaExceededError leaves original cached history 
   assert.deepEqual(mem.counts(), { rememberCalls: 0, replaceCalls: 1 });
   assert.deepEqual(mem.snapshot(), initialCache);
   assert.deepEqual(await mem.store.resume("p", "0"), { from: "8", memory: 0n, closed: [["nf1", "nf2"]], hasHead: true });
+});
+
+// --- A node that answers with an older state, which the committee did sign ---
+
+/** What the saved history needs of IndexedDB: transactions that commit when nothing is asked of them any more, or not at all. */
+function memoryIndexedDB() {
+  let kept = { heads: new Map(), epochs: new Map() };
+  const id = k => JSON.stringify(k);
+  const within = (k, r) => k >= r.lower && (r.openEnd ? k < r.upper : k <= r.upper);
+  globalThis.IDBKeyRange = { bound: (lower, upper, _openStart = false, openEnd = false) => {
+    if (id(lower) > id(upper) || id(lower) === id(upper) && openEnd) throw new Error("DataError");
+    return { lower: id(lower), upper: id(upper), openEnd };
+  } };
+  const transaction = () => {
+    const now = { heads: new Map(kept.heads), epochs: new Map(kept.epochs) }, tx = { error: null };
+    let asked = 0, over = false;
+    const ask = act => {
+      if (over) throw new Error("TransactionInactiveError");
+      const r = {};
+      asked++;
+      setImmediate(() => { if (over) return; r.result = act(); asked--; r.onsuccess?.(); settle(); });
+      return r;
+    };
+    const settle = () => setImmediate(() => { if (over || asked) return; over = true; kept = now; tx.oncomplete?.(); });
+    const store = m => ({
+      get: k => ask(() => m.get(id(k))),
+      put: (v, k) => ask(() => { m.set(id(k), structuredClone(v)); }),
+      add: (v, k) => ask(() => { assert.ok(!m.has(id(k))); m.set(id(k), structuredClone(v)); }),
+      delete: k => ask(() => { for (const x of [...m.keys()]) if (typeof k === "object" && "lower" in k ? within(x, k) : x === id(k)) m.delete(x); }),
+      getAll: r => ask(() => [...m.keys()].filter(x => within(x, r)).sort().map(x => m.get(x))),
+    });
+    tx.objectStore = name => store(now[name]);
+    tx.abort = () => { if (over) throw new Error("InvalidStateError"); over = true; setImmediate(() => tx.onabort?.()); };
+    return tx;
+  };
+  globalThis.indexedDB = { open: () => { const r = { result: { transaction, close() {} } }; setImmediate(() => r.onsuccess()); return r; } };
+}
+memoryIndexedDB();
+
+/** A verifier that has just been loaded, of an answer under the older state, whose spends are `signed`. */
+const loaded = signed => (resume, b) => {
+  const all = verificationBuckets(resume, b).buckets.flat();
+  if (signed.join() !== all.join()) throw new Error("not the nullifiers of the validator's state");
+  return all;
+};
+
+test("after a reload, an older signed state cut into other epochs does not take a recorded spend back", async () => {
+  await rememberBuckets("old", reply("7", "7", "8", [["nf1", "nf2"], []]));
+  const verify = loaded(["nf1"]);
+  const before = await resumeBuckets("old", "0");
+  // In epoch 7 only the first spend, which the saved prefix contradicts, so the whole history is read again.
+  const old = { 7: reply("7", "7", "8", [["nf1"], []]), 8: reply("7", "8", "8", [[]]) };
+  const taken = [];
+  await assert.rejects(syncShieldedBuckets({
+    pool: "old", cursor: "0", hasHoldings: true, fetchBuckets: async from => old[from],
+    verify: (r, b) => { const all = verify(r, b); taken.push(all); return all; },
+  }), /leaves out spends/);
+  assert.deepEqual(taken, [], "the verifier has not taken it either, or the next answer would be read against it");
+  assert.deepEqual(await resumeBuckets("old", "0"), before);
+});
+
+test("the saved history is only replaced by one that begins with all of it", async () => {
+  await rememberBuckets("one", reply("7", "7", "8", [["nf1", "nf2"], ["nf3"]]));
+  const before = await resumeBuckets("one", "0");
+  for (const buckets of [[["nf1", "nf2"], []], [["nf1"], ["nf3"]], [["nf2", "nf1"], ["nf3"]], [[], []]]) {
+    await assert.rejects(replaceBuckets("one", reply("7", "7", "8", buckets)), /leaves out spends/);
+    assert.deepEqual(await resumeBuckets("one", "0"), before);
+  }
+  await assert.rejects(replaceBuckets("one", reply("7", "8", "8", [["nf1", "nf2", "nf3"]])), /must start at the account's first epoch/);
+  // The same spends and one more, with the borders elsewhere.
+  await replaceBuckets("one", reply("7", "7", "9", [["nf1"], ["nf2", "nf3"], ["nf4"]]));
+  assert.deepEqual(await resumeBuckets("one", "0"), { from: "9", memory: 0n, closed: [["nf1"], ["nf2", "nf3"]], hasHead: true });
+});
+
+test("a history of one epoch is held to as well", async () => {
+  await rememberBuckets("single", reply("7", "7", "7", [["nf1"]]));
+  await assert.rejects(replaceBuckets("single", reply("7", "7", "7", [[]])), /leaves out spends/);
+  await replaceBuckets("single", reply("7", "7", "8", [[], ["nf1"]]));
+  assert.deepEqual(await resumeBuckets("single", "0"), { from: "8", memory: 0n, closed: [[]], hasHead: true });
+});
+
+test("what the wallet says to an older state is no reason to read the whole history again", async () => {
+  const fetched = [], mem = makeStore(initialCache);
+  await assert.rejects(syncShieldedBuckets({
+    pool: "p", cursor: "8", hasHoldings: true, store: mem.store,
+    fetchBuckets: async from => { fetched.push(from); return reply("7", "8", "8", [[]]); },
+    verify: () => { throw new Error("The node shows an older state of the notes than this wallet has seen."); },
+  }), /older state/);
+  assert.deepEqual([fetched, mem.counts(), mem.snapshot()], [["8"], { rememberCalls: 0, replaceCalls: 0 }, initialCache]);
 });

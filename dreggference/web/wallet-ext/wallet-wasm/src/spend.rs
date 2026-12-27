@@ -320,11 +320,13 @@ record! {
 
 type Ladder = crate::engine::global_nullifiers::GlobalSync;
 type NetworkAnchor = Hex<{ crate::light::ANCHOR_BYTES }>;
-struct Synced { anchor: NetworkAnchor, address: Hex<32>, seq: u64, ladder: Ladder }
+/// The newest certified state of an account that was read here. `seq` outlives the ladder: an answer that does not fit
+/// takes the ladder away, and what comes after is still no older than `seq`.
+struct Synced { anchor: NetworkAnchor, address: Hex<32>, seq: u64, ladder: Option<Ladder> }
 thread_local! { static SYNC: RefCell<Option<Synced>> = const { RefCell::new(None) }; }
 
 pub fn bucket_cursor(anchor: &NetworkAnchor, address: &Hex<32>) -> Num {
-    SYNC.with_borrow(|s| Num(s.as_ref().filter(|c| c.anchor == *anchor && c.address == *address).map_or(0, |c| c.ladder.from())))
+    SYNC.with_borrow(|s| Num(s.as_ref().filter(|c| c.anchor == *anchor && c.address == *address).and_then(|c| c.ladder.as_ref()).map_or(0, Ladder::from)))
 }
 
 impl BucketBatch {
@@ -340,36 +342,35 @@ impl BucketBatch {
             return Err("Invalid epoch range.".into());
         }
         SYNC.with_borrow_mut(|cached| {
-            let mut update = |c: &mut Synced| -> Result<(), String> {
-                if self.from.0 != c.ladder.from() || account.seq.0 < c.seq { return Err("Stale nullifier checkpoint.".into()); }
-                c.ladder.absorb(&buckets, &state)?;
-                c.seq = account.seq.0;
-                for h in &mut holdings {
-                    h.spent = !c.ladder.has_history_for_key(&keys.nullifier(&h.commitment.0, h.leaf_index.0, &scope.0));
-                }
-                Ok(())
+            let here = |c: &Synced| c.anchor == self.anchor && c.address == address;
+            if cached.as_ref().is_some_and(|c| here(c) && account.seq.0 < c.seq) {
+                return Err("The node shows an older state of the notes than this wallet has seen.".into());
+            }
+            let (seq, kept) = cached.take_if(|c| here(c)).map_or((None, None), |c| (Some(c.seq), c.ladder));
+            let absorb = |mut ladder: Ladder| -> Result<Ladder, String> {
+                if self.from.0 != ladder.from() { return Err("Stale nullifier checkpoint.".into()); }
+                ladder.absorb(&buckets, &state)?;
+                Ok(ladder)
             };
-            if let Some(c) = cached.as_mut().filter(|c| c.anchor == self.anchor && c.address == address) {
-                if let Err(err) = update(c) {
-                    // Drop the cached sync so the wallet cannot stay wedged if an earlier server
-                    // shifted an epoch border (the global commitment binds spend order, not epoch
-                    // boundaries). If this batch already starts at `first_epoch`, recover in place;
-                    // otherwise the next `bucketCursor` returns 0 so the caller re-syncs from genesis.
-                    *cached = None;
-                    if self.from.0 == self.first.0 {
-                        let ladder = Ladder::starting(self.first.0);
-                        let mut fresh = Synced { anchor: self.anchor, address, seq: 0, ladder };
-                        update(&mut fresh)?;
-                        *cached = Some(fresh);
-                    } else {
-                        return Err(err);
+            let first = || absorb(Ladder::starting(self.first.0));
+            // The commitment binds the order of the spends and not the borders of epochs, so a node that drew a border
+            // elsewhere is read again from the first epoch: here if this batch starts there, else by the caller,
+            // whom `bucket_cursor` then tells 0.
+            let read = match kept {
+                Some(ladder) => absorb(ladder).or_else(|e| if self.from.0 == self.first.0 { first() } else { Err(e) }),
+                None => first(),
+            };
+            match read {
+                Ok(ladder) => {
+                    for h in &mut holdings {
+                        h.spent = !ladder.has_history_for_key(&keys.nullifier(&h.commitment.0, h.leaf_index.0, &scope.0));
                     }
+                    *cached = Some(Synced { anchor: self.anchor, address, seq: account.seq.0, ladder: Some(ladder) });
                 }
-            } else {
-                let ladder = Ladder::starting(self.first.0);
-                let mut c = Synced { anchor: self.anchor, address, seq: 0, ladder };
-                update(&mut c)?;
-                *cached = Some(c);
+                Err(e) => {
+                    if let Some(seq) = seq { *cached = Some(Synced { anchor: self.anchor, address, seq, ladder: None }); }
+                    return Err(e);
+                }
             }
             Ok(holdings)
         })

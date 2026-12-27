@@ -2914,3 +2914,63 @@ fn v2_name_approval_widens_scoped_paths_and_web_handles_without_relaxing_v1() {
     scoped_alice["origin"] = json!("github.com");
     assert!(ask1("review", json!({ "request": req(scoped_alice), "pins": pins })).unwrap()["refused"].is_string());
 }
+
+/// A state of the notes that the committee signed is not taken after a newer one, whatever else in the answer does not fit. A node that has kept an old one would else make a
+/// spent note look unspent.
+#[test]
+fn an_older_state_of_the_notes_is_not_taken_after_a_newer_one() {
+    use solana2_wallet::engine::global_nullifiers::GlobalArchive;
+    me();
+    let (at, scope) = ([0x61; 32], hex(&[6; 32]));
+    let note = {
+        let to = ask1("address", json!({ "nonce": "5" })).unwrap();
+        let mut r = ask1("pay", json!({ "address": to["address"], "note": { "asset": "0", "amount": "77" }, "random": hex(&[4; 32]) })).unwrap();
+        r["leafIndex"] = json!("12");
+        ask1("scan", json!({ "records": [r], "scope": scope })).unwrap()[0].clone()
+    };
+    let mine: [u8; 32] = un(&note["nullifier"]).try_into().unwrap();
+    let holding = json!({ "commitment": note["commitment"], "leafIndex": "12", "asset": "0", "amount": "77", "spent": false });
+    // The account after these spends, in the batch `seq`.
+    let signed = |seq: u64, spends: &[[u8; 32]]| {
+        let mut tree = GlobalArchive::new();
+        spends.iter().for_each(|nf| { tree.insert(nf).unwrap(); });
+        let (growing, anchor, nullifiers) = ([0x44; 50], [0x55; 32], [&(tree.depth() as u64).to_le_bytes()[..], &tree.root(), &tree.next().to_le_bytes()].concat());
+        let state = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &anchor, &tree.commitment()]));
+        let zero = [0; 4];
+        let (roster, mut p, opening) = opened_account([short(&[&at[..], &[0; 18]].concat()), [1, 2, 3, 4], [5, 0, 0, 0], zero, state, zero]);
+        p.header.seq = seq;
+        (roster, resampled(&p, &committee(30)).to_bytes(), opening, [&growing[..], &1u16.to_le_bytes(), &anchor, &nullifiers].concat())
+    };
+    type Signed = (Handoff, Vec<u8>, Vec<u8>, Vec<u8>);
+    // Epochs from 7. Whether the note is spent, as the wallet then says.
+    let sync = |(roster, package, opening, notes): &Signed, from: u64, buckets: &[&[[u8; 32]]]| -> Result<bool, String> {
+        let buckets: Vec<Vec<String>> = buckets.iter().map(|b| b.iter().map(|nf| hex(nf)).collect()).collect();
+        let batch = json!({ "anchor": hex(&roster.to_bytes()), "account": { "address": hex(&at), "opening": hex(opening), "held": null }, "first": "7",
+            "from": from.to_string(), "epoch": (from + buckets.len() as u64 - 1).to_string(), "buckets": buckets, "notes": hex(notes) });
+        call(json!({ "syncBuckets": { "batch": batch, "holdings": [holding], "scope": scope } }).to_string().as_bytes(), package)
+            .map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap()[0]["spent"].as_bool().unwrap())
+    };
+    let other = [0x7a; 32];
+    let (old, new, later) = (signed(41, &[other]), signed(42, &[other, mine]), signed(43, &[other, mine, [0x7b; 32]]));
+    let cursor = || ask1("bucketCursor", json!({ "anchor": hex(&old.0.to_bytes()), "address": hex(&at) })).unwrap();
+
+    assert_eq!(sync(&old, 7, &[&[other]]), Ok(false), "the old state is a good one until a newer one is seen");
+    assert_eq!(sync(&new, 7, &[&[other, mine]]), Ok(true));
+    let refused = |from, buckets: &[&[[u8; 32]]]| assert!(sync(&old, from, buckets).unwrap_err().contains("older state"));
+    refused(7, &[&[other]]);
+    // An answer that does not fit takes the ladder away and not what was seen.
+    assert!(sync(&new, 8, &[&[]]).is_err());
+    assert_eq!(cursor(), "0", "the caller starts again from the first epoch");
+    refused(7, &[&[other]]);
+    assert!(sync(&new, 7, &[&[other]]).is_err(), "the newer number with the older spends");
+    refused(7, &[&[other]]);
+    // A later state is read with the borders elsewhere, and the older one is refused from then on too.
+    assert_eq!(sync(&later, 7, &[&[other], &[mine, [0x7b; 32]]]), Ok(true));
+    assert_eq!(cursor(), "8");
+    assert!(sync(&new, 7, &[&[other, mine]]).unwrap_err().contains("older state"));
+    refused(8, &[&[]]);
+    refused(7, &[&[other]]);
+    assert_eq!(sync(&later, 8, &[&[mine, [0x7b; 32]]]), Ok(true), "a refusal leaves what was read as it was");
+    // The epochs that a batch says are as many as it has.
+    assert!(sync(&later, u64::MAX, &[&[]]).unwrap_err().contains("Invalid epoch range"));
+}

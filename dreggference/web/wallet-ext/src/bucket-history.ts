@@ -147,44 +147,54 @@ export function verificationBuckets(resume: Resume, reply: Reply) {
   return { from: resume.memory.toString(), buckets: reply.buckets.slice(Number(resume.memory - from)) };
 }
 
+/** Every nullifier saved for `pool`, in the order they were spent. */
+export async function recordedNullifiers(pool: string): Promise<string[]> {
+  const tx = (await database()).transaction(["heads", "epochs"]);
+  return recordedIn(pool, tx.objectStore("heads"), tx.objectStore("epochs"));
+}
+async function recordedIn(pool: string, heads: IDBObjectStore, epochs: IDBObjectStore): Promise<string[]> {
+  const head = await request(heads.get(pool)) as Head | undefined;
+  if (!head) return [];
+  const [first, end] = [BigInt(head.first), BigInt(head.epoch)];
+  if (first === end) return head.open;
+  const closed = await request(epochs.getAll(IDBKeyRange.bound([pool, epochKey(first)], [pool, epochKey(end)], false, true))) as string[][];
+  return closed.flat().concat(head.open);
+}
+
+/** The committee's commitment binds the spends and their order, and no epoch borders. So an honest history, however it is cut
+ * into epochs, begins with all that was recorded; one that does not is an older state. */
+function mustExtend(recorded: string[], buckets: string[][]): void {
+  const now = buckets.flat();
+  if (!recorded.every((nf, i) => now[i] === nf)) throw new Error("The node leaves out spends that this wallet has recorded.");
+}
+
 /** Atomically replace locally cached bucket history for `pool` with an already verified full reply
- * starting at `b.first_epoch` in one IndexedDB readwrite transaction. If the write fails (e.g.
+ * starting at `b.first_epoch` in one IndexedDB readwrite transaction. The reply has to begin with every
+ * spend that is recorded, also one that another tab recorded meanwhile. If the write fails (e.g.
  * `QuotaExceededError`) or aborts, IndexedDB rolls back the delete and writes so the previous
  * cached history remains intact and readable. */
 export async function replaceBuckets(pool: string, b: Reply): Promise<void> {
   if (b.from !== b.first_epoch) throw new Error("A full bucket replacement must start at the account's first epoch.");
   const db = await database();
-  return new Promise((ok, no) => {
-    const tx = db.transaction(["heads", "epochs"], "readwrite");
-    let failure: Error | undefined;
+  const from = BigInt(b.from), end = BigInt(b.epoch);
+  if (end < from || BigInt(b.buckets.length) !== end - from + 1n) {
+    throw new Error("The node returned a different range of nullifier epochs.");
+  }
+  const tx = db.transaction(["heads", "epochs"], "readwrite");
+  let failure: Error | undefined;
+  const done = new Promise<void>((ok, no) => {
     tx.oncomplete = () => ok();
     tx.onabort = () => no(failure ?? tx.error ?? new Error("Could not replace the saved note history."));
-    try {
-      const from = BigInt(b.from), end = BigInt(b.epoch);
-      if (end < from || BigInt(b.buckets.length) !== end - from + 1n) {
-        throw new Error("The node returned a different range of nullifier epochs.");
-      }
-      const heads = tx.objectStore("heads"), epochs = tx.objectStore("epochs");
-      heads.delete(pool);
-      epochs.delete(IDBKeyRange.bound([pool, ""], [pool, "\uffff"]));
-      for (let i = 0; i < b.buckets.length - 1; i++) {
-        epochs.put(b.buckets[i], [pool, epochKey(from + BigInt(i))]);
-      }
-      heads.put({ first: b.first_epoch, epoch: b.epoch, open: b.buckets.at(-1)! } satisfies Head, pool);
-    } catch (e) { failure = e instanceof Error ? e : new Error(String(e)); tx.abort(); }
   });
-}
-
-/** Forget locally cached bucket history for `pool` so the next sync re-fetches from `first_epoch`. */
-export async function forgetBuckets(pool: string): Promise<void> {
-  const db = await database();
-  return new Promise((ok, no) => {
-    const tx = db.transaction(["heads", "epochs"], "readwrite");
-    tx.oncomplete = () => ok();
-    tx.onabort = () => no(tx.error ?? new Error("Could not clear the saved note history."));
-    tx.objectStore("heads").delete(pool);
-    tx.objectStore("epochs").delete(IDBKeyRange.bound([pool, ""], [pool, "\uffff"]));
-  });
+  const heads = tx.objectStore("heads"), epochs = tx.objectStore("epochs");
+  recordedIn(pool, heads, epochs).then(recorded => {
+    mustExtend(recorded, b.buckets);
+    heads.delete(pool);
+    epochs.delete(IDBKeyRange.bound([pool, ""], [pool, "\uffff"]));
+    for (let i = 0; i < b.buckets.length - 1; i++) epochs.put(b.buckets[i], [pool, epochKey(from + BigInt(i))]);
+    heads.put({ first: b.first_epoch, epoch: b.epoch, open: b.buckets.at(-1)! } satisfies Head, pool);
+  }).catch(e => { failure = e instanceof Error ? e : new Error(String(e)); try { tx.abort(); } catch { /* it has aborted by itself */ } });
+  return done;
 }
 
 /** True only for cache/epoch-border mismatches produced when verifying a cached prefix against a
@@ -206,12 +216,14 @@ export type BucketSyncReply = Reply & {
 
 export type BucketStore = {
   resume: (pool: string, cursor: string) => Promise<Resume>;
+  recorded: (pool: string) => Promise<string[]>;
   remember: (pool: string, reply: Reply) => Promise<void>;
   replace: (pool: string, reply: Reply) => Promise<void>;
 };
 
 const defaultBucketStore: BucketStore = {
   resume: resumeBuckets,
+  recorded: recordedNullifiers,
   remember: rememberBuckets,
   replace: replaceBuckets,
 };
@@ -220,9 +232,9 @@ const defaultBucketStore: BucketStore = {
  * - Transient network errors, account-opening errors, and storage/quota errors propagate without
  *   clearing cached history or triggering a genesis resync.
  * - On a border-shift / stale-checkpoint verification mismatch against a cached prefix, recovery
- *   fetches and verifies a fresh full history from the account's actual `first_epoch` BEFORE any
- *   cache mutation, then atomically replaces the pool cache in one transaction. If the retry fetch,
- *   retry verification, or atomic replacement fails, the previous cached history stays intact. */
+ *   fetches a fresh full history from the account's actual `first_epoch`, holds it to every spend that
+ *   is recorded, and verifies it BEFORE any cache mutation, then atomically replaces the pool cache in
+ *   one transaction. If the retry fetch, retry verification, or atomic replacement fails, the previous cached history stays intact. */
 export async function syncShieldedBuckets<T>(params: {
   pool: string;
   cursor: string;
@@ -252,6 +264,8 @@ export async function syncShieldedBuckets<T>(params: {
     const again = await params.fetchBuckets(freshFrom);
     const againOpening = again.account?.escape.self;
     if (!againOpening || !again.account) throw new Error("The node did not open the shielded account.");
+    // Before the verifier takes it: what the verifier has taken is what the next answer is read against.
+    mustExtend(await store.recorded(params.pool), again.buckets);
     checked = params.verify(freshResume, again, againOpening);
     reply = again;
     replaced = true;
