@@ -34,7 +34,6 @@ structure RunFacts (H : Sponge64) (Q : Block64 → Prop) (env : Env) (entries : 
   exprs : ExprTableOk H Q (EnvLeaf H Q (Ran H Q mem) mem b) mem b
   ok : ∀ en ∈ entries, en.Ok H Q env
   leaf : ∀ x, EnvLeaf H Q (Ran H Q mem) mem b x → ∃ en ∈ entries, en.block H = some x
-  noPorts : readHash4 mem (b + 8#64) = zeroHash256
 
 section Sem
 variable {H : Sponge64} {Q : Block64 → Prop} {env : Env} {entries : List EnvEntry} {mem : Heap} {b : BitVec 64}
@@ -280,14 +279,14 @@ theorem citeSchema_sem (F : RunFacts H Q env entries mem b) {adv ea el eb ec : B
 
 /-- **Row `3` does not occur without ports**: the port root is zero, and a hash that climbs to it is a
 block that hashes to zero. -/
-theorem imported_false (F : RunFacts H Q env entries mem b) {leaf : Block64}
+theorem imported_false (noZero : ¬ ZeroPreimageAmong H Q) (noPorts : readHash4 mem (b + 8#64) = zeroHash256) {leaf : Block64}
     (h : PortLeaf H Q (Ran H Q mem) mem b leaf) : False := by
   obtain ⟨hq, el, req, idx, path, ret, hel, hreq, hc⟩ := h
   obtain ⟨i, p, _, _, hbl, hr⟩ := ran_open hc
   have r2 : (mem (req ^^^ 1#64)).1 = b + 8#64 := congrArg (fun h : Hash256 => h.2.2.1) hreq
-  rw [r2, F.noPorts, hel] at hr
+  rw [r2, noPorts, hel] at hr
   rw [hel] at hbl
-  refine F.noZero ?_
+  refine noZero ?_
   -- a climb that ends at zero hashed a block to zero
   have key : ∀ (path : List Hash256) (x : Block64) (i : Nat), Q x → (∀ y ∈ merkleClimbBlocks H (H x) i path, Q y) →
       merkleClimb H (H x) i path = zeroHash256 → ZeroPreimageAmong H Q := by

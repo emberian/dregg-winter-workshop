@@ -233,10 +233,10 @@ end OpFn
 section Denotes
 variable (T : TCtx) (G : Nat → LCtx) (E : Nat → Expr)
 
-/-- A context record: handle `c` is the empty context (`n3 = 0`), or the context `g` extended by a
+/-- A context record: handle `c` is the ambient context (`n3 = 0`), or the context `g` extended by a
 fresh variable `x : E a` (`n3 = 1`) or `x : E a := E b` (`n3 = 2`). -/
 structure CtxDenotes (r : Hash256) : Prop where
-  nil : factN3 r = 0#64 → G (factC r).toNat = []
+  nil : factN3 r = 0#64 → G (factC r).toNat = G emptyCtxSentinel.toNat
   cdecl : factN3 r = 1#64 → (G (factG r).toNat).fresh (factLo r).toNat = true ∧
     G (factC r).toNat = .cdecl (factLo r).toNat (E (factA r).toNat) :: G (factG r).toNat
   ldecl : factN3 r = 2#64 → (G (factG r).toNat).fresh (factLo r).toNat = true ∧
@@ -1060,13 +1060,13 @@ theorem RowTyConv.sound (hc : Callees) (h : RowTyConv mem CallOk advPtr bundlePt
   rw [← g2, ← b2, hS] at h2
   exact .ofTyping c0 (.conv h1 h2)
 
-theorem RowCloseEmptyCtx.sound (hEmptyG : G emptyCtxSentinel.toNat = []) (hc : Callees)
+theorem RowCloseEmptyCtx.sound (hc : Callees)
     (h : RowCloseEmptyCtx mem CallOk advPtr bundlePtr) : Denotes := by
   obtain ⟨p1, p2, q1, q2, c0, g0, c1, a1, b1, c2, n2, g12⟩ := h
   have h1 := (hc.prem q1).typing c1
   rw [g12, ((hc.prem q2).ctx c2).nil n2, ← a1, ← b1] at h1
   refine .ofTyping c0 ?_
-  rw [g0, hEmptyG]
+  rw [g0]
   exact h1
 
 theorem RowDelta.sound (hc : Callees) (h : RowDelta mem CallOk advPtr bundlePtr) : Denotes := by
@@ -1114,9 +1114,8 @@ variable (H : Sponge64) (QExpr : Block64 → Prop) (T : TCtx) (L : Nat → LEntr
   (advPtr bundlePtr fuelIn : BitVec 64) (rs : List Reply)
 
 /-- **`R_9` preserves the judgment.** A run of `zlCheckEqStructSrc` that does not trap returns a record
-that denotes, on each of its nine rows, given `CalleesOk` at the row's rank and that the handle of the
-empty context names the empty context. -/
-theorem zlCheckEqStructSrc_refines_kernel (hEmptyG : G emptyCtxSentinel.toNat = [])
+that denotes, on each of its nine rows, given `CalleesOk` at the row's rank. The sentinel names the ambient context. -/
+theorem zlCheckEqStructSrc_refines_kernel
     (hc : CalleesOk H QExpr T L G E S mem CallOk bundlePtr ((mem advPtr).2 >>> 32))
     (hok : (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).status = 0#64)
     (hlog : ∀ qr ∈ (evalSrc zlCheckEqStructSrc advPtr bundlePtr fuelIn [] rs).log,
@@ -1139,7 +1138,7 @@ theorem zlCheckEqStructSrc_refines_kernel (hEmptyG : G emptyCtxSentinel.toNat = 
     have h := h3 (bv_of_toNat hs); have d := h.sound hc
     obtain ⟨_, _, _, _, _, _, c, _⟩ := h; exact d.last_word (.inr c)
   | 4 =>
-    have h := h4 (bv_of_toNat hs); have d := h.sound hEmptyG hc
+    have h := h4 (bv_of_toNat hs); have d := h.sound hc
     obtain ⟨_, _, _, _, c, _⟩ := h; exact d.last_word (.inr c)
   | 5 =>
     have h := h5 (bv_of_toNat hs); have d := h.sound hc

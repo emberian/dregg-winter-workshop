@@ -107,7 +107,7 @@ variable {H : Sponge64} {Q : Block64 → Prop} {env : Env} {entries : List EnvEn
 /-- **An accepted root gives `RunFacts`**, unless one of the three events occurred. -/
 theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {hdr mode ret : BitVec 64}
     (hE : EnvStatement H Q env tree entries count (readHash4 mem hdr))
-    (hClosed : nPort mem (hdrBundle mem hdr) = 0#64) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret)
+    (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret)
     (hInj : SpongeInjOn H Q) (hZ : ¬ ZeroPreimageAmong H Q) (hN : ¬ NodeWordPreimageAmong H Q) :
     RunFacts H Q env entries mem (hdrBundle mem hdr) ∧ NatOk env mem (hdrBundle mem hdr) ∧
       (mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64 = BitVec.ofNat 64 d := by
@@ -123,7 +123,7 @@ theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {
     rcases envLeaf_entry hInj hE.commits hE.treeBlocks (fun en he => (hE.ok en he).2) hdn hroot (fun _ _ _ hc => ran_open hc) hx with h | h
     · exact absurd h hZ
     · exact h
-  refine ⟨⟨hInj, hN, hZ, lvlTable_ok hR.lvls, exprTable_ok hR.exprs, hE.ok, hLeaf, hR.noPorts hClosed⟩, fun hnz => ?_, hdw⟩
+  refine ⟨⟨hInj, hN, hZ, lvlTable_ok hR.lvls, exprTable_ok hR.exprs, hE.ok, hLeaf⟩, fun hnz => ?_, hdw⟩
   obtain ⟨en, hmem, hb⟩ := hLeaf _ (hR.nat hnz)
   have hok := (hE.ok en hmem).1
   cases en with
@@ -142,20 +142,28 @@ theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {
   | sub => simp only [EnvEntry.block, Option.some.injEq, Prod.mk.injEq] at hb; exact absurd hb.2.1 (by decide)
 
 /-- **An accepted root types its goal**: the expression whose hash is in the header is the type of a
-closed term. -/
-theorem goal_of_root {hdr mode ret : BitVec 64} (F : RunFacts H Q env entries mem (hdrBundle mem hdr))
+term over the authenticated imports. -/
+theorem goal_under_ports {hdr mode ret : BitVec 64} {Δ : LCtx}
+    (imp : Imports H Q mem (hdrBundle mem hdr) Δ) (F : RunFacts H Q env entries mem (hdrBundle mem hdr))
     (hNat : NatOk env mem (hdrBundle mem hdr)) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret) :
-    ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ [] pf goal := by
+    ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ Δ pf goal := by
   have hcuts := cuts_derived hR.cuts
   obtain ⟨p, e, hp, hcls, hg, he, hh⟩ := hR.goal
   obtain ⟨_, hd, h2, h6⟩ := premise_derived hR.small hcuts (by decide) hp
-  have hden := denotes_of_premise (facts_sound F hR.small hNat hcuts _ hd) h2 h6
+  have hden := denotes_of_premise imp (facts_sound imp F hR.small hNat hcuts _ hd) h2 h6
   have ht := hden.typing hcls
   have hctx : ctxAt (exprOf entries mem (hdrBundle mem hdr)) mem (hdrBundle mem hdr) (factG (readHash4 mem p)).toNat = [] := by
     rw [hg]; exact ctxAt_empty _
   rw [hctx] at ht
   obtain ⟨_, _, _, hd⟩ := F.expr (hi32_bound _) he
   exact ⟨_, _, hh ▸ hd.hash, ht⟩
+
+/-- A zero root excludes every import by the zero-preimage check. -/
+theorem goal_of_root {hdr mode ret : BitVec 64} (F : RunFacts H Q env entries mem (hdrBundle mem hdr))
+    (hNat : NatOk env mem (hdrBundle mem hdr)) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret)
+    (hClosed : nPort mem (hdrBundle mem hdr) = 0#64) :
+    ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ [] pf goal :=
+  goal_under_ports ⟨by simp, fun _ _ _ _ leaf _ => (imported_false F.noZero (hR.noPorts hClosed) leaf).elim⟩ F hNat hR
 
 end Assembly
 
@@ -196,8 +204,8 @@ theorem zkLeanSemBook_regions_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   by_cases hN : NodeWordPreimageAmong H Q
   · exact Or.inl (Or.inr (Or.inr hN))
   refine Or.inr ?_
-  obtain ⟨F, hNat, hdw⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hClosed hR hInj hZ hN
-  obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR
+  obtain ⟨F, hNat, hdw⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hR hInj hZ hN
+  obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR hClosed
   have hge := hhash.inj hInj (hGoal.mono fun _ h => Or.inr h)
   refine ⟨⟨pf, hge ▸ ht⟩, ?_⟩
   have hs := hR.settled hClosed
@@ -242,8 +250,8 @@ theorem zkLeanSemBook_reflect_sound (H : Sponge64) (mem : Heap) (rec : SRec) (hs
   by_cases hN : NodeWordPreimageAmong H Q
   · exact Or.inl (Or.inr (Or.inr hN))
   refine Or.inr ?_
-  obtain ⟨F, hNat, _⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hClosed hR hInj hZ hN
-  obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR
+  obtain ⟨F, hNat, _⟩ := runFacts_of_root (hEnv.mono fun _ h => Or.inr h) hR hInj hZ hN
+  obtain ⟨pf, goal, hhash, ht⟩ := goal_of_root F hNat hR hClosed
   obtain ⟨args, h1, h2, h3, _⟩ :=
     reflect_sound hInj F.envLeaf F.lvls F.exprs (fun _ _ _ hc => ran_openEntry hc) ⟨goal, hhash⟩ hS
   exact ⟨args, h1, h2, h3, pf, hhash.inj hInj h2 ▸ ht⟩

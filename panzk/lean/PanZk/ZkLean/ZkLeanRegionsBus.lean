@@ -29,6 +29,10 @@ abbrev BusAcc := Hash256 × BitVec 64 × BitVec 64
 /-- The accumulator held by the two records of a chain state. -/
 def busAccAt (mem : Heap) (lo hi : BitVec 64) : BusAcc := (readHash4 mem lo, (mem hi).1, (mem hi).2)
 
+/-- The first of the two blocks that bind direction, schema and the low commitment. -/
+def busFirstBlock (acc : BusAcc) (dirSlot schema : BitVec 64) : Block64 :=
+  (acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2, acc.2.1, acc.2.2, dirSlot, schema)
+
 /-- Folds one port commitment into the accumulator. -/
 def busNext (H : Sponge64) (acc : BusAcc) (dirSlot schema : BitVec 64) (c : Digest48) : BusAcc :=
   let f := H (acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2, acc.2.1, acc.2.2, dirSlot, schema)
@@ -70,6 +74,7 @@ def BusStepSpec (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop) (
     ∃ st' lo' hi', readHash4 mem st' = (arr, lo', hi', gh) ∧
       busAccAt mem lo' hi' =
         busNext H (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1) (mem p).1 (mem p).2 (portCommit H mem p) ∧
+      Q (busFirstBlock (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1) (mem p).1 (mem p).2) ∧
       Q (busNextBlock H (busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1) (mem p).1 (mem p).2 (portCommit H mem p)) ∧
       Called CallOk 3#64 (packW (i + 1#64) n) st' ret)
 
@@ -112,7 +117,7 @@ theorem zlBusPortChainSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     have f3 : H (v86 ^^^ (domDrgLinkA ^^^ 1#64), v87, v68, v69, (mem p).1, (mem p).2, v60, v62) = (v95, v96, v97, v98) := by
       rw [← hn9, ← hn10]; exact he15.2.symm
     refine ⟨⟨hn1, fun h => ?_, by rw [hC]; exact hn9.symm, by rw [hC]; exact hn10.symm, ?_⟩,
-      v101, v99, v100, readHash4_of_alloc he21.1 he21.2, ?_, ?_, ⟨_, _, he23⟩⟩
+      v101, v99, v100, readHash4_of_alloc he21.1 he21.2, ?_, he11.1, ?_, ⟨_, _, he23⟩⟩
     · have h' : (mem (mem ((mem st).1 + (a0 &&& 4294967295#64))).2).1 &&& 1#64 = 0#64 := h
       zl_fire [h'] at hn2
       exact hash256_of_words hn2.1 hn2.2.1 hn2.2.2.1 hn2.2.2.2
@@ -172,7 +177,7 @@ theorem busChain_tail {H : Sponge64} {Q : Block64 → Prop} {CallOk : SRec → P
       (hi32 a0').toNat - (lo32 a0').toNat = (hi32 a0).toNat - (lo32 a0).toNat - 1 → BusChainSpec H Q mem a0' st' ret') :
     BusChainSpec H Q mem a0 st ret := by
   obtain ⟨_, hcont⟩ := hstep
-  obtain ⟨hport, st', lo', hi', hst, hacc, hq, hc⟩ := hcont hlt
+  obtain ⟨hport, st', lo', hi', hst, hacc, _, hq, hc⟩ := hcont hlt
   have hn := hi32_bound a0
   have hi1 : (lo32 a0 + 1#64).toNat = (lo32 a0).toNat + 1 := by
     rw [BitVec.toNat_add]; change ((lo32 a0).toNat + 1) % 2 ^ 64 = _; omega

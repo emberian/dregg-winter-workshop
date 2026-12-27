@@ -235,7 +235,7 @@ theorem hashOf_goal_iff {H : Sponge64} {Q : Block64 → Prop} (hH : SpongeInjOn 
 /-! ## An accepted run -/
 
 /-- Read the root facts with a specified list covering the run's hash queries. -/
-private theorem root_of_scoped {H : Sponge64} {mem : Heap} {rec : SRec} {blocks : List Block64}
+theorem root_of_scoped {H : Sponge64} {mem : Heap} {rec : SRec} {blocks : List Block64}
     (hscoped : BookSem zkLeanSemBook mem (ScopedSemSponge H (· ∈ blocks)) rec)
     (hentry : rec.region = 0#64) (hok : rec.status = 0#64) (stmt : List Block64) :
     let Q := fun x => x ∈ blocks ∨ x ∈ stmt
@@ -342,7 +342,7 @@ private theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
   have pins := settled_inj hH hsQ (fun x hx => Or.inr (List.mem_append_right _ hx))
     (hsettled.symm.trans (hS.trans (zlSettledAcc_zero ..).symm))
   have hClosed : nPort mem (hdrBundle mem rec.arg0) = 0#64 := Classical.byContradiction fun hn => by
-    obtain ⟨st, r, hc, ha⟩ := hport hn
+    obtain ⟨st, r, hc, ha, _⟩ := hport hn
     have hlt : (nPort mem (hdrBundle mem rec.arg0)).toNat < 2 ^ 32 := by
       rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
       have := (mem (hdrBundle mem rec.arg0 + 10#64)).2.isLt
@@ -363,8 +363,8 @@ private theorem receiver_scoped {H : Sponge64} {mem : Heap} {rec : SRec}
     fun x hx => Or.inr (List.mem_append_left _ (List.mem_append_left _ hx))
   rw [show envStatementRoot H env₀ (tableDepth entries.length) entries (BitVec.ofNat 64 entries.length) = readHash4 mem rec.arg0 from
     pins.1.1.symm] at hEnv
-  obtain ⟨F, hNat, _⟩ := runFacts_of_root hEnv hClosed hR hH hZ hN
-  obtain ⟨pf, g, hh, ht⟩ := goal_of_root F hNat hR
+  obtain ⟨F, hNat, _⟩ := runFacts_of_root hEnv hR hH hZ hN
+  obtain ⟨pf, g, hh, ht⟩ := goal_of_root F hNat hR hClosed
   rw [show readHash4 mem (rec.arg0 + 4#64) = exprHash H env₁ goal from pins.2.2.1] at hh
   exact ⟨pf, (hashOf_goal_iff hH hb (fun x hx => Or.inr (List.mem_append_left _ (List.mem_append_right _ hx))) g).mp hh ▸ ht⟩
 

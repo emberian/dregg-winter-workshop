@@ -31,6 +31,9 @@ abbrev hdrBundle (mem : Heap) (hdr : BitVec 64) : BitVec 64 := (mem (hdr + 2#64 
 
 abbrev nPort (mem : Heap) (b : BitVec 64) : BitVec 64 := (mem (b + 10#64)).2 >>> 48
 
+abbrev portArray (mem : Heap) (b : BitVec 64) := (mem ((mem (b + 11#64)).1 + 1#64)).2
+abbrev portDepth (mem : Heap) (b : BitVec 64) := ((mem (b + 10#64)).1 >>> 32) &&& 0xFF#64
+
 /-- The settled root of a certificate without ports: `H(bindPre ‖ bindGoal)` over the environment root
 `(er, er4, er5)` of depth `d`, the goal hash `(gh, gh4, gh5)` and the mode. -/
 def zlSettledRoot (H : Sponge64) (er : Hash256) (er4 er5 d : BitVec 64) (gh : Hash256) (gh4 gh5 mode : BitVec 64) : Hash256 :=
@@ -95,6 +98,9 @@ structure RootSpec (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop
   cuts : nCut mem (hdrBundle mem hdr) ≠ 0 →
     ∃ r, Called CallOk 4#64 (2#64 ||| (((mem (hdrBundle mem hdr + 10#64)).1 >>> 24) &&& 0xFF#64) <<< 8) (hdrBundle mem hdr) r
   noPorts : nPort mem (hdrBundle mem hdr) = 0#64 → readHash4 mem (hdrBundle mem hdr + 8#64) = zeroHash256
+  ports : nPort mem (hdrBundle mem hdr) ≠ 0#64 →
+    ∃ r, Called CallOk 24#64 (portDepth mem (hdrBundle mem hdr) <<< 8) (hdrBundle mem hdr) r ∧
+      readHash4 mem r = readHash4 mem (hdrBundle mem hdr + 8#64)
   goal : ∃ p e, Called CallOk 13#64 (mem (hdr + 6#64 ^^^ 1#64)).1 (packW (hdrBundle mem hdr) emptyCtxSentinel) p ∧
     factCls (readHash4 mem p) = 1#64 ∧ factG (readHash4 mem p) = emptyCtxSentinel ∧
     Called CallOk 12#64 (factB (readHash4 mem p)) (hdrBundle mem hdr) e ∧
@@ -102,7 +108,9 @@ structure RootSpec (H : Sponge64) (Q : Block64 → Prop) (CallOk : SRec → Prop
   settledAcc : ∃ acc : BusAcc,
     (nPort mem (hdrBundle mem hdr) = 0#64 → acc = zeroAcc) ∧
     (nPort mem (hdrBundle mem hdr) ≠ 0#64 → ∃ st r, Called CallOk 3#64 (packW 0#64 (nPort mem (hdrBundle mem hdr))) st r ∧
-      acc = busAccAt mem (mem r).2 (mem (r ^^^ 1#64)).1) ∧
+      acc = busAccAt mem (mem r).2 (mem (r ^^^ 1#64)).1 ∧
+      (mem st).1 = portArray mem (hdrBundle mem hdr) ∧ (mem (st ^^^ 1#64)).2 = hdr + 4#64 ∧
+      busAccAt mem (mem st).2 (mem (st ^^^ 1#64)).1 = zeroAcc) ∧
     (readHash4 mem ret = zlSettledAcc H (readHash4 mem hdr) (mem (hdr + 2#64)).1 (mem (hdr + 2#64)).2
       ((mem (hdrBundle mem hdr + 10#64)).1 &&& 0xFF#64) acc (readHash4 mem (hdr + 4#64)) (mem (hdr + 6#64)).1 (mem (hdr + 6#64)).2 mode) ∧
     ∀ x ∈ zlSettledBlocks H (readHash4 mem hdr) (mem (hdr + 2#64)).1 (mem (hdr + 2#64)).2
@@ -161,7 +169,7 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
   sop_prune_wires
   zl_words
   clear hok hlog
-  refine ⟨hn1, hn3, (scoped_hash hhash192).1, ?_, ?_, ?_, ⟨_, _, _, hcall236⟩, ?_, ?_,
+  refine ⟨hn1, hn3, (scoped_hash hhash192).1, ?_, ?_, ?_, ⟨_, _, _, hcall236⟩, ?_, ?_, ?_,
     ⟨v318, v335, ⟨_, _, hcall287⟩, hn34, hn35, ⟨_, _, hcall303⟩, ?_⟩, ?_, ?_, ?_⟩
   · obtain ⟨e0, e1, e2, e3⟩ := hn13
     exact (hash256_of_words (u := (v202, v203, v204, v205)) (v := readHash4 mem hdr) e0 e1 e2 e3).symm.trans
@@ -180,6 +188,11 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
     zl_fire [hz] at hn31
     obtain ⟨e0, e1, e2, e3⟩ := hn31
     exact (hash256_of_words (u := zeroHash256) (v := readHash4 mem (hdrBundle mem hdr + 8#64)) e0 e1 e2 e3).symm
+  · intro hz
+    have hz : (mem ((mem (hdr + 2#64 ^^^ 1#64)).2 + 10#64)).2 >>> 48 ≠ 0#64 := hz
+    zl_fire [hz] at he28 hn30
+    obtain ⟨e0, e1, e2, e3⟩ := hn30
+    exact ⟨_, ⟨_, _, he28⟩, hash256_of_words e0 e1 e2 e3⟩
   · obtain ⟨e0, e1, e2, e3⟩ := hn36
     exact hash256_of_words e0 e1 e2 e3
   · have fin : ∀ acc : BusAcc, ScopedSemSponge H Q ([v360, v361, v362, v363, acc.1.1, acc.1.2.1, acc.1.2.2.1, acc.1.2.2.2] ++
@@ -192,9 +205,12 @@ theorem zlRootSrc_eval_sound (H : Sponge64) (Q : Block64 → Prop)
       simp only [halloc272.1, halloc272.2, halloc271.1, halloc271.2] at hhash326 hhash327
       have h := fin zeroAcc hhash326 hhash327
       exact ⟨zeroAcc, fun _ => rfl, fun hn => absurd hz hn, (readHash4_of_alloc halloc331.1 halloc331.2).trans h.1, h.2⟩
-    · zl_fire [hz] at hhash326 hhash327 he32
+    · zl_fire [hz] at halloc272 hhash326 hhash327 he32
       have h := fin (busAccAt mem (mem v299).2 (mem (v299 ^^^ 1#64)).1) hhash326 hhash327
-      exact ⟨_, fun h0 => absurd h0 hz, fun _ => ⟨_, _, ⟨_, _, he32⟩, rfl⟩, (readHash4_of_alloc halloc331.1 halloc331.2).trans h.1, h.2⟩
+      refine ⟨_, fun h0 => absurd h0 hz, fun _ => ⟨_, _, ⟨_, _, he32⟩, rfl, ?_, ?_, ?_⟩,
+        (readHash4_of_alloc halloc331.1 halloc331.2).trans h.1, h.2⟩
+      all_goals simp only [portArray, hdrBundle, busAccAt, readHash4, halloc272.1, halloc272.2, halloc271.1, halloc271.2]
+      all_goals rfl
   · have h := (scoped_hash hhash203).2
     rw [hn13.1] at h
     refine Prod.ext (hn14.trans (congrArg Prod.fst h)) (hn15.trans ?_)
