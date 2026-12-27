@@ -1261,10 +1261,14 @@ export class Ledger {
   trade(book: string | null, sell: boolean, amount: bigint, least: bigint, limit?: bigint): Promise<Entry> {
     return this.#do(book === null ? "Order to the pool" : "Order to a book", async () => {
       const { node, n, me, here } = await this.#pinned(), m = await this.#markets(node), venue = book ?? m.clmm.address, before = await node.state();
+      const targetVenue = book === null ? m.clmm : m.books.find(b => b.address === book);
       const targetMode = book === null
         ? venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm")
-        : venueMode(m.books.find(b => b.address === book)?.proofMode, m.venueProofs, book, "orderbook");
+        : venueMode(targetVenue?.proofMode, m.venueProofs, book, "orderbook");
       this.#requireProofVenue(n, book === null ? "clmm" : "orderbook", targetMode);
+      if (targetVenue?.takersOnly) {
+        throw new Error("This proof-settled venue requires a one-time key order signature (step::orders), which the browser wallet does not sign yet.");
+      }
       const got = await this.#venue<{ paid: string; filled: boolean; proof?: VenueProof }>(node, async () => {
         const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
         const signed = await this.wallet.approve({ order: { pool: venue + "00".repeat(18), asset: m.asset, sell, amount, least, fee: FEE, until, owner: here, nonce: a.nonce,
@@ -1331,6 +1335,9 @@ export class Ledger {
     return this.#do(qty ? "Offer in an order book" : "Offer taken out", async () => {
       const { node, n, me, here } = await this.#pinned(), own = (m: Markets) => m.books.find(b => b.makers[0] === here), before = await node.state();
       const m = await this.#markets(node), book = own(m);
+      if ((book ?? m.books[0])?.takersOnly) {
+        throw new Error("This proof-settled order book is taker-only and does not accept resting maker quotes.");
+      }
       if (qty > 0n) this.#requireProofVenue(n, "orderbook", venueMode(book?.proofMode ?? m.books[0]?.proofMode, m.venueProofs, book?.address, "orderbook"));
       if (!book && !qty) throw new Error("You have no book with an offer.");
       const at = slot ?? (book ? book.slots.findIndex(s => s.maker === 0) : 0);
@@ -1354,6 +1361,9 @@ export class Ledger {
       const got = await this.#venue<{ range: string }>(node, async () => {
         const a = await this.#mine(), m = await this.#markets(node), { slot } = await node.next();
         this.#requireProofVenue(n, "clmm", venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm"));
+        if (m.clmm.takersOnly) {
+          throw new Error("This proof-settled concentrated pool is taker-only and does not accept new liquidity ranges.");
+        }
         const s = await this.wallet.approve({ rangeMint: { at: m.clmm.address, asset: m.asset, ...of, liquidity, number, fee: FEE, nonce: a.nonce, slot } });
         return { act: "mint_range", owner_key: words(here), signer_pubkey_hex: me, lower: of.lower, upper: of.upper, liquidity: new U64(liquidity), lamports: new U64(of.lamports), tokens: new U64(of.tokens),
           nonce: new U64(number), fee: new U64(FEE), signature_hex: s.signature };
@@ -1693,9 +1703,12 @@ export class Ledger {
   save(petname: string, again = false): Promise<Pin[]> { return this.#keep(this.#book.pin(petname, again)); }
   forget(petname: string): Promise<Pin[]> { return this.#keep(this.#book.unpin(petname)); }
 
-  /** Take a name for the wallet's account. */
-  takeName(text: string): Promise<Entry> {
+  /** Take a name for the wallet's account. Pass `v2` options to register or update a directory v2
+   *  living record (`POST /names/v2/submit`) with ML-DSA-44 owner signing inside `names-wasm`
+   *  (zero bytes added to `wallet-wasm`). */
+  takeName(text: string, v2?: TakeNameV2Options): Promise<Entry> {
     const name = named(text);
+    if (v2) return this.#takeNameV2(name, v2);
     return this.#do("Took a name", async id => {
       const { node, n } = await this.#pinned(), address = await this.dealsAt();
       await this.#note(id, { name });
@@ -1736,6 +1749,48 @@ export class Ledger {
       if (now?.account !== address) throw new Error(now ? `Somebody else took @${name} first.` : "The batch went without the name. Try again.");
       await this.#remember(name);
       return { ...(seq === undefined ? {} : { seq: String(seq) }), detail: "" };
+    });
+  }
+
+  #takeNameV2(name: string, opts: TakeNameV2Options): Promise<Entry> {
+    return this.#do("Took a name", async id => {
+      const { node, n } = await this.#pinned(), address = await this.dealsAt();
+      await this.#note(id, { name });
+      const [info, s0] = await Promise.all([node.namesV2(), node.state()]);
+      this.#checked(n, s0);
+      if (!info.v2) throw new Error("This network has no directory v2 setup.");
+      this.#requireProofVenue(n, "directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
+      const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
+      if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
+      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : BigInt(s0.slot) + 10_000n;
+      const meta: Record<string, unknown> = {
+        slot: opts.slot !== undefined ? String(opts.slot) : info.v2.nextSlot,
+        expiry: String(expiry),
+        recordSeq: String(recordSeq),
+        ...(recordSeq === 1n ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
+        ...(opts.poolHome ? { poolHome: opts.poolHome } : s0.of ? { poolHome: s0.of.account } : {}),
+        ...(opts.mode ? { mode: opts.mode } : {}),
+        ...(opts.salt ? { salt: opts.salt } : {}),
+        ...(opts.nameKey ? { nameKey: opts.nameKey } : {}),
+        ...(opts.encKey ? { encKey: opts.encKey } : {}),
+      };
+      const approved = await this.wallet.approve({
+        name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null, v2: meta },
+      });
+      const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string; locatorMessage?: string | null } | undefined;
+      if (!signed?.record || !signed?.signature) throw new Error("Directory v2 owner signing produced no record.");
+      let attestation: string | null = opts.attestation ?? null;
+      if (attestation === null && opts.attest && (recordSeq === 1n || opts.mode === "web_attested")) {
+        if (!signed.locatorMessage) throw new Error("Missing locator message for directory v2 attestation.");
+        attestation = await opts.attest(signed.locatorMessage, signed.record);
+      }
+      if ((recordSeq === 1n || opts.mode === "web_attested") && !attestation) {
+        throw new Error("Directory v2 registration requires a locator notary attestation.");
+      }
+      const { seq } = await node.submitNameV2({ op: "register", record: signed.record, signature: signed.signature, attestation });
+      await this.#until(node, n, BigInt(seq));
+      await this.#remember(name);
+      return { seq: String(seq), detail: "Registered in directory v2." };
     });
   }
 
@@ -1916,6 +1971,25 @@ export class Ledger {
     });
   }
 }
+
+/** Options for registering or updating a directory v2 living record via `POST /names/v2/submit`. */
+export type TakeNameV2Options = {
+  /** Pre-signed locator notary attestation (hex), or `null` for non-web updates (`recordSeq > 1`). */
+  attestation?: string | null;
+  /** Callback that obtains the locator notary attestation over the node's `locator_message` hex. */
+  attest?: (locatorMessage: string, record: string) => Promise<string | null>;
+  /** Override target slot index (defaults to `GET /names/v2`'s `v2.nextSlot`). */
+  slot?: bigint | string;
+  /** Lease expiry slot (defaults to current slot + 10,000). */
+  expiry?: bigint | string;
+  /** Record sequence (`1` for initial registration, `> 1` for ML-DSA-44 owner update). */
+  recordSeq?: bigint | string;
+  mode?: "scoped_public" | "scoped_secret" | "global_handle" | "web_attested";
+  salt?: string;
+  nameKey?: string;
+  encKey?: string;
+  poolHome?: string;
+};
 
 /** Slots after its last one in which a market can still be settled, before each leg is paid an even part. */
 const CLAIMS_WAIT = 2_000n;

@@ -711,4 +711,79 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
   const overridden = setup(true, { pool: "committee_checked", clmm: "committee_checked", book: "committee_checked", ladder: "committee_checked", hall: "committee_checked", contract: "committee_checked" }, { allowUnprovedVenues: true });
   await overridden.ledger.trade(null, false, 100n, 1n).catch(() => {});
   assert.ok(overridden.approvals() >= 1, "dev override should allow unproved venue in tests");
+
+  // Taker-only proof-settled CLMM/orderbook venues refuse Ed25519 signing cleanly before wallet.approve.
+  const takerOnly = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+  const prevTakerFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (new URL(url).pathname === "/markets") {
+      const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+      m.clmm.takersOnly = true;
+      m.books[0].takersOnly = true;
+      return Response.json({ ok: m });
+    }
+    return prevTakerFetch(url, init);
+  };
+  await assert.rejects(takerOnly.ledger.trade(null, false, 100n, 1n), /one-time key order signature/);
+  await assert.rejects(takerOnly.ledger.trade(bookAddr, false, 100n, 1n), /one-time key order signature/);
+  await assert.rejects(takerOnly.ledger.rest(false, 10n, 5n), /taker-only/);
+  assert.equal(takerOnly.approvals(), 0, "takersOnly venues must refuse before wallet.approve");
+});
+
+test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {
+  const dirKey = "ab".repeat(32);
+  let submitted = null, approvedReq = null, mode = "committee_checked";
+  const net = {
+    batches: 2,
+    state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: mode }] },
+  };
+  const { wallet } = played(net);
+  wallet.network = async () => ({ ...network, proved: true });
+  wallet.approve = async r => {
+    approvedReq = r;
+    return {
+      name: r.name.name,
+      v2: { record: "deadbeef", signature: "cafebabe", principalPin: "11".repeat(32), nameKey: "22".repeat(50), locatorMessage: "33".repeat(50) },
+    };
+  };
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p === "/state") {
+      net.state.venueProofs[0].proofMode = mode;
+      return baseFetch(url, init);
+    }
+    if (p === "/names/v2") {
+      return Response.json({
+        ok: {
+          account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
+          v2: { scope: "44".repeat(32), nextSlot: "7", toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
+        },
+      });
+    }
+    if (p === "/names/v2/submit") {
+      submitted = JSON.parse(init.body);
+      net.batches = 3;
+      return Response.json({ ok: { seq: 2, promised: true } });
+    }
+    return baseFetch(url, init);
+  };
+  const ledger = new Ledger(wallet, { find: async () => null });
+
+  // Refused on proved: true while directoryV2 reports committee_checked (before wallet.approve!).
+  await assert.rejects(ledger.takeName("alice", { attest: async () => "aa".repeat(64) }), /Refusing to submit to directoryV2/);
+  assert.equal(approvedReq, null);
+
+  // Allowed when directoryV2 reports l1_proof; submits exact Op::Register wire JSON.
+  mode = "l1_proof";
+  let seenLoc = null;
+  const entry = await ledger.takeName("alice", {
+    expiry: 900n,
+    attest: async loc => { seenLoc = loc; return "99".repeat(64); },
+  });
+  assert.equal(entry.seq, "2");
+  assert.equal(approvedReq.name.v2.slot, "7");
+  assert.equal(approvedReq.name.v2.expiry, "900");
+  assert.equal(seenLoc, "33".repeat(50));
+  assert.deepEqual(submitted, { op: "register", record: "deadbeef", signature: "cafebabe", attestation: "99".repeat(64) });
 });

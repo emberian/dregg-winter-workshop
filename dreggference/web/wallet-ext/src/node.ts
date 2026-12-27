@@ -253,8 +253,11 @@ export type Ticket = { slab: { seed: string; epoch: string; slab: number; ticket
 export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; tokens?: string | null; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
+/** Public directory v2 metadata exposed on `GET /names` and `GET /names/v2` when configured. */
+export type NodeNamesV2 = { scope: string; nextSlot: string; toprfKeyCommit: string; dirStateCommit: string; snapshot: string; count?: number };
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
-export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string };
+export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string; v2?: NodeNamesV2 | null };
+export type NameV2Op = { op: "register"; record: string; signature: string; attestation: string | null };
 /** The studio of generative pieces, whose root is in the same account's state. */
 export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string };
 export type NodeLetter = { number: string; envelope_hex: string };
@@ -367,6 +370,8 @@ export class Node {
   vote(body: { poll: string; choice: number; admission: string }): Promise<{ tag: string; tally: number[] }> { return this.#ask("/credentials/vote", JSON.stringify({ ...body, choice: String(body.choice) })); }
   studio(): Promise<NodeStudio> { return this.#ask("/studio"); }
   names(): Promise<NodeNames> { return this.#ask("/names"); }
+  namesV2(): Promise<NodeNames> { return this.#ask("/names/v2"); }
+  submitNameV2(op: NameV2Op): Promise<Receipt> { return this.#ask("/names/v2/submit", JSON.stringify(op)); }
   /** The letters that the node keeps, from number `from` on. */
   letters(from: bigint): Promise<NodeLetter[]> { return this.#ask("/names/letters/" + from); }
   /** Bytes of the directory, or the node's answer to bytes. */

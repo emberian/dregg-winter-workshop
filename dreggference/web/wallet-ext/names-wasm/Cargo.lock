@@ -1151,6 +1151,7 @@ dependencies = [
  "dreggference-wire",
  "dsig-binfield",
  "dsig-field",
+ "dsig-mldsa",
  "dsig-realcrypto",
  "getrandom",
  "hex",

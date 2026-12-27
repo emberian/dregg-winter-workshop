@@ -272,3 +272,190 @@ fn select(rec: &LivingPrincipalRecord, route: &str) -> Result<Value, String> {
             "child": hex::encode(child_owner_root), "operations": attenuated_ops_mask.to_string() }),
     })
 }
+
+/// Prefix for a wallet-approved directory v2 registration/update signing job:
+/// `DRGNV2J1 || u32_le(meta_json.len()) || meta_json || DRGNJOB1_bytes`.
+/// Keeps ML-DSA-44 key generation and signing inside `names-wasm` with zero bytes added to `wallet-wasm`.
+pub(super) const REGISTER_JOB_TAG: &[u8; 8] = b"DRGNV2J1";
+const OWNER_CONTEXT: &[u8] = b"solana-squared.directory-owner/v3";
+const UPDATE_CONTEXT: &[u8] = b"DRGDIR/UPDATE/v3";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterMeta {
+    slot: String,
+    expiry: String,
+    #[serde(default)]
+    record_seq: Option<String>,
+    #[serde(default)]
+    toprf_key_commit: Option<String>,
+    #[serde(default)]
+    pool_home: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    salt: Option<String>,
+    #[serde(default)]
+    name_key: Option<String>,
+    #[serde(default)]
+    enc_key: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+fn dir_hash(parts: &[&[u8]]) -> [u8; 50] {
+    let mut out = [0u8; 50];
+    dsig_field::keccak::turboshake256(&parts.concat(), 0x1f, &mut out);
+    out
+}
+
+pub(super) fn prove_register(body: &[u8]) -> Result<Vec<u8>, String> {
+    let (len_bytes, rest) = body.split_first_chunk::<4>().ok_or("Malformed v2 directory job.")?;
+    let meta_len = u32::from_le_bytes(*len_bytes) as usize;
+    let (meta_bytes, job_bytes) = rest.split_at_checked(meta_len).ok_or("Malformed v2 directory job.")?;
+    let meta: RegisterMeta = serde_json::from_slice(meta_bytes).map_err(|e| format!("Not a v2 directory job: {e}"))?;
+    let mut job = oblivious_naming::job::Job::from_bytes(job_bytes).ok_or("Not a name to register.")?;
+
+    let result = (|| -> Result<Vec<u8>, String> {
+        let slot: u64 = meta.slot.parse().map_err(|_| "Invalid v2 slot.")?;
+        let expiry: u64 = meta.expiry.parse().map_err(|_| "Invalid v2 expiry.")?;
+        let record_seq: u64 = match meta.record_seq.as_deref() {
+            Some(s) => s.parse().map_err(|_| "Invalid v2 record sequence.")?,
+            None => job.replaces.map_or(1, |r| r.saturating_add(1)),
+        };
+        if record_seq == 0 {
+            return Err("Directory v2 record sequence must be at least 1.".into());
+        }
+        let pool_home = match meta.pool_home.as_deref() {
+            Some(h) => bytes::<32>("poolHome", h)?,
+            None => [0u8; 32],
+        };
+        let owner_seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+            crate::bushel_host::digest50(b"solana-squared.directory-owner-seed/v3", &[&job.scope, &job.secret])[..32]
+                .try_into()
+                .expect("32 bytes"),
+        );
+        let (pk, sk) = dsig_mldsa::ml_dsa_keygen_from_seed(dsig_mldsa::MlDsaLevel::MlDsa44, &owner_seed);
+        let pin = oblivious_naming::principal_pin(&pk);
+
+        let mode_str = meta.mode.as_deref().unwrap_or("scoped_public");
+        let (mode_tag, name_key, enc_key): (u8, [u8; 50], Zeroizing<[u8; 32]>) = match mode_str {
+            "scoped_public" => {
+                let loc = NameLocator::ScopedPublic { owner_root: pin, path: job.name.clone() };
+                loc.validate().map_err(|_| "Invalid scoped name.")?;
+                let (nk, ek) = loc.derive_zero_committee_keys().map_err(|_| BAD)?;
+                (loc.mode_tag(), nk, ek)
+            }
+            "scoped_secret" => {
+                let salt = meta.salt.as_deref().ok_or("Scoped secret registration requires salt.")?;
+                let mut loc = NameLocator::ScopedSecret {
+                    salt256: bytes("salt", &Zeroizing::new(salt.to_owned()))?,
+                    path: job.name.clone(),
+                };
+                loc.validate().map_err(|_| "Invalid scoped secret name.")?;
+                let (nk, ek) = loc.derive_zero_committee_keys().map_err(|_| BAD)?;
+                if let NameLocator::ScopedSecret { salt256, .. } = &mut loc {
+                    salt256.zeroize();
+                }
+                (loc.mode_tag(), nk, ek)
+            }
+            "global_handle" | "web_attested" => {
+                let mode_tag = if mode_str == "global_handle" { 2u8 } else { 3u8 };
+                let nk = bytes::<50>("nameKey", meta.name_key.as_deref().ok_or("TOPRF nameKey is required.")?)?;
+                let ek = Zeroizing::new(bytes::<32>("encKey", meta.enc_key.as_deref().ok_or("TOPRF encKey is required.")?)?);
+                (mode_tag, nk, ek)
+            }
+            _ => return Err("Unsupported directory v2 mode.".into()),
+        };
+
+        let nonce: [u8; 24] = match meta.nonce.as_deref() {
+            Some(n) => bytes("nonce", n)?,
+            None => crate::bushel_host::digest50(
+                b"solana-squared.v2-seal-nonce/v1",
+                &[&job.random, &slot.to_le_bytes(), &record_seq.to_le_bytes()],
+            )[..24]
+                .try_into()
+                .expect("24 bytes"),
+        };
+
+        let mlkem1024_ek_digest = dsig_realcrypto::sha256::sha256(&job.payment);
+        let fmd_detect_tag: [u8; 32] =
+            crate::bushel_host::digest50(b"solana-squared.fmd-detect-tag/v1", &[&job.scope, &job.payment])[..32]
+                .try_into()
+                .expect("32 bytes");
+        let living = LivingPrincipalRecord {
+            record_seq,
+            principal_pin: pin,
+            edge_label: None,
+            slots: vec![RoutedCapSlot::ShieldedPay { mlkem1024_ek_digest, fmd_detect_tag, pool_home }],
+        };
+        let sealed = seal_living_record(&enc_key, &job.scope, &name_key, mode_tag, slot, expiry, &living, nonce)
+            .map_err(|_| "Failed to seal living directory record.")?;
+
+        let (hdr_bytes, blob_bytes) = sealed.split_at_checked(COMPACT_RECORD_ROW_BYTES).ok_or(BAD)?;
+        let hdr = CompactRecordHeaderRow::from_bytes(hdr_bytes).map_err(|_| BAD)?;
+        let ct_digest = hdr.living_ciphertext_digest(blob_bytes).map_err(|_| BAD)?;
+        let home = crate::bushel_host::digest50(b"solana-squared.directory-home/v3", &[&job.scope]);
+        let reg_msg = crate::bushel_host::digest50(b"solana-squared.living-record/v2", &[&job.scope, &sealed, &[]]);
+        let fee_nf: [u8; 32] =
+            crate::bushel_host::digest50(b"solana-squared.name-use/v2", &[&reg_msg])[..32]
+                .try_into()
+                .expect("32 bytes");
+
+        let (ctx, msg, locator_msg) = if record_seq == 1 {
+            let loc_msg = match meta.toprf_key_commit.as_deref() {
+                Some(top_hex) => {
+                    let top = bytes::<50>("toprfKeyCommit", top_hex)?;
+                    Some(dir_hash(&[
+                        b"DRGDIR/REGISTER/v3",
+                        &home,
+                        &top,
+                        &name_key,
+                        &[mode_tag],
+                        &pin,
+                        &ct_digest,
+                        &hdr.blob_digest,
+                        &expiry.to_le_bytes(),
+                        &fee_nf,
+                    ]))
+                }
+                None => None,
+            };
+            (OWNER_CONTEXT, reg_msg, loc_msg)
+        } else {
+            let upd_msg = dir_hash(&[
+                UPDATE_CONTEXT,
+                &home,
+                &name_key,
+                &record_seq.to_le_bytes(),
+                &pin,
+                &ct_digest,
+                &hdr.blob_digest,
+                &expiry.to_le_bytes(),
+            ]);
+            (UPDATE_CONTEXT, upd_msg, None)
+        };
+
+        let sig = dsig_mldsa::ml_dsa_sign_deterministic(&sk, &msg, ctx)
+            .ok_or("Failed to sign directory v2 record.")?;
+        if !dreggference_wire::mldsa44::mldsa44_verify(&pk, &msg, ctx, &sig) {
+            return Err("Directory v2 owner signature failed self-check.".into());
+        }
+        let mut wire_sig = Vec::with_capacity(pk.len() + sig.len());
+        wire_sig.extend_from_slice(&pk);
+        wire_sig.extend_from_slice(&sig);
+
+        serde_json::to_vec(&json!({
+            "record": hex::encode(&sealed),
+            "signature": hex::encode(&wire_sig),
+            "principalPin": hex::encode(pin),
+            "nameKey": hex::encode(name_key),
+            "locatorMessage": locator_msg.map(hex::encode),
+        }))
+        .map_err(|e| format!("Failed to encode directory v2 payload: {e}"))
+    })();
+
+    job.secret.zeroize();
+    job.random.zeroize();
+    result
+}

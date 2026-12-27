@@ -50,8 +50,12 @@ fn no_randomness(_: &mut [u8]) -> Result<(), getrandom_02::Error> {
     Err(getrandom_02::Error::UNSUPPORTED)
 }
 
-/// The transaction of `job`, checked as a member of the committee checks it: `ZeroRevealTx::to_bytes`.
+/// The transaction of `job`, checked as a member of the committee checks it: `ZeroRevealTx::to_bytes`,
+/// or a signed directory v2 registration/update JSON payload when `job` begins with [`v2::REGISTER_JOB_TAG`].
 pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
+    if let Some(body) = job.strip_prefix(v2::REGISTER_JOB_TAG) {
+        return v2::prove_register(body);
+    }
     let job = Job::from_bytes(job).ok_or("Not a name to register.")?;
     let by = ZeroRevealProofBackend::UniformPlan(BinZkProfile::Standard128);
     let tx = ZeroRevealTx::of_job(&job, by).map_err(|e| format!("The name was not proved: {}.", said(&e)))?;

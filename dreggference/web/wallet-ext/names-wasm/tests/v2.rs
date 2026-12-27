@@ -209,3 +209,116 @@ fn begin_ignores_unknown_node_fields_while_locator_and_commands_stay_strict() {
         assert!(err.starts_with("Not a request:"), "command {bad_cmd} should fail parse, got {err}");
     }
 }
+
+#[test]
+fn v2_register_job_seals_and_signs_owner_mldsa44_and_updates() {
+    use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
+    use dsig_field::keccak::{digest50_framed, turboshake256};
+    use oblivious_naming::job::Job;
+    use oblivious_naming::vpir::{COMPACT_RECORD_ROW_BYTES, CompactRecordHeaderRow};
+
+    let scope = ledger::scope(&[0x07; 32]);
+    let job = Job {
+        secret: [0x11; 32],
+        random: [0x22; 32],
+        scope,
+        guardians: [0; 32],
+        replaces: None,
+        account: [0x33; 32],
+        solana: [0x44; 32],
+        payment: [0x55; 1584],
+        name: "alice".into(),
+    };
+    let wrap = |meta: Value, j: &Job| {
+        let m = serde_json::to_vec(&meta).unwrap();
+        let jb = j.to_bytes();
+        let mut out = Vec::with_capacity(12 + m.len() + jb.len());
+        out.extend_from_slice(b"DRGNV2J1");
+        out.extend_from_slice(&(m.len() as u32).to_le_bytes());
+        out.extend_from_slice(&m);
+        out.extend_from_slice(&jb);
+        out
+    };
+
+    // 1. Initial registration (record_seq = 1, OWNER_CONTEXT, locatorMessage computed)
+    let top = [0x99; 50];
+    let meta = json!({
+        "slot": "3",
+        "expiry": "500",
+        "toprfKeyCommit": hex::encode(top),
+        "poolHome": hex::encode([0x66; 32]),
+    });
+    let raw_out = solana2_names::prove(&wrap(meta, &job)).unwrap();
+    let out: Value = serde_json::from_slice(&raw_out).unwrap();
+    let sealed = hex::decode(out["record"].as_str().unwrap()).unwrap();
+    let sig_wire = hex::decode(out["signature"].as_str().unwrap()).unwrap();
+    let pin = hex::decode(out["principalPin"].as_str().unwrap()).unwrap();
+    let name_key = hex::decode(out["nameKey"].as_str().unwrap()).unwrap();
+    let (pk, sig) = sig_wire.split_at(MLDSA44_PK_LEN);
+    assert_eq!(sig.len(), MLDSA44_SIG_LEN);
+    assert_eq!(oblivious_naming::principal_pin(pk).as_slice(), pin.as_slice());
+
+    // Verify exact registration_message(scope, &sealed, None) under OWNER_CONTEXT.
+    let reg_msg = digest50_framed(b"solana-squared.living-record/v2", &[&scope, &sealed, &[]]);
+    assert!(mldsa44_verify(pk, &reg_msg, b"solana-squared.directory-owner/v3", sig));
+
+    // Verify exact locator_message matches node's Registration::statement(&home, &top).
+    let (hdr_b, blob_b) = sealed.split_at(COMPACT_RECORD_ROW_BYTES);
+    let hdr = CompactRecordHeaderRow::from_bytes(hdr_b).unwrap();
+    assert_eq!(hdr.slot_idx, 3);
+    assert_eq!(hdr.lease_expiry, 500);
+    assert_eq!(hdr.record_seq, 1);
+    assert_eq!(hdr.mode_tag, 1);
+    assert_eq!(hdr.owner_principal_commit.as_slice(), pin.as_slice());
+    let home = digest50_framed(b"solana-squared.directory-home/v3", &[&scope]);
+    let ct_digest = hdr.living_ciphertext_digest(blob_b).unwrap();
+    let fee_nf: [u8; 32] = digest50_framed(b"solana-squared.name-use/v2", &[&reg_msg])[..32].try_into().unwrap();
+    let mut expected_loc = [0u8; 50];
+    turboshake256(
+        &[
+            b"DRGDIR/REGISTER/v3".as_slice(), &home, &top, &name_key, &[1u8], &pin, &ct_digest,
+            &hdr.blob_digest, &500u64.to_le_bytes(), &fee_nf,
+        ].concat(),
+        0x1f,
+        &mut expected_loc,
+    );
+    assert_eq!(out["locatorMessage"].as_str().unwrap(), hex::encode(expected_loc));
+
+    // Sealed record opens cleanly through Desk v2 reader!
+    let mut d = Desk::default();
+    let open_begin = json!({
+        "begin": {
+            "instance": hex::encode([0x07; 32]),
+            "random": "01".repeat(32),
+            "route": "pay",
+            "locator": { "kind": "ScopedPublic", "owner": hex::encode(&pin), "path": "alice" },
+        }
+    });
+    assert_eq!(call(&mut d, open_begin, &[]).unwrap().0, json!({ "step": "ready" }));
+    let (opened, _) = call(&mut d, json!("open"), &sealed).unwrap();
+    assert_eq!(opened["step"], "opened");
+    assert_eq!(opened["principal"], hex::encode(&pin));
+    assert_eq!(opened["endpoint"]["pool"], hex::encode([0x66; 32]));
+
+    // 2. Replacement update (record_seq = 2, UPDATE_CONTEXT)
+    let upd_meta = json!({ "slot": "3", "expiry": "900", "recordSeq": "2" });
+    let upd_out: Value = serde_json::from_slice(&solana2_names::prove(&wrap(upd_meta, &job)).unwrap()).unwrap();
+    assert!(upd_out["locatorMessage"].is_null());
+    let upd_sealed = hex::decode(upd_out["record"].as_str().unwrap()).unwrap();
+    let upd_sig_wire = hex::decode(upd_out["signature"].as_str().unwrap()).unwrap();
+    let (upk, usig) = upd_sig_wire.split_at(MLDSA44_PK_LEN);
+    assert_eq!(upk, pk, "deterministic owner key must match initial registration");
+    let (uh_b, ub_b) = upd_sealed.split_at(COMPACT_RECORD_ROW_BYTES);
+    let uh = CompactRecordHeaderRow::from_bytes(uh_b).unwrap();
+    let uct = uh.living_ciphertext_digest(ub_b).unwrap();
+    let mut expected_upd = [0u8; 50];
+    turboshake256(
+        &[
+            b"DRGDIR/UPDATE/v3".as_slice(), &home, &name_key, &2u64.to_le_bytes(), &pin, &uct,
+            &uh.blob_digest, &900u64.to_le_bytes(),
+        ].concat(),
+        0x1f,
+        &mut expected_upd,
+    );
+    assert!(mldsa44_verify(upk, &expected_upd, b"DRGDIR/UPDATE/v3", usig));
+}

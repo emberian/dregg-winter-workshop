@@ -32,8 +32,9 @@ export async function interchain<T>(run: Prove, request: Record<string, unknown>
 /** What a check begins with (`HeldCheck::TAG`). */
 const CHECK = "SSQCHCK1";
 
-/** How the job of a name begins (`oblivious_naming::job`). */
+/** How the job of a name begins (`oblivious_naming::job`), or its v2 ML-DSA-44 wrapper (`names-wasm`). */
 const NAME = "DRGNJOB1";
+const NAME_V2 = "DRGNV2J1";
 /** And that of a move of a piece (`collection::MoveJob`). */
 const PIECE = "DRGAJOB1";
 /** Standard VC trade (`SSQVCJ01`) and scoped (`SSQVCJ02`) jobs. */
@@ -45,7 +46,7 @@ const NO_GPU = { dregg_gpu: { code_and_tree: none, multiply: none, factor: none,
 /** Which module proves a job. */
 export const moduleOf = <T>(job: Uint8Array, of: { spends: T; credentials?: T; names: T; pieces: T }): T => {
   const kind = new TextDecoder().decode(job.subarray(0, NAME.length));
-  if (kind === NAME) return of.names;
+  if (kind === NAME || kind === NAME_V2) return of.names;
   if (kind === PIECE) return of.pieces;
   if ((kind === VC_TRADE || kind === VC_SCOPED) && of.credentials !== undefined) return of.credentials;
   return of.spends;

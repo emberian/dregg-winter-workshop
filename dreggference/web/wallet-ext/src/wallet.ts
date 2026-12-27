@@ -645,6 +645,13 @@ export class Wallet {
       const requested = BigInt(String(update.until ?? 0));
       update.until = String(requested === 0n || last < requested ? last : requested);
     }
+    let nameV2: Record<string, unknown> | undefined;
+    if (request.name && typeof request.name === "object" && !Array.isArray(request.name) && "v2" in request.name) {
+      const { v2, ...plain } = request.name as Record<string, unknown>;
+      if (!v2 || typeof v2 !== "object" || Array.isArray(v2)) throw new Error("Invalid directory v2 options.");
+      nameV2 = v2 as Record<string, unknown>;
+      request = { ...request, name: plain };
+    }
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
     const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece";
@@ -687,7 +694,19 @@ export class Wallet {
       }
       if (!job && (kind === "submitFlowOrder" || kind === "settleFlowOrder")) throw new Error("No flow proof was prepared.");
       if (!job) return signed;
-      const proved = await this.prove(job);
+      let proved: Uint8Array;
+      if (nameV2) {
+        const enc = new TextEncoder(), metaBytes = enc.encode(JSON.stringify(nameV2));
+        const wrapped = new Uint8Array(12 + metaBytes.length + job.length);
+        wrapped.set(enc.encode("DRGNV2J1"));
+        new DataView(wrapped.buffer).setUint32(8, metaBytes.length, true);
+        wrapped.set(metaBytes, 12);
+        wrapped.set(job, 12 + metaBytes.length);
+        job.fill(0);
+        proved = await this.prove(wrapped);
+        return { ...signed, v2: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown> };
+      }
+      proved = await this.prove(job);
       if (kind === "submitFlowOrder") {
         const flow = pins.flow as Network["flow"];
         if (!flow || typeof signed.flowCiphertext !== "string") throw new Error("The approved order has no flow market or ciphertext.");
