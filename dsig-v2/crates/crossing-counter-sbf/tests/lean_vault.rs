@@ -51,6 +51,8 @@ mod solvency;
 mod stakers;
 #[path = "lean_vault/tokens.rs"]
 mod tokens;
+#[path = "lean_vault/vault_guards.rs"]
+mod vault_guards;
 
 const PROGRAM: Address = Address::new_from_array([97; 32]);
 const SYSTEM: Address = Address::new_from_array([0; 32]);
