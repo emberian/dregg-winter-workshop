@@ -23,7 +23,7 @@
 #     --guard -- CMD prepend the workspace-aware Cargo wrapper for CMD and its shell scripts
 #     --reuse, --if-new "J K" accepted for older callers. Reuse always requires a verified input key.
 #   EMIT_STORE is a shared directory of verified jobs (default ~/.cache/dww/emission-v1).
-#   EMIT_REMOTE=user@host:/path optionally mirrors missing entries with rsync using RSYNC_RSH.
+#   EMIT_REMOTE=[user@host:]/path is a second store: rsync takes missing entries from it and gives it new ones (EMIT_RSH: the remote shell).
 #   --check and --no-build always bypass the store. Unknown shell jobs run uncached.
 #     -j N           at most N jobs run in parallel (default 4), and fewer where their caps together are more than
 #                    the machine's memory; Lean builds run one project at a time
