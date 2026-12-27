@@ -141,7 +141,7 @@ Leave **Let a keeper collect for me** unchecked for owner collection. You can cl
 
 If the network ends and its vault on Solana is frozen before you collected, the escrow is still yours: the vault's programs pay the lamports that the batch owes you, on a proof with your own key (`PanZk.Zkvm.ShieldedFlowFrozenExit`). No command and no page makes that proof for you yet.
 
-**If the order expires before clearing**, your note remains unspent. You can also spend the note yourself to withdraw a waiting order. If the venue cannot cover the balance after the sum opens, the batch leaves your note alone and you must make a new order. An order that clears with a zero fill is different. Collect it to get the input back, less any clearing fee. A buyer on a network with a reserve pays 5,000 lamports per submitted lot when the order clears.
+**If the order expires before clearing**, your note remains unspent. You can also spend the note yourself to withdraw a waiting order. If the venue cannot cover the balance after the sum opens, the batch leaves your note alone. Press **Take back** before you offer it again: no note goes into two sums, because [the difference of the two could be somebody else's order](consensus.md#what-a-sum-of-orders-tells). An order that clears with a zero fill is different. Collect it to get the input back, less any clearing fee. A buyer on a network with a reserve pays 5,000 lamports per submitted lot when the order clears.
 
 **Check the result.** A waiting offer is still open. After collection look for the spend and both payout commitments in certified batches, then wait for settlement on Solana.
 

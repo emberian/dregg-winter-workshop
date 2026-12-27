@@ -6,7 +6,11 @@
 //! would open what the batch holds. When the batch is locked, each member gives its share of that sum and its keys of those tickets to whoever shows it the lock, and for a batch that is not locked nobody
 //! gives anything ([`crate::core`]; Lean `LockOpens`). It is asked for nothing else, so nobody can have the members open one order under the name of a sum.
 //!
-//! A sum of one order is that order, so one is never summed alone ([`LEAST_ORDERS`]); and no order is in two sums, for the difference of two that it alone is not in both of is the order too.
+//! A sum of one order is that order, so one is never summed alone ([`LEAST_ORDERS`]). And **no note is in two sums**. A sum shows how much is bought and sold at every price, and which orders are in it is
+//! public by the notes that they spend. An order that is offered again unchanged is a new order of the same note: with A and B in one sum and A, B and C in the next, the second less the first is C. That
+//! more of the second sum's orders are new does not mend it: where A alone of the first is in the second too, what both show is A's. So an order whose note was in an opened sum is in no other, by the state of
+//! the ledger ([`crate::book::DeskState::opened_notes`]) and by what each member gave its share for. Any two orders of a sum could then have been each other's, and nothing that was opened would be different
+//! (Lean `LockOpens.exchanged_orders_open_alike`). Whoever wants to offer the note again makes a new note of it first (`POST /renew`), which nobody connects with the old one.
 //!
 //! With a batch that has envelopes go the keys by which their tickets are checked, every member's of each ([`check_columns`]): they are public, and whoever has the batch and its lock opens the
 //! envelopes with what a quorum gives, also while a member is away.
@@ -36,6 +40,8 @@ use crate::wire::MempoolAction;
 pub const LEAST_ORDERS: usize = 2;
 /// And at the most, in one batch.
 pub const MOST_ORDERS: usize = 48;
+/// What the owner of such a note is told.
+pub const IN_A_SUM: &str = "the note was in a sum of orders that was opened, and no note is in two: it is not spent. Take it back first (POST /renew), and offer the note that comes of it";
 /// The bytes of a public part with something sealed in it, at the most. A member reads all of it before it votes, proofs and all, and it goes to every member in one message, as hex
 /// (`net::MAX_PEER_BODY` is 64 MiB).
 pub const MOST_PUBLIC: usize = 24 << 20;
@@ -46,6 +52,8 @@ pub struct Inputs {
     /// The sum of the orders that are to be summed, and the escrow note of each.
     pub sum: Option<Box<FlowBatchAggregate>>,
     pub orders: Vec<Hash>,
+    /// The nullifiers of the notes that those orders spend, none twice.
+    pub notes: Vec<Hash>,
     /// The envelopes that are to be opened, in the order of their tickets in the inputs.
     pub envelopes: Vec<SingleUseTicketEnvelope>,
 }
@@ -152,6 +160,10 @@ impl Inputs {
             return Err("not a batch's inputs, or something of them is opened already".into());
         }
         let (sum, orders) = sum_of(env, p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
+        let notes: Vec<Hash> = p.flow_items.iter().filter_map(|i| p.items.get(*i as usize)).flat_map(|i| crate::book::spent_nullifiers(&i.action)).collect();
+        if notes.iter().collect::<BTreeSet<_>>().len() != notes.len() {
+            return Err("two orders of one note in a sum".into());
+        }
         let (epoch, mut under) = (env.shares.epoch_of(seq), BTreeMap::<u64, SingleUseTicketEnvelope>::new());
         if let Some(t) = tickets {
             // The keys that open one envelope under a ticket open every other. So an envelope counts only as its ticket's owner's ([`Tickets::owned`]), and inputs that have another one under a
@@ -164,7 +176,12 @@ impl Inputs {
             }
         }
         let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
-        Ok(Inputs { sum, orders, envelopes })
+        Ok(Inputs { sum, orders, notes, envelopes })
+    }
+
+    /// What is in no other sum once a share of this one is given: the orders, and the notes that they spend.
+    pub(crate) fn once(&self) -> impl Iterator<Item = &Hash> {
+        self.orders.iter().chain(&self.notes)
     }
 
     /// Whether there is something to open.

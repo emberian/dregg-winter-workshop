@@ -935,7 +935,17 @@ impl Seeder {
         let wallet = Wallet::from_seed(&wseed, &pool5_pk_prf(&sk));
         let payee_at = |nonce: u64| -> Payee { wallet.address(&wallet.index(&nonce.to_le_bytes())) };
 
-        let scan_owned = |state: &Value| -> Result<Vec<(Owned, usize)>, String> {
+        let wallet_rec = |r: &NoteRecord| {
+            json!({
+                "commitment": hex::encode(r.cm),
+                "leafIndex": "0",
+                "ciphertext": hex::encode(&r.kem[..]),
+                "body": hex::encode(r.body),
+            })
+        };
+        // Its unspent notes, and those of them that were in a sum that paid nobody: such a note is offered again only once it is a new one.
+        let scan_owned = |state: &Value| -> Result<[Vec<(Owned, usize)>; 2], String> {
+            let in_a_sum: BTreeSet<Hash> = state["openedNotes"].as_array().ok_or("missing /state openedNotes")?.iter().map(json_hash).collect::<Result<_, _>>()?;
             let of_val = &state["of"];
             let leaves: BTreeMap<Hash, usize> = of_val["leaves"]
                 .as_array()
@@ -954,7 +964,7 @@ impl Seeder {
                 &self.m.step_chain()?.instance(),
                 &pool_env.notes,
             );
-            let mut out = Vec::new();
+            let mut out = [vec![], vec![]];
             for rec in of_val["records"].as_array().ok_or("state.of.records missing")? {
                 let cm = json_hash(&rec["commitment"])?;
                 let kem_bytes = unhex("ciphertext", rec["ciphertext"].as_str().unwrap_or(""))?;
@@ -980,7 +990,7 @@ impl Seeder {
                             &scope,
                         );
                         if !spent.contains(&nf) {
-                            out.push((owned, leaf_idx));
+                            out[usize::from(in_a_sum.contains(&nf))].push((owned, leaf_idx));
                         }
                     }
                 }
@@ -988,7 +998,7 @@ impl Seeder {
             Ok(out)
         };
 
-        let owned_notes = scan_owned(&state)?;
+        let [owned_notes, in_a_sum] = scan_owned(&state)?;
         let min_sol = maker_lamports.max(50_000_000);
         let min_usd = ladder.collateral(FlowSide::Sell, 32).ok_or("invalid sale lot")?;
 
@@ -1013,7 +1023,24 @@ impl Seeder {
         };
 
         if pick_note(&owned_notes).is_none() {
-            if sells {
+            if let Some((owned, at, _)) = pick_note(&in_a_sum) {
+                let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).ok_or("SparsePool5Tree::new failed")?;
+                for cm in state["of"]["leaves"].as_array().ok_or("state.of.leaves")? {
+                    tree.insert(json_hash(cm)?).ok_or("SparsePool5Tree::insert failed")?;
+                }
+                let scope = panzk_zkvm::solana_squared::shielded_note::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
+                let asset = if sells { usd_asset } else { NATIVE };
+                let (spending, record) = crate::flow_claim::renewal(&scope, (&owned, at as u32), asset, &tree, &payee_at(4))?;
+                let seed = fresh_secret()?;
+                let spend = spending.prove_for(self.m.bin_profile(), seed, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
+                let mut body = json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_rec(&record) });
+                if self.m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
+                    let h = holder.ok_or("gated_pool enabled but no enrolled demo credential available for maker admission")?;
+                    body["admission"] = Value::String(self.build_pool_admission(h, &spending, seed)?);
+                }
+                self.ask("/renew", Some(&body))?;
+                self.say(format_args!("maker: made a new note of one that was in a sum which paid nobody"));
+            } else if sells {
                 // /faucet on a public front funds a public account. Address the
                 // shielded faucet explicitly, including on proof networks.
                 let request = MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(payee_at(1).0) };
@@ -1049,7 +1076,7 @@ impl Seeder {
         }
         let ((owned, leaf_idx, sell), latest_state) = self.until("unspent maker collateral in /state", || {
             let state = self.ask("/state", None)?;
-            Ok(pick_note(&scan_owned(&state)?).map(|note| (note, state)))
+            Ok(pick_note(&scan_owned(&state)?[0]).map(|note| (note, state)))
         })?;
         let slot = json_u64(&latest_state["slot"])?;
         let until = slot.saturating_add(MAKER_HORIZON_SLOTS);
@@ -1124,14 +1151,6 @@ impl Seeder {
             .prove_for(profile, proof_seed, pool_env.shielded.on_l1())
             .map_err(|e| format!("Spending::prove_for: {e:?}"))?;
 
-        let wallet_rec = |r: &NoteRecord| {
-            json!({
-                "commitment": hex::encode(r.cm),
-                "leafIndex": "0",
-                "ciphertext": hex::encode(&r.kem[..]),
-                "body": hex::encode(r.body),
-            })
-        };
 
         let mut body = json!({
             "venueId": hex::encode(venue_id),

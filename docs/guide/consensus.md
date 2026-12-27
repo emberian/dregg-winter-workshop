@@ -99,7 +99,7 @@ What is proved for every number of seats: an order that somebody encrypted hones
 An order at `POST /swap` and an envelope under a ticket (`sealed_gg_envelope`) are in a block shut, and the block's lock opens them. Nothing of them is opened for a block that is not locked.
 
 1. A producer that wins a slot for the block after a locked one collects what was sent and makes the block with it. The batch names the orders that are summed and the envelopes that are opened, with every member's public key of each envelope's ticket, and nothing of them is open.
-2. A member votes for the block only when it would open what the batch holds. Each summed order has the proof that it is the order it encrypts; there are two or more, at most 48, and none twice; none was in a sum that this member gave a share of, and no envelope is under a ticket whose keys it gave; and it has its own keys of each ticket. Where the member has the state before the batch, the batch also runs on that state with every summed order left waiting.
+2. A member votes for the block only when it would open what the batch holds. Each summed order has the proof that it is the order it encrypts; there are two or more, at most 48, and none twice; none was in a sum that this member gave a share of, nor was [the note that it spends](#what-a-sum-of-orders-tells), and no envelope is under a ticket whose keys it gave; and it has its own keys of each ticket. Where the member has the state before the batch, the batch also runs on that state with every summed order left waiting.
 3. When the block is locked, whoever holds the lock shows it to the members. Each member, whether it voted for the block or not, gives its share of the orders' sum and its keys of the envelopes' tickets, and signs the batch's inputs with them: for one batch a number, by its log. It gives the same again to whoever asks again, also after it was started again.
 4. With the signatures of more than two thirds of the stake, and the shares and keys that open the sum and the envelopes, each producer opens the batch and runs it. A member signs the header of no batch that leaves something unopened which it holds.
 
@@ -112,6 +112,22 @@ A block with something to open is locked as fast as any other, and opened one an
 * **It takes more members than a lock does.** A lock needs more than two thirds of the stake. A sum needs the shares of more than two thirds of the members by their number, and an envelope the keys of all but a third. Of five members four have to answer, whatever their stakes. With fewer, a block that is locked with an order or an envelope in it waits until enough of them are back.
 * **A ticket needs the public key of it of every member that its slab's tickets are sealed to.** Each producer has those of its next 32 tickets ahead of time. A member that sends none for a ticket that somebody waits for is asked for by the others: the producer asks the members, who give the key if they have it and ask that member themselves if not. When nobody is answered, the producer says so in a batch, and a member votes for that batch only if it asked in vain itself. From then on the slab's tickets are sealed to the others, never fewer than open an envelope. What was sealed before is opened as before. So no producer drops a member that answers, and a member that is away or silent stops no ticket.
 * **A slab of tickets waits for no member that is away.** It is made when every member has registered its keys of it. When as many have as open an envelope (all but a third), it is made of those four batches later, or when its epoch begins: the others have no keys of it and no share of what is sealed under it. As many members open an envelope as under any other slab, so every member of such a slab may be needed. A member that a slab was made without registers the next one of the epoch as soon as it is back, the others register it too, and tickets are given of that one from then on.
+
+### What a sum of orders tells
+
+A sum that is opened is public, and it is not one number: it shows how many lots are asked for and offered **at each of the 128 prices**. Which orders are in it is public too, by the notes that they spend. So everybody sees what the orders of a batch were together, and often each of them by itself, for few ask at the same price. What nobody is told is whose is which.
+
+* **There are two orders in a sum, or more**, for one alone would be read.
+* **No note is in two opened sums.** Where the pool does not pay for what is left over, the sum is open and the orders stay unspent. If the same people offered the same notes again and one more came, the second sum less the first would be the newcomer's order. That the second sum has two new orders is not enough: where one order of the first sum is in the second, what both show is that order. So the state keeps the notes of opened sums until they are spent (`openedNotes` in `GET /state`), no order of one is taken, and no member votes for a batch that has one, also by its own log if it lacks the state.
+* **With that, any two orders of a sum could have been each other's** and everything that was ever opened would be the same. That is proved (Lean `LockOpens.exchanged_orders_open_alike`), for any number of sums and whatever is computed from them.
+
+To offer such a note again its owner first makes a new one of it, with `POST /renew`: the wallet's **Take back**. Nothing connects the new note with the old one.
+
+What stays, and no rule on sums can end:
+
+* **Whoever has an order in a sum knows that one.** With two orders in it, each of the two people reads the other's. Somebody who puts in all the orders but one reads that one.
+* **Somebody whose terms are known hides nobody.** A market maker that always offers the same leaves a single visitor's order readable by everybody.
+* **The same terms again, under a new note, look the same.** The sums do not say that it is the same person, but the price and the number of lots may, and so may the moment: a note that is taken back and offered at once is guessed to be one person's. Change the size, or wait.
 
 ## Keys that forget
 

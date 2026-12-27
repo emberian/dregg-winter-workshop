@@ -74,7 +74,7 @@ export type Entry = {
  *  its account tells the node whose it is. */
 export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
-export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean };
+export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean; /** Its sum was opened and paid nobody: the note is in no other, and has to be taken back before it is offered again. */ opened?: boolean };
 /** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
 export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
@@ -321,6 +321,7 @@ export class Ledger {
         const a = activity.find(a => a.id === w.id)!;
         const detail = w.cleared && a.offer?.delegated ? "The keeper can collect. You can also collect the payout here." :
           w.cleared ? "The order cleared. Collect the payout from your waiting offers." :
+          w.opened ? "The sum was opened and nobody was paid. Take the note back before you offer it again: no note goes into two sums." :
           w.over ? "Window closed without a trade. The note is still in your wallet." : "The encrypted order is waiting for a clearing batch.";
         if (a.status !== "done" || a.detail !== detail) {
           a.status = "done"; a.detail = detail;
@@ -358,17 +359,18 @@ export class Ledger {
   /** Include cleared escrows even after their inputs are spent or their order has expired. */
   #waiting(s: NodeState, activity: Entry[]): Waiting[] {
     const spent = new Set(s.of?.spent ?? []), there = new Map((s.of ? s.window : []).map(w => [w.intent, w]));
-    const pending = new Set(s.pendingFlowSettles?.map(c => c.escrowCm));
+    const pending = new Set(s.pendingFlowSettles?.map(c => c.escrowCm)), inSum = new Set(s.openedNotes ?? []);
     const seen = new Set<string>();
     return activity.flatMap(({ id, offer: o, status }) => {
       if (!o || seen.has(o.intent)) return [];
       const cleared = pending.has(o.intent), live = there.get(o.intent);
-      const over = !cleared && (!!live?.shut || BigInt(live?.until ?? o.until) < BigInt(s.slot));
+      const opened = !cleared && (inSum.has(o.nullifier) || (!!o.secondNullifier && inSum.has(o.secondNullifier)));
+      const over = !cleared && (opened || !!live?.shut || BigInt(live?.until ?? o.until) < BigInt(s.slot));
       const unknown = !cleared && !over && !live;
       if (!cleared && ((status !== "done" && !(status === "unconfirmed" && live)) || spent.has(o.nullifier) || (o.secondNullifier && spent.has(o.secondNullifier)) ||
-        (over && BigInt(o.until) + WAITS <= BigInt(s.slot)))) return [];
+        (over && !opened && BigInt(o.until) + WAITS <= BigInt(s.slot)))) return [];
       seen.add(o.intent);
-      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(unknown ? { unknown } : {}), ...(cleared ? { cleared } : {}) }];
+      return [{ id, sell: o.sell, amount: o.amount, least: o.least, until: o.until, over, ...(unknown ? { unknown } : {}), ...(cleared ? { cleared } : {}), ...(opened ? { opened } : {}) }];
     });
   }
 
@@ -526,7 +528,7 @@ export class Ledger {
   swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false): Promise<Entry> {
     return this.#do("Private swap", async id => {
       const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
-      const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
+      const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
       const needsKeeper = (of.exit as { legs?: boolean } | null | undefined)?.legs === true;
       if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
@@ -539,14 +541,15 @@ export class Ledger {
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), until: String(p.until) };
       const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
       if (!needsKeeper) {
-        const live = result.unanswered || result.shut || result.waits || result.pendingSelfSettle;
+        const unmet = result.waits === false && !result.pendingSelfSettle && !result.money;
+        const live = result.unanswered || result.shut || result.waits || result.pendingSelfSettle || unmet;
         await this.#note(id, { draft: undefined, ...(live ? { offer } : {}) });
         await this.#recorded(id);
       }
       if (result.unanswered) return { status: "unconfirmed", offer, detail: "The node did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
       if (result.shut) return { offer, detail: "Window closed without a trade. Check the note in your wallet." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
-      if (result.waits === false && !result.pendingSelfSettle && !result.money) return { detail: "The sum opened without a trade. Your note is unspent." };
+      if (result.waits === false && !result.pendingSelfSettle && !result.money) return { offer, detail: "The sum was opened and nobody was paid. Your note is unspent. Take it back before you offer it again: no note goes into two sums." };
       if (delegated && (result.waits || result.pendingSelfSettle)) return { offer, detail: "The keeper can collect both notes after clearing. You can also collect them yourself." };
       if (result.pendingSelfSettle) return { offer, detail: "The order cleared. This wallet collects the payout." };
       if (result.waits) return { offer, detail: useKeeper ? "The keeper will settle when the order clears." : "Waiting for clearing. Reopen this wallet here to collect both notes." };

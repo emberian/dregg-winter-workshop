@@ -380,6 +380,9 @@ impl Storm {
                     for intent in p.flow_items.iter().filter_map(|i| intent_of(&p.items[*i as usize].action)) {
                         assert_eq!(self.summed.insert(intent, seq), None, "an order is in the sum of batch {seq}, and in an earlier one");
                     }
+                    for note in p.flow_items.iter().flat_map(|i| solana_squared_node::book::spent_nullifiers(&p.items[*i as usize].action)) {
+                        assert_eq!(self.summed.insert(note, seq), None, "a note is in the sum of batch {seq}, and in an earlier one by another order");
+                    }
                 }
                 None if empty => {}
                 // Nobody keeps a batch for ever; one that was locked a moment ago comes with the next look.

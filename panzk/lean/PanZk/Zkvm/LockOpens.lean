@@ -27,6 +27,12 @@ share, whether it signed or not, and `t` goes up to `n - f`.
    `tooth_no_threshold_for_signers_by_stake`: stakes 34, 33, 17, 16 in ten seats have no threshold if signers alone give.
 5. **Sums** (`sum_opened_was_locked`, `locked_batches_have_one_set`, `order_in_one_opened_sum`). What opens is the sum
    of one batch's orders at one venue. An order is in at most one opened sum, over all numbers.
+6. **Notes** (`note_in_one_opened_sum`, `exchanged_orders_open_alike`, `opened_order_is_not_alone`). A sum that pays
+   nobody leaves its notes unspent, and an order offered again is a new one of the same note. With `NoteChecks` a note is in
+   one opened sum at most, and any two orders of a sum could have been each other's without anything that is opened being
+   different. Two new orders in the later sum would not do (`tooth_two_new_orders_do_not_hide_an_old_one`).
+   What this does not say: whoever has an order in a sum of two reads the other, and whoever offers the same terms again
+   under a new note is not connected with the old one by the sums, and may be by the terms.
 
 ## What the node has to do for the premises
 
@@ -35,12 +41,11 @@ share, whether it signed or not, and `t` goes up to `n - f`.
   envelopes it does not: there the shares follow a seal and not a lock.
 * `ReleaseRule` for a sum: the share is of the *batch's* sum, so it is bound to the batch's root. Today a share of a
   sum is bound to its venue and number (`log_seq`).
-* `VoteChecks` and `Consumes`: a member prevotes a batch only when no order in it is spent in the state before that
-  number, none is in two venues' sets or twice in one; and running a locked batch spends every order in its sets,
-  filled or not. **The node's vote checks none of this today**: `may_vote` and `propose` do not look at the orders of a
-  set. The seal round before the block checks some of it, and what was opened before by each member's own memory; and an
-  order of an opened sum that is not paid stays unspent. So `order_in_one_opened_sum` does not speak of the node until
-  the vote checks and the run spends.
+* `NoteChecks`: a member prevotes a batch only when no order in it spends a note that an order of an earlier locked batch
+  spent or was to spend, no two orders spend one note, and there are two or more (`Seat::may_take`). It goes by the state
+  before the batch, which has the nullifiers of the notes of opened sums (`DeskState::opened_notes`) beside those that are
+  spent, and by its own log of what it gave shares for. `Consumes` does not hold of the node, for a sum that no venue pays
+  leaves its orders unspent: `order_in_one_opened_sum` speaks of the batches that clear, and `note_in_one_opened_sum` of all.
 
 That every honest member is shown the lock is a statement about the network (`learns`): it holds once messages arrive.
 -/
@@ -456,6 +461,132 @@ theorem order_in_one_opened_sum {chain : Nat → Number} {spent : Nat → Nat �
     exact ⟨rfl, rfl, votes.one_venue s i r v m m' x hc hp hx hx'⟩
   · exact absurd hx (locked_order_is_in_no_later_batch hN votes run lt hv' hv hx')
 
+/-- **What a member checks of the notes** before it prevotes a batch, where `note x` is the note that order `x` spends. An
+order that is offered again is another order of the same note, so this is more than `VoteChecks.unspent`, and it needs
+nothing of what running a batch does (`Consumes`): a sum that pays nobody leaves its notes unspent and in the open. -/
+structure NoteChecks (chain : Nat → Number) (note : Nat → Nat) : Prop where
+  fresh : ∀ s s' i r v v' m m' x x', (chain s).corrupt i = false → (chain s).votes.prevote r i v = true →
+    x ∈ (chain s).orders v m → s' < s → (chain s').Lock v' → x' ∈ (chain s').orders v' m' → note x ≠ note x'
+  distinct : ∀ s i r v m m' x x', (chain s).corrupt i = false → (chain s).votes.prevote r i v = true →
+    x ∈ (chain s).orders v m → x' ∈ (chain s).orders v m' → note x = note x' → x = x' ∧ m = m'
+  once : ∀ s i r v m, (chain s).corrupt i = false → (chain s).votes.prevote r i v = true → ((chain s).orders v m).Nodup
+  two : ∀ s i r v m, (chain s).corrupt i = false → (chain s).votes.prevote r i v = true →
+    (chain s).orders v m ≠ [] → 2 ≤ ((chain s).orders v m).length
+
+/-- **A note is in at most one opened sum**, of all numbers, batches and venues, and by one order. -/
+theorem note_in_one_opened_sum {chain : Nat → Number} {note : Nat → Nat} (hN : ∀ s, (chain s).Ruled)
+    (votes : NoteChecks chain note) {s s' v v' m m' x x' : Nat} (ho : (chain s).SumOpens v m)
+    (ho' : (chain s').SumOpens v' m') (hx : x ∈ (chain s).orders v m) (hx' : x' ∈ (chain s').orders v' m')
+    (e : note x = note x') : s = s' ∧ v = v' ∧ m = m' ∧ x = x' := by
+  have hv := (sum_opened_was_locked (hN s) ho).1
+  have hv' := (sum_opened_was_locked (hN s') ho').1
+  obtain ⟨i, r, hc, hp⟩ := locked_was_prevoted (hN s) hv
+  obtain ⟨i', r', hc', hp'⟩ := locked_was_prevoted (hN s') hv'
+  rcases Nat.lt_trichotomy s s' with lt | rfl | lt
+  · exact absurd e.symm (votes.fresh s' s i' r' v' v m' m x' x hc' hp' hx' lt hv hx)
+  · obtain ⟨_, a⟩ := hv
+    obtain ⟨_, b⟩ := hv'
+    obtain rfl := one_lock_per_seq (hN s).follows (hN s).few (hN s).quorum (hN s).low a b
+    obtain ⟨h, h'⟩ := votes.distinct s i r v m m' x x' hc hp hx hx' e
+    exact ⟨rfl, rfl, h', h⟩
+  · exact absurd e (votes.fresh s s' i r v v' m m' x x' hc hp hx lt hv' hx')
+
+/-- What the opened sum of these orders shows at price `p`, where `f a p` is what the owner of note `a` asks for there: a
+sum shows every price by itself, and not one total. -/
+def shows (note : Nat → Nat) (f : Nat → Nat → Nat) (orders : List Nat) (p : Nat) : Nat := (orders.map fun x => f (note x) p).sum
+
+/-- The owners of notes `a` and `b` ask for what the other did. -/
+def exchange (a b : Nat) (f : Nat → Nat → Nat) : Nat → Nat → Nat := fun n => if n = a then f b else if n = b then f a else f n
+
+private theorem exchange_sum {a b : Nat} (ne : a ≠ b) (f : Nat → Nat → Nat) (p : Nat) : ∀ l : List Nat, l.Nodup →
+    (l.map fun n => exchange a b f n p).sum + (if a ∈ l then f a p else 0) + (if b ∈ l then f b p else 0) =
+      (l.map fun n => f n p).sum + (if a ∈ l then f b p else 0) + (if b ∈ l then f a p else 0)
+  | [], _ => by simp
+  | n :: l, h => by
+    obtain ⟨out, h⟩ := List.nodup_cons.mp h
+    have ih := exchange_sum ne f p l h
+    simp only [List.map_cons, List.sum_cons, List.mem_cons]
+    by_cases ha : n = a
+    · subst ha
+      have hb : ¬ b = n := fun e => ne e.symm
+      simp only [exchange, ite_true, true_or, out, ite_false, hb, false_or] at ih ⊢
+      omega
+    · by_cases hb : n = b
+      · subst hb
+        have ha' : ¬ a = n := fun e => ha e.symm
+        simp only [exchange, ha, ite_true, true_or, out, ite_false, ha', false_or] at ih ⊢
+        omega
+      · have ha' : ¬ a = n := fun e => ha e.symm
+        have hb' : ¬ b = n := fun e => hb e.symm
+        have hn : exchange a b f n p = f n p := by simp [exchange, ha, hb]
+        simp only [hn, ha', hb', false_or]
+        omega
+
+/-- **Any two orders of an opened sum could have been each other's.** If the owners of two notes of one opened sum had each
+offered what the other did, every sum that is ever opened would show the same at every price. So whatever is computed from
+all of them together, a difference or anything else, does not tell which of the two asked for what. -/
+theorem exchanged_orders_open_alike {chain : Nat → Number} {note : Nat → Nat} (hN : ∀ s, (chain s).Ruled)
+    (votes : NoteChecks chain note) {s v m x y : Nat} (ho : (chain s).SumOpens v m) (hx : x ∈ (chain s).orders v m)
+    (hy : y ∈ (chain s).orders v m) (f : Nat → Nat → Nat) {s' v' m' : Nat} (ho' : (chain s').SumOpens v' m') (p : Nat) :
+    shows note (exchange (note x) (note y) f) ((chain s').orders v' m') p = shows note f ((chain s').orders v' m') p := by
+  by_cases e : note x = note y
+  · have : exchange (note x) (note y) f = f := by
+      funext n
+      simp only [exchange, e]
+      split
+      · next h => rw [h]
+      · rfl
+    rw [this]
+  by_cases h : ∃ z ∈ (chain s').orders v' m', note z = note x ∨ note z = note y
+  · obtain ⟨z, hz, h⟩ := h
+    obtain ⟨rfl, rfl, rfl⟩ : s = s' ∧ v = v' ∧ m = m' := by
+      rcases h with h | h
+      · obtain ⟨a, b, c, _⟩ := note_in_one_opened_sum hN votes ho ho' hx hz h.symm
+        exact ⟨a, b, c⟩
+      · obtain ⟨a, b, c, _⟩ := note_in_one_opened_sum hN votes ho ho' hy hz h.symm
+        exact ⟨a, b, c⟩
+    obtain ⟨i, r, hc, hp⟩ := locked_was_prevoted (hN s) (sum_opened_was_locked (hN s) ho).1
+    have nodup : (((chain s).orders v m).map note).Nodup := by
+      rw [List.Nodup, List.pairwise_map]
+      refine List.Pairwise.imp_of_mem ?_ (votes.once s i r v m hc hp)
+      intro a b ha hb hab e
+      exact hab (votes.distinct s i r v m m a b hc hp ha hb e).1
+    have key := exchange_sum e f p _ nodup
+    simp only [List.map_map, List.mem_map_of_mem hx, List.mem_map_of_mem hy, ite_true] at key
+    simp only [shows]
+    simp only [Function.comp_def] at key
+    omega
+  · simp only [shows]
+    congr 1
+    refine List.map_congr_left fun z hz => ?_
+    have h1 : note z ≠ note x := fun a => h ⟨z, hz, .inl a⟩
+    have h2 : note z ≠ note y := fun a => h ⟨z, hz, .inr a⟩
+    simp [exchange, h1, h2]
+
+/-- And there is another one: every order of an opened sum has one beside it that it could be exchanged with. -/
+theorem opened_order_is_not_alone {chain : Nat → Number} {note : Nat → Nat} (hN : ∀ s, (chain s).Ruled)
+    (votes : NoteChecks chain note) {s v m x : Nat} (ho : (chain s).SumOpens v m) (hx : x ∈ (chain s).orders v m) :
+    ∃ y ∈ (chain s).orders v m, note y ≠ note x := by
+  obtain ⟨hv, ne⟩ := sum_opened_was_locked (hN s) ho
+  obtain ⟨i, r, hc, hp⟩ := locked_was_prevoted (hN s) hv
+  have two := votes.two s i r v m hc hp ne
+  have once := votes.once s i r v m hc hp
+  have other : ∃ y ∈ (chain s).orders v m, y ≠ x := by
+    match h : (chain s).orders v m with
+    | [] => exact absurd h ne
+    | [a] => rw [h] at two; simp at two
+    | a :: b :: l =>
+      rw [h] at once
+      have hab : a ≠ b := by
+        have := (List.nodup_cons.mp once).1
+        intro e
+        exact this (by simp [e])
+      by_cases ha : a = x
+      · exact ⟨b, by simp, fun hb => hab (ha.trans hb.symm)⟩
+      · exact ⟨a, by simp, ha⟩
+  obtain ⟨y, hy, hne⟩ := other
+  exact ⟨y, hy, fun e => hne (votes.distinct s i r v m m y x hc hp hy hx e).1⟩
+
 end Sums
 
 /-! ## 5. Runs that meet the premises -/
@@ -566,6 +697,24 @@ theorem calmChain_checked (n f : Nat) : VoteChecks (calmChain n f) calmSpent ∧
     · exact List.nodup_nil
   · have := (mem s v m x hx).2; unfold calmSpent; omega
 
+/-- The checks of the notes hold of it too, where each order has a note of its own. -/
+theorem calmChain_notes (n f : Nat) : NoteChecks (calmChain n f) id where
+  fresh s s' i r v v' m m' x x' _ _ hx lt _ hx' := by
+    simp only [calmChain, calm] at hx hx'
+    simp only [id]
+    split at hx <;> split at hx' <;> simp at hx hx'
+    omega
+  distinct s i r v m m' x x' _ _ hx hx' e := by
+    simp only [calmChain, calm] at hx hx'
+    simp only [id] at e
+    split at hx <;> split at hx' <;> simp_all
+  once s i r v m _ _ := by
+    simp only [calmChain, calm]
+    split <;> simp
+  two s i r v m _ _ ne := by
+    simp only [calmChain, calm] at ne ⊢
+    split at ne <;> simp_all
+
 /-- **The premises of `order_in_one_opened_sum` hold together**, and at every number a sum opens. -/
 theorem calmChain_premises {n f : Nat} (h : 3 * f < n) : (∀ s, (calmChain n f s).Ruled) ∧
     VoteChecks (calmChain n f) calmSpent ∧ Consumes (calmChain n f) calmSpent ∧ ∀ s, (calmChain n f s).SumOpens 7 0 :=
@@ -631,6 +780,14 @@ open the sums of orders 1, 2, 3 and of 2, 3: order 1 is the first less the secon
   refine ⟨calm_ruled (by decide) (by decide), calm_ruled (by decide) (by decide), calm_opens _, calm_opens _, fun amount => ?_⟩
   simp [calm]
 
+/-- **That a sum has two new orders beside those of an earlier one is not enough.** Order 1 is in a sum with 2, and offered
+again in one with 3 and 4, which are both new; each asks at a price of its own. Exchanged with any of the others order 1
+would show in one of the two sums, so everybody reads it: it is what the two have in common. -/
+#tooth tooth_two_new_orders_do_not_hide_an_old_one :
+    let own : Nat → Nat → Nat := fun n p => if p = n then 1 else 0
+    ∀ y ∈ [2, 3, 4], ∃ l ∈ [[1, 2], [1, 3, 4]], ∃ p ∈ [1, 2, 3, 4], shows id (exchange 1 y own) l p ≠ shows id own l p := by
+  decide
+
 #assert_std_axioms weight_not honest_shares_open_by early_read_takes_by opened_was_locked_by sealed_opens_iff_locked_by
   reached_iff_silent_by silence_stops_opening_by cnt_eq_weight weight_all_ones opensBy_one releaseRuleOf_locked
   honest_shares_open shown_lock_opens sealed_opens_iff_locked opened_was_locked_at_quorum excluded_order_stays_sealed_at_quorum
@@ -640,5 +797,7 @@ open the sums of orders 1, 2, 3 and of 2, 3: order 1 is the first less the secon
   locked_was_prevoted locked_order_is_in_no_later_batch order_in_one_opened_sum oneRound_follows cnt_first calm_lock
   calm_opens calm_ruled calm_duty calm_premises calmChain_checked calmChain_premises premises_4_1_3 premises_7_2_5
   tooth_signers_alone_do_not_open tooth_two_faults_lock_and_open_two_batches tooth_an_unspent_order_is_read_by_difference
+  note_in_one_opened_sum exchanged_orders_open_alike opened_order_is_not_alone calmChain_notes
+  tooth_two_new_orders_do_not_hide_an_old_one
 
 end PanZk.Zkvm.LockOpens

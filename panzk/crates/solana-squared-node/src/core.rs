@@ -1832,7 +1832,7 @@ impl Common {
         let window: Vec<Value> = s.window.iter().map(|r| {
             let mut w = json!({ "intent": hex::encode(r.intent), "until": dec(r.until) });
             if self.shut.contains(&r.intent) {
-                w["shut"] = "the members sealed a sum with this order, and too few of them opened it in time. No order is in two sums, so no batch pays this one, and its note is not spent: offer it anew".into();
+                w["shut"] = "the members sealed a sum with this order, and too few of them opened it in time. No order is in two sums, so no batch pays this one, and its note is not spent. No note is in two either: take it back (POST /renew) and offer the note that comes of it".into();
             }
             w
         }).collect();
@@ -1867,6 +1867,7 @@ impl Common {
         let flow_pending_base = s.notes.as_ref().map(|n| hex::encode(n.flow_pending_base()));
         json!({
             "venueProofs": venue_modes::venue_proofs(&self.env, s),
+            "openedNotes": hashes(&mut s.opened_notes.iter().flatten()),
             "recordPrefix": self.notes.as_ref().and_then(|n| n.record_prefix(s.seq, records)),
             "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
             // What the flow venue's reserve holds (crossings fill it and draw on it), and the lamports of fees that the ledger has collected, which no action pays out yet.

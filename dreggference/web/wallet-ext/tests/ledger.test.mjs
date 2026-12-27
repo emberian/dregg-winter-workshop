@@ -482,6 +482,20 @@ test("cleared orders are collected without being asked for, and one that fails w
   assert.deepEqual([await ledger.collectOrders(), await ledger.collectOrders(), net.state.pendingFlowSettles.length], [1, 0, 0]);
 });
 
+test("an offer whose sum was opened and paid nobody stays listed until its note is taken back", async () => {
+  const offer = { intent: "a", sell: false, amount: "5", least: "2", until: "33", nullifier: "n" };
+  // Out of the window and long past its last slot. Another offer that ended so is not listed.
+  const state = { of: { spent: [], leaves: [], records: [] }, window: [], openedNotes: ["x", "n"], slot: "90000" };
+  const other = { ...offer, intent: "b", nullifier: "m" };
+  const { ledger } = played({ batches: 2, exits: {}, state }, [{ id: "order", status: "done", offer }, { id: "other", status: "done", offer: other }]);
+  const view = await ledger.overview();
+  assert.deepEqual(view.waiting.map(w => [w.id, w.over, w.opened]), [["order", true, true]]);
+  assert.match(view.activity.find(a => a.id === "order").detail, /^The sum was opened and nobody was paid. Take the note back/);
+  state.of.spent = ["n"];
+  state.openedNotes = [];
+  assert.deepEqual((await ledger.overview()).waiting, []);
+});
+
 test("a shut window ends an offer without a new batch, but an escrow still pays", async () => {
   const offer = { intent: "a", sell: false, amount: "5", least: "2", until: "33", nullifier: "n" };
   const state = { of: { spent: [], leaves: [], records: [] }, window: [{ intent: "a", until: "33" }] };

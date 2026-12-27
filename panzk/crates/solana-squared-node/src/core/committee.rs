@@ -1010,7 +1010,7 @@ impl Seat {
     /// set has to be found here and not after.
     ///
     /// Nothing of it is open. Each order that is summed has the proof that it is the order it encrypts, there are two or more for the venue and none twice, and no more than a member can read in a round
-    /// ([`crate::inputs::sealed_of`]). None was in a sum that this member gave a share of, and no envelope is under a ticket whose keys it gave. It has its own keys of every envelope's ticket, and its share of the key
+    /// ([`crate::inputs::sealed_of`]). None was in a sum that this member gave a share of, nor was the note that it spends, and no envelope is under a ticket whose keys it gave. It has its own keys of every envelope's ticket, and its share of the key
     /// of the orders: what too few could open would hold up every batch after it. And on the state before the batch, where this member has that state, the whole batch runs unopened and leaves every
     /// summed order waiting: its note is not spent, its anchor is one that the account keeps, and nothing before it in the batch takes it away. A member that is behind checks that against no state:
     /// the others do, and this one's own log keeps it from any order of a sum that it opened.
@@ -1018,8 +1018,8 @@ impl Seat {
         c.knows_newest();
         let p = self.public_part(public)?;
         let of = sealed_part(&c.env, c.tickets.as_deref(), seq, &p, public.as_slice())?;
-        if let Some(o) = of.orders.iter().find(|o| self.said.flow_opened.contains(*o)) {
-            return Err(format!("order {} was in a sum that this member opened", hex::encode(o)));
+        if let Some(o) = of.once().find(|o| self.said.flow_opened.contains(*o)) {
+            return Err(format!("the order or note {} was in a sum that this member opened", hex::encode(o)));
         }
         for e in &of.envelopes {
             let at = ticket_of(e);
@@ -1547,7 +1547,8 @@ impl Seat {
         let prover = self.flow_prover.as_ref().filter(|p| p.covers(seq));
         Ok(match (&of.sum, &self.flow) {
             (Some(sum), Some(secret)) => {
-                let share = wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &of.orders, || {
+                let once: Vec<_> = of.once().copied().collect();
+                let share = wal.record_flow_share_once(&mut self.said, seq, sum.venue_id, digest, &once, || {
                     let share = match prover {
                         Some(p) => secret.partial_decrypt_in_slot(p, sum, seq),
                         None => secret.partial_decrypt(sum, seq),

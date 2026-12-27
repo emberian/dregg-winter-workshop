@@ -8,7 +8,9 @@ use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, KeeperFillCap};
 use panzk_zkvm::solana_squared::flow_settle::{SelfTerms, prove_self_settle};
 use panzk_zkvm::solana_squared::shielded_amm as amm;
-use panzk_zkvm::solana_squared::shielded_note::flow_self_settle_binding;
+use panzk_zkvm::solana_squared::shielded_note::{Spending, flow_self_settle_binding, renew_binding, renew_notes};
+use dreggference_wire::pool5::{SparsePool5Tree, pool5_nullifier};
+use dsig_realcrypto::mlkem_diversified::Address as Payee;
 use dsig_binfield::BinZkProfile;
 use serde_json::{Value, json};
 
@@ -43,4 +45,22 @@ pub fn settlement(pool: &PoolEnv, scope: &[u8; 32], cap: &KeeperFillCap, payout:
         r
     };
     Ok(json!({ "escrowCm": hex::encode(made[0]), "moneyRecord": record(0), "goodsRecord": record(1), "proof": hex::encode(proof.to_bytes()) }))
+}
+
+/// Whether `state`, the answer of `GET /state`, says that the note `owned` at the place `at` was in an opened sum: no order of it is taken any more.
+pub fn was_in_a_sum(state: &Value, scope: &[u8; 32], owned: &amm::Owned, at: u32) -> bool {
+    let nf = hex::encode(pool5_nullifier(&owned.key, &owned.note.commitment(), u64::from(at), scope));
+    state["openedNotes"].as_array().is_some_and(|all| all.iter().any(|n| n.as_str() == Some(&nf)))
+}
+
+/// What makes a new note of `owned`, which is of `asset`, to its owner's own address `to`: the spend, which a pool that asks for credentials takes one with, the record of the new note, and the note's commitment.
+pub fn renewal(scope: &[u8; 32], (owned, at): (&amm::Owned, u32), asset: u64, tree: &SparsePool5Tree, to: &Payee) -> Result<(Spending, amm::NoteRecord), String> {
+    let (note, record) = amm::pay_to(to, asset, owned.note.amount, &fresh_secret()?)?;
+    let rest = fresh_secret()?[..24].try_into().expect("24 bytes");
+    let made = renew_notes(owned, owned.note.amount, (note.owner_root, note.salt), (note.owner_root, rest)).ok_or("a note that cannot be renewed")?;
+    if made[0].commitment() != record.cm {
+        return Err("the renewed note is not the one that its record is of".into());
+    }
+    let spending = Spending::new(*scope, renew_binding(scope), owned, at, tree, made, 0).ok_or("the note is not where the state has it")?;
+    Ok((spending, record))
 }

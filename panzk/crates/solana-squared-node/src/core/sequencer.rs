@@ -132,7 +132,7 @@ const MOST_WAITING: usize = 4_096;
 /// What the answer to a request begins with that this node cannot say came to nothing.
 pub const MAY_HAVE_RUN: &str = "it may have run";
 /// What the owner of an order is told that was in the sum of a locked batch, when it is offered again.
-const SHUT: &str = "this order was in a sum that was opened, and no order is in two: if its note is not spent, offer it anew";
+const SHUT: &str = "this order was in a sum that was opened, and no order is in two, nor is its note: if that is not spent, take it back (POST /renew) and offer the note that comes of it";
 
 /// How long somebody waits for the members' keys of a ticket, which they send at once when they are up.
 const MOST_ASKED_MS: u64 = 60_000;
@@ -4753,7 +4753,7 @@ mod tests {
             let seq = 1;
             let signed = batch_seal(&c.env.instance, seq, &PublicPart { slot: 1, deposits: vec!["ab".repeat(64)], ..Default::default() }.to_bytes()).unwrap();
             assert_eq!(signed.vault, crate::anchor::batch_domain(&c.env.instance));
-            let of = Inputs { sum: None, orders: vec![], envelopes: vec![] };
+            let of = Inputs { sum: None, orders: vec![], notes: vec![], envelopes: vec![] };
             let mut s = Sealed { opening: TicketOpenings::default(), of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new() };
             let key = load_ed25519_signing_key(made.keys_dir.join("committee-1.ed25519.key")).unwrap();
             let vote = |of: &AnchorSeal| AnchorVote::Ed25519 { seat: 1, voter_pk: key.verifying_key().to_bytes(), sig: key.sign(&of.to_bytes()).to_bytes() };

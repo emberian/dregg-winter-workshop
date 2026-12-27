@@ -176,12 +176,19 @@ fn a_sequencer_that_dies_after_a_lock_opens_the_batch_when_it_is_back() {
 
 /// Two traders with notes of the faucet's, and a first batch.
 fn two_traders(s: &mut Sim) -> [Trader; 2] {
+    traders(s, [1, 2])
+}
+
+/// As many as are named, one after another: a batch shows the notes that it made alone.
+fn traders<const N: usize>(s: &mut Sim, who: [u8; N]) -> [Trader; N] {
     s.until("a first batch", 30_000, |s| s.open().is_some());
-    let mut all = [Trader::new(1), Trader::new(2)];
-    let ids = all.each_mut().map(|t| s.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) }));
-    ids.into_iter().for_each(|id| drop(s.told(id).unwrap()));
-    all.iter_mut().for_each(|t| t.look(s.sequencer().unwrap(), s.last_notes()));
-    all
+    who.map(|i| {
+        let mut t = Trader::new(i);
+        let id = s.submit(MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(t.address().0) });
+        s.told(id).unwrap();
+        t.look(s.sequencer().unwrap(), s.last_notes());
+        t
+    })
 }
 
 /// What the state says to the owner of the order `a`: whether it is in the window, and whether it is shut.
@@ -444,17 +451,22 @@ fn a_flow_vote_checks_the_unopened_batch_where_the_prefix_is_known() {
 }
 
 /// Somebody wants to read one order. It has a batch with two orders locked, shows the members the lock without the batch's public part, so that they give nothing yet, and has a second batch locked
-/// on it whose sum has those two and one more. No member gives a share of both sums: their difference is the order. And once a member gave for a sum, it votes for no batch that has an order of it.
+/// on it whose sum has those two and one more. No member gives a share of both sums: their difference is the order. And once a member gave for a sum, it votes for no batch that has an order of it, nor
+/// one with another order of a note of it, by its own log: a member that is behind has no state that says so.
 #[test]
 fn of_two_locked_sums_with_one_order_in_both_only_one_is_opened() {
     let c = cluster((4, 1), |_| ());
     let mut s = Sim::new(&c, 61, 0, None);
-    let [mut buyer, mut seller] = two_traders(&mut s);
+    let [mut buyer, mut seller, mut third, mut fourth, mut fifth] = traders(&mut s, [1, 2, 3, 4, 5]);
     let (buy, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
     let (sell, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
-    let (one, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
-    let (two, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 60);
-    let (three, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 75);
+    let (one, _) = third.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 70);
+    let (two, _) = fourth.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 60);
+    let (three, _) = fifth.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 75);
+    // The same two people with the same notes, in orders that were in no sum.
+    let (buy_again, _) = buyer.offer(s.sequencer().unwrap(), FlowSide::Buy, SOL, 80);
+    let (sell_again, _) = seller.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 50);
+    let (two_too, _) = fourth.offer(s.sequencer().unwrap(), FlowSide::Sell, 200_000_000, 55);
     let slot = s.slot() + 4;
     s.down(SEQ, false);
     let (before, _) = s.last_lock();
@@ -479,6 +491,11 @@ fn of_two_locked_sums_with_one_order_in_both_only_one_is_opened() {
 
     // A third batch with an order of the sum that was opened gets no member's vote; one with two orders that were in no sum gets all four.
     assert_eq!(s.prevotes(&b, seq + 2, &sum(&[&sell, &two]), true), 0, "an order of an opened sum was voted for again");
+    for with in [vec![&buy_again, &sell_again, &two], vec![&buy_again, &sell_again], vec![&sell_again, &two, &three]] {
+        assert_eq!(s.prevotes(&b, seq + 2, &sum(&with), true), 0, "a note of an opened sum was voted for again, in another order");
+    }
+    // Two orders of one note are no two.
+    assert_eq!(s.prevotes(&b, seq + 2, &sum(&[&two, &two_too]), true), 0);
     assert_eq!(s.prevotes(&b, seq + 2, &sum(&[&two, &three]), true), 4);
 }
 

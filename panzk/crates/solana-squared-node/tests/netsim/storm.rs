@@ -790,6 +790,9 @@ impl Storm {
             let p = PublicPart::from_bytes(&hex::decode(public).unwrap()).unwrap();
             for i in p.flow_items.iter().filter(|_| !p.flow_shares_hex.is_empty()) {
                 assert_eq!(summed.insert(intent_of(&p.items[*i as usize].action), *seq), None, "an order's sum is opened in batch {seq} again");
+                for note in solana_squared_node::book::spent_nullifiers(&p.items[*i as usize].action) {
+                    assert_eq!(summed.insert(Some(note), *seq), None, "a note is in the sum of batch {seq}, and in an earlier one by another order");
+                }
             }
             for t in p.open_tickets {
                 assert_eq!(opened.insert(t, *seq), None, "ticket {t} is opened in batch {seq} again");

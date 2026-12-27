@@ -988,6 +988,9 @@ pub struct DeskState {
     pub window: Vec<Resting>,
     /// Cleanliness flags (for `Doors`) carried by cleared keeperless flow escrows awaiting `FlowSelfSettle`.
     pub pending_flow_clean: BTreeMap<Hash, bool>,
+    /// The nullifiers of each note that an order of an opened sum would have spent and that no batch has spent since, the two of an order together. No sum takes such a note again
+    /// ([`crate::inputs`], Lean `LockOpens.exchanged_orders_open_alike`): its owner makes a new note of it first.
+    pub opened_notes: BTreeSet<[Hash; 2]>,
     /// What came of the last clearing.
     pub cleared: Option<Cleared>,
     /// The concentrated pool, the order books and the hall of baskets.
@@ -1480,7 +1483,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -1674,7 +1677,9 @@ impl DeskState {
             }
             // A reserve is written where there is one, and the count's high bit says so: a state without one has the bytes it had before there was such a thing.
             let reserve = n.reserve();
-            w.u32(n.pending().len() as u32 | if reserve == [0; 2] { 0 } else { 1 << 31 });
+            // So are the notes of opened sums, by the bit below.
+            let opened = if self.opened_notes.is_empty() { 0 } else { 1 << 30 };
+            w.u32(n.pending().len() as u32 | opened | if reserve == [0; 2] { 0 } else { 1 << 31 });
             for (cm, clear) in n.pending() {
                 w.fixed(cm);
                 w.fixed(&clear.to_bytes());
@@ -1682,6 +1687,10 @@ impl DeskState {
             }
             if reserve != [0; 2] {
                 reserve.into_iter().for_each(|v| w.u64(v));
+            }
+            if opened != 0 {
+                w.u32(self.opened_notes.len() as u32);
+                self.opened_notes.iter().flatten().for_each(|n| w.fixed(n));
             }
         });
         w.bytes(&serde_json::to_vec(&self.records).expect("records are JSON"));
@@ -1813,7 +1822,7 @@ impl DeskState {
                 let (epoch, anchors, leaves) = (r.u64()?, hashes(r.slice(MOST)?), hashes(r.slice(MOST)?));
                 let spent = (0..r.u32()?).map(|_| Some((r.fixed::<32>()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
                 let count = r.u32()?;
-                let pending = (0..count & 0x7fff_ffff)
+                let pending = (0..count & 0x3fff_ffff)
                     .map(|_| {
                         let cm = r.fixed::<32>()?;
                         let clear = FlowClear::from_bytes(&r.fixed::<33>()?)?;
@@ -1822,7 +1831,17 @@ impl DeskState {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 let reserve = if count >> 31 == 0 { [0; 2] } else { Some([r.u64()?, r.u64()?]).filter(|x| *x != [0; 2])? };
-                Some((epoch, anchors, leaves, spent, pending, reserve))
+                let mut opened = BTreeSet::new();
+                if count & 1 << 30 != 0 {
+                    let n = r.u32()?;
+                    for _ in 0..n {
+                        // As they are written: in order, and none twice.
+                        let x = [r.fixed::<32>()?, r.fixed::<32>()?];
+                        (opened.last().is_none_or(|l| *l < x) && opened.insert(x)).then_some(())?;
+                    }
+                    (n != 0).then_some(())?;
+                }
+                Some((epoch, anchors, leaves, spent, pending, reserve, opened))
             })?;
             let records = serde_json::from_slice(r.slice(MOST)?).ok()?;
             let admitted = (0..r.u32()?).map(|_| Some((r.fixed()?, r.fixed()?))).collect::<Option<_>>()?;
@@ -1883,8 +1902,9 @@ impl DeskState {
             r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, names, studio, doors, markets))
         };
         let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), cleared, seats, names, studio, doors, markets };
-        if let (Some((epoch, anchors, leaves, spent, pending, reserve)), Some(p)) = (parts, &env.pool) {
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, names, studio, doors, markets };
+        if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
+            s.opened_notes = opened;
             let mut sh = Shielded::restore(p.shielded, env.inst, p.notes, 0, &leaves, anchors, &spent, epoch)?;
             let mut p_map = BTreeMap::new();
             for (cm, clear, clean) in pending {
@@ -4608,6 +4628,9 @@ impl Draft {
         if notes.pending().contains_key(&spend.made[0]) {
             return Err("an order with this escrow cleared and waits for its owner: settle it, or make the new order's note with another salt".into());
         }
+        if self.w.state.opened_notes.iter().flatten().any(|n| spend.nullifiers.contains(n)) {
+            return Err(crate::inputs::IN_A_SUM.into());
+        }
         if self.swaps.iter().any(|s| s.intent.note == spend.made[0] && s.intent.nullifiers != spend.nullifiers) {
             return Err("another order of this batch has this escrow".into());
         }
@@ -4927,15 +4950,14 @@ impl Draft {
         Ok(Some((clear, fees)))
     }
 
+    /// What the batch opens the sum of its orders to, if it does.
+    fn opened_here(&self, env: &Env, public: &PublicPart) -> Option<Arc<OpenedFlow>> {
+        env.world.flow.clone().or_else(|| env.opened_flow(public)).filter(|o| o.seq() == self.w.state.seq)
+    }
+
     /// The orders that the batch names as summed, by their places here, and the authenticated opening of their sum. `None`: nothing is opened, or one of them is not good any more.
     fn summed(&self, env: &Env, public: &PublicPart) -> Option<(Vec<usize>, Arc<OpenedFlow>)> {
-        let opened = match &env.world.flow {
-            Some(o) => o.clone(),
-            None => env.opened_flow(public)?,
-        };
-        if opened.seq() != self.w.state.seq {
-            return None;
-        }
+        let opened = self.opened_here(env, public)?;
         let mut first = BTreeMap::new();
         for (i, swap) in self.swaps.iter().enumerate() {
             first.entry(swap.intent.note).or_insert(i);
@@ -4953,6 +4975,7 @@ impl Draft {
         }
         let p = env.pool.clone().ok_or("no pool")?;
         let asset = p.shielded.asset;
+        let there: Vec<(Hash, usize)> = self.swaps.iter().filter_map(|s| Some((s.intent.note, s.item?))).collect();
 
         // Drop any flow orders whose anchor aged out or whose nullifier was spent earlier in Phase (2)/(3).
         if !self.swaps.is_empty() {
@@ -4970,6 +4993,11 @@ impl Draft {
 
         // The orders of which the seats opened the sum, where all of them are still good, and what it is. The others wait.
         let summed = self.summed(env, public);
+        // Whatever comes of it, the sum is in the open. Those of its orders that are not paid below wait for no other ([`DeskState::opened_notes`]), also where one of them is not good any more.
+        if let Some(opened) = self.opened_here(env, public) {
+            let notes: BTreeSet<Hash> = opened.notes().iter().copied().collect();
+            self.opened_unpaid.extend(there.iter().filter(|x| notes.contains(&x.0)).map(|x| x.1));
+        }
         let mut clear = None;
         if let Some((of, opened)) = &summed {
             let flow = FlowClearedSummary::from_excess_demand(opened.demand(), of.len() as u32);
@@ -5001,7 +5029,10 @@ impl Draft {
             for i in indices {
                 included[i] = true;
                 if let Some(at) = self.swaps[i].item {
-                    if clear.is_some() { self.paid_flow.insert(at); } else { self.opened_unpaid.insert(at); }
+                    if clear.is_some() {
+                        self.opened_unpaid.remove(&at);
+                        self.paid_flow.insert(at);
+                    }
                 }
             }
         }
@@ -5011,8 +5042,8 @@ impl Draft {
             } else if clear.is_none()
                 && let Some(r) = self.swaps[i].item.and_then(|at| self.results.get_mut(at))
             {
-                // It is in no other sum ([`crate::inputs`]). Its note is not spent.
-                *r = Ok(json!({ "waits": false, "met": false }));
+                // It is in no other sum, and neither is its note, which is not spent ([`crate::inputs`]).
+                *r = Ok(json!({ "waits": false, "met": false, "again": crate::inputs::IN_A_SUM }));
             }
         }
         let pool = self.w.state.pool.ok_or("no pool")?;
@@ -5849,6 +5880,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let rollback = (!d.swaps.is_empty() || !d.trades.is_empty()).then(|| (d.w.clone(), d.results.clone()));
     // The trades are the last that comes into the batch, and nothing looks at its room after them: they have to fit as every action does, for a batch that no proof takes never settles.
     let before_net = noted(env);
+    let offered: Vec<(usize, [Hash; 2])> = d.swaps.iter().filter_map(|s| Some((s.item?, s.intent.nullifiers))).collect();
     let netted = if let Some(n) = receipts.rolled_back {
         consume(env, n)
     } else {
@@ -5858,7 +5890,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         netted?;
     } else if let Err(e) = netted {
         idle.rolled_back = Some(noted(env) - before_net);
-        d.paid_flow.clear();
+        // Their sum was opened all the same.
+        let unpaid = std::mem::take(&mut d.paid_flow);
+        d.opened_unpaid.extend(unpaid);
         let Some((w, results)) = rollback else { return Err(e) };
         (d.w, d.results) = (w, results);
         for idx in d.swaps.iter().filter_map(|s| s.item).chain(d.trades.iter().filter_map(|t| t.item)) {
@@ -5867,6 +5901,10 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
             }
         }
     }
+    let mut all = std::mem::take(&mut d.w.state.opened_notes);
+    all.extend(offered.into_iter().filter(|x| d.opened_unpaid.contains(&x.0)).map(|x| x.1));
+    all.retain(|x| x.iter().all(|n| !d.w.is_spent(n)));
+    d.w.state.opened_notes = all;
     idle.orders.retain(|_, r| {
         r.opened = r.at.is_some_and(|i| d.opened_unpaid.contains(&i));
         !r.at.is_some_and(|i| d.paid_flow.contains(&i))
@@ -7707,6 +7745,9 @@ mod tests {
         assert_eq!(t.state.notes.as_ref().unwrap().reserve(), [0, 0]);
         let plain = t.state.to_bytes();
         assert_eq!(DeskState::from_bytes(&t.member, &plain).unwrap().notes.as_ref().unwrap().reserve(), [0, 0]);
+        // The sum was opened, so their notes are in no other, also for a node that starts again.
+        let notes: BTreeSet<[Hash; 2]> = orders.iter().map(|o| o.1.nullifiers).collect();
+        assert_eq!((&t.state.opened_notes, &DeskState::from_bytes(&t.member, &plain).unwrap().opened_notes), (&notes, &notes));
 
         // 2. A batch a quarter above the pool's price buys 80 grains of the pool, which pays 412,827 tokens where the orders are owed 327,680.
         let until = t.state.tip.slot + 3;
@@ -7761,6 +7802,89 @@ mod tests {
         let x = flow_audit(&pool, &before, &t.state, &clear_of(&a), &caps_of(&orders));
         assert_eq!((x.crossed, x.reserve_gain, x.settler_fee, x.pool_fee), ([0, 0], [0, 0], 5_000, 0));
         assert_eq!(before.pool, t.state.pool);
+    }
+
+    /// **Nobody is read by the difference of two sums.** Alice and Bob trade at the pool's own price, their sum is opened and nobody is paid. Both offer the same note again, unchanged, and Carol comes in.
+    /// With all three in the next sum everybody has Carol's order from the two public ones: her side, her price and how many lots. It is computed here from the public parts alone, and what the ledger does is
+    /// that no such batch is made: whoever offers a note of an opened sum again is told to make a new one of it first, and then trades as anybody.
+    #[test]
+    fn an_order_offered_again_unchanged_reads_nobody_elses() {
+        use dreggference_wire::pool5::{POOL5_QUAD_DEPTH, SparsePool5Tree};
+        use panzk_zkvm::solana_squared::flow_curve::FlowSide;
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+        let mut who: Vec<Trader> = (0..5).map(Trader::new).collect();
+        let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+        assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+        let lot = [FlowSide::Buy, FlowSide::Sell].map(|s| pool.ladder.collateral(s, 63).unwrap());
+        let until = t.state.tip.slot + 3;
+        let first = [who[0].offer(&t, false, 3 * lot[0], 63, until), who[1].offer(&t, true, 2 * lot[1], 63, until)];
+        let a = t.batch(&[], first.iter().map(|o| o.0.clone()).collect(), &[]);
+        assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["met"] == json!(false) && r["again"] == json!(crate::inputs::IN_A_SUM))), "{:?}", a.results);
+
+        // What anybody has of a batch, who has no key and no order in it: its sum at each price, by the orders and the members' shares that its public part has.
+        let shows = |t: &Two, seq: u64, orders: &[MempoolAction]| {
+            let mut p = PublicPart { items: orders.iter().cloned().map(Into::into).collect(), flow_items: (0..orders.len() as u32).collect(), ..PublicPart::default() };
+            let sum = sum_of(&t.member, &p).unwrap().unwrap().0;
+            p.flow_shares_hex = t.seats[1..].iter().map(|s| hex::encode(s.partial_decrypt(&sum, seq).unwrap().to_bytes())).collect();
+            t.member.opened_flow(&p).expect("a quorum's shares open it").demand().clone()
+        };
+        let before = t.state.clone();
+        let until = t.state.tip.slot + 3;
+        let again = [who[0].offer(&t, false, 3 * lot[0], 63, until), who[1].offer(&t, true, 2 * lot[1], 63, until)];
+        // The second of the two is of no note, where an order spends one, and new each time.
+        let nullifiers = |o: &[(MempoolAction, Spend)]| o.iter().map(|o| o.1.nullifiers[0]).collect::<Vec<_>>();
+        assert_eq!(nullifiers(&again), nullifiers(&first), "offered again unchanged, the note is the same");
+        assert_ne!(intent_of(&again[0].0), intent_of(&first[0].0), "and the order is another");
+        let carol = who[2].offer(&t, false, 5 * pool.ladder.collateral(FlowSide::Buy, 70).unwrap(), 70, until);
+        let all: Vec<MempoolAction> = [&again[0], &again[1], &carol].iter().map(|o| o.0.clone()).collect();
+        let b = t.batch(&[], all.clone(), &[]);
+        let public = PublicPart::from_bytes(&b.signed_inputs().unwrap()).unwrap();
+        if public.flow_items == [0, 1, 2] {
+            let [one, two] = [shows(&t, before.seq - 1, &first.each_ref().map(|o| o.0.clone())), shows(&t, before.seq, &all)];
+            let more = |a: &[u64], b: &[u64]| a.iter().zip(b).map(|(a, b)| a - b).collect::<Vec<_>>();
+            let (buys, sells) = (more(&two.buy_demand_by_tick, &one.buy_demand_by_tick), more(&two.sell_supply_by_tick, &one.sell_supply_by_tick));
+            let tick = buys.iter().rposition(|n| *n != 0).unwrap();
+            assert!(sells.iter().all(|n| *n == 0));
+            panic!("everybody reads Carol's order in two public sums: she buys {} lots at tick {tick} or below", buys[tick]);
+        }
+        assert!(public.flow_items.is_empty());
+        let told: Vec<_> = b.results.iter().map(|r| r.as_ref().err().map(String::as_str)).collect();
+        assert_eq!(told[..2], [Some(crate::inputs::IN_A_SUM); 2], "{:?}", b.results);
+        assert_eq!(b.results[2].as_ref().unwrap()["waits"], json!(true), "hers waits for somebody new");
+        // A batch that somebody else makes with them has them waiting for nobody either.
+        let other = PublicPart { flow_items: vec![0, 1, 2], ..public };
+        let run = assemble(&mut t.member, &before, &other, &[], false).unwrap();
+        assert!(run.results[..2].iter().all(Result::is_err));
+
+        // They take their notes back, and what they offer then is nobody's of the first sum as far as anybody can see. The old ones are forgotten, for they are spent.
+        let shown = json!({ "openedNotes": t.state.opened_notes.iter().flatten().map(hex::encode).collect::<Vec<_>>() });
+        let (scope, mut tree) = (t.state.notes.as_ref().unwrap().scope(), SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap());
+        t.state.leaves.iter().for_each(|l| drop(tree.insert(*l).unwrap()));
+        let back: Vec<MempoolAction> = (0..2).map(|i| {
+            let (owned, to) = (who[i].last.unwrap().0, who[i].payee());
+            let at = t.state.leaves.iter().position(|l| *l == owned.note.commitment()).unwrap() as u32;
+            assert!(crate::flow_claim::was_in_a_sum(&shown, &scope, &owned, at));
+            let asset = [NATIVE, pool.shielded.asset][i];
+            let (spending, kept) = crate::flow_claim::renewal(&scope, (&owned, at), asset, &tree, &to).unwrap();
+            let spend = spending.prove_for(t.member.profile(), [7 + i as u8; 32], pool.shielded.on_l1()).unwrap();
+            MempoolAction::ShieldedRenew { spend_wire_hex: hex::encode(spend.to_bytes()), kept: wired(&kept), admission_hex: None }
+        }).collect();
+        assert!(t.batch(&[], back, &[]).results.iter().all(Result::is_ok));
+        assert!(t.state.opened_notes.is_empty());
+        let until = t.state.tip.slot + 3;
+        let anew = who[1].offer(&t, true, 2 * lot[1], 50, until);
+        assert!(first.iter().all(|o| o.1.nullifiers.iter().all(|n| !anew.1.nullifiers.contains(n))));
+        let c = t.batch(&[], vec![anew.0, carol.0], &[]);
+        assert!(c.results[0].as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true)), "Carol waited, and is met: {:?}", c.results);
     }
 
     /// Confidential Hint-MLWE `FlowCurveOrder`s sum homomorphically across buyers and sellers,

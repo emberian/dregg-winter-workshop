@@ -707,10 +707,11 @@ impl Journey {
         &self,
         dir: &Path,
         buyer: &mut ShieldedWallet,
-        buyer_note_cm: [u8; 32],
+        mut buyer_note_cm: [u8; 32],
         pool_env: &PoolEnv,
         network: &Value,
     ) -> Result<(u64, Option<u64>), String> {
+        let scope = amm::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
         let flow = network.get("flow").filter(|v| !v.is_null()).ok_or("/network has no flow key")?;
         let flow_key = FlowEpochKey::from_bytes(&unhex(&flow["epochKey"])?).map_err(|e| format!("flow epochKey: {e:?}"))?;
         if pool_env.flow_key.as_ref() != Some(&flow_key) {
@@ -737,7 +738,7 @@ impl Journey {
         self.certified()?;
 
         // Others trade here too, and the sum of a batch's orders is opened and never one of them. So an order may wait for another, be summed with some that it meets no price with, or be met by a
-        // stranger's. Whichever is not met is offered anew: its note is not spent, and no order is in two sums.
+        // stranger's. Whichever is not met is offered anew. Its note is not spent, and as no note is in two sums it is made a new one first.
         let (mut bought, mut sold) = (None, None);
         // The change and the nullifier of each order that went out, bought and sold: the node may have met one and been gone before it said so. Then the change is among the notes, and the order is not offered
         // again.
@@ -762,6 +763,21 @@ impl Journey {
                 .iter()
                 .rfind(|(_, o)| o.note.asset_id == amm::note_asset(pool_env.amm.asset) && o.note.amount >= sell_collateral)
                 .ok_or("seller USD note from /faucet not found or too small for 1 lot")?;
+            let mut made_new = false;
+            for (who, (at, owned), asset, wants) in [(&mut *buyer, &buy_owned, NATIVE, bought.is_none()), (&mut seller, &sell_owned, pool_env.amm.asset, sold.is_none())] {
+                if wants && crate::flow_claim::was_in_a_sum(&state, &scope, owned, *at) {
+                    let (spending, record) = crate::flow_claim::renewal(&scope, (owned, *at), asset, &tree, &who.next_payee())?;
+                    let spend = spending.prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1()).map_err(|e| format!("a renewal: {e:?}"))?;
+                    self.ask("/renew", Some(&json!({ "spend": hex::encode(spend.to_bytes()), "kept": wallet_record_json(&record) })))?;
+                    if asset == NATIVE {
+                        buyer_note_cm = record.cm;
+                    }
+                    made_new = true;
+                }
+            }
+            if made_new {
+                return Ok(None);
+            }
             let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)).transpose()?;
             let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)).transpose()?;
             for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
@@ -792,7 +808,6 @@ impl Journey {
         let of = |v: &Value| v.as_str().map(String::from);
         let mut seller_has = [of(&sold["money"]), of(&sold["goods"])];
         if !pool_env.shielded.on_l1() {
-            let scope = amm::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
             for (i, (went, nf)) in offered.iter().zip([&buy_nf, &sell_nf]).enumerate() {
                 let (_, _, cap, payout) = went.iter().find(|x| x.1 == *nf).ok_or("an order that was met and never went out")?;
                 let escrow = crate::flow_claim::escrow_of(pool_env, cap);
