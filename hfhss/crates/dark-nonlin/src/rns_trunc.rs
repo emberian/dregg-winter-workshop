@@ -25,7 +25,7 @@
 //!
 //! This module is the arithmetic: the second plane's field, the CRT, the mask expansion and the output formula. The
 //! authenticated three-custodian gate (MACs in both planes, MAC-checked openings) is `Party::trunc_rns` in
-//! `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rnsgates.rs`.
+//! `crates/dark-3pc-core/src/mpc/rnsgates.rs`.
 
 use crate::field61::{fp61_add, fp61_reduce128, fp61_sub, P61};
 

@@ -1,6 +1,6 @@
 //! Two-plane vector-payload distributed point function: one GGM tree, payload over `F_p61^Lp x F_m61^Lq`
 //! (`p61 = 2^61 - 2^54 + 1`, `m61 = 2^61 - 1`), for the pair-seeded spline of the two-plane 3-custodian path
-//! (`Party::spline_v2`, `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rnsspline.rs`).
+//! (`Party::spline_v2`, `crates/dark-3pc-core/src/mpc/rnsspline.rs`).
 //!
 //! [`vdpf2_gen`] shares `f(x) = (beta_p, beta_q) [x == alpha]`. The tree is the one of [`crate::aes_ggm::vdpf_gen`]
 //! (fixed-key AES GGM through [`AesGgm`], one seed correction and two control-bit corrections per level), with early
