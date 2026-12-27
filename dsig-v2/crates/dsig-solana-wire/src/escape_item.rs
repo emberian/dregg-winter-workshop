@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What `escape_item.so` (Lean `SolanaLift.Shown.EscapeItem`) is told of an account that leaves a frozen vault whole: the program whose receipts `ESCAPE_FROZEN` pays.
 //!
-//! An account of the ledger is one item, under one id, or it holds for others: then what is in it leaves by items of its own (a private note, a cleared order), or not at all (a venue, a market, a child ledger).
+//! An account of the ledger is one item, under one id, or it holds for others: then what is in it leaves by items of its own (a private note, a cleared order), or by counted shares (a child ledger, a venue).
 //! Which it is stands in its record, so nothing is paid as both (Lean `PanZk.Zkvm.FrozenVaultItems`).
 //!
 //! * [`Account`] asks for one: a Solana account by its key's own signature in the transaction ([`SELF`]), an account of a key by what [`crate::wind_out::Escape::asks`] says, what waits at the address of one that
 //!   nobody made ([`Account::unmade`]), and the account of a Solana program that came down ([`GUEST`]), which goes to its own address and is what `crossing.so` asks for.
 //! * A treasury and an account under a book's key leave by steps ([`STEP`]): the run counts what they release, and the step that its holder calls the last makes the receipt. The id is used once, so what the last step leaves
 //!   in the account stays in the vault.
+
+#[cfg(feature = "std")]
+#[path = "escape_rights.rs"]
+pub mod rights;
 
 use crate::bridge_vault::EscapeStatementV3;
 use crate::claim_run::{bytes, dg};
