@@ -2904,6 +2904,8 @@ mod tests {
             members[0].common.com.lane(0, 0), prev, pair, vec![], vec![],
             crate::core::producers::proposed_by(&digest, &prod0_key.verifying_key().to_bytes(), 1, Some(0)),
         ).unwrap();
+        // One node at a time may hold the record of what a producer's key has signed.
+        drop(p0);
         let mut p_builder = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-pb"), ..RoleConfig::load(&made.producers[0]).unwrap() }, &made.manifest).unwrap();
         p_builder.handle(NodeIn::L1Observed(l1_init.clone())).unwrap();
         let x = p_builder.common.chain.as_mut().unwrap().fast_block(&prod0_key, 1, 0, &blind, digest).unwrap();

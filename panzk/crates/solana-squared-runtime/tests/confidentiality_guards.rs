@@ -527,8 +527,8 @@ fn watchtower_refuses_non_convicting_two_blocks_evidence() {
     .unwrap();
     let l1 = synthetic_two_gear_l1(&made.manifest, 105, 100, 1);
 
-    // Two-gear fast path view 0 has a deterministic round-robin primary over the 5 producers,
-    // so ticking all 5 producers with an admitted action emits a signed block within the first tick round.
+    // A leader offers a block when two thirds of the stake have reported their view to it, so the
+    // committee runs too. Of its messages only the two of the view reach the other side.
     let mut prods: Vec<NodeCore> = (0..made.producers.len())
         .map(|i| {
             let cfg = RoleConfig {
@@ -552,14 +552,46 @@ fn watchtower_refuses_non_convicting_two_blocks_evidence() {
         p.handle(NodeIn::ClientRpc { req_id: 1, req: RpcRequest::SubmitAction { action: action.clone() } })
             .unwrap();
     }
+    let mut members: Vec<NodeCore> = made.committee.iter().enumerate()
+        .map(|(i, role)| {
+            let cfg = RoleConfig { wal_dir: dir.path().join(format!("m{i}")), ..RoleConfig::load(role).unwrap() };
+            let mut n = NodeCore::open(&cfg, &made.manifest).unwrap();
+            n.handle(NodeIn::L1Observed(l1.clone())).unwrap();
+            n
+        })
+        .collect();
     let mut first_block: Option<Block> = None;
-    'outer: for tick in 1..=20u64 {
-        for p in &mut prods {
-            for e in p.handle(NodeIn::Tick { now_ms: tick * 200, l1_slot: 105 + tick }).unwrap() {
-                if let NodeEffect::Broadcast { msg: WireMsg::ProposeBlock { block_hex, .. }, .. } = e {
-                    first_block = Some(Block::from_bytes(&hex::decode(&block_hex).unwrap()).unwrap());
-                    break 'outer;
+    'outer: for tick in 1..=60u64 {
+        let at = || NodeIn::Tick { now_ms: tick * 200, l1_slot: 105 + tick };
+        let mut wakes = vec![];
+        for (i, p) in prods.iter_mut().enumerate() {
+            for e in p.handle(at()).unwrap() {
+                match e {
+                    NodeEffect::Broadcast { msg: WireMsg::ProposeBlock { block_hex, .. }, .. } => {
+                        first_block = Some(Block::from_bytes(&hex::decode(&block_hex).unwrap()).unwrap());
+                        break 'outer;
+                    }
+                    NodeEffect::Broadcast { msg: msg @ WireMsg::WakeView { .. }, .. } => wakes.push((PeerId::Producer(i as u32), msg)),
+                    _ => {}
                 }
+            }
+        }
+        let mut wishes = vec![];
+        for (i, m) in members.iter_mut().enumerate() {
+            let mut out = vec![];
+            for (from, msg) in &wakes {
+                out.extend(m.handle(NodeIn::Net { from: from.clone(), msg: msg.clone() }).unwrap());
+            }
+            out.extend(m.handle(at()).unwrap());
+            for e in out {
+                if let NodeEffect::Broadcast { msg: msg @ WireMsg::Wish { .. }, .. } | NodeEffect::Send { msg: msg @ WireMsg::Wish { .. }, .. } = e {
+                    wishes.push((PeerId::Committee(i as u32), msg));
+                }
+            }
+        }
+        for (from, msg) in wishes {
+            for n in prods.iter_mut().chain(&mut members) {
+                n.handle(NodeIn::Net { from: from.clone(), msg: msg.clone() }).unwrap();
             }
         }
     }
