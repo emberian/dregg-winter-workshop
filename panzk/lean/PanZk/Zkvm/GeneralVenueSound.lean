@@ -397,4 +397,242 @@ theorem sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem book mem sponge
 
 end Bands
 
+
+namespace Ladder
+
+/-- Cash and asset amounts of the two prefixes, at the same book digest
+and lot size. Neither product loses its top word. -/
+def End (H : Comp) (m : Heap) (pre digest : Dg) (old new size ret : Word) : Prop :=
+  let a := recAt m (w64 8)
+  let b := low (a.a - a.c) size
+  let d := low (a.a - a.d) size
+  high (a.a - a.c) size = 0#64 ∧ high (a.a - a.d) size = 0#64 ∧
+  b.toNat < 2^62 ∧ d.toNat < 2^62 ∧ old.toNat < 2^62 ∧ new.toNat < 2^62 ∧
+  pre = H digest ⟨a.c,old,b,0#64⟩ ∧
+  Paid m ret (H digest ⟨a.d,new,d,0#64⟩) a.d (new - old) (d - b)
+
+/-- Both cursors see the same ordered tick. Prefix sums are natural
+numbers even though the signed *difference* is a word. -/
+inductive Walk (H : Comp) (m : Heap) (pre : Dg) (size ret : Word) :
+    Word → Dg → Word → Word → Word → Prop
+  | done {i last old new : Word} {digest : Dg} (end_ : (recAt m (w64 8)).a.toNat ≤ i.toNat)
+      (paid : End H m pre digest old new size ret) : Walk H m pre size ret i digest last old new
+  | tick {i last old new old' new' : Word} {digest : Dg} (owner : Dg) (bin price : Word)
+      (more : i.toNat < (recAt m (w64 8)).a.toNat)
+      (sorted : last.toNat ≤ price.toNat) (issued : bin.toNat ≤ (recAt m (w64 8)).b.toNat)
+      (before : old'.toNat = old.toNat + if i.toNat < (recAt m (w64 8)).c.toNat then price.toNat else 0)
+      (after : new'.toNat = new.toNat + if i.toNat < (recAt m (w64 8)).d.toNat then price.toNat else 0)
+      (rest : Walk H m pre size ret (i + 1#64) (H (H digest owner) ⟨bin,price,i,0#64⟩) price old' new') :
+      Walk H m pre size ret i digest last old new
+
+def Accepted (H : Comp) (m : Heap) (pre terms : Dg) (ret : Word) : Prop :=
+  let a := recAt m (w64 8)
+  terms.a = w64 0x4c414444455231 ∧ 0 < terms.b.toNat ∧ 0 < terms.c.toNat ∧
+  a.c.toNat ≤ a.a.toNat ∧ a.d.toNat ≤ a.a.toNat ∧ a.a.toNat < 2^60 ∧
+  Walk H m pre terms.c ret 0#64 (H terms ⟨a.a,a.b,0#64,0#64⟩) 0#64 0#64 0#64
+
+def rest (H : Comp) (m : Heap) (i : Word) (cs : List Word) (r : Word) : Prop :=
+  Walk H m (dgAt cs 0) (cs.getD 11 0#64) r i (dgAt cs 4) (cs.getD 8 0#64) (cs.getD 9 0#64) (cs.getD 10 0#64)
+
+def contracts (H : Comp) : BookContracts book
+  | 0, m, _, _, cs, r => Accepted H m (dgAt cs 0) (dgAt cs 4) r
+  | 1, m, i, _, cs, r => rest H m i cs r
+  | 2, m, i, _, cs, r => i.toNat < (recAt m (w64 8)).a.toNat → rest H m i cs r
+  | 3, m, _, _, cs, r => End H m (dgAt cs 0) (dgAt cs 4) (cs.getD 9 0#64) (cs.getD 10 0#64) (cs.getD 11 0#64) r
+  | _, _, _, _, _, _ => True
+
+theorem inputs {cs : List Word} (hv : ∀ i < 12, V (2+i) = cs.getD i 0#64) :
+    (dwAt 2).v V = dgAt cs 0 ∧ (dwAt 6).v V = dgAt cs 4 ∧ V 10 = cs.getD 8 0#64 ∧ V 11 = cs.getD 9 0#64 ∧
+    V 12 = cs.getD 10 0#64 ∧ V 13 = cs.getD 11 0#64 :=
+  ⟨Dg.ext (hv 0 (by decide)) (hv 1 (by decide)) (hv 2 (by decide)) (hv 3 (by decide)),
+   Dg.ext (hv 4 (by decide)) (hv 5 (by decide)) (hv 6 (by decide)) (hv 7 (by decide)),
+   hv 8 (by decide),hv 9 (by decide),hv 10 (by decide),hv 11 (by decide)⟩
+
+theorem close_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract book sponge (contracts H) (region 3 12 "close" close) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i p cs _ v e _ _ hv
+  obtain ⟨x,y,_,a,b,d⟩ := inputs hv
+  simp only [contracts, ← x, ← y, ← a, ← b, ← d]
+  exact close_bwp hs (by decide)
+
+theorem scan_region (H : Comp) :
+    RegionSatisfiesContract book sponge (contracts H) (region 1 12 "scan" scan) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i p cs _ v e hi _ hv
+  obtain ⟨x,y,price,a,b,d⟩ := inputs hv
+  show SemBWP m sponge _ v _ true _ e scan (fun r _ _ => rest H m i cs (v r.id))
+  unfold rest
+  rw [← x,← y,← price,← a,← b,← d,← hi]
+  unfold scan lit
+  dsimp only
+  refine (atD_bwp 8).step ?_
+  intro header _ _ _ ⟨_,⟨_,_,_,_⟩,ha⟩
+  bstep more hm
+  bstep two h2
+  bstep three h3
+  bstep go hg
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  intro r _ _ _ ⟨_,_,call,_⟩
+  have c := call rfl rfl
+  dsimp only at c
+  rw [hg,hm,maskOf_getLsbD_zero,h2,h3] at c
+  split at c
+  · rename_i lt
+    change (v 0).toNat < (recAt m (w64 8)).a.toNat → _ at c
+    exact c (by rw [← ha]; exact of_decide_eq_true lt)
+  · rename_i ge
+    refine Walk.done ?_ c
+    rw [← ha]
+    exact Nat.le_of_not_lt fun h => ge (decide_eq_true h)
+
+
+theorem plus_bwp {a b : U} (ha : a.id < n) (hb : b.id < n) :
+    SemBWP mem sponge CallOk V g true n es (plus a b)
+      (fun x n' _ => n ≤ n' ∧ x.id < n' ∧ (V x.id).toNat = (V a.id).toNat + (V b.id).toNat) := by
+  unfold plus
+  bstep sum h
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_,_,le⟩
+  have l := le rfl
+  rw [h,BitVec.toNat_add] at l
+  refine .pure fun _ _ _ => ⟨by omega, by omega, ?_⟩
+  rw [h, BitVec.toNat_add]
+  omega
+
+theorem prefixTerm (i cursor price : Word) :
+    (if i.toNat < cursor.toNat then price else w64 0).toNat =
+      if i.toNat < cursor.toNat then price.toNat else 0 := by
+  by_cases lt : i.toNat < cursor.toNat <;> simp [lt,w64]
+
+theorem tick_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract book sponge (contracts H) (region 2 12 "tick" tick) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i p cs _ v e hi _ hv
+  obtain ⟨x,y,price,a,b,d⟩ := inputs hv
+  show SemBWP m sponge _ v _ true _ e tick (fun r _ _ => i.toNat < (recAt m (w64 8)).a.toNat → rest H m i cs (v r.id))
+  unfold rest
+  rw [← x,← y,← price,← a,← b,← d,← hi]
+  unfold tick next lit
+  dsimp only
+  refine (atD_bwp 8).step ?_
+  intro header _ _ _ ⟨_,⟨_,_,_,_⟩,ha⟩
+  bfrag readD_bwp (by wlt) with owner ho
+  bstep p2 h2
+  bstep lot hlot
+  bstep z hz
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_,_,sort⟩
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_,_,bin⟩
+  refine (chainM_bwp hs _ (by dlt) (by dall)).step ?_
+  intro dig _ _ _ ⟨_,⟨_,_,_,_⟩,hashed⟩
+  bstep l1 lt1
+  bstep t1 ht1
+  bfrag plus_bwp (by wlt) (by wlt) with old hOld
+  bstep l2 lt2
+  bstep t2 ht2
+  bfrag plus_bwp (by wlt) (by wlt) with new hNew
+  bstep j hj
+  bstep ptr hptr
+  bstep one h1
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  intro r _ _ _ ⟨_,_,call,_⟩ more
+  have c := call rfl rfl
+  dsimp only at c
+  rw [h1,hj] at c
+  change Walk H m ((dwAt 2).v v) (v 13) (v r.id) (v 0 + 1#64) (dig.v v) (v lot.2.id) (v old.id) (v new.id) at c
+  have digest : dig.v v = H (H ((dwAt 6).v v) (owner.v v)) ⟨v lot.1.id,v lot.2.id,v 0,0#64⟩ := by
+    rw [(hashed rfl).1]
+    simp only [List.map_cons,List.map_nil,DW.v,hz]
+    try rfl
+  rw [digest] at c
+  refine Walk.tick (owner.v v) (v lot.1.id) (v lot.2.id) more (sort rfl) ?_ ?_ ?_ c
+  · rw [← ha]; exact bin rfl
+  · rw [← ha,hOld,ht1,lt1,maskOf_getLsbD_zero,hz]
+    simp only [decide_eq_true_eq, DW.v]
+    rw [prefixTerm]
+    try rfl
+  · rw [← ha,hNew,ht2,lt2,maskOf_getLsbD_zero,hz]
+    simp only [decide_eq_true_eq, DW.v]
+    rw [prefixTerm]
+    try rfl
+
+theorem entry_region (hs : IsComp H Q sponge) :
+    RegionSatisfiesContract book sponge (contracts H) (region 0 8 "entry" entry) := by
+  unfold region
+  rw [← SemM.regionC_eq_regionCF]
+  apply regionSatisfiesContract_of_bwp
+  intro m i p cs _ v e _ _ hv
+  obtain ⟨x,y⟩ := Bands.inputs hv
+  show SemBWP m sponge _ v _ true _ e entry (fun r _ _ => Accepted H m (dgAt cs 0) (dgAt cs 4) (v r.id))
+  rw [← x,← y]
+  unfold entry next lit
+  dsimp only
+  bstep z hz
+  bstep tag htag
+  bstep _tag etag
+  bstep _pos asset
+  bstep _size size
+  refine (atD_bwp 8).step ?_
+  intro a _ _ _ ⟨_,⟨_,_,_,_⟩,ha⟩
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_,_,old⟩
+  refine (SemBWP.of_semWP (wp_requireLeW (by wlt) (by wlt))).step ?_
+  intro _ _ _ _ ⟨_,_,new⟩
+  bstep cap hcap
+  bstep _cap hc
+  refine (hashD_bwp hs (by dlt) (by dlt)).step ?_
+  intro dig _ _ _ ⟨_,⟨_,_,_,_⟩,hashed⟩
+  bstep ptr hptr
+  bstep one h1
+  refine (bwp_callW (by wlt) (by wlt) (by wlt) ?_).weaken ?_
+  · intro w hw
+    simp only [DW.wires,dwAt,List.cons_append,List.nil_append,List.mem_cons,List.not_mem_nil,or_false] at hw
+    rcases hw with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (try dsimp only) <;> omega
+  intro r _ _ _ ⟨_,_,call,_⟩
+  have c := call rfl rfl
+  dsimp only at c
+  rw [h1] at c
+  change Walk H m ((dwAt 2).v v) (v 8) (v r.id) (v z.id) (dig.v v) (v z.id) (v z.id) (v z.id) at c
+  rw [(hashed rfl).1] at c
+  simp only [DW.v,hz] at c
+  rw [htag] at etag
+  rw [hz] at asset size
+  rw [hcap] at hc
+  unfold Accepted
+  rw [← ha]
+  exact ⟨etag,asset,size,old rfl,new rfl,hc,c⟩
+
+theorem sound (hs : IsComp H Q sponge) {r : SRec} (run : BookSem book mem sponge r)
+    (entry : r.region = 0#64) (ok : r.status = 0#64) :
+    Accepted H mem (dgAt r.carry 0) (dgAt r.carry 4) r.ret := by
+  have anch : checkBookAnchors book 0 = true := by
+    apply SemBookLookFree.checkBookAnchors_of_noLook <;> decide +kernel
+  have all : ∀ s ∈ book.srcs, RegionSatisfiesContract book sponge (contracts H) s := by
+    intro s h
+    simp only [book,program,List.mem_cons,List.not_mem_nil,or_false] at h
+    rcases h with rfl | rfl | rfl | rfl
+    · exact entry_region hs
+    · exact scan_region H
+    · exact tick_region hs
+    · exact close_region hs
+  exact prove_sembook_sound book 0 anch sponge (contracts H) all mem r run entry ok
+
+#assert_std_axioms entry_region scan_region tick_region close_region sound
+
+end Ladder
+
 end PanZk.Zkvm.GeneralVenueBook
