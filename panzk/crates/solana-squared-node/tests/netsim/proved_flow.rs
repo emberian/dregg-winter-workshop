@@ -7,7 +7,7 @@
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so DSIG_SOLANA_SBF_SO=dsig_solana_sbf.so \
 //!         cargo test --profile measure -p solana-squared-node --test chaos_netsim proved_flow:: -- --nocapture
 
-use dreggference_wire::pool5::{DrgPool5Note, pool5_pk_prf};
+use dreggference_wire::pool5::pool5_pk_prf;
 use dsig_realcrypto::mlkem_diversified::{Address, Wallet};
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
@@ -103,16 +103,14 @@ impl ProofTrader {
         let cap = KeeperFillCap { venue_id, spec, collateral_per_lot, amount, owner: paid.owner_root, salt: [m ^ 0x33; 24], to: payee };
         let escrow = cap.escrow(&amm::note_asset(NATIVE), &amm::note_asset(usd));
         payout.cm = escrow.commitment();
-        let (change, kept) = amm::pay_to(&back, gives, owned.note.amount - amount, &[m ^ 0x80; 32]).unwrap();
-        let mut salt = change.salt;
-        salt[0] ^= 1;
-        let none = DrgPool5Note::standard(change.asset_id, 0, change.owner_root, salt);
+        let third = cap.third_output(&escrow, pool.shielded.on_l1()).unwrap();
+        let (change, kept) = amm::pay_to(&back, gives, owned.note.amount - amount - third.amount, &[m ^ 0x80; 32]).unwrap();
         let key = pool.flow_key.as_ref().expect("proof-settled network has flow epoch key");
         let (ct, admission) = solana_squared_node::demo_seed::admitted_order(pool, key, &cap, env.profile()).unwrap();
         let until = s.slot() + 40;
         let notes = s.sequencer().unwrap().head().unwrap().notes.as_ref().unwrap();
         let digest = panzk_zkvm::solana_squared::shielded_note::flow_order_digest(&ct, crowd);
-        let spend = notes.escrow(&owned, [escrow, change, none], until, digest, env.profile(), [m; 32]).unwrap().spend;
+        let spend = notes.escrow(&owned, [escrow, change, third], until, digest, env.profile(), [m; 32]).unwrap().spend;
         let action = MempoolAction::FlowCurveOrder {
             venue_id_hex: hex::encode(venue_id),
             until,
@@ -432,10 +430,10 @@ fn zero_leak_clamped_dark_clearing_settles_with_massive_whales_on_l1() {
     s.cuts.push(Box::new(|from, _, m| {
         from == PeerId::Committee(0) && matches!(m, WireMsg::ZeroLeakClearingReply { .. })
     }));
-    let (buy2_act, _) = buyer2.flow_order(&s, FlowSide::Buy, exact_amt(FlowSide::Buy, 80, SOL / 4), 80);
+    let (buy2_act, _) = buyer2.flow_order_with(&s, FlowSide::Buy, exact_amt(FlowSide::Buy, 80, SOL / 4), 80, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let buy2_id = s.submit(buy2_act);
     assert_eq!(reply_of(&mut s, buy2_id).unwrap()["waits"], true, "single order must rest without opening alone");
-    let (sell2_act, _) = seller2.flow_order(&s, FlowSide::Sell, exact_amt(FlowSide::Sell, 50, 50_000_000), 50);
+    let (sell2_act, _) = seller2.flow_order_with(&s, FlowSide::Sell, exact_amt(FlowSide::Sell, 50, 50_000_000), 50, panzk_zkvm::solana_squared::shielded_note::FlowOrderCrowd::TradeNow);
     let sell2_id = s.submit(sell2_act);
     let r2 = reply_of(&mut s, sell2_id).unwrap();
     assert!(r2["money"].is_string() && r2["goods"].is_string(), "{r2}");

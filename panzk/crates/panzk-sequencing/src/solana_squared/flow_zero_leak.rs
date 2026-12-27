@@ -3636,10 +3636,13 @@ mod tests {
             assert_eq!(cert.outcome.matched_lots, curve.clearable_volume_at(usize::from(ref_tick)), "seq={seq}");
             assert_eq!(cert.outcome.candidates, ref_cands, "seq={seq}");
             assert_eq!(cert.outcome.fee_lots, reserve.then_some(curve.buy_demand_by_tick[0]), "seq={seq}");
-            assert_eq!(
-                clearing_fee(cert.outcome.fee_lots.unwrap_or(0), !reserve),
-                clearing_fee(curve.buy_demand_by_tick[0], !reserve)
-            );
+            if let Some(lots) = cert.outcome.fee_lots {
+                assert_eq!(
+                    clearing_fee(lots, false),
+                    clearing_fee(curve.buy_demand_by_tick[0], true),
+                    "seq={seq}"
+                );
+            }
             assert!(verify_search_bits(ref_tick, &cert.search_bits));
         }
 

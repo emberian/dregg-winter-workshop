@@ -100,10 +100,19 @@ fn private_orders_beside_venue_trades_are_made_again_and_settle() {
     let trades = |a: &Assembled| a.proofs.iter().filter(|p| matches!(p, Proof::Mosaic(_))).count();
 
     // All that the vault has when it is opened, in the order in which it comes (`cli::bootstrap_l1`).
+    // `bootstrap_l1` submits genesis deposits with default `refund_to: None` -> payer key (`028589af1c`).
+    let payer_back = {
+        use solana_signer::Signer as _;
+        crate::config::load_solana_keypair(made.keys_dir.join("payer.key")).unwrap().pubkey().to_bytes()
+    };
     let mut begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
     begins.extend(m.genesis_markets.as_ref().map(|g| g.deposits().unwrap()).into_iter().flatten());
     begins.extend(m.genesis_agent.as_ref().map(|a| a.deposit()).transpose().unwrap());
-    let a = t.batch(&begins, vec![], &[]);
+    let genesis_entries: Vec<Entry> = begins.iter().map(|(to, n)| Entry {
+        of: Deposit { back: payer_back, ..Deposit::value(*n, solana_key(to)) },
+        brings: vec![],
+    }).collect();
+    let a = t.take(genesis_entries, vec![], &[]);
     let mut settled = vec![proved(&m, &t.member, a, false)];
     let mut who: Vec<Trader> = (0..10).map(Trader::new).collect();
     let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();

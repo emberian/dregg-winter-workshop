@@ -53,6 +53,11 @@ fn settle_trades(bounded: bool) {
     let at = [0, 1].map(|i| home_of(&keys[i].vk(), None, &PLAIN, 0));
 
     // Batch 0: genesis pool + venue deposits (in exact bootstrap order) and create both trader accounts.
+    // `bootstrap_l1` submits genesis deposits with default `refund_to: None` -> payer key (`028589af1c`).
+    let payer_back = {
+        use solana_signer::Signer as _;
+        crate::config::load_solana_keypair(made.keys_dir.join("payer.key")).unwrap().pubkey().to_bytes()
+    };
     let mut deposits0: Vec<([u8; 32], u64)> = m
         .genesis_pool
         .as_ref()
@@ -63,8 +68,13 @@ fn settle_trades(bounded: bool) {
         .map(|(k, n)| (k[..32].try_into().unwrap(), *n))
         .collect();
     deposits0.extend(m.genesis_markets.as_ref().unwrap().deposits().unwrap());
+    deposits0.extend(m.genesis_agent.as_ref().map(|a| a.deposit()).transpose().unwrap());
+    let entries0: Vec<Entry> = deposits0.iter().map(|(to, n)| Entry {
+        of: Deposit { back: payer_back, ..Deposit::value(*n, solana_key(to)) },
+        brings: vec![],
+    }).collect();
     let create = |i: usize| MempoolAction::CreateAccount { vk: keys[i].vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };
-    let a0 = t.batch(&deposits0, vec![create(0), create(1)], &[]);
+    let a0 = t.take(entries0, vec![create(0), create(1)], &[]);
     assert!(a0.results.iter().all(Result::is_ok), "{:?}", a0.results);
     assert!(a0.batch.claims().is_empty());
 
