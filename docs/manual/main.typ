@@ -10,7 +10,7 @@
   #let navy = rgb("#14374c")
   #let sea = rgb("#16615a")
   #let tag(txt) = text(size: 9pt, weight: "bold", tracking: 0.10em, fill: sea, txt)
-  #grid(columns: (1fr, auto), tag[ARCHITECTURE AND PROTOCOLS], tag[24 DECEMBER 2026])
+  #grid(columns: (1fr, auto), tag[ARCHITECTURE AND PROTOCOLS], tag[26 DECEMBER 2026])
   #v(5pt)
   #line(length: 100%, stroke: 1pt + navy)
   #v(22pt)
@@ -51,9 +51,9 @@
   the work after another participant leaves.
 
   This edition is built around Solana², a ledger that settles on Solana by
-  proofs. It follows the responsibilities above through that ledger: how a
-  batch settles, who orders it, what stays hidden, how a verifier is
-  replaced, and who is paid when every operator is gone. Worked examples
+  proofs. It follows a batch through ordering and settlement, asks what
+  stays hidden, and examines how a verifier can be replaced and which
+  claims a holder can collect after every operator is gone. Worked examples
   identify the assumptions of each construction, the artifacts a reader
   can check and the costs that remain after verification.
   #v(1fr)

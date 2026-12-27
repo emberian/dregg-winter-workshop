@@ -45,7 +45,7 @@ book has a particular observer.
 
 == The machine and its interfaces
 
-A participant has a private execution environment called a *Lair*.
+In the design, a participant has a private execution environment called a *Lair*.
 It stores objects and controls which operations can cross its boundary.
 A capability names authority to perform a particular action. Bob can
 hold a capability to withdraw the stipend while having no authority to
@@ -96,20 +96,20 @@ proof can enforce those choices once they have been made explicit.
 
 == What runs today <overview-runs>
 
-The book develops a computer. One part of it is a network that anybody can use: *Solana²*, a ledger that settles on Solana. A vault program there holds the funds and one state root. Payments run in batches. On the public Devnet network the vault takes the state after a batch only with a proof that it checks itself. Around it are a wallet, an explorer, a faucet and a node that anybody can start.
+The book develops a computer. One part of it is *Solana²*, a ledger that settles on Solana. A vault program there holds the funds and one state root. Payments run in batches. The public Devnet network has a wallet, an explorer and a faucet. To follow it, use a node that reads that network's batch format.
 
-It carries the three questions into practice. *Validity* is the batch's proof. *Ordering* is a sequencer and a committee, or producers drawn by stake. *Recovery* is the rule that a vault whose operators are gone pays everybody out of its last settled state, to whoever still has that state's data.
+Consider the Devnet vault recorded in `docs/notes/solana-squared-devnet.md`. *Validity* comes from a proof checked by the Rust vault. *Ordering* takes a sequencer and signatures from three of four committee members. *Recovery* takes work. Once the vault freezes, Bob must show the path to his account under the last settled root. For an account under a one-time key he must also authorize the destination. The person who kept a copy of the ledger can supply the path.
 
 #manual-table(
   (92pt, 1fr, 1fr),
   [*Standing*], [*What*], [*Where*],
-  [Runs on Devnet], [Accounts under one-time hash keys; batches settled by a proof that Solana checks; deposits, exits, reads from other Solana programs.], [#link(<ch-dreggfi>)[Chapter 8], #link(<ch-operations>)[Chapter 22]],
-  [Runs on one machine, with tests], [Producers drawn by stake, sealed orders, shielded offers against a public pool, programs' accounts that cross and come home, child ledgers, treasuries and contracts that change their circuit on a proof, agents that nobody has the key of.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-custody>)[12], #link(<ch-poa>)[15]],
-  [Proved, not deployed], [A vault program whose bytes are proved; the last proof; steps across ledgers; accounts whose whole verifier can be replaced.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-poa>)[15]],
-  [Research], [Confidential and distributed inference, lattice payment channels, much of the recursion.], [Chapters #link(<ch-interchain>)[10], #link(<ch-dreggference>)[13], #link(<ch-confidential-tensors>)[14], #link(<ch-recursion>)[18]],
+  [Devnet, December 2026], [One-time hash keys, deposits and exits. Other Solana programs can ask the vault to check an account under its settled root.], [#link(<ch-dreggfi>)[Chapter 8], #link(<ch-operations>)[Chapter 22]],
+  [Separate local tests], [Producers drawn by stake, sealed orders, shielded offers against a public pool, accounts that cross into a child ledger and come home, a treasury that changes its circuit on a proof, agents that nobody has the key of.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-custody>)[12], #link(<ch-poa>)[15]],
+  [Lean results], [Runs of an emitted vault against its source, checks of the last proof under stated machine assumptions, agreement across ledgers given a safe arbiter and unanimity, and migrations between two example verifiers.], [Chapters #link(<ch-zolean>)[7], #link(<ch-dreggfi>)[8], #link(<ch-poa>)[15]],
+  [Research], [Confidential and distributed inference, lattice payment channels and recursive payment histories.], [Chapters #link(<ch-interchain>)[10], #link(<ch-dreggference>)[13], #link(<ch-confidential-tensors>)[14], #link(<ch-recursion>)[18]],
 )
 
-The Devnet network has one operator, who holds every committee key and can replace the vault's program. Its SOL has no value and nobody outside has audited it. The rest of the book is about what would have to be true for that sentence not to matter.
+One operator holds every committee key on that network and can replace its vault program. Its SOL has no value. The project reports no outside audit. The rest of the book is about what it would take to depend less on that operator.
 
 == Following one turn end to end <treasury-turn>
 
@@ -157,8 +157,8 @@ fresh wallet, find the output, check that it is unspent and exercise the
 withdrawal after Alice has gone.
 
 #counterexample-box("A completed call can still leave Bob unpaid")[
-  In a local delegated-settlement experiment the host recovered the original
-  receipt for 350 units and refused another use of the approval. The payee's
+  In the local run in `docs/notes/personal-log.md`, an auditor recovered the
+  receipt for 350 units. The host refused another use of the approval. The payee's
   vault nevertheless held zero. The experiment had established a tab entry.
   An independent collection path still had to move value to the payee.
   Compare the later funded service exercise in #link(<ch-purchase>)[Chapter 21].
@@ -188,8 +188,8 @@ claim with its scope.
   [Service observation], [An endpoint answered, or a particular job completed.], [Could a new participant complete the job after a restart?],
 )
 
-A *profile* names a specific choice of proof parameters. `Everyday80`,
-`Standard128` and `Qrom148` refer to different choices. The transparent
+A *profile* names a specific choice of proof parameters. The binary
+prover's `BinZkProfile` includes `Everyday80`, `Standard128` and `Qrom148`. The transparent
 recursive payment experiment, the experimental S03 browser construction
 and verification of external chains have their own assumptions. No one
 profile describes the whole computer. In particular, verifying a
