@@ -9,7 +9,7 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { base58 as address58 } from "../src/wire.ts";
 
 const h = n => "11".repeat(n), ME = "22".repeat(32), HERE = "33".repeat(32), PAID = "05".repeat(32);
-const network = { name: "Test", rpc: "http://127.0.0.1:1", sequencer: "http://127.0.0.1:2", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), solana: h(50), programs: [], oneTime: false, notes: false };
+const network = { name: "Test", rpc: "http://127.0.0.1:1", sequencer: "http://127.0.0.1:2", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), solana: h(50), programs: [], oneTime: true, notes: false };
 const base58 = "LbUiWL3xVV8hTFYBVdbTNrpDo41NKS6o3LHHuDzjfcY";      // PAID, as people write it
 
 /** A wallet with a list of its own, before a node of `net.batches` batches, each with the exits of `net.exits`. While `net.down`, the node answers nothing. */
@@ -46,34 +46,9 @@ function played(net, list = []) {
 }
 const pays = lamports => ({ recipient_hex: PAID, lamports: String(lamports), kind: 0, what_hex: "" });
 
-test("the private faucet and account creation enter the same open batch", { timeout: 3000 }, async () => {
-  const { wallet, ledger } = played({ batches: 4 });
-  wallet.receive = async () => "aa";
-  const normal = fetch, requests = [], close = Promise.withResolvers();
-  globalThis.fetch = async (url, init) => {
-    const path = new URL(url).pathname;
-    if (path === "/next") return Response.json({ ok: { slot: "9", seq: "3" } });
-    if (path === "/faucet" || path === "/submit") {
-      requests.push([path, JSON.parse(init.body)]);
-      // Neither POST returns until BOTH have reached the sequencer.
-      if (requests.length === 2) close.resolve();
-      await close.promise;
-    }
-    return normal(url, init);
-  };
-  let opened = 0;
-  const result = await ledger.openAndFund(() => opened++);
-  assert.equal(opened, 1);
-  assert.equal(result.seq, "3");
-  assert.equal(requests.length, 2);
-  assert.equal(Object.fromEntries(requests)["/submit"].kind, "create_account");
-  assert.deepEqual(Object.fromEntries(requests)["/faucet"], { address: "aa" });
-  assert.deepEqual((await ledger.activity()).map(e => [e.status, e.seq]), [["done", "3"], ["done", "3"]]);
-});
-
 test("a refused faucet does not erase or retry account creation", async () => {
   const { wallet, ledger } = played({ batches: 4 });
-  wallet.receive = async () => "aa";
+  wallet.madeOneTime = async () => {};
   const normal = fetch, posts = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
@@ -87,24 +62,6 @@ test("a refused faucet does not erase or retry account creation", async () => {
   assert.equal(opened, true);
   assert.deepEqual(posts.sort(), ["/faucet", "/submit"]);
   assert.deepEqual((await ledger.activity()).map(e => e.status).sort(), ["done", "failed"]);
-});
-
-test("opening again after a lost note payment reply retries only the missing account", async () => {
-  const { wallet, ledger } = played({ batches: 4 });
-  wallet.receive = async () => "aa";
-  const normal = fetch;
-  let submissions = 0, payments = 0;
-  globalThis.fetch = async (url, init) => {
-    const path = new URL(url).pathname;
-    if (path === "/next") return Response.json({ ok: { slot: "9", seq: "3" } });
-    if (path === "/submit" && ++submissions === 1) return Response.json({ error: "refused" });
-    if (path === "/faucet") { ++payments; throw new TypeError("reply lost"); }
-    return normal(url, init);
-  };
-  await assert.rejects(ledger.openAndFund(() => assert.fail()), /refused/);
-  const reopened = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
-  assert.equal((await reopened.openAndFund(() => {})).seq, "3");
-  assert.deepEqual([submissions, payments], [2, 1]);
 });
 
 test("the SOL faucet waits for a verified keyed account", async () => {
@@ -127,33 +84,6 @@ test("the SOL faucet waits for a verified keyed account", async () => {
   const call = wallet.core.call;
   wallet.core.call = r => r.verifyAccount && funded ? { ...call(r), lamports: "9000001", seq: "4" } : call(r);
   assert.equal((await ledger.openAndFund(() => { opened = true; })).signature, "tx");
-});
-
-test("a withdrawal whose answer was lost is found, and its payout can be claimed", async () => {
-  const net = { batches: 4, exits: {} };
-  net.onTaken = () => { net.down = true; net.exits[4] = [pays(7), pays(1_000_000)]; };
-  const { ledger, store } = played(net);
-  await assert.rejects(ledger.withdraw(1_000_000n, base58));
-  assert.ok(net.taken, "the node had it");
-  const [lost] = store.get("activity");
-  assert.deepEqual([lost.status, lost.leaving.to, lost.leaving.lamports, lost.leaving.from], ["unconfirmed", PAID, "1000000", "4"]);
-
-  net.down = false; net.batches = 6;
-  const { exits } = await ledger.overview();
-  assert.deepEqual(exits.map(e => [e.seq, e.to, e.lamports, e.claimed]), [["4", PAID, "1000000", false]]);
-  const [found] = store.get("activity");
-  assert.deepEqual([found.status, found.exit.index, "leaving" in found && found.leaving !== undefined], ["done", 1, false]);
-});
-
-test("a withdrawal is signed again when another batch closed first, as one transaction, and is paid once", async () => {
-  const net = { batches: 4, exits: {}, refuses: ["claim 0: the key's signature", "it may have run: the other producers have it as well. Look at the account before it is signed again. Here it is refused: claim 0: the key's signature"] };
-  net.onTaken = () => { net.batches++; net.exits[net.batches - 1] = [pays(1_000_000)]; };
-  const { ledger, wallet, store } = played(net), asked = [];
-  wallet.approve = async r => { asked.push(r.leg); return { signature: "aa" }; };
-  assert.equal((await ledger.withdraw(1_000_000n, base58)).exit.lamports, "1000000");
-  assert.deepEqual(asked.map(l => [l.slot, l.nonce]), [["10", "1"], ["11", "1"], ["12", "1"]]);
-  assert.equal(new Set(asked.map(l => l.tx.step.salt)).size, 1);
-  assert.equal(store.get("activity").length, 1);
 });
 
 test("one that the node never took is let go after the batches that could have it", async () => {
@@ -414,6 +344,16 @@ test("two networks where the account stands at the same nonce get links of two s
     lists.push(ana.store.get("link")); seeds.push(ana.store.get("activity")[0].link.seed);
   }
   assert.notEqual(seeds[0], seeds[1]);
+});
+
+test("a withdrawal whose answer was lost is found, and its payout can be claimed", async () => {
+  const { net, wallet, done } = network1(), ana = wallet("ana", ANA);
+  net.accounts.set(ANA, { nonce: 3, lamports: 1e9 }); net.balance = 5_000_000;
+  net.takes = () => { const seq = done(net.signed, 1_000_000); net.exits = { [seq]: [pays(7), pays(1_000_000)] }; return { dies: true }; };
+  assert.deepEqual((({ to, lamports, index, claimed }) => [to, lamports, index, claimed])((await ana.ledger.withdraw(1_000_000n, base58)).exit), [PAID, "1000000", 1, false]);
+  assert.equal(net.sent.length, 1, "it is not sent a second time");
+  const [found] = ana.store.get("activity");
+  assert.deepEqual([found.status, found.exit.index, found.leaving], ["done", 1, undefined]);
 });
 
 test("a small withdrawal goes to an address that has SOL, and to no empty one", async () => {
@@ -751,7 +691,6 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
 
   // Every unproved venue is rejected BEFORE wallet.approve is ever called on proved: true.
   const blocked = setup(true, { pool: "unproved", clmm: "unproved", book: "unproved", ladder: "unproved", hall: "unproved", contract: "unproved" });
-  await assert.rejects(blocked.ledger.order(false, 100n, 1n), /Refusing to submit to cpmm/);
   await assert.rejects(blocked.ledger.trade(null, false, 100n, 1n), /Refusing to submit to clmm/);
   await assert.rejects(blocked.ledger.trade(bookAddr, false, 100n, 1n), /Refusing to submit to orderbook/);
   await assert.rejects(blocked.ledger.sweep(1n, 10n), /Refusing to submit to darkLadder/);
@@ -761,7 +700,6 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
   assert.equal(blocked.approvals(), 0, "refused venues must never reach wallet.approve");
   for (const mode of ["circuit_checked", undefined]) {
     const beside = setup(true, { pool: mode, clmm: mode, book: mode, ladder: mode, hall: mode, contract: mode });
-    await assert.rejects(beside.ledger.order(false, 100n, 1n), /Refusing to submit to cpmm/);
     await assert.rejects(beside.ledger.trade(null, false, 100n, 1n), /Refusing to submit to clmm/);
     await assert.rejects(beside.ledger.trade(bookAddr, false, 100n, 1n), /Refusing to submit to orderbook/);
     await assert.rejects(beside.ledger.sweep(1n, 10n), /Refusing to submit to darkLadder/);

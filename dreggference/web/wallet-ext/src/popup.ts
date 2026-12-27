@@ -141,31 +141,29 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
       }));
     }
     list.replaceChildren(...o.activity.slice(0, 8).map(e => el("li", e.status, el("strong", "", e.title), el("span", "quiet", (e.status === "working" ? " under way" : e.status === "failed" ? " not done" : " done") + (e.seq === undefined ? "" : ", batch " + e.seq)), el("p", "", e.detail))));
-    const none = a === null, plain = !!a && "held" in a && (a.plain || a.held !== null);
-    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [order, !none && !plain && has.has("order")], [withdraw, !none], [give, !none]] as const) e.hidden = !on;
-    for (const e of [faucet, swap, order]) if (!pool) e.hidden = true;
-    if (n.oneTime) faucet.hidden = none;
+    const none = a === null;
+    for (const [e, on] of [[opening, none], [deposit, !none || solanaToo], [withdraw, !none], [give, !none]] as const) e.hidden = !on;
+    if (!pool) swap.hidden = true;
+    faucet.hidden = none;
   };
   /** The least that is taken: 1 % under what the pool pays now. */
-  const least = async (sell: boolean, amount: string, privateFlow: boolean) => String(BigInt(await send({ do: "quote", sell, amount, privateFlow }) as string) * 99n / 100n);
-  const [way, sells] = side("way"), [way2, sells2] = side("orderWay");
-  const gives = text("Amount: SOL, or units of the asset", "amount"), giveOpen = text("Amount: SOL, or units of the asset", "orderAmount"), out = text("SOL", "exitAmount"), to = text("To the Solana address", "exitTo", account.address);
+  const least = async (sell: boolean, amount: string) => String(BigInt(await send({ do: "quote", sell, amount, privateFlow: true }) as string) * 99n / 100n);
+  const [way, sells] = side("way");
+  const gives = text("Amount: SOL, or units of the asset", "amount"), out = text("SOL", "exitAmount"), to = text("To the Solana address", "exitTo", account.address);
   const put = text("SOL", "depositAmount"), take = text("SOL", "withdrawAmount");
   const amount = (i: HTMLInputElement, sell: boolean) => units(i.value, sell ? 0 : 9);
   const keeper = field("Let a keeper collect for me", "checkbox", "useKeeper");
   const kept = "By default, return to this wallet after clearing to collect both notes. A keeper can collect while you are away and reads your side, size and limit. The batch sum is public either way.";
   const shared = "This network takes no private order without its terms: every producer reads your side, size and limit. Tick the box to agree. The batch that clears the order pays you.";
   const disclosure = el("p", "quiet", kept);
-  const trade = (what: "swap" | "order", i: HTMLInputElement, sell: () => boolean) => async () => { const n = amount(i, sell()); return { do: what, sell: sell(), amount: n, useKeeper: what === "swap" && keeper[1].checked, least: await least(sell(), n, what === "swap") }; };
-  const faucet = act(n.oneTime ? "Test SOL, once for each account" : "Test notes", [], n.oneTime ? "Get test SOL" : "Get test notes", async () => ({ do: "faucet" }), refresh);
-  const swap = act("Swap a private note", [[way, gives[1]], gives, keeper, [disclosure, keeper[1]]], "Swap", trade("swap", gives[1], sells), refresh);
+  const trade = async () => { const n = amount(gives[1], sells()); return { do: "swap", sell: sells(), amount: n, useKeeper: keeper[1].checked, least: await least(sells(), n) }; };
+  const faucet = act("Test SOL, once for each account", [], "Get test SOL", async () => ({ do: "faucet" }), refresh);
+  const swap = act("Swap a private note", [[way, gives[1]], gives, keeper, [disclosure, keeper[1]]], "Swap", trade, refresh);
   const exit = act("Take a private note out", [out, to], "Exit to Solana", async () => ({ do: "exit", address: to[1].value, amount: units(out[1].value, 9) }), refresh);
   const opening = act("Open a public account", [], "Open the account", async () => ({ do: "open" }), refresh);
   const deposit = act("Bring SOL from Solana", [put, ...solanaToo ? [[el("p", "quiet", "With no public account open, this makes a Solana account at your address there, for messages to the network's programs. The address has room for one of the two."), put[1]] as [HTMLElement, HTMLInputElement]] : []], "Deposit", async () => ({ do: "deposit", amount: units(put[1].value, 9) }), refresh);
-  const order = act("Order in the open", [[way2, giveOpen[1]], giveOpen], "Order", trade("order", giveOpen[1], sells2), refresh);
   const home = text("To the Solana address", "withdrawTo", account.address);
-  // Where accounts are under other keys than one-time ones, one that is a Solana account goes home to its own address.
-  const withdraw = act("Take SOL back to Solana", n.oneTime ? [take, home] : [take], "Withdraw", async () => ({ do: "withdraw", amount: units(take[1].value, 9), ...n.oneTime ? { address: home[1].value } : {} }), refresh);
+  const withdraw = act("Take SOL back to Solana", [take, home], "Withdraw", async () => ({ do: "withdraw", amount: units(take[1].value, 9), address: home[1].value }), refresh);
   const sum = text("SOL", "giveAmount"), found_ = text("The link, or the code at its end", "link");
   const give = act("Send by link", [sum], "Make the link", async () => ({ do: "give", amount: units(sum[1].value, 9) }), refresh);
   const grab = act("Take a payment", [found_], "Take it", async () => { const seed = found_[1].value.trim().match(/[0-9a-f]{64}(?=\/[0-9a-f]{8}$|$)/)?.[0]; if (!seed) throw new Error("That is no payment link."); return { do: "take", seed }; }, refresh);
@@ -181,11 +179,11 @@ function ledger(account: Account, n: Network): { panel: HTMLElement; refresh: ()
     } catch (e) { found.replaceChildren(...row("Not found out", said(e), "danger")); }
   })), found);
   const timer = setInterval(() => { if (!root.contains(facts)) clearInterval(timer); else if (last && document.visibilityState === "visible") void refresh(); }, 4000);
-  return { refresh, panel: el("div", "ledger", facts, problem, ...n.oneTime ? [faucet, give, grab, links] : [],
+  return { refresh, panel: el("div", "ledger", facts, problem, faucet, give, grab, links,
     ...has.has("notes") ? [el("h2", "", "Private notes"), notes, claims] : [], exits,
-    ...has.has("notes") ? [el("details", "", el("summary", "", n.oneTime ? "Private notes: swap, send to Solana" : "Private notes: receive, swap, send to Solana"), ...n.oneTime ? [] : [faucet], swap, exit)] : [],
-    el("details", "", el("summary", "", has.has("order") ? "In the open: deposit, order, withdraw" : "Open an account, add SOL, withdraw"),
-      el("p", "quiet", "If this network stops for good, SOL in your account and private notes can leave only by a command and with the wallet's recovery code. SOL at a Solana address needs that address's own key. A payment link that nobody has claimed can't leave."), opening, deposit, order, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
+    ...has.has("notes") ? [el("details", "", el("summary", "", "Private notes: swap, send to Solana"), swap, exit)] : [],
+    el("details", "", el("summary", "", "Open an account, add SOL, withdraw"),
+      el("p", "quiet", "If this network stops for good, SOL in your account and private notes can leave only by a command and with the wallet's recovery code. SOL at a Solana address needs that address's own key. A payment link that nobody has claimed can't leave."), opening, deposit, withdraw), el("details", "", el("summary", "", "Accounts that cross"), crossing), el("h2", "", "Activity"), list) };
 }
 
 /** What the wallet keeps of each credential. Here it is shown to its holder, whole but for the blinding factor. */

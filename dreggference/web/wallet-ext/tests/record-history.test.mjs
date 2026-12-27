@@ -72,7 +72,7 @@ test("one public standings request verifies each account and keeps results in ma
       if (r.verifyAccount) return { under: r.verifyAccount.account.opening };
       assert.fail("unexpected call");
     } },
-    claims: async of => of.records,
+    claims: async of => of.records, oneTimeKey: async () => "key",
   };
   globalThis.fetch = async (url, init) => {
     calls.push([new URL(url).pathname, JSON.parse(init.body)]);

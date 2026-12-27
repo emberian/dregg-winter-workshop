@@ -692,7 +692,7 @@ function Inclusion(p: { chain: Chain; session: Session }) {
         throw new Error("The committee endpoint belongs to another network.");
       url = remote.url;
     }
-    const account = await ledger.dealsAt();
+    const account = await ledger.here();
     const had = await p.session.find("@" + handle);
     if (had) throw new Error(had.account === account ? "This handle already pays your wallet." : "That handle is taken.");
     if (!current()) return;
