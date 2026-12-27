@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.ShieldedFlowFrozenExit
-import PanZk.Zkvm.SolanaSquaredBook.StepWindOut
+import PanZk.Zkvm.FrozenVenueRights
 
 /-!
 # Everything that leaves a frozen vault of seven instructions
@@ -15,6 +15,8 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 * the account of a program that came down goes to its own address (`Pays.guest`);
 * an account that holds for others under a key that nobody opens as its own, as that of a ledger inside this one, pays shares: an account of the ledger below leaves by what its own kind asks there (`Pays.share`). The vault does not compare
   the shares of one account with its lamports; the program that writes the receipts counts them (`EscapeItem.counted`), and `Left.cons`'s `room` is that count: the receipts written are at least those paid;
+* a registered DRGRIGHT cell leaves as a share of its issuer (Pays.right). The signer claims the whole balance or the pool spends a note. Covers pay what was posted, ladder bins their sales, venue cohorts their native share and dealer legs
+  their market payout. The issuer must cover the book. The two cell counts bound units and the issuer count bounds lamports (FrozenVenueRights.bounded, FrozenVenueRights.all_fit);
 * an account of private notes is a pot: a note and the money of a cleared order leave each under its own id (`Pays.pot`), and the account itself never does (`a_pot_is_no_item`).
 
 **What the vault holds covers all of them together** (`frozen_vault_covers_every_item`): after any payments, what every account still has and every entry that no batch took are at most the reserve, from which the lamports of settled
@@ -24,7 +26,7 @@ exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_pai
 **A part, and the rest.** An id is used once, so what the last step leaves in an account stays in the vault. It is the holder that says so: `a_step_is_not_the_last` has that the word signed for a step on the way is not that of a last one, so
 nobody can end the account of another with less than its holder asked for. Each step is an update that the treasury's circuit admits, or a leg that the account's floor allows (`every_leg_keeps_the_floor`).
 
-**Not everybody is paid.** There is no receipt out of a market, a venue, a dealer, a cover, an order book, a pool, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
+**Not everybody is paid.** There is no receipt out of a market, a venue without a priced native right, an order book, a pool, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
 account "still has" in the theorem, and stay in the vault. A share needs `room`: whoever is in a ledger whose accounts have more than is held for it may come too late.
 
 What an accepted run of the program says is taken here as `Pays`; that the emitted program asks for all of it is read off its text and not proved.
@@ -184,6 +186,19 @@ def Pot.Broken (Q' : NotesAsked) (d : Nat) (P : Pot) : Prop :=
     (∃ j : PanZk.Pool.FlowKeeperSettle.Order, TraceCollision (x.order.queries P.market ++ j.queries P.market)) ∨
       ∃ z : PanZk.Pool.FlowKeeperSettle.Opened, TraceCollision [z.query, (legNote P.market x.clear x.order false).query]
 
+/-- A signer of the whole cell, or the proof of one note of that asset in the holder pool.
+The share is identified by the full right and owner, or by the note's nullifier. -/
+inductive RightOwner (H : Comp) (Q : Asked) (N : Native M) (signed : Dg → Prop)
+    (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) (c : StepWindOut.Claim) : Dg → Dg → Prop where
+  | publicCell (pk m cm pt : Dg) (sig : signed pk) (tag : m.a = tagPlain)
+      (opens : Opens H Q root (slotOf c.holder.owner) [c.holder.owner, N.vk (.signer (wide pk)), m, Dg.zero, cm, pt])
+      (whole : c.marks = []) : RightOwner H Q N signed Q' d pots root c c.holder.vk c.holder.owner
+  | note (P : Pot) (mem : P ∈ pots) (owner : P.key = c.holder.owner) (x : Input d P.scope)
+      (hashed : x.Hashed Q') (asset : x.asset = [c.holder.vk.a, 0#64, 0#64, 0#64])
+      (amount : x.value.toNat = c.units) (known : x.anchor ∈ P.notes.anchors) (free : x.nf ∉ P.notes.spent)
+      (nf : Dg) (mark : x.nf = [nf.a, nf.b, nf.c, nf.d]) (one : c.marks = [(2, nf)]) :
+      RightOwner H Q N signed Q' d pots root c Dg.zero nf
+
 /-- **What there is a receipt for** under the settled root: an item, the place of the account that its lamports are of, who is paid, and how many. -/
 inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) : Item → Nat → Dg → Nat → Prop where
   | account (k x m a b c to : Dg) (n : Nat) (opens : Opens H Q root (slotOf k) [k, x, m, a, b, c]) (shows_ : Shows H Q N vault signed onTime [k, x, m, a, b, c] to n) (some_ : 0 < n) (fits : n ≤ lamportsOf [k, x, m, a, b, c]) :
@@ -193,7 +208,35 @@ inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg �
   | share (i x m fl cm pt nm st k to : Dg) (us : List (List Dg × Nat)) (q R : List Dg) (place : Nat) (here : place = slotOf i) (n : Nat) (inst : Opens H Q root (slotOf i) [i, x, m, fl, cm, pt]) (keyed : Keyed m) (holder : holds x)
       (nested : Nested H Q [i] (nameBelow H vault i) cm us q nm st) (opens : Opens H Q st (slotOf k) R) (shows_ : Shows H Q N nm signed onTime R to n) (some_ : 0 < n) (fits : n ≤ lamportsOf R) :
       Pays H Q N vault signed onTime holds Q' d pots root (.share nm k) place to n
+  | right (i x m fl cm pt nm k : Dg) (place : Nat) (here : place = slotOf i)
+      (inst : Opens H Q root (slotOf i) [i, x, m, fl, cm, pt]) (keyed : Keyed m) (holder : holds x)
+      (c : StepWindOut.Claim) (used retired debt : Nat) (counts : FrozenVenueRights.Counts H Q root i c used retired debt)
+      (owner : RightOwner H Q N signed Q' d pots root c nm k)
+      (price : FrozenVenueRights.Price)
+      (quoted : c.pay = price.worth c.units) (rich : price.worth debt ≤ lamportsOf [i, x, m, fl, cm, pt]) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share nm k) place c.to c.pay
   | pot (P : Pot) (mem : P ∈ pots) (i : Within) (place : Nat) (here : place = slotOf P.key) (to : Dg) (n : Nat) (pays : P.Pays Q' d i n) (some_ : 0 < n) : Pays H Q N vault signed onTime holds Q' d pots root (.pot P.key i) place to n
+
+namespace PublicRight
+open StepWindOut.Example
+
+def signerReader : Native Nat := { reader with vk := fun _ => tag 71 }
+
+/-- The venue owes ten units, four of them to the signer, at one lamport
+per unit. The example opens the settled accounts and both cells. -/
+theorem paid : Pays comp asked signerReader (tag 90) (· = tag 11) (fun _ => False) (· = tag 70)
+    (fun _ _ => False) 0 [] StepWindOut.Example.root (.share right aliceKey) (slotOf venueKey) (tag 801) 4 := by
+  have v := account_opens sound under (e := (wide venueKey, .vk venueAcc)) (.head _)
+  have a := account_opens sound under (e := (wide aliceKey, .vk aliceAcc)) (.tail _ (.head _))
+  dsimp only [enc, venueAcc, aliceAcc] at v a
+  simp only [slot_wide, nar_wide] at v a
+  refine Pays.right (holds := fun x => x = tag 70) (signed := fun x => x = tag 11) venueKey (tag 70) ⟨tagPlain, 1#64, 0#64, 0#64⟩ Dg.zero Dg.zero
+    ⟨1#64, 10#64, 0#64, 0#64⟩ right aliceKey _ rfl v (.inl rfl) rfl ofAlice 0 0 10
+    FrozenVenueRights.Worked.both.1 ?_ (.dealer 1 1) (by decide) (by decide)
+  exact .publicCell (tag 11) ⟨tagPlain, 1#64, 0#64, 0#64⟩ Dg.zero Dg.zero rfl rfl a rfl
+
+#assert_std_axioms paid
+end PublicRight
 
 /-- One payment of the vault's. -/
 structure Paid where
@@ -357,6 +400,8 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       · have t := lamportsOf_enc (k := e.1) (good.accounts e he)
         rw [q] at t; simp only [lamportsOf, true_or, ite_true] at t; show l'.toNat ≤ _; omega
     | share i x m fl cm pt nm st k _ us q R _ here _ inst keyed holder nested opens shows_ some_ fits =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
+    | right i x m fl cm pt nm k _ here inst keyed holder c used retired debt counts owner price quoted rich =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | pot P mP i _ here _ _ pays some_ =>
       replace here : place = slotOf P.key := here
