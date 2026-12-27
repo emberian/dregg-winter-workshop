@@ -77,6 +77,10 @@ choice! {
         /// Lamports into a private note of this wallet, in the network's account of such notes at `account`. With `order`, the nullifier of an order from another chain, it
         /// is the note that the order names ([`order_note`]).
         Shield { account: H32, order: Option<H32> },
+        /// A funded account pays the pool's token and any native change.
+        /// Both amounts are public and taken from the same port. An L1
+        /// deposit that was returned to its recovery key cannot fund this.
+        ShieldReturn { account: H32, asset: Num, tokens: Num },
     }
 }
 
@@ -148,6 +152,8 @@ record! {
         /// The last slot that it is good in: every batch up to that takes it, once.
         pub until: Num,
         pub paid: Option<Paid>,
+        /// Token credit first, then native change when present, in the order signed.
+        pub returned: Option<Vec<(Num, Paid)>>,
     }
 }
 
@@ -253,6 +259,8 @@ impl Update {
             What::Agent { agent, deed } => (5, [&agent.0[..], &deed.bytes(&[0; 50], self.lamports.0)].concat()),
             What::Fund { contract } => (3, contract.0.to_vec()),
             What::Earn { contract } => (4, contract.0.to_vec()),
+            What::ShieldReturn { account, asset, tokens } =>
+                (8, [&account.0[..], &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat()),
             What::Shield { account, order: None } => (6, account.0.to_vec()),
             What::Shield { account, order: Some(order) } => (7, [account.0, order.0].concat()),
         };
@@ -261,7 +269,14 @@ impl Update {
     }
 
     fn whole(&self) -> Result<i64, String> {
-        self.lamports.0.checked_add(self.fee.0).and_then(|n| i64::try_from(n).ok()).filter(|_| self.lamports.0 != 0).ok_or("not an amount".into())
+        match &self.what {
+            What::ShieldReturn { asset, tokens, .. } if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 >= 1 << 62 =>
+                return Err("A token payment needs a non-native asset and a positive amount below the ledger limit.".into()),
+            What::ShieldReturn { .. } => {}
+            _ if self.lamports.0 == 0 => return Err("not an amount".into()),
+            _ => {}
+        }
+        self.lamports.0.checked_add(self.fee.0).and_then(|n| i64::try_from(n).ok()).ok_or("not an amount".into())
     }
 
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>), String> {
@@ -296,6 +311,15 @@ impl Update {
             What::Earn { contract } => (
                 "Be paid",
                 vec![effect(Level::Receive, "Receives", n), info("From", account(&solana_key(&contract.0), &me.public_key.0))],
+            ),
+            What::ShieldReturn { account: at, asset, tokens } => (
+                "Pay tokens and any native change into private notes",
+                vec![
+                    effect(Level::Pay, "Pays from your ledger balance", format!("{} units of asset {} and {}", tokens.0, asset.0, n)),
+                    fee,
+                    info("Private notes are held by", account(&solana_key(&at.0), &me.public_key.0)),
+                    warn("Public amounts", "The ledger shows both payments. A refund on Solana does not credit this account."),
+                ],
             ),
             What::Shield { account: at, order } => (
                 if order.is_some() { "Pay an order's lamports into your private balance" } else { "Pay into your private balance" },
@@ -361,7 +385,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan.leg);
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } => None,
+            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -375,17 +399,36 @@ impl Update {
             What::Take { .. } => ([of_link(-all), Some(own(n))].into_iter().flatten().collect(), vec![]),
             What::Fund { .. } => (vec![own(-all)], vec![]),
             What::Earn { .. } => (vec![own(n)], vec![]),
-            What::Shield { .. } => (vec![own(-all)], vec![]),
+            What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
         let (mut salt, mut paid) = (self.salt(&short(&here)), None);
+        let (mut returned, mut token_moves) = (None, (0, 0));
         match &self.what {
             What::Fund { contract } => keys.push(short(&contract.0)),
             What::Earn { contract } => keys.insert(0, short(&contract.0)),
             What::Agent { agent, deed } => keys.insert(usize::from(deed.pays()), short(&agent.0)),
             // The note is a function of the request, so the same payment tried again is of the same note.
+            What::ShieldReturn { account, asset, tokens } => {
+                let count = if plan.change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
+                let mut made = Vec::new();
+                let mut payments = Vec::new();
+                for (id, amount) in [(asset.0, tokens.0), (0, self.lamports.0)] {
+                    if amount == 0 { continue; }
+                    let seed = notes.secret(b"return/payment", &[&vault, &self.salt.0, &self.shown(), &id.to_le_bytes()]);
+                    let index = notes.secret(b"return/address", &[&seed]);
+                    let to = notes.at(u64::from_le_bytes(index[..8].try_into().expect("8 bytes")));
+                    let (note, r) = pay_to(&to, id, amount, &seed)?;
+                    payments.push((Num(id), Paid { amount: Num(amount), owner: Hex(note.owner_root), salt: Hex(note.salt), record: notes.deposit(&vault, &note, r) }));
+                    made.push(note);
+                }
+                salt = shield_salt(&made, count);
+                keys.push(short(&account.0));
+                token_moves = (asset.0, (-(tokens.0 as i64)) as u64);
+                returned = Some(payments);
+            }
             What::Shield { account, order } => {
                 let (note, record) = match order {
                     Some(order) => order_note(notes, order, self.lamports.0)?,
@@ -401,7 +444,7 @@ impl Update {
         }
         let tx = step::tx_of(&salt, &exits, &keys);
         for g in &legs {
-            let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, 0, 0, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.until.0, 0]]);
+            let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, token_moves.0, token_moves.1, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.until.0, 0]]);
             let s = g.keys.sign(g.nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
             if !step::sig_ok(&g.keys.vk(), g.nonce, &digest, &s) {
                 return Err("The signature does not verify. Nothing was signed.".into());
@@ -409,6 +452,6 @@ impl Update {
             auth.push(Bytes(s.to_bytes_until(self.until.0)));
             uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
         }
-        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), until: self.until, paid })
+        Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), until: self.until, paid, returned })
     }
 }

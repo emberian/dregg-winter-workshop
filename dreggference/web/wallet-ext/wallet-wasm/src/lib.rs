@@ -21,6 +21,8 @@ pub mod credentials;
 pub mod custody;
 pub mod disclose;
 pub mod engine;
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/return_sweep.rs"]
+mod return_sweep;
 pub mod guardian;
 pub mod intent;
 pub mod keys;
@@ -161,7 +163,9 @@ choice! {
         SealL1 { pins: intent::Pins, key: json::Bytes, plaintext: json::Bytes, random: Hex<32> },
         /// The unsigned wire of a typed custody request.
         VaultTransaction { pins: intent::Pins, custody: Box<custody::Custody>, me: Option<Hex<32>> },
-        /// Commit the venue call in the blob to its return accounts and floor.
+        /// Check contiguous record bytes against pinned chain heads and a settled call. Returns the SPL recovery and optional native credit (key, amount).
+        ReadReturnSweep { from: Hex<32>, call_hash: Hex<32>, paid: json::Num, call: json::Bytes, first: json::Num, before: Hex<32>, after: Hex<32> },
+        /// Bind the return terms before computing the exit digest.
         BindReturnSweep { out_mint: Hex<32>, min_out: json::Num, stealth_out_recipient: Hex<32>, stealth_refund_recipient: Hex<32>, recovery: Hex<32> },
         /// Unsigned forward order. The blob is the 376-byte terms and route
         /// through the adapter. A zero timer chooses authenticated absence.
@@ -288,6 +292,13 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
             out(light::verify_published(&anchor.0, package, data)?)
         }
         Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
+        Call::ReadReturnSweep { from, call_hash, paid, call, first, before, after } => {
+            let r = return_sweep::Returned::read(&from.0, &call_hash.0, paid.0, &call.0, first.0, before.0, after.0, blob)
+                .ok_or("InvalidReturnRecords")?;
+            // The first amount exits to the L1 recovery key. The second can fund an Update::Shield.
+            out(((Hex(r.proceeds.refund_to), json::Num(r.proceeds.amount)),
+                r.change.map(|c| (Hex(c.l2_recipient), json::Num(c.amount)))))
+        }
         Call::BindReturnSweep { out_mint, min_out, stealth_out_recipient, stealth_refund_recipient, recovery } => {
             let sweep = dsig_solana_wire::bridge_vault::ReturnSweep {
                 out_mint: out_mint.0, min_out: min_out.0, stealth_out_recipient: stealth_out_recipient.0,

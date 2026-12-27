@@ -54,3 +54,71 @@ fn sweep_terms_are_part_of_the_exit_only() {
         assert_ne!(call_digest(&[8;32], &bound), call_digest(&[8;32], &other));
     }
 }
+
+#[test]
+fn read_sweep_checks_both_inbox_links() {
+    use dsig_solana_wire::{bridge_vault::*, keccak::HostKeccak256 as H, ledger_run::bytes};
+    use solana2_wallet::json::{hex, Hex, Num};
+    let terms = ReturnSweep { out_mint: [3; 32], min_out: 42, stealth_out_recipient: [4; 32], stealth_refund_recipient: [5; 32], recovery: [6; 32] };
+    let venue = [&[7u8;32][..], &[0,2], &[8;32], &[1], &[9;32], &[1], &[10,11]].concat();
+    let bound = terms.bind(&venue).unwrap();
+    let hash = bytes(&call_digest(&[8; 32], &bound));
+    let record = |seq, mint, amount, decimals, to, before| {
+        let mut r = InboxRecordV3 { seq, posted_slot: 20, mint, amount, decimals, l2_recipient: to, kind: INBOX_KIND_DEPOSIT,
+            refund_to: terms.recovery, payload_hash: inbox_payload_hash_v3(&H, &[]), chain: [0; 32] };
+        r.chain = inbox_chain_link_v3(&H, &before, seq, 20, &mint, amount, &terms.recovery, &to, r.kind, decimals, &r.payload_hash);
+        r
+    };
+    let out = record(1, terms.out_mint, 42, 6, terms.stealth_out_recipient, [0; 32]);
+    let change = |n| record(2, [0; 32], n, 0, terms.stealth_refund_recipient, out.chain);
+    let ask = |end: [u8; 32], data: &[u8]| {
+        let req = json!({"readReturnSweep":{"from":"08".repeat(32),"callHash":hex(&hash),"paid":"100","call":hex(&bound),
+            "first":"1","before":"00".repeat(32),"after":hex(&end)}});
+        call(req.to_string().as_bytes(), data).map(|v| <((Hex<32>,Num),Option<(Hex<32>,Num)>)>::read(&v).unwrap())
+    };
+    let data = |n| [out.header_to_bytes(), change(n).header_to_bytes()].concat();
+    assert!(ask(out.chain, &out.header_to_bytes()).unwrap().1.is_none());
+    let ((who, proceeds), refund) = ask(change(40).chain, &data(40)).unwrap();
+    let (to, amount) = refund.unwrap();
+    assert_eq!((who.0, proceeds.0, to.0, amount.0), (terms.recovery, 42, terms.stealth_refund_recipient, 40));
+    assert!(ask(change(40).chain, &out.header_to_bytes()).is_err());
+    for n in [0, 101] { assert!(ask(change(n).chain, &data(n)).is_err()); }
+    let mut bad = data(40);
+    bad[64] ^= 1;
+    assert!(ask(change(40).chain, &bad).is_err());
+}
+
+#[test]
+fn paired_shield_binds_and_opens_both_payments() {
+    use solana2_wallet::{open, json::hex};
+    let ask = |op: &str, input: serde_json::Value| {
+        let r = call(json!({op:input}).to_string().as_bytes(), &[])?;
+        serde_json::from_str::<serde_json::Value>(&r.to_string()).map_err(|e| e.to_string())
+    };
+    let pins = json!({"bridge":hex(&[97;32]),"vault":hex(&[8;32]),"chain":hex(&[11;50]),"instance":hex(&[10;32])});
+    let request = |asset: &str, tokens: &str, change: &str| json!({"update":{"nonce":"0",
+        "commitment":hex(&[&[1][..], &[0;49]].concat()),"lamports":change,"fee":"0",
+        "what":{"shieldReturn":{"account":hex(&[5;32]),"asset":asset,"tokens":tokens}},
+        "until":"4","salt":hex(&[1;32]),"signed":[]}});
+    for (i, change) in ["0", "40"].into_iter().enumerate() {
+        open(&mut [i as u8 + 7;32]);
+        let req = request("7","42",change);
+        let shown = ask("review", json!({"request":req,"pins":pins})).unwrap();
+        assert!(shown["refused"].is_null(), "{shown}");
+        let auth = |request| ask("authorize", json!({"request":request,"pins":pins,"shown":shown["shown"],"random":hex(&[7;32])}));
+        assert!(auth(request("8","42",change)).is_err());
+        assert!(auth(request("7","43",change)).is_err());
+        let signed = auth(req).unwrap();
+        let paid = signed["returned"].as_array().unwrap();
+        assert_eq!(paid.len(), i+1);
+        assert_eq!(paid[0][0], "7");
+        let records: Vec<_> = paid.iter().map(|p| &p[1]["record"]).collect();
+        let mine = ask("scan",json!({"records":records,"scope":hex(&[9;32])})).unwrap();
+        assert_eq!(mine.as_array().unwrap().len(), i+1);
+        assert_eq!(mine[0]["amount"],"42");
+        if i == 1 {
+            assert_eq!(mine[1]["amount"],"40");
+            assert_ne!(mine[0]["commitment"], mine[1]["commitment"]);
+        }
+    }
+}
