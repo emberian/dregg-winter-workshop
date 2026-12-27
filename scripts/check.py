@@ -943,7 +943,7 @@ def guard_cargo(src, argv, marker, seconds, shared=False):
     if not I.BOX and (BASE / "emit-remote.json").is_file():
         remote = json.loads((BASE / "emit-remote.json").read_text())
         settings += [f"EMIT_REMOTE={remote['store']}", f"EMIT_RSH={remote['rsh']}"]
-    return ["env", *settings, f"EMIT_BLOCKED={marker}", f"EMIT_LIMIT={max(1, min(120, int(seconds) - 5))}",
+    return ["env", *settings, f"EMIT_BLOCKED={marker}", f"EMIT_LIMIT={max(1, min(900, int(seconds) - 5))}",
             "bash", str(src / "scripts/emit-all"), *guard, "--", *cargo_args(shared, argv)]
 
 
