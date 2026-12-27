@@ -108,4 +108,35 @@ mod tests {
         assert!(policy.limits(native, &[native]).is_err());
         assert_ne!(policy.string(&[1]), policy.string(&[1, 0]));
     }
+
+    #[test]
+    fn reflected_budget_matches_the_complete_four_argument_goal() {
+        // Test environment numbering only. The deployer pins these constants.
+        let policy = SpendPolicy { environment: [0; 48], admits: 1, bits: [2, 3, 4], caps: [5, 6] };
+        let brain = Brain::letters();
+        let mut terms = Terms {
+            least: 1, reserve: 0, epoch_cap: 100, epoch_slots: 100, bounty: 0, room: 8, words: 8,
+            lapse: 50, delay: 20, asset_caps: vec![AssetCap { asset: 7, reserve: 10, epoch_cap: 16 }],
+            soon_vks: vec![], asks: None,
+        };
+        let ctor = |id| CodeTerm::Const(id, vec![]);
+        let app = |f, a| CodeTerm::App(Box::new(f), Box::new(a));
+        // Build the entire constructor term independently of SpendPolicy.
+        let bits = |bytes: &[u8]| (0..8 * bytes.len()).rev().fold(ctor(2), |tail, i| {
+            app(ctor(3 + u64::from((bytes[i / 8] >> (i % 8)) & 1)), tail)
+        });
+        let word = |n: u64| bits(&n.to_le_bytes());
+        let row = |a, r, c, tail| app(app(app(app(ctor(6), word(a)), word(r)), word(c)), tail);
+        let rows = row(0, 0, 100, row(7, 10, 16, ctor(5)));
+        let goal = [bits(&brain.digest()), bits(&terms.digest()), word(100), rows].into_iter().fold(ctor(1), app);
+        let expected = term_hash(&goal, &[2, 3, 4, 5, 6].into_iter().collect());
+        let digest = |policy: SpendPolicy, terms: &Terms| policy.goal(brain, terms).unwrap().goal_hash();
+        assert_eq!(digest(policy, &terms), expected);
+        assert_ne!(digest(SpendPolicy { admits: 7, ..policy }, &terms), expected);
+        terms.asset_caps[0].epoch_cap = 15;
+        assert_ne!(digest(policy, &terms), expected);
+        terms.asset_caps[0].epoch_cap = 16;
+        terms.epoch_slots = 101;
+        assert_ne!(digest(policy, &terms), expected);
+    }
 }
