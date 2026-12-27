@@ -19,7 +19,7 @@ use dsig_solana_wire::prover::{encode_slbc_vk_payload_for_sbf, extend_slbc_witne
 use zeroize::Zeroizing;
 
 use super::flow_curve::{FLOW_ESCROW_APP_TAG_DOMAIN, FlowSide};
-use super::flow_keeper::{FlowClear, GRAINS, KeeperFillCap, KeeperMint, TERMS_TAG};
+use super::flow_keeper::{CLEARING_FEE, FlowClear, GRAINS, KeeperFillCap, KeeperMint, TERMS_TAG};
 use super::shielded_note::{FLOW_KEY_SBF, Hash, bytes, seal_flow_amount, words};
 use super::shielded_spend::{Proven, tier};
 use super::tape::Tape;
@@ -27,13 +27,13 @@ use crate::checked;
 
 /// The orders that each of the two circuits settles at most.
 pub const SIZES: [usize; 2] = [4, 16];
-/// The orders that the L1 slab verifier circuit (`flow_settle_4.slbc`) settles at most.
+/// The orders that the L1 slab verifier circuit (`flow_charged.slbc`) settles at most.
 pub const L1_SIZE: usize = SIZES[0];
 pub const NOTE_TAG: &[u8] = b"DRGPN5\x01";
 
-const L1_FLOW: &[u8] = include_bytes!("../../../panzk-zkvm/artifacts/private_defi/flow_settle_4.slbc");
+const L1_FLOW: &[u8] = include_bytes!("../../../panzk-zkvm/artifacts/private_defi/flow_charged.slbc");
 
-/// `FlowKeeperSettle.settleKey 4` as the verifier on Solana has it, and the digest it is sealed under there.
+/// `FlowKeeperSettle.chargedKey` as the verifier on Solana has it, and the digest it is sealed under there.
 pub fn l1_flow_key() -> (&'static [u8], [u8; 32]) {
     static K: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
     let k = K.get_or_init(|| encode_slbc_vk_payload_for_sbf(L1_FLOW).expect("the flow settlement circuit lowers to the verifier on Solana"));
@@ -46,6 +46,17 @@ pub fn l1_flow_key() -> (&'static [u8], [u8; 32]) {
 struct Key {
     circuit: LoadedSlabCircuit,
     kept: Vec<usize>,
+}
+
+fn charged_key() -> &'static Key {
+    static K: OnceLock<Key> = OnceLock::new();
+    K.get_or_init(|| {
+        let kept = include_bytes!("../../../panzk-zkvm/artifacts/private_defi/flow_charged.kept");
+        Key {
+            circuit: LoadedSlabCircuit::from_slbc_bytes(L1_FLOW).expect("the charged settlement circuit loads"),
+            kept: kept.as_chunks::<4>().0.iter().map(|k| u32::from_le_bytes(*k) as usize).collect(),
+        }
+    })
 }
 
 fn keys() -> &'static [Key; 2] {
@@ -221,8 +232,8 @@ pub struct Terms {
 
 impl Terms {
     /// The least circuit with room for the orders (or the L1-sized 4-order circuit when `l1`), and the public words (Lean `publics`).
-    fn statement_for(&self, orders: &[Settled], l1: bool) -> Option<(&'static Key, usize, Vec<u64>)> {
-        let at = if l1 {
+    fn statement_for(&self, orders: &[Settled], fees: Option<(&[Hash], u64)>) -> Option<(&'static Key, usize, Vec<u64>)> {
+        let at = if fees.is_some() {
             (orders.len() <= L1_SIZE).then_some(0)?
         } else {
             SIZES.iter().position(|n| orders.len() <= *n)?
@@ -237,29 +248,37 @@ impl Terms {
         p.extend([c.tick.into(), c.price, c.size, c.k_buy, c.k_sell, self.into, self.out]);
         p.extend(orders.iter().flatten().flat_map(words));
         p.resize(p.len() + 12 * (SIZES[at] - orders.len()), 0);
-        Some((&keys()[at], SIZES[at], p))
+        if let Some((cms, total)) = fees {
+            if cms.len() != orders.len() || cms.contains(&[0; 32]) { return None }
+            p.extend(cms.iter().flat_map(words));
+            p.resize(p.len() + 4 * (L1_SIZE - cms.len()), 0);
+            p.push(total);
+            Some((charged_key(), L1_SIZE, p))
+        } else {
+            Some((&keys()[at], SIZES[at], p))
+        }
     }
 
     #[cfg(test)]
     fn statement(&self, orders: &[Settled]) -> Option<(&'static Key, usize, Vec<u64>)> {
-        self.statement_for(orders, false)
+        self.statement_for(orders, None)
     }
 
     /// Public words of the statement (Lean `publics`), for off-chain or L1 slab verification.
-    pub fn public_words(&self, orders: &[Settled], l1: bool) -> Option<Vec<u64>> {
-        self.statement_for(orders, l1).map(|(_, _, p)| p)
+    pub fn public_words(&self, orders: &[Settled], fees: Option<(&[Hash], u64)>) -> Option<Vec<u64>> {
+        self.statement_for(orders, fees).map(|(_, _, p)| p)
     }
 
     /// Check that `orders` were paid by these terms. `binding` is what the proof is good for.
     pub fn check(&self, orders: &[Settled], binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
-        let (key, _, public) = self.statement_for(orders, false).ok_or("no settlement")?;
+        let (key, _, public) = self.statement_for(orders, None).ok_or("no settlement")?;
         checked::slab(&key.circuit, &public, binding, profile, proof).map_err(|e| format!("the settlement: {e}"))
     }
 
     /// Check in either off-chain or L1 slab form (`l1` says which form the account's key asks for).
-    pub fn check_for(&self, orders: &[Settled], binding: &[u8], profile: BinZkProfile, proof: &Proven, l1: bool) -> Result<(), String> {
-        let (key, _, public) = self.statement_for(orders, l1).ok_or("no settlement")?;
-        match (proof, l1) {
+    pub fn check_for(&self, orders: &[Settled], binding: &[u8], profile: BinZkProfile, proof: &Proven, fees: Option<(&[Hash], u64)>) -> Result<(), String> {
+        let (key, _, public) = self.statement_for(orders, fees).ok_or("no settlement")?;
+        match (proof, fees.is_some()) {
             (Proven::Here(p), false) => checked::slab(&key.circuit, &public, binding, profile, p),
             (p @ Proven::OnL1(_), true) => p.check_l1(l1_flow_key(), &public, profile),
             _ => Err("a settlement in another form than the account's key asks for".into()),
@@ -282,7 +301,16 @@ impl Terms {
             .zip(&paid)
             .map(|(c, m)| [c.escrow(&self.money, &self.goods).commitment(), m.money.commitment(), m.goods.commitment()])
             .collect();
-        let (key, size, public) = self.statement_for(&orders, l1).ok_or("no settlement")?;
+        let mut fees = Vec::new();
+        let mut due = 0u64;
+        if l1 {
+            for cap in caps {
+                let f = cap.fee_note(&cap.escrow(&self.money, &self.goods)).ok_or("fee overflow")?;
+                due = due.checked_add(f.amount).ok_or("fee overflow")?;
+                fees.push(f.commitment());
+            }
+        }
+        let (key, size, public) = self.statement_for(&orders, l1.then_some((&fees[..], due))).ok_or("no settlement")?;
         let w = self.witness(caps, &paid, size, &public).ok_or("orders that these terms do not settle")?;
         let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
         let mut rng = XofRng::bound(seed, b"solana-squared/flow-settle/v1", &[binding], &[&w]);
@@ -300,16 +328,17 @@ impl Terms {
     /// The words that Lean `settleM` allocates.
     fn witness(&self, caps: &[KeeperFillCap], paid: &[KeeperMint], size: usize, public: &[u64]) -> Option<Zeroizing<Vec<u64>>> {
         let mut t = settlement_tape(public, &[], size);
-        body_witness(self.venue, self.money, self.goods, &self.clear, self.into, self.out, caps, paid, size, &mut t)?;
+        let charged = public.len() == 19 + 16 * L1_SIZE + 1;
+        trace(self.venue, self.money, self.goods, &self.clear, self.into, self.out, caps, paid, size, &mut t, charged)?;
         Some(Zeroizing::new(t.0))
     }
 }
 
 /// Reserve the entire unpruned tape before writing any private words.
 pub fn settlement_tape(public: &[u64], private: &[u64], size: usize) -> Tape {
-    // asksM, order fields, arithmetic and selects, five 13-state sponges, running sums.
-    const SLOT: usize = 19 + 21 + 10 + 5 * 13 * 25 + 4;
-    let mut t = Tape(Vec::with_capacity(public.len() + private.len() + 7 + size * SLOT + 1));
+    // asksM, order fields, arithmetic and selects, up to six 13-state sponges, running sums.
+    const SLOT: usize = 19 + 21 + 10 + 6 * 13 * 25 + 8;
+    let mut t = Tape(Vec::with_capacity(public.len() + private.len() + 8 + size * SLOT + 1));
     t.0.extend_from_slice(public);
     t.0.extend_from_slice(private);
     t
@@ -329,13 +358,31 @@ pub fn body_witness(
     size: usize,
     t: &mut Tape,
 ) -> Option<()> {
+    trace(venue_h, money_h, goods_h, c, into, out, caps, paid, size, t, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace(
+    venue_h: Hash,
+    money_h: Hash,
+    goods_h: Hash,
+    c: &FlowClear,
+    into: u64,
+    out: u64,
+    caps: &[KeeperFillCap],
+    paid: &[KeeperMint],
+    size: usize,
+    t: &mut Tape,
+    charged: bool,
+) -> Option<()> {
     let mask = |b: bool| if b { u64::MAX } else { 0 };
     let salt = |s: &[u8; 24]| -> [u64; 3] { std::array::from_fn(|i| u64::from_le_bytes(s[8 * i..8 * i + 8].try_into().expect("8 bytes"))) };
     let (venue, money, goods) = (words(&venue_h), words(&money_h), words(&goods_h));
     // `constsM`.
     t.words([0, 1, GRAINS]);
     let none = t.words([0; 4]);
-    let (mut bought, mut sold) = (0, 0);
+    if charged { t.word(CLEARING_FEE); }
+    let (mut bought, mut sold, mut total) = (0, 0, 0);
     for i in 0..size {
         let cap = caps.get(i);
         let live = cap.is_some();
@@ -375,13 +422,21 @@ pub fn body_witness(
         let asset = t.select(sell, goods, money);
         let terms = t.sponge_parts(TERMS_TAG, &[&to_money, &to_goods, &salt_out, &[mask(sell), limit, qty]]);
         let tag = t.sponge_parts(FLOW_ESCROW_APP_TAG_DOMAIN, &[&venue, &terms, &[collateral]]);
-        t.sponge_parts(NOTE_TAG, &[&asset, &[amount], &owner, &tag, &salt_in]);
+        let escrow = t.sponge_parts(NOTE_TAG, &[&asset, &[amount], &owner, &tag, &salt_in]);
         t.sponge_parts(NOTE_TAG, &[&money, &[m], &to_money, &none, &salt_out]);
         t.sponge_parts(NOTE_TAG, &[&goods, &[g], &to_goods, &none, &salt_out]);
         let [b] = t.select(sell, [0], [fill]);
         let [o] = t.select(sell, [fill], [0]);
         bought = t.add(bought, b)?;
         sold = t.add(sold, o)?;
+        if charged {
+            let [buy] = t.select(sell, [0], [qty]);
+            let [lots] = t.select(live, [buy], [0]);
+            let fee = t.word(lots.checked_mul(CLEARING_FEE)?);
+            let tag = if live { escrow } else { [0; 4] };
+            t.sponge_parts(NOTE_TAG, &[&asset, &[fee], &owner, &tag, &salt_in]);
+            total = t.add(total, fee)?;
+        }
     }
     let all = t.add(bought, out)?;
     (sold.checked_add(into)? == all).then_some(())
@@ -504,12 +559,23 @@ mod tests {
         let (terms, caps) = batch();
         let (orders, proof) = terms.prove_for(&caps, b"leg", BinZkProfile::Everyday80, [9; 32], true).unwrap();
         assert!(matches!(proof, Proven::OnL1(_)));
-        terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, true).unwrap();
-        assert!(terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, false).is_err());
+        let notes = caps.iter().map(|c| c.fee_note(&c.escrow(&terms.money, &terms.goods)).unwrap()).collect::<Vec<_>>();
+        let cms = notes.iter().map(|n| n.commitment()).collect::<Vec<_>>();
+        let total = notes.iter().map(|n| n.amount).sum::<u64>();
+        let fees = Some((&cms[..], total));
+        assert_ne!(total, 0);
+        let check = |cs: &[Hash], n| terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, Some((cs, n)));
+        assert!(check(&cms, 0).is_err());
+        assert!(check(&cms, total + 1).is_err());
+        let mut changed = cms.clone();
+        changed[0][0] ^= 1;
+        assert!(check(&changed, total).is_err());
+        terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, fees).unwrap();
+        assert!(terms.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, None).is_err());
         let mut swapped = orders.clone();
         (swapped[0][1], swapped[1][1]) = (orders[1][1], orders[0][1]);
-        assert!(terms.check_for(&swapped, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
-        assert!(Terms { clear: FlowClear { price: terms.clear.price + 1, ..terms.clear }, ..terms }.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
+        assert!(terms.check_for(&swapped, b"leg", BinZkProfile::Everyday80, &proof, fees).is_err());
+        assert!(Terms { clear: FlowClear { price: terms.clear.price + 1, ..terms.clear }, ..terms }.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, fees).is_err());
     }
 
     #[test]

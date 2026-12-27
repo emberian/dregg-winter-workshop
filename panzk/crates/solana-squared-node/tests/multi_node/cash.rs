@@ -264,9 +264,9 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     // The two limit orders cross exactly. Neither pool reserve moves.
     assert_eq!(num(&summary["crossedIn"]), 0);
     assert_eq!(num(&summary["crossedOut"]), 0);
-    // Only owner-settled orders pay a clearing fee for each lot.
+    // The buyer pays for ten lots in both settlement modes.
     let fee = num(&summary["clearingFee"]);
-    assert_eq!(fee, if env.shielded.on_l1() { 0 } else { 10 * 5_000 });
+    assert_eq!(fee, 10 * 5_000);
     assert_eq!(cash_after.holds(NATIVE) + i128::from(fee), cash_before.holds(NATIVE));
     assert_eq!(cash_after.holds(env.amm.asset), cash_before.holds(env.amm.asset));
     assert_eq!([num(&summary["orders"]), num(&summary["tick"]), num(&summary["unclaimed"])], [2, 63, 0]);

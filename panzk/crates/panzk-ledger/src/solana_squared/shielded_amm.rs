@@ -986,7 +986,7 @@ pub struct FlowPaid {
     /// The money note and the goods note of each kept order.
     pub notes: Vec<[Hash; 2]>,
     /// For each run of [`FLOW_RUN`] (or [`FLOW_RUN_L1`] on L1) kept orders the grains that came from outside of it and went there, and the proof that it is paid.
-    pub runs: Vec<([u64; 2], Proven)>,
+    pub runs: Vec<([u64; 2], Proven, u64)>,
     /// What the pool paid for the grains that the buyers and the sellers do not have of each other. `None` where there are none.
     pub pool_paid: Option<u64>,
     /// Residual `[into, out]` grains attributable to keeperless `waiting` orders (`[0, 0]` for pure-keeper batches; verified against `clear.bought(demand)` / `clear.sold(demand)` by `Hybrid.crossed`).
@@ -1158,6 +1158,14 @@ pub fn flow_route_opened<R>(
 }
 
 impl FlowPaid {
+    /// Sum of the L1 statements. Check the proofs against the spend
+    /// commitments before using this amount to settle a transaction.
+    pub fn charged(&self) -> Result<u64, String> {
+        self.runs.iter().try_fold(0u64, |sum, r| sum.checked_add(r.2)).filter(|n| *n < LIMIT)
+            .ok_or_else(|| "flow fee overflow".into())
+    }
+
+
     /// Pay the orders that `caps` open, which cleared at `clear`, for the account `key` with the scope `scope`. `pool_paid` is what its pool pays for [`flow_ask`].
     pub fn prove(
         key: &ShieldedKey, scope: &Hash, clear: FlowClear, caps: &[KeeperFillCap], pool_paid: Option<u64>, profile: BinZkProfile, seed: [u8; 32],
@@ -1214,7 +1222,11 @@ impl FlowPaid {
             let seed = digest50(b"solana-squared.flow-run/v1", &[&seed, &(i as u64).to_le_bytes()])[..32].try_into().expect("32 bytes");
             let (orders, proof) = t.prove_for(run, &flow_settle_binding(scope), profile, seed, on_l1)?;
             notes.extend(orders.iter().map(|[_, m, g]| [*m, *g]));
-            runs.push(([into, out], proof));
+            let fee = if on_l1 {
+                run.iter().filter(|c| c.spec.side == FlowSide::Buy)
+                    .try_fold(0u64, |n, c| n.checked_add(clearing_fee(c.spec.lot_qty, true)?)).ok_or("fee overflow")?
+            } else { 0 };
+            runs.push(([into, out], proof, fee));
         }
         let amounts = caps.iter().map(|cap| {
             let mint = cap.mint(&clear, &note_asset(NATIVE), &note_asset(key.asset)).ok_or("Invalid flow mint.")?;
@@ -1230,10 +1242,11 @@ impl FlowPaid {
         b.extend((self.notes.len() as u32).to_le_bytes());
         b.extend(self.notes.as_flattened().as_flattened());
         b.extend((self.runs.len() as u32).to_le_bytes());
-        for (crossed, proof) in &self.runs {
+        for (crossed, proof, fee) in &self.runs {
             let p = proof.to_bytes();
             crossed.iter().chain([&(p.len() as u64)]).for_each(|n| b.extend(n.to_le_bytes()));
             b.extend(p);
+            if matches!(proof, Proven::OnL1(_)) { b.extend(fee.to_le_bytes()); }
         }
         b.extend(self.amounts.as_flattened().as_flattened());
         if self.waiting_crossed != [0, 0] || !self.waiting_escrows.is_empty() {
@@ -1262,8 +1275,16 @@ impl FlowPaid {
             let (head, rest) = b.split_first_chunk::<24>()?;
             let [into, out, len] = std::array::from_fn(|i| u64::from_le_bytes(head[8 * i..8 * i + 8].try_into().expect("8 bytes")));
             let (p, rest) = rest.split_at_checked(usize::try_from(len).ok()?)?;
-            runs.push(([into, out], Proven::from_bytes(p)?));
-            b = rest;
+            let proof = Proven::from_bytes(p)?;
+            let fee = if matches!(proof, Proven::OnL1(_)) {
+                let (due, tail) = rest.split_first_chunk::<8>()?;
+                b = tail;
+                u64::from_le_bytes(*due)
+            } else {
+                b = rest;
+                0
+            };
+            runs.push(([into, out], proof, fee));
         }
         let pool_paid = match has {
             0 if paid == 0 => None,
@@ -1501,11 +1522,7 @@ impl OpenedFlow {
         let lots = match &self.data {
             OpenedFlowData::FullCurve(d) => d.buy_demand_by_tick[0],
             OpenedFlowData::ZeroLeak(cert) => {
-                if key.on_l1() {
-                    0
-                } else {
-                    cert.outcome.fee_lots.ok_or_else(|| "zero-leak clearing missing reserve fee lots".to_string())?
-                }
+                cert.outcome.fee_lots.ok_or_else(|| "use the charged settlement when the clearing hides fee lots".to_string())?
             }
         };
         clearing_fee(lots, key.on_l1()).filter(|n| *n < LIMIT).ok_or_else(|| "flow fee overflow".into())
@@ -1513,7 +1530,7 @@ impl OpenedFlow {
 
     /// What of `reserve` these orders can have: all of it where they paid for a lot at least, and nothing where they did not (Lean `FlowReserve.fundedDraw`).
     pub fn lends(&self, key: &ShieldedKey, reserve: [u64; 2]) -> Result<[u64; 2], String> {
-        Ok(if self.fee(key)? < CLEARING_FEE { [0; 2] } else { reserve })
+        Ok(if key.on_l1() || self.fee(key)? < CLEARING_FEE { [0; 2] } else { reserve })
     }
 
     pub fn notes(&self) -> &[Hash] { &self.notes }
@@ -1621,13 +1638,16 @@ impl FlowBatch {
         if self.waiting.is_empty() && self.paid.waiting_crossed != [0, 0] {
             return Err("waiting crossed grains without waiting orders".into());
         }
-        if !on_l1 {
-            opening.ok_or("no authenticated opening for flow fees")?.check(key, scope, self)?;
+        if !on_l1 || opening.is_some() {
+            let o = opening.ok_or("no authenticated opening for flow fees")?;
+            o.check(key, scope, self)?;
         }
         let venue = flow_venue(key);
-        for (run, ([into, out], proof)) in self.settled().chunks(chunk).zip(&self.paid.runs) {
+        for ((run, spends), ([into, out], proof, due)) in self.settled().chunks(chunk).zip(self.orders.chunks(chunk)).zip(&self.paid.runs) {
             let t = Terms { venue, money: note_asset(NATIVE), goods: note_asset(key.asset), clear: self.paid.clear, into: *into, out: *out };
-            t.check_for(run, &flow_settle_binding(scope), profile, proof, on_l1)?;
+            let cms = spends.iter().map(|o| o.spend.made[2]).collect::<Vec<_>>();
+            if !on_l1 && *due != 0 { return Err("unexpected settlement fee".into()) }
+            t.check_for(run, &flow_settle_binding(scope), profile, proof, on_l1.then_some((&cms[..], *due)))?;
         }
         self.orders
             .iter()
@@ -1639,11 +1659,10 @@ impl FlowBatch {
         self.orders.iter().chain(&self.waiting).flat_map(|o| o.spend.nullifiers).collect()
     }
 
-    /// Debit the same amount on construction and verification. On L1 the third output
-    /// remains change, the pool pays in full and no reserve is available.
+    /// On L1 the settlement proves the total. The pool still pays in full.
     fn moves(&self, key: &ShieldedKey, reserve: [u64; 2], opened: Option<&OpenedFlow>) -> Result<(Option<Ask>, [i64; 2], [u64; 2]), String> {
         let (fee, lends, top) = if key.on_l1() {
-            (0, [0; 2], self.paid.clear.price)
+            (self.paid.charged()?, [0; 2], self.paid.clear.price)
         } else {
             let o = opened.ok_or("no authenticated opening for flow fees")?;
             (o.fee(key)?, o.lends(key, reserve)?, o.terms.ladder.price(127).ok_or("flow ladder overflow")?)
@@ -1653,15 +1672,15 @@ impl FlowBatch {
         Ok((ask, m, after))
     }
 
-    /// The two notes of each kept order, then each order's change. Off L1 the
+    /// The two notes of each kept order, then each order's change. The
     /// third output is consumed as fees, so it must never be a tree leaf.
-    pub fn made(&self, key: &ShieldedKey) -> Vec<Hash> {
+    pub fn made(&self, _key: &ShieldedKey) -> Vec<Hash> {
         self.paid
             .notes
             .iter()
             .flatten()
             .copied()
-            .chain(self.orders.iter().chain(&self.waiting).flat_map(|o| o.spend.made[1..if key.on_l1() { 3 } else { 2 }].iter().copied()))
+            .chain(self.orders.iter().chain(&self.waiting).map(|o| o.spend.made[1]))
             .collect()
     }
 }
@@ -2065,17 +2084,19 @@ impl ShieldedLeg {
                 f.orders.iter().for_each(|o| w.extend(o.ciphertext));
                 f.orders.iter().for_each(|o| w.extend(head(&o.spend)));
                 w.extend(f.paid.notes.as_flattened().as_flattened());
-                for ([into, out], _) in &f.paid.runs {
+                for ([into, out], _, fee) in &f.paid.runs {
                     w.extend(into.to_le_bytes());
                     w.extend(out.to_le_bytes());
+                    w.extend(fee.to_le_bytes());
                 }
                 let venue = flow_venue(k);
                 for o in &f.orders {
                     proofs.push(spent(&o.spend, 0, flow_order_binding_of(&scope, &venue, o.until, &o.ciphertext))?);
                 }
-                for (run, ([into, out], proof)) in f.settled().chunks(FLOW_RUN_L1).zip(&f.paid.runs) {
+                for ((run, spends), ([into, out], proof, due)) in f.settled().chunks(FLOW_RUN_L1).zip(f.orders.chunks(FLOW_RUN_L1)).zip(&f.paid.runs) {
                     let t = Terms { venue, money: note_asset(NATIVE), goods: note_asset(k.asset), clear: *c, into: *into, out: *out };
-                    let pub_words = t.public_words(run, true).ok_or("a flow settlement that L1 does not take")?;
+                    let cms = spends.iter().map(|o| o.spend.made[2]).collect::<Vec<_>>();
+                    let pub_words = t.public_words(run, Some((&cms, *due))).ok_or("a flow settlement that L1 does not take")?;
                     proofs.push(slab(proof, FLOW_KEY_SBF, &pub_words)?);
                 }
             }
@@ -2548,7 +2569,7 @@ impl Shielded {
         self.made(Op::FlowSelfSettle(Box::new(s)), [0, 0], slot)
     }
 
-    /// The owner's part of an order of a flow curve: `owned` becomes the escrow note, change and an empty note.
+    /// The owner's part of an order of a flow curve: `owned` becomes the escrow note, change and the fee commitment.
     pub fn escrow(&self, owned: &Owned, made: [DrgPool5Note; 3], until: u64, ciphertext: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<FlowSpend, String> {
         let binding = flow_order_binding_of(&self.scope(), &flow_venue(&self.key), until, &ciphertext);
         Ok(FlowSpend { spend: self.spend(owned, made, 0, binding, profile, seed)?, until, ciphertext })
@@ -4204,10 +4225,10 @@ mod tests {
                     to: payee,
                 };
                 let escrow = cap.escrow(&money_id, &goods_id);
-                let change = DrgPool5Note::standard(o.note.asset_id, o.note.amount - amount, o.note.owner_root, [0x40 + i as u8; 24]);
-                let zero = DrgPool5Note::standard(o.note.asset_id, 0, o.note.owner_root, [0x41 + i as u8; 24]);
+                let fee = cap.fee_note(&escrow).unwrap();
+                let change = DrgPool5Note::standard(o.note.asset_id, o.note.amount - amount - fee.amount, o.note.owner_root, [0x40 + i as u8; 24]);
                 let ct_digest = [0x90 + i as u8; 32];
-                let fs = s.escrow(o, [escrow, change, zero], 20, ct_digest, profile, [0x50 + i as u8; 32]).unwrap();
+                let fs = s.escrow(o, [escrow, change, fee], 20, ct_digest, profile, [0x50 + i as u8; 32]).unwrap();
                 (cap, fs)
             };
             let (cap0, fs0) = make_order(0, FlowSide::Buy, buy_lots, 70, buy_col, buy_amt);
@@ -4228,13 +4249,25 @@ mod tests {
             let rt = FlowPaid::from_bytes(&paid.to_bytes()).expect("FlowPaid round-trips");
             assert_eq!((&rt.clear, &rt.notes, &rt.pool_paid, rt.runs.len()), (&paid.clear, &paid.notes, &paid.pool_paid, 1));
             let batch = FlowBatch { orders: vec![fs0, fs1], waiting: Vec::new(), paid };
+            let fee = buy_lots * super::super::flow_keeper::CLEARING_FEE;
+            assert_eq!(batch.paid.charged().unwrap(), fee);
+            assert_eq!(rt.charged().unwrap(), fee);
+            let fee_cm = batch.orders[0].spend.made[2];
+            let mut changed = batch.clone();
+            changed.orders[0].spend.made[2][0] ^= 1;
+            assert!(changed.check(&key, &s.scope(), profile, None).is_err());
+            let mut underpaid = batch.clone();
+            underpaid.paid.runs[0].2 = 0;
+            assert!(underpaid.check(&key, &s.scope(), profile, None).is_err());
             let mut deferred = batch.clone();
-            let waiting = deferred.orders.pop().unwrap();
+            let waiting = deferred.orders.remove(0);
             deferred.paid.waiting_escrows.push(waiting.spend.made[0]);
             deferred.waiting.push(waiting);
-            deferred.paid.notes.pop();
-            deferred.paid.amounts.pop();
-            assert!(deferred.check(&key, &s.scope(), profile, None).is_err());
+            deferred.paid.notes.remove(0);
+            deferred.paid.amounts.remove(0);
+            // A deferred buy cannot lose its third output while the fee goes uncollected.
+            assert_eq!(deferred.check(&key, &s.scope(), profile, None).unwrap_err(),
+                "Solana follows this account's legs, and reads no order that waits");
             let made = s.flowed(batch, 10, None).unwrap();
             assert_replay(&s, &made, 10);
             let st = LegStatement {
@@ -4257,6 +4290,18 @@ mod tests {
                 on_l1::pool(h, &pools_leg(a, p)).unwrap();
             }
             assert_eq!(h.phase, claim_run::IDLE);
+
+            // Hold the verified stages fixed. The vault must rebuild
+            // their public inputs from the spend and the run on the wire.
+            let mut changed = leg.clone();
+            let pos = changed.op.windows(32).position(|w| w == fee_cm).unwrap();
+            changed.op[pos] ^= 1;
+            assert!(on_chain(&changed, &st, 1_300_000).is_err());
+            let mut changed = leg.clone();
+            let last = changed.op.len() - 8;
+            assert_eq!(&changed.op[last..], &fee.to_le_bytes());
+            changed.op[last] ^= 1;
+            assert!(on_chain(&changed, &st, 1_300_000).is_err());
 
             // Tampered settlement VK digest or tampered delta is refused by L1.
             let mut bad_vk = leg.clone();

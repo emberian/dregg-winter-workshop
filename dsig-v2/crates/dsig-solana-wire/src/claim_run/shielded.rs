@@ -44,18 +44,18 @@ pub const DEPTH: usize = 16;
 pub const QUADS: usize = 12;
 /// Intents that one clearing names here, those it fills and those it passes over: the circuit of eight has more words than the verifier takes.
 pub const SLOTS: usize = 6;
-/// Orders that one L1 flow-curve settlement proof (`FlowKeeperSettle.settleKey 4`) settles at most.
+/// Orders that one L1 flow-curve settlement proof (`FlowKeeperSettle.chargedKey`) settles at most.
 pub const FLOW_RUN: usize = 4;
 /// Most orders of a flow curve settled in one leg: `n + ceil(n / FLOW_RUN) <= 60 < 64` fits in the `u64` proof mask.
 pub const MAX_FLOW_ORDERS: usize = 48;
 /// Grains per lot and tick count of a flow curve (`PanZk.Pool.FlowKeeperSettle`).
 const FLOW_GRAINS: u64 = 256;
 const FLOW_TICKS: u8 = 128;
-/// The digest that the slab verifier on Solana seals `FlowKeeperSettle.settleKey 4` under.
-/// Held against `flow_settle_4.slbc` by `panzk_zkvm::solana_squared::flow_settle::l1_flow_key`.
+/// The digest that the slab verifier on Solana seals `FlowKeeperSettle.chargedKey` under.
+/// Held against `flow_charged.slbc` by `panzk_zkvm::solana_squared::flow_settle::l1_flow_key`.
 pub const FLOW_KEY_SBF: [u8; 32] = [
-    0x01, 0x6b, 0x60, 0x94, 0xfe, 0xb0, 0xe2, 0xdc, 0x69, 0xbf, 0xa5, 0xd7, 0x7c, 0x61, 0x73, 0xef,
-    0x8f, 0x8f, 0x46, 0x22, 0x17, 0x53, 0x14, 0xef, 0xb8, 0x30, 0x09, 0xb6, 0xd0, 0x86, 0x76, 0x1e,
+    0xac, 0xf2, 0x0a, 0x30, 0x6c, 0xba, 0x4b, 0x89, 0x74, 0xdc, 0x24, 0x58, 0xed, 0x31, 0x2d, 0xf0,
+    0x70, 0x9f, 0x17, 0xf6, 0x53, 0x5e, 0x29, 0x62, 0x4b, 0x96, 0x51, 0xa7, 0x57, 0x8d, 0x11, 0x82,
 ];
 /// Notes that one leg makes of a payment.
 pub const MOST_NOTES: usize = 8;
@@ -376,12 +376,16 @@ impl Flow<'_> {
     }
 
     fn runs_n(&self) -> usize {
-        self.runs.len() / 16
+        self.runs.len() / 24
     }
 
     fn run_crossed(&self, r: usize) -> [u64; 2] {
-        let b = &self.runs[16 * r..16 * (r + 1)];
+        let b = &self.runs[24 * r..24 * r + 16];
         [u64::from_le_bytes(b[..8].try_into().expect("8 bytes")), u64::from_le_bytes(b[8..].try_into().expect("8 bytes"))]
+    }
+
+    fn run_fee(&self, r: usize) -> u64 {
+        u64::from_le_bytes(self.runs[24 * r + 16..24 * (r + 1)].try_into().expect("8 bytes"))
     }
 
     /// Residual order to the pool (`flow_ask`), what it paid, and what the account moves (`FlowPaid::moves`).
@@ -395,26 +399,30 @@ impl Flow<'_> {
         let n = u64::try_from(into.abs_diff(out)).map_err(|_| Refused::Amount)?;
         let money = n.checked_mul(self.price).filter(|x| *x < LIMIT).ok_or(Refused::Amount)?;
         let goods = n.checked_mul(self.size).filter(|x| *x < LIMIT).ok_or(Refused::Amount)?;
-        match into.cmp(&out) {
+        let fee = (0..self.runs_n()).try_fold(0u64, |sum, r| sum.checked_add(self.run_fee(r)))
+            .filter(|n| *n < LIMIT).ok_or(Refused::Amount)?;
+        let (ask, mut m) = match into.cmp(&out) {
             Ordering::Equal => {
                 if self.has_pool_paid || self.pool_paid != 0 {
                     return Err(Refused::Amount);
                 }
-                Ok((None, [0, 0]))
+                (None, [0, 0])
             }
             Ordering::Greater => {
                 if !self.has_pool_paid || self.pool_paid < goods || self.pool_paid >= LIMIT {
                     return Err(Refused::Amount);
                 }
-                Ok((Some((Ask { sell: 0, amount: money, least: goods }, self.pool_paid)), [-(money as i64), self.pool_paid as i64]))
+                (Some((Ask { sell: 0, amount: money, least: goods }, self.pool_paid)), [-(money as i64), self.pool_paid as i64])
             }
             Ordering::Less => {
                 if !self.has_pool_paid || self.pool_paid < money || self.pool_paid >= LIMIT {
                     return Err(Refused::Amount);
                 }
-                Ok((Some((Ask { sell: 1, amount: goods, least: money }, self.pool_paid)), [self.pool_paid as i64, -(goods as i64)]))
+                (Some((Ask { sell: 1, amount: goods, least: money }, self.pool_paid)), [self.pool_paid as i64, -(goods as i64)])
             }
-        }
+        };
+        m[0] = m[0].checked_sub(fee as i64).filter(|v| v.unsigned_abs() < LIMIT).ok_or(Refused::Amount)?;
+        Ok((ask, m))
     }
 }
 
@@ -523,7 +531,7 @@ impl<'a> Op<'a> {
                     ciphertexts: r.take(32 * n)?,
                     spends: r.take(SPENT * n)?,
                     notes: r.take(64 * n)?,
-                    runs: r.take(16 * runs_n)?,
+                    runs: r.take(24 * runs_n)?,
                 })
             }
             COLLECT => Body::Collect(Collection::read(&mut r)?),
@@ -583,7 +591,7 @@ impl<'a> Op<'a> {
             Body::Shield { notes, .. } => notes.len() / NOTE,
             Body::Exit { .. } | Body::Renew { .. } | Body::Pay { .. } => 3,
             Body::Swap(t) => 3 * t.payouts.len() / 32 + 1,
-            Body::Flow(f) => 4 * f.n(),
+            Body::Flow(f) => 3 * f.n(),
             Body::Collect(_) => 2,
         }
     }
@@ -613,7 +621,7 @@ impl<'a> Op<'a> {
                 let two_n = 2 * f.n();
                 match i.checked_sub(two_n) {
                     None => root_at(f.notes, i),
-                    Some(k) => root_at(&f.spends[k / 2 * SPENT..], 4 + k % 2),
+                    Some(k) => root_at(&f.spends[k * SPENT..], 4),
                 }
             }
         }
@@ -671,6 +679,15 @@ impl<'a> Op<'a> {
                     p.dg(&ZERO);
                 }
             }
+            for j in 0..FLOW_RUN {
+                let idx = r * FLOW_RUN + j;
+                if idx < n_spends {
+                    p.dg(&root_at(&f.spends[idx * SPENT..], 5));
+                } else {
+                    p.dg(&ZERO);
+                }
+            }
+            p.word(f.run_fee(r));
         } else {
             let s = &self.spends()[i * SPENT..(i + 1) * SPENT];
             let (asset, out, binding) = match &self.body {
@@ -722,7 +739,8 @@ struct Public {
     n: usize,
 }
 
-const PUBLIC: usize = 23 + 8 * SLOTS;
+const PUBLIC: usize = 20 + 16 * FLOW_RUN;
+const _: () = assert!(PUBLIC >= 23 + 8 * SLOTS);
 
 impl Public {
     fn new() -> Self {
@@ -1280,7 +1298,7 @@ fn read(p: &Parts<'_>) -> Res {
         }
         Body::Flow(f) => {
             let late = f.until.chunks_exact(8).any(|u| slot > u64::from_le_bytes(u.try_into().expect("8 bytes")));
-            let zero_escrow = f.spends.chunks_exact(SPENT).any(|s| root_at(s, 3) == ZERO);
+            let zero_escrow = f.spends.chunks_exact(SPENT).any(|s| root_at(s, 3) == ZERO || root_at(s, 5) == ZERO);
             let zero_note = f.notes.chunks_exact(32).any(|x| x == [0; 32]);
             if late || !known(f.spends) || zero_escrow || zero_note {
                 return Err(Refused::Rule);

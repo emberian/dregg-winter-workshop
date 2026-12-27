@@ -77,7 +77,7 @@ impl PoolEnv {
         }.ok_or("the pool price lies outside the ladder")?;
         let money = ladder.collateral(FlowSide::Buy, tick).ok_or("a price")?;
         let goods = ladder.collateral(FlowSide::Sell, tick).ok_or("a lot")?;
-        let rate = if sell || self.shielded.on_l1() { 0 } else { CLEARING_FEE };
+        let rate = if sell { 0 } else { CLEARING_FEE };
         let (cost, pays) = if sell { (goods, money) } else { (money.checked_add(rate).ok_or("a price")?, goods) };
         let lots = amount.checked_div(cost).filter(|v| *v > 0 && *v <= panzk_zkvm::solana_squared::flow_admit::FLOW_ADMIT_MAX_LOTS)
             .ok_or("the budget must fund a whole lot and fit the order limit")?;

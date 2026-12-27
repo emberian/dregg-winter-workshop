@@ -660,7 +660,7 @@ impl Journey {
         let (scope, venue) = (amm::scope(&inst, &pool_env.notes), amm::flow_venue(&pool_env.shielded));
         let gives = if side == FlowSide::Sell { pool_env.amm.asset } else { NATIVE };
         let collateral_per_lot = ladder.collateral(side, limit_tick).ok_or("flow ladder collateral")?;
-        let rate = if side == FlowSide::Buy && !pool_env.shielded.on_l1() { crate::book::CLEARING_FEE } else { 0 };
+        let rate = if side == FlowSide::Buy { crate::book::CLEARING_FEE } else { 0 };
         let unit = collateral_per_lot.checked_add(rate).ok_or("flow lot overflow")?;
         if give < unit || owned.note.amount < give {
             return Err(format!("note amount {} insufficient for flow order give={give} (a lot with its fee costs {unit})", owned.note.amount));

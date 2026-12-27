@@ -5216,7 +5216,7 @@ impl Draft {
         let mut fees = FlowFees {
             crossed: [into, out].map(|n| u64::try_from(n.saturating_sub(into.min(out))).unwrap_or(u64::MAX)),
             ladder: use_ladder,
-            clearing_fee: opened.fee(&p.shielded)?,
+            clearing_fee: if p.shielded.on_l1() { paid.charged()? } else { opened.fee(&p.shielded)? },
             gave: ask.map_or(0, |a| a.amount),
             paid: pool_paid.unwrap_or(0),
             owed: crossing.map_or(0, |(x, ..)| x.owed),

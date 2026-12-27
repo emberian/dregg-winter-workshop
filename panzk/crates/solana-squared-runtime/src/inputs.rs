@@ -77,7 +77,7 @@ pub(crate) fn check_flow_admission(env: &Env, order: &FlowOrderCiphertext, third
         most: FLOW_ADMIT_MAX_LOTS,
     };
     let proof = admission_proof(encoded)?;
-    if !pool.shielded.on_l1() && &proof.fee_cm != third {
+    if &proof.fee_cm != third {
         return Err("flow fee commitment differs from the third spend output".into());
     }
     verify_flow_admission(&statement, &order.escrow_note_cm, key, order, &proof, env.profile())
@@ -117,7 +117,7 @@ pub fn admitted_flow<'a>(env: &'a Env, p: &PublicPart) -> Result<Option<Admitted
         };
         let proof = admission_proof(flow_admit_hex.as_deref())?;
         // Spend::to_bytes starts with the anchor, two nullifiers and three outputs.
-        if !pool.shielded.on_l1() && spend_wire_hex.get(320..384).is_none_or(|s| !s.eq_ignore_ascii_case(&hex::encode(proof.fee_cm))) {
+        if spend_wire_hex.get(320..384).is_none_or(|s| !s.eq_ignore_ascii_case(&hex::encode(proof.fee_cm))) {
             return Err("flow fee commitment differs from the third spend output".into());
         }
         let c = FlowOrderCiphertext::from_bytes(&hex::decode(x).map_err(|e| e.to_string())?)

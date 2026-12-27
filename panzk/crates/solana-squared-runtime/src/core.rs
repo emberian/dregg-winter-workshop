@@ -2039,7 +2039,7 @@ impl Common {
             "recordPrefix": self.notes.as_ref().and_then(|n| n.record_prefix(s.seq, records)),
             "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
             // What the flow venue's reserve holds (crossings fill it and draw on it), and the lamports of fees that the ledger has collected, which no action pays out yet.
-            "flowBuyLotFee": s.notes.as_ref().map(|n| dec(if n.key.on_l1() { 0 } else { crate::book::CLEARING_FEE })),
+            "flowBuyLotFee": s.notes.as_ref().map(|_| dec(crate::book::CLEARING_FEE)),
             "flowReserve": s.notes.as_ref().map(|n| n.reserve().map(dec)), "ledgerFees": dec(s.ledger.fees),
             "batches": dec(s.seq), "slot": dec(s.ledger.slot), "commitment": hex::encode(s.ledger.commitment()),
             "light": self.view().and_then(|v| v.package(self.walk(v.header.epoch)).ok()).map_or(String::new(), hex::encode), "of": of,

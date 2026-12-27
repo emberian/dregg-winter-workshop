@@ -414,6 +414,16 @@ fn venues_room_multi_producer_private_notes_unbalanced_flow_and_wallet_reader() 
     let cleared = &s_cleared["cleared"];
     let cleared_seq = num(&cleared["seq"]);
     let flow = &cleared["flow"];
+    // The buyer paid for all admitted lots once, including unfilled lots.
+    // Both the advertised rate and the settled leg must agree with spend change.
+    assert!(env.shielded.on_l1());
+    let rate = panzk_zkvm::solana_squared::flow_keeper::CLEARING_FEE;
+    let due = buy_cap.spec.lot_qty.checked_mul(rate).unwrap();
+    assert!(due > 0);
+    assert_eq!(num(&s_pre["flowBuyLotFee"]), rate);
+    assert_eq!(num(&flow["clearingFee"]), due);
+    assert_eq!(num(&flow["settlerFee"]), due);
+    assert_eq!(buyer_in.1.note.amount - buy_cap.amount - buy_change_note.amount, due);
     let tick = num(&flow["tick"]) as u8;
     let crossed_in = num(&flow["crossedIn"]);
     let crossed_out = num(&flow["crossedOut"]);

@@ -4199,7 +4199,9 @@ mod tests {
             assert_eq!(got.past_demand, d.get(t + 1).copied().unwrap_or(0));
             assert_eq!(got.past_supply, t.checked_sub(1).map_or(0, |i| s[i]));
             assert_eq!(got.fee_lots, reserve.then_some(d[0]));
-            assert_eq!(clearing_fee(got.fee_lots.unwrap_or(0), !reserve), clearing_fee(d[0], !reserve));
+            if let Some(lots) = got.fee_lots {
+                assert_eq!(clearing_fee(lots, false), clearing_fee(d[0], true));
+            }
             for (m, g) in got.probes {
                 let i = usize::from(m);
                 assert_eq!(g, d[i + 1] as i64 - s[i] as i64);

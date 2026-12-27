@@ -25,13 +25,12 @@ type Hash = [u8; 32];
 
 /// Grains of a lot (Lean `grains`).
 pub const GRAINS: u64 = 256;
-/// Lamports set aside per buy lot in a clearing with a reserve (Lean `FlowReserve.clearingFee`).
+/// Lamports set aside per submitted buy lot (Lean `FlowReserve.clearingFee`).
 pub const CLEARING_FEE: u64 = 5_000;
 
-/// A reserve-bearing venue charges submitted buy lots only when their escrow spend lands.
-/// L1 follows the original two-change-output rule and keeps no reserve.
-pub fn clearing_fee(lots: u64, on_l1: bool) -> Option<u64> {
-    lots.checked_mul(if on_l1 { 0 } else { CLEARING_FEE })
+/// Every venue charges submitted buy lots when the escrow spend lands.
+pub fn clearing_fee(lots: u64, _on_l1: bool) -> Option<u64> {
+    lots.checked_mul(CLEARING_FEE)
 }
 
 /// Lean `termsTagBytes`.
@@ -264,15 +263,9 @@ impl KeeperFillCap {
         Some(DrgPool5Note { amount: clearing_fee(lots, false)?, app_tag: escrow.commitment(), ..*escrow })
     }
 
-    /// The third spend output. L1 still inserts a zero change note and follows no reserve.
-    pub fn third_output(&self, escrow: &DrgPool5Note, on_l1: bool) -> Option<DrgPool5Note> {
-        if on_l1 {
-            let mut salt = escrow.salt;
-            salt[0] ^= 1;
-            Some(DrgPool5Note::standard(escrow.asset_id, 0, escrow.owner_root, salt))
-        } else {
-            self.fee_note(escrow)
-        }
+    /// The spend, admission and settlement use the same third output.
+    pub fn third_output(&self, escrow: &DrgPool5Note, _on_l1: bool) -> Option<DrgPool5Note> {
+        self.fee_note(escrow)
     }
 
     /// Whether the escrow pays for the order at every tick that can clear it (Lean `Order.funded`).

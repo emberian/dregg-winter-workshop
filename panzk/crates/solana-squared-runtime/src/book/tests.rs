@@ -1456,7 +1456,7 @@ fn flow_audit(pool: &PoolEnv, before: &DeskState, after: &DeskState, clear: &Flo
         _ => [i128::from(x.paid), -i128::from(x.gave)],
     };
     let lots: u64 = caps.iter().filter(|c| c.spec.side == FlowSide::Buy).map(|c| c.spec.lot_qty).sum();
-    assert_eq!(x.clearing_fee, if pool.shielded.on_l1() { 0 } else { lots * 5000 });
+    assert_eq!(x.clearing_fee, lots * CLEARING_FEE);
     assert_eq!(fc.view()["clearingFee"], dec(x.clearing_fee));
     assert_eq!(moved, [crossed[0] - i128::from(x.clearing_fee), crossed[1]]);
     gave[0] += i128::from(x.clearing_fee);
@@ -1685,7 +1685,16 @@ fn dark_ladder_flow_is_paid_once_and_l1_uses_the_pool() {
             assert!(ladder.is_none());
             assert_eq!(t.state.ledger.get(&me.dark_ladder), before.ledger.get(&me.dark_ladder));
             assert_eq!((t.state.pool, x.paid), (Some(pool_fill.after), pool_fill.paid[0]));
-            assert_eq!((x.clearing_fee, x.settler_fee, x.reserve, fees_collected(&before, &t.state)), (0, 0, [0; 2], 0));
+            let due = 456 * CLEARING_FEE;
+            assert_eq!((x.clearing_fee, x.settler_fee, x.reserve, fees_collected(&before, &t.state)), (due, due, [0; 2], due));
+            let public = PublicPart::from_bytes(&a.script.public).unwrap();
+            let paid = FlowPaid::from_bytes(public.flow_paid_hex.as_ref().unwrap()).unwrap();
+            assert_eq!(paid.runs.iter().map(|r| r.2).sum::<u64>(), due);
+            let (money, goods) = (amm::note_asset(NATIVE), amm::note_asset(pool.shielded.asset));
+            for cap in caps_of(&orders) {
+                let cm = cap.fee_note(&cap.escrow(&money, &goods)).unwrap().commitment();
+                assert!(!t.state.leaves.iter().any(|leaf| *leaf == cm));
+            }
             continue;
         }
         let public = PublicPart::from_bytes(&a.script.public).unwrap();
