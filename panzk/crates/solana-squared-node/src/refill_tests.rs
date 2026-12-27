@@ -131,4 +131,17 @@ fn it_fills_what_bootstrap_filled_and_stops_at_the_limit() {
     assert!(e.contains("today's limit") && !e.contains("raise it") && purse("prover 0").has == 0, "{e}");
     does(&o(most + lacks + FEE)).1.unwrap();
     assert_eq!(purse("prover 0").has, lacks);
+
+    // Whoever may replace the vault's program is on no machine that runs, and pays nobody from here.
+    let loader = Pubkey::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
+    let program = m.program_id().unwrap();
+    let code = Pubkey::find_program_address(&[&program], &loader).0;
+    let mut held = l.account(&code).unwrap().expect("the vault's program can be replaced here").data;
+    held[12] = 1;
+    held[13..45].copy_from_slice(funder.pubkey().as_ref());
+    l.rpc.put(&code.to_bytes(), loader.as_array(), held).unwrap();
+    drain();
+    let before = has(&funder.pubkey());
+    let e = does(&o(1_000 * SOL)).1.unwrap_err();
+    assert!(e.contains("may replace the network's program") && has(&funder.pubkey()) == before && purse("prover 0").has == 0, "{e}");
 }

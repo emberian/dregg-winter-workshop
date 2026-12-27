@@ -64,6 +64,13 @@ ESCAPE_SO="${SOLANA_SQUARED_ESCAPE_SO:-$REPO_ROOT/dsig-v2/crates/crossing-counte
 # Solana CLI & RPC provider configuration (keys stay strictly in mode-0600 files)
 SOLANA_BIN_DIR="${SOLANA_BIN_DIR:-}"
 FUNDER_KEY="${SSQ_FUNDER_KEY:-}"
+# Who may replace the network's programs, and close them for their rent: whoever can do that can take everything in the vault, so the key is on no machine that runs. Here is its address alone, and a
+# signature that shows that somebody has the key, made where it is:  solana sign-offchain-message -k <its file> "the programs of <rev>"
+# `program` hands every program over to that address. A network on a validator of this machine may do without, and then the funder's key keeps them.
+PROGRAM_AUTHORITY="${SSQ_PROGRAM_AUTHORITY:-}"
+PROGRAM_AUTHORITY_PROOF="${SSQ_PROGRAM_AUTHORITY_PROOF:-}"
+# Its file, for a `teardown` on a machine that has it. Without it teardown says what to run there.
+PROGRAM_AUTHORITY_KEY="${SSQ_PROGRAM_AUTHORITY_KEY:-}"
 L1_RPC_PUBLIC="${SSQ_L1_RPC_PUBLIC:-https://api.devnet.solana.com}"
 L1_RPC_NODES="${SOLANA_SQUARED_L1_RPC_URL:-https://devnet.helius-rpc.com}"
 HELIUS_API_KEY_FILE="${HELIUS_API_KEY_FILE:-$HOME/.helius-key}"
@@ -142,9 +149,11 @@ MAKER_ORDERS_A_DAY="${SSQ_MAKER_ORDERS_A_DAY:-200}"
 
 # Busy hours of fees that `bootstrap` gives each producer, and that `refill` brings its purse back to. Empty: the program's own number.
 PRODUCER_HOURS="${SSQ_PRODUCER_HOURS:-}"
-# `refill`: what may leave the funder for the purses in any 24 hours, in lamports, and what stays with the funder. The first has no default: whose money it is says it, and without it there is no refill.
+# `refill`: what may leave its key for the purses in any 24 hours, in lamports, and what stays there. The first has no default: whose money it is says it, and without it there is no refill.
 REFILL_LAMPORTS_A_DAY="${SSQ_REFILL_LAMPORTS_A_DAY:-}"
 REFILL_LEAVES="${SSQ_REFILL_LEAVES:-100000000}"
+# The key that it pays from: one of its own, with no more on it than you would lose. Not the funder's, which may replace the network's programs and belongs on no machine that runs.
+REFILL_KEY="${SSQ_REFILL_KEY:-}"
 
 # Optional command wrapper (e.g. memory-capped launcher in operator.env), demo seeder & Playwright
 EXEC_WRAPPER="${SSQ_EXEC_WRAPPER:-}"
@@ -169,7 +178,8 @@ Subcommands:
                 that can come back goes there: what the keys have, the rent of what they sealed and lent,
                 and of the network's programs. It says what did not. With `--erase` the release's files go
                 too, but never the keys of a network on a public cluster. Run it again after a break.
-  program       After network, deploy vault_node.so, stake.so, trampoline.so,
+  program       (Each program is handed over to SSQ_PROGRAM_AUTHORITY, whose key is not on this machine.)
+                After network, deploy vault_node.so, stake.so, trampoline.so,
                 escape_item.so, dsig_solana_sbf.so (the proofs of private notes, for
                 escape_item.so) and the external last_proof.so at the generated addresses. With
                 `--vault checks`: solana_squared_sbf.so, trampoline.so, dsig_solana_sbf.so.
@@ -191,8 +201,8 @@ Subcommands:
                 excludes agents and bounty contracts.
   maker         Start `ssqnew-maker`, which keeps a private order standing for visitors and
                 places the next after each fill, within SSQ_MAKER_LAMPORTS_A_DAY.
-  refill        Bring the purse of everybody who settles back to what `bootstrap` gave it, out of the funder,
-                within SSQ_REFILL_LAMPORTS_A_DAY in any 24 hours. `swap` writes it down as a timer,
+  refill        Bring the purse of everybody who settles back to what `bootstrap` gave it, out of the key
+                SSQ_REFILL_KEY, within SSQ_REFILL_LAMPORTS_A_DAY in any 24 hours. `swap` writes it down as a timer,
                 `solana2-refill.timer`, and does not switch it on.
   journey       Check accounts and exits. Flow and tickets depend on the manifest.
   playwright    Run `dreggference/web/scripts/demo-flow-e2e.mjs` in real Chromium
@@ -542,14 +552,48 @@ program_show() {
   die "looking at the program $2: $(sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' <<<"$said")"
 }
 
-# CLI_CFG KEY SO: whether exactly this program is at that key's address, by the funder's authority. What follows the program in its account is empty room.
+# CLI_CFG ADDRESS: who may replace the program there, if there is one.
+authority_at() {
+  program_show "$1" "$2" > "$NET_DIR/.show.json" || return 1
+  python3 -I -c 'import json, sys
+print(json.load(open(sys.argv[1])).get("authority") or "nobody")' "$NET_DIR/.show.json"
+}
+
+# Before anything is paid for: that there is such an authority where the money is real, and that somebody has its key.
+check_program_authority() {
+  local funder
+  [[ "$EXECUTE" == 1 ]] || return 0
+  if [[ -z "$PROGRAM_AUTHORITY" ]]; then
+    on_own_validator || die "SSQ_PROGRAM_AUTHORITY names nobody. Make a key where nothing of the network runs, keep it well, and give its address: with the key lost no program can be mended, and their rent does not come back"
+    return 0
+  fi
+  funder="$("$SOLANA_CMD" address -k "$FUNDER_KEY")"
+  [[ "$PROGRAM_AUTHORITY" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ && "$PROGRAM_AUTHORITY" != "$funder" ]] || die "SSQ_PROGRAM_AUTHORITY is the address of a key that is not the funder's"
+  "$SOLANA_CMD" verify-offchain-signature --signer "$PROGRAM_AUTHORITY" "the programs of $REV" "$PROGRAM_AUTHORITY_PROOF" > /dev/null 2>&1 \
+    || die "nobody has shown that they have the key of $PROGRAM_AUTHORITY. Where it is: solana sign-offchain-message -k <its file> \"the programs of $REV\", and the answer into SSQ_PROGRAM_AUTHORITY_PROOF. A program that is handed to a wrong address is nobody's for good"
+}
+
+# CLI_CFG ADDRESS LABEL: give the program there to PROGRAM_AUTHORITY, unless it has it.
+hand_over() {
+  local now
+  [[ -n "$PROGRAM_AUTHORITY" ]] || return 0
+  now="$(authority_at "$1" "$2")" || die "$3 is not there after its upload"
+  if [[ "$now" == "$PROGRAM_AUTHORITY" ]]; then return 0; fi
+  "$SOLANA_CMD" -C "$1" -k "$FUNDER_KEY" program set-upgrade-authority "$2" --upgrade-authority "$FUNDER_KEY" --new-upgrade-authority "$PROGRAM_AUTHORITY" \
+    --skip-new-upgrade-authority-signer-check 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' || die "$3 was not handed over: the same command goes on"
+  now="$(authority_at "$1" "$2")" || die "$3 is gone"
+  [[ "$now" == "$PROGRAM_AUTHORITY" ]] || die "$3 is still $now's and not $PROGRAM_AUTHORITY's"
+  note "$3 is $PROGRAM_AUTHORITY's now, and no key of this machine can replace it"
+}
+
+# CLI_CFG KEY SO: whether exactly this program is at that key's address, by the funder's authority or by that of the network's programs. What follows the program in its account is empty room.
 program_is_there() {
   local at funder tmp size
   tmp="$(dirname "$2")"
   at="$("$SOLANA_CMD" address -k "$2" 2>/dev/null)" && funder="$("$SOLANA_CMD" address -k "$FUNDER_KEY" 2>/dev/null)" || return 1
   program_show "$1" "$at" > "$tmp/show.json" || return 1
   python3 -I -c 'import json, sys
-sys.exit(json.load(open(sys.argv[1])).get("authority") != sys.argv[2])' "$tmp/show.json" "$funder" 2>/dev/null || return 1
+sys.exit(json.load(open(sys.argv[1])).get("authority") not in [a for a in sys.argv[2:] if a])' "$tmp/show.json" "$funder" "$PROGRAM_AUTHORITY" 2>/dev/null || return 1
   rm -f -- "$tmp/there.so"
   "$SOLANA_CMD" -C "$1" -k "$FUNDER_KEY" program dump "$at" "$tmp/there.so" > /dev/null 2>&1 || return 1
   size="$(wc -c < "$3")"
@@ -566,6 +610,7 @@ deploy_sbf() {
   if [[ "$EXECUTE" -eq 1 ]] && program_is_there "$cli_cfg" "$key_path" "$so_path"; then
     rm -f -- "$buffer"
     note "$label is there already, byte for byte"
+    hand_over "$cli_cfg" "$("$SOLANA_CMD" address -k "$key_path")" "$label"
     return
   fi
   note "deploying $label: $so_path -> $(basename "$key_path")"
@@ -579,6 +624,7 @@ deploy_sbf() {
       "$so_path" 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' || rc=$?
     [[ "$rc" -eq 0 ]] || die "$label deploy failed (rc=$rc). What was written is in the buffer of $buffer: the same command goes on from there"
     rm -f -- "$buffer"
+    hand_over "$cli_cfg" "$("$SOLANA_CMD" address -k "$key_path")" "$label"
   else
     printf '[dry-run] %s -C %s -k %s program deploy --program-id %s --upgrade-authority %s --buffer %s --with-compute-unit-price 1000 --max-sign-attempts 20 %s\n' \
       "$SOLANA_CMD" "$cli_cfg" "$FUNDER_KEY" "$key_path" "$FUNDER_KEY" "$buffer" "$so_path"
@@ -731,6 +777,7 @@ cmd_program() (
   local tmp="$NET_DIR/deploy-preview" cli_cfg
   if [[ "$EXECUTE" == 1 ]]; then
     [[ -r "$NET_DIR/node.env" && -r "$FUNDER_KEY" ]] || die "run network first and provide --funder-key"
+    check_program_authority
     tmp="$(mktemp -d "$NET_DIR/.deploy.XXXXXXXX")"
     trap 'rm -rf -- "$tmp"' EXIT
     python3 -I - "$NET_DIR" "$tmp" "$VAULT_KIND" <<'PY'
@@ -1235,7 +1282,7 @@ watch_command() {
   # A purse is short at half of what it is filled with, and not at the watch's own 24 hours, which one of 18 never has.
   if [[ -n "$PRODUCER_HOURS" ]]; then
     if program_takes watch --purse-hours; then
-      watch_args+=(--purse-hours "$((PRODUCER_HOURS / 2 > 7 ? PRODUCER_HOURS / 2 : 7))")
+      watch_args+=(--purse-hours "$((PRODUCER_HOURS / 2 > 0 ? PRODUCER_HOURS / 2 : 1))")
     elif (( PRODUCER_HOURS <= 24 )); then
       note "THIS RELEASE'S WATCH SAYS THAT THE PURSES ARE SHORT FROM THE FIRST MINUTE ON: it warns at 24 hours of fees, and they are filled for $PRODUCER_HOURS"
     fi
@@ -1432,14 +1479,15 @@ cmd_maker() {
 
 # NET: the arguments of `refill` for the network in that directory, in `refill_args`.
 refill_command() {
-  refill_args=(refill --dir "$1" --funder-key "$FUNDER_KEY" --most-lamports-a-day "$REFILL_LAMPORTS_A_DAY" --leave-lamports "$REFILL_LEAVES" --execute)
+  refill_args=(refill --dir "$1" --funder-key "$REFILL_KEY" --most-lamports-a-day "$REFILL_LAMPORTS_A_DAY" --leave-lamports "$REFILL_LEAVES" --execute)
   if [[ -n "$PRODUCER_HOURS" ]]; then refill_args+=(--producer-hours "$PRODUCER_HOURS"); fi
   if somebody_is_told; then refill_args+=(--tell "$1/tell.sh"); fi
 }
 
 cmd_refill() {
   local refill_args=()
-  [[ -n "$REFILL_LAMPORTS_A_DAY" ]] || die "say in SSQ_REFILL_LAMPORTS_A_DAY how many lamports may leave the funder in 24 hours"
+  [[ -n "$REFILL_LAMPORTS_A_DAY" ]] || die "say in SSQ_REFILL_LAMPORTS_A_DAY how many lamports may leave its key in 24 hours"
+  [[ -n "$REFILL_KEY" ]] || die "name in SSQ_REFILL_KEY a key of its own to pay from, and not the funder's"
   refill_command "$NET_DIR"
   if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "$BIN" "${refill_args[@]}")"; return; fi
   (
@@ -1454,8 +1502,8 @@ cmd_refill() {
 # The refill of the public network as a timer. It is written down and left off: `systemctl --user enable --now solana2-refill.timer` is the word that lets money go by itself.
 install_refill_units() {
   local net="$1" refill_args=()
-  if [[ -z "$REFILL_LAMPORTS_A_DAY" ]]; then
-    note "no refill is prepared: SSQ_REFILL_LAMPORTS_A_DAY is not set"
+  if [[ -z "$REFILL_LAMPORTS_A_DAY" || -z "$REFILL_KEY" ]]; then
+    note "no refill is prepared: it wants SSQ_REFILL_LAMPORTS_A_DAY and SSQ_REFILL_KEY"
     return
   fi
   if ! program_takes refill --most-lamports-a-day; then
@@ -2100,6 +2148,7 @@ cmd_deploy() {
     # What the end needs is asked for at the beginning, and not when the network has been paid for.
     check_gate_tools
     [[ -r "$FUNDER_KEY" ]] || die "no funder key at $FUNDER_KEY"
+    check_program_authority
   fi
   step release install_release
   if [[ "$EXECUTE" == 1 && -e "$NET_DIR" && ! ( -s "$NET_DIR/node.env" && -s "$NET_DIR/front.toml" ) ]]; then
@@ -2241,6 +2290,7 @@ close_programs() (
   tmp="$(mktemp -d "$NET_DIR/.close.XXXXXXXX")"
   trap 'rm -rf -- "$tmp"' EXIT
   cfg="$(write_solana_cli_cfg "$tmp")"
+  local whose key
   python3 -I - "$NET_DIR" "$cfg" > "$tmp/programs" <<'PY'
 import base64, json, pathlib, re, sys, tomllib, urllib.request
 net = pathlib.Path(sys.argv[1])
@@ -2280,8 +2330,17 @@ for name, key in ids.items():
 PY
   while read -r what at name why; do
     if [[ "$what" == left ]]; then note "the program $name at $at stays: $why"; continue; fi
-    if ! program_show "$cfg" "$at" > /dev/null; then note "the program $name at $at is not there"; continue; fi
-    "$SOLANA_CMD" -C "$cfg" -k "$FUNDER_KEY" program close "$at" --authority "$FUNDER_KEY" --recipient "$SWEEP_TO" --bypass-warning 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' \
+    if ! whose="$(authority_at "$cfg" "$at")"; then note "the program $name at $at is not there"; continue; fi
+    key="$FUNDER_KEY"
+    if [[ "$whose" != "$("$SOLANA_CMD" address -k "$key")" ]]; then
+      key="$PROGRAM_AUTHORITY_KEY"
+      if [[ -z "$key" || "$whose" != "$("$SOLANA_CMD" address -k "$key")" ]]; then
+        note "the program $name at $at stays, and its rent with it: it is $whose's. Where that key is:"
+        note "  solana -u ${L1_RPC_PUBLIC%/} -k <its file> program close $at --recipient $SWEEP_TO --bypass-warning"
+        continue
+      fi
+    fi
+    "$SOLANA_CMD" -C "$cfg" -k "$FUNDER_KEY" program close "$at" --authority "$key" --recipient "$SWEEP_TO" --bypass-warning 2>&1 | sed 's/api-key=[A-Za-z0-9-]*/api-key=<redacted>/g' \
       || die "the program $name at $at was not closed"
   done < "$tmp/programs"
   # An upload that broke off has a program's whole rent in its buffer.

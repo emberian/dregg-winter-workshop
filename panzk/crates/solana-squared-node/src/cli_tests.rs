@@ -599,7 +599,7 @@ fn the_staging_script_runs_commands_of_this_program() {
         // What earlier networks left there is named by its address on Solana.
         let there = Pubkey::new_from_array([9; 32]).to_string();
         let shared: Vec<_> = ["SSQ_SHARED_VAULT", "SSQ_SHARED_TRAMPOLINE", "SSQ_SHARED_VERIFIER", "SSQ_SEALER"].into_iter().map(|v| (v, Path::new(&there))).collect();
-        let limit = [("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000"))];
+        let limit = [("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000")), ("SSQ_REFILL_KEY", Path::new("/keys/refill.json"))];
         let (ok, said) = stage(&args, if sub == ["--vault", "checks"] { &shared } else if sub.last() == Some(&"refill") { &limit } else { &[] });
         if said.contains(" keygen ") {
             // Which clock a network has is said once and for good, and the length of a slot goes with it.
@@ -658,7 +658,13 @@ fn the_staging_script_prepares_a_refill_and_does_not_start_it() {
     assert!(!ok && said.contains("SSQ_REFILL_LAMPORTS_A_DAY"), "{said}");
     let (ok, said) = run("swap", &[]);
     assert!(ok && said.contains("no refill is prepared") && !said.contains("solana2-refill"), "{said}");
-    let (ok, said) = run("swap", &[("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000"))]);
+    // The funder's key may replace the vault's program: nothing takes it for this unasked.
+    let limit = ("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000"));
+    let (ok, said) = run("refill", &[limit]);
+    assert!(!ok && said.contains("SSQ_REFILL_KEY"), "{said}");
+    assert!(run("swap", &[limit]).1.contains("no refill is prepared"));
+    let (ok, said) = run("swap", &[limit, ("SSQ_REFILL_KEY", Path::new("/keys/refill.json"))]);
+    assert!(said.contains("--funder-key /keys/refill.json"), "{said}");
     assert!(ok && said.contains("solana2-refill.timer (mode 644)") && said.contains("--most-lamports-a-day 5000000000") && said.contains("prepared and OFF"), "{said}");
     // Nodes that all answer may refuse each other the next batch: a swap stands only when batches follow it.
     assert!(said.contains("2 batches made after the restart"), "{said}");
@@ -718,18 +724,35 @@ fn the_staging_script_deploys_where_keygen_says() {
     let [bin, funder, helius, deployed] = ["bin", "funder.json", "helius", "deployed"].map(|f| at.join(f));
     std::fs::create_dir(&bin).unwrap();
     // The key that deploys, as the list of 64 numbers that it is in its file, and the program.
-    // Whatever else it is asked, whether the program is there above all, it does not know. The buffer has to be there, for the next attempt.
-    let solana = "#!/bin/sh\ncase \" $* \" in *\" program deploy \"*) ;; *) exit 1;; esac\n[ -z \"$FAILS\" ] || exit 1\nfor a; do [ \"$was\" = --buffer ] && { [ -s \"$a\" ] || exit 1; }; was=\"$a\"; done\nwhile [ $# -gt 1 ]; do [ \"$1\" = --program-id ] && id=\"$2\"; shift; done\nprintf '%s %s\\n' \"$(tr -d '[] ' < \"$id\")\" \"$1\" >> \"$DEPLOYED\"\n";
+    // It knows a program by the name of its key's file, and who may replace it. The buffer has to be there, for the next attempt. Whoever the cold key is of has signed `good`.
+    let solana = r##"#!/bin/sh
+id=; to=; for a; do case "$was" in --program-id) id="$a";; --new-upgrade-authority) to="$a";; --buffer) [ -s "$a" ] || exit 1;; -k) key="$a";; set-upgrade-authority|show) at="$a";; json) at="$a";; esac; was="$a"; last="$a"; done
+case " $* " in
+*" program deploy "*) [ -z "$FAILS" ] || exit 1; printf '%s %s\n' "$(tr -d '[] ' < "$id")" "$last" >> "$DEPLOYED"; echo funder > "$DEPLOYED.$(basename "$id" .json)";;
+*" set-upgrade-authority "*) echo "$to" > "$DEPLOYED.$at";;
+*" program show "*) [ -s "$DEPLOYED.$at" ] || { echo "Unable to find the account"; exit 1; }; printf '{"authority":"%s"}' "$(cat "$DEPLOYED.$at")";;
+*" verify-offchain-signature "*) [ "$last" = good ];;
+"  address "*|" address "*) basename "$key" .json;;
+*) exit 1;;
+esac
+"##;
     std::fs::write(bin.join("solana"), solana).unwrap();
     std::fs::set_permissions(bin.join("solana"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(&funder, "[]").unwrap();
     std::fs::write(&helius, "a-key").unwrap();
     let buffers = || std::fs::read_dir(at.join("net-trial1/buffers")).map_or(vec![], |d| d.map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect::<Vec<_>>());
+    let cold = Pubkey::new_from_array([5; 32]).to_string();
     let with = |more: &[(&str, &Path)]| {
         let args = ["--execute-stage", "--rev", "trial1", "--deploy-dir", at.to_str().unwrap(), "--funder-key", funder.to_str().unwrap(), "--solana-bin-dir", bin.to_str().unwrap(), "program"];
-        stage(&args, &[&[("HELIUS_API_KEY_FILE", helius.as_path()), ("DEPLOYED", deployed.as_path())][..], more].concat())
+        stage(&args, &[&[("HELIUS_API_KEY_FILE", helius.as_path()), ("DEPLOYED", deployed.as_path()), ("SSQ_PROGRAM_AUTHORITY", Path::new(&cold)), ("SSQ_PROGRAM_AUTHORITY_PROOF", Path::new("good"))][..], more].concat())
     };
     let run = || with(&[]);
+    let whose = |name: &str| std::fs::read_to_string(at.join(format!("deployed.{name}"))).unwrap_or_default();
+    // Where the money is real, nothing is paid for until somebody has shown that they have the key that will replace the programs.
+    for (more, why) in [([("SSQ_PROGRAM_AUTHORITY", Path::new(""))], "names nobody"), ([("SSQ_PROGRAM_AUTHORITY_PROOF", Path::new("bad"))], "nobody has shown")] {
+        let (ok, said) = with(&more);
+        assert!(!ok && said.contains(why) && !deployed.exists(), "{said}");
+    }
     // An upload that broke off leaves its buffer's key, and the next goes on with the same one: another key would leave the program's rent behind in the first.
     let (ok, said) = with(&[("FAILS", Path::new("1"))]);
     let left = buffers();
@@ -739,6 +762,10 @@ fn the_staging_script_deploys_where_keygen_says() {
     let (ok, said) = run();
     assert!(ok, "{said}");
     assert!(buffers().is_empty(), "a program that is up needs no buffer");
+    for name in ["program", "stake", "trampoline", "decider"] {
+        assert_eq!(whose(name).trim(), cold, "{name} is not the funder's any more");
+        std::fs::remove_file(at.join(format!("deployed.{name}"))).unwrap();
+    }
     let p = m.custody.as_ref().expect("a network that proofs settle has its custody programs");
     let want = [
         (m.program_id().unwrap(), "program", "vault_node.so"),
@@ -758,6 +785,7 @@ fn the_staging_script_deploys_where_keygen_says() {
     std::fs::remove_file(made.keys_dir.join("stake.key")).unwrap();
     let (ok, said) = run();
     let log = std::fs::read_to_string(&deployed).unwrap();
+    ["program", "trampoline", "decider"].iter().for_each(|n| std::fs::remove_file(at.join(format!("deployed.{n}"))).unwrap());
     assert!(ok && said.contains("stake.so is another network's too") && log.lines().count() == 3 && !log.contains("stake.so"), "{said}\n{log}");
     std::fs::remove_file(&deployed).unwrap();
     std::fs::write(made.keys_dir.join("decider.key"), hex::encode([7u8; 32])).unwrap();

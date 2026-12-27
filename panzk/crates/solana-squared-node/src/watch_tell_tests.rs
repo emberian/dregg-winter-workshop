@@ -302,6 +302,16 @@ fn idle_purse_warns_before_empty_and_clears_after_funding() {
     assert!(hears(&mut t, &mut w, 6_300).is_none() && w.well());
     update(&mut w, 7_000, 9);
     has(&hears(&mut t, &mut w, 13_000).unwrap(), &["9 hours left"]);
+
+    // Nor is one for nine hours in need at once when a third of it is spent.
+    let (mut w, mut t) = (Watch { purse_hours: 4, ..a_watch() }, teller("true", None));
+    update(&mut w, 100, 5);
+    assert!(hears(&mut t, &mut w, 6_300).is_none() && w.well());
+    update(&mut w, 7_000, 3);
+    hears(&mut t, &mut w, 13_000).unwrap();
+    assert!(w.troubles.iter().any(|x| x.over_ms.is_none() && x.kind == Kind::Purse));
+    update(&mut w, 14_000, 2);
+    assert!(w.troubles.iter().any(|x| x.over_ms.is_none() && x.kind == Kind::PurseUrgent));
 }
 
 /// A settler that Solana refuses for want of lamports is told of at once, however many hours its purse is said to last, and that it was paid.

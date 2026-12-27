@@ -83,6 +83,23 @@ scripts/stage-helius-devnet.sh --env-file operator.env --execute-stage teardown
 6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `maker`, so that [an order stands again after each fill](#a-maker-for-private-orders). Then run `playwright` with the staged web tag, and `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
 7. To stop the trial, run `teardown`, or `unstage` then `down`. Publication and public cutover are separate operator decisions. Review the dry runs for `sync-manifest`, `swap` and `back` before scheduling a change. To export a public copy separately, use `solana-squared manifest --manifest net/network.toml --out public.toml` and check it before publication.
 
+### The key that replaces the programs
+
+Whoever has it can put another program in the vault's place and take everything. So it is made, and stays, where nothing of the network runs:
+
+```sh
+solana-keygen new -o programs.json                                        # on that machine; write its seed phrase down
+solana address -k programs.json                                           # SSQ_PROGRAM_AUTHORITY
+solana sign-offchain-message -k programs.json "the programs of <rev>"     # SSQ_PROGRAM_AUTHORITY_PROOF
+```
+
+Both answers go into the env file, and the key goes nowhere. `program` uploads with the funder's key and hands each program over to that address at once. It stops before it pays for anything where the signature is not that key's, for a program that is handed to a mistyped address is nobody's for good. On a public cluster it is refused without such an address. A program of this network that is handed over already is recognized.
+
+* **To replace a program** or to close it, use that key, there: `solana -u devnet -k programs.json program deploy --program-id <address> <file>`.
+* **`teardown` gets all other SOL back without it**, and prints the command that closes each program for its rent. Where the key's file is on the machine that runs `teardown`, name it in `SSQ_PROGRAM_AUTHORITY_KEY` and it closes them itself.
+* **With the key lost**, nobody mends a program any more, and their rent, 7.2 SOL on Devnet, does not come back. The network goes on.
+* **The funder's key** may leave the machine as soon as the network is up. Refills have [a key of their own](#producer-balances).
+
 **What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer, the front, the maker and the watch. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, or the network has not certified two batches after the restart (`SSQ_SWAP_BATCHES`), `swap` puts all of it back and starts what ran before; `back` does the same later, and also after a swap that was killed half way.
 
 **After a swap, go the way of a visitor once**, over the public address and with private orders:
@@ -269,23 +286,23 @@ In `sequencer.toml`:
 
 `any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).
 
-**Producer balances.** On a proof network with several producers, `bootstrap --dry-run` lists a fee budget for each producer, including producer zero (`payer.key`). The other producers pay from `producer-i.key`. The default is 36 busy hours for each share of the starting stake. Pass `--producer-hours 12` to both the dry run and bootstrap for a shorter run. Each producer gets at least 0.2 SOL for fees. Settlement rent is separate. The estimate uses 432,000 Solana slots per day, one winner per 40 ledger slots on average and 1,125,000 lamports per block including certification. At two Solana slots per ledger slot this budgets 6.075 SOL a day across the producers, or 9.1125 SOL for 36 hours before minimums. At one slot it is twice that. On a network whose producers take turns on demand that is about the most that Devnet can take at all, one settlement of some 210 transactions after another: an hour there is an hour of uninterrupted crowd, and without visitors no batch is made and nothing is paid. Recalculate earlier examples of bootstrap costs with the current dry run.
+<a id="producer-balances"></a>**Producer balances.** On a proof network with several producers, `bootstrap --dry-run` lists a fee budget for each producer, including producer zero (`payer.key`). The other producers pay from `producer-i.key`. The default is 36 busy hours for each share of the starting stake. Pass `--producer-hours 12` to both the dry run and bootstrap for a shorter run. Each producer gets at least 0.2 SOL for fees. Settlement rent is separate. The estimate uses 432,000 Solana slots per day, one winner per 40 ledger slots on average and 1,125,000 lamports per block including certification. At two Solana slots per ledger slot this budgets 6.075 SOL a day across the producers, or 9.1125 SOL for 36 hours before minimums. At one slot it is twice that. On a network whose producers take turns on demand that is about the most that Devnet can take at all, one settlement of some 210 transactions after another: an hour there is an hour of uninterrupted crowd, and without visitors no batch is made and nothing is paid. Recalculate earlier examples of bootstrap costs with the current dry run.
 
 Idle blocks can [share a proof](provers.md). Priority fees, bursts of wins, changes of stake and covering for another producer all affect the actual duration. If a maker runs out, the other producers can still certify and settle after the standby interval of twelve rounds. [Monitor each payer](monitoring.md) and fund the key that is low.
 
-**Purses that are filled up by themselves.** `solana-squared refill` looks at the payer, the producers and the provers and brings each back to what `bootstrap` gave it, out of the funder's key. Rent that Solana has of a settler at the moment counts as its own.
+**Purses that are filled up by themselves.** `solana-squared refill` looks at the payer, the producers and the provers and brings each back to what `bootstrap` gave it, out of a key of its own. Rent that Solana has of a settler at the moment counts as its own.
 
 ```sh
-solana-squared refill --dir <net> --funder-key <file> --producer-hours 18 --most-lamports-a-day 5000000000            # says what it would pay
-solana-squared refill --dir <net> --funder-key <file> --producer-hours 18 --most-lamports-a-day 5000000000 --execute
+solana-squared refill --dir <net> --funder-key <its key> --producer-hours 18 --most-lamports-a-day 5000000000            # says what it would pay
+solana-squared refill --dir <net> --funder-key <its key> --producer-hours 18 --most-lamports-a-day 5000000000 --execute
 ```
 
-* **No more than the limit leaves the funder in any 24 hours**, whatever empties the purses. There is no default for it. Every payment has a line in `<net>/refilled.txt` before it is made, and the limit goes by that file, so keep it.
-* **When the limit or the funder is short**, first as many settlers as possible get the rent of a settlement and six hours of fees, those that lack least before the others. What is left goes to whose fees end first. `--leave-lamports` stay with the funder, 0.1 SOL unless you say otherwise.
+* **No more than the limit leaves the key in any 24 hours**, whatever empties the purses. There is no default for it. Every payment has a line in `<net>/refilled.txt` before it is made, and the limit goes by that file, so keep it.
+* **When the limit or the key is short**, first as many settlers as possible get the rent of a settlement and six hours of fees, or a third of a full purse if that is less, those that lack least before the others. What is left goes to whose fees end first. `--leave-lamports` stay on the key, 0.1 SOL unless you say otherwise.
 * **It ends with an error** when somebody has less than that afterwards. `--tell <command>` gets one message a day about it: the least that one of them needs, what is left of the limit, or that the funder is short. A limit under some 3 SOL on Devnet never brings back a settler whose rent is gone, and the message says so.
 * **Purses that ran dry are filled before a network is started.** A settler with nothing says that it is not ready, and `up` and `swap` wait for it. `refill` needs no node.
-* In the staging script it is `refill`, with `SSQ_REFILL_LAMPORTS_A_DAY` in the env file. With that number `swap` also writes `solana2-refill.timer`, which looks every half hour, **and leaves it off**: `systemctl --user enable --now solana2-refill.timer` switches it on, and `disable --now` off.
-* The funder's key is on the machine of the network then, and whoever has that machine has all that the key has. Give it no more than you would lose.
+* In the staging script it is `refill`, with `SSQ_REFILL_LAMPORTS_A_DAY` and `SSQ_REFILL_KEY` in the env file. With both `swap` also writes `solana2-refill.timer`, which looks every half hour, **and leaves it off**: `systemctl --user enable --now solana2-refill.timer` switches it on, and `disable --now` off.
+* **Its key is one of its own**, `SSQ_REFILL_KEY` in the script, with no more on it than you would lose: whoever has the machine has it. `refill` refuses a key that may replace one of the network's programs, as the funder's may that deployed them. That one leaves the machine when the network is up.
 
 **The single sequencer's purse.** A batch costs its settler the same whatever is in it, and a deposit of one lamport asks for one. The sequencer gives away `burst` batches at once and one more every `every_ms`. Strangers can make it settle at most `burst + t / every` batches by time `t` (`SettlingPurse.spent_is_bounded`), and there is a batch after `every` at the latest (`nobody_waits_longer`). A batch takes what its proof has room for, in the room `open` eight deposits to accounts of keys, four to others and 20 transactions, so with nothing left to give away whoever comes behind 400 deposits to accounts waits for 51 batches, almost three and a half hours (`waits_for_those_ahead`). After a restart the purse is full again. A batch that has `settle_lamports` for its settler is made at once and takes nothing out. With the defaults that is at most 0.06 SOL of fees in the first hour and 0.014 in each later one. Solana also keeps the rent of a batch's record, 782,800 lamports, until all it pays is claimed; a stranger can leave an exit that nobody is able to claim, and then the total is 0.11 and 0.026. `keygen` writes the section for a network whose Solana is not local.
 

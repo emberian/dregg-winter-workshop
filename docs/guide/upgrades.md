@@ -68,7 +68,7 @@ solana-squared vault --manifest network.toml
 
 `programs` lists each program that the vault's money goes by, with `replaced_by`: an address, or `nobody`. It is null, with a reason, where that cannot be read. Never take null for nobody.
 
-As long as `replaced_by` is an address, whoever signs for it can take everything in the vault, whatever is proved about the program that is there today. The staging script deploys with the funder's key as that authority.
+As long as `replaced_by` is an address, whoever signs for it can take everything in the vault, whatever is proved about the program that is there today. The staging script [hands each program over](operating.md#the-key-that-replaces-the-programs) to an address whose key was never on that machine.
 
 | Policy | What people have | What it costs |
 |---|---|---|

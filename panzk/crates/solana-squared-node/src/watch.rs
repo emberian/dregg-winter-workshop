@@ -417,6 +417,8 @@ const DISK_LEAST_MS: u64 = 3_600_000;
 const DISK_EVERY_MS: u64 = 600_000;
 /// Hours of fees at which whoever settles is short, where nobody says another number.
 const PURSE_HOURS: u64 = 24;
+/// And at which that is urgent, or half of what the first number is if that is less.
+const URGENT_HOURS: u64 = 6;
 /// Batches of which it is remembered what was shown.
 const KEPT: usize = 1 << 16;
 
@@ -874,9 +876,9 @@ impl Watch {
         });
         let needs = match (short, hours) {
             (Some(Some(why)), _) => Some(Some((Kind::PurseUrgent, format!("Solana refused {name} a settlement: {why}.")))),
-            (_, Some((h, seconds))) if h <= self.purse_hours.max(6) => {
+            (_, Some((h, seconds))) if h <= self.purse_hours => {
                 let rate = if seconds == 0 { "the busy-day budget".to_owned() } else { format!("the last {} minutes of spending", seconds / 60) };
-                Some(Some((if h <= 6 { Kind::PurseUrgent } else { Kind::Purse }, format!("{name} has {h} hours left for settlement fees based on {rate}."))))
+                Some(Some((if h <= URGENT_HOURS.min(self.purse_hours / 2) { Kind::PurseUrgent } else { Kind::Purse }, format!("{name} has {h} hours left for settlement fees based on {rate}."))))
             }
             (Some(None), _) => Some(None),
             // It did not say.
@@ -1302,7 +1304,7 @@ pub struct Options {
     /// whose purse is empty leaves an entry for half of the lease, and that is as it should be.
     #[arg(long)]
     pub within: Option<u64>,
-    /// Whoever settles is short of money when it has fees for so many busy hours or fewer, and urgently at six. Give less than what its purse has when it is full (`bootstrap --producer-hours`): a
+    /// Whoever settles is short of money when it has fees for so many busy hours or fewer, and urgently at six, or at half of this number if that is less. Give less than what its purse has when it is full (`bootstrap --producer-hours`): a
     /// purse that is filled for 18 hours never has more than 24.
     #[arg(long, default_value_t = PURSE_HOURS)]
     pub purse_hours: u64,

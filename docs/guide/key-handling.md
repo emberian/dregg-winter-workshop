@@ -20,16 +20,17 @@ solana-squared keys inspect --dir <dir> --json
 
 | Key | What it can do | Keep it |
 |---|---|---|
-| The programs' upgrade authority. No file of `keygen` | Replace the vault's program, and so take everything | A multisig, or give it up: [who may replace the programs](upgrades.md#who-may-replace-the-programs). The staging script leaves it with the *funder's* key |
+| The programs' upgrade authority. No file of `keygen` | Replace the vault's program, and so take everything | A multisig, or give it up: [who may replace the programs](upgrades.md#who-may-replace-the-programs). The staging script [hands the programs over](operating.md#the-key-that-replaces-the-programs) to an address, and the key of it is never on the network's machine. With the key lost no program can be mended and none closed for its rent |
 | `authority.key` | Opens the vault and its stake pool. The vault's address is made of it. Afterwards no instruction asks for it, so it cannot freeze, pay or change anything | Offline. There is nothing to rotate |
 | `program.key`, `stake.key`, `trampoline.key`, `decider.key`, `escape.key`, `crossing.key`, `verifier.key` | The address of a program, for its first deployment | Offline once deployed. They do not replace a program |
 | `dregg-mint.key` | The address of the bond's token, when it is made. `bootstrap` closes the supply | Offline |
-| The funder's key | Pays for everything at the beginning | Offline, and with no authority left on it |
+| The funder's key | Pays for everything at the beginning | Offline as soon as the network is up, and with no authority left on it. [Refills](operating.md) have a key of their own |
 
 ## Hot keys
 
 | Key | What whoever has it can do | If it is taken |
 |---|---|---|
+| The key of `refill`. No file of `keygen` | Spend what is on it. `refill` refuses one that may replace a program | Send the rest elsewhere, and name another. Have no more on it than some days of fees |
 | `operator.key`, `producer-<i>.key` | Sign blocks and promises. A self-funded voter can also withdraw its stake. A separately funded voter can lose its stake to slashing | The funder should unbond at once. For a self-funded voter the thief can also withdraw. See [separate funding](#separate-funding) |
 | `committee-<i>.ed25519.key` | Sign headers that Solana takes, seal inputs, give the seat away. In a network of producers it is the same key as the producer's, and `keys inspect` says so | One sequencer: `seat give` to a new key at once. It counts in one to two epochs |
 | `committee-<i>.master.key` | Vote and open sealed orders in the first epoch | Hand over. Erased when the epoch ends. In a network of many producers there is no hand-over yet, so it stays, and is as precious as the key above |

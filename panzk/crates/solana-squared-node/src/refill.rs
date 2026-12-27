@@ -6,8 +6,9 @@
 //!
 //! * **In any 24 hours no more leaves the funder than `--most-lamports-a-day`**, whatever empties the purses. A payment has a line in the ledger, on the disk, before it is made. One that Solana refused
 //!   gets its place in the day back by a second line; one that may have landed does not.
-//! * **Where that or the funder is short**, first as many as possible get what settling and [`WORKS`] hours take, those that lack least before the others, for a purse with less than the rent settles
+//! * **Where that or the funder is short**, first as many as possible get what settling and some hours of fees take ([`WORKS`]), those that lack least before the others, for a purse with less than the rent settles
 //!   nothing. What is left then goes to whose fees end first.
+//! * **The key that pays may do nothing else.** It is on a machine that runs, so one that may replace a program of the network is refused: whoever takes it would take the vault.
 //! * **Whoever cannot settle for long is no secret**: the command of `--tell` gets one message about it a day, and this ends with an error.
 
 use std::fmt;
@@ -27,7 +28,7 @@ use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::l1::{HttpRpc, L1Rpc, Unlanded, VaultClient, rpc_url, signed_tx};
 
 const DAY: u64 = 86_400;
-/// Hours of fees with which a settler is taken to work.
+/// Hours of fees with which a settler is taken to work, or a third of a full purse if that is less.
 const WORKS: u32 = 6;
 /// Less than this is not worth a transaction.
 const LEAST: u64 = 10_000_000;
@@ -41,7 +42,7 @@ pub struct Options {
     /// The directory `keygen` wrote: `network.toml` and `keys/`.
     #[arg(long)]
     pub dir: PathBuf,
-    /// Pays for it: a key in hex or as the Solana CLI writes it.
+    /// Pays for it: a key in hex or as the Solana CLI writes it, with no more on it than you would lose. A key that may replace one of the network's programs is refused.
     #[arg(long)]
     pub funder_key: PathBuf,
     /// Lamports that may leave the funder by this in any 24 hours.
@@ -86,7 +87,7 @@ impl Settler {
     /// What it has to have to work.
     fn works(&self) -> u64 {
         let some = u64::try_from(u128::from(self.daily) * u128::from(WORKS) / 24).unwrap_or(u64::MAX);
-        self.lent.saturating_add(some.min(self.fees))
+        self.lent.saturating_add(some.min(self.fees / 3))
     }
 
     fn lasts(&self, has: u64) -> u64 {
@@ -194,6 +195,20 @@ fn sol(lamports: u64) -> String {
     format!("{}.{:03}", lamports / 1_000_000_000, lamports % 1_000_000_000 / 1_000_000)
 }
 
+/// Refuse a key that may replace a program of the network.
+fn holds_no_program<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, key: &Pubkey) -> Result<(), String> {
+    let mut ids = vec![m.program_id()?];
+    ids.extend(m.trampoline_program_id()?);
+    ids.extend(crate::vault_program::beside(m)?.iter().map(|b| b.id));
+    ids.extend(crate::vault_program::notes_verifier(m)?);
+    for id in ids.into_iter().map(Pubkey::new_from_array) {
+        if l1.account(&id)?.is_some() && l1.replaced_by(&id)? == Some(*key) {
+            return Err(format!("{key} may replace the network's program {id}, and with it take everything in the vault. Such a key is on no machine that runs: give refill one of its own, with a few SOL on it"));
+        }
+    }
+    Ok(())
+}
+
 /// Those of the network in `dir` who settle, and what each has.
 fn settlers<R: L1Rpc>(rpc: &Arc<R>, m: &NetworkManifest, dir: &Path, full: u32) -> Result<Vec<Settler>, String> {
     let keys = dir.join("keys");
@@ -222,6 +237,7 @@ pub fn run(o: &Options) -> Result<(), String> {
 fn refill<R: L1Rpc>(rpc: &Arc<R>, m: &NetworkManifest, o: &Options, say: &mut dyn FnMut(String)) -> Result<(), String> {
     let mut ledger = Ledger::open(o.ledger.as_ref().unwrap_or(&o.dir.join("refilled.txt")), now())?;
     let funder = load_solana_keypair(&o.funder_key)?;
+    holds_no_program(&VaultClient::new(rpc.clone(), m, None, None)?, m, &funder.pubkey())?;
     let mut all = settlers(rpc, m, &o.dir, o.producer_hours)?;
     if let Some(s) = all.iter().find(|s| s.to == funder.pubkey()) {
         return Err(format!("the funder is the network's own {}: it cannot fill the others", s.name));
@@ -260,12 +276,12 @@ fn refill<R: L1Rpc>(rpc: &Arc<R>, m: &NetworkManifest, o: &Options, say: &mut dy
     let why = if stopped.is_empty() {
         "Solana did not take a payment to a settler.".into()
     } else if lacks > funds {
-        format!("{} of {} settlers have less than {WORKS} hours of fees or no rent to lend, and the funder is short: it can give {} SOL and {} are lacking.", stopped.len(), all.len(), sol(funds), sol(lacks))
+        format!("{} of {} settlers are short of fees or of the rent that they lend, and the funder is short: it can give {} SOL and {} are lacking.", stopped.len(), all.len(), sol(funds), sol(lacks))
     } else {
         // A limit may also be less than what the first of them needs, and then waiting for tomorrow does not help.
         let (least, left) = (stopped.iter().map(|s| s.works() - s.has).min().unwrap_or(0), ledger.left(o.most_lamports_a_day));
         let never = if least + FEE > o.most_lamports_a_day { " That is more than a whole day's limit: raise it, or pay by hand." } else { "" };
-        format!("{} of {} settlers have less than {WORKS} hours of fees or no rent to lend. The least that one of them needs is {} SOL, and {} are left of today's limit.{never}", stopped.len(), all.len(), sol(least), sol(left))
+        format!("{} of {} settlers are short of fees or of the rent that they lend. The least that one of them needs is {} SOL, and {} are left of today's limit.{never}", stopped.len(), all.len(), sol(least), sol(left))
     };
     let mut text = format!("{} is in trouble. {why}\n", m.name);
     text += &format!("In detail: the funder is {}. ", funder.pubkey());
