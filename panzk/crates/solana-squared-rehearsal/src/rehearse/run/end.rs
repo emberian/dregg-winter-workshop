@@ -93,6 +93,11 @@ impl Running<'_> {
         let l1 = crate::l1::SolanaRpcL1Client::from_manifest(&NetworkManifest::load(&kept)?, None, None)?;
         use crate::l1::L1Adapter as _;
         let (had, late_had, before) = (l1.balance(&home)?, l1.balance(&late.to_bytes())?, vault()?);
+        // Whoever had just paid in when the network ended waits in the queue beside the late one, and gets it back too.
+        let waited_in = number(&before["lamports_waiting"])?;
+        if waited_in < LATE {
+            return Err(format!("{waited_in} lamports wait in the vault's queue, and {LATE} were paid in that no batch took"));
+        }
         calls("reclaim", &[])?;
         if l1.balance(&late.to_bytes())? != late_had + LATE {
             return Err(format!("{late} paid {LATE} lamports in that no batch took, and has not got them back"));
@@ -158,10 +163,10 @@ impl Running<'_> {
             self.fails(format!("those who left had {owed} lamports, and {got} came"));
         }
         let out = number(&before["lamports"])? - number(&after["lamports"])?;
-        if out != owed + LATE {
-            self.fails(format!("{out} lamports went out of the vault, and {} were somebody's", owed + LATE));
+        if out != owed + waited_in {
+            self.fails(format!("{out} lamports went out of the vault, and {} were somebody's", owed + waited_in));
         }
-        Ok(json!({ "people_who_left": left, "refused_at_first": waited.0, "longest_asked_s": waited.1.as_secs(), "lamports": owed, "reclaimed": LATE, "still_in_the_vault": number(&after["lamports"])? - number(&after["rent"])? }))
+        Ok(json!({ "people_who_left": left, "refused_at_first": waited.0, "longest_asked_s": waited.1.as_secs(), "lamports": owed, "reclaimed": waited_in, "still_in_the_vault": number(&after["lamports"])? - number(&after["rent"])? }))
     }
 }
 
