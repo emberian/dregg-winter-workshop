@@ -96,6 +96,8 @@ pub const KINDS: &[Kind] = &[
     kind("committee-*.master.key.rounds", Tier::Erased, false, Some("the .master.key of the same member"), "with that key, opens what the member's precommits of the first epoch carried"),
     kind("committee-*.step.key", Tier::Hot, false, SIGNED, "a member's one-time keys, which sign settlements for a vault beside a verifier"),
     kind("committee-*.flow.key", Tier::Hot, false, LOG, "a member's share of the key that private orders are encrypted to, in every epoch"),
+    kind("committee-*.flow-zl.key", Tier::Hot, false, LOG, "a member's single-use preprocessing stock for zero-leak flow clearing"),
+    kind("tibe-seat-*.key", Tier::Hot, false, LOG, "a member's threshold lattice IBE secret shares, which open sealed batch orders after lock"),
     kind("payer.key", Tier::Hot, true, None, "pays for settlements and lends Solana their rent"),
     kind("prover-*.key", Tier::Hot, true, None, "pays when a prover settles what the operator does not"),
     kind("finder.key", Tier::Hot, true, None, "the watchtower's: shows faults to Solana and is paid for them"),
@@ -179,8 +181,13 @@ fn file(path: &Path, kind: Option<&'static Kind>) -> Row {
     match load_secret_32(path) {
         Ok(s) if kind.is_some_and(|k| k.ed25519) => public = Some(Pubkey::new_from_array(SigningKey::from_bytes(&s).verifying_key().to_bytes()).to_string()),
         Ok(_) => {}
-        // A member's share of the flow key and its round grants are longer, and its node reads them when it starts.
-        Err(_) if kind.is_some_and(|k| ["committee-*.flow.key", "committee-*.master.key.rounds"].contains(&k.name)) => {}
+        // A member's share of the flow key, zero-leak stock, and round grants are longer, and its node reads them when it starts.
+        Err(_) if kind.is_some_and(|k| ["committee-*.flow.key", "committee-*.flow-zl.key", "committee-*.master.key.rounds"].contains(&k.name)) => {}
+        Err(_) if kind.is_some_and(|k| k.name == "tibe-seat-*.key") => {
+            if std::fs::read(path).ok().and_then(|b| crate::tibe::TibeMemberSecret::from_bytes(&b)).is_none() {
+                found.push((Found::Bad, format!("{}: malformed TIBE seat secret", path.display())));
+            }
+        }
         Err(e) if kind.is_some() => found.push((Found::Bad, e)),
         Err(_) => {}
     }
@@ -371,11 +378,19 @@ mod tests {
             assert_eq!(bad(&rows), [""; 0]);
             let unknown: Vec<_> = rows.iter().filter(|r| r.kind.is_none() && !r.path.to_string_lossy().ends_with(".signed")).map(|r| &r.path).collect();
             assert!(unknown.is_empty(), "{unknown:?}");
+            assert!(rows.iter().any(|r| r.kind.is_some_and(|k| k.name == "tibe-seat-*.key")), "{rows:?}");
             // Nothing of a secret is in what is printed.
             let said = serde_json::to_string(&rows.iter().map(Row::to_json).collect::<Vec<_>>()).unwrap();
             for f in std::fs::read_dir(o.out_dir.join("keys")).unwrap().map(|e| e.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "key")) {
                 if let Ok(s) = load_secret_32(&f) {
                     assert!(!said.contains(&hex::encode(s)), "{}", f.display());
+                } else if name(&f).starts_with("tibe-seat-") {
+                    let raw = std::fs::read(&f).unwrap();
+                    let secret = crate::tibe::TibeMemberSecret::from_bytes(&raw).unwrap();
+                    assert!(!said.contains(&hex::encode(secret.prep_seed)), "{}", f.display());
+                    for pw in &secret.pairwise_out {
+                        assert!(!said.contains(&hex::encode(pw)), "{}", f.display());
+                    }
                 }
             }
             if !o.producers.is_empty() {

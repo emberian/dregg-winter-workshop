@@ -880,9 +880,20 @@ mod tests {
         let written = emit_systemd_deployment(&m, &out).unwrap();
         let network = NetworkManifest::load(out.join("network.toml")).unwrap();
         assert_eq!((network.explorer_url.as_deref(), network.layers_url), (Some("http://host9.example:7300"), None));
+        let L1ExecutionKind::L1ZkProof { room, root, .. } = &network.execution;
+        let expected_artifacts = read_at_run_time(Some(crate::l1::room_name(room)), root.is_some()).unwrap();
         let trampoline = crate::vault_program::default_trampoline_path();
         let deployed = out.join("artifacts/trampoline.so");
-        assert_eq!(written.len(), 2 * m.nodes.len() + 2 + 3 + crate::book::STATEMENTS.len() + usize::from(trampoline.exists()));
+        let relays = usize::from(network.relays.is_some()) * 2;
+        let slot_files = network.slot_keys.as_ref().map_or(0, |k| k.members.len());
+        assert_eq!(
+            written.len(),
+            2 * m.nodes.len() + relays + slot_files + 3 + expected_artifacts.len() + usize::from(trampoline.exists())
+        );
+        for (_, rel) in &expected_artifacts {
+            assert!(out.join("artifacts").join(rel).is_file(), "missing emitted artifact {}", rel.display());
+        }
+        assert!(network.tibe_master_pk.is_some(), "default proof-settled cluster should enable lattice TIBE");
         assert_eq!(deployed.exists(), trampoline.exists());
         if trampoline.exists() {
             assert_eq!(fs::read(deployed).unwrap(), fs::read(trampoline).unwrap());
@@ -935,10 +946,17 @@ mod tests {
             assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o755);
         }
         assert!(std::process::Command::new("bash").arg("-n").arg(&script).status().unwrap().success());
-        // A member's host is sent that member's two keys and no other.
+        // A member's host is sent that member's keys (including its TIBE seat key when enabled) and no other.
         let text = fs::read_to_string(&script).unwrap();
         let member = text.lines().find(|l| l.starts_with("deploy 'committee-2'")).unwrap();
-        assert!(member.ends_with("'etc/keys/committee-2.ed25519.key' 'etc/keys/committee-2.flow.key' 'own/committee-2.master.key,own/committee-2.master.key.rounds'"), "{member}");
+        let mut expected_first = vec!["own/committee-2.master.key", "own/committee-2.master.key.rounds"];
+        if network.tibe_master_pk.is_some() {
+            expected_first.push("own/tibe-seat-2.key");
+        }
+        assert!(
+            member.ends_with(&format!("'etc/keys/committee-2.ed25519.key' 'etc/keys/committee-2.flow.key' '{}'", expected_first.join(","))),
+            "{member}"
+        );
     }
 
     /// A unit lets its node write wherever the node says that it writes ([`RoleConfig::writes`]).
