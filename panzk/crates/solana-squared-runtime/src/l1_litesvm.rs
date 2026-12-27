@@ -206,7 +206,7 @@ impl Svm {
 }
 
 /// A token account of `owner` with `amount`.
-fn holding(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+pub(super) fn holding(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
     let mut d = vec![0; 165];
     d[..32].copy_from_slice(mint);
     d[32..64].copy_from_slice(owner);
@@ -495,6 +495,23 @@ impl InMemoryLiteSvmL1 {
 }
 
 impl VaultClient<LiteSvmRpc> {
+    /// The key that pays this client's transactions.
+    pub fn payer_keypair(&self) -> Result<&Keypair, String> {
+        self.payer()
+    }
+
+    /// Settle a batch that takes in the queue up to `inbox` and leaves the ledger at `state`, on a receipt laid where the verifier's program would write it.
+    /// For tests and stages alone: no proof is made, and none is checked.
+    pub fn settle_unproved(&self, m: &NetworkManifest, state: Address, inbox: u64) -> Result<u64, String> {
+        let (h, p) = (self.head()?, m.custody.as_ref().ok_or("the network does not settle by proofs")?);
+        let frame = self.frame_to_sign(&h, state, &[], inbox, None)?;
+        let mut receipt = [0x90; 32];
+        receipt[..8].copy_from_slice(&h.batch.to_le_bytes());
+        let by = self.payer()?.pubkey().to_bytes();
+        self.rpc.put(&receipt, &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &by).to_vec())?;
+        self.settle_receipt(receipt, &frame)
+    }
+
     /// A new L1 with the program `so_bytes`, the manifest's `$DREGG` and its vault, opened in the genesis state, the operator bonded.
     pub fn open_from_manifest(manifest: &NetworkManifest, so_bytes: &[u8], authority: Keypair, payer: Keypair, operator: Keypair) -> Result<Self, String> {
         Self::open_with_verifier(manifest, so_bytes, authority, payer, operator, None)

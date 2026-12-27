@@ -134,6 +134,30 @@ impl Ledger {
         self.registry.get(&l1_key(l1_asset(mint, decimals))) == Some(&Kept(bridge_entry(mint, decimals)))
     }
 
+    /// What opens a registered bridged mint `(mint, decimals)` in this ledger's registry
+    /// (`SolanaLift.Shown.EscapeItem.resolveBridgedMint`): `mint(32) || decimals(1) || registry_way_words`.
+    pub fn bridge_opening(&self, mint: &Root, decimals: u8) -> Option<Vec<u8>> {
+        if !self.is_bridged(mint, decimals) || *mint == ZERO {
+            return None;
+        }
+        let key = l1_key(l1_asset(mint, decimals));
+        let words = self.registry.way(&key).words();
+        let mut out = Vec::with_capacity(33 + 8 * words.len());
+        for w in mint {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.push(decimals);
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        Some(out)
+    }
+
+    /// Public opening of the account record at `k` under this ledger's root (`dsig_solana_wire::wind_out::account`).
+    pub fn account_opening(&self, k: &Root) -> Option<Vec<u8>> {
+        self.opening(k)
+    }
+
     /// Register the mint of the layer above, unless another has the id of its asset.
     pub(super) fn mark_bridge(&mut self, mint: &Root, decimals: u8) -> Result<Way, StepError> {
         Self::mark(&mut self.registry, l1_key(l1_asset(mint, decimals)), bridge_entry(mint, decimals))

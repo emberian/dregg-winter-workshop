@@ -1367,3 +1367,5 @@ wire-guards	dsig-solana-wire	test:wire_guards	-	crossing_find_refuses_mismatched
 rss-pcg	dsig-binfield	lib	-	rss_pcg::tests::	light	-	--nocapture
 cosnark-zoda-rss	dsig-binfield	lib	-	cosnark_zoda::rss_driver::tests::	light	-	--nocapture
 aurora-dealerless-48-orders	panzk-zkvm	test:aurora_dealerless_48_orders	-	aurora_dwwn_proved_bytes_accepted_by_flow_zero_leak_on_48_orders three_parties_clear_48_orders_dealerless_reserve_and_whale_blindness malicious_party_in_dealerless_trio_is_caught_before_and_during_clearing	light	-	--nocapture
+frozen-tokens	dsig-solana-wire	lib	std	escape_item::bridged::tests::	light	-	-
+frozen-tokens	solana-squared-runtime	lib	-	l1::way_out::bridged_tests::	light	-	--nocapture

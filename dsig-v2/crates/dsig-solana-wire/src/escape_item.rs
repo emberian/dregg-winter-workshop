@@ -14,6 +14,7 @@
 pub mod rights;
 
 pub mod below;
+pub mod bridged;
 
 use crate::bridge_vault::EscapeStatementV3;
 use crate::claim_run::{bytes, dg};
@@ -119,6 +120,21 @@ impl Account<'_> {
         [
             &[ACCOUNT][..], &salt.to_le_bytes(), &[self.by], self.vault, self.root, &self.inbox.to_le_bytes(), self.pins, self.to, &[made_of.is_some() as u8], self.opening,
             made_of.as_ref().map_or(&[][..], |b| &b[..]), shows,
+        ]
+        .concat()
+    }
+
+    /// Payload for buffered [`ACCOUNT`] (`dUnmade = 2`, 5 accounts) so SOL escapes fit in 1,232-byte legacy Solana transactions.
+    pub fn sol_payload(&self, shows: &[u8]) -> Vec<u8> {
+        let made_of = self.unmade.map(Unmade::bytes);
+        [&[made_of.is_some() as u8][..], self.opening, made_of.as_ref().map_or(&[][..], |b| &b[..]), shows].concat()
+    }
+
+    /// Instruction data for buffered [`ACCOUNT`] referencing `(at, len)` inside the `SSQEBYTS` buffer account.
+    pub fn buffered_data(&self, salt: u64, at: u32, len: u32) -> Vec<u8> {
+        [
+            &[ACCOUNT][..], &salt.to_le_bytes(), &[self.by], self.vault, self.root, &self.inbox.to_le_bytes(), self.pins, self.to,
+            &[2u8, 1u8], &at.to_le_bytes(), &len.to_le_bytes(),
         ]
         .concat()
     }

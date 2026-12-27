@@ -106,6 +106,8 @@ inductive Shows (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg 
   | token (k : Dg) (data_ : TokenData) (l asset qty : Word) (live : data_.Live) (sig : signed data_.owner) :
       Shows H Q N vault signed onTime [k, data_.digest (keccakPerm 24), ⟨2#64, l, asset, qty⟩, Dg.zero, Dg.zero, Dg.zero] data_.owner l.toNat
   | itself (k to : Dg) (l : Word) (sig : signed k) : Shows H Q N vault signed onTime [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] to l.toNat
+  | itselfWithToken (k to : Dg) (l a m : Word) (sig : signed k) :
+      Shows H Q N vault signed onTime [k, emptyData, ⟨2#64, l, a, m⟩, Dg.zero, Dg.zero, Dg.zero] to l.toNat
   | whole (k x m fl cm pt to : Dg) (p : Seen M) (n : Nat) (tag : Keyed m) (once : AtOnce p) (takes : Takes H Q N vault [k, x, m, fl, cm, pt] 0 (some p) to n) :
       Shows H Q N vault signed onTime [k, x, m, fl, cm, pt] to n
   | treasury (k m fl pt to floor : Dg) (circuit owner : Digest) (c o : Nat) (tag : Keyed m) (made : N.made (.vault floor circuit owner) = true) (run : Updates H N vault k to circuit owner c o) :
@@ -115,6 +117,11 @@ inductive Shows (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg 
       (at_ : k = chain H (homeOf floored x fl cm number))
       (made : Shows H Q N vault signed onTime [k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, l, 0#64, 0#64⟩] to n) :
       Shows H Q N vault signed onTime [k, emptyData, ⟨1#64, l, 0#64, 0#64⟩, Dg.zero, Dg.zero, Dg.zero] to n
+  | unmadeWithToken (k x fl cm to : Dg) (floored : Bool) (number l a m : Word) (n : Nat)
+      (plain : floored = false → fl = Dg.zero) (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number))
+      (at_ : k = chain H (homeOf floored x fl cm number))
+      (made : Shows H Q N vault signed onTime [k, x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, l, 0#64, 0#64⟩] to n) :
+      Shows H Q N vault signed onTime [k, emptyData, ⟨2#64, l, a, m⟩, Dg.zero, Dg.zero, Dg.zero] to n
 
 /-! ## Items -/
 
@@ -145,10 +152,12 @@ theorem Shows.item {R : List Dg} {to : Dg} {n : Nat} (h : Shows H Q N vault sign
   cases h with
   | token => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => absurd (show (2#64 : Word) = 1#64 from h.1) (by decide)⟩
   | itself => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
+  | itselfWithToken => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
   | whole _ _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | treasury _ _ _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | proved _ _ _ _ _ _ _ _ tag => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right (keyed tag)⟩
   | unmade => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
+  | unmadeWithToken => exact ⟨_, _, _, _, _, _, rfl, ite_eq_right fun h => h.2 rfl⟩
 
 /-- A live account with eleven tokens pays seven lamports to the signing owner. -/
 example (k owner mint : Dg) :
@@ -180,6 +189,10 @@ theorem Unread.shows {x : Dg} (u : Unread H Q N x) {k m fl cm pt to : Dg} {n : N
     · exact absurd (show (2#64 : Word) = tagPlain from h) (by decide)
     · exact absurd (show (2#64 : Word) = tagFloor from h) (by decide)
   | itself => exact not_keyed _ keyed
+  | itselfWithToken =>
+    rcases keyed with h | h
+    · exact absurd (show (2#64 : Word) = tagPlain from h) (by decide)
+    · exact absurd (show (2#64 : Word) = tagFloor from h) (by decide)
   | whole _ _ _ _ _ _ _ p _ _ once takes =>
     cases takes with
     | itself _ _ _ _ _ _ _ _ sol => rcases keyed with q | q <;> rw [q] at sol <;> exact absurd sol (by decide)
@@ -194,6 +207,10 @@ theorem Unread.shows {x : Dg} (u : Unread H Q N x) {k m fl cm pt to : Dg} {n : N
     | last _ _ _ _ _ _ _ _ shown => rw [unproved] at shown; cases shown
     | more _ _ _ _ _ _ _ _ _ shown => rw [unproved] at shown; cases shown
   | unmade => exact not_keyed _ keyed
+  | unmadeWithToken =>
+    rcases keyed with h | h
+    · exact absurd (show (2#64 : Word) = tagPlain from h) (by decide)
+    · exact absurd (show (2#64 : Word) = tagFloor from h) (by decide)
 
 /-- An account that holds notes, and what is in it: the settled notes and the cleared orders that wait. Nobody has all of it: this is what stands behind the state. -/
 structure Pot where
@@ -844,6 +861,19 @@ theorem a_solana_key_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vau
   rw [n] at t
   exact .account _ _ _ _ _ _ to l o t some_ (by simp [lamportsOf, n])
 
+/-- **A Solana key that also holds a bridged token still has its lamports, wherever it says.** -/
+theorem a_solana_key_with_token_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {k : Key} {l m : Nat} {a : Asset}
+    (here : (k, .svm l (some (a, m)) cfg.empty) ∈ s.accounts) (some_ : 0 < l) (sig : signed (nar k)) (to : Dg) :
+    Pays H Q N vault signed onTime holds Says Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to l := by
+  have small : l < lim := by have g := u.good.ledger.accounts _ here; cases g; assumption
+  have o := opens_here nb u here
+  have r : enc k (.svm l (some (a, m)) cfg.empty) = [nar k, emptyData, ⟨2#64, w64 l, a, w64 m⟩, Dg.zero, Dg.zero, Dg.zero] := by simp only [enc, bc.empty, nar_wide]
+  have n : (w64 l).toNat = l := lim_word small
+  simp only [r] at o
+  have t := Shows.itselfWithToken (H := H) (Q := Q) (N := N) (vault := vault) (onTime := onTime) (nar k) to (w64 l) a (w64 m) sig
+  rw [n] at t
+  exact .account _ _ _ _ _ _ to l o t some_ (by simp [lamportsOf, n])
+
 /-- **An account of a key leaves whole by what its key signs**: the Ed25519 key, or the last of its one-time keys. -/
 theorem a_key_leaves (nb : ¬ Broken H Q) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {k : Key} {w : VkAccount} (here : (k, .vk w) ∈ s.accounts) (some_ : 0 < lam (.vk w)) {to : Dg}
     (signs : KeySigns H Q N (nar w.vk) (consentFor H vault (nar k) to)) : Pays H Q N vault signed onTime holds Says Q' d pots v.root (.account (nar k)) (slotOf (nar k)) to (lam (.vk w)) := by
@@ -898,6 +928,29 @@ theorem all_that_waits_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : V
     rw [all] at t; exact .whole _ _ _ _ _ _ _ (.signer pk) _ keyed trivial t
   · have t := Takes.oneTime (N := N) _ x _ fl cm ⟨1#64, w64 l, 0#64, 0#64⟩ to 0 ps path keyed sig
     rw [all] at t; exact .whole _ _ _ _ _ _ _ (.oneTime ps path) _ keyed trivial t
+
+/-- **An unmade keyed account that also holds a bridged token still leaves with all its lamports.** -/
+theorem all_that_waits_with_token_leaves (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) {v : Vault7} {s : L2State} (u : Under H Q v.book s) {floored : Bool} {x fl cm : Dg} {number : Word}
+    (plain : floored = false → fl = Dg.zero) (hashed : ChainIn H Q Dg.zero (homeOf floored x fl cm number)) {l m : Nat} {a : Asset}
+    (waits : (homeAt cfg floored x fl cm number, .svm l (some (a, m)) cfg.empty) ∈ s.accounts) {to : Dg} (some_ : 0 < l)
+    (signs : KeySigns H Q N x (consentFor H vault (nar (homeAt cfg floored x fl cm number)) to)) :
+    Pays H Q N vault signed onTime holds Says Q' d pots v.root (.account (nar (homeAt cfg floored x fl cm number))) (slotOf (nar (homeAt cfg floored x fl cm number))) to l := by
+  have small : l < lim := by have g := u.good.ledger.accounts _ waits; cases g; assumption
+  have o := opens_here nb u waits
+  have r : enc (homeAt cfg floored x fl cm number) (.svm l (some (a, m)) cfg.empty) =
+      [nar (homeAt cfg floored x fl cm number), emptyData, ⟨2#64, w64 l, a, w64 m⟩, Dg.zero, Dg.zero, Dg.zero] := by simp only [enc, bc.empty, nar_wide]
+  simp only [r] at o
+  have all := lamportsOf_enc (k := homeAt cfg floored x fl cm number) (.vk _ (asMade_good floored x fl cm small))
+  rw [lam_asMade, enc_asMade plain] at all
+  have keyed : Keyed ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩ := by cases floored <;> simp [Keyed]
+  have made : Shows H Q N vault signed onTime [nar (homeAt cfg floored x fl cm number), x, ⟨if floored then tagFloor else tagPlain, 0#64, 0#64, 0#64⟩, fl, cm, ⟨1#64, w64 l, 0#64, 0#64⟩] to l := by
+    rcases signs with ⟨pk, rfl, made, sig⟩ | ⟨ps, path, sig⟩
+    · have t := Takes.signer (H := H) (Q := Q) _ _ fl cm ⟨1#64, w64 l, 0#64, 0#64⟩ to 0 pk keyed made sig
+      rw [all] at t; exact .whole _ _ _ _ _ _ _ (.signer pk) _ keyed trivial t
+    · have t := Takes.oneTime (N := N) _ x _ fl cm ⟨1#64, w64 l, 0#64, 0#64⟩ to 0 ps path keyed sig
+      rw [all] at t; exact .whole _ _ _ _ _ _ _ (.oneTime ps path) _ keyed trivial t
+  exact .account _ _ _ _ _ _ to l o (.unmadeWithToken _ x fl cm to floored number (w64 l) a (w64 m) l plain hashed (homeAt_is bc plain hashed) made) some_
+    (by simp [lamportsOf, lim_word small])
 
 /-! ## A part, and the rest -/
 
@@ -961,7 +1014,7 @@ theorem boundKey_unread (nb : ¬ Broken H Q) {names terms : Dg} {asset : Word}
   · exact h2 e
   · exact h3 j e
 
-#assert_std_axioms a_token_owner_leaves a_program_leg_leaves boundKey_unread room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_key_leaves an_account_leaves_by_its_proofs
-  what_waits_leaves all_that_waits_leaves a_step_is_not_the_last every_leg_keeps_the_floor
+#assert_std_axioms a_token_owner_leaves a_program_leg_leaves boundKey_unread room_of_count a_share_leaves Shows.item Unread.shows a_pot_is_no_item left_is_fine Fine.low paid_is_out reached_kept7 frozen_vault_covers_every_item whoever_was_not_paid_can_be no_item_is_paid_twice a_solana_key_leaves a_solana_key_with_token_leaves a_key_leaves an_account_leaves_by_its_proofs
+  what_waits_leaves all_that_waits_leaves all_that_waits_with_token_leaves a_step_is_not_the_last every_leg_keeps_the_floor
 
 end PanZk.Zkvm.FrozenVaultItems

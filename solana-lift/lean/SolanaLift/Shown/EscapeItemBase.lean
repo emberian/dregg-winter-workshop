@@ -78,18 +78,24 @@ def legStatement (k clear escrow : E) (out : E) : Stm := .all [
 
 /-! ## A run begins -/
 
-/-- Accounts: payer (signer), the run, System program. -/
+/-- Accounts: payer (signer), the run, System program; optionally a fourth account holding `key || opening` via `Crossing.brought` so the transaction fits in 1,232 bytes. -/
 def open_ : Stm :=
   let k := at_ bKey
   let out : E := w8 (dat dAmount)
   let more := dat dMore
   let r := Crossing.rec_
   .all [
-    must 1210 (eq (at_ countAt) 3), must 1210 (le (lit (dMore + moreLen + keyLen)) ixl), isSystem 1211 (acct 2), put bRun (acct 1),
+    need 1210 [eq (at_ countAt) 3, eq (at_ countAt) 4], isSystem 1211 (acct 2), put bRun (acct 1),
     put bKind (w1 (dat dKind)), need 1212 [eq (at_ bKind) (lit kNote), eq (at_ bKind) (lit kLeg)],
-    put bKey (dat (dMore + moreLen)), put qO (at_ bKey), zero 32 (lit bZero),
+    .ite (eq (at_ countAt) 3)
+      (.all [must 1210 (le (lit (dMore + moreLen + keyLen)) ixl), put bKey (dat (dMore + moreLen)),
+             put xAt (dat (dMore + moreLen + keyLen)), put xLeft (ixl - lit (dMore + moreLen + keyLen))])
+      (.all [must 1210 (lt (lit (dMore + moreLen)) ixl), put xFrom (acct 3),
+             put xAt (dat (dMore + moreLen)), put xLeft (ixl - lit (dMore + moreLen)), brought,
+             put xAt (at_ xBytes), put xLeft (at_ xLen), Crossing.next 1210 bKey keyLen]),
+    put qO (at_ bKey), zero 32 (lit bZero),
     -- The account of the state.
-    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), put xAt (dat (dMore + moreLen + keyLen)), put xLeft (ixl - lit (dMore + moreLen + keyLen)),
+    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)),
     .call Crossing.fAccount, must 1213 (eq (at_ xLeft) 0), need 1214 [eq (w8 r 64) 5, eq (w8 r 64) 6],
     .call fVk, same 1215 32 (lit lanes) r 0 32, must 1215 (eq (w8 k kShape) (lit levels)), must 1215 (eq (w8 k (kShape + 8)) (lit Notes.depth)), need 1215 [eq (w1 k kTier) 1, eq (w1 k kTier) 2],
     put bPort 0, .unless (eq (w8 r 160) 0) <| put bPort (w8 r 168),
@@ -152,20 +158,65 @@ def items : Stm := .all [
 def checked := 2
 def receiptLen := 448
 
-/-- The run becomes the receipt; `proof` writes which account had the proof and what that is of, where there was one. The first account signed, and has it closed. -/
-def become (proof : Stm) : Stm :=
-  -- What is kept of the run, while its account is written over.
+/-- The run becomes the receipt with `(mintPtr, decimals)`; `proof` writes which account had the proof and what that is of, where there was one. The first account signed, and has it closed. -/
+def becomeAsset (mintPtr : E) (decimals : E) (proof : Stm) : Stm :=
+  -- What is kept of the run, while its account is written over (snapshot mint & decimals BEFORE fillZero so they may point inside nrun).
   let t := lit pBuf
   .all [
     copy 32 t nrun 0 (nk 8), copy 32 t nrun 32 (nk 1), copy 32 t nrun 64 nRoot, copy 32 t nrun 96 nItem, copy 32 t nrun 128 (nk 3), copy 8 t nrun 160 (nw 1),
+    copy 32 t mintPtr 168 0, .st .b8 t 200 decimals,
     -- The word before the last eight of the run's own is what tells the two apart: a run begins with its name, a receipt with 2.
     fillZero (nrun + lit aData) (lit nLen), .st .b8 nrun aData (lit checked), copy 32 nrun t (aData + 8) 0, proof, copy 32 nrun (acct 0) (aData + 104) aKey,
-    -- Lean `EscapeStatementV3`: the vault, the root, the item, no mint, who is paid, no decimals, how much.
-    copy 32 nrun t (aData + 136) 32, copy 32 nrun t (aData + 168) 64, copy 32 nrun t (aData + 200) 96, copy 32 nrun t (aData + 264) 128, copy 8 nrun t (aData + 304) 160]
+    -- Lean `EscapeStatementV3`: the vault, the root, the item, mint, who is paid, decimals, how much.
+    copy 32 nrun t (aData + 136) 32, copy 32 nrun t (aData + 168) 64, copy 32 nrun t (aData + 200) 96,
+    copy 32 nrun t (aData + 232) 168, copy 32 nrun t (aData + 264) 128, copy 8 nrun t (aData + 296) 200, copy 8 nrun t (aData + 304) 160]
+
+/-- Native-SOL receipt (`mint = [0; 32]`, `decimals = 0`). -/
+def become (proof : Stm) : Stm := .all [zero 32 (lit bZero), becomeAsset (lit bZero) 0 proof]
 
 /-- A counted note and a note of the native pool have different finalization rules.
 This byte is beyond the 33 bytes of a clearing. -/
 def nShare := nClear + 39
+
+/-- Byte `nClear + 38` (`aData + 614`, zero for SOL/legacy runs): 1 = bridged-token note (`mint` at `nClear[0..32]`, `decimals` at `nClear[32]`),
+2 = bridged-token cleared-order goods leg (`mint` at `nk 9`, `decimals` at `nClear[33]`). -/
+def nTokenFlag := nClear + 38
+
+/-- Shared scratch for bridged-mint resolution (`own + 20000`, disjoint from `Out.pStack`/`Out.pVals` and `EscapeBasis`/`EscapeRights`). -/
+def bMint := own + 20000
+def bDec := bMint + 32
+def bAsset := bDec + 8
+def bRegRoot := bAsset + 8
+def bBridgeE := bRegRoot + 32
+def bBridgeBlk := bBridgeE + 32
+def bCountName := bBridgeBlk + 32
+
+example : Out.pVals + 800 ≤ bMint ∧ bCountName + 32 ≤ heap + 32768 ∧ pBuf + 208 ≤ pOut ∧ nTokenFlag < nShare := by decide
+
+/-- Open a bridged L1 mint `(mint, decimals)` for 64-bit asset `asset` (`fromL1 asset = true`) against `regRoot`
+using `mint_32 || decimals_1 || reg_siblings` from the `xAt`/`xLeft` stream. Writes verified nonzero `mint` to `bMint` and `decimals` (`0..=255`) to `bDec`. -/
+def resolveBridgedMint (regRoot : E) (asset : E) : Stm := .all [
+  put bAsset asset,
+  must 1700 (eq (.bin .rsh (at_ bAsset) 48) 0x351D),
+  Crossing.next 1701 bDec 33,
+  copy 32 (lit bMint) (at_ bDec) 0 0,
+  put bDec (w1 (at_ bDec) 32),
+  nonzero 1702 32 (lit bMint),
+  copy 32 (lit bRegRoot) regRoot 0 0,
+  zero 32 (lit bZero),
+  compress fPermute (lit bBridgeE) (lit bZero) (lit bMint),
+  zero 32 (lit bBridgeBlk),
+  put bBridgeBlk 19,
+  put (bBridgeBlk + 8) (.bin .or 5 (.bin .lsh (at_ bDec) 8)),
+  compress fPermute (lit bBridgeE) (lit bBridgeE) (lit bBridgeBlk),
+  must 1703 (eq (.bin .or (.bin .and (at_ bBridgeE) (.lit 0xffffffffffff)) (.lit 0x351D000000000000)) (at_ bAsset)),
+  zero 32 (lit bBridgeBlk),
+  put (bBridgeBlk + 8) (at_ bAsset),
+  put (bBridgeBlk + 16) 1,
+  compress fPermute (lit Crossing.zHome) (lit bZero) (lit bBridgeBlk),
+  compress fPermute (lit Crossing.xNode) (lit Crossing.zHome) (lit bBridgeE),
+  Crossing.rise,
+  same 1704 32 (lit Crossing.xNode) (lit bRegRoot)]
 
 /-- Ask the pinned slab verifier to close the proof and return its statement to its writer.
 The caller checks the run, phase, and accounts before this call. -/
@@ -201,8 +252,13 @@ def dOpening := dUnmade + 1
 def bItem := b0 + 700
 def bLast := b0 + 736
 
-/-- Lamports alone, at an address: a Solana account that has nothing else. -/
-def bare : Stm := .all [SealedQueue.isKey 1274 Crossing.rec_ 32 Out.emptyData, must 1274 (eq (w8 Crossing.rec_ 64) 1), allZero 1274 112 Crossing.rec_ 80]
+/-- Lamports at a bare Solana address (tag 1 without token, or tag 2 with a token and empty data:
+an SPL token account has non-empty data hash so `emptyData` still rejects it). -/
+def bare : Stm := .all [
+  SealedQueue.isKey 1274 Crossing.rec_ 32 Out.emptyData,
+  need 1274 [eq (w8 Crossing.rec_ 64) 1, eq (w8 Crossing.rec_ 64) 2],
+  .unless (eq (w8 Crossing.rec_ 64) 2) (allZero 1274 16 Crossing.rec_ 80),
+  allZero 1274 96 Crossing.rec_ 96]
 def lamports : Stm := .all [
   put Out.oLam (w8 Crossing.rec_ 72), must 1275 (ne (at_ Out.oLam) 0), must 1275 (lt (at_ Out.oLam) limit), copy 32 (lit Out.oKey) Crossing.rec_, put xAmount (at_ Out.oLam)]
 
@@ -241,19 +297,30 @@ def begunAs (tag : String) : Stm := .all [
 
 def begun : Stm := begunAs aTag
 
-/-- An account leaves, or begins to leave by steps. Accounts: payer (signer), the run, System program; and the key (signer), the instructions sysvar, the run that read a one-time signature or the account with the bytes, as its kind asks. -/
+/-- An account leaves, or begins to leave by steps. Accounts: payer (signer), the run, System program; and the key (signer), the instructions sysvar, the run that read a one-time signature or the account with the bytes, as its kind asks. When byte `dUnmade` is `2`, accounts are 5 (payer, run, System, buffer, auth/System) and `dOpening` holds a `Crossing.brought` descriptor for `made(1) || opening || unmade? || shows` so the transaction fits in 1,232 bytes. -/
 def account_ : Stm :=
   let by_ := at_ Out.oKind
   let steps : Stm := .st .b8 nrun (nw 5) by_
   .all [
-    need 1270 [eq (at_ countAt) 3, eq (at_ countAt) 4], must 1270 (le (lit dOpening) ixl), isSystem 1271 (acct 2), put Out.oKind (w1 (dat dBy)), must 1272 (le by_ (lit kGuest)),
-    .unless (eq (at_ countAt) 4) <| must 1270 (.mk .ge by_ (lit Out.kTreasury)), nonzero 1272 32 (dat dTo),
+    must 1270 (le (lit dOpening) ixl), isSystem 1271 (acct 2), put Out.oKind (w1 (dat dBy)), must 1272 (le by_ (lit kGuest)),
+    nonzero 1272 32 (dat dTo),
+    .ite (eq (w1 (dat dUnmade)) 2)
+      (.all [
+        must 1270 (eq (at_ countAt) 5), must 1270 (ne by_ (lit kGuest)),
+        put xFrom (acct 3), put xAt (dat dOpening), put xLeft (ixl - lit dOpening), brought,
+        put xAt (at_ xBytes), put xLeft (at_ xLen),
+        Crossing.next 1273 Out.dI 1, put Out.dI (w1 (at_ Out.dI)), must 1273 (le (at_ Out.dI) 1),
+        put Out.oSys (acct 4)])
+      (.all [
+        need 1270 [eq (at_ countAt) 3, eq (at_ countAt) 4],
+        .unless (eq (at_ countAt) 4) <| must 1270 (.mk .ge by_ (lit Out.kTreasury)),
+        put Out.dI (w1 (dat dUnmade)), put xAt (dat dOpening), put xLeft (ixl - lit dOpening),
+        .unless (eq (at_ countAt) 3) <| put Out.oSys (acct 3)]),
     -- The account of the settled state.
-    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), put xAt (dat dOpening), put xLeft (ixl - lit dOpening), .call Crossing.fAccount,
+    copy 32 (lit zState) (dat dRoot) 0, put zInbox (w8 (dat dInbox)), .call Crossing.fAccount,
     put Out.oSlot (w8 (at_ Crossing.zOpening) 80), put Out.oPaid 0, copy 32 (lit Out.oName) (dat dVault), put xVault (dat dVault - lit aKey), put xKey (dat dTo - lit aKey), put xAmount 0, zero 64 (lit Out.oVk),
-    .unless (eq (at_ countAt) 3) <| put Out.oSys (acct 3),
-    .ite (eq by_ (lit Out.kSelf)) (itself (w1 (dat dUnmade)) (acct 3)) <| .ite (eq by_ (lit kGuest)) guest <| .all [
-      .ite (eq (w1 (dat dUnmade)) 0) (.all [Out.account, put Out.oNonce (w8 Crossing.rec_ 72)]) (unmade (w1 (dat dUnmade))),
+    .ite (eq by_ (lit Out.kSelf)) (itself (at_ Out.dI) (at_ Out.oSys)) <| .ite (eq by_ (lit kGuest)) guest <| .all [
+      .ite (eq (at_ Out.dI) 0) (.all [Out.account, put Out.oNonce (w8 Crossing.rec_ 72)]) (unmade (at_ Out.dI)),
       .ite (lt by_ (lit Out.kTreasury)) (.call Out.fTakes) (must 1273 (eq (at_ xLeft) 0))],
     -- What `fTakes` runs has its stacks where the words of a run are: they are written from here on.
     .ite (eq by_ (lit kGuest)) (copy 32 (lit bItem) Crossing.rec_ 0 32) (.all [putName 1 "SSQEACCT", hash (lit bItem) [(lit (nameAt 1), 8), (lit Out.oKey, 32)]]),
@@ -292,6 +359,18 @@ def countFor (i : Nat) (c vault root : E) : Stm :=
     Crossing.ifOwned c (.all [findPda seeds, isPda 1330 c, must 1330 (eq (w8 c aLen) 16), must 1330 (eq (w8 c aData) (.lit (word "SSQECNT0")))]) (.all [create (acct 0) c seeds 16, .st .b8 c aData (.lit (word "SSQECNT0"))]),
     must 1331 (le left (at_ (mostAt i))), must 1331 (le (at_ xAmount) (at_ (mostAt i) - left)), .st .b8 c (aData + 8) (left + at_ xAmount)]
 
+/-- Per-asset holding counter (`SSQECNT0` with `name = Keccak256("SSQECNTK" || nameAt_ i || mintPtr)`), disjoint from SOL's `nameAt_ i`. -/
+def countAssetFor (i : Nat) (c vault root mintPtr : E) : Stm :=
+  let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault, 32), (root, 32), (lit bCountName, 32)]
+  let left : E := w8 c (aData + 8)
+  .all [
+    putName 1 "SSQECNTK",
+    hash (lit bCountName) [(lit (nameAt 1), 8), (nameAt_ i, 32), (mintPtr, 32)],
+    putName 0 "SSQECNT0",
+    Crossing.ifOwned c (.all [findPda seeds, isPda 1330 c, must 1330 (eq (w8 c aLen) 16), must 1330 (eq (w8 c aData) (.lit (word "SSQECNT0")))])
+      (.all [create (acct 0) c seeds 16, .st .b8 c aData (.lit (word "SSQECNT0"))]),
+    must 1331 (le left (at_ (mostAt i))), must 1331 (le (at_ xAmount) (at_ (mostAt i) - left)), .st .b8 c (aData + 8) (left + at_ xAmount)]
+
 /-- The share's own record says who is paid and how much: a receipt for it can be had again, and it is counted once. -/
 def shareFor (p vault root to : E) : Stm :=
   let seeds : List (E × E) := [(lit (nameAt 0), 8), (vault, 32), (root, 32), (lit bItem, 32)]
@@ -317,14 +396,18 @@ def countNote : Stm :=
 
 /-- Accounts are the writer (signer), run, verifier and proof. A counted note also
 brings the vault, System, the share and the holding account's count. -/
-def certify : Stm := .all [
-  need 1250 [eq (at_ countAt) 4, eq (at_ countAt) 8], must 1250 (eq ixl 1), ofPayer,
-  must 1251 (eq (nd (nw 7)) (lit pWhole)), must 1353 (le (w1 nrun nShare) 1),
-  .ite (eq (w1 nrun nShare) 1)
-    (.all [must 1353 (eq (at_ countAt) 8), isSystem 1353 (acct 5), pinnedVault (acct 4)])
-    (must 1250 (eq (at_ countAt) 4)),
-  proof, .unless (eq (w1 nrun nShare) 0) countNote,
-  become (.all [copy 32 nrun (acct 3) (aData + 40) aKey, copy 32 nrun (lit bReceipt) (aData + 72) 40])]
+def certify : Stm :=
+  let pf : Stm := .all [copy 32 nrun (acct 3) (aData + 40) aKey, copy 32 nrun (lit bReceipt) (aData + 72) 40]
+  .all [
+    need 1250 [eq (at_ countAt) 4, eq (at_ countAt) 8], must 1250 (eq ixl 1), ofPayer,
+    must 1251 (eq (nd (nw 7)) (lit pWhole)), must 1353 (le (w1 nrun nShare) 1),
+    .ite (eq (w1 nrun nShare) 1)
+      (.all [must 1353 (eq (at_ countAt) 8), isSystem 1353 (acct 5), pinnedVault (acct 4)])
+      (must 1250 (eq (at_ countAt) 4)),
+    proof, .unless (eq (w1 nrun nShare) 0) countNote,
+    .ite (eq (w1 nrun nTokenFlag) 1) (becomeAsset (nrun + lit nClear) (w1 nrun (nClear + 32)) pf) <|
+    .ite (eq (w1 nrun nTokenFlag) 2) (becomeAsset (nrun + lit (nk 9)) (w1 nrun (nClear + 33)) pf) <|
+    become pf]
 
 /-- What an account of a ledger below is asked with, up to its record there, which is open then: `count` is asked of the number of accounts, and `kinds` of how it asks. -/
 def found (count : Test) (kinds : List Stm) : List Stm :=

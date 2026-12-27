@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 pub use vault::{ExitV3 as ExitLeaf, VAULT_V3_LEN as VAULT_LEN};
 use vault::{INBOX_V3_SEED as INBOX, OUTBOX_V3_SEED as OUTBOX, V3AccountMeta};
-const TOKEN_2022: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+pub(super) const TOKEN_2022: Pubkey = Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
 fn metas<const N: usize>(a: [V3AccountMeta; N]) -> Vec<AccountMeta> {
     a.map(|m| AccountMeta { pubkey: m.pubkey.into(), is_signer: m.is_signer, is_writable: m.is_writable }).into()
@@ -970,15 +970,15 @@ pub(super) struct Settings {
 }
 
 #[derive(Clone, Copy)]
-struct Token {
-    mint: Pubkey,
-    program: Pubkey,
-    reserve: Pubkey,
-    decimals: u8,
+pub(super) struct Token {
+    pub(super) mint: Pubkey,
+    pub(super) program: Pubkey,
+    pub(super) reserve: Pubkey,
+    pub(super) decimals: u8,
 }
 
 impl Token {
-    fn ata(&self, owner: &Address) -> Pubkey {
+    pub(super) fn ata(&self, owner: &Address) -> Pubkey {
         Pubkey::find_program_address(&[owner, self.program.as_ref(), self.mint.as_ref()], &ASSOCIATED_TOKEN).0
     }
 }
@@ -988,7 +988,7 @@ impl<R: L1Rpc> VaultClient<R> {
         self.clean.as_ref().ok_or_else(|| "this manifest has no proof vault programs".into())
     }
 
-    fn token(&self, mint: &Address) -> Result<Token, String> {
+    pub(super) fn token(&self, mint: &Address) -> Result<Token, String> {
         let key = Pubkey::new_from_array(*mint);
         let a = self.account(&key)?.ok_or("no mint")?;
         let program = Pubkey::new_from_array(a.owner);

@@ -42,6 +42,7 @@ pub const CLOSE: u8 = 2;
 pub const OPEN: u8 = 10;
 pub const ITEMS: u8 = 11;
 pub const CERTIFY: u8 = 12;
+pub const OPEN_TOKEN: u8 = 34;
 /// A run is at `[RUN_SEED, payer, salt]`.
 pub const RUN_SEED: &[u8; 8] = b"SSQESRUN";
 
@@ -83,18 +84,31 @@ impl Pins {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
-    /// A note, by the root that it is spent under and its nullifier.
+    /// A SOL note, by the root that it is spent under and its nullifier.
     Note { root: Hash, nullifier: Hash },
-    /// The money of an escrow, and what its batch cleared at.
+    /// The money (SOL) leg of an escrow, and what its batch cleared at.
     Leg { escrow: Hash, clear: FlowClear },
+    /// A bridged-token note of `(mint, decimals)`, by the root that it is spent under and its nullifier.
+    TokenNote { root: Hash, nullifier: Hash, mint: Hash, decimals: u8 },
+    /// The goods (bridged-token) leg of an escrow, and what its batch cleared at.
+    GoodsLeg { escrow: Hash, clear: FlowClear, mint: Hash, decimals: u8 },
 }
 
 impl Item {
     /// What the vault records that the item left by.
     pub fn id(&self) -> Hash {
         match self {
-            Item::Note { nullifier, .. } => *nullifier,
+            Item::Note { nullifier, .. } | Item::TokenNote { nullifier, .. } => *nullifier,
             Item::Leg { escrow, .. } => HostKeccak256.keccak256_slices(&[b"SSQEPNDM", escrow]),
+            Item::GoodsLeg { escrow, .. } => HostKeccak256.keccak256_slices(&[b"SSQEPNDG", escrow]),
+        }
+    }
+
+    /// The Solana mint and decimals paid by the vault (`([0; 32], 0)` for native SOL).
+    pub fn mint_decimals(&self) -> (Hash, u8) {
+        match self {
+            Item::Note { .. } | Item::Leg { .. } => ([0; 32], 0),
+            Item::TokenNote { mint, decimals, .. } | Item::GoodsLeg { mint, decimals, .. } => (*mint, *decimals),
         }
     }
 }
@@ -247,20 +261,109 @@ impl Shielded {
         Ok(EscapeItem { item: Item::Leg { escrow, clear }, to: *to, amount, proof })
     }
 
+    /// All of `owned`, an unspent bridged-token note of `(mint, decimals)` of this account, to `to` on Solana.
+    pub fn escape_token_note(
+        &self,
+        owned: &Owned,
+        mint: &Hash,
+        decimals: u8,
+        to: &Hash,
+        at_tier: u8,
+        seed: [u8; 32],
+    ) -> Result<EscapeItem, String> {
+        if *mint == [0; 32] {
+            return Err("bridged token escape requires a nonzero mint".into());
+        }
+        let asset = super::step::l1_asset(&words(mint), decimals);
+        if self.key.asset != asset || owned.note.asset_id != note_asset(asset) {
+            return Err("the note or shielded account does not match this bridged mint and decimals".into());
+        }
+        let cm = owned.note.commitment();
+        let (at, path, root) = self.placed_note(&cm).ok_or("no such note")?;
+        let (scope, amount) = (self.scope(), owned.note.amount);
+        if amount == 0 {
+            return Err("the note holds zero tokens".into());
+        }
+        let (nullifier, proof) = prove_note(owned, at, &path, &root, &scope, &binding(&scope, to, amount), at_tier, seed)?;
+        Ok(EscapeItem { item: Item::TokenNote { root, nullifier, mint: *mint, decimals }, to: *to, amount, proof })
+    }
+
+    /// The goods (bridged-token) leg of the order that `cap` opens, which a batch cleared and nobody settled, to `to`.
+    /// `key` and `guard` are of the owner that `cap` has its goods paid to.
+    pub fn escape_goods_leg(
+        &self,
+        cap: &KeeperFillCap,
+        (key, guard): (&Hash, &Hash),
+        mint: &Hash,
+        decimals: u8,
+        to: &Hash,
+        at_tier: u8,
+        seed: [u8; 32],
+    ) -> Result<EscapeItem, String> {
+        if *mint == [0; 32] {
+            return Err("bridged token escape requires a nonzero mint".into());
+        }
+        let asset = super::step::l1_asset(&words(mint), decimals);
+        if self.key.asset != asset {
+            return Err("this shielded account does not hold the requested bridged mint".into());
+        }
+        let m = Market { venue: flow_venue(&self.key), money: note_asset(NATIVE), goods: note_asset(self.key.asset) };
+        if cap.venue_id != m.venue || owner_of(key, guard) != cap.to.goods_owner {
+            return Err("an order of another venue, or whose goods are somebody else's".into());
+        }
+        let escrow = cap.escrow(&m.money, &m.goods).commitment();
+        let clear = *self.pending().get(&escrow).ok_or("no cleared escrow of this order waits")?;
+        let amount = cap.mint(&clear, &m.money, &m.goods).ok_or("an escrow that does not cover its order")?.goods.amount;
+        if amount == 0 {
+            return Err("the order is owed no bridged tokens".into());
+        }
+        let (public, full) = leg_trace(&m, &clear, cap, true, key, guard, &binding(&self.scope(), to, amount))
+            .ok_or("an order that this clearing does not settle")?;
+        let proof = prove(&LEG, leg_key(), &public, &full, tier(at_tier)?, seed)?;
+        Ok(EscapeItem { item: Item::GoodsLeg { escrow, clear, mint: *mint, decimals }, to: *to, amount, proof })
+    }
+
+    /// Header and payload of [`OPEN`] (for SOL items), allowing the payload (`key || record`) to travel via `SSQEBYTS` buffer.
+    pub fn escape_begun_parts(&self, x: &EscapeItem, vault: &Hash, state: &Hash, inbox: u64, pins: &Pins, record: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (kind, what, more) = match &x.item {
+            Item::Note { root, nullifier } | Item::TokenNote { root, nullifier, .. } => (1u8, nullifier, [&root[..], &[0]].concat()),
+            Item::Leg { escrow, clear } | Item::GoodsLeg { escrow, clear, .. } => (2, escrow, clear.to_bytes().to_vec()),
+        };
+        let head = [&[kind][..], vault, state, &inbox.to_le_bytes(), &pins.to_bytes(), &x.to, &x.amount.to_le_bytes(), what, &more].concat();
+        let body = [&self.key_shown()[..], record].concat();
+        (head, body)
+    }
+
     /// What a run for `x` begins with, after the opcode and a salt of eight bytes: the vault, the settled state's root and the entries it took in, what the vault pins, the item, the account's key and what opens its record.
     pub fn escape_begun(&self, x: &EscapeItem, vault: &Hash, state: &Hash, inbox: u64, pins: &Pins, record: &[u8]) -> Vec<u8> {
-        let (kind, what, more) = match &x.item {
-            Item::Note { root, nullifier } => (1u8, nullifier, [&root[..], &[0]].concat()),
-            Item::Leg { escrow, clear } => (2, escrow, clear.to_bytes().to_vec()),
-        };
-        [&[kind][..], vault, state, &inbox.to_le_bytes(), &pins.to_bytes(), &x.to, &x.amount.to_le_bytes(), what, &more, &self.key_shown(), record].concat()
+        let (head, body) = self.escape_begun_parts(x, vault, state, inbox, pins, record);
+        [head, body].concat()
+    }
+
+    /// Header (after `[OPEN_TOKEN, salt(8)]`) and `Crossing.brought` payload (`key || record || bridge_opening`) for a bridged-token note or goods leg.
+    pub fn escape_token_begun(
+        &self,
+        x: &EscapeItem,
+        vault: &Hash,
+        state: &Hash,
+        inbox: u64,
+        pins: &Pins,
+        record: &[u8],
+        bridge_opening: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if !matches!(x.item, Item::TokenNote { .. } | Item::GoodsLeg { .. }) {
+            return Err("expected a bridged-token note or goods leg".into());
+        }
+        let (head, mut body) = self.escape_begun_parts(x, vault, state, inbox, pins, record);
+        body.extend_from_slice(bridge_opening);
+        Ok((head, body))
     }
 
     /// What the run reads after that, a call each: the notes' state, and then the blocks that the note's nullifier is not in, or the path to the escrow.
     pub fn escape_items(&self, x: &EscapeItem) -> Result<Vec<Vec<u8>>, String> {
         match &x.item {
-            Item::Note { nullifier, .. } => self.shown_unspent_of(&[*nullifier]),
-            Item::Leg { escrow, .. } => self.shown_pending(escrow).map(|x| x.1).ok_or("no cleared escrow of this order waits".into()),
+            Item::Note { nullifier, .. } | Item::TokenNote { nullifier, .. } => self.shown_unspent_of(&[*nullifier]),
+            Item::Leg { escrow, .. } | Item::GoodsLeg { escrow, .. } => self.shown_pending(escrow).map(|x| x.1).ok_or("no cleared escrow of this order waits".into()),
         }
     }
 }
@@ -268,7 +371,16 @@ impl Shielded {
 impl EscapeItem {
     /// The words of the receipt that the vault pays.
     pub fn statement(&self, vault: &Hash, state: &Hash) -> EscapeStatementV3 {
-        EscapeStatementV3 { instance_id: *vault, frozen_state_root: *state, escape_item_id: self.item.id(), mint: [0; 32], recipient: self.to, decimals: 0, amount: self.amount }
+        let (mint, decimals) = self.item.mint_decimals();
+        EscapeStatementV3 {
+            instance_id: *vault,
+            frozen_state_root: *state,
+            escape_item_id: self.item.id(),
+            mint,
+            recipient: self.to,
+            decimals: u64::from(decimals),
+            amount: self.amount,
+        }
     }
 }
 

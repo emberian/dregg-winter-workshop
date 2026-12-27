@@ -9,6 +9,7 @@ import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapePartition
 import SolanaLift.Shown.EscapeBelow
 import SolanaLift.Shown.EscapeToken
+import SolanaLift.Shown.EscapeBridged
 import SolanaLift.Shown.EscapeProgram
 
 /-!
@@ -70,6 +71,7 @@ def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems,
   (Owners.opHouse, Owners.house), (Owners.opBounty, Owners.bounty), (Owners.opChannel, Owners.channel),
   (AgentOut.op, AgentOut.take),
   (opBelowSteps, belowSteps), (opBelowHome, home), (opBelowStep, belowStep), (opBelowCertify, belowCertify),
+  (opAccountToken, accountToken), (opBelowToken, belowToken), (opOpenTokenNote, openTokenNote),
   (opPartition, partition),
   (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut),

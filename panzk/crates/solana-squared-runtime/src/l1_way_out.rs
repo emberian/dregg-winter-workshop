@@ -58,6 +58,14 @@ mod right;
 #[path = "l1_partition_escape.rs"]
 mod partition;
 
+#[path = "l1_way_out_bridged.rs"]
+pub mod bridged;
+
+pub use bridged::{BridgedToken, WayOutReport};
+
+/// Maximum inline opening payload for `ACCOUNT`; larger payloads travel via `SSQEBYTS` so every tx fits in 1,232 bytes.
+const ACCOUNT_INLINE: usize = 450;
+
 /// The longest account of a program whose bytes go beside its opening in one transaction.
 const GUEST_INLINE: usize = 1_536;
 /// The most bytes that open an account of a ledger below in the transaction that asks for it, beside a signature: two openings.
@@ -100,6 +108,8 @@ pub enum Holder<'a> {
     Program { kind: u8, signature: [u8; 64], pk: Address, shows: &'a [u8] },
     /// The one-time keys that it is under: the last of them signs.
     OneTime(&'a Keys),
+    /// A pre-signed last one-time key consent (exported from a browser/passkey without moving the seed).
+    OneTimeSigned { vk: Root, generation: u64, signature: panzk_zkvm::solana_squared::step::Signature },
     /// Anybody, for the account of a Solana program that came down: the number that it left L1 under, whose it is, and its data. It goes to its own address, where its program fetches it.
     Guest { number: u64, owner: Address, data: &'a [u8] },
     /// The owner of a treasury, by one update after another. The last is signed as the last.
@@ -144,6 +154,17 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     pub fn way_out_along(&self, m: &NetworkManifest, w: &WayOut<'_>, path: &[Address], down: &[item::Down<'_>]) -> Result<u64, String> {
+        self.way_out_along_with_consent(m, w, path, down, None)
+    }
+
+    pub(super) fn way_out_along_with_consent(
+        &self,
+        m: &NetworkManifest,
+        w: &WayOut<'_>,
+        path: &[Address],
+        down: &[item::Down<'_>],
+        existing_consent: Option<Pubkey>,
+    ) -> Result<u64, String> {
         if path.len() != down.len() || path.len() > item::MOST_BELOW || !path.is_empty() && matches!(&w.holder, Holder::Guest { .. }) {
             return Err("invalid path for this child account".into());
         }
@@ -163,8 +184,8 @@ impl<R: L1Rpc> VaultClient<R> {
         let by = payer.pubkey();
         let program = Pubkey::new_from_array(programs.verifier(true));
         let ix = |accounts, data| Instruction { program_id: program, accounts, data };
-        // A run is told from the payer's others by when it began and what it is of.
-        let salt = head.slot << 20 ^ w.key[0] & 0xf_ffff;
+        // Fresh random salt avoids colliding with an unclosed receipt/consent PDA after a crash or failure.
+        let salt = u64::from_le_bytes(crate::cli::fresh_secret()?[..8].try_into().unwrap());
         let at = |seeds: &[&[u8]]| Pubkey::find_program_address(seeds, &program).0;
         let steps = matches!(w.holder, Holder::Updates(_) | Holder::Legs(_));
         let seed = if steps && below.is_some() { inner::STEPS_SEED } else { item::ACCOUNT_SEED };
@@ -201,7 +222,18 @@ impl<R: L1Rpc> VaultClient<R> {
                 if matches!(w.holder, Holder::Token(..)) { bytes[0] = item::TOKEN_LAMPORTS; }
                 bytes
             };
-            let Some(b) = below else { return send(head.into_iter().chain(shown).collect(), encode(asked(by).data(salt, shows))) };
+            let Some(b) = below else {
+                let ask = asked(by);
+                let raw = encode(ask.data(salt, shows));
+                if matches!(w.holder, Holder::Token(..) | Holder::Guest { .. }) || raw.len() <= ACCOUNT_INLINE + 251 {
+                    return send(head.into_iter().chain(shown).collect(), raw);
+                }
+                let payload = ask.sol_payload(shows);
+                return self.with_escape_bytes(program, salt, &payload, |from, _| {
+                    let accounts = [&head[..], &[ro(from), shown.clone().unwrap_or(ro(SYSTEM))]].concat();
+                    send(accounts, ask.buffered_data(salt, item::BUFFER_HEADER, payload.len() as u32))
+                });
+            };
             let (ask, deep) = (asked(by), b.way.len() as u8);
             let all = ask.below(&b.way, shows);
             let accounts = |from: Pubkey| {
@@ -216,101 +248,137 @@ impl<R: L1Rpc> VaultClient<R> {
         };
         let mut units = 0;
         let mut signed = None;
-        units += match &w.holder {
+        let begun = match &w.holder {
             Holder::Token(k, raw) => {
                 let to = k.pubkey();
                 let d = item::token_opening(raw);
                 let hash = dsig_field::keccak::digest50_framed(b"solana-squared.account/v1", &[&d[..32], &[0], &d[32..]]);
                 if raw[108] != 1 || raw[109..113] != [0; 4] || raw[32..64] != w.to || to.to_bytes() != w.to || rec[2][0] != 2
                     || rec[1] != dsig_solana_wire::claim_run::dg(&hash) || raw[64..72] != rec[2][3].to_le_bytes() {
-                    return Err("the SPL owner, account bytes or token quantity differ from the settled account".into());
+                    Err("the SPL owner, account bytes or token quantity differ from the settled account".into())
+                } else {
+                    let who: Vec<&Keypair> = if to == by { vec![payer] } else { vec![payer, k] };
+                    begin(None, SELF, &d, Some(AccountMeta::new_readonly(to, true)), &who)
                 }
-                let who: Vec<&Keypair> = if to == by { vec![payer] } else { vec![payer, k] };
-                begin(None, SELF, &d, Some(AccountMeta::new_readonly(to, true)), &who)?
             }
             Holder::Itself(k) => {
                 let who: Vec<&Keypair> = if k.pubkey() == by { vec![payer] } else { vec![payer, k] };
-                begin(None, SELF, &[], Some(AccountMeta::new_readonly(k.pubkey(), true)), &who)?
+                begin(None, SELF, &[], Some(AccountMeta::new_readonly(k.pubkey(), true)), &who)
             }
             Holder::Program { kind, signature, pk, shows } => {
-                if !matches!(*kind, wind_out::OWNER | wind_out::RUNS) { return Err("invalid program key kind".into()); }
-                let message = wide(&wind_out::consent(&name, &w.key, &w.to)).to_vec();
-                begin(Some(ed25519_ix(&[(*pk, *signature, message)])?), *kind, &[&[0][..], *shows].concat(), Some(ro(SYSVAR_INSTRUCTIONS)), &[payer])?
+                if !matches!(*kind, wind_out::OWNER | wind_out::RUNS) {
+                    Err("invalid program key kind".into())
+                } else {
+                    let message = wide(&wind_out::consent(&name, &w.key, &w.to)).to_vec();
+                    ed25519_ix(&[(*pk, *signature, message)])
+                        .and_then(|first| begin(Some(first), *kind, &[&[0][..], *shows].concat(), Some(ro(SYSVAR_INSTRUCTIONS)), &[payer]))
+                }
             }
             Holder::Signer(signature, pk) => {
                 let message = wide(&wind_out::consent(&name, &w.key, &w.to)).to_vec();
-                begin(Some(ed25519_ix(&[(*pk, *signature, message)])?), SIGNER, &[0], Some(ro(SYSVAR_INSTRUCTIONS)), &[payer])?
+                ed25519_ix(&[(*pk, *signature, message)])
+                    .and_then(|first| begin(Some(first), SIGNER, &[0], Some(ro(SYSVAR_INSTRUCTIONS)), &[payer]))
             }
             Holder::OneTime(keys) => {
-                let run = at(&[RUN_SEED, &name, by.as_ref(), &salt.to_le_bytes()]);
-                let s = keys.sign_last(&wind_out::consent(&name, &w.key, &w.to));
-                let le = |x: &[u64]| x.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-                let begun = item::consent_data(salt, &name, &w.key, &keys.vk(), &w.to, s.salt, keys.generation());
-                let mut n = self.send(&[ix(vec![signer(payer), rw(run), ro(SYSTEM)], begun)], &[payer], CALL_UNITS)?;
-                signed = Some(run);
-                let shown = s.shown.chunks(CONSENT_SHOWN).map(|some| [&[ledger_run::SHOWN, some.len() as u8][..], &le(some.as_flattened())].concat());
-                for some in shown.chain([[&[ledger_run::KEY_PATH][..], &le(s.path.as_flattened())].concat()]) {
-                    n += self.send(&[ix(vec![signer(payer), rw(run)], [&[item::CONSENT_ITEMS][..], &some].concat())], &[payer], HEAVY_UNITS)?;
+                match existing_consent {
+                    Some(run) => begin(None, ONE_TIME, &[], Some(ro(run)), &[payer]),
+                    None => {
+                        let s = keys.sign_last(&wind_out::consent(&name, &w.key, &w.to));
+                        self.open_consent_run(program, &name, &w.key, &keys.vk(), &w.to, salt, keys.generation(), &s)
+                            .and_then(|(run, n)| {
+                                signed = Some(run);
+                                begin(None, ONE_TIME, &[], Some(ro(run)), &[payer]).map(|u| n + u)
+                            })
+                    }
                 }
-                n + begin(None, ONE_TIME, &[], Some(ro(run)), &[payer])?
+            }
+            Holder::OneTimeSigned { vk, generation, signature } => {
+                match existing_consent {
+                    Some(run) => begin(None, ONE_TIME, &[], Some(ro(run)), &[payer]),
+                    None => self
+                        .open_consent_run(program, &name, &w.key, vk, &w.to, salt, *generation, signature)
+                        .and_then(|(run, n)| {
+                            signed = Some(run);
+                            begin(None, ONE_TIME, &[], Some(ro(run)), &[payer]).map(|u| n + u)
+                        }),
+                }
             }
             Holder::Home { number, owner, data, parent, gone, openings } => {
-                let b = below.ok_or("missing child ledger")?;
-                let deep = b.way.len();
-                if deep > inner::MOST_HOME || openings.len() != deep || gone.len() != deep || data.len() > GUEST_INLINE || *number == 0 {
-                    return Err("a program returning from one or two child ledgers needs a departure for each, an L1 number and at most 1536 data bytes".into());
+                match below {
+                    None => Err("missing child ledger".into()),
+                    Some(b) => {
+                        let deep = b.way.len();
+                        if deep > inner::MOST_HOME || openings.len() != deep || gone.len() != deep || data.len() > GUEST_INLINE || *number == 0 {
+                            Err("a program returning from one or two child ledgers needs a departure for each, an L1 number and at most 1536 data bytes".into())
+                        } else if w.key != dsig_solana_wire::claim_run::dg(&w.to) || rec[1] != crossing::marked(*number, owner, data) {
+                            Err("a program must return to its own address with its settled data".into())
+                        } else {
+                            let mut ask = asked(item::GUEST);
+                            ask.opening = parent;
+                            let way = b.way.iter().zip(*gone).zip(*openings).map(|((into, gone), opening)| inner::Went { gone, into: *into, opening }).collect::<Vec<_>>();
+                            let all = ask.home(*number, &way, owner, data);
+                            self.with_escape_bytes(program, salt, &all, |from, _| {
+                                let accounts = [vec![signer(payer), rw(receipt), ro(SYSTEM), ro(from)], counts.clone()].concat();
+                                self.send(&[ix(accounts, ask.home_data(salt, deep as u8, Err((item::BUFFER_HEADER, all.len() as u32))))], &[payer], HEAVY_UNITS)
+                            })
+                        }
+                    }
                 }
-                if w.key != dsig_solana_wire::claim_run::dg(&w.to) || rec[1] != crossing::marked(*number, owner, data) {
-                    return Err("a program must return to its own address with its settled data".into());
-                }
-                let mut ask = asked(item::GUEST);
-                ask.opening = parent;
-                let way = b.way.iter().zip(*gone).zip(*openings).map(|((into, gone), opening)| inner::Went { gone, into: *into, opening }).collect::<Vec<_>>();
-                let all = ask.home(*number, &way, owner, data);
-                self.with_escape_bytes(program, salt, &all, |from, _| {
-                    let accounts = [vec![signer(payer), rw(receipt), ro(SYSTEM), ro(from)], counts.clone()].concat();
-                    self.send(&[ix(accounts, ask.home_data(salt, deep as u8, Err((item::BUFFER_HEADER, all.len() as u32))))], &[payer], HEAVY_UNITS)
-                })?
             }
             Holder::Guest { number, owner, data } => {
                 if data.len() > GUEST_INLINE {
-                    return Err(format!("an account of {} bytes: this command brings up to {GUEST_INLINE} back", data.len()));
+                    Err(format!("an account of {} bytes: this command brings up to {GUEST_INLINE} back", data.len()))
+                } else if below.is_some() {
+                    Err("use --home-below with the saved departure records".into())
+                } else {
+                    begin(None, item::GUEST, &[&number.to_le_bytes()[..], owner, &[0], data].concat(), None, &[payer])
                 }
-                if below.is_some() {
-                    return Err("use --home-below with the saved departure records".into());
-                }
-                begin(None, item::GUEST, &[&number.to_le_bytes()[..], owner, &[0], data].concat(), None, &[payer])?
             }
-            Holder::Updates([]) | Holder::Legs([]) => return Err("no step to leave by".into()),
+            Holder::Updates([]) | Holder::Legs([]) => Err("no step to leave by".into()),
             Holder::Updates(_) | Holder::Legs(_) => {
                 let by = if matches!(w.holder, Holder::Updates(_)) { TREASURY } else { PROVED };
-                let n = begin(None, by, &[], None, &[payer])?;
-                n + self.steps(&w.holder, below.is_some(), receipt, &counts, &ix).inspect_err(|_| {
-                    // The vault knows nothing of a run that stopped, so whoever begins again begins from the settled state. Its rent goes back.
-                    let _ = self.send(&[ix(vec![signer(payer), rw(receipt), rw(payer.pubkey())], vec![item::CLOSE])], &[payer], CALL_UNITS);
-                })?
+                begin(None, by, &[], None, &[payer]).and_then(|n| {
+                    self.steps(&w.holder, below.is_some(), receipt, &counts, &ix)
+                        .map(|s| n + s)
+                        .inspect_err(|_| {
+                            // The vault knows nothing of a run that stopped, so whoever begins again begins from the settled state. Its rent goes back.
+                            let _ = self.send(&[ix(vec![signer(payer), rw(receipt), rw(payer.pubkey())], vec![item::CLOSE])], &[payer], CALL_UNITS);
+                        })
+                })
             }
         };
-        let written = self.account(&receipt)?.ok_or("missing withdrawal receipt")?;
-        let statement = item::statement(&self.vault_address, &head.state, id, &w.to, expected).to_bytes();
-        if written.owner != program.to_bytes() || written.data.get(136..392) != Some(&statement[..]) {
-            return Err(format!("receipt {receipt} does not match the requested vault, state, item, recipient and {expected} lamports"));
-        }
-        units += match &w.holder {
-            Holder::Guest { number, owner, data } => self.guest_home(receipt, &w.to, *number, owner, data, None)?,
-            Holder::Home { number, owner, data, .. } => self.guest_home(receipt, &w.to, *number, owner, data, Some(&name))?,
-            _ => self.escape_frozen(receipt.to_bytes(), None)?,
+        let begun_units = match begun {
+            Ok(u) => u,
+            Err(e) => {
+                if let Some(run) = signed {
+                    self.close_consent_run(program, run);
+                }
+                return Err(e);
+            }
         };
-        // Payment already succeeded. A failure to recover rent must never suggest paying again.
+        units += begun_units;
+        let paid = (|| -> Result<u64, String> {
+            let written = self.account(&receipt)?.ok_or("missing withdrawal receipt")?;
+            let statement = item::statement(&self.vault_address, &head.state, id, &w.to, expected).to_bytes();
+            if written.owner != program.to_bytes() || written.data.get(136..392) != Some(&statement[..]) {
+                return Err(format!("receipt {receipt} does not match the requested vault, state, item, recipient and {expected} lamports"));
+            }
+            match &w.holder {
+                Holder::Guest { number, owner, data } => self.guest_home(receipt, &w.to, *number, owner, data, None),
+                Holder::Home { number, owner, data, .. } => self.guest_home(receipt, &w.to, *number, owner, data, Some(&name)),
+                _ => self.escape_frozen(receipt.to_bytes(), None),
+            }
+        })();
+        // Payment already succeeded (or failed before payment). Reclaim receipt & consent rent either way.
         let closed = |run, result: Result<u64, String>| result.unwrap_or_else(|e| {
-            eprintln!("paid {expected} lamports. Could not reclaim rent from {run}: {e}");
+            eprintln!("could not reclaim rent from {run}: {e}");
             0
         });
         units += closed(receipt, self.send(&[ix(vec![signer(payer), rw(receipt), rw(by)], vec![item::CLOSE])], &[payer], CALL_UNITS));
         if let Some(run) = signed {
             units += closed(run, self.send(&[ix(vec![signer(payer), rw(run)], vec![item::CONSENT_CLOSE])], &[payer], CALL_UNITS));
         }
-        Ok(units)
+        paid.map(|u| units + u)
     }
 
     /// The steps of the run at `run`, each its own transaction, and for an account of a ledger below the count of their sum.
@@ -363,6 +431,10 @@ impl<R: L1Rpc> VaultClient<R> {
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "l1_way_out_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+#[path = "l1_bridged_escape_tests.rs"]
+pub(crate) mod bridged_tests;
 
 #[path = "l1_da.rs"]
 mod recovered;
