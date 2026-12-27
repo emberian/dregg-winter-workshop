@@ -422,6 +422,9 @@ def plan(tree, base, paths):
                 ('/examples/' in f and '--example ' + Path(f).stem in command + ' ' + args)
                 for f in paths):
             emit.add(name)
+    # What is made from a file that changes changes with it: a program beside older shapes fails in key generation.
+    while more := {r[0] for r in rows if emit & set(r[7].split(','))} - emit:
+        emit |= more
     if emit:
         notes.append('emitting ' + ', '.join(sorted(emit)) + ' before consumers')
         jobs = [j for j in jobs if j.args[0] == 'lake'] + [Job('lb', ('scripts/emit-all', *sorted(emit)))] + [

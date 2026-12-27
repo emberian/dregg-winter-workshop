@@ -481,6 +481,16 @@ class Candidate(unittest.TestCase):
         self.assertEqual(jobs[0].args, ('scripts/emit-all', 'job'))
         self.assertIn(Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib')), jobs)
 
+    def test_emission_reaches_what_is_made_from_it(self):
+        files = {ARTS: 'shapes\tcmd\t.\tcargo run --example record\t-\ts.txt\t1\t-\n'
+                       'book\tcmd\t.\twrite\t-\tb.bin\t1\tother,shapes\nkey\tcmd\t.\twrite\t-\tk.bin\t1\tbook\n'
+                       'other\tcmd\t.\twrite\t-\to.bin\t1\t-\n',
+                 'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '', 'a/examples/record.rs': 'fn main() {}'}
+        tree, _ = self.make(files)
+        jobs, _ = plan(tree, tree.commit, {'a/examples/record.rs'})
+        self.assertEqual([j.args for j in jobs if j.args[0] == 'scripts/emit-all'],
+                         [('scripts/emit-all', 'book', 'key', 'shapes')])
+
     def test_web_build_script(self):
         script = 'dreggference/web/wallet-ext/module.sh'
         tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
