@@ -356,7 +356,7 @@ impl<const N: usize> Bytes for [u8; N] {
     }
 }
 
-/// Lean `promiseBytes`.
+/// Byte encoding of a promise header (Lean `SoonPortHeader`; superseded by Lean `promiseD`).
 impl Bytes for SoonPortHeader {
     fn put(&self, b: &mut Vec<u8>) {
         self.soon_id.put(b);
