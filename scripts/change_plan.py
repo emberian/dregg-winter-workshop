@@ -257,7 +257,7 @@ def cargo_test(crate, target, features, env, args, names, exact=True):
 
 
 def web(tree, files, gates, notes):
-    remaining = set(files)
+    remaining, browser = set(files), set()
     dirs = {g[1][5:].split(',')[0] for g in gates if g[1].startswith('tree:') and g[2] in ('node', 'browser')}
     sources = tree.texts(f for f in tree.files if f.endswith(('.js', '.ts', '.tsx', '.mjs'))
                          and any(f.startswith(d + '/') for d in dirs))
@@ -270,6 +270,8 @@ def web(tree, files, gates, notes):
                 if not f.startswith(d + '/') or not Path(f[len(d)+1:]).match(pattern):
                     continue
                 linked, todo, need = set(), [f], target == 'browser'
+                if target == 'browser':
+                    browser.add(f)
                 while todo:
                     name = todo.pop()
                     if name in linked:
@@ -295,7 +297,7 @@ def web(tree, files, gates, notes):
                               need and d.startswith('dreggference/web'))
                     remaining -= linked
     for f in sorted(remaining):
-        if f.endswith('.test.mjs'):
+        if f.endswith('.test.mjs') and f not in browser:
             yield Job('lb', ('node', '--test', Path(f).name), str(Path(f).parent))
         elif f.endswith(('.ts', '.tsx', '.css', '.html', '.json')):
             d = next((str(p) for p in Path(f).parents if str(p / 'tsconfig.json') in tree.files), None)

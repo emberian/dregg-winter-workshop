@@ -497,6 +497,13 @@ class Candidate(unittest.TestCase):
         self.assertEqual([j.args[1] for j in jobs], ['node_modules/typescript/bin/tsc'])
         self.assertIn('omit page.mjs (browser, the integrator runs it)', notes)
 
+    def test_a_browser_gate_that_is_a_test_is_only_parsed(self):
+        # Run by itself it has no network and no Chromium, and is red whatever it says.
+        tree, _ = self.make({'web/walk.test.mjs': '', 'web/unit.test.mjs': '', GATES: 'web\ttree:web\tbrowser\t-\twalk.test.mjs\tlight\t-\t-\n'})
+        jobs, notes = plan(tree, self.base, {'web/walk.test.mjs', 'web/unit.test.mjs'})
+        self.assertEqual([j.args for j in jobs], [('node', '--test', 'unit.test.mjs'), ('node', '--check', 'web/walk.test.mjs')])
+        self.assertIn('omit walk.test.mjs (browser, the integrator runs it)', notes)
+
     def test_types_of_a_project_below_its_package(self):
         files = {'web/package.json': '{}', 'web/tsconfig.json': '{}', 'web/ext/tsconfig.json': '{}',
                  'web/a.ts': 'export {}', 'web/ext/b.ts': 'export {}'}
