@@ -397,9 +397,28 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
     let t = Instant::now();
     let sold = n.post("/swap", &sell).unwrap();
     println!("  two orders cleared, proved and certified in {:.2?}; the members sealed and opened their batch's inputs in {} ms, by a clock that ticks every 50", t.elapsed(), n.status()["inputs"]["last_ms"]);
-    // Where the members did not seal the batch's inputs in their round, both orders wait for the next one, and the second is told so as the first was.
-    until("both orders to be met", || (state()["cleared"]["filled"].as_u64() == Some(2)).then_some(()));
-    println!("  refused: the same note again: {}", n.post("/swap", &buy).unwrap_err());
+    // Both orders can wait for another round. The gateway shows the fills at certification, when a retry
+    // can still get the original answer. Wait for the sequencer to see L1 settle that very batch.
+    let mut clearing = None;
+    let (seq, next) = until("the sequencer to see both orders settled on L1", || {
+        if clearing.is_none() {
+            let now = state();
+            let c = &now["cleared"];
+            if c["filled"].as_u64() != Some(2) {
+                return None;
+            }
+            let seq = num(&c["seq"]);
+            assert!(seq >= num(&s["batches"]), "the clearing predates the orders");
+            println!("  two fills in batch {seq}, sequencer sees L1 next at {}", n.status()["l1_seq"]);
+            clearing = Some(seq);
+        }
+        let seq = clearing?;
+        let next = num(&n.status()["l1_seq"]);
+        (next > seq).then_some((seq, next))
+    });
+    let why = n.post("/swap", &buy).unwrap_err();
+    assert!(why.contains("this order was in a sum that was opened"), "{why}");
+    println!("  refused: the same note again after batch {seq} settled (L1 next {next}): {why}");
     let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
     let mut sold = sold;
     if !env.shielded.on_l1() {
