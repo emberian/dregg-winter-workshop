@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
-import { checkClearing, flowEvidence, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+import { checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
 
 const input = "aa".repeat(32), escrow = "bb".repeat(32);
 const receipt = { money: "cc".repeat(32), goods: "dd".repeat(32) };
@@ -119,4 +119,16 @@ test("a 503 reading the next batch needs a later successful read of that URL", (
   assert.deepEqual([...next.waiting], []);
   answer(503);
   assert.deepEqual([...next.waiting], [url]);
+});
+
+test("a collection that began before the order cannot supply its receipt", async () => {
+  const context = new EventEmitter(), url = "http://localhost/node";
+  const request = seq => ({ method: () => "POST", url: () => url + "/flow-settle", response: async () => ({ seq }) });
+  const old = request(1);
+  context.emit("request", old);
+  const collect = observeCollection(context, url, 100);
+  context.emit("response", { url: old.url, request: () => old, seq: 1 });
+  context.emit("request", request(2));
+  assert.deepEqual(await collect(), { seq: 2 });
+  assert.equal(context.listenerCount("request"), 0);
 });

@@ -108,17 +108,30 @@ export async function waitForSettlement(url, batches, timeout = 300_000) {
 // the actual sibling so a renamed or disabled button cannot hide the result.
 export async function clickOutcome(button, timeout) {
   const out = await button.locator("xpath=../p[@data-is]").elementHandle({ timeout });
-  await button.click();
-  const end = Date.now() + timeout;
+  // A repeat click can have exactly the same receipt text. Require a new
+  // transition even when the entire busy interval fits between two polls.
+  const changed = await out.evaluateHandle(el => {
+    const state = { busy: false, observer: new MutationObserver(records => {
+      if (el.dataset.is === "busy" || records.some(r => r.oldValue === "busy")) state.busy = true;
+    }) };
+    state.observer.observe(el, { attributes: true, attributeOldValue: true, attributeFilter: ["data-is"] });
+    return state;
+  });
   try {
+    await button.click();
+    const end = Date.now() + timeout;
     while (Date.now() < end) {
       const result = await out.evaluate(el => ({ is: el.dataset.is, text: el.innerText.trim(), attached: el.isConnected }));
-      if (["done", "failed"].includes(result.is)) return result;
       if (!result.attached) throw new Error("Action outcome detached before completion");
+      if (["done", "failed", "unconfirmed"].includes(result.is) && await changed.evaluate(s => s.busy)) return result;
       await delay(120);
     }
     throw new Error("Timed out waiting for " + button);
-  } finally { await out.dispose(); }
+  } finally {
+    await changed.evaluate(s => s.observer.disconnect()).catch(() => {});
+    await changed.dispose();
+    await out.dispose();
+  }
 }
 
 export async function fundedAccount(page, network, minimum, timeout) {
@@ -191,17 +204,19 @@ export async function checkClearing(response, url, before, epochKey, timeout, ow
 // The embedded wallet can collect as soon as it sees the clearing. Listen
 // before submission, even if the UI has not displayed the first receipt yet.
 export function observeCollection(context, nodeUrl, timeout, collect) {
-  let response;
-  const seen = r => {
-    if (r.request().method() === "POST" && r.url() === nodeUrl + "/flow-settle") {
-      response = r;
-      context.off("response", seen);
+  let request;
+  const start = req => {
+    if (req.method() === "POST" && req.url() === nodeUrl + "/flow-settle") {
+      request = req;
+      context.off("request", start);
     }
   };
-  context.on("response", seen);
+  context.on("request", start);
   return async () => {
-    if (collect) await collect();
-    return poll("owner payout proof", timeout, () => response);
+    try {
+      if (collect) await collect();
+      return await poll("owner payout proof", timeout, () => request?.response());
+    } finally { context.off("request", start); }
   };
 }
 
