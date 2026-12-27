@@ -3,11 +3,31 @@
 //!
 //! * [`prove`] makes a registration of the job that `wallet.wasm` leaves when its user has approved a name. The job has the name's secret, so it gets an instance of its own.
 //! * [`Desk`] looks names up, by the whole directory or by private queries, against the state of the directory's account, which `wallet.wasm` has checked under a
-//!   certified header; and it keeps the book of petnames. It has no secret but the keys of its queries.
+//!   certified header. A fresh private note reader takes a single epoch detection seed in a zeroized binary job.
 //!
 //! The module imports four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`): what it is given it can send nowhere. A request is JSON beside one blob of bytes, and so is an answer.
 
 mod v2;
+mod mirror;
+use hex as codec;
+
+// The same payment and archive implementation as the signer and node.
+mod bushel_host {
+    pub use dsig_field::keccak::digest50_framed as digest50;
+}
+#[allow(dead_code)]
+mod mirror_engine {
+    pub type Digest = [u8;50];
+    pub type Key = Digest;
+    pub type Asset = u64;
+    pub const NATIVE: Asset = 0;
+    pub mod step { pub type Root = [u64;4]; }
+    pub use super::shielded_note;
+}
+use mirror_engine::{Asset, Digest, Key, NATIVE, step};
+#[allow(dead_code)]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
+pub mod shielded_note;
 
 use dsig_binfield::BinZkProfile;
 use oblivious_naming::job::Job;
@@ -69,6 +89,7 @@ fn said_of_pin(e: &PetnameError) -> String {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Call {
     V2(v2::Call),
+    Mirror(Value),
     NoteRead { pin: String, random: String, width: usize, picks: [usize; oblivious_naming::remote::notes::READS] },
     NoteFinish,
     /// Take the directory's root: `state` is the state of the ledger's account `account`, as the caller has checked it under a header, and beside the root it is of the letters'
@@ -190,6 +211,7 @@ impl Desk {
     pub fn call(&mut self, request: &[u8], blob: &[u8]) -> Result<Answer, String> {
         let none = Ok((Value::Null, vec![]));
         match serde_json::from_slice(request).map_err(|e| format!("Not a request: {e}"))? {
+            Call::Mirror(action) => mirror::dispatch(&action, blob).ok_or_else(|| "Invalid private payment or archive.".to_string()),
             Call::NoteRead { pin, random, width, picks } => {
                 self.notes = None;
                 if !(1..=4096).contains(&width) || blob.len() % width != 0 || blob.len() > 64 << 20 {

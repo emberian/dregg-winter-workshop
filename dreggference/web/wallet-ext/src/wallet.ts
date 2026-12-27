@@ -587,6 +587,9 @@ export class Wallet {
       if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
       if (review.refused !== null) throw new Error(presents || gated || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);
+      const what = update?.what as Record<string, unknown> | undefined;
+      const network = what?.shield || what?.shieldReturn ? await this.network() : undefined;
+      const detection = network?.syncMirrors && network.vault === pins.vault ? await this.#plan(network) : undefined;
       const authorize = () => this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } });
       // Its last slot is counted from now. The batches moved on while the user read.
       if (update) update.until = String(BigInt(await this.#slot()) + SIGNED_FOR);
@@ -595,6 +598,14 @@ export class Wallet {
         await this.#keepUses(all, signed.uses as Use[]);
         return signed;
       })) : authorize(), job = this.core.takeJob();
+      if (detection) {
+        const attach = (asset: string, paid: { record: { ciphertext: string } }) => {
+          const { blob } = detection.reader.call({ mirror: { deposit: { suffix: detection.suffix, asset, paid } } });
+          paid.record.ciphertext = hex(blob);
+        };
+        if (signed.paid) attach("0", signed.paid as Parameters<typeof attach>[1]);
+        if (signed.returned) for (const [asset, paid] of signed.returned as Parameters<typeof attach>[]) attach(asset, paid);
+      }
       if (!job && (kind === "submitFlowOrder" || kind === "settleFlowOrder")) throw new Error("No flow proof was prepared.");
       if (!job) return signed;
       const proved = await this.prove(job);
@@ -730,20 +741,26 @@ export class Wallet {
     if (!root || !/^[0-9]{1,20}$/.test(root.epoch)) throw new Error("No certified note epoch.");
     const { epoch, seq, pin, certificate } = root;
     const replies = await Promise.all(routes.slice(1).map(async (mirror, i) => hex(await mirror.octets(`/sync/fmd/${i}/${epoch}`))));
-    const [indices, bytes] = this.core.call<[number[], string]>({ mirrorPlan: {
-      anchor: n.anchor, now: String(Math.floor(Date.now() / 1000)), epoch, seq, pin, certificate,
-      leaves: of.leaves, spent: of.spent, records, replies,
-    } });
-    return { epoch, pin, indices, bytes, records, server };
+    if (!this.#noteReader) throw new Error("This wallet has no private note reader.");
+    const reader = await this.#noteReader();
+    // The wallet certifies the pin. Its only export to the locally packaged
+    // reader is a short-lived binary job for this vault and epoch.
+    this.core.call({ mirrorKey: { anchor: n.anchor, now: String(Math.floor(Date.now() / 1000)), epoch, pin, certificate } });
+    const grant = this.core.takeJob();
+    if (!grant) throw new Error("Missing local detection key.");
+    try {
+      const { ok, blob: table } = reader.call<{ indices: number[]; suffix: string }>({ mirror: { plan: {
+        seq, leaves: of.leaves, spent: of.spent, records, replies,
+      } } }, grant);
+      return { epoch, pin, ...ok, table, records, server, reader };
+    } finally { grant.fill(0); }
   }
 
   async #active(n: Network, of: ShieldedAccount): Promise<ShieldedAccount> {
-    const { epoch, pin, indices, bytes, records, server } = await this.#plan(n, of);
+    const { epoch, pin, indices, table, records, server, reader } = await this.#plan(n, of);
     if (!records.length) return of;
-    if (!this.#noteReader) throw new Error("This wallet has no private note reader.");
-    const table = unhex(bytes), width = table.length / records.length;
+    const width = table.length / records.length;
     const picks = Array.from({ length: 16 }, (_, i) => indices[i] ?? 0);
-    const reader = await this.#noteReader();
     const random = hex(crypto.getRandomValues(new Uint8Array(32)));
     const ask = reader.call({ noteRead: { pin, random, width, picks } }, table);
     const { blob } = reader.call("noteFinish", await server.octets("/sync/vpir/" + epoch, ask.blob));
@@ -769,8 +786,9 @@ export class Wallet {
     if (!n?.syncMirrors) return this.core.call({ address: { nonce } });
     // A bare epoch number from the node cannot choose the receiving keys.
     if (!this.#noteReader) throw new Error("This wallet has no private note reader.");
-    const { epoch } = await this.#plan(n);
-    return this.core.call({ mirrorAddress: { nonce, epoch, vault: n.vault, mirrors: n.syncMirrors.length } });
+    const { suffix } = await this.#plan(n);
+    const base = this.core.call<{ address: string; ownerRoot: string }>({ address: { nonce } });
+    return { ...base, address: base.address + suffix };
   }
 
   #sync: Promise<unknown> = Promise.resolve();

@@ -14,6 +14,10 @@ crate-type = ["cdylib", "rlib"]
 threads = ["dsig-field/wasm-threads"]
 
 [dependencies]
+chacha20poly1305 = "0.10"
+dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
+dreggference-wire = { path = "../../../crates/dreggference-wire", default-features = false, features = ["alloc"] }
+panzk-passkey = { path = "../../../../panzk/crates/panzk-passkey" }
 dsig-field = { path = "../../../../dsig-v2/crates/dsig-field", features = ["std"] }
 oblivious-naming = { path = "../../../crates/oblivious-naming", default-features = false }
 dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
@@ -25,8 +29,6 @@ zeroize = "1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom-02 = { package = "getrandom", version = "0.2", features = ["custom"] }
 
-[dev-dependencies]
-dsig-realcrypto = { path = "../../../../dsig-v2/crates/dsig-realcrypto" }
 
 [workspace]
 

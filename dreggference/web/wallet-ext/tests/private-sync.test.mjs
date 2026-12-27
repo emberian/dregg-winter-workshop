@@ -10,21 +10,24 @@ test("the certified epoch selects receiving keys and a rejected private reply ne
   const of = { recordsWhole: true, records: [{}], leaves: [], spent: [], account: "88".repeat(32) };
   let valid = false, opened = false, reads = 0, addresses = 0;
   const core = { call(req) {
-    if (req.mirrorPlan) {
-      assert.equal(req.mirrorPlan.epoch, "37");
-      assert.deepEqual(req.mirrorPlan.replies, ["01","02","03"]);
+    if (req.mirrorKey) {
+      assert.equal(req.mirrorKey.epoch, "37");
       if (!valid) throw new Error("unsigned epoch");
-      return [[], "00".repeat(1689)];
+      return true;
     }
-    if (req.mirrorAddress) {
+    if (req.address) {
       addresses++;
-      assert.equal(req.mirrorAddress.epoch, "37");
-      return { address: "abcd" };
+      return { address: "ab" };
     }
     opened = true;
     throw new Error("unexpected call");
-  } };
+  }, takeJob: () => Uint8Array.of(37) };
   const reader = async () => ({ call(req, bytes) {
+    if (req.mirror) {
+      assert.deepEqual(req.mirror.plan.replies, ["01","02","03"]);
+      assert.deepEqual([...bytes],[37]);
+      return { ok: { indices: [], suffix: "cd" }, blob: new Uint8Array(1689) };
+    }
     if (req === "noteFinish") { assert.deepEqual([...bytes], [15]); throw new Error("rejected before decrypt"); }
     assert.deepEqual(req.noteRead.picks, Array(16).fill(0));
     assert.equal(bytes.length, 1689);

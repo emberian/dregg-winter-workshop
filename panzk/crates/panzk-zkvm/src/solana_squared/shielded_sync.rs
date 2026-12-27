@@ -15,13 +15,26 @@ pub const WIDTH: usize = 32 + 8 + CT_BYTES + 40 + 1 + 24;
 const MAGIC: &[u8; 8] = b"SSQFMD01";
 const CONTEXT: usize = 8 + 32 + 8;
 
+pub fn epoch_seed(spend: &Hash, vault: &Hash, epoch: u64) -> Zeroizing<Hash> {
+    Zeroizing::new(hash32(b"solana2-wallet/fmd/v1", &[spend, vault, &epoch.to_le_bytes()]))
+}
+
 pub fn schedule(spend: &Hash, vault: &Hash, epoch: u64, rates: &[u8]) -> Option<MultiKeyFmdSecret> {
-    let seed = Zeroizing::new(hash32(b"solana2-wallet/fmd/v1", &[spend, vault, &epoch.to_le_bytes()]));
+    let seed = epoch_seed(spend, vault, epoch);
     MultiKeyFmdSecret::from_seed(&seed, rates)
 }
 
 pub fn address(to: &Address, vault: &Hash, epoch: u64, key: &MultiKeyFmdPublicKey) -> Vec<u8> {
     [&to.0[..], MAGIC, vault, &epoch.to_le_bytes(), &key.fmd_detect_tag(), &key.to_bytes()].concat()
+}
+
+pub fn base_address(raw: &[u8]) -> Option<Address> {
+    let (base, tail) = raw.split_at_checked(ADDRESS_BYTES)?;
+    if !tail.is_empty() {
+        let count = *tail.get(CONTEXT + 32 + 8)? as usize;
+        if !tail.starts_with(MAGIC) || !(2..=32).contains(&count) || tail.len() != CONTEXT + 32 + 41 + count * 8193 { return None; }
+    }
+    Some(Address(base.try_into().ok()?))
 }
 
 pub fn recipient(raw: &[u8]) -> Option<(Address, Option<(&[u8], MultiKeyFmdPublicKey)>)> {
@@ -75,7 +88,9 @@ pub fn kem(bytes: &[u8]) -> Option<&[u8; CT_BYTES]> {
     if !ext.is_empty() {
         let (context, tag) = ext.split_at_checked(CONTEXT)?;
         context_of(context)?;
-        FmdTag::from_bytes(tag)?;
+        // Checking the framing in the spending wallet needs no polynomial expansion.
+        let n = usize::from(*tag.get(8)?);
+        if !tag.starts_with(b"DRGFMDF2") || !(2..=32).contains(&n) || tag.len() != 9 + 8192 + 4 * n { return None; }
     }
     base.try_into().ok()
 }

@@ -435,7 +435,7 @@ impl Update {
                     let index = notes.secret(b"return/address", &[&seed]);
                     let to = notes.at(u64::from_le_bytes(index[..8].try_into().expect("8 bytes")));
                     let (note, r) = pay_to(&to, id, amount, &seed)?;
-                    payments.push((Num(id), Paid { amount: Num(amount), owner: Hex(note.owner_root), salt: Hex(note.salt), record: notes.deposit(&vault, &note, r) }));
+                    payments.push((Num(id), Paid { amount: Num(amount), owner: Hex(note.owner_root), salt: Hex(note.salt), record: r.into() }));
                     made.push(note);
                 }
                 salt = shield_salt(&made, count);
@@ -452,7 +452,7 @@ impl Update {
                 let count = if plan.change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
                 salt = shield_salt(&[note], count);
                 keys.push(short(&account.0));
-                paid = Some(Paid { amount: self.lamports, owner: Hex(note.owner_root), salt: Hex(note.salt), record: notes.deposit(&vault, &note, record) });
+                paid = Some(Paid { amount: self.lamports, owner: Hex(note.owner_root), salt: Hex(note.salt), record: record.into() });
             }
             _ => {}
         }

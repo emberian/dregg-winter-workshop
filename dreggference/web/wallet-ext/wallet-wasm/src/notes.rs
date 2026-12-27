@@ -19,8 +19,6 @@ pub struct NoteKeys {
     spend: Zeroizing<[u8; 32]>,
     view: Wallet,
     scan: RefCell<Discovery>,
-    // Only a locally verified archive can select a deposit schedule.
-    profile: std::cell::Cell<Option<([u8; 32], u64, usize)>>,
     claims: RefCell<Discovery>,
 }
 
@@ -152,12 +150,12 @@ impl From<NoteRecord> for Record {
 }
 
 pub fn address(b: &[u8]) -> Result<Address, String> {
-    sync::recipient(b).map(|p| p.0).ok_or_else(|| "Not a payment address.".into())
+    sync::base_address(b).ok_or_else(|| "Not a payment address.".into())
 }
 
 impl NoteKeys {
     pub fn new(spend: &[u8; 32], view: &[u8; 32]) -> Self {
-        NoteKeys { profile: Default::default(), scan: RefCell::default(), claims: RefCell::default(), spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
+        NoteKeys { scan: RefCell::default(), claims: RefCell::default(), spend: Zeroizing::new(*spend), view: Wallet::from_seed(view, &pool5_pk_prf(spend)) }
     }
 
     pub fn at(&self, nonce: u64) -> Address {
@@ -295,108 +293,16 @@ impl NoteKeys {
 
 /// A record that pays `p` to `to`. The leaf's index is the tree's to give.
 pub fn pay(to: &[u8], p: &Payment, random: &[u8; 32]) -> Result<Record, String> {
-    let (_, note, wire) = sync::payment(to, p.asset.0, p.amount.0, random).ok_or("Not a payment address.")?;
-    let mut record: Record = note.into();
-    record.ciphertext = Bytes(wire);
-    Ok(record)
-}
-
-record! {
-    pub struct Archive {
-        anchor: Hex<{ crate::light::ANCHOR_BYTES }>,
-        now: Num,
-        epoch: Num,
-        seq: Num,
-        pin: Hex<32>,
-        certificate: Bytes,
-        leaves: Vec<Hex<32>>,
-        spent: Vec<Hex<32>>,
-        records: Vec<Record>,
-        replies: Vec<Bytes>,
-    }
+    use dsig_realcrypto::mlkem_diversified::ADDRESS_BYTES;
+    if to.len() != ADDRESS_BYTES { return Err("Use the private reader to pay a split-key address.".into()); }
+    crate::engine::shielded_note::pay_to(&address(to)?, p.asset.0, p.amount.0, random).map(|x| x.1.into()).map_err(|_| "Not a payment address.".into())
 }
 
 impl NoteKeys {
-    pub(crate) fn deposit(&self, vault: &[u8; 32], note: &DrgPool5Note, record: NoteRecord) -> Record {
-        let Some((_, epoch, count)) = self.profile.get().filter(|(v, _, _)| v == vault) else { return record.into(); };
-        let secret = sync::schedule(&self.spend, vault, epoch, &vec![3; count]).expect("verified schedule");
-        let ciphertext = Bytes(sync::tagged(&record, note, &secret.public_key(), vault, epoch));
-        Record { ciphertext, ..record.into() }
-    }
-
-    /// Offline provisioning, one operator at a time. The extension page
-    /// protocol never forwards this call. Its output is a bearer capability.
-    pub fn mirror_capability(&self, vault: &[u8; 32], epoch: u64, mirrors: usize, index: usize) -> Result<Bytes, String> {
-        if !(2..=32).contains(&mirrors) || index >= mirrors { return Err("Invalid mirror.".into()); }
-        let secret = sync::schedule(&self.spend, vault, epoch, &vec![3; mirrors]).ok_or("Invalid mirror schedule.")?;
-        let key = secret.detection_key(index).ok_or("Invalid mirror.")?;
-        Ok(Bytes([&epoch.to_le_bytes()[..], &key.to_bytes()[..]].concat()))
-    }
-
-    pub fn mirror_address(&self, nonce: u64, vault: &[u8; 32], epoch: u64, mirrors: usize) -> Result<Receiving, String> {
-        if !(2..=32).contains(&mirrors) { return Err("Choose between 2 and 32 mirrors.".into()); }
-        let key = sync::schedule(&self.spend, vault, epoch, &vec![3; mirrors]).ok_or("Invalid mirror schedule.")?;
-        let a = self.at(nonce);
-        Ok(Receiving { owner_root: Hex(a.owner_root()), address: Bytes(sync::address(&a, vault, epoch, &key.public_key())) })
-    }
-
-    /// Private worker call. Neither the list of candidates nor the one-hot
-    /// selections leave the device. No note is opened at this stage.
-    pub fn select(&self, a: Archive) -> Option<(Vec<usize>, Bytes)> {
-        let vault = crate::light::note_archive(&a.anchor.0, a.now.0, &a.certificate.0, |minute| sync::witness(&a.pin.0, minute))?;
-        if !(2..=32).contains(&a.replies.len()) { return None; }
-        let leaves: Vec<_> = a.leaves.iter().map(|h| h.0).collect();
-        let spent: Vec<_> = a.spent.iter().map(|h| h.0).collect();
-        let entries = a.records.iter().map(|r| {
-            if leaves.get(usize::try_from(r.leaf_index.0).ok()?) != Some(&r.commitment.0) { return None; }
-            sync::Entry::new(&r.commitment.0, r.leaf_index.0, &r.ciphertext.0, &r.body.0, r.sealed.as_ref().map(|s| s.0.as_slice()))
-        }).collect::<Option<Vec<_>>>()?;
-        if sync::snapshot(&vault, a.epoch.0, a.seq.0, &leaves, &spent, &entries) != a.pin.0 { return None; }
-        let key = sync::schedule(&self.spend, &vault, a.epoch.0, &vec![3; a.replies.len()])?;
-        let wires: Vec<_> = a.replies.iter().map(|r| r.0.as_slice()).collect();
-        let matches = sync::candidates(&key, a.pin.0, &vault, a.epoch.0, &entries, &wires)?;
-        self.profile.set(Some((vault, a.epoch.0, a.replies.len())));
-        Some((matches, Bytes(entries.into_iter().flat_map(|e| e.row).collect())))
-    }
-}
-
-record! {
-    /// One output in the placement-independent DRGJSM03 pair. The
-    /// directory authenticates the detection pin alongside the payee.
-    pub struct MirrorMemo {
-        scope: Hex<32>,
-        epoch: Num,
-        tree: u8,
-        slot: u8,
-        notes: [Bytes; 2],
-        pk_prf: Hex<32>,
-        guardian: Hex<32>,
-        dir: Hex<32>,
-        ek: Bytes,
-        pin: Hex<32>,
-        public: Bytes,
-        random: Hex<32>,
-    }
-}
-
-impl MirrorMemo {
-    /// The memo hash still covers the exact two original frames. The
-    /// detached CBD2 flag binds the complete frame, including tree and slot.
-    pub fn seal(self) -> Option<(Bytes, Bytes)> {
-        use dreggference_wire::pool5_discovery::{frame_v3, v3_plaintext};
-        use dsig_realcrypto::pq_multikey_fmd::MultiKeyFmdPublicKey;
-        use panzk_passkey::prf_custody::{PrfDirectoryEntry, compute_owner_root, seal_note_discovery_with_host_entropy};
-        let entry = PrfDirectoryEntry { pk_prf: self.pk_prf.0, dir_id: self.dir.0, ek_1024: self.ek.0.try_into().ok()? };
-        entry.verify().ok()?;
-        let pk = MultiKeyFmdPublicKey::from_bytes(&self.public.0, &self.pin.0)?;
-        let [a,b] = self.notes.each_ref().map(|n| DrgPool5Note::from_preimage(n.0.as_slice().try_into().ok()?));
-        let notes = [a?, b?];
-        let payee = notes.get(self.slot as usize)?;
-        if payee.owner_root != compute_owner_root(&entry.pk_prf, &self.guardian.0) { return None; }
-        let pt = v3_plaintext(&self.scope.0, &notes, self.tree, self.slot)?;
-        let env = seal_note_discovery_with_host_entropy(&entry.ek_1024, &entry.dir_id, &pt, &self.random.0).ok()?.encode().ok()?;
-        let frame = frame_v3(&env, self.tree, self.slot)?;
-        let tag = sync::flag(&pk, &self.scope.0, self.epoch.0, &frame, &pt);
-        Some((Bytes(frame), Bytes(tag)))
+    /// For the local note reader only. Use the binary job port so no
+    /// spending or viewing key, or string encoding of a seed, is handed on.
+    pub(crate) fn mirror_job(&self, vault: &[u8;32], epoch: u64, pin: &[u8;32]) -> Zeroizing<Vec<u8>> {
+        let seed = sync::epoch_seed(&self.spend, vault, epoch);
+        Zeroizing::new([&vault[..], &epoch.to_le_bytes(), pin, &seed[..]].concat())
     }
 }
