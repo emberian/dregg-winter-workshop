@@ -466,6 +466,14 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(plan(tree, self.base, set(files))[0]),
                          {Job('lb', ('git', 'diff', '--check', self.base, tree.commit))})
 
+    def test_types_of_a_project_below_its_package(self):
+        files = {'web/package.json': '{}', 'web/tsconfig.json': '{}', 'web/ext/tsconfig.json': '{}',
+                 'web/a.ts': 'export {}', 'web/ext/b.ts': 'export {}'}
+        tree, _ = self.make(files)
+        tsc = ('node', 'node_modules/typescript/bin/tsc', '--noEmit')
+        self.assertEqual(plan(tree, self.base, {'web/ext/b.ts'})[0], [Job('lb', (*tsc, '-p', 'ext'), 'web', npm=True)])
+        self.assertEqual(plan(tree, self.base, {'web/a.ts'})[0], [Job('lb', tsc, 'web', npm=True)])
+
     def test_web_import(self):
         tree, _ = self.make({'web/a.ts': 'export const x = 1',
                              'web/run.test.mjs': 'import {x} from "./a.ts"',

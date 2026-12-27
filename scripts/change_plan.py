@@ -298,7 +298,10 @@ def web(tree, files, gates):
             d = next((str(p) for p in Path(f).parents if str(p / 'tsconfig.json') in tree.files), None)
             if not d or f.endswith(('.css', '.html')):
                 raise ValueError('no focused web gate for ' + f)
-            yield Job('lb', ('node', 'node_modules/typescript/bin/tsc', '--noEmit'), d, npm=True)
+            # A project below its package takes the compiler from there.
+            home = next((str(p) for p in (Path(d), *Path(d).parents) if str(p / 'package.json') in tree.files), d)
+            below = () if home == d else ('-p', os.path.relpath(d, home))
+            yield Job('lb', ('node', 'node_modules/typescript/bin/tsc', '--noEmit', *below), home, npm=True)
         elif f.endswith(('.js', '.mjs')):
             yield Job('lb', ('node', '--check', f))
         else:
