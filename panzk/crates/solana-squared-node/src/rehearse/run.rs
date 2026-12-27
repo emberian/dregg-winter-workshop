@@ -7,7 +7,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
@@ -414,6 +414,24 @@ struct Been {
     failed: u32,
     /// What each who went the whole way did, and in which batches.
     each: Vec<Value>,
+    /// Who came when no more were to come, to be there for those who were still on the way.
+    company: u32,
+}
+
+/// Somebody who counts and is on the way, for as long as this is there.
+struct OnTheWay<'a>(&'a AtomicU32);
+
+impl<'a> OnTheWay<'a> {
+    fn of(going: &'a AtomicU32) -> Self {
+        going.fetch_add(1, Ordering::SeqCst);
+        OnTheWay(going)
+    }
+}
+
+impl Drop for OnTheWay<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// What a journey said last, which is what it did. A step that it left out without being told to is one that this network does not give people, and nobody else would say so.
@@ -426,14 +444,17 @@ pub(super) fn did(log: &str, orders: bool) -> Result<Value, String> {
     }
 }
 
-/// One person after another goes the whole way by the front, until `done`. Each has keys, and an address on the internet as the front sees it, of their own.
+/// One person after another goes the whole way by the front, until `done`. A private order is met by another's, so whoever is still on the way then is not left alone: others come, who do not count, and go
+/// when the last of those has gone (`going`). Each has keys, and an address on the internet as the front sees it, of their own.
 #[allow(clippy::too_many_arguments)]
-fn line(r: &Running<'_>, n: u32, orders: bool, front: &str, dir: &Path, payer: &Path, done: &AtomicBool, been: &Mutex<Been>) -> Result<(), String> {
+fn line(r: &Running<'_>, n: u32, orders: bool, front: &str, dir: &Path, payer: &Path, done: &AtomicBool, going: &AtomicU32, been: &Mutex<Been>) -> Result<(), String> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     for i in 0u32.. {
-        if done.load(Ordering::SeqCst) {
+        let company = done.load(Ordering::SeqCst);
+        if company && going.load(Ordering::SeqCst) == 0 {
             break;
         }
+        let counted = (!company).then(|| OnTheWay::of(going));
         let from = Ipv4Addr::new(10, n as u8, (i >> 8) as u8, i as u8);
         let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let door = door::Door::open(l, front, from)?;
@@ -442,11 +463,25 @@ fn line(r: &Running<'_>, n: u32, orders: bool, front: &str, dir: &Path, payer: &
         let log = fs::File::create(at.join("log")).map_err(|e| format!("{}: {e}", at.display()))?;
         let too = log.try_clone().map_err(|e| e.to_string())?;
         let t = Instant::now();
-        let went = Command::new(&me)
+        let mut journey = Command::new(&me)
             .args(["journey", "--patience-s", "600", "--manifest", &format!("http://{}/node", door.at), "--dir", &at.to_string_lossy(), "--payer-key", &payer.to_string_lossy()])
             .args((!orders).then_some("--no-private-orders"))
-            .stdin(Stdio::null()).stdout(log).stderr(too).status().map_err(|e| format!("journey: {e}"))?;
-        drop(door);
+            .stdin(Stdio::null()).stdout(log).stderr(too).spawn().map_err(|e| format!("journey: {e}"))?;
+        let went = loop {
+            if let Some(s) = journey.try_wait().map_err(|e| format!("journey: {e}"))? {
+                break s;
+            }
+            if company && going.load(Ordering::SeqCst) == 0 {
+                let _ = journey.kill();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        drop((door, counted));
+        if company {
+            been.lock().unwrap_or_else(|e| e.into_inner()).company += 1;
+            std::thread::sleep(Duration::from_secs(10).saturating_sub(t.elapsed()).min(Duration::from_secs(2)));
+            continue;
+        }
         let text = fs::read_to_string(at.join("log")).unwrap_or_default();
         let went = if went.success() { did(&text, orders) } else { Err(text.lines().last().unwrap_or("said nothing").to_string()) };
         let mut b = been.lock().unwrap_or_else(|e| e.into_inner());
@@ -575,12 +610,12 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let (mut happened, mut away, mut held) = (vec![], vec![], memory::Held::default());
     let steps_dir = steps.dir.clone();
     let went: Result<(), String> = steps.step(&format!("{} minutes of use, {} people at a time, seed {seed}", a.minutes, a.people), || {
-        let all_gone = AtomicBool::new(false);
+        let (all_gone, going) = (AtomicBool::new(false), AtomicU32::new(0));
         std::thread::scope(|s| {
             let lines: Vec<_> = purses.iter().enumerate().map(|(n, payer)| {
-                let (r, front, people, done, been) = (&r, &front, &people, &done, &been);
+                let (r, front, people, done, going, been) = (&r, &front, &people, &done, &going, &been);
                 s.spawn(move || {
-                    if let Err(e) = line(r, n as u32, !a.no_private_orders, front, people, payer, done, been) {
+                    if let Err(e) = line(r, n as u32, !a.no_private_orders, front, people, payer, done, going, been) {
                         r.fails(format!("line {n} of people: {e}"));
                     }
                 })
@@ -632,7 +667,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     let batches = last.as_ref().map(|l| l.saturating_sub(first)).ok();
     let summary = json!({
         "build": crate::BUILD, "plan": p.name, "seed": seed, "minutes": a.minutes, "batches": batches,
-        "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each },
+        "people": { "good": b.good.len(), "failed": b.failed, "median_s": took.get(took.len() / 2).map(|t| t.round()), "longest_s": took.last().map(|t| t.round()), "each": b.each, "company": b.company },
         "kind": p.kind, "settled_by": p.settled_by, "producers": p.producers, "private_orders": !a.no_private_orders,
         "liars": p.liars.as_ref().map(|l| &l.nodes), "liars_lost": liars,
         "faults": happened, "machines_away": away, "memory": held.said(), "node_mb": p.node_mb, "end": end, "wrong": wrong,
