@@ -16,5 +16,6 @@ fn main() {
         }
         <[u8; 32]>::from(hash.finalize())
     });
-    fs::write(Path::new(&env::var_os("OUT_DIR").unwrap()).join("studio_pins.rs"), format!("{pins:?}")).unwrap();
+    let flat: Vec<u8> = pins.into_iter().flatten().collect();
+    fs::write(Path::new(&env::var_os("OUT_DIR").unwrap()).join("studio_pins.bin"), flat).unwrap();
 }

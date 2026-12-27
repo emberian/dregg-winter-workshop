@@ -48,7 +48,12 @@ mod bushel_host {
 
 use collection::{Book, CANVAS_WORDS, CollectionKey, Given, Handover, MoveJob, NewPiece, STUDIO, Secret, TraitProof, art, pixels, word_guest::WordGuest, words4};
 
-const STUDIO_WORD_PINS: [[u8; 32]; 4] = include!(concat!(env!("OUT_DIR"), "/studio_pins.rs"));
+const STUDIO_WORD_PINS_RAW: &[u8; 128] = include_bytes!(concat!(env!("OUT_DIR"), "/studio_pins.bin"));
+
+fn studio_word_pin(index: usize) -> [u8; 32] {
+    let start = index * 32;
+    STUDIO_WORD_PINS_RAW[start..start + 32].try_into().unwrap()
+}
 
 /// Authenticate the whole length-delimited `(guest.words.slbc, guest.words.slrn)` pair
 /// against its compile-time SHA-256 pin before loading either file. The caller cannot
@@ -75,11 +80,11 @@ fn load_word_guest<'a>(src: &'static collection::Guest, expected_pin: [u8; 32], 
 
 fn mint_guest(kind: u8, blob: &[u8]) -> Result<WordGuest<'_>, String> {
     let src = collection::piece_program(kind).ok_or("No such drawing program.")?;
-    load_word_guest(src, STUDIO_WORD_PINS[usize::from(kind)], blob)
+    load_word_guest(src, studio_word_pin(usize::from(kind)), blob)
 }
 
 fn move_guest(blob: &[u8]) -> Result<WordGuest<'_>, String> {
-    load_word_guest(collection::move_program(), STUDIO_WORD_PINS[3], blob)
+    load_word_guest(collection::move_program(), studio_word_pin(3), blob)
 }
 
 /// Magic prefix for a bundled Studio handover/mint returned by `ssq_prove` / `Call::Mint`:
