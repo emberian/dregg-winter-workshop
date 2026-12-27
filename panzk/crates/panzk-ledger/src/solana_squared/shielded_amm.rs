@@ -59,7 +59,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use dreggference_wire::pool_spend::{QuadStep, quad_node_hash};
-use dreggference_wire::pool5::{DrgPool5Note, POOL5_QUAD_DEPTH, POOL5_QUAD_ZERO_HASHES, Pool5InputWitness, Pool5SpendWitness, SparsePool5Tree, pool5_nullifier};
+use dreggference_wire::pool5::{
+    DrgPool5Note, DynamicPool5Tree, POOL5_QUAD_CAP, POOL5_QUAD_DEPTH, POOL5_QUAD_MAX_DEPTH,
+    POOL5_QUAD_START_CAP, POOL5_QUAD_ZERO_HASHES, Pool5InputWitness, Pool5SpendWitness,
+    pool5_nullifier,
+};
 use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
@@ -136,13 +140,14 @@ fn kept_words(flat: &[u64], l1: bool) -> Vec<u64> {
 /// The note tree as whoever only adds to it holds it: how many notes, and on the path of the next one the full nodes to its left.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frontier {
-    next: u32,
-    left: [[Hash; 3]; POOL5_QUAD_DEPTH],
+    next: u64,
+    // The last row holds the carry at exactly 4^20.
+    left: [[Hash; 3]; POOL5_QUAD_MAX_DEPTH + 1],
 }
 
 impl Default for Frontier {
     fn default() -> Self {
-        Frontier { next: 0, left: [[[0; 32]; 3]; POOL5_QUAD_DEPTH] }
+        Frontier { next: 0, left: [[[0; 32]; 3]; POOL5_QUAD_MAX_DEPTH + 1] }
     }
 }
 
@@ -152,12 +157,19 @@ impl Frontier {
     }
 
     /// How many notes, and the full nodes left of the next one.
-    fn shape(&self) -> (u32, Vec<u8>) {
-        (self.next, (0..POOL5_QUAD_DEPTH).flat_map(|l| self.left[l][..self.digit(l)].concat()).collect())
+    pub(crate) fn shape(&self) -> (u64, Vec<u8>) {
+        (self.next, (0..=POOL5_QUAD_MAX_DEPTH).flat_map(|l| self.left[l][..self.digit(l)].concat()).collect())
+    }
+
+    pub fn depth(&self) -> usize {
+        if self.next < POOL5_QUAD_START_CAP { POOL5_QUAD_DEPTH } else { POOL5_QUAD_MAX_DEPTH }
     }
 
     pub fn root(&self) -> Hash {
-        (0..POOL5_QUAD_DEPTH).fold(POOL5_QUAD_ZERO_HASHES[0], |x, l| {
+        if self.next == POOL5_QUAD_CAP {
+            return self.left[POOL5_QUAD_MAX_DEPTH][0];
+        }
+        (0..self.depth()).fold(POOL5_QUAD_ZERO_HASHES[0], |x, l| {
             let d = self.digit(l);
             quad_node_hash(&std::array::from_fn(|i| if i < d { self.left[l][i] } else if i == d { x } else { POOL5_QUAD_ZERO_HASHES[l] }))
         })
@@ -165,11 +177,11 @@ impl Frontier {
 
     /// Add a note. `None` when the tree is full, or for the commitment that stands for no note.
     pub fn push(&mut self, cm: &Hash) -> Option<()> {
-        if self.next >> (2 * POOL5_QUAD_DEPTH) != 0 || *cm == POOL5_QUAD_ZERO_HASHES[0] {
+        if self.next >= POOL5_QUAD_CAP || *cm == POOL5_QUAD_ZERO_HASHES[0] {
             return None;
         }
         let mut x = *cm;
-        for l in 0..POOL5_QUAD_DEPTH {
+        for l in 0..=POOL5_QUAD_MAX_DEPTH {
             let d = self.digit(l);
             if d < 3 {
                 self.left[l][d] = x;
@@ -227,7 +239,8 @@ impl View {
     /// A wallet takes it as it is given ([`Self::growing`] of it and the pending escrows is what the account's commitment opens to).
     pub fn flow_pending_base(&self) -> Digest {
         let (next, left) = self.notes.shape();
-        let tree = digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left]);
+        let size = if next < POOL5_QUAD_START_CAP { 4 } else { 8 };
+        let tree = digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes()[..size], &left]);
         if self.reserve == [0; 2] {
             return tree;
         }
@@ -239,7 +252,7 @@ impl View {
         super::shielded_note::pending_growing(&self.flow_pending_base(), &self.pending_leaves())
     }
 
-    fn pending_leaves(&self) -> Vec<Digest> {
+    pub(crate) fn pending_leaves(&self) -> Vec<Digest> {
         self.pending.iter().map(|(cm, clear)| super::shielded_note::pending_leaf(cm, &clear.to_bytes())).collect()
     }
 
@@ -268,7 +281,15 @@ impl View {
         let has_pending = !self.pending.is_empty();
         let has_reserve = self.reserve != [0; 2];
         let n_tag = (self.anchors.len() as u16) | if has_pending { 0x8000 } else { 0 } | if has_reserve { 0x4000 } else { 0 };
-        let mut out = [&next.to_le_bytes()[..], &left, &n_tag.to_le_bytes(), self.anchors.as_flattened()].concat();
+        // The old encoding could never have a live leaf index above 4^12.
+        let mut out = if next < POOL5_QUAD_START_CAP {
+            (next as u32).to_le_bytes().to_vec()
+        } else {
+            [u32::MAX.to_le_bytes().as_slice(), &next.to_le_bytes()].concat()
+        };
+        out.extend(left);
+        out.extend(n_tag.to_le_bytes());
+        out.extend_from_slice(self.anchors.as_flattened());
         if has_reserve {
             out.extend(self.reserve.map(u64::to_le_bytes).as_flattened());
         }
@@ -290,8 +311,21 @@ impl View {
             *b = rest;
             Some(*h)
         };
-        let mut notes = Frontier { next: u32::from_le_bytes(*next), ..Frontier::default() };
-        for l in 0..POOL5_QUAD_DEPTH {
+        let next = match u32::from_le_bytes(*next) {
+            u32::MAX => {
+                let (n, rest) = b.split_first_chunk::<8>()?;
+                b = rest;
+                let n = u64::from_le_bytes(*n);
+                if !(POOL5_QUAD_START_CAP..=POOL5_QUAD_CAP).contains(&n) {
+                    return None;
+                }
+                n
+            }
+            n if u64::from(n) < POOL5_QUAD_START_CAP => u64::from(n),
+            _ => return None,
+        };
+        let mut notes = Frontier { next, ..Frontier::default() };
+        for l in 0..=POOL5_QUAD_MAX_DEPTH {
             for i in 0..notes.digit(l) {
                 notes.left[l][i] = hash(&mut b)?;
             }
@@ -1549,6 +1583,10 @@ impl FlowBatch {
 
     /// Check that every order is one of this account, every kept order is paid, and waiting escrows are distinct.
     pub fn check(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile, opening: Option<&OpenedFlow>) -> Result<(), String> {
+        self.check_with_wide(key, scope, profile, opening, false)
+    }
+
+    pub fn check_with_wide(&self, key: &ShieldedKey, scope: &Hash, profile: BinZkProfile, opening: Option<&OpenedFlow>, allow_wide: bool) -> Result<(), String> {
         let n = self.orders.len();
         let on_l1 = key.on_l1();
         let chunk = flow_run(key);
@@ -1581,7 +1619,7 @@ impl FlowBatch {
         self.orders
             .iter()
             .chain(&self.waiting)
-            .try_for_each(|o| o.spend.check_for(scope, 0, &flow_order_binding_of(scope, &venue, o.until, &o.ciphertext), profile, on_l1))
+            .try_for_each(|o| o.spend.check_for_depth(scope, 0, &flow_order_binding_of(scope, &venue, o.until, &o.ciphertext), profile, on_l1, allow_wide))
     }
 
     pub fn nullifiers(&self) -> Vec<Hash> {
@@ -1739,13 +1777,14 @@ impl Op {
                     }
                     .map_err(|e| format!("the clearing: {e}"))
                 };
+                let allow_wide = !key.on_l1() && view.notes.depth() == POOL5_QUAD_MAX_DEPTH;
                 if checked::is_deferring() {
                     // What is put off is put off on this thread. Another one would check it, and this one is to wait for none.
                     clearing()?;
-                    spends().try_for_each(|(x, b)| x.check_for(scope, 0, &b, profile, key.on_l1()))?;
+                    spends().try_for_each(|(x, b)| x.check_for_depth(scope, 0, &b, profile, key.on_l1(), allow_wide))?;
                 } else {
                     std::thread::scope(|sc| {
-                        let spends: Vec<_> = spends().map(|(x, b)| sc.spawn(move || x.check_for(scope, 0, &b, profile, key.on_l1()))).collect();
+                        let spends: Vec<_> = spends().map(|(x, b)| sc.spawn(move || x.check_for_depth(scope, 0, &b, profile, key.on_l1(), allow_wide))).collect();
                         clearing()?;
                         spends.into_iter().try_for_each(|h| h.join().map_err(|_| "a spend's verifier".to_string())?)
                     })?;
@@ -1768,7 +1807,8 @@ impl Op {
                 }
                 let opened = book.flow.borrow_mut().take();
                 let (ask, m, reserve) = f.moves(key, view.reserve, opened.as_deref())?;
-                f.check(key, scope, profile, opened.as_deref())?;
+                let allow_wide = !key.on_l1() && view.notes.depth() == POOL5_QUAD_MAX_DEPTH;
+                f.check_with_wide(key, scope, profile, opened.as_deref(), allow_wide)?;
                 for w in &f.waiting {
                     view.add_pending(w.spend.made[0], f.paid.clear)?;
                 }
@@ -1807,7 +1847,8 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check_for(scope, out, &exit_binding(scope, to, *lamports, *fee), profile, key.on_l1())?;
+                let allow_wide = !key.on_l1() && view.notes.depth() == POOL5_QUAD_MAX_DEPTH;
+                spend.check_for_depth(scope, out, &exit_binding(scope, to, *lamports, *fee), profile, key.on_l1(), allow_wide)?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [-(out as i64), 0]
@@ -1826,7 +1867,8 @@ impl Op {
                 // and transaction happen to agree with a lamport payment.
                 let token = fission::moved(st, key.asset)? == [0, -(out as i64)];
                 let asset = note_asset(if token { key.asset } else { NATIVE });
-                spend.check_of(scope, (&asset, out), &pay_binding(scope, &short(&st.tx), out), profile, key.on_l1())?;
+                let allow_wide = !key.on_l1() && view.notes.depth() == POOL5_QUAD_MAX_DEPTH;
+                spend.check_of_depth(scope, (&asset, out), &pay_binding(scope, &short(&st.tx), out), profile, key.on_l1(), allow_wide)?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 if token { [0, -(out as i64)] } else { [-(out as i64), 0] }
@@ -1838,7 +1880,8 @@ impl Op {
                 if !view.anchors.contains(&spend.anchor) {
                     return Err("a spend under a root the account does not keep".into());
                 }
-                spend.check_for(scope, 0, &renew_binding(scope), profile, key.on_l1())?;
+                let allow_wide = !key.on_l1() && view.notes.depth() == POOL5_QUAD_MAX_DEPTH;
+                spend.check_for_depth(scope, 0, &renew_binding(scope), profile, key.on_l1(), allow_wide)?;
                 view.spend(&spend.nullifiers, routed)?;
                 view.add(spend.made)?;
                 [0, 0]
@@ -1907,8 +1950,8 @@ pub struct OnL1 {
 
 impl View {
     fn l1_image(&self) -> (Vec<u8>, Vec<u8>) {
-        let mut v = u64::from(self.notes.next).to_le_bytes().to_vec();
-        v.extend(self.notes.left.iter().flatten().flatten());
+        let mut v = self.notes.next.to_le_bytes().to_vec();
+        v.extend(self.notes.left[..POOL5_QUAD_DEPTH].iter().flatten().flatten());
         v.extend((self.anchors.len() as u64).to_le_bytes());
         v.extend(self.anchors.as_flattened());
         v.resize(v.len() + 32 * (ANCHORS + 1 - self.anchors.len()), 0);
@@ -1922,6 +1965,9 @@ impl ShieldedLeg {
     pub fn on_l1(&self, inst: &Root, st: &LegStatement, profile: BinZkProfile) -> Result<OnL1, String> {
         if !self.key.on_l1() {
             return Err("an account of notes whose legs its key does not have L1 shown".into());
+        }
+        if self.before.notes.next >= POOL5_QUAD_START_CAP {
+            return Err("the frozen program needs a depth-12 frontier".into());
         }
         let k = &self.key;
         // The key as a frozen vault is shown it, then the op.
@@ -2122,7 +2168,7 @@ impl OnL1 {
 /// A snapshot shares the root, and an append detaches only one path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NotePositions {
-    Bucket(Arc<Vec<(Hash, u32)>>),
+    Bucket(Arc<Vec<(Hash, u64)>>),
     Branch(Arc<[Option<Self>; 16]>),
 }
 
@@ -2135,14 +2181,14 @@ impl NotePositions {
         usize::from((cm[depth / 2] >> (4 * (depth % 2))) & 15)
     }
 
-    fn get(&self, cm: &Hash, depth: usize) -> Option<u32> {
+    fn get(&self, cm: &Hash, depth: usize) -> Option<u64> {
         match self {
             Self::Bucket(entries) => entries.iter().find(|(key, _)| key == cm).map(|&(_, at)| at),
             Self::Branch(children) => children[Self::digit(cm, depth)].as_ref()?.get(cm, depth + 1),
         }
     }
 
-    fn record(&mut self, cm: Hash, at: u32, depth: usize) {
+    fn record(&mut self, cm: Hash, at: u64, depth: usize) {
         if let Self::Bucket(entries) = self {
             if entries.iter().any(|(key, _)| key == &cm) {
                 return;
@@ -2172,7 +2218,7 @@ pub struct Shielded {
     pub key: ShieldedKey,
     inst: Root,
     address: Root,
-    tree: SparsePool5Tree,
+    tree: DynamicPool5Tree,
     /// The first position for each commitment. The tree retains every occurrence.
     first: NotePositions,
     view: Arc<View>,
@@ -2204,7 +2250,7 @@ impl Shielded {
         let born = key.epoch(slot);
         let mut view = View::new();
         view.close();
-        let tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).expect("the pool's depth");
+        let tree = DynamicPool5Tree::default();
         Shielded { key, inst, address, tree, first: NotePositions::new(), view: Arc::new(view), archive: GlobalArchive::new(), first_epoch: born, cur_epoch: born }
     }
 
@@ -2324,17 +2370,83 @@ impl Shielded {
         scope(&self.inst, &self.address)
     }
 
-    /// Notes made so far.
+    /// Notes made so far (`u32` view for legacy callers; use [`Self::notes_len`] beyond `2^32`).
     pub fn notes(&self) -> u32 {
+        u32::try_from(self.tree.len()).expect("note count fits u32; use notes_len for wide trees")
+    }
+
+    /// Full 64-bit count of notes made so far (up to `4^20 = 2^40`).
+    pub fn notes_len(&self) -> u64 {
         self.tree.len()
     }
 
-    /// Where the note with this commitment is.
+    /// Active proof depth of the note commitment tree (`12` below `4^12`, `20` from `4^12` to `4^20`).
+    pub fn note_depth(&self) -> usize {
+        self.tree.depth()
+    }
+
+    /// Live dynamic-depth note commitment tree.
+    pub fn tree(&self) -> &DynamicPool5Tree {
+        &self.tree
+    }
+
+    /// Current committed account view.
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// Where the note with this commitment is (`u32` view; use [`Self::find_pos`] beyond `2^32`).
     pub fn find(&self, cm: &Hash) -> Option<u32> {
+        self.first.get(cm, 0).and_then(|at| u32::try_from(at).ok())
+    }
+
+    /// Full 64-bit leaf index of the first occurrence of `cm`.
+    pub fn find_pos(&self, cm: &Hash) -> Option<u64> {
         self.first.get(cm, 0)
     }
 
-    fn add_notes(&mut self, cms: &[Hash]) -> Result<(), String> {
+    /// Prepare a spend of `owned` against the live tree root (depth 12 below `4^12`, depth 20 at/above `4^12`).
+    pub fn spending(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash) -> Option<Spending> {
+        let at = self.find_pos(&owned.note.commitment())?;
+        Spending::new_at(self.scope(), binding, owned, at, &self.tree, made, out)
+    }
+
+    /// Prepare a spend of `owned` against a retained historical `prefix_len` root (depth 12 for prefixes `< 4^12`).
+    pub fn spending_at_prefix(&self, owned: &Owned, prefix_len: u64, made: [DrgPool5Note; 3], out: u64, binding: Hash) -> Option<Spending> {
+        let at = self.find_pos(&owned.note.commitment())?;
+        Spending::new_at_prefix(self.scope(), binding, owned, at, prefix_len, &self.tree, made, out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_uniform_prefix_for_test(
+        key: ShieldedKey, inst: Root, address: Root, slot: u64, count: u64, leaf: Hash,
+    ) -> Self {
+        let born = key.epoch(slot);
+        let tree = DynamicPool5Tree::from_uniform_prefix(count, leaf).expect("valid uniform prefix");
+        let mut view = View::new();
+        view.notes.next = count;
+        if count > 0 {
+            let mut full = leaf;
+            for l in 0..POOL5_QUAD_MAX_DEPTH {
+                for i in 0..view.notes.digit(l) {
+                    view.notes.left[l][i] = full;
+                }
+                full = quad_node_hash(&[full; 4]);
+            }
+            if count == POOL5_QUAD_CAP {
+                view.notes.left[POOL5_QUAD_MAX_DEPTH][0] = full;
+            }
+        }
+        assert_eq!(tree.root(), view.notes.root());
+        view.close();
+        let mut first = NotePositions::new();
+        if count > 0 {
+            first.record(leaf, 0, 0);
+        }
+        Shielded { key, inst, address, tree, first, view: Arc::new(view), archive: GlobalArchive::new(), first_epoch: born, cur_epoch: born }
+    }
+
+    pub(crate) fn add_notes(&mut self, cms: &[Hash]) -> Result<(), String> {
         Arc::make_mut(&mut self.view).add(cms.iter().copied())?;
         for &cm in cms {
             let (at, _) = self.tree.insert(cm).ok_or("a note the tree does not take")?;
@@ -2346,17 +2458,17 @@ impl Shielded {
 
     /// Prove that `owned`, a note of this account, becomes `made` and `out` lamports.
     fn spend(&self, owned: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
-        let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
-        Spending::new(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove_for(profile, seed, self.key.on_l1())
+        let at = self.find_pos(&owned.note.commitment()).ok_or("no such note")?;
+        Spending::new_at(self.scope(), binding, owned, at, &self.tree, made, out).ok_or("no such note")?.prove_for(profile, seed, self.key.on_l1())
     }
 
     /// Prove that `first` and `second`, two distinct notes of this account, become `made` and `out` lamports.
     #[allow(clippy::too_many_arguments)]
     fn spend_two(&self, first: &Owned, second: &Owned, made: [DrgPool5Note; 3], out: u64, binding: Hash, profile: BinZkProfile, seed: [u8; 32]) -> Result<Spend, String> {
-        let at1 = self.find(&first.note.commitment()).ok_or("no such note")?;
-        let at2 = self.find(&second.note.commitment()).ok_or("no such second note")?;
-        Spending::new(self.scope(), binding, first, at1, &self.tree, made, out)
-            .and_then(|s| s.with_second(second, at2, &self.tree))
+        let at1 = self.find_pos(&first.note.commitment()).ok_or("no such note")?;
+        let at2 = self.find_pos(&second.note.commitment()).ok_or("no such second note")?;
+        Spending::new_at(self.scope(), binding, first, at1, &self.tree, made, out)
+            .and_then(|s| s.with_second_at(second, at2, &self.tree))
             .ok_or("invalid two-input spend")?
             .prove_for(profile, seed, self.key.on_l1())
     }
@@ -2657,7 +2769,7 @@ impl Shielded {
     /// The nullifier `owned` is spent under, for its owner to know whether it was.
     pub fn nullifier(&self, owned: &Owned) -> Option<Hash> {
         let cm = owned.note.commitment();
-        Some(pool5_nullifier(&owned.key, &cm, self.find(&cm)?.into(), &self.scope()))
+        Some(pool5_nullifier(&owned.key, &cm, self.find_pos(&cm)?, &self.scope()))
     }
 
     /// The account with `cm` waiting, as a batch that cleared at `clear` leaves it.
@@ -2672,10 +2784,12 @@ impl Shielded {
         self.view.pending_shown(cm).map(|(clear, path)| (clear, vec![self.view.shown(), path]))
     }
 
-    /// Where a note of the account is in its tree, the path to it, and the root.
+    /// Where a note of the account is in its tree, the path to it, and the root (depth-12 frozen L1 escape only).
     pub(super) fn placed_note(&self, cm: &Hash) -> Option<(u32, Vec<dreggference_wire::pool_spend::QuadStep>, Hash)> {
-        let at = self.find(cm)?;
-        self.tree.opening(at).map(|(path, root)| (at, path, root))
+        let at = self.find_pos(cm)?;
+        let at32 = u32::try_from(at).ok()?;
+        let (path, root) = self.tree.opening(at)?;
+        (path.len() == POOL5_QUAD_DEPTH).then_some((at32, path, root))
     }
 
     /// The key as a frozen vault reads it: what its digest is of (`dsig_solana_wire::note_out::KEY`).
@@ -2699,8 +2813,8 @@ impl Shielded {
     /// Solana, paid `out` lamports. What is left of the note goes into notes under `change_salt` that no tree takes.
     pub fn leaving(&self, owned: &Owned, to: &Hash, out: u64, change_salt: [u8; 24]) -> Result<Spending, String> {
         let made = exit_notes(owned, out, (owned.note.owner_root, change_salt)).filter(|_| out != 0 && out < LIMIT).ok_or("more than the note has, or no lamports")?;
-        let at = self.find(&owned.note.commitment()).ok_or("no such note")?;
-        Spending::new(self.scope(), exit_binding(&self.scope(), &words(to), out, 0), owned, at, &self.tree, made, out).ok_or("no such note".into())
+        let at = self.find_pos(&owned.note.commitment()).ok_or("no such note")?;
+        Spending::new_at(self.scope(), exit_binding(&self.scope(), &words(to), out, 0), owned, at, &self.tree, made, out).ok_or("no such note".into())
     }
 
     /// Prove [`Self::leaving`] for the verifier of the account's key, at the key's tier.
@@ -2727,6 +2841,9 @@ pub struct Leaving {
 impl Leaving {
     /// Prove `s`, a spend bound to `to` ([`Shielded::leaving`]), at `tier`. Made by the note's owner, who keeps its key.
     pub fn prove(s: &Spending, to: &Hash, tier: SolanaSecurityTier, seed: [u8; 32]) -> Result<Self, String> {
+        if s.path.len() != POOL5_QUAD_DEPTH || s.second.as_ref().is_some_and(|sec| sec.path.len() != POOL5_QUAD_DEPTH) {
+            return Err("the frozen L1 program needs a depth-12 opening".into());
+        }
         let made = s.made.map(|n| n.commitment());
         let w0 = words(&s.owned.key);
         let w1 = s.second.as_ref().map(|sec| words(&sec.owned.key));
@@ -2894,7 +3011,7 @@ mod tests {
         v.close();
         let (bare, bytes) = (v.commitment(), v.to_bytes());
         let (next, left) = v.notes.shape();
-        assert_eq!(v.flow_pending_base(), digest50(b"solana-squared.shielded-notes/v1", &[&next.to_le_bytes(), &left]));
+        assert_eq!(v.flow_pending_base(), digest50(b"solana-squared.shielded-notes/v1", &[&(next as u32).to_le_bytes(), &left]));
         assert_eq!(View::from_bytes(&bytes).unwrap().reserve, [0; 2]);
         let mut seen = vec![bare];
         for reserve in [[5, 0], [0, 5], [5, 5], [u64::MAX, 1]] {
@@ -4806,5 +4923,107 @@ mod tests {
         let no_notes_st = state(&no_notes_made, s.commitment(), 10);
         let no_notes_leg = no_notes_made.leg.on_l1(&INST, &no_notes_st, profile).unwrap();
         assert_eq!(on_chain(&no_notes_leg, &no_notes_st, 1_300_000).unwrap_err(), claim_run::Refused::Rule);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_frontier_tests {
+    use super::*;
+
+    #[test]
+    fn quad_capacity_and_codec() {
+        for cap in [POOL5_QUAD_START_CAP, 1u64 << 32, POOL5_QUAD_CAP] {
+            for free in [4u64,3,2] {
+                let mut v = View::new();
+                v.notes.next = cap - free;
+                // Synthetic prefix of equal leaves, with independently computed full subtrees.
+                let mut full = [17;32];
+                for level in 0..POOL5_QUAD_MAX_DEPTH {
+                    for i in 0..v.notes.digit(level) { v.notes.left[level][i] = full; }
+                    if 1u64 << (2*level) < cap { full = quad_node_hash(&[full;4]); }
+                }
+                let bytes = v.to_bytes();
+                let before = View::from_bytes(&bytes).unwrap();
+                assert_eq!(before.commitment(), v.commitment());
+                assert_eq!(before.to_bytes(), bytes);
+                for _ in 0..free { v.notes.push(&[17;32]).unwrap(); }
+                let level = cap.trailing_zeros() as usize / 2;
+                for l in level..POOL5_QUAD_MAX_DEPTH {
+                    let e = POOL5_QUAD_ZERO_HASHES[l];
+                    full = quad_node_hash(&[full,e,e,e]);
+                }
+                assert_eq!(v.notes.root(),full);
+                let image = v.to_bytes();
+                assert_eq!(View::from_bytes(&image).unwrap().notes, v.notes);
+                assert_eq!(v.notes.push(&[17;32]).is_some(), cap < POOL5_QUAD_CAP);
+                let mut bad = image;
+                bad[4..12].copy_from_slice(&(POOL5_QUAD_CAP+1).to_le_bytes());
+                assert!(View::from_bytes(&bad).is_none());
+                bad[4..12].copy_from_slice(&(POOL5_QUAD_START_CAP-1).to_le_bytes());
+                assert!(View::from_bytes(&bad).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn live_shielded_tree_and_extend_history_cross_depth12_to_depth20() {
+        let key = ShieldedKey { asset: 7, pool: [0; 50], slack: [0, 0], floor: 1, epoch_slots: 1, out: None };
+        let (inst, addr) = ([11, 22, 33, 44], [55, 66, 77, 88]);
+        let (sk, guard) = ([1u8; 32], [2u8; 32]);
+        let owner = owner_of(&sk, &guard);
+        let note = |amount, salt| DrgPool5Note::standard(note_asset(NATIVE), amount, owner, [salt; 24]);
+        let filler = note(10, 1).commitment();
+        let n_old = Owned { key: sk, guard, note: note(1000, 2) };
+        let n_edge = Owned { key: sk, guard, note: note(1000, 3) };
+        let n_post = Owned { key: sk, guard, note: note(1000, 4) };
+
+        let mut s = Shielded::from_uniform_prefix_for_test(key, inst, addr, 0, POOL5_QUAD_START_CAP - 2, filler);
+        assert_eq!(s.note_depth(), POOL5_QUAD_DEPTH);
+        assert_eq!(s.notes_len(), POOL5_QUAD_START_CAP - 2);
+        // Append two live notes: first stays at depth 12, second hits 4^12 and promotes both tree and frontier.
+        s.add_notes(&[n_old.note.commitment()]).unwrap();
+        assert_eq!(s.note_depth(), POOL5_QUAD_DEPTH);
+        assert_eq!(s.find_pos(&n_old.note.commitment()), Some(POOL5_QUAD_START_CAP - 2));
+        Arc::make_mut(&mut s.view).close();
+        let d12_anchor = s.note_root();
+        let d12_prefix = s.notes_len();
+        let old_nf_before = s.nullifier(&n_old).unwrap();
+
+        let snap = s.clone();
+        // Now cross 4^12 via extend_history (appending n_edge at 4^12-1 and n_post at 4^12).
+        let mut expected_anchors = snap.anchors().to_vec();
+        let new_leaves = [n_edge.note.commitment(), n_post.note.commitment()];
+        let mut s2 = snap.clone();
+        s2.add_notes(&new_leaves).unwrap();
+        assert_eq!(s2.note_depth(), POOL5_QUAD_MAX_DEPTH);
+        assert_eq!(s2.notes_len(), POOL5_QUAD_START_CAP + 1);
+        assert_eq!(s2.tree().root(), s2.view().notes.root());
+        expected_anchors.push(s2.note_root());
+        let extended = snap.extend_history(&new_leaves, expected_anchors, &[], 0).unwrap();
+        assert_eq!(extended.commitment(), {
+            let mut v = s2.view().clone();
+            v.close();
+            v.commitment()
+        });
+        assert_eq!(extended.note_depth(), POOL5_QUAD_MAX_DEPTH);
+        assert_eq!(extended.find_pos(&n_old.note.commitment()), Some(POOL5_QUAD_START_CAP - 2));
+        assert_eq!(extended.find_pos(&n_edge.note.commitment()), Some(POOL5_QUAD_START_CAP - 1));
+        assert_eq!(extended.find_pos(&n_post.note.commitment()), Some(POOL5_QUAD_START_CAP));
+        // Nullifier and retained depth-12 opening are preserved after growth.
+        assert_eq!(extended.nullifier(&n_old).unwrap(), old_nf_before);
+        let sp_old_d12 = extended.spending_at_prefix(&n_old, d12_prefix, [note(1000, 10), note(0, 11), note(0, 12)], 0, [9; 32]).unwrap();
+        assert_eq!(sp_old_d12.path.len(), POOL5_QUAD_DEPTH);
+        assert_eq!(sp_old_d12.root, d12_anchor);
+        let sp_old_d20 = extended.spending(&n_old, [note(1000, 10), note(0, 11), note(0, 12)], 0, [9; 32]).unwrap();
+        assert_eq!(sp_old_d20.path.len(), POOL5_QUAD_MAX_DEPTH);
+        assert_eq!(sp_old_d20.root, extended.note_root());
+        let sp_post_d20 = extended.spending(&n_post, [note(1000, 13), note(0, 14), note(0, 15)], 0, [9; 32]).unwrap();
+        assert_eq!(sp_post_d20.path.len(), POOL5_QUAD_MAX_DEPTH);
+        assert_eq!(sp_post_d20.at, POOL5_QUAD_START_CAP);
+        assert_eq!(sp_post_d20.root, extended.note_root());
+        // Serialized View round-trips across 4^12 cleanly.
+        let raw = extended.view().to_bytes();
+        let decoded = View::from_bytes(&raw).unwrap();
+        assert_eq!(decoded.commitment(), extended.commitment());
     }
 }

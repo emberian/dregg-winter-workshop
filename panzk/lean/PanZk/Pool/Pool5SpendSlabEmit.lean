@@ -74,8 +74,14 @@ def pk5Tag : List UInt8 :=
 /-- `"DRGOWN/v1"` (`9` bytes): `9 + 64 = 73` bytes (`≤ 135`). -/
 def own5Tag : List UInt8 := [0x44, 0x52, 0x47, 0x4F, 0x57, 0x4E, 0x2F, 0x76, 0x31]
 
-/-- Production depth of the 4-ary `DRGPOOL5` tree (`4^12 = 16,777,216` notes). -/
+/-- Initial depth of the 4-ary `DRGPOOL5` tree (`4^12 = 16,777,216` notes). -/
 def pool5Depth : Nat := 12
+
+/-- Both registered depths use the same 64-bit position word. The dummy bit
+stays above every real position, including the last leaf at depth 20. -/
+def pool5MaxDepth : Nat := 20
+
+theorem pool5_capacity : 4 ^ pool5MaxDepth = 2 ^ 40 ∧ 2 * pool5MaxDepth < 63 := by decide
 
 /-! ## Pure Specification of `DRGPOOL5` Notes, Ownership, and Nullifiers -/
 
