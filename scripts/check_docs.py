@@ -10,6 +10,7 @@
 * In PAGES an identifier in backquotes, with an underscore or a dot in it, is a word of the sources, and a path in backquotes is a path of the tree.
   Names of other projects are in ELSEWHERE. A line that names a revision speaks of that revision and is left alone.
 * A piece of source that a page shows, between `// <shown: name>` and `// </shown>`, is on the page as it is in the source (SHOWN).
+* A program of scripts/ that the guide names is executable in Git.
 * What the page `How it works` of the web app calls tested names the test, and a gate runs it.
 * FIGURES has every figure of the public network that a page repeats, with the query it is an answer to. A page that loses one has to lose its row.
 
@@ -147,6 +148,21 @@ def shown():
     return red
 
 
+def runs(files):
+    """A program of scripts/ that a page of the guide names can be run by that name."""
+    if REV:
+        modes = {path: meta.split()[0] == "100755" for meta, _, path in (l.partition("\t") for l in git("ls-tree", "-r", REV, "scripts/").split("\n")) if path}
+    else:
+        modes = {f: os.access(os.path.join(ROOT, f), os.X_OK) for f in files if f.startswith("scripts/")}
+    red = []
+    for page in (f for f in files if f.startswith("docs/guide/") and f.endswith(".md")):
+        for n, line in enumerate(read(page).split("\n"), 1):
+            for said in re.findall(r"(?:^\s*(?:\$ )?|`)(?:\./)?(scripts/[\w./-]+)", line):
+                if modes.get(said) is False and read(said).startswith("#!"):
+                    red.append(f"{page}:{n}: {said} is not executable")
+    return red
+
+
 def tested():
     """What the page `How it works` calls tested names a test that the integrator runs."""
     page = "dreggference/web/src/views/about.tsx"
@@ -254,7 +270,7 @@ def main():
             files = [f for f in git("ls-tree", "-r", "--name-only", REV).split("\n") if f]
         else:
             files = [f for f in git("ls-files").split("\n") if f and os.path.isfile(os.path.join(ROOT, f))]
-        red = links(files) + shown() + tested() + names(files)
+        red = links(files) + shown() + runs(files) + tested() + names(files)
     print("\n".join(red) if red else "the documentation agrees")
     sys.exit(1 if red else 0)
 
