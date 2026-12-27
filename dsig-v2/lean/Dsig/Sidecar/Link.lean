@@ -1,4 +1,5 @@
 import Dsig.Sidecar.Ed25519
+import Dsig.Sidecar.Eval
 import Dsig.Curves.HashCircuit
 
 /-!
@@ -230,5 +231,51 @@ theorem public_verifyStrict {sigs : List (List UInt8 × List UInt8 × List UInt8
   unfold aSlots at hcore; unfold rSlots at hcore; unfold kSlots at hcore; unfold sSlots at hcore
   rw [va, vr, vk, vs] at hcore
   exact hcore
+
+
+/-- Compare the opened binary words with the linked input interval, before
+discarding either witness. This is a deterministic check with both traces. -/
+def checkLink (block : Nat → Fin p) (w : Nat → BitVec 64) (L : HashLayout) : Bool :=
+  (List.range 768).all fun t =>
+    decide ((block (1 + t)).val = (bitOf (w ((linkWords L).getD (t / 64) 0)) (t % 64)).toNat)
+
+theorem checkLink_sound {block : Nat → Fin p} {w : Nat → BitVec 64} {L : HashLayout}
+    (h : checkLink block w L = true) : Linked block w L := by
+  simpa only [checkLink, List.all_eq_true, List.mem_range, decide_eq_true_eq, Linked] using h
+
+/-- The four public integers each contribute two claims, low half first. -/
+def checkPins (block : Nat → Fin p) (msg key sig : List UInt8) : Bool :=
+  let halves := fun (l : List Nat) (v : Nat) =>
+    decide ((packField block (l.take 128)).val = v % 2 ^ 128) &&
+    decide ((packField block (l.drop 128)).val = v / 2 ^ 128)
+  halves aSlots (leNat key) && halves rSlots (leNat (sig.take 32)) &&
+    halves kSlots (challenge msg key sig) && halves sSlots (leNat (sig.drop 32))
+
+theorem checkPins_sound {block : Nat → Fin p} {msg key sig : List UInt8}
+    (h : checkPins block msg key sig = true) : Pinned block msg key sig := by
+  simpa only [checkPins, Bool.and_eq_true, decide_eq_true_eq, Pinned, PinnedRange, and_assoc] using h
+
+theorem verifyLinkedWitness {sigs : List Signed} {w : Nat → BitVec 64} {a : Array (Fin p)}
+    (hlen : ∀ s ∈ sigs, s.2.1.length = 32 ∧ s.2.2.length = 32)
+    (hbin : (hashCircuit (counts sigs)).Sat (statement sigs) w) (hn : 0 < sigs.length)
+    (hs : checkStack circuit sigs.length a = true)
+    (hl : (List.range sigs.length).all (fun i =>
+      checkLink (sblock circuit circuit.lgStride i (readInput a)) w (layoutOf (counts sigs) i)) = true) :
+    ∀ i (hi : i < sigs.length), ∃ s : List UInt8, s.length = 32 ∧
+      VerifyStrict sigs[i].1 sigs[i].2.1 (sigs[i].2.2 ++ s) := by
+  obtain ⟨hc, ho⟩ := checkStack_sound hs
+  exact linked_verifyStrict hlen hbin hn hc ho fun i hi =>
+    checkLink_sound (List.all_eq_true.mp hl i (List.mem_range.mpr hi))
+
+theorem verifyPublicWitness {sigs : List (List UInt8 × List UInt8 × List UInt8)} {a : Array (Fin p)}
+    (hlen : ∀ s ∈ sigs, s.2.1.length = 32 ∧ s.2.2.length = 64) (hn : 0 < sigs.length)
+    (hs : checkStack circuit sigs.length a = true)
+    (hp : (List.finRange sigs.length).all (fun i =>
+      checkPins (sblock circuit circuit.lgStride i.val (readInput a))
+        sigs[i.val].1 sigs[i.val].2.1 sigs[i.val].2.2) = true) :
+    ∀ i (hi : i < sigs.length), VerifyStrict sigs[i].1 sigs[i].2.1 sigs[i].2.2 := by
+  obtain ⟨hc, ho⟩ := checkStack_sound hs
+  exact public_verifyStrict hlen hn hc ho fun i hi =>
+    checkPins_sound (List.all_eq_true.mp hp ⟨i, hi⟩ (List.mem_finRange _))
 
 end Dsig.Sidecar.Link

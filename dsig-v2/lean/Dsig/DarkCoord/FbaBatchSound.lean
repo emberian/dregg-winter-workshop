@@ -1446,4 +1446,45 @@ theorem batchSpec_pins_clearing {s : FbaStmt} {d : Nat} {op0 op1 : OrderOpen}
   · omega
   · simp [h] at hAt
 
+
+def OrderStmt.checkEncoding (o : OrderStmt) : Bool :=
+  decide (o.state.length = 8) && decide (o.digest.length = 13) &&
+  o.state.all (fun x => decide (x < p61)) && o.digest.all (fun x => decide (x < p61)) &&
+  decide (o.note < 2 ^ 64)
+
+theorem OrderStmt.canon_of_check {o : OrderStmt} (h : o.checkEncoding = true) : o.Canon := by
+  simpa only [OrderStmt.checkEncoding, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq,
+    OrderStmt.Canon, and_assoc] using h
+
+def FbaStmt.checkEncoding (s : FbaStmt) : Bool :=
+  s.orders.all OrderStmt.checkEncoding && decide (s.tick < 2 ^ 7) &&
+    decide (s.volume < 2 ^ 34) && decide (s.orders.length < 2 ^ 18)
+
+theorem FbaStmt.canon_of_check {s : FbaStmt} (h : s.checkEncoding = true) : s.Canon := by
+  simp only [FbaStmt.checkEncoding, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, and_assoc] at h
+  exact ⟨fun o ho => OrderStmt.canon_of_check (h.1 o ho), h.2⟩
+
+/-- Load the canonical public statement before running the tape. -/
+def checkBatch (s : FbaStmt) (w : Nat → Fp61) : Bool :=
+  s.checkEncoding && evalR1csTape (batchTape s) w
+
+theorem batch_of_check (s : FbaStmt) (w : Nat → Fp61) (h : checkBatch s w = true) :
+    ∃ d ops, BatchSpec s d ops ∧ OrdersOk s.tick d s.orders ops Acc.zero := by
+  obtain ⟨he, ht⟩ := Bool.and_eq_true_iff.mp h
+  obtain ⟨d, ops, hb⟩ := batchR_sound s (FbaStmt.canon_of_check he) w ht
+  exact ⟨d, ops, hb, hb.2.1⟩
+
+/-- The crossing and the fill bounds refer to the same extracted orders. -/
+theorem checked_crossing (s : FbaStmt) (w : Nat → Fp61) (h : checkBatch s w = true)
+    (hpos : 0 < s.volume) :
+    ∃ (d : Fin 128) (t : Fin 128) (ops : List OrderOpen), t.val = s.tick ∧
+      ops.length = s.orders.length ∧ (∀ op ∈ ops, op.fill ≤ op.qty) ∧
+      checkMonotoneCrossingLex (K := 128) (fun i => supplyAt ops i.val)
+        (fun i => demandAt ops i.val) t d s.volume = true := by
+  obtain ⟨d, ops, hb, ho⟩ := batch_of_check s w h
+  have hp : s.tick < 128 := (FbaStmt.canon_of_check (Bool.and_eq_true_iff.mp h).1).2.1
+  obtain ⟨hlen, hr⟩ := ho.ranges
+  exact ⟨⟨d, by have := hb.1; omega⟩, ⟨s.tick, hp⟩, ops, rfl, hlen,
+    fun op hm => (hr op hm).2.1, batchSpec_crossing hb hpos hp⟩
+
 end Dsig.DarkCoord.Fba

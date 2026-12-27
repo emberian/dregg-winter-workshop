@@ -1,4 +1,5 @@
 import Dsig.Sidecar.Bls.Verify
+import Dsig.Sidecar.Eval
 import Dsig.Sidecar.Pins
 
 /-!
@@ -317,5 +318,72 @@ theorem received_blsVerify (hE : EndoG1) {msg sig : List UInt8} {table : List (L
     (hkeys : ∀ e ∈ table, e.1.length = 48) (hsig : sig.length = 96) (h : Received msg table sig) :
     blsVerify msg (included table) sig = true :=
   accepts_sound hE (received_accepts hkeys hsig h)
+
+
+/-! Full-witness admission. This route reads the two committed tables and
+the pairing input directly. It does not infer pointwise agreement merely
+from a successful random linear combination. -/
+
+def checkRows (blk : Nat → Nat → Fp) (slots : List Nat) (n : Nat) (T : Nat → Nat → Fp) : Bool :=
+  (List.range n).all fun c => (List.range slots.length).all fun j =>
+    decide (blk c (slots.getD j 0) = T c j)
+
+theorem checkRows_sound {blk T : Nat → Nat → Fp} {slots : List Nat} {n : Nat}
+    (h : checkRows blk slots n T = true) : TableLinked blk slots n T := by
+  simpa only [checkRows, List.all_eq_true, List.mem_range, decide_eq_true_eq, TableLinked] using h
+
+def checkEpoch (keys : List (List UInt8)) (T : Nat → Nat → Fp) (a : Array Fp) : Bool :=
+  decide (0 < keys.length) && checkStack Key.circuit keys.length a &&
+  ((List.finRange keys.length).all fun i =>
+    checkPub (Key.blk (readInput a) i.val) Key.pubSlots (keyPub keys[i.val])) &&
+  checkRows (Key.blk (readInput a)) Key.tableSlots keys.length T
+
+theorem checkEpoch_sound {keys : List (List UInt8)} {T : Nat → Nat → Fp} {a : Array Fp}
+    (h : checkEpoch keys T a = true) : EpochReceived keys T := by
+  simp only [checkEpoch, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨hn, hs⟩, hp⟩, ht⟩ := h
+  obtain ⟨hc, ho⟩ := checkStack_sound hs
+  exact ⟨readInput a, hn, hc, ho, fun i hi => checkPub_sound (hp ⟨i, hi⟩ (List.mem_finRange _)),
+    checkRows_sound ht⟩
+
+def checkCert (bits : List Bool) (T : Nat → Nat → Fp) (msg sig : List UInt8)
+    (a b : Array Fp) (hx hy : Fp2) (ax ay : Fp) : Bool :=
+  let blk := Cert.blk (readInput a)
+  decide (0 < bits.length) && decide (hashToG2 msg dstPop = .aff hx hy) &&
+  checkStack Cert.circuit bits.length a &&
+  ((List.finRange bits.length).all fun i => checkPub (blk i.val) Cert.pubSlots [bits[i.val]]) &&
+  checkRows blk Cert.tableSlots bits.length T &&
+  decide (Cert.chainIns.map (blk 0) = [1, 0, 0]) &&
+  ((List.range bits.length).all fun i => decide (1 ≤ i →
+    Cert.chainIns.map (blk i) = Cert.chainOuts.map (blk (i - 1)))) &&
+  decide (Cert.chainOuts.map (blk (bits.length - 1)) = [0, ax, ay]) &&
+  checkWitness PairingCircuit.circuit b &&
+  checkPub (readInput b) PairingCircuit.pubSlots (pairPub sig hx hy ax ay)
+
+theorem checkCert_sound {bits : List Bool} {T : Nat → Nat → Fp} {msg sig : List UInt8}
+    {a b : Array Fp} {hx hy : Fp2} {ax ay : Fp}
+    (h : checkCert bits T msg sig a b hx hy ax ay = true) : CertReceived T bits msg sig := by
+  simp only [checkCert, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hn, hh⟩, hs⟩, hp⟩, ht⟩, hi⟩, hl⟩, he⟩, hw⟩, hb⟩ := h
+  obtain ⟨hc, ho⟩ := checkStack_sound hs
+  exact ⟨readInput a, readInput b, hx, hy, ax, ay, hn, hh, hc, ho,
+    fun i hlt => checkPub_sound (hp ⟨i, hlt⟩ (List.mem_finRange _)), checkRows_sound ht, hi,
+    fun i hpos hlt => hl i hlt hpos, he, checkWitness_sound hw, checkPub_sound hb⟩
+
+/-- Both checks read the very same table, at the two different copy layouts. -/
+theorem received_of_checks {msg sig : List UInt8} {table : List (List UInt8 × Bool)}
+    {T : Nat → Nat → Fp} {e a b : Array Fp} {hx hy : Fp2} {ax ay : Fp}
+    (he : checkEpoch (table.map (·.1)) T e = true)
+    (hc : checkCert (table.map (·.2)) T msg sig a b hx hy ax ay = true) :
+    Received msg table sig :=
+  ⟨T, checkEpoch_sound he, checkCert_sound hc⟩
+
+theorem checked_blsVerify (hE : EndoG1) {msg sig : List UInt8} {table : List (List UInt8 × Bool)}
+    {T : Nat → Nat → Fp} {e a b : Array Fp} {hx hy : Fp2} {ax ay : Fp}
+    (hkeys : ∀ k ∈ table, k.1.length = 48) (hsig : sig.length = 96)
+    (he : checkEpoch (table.map (·.1)) T e = true)
+    (hc : checkCert (table.map (·.2)) T msg sig a b hx hy ax ay = true) :
+    blsVerify msg (included table) sig = true :=
+  received_blsVerify hE hkeys hsig (received_of_checks he hc)
 
 end Dsig.Sidecar.Bls

@@ -890,4 +890,36 @@ end Weights
   linear_comb_fiber_bound nonzero_linear_comb_roots_bound tooth_naive_klemperer_clamp_trades_zero
   tooth_conservation_admits_the_naive_fill
 
+
+/-- Scan the places right to left, returning the reconstructed initial
+residual only when both equations at every place pass. -/
+def readPlaces (left : Int) : List (Nat × Int) → Option Int
+  | [] => some left
+  | (y, t) :: rest =>
+    match readPlaces left rest with
+    | none => none
+    | some r => if t * ((y : Int) - t) = 0 ∧ ((y : Int) - t) * r = 0 then some (t + r) else none
+
+theorem places_of_read {left r : Int} {ps : List (Nat × Int)} (h : readPlaces left ps = some r) :
+    PlacesOK left ps ∧ (ps.map Prod.snd).sum + left = r := by
+  induction ps generalizing r with
+  | nil => simp [readPlaces, PlacesOK] at h ⊢; exact h
+  | cons pair rest ih =>
+    obtain ⟨y,t⟩ := pair
+    cases e : readPlaces left rest with
+    | none => simp [readPlaces, e] at h
+    | some v =>
+      obtain ⟨ho, hv⟩ := ih e
+      simp only [readPlaces, e] at h
+      split at h
+      · rename_i he
+        exact ⟨⟨he.1, by rw [hv]; exact he.2, ho⟩,
+          by simp only [List.map_cons, List.sum_cons, Int.add_assoc, hv]; exact Option.some.inj h⟩
+      · contradiction
+
+theorem readPlaces_unique (left : Int) (hleft : 0 ≤ left) (ps : List (Nat × Int)) (r : Int)
+    (h : readPlaces left ps = some r) :
+    ps.map Prod.snd = (falls (clampSeq (residuals r (ps.map Prod.fst)))).map (Int.ofNat ·) :=
+  fill_equations_unique left hleft ps r (places_of_read h).1 (places_of_read h).2
+
 end Dsig.DarkCoord.SideAwareClearing

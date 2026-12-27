@@ -187,4 +187,36 @@ def benchRead (n : Nat) : SlabCircuit :=
 def benchReadRecipe (n : Nat) : ByteArray :=
   encodeRecipe (2 * n) n ((List.range n).map fun i => (n + i, .lin (SlabLin.word i)))
 
+
+open Dsig.Compiler.SlabSum
+
+/-- Replay the rows of a circuit emitted by `ofPiece`. These circuits
+have no lookup reads. Check the public words against the same trace. -/
+def checkPiece (numWords : Nat) (pub : List Nat) (P : Piece)
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) : Bool :=
+  let c := ofPiece numWords pub P
+  decide (pubIo = c.slab.pubIoWords.map w) &&
+    c.slab.allAndRows.all (fun r => decide ((r.a.eval w &&& r.b.eval w) ^^^ r.c.eval w = 0#64)) &&
+    c.slab.mulRows.all (fun r => decide ((r.lhs.eval w).toNat * (r.rhs.eval w).toNat =
+      (r.lo.eval w).toNat + 2 ^ 64 * (r.hi.eval w).toNat)) &&
+    c.sums.all (fun r => decide (prodsVal w r.prods % order 320 = linsVal w r.lins % order 320))
+
+theorem checked_piece_sat {numWords : Nat} {pub : List Nat} {P : Piece}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (h : checkPiece numWords pub P pubIo w = true) :
+    (ofPiece numWords pub P).Sat pubIo w := by
+  simp only [checkPiece, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨hp, ha⟩, hm⟩, hs⟩ := h
+  refine ⟨(sat_iff_pubIo _ _ _).2 ⟨hp, ha, hm, ?_⟩, hs⟩
+  simp [ofPiece, SlabCircuit.allShoutReads]
+
+theorem checked_piece {numWords : Nat} {pub : List Nat} {P : Piece}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (h : checkPiece numWords pub P pubIo w = true) :
+    P.Sat w ∧ pub.map w = pubIo :=
+  ⟨ofPiece_sat (checked_piece_sat h), ofPiece_pub (checked_piece_sat h)⟩
+
+theorem checked_fieldMulChain (n : Nat) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (h : checkPiece (8 + n * fieldMulWords) ([0, 1, 2, 3, 4, 5, 6, 7] ++ chainIn n) (chainPiece n) pubIo w = true) :
+    chainVal w n % p = val4 w 0 1 2 3 * val4 w 4 5 6 7 ^ n % p :=
+  fieldMulChain_sound (n := n) (checked_piece_sat h)
+
 end Dsig.Curves.Circuits

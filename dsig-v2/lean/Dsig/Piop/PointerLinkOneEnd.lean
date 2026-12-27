@@ -345,6 +345,29 @@ theorem chain_accepts (hv : L.Valid) (hu : u.length = L.N) (hacc : V.Accepts L P
   rw [hrun]
   exact final_ok L T P u hv hu hcl
 
+
+/-- Follow a successful replay through the twelve reductions. Openings are
+required only at the points and values actually returned by the receiver. -/
+theorem chain_of_verifyIn (h2 : Char2 R) (hv : L.Valid) (hu : u.length = L.N) (out : V.Claims R)
+    (hrun : V.verifyIn L P node u = some out)
+    (ht : out.1.2 = mle (bits T.tW) out.1.1)
+    (hh : out.2.1.2 = mle (bits T.hW) out.2.1.1)
+    (hp : out.2.2.2 = mle (bits T.pW) out.2.2.1) :
+    (chain L T node g G).accepts (finalOut L T) (enc P) ((), ()) u = true := by
+  obtain ⟨ha, rfl⟩ := V.verifyIn_accepts L P node h2 u out hrun
+  exact chain_accepts L T node g G P u hv hu ha ⟨ht, hh, hp⟩
+
+/-- With opened segments the receiver can supply all three opening
+equalities itself. The verifier's zero tests use characteristic two. -/
+theorem chain_of_opened (h2 : Char2 R) (hv : L.Valid) (hrun : V.receiveOpened L T P node u = true) :
+    (chain L T node g G).accepts (finalOut L T) (enc P) ((), ()) u = true := by
+  cases e : V.verifyIn L P node u with
+  | none => simp [V.receiveOpened, e] at hrun
+  | some out =>
+    simp only [V.receiveOpened, e, Bool.and_eq_true, decide_eq_true_eq] at hrun
+    obtain ⟨⟨hu, _⟩, ⟨ht, hh⟩, hp⟩ := hrun
+    exact chain_of_verifyIn L T node g G P u h2 hv hu out e ht hh hp
+
 end Bridge
 
 

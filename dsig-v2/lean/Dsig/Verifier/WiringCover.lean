@@ -611,6 +611,38 @@ theorem slab_wiring_blocks_sound (h2 : Char2 F) (S : List F) (hS : S.Nodup) (W :
     obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hblk
     exact ⟨i, hi, by rw [hget i hi]; exact h3, by rw [hget i hi]; exact h4⟩
 
+
+/-- Admit the block list only for the matching bit width, aligned,
+non-overlapping segments and validated wiring. -/
+def admitBlocks (W : Wiring) (L : Layout) : Option (List (Nat × Nat)) :=
+  if W.ok ∧ L.ok ∧ L.bitVars = W.bitVars then some (W.blocks L) else none
+
+theorem admitted_layout {W : Wiring} {L : Layout} {blocks : List (Nat × Nat)}
+    (h : admitBlocks W L = some blocks) :
+    W.ok ∧ L.ok ∧ L.bitVars = W.bitVars ∧ W.blocks L = blocks := by
+  unfold admitBlocks at h
+  split at h
+  · rename_i ht
+    exact ⟨ht.1, ht.2.1, ht.2.2, Option.some.inj h⟩
+  · contradiction
+
+theorem admitted_blocks_sound (h2 : Char2 F) (S : List F) (hS : S.Nodup) (W : Wiring)
+    (L : Layout) (blocks : List (Nat × Nat)) (ha : admitBlocks W L = some blocks) (m : Nat → F)
+    (r : List F) (hr : r.length = W.place.2) (hnonzero : mle (defects m W.constraints) r ≠ zero)
+    (s : Nat → F) (htotal : sumTo s blocks.length = W.target r) :
+    ∃ i, i < blocks.length ∧
+      s i ≠ blockSum m W.constraints r (fun j => (blocks.getD j (0, 0)).1)
+        (fun j => (blocks.getD j (0, 0)).2) i ∧
+      ∀ P : List F → UniPoly F,
+        ((tuples S (blocks.getD i (0, 0)).2).filter
+            (fun ρ => decide (scRun P (fun _ => 2) [] (s i) ρ
+              = some (mul (mle (blockTab (wiringWeight W.constraints r)
+                    (fun j => (blocks.getD j (0, 0)).1) i) ρ)
+                  (mle (blockTab m (fun j => (blocks.getD j (0, 0)).1) i) ρ))))).length * S.length
+          ≤ (2 * (blocks.getD i (0, 0)).2) * S.length ^ (blocks.getD i (0, 0)).2 := by
+  obtain ⟨hw, hl, he, rfl⟩ := admitted_layout ha
+  exact slab_wiring_blocks_sound h2 S hS W hw L hl he m r hr hnonzero s htotal
+
 end Sound
 
 /-! ## Examples -/

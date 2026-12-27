@@ -366,6 +366,10 @@ theorem ladders {d : Decode F} (hd : d.Lawful) (seg : Nat → Seg) (h : (Line.Bi
   simp only [zeros, TRow.inst, lin_L hd, lin_nil hd, List.foldr_cons, List.foldr_nil, me_eval hd] at this
   grind
 
+theorem bound_of_check (seg : Nat → Seg) (h : (Line.Bind.template.piece ps).checkLinks seg = true) :
+    Bound ps seg :=
+  bound seg (Piece.linked_of_check h)
+
 end bind
 
 /-! ## The answers and the statement -/

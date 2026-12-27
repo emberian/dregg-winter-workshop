@@ -297,4 +297,35 @@ theorem paid_bounds {a : PublicAction} {id : CallId} {d : Decoded} {debit : Nat}
 #assert_std_axioms
   accepts_iff policy_iff clear_trace_unique authorized_sound public_action_unique paid_bounds
 
+
+/-- Check both public token columns of a decoded assignment, including the
+padding rows. A hidden byte has the same public class as padding but a different flag. -/
+def checkView (v : View) (p : TableAssignment) : Bool :=
+  decide (v.length ≤ 256) && (List.range 256).all fun i =>
+    let (flag, cls) := match v[i]? with
+      | some none => (1, 0)
+      | some (some b) => (0, callTreeByteClass b.toNat)
+      | none => (0, 0)
+    decide (p "tok" "red" i = Fp61.ofNat flag) && decide (p "tok" "pub_ch" i = Fp61.ofNat cls)
+
+theorem view_of_check {v : View} {p : TableAssignment} (h : checkView v p = true) : viewColumns v p := by
+  simp only [checkView, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
+  refine ⟨h.1, fun i hi => ?_⟩
+  have hv := h.2 i hi
+  cases e : v[i]? with
+  | none => simpa [e] using hv
+  | some x => cases x <;> simpa [e] using hv
+
+theorem checked_action_unique {a b : PublicAction} {id : CallId} {d e : Decoded}
+    (hd : Authorized a id d) (he : Authorized b id e)
+    (sameKind : a.kind = b.kind) (sameCap : d.cap = e.cap)
+    (v : View) (vd : checkView v d.pub = true) (ve : checkView v e.pub = true)
+    (extract : View → (Fin 256 → Option (Nat × Nat)) → Option Fields)
+    (pd : ∃ x, Sat callTreeJsonDescriptor d.pub x ∧
+      extract v (clearTrace d.pub x) = some d.fields)
+    (pe : ∃ y, Sat callTreeJsonDescriptor e.pub y ∧
+      extract v (clearTrace e.pub y) = some e.fields) :
+    a = b ∧ d.template = e.template :=
+  public_action_unique hd he sameKind sameCap v (view_of_check vd) (view_of_check ve) extract pd pe
+
 end Dsig.CallTree.Authorization

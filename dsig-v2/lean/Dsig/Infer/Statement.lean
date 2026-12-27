@@ -186,4 +186,32 @@ theorem claims_give_session (s : Step) (invT : Int) (prompt : List Nat) (draws :
   simp only [BlockClaim.holds, session_eq, ← hlen]
   simpa [sessionState] using h.symm
 
+
+/-- Check each incoming state and token against the previous output, using
+the prompt until the first sampled position. -/
+def checkLinks (invT : Int) (prompt : List Nat) (draws : List Int) :
+    List StepClaim → Nat → List (String × List Int) → Nat → Bool
+  | [], _, _, _ => true
+  | c :: cs, t, state, last =>
+    decide (c.invT = invT) && decide (c.pos = t) && decide (c.stateIn = state) &&
+      decide (c.tok = if t < prompt.length then prompt.getD t 0 else last) &&
+      decide (c.draw = if prompt.length ≤ t + 1 then draws.getD (t + 1 - prompt.length) 0 else 0) &&
+      checkLinks invT prompt draws cs (t + 1) c.stateOut c.token
+
+theorem linked_of_check {invT : Int} {prompt : List Nat} {draws : List Int} {cs : List StepClaim}
+    {t : Nat} {state : List (String × List Int)} {last : Nat}
+    (h : checkLinks invT prompt draws cs t state last = true) :
+    linked invT prompt draws cs t state last := by
+  induction cs generalizing t state last with
+  | nil => trivial
+  | cons c cs ih =>
+    simp only [checkLinks, Bool.and_eq_true, decide_eq_true_eq, and_assoc] at h
+    exact ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, ih h.2.2.2.2.2⟩
+
+theorem checked_session (s : Step) (invT : Int) (prompt : List Nat) (draws : List Int)
+    (cs : List StepClaim) (hlen : cs.length = prompt.length + draws.length - 1)
+    (hl : checkLinks invT prompt draws cs 0 [] 0 = true) (hh : ∀ c ∈ cs, c.holds s) :
+    BlockClaim.holds s ⟨invT, prompt, draws, sampledFrom prompt.length cs 0⟩ :=
+  claims_give_session s invT prompt draws cs hlen (linked_of_check hl) hh
+
 end Dsig.Infer

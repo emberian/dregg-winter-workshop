@@ -1,4 +1,4 @@
-import Dsig.Sidecar.QuadCircuit
+import Dsig.Sidecar.Eval
 import Dsig.Curves.FieldProg
 
 /-!
@@ -811,15 +811,15 @@ theorem toCircuit_val (F : St q) (inSize : Nat) (link : Nat × Nat) (pub : List 
     · simp only [hh, ite_true]
     · simp only [hh, ite_false, wiresAt_ge (show F.hs.length ≤ h + 1 by omega)]
 
-/-- **Compiler soundness.** On every input on which the compiled circuit holds, every gadget's
-meaning holds. -/
-theorem compile_sound_aux (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat) (link : Nat × Nat)
+/-- Recover the constant wire and every emitted check, including checks
+whose height is not the last one. -/
+theorem compiled_checks (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat) (link : Nat × Nat)
     (pub : List Nat) (input : Nat → Fin q) (h : (toCircuit (build bit gs) inSize link pub).Holds input) :
-    ∀ g ∈ gs, g.Sem bit input := by
-  obtain ⟨b1, _, b3⟩ := build_spec bit gs init init_inv
-  have cF := ctx_of h.1 (build_oneInv bit gs)
+    Ctx (build bit gs) input ∧ AllChecks (build bit gs) input := by
+  have b1 := (build_spec bit gs init init_inv).1
+  refine ⟨ctx_of h.1 (build_oneInv bit gs), ?_⟩
   change (toCircuit (gs.foldl (compileGadget bit) init) inSize link pub).Holds input at h
-  refine b3 _ input (Ext.refl _) cF (fun c hc => ?_)
+  intro c hc
   have hl := b1.2.2 c hc
   have hl' : c.1 < (gs.foldl (compileGadget bit) init).hs.length - 1 := by omega
   have := h.2 c.1 (by simp only [toCircuit, List.length_map, List.length_range]; exact hl') c.2 (by
@@ -827,6 +827,14 @@ theorem compile_sound_aux (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (in
     simp only [List.mem_map, List.mem_filter, beq_iff_eq]
     exact ⟨c, ⟨hc, rfl⟩, rfl⟩)
   rwa [toCircuit_val] at this
+
+/-- **Compiler soundness.** On every input on which the compiled circuit holds, every gadget's
+meaning holds. -/
+theorem compile_sound_aux (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat) (link : Nat × Nat)
+    (pub : List Nat) (input : Nat → Fin q) (h : (toCircuit (build bit gs) inSize link pub).Holds input) :
+    ∀ g ∈ gs, g.Sem bit input := by
+  obtain ⟨ctx, checks⟩ := compiled_checks bit gs inSize link pub input h
+  exact (build_spec bit gs init init_inv).2.2 _ input (Ext.refl _) ctx checks
 
 end Compile
 
@@ -848,5 +856,12 @@ theorem compile_sound {q : Nat} [NeZero q] (bit : Nat → Nat → Nat) (gs : Lis
     ∀ g ∈ gs, g.Sem bit input :=
   Compile.compile_sound_aux bit gs inSize link pub input h
 
+
+/-- Successful array evaluation of the emitted layers establishes gadget semantics. -/
+theorem check_compiled_sound {q : Nat} [NeZero q] (bit : Nat → Nat → Nat) (gs : List (Gadget q))
+    (inSize : Nat) (link : Nat × Nat) (pub : List Nat) (a : Array (Fin q))
+    (h : checkWitness (compile bit gs inSize link pub) a = true) :
+    ∀ g ∈ gs, g.Sem bit (readInput a) :=
+  compile_sound bit gs inSize link pub _ (checkWitness_sound h)
 
 end Dsig.Sidecar

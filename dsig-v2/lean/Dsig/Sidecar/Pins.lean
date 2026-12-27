@@ -32,6 +32,15 @@ def PubPinned (block : Nat → Fin q) (pub : List Nat) (bits : List Bool) : Prop
   ∀ j, j < (pub.length + 127) / 128 →
     (packField block (chunk pub j)).val = boolsVal ((bits.drop (128 * j)).take 128)
 
+/-- Replay the individual public claims when the input vector is available. -/
+def checkPub (block : Nat → Fin q) (pub : List Nat) (bits : List Bool) : Bool :=
+  (List.range ((pub.length + 127) / 128)).all fun j =>
+    decide ((packField block (chunk pub j)).val = boolsVal ((bits.drop (128 * j)).take 128))
+
+theorem checkPub_sound {block : Nat → Fin q} {pub : List Nat} {bits : List Bool}
+    (h : checkPub block pub bits = true) : PubPinned block pub bits := by
+  simpa only [checkPub, List.all_eq_true, List.mem_range, decide_eq_true_eq, PubPinned] using h
+
 theorem boolsVal_lt : ∀ bs : List Bool, boolsVal bs < 2 ^ bs.length
   | [] => by simp [boolsVal]
   | b :: bs => by

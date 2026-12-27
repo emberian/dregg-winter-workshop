@@ -4,6 +4,7 @@ import Dsig.Piop.PointerLinkPowers
 import Dsig.Piop.PointerLinkParts
 import Dsig.Piop.TwistNodes
 import Dsig.Piop.TwistSharedAlg
+import Dsig.Piop.TwistSharedStages
 import Dsig.Spine.Batch
 
 /-!
@@ -381,6 +382,63 @@ their points are the values sent. -/
 abbrev ClaimsHold (u : List R) : Prop :=
   tbv L P u = mle (bits T.tW) (ptT L u) ∧ hbv L P u = mle (bits T.hW) (ptH L u) ∧
     pbv L P u = mle (bits T.pW) (ptP L u)
+
+
+/-- The three segment claims before the caller lifts their points into the
+global table. The order is target, host, pointer. -/
+abbrev Claims (F : Type) := (List F × F) × (List F × F) × (List F × F)
+
+def output (u : List R) : Claims R :=
+  ((ptT L u, tbv L P u), (ptH L u, hbv L P u), (ptP L u, pbv L P u))
+
+/-- Reject a failed sum-check before comparing its terminal value. -/
+def finalMatches {F : Type} [LawfulField F] [DecidableEq F] (run : Option F) (rhs : F) : Bool :=
+  match run with
+  | none => false
+  | some x => decide (add x rhs = zero)
+
+theorem finalMatches_eq_true {F : Type} [LawfulField F] [DecidableEq F] (h2 : Char2 F)
+    (run : Option F) (rhs : F) :
+    finalMatches run rhs = true ↔ run = some rhs := by
+  cases run <;> simp [finalMatches, Shared.V.add_eq_zero_char2 h2]
+
+/-- Replay the non-shared, single-host branch on the decoded messages. The
+prover supplies no table oracle. Only the caller can settle the returned claims. -/
+def verifyIn (u : List R) : Option (Claims R) :=
+  if finalMatches (runI L P node u) (mul (acc L P u) (mSent L P u)) &&
+     finalMatches (runT L P node u) (mul (tbv L P u) (wT L u)) &&
+     (decide (add (shr L P u).1 (acc L P u) = zero) && decide (add (shr L P u).2 (rvM L P u) = zero)) &&
+     finalMatches (runR L P node u) (mul (summ L P u) (mle (eqTab (τ L u)) (rpt L u))) &&
+     finalMatches (runH L P node u) (mul (hbv L P u) (wH L u)) &&
+     finalMatches (runP L P node u) (mul (pbv L P u) (wP L u))
+  then some (output L P u) else none
+
+theorem verifyIn_checks (h2 : Char2 R) (u : List R) (out : Claims R) (h : verifyIn L P node u = some out) :
+    ChkI L P node u ∧ ChkT L P node u ∧ ChkS L P u ∧ ChkR L P node u ∧
+      ChkH L P node u ∧ ChkP L P node u ∧ output L P u = out := by
+  unfold verifyIn at h
+  split at h
+  · rename_i hs
+    simp only [Bool.and_eq_true, finalMatches_eq_true h2, decide_eq_true_eq, Shared.V.add_eq_zero_char2 h2] at hs
+    obtain ⟨⟨⟨⟨⟨hi, ht⟩, he⟩, hr⟩, hh⟩, hp⟩ := hs
+    exact ⟨hi, ht, he, hr, hh, hp, Option.some.inj h⟩
+  · contradiction
+
+theorem verifyIn_accepts (h2 : Char2 R) (u : List R) (out : Claims R) (h : verifyIn L P node u = some out) :
+    Accepts L P node u ∧ output L P u = out := by
+  obtain ⟨hi, ht, hs, hr, hh, hp, he⟩ := verifyIn_checks L P node h2 u out h
+  exact ⟨⟨hi, ht, hs, hr, hh, hp⟩, he⟩
+
+/-- Full-table replay. Reject a short challenge vector or malformed row
+before checking the three returned points against the opened segment bits. -/
+def receiveOpened (u : List R) : Bool :=
+  decide (u.length = L.N) && decide ((vals L P u).length = 2 + 2 * L.d) &&
+    match verifyIn L P node u with
+    | none => false
+    | some out =>
+      decide (out.1.2 = mle (bits T.tW) out.1.1) &&
+      decide (out.2.1.2 = mle (bits T.hW) out.2.1.1) &&
+      decide (out.2.2.2 = mle (bits T.pW) out.2.2.1)
 
 end V
 

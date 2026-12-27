@@ -112,6 +112,38 @@ theorem advance_verifies {α} (f : Nat → α → α) (top : Nat) (ends : List �
   have := hy i hyi
   omega
 
+/-- Walk each signature element to the corresponding public endpoint.
+Check lengths before looking up a digit and reject out-of-range digits. -/
+def verifyChains {α : Type} [DecidableEq α] (f : Nat → α → α) (top : Nat)
+    (ends : List α) (x : List Nat) (sig : List α) : Bool :=
+  decide (x.length = ends.length) && decide (sig.length = ends.length) &&
+    (List.finRange ends.length).all fun i =>
+      match x[i.val]?, sig[i.val]? with
+      | some d, some a => decide (d ≤ top) && decide (iter (f i.val) (top - d) a = ends[i.val])
+      | _, _ => false
+
+theorem verifyChains_sound {α : Type} [DecidableEq α] {f : Nat → α → α} {top : Nat}
+    {ends : List α} {x : List Nat} {sig : List α} (h : verifyChains f top ends x sig = true) :
+    ChainVerifies f top ends x sig ∧ ∀ i (hi : i < x.length), x[i] ≤ top := by
+  simp only [verifyChains, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨hx, hs⟩, hh⟩ := h
+  have hw (i : Nat) (hi : i < x.length) (hj : i < sig.length) (he : i < ends.length) :
+      x[i] ≤ top ∧ iter (f i) (top - x[i]) sig[i] = ends[i] := by
+    simpa only [List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hj, Bool.and_eq_true,
+      decide_eq_true_eq] using hh ⟨i, he⟩ (List.mem_finRange _)
+  exact ⟨⟨hx, hs, fun i hi hj he => (hw i hi hj he).2⟩, fun i hi => (hw i hi (by omega) (by omega)).1⟩
+
+/-- The endpoint list reconstructed by the receiver, in signature order. -/
+theorem verified_endpoints {α : Type} [DecidableEq α] {f : Nat → α → α} {top : Nat}
+    {ends : List α} {x : List Nat} {sig : List α} (h : verifyChains f top ends x sig = true) :
+    sig.mapIdx (fun i a => iter (f i) (top - x.getD i 0) a) = ends := by
+  obtain ⟨⟨hx, hs, hw⟩, _⟩ := verifyChains_sound h
+  apply List.ext_getElem (by simp [hs])
+  intro i hi he
+  have hxi : i < x.length := by omega
+  simp only [List.getElem_mapIdx, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hxi, Option.getD_some]
+  exact hw i hxi (by omega) he
+
 /-! ## Counting codewords -/
 
 theorem mem_words {D q : Nat} {w : List Nat} : w ∈ words D q ↔ w.length = q ∧ ∀ v ∈ w, v < D := by

@@ -1126,6 +1126,40 @@ theorem row_points_on (p : Nat) (hp : 5400 < p) (hinj : ∀ a b : Nat, a < p →
   rw [hraw, sub_one_zero, one_mul, rowDefectW_kron hT hfix hG β hr] at h
   exact decide_eq_true (LawfulCommRing.eq_of_sub_eq_zero h)
 
+
+/-- Check the call header, alternating round rows, constants and output
+row. A later call must have space for its predecessor state. -/
+def checkDuplexCall (rows : Nat → HashRow) (s len : Nat) (first : Bool) : Bool :=
+  decide ((rows s).kind = if first then HashKind.first else HashKind.absorb) &&
+  decide ((rows s).len = len) && decide ((rows (s + 1)).kind = HashKind.theta0) &&
+  decide ((rows (s + 2)).kind = HashKind.sigma0) &&
+  ((List.range 11).all fun j => decide ((rows (s + 2 * j + 3)).kind = HashKind.theta)) &&
+  ((List.range 11).all fun j => decide ((rows (s + 2 * j + 4)).kind = HashKind.sigma)) &&
+  decide ((rows (s + 25)).kind = HashKind.out) &&
+  ((List.range 12).all fun j => decide ((rows (s + 2 * j + 3)).kappa = (rc12.getD j 0).toNat)) &&
+  decide (first = false → 2 ≤ s) && (rows s).fin &&
+  decide ((rows s).dom = Duplex.domain) && decide (len ≤ 16)
+
+theorem duplexCall_of_check {s len : Nat} {first : Bool} (h : checkDuplexCall Q s len first = true) :
+    IsDuplexCall Q s len first := by
+  simp only [checkDuplexCall, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, and_assoc] at h
+  obtain ⟨a,b,c,d,e,f,g,j,i,fin,dom,hl⟩ := h
+  exact ⟨⟨a,b,c,d,e,f,g,j,i⟩,fin,dom,hl⟩
+
+def checkChain (rows : Nat → HashRow) (s0 : Nat) (lens : List Nat) : Bool :=
+  (List.range lens.length).all fun i =>
+    checkDuplexCall rows (s0 + 27 * i) (lens.getD i 0) (decide (i = 0))
+
+theorem chain_of_check {s0 : Nat} {lens : List Nat} (h : checkChain Q s0 lens = true) :
+    IsChain Q s0 lens :=
+  fun i hi => duplexCall_of_check (List.all_eq_true.mp h i (List.mem_range.mpr hi))
+
+theorem draw_of_checked_chain (hH : Hashed k Q T) (s0 : Nat) (lens : List Nat) (hc : checkChain Q s0 lens = true) (n : Nat) (hn : n < lens.length)
+    (hfit : s0 + 27 * n + 25 < 2 ^ k) {d : Duplex.Duplex} (hd : Duplex.Reachable d)
+    (hcalls : (Duplex.drawCall d).calls = chainWords T s0 lens (n + 1)) :
+    (Duplex.draw d).1 = wordU T (32 * (s0 + 27 * n + 25) + (Duplex.drawCall d).pos) ∧ (Duplex.drawCall d).pos < 17 :=
+  draw_of_hashed hH s0 lens (chain_of_check hc) n hn hfit hd hcalls
+
 end Sponge
 
 #assert_std_axioms call_eq_xorRate callBlock_bit wordAt_output lambda_points absorb_state first_state perm_rows hashed_of_defects call_of_hashed

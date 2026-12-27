@@ -376,6 +376,30 @@ theorem foldAll_chain (row : Nat → F) (bs : List (ChainBlock F)) (rs : List F)
     foldAll rs (chainVal row bs) i = lsum bs fun b => foldAll rs (blockVal row b) i :=
   foldAll_lsum _ bs rs i
 
+
+def ChainBlock.digitsOk (b : ChainBlock F) (L : Nat) : Bool :=
+  b.low.all (fun lo => decide (lo.length = b.lowLen)) &&
+  b.high.all (fun hi => decide (hi.length + b.lowLen = L))
+
+theorem ChainBlock.ok_of_digits {b : ChainBlock F} {L : Nat} (h : b.digitsOk L = true) : b.Ok L := by
+  simpa only [ChainBlock.digitsOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, ChainBlock.Ok] using h
+
+/-- Select the low or high fold only after validating the digit lengths. -/
+theorem foldAll_checked (row : Nat → F) (b : ChainBlock F) (L : Nat) (h : b.digitsOk L = true)
+    (rs : List F) (hL : rs.length ≤ L) (i : Nat) :
+    foldAll rs (blockVal row b) i =
+      if b.lowLen ≤ rs.length then
+        lsum b.high fun hi => dotRow row (runD (hi.drop (rs.length - b.lowLen)) i
+          (foldD (hi.take (rs.length - b.lowLen)) (rs.drop b.lowLen)
+            (vsum b.low fun lo => foldD lo (rs.take b.lowLen) unit0)))
+      else
+        lsum b.high fun hi => dotRow row (runD hi (i / 2 ^ (b.lowLen - rs.length))
+          (vsum b.low fun lo => runD (lo.drop rs.length) (i % 2 ^ (b.lowLen - rs.length))
+            (foldD (lo.take rs.length) rs unit0))) := by
+  split
+  · exact foldAll_block_ge row b L (ChainBlock.ok_of_digits h) rs (by assumption) hL i
+  · exact foldAll_block_lt row b L (ChainBlock.ok_of_digits h) rs (by omega) i
+
 end generic
 
 

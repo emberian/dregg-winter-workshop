@@ -614,6 +614,26 @@ theorem batched_eq (u : List R) (hu : u.length = I.a1) (hw : V.WordsOk I P u)
     · rw [← hl p hp t ht']
       exact mle_sub _ _ _
 
+
+/-- Re-evaluate the public orthogonality columns at the three points
+drawn from this transcript. Word and link openings are separate. -/
+def checkOrthL (u : List R) : Bool :=
+  (List.range (nwide I.cs)).all fun p =>
+    decide (oL I P u p =
+      mle (fun j => mul (colPt I.cs I.C p (rho I u) j) (colPt I.cs I.C p (sigma I u) j)) (rp I u))
+
+theorem orthL_of_check (u : List R) (h : checkOrthL I P u = true) : OrthLOk I P u := by
+  simpa only [checkOrthL, List.all_eq_true, List.mem_range, decide_eq_true_eq, OrthLOk] using h
+
+theorem batched_eq_of_check (u : List R) (hu : u.length = I.a1) (hw : V.WordsOk I P u)
+    (hL : checkOrthL I P u = true) (hl : V.LinksOk I P u) :
+    linComb (mle (I.data.pad I.data.RD) (u.take (I.τ + (I.cs.sum + I.cs.sum))))
+        (I.data.tabs.map (fun v => mle v (u.take (I.τ + (I.cs.sum + I.cs.sum)))))
+        (u.drop (I.τ + (I.cs.sum + I.cs.sum)))
+      = sub (V.claim1 I P u) (cubeSum (mainTermsW I.cs (V.rp I u) (V.rho I u) (V.sigma I u)
+          (V.batch I u) I.C I.data.vt) (I.cs.sum + I.τ)) :=
+  batched_eq I P u hu hw (orthL_of_check I P u hL) hl
+
 end Batched
 
 end V

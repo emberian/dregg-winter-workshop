@@ -83,6 +83,20 @@ theorem wiring_leaf [Permutation] (L : LeafLay) (A : AbsLay) (w : UInt64 → UIn
       (wiring_atEnv d seg L w bw nB (zeroRow_spec ps hd hone _ hz)) bw nB h hc,
     drawn_range L A seg _ d0 (LeafInv.wiring_draws w bw nB) ht⟩
 
+theorem wiring_leaf_of_port [Permutation] (L : LeafLay) (A : AbsLay) (w : UInt64 → UInt64) (bw nB : UInt64)
+    (maxT n0 : Nat) (d0 : Dsig.Emit.Duplex.Duplex)
+    (hz : AllHold (d := d) (w := seg) (ps := ps) [zeroRow L.zSlot])
+    (h : AllHold (d := d) (w := seg) (ps := ps)
+      (WiringCRecvRows.receiveRows w bw nB (wiringInp L w bw nB) maxT n0).rows.toList)
+    (hc : AllHold (d := d) (w := seg) (ps := ps)
+      (WiringCRecvRows.receiveChecks w bw nB (wiringInp L w bw nB) maxT n0).toList)
+    (d1 : Dsig.Emit.Duplex.Duplex)
+    (ht : replayPort L A seg (WiringCRecvRecord.recordedEvents w bw nB) d0 = some d1) :
+    (@WiringCRecvRecord.modelRun F (lawful F) (wiringEnv d seg L w bw nB) bw nB).ok = true ∧
+      (run (schedule L A seg (WiringCRecvRecord.recordedEvents w bw nB)) d0).1 =
+        (List.range (draws (WiringCRecvRecord.recordedEvents w bw nB))).flatMap fun e => limbs seg (L.drawSlot e) :=
+  wiring_leaf ps hd hone L A w bw nB maxT n0 d0 hz h hc (transcript_of_port ht).1
+
 /-- **The wiring leaf's outputs**: output register `k` holds the model run's `k`-th block value. -/
 theorem wiring_out (L : LeafLay) (w : UInt64 → UInt64) (bw nB : UInt64) (maxT n0 : Nat)
     (hz : AllHold (d := d) (w := seg) (ps := ps) [zeroRow L.zSlot])

@@ -179,4 +179,35 @@ theorem hiding_absorbs_pub (E : FlatCHidModel.HFlatEnv F) (b : Nat → F)
 #assert_std_axioms stmtAt_of_binding binding_stmtAt transparent_binding_stmtAt hiding_binding_stmtAt
   transparent_absorbs_pub hiding_absorbs_pub
 
+
+/-- Compare the length word and the entire binding slice against the
+encoded statement before interpreting a public word at its offset. -/
+def checkBinding (E : FlatEnv F) (ws : List UInt64) : Bool :=
+  decide ((E.w 1).toNat = ws.length) &&
+    (List.range ws.length).all fun i => decide (E.w (3 + UInt64.ofNat i) = ws.getD i 0)
+
+theorem binding_of_check {E : FlatEnv F} {ws : List UInt64}
+    (h : checkBinding E ws = true) : BindingIs E ws := by
+  simpa only [checkBinding, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    List.mem_range, BindingIs] using h
+
+theorem checked_transparent_absorbs_pub (E : FlatEnv F) (hw : FlatC.wordsOk (MTk E) = true)
+    (ttag : List UInt8) (desc lay : List UInt64) (digest : List UInt8) (hd : digest.length = 50)
+    (pub : List UInt64) (ctx : List UInt8) (root : List UInt64)
+    (h : checkBinding E (transparentBinding ttag desc lay digest pub ctx root) = true) (i : Nat) (hi : i < pub.length) :
+    (FlatC.verify (T := MTk E) FlatSt.init).log[transparentOffset ttag desc lay + 8 + i]? =
+      some (.absorb pub[i]) :=
+  transparent_absorbs_pub E hw ttag desc lay digest hd pub ctx root (binding_of_check h) i hi
+
+theorem checked_hiding_absorbs_pub (E : FlatCHidModel.HFlatEnv F) (b : Nat → F)
+    (hw : FlatC.wordsOk (FlatCHidModel.HTk E b) = true) (h2 : E.w 0 = 2)
+    (htag mtag : List UInt8) (plan : List UInt64) (rows pad masks : UInt64) (shapes lay : List UInt64)
+    (digest : List UInt8) (hd : digest.length = 50) (pub : List UInt64) (ctx : List UInt8)
+    (profile : UInt64) (root : List UInt64)
+    (h : checkBinding (E.clear b) (hidingBinding htag mtag plan rows pad masks shapes lay digest pub ctx profile root) = true)
+    (i : Nat) (hi : i < pub.length) :
+    (FlatC.verify (T := FlatCHidModel.HTk E b) FlatCHidModel.HFlatSt.init).log[
+        hidingOffset htag mtag plan shapes lay + 8 + i]? = some (.absorb pub[i]) :=
+  hiding_absorbs_pub E b hw h2 htag mtag plan rows pad masks shapes lay digest hd pub ctx profile root (binding_of_check h) i hi
+
 end Dsig.Verifier.FlatCStmt

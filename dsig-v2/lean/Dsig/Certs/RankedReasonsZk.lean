@@ -1993,4 +1993,18 @@ theorem bushelGrant_defeasible_authorization :
   have hG : gamma (bushelGrantProg true) (fun a => a == 0 || a == 1 || a == 2) 2 = false := by decide
   simp [hG] at hEq
 
+
+def checkAndRow (a b c : Word64) : Bool := decide ((a &&& b) = c)
+
+theorem andRow_of_check {a b c : Word64} (h : checkAndRow a b c = true) : WordAndRowSat a b c :=
+  (bitvec_xor_eq_zero_iff _ _).mpr (of_decide_eq_true h)
+
+/-- Read the borrow word and result from the two checked rows. -/
+theorem checked_ltu64 {x y c res : Word64}
+    (h : (checkAndRow (x ^^^ y) (y ^^^ (c <<< 1)) ((c <<< 1) ^^^ c) &&
+      checkAndRow 0#64 0#64 (res ^^^ (c >>> 63))) = true) :
+    res = if x.toNat < y.toNat then 1#64 else 0#64 := by
+  obtain ⟨hb, hr⟩ := Bool.and_eq_true_iff.mp h
+  exact ltu64Gadget_sound (x := x) (y := y) (c := c) ⟨andRow_of_check hb, andRow_of_check hr⟩
+
 end Dsig.Certs.RankedReasonsZk

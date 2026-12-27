@@ -1993,4 +1993,28 @@ info: [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.checkDarkFbaCert_sound | axi
   fp61_three_share_reduction_exact
 ]
 
+
+/-- Validate a candidate fractional allocation before comparing its surplus
+with that of the certified clearing. -/
+def checkFractional (orders : List FbaOrder) (fills : List Rat) : Bool :=
+  decide (fills.length = orders.length) &&
+    ((List.finRange orders.length).all fun i =>
+      match fills[i.val]? with
+      | none => false
+      | some x => decide ((0 : Rat) ≤ x ∧ x ≤ (orders[i.val].qty : Rat))) &&
+    decide (netBalanceRat orders fills = 0)
+
+theorem feasible_of_check {orders : List FbaOrder} {fills : List Rat}
+    (h : checkFractional orders fills = true) : FeasibleRat orders fills := by
+  simp only [checkFractional, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  refine ⟨h.1.1, ?_, h.2⟩
+  intro i hi hf
+  have ht := h.1.2 ⟨i, hi⟩ (List.mem_finRange _)
+  simpa [List.getElem?_eq_getElem hf] using ht
+
+theorem checked_surplus (cert : DarkFbaCert) (h : checkDarkFbaCert cert = true) (fills : List Rat)
+    (hf : checkFractional cert.orders fills = true) :
+    primalSurplusRat cert.orders fills ≤ (primalSurplus cert.orders cert.fills : Rat) :=
+  (checkDarkFbaCert_sound cert h).2.2.2.2.2.1 fills (feasible_of_check hf)
+
 end Dsig.DarkCoord.DarkFbaSound

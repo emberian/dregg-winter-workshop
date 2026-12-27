@@ -1936,6 +1936,33 @@ theorem binaryRouter_reduce_complete (h2 : Char2 R) (hfit : C.Fits) (n : Nat) (B
   · rw [List.length_append, hp, ht]; rfl
   · rwa [List.drop_left' hp]
 
+
+/-- Only one-hot coordinates enter the cubic identity. Bit selectors
+consume a coordinate but have no root restriction. -/
+def checkDigits : List Selector → List R → Bool
+  | [], _ => true
+  | .oneHot _ v :: ds, h =>
+    (h.take v).all (fun x => decide (cyc x ≠ zero)) && checkDigits ds (h.drop v)
+  | .bit _ :: ds, h => checkDigits ds (h.drop 1)
+
+theorem regular_of_checkDigits (ds : List Selector) (h : List R)
+    (hok : checkDigits ds h = true) : DigitsRegular ds h := by
+  induction ds generalizing h with
+  | nil => trivial
+  | cons d ds ih =>
+    cases d with
+    | bit _ => exact ih _ hok
+    | oneHot _ v =>
+      simp only [checkDigits, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hok
+      exact ⟨hok.1, ih _ hok.2⟩
+
+theorem reduce_complete_checked (h2 : Char2 R) (hfit : C.Fits) (n : Nat) (B : Nat → Bool)
+    (hok : ∀ j, j < 2 ^ n → C.LaneOk R (C.lane B j)) (pre t : List R) (hp : pre.length = 6 + n)
+    (ht : t.length = (C.srcVars + C.routing.indexVars) + (oneHots C.selectors + n))
+    (hr : checkDigits C.selectors ((t.take (C.srcVars + C.routing.indexVars)).drop C.srcVars) = true) :
+    C.reduces B (honest C B n) pre t = true :=
+  binaryRouter_reduce_complete C h2 hfit n B hok pre t hp ht (regular_of_checkDigits _ _ hr)
+
 end Complete
 
 /-! ## 13. The words -/

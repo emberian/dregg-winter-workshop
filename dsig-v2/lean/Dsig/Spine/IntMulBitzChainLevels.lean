@@ -200,6 +200,18 @@ def LevelOK (LP : LevelPlan) (bits : Nat) : Prop :=
   LP.r0 + LP.off LP.t ≤ P.n ∧ 0 < LP.W ∧ LP.W ≤ bits ∧ 0 < P.slots ∧
     2 ^ LP.r0 * P.slots * q ≤ 2 ^ bits ∧ ∀ l, l < LP.t → LP.W * 2 ^ LP.eAt l * q ≤ 2 ^ bits
 
+/-- Validate all column widths, including the first level which uses
+the plan's actual slot count rather than the subsequent fixed width. -/
+def checkLevels (LP : LevelPlan) (bits : Nat) : Bool :=
+  decide (LP.r0 + LP.off LP.t ≤ P.n) && decide (0 < LP.W) && decide (LP.W ≤ bits) &&
+  decide (0 < P.slots) && decide (2 ^ LP.r0 * P.slots * q ≤ 2 ^ bits) &&
+  (List.range LP.t).all fun l => decide (LP.W * 2 ^ LP.eAt l * q ≤ 2 ^ bits)
+
+theorem levelOK_of_check {LP : LevelPlan} {bits : Nat}
+    (h : P.checkLevels LP bits = true) : P.LevelOK LP bits := by
+  simpa only [checkLevels, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq,
+    LevelOK, and_assoc] using h
+
 variable (LP : LevelPlan) (seg : Nat → BitVec 64) (ρ' : List Q) (lam : Q) (A : Aux)
 
 /-- Level 0's row weight `(eq(ρ_lo, lo) λ^v 2^s).val` for `y = lo + 2^r0 σ`, slot `σ = (v, s)`. -/
@@ -491,6 +503,26 @@ theorem aux_sound {E : Type} [LawfulIntegralDomain E] {g : E} {bits : Nat} (hb :
     rw [← hq]
     exact P.lev0_bridge LP seg _ _ _ hρ (by omega)
   · cases hc
+
+theorem checked_aux_sound {E : Type} [LawfulIntegralDomain E] {g : E} {bits : Nat} (hb : 0 < bits)
+    (h : HasOrder g (order bits)) (hOK : P.checkLevels LP bits = true) (decAux : List C → Aux)
+    (x : V C × Q) (msg : List C) (z : (V C × Q) × Aux) (hc : P.auxCheck φ LP bits decAux x msg = some z)
+    (hok : P.okV x.1 = true)
+    (hroot : ∀ l, l < LP.t → ∀ j, j < (P.levOf seg φ LP z l).C →
+      leafProd (fun y => (P.levOf seg φ LP z l).x y j) (fun y => npow g ((P.levOf seg φ LP z l).a y))
+        (P.levOf seg φ LP z l).Y
+      = leafProd (fun h => z.2.bits l h j) (fun h => npow g (2 ^ h)) LP.W)
+    (hpar : ∀ l, l < LP.t → ∀ j, j < (P.levOf seg φ LP z l).C →
+      colSum (fun y => (P.levOf seg φ LP z l).a y % 2) (P.levOf seg φ LP z l).x (P.levOf seg φ LP z l).Y j % 2
+        = if z.2.bits l 0 j then 1 else 0)
+    (htroot : ∀ j, j < (P.levOf seg φ LP z LP.t).C →
+      leafProd (fun y => (P.levOf seg φ LP z LP.t).x y j) (fun y => npow g ((P.levOf seg φ LP z LP.t).a y))
+        (P.levOf seg φ LP z LP.t).Y = npow g (z.2.T j))
+    (htpar : ∀ j, j < (P.levOf seg φ LP z LP.t).C →
+      colSum (fun y => (P.levOf seg φ LP z LP.t).a y % 2) (P.levOf seg φ LP z LP.t).x
+        (P.levOf seg φ LP z LP.t).Y j % 2 = z.2.T j % 2) :
+    P.frontOut seg φ x = true :=
+  P.aux_sound seg φ LP hb h (P.levelOK_of_check hOK) decAux x msg z hc hok hroot hpar htroot htpar
 
 end Dsig.Spine.IntMulSound.Plan
 

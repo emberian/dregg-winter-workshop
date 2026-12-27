@@ -118,6 +118,22 @@ theorem fold_public_matrix_claims_complete (n : Nat) (M : List Bool → R) (α :
   congr 1
   exact List.map_congr_left fun c hc => hok c hc
 
+
+/-- Settle a vector of deferred openings directly against a public matrix. -/
+def checkPublic [DecidableEq R] (n : Nat) (M : List Bool → R) (claims : List (PublicMatrixClaim R)) : Bool :=
+  claims.all fun c => decide (c.1.length = n) && decide (mle c.1 M = c.2)
+
+theorem holds_of_checkPublic [DecidableEq R] {n : Nat} {M : List Bool → R}
+    {claims : List (PublicMatrixClaim R)} (h : checkPublic n M claims = true) :
+    ∀ c ∈ claims, c.1.length = n ∧ c.Holds M := by
+  simpa only [checkPublic, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq, PublicMatrixClaim.Holds] using h
+
+theorem checked_foldSum [DecidableEq R] {n : Nat} {M : List Bool → R} (α : R)
+    {claims : List (PublicMatrixClaim R)} (h : checkPublic n M claims = true) :
+    foldSum n M α claims = rlc α (claims.map Prod.snd) :=
+  fold_public_matrix_claims_complete n M α claims (fun c hc => (holds_of_checkPublic h c hc).1)
+    (fun c hc => (holds_of_checkPublic h c hc).2)
+
 end Algebra
 
 /-! ## Soundness -/

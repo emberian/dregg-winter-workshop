@@ -1,3 +1,4 @@
+import Dsig.Verifier.FlatCDraws
 import Dsig.Verifier.FlatCModel
 
 /-! # The compiled flat sequence, with the trust in Rust named
@@ -331,6 +332,32 @@ theorem accepts {t0 : UInt64} (hs : OpsSound cx E A t0) (hok : A.ok = true) :
   rcases Nat.lt_or_ge p (FlatC.verify (T := MTk E) FlatSt.init).claims.length with hlt | hge
   · exact i2 p hlt
   · rw [List.getElem?_eq_none (by omega), List.getElem?_eq_none hge]
+
+
+open Dsig.Emit.Duplex (Permutation Duplex)
+open Dsig.Verifier.FlatCDraws
+
+/-- Replay the recorded absorbs and check all the words returned by draws.
+The log is an argument so the replay can run on an actual recording. -/
+def replayLog [Permutation] (lim : Limbs F) (log : List (TOp F)) (d0 : Duplex) : Bool :=
+  decide ((Dsig.Emit.Duplex.run (log.flatMap (toOps lim)) d0).1 = log.flatMap (drawnWords lim))
+
+theorem accepts_of_replay [Permutation] {t0 : UInt64} (hs : OpsSound cx E A t0)
+    (hok : A.ok = true) (hl : E.lim.Lawful) (d0 : Duplex)
+    (h : replayLog E.lim (FlatC.verify (T := MTk E) FlatSt.init).log d0 = true) :
+    Accepts E d0 :=
+  ⟨(accepts cx E A hs hok).1, (fsHolds_iff_run _ hl _ _).1.mpr (of_decide_eq_true h)⟩
+
+theorem replayed_runs [Permutation] {t0 : UInt64} (hs : OpsSound cx E A t0)
+    (hok : A.ok = true) (hl : E.lim.Lawful) (d0 : Duplex)
+    (h : replayLog E.lim (FlatC.verify (T := MTk E) FlatSt.init).log d0 = true)
+    (hw : FlatC.wordsOk (MTk E) = true) :
+    ∀ k (hk : k < (runs E).length),
+      ((runs E)[k]).out.ok = true ∧
+      FsHolds E.lim ((runs E)[k]).log (before E d0 k) ∧
+      ∃ k' kind a b, ((runs E)[k]).out = runOf E k' kind a b ∧
+        (kind ≠ 2 → ((runs E)[k]).out.ch = fsDraws E.lim ((runs E)[k]).log (before E d0 k)) :=
+  accepts_runs E d0 hw (accepts_of_replay cx E A hs hok hl d0 h)
 
 end pair
 

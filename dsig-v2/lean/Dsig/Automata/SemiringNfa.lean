@@ -925,4 +925,60 @@ theorem falsifier_raw_only_misses_phase1_b64_leak_while_encoding_aware_catches :
     [0x73, 0x6b, 0x5f, 0x6c, 0x69, 0x76, 0x65, 0x5f, 0x39, 0x39] List.mem_cons_self (by decide)
   exact hS.2.2.2.2.1 (by decide) b64Std (Or.inl rfl) true [0x58] [0x59] (occursIn_refl _)
 
+
+private theorem containsBytes_complete {k out : List UInt8} (h : OccursIn k out) :
+    containsBytes k out = true := by
+  obtain ⟨pre, suf, rfl⟩ := h
+  have hp : hasPrefix k (k ++ suf) = true := by
+    induction k with
+    | nil => rfl
+    | cons a xs ih => simp [hasPrefix, ih]
+  induction pre with
+  | nil =>
+    simp only [List.nil_append]
+    cases e : k ++ suf with
+    | nil =>
+      have := (List.append_eq_nil_iff.mp e).1
+      simp [this, containsBytes]
+    | cons x xs => rw [e] at hp; simp [containsBytes, hp]
+  | cons x xs ih => simp only [List.cons_append, containsBytes, ih, Bool.or_true]
+
+/-- Scan emitted bytes and verify the absence certificate for their classification. -/
+def guardOutput {σ n : Nat} (secrets : List (List UInt8)) (c st : Nat)
+    (A : Nfa (Fin σ) n) (classify : UInt8 → Fin σ) (out : List UInt8)
+    (start : BitVec n) (rows : List (BitVec n)) : Bool :=
+  checkNfaUpperSubset A (out.map classify) start rows &&
+  secrets.all fun s => (leakVariants s).all fun v =>
+    (overlappingChunks c st v).all fun k => !containsBytes k out
+
+theorem guardOutput_sound {σ n : Nat} {secrets : List (List UInt8)} {c st : Nat}
+    {A : Nfa (Fin σ) n} {classify : UInt8 → Fin σ} {out : List UInt8}
+    {start : BitVec n} {rows : List (BitVec n)}
+    (h : guardOutput secrets c st A classify out start rows = true) :
+    EncodingAwareNonExfil secrets c st A classify out := by
+  simp only [guardOutput, Bool.and_eq_true, List.all_eq_true] at h
+  refine ⟨?_, nfaUpperSubset_implies_absent h.1⟩
+  intro s hs v hv k hk ho
+  have := h.2 s hs v hv k hk
+  simp [containsBytes_complete ho] at this
+
+theorem guarded_output_absent {σ n : Nat} {secrets : List (List UInt8)} {c st : Nat}
+    (hst : 1 ≤ st) (hc : st ≤ c)
+    {A : Nfa (Fin σ) n} {classify : UInt8 → Fin σ} {out : List UInt8}
+    {start : BitVec n} {rows : List (BitVec n)}
+    (h : guardOutput secrets c st A classify out start rows = true) :
+    (∀ s ∈ secrets, s ≠ [] →
+      ¬ OccursIn s out ∧
+      (∀ sub, OccursIn sub s → min s.length (c + st - 1) ≤ sub.length → ¬ OccursIn sub out) ∧
+      ¬ OccursIn (encodeHexLower s) out ∧
+      ¬ OccursIn (encodeHexUpper s) out ∧
+      (5 ≤ s.length → ∀ tbl, (tbl = b64Std ∨ tbl = b64Url) → ∀ pad pre suf,
+        ¬ OccursIn (encodeB64Full tbl pad (pre ++ s ++ suf)) out) ∧
+      ¬ OccursIn (encodePercentUpper s) out ∧
+      ¬ OccursIn (encodePercentLower s) out ∧
+      ¬ OccursIn (encodeJsonUnicodeLower s) out ∧
+      ¬ OccursIn (encodeJsonUnicodeUpper s) out) ∧
+    ¬ A.Lang (out.map classify) :=
+  encodingAwareNonExfil_sound hst hc (guardOutput_sound h)
+
 end Dsig.Automata

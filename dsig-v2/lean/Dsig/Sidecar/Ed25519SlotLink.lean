@@ -52,6 +52,10 @@ def CopyPlaced (c : QCircuit p) (isz lb lc L n ls le : Nat) (V input : Nat → F
   ∀ ρ ∈ regions isz lb n lc L, ∀ cc u, cc < 2 ^ ρ.m → u < 2 ^ ρ.e → ls ≤ ρ.lo + u → ρ.lo + u < le →
     V (ρ.base + u + 2 ^ ρ.e * cc) = sblock c c.lgStride (ρ.c0 + cc) input (ρ.lo + u)
 
+theorem copyPlaced_of_layout {c : QCircuit p} {isz lb lc L n ls le : Nat} {V input : Nat → Fin p}
+    (h : checkPlacement c isz lb lc L n V input = true) : CopyPlaced c isz lb lc L n ls le V input :=
+  fun r hr i u hi hu _ _ => checkPlacement_sound h r hr i hi u hu
+
 variable {G : Type} [Lean.Grind.Field G] [DecidableEq G] [Lean.Grind.IsCharP G 2] (R : BitRep G)
 
 /-- **The parity link's three counted events** (`link_claim_sound`): the MAC challenge `A`, the
@@ -322,6 +326,29 @@ theorem key_vals (Nk : Nat) (inK : Nat → Fin p) (aB : Nat → Nat)
     rw [hL _ hd (1 + 256 * 1 + t) (by omega) (by omega), keyBits,
       show 1 + 256 * 1 + t - 1 = 256 * 1 + t by omega, (e 1 t (by decide) ht).1, (e 1 t (by decide) ht).2, hj2]
     rfl
+
+
+theorem copy_link_checked_layout (univ : List G) (hnd : univ.Nodup) (univK : List (Fin p)) (hndK : univK.Nodup)
+    (c : QCircuit p) (isz lb lc L n Rn ls le : Nat) (hk7 : 7 ≤ lb + lc)
+    (hk17 : lb + lc ≤ 24) (hin : isz ≤ 2 ^ lb) (hfit : isz * n < 2 ^ L) (hn : n ≤ 2 ^ lc)
+    (hle : le ≤ isz)
+    (A : List (List G)) (hA : A ∈ prodN (prodN univ (lb + lc - 7 + 1)) Rn)
+    (γ : List (Fin p)) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : Fin p) (hγ' : γ' ∈ univK)
+    {input : Nat → Fin p}
+    (hbits : ∀ i, i < n → ∀ s, ls ≤ s → s < le → (sblock c c.lgStride i input s).val ≤ 1)
+    (V : Nat → Fin p) (hV : checkPlacement c isz lb lc L n V input = true) (bits : Nat → Nat → Bool)
+    (S : Nat → Nat → Nat) (hS : ∀ r c, r < Rn → c < 128 → S r c ≤ bound (lb + lc - 7))
+    (hμ : ∀ r c, r < Rn → c < 128 →
+      S r c % 2 = (R.bit (macL (A.getD r []) (R.blocks (linkBitOf lb n ls le bits)) 0) c).toNat)
+    (wG : Nat → Fin p) (cG : Fin p)
+    (hopen : lsum (List.range (2 ^ L)) (fun i =>
+        (wG i + γ' * linkWeights R A γ isz lb lc L n ls le Rn i) * V i) =
+      cG + γ' * linkValue γ S Rn) :
+    (∀ i, i < n → ∀ s, ls ≤ s → s < le → (sblock c c.lgStride i input s).val = (bits i s).toNat) ∨
+      LinkEvents R univ univK (lb + lc - 7) Rn A γ γ' isz lb lc L n ls le V
+        (slotBitOf c lb n ls le input) (linkBitOf lb n ls le bits) S wG cG :=
+  copy_link_sound R univ hnd univK hndK c isz lb lc L n Rn ls le hk7 hk17 hin hfit hn hle A hA γ hγ γ' hγ'
+    hbits V (copyPlaced_of_layout hV) bits S hS hμ wG cG hopen
 
 end Dsig.Sidecar.Ed25519SlotLink
 

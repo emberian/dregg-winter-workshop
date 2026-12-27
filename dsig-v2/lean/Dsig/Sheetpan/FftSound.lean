@@ -559,4 +559,59 @@ theorem verifies_rows (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p �
   verifies hd ho p hp seg hw hps h bv pf ch hlen hcw hr0 hrec
     (chains_of_rows hd p ch lv start t3 pf.layers 0 (p.d + bv) hrec (fun i hi => by simpa using hpl i hi))
 
+
+variable (d w ps) in
+/-- Replay the layer transcript at the parameter offsets, advancing the
+draw cursor by the actual round count and two final challenges. -/
+def checkRecording (p : Profile) (ch : Nat → F) : Nat → Nat → List (Spine.Radix4FftGkr.Layer F) → Bool
+  | _, _, [] => true
+  | l, pos, lp :: rest =>
+    let b := layerBase p l
+    decide (lp.rounds.length = p.q l) &&
+    ((List.range (p.q l)).all fun j => decide (pv d w ps (b + 8 + j) = ch (pos + j))) &&
+    decide (pv d w ps (b + 6) = ch (pos + p.q l)) &&
+    decide (pv d w ps (b + 7) = ch (pos + p.q l + 1)) &&
+    decide (lp.finals = (pv d w ps (b + 2), pv d w ps (b + 3), pv d w ps (b + 4), pv d w ps (b + 5))) &&
+    checkRecording p ch (l + 1) (pos + p.q l + 2) rest
+
+theorem recorded_of_check {p : Profile} {ch : Nat → F} {l pos : Nat} {ls : List (Spine.Radix4FftGkr.Layer F)}
+    (h : checkRecording d w ps p ch l pos ls = true) : Recorded d w ps p ch l pos ls := by
+  induction ls generalizing l pos with
+  | nil => trivial
+  | cons lp rest ih =>
+    simp only [checkRecording, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq,
+      and_assoc] at h
+    exact ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.1, ih h.2.2.2.2.2⟩
+
+variable (d w ps) in
+def checkLayer (p : Profile) (lv : Nat) (start t3 : Nat → Nat) (l : Nat)
+    (lp : Spine.Radix4FftGkr.Layer F) : Bool :=
+  (Chain.deg4Rows.all fun r => (r.inst [lv, start l, p.q l, t3 l] []).checkTrace d 3 w) &&
+  decide (ps.getD (layerBase p l) 0 = start l * 8) &&
+  decide (ps.getD (layerBase p l + 1) 0 = (start l + p.q l) * 8) &&
+  ((List.range (p.q l)).all fun j => decide (ps.getD (layerBase p l + 8 + j) 0 = (start l + j) * 8 + 5)) &&
+  decide (ChainSound.msgs d w (start l) (p.q l) = lp.rounds)
+
+theorem placed_of_check {p : Profile} {lv l : Nat} {start t3 : Nat → Nat} {lp : Spine.Radix4FftGkr.Layer F}
+    (h : checkLayer d w ps p lv start t3 l lp = true) : Placed d w ps p lv start t3 l lp := by
+  simp only [checkLayer, Bool.and_eq_true, List.all_eq_true, List.mem_range, decide_eq_true_eq, and_assoc] at h
+  exact ⟨fun r hr => Row.holds_of_check (h.1 r hr), h.2⟩
+
+theorem verify_checked_trace (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ profiles) (seg : Nat → Seg)
+    (hw : seg 0 = w) (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).checkTrace d seg = true)
+    (bv : Nat) (pf : Spine.Radix4FftGkr.Proof F) (ch : Nat → F) (hlen : pf.layers.length = p.layers)
+    (hcw : pv d w ps 5 = pf.cwVal) (hr0 : ∀ i, i < p.d → pv d w ps (7 + i) = ch i)
+    (hrec : checkRecording d w ps p ch 0 (p.d + bv) pf.layers = true)
+    (lv : Nat) (start t3 : Nat → Nat)
+    (hpl : (List.finRange pf.layers.length).all (fun i =>
+      checkLayer d w ps p lv start t3 i.val pf.layers[i.val]) = true) :
+    Spine.Radix4FftGkr.verify (emb d) (specOf p bv) ch pf = some
+      { r0 := (List.range p.d).map fun i => X d w (r0Out + i),
+        rBatch := (List.range bv).map fun k => ch (p.d + k),
+        rCoeffs := (List.range p.finalVars).map fun i => X d w (rCoeffsOut + i),
+        cwVal := X d w cwOut, coeffsVal := X d w coeffsOut } :=
+  verifies_rows hd ho p hp seg hw hps (Piece.holds_of_check h) bv pf ch hlen hcw hr0
+    (recorded_of_check hrec) lv start t3 fun i hi =>
+      placed_of_check (List.all_eq_true.mp hpl ⟨i, hi⟩ (List.mem_finRange _))
+
 end Dsig.Sheetpan.FftSound

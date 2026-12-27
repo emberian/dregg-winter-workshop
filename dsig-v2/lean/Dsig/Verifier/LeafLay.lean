@@ -230,6 +230,24 @@ theorem drawn_range [Dsig.Emit.Duplex.Permutation] (L : LeafLay) (A : AbsLay) (w
       (List.range (draws ev)).flatMap fun e => limbs w (L.drawSlot e) := by
   rw [ht, drawn_eq, hidx]
 
+
+/-- Return the duplex to the next port only if this recording agrees with
+every draw slot. Both the words and the state come from one replay. -/
+def replayPort [Dsig.Emit.Duplex.Permutation] (L : LeafLay) (A : AbsLay) (w : Seg)
+    (ev : List TEv) (d0 : Dsig.Emit.Duplex.Duplex) : Option Dsig.Emit.Duplex.Duplex :=
+  let r := Dsig.Emit.Duplex.run (schedule L A w ev) d0
+  if r.1 = drawn L w ev then some r.2 else none
+
+theorem transcript_of_port [Dsig.Emit.Duplex.Permutation] {L : LeafLay} {A : AbsLay}
+    {w : Seg} {ev : List TEv} {d0 d1 : Dsig.Emit.Duplex.Duplex}
+    (h : replayPort L A w ev d0 = some d1) :
+    TranscriptHolds L A w ev d0 ∧ (Dsig.Emit.Duplex.run (schedule L A w ev) d0).2 = d1 := by
+  unfold replayPort at h
+  dsimp only at h
+  split at h
+  · exact ⟨by assumption, Option.some.inj h⟩
+  · contradiction
+
 #assert_std_axioms logged_lt zeroRow_spec chSlot_at recv_at drawn_eq drawn_range inv_recv inv_draw
 
 end Dsig.Verifier.LeafLay

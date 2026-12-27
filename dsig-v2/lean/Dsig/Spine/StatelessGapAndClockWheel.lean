@@ -1699,6 +1699,33 @@ theorem clock_wheel_u64_tick_exact {α : Type} (ws : WheelState α) :
   · intro h; simp [wheelTickU64, h]
   · intro h; simp [wheelTickU64, Nat.not_lt.mpr h]
 
+
+/-- Reject absent slots and both endpoints before updating the gap tree. -/
+def splitGap? (leaves : List GapLeaf) (idx nf : Nat) : Option (List GapLeaf) :=
+  match leaves[idx]? with
+  | none => none
+  | some g => if g.lo < nf ∧ nf < g.hi then some (applyGapSplit leaves idx nf) else none
+
+theorem valid_of_splitGap {leaves next : List GapLeaf} {idx nf : Nat}
+    (h : splitGap? leaves idx nf = some next) :
+    ValidGapSplit leaves idx nf ∧ applyGapSplit leaves idx nf = next := by
+  by_cases hi : idx < leaves.length
+  · simp only [splitGap?, List.getElem?_eq_getElem hi] at h
+    split at h
+    · exact ⟨⟨hi, by assumption⟩, Option.some.inj h⟩
+    · contradiction
+  · simp [splitGap?, List.getElem?_eq_none (Nat.le_of_not_gt hi)] at h
+
+theorem splitGap_partition {MAX : Nat} {leaves next : List GapLeaf} {spent : List Nat}
+    (hp : PartitionsDomain MAX leaves spent) {idx nf : Nat} (h : splitGap? leaves idx nf = some next) :
+    nf ∉ spent ∧ PartitionsDomain MAX next (spent ++ [nf]) := by
+  obtain ⟨hv, rfl⟩ := valid_of_splitGap h
+  refine ⟨?_, applyGapSplit_preserves_partition hp hv⟩
+  obtain ⟨hi, hlo, hhi⟩ := hv
+  have hb := hp.validBounds leaves[idx] (List.getElem_mem hi)
+  exact (inSomeGap_iff_not_spent hp (nf := nf) (by omega) (by omega)).mp
+    ⟨_, List.getElem_mem hi, hlo, hhi⟩
+
 end Dsig.Spine.StatelessGapAndClockWheel
 
 #assert_std_axioms

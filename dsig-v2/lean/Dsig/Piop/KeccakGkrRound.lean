@@ -1008,6 +1008,13 @@ theorem layerLive_le_one (p Y : Nat) (rc : UInt64) (pv : Prover F) (pre : List F
   · exact Nat.zero_le _
   · split <;> simp
 
+theorem product_of_layerV {p Y : Nat} {rc : UInt64} {pv : Prover F} {pre q : List F} {c out : Claim F}
+    (h : layerV p Y rc pv pre c q = some out) : productOk p rc (pv.product pre) c := by
+  unfold layerV at h
+  split at h
+  · assumption
+  · contradiction
+
 theorem layerV_split (p Y : Nat) (rc : UInt64) (pv : Prover F) (pre : List F) (c : Claim F) (s β : F)
     (rs : List F) (hrs : rs.length = Y + 11) (hok : productOk p rc (pv.product pre) c) :
     layerV p Y rc pv pre c ([s] ++ rs ++ [β]) =
@@ -1184,6 +1191,17 @@ theorem layer_sound (h2 : add (one : F) one = zero) (S : List F) (hS : S.Nodup) 
     have := cntR_le_const S (layerLive p Y rc pv pre c f) 0 (Y + 13) [] (fun q _ => Nat.le_of_eq (hz _))
     simp at this
     simp [this]
+
+
+/-- Once a layer hands on a claim, the product phase is already settled.
+The remaining count is conditional on the actual first challenge. -/
+theorem layer_inner_of_run (h2 : add (one : F) one = zero) (S : List F) (hS : S.Nodup) (p Y : Nat)
+    (rc : UInt64) (f : Nat → Nat → Bool) (pv : Prover F) (pre : List F) (c : Claim F) (hpt : c.pt.length = Y)
+    (s : F) (rest : List F) (out : Claim F)
+    (hrun : layerV p Y rc pv pre c (s :: rest) = some out)
+    (hdead : (⟨pv.product pre⟩ : UniPoly F).eval s ≠ pkSum f (2 ^ p) Y s c.pt c.w) :
+    cntR S (layerLive p Y rc pv pre c f) [s] (Y + 12) * S.length ≤ (3 * (Y + 11) + 2) * S.length ^ (Y + 12) :=
+  layer_inner_sound h2 S hS p Y rc f pv pre c hpt (product_of_layerV hrun) s hdead
 
 end Layer
 

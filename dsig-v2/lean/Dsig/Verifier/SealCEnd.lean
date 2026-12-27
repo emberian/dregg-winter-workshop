@@ -234,17 +234,33 @@ structure FoldSound : Prop where
   word : ∀ i, R.word i = env.w i
   calls : A.ok = true → (SealC.fold (Pair R env A) (T := PairT R env A) (start A)).g
 
+/-- The completed check run relates all scratch entries to the model,
+including the length identified by the final token. -/
+theorem check_inv (hs : CheckSound R env A) (hok : A.ok = true) :
+    Inv A (SealC.check (Pair R env A) (T := PairT R env A) (start A)).t
+      (SealC.check (Model env) (⟨[], true⟩ : Tok env)) := by
+  have h := (SealC.check (Pair R env A) (T := PairT R env A) (start A)).inv (hs.calls hok)
+  rw [check_hom (sndHom R env A) (start A)] at h
+  exact h
+
 /-- **If the evaluation of the product check did not fail, the model's check accepts.** -/
 theorem check_accepts (hs : CheckSound R env A) (hok : A.ok = true) :
-    (SealC.check (Model env) (⟨[], true⟩ : Tok env)).ok = true := by
-  have h := ((SealC.check (Pair R env A) (T := PairT R env A) (start A)).inv (hs.calls hok)).2.1
-  exact (congrArg St.ok (check_hom (sndHom R env A) (start A))).symm.trans h
+    (SealC.check (Model env) (⟨[], true⟩ : Tok env)).ok = true :=
+  (check_inv R env A hs hok).2.1
+
+/-- The completed fold run relates all scratch entries to the model,
+including the length identified by the final token. -/
+theorem fold_inv (hs : FoldSound R env A) (hok : A.ok = true) :
+    Inv A (SealC.fold (Pair R env A) (T := PairT R env A) (start A)).t
+      (SealC.fold (Model env) (⟨[], true⟩ : Tok env)) := by
+  have h := (SealC.fold (Pair R env A) (T := PairT R env A) (start A)).inv (hs.calls hok)
+  rw [fold_hom (sndHom R env A) (start A)] at h
+  exact h
 
 /-- **If the evaluation of the bank fold did not fail, the model's fold accepts.** -/
 theorem fold_accepts (hs : FoldSound R env A) (hok : A.ok = true) :
-    (SealC.fold (Model env) (⟨[], true⟩ : Tok env)).ok = true := by
-  have h := ((SealC.fold (Pair R env A) (T := PairT R env A) (start A)).inv (hs.calls hok)).2.1
-  exact (congrArg St.ok (fold_hom (sndHom R env A) (start A))).symm.trans h
+    (SealC.fold (Model env) (⟨[], true⟩ : Tok env)).ok = true :=
+  (fold_inv R env A hs hok).2.1
 
 end pair
 

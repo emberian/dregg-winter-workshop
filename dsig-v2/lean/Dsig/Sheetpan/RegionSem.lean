@@ -230,4 +230,51 @@ theorem Lin.eval_canon (d : Decode F) (hd : d.Lawful) (sv : Nat) (w : Seg) (lane
   simp only [Lin.canon]
   exact h.trans p
 
+
+/-- Read active lanes, without traversing the lanes preceding the row. -/
+def Row.checkTrace [DecidableEq F] (d : Decode F) (sv : Nat) (w : Seg) (r : Row) : Bool :=
+  (List.range r.count).all fun i =>
+    let l := r.start + i
+    decide (r.a.eval d sv w l * r.b.eval d sv w l + r.c.eval d sv w l = 0)
+
+theorem Row.holds_of_check [DecidableEq F] {d : Decode F} {sv : Nat} {w : Seg} {r : Row}
+    (h : r.checkTrace d sv w = true) : r.Holds d sv w := by
+  intro l h1 h2
+  simp only [Row.checkTrace, List.all_eq_true, List.mem_range, decide_eq_true_eq] at h
+  simpa only [Nat.add_sub_of_le h1] using h (l - r.start) (by omega)
+
+def Region.checkTrace [DecidableEq F] (d : Decode F) (w : Seg) (r : Region) : Bool :=
+  r.rows.all (fun row => row.checkTrace d r.slotVars w) &&
+  (List.range (r.tailEndLane - r.tailStart)).all fun i =>
+    (List.range (2 ^ r.slotVars)).all fun s =>
+      decide (s < 64 ∧ r.packed.toNat.testBit s = true) ||
+      (List.range 3).all fun k => decide (w (((r.tailStart + i) * 2 ^ r.slotVars + s) * 8 + (5 + k)) = 0)
+
+theorem Region.holds_of_check [DecidableEq F] {d : Decode F} {w : Seg} {r : Region}
+    (h : r.checkTrace d w = true) : r.Holds d w := by
+  simp only [Region.checkTrace, Bool.and_eq_true, List.all_eq_true, List.mem_range, Bool.or_eq_true,
+    decide_eq_true_eq] at h
+  refine ⟨fun row hr => Row.holds_of_check (h.1 row hr), ?_⟩
+  intro l s hl he hs hu k hk hk'
+  have hh := (h.2 (l - r.tailStart) (by omega) s hs).resolve_left hu
+  simpa only [Nat.add_sub_of_le hl, Nat.add_sub_of_le hk] using hh (k - 5) (by omega)
+
+def Piece.checkLinks (seg : Nat → Seg) (p : Piece) : Bool :=
+  p.links.all fun l => (List.range l.count).all fun i => l.pairs.all fun pair =>
+    decide (seg l.srcSeg (l.srcBase + i * 2 ^ l.srcStride + pair.1) =
+      seg l.dstSeg (l.dstBase + i * 2 ^ l.dstStride + pair.2))
+
+theorem Piece.linked_of_check {seg : Nat → Seg} {p : Piece} (h : p.checkLinks seg = true) :
+    p.Linked seg := by
+  simpa only [Piece.Linked, Link.Holds, Piece.checkLinks, List.all_eq_true, List.mem_range,
+    decide_eq_true_eq] using h
+
+def Piece.checkTrace [DecidableEq F] (d : Decode F) (seg : Nat → Seg) (p : Piece) : Bool :=
+  p.regions.all (fun r => r.checkTrace d (seg r.seg)) && p.checkLinks seg
+
+theorem Piece.holds_of_check [DecidableEq F] {d : Decode F} {seg : Nat → Seg} {p : Piece}
+    (h : p.checkTrace d seg = true) : p.Holds d seg := by
+  obtain ⟨hr, hl⟩ := Bool.and_eq_true_iff.mp h
+  exact ⟨fun r hm => Region.holds_of_check (List.all_eq_true.mp hr r hm), Piece.linked_of_check hl⟩
+
 end Dsig.Sheetpan

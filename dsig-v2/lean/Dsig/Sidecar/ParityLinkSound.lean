@@ -500,6 +500,20 @@ end primeField
 
 /-! ## The secp256k1 sidecar -/
 
+/-- Check the same dense region map for both curves. Inspect every copy
+and slot, including the slots outside the parity interval used by GKR. -/
+def checkPlacement {q : Nat} [NeZero q] (C : QCircuit q) (isz lb lc L n : Nat)
+    (V input : Nat → Fin q) : Bool :=
+  (regions isz lb n lc L).all fun r =>
+    (List.range (2 ^ r.m)).all fun i => (List.range (2 ^ r.e)).all fun u =>
+      decide (V (r.base + u + 2 ^ r.e * i) = sblock C C.lgStride (r.c0 + i) input (r.lo + u))
+
+theorem checkPlacement_sound {q : Nat} [NeZero q] {C : QCircuit q} {isz lb lc L n : Nat}
+    {V input : Nat → Fin q} (h : checkPlacement C isz lb lc L n V input = true) :
+    ∀ r ∈ regions isz lb n lc L, ∀ i, i < 2 ^ r.m → ∀ u, u < 2 ^ r.e →
+      V (r.base + u + 2 ^ r.e * i) = sblock C C.lgStride (r.c0 + i) input (r.lo + u) := by
+  simpa only [checkPlacement, List.all_eq_true, List.mem_range, decide_eq_true_eq] using h
+
 section secp
 
 open Dsig.Sidecar.Secp256k1 Dsig.Curves.Secp256k1 Dsig.Emit.P256
@@ -518,6 +532,10 @@ the committed index of `InputLayout::slot(c, s)`: in region `ρ`, copy `c0 + c`'
 def SecpPlaced (lc L n : Nat) (V : Nat → K) (input : Nat → K) : Prop :=
   ∀ ρ ∈ regions inSize 11 n lc L, ∀ c u, c < 2 ^ ρ.m → u < 2 ^ ρ.e → 1 ≤ ρ.lo + u → ρ.lo + u < 1282 →
     V (ρ.base + u + 2 ^ ρ.e * c) = sblock circuit circuit.lgStride (ρ.c0 + c) input (ρ.lo + u)
+
+theorem secpPlaced_of_layout {lc L n : Nat} {V input : Nat → K}
+    (h : checkPlacement circuit inSize 11 lc L n V input = true) : SecpPlaced lc L n V input :=
+  fun r hr c u hc hu _ _ => checkPlacement_sound h r hr c hc u hu
 
 theorem p_eq_secpP : p = secpP := by decide
 
@@ -719,6 +737,40 @@ theorem secp256k1_link_sound_gf128 (univK : List K) (hndK : univK.Nodup)
   have := secp256k1_link_sound gf128BitRep GF2_128.elems GF2_128.nodup_elems univK hndK lc L n Rn hlc hfit hn0 hn
     A hA γ hγ γ' hγ' h hones V hV vals S hS hμ wG cG hopen
   rwa [GF2_128.length_elems, ← Nat.pow_mul] at this
+
+
+theorem secp256k1_checked_layout (univK : List K) (hndK : univK.Nodup)
+    (lc L n Rn : Nat) (hlc : lc ≤ 13) (hfit : inSize * n < 2 ^ L) (hn0 : 0 < n) (hn : n ≤ 2 ^ lc)
+    (A : List (List GF2_128)) (hA : A ∈ prodN (prodN GF2_128.elems (lc + 4 + 1)) Rn)
+    (γ : List K) (hγ : γ ∈ prodN univK (128 * Rn)) (γ' : K) (hγ' : γ' ∈ univK)
+    {input : Nat → K} (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
+    (V : Nat → K) (hV : checkPlacement circuit inSize 11 lc L n V input = true) (vals : Nat → LinkVals)
+    (S : Nat → Nat → Nat) (hS : ∀ r c, r < Rn → c < 128 → S r c ≤ bound (lc + 4))
+    (hμ : ∀ r c, r < Rn → c < 128 →
+      S r c % 2 = (gf128Bit (macL (A.getD r []) (gf128BitRep.blocks (linkBit vals n)) 0) c).toNat)
+    (wG : Nat → K) (cG : K)
+    (hopen : lsum (List.range (2 ^ L)) (fun i =>
+        (wG i + γ' * linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i) * V i) =
+      cG + γ' * linkValue γ S Rn) :
+    Linked n input vals ∨
+      (A ∈ macAgree GF2_128.elems (lc + 4) Rn (gf128BitRep.blocks (slotBit n input))
+          (gf128BitRep.blocks (linkBit vals n)) ∧
+        (macAgree GF2_128.elems (lc + 4) Rn (gf128BitRep.blocks (slotBit n input))
+          (gf128BitRep.blocks (linkBit vals n))).length ≤ ((lc + 4 + 1) * 2 ^ (128 * (lc + 4))) ^ Rn) ∨
+      (γ ∈ linAgree univK (128 * Rn) (primeSumM gf128BitRep A (slotBit n input)) (fun m => S (m / 128) (m % 128)) ∧
+        (linAgree univK (128 * Rn) (primeSumM gf128BitRep A (slotBit n input))
+          (fun m => S (m / 128) (m % 128))).length ≤ univK.length ^ (128 * Rn - 1)) ∨
+      (γ' ∈ univK.filter (fun g => decide (
+          (lsum (List.range (2 ^ L)) (fun i => wG i * V i) - cG) +
+            g * (lsum (List.range (2 ^ L)) (fun i => linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i * V i) -
+              linkValue γ S Rn) = 0)) ∧
+        (univK.filter fun g => decide (
+          (lsum (List.range (2 ^ L)) (fun i => wG i * V i) - cG) +
+            g * (lsum (List.range (2 ^ L)) (fun i => linkWeights gf128BitRep A γ inSize 11 lc L n 1 1282 Rn i * V i) -
+              linkValue γ S Rn) = 0)).length ≤ 1) :=
+  secp256k1_link_sound_gf128 univK hndK lc L n Rn hlc hfit hn0 hn A hA γ hγ γ' hγ' h hones V
+    (secpPlaced_of_layout hV) vals S hS hμ wG cG hopen
 
 end gf128secp
 

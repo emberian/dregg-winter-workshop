@@ -1801,4 +1801,21 @@ def slbcArtifacts : List (String × ByteArray) :=
     ("sheetpan_bushel_receipt_step.slbc",
       encodeSlabCircuitSlbc (sheetpanReceiptBatchCircuit pinnedBatchSize))]
 
+
+/-- Expose the batch recovered from the standalone circuit on the actual
+trace. Each next receipt is checked after absorbing the preceding one. -/
+theorem receiptBatch_of_circuit {n : Nat} {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (h : (sheetpanReceiptBatchCircuit n).Sat pubIo w) :
+    ReceiptBatchOk (w (blkBase 0 + 20)) (w (blkBase 0 + 14)) (receiptStateAt w 0) (receiptsOf w n) ∧
+    (receiptsOf w n).foldl chainAbsorb (receiptStateAt w 0) = receiptStateAt w n :=
+  (sheetpanReceiptBatchCircuit_sound n pubIo w h).2.2
+
+theorem receiptCircuit_conservation {n : Nat} {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (h : (sheetpanReceiptBatchCircuit n).Sat pubIo w) :
+    (receiptStateAt w 0).net.toNat + receiptSumIn (receiptsOf w n) =
+      (receiptStateAt w n).net.toNat + receiptSumOut (receiptsOf w n) := by
+  obtain ⟨hb, hf⟩ := receiptBatch_of_circuit h
+  have hc := receiptBatchOk_conservation _ _ _ _ hb
+  rwa [hf] at hc
+
 end Dsig.Spine.SheetpanReceiptSlabEmit
