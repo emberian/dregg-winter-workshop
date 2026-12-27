@@ -37,7 +37,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /programs/<64 hex>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
 | `GET /evm` | yes | [Earlier EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
-| `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
+| `GET /agents`, `/light/agent/<64 hex>`, `/agents/beacon/<slot>` | yes | The agents without keys, one with the proof of its account, and the opened beacon secrets of a settled slot (`opening_hex`, `missing`; when one machine deals every seed at setup, e.g. in a demo, that operator knows every draw) |
 | `GET /names`, `/names/whole`, `/names/tables` | yes | The directory of handles: its root, with the account whose state has it; all of it; the tables for private look-ups. `private` in the first says which of the two a reader should use, by the directory's size alone |
 | `GET /names/letters/<from>` | yes | Up to 64 sealed payment links in order from the given number, inclusive. Ask a member or light client that archives the batches. Continue one past the last returned number until the page is empty |
 | `POST /names/key`, `/names/ask` | yes | A reader's key for private look-ups, and one encrypted query |

@@ -14,10 +14,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::Subcommand;
+use panzk_zkvm::solana_squared::agent::book;
 use panzk_zkvm::solana_squared::agent::brain::{GIVEN, letter};
+use panzk_zkvm::solana_squared::evidence::agent_vk;
 use panzk_zkvm::solana_squared::agent::call::{Call, context};
 use panzk_zkvm::residual_membrane::{BushelMembraneSpec, canonical_dark_fba_clearing_spec, canonical_vault_caveat_spec, capture_membrane};
-use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Brain, BrainAsks, Does, Due, Letter, Mind, Move, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
+use panzk_zkvm::solana_squared::agent::{Act, Agent, Amount, Ask, AssetCap, AssetVault, Beacon, Brain, BrainAsks, Does, Due, Letter, Mind, Move, Opening, Receipt, Rule, Terms, Way, Whom, residual_mosaic_vk_digest};
 use panzk_zkvm::solana_squared::step::claims::{Claim, key_of};
 use panzk_zkvm::solana_squared::step::{LIMIT, Moves, Root, home_of, narrow, short, wide};
 use panzk_zkvm::solana_squared::{Account, Asset, Digest, NATIVE, VkAccount, net};
@@ -32,7 +34,7 @@ use crate::holder::Holder;
 use crate::wire::{AgentAct, AgentParty, BrainWire, MempoolAction};
 
 /// An agent as wallets and keepers read it, where the next batch is the ledger's slot `slot`.
-pub fn shown(k: &Root, a: &AgentKept, slot: u64) -> Value {
+pub fn shown(k: &Root, a: &AgentKept, slot: u64, beacon: &crate::beacon::Beacon) -> Value {
     let (t, s, dec) = (&a.terms, &a.agent, |n: u64| Value::String(n.to_string()));
     let at = |k: &[u8; 50]| hex::encode(&k[..32]);
     let letters = |l: &[Letter]| l.iter().map(|l| json!({ "from": at(&l.sender), "words": l.words.iter().map(|w| dec(*w)).collect::<Vec<_>>(), "fee": dec(l.fee) })).collect::<Vec<_>>();
@@ -61,25 +63,29 @@ pub fn shown(k: &Root, a: &AgentKept, slot: u64) -> Value {
     let ports = t.soon_vks.iter().map(|vk| json!({ "key": hex::encode(vk), "name": port_name(vk), "last": made(vk) }));
     // What anybody can do now to have it go on.
     let next = match &s.cut {
-        Some(c) if matches!(s.mind, Mind::Vk(_)) && slot > c.slot + t.lapse => Some("pass"),
-        // The block after the cut is there, and its draw is with the batch that is being made.
-        Some(c) if c.slot + 2 <= slot => Some("crank"),
+        Some(c) if slot > c.slot + t.lapse => Some("pass"),
+        // The slot after the cut is settled and its beacon secrets are here (or the agent uses another beacon).
+        Some(c) if c.slot + 2 <= slot && (t.beacon != *beacon.terms() || beacon.opening(c.slot + 1).is_some()) => Some("crank"),
         None if s.waits(t, slot) => Some("cut"),
         _ => None,
     };
+    let beacon_json = json!({ "depth": t.beacon.depth, "roots": t.beacon.roots.iter().map(|r| hex::encode(address_of(r))).collect::<Vec<_>>() });
+    let pays_for_brains = t.asks.map(|a| json!({ "reward": dec(a.reward), "now": dec(s.spare(t, slot)) }));
+    let cut_json = s.cut.as_ref().map(|c| json!({ "slot": dec(c.slot), "letters": letters(&c.letters), "reward": dec(c.reward), "woke": c.woke }));
+    let last_json = a.last.as_ref().map(|e| json!({
+        "episode": dec(e.number), "letters": letters(&e.letters), "reward": dec(e.reward), "woke": e.woke, "proof_bytes": e.proof, "places": e.places, "seed": hex::encode(e.outcome.seed),
+        "done": e.outcome.acts.iter().map(act).collect::<Vec<_>>(), "refused": e.outcome.refused.iter().map(act).collect::<Vec<_>>(),
+    }));
+    let next_mind = s.next.map(|(d, from)| json!({ "mind": hex::encode(d), "from_slot": dec(from) }));
     json!({
         "address": hex::encode(address_of(k)), "terms_hex": hex::encode(t.to_bytes()), "agent_hex": hex::encode(s.to_bytes()), "mind": mind(&s.mind),
         "episodes": dec(s.episode), "memory": s.memory.iter().map(|w| dec(*w)).collect::<Vec<_>>(), "treasury": dec(s.treasury), "reserve": dec(t.reserve), "spent": dec(s.spent), "epoch_cap": dec(t.epoch_cap),
         "least_fee": dec(t.least), "epoch": dec(slot / t.epoch_slots), "epoch_slots": dec(t.epoch_slots), "spent_epoch": dec(s.epoch), "room": t.room, "words": t.words, "lapse": dec(t.lapse),
         "bounty": dec(t.bounty), "terms": hex::encode(t.digest()), "held": s.held().to_string(), "inbox": letters(&s.inbox), "dues": dues.collect::<Vec<_>>(), "next": next,
         "asset_treasury": assets.collect::<Vec<_>>(), "asset_dues": asset_dues.collect::<Vec<_>>(), "soon_ports": ports.collect::<Vec<_>>(),
-        "wake_at": s.wake_at.map(dec), "pays_for_brains": t.asks.map(|a| json!({ "reward": dec(a.reward), "now": dec(s.spare(t, slot)) })),
-        "cut": s.cut.as_ref().map(|c| json!({ "slot": dec(c.slot), "letters": letters(&c.letters), "reward": dec(c.reward), "woke": c.woke })),
-        "last": a.last.as_ref().map(|e| json!({
-            "episode": dec(e.number), "letters": letters(&e.letters), "reward": dec(e.reward), "woke": e.woke, "proof_bytes": e.proof, "places": e.places, "seed": hex::encode(e.outcome.seed),
-            "done": e.outcome.acts.iter().map(act).collect::<Vec<_>>(), "refused": e.outcome.refused.iter().map(act).collect::<Vec<_>>(),
-        })),
-        "next_mind": s.next.map(|(d, from)| json!({ "mind": hex::encode(d), "from_slot": dec(from) })),
+        "draw_slot": s.awaits().map(dec), "beacon": beacon_json,
+        "wake_at": s.wake_at.map(dec), "pays_for_brains": pays_for_brains,
+        "cut": cut_json, "last": last_json, "next_mind": next_mind,
     })
 }
 
@@ -222,19 +228,22 @@ pub struct GenesisAgentConfig {
     pub lamports: u64,
     #[serde(default)]
     pub assets: Vec<(Asset, u64)>,
+    /// The manifest's `agent_shape_hex`: its key names the proofs of its moves. Empty where members make them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shape_hex: String,
 }
 
 impl GenesisAgentConfig {
     /// One that keeps four fifths of what it has for good, and gives an eighth of the rest and less in an epoch: 10 SOL and 1.5 of 12.5. A letter `1 <lamports>` asks for a grant, `2 <amount>`
     /// for tokens of the market and `3 <lamports>` for the pay of somebody who found an improvement. It says yes to each, and its terms say how much there is.
-    pub fn desk(lamports: u64, (asset, tokens): (Asset, u64)) -> Self {
+    pub fn desk(lamports: u64, (asset, tokens): (Asset, u64), beacon: Beacon) -> Self {
         let part = |n: u64, of: [u64; 2]| (u128::from(n) * u128::from(of[0]) / u128::from(of[1])) as u64;
         let (reserve, cap) = ([4, 5], [3, 25]);
         let [grant, market, patronage] = ports().map(|p| p.1);
         let (epoch_cap, asset_cap) = (part(lamports, cap), part(tokens, cap));
         let terms = Terms {
             least: 5_000, reserve: part(lamports, reserve), epoch_cap, epoch_slots: 1_800, bounty: 5_000, room: 8, words: 16, lapse: 3_600, delay: 1_800,
-            asset_caps: vec![AssetCap { asset, reserve: part(tokens, reserve), epoch_cap: asset_cap }], soon_vks: vec![grant, market, patronage], asks: None,
+            asset_caps: vec![AssetCap { asset, reserve: part(tokens, reserve), epoch_cap: asset_cap }], soon_vks: vec![grant, market, patronage], asks: None, beacon,
         };
         let rule = |tag, does| Rule { tag: Some(tag), odds: 256, times: u64::MAX, does };
         let pay = || Does::Pay { to: Whom::Sender, lamports: Amount::Word(1) };
@@ -243,7 +252,20 @@ impl GenesisAgentConfig {
             rule(2, vec![Does::PayVec { to: Whom::Sender, deltas: vec![(asset, Amount::Word(1))] }, promises(market, asset_cap)]),
             rule(3, vec![pay(), promises(patronage, epoch_cap)]),
         ]);
-        GenesisAgentConfig { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), lamports, assets: vec![(asset, tokens)] }
+        GenesisAgentConfig { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), lamports, assets: vec![(asset, tokens)], shape_hex: String::new() }
+    }
+
+    /// The same of a network that settles by proofs, whose proofs of an agent's moves have the shape `shape`: of lamports alone, and it promises nothing. A letter `1 <lamports>` asks for a grant and
+    /// `3 <lamports>` for the pay of somebody who found an improvement.
+    pub fn proved(lamports: u64, beacon: Beacon, shape: Root) -> Self {
+        let rule = |tag| Rule { tag: Some(tag), odds: 256, times: u64::MAX, does: vec![Does::Pay { to: Whom::Sender, lamports: Amount::Word(1) }] };
+        let terms = Terms { asset_caps: vec![], soon_vks: vec![], ..Terms::from_bytes(&hex::decode(Self::desk(lamports, (1, 1), beacon).terms_hex).expect("hex")).expect("the desk's terms") };
+        let mind = Mind::Reflex(vec![rule(1), rule(3)]);
+        GenesisAgentConfig { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), lamports, assets: vec![], shape_hex: hex::encode(address_of(&shape)) }
+    }
+
+    fn shape(&self) -> Result<Option<Root>, String> {
+        if self.shape_hex.is_empty() { Ok(None) } else { Ok(Some(key_of(&decode_hex_exact("genesis_agent.shape_hex", &self.shape_hex)?))) }
     }
 
     /// Its account, and the agent as it begins. The address is the one that the same agent would have if somebody made it later.
@@ -257,16 +279,21 @@ impl GenesisAgentConfig {
         if self.lamports >= LIMIT || !self.assets.iter().enumerate().all(|(i, a)| good(i, a)) {
             return Err("genesis_agent: some of each asset that its terms name, once".into());
         }
-        let key = home(&terms, &mind, 0);
+        let shape = self.shape()?;
+        if shape.is_some() {
+            book::provable(&terms, &mind).map_err(|e| format!("genesis_agent: {e}"))?;
+        }
+        let key = home(&terms, &mind, 0, shape);
         let asset_vaults = self.assets.iter().map(|&(asset, treasury)| AssetVault { asset, treasury, spent: 0 }).collect();
-        Ok((key, AgentKept { terms, agent: Agent { treasury: self.lamports, asset_vaults, ..Agent::new(mind) }, draw: None, last: None }))
+        Ok((key, AgentKept { terms, agent: Agent { treasury: self.lamports, asset_vaults, ..Agent::new(mind) }, last: None }))
     }
 
     /// The account in the genesis ledger. Its lamports come with [`Self::deposit`].
     pub fn account(&self) -> Result<(Root, Account), String> {
         let (key, k) = self.first()?;
         let port = std::iter::once((NATIVE, 0)).chain(self.assets.iter().map(|&(a, n)| (a, i128::from(n)))).collect();
-        let (vk, floor) = (wide(&short(&k.terms.digest())), Some(wide(&short(&k.terms.floor_digest()))));
+        let shape = self.shape()?;
+        let (vk, floor) = (wide(&short(&agent_vk(&k.terms, shape))), shape.is_none().then(|| wide(&short(&k.terms.floor_digest()))));
         Ok((key, Account::Vk(VkAccount { vk, floor, commitment: wide(&short(&k.agent.commitment())), port, nonce: 0 })))
     }
 
@@ -298,21 +325,28 @@ impl Thoughts {
     /// Thoughts that are kept: more than are asked for in the time of one batch.
     const KEPT: usize = 64;
 
-    /// Show what the agent's brain thinks in a [`AgentAct::Crank`] that does not. Every brain that the ledger knows is here.
-    pub fn add(&mut self, env: &Env, head: &DeskState, a: &mut MempoolAction) -> Result<(), String> {
-        let MempoolAction::AgentMove { address_hex, what: AgentAct::Crank { shown_hex: shown @ None }, .. } = a else { return Ok(()) };
+    /// Add the draw to a [`AgentAct::Crank`] that has none, by the secrets that members gave out, and what the agent's brain thinks. Every brain that the ledger knows is here.
+    pub fn add(&mut self, env: &Env, head: &DeskState, beacon: &crate::beacon::Beacon, a: &mut MempoolAction) -> Result<(), String> {
+        let MempoolAction::AgentMove { address_hex, what: AgentAct::Crank { opening_hex, shown_hex: shown }, .. } = a else { return Ok(()) };
         let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
-        let Some(k) = head.agents.get(&key).filter(|k| matches!(k.agent.mind, Mind::Vk(_))) else { return Ok(()) };
+        let Some(k) = head.agents.get(&key) else { return Ok(()) };
+        if opening_hex.is_none() {
+            let slot = k.agent.awaits().ok_or("no episode is under way")?;
+            if k.terms.beacon != *beacon.terms() {
+                return Err("this agent's beacon is not the network's: bring the secrets of the slot after its cut".into());
+            }
+            let opening = beacon.opening(slot).ok_or_else(|| format!("the members have not given out all secrets of slot {slot} yet (GET /agents/beacon/{slot})"))?;
+            *opening_hex = Some(hex::encode(opening.to_bytes()));
+        }
+        if shown.is_some() || !matches!(k.agent.mind, Mind::Vk(_)) {
+            return Ok(());
+        }
+        let opening = opening_hex.as_deref().and_then(|h| Opening::from_bytes(&hex::decode(h).ok()?)).ok_or("not the secrets of a slot")?;
         let at = (key, k.agent.episode);
         if !self.0.contains_key(&at) {
-            let c = k.agent.cut.as_ref().ok_or("no episode is under way")?;
             let mut host = env.world.agents.clone();
             host.brains.extend(head.brains.iter().map(|(k, b)| (*k, b.clone())));
-            // The last block's draw is in the state from the next batch on.
-            if let Some(d) = k.draw.or(env.drawn.filter(|_| c.slot + 1 == head.ledger.slot)) {
-                host.draws.insert(c.slot + 1, wide(&d));
-            }
-            let made = k.agent.prove(&k.terms, &wide(&key), head.ledger.slot + 1, &host)?.ok_or("a mind without a proof")?;
+            let made = k.agent.prove(&k.terms, &wide(&key), head.ledger.slot + 1, &opening, &host)?.ok_or("a mind without a proof")?;
             while self.0.len() >= Self::KEPT {
                 self.0.pop_first();
             }
@@ -542,6 +576,9 @@ pub struct At {
 struct Desk {
     inst: Root,
     node: String,
+    /// The network's beacon, and the shape of the proofs of agents' moves where proofs show them.
+    beacon: Option<Beacon>,
+    shape: Option<Root>,
 }
 
 fn text<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
@@ -582,7 +619,7 @@ impl Desk {
     fn new(at: &At) -> Result<Self, String> {
         let m = NetworkManifest::load(&at.network)?;
         let node = at.node.as_ref().unwrap_or(&m.light_client_url).trim_end_matches('/').to_string();
-        Ok(Desk { inst: m.step_chain()?.instance(), node })
+        Ok(Desk { inst: m.step_chain()?.instance(), node, beacon: m.agent_beacon.as_ref().map(|b| b.beacon()).transpose()?, shape: m.agent_shape()? })
     }
 
     fn ask(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -688,12 +725,12 @@ impl Desk {
             }
             Some("pass") => {
                 self.step(address, AgentAct::Pass)?;
-                Ok(Some(format!("{address}: nobody proved episode {} in time", num(v, "episodes")? + 1)))
+                Ok(Some(format!("{address}: nobody made episode {} in time", num(v, "episodes")? + 1)))
             }
             Some("crank") => {
                 let (before, reward) = (self.agent(address)?, num(&v["cut"], "reward")?);
                 let gains = i64::try_from(reward).map_err(|_| "an amount")?;
-                self.step_with(address, &before, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, who, gains)?;
+                self.step_with(address, &before, AgentAct::Crank { opening_hex: None, shown_hex: None }, |keeper| Move::Crank { keeper, opening: Opening::default(), shown: None }, who, gains)?;
                 Ok(Some(format!("{address}: episode {} is made, for {reward} lamports", num(v, "episodes")? + 1)))
             }
             _ => Ok(None),
@@ -714,8 +751,10 @@ pub fn answers(odds: u64, times: u64) -> Mind {
 pub fn run(cmd: AgentCmd) -> Result<(), String> {
     match cmd {
         AgentCmd::Create { at, least_fee, reserve, epoch_cap, epoch_slots, odds, times, reads, brain, lapse, number, assets, ports, brain_reward } => {
+            let d = Desk::new(&at)?;
+            let beacon = d.beacon.clone().ok_or("this network has no beacon, so nobody could make an agent's episodes")?;
             let soon_vks = ports.iter().map(|p| p.0).collect();
-            let terms = Terms { least: least_fee, reserve, epoch_cap, epoch_slots, bounty: least_fee, room: 8, words: 16, lapse, delay: epoch_slots, asset_caps: assets, soon_vks, asks: brain_reward.map(|reward| BrainAsks { reward, weights: Default::default() }) };
+            let terms = Terms { least: least_fee, reserve, epoch_cap, epoch_slots, bounty: least_fee, room: 8, words: 16, lapse, delay: epoch_slots, asset_caps: assets, soon_vks, asks: brain_reward.map(|reward| BrainAsks { reward, weights: Default::default() }), beacon };
             if !terms.fits() {
                 return Err("terms that no node takes".into());
             }
@@ -727,9 +766,12 @@ pub fn run(cmd: AgentCmd) -> Result<(), String> {
             if !terms.suits(&mind) {
                 return Err("more assets than the agent has words of memory to count by".into());
             }
+            if d.shape.is_some() {
+                book::provable(&terms, &mind)?;
+            }
             let made = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number, brain };
-            Desk::new(&at)?.submit(&made)?;
-            println!("{}", json!({ "agent": hex::encode(address_of(&home(&terms, &mind, number))) }));
+            d.submit(&made)?;
+            println!("{}", json!({ "agent": hex::encode(address_of(&home(&terms, &mind, number, d.shape))) }));
         }
         AgentCmd::Fund { at, agent, key, asset, amount } => {
             let d = Desk::new(&at)?;
@@ -886,7 +928,17 @@ fn offers<'a>(a: &'a Agent, call: &Call) -> impl Iterator<Item = (Ask, &'a Due)>
     a.dues.iter().filter(move |d| d.to == request).filter_map(|d| if let Way::Call(ask) = d.way { Some((ask, d)) } else { None })
 }
 
-/// The address of an agent when it is made.
-pub fn home(terms: &Terms, mind: &Mind, number: u64) -> Root {
-    home_of(&short(&terms.digest()), Some(&short(&terms.floor_digest())), &short(&Agent::new(mind.clone()).commitment()), number)
+/// The beacon and the shape of the proofs of agents' moves, as `/network` has them.
+pub fn network_names(network: &Value) -> Result<(Beacon, Option<Root>), String> {
+    let root = |v: &Value| decode_hex_exact::<32>("a digest", v.as_str().ok_or("not a digest")?).map(|b| key_of(&b));
+    let b = &network["agentBeacon"];
+    let roots = b["roots"].as_array().ok_or("the network names no beacon")?.iter().map(root).collect::<Result<_, _>>()?;
+    let shape = Some(&network["agentShape"]).filter(|v| !v.is_null()).map(root).transpose()?;
+    Ok((Beacon { depth: num(b, "depth")?, roots }, shape))
+}
+
+/// The address of an agent when it is made, on a network whose manifest has `agent_shape_hex` as `shape`.
+pub fn home(terms: &Terms, mind: &Mind, number: u64, shape: Option<Root>) -> Root {
+    let floor = short(&terms.floor_digest());
+    home_of(&short(&agent_vk(terms, shape)), Some(&floor).filter(|_| shape.is_none()), &short(&Agent::new(mind.clone()).commitment()), number)
 }

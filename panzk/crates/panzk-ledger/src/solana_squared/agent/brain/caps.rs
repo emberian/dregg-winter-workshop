@@ -117,7 +117,7 @@ mod tests {
         let mut terms = Terms {
             least: 1, reserve: 0, epoch_cap: 100, epoch_slots: 100, bounty: 0, room: 8, words: 8,
             lapse: 50, delay: 20, asset_caps: vec![AssetCap { asset: 7, reserve: 10, epoch_cap: 16 }],
-            soon_vks: vec![], asks: None,
+            soon_vks: vec![], asks: None, beacon: super::super::super::Beacon { depth: 1, roots: vec![[1; 4]] },
         };
         let ctor = |id| CodeTerm::Const(id, vec![]);
         let app = |f, a| CodeTerm::App(Box::new(f), Box::new(a));

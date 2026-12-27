@@ -355,13 +355,13 @@ impl Brain {
 
 impl Agent {
     /// The input of a keeper's guest, derived again by every receiver in `Agent::episode`.
-    pub fn rv64_prompt(&self, terms: &super::Terms, me: &super::Key, slot: u64, host: &super::Host) -> Result<Vec<u8>, String> {
+    pub fn rv64_prompt(&self, terms: &super::Terms, me: &super::Key, slot: u64, opening: &super::Opening, host: &super::Host) -> Result<Vec<u8>, String> {
         let super::Mind::Vk(key) = &self.mind else { return Err("a reflex".into()) };
         let brain = host.brain(key).ok_or("unknown brain")?;
         if !matches!(brain.engine, Engine::Rv64 { .. }) {
             return Err("not an RV64 brain".into());
         }
-        let (cut, seed) = self.ready(terms, me, slot, host)?;
+        let (cut, seed) = self.ready(terms, me, slot, opening, host)?;
         Ok(rv_bytes(&given(self, cut, &seed)?))
     }
 }

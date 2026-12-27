@@ -106,6 +106,7 @@ fn run() -> Result<(), Failed> {
             })?,
             "wallet-authority" => write("verifier/wallet-authority", &mut || Ok(panzk_zkvm::solana_squared::wallet_authority_account::shape_files()?))?,
             "lob-personal" => write("verifier/lob-personal", &mut || Ok(panzk_zkvm::solana_squared::fission_lob::personal::shape_files()?))?,
+            "agent" => write("verifier/agent", &mut || Ok(panzk_zkvm::solana_squared::agent::book::shape_files()?))?,
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
             "rights" => write("verifier/rights", &mut || Ok(rights_proof::shape_files()?))?,
             "root" => {

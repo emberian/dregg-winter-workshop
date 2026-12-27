@@ -9,6 +9,7 @@
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
+import { agentProof } from "../src/lib/agent_proof.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -381,13 +382,29 @@ row("name: a name is taken, and somebody with no wallet finds its account by it"
 });
 
 row("agent: a letter to an agent that nobody has the key of, its inbox closed, and its episode run", async (t, visitor) => {
-  const agents = net.agents ? await ask("/agents") : [], agent = agents.find(a => a.mind?.is === "brain" && a.mind.name === "letters" && BigInt(a.treasury) > BigInt(a.reserve));
-  if (!agent) return t.skip("this network has no funded agent that reads letters");
+  if (!net.agents) return t.skip("this network has no agents");
+  const state0 = await ask("/state");
+  const agents = state0?.agents ?? await ask("/agents");
+  const funded = agents.filter(a => BigInt(a.treasury) > BigInt(a.reserve));
+  const isProofNet = state0?.l1Proved === true || net.settledBy === "proof";
+  let agent;
+  if (isProofNet) {
+    // On a proof-settled network advertising agents=true, a missing or lost L1 proof policy must fail, never skip.
+    const grantReflex = funded.filter(a => a.mind?.is === "reflex" && a.mind.rules?.some(r => r.tag === "1" && r.odds === 256));
+    assert.ok(grantReflex.length > 0, "this proof network advertises agents=true but has no funded reflex grant agent");
+    agent = grantReflex.find(a => agentProof(state0, a.address));
+    assert.ok(agent, "funded reflex agent lost its l1_proof policy in /state venueProofs");
+  } else {
+    agent = funded.find(a => a.mind?.is === "brain" && a.mind.name === "letters");
+    if (!agent) return t.skip("this network has no funded agent that reads letters");
+  }
+  const isProvedReflex = agent.mind?.is === "reflex";
   const v = await visitor("writer"), { page, panel } = v, now = async () => (await ask("/agents")).find(a => a.address === agent.address);
   await v.account();
   await v.go("apps");
   await page.locator(`.object-list a[href="#/apps/agent/${base58(agent.address)}"]`).click();
   await panel("Spending limits").waitFor();
+  if (isProvedReflex) await page.locator('[data-agent-settlement="l1_proof"]').waitFor(batch);
   await panel("Write a letter").getByRole("button", { name: "Ask kindly", exact: true }).click();
   await v.said(panel("Write a letter"), /^Send for /, /Your letter waits for the next episode/);
   // Others write to it at the same time, and may close its inbox or run its episode first. The row is about this letter, which goes by its sender.
@@ -409,7 +426,9 @@ row("agent: a letter to an agent that nobody has the key of, its inbox closed, a
     await press(step);
     await until("the agent goes on", async () => { const b = await now(); return b.next !== a.next || b.episodes !== a.episodes; });
   });
-  assert.ok(BigInt(after.treasury) >= BigInt(after.reserve) && after.last.proof_bytes > 0, "the episode has a proof, and left the reserve");
+  assert.ok(BigInt(after.treasury) >= BigInt(after.reserve), "the episode left the reserve");
+  if (after.mind?.is === "brain") assert.ok(after.last.proof_bytes > 0, "the episode has a proof");
+  else assert.ok(agentProof(await ask("/state"), agent.address), "the reflex agent lost its L1 proof policy");
   await page.locator(`section[aria-label="Episode ${after.episodes}"]`).waitFor(batch);
   // What the agent granted waits for its recipient, who takes it from the same page.
   const mine = after.dues.filter(d => d.way === "here" && d.to === me);

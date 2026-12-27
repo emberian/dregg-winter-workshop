@@ -445,7 +445,7 @@ fn a_content_length_body_call_is_checked_under_the_json_shape() {
 #[test]
 fn agent_fulfil_needs_the_quorum_and_the_witnessed_answer() {
     use panzk_zktls::pqtlsn_receipt::{self as tls, pqtlsn_wire::statement::{Statement, Release}};
-    use panzk_zkvm::solana_squared::agent::{Agent, Ask, Due, Host, Move, Receipt, Terms, Way, call};
+    use panzk_zkvm::solana_squared::agent::{Agent, Ask, Beacon, Due, Host, Move, Receipt, Terms, Way, call};
     let (me, keeper, ask) = ([3; 50], [7; 50], Ask { episode: 4, place: 1 });
     // Sign with test seats so the statement binds this exact agent, keeper
     // and episode. The unmodified production wire fixtures have separate tests.
@@ -484,7 +484,7 @@ fn agent_fulfil_needs_the_quorum_and_the_witnessed_answer() {
     assert!(!shown.windows(REQUEST_EXAMPLE_BYTES.len()).any(|s| s == REQUEST_EXAMPLE_BYTES));
     let t = Terms {
         least: 5000, reserve: 0, epoch_cap: 500_000, epoch_slots: 100, bounty: 10_000, room: 8, words: 8, lapse: 50, delay: 20,
-        asset_caps: vec![], soon_vks: vec![], asks: None,
+        asset_caps: vec![], soon_vks: vec![], asks: None, beacon: Beacon { depth: 6, roots: vec![[1, 2, 3, 4]] },
     };
     let due = Due { to: call.digest(), lamports: 50_000, way: Way::Call(ask), last: 90 };
     let before = Agent { episode: 5, dues: vec![due], ..Agent::default() };

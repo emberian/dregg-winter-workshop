@@ -16,7 +16,7 @@ use panzk_zkvm::sbpf_zk_exec::cpi::{Program, Programs, RENT, Reserved};
 use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID;
 use panzk_zkvm::solana_squared::evidence::{Chain, StepChain, World};
 use panzk_zkvm::solana_squared::solana_key;
-use panzk_zkvm::solana_squared::step::{self, wide};
+use panzk_zkvm::solana_squared::step::{self, Root, wide};
 use serde::{Deserialize, Serialize};
 use solana_keypair::Keypair;
 
@@ -349,6 +349,12 @@ pub struct NetworkManifest {
     /// The agent that nobody has the key of which the network begins with, if it begins with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_agent: Option<crate::agent::GenesisAgentConfig>,
+    /// Where the draws of agents' episodes come from. `None`: a network from before it was named, where nobody makes an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_beacon: Option<crate::beacon::BeaconConfig>,
+    /// The name of the shape of the proofs that show agents' moves, where the vault takes roots. It is in the agents' keys. Empty where no agent is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_shape_hex: String,
     /// `step::Ledger::to_snapshot_bytes()` in hex.
     pub genesis_ledger_hex: String,
     /// The Solana programs the ledger runs. They are in its name: another list is another instance.
@@ -844,7 +850,7 @@ impl NetworkManifest {
                 })
             });
         let L1ExecutionKind::L1ZkProof { room, .. } = &self.execution;
-        Ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "flow": flow,
             "relays": relays,
             "name": self.name,
@@ -869,7 +875,7 @@ impl NetworkManifest {
             "tibeMasterPk": tibe_master_pk,
             // The same of envelopes under tickets that are used once.
             "tickets": self.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| hex::encode(s.digest())),
-            // Advertise only the features covered by the network's proofs. Native agents and contracts are omitted.
+            // Advertise only the features covered by the network's proofs. Native contracts are omitted; proved reflex agents are added below.
             "names": true,
             "studio": true,
             // Whether a stranger's prover is given batches.
@@ -890,7 +896,30 @@ impl NetworkManifest {
             "notes": self.genesis_pool.is_some(),
             "bridgedMints": self.named_mints()?,
             "escape": self.named_way_out(),
-        }))
+        });
+        if self.takes_agents()? {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("agents".into(), serde_json::json!(true));
+                map.insert("agentShape".into(), serde_json::json!(self.agent_shape()?.map(|s| hex::encode(crate::book::address_of(&s)))));
+                map.insert("agentBeacon".into(), serde_json::json!(self.agent_beacon.as_ref().map(|b| serde_json::json!({ "depth": b.depth, "roots": b.roots_hex, "holders": b.holders }))));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The shape of the proofs of agents' moves, where proofs show them.
+    pub fn agent_shape(&self) -> Result<Option<Root>, String> {
+        let h = self.agent_shape_hex.trim();
+        if h.is_empty() { Ok(None) } else { decode_hex_exact::<32>("agent_shape_hex", h).map(|b| Some(panzk_zkvm::solana_squared::step::claims::key_of(&b))) }
+    }
+
+    /// Whether somebody can make an agent here: its episodes have draws, and its moves are shown by proofs.
+    pub fn takes_agents(&self) -> Result<bool, String> {
+        let shape = self.agent_shape()?;
+        if shape.is_some() && !self.execution.program_calls() {
+            return Err("agent_shape_hex: proofs of agents' moves on a network whose vault takes no roots".into());
+        }
+        Ok(self.agent_beacon.is_some() && shape.is_some())
     }
 
     /// The tokens of Solana that this ledger takes, as wallets read them.

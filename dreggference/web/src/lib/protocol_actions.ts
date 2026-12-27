@@ -178,11 +178,19 @@ function agent(d: Draft) {
   const b = new Wire(bytes(d.terms_hex, "Agent terms"), "agent terms");
   const least = b.read(8), reserve = b.read(8), cap = b.read(8), epoch = b.read(8), bounty = b.read(8);
   const room = b.read(8), limit = b.read(8), lapse = b.read(8), delay = b.read(8);
-  b.check([least, reserve, cap, bounty].every(n => n < 1n << 62n) && epoch > 0n && room <= 48n && limit <= 64n && lapse <= 1n << 32n && delay <= 1n << 32n);
+  b.check([least, reserve, cap, bounty].every(n => n < 1n << 62n) && epoch > 0n && room <= 48n && limit <= 64n && lapse >= 16n && lapse <= 1n << 32n && delay <= 1n << 32n);
   const assets = b.read(8);
   b.check(assets <= 8n);
   for (let n = assets; n; n--) { b.check(b.read(8) !== 0n); b.take(16); }
-  const keys = b.read(8); b.check(keys <= 8n); b.take(50 * Number(keys)); b.end();
+  const keys = b.read(8); b.check(keys <= 8n); b.take(50 * Number(keys));
+  const hasAsks = b.read(8); b.check(hasAsks <= 1n);
+  if (hasAsks === 1n) {
+    const reward = b.read(8), mul = b.read(8), and = b.read(8), shifted = b.read(8), shout = b.read(8);
+    b.check(reward < 1n << 62n && (mul | and | shifted | shout) !== 0n);
+  }
+  const depth = b.read(8), roots = b.read(8);
+  b.check(depth >= 1n && depth <= 32n && roots >= 1n && roots <= 8n);
+  b.take(32 * Number(roots)); b.end();
   const mind = new Wire(bytes(d.mind_hex, "Mind"), "mind");
   const tag = mind.read(8);
   mind.check(mind.data.length <= 8192 && tag <= 1n);

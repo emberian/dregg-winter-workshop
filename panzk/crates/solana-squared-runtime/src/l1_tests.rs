@@ -2665,3 +2665,270 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     assert_eq!(carrier_retained, carrier_kept + prover_dust);
     assert_eq!(carrier_retained + on_chain_paid, total_collected);
 }
+
+/// End-to-end LiteSVM `L1ZkProof` settlement of a `SovereignAgent` (`Mail -> Cut -> member beacon
+/// broadcast -> Crank`) discharged via `Proof::ProvedAgent` -> `ClosingBook` lane 18 (`Closes::Bound`)
+/// -> `FoldBook::prove_l1` -> `L1Action::SettleTrustlessProof`.
+/// Verifies green on-chain settlement on the real sBPF vault AND red rejection when the agent proof
+/// is omitted (undischarged claim -> `Refused::Claims`) or mutated (`prove_span` / L1 proof check).
+#[test]
+fn proved_agent_settles_on_litesvm_and_fails_when_omitted_or_mutated() {
+    use panzk_zkvm::solana_squared::agent::{Letter, Move, Opening};
+    use panzk_zkvm::solana_squared::step::{Keys, Moves, fold::FoldBook, home_of, l1::Opening1, wide};
+    use crate::agent::{DESK_LAMPORTS, word_moving};
+    use crate::book::{DeskState, Env, PublicPart, address_of, assemble};
+    use crate::core::{SPAN_ROOM, prove_span, root_key, taken_in, tree_keys};
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    use crate::wire::{AgentAct, AgentParty, MempoolAction};
+
+    const PLAIN: [u64; 4] = [0; 4];
+    const FEE: u64 = 5_000;
+    const GRANT: u64 = 70_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1, pool: false,
+        agent_lamports: DESK_LAMPORTS,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let mut made = generate_cluster_configs(&options).unwrap();
+    made.manifest.custody = None;
+    made.manifest.bond_account_hex = hex::encode(associated_token_address(
+        &made.manifest.vault_address().unwrap(),
+        &made.manifest.dregg_mint().unwrap(),
+    ));
+    assert!(made.manifest.takes_agents().unwrap());
+    let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let n = Net { keys: made.keys_dir.clone(), manifest: made.manifest.clone(), committee, _dir: dir };
+    let l = n.open();
+
+    let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
+    let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
+    let (&agent_key, _) = state.agents.iter().next().expect("genesis proved agent");
+
+    let alice = Keys::new([0xA7; 32]);
+    let alice_key = home_of(&alice.vk(), None, &PLAIN, 0);
+    let bob = Keys::new([0xB8; 32]);
+    let bob_key = home_of(&bob.vk(), None, &PLAIN, 0);
+    let deposit_agent = n.manifest.genesis_agent.as_ref().unwrap().deposit().unwrap();
+    l.deposit(deposit_agent.1, &wide(&panzk_zkvm::solana_squared::step::claims::key_of(&deposit_agent.0)), None).unwrap();
+    l.deposit(1_000_000_000, &wide(&alice_key), None).unwrap();
+    l.deposit(1_000_000_000, &wide(&bob_key), None).unwrap();
+
+    let keys = tree_keys().unwrap();
+    let vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm"));
+    let root_book = FoldBook::read_root(vm, &keys).unwrap();
+    let [vk_words, book_words] = root_key().unwrap();
+    let takes = Takes::of(&n.manifest).unwrap();
+
+    let run_batch = |env: &mut Env, state: &DeskState, l: &InMemoryLiteSvmL1, make_actions: &dyn Fn(u64) -> Vec<MempoolAction>| -> crate::book::Assembled {
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        let s = l.observe_vault().unwrap();
+        let slot = s.slot_at(s.slot).unwrap();
+        let deposits = s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect();
+        let public = PublicPart {
+            slot,
+            inbox: s.inbox,
+            deposits,
+            items: make_actions(state.ledger.slot + 1).into_iter().map(Into::into).collect(),
+            prices: [1, 1, 1_000],
+            ..PublicPart::default()
+        };
+        let a = assemble(env, state, &public, &[], true).unwrap();
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        a
+    };
+
+    let prove_root = |a: &crate::book::Assembled, inside: &[(usize, &panzk_zkvm::solana_squared::evidence::Proof)]| -> (panzk_zkvm::solana_squared::step::fold::Child, Vec<u64>) {
+        let span = prove_span(&a.tape, SPAN_ROOM, inside, false).unwrap();
+        span.holds().unwrap();
+        let receipt = root_book.prove_l1(&a.tape.inst, &keys, &span, Opening1::EVERYDAY, [44; 32]).unwrap();
+        receipt.verify().unwrap();
+        let words = receipt.words().unwrap();
+        (span, words)
+    };
+
+    let make_action = |a: &crate::book::Assembled, proof_words: Vec<u64>| L1Action::SettleTrustlessProof {
+        header: a.header,
+        cert: n.certify(&a.header, &[0, 1, 2]).into(),
+        between: vec![],
+        vk_words: vk_words.clone(),
+        book_words: book_words.clone(),
+        proof_words,
+        deposits: a.tape.deposits.clone(),
+        exits: a.tape.exits.clone(),
+        shown: None,
+        keep: true,
+    };
+
+    let settle_green = |a: &crate::book::Assembled, l: &InMemoryLiteSvmL1, state: &mut DeskState| {
+        let inside: Vec<_> = taken_in(&a.proofs).collect();
+        let (span, words) = prove_root(a, &inside);
+        assert!(span.claims.is_empty());
+        let claimed = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: None };
+        check(&takes, Words { key: &vk_words, book: &book_words, proof: &words }, &claimed).unwrap();
+        let before = l.observe_vault().unwrap();
+        l.execute_action(&make_action(a, words)).unwrap();
+        let after = l.observe_vault().unwrap();
+        assert_eq!((after.seq, after.state.as_slice()), (before.seq + 1, a.header.post_state.as_slice()));
+        *state = a.after.clone();
+    };
+
+    // Batch 0: deposits + Alice and Bob one-time-key accounts.
+    let b0 = run_batch(&mut env, &state, &l, &|_| vec![
+        MempoolAction::CreateAccount { vk: alice.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None },
+        MempoolAction::CreateAccount { vk: bob.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None },
+    ]);
+    settle_green(&b0, &l, &mut state);
+
+    let inst = env.inst;
+    let sign_for = |who: &Keys, who_key: [u64; 4], state: &DeskState, slot: u64, action: &Move, number: u64, moves: Moves| -> AgentParty {
+        let a = state.ledger.get(&who_key).unwrap().as_vk().unwrap();
+        let msg = word_moving(&inst, &agent_key, &state.agents[&agent_key].agent, action, number, &who_key, moves, (PLAIN, a.nonce, slot), who.vk()).unwrap();
+        let sig = who.sign(a.nonce, &msg).unwrap();
+        AgentParty { account: who_key, new_commitment: PLAIN, auth_hex: hex::encode(sig.to_bytes()), signer_pubkey_hex: None }
+    };
+    let sign_party = |state: &DeskState, slot: u64, action: &Move, number: u64, moves: Moves| -> AgentParty {
+        sign_for(&alice, alice_key, state, slot, action, number, moves)
+    };
+
+    // Batch 1: Alice mails the proved agent (discharged via Proof::ProvedAgent -> lane 18).
+    let mail_move = Move::Mail(Letter { sender: wide(&alice_key), words: vec![1, GRANT], fee: FEE });
+    let b1 = run_batch(&mut env, &state, &l, &|slot| vec![MempoolAction::AgentMove {
+        address_hex: hex::encode(address_of(&agent_key)),
+        what: AgentAct::Mail { words: vec![1, GRANT], fee: FEE },
+        number: 1,
+        with: Some(sign_party(&state, slot, &mail_move, 1, Moves::lamports(-(FEE as i64)))),
+    }]);
+    settle_green(&b1, &l, &mut state);
+
+    // Batch 2: Cut.
+    let b2 = run_batch(&mut env, &state, &l, &|_| vec![MempoolAction::AgentMove { address_hex: hex::encode(address_of(&agent_key)), what: AgentAct::Cut, number: 2, with: None }]);
+    settle_green(&b2, &l, &mut state);
+    let draw_slot = state.agents[&agent_key].agent.cut.as_ref().unwrap().slot + 1;
+
+    // Batch 3: Settle past `cut.slot + 1`, then members broadcast beacon leaves.
+    let b3 = run_batch(&mut env, &state, &l, &|_| vec![]);
+    settle_green(&b3, &l, &mut state);
+    assert!(state.ledger.slot >= draw_slot);
+
+    let cfg = n.manifest.agent_beacon.as_ref().unwrap();
+    let mut collected = crate::beacon::Beacon::open(Some(cfg), None).unwrap();
+    for i in 0..n.manifest.members.len() {
+        let p = n.keys.join(format!("committee-{i}.master.key.{}", crate::beacon::FILE));
+        let mut member = crate::beacon::Beacon::open(Some(cfg), Some(&p)).unwrap();
+        for (s, own) in member.due(std::iter::once(draw_slot), state.ledger.slot, 0, 100) {
+            for (j, x) in own {
+                collected.take(s, j, x).unwrap();
+            }
+        }
+    }
+    let opening = collected.opening(draw_slot).expect("beacon opening for cut.slot + 1");
+
+    // Batch 4 (Opus A2): TWO Proof::ProvedAgent moves in ONE batch — Bob's Mail + Alice's Crank.
+    // Closing Leg 0 produces a CLOSING_KEY child proof; closing Leg 1 verifies SovereignBook
+    // beside that CLOSING_KEY child proof as the second program of the batch.
+    let bob_mail = Move::Mail(Letter { sender: wide(&bob_key), words: vec![1, GRANT], fee: FEE });
+    let crank_move = Move::Crank { keeper: wide(&alice_key), opening: Opening::default(), shown: None };
+    let opening_hex = hex::encode(opening.to_bytes());
+    let b4 = run_batch(&mut env, &state, &l, &|slot| vec![
+        MempoolAction::AgentMove {
+            address_hex: hex::encode(address_of(&agent_key)),
+            what: AgentAct::Mail { words: vec![1, GRANT], fee: FEE },
+            number: 3,
+            with: Some(sign_for(&bob, bob_key, &state, slot, &bob_mail, 3, Moves::lamports(-(FEE as i64)))),
+        },
+        MempoolAction::AgentMove {
+            address_hex: hex::encode(address_of(&agent_key)),
+            what: AgentAct::Crank { opening_hex: Some(opening_hex.clone()), shown_hex: None },
+            number: 4,
+            with: Some(sign_party(&state, slot, &crank_move, 4, Moves::lamports(FEE as i64))),
+        },
+    ]);
+    assert_eq!(b4.after.agents[&agent_key].agent.episode, 1);
+    assert_eq!(b4.after.agents[&agent_key].agent.inbox.len(), 1);
+    assert_eq!(b4.after.agents[&agent_key].agent.dues[0].lamports, GRANT);
+    let within: Vec<_> = taken_in(&b4.proofs).collect();
+    assert_eq!(within.len(), 2, "expected two Proof::ProvedAgent legs in Batch 4");
+    let (crank_at, crank_proof) = within[1];
+    let seq_before_crank = l.observe_vault().unwrap().seq;
+
+    // RED 1: Omitting the agent proofs leaves undischarged claims and L1 refuses settlement (`Refused::Claims`).
+    let (span_omitted, words_omitted) = prove_root(&b4, &[]);
+    assert_eq!(span_omitted.claims.len(), 2);
+    let claims_err = format!("Custom({})", dsig_solana_wire::semvm::machine::Refused::Claims as u32);
+    refused(l.execute_action(&make_action(&b4, words_omitted)), &claims_err);
+    assert_eq!(l.observe_vault().unwrap().seq, seq_before_crank);
+
+    // RED 2: Mutating the agent proof fails early check AND ClosingBook lane 18 itself refuses a real
+    // ProvenLeg of another leg (b2's Cut) handed directly as Closes::Bound for b4's Crank claim.
+    let mut bad_proofs = b4.proofs.clone();
+    let mut mutated = false;
+    for p in &mut bad_proofs {
+        if let panzk_zkvm::solana_squared::evidence::Proof::ProvedAgent(leg) = p {
+            if let Move::Crank { opening, .. } = &mut leg.action {
+                opening.0[0].secret[0] ^= 1;
+                mutated = true;
+            }
+        }
+    }
+    assert!(mutated);
+    let bad_inside: Vec<_> = taken_in(&bad_proofs).collect();
+    assert!(prove_span(&b4.tape, SPAN_ROOM, &bad_inside, false).is_err());
+
+    let shape = crate::core::agent_descriptor().unwrap();
+    let panzk_zkvm::solana_squared::evidence::Proof::ProvedAgent(cut_leg) = &b2.proofs[0] else { unreachable!() };
+    let real_cut_proof = cut_leg.prove(&b2.tape.inst, &b2.tape.claims[0], (*shape).clone(), [7; 32]).unwrap();
+    let raw_b4 = b4.tape.prove_child(SPAN_ROOM, [0; 32]).unwrap();
+    let mut wrong_shown = vec![panzk_zkvm::solana_squared::step::closing::Shown::Left; raw_b4.claims.len()];
+    wrong_shown[crank_at] = panzk_zkvm::solana_squared::step::closing::Shown::Bound(&b4.tape.claims[crank_at], &real_cut_proof);
+    assert!(
+        matches!(
+            panzk_zkvm::solana_squared::step::closing::closing_book()
+                .prove_child(&b4.tape.inst, &keys, &raw_b4, &wrong_shown, [8; 32]),
+            Err(panzk_zkvm::solana_squared::step::StepError::Refused)
+        ),
+        "ClosingBook lane 18 must reject a valid ProvenLeg from another tx/slot with StepError::Refused"
+    );
+
+    // Opus A2 (beside a fold): fold Batch 3 (SPAN_ROOM) + Batch 4 after closing Mail (CLOSING_KEY, 1 claim left)
+    // into a FOLD_KEY child proof, then close Crank directly beside that FOLD_KEY proof and verify prove_l1!
+    let raw_b3 = b3.tape.prove_child(SPAN_ROOM, [11; 32]).unwrap();
+    let span_after_mail = prove_span(&b4.tape, SPAN_ROOM, &within[..1], false).unwrap();
+    assert_eq!((span_after_mail.key, span_after_mail.claims.len()), (1, 1));
+    let folded_b34 = panzk_zkvm::solana_squared::step::fold::fold_book()
+        .prove_child(&b4.tape.inst, &keys, &[&raw_b3, &span_after_mail], [12; 32])
+        .unwrap();
+    assert_eq!((folded_b34.key, folded_b34.claims.len()), (0, 1));
+    let panzk_zkvm::solana_squared::evidence::Proof::ProvedAgent(crank_leg) = crank_proof else { unreachable!() };
+    let real_crank_proof = crank_leg.prove(&b4.tape.inst, &b4.tape.claims[crank_at], (*shape).clone(), [13; 32]).unwrap();
+    let closed_on_fold = panzk_zkvm::solana_squared::step::closing::closing_book()
+        .prove_child(
+            &b4.tape.inst,
+            &keys,
+            &folded_b34,
+            &[panzk_zkvm::solana_squared::step::closing::Shown::Bound(&b4.tape.claims[crank_at], &real_crank_proof)],
+            [14; 32],
+        )
+        .unwrap();
+    assert!(closed_on_fold.claims.is_empty());
+    closed_on_fold.holds().unwrap();
+    root_book.prove_l1(&b4.tape.inst, &keys, &closed_on_fold, Opening1::EVERYDAY, [15; 32]).unwrap().verify().unwrap();
+
+    // RED 3 + Opus A2 (second program of a batch beside a closing proof): close BOTH Mail and Crank via prove_span,
+    // verify corrupted root proof words are refused on LiteSVM, then settle cleanly.
+    let (span_ok, words_ok) = prove_root(&b4, &within);
+    assert!(span_ok.claims.is_empty());
+    assert_eq!(span_ok.key, 1);
+    let mut corrupt_words = words_ok.clone();
+    *corrupt_words.last_mut().unwrap() ^= 1;
+    refused(l.execute_action(&make_action(&b4, corrupt_words)), "Custom(");
+    assert_eq!(l.observe_vault().unwrap().seq, seq_before_crank);
+
+    // GREEN: Valid lane-18 bound proof settles cleanly on LiteSVM.
+    let units = l.execute_action(&make_action(&b4, words_ok)).unwrap();
+    let settled = l.observe_vault().unwrap();
+    assert_eq!((settled.seq, settled.state.as_slice()), (seq_before_crank + 1, b4.header.post_state.as_slice()));
+    println!("proved_agent crank settled on LiteSVM in {units} CU at seq {}", settled.seq);
+}

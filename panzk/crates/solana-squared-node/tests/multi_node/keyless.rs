@@ -2,7 +2,7 @@
 //! One letter, one episode, two asset deliveries and one Soonvar promise.
 use super::*;
 use panzk_zkvm::solana_squared::{
-    Deposit, agent::{Amount, AssetCap, Does, Letter, Mind, Move, Rule, Whom, store_key}, basket_market::Store,
+    Deposit, agent::{Amount, AssetCap, Does, Letter, Mind, Move, Opening, Rule, Whom, store_key}, basket_market::Store,
 };
 use solana_squared_node::{
     agent::{DESK_LAMPORTS, home, shown}, book::Draft, markets::holding,
@@ -25,8 +25,6 @@ impl Pair {
     }
 
     fn episode_batch(&mut self, entries: &[Entry], actions: Vec<MempoolAction>) -> Vec<Value> {
-        let draw = Some([self.state.seq + 1, 0xd4a3, 5, 6]);
-        (self.maker.drawn, self.member.drawn) = (draw, draw);
         let a = self.batch(entries, actions);
         let proofs: Vec<_> = a.proofs.iter().map(|proof|
             decode_claim_proof(&encode_claim_proof(proof).unwrap()).unwrap()).collect();
@@ -39,13 +37,27 @@ impl Pair {
 #[test]
 fn proof_keygen_refuses_an_agent_without_a_verified_transition() {
     let dir = tempfile::tempdir().unwrap();
-    let options = KeygenOptions {
+    // A proof room whose vault takes no roots cannot verify SovereignBook agent moves.
+    let no_roots = KeygenOptions {
         producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
-        ..KeygenOptions::new(dir.path().join("net"))
+        execution: L1ExecutionKind::L1ZkProof { room: format!("open:{}", hex::encode([7; 32])), root: None, tree: None },
+        ..KeygenOptions::new(dir.path().join("no-roots"))
     };
-    let why = generate_cluster_configs(&options).unwrap_err();
+    let why = generate_cluster_configs(&no_roots).unwrap_err();
     assert_eq!(why, "the batch proof cannot verify a native agent's moves");
-    assert!(!options.out_dir.join("network.toml").exists());
+    assert!(!no_roots.out_dir.join("network.toml").exists());
+
+    // A proof room with roots generates a proved SovereignBook reflex genesis agent and beacon.
+    let proved = KeygenOptions {
+        producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
+        ..KeygenOptions::new(dir.path().join("proved"))
+    };
+    let made = generate_cluster_configs(&proved).unwrap();
+    assert!(made.manifest.takes_agents().unwrap());
+    assert!(made.manifest.agent_shape().unwrap().is_some());
+    assert!(made.manifest.agent_beacon.is_some());
+    let g = made.manifest.genesis_agent.as_ref().expect("proved genesis agent");
+    assert!(!g.shape_hex.is_empty());
 }
 
 /// Exercise native agent semantics, admission of its evidence by the member, and script replay in memory.
@@ -88,7 +100,7 @@ fn two_assets_and_a_soonvar_in_one_episode() {
     let pay = Does::PayVec { to: Whom::Sender,
         deltas: vec![(a, Amount::Lit(1)), (b, Amount::Lit(5)), (a, Amount::Lit(2))] };
     let mind = Mind::Reflex(vec![Rule { tag: Some(4), odds: 256, times: 1, does: vec![pay, promise] }]);
-    let key = home(&terms, &mind, 42);
+    let key = home(&terms, &mind, 42, None);
     let make = MempoolAction::AgentCreate {
         terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 42, brain: None,
     };
@@ -117,11 +129,22 @@ fn two_assets_and_a_soonvar_in_one_episode() {
     n.episode_batch(&[], vec![step(AgentAct::Mail { words: vec![4], fee }, 3, Some(from))]);
     n.episode_batch(&[], vec![step(AgentAct::Cut, 4, None)]);
     n.episode_batch(&[], vec![]);
-    let crank = Move::Crank { keeper: wide(&recipient), shown: None };
+    let cut_slot = n.state.agents[&key].agent.cut.as_ref().unwrap().slot + 1;
+    let cfg = m.agent_beacon.as_ref().unwrap();
+    let mut beacon = solana_squared_node::beacon::Beacon::open(Some(cfg), None).unwrap();
+    for i in 0..m.members.len() {
+        let p = made.keys_dir.join(format!("committee-{i}.master.key.{}", solana_squared_node::beacon::FILE));
+        let mut b = solana_squared_node::beacon::Beacon::open(Some(cfg), Some(&p)).unwrap();
+        for (s, own) in b.due(std::iter::once(cut_slot), cut_slot, 0, 100) {
+            for (j, x) in own { beacon.take(s, j, x).unwrap(); }
+        }
+    }
+    let opening = beacon.opening(cut_slot).unwrap();
+    let crank = Move::Crank { keeper: wide(&recipient), opening: Opening::default(), shown: None };
     let keeper = n.sign(&alice, 0, tx(&n, crank, 5, None), Moves::lamports(fee as i64));
-    n.episode_batch(&[], vec![step(AgentAct::Crank { shown_hex: None }, 5, Some(keeper))]);
+    n.episode_batch(&[], vec![step(AgentAct::Crank { opening_hex: Some(hex::encode(opening.to_bytes())), shown_hex: None }, 5, Some(keeper))]);
     assert_eq!(n.balance(recipient, NATIVE), i128::from(fee));
-    let v = shown(&key, &n.state.agents[&key], n.state.ledger.slot);
+    let v = shown(&key, &n.state.agents[&key], n.state.ledger.slot, &solana_squared_node::beacon::Beacon::default());
     assert_eq!(num(&v["episodes"]), 1);
     assert_eq!(v["last"]["refused"], json!([]));
     assert_eq!(v["asset_dues"].as_array().unwrap().len(), 2);

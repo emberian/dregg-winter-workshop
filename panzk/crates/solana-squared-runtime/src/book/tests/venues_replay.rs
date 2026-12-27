@@ -390,9 +390,9 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
             asset_caps: vec![],
             soon_vks: vec![],
             asks: None,
+            beacon: Default::default(),
         },
         agent: panzk_zkvm::solana_squared::agent::Agent::new(panzk_zkvm::solana_squared::agent::Mind::default()),
-        draw: Some([7, 8, 9, 10]),
         last: None,
     };
     check_caught(&mut a, &mut env, &pre, &public, every, "agents",

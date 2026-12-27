@@ -206,8 +206,9 @@ impl Remote {
         config.step_key_file = place(&step);
         let rounds = master.as_ref().filter(|_| network.round_keys_hex.is_some()).map(|f| format!("{f}.rounds"));
         let slots = master.as_ref().filter(|_| network.slot_keys.as_ref().is_some_and(|k| k.separate_seed)).map(|f| format!("{f}.slots"));
+        let beacon = master.as_ref().filter(|_| network.agent_beacon.as_ref().is_some_and(|b| b.holders.iter().any(|h| h.contains(&n.index())))).map(|f| format!("{f}.{}", crate::beacon::FILE));
         let tibe_key = (n.role == RoleKind::Committee && network.tibe_master_pk.is_some()).then(|| format!("{OWN}/tibe-seat-{}.key", n.index()));
-        let first = master.into_iter().chain(rounds).chain(slots).chain(tibe_key).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
+        let first = master.into_iter().chain(rounds).chain(slots).chain(beacon).chain(tibe_key).chain(step.into_iter().flat_map(|f| [f.clone(), format!("{f}.signed")])).collect();
         // A network without such a key has no file of it.
         config.flow_secret_file = files.beside.as_ref().filter(|_| n.role == RoleKind::Committee && network.genesis_pool.as_ref().is_some_and(|p| p.flow_epoch_key_hex.is_some())).map(|f| at.join(READ).join(f));
         config.certs_dir = Some(at.join("etc/artifacts"));
@@ -950,6 +951,9 @@ mod tests {
         let text = fs::read_to_string(&script).unwrap();
         let member = text.lines().find(|l| l.starts_with("deploy 'committee-2'")).unwrap();
         let mut expected_first = vec!["own/committee-2.master.key", "own/committee-2.master.key.rounds"];
+        if network.agent_beacon.as_ref().is_some_and(|b| b.holders.iter().any(|h| h.contains(&2))) {
+            expected_first.push("own/committee-2.master.key.beacon");
+        }
         if network.tibe_master_pk.is_some() {
             expected_first.push("own/tibe-seat-2.key");
         }

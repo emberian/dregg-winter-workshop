@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The agent that a network begins with, in the ledger: a sequencer that proves and a member that does not make the same batches of what is done with it.
 
-use panzk_zkvm::solana_squared::agent::{Act, Agent, Brain, Letter, Move};
+use panzk_zkvm::solana_squared::agent::{Act, Agent, Brain, Letter, Move, Opening};
 
 use super::*;
 use crate::agent::{DESK_LAMPORTS, brain_shown, moves_of, shown, word_moving};
@@ -10,7 +10,22 @@ use crate::wire::{AgentAct, AgentParty};
 const FEE: u64 = 5_000;
 
 /// A network of four producers after its first deposits, and the agent that it began with.
-fn desk() -> (Net, Root) {
+fn open_slot(manifest: &crate::config::NetworkManifest, keys_dir: &std::path::Path, slot: u64) -> Opening {
+    let cfg = manifest.agent_beacon.as_ref().expect("agent beacon");
+    let mut all = crate::beacon::Beacon::open(Some(cfg), None).unwrap();
+    for i in 0..manifest.members.len() {
+        let p = keys_dir.join(format!("committee-{i}.master.key.{}", crate::beacon::FILE));
+        let mut b = crate::beacon::Beacon::open(Some(cfg), Some(&p)).unwrap();
+        for (s, own) in b.due(std::iter::once(slot), slot, 0, 100) {
+            for (j, x) in own {
+                all.take(s, j, x).unwrap();
+            }
+        }
+    }
+    all.opening(slot).expect("all beacon secrets opened")
+}
+
+fn desk() -> (Net, Root, crate::config::NetworkManifest, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let o = KeygenOptions {
         max_seqs: 1, max_rounds: 1, ticket_bits: 0, producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
@@ -29,17 +44,12 @@ fn desk() -> (Net, Root) {
     let mut n = Net { _dir: dir, sequencer, member, state, told: vec![] };
     let mut first = m.genesis_markets.as_ref().unwrap().deposits().unwrap();
     first.push(m.genesis_agent.as_ref().unwrap().deposit().unwrap());
-    n.next_block();
+    let keys_dir = made.keys_dir.clone();
     n.batch(&first, vec![]);
-    (n, key)
+    (n, key, m, keys_dir)
 }
 
 impl Net {
-    /// The draw of the block before the batch that is made next.
-    fn next_block(&mut self) {
-        let drawn = Some([self.state.seq + 1, 0xd4a3, 5, 6]);
-        (self.sequencer.drawn, self.member.drawn) = (drawn, drawn);
-    }
 
     fn agent(&self, key: &Root) -> &Agent {
         &self.state.agents[key].agent
@@ -62,7 +72,6 @@ impl Net {
 
     /// A batch of `actions`, after which the ledger's account has what the agent says that it holds.
     fn done(&mut self, key: &Root, actions: Vec<MempoolAction>) -> Vec<Value> {
-        self.next_block();
         let said = self.batch(&[], actions).results.into_iter().map(Result::unwrap).collect();
         let (usd, a) = (self.e().asset, self.agent(key));
         assert_eq!(self.has(key, usd), [a.held() as i128, a.held_of(usd) as i128]);
@@ -76,7 +85,7 @@ impl Net {
 
 #[test]
 fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
-    let (mut n, key) = desk();
+    let (mut n, key, manifest, keys_dir) = desk();
     let usd = n.e().asset;
     let terms = n.state.agents[&key].terms.clone();
     assert_eq!((terms.reserve, terms.epoch_cap, n.agent(&key).treasury), (10 * SOL, 3 * SOL / 2, DESK_LAMPORTS));
@@ -109,7 +118,8 @@ fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
     let cut = MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Cut, number: 7, with: None };
     n.done(&key, vec![cut]);
     n.done(&key, vec![]);
-    let crank = n.agent_move(&key, &b, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, Moves::lamports(4 * FEE as i64), 8);
+    let op = open_slot(&manifest, &keys_dir, n.agent(&key).cut.as_ref().unwrap().slot + 1);
+    let crank = n.agent_move(&key, &b, AgentAct::Crank { opening_hex: Some(hex::encode(op.to_bytes())), shown_hex: None }, |keeper| Move::Crank { keeper, opening: Opening::default(), shown: None }, Moves::lamports(4 * FEE as i64), 8);
     n.done(&key, vec![crank]);
 
     let kept = &n.state.agents[&key];
@@ -117,7 +127,7 @@ fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
     assert_eq!((o.refused.len(), o.acts.iter().filter(|x| matches!(x, Act::Soon(_))).count()), (2, 4));
     assert_eq!((kept.agent.treasury, kept.agent.spent), (DESK_LAMPORTS - 70_000, 70_000));
     assert_eq!((kept.agent.asset_vaults[0].treasury, kept.agent.asset_vaults[0].spent), (had.treasury - 500, 1_000));
-    let v = shown(&key, kept, n.slot());
+    let v = shown(&key, kept, n.slot(), &crate::beacon::Beacon::default());
     assert_eq!(v["asset_treasury"][0]["treasury"], (had.treasury - 500).to_string());
     assert_eq!(v["asset_dues"][0]["deltas"], json!([{ "asset": usd.to_string(), "amount": "1000" }]));
     let ports: Vec<_> = v["soon_ports"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["last"]["id"].as_str().unwrap())).collect();
@@ -145,7 +155,8 @@ fn a_network_begins_with_an_agent_that_pays_two_assets_and_makes_promises() {
     let cut = MempoolAction::AgentMove { address_hex: hex::encode(address_of(&key)), what: AgentAct::Cut, number: 12, with: None };
     n.done(&key, vec![cut]);
     n.done(&key, vec![]);
-    let crank = n.agent_move(&key, &b, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, Moves::lamports(FEE as i64), 13);
+    let op = open_slot(&manifest, &keys_dir, n.agent(&key).cut.as_ref().unwrap().slot + 1);
+    let crank = n.agent_move(&key, &b, AgentAct::Crank { opening_hex: Some(hex::encode(op.to_bytes())), shown_hex: None }, |keeper| Move::Crank { keeper, opening: Opening::default(), shown: None }, Moves::lamports(FEE as i64), 13);
     n.done(&key, vec![crank]);
     let second = promises(&n.state.agents[&key].last.as_ref().unwrap().outcome);
     assert_eq!(second.len(), 1);
@@ -160,7 +171,7 @@ fn three_asset_pay_vec_settles_in_three_step_transactions() {
     use panzk_zkvm::solana_squared::basket_market::Store;
     use crate::agent::{home, word_for_tx};
 
-    let (mut n, genesis) = desk();
+    let (mut n, genesis, manifest, keys_dir) = desk();
     let house = User(n.sequencer.house.as_ref().unwrap().clone());
     let alice = User(SigningKey::from_bytes(&[0x74; 32]));
     let assets: [u64; 3] = std::array::from_fn(|i| n.e().goods[i].asset);
@@ -169,7 +180,7 @@ fn three_asset_pay_vec_settles_in_three_step_transactions() {
     terms.asset_caps = assets.map(|asset| AssetCap { asset, epoch_cap: 20, reserve: 1 }).to_vec();
     let pay = Does::PayVec { to: Whom::Sender, deltas: vec![(a, Amount::Lit(1)), (b, Amount::Lit(5)), (a, Amount::Lit(2)), (c, Amount::Lit(7))] };
     let mind = Mind::Reflex(vec![Rule { tag: Some(4), odds: 256, times: 1, does: vec![pay] }]);
-    let key = home(&terms, &mind, 42);
+    let key = home(&terms, &mind, 42, None);
     let address_hex = hex::encode(address_of(&key));
     let create = MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 42, brain: None };
     let account = |number| MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(alice.pk())), commitment: PLAIN, number, signer_pubkey_hex: Some(alice.hex()) };
@@ -194,7 +205,8 @@ fn three_asset_pay_vec_settles_in_three_step_transactions() {
     n.done(&key, vec![letter]);
     n.done(&key, vec![MempoolAction::AgentMove { address_hex: address_hex.clone(), what: AgentAct::Cut, number: 5, with: None }]);
     n.done(&key, vec![]);
-    let crank = n.agent_move(&key, &alice, AgentAct::Crank { shown_hex: None }, |keeper| Move::Crank { keeper, shown: None }, Moves::lamports(FEE as i64), 6);
+    let op = open_slot(&manifest, &keys_dir, n.agent(&key).cut.as_ref().unwrap().slot + 1);
+    let crank = n.agent_move(&key, &alice, AgentAct::Crank { opening_hex: Some(hex::encode(op.to_bytes())), shown_hex: None }, |keeper| Move::Crank { keeper, opening: Opening::default(), shown: None }, Moves::lamports(FEE as i64), 6);
     n.done(&key, vec![crank]);
     assert_eq!(n.agent(&key).asset_dues.len(), 3);
     for (number, (asset, amount)) in (7..).zip([(a, 3), (b, 5), (c, 7)]) {

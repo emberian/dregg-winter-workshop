@@ -3,7 +3,8 @@
 // any keys: it checks each header against the committee's entry that was pinned when the node was first seen.
 import { batch as update, createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
-import { Node, type NodeState, type TransportStatus, baseUrl, behindRelays, transportStatus } from "../wallet-ext/src/node";
+import { type AgentBeacon, Node, type NodeState, type TransportStatus, baseUrl, behindRelays, transportStatus } from "../wallet-ext/src/node";
+import { parseAgentBeacon } from "./lib/agent_proof";
 import { fetched } from "../wallet-ext/src/prover";
 import { type Network, networkOf } from "../wallet-ext/src/wallet";
 import { unhex } from "../wallet-ext/src/wire";
@@ -115,6 +116,7 @@ export function createChain() {
   const [url, setUrl] = createSignal(begin());
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
+  const [agentBeacon, setAgentBeacon] = createSignal<AgentBeacon>();
   const [transport, setTransport] = createSignal<TransportStatus>();
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<State>();
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
@@ -144,13 +146,15 @@ export function createChain() {
     setStatus(s);
     // The node asks a producer for this. When none answers, the rest is still there.
     if (s.sealed) void asked<{ sealed_round: Round | null }>(node, "/next").then(n => n.sealed_round, () => null).then(r => { if (mine === run) setRound(r); });
-    // A failed opening changes window[].shut without advancing the certified batch.
+    // A failed opening changes window[].shut, and arriving beacon secrets flip a cut agent from waiting to "crank", without advancing the certified batch.
     const sameBatch = s.certified_seq === null ? !!state() : state()?.batches === String(s.certified_seq + 1);
-    if (sameBatch && (!state()?.window.some(o => !o.shut) || Date.now() - windowRead < 15_000)) return;
+    const awaitingBeacon = !!state()?.agents?.some(a => a.cut && a.next !== "crank" && a.next !== "pass");
+    if (sameBatch && !awaitingBeacon && (!state()?.window.some(o => !o.shut) || Date.now() - windowRead < 15_000)) return;
     const next = await (first?.state ?? node.state()), core = await checker(), from = performance.now();
     if (mine !== run) return;
     windowRead = Date.now();
-    if (sameBatch && next.commitment === state()?.commitment && JSON.stringify(next.window) === JSON.stringify(state()?.window)) return;
+    if (sameBatch && next.commitment === state()?.commitment && JSON.stringify(next.window) === JSON.stringify(state()?.window)
+      && JSON.stringify(next.agents?.map(a => a.next)) === JSON.stringify(state()?.agents?.map(a => a.next))) return;
     if (next.light) {
       const bytes = unhex(next.light);
       try {
@@ -193,7 +197,7 @@ export function createChain() {
     read.clear();
     update(() => {
       setUrl(at); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
-      setNetwork(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
+      setNetwork(undefined); setAgentBeacon(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
       setLight(undefined); setRound(undefined); setSeen([]); setPace(SETTLES);
     });
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
@@ -249,6 +253,7 @@ export function createChain() {
           else if (known !== undefined && known !== got.anchor) { setStranger(got.anchor); setLink({ is: "down", why: "This address served another network before. Its vault and committee are not the ones this page pinned." }); return; }
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
           setRuns(runsOf(raw));
+          setAgentBeacon(parseAgentBeacon(raw.agentBeacon));
           setRestarted(ours && localStorage.getItem(RESTARTED + got.vault) !== null);
           const tx = await transportStatus(node.url, got.relays, got.onionGateway, { vault: got.vault, anchor: got.anchor });
           if (mine !== run) return;
@@ -290,7 +295,7 @@ export function createChain() {
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     /** Who makes the batches, where that is not one sequencer. */
     producers: () => status()?.producers ?? undefined,
-    url, link, network, transport, status, state, light, seen, stranger, restarted, round, batch,
+    url, link, network, agentBeacon, transport, status, state, light, seen, stranger, restarted, round, batch,
     /** This browser has an account on the new network. */
     arrived() { localStorage.removeItem(RESTARTED + network()?.vault); setRestarted(false); },
     node: () => new Node(url()),

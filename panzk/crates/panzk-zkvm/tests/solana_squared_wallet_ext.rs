@@ -141,7 +141,7 @@ fn the_browser_wallets_one_time_keys_sign_the_legs_of_the_step_ledger() {
 /// What the wallet does with an agent is signed as the transaction that the agent's own rule makes of the move.
 #[test]
 fn the_browser_wallets_letters_are_the_agents_moves() {
-    use panzk_zkvm::solana_squared::agent::{Agent, Due, Letter, Move as Deed, Way};
+    use panzk_zkvm::solana_squared::agent::{Agent, Due, Letter, Move as Deed, Opening, Way};
     let v = vectors();
     let root = |b: &[u8]| short(&solana_key(&b.try_into().unwrap()));
     let (state, agent): (Root, _) = ([1, 0, 0, 0], solana_key(&[7; 32]));
@@ -154,7 +154,7 @@ fn the_browser_wallets_letters_are_the_agents_moves() {
     for (name, m, lamports) in [
         ("update_agent_mail", Deed::Mail(letter), -5000),
         ("update_agent_fund", Deed::Fund { from: wide(&me), lamports: 5000 }, -5000),
-        ("update_agent_crank", Deed::Crank { keeper: wide(&me), shown: None }, 5000),
+        ("update_agent_crank", Deed::Crank { keeper: wide(&me), opening: Opening::default(), shown: None }, 5000),
         ("update_agent_collect", Deed::Collect { place: 2 }, 5000),
     ] {
         let tx = m.asks(&agent, &before, number).unwrap().tx();

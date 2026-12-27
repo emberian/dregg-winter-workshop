@@ -60,7 +60,7 @@ const word = n => n.toString(16).padStart(2, "0").repeat(32);
 const NETWORK = JSON.parse(readFileSync(new URL("network.json", import.meta.url), "utf8"));
 /** Pages that wait for a word which no such network says: no proof settles what they send. Their forms are tried below with the word added. A word that a node begins to say
  * is taken out here, and the check that they are not offered says so. */
-const TO_COME = { contracts: true, agents: true };
+const TO_COME = { contracts: true };
 /** A network that runs programs of Solana, and has public accounts in place of private notes. */
 const OTHER_KIND = { solana: "00".repeat(50), notes: false };
 function fixture() {
@@ -362,8 +362,9 @@ try {
     check("the opened network says no word of what is to come", !Object.keys(TO_COME).some(k => k in NETWORK) && NETWORK.settledBy === "proof");
     const app = await open("/#/apps", "light", { width: 390, height: 820 }, path => path.startsWith("/explore/account/") ? { history: [], crossed: [] } : said[path] ?? null);
     await app.getByRole("link", { name: "Child ledgers" }).waitFor();
-    check("no page of what is to come is offered", !await app.locator('a[href="#/apps/new"],a[href="#/apps/treasury/open"],a[href="#/apps/across/new"],a[href="#/apps/kernel/new"]').count());
-    for (const kind of ["agent", "identity", "contract", "treasury", "across"]) {
+    check("agent creation is offered on the opened network", await app.locator('a[href="#/apps/new"]').count() > 0);
+    check("no page of what is to come is offered", !await app.locator('a[href="#/apps/treasury/open"],a[href="#/apps/across/new"],a[href="#/apps/kernel/new"]').count());
+    for (const kind of ["identity", "contract", "treasury", "across"]) {
       await app.evaluate(h => { location.hash = h; }, "#/apps/" + kind + "/new");
       await app.getByRole("heading", { name: "App accounts are unavailable on this network" }).waitFor();
       check("no form for " + kind, !await app.locator("[data-action]").count());

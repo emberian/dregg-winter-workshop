@@ -1,0 +1,4 @@
+panzk/recorded-agent	cmd	.	cargo run --locked -q --profile test -p panzk-zkvm --example record_shapes	-- @OUT@/panzk/crates/panzk-zkvm/artifacts agent	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/agent/header.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/agent/cursors.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/agent/calls.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/agent/shape.txt panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/agent/runs.txt	12	panzk/solana-squared-closing,panzk/verifier,panzk/solana-squared-contract
+# reviewed-command	panzk/recorded-agent	489295613a501858f5c56a8f
+panzk/verifier-agent	cmd	panzk/lean	sh -c 'lake build -q panzk-verifier-emit && .lake/build/bin/panzk-verifier-emit "$1" "$1/agent"' emit	@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier	panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/agent/verifier.desc	12	panzk/recorded-agent
+# reviewed-command	panzk/verifier-agent	05800b57e187b4fbb4ce1b79

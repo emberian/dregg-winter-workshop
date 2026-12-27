@@ -2,7 +2,7 @@
 //! An agent that nobody has the key of, on the chain of five producers: Alice writes to it, strangers run it for the letters' fees, and it pays her out of its own money.
 
 use panzk_zkvm::solana_squared::agent::brain::letter;
-use panzk_zkvm::solana_squared::agent::{Agent, Brain, Host, Letter, Mind, Move, Terms};
+use panzk_zkvm::solana_squared::agent::{Agent, Beacon, Brain, Host, Letter, Mind, Move, Opening, Terms};
 use solana_squared_node::agent::{DESK_LAMPORTS, answers, home, word_moving};
 use solana_squared_node::book::flows_of;
 use solana_squared_node::wire::{AgentAct, AgentParty, read_header};
@@ -22,14 +22,8 @@ impl Known {
         hex::encode(&wide(&self.key)[..32])
     }
 
-    /// The agent as producer `i` has it, with the draw that its episode waited for.
-    fn at(&self, s: &Sim, i: u32) -> (Agent, Option<Root>) {
-        let kept = &s.producer(i).head().unwrap().agents[&self.key];
-        (kept.agent.clone(), kept.draw)
-    }
-
     fn now(&self, s: &Sim) -> Agent {
-        self.at(s, 0).0
+        s.producer(0).head().unwrap().agents[&self.key].agent.clone()
     }
 
     /// A move that needs nobody's word.
@@ -58,7 +52,7 @@ impl Known {
     }
 
     fn crank(&self, s: &Sim, u: &SigningKey, reward: u64, number: u64) -> MempoolAction {
-        self.with(s, u, AgentAct::Crank { shown_hex: None }, &Move::Crank { keeper: wide(&key_of(&address(u))), shown: None }, reward as i64, number)
+        self.with(s, u, AgentAct::Crank { opening_hex: None, shown_hex: None }, &Move::Crank { keeper: wide(&key_of(&address(u))), opening: Opening::default(), shown: None }, reward as i64, number)
     }
 }
 
@@ -68,6 +62,25 @@ fn on_a_nodes_stack(test: fn()) {
     if let Err(e) = t.join() {
         std::panic::resume_unwind(e);
     }
+}
+
+fn network_beacon(s: &Sim) -> Beacon {
+    s.made.manifest.agent_beacon.as_ref().expect("network beacon").beacon().unwrap()
+}
+
+fn wait_opening(s: &mut Sim, slot: u64) -> Opening {
+    for _ in 0..80 {
+        let id = s.ask(PeerId::Producer(0), RpcRequest::GetAgentBeacon { slot });
+        s.until("beacon reply", 60_000, |s| s.replies.contains_key(&id));
+        if let Ok(v) = &s.replies[&id]
+            && let Some(h) = v["opening_hex"].as_str()
+        {
+            return Opening::from_bytes(&hex::decode(h).unwrap()).unwrap();
+        }
+        let later = s.now + 500;
+        s.until("beacon secrets broadcast", 60_000, |s| s.now >= later);
+    }
+    panic!("beacon opening for slot {slot} never arrived");
 }
 
 /// Have `make`'s action in a batch, by producer `to`. A leg is signed for one batch, so one that went without it is asked again.
@@ -103,9 +116,9 @@ fn strangers_run_it() {
     s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&patron) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
 
     // Half of the letters are paid what they ask.
-    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: None };
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL, epoch_slots: 1_000, bounty: FEE, room: 8, words: 8, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: None, beacon: network_beacon(&s) };
     let mind = answers(128, 1_000);
-    let a = Known { key: home(&terms, &mind, 0), terms: terms.clone() };
+    let a = Known { key: home(&terms, &mind, 0, None), terms: terms.clone() };
     act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: None });
     act(&mut s, 1, "its first money", |s| {
         let from = wide(&key_of(&address(&patron)));
@@ -130,12 +143,12 @@ fn strangers_run_it() {
     s.up(PeerId::Committee(1));
     s.until("the two are back", 120_000, Sim::agree);
 
-    // What the episode comes to, by anybody's own reckoning from the chain of blocks: the block after the cut's draws for it, and no other.
-    let after = s.blocks().iter().find(|b| b.seq + 1 == cut.slot + 1).expect("the block after the cut").header.summary.last_vrf_out;
-    let host = Host { draws: [(cut.slot + 1, wide(&after))].into(), ..Host::default() };
+    // What the episode comes to, by anybody's own reckoning from the beacon opening of slot `cut.slot + 1`.
+    let opening = wait_opening(&mut s, cut.slot + 1);
+    let host = Host::default();
     let before = a.now(&s);
-    let (_, o) = before.episode(&terms, &wide(&a.key), cut.slot + 2, &host, None).unwrap();
-    let wins = o.seed[0] < 128;
+    let (_, o) = before.episode(&terms, &wide(&a.key), cut.slot + 2, &opening, &host, None).unwrap();
+    let wins = o.acts.iter().any(|act| matches!(act, panzk_zkvm::solana_squared::agent::Act::Pay { lamports, .. } if *lamports == ASKED));
     let paid = if wins { ASKED } else { 1 };
     step(&format!("the draw is {:02x}: the letter {}", o.seed[0], if wins { "is paid what it asks" } else { "gets one lamport" }), &s);
 
@@ -198,6 +211,7 @@ fn the_first_agent_answers() {
     act(&mut s, 3, "the cut", |_| a.alone(AgentAct::Cut, 2));
     let slot = a.now(&s).cut.expect("a cut").slot;
     s.until("the draw", 120_000, |s| s.agree() && s.producer(0).head().unwrap().ledger.slot > slot);
+    let _ = wait_opening(&mut s, slot + 1);
     act(&mut s, 1, "the episode", |s| a.crank(s, &keeper, FEE, 3));
     let now = a.now(&s);
     assert_eq!((now.asset_dues.len(), &now.asset_dues[0].deltas[..], now.asset_vaults[0].spent), (1, &[(usd, 1_000)][..], 1_000));
@@ -223,9 +237,9 @@ fn five_producers_check_a_thought() {
     let step = |what: &str, s: &Sim| println!("{:>6.1?} {:>7} ms: {what}; {} batches", start.elapsed(), s.now, s.blocks().len());
     let [alice, bob, keeper] = [0, 1, 2].map(user);
     s.until("deposits are in", 200_000, |s| s.agree() && s.lamports(&bob) == 100 * SOL && s.lamports(&alice) == 100 * SOL);
-    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: None };
+    let terms = Terms { least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: None, beacon: network_beacon(&s) };
     let mind = Mind::Vk(Brain::letters().digest());
-    let a = Known { key: home(&terms, &mind, 7), terms: terms.clone() };
+    let a = Known { key: home(&terms, &mind, 7, None), terms: terms.clone() };
     act(&mut s, 0, "an agent", |_| MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 7, brain: None });
     act(&mut s, 1, "its first money", |s| {
         let from = wide(&key_of(&address(&bob)));
@@ -238,6 +252,7 @@ fn five_producers_check_a_thought() {
     act(&mut s, 0, "the cut", |_| a.alone(AgentAct::Cut, 5));
     let slot = a.now(&s).cut.expect("a cut").slot;
     s.until("the draw", 120_000, |s| s.agree() && s.producer(0).head().unwrap().ledger.slot > slot);
+    let _ = wait_opening(&mut s, slot + 1);
     step("the letters are cut off, and their draw is there", &s);
     // Nobody who has no proof gets anywhere, and nobody passes over an episode that can be made.
     let id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action: a.alone(AgentAct::Pass, 6) });
@@ -273,10 +288,10 @@ fn the_agent_pays_for_its_brain() {
     let wire = |slbc: &[u8], slrn: &[u8]| BrainWire { slbc_hex: hex::encode(slbc), slrn_hex: hex::encode(slrn) };
     let asks = BrainAsks { reward: 1_000_000, weights: Weights::default() };
     let terms = Terms {
-        least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: Some(asks),
+        least: FEE, reserve: SOL, epoch_cap: SOL / 2, epoch_slots: 1_000, bounty: FEE, room: 8, words: 16, lapse: 1_000, delay: 100, asset_caps: vec![], soon_vks: vec![], asks: Some(asks), beacon: network_beacon(&s),
     };
     let mind = Mind::Vk(old.digest());
-    let a = Known { key: home(&terms, &mind, 0), terms: terms.clone() };
+    let a = Known { key: home(&terms, &mind, 0, None), terms: terms.clone() };
     act(&mut s, 0, "an agent with a brain of its own", |_| MempoolAction::AgentCreate {
         terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(mind.to_bytes()), number: 0, brain: Some(wire(old.parts().0, old.parts().1)),
     });
@@ -291,6 +306,7 @@ fn the_agent_pays_for_its_brain() {
         act(s, 3, "the cut", |_| a.alone(AgentAct::Cut, number + 1));
         let slot = a.now(s).cut.expect("a cut").slot;
         s.until("the draw", 120_000, |s| s.agree() && s.producer(0).head().unwrap().ledger.slot > slot);
+        let _ = wait_opening(s, slot + 1);
         act(s, 4, "the episode", |s| a.crank(s, &keeper, FEE, number + 2));
         let now = a.now(s);
         let last = now.dues.last().unwrap();
@@ -360,4 +376,31 @@ fn the_agent_pays_for_its_brain() {
     s.l1.execute_action(&L1Action::ClaimExit { first: all.first, index: all.own.start, exits: all.exits }).unwrap();
     assert_eq!(s.l1.balance(&finder).unwrap(), 10_000_000 + prize, "the finder has the prize on L1");
     assert_eq!(s.l1.balance(&thief).unwrap(), 0);
+}
+
+/// A proof-settled 5-producer Samasika network (`L1ExecutionKind::in_room`) generates
+/// `GenesisAgentConfig::proved`, `agent_shape_hex`, and `agent_beacon` cleanly via
+/// `generate_cluster_configs` and admits a proof-discharged `SovereignBook` reflex agent.
+#[test]
+fn a_proved_networks_genesis_agent_config_and_beacon_work_without_committee_fast_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: solana_squared_node::config::L1ExecutionKind::in_room(solana_squared_node::cli::ROOM),
+        lease_slots: 100,
+        max_seqs: 32,
+        provers: 1,
+        producers: STAKES.to_vec(),
+        seats: 5,
+        slot_len: SLOT,
+        agent_lamports: DESK_LAMPORTS,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&o).unwrap();
+    assert!(made.manifest.takes_agents().unwrap());
+    assert!(made.manifest.agent_shape().unwrap().is_some());
+    assert!(made.manifest.agent_beacon.is_some());
+    let g = made.manifest.genesis_agent.as_ref().expect("proved genesis agent");
+    assert!(!g.shape_hex.is_empty());
+    let (_, kept) = g.first().unwrap();
+    assert!(panzk_zkvm::solana_squared::agent::book::provable(&kept.terms, &kept.agent.mind).is_ok());
 }

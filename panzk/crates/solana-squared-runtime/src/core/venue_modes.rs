@@ -122,6 +122,17 @@ impl ProofMode {
         if env.proved && env.world.root_clearing.is_some() { L1Proof } else { Self::ROOT_BOOK }
     }
 
+    pub(crate) fn agent(env: &Env, state: &DeskState, key: &Root, kept: &crate::book::AgentKept) -> Self {
+        let Some(shape) = env.world.agents.shape else { return Unproved };
+        let proved_vk = wide(&panzk_zkvm::solana_squared::step::short(&panzk_zkvm::solana_squared::evidence::agent_vk(&kept.terms, Some(shape))));
+        let on_ledger = state.ledger.get(key).and_then(|a| a.as_vk()).is_some_and(|a| a.vk == proved_vk);
+        if env.proved && on_ledger && panzk_zkvm::solana_squared::agent::book::provable(&kept.terms, &kept.agent.mind).is_ok() {
+            L1Proof
+        } else {
+            Unproved
+        }
+    }
+
     // Cover.bands_sets is committed only after verification against the
     // position's coefficients, binding and posted amount in polytope_cover.
     // A Mosaic-keyed margin escrow on a `venues`-room proof vault discharges in L1 proof.
@@ -189,6 +200,9 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     // The contracts check circuit wires and upgrade certificates in their
     // respective evidence handlers. Their ledger transitions remain native
     // unless the account is registered under a Mosaic step key in the `venues` room.
+    for (k, kept) in &state.agents {
+        add("agent", address_of(k), ProofMode::agent(env, state, k, kept));
+    }
     for k in state.contracts.keys() {
         add("bounty", address_of(k), Unproved);
     }

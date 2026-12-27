@@ -94,6 +94,7 @@ pub const KINDS: &[Kind] = &[
     kind("committee-*.master.key", Tier::Erased, false, LOG, "makes a member's votes and opens what was sealed to it, for the whole first epoch"),
     kind("committee-*.master.key.slots", Tier::Erased, false, LOG, "opens this member's first window of slot orders, erased when pair 255 is spent"),
     kind("committee-*.master.key.rounds", Tier::Erased, false, Some("the .master.key of the same member"), "with that key, opens what the member's precommits of the first epoch carried"),
+    kind("committee-*.master.key.beacon", Tier::Hot, false, Some("the .master.key of the same member"), "opens this member's trees of agents' episode beacon when a slot settles"),
     kind("committee-*.step.key", Tier::Hot, false, SIGNED, "a member's one-time keys, which sign settlements for a vault beside a verifier"),
     kind("committee-*.flow.key", Tier::Hot, false, LOG, "a member's share of the key that private orders are encrypted to, in every epoch"),
     kind("committee-*.flow-zl.key", Tier::Hot, false, LOG, "a member's single-use preprocessing stock for zero-leak flow clearing"),
@@ -182,7 +183,7 @@ fn file(path: &Path, kind: Option<&'static Kind>) -> Row {
         Ok(s) if kind.is_some_and(|k| k.ed25519) => public = Some(Pubkey::new_from_array(SigningKey::from_bytes(&s).verifying_key().to_bytes()).to_string()),
         Ok(_) => {}
         // A member's share of the flow key, zero-leak stock, and round grants are longer, and its node reads them when it starts.
-        Err(_) if kind.is_some_and(|k| ["committee-*.flow.key", "committee-*.flow-zl.key", "committee-*.master.key.rounds"].contains(&k.name)) => {}
+        Err(_) if kind.is_some_and(|k| ["committee-*.flow.key", "committee-*.flow-zl.key", "committee-*.master.key.rounds", "committee-*.master.key.beacon"].contains(&k.name)) => {}
         Err(_) if kind.is_some_and(|k| k.name == "tibe-seat-*.key") => {
             if std::fs::read(path).ok().and_then(|b| crate::tibe::TibeMemberSecret::from_bytes(&b)).is_none() {
                 found.push((Found::Bad, format!("{}: malformed TIBE seat secret", path.display())));

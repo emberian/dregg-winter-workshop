@@ -201,10 +201,11 @@ pub fn write_vk_desc(w: &mut BinWriter, d: &VkDesc) -> Result<(), String> {
             w.u8(7);
             write_bounty_terms(w, t);
         }
-        VkDesc::Agent(t, mind) => {
+        VkDesc::Agent(t, mind, shape) => {
             w.u8(31);
             w.bytes(&t.to_bytes());
             w.bytes(&mind.to_bytes());
+            w.opt(shape.as_ref(), |w, s| w.root(s));
         }
         VkDesc::WalletAuthority(k) => { w.u8(60); w.fixed(k); }
         VkDesc::WalletBook(book) => {
@@ -235,7 +236,7 @@ pub fn read_vk_desc(r: &mut BinReader<'_>) -> Option<VkDesc> {
         5 => VkDesc::Shielded(read_shielded_key(r)?),
         23 => VkDesc::Child(Code { tree: r.root()? }),
         20 => VkDesc::Collection(CollectionKey { name: String::from_utf8(r.vec(64)?).ok()?, pieces: [r.fixed()?, r.fixed()?, r.fixed()?], moving: r.fixed()? }),
-        31 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, agent::Mind::from_bytes(r.slice(agent::MOST_MIND)?)?),
+        31 => VkDesc::Agent(agent::Terms::from_bytes(r.slice(agent::MOST_TERMS)?)?, agent::Mind::from_bytes(r.slice(agent::MOST_MIND)?)?, r.opt(BinReader::root)?),
         30 => VkDesc::NoteBox,
         34 => VkDesc::ReverseOrder,
         24 => VkDesc::KernelBounty(read_kernel_bounty_terms(r)?),
@@ -362,6 +363,7 @@ const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 const MOSAIC: u8 = 45;
 const PROVEN: u8 = 46;
+const PROVED_AGENT: u8 = 47;
 use panzk_zkvm::solana_squared::step::closing::ProgramCall;
 /// The tag of what shows that a call does not run.
 const STUCK: u8 = 8;
@@ -633,6 +635,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         }
         Proof::Agent(l) => {
             w.u8(10);
+            w.bytes(&l.to_bytes());
+        }
+        Proof::ProvedAgent(l) => {
+            w.u8(PROVED_AGENT);
             w.bytes(&l.to_bytes());
         }
         Proof::WalletAuthority(turn) => { w.u8(60); w.bytes(turn); }
@@ -1196,6 +1202,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
             Proof::Solana(Box::new(SolanaProof { message, signatures, before, aside, runs: BTreeMap::new(), steps: None }))
         }
         10 => Proof::Agent(Box::new(agent::AgentLeg::from_bytes(r.slice(MOST_AGENT)?)?)),
+        PROVED_AGENT => Proof::ProvedAgent(Box::new(agent::AgentLeg::from_bytes(r.slice(MOST_AGENT)?)?)),
         STUCK => {
             let [data, message] = [r.vec(1 << 16)?, r.vec(1 << 16)?];
             let accounts = read_sparse(r)?;
@@ -1894,9 +1901,12 @@ pub enum AgentAct {
     Mail { words: Vec<u64>, fee: u64 },
     Fund { lamports: u64 },
     Cut,
-    /// Make the episode. The other account has the reward. Of a brain's thought `shown_hex` has the words and the proof ([`agent::Shown::to_bytes`]); a producer that has the brain
+    /// Make the episode. The other account has the reward. `opening_hex` opens the slot after the cut under the agent's beacon ([`agent::Opening::to_bytes`]); a producer to which its secrets came adds
+    /// it where it is left out. Of a brain's thought `shown_hex` has the words and the proof ([`agent::Shown::to_bytes`]); a producer that has the brain
     /// adds them where they are left out.
     Crank {
+        #[serde(default)]
+        opening_hex: Option<String>,
         #[serde(default)]
         shown_hex: Option<String>,
     },
@@ -2367,6 +2377,11 @@ pub enum WireMsg {
     },
     FetchOpened {
         seq: u64,
+    },
+    /// Secrets of a slot that is settled, for the agents that wait for its draw: a tree's number, and [`agent::Opening::to_bytes`] of its one secret ([`crate::beacon::Beacon::take`]).
+    AgentSecrets {
+        slot: u64,
+        secrets_hex: Vec<(u32, String)>,
     },
     /// The producers' stakes under a root that L1 had when an epoch began: place, key and stake of each.
     FetchStakes {
@@ -2947,6 +2962,8 @@ pub enum RpcRequest {
     QuoteAmm { sell: bool, amount: u64 },
     /// `GET /agents/brain/<key>`: the circuit and the run order of a brain of agents.
     GetAgentBrain { key_hex: String },
+    /// `GET /agents/beacon/<slot>`: what opens a slot for the episodes that wait for it, once enough members gave out their secrets ([`crate::beacon`]).
+    GetAgentBeacon { slot: u64 },
     /// `GET /claims`: live claims markets, keyless `ScoringDealer` Q62 hull quotes & NURBS density, and polytope margin covers.
     GetClaims,
     /// `GET /evm`: live `VkDesc::EvmAccount` Ethereum-state accounts and the digests of the circuits admitted for them.

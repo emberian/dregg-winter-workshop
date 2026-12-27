@@ -18,7 +18,6 @@ use dsig_solana_wire::bridge_vault::Header;
 use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_zkvm::solana_squared::Digest;
 use panzk_zkvm::solana_squared::blind_seq::Payload;
-use panzk_zkvm::solana_squared::step::Root;
 
 use panzk_zkvm::solana_squared::shielded_amm::FlowPaid;
 
@@ -76,8 +75,6 @@ pub struct Script {
     /// Public actions, with a receipt in place of each unpaid Flow order.
     pub public: Vec<u8>,
     pub opened: Vec<Unsealed>,
-    /// The draw of the block before, where the network has blocks.
-    pub drawn: Option<Root>,
     /// What came of each check of a proof, and of the room that is left, in the order in which they are made.
     pub checks: Vec<bool>,
     /// One outcome per forced epoch envelope, in inbox order. Only a
@@ -100,7 +97,6 @@ impl Script {
             w.opt(o.holds.as_ref(), |w, p| w.bytes(&p.to_bytes()));
             w.bool(o.void);
         }
-        w.opt(self.drawn.as_ref(), |w, d| w.root(d));
         w.bytes(&self.checks.iter().map(|c| u8::from(*c)).collect::<Vec<_>>());
         // No extension for a batch without epoch envelopes.
         if !self.epoch_openings.is_empty() {
@@ -117,7 +113,6 @@ impl Script {
         let mut s = Script {
             public: r.vec(MOST)?,
             opened: (0..r.u32()?).map(|_| one(&mut r)).collect::<Option<_>>()?,
-            drawn: r.opt(BinReader::root)?,
             checks: r.slice(MOST)?.iter().map(|c| (*c < 2).then_some(*c == 1)).collect::<Option<_>>()?,
             epoch_openings: vec![],
         };
@@ -313,7 +308,7 @@ mod tests {
             opened_ggm_hex: vec![vec![4; 32768].into()], ..Default::default()
         };
         let mut script = Script {
-            public: part.to_bytes(), opened: vec![], drawn: Some([1; 4]), checks: vec![false, true],
+            public: part.to_bytes(), opened: vec![], checks: vec![false, true],
             epoch_openings: vec![Some(vec![5; 7])],
         };
         let expected = digest50_framed(b"solana-squared.made/v1", &[&before, &header.to_bytes(), &script.to_bytes()]);

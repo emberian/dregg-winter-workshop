@@ -161,7 +161,7 @@ impl Street {
     }
 
     fn makes_agent(number: u64) -> MempoolAction {
-        let terms = agent::Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 2, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None };
+        let terms = agent::Terms { least: 5_000, reserve: 1, epoch_cap: 1, epoch_slots: 100, bounty: 5_000, room: 2, words: 16, lapse: 3_600, delay: 1_800, asset_caps: vec![], soon_vks: vec![], asks: None, beacon: agent::Beacon { depth: 6, roots: vec![[1, 2, 3, 4]] } };
         MempoolAction::AgentCreate { terms_hex: hex::encode(terms.to_bytes()), mind_hex: hex::encode(Mind::Vk(Brain::letters().digest()).to_bytes()), number, brain: None }
     }
 
