@@ -625,3 +625,6 @@ import PanZk.Zkvm.WalletAuthorityBookSound
 
 import PanZk.Pool.CompactDarkOrder
 import PanZk.Zkvm.SolanaSquaredKvLegSound
+import PanZk.ZkLean.HolographicRatchet
+import PanZk.Zkvm.SolanaSquaredContractSound
+import PanZk.Zkvm.SolanaSquaredTreasury
