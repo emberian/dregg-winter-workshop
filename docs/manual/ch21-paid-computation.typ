@@ -37,10 +37,10 @@ groups, so even a complete job leaves two in the channel for the buyer.
 The fifth tick is spare capacity. A wallet checking only the expected bill
 of eight could authorize a larger reservation than its owner intended.
 
-For an order with capacity $c$, price $p$ and spending limit $B$, check the
-product $c p$ for overflow and require $c p <= B$ as well as sufficient
-unspent funds. The budget limits what can be locked. The wallet must use the
-amount recovered from the auction as the starting balance.
+For capacity $c$ and price $p$, this buyer reserves exactly $c p$.
+`registered_amount` checks the product for overflow. With a spending limit
+$B$ the wallet must check $c p <= B$ and that the unspent amount recovered
+from the auction covers the reservation.
 
 #example-box("One registered step")[
   In the `verified_purchase` run a buyer requested one step, permitted four
