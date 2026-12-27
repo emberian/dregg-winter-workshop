@@ -453,12 +453,12 @@ theorem computed_batch_exact {B : Nat} (a : Fin flowRank → CrtVecFlow)
 open Dsig.Piop.Twist (tuples)
 open Dsig.Spine.PrimeField (PField PrimeModulus)
 open PanZk.Pool.FlowOrderCombine (Row weigh weigh_zero weigh_linear combine passing mem_passing
-  combine_count combine_twice_count two_draws_suffice)
+  combine_count)
 
 set_option maxHeartbeats 800000
 set_option maxRecDepth 640
 
-private theorem gsStage_zero {q psi len : Nat} (hq : 0 < q) (hdiv : (2 * len) ∣ 256)
+private theorem gsStage_zero {q psi len : Nat} (hdiv : (2 * len) ∣ 256)
     (hpos : 0 < len) :
     gsStage q psi len hdiv hpos (fun _ => 0) = fun _ => 0 := by
   funext idx
@@ -466,10 +466,10 @@ private theorem gsStage_zero {q psi len : Nat} (hq : 0 < q) (hdiv : (2 * len) �
   dsimp only
   split <;> simp [Nat.zero_mod, Nat.mod_self]
 
-private theorem intt256_zero {q psi inv256 : Nat} (hq : 0 < q) :
+private theorem intt256_zero {q psi inv256 : Nat} :
     intt256 q psi inv256 (fun _ => 0) = fun _ => 0 := by
   unfold intt256
-  simp only [gsStage_zero hq]
+  simp only [gsStage_zero]
   funext i
   simp [polyScaleMod]
 
@@ -508,7 +508,7 @@ private theorem intt256_sumFinMod {q psi inv256 : Nat} (hq : 0 < q) :
     ∀ (k : Nat) (f : Fin k → Fin 256 → Nat) (c : Fin 256),
       intt256 q psi inv256 (fun j => sumFinMod q k (fun t => f t j)) c =
         sumFinMod q k (fun t => intt256 q psi inv256 (f t) c)
-  | 0, _, c => congrFun (intt256_zero hq) c
+  | 0, _, c => congrFun (intt256_zero (q := q) (psi := psi) (inv256 := inv256)) c
   | k + 1, f, c => by
     have hadd := intt256_add (q := q) (psi := psi) (inv256 := inv256) hq
       (fun j => sumFinMod q k (fun t => f t.castSucc j)) (f ⟨k, Nat.lt_succ_self k⟩)
@@ -682,7 +682,7 @@ private theorem weigh_r_block (xs : List Nat) (hlen : xs.length = 13056)
         (if h : 6400 + i < 6400 then
           g ⟨(6400 + i) / 256, by unfold flowRank; omega⟩ ⟨(6400 + i) % 256, Nat.mod_lt _ (by decide)⟩
         else 0)).sum = 0 :=
-    sum_range_zero 6656 _ fun i _ => by rw [dif_neg (by omega)]; simp
+    sum_range_zero 6656 _ fun i _ => by rw [dite_eq_right (by omega)]; simp
   rw [htail, Nat.add_zero]
   rw [show List.range 6400 = List.range (flowRank * 256) from rfl]
   rw [sum_range_mul]
@@ -700,7 +700,7 @@ private theorem weigh_r_block (xs : List Nat) (hlen : xs.length = 13056)
       else 0)]
   intro k
   have hlt : j.val * 256 + k.val < 6400 := by have := j.isLt; have := k.isLt; unfold flowRank at *; omega
-  rw [dif_pos hlt]
+  rw [dite_eq_left hlt]
   have hj : (⟨(j.val * 256 + k.val) / 256, by unfold flowRank; omega⟩ : Fin flowRank) = j := by
     apply Fin.ext; dsimp only; have := k.isLt; omega
   have hk : (⟨(j.val * 256 + k.val) % 256, Nat.mod_lt _ (by decide)⟩ : Fin 256) = k := by
@@ -884,8 +884,8 @@ private theorem uRow_holds_iff {q psi inv256 : Nat} (hq : 1 < q)
     unfold uRow
     dsimp only
     by_cases hlt : idx < 6400
-    · rw [dif_pos hlt, dif_pos hlt, if_neg (by omega), Nat.add_zero]
-    · rw [dif_neg hlt, dif_neg hlt, Nat.zero_add]
+    · rw [dite_eq_left hlt, dite_eq_left hlt, ite_eq_right (by omega), Nat.add_zero]
+    · rw [dite_eq_right hlt, dite_eq_right hlt, Nat.zero_add]
   have hidx_lt : 6400 + (i.val * 256 + c.val) < (packedWords bs).length := by
     rw [packedWords_length]
     have := i.isLt; have := c.isLt; unfold flowRank at *; omega
@@ -924,18 +924,18 @@ private theorem place_eq_slotOf (ord : Order) (ht : ord.tick.toNat < 128) (c : F
   cases hsell : ord.sell
   · simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_add]
     by_cases hc : c.val < 128
-    · rw [dif_pos hc]
+    · rw [dite_eq_left hc]
       by_cases heq : ord.tick.toNat = c.val
-      · rw [if_pos heq, if_pos heq.symm]
-      · rw [if_neg heq, if_neg (Ne.symm heq)]
-    · rw [dif_neg hc, if_neg (by omega)]
+      · rw [ite_eq_left heq, ite_eq_left heq.symm]
+      · rw [ite_eq_right heq, ite_eq_right (Ne.symm heq)]
+    · rw [dite_eq_right hc, ite_eq_right (by omega)]
   · simp only [↓reduceIte]
     by_cases hc : c.val < 128
-    · rw [dif_pos hc, if_neg (by omega)]
-    · rw [dif_neg hc]
+    · rw [dite_eq_left hc, ite_eq_right (by omega)]
+    · rw [dite_eq_right hc]
       by_cases heq : 128 + ord.tick.toNat = c.val
-      · rw [if_pos heq, if_pos (by omega)]
-      · rw [if_neg heq, if_neg (by omega)]
+      · rw [ite_eq_left heq, ite_eq_left (by omega)]
+      · rw [ite_eq_right heq, ite_eq_right (by omega)]
 
 private theorem wRow_holds_iff {q psi inv256 : Nat} (hq : 1 < q)
     (hok : checkZetaInverses q psi = true)
@@ -962,8 +962,8 @@ private theorem wRow_holds_iff {q psi inv256 : Nat} (hq : 1 < q)
     unfold wRow
     dsimp only
     by_cases hlt : idx < 6400
-    · rw [dif_pos hlt, dif_pos hlt, if_neg (by omega), Nat.add_zero]
-    · rw [dif_neg hlt, dif_neg hlt, Nat.zero_add]
+    · rw [dite_eq_left hlt, dite_eq_left hlt, ite_eq_right (by omega), Nat.add_zero]
+    · rw [dite_eq_right hlt, dite_eq_right hlt, Nat.zero_add]
   have hidx_lt : 12800 + c.val < (packedWords bs).length := by
     rw [packedWords_length]; have := c.isLt; omega
   have hlot : (wRow q psi inv256 proj b w c).lot (FlowOrderAdmission.place ord) * ord.qty.toNat % q =
@@ -1031,7 +1031,7 @@ private theorem wRow_holds_q0_iff (a : Fin flowRank → CrtVecFlow) (s pk : Flow
   have base := wRow_holds_iff (by decide : 1 < q0) zetasQ0_valid psi0_root512_spec.1 psi0_root512_spec.2
     inv256_spec.1 Prod.fst (epochPubKey a s pk) w ord ht bs c
   simp only [admissionEntry, nttEntry, crtAdd, crtIntt256, crtMatVec, crtDot, flowHat, crtNtt256,
-    encodeIntPoly, intt256Q0, intt256Q1, ntt256Q0, ntt256Q1, encodeScaledSchedule, slotOf]
+    encodeIntPoly, intt256Q0, intt256Q1, ntt256Q0, ntt256Q1, encodeScaledSchedule]
   exact base
 
 private theorem wRow_holds_q1_iff (a : Fin flowRank → CrtVecFlow) (s pk : FlowCoeffs)
@@ -1041,7 +1041,7 @@ private theorem wRow_holds_q1_iff (a : Fin flowRank → CrtVecFlow) (s pk : Flow
   have base := wRow_holds_iff (by decide : 1 < q1) zetasQ1_valid psi1_root512_spec.1 psi1_root512_spec.2
     inv256_spec.2 Prod.snd (epochPubKey a s pk) w ord ht bs c
   simp only [admissionEntry, nttEntry, crtAdd, crtIntt256, crtMatVec, crtDot, flowHat, crtNtt256,
-    encodeIntPoly, intt256Q0, intt256Q1, ntt256Q0, ntt256Q1, encodeScaledSchedule, slotOf]
+    encodeIntPoly, intt256Q0, intt256Q1, ntt256Q0, ntt256Q1, encodeScaledSchedule]
   exact base
 
 /-- A submitted flow order on the wire: its escrow order, packed short-word blocks,
@@ -1427,6 +1427,22 @@ private theorem dot_zeros (xs : List Nat) (n : Nat) :
       change x * 0 + dot xs (nats (List.replicate n 0#64)) = 0
       rw [Nat.mul_zero, Nat.zero_add, ih]
 
+/-- An escrow for one buy lot at tick zero with a funded fee note. These rows
+test the quantity. The wire fixture below replaces them with drawn rows. -/
+theorem funded_buy : FlowOrderAdmission.AdmittedOf cuts blocks market ladder
+    (order.note market) feeCm (chain (List.replicate 4 0#64) words)
+    (moduli.map (fun q => (q, row))) order words := by
+  refine ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, ⟨5000#64, by decide, by rw [feeCm]⟩, by decide, by decide, by decide, by decide,
+    by decide, List.length_replicate, ?_, rfl, ?_⟩
+  · intro b hb
+    obtain rfl := (List.mem_replicate.mp hb).2
+    exact List.length_replicate
+  · intro e he
+    obtain ⟨q, _, rfl⟩ := List.mem_map.mp he
+    unfold Equation.Holds Equation.left Equation.right
+    simp only [row, dot_zeros]
+    rfl
+
 /-- All four rows check the quantity at the first buy tick. Zero packed
 words exercise the negative endpoints of all three coefficient ranges. -/
 theorem two_admissions (a : Fin flowRank → CrtVecFlow) :
@@ -1437,18 +1453,7 @@ theorem two_admissions (a : Fin flowRank → CrtVecFlow) :
     OpensExactly (flowHat secret) [o, o] flood ∧
     (sumSchedules [o.wide, o.wide]).buySteps 0 = 2 := by
   intro eqs o
-  have ok : Admitted market ladder (order.note market) feeCm (chain (List.replicate 4 0#64) words)
-      eqs order words := by
-    refine ⟨⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, ⟨5000#64, by decide, by rw [feeCm]⟩, by decide, by decide, by decide, by decide,
-      by decide, List.length_replicate, ?_, rfl, ?_⟩
-    · intro b hb
-      obtain rfl := (List.mem_replicate.mp hb).2
-      exact List.length_replicate
-    · intro e he
-      obtain ⟨q, _, rfl⟩ := List.mem_map.mp he
-      unfold Equation.Holds Equation.left Equation.right
-      simp only [row, dot_zeros]
-      rfl
+  have ok := funded_buy
   refine ⟨?_, ok, ?_, ?_⟩
   · intro e he
     obtain ⟨q, _, rfl⟩ := List.mem_map.mp he
@@ -1555,14 +1560,14 @@ theorem wire_admission (a : Fin flowRank → CrtVecFlow) :
     exact absurd bad good
 
 /-- The four quantity-only equations accept one lot. A zero wire sum decodes to zero. -/
-#tooth dummy_eqs_unlinked_wire : ∀ (a : Fin flowRank → CrtVecFlow),
+#tooth dummy_eqs_unlinked_wire :
     let x : WireFlowOrder := ⟨order, words, fun _ => crtZero, crtZero⟩
     let eqs := moduli.map fun q => (q,row)
     (∀ e ∈ eqs, e.2.Shaped) ∧
     Admitted market ladder (order.note market) feeCm (chain (List.replicate 4 0#64) words) eqs x.ord x.bs ∧
     ¬ OpensExactly (flowHat secret) [x.toSuperposition secret keyError] (fun _ => 0) := by
-  intro a x eqs
-  obtain ⟨shaped, ok, _⟩ := two_admissions a
+  intro x eqs
+  obtain ⟨shaped, ok, _⟩ := two_admissions (fun _ _ => crtZero)
   refine ⟨shaped, ok, fun h => ?_⟩
   have hz : keyMask (flowHat secret) (fun _ => crtZero) = crtZero := keyMask_sumBatch _ []
   have hd : crtAdd (keyMask (flowHat secret) (fun _ => crtZero)) (encodeIntPoly (fun _ => 0)) = crtZero := by
@@ -1579,6 +1584,6 @@ end Rank25Example
   flowOrderNttSat_batch_exact packed_norms admissionEntry_wide computed_batch_exact
   ciphertextRows_length wire_eq_admissionEntry_iff_rows_hold admissionEntry_rows_hold
   admitted_batch_exact batch_badDraw_union_count batch_48_two_draws_suffice
-  badDraws_spec full_draw_bound Rank25Example.two_spends Rank25Example.two_admissions Rank25Example.wire_admission Rank25Example.dummy_eqs_unlinked_wire
+  badDraws_spec full_draw_bound Rank25Example.funded_buy Rank25Example.two_spends Rank25Example.two_admissions Rank25Example.wire_admission Rank25Example.dummy_eqs_unlinked_wire
 
 end PanZk.Pool.FlowCurve
