@@ -19,6 +19,7 @@ pub mod clmul;
 pub mod cosnark_zoda;
 pub mod ext;
 pub mod geometric;
+pub mod gf256_rank;
 pub mod gf64;
 mod lean_arena;
 mod lean_bytes;

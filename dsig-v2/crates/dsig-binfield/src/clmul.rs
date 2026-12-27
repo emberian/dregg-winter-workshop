@@ -661,33 +661,6 @@ pub(crate) mod wasm_clmul {
             });
         }
     }
-
-    /// Dot each public round functional with the same prepared column weights, one
-    /// base-field limb at a time. Transposed round vectors contain many zero limbs.
-    pub(crate) fn dot_rounds<E: crate::ext::ChallengeField>(
-        rounds: &[Vec<E>],
-        offset: usize,
-        weights: &[PreparedGf64Wasm],
-        dst: &mut [GF2_64],
-    ) {
-        assert_eq!(dst.len(), rounds.len() * E::WORDS);
-        let products = rounds.len() * weights.len() * E::WORDS;
-        dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, products as u64);
-        dst.fill(GF2_64::ZERO);
-        for (row, words) in rounds.iter().zip(dst.chunks_exact_mut(E::WORDS)) {
-            let row = &row[offset..offset + weights.len()];
-            add_dots(words, |limb| {
-                let mut acc = [u64x2_splat(0); 9];
-                for (x, p) in row.iter().zip(weights) {
-                    let w = x.words()[limb].0;
-                    if w != 0 {
-                        p.accumulate(&mut acc, nibbles_v128(w));
-                    }
-                }
-                PreparedGf64Wasm::fold_raw9_to_v128(acc)
-            });
-        }
-    }
 }
 
 /// Constant-time `wasm32` `+simd128` carryless `64 x 64 -> 128` multiply (verified bit-identical
