@@ -640,3 +640,6 @@ fn only_the_payer_can_write_or_reclaim_the_opening_buffer() {
     n.send(vec![], PROGRAM, a, write(0, 0, &[]), &[]).unwrap();
     assert_eq!(n.lamports(&buf), 0);
 }
+
+#[path = "escape_accounts/partition.rs"]
+mod partition;
