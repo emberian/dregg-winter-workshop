@@ -30,7 +30,8 @@ and replays the step tape against each header. It checks both the final root
 and the number of inbox entries consumed on L1. A note or order also needs
 the account's matching history. The `SSQEXIT2` blocks carry what each batch
 changed: additions to the note history, encrypted records, the roots that came
-and went, the reserve, changed pending clearings and updated child snapshots.
+and went, the reserve, changed pending clearings and what was done in the
+ledgers inside.
 Earlier batches have `SSQEXIT1` blocks, with the whole window of roots and all
 pending clearings each time. The client reads both. Older publications without those
 records cannot retroactively supply them. A wallet can discover a note from

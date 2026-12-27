@@ -38,8 +38,9 @@ use crate::wire::{BinReader, BinWriter};
 pub const PROOF_FEE: u64 = 200_000;
 /// Ledgers that settle in one batch of a ledger. A prover takes in one after another.
 pub const MOST_INSIDE: usize = 4;
-/// Bytes of a state that a node reads.
-const MOST: usize = 64 << 20;
+/// Bytes of a state that a node reads: any that came. A ledger grows with whatever is done in it and nobody makes it smaller, so with a limit here the network would come to a state that no node reads again,
+/// and with one on what is done nobody would get out of a full ledger. Whoever takes the bytes from somebody bounds them there.
+const MOST: usize = u32::MAX as usize;
 
 /// What is asked of an account that comes under the key `vk` with the commitment `commitment`, by whatever act. The key of a ledger inside is public, and whoever makes an account says what is in it: under
 /// that key it is a ledger of nothing, for the state of any other nobody has shown, and a node could not read its own state again with it ([`Kept::hold`]).
@@ -460,6 +461,32 @@ impl Kept {
         (0..r.u32()?).map(|_| Some((r.root()?, Arc::new(Self::read(r)?)))).collect()
     }
 
+    /// What `below` has that `was`, the same ledgers before, had not: what a batch did to them, and as long as that.
+    pub fn write_changes(w: &mut BinWriter, below: &Below, was: &Below) {
+        let changed: Vec<_> = below.iter().filter(|(k, kept)| was.get(*k) != Some(*kept)).collect();
+        w.u32(changed.len() as u32);
+        for (k, kept) in changed {
+            // One that had not settled before was a ledger of nothing.
+            let had = was.get(k).cloned().unwrap_or_default();
+            w.root(k);
+            w.u64(kept.batches);
+            w.bytes(&kept.ledger.changes_since(&had.ledger));
+            Self::write_changes(w, &kept.below, &had.below);
+        }
+    }
+
+    /// The ledgers after it, from those before.
+    pub fn read_changes(r: &mut BinReader<'_>, was: &Below) -> Option<Below> {
+        let mut below = was.clone();
+        for _ in 0..r.u32()? {
+            let k = r.root()?;
+            let had = was.get(&k).cloned().unwrap_or_default();
+            let kept = Kept { batches: r.u64()?, ledger: had.ledger.with_changes(r.slice(MOST)?)?, below: Self::read_changes(r, &had.below)? };
+            below.insert(k, Arc::new(kept));
+        }
+        Some(below)
+    }
+
     pub fn write(&self, w: &mut BinWriter) {
         w.u64(self.batches);
         w.bytes(&self.ledger.to_snapshot_bytes());
@@ -538,6 +565,43 @@ pub fn of_told(v: &Value) -> Result<Kept, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever had the ledgers inside before a batch has them after it with what it published of them, at any depth. That is as long as what was done, and not as the ledgers are; and it is of the state
+    /// before and of no other.
+    #[test]
+    fn what_a_batch_did_to_the_ledgers_inside_is_as_long_as_what_it_did() {
+        use dsig_binfield::BinZkProfile;
+        let of = StepChain { id: [1; 50], profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let code = Code { tree: [2; 4] };
+        let open = |n: u64| Act::Open { vk: [n + 1, 0, 0, 0], commitment: [1, 0, 0, 0], number: 0 };
+        let does = |kept: &Kept, acts: std::ops::Range<u64>| Next::of(&of, &code, kept, &[], &acts.map(open).collect::<Vec<_>>()).unwrap().after;
+        let told = |now: &Below, was: &Below| {
+            let mut w = BinWriter::new();
+            Kept::write_changes(&mut w, now, was);
+            w.finish()
+        };
+        let read = |b: &[u8], was: &Below| {
+            let mut r = BinReader::new(b);
+            Kept::read_changes(&mut r, was).filter(|_| r.is_empty())
+        };
+        let with = |inner: &Kept, outer: &Kept| -> Below { [([5; 4], Arc::new(Kept { below: [([6; 4], Arc::new(inner.clone()))].into(), ..outer.clone() })), ([7; 4], Arc::new(outer.clone()))].into() };
+        let (inner, outer) = (does(&Kept::default(), 0..300), does(&Kept::default(), 0..5));
+        let was = with(&inner, &outer);
+        let first = told(&was, &Below::new());
+        assert_eq!(read(&first, &Below::new()).unwrap(), was);
+        // One batch of the ledger that is inside the first one, and nothing else.
+        let now = with(&does(&inner, 300..303), &outer);
+        let then = told(&now, &was);
+        assert!(then.len() < 2_000 && first.len() > 60_000, "{} bytes after {}", then.len(), first.len());
+        let after = read(&then, &was).unwrap();
+        assert_eq!(after, now);
+        assert_eq!(after[&[5; 4]].below[&[6; 4]].ledger.to_snapshot_bytes(), now[&[5; 4]].below[&[6; 4]].ledger.to_snapshot_bytes());
+        assert_eq!(told(&now, &now), 0u32.to_le_bytes());
+        // On another state, once more on its own, cut short or with something after it, it is nothing.
+        let other = with(&does(&inner, 303..304), &outer);
+        assert!(read(&then, &other).is_none() && read(&then, &now).is_none() && read(&then, &Below::new()).is_none());
+        assert!(read(&then[..then.len() - 1], &was).is_none() && read(&[&then[..], &[0]].concat(), &was).is_none());
+    }
 
     #[test]
     fn a_program_only_replays_under_the_enclosing_child_proof() {
