@@ -46,6 +46,8 @@ struct Landed {
     /// The transaction, who it names, what the programs it called called in turn, and when it landed.
     tx: Vec<u8>,
     named: Vec<Pubkey>,
+    pre_balances: Vec<u64>,
+    post_balances: Vec<u64>,
     inner: Value,
     at: i64,
 }
@@ -123,16 +125,18 @@ impl Svm {
         }
         let slot = self.slot();
         let (bytes, named) = (encode_transaction(&tx)?, tx.message.static_account_keys().to_vec());
+        let pre_balances: Vec<u64> = named.iter().map(|k| self.svm.get_account(k).map_or(0, |a| a.lamports)).collect();
         let (meta, err) = match self.svm.send_transaction(tx) {
             Ok(meta) => (meta, None),
             Err(e) => (e.meta, Some(format!("{:?}", e.err))),
         };
+        let post_balances: Vec<u64> = named.iter().map(|k| self.svm.get_account(k).map_or(0, |a| a.lamports)).collect();
         // One that was turned away before it ran took no fee and may be sent again.
         if meta.signature == signature {
             let one = |i: &solana_message::compiled_instruction::CompiledInstruction| json!({ "programIdIndex": i.program_id_index, "accounts": i.accounts, "data": bs58::encode(&i.data).into_string() });
             let inner = meta.inner_instructions.iter().enumerate().filter(|(_, l)| !l.is_empty()).map(|(n, l)| json!({ "index": n, "instructions": l.iter().map(|i| one(&i.instruction)).collect::<Vec<_>>() })).collect();
             let at = self.svm.get_sysvar::<solana_clock::Clock>().unix_timestamp;
-            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: bytes, named, inner, at });
+            self.remember(signature, Landed { slot, err: err.clone(), units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: bytes, named, pre_balances, post_balances, inner, at });
         }
         err.map_or(Ok((signature, meta.compute_units_consumed)), Err)
     }
@@ -150,7 +154,7 @@ impl Svm {
         self.fresh_blockhash();
         let slot = self.slot();
         let meta = self.svm.airdrop(to, lamports).map_err(|e| format!("{:?}", e.err))?;
-        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: vec![], named: vec![], inner: Value::Null, at: 0 };
+        let landed = Landed { slot, err: None, units: meta.compute_units_consumed, fee: meta.fee, logs: meta.logs, tx: vec![], named: vec![], pre_balances: vec![], post_balances: vec![], inner: Value::Null, at: 0 };
         self.remember(meta.signature, landed);
         Ok(meta.signature)
     }
@@ -577,7 +581,7 @@ impl LiteSvmRpc {
                     } }))
                 };
                 Ok(l.landed.get(&signature).map_or(Value::Null, |t| {
-                    json!({ "slot": t.slot, "blockTime": t.at, "transaction": spelled(t).unwrap_or_else(|| json!([BASE64.encode(&t.tx), "base64"])), "meta": { "err": t.err, "fee": t.fee, "computeUnitsConsumed": t.units, "logMessages": t.logs, "innerInstructions": t.inner } })
+                    json!({ "slot": t.slot, "blockTime": t.at, "transaction": spelled(t).unwrap_or_else(|| json!([BASE64.encode(&t.tx), "base64"])), "meta": { "err": t.err, "fee": t.fee, "preBalances": t.pre_balances, "postBalances": t.post_balances, "computeUnitsConsumed": t.units, "logMessages": t.logs, "innerInstructions": t.inner } })
                 }))
             }
             "solanasquared_warpSlots" => {

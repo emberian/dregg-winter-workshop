@@ -630,6 +630,7 @@ last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_rows	-	the_rows_
 last-proof-rows	path:dsig-v2/crates/dsig-lastproof	test:hashing_check	-	the_form_is the_rounds_ the_reads_weight	light	-	--nocapture
 last-proof	solana-squared-runtime	lib	last-proof	l1::tests::by_last_proof::a_batch_settles l1::tests::by_last_proof::no_other_vault	light	SOLANA_SQUARED_SBF_LAST_PROOF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf_last_proof.so	--nocapture
 last-proof	solana-squared-runtime	lib	last-proof	l1::external::custody::a_custody_batch_settles_by_the_proof_of_its_own_run	heavy	GATE_GB=40	--ignored --nocapture
+last-proof	solana-squared-node	test:custody_live_batch	last-proof	live_multiprocess_custody_batch_settles_with_last_proof	heavy	GATE_GB=48 DSIG_PIN=0	--ignored --exact --nocapture
 wallet-authority	wallet-authority	test:decode	-	-	light	-	-
 wallet-authority	wallet-authority	test:e2e_custody	-	-	light	-	--nocapture
 wallet-authority	wallet-authority	test:anonymous_recovery_boundary	-	anonymous_recovery_requires_fresh_releases_and_the_full_timelock	light	-	--exact
