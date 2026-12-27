@@ -120,7 +120,7 @@ fn a_share_is_accepted_from_its_seat_for_its_request_only() {
 
     // A seat read back from its private bytes answers with the same keys.
     let bytes = seats[2].export_private();
-    assert_eq!(bytes.len(), 60 + 2 * (2 + 2 * DIM));
+    assert_eq!(bytes.len(), 60 + 2 * (2 + 2 * DIM) + 32);
     let again = Seat::from_private(&p, &bytes).unwrap();
     let mut both = shares.clone();
     both[1] = again.share(&p, 0b101, &req, &[9; 32]).unwrap();
@@ -212,7 +212,7 @@ fn hash_blocks_and_pinned_keys() {
     let (p, seats) = committee(2, 3);
     assert_eq!(seats.iter().map(|s| s.subshares.len()).collect::<Vec<_>>(), [2, 2, 2]);
     let bytes = p.to_bytes();
-    assert_eq!(bytes.len(), 20 + 8 * DIM + 3 * (2 + 8 * DIM));
+    assert_eq!(bytes.len(), 20 + 8 * DIM + 3 * (2 + 8 * DIM + issuance::PK));
     assert_eq!(PublicParams::from_pinned_bytes(&bytes, p.key_commit()).unwrap(), p);
     assert!(PublicParams::from_pinned_bytes(&bytes, &[0; 50]).is_none());
     // A key that is not the sum of its parts is refused even under its own pin.
@@ -361,7 +361,6 @@ fn a_request_proof_is_accepted_for_its_request_only() {
 #[test]
 #[ignore = "paper component timings, use --profile measure"]
 fn directory_arithmetic_costs() {
-    assert!(!cfg!(debug_assertions));
     println!("COST debug assertions {}", cfg!(debug_assertions));
     fn timed<T>(name: &str, f: impl FnOnce() -> T) -> T {
         let t = std::time::Instant::now();

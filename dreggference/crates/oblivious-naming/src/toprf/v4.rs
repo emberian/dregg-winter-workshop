@@ -25,6 +25,7 @@ use dsig_field::rng::XofRng;
 use zeroize::Zeroizing;
 
 mod request;
+pub(crate) mod issuance;
 mod share;
 #[cfg(test)]
 mod tests;
@@ -236,6 +237,7 @@ pub struct PublicParams {
     master_pk: Vector,
     subshare_vks: Vec<(u16, Vector)>,
     key_commit: Digest50,
+    receipt_keys: Vec<Vec<u8>>,
 }
 
 const VK_MAGIC: &[u8; 8] = b"DRGVK004";
@@ -273,6 +275,10 @@ impl PublicParams {
         &self.key_commit
     }
 
+    pub fn certifies(&self) -> bool {
+        self.receipt_keys.len() == usize::from(self.total_seats) && self.threshold >= 2
+    }
+
     pub fn subsets(&self) -> usize {
         self.subshare_vks.len()
     }
@@ -288,6 +294,7 @@ impl PublicParams {
             out.extend(mask.to_le_bytes());
             put_vector(&mut out, &vk[..]);
         }
+        for pk in &self.receipt_keys { out.extend(pk); }
         out
     }
 
@@ -300,9 +307,12 @@ impl PublicParams {
         let total_seats = u16::from_le_bytes(b[18..20].try_into().unwrap());
         let expected = subsets(threshold, total_seats).ok()?;
         let rest = &b[20 + VECTOR_BYTES..];
-        if rest.len() != expected.len() * (2 + VECTOR_BYTES) {
-            return None;
-        }
+        let (rest, receipt) = rest.split_at_checked(expected.len() * (2 + VECTOR_BYTES))?;
+        // Preserve v4 reads for pre-certificate directories. Their setup
+        // cannot accept paid registrations. New pins cover all receipt keys.
+        if !receipt.is_empty() && receipt.len() != usize::from(total_seats) * issuance::PK { return None; }
+        let receipt_keys: Vec<_> = receipt.chunks_exact(issuance::PK).map(<[u8]>::to_vec).collect();
+        if receipt_keys.iter().collect::<std::collections::BTreeSet<_>>().len() != receipt_keys.len() { return None; }
         let master_pk = read_vector(&b[20..20 + VECTOR_BYTES]);
         let mut sum = zero();
         let mut subshare_vks = Vec::with_capacity(expected.len());
@@ -324,6 +334,7 @@ impl PublicParams {
             master_pk,
             subshare_vks,
             key_commit: *pin,
+            receipt_keys,
         })
     }
 
@@ -389,6 +400,7 @@ pub struct Seat {
     pub(super) id: u16,
     pub(super) pin: Digest50,
     subshares: Vec<Subshare>,
+    receipt: Option<Zeroizing<[u8; 32]>>,
 }
 
 const SEAT_MAGIC: &[u8; 8] = b"DRGSEC04";
@@ -417,6 +429,7 @@ pub fn deal(
             id,
             pin: [0; 50],
             subshares: Vec::new(),
+            receipt: Some(Zeroizing::new(tshake32(&[b"DRGTOPRF/RECEIPT-KEY/v4", &root[..], &id.to_le_bytes()]))),
         })
         .collect();
     for subset in masks {
@@ -441,6 +454,7 @@ pub fn deal(
         master_pk,
         subshare_vks,
         key_commit: [0; 50],
+        receipt_keys: seats.iter().map(|s| issuance::public(s.receipt.as_ref().unwrap())).collect(),
     };
     p.key_commit = tshake50(&[VK_COMMIT_TAG, &p.to_bytes()]);
     for seat in &mut seats {
@@ -582,6 +596,7 @@ impl Seat {
             out.extend(s.subset.to_le_bytes());
             out.extend(s.key.iter().chain(s.err.iter()).flatten().map(|&v| (v + 1) as u8));
         }
+        if let Some(seed) = &self.receipt { out.extend_from_slice(&seed[..]); }
         out
     }
 
@@ -621,7 +636,14 @@ impl Seat {
             }
             subshares.push(sub);
         }
+        let receipt = if let Some(pk) = p.receipt_keys.get(usize::from(id)) {
+            let seed = Zeroizing::new(rest.try_into().ok()?);
+            if &issuance::public(&seed) != pk { return None; }
+            rest = &[];
+            Some(seed)
+        } else { None };
         rest.is_empty().then_some(Self {
+            receipt,
             id,
             pin: p.key_commit,
             subshares,
@@ -631,20 +653,24 @@ impl Seat {
 
 /// Check one seat's share of the request behind `state` in `quorum`.
 pub fn check_share(p: &PublicParams, state: &BlindState, quorum: u16, share: &Share) -> Result<(), ToprfError> {
+    if state.pin != p.key_commit { return Err(BAD_PARAMS); }
+    verify_response(p, &state.b, quorum, share)
+}
+
+fn verify_response(p: &PublicParams, b: &Vector, quorum: u16, share: &Share) -> Result<(), ToprfError> {
     let id = share.seat_id;
     let bad = |reason| ToprfError::CorruptSeatShare { seat_id: id, reason };
-    if state.pin != p.key_commit
-        || id >= p.total_seats
+    if id >= p.total_seats
         || quorum >> p.total_seats != 0
         || quorum & (1 << id) == 0
         || quorum.count_ones() < u32::from(p.threshold)
     {
         return Err(bad("invalid share or context"));
     }
-    let statement = share_statement(&state.statement, quorum, id, &share.y);
+    let statement = share_statement(&p.statement(&b[..]), quorum, id, &share.y);
     let mut target = p.effective_seat_vk(quorum, id).to_vec();
     target.push(share.y);
-    if !share::verify(p, &state.b[..], &statement, &target, &share.proof) {
+    if !share::verify(p, &b[..], &statement, &target, &share.proof) {
         return Err(bad("invalid evaluation proof"));
     }
     Ok(())

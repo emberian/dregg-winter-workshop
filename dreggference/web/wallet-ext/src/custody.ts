@@ -17,7 +17,7 @@ export type LeaseUpload = { id: string; parts: string[] };
 export type LeaseTerms = { treasury: string; lamports: bigint; slots: bigint };
 
 /** Validate the complete paid upload before requesting any L1 signature. */
-function leaseParts(upload: LeaseUpload): Uint8Array[] {
+function leaseParts(upload: LeaseUpload, paid = true): Uint8Array[] {
   const bad = new Error("Invalid directory lease upload.");
   if (!upload || !Array.isArray(upload.parts) || upload.parts.length < 2 || upload.parts.length > 65) throw bad;
   const text = (s: string) => new TextEncoder().encode(s);
@@ -27,7 +27,7 @@ function leaseParts(upload: LeaseUpload): Uint8Array[] {
     return unhex(p);
   });
   const [manifest, ...parts] = all;
-  if (!manifest || manifest.length !== 8 + 32 * parts.length || hex(manifest.subarray(0, 8)) !== hex(text("DRGNFRM2")) ||
+  if (!manifest || manifest.length !== 8 + 32 * parts.length || hex(manifest.subarray(0, 8)) !== hex(text(paid ? "DRGNFRM2" : "DRGNFRM1")) ||
       hex(hash("DRGNAME/UPLOAD/v1", manifest)) !== upload.id) throw bad;
   const prefix = hex(text("DRGNFRP1")) + upload.id;
   parts.forEach((part, i) => {
@@ -38,6 +38,37 @@ function leaseParts(upload: LeaseUpload): Uint8Array[] {
   });
   if (hex(parts[0]!.subarray(42, 50)) !== hex(text("DRGNAM02"))) throw bad;
   return all;
+}
+
+/** Match the entire signed operation and the public header to the worker
+ * result and the terms the user reviewed, before saving or funding it.
+ * The handle is private and is matched to the approved job inside WASM. */
+export function checkLeaseOperation(upload: LeaseUpload, signed: {
+  record: string; signature: string; nameKey: string; principalPin: string;
+}, slot: bigint, expiry: bigint) {
+  const parts = leaseParts(upload), fail = new Error("The upload does not contain the approved registration.");
+  const op = new TextDecoder("utf-8",{ fatal:true }).decode(concat(parts.slice(1).map(p => p.subarray(42))).subarray(8));
+  const { attestation } = JSON.parse(op) as { attestation: unknown };
+  const { record, signature } = signed;
+  if (typeof attestation !== "string" || !/^[0-9a-f]+$/.test(attestation) ||
+      op !== JSON.stringify({ op:"register",record,signature,attestation })) throw fail;
+  const header = unhex(record), r = new DataView(header.buffer, header.byteOffset, header.byteLength);
+  if (header.length < 340 || header[0] !== 1 || header[1] !== 2 || r.getBigUint64(4,true) !== slot ||
+      hex(header.subarray(12,62)) !== signed.nameKey || r.getBigUint64(62,true) !== 1n ||
+      r.getBigUint64(70,true) !== expiry || hex(header.subarray(78,110)) !== signed.principalPin) throw fail;
+}
+
+/** Unpaid v2 fallback. Order matches the Rust tagged Op::Register and
+ * forced::upload encodings. A paid manifest has a different domain. */
+export function registrationUpload(record: string, signature: string, attestation: string | null): LeaseUpload {
+  const text = (s: string) => new TextEncoder().encode(s);
+  const raw = text("DRGNAM02" + JSON.stringify({ op: "register", record, signature, attestation }));
+  if (raw.length > 64 * 2518) throw new Error("This registration exceeds the Solana inbox upload limit.");
+  const hash = (tag: string, ...data: Uint8Array[]) => turboshake256(concat([text(tag),...data]), { D: 31, dkLen: 32 });
+  const bodies = Array.from({ length: Math.ceil(raw.length / 2518) }, (_,i) => raw.subarray(2518*i,2518*(i+1)));
+  const manifest = concat([text("DRGNFRM1"),...bodies.map((b,i) => hash("DRGNAME/UPLOAD-PART/v1",Uint8Array.of(i,0),b))]);
+  const id = hash("DRGNAME/UPLOAD/v1",manifest);
+  return { id:hex(id), parts:[hex(manifest),...bodies.map((b,i) => hex(concat([text("DRGNFRP1"),id,Uint8Array.of(i,0),b])))] };
 }
 
 /** Single-signer Solana v1 ENQUEUE. Same header and account order as
@@ -218,10 +249,100 @@ export class CleanVault {
   /** Pay only on the manifest. A lost answer must not trigger another
    * payment. The owner keeps the signed parts to reconcile the inbox. */
   async enqueueLease(upload: LeaseUpload, terms: LeaseTerms, payer: Payer,
-                     approval?: { assertCurrent?(): void; refresh(): Promise<void> }): Promise<Enqueued> {
+                     approval?: { assertCurrent?(): void; refresh(): Promise<void>; beforeFirst?(inboxSeq: string): Promise<void>; confirmed?(next: number, entry: Enqueued): Promise<void> }): Promise<Enqueued> {
+    if (terms.lamports <= 0n || terms.lamports > 0xffffffffffffffffn || terms.treasury === SOL) throw new Error("Invalid lease terms.");
+    return this.#directory(upload,leaseParts(upload),terms.treasury,terms.lamports,payer,approval);
+  }
+
+  async enqueueRegistration(upload: LeaseUpload, payer: Payer, current: () => void): Promise<Enqueued> {
+    return this.#directory(upload,leaseParts(upload,false),payer.publicKey,0n,payer,{assertCurrent:current,refresh:async () => {}});
+  }
+
+  /** Check vault inbox entries for a paid manifest and any data parts
+   * already on Solana, so recovery can resume without paying the lease again.
+   * When `fromSeq` is saved before the paying send, the manifest PDA at that
+   * exact sequence is checked directly even after many later inbox entries. */
+  async leaseProgress(upload: LeaseUpload, fromSeq?: bigint): Promise<{
+    next: number; manifestSeq?: string; absent?: boolean; consumed?: boolean; outsideWindow?: boolean;
+  }> {
     const parts = leaseParts(upload);
-    const { treasury, lamports } = terms, from = payer.publicKey;
-    if (lamports <= 0n || lamports > 0xffffffffffffffffn || treasury === SOL) throw new Error("Invalid lease terms.");
+    const s = await this.#read();
+    const end = BigInt(s.head.inboxSeq);
+    const consumed = BigInt(s.head.consumedSeq ?? "0");
+    if (end === 0n) return { next: 0 };
+    const seedHex = hex(tag("SSQINBOX"));
+    const byPayload = new Map<string, number>();
+    parts.forEach((p, idx) => byPayload.set(hex(p), idx));
+    const readEntry = async (seq: bigint): Promise<{ present: boolean; match?: number | undefined }> => {
+      const head = this.#wallet.core.call<VaultHead>({ vaultV3: { pins: this.#pins, seq } }, s.data);
+      const rec = await this.#record({ ...s, head }, seq, "inbox", true);
+      if (!rec) return { present: false };
+      if (rec.length < 200 || hex(rec.subarray(0, 8)) !== seedHex) return { present: true };
+      return { present: true, match: byPayload.get(hex(rec.subarray(200))) };
+    };
+    const seen = new Set<number>();
+    const maxScan = s.window ? 35n : 64n;
+    const floor = end > maxScan ? end - maxScan : 0n;
+    let manifestSeq: string | undefined;
+    let wasConsumed = false;
+    if (fromSeq !== undefined) {
+      if (fromSeq < 0n || fromSeq >= end) return { next: 0 };
+      if (s.window && fromSeq < floor) return { next: 0, outsideWindow: true, ...(fromSeq < consumed ? { consumed: true } : {}) };
+      const first = await readEntry(fromSeq);
+      if (first.match === 0) {
+        manifestSeq = String(fromSeq);
+        seen.add(0);
+      } else if (first.present) {
+        return { next: 0, absent: true };
+      } else if (fromSeq < consumed) {
+        manifestSeq = String(fromSeq);
+        seen.add(0);
+        wasConsumed = true;
+      } else {
+        return { next: 0 };
+      }
+      const nearEnd = fromSeq + 65n < end ? fromSeq + 65n : end;
+      for (let seq = fromSeq + 1n; seq < nearEnd; seq++) {
+        const m = (await readEntry(seq)).match;
+        if (m !== undefined) seen.add(m);
+      }
+      if (seen.size < parts.length && end > nearEnd) {
+        const tailStart = floor > nearEnd ? floor : nearEnd;
+        for (let seq = tailStart; seq < end; seq++) {
+          const m = (await readEntry(seq)).match;
+          if (m !== undefined) seen.add(m);
+        }
+      }
+    } else {
+      for (let seq = end - 1n; seq >= floor; seq--) {
+        const match = (await readEntry(seq)).match;
+        if (match === undefined) continue;
+        seen.add(match);
+        if (match === 0) {
+          manifestSeq = String(seq);
+          break;
+        }
+      }
+    }
+    if (manifestSeq === undefined) return { next: 0 };
+    let next = 1;
+    while (next < parts.length && seen.has(next)) next++;
+    return { next, manifestSeq, ...(wasConsumed ? { consumed: true } : {}) };
+  }
+
+  /** Recovery cannot send a manifest or pay a lease, even if the saved
+   * cursor was damaged. Already accepted data parts are idempotent. */
+  async resumeLease(upload: LeaseUpload, next: number, treasury: string, payer: Payer, current: () => void,
+      confirmed: (next: number, entry: Enqueued) => Promise<void>): Promise<Enqueued> {
+    if (!Number.isSafeInteger(next) || next < 1 || next >= upload.parts.length) throw new Error("No lease data to resume.");
+    return this.#directory(upload,leaseParts(upload).slice(next),treasury,0n,payer,{
+      assertCurrent:current, refresh:async () => {}, confirmed:(n,e) => confirmed(next+n,e),
+    });
+  }
+
+  async #directory(upload: LeaseUpload, parts: Uint8Array[], treasury: string, lamports: bigint, payer: Payer,
+      approval?: { assertCurrent?(): void; refresh(): Promise<void>; beforeFirst?(inboxSeq: string): Promise<void>; confirmed?(next: number, entry: Enqueued): Promise<void> }): Promise<Enqueued> {
+    const from = payer.publicKey;
     const check = (n: Network | undefined | null) => {
       approval?.assertCurrent?.();
       if (n?.vault !== this.#pins.vault || n.bridge !== this.#pins.bridge || n.rpc !== this.#network.rpc ||
@@ -232,27 +353,56 @@ export class CleanVault {
     let last: Enqueued | undefined;
     approval?.assertCurrent?.();
     await approval?.refresh();
-    for (const [i, part] of parts.entries()) {
+    const packet = (n: Network, inbox: string, hash: string, i: number) =>
+      leaseTransaction([from, n.vault, inbox, SOL, n.bridge], hash, treasury, i ? 0n : lamports, parts[i]!);
+    const checked = (message: string, signed: string) => {
+      if (signed.length !== message.length || signed.slice(0, -128) !== message.slice(0, -128))
+        throw new Error("The signed lease transaction changed.");
+      return unhex(signed);
+    };
+    // Request all signatures together where the wallet supports it. Derive
+    // each successive inbox PDA in the pinned light client. Validate every
+    // returned message before sending even the one that carries the fee.
+    let batch: { first: bigint; txs: Uint8Array[] } | undefined;
+    if (payer.signAll) {
+      const { data, head } = await this.#read();
+      if (head.frozen) throw new Error("Frozen vault.");
+      const first = BigInt(head.inboxSeq), hash = address32(await this.#rpc.blockhash());
+      const n = check(await this.#wallet.network());
+      const messages = parts.map((_, i) => {
+        const { inbox } = this.#wallet.core.call<VaultHead>({ vaultV3: { pins: this.#pins, seq: first + BigInt(i) } }, data);
+        return packet(n, inbox, hash, i);
+      });
+      const signed = await payer.signAll([...messages]);
+      if (signed.length !== messages.length) throw new Error("The payer did not sign the complete upload.");
+      batch = { first, txs: messages.map((m,i) => checked(m,signed[i]!)) };
+    }
+    for (const [i] of parts.entries()) {
       try {
         const { head } = await this.#read();
-        const blockhash = address32(await this.#rpc.blockhash());
         const n = check(await this.#wallet.network());
         if (head.frozen) throw new Error("Frozen vault.");
-        const message = leaseTransaction([from, n.vault, head.inbox, SOL, n.bridge], blockhash, treasury, i ? 0n : lamports, part);
-        const signed = await payer.sign(message);
-        if (signed.length !== message.length || signed.slice(0, -128) !== message.slice(0, -128))
-          throw new Error("The signed lease transaction changed.");
-        const tx = unhex(signed);
+        let tx: Uint8Array;
+        if (batch && BigInt(head.inboxSeq) === batch.first + BigInt(i)) tx = batch.txs[i]!;
+        else {
+          // Another depositor can take a position while the payer signs.
+          // Never ask for a second paid signature on an ambiguous attempt.
+          if (batch && !i) throw new Error("The inbox advanced before payment. Review the lease again.");
+          const message = packet(n, head.inbox, address32(await this.#rpc.blockhash()), i);
+          tx = checked(message, await payer.sign(message));
+        }
         // Only the manifest pays. Subsequent parts must remain recoverable
         // even if the sequencer stops answering after the payment.
         if (i === 0) await approval?.refresh();
         check(await this.#wallet.network());
+        if (i === 0) await approval?.beforeFirst?.(head.inboxSeq);
         let signature;
         try { signature = await this.#rpc.send(tx); }
         catch { throw new Unconfirmed("Check the directory upload " + upload.id + " at inbox entry " + head.inboxSeq + "."); }
         last = { inbox: head.inbox, inboxSeq: head.inboxSeq, signature };
+        await approval?.confirmed?.(i+1,last);
       } catch (e) {
-        if (last && !(e instanceof Unconfirmed)) throw new Unconfirmed("The lease manifest landed. Reconcile upload " + upload.id + " before sending part " + i + ".");
+        if (last && !(e instanceof Unconfirmed)) throw new Unconfirmed("Part of the upload landed. Reconcile upload " + upload.id + " before sending part " + i + ".");
         throw e;
       }
     }

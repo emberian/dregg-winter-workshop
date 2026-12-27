@@ -117,8 +117,10 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
       case "backup": return w.backup();
       case "credentials": return w.whole();
       case "preview": return w.preview(arg as { policy: Policy; act: Act });
+      case "directoryQuote": return w.directoryQuote();
       case "approveEvaluatedName": {
-        const { id, parameters } = second as { id: string; parameters: Omit<BlindEvaluation, "evaluate"> };
+        const { id, parameters } = second as { id: string; parameters: Extract<BlindEvaluation, { automatic: true }> | Omit<Extract<BlindEvaluation, { ticket: string }>, "evaluate"> };
+        if ("automatic" in parameters) return w.approveEvaluatedName(arg as Record<string, unknown>, parameters);
         return w.approveEvaluatedName(arg as Record<string, unknown>, {
           ...parameters,
           evaluate: request => rpc.call<Uint8Array>("blindRequest", [id, request]),
@@ -132,7 +134,7 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
         const prefix = String(arg), { name, value } = second as { name: string; value?: unknown };
         if (!w.account || !/^solana2\/[0-9a-f]{16}\/[1-9A-HJ-NP-Za-km-z]+\/$/.test(prefix)
             || !prefix.endsWith("/" + w.account.address + "/")
-            || !["activity", "letters", "link", "names", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
+            || !["activity", "letters", "link", "names", "name-registrations", "way-out"].includes(name)) throw new Error("Unknown wallet history record.");
         const history = sealedIn({
           get: k => rpc.call("historyGet", [prefix + k]),
           set: (k, v) => rpc.call("historySet", [prefix + k, v]),

@@ -49,7 +49,7 @@ fn attest(seed: u8, ctx: &[u8], value: &[u8]) -> Vec<u8> {
 }
 
 fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Schedule>) -> (Two, Hash) {
-    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.join("net")) };
+    let options = KeygenOptions { execution: crate::config::L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
     let env = |i: u8| Env::new(&m, None, &dir.join(i.to_string())).unwrap();
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
@@ -499,8 +499,13 @@ fn global_lease_needs_a_blind_token_and_the_paid_l1_manifest() {
     };
     let first = raw(1, 500);
     let msg = names::v2::locator_message(&scope, p.key_commit(), &first).unwrap();
-    let token = keys.global.as_ref().unwrap().authorize(&msg);
-    assert!(!GlobalToken::verify(p.key_commit(), &keys.name_key, &[0; 50], &token));
+    let mut auth = keys.global.unwrap();
+    assert!(auth.authorize(&msg).is_err());
+    let issue = auth.prove_issuance(p, &state, b"alice", &shares, &[8;32]).unwrap();
+    let replies: Vec<_> = setup.seats[..2].iter().flat_map(|s| s.certify(p,&issue).unwrap()).collect();
+    auth.accept_issuance(p,&replies).unwrap();
+    let token = auth.authorize(&msg).unwrap();
+    assert!(!GlobalToken::verify(p, &keys.name_key, &[0; 50], &token));
     let op = Op::Register { record: hex::encode(&first),
         signature: owner_sig(&owner, &registration_message(&scope, &first, None), names::v2::OWNER_CONTEXT),
         attestation: Some(hex::encode(token)) };

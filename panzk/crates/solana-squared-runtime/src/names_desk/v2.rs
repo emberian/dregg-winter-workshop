@@ -168,6 +168,7 @@ struct BlindSeat {
     quorum: Vec<u16>,
     meter: RateTokenAdmission,
     spent: Option<File>,
+    pending: std::collections::VecDeque<Hash>,
 }
 
 impl BlindSeat {
@@ -204,7 +205,7 @@ impl BlindSeat {
             }
             meter.restore(&token, seat.seat_id(), &seats).map_err(err)?;
         }
-        Ok(Self { seat, params, quorum: cfg.quorum, meter, spent: Some(spent) })
+        Ok(Self { seat, params, quorum: cfg.quorum, meter, spent: Some(spent), pending: Default::default() })
     }
 
     fn evaluate(&mut self, b: &[u8]) -> Result<Vec<u8>, String> {
@@ -223,7 +224,10 @@ impl BlindSeat {
             self.spent = Some(file);
             Ok(())
         }).map_err(err)?;
-        Ok(share.to_bytes())
+        let wire = share.to_bytes();
+        if self.pending.len() == 256 { self.pending.pop_front(); }
+        self.pending.push_back(sha256(&wire));
+        Ok(wire)
     }
 }
 
@@ -343,6 +347,19 @@ impl Local {
             seat: s.seat, commitment: hex::encode(s.commitment_56), pk_digest: s.seat_mldsa_pk_digest,
             kem: hex::encode(s.kem_ct), siv: s.siv, body: hex::encode(s.body), signature: hex::encode(s.signature),
         }).map_err(err)
+    }
+
+    pub(crate) fn public_blind(&self, id: u16, pin: &[u8], frame: &[u8]) -> Result<Vec<u8>, String> {
+        let mut guard = lock(&self.blind);
+        let s = guard.as_mut().ok_or("missing directory seat")?;
+        if s.seat.seat_id() != id || s.params.key_commit() != pin { return Err("different seat or committee".into()); }
+        if frame.starts_with(b"DRGISS04") {
+            let digest = sha256(s.seat.issued_share(frame).ok_or("missing share")?);
+            let i = s.pending.iter().position(|x| x == &digest).ok_or("no pending evaluation")?;
+            s.pending.remove(i);
+            s.seat.certify(&s.params, frame).map_err(err)
+        } else if frame.len() <= MAX_REQUEST_BYTES { s.evaluate(frame) }
+        else { Err("oversized evaluation".into()) }
     }
 
     pub(crate) fn serve(&self, v: &Value, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {

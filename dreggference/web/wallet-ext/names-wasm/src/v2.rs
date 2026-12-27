@@ -55,13 +55,18 @@ pub(super) struct BeginInput {
     pin: Option<String>,
     committee: Option<String>,
     token: Option<String>,
+    grant: Option<String>,
     random: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(super) enum Call {
+    Terms { instance: String, letters_chain: String, v2: Value },
+    Ticket { random: String, seats: Vec<u16> },
     Begin(BeginInput),
+    Issue { random: String },
+    Certified,
     Unblind,
     /// Consume an unblinded result with a DRGNV2J1 wallet job. Only
     /// the signed record and public proofs leave the reader.
@@ -102,7 +107,9 @@ struct Ready {
 }
 
 enum Step {
-    Blind(Target, ToprfPublicParams, ToprfBlindState, Zeroizing<String>),
+    Ticket(Zeroizing<[u8;32]>, Vec<u16>),
+    Issuing(Ready, ToprfPublicParams),
+    Blind(Target, ToprfPublicParams, ToprfBlindState, Zeroizing<String>, Vec<u16>),
     Ready(Ready),
     Asked(Ready, Asked),
 }
@@ -133,7 +140,34 @@ impl Reader {
                 *self = Self::default();
                 Ok(status("closed", vec![]))
             }
-            Call::Begin(BeginInput { locator, instance, route, pin, committee, token, random }) => {
+            Call::Terms { instance, letters_chain, v2 } => {
+                // letters_chain has already been opened against the certified
+                // account via Desk::Root. Never read fees from mirror JSON.
+                let scope = ledger::scope(&bytes("instance",&instance)?);
+                let field = |s: &str| hex::decode(v2[s].as_str().ok_or(BAD)?).map_err(|_| BAD);
+                let take = |s: &str| -> Result<[u8;32], &str> { field(s)?.try_into().map_err(|_|BAD) };
+                let root = oblivious_naming::DirectoryRoot::from_bytes(&field("root")?).ok_or(BAD)?;
+                let pre = field("preimage")?;
+                let terms = field("terms")?;
+                let top = bytes("committee",v2["toprfKeyCommit"].as_str().ok_or(BAD)?)?;
+                if pre.len()!=397 || !pre.starts_with(b"DRGDIR/STATE/v3") || pre[215..265] != top
+                    || take("scope")? != scope || root.directory_scope != scope || terms.len()!=65
+                    || ledger::directory_binding(&scope,&take("mail")?,&take("chain")?,&dir_hash(&[&pre]),
+                        &take("snapshot")?,&root,Some(&terms)) != bytes::<32>("letters",&letters_chain)? { return Err(BAD.into()); }
+                let p = ToprfPublicParams::from_pinned_bytes(blob,&top).filter(|p| p.certifies()).ok_or(BAD)?;
+                let num = |i:usize| u64::from_le_bytes(terms[i..i+8].try_into().unwrap()).to_string();
+                Ok((json!({"committee":hex::encode(top),"threshold":p.threshold(),"total":p.total_seats(),
+                    "slot":num(8),"nextSlot":num(0),"web":terms[16]==1,"treasury":hex::encode(&terms[17..49]),
+                    "lamports":num(49),"slots":num(57)}),vec![]))
+            }
+            Call::Ticket { random, seats } => {
+                let seed = Zeroizing::new(bytes("owner randomness",&Zeroizing::new(random))?);
+                let owner = RateToken::owner(&seed);
+                self.step = Some(Box::new(Step::Ticket(seed,seats)));
+                Ok(status("owner",owner))
+            }
+            Call::Begin(BeginInput { locator, instance, route, pin, committee, token, grant, random }) => {
+                let holder = self.step.take();
                 *self = Self::default();
                 let scope = ledger::scope(&bytes("instance", &instance)?);
                 let mut loc = locator.parse()?;
@@ -157,14 +191,22 @@ impl Reader {
                         None => self.records.as_mut().and_then(|r| r.committee.take()),
                     }
                     .ok_or("A pinned committee is required.")?;
-                    let token = hex::decode(Zeroizing::new(token.ok_or("A rate ticket is required.")?).as_bytes())
-                        .map_err(|_| BAD)?;
-                    let token = RateToken::from_bytes(&Zeroizing::new(token)).ok_or(BAD)?;
+                    let token = match (holder.as_deref(), grant, token) {
+                        (Some(Step::Ticket(seed,seats)), Some(g), None) => {
+                            params.quorum(seats).map_err(|_|BAD)?;
+                            RateToken::claimed(**seed,params.epoch(),seats,&hex::decode(g).map_err(|_|BAD)?).map_err(|_|BAD)?
+                        }
+                        (None,None,Some(t)) => {
+                            let raw = Zeroizing::new(hex::decode(Zeroizing::new(t).as_bytes()).map_err(|_|BAD)?);
+                            RateToken::from_bytes(&raw).ok_or(BAD)?
+                        }
+                        _ => return Err(BAD.into()),
+                    };
                     let (domain, input) = loc.toprf_scope_and_input().map_err(|_| BAD)?;
                     let random = Zeroizing::new(bytes("randomness", &Zeroizing::new(random))?);
                     let (request, blind) =
                         ToprfClient::blind_deterministic(&params, &domain, &input, token, &random).map_err(|_| BAD)?;
-                    self.step = Some(Box::new(Step::Blind(target, params, blind, Zeroizing::new(String::from_utf8(input).map_err(|_| BAD)?))));
+                    self.step = Some(Box::new(Step::Blind(target, params, blind, Zeroizing::new(String::from_utf8(input).map_err(|_| BAD)?),request.rate_token.seats())));
                     Ok(status("blind", request.to_bytes()))
                 } else {
                     if committee.is_some() || token.is_some() {
@@ -178,20 +220,52 @@ impl Reader {
                     Ok(status("ready", vec![]))
                 }
             }
-            Call::Unblind => {
-                let Step::Blind(target, params, blind, handle) = *self.step.take().ok_or(ORDER)? else {
+            Call::Certified => {
+                let Step::Issuing(mut ready,params) = *self.step.take().ok_or(ORDER)? else { return Err(ORDER.into()) };
+                let auth = ready.evaluation.as_mut().and_then(|e| e.global.as_mut()).ok_or(BAD)?;
+                if let Some(id) = auth.bad_receipt(&params,blob) {
+                    return Ok((json!({"step":"retry","seat":id}),vec![]));
+                }
+                auth.accept_issuance(&params,blob).map_err(|_| BAD)?;
+                self.step = Some(Box::new(Step::Ready(ready)));
+                Ok(status("ready",vec![]))
+            }
+            Call::Unblind | Call::Issue { .. } => {
+                let Step::Blind(target, params, blind, handle, seats) = *self.step.take().ok_or(ORDER)? else {
                     return Err(ORDER.into());
                 };
-                let shares = ToprfSeatShare::read_shares(blob).ok_or(BAD)?;
-                let quorum: Vec<_> = shares.iter().map(|s| s.seat_id).collect();
-                let mut keys = ToprfClient::unblind(&params, &blind, &quorum, &shares).map_err(|_| BAD)?;
+                let retry = |id: u16| Ok((json!({"step":"retry","seat":id}),vec![]));
+                let issuing = matches!(call, Call::Issue { .. });
+                let shares = match ToprfSeatShare::read_shares(blob) {
+                    Some(s) => s,
+                    None if issuing && !seats.is_empty() && !blob.is_empty() && blob.len() % seats.len() == 0 => {
+                        for (&id,raw) in seats.iter().zip(blob.chunks_exact(blob.len()/seats.len())) {
+                            if ToprfSeatShare::read_shares(raw).is_none() { return retry(id); }
+                        }
+                        return Err(BAD.into());
+                    }
+                    None => return Err(BAD.into()),
+                };
+                let mut keys = match ToprfClient::unblind(&params, &blind, &seats, &shares) {
+                    Ok(keys) => keys,
+                    Err(oblivious_naming::toprf::ToprfError::CorruptSeatShare { seat_id, .. }) if issuing => return retry(seat_id),
+                    Err(_) => return Err(BAD.into()),
+                };
                 keys.rounded.zeroize();
+                let issue = if let Call::Issue { random } = call {
+                    let entropy = Zeroizing::new(bytes("proof randomness",&Zeroizing::new(random))?);
+                    Some(keys.global.as_mut().ok_or(BAD)?.prove_issuance(&params,&blind,handle.as_bytes(),&shares,&entropy)
+                        .map_err(|_| BAD)?)
+                } else { None };
                 let evaluation = Evaluation {
                     global: keys.global, web_tag: keys.web_tag, top: *params.key_commit(), handle,
                 };
-                self.step = Some(Box::new(Step::Ready(Ready {
-                    target, name_key: keys.name_key, key: keys.k_enc, evaluation: Some(evaluation),
-                })));
+                let ready = Ready { target, name_key: keys.name_key, key: keys.k_enc, evaluation: Some(evaluation) };
+                if let Some(proof) = issue {
+                    self.step = Some(Box::new(Step::Issuing(ready,params)));
+                    return Ok(status("certify",proof));
+                }
+                self.step = Some(Box::new(Step::Ready(ready)));
                 Ok(status("ready", vec![]))
             }
             Call::Ask { random } => {
@@ -507,7 +581,7 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
                 attestation: String,
             }
             let op = Register { op: "register", record: hex::encode(&sealed), signature: hex::encode(&wire_sig),
-                attestation: hex::encode(token.authorize(&locator_msg.ok_or(BAD)?)) };
+                attestation: hex::encode(token.authorize(&locator_msg.ok_or(BAD)?).map_err(|_| BAD)?) };
             let mut raw = b"DRGNAM02".to_vec();
             raw.extend(serde_json::to_vec(&op).map_err(|_| BAD)?);
             let (id, parts) = oblivious_naming::forced::lease_upload(&raw).ok_or(BAD)?;

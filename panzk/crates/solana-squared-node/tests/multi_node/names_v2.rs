@@ -61,7 +61,6 @@ fn attest(seed: u8, ctx: &[u8], value: &[u8]) -> Vec<u8> {
 struct Seats<'a> {
     n: &'a Net,
     servers: Vec<Daemon>,
-    mint: RateIssuer,
     params: ToprfPublicParams,
     routes: std::cell::RefCell<Vec<String>>,
 }
@@ -131,7 +130,12 @@ impl Seats<'_> {
         let (domain, input) = locator.toprf_scope_and_input().unwrap();
         // Registration and lookup must agree across overlapping quorums.
         let quorum = if id % 2 == 1 { [0, 2] } else { [1, 2] };
-        let ticket = self.mint.issue(self.params.epoch(), &quorum, [id; 32]).unwrap();
+        let owner = [id;32];
+        let mask = quorum.iter().fold(0u16, |q,i| q | (1 << i));
+        let body = [&pins.committee[..], &mask.to_le_bytes(), &RateToken::owner(&owner)].concat();
+        let grant = self.call(0,"/ticket",Some(&body),200);
+        assert!(RateToken::claimed([id+1;32],self.params.epoch(),&quorum,&grant).is_err());
+        let ticket = RateToken::claimed(owner,self.params.epoch(),&quorum,&grant).unwrap();
         let (req, client) =
             ToprfClient::blind_deterministic(&self.params, &domain, &input, ticket, &[id + 40; 32]).unwrap();
         let wire = req.to_bytes();
@@ -158,9 +162,13 @@ impl Seats<'_> {
             self.call(2, &route, Some(&corrupt), 400);
             self.call(1, &route, Some(&wire), 400);
         }
+        let post = |id: u16, bytes: &[u8]| {
+            let b = [&pins.committee[..], &[id as u8,0],bytes].concat();
+            self.call(0,"/blind-eval",Some(&b),200)
+        };
         let mut shares = vec![];
         for i in quorum {
-            let response = self.call(usize::from(i), &route, Some(&wire), 200);
+            let response = post(i,&wire);
             let part = ToprfSeatShare::read_shares(&response).unwrap();
             assert_eq!(part.len(), 1);
             assert_eq!(part[0].seat_id, i);
@@ -169,7 +177,13 @@ impl Seats<'_> {
         }
         self.call(usize::from(quorum[0]), &route, Some(&wire), 400);
         assert!(ToprfClient::unblind(&self.params, &client, &quorum, &shares[..1]).is_err());
-        ToprfClient::unblind(&self.params, &client, &quorum, &shares).unwrap()
+        let mut keys = ToprfClient::unblind(&self.params, &client, &quorum, &shares).unwrap();
+        if let Some(token) = keys.global.as_mut() {
+            let proof = token.prove_issuance(&self.params,&client,&input,&shares,&[id+70;32]).unwrap();
+            let replies = quorum.into_iter().flat_map(|i| post(i,&proof)).collect::<Vec<_>>();
+            token.accept_issuance(&self.params,&replies).unwrap();
+        }
+        keys
     }
     fn read(&self, locator: &NameLocator, id: u8) -> LivingPrincipalRecord {
         let pins = self.pins();
@@ -202,6 +216,7 @@ fn multi_seat_directory_graduation_and_recovery() {
     let n = Net::with(|o| {
         // One minute on local L1. The policy proof is checked again by
         // three independent readers alongside the committee and gateway.
+        o.execution = L1ExecutionKind::CommitteeFastPath;
         o.lease_slots = 300;
         o.pool = true;
         o.relays = Some(0);
@@ -221,19 +236,27 @@ fn multi_seat_directory_graduation_and_recovery() {
         },
     );
     let mut servers = Vec::new();
+    let listeners = (0..3).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect::<Vec<_>>();
+    let addresses = listeners.iter().map(|s| s.local_addr().unwrap()).collect::<Vec<_>>();
+    drop(listeners);
     let mut schedules = Vec::new();
     let mut members = Vec::new();
     let mut published = Vec::new();
     let mut verifier_keys = Vec::new();
     for i in 0..3 {
         let mut cfg = RoleConfig::load(n.of.dir.join("light-client.toml")).unwrap();
-        cfg.bind_addr = "127.0.0.1:0".into();
+        cfg.bind_addr = addresses[i].to_string();
         cfg.wal_dir = n.of.dir.join(format!("reader-{i}"));
         cfg.onion_bind_addr = None;
         cfg.onion_key_file = None;
         cfg.relayer = None;
         let dir = cfg.wal_dir.join("names-v2");
         fs::create_dir_all(&dir).unwrap();
+        if i == 0 {
+            let routes = addresses.iter().map(|a| format!("http://{a}")).collect::<Vec<_>>();
+            fs::write(dir.join("seats.json"),serde_json::to_vec(&routes).unwrap()).unwrap();
+            fs::write(dir.join("rate.key"),[52u8;32]).unwrap();
+        }
         fs::write(dir.join("params.bin"), committee.public.to_bytes()).unwrap();
         fs::write(dir.join("seat.bin"), committee.seats[i].export_private().as_slice()).unwrap();
         fs::write(dir.join("committee.pin"), committee.public.key_commit()).unwrap();
@@ -273,6 +296,8 @@ fn multi_seat_directory_graduation_and_recovery() {
         servers.push(daemon);
     }
     let params = committee.public;
+    // This fixture puts the gateway in front of an independent set of three
+    // leaf services. The operator-supplied URLs never come from the browser.
     let setup = Setup {
         authority: pk(&auth),
         lease: None,
@@ -288,7 +313,6 @@ fn multi_seat_directory_graduation_and_recovery() {
     let s = Seats {
         n: &n,
         servers,
-        mint,
         routes: Default::default(),
         params,
     };
@@ -303,9 +327,12 @@ fn multi_seat_directory_graduation_and_recovery() {
     // itself runs against the Lean vault in the node's shared_vault test.
     let first = s.keys(&s.pins(), &global, 1);
     let second = s.keys(&s.pins(), &global, 2);
-    let proof = first.global.unwrap().authorize(&[3; 50]);
-    assert!(GlobalToken::verify(s.params.key_commit(), &second.name_key, &[3; 50], &proof));
-    assert!(!GlobalToken::verify(s.params.key_commit(), &second.name_key, &[4; 50], &proof));
+    let params: Value = serde_json::from_slice(&s.call(0,"/params",None,200)).unwrap();
+    assert_eq!(unhex(&params["ok"]["params"]),s.params.to_bytes());
+    assert_eq!(params["ok"]["seats"].as_array().unwrap().len(),3);
+    let proof = first.global.unwrap().authorize(&[3; 50]).unwrap();
+    assert!(GlobalToken::verify(&s.params, &second.name_key, &[3; 50], &proof));
+    assert!(!GlobalToken::verify(&s.params, &second.name_key, &[4; 50], &proof));
     let profile = NameLocator::WebAttested { origin: "api.oracle.example".into(), handle: "alice".into() };
     let keys = s.keys(&s.pins(), &profile, 5);
     let record = LivingPrincipalRecord {

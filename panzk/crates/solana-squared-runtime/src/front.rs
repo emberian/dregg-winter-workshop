@@ -256,7 +256,7 @@ pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | crate::net::blind_names::PARAMS | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -300,6 +300,7 @@ pub fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 pub fn takes(path: &str) -> bool {
+    if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
@@ -495,6 +496,7 @@ fn improves(path: &str) -> bool {
 }
 
 pub fn post_limit(path: &str) -> usize {
+    if let Some(n) = crate::net::blind_names::limit(path) { return n; }
     match path {
         "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" => MOST_IMPROVEMENT,
         _ if improves(path) => BODY_SHARE,
@@ -514,7 +516,8 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         // It costs the network nothing: the two networks of a swap are the demonstration's own.
         p if p.starts_with("/layers/swaps") => What::Look,
         p if crate::net::note_sync::public(p, true) => What::Query,
-        "/names/ask" => What::Query,
+        "/names/ask" | crate::net::blind_names::EVAL | crate::net::blind_names::PROFILE => What::Query,
+        crate::net::blind_names::TICKET => What::Ticket,
         KEY => What::Key,
         // An issuer for tests enrolls whoever asks, so that is what an address is let do a few times. A claim is a credential's, once a day from anywhere.
         "/credentials/enroll" => What::Faucet,
@@ -529,7 +532,7 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "others are sending improvements: try again in a minute"));
     };
     // What is not taken here uses up nobody's share.
-    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query) { Ok(()) } else { acts(path, body) } {
+    if let Err(why) = if matches!(what, What::Look | What::Solana | What::Key | What::Query | What::Ticket) { Ok(()) } else { acts(path, body) } {
         return Err(refuse(StatusCode::BAD_REQUEST, why));
     }
     Ok((what, seat))
@@ -1015,6 +1018,8 @@ mod tests {
         let k = "ab".repeat(32);
         let submit = "/names/v2/submit";
         assert!(looks("/names/v2") && !takes("/names/v2"));
+        assert!(looks("/names/v2/params") && takes("/names/v2/blind-eval") && takes("/names/v2/ticket"));
+        assert!(!takes("/names/v2/toprf/anything") && !takes("/names/v2/release"));
         assert!(takes(submit) && !looks(submit));
         assert_eq!(post_limit(submit), oblivious_naming::MAX_TX_BYTES);
         assert!(acts(submit, br#"{"op":"register","record":"aa","signature":"bb","attestation":"cc"}"#).is_ok());

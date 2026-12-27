@@ -414,6 +414,12 @@ export class Node {
   vote(body: { poll: string; choice: number; admission: string }): Promise<{ tag: string; tally: number[] }> { return this.#ask("/credentials/vote", JSON.stringify({ ...body, choice: String(body.choice) })); }
   studio(): Promise<NodeStudio> { return this.#ask("/studio"); }
   names(): Promise<NodeNames> { return this.#ask("/names"); }
+  profileProof(origin: string, handle: string, challenge: string): Promise<string> {
+    return this.#ask("/names/v2/profile-proof",JSON.stringify({origin,handle,challenge}));
+  }
+  nameParams(): Promise<NodeNames & { profileProver: boolean; params: string; seats: { id: number; path: string }[] }> {
+    return this.#ask("/names/v2/params");
+  }
   namesV2(): Promise<NodeNames> { return this.#ask("/names/v2"); }
   submitNameV2(op: NameV2Op): Promise<Receipt> { return this.#ask("/names/v2/submit", JSON.stringify(op)); }
   /** The letters that the node keeps, from number `from` on. */

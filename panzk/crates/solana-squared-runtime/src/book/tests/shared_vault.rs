@@ -127,6 +127,26 @@ fn browser_global_lease_credits_the_treasury_through_the_vault() {
     one(&mut t, Op::Configure { signature: sig(&authority, &setup.message(&scope)), setup });
 
     let mut desk = solana2_names::Desk::default();
+    let meta = t.state.names.v2_metadata(false).unwrap();
+    let instance = hex::encode(&wide(&t.member.inst)[..32]);
+    let quote = |v: Value| serde_json::to_vec(&json!({"v2":{"terms":{
+        "instance":instance, "lettersChain":hex::encode(t.state.names.mail().0), "v2":v,
+    }}})).unwrap();
+    let (terms,_) = desk.call(&quote(meta.clone()),&params).unwrap();
+    assert_eq!(terms["lamports"],"101");
+    assert_eq!(terms["slots"],"1000");
+    assert_eq!(terms["treasury"],hex::encode(treasury));
+    assert_eq!(terms["threshold"],2);
+    for i in [0, 8, 16, 17, 49, 57] {
+        let mut changed = meta.clone();
+        let mut bytes = hex::decode(meta["terms"].as_str().unwrap()).unwrap();
+        bytes[i] ^= 1;
+        changed["terms"] = json!(hex::encode(bytes));
+        assert!(desk.call(&quote(changed),&params).is_err());
+    }
+    let mut swapped = params.clone();
+    *swapped.last_mut().unwrap() ^= 1;
+    assert!(desk.call(&quote(meta),&swapped).is_err());
     let mut call = |op: Value, data: &[u8]| desk.call(&serde_json::to_vec(&json!({ "v2":op })).unwrap(), data).unwrap().1;
     let issuer = RateIssuer::new([4; 32]);
     let ticket = issuer.issue(7, &[0, 1], [7; 32]).unwrap();
@@ -140,7 +160,9 @@ fn browser_global_lease_credits_the_treasury_through_the_vault() {
         let mut meter = RateTokenAdmission::new(7, issuer.issuer_pin());
         replies.extend(seat.evaluate_blind(&committee.public, &request, &[0, 1], &mut meter).unwrap().to_bytes());
     }
-    assert!(call(json!("unblind"), &replies).is_empty());
+    let issue = call(json!({"issue":{"random":"55".repeat(32)}}),&replies);
+    let receipts = committee.seats[..2].iter().flat_map(|s| s.certify(&committee.public,&issue).unwrap()).collect::<Vec<_>>();
+    assert!(call(json!("certified"), &receipts).is_empty());
     let job = oblivious_naming::job::Job {
         secret: [11; 32], random: [1; 32], scope, guardians: [0; 32], replaces: None,
         account: [33; 32], solana: [44; 32], payment: [55; 1584], name: "alice".into(),

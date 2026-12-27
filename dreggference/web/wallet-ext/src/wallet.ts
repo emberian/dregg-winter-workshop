@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The wallet, wherever it runs: the extension's service worker and the embedded provider differ in where they store, how they ask
 // the user and nothing else. The seed is on disk only as `vault.ts` seals it, and in memory only inside the module of `core.ts`.
+import { directoryTerms, evaluateName, type DirectoryQuote } from "./name-registration.ts";
 import type { Desk } from "./module.ts";
 import type { Account, Core, Review } from "./core.ts";
 import { type Act, type Credential, type CredentialSummary, type Policy, type Presented, type Sets, type Standing, setsOf, treeOf } from "./credentials.ts";
@@ -201,7 +202,7 @@ type SubmittedFlow = { keeper: string; delegated?: boolean; clearingFee?: string
 
 /** A metered exchange with a separately pinned committee. Independent
  * seats receive only the blinded request. Return concatenated seat shares. */
-export type BlindEvaluation = {
+export type BlindEvaluation = { automatic: true; committee: string; origin?: string } | {
   committee: string;
   params: Uint8Array;
   ticket: string;
@@ -515,6 +516,14 @@ export class Wallet {
     return this.#approved(OWN, await this.#gated(JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>));
   }
 
+  async directoryQuote(): Promise<DirectoryQuote> {
+    const network = await this.network();
+    if (!network || !this.#noteReader) throw new Error("Open the embedded wallet for this network.");
+    const reader = await this.#noteReader();
+    if (this.#evaluating.has(reader)) throw new Error("A registration is already in progress.");
+    return (await directoryTerms(this.core, reader, network)).quote;
+  }
+
   /** An embedded wallet keeps its blind and the approved owner job in
    * the same names reader. No caller-supplied function sees the job. */
   async approveEvaluatedName(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>> {
@@ -534,6 +543,12 @@ export class Wallet {
     const locator = exchange.origin ? { kind: "WebAttested", handle, origin: exchange.origin } : { kind: "GlobalHandle", handle };
     this.#evaluating.add(reader);
     try {
+      if ("automatic" in exchange) {
+        const info = await directoryTerms(this.core, reader, net);
+        if (info.quote.committee !== exchange.committee || (exchange.origin ? !info.quote.web : info.quote.lamports === "0"))
+          throw new Error("This registration is unavailable under the current directory terms.");
+        await evaluateName(reader, net, info, locator);
+      } else {
       const blind = reader.call<{ step: string }>({ v2: { begin: {
         instance: net.instance, locator, random: hex(random()), committee: exchange.committee, token: exchange.ticket,
       } } }, exchange.params);
@@ -541,6 +556,7 @@ export class Wallet {
       const shares = await exchange.evaluate(blind.blob);
       if (reader.call<{ step: string }>({ v2: "unblind" }, shares).ok.step !== "ready")
         throw new Error("Incomplete directory evaluation.");
+      }
       const current = await this.network();
       if (current?.instance !== net.instance || current.vault !== net.vault) throw new Error("The pinned directory changed.");
       return await this.#approved(OWN, await this.#gated(req), undefined, reader);

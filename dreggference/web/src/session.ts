@@ -81,6 +81,7 @@ function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me
   return {
     core, account: me, lists: () => lists,
     ...(keeper ? {
+      directoryQuote: () => keeper.directoryQuote(),
       async approveEvaluatedName(request: Record<string, unknown>, exchange: Parameters<Keeper["approveEvaluatedName"]>[1]) {
         if (!still()) throw new Error("Open this wallet and network before evaluating the name.");
         const signed = await keeper.approveEvaluatedName(request, exchange);

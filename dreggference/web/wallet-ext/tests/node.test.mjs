@@ -318,3 +318,55 @@ test("directory jobs use the same reader after a blind exchange and tolerate a t
   assert.equal(reviewed[2].mode, "web_attested");
   assert.equal(reviewed[2].origin, "bsky.network");
 });
+
+test("a failed seat requires a fresh owner, grant, blind and quorum on the same gateway", async () => {
+  const { evaluateName } = await import("../src/name-registration.ts");
+  const committee = "55".repeat(50), name = "alice";
+  const masks = [], owners = [], rounds = [];
+  let inFlight = 0, parallel = 0, ready = false;
+  const node = { async octets(path,body) {
+    assert.equal(Buffer.from(body).includes(name),false);
+    assert.equal(Buffer.from(body.slice(0,50)).toString("hex"),committee);
+    if (path === "/names/v2/ticket") {
+      masks.push(body[50]);
+      return Uint8Array.of(body[50]);
+    }
+    assert.equal(path,"/names/v2/blind-eval");
+    assert.equal(body[51],0);
+    const id = body[50];
+    ++inFlight; parallel = Math.max(parallel,inFlight);
+    await new Promise(resolve => setTimeout(resolve,1));
+    --inFlight;
+    rounds.push([id,body[52]]);
+    if (id === 0) throw new Error("offline");
+    const r = new Uint8Array(body[52] === 9 ? 2420 : 53514);
+    r[8] = id;
+    return r;
+  } };
+  const desk = { call({v2},wire) {
+    if (v2.ticket) { owners.push(v2.ticket.random); return {blob:Uint8Array.of(1)}; }
+    if (v2.begin) {
+      assert.equal(v2.begin.locator.handle,name);
+      assert.equal(v2.begin.grant,"0" + masks.at(-1));
+      return {blob:Uint8Array.of(masks.length)};
+    }
+    if (v2 === "cancel") return;
+    if (v2.issue) {
+      assert.equal(wire.length,107028);
+      assert.equal(wire[8],1);
+      assert.equal(wire[53522],2);
+      return {ok:{step:"certify"},blob:Uint8Array.of(9)};
+    }
+    assert.equal(v2,"certified");
+    assert.equal(wire.length,4840);
+    ready = true;
+    return {ok:{step:"ready"}};
+  } };
+  await evaluateName(desk,{ instance: "11".repeat(32) },{node,params:new Uint8Array(),quote:{committee,total:3,threshold:2}},
+    {kind:"GlobalHandle",handle:name});
+  assert.equal(parallel,2);
+  assert.deepEqual(masks,[3,6]);
+  assert.equal(new Set(owners).size,2);
+  assert.equal(ready,true);
+  assert.deepEqual(rounds,[[0,1],[1,1],[1,2],[2,2],[1,9],[2,9]]);
+});

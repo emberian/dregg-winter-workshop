@@ -29,6 +29,10 @@ export function solanaWallets() {
     setOutside({ name: w.name, icon: w.icon, address: a.address, publicKey: hex(new Uint8Array(a.publicKey)), sign: async transaction => {
       const [done] = await of(w)["solana:signTransaction"].signTransaction({ account: a, transaction: unhex(transaction), chain: CHAIN });
       return hex(done!.signedTransaction);
+    }, signAll: async transactions => {
+      const requests = transactions.map(t => ({ account: a, transaction: unhex(t), chain: CHAIN as typeof CHAIN }));
+      const signed = await of(w)["solana:signTransaction"].signTransaction(...requests);
+      return signed.map(s => hex(s.signedTransaction));
     } });
   }
   async function connect(w: Wallet, silent = false): Promise<void> {

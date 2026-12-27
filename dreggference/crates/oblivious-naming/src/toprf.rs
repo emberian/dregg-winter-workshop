@@ -40,6 +40,7 @@ pub use v4::{PublicParams as ToprfPublicParams, Seat as ToprfSeat, Share as Topr
 pub const TOPRF_MAX_SEATS: usize = v4::MAX_SEATS;
 /// The largest request proof a seat reads, and a reader sends.
 pub const MAX_PROOF_BYTES: usize = 400_000;
+pub const MAX_ISSUE_BYTES: usize = 1_100_000;
 /// Tag, epoch, request, commitment, proof with its length, ticket.
 pub const MAX_REQUEST_BYTES: usize = 16 + 8 * v4::DIM + 32 + 4 + MAX_PROOF_BYTES + BoundRateToken::MAX_BYTES;
 
@@ -110,9 +111,12 @@ fn request_digest(statement: &[u8; 32], request: &v4::ProvenRequest) -> [u8; 32]
 /// Capability of a blind evaluation. The public index commits to a
 /// verification key derived independently from the record encryption key.
 /// A proof of possession for this index never shows the OPRF output.
-/// Arbitrary keys can still be created, but will not resolve under a
-/// handle unless they match that handle's blind evaluation.
+/// A new global registration additionally needs a threshold certificate
+/// linking that key to the privately proved output under this committee.
 pub struct GlobalToken {
+    tag: [u8;32],
+    pending: Option<(u16, [u8;32])>,
+    certificate: Vec<u8>,
     secret: Zeroizing<[u8; 32]>,
     committee: Digest50,
 }
@@ -124,25 +128,28 @@ impl GlobalToken {
         ml_dsa::ExpandedSigningKey::from_seed(&ml_dsa::Seed::from(*self.secret))
     }
 
-    fn index(committee: &Digest50, pk: &[u8]) -> Digest50 {
-        clamp_digest50_open_domain(tshake50(&[b"DRGNAME/GLOBAL/LOCATOR/v1", committee, pk]))
+    fn index(committee: &Digest50, tag: &[u8;32]) -> Digest50 {
+        clamp_digest50_open_domain(tshake50(&[b"DRGNAME/GLOBAL/LOCATOR/v2", committee, tag]))
     }
 
     pub fn name_key(&self) -> Digest50 {
-        Self::index(&self.committee, &self.signing_key().verifying_key().encode())
+        Self::index(&self.committee, &self.tag)
     }
 
-    pub fn authorize(&self, statement: &Digest50) -> Vec<u8> {
+    pub fn authorize(&self, statement: &Digest50) -> Result<Vec<u8>, ToprfError> {
+        if self.certificate.is_empty() { return Err(ToprfError::InvalidQuorum("threshold issuance required")); }
         let sk = self.signing_key();
         let mut proof = sk.verifying_key().encode().to_vec();
         proof.extend_from_slice(&sk.sign_deterministic(statement, Self::CONTEXT).expect("short context").encode());
-        proof
+        proof.extend_from_slice(&self.certificate);
+        Ok(proof)
     }
 
-    pub fn verify(committee: &Digest50, key: &Digest50, statement: &Digest50, proof: &[u8]) -> bool {
+    pub fn verify(p: &ToprfPublicParams, key: &Digest50, statement: &Digest50, proof: &[u8]) -> bool {
         use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
         let Some((pk, sig)) = proof.split_at_checked(MLDSA44_PK_LEN) else { return false };
-        sig.len() == MLDSA44_SIG_LEN && Self::index(committee, pk) == *key
+        let Some((sig,cert)) = sig.split_at_checked(MLDSA44_SIG_LEN) else { return false };
+        v4::issuance::certified(p,key,pk,cert)
             && mldsa44_verify(pk, statement, Self::CONTEXT, sig)
     }
 }
@@ -222,7 +229,10 @@ impl ToprfClient {
         let mut k_enc = Zeroizing::new([0; 32]);
         tshake_into(&under(b"DRGNAME/TOPRF/AEAD/v4"), &mut k_enc[..]);
         let global = (state.scope == v4::scope_tag(b"GLOBAL")).then(|| GlobalToken {
-            secret: Zeroizing::new(tshake32(&under(b"DRGNAME/GLOBAL/AUTH/v1"))),
+            tag: v4::issuance::tag(&rounded),
+            pending: None,
+            certificate: vec![],
+            secret: Zeroizing::new(tshake32(&under(b"DRGNAME/GLOBAL/AUTH/v2"))),
             committee: *p.key_commit(),
         });
         let name_key = global.as_ref().map_or(name_key, GlobalToken::name_key);

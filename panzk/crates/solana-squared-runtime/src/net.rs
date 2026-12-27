@@ -1173,6 +1173,7 @@ pub type Reply = Response<Full<Bytes>>;
 
 #[path = "note_sync.rs"]
 pub(crate) mod note_sync;
+pub(crate) mod blind_names;
 
 pub(crate) struct Server {
     program_calls: bool,
@@ -1210,6 +1211,7 @@ pub(crate) struct Server {
     stop: watch::Receiver<bool>,
     names: Arc<Desk>,
     local_names: Option<Arc<crate::names_desk::v2::Local>>,
+    blind_gateway: Option<Arc<blind_names::Gateway>>,
     /// [`RoleConfig::private_names_from`].
     private_from: Option<usize>,
     proofs: Arc<Proofs>,
@@ -1895,6 +1897,10 @@ impl Server {
         if path.starts_with("/sync/") {
             return self.sync_request(method, path, q, body).await;
         }
+        if (method == Method::GET && path == blind_names::PARAMS)
+            || (method == Method::POST && blind_names::limit(path).is_some()) {
+            return self.blind_names(path, body).await.unwrap_or_else(|e| e);
+        }
         // /names already includes the public v2 metadata and its account
         // proof. A provisioned seat additionally checks the pinned view.
         if method == Method::GET && path == "/names/v2" && self.local_names.is_none() {
@@ -2171,8 +2177,8 @@ impl Server {
         if req.method() == Method::OPTIONS {
             return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
         }
-        let public_directory = (req.method() == Method::GET && path == "/names/v2")
-            || (req.method() == Method::POST && path == "/names/v2/submit");
+        let public_directory = (req.method() == Method::GET && matches!(path.as_str(), "/names/v2" | blind_names::PARAMS))
+            || (req.method() == Method::POST && (path == "/names/v2/submit" || blind_names::limit(&path).is_some()));
         if path.starts_with("/names/v2") && !public_directory
             && (self.local_names.is_none() || !self.authorized(req.headers())) {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
@@ -2213,6 +2219,8 @@ impl Server {
             }
         } else if path == "/peer" || prover {
             MAX_PEER_BODY
+        } else if let Some(limit) = blind_names::limit(&path) {
+            limit
         } else if let Some(sub) = path.strip_prefix("/names/v2/") {
             match sub.split('/').next() {
                 Some("submit") => oblivious_naming::MAX_TX_BYTES,
@@ -2775,7 +2783,8 @@ pub async fn start_daemon(
     } else {
         None
     };
-    let server = Arc::new(Server { program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let blind_gateway = blind_names::Gateway::load(&cfg.wal_dir)?.map(Arc::new);
+    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }

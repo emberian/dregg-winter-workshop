@@ -642,6 +642,8 @@ dreggference/web/public/*.wasm
 /dreggference/crates/oblivious-naming/artifacts/pqtr16_guardian_recovery_v1.slrn
 /dreggference/crates/oblivious-naming/artifacts/toprf_request_v4.slbc
 /dreggference/crates/oblivious-naming/artifacts/toprf_request_v4.slrn
+/dreggference/crates/oblivious-naming/artifacts/toprf_issue_v4.slbc
+/dreggference/crates/oblivious-naming/artifacts/toprf_issue_v4.slrn
 /dreggference/crates/dreggference-moe-verify/artifacts/private_4_32_32.slbc
 /dreggference/crates/dreggference-moe-verify/artifacts/mxfp4_dot.txt
 /dreggference/flappy-dreggon/wasm/descriptors/flappy_run_v1.slbc

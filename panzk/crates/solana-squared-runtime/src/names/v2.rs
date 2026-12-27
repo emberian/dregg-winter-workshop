@@ -447,9 +447,7 @@ pub struct Pins {
     pub committee: Digest,
 }
 
-fn binding(scope: &Hash, mail: &Hash, chain: &Hash, state: &Digest, descriptor: &Hash, root: &DirectoryRoot) -> Hash {
-    short_digest(b"solana-squared.directory-binding/v2", &[scope, mail, chain, state, descriptor, &root.to_bytes()])
-}
+use oblivious_naming::ledger::{directory_binding, registration_terms};
 
 impl Pins {
     pub fn read(v: &Value, scope: &Hash, authenticated_chain: &Hash) -> Result<Self, String> {
@@ -466,7 +464,8 @@ impl Pins {
         let descriptor = bytes(get("snapshot")?)?;
         let root = DirectoryRoot::from_bytes(&hex::decode(get("root")?).map_err(err)?).ok_or("invalid compact root")?;
         if &root.directory_scope != scope { return Err("wrong compact directory".into()); }
-        let chain = binding(scope, &bytes(get("mail")?)?, &bytes(get("chain")?)?, &directory, &descriptor, &root);
+        let terms = v["terms"].as_str().map(hex::decode).transpose().map_err(err)?;
+        let chain = directory_binding(scope, &bytes(get("mail")?)?, &bytes(get("chain")?)?, &directory, &descriptor, &root, terms.as_deref());
         if &chain != authenticated_chain { return Err("snapshot is not in the certified account".into()); }
         Ok(Self { descriptor, root, directory, committee })
     }
@@ -508,7 +507,7 @@ pub struct State {
     board: PreOnboardIncarnationBoard,
     log: Vec<(u64, Came, Arc<[u8]>)>,
     chain: Hash,
-    pins: OnceLock<Result<(Hash, DirectoryRoot), String>>,
+    pins: OnceLock<Result<(Hash, DirectoryRoot, bool), String>>,
     closed: Closed,
 }
 
@@ -624,7 +623,8 @@ impl State {
                 return Err("global lease requires a paid L1 manifest and a bounded term".into());
             }
             let token = hex::decode(attest.ok_or("missing blind evaluation token")?).map_err(err)?;
-            if !oblivious_naming::toprf::GlobalToken::verify(&top, &r.name_key, &r.statement(&home(scope), &top), &token) {
+            let params = setup.committee()?.ok_or("no issuance committee")?;
+            if !oblivious_naming::toprf::GlobalToken::verify(&params, &r.name_key, &r.statement(&home(scope), &top), &token) {
                 return Err("invalid global lease token".into());
             }
         } else if attest.is_some() {
@@ -680,8 +680,8 @@ impl State {
                 let committee = setup.committee()?;
                 if let Some(lease) = &setup.lease {
                     if lease.treasury == [0; 32] || lease.lamports == 0 || lease.slots == 0
-                        || committee.as_ref().is_none_or(|p| p.threshold() < 2) {
-                        return Err("a global lease requires a treasury, positive fee, term and threshold TOPRF".into());
+                        || committee.as_ref().is_none_or(|p| !p.certifies()) {
+                        return Err("a global lease requires a treasury, positive fee, term and threshold TOPRF receipt keys".into());
                     }
                 }
                 let epoch = committee.map_or(0, |p| p.epoch());
@@ -777,34 +777,44 @@ impl State {
 
     /// The descriptor's hash and the compact root, from one pass over the
     /// records. The tables are checked to fit and compiled where they are served.
-    fn pins(&self, scope: &Hash) -> Result<(Hash, DirectoryRoot), String> {
+    fn pins(&self, scope: &Hash) -> Result<(Hash, DirectoryRoot, bool), String> {
         self.pins.get_or_init(|| {
             let setup = self.setup.as_ref().ok_or("no directory setup")?;
-            let d = CompactServer::describe(*scope, &self.machine.preimage(), setup.committee()?.as_ref(), &self.records).map_err(err)?;
+            let params = setup.committee()?;
+            let d = CompactServer::describe(*scope, &self.machine.preimage(), params.as_ref(), &self.records).map_err(err)?;
             if d.state != self.machine.commitment() {
                 return Err("compact records disagree with directory account".into());
             }
-            Ok((sha256(&d.descriptor), d.root))
+            Ok((sha256(&d.descriptor), d.root, params.as_ref().is_some_and(|p| p.certifies())))
         }).clone()
+    }
+
+    fn terms(&self, certified: bool) -> Option<Vec<u8>> {
+        let setup = self.setup.as_ref()?;
+        certified.then(|| registration_terms(self.next_slot, self.machine.slot(), setup.web.is_some(),
+            setup.lease.as_ref().map(|l| (l.treasury,l.lamports,l.slots))))
     }
 
     pub(crate) fn mail(&self, scope: &Hash, mail: &Hash) -> Hash {
         if self.setup.is_none() { return *mail; }
-        let (descriptor, root) = self.pins(scope).expect("checked at seal or restore");
-        binding(scope, mail, &self.chain, &self.machine.commitment(), &descriptor, &root)
+        let (descriptor, root, certified) = self.pins(scope).expect("checked at seal or restore");
+        directory_binding(scope, mail, &self.chain, &self.machine.commitment(), &descriptor, &root, self.terms(certified).as_deref())
     }
 
     /// A light reader checks the binding above with the account proof and
     /// the v1 opening. No reader has to trust a mirror's descriptor hash.
     pub fn metadata(&self, scope: &Hash, mail: &Hash, whole: bool) -> Result<Value, String> {
         if self.setup.is_none() { return Ok(Value::Null); }
-        let (descriptor, root) = self.pins(scope)?;
+        let (descriptor, root, certified) = self.pins(scope)?;
         let mut value = json!({
             "scope": hex::encode(scope), "chain": hex::encode(self.chain), "mail": hex::encode(mail),
             "slot": self.machine.slot(), "nextSlot": self.next_slot, "count": self.records.len(), "dirStateCommit": hex::encode(self.machine.commitment()),
             "preimage": hex::encode(self.machine.preimage()), "snapshot": hex::encode(descriptor), "root": hex::encode(root.to_bytes()),
             "epoch": self.machine.epoch, "batchSeq": self.machine.batch_seq(), "queueHead": hex::encode(self.machine.queue_head()),
-            "lease": self.setup.as_ref().and_then(|s| s.lease.as_ref()),
+            "terms": self.terms(certified).map(hex::encode),
+            "lease": self.setup.as_ref().and_then(|s| s.lease.as_ref()).map(|l| json!({
+                "treasury": l.treasury, "lamports": l.lamports.to_string(), "slots": l.slots.to_string()
+            })),
             "toprfKeyCommit": self.setup.as_ref().map(|s| &s.toprf_key_commit),
             "gapBytes": COMPACT_GAP_ITEM_BYTES, "headerBytes": COMPACT_RECORD_ROW_BYTES,
         });

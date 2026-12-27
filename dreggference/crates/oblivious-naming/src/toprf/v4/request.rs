@@ -30,7 +30,8 @@ const CARRY_OFFSET: i128 = 128;
 const COMMIT_TAG: &[u8; 16] = b"DRGTOPRF/CMT/v4\0";
 
 const CIRCUIT: &[u8] = include_bytes!("../../../artifacts/toprf_request_v4.slbc");
-const RUN: &[u8] = include_bytes!("../../../artifacts/toprf_request_v4.slrn");
+#[cfg(test)]
+const EMITTED_RUN: &[u8] = include_bytes!("../../../artifacts/toprf_request_v4.slrn");
 const CIRCUIT_SHA: [u8; 32] = [
     0x23, 0x0d, 0x81, 0x5a, 0x07, 0x29, 0xc2, 0xf8, 0x66, 0x55, 0x91, 0x5a, 0x2b, 0xa3, 0xf9, 0x2e, 0xa0,
     0x42, 0x26, 0xd4, 0x24, 0x26, 0xd1, 0x14, 0x59, 0xf2, 0xc1, 0xbd, 0x18, 0xe4, 0xc5, 0x3b,
@@ -43,11 +44,128 @@ const RUN_SHA: [u8; 32] = [
 const CIRCUIT_COUNTS: (usize, usize, usize, usize, usize) = (169_100, 129_160, 4 * DIM, 0, 0);
 const BAD_PROOF: ToprfError = ToprfError::InvalidBlindRequest("request proof rejected");
 
+/// Build the deterministic SLRN v1 witness-order bytes for `toprf_request_v4` (`issuance = false`)
+/// or `toprf_issue_v4` (`issuance = true`), matching Lean `EmitToprfRequest` bit-for-bit without
+/// embedding two ~3 MiB uncompressed `u32` schedules in `names.wasm`. Verified against `RUN_SHA`.
+pub(super) fn build_slrn(n: usize, issuance: bool) -> Vec<u8> {
+    let pub_n = 7 + 5 * n;
+    let bk_base = pub_n + 4 + 2 * n;
+    let n_h = (n + 16) / 17;
+    let cmt_len = 6 + n / 16 + n / 8;
+    let n_c = cmt_len / 17 + 1;
+    let n_slots = n_h + n_c;
+    let pk_base = bk_base + 325 * n_slots;
+    let lc_base = pk_base + n / 16 + n / 8;
+    let fin_base = lc_base + 25 * n + 6;
+    let num_w = fin_base + 3;
+    let slot = |base: usize, s: usize| base + 325 * s;
+    let win = |i: usize, q: usize| lc_base + 25 * i + q;
+    let c_slot = |m: usize| slot(bk_base, n_h + m);
+
+    let mut inputs: Vec<u32> = (0..bk_base as u32).collect();
+    if issuance {
+        inputs.extend((0..72u32).map(|k| num_w as u32 + k));
+        inputs.extend((0..DEGREE).map(|i| win(DIM + i, 6) as u32));
+    }
+    let mut out = Vec::with_capacity(if issuance { 3_180_620 } else { 2_817_244 });
+    out.extend_from_slice(b"SLRN");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+    for (idx, w) in inputs.into_iter().enumerate() {
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&(idx as u32).to_le_bytes());
+    }
+    let count_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut n_defs = 0u32;
+    let mut push = |xs: &[usize]| {
+        for &x in xs {
+            out.extend_from_slice(&(x as u32).to_le_bytes());
+        }
+        n_defs += 1;
+    };
+    for j in 0..n_h {
+        let b = slot(bk_base, j);
+        for l in 0..25 {
+            push(&[3, b + l, 1, j, l]);
+        }
+        for r in 0..300 {
+            push(&[3, b + 25 + r, 0, j, r]);
+        }
+    }
+    for k in 0..n / 16 {
+        push(&[0, pk_base + k, k]);
+    }
+    for k in 0..n / 8 {
+        push(&[0, pk_base + n / 16 + k, n / 16 + k]);
+    }
+    for m in 0..n_c {
+        let b = c_slot(m);
+        for j in 0..25 {
+            push(&[0, b + j, n / 16 + n / 8 + 25 * m + j]);
+        }
+        for r in 0..300 {
+            push(&[3, b + 25 + r, 0, n_h + m, r]);
+        }
+    }
+    for q in 0..6 {
+        push(&[0, win(0, q), n / 16 + n / 8 + 25 * n_c + q]);
+    }
+    const COORD_DSTS: [usize; 16] = [15, 16, 17, 18, 25, 19, 20, 21, 26, 22, 23, 24, 27, 28, 29, 30];
+    for i in 0..n {
+        if !(issuance && win(i, 6) >= win(DIM, 6)) {
+            push(&[13, win(i, 6), 3 + i % 17, i / 17, 0]);
+        }
+        for k in 0..4 {
+            push(&[5, win(i, 7 + 2 * k), win(i, 8 + 2 * k), 4 * i + k]);
+        }
+        for (idx, dst_q) in COORD_DSTS.into_iter().enumerate() {
+            push(&[3, win(i, dst_q), 2, i, 2 + idx]);
+        }
+    }
+    for k in 0..3 {
+        push(&[2, fin_base + k, n / 16 + n / 8 + 25 * n_c + 6 + k]);
+    }
+    if issuance {
+        let cmp0 = num_w + 8 + 1 + 63;
+        let bank = cmp0 + 63 * 7 + 256 * 2;
+        let base_rows = n / 16 + n / 8 + 25 * n_c + 6 + 6;
+        for i in 0..63 * 7 + 512 {
+            push(&[2, cmp0 + i, base_rows + i]);
+        }
+        for s in 0..19 {
+            let b = bank + 325 * s;
+            for j in 0..25 {
+                push(&[0, b + j, base_rows + 63 * 7 + 512 + 25 * s + j]);
+            }
+            for r in 0..300 {
+                push(&[3, b + 25 + r, 20, s, r]);
+            }
+        }
+    }
+    drop(push);
+    out[count_pos..count_pos + 4].copy_from_slice(&n_defs.to_le_bytes());
+    out
+}
+
+fn run_bytes() -> Result<&'static [u8], ToprfError> {
+    static BUILT: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let bytes = build_slrn(DIM, false);
+            #[cfg(test)]
+            assert_eq!(bytes.as_slice(), EMITTED_RUN, "generated request SLRN must match Lean artifact");
+            (sha256(&bytes) == RUN_SHA).then_some(bytes)
+        })
+        .as_deref()
+        .ok_or(ToprfError::InvalidCommitteeParams("request run artifact mismatch"))
+}
+
 fn circuit() -> Result<&'static LoadedSlabCircuit, ToprfError> {
     static LOADED: OnceLock<Option<LoadedSlabCircuit>> = OnceLock::new();
     LOADED
         .get_or_init(|| {
-            if sha256(CIRCUIT) != CIRCUIT_SHA || sha256(RUN) != RUN_SHA {
+            if sha256(CIRCUIT) != CIRCUIT_SHA {
                 return None;
             }
             let c = LoadedSlabCircuit::from_slbc_bytes(CIRCUIT).ok()?;
@@ -62,20 +180,20 @@ fn circuit() -> Result<&'static LoadedSlabCircuit, ToprfError> {
 #[cfg(test)]
 pub(super) fn artifact() -> Option<((usize, usize, usize, usize, usize), usize, usize)> {
     let c = LoadedSlabCircuit::from_slbc_bytes(CIRCUIT).ok()?;
-    Some((c.mosaic_cost_counts(), CIRCUIT.len(), RUN.len()))
+    Some((c.mosaic_cost_counts(), CIRCUIT.len(), run_bytes().ok()?.len()))
 }
 
 /// Whether the circuit's rows hold for an opening on these public words:
 /// the relation as the proof checks it.
 #[cfg(test)]
 pub(super) fn circuit_accepts(public: &[u64], w: &RequestWitness) -> bool {
-    let Ok(circuit) = circuit() else {
+    let (Ok(circuit), Ok(run)) = (circuit(), run_bytes()) else {
         return false;
     };
     let mut values = Zeroizing::new(public.to_vec());
     values.extend_from_slice(&w.words());
     circuit
-        .run(RUN, &values)
+        .run(run, &values)
         .is_ok_and(|witness| circuit.check_witness(public, &witness).is_ok())
 }
 
@@ -84,7 +202,7 @@ pub(super) fn circuit_accepts(public: &[u64], w: &RequestWitness) -> bool {
 pub struct U192(pub [u64; 3]);
 
 impl U192 {
-    fn add(self, o: Self) -> Self {
+    pub(super) fn add(self, o: Self) -> Self {
         let mut out = [0u64; 3];
         let mut carry = 0u128;
         for k in 0..3 {
@@ -95,16 +213,16 @@ impl U192 {
         Self(out)
     }
 
-    fn neg(self) -> Self {
+    pub(super) fn neg(self) -> Self {
         Self(self.0.map(|v| !v)).add(Self([1, 0, 0]))
     }
 
-    fn shl64(self) -> Self {
+    pub(super) fn shl64(self) -> Self {
         Self([0, self.0[0], self.0[1]])
     }
 
     /// `l * a` for a 128-bit `l` and a 64-bit `a`: the product is below 2^192.
-    fn product(l: u128, a: u64) -> Self {
+    pub(super) fn product(l: u128, a: u64) -> Self {
         let lo = u128::from(l as u64) * u128::from(a);
         let hi = u128::from((l >> 64) as u64) * u128::from(a);
         let mid = (lo >> 64) + u128::from(hi as u64);
@@ -121,7 +239,7 @@ pub struct RequestWitness {
     pub(super) tb: Zeroizing<Vec<u64>>,
 }
 
-fn coefficient(crs: &[Poly], i: usize, j: usize) -> i128 {
+pub(super) fn coefficient(crs: &[Poly], i: usize, j: usize) -> i128 {
     // Row i = (p, c) and column j = (q, d) of the map r -> A r: coefficient
     // (c - d) mod 256 of A[p][q], negated when the product wraps past X^256.
     let (p, c) = (i / DEGREE, i % DEGREE);
@@ -183,7 +301,7 @@ impl RequestWitness {
 
     /// The circuit's private inputs after the public words: the seed as
     /// four words, the codes, the carries.
-    fn words(&self) -> Zeroizing<Vec<u64>> {
+    pub(super) fn words(&self) -> Zeroizing<Vec<u64>> {
         let mut out = Zeroizing::new(Vec::with_capacity(4 + 2 * DIM));
         out.extend(self.seed.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())));
         out.extend_from_slice(&self.xi);
@@ -285,7 +403,7 @@ pub fn prove(p: &PublicParams, state: &BlindState, entropy: &[u8; 32]) -> Result
     let mut values = Zeroizing::new(public.clone());
     values.extend_from_slice(&w.words());
     let circuit = circuit()?;
-    let witness = Zeroizing::new(circuit.run(RUN, &values).map_err(|_| BAD_PROOF)?);
+    let witness = Zeroizing::new(circuit.run(run_bytes()?, &values).map_err(|_| BAD_PROOF)?);
     let statement = p.statement(&state.b[..]);
     let mut rng = XofRng::from_seed(tshake32(&[b"DRGTOPRF/PROVE/v4", entropy, &statement, &c]));
     let proof = prove_slab_circuit(

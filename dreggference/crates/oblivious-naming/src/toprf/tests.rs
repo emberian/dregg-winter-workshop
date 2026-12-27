@@ -77,7 +77,23 @@ fn a_lookup_spends_one_ticket_at_each_seat_before_the_proof_is_read() {
     assert_ne!(shares[0].y, other.y);
     assert_ne!(shares[0].proof, other.proof);
     ToprfClient::verify_seat_share(p, &state, 3, &other).unwrap();
-    let result = ToprfClient::unblind(p, &state, &quorum, &shares).unwrap();
+    let mut result = ToprfClient::unblind(p, &state, &quorum, &shares).unwrap();
+    let auth = result.global.as_mut().unwrap();
+    assert!(auth.authorize(&[1;50]).is_err());
+    let mut issue = auth.prove_issuance(p,&state,b"alice",&shares,&[34;32]).unwrap();
+    let sigs: Vec<u8> = setup.seats[..2].iter().flat_map(|s| s.certify(p,&issue).unwrap()).collect();
+    assert!(setup.seats[2].certify(p,&issue).is_err());
+    issue[10] ^= 1;
+    assert!(setup.seats[0].certify(p,&issue).is_err());
+    auth.accept_issuance(p,&sigs).unwrap();
+    let mut proof = auth.authorize(&[1;50]).unwrap();
+    assert!(GlobalToken::verify(p,&result.name_key,&[1;50],&proof));
+    assert!(!GlobalToken::verify(p,&[1;50],&[1;50],&proof));
+    assert!(!GlobalToken::verify(p,&result.name_key,&[2;50],&proof));
+    let half = proof.len() - sigs.len()/2;
+    assert!(!GlobalToken::verify(p,&result.name_key,&[1;50],&proof[..half]));
+    proof[half..].copy_from_slice(&sigs[..sigs.len()/2]);
+    assert!(!GlobalToken::verify(p,&result.name_key,&[1;50],&proof));
     assert_ne!(result.rounded, [0; 32]);
     shares[1].proof.responses[9][3] = i64::MIN;
     assert!(matches!(

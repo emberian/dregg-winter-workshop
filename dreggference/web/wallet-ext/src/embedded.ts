@@ -55,6 +55,7 @@ export type Keeper = {
   preview(request: { policy: Policy; act: Act }): Promise<Review>;
   /** A request for the wallet's isolated directory. No raw WASM calls or key export. */
   naming(request: unknown): Promise<unknown>;
+  directoryQuote(): Promise<import("./name-registration.ts").DirectoryQuote>;
   approveEvaluatedName(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>>;
   closeNaming(scope: string): void;
   /** Encrypted history of this account, held under a worker-owned key. */
@@ -81,7 +82,7 @@ export function prepareEmbedded(options: Options): () => Installed {
 
   // Made here, so that a page whose policy allows no inline style can have the wallet.
   let style: CSSStyleSheet | undefined;
-  const evaluations = new Map<string, BlindEvaluation["evaluate"]>();
+  const evaluations = new Map<string, Extract<BlindEvaluation, { ticket: string }>["evaluate"]>();
   const holders = new Map<string, (challenge: Uint8Array) => Promise<Uint8Array>>();
   let generation = 0, dismiss: (() => void) | undefined;
   let last: Promise<unknown> = Promise.resolve();
@@ -243,7 +244,9 @@ export function prepareEmbedded(options: Options): () => Installed {
     credentials: () => call("credentials"),
     preview: request => call("preview", [request]),
     naming: request => call("naming", [request]),
+    directoryQuote: () => call("directoryQuote"),
     async approveEvaluatedName(request, exchange) {
+      if ("automatic" in exchange) return call("approveEvaluatedName", [request, { parameters: exchange }]);
       const id = crypto.randomUUID(), { evaluate, ...parameters } = exchange;
       evaluations.set(id, evaluate.bind(exchange));
       try {

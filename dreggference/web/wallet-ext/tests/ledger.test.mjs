@@ -996,21 +996,24 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   // test consumes a real blind evaluation and independently reads each PDA.
   submitted = null;
   const hash = (tag, ...data) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(tag), ...data]), { D: 31, dkLen: 32 }));
-  const body = Buffer.from("DRGNAM02proof"), idx = Buffer.of(0, 0);
+  const header = Buffer.alloc(340);
+  header[0]=1; header[1]=2; header.writeBigUInt64LE(7n,4); header.writeBigUInt64LE(1n,62); header.writeBigUInt64LE(1009n,70);
+  const record = header.toString("hex"), signature = "02";
+  const body = Buffer.from("DRGNAM02"+JSON.stringify({op:"register",record,signature,attestation:"aa"})), idx = Buffer.of(0, 0);
   const manifest = Buffer.concat([Buffer.from("DRGNFRM2"), hash("DRGNAME/UPLOAD-PART/v1", idx, body)]);
   const id = hash("DRGNAME/UPLOAD/v1", manifest);
   const part = Buffer.concat([Buffer.from("DRGNFRP1"), id, idx, body]);
   const packet = { id: id.toString("hex"), parts: [manifest.toString("hex"), part.toString("hex")] };
   const evaluation = { committee: "55".repeat(50) };
   const paid = [], vault = "77".repeat(32), treasury = "47".repeat(32);
-  let saved, reviews = 0;
+  let saved, reviews = 0, swapped = false;
   wallet.network = async () => ({ ...network, vault, proved: true });
   wallet.approveEvaluatedName = async (request, ev) => {
     ++reviews;
     assert.equal(ev, evaluation);
     assert.equal(request.name.v2.expiry, "1009");
     assert.equal(request.name.v2.toprfKeyCommit, ev.committee);
-    return { v2: { record: "01", signature: "02", leaseUpload: packet } };
+    return { v2: { record: swapped ? "01" : record, signature, leaseUpload: packet, nameKey:"00".repeat(50), principalPin:"00".repeat(32) } };
   };
   const read = wallet.core.call;
   wallet.core.call = r => r.vaultV3 ? { inboxSeq: String(paid.length), inbox: paid.length ? "88".repeat(32) : "99".repeat(32) } : read(r);
@@ -1022,6 +1025,10 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   const opts = { mode: "global_handle", evaluation, lease };
   await assert.rejects(ledger.takeName("alice", { ...opts, lease: { ...lease, lamports: 100n } }), /approved lease/);
   assert.equal(reviews, 0);
+  swapped = true;
+  await assert.rejects(ledger.takeName("alice", opts), /approved registration/);
+  assert.equal(saved,undefined);
+  swapped = false;
   const original = { account: Solana.prototype.account, blockhash: Solana.prototype.blockhash, send: Solana.prototype.send };
   try {
     Solana.prototype.account = async () => ({ owner: address58(network.bridge), data: new Uint8Array(1) });
@@ -1064,6 +1071,98 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
     assert.equal(global.inboxSeq, "1");
     assert.deepEqual(paid, [101n, 0n]);
     assert.equal(submitted, null);
+    paid.length = 0;
+    let batches = 0, alter = true;
+    const grouped = { ...payer, signAll: async txs => {
+      ++batches;
+      const all = await Promise.all(txs.map(payer.sign));
+      if (alter) all[1] = "00" + all[1].slice(2);
+      return all;
+    }};
+    const automatic = { ...opts, lease: { ...lease, payer: grouped } };
+    await assert.rejects(ledger.takeName("alice",automatic), /signed lease transaction changed/);
+    assert.deepEqual(paid, []);
+    alter = false;
+    await ledger.takeName("alice", automatic);
+    assert.deepEqual(paid,[101n,0n]);
+    assert.equal(batches,2);
+    const resume = await ledger.custody();
+    const progress = [];
+    await assert.rejects(resume.resumeLease(packet,0,treasury,payer,() => {},() => {}), /No lease data/);
+    paid.length = 1;
+    await resume.resumeLease(packet,1,treasury,payer,() => {},async (next,entry) => progress.push([next,entry.inboxSeq]));
+    assert.deepEqual(progress,[[2,"1"]]);
+    assert.deepEqual(paid,[101n,0n]);
+    // N1 control: navigating away or switching payer during Solana.send of part 0
+    // still records next=1 via confirmed(), stops part 1, and resumes with 0 extra fee.
+    paid.length = 0;
+    let mounted = true, recordedNext = 0, recordedStart;
+    const savedSend = Solana.prototype.send;
+    Solana.prototype.send = async tx => {
+      const sig = await savedSend(tx);
+      if (paid.length === 1) mounted = false;
+      return sig;
+    };
+    await assert.rejects(ledger.takeName("alice", { ...opts, lease: {
+      ...lease,
+      assertCurrent() { if (!mounted) throw new Error("page closed"); },
+      async beforeFirst(seq) { recordedStart = seq; },
+      async confirmed(next) { recordedNext = next; },
+    } }), /Reconcile upload/);
+    Solana.prototype.send = savedSend;
+    assert.equal(recordedStart, "0");
+    assert.equal(recordedNext, 1);
+    assert.deepEqual(paid, [101n]);
+    mounted = true;
+    await resume.resumeLease(packet, recordedNext, treasury, payer, () => {}, async next => { recordedNext = next; });
+    assert.equal(recordedNext, 2);
+    assert.deepEqual(paid, [101n, 0n]);
+    // N1 control: CleanVault.leaseProgress recovers next=0/1/2 from SSQINBOX accounts,
+    // including older paid leases (> 64 entries behind head) via saved startSeq.
+    const inboxRec = payloadHex => Buffer.concat([Buffer.from("SSQINBOX"), Buffer.alloc(192), Buffer.from(payloadHex, "hex")]);
+    const origCall = wallet.core.call;
+    let inboxCount = 0n, consumedCount = 0n;
+    const inboxData = new Map();
+    wallet.core.call = (r, d) => {
+      if (r.vaultV3) {
+        const s = r.vaultV3.seq ?? inboxCount;
+        const k = s === 0n ? "99".repeat(32) : s === 1n ? "88".repeat(32) : s === 2n ? "77".repeat(32) : "66".repeat(32);
+        return { inboxSeq: String(inboxCount), consumedSeq: String(consumedCount), inbox: k };
+      }
+      return origCall(r, d);
+    };
+    Solana.prototype.account = async addr => {
+      if (addr === address58(vault)) return { owner: address58(network.bridge), data: new Uint8Array(1) };
+      if (inboxData.has(addr)) return { owner: address58(network.bridge), data: inboxData.get(addr) };
+      return null;
+    };
+    assert.deepEqual(await resume.leaseProgress(packet), { next: 0 });
+    inboxCount = 1n;
+    inboxData.set(address58("99".repeat(32)), inboxRec(packet.parts[0]));
+    assert.deepEqual(await resume.leaseProgress(packet), { next: 1, manifestSeq: "0" });
+    // After 70+ (500) foreign inbox entries past the manifest, fallback scan misses it,
+    // while saved startSeq=0n finds it directly; foreign payload is absent; missing unconsumed is uncertain.
+    inboxCount = 500n;
+    inboxData.set(address58("77".repeat(32)), inboxRec("00".repeat(40)));
+    assert.deepEqual(await resume.leaseProgress(packet), { next: 0 });
+    assert.deepEqual(await resume.leaseProgress(packet, 0n), { next: 1, manifestSeq: "0" });
+    assert.deepEqual(await resume.leaseProgress(packet, 2n), { next: 0, absent: true });
+    assert.deepEqual(await resume.leaseProgress(packet, 3n), { next: 0 });
+    assert.deepEqual(await resume.leaseProgress(packet, 500n), { next: 0 });
+    // O1 control: consumed inbox entry 0 closed by sweep (account absent, consumedSeq=1)
+    // is reported as consumed (not absent) so the user is never invited to pay twice.
+    inboxData.delete(address58("99".repeat(32)));
+    consumedCount = 1n;
+    const closed = await resume.leaseProgress(packet, 0n);
+    assert.deepEqual(closed, { next: 1, manifestSeq: "0", consumed: true });
+    assert.ok(!closed.absent);
+    consumedCount = 0n;
+    inboxData.set(address58("99".repeat(32)), inboxRec(packet.parts[0]));
+    inboxCount = 2n;
+    inboxData.set(address58("88".repeat(32)), inboxRec(packet.parts[1]));
+    assert.deepEqual(await resume.leaseProgress(packet, 0n), { next: 2, manifestSeq: "0" });
+    wallet.core.call = origCall;
+    Solana.prototype.account = async () => ({ owner: address58(network.bridge), data: new Uint8Array(1) });
     packet.parts[1] += "00";
     await assert.rejects(ledger.takeName("alice", opts), /Invalid directory lease upload/);
     assert.equal(paid.length, 2);

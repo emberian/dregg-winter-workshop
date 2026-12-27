@@ -97,6 +97,12 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
             } else {
                 &params
             };
+            if n == 5 {
+                let (_,owner) = call(&mut d,json!({"ticket":{"random":"31".repeat(32),"seats":[0,1]}}),&[]).unwrap();
+                let grant = issuer.lease(7,&[0,1],&owner,[9;32]).unwrap();
+                op["begin"].as_object_mut().unwrap().remove("token");
+                op["begin"]["grant"] = json!(hex::encode(grant));
+            }
             let (_, wire) = call(&mut d, op, descriptor).unwrap();
             let req = ToprfBlindRequest::from_bytes(&wire).unwrap();
             let mut reply = vec![];
@@ -112,7 +118,11 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
                 reply[5] ^= 1;
                 assert!(call(&mut d, json!("unblind"), &reply).is_err());
             } else {
-                let (r, b) = call(&mut d, json!("unblind"), &reply).unwrap();
+                let (r, b) = if n == 5 && locator["kind"] == "GlobalHandle" {
+                    let (_, proof) = call(&mut d,json!({"issue":{"random":"44".repeat(32)}}),&reply).unwrap();
+                    let replies = setup.seats[..2].iter().flat_map(|s| s.certify(&setup.public,&proof).unwrap()).collect::<Vec<_>>();
+                    call(&mut d,json!("certified"),&replies).unwrap()
+                } else { call(&mut d, json!("unblind"), &reply).unwrap() };
                 assert_eq!(r, json!({"step":"ready"}));
                 assert!(b.is_empty());
                 if let Some(server) = server {
@@ -148,7 +158,7 @@ fn blind_unblind_checks_real_seats_and_consumes_state() {
                         }
                         let op: Value = serde_json::from_slice(raw.strip_prefix(b"DRGNAM02").unwrap()).unwrap();
                         let field = |k: &str| hex::decode(v[k].as_str().unwrap()).unwrap().try_into().unwrap();
-                        assert!(oblivious_naming::toprf::GlobalToken::verify(setup.public.key_commit(), &field("nameKey"),
+                        assert!(oblivious_naming::toprf::GlobalToken::verify(&setup.public, &field("nameKey"),
                             &field("locatorMessage"), &hex::decode(op["attestation"].as_str().unwrap()).unwrap()));
                     } else {
                         assert!(v["leaseUpload"].is_null() && v["webTag"].is_string() && v["webChallenge"].is_string());

@@ -6,7 +6,7 @@
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, behindRelays, words } from "./node.ts";
-import { CleanVault, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
+import { CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
@@ -96,7 +96,11 @@ export type Overview = {
 export type Crossing = { where: string; solana: { owner: string; lamports: string; bytes: number } | null; shell: { phase: string; owner: string; number: string } | null; ledger: Shown | null };
 
 /** Somebody whose Solana address pays for a transaction there: the wallet itself, or another that the user holds. */
-export type Payer = { publicKey: string; sign(transaction: string): Promise<string> };
+export type Payer = {
+  publicKey: string;
+  sign(transaction: string): Promise<string>;
+  signAll?(transactions: readonly string[]): Promise<string[]>;
+};
 
 /** A name as it was typed: `@Alice` is `alice`. */
 export function named(text: string): string {
@@ -242,6 +246,7 @@ export interface Party {
   pins(): Promise<Record<string, unknown>>;
   /** Have the user approve a request, and get what it was signed or proved to. */
   approve(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  directoryQuote?(): Promise<import("./name-registration.ts").DirectoryQuote>;
   approveEvaluatedName?(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>>;
   holdings(of: ShieldedAccount): Promise<Holding[]>;
   /** The wallet's own claims in a market whose claims add up. */
@@ -1940,7 +1945,16 @@ export class Ledger {
           evaluation.committee !== info.v2.toprfKeyCommit || !this.wallet.approveEvaluatedName))
         throw new Error("This wallet or committee cannot perform the requested evaluation.");
       if (mode !== "web_attested" && opts.proveWeb) throw new Error("Only web profiles require a transcript.");
-      const now = BigInt(s0.slot);
+      const checkQuote = async () => {
+        if (!evaluation || !("automatic" in evaluation)) return undefined;
+        const q = await this.wallet.directoryQuote?.();
+        if (!q || q.committee !== evaluation.committee || (lease && (lease.lamports !== BigInt(q.lamports) ||
+            lease.slots !== BigInt(q.slots) || lease.treasury !== q.treasury)))
+          throw new Error("The certified directory terms changed. Review the lease again.");
+        return q;
+      };
+      const quote = await checkQuote();
+      const now = BigInt(quote?.slot ?? s0.slot);
       const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (lease?.slots ?? 10_000n);
       const validateLease = (terms: NodeNamesV2["lease"], slot: bigint) => {
         if (!lease) return;
@@ -1954,7 +1968,7 @@ export class Ledger {
       };
       validateLease(info.v2.lease, now);
       const meta: Record<string, unknown> = {
-        slot: String(opts.slot ?? info.v2.nextSlot),
+        slot: String(opts.slot ?? quote?.nextSlot ?? info.v2.nextSlot),
         expiry: String(expiry),
         recordSeq: String(recordSeq),
         ...(mode === "web_attested" || evaluation ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
@@ -1972,8 +1986,11 @@ export class Ledger {
       if (!signed?.record || !signed?.signature) throw new Error("Directory v2 owner signing produced no record.");
       if (lease) {
         if (!signed.leaseUpload) throw new Error("The signed lease upload is missing.");
+        checkLeaseOperation(signed.leaseUpload, signed, BigInt(String(meta.slot)), expiry);
         await lease.save(structuredClone(signed.leaseUpload));
         const receipt = await new CleanVault(this.wallet, n).enqueueLease(signed.leaseUpload, lease, lease.payer, {
+          ...(lease.beforeFirst ? { beforeFirst: lease.beforeFirst } : {}),
+          ...(lease.confirmed ? { confirmed: lease.confirmed } : {}),
           assertCurrent: () => {
             lease.assertCurrent?.();
             if (this.wallet.account?.publicKey !== me) throw new Error("The approving wallet changed.");
@@ -1985,7 +2002,9 @@ export class Ledger {
             if (!latest.v2 || latest.key_hex !== info.key_hex || latest.v2.scope !== info.v2?.scope ||
                 latest.v2.toprfKeyCommit !== info.v2?.toprfKeyCommit || BigInt(latest.v2.nextSlot) > BigInt(String(meta.slot)))
               throw new Error("The directory or registration slot changed. Review a fresh lease.");
-            validateLease(latest.v2.lease, BigInt(head.slot));
+            const current = await checkQuote();
+            if (current && BigInt(current.nextSlot) > BigInt(String(meta.slot))) throw new Error("The directory slot changed.");
+            validateLease(latest.v2.lease, BigInt(current?.slot ?? head.slot));
           },
         });
         return queued(receipt);
@@ -1999,7 +2018,15 @@ export class Ledger {
       if (mode === "scoped_public" || mode === "scoped_secret") {
         if (attestation !== null) throw new Error("A scoped name uses only the wallet’s own proof.");
       }
-      const { seq } = await node.submitNameV2({ op: "register", record: signed.record, signature: signed.signature, attestation });
+      let seq: number;
+      try {
+        ({ seq } = await node.submitNameV2({ op: "register", record: signed.record, signature: signed.signature, attestation }));
+      } catch (error) {
+        if (recordSeq === 1n && opts.offerInbox && (error instanceof NotTaken || error instanceof Unanswered || error instanceof Unconfirmed)) {
+          opts.offerInbox(registrationUpload(signed.record,signed.signature,attestation));
+        }
+        throw error;
+      }
       await this.#until(node, n, BigInt(seq));
       // Scoped rows are not bare handles. A batch receipt alone also
       // does not establish that its directory contains this row.
@@ -2192,7 +2219,9 @@ export type TakeNameV2Options = {
   evaluation?: BlindEvaluation;
   /** Explicit fee approval for initial global registration. Save the public
    * packets before posting so an interrupted upload can be reconciled. */
-  lease?: LeaseTerms & { payer: Payer; assertCurrent?(): void; save(upload: LeaseUpload): Promise<void> };
+  lease?: LeaseTerms & { payer: Payer; assertCurrent?(): void; save(upload: LeaseUpload): Promise<void>;
+    beforeFirst?(inboxSeq: string): Promise<void>; confirmed?(next: number, entry: Enqueued): Promise<void> };
+  offerInbox?(upload: LeaseUpload): void;
   /** Evidence for a non-scoped registration. Scoped records carry their own opening. */
   proof?: string;
   /** Publish this challenge on the profile and prove the resulting HTTPS GET. */
