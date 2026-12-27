@@ -161,6 +161,9 @@ pub enum Ops {
         /// one hour, everybody sees.
         #[arg(long, requires_all = ["to", "recovery_code"], conflicts_with_all = ["address", "below", "kept"])]
         notes: bool,
+        /// Take this wallet's positive leg notes out of the claims market at --address.
+        #[arg(long, requires_all = ["address", "to", "recovery_code"], conflicts_with_all = ["notes", "below", "kept"])]
+        partition: bool,
         /// Where its lamports go (default: the same address on L1). A vault that settles by proofs asks the address to sign for that too, with `--signer-key`.
         #[arg(long, value_parser = address)]
         to: Option<Pubkey>,
@@ -257,6 +260,9 @@ impl Payer {
 fn address(s: &str) -> Result<Pubkey, String> {
     s.parse().or_else(|_| decode_hex_exact::<32>("an address", s).map(Pubkey::new_from_array))
 }
+
+#[path = "ops_partition_escape.rs"]
+mod partition_escape;
 
 // --- HTTP ---
 
@@ -374,6 +380,8 @@ pub fn run(ops: Ops) -> Result<(), String> {
             println!("right paid to {} ({units} compute units)", Pubkey::new_from_array(recipient));
             Ok(())
         }
+        Ops::Escape { by, partition: true, address: at, to, recovery_code, from, .. } =>
+            partition_escape::escape(&by, at.ok_or("--address")?, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
         Ops::Escape { by, notes: true, to, recovery_code, from, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from),
         Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, notes: false, .. } => {
             let at = at.ok_or("--address")?;

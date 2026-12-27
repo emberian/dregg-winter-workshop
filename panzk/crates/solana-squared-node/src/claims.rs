@@ -2223,7 +2223,11 @@ pub fn notes<'a>(m: &Markets, at: &Root, records: impl Iterator<Item = &'a Shiel
     let h = m.claims.get(at).ok_or("no such market")?;
     let record = |r: &ShieldedRecordWire| json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "sealed": null });
     let (leaves, spent) = (h.market.leaves().iter().map(hex::encode), h.market.spent().iter().map(|x| hex::encode(x.0)));
-    Ok(json!({ "leaves": leaves.collect::<Vec<_>>(), "spent": spent.collect::<Vec<_>>(), "recordsWhole": whole, "records": records.map(record).collect::<Vec<_>>() }))
+    Ok(json!({
+        "leaves": leaves.collect::<Vec<_>>(), "spent": spent.collect::<Vec<_>>(), "recordsWhole": whole,
+        "records": records.map(record).collect::<Vec<_>>(),
+        "key_hex": hex::encode(h.market.key.to_bytes()), "history_hex": hex::encode(h.market.to_bytes()),
+    }))
 }
 
 #[cfg(all(test, feature = "litesvm-backend"))]

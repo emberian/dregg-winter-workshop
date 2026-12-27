@@ -14,6 +14,9 @@ mod escape_bytes;
 #[path = "l1_right.rs"]
 mod right;
 
+#[path = "l1_partition_escape.rs"]
+mod partition;
+
 /// The longest account of a program whose bytes go beside its opening in one transaction.
 const GUEST_INLINE: usize = 1_536;
 

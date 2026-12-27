@@ -148,7 +148,7 @@ impl Keys {
         Keys { view: Wallet::from_seed(view, &pool5_pk_prf(&spend)), spend }
     }
 
-    fn opens(&self, r: &ShieldedRecordWire, asset: u64) -> Vec<Owned> {
+    pub(crate) fn opens(&self, r: &ShieldedRecordWire, asset: u64) -> Vec<Owned> {
         let read = || {
             let bytes = |s: &str| hex::decode(s).ok();
             Some(NoteRecord { kem: Box::new(bytes(&r.ciphertext_hex)?.try_into().ok()?), body: bytes(&r.body_hex)?.try_into().ok()?, cm: hash(&r.commitment_hex).ok()? })
