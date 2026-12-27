@@ -3895,6 +3895,10 @@ impl Sequencer {
                     out.extend(was.map(|_| alert("flow_not_paid", format!("another producer said how the orders of batch {} are paid, and they are not by that", lane.seq))));
                     return Ok(out);
                 }
+                #[cfg(test)]
+                if self.spoils_replay.is_some_and(|spoils| spoils(public)) {
+                    a.after.opened_notes.insert([[0xA5; 32], [0x5A; 32]]);
+                }
                 if let Err(why) = a.provable(&mut c.env, &public).and_then(|()| a.replays(&mut c.env, &self.head, &public, &blind, c.manifest.whole_every)) {
                     let mut out = vec![alert("batch_unprovable", format!("batch {} is locked, and nobody can prove it: {why}", lane.seq))];
                     for w in self.flight.iter_mut().flat_map(|f| std::mem::take(&mut f.waiting)) {
@@ -5864,6 +5868,64 @@ mod tests {
         let public = &s.flight.as_ref().unwrap().public;
         assert_eq!(public.items.len(), 2);
         assert!(public.items.iter().all(|i| !matches!(i.action, MempoolAction::CreateAccount { number: 9, .. })));
+    }
+
+    /// Once a batch is locked, if post-lock assembly passes `provable` but diverges
+    /// in an off-ledger side-state field (`opened_notes`), `try_open` refuses to
+    /// certify it: it records `stuck`, emits `batch_unprovable`, and replies `Err`
+    /// to waiting callers.
+    #[test]
+    fn locked_batch_that_fails_member_replay_sticks_instead_of_certifying() {
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+        let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
+        let dir = tempfile::tempdir().unwrap();
+        let options = KeygenOptions {
+            max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false,
+            execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
+            ..KeygenOptions::new(dir.path().join("net"))
+        };
+        let made = generate_cluster_configs(&options).unwrap();
+        let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        let seen = l1.observe_vault().unwrap();
+        let at = seen.genesis + 10 * seen.slot_len;
+        node.handle(NodeIn::L1Observed(seen)).unwrap();
+        let action = MempoolAction::CreateAccount { vk: Keys::new([0x51; 32]).vk(), commitment: [7, 0, 0, 0], number: 0, signer_pubkey_hex: None };
+        node.handle(NodeIn::ClientRpc { req_id: 11, req: RpcRequest::SubmitAction { action } }).unwrap();
+        let proposed = (1..20).any(|n| {
+            node.handle(NodeIn::Tick { now_ms: n * 60_000, l1_slot: at }).unwrap()
+                .iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::ProposeBlind { .. }, .. }))
+        });
+        assert!(proposed);
+        let Role::Sequencer(s) = &mut node.of else { panic!("a sequencer") };
+        let f = s.flight.as_mut().expect("a flight");
+        f.p.lock = Some(BlindCert {
+            ballot: Ballot { lane: f.p.blind.lane.into(), phase: Phase::Precommit, batch: f.root },
+            votes: vec![],
+            seal: panzk_zkvm::solana_squared::blind_seq::Seal::Signed(vec![]),
+        });
+        s.made = None;
+        s.spoils_replay = Some(|_| true);
+        let out = s.try_open(&mut node.common, &mut node.wal).unwrap();
+        assert!(out.iter().any(|e| matches!(
+            e,
+            NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, detail })
+                if kind == "batch_unprovable" && detail.contains("member replay made a different state (opened_notes)")
+        )), "{out:?}");
+        assert!(out.iter().any(|e| matches!(
+            e,
+            NodeEffect::RpcReply { req_id: 11, resp: RpcResponse::Err(why) }
+                if why.contains("member replay made a different state (opened_notes)")
+        )), "{out:?}");
+        assert!(!out.iter().any(|e| matches!(
+            e,
+            NodeEffect::Broadcast { msg: WireMsg::CertifySettledBatch { .. }, .. }
+        )), "{out:?}");
+        let stuck = s.stuck.as_ref().expect("sequencer must record stuck");
+        assert_eq!(stuck.seq, 0);
+        assert!(stuck.why.contains("member replay made a different state (opened_notes)"), "{}", stuck.why);
+        assert!(s.flight.as_ref().unwrap().waiting.is_empty());
     }
 
     /// Distinguishing tests for zero-leak threshold liveness and WAL mode isolation:

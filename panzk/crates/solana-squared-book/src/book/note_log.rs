@@ -10,6 +10,33 @@ enum Block<T> {
     Pair(Arc<Self>, Arc<Self>),
 }
 
+impl<T: PartialEq> PartialEq for Block<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Block::Page(a), Block::Page(b)) => a == b,
+            (Block::Pair(al, ar), Block::Pair(bl, br)) => {
+                (Arc::ptr_eq(al, bl) || al == bl) && (Arc::ptr_eq(ar, br) || ar == br)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for NoteLog<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len
+            && self.tail == other.tail
+            && self.full.len() == other.full.len()
+            && self.full.iter().zip(&other.full).all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            })
+    }
+}
+
+impl<T: Eq> Eq for NoteLog<T> {}
+
 /// Slot i holds a complete tree of 2^i pages when bit i of the full page
 /// count is set. From oldest to newest, the occupied slots run high to low.
 /// Detaching a shared log copies only these handles and the unfinished page.

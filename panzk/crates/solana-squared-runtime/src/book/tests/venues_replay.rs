@@ -276,3 +276,283 @@ fn idle_only_private_orders_and_replay_guards() {
     let err = d_long.w.run_shown(&tx, vec![None, None]).unwrap_err();
     assert!(err.contains("2 proof slots for 1 claims"), "{err}");
 }
+
+/// On a non-checkpoint batch (`seq % EVERY != 0`), `Assembled::replays` catches
+/// divergences in every off-ledger `DeskState` side-car (`opened_notes`, `window`,
+/// `pending_flow_clean`, `cleared`, `admitted`, `seats`, `agents.draw`, untouched
+/// `notes.reserve`, `leaves`, `spent`, `names`, `markets`, `svm`, `pool`,
+/// `proved_pool`, `trail`, `tip`), and `finish_proofs` refuses missing producer
+/// proofs (`None` when `prove == true`) as well as orphan `ProvedPool` legs without
+/// a sibling `Proof::Ordered` leg.
+#[test]
+fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 16, max_rounds: 1, ticket_bits: 0,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&options).unwrap();
+    let m = &made.manifest;
+    let mut env = Env::new(m, None, &dir.path().join("node")).unwrap();
+    let pre = DeskState::genesis(&env, m).unwrap();
+    let public = PublicPart {
+        slot: 1,
+        items: vec![PublicItem::from(MempoolAction::CreateAccount {
+            vk: Keys::new([0x71; 32]).vk(),
+            commitment: PLAIN,
+            number: 0,
+            signer_pubkey_hex: None,
+        })],
+        ..PublicPart::default()
+    };
+    let mut a = assemble(&mut env, &pre, &public, &[], true).unwrap();
+    let every = crate::again::EVERY;
+    assert_ne!(a.after.seq % every.get(), 0, "must be a non-checkpoint batch");
+    assert!(crate::again::After::of(&a.after, every).0.whole.is_none());
+    a.replays(&mut env, &pre, &public, &[], every).unwrap();
+
+    fn check_caught(
+        a: &mut Assembled, env: &mut Env, pre: &DeskState, public: &PublicPart, every: NonZeroU64,
+        field: &str, bend: impl FnOnce(&mut DeskState), undo: impl FnOnce(&mut DeskState),
+    ) {
+        bend(&mut a.after);
+        let err = a.replays(env, pre, public, &[], every).unwrap_err();
+        undo(&mut a.after);
+        assert!(err.contains(field), "expected {field} mismatch, got: {err}");
+    }
+
+    check_caught(&mut a, &mut env, &pre, &public, every, "opened_notes",
+        |s| { s.opened_notes.insert([[0xA5; 32], [0x5A; 32]]); },
+        |s| { s.opened_notes.remove(&[[0xA5; 32], [0x5A; 32]]); },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "window",
+        |s| { s.window.push(Resting { intent: [0x11; 32], until: 999 }); },
+        |s| { s.window.pop(); },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "pending_flow_clean",
+        |s| { s.pending_flow_clean.insert([0x22; 32], false); },
+        |s| { s.pending_flow_clean.remove(&[0x22; 32]); },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "cleared",
+        |s| {
+            s.cleared = Some(Cleared {
+                seq: 77, sell: false, amount: 1, paid: 1, fee: 0, rate: [0; 4],
+                filled: 1, passed: vec![], left_out: vec![], flow_curve: None,
+            });
+        },
+        |s| { s.cleared = None; },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "admitted",
+        |s| { s.admitted.insert(([0x33; 50], [0x44; 50])); },
+        |s| { s.admitted.remove(&([0x33; 50], [0x44; 50])); },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "seats",
+        |s| { s.seats.steps.insert((9, 0), [0x55; 32]); },
+        |s| { s.seats.steps.remove(&(9, 0)); },
+    );
+    let orig_reserve = a.after.notes.as_ref().unwrap().reserve();
+    check_caught(&mut a, &mut env, &pre, &public, every, "notes",
+        |s| { Arc::make_mut(s.notes.as_mut().unwrap()).restore_reserve([999, 888]); },
+        |s| { Arc::make_mut(s.notes.as_mut().unwrap()).restore_reserve(orig_reserve); },
+    );
+    let orig_leaves = a.after.leaves.clone();
+    check_caught(&mut a, &mut env, &pre, &public, every, "leaves",
+        |s| { Arc::make_mut(&mut s.leaves).append(&[[0x66; 32]]); },
+        |s| { s.leaves = orig_leaves; },
+    );
+    let orig_spent = a.after.spent.clone();
+    check_caught(&mut a, &mut env, &pre, &public, every, "spent",
+        |s| { Arc::make_mut(&mut s.spent).append(&[([0x77; 32], 1)]); },
+        |s| { s.spent = orig_spent; },
+    );
+    let agent_key: Root = [0x99, 1, 2, 3];
+    let dummy_agent = AgentKept {
+        terms: panzk_zkvm::solana_squared::agent::Terms {
+            least: 0,
+            reserve: 0,
+            epoch_cap: 0,
+            epoch_slots: 1,
+            bounty: 0,
+            room: 1,
+            words: 1,
+            lapse: 1,
+            delay: 0,
+            asset_caps: vec![],
+            soon_vks: vec![],
+            asks: None,
+        },
+        agent: panzk_zkvm::solana_squared::agent::Agent::new(panzk_zkvm::solana_squared::agent::Mind::default()),
+        draw: Some([7, 8, 9, 10]),
+        last: None,
+    };
+    check_caught(&mut a, &mut env, &pre, &public, every, "agents",
+        |s| { s.agents.insert(agent_key, dummy_agent); },
+        |s| { s.agents.remove(&agent_key); },
+    );
+    let orig_names = a.after.names.clone();
+    check_caught(&mut a, &mut env, &pre, &public, every, "names",
+        |s| { s.names = Arc::new(Names::new(&[9, 9, 9, 9]).unwrap()); },
+        |s| { s.names = orig_names; },
+    );
+    assert!(a.after.markets.is_some(), "fixture must include markets");
+    let orig_called = a.after.markets.as_ref().unwrap().called;
+    check_caught(&mut a, &mut env, &pre, &public, every, "markets",
+        |s| { s.markets.as_mut().unwrap().called = Some(42); },
+        |s| { s.markets.as_mut().unwrap().called = orig_called; },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "svm",
+        |s| { s.svm.insert([0x42; 32], Held { owner: [0x11; 32], data: vec![1, 2, 3], mark: 5 }); },
+        |s| { s.svm.remove(&[0x42; 32]); },
+    );
+    let orig_pool = a.after.pool.clone();
+    check_caught(&mut a, &mut env, &pre, &public, every, "pool",
+        |s| { s.pool = Some(Pool { lamports: 1, tokens: 2, fees: 3, withheld: 4 }); },
+        |s| { s.pool = orig_pool; },
+    );
+    let orig_proved_pool = a.after.proved_pool.clone();
+    check_caught(&mut a, &mut env, &pre, &public, every, "proved_pool",
+        |s| { s.proved_pool = Some(Pool { lamports: 5, tokens: 6, fees: 7, withheld: 8 }); },
+        |s| { s.proved_pool = orig_proved_pool; },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "trail",
+        |s| { s.trail[0] ^= 1; },
+        |s| { s.trail[0] ^= 1; },
+    );
+    check_caught(&mut a, &mut env, &pre, &public, every, "tip",
+        |s| { s.tip.slot ^= 1; },
+        |s| { s.tip.slot ^= 1; },
+    );
+
+    // Direct `finish_proofs` guards:
+    // 1) `prove == true` refuses any `None` proof slot.
+    let mut tape = a.batch.proving_tape();
+    tape.claims.push(Claim::Leg {
+        tx: [1; 4], key: [2; 4], commitment: PLAIN, moves: Moves::default(),
+        before: PLAIN, vk: [3; 4], nonce: 0, slot: 1,
+    });
+    let err = finish_proofs(true, true, &mut tape, vec![None]).unwrap_err();
+    assert!(err.contains("missing proof for a claim"), "{err}");
+
+    // 2) `prove == true` refuses an orphan `Proof::ProvedPool` without a sibling `Proof::Ordered`
+    //    (keeping `prove == true` and `prove == false` in agreement on `is_taken_in`).
+    let pool_key = env.pool.as_ref().unwrap().amm;
+    let orphan_pool = Proof::ProvedPool(Box::new(panzk_zkvm::solana_squared::fission_child::ProvedPool {
+        key: pool_key,
+        shape: [4; 4],
+        orders: 1,
+        fills: [5; 4],
+        ret0: 0,
+        fuel_out: 0,
+        proof: Arc::new(vec![]),
+    }));
+    let err = finish_proofs(true, true, &mut tape, vec![Some(orphan_pool)]).unwrap_err();
+    assert!(err.contains("a pool's leg without its orders"), "{err}");
+}
+
+/// Measure `Assembled::replays` on 1,000- and 10,000-account ledgers (both non-checkpoint
+/// `EVERY` and checkpoint `every = 1`), and with 10,000 SVM program accounts + a batch
+/// that touches `names` (`NameLetter`), reporting timings for both paths.
+#[test]
+fn replays_cost_on_1k_and_10k_accounts_stays_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        max_seqs: 16, max_rounds: 1, ticket_bits: 0,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&options).unwrap();
+    let m = &made.manifest;
+    let every = crate::again::EVERY;
+    let every1 = NonZeroU64::new(1).unwrap();
+    let new_vk = Keys::new([0x88; 32]).vk();
+
+    for n_accounts in [1_000usize, 10_000usize] {
+        let mut m_big = m.clone();
+        let mut accounts: Vec<_> = m_big.genesis_ledger().unwrap().accounts().map(|(&k, a)| (k, a.clone())).collect();
+        for i in 0..n_accounts {
+            let vk: Root = [i as u64 + 100_000, 1, 2, 3];
+            accounts.push((home_of(&vk, None, &PLAIN, 0), account(&vk, &PLAIN)));
+        }
+        m_big.genesis_ledger_hex = hex::encode(
+            Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap().to_snapshot_bytes(),
+        );
+        let mut env_big = Env::new(&m_big, None, &dir.path().join(format!("big_{n_accounts}"))).unwrap();
+        let pre_big = DeskState::genesis(&env_big, &m_big).unwrap();
+        let state_bytes = pre_big.to_bytes().len();
+        let pub_big = PublicPart {
+            slot: 1,
+            items: vec![PublicItem::from(MempoolAction::CreateAccount {
+                vk: new_vk,
+                commitment: PLAIN,
+                number: 0,
+                signer_pubkey_hex: None,
+            })],
+            ..PublicPart::default()
+        };
+        let a_big = assemble(&mut env_big, &pre_big, &pub_big, &[], true).unwrap();
+        a_big.replays(&mut env_big, &pre_big, &pub_big, &[], every).unwrap();
+        let mut non_ckpt = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            a_big.replays(&mut env_big, &pre_big, &pub_big, &[], every).unwrap();
+            non_ckpt.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        non_ckpt.sort_by(|x, y| x.total_cmp(y));
+        let mut ckpt = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            a_big.replays(&mut env_big, &pre_big, &pub_big, &[], every1).unwrap();
+            ckpt.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        ckpt.sort_by(|x, y| x.total_cmp(y));
+        println!(
+            "BENCH_AFTER accounts={n_accounts} ledger_accounts={} state_bytes={state_bytes} non_ckpt_median_ms={:.3} non_ckpt_all={non_ckpt:?} ckpt_median_ms={:.3} ckpt_all={ckpt:?}",
+            pre_big.ledger.accounts().count(),
+            non_ckpt[2],
+            ckpt[2],
+        );
+    }
+
+    // Also measure with 10,000 SVM program accounts and a batch that mutates `names`
+    // (breaking `Arc::ptr_eq` on `names`).
+    let mut env_side = Env::new(m, None, &dir.path().join("side_10k")).unwrap();
+    let mut pre_side = DeskState::genesis(&env_side, m).unwrap();
+    for i in 0..10_000u64 {
+        let mut addr = [0u8; 32];
+        addr[..8].copy_from_slice(&i.to_le_bytes());
+        addr[8] = 0xEE;
+        pre_side.svm.insert(addr, Held { owner: [0x22; 32], data: vec![7u8; 64], mark: i });
+    }
+    let side_bytes = pre_side.to_bytes().len();
+    let pub_side = PublicPart {
+        slot: 1,
+        items: vec![PublicItem::from(MempoolAction::NameLetter {
+            envelope_hex: hex::encode([0x11u8; oblivious_naming::mail::ENVELOPE_BYTES]),
+        })],
+        ..PublicPart::default()
+    };
+    let a_side = assemble(&mut env_side, &pre_side, &pub_side, &[], true).unwrap();
+    assert!(!Arc::ptr_eq(&pre_side.names, &a_side.after.names), "batch must mutate names");
+    a_side.replays(&mut env_side, &pre_side, &pub_side, &[], every).unwrap();
+    let mut side_non_ckpt = Vec::new();
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        a_side.replays(&mut env_side, &pre_side, &pub_side, &[], every).unwrap();
+        side_non_ckpt.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    side_non_ckpt.sort_by(|x, y| x.total_cmp(y));
+    let mut side_ckpt = Vec::new();
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        a_side.replays(&mut env_side, &pre_side, &pub_side, &[], every1).unwrap();
+        side_ckpt.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    side_ckpt.sort_by(|x, y| x.total_cmp(y));
+    println!(
+        "BENCH_AFTER_SIDE svm_accounts={} state_bytes={side_bytes} non_ckpt_median_ms={:.3} non_ckpt_all={side_non_ckpt:?} ckpt_median_ms={:.3} ckpt_all={side_ckpt:?}",
+        pre_side.svm.len(),
+        side_non_ckpt[2],
+        side_ckpt[2],
+    );
+}

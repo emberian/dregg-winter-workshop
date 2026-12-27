@@ -877,6 +877,14 @@ impl EvmAccountKept {
         self.terms.commit(&self.root, self.seq)
     }
 
+    fn same_as(&self, other: &Self) -> bool {
+        let Self { terms, root, seq, vault } = self;
+        root == &other.root
+            && seq == &other.seq
+            && terms.to_bytes() == other.terms.to_bytes()
+            && vault.as_ref().map(|v| v.to_bytes()) == other.vault.as_ref().map(|v| v.to_bytes())
+    }
+
     fn write(&self, w: &mut BinWriter) {
         w.bytes(&self.terms.to_bytes());
         w.fixed(&self.root);
@@ -1044,6 +1052,26 @@ const LEAD: u64 = 8;
 const GRACE: u64 = 4;
 
 impl Seats {
+    /// Exact equality with `Arc::ptr_eq` short-circuits on shared persistent maps.
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        let Self { keys, held, slabs, slot_windows, made, given, without, used, steps, fault_bounds, stakes } = self;
+        made == &other.made
+            && given == &other.given
+            && without == &other.without
+            && used == &other.used
+            && steps == &other.steps
+            && fault_bounds == &other.fault_bounds
+            && (Arc::ptr_eq(keys, &other.keys) || keys == &other.keys)
+            && (Arc::ptr_eq(held, &other.held) || held == &other.held)
+            && (Arc::ptr_eq(slabs, &other.slabs) || slabs == &other.slabs)
+            && (Arc::ptr_eq(slot_windows, &other.slot_windows) || slot_windows == &other.slot_windows)
+            && stakes.len() == other.stakes.len()
+            && stakes
+                .iter()
+                .zip(&other.stakes)
+                .all(|((k1, v1), (k2, v2))| k1 == k2 && (Arc::ptr_eq(v1, v2) || v1 == v2))
+    }
+
     pub(crate) fn take_window(&mut self, plan: Option<&crate::slots::windows::Plan>) {
         if let Some(plan) = plan {
             let windows = Arc::make_mut(&mut self.slot_windows);
@@ -1941,6 +1969,100 @@ impl DeskState {
             "accounts": self.evm_accounts.iter().map(|(k, e)| e.view(k, &self.ledger)).collect::<Vec<_>>(),
             "admittedCircuits": self.evm_circuits.keys().map(hex::encode).collect::<Vec<_>>(),
         })
+    }
+
+    /// Compare every field of `self` and `other` — including all off-ledger side state
+    /// not committed by `Header` or `After` on non-checkpoint batches. Compares `ledger`
+    /// by commitment, `Arc`-shared persistent structures (`NoteLog`, `Seats`, `Names`,
+    /// `Studio`, `Doors`) by `Arc::ptr_eq` or digest without serializing the ledger, and
+    /// flat side-car maps directly. Exhaustive field destructuring ensures any new
+    /// `DeskState` field must be accounted for here.
+    pub(crate) fn same_side_state(&self, other: &Self, env: &Env) -> Result<(), &'static str> {
+        let Self {
+            seq, inbox_chain, tip, trail, made, ledger,
+            pool, proved_pool, notes, leaves, spent, records,
+            admitted, agents, brains, svm, names, studio, doors,
+            children, below, contracts, kernel_contracts,
+            evm_accounts, evm_circuits, cells,
+            window, pending_flow_clean, opened_notes, cleared,
+            markets, seats,
+        } = self;
+        if seq != &other.seq { return Err("seq"); }
+        if inbox_chain != &other.inbox_chain { return Err("inbox_chain"); }
+        if tip != &other.tip { return Err("tip"); }
+        if trail != &other.trail { return Err("trail"); }
+        if made != &other.made { return Err("made"); }
+        if ledger.commitment() != other.ledger.commitment() { return Err("ledger"); }
+        if pool != &other.pool { return Err("pool"); }
+        if proved_pool != &other.proved_pool { return Err("proved_pool"); }
+        let same_notes = match (notes, &other.notes) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (
+                a.commitment() == b.commitment()
+                && a.note_root() == b.note_root()
+                && a.nullifiers().epoch() == b.nullifiers().epoch()
+                && a.anchors() == b.anchors()
+                && a.reserve() == b.reserve()
+                && a.pending() == b.pending()
+            ),
+            _ => false,
+        };
+        if !same_notes { return Err("notes"); }
+        if !(Arc::ptr_eq(leaves, &other.leaves) || leaves == &other.leaves) { return Err("leaves"); }
+        if !(Arc::ptr_eq(spent, &other.spent) || spent == &other.spent) { return Err("spent"); }
+        if records != &other.records { return Err("records"); }
+        if admitted != &other.admitted { return Err("admitted"); }
+        if agents != &other.agents { return Err("agents"); }
+        if brains.len() != other.brains.len()
+            || !brains.iter().zip(&other.brains).all(|((k1, v1), (k2, v2))| k1 == k2 && (Arc::ptr_eq(v1, v2) || v1.parts() == v2.parts()))
+        {
+            return Err("brains");
+        }
+        if svm != &other.svm { return Err("svm"); }
+        if !(Arc::ptr_eq(names, &other.names)
+            || (names.digest() == other.names.digest() && names.mail() == other.names.mail()))
+        {
+            return Err("names");
+        }
+        if !(Arc::ptr_eq(studio, &other.studio)
+            || studio.state().commitment() == other.studio.state().commitment())
+        {
+            return Err("studio");
+        }
+        let same_doors = match (doors, &other.doors) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || self.doors_digest(env) == other.doors_digest(env),
+            _ => false,
+        };
+        if !same_doors { return Err("doors"); }
+        if children.len() != other.children.len()
+            || !children.iter().zip(&other.children).all(|((k1, v1), (k2, v2))| {
+                k1 == k2 && v1.batches == v2.batches && v1.ledger.commitment() == v2.ledger.commitment() && v1.svm == v2.svm
+            })
+        {
+            return Err("children");
+        }
+        if below != &other.below { return Err("below"); }
+        if contracts != &other.contracts { return Err("contracts"); }
+        if kernel_contracts != &other.kernel_contracts { return Err("kernel_contracts"); }
+        if evm_accounts.len() != other.evm_accounts.len()
+            || !evm_accounts.iter().zip(&other.evm_accounts).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.same_as(v2))
+        {
+            return Err("evm_accounts");
+        }
+        if evm_circuits.len() != other.evm_circuits.len()
+            || !evm_circuits.iter().zip(&other.evm_circuits).all(|((k1, v1), (k2, v2))| k1 == k2 && (Arc::ptr_eq(v1, v2) || v1.source_bytes() == v2.source_bytes()))
+        {
+            return Err("evm_circuits");
+        }
+        if cells != &other.cells { return Err("cells"); }
+        if window != &other.window { return Err("window"); }
+        if pending_flow_clean != &other.pending_flow_clean { return Err("pending_flow_clean"); }
+        if opened_notes != &other.opened_notes { return Err("opened_notes"); }
+        if cleared != &other.cleared { return Err("cleared"); }
+        if markets != &other.markets { return Err("markets"); }
+        if !seats.same_as(&other.seats) { return Err("seats"); }
+        Ok(())
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -3837,6 +3959,9 @@ impl Work {
                     return Err("a claim that nothing in the batch shows".into());
                 }
                 let direct = shown.iter().flatten().any(|p| matches!(p, Proof::Mosaic(_)));
+                // Safe across `prove == true`/`false`: `Proof::ProvedPool` is the only
+                // `is_taken_in` variant that can be `None`, and `finish_proofs` + `core::inside`
+                // require a sibling `Some(Proof::Ordered(_))` beside it.
                 let recursive = shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
                 if (direct && recursive) || (!recursive && !mosaic::fits(&shown)) {
                     return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
@@ -5620,8 +5745,9 @@ impl Assembled {
         self.as_made(env, public, |env| all_shown(env, self.batch.claims(), &self.proofs, None))
     }
 
-    /// Whether a member, which makes none of the maker's own proofs, makes this batch of `public` again, and whoever follows makes the state after it from its script. Each compares what it
-    /// comes to with what is signed ([`After`], where every `every`th state is signed whole); so does this, and it costs what the batch does and not what the ledger holds.
+    /// Whether a member, which makes none of the maker's own proofs, makes this batch of `public` again, and whoever follows makes the state after it from its script. Compares what is signed
+    /// ([`After`]) plus every side-state field via [`DeskState::same_side_state`] on every batch (without serializing the ledger on non-checkpoint batches), and compares serialized
+    /// [`DeskState::to_bytes`] directly on every `every`th checkpoint batch without building redundant `Parts::of` Merkle trees.
     pub fn replays(&self, env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], every: NonZeroU64) -> Result<(), String> {
         let read = PublicPart::from_bytes(&public.to_bytes())?;
         let drawn = std::mem::replace(&mut env.drawn, self.script.drawn);
@@ -5646,14 +5772,23 @@ impl Assembled {
         let (public_bytes, _) = made.idle.script(&read, made.flow.as_ref())?;
         let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: self.script.drawn, checks, epoch_openings: made.epoch_openings };
         let next = after(env, pre, &read, made.state, &header, &script, made.flow.as_ref(), &made.idle);
-        let signed = After::of(&self.after, every).0;
-        if After::of(&next, every).0 != signed {
+        let signed = After::of(&self.after, NonZeroU64::MAX).0;
+        let whole = self.after.seq.is_multiple_of(every.get()).then(|| self.after.to_bytes());
+        if After::of(&next, NonZeroU64::MAX).0 != signed {
             return Err("member replay made a different state".into());
+        }
+        self.after.same_side_state(&next, env).map_err(|f| format!("member replay made a different state ({f})"))?;
+        if let Some(expected) = &whole && next.to_bytes() != *expected {
+            return Err("member replay made different checkpoint state bytes".into());
         }
         let told = Script::from_bytes(&self.script.to_bytes()).ok_or("batch script does not round-trip")?;
         let replayed = again(env, pre, &told, &self.header).map_err(|e| format!("script replay failed: {e}"))?;
-        if After::of(&replayed, every).0 != signed || replayed.ledger.commitment() != self.header.post_state {
+        if After::of(&replayed, NonZeroU64::MAX).0 != signed || replayed.ledger.commitment() != self.header.post_state {
             return Err("script replay made a different state".into());
+        }
+        self.after.same_side_state(&replayed, env).map_err(|f| format!("script replay made a different state ({f})"))?;
+        if let Some(expected) = &whole && replayed.to_bytes() != *expected {
+            return Err("script replay made different checkpoint state bytes".into());
         }
         Ok(())
     }
@@ -6153,29 +6288,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;
     // The recovery readers locate names and account images from the end.
     // Keep those trailers last. Recursive jobs use the ordinary step tape.
-    let proofs = if prove {
-        let proofs: Vec<Proof> = proofs
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| "missing proof for a claim".to_string())?;
-        if proofs.len() != tape.claims.len() {
-            return Err(format!("{} proofs for {} claims", proofs.len(), tape.claims.len()));
-        }
-        if env.venues && !proofs.iter().any(crate::core::is_taken_in) {
-            let shown: Vec<_> = proofs.iter().map(Some).collect();
-            mosaic::attach(&mut tape, &shown)?;
-        }
-        proofs
-    } else {
-        if proofs.len() != tape.claims.len() {
-            return Err(format!("{} proof slots for {} claims", proofs.len(), tape.claims.len()));
-        }
-        let shown: Vec<_> = proofs.iter().map(Option::as_ref).collect();
-        if env.venues && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
-            mosaic::attach(&mut tape, &shown)?;
-        }
-        proofs.into_iter().flatten().collect()
-    };
+    let proofs = finish_proofs(prove, env.venues, &mut tape, proofs)?;
     history.finish(&mut state);
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
     tape.far.extend(book.published());
@@ -6186,6 +6299,42 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     state.ledger = batch.ledger().clone();
     let flow = env.world.flow.as_ref().map(|o| o.canonical_digest());
     Ok(Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings })
+}
+
+/// Enforce claim-to-proof slot alignment, refuse missing producer proofs or
+/// orphan `ProvedPool` legs, and attach Mosaic venue witnesses when needed.
+fn finish_proofs(prove: bool, venues: bool, tape: &mut ProvingTape, proofs: Vec<Option<Proof>>) -> Result<Vec<Proof>, String> {
+    if prove {
+        let proofs: Vec<Proof> = proofs
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "missing proof for a claim".to_string())?;
+        if proofs.len() != tape.claims.len() {
+            return Err(format!("{} proofs for {} claims", proofs.len(), tape.claims.len()));
+        }
+        // `Proof::ProvedPool` is the only `is_taken_in` variant that becomes `None` on
+        // `prove == false`; `core::inside` requires a `Proof::Ordered` leg beside it, and
+        // `Proof::Ordered` stays `Some` on members so both paths agree on `mosaic::attach`.
+        if proofs.iter().any(|p| matches!(p, Proof::ProvedPool(_)))
+            && !proofs.iter().any(|p| matches!(p, Proof::Ordered(_)))
+        {
+            return Err("a pool's leg without its orders".into());
+        }
+        if venues && !proofs.iter().any(crate::core::is_taken_in) {
+            let shown: Vec<_> = proofs.iter().map(Some).collect();
+            mosaic::attach(tape, &shown)?;
+        }
+        Ok(proofs)
+    } else {
+        if proofs.len() != tape.claims.len() {
+            return Err(format!("{} proof slots for {} claims", proofs.len(), tape.claims.len()));
+        }
+        let shown: Vec<_> = proofs.iter().map(Option::as_ref).collect();
+        if venues && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
+            mosaic::attach(tape, &shown)?;
+        }
+        Ok(proofs.into_iter().flatten().collect())
+    }
 }
 
 /// The deposits and exits of a batch, read from its published data: what whoever settles it for its operator tells L1. The caller
