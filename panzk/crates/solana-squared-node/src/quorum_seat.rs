@@ -9,6 +9,9 @@
 //! ([`crate::holder`]). A generation of keys is one epoch of the vault. Its first three quarters are dealt to the epoch's batches in equal shares, and each batch has the first of its own: what
 //! it settles as follows from the batch and the vault ([`settlement`]), so a member signs it with the batch's header, unasked.
 //!
+//! **Several batches in one settlement.** The numbers of a batch after its first are of the spans that end with it: the number `level` is of the `2^level` batches up to and with it ([`span_of`]). What a span
+//! settles as follows from what each of its batches does ([`joined`]). So every number is of one settlement, whoever asks for it and whenever, and nobody has to agree on which spans there are.
+//!
 //! **A one-time key signs one message.** `<file>.signed` has a line for each number with the instance before it and the message after it, durable before the signature is given to anybody. A
 //! second message for a number is refused by the compiled `hc_holder_record_decide`, and the same one is signed again. The file is made with the secret. A member whose record is gone does
 //! not know what it signed, and signs nothing until its next generation.
@@ -16,6 +19,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use dsig_field::keccak::digest50_framed;
@@ -26,7 +30,7 @@ use panzk_zkvm::solana_squared::step::approval::{Approval, settlement_word};
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::closed::key_of_several;
-use panzk_zkvm::solana_squared::step::{CHANGE_FROM, Keys, Root, Signature};
+use panzk_zkvm::solana_squared::step::{CHANGE_FROM, Keys, Root, Signature, chain};
 
 use crate::book::{Assembled, PublicPart};
 use crate::config::{NetworkManifest, load_secret_32, write_private, write_secret_0600};
@@ -45,18 +49,36 @@ pub const MOST_PLACES: u64 = 64;
 /// In place of a number and a message: the record is of all that the secret signed.
 const WHOLE: &str = "whole";
 
-/// How many attempts each batch of an epoch of `batches` has.
-pub fn attempts(batches: u64) -> u64 {
+/// The longest span that settles at once has `2^MOST_LEVEL` batches.
+pub const MOST_LEVEL: u64 = 6;
+
+/// How many numbers each batch of an epoch of `batches` has.
+pub fn numbers_each(batches: u64) -> u64 {
     CHANGE_FROM / batches.max(1)
 }
 
-/// The number of the one-time keys that sign the settlement of batch `seq` at the attempt `attempt`: `None` for more attempts than it has. The generation is the epoch.
-pub fn nonce_of(shares: &Shares, seq: u64, attempt: u64) -> Option<u64> {
-    let epoch = shares.epoch_of(seq);
+/// The number of the one-time keys that sign the settlement of the `2^level` batches that end with `last`: `None` where `last` has no such number. The generation is the epoch.
+pub fn nonce_of(shares: &Shares, last: u64, level: u64) -> Option<u64> {
+    let epoch = shares.epoch_of(last);
     let of = shares.numbers(epoch);
-    let each = attempts(of.end - of.start);
-    (attempt < each).then_some(())?;
-    epoch.checked_mul(GENERATION)?.checked_add((seq - of.start) * each + attempt)
+    let each = numbers_each(of.end - of.start);
+    (level < each && level <= MOST_LEVEL).then_some(())?;
+    epoch.checked_mul(GENERATION)?.checked_add((last - of.start) * each + level)
+}
+
+/// The batches that the number `level` of the batch `last` is of, all of one epoch: the vault has one committee for them.
+pub fn span_of(shares: &Shares, last: u64, level: u64) -> Option<RangeInclusive<u64>> {
+    nonce_of(shares, last, level)?;
+    let first = last.checked_sub((1 << level) - 1)?;
+    (first >= shares.start(shares.epoch_of(last))).then_some(first..=last)
+}
+
+/// The level of the longest span that begins with `first` and ends before `end`.
+pub fn longest(shares: &Shares, first: u64, end: u64) -> Option<u64> {
+    (0..=MOST_LEVEL).rev().find(|l| {
+        let last = first.saturating_add((1 << l) - 1);
+        last < end && span_of(shares, last, *l).is_some_and(|s| *s.start() == first)
+    })
 }
 
 /// The members' keys of one generation, how many places each has, and how many places have to sign.
@@ -241,6 +263,63 @@ pub(crate) fn settlement_for(quorum: &Quorum, shares: &Shares, inst: &Root, a: &
     Ok(Some(Settlement { statement, data, nonce, word: settlement_word(&statement, &data, nonce, inst) }))
 }
 
+/// What a settlement of several batches takes of each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub seq: u64,
+    pub settlement: Settlement,
+    pub exits: Vec<clean::ExitLeaf>,
+}
+
+impl Part {
+    pub fn of(settlement: Settlement, a: &Assembled) -> Result<Self, String> {
+        Ok(Part { seq: a.header.seq, settlement, exits: clean::leaves(&a.exits)? })
+    }
+}
+
+/// The root of the data of a span: the chain of its batches' (Lean `spanData`). One batch has its own.
+pub fn span_data(roots: &[[u8; 32]]) -> [u8; 32] {
+    match roots {
+        [one] => *one,
+        _ => *bytes(&chain(&roots.iter().map(|r| dg(r)).collect::<Vec<_>>())),
+    }
+}
+
+/// What the batches `parts` settle as at once: from the root before the first to the root after the last, with the exits of all in their order, and with the last entry of the inbox that one of them took. A successor
+/// is the last one's, since no other batch of an epoch names any. The members sign it by the last batch's number for so many ([`span_of`]).
+pub fn joined(shares: &Shares, inst: &Root, parts: &[Part]) -> Result<Settlement, String> {
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err("no batch".into()) };
+    if parts.len() == 1 {
+        return Ok(first.settlement);
+    }
+    let level = u64::from(parts.len().trailing_zeros());
+    if !parts.len().is_power_of_two() || span_of(shares, last.seq, level) != Some(first.seq..=last.seq) {
+        return Err(format!("the batches {} to {} are no span that members sign", first.seq, last.seq));
+    }
+    let mut statement = last.settlement.statement;
+    for w in parts.windows(2) {
+        let (a, b) = (&w[0].settlement.statement, &w[1].settlement.statement);
+        if w[0].seq + 1 != w[1].seq
+            || (a.instance_id, a.post_root, a.proved_committee_root) != (b.instance_id, b.pre_root, b.proved_committee_root)
+            || a.consumed_to > b.consumed_to
+            || a.next_committee_or_enc_update != [0; 32]
+        {
+            return Err(format!("batch {} does not go on from the one before it", w[1].seq));
+        }
+    }
+    let each = || parts.iter().map(|p| &p.settlement.statement);
+    let exits = parts.iter().flat_map(|p| &p.exits).copied().collect::<Vec<_>>();
+    statement.pre_root = first.settlement.statement.pre_root;
+    statement.exits_merkle_root = clean::root(&statement.instance_id, &exits)?;
+    statement.exits_count = exits.len() as u32;
+    statement.exits_sol_total = each().try_fold(0u64, |n, s| n.checked_add(s.exits_sol_total)).ok_or("more lamports than there are")?;
+    statement.consumed_inbox_chain = each().rev().map(|s| s.consumed_inbox_chain).find(|c| *c != [0; 32]).unwrap_or([0; 32]);
+    statement.l1_ref_slot = each().map(|s| s.l1_ref_slot).max().unwrap_or(0);
+    let data = span_data(&parts.iter().map(|p| p.settlement.data).collect::<Vec<_>>());
+    let nonce = nonce_of(shares, last.seq, level).ok_or("no number for so many batches")?;
+    Ok(Settlement { statement, data, nonce, word: settlement_word(&statement, &data, nonce, inst) })
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -368,7 +447,7 @@ mod tests {
         SeatKeys::create(&dir.join(format!("committee-{i}.step.key")), &[i; 32], &INST).unwrap()
     }
 
-    /// No two attempts of any two batches have a number in common, none is in a generation's last quarter, and the generation is the epoch.
+    /// No two spans have a number in common, none is in a generation's last quarter, and the generation is the epoch.
     #[test]
     fn a_number_is_of_one_batch() {
         for (first, each) in [(256, 256), (5, 768), (1, 1), (700, 100)] {
@@ -383,6 +462,76 @@ mod tests {
         }
         assert_eq!(nonce_of(&Shares { first: 256, each: 256 }, 257, 2), Some(GENERATION + 5));
         assert_eq!(nonce_of(&Shares { first: MOST_BATCHES + 1, each: 1 }, 0, 0), None);
+    }
+
+    /// A span has as many batches as its number says and is of one epoch, and the longest from a place on is as long as the certified batches, the epoch and the numbers let it be.
+    #[test]
+    fn a_span_is_of_one_epoch() {
+        let shares = Shares { first: 100, each: 100 };
+        assert_eq!(span_of(&shares, 63, 6), Some(0..=63));
+        assert_eq!(span_of(&shares, 62, 6), None);
+        assert_eq!((span_of(&shares, 101, 1), span_of(&shares, 100, 1)), (Some(100..=101), None));
+        assert_eq!(span_of(&shares, 99, 7), None);
+        assert_eq!([0, 1, 2, 3, 7, 8, 64, 90].map(|n| longest(&shares, 0, n)), [None, Some(0), Some(1), Some(1), Some(2), Some(3), Some(6), Some(6)]);
+        // Four are left of the epoch.
+        assert_eq!(longest(&shares, 96, 190), Some(2));
+        // An epoch of 256 batches has three numbers for each.
+        assert_eq!(longest(&Shares { first: 256, each: 256 }, 0, 200), Some(2));
+    }
+
+    fn part(seq: u64, of: &[Part], exits: Vec<clean::ExitLeaf>, takes: u64) -> Part {
+        let was = of.last().map(|p| p.settlement.statement);
+        let statement = SettleStatementV3 {
+            instance_id: [1; 32],
+            pre_root: was.map_or([2; 32], |s| s.post_root),
+            post_root: [10 + seq as u8; 32],
+            next_committee_or_enc_update: [0; 32],
+            exits_merkle_root: clean::root(&[1; 32], &exits).unwrap(),
+            exits_count: exits.len() as u32,
+            exits_sol_total: exits.iter().map(|x| x.amount).sum(),
+            proved_committee_root: [3; 32],
+            consumed_inbox_chain: if takes == 0 { [0; 32] } else { [40 + seq as u8; 32] },
+            consumed_to: was.map_or(0, |s| s.consumed_to) + takes,
+            l1_ref_slot: 100 + seq,
+        };
+        Part { seq, settlement: Settlement { statement, data: [60 + seq as u8; 32], nonce: 0, word: [0; 4] }, exits }
+    }
+
+    /// A span settles as its batches do one after another, and nothing that one of them says is lost: not an exit, not an entry, not whose data it is.
+    #[test]
+    fn a_span_says_what_its_batches_say() {
+        let shares = Shares { first: 100, each: 100 };
+        let leaf = |n: u64| clean::ExitLeaf { mint: [0; 32], amount: n, decimals: 0, recipient: [n as u8; 32], call_hash: [0; 32] };
+        let mut parts: Vec<Part> = vec![];
+        for (seq, (exits, takes)) in [(vec![leaf(5)], 1), (vec![], 2), (vec![leaf(6), leaf(7)], 0), (vec![], 0)].into_iter().enumerate() {
+            parts.push(part(seq as u64, &parts, exits, takes));
+        }
+        let all = joined(&shares, &INST, &parts).unwrap();
+        let s = all.statement;
+        assert_eq!((s.pre_root, s.post_root), ([2; 32], [13; 32]));
+        assert_eq!((s.exits_count, s.exits_sol_total), (3, 18));
+        assert_eq!(s.exits_merkle_root, clean::root(&[1; 32], &[leaf(5), leaf(6), leaf(7)]).unwrap());
+        assert_eq!((s.consumed_to, s.consumed_inbox_chain, s.l1_ref_slot), (3, [41; 32], 103));
+        assert_eq!((all.nonce, all.word), (nonce_of(&shares, 3, 2).unwrap(), settlement_word(&s, &all.data, all.nonce, &INST)));
+        for i in 0..4 {
+            let mut other = parts.clone();
+            other[i].settlement.data = [9; 32];
+            assert_ne!(joined(&shares, &INST, &other).unwrap().word, all.word, "the data of batch {i}");
+        }
+        assert_eq!(joined(&shares, &INST, &parts[..1]).unwrap(), parts[0].settlement);
+        // Three are no span, nor are two of which one is missing between, two that do not follow, or one that hands over before the last.
+        let bad = |parts: &[Part]| joined(&shares, &INST, parts).unwrap_err();
+        assert!(bad(&parts[..3]).contains("no span"));
+        assert!(bad(&[parts[0].clone(), parts[2].clone()]).contains("no span"));
+        let mut other = parts.clone();
+        other[2].settlement.statement.pre_root = [9; 32];
+        assert!(bad(&other).contains("batch 2 does not go on"));
+        let mut other = parts.clone();
+        other[1].settlement.statement.next_committee_or_enc_update = [9; 32];
+        assert!(bad(&other).contains("batch 2 does not go on"));
+        other[1].settlement.statement.next_committee_or_enc_update = [0; 32];
+        other[3].settlement.statement.next_committee_or_enc_update = [9; 32];
+        assert_eq!(joined(&shares, &INST, &other).unwrap().statement.next_committee_or_enc_update, [9; 32]);
     }
 
     /// A one-time key signs one word, also after a restart in the middle of a line, and the same one again.

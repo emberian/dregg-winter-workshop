@@ -38,7 +38,7 @@ use crate::handover::{self, Above, Closed};
 use crate::inclusion::{Given, Heard, Lists};
 use crate::inputs::{Inputs, check_opened_part, sealed_part};
 use crate::l1_shown::Shown;
-use crate::quorum_seat::{self, SeatKeys};
+use crate::quorum_seat::{self, Part, SeatKeys};
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
 use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
@@ -126,6 +126,8 @@ pub(super) struct Seat {
     qax: BTreeMap<u64, SeatQAxSigner>,
     /// Its one-time keys for the settlements of a custody vault, or why it has none.
     step: Option<Result<SeatKeys, String>>,
+    /// What each of the last batches that it certified settles as, for a settlement of several. After a restart there are none of those before.
+    parts: BTreeMap<u64, Part>,
     /// When it last said its next one.
     step_ms: u64,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
@@ -245,7 +247,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -1400,9 +1402,25 @@ impl Seat {
         let l1 = c.l1.as_ref().ok_or("this member has not seen L1 yet")?;
         let quorum = c.quorum_at(made.header.seq)?.ok_or("no committee")?;
         match quorum_seat::settlement_for(&quorum, &c.manifest.vault_shares(), &c.env.inst, made, l1, public)? {
-            Some(s) => keys.sign(s.nonce, &s.word).map(drop),
+            Some(s) => {
+                let seq = made.header.seq;
+                self.parts.insert(seq, Part::of(s, made)?);
+                self.parts = self.parts.split_off(&(seq + 1).saturating_sub(1 << quorum_seat::MOST_LEVEL));
+                keys.sign(s.nonce, &s.word).map(drop)
+            }
             None => Ok(()),
         }
+    }
+
+    /// Sign what the `2^level` batches that end with `last` settle as at once. This member certified each of them, and the number that it signs with is of these batches alone.
+    fn sign_span(&mut self, c: &Common, from: PeerId, last: u64, level: u64) -> Result<Effects, String> {
+        let keys = self.step.as_mut().ok_or("no custody vault")?.as_mut().map_err(|e| e.clone())?;
+        let shares = c.manifest.vault_shares();
+        let span = quorum_seat::span_of(&shares, last, level).filter(|_| level > 0).ok_or("no batches that settle at once")?;
+        let parts = span.map(|n| self.parts.get(&n).cloned().ok_or_else(|| format!("this member does not have what batch {n} settles as"))).collect::<Result<Vec<_>, _>>()?;
+        let s = quorum_seat::joined(&shares, &c.env.inst, &parts)?;
+        let signature_hex = hex::encode(keys.sign(s.nonce, &s.word)?.to_bytes());
+        Ok(vec![send(from, WireMsg::SpanSigned { member: self.index, last, level, signature_hex })])
     }
 
     // The places of the committee whose word the vault consumes. Where
@@ -1709,6 +1727,7 @@ impl Seat {
             WireMsg::CertifySettledBatch { at_seq, inbox, pre_state_hex, settled_wire_hex, sequencing, .. } => {
                 self.certify(c, wal, from, at_seq, inbox, &pre_state_hex, settled_wire_hex.as_slice(), &sequencing)
             }
+            WireMsg::AskSpan { last, level } => self.sign_span(c, from, last, level),
             WireMsg::PublishDaStrip { .. } => self.strip(c, from, &msg),
             WireMsg::SampleDa { seq, include_full_data } => Ok(super::sample(c, from, seq, include_full_data)),
             WireMsg::FetchAdmission { floor_hex, circuit_hex } => c.admission(from, &floor_hex, &circuit_hex),

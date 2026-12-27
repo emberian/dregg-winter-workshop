@@ -14,7 +14,7 @@ use crate::l1::BridgeHandoffWire;
 use crate::l1::clean::qax_tests::handover_circuit;
 use crate::l1::clean::{Frame, Kind, Rotation};
 use crate::l1::{InMemoryLiteSvmL1, L1Adapter as _};
-use crate::quorum_seat::{Quorum, SeatKeys, nonce_of};
+use crate::quorum_seat::{Part, Quorum, SeatKeys, Settlement, joined, nonce_of, span_of};
 use crate::wire::{PeerId, ProverJob, WireMsg, WsEvent};
 
 struct Bus {
@@ -28,6 +28,8 @@ struct Bus {
     lost: u32,
     /// Every settlement signature that a member sent, by member.
     sent: Vec<(u32, String)>,
+    /// Every signature of a settlement of several batches: the member, the last batch, the level.
+    spans: Vec<((u32, u64, u64), String)>,
     /// The batches whose headers the sequencer had certified.
     certified: Vec<u64>,
 }
@@ -51,7 +53,26 @@ impl Bus {
                 self.lost += 1;
             }
         }
+        if let WireMsg::SpanSigned { member, last, level, signature_hex } = &msg {
+            self.spans.push(((*member, *last, *level), signature_hex.clone()));
+        }
         self.queue.push_back((to, NodeIn::Net { from, msg }));
+    }
+
+    /// The members' answers to whoever asks them to sign the `2^level` batches that end with `last`.
+    fn ask(&mut self, last: u64, level: u64) -> BTreeMap<u32, String> {
+        self.spans.clear();
+        for p in self.nodes.keys().copied().collect::<Vec<_>>() {
+            if !matches!(p, PeerId::Committee(_)) {
+                continue;
+            }
+            let input = NodeIn::Net { from: PeerId::Sequencer, msg: WireMsg::AskSpan { last, level } };
+            match self.nodes.get_mut(&p).unwrap().handle(input) {
+                Ok(effects) => self.carry(p, effects),
+                Err(e) => println!("{p:?} refused: {e}"),
+            }
+        }
+        self.spans.iter().map(|((m, l, v), s)| { assert_eq!((*l, *v), (last, level)); (*m, s.clone()) }).collect()
     }
 
     fn carry(&mut self, p: PeerId, effects: Vec<NodeEffect>) {
@@ -148,7 +169,7 @@ fn the_network_goes_on_under_the_next_keys() {
     let verifier = crate::vault_program::decider_of(None).unwrap().expect("emit solift/decider");
     let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let first = l1.head().unwrap().committee;
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], certified: vec![] };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![] };
     (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
     for seq in 0..3 {
         b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
@@ -201,7 +222,7 @@ fn the_seats_sign_what_a_batch_settles_as() {
     let members = made.committee.len() as u32;
     let quorum = made.manifest.handoff().unwrap().quorum;
     assert_eq!((members, quorum), (4, 3));
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], certified: vec![] };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![], certified: vec![] };
     // One member is away, so the word of each of the others is needed.
     (0..quorum).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
 
@@ -230,4 +251,54 @@ fn the_seats_sign_what_a_batch_settles_as() {
         all.dedup();
         assert_eq!(all.len(), 1, "member {i}");
     }
+}
+
+/// **Batches that settle at once have one word of the committee**, which each member gives by itself, of what it certified, and which is the same whenever it is asked for. A member that was started again gives none
+/// of batches from before, and gives the word of each batch alone as ever.
+#[test]
+fn the_seats_sign_what_two_batches_settle_as_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = cluster(dir.path(), 8);
+    let p = made.manifest.custody.as_mut().unwrap();
+    (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
+    let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(crate::vault_program::LEAN)).unwrap();
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![] };
+    (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
+    for seq in 0..2 {
+        b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000 + seq, None, &[], None).unwrap();
+        b.until(&format!("the committee's word for batch {seq}"), |b| b.approval(seq).is_some());
+        // The next batch is of a later slot.
+        b.l1.warp_slots(b.made.manifest.slot_len).unwrap();
+    }
+    let (shares, inst) = (b.made.manifest.vault_shares(), b.nodes[&PeerId::Sequencer].common.env.inst);
+    let parts: Vec<Part> = (0..2)
+        .map(|seq| {
+            let (statement, data, a) = b.approval(seq).unwrap();
+            Part { seq, settlement: Settlement { statement, data, nonce: a.nonce, word: settlement_word(&statement, &data, a.nonce, &inst) }, exits: vec![] }
+        })
+        .collect();
+    let both = joined(&shares, &inst, &parts).unwrap();
+    let head = b.l1.head().unwrap();
+    assert_eq!((head.batch, both.statement.pre_root, both.statement.post_root), (0, head.state, parts[1].settlement.statement.post_root));
+    assert_eq!((both.statement.consumed_to, both.statement.consumed_inbox_chain), (2, b.l1.inbox_record(1).unwrap().chain));
+
+    let words = b.ask(1, 1);
+    assert_eq!(words.len(), 4);
+    assert_eq!(b.ask(1, 1), words, "asked again, a member gives the same");
+    let quorum = b.nodes[&PeerId::Sequencer].common.quorum_at(1).unwrap().unwrap();
+    let by = words.iter().map(|(i, s)| (*i, panzk_zkvm::solana_squared::step::Signature::from_bytes(&hex::decode(s).unwrap()).unwrap())).collect();
+    let a = quorum.approval(&by, both.nonce).unwrap();
+    a.check(&head.committee, &both.word).unwrap();
+    // It is no word for either batch alone.
+    for p in &parts {
+        assert!(p.settlement.nonce != both.nonce && a.check(&head.committee, &p.settlement.word).is_err());
+    }
+    // Four batches there are not, and one batch is signed with its header.
+    assert!(span_of(&shares, 1, 2).is_none() && b.ask(1, 2).is_empty() && b.ask(1, 0).is_empty());
+
+    b.nodes.remove(&PeerId::Committee(1));
+    b.up(PeerId::Committee(1));
+    let after = b.ask(1, 1);
+    assert_eq!(after.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
+    assert!(after.iter().all(|(i, s)| words[i] == *s));
 }

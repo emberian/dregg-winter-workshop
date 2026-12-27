@@ -3339,6 +3339,17 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settlement_signature_hex: Option<String>,
     },
+    /// Whoever settles asks a member for its one-time signature of what the `2^level` batches that end with `last` settle as at once ([`crate::quorum_seat::joined`]).
+    AskSpan {
+        last: u64,
+        level: u64,
+    },
+    SpanSigned {
+        member: u32,
+        last: u64,
+        level: u64,
+        signature_hex: String,
+    },
     /// Sequencer publishes a certified batch header + ZODA DA strip + operator signature to Committee, Light Clients, and Watchtowers.
     PublishDaStrip {
         seq: u64,

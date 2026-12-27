@@ -89,7 +89,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         assert_eq!(made.statement, frame.statement);
         assert_eq!((frame.statement.proved_committee_root, frame.rotation), (before.committee, public.rotation));
 
-        // The numbers are of the epoch's generation, and each attempt has another.
+        // The numbers are of the epoch's generation.
         let nonce = nonce_of(&shares, seq, 0).unwrap();
         let data = panzk_zkvm::solana_squared::batch::data_root(&batch.header.zoda);
         assert_eq!(nonce / GENERATION, before.epoch);
@@ -100,7 +100,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
             by.insert(i as u32, s.sign(nonce, &word).unwrap());
         }
         committees[epoch].approval(&by, nonce).unwrap().check(&before.committee, &word).unwrap();
-        // Started again, no seat signs that this batch settles at another slot or hands over to somebody else, but by the number of the next attempt.
+        // Started again, no seat signs that this batch settles at another slot or hands over to somebody else.
         for bent in [
             vault::SettleStatementV3 { l1_ref_slot: frame.statement.l1_ref_slot + 1, ..frame.statement },
             vault::SettleStatementV3 { next_committee_or_enc_update: [9; 32], ..frame.statement },
@@ -109,8 +109,6 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         }
         // Nor that it publishes other data.
         assert!(seats()[0].sign(nonce, &settlement_word(&frame.statement, &[9; 32], nonce, &inst)).unwrap_err().contains("another settlement"));
-        let again = nonce_of(&shares, seq, 1).unwrap();
-        seats()[0].sign(again, &settlement_word(&frame.statement, &data, again, &inst)).unwrap();
 
         let mut witness = [Ext3::ZERO; 32];
         witness[0] = if frame.rotation.is_some() { Ext3::ONE } else { Ext3::ZERO };
