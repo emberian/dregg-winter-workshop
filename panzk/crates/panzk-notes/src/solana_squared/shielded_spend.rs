@@ -301,3 +301,28 @@ fn machine_spend_uses_the_three_word_bridge_row() {
     assert_eq!(shape.bank.len(), 573);
     assert_eq!(shape.bank.iter().map(|i| i & 63).max(), Some(1));
 }
+
+/// Compare the emitted Pool5Spend circuit to UniformShippedInstances at every
+/// bank offset, including the mask split across the first two Common128 rows.
+#[test]
+fn spend_bank_indices_match_the_three_and_five_word_placements() {
+    use dsig_binfield::{BinTarget, pcs::OpeningEncoding};
+    use dsig_slab::slab_circuit::machine::{shape, shape320};
+
+    // machineSpend_common128_placement reserves 448 words on row 0 and
+    // 125 on row 1. Each row begins with 64 pads. The low six bits select it.
+    let child = shape(spend_circuit(), 32).unwrap();
+    let row0 = (64u64..512).map(|y| y << 6);
+    let row1 = (64u64..189).map(|y| (y << 6) | 1);
+    assert_eq!(child.bank, row0.chain(row1).collect::<Vec<_>>());
+
+    // pool5Spend_standard128_resolved reserves 5 * (149 + 2 * 22) words
+    // after the 256 pads on row 0. Five low bits select the row here.
+    let wallet = shape320(spend_circuit(), 32).unwrap();
+    let p = &wallet.params;
+    assert_eq!(p.target, BinTarget::Qrom128);
+    assert_eq!(p.encoding, OpeningEncoding::Merged);
+    assert_eq!((p.bit_vars, p.log_inv_rate, p.final_vars, p.pow_bits, p.queries), (22, 3, 9, 16, 176));
+    assert_eq!(p.fold_schedule, [5, 2]);
+    assert_eq!(wallet.bank, (256u64..256 + 965).map(|y| y << 5).collect::<Vec<_>>());
+}

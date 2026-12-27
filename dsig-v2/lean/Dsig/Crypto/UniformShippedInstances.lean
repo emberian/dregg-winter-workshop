@@ -4168,6 +4168,45 @@ theorem machineSpend_common128_placement :
     rw [List.mem_range] at hi
     exact ⟨i + 2, by omega, by change i + 2 < 48; omega, rfl⟩
 
+/-- The exact code-order positions read by the recursive receiver. Mask 149
+starts at offset 447, so its other two limbs start on the second row. -/
+theorem machineSpend_bank_indices (i : Nat) (hi : i < 573) :
+    let j := bankWordIndex machineSpendReserved i
+    bankOffsetOf? machineSpendReserved.bankRanges j = some i ∧
+    machineSpendPlan.codeIndex j =
+      if i < 448 then (64 + i) * 64 else (64 + (i - 448)) * 64 + 1 := by
+  dsimp only [bankWordIndex, bankOffsetOf?]
+  rw [machineSpend_common128_placement.2.2.1]
+  constructor
+  · simpa only [Nat.zero_add] using
+      bankOffsetOf?Go_bankWordIndex_go 0 0 [(64, 448), (576, 125)] i (by decide) hi
+  · change (bankWordIndex.go i [(64, 448), (576, 125)] % 512) * 64 +
+      bankWordIndex.go i [(64, 448), (576, 125)] / 512 = _
+    by_cases h : i < 448
+    · simp only [bankWordIndex.go, h, ↓reduceIte]
+      omega
+    · have h1 : i - 448 < 125 := by omega
+      simp only [bankWordIndex.go, h, h1, ↓reduceIte]
+      omega
+
+/-- The five-word spend's bank fits after the first 256 pads on row zero.
+The two formulas are pinned to the emitted spend circuit by the Rust test
+`spend_bank_indices_match_the_three_and_five_word_placements`. -/
+theorem pool5Spend_standard128_bank_indices (i : Nat) (hi : i < 965) :
+    let j := bankWordIndex pool5SpendStandardReserved i
+    bankOffsetOf? pool5SpendStandardReserved.bankRanges j = some i ∧
+    pool5SpendStandardPlan.codeIndex j = (256 + i) * 32 := by
+  have hr : pool5SpendStandardReserved.bankRanges = [(256, 965)] := by
+    rw [placeWithReserved_bankRanges 20 20 22 16 11 8 965 pool5SpendStandardReserved standard_placed]
+    decide
+  dsimp only [bankWordIndex, bankOffsetOf?]
+  rw [hr]
+  constructor
+  · simpa only [Nat.zero_add] using bankOffsetOf?Go_bankWordIndex_go 0 0 [(256, 965)] i (by decide) hi
+  · simp only [bankWordIndex.go, hi, ↓reduceIte]
+    change (256 + i) % 2048 * 32 + (256 + i) / 2048 = _
+    omega
+
 /-- At the recursive spend's dimensions, the WordAndCo and Wiring blocks give
 the bank bound for every witness pair. No extra finite codec premise is needed. -/
 theorem machineSpend_common128_fin_prhl {KW Shape PubIo Witness Coins LaterOut : Type}
@@ -4185,7 +4224,7 @@ theorem machineSpend_common128_fin_prhl {KW Shape PubIo Witness Coins LaterOut :
     ∀ D, (finProverDist ctx 149 coins w0 w0).mass D = (finProverDist ctx 149 coins w1 w1).mass D := by
   intro N
   have h := fin_prhl_of_copRunsOf ctx pool5SpendCopBlocks prodChallenge clearOf hr 149
-    (fun _ a b _ _ => by rw [hr]; exact copRunsOf_inside pool5Spend_everyday80_resolved.2.2.2 prodChallenge clearOf a b)
+    (fun _ a b _ _ => by rw [hr]; exact copRunsOf_inside (by decide : BlocksConsecutiveInside 149 pool5SpendCopBlocks = true) prodChallenge clearOf a b)
     stmt coins w0 w1 hw0 hw1
   refine ⟨by unfold N; rw [hplan, hj]; rfl, h.1, fun D => ?_⟩
   have hd := h.2.2 D
@@ -4370,6 +4409,8 @@ end Dsig.Crypto.UniformShippedInstances
   Dsig.Crypto.UniformShippedInstances.fin_prhl_of_copRunsOf
   Dsig.Crypto.UniformShippedInstances.accepts_iff_fin_nonconstant
   Dsig.Crypto.UniformShippedInstances.machineSpend_common128_placement
+  Dsig.Crypto.UniformShippedInstances.machineSpend_bank_indices
+  Dsig.Crypto.UniformShippedInstances.pool5Spend_standard128_bank_indices
   Dsig.Crypto.UniformShippedInstances.machineSpend_common128_fin_prhl
   Dsig.Crypto.UniformShippedInstances.shipped_zku1_fin_proverOut_nondegenerate_of_checks
   Dsig.Crypto.UniformShippedInstances.placeWithReserved_bankPlacementOk
