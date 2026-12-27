@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Ran.Firm
 import SolanaLift.Ran.InvokeGiven
 import Svm.Proof.Codec
 import Svm.Proof.Exec.Context
@@ -374,6 +375,19 @@ theorem system_entry {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo}
       obtain rfl := Completion.ofExcept_ok.1 ok
       exact ⟨V, s', by first | exact hp | rfl, hr, rfl, accV⟩
 
+/-- What the System program began with has what is executable as it was: the runtime noted in its account of the instructions which one runs, and nothing else. -/
+theorem system_ran {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo} {cu : Nat} (prog : U.programKey? callee = some Pubkey.systemProgram) (native : SystemNative U) (ok : (executeInstrN n env U callee cu).result = .ok ()) :
+    ∃ (senv : System.Env) (T₁ : TxnCtx) (s' : TxnCtx × InstrInfo), (System.execute senv callee.data).run.run (T₁, callee) = (.ok (), s') ∧ (executeInstrN n env U callee cu).txn.accounts = s'.1.accounts ∧
+      Firm U T₁ ∧ T₁.keys = U.keys ∧ ∀ k : Nat, U.keys[k]? ≠ some Pubkey.sysvarInstructions → T₁.accounts[k]? = U.accounts[k]? := by
+  obtain ⟨V, s', hp, h, eq, acc⟩ := system_entry prog native ok
+  have hV := TxnCtx.push_ok hp
+  have ctx := TxnCtx.markCurrentInstr_context { U with stack := { instr := callee, startLamports := U.instrLamports callee } :: U.stack } U.currentIdx
+  rw [← hV] at ctx
+  have firm : Firm U V := by
+    have a : Firm U { U with stack := { instr := callee, startLamports := U.instrLamports callee } :: U.stack } := (Firm.refl U).frame rfl
+    rw [hV]; exact a.mark U.currentIdx
+  exact ⟨_, { V with returnData := {} }, s', h, eq, firm.frame rfl, by show V.keys = _; rw [ctx], acc⟩
+
 /-- **An invocation of the System program that comes back** is a run of it on the accounts that it was given. -/
 theorem system_outcome {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo} {cu : Nat} (prog : U.programKey? callee = some Pubkey.systemProgram) (native : SystemNative U) (ok : (executeInstrN n env U callee cu).result = .ok ()) :
     ∃ (senv : System.Env) (T₁ : TxnCtx) (s' : TxnCtx × InstrInfo), (System.execute senv callee.data).run.run (T₁, callee) = (.ok (), s') ∧ (executeInstrN n env U callee cu).txn.accounts = s'.1.accounts ∧
@@ -381,5 +395,5 @@ theorem system_outcome {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInf
   obtain ⟨V, s', _, h, eq, acc⟩ := system_entry prog native ok
   exact ⟨_, { V with returnData := {} }, s', h, eq, acc⟩
 
-#assert_std_axioms sys_transfer run_transfer run_assign run_create system_entry system_outcome
+#assert_std_axioms sys_transfer run_transfer run_assign run_create system_entry system_ran system_outcome
 end SolanaLift.Ran

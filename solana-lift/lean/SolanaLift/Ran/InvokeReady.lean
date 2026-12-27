@@ -29,7 +29,17 @@ structure Course.Careful (c : Course) : Prop where
   programs : ∀ s e s' e' callee U u, c.Comes sysInvoke s e → c.handler sysInvoke s e = ⟨.ok (), s', e'⟩ → c.Asks s e callee U u → ∀ a ∈ callee.accounts, a.isWritable = true → ∀ x, e.txn.accounts[a.indexInTxn]? = some x → x.executable = false
   hashed : c.Hashed
 
+/-- **One question is careful**, whichever invocation of the run asked it. -/
+structure Course.CarefulAt (c : Course) (vs : List UInt64) (g : Sbpf.GuestMem) : Prop where
+  distinct : Distinct vs g
+  spoken : Spoken vs g
+  programs : ∀ s e s' e' callee U u, c.Comes sysInvoke s e → vs = argsOf s 5 → g = guest s.mem → c.handler sysInvoke s e = ⟨.ok (), s', e'⟩ → c.Asks s e callee U u → ∀ a ∈ callee.accounts, a.isWritable = true → ∀ x, e.txn.accounts[a.indexInTxn]? = some x → x.executable = false
+
 variable {c : Course}
+
+theorem Course.Careful.one (f : c.Careful) {vs : List UInt64} {g g' : Sbpf.GuestMem} {r : UInt64} (h : c.recorded vs g = some (r, g')) : c.CarefulAt vs g := by
+  obtain ⟨-, s, e, s', e', cm, rfl, rfl, went, -⟩ := c.recorded_some h
+  exact ⟨f.distinct s e s' e' cm went, f.spoken s e s' e' cm went, fun s e s' e' callee U u cm _ _ went => f.programs s e s' e' callee U u cm went⟩
 
 /-- An invocation that came back. The callee uses the keys in the caller's table.
 Each writable argument points to the header of its slot in the caller's instruction. -/
@@ -56,11 +66,11 @@ structure Ready (c : Course) (g g' : Sbpf.GuestMem) (ix infos n : Nat) (a : Nat 
     Wr W m m' ∧ ∀ i, i < n → (∃ j, j < n ∧ w j = true ∧ a j = a i) → ∀ y v, U.accounts[I i]? = some y → V.accounts[I i]? = some v → Shown_ m' (a i) y.data.size v
 
 /-- **An answer that the run recorded is an invocation that came back**, with the accounts that the caller's pointers name. -/
-theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Nat} {signers k r : UInt64} {g g' : Sbpf.GuestMem} {a : Nat → Nat} {w : Nat → Bool} (h : c.recorded [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g = some (r, g')) (P : Points g ix infos metas n a w) (low : infos < 2 ^ 64) :
+theorem ready (o : c.Older) (l : c.Clean) (hashed : c.Hashed) {ix infos metas n : Nat} {signers k r : UInt64} {g g' : Sbpf.GuestMem} {a : Nat → Nat} {w : Nat → Bool} (f : c.CarefulAt [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g) (h : c.recorded [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g = some (r, g')) (P : Points g ix infos metas n a w) (low : infos < 2 ^ 64) :
     ∃ ci callee U V I m m', Ready c g g' ix infos n a w ci callee U V I m m' := by
   obtain ⟨-, s, e, s', e', cm, hv, hg, went, hg'⟩ := c.recorded_some h
   subst hg hg'
-  have A := at_call o l f.hashed cm
+  have A := at_call o l hashed cm
   obtain ⟨ci, M, keys, callee, cas, U, u, m', B⟩ := came_back o l A went
   have regs : ∀ i : Nat, (hi : i < 5) → s.reg[i + 1]?.getD 0 = [UInt64.ofNat ix, .ofNat infos, .ofNat n, signers, k].getD i 0 := fun i hi => by
     rw [hv]; simp [argsOf, List.getD_eq_getElem?_getD, hi]
@@ -70,10 +80,12 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
   have r3 : s.getReg 3 = .ofNat n := (rg 3).trans (regs 2 (by decide))
   have fst_ : (argsOf s 5).getD 0 0 = s.getReg 1 := by rw [← hv, r1]; rfl
   have D : Distinct [s.getReg 1] (guest s.mem) := by
-    have := f.distinct s e s' e' cm went
+    have := f.distinct
+    rw [hv] at this
     unfold Distinct at this ⊢; rw [fst_] at this; exact this
   have sp : Spoken [s.getReg 1] (guest s.mem) := by
-    have := f.spoken s e s' e' cm went
+    have := f.spoken
+    rw [hv] at this
     unfold Spoken at this ⊢; rw [fst_] at this; exact this
   obtain ⟨I, Q, copies, all⟩ := named_ A.one o.lower B r1 r2 r3 P D
   have K := B.asked
@@ -88,7 +100,7 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
     have mx := Array.mem_of_getElem? x1
     have wx := x3.2 wi
     rcases all i hi with ⟨z, z1, z2⟩ | ⟨ca, mem, c1, c2⟩
-    · have := f.programs s e s' e' callee U u cm went B.asks x mx wx z (by rw [x2]; exact z1)
+    · have := f.programs s e s' e' callee U u cm hv rfl went B.asks x mx wx z (by rw [x2]; exact z1)
       rw [z2] at this; cases this
     · obtain ⟨i', x', hi', y1, y2, y3, y4, y5⟩ := copies ca mem
       have ii : a i' = a i := y4.symm.trans c2
@@ -125,7 +137,7 @@ theorem ready (o : c.Older) (l : c.Clean) (f : c.Careful) {ix infos metas n : Na
     · obtain ⟨y, hy, -, writable⟩ := Q.acct i hi
       rw [hx] at hy
       cases hy
-      have := f.programs s e s' e' callee U u cm went B.asks x (Array.mem_of_getElem? hx)
+      have := f.programs s e s' e' callee U u cm hv rfl went B.asks x (Array.mem_of_getElem? hx)
         (writable.2 wi) z z1
       rw [z2] at this
       cases this

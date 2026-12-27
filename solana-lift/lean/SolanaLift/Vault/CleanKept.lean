@@ -59,7 +59,7 @@ def none_ : HV := .ix 1
 variable {S : Runtime} {g₀ g m : GuestMem} {c D l i : Nat} {A L : Nat → Nat}
 
 /-- The run and the vault as the scan has them. -/
-def ctx (S : Runtime) (g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l i : Nat) (n : UInt64) : Ctx := ⟨S, g, c, A, L, D, l, i, n, g⟩
+def ctx (S : Runtime) (g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l i : Nat) (n : UInt64) : Ctx := ⟨S, g, c, A, L, D, l, i, n, g, True⟩
 
 theorem fits (B : Began g₀ g c A L D l) (hi : i < c) (v : IsVault g (D + l) (A i)) {self : Option Nat} {no : List Nat} {amt : HV} {held : List (Test × Bool)} {fresh : List (Nat × Nat)} {cur : Bool} {n : UInt64}
     (hs : ∀ k, self = some k → k < c ∧ A k = A i) (hn : ∀ j ∈ no, j < c → A j ≠ A i) (hh : ∀ x ∈ held, x.1.val g = some x.2) (ha : ∀ x, amt.ok (ctx S g c A L D l i n) g x → x = n)
@@ -68,8 +68,8 @@ theorem fits (B : Began g₀ g c A L D l) (hi : i < c) (v : IsVault g (D + l) (A
   walk := B.walked
   count := rfl
   here := hi
-  self := hs
-  no := hn
+  self := fun k q => ⟨trivial, hs k q⟩
+  no := fun _ => hn
   ours := fun _ j hj => by obtain ⟨x, h1, h2⟩ := v.owner j hj; exact h1.trans h2.symm
   alien := fun h => by cases h
   known := fun x hx => by
@@ -98,7 +98,7 @@ theorem ran (H : Calls S) (B : Began g₀ g c A L D l) (hi : i < c) (v : IsVault
 theorem cursor_kept {self : Option Nat} {no : List Nat} {amt : HV} {held : List (Test × Bool)} {fresh : List (Nat × Nat)} {N : UInt64} {s : AccountScan.St}
     (F : Fits (vault c self no amt held fresh true) (ctx S g c A L D l i N)) (I : Inv (vault c self no amt held fresh true) (ctx S g c A L D l i N) s m) : ∀ o ∈ cursorAt, wd m (A i + o) = wd g (A i + o) := fun o ho => by
   have k : ∀ {a : Nat}, (((vault c self no amt held fresh true).fixed.any fun (o', n') => Nat.ble o' a && match n' with | some k => Nat.ble (a + 8) (o' + k) | none => true) = true) → a + 8 ≤ least_ → wd m (A i + a) = wd g (A i + a) := fun h1 h2 =>
-    has_ok F I.core h1 (Nat.le_refl _) (Nat.le_refl _) h2
+    has_ok F I.core trivial h1 (Nat.le_refl _) (Nat.le_refl _) h2
   simp only [cursorAt, List.range, List.range.loop, List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.mem_cons, List.not_mem_nil, or_false] at ho
   rcases ho with rfl | rfl | rfl | rfl | rfl | rfl <;> exact k (by rfl) (by decide)
 
@@ -137,7 +137,7 @@ theorem cursor_result {self : Option Nat} {no : List Nat} {amt : HV} {held : Lis
   refine ⟨cursor_kept F I a watched, ?_⟩
   intro j o x put left right
   by_cases apart : j ∈ s.no
-  · exact I.core.no j apart (I.core.puts j o x put).1
+  · exact I.core.no trivial j apart (I.core.puts j o x put).1
   · rw [cursor_alias_refused put watched left right apart] at ok
     contradiction
 

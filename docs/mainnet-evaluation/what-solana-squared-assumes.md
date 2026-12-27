@@ -239,7 +239,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | Where it enters | What is taken there |
 |---|---|
 | `SolanaLift.Ran.Course.TokenSteady` | within a run, two successful calls to the same SPL Token or Token-2022 program with identical arguments and guest memory leave identical caller memory |
-| `SolanaLift.Ran.Course.Tokens` | the token programs, files on the chain, change no account owner or length when the run invokes them |
+| `SolanaLift.Ran.Course.Tokens` | the token programs, files on the chain, change no account owner or length when the run invokes them, make no account executable and leave the owner of those that are; Token.tokens_of_replay checks it for a recorded course |
 | `SolanaLift.Ran.Fair.clean` | what the runtime keeps of every table of accounts |
 | `SolanaLift.Ran.Fair.clock` | there is a clock, with a slot below 2^64 |
 | `SolanaLift.Ran.Fair.heap` | the heap has at least 32 KB |
@@ -355,8 +355,6 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `PanZk.Zkvm.BlindSequencing.Recombines` | Kem.Roster.recombines requires inside for every key and seat. The product and norm criteria are conditional. Establish them for deployed draws or state recombination on good draws and bound the probability of failure. |
 | `PanZk.Zkvm.SlotEncryption.Recovers` | Wraps.Block.recovers requires Shipped and ShortCoins for every tape and seat. Show that the deployed sampler meets these bounds or restrict recovery to good draws and bound the probability of failure. |
 | `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
-| `SolanaLift.Ran.Course.Careful` | of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written |
-| `SolanaLift.Ran.Distinct` | from the vault code, that the key pointers of every invocation are header keys of its input; distinct_of_headers gives Distinct from that |
 | `SolanaLift.Ran.Fair.careful` | of the vault program, that it writes over no address in its input and gives no program to be written in an invocation |
 | `SolanaLift.SolanaSquared.Whole.Grants.certified` | that the vault settles only the state of a certified block |
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |

@@ -107,10 +107,10 @@ section
 variable {g g' : Sbpf.GuestMem} {ix infos metas data : Nat} {signers k : UInt64} {S : Vault.Runtime}
 
 /-- **A transfer.** -/
-theorem does_transfer (o : c.Older) (l : c.Clean) (f : c.Careful) {a b : Nat} {n : UInt64} (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 2 12) (A : Named g metas infos 0 a 1) (B : Named g metas infos 1 b 0) (ap : Apart a b)
+theorem does_transfer (o : c.Older) (l : c.Clean) (hashed : c.Hashed) {a b : Nat} {n : UInt64} (f : c.CarefulAt [.ofNat ix, .ofNat infos, 2, signers, k] g) (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 2 12) (A : Named g metas infos 0 a 1) (B : Named g metas infos 1 b 0) (ap : Apart a b)
     (t : Says g .b4 data 2) (hn : Says g .b8 (data + 4) n) (h : c.recorded [.ofNat ix, .ofNat infos, 2, signers, k] g = some (0, g')) : Moved g g' a b n ∧ Keeps [(infos, 112), (a + aLamports, 8), (b + aLamports, 8)] g g' := by
   have iR : input = 0x400000000 := rfl
-  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o l f (n := 2) h (points_two T A B) (by omega)
+  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o l hashed f (n := 2) h (points_two T A B) (by omega)
   obtain ⟨p, sz, hd⟩ := to_system R T
   have sz : ci.data.size = 12 := sz
   obtain ⟨senv, T₁, s', ran, acc, same⟩ := ran_system R p
@@ -153,10 +153,10 @@ theorem does_transfer (o : c.Older) (l : c.Clean) (f : c.Careful) {a b : Nat} {n
   · rw [← add_word]; exact word_le X.one fit sy
 
 /-- **`Assign`.** -/
-theorem does_assign (o : c.Older) (l : c.Clean) (f : c.Careful) {a : Nat} (hi : heap ≤ infos ∧ infos + 56 ≤ input) (T : ToSystem g ix metas data 1 36) (A : Named g metas infos 0 a 1) (t : Says g .b4 data 1)
+theorem does_assign (o : c.Older) (l : c.Clean) (hashed : c.Hashed) {a : Nat} (f : c.CarefulAt [.ofNat ix, .ofNat infos, 1, signers, k] g) (hi : heap ≤ infos ∧ infos + 56 ≤ input) (T : ToSystem g ix metas data 1 36) (A : Named g metas infos 0 a 1) (t : Says g .b4 data 1)
     (h : c.recorded [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g')) : wd g' (a + aLen) = wd g (a + aLen) ∧ Keeps [(infos, 56), (a + aOwner, 48)] g g' := by
   have iR : input = 0x400000000 := rfl
-  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o l f (n := 1) h (points_one T A) (by omega)
+  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o l hashed f (n := 1) h (points_one T A) (by omega)
   obtain ⟨p, sz, hd⟩ := to_system R T
   have sz : ci.data.size = 36 := sz
   obtain ⟨senv, T₁, s', ran, acc, same⟩ := ran_system R p
@@ -217,11 +217,11 @@ theorem len_word {ci : CpiInstr} {callee : InstrInfo} {U V : TxnCtx} {I : Nat �
   unfold wd; rw [ld, this, ← ev, hx y y1]
 
 /-- **`CreateAccountAllowPrefund` with an account that pays.** -/
-theorem does_create (o' : c.Older) (l : c.Clean) (f : c.Careful) {t p : Nat} {n sp : UInt64} {o : Nat → UInt64} (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 2 52) (A : Named g metas infos 0 t 1) (B : Named g metas infos 1 p 1) (ap : Apart p t)
+theorem does_create (o' : c.Older) (l : c.Clean) (hashed : c.Hashed) {t p : Nat} {n sp : UInt64} {o : Nat → UInt64} (f : c.CarefulAt [.ofNat ix, .ofNat infos, 2, signers, k] g) (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 2 52) (A : Named g metas infos 0 t 1) (B : Named g metas infos 1 p 1) (ap : Apart p t)
     (tg : Says g .b4 data 13) (hn : Says g .b8 (data + 4) n) (hsp : Says g .b8 (data + 12) sp) (ho : ∀ j, j < 4 → Says g .b8 (data + (20 + 8 * j)) (o j)) (h : c.recorded [.ofNat ix, .ofNat infos, 2, signers, k] g = some (0, g')) :
     Moved g g' p t n ∧ Fresh g' t sp o ∧ Keeps [(infos, 112), (t + aOwner, 48 + sp.toNat), (p + aLamports, 8)] g g' := by
   have iR : input = 0x400000000 := rfl
-  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o' l f (n := 2) h (points_two T A B) (by omega)
+  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o' l hashed f (n := 2) h (points_two T A B) (by omega)
   obtain ⟨pr, sz, hd⟩ := to_system R T
   have sz : ci.data.size = 52 := sz
   obtain ⟨senv, T₁, s', ran, acc, same⟩ := ran_system R pr
@@ -301,11 +301,11 @@ theorem does_create (o' : c.Older) (l : c.Clean) (f : c.Careful) {t p : Nat} {n 
     rcases hw with rfl | rfl | rfl <;> dsimp only <;> omega
 
 /-- **And without one.** -/
-theorem does_create_free (o' : c.Older) (l : c.Clean) (f : c.Careful) {t : Nat} {n sp : UInt64} {o : Nat → UInt64} (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 1 52) (A : Named g metas infos 0 t 1)
+theorem does_create_free (o' : c.Older) (l : c.Clean) (hashed : c.Hashed) {t : Nat} {n sp : UInt64} {o : Nat → UInt64} (f : c.CarefulAt [.ofNat ix, .ofNat infos, 1, signers, k] g) (hi : heap ≤ infos ∧ infos + 112 ≤ input) (T : ToSystem g ix metas data 1 52) (A : Named g metas infos 0 t 1)
     (tg : Says g .b4 data 13) (hn : Says g .b8 (data + 4) n) (hsp : Says g .b8 (data + 12) sp) (ho : ∀ j, j < 4 → Says g .b8 (data + (20 + 8 * j)) (o j)) (h : c.recorded [.ofNat ix, .ofNat infos, 1, signers, k] g = some (0, g')) :
     (∃ y, wd g (t + aLamports) = some y ∧ wd g' (t + aLamports) = some y) ∧ Fresh g' t sp o ∧ Keeps [(infos, 112), (t + aOwner, 48 + sp.toNat)] g g' := by
   have iR : input = 0x400000000 := rfl
-  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o' l f (n := 1) h (points_one T A) (by omega)
+  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o' l hashed f (n := 1) h (points_one T A) (by omega)
   obtain ⟨pr, sz, hd⟩ := to_system R T
   have sz : ci.data.size = 52 := sz
   obtain ⟨senv, T₁, s', ran, acc, same⟩ := ran_system R pr
@@ -369,12 +369,12 @@ theorem as_many {n : Nat} {env : ExecEnv} {U : TxnCtx} {callee : InstrInfo} {u :
   (executeInstrN_keeps env (G := fun t => t.accounts.size = U.accounts.size) ⟨fun t i a _ _ h => by simpa [TxnCtx.setAccount] using h, fun t t' h _ k => by rw [h]; exact k⟩ n U.stack U callee u ⟨rfl, rfl⟩).1
 
 /-- **The token programs.** -/
-theorem does_token (o : c.Older) (l : c.Clean) (tk : c.Tokens) (f : c.Careful) {n : Nat} {t : UInt64} {key : List UInt64} {a L : Nat → Nat} {w : Nat → Bool} (hi : heap ≤ infos ∧ infos + 56 * n ≤ input) (hk : key ∈ Crossing.tokenKeys)
+theorem does_token (o : c.Older) (l : c.Clean) (tk : c.Tokens) (hashed : c.Hashed) {n : Nat} {t : UInt64} {key : List UInt64} {a L : Nat → Nat} {w : Nat → Bool} (f : c.CarefulAt [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g) (hi : heap ≤ infos ∧ infos + 56 * n ≤ input) (hk : key ∈ Crossing.tokenKeys)
     (pr : ∃ s, Says g .b8 ix (.ofNat s) ∧ ∀ j, j < 4 → Says g .b8 (s + 8 * j) (key.getD j 0)) (h1 : Says g .b8 (ix + 8) (.ofNat metas)) (h2 : Says g .b8 (ix + 16) (.ofNat n)) (h3 : Says g .b8 (ix + 24) (.ofNat data))
-    (ht : Says g .b1 data t) (tt : t ∈ tokenTags) (each : ∀ i, i < n → Listed g metas infos i (a i) (w i) (L i)) (h : c.recorded [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g = some (0, g')) :
+    (ht : Says g .b1 data t) (tt : t ∈ Course.invokedTags) (each : ∀ i, i < n → Listed g metas infos i (a i) (w i) (L i)) (h : c.recorded [.ofNat ix, .ofNat infos, .ofNat n, signers, k] g = some (0, g')) :
     Keeps ((infos, 56 * n) :: (List.range n).flatMap fun i => if w i then [(a i + aLamports, 8), (a i + aData, L i)] else []) g g' := by
   have iR : input = 0x400000000 := rfl
-  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o l f h ⟨h1, h2, by omega, fun i hi => (each i hi).place.2, fun i hi => (each i hi).key, fun i hi => (each i hi).writable, fun i hi => (each i hi).info.1⟩ (by omega)
+  obtain ⟨ci, callee, U, V, I, m, m', R⟩ := ready o l hashed f h ⟨h1, h2, by omega, fun i hi => (each i hi).place.2, fun i hi => (each i hi).key, fun i hi => (each i hi).writable, fun i hi => (each i hi).info.1⟩ (by omega)
   obtain ⟨⟨p, p1, p2⟩, ⟨d, d1, d2⟩, -, -, pos⟩ := R.words
   obtain ⟨u, hV, ok, s, e, cm, asks⟩ := R.out
   -- It is a token program, by one of its four instructions.
@@ -388,11 +388,11 @@ theorem does_token (o : c.Older) (l : c.Clean) (tk : c.Tokens) (f : c.Careful) {
       have := z2 j j4 _ (by rw [R.before]; exact hp.word R.one (k := 8 * j) (by rw [Pubkey.size_eq]; omega))
       rw [List.getElem_map, List.getElem_range, wordAt, loadLE64, this, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem j2]; rfl
     rw [this]; exact hk
-  have tag : (callee.data.get! 0).toUInt64 ∈ tokenTags := by
+  have tag : (callee.data.get! 0).toUInt64 ∈ Course.invokedTags := by
     have hd := Has.at d1 (h3 _ d2)
     have := ht _ (by rw [R.before]; exact hd.one R.one (k := 0) pos)
     rw [R.data, this]; exact tt
-  have still := tk s e callee U u ci.programId cm asks R.prog keys tag ok
+  have still := fun i a a' h1 h2 => (tk s e callee U u ci.programId cm asks R.prog keys ok i a a' h1 h2).2.2 tag
   have aL : aLamports = 72 := rfl
   have aD : aData = 88 := rfl
   have aN : aLen = 80 := rfl
@@ -427,13 +427,16 @@ theorem does_token (o : c.Older) (l : c.Clean) (tk : c.Tokens) (f : c.Careful) {
     exact cov_in (mem _ (by simp : (a j + aData, L j) ∈ _)) (by omega) (by omega)
 end
 
-/-- **What the invocations of this run left is what the vault's proofs ask of the System program and of the token programs.** `S` answers an invocation as the specification did in the run. -/
-theorem system_does (c : Course) (o : c.Older) (l : c.Clean) (t : c.Tokens) (f : c.Careful) {S : Vault.Runtime} (h : ∀ vs g, S sysInvoke vs g = c.recorded vs g) : SystemDoes S where
-  transfer := fun _ hi T A B ap tg hn ran => does_transfer o l f hi T A B ap tg hn (by rw [← h]; exact ran)
-  create := fun _ hi T A B ap tg hn hs ho ran => does_create o l f hi T A B ap tg hn hs ho (by rw [← h]; exact ran)
-  createFree := fun _ hi T A tg hn hs ho ran => does_create_free o l f hi T A tg hn hs ho (by rw [← h]; exact ran)
-  assign := fun _ hi T A tg ran => does_assign o l f hi T A tg (by rw [← h]; exact ran)
-  token := fun _ hi hk pr h1 h2 h3 ht tt each ran => does_token o l t f hi hk pr h1 h2 h3 ht tt each (by rw [← h]; exact ran)
+/-- **What the careful invocations of this run left is what the vault's proofs ask of the System program and of the token programs.** `S` answers an invocation as the specification did in the run, or not at all. -/
+theorem careful_does (c : Course) (o : c.Older) (l : c.Clean) (t : c.Tokens) (z : c.Hashed) {S : Vault.Runtime} (h : ∀ {vs g x}, S sysInvoke vs g = some x → c.recorded vs g = some x ∧ c.CarefulAt vs g) : SystemDoes S where
+  transfer := fun _ hi T A B ap tg hn ran => does_transfer o l z (h ran).2 hi T A B ap tg hn (h ran).1
+  create := fun _ hi T A B ap tg hn hs ho ran => does_create o l z (h ran).2 hi T A B ap tg hn hs ho (h ran).1
+  createFree := fun _ hi T A tg hn hs ho ran => does_create_free o l z (h ran).2 hi T A tg hn hs ho (h ran).1
+  assign := fun _ hi T A tg ran => does_assign o l z (h ran).2 hi T A tg (h ran).1
+  token := fun _ hi hk pr h1 h2 h3 ht tt each ran => does_token o l t z (h ran).2 hi hk pr h1 h2 h3 ht (List.mem_append_left _ tt) each (h ran).1
 
-#assert_std_axioms system_does
+theorem system_does (c : Course) (o : c.Older) (l : c.Clean) (t : c.Tokens) (f : c.Careful) {S : Vault.Runtime} (h : ∀ vs g, S sysInvoke vs g = c.recorded vs g) : SystemDoes S :=
+  careful_does c o l t f.hashed fun ran => by rw [h] at ran; exact ⟨ran, f.one ran⟩
+
+#assert_std_axioms careful_does system_does
 end SolanaLift.Ran

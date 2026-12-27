@@ -251,7 +251,7 @@
       "package": "solana-lift/lean",
       "known": "scripts/lean_known_findings/solana-lift.tsv",
       "unread": 0,
-      "max_to_prove": 2,
+      "max_to_prove": 0,
       "max_vacuous": 0,
       "max_trust": 5,
       "max_cited": 1,

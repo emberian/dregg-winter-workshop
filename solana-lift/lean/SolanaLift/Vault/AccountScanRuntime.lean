@@ -29,21 +29,32 @@ theorem run_calls (c : Chain) (I : Dg) : Calls (c.run I) where
     obtain ⟨-, d⟩ := invoked h
     cases d with
     | transfer is | create is | createFree is | assign is => exact (no is).elim
-  result {g g' a n b r} F h := by
+  result {g g' r} F h := by
     obtain ⟨-, -, h⟩ := run_some h
     cases h
 
 /-- Who pays for an account on that chain is the System program's own (`Plain`). -/
-theorem run_owners_pay (c : Chain) (I : Dg) : OwnersPay (c.run I) := fun {g g' ix infos metas data t p signers k n} F _ T nt np ap s13 sv h _ => by
-  obtain ⟨-, d⟩ := invoked h
-  cases d with
-  | create is two rt rp tag hv hs ho small free known plain =>
-    obtain ⟨rfl, rfl, -, -⟩ := is.same T
-    cases rp.same np
-    exact plain.owner
-  | transfer is => exact absurd (is.same T).2.2.2 (by decide)
-  | createFree is => exact absurd (is.same T).2.2.1 (by decide)
-  | assign is => exact absurd (is.same T).2.2.2 (by decide)
+theorem run_owners_pay (c : Chain) (I : Dg) : OwnersPay (c.run I) where
+  create {g g' ix infos metas data t p signers k n} F _ T nt np ap s13 sv h _ := by
+    obtain ⟨-, d⟩ := invoked h
+    cases d with
+    | create is two rt rp tag hv hs ho small free known plain =>
+      obtain ⟨rfl, rfl, -, -⟩ := is.same T
+      cases rp.same np
+      exact plain.owner
+    | transfer is => exact absurd (is.same T).2.2.2 (by decide)
+    | createFree is => exact absurd (is.same T).2.2.1 (by decide)
+    | assign is => exact absurd (is.same T).2.2.2 (by decide)
+  transfer {g g' ix infos metas data a b signers k n} F _ T na nb ap s2 sv h _ := by
+    obtain ⟨-, d⟩ := invoked h
+    cases d with
+    | transfer is two ra rb tag hv plain =>
+      obtain ⟨rfl, rfl, -, -⟩ := is.same T
+      cases ra.same na
+      exact plain.owner
+    | create is => exact absurd (is.same T).2.2.2 (by decide)
+    | createFree is => exact absurd (is.same T).2.2.1 (by decide)
+    | assign is => exact absurd (is.same T).2.2.1 (by decide)
 
 #assert_std_axioms run_calls run_owners_pay
 

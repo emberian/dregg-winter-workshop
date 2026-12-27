@@ -41,7 +41,8 @@ def applyWrites (t : TxnCtx) : List Write → Option TxnCtx
         applyWrites (t.setAccount w.slot { a with data, lamports := w.lamports.getD a.lamports }) ws
       else none
 
-def header (a : Account) := (a.owner, a.data.size)
+/-- What no predicted write changes. -/
+def header (a : Account) := (a.owner, a.data.size, a.executable)
 
 theorem applyWrites_header {t v : TxnCtx} {ws : List Write} (h : applyWrites t ws = some v)
     (j : Nat) : v.accounts[j]?.map header = t.accounts[j]?.map header := by
@@ -136,6 +137,7 @@ def predict (t : TxnCtx) (ix : InstrInfo) : Option (List Write) := do
   | 3 | 8 | 12 => move t ix tag
   | 6 => authority ix j
   | 1 | 18 => initializeData t ix j tag
+  | 21 => return []  -- GetAccountDataSize answers by the return data and writes nothing.
   | _ => none
 
 /-- The executor selects the image from the actual call's table and

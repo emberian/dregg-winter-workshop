@@ -327,7 +327,7 @@ theorem admitted_unique {bank : Svm.Bank} {tx : Svm.Txn} {a : Svm.Admitted}
 
 /-- Keep the recorded answers on flat guest memories. Every successful
 SVM call below is shown to have such an answer in the actual course. -/
-private noncomputable def flatAnswers (S : Vault.Runtime) : Vault.Runtime := fun key vs g =>
+noncomputable def flatAnswers (S : Vault.Runtime) : Vault.Runtime := fun key vs g =>
   open Classical in (S key vs g).bind fun p => if Flat p.2 then some p else none
 
 private theorem flatAnswers_lays (S : Vault.Runtime) : LaysOut (flatAnswers S) := by
@@ -340,6 +340,14 @@ private theorem flatAnswers_lays (S : Vault.Runtime) : LaysOut (flatAnswers S) :
     split at h
     · cases h; assumption
     · cases h
+
+theorem flatAnswers_some {S : Vault.Runtime} {key : UInt32} {vs : List UInt64} {g : GuestMem} {x : UInt64 × GuestMem}
+    (h : flatAnswers S key vs g = some x) : S key vs g = some x := by
+  unfold flatAnswers at h
+  obtain ⟨p, h1, h2⟩ := Option.bind_eq_some_iff.1 h
+  split at h2
+  · cases h2; exact h1
+  · cases h2
 
 private theorem flatAnswers_ok {S : Vault.Runtime} {key : UInt32} {vs : List UInt64}
     {g : GuestMem} {r : UInt64} {m : Svm.Memory} (one : One m)
@@ -361,9 +369,9 @@ structure VaultCourse (c : Course) (out : Assembled) : Prop where
   clock : c.env.sysvars.clock = some c.clock
   rent : c.env.sysvars.rent = some c.rent
 
-private abbrev replay (S : Vault.Runtime) : SyscallHandler := handlerOf S (fun _ _ => 0)
+abbrev replay (S : Vault.Runtime) : SyscallHandler := handlerOf S (fun _ _ => 0)
 
-private def Replays (run : Svm.SyscallHandler Svm.InvokeCtx)
+def Replays (run : Svm.SyscallHandler Svm.InvokeCtx)
     (atSite : UInt32 → Svm.VmState → Svm.InvokeCtx → Prop) (J : Svm.InvokeCtx → Prop) (prog : VerifiedProgram) (h : SyscallHandler) : Prop :=
   ∀ key s e s' e', atSite key s e →
     (∃ pc : Nat, prog.insns[pc]? = some (some (.callSyscall key))) →
@@ -372,7 +380,7 @@ private def Replays (run : Svm.SyscallHandler Svm.InvokeCtx)
       ∀ j, SameVm j s → ∃ j', h key j = .cont j' ∧ SameVm j' { s' with cu := min s'.cu s.cu }
 
 set_option maxHeartbeats 800000 in
-private theorem VaultCourse.replays {c : Course} {out : Assembled} (fc : VaultCourse c out) :
+theorem VaultCourse.replays {c : Course} {out : Assembled} (fc : VaultCourse c out) :
     Replays c.handler c.Comes c.Sees out.prog (replay (flatAnswers c.runtime)) := by
   intro key s e s' e' comes here one sees back
   obtain ⟨pc, present⟩ := here
@@ -427,25 +435,26 @@ private theorem replay_denied {S : Vault.Runtime} {q : List UInt64} {s : Svm.VmS
     args_five, same.mem]
   simp [Runtime.only, target]
 
-/- Follow the actual prefix to the selected syscall. Refusing this key
-aborts there, or at an earlier invocation already asking for that key. -/
 set_option maxHeartbeats 1000000 in
-private theorem abort_prefix {p : Svm.Program} {run : Svm.SyscallHandler Svm.InvokeCtx}
+/-- Follow the actual prefix to the selected syscall. A runtime `S₀` that refuses it, and
+elsewhere answers as `S` does or refuses, aborts there or at an earlier call. -/
+theorem abort_prefix {p : Svm.Program} {run : Svm.SyscallHandler Svm.InvokeCtx}
     {atSite : UInt32 → Svm.VmState → Svm.InvokeCtx → Prop} {J : Svm.InvokeCtx → Prop}
-    {prog : VerifiedProgram} {S : Vault.Runtime}
-    {target : Svm.VmState} {ctx : Svm.InvokeCtx} {q : List UInt64}
+    {prog : VerifiedProgram} {S S₀ : Vault.Runtime}
+    {target : Svm.VmState} {ctx : Svm.InvokeCtx}
     (P : Refine.ProgRel prog p) (W : Ran.Whole prog p) (L : Lower p.memCfg)
-    (H : Replays run atSite J prog (replay S)) (hit : calleeOf (guest target.mem) (target.getReg 1) = some q) :
+    (H : Replays run atSite J prog (replay S)) (agree : ∀ key j, replay S₀ key j = .halt .syscallAbort j ∨ replay S₀ key j = replay S key j)
+    (refuse : ∀ j, SameVm j target → replay S₀ sysInvoke j = .halt .syscallAbort j) :
     ∀ (n : Nat) (s : Svm.VmState) (e : Svm.InvokeCtx) (j : VmState), One s.mem → SameVm j s → J e →
       (∀ k t x, Meets p run (fun a b d => a = k ∧ b = t ∧ d = x) n s e → atSite k t x) →
       Meets p run (fun a b d => a = sysInvoke ∧ b = target ∧ d = ctx) n s e →
-      ∃ k v, runFuel prog (replay (S.only (· != q))) k j = .halt .syscallAbort v := by
+      ∃ k v, runFuel prog (replay S₀) k j = .halt .syscallAbort v := by
   intro n
   induction n with
   | zero => exact fun _ _ _ _ _ _ _ m => m.elim
   | succ n ih =>
     intro s e j one same sees pre m
-    have b := step_back P W L (replay (S.only (· != q))) one same
+    have b := step_back P W L (replay S₀) one same
     unfold Meets at m pre
     cases st : Svm.step p s with
     | fault f t => rw [st] at m; exact m.elim
@@ -460,7 +469,7 @@ private theorem abort_prefix {p : Svm.Program} {run : Svm.SyscallHandler Svm.Inv
       rw [st] at b m
       obtain ⟨pc, mem, sv, r⟩ := b
       rcases m with ⟨rfl, rfl, rfl⟩ | more
-      · rw [replay_denied (S := S) sv hit] at r
+      · rw [refuse _ sv] at r
         exact ⟨1, { j with cu := j.cu - 1 }, by simp only [runFuel, r]⟩
       · rcases hh : run key t e with ⟨x, t', e'⟩
         rw [hh] at more
@@ -470,7 +479,7 @@ private theorem abort_prefix {p : Svm.Program} {run : Svm.SyscallHandler Svm.Inv
           have cm := pre key t e (by rw [st]; exact .inl ⟨rfl, rfl, rfl⟩)
           obtain ⟨o, -, sees', go⟩ := H key t e t' e' cm ⟨_, pc⟩ (mem.symm ▸ one) sees hh
           obtain ⟨v, g, sv'⟩ := go _ sv
-          rcases replay_only S q key { j with cu := j.cu - 1, pc := j.pc + 1 } with abort | same'
+          rcases agree key { j with cu := j.cu - 1, pc := j.pc + 1 } with abort | same'
           · rw [abort] at r
             exact ⟨1, { j with cu := j.cu - 1 }, by simp only [runFuel, r]⟩
           · rw [same', g] at r
@@ -495,7 +504,8 @@ theorem VaultCourse.invoked {c : Course} {out : Assembled} (fc : VaultCourse c o
     ⟨h, (fin.reg 0 (by decide)).trans zero⟩
   refine CleanInvokes.of_denied fc.image (flatAnswers_lays _) (answers_handlerOf _ _) entry
     (by rw [same.mem]; exact guest_flat one) run fun ok => ?_
-  obtain ⟨m, w, refused⟩ := abort_prefix (ctx := e) P Wh fc.older.lower fc.replays hit _ _ _ _ one same sees
+  obtain ⟨m, w, refused⟩ := abort_prefix (ctx := e) P Wh fc.older.lower fc.replays
+    (replay_only _ q) (fun _ sj => replay_denied sj hit) _ _ _ _ one same sees
     (fun _ _ _ a => a) comes
   rcases Clean.clean_taken fc.image (answers_handlerOf _ (fun _ _ => 0)) entry ok m with
     ⟨_, h⟩ | ⟨_, ⟨h, -⟩, -⟩ <;> cases refused.symm.trans h
@@ -547,15 +557,21 @@ private theorem reached_instruction {p : Svm.Program} {run : Svm.SyscallHandler 
           exact ih { t' with cu := min t'.cu t.cu } e' v o sv' sees'
             (fun a b d mm => pre a b d (by rw [st]; dsimp only; rw [hh]; exact .inr mm)) more
 
-private theorem VaultCourse.cpi {c : Course} {out : Assembled} (fc : VaultCourse c out)
-    {s : Svm.VmState} {e : Svm.InvokeCtx} {key : UInt32} {abi : Svm.Sys.CpiAbi}
-    (cm : c.Comes key s e) (form : formOf c.env.features key = some abi) : key = sysInvoke := by
+/-- The run calls no function of the runtime but those that the proofs have. -/
+theorem VaultCourse.known {c : Course} {out : Assembled} (fc : VaultCourse c out)
+    {s : Svm.VmState} {e : Svm.InvokeCtx} {key : UInt32} (cm : c.Comes key s e) :
+    (key = sysInvoke ∨ key = returnDataKey) ∨ key ∈ plainKeys := by
   obtain ⟨P, W, first, -, used⟩ := alike_reads fc.alike fc.file
   rw [← fc.older.program] at P W
   obtain ⟨one, -, vm, same, -⟩ := start_same c fc.older P first fc.clean.units
   obtain ⟨pc, here⟩ := reached_instruction (key := key) (target := s) (ctx := e)
     P W fc.older.lower fc.replays _ _ _ vm one same ⟨_, _, rfl⟩ (fun _ _ _ a => a) cm
-  have kinds := used pc key here
+  exact used pc key here
+
+private theorem VaultCourse.cpi {c : Course} {out : Assembled} (fc : VaultCourse c out)
+    {s : Svm.VmState} {e : Svm.InvokeCtx} {key : UInt32} {abi : Svm.Sys.CpiAbi}
+    (cm : c.Comes key s e) (form : formOf c.env.features key = some abi) : key = sysInvoke := by
+  have kinds := fc.known cm
   unfold formOf at form
   cases hn : Svm.syscallByKey c.env.features false (UInt32.ofNat key.toNat) with
   | none => rw [hn] at form; cases form

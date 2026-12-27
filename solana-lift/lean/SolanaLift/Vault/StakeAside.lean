@@ -127,22 +127,22 @@ theorem slash_scan : ends (foreign 7 []) statements Stake.slashEquivocation stil
 theorem left_alone (H : AccountScan.Calls S) (O : OwnersPay S) (B : Began g₀ g c A L D l) (r : Dispatched S g m op) (hi : i < c) (v : Foreign g (D + l) (A i)) :
     Flat m ∧ BodySame g m (A i) (L i) ∧ (wd m (A i + aLamports) = wd g (A i + aLamports) ∨ op = opWithdrawStake ∧ A i = A 0 ∧ num g (A i + aLamports) ≤ num m (A i + aLamports)) := by
   have hc := r.counts B
-  let Γ : Ctx := ⟨S, g, c, A, L, D, l, i, (wd g (D + 1)).getD 0, g⟩
+  let Γ : Ctx := ⟨S, g, c, A, L, D, l, i, (wd g (D + 1)).getD 0, g, True⟩
   have go : ∀ {body : Stm} {n : Nat}, body.eval S statements (n + 1) 1 g = .ok m → ∀ {no : List Nat} {ok : AccountScan.St → Bool}, ends (foreign c no) statements body ok = true → (∀ j ∈ no, j < c → A j ≠ A i) →
       ∃ s, ok s = true ∧ Inv (foreign c no) Γ s m := fun r _ _ h hn =>
     ends_ok (Γ := Γ) H (fun _ => O) h (fun sd =>
-      { flat := B.flat, walk := B.walked, count := rfl, here := hi, self := fun _ q => (by cases q), no := hn, ours := fun h => (by cases h), alien := fun _ => ⟨v.program, v.known⟩, known := fun _ h => (by cases h),
+      { flat := B.flat, walk := B.walked, count := rfl, here := hi, self := fun _ q => (by cases q), no := fun _ => hn, ours := fun h => (by cases h), alien := fun _ _ => ⟨v.program, v.known⟩, known := fun _ h => (by cases h),
         held := fun _ h => (by cases h), amt := fun x h => (by have h : wd g (D + 1) = some x := h; show x = (wd g (D + 1)).getD 0; rw [h]; rfl), sound := sd }) r
   have low := B.walked.walk.low i hi
   have body : ∀ {no : List Nat} {s : AccountScan.St}, Inv (foreign c no) Γ s m → BodySame g m (A i) (L i) := fun I =>
-    ⟨fun x h1 h2 => I.core.fixed (0, some aLamports) List.mem_cons_self x ⟨_, List.mem_singleton_self _, h1, h2⟩,
-      fun x h1 h2 => I.core.fixed (aLen, none) (List.mem_cons_of_mem _ (List.mem_singleton_self _)) x ⟨_, List.mem_singleton_self _, h1, by
+    ⟨fun x h1 h2 => I.core.fixed trivial (0, some aLamports) List.mem_cons_self x ⟨_, List.mem_singleton_self _, h1, h2⟩,
+      fun x h1 h2 => I.core.fixed trivial (aLen, none) (List.mem_cons_of_mem _ (List.mem_singleton_self _)) x ⟨_, List.mem_singleton_self _, h1, by
         have a4 := aLen_eq; have a5 := aData_eq
         show x.toNat < A i + aLen + (span (L i) - aLen)
         unfold span; omega⟩⟩
   -- A word that is the same number can be read before as it can after.
   have word : ∀ {no : List Nat} {s : AccountScan.St}, Inv (foreign c no) Γ s m → s.lam = .same → wd m (A i + aLamports) = wd g (A i + aLamports) := fun {no s} I e => by
-    have h := I.track.lam
+    have h := (I.track trivial).lam
     rw [e] at h
     have h : num m (A i + aLamports) = num g (A i + aLamports) := h
     have rd := I.core.rd
@@ -176,7 +176,7 @@ theorem left_alone (H : AccountScan.Calls S) (O : OwnersPay S) (B : Began g₀ g
       refine ⟨I.core.flat, body I, ?_⟩
       rcases of_decide_eq_true k with k | k
       · exact .inl (word I k)
-      · have h := I.track.lam
+      · have h := (I.track trivial).lam
         rw [k] at h
         exact .inr ⟨rfl, e, h⟩
     · obtain ⟨s, k, I⟩ := go r b2 (fun j hj _ => by cases List.mem_singleton.1 hj; exact fun h => e h.symm)

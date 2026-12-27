@@ -178,7 +178,7 @@ theorem clean_vault_sol_reserve_accounting_sound (H : AccountScan.Calls S) (B : 
       (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) → ∃ s, ok s = true ∧ s.res.rel N.toNat (reserveOf g (A i)) (reserveOf m (A i)) ∧ s.lam.rel N.toNat (lamportsOf g (A i)) (lamportsOf m (A i)) ∧
         (s.covered = true → N = 0 ∨ Covered S m (A i)) := fun r _ _ _ _ _ _ _ h hs hn hh ha => by
     obtain ⟨s, k, I⟩ := ran H B hi v r h hs hn hh ha
-    exact ⟨s, k, I.track.res, I.track.lam, I.track.covered⟩
+    exact ⟨s, k, (I.track trivial).res, (I.track trivial).lam, (I.track trivial).covered⟩
   have still : ∀ {body : Stm} {n : Nat}, body.eval S statements (n + 1) 1 g = .ok m → ∀ {self : Option Nat} {no : List Nat} {amt : HV} {held : List (Test × Bool)} {fresh : List (Nat × Nat)} {N : UInt64},
       ends (pay c self no amt held fresh) statements body (isQ .same .same) = true → (∀ k, self = some k → k < c ∧ A k = A i) → (∀ j ∈ no, j < c → A j ≠ A i) → (∀ x ∈ held, x.1.val g = some x.2) →
       (∀ x, amt.ok (ctx S g c A L D l i N) g x → x = N) → Untouched g m (A i) := fun r _ _ _ _ _ _ h hs hn hh ha => by

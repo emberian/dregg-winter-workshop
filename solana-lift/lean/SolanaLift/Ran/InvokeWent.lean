@@ -1,4 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Ran.Firm
+import SolanaLift.Ran.InvokeLeft
 import SolanaLift.Ran.InvokeAt
 
 /-!
@@ -59,6 +61,8 @@ structure CameBack (c : Course) (s : VmState) (e : InvokeCtx) (s' : VmState) (ci
   ok : (executeInstrN c.n c.env U callee u).result = .ok ()
   keys : U.keys = c.table.keys
   native : SystemNative U
+  /-- What is executable is given as it is. -/
+  firm : Firm e.txn U
   given_ : ∀ ca ∈ cas, ∃ y, U.accounts[idxOf c.instr ca.indexInCaller]? = some y ∧ Agrees s.mem (hd c.table c.instr ca.indexInCaller) (claimed s.mem ca) y
   /-- A header may be read, all of it. -/
   head : ∀ ca ∈ cas, ∀ k, k < 88 → (memOf (guest s.mem)).rd (.ofNat (hd c.table c.instr ca.indexInCaller + k))
@@ -75,7 +79,8 @@ theorem placed_ (o : c.Older) (l : c.Clean) {s : VmState} {e : InvokeCtx} (A : A
   · show e.features.active _ = _; rw [he]; exact o.vas
   · show e.accMetas[j]?.getD {} = _; rw [he]; exact p1 j hj fj
 
-theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx} (A : At_ c s e) (h : c.handler sysInvoke s e = ⟨.ok (), s', e'⟩) : ∃ ci M keys callee cas U u m', CameBack c s e s' ci M keys callee cas U u m' := by
+/-- **An invocation that came back**, and the accounts that it left: they are the callee's. -/
+theorem came_left (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx} (A : At_ c s e) (h : c.handler sysInvoke s e = ⟨.ok (), s', e'⟩) : ∃ ci M keys callee cas U u m', CameBack c s e s' ci M keys callee cas U u m' ∧ e'.txn.accounts = (after c U callee u).accounts := by
   have P := placed_ o l A
   have L : Lower (seen c s e).memCfg := o.lower
   have flat : Cpi.flatRegions e.regions = true := by obtain ⟨_, _, he⟩ := A.sees; rw [he]; exact (places o l).2.2
@@ -136,6 +141,19 @@ theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx
   obtain ⟨c₃, U, rfl, B, ag⟩ := given_goes (s := seen c s e) P.ix P.older A.one L (hd c.table c.instr) (infos := (s.getReg 2).toNat) ne (fun ca m => by
     obtain ⟨a1, -, ⟨j, -, C⟩, x, hx⟩ := copies ca m
     exact ⟨a1, ⟨j, _, _, C⟩, x, hx⟩) _ _ _ h5
+  have firm : Firm e.txn (traced U callee) := by
+    refine Firm.frame (t := U) ⟨B.size, fun k x y h1 h2 => ?_⟩ rfl
+    by_cases h : ∃ ca ∈ cas, k = idxOf c.instr ca.indexInCaller
+    · obtain ⟨ca, m, rfl⟩ := h
+      obtain ⟨y', hy, -, same⟩ := ag ca m x h1
+      cases h2.symm.trans hy
+      refine ⟨same, fun ex => ?_⟩
+      obtain ⟨_, _, _, a, z, _, ga, hz, nx, -, C⟩ := K.taken.each ca m
+      rw [C.index, (K.allowed.first a (by simpa using Array.mem_of_getElem? ga)).2.2] at h1
+      cases (show e.txn.accounts[a.indexInTxn]? = some z from hz).symm.trans h1
+      rw [nx] at ex; cases ex
+    · cases (h1.symm.trans ((B.rest k h).symm.trans h2) : some x = some y)
+      exact ⟨rfl, fun _ => rfl⟩
   have keptU : Kept_ c U := by
     have g := (given_keeps (r := e.regions) (kept_inv l fun _ _ _ => True) (kept_running l) cas).keep_of_eq h5 ⟨(kept_inv l fun _ _ _ => True).frame e.txn _ rfl rfl rfl A.kept, rfl, ix⟩
     exact g.1
@@ -178,6 +196,10 @@ theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx
     rw [UInt64.toNat_ofNat', UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
     omega
   have back := fun (W : List (Nat × Nat)) due => back_goes (s := zeroed (seen c s e)) (V := (executeInstrN c.n c.env (traced U callee) callee c₃).txn) (H := hd c.table c.instr) (O := fun ic => (acctOf c.table c.instr ic).data.size) (J := J) (infos := (s.getReg 2).toNat) (W := W) (fl := fl) P.ix P.dep P.older L A.one due away _ _ _ w1
+  have acc : x.ctx.txn.accounts = (after c (traced U callee) callee c₃).accounts :=
+    (writes_accounts (after c (traced U callee) callee c₃).accounts cas fl).keep_of_eq w1 (show _ = _ from rfl)
+  have left : e'.txn.accounts = (after c (traced U callee) callee c₃).accounts :=
+    (congrArg (fun q : SysState => q.ctx.txn.accounts) run).symm.trans acc
   -- With everything allowed, for the memory that there is.
   have low : (s.getReg 2).toNat + 56 * (s.getReg 3).toNat ≤ 0x400000000 := K.low
   have fixed := (writes_regs (r := e.regions) (i0 := e.instr) cas fl).keep_of_eq w1 ⟨rfl, rfl⟩
@@ -186,7 +208,7 @@ theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx
     have fr : Cpi.flatRegions x.ctx.regions = true := by rw [show x.ctx.regions = e.regions from fixed.1]; exact flat
     rw [Cpi.push_flat fr] at this
     exact this.symm
-  refine ⟨ci, M, keys, callee, cas, traced U callee, c₃, x.vm.mem, ?_, ⟨fl, _, x, w1, rfl⟩, K, ⟨cas, t₂, fl, _, by rw [pl]; exact h1, by rw [e2]; exact h5, rfl, rfl⟩, went, keptU.1.keys, keptU.1.native, fun ca m => ?_, fun ca m k hk => ?_, by rw [mem]; rfl, fun W all => ?_⟩
+  refine ⟨ci, M, keys, callee, cas, traced U callee, c₃, x.vm.mem, ⟨?_, ⟨fl, _, x, w1, rfl⟩, K, ⟨cas, t₂, fl, _, by rw [pl]; exact h1, by rw [e2]; exact h5, rfl, rfl⟩, went, keptU.1.keys, keptU.1.native, firm, fun ca m => ?_, fun ca m k hk => ?_, by rw [mem]; rfl, fun W all => ?_⟩, left⟩
   · unfold request
     rw [h1]
     dsimp only
@@ -219,5 +241,9 @@ theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx
     have := sw ca m w
     rw [ev] at this; exact this
 
-#assert_std_axioms came_back
+theorem came_back (o : c.Older) (l : c.Clean) {s s' : VmState} {e e' : InvokeCtx} (A : At_ c s e) (h : c.handler sysInvoke s e = ⟨.ok (), s', e'⟩) : ∃ ci M keys callee cas U u m', CameBack c s e s' ci M keys callee cas U u m' := by
+  obtain ⟨ci, M, keys, callee, cas, U, u, m', B, -⟩ := came_left o l A h
+  exact ⟨ci, M, keys, callee, cas, U, u, m', B⟩
+
+#assert_std_axioms came_left came_back
 end SolanaLift.Ran

@@ -238,6 +238,19 @@ def spares (s : St) (aw : List Part) : Bool :=
 def write (P : Asked) (s : St) (hw : List (Nat × Nat)) (aw : List Part) : Option St :=
   if inHeap_ hw && misses P s aw && spares s aw && lengthsStay aw then some (s.after P hw aw) else none
 
+/-- The words that say how much an instruction of the System program moves. -/
+def amounts : List E := [at_ cAmount, at_ cNeed]
+
+/-- The amount in the instruction that is laid out. -/
+def paying : E := .ld .b8 (lit ixData) 4
+
+/-- It is not zero. -/
+def owing (s : St) : Bool := amounts.any fun e => s.held.contains (⟨.eq, paying, e⟩, true) && (s.held.contains (⟨.eq, e, .lit 0⟩, false) || s.held.contains (⟨.ne, e, .lit 0⟩, true))
+
+/-- After an amount was written into the instruction. -/
+def withAmount (s' : St) (w : MemWidth) (p : Nat) (v : E) : St :=
+  if w = .b8 ∧ p = ixData + 4 ∧ v ∈ amounts then { s' with held := (⟨.eq, paying, v⟩, true) :: s'.held } else s'
+
 /-- What is read where `v` was written. -/
 def cellVal (s : St) (w : MemWidth) (v : E) : Option HV :=
   if w = .b8 then abs s v else match abs s v with
@@ -281,10 +294,9 @@ def special (P : Asked) (s : St) (j : Nat) (x : E) (o : Nat) (v : E) : Option St
 
 def store (P : Asked) (s : St) (w : MemWidth) (x : E) (o : Nat) (v : E) : Option St :=
   match abs s x with
-  | some (.lit p) => (write P s [(addr p o, size w)] []).map fun s' =>
-      match cellVal s w v with
+  | some (.lit p) => (write P s [(addr p o, size w)] []).map fun s' => withAmount (match cellVal s w v with
       | some h => { s' with cells := (w, addr p o, h) :: s'.cells }
-      | none => s'
+      | none => s') w (addr p o) v
   | some (.ptr j q) =>
     if Nat.ble o farthest then
       let aw : List Part := [(j, q + o, some (size w))]
@@ -329,8 +341,11 @@ def learnFact (s : St) (t : Test) (b : Bool) : St :=
   | some x, some y => if b = true ∧ x.stable = true ∧ y.stable = true then { s with facts := (t.op, x, y) :: s.facts } else s
   | _, _ => s
 
+/-- The test says that an amount is not zero. -/
+def notNone (t : Test) (b : Bool) : Bool := decide (t.b = .lit 0) && decide (t.a ∈ amounts) && ((decide (t.op = .eq) && !b) || (decide (t.op = .ne) && b))
+
 /-- The tests that a transfer or a bound may need. -/
-def learnHeld (s : St) (t : Test) (b : Bool) : St := if b = true ∧ (t.op = .le ∨ t.op = .lt) then { s with held := (t, b) :: s.held } else s
+def learnHeld (s : St) (t : Test) (b : Bool) : St := if (b = true ∧ (t.op = .le ∨ t.op = .lt)) ∨ notNone t b = true then { s with held := (t, b) :: s.held } else s
 
 /-- Two pointers are not one. -/
 def learnApart (P : Asked) (s : St) (t : Test) (b : Bool) : St :=
@@ -406,6 +421,11 @@ def tokenPart (s : St) (i : Nat) : Option (List Part) :=
   (named s i).bind fun j => if flag s (metasAt + 16 * i + 8) 1 then some [(j, aLamports, some 8), (j, aData, none)]
     else if flag s (metasAt + 16 * i + 8) 0 then some [] else none
 
+/-- The instruction that is laid out has some bytes of data. -/
+def hasData (s : St) : Bool := match cellAt s.cells .b8 (ixAt + 32) with
+  | some (.lit v) => decide (v ≠ 0)
+  | _ => false
+
 def invoked_ (P : Asked) (s : St) (args : List E) : Option St :=
   let look (p : Nat) := cellAt s.cells .b8 p
   match args with
@@ -417,9 +437,10 @@ def invoked_ (P : Asked) (s : St) (args : List E) : Option St :=
           if N = 2 ∧ cellAt s.cells .b4 ixData = some (.low .b4 2) ∧ look (ixAt + 32) = some (.lit 12) then
             -- A transfer.
             (named s 0).bind fun p => (named s 1).bind fun t =>
-              if flag s (metasAt + 8) 1 && flag s (metasAt + 9) 1 && flag s (metasAt + 24) 1 && flag s (metasAt + 25) 0 && distinct P s p t && s.no.contains p then
+              if flag s (metasAt + 8) 1 && flag s (metasAt + 9) 1 && flag s (metasAt + 24) 1 && flag s (metasAt + 25) 0 && distinct P s p t && (s.no.contains p || (!P.ours && owing s)) then
                 let aw : List Part := [(p, aLamports, some 8), (t, aLamports, some 8)]
-                if s.no.contains t then write P s [(infosAt, 112)] aw
+                if s.no.contains t then
+                  if s.no.contains p then write P s [(infosAt, 112)] aw else if misses P s aw then some (s.after P [(infosAt, 112)] aw) else none
                 else if P.self = some t ∧ look (ixData + 4) = some P.amt ∧ s.lam = .same ∧ misses P s aw = true then
                   some { s.after P [(infosAt, 112)] aw with lam := .plus }
                 else none
@@ -432,11 +453,11 @@ def invoked_ (P : Asked) (s : St) (args : List E) : Option St :=
                   if misses P s aw then some (s.after P [(infosAt, 112)] aw) else none
                 else if N = 2 then (named s 1).bind fun p =>
                   let aw : List Part := [(p, aLamports, some 8), (t, aOwner, some (48 + B))]
-                  if flag s (metasAt + 24) 1 && flag s (metasAt + 25) 1 && distinct P s p t && (s.no.contains p || !P.ours) && misses P s aw then some (s.after P [(infosAt, 112)] aw) else none
+                  if flag s (metasAt + 24) 1 && flag s (metasAt + 25) 1 && distinct P s p t && (s.no.contains p || (!P.ours && owing s)) && misses P s aw then some (s.after P [(infosAt, 112)] aw) else none
                 else none
               else none
           else none
-        else if tokenKeys_.any key && tags.any (flag s ixData) then
+        else if (tokenKeys_.any key && tags.any (flag s ixData)) && hasData s then
           ((List.range N.toNat).mapM (tokenPart s)).bind fun l => write P s [(infosAt, 56 * N.toNat)] l.flatten
         else none
       else none
@@ -467,9 +488,15 @@ def lastRefusal : Stm → Nat
   | .refuse r => r
   | _ => 0
 
+/-- The words that a text names a token program's account by. -/
+def tokenNames : List E := [acct 5, acct 6, acct 7, at_ cTokProg]
+
 /-- The statement names the program of account `j` as one of the two token programs. -/
 def namesToken (s : St) (b : Stm) : Option Nat := match b with
-  | .seq (.seq (.st ..) _) (.unless _ (.refuse r)) => [5, 6, 7].find? fun j => decide (b = identifyTokenProgram r (acct j)) && decide (abs s (acct j) = some (.ptr j 0))
+  | .seq (.seq (.st ..) _) (.unless _ (.refuse r)) => tokenNames.findSome? fun e =>
+    if b = identifyTokenProgram r e then match abs s e with
+      | some (.ptr j 0) => some j
+      | _ => none else none
   | _ => none
 
 /-- An account whose owner is found to be another than the watched account's: this statement compares four words. -/

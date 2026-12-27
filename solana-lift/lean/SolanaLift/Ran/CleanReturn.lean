@@ -47,25 +47,23 @@ private theorem return_places (l : Lower σ.memCfg) {a b : UInt64} {n : Nat} (nz
   · cases h
     exact ⟨rfl, j, k, rfl, hj, hk⟩
 
-private theorem writes_same {a : Nat} {xs : List UInt8} {g m : Sbpf.GuestMem}
+private theorem writes_keep {a : Nat} {xs : List UInt8} {g m : Sbpf.GuestMem}
     (F : Flat g) (w : write xs (.ofNat a) g = some m)
     (bounds : a = cRetBuf ∧ xs.length ≤ 8 ∨ a = cRetProg ∧ xs.length = 32) :
-    Vault.Clean.Tag.Same g m := by
-  apply Vault.Clean.Tag.kept F (write_ok F w).1
-  intro p hp x hx
+    Keeps [(cRetBuf, 8), (cRetProg, 32)] g m := by
+  refine (write_ok F w).1.widen fun x hx => ?_
   obtain rfl := List.mem_singleton.mp hx
   rcases bounds with ⟨rfl, le⟩ | ⟨rfl, eq⟩
-  · have := (by decide +kernel : ∀ q ∈ Vault.Clean.Tag.words,
-      q + 8 ≤ cRetBuf ∨ cRetBuf + 8 ≤ q) p hp
-    change p + 8 ≤ cRetBuf ∨ cRetBuf + xs.length ≤ p
+  · refine ⟨_, List.mem_cons_self, Nat.le_refl _, ?_⟩
+    change cRetBuf + xs.length ≤ cRetBuf + 8
     omega
-  · rw [eq]
-    exact (by decide +kernel : ∀ q ∈ Vault.Clean.Tag.words,
-      q + 8 ≤ cRetProg ∨ cRetProg + 32 ≤ q) p hp
+  · refine ⟨_, List.mem_cons_of_mem _ List.mem_cons_self, Nat.le_refl _, ?_⟩
+    change cRetProg + xs.length ≤ cRetProg + 32
+    omega
 
 private theorem returns_at (o : One σ.vm.mem) (l : Lower σ.memCfg) {v w : Nat}
     (h : exec (Svm.Sys.getReturnData (UInt64.ofNat cRetBuf).toNat 8 (UInt64.ofNat cRetProg).toNat v w) σ =
-      (.ok (), σ')) : Vault.Clean.Tag.Same (guest σ.vm.mem) (guest σ'.vm.mem) := by
+      (.ok (), σ')) : Keeps [(cRetBuf, 8), (cRetProg, 32)] (guest σ.vm.mem) (guest σ'.vm.mem) := by
   unfold Svm.Sys.getReturnData at h
   step h with u s₁ e1
   obtain ⟨c, rfl⟩ := charge_ok e1
@@ -85,17 +83,18 @@ private theorem returns_at (o : One σ.vm.mem) (l : Lower σ.memCfg) {v w : Nat}
     obtain ⟨u, o', same⟩ := write_at o l tj sz (by omega)
     rw [← same] at tk
     obtain ⟨u', -, -⟩ := write_at o' l tk (Svm.Pubkey.size_eq rd.programId) (by decide)
-    have f := writes_same (guest_flat o) u (.inl ⟨rfl, by rw [Array.length_toList]; exact Nat.le_trans (Nat.le_of_eq sz) (Nat.min_le_right _ _)⟩)
-    have f' := writes_same f.1 u' (.inr ⟨rfl, by rw [Array.length_toList]; exact Svm.Pubkey.size_eq _⟩)
+    have f := writes_keep (guest_flat o) u (.inl ⟨rfl, by rw [Array.length_toList]; exact Nat.le_trans (Nat.le_of_eq sz) (Nat.min_le_right _ _)⟩)
+    have f' := writes_keep f.flat u' (.inr ⟨rfl, by rw [Array.length_toList]; exact Svm.Pubkey.size_eq _⟩)
     cases h
-    exact ⟨f'.1, fun p hp => (f'.2 p hp).trans (f.2 p hp)⟩
+    exact f.trans f'
   · cases h
-    exact ⟨guest_flat o, fun _ _ => rfl⟩
+    exact .refl (guest_flat o)
 
-theorem returned_frame {c : Course} (o : c.Older) (l : c.Clean) (h : c.Hashed)
+/-- To be told what a callee said writes the two places that the question names. -/
+theorem returned_keeps {c : Course} (o : c.Older) (l : c.Clean) (h : c.Hashed)
     {g m : Sbpf.GuestMem} {r : UInt64}
     (e : c.returned [.ofNat cRetBuf, 8, .ofNat cRetProg] g = some (r, m)) :
-    Vault.Clean.Tag.Same g m := by
+    Flat g ∧ Keeps [(cRetBuf, 8), (cRetProg, 32)] g m := by
   unfold Course.returned at e
   split at e
   · rename_i came
@@ -109,8 +108,19 @@ theorem returned_frame {c : Course} (o : c.Older) (l : c.Clean) (h : c.Hashed)
     rw [args_take s (by decide)] at hv
     simp only [List.take_succ_cons, List.take_zero, List.cons.injEq] at hv
     rw [← hv.1, ← hv.2.1, ← hv.2.2.1] at ran
-    exact returns_at (v := (s.getReg 4).toNat) (w := (s.getReg 5).toNat) (σ := {vm := s, ctx := ctx, memCfg := _}) at_.one o.lower ran
+    exact ⟨guest_flat at_.one, returns_at (v := (s.getReg 4).toNat) (w := (s.getReg 5).toNat) (σ := {vm := s, ctx := ctx, memCfg := _}) at_.one o.lower ran⟩
   · cases e
 
-#assert_std_axioms returned_frame
+theorem returned_frame {c : Course} (o : c.Older) (l : c.Clean) (h : c.Hashed)
+    {g m : Sbpf.GuestMem} {r : UInt64}
+    (e : c.returned [.ofNat cRetBuf, 8, .ofNat cRetProg] g = some (r, m)) :
+    Vault.Clean.Tag.Same g m := by
+  obtain ⟨F, K⟩ := returned_keeps o l h e
+  exact Vault.Clean.Tag.kept F K fun p hp x hx => by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl
+    · exact (by decide +kernel : ∀ q ∈ Vault.Clean.Tag.words, q + 8 ≤ cRetBuf ∨ cRetBuf + 8 ≤ q) p hp
+    · exact (by decide +kernel : ∀ q ∈ Vault.Clean.Tag.words, q + 8 ≤ cRetProg ∨ cRetProg + 32 ≤ q) p hp
+
+#assert_std_axioms returned_keeps returned_frame
 end SolanaLift.Ran

@@ -27,11 +27,12 @@ def HeaderKey (c : Course) (m : Memory) (p : UInt64) : Prop :=
     c.table.keys[idxOf c.instr j]? = some k ∧ p = .ofNat (hd c.table c.instr j + 8) ∧
     Has m (hd c.table c.instr j + 8) k.bytes
 
-theorem header_of_input (o : c.Older) (l : c.Clean) {j : Nat}
+/-- The key of an account is still in its header, when the 32 bytes there are those of the input. -/
+theorem header_same (o : c.Older) (l : c.Clean) {j : Nat}
     (hj : j < c.instr.accounts.size) (fj : Layout.Fresh c.instr j)
     {g : Sbpf.GuestMem} (inputOk : Holds g c.sr.buffer)
-    {m : Memory} {W : List (Nat × Nat)} (frame : Keeps W g (guest m))
-    (away : ∀ i, i < 32 → ¬ In W (UInt64.ofNat (hd c.table c.instr j + 8 + i)).toNat) :
+    {m : Memory} (reads : (memOf (guest m)).rd = (memOf g).rd)
+    (byte : ∀ i, i < 32 → (memOf (guest m)).byte (UInt64.ofNat (hd c.table c.instr j + 8 + i)) = (memOf g).byte (UInt64.ofNat (hd c.table c.instr j + 8 + i))) :
     HeaderKey c m (.ofNat (hd c.table c.instr j + 8)) := by
   obtain ⟨pk, b⟩ := c.buffer_is o l
   obtain ⟨a, k, ha, hk, -⟩ := account_there l hj
@@ -46,10 +47,18 @@ theorem header_of_input (o : c.Older) (l : c.Clean) {j : Nat}
   intro i hi
   have ⟨val, rd⟩ := inputOk (near c.table c.instr j + 8 + i) (by have := seg.fits; omega)
   change (memOf (guest m)).rd _ ∧ (memOf (guest m)).byte _ = _
-  rw [frame.rd, frame.byte _ (away i (by rwa [Pubkey.size_eq] at hi))]
+  rw [reads, byte i (by rwa [Pubkey.size_eq] at hi)]
   rw [show hd c.table c.instr j + 8 + i = input + (near c.table c.instr j + 8 + i) by
     unfold hd input; omega]
   exact ⟨rd, val.trans (seg.get i hi)⟩
+
+theorem header_of_input (o : c.Older) (l : c.Clean) {j : Nat}
+    (hj : j < c.instr.accounts.size) (fj : Layout.Fresh c.instr j)
+    {g : Sbpf.GuestMem} (inputOk : Holds g c.sr.buffer)
+    {m : Memory} {W : List (Nat × Nat)} (frame : Keeps W g (guest m))
+    (away : ∀ i, i < 32 → ¬ In W (UInt64.ofNat (hd c.table c.instr j + 8 + i)).toNat) :
+    HeaderKey c m (.ofNat (hd c.table c.instr j + 8)) :=
+  header_same o l hj fj inputOk frame.rd fun i hi => frame.byte _ (away i hi)
 
 theorem header_difference (l : c.Clean) {m : Memory} {p q : UInt64}
     (a : HeaderKey c m p) (b : HeaderKey c m q) (ne : p ≠ q) :
@@ -226,6 +235,6 @@ theorem careful_of_headers (o : c.Older) (l : c.Clean) (decoded : ∀ r, c.env.s
     exact data s e cm _ lt (back.asked.allowed.writes a mem wa) x (by rw [idx]; exact hx)
 
 #assert_std_axioms asks_of_handler same_callee
-#assert_std_axioms header_of_input laid_create laid_token decoded_hash
+#assert_std_axioms header_same header_of_input laid_create laid_token decoded_hash
 #assert_std_axioms header_difference distinct_of_headers laid_transfer laid_single careful_of_headers
 end SolanaLift.Ran

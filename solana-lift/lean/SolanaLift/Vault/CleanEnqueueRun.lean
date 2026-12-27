@@ -281,7 +281,7 @@ private theorem remember_ok {Γ : Ctx} {P : AccountScan.Asked} {s : AccountScan.
     unfold Readable
     rw [I.core.rd]
     exact (load_some F.flat hx).1
-  refine ⟨⟨{ I.core with cells := ?_, puts := ?_ }, ⟨I.track.res, I.track.lam, I.track.zero, I.track.covered⟩⟩, readable⟩
+  refine ⟨⟨{ I.core with cells := ?_, puts := ?_ }, fun on => ⟨(I.track on).res, (I.track on).lam, (I.track on).zero, (I.track on).covered⟩⟩, readable⟩
   · intro w p h mem
     rcases List.mem_append.mp mem with mem | mem
     · obtain ⟨j, hj, e⟩ := List.mem_map.mp mem

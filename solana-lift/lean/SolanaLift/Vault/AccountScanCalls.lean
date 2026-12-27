@@ -74,11 +74,11 @@ theorem apart_of (F : Fits P Γ) {j k : Nat} (hj : j < Γ.c) (hk : k < Γ.c) (ne
 theorem place_word (j o k : Nat) : place Γ (j, o, some k) = (Γ.A j + o, k) := rfl
 
 /-- The owner of the watched account is watched. -/
-theorem owner_fixed (F : Fits P Γ) (C : Core P Γ s m) {j : Nat} (hj : j < 4) : wd m (Γ.A Γ.i + (aOwner + 8 * j)) = wd Γ.g (Γ.A Γ.i + (aOwner + 8 * j)) := by
+theorem owner_fixed (F : Fits P Γ) (C : Core P Γ s m) (on : Γ.on) {j : Nat} (hj : j < 4) : wd m (Γ.A Γ.i + (aOwner + 8 * j)) = wd Γ.g (Γ.A Γ.i + (aOwner + 8 * j)) := by
   have sd := F.sound
   simp only [Asked.sound, Bool.and_eq_true] at sd
   have a := aOwner_eq; have b := least_eq
-  exact has_ok F C sd.1.1.1.1.1.2 (by omega) (by omega) (by omega)
+  exact has_ok F C on sd.1.1.1.1.1.2 (by omega) (by omega) (by omega)
 
 theorem token_ok_ (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {N : Nat} {l : List (List Part)} (hN : N ≤ 4) {k : List UInt64} (hk : k ∈ Crossing.tokenKeys) {q : Nat}
     (w0 : Says m .b8 ixAt (.ofNat q)) (wk : ∀ j, j < 4 → Says m .b8 (q + 8 * j) (k.getD j 0)) (w1 : Says m .b8 (ixAt + 8) (.ofNat metasAt)) (w2 : Says m .b8 (ixAt + 16) (.ofNat N)) (w3 : Says m .b8 (ixAt + 24) (.ofNat ixData))
@@ -155,10 +155,11 @@ theorem token_ok_ (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {N : Nat} 
         simp only [place, span]; omega
     · cases hw
 
-theorem transfer_ok_ (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {p t : Nat} {q : Nat} (w0 : Says m .b8 ixAt (.ofNat q)) (wk : ∀ j, j < 4 → Says m .b8 (q + 8 * j) 0) (w1 : Says m .b8 (ixAt + 8) (.ofNat metasAt))
+theorem transfer_ok_ (F : Fits P Γ) (H : Calls Γ.S) (O : P.ours = false → OwnersPay Γ.S) (I : Inv P Γ s m) {p t : Nat} {q : Nat} (w0 : Says m .b8 ixAt (.ofNat q)) (wk : ∀ j, j < 4 → Says m .b8 (q + 8 * j) 0) (w1 : Says m .b8 (ixAt + 8) (.ofNat metasAt))
     (w2 : Says m .b8 (ixAt + 16) 2) (w3 : Says m .b8 (ixAt + 24) (.ofNat ixData)) (w4 : Says m .b8 (ixAt + 32) 12) (wt : Says m .b4 ixData 2) (lp : LaidOut Γ m 0 p) (lt : LaidOut Γ m 1 t)
-    (f1 : Says m .b1 (metasAt + 8) 1) (f2 : Says m .b1 (metasAt + 9) 1) (f3 : Says m .b1 (metasAt + 24) 1) (f4 : Says m .b1 (metasAt + 25) 0) (ne : Γ.A p ≠ Γ.A t) 
-    (h : (if s.no.contains t then write P s [(infosAt, 112)] [(p, aLamports, some 8), (t, aLamports, some 8)]
+    (f1 : Says m .b1 (metasAt + 8) 1) (f2 : Says m .b1 (metasAt + 9) 1) (f3 : Says m .b1 (metasAt + 24) 1) (f4 : Says m .b1 (metasAt + 25) 0) (ne : Γ.A p ≠ Γ.A t) (pays : s.no.contains p = true ∨ P.ours = false)
+    (h : (if s.no.contains t then (if s.no.contains p then write P s [(infosAt, 112)] [(p, aLamports, some 8), (t, aLamports, some 8)]
+            else if misses P s [(p, aLamports, some 8), (t, aLamports, some 8)] then some (s.after P [(infosAt, 112)] [(p, aLamports, some 8), (t, aLamports, some 8)]) else none)
           else if P.self = some t ∧ cellAt s.cells .b8 (ixData + 4) = some P.amt ∧ s.lam = .same ∧ misses P s [(p, aLamports, some 8), (t, aLamports, some 8)] = true then
             some { s.after P [(infosAt, 112)] [(p, aLamports, some 8), (t, aLamports, some 8)] with lam := .plus } else none) = some s')
     {sg kk : UInt64} (run : Γ.S sysInvoke [.ofNat ixAt, .ofNat infosAt, 2, sg, kk] m = some (0, m')) : Inv P Γ s' m' := by
@@ -177,13 +178,40 @@ theorem transfer_ok_ (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {p t : 
     · exact lp.lt
     · exact lt.lt
   split at h
-  · exact (write_ok F I h lt_ K).1
+  · rename_i nt
+    split at h
+    · exact (write_ok F I h lt_ K).1
+    rename_i np
+    split at h
+    rotate_left
+    · cases h
+    rename_i ms
+    cases h
+    have ou := pays.resolve_left np
+    have W : Writes Γ [(infosAt, 112)] [(p, aLamports, some 8), (t, aLamports, some 8)] m m' := ⟨K, by decide +kernel, fun j o n hm => ⟨lt_ _ _ _ hm, (misses_ok ms hm).1, (misses_ok ms hm).2.1⟩⟩
+    refine ⟨C.missed F W ms (same_lengths F C W rfl), fun on => (I.track on).same ?_ ?_ rfl rfl rfl rfl⟩
+    · exact W.word F C F.here .b8 (by decide) fun k o' n' hk => by
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hk
+        rcases hk with e | e <;> cases e <;> exact .inr (by decide)
+    · have nt := C.no on _ (List.contains_iff_mem.mp nt) lt.lt
+      by_cases e : Γ.A p = Γ.A Γ.i
+      · by_cases y0 : y = 0
+        · rw [← e, m1, m5, y0, UInt64.sub_zero]
+        · have z := (O ou).transfer C.flat ⟨by decide, by decide⟩ ⟨⟨q, w0, wk⟩, w1, w2, w3, w4⟩ (nm lp f1 f2) (nm lt f3 f4) (apart_of F lp.lt lt.lt ne) wt sy run y0
+          refine absurd (fun j hj => ?_) ((F.alien ou on).2 [0, 0, 0, 0] List.mem_cons_self)
+          rw [← owner_fixed F C on hj, ← e, z j hj]
+          rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl
+      · exact W.word F C F.here .b8 (by decide) fun k o' n' hk => by
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at hk
+          rcases hk with e' | e' <;> cases e'
+          · exact .inl fun h => e h.symm
+          · exact .inl nt.symm
   · split at h
     · rename_i q
       cases h
       obtain ⟨se, am, ls, ms⟩ := q
       have W : Writes Γ [(infosAt, 112)] [(p, aLamports, some 8), (t, aLamports, some 8)] m m' := ⟨K, by decide +kernel, fun j o n hm => ⟨lt_ _ _ _ hm, (misses_ok ms hm).1, (misses_ok ms hm).2.1⟩⟩
-      obtain ⟨-, se⟩ := F.self _ se
+      obtain ⟨on, -, se⟩ := F.self _ se
       have rs : wd m' (Γ.A Γ.i + resAt) = wd m (Γ.A Γ.i + resAt) := W.word F C F.here .b8 (by decide) fun k o' n' hk => by
         simp only [List.mem_cons, List.not_mem_nil, or_false] at hk
         rcases hk with e | e <;> cases e <;> exact .inr (by decide)
@@ -192,13 +220,13 @@ theorem transfer_ok_ (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {p t : 
       have yn : y = Γ.n := by
         obtain ⟨z, hz⟩ := C.cell_there am
         rw [← sy z hz]; exact F.amt z (HV.ok_stable stable (C.cell am hz))
-      have T := I.track
+      have T := I.track on
       have tl := T.lam
       rw [ls] at tl
       have tl : num m (Γ.A Γ.i + aLamports) = num Γ.g (Γ.A Γ.i + aLamports) := tl
       have now : num m' (Γ.A Γ.i + aLamports) = num m (Γ.A Γ.i + aLamports) + Γ.n.toNat := by
         rw [← se, num_of m2, num_of m6, UInt64.toNat_add, yn]; rw [yn] at m4; omega
-      refine ⟨{ C.missed F W ms (same_lengths F C W rfl) with }, ⟨by show Q.rel _ _ _ s.res; rw [rn]; exact T.res, ?_, T.zero, fun h => (T.covered h).imp id fun ⟨per, h1, h2⟩ => ⟨per, h1, by rw [rn, now]; omega⟩⟩⟩
+      refine ⟨{ C.missed F W ms (same_lengths F C W rfl) with }, fun _ => ⟨by show Q.rel _ _ _ s.res; rw [rn]; exact T.res, ?_, T.zero, fun h => (T.covered h).imp id fun ⟨per, h1, h2⟩ => ⟨per, h1, by rw [rn, now]; omega⟩⟩⟩
       show _ = _ + _
       rw [now, tl]
     · cases h
@@ -206,16 +234,15 @@ theorem transfer_ok_ (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {p t : 
 /-- The accounts that a creation writes, for one that is not the watched account. -/
 theorem made_ok (F : Fits P Γ) (I : Inv P Γ s m) {hw : List (Nat × Nat)} {aw : List Part} {t B : Nat} (tc : t < Γ.c) (nt : t ∈ s.no) (hh : inHeap_ hw = true) (lt : ∀ j o n, (j, o, n) ∈ aw → j < Γ.c)
     (K : Keeps (hw ++ aw.map (place Γ)) m m') (ms : misses P s aw = true) (small : B ≤ growth) {sp : UInt64} (hs : wd m' (Γ.A t + aLen) = some sp) (hB : sp.toNat ≤ B)
-    (rest : ∀ j o n, (j, o, n) ∈ aw → j = t ∨ (o = aLamports ∧ n = some 8)) (lam : num m' (Γ.A Γ.i + aLamports) = num m (Γ.A Γ.i + aLamports)) : Inv P Γ (s.after P hw aw) m' := by
+    (rest : ∀ j o n, (j, o, n) ∈ aw → j = t ∨ (o = aLamports ∧ n = some 8)) (lam : Γ.on → num m' (Γ.A Γ.i + aLamports) = num m (Γ.A Γ.i + aLamports)) : Inv P Γ (s.after P hw aw) m' := by
   have C := I.core
   have W : Writes Γ hw aw m m' := ⟨K, hh, fun j o n hm => ⟨lt _ _ _ hm, (misses_ok ms hm).1, (misses_ok ms hm).2.1⟩⟩
-  have nt := C.no _ nt tc
-  have rs : wd m' (Γ.A Γ.i + resAt) = wd m (Γ.A Γ.i + resAt) := W.word F C F.here .b8 (by decide) fun k o' n' hk => by
+  have rs : Γ.on → wd m' (Γ.A Γ.i + resAt) = wd m (Γ.A Γ.i + resAt) := fun on => W.word F C F.here .b8 (by decide) fun k o' n' hk => by
     rcases rest _ _ _ hk with rfl | ⟨rfl, rfl⟩
-    · exact .inl nt.symm
+    · exact .inl (C.no on _ nt tc).symm
     · exact .inr (by decide)
-  have rn : num m' (Γ.A Γ.i + resAt) = num m (Γ.A Γ.i + resAt) := by unfold num; rw [rs]
-  refine ⟨C.missed F W ms fun j hj x hx => ?_, ⟨by show Q.rel _ _ _ s.res; rw [rn]; exact I.track.res, by show Q.rel _ _ _ s.lam; rw [lam]; exact I.track.lam, I.track.zero, fun h => (I.track.covered h).imp id fun ⟨per, h1, h2⟩ => ⟨per, h1, by rw [rn, lam]; exact h2⟩⟩⟩
+  have rn : Γ.on → num m' (Γ.A Γ.i + resAt) = num m (Γ.A Γ.i + resAt) := fun on => by unfold num; rw [rs on]
+  refine ⟨C.missed F W ms fun j hj x hx => ?_, fun on => ⟨by show Q.rel _ _ _ s.res; rw [rn on]; exact (I.track on).res, by show Q.rel _ _ _ s.lam; rw [lam on]; exact (I.track on).lam, (I.track on).zero, fun h => ((I.track on).covered h).imp id fun ⟨per, h1, h2⟩ => ⟨per, h1, by rw [rn on, lam on]; exact h2⟩⟩⟩
   by_cases e : Γ.A j = Γ.A t
   · rw [e, hs] at hx; cases hx; omega
   · refine C.ext j hj x ?_
@@ -279,12 +306,12 @@ theorem invoked_ok (F : Fits P Γ) (H : Calls Γ.S) (O : P.ours = false → Owne
       rotate_left
       · cases h
       rename_i f
-      simp only [Bool.and_eq_true, List.contains_iff_mem] at f
+      simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at f
       obtain ⟨⟨⟨⟨⟨f1, f2⟩, f3⟩, f4⟩, f5⟩, f6⟩ := f
       have lp := named_ok C hp'
       have lt := named_ok C ht'
-      exact transfer_ok_ F H I w0 wk w1 w2 w3 (C.says t3) (fun x l => (C.cell t2 l).trans low_tag2) lp lt (by have := flag_says C f1; rwa [low_byte1] at this) (by have := flag_says C f2; rwa [low_byte1] at this)
-        (by have := flag_says C f3; rwa [low_byte1] at this) (by have := flag_says C f4; rwa [low_byte0] at this) (distinct_ok F C lp.lt lt.lt f5) h run
+      exact transfer_ok_ F H O I w0 wk w1 w2 w3 (C.says t3) (fun x l => (C.cell t2 l).trans low_tag2) lp lt (by have := flag_says C f1; rwa [low_byte1] at this) (by have := flag_says C f2; rwa [low_byte1] at this)
+        (by have := flag_says C f3; rwa [low_byte1] at this) (by have := flag_says C f4; rwa [low_byte0] at this) (distinct_ok F C lp.lt lt.lt f5) (f6.imp id And.left) h run
     · split at h
       rotate_left
       · cases h
@@ -328,7 +355,8 @@ theorem invoked_ok (F : Fits P Γ) (H : Calls Γ.S) (O : P.ours = false → Owne
           rcases hw with rfl | rfl
           · exact ⟨_, List.mem_cons_self, Nat.le_refl _, Nat.le_refl _⟩
           · exact ⟨_, List.mem_cons_of_mem _ (List.mem_singleton_self _), Nat.le_refl _, by simp only [place]; omega⟩
-        · have ne := C.no _ f3 lt.lt
+        · intro on
+          have ne := C.no on _ f3 lt.lt
           unfold num
           rw [K.wd C.flat (by have := F.small F.here; omega) fun w hw => ?_]
           simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
@@ -370,16 +398,17 @@ theorem invoked_ok (F : Fits P Γ) (H : Calls Γ.S) (O : P.ours = false → Owne
           rcases hm with e | e <;> cases e
           · exact .inr ⟨rfl, rfl⟩
           · exact .inl rfl
-        · by_cases e : Γ.A p = Γ.A Γ.i
-          · rcases g4 with g4 | g4
-            · exact absurd e (C.no _ g4 lp.lt)
+        · intro on
+          by_cases e : Γ.A p = Γ.A Γ.i
+          · rcases g4 with g4 | ⟨g4, -⟩
+            · exact absurd e (C.no on _ g4 lp.lt)
             · by_cases n0 : n = 0
               · rw [← e, num_of m1, num_of m5, n0, UInt64.sub_zero]
-              · have z := O g4 C.flat ⟨by decide, by decide⟩ T nt np ap wt sn run n0
-                refine absurd (fun j hj => ?_) ((F.alien g4).2 [0, 0, 0, 0] List.mem_cons_self)
-                rw [← owner_fixed F C hj, ← e, z j hj]
+              · have z := (O g4).create C.flat ⟨by decide, by decide⟩ T nt np ap wt sn run n0
+                refine absurd (fun j hj => ?_) ((F.alien g4 on).2 [0, 0, 0, 0] List.mem_cons_self)
+                rw [← owner_fixed F C on hj, ← e, z j hj]
                 rcases (by omega : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3) with rfl | rfl | rfl | rfl <;> rfl
-          · have ne := C.no _ f3 lt.lt
+          · have ne := C.no on _ f3 lt.lt
             unfold num
             rw [K.wd C.flat (by have := F.small F.here; omega) fun w hw => ?_]
             simp only [List.mem_cons, List.not_mem_nil, or_false] at hw
@@ -393,8 +422,9 @@ theorem invoked_ok (F : Fits P Γ) (H : Calls Γ.S) (O : P.ours = false → Owne
     · cases h
     rename_i ky
     simp only [Bool.and_eq_true] at ky
-    obtain ⟨key, hk, ky⟩ := List.any_eq_true.1 ky.1
-    obtain ⟨tg, ht, fl⟩ := List.any_eq_true.1 (by assumption : _ ∧ _).2
+    obtain ⟨⟨ky, tg_⟩, -⟩ := ky
+    obtain ⟨key, hk, ky⟩ := List.any_eq_true.1 ky
+    obtain ⟨tg, ht, fl⟩ := List.any_eq_true.1 tg_
     obtain ⟨l, hl, h⟩ := Option.bind_eq_some_iff.1 h
     have wk : ∀ j, j < 4 → Says m .b8 (q.toNat + 8 * j) (key.getD j 0) := fun j hj => C.says (of_decide_eq_true (List.all_eq_true.mp ky j (List.mem_range.2 hj)))
     have en : UInt64.ofNat N.toNat = N := UInt64.ofNat_toNat
@@ -512,7 +542,7 @@ theorem need_same {S : Runtime} {r : Nat} : ∀ {ts : List Test}, (need r ts).ev
 
 theorem quarter {i : Nat} (h : i < 4) : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 := by omega
 
-theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : alien P s b = some j) (r : b.eval Γ.S fs (k + 1) d m = .ok m') : m' = m ∧ Γ.A j ≠ Γ.A Γ.i := by
+theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : alien P s b = some j) (r : b.eval Γ.S fs (k + 1) d m = .ok m') : m' = m ∧ (Γ.on → Γ.A j ≠ Γ.A Γ.i) := by
   have C := I.core
   unfold alien at h
   split at h
@@ -536,10 +566,10 @@ theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : ali
       · rename_i z
         cases h
         subst z
-        intro a
-        refine (F.alien ou).1 fun i hi => ?_
+        intro on a
+        refine (F.alien ou on).1 fun i hi => ?_
         obtain ⟨v, h1, h2⟩ := w i hi
-        exact ⟨v, by rw [← owner_fixed F C hi, ← a]; exact (own hi h1).2, prog_word F C q hi h2⟩
+        exact ⟨v, by rw [← owner_fixed F C on hi, ← a]; exact (own hi h1).2, prog_word F C q hi h2⟩
       · cases h
     · rename_i k q
       split at h
@@ -547,10 +577,10 @@ theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : ali
         cases h
         obtain ⟨rfl, tk⟩ := z
         obtain ⟨hk, key, mem, ks⟩ := C.toks _ (List.contains_iff_mem.mp tk)
-        intro a
-        refine (F.alien ou).2 key (List.mem_cons_of_mem _ mem) fun i hi => ?_
+        intro on a
+        refine (F.alien ou on).2 key (List.mem_cons_of_mem _ mem) fun i hi => ?_
         obtain ⟨v, h1, h2⟩ := w i hi
-        rw [← owner_fixed F C hi, ← a, (own hi h1).2, ← ks i hi]
+        rw [← owner_fixed F C on hi, ← a, (own hi h1).2, ← ks i hi]
         have a1 := aKey_eq; have a2 := aOwner_eq
         obtain ⟨p, vp, h2⟩ := Option.bind_eq_some_iff.1 (show (y.val m').bind (fun a => m'.load .b8 (a + off (.ofNat (aKey + 8 * i)))) = some v from h2)
         obtain ⟨-, -, rfl⟩ := abs_ok F C q vp
@@ -575,8 +605,8 @@ theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : ali
     cases h
     rw [e] at r
     obtain ⟨rfl, w⟩ := zeros_held r
-    refine ⟨rfl, fun a => (F.alien ou).2 _ List.mem_cons_self fun i hi => ?_⟩
-    rw [← owner_fixed F C hi, ← a, (own hi (w i hi)).2]
+    refine ⟨rfl, fun on a => (F.alien ou on).2 _ List.mem_cons_self fun i hi => ?_⟩
+    rw [← owner_fixed F C on hi, ← a, (own hi (w i hi)).2]
     rcases quarter hi with rfl | rfl | rfl | rfl <;> rfl
   · rename_i x ox y oy _
     split at h
@@ -593,7 +623,7 @@ theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : ali
     obtain ⟨rfl, own⟩ := ownerOf_ok F C hj
     obtain ⟨e, q, rfl⟩ := e
     rw [e] at r
-    refine ⟨need_same r, fun a => ?_⟩
+    refine ⟨need_same r, fun on a => ?_⟩
     obtain ⟨t, ht, tv⟩ := need_held r
     obtain ⟨⟨w, o⟩, hp, rfl⟩ := List.mem_map.1 ht
     obtain ⟨i, hi, he⟩ : ∃ i, i < 4 ∧ (w, o) = (MemWidth.b8, 8 * i) := by
@@ -603,7 +633,7 @@ theorem alien_ok (F : Fits P Γ) (I : Inv P Γ s m) {b : Stm} {j : Nat} (h : ali
     cases he
     obtain ⟨u, v, hu, hv, ne⟩ := ne_held tv
     have h1 := (own hi hu).2
-    rw [a, owner_fixed F C hi, F.ours ou i hi, prog_word F C q hi hv] at h1
+    rw [a, owner_fixed F C on hi, F.ours ou i hi, prog_word F C q hi hv] at h1
     exact ne (Option.some.inj h1).symm
   · cases h
 
@@ -636,18 +666,18 @@ theorem xors {a b c e : UInt64} (h : a ||| b ||| c ||| e = 0) : a = 0 ∧ b = 0 
   obtain ⟨h1, h2⟩ := go h
   exact ⟨h1, h2, h3, h4⟩
 
-theorem names_ok (F : Fits P Γ) (C : Core P Γ s m) {r j : Nat} (j7 : j ≤ 7) (ha : abs s (acct j) = some (.ptr j 0)) (e : (identifyTokenProgram r (acct j)).eval Γ.S fs (k + 1) d m = .ok m') :
+theorem names_ok (F : Fits P Γ) (C : Core P Γ s m) {r j q : Nat} (q8 : q + 8 ≤ cWhich ∨ cWhich + 8 ≤ q) (qi : q + 8 ≤ input) (ha : abs s (at_ q) = some (.ptr j 0)) (e : (identifyTokenProgram r (at_ q)).eval Γ.S fs (k + 1) d m = .ok m') :
     j < Γ.c ∧ Keeps [(cWhich, 8)] m m' ∧ ∃ key ∈ Crossing.tokenKeys, ∀ i, i < 4 → wd m (Γ.A j + (aKey + 8 * i)) = some (key.getD i 0) := by
-  obtain ⟨m3, e, e4⟩ := Res.bind_ok (show ((identifyTokenProgram r (acct j)).eval Γ.S fs (k + 1) d m) = _ from e)
+  obtain ⟨m3, e, e4⟩ := Res.bind_ok (show ((identifyTokenProgram r (at_ q)).eval Γ.S fs (k + 1) d m) = _ from e)
   obtain ⟨m1, e1, e⟩ := Res.bind_ok e
   obtain ⟨m2, e2, e3⟩ := Res.bind_ok e
   obtain ⟨t4, rfl⟩ := must_ok e4
   obtain ⟨v, hv, w1, K1⟩ := put_word (by decide) C.flat e1
   cases hv
-  let q (key : List UInt64) : Test := ne (.bin .or (.bin .or (.bin .or (.bin .xor (w8 (acct j) (aKey + 8 * 0)) (.lit (key.getD 0 0))) (.bin .xor (w8 (acct j) (aKey + 8 * 1)) (.lit (key.getD 1 0))))
-    (.bin .xor (w8 (acct j) (aKey + 8 * 2)) (.lit (key.getD 2 0)))) (.bin .xor (w8 (acct j) (aKey + 8 * 3)) (.lit (key.getD 3 0)))) 0
+  let asks (key : List UInt64) : Test := ne (.bin .or (.bin .or (.bin .or (.bin .xor (w8 (at_ q) (aKey + 8 * 0)) (.lit (key.getD 0 0))) (.bin .xor (w8 (at_ q) (aKey + 8 * 1)) (.lit (key.getD 1 0))))
+    (.bin .xor (w8 (at_ q) (aKey + 8 * 2)) (.lit (key.getD 2 0)))) (.bin .xor (w8 (at_ q) (aKey + 8 * 3)) (.lit (key.getD 3 0)))) 0
   -- The test finds a key.
-  have found : ∀ {key : List UInt64} {u : GuestMem}, Keeps [(cWhich, 8)] m u → (q key).val u = some false → j < Γ.c ∧ ∀ i, i < 4 → wd m (Γ.A j + (aKey + 8 * i)) = some (key.getD i 0) := fun {key u} K h => by
+  have found : ∀ {key : List UInt64} {u : GuestMem}, Keeps [(cWhich, 8)] m u → (asks key).val u = some false → j < Γ.c ∧ ∀ i, i < 4 → wd m (Γ.A j + (aKey + 8 * i)) = some (key.getD i 0) := fun {key u} K h => by
     obtain ⟨z, hz, h0⟩ := ne_false h
     cases h0
     obtain ⟨a, x3, hy, h3, e⟩ := E.bin_some hz
@@ -655,18 +685,15 @@ theorem names_ok (F : Fits P Γ) (C : Core P Γ s m) {r j : Nat} (j7 : j ≤ 7) 
     obtain ⟨x0, x1, h0, h1, e''⟩ := E.bin_some hw
     subst e' e''
     obtain ⟨z0, z1, z2, z3⟩ := xors e.symm
-    have one : ∀ {i : Nat} {x : UInt64}, i < 4 → (E.bin .xor (w8 (acct j) (aKey + 8 * i)) (.lit (key.getD i 0))).val u = some x → x = 0 → j < Γ.c ∧ wd m (Γ.A j + (aKey + 8 * i)) = some (key.getD i 0) := fun {i x} hi h x0 => by
+    have one : ∀ {i : Nat} {x : UInt64}, i < 4 → (E.bin .xor (w8 (at_ q) (aKey + 8 * i)) (.lit (key.getD i 0))).val u = some x → x = 0 → j < Γ.c ∧ wd m (Γ.A j + (aKey + 8 * i)) = some (key.getD i 0) := fun {i x} hi h x0 => by
       obtain ⟨y, b, hy, hb, rfl⟩ := E.bin_some h
       cases hb
       have a1 := aKey_eq
-      obtain ⟨p, vp, hy⟩ := Option.bind_eq_some_iff.1 (show ((acct j).val u).bind (fun a => u.load .b8 (a + off (.ofNat (aKey + 8 * i)))) = some y from hy)
-      have same : (acct j).val u = (acct j).val m := by
-        have : table = 12884901920 := rfl
-        have : cWhich = heap + 4424 := rfl
-        have : heap = 12884901888 := rfl
-        unfold acct
+      obtain ⟨p, vp, hy⟩ := Option.bind_eq_some_iff.1 (show ((at_ q).val u).bind (fun a => u.load .b8 (a + off (.ofNat (aKey + 8 * i)))) = some y from hy)
+      have same : (at_ q).val u = (at_ q).val m := by
+        have := input_eq
         rw [at_val, at_val]
-        exact K.wd C.flat (by omega) fun w hw => by cases List.mem_singleton.1 hw; exact .inl (by simp only; omega)
+        exact K.wd C.flat (by omega) fun w hw => by cases List.mem_singleton.1 hw; exact q8.imp id id
       rw [same] at vp
       obtain ⟨hj, -, rfl⟩ := abs_ok F C ha vp
       rw [ofNat_off _ (by omega), Nat.add_zero] at hy
@@ -685,12 +712,12 @@ theorem names_ok (F : Fits P Γ) (C : Core P Γ s m) {r j : Nat} (j7 : j ≤ 7) 
     · exact (one (by decide) h1 z1).2
     · exact (one (by decide) h2 z2).2
     · exact (one (by decide) h3 z3).2
-  have step : ∀ {key : List UInt64} {n : UInt64} {u u' : GuestMem}, Keeps [(cWhich, 8)] m u → (Stm.unless (q key) (put cWhich (.lit n))).eval Γ.S fs (k + 1) d u = .ok u' →
+  have step : ∀ {key : List UInt64} {n : UInt64} {u u' : GuestMem}, Keeps [(cWhich, 8)] m u → (Stm.unless (asks key) (put cWhich (.lit n))).eval Γ.S fs (k + 1) d u = .ok u' →
       Keeps [(cWhich, 8)] m u' ∧ ((u' = u) ∨ (j < Γ.c ∧ ∀ i, i < 4 → wd m (Γ.A j + (aKey + 8 * i)) = some (key.getD i 0))) := fun K h => by
-    rcases unless_ok h with ⟨-, rfl⟩ | ⟨q, h⟩
+    rcases unless_ok h with ⟨-, rfl⟩ | ⟨z, h⟩
     · exact ⟨K, .inl rfl⟩
     · obtain ⟨-, -, -, K'⟩ := put_word (by decide) K.flat h
-      exact ⟨K.trans K', .inr (found K q)⟩
+      exact ⟨K.trans K', .inr (found K z)⟩
   obtain ⟨K2, a⟩ := step (key := Crossing.tokenKeys.getD 0 []) K1 e2
   obtain ⟨K3, b⟩ := step (key := Crossing.tokenKeys.getD 1 []) K2 e3
   rcases a with rfl | ⟨hj, a⟩
@@ -715,7 +742,7 @@ theorem whole_ok (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {b : Stm} {
       obtain ⟨s₁, hs, rfl⟩ := Option.map_eq_some_iff.1 h
       have I₁ := foot_ok F H I hs e
       obtain ⟨per, hp, R⟩ := rent_ok H.tidy.tidy I.core.flat e
-      refine ⟨_, rfl, { I₁.core with cells := fun w p h' hm => ?_ }, ⟨I₁.track.res, I₁.track.lam, I₁.track.zero, I₁.track.covered⟩⟩
+      refine ⟨_, rfl, { I₁.core with cells := fun w p h' hm => ?_ }, fun on => ⟨(I₁.track on).res, (I₁.track on).lam, (I₁.track on).zero, (I₁.track on).covered⟩⟩
       rcases List.mem_cons.1 hm with q | hm
       · cases q; exact ⟨by decide, per, hp, R⟩
       · exact I₁.core.cells _ _ _ hm
@@ -725,13 +752,27 @@ theorem whole_ok (F : Fits P Γ) (H : Calls Γ.S) (I : Inv P Γ s m) {b : Stm} {
       obtain ⟨s₁, hs, rfl⟩ := Option.map_eq_some_iff.1 h
       unfold namesToken at hj
       split at hj
-      · have q := List.find?_some hj
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at q
-        obtain ⟨q1, q2⟩ := q
+      · obtain ⟨x, hx, hj⟩ := List.exists_of_findSome?_eq_some hj
+        split at hj
+        rotate_left
+        · cases hj
+        rename_i q1
+        split at hj
+        rotate_left
+        · cases hj
+        rename_i j' q2
+        cases hj
+        obtain ⟨p, rfl, p1, p2⟩ : ∃ p, x = at_ p ∧ (p + 8 ≤ cWhich ∨ cWhich + 8 ≤ p) ∧ p + 8 ≤ input := by
+          simp only [tokenNames, List.mem_cons, List.not_mem_nil, or_false] at hx
+          rcases hx with rfl | rfl | rfl | rfl
+          · exact ⟨table + 8 * 5, rfl, by decide, by decide⟩
+          · exact ⟨table + 8 * 6, rfl, by decide, by decide⟩
+          · exact ⟨table + 8 * 7, rfl, by decide, by decide⟩
+          · exact ⟨cTokProg, rfl, by decide, by decide⟩
         rw [q1] at e
-        obtain ⟨hc, K, key, mem, ks⟩ := names_ok F I.core (by have := List.mem_of_find?_eq_some hj; simp only [List.mem_cons, List.not_mem_nil, or_false] at this; omega) q2 e
+        obtain ⟨hc, K, key, mem, ks⟩ := names_ok F I.core p1 p2 q2 e
         have I₁ := (write_ok F I hs (fun _ _ _ hm => by cases hm) (const_heap rfl K)).1
-        refine ⟨_, rfl, { I₁.core with toks := fun j' hm => ?_ }, ⟨I₁.track.res, I₁.track.lam, I₁.track.zero, I₁.track.covered⟩⟩
+        refine ⟨_, rfl, { I₁.core with toks := fun j' hm => ?_ }, fun on => ⟨(I₁.track on).res, (I₁.track on).lam, (I₁.track on).zero, (I₁.track on).covered⟩⟩
         rcases List.mem_cons.1 hm with rfl | hm
         · refine ⟨hc, key, mem, fun i hi => ?_⟩
           rw [← ks i hi]
@@ -828,8 +869,8 @@ theorem begins_ok (F : Fits P Γ) : Inv P Γ (begins P) Γ.g := by
   have ch : heap = 12884901888 := rfl
   have ct : table = heap + 32 := rfl
   have ci := input_eq
-  refine ⟨⟨F.flat, rfl, fun _ _ _ _ _ => rfl, fun _ _ => rfl, fun j hj x hx => ?_, fun _ _ _ _ => rfl, fun w' p h hm => ?_, fun _ _ _ hm => (by cases hm), fun t b hm => F.held _ hm, fun _ _ _ hm => (by cases hm),
-    fun j o hm => ?_, F.no, fun _ _ hm => (by cases hm), fun _ hm => (by cases hm)⟩, ⟨rfl, rfl, fun h => (by cases h), fun h => (by cases h)⟩⟩
+  refine ⟨⟨F.flat, rfl, fun _ _ _ _ _ => rfl, fun _ _ => rfl, fun j hj x hx => ?_, fun _ _ _ _ _ => rfl, fun w' p h hm => ?_, fun _ _ _ hm => (by cases hm), fun t b hm => F.held _ hm, fun _ _ _ hm => (by cases hm),
+    fun j o hm => ?_, F.no, fun _ _ hm => (by cases hm), fun _ hm => (by cases hm)⟩, fun _ => ⟨rfl, rfl, fun h => (by cases h), fun h => (by cases h)⟩⟩
   · rw [w.walk.len j hj] at hx
     cases hx
     exact Nat.le_trans (by rw [UInt64.toNat_ofNat']; exact Nat.mod_le _ _) (Nat.le_add_right _ _)

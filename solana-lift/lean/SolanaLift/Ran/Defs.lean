@@ -122,10 +122,14 @@ structure Clean : Prop where
 def Asks (s : Svm.VmState) (e : Svm.InvokeCtx) (callee : Svm.InstrInfo) (U : Svm.TxnCtx) (u : Nat) : Prop :=
   Invokes (s.getReg 1).toNat (s.getReg 2).toNat (s.getReg 3).toNat (s.getReg 4).toNat (s.getReg 5).toNat { vm := s, ctx := e, memCfg := c.rp.program.memCfg } callee U u
 
-/-- **What a token program is taken to do** when this run invokes it by a transfer, a change of authority, a burn or the opening of an account: it changes no account's owner and no account's length. Its code is a file on
-the chain, of which nothing is proved here. -/
-def Tokens : Prop := ∀ s e callee U u key, c.Comes sysInvoke s e → c.Asks s e callee U u → U.programKey? callee = some key → (List.range 4).map (wordAt key.bytes) ∈ Crossing.tokenKeys → (callee.data.get! 0).toUInt64 ∈ tokenTags →
-  (Svm.executeInstrN c.n c.env U callee u).result = .ok () → ∀ (i : Nat) (a a' : Svm.Account), U.accounts[i]? = some a → (Svm.executeInstrN c.n c.env U callee u).txn.accounts[i]? = some a' → a'.owner = a.owner ∧ a'.data.size = a.data.size
+/-- The instructions of a token program that the programs give: those of `Vault.SystemDoes.token`, `TransferChecked` and `GetAccountDataSize`. -/
+def invokedTags : List UInt64 := tokenTags ++ [12, 21]
+
+/-- **What a token program is taken to do** when this run invokes it: it leaves what is executable so, with its owner, and makes nothing else so; and by a transfer, a change of authority, a burn, the opening of an account or the question how long one is, it changes no account's
+owner and no account's length. Its code is a file on the chain, of which nothing is proved here. -/
+def Tokens : Prop := ∀ s e callee U u key, c.Comes sysInvoke s e → c.Asks s e callee U u → U.programKey? callee = some key → (List.range 4).map (wordAt key.bytes) ∈ Crossing.tokenKeys →
+  (Svm.executeInstrN c.n c.env U callee u).result = .ok () → ∀ (i : Nat) (a a' : Svm.Account), U.accounts[i]? = some a → (Svm.executeInstrN c.n c.env U callee u).txn.accounts[i]? = some a' →
+    a'.executable = a.executable ∧ (a.executable = true → a'.owner = a.owner) ∧ ((callee.data.get! 0).toUInt64 ∈ invokedTags → a'.owner = a.owner ∧ a'.data.size = a.data.size)
 end Course
 
 #assert_std_axioms Course.recorded_is Course.recorded_some

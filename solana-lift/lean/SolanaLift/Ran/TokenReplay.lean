@@ -113,35 +113,40 @@ private theorem calls_iff {ix : InstrInfo} {t : TxnCtx} {cu : Nat} :
   · unfold tokenCall
     cases t.programKey? ix <;> simp
 
-/-- Also certify TransferChecked and the original InitializeAccount,
-which are outside the vault's four-tag interface. -/
-def tags : List UInt64 := 12 :: 1 :: tokenTags
+/-- The instructions with a prediction: those that the programs give (`Course.invokedTags`),
+and the original InitializeAccount. -/
+def tags : List UInt64 := 1 :: Course.invokedTags
 
 private def tag (q : Call) := (q.1.data.get! 0).toUInt64
 
 private def selected (qs : List Call) := qs.filter fun q => decide (tag q ∈ tags)
 
-/-- No input witness list. A failed prediction for any selected invocation
-rejects the whole course. Reject empty instruction data before reading a tag. -/
+/-- No input witness list. A failed prediction for any invocation of a token program
+rejects the whole course, and so does an instruction without a prediction. Reject empty
+instruction data before reading a tag. -/
 def replay (c : Course) : Option (List UInt64) :=
   let invoked := calls c
-  if invoked.all (fun q => 0 < q.1.data.size) then
+  if invoked.all (fun q => decide (0 < q.1.data.size) && decide (tag q ∈ tags)) then
     let qs := selected invoked
     if qs.all (fun q => check c.n c.env q.2.1 q.1 q.2.2) then some (qs.map tag) else none
   else none
 
 private theorem replay_ok {ts : List UInt64} (h : replay c = some ts) :
     ts = (selected (calls c)).map tag ∧
-    ∀ q ∈ selected (calls c), check c.n c.env q.2.1 q.1 q.2.2 = true := by
+    (∀ q ∈ selected (calls c), check c.n c.env q.2.1 q.1 q.2.2 = true) ∧ ∀ q ∈ calls c, tag q ∈ tags := by
   dsimp only [replay] at h
   split at h
-  · split at h
+  · rename_i known
+    split at h
     · rename_i all
-      exact ⟨(Option.some.inj h).symm, List.all_eq_true.mp all⟩
+      refine ⟨(Option.some.inj h).symm, List.all_eq_true.mp all, fun q hq => ?_⟩
+      have := List.all_eq_true.mp known q hq
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at this
+      exact this.2
     · cases h
   · cases h
 
-/-- Every selected call succeeds and keeps each owner and length, including the
+/-- Every selected call succeeds and keeps each owner, length and executable flag, including the
 headers of accounts not mentioned by the instruction. -/
 theorem replay_headers {ts : List UInt64} (h : replay c = some ts)
     {s : VmState} {e : InvokeCtx} {ix : InstrInfo} {t : TxnCtx} {cu : Nat} {key : Pubkey}
@@ -153,7 +158,7 @@ theorem replay_headers {ts : List UInt64} (h : replay c = some ts)
     ∀ i : Nat, (executeInstrN c.n c.env t ix cu).txn.accounts[i]?.map header =
       t.accounts[i]?.map header := by
   apply check_sound
-  apply (replay_ok h).2 (ix, t, cu)
+  apply (replay_ok h).2.1 (ix, t, cu)
   exact List.mem_filter.mpr ⟨calls_iff.mpr ⟨⟨_, _, atCall, asked⟩, key, prog, keyIn⟩,
     decide_eq_true tagIn⟩
 
@@ -165,7 +170,7 @@ theorem replay_witness {ts : List UInt64} (h : replay c = some ts) {k : UInt64} 
       t.programKey? ix = some key ∧ (List.range 4).map (wordAt key.bytes) ∈ Crossing.tokenKeys ∧
       (ix.data.get! 0).toUInt64 = k ∧ k ∈ tags ∧
       (executeInstrN c.n c.env t ix cu).result = .ok () := by
-  obtain ⟨eq, ok⟩ := replay_ok h
+  obtain ⟨eq, ok, -⟩ := replay_ok h
   rw [eq] at hit
   obtain ⟨⟨ix, t, cu⟩, sel, rfl⟩ := List.mem_map.mp hit
   obtain ⟨mem, watched⟩ := List.mem_filter.mp sel
@@ -173,14 +178,16 @@ theorem replay_witness {ts : List UInt64} (h : replay c = some ts) {k : UInt64} 
   exact ⟨s, e, ix, t, cu, key, atCall, asked, prog, keyIn, rfl, of_decide_eq_true watched,
     (check_sound (ok _ sel)).1⟩
 
-/-- Project the six-instruction result to the exact four tags of
-the vault contract. Replay has already established success itself. -/
+/-- What the vault's proofs take of a token program holds of a course that replays: every
+invocation of one has a prediction, and no prediction changes an owner, a length or a flag.
+Replay has already established success itself. -/
 theorem tokens_of_replay {ts : List UInt64} (h : replay c = some ts) : c.Tokens := by
-  intro s e ix t cu key reached asks prog hk ht _ i a b before after
-  have frame := (replay_headers h reached asks prog hk
-    (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ ht))).2 i
+  intro s e ix t cu key reached asks prog hk _ i a b before after
+  have ht := (replay_ok h).2.2 (ix, t, cu) (calls_iff.mpr ⟨⟨_, _, reached, asks⟩, key, prog, hk⟩)
+  have frame := (replay_headers h reached asks prog hk ht).2 i
   rw [before, after] at frame
-  exact Prod.mk.inj (Option.some.inj frame)
+  simp only [Option.map_some, Option.some.injEq, header, Prod.mk.injEq] at frame
+  exact ⟨frame.2.2, fun _ => frame.1, fun _ => ⟨frame.1, frame.2.1⟩⟩
 
 /-- Run the check and retain the proof along with the trace. -/
 def certify (c : Course) : Option { ts : List UInt64 // replay c = some ts ∧ c.Tokens } :=
