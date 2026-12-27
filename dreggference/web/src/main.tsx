@@ -534,7 +534,10 @@ function App() {
           <Show when={account() || selection()?.item.kind === registered()} fallback={
             <><h1>Object lookup</h1><Incomplete chain={chain} />
               <Show when={dir.read()} fallback={<p role="status">Looking up the account…</p>}>
-                <p>This address is not listed under that type on this network.</p>
+                <Show when={kind() === "book"} fallback={<p>This address is not listed under that type on this network.</p>}>
+                  <p>No order book is open at this address. A book closes when its maker takes the last offer out, and what it held is then in the maker’s account.</p>
+                  <p><a href="#/markets">View markets</a> <a href="#/you">Your account</a></p>
+                </Show>
                 <a href={"#/network/account/" + id}>Look up the account</a>
               </Show></>
           }>

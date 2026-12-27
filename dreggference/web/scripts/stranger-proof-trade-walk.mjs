@@ -232,6 +232,7 @@ try {
     assert.equal(got, BigInt(now.owed) - 5_000n, "the stranger has the whole price of what was taken, less the fee of the network");
     // The ledger is ahead of the page by a moment. The stranger is told, and has the money.
     await until("the page says that the offer is out", async () => { await stranger.failed(); return await stranger.page.locator(".toast").filter({ hasText: "Offer taken out" }).filter({ hasText: /In the batch|Settled/ }).count() > 0; });
+    await stranger.page.getByText(/^No order book is open at this address\. A book closes when its maker takes the last offer out/).waitFor();
     await stranger.shot("5-collected");
     step("collect", { waited: out, lamports: String(got), batches: await allSettled() });
   }
@@ -242,7 +243,7 @@ try {
   const asked = seconds();
   await until("Solana pays the withdrawal", async () => { await stranger.failed(); return await lamports(to) === 100_000_000n; });
   await stranger.shot("6-withdrawn");
-  step("withdraw", { waited: seconds() - asked, to, lamports: "100000000", batches: await allSettled() });
+  step("withdraw", { waited: Number((seconds() - asked).toFixed(1)), to, lamports: "100000000", batches: await allSettled() });
 
   // The control: what the sequencer sends of a batch's proof is kept back, or damaged in one bit a piece, on its way to Solana. Everything else goes through, the committee's certificate too.
   if (FAULT) for (const [way, amount, text] of [["withhold", 10_000_000n, "0.01"], ["damage", 20_000_000n, "0.02"]]) {
