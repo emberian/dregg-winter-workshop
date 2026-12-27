@@ -65,7 +65,7 @@ impl Swap {
 
 /// The buyer pays 10,000 lamports into the market. It signs its leg, for exactly what the market gives, or an order that takes no less than 1 and pays the batch's maker 25. The
 /// market's leg nobody signs.
-fn swap(by_order: bool) -> Swap {
+fn swap_batch(by_order: bool) -> (Root, Batch, ProvenLeg, Option<OrdersLegs>) {
     let buyer = Signers::new([1; 32]);
     let mut hot = account(&market().vk(), &pool().commitment());
     if let Account::Vk(v) = &mut hot {
@@ -99,6 +99,11 @@ fn swap(by_order: bool) -> Swap {
     ];
     b.transaction(&Transaction { salt, legs, fee: fee as u64, ..Transaction::default() }).unwrap();
     assert_eq!(b.claims().len(), 1 + by_order as usize);
+    (pre, b, leg, orders)
+}
+
+fn swap(by_order: bool) -> Swap {
+    let (pre, b, leg, orders) = swap_batch(by_order);
     let claim = b.claims().last().unwrap().clone();
     let (batch, after) = b.prove_child("small", [9; 32]).unwrap();
     Swap { pre, after, batch, claim, leg, orders }
@@ -493,4 +498,57 @@ fn a_root_is_checked_as_l1_checks() {
     let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), [descriptor("open"), descriptor("small")]);
     assert!(root.prove_l1(&INST, &others, &both, Opening1::EVERYDAY, [33; 32]).is_err());
     assert!(fold_book().prove_l1(&INST, &keys, &both, Opening1::EVERYDAY, [33; 32]).is_err());
+}
+
+/// The receiver checks only its own public boundary, the pinned root key
+/// and the reduction. No orders or program proof are passed to it.
+#[test]
+fn a_program_closes_before_the_recursive_root() {
+    use super::super::fold::{FoldBook, ROOT};
+    use super::super::l1::{Opening1, Programs, tests::check_in};
+    use super::super::span::recursive::{Discharge, RootStatement, Settlement, registration};
+    use dsig_solana_wire::bridge_vault::RootPublicFrame;
+    use dsig_solana_wire::ssqbdec1::Frame;
+
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let keys = keys();
+    let root = FoldBook::read_root(dir, &keys).unwrap();
+    let (_, b, leg, _) = swap_batch(false);
+    let tape = b.proving_tape();
+    let mut public = RootStatement::from_told(&tape.told().unwrap()).unwrap();
+    assert_ne!(public.claims, ZERO);
+    let frame: Frame = RootPublicFrame {
+        pre_root: public.pre,
+        post_root: public.post,
+        inputs_chain: public.inputs,
+        exits_root: public.exits,
+        ..Default::default()
+    }.to_decider_words(INST, 0, [0; 6]).into_iter()
+        .flat_map(u64::to_le_bytes).collect::<Vec<_>>().try_into().unwrap();
+    let opening = Opening1::EVERYDAY;
+    let prove = |proofs: &[Discharge<'_>]| {
+        let mut n = 0u8;
+        Settlement::prove_closed(root, &keys, opening, &frame, [(&tape, "small", proofs)], || {
+            n += 1;
+            [n; 32]
+        })
+    };
+    let one = Discharge::Program(&leg);
+    assert!(prove(&[]).is_err());
+    assert!(prove(&[one, one]).is_err());
+    let mut wrong = leg.clone();
+    wrong.key.terms[0] ^= 1;
+    assert!(prove(&[Discharge::Program(&wrong)]).is_err());
+    let (receipt, told) = prove(&[one]).unwrap();
+    assert!(told.claims.is_empty());
+    let vk = registration().to_mosvk_bytes();
+    assert!(receipt.verify_closed(root, &keys, opening, &public, &frame, &vk).is_err());
+    public.claims = ZERO;
+    receipt.verify_closed(root, &keys, opening, &public, &frame, &vk).unwrap();
+    let programs = Programs::read(&dir.join("solana_squared_l1"), ROOT).unwrap();
+    let key = receipt.last.key(&programs).unwrap();
+    let words = receipt.last.words().unwrap();
+    check_in(&key, &programs.book, &words, 1_300_000, None).unwrap();
+    public.post[0] ^= 1;
+    assert!(receipt.verify_closed(root, &keys, opening, &public, &frame, &vk).is_err());
 }

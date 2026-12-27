@@ -7,6 +7,8 @@
 
 use super::super::{
     FUEL, ProvingTape, Root, StepError, chain, flows,
+    claims::Claim,
+    closing::{BelowLeg, OrdersLegs, ProvenLeg, Shown, closing_book},
     fold::{Child, FoldBook, Keys, Told, fold_book},
     l1::{L1Proof, Opening1},
 };
@@ -387,6 +389,75 @@ fn merge<T>(
     Ok(Node { told, shape, proof })
 }
 
+/// Evidence in claim order. A program is a proof under the descriptor
+/// named by the account's ProvenKey. It is not a native verifier result.
+/// Orders consume the signed orders and the following program leg together.
+#[derive(Clone, Copy, Debug)]
+pub enum Discharge<'a> {
+    Program(&'a ProvenLeg),
+    Orders(&'a OrdersLegs, &'a ProvenLeg),
+    Ledger(&'a BelowLeg),
+}
+
+impl<'a> Discharge<'a> {
+    fn take(self, claims: &mut &'a [Claim]) -> Result<Shown<'a>> {
+        let missing = StepError::Shape("missing leg for a closing");
+        let n = match self {
+            Self::Orders(orders, _) => orders.proof.statement.outs.first().copied()
+                .and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+                .ok_or(StepError::Shape("missing order count"))?,
+            _ => 0,
+        };
+        let (claim, rest) = claims.get(n..).and_then(|s| s.split_first()).ok_or(missing)?;
+        let Claim::Leg { vk, moves, .. } = claim else {
+            return Err(StepError::Shape("a closing needs a leg"));
+        };
+        *claims = rest;
+        match self {
+            Self::Program(p) | Self::Orders(_, p)
+                if p.key.asset != moves.asset || p.key.vk() != *vk || !p.key.shapes.contains(&p.shape.digest()) =>
+                    Err(StepError::Shape("program outside the leg's registered key")),
+            Self::Program(p) => Ok(Shown::Proven(claim, p)),
+            Self::Orders(orders, p) => Ok(Shown::Traded(orders, claim, p)),
+            Self::Ledger(p) => Ok(Shown::Below(claim, p)),
+        }
+    }
+}
+
+impl ProvingTape {
+    /// Prove a leaf whose claims are all taken into the proof. A closing
+    /// consumes the head of the remaining list. Thus even a long list of
+    /// different programs uses only the registered closing room. Each
+    /// orders proof must start at the empty prefix of that remaining list.
+    pub fn prove_closed_child(
+        &self,
+        name: &str,
+        keys: &Keys,
+        evidence: &[Discharge<'_>],
+        mut entropy: impl FnMut() -> [u8; 32],
+    ) -> Result<Child> {
+        let mut claims = self.claims.as_slice();
+        let mut steps = Vec::new();
+        for &proof in evidence {
+            let shown = proof.take(&mut claims)?;
+            steps.push((shown, claims.len()));
+        }
+        if !claims.is_empty() {
+            return Err(StepError::Shape("unproved claims in a closed span"));
+        }
+        let mut child = self.prove_child(name, entropy())?;
+        for (head, rest) in steps {
+            let mut shown = vec![Shown::Left; rest + 1];
+            shown[0] = head;
+            child = closing_book().prove_child(&self.inst, keys, &child, &shown, entropy())?;
+        }
+        if !child.claims.is_empty() {
+            return Err(StepError::Refused);
+        }
+        Ok(child)
+    }
+}
+
 pub struct Settlement {
     pub last: L1Proof,
     pub reduction: Reduction,
@@ -401,19 +472,49 @@ impl Settlement {
         opening: Opening1,
         frame: &Frame,
         leaves: impl IntoIterator<Item = (&'a ProvingTape, &'a str)>,
+        entropy: impl FnMut() -> [u8; 32],
+    ) -> Result<(Self, Told)> {
+        Self::assemble(root, keys, opening, frame,
+            leaves.into_iter().map(|(t, name)| (t, name, None)), entropy)
+    }
+
+    /// Discharge every claim inside each leaf before reducing the public
+    /// boundaries. Unlike `prove`, this refuses a missing claim proof.
+    pub fn prove_closed<'a>(
+        root: &'static FoldBook,
+        keys: &Keys,
+        opening: Opening1,
+        frame: &Frame,
+        leaves: impl IntoIterator<Item = (&'a ProvingTape, &'a str, &'a [Discharge<'a>])>,
+        entropy: impl FnMut() -> [u8; 32],
+    ) -> Result<(Self, Told)> {
+        Self::assemble(root, keys, opening, frame,
+            leaves.into_iter().map(|(t, name, proofs)| (t, name, Some(proofs))), entropy)
+    }
+
+    fn assemble<'a>(
+        root: &'static FoldBook,
+        keys: &Keys,
+        opening: Opening1,
+        frame: &Frame,
+        leaves: impl Iterator<Item = (&'a ProvingTape, &'a str, Option<&'a [Discharge<'a>]>)>,
         mut entropy: impl FnMut() -> [u8; 32],
     ) -> Result<(Self, Told)> {
         if root.root_registry() != Some(keys.digest()) {
             return Err(StepError::Refused);
         }
         let seed = std::cell::RefCell::new(&mut entropy);
-        let node = |told: Told, proof: Child| -> Result<Node<Child>> {
+        let leaves = leaves.map(|(t, name, evidence)| {
+            let mut told = t.told()?;
+            let proof = match evidence {
+                None => t.prove_child(name, seed.borrow_mut()())?,
+                Some(legs) => t.prove_closed_child(name, keys, legs, || seed.borrow_mut()())?,
+            };
+            // The last closing, not the original tape, names the residual claims.
+            told.claims.clone_from(&proof.claims);
             let shape = keys.get(proof.key).ok_or(StepError::Refused)?.digest();
             Ok(Node { told, shape, proof })
-        };
-        let leaves = leaves
-            .into_iter()
-            .map(|(t, name)| node(t.told()?, t.prove_child(name, seed.borrow_mut()())?));
+        });
         let mut state = DeferredAccState::new();
         let tree = dyadic(leaves, |l, r| {
             merge(&mut state, l, r, |t, a, b| {
@@ -445,6 +546,23 @@ impl Settlement {
     ) -> Result<()> {
         let statement = RootStatement::from_told(t)?;
         self.verify_root(root, keys, opening, &statement, frame, mosvk)
+    }
+
+    /// Receive a span without any external claim checks. Pin the empty
+    /// chain independently of the statement supplied by the prover.
+    pub fn verify_closed(
+        &self,
+        root: &FoldBook,
+        keys: &Keys,
+        opening: Opening1,
+        t: &RootStatement,
+        frame: &Frame,
+        mosvk: &[u8],
+    ) -> Result<()> {
+        if t.claims != chain(&[]) {
+            return Err(StepError::Refused);
+        }
+        self.verify_root(root, keys, opening, t, frame, mosvk)
     }
 
     /// Verify against the receiver's own fixed-size statement and frame.
