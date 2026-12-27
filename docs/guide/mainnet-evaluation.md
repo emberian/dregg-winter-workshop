@@ -35,7 +35,7 @@ A theorem holds for every input that meets its premises, and says nothing of cod
 | A sealed ticket opens if and only if a batch that has it is locked, at the quorum's threshold | `sealed_opens_iff_locked` (`LockOpens.lean`) | The node goes by this rule since 26 December 2026. Opening needs all but a third of the members to answer, and a locked batch waits until they do |
 | A ticket has one owner, and an envelope that nobody sealed inputs with stays shut | `one_owner`, `unsealed_envelope_stays_sealed` (`TicketLease.lean`) | It needs fewer than a third of the members corrupt. The node goes by this |
 | A key for a window of Solana's clock is given once, for a window that is over, whatever the entries say | `released_once`, `open_window_never_released` (`ClockWindowEnvelope.lean`) | No node does this yet |
-| What a precommit carries opens with a quorum of its own round, and fixes the lock | `round_layer_opens_iff_quorum_in_one_round`, `opened_layer_fixes_the_lock` (`RoundKeyLayer.lean`) | No node does this yet |
+| What a precommit carries opens with a quorum of its own round, and fixes the lock | `round_layer_opens_iff_quorum_in_one_round`, `opened_layer_fixes_the_lock` (`RoundKeyLayer.lean`) | With one sequencer and members that count alike, in the first epoch, for the keys of reserved tickets. Everything else that a lock opens, and every later epoch, waits for the members' answers |
 
 [Architecture](architecture.md#what-is-proved) has more, and [what you still trust](architecture.md#what-you-still-trust). The theorems about the programs take Solana's runtime to do what its interface says. `scripts/lean_known_findings` lists every premise that somebody outside has to give, and every one of ours that nobody has given yet.
 

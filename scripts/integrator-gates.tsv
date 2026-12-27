@@ -1143,6 +1143,7 @@ round-layer	panzk-zkvm	lib	-	solana_squared::round_layer::tests	light	-	-
 round-layer	solana-squared-node	lib	-	core::rounds:: a_precommit_release_is_once handover::tests	light	-	-
 round-layer	solana-squared-node	test:chaos_netsim	-	round_one_precommits_open a_bare_precommit_is	light	-	--nocapture
 round-layer	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	three_epochs_follow	light	-	-
+round-layer	solana-squared-node	test:chaos_netsim	-	a_committee_past_27_seats	light	-	--nocapture
 double-seal	solana-squared-node	test:watchtower_doubleseal_slash	-	-	light	-	--nocapture
 focil	solana-squared-node	lib	-	inclusion::tests	light	-	-
 focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batch_that_it_names	light	-	--nocapture

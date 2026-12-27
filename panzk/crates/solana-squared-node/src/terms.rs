@@ -22,12 +22,13 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use dsig_solana_wire::bridge_vault::{Handoff, members_root, two_thirds_rule};
+use dsig_solana_wire::bridge_vault::{Handoff, MAX_L1_ANCHOR_SEATS, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_zkvm::solana_squared::blind_seq::Member;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, signed_by};
 use panzk_zkvm::solana_squared::slot_encrypt::TicketSlabTree;
 
+use crate::anchor::{QAxEpochConfig, SeatQAxSigner};
 use crate::config::load_secret_32;
 use crate::durable::Records;
 use crate::l1::L1VaultSnapshot;
@@ -235,6 +236,8 @@ pub struct KeyJob {
     pub numbers: std::ops::Range<u64>,
     pub rounds: u8,
     pub bits: u8,
+    /// Whether epochs end: then a member of a large roster has one-time keys for the seals of this one's batches.
+    pub seals: bool,
     /// Its keys of this slab of tickets instead, from the secret that is there: seconds of work.
     pub slab: Option<SlabJob>,
 }
@@ -243,7 +246,7 @@ pub struct KeyJob {
 #[derive(Clone)]
 pub struct MadeKeys {
     pub epoch: u64,
-    member: Arc<Mutex<Option<Member>>>,
+    member: Arc<Mutex<Option<(Member, Option<SeatQAxSigner>)>>>,
     /// Whether the job was a slab of tickets, and the keys of that.
     of_slab: bool,
     pub slab: Option<Arc<TicketSlabTree>>,
@@ -260,9 +263,23 @@ impl MadeKeys {
         self.of_slab
     }
 
-    pub fn take(&self) -> Option<Member> {
+    pub fn take(&self) -> Option<(Member, Option<SeatQAxSigner>)> {
         self.member.lock().ok()?.take()
     }
+}
+
+/// The keys that member `index` of `roster` has for the epoch with the batches `numbers`, all of its one `secret`. With `seals` a roster that has too many seats for signatures that L1 checks gets
+/// one-time hash keys as well, a key a batch, and the registration names them ([`QAxEpochConfig::of`]).
+pub fn member_keys(roster: &Handoff, index: u32, secret: &[u8; 32], numbers: std::ops::Range<u64>, rounds: u8, bits: u8, seals: bool) -> Result<(Member, Option<SeatQAxSigner>), String> {
+    let of = if seals && roster.committee_size as usize > MAX_L1_ANCHOR_SEATS {
+        Some(QAxEpochConfig::of_epoch(&numbers).ok_or("an epoch without batches, or with more than a member of a large committee has one-time keys for")?)
+    } else {
+        None
+    };
+    let m = Member::new(roster, index, secret, numbers, rounds, bits).map_err(|e| format!("{e:?}"))?;
+    let Some((params, kinds)) = of else { return Ok((m, None)) };
+    let seal = SeatQAxSigner::from_seed(params, kinds, index, secret);
+    Ok((m.sealing_with(seal.pubkey.clone()), Some(seal)))
 }
 
 impl KeyJob {
@@ -277,7 +294,7 @@ impl KeyJob {
             keep_secret(&self.secret, &crate::cli::fresh_secret()?).map_err(|e| format!("{}: {e}", self.secret.display()))?;
         }
         let secret = load_secret_32(&self.secret)?;
-        let m = Member::new(&self.roster, self.index, &secret, self.numbers.clone(), self.rounds, self.bits).map_err(|e| format!("the keys of epoch {}: {e:?}", self.roster.epoch))?;
+        let m = member_keys(&self.roster, self.index, &secret, self.numbers.clone(), self.rounds, self.bits, self.seals).map_err(|e| format!("the keys of epoch {}: {e}", self.roster.epoch))?;
         Ok(MadeKeys { epoch: self.roster.epoch, member: Arc::new(Mutex::new(Some(m))), of_slab: false, slab: None })
     }
 }

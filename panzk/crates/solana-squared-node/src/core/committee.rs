@@ -119,8 +119,8 @@ pub(super) struct Seat {
     flow: Option<FlowSeatSecret>,
     flow_prover: Option<FlowShareProver>,
     flow_file: Option<PathBuf>,
-    /// The epoch's `QAx` one-time hash signer, with which it signs a batch's inputs when the roster has more than 27 seats.
-    qax: Option<SeatQAxSigner>,
+    /// Its one-time hash keys by epoch, with which it signs a batch's inputs when the roster has more than 27 seats. They are made and erased with the other keys of the epoch.
+    qax: BTreeMap<u64, SeatQAxSigner>,
     /// Its one-time keys for the settlements of a custody vault, or why it has none.
     step: Option<Result<SeatKeys, String>>,
     /// When it last said its next one.
@@ -242,7 +242,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: None, step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -274,14 +274,6 @@ impl Seat {
                 let named = c.manifest.members[index as usize].step_key_hex == hex::encode(dsig_solana_wire::claim_run::bytes(&k.vk(0)));
                 named.then_some(k).ok_or_else(|| "step_key_file has another key than the manifest names".into())
             }));
-        }
-        if seat.first_secret.exists() && first {
-            if let Some(q) = &c.qax {
-                let candidate = SeatQAxSigner::from_seed(q.params, q.kinds, index, &load_secret_32(&seat.first_secret)?);
-                if q.pubkeys.get(index as usize) == Some(&candidate.pubkey) {
-                    seat.qax = Some(candidate);
-                }
-            }
         }
         // Orders are encrypted to the manifest's key in every epoch, so whoever has a share of it keeps that when the first epoch's secret is gone, and has it again when it starts.
         if let (true, Some(f), Some(key)) = (first, &cfg.flow_secret_file, c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()))
@@ -326,7 +318,7 @@ impl Seat {
     fn job(&self, c: &Common, epoch: u64) -> KeyJob {
         let numbers = if c.terms.is_none() { 0..c.manifest.max_seqs_per_epoch } else { c.env.shares.numbers(epoch) };
         let roster = c.seats.1.roster(&c.env, epoch);
-        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, slab: None }
+        KeyJob { roster, index: self.index, secret: self.secret_of(c, epoch), numbers, rounds: c.manifest.max_rounds, bits: c.manifest.ticket_bits, seals: c.terms.is_some(), slab: None }
     }
 
     /// Whether it has its seat in `epoch`, as far as it knows who has them.
@@ -341,12 +333,13 @@ impl Seat {
     }
 
     /// Have the keys `m` and take up where the log says it stands with them.
-    fn enter(&mut self, c: &Common, mut m: Member) -> Result<(), String> {
+    fn enter(&mut self, c: &Common, (mut m, seal): (Member, Option<SeatQAxSigner>)) -> Result<(), String> {
         let epoch = m.epoch();
         for (seq, stand) in self.said.committee_stands.iter().filter(|s| c.env.shares.epoch_of(*s.0) == epoch) {
             m.restore_stand(*seq, stand.clone()).map_err(why)?;
         }
         self.members.insert(epoch, m);
+        self.qax.extend(seal.map(|s| (epoch, s)));
         Ok(())
     }
 
@@ -370,6 +363,7 @@ impl Seat {
         let now = *t.last();
         let on = self.members.split_off(&c.com.roster.epoch);
         std::mem::replace(&mut self.members, on).values_mut().for_each(Member::close);
+        self.qax.retain(|e, _| *e >= c.com.roster.epoch);
         // Also of an epoch that ended without it: the others have closed that one, and nobody needs its secret.
         while self.forgot < now.epoch {
             handover::forget_generation(&self.secret_of(c, self.forgot)).map_err(|e| format!("the secret of epoch {}: {e}", self.forgot))?;
@@ -497,7 +491,7 @@ impl Seat {
         self.rounds = None;
         self.proposal = None;
         self.slots.clear();
-        self.qax = None;
+        self.qax.remove(&now.epoch);
         // Nothing of the epoch is to be said any more.
         if let Some(mut m) = self.members.remove(&now.epoch) {
             m.close();
@@ -523,7 +517,7 @@ impl Seat {
         self.members.clear();
         self.rounds = None;
         self.proposal = None;
-        self.qax = None;
+        self.qax.clear();
         self.slots.clear();
         self.unwritten.clear();
         (self.tickets, self.flow, self.flow_prover) = (None, None, None);
@@ -1167,7 +1161,7 @@ impl Seat {
         if gave.flow.is_some() || gave.tickets.is_some() {
             let signed = batch_seal(&c.env.instance, seq, public)?;
             let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
-                self.qax.as_ref().ok_or("roster with > 27 seats requires a QAx seat signer".to_string()).and_then(|q| q.sign_once(wal, &mut self.said, self.index as u16, &signed))
+                self.qax.get(&batch.lane.epoch).ok_or("this member has no one-time hash keys of the epoch, and the roster has too many seats for others".to_string()).and_then(|q| q.sign_once(wal, &mut self.said, self.index as u16, &signed))
             } else {
                 sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &signed)
             };
@@ -1474,10 +1468,6 @@ impl Seat {
             });
         }
         all
-    }
-
-    pub(super) fn set_qax_signer(&mut self, signer: SeatQAxSigner) {
-        self.qax = Some(signer);
     }
 
     /// This member's share of the sum of the orders of `of`, for batch `seq`, with the proof of it where its seat has a key for that. The log has the share under `digest` before it is returned, and has it

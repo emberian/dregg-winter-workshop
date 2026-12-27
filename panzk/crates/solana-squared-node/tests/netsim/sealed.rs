@@ -950,3 +950,22 @@ fn tickets_do_not_run_out_within_an_epoch() {
     assert_eq!(s.told(id).unwrap()["opened"], true);
     println!("{} tickets of {} slabs, {refused} times none, the last {}", had.len(), slabs(&s).len() + 1, v["ticket"]);
 }
+
+/// A committee of 28 seats has no signatures that L1 could check for the inputs of its batches. Its members seal them with the one-time hash keys that they registered with their other keys of the
+/// epoch, and one proof carries the quorum's. So envelopes open in the first epoch, and in the next one under keys that the members made themselves, with a seat away in both.
+#[test]
+fn a_committee_past_27_seats_seals_under_the_keys_of_each_epoch() {
+    let c = cluster_with((28, 9), |o| (o.first_epoch, o.max_seqs, o.ticket_bits, o.max_rounds) = (Some(3), 4, 0, 2), |_| ());
+    let mut s = Sim::new(&c, 47, 0, None);
+    s.until("a first batch", 60_000, |s| s.open().is_some());
+    s.run(5_000);
+    s.down(PeerId::Committee(27), false);
+    for epoch in 0..=1u64 {
+        if epoch > 0 {
+            comes_to(&mut s, &c, epoch);
+        }
+        let (v, gave, paid) = pays_sealed(&mut s, epoch as usize);
+        assert_eq!(v["slab"]["epoch"], json!(epoch.to_string()));
+        assert!(paid && gave.len() >= 19 && !gave.contains(&27), "epoch {epoch}: {gave:?}");
+    }
+}

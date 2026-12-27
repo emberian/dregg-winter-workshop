@@ -128,16 +128,18 @@ pub struct Registration {
     pub schedule: Commitment,
     /// Its ML-DSA-65 key for votes.
     pub votes: Vec<u8>,
+    /// Its one-time hash keys of the epoch for the seals of batches, where the roster has too many seats for signatures that L1 checks. Empty for any other.
+    pub seal: Vec<u8>,
     pub signature: [u8; 64],
 }
 
 impl Registration {
     /// The roster is named by its instance, epoch, members and numbers. What closed the epoch before is not known when the keys are made, and an instance has one entry an epoch
     /// (Lean `handoff_chain_from_anchor_unique`).
-    fn message(roster: &Handoff, bits: u8, c: &Commitment, votes: &[u8]) -> Digest {
+    fn message(roster: &Handoff, bits: u8, c: &Commitment, votes: &[u8], seal: &[u8]) -> Digest {
         let roster = Handoff { prev_entry: [0; 32], prev_closing_batch: [0; 32], ..*roster };
         let numbers = [&c.member.to_le_bytes()[..], &c.chain_id.to_le_bytes(), &c.epoch.to_le_bytes(), &c.count.to_le_bytes(), &[bits]].concat();
-        digest50(b"solana-squared.committee-keys/v1", &[&roster.digest(&HostKeccak256), &numbers, &c.root, votes])
+        digest50(b"solana-squared.committee-keys/v1", &[&roster.digest(&HostKeccak256), &numbers, &c.root, votes, seal])
     }
 }
 
@@ -154,6 +156,8 @@ pub struct Committee {
     schedules: Vec<Option<Commitment>>,
     /// The vote keys of all that have registered.
     votes: Vec<Option<(VerifyKey, Arc<KeyData>)>>,
+    /// The keys for seals of those that registered in time.
+    seals: Vec<Option<Vec<u8>>>,
     /// What a batch may have of orders under slot encryption. `None`: none.
     pub slots: Option<SlotRules>,
     /// Where the members vote for stake: by the first number that it is of, what each member's vote weighs. `None`: a vote each, and the roster's quorum.
@@ -262,7 +266,7 @@ impl Committee {
         if threshold <= f {
             return no("no threshold above the corrupt members and within a quorum's honest ones");
         }
-        Ok(Committee { roster, members: members.to_vec(), threshold, bits, schedules: vec![None; n], votes: vec![None; n], slots: None, weights: None })
+        Ok(Committee { roster, members: members.to_vec(), threshold, bits, schedules: vec![None; n], votes: vec![None; n], seals: vec![None; n], slots: None, weights: None })
     }
 
     /// Take the registration of the member at place `index`, once. `in_time`: the epoch's tickets have its keys. Everybody who opens an order has to know the same members of them,
@@ -275,7 +279,7 @@ impl Committee {
         if (c.member, c.chain_id, c.epoch) != (index, chain_id, self.roster.epoch) {
             return no("a schedule of another member, instance or epoch");
         }
-        if !signed_by(k, &Registration::message(&self.roster, self.bits, c, &r.votes), &r.signature) {
+        if !signed_by(k, &Registration::message(&self.roster, self.bits, c, &r.votes, &r.seal), &r.signature) {
             return no("a registration's signature");
         }
         let key = r.votes[..].try_into().ok().and_then(VerifyKey::from_bytes).zip(KeyData::new(&r.votes)).ok_or(BlindError::Committee("a vote key"))?;
@@ -290,6 +294,7 @@ impl Committee {
         }
         if in_time {
             self.schedules[i] = Some(*c);
+            self.seals[i] = Some(r.seal.clone()).filter(|s| !s.is_empty());
         }
         Ok(())
     }
@@ -302,6 +307,11 @@ impl Committee {
     /// The places of the members whose keys the epoch's tickets have.
     pub fn sealers(&self) -> impl Iterator<Item = u32> + '_ {
         self.schedules.iter().flatten().map(|c| c.member)
+    }
+
+    /// The one-time hash keys that the member at place `index` seals batches with in this epoch, if it registered any in time.
+    pub fn seal_key(&self, index: u32) -> Option<&[u8]> {
+        self.seals.get(index as usize)?.as_deref()
     }
 
     fn voter(&self, index: u32) -> Option<&(VerifyKey, Arc<KeyData>)> {
@@ -791,6 +801,7 @@ pub struct Member {
     /// `None` once the epoch is over.
     key: Option<SigningKey>,
     votes: Vec<u8>,
+    seal: Vec<u8>,
     stands: BTreeMap<u64, Stand>,
 }
 
@@ -818,8 +829,14 @@ impl Member {
             epoch,
             key: Some(key),
             votes: votes.bytes().to_vec(),
+            seal: vec![],
             stands: BTreeMap::new(),
         })
+    }
+
+    /// Have the member register `seal` as its keys for the seals of batches.
+    pub fn sealing_with(self, seal: Vec<u8>) -> Self {
+        Member { seal, ..self }
     }
 
     /// Whether `com` is the member's own committee and `lane` one of the rounds it has keys for. Its stands are by sequence number
@@ -836,8 +853,8 @@ impl Member {
     /// The member's keys as its roster's key signs them.
     pub fn register(&self, roster: &Handoff, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Registration {
         let schedule = self.epoch.commitment();
-        let signature = sign(&Registration::message(roster, self.bits, &schedule, &self.votes));
-        Registration { schedule, votes: self.votes.clone(), signature }
+        let signature = sign(&Registration::message(roster, self.bits, &schedule, &self.votes, &self.seal));
+        Registration { schedule, votes: self.votes.clone(), seal: self.seal.clone(), signature }
     }
 
     /// The member's key for a ticket, for whoever seals to it or opens.

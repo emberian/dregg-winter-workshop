@@ -350,6 +350,7 @@ pub fn encode_registration(reg: &Registration) -> Vec<u8> {
     let mut w = BinWriter::new();
     write_commitment(&mut w, &reg.schedule);
     w.bytes(&reg.votes);
+    w.bytes(&reg.seal);
     w.fixed(&reg.signature);
     w.finish()
 }
@@ -358,8 +359,9 @@ pub fn decode_registration(b: &[u8]) -> Option<Registration> {
     let mut r = BinReader::new(b);
     let schedule = read_commitment(&mut r)?;
     let votes = r.vec(16_384)?;
+    let seal = r.vec(256)?;
     let signature = r.fixed::<64>()?;
-    r.is_empty().then_some(Registration { schedule, votes, signature })
+    r.is_empty().then_some(Registration { schedule, votes, seal, signature })
 }
 
 pub fn write_availability(w: &mut BinWriter, a: &Availability) {

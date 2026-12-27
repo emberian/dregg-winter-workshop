@@ -321,6 +321,26 @@ pub struct QAxEpochConfig {
     pub pubkeys: Vec<Vec<u8>>,
 }
 
+impl QAxEpochConfig {
+    /// The parameters of the epoch with the batches `numbers`: a one-time key for each of them and for nothing else, at the level of the proof that carries the votes. `None` for an epoch that is longer
+    /// than a member makes keys for.
+    pub fn of_epoch(numbers: &std::ops::Range<u64>) -> Option<(Params, Kinds)> {
+        let slots = numbers.end.checked_sub(numbers.start).filter(|n| (1..=1 << 20).contains(n))?;
+        let height = slots.next_power_of_two().trailing_zeros().max(1) as usize;
+        Some((Params { height, epoch_slots: slots, keys_per_slot: 1, ..qax::q128(qax::Hash::Keccak256) }, Kinds { zero_bit: 0 }))
+    }
+
+    /// The keys of the committee `com`, whose epoch has the batches `numbers`, where it has too many seats for signatures that L1 checks. A seat that registered none in time keeps its place and its
+    /// weight, with a key that nothing opens.
+    pub fn of(com: &panzk_zkvm::solana_squared::blind_seq::Committee, numbers: &std::ops::Range<u64>) -> Option<Self> {
+        let n = com.roster.committee_size;
+        let (params, kinds) = Self::of_epoch(numbers).filter(|_| n as usize > MAX_L1_ANCHOR_SEATS)?;
+        let none = vec![0; 2 * params.n];
+        let pubkeys = (0..n).map(|i| com.seal_key(i).filter(|k| k.len() == none.len()).map_or_else(|| none.clone(), <[u8]>::to_vec)).collect();
+        Some(QAxEpochConfig { params, kinds, pubkeys })
+    }
+}
+
 /// One committee seat's epoch `QAx` one-time hash signer (keypair + cached authentication tree).
 #[derive(Clone, Debug)]
 pub struct SeatQAxSigner {

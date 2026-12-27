@@ -12,7 +12,7 @@ use dregg_onion::hornet::WorkerKeypair;
 use dsig_solana_wire::bridge_vault::{Handoff, MAX_MEMBERS, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
-use panzk_zkvm::solana_squared::blind_seq::{Committee, Member};
+use panzk_zkvm::solana_squared::blind_seq::Committee;
 use panzk_zkvm::solana_squared::evidence::VkDesc;
 use panzk_zkvm::solana_squared::fission::{Pool, PoolKey, Rate, Terms};
 use panzk_zkvm::solana_squared::operator::{heads_are_a_third, roster_root};
@@ -1450,7 +1450,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             .map(|(i, (key, master))| {
                 let roster = &roster;
                 s.spawn(move || {
-                    let m = Member::new(roster, i as u32, master, 0..o.first_epoch.unwrap_or(o.max_seqs), o.max_rounds, o.ticket_bits).map_err(|e| format!("member {i}: {e:?}"))?;
+                    let numbers = 0..o.first_epoch.unwrap_or(o.max_seqs);
+                    let (m, _) = crate::terms::member_keys(roster, i as u32, master, numbers, o.max_rounds, o.ticket_bits, o.producers.is_empty()).map_err(|e| format!("member {i}: {e}"))?;
                     Ok(m.register(roster, |b| key.sign(b).to_bytes()))
                 })
             })

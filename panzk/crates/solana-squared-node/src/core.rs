@@ -639,7 +639,7 @@ struct Common {
     shown: Option<(u64, u64, Option<u64>)>,
     /// The keys of the committee that this node works on, in the roster's order.
     roster: Vec<[u8; 32]>,
-    /// Optional `QAx` epoch parameters and per-seat public keys for `> 27`-seat proof-metadata anchor seals.
+    /// The one-time hash keys of the running epoch's seats, as they registered them, where there are more than 27.
     qax: Option<crate::anchor::QAxEpochConfig>,
     /// The round keys of the first epoch, by which a lock's own precommits open what it asks for ([`rounds`]). `None`: the network has none.
     round_keys: Option<Arc<panzk_zkvm::solana_squared::round_layer::RoundKeys>>,
@@ -823,6 +823,7 @@ impl Common {
             let (com, was) = (self.committee(epoch, state)?, self.committee(epoch - 1, state)?);
             (self.com, self.was) = (com, Some(was));
             self.roster = state.seats.members(&self.env, epoch);
+            self.qax = crate::anchor::QAxEpochConfig::of(&self.com, &self.env.shares.numbers(epoch));
             self.sealers = Mutex::default();
             // The members' keys of slot encryption are of the first epoch.
             self.slots = None;
@@ -2077,6 +2078,7 @@ impl NodeCore {
             None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff)?),
             Some(_) => None,
         };
+        let qax = terms.as_ref().and_then(|_| crate::anchor::QAxEpochConfig::of(&com, &env.shares.numbers(com.roster.epoch)));
         let mut common = Common {
             was: None,
             terms,
@@ -2106,7 +2108,7 @@ impl NodeCore {
             shown: None,
             chain: manifest.producers.as_ref().map(|p| Chain::open(p, (handoff.instance, handoff.epoch), manifest.bin_profile(), cfg.wal_dir.join("blocks"))).transpose()?,
             roster,
-            qax: None,
+            qax,
             round_keys: rounds::load(manifest)?,
             sealers: Mutex::default(),
             genesis: Arc::new(genesis),
@@ -2585,16 +2587,6 @@ impl NodeCore {
     /// Active raw unmasked stake roster (with `QAx` keys when configured for `> 27` seats).
     pub fn anchor_roster(&self) -> crate::anchor::AnchorRoster {
         self.common.anchor_roster()
-    }
-
-    /// Install the active epoch `QAx` anchor parameters/pubkeys (for `> 27`-seat automatic `WitnessSeal::QAx` switching)
-    /// and, on a committee seat, its local `QAx` one-time hash signer.
-    pub fn configure_qax_anchor(&mut self, cfg: crate::anchor::QAxEpochConfig, seat_signer: Option<crate::anchor::SeatQAxSigner>) {
-        self.common.qax = Some(cfg);
-        self.common.sealers = Mutex::default();
-        if let (Role::Committee(seat), Some(signer)) = (&mut self.of, seat_signer) {
-            seat.set_qax_signer(signer);
-        }
     }
 
     /// The chain of blocks, in a network of many producers.
