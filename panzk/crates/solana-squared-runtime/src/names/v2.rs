@@ -141,12 +141,18 @@ impl OriginVerifier for VerifiedOrigin {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lease {
     pub treasury: Hash,
     pub lamports: u64,
     pub slots: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub grace_slots: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -178,6 +184,67 @@ impl Setup {
         if self.params.is_empty() && pin == [0; 50] { return Ok(None); }
         ToprfPublicParams::from_pinned_bytes(&hex::decode(&self.params).map_err(err)?, &pin)
             .map(Some).ok_or_else(|| "invalid TOPRF commitment".into())
+    }
+}
+
+/// Manifest pins enforced on `Op::Configure` and state validation when present.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ManifestPins {
+    pub toprf_key_commit: Option<Digest>,
+    pub epoch: u64,
+    pub lease: Option<Lease>,
+    pub receipt_roster: Option<Hash>,
+}
+
+impl ManifestPins {
+    pub(crate) fn from_manifest(m: &crate::config::NetworkManifest) -> Result<Self, String> {
+        let toprf_key_commit = m
+            .directory_toprf_key_commit_hex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(bytes::<50>)
+            .transpose()?;
+        let receipt_roster = m
+            .directory_receipt_roster_hex
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(bytes::<32>)
+            .transpose()?;
+        Ok(Self {
+            toprf_key_commit,
+            epoch: m.directory_epoch,
+            lease: m.directory_lease.clone(),
+            receipt_roster,
+        })
+    }
+
+    pub(crate) fn check(&self, setup: &Setup) -> Result<(), String> {
+        let committee = setup.committee()?;
+        let epoch = committee.as_ref().map_or(0, |p| p.epoch());
+        let roster = committee.as_ref().and_then(crate::cli::directory_receipt_roster);
+        self.check_resolved(setup, epoch, roster)
+    }
+
+    pub(crate) fn check_resolved(&self, setup: &Setup, epoch: u64, roster: Option<Hash>) -> Result<(), String> {
+        if let Some(pin) = self.toprf_key_commit {
+            if bytes::<50>(&setup.toprf_key_commit)? != pin {
+                return Err("directory setup TOPRF commitment differs from manifest pin".into());
+            }
+        }
+        if self.epoch != 0 && epoch != self.epoch {
+            return Err("directory setup epoch differs from manifest pin".into());
+        }
+        if let Some(lease) = &self.lease {
+            if setup.lease.as_ref() != Some(lease) {
+                return Err("directory setup lease differs from manifest pin".into());
+            }
+        }
+        if let Some(expected) = self.receipt_roster {
+            if roster != Some(expected) {
+                return Err("directory setup receipt roster differs from manifest pin".into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -508,6 +575,7 @@ pub struct State {
     log: Vec<(u64, Came, Arc<[u8]>)>,
     chain: Hash,
     pins: OnceLock<Result<(Hash, DirectoryRoot, bool), String>>,
+    roster: OnceLock<Result<(u64, Option<Hash>), String>>,
     closed: Closed,
 }
 
@@ -525,7 +593,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             setup: None, machine: od::Directory::genesis([0; 50], od::FORCE_WINDOW), records: vec![], next_slot: 0, locks: BTreeMap::new(),
-            approvals: BTreeMap::new(), board: Default::default(), log: vec![], chain: [0; 32], pins: OnceLock::new(), closed: Closed::default(),
+            approvals: BTreeMap::new(), board: Default::default(), log: vec![], chain: [0; 32], pins: OnceLock::new(), roster: OnceLock::new(), closed: Closed::default(),
         }
     }
 }
@@ -538,6 +606,25 @@ thread_local! {
 }
 
 impl State {
+    /// Check manifest pins against `self.setup` without re-decoding `params` or re-hashing
+    /// the receipt-key roster on repeated `DeskState::holds` calls.
+    pub(crate) fn check_manifest_pins(&self, pins: &ManifestPins) -> Result<(), String> {
+        let Some(setup) = self.setup.as_ref() else { return Ok(()) };
+        if pins.toprf_key_commit.is_none() && pins.epoch == 0 && pins.lease.is_none() && pins.receipt_roster.is_none() {
+            return Ok(());
+        }
+        let (epoch, roster) = self
+            .roster
+            .get_or_init(|| {
+                let committee = setup.committee()?;
+                let epoch = committee.as_ref().map_or(0, |p| p.epoch());
+                let roster = committee.as_ref().and_then(crate::cli::directory_receipt_roster);
+                Ok((epoch, roster))
+            })
+            .clone()?;
+        pins.check_resolved(setup, epoch, roster)
+    }
+
     /// Includes the previous chain, slot, ingress and exact operation bytes.
     pub(crate) fn action_root(&self) -> Root { key_of(&self.chain) }
 
@@ -698,6 +785,7 @@ impl State {
                 self.machine.epoch = epoch;
                 self.advance(slot)?;
                 self.setup = Some(setup);
+                self.roster.take();
             }
             Op::Register { record, signature, attestation } =>
                 self.register(scope, payload, came, &record, &signature, None, attestation.as_deref())?,

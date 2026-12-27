@@ -59,7 +59,7 @@ fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Sch
     let auth = load_ed25519_signing_key(dir.join("net/keys/authority.key")).unwrap();
     let setup = Setup {
         lease: committee.filter(|p| p.threshold() >= 2).map(|_| names::v2::Lease {
-            treasury: [71; 32], lamports: 101, slots: 1000,
+            treasury: [71; 32], lamports: 101, slots: 1000, grace_slots: 0,
         }),
         web: Some(names::v2::WebPolicy {
             threshold: 2, public_profile_roots: None, earliest: 1_765_151_700, latest: 1_765_152_300,

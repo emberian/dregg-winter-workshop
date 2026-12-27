@@ -182,6 +182,7 @@ pub use pool_env::{PoolEnv, ProvedPoolEnv};
 /// What a node knows of the instance beside its state.
 pub struct Env {
     naming_authority: [u8; 32],
+    directory_pins: names::v2::ManifestPins,
     pub of: StepChain,
     pub inst: Root,
     /// The vault's address, its first committee, whose numbers every later one has, its members, and which batches each has. Who has the seats later is in the state ([`Seats`]).
@@ -361,6 +362,7 @@ impl Env {
         let floors = floors.filter(|p| has(p)).map(Path::to_path_buf).or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from));
         Ok(Env {
             naming_authority: m.authority_pubkey()?,
+            directory_pins: names::v2::ManifestPins::from_manifest(m)?,
             inst: of.instance(),
             of,
             instance: m.vault_address()?,
@@ -1857,6 +1859,7 @@ impl DeskState {
             None => doors::NONE,
         };
         if self.names.v2.setup.as_ref().is_some_and(|s| s.authority != env.naming_authority)
+            || self.names.v2.check_manifest_pins(&env.directory_pins).is_err()
             || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.doors_digest(env), &closed, &env.inst, &self.ledger) {
             return Err("the directory of names, the studio or the doors are not the ledger's".into());
         }
@@ -4042,8 +4045,10 @@ impl Work {
                 let payload = unhex("a name's transaction", tx_hex)?;
                 if payload.starts_with(names::v2::MAGIC) {
                     use names::v2::Op;
-                    if !matches!(Op::decode(&payload)?, Op::Configure { .. } | Op::Register { .. }) {
-                        return Err("onboarding needs a ledger action".into());
+                    match Op::decode(&payload)? {
+                        Op::Configure { ref setup, .. } => env.directory_pins.check(setup)?,
+                        Op::Register { .. } => {}
+                        _ => return Err("onboarding needs a ledger action".into()),
                     }
                     let slot = self.slot();
                     self.book.v2(&mut self.state.names, &env.naming_authority, slot, &payload, None)?;

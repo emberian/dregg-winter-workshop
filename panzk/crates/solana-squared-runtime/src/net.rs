@@ -2508,13 +2508,19 @@ pub async fn start_daemon(
     let heard = Mutex::<peers::Heard>::default();
     let listener = TcpListener::bind(&cfg.bind_addr).await.map_err(|e| format!("{}: {e}", cfg.bind_addr))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let local_names = if enabled {
+    let names_v2_dir = cfg.directory_dir.clone().unwrap_or_else(|| cfg.wal_dir.join("names-v2"));
+    let has_v2_seat = names_v2_dir.join("seat.bin").is_file();
+    let has_v2_gateway = names_v2_dir.join("seats.json").is_file();
+    if cfg.directory_dir.is_some() && !has_v2_seat && !has_v2_gateway {
+        return Err(format!("configured directory_dir {} has neither seat.bin nor seats.json", names_v2_dir.display()));
+    }
+    let seat_enabled = enabled || (cfg.directory_dir.is_some() && has_v2_seat);
+    let local_names = if seat_enabled {
         if !addr.ip().is_loopback() || cfg.auth_token.as_deref().is_none_or(|s| s.trim().is_empty()) || cfg.outside {
             return Err("experimental names require an authenticated loopback test node".into());
         }
-        let dir = cfg.wal_dir.join("names-v2");
         let scope = crate::names::Names::scope(&manifest.step_chain()?.instance());
-        Some(Arc::new(crate::names_desk::v2::Local::provisioned(&dir, scope, seat)?))
+        Some(Arc::new(crate::names_desk::v2::Local::provisioned(&names_v2_dir, scope, seat)?))
     } else {
         if seat.is_some() { return Err("release seat supplied to a disabled responder".into()); }
         None
@@ -2785,7 +2791,7 @@ pub async fn start_daemon(
     } else {
         None
     };
-    let blind_gateway = blind_names::Gateway::load(&cfg.wal_dir)?.map(Arc::new);
+    let blind_gateway = blind_names::Gateway::load_dir(&names_v2_dir)?.map(Arc::new);
     let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));

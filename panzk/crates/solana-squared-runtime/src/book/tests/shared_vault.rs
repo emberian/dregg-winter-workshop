@@ -121,7 +121,7 @@ fn browser_global_lease_credits_the_treasury_through_the_vault() {
     let treasury = [71; 32];
     let setup = Setup {
         authority: pk(&authority), web: None, threshold: 0, schedules: vec![],
-        lease: Some(names::v2::Lease { treasury, lamports: 101, slots: 1000 }),
+        lease: Some(names::v2::Lease { treasury, lamports: 101, slots: 1000, grace_slots: 0 }),
         toprf_key_commit: top.clone(), params: hex::encode(&params),
     };
     one(&mut t, Op::Configure { signature: sig(&authority, &setup.message(&scope)), setup });

@@ -334,6 +334,18 @@ pub struct NetworkManifest {
     /// The issuer whose credentials the ledger's doors take, and what they ask. `None`: it has no such doors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_credentials: Option<crate::doors::DoorsConfig>,
+    /// Pinned 50-byte TOPRF committee commitment; when set, nodes refuse `Op::Configure` with any other commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_toprf_key_commit_hex: Option<String>,
+    /// Pinned directory epoch; when non-zero, nodes refuse `Op::Configure` with any other TOPRF epoch.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub directory_epoch: u64,
+    /// Pinned global-handle lease policy; when set, nodes refuse `Op::Configure` with any other lease, and `localnet up` configures the directory on startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_lease: Option<crate::names::v2::Lease>,
+    /// Pinned 32-byte digest of the certifying TOPRF receipt-key roster (`DRGCER04`); when set, nodes refuse `Op::Configure` whose committee roster differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_receipt_roster_hex: Option<String>,
     /// The agent that nobody has the key of which the network begins with, if it begins with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_agent: Option<crate::agent::GenesisAgentConfig>,
@@ -1021,6 +1033,15 @@ pub struct RoleConfig {
     /// Of any node, one or several: what it brings the network of other chains, and the endpoints that it reads them from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relayer: Option<crate::chain_relayer::RelayerConfig>,
+    /// Provisioned v2 directory responder or blind-gateway directory (`names-v2/`).
+    /// A committee seat directory holds `seat.bin`, `params.bin`, `committee.pin`, `rate.json` and `spent.bin`;
+    /// a gateway directory (`light-client` / `sequencer`) holds `seats.json`, `params.bin`, `committee.pin` and `rate.key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_dir: Option<PathBuf>,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 fn default_poll_ms() -> u64 {
@@ -1075,6 +1096,7 @@ impl RoleConfig {
             onion_key_file: None,
             credentials: None,
             relayer: None,
+            directory_dir: None,
         }
     }
 

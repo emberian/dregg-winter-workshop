@@ -794,3 +794,313 @@ fn vault_node_multipart_registration_and_duplicate_receipt() {
     assert_eq!(pair.state.ledger.inbox, l1.head().unwrap().total);
     assert_ne!(complete.header.post_state, duplicate.header.post_state);
 }
+
+/// Exercises `localnet up --directory` end-to-end on a live proof-settled (`L1ZkProof`) localnet:
+/// 1. Verifies `Op::Configure` settled on Solana L1 (`l1_seq > 0`), `GET /node/names` serves a
+///    priced `v2` directory (`1,000,000` lamports to dedicated `keys/directory-treasury.key`),
+///    `GET /node/state` exposes `directoryV2` (`unproved` before the edit book), and `front`
+///    serves `GET /node/names/v2/params`, `POST /node/names/v2/ticket`, and `POST /node/names/v2/blind-eval`
+///    across 3 live committee seats producing an authenticated `directoryQuote`, blind shares, and
+///    2,420-byte ML-DSA-44 receipts.
+/// 2. Verifies the resulting multi-part `leaseUpload` from those live seats enqueues via `OP_ENQUEUE`
+///    on a separate Lean V3 custody vault (`vault_node.so` + `Pair`, batches applied directly without
+///    a settlement proof), registering mode-2 `@alice` and crediting `1,000,000` lamports to `treasury`.
+#[test]
+fn localnet_directory_flag_serves_priced_quote_evaluates_toprf_and_registers_paid_handle() {
+    use panzk_zkvm::solana_squared::{NATIVE, net as ledger_net};
+    use solana_squared_node::book::names_of;
+    use solana_squared_node::cli::{
+        DIRECTORY_EPOCH, DIRECTORY_LEASE_LAMPORTS, DIRECTORY_LEASE_SLOTS, bootstrap_l1_with_verifier,
+    };
+    use solana_squared_node::config::load_secret_32;
+    use solana_squared_node::l1::clean::Kind as InboxKind;
+    use solana_squared_node::names::{Names, Outcome};
+    use solana_squared_node::vault_program;
+    use std::process::{Child, Command, Stdio};
+
+    struct FrontProc {
+        child: Child,
+        node_url: String,
+    }
+    impl Drop for FrontProc {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let net_dir = dir.path().join("net");
+    let net = Net::of(
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                localnet_up(&LocalnetOptions {
+                    directory: true,
+                    provers: 1,
+                    pool: false,
+                    relays: Some(0),
+                    base_port: free_ports(),
+                    max_seqs: 16,
+                    program: Some(vault_program()),
+                    binary: Some(env!("CARGO_BIN_EXE_solana-squared").into()),
+                    ..LocalnetOptions::new(&net_dir)
+                })
+            })
+            .join()
+            .unwrap()
+        })
+        .unwrap(),
+        dir,
+    );
+
+    // Put a real `front` proxy in front of light-client (same topology as `scripts/browser-network.mjs`).
+    let front_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(front_dir.path().join("web")).unwrap();
+    fs::write(front_dir.path().join("web/index.html"), "<!doctype html>").unwrap();
+    let front_bind = format!("127.0.0.1:{}", free_ports());
+    let front_toml = front_dir.path().join("front.toml");
+    fs::write(
+        &front_toml,
+        format!(
+            "bind_addr = {front_bind:?}\nweb_root = {:?}\nnode = {:?}\nothers = [{:?}]\nsequencer = {:?}\n\
+             [limits]\nlooks = 100000\nactions = 100000\nall_actions = 100000\nqueries = 100000\nall_queries = 100000\n",
+            front_dir.path().join("web"),
+            net.gateway,
+            net.sequencer,
+            net.sequencer,
+        ),
+    )
+    .unwrap();
+    let front_proc = FrontProc {
+        child: Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .args(["front", "--config"])
+            .arg(&front_toml)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+        node_url: format!("http://{front_bind}/node"),
+    };
+    until("front proxy health", || {
+        ureq::get(&format!("{}/health", front_proc.node_url)).call().ok().map(drop)
+    });
+    let front = &front_proc.node_url;
+
+    // 1. Verify Op::Configure settled on Solana L1, dedicated treasury key, GET /names, GET /state (venueProofs), and GET /names/v2/params through front.
+    let status_view = ask("GET", &format!("{front}/status"), None).unwrap();
+    assert!(num(&status_view["l1_seq"]) > 0, "Op::Configure must settle on Solana L1 before localnet_up returns: {status_view}");
+    let treasury = SigningKey::from_bytes(&load_secret_32(net.of.dir.join("keys/directory-treasury.key")).unwrap())
+        .verifying_key()
+        .to_bytes();
+    let authority = net.m().authority_pubkey().unwrap();
+    let payer = SigningKey::from_bytes(&load_secret_32(net.of.dir.join("keys/payer.key")).unwrap())
+        .verifying_key()
+        .to_bytes();
+    assert_ne!(treasury, authority);
+    assert_ne!(treasury, payer);
+
+    let names_view = ask("GET", &format!("{front}/names"), None).unwrap();
+    assert!(!names_view["v2"].is_null(), "GET /names must expose non-null v2");
+    assert_eq!(names_view["v2"]["lease"]["lamports"], json!(DIRECTORY_LEASE_LAMPORTS.to_string()));
+    assert_eq!(names_view["v2"]["lease"]["slots"], json!(DIRECTORY_LEASE_SLOTS.to_string()));
+    assert_eq!(names_view["v2"]["lease"]["treasury"], json!(treasury.to_vec()));
+    assert_eq!(names_view["v2"]["epoch"], json!(DIRECTORY_EPOCH));
+
+    let state_view = ask("GET", &format!("{front}/state"), None).unwrap();
+    let dir_addr = hex::encode(address_of(&solana_squared_node::names::account()));
+    let dir_row = state_view["venueProofs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["venue"] == "directoryV2")
+        .expect("venueProofs must include directoryV2");
+    assert_eq!(dir_row["address"], json!(dir_addr));
+    assert_eq!(dir_row["l1Proved"], json!(true));
+    assert!(
+        matches!(dir_row["proofMode"].as_str(), Some("unproved" | "l1_proof")),
+        "unexpected directoryV2 proofMode: {dir_row}"
+    );
+
+    let params_view = ask("GET", &format!("{front}/names/v2/params"), None).unwrap();
+    let params_bytes = unhex(&params_view["params"]);
+    let pin_hex = params_view["v2"]["toprfKeyCommit"].as_str().unwrap().to_string();
+    let pin = unhex(&params_view["v2"]["toprfKeyCommit"]);
+    assert_eq!(pin.len(), 50);
+    let seats_json = params_view["seats"].as_array().unwrap();
+    assert_eq!(seats_json.len(), 4);
+    for (i, seat) in seats_json.iter().enumerate() {
+        assert_eq!(seat["id"], json!(i));
+        assert_eq!(seat["path"], json!("/names/v2/blind-eval"));
+    }
+
+    // Verify authenticated `directoryQuote` via the browser WASM desk engine (`solana2_names::Desk`).
+    let mut quote_desk = solana2_names::Desk::default();
+    let net_inst_hex = hex::encode(&wide(&net.inst)[..32]);
+    let (quote, _) = quote_desk
+        .call(
+            &serde_json::to_vec(&json!({
+                "v2": {
+                    "terms": {
+                        "instance": net_inst_hex,
+                        "lettersChain": params_view["letters_chain_hex"],
+                        "v2": params_view["v2"],
+                    }
+                }
+            }))
+            .unwrap(),
+            &params_bytes,
+        )
+        .unwrap();
+    assert_eq!(quote["committee"], json!(pin_hex));
+    assert_eq!(quote["lamports"], json!(DIRECTORY_LEASE_LAMPORTS.to_string()));
+    assert_eq!(quote["slots"], json!(DIRECTORY_LEASE_SLOTS.to_string()));
+    assert_eq!(quote["treasury"], json!(hex::encode(treasury)));
+    assert_eq!(quote["threshold"], json!(3));
+    assert_eq!(quote["total"], json!(4));
+
+    // 2. Stand up the Lean V3 custody vault (`vault_node.so`) with the EXACT TOPRF setup & priced lease
+    //    dealt by `localnet_up --directory`, then run blind TOPRF + certification LIVE through `front`
+    //    across the 3 started committee seats and register a paid mode-2 `@alice` handle.
+    let v3_dir = tempfile::tempdir().unwrap();
+    let mut v3_cluster = generate_cluster_configs(&KeygenOptions {
+        pool: false,
+        custody: true,
+        execution: L1ExecutionKind::in_room("open"),
+        max_seqs: 32,
+        max_rounds: 1,
+        ticket_bits: 0,
+        ..KeygenOptions::new(v3_dir.path().join("net"))
+    })
+    .unwrap();
+    let vm = &mut v3_cluster.manifest;
+    let vp = vm.custody.as_mut().unwrap();
+    (vp.batch_circuit, vp.escape_circuit, vp.epoch_key_hash) = ([0x77; 32], [0xe3; 32], [0x5e; 32]);
+    let v3_program = vault_program::of(vm, None).unwrap();
+    let checker = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../dsig-v2/crates/dsig-lastproof/artifacts/wired-9.so"),
+    )
+    .unwrap();
+    let l1 = bootstrap_l1_with_verifier(vm, &v3_program, &v3_cluster.keys_dir, Some(&checker)).unwrap();
+    let mut pair = Pair::new(vm, v3_dir.path());
+    let v3_inst_hex = hex::encode(&wide(&pair.member.inst)[..32]);
+    let v3_scope = Names::scope(&pair.member.inst);
+    let v3_auth = load_ed25519_signing_key(v3_cluster.keys_dir.join("authority.key")).unwrap();
+    let mut setup: Setup = serde_json::from_slice(&fs::read(net.of.dir.join("keys/directory/setup.json")).unwrap()).unwrap();
+    setup.authority = pk(&v3_auth);
+    let configure = Op::Configure { signature: sig(&v3_auth, &setup.message(&v3_scope)), setup };
+    pair.batch(&[], vec![MempoolAction::Name { tx_hex: hex::encode(configure.encode()) }]).results[0]
+        .as_ref()
+        .unwrap();
+
+    // Live browser blind-TOPRF + ML-DSA-44 receipt certification through `<front>/node` -> light-client -> committee-0..2.
+    let post_octets = |path: &str, body: &[u8]| -> Vec<u8> {
+        let (code, res) = http("POST", &format!("{front}{path}"), &[], Some(body));
+        let mut out = Vec::new();
+        res.into_reader().read_to_end(&mut out).unwrap();
+        assert_eq!(code, 200, "POST {path} failed ({code}): {}", String::from_utf8_lossy(&out));
+        out
+    };
+    let mut desk = solana2_names::Desk::default();
+    let mut desk_call = |op: Value, data: &[u8]| -> (Value, Vec<u8>) {
+        desk.call(&serde_json::to_vec(&json!({ "v2": op })).unwrap(), data).unwrap()
+    };
+    let chosen: [u8; 3] = [0, 1, 2];
+    let mask: u16 = chosen.iter().fold(0u16, |m, &i| m | (1u16 << i));
+    let (_, owner_pk) = desk_call(json!({ "ticket": { "random": hex::encode([0x11; 32]), "seats": [0, 1, 2] } }), &[]);
+    let mut ticket_body = pin.clone();
+    ticket_body.extend_from_slice(&mask.to_le_bytes());
+    ticket_body.extend_from_slice(&owner_pk);
+    let grant = post_octets("/names/v2/ticket", &ticket_body);
+
+    let (_, blind_req) = desk_call(
+        json!({
+            "begin": {
+                "instance": v3_inst_hex,
+                "locator": { "kind": "GlobalHandle", "handle": "alice" },
+                "random": hex::encode([0x22; 32]),
+                "committee": pin_hex,
+                "grant": hex::encode(&grant),
+            }
+        }),
+        &params_bytes,
+    );
+    let mut shares = Vec::new();
+    for id in chosen {
+        let mut body = pin.clone();
+        body.push(id);
+        body.push(0); // hop 0 -> gateway forwards hop 1 to committee-{id}
+        body.extend_from_slice(&blind_req);
+        let reply = post_octets("/names/v2/blind-eval", &body);
+        assert_eq!((reply[8], reply[9]), (id, 0));
+        shares.extend_from_slice(&reply);
+    }
+    let (issue_step, issue_bytes) = desk_call(json!({ "issue": { "random": hex::encode([0x33; 32]) } }), &shares);
+    assert_eq!(issue_step["step"], json!("certify"), "{issue_step}");
+    let mut receipts = Vec::new();
+    for id in chosen {
+        let mut body = pin.clone();
+        body.push(id);
+        body.push(0);
+        body.extend_from_slice(&issue_bytes);
+        let receipt = post_octets("/names/v2/blind-eval", &body);
+        assert_eq!(receipt.len(), 2420);
+        receipts.extend_from_slice(&receipt);
+    }
+    let (cert_step, _) = desk_call(json!("certified"), &receipts);
+    assert_eq!(cert_step["step"], json!("ready"), "{cert_step}");
+
+    let job = oblivious_naming::job::Job {
+        secret: [0x44; 32],
+        random: [0x55; 32],
+        scope: v3_scope,
+        guardians: [0; 32],
+        replaces: None,
+        account: [0x66; 32],
+        solana: [0x77; 32],
+        payment: [0x88; 1584],
+        name: "alice".into(),
+    };
+    let meta = serde_json::to_vec(&json!({
+        "slot": "0",
+        "expiry": "500",
+        "mode": "global_handle",
+        "toprfKeyCommit": pin_hex,
+    }))
+    .unwrap();
+    let mut reg_body = b"DRGNV2J1".to_vec();
+    reg_body.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    reg_body.extend_from_slice(&meta);
+    reg_body.extend_from_slice(&job.to_bytes());
+    let (_, signed_bytes) = desk_call(json!("register"), &reg_body);
+    let signed: Value = serde_json::from_slice(&signed_bytes).unwrap();
+    let name_key: [u8; 50] = unhex(&signed["nameKey"]).try_into().unwrap();
+    let upload_id: Hash = unhex(&signed["leaseUpload"]["id"]).try_into().unwrap();
+    let parts = signed["leaseUpload"]["parts"].as_array().unwrap();
+    assert!(parts.len() > 1);
+
+    for (i, part) in parts.iter().enumerate() {
+        let payload = unhex(part);
+        let fee = if i == 0 { DIRECTORY_LEASE_LAMPORTS } else { 0 };
+        l1.enqueue(InboxKind::EpochEnvelope, treasury, fee, None, &payload, None).unwrap();
+        let posted = l1.inbox_record(i as u64).unwrap();
+        let entry = posted.wire().to_entry().unwrap();
+        let settled = pair.batch(std::slice::from_ref(&entry), vec![]);
+        let done = i + 1 == parts.len();
+        let ordered = names_of(&settled.data).unwrap().ordered;
+        if done {
+            assert_eq!(ordered, [(upload_id, Outcome::Done)]);
+        } else {
+            assert!(ordered.is_empty(), "part {i} should not complete before final part");
+        }
+    }
+    assert_eq!(
+        ledger_net(&pair.state.ledger.get(&key_of(&treasury)).unwrap().holds(), NATIVE),
+        i128::from(DIRECTORY_LEASE_LAMPORTS),
+    );
+    let settled_meta = pair.state.names.v2_metadata(true).unwrap();
+    assert_eq!(settled_meta["count"], json!(1));
+    let raw_rec = unhex(&settled_meta["records"][0]);
+    let hdr = CompactRecordHeaderRow::from_bytes(&raw_rec[..COMPACT_RECORD_ROW_BYTES]).unwrap();
+    assert_eq!((hdr.mode_tag, hdr.name_key, hdr.record_seq, hdr.lease_expiry), (2, name_key, 1, 500));
+    Pins::read(&settled_meta, &v3_scope, &pair.state.names.mail().0).unwrap();
+}

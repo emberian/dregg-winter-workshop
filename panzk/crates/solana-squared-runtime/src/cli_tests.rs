@@ -1376,3 +1376,154 @@ fn the_page_is_tested_on_a_network_that_a_node_tells_of() {
     // What no proof settles has no word, or the page would offer it.
     assert_eq!((&told["settledBy"], told.get("agents"), told.get("contracts")), (&Value::from("proof"), None, None));
 }
+
+#[test]
+fn directory_flag_parses_and_deals_certifying_seats_gateway_and_priced_lease() {
+    use oblivious_naming::toprf::ToprfSeat;
+    let parse_up = |extra: &[&str]| {
+        let cli = Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net"].iter().chain(extra)).unwrap();
+        let Commands::Localnet { action } = cli.command else { panic!("expected localnet") };
+        action.options().unwrap()
+    };
+    assert!(!parse_up(&[]).directory);
+    assert!(!parse_up(&["--demo-cohort"]).directory);
+    assert!(parse_up(&["--directory"]).directory);
+    let both = parse_up(&["--directory", "--demo-cohort"]);
+    assert!(both.directory && both.demo_cohort);
+    let kg = Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "net", "--directory"]).unwrap();
+    assert!(matches!(kg.command, Commands::Keygen { directory: true, .. }));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("net");
+    let made = generate_cluster_configs(&KeygenOptions {
+        directory: true,
+        pool: false,
+        max_seqs: 2,
+        max_rounds: 1,
+        ticket_bits: 0,
+        tickets: 0,
+        relays: Some(0),
+        ..KeygenOptions::new(&out)
+    })
+    .unwrap();
+    let m = &made.manifest;
+    assert_eq!(NetworkManifest::load(&made.network).unwrap(), *m);
+
+    let treasury_key = made.keys_dir.join("directory-treasury.key");
+    assert!(treasury_key.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&treasury_key).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let treasury = SigningKey::from_bytes(&load_secret_32(&treasury_key).unwrap()).verifying_key().to_bytes();
+    let authority = m.authority_pubkey().unwrap();
+    let payer = SigningKey::from_bytes(&load_secret_32(made.keys_dir.join("payer.key")).unwrap()).verifying_key().to_bytes();
+    assert_ne!(treasury, authority);
+    assert_ne!(treasury, payer);
+
+    let lease = m.directory_lease.as_ref().expect("manifest directory_lease");
+    assert_eq!(lease.treasury, treasury);
+    assert!(lease.lamports >= 890_880, "lease price must clear Solana's 0-byte rent-exempt minimum");
+    assert_eq!(lease.lamports, DIRECTORY_LEASE_LAMPORTS);
+    assert_eq!(lease.slots, DIRECTORY_LEASE_SLOTS);
+    assert_eq!(lease.grace_slots, DIRECTORY_LEASE_GRACE_SLOTS);
+    assert_eq!(m.directory_epoch, DIRECTORY_EPOCH);
+
+    let setup_path = made.keys_dir.join("directory/setup.json");
+    let setup: crate::names::v2::Setup = serde_json::from_slice(&fs::read(&setup_path).unwrap()).unwrap();
+    assert_eq!(setup.authority, authority);
+    assert_eq!(setup.lease.as_ref(), Some(lease));
+    assert_eq!(m.directory_toprf_key_commit_hex.as_deref(), Some(setup.toprf_key_commit.as_str()));
+    let params = setup.committee().unwrap().expect("TOPRF params");
+    assert!(params.certifies());
+    assert_eq!((params.epoch(), params.threshold(), params.total_seats()), (DIRECTORY_EPOCH, 3, 4));
+    assert_eq!(
+        m.directory_receipt_roster_hex.as_deref(),
+        Some(hex::encode(directory_receipt_roster(&params).unwrap()).as_str()),
+    );
+
+    for (i, cfg_path) in made.committee.iter().enumerate() {
+        let cfg = RoleConfig::load(cfg_path).unwrap();
+        let expected = made.keys_dir.join("directory").join(i.to_string()).join("names-v2");
+        assert_eq!(cfg.directory_dir.as_ref(), Some(&expected));
+        let mut seat_bytes = fs::read(expected.join("seat.bin")).unwrap();
+        let seat = ToprfSeat::from_private(&params, &seat_bytes).expect("valid TOPRF seat");
+        seat_bytes.fill(0);
+        assert_eq!(usize::from(seat.seat_id()), i);
+        assert!(expected.join("spent.bin").is_file());
+        assert_eq!(fs::read(expected.join("committee.pin")).unwrap(), params.key_commit());
+        assert_eq!(fs::read(expected.join("params.bin")).unwrap(), params.to_bytes());
+    }
+    let gw_dir = made.keys_dir.join("directory/gateway/names-v2");
+    assert_eq!(RoleConfig::load(&made.light_client).unwrap().directory_dir.as_ref(), Some(&gw_dir));
+    assert_eq!(RoleConfig::load(&made.sequencer).unwrap().directory_dir, None);
+    let routes: Vec<String> = serde_json::from_slice(&fs::read(gw_dir.join("seats.json")).unwrap()).unwrap();
+    assert_eq!(routes.len(), 4);
+    for (i, r) in routes.iter().enumerate() {
+        assert_eq!(r, &m.members[i].endpoint);
+    }
+
+    // Verify Env / assemble enforces all four manifest directory pins on Op::Configure.
+    let mut env = crate::book::Env::new(m, None, &tmp.path().join("env")).unwrap();
+    let state = crate::book::DeskState::genesis(&env, m).unwrap();
+    let scope = crate::names::Names::scope(&env.inst);
+    let auth_sk = crate::config::load_ed25519_signing_key(made.keys_dir.join("authority.key")).unwrap();
+    let try_configure = |env: &mut crate::book::Env, cand: crate::names::v2::Setup| -> Result<(), String> {
+        let sig = hex::encode(auth_sk.sign(&cand.message(&scope)).to_bytes());
+        let op = crate::names::v2::Op::Configure { setup: cand, signature: sig };
+        let item = crate::wire::MempoolAction::Name { tx_hex: hex::encode(op.encode()) }.into();
+        let public = crate::book::PublicPart { slot: 1, prices: [1, 1, 1_000], items: vec![item], ..Default::default() };
+        let assembled = crate::book::assemble(env, &state, &public, &[], false)?;
+        assembled.results[0].as_ref().map(|_| ()).map_err(Clone::clone)
+    };
+    // Wrong lease price refused.
+    let mut bad_price = setup.clone();
+    bad_price.lease.as_mut().unwrap().lamports = 100_000;
+    assert!(try_configure(&mut env, bad_price).unwrap_err().contains("lease differs from manifest pin"));
+    // Wrong treasury refused.
+    let mut bad_treasury = setup.clone();
+    bad_treasury.lease.as_mut().unwrap().treasury = [0x99; 32];
+    assert!(try_configure(&mut env, bad_treasury).unwrap_err().contains("lease differs from manifest pin"));
+    // Wrong committee commitment refused.
+    let other_comm = oblivious_naming::toprf::ToprfCommitteeSetup::deal_deterministic(DIRECTORY_EPOCH, 2, 3, &[0xaa; 32]).unwrap();
+    let mut bad_comm = setup.clone();
+    bad_comm.toprf_key_commit = hex::encode(other_comm.public.key_commit());
+    bad_comm.params = hex::encode(other_comm.public.to_bytes());
+    assert!(try_configure(&mut env, bad_comm).unwrap_err().contains("TOPRF commitment differs from manifest pin"));
+    // Wrong epoch refused (when only epoch/roster pins are checked).
+    let epoch2 = oblivious_naming::toprf::ToprfCommitteeSetup::deal_deterministic(DIRECTORY_EPOCH + 1, 3, 4, &[0xbb; 32]).unwrap();
+    let mut m_epoch_only = m.clone();
+    m_epoch_only.directory_toprf_key_commit_hex = None;
+    m_epoch_only.directory_receipt_roster_hex = None;
+    let mut env_epoch = crate::book::Env::new(&m_epoch_only, None, &tmp.path().join("env-ep")).unwrap();
+    let mut bad_epoch = setup.clone();
+    bad_epoch.toprf_key_commit = hex::encode(epoch2.public.key_commit());
+    bad_epoch.params = hex::encode(epoch2.public.to_bytes());
+    assert!(try_configure(&mut env_epoch, bad_epoch).unwrap_err().contains("epoch differs from manifest pin"));
+    // Wrong receipt roster refused (when only receipt roster pin is checked).
+    let mut m_roster_only = m.clone();
+    m_roster_only.directory_toprf_key_commit_hex = None;
+    m_roster_only.directory_epoch = 0;
+    let mut env_roster = crate::book::Env::new(&m_roster_only, None, &tmp.path().join("env-ro")).unwrap();
+    let mut bad_roster = setup.clone();
+    bad_roster.toprf_key_commit = hex::encode(other_comm.public.key_commit());
+    bad_roster.params = hex::encode(other_comm.public.to_bytes());
+    assert!(try_configure(&mut env_roster, bad_roster).unwrap_err().contains("receipt roster differs from manifest pin"));
+    // Matching setup accepted.
+    try_configure(&mut env, setup.clone()).unwrap();
+
+    let too_small = generate_cluster_configs(&KeygenOptions {
+        directory: true,
+        committee_size: 1,
+        fault_bound: 0,
+        pool: false,
+        max_seqs: 2,
+        max_rounds: 1,
+        ticket_bits: 0,
+        tickets: 0,
+        relays: Some(0),
+        ..KeygenOptions::new(tmp.path().join("one-seat"))
+    });
+    assert!(too_small.unwrap_err().contains("between 2 and"));
+}

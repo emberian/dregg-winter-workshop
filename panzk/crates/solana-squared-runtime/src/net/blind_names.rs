@@ -34,8 +34,7 @@ pub(super) struct Gateway {
 }
 
 impl Gateway {
-    pub(super) fn load(wal: &std::path::Path) -> Result<Option<Self>, String> {
-        let dir = wal.join("names-v2");
+    pub(super) fn load_dir(dir: &std::path::Path) -> Result<Option<Self>, String> {
         let cfg = dir.join("seats.json");
         let err = |e: std::io::Error| e.to_string();
         if !cfg.try_exists().map_err(err)? {
