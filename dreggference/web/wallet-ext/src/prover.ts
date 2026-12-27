@@ -15,6 +15,18 @@ export type Exports = {
 /** Prove `job` and wipe it: what a receiver takes. For something to check, of which nothing is secret, no bytes when it holds. */
 export type Prove = (job: Uint8Array) => Promise<Uint8Array>;
 
+/** Unsigned orders and authenticated return records use the on-demand spends module.
+ * The supplied request uses the wallet JSON format, with decimal strings for amounts. */
+export async function interchain<T>(run: Prove, request: Record<string, unknown>, blob: Uint8Array): Promise<T> {
+  const encoder = new TextEncoder(), json = encoder.encode(JSON.stringify(request));
+  const job = new Uint8Array(12 + json.length + blob.length);
+  job.set(encoder.encode("SSQXC001"));
+  new DataView(job.buffer).setUint32(8, json.length, true);
+  job.set(json, 12);
+  job.set(blob, 12 + json.length);
+  return JSON.parse(new TextDecoder().decode(await run(job))) as T;
+}
+
 /** What a check begins with (`HeldCheck::TAG`). */
 const CHECK = "SSQCHCK1";
 

@@ -3,7 +3,14 @@ use dreggference_wire::interchain::{CrossChainCoReceiptTerms, SolanaOpenOrder};
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::solana_fill::{SolanaFillLane, origin::{RESERVE, Reservation}};
 use serde_json::json;
-use solana2_wallet::{call, json::{Bytes, Json}};
+use solana2_wallet::json::{Bytes, Json, Value};
+
+fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
+    let job = [&b"SSQXC001"[..], &(request.len() as u32).to_le_bytes(), request, blob].concat();
+    let reply = solana2_prover::prove(&job);
+    assert_eq!(reply, solana2_wallet::interchain::call(request, blob).map(|v| v.to_string().into_bytes()));
+    Value::parse(&reply?).ok_or_else(|| "invalid worker reply".into())
+}
 
 #[test]
 fn reserve_intent_checks_both_strict_deadlines() {
@@ -90,7 +97,7 @@ fn read_sweep_checks_both_inbox_links() {
 
 #[test]
 fn paired_shield_binds_and_opens_both_payments() {
-    use solana2_wallet::{open, json::hex};
+    use solana2_wallet::{call, open, json::hex};
     let ask = |op: &str, input: serde_json::Value| {
         let r = call(json!({op:input}).to_string().as_bytes(), &[])?;
         serde_json::from_str::<serde_json::Value>(&r.to_string()).map_err(|e| e.to_string())

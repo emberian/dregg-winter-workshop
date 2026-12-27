@@ -14,6 +14,14 @@
 //! four calls of a GPU, which take numbers and give numbers (`dreggference/web/webgpu-prover`), so it has no way to send what it is
 //! given anywhere; and those calls get only what a proof's verifier has too (`device::WebGpu::PUBLIC`).
 
+// The order builders and the inbox reader have no use for a signing key.
+#[cfg(feature = "spends")]
+#[path = "../../wallet-wasm/src/json.rs"]
+pub mod json;
+#[cfg(feature = "spends")]
+#[path = "../../wallet-wasm/src/interchain.rs"]
+pub mod interchain;
+
 #[cfg(feature = "spends")]
 use zeroize::Zeroize;
 
@@ -176,6 +184,8 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(feature = "spends")]
     let bad = |_| "Not a job this prover knows.";
     match job.first_chunk::<8>() {
+        #[cfg(feature = "spends")]
+        Some(interchain::TAG) => interchain::answer(&job[8..]),
         #[cfg(feature = "spends")]
         // A v1 job lacks the ladder and asset pair needed to prove admission.
         Some(flow_keeper::FLOW_SPEND_JOB) => Err("Approve the order again to include its admission proof.".into()),
