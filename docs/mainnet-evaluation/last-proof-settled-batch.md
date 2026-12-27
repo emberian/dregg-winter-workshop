@@ -152,7 +152,6 @@ The conclusion is a disjunction. The other cases are events in this very batch:
 | Lean | The event | What bounds it |
 |---|---|---|
 | `collisionAt` | Two rows were authenticated at one place of an opening's tree | SHA-256. No probability is stated |
-| `RecordedOpening.ArithmeticFault` | The program's closing weight differs from the protocol's, at an input that the theorem locates | Nothing. That the emitted code computes the right weight is not proved in full |
 | `Check.Unlucky` | The last proof's coins fell in one of fifteen cases | Each is counted over drawn coins |
 | `RecordedOpening.Hit` | A coin of the last proof's opening fell in a bad set | At most 2⁻¹²⁸ of the coins of each phase (`RecordedOpening.bounded`) |
 | `Site.OpeningSmall`, `Site.BatchSmall` | The binary proof's coins let a false claim through | Counted over drawn coins, the opening at 2⁻¹²⁰ |
@@ -191,7 +190,7 @@ The remaining `Layout.ProofExtraction` premise concerns every listed candidate m
 
 The rest are facts about one batch, which whoever has its data can check: that the starting ledger is well formed and under the vault's old root (`Good`, `StateIn`, `RootIn`), that its queue has the deposits in the vault's records and those records are chained as the vault says (`Clean.Inbox.Chained`, `Clean.Inbox.BoundaryRecord`), that its book is configured as the vault was (`BookCfg`), and that the circuit is the custody room (`CustodyRoom`, `CustodyOpening.Installed`).
 
-`Ran.Fair` also has a field `careful`, about how the vault invokes other programs. [`clean_careful`](../../solana-lift/lean/SolanaLift/Ran/CleanCareful.lean) proves it from the program's code and `Ran.Fair.tokens`, for a run that went through. The premises that the [register calls owed](what-solana-squared-assumes.md#owed) for the verifier, `View.agrees` and `MultiExecution.known`, are none of this theorem's: the second is proved from the recorded calls, and a failure of the first is the case `ArithmeticFault`.
+`Ran.Fair.careful`, `MultiExecution.known`, and `OracleView.View.agrees` are all proved theorems rather than assumed fields: [`Ran.Fair.careful`](../../solana-lift/lean/SolanaLift/Ran/History.lean) derives careful invocation from the course and `Ran.Fair.tokens`, [`MultiExecution.known`](../../solana-lift/lean/SolanaLift/Whole/MultiProof.lean) proves defined reads from the recorded calls, and [`RecordedWeightMain`](../../solana-lift/lean/SolanaLift/Whole/RecordedWeightMain.lean) proves that every emitted weight update matches the reference schedule (`Weight.weight_actual_eq_expected_listed`), eliminating `RecordedOpening.ArithmeticFault` (`RecordedOpening.no_arithmetic_fault`) and proving [`OracleView.View.agrees`](../../solana-lift/lean/SolanaLift/LastProof/OracleView.lean).
 
 ### Checked for this page
 

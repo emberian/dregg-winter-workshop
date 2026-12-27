@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.LastProof.CheckedOpening
-import SolanaLift.Whole.ReceiptWitnesses
+import SolanaLift.LastProof.CheckedWeight
+import SolanaLift.LastProof.ClosingClaim
+import SolanaLift.LastProof.ClosingFrame
+import SolanaLift.Whole.KnownRead
 
 /-!
 # The operands of the writes to the opening weight
@@ -137,23 +139,23 @@ private noncomputable def emitted (p : Plan) (name : List UInt64) :=
   primitiveSteps ((l.take (l.length - 3)).drop (ClosingFrame.throughOpening p name).length)
 
 set_option maxRecDepth 35000 in
-set_option maxHeartbeats 800000 in
-private theorem static (q : Plan) (hq : q ∈ [plan9, plan10, plan17, plan18])
+set_option maxHeartbeats 1200000 in
+private theorem static (q : Plan) (hq : q ∈ plans)
     (cols : Option (Nat × Nat)) (name : List UInt64) :
     let p := {q with cols}
     kinds (Sections.EndCheck.weight p) (emitted p name) = schedule p := by
   dsimp only
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
+  simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨x, y⟩ <;> kernel_rfl
 
 attribute [local irreducible] mainSteps runV beforeClose weightAddr
 
 /-- The code writes the weight once for the seed, once per coordinate,
 seven times to add products, and once per non-final batch. -/
-theorem actual_schedule {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
+theorem actual_schedule_listed {p : Plan} (hp : ClosingFrame.Listed p) (cap : ByteArray) (I : Bytes) :
     (actual p cap I).map Prod.fst = schedule p := by
   have addr : weightAddr p cap = Sections.EndCheck.weight p := by
-    have lay := Front.dimensions p hp
+    have lay := ClosingFrame.layout p hp
     rw [Sections.weightAddr_eq p cap lay, Sections.sentAddr_eq p cap lay]
     rfl
   have eq : program p cap = emitted p (circuitName p cap) := by
@@ -165,18 +167,27 @@ theorem actual_schedule {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Byt
   rw [he]
   exact static q hq p.cols _
 
+theorem actual_schedule {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
+    (actual p cap I).map Prod.fst = schedule p := by
+  obtain ⟨q, hq, he⟩ := hp
+  exact actual_schedule_listed ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, he⟩ cap I
+
 /-- The recorded operands reproduce exactly the weight used by the
 machine. This identity requires no arithmetic oracle or opening check. -/
+theorem actual_val_listed {p : Plan} (hp : ClosingFrame.Listed p) (cap : ByteArray) (I : Bytes) :
+    (actual p cap I).foldl update ((startState p cap I).val (weightAddr p cap)) =
+      (beforeClose p cap I).val (weightAddr p cap) := by
+  unfold actual program beforeClose
+  rw [inputs_val, (ClosingFrame.split_at p hp cap).1, run_append,
+    ClosingFrame.prefix_run p hp cap I, flatten _ _ (ClosingFrame.between p cap)]
+  rfl
+
 theorem actual_val {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
     (actual p cap I).foldl update ((startState p cap I).val (weightAddr p cap)) =
       (beforeClose p cap I).val (weightAddr p cap) := by
   obtain ⟨q, hq, he⟩ := hp
-  have listed : ClosingFrame.Listed p := ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, he⟩
-  unfold actual program beforeClose
-  rw [inputs_val, (ClosingFrame.split_at p listed cap).1, run_append,
-    ClosingFrame.prefix_run p listed cap I, flatten _ _ (ClosingFrame.between p cap)]
-  rfl
+  exact actual_val_listed ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, he⟩ cap I
 
-#assert_std_axioms actual_schedule actual_val
+#assert_std_axioms actual_schedule_listed actual_schedule actual_val_listed actual_val
 
 end SolanaLift.LastProof.OpeningRun.Weight

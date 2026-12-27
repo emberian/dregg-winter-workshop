@@ -2,6 +2,7 @@
 import SolanaLift.Whole.RecordedSeed
 import SolanaLift.Whole.RecordedRows
 import SolanaLift.Whole.KnownRead
+import SolanaLift.Whole.RecordedWeightMain
 import SolanaLift.LastProof.CircuitRuns
 
 /-!
@@ -13,11 +14,12 @@ chosen from its two caps before the query is known. Its soundness hypothesis
 uses the full field and the plan's computed distances.
 
 A conflict in an authenticated row is reported before constructing a view.
-A discrepancy in the closing arithmetic exhibits the first wrong input
-to an update of the weight. The seed and every coordinate factor agree.
-The seven products and the opening batches remain to be identified.
-Only the phase draws in `Hit` have a counting bound. Table identity and the
-fixed cells enter at `evidence`, after `accepted`.
+Every emitted weight update equals the reference schedule
+(`Weight.weight_actual_eq_expected`), so `ArithmeticFault` is ruled out
+unconditionally (`no_arithmetic_fault`) and `OracleView.View.agrees` follows
+from the recorded run without any external check. Only the phase draws in
+`Hit` have a counting bound. Table identity and the fixed cells enter at
+`evidence`, after `accepted`.
 -/
 
 namespace SolanaLift.SolanaSquared.Whole
@@ -175,6 +177,17 @@ private theorem without_conflict {k : ByteArray} (v : OracleView.View p k I) (cl
 attribute [local irreducible] Draw
 
 include r in
+/-- Every update to the weight accumulator matches the reference schedule,
+so no recorded run can exhibit an arithmetic fault. -/
+theorem no_arithmetic_fault : ¬ ArithmeticFault R p I := by
+  intro fault
+  have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
+  have aligned := fun D U h => (columns R r.size r.cols r.fits D U h).2
+  have ok := r.known _ rfl
+  obtain ⟨loaded, facts⟩ := r.runs.accepts_installed r.load ok
+  exact Weight.no_weight_mismatch r.image.plan bounds aligned loaded ok facts fault.2.1
+
+include r in
 /-- If the recorded run succeeded and the reference comparison did not,
 the saved weight differs at a nonzero evaluation. Locate the first
 differing operand on this run's schedule. -/
@@ -189,75 +202,43 @@ theorem fault_of_rejection (clear : ¬ collisionAt p (cap R p) I)
   exact ⟨clear, mismatch, Weight.different_of_mismatch r.image.plan bounds aligned ok facts mismatch⟩
 
 /-- Use the recorded success to recover the actual final comparison.
-The mismatch here is an outcome. A zero last polynomial never yields it. -/
+Since `Weight.weight_actual_eq_expected` rules out any weight mismatch,
+no arithmetic-fault disjunct remains. -/
 theorem execution :
-    collisionAt p (cap R p) I ∨ ArithmeticFault R p I ∨
+    collisionAt p (cap R p) I ∨
     ∃ e : MultiExecution R c p I state base, e.view.words = oracle p I ∧ e.view.ms = Opening.msOf p ∧
       (e.view.Broke ↔ r.Hit) := by
   by_cases clash : collisionAt p (cap R p) I
   · exact .inl clash
   right
-  by_cases accepted : decoded p (cap R p) I
-  · right
-    have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
-    let view : OracleView.View p (cap R p) I :=
-      ⟨Opening.alphabet, Opening.msOf p, oracle p I, False, r.sound, fun _ => accepted⟩
-    let e : MultiExecution R c p I state base :=
-      ⟨r.size, r.cols, bounds, r.image, r.calls, r.runs, r.load,
-        r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
-        fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
-        r.challenges, r.messages, view⟩
-    refine ⟨e, rfl, rfl, ?_⟩
-    have same : view.bad id = r.bad := by kernel_rfl
-    change view.Broke ↔ r.Hit
-    rw [without_conflict view id, same]
-    exact Iff.rfl
-  · exact .inl (r.fault_of_rejection clash accepted)
+  have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
+  have aligned := fun D U h => (columns R r.size r.cols r.fits D U h).2
+  have ok := r.known _ rfl
+  obtain ⟨loaded, _⟩ := r.runs.accepts_installed r.load ok
+  let view : OracleView.View p (cap R p) I :=
+    ⟨Opening.alphabet, Opening.msOf p, listed_of_multi r.image.plan, bounds, aligned, loaded, ok,
+      fun _ => r.sound id⟩
+  let e : MultiExecution R c p I state base :=
+    ⟨r.size, r.cols, bounds, r.image, r.calls, r.runs, r.load,
+      r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
+      fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
+      r.challenges, r.messages, view⟩
+  refine ⟨e, rfl, rfl, ?_⟩
+  change view.Broke ↔ r.Hit
+  rw [without_conflict view clash]
+  exact Iff.rfl
 
 /-- Use the receipt consumer itself. Identification of a candidate table
 and any assumption about the fixed cells are unnecessary at this stage. -/
 theorem accepted :
-    collisionAt p (cap R p) I ∨ ArithmeticFault R p I ∨
+    collisionAt p (cap R p) I ∨
     (∃ T, Opening.Close p OracleView.roots (Opening.msOf p 0) (oracle p I 0) T ∧
       AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ r.Hit := by
-  rcases r.execution with clash | mismatch | ⟨e, words, ms, broke⟩
+  rcases r.execution with clash | ⟨e, words, ms, broke⟩
   · exact .inl clash
-  · exact .inr (.inl mismatch)
-  refine .inr (.inr ?_)
+  refine .inr ?_
   rw [← words, ← ms, ← broke]
   exact e.accepted
-
-include r in
-/-- All initial coordinate factors are proved by `Weight.seed`. It
-suffices to match the inputs to the seven product additions and each
-batch addition. This test does not read the final weight, polynomial,
-claim or outcome of the comparison. -/
-theorem no_fault_of_addends
-    (each : ∀ i, p.n + 1 ≤ i → i < (Weight.schedule p).length →
-      (Weight.actual p (cap R p) I)[i]? = (Weight.expected p (circuitName p (cap R p)) I)[i]?) :
-    ¬ ArithmeticFault R p I := by
-  intro fault
-  obtain ⟨i, lo, hi, _, _, _, _, left, right, ne, _⟩ :=
-    Weight.first_addend r.image.plan fault.2.2
-  exact ne (Prod.mk.inj (Option.some.inj (left.symm.trans ((each i lo hi).trans right)))).2
-
-theorem accepted_of_addends
-    (each : ∀ i, p.n + 1 ≤ i → i < (Weight.schedule p).length →
-      (Weight.actual p (cap R p) I)[i]? = (Weight.expected p (circuitName p (cap R p)) I)[i]?) :
-    collisionAt p (cap R p) I ∨
-    (∃ T, Opening.Close p OracleView.roots (Opening.msOf p 0) (oracle p I 0) T ∧
-      AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ r.Hit := by
-  exact r.accepted.imp_right fun ok => ok.resolve_left (r.no_fault_of_addends each)
-
-/-- Compare inputs to the individual updates only. Neither the final
-weight, the polynomial, nor the decoded acceptance test is compared. -/
-theorem accepted_of_terms
-    (each : ∀ i, i < (Weight.schedule p).length →
-      (Weight.actual p (cap R p) I)[i]? = (Weight.expected p (circuitName p (cap R p)) I)[i]?) :
-    collisionAt p (cap R p) I ∨
-    (∃ T, Opening.Close p OracleView.roots (Opening.msOf p 0) (oracle p I 0) T ∧
-      AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ r.Hit := by
-  exact r.accepted_of_addends fun i _ hi => each i hi
 
 /-- The two additional premises identify the finite table and all five
 fixed blocks. Neither condition is supplied by the receipt's circuit name. -/
@@ -266,14 +247,13 @@ theorem evidence
       ∀ i, i < 2 ^ p.n → T i = c.table i)
     (cells : ∀ row b u, row < 2 ^ R.circuit.k → b < 5 → u < 64 →
       c.table (cellAt row (27 + b) u) = bitE (Cap.fixedCell R.circuit R.hashing row b u)) :
-    collisionAt p (cap R p) I ∨ ArithmeticFault R p I ∨
+    collisionAt p (cap R p) I ∨
     ∃ e : MultiEvidence R c p I state base, e.view.words = oracle p I ∧ e.view.ms = Opening.msOf p ∧
       (e.view.Broke ↔ r.Hit) := by
-  rcases r.execution with clash | mismatch | ⟨e, words, ms, broke⟩
+  rcases r.execution with clash | ⟨e, words, ms, broke⟩
   · exact .inl clash
-  · exact .inr (.inl mismatch)
   rw [← words, ← ms] at binding
-  exact .inr (.inr ⟨⟨e, binding, cells⟩, words, ms, broke⟩)
+  exact .inr ⟨⟨e, binding, cells⟩, words, ms, broke⟩
 
 /-- The same receipt as in `settled_batch`. A draw in an opening phase
 and the fifteen counted cases of the binary proof remain distinct. -/
@@ -284,29 +264,14 @@ theorem settled_run {program vault receipt : Dg} {tx : Past_} {book : List (BitV
       c.table (cellAt row (27 + b) u) = bitE (Cap.fixedCell R.circuit R.hashing row b u))
     (room : CustodyRoom R book) (same : ReceiptAt (tx.before receipt) state base)
     (s : Settlement program tx vault receipt) :
-    collisionAt p (cap R p) I ∨ ArithmeticFault R p I ∨
+    collisionAt p (cap R p) I ∨
       SettledRun R book c.stmt tx vault receipt (R.circuit.streams (memWord c.table)) ∨ c.Unlucky R ∨ r.Hit := by
-  rcases r.evidence binding cells with clash | mismatch | ⟨e, _, _, broke⟩
+  rcases r.evidence binding cells with clash | ⟨e, _, _, broke⟩
   · exact .inl clash
-  · exact .inr (.inl mismatch)
   rw [← broke]
-  exact .inr (.inr (e.settled_run room same s))
+  exact .inr (e.settled_run room same s)
 
-/-- A discrepancy at a nonzero polynomial cannot be explained away by
-choosing another alphabet, collision proposition or set of exceptions.
-No view with these same committed words can then agree with the run. -/
-#tooth no_substitute : ∀ (_r : RecordedOpening R c p I state base),
-    ArithmeticFault R p I → ∀ v : OracleView.View p (cap R p) I, v.words ≠ oracle p I := by
-  intro recd fault v same
-  have bounds := fun D U h => (columns R recd.size recd.cols recd.fits D U h).1
-  have aligned := fun D U h => (columns R recd.size recd.cols recd.fits D U h).2
-  have ok := recd.known _ rfl
-  obtain ⟨loaded, facts⟩ := recd.runs.accepts_installed recd.load ok
-  have verdict := v.agrees facts
-  rw [same] at verdict
-  exact (multi_decoded_iff recd.image.plan bounds aligned loaded ok facts fault.1).mp verdict fault.2.1
-
-#assert_std_axioms from_rows known no_substitute columns installed bounded fault_of_rejection execution accepted no_fault_of_addends accepted_of_addends accepted_of_terms evidence settled_run
+#assert_std_axioms from_rows known no_arithmetic_fault columns installed bounded fault_of_rejection execution accepted evidence settled_run
 
 end RecordedOpening
 end SolanaLift.SolanaSquared.Whole

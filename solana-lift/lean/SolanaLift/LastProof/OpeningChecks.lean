@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.LastProof.OpeningRun
-import SolanaLift.LastProof.OracleView
+import SolanaLift.LastProof.OracleDecode
 
 /-!
 # From the verifier's query checks to the oracle protocol

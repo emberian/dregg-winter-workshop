@@ -584,10 +584,12 @@
       "fields": {
         "alphabet": "run: data",
         "ms": "run: data",
-        "words": "run: data",
-        "collision": "run: names the event that the trees collided",
-        "sound": "cited [PROXIMITY-BOUNDS]: WHIR round by round (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12",
-        "agrees": "to prove: that what the opening's emitted checks found is what the oracle protocol's verifier asks"
+        "plan": "run: a computation on the plan (one of the seven listed verifier plans)",
+        "bounds": "run: a computation on the plan and the circuit",
+        "aligned": "run: a computation on the plan and the circuit",
+        "loaded": "run: the verifier checked the installed root table and circuit commitment in the input bytes (proved by MachineCalls.Recorded.accepts_installed)",
+        "ok": "run: the verifier read only defined addresses (proved from the recorded calls by KnownInputs.of_recorded)",
+        "sound": "cited [PROXIMITY-BOUNDS]: WHIR round by round (ePrint 2024/1586) with the Johnson-regime bounds of 2026/2056 Thm 5.12"
       }
     }
   ],

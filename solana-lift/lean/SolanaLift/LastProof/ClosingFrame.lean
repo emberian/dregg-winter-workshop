@@ -17,6 +17,10 @@ open Front (claim)
 
 set_option autoImplicit false
 
+def decoded (p : Plan) (cap : ByteArray) (I : Bytes) : Prop :=
+  Opening.accepts p OracleView.roots (oracle p I 0) (OracleView.weight p (circuitName p cap) I)
+    (OracleView.value p (circuitName p cap) I) (trOf p cap I) = true
+
 namespace ClosingFrame
 
 def away (c s d n : Nat) : Bool :=

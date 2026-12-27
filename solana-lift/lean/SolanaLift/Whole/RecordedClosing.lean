@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.LastProof.CheckedOpening
+import SolanaLift.LastProof.CheckedWeight
+import SolanaLift.LastProof.ClosingClaim
+import SolanaLift.LastProof.ClosingFrame
 
 /-!
 # The last comparison for the plan selected by the emitter
@@ -22,27 +24,33 @@ set_option linter.constructorNameAsVariable false
 
 variable {p : Plan} {cap : ByteArray} {I : Bytes}
 
-private theorem listed (hp : MultiPlan p) : ClosingFrame.Listed p := by
+theorem listed_of_multi (hp : MultiPlan p) : ClosingFrame.Listed p := by
   obtain ⟨q, hq, eq⟩ := hp
   exact ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, eq⟩
 
 /-- The prefix, message and coin may depend on the column positions.
 The bound counts the same challenge space. -/
-theorem multi_phase_count (hp : MultiPlan p) (ph : Opening.Phase) (hph : ph ∈ Opening.phases p)
+theorem listed_phase_count (hp : ClosingFrame.Listed p) (ph : Opening.Phase) (hph : ph ∈ Opening.phases p)
     (bad : Opening.Coin Ext → Bool) (hb : Opening.PhaseBound p Opening.alphabet (Opening.msOf p) ph bad) :
     let cs := Opening.coinsOf p Opening.alphabet ph
     2 ^ 128 * cs.countP bad ≤ cs.length := by
-  obtain ⟨q, hq, eq⟩ := listed hp
+  obtain ⟨q, hq, eq⟩ := hp
   rw [eq] at hph hb ⊢
   exact Opening.phase_count q hq ph hph bad hb
 
-private theorem dimensions (hp : MultiPlan p) :
+theorem multi_phase_count (hp : MultiPlan p) (ph : Opening.Phase) (hph : ph ∈ Opening.phases p)
+    (bad : Opening.Coin Ext → Bool) (hb : Opening.PhaseBound p Opening.alphabet (Opening.msOf p) ph bad) :
+    let cs := Opening.coinsOf p Opening.alphabet ph
+    2 ^ 128 * cs.countP bad ≤ cs.length :=
+  listed_phase_count (listed_of_multi hp) ph hph bad hb
+
+private theorem dimensions (hp : ClosingFrame.Listed p) :
     0 < p.rounds.length ∧ p.bound p.rounds.length + p.fin = p.n := by
   obtain ⟨q, hq, he⟩ := hp
   rw [he]
   change 0 < q.rounds.length ∧ q.bound q.rounds.length + q.fin = q.n
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> decide +kernel
+  simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
 
 private theorem final_phases (p : Plan) (I : Bytes) (W : Words) (d : Block) (s : Opening.VSt Ext)
     (k : Nat) :
@@ -59,14 +67,14 @@ private theorem final_phases (p : Plan) (I : Bytes) (W : Words) (d : Block) (s :
 
 /-- The external reference uses the closed form for *both* sides of
 the columns check. Its computation is independent of the oracle rows. -/
-theorem multi_weight (hp : MultiPlan p) (name : List UInt64) (I : Bytes)
+theorem listed_weight (hp : ClosingFrame.Listed p) (name : List UInt64) (I : Bytes)
     (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
     (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
     {x : List Ext} (hx : x.length = p.n) :
     mle (OracleView.weight p name I) x = baseWeight p name I x := by
   let c := Front.coins p name I
   let X : Weigh.Pt Ext := ⟨x.take 5, (x.drop 5).take 6, (x.drop 5).drop 6⟩
-  have fit := Front.fits p (Front.dimensions p hp) name I bounds
+  have fit := Front.fits p (ClosingFrame.layout p hp) name I bounds
   have xi : c.xi.length = 4 := by simp only [c, Front.coins, coinsXi, List.length_map, List.length_range]
   have he : X.all = x := by simp only [X, Weigh.Pt.all, List.take_append_drop]
   unfold Plan.n at hx
@@ -80,6 +88,13 @@ theorem multi_weight (hp : MultiPlan p) (name : List UInt64) (I : Bytes)
   unfold baseWeight
   apply all
 
+theorem multi_weight (hp : MultiPlan p) (name : List UInt64) (I : Bytes)
+    (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
+    (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
+    {x : List Ext} (hx : x.length = p.n) :
+    mle (OracleView.weight p name I) x = baseWeight p name I x :=
+  listed_weight (listed_of_multi hp) name I bounds aligned hx
+
 /-- The two reads that would distinguish a verifier success from an
 accepted oracle transcript in the absence of a query conflict. -/
 def WeightMismatch (p : Plan) (cap : ByteArray) (I : Bytes) : Prop :=
@@ -91,7 +106,7 @@ attribute [local irreducible] runV mainSteps claimState beforeClose sentAddr wei
 
 /-- Recover the phase flag, the exact point length and both saved operands.
 No term of the weight is assumed in this result. -/
-theorem multi_operands (hp : MultiPlan p) (loaded : Installed cap I)
+theorem listed_operands (hp : ClosingFrame.Listed p) (loaded : Installed cap I)
     (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
     (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
     (clear : ¬ collisionAt p cap I) :
@@ -100,7 +115,7 @@ theorem multi_operands (hp : MultiPlan p) (loaded : Installed cap I)
     u.ok = true ∧ u.alpha.length = p.n ∧
       s.elts (sentAddr p cap) = some (lastValue p u) ∧ s.elts Front.claim = some u.claim := by
   obtain ⟨pos, size⟩ := dimensions hp
-  have layout := Front.dimensions p hp
+  have layout := ClosingFrame.layout p hp
   obtain ⟨good, facts, claim, dig⟩ := opening_checked layout ok hf
   let W := oracle p I
   let v := OracleView.value p (circuitName p cap) I
@@ -120,16 +135,26 @@ theorem multi_operands (hp : MultiPlan p) (loaded : Installed cap I)
     (I := I) (s := t) (i := p.rounds.length - 1) rfl good (by omega) sep W v
   have d : t.dig = Sections.publicDigest p (circuitName p cap) I := dig
   rw [d] at phases folded table
-  refine ⟨phases.1, phases.2, (ClosingFrame.saved p (listed hp) cap I _ (.inr rfl)).trans ?_,
-    (ClosingFrame.saved p (listed hp) cap I _ (.inl rfl)).trans folded⟩
+  refine ⟨phases.1, phases.2, (ClosingFrame.saved p hp cap I _ (.inr rfl)).trans ?_,
+    (ClosingFrame.saved p hp cap I _ (.inl rfl)).trans folded⟩
   rw [Sections.sentAddr_eq p cap layout]
   exact table
+
+theorem multi_operands (hp : MultiPlan p) (loaded : Installed cap I)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (clear : ¬ collisionAt p cap I) :
+    let u := ending p cap I
+    let s := beforeClose p cap I
+    u.ok = true ∧ u.alpha.length = p.n ∧
+      s.elts (sentAddr p cap) = some (lastValue p u) ∧ s.elts Front.claim = some u.claim :=
+  listed_operands (listed_of_multi hp) loaded ok hf clear
 
 set_option maxHeartbeats 850000 in
 /-- On the actual layout, a discrepancy at zero is immaterial. At a
 nonzero evaluation the emitted multiplication forces the reference weight
 exactly when this very transcript accepts. -/
-theorem multi_decoded_iff (hp : MultiPlan p)
+theorem listed_decoded_iff (hp : ClosingFrame.Listed p)
     (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
     (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
     (loaded : Installed cap I)
@@ -137,8 +162,8 @@ theorem multi_decoded_iff (hp : MultiPlan p)
     (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
     (clear : ¬ collisionAt p cap I) :
     decoded p cap I ↔ ¬ WeightMismatch p cap I := by
-  obtain ⟨go, size, sent, claim⟩ := multi_operands hp loaded ok hf clear
-  obtain ⟨⟨_, present, _⟩, prod⟩ := emitted_product (Front.dimensions p hp) ok hf
+  obtain ⟨go, size, sent, claim⟩ := listed_operands hp loaded ok hf clear
+  obtain ⟨⟨_, present, _⟩, prod⟩ := emitted_product (ClosingFrame.layout p hp) ok hf
   let s := beforeClose p cap I
   let u := ending p cap I
   let name := circuitName p cap
@@ -154,7 +179,7 @@ theorem multi_decoded_iff (hp : MultiPlan p)
     rw [inputWeight_eq p name I (oracle p I) (OracleView.value p name I)]
     change referenceWeight p name I u = _
     unfold referenceWeight totalWeight
-    rw [multi_weight hp name I bounds aligned size]
+    rw [listed_weight hp name I bounds aligned size]
   rw [VSt.val_of _ sent, VSt.val_of _ claim] at prod
   change CommRingOps.mul (lastValue p u) (s.val (weightAddr p cap)) = u.claim at prod
   change (u.ok && decide ((trOf p cap I).length = (Opening.phases p).length) &&
@@ -178,6 +203,17 @@ theorem multi_decoded_iff (hp : MultiPlan p)
       rw [← eq]
       exact prod
 
-#assert_std_axioms multi_phase_count multi_weight multi_operands multi_decoded_iff
+theorem multi_decoded_iff (hp : MultiPlan p)
+    (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
+    (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
+    (loaded : Installed cap I)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (clear : ¬ collisionAt p cap I) :
+    decoded p cap I ↔ ¬ WeightMismatch p cap I :=
+  listed_decoded_iff (listed_of_multi hp) bounds aligned loaded ok hf clear
+
+#assert_std_axioms listed_of_multi listed_phase_count multi_phase_count
+  listed_weight multi_weight listed_operands multi_operands listed_decoded_iff multi_decoded_iff
 
 end SolanaLift.LastProof.OpeningRun

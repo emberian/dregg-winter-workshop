@@ -116,7 +116,7 @@ private theorem counts (p : Plan) (I : Bytes) (W : OracleView.Words) (ps : List 
 
 variable {p : Plan} {cap : ByteArray} {I : Bytes}
 
-theorem point_sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
+theorem point_sizes_listed (hp : ClosingFrame.Listed p) (name : List UInt64) (I : Bytes) :
     (points p name I).alpha.length = p.n ∧ (points p name I).batches.length = p.rounds.length - 1 ∧
     (Front.coins p name I).zeta.length = p.n := by
   have totals : ((Opening.phases p).map foldCount).sum = p.n ∧
@@ -125,8 +125,8 @@ theorem point_sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
     rw [he]
     change ((Opening.phases q).map foldCount).sum = q.n ∧
       ((Opening.phases q).map batchCount).sum = q.rounds.length - 1
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl <;> decide +kernel
+    simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
+    rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel
   let W : OracleView.Words := fun _ _ => []
   have h := counts p I W (Opening.phases p) (Sections.publicDigest p name I) (start W zero)
   have power (n : Nat) (x : Ext) : (Opening.powPt x n).length = n := by
@@ -136,15 +136,20 @@ theorem point_sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
   simp only [start, List.length_nil, Nat.zero_add, totals.1, totals.2] at h
   exact ⟨h.1, h.2, power _ _⟩
 
+theorem point_sizes (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
+    (points p name I).alpha.length = p.n ∧ (points p name I).batches.length = p.rounds.length - 1 ∧
+    (Front.coins p name I).zeta.length = p.n :=
+  point_sizes_listed (listed_of_multi hp) name I
+
 private theorem group_kinds (γ : Ext) (ns : List Nat) (v : List Ext) (g : Ext) :
     (groups γ ns v g).map Prod.fst = List.replicate (ns.length + 1) Kind.product := by
   induction ns generalizing v g with
   | nil => rfl
   | cons n ns ih => rw [groups, List.map_cons, ih, List.length_cons, List.replicate_succ (n := ns.length + 1)]
 
-theorem expected_schedule (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
+theorem expected_schedule_listed (hp : ClosingFrame.Listed p) (name : List UInt64) (I : Bytes) :
     (expected p name I).map Prod.fst = schedule p := by
-  obtain ⟨len, nb, nz⟩ := point_sizes hp name I
+  obtain ⟨len, nb, nz⟩ := point_sizes_listed hp name I
   have factors (xs ys : List Ext) : (List.zipWith coordinate xs ys).map Prod.fst =
       List.replicate (min xs.length ys.length) Kind.factor := by
     induction xs generalizing ys with
@@ -167,20 +172,24 @@ theorem expected_schedule (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
     batches, nb]
   rfl
 
-theorem expected_val (hp : MultiPlan p)
+theorem expected_schedule (hp : MultiPlan p) (name : List UInt64) (I : Bytes) :
+    (expected p name I).map Prod.fst = schedule p :=
+  expected_schedule_listed (listed_of_multi hp) name I
+
+theorem expected_val_listed (hp : ClosingFrame.Listed p)
     (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
     (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
     (name : List UInt64) (I : Bytes) (a : Ext) :
     (expected p name I).foldl update a = inputWeight p name I := by
-  obtain ⟨len, _, nz⟩ := point_sizes hp name I
+  obtain ⟨len, _, nz⟩ := point_sizes_listed hp name I
   let c := Front.coins p name I
   let u := points p name I
   let v := truthsH p.k p.nch (eqTab u.alpha) p.cols c
   have base : baseWeight p name I u.alpha =
       add (mle (eqTab u.alpha) c.zeta) (CommRingOps.mul c.gamma (combine c.gamma (v.drop 1))) := by
-    rw [← multi_weight hp name I bounds aligned len]
+    rw [← listed_weight hp name I bounds aligned len]
     unfold OracleView.weight
-    rw [Weigh.mle_weightH (Front.fits p (Front.dimensions p hp) name I bounds) _ len]
+    rw [Weigh.mle_weightH (Front.fits p (ClosingFrame.layout p hp) name I bounds) _ len]
     rfl
   unfold expected
   dsimp only
@@ -190,6 +199,13 @@ theorem expected_val (hp : MultiPlan p)
     (add (CommRingOps.mul one (mle (eqTab u.alpha) c.zeta)) (CommRingOps.mul c.gamma (combine c.gamma (v.drop 1)))) = _
   rw [one_mul, ← base, List.foldl_map]
   rfl
+
+theorem expected_val (hp : MultiPlan p)
+    (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
+    (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
+    (name : List UInt64) (I : Bytes) (a : Ext) :
+    (expected p name I).foldl update a = inputWeight p name I :=
+  expected_val_listed (listed_of_multi hp) bounds aligned name I a
 
 /-- Locate the first disagreement at a particular input, with its
 position and kind in the emitted schedule. -/
@@ -224,17 +240,17 @@ private theorem first {xs ys : List Term} {ks : List Kind} (hx : xs.map Prod.fst
 
 attribute [local irreducible] mainSteps runV beforeClose Sections.weightAddr
 
-theorem different_of_mismatch (hp : MultiPlan p)
+theorem different_of_mismatch_listed (hp : ClosingFrame.Listed p)
     (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
     (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
     (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
     (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
     (mismatch : WeightMismatch p cap I) : Different p cap I := by
-  apply first (actual_schedule hp cap I) (expected_schedule hp (circuitName p cap) I)
+  apply first (actual_schedule_listed hp cap I) (expected_schedule_listed hp (circuitName p cap) I)
   intro same
-  have eq := actual_val hp cap I
-  rw [same, expected_val hp bounds aligned] at eq
-  have has := (emitted_product (Front.dimensions p hp) ok hf).1.2.1
+  have eq := actual_val_listed hp cap I
+  rw [same, expected_val_listed hp bounds aligned] at eq
+  have has := (emitted_product (ClosingFrame.layout p hp) ok hf).1.2.1
   apply mismatch.2
   rw [eq]
   unfold VSt.has at has
@@ -242,6 +258,15 @@ theorem different_of_mismatch (hp : MultiPlan p)
   cases h : (beforeClose p cap I).elts (Sections.weightAddr p cap) <;> simp_all only
     [Option.isSome_none, Bool.false_eq_true, Option.getD_some]
 
-#assert_std_axioms point_sizes expected_schedule expected_val different_of_mismatch
+theorem different_of_mismatch (hp : MultiPlan p)
+    (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
+    (aligned : ∀ D U, p.cols = some (D, U) → D % 64 = 0 ∧ U % 64 = 0)
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
+    (hf : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).facts)
+    (mismatch : WeightMismatch p cap I) : Different p cap I :=
+  different_of_mismatch_listed (listed_of_multi hp) bounds aligned ok hf mismatch
+
+#assert_std_axioms point_sizes_listed point_sizes expected_schedule_listed expected_schedule
+  expected_val_listed expected_val different_of_mismatch_listed different_of_mismatch
 
 end SolanaLift.LastProof.OpeningRun.Weight

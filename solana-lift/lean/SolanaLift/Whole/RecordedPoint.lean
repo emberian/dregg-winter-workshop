@@ -201,8 +201,8 @@ private theorem generated (p : Plan) (I : Bytes) (W : OracleView.Words) (x : Nat
     exact ih _ _
 
 set_option maxRecDepth 12000 in
-set_option maxHeartbeats 600000 in
-private theorem projected {p : Plan} (hp : MultiPlan p) :
+set_option maxHeartbeats 1200000 in
+private theorem projected {p : Plan} (hp : ClosingFrame.Listed p) :
     let x := (layoutOf p).x
     (openingSteps p).flatMap (project p x (x + 24*p.n)) = stream p x 0 (Opening.phases p) := by
   obtain ⟨q, hq, he⟩ := hp
@@ -212,25 +212,33 @@ private theorem projected {p : Plan} (hp : MultiPlan p) :
   -- different list producers otherwise expands their unevaluated tails.
   apply eq_of_beq
   generalize p.cols = cols
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
+  simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
 
 attribute [local irreducible] runV mainSteps claimState
 
 /-- All the variables that the weight computation reads, including the
 folds preceding a cut, are the challenges decoded from the proof. -/
-theorem coordinates_at {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes)
+theorem coordinates_at_listed {p : Plan} (hp : ClosingFrame.Listed p) (cap : ByteArray) (I : Bytes)
     (W : OracleView.Words) (v : Ext) :
     let u := play p I W (Opening.phases p) (Sections.publicDigest p (circuitName p cap) I) (start W v)
     ∀ j, j < p.n → ∀ hj : j < u.alpha.length,
       (startState p cap I).elts ((layoutOf p).x + 24*j) = some u.alpha[j] := by
   let x := (layoutOf p).x
-  obtain ⟨_, dig, _, _⟩ := Sections.claim_vals p (Front.dimensions p hp) cap I
+  obtain ⟨_, dig, _, _⟩ := Sections.claim_vals p (ClosingFrame.layout p hp) cap I
   apply transfer (envOf p cap false) I x p.n (openingSteps p) (claimState p cap I) []
     _ (by intro j _ h; cases h)
   change follows _ _ ((openingSteps p).flatMap (project p x (x + 24*p.n))) _ _ _
   rw [projected hp, dig]
   exact generated p I W x _ _ (start W v)
+
+theorem coordinates_at {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes)
+    (W : OracleView.Words) (v : Ext) :
+    let u := play p I W (Opening.phases p) (Sections.publicDigest p (circuitName p cap) I) (start W v)
+    ∀ j, j < p.n → ∀ hj : j < u.alpha.length,
+      (startState p cap I).elts ((layoutOf p).x + 24*j) = some u.alpha[j] := by
+  obtain ⟨q, hq, he⟩ := hp
+  exact coordinates_at_listed ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, he⟩ cap I W v
 
 
 /-- All calculation after the cells section leaves the four initial
@@ -285,26 +293,24 @@ private def following (p : Plan) :=
   Sections.publicSteps p ++ Sections.claimSteps p ++ openingSteps p
 
 set_option maxRecDepth 25000 in
-private theorem frame {p : Plan} (hp : MultiPlan p) :
+set_option maxHeartbeats 1200000 in
+private theorem frame {p : Plan} (hp : ClosingFrame.Listed p) :
     (following p).all (aboveCall (cellsN + 96)) = true := by
   obtain ⟨q, hq, he⟩ := hp
   rw [he]
   generalize p.cols = cols
-  simp only [List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
+  simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rcases cols with _ | ⟨a,b⟩ <;> kernel_rfl
 
-theorem initial_at {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
+theorem initial_at_listed {p : Plan} (hp : ClosingFrame.Listed p) (cap : ByteArray) (I : Bytes) :
     let t := startState p cap I
     t.elts cellsN = some CommRingOps.one ∧
     t.elts (cellsN + 48) = some (zetaC p (circuitName p cap) I) := by
-  obtain ⟨q, hq, he⟩ := hp
-  have listed : ClosingFrame.Listed p := ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, he⟩
-  have hp : MultiPlan p := ⟨q, hq, he⟩
   let name := circuitName p cap
   let E := envOf p cap false
   have split : ClosingFrame.throughOpening p name = cellsSteps p name ++ following p := by
     simp only [ClosingFrame.throughOpening, Sections.steps, Front.steps, following, List.append_assoc]
-  obtain ⟨_, hk, _, hcap, fit, _⟩ := Front.dimensions p hp
+  obtain ⟨_, hk, _, hcap, fit, _⟩ := ClosingFrame.layout p hp
   have room : cellsN + 24 * cellsRooms p ≤ input := by
     unfold cellsN cellsRooms Plan.n
     have := RowsSpec.heap_eq
@@ -316,11 +322,18 @@ theorem initial_at {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
   have stable (z : Nat) (hz : z + 24 ≤ cellsN + 96) (s : VSt) :=
     keep (sv := Step.val E I) (f := aboveCall) hz (call_fixed E I hz) _ (frame hp) s
   have eq : startState p cap I = runV E I (ClosingFrame.throughOpening p name) (initV I) :=
-    (ClosingFrame.prefix_run p listed cap I).symm
+    (ClosingFrame.prefix_run p hp cap I).symm
   dsimp only
   rw [eq, split, runV_eq, runS_append, stable cellsN (by omega), stable (cellsN + 48) (by omega), vals.one, natToRing_one]
   exact ⟨rfl, vals.zeta⟩
 
-#assert_std_axioms safe_of_followed_query coordinates_at initial_at
+theorem initial_at {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
+    let t := startState p cap I
+    t.elts cellsN = some CommRingOps.one ∧
+    t.elts (cellsN + 48) = some (zetaC p (circuitName p cap) I) := by
+  obtain ⟨q, hq, he⟩ := hp
+  exact initial_at_listed ⟨q, List.mem_append_right [plan6, plan7, plan8] hq, he⟩ cap I
+
+#assert_std_axioms safe_of_followed_query coordinates_at_listed coordinates_at initial_at_listed initial_at
 
 end SolanaLift.LastProof.OpeningRun.Weight

@@ -10,8 +10,9 @@ import SolanaLift.Whole.RecordedOpening
 # From recorded verifier calls and a vault journal to one ledger batch
 
 Use the opening of the same input, table and receipt as the run. The
-journal supplies the public prefix and the exact post-cursor. The closing
-arithmetic discrepancy stays separate from the counted sets. In particular
+journal supplies the public prefix and the exact post-cursor. Every
+emitted weight update equals the reference schedule, so no arithmetic-fault
+disjunct remains. In particular
 the general theorem takes binding, fixed cells and trace decoding as inputs.
 The plain specialization constructs the ten fixed columns, proves binding
 from a distance test on the first oracle and uses the clear run bounds.
@@ -57,7 +58,7 @@ theorem settled_ledger_from_calls
              ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf turbo own[j])) :
     let own := Clean.Inbox.portion g A st.inbox rs
     let S := R.circuit.streams (memWord c.table)
-    collisionAt p (RecordedOpening.cap R p) I ∨ RecordedOpening.ArithmeticFault R p I ∨
+    collisionAt p (RecordedOpening.cap R p) I ∨
     c.Unlucky R ∨ calls.Hit ∨ x.OpeningSmall S ms ∨ (∃ member ∈ ms, x.BatchSmall S member) ∨
       SettledRun R custodyBookWords c.stmt r vault receipt S ∧
       (frameOf c.stmt).words.map BitVec.toNat = c.stmt ∧
@@ -66,12 +67,11 @@ theorem settled_ledger_from_calls
         ∃ (inst : Dg) (here : Word × Word × Word) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
           SettledActions turbo Q (keccakPerm 12) cfg c.stmt (wordsAt (r.after vault) v3StateRoot) st own inst here ds es acts st' ∧
           AccountScan.num m (A 1 + (aData + v3ConsumedSeq)) = st'.inbox) := by
-  rcases calls.evidence binding cells with collision | fault | ⟨e, _, _, broke⟩
+  rcases calls.evidence binding cells with collision | ⟨e, _, _, broke⟩
   · exact .inl collision
-  · exact .inr (.inl fault)
   obtain ⟨few, chain, count, cursor⟩ := settled_prefix (d := d) s (a.calls hr) e same ch cur boundary
   have ledger := settled_ledger_counted a hr req e room same bc good w ri under _ before few chain count queue site ev read
-  refine .inr (.inr ?_)
+  refine .inr ?_
   rcases ledger with unlucky | hit | opened | batch | ⟨run, words, book, result⟩
   · exact .inl unlucky
   · exact .inr (.inl (broke.mp hit))
@@ -378,7 +378,7 @@ theorem settled_ledger_from_calls_of_extraction
     let own := Clean.Inbox.portion g A st.inbox rs
     let S := R.circuit.streams (memWord (FirstWord.table R raw.table))
     let queries := layout.queries Q x ms
-    collisionAt p (RecordedOpening.cap R p) I ∨ RecordedOpening.ArithmeticFault R p I ∨
+    collisionAt p (RecordedOpening.cap R p) I ∨
     (FirstWord.pinned R raw).Unlucky R ∨ calls.Hit ∨ x.OpeningSmall S ms ∨ (∃ member ∈ ms, x.BatchSmall S member) ∨
       SettledRun R custodyBookWords raw.stmt r vault receipt S ∧
       (frameOf raw.stmt).words.map BitVec.toNat = raw.stmt ∧

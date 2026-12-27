@@ -2,6 +2,7 @@
 import SolanaLift.LastProof.CheckedWeight
 import SolanaLift.LastProof.ClosingClaim
 import SolanaLift.LastProof.ClosingFrame
+import SolanaLift.LastProof.OracleView
 
 /-!
 # From verifier execution to the opening of the installed commitment
@@ -25,10 +26,6 @@ set_option autoImplicit false
 
 def checkClose (p : Plan) (cap : ByteArray) (I : Bytes) (s : VSt) : Bool :=
   decide (s.elts (sentAddr p cap) = some CommRingOps.zero) || checkWeight p cap I s
-
-def decoded (p : Plan) (cap : ByteArray) (I : Bytes) : Prop :=
-  Opening.accepts p OracleView.roots (oracle p I 0) (OracleView.weight p (circuitName p cap) I)
-    (OracleView.value p (circuitName p cap) I) (trOf p cap I) = true
 
 private theorem cancel_weight {v w c t : Ext} (prod : CommRingOps.mul v w = c) :
     CommRingOps.mul v t = c ↔ v = CommRingOps.zero ∨ w = t := by
@@ -150,20 +147,26 @@ theorem decoded_of_recorded {p : Plan} (hp : p ∈ plans) {cap : ByteArray} {a :
   obtain ⟨loaded, hf⟩ := runs.accepts_installed load ok
   exact ((decoded_iff_check hp loaded ok hf).resolve_left clear).mpr check
 
+private theorem plans_cols_none {p : Plan} (hp : p ∈ plans) : p.cols = none := by
+  simp only [plans, List.mem_cons, List.not_mem_nil, or_false] at hp
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+
 /-- Supply the receipt interface with the words read at the emitted layout.
-Here the agreement field follows from the operand check. -/
+Agreement follows directly from the emitted verifier run without any external
+operand check. -/
 noncomputable def checkedView {p : Plan} {cap : ByteArray} {I : Bytes} (hp : p ∈ plans)
     (H : Opening.OpeningSound p Opening.alphabet Opening.generators (Opening.msOf p) False)
     (loaded : Installed cap I)
-    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok)
-    (check : checkClose p cap I (beforeClose p cap I) = true)
-    (clear : ¬ collisionAt p cap I) : OracleView.View p cap I where
+    (ok : (runV (envOf p cap false) I (mainSteps p cap false) (initV I)).ok) :
+    OracleView.View p cap I where
   alphabet := Opening.alphabet
   ms := Opening.msOf p
-  words := oracle p I
-  collision := False
-  sound := H
-  agrees hf := ((decoded_iff_check hp loaded ok hf).resolve_left clear).mpr check
+  plan := ⟨p, hp, rfl⟩
+  bounds := fun _ _ h => by rw [plans_cols_none hp] at h; cases h
+  aligned := fun _ _ h => by rw [plans_cols_none hp] at h; cases h
+  loaded := loaded
+  ok := ok
+  sound := fun _ => H id
 
 /-- If every close table fails the public checks, a collision-free view
 of a successful verifier must contain a bad draw in the actual transcript.
