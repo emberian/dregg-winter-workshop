@@ -17,14 +17,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use dsig_solana_wire::claim_run::child::lands;
-use dsig_solana_wire::ledger_run::Crossing;
+use dsig_solana_wire::ledger_run::{Crossing, GENERATION};
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain};
 use panzk_zkvm::solana_squared::step::child::{self, ChildLeg, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::Claim;
 use panzk_zkvm::solana_squared::step::closing::{ProvenKey, ProvenLeg};
 use panzk_zkvm::solana_squared::step::span::recursive::Discharge;
-use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, Signature, StepLeg, Transaction, narrow, wide};
-use panzk_zkvm::solana_squared::{Account, NATIVE, net};
+use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, Signature, StepLeg, Transaction, chain, narrow, wide};
+use panzk_zkvm::solana_squared::{Account, NATIVE, VkAccount, net};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,6 +41,28 @@ pub const MOST_INSIDE: usize = 4;
 /// Bytes of a state that a node reads: any that came. A ledger grows with whatever is done in it and nobody makes it smaller, so with a limit here the network would come to a state that no node reads again,
 /// and with one on what is done nobody would get out of a full ledger. Whoever takes the bytes from somebody bounds them there.
 const MOST: usize = u32::MAX as usize;
+
+/// What is asked of an account that comes under the key `vk` with the commitment `commitment`, by whatever act. The key of a ledger inside is public, and whoever makes an account says what is in it: under
+/// that key it is a ledger of nothing, for the state of any other nobody has shown, and a node could not read its own state again with it ([`Kept::hold`]).
+pub(crate) fn may_begin(code: &Code, vk: &Root, commitment: &Root) -> Result<(), String> {
+    if *vk == code.vk() && *commitment != Ledger::default().root() {
+        return Err("a ledger inside this one begins with nothing in it: its account has the root of the empty ledger".into());
+    }
+    Ok(())
+}
+
+/// The same of the account at `key`, whose holder gives it the key `next`.
+pub(crate) fn may_become(code: &Code, ledger: &Ledger, key: &Root, next: &Root) -> Result<(), String> {
+    let commitment = ledger.get(key).and_then(Account::as_vk).and_then(|v| narrow(&v.commitment)).ok_or("no account of a key")?;
+    may_begin(code, next, &commitment)
+}
+
+/// Whether the account `v` at `key` came under its key, that of a ledger, with what it has now: no batch of a ledger there was ever settled. Its count is then where [`Batch::create`] or a change of key left
+/// it, and the change is among what `ledger` has done.
+pub(crate) fn as_it_came(ledger: &Ledger, key: &Root, v: &VkAccount) -> bool {
+    let changed = |n| narrow(&v.vk).is_some_and(|vk| ledger.is_done(&chain(&[*key, vk, [3, n, 0, 0]])));
+    v.nonce == 0 || v.nonce.is_multiple_of(GENERATION) && (v.nonce - GENERATION..v.nonce).any(changed)
+}
 
 /// Lamports that go down, to an address there. Whoever is named has them back where they cannot stay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +309,7 @@ impl Next {
         }
         match a {
             Act::Open { vk, commitment, number } => {
+                may_begin(code, vk, commitment)?;
                 // A key that is there already is as good.
                 let _ = batch.register(*vk);
                 batch.create(*vk, None, *commitment, *number).map(drop).map_err(why)
@@ -304,6 +327,7 @@ impl Next {
                 if !batch.may_change(account, next, by.nonce) {
                     return Err(crate::holder::TAKEN.into());
                 }
+                may_become(code, batch.ledger(), account, next)?;
                 batch.change_key(*account, *next, by).map_err(why)
             }
             Act::Program { .. } => Err("submit a program call in a proved settlement".into()),
@@ -407,7 +431,8 @@ impl Next {
 }
 
 impl Kept {
-    /// Whether every ledger inside `ledger` is in the state that its account has, and each is known that has settled.
+    /// Whether every ledger inside `ledger` is in the state that its account has, and each is known that has settled. An account that was put under their key with the root of something else is no ledger, and
+    /// never will be: [`Settle::run`] takes no batch of it. No act makes one any more ([`may_begin`]), and a state that has one from before reads.
     pub fn hold(below: &Below, ledger: &Ledger, code: &Code) -> Result<(), String> {
         let (vk, nothing) = (code.digest(), wide(&Ledger::default().root()));
         for (k, kept) in below {
@@ -417,7 +442,8 @@ impl Kept {
             }
             Self::hold(&kept.below, &kept.ledger, code)?;
         }
-        if ledger.accounts().any(|(k, a)| a.as_vk().is_some_and(|v| v.vk == vk && v.commitment != nothing) && !below.contains_key(k)) {
+        let settled = |k: &Root, v: &VkAccount| v.vk == vk && v.commitment != nothing && !below.contains_key(k) && !as_it_came(ledger, k, v);
+        if ledger.accounts().any(|(k, a)| a.as_vk().is_some_and(|v| settled(k, v))) {
             return Err("a ledger below that has settled, without its state".into());
         }
         Ok(())
@@ -475,6 +501,9 @@ impl Kept {
     pub fn find<'a>(ledger: &'a Ledger, below: &'a Below, of: &StepChain, code: &Code, path: &[Root]) -> Result<Told<'a>, String> {
         let (first, rest) = path.split_first().ok_or("the ledger of the network itself has other pages")?;
         let a = ledger.get(first).filter(|a| a.as_vk().is_some_and(|v| v.vk == code.digest())).ok_or("no ledger is at that account")?;
+        if !below.contains_key(first) && a.as_vk().is_some_and(|v| v.commitment != wide(&Ledger::default().root())) {
+            return Err("no ledger is at that account: it was made with the root of one that nobody has shown".into());
+        }
         let chain = child::below(of, first);
         match (below.get(first), rest.is_empty()) {
             (Some(k), false) => Self::find(&k.ledger, &k.below, &chain, code, rest),
@@ -652,6 +681,50 @@ mod tests {
         let holds = |a| back.after.ledger.get(&a).unwrap().holds();
         assert_eq!((net(&holds(account), NATIVE), net(&holds(account), asset)), (9, 3));
         assert_eq!((net(&holds(payer), NATIVE), net(&holds(payer), asset)), (21, 8));
+    }
+
+    /// In a ledger inside, too, nobody comes under the key of one with the root of something else. A state that has such accounts from before reads; one that leaves out a ledger that settled does not,
+    /// also where its count is that of a change of key.
+    #[test]
+    fn nobody_makes_a_ledger_inside_that_has_something_in_it() {
+        use dsig_binfield::BinZkProfile;
+        use panzk_zkvm::solana_squared::step::{Keys, home_of};
+        let of = StepChain { id: [1; 50], profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let code = Code { tree: [2; 4] };
+        let (owner, junk) = (Keys::new([31; 32]), [7, 0, 0, 0]);
+        let mine = home_of(&owner.vk(), None, &junk, 0);
+        let open = |vk, commitment| Act::Open { vk, commitment, number: 0 };
+        let kept = Next::of(&of, &code, &Kept::default(), &[], &[open(owner.vk(), junk), open(code.vk(), Ledger::default().root())]).unwrap().after;
+        let by = owner.changes(&mine, &code.vk(), 0, &of.instance()).unwrap();
+        let change = Act::ChangeKey { account: mine, next: code.vk(), auth_hex: hex::encode(by.to_bytes()) };
+        for replay in [false, true] {
+            for act in [open(code.vk(), junk), change.clone()] {
+                let e = Next::build(&of, &code, &kept, &[], &[act], replay).err().unwrap();
+                assert!(e.contains("begins with nothing in it"), "{e}");
+            }
+        }
+
+        let mut b = Batch::new(of.instance(), &kept.ledger);
+        let made = b.create(code.vk(), None, junk, 0).unwrap();
+        b.change_key(mine, code.vk(), by).unwrap();
+        Kept::hold(&Below::new(), b.ledger(), &code).unwrap();
+        for at in [made, mine] {
+            assert!(Kept::find(b.ledger(), &Below::new(), &of, &code, &[at]).is_err());
+        }
+        // Batches of one that came by a change of key: its count is the first of a generation again after so many, and no change is what brought it there.
+        for n in 1..=GENERATION {
+            let leg = StepLeg { key: mine, commitment: [8, n, 0, 0], moves: Moves::default(), auth: panzk_zkvm::solana_squared::step::Auth::Claimed };
+            b.transaction(&Transaction { salt: [n, 0, 0, 0], legs: vec![leg], ..Transaction::default() }).unwrap();
+            if [1, GENERATION - 1, GENERATION].contains(&n) {
+                assert_eq!(b.ledger().get(&mine).unwrap().as_vk().unwrap().nonce, GENERATION + n);
+                assert!(Kept::hold(&Below::new(), b.ledger(), &code).is_err(), "{n} batches after a change of key");
+            }
+        }
+        for nonce in [1, 5, GENERATION - 1, GENERATION, GENERATION + 1, 2 * GENERATION] {
+            let v = VkAccount { vk: code.digest(), floor: None, commitment: wide(&junk), port: vec![], nonce };
+            let l = Ledger::genesis(vec![([5; 4], Account::Vk(v))], &[code.vk()]).unwrap();
+            assert!(Kept::hold(&Below::new(), &l, &code).is_err(), "{nonce} batches of a ledger whose state is not there");
+        }
     }
 
     /// Use the installed market descriptor as a state-only program: the

@@ -480,6 +480,11 @@ impl Env {
         self.below.as_ref().ok_or_else(|| "ledgers inside a network settle in the proof by which L1 settles many batches, and this network's vault takes none".into())
     }
 
+    /// Whether an account may be made under the key `vk` with the commitment `commitment`, as whoever makes it says.
+    fn may_begin(&self, vk: &Root, commitment: &Root) -> Result<(), String> {
+        self.below.as_ref().map_or(Ok(()), |code| below::may_begin(code, vk, commitment))
+    }
+
     /// Have the keys of the proofs of what ledgers inside this one did.
     fn know_tree(&mut self) -> Result<(), String> {
         let code = self.code_below()?;
@@ -3483,6 +3488,7 @@ impl Work {
                         return Err("the key is not the signer's".into());
                     }
                 }
+                env.may_begin(vk, commitment)?;
                 self.register(*vk);
                 let key = self.batch.create(*vk, None, *commitment, *number).map_err(why)?;
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
@@ -3490,7 +3496,7 @@ impl Work {
             MempoolAction::LandNote { note, fee, record, memo, salt } => self.land(env, note, *fee, record, *memo, *salt, None),
             MempoolAction::ReverseOrderFund { terms_hex, salt, pays, fee } => self.reverse_fund(env, reverse_terms(terms_hex)?, *salt, pays, *fee),
             MempoolAction::ReverseOrderSettle { leg_hex, refund, record } => self.reverse_settle(env, reverse_leg(leg_hex)?, refund.as_ref(), record.as_ref()),
-            MempoolAction::TransferOrExit { .. } => self.transfer(action).map(|()| Value::Null),
+            MempoolAction::TransferOrExit { .. } => self.transfer(env, action).map(|()| Value::Null),
             MempoolAction::ChangeKey { account, next, auth_hex, then } => {
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
                 if vk_account(self.batch.ledger(), account)?.floor.is_some() {
@@ -3498,6 +3504,9 @@ impl Work {
                 }
                 if !self.batch.may_change(account, next, by.nonce) {
                     return Err(TAKEN.into());
+                }
+                if let Some(code) = &env.below {
+                    below::may_become(code, self.batch.ledger(), account, next)?;
                 }
                 self.batch.change_key(*account, *next, by).map_err(why)?;
                 match then.as_deref() {
@@ -4347,7 +4356,7 @@ impl Work {
         let _ = self.batch.register(vk);
     }
 
-    fn transfer(&mut self, action: &MempoolAction) -> Result<(), String> {
+    fn transfer(&mut self, env: &Env, action: &MempoolAction) -> Result<(), String> {
         let MempoolAction::TransferOrExit {
             salt, from, from_new_commitment, to, to_new_commitment, to_new_vk, exit_recipient_hex, lamports, asset, token_amount, fee, auth_hex, signer_pubkey_hex,
         } = action
@@ -4373,6 +4382,7 @@ impl Work {
             (Some(to), true) => {
                 let com = to_new_commitment.ok_or("the receiver's commitment")?;
                 if let Some(vk) = to_new_vk {
+                    env.may_begin(vk, &com)?;
                     self.register(*vk);
                     if self.batch.create(*vk, None, com, 0).map_err(why)? != *to {
                         return Err("the receiver's address is not of that key and state".into());
