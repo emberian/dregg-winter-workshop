@@ -483,3 +483,6 @@ fn a_waiting_order_is_read_by_the_vault_that_checks_spends_itself() {
         assert_eq!(open(&begun(&clear, HELD + 1)).unwrap_err(), Refused::Amount);
     }
 }
+
+#[path = "frozen_partition_tests.rs"]
+mod partition;
