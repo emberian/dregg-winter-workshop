@@ -42,8 +42,8 @@ two payments changes the first balance from 82 to 76. Even when the
 balances converge at 58, two different ordered histories of equal length
 with the same final commitment would give conflicting hash openings.
 The initial $h_0$ is the journal registration digest. It
-binds the application domain, genesis, admission rule, compiled key, book,
-effective sponge and channel configuration.
+binds the application domain, genesis, admission rule, the leaf, Step
+and ordinary Join key digests, book, effective sponge and channels.
 
 There is a second obligation hidden in these equations. Anyone can choose
 a fictitious $s_(i+1)$ and compute all three hashes. The chosen program
@@ -89,8 +89,9 @@ count of hash slots, with no timing claim.
 
 The verifier in Sheetpan's `transition/prefix/cycle.rs` reads a
 `SCYC` frame. A leaf represents the empty segment and has count zero.
-A Step adds one block to a segment. A Join connects two segments that
-meet and adds one to the sum of their counts. The tree registration has
+A Step adds one block to a segment. A Join adds one to the sum of its
+children's counts. Two nonempty segments must meet. An empty child
+leaves the other segment unchanged. The tree registration has
 a Step key and two binary Join keys, one for separate openings and one
 for a shared opening, besides the leaf key.
 
@@ -100,15 +101,18 @@ native verdict on the previous proof or an archive of earlier Arenas.
 The receiver supplies its own expected count. `Cycle::verify` checks
 the count, key selection, proof and terminal scalar.
 `EndpointIvc::verify` compares the resulting nine words to the
-nonempty mask and both expected frontier commitments.
+nonempty mask and both expected frontier commitments. It makes no
+comparison with the separate digest of the execution tree.
 
 For eight straight appends, 32 calls mean eight Steps and a
 node count of eight. A tree that instead joins two four-block segments
 has count nine. The journal's `verify_extension` checks a 32-bit
 cumulative call count divisible by the lane count and asks for that
 quotient in nodes from genesis. Its separate `verify_joined_extension`
-checks two nonempty block-aligned pieces from the current checkpoint,
-counting the extra Join.
+requires a request split into two nonempty block-aligned pieces.
+It folds both from the current checkpoint and checks one receipt for
+the outside endpoints and the node count including one extra Join.
+The receiver does not pin where the proof tree branches.
 
 == Eight issuers and one final verifier
 
@@ -294,15 +298,17 @@ the hidden equations and coefficients to the authenticated computation.
 Privacy requires a joint account of what the issuer, aggregator and
 recipient see. Replaying the same opening adds no new equations on its
 masks. Issuing another opening of the same commitment can. In a
-fixed-challenge payment experiment, each of two observations separately
-allowed a mask adjustment concealing a change to one bit. No single
-adjustment worked for both. This control tests a proposed reuse of masks.
+fixed-challenge control with the payment layout and synthetic data,
+each of two sets of opening equations separately allowed a mask
+adjustment concealing a change to one bit. The commitment and some
+path digests changed. No single adjustment worked for both sets.
 It leaves joint hiding of the actual protocol open.
 
 == Joining SSP1 histories and wrapping a join
 
-The following experiments use the earlier SSP1 format. Their terminal
-joins have a different role from an extendible SCYC Join.
+The following experiments used SSP1 inputs. Revision `227105f142`
+preserves their terminal join programs and measurements. Revision
+`437c42ddfd` removed those programs. SCYC Joins can be extended.
 
 Let $A,B,C,D$ denote final commitments for four accounts.
 A *seal* checks an SSP1 history
@@ -333,22 +339,21 @@ One local receiver accepted both formats for the same 848-byte statement
 and recorded one checkpoint, even when two processes raced. Its SQLite
 transaction grants no authority over a Portal reserve.
 
-These joins are *terminal*. A recipient can verify one without its
-inputs. To relink, keep the SSP1 receipts, graph and matching verifier
+These joins were *terminal*. A recipient could verify one without its
+inputs. Relinking required the SSP1 receipts, graph and matching verifier
 keys. Compiler schedules can change keys. Proof size and verifier work
-still depend on the number of distinct seals.
+depended on the number of distinct seals.
 
 A *wrap* would prove the join verifier itself under a relation the next
 parent can consume. A two-key SDW1 join took 617,688 bytes for two
 SSP1 inputs totaling 1,050,920 bytes. In a component proof the two
-opening folds agree at all 116 draws. Each draw selects the symbol in
-the second fold that must equal the output of the first. A complete
-wrap must derive challenges and queried values from the authenticated
-transcript, bind both Merkle paths
-and canopies, combine the outer reductions and fit its own successor.
-The decisive experiment gives a new producer only two prior joins and
-asks a fresh receiver to check their descendant, including the case of
-false ancestry.
+opening folds agreed at all 116 draws. Each draw selected the symbol in
+the second fold that had to equal the output of the first. The later
+SFR2 experiment covered the transcript, paths, canopies and outer
+reductions of one SDW1 verifier. Its output was itself terminal.
+The test for a reusable wrap would give a new producer only two prior
+joins and ask a fresh receiver to check their descendant, including the
+case of false ancestry.
 
 == Reusing a recursive fragment
 
@@ -387,11 +392,11 @@ guarantee for omitted bytes.
 === Trading prover time for memory
 
 One field weight per bit of a $2^28$-bit table costs 10 GiB. The first
-append exceeded an 8 GiB memory limit. Sheetpan's `WeightSink` instead
-accumulates a $64 times 64$ matrix of products for the first
-six inner sumcheck rounds. With those challenges fixed, the prover
-replays the deterministic prefix on a cloned transcript and accumulates
-one weight per word. It checks that the two prefix proofs agree.
+append exceeded an 8 GiB memory limit. In the run recorded at
+`8e5b5da717`, Sheetpan's `WeightSink` accumulated a $64 times 64$ matrix
+of products for the first six inner sumcheck rounds. With those challenges
+fixed, the prover replayed the deterministic prefix on a cloned transcript
+and accumulated one weight per word. It checked that the two prefix proofs agreed.
 This extra work let the same append finish under a 2 GiB limit with
 byte-identical output. The key and verifier stayed fixed.
 
@@ -441,15 +446,16 @@ for reproduction.
 
 The planner prices the union of dependencies across requests. It keeps
 the goals distinct, checks ordered premises with multiplicity and
-excludes producers lacking the necessary inputs. With only sealed
-receipts left, a guest can still check their openings. That fact has
+excludes producers lacking the necessary inputs. Given both sealed
+receipts and the experimental book, a guest can check their openings. That fact has
 its own goal in the catalog and satisfies neither request. Transport
 rounding can erase the byte advantage, and file size only ranks
 candidates. The receiver still runs the appropriate checker.
 
 For a continuing SCYC payment history, keep the registered key, node
-count, frontiers and last accepted SCYC frame for the next append. A terminal join leaves its inputs
-essential for relinking. A theorem can serve two readers. Every payment
+count, frontiers and last accepted SCYC frame for the next append. The
+old terminal joins required their inputs for relinking. A theorem can
+serve two readers. Every payment
 still needs its own place in the ordered history.
 
 == Reproducing the history
