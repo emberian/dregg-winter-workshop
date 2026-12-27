@@ -2516,16 +2516,24 @@ export class Ledger {
       if ((await this.pieces(studio, false)).some(p => p.process === process)) throw new Error("This seed with these settings has a piece already. Draw another picture.");
       const made = await studio.mint(secret, shown, to ?? await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!), await studio.at(node, n));
       told(made);
-      const seq = await this.#placed(node, n, studio, made.blob, all => all.some(p => p.process === made.ok.process));
+      let given = made.blob, wordProof: string | undefined;
+      if (given.length >= 12 && new TextDecoder().decode(given.subarray(0, 8)) === "SSQMVW01") {
+        const givenLen = new DataView(given.buffer, given.byteOffset + 8, 4).getUint32(0, true);
+        if (givenLen === 0 || 12 + givenLen >= given.length) throw new Error("Incomplete piece mint proof.");
+        wordProof = hex(given.subarray(12 + givenLen));
+        given = given.subarray(12, 12 + givenLen);
+      }
+      const seq = await this.#placed(node, n, studio, given, all => all.some(p => p.process === made.ok.process), wordProof);
       return { ...(seq === undefined ? {} : { seq }), detail: "Proved on this device." };
     });
   }
 
   /** Hand in a mint or a move until a batch has it, which `there` tells by the pieces. One that was handed in twice, for want of an answer, is refused the second time. */
-  async #placed(node: Node, n: Network, studio: Pieces, given: Uint8Array, there: (all: readonly Held[]) => boolean): Promise<string | undefined> {
+  async #placed(node: Node, n: Network, studio: Pieces, given: Uint8Array, there: (all: readonly Held[]) => boolean, wordProof?: string): Promise<string | undefined> {
+    if (!wordProof) throw new Error("The Studio proof is missing. Please try again.");
     let seq: number | undefined;
     try {
-      ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given) }));
+      ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given), word_proof_hex: wordProof }));
       await this.#until(node, n, BigInt(seq));
     } catch (e) { if (!there(await this.pieces(studio, false).catch(() => []))) throw e; }
     if (!there(await this.pieces(studio, false))) throw new Error("The batch went without the piece. Try again.");
@@ -2536,8 +2544,8 @@ export class Ledger {
   handOn(studio: Pieces, p: Held, to: string, whom: string): Promise<Entry> {
     return this.#do(`Gave piece ${p.number} to ${whom}`, async () => {
       const { node, n } = await this.#pinned(), { level } = await studio.at(node, n);
-      const { spend } = await this.wallet.approve({ piece: { piece: { number: String(p.number), record: p.record, envelope: p.envelope }, to, level: String(level) } });
-      const seq = await this.#placed(node, n, studio, unhex(String(spend)), all => all.some(q => q.number === p.number && q.moves === p.moves + 1));
+      const { spend, wordProof } = await this.wallet.approve({ piece: { piece: { number: String(p.number), record: p.record, envelope: p.envelope }, to, level: String(level) } });
+      const seq = await this.#placed(node, n, studio, unhex(String(spend)), all => all.some(q => q.number === p.number && q.moves === p.moves + 1), typeof wordProof === "string" ? wordProof : undefined);
       return { ...(seq === undefined ? {} : { seq }), detail: "" };
     });
   }

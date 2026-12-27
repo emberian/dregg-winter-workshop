@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2 } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
+import { Pieces } from "../src/pieces.ts";
 import { Node, Solana } from "../src/node.ts";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { base58 as address58 } from "../src/wire.ts";
@@ -1860,6 +1861,7 @@ test("a confirmed SOL deposit without verified credit retains its signature and 
 });
 
 
+
 test("takeName v2 global_handle pays directly from Solana² L2 balance via What::DirectoryLease without window.solana", async () => {
   const dirKey = "ab".repeat(32), treasury = "47".repeat(32), committee = "55".repeat(50), statement = "ef".repeat(50), ownerPin = "11".repeat(32);
   const net = {
@@ -2058,4 +2060,27 @@ test("overview and checkLinks ask for open links without waiting for a slow Sola
   assert.equal(linkCalls, 9, "already-taken link-7 is not queried again");
   assert.equal(checked.find(l => l.id === "link-7")?.taken, true);
   assert.ok(elapsed < 250, `checkLinks took ${elapsed.toFixed(1)} ms without waiting on Solana`);
+});
+
+test("a missing Studio account cannot clear a previously verified wall on this network", async () => {
+  const core = { call: () => ({ seq: "4", commitment: "22".repeat(50) }) };
+  const account = { seq: "4", escape: { self: "holder" }, package_hex: "00" };
+  const populated = { account, key_hex: "11".repeat(32), pieces: 1 };
+  let current = populated, reads = 0;
+  const node = { studio: async () => current, octets: async () => new Uint8Array([1]) };
+  const pieces = new Pieces({ ask: async () => { reads++; return { ok: [{ number: 0 }] }; } });
+  const n = { instance: "network", anchor: "anchor" };
+  const wall = await pieces.all(core, node, n);
+  current = { account: null, pieces: 0 };
+  await assert.rejects(pieces.all(core, node, n), /omitted the certified Studio account/);
+  current = populated;
+  assert.equal(await pieces.all(core, node, n), wall);
+  assert.equal(reads, 1);
+  current = { account: null, pieces: 0 };
+  assert.deepEqual(await pieces.all(core, node, { ...n, instance: "other" }), []);
+  await assert.rejects(pieces.all(core, node, n), /omitted the certified Studio account/);
+  current = populated;
+  await pieces.all(core, node, { ...n, instance: "other" });
+  current = { account: null, pieces: 0 };
+  await assert.rejects(pieces.all(core, node, n), /omitted the certified Studio account/);
 });

@@ -8,8 +8,8 @@
 // `--gallery-only` checks a live gallery without opening a wallet or posting anything.
 // `--node` is the network that they look at, where the site has several.
 // `--chrome` is the installed Chrome, which has the machine's GPU.
-import { readyNode } from "./demo-checks.mjs";
-import { watchChange } from "./kept-settlement.mjs";
+import { readyNode, getJson } from "./demo-checks.mjs";
+import { watchChange, waitForProof } from "./kept-settlement.mjs";
 import assert from "node:assert/strict";
 import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -34,7 +34,13 @@ async function person(who, at, phone = false) {
   if (NODE) await context.addInitScript(n => { if (location.protocol !== "about:") localStorage.setItem("solana2/node", n); }, NODE);
   const page = await context.newPage(), sent = [];
   // Those of a worker too.
-  context.on("request", r => sent.push({ what: r.method() + " " + new URL(r.url()).pathname, body: r.postDataBuffer() ?? Buffer.alloc(0) }));
+  context.on("request", r => sent.push({
+    url: Buffer.from(r.url()), path: new URL(r.url()).pathname, method: r.method(),
+    headers: Buffer.from(JSON.stringify(r.headers())), body: r.postDataBuffer() ?? Buffer.alloc(0),
+  }));
+  page.on("websocket", socket => socket.on("framesent", ({ payload }) => sent.push({
+    url: Buffer.from(socket.url()), body: Buffer.from(payload),
+  })));
   page.on("console", m => {
     // Loopback nodes without onion relays answer the optional discovery probe with 404.
     if (m.location().url.endsWith("/relays") && m.text().includes("404")) return;
@@ -53,13 +59,55 @@ async function person(who, at, phone = false) {
     await go("you");
     await page.getByRole("button", { name: "Open an account here", exact: true }).waitFor();
     await press("Open an account here");
-    await shows(page.locator(".balance"), "an account");
+    await shows(page.locator("p.balance").first(), "an account");
+    await until(who + " receives funds", async () => {
+      const balance = await page.locator("p.balance").first().innerText();
+      return Number.parseFloat(balance.replaceAll(",", "")) > 0;
+    });
   };
   return { who, page, sent, press, go, shot, shows, opens };
 }
-/** Neither as text, nor in hex, nor as the bytes themselves. */
-const nowhere = (u, secrets) => { for (const s of secrets) for (const x of [Buffer.from(s), Buffer.from(Buffer.from(s).toString("hex")), /^[0-9a-f]{64}$/.test(s) ? Buffer.from(s, "hex") : Buffer.from(s)]) {
-  const r = u.sent.find(r => r.body.includes(x) || Buffer.from(r.what).includes(x)); assert(!r, `${u.who}'s request ${r?.what} has ${s.slice(0, 12)}`); } };
+/** The requests Playwright observed, including worker requests and page socket frames. */
+function nowhere(u, secrets) {
+  for (const s of secrets) {
+    const values = [Buffer.from(s)];
+    if (/^[0-9a-f]{64}$/.test(s)) values.push(Buffer.from(s, "hex"));
+    for (const bytes of values) {
+      const encodings = [bytes, Buffer.from(bytes.toString("hex")), ...["base64", "base64url"].map(
+        encoding => Buffer.from(bytes.toString(encoding).replace(/=+$/, "")))];
+      assert.ok(!u.sent.some(r => encodings.some(x =>
+        r.body.includes(x) || r.url.includes(x) || r.headers?.includes(x))), u.who + " sent a private value in a request");
+    }
+  }
+}
+
+/** Observe the receipt for this wallet action in addition to the shared account change.
+ * Later activity at the same address cannot substitute for settlement of its own batch. */
+async function watchPiece(worker, venue) {
+  const changed = await watchChange(NODE, venue, PATIENCE);
+  const { execution } = await getJson(NODE + "/manifest");
+  const pending = [], context = worker.page.context();
+  const response = r => {
+    if (!r.ok() || !/\/(submit|improve)$/.test(new URL(r.url()).pathname)) return;
+    const body = r.request().postData();
+    if (!body || !body.includes('"kind":"piece"')) return;
+    const action = JSON.parse(body);
+    if (action.kind !== "piece") return;
+    pending.push(r.json().then(result => ({ seq: result.ok?.seq,
+      proved: /^[0-9a-f]+$/.test(action.word_proof_hex ?? "") })).catch(() => undefined));
+  };
+  context.on("response", response);
+  return async () => {
+    context.off("response", response);
+    const receipts = (await Promise.all(pending)).filter(x => x?.seq !== undefined);
+    assert.equal(receipts.length, 1, venue + " must have one accepted action");
+    assert.ok(receipts[0].proved, venue + " must carry the word proof");
+    await waitForProof(NODE, BigInt(receipts[0].seq), execution, PATIENCE);
+    await changed();
+    step(venue + " settled by proof in batch " + receipts[0].seq);
+  };
+}
+
 /** What a canvas has. Firefox lets a page read it with a little noise in private windows, another for each visitor. */
 const pixels = c => [...c.getContext("2d").getImageData(0, 0, c.width, c.height).data], alike = (a, b) => a.length === b.length && a.every((x, i) => Math.abs(x - b[i]) <= 3);
 const looks = u => u.page.locator(".answer tbody tr").evaluateAll(l => l.map(r => [...r.cells].map(c => c.innerText)));
@@ -101,7 +149,8 @@ if (process.argv.includes("--gallery-only")) {
     await visitor.page.route("**/studio", route => route.fulfill({ json: { ok: { account: null, pieces: 1, room: 16 } } }));
     await visitor.page.reload();
     await visitor.page.getByRole("region", { name: "Gallery" }).getByRole("alert").waitFor();
-    assert.ok(await visitor.page.getByRole("button", { name: "Open wallet and mint" }).isDisabled());
+    const mintBtn = visitor.page.getByRole("button", { name: "Open wallet and mint" });
+    assert.ok(await mintBtn.count() === 0 || await mintBtn.isDisabled());
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
   process.exit(0);
@@ -115,8 +164,12 @@ try {
 
   await ana.go("apps/names");
   const named = await watchChange(NODE, "directoryV2", PATIENCE);
-  await ana.page.locator("section[aria-label=\"Take a name\"] input").first().fill(name); await ana.press("Take it");
-  await ana.shows(ana.page.getByText("It is yours."), "her name"); await ana.shot("1-has-a-name");
+  await ana.page.locator("section[aria-label=\"Take a name\"] input").first().fill(name);
+  const v2Reg = ana.page.getByRole("button", { name: `Register @${name}`, exact: true });
+  await until("name registration is ready", async () => await v2Reg.count() && await v2Reg.first().isEnabled());
+  await v2Reg.first().click();
+  await ana.shows(ana.page.getByText("@" + name, { exact: true }), "her name");
+  await ana.shot("1-has-a-name");
   await named();
   step(`ana is @${name}`);
 
@@ -125,11 +178,20 @@ try {
   const ask = async (u, who) => { await u.page.locator("section[aria-label=\"Look somebody up\"] input").first().fill("@" + who); await u.press("Look it up"); await u.shows(u.page.locator(".answer"), "an answer"); return looks(u); };
   await ask(eve, name); await eve.shows(eve.page.locator(".somebody strong", { hasText: "@" + name }), "ana"); await eve.shot("1-finds-ana");
   // The same requests, for a name that is there and for one that is not.
-  await eve.page.reload(); const there = await ask(eve, name); await eve.page.reload(); const gone = await ask(eve, other);
+  const trace = async who => {
+    await eve.page.reload();
+    const at = eve.sent.length;
+    const rows = await ask(eve, who);
+    const posts = eve.sent.slice(at).filter(r =>
+      r.method === "POST" && r.path.includes("/names/v2/"));
+    assert.ok(posts.some(r => r.path.includes("/names/v2/ask/")), "missing v2 private lookup");
+    return { rows, sizes: posts.map(r => [r.path.replace(/\/ask\/[^/]+$/, "/ask"), r.body.length]) };
+  };
+  const there = await trace(name), gone = await trace(other);
   await eve.shows(eve.page.getByText(`Nobody has @${other}`), "that nobody has it"); await eve.shot("2-finds-nobody");
-  assert.deepEqual(there, gone, "the node cannot tell the two look-ups apart");
+  assert.deepEqual(there, gone, "the lookups use the same routes and byte counts");
   nowhere(eve, [name, other]);
-  step("eve looked two names up, and the node was asked the same both times:\n" + there.map(r => "             " + r.join("  ")).join("\n"));
+  step("eve looked two names up, and the node was asked the same both times:\n" + there.rows.map(r => "             " + r.join("  ")).join("\n"));
   await ben.go("apps/names"); await ask(ben, name); await ben.page.getByLabel("Save as").fill("Ana K"); await ben.press("Save");
   await ben.shows(ben.page.locator(".somebody .saved"), "her in his book");
   await ben.page.reload();
@@ -149,8 +211,9 @@ try {
   assert.match(seed, /^[0-9a-f]{64}$/);
   await new Promise(r => setTimeout(r, 500));
   const drawn = await ben.page.locator(".easel-picture canvas").evaluate(pixels);
+  await ben.press("Hide the seed");
   await ben.shot("2-draws");
-  const minted = await watchChange(NODE, "studio", PATIENCE);
+  const minted = await watchPiece(ben, "studio");
   await ben.press("Mint it");
   await ben.shows(ben.page.getByRole("heading", { name: /^Bloom \d+ is yours$/ }), "his piece"); await ben.shot("3-minted");
   await minted();
@@ -182,7 +245,7 @@ try {
   step("eve sees no picture, and checked its proof and the gallery's file; another palette does not check");
 
   // --- To ana, by her name ---
-  const moved = await watchChange(NODE, "studio", PATIENCE);
+  const moved = await watchPiece(ben, "studioMove");
   await ben.page.getByLabel("To", { exact: true }).fill("@" + name); await ben.press("Look it up"); await ben.press(`Give it to @${name}`);
   await until("the piece to be hers", async () => await ben.page.getByText("Kept private").count()); await ben.shot("5-gave-it");
   await ana.go("apps/studio/" + number); await until("ana's picture", async () => await ana.page.locator("canvas").count() && alike(await ana.page.locator("canvas").first().evaluate(pixels), drawn)); await ana.shot("2-has-the-piece");

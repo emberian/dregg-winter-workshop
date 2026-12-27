@@ -3312,10 +3312,6 @@ fn sem_vm_dir() -> Result<std::path::PathBuf, String> {
     Ok(rooms_dir().parent().ok_or("no directory of the programs")?.to_path_buf())
 }
 
-pub(crate) fn verifier_dir() -> Result<std::path::PathBuf, String> {
-    Ok(sem_vm_dir()?.join("verifier"))
-}
-
 /// The keys of folds and closings.
 pub(crate) fn tree_keys() -> Result<Arc<fold::Keys>, String> {
     static READ: Mutex<Option<Arc<fold::Keys>>> = Mutex::new(None);

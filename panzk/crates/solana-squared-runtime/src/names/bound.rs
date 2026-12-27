@@ -2,12 +2,9 @@
 //! Bound-key lane-18 proof environment and state sealing for the shared
 //! directory, studio, and credential-doors account on `L1ZkProof` networks.
 //!
-//! All verifier descriptors (5 outer shapes `[directory_seal, directory_edit,
-//! credential_scoped, credential_trade, studio_move_bound]`, 2 child receivers
-//! `[directory_edit_child, credential_gate_child]`, and the hiding guest
-//! descriptors `[credential, move]`) are loaded once from the deployed verifier
-//! directory at startup and cached process-wide; no descriptor is ever sourced
-//! from a client proof.
+//! The deployment supplies the six registered account programs, both child
+//! receivers and five hiding guest descriptors. They are loaded once and
+//! cached for this process. No descriptor comes from a client proof.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,9 +17,9 @@ use panzk_zkvm::solana_squared::step::closed::directory::Replay;
 use panzk_zkvm::solana_squared::step::closing::directory::{
     BOUND_SHAPE_NAMES, Binding, Candidate, DirectoryMeta, Doors as FrameDoors, EditWitness, Frame,
     Pins, StudioKeys, TagSet, authority_root, dir_authority_with_roster_digest,
-    directory_bound_key, edit_child_room, execute_edit_child, prove_edit_child,
+    edit_child_room, execute_edit_child, prove_edit_child,
 };
-use panzk_zkvm::solana_squared::step::closing::{ProgramCall, ProvenKey, ProvenLeg, descriptor};
+use panzk_zkvm::solana_squared::step::closing::{ProgramCall, ProvenKey, ProvenLeg};
 use panzk_zkvm::solana_squared::step::{
     self, Auth, Batch, Moves, Root, StepLeg, Transaction, ZERO, short, wide,
 };
@@ -31,14 +28,15 @@ use serde_json::{Value, json};
 
 use panzk_zkvm::solana_squared::evidence::Proof;
 use crate::config::{NetworkManifest, decode_hex_exact};
-use crate::core::verifier_dir;
+use crate::core::installed;
 
-/// Process-wide immutable verifier descriptors for the 5-shape shared bound account.
+/// Process-wide immutable verifier descriptors for the 6-shape shared bound account.
 pub(crate) struct BoundDescriptors {
-    pub shapes: [Descriptor; 5],
+    pub shapes: [Descriptor; BOUND_SHAPE_NAMES.len()],
     pub edit_desc: Descriptor,
     pub gate_desc: Descriptor,
     pub cred_desc: Descriptor,
+    pub drawings: [Descriptor; 3],
     pub move_desc: Descriptor,
     pub studio_keys: StudioKeys,
 }
@@ -50,32 +48,35 @@ impl BoundDescriptors {
         if let Some(cached) = &*guard {
             return Ok(cached.clone());
         }
-        let dir = verifier_dir()?;
-        let load = |name: &str| {
-            descriptor(&dir, name).map_err(|e| {
-                format!(
-                    "missing deployed verifier descriptor {name:?} in {}: {e:?}",
-                    dir.display()
-                )
-            })
-        };
+        let load = installed;
         let shapes = [
             load(BOUND_SHAPE_NAMES[0])?,
             load(BOUND_SHAPE_NAMES[1])?,
             load(BOUND_SHAPE_NAMES[2])?,
             load(BOUND_SHAPE_NAMES[3])?,
             load(BOUND_SHAPE_NAMES[4])?,
+            load(BOUND_SHAPE_NAMES[5])?,
         ];
         let edit_desc = load("directory_edit_child")?;
         let gate_desc = load("credential_gate_child")?;
         let cred_desc = load("credential")?;
         let move_desc = load("move")?;
-        let studio_keys = StudioKeys([ZERO, ZERO, ZERO, move_desc.digest()]);
+        let drawings = [load("agate")?, load("bloom")?, load("weave")?];
+        // Decode the deployed guest layouts once, while startup can still
+        // report an incompatible build before advertising either Studio act.
+        super::studio_bound::move_word_guest()?;
+        for kind in 0..3 {
+            super::studio_bound::drawing_guest(kind)?;
+        }
+        let studio_keys = StudioKeys([
+            drawings[0].digest(), drawings[1].digest(), drawings[2].digest(), move_desc.digest(),
+        ]);
         let loaded = Arc::new(Self {
             shapes,
             edit_desc,
             gate_desc,
             cred_desc,
+            drawings,
             move_desc,
             studio_keys,
         });
@@ -164,10 +165,12 @@ impl BoundDirectoryEnv {
             gate: descs.gate_desc.digest(),
             studio: descs.studio_keys.pin(),
         };
-        let dir = verifier_dir()?;
-        let (key, shapes) = directory_bound_key(&dir, pins)
-            .map_err(|e| format!("directory bound key from {}: {e:?}", dir.display()))?;
-        debug_assert_eq!(shapes.len(), 5);
+        // Construct the registration from the exact descriptors loaded above.
+        let key = ProvenKey {
+            terms: pins.config(),
+            shapes: descs.shapes.iter().map(Descriptor::digest).collect(),
+            asset: 0,
+        };
         Ok(Self {
             descs,
             pins,

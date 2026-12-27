@@ -1058,6 +1058,15 @@ export class Wallet {
         if (!consolidation?.length || (gated && !admission?.length)) throw new Error("Incomplete consolidation proof.");
         return { ...signed, consolidation: hex(consolidation), ...(admission ? { admission: hex(admission) } : {}) };
       }
+      if (kind === "piece") {
+        // `art-wasm` bundles the hiding WordGuest proof beside `Given::On` under `SSQMVW01`.
+        if (proved.length >= 12 && new TextDecoder().decode(proved.subarray(0, 8)) === "SSQMVW01") {
+          const givenLen = new DataView(proved.buffer, proved.byteOffset + 8, 4).getUint32(0, true);
+          if (givenLen === 0 || 12 + givenLen >= proved.length) throw new Error("Incomplete piece handover proof.");
+          return { ...signed, spend: hex(proved.subarray(12, 12 + givenLen)), wordProof: hex(proved.subarray(12 + givenLen)) };
+        }
+        return { ...signed, spend: hex(proved) };
+      }
       if (!gated) return { ...signed, spend: hex(proved) };
       const [spend, admission] = framed(proved);
       return { ...signed, spend: hex(spend!), admission: hex(admission!) };

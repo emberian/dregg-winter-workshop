@@ -71,7 +71,7 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     let (artist, friend) = (Holder::new(3), Holder::new(4));
     let secret = |k: u64| Secret { seed: [k, 0x5EED, 0x5EED_0000 + k, 7], settings: 0x47 };
     let made = |k: u64, shown: bool, r: u8| NewPiece::make(&key, &account, k as u8 - 1, &secret(k), shown, &artist.address(r), profile, &[r; 32], [r ^ 0x40; 32]).unwrap();
-    let piece = |g: &Given| MempoolAction::Piece { given_hex: hex::encode(g.to_bytes()) };
+    let piece = |g: &Given| MempoolAction::Piece { given_hex: hex::encode(g.to_bytes()), word_proof_hex: None };
     assert_eq!(ask("GET", &format!("{}/studio", n.gateway), None).unwrap()["account"], Value::Null);
 
     assert!(seen(&n).records.is_empty());
@@ -91,7 +91,7 @@ fn pieces_are_minted_checked_by_a_stranger_and_given_on() {
     let bent = |at: usize| {
         let mut b = new.clone();
         b[at] ^= 1;
-        MempoolAction::Piece { given_hex: hex::encode(b) }
+        MempoolAction::Piece { given_hex: hex::encode(b), word_proof_hex: None }
     };
     assert!(n.refused("a changed proof", |_| bent(new.len() - 200)).contains("the program's proof"));
     assert!(n.refused("another trait commitment", |_| bent(2 + 2 * 50)).contains("the program's proof"));

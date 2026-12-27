@@ -21,6 +21,7 @@
 
 use std::collections::VecDeque;
 pub mod bound;
+pub mod studio_bound;
 pub mod v2;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -123,7 +124,7 @@ pub fn genesis() -> Vec<(Root, Account)> {
 }
 
 /// The account, as proof-settled (`L1ZkProof`) bound-directory ledgers begin with it:
-/// keyed with the 5-shape `boundKey` lane-18 VK and genesis `Frame` commitment.
+/// keyed with the 6-shape `boundKey` lane-18 VK and genesis `Frame` commitment.
 /// Never uses `names::seed()`.
 pub fn bound_genesis(env: &bound::BoundDirectoryEnv) -> Vec<(Root, Account)> {
     vec![env.genesis_account()]
@@ -326,12 +327,11 @@ pub fn held_by(
     bound_env: Option<&bound::BoundDirectoryEnv>,
 ) -> bool {
     if let Some(b) = bound_env {
-        // R2/S2: keep doors, studio, and legacy mail cursor pinned to genesis until lane-18
-        // doors/studio claims land (legacy v1 `names.dir` is unused on bound networks).
+        // Studio changes authenticate the current directory frame, including its
+        // metadata. Legacy mail and unproved doors remain at genesis.
         return names.sent == 0
             && names.mail == [0; 32]
             && doors == closed
-            && of.state().commitment() == studio().state().commitment()
             && held(l).is_some_and(|v| {
                 v.vk == wide(&b.key.bound_vk())
                     && v.commitment == wide(&b.frame(names, of).commitment())
@@ -392,6 +392,7 @@ pub struct Book {
     /// Bound-key lane-18 `DirectoryEdit` claims already appended to the batch and VM-verified,
     /// awaiting ZK proving during `Book::seal`.
     pub(crate) pending_bound: Vec<bound::PendingBoundEdit>,
+    pub(crate) pending_studio: Vec<studio_bound::PendingStudio>,
     /// What came of what L1 ordered, by what each upload goes by ([`oblivious_naming::forced::upload`]).
     ordered: Vec<([u8; 32], Outcome)>,
     entries: Vec<SealedDirectoryEntry>,
@@ -502,6 +503,11 @@ impl Book {
         Ok(number)
     }
 
+    pub(crate) fn record_studio(&mut self, body: Vec<u8>, pending: studio_bound::PendingStudio) {
+        self.pieces.push(body);
+        self.pending_studio.push(pending);
+    }
+
     /// Take in the entry at `place` of L1's queue, which is for the directory, in the ledger's slot `slot`. Where it makes an upload whole, the name is registered here, before any action of
     /// the batch: whoever makes the batch cannot fill it with other names first, and [`Self::room`] is not asked.
     pub fn ordered(
@@ -589,6 +595,28 @@ impl Book {
             return Ok(());
         }
         if let Some(b) = bound_env {
+            if self.pending_studio.len() != self.pieces.len() {
+                return Err("Studio transition without a bound proof".into());
+            }
+            if !self.pending_studio.is_empty() {
+                if prove {
+                    for (idx, pending) in self.pending_studio.iter().enumerate() {
+                        let claim = batch.claims().get(pending.claim_idx).ok_or("missing Studio claim")?;
+                        let proof = studio_bound::prove_studio(
+                            b, batch.instance(), claim, pending, seq, idx, entropy,
+                        )?;
+                        let at = proofs.get_mut(pending.claim_idx).ok_or("missing Studio proof slot")?;
+                        *at = Some(proof);
+                    }
+                }
+                *recursive = true;
+                // A Studio-only batch preserves the entire directory frame.
+                if !self.v2_expiry && self.v2_ops.is_empty() && self.pending_bound.is_empty()
+                    && !self.moved && self.letters.is_empty() && self.doors.len() == self.publish_only
+                {
+                    return Ok(());
+                }
+            }
             let slot = batch.ledger().slot;
             let inst = *batch.instance();
             if prove {

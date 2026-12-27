@@ -438,7 +438,7 @@ export type NodeNamesV2 = {
 export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string; v2?: NodeNamesV2 | null; boundFrame?: BoundFrame | null };
 export type NameV2Op = { op: "register"; record: string; signature: string; attestation: string | null; lease_payment?: LeasePayment };
 /** The studio of generative pieces, whose root is in the same account's state. */
-export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string };
+export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string; boundFrame?: BoundFrame | null };
 export type NodeLetter = { number: string; envelope_hex: string };
 /** The node has another directory by now than the one it was asked of. */
 export class Changed extends Error {}

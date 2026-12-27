@@ -179,7 +179,7 @@ const DOES = ["Draws an Agate", "Draws a Bloom", "Draws a Weave", "Shows that it
 function Programs() {
   const [all] = createResource(() => studio.programs());
   return <details class="programs"><summary>Drawing programs and mint proofs</summary>
-    <p class="note">Your browser proves that a program drew the piece from a seed and settings it keeps private. Anyone can check the mint proof on the piece’s page. The check relies on the published circuit key and assumptions about the verifier. <a href="#/docs/private-programs/an-example-that-uses-it">How the studio works</a></p>
+    <p class="note">Your browser proves the pinned word circuit for a drawing program on a seed and settings it keeps private. Anyone can check the mint proof on the piece’s page, and on proof-settled networks L1 checks that pinned word circuit through the Studio transition proof. Both rely on the published circuit key and assumptions about the verifier. <a href="#/docs/private-programs/an-example-that-uses-it">How the studio works</a></p>
     <Show when={!all.error && all()} fallback={<p class="empty">{all.error ? said(all.error) : "Loading them…"}</p>}>{l => <ul class="rows"><For each={l()}>{(x, i) => <li><strong>{x.name}</strong><div><span>{DOES[i()]}</span><small>{count(x.instructions)} instructions in a run. SHA-256 of the program <Copy text={x.elfSha256} what="the program's SHA-256" />, digest of its circuit <Copy text={x.key} what="the circuit's digest" /></small></div>
       <button type="button" onClick={() => void studio.elf(i()).then(b => keep(b, x.name + ".elf"))}>Download, {size(x.elfBytes)}</button></li>}</For></ul>}</Show></details>;
 }
@@ -212,6 +212,7 @@ function Collection(p: { chain: Chain; session: Session; at: string }) {
   });
   const every = () => all.error ? [] : all.latest ?? [];
   const writable = () => directoryWrite(chain, "studio") && !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
+  const canGive = () => directoryWrite(chain, "studioMove") && !all.error && !!all.latest && chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
   const list = createMemo(() => {
     const q = query().trim().toLowerCase();
     return every().filter(x => (which() === "all" || (which() === "shown" ? x.shown : x.mine)) &&
@@ -229,7 +230,7 @@ function Collection(p: { chain: Chain; session: Session; at: string }) {
   const retry = () => <p class="banner" role="alert">Could not read the collection. {all.error && said(all.error)} <button type="button" onClick={() => void refetch()}>Retry</button></p>;
   return <Switch>
     <Match when={head()}><p class="crumbs"><a href="#/apps">Apps</a> / <a href={collection}>Studio</a></p>
-      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><Show when={!all.error} fallback={retry()}><p class="empty" role="status">{all.loading || !all.latest ? "Looking up the piece…" : number() === undefined ? "This digest does not identify a unique piece." : "No piece with this number on this network."}</p></Show></>} keyed>{x => <One chain={chain} session={session} of={x} writable={writable} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
+      <Show when={one()} fallback={<><h1>{number() === undefined ? "A piece by its digest" : `Piece ${number()}`}</h1><Show when={!all.error} fallback={retry()}><p class="empty" role="status">{all.loading || !all.latest ? "Looking up the piece…" : number() === undefined ? "This digest does not identify a unique piece." : "No piece with this number on this network."}</p></Show></>} keyed>{x => <One chain={chain} session={session} of={x} writable={canGive} last={every().length - 1} changed={() => void refetch()} />}</Show></Match>
     <Match when={true}>
       <p class="crumbs"><a href="#/apps">Apps</a></p>
       <div class="section-head">
@@ -302,7 +303,7 @@ function One(p: { chain: Chain; session: Session; of: Held; writable: () => bool
         <Show when={checked()} fallback={<><Go of={check} name="Check the proof" busy="Checking it in this browser…" /><p class="fine">Your browser fetches the proof, about half a megabyte, and checks it itself.</p></>}>{c => <>
           <h2>The proof holds</h2><p>Your browser checked {size(c().proofBytes)} in {took(c().ms)}.</p></>}</Show>
         <details class="settings"><summary>What the proof covers</summary>
-        <p>The {name} program drew {of.shown ? "this picture" : "the holder’s picture"} from a private seed and settings. The proof reveals neither the artist nor the holder.</p>
+        <p>The pinned word circuit for {name} produced {of.shown ? "this picture" : "the holder’s picture"} from a private seed and settings. The proof reveals neither the artist nor the holder.</p>
         <p class="fine">The artist chooses the seed. The network checks that the same seed and settings have not already been minted with this program. <a href="#/docs/private-programs/an-example-that-uses-it">How minting works</a></p></details></section>
       <Show when={of.mine} fallback={<Show when={!of.shown}><Told of={of} at={at} /></Show>}><Tell of={of} at={at} /><Show when={p.writable()}><Give session={session} of={of} changed={p.changed} /></Show></Show>
       <Show when={of.mine && of.shown}><details class="settings"><summary>Check a trait file</summary><Told of={of} at={at} /></details></Show>

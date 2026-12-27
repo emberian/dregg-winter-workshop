@@ -46,8 +46,9 @@ const CHECK = "SSQCHCK1";
 /** How the job of a name begins (`oblivious_naming::job`), or its v2 ML-DSA-44 wrapper (`names-wasm`). */
 const NAME = "DRGNJOB1";
 const NAME_V2 = "DRGNV2J1";
-/** And that of a move of a piece (`collection::MoveJob`). */
+/** And that of a move of a piece (`collection::MoveJob`), or framed with its pinned word circuit (`DRGAJBW1`). */
 const PIECE = "DRGAJOB1";
+const PIECE_BOUND = "DRGAJBW1";
 /** Standard VC trade (`SSQVCJ01`) and scoped (`SSQVCJ02`) jobs. */
 const VC_TRADE = "SSQVCJ01";
 const VC_SCOPED = "SSQVCJ02";
@@ -60,11 +61,35 @@ const NO_GPU = { dregg_gpu: { code_and_tree: none, multiply: none, factor: none,
 export const moduleOf = <T>(job: Uint8Array, of: { spends: T; credentials?: T; names: T; pieces: T; escape?: T }): T => {
   const kind = new TextDecoder().decode(job.subarray(0, NAME.length));
   if (kind === NAME || kind === NAME_V2) return of.names;
-  if (kind === PIECE) return of.pieces;
+  if (kind === PIECE || kind === PIECE_BOUND) return of.pieces;
   if ((kind === ESCAPE_NOTE || kind === "SSQESCD1") && of.escape !== undefined) return of.escape;
   if ((kind === VC_TRADE || kind === VC_SCOPED) && of.credentials !== undefined) return of.credentials;
   return of.spends;
 };
+
+/** Move jobs carry the signing witness. Read only the two fixed public files.
+ * The wallet module checks a compiled pin over their lengths and contents. */
+export function isMoveJob(job: Uint8Array): boolean {
+  return new TextDecoder().decode(job.subarray(0, PIECE.length)) === PIECE;
+}
+
+export async function frameMove(job: Uint8Array, circuit = "move.words.slbc", order = "move.words.slrn"): Promise<Uint8Array> {
+  if (!isMoveJob(job)) throw new Error("This is not a move job.");
+  const [key, schedule] = await Promise.all([fetched(circuit), fetched(order)]);
+  const parts = [job, new Uint8Array(key), new Uint8Array(schedule)];
+  const size = parts.reduce((n, part) => n + 4 + part.length, PIECE_BOUND.length);
+  if (size > 0xffffffff) throw new Error("The move job is too large.");
+  const input = new Uint8Array(size);
+  const lengths = new DataView(input.buffer);
+  input.set(new TextEncoder().encode(PIECE_BOUND));
+  let at = PIECE_BOUND.length;
+  for (const part of parts) {
+    lengths.setUint32(at, part.length, true);
+    input.set(part, at + 4);
+    at += 4 + part.length;
+  }
+  return input;
+}
 
 /** Zero a WebAssembly instance's linear memory before dropping it (e.g. after a `panic = "abort"` trap or wallet lock). */
 export function wipeMemory(memory: WebAssembly.Memory | undefined): void {
@@ -182,16 +207,22 @@ export function prover(
 
   const run = ((job: Uint8Array): Promise<Uint8Array> => {
     const gen = queue.generation;
-    const wipeJob = () => { if (job.byteLength) job.fill(0); };
+    let input = job;
+    const wipeJob = () => {
+      if (input !== job) input.fill(0);
+      if (job.byteLength) job.fill(0);
+    };
     return queue.enqueue(gen, async () => {
-      const load = moduleOf(job, loaders);
+      if (isMoveJob(job)) input = await frameMove(job);
+      if (gen !== queue.generation) { wipeJob(); throw new Error(STOPPED); }
+      const load = moduleOf(input, loaders);
       const x = await acquire(load, gen);
       // Re-check after awaiting `acquire` (even a cached hit yields a microtask) so `answered` never runs on wiped memory.
       if (gen !== queue.generation || (warm && instances.get(load) !== x)) {
         if (!warm) wipeMemory(x.memory);
         throw new Error(STOPPED);
       }
-      try { return answered(x, job); }
+      try { return answered(x, input); }
       catch (e) {
         if (e instanceof WebAssembly.RuntimeError) {
           if (instances.get(load) === x) instances.delete(load);

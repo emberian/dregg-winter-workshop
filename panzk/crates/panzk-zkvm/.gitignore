@@ -386,6 +386,10 @@
 /artifacts/sem_vm/tx_q18.txplan
 /artifacts/sem_vm/tx_t13.txplan
 /artifacts/sem_vm/tx_t13_canopy.txplan
+/artifacts/sem_vm/verifier/agate/shape.txt
+/artifacts/sem_vm/verifier/agate/verifier.desc
+/artifacts/sem_vm/verifier/bloom/shape.txt
+/artifacts/sem_vm/verifier/bloom/verifier.desc
 /artifacts/sem_vm/verifier/clmm/calls.txt
 /artifacts/sem_vm/verifier/clmm/cursors.txt
 /artifacts/sem_vm/verifier/clmm/header.txt
@@ -543,6 +547,12 @@
 /artifacts/sem_vm/verifier/small/runs.txt
 /artifacts/sem_vm/verifier/small/shape.txt
 /artifacts/sem_vm/verifier/small/verifier.desc
+/artifacts/sem_vm/verifier/studio_mint_bound/calls.txt
+/artifacts/sem_vm/verifier/studio_mint_bound/cursors.txt
+/artifacts/sem_vm/verifier/studio_mint_bound/header.txt
+/artifacts/sem_vm/verifier/studio_mint_bound/runs.txt
+/artifacts/sem_vm/verifier/studio_mint_bound/shape.txt
+/artifacts/sem_vm/verifier/studio_mint_bound/verifier.desc
 /artifacts/sem_vm/verifier/studio_move_bound/calls.txt
 /artifacts/sem_vm/verifier/studio_move_bound/cursors.txt
 /artifacts/sem_vm/verifier/studio_move_bound/header.txt
@@ -556,6 +566,8 @@
 /artifacts/sem_vm/verifier/wallet-authority/runs.txt
 /artifacts/sem_vm/verifier/wallet-authority/shape.txt
 /artifacts/sem_vm/verifier/wallet-authority/verifier.desc
+/artifacts/sem_vm/verifier/weave/shape.txt
+/artifacts/sem_vm/verifier/weave/verifier.desc
 /artifacts/sem_vm/verifier320/shape.txt
 /artifacts/sem_vm/verifier320/verifier.desc
 /artifacts/sem_vm/verifier320/verifier.sembook

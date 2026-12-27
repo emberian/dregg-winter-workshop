@@ -1258,11 +1258,11 @@ fn bound_directory_r1_r2_r3_invariants() {
     assert!(a_pay.results[0].is_ok(), "{:?}", a_pay.results);
     assert!(OnL1::of(&t.member, a_pay.batch.claims(), &a_pay.proofs).unwrap().is_none());
 
-    // R2 (runtime actions): Piece and Door are refused by name on bound directory!
+    // R2 (runtime actions): A piece without its proof and Door are refused by name on bound directory!
     let bad_acts = t.batch(
         &[],
         vec![
-            MempoolAction::Piece { given_hex: "00".into() },
+            MempoolAction::Piece { given_hex: "00".into(), word_proof_hex: None },
             MempoolAction::Door {
                 act: DoorAct::Word { word_hex: "00".into() },
             },

@@ -716,7 +716,24 @@ script("pages: every page has its heading, fits a desk and a phone, and says not
 script("bridge: a funding order for each chain and asset, and the least that the way back pays", () => !net.notes && "this network has no notes", () => check("bridge-check.mjs", SITE, NODE));
 script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
   () => check("lp-check.mjs", SITE, NODE));
-script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", async () => !(net.studio && net.names && await supports("studio") && await supports("directory")) && "no L1 proof for minting and wallet name registration", () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
+script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", async () => {
+  const forced = only?.includes("studio");
+  const available = net.studio && net.names && await supports("studio") &&
+    await supports("studioMove") && await supports("directoryV2");
+  if (forced) {
+    assert.equal(net.settledBy, "proof", "Studio requires a proof-settled network");
+    assert.ok(available, "no L1 proof for Studio and name registration");
+    const key = (await ask("/studio")).key_hex;
+    assert.equal(key, (await ask("/names")).key_hex);
+    for (const venue of ["studio", "studioMove", "directoryV2"]) {
+      const policies = (await ask("/state")).venueProofs?.filter(p => p.address === key && p.venue === venue);
+      assert.equal(policies?.length, 1, venue);
+      assert.equal(policies[0].proofMode, "l1_proof", venue);
+      assert.equal(policies[0].l1Proved, true, venue);
+    }
+  }
+  return !available && "no L1 proof for minting and wallet name registration";
+}, () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
 script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", async () => await elsewhere() || !flowProof(await ask("/state")) && "the notes account lacks an L1 proof for swaps", () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("visit: the overview's six steps by one visitor, from an account to a withdrawal", async () => await oneTime() || !net.notes && "this network has no private notes", () => check("first-visit.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("payments: links, requests, withdrawals and a passkey's account, among five visitors", elsewhere, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));

@@ -7,8 +7,8 @@
 //!   `DRGCER04` paid `GlobalHandle` registration (`1 + 10` ML-DSA-44 verifications) under
 //!   `NotarylessJudge` so the recorded `directory_edit_child` room covers every mode, opcode,
 //!   and threshold quorum `2 <= t <= N <= 10`.
-//! - `ARTIFACTS`: records all 5 outer bound-key shapes (`directory_seal`, `directory_edit`,
-//!   `credential_scoped`, `credential_trade`, `studio_move_bound`)
+//! - `ARTIFACTS`: records all 6 outer bound-key shapes (`directory_seal`, `directory_edit`,
+//!   `credential_scoped`, `credential_trade`, `studio_move_bound`, `studio_mint_bound`)
 //!   (requires the child descriptors plus the Move hiding descriptor).
 
 use std::path::Path;
@@ -17,7 +17,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 use dsig_realcrypto::mlkem_diversified::Wallet;
 use panzk_zkvm::solana_squared::{
-    collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, move_program, word_guest::WordGuest},
+    collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, move_program, piece_program, word_guest::WordGuest},
     credentials::{CredentialPolicy, Issuer, door, no_grants, scope_id},
     oblivious_directory_account::{
         Action, Directory, GLOBAL_REGISTER_CONTEXT, Judge, LeasePolicy, Mode, NotarylessJudge,
@@ -31,7 +31,7 @@ use panzk_zkvm::solana_squared::{
             directory::{
                 Binding, Candidate, DirectoryMeta, Doors, EditWitness, Frame, GateStanding, Pins,
                 StudioKeys, TagSet, authority_root, dir_authority, edit_child_room,
-                execute_edit_child, handover_streams, lease_paid_tx, prove_edit_child,
+                execute_edit_child, handover_streams, mint_streams, lease_paid_tx, prove_edit_child,
             },
         },
         last_wire::LastWireProof,
@@ -196,11 +196,12 @@ fn main() {
         return;
     }
 
-    // All 5 outer bound-key verifier shapes
+    // All 6 outer bound-key verifier shapes
     let edit_desc = descriptor(&verifier, "directory_edit_child").unwrap();
     let gate_desc = descriptor(&verifier, "credential_gate_child").unwrap();
     let move_desc = descriptor(&verifier, "move").unwrap();
-    let keys = StudioKeys([ZERO, ZERO, ZERO, move_desc.digest()]);
+    let drawings = ["agate", "bloom", "weave"].map(|name| descriptor(&verifier, name).unwrap());
+    let keys = StudioKeys([drawings[0].digest(), drawings[1].digest(), drawings[2].digest(), move_desc.digest()]);
     let pins = Pins { authority, edit: edit_desc.digest(), gate: gate_desc.digest(), studio: keys.pin() };
 
     // Studio state & mint/move witnesses
@@ -261,6 +262,19 @@ fn main() {
         .prove_child(pins, dir_auth, &cred_desc, here, frame, cand_trade.after(), doors, false, &st_trade, words32(&subject), &rev_path_t, &hiding_trade, [35; 32])
         .unwrap();
     write(&verifier.join("credential_trade"), cand_trade.prove(Some((&gate_desc, &gate_child_t)), [36; 32]).unwrap());
+
+    // Register one padded parent for the three private Studio drawings.
+    let CollectionMove::Mint(m) = &mint.action else { unreachable!() };
+    let path = at.join("rvlift_art/gen_art_agate");
+    let key = std::fs::read(path.join("guest.words.slbc")).unwrap();
+    let order = std::fs::read(path.join("guest.words.slrn")).unwrap();
+    let source = piece_program(m.piece.kind).unwrap();
+    let pin = WordGuest::registration(source, &key, &order);
+    let guest = WordGuest::load(source, &key, &order, &pin).unwrap();
+    let word = guest.mint(&mint.key, &account, &m.piece, &secret, [29;32]).unwrap();
+    let streams = mint_streams(&guest, &mint.key, &account, &m.piece, &word).unwrap();
+    let candidate = Candidate::studio(pins, keys, here, frame, &mint, profile).unwrap();
+    write(&verifier.join("studio_mint_bound"), candidate.prove_studio(&drawings[0], &streams, [41;32]).unwrap());
 
     // 5. `studio_move_bound`
     studio.take(&account, &[0; 50], &mint, profile).unwrap();

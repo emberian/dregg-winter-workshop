@@ -102,7 +102,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::closing::directory::BOUND_SHAPE_NAMES;
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
-        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move",
+        CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::contract::PLAIN, super::contract::BETTER,
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))

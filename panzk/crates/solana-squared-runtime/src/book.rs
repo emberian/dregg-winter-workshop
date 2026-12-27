@@ -4409,12 +4409,32 @@ impl Work {
                 let number = self.book.letter(&mut self.state.names, &unhex("a letter", envelope_hex)?)?;
                 Ok(json!({ "letter": number.to_string() }))
             }
-            MempoolAction::Piece { given_hex } => {
-                if env.bound_names.is_some() {
-                    return Err("Studio piece mutations require lane-18 bound proofs on bound-key L1ZkProof directories".into());
+            MempoolAction::Piece { given_hex, word_proof_hex } => {
+                let raw = unhex("a piece", given_hex)?;
+                if let Some(sb) = env.bound_names.as_ref() {
+                    if self.book.pending_studio.len() >= names::MOST_PIECES {
+                        return Err("this batch has all the pieces it can: no room left for it in this one, send it for the next".into());
+                    }
+                    let (number, body, pending) = names::studio_bound::prepare_studio(
+                        sb,
+                        &env.inst,
+                        &self.state.names,
+                        &mut self.state.studio,
+                        &raw,
+                        word_proof_hex.as_deref(),
+                        env.of.profile,
+                        &mut self.batch,
+                        self.state.seq,
+                    )?;
+                    self.proofs.push(None);
+                    self.mark_recursive();
+                    self.book.record_studio(body, pending);
+                    self.run_check()?;
+                    Ok(json!({ "piece": number.to_string() }))
+                } else {
+                    let number = self.book.piece(&mut self.state.studio, &env.inst, &raw, env.of.profile)?;
+                    Ok(json!({ "piece": number.to_string() }))
                 }
-                let number = self.book.piece(&mut self.state.studio, &env.inst, &unhex("a piece", given_hex)?, env.of.profile)?;
-                Ok(json!({ "piece": number.to_string() }))
             }
             MempoolAction::Door { act } => {
                 if env.bound_names.is_some() {
@@ -5228,7 +5248,6 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::ShieldedFaucet { .. } => env.pool.iter().map(|p| key_of(&p.faucet)).collect(),
         MempoolAction::Shield { from, .. } | MempoolAction::TokensOut { from, .. } => vec![*from],
         MempoolAction::WalletAuthority { turn_hex } => custody::address(&env.inst, turn_hex).into_iter().collect(),
-        MempoolAction::PortTurn { account, .. } => vec![*account],
         MempoolAction::Name { tx_hex } => unhex("", tx_hex)
             .ok()
             .filter(|b| b.starts_with(names::v2::MAGIC))
@@ -5239,6 +5258,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
             })
             .into_iter()
             .collect(),
+        MempoolAction::PortTurn { account, .. } => vec![*account],
         MempoolAction::NameV2 { .. } => env.pool.iter().map(|p| p.notes).collect(),
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
         MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),

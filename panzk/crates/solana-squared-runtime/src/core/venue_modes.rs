@@ -58,7 +58,7 @@ pub(crate) fn is_bound_credentials_account(env: &Env, ledger: &Ledger) -> bool {
 
 
 /// True only when L1 checks proofs with recursive ClosingBook roots and `names::account()`
-/// is keyed with the deployed 5-shape `boundKey` lane-18 verifying key (with `directory_edit`
+/// is keyed with the deployed 6-shape `boundKey` lane-18 verifying key (with `directory_edit`
 /// and `directory_edit_child` verifiers loaded, never `names::seed()` one-time keys).
 pub(crate) fn is_bound_directory_account(env: &Env, ledger: &Ledger) -> bool {
     env.proved
@@ -210,6 +210,18 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         && let Some(b) = env.doors.as_ref().and_then(|d| d.bound.as_ref())
     {
         add("credentials", address_of(&b.account), L1Proof);
+    }
+    if is_bound_directory_account(env, &state.ledger) && env.bound_names.as_ref().is_some_and(|b| {
+        let d = &b.descs;
+        d.studio_keys.pin() == b.pins.studio
+            && b.key.shapes.get(4) == Some(&d.shapes[4].digest())
+            && b.key.shapes.get(5) == Some(&d.shapes[5].digest())
+            && d.studio_keys.0[3] == d.move_desc.digest()
+            && d.drawings.iter().enumerate().all(|(i, desc)| d.studio_keys.0[i] == desc.digest())
+            && d.studio_keys.0.iter().all(|p| *p != [0; 4])
+    }) {
+        add("studio", address_of(&crate::names::account()), L1Proof);
+        add("studioMove", address_of(&crate::names::account()), L1Proof);
     }
     if let Some(pool) = &env.pool {
         let mode = ProofMode::pool(env);

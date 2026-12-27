@@ -1471,7 +1471,13 @@ pub enum MempoolAction {
     /// Something at a door that takes a credential: a claim, a vote, or the issuer's word.
     Door { act: crate::doors::DoorAct },
     /// Mint a generative piece in the ledger's studio, or hand one on: `collection::Given::to_bytes`.
-    Piece { given_hex: String },
+    Piece {
+        given_hex: String,
+        /// The private drawing or handover proof for a registered Studio account.
+        /// Lane 18 checks the same public statement as the collection proof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        word_proof_hex: Option<String>,
+    },
     /// Request devnet faucet notes to a diversified ML-KEM payment address (`Cipherclerk`).
     ShieldedFaucet {
         payment_address_hex: String,

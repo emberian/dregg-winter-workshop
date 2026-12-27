@@ -108,28 +108,29 @@ impl Binding {
     }
 }
 
-/// The five ordered outer bound-key verifier shapes for the shared directory/credentials/studio
+/// The six ordered outer bound-key verifier shapes for the shared directory/credentials/studio
 /// account (`[directory_seal, directory_edit, credential_scoped, credential_trade,
-/// studio_move_bound]`).
-pub const BOUND_SHAPE_NAMES: [&str; 5] = [
+/// studio_move_bound, studio_mint_bound]`).
+pub const BOUND_SHAPE_NAMES: [&str; 6] = [
     "directory_seal",
     "directory_edit",
     "credential_scoped",
     "credential_trade",
     "studio_move_bound",
+    "studio_mint_bound",
 ];
 
-/// Load the five ordered outer bound-key verifier descriptors and derive the account's
+/// Load the six ordered outer bound-key verifier descriptors and derive the account's
 /// `ProvenKey` (`asset = 0`, `terms = pins.config()`).
 pub fn directory_bound_key(
     verifier_dir: &std::path::Path,
     pins: Pins,
-) -> Result<(ProvenKey, [Descriptor; 5]), StepError> {
-    let mut loaded = Vec::with_capacity(5);
+) -> Result<(ProvenKey, [Descriptor; 6]), StepError> {
+    let mut loaded = Vec::with_capacity(BOUND_SHAPE_NAMES.len());
     for name in BOUND_SHAPE_NAMES {
         loaded.push(super::descriptor(verifier_dir, name).map_err(|_| StepError::Shape("missing bound directory descriptor"))?);
     }
-    let shapes: [Descriptor; 5] = loaded.try_into().map_err(|_| StepError::Refused)?;
+    let shapes: [Descriptor; 6] = loaded.try_into().map_err(|_| StepError::Refused)?;
     let key = ProvenKey {
         terms: pins.config(),
         shapes: shapes.iter().map(Descriptor::digest).collect(),
@@ -496,17 +497,35 @@ impl Candidate {
                 hash_ops: 2_048,
             };
         }
+        // One complete hiding receiver in the recursive mint step.
+        // Its parent still uses the ordinary lane-18 verifier and room.
         let mut room = crate::solana_squared::step::fold::root_room();
+        if self.kind == Kind::Mint {
+            // Maxima across the three registered programs: 26,276
+            // digest blocks, 189,693 gate pairs and 2,115,004 words.
+            room.activations[1] = 27_136;
+            room.activations[6] = 196_608;
+            room.arena_words = 2_228_224;
+        }
         room.activations.truncate(10);
         if self.kind == Kind::Scoped {
             // Region 10 (`dir_limb_step`): 4 limbs × 64 levels = 256 dual-tree Merkle steps.
             room.activations.push(256);
         }
+        if self.kind == Kind::Mint {
+            room.activations.push(60); // three writes, two paths, ten pairs of siblings
+        }
         room
     }
 
     pub fn opening(&self) -> LastOpening {
-        if self.kind == Kind::Edit {
+        if self.kind == Kind::Mint {
+            let mut mint = crate::solana_squared::step::fold::FOLD_OPENING;
+            // Same Common128 policy and fold schedule. At rate 2^-7
+            // the verifier opens 31 queries under a depth-five canopy.
+            mint.shape.log_inv_rate = 7;
+            mint
+        } else if self.kind == Kind::Edit {
             receivers::EDIT_OPENING
         } else {
             LastOpening::ROOM
@@ -601,6 +620,19 @@ impl Candidate {
     }
 }
 
+pub fn mint_streams(
+    guest: &crate::solana_squared::collection::word_guest::WordGuest,
+    key: &crate::solana_squared::collection::CollectionKey,
+    account: &crate::solana_squared::Digest,
+    piece: &crate::solana_squared::collection::NewPiece,
+    proof: &crate::solana_squared::collection::word_guest::Proof,
+) -> Result<[Vec<u64>; 4], String> {
+    let context = guest.mint_statement(key, account, piece)?;
+    let public: Vec<_> = piece.written.iter().copied().map(u64::from).collect();
+    crate::solana_squared::step::last_wire::hiding::streams(guest.circuit(), &public, &context, proof)
+        .map_err(|e| format!("Mint transcript: {e:?}"))
+}
+
 /// The transcript of a Studio guest proof (`mint` or `handover`), as the account's bound program reads it.
 pub fn handover_streams(
     guest: &crate::solana_squared::collection::word_guest::WordGuest,
@@ -655,6 +687,159 @@ mod tests {
         let computed = |r| exec.hash_ops.iter().any(|(_, output)| *output == r);
         assert!(computed(request.pre), "incorrect leg binding");
         assert!(computed(request.post), "incorrect fact or successor");
+    }
+
+    fn mint_batch(pre: Frame) -> (Batch, ProvenKey, [Descriptor; 6]) {
+        use crate::solana_squared::step::{Ledger, account, last_wire::tests::descriptor};
+        let shapes = BOUND_SHAPE_NAMES.map(descriptor);
+        let key = ProvenKey { terms: pre.config, shapes: shapes.iter().map(Descriptor::digest).collect(), asset: 0 };
+        let l = Ledger::genesis(vec![(AT.account, account(&key.bound_vk(), &pre.commitment()))], &[]).unwrap();
+        let mut b = Batch::new(AT.instance, &l);
+        b.tick();
+        (b, key, shapes)
+    }
+
+    /// A valid statement begins at the Studio entry. In particular the
+    /// recursive region cannot present its own successful return as a mint.
+    fn check_mint_entry(leg: &ProvenLeg) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/sem_vm/verifier");
+        let shape = std::fs::read_to_string(dir.join("studio_mint_bound/shape.txt")).unwrap();
+        let first = |prefix: &str| -> usize {
+            shape.lines().find_map(|line| line.strip_prefix(prefix)).unwrap()
+                .split_whitespace().next().unwrap().parse().unwrap()
+        };
+        // The statement header starts with length, six book words and two hash words.
+        let entry = first("header statement ") + 9;
+        assert!(!dsig_solana_wire::semvm::machine::varies(0, first("statement_words ")));
+        let vm = SemVmProgram::from_lean_book_bytes(&std::fs::read(dir.join("verifier.sembook")).unwrap()).unwrap();
+        let mut streams = leg.proof.streams().unwrap();
+        assert_eq!(streams[0][entry], 9);
+        for region in 0..=10 {
+            streams[0][entry] = region;
+            let block = leg.shape.main_block(&streams).unwrap();
+            let run = vm.execute(0, 0, 0, 1 << 24, ZERO, block).unwrap();
+            assert_eq!(run.statement.outcome == SemOutcome::Ok, region == 9, "mint entry {region}");
+        }
+    }
+
+    #[test]
+    fn private_studio_mints_use_the_registered_receivers() {
+        use crate::solana_squared::collection::{Book, CollectionKey, CollectionMove, Secret, STUDIO, piece_program, word_guest::WordGuest};
+        use crate::solana_squared::step::last_wire::tests::descriptor;
+        use dreggference_wire::pool5::pool5_pk_prf;
+        use dsig_realcrypto::mlkem_diversified::Wallet;
+        let names = ["agate", "bloom", "weave"];
+        let drawings = names.map(descriptor);
+        let keys = StudioKeys([drawings[0].digest(), drawings[1].digest(), drawings[2].digest(), descriptor("move").digest()]);
+        let pins = Pins { studio: keys.pin(), ..PINS };
+        let account = oblivious_naming::kept::studio(&super::super::super::wide(&AT.instance)[..32].try_into().unwrap());
+        let profile = dsig_binfield::BinZkProfile::Standard128;
+        let wallet = Wallet::from_seed(&[42; 32], &pool5_pk_prf(&[29; 32]));
+        let to = wallet.address(&wallet.index(&[43; 8]));
+        let studio = Book::new(CollectionKey::new(STUDIO));
+        let before = Frame { directory: [8; 4], studio: short(&studio.state().commitment()), doors: [9; 4], config: pins.config() };
+        for (i, name) in names.into_iter().enumerate() {
+            let secret = Secret { seed: [3,4,5,6], settings: 91 };
+            let mint = studio.mint(&account, i as u8, &secret, false, &to, profile, &[7; 32], [8; 32]).unwrap();
+            let CollectionMove::Mint(m) = &mint.action else { unreachable!() };
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts/rvlift_art").join(format!("gen_art_{name}"));
+            let key = std::fs::read(path.join("guest.words.slbc")).unwrap();
+            let order = std::fs::read(path.join("guest.words.slrn")).unwrap();
+            let source = piece_program(m.piece.kind).unwrap();
+            let pin = WordGuest::registration(source, &key, &order);
+            let guest = WordGuest::load(source, &key, &order, &pin).unwrap();
+            let proof = guest.mint(&mint.key, &account, &m.piece, &secret, [29;32]).unwrap();
+            let streams = mint_streams(&guest, &mint.key, &account, &m.piece, &proof).unwrap();
+            let mut other = account;
+            other[49] ^= 1;
+            assert!(mint_streams(&guest, &mint.key, &other, &m.piece, &proof).is_err());
+            let mut changed_piece = m.piece.clone();
+            changed_piece.written[249] ^= 1;
+            assert!(mint_streams(&guest, &mint.key, &account, &changed_piece, &proof).is_err());
+            let alt = studio.mint(&account, i as u8, &secret, false, &to, profile, &[17; 32], [18; 32]).unwrap();
+            let CollectionMove::Mint(other_mint) = alt.action else { unreachable!() };
+            assert!(mint_streams(&guest, &mint.key, &account, &other_mint.piece, &proof).is_err());
+            let mut used = studio.clone();
+            used.take(&account, &[0; 50], &mint, profile).unwrap();
+            assert!(used.mint(&account, i as u8, &secret, false, &to, profile, &[19; 32], [20; 32]).is_err());
+            let (mut batch, registry, shapes) = mint_batch(before);
+            let salt = [9;4];
+            let binding = Binding::for_batch(&batch, AT.account, salt).unwrap();
+            let candidate = Candidate::studio(pins, keys, binding, before, &mint, profile).unwrap();
+            assert!(candidate.prove_studio(&drawings[(i+1)%3], &streams, [41;32]).is_err());
+            // Rebuild the registry and its commitments after permuting the
+            // keys. Enter the actual program with a valid proof of the old
+            // guest. The descriptor comparison inside receiveM must fail.
+            let mut swapped = keys;
+            swapped.0.swap(i, (i+1)%3);
+            let new_pins = Pins { studio: swapped.pin(), ..pins };
+            let wrong = Candidate::studio(new_pins, swapped, binding, Frame { config: new_pins.config(), ..before }, &mint, profile).unwrap();
+            let mut arena = wrong.arena.clone();
+            arena[10] = drawings[i].append_main_block(&mut arena, &streams).unwrap();
+            assert!(wrong.execute(arena).is_err());
+            let check = |streams: &[Vec<u64>; 4]| {
+                let mut arena = candidate.arena.clone();
+                arena[10] = drawings[i].append_main_block(&mut arena, streams).unwrap();
+                candidate.execute(arena)
+            };
+            let counts = SemTileCounts::of(&check(&streams).unwrap());
+            println!("bound {name} {counts:?}");
+            assert_eq!(counts.activations[10], 60);
+            if i == 0 {
+                assert!(candidate.kind.program().execute_with_args(
+                    10, 0, 0, &before.config, FUEL, before.commitment(), candidate.arena.clone()
+                ).is_err());
+                // Bypass Candidate::execute's independent post-state comparison.
+                // Each false new root must be refused inside the book itself.
+                for slot in [
+                    1064, 1070, 1071, 1077, 1078, 1084, // Both ends of all three new roots.
+                    285, 292, 447, 587, 424, 586, 726, 432, 40, 439, 446,
+                ] {
+                    let mut bad = candidate.arena.clone();
+                    // Noncanonical high bits in the final sibling of each path.
+                    match slot {
+                        424 | 586 | 726 => bad[68 + slot] ^= 1 << 63,
+                        439 => bad[68 + slot] = 65535, // lo above process
+                        446 => bad[68 + slot] = 0,     // hi below process
+                        _ => bad[68 + slot] ^= 1,
+                    }
+                    bad[10] = drawings[i].append_main_block(&mut bad, &streams).unwrap();
+                    assert_ne!(run(&candidate, bad).statement.outcome, SemOutcome::Ok, "unchecked tape word {slot}");
+                }
+                // As in MachineDescriptor::lay_out, OUT is a cell relative to the
+                // appended block. Its first four words are the descriptor name,
+                // followed by 250 public bytes and seven complete context words.
+                let mut bad = candidate.arena.clone();
+                bad[10] = drawings[i].append_main_block(&mut bad, &streams).unwrap();
+                let out = (bad[10] + drawings[i].words()[9]) as usize * 2;
+                assert_eq!(bad[out..out + 4], drawings[i].digest());
+                let last = out + 4 + 250 + 6;
+                assert_eq!(bad[last] >> 16, 0);
+                bad[last] ^= 1 << 63;
+                assert_ne!(run(&candidate, bad).statement.outcome, SemOutcome::Ok);
+                // Recommit an altered old pieces root so that the pre-state
+                // check succeeds. The old path must still refuse the leaf.
+                let mut other = mint.before;
+                other.pieces[0] ^= 1;
+                let mut forged = Candidate::studio(pins, keys, binding, before, &mint, profile).unwrap();
+                forged.before.studio = short(&other.commitment());
+                let mut bad = forged.arena.clone();
+                bad[32..36].copy_from_slice(&forged.before.studio);
+                bad[68 + 33] ^= 1;
+                bad[10] = drawings[i].append_main_block(&mut bad, &streams).unwrap();
+                assert_ne!(run(&forged, bad).statement.outcome, SemOutcome::Ok);
+            }
+            assert!(counts.fits(&candidate.room()));
+            let mut changed = streams.clone();
+            changed[0][0] ^= 1;
+            assert!(check(&changed).is_err());
+            let close = candidate.prove_studio(&drawings[i], &streams, [41;32]).unwrap();
+            let leg = candidate.append_bound(&mut batch, salt, &registry, &shapes[5], close).unwrap();
+            if i == 0 {
+                check_mint_entry(&leg);
+            }
+            checked_wire_n(&batch, &leg, 5, 6);
+        }
     }
 
     #[test]
@@ -784,6 +969,7 @@ mod tests {
         assert_eq!(&bytes[..8], b"SSQREG01");
         let call = ProgramCall::from_node_bytes(&bytes).unwrap();
         // Verify exact 40-word bound statement extent (FILE - OUT in cells == 20).
+        println!("bound slot {which}: {} expanded words, {} transmitted bytes", leg.shape.block_words(), bytes.len());
         let reg_end = 16 + 32 * n_shapes;
         let start = reg_end + 8; // 16-byte SSQREG01 header + n_shapes*32-byte registry + 8-byte block magic
         let file = u64::from_le_bytes(bytes[start + 64..start + 72].try_into().unwrap());
@@ -805,12 +991,12 @@ mod tests {
         let child = batch.proving_tape().prove_child("small", [5; 32]).unwrap();
         let closed = closing_book().run(batch.instance(), &keys, &child, &[Shown::Transmitted(claim, &call)]).unwrap();
         assert_eq!(closed.statement.outs[1..5], ZERO);
+        println!("closed slot {which}: {:?}", SemTileCounts::of(&closed));
+        assert_eq!(closed.activation_counts[18], 1);
+        assert!(SemTileCounts::of(&closed).fits(&super::super::room()));
         assert!(closing_book().run(batch.instance(), &keys, &child, &[Shown::Transmitted(claim, &reordered)]).is_err());
-        let mut corrupt = bytes;
-        // Change the first absorbed word after the descriptor.
-        let offset = 8 * u64::from_le_bytes(corrupt[start+32..start+40].try_into().unwrap()) as usize;
-        corrupt[start+offset] ^= 1;
-        assert!(ProgramCall::from_node_bytes(&corrupt).and_then(|c| c.check_node(batch.instance(), claim)).is_err());
+        assert_eq!(call.node_bytes(), bytes);
+        assert!(call.with_changed_absorption().check_node(batch.instance(), claim).is_err());
     }
 
     fn checked_wire(batch: &Batch, leg: &ProvenLeg, which: u64) {
@@ -1806,7 +1992,7 @@ mod tests {
     }
 
     #[test]
-    fn studio_move_bound_settles_under_5_shape_closing_book() {
+    fn studio_move_bound_settles_under_6_shape_closing_book() {
         use crate::solana_squared::collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, move_program, word_guest::WordGuest};
         use crate::solana_squared::step::{Ledger, account, last_wire::tests::descriptor};
         use dreggference_wire::pool5::pool5_pk_prf;
@@ -1833,7 +2019,7 @@ mod tests {
             studio: keys.pin(),
         };
         let (registry, shapes) = directory_bound_key(&verifier_dir, pins).unwrap();
-        assert_eq!(registry.shapes.len(), 5);
+        assert_eq!(registry.shapes.len(), 6);
 
         let account_50 = oblivious_naming::kept::studio(&super::super::super::wide(&AT.instance)[..32].try_into().unwrap());
         let profile = dsig_binfield::BinZkProfile::Everyday80;
@@ -1846,7 +2032,7 @@ mod tests {
         let mint = studio.mint(&account_50, 0, &secret, false, &to, profile, &[7; 32], [8; 32]).unwrap();
         studio.take(&account_50, &[0; 50], &mint, profile).unwrap();
 
-        // Hand over the minted piece (slot 4 = `studio_move_bound`) under the 5-shape bound key
+        // Hand over the minted piece (slot 4 = `studio_move_bound`) under the 6-shape bound key
         let frame1 = Frame {
             directory: [8; 4],
             studio: short(&studio.state().commitment()),
@@ -1874,7 +2060,7 @@ mod tests {
         move_streams[0][0] ^= 1;
         let move_proof = cand_move.prove_studio(&move_desc, &move_streams, [42; 32]).unwrap();
         let move_leg = cand_move.append_bound(&mut batch1, salt1, &registry, &shapes[4], move_proof).unwrap();
-        checked_wire_n(&batch1, &move_leg, 4, 5);
+        checked_wire_n(&batch1, &move_leg, 4, 6);
     }
 
     #[test]

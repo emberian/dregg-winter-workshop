@@ -4,7 +4,7 @@
 import { type Gpu, GpuError, openGpu } from "../../webgpu-prover/bridge.js";
 import { cores, wantsGpuFor } from "../../webgpu-prover/plan.ts";
 import { withThreads } from "../../webgpu-prover/threads.ts";
-import { type Exports, type ProverKind, STOPPED, answered, fetched, moduleOf, prover, wipeMemory } from "./prover.ts";
+import { type Exports, type ProverKind, STOPPED, answered, fetched, frameMove, isMoveJob, moduleOf, prover, wipeMemory } from "./prover.ts";
 
 const single = prover(
   () => fetched("prover.wasm"),
@@ -103,15 +103,17 @@ async function acquireThreaded(url: string, stopped?: string): Promise<WarmThrea
 }
 
 async function prove(job: Uint8Array, stopped?: string): Promise<Uint8Array> {
+  let input = job;
   try {
+    if (isMoveJob(job)) input = await frameMove(job);
     if (globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function" && cores() > 1) {
-      const url = moduleOf(job, THREADED);
+      const url = moduleOf(input, THREADED);
       const session = await acquireThreaded(url, stopped);
       if (session && !session.dead) {
         try {
           const run = () => {
             if (session.gpu) session.exports.ssq_gpu();
-            return answered(session.exports, job);
+            return answered(session.exports, input);
           };
           return await (session.gpu ? session.gpu.proving(run) : run());
         } catch (e) {
@@ -123,8 +125,11 @@ async function prove(job: Uint8Array, stopped?: string): Promise<Uint8Array> {
         }
       }
     }
-    return await single(job);
-  } finally { if (job.byteLength) job.fill(0); }
+    return await single(input);
+  } finally {
+    if (input !== job) input.fill(0);
+    if (job.byteLength) job.fill(0);
+  }
 }
 
 async function prewarmKind(kind: ProverKind, stopped?: string): Promise<void> {
