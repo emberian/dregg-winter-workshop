@@ -1,0 +1,1 @@
+ssq-studio	panzk-ledger	lib	-	solana_squared::collection::delivery::tests::delivery_matches_native_sealing	heavy	GATE_GB=16	--exact --nocapture

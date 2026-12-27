@@ -41,6 +41,8 @@ use crate::bushel_host::digest50;
 mod held;
 #[path = "collection/store.rs"]
 mod store;
+#[path = "collection/delivery.rs"]
+pub mod delivery;
 #[path = "collection/word_guest.rs"]
 pub mod word_guest;
 pub use store::{Column, Pieces};
