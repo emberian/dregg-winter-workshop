@@ -124,5 +124,87 @@ class TestInputs(unittest.TestCase):
             self.assertNotEqual(check.test_inputs(), new)
 
 
+class GateReuse(unittest.TestCase):
+    def setUp(self):
+        line = next(iter(I.EXACT_GATES))
+        self.g = dict(line=line, sha="binary", exact="inputs", target="lib", closure=["crate"], sources=[])
+        self.old = dict(line=line, status="green", exe="binary", exact="inputs", commit="a", seq=1, ranat=101)
+
+    def test_only_the_same_exact_green_can_ignore_unrelated_artifact_churn(self):
+        with patch.object(I, "S", {"artlog": [[2, "crate/other.bin"]]}), patch.object(I, "changed", return_value=[]):
+            self.assertTrue(I.gate_due(self.g, self.old, "b", 0)[0])    # flag off
+            due, why = I.gate_due(self.g, self.old, "b", 100)
+            self.assertFalse(due)
+            self.assertIn("same binary", why)
+            for change in (dict(status="red"), dict(exe="changed"), dict(exact=None), dict(older="stale"),
+                           dict(ranat=99), dict(line="different args"), dict(queued={"sha": "new"})):
+                self.assertTrue(I.gate_due(self.g, self.old | change, "b", 100)[0], change)
+            for change in (dict(request="ask"), dict(exact=None), dict(exact="other worker")):
+                self.assertTrue(I.gate_due(self.g | change, self.old, "b", 100)[0], change)
+            self.assertTrue(I.gate_due(self.g | {"line": "other"}, self.old | {"line": "other"}, "b", 100)[0])
+
+    def test_missing_history_and_tracked_data_still_run(self):
+        for diff in (None, ["crate/read-at-runtime"]):
+            with patch.object(I, "changed", return_value=diff):
+                self.assertTrue(I.gate_due(self.g, self.old, "b", 100)[0])
+        with patch.object(I, "S", {"artlog": [[3, "elsewhere"]] * 20000}), patch.object(I, "changed", return_value=[]):
+            self.assertTrue(I.gate_due(self.g, self.old, "b", 100)[0])
+
+    def test_only_an_ordinary_batch_selected_today_counts_for_the_sweep(self):
+        batches = [dict(at=101, sweep=1), dict(at=102, wide=True, sweep=100)]
+        self.assertFalse(I.main_sweep_due(batches, 0))
+        self.assertTrue(I.main_sweep_due(batches, 100))
+        self.assertFalse(I.main_sweep_due(batches + [dict(sweep=100)], 100))
+
+    def test_input_bytes_are_required_even_with_the_old_timestamp(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "source"
+            source.write_bytes(b"checked")
+            fixture, exe = root / "kat", root / "test"
+            fixture.write_bytes(b"abc")
+            exe.write_bytes(b"run")
+            g = self.g | dict(dir=".", exes=[str(exe)], filters=self.g["line"].split("\t")[4], args="--exact", env="")
+            audit = ("source", I.file_sha(source, full=True), ("kat",))
+            with patch.dict(I.EXACT_GATES, {g["line"]: audit}), patch.object(Path, "read_text", return_value="boot"):
+                key = I.exact_inputs(root, g)
+                self.assertTrue(key)
+                self.assertEqual(key, I.exact_inputs(root, g))
+                for f in (fixture, exe, source):
+                    original, st = f.read_bytes(), f.stat()
+                    f.write_bytes(b"x" * len(original))
+                    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+                    self.assertNotEqual(key, I.exact_inputs(root, g))
+                    f.write_bytes(original)
+                for k in ("older", "waits", "absent", "request", "filters", "args", "env"):
+                    self.assertIsNone(I.exact_inputs(root, g | {k: True}))
+                fixture.unlink()
+                self.assertIsNone(I.exact_inputs(root, g))
+
+    def test_sweep_uses_actual_run_time_and_reports_carried_results(self):
+        old = self.old | dict(line="other", batch="first", secs=5, peak=20, skipped="unchanged inputs (last run first)")
+        g = self.g | dict(line="other")
+        with patch.object(I, "S", {"artlog": []}), patch.object(I, "changed", return_value=[]):
+            self.assertFalse(I.gate_due(g, old, "a", 100)[0])
+            self.assertTrue(I.gate_due(g, old, "a", 102)[0])
+        summary, detail = I.render({"worker": (I.S | dict(gates={"test": old}), {}, 1, 1)})
+        self.assertIn("skipped", summary)
+        self.assertIn("skipped: unchanged inputs (last run first)", detail)
+
+    def test_no_empty_harness_result_can_authorize_reuse(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(I, "step", return_value=(0, 0, 0, False)), \
+                patch.object(I, "exact_inputs", return_value="inputs") as snapshot:
+            root = Path(d)
+            g = self.g | dict(dir=".", name="crate", args="--exact", filters="x", env="")
+            log = root / "gate.log"
+            for output, status in (("", "no-test-matched"), ("running 1 test\ntest x ... ok\n", "green")):
+                log.write_text(output)
+                res = I.run_gate(root, g, [], "1G", 5, log, "tests", 1)
+                self.assertEqual(res["status"], status)
+                self.assertEqual(res.get("exact"), "inputs" if output else None)
+            snapshot.return_value = "changed"
+            self.assertNotIn("exact", I.run_gate(root, g, [], "1G", 5, log, "tests", 1))
+
+
 if __name__ == "__main__":
     unittest.main()
