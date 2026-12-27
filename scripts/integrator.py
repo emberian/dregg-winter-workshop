@@ -916,6 +916,24 @@ CHECK_ROOT = GATE if LIGHT_PART else LEAN                 # the tree they read: 
 CHECK_TARGET = GATE / "target-checks" if LIGHT_PART else ROOT / "target-head"
 
 
+def renew(src, c, compiled):
+    """Give the files of the snapshot `src` that differ between `c` and any commit in `compiled` a new copy with the present time. The snapshot keeps the
+    times of the loop's tree. That may have been brought to `c` while a check of an older commit still compiled, and cargo, which compares times,
+    then takes the old crate for the new one. The loop's own tree shares the inodes and must not be touched."""
+    names = set()
+    for old in compiled:
+        diff = changed(old, c)
+        names.update(git("ls-tree", "-r", "--name-only", c).splitlines() if diff is None else diff)
+    for n in names:
+        p = src / n
+        if p.is_file() and not p.is_symlink():
+            tmp = p.with_name(p.name + ".renewed")
+            shutil.copyfile(p, tmp)
+            shutil.copymode(p, tmp)
+            tmp.replace(p)
+    return names
+
+
 def cargo_checks(c, who, view=None):
     """The step of CHECK_STEPS longest without a result, when one is due: hourly on forge, beside its loop; every six hours on hbox (a red one after a quarter), where
     the emission waits for it, a quarter of an hour. True when one ran."""
@@ -937,6 +955,8 @@ def cargo_checks(c, who, view=None):
     d.mkdir(parents=True)
     (d / "rev").write_text(f"integrator {c}\n")
     doing(who, f"checking {sel[0]} at {c[:9]}")
+    if view:                                             # the steps share one target: what a crate there was compiled from is of the last commit of one of them
+        renew(view.at / "src", c, {S["cargo_at"].get(n, [None])[0] for n in CHECK_STEPS} - {c})
     if sel == ["cargo:features"]:
         got = {n: check(n, inside(cmd, src), c, src, d / f"{re.sub(r'[^a-z0-9]+', '_', n)}.log", who, {"CARGO_TARGET_DIR": str(CHECK_TARGET)})
                for n, cmd in FEATURE_CHECKS}

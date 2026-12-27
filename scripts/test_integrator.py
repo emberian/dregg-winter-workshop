@@ -506,5 +506,23 @@ class Crowded(unittest.TestCase):
             self.assertFalse(check.crowded(5, load=200, cpus=48))
 
 
+class Renew(unittest.TestCase):
+    def test_a_changed_file_is_newer_than_an_older_commits_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop, view = Path(d) / "loop", Path(d) / "view"
+            loop.mkdir()
+            view.mkdir()
+            for n in ("same.rs", "other.rs"):
+                (loop / n).write_text(n)
+                os.utime(loop / n, (1000, 1000))
+                os.link(loop / n, view / n)
+            built = time.time() - 1                      # the older commit was compiled after the loop's checkout
+            with patch.object(I, "changed", side_effect=lambda a, b: {"A": ["other.rs", "gone.rs"], "B": []}[a]):
+                I.renew(view, "C", {"A", "B"})
+            self.assertGreater((view / "other.rs").stat().st_mtime, built)
+            self.assertEqual((view / "other.rs").read_text(), "other.rs")
+            self.assertEqual([(view / "same.rs").stat().st_mtime, (loop / "other.rs").stat().st_mtime], [1000, 1000])
+
+
 if __name__ == "__main__":
     unittest.main()
