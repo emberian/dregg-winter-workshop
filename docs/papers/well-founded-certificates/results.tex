@@ -1,86 +1,18 @@
-Table~\ref{tab:status} lists the nine results. All are machine-checked in Lean~4 against Lean's core library, and
-every declaration depends only on the three axioms of that library, \texttt{propext}, \texttt{Classical.choice} and
+Table~\ref{tab:status} lists the results. All are machine-checked in Lean~4 against the libraries of the Lean distribution, and
+every declaration depends only on its three standard axioms, \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}. Each result is given as a statement in mathematical terms, the names of the principal
-declarations, and its scope. Appendix~\ref{app:statements} prints all 83 declarations from the compiled modules. A program is \emph{well formed} if
+declarations, and its scope. Appendix~\ref{app:statements} prints all 119 declarations from the compiled modules. A ground program is \emph{well formed} if
 $0 < n < 2^{32}$ and every atom of a rule is among its $n$ atoms. A flat program is well formed if in addition its
 offsets are consistent and $m$ and $L$ are below $2^{32}$.
-
-\begin{table*}[t]
-\caption{Formal results and their Lean~4 declarations. Declarations are in the namespace
-\texttt{Dsig.Logic.WfsSingleRank}, those of \texttt{WfsDualRank}, \texttt{WfsComplete} and \texttt{WfsChunks} in
-\texttt{Dsig.Logic.WfsDualRank}, and \tl{emitWfsTripleRankCircuit\_size} in
-\texttt{Dsig.Certs.RankedReasonsSlabEmit}. Modules are under \texttt{Dsig.Logic} unless another prefix is
-shown.}\label{tab:status}
-\footnotesize\setlength{\tabcolsep}{4pt}
-\begin{tabularx}{\textwidth}{@{}r>{\RR}p{2.65cm}>{\RR}X>{\RR}p{3.35cm}@{}}
-\toprule
- & Result & Machine-checked declarations & Modules \\
-\midrule
-\ref{res:exact} & Exactness &
-  \tl{wfsSingleRank\_iff}, \tl{wfsSingleRank\_gamma\_iff}, \tl{modelRank\_spec}, \tl{SingleRankCert.toDual}, \tl{ofDual},
-  \tl{wfs\_dualRank\_iff} &
-  \tl{WfsSingleProof}, \tl{WfsDualRank} \\
-\addlinespace[2pt]
-\ref{res:strict} & Necessity of the comparisons, tight range &
-  \tl{selfLoop\_needs\_u\_rank}, \tl{positiveCycle\_forces\_false}, \tl{negativeCycle\_forces\_undefined},
-  \tl{factChain\_tight} &
-  \tl{WfsSingleExamples} \\
-\addlinespace[2pt]
-\ref{res:rounds} & Rounds, also within one component &
-  \tl{rounds\_le}, \tl{rounds\_model}, \tl{negChain\_rounds}, \tl{negChain\_tight},
-  \tl{singleSccChain\_stronglyConnected}, \tl{singleSccChain\_guard}, \tl{singleSccChain\_iterate},
-  \tl{singleSccChain\_rounds}, \tl{singleSccChain\_tight}, \tl{singleSccChain\_example} &
-  \tl{WfsRounds}, \tl{WfsSccChain} \\
-\addlinespace[2pt]
-\ref{res:checker} & Checkers &
-  \tl{checkSingleFlat\_iff\_wf}, \tl{checkDualFlat\_iff\_wf}, \tl{checkTripleFlat\_iff\_wf}, \tl{checkSingleFlat\_exact},
-  \tl{checkDualFlat\_exact}, \tl{checkTripleFlat\_exact}, \tl{triple\_single}, \tl{flat\_examples}, \tl{blocker\_example},
-  \tl{checkSingle\_iff\_wf}, \tl{checkSingle\_exact}, \tl{checkSingle\_eq\_fast}, \tl{checkSingleProfile\_eq},
-  \tl{checkSingle\_visits} &
-  \tl{WfsFlat}, \tl{WfsLevels}, \tl{WfsSingleCheck}, \tl{WfsSingleRank} \\
-\addlinespace[2pt]
-\ref{res:ranks} & Rank generation &
-  \tl{Solver.buckets\_size}, \tl{Solver.buckets\_get}, \tl{Solver.buckets\_spec}, \tl{Solver.buckets\_accept},
-  \tl{Solver.buckets\_example}, \tl{compress\_getD}, \tl{compress\_spec}, \tl{compress\_cost}, \tl{generate\_spec},
-  \tl{canonicalRanks\_spec}, \tl{checkSingle\_generate}, \tl{checkSingle\_generateFromArrays} &
-  \tl{WfsBuckets}, \tl{WfsCompress}, \tl{WfsSingleProof}, \tl{WfsSingleRank} \\
-\addlinespace[2pt]
-\ref{res:solver} & Certifying solver &
-  \tl{solveAndCertify\_sound}, \tl{solveAndCertify\_complete}, \tl{reference\_ok}, \tl{FlatProgram.ready\_iff},
-  \tl{solver\_example}, \tl{stratified\_example} &
-  \tl{WfsSolver} \\
-\addlinespace[2pt]
-\ref{res:circuit} & Circuit, both directions &
-  \tl{emitWfsSingleRankCircuit\_wf}, \tl{emitWfsSingleRankCircuit\_decode}, \tl{emitWfsSingleRankCircuit\_complete},
-  \tl{emitWfsSingleRankCircuit\_sat\_iff}, \tl{emitWfsSingleRankCircuit\_rank\_iff},
-  \tl{emitWfsSingleRankCircuit\_eval\_witness}, \tl{witness\_example},
-  \tl{emitWfsDualRankCircuit\_wf}, \tl{emitWfsDualRankCircuit\_decode}, \tl{emitWfsDualRankCircuit\_complete},
-  \tl{emitWfsDualRankCircuit\_sat\_iff}, \tl{Chunks.chunked\_eq}, \tl{borrow64Row\_sat\_iff}, \tl{borrow64Eq\_lt\_iff},
-  \tl{borrow64Eq\_le\_iff}, \tl{computeBorrow64\_spec} &
-  \tl{WfsSingleCircuit}, \tl{WfsSingleRank}, \tl{WfsWitness}, \tl{WfsComplete}, \tl{WfsDualRank}, \tl{WfsChunks} \\
-\addlinespace[2pt]
-\ref{res:size} & Circuit size and unrolling &
-  \tl{emitWfsSingleRankCircuit\_size}, \tl{emitWfsDualRankCircuit\_size}, \tl{emitWfsTripleRankCircuit\_size},
-  \tl{ruleArenaLen\_least}, \tl{Unroll.layer\_eval}, \tl{Unroll.reduct\_unroll\_size}, \tl{Unroll.unroll\_eval},
-  \tl{Unroll.chain\_dimensions}, \tl{Unroll.singleSccChain\_cost}, \tl{Unroll.cost\_example} &
-  \tl{WfsSingleSize}, \tl{WfsUnroll}, \tl{Dsig.Certs.}\allowbreak\tl{RankedReasonsSlabEmit} \\
-\addlinespace[2pt]
-\ref{res:example} & Program~\eqref{eq:example} &
-  \tl{Worked.accepts}, \tl{Worked.canonical}, \tl{Worked.rejects}, \tl{Worked.fixpoints}, \tl{Worked.stable} &
-  \tl{WfsWorked} \\
-\bottomrule
-\end{tabularx}
-\end{table*}
 
 \begin{res}[exactness]\label{res:exact}
 For all sets $T$ and $F$ of atoms, a rank $r$ such that $(T, F)$ and $r$ are a single-rank certificate for $P$ exists if
 and only if $(T, F)$ is the limit $(\Ts, \Fs)$ of the iteration of $W_P$ from $(\emptyset, \emptyset)$. Equivalently, it exists
 if and only if $T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \subseteq X$, and
-$F = \At \setminus \G(T)$. The two mappings $\sigma$ and $\ell$ of Section~\ref{sec:wfs} characterize the same model,
-and a single-rank certificate is the case in which they are equal and below $n$.
+$F = \At \setminus \G(T)$. The two mappings $\sigma$ and $\ell$ of Section~\ref{sec:wfs} characterize the same model.
 \leanpart{\lean{wfsSingleRank\_iff}, \lean{wfsSingleRank\_gamma\_iff}, \lean{wfs\_dualRank\_iff}.}
-\rpart{Scope.} The first two sentences require only in-range rule atoms, even for $n=0$. The two-mapping statements have levels
-in 64-bit words and hold for well-formed programs.
+\rpart{Scope.} The first two sentences require only that the atoms of each rule are among the $n$ atoms, even for $n=0$. The two-mapping statement has levels
+in 64-bit words and holds for well-formed programs.
 \end{res}
 
 \begin{res}[necessity and tightness]\label{res:strict}
@@ -102,65 +34,98 @@ strongly connected, its guard is false, round $k$ holds exactly the atoms $a_j$ 
 exactly $\lfloor n/2 \rfloor + 1$ rounds. Both programs have a certificate, and every certificate of either has $r(a_i) = i$.
 \leanpart{\lean{rounds\_le}, \lean{rounds\_model}, \lean{negChain\_rounds},
 \lean{singleSccChain\_stronglyConnected}, \lean{singleSccChain\_rounds}, \lean{singleSccChain\_tight}.}
-\rpart{Scope.} The general bound includes $n=0$. The model statement requires in-range rule atoms. Both chain descriptions assume $n>0$. We count rounds of $\G^2$ from the empty set.
+\rpart{Scope.} The statement that the iteration ends in $\Ts$ requires that the atoms of each rule are among the $n$ atoms. Both chains have $n>0$. We count rounds of $\G^2$ from the empty set.
 \end{res}
 
-\begin{res}[checkers]\label{res:checker}
-The flat single-rank scan accepts a program, an array of truth values and an array of 32-bit words if and only if the program is well
+\begin{res}[ground checkers]\label{res:checker}
+The flat scan accepts a program, an array of truth values and an array of 32-bit words if and only if the program is well
 formed, both arrays have length $n$, every truth value is valid, and the words are a rank with which the truth values
-pass the three tests. The other two scans require the same program and status checks, one length-$n$ array per level and
-the conditions of their formats. For each format, accepted columns exist exactly for a well-formed flat program
-and a valid length-$n$ encoding of its model. The list checker has the corresponding single-rank equivalence
-with natural ranks and typed statuses, without the flat bounds on $m,L$. Its profile counts $2n+m+L$ visits
-when $0<n<2^{32}$ and both arrays have length $n$, and zero otherwise.
-\leanpart{\lean{checkSingleFlat\_iff\_wf}, \lean{checkSingleFlat\_exact}, \lean{checkDualFlat\_exact},
-\lean{checkTripleFlat\_exact}, \lean{checkSingleProfile\_eq}.}
-\rpart{Scope.} Every input, malformed ones included. The iteration count is that of the scan over lists.
+pass the three tests. Truth values are accepted with some ranks if and only if the program is well formed and they are a valid encoding of its model.
+The checker over lists of rules has the same two properties, without the bounds on $m$ and $L$, and makes $2n+m+L$ loop iterations
+when $0<n<2^{32}$ and both arrays have length $n$, and none otherwise.
+\leanpart{\lean{checkSingleFlat\_iff\_wf}, \lean{checkSingleFlat\_exact}, \lean{checkSingle\_exact}, \lean{checkSingleProfile\_eq}.}
+\rpart{Scope.} Every input, malformed ones included. The iteration count is that of the scan over lists. The time bound of Section~\ref{sec:solver} is an argument on paper.
 \end{res}
 
 \begin{res}[rank generation]\label{res:ranks}
-If all keys of a solver's record on $n$ atoms are below $2n$, the bucket passes return $n$ ranks below $n$ with $r(a) < r(b)$ exactly if
-$\kappa(a) < \kappa(b)$, and every number below the count of distinct keys is a rank. If the
-two-level scan accepts the truth values with columns $\sigma$ and $\ell$ below $n$, the single-rank scan
-accepts them with these ranks. For a well-formed list program, the radix conversion takes any valid pair of 64-bit level mappings to a passing rank.
-It counts atoms with smaller keys, including multiplicities. The profiled compression makes $130n$ radix decisions.
-The canonical mappings from the stages and final reduct give such a certificate.
-\leanpart{\lean{Solver.buckets\_spec}, \lean{Solver.buckets\_accept}, \lean{compress\_spec},
-\lean{compress\_cost}, \lean{canonicalRanks\_spec}.}
-\rpart{Scope.} For the bucket bound $n$ is the status array length and $n<2^{32}$. Conversion to an accepted flat rank
-requires both input columns bounded by $n-1$. List generation requires a length-$n$ status vector. The array
-variant reads absent level entries as zero and requires the resulting mappings to form a dual certificate.
+If all keys of a solver's record on $n < 2^{32}$ atoms are below $2n$, the bucket passes return $n$ ranks below $n$ with $r(a) < r(b)$ exactly if
+$\kappa(a) < \kappa(b)$, and every number below the count of distinct keys is a rank. If truth values with columns $\sigma$ and $\ell$ below $n$
+pass the check for two columns, the flat scan accepts them with these ranks. For a well-formed program, any pair of level mappings that meets the conditions of
+Section~\ref{sec:wfs} can be converted to a passing rank.
+\leanpart{\lean{Solver.buckets\_spec}, \lean{Solver.buckets\_accept}, \lean{generate\_spec}, \lean{canonicalRanks\_spec}.}
+\rpart{Scope.} Bounds on the solver's keys are hypotheses. The certifying solver checks its ranks and does not rely on them.
 \end{res}
 
-\begin{res}[certifying solver]\label{res:solver}
-On every well-formed flat program the certifying solver returns truth values and ranks that the single-rank scan accepts. Whatever it
+\begin{res}[certifying ground solver]\label{res:solver}
+On every well-formed flat program the certifying solver returns truth values and ranks that the flat scan accepts. Whatever it
 returns, on any input, is accepted by that scan and is the well-founded model.
 \leanpart{\lean{solveAndCertify\_complete}, \lean{solveAndCertify\_sound}, \lean{reference\_ok}.}
-\rpart{Scope.} The guarantee covers the wrapper, which checks the proposal by components and uses the reference construction on rejection. It does not imply completeness of
-the component algorithm on its own.
+\rpart{Scope.} The solver together with its check and the direct construction. That the proposal by components is always accepted is not claimed.
 \end{res}
 
-\begin{res}[circuit]\label{res:circuit}
-Let $P$ be well formed with $m < 2^{32}$. A public input of the emitted constraint system is satisfiable if and only if it is
+\begin{res}[table certificates]\label{res:datalog}
+Let $(P, D)$ be well formed, $N$ larger than every constant of $P$ and $D$, and $s$ an assignment of truth values to all facts. The Datalog checker accepts some table with entries below $N$, values and
+ranks that report $s$, where facts outside the table are reported false, if and only if $s$ is the well-founded model of the full grounding $G_N$,
+with facts outside $H_N$ false. If the checker accepts any input for which $N$ exceeds all constants of $P$, $D$ and the table, the table is a subset of $H_N$ and reports the model over
+$N$. For two such bounds $M$ and $N$ the models are equal as assignments to all facts. The rules of $G_N$ are exactly the facts of $D$ and
+the instances of the clauses under all substitutions of values below $N$ for their variables.
+\leanpart{\lean{subHerbrand\_exact}, \lean{check\_sound}, \lean{domain\_independent}, \lean{lift\_certificate}, \lean{full\_grounding\_iff}.}
+\rpart{Scope.} Safe clauses over finitely many relations of fixed arity, without function symbols. Constants are natural numbers. Acceptance includes the check that $(P, D)$ is well formed.
+\end{res}
+
+\begin{res}[certifying Datalog solver]\label{res:datalog-solver}
+The solver returns an answer if and only if $(P, D)$ is well formed. The answer is accepted by the checker, its table is the least one
+that contains $D$ and is closed under the clauses without their negative literals, and it reports the well-founded model over every $N$ that exceeds the constants of $P$ and $D$.
+\leanpart{\lean{solver\_complete}, \lean{solver\_none}, \lean{solver\_sound}, \lean{envelope\_least}.}
+\rpart{Scope.} No bound on the number of facts. No statement on the running time of the solver.
+\end{res}
+
+\begin{res}[joins and indexes]\label{res:joins}
+A total assignment extends some result of the join of a clause body with a table if and only if it maps every positive premise into the
+table. For well-formed $(P, D)$ the rules built from a table are the facts of $D$ and the instances of the clauses under exactly these assignments. Row lookup in
+the hash table agrees with the reference lookup in a balanced search tree on every table, and the compiled construction of the
+active program returns the same program as the reference definition.
+\leanpart{\lean{mem\_matchPos\_iff}, \lean{mem\_instances\_iff}, \lean{numberRows\_lookup}, \lean{plan\_eq}, \lean{activeProgram\_indexed}.}
+\rpart{Scope.} Equality of results, with the order and multiplicity of the rules. The expected cost of hashing is an argument on paper.
+\end{res}
+
+\begin{res}[presented operators]\label{res:alternating}
+Let $P$ be a ground program whose rules use only its $n$ atoms, let $P$ present $\Phi$, and let $g(J)$ be a least fixpoint of $\Phi_J$ for every $J$. Then $g$ is antimonotone, $g^2$ is
+monotone, and $(T, F)$ has a single-rank certificate for $P$ if and only if $T$ is the least fixpoint of $g^2$ and $F = \At \setminus g(T)$.
+\leanpart{\lean{alternating\_exact}, \lean{mixed\_monotone}, \lean{mixed\_exact}.}
+\rpart{Scope.} Operators on subsets of a finite set that are given by a finite list of rules. Lattices without such a presentation are not covered.
+\end{res}
+
+\begin{res}[games and argumentation]\label{res:graphs}
+For a graph in CSR form, the direct checker accepts labels with some array of ranks if and only if the graph is well formed, the
+labels are valid, and the won, lost and drawn positions are the true, false and undefined atoms of the alternating fixpoint of the map
+$J \mapsto \{\,v : \text{some successor of $v$ is not in $J$}\,\}$. The same scan with the two decided labels exchanged accepts exactly the grounded labeling of the framework
+whose rows list the attackers: the accepted arguments are the least fixpoint of $\Delta$ and the rejected ones those that they attack. The rows of an accepted graph contain as many entries in total as the graph has edges.
+In a well-formed graph with its model given, a position is drawn if and only if it has a certificate in the sense of Definition~13 of~\cite{thapa2026causal}.
+\leanpart{\lean{CSR.checkGame\_exact}, \lean{CSR.checkArg\_exact}, \lean{CSR.defense\_gamma}, \lean{CSR.checkRows\_visits},
+\lean{CSR.thapa\_draw\_iff}.}
+\rpart{Scope.} Finite graphs, and labels for all vertices. The game is defined by this fixpoint, and strategies are not formalized. The graph and the labels of Figure~\ref{fig:arena} are \lean{CSR.example\_accepts}.
+\end{res}
+
+\begin{res}[constraint system]\label{res:circuit}
+Let $P$ be a well-formed ground program with $m < 2^{32}$. An input of the constraint system is satisfiable if and only if it is
 the list of the $2n$ status bits of the well-founded model. For every array of truth values and every array of
-natural numbers, both of length $n$, a satisfying assignment with these truth values as public input and these numbers in the
+natural numbers, both of length $n$, a satisfying assignment with these truth values as input and these numbers in the
 rank words exists if and only if the list checker accepts them. If the flat scan accepts a certificate, the assignment that the
-witness function computes from it satisfies the system and carries its ranks. The first statement holds for the two-level circuit as well.
+witness function computes from it satisfies the system and carries its ranks. The first statement also holds for a system with the two level columns $\sigma$ and $\ell$.
 \leanpart{\lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_rank\_iff},
 \lean{emitWfsSingleRankCircuit\_eval\_witness}, \lean{emitWfsDualRankCircuit\_sat\_iff}.}
-\rpart{Scope.} The relation that a proof system proves. Knowledge soundness and zero knowledge are properties of the proof
-system that is applied to it.
+\rpart{Scope.} Satisfiability of the constraints by 64-bit words, for ground programs.
 \end{res}
 
 \begin{res}[size]\label{res:size}
-The size formulas of Section~\ref{sec:circuit} hold for every program with $M$ the actual table length and
-padding $\max(M-m,0)$. The least-power characterization assumes $m<2^{32}$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
-unrolling into two reduct layers per round has $2k(n + m + L)$ gates for $k$ rounds, and at $k = \lfloor n/2 \rfloor + 1$ it computes $\Ts$ and has between $5n^2$ and
+The size formulas of Section~\ref{sec:circuit} hold for every program, with $M$ the actual table length and the difference $M-m$ replaced by zero if it is negative.
+For $m<2^{32}$ the length is the least power of two that is at least $\max(m,2)$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
+unrolling into two reduct layers per round has $2k(n + m + L)$ gates for $k$ rounds, and at $k = \lfloor n/2 \rfloor + 1$ it computes $\Ts$ of the guarded chain and has between $5n^2$ and
 $18n^2$ gates.
 \leanpart{\lean{emitWfsSingleRankCircuit\_size}, \lean{ruleArenaLen\_least},
 \lean{Unroll.reduct\_unroll\_size}, \lean{Unroll.singleSccChain\_cost}.}
-\rpart{Scope.} The gate count concerns this explicit unrolling. Its evaluation as $k$ alternating rounds uses the
-guarded chain. The size bounds extend beyond the domain of the circuit correctness theorem.
+\rpart{Scope.} The gate count concerns this explicit unrolling and is not a lower bound for other circuits.
 \end{res}
 
 \begin{res}[the example]\label{res:example}
@@ -172,7 +137,3 @@ two stable models, $\{a, c, y\}$ and $\{a, c, x, z\}$.
 \leanpart{\lean{Worked.accepts}, \lean{Worked.rejects}, \lean{Worked.fixpoints}, \lean{Worked.stable}.}
 \rpart{Scope.} Program~\eqref{eq:example}, for every array of ranks where the statement says so.
 \end{res}
-
-\para{Scope of the measurements.} The evaluation uses Lean's compiled scans, buckets, certifying wrapper,
-emitter and witness function. The whole-program and raw component solvers are comparison implementations.
-On the timed inputs the single-rank scan checks proposals from both. Rust reads the circuit and assignment as bytes.

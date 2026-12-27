@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Verify the Lean results, untimed fixtures and quiet-run data. Generate a standalone proof archive."""
+"""Rebuild the Lean proofs, check the measurements and typeset the article."""
 import argparse
 import csv
 import hashlib
 import io
 import json
+from math import log2, log10
+import os
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 import sys
@@ -25,8 +28,8 @@ def require(condition, why):
         raise SystemExit(why)
 
 
-def run(command, cwd=ROOT):
-    p = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+def run(command, cwd=ROOT, env=None):
+    p = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True, encoding="utf-8")
     if p.returncode:
         sys.stderr.write(p.stdout)
@@ -146,6 +149,115 @@ def validate_data(binary=None):
     for name, sha in env["files"].items():
         require(hashlib.sha256((BENCH / name).read_bytes()).hexdigest() == sha,
                 f"measurement digest mismatch for {name}")
+    print("Medians, dimensions, loads and digests of the measurements agree.")
+    check_article()
+
+
+PROGRAMS = {"chain": "chain", "cycle": "cycle", "singleSccChain": "guarded chain", "mixed": "mixed"}
+
+
+def micros(value):
+    """Three significant digits, or all digits of the integer part."""
+    x = float(value)
+    return f"{x:,.0f}" if x >= 99.95 else f"{x:.1f}" if x >= 9.995 else f"{x:.2f}"
+
+
+def ground_rows():
+    names = ("n", "m", "L", "rounds", "components", "local", *METHODS)
+    return {(r[0], int(r[1])): dict(zip(names, map(float, r[1:]))) for r in csv_rows("median")}
+
+
+def application_rows():
+    """Dimensions and the median of each method, by program and size."""
+    out = {}
+    names = ("base", "per", "instances", "edb", "active", "joins", "edges", "components", "rounds")
+    for f, n, *dims, method, value in csv_rows("applications-median"):
+        row = out.setdefault((f, int(n)), dict(zip(names, map(int, dims))))
+        row[method] = float(value)
+    return out
+
+
+def tables():
+    """Render every table body and plotted series of the article from the CSV files."""
+    end, gap = " " + chr(92) * 2, chr(92) + "addlinespace[2pt]"
+
+    def macro(name, lines):
+        return "\\newcommand{\\" + name + "}{%\n" + "\n".join(lines) + "}\n"
+
+    def body(groups):
+        lines = []
+        for group in groups:
+            lines += ([gap] if lines else []) + [" & ".join(cells) + end for cells in group]
+        return lines
+
+    ground, apps = ground_rows(), application_rows()
+    time = [[[PROGRAMS[f], *(f"{int(ground[f, n][k]):,}" for k in ("n", "m", "L", "components", "rounds")),
+              *(micros(ground[f, n][k]) for k in ("whole", "scc", "buckets", "certify", "one")),
+              micros(ground[f, n]["certify"] / ground[f, n]["one"])] for f in PROGRAMS]
+            for n in (64, 256, 1024, 4096)]
+    datalog = [[[chr(92) + "emph{" + f + "}", str(n),
+                 *(f"{apps[f, n][k]:,}" for k in ("base", "instances", "edb", "active", "joins")),
+                 *(micros(apps[f, n][k]) for k in ("solve", "buckets", "check"))]
+                for n in (64, 128, 256, 512)] for f in ("win", "access")]
+
+    def series(name, column, style):
+        """The points in the figure's units: binary logarithm of n, decimal logarithm of the time."""
+        points = " ".join(f"({log2(n):.4f},{log10(row[column]):.4f})"
+                          for (f, n), row in ground.items() if f == "singleSccChain")
+        return macro(name, ["\\draw[" + style + "] plot coordinates {" + points + "};"])
+
+    top = ground["singleSccChain", 4096]
+    ratio = f"{top['certify'] / top['one']:,.0f}".replace(",", "{,}")
+    return {"tab-time.tex": macro("TabTimeRows", body(time)),
+            "tab-apps.tex": macro("TabDatalogRows", body(datalog)),
+            "tab-growth.tex": series("GrowSolve", "certify", "scc") + series("GrowCheck", "one", "one")
+            + series("GrowRank", "buckets", "buckets") + macro("GrowRatio", [ratio])}
+
+
+def check_article():
+    """The tables are the rendered data, and the figures quoted in the text follow from it."""
+    if not (ROOT / "main.tex").exists():
+        return
+    for name, text in tables().items():
+        require((ROOT / name).read_text(encoding="utf-8") == text, f"{name} differs from the data")
+    rows, apps = ground_rows(), application_rows()
+    perf = {(f, method): int(inst) / int(reps) for f, _, method, reps, _, inst, _ in csv_rows("perf")}
+    top, before = rows["singleSccChain", 4096], rows["singleSccChain", 1024]
+    unit = [1000 * r["one"] / (r["n"] + r["m"] + r["L"]) for r in rows.values()]
+    rank = [1000 * r["buckets"] / r["n"] for r in rows.values()]
+    access = apps["access", 512]
+    growth = [apps[f, 2 * n]["check"] / apps[f, n]["check"] for f in ("win", "access") for n in (64, 128, 256)]
+    words, _ = sizes("singleSccChain", 4096, "one")
+    unrolled = 2 * int(top["rounds"]) * int(top["n"] + top["m"] + top["L"])
+    env = json.loads((BENCH / "environment.json").read_text(encoding="utf-8"))
+    loads = [row[0] for row in env["loads"].values()] + env["load_samples"]
+
+    def prose(name):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for old, new in (("{,}", ","), ("~", " "), (chr(92) + ",", " "), (chr(92) + "textmu s", "us")):
+            text = text.replace(old, new)
+        return " ".join(text.split())
+
+    facts = {"costs.tex": [
+        f"between {min(loads):.3f} and {max(loads):.3f}",
+        f"by a factor of {top['certify'] / before['certify']:.0f} from 1,024", f"reaches {top['certify'] / 1000:.1f} ms",
+        f"takes {top['one']:.1f} us", f"factor of {top['certify'] / top['one']:,.0f} in time",
+        f"factor of {perf['singleSccChain', 'certify'] / perf['singleSccChain', 'one']:,.0f} in instructions",
+        f"at least {int(10 * min(r['certify'] / r['one'] for r in rows.values())) / 10:.1f} times",
+        f"between {min(unit):.1f} and {max(unit):.1f} ns per atom, rule", f"between {min(rank):.1f} and {max(rank):.1f} ns",
+        f"at most {100 * max(r['certify'] / r['scc'] - 1 for r in rows.values()):.0f} percent",
+        f"{access['base']:,} facts", f"{access['instances']:,} instances", f"{access['active']:,} facts and {access['joins']:,} joins",
+        f"solver takes {access['solve'] / 1000:.2f} ms", f"{access['buckets']:.1f} us", f"takes {access['check'] / 1000:.3f} ms",
+        f"a factor between {min(growth):.1f} and {max(growth):.1f}",
+        f"{apps['game', 4096]['check']:.1f} us for the game", f"{apps['dung', 4096]['check']:.1f} us for the framework"],
+        "main.tex": [f"{unrolled:,} gates and {words:,} words"],
+        "abstract.tex": [f"takes {top['certify'] / 1000:.0f} ms", f"{top['one'] / 1000:.2f} ms", f"{access['check'] / 1000:.2f} ms",
+                         f"${access['instances'] / 1e8:.1f} " + chr(92) + "times 10^8$"]}
+    for name, wanted in facts.items():
+        text = prose(name)
+        for fact in wanted:
+            require(fact in text, f"{name} does not say: {fact}")
+    print("Article tables and quoted figures agree with the data.")
 
 
 def proof_files():
@@ -221,6 +333,15 @@ def appendix(record):
     require(record["sha256"] == digest(), "theorems.json is stale for these sources")
     rows = record["theorems"]
     require(len({r["name"] for r in rows}) == len(rows) == 119, "wrong theorem inventory")
+    if (ROOT / "main.tex").is_file():
+        require(record["sha256"] in (ROOT / "measurements.tex").read_text(encoding="utf-8"), "article digest mismatch")
+        mapped = (ROOT / "tab-status.tex").read_text(encoding="utf-8").replace(chr(92), "")
+        mapped = re.findall(r"tl{([A-Za-z0-9_.]+)}", mapped.split("begin{tabularx}")[1].split("end{tabularx}")[0])
+        mapped = [m for m in mapped if not re.fullmatch("Wfs[A-Za-z]+", m)]
+        names = [r["name"] for r in rows]
+        lost = [x for x in names if sum(x.endswith("." + m) for m in mapped) != 1]
+        extra = [m for m in mapped if sum(x.endswith("." + m) for x in names) != 1]
+        require(not lost and not extra, f"declarations and results differ: {lost} {extra}")
     chunks = [r"% Extracted from the compiled Lean environment",
               r"\begingroup\raggedright\setlength{\parindent}{0pt}"]
     last = None
@@ -239,9 +360,50 @@ def appendix(record):
     return "\n".join(chunks) + "\n"
 
 
+def revision():
+    """The article names the commit that holds its Lean sources."""
+    rev = (ROOT / "REVISION").read_text(encoding="utf-8").strip()
+    require(re.fullmatch("[0-9a-f]{40}", rev), "invalid source revision")
+    require(rev in (ROOT / "measurements.tex").read_text(encoding="utf-8"), "article names another revision")
+
+
+def paper_sources():
+    for pattern in ["*.tex", "*.bib", "*.bst", "figures/*.tex"]:
+        yield from (p for p in sorted(ROOT.glob(pattern)) if p.name != "theorems.tex")
+
+
+def typeset(out):
+    revision()
+    for path in paper_sources():
+        dest = out / path.relative_to(ROOT)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(path.read_bytes())
+    # Fixed dates make the PDF a function of its sources and the TeX distribution.
+    env = {**os.environ, "SOURCE_DATE_EPOCH": "1798243200", "FORCE_SOURCE_DATE": "1"}
+    pdflatex = ["pdflatex", "-interaction=nonstopmode", "-halt-on-error", "-file-line-error", "-recorder", "main.tex"]
+    run(pdflatex, out, env)
+    log = run(["bibtex", "main"], out)
+    require("Warning--" not in log, log)
+    run(pdflatex, out, env)
+    run(pdflatex, out, env)
+    log = run(pdflatex, out, env)
+    bad = [l for l in log.splitlines() if re.search(
+        r"(Over|Under)full \\[hv]box|Warning|undefined (references|citations)|multiply defined|Missing character:", l)]
+    require(not bad, "\n".join(bad))
+    if shutil.which("pdftotext"):
+        # The appendix claims to be Lean's output, so its operators have to survive the font.
+        printed = run(["pdftotext", "-layout", "main.pdf", "-"], out)
+        source = "".join(r["signature"] for r in json.loads(
+            (out / "theorems.json").read_text(encoding="utf-8"))["theorems"])
+        for token in (">>>", "<<<"):
+            require(printed.count(token) == source.count(token), f"{token} is not printed as typed")
+        require(not set("«»„") & set(printed), "a typewriter ligature replaced Lean's characters")
+    print("Article built:", out / "main.pdf")
+
+
 def bundle(out, path):
     files = {p.relative_to(ROOT).as_posix(): p.read_bytes() for p in (
-        ROOT / "ExtractTheorems.lean", ROOT / "check.py", ROOT / "lean-toolchain",
+        *paper_sources(), ROOT / "README.md", ROOT / "REVISION", ROOT / "ExtractTheorems.lean", ROOT / "check.py", ROOT / "lean-toolchain",
         *(p for p in sorted(BENCH.glob("*")) if p.is_file()
           and p.suffix in {".txt", ".csv", ".md", ".lean", ".py", ".in", ".json"}))}
     files.update({p.relative_to(LEAN).as_posix(): p.read_bytes() for p in proof_files()})
@@ -251,33 +413,42 @@ def bundle(out, path):
         lake = lake.split("[[require]]")[0] + '[[lean_lib]]\nname = "Dsig"\n'
     require('name = "ExtractTheorems"' in lake and 'name = "wfs-bench"' in lake, "missing build target")
     files["lakefile.toml"] = lake.encode()
-    for name in ["theorems.json", "theorems.tex"]:
+    for name in ["theorems.json", "theorems.tex", "main.pdf"]:
         files[name] = (out / name).read_bytes()
     files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                                   for name, data in sorted(files.items())).encode()
     with zipfile.ZipFile(path, "w") as z:
         for name, data in sorted(files.items()):
             z.writestr(zipfile.ZipInfo(NAME + "/" + name), data, compress_type=zipfile.ZIP_DEFLATED)
-    print("Standalone proof archive", path)
+    print("Standalone archive", path)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / ".lake" / "paper")
-    parser.add_argument("--lean-only", action="store_true", help="rebuild Lean and run untimed fixtures (default)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lean-only", action="store_true", help="rebuild the proofs and run the untimed fixtures without TeX")
+    mode.add_argument("--data-only", action="store_true", help="check the measurements and quoted figures without a rebuild")
+    mode.add_argument("--tables", action="store_true", help="write the article's tables from the CSV files")
+    mode.add_argument("--typeset-from", type=Path, help="use a previously extracted theorems.json")
     parser.add_argument("--binary", type=Path, help="also verify the exact measured binary")
-    parser.add_argument("--bundle", type=Path, help="write the self-contained technical archive")
-    parser.add_argument("--data-only", action="store_true", help="check measurements without a rebuild")
+    parser.add_argument("--bundle", type=Path, help="also write the self-contained archive of sources, proofs and PDF")
     args = parser.parse_args()
+    if args.tables:
+        for name, text in tables().items():
+            (ROOT / name).write_text(text, encoding="utf-8")
+        return
+    require(not (args.bundle and (args.lean_only or args.data_only)), "the bundle includes the typeset article")
     validate_data(args.binary)
     if args.data_only:
-        require(not (args.lean_only or args.bundle), "data-only mode skips the Lean rebuild")
         return
     out = args.out.resolve()
     require(out != ROOT, "use a separate output directory")
     out.mkdir(parents=True, exist_ok=True)
-    record = rebuild()
+    record = json.loads(args.typeset_from.read_text(encoding="utf-8")) if args.typeset_from else rebuild()
     write_record(out, record)
+    if not args.lean_only:
+        typeset(out)
     if args.bundle:
         bundle(out, args.bundle)
 

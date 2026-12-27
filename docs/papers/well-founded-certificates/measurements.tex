@@ -1,4 +1,4 @@
-\section{Benchmark Programs and Circuit Accounting}\label{app:measure}
+\section{Benchmark Programs, Constraint Accounting and Provenance}\label{app:measure}
 
 \para{Mixed programs.} For $k>0$ the mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
 $w_i$ and $u_i$ with $0 \le i < k$. Write $j = (i + 1) \bmod k$. Its rules are the fact $c_0$, the $k - 1$ rules
@@ -14,20 +14,34 @@ These are $6k$ rules with $9k - 1$ literal occurrences. The atoms $c_i$ are alte
 chain. The atoms $d_i$ lie on a positive ring and are false, their second rule being blocked by $c_0$. The atoms
 $w_i$ lie on a ring of negations and are undefined, and each $u_i$ is undefined with $w_i$. In the rule for $u_i$,
 test~(3) compares an undefined atom with a true premise and with an undefined one. At the measured
-sizes the program has $2k+1$ strongly connected components. In particular $c_0$ depends on $d_0$,
-and $d_0$ depends negatively on $c_0$. The resulting component contains $c_0$ and the whole $d$ ring.
-The $w$ ring forms another, and the remaining $c_i$ and $u_i$ are singletons. We observed $k/2+1$ whole-program
-rounds at these sizes.
+sizes the program has $2k+1$ strongly connected components and takes $k/2+1$ rounds.
 
-\para{Circuit sizes.} For $m<2^{32}$ the formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
+\para{Datalog databases.} The database of \emph{win} for even $N$ has the moves $i \to i-1$ for $0 < i < N$, except that position $N/2$ moves to $N-1$. The positions below $N/2$ form a path that ends in $0$ and the others
+a cycle. The database of \emph{access} has $\mathit{member}(i,i)$, $\mathit{policy}(i,i)$ and $\mathit{conflict}(i, i - (i \bmod 2))$ for every $i < N$.
+
+\para{The test graph.} The edges are $i \to i-1$ for $0 < i < n$ and $1 \to n-1$. The vertices $1, \dots, n-1$ form one strongly connected component and $0$ is terminal. For even $n$ the
+game and the framework each take $n/2+1$ rounds on the whole graph. The benchmark program tests this count on every graph that it times.
+
+\para{Exhaustive comparison on two atoms.} There are 32 rules over two atoms whose body is a set of positive premises
+and a set of negated atoms, and 41,449 programs with at most four of them. For every such program and each of
+the nine vectors of truth values, the flat scan, with ranks quantified over $\{0,1\}$, agrees with an independent
+evaluator over lists of rules on all 373,041 decisions. The proposal by components was accepted on each of these programs and
+on every program of Tables~\ref{tab:time} and~\ref{tab:datalog}, so that no reported time includes the direct construction.
+
+\para{Constraint accounting.} For $m<2^{32}$ the formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
 range check of its rank. A rule has two words for its bits $v_1$ and $v_3$ and six AND constraints: two make them
 bits, one packs the table entry, and three state closure, blocking and the closure of $S$ under $P^T$. A positive
 literal occurrence has three borrow words and a blocking bit, and a negative one has one borrow word and a blocking
 bit. Each occurrence also adds one word and one AND constraint to each of the three conjunctions of its rule. That
 gives seven words and eleven AND constraints for a positive occurrence, of which eight define and use its
 comparisons, and five words and eight AND constraints for a negative one. The table has $M$ words, and one AND
-constraint sets each of its $M - m$ padded entries to zero. The two-level
-circuit has the same words, with the second level in the place of the borrow word of the range check, and nine AND constraints per
-atom. The three-level circuit has $13n + M' + 2 + 20L^{+} + 10L^{-}$ words and
-$9n + 2 + 3m + 20L^{+} + 10L^{-} + \max(M' - m,0)$ AND constraints, where its table length $M'$ is a power of four
-(\lean{emitWfsTripleRankCircuit\_size}).
+constraint sets each of its $M - m$ padded entries to zero.
+
+\para{Provenance.} The measurements are those of run \texttt{WFS-20261227T031727Z}. The archive holds every sample, the instruction and cycle counts,
+the load averages and the digest of the measured program. The Lean sources are those of commit
+\begin{center}\small\texttt{a87e8376119890288c64c12de1aff9189f8f4985}\end{center}
+of \url{https://github.com/emberian/dregg-winter-workshop}. The SHA-256 digest of the 30 Lean modules, the toolchain file, the extractor and the benchmark program, in the order used by
+\texttt{check.py}, is
+\begin{center}\small\texttt{16e568206f413f2b66ec1616be6fb552ce7d54f307d4a108524d66897723c8c1}\end{center}
+The script \texttt{check.py} builds these sources, extracts the declarations of Appendix~\ref{app:statements}, compares the digest, recomputes the medians and tables from
+the samples, and typesets this document.

@@ -1,12 +1,11 @@
 \section{Extracted Lean 4 Declarations}\label{app:statements}
 
-This appendix prints the 83 Lean~4 declarations of Table~\ref{tab:status}. A Lean
+This appendix prints the 119 Lean~4 declarations of Table~\ref{tab:status}. A Lean
 program imports the compiled modules, checks for each theorem that it is defined in
 the module named and that its axioms are among \texttt{propext}, \texttt{Classical.choice} and
 \texttt{Quot.sound}, and prints its signature with Lean's own printer. The text below is that output, grouped by
 module, with the axioms of each statement under it. Proofs are omitted. The modules are compiled with Lean~4.37.1 and import no library
-beyond Lean's core.
-\input{provenance}
+beyond those of the Lean distribution.
 
 \para{Names.} The Lean development uses its own names, which the body of the paper replaces by standard terms.
 \begin{itemize}
@@ -27,25 +26,23 @@ beyond Lean's core.
 \item \lean{FlatProgram} is a program in CSR form, \lean{toGround} the program with lists of rules that it stands for, and
   \lean{FlatProgram.WF} its well-formedness (including monotone offsets, valid endpoints and $m,L<2^{32}$), which \lean{ready} decides. \lean{Values} is an array of bytes, $0$ for undefined, $1$ for true and $2$ for
   false, and \lean{Levels} an array of 32-bit words. \lean{flatT v} and \lean{flatF v} are the sets of true and false atoms,
-  \lean{readLevel k a} is entry \lean{a} as a natural number and \lean{levelWord k a} as a 64-bit word.
+  and \lean{readLevel k a} is entry \lean{a} as a natural number.
   \lean{FlatModel P v} states that \lean{P} is well formed and \lean{v} is its well-founded model.
-\item \lean{checkSingleFlat}, \lean{checkDualFlat} and \lean{checkTripleFlat} are the flat scans, and \lean{LevelCert} the conditions
-  of the three-level format, with columns for the stage, the derivation step and the second level. \lean{checkSingle} is the checker on lists
+\item \lean{checkSingleFlat} is the flat scan and \lean{checkDualFlat} a check of the two columns $\sigma$ and $\ell$. \lean{checkSingle} is the checker on lists
   of rules, \lean{checkSingleFast} its scan, and \lean{checkSingleProfile} the scan with its number of iterations as a second component.
 \item \lean{Solver.Trace} is the record of an evaluation: the truth values \lean{vals}, the columns \lean{stage} ($\sigma$),
   \lean{derivStep} and \lean{upper} ($\ell$), and the numbers of rounds and components. \lean{Solver.bucketKey t a} is $\kappa(a)$,
   \lean{Solver.rankCount t j} the number of distinct keys below \lean{j}, and \lean{Solver.buckets} the bucket passes.
   \lean{solveWhole} and \lean{solveTarjanScc} evaluate the whole program and its components, \lean{solveAndCertify} is the certifying solver, and
   \lean{referenceValues} and \lean{referenceRanks} are the construction from the definitions.
-\item \lean{compress} is the order-preserving compression and \lean{compressMeasured} returns the number of its
-  radix-tree steps as well. \lean{generate} and \lean{generateFromArrays} are rank generation from level mappings
+\item \lean{generate} and \lean{generateFromArrays} are rank generation from level mappings
   given as functions and as arrays, and \lean{canonicalRanks} is rank generation from the level mappings of the
   iteration of $W_P$. \lean{modelRank} is the rank of the second part of the proof of Theorem~\ref{thm:exact}, on levels that are
   natural numbers.
 \item \lean{borrow64Eq a b c} states that \lean{c} is the borrow word of \lean{a} minus \lean{b}, and
   \lean{computeBorrow64} computes it.
 \item \lean{SlabCircuit} is a constraint system over 64-bit words, and \lean{Sat pub w} states that the assignment
-  \lean{w} satisfies it with public input \lean{pub}. \lean{emitWfsSingleRankCircuit} and
+  \lean{w} satisfies it with input \lean{pub}. \lean{emitWfsSingleRankCircuit} and
   \lean{emitWfsDualRankCircuit} are the single-rank and two-level emitters. \lean{wfsPubIo P} is the list of status bits of the
   well-founded model, \lean{statusWords s} the list of status bits of an array of truth values, and
   \lean{atomSigma a} the index of the rank word of atom \lean{a}. \lean{ruleArenaLen P} is the emitted length $M$ (padding uses truncated subtraction), and
@@ -54,6 +51,20 @@ beyond Lean's core.
   in chunks.
 \item \lean{Unroll.layer P} is one reduct layer, \lean{Unroll.unroll P r} the list of the $2r$ layers of $r$ rounds, and
   \lean{Unroll.cost} its number of gates.
+\item In \lean{WfsNonGround} a \lean{Schema} has the arities of the relations and the \lean{clauses}, and a \lean{Fact} is a relation number with its arguments. \lean{WF P db}
+  is well-formedness of $(P, D)$, and \lean{constants P db} lists the constants. \lean{Env} is a partial substitution, \lean{Fits s e} states that \lean{e} extends it, and \lean{total s}
+  completes it by zero. \lean{matchPos A bs s} are the results of a join, \lean{instances P db A} the active rules as facts, and \lean{activeProgram P db A} the program $\Act$ with
+  row numbers as atoms. \lean{herbrand P N} is $H_N$ and \lean{groundProgram P db N} is $G_N$. \lean{envelope P db} is the table of the solver, and \lean{Least P db A} states that \lean{A} is
+  ordered, closed and least. \lean{Covers P db A N} states that $N$ exceeds the constants of $P$, $D$ and the table.
+\item \lean{checkNonGroundSingle} is the Datalog checker, \lean{checkCore} its tests on the active program, and \lean{solveNonGroundAndCertify} the solver, whose \lean{Answer} has a table,
+  values and \lean{Ranks} in 32-bit words or natural numbers. \lean{reported A v} and \lean{model P db N} give each fact a pair of bits, true and false, for the certificate and for the
+  well-founded model over $N$. \lean{liftSet} and \lean{liftRanks} extend a certificate to $G_N$ as in the proof of Theorem~\ref{thm:table}, and \lean{shift A H} is the number that they add to the ranks.
+\item \lean{plan}, \lean{encode}, \lean{numberRows} and \lean{indexedProgram} are the compiled joins and indexes, and \lean{findFact} is the reference lookup of a row.
+\item In \lean{WfsAlternating} an \lean{Op} is a map on sets of atoms, \lean{Presents P step} states that \lean{P} presents \lean{step}, and \lean{LeastFix g s} that \lean{s} is
+  the least fixpoint of \lean{g}. \lean{PairModel n g t f} is the right-hand side of Theorem~\ref{thm:alternating}.
+\item \lean{CSR} is a graph with \lean{row i} the entries of vertex \lean{i}. \lean{WinMoveGame} and \lean{ArgFramework} are names for it. \lean{G.game} and \lean{G.dung} are the two
+  presentations, \lean{winOp} and \lean{unattacked} the maps $g$ of Section~\ref{sec:alternating}, and \lean{defense} is $\Delta$. \lean{Rows G t f k} states the three conditions on
+  each vertex. \lean{checkGame} and \lean{checkArg} run \lean{checkRows} on the two readings of the labels. \lean{DrawCert} is Definition~13 of~\cite{thapa2026causal}.
 \item \lean{selfLoop}, \lean{circularAdminProgram}, \lean{evenNegCycleProgram} and \lean{factChain n} are the four
   programs of Result~\ref{res:strict}, and \lean{negChain n} and \lean{singleSccChain k} are the chain and the guarded chain of Result~\ref{res:rounds}, the latter with $k + 1$ atoms.
   \lean{Depends} is the transitive dependency of an atom on another. \lean{Worked.program}, \lean{Worked.answer} and \lean{Worked.ranks} are

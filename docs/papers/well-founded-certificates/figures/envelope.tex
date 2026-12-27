@@ -1,0 +1,13 @@
+% The Herbrand base of the win-move rule on four positions. Cells with a rank are the table.
+\begin{tikzpicture}[x=0.62cm,y=0.52cm]
+\tikzset{cell/.style={minimum width=0.62cm,minimum height=0.52cm,draw=black!45,inner sep=0pt,font=\footnotesize}}
+\foreach \x in {0,1,2,3} {\foreach \y in {0,1,2,3} {\node[cell,fill=black!16] at (\y,-\x) {};}
+  \node[cell,fill=black!16] at (6,-\x) {};
+  \node[lbl,anchor=east] at (-0.7,-\x) {$X=\x$}; \node[lbl] at (\x,0.85) {$\x$};}
+\node[lbl] at (1.5,1.5) {$\mathit{move}(X,Y)$, \ $Y = 0,\dots,3$};
+\node[lbl] at (6,1.5) {$\mathit{win}(X)$};
+\foreach \x/\y in {1/0,2/3,3/2} {\node[cell,fill=white,draw=black] at (\y,-\x) {0};}
+\node[cell,fill=white,draw=black] at (6,-1) {1};
+\foreach \x in {2,3} {\node[cell,draw=black,pattern=north east lines,pattern color=black!35] at (6,-\x) {};
+  \node[fill=white,inner sep=1pt,font=\footnotesize] at (6,-\x) {1};}
+\end{tikzpicture}

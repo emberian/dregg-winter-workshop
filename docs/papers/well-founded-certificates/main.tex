@@ -14,14 +14,12 @@
 \usepackage[hyphens]{url}
 \definecolor{linkc}{rgb}{0.0,0.36,0.52}
 \usepackage[colorlinks=true,linkcolor=linkc,citecolor=linkc,urlcolor=linkc,
-  pdftitle={Single-Rank Linear-Time Certificates for Three-Valued Well-Founded Logic Programs},
+  pdftitle={Single-Rank Linear-Time Certificates for Three-Valued Well-Founded Logic Programs: Ground Programs, Safe Datalog with Negation, Win-Move Games and Grounded Argumentation},
   pdfauthor={Ember Arlynx},
   pdfsubject={26 December 2026}]{hyperref}
 \input{figures/preamble}
-\input{source-id}
 \input{tab-time}
-\input{tab-size}
-\input{tab-proof}
+\input{tab-apps}
 \input{tab-growth}
 
 \titleformat{\section}{\Large\bfseries\raggedright}{\thesection}{0.8em}{}
@@ -32,6 +30,11 @@
 \setlist{nosep,leftmargin=1.6em}
 \setlength{\emergencystretch}{2em}
 \raggedbottom
+\renewcommand{\dbltopfraction}{0.95}
+\renewcommand{\dblfloatpagefraction}{0.8}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.04}
+\setcounter{dbltopnumber}{2}
 
 \newtheoremstyle{result}{0.9ex}{0.6ex}{}{}{\bfseries}{.}{0.5em}{}
 \theoremstyle{result}
@@ -45,6 +48,8 @@
 \newcommand{\G}{\Gamma}
 \newcommand{\Ts}{T^{*}}
 \newcommand{\Fs}{F^{*}}
+\newcommand{\Act}{P_{\!A}}
+\newcommand{\rel}[1]{\mathit{#1}}
 \newcommand{\us}{\,\textmu s}
 \newcommand{\lean}[1]{{\small\ttfamily\begingroup\def\_{\char`\_\allowbreak}#1\endgroup}}
 \newcommand{\tl}[1]{{\ttfamily\begingroup\def\_{\char`\_\allowbreak}\def\.{.\allowbreak}#1\endgroup}}
@@ -58,6 +63,8 @@
 \twocolumn[{%
 \begin{center}
 {\LARGE\bfseries Single-Rank Linear-Time Certificates for\\[0.25ex] Three-Valued Well-Founded Logic Programs\par}
+\vspace{0.9ex}
+{\large Ground Programs, Safe Datalog with Negation, Win--Move Games and Grounded Argumentation\par}
 \vspace{1.6ex}
 {\large Ember Arlynx\par}
 \vspace{0.3ex}
@@ -107,28 +114,41 @@ contain a false premise whose rank is not larger, or a negated true atom whose r
 rule that no true atom blocks, whose positive premises are not false and have smaller ranks. For
 program~\eqref{eq:example} the ranks
 \[ r(a,b,c,p,q,x,y,z) = (0,1,2,0,0,3,3,4) \]
-pass, and no assignment of ranks passes with other truth values. The contributions are the following.
+pass, and no assignment of ranks passes with other truth values.
+
+Programs are seldom written ground. The rule
+\begin{equation}\label{eq:win}
+\rel{win}(X) \leftarrow \rel{move}(X,Y),\ \neg \rel{win}(Y)
+\end{equation}
+says that a position is won if some move leads to a position that is not. Its meaning is that of its ground instances, of which there
+are $N^2$ over $N$ positions, although a position usually has few moves. A certificate should have the size of the facts
+that matter and not of the instances that could be written down. The weak comparison for false atoms makes this possible. All facts
+that remain underivable even when every negative literal is granted are false together, at one rank, and need not be listed.
+
+The contributions are the following.
 \begin{itemize}
 \item \emph{Exactness.} An interpretation passes the tests with some rank if and only if it is the well-founded
   model. There are programs for which the tests admit only one rank, and that rank uses all $n$ values
   (Section~\ref{sec:single}).
-\item \emph{A certifying solver and linear checkers.} The solver checks a proposal from its evaluation by components
-  and uses a proved reference construction on rejection. With $0<n<2^{32}$ the list checker tests length-$n$ status
-  and rank arrays in one rule scan. The flat format also requires fewer than $2^{32}$ rules and fewer than $2^{32}$
-  literal occurrences (Section~\ref{sec:solver}).
-\item \emph{A linear-size circuit.} For $0<n<2^{32}$ and fewer than $2^{32}$ rules the circuit accepts exactly the
-  model's status bits. A verified function extends accepted flat inputs to satisfying assignments (Section~\ref{sec:circuit}).
+\item \emph{A certifying solver and a linear-time checker.} The solver derives ranks from its own evaluation order and
+  returns only answers that the checker has accepted. The checker is one scan of flat arrays (Section~\ref{sec:solver}).
+\item \emph{Safe Datalog with negation.} The certificate is a finite table of facts with values and ranks. An accepted
+  table determines the well-founded model over every domain $\{0,\dots,N-1\}$ that contains its constants, and a certifying solver
+  produces one for every safe program and database (Section~\ref{sec:datalog}).
+\item \emph{Alternating fixpoints.} The equivalence holds for alternating fixpoints of operators on finite sets that a finite list of rules
+  presents. For win--move games and argumentation frameworks it yields one checker that reads the graph and builds no rules (Section~\ref{sec:alternating}).
+\item \emph{A linear-size constraint system.} The tests compile to $O(n+m+L)$ constraints over 64-bit words for $n$
+  atoms, $m$ rules and $L$ literal occurrences, independently of the number of rounds (Section~\ref{sec:circuit}).
 \end{itemize}
-Section~\ref{sec:proved} states the Lean~4 results~\cite{demoura2021lean4}. The time bound assumes constant-time
-word operations and array access. Section~\ref{sec:cost} compares the scans with two solvers and measures proofs
-of the public model with the ranks as witness.
+Section~\ref{sec:proved} states the results, all of them proved in Lean~4~\cite{demoura2021lean4}, and
+Section~\ref{sec:cost} measures solvers and checkers.
 
 \section{Preliminaries and Well-Founded Semantics}\label{sec:wfs}
 
 \para{Programs and interpretations.} A \emph{normal program} $P$ over a finite set $\At$ of $n$ atoms is a finite
 list of $m$ rules. A rule $\rho$, written $h \leftarrow \Bp(\rho), \neg \Bn(\rho)$, has a head $h \in \At$, a list $\Bp(\rho)$ of positive
 premises, and a list $\Bn(\rho)$ of atoms that occur negated. The number of literal occurrences is
-$L = \sum_\rho (|\Bp(\rho)| + |\Bn(\rho)|)$. Programs are ground, and an atom may depend on itself through negation, so
+$L = \sum_\rho (|\Bp(\rho)| + |\Bn(\rho)|)$. Programs are ground until Section~\ref{sec:datalog}, and an atom may depend on itself through negation, so
 that a program need not be stratified~\cite{apt1988declarative}. An \emph{interpretation} is a pair $(T, F)$ of disjoint
 subsets of $\At$, the true and the false atoms. We write $U = \At \setminus (T \cup F)$ for the undefined atoms and
 $S = \At \setminus F$ for the atoms that are not false. A positive premise $b$ is true if $b \in T$ and false if
@@ -150,16 +170,15 @@ $\G(\{a\}) = \{a, c, x, y, z\}$ and $\G^2(\{a\}) = \{a, c\}$, and a third round 
 $\Ts = \{a, c\}$ and $\Fs = \{b, p, q\}$, and $x$, $y$ and $z$ are undefined.
 
 The original definition~\cite{vangelder1991wfs} builds both sets at once. A set $X$ is \emph{unfounded} with respect to
-$(T, F)$ if every rule for an atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. If $F$ is
-disjoint from $\G(T)$, no atom of $X$ can be the first of $X$ to be derived in $P^T$, so $X$ lies outside $\G(T)$. The set
-$\At \setminus \G(T)$ is itself unfounded, and therefore the greatest such set. The proof of Theorem~\ref{thm:exact} uses only the inclusion for $F=\emptyset$.
-The separate Lean lemma for greatest unfounded sets assumes a well-formed program and $F\cap\G(T)=\emptyset$. The operator
+$(T, F)$ if every rule for an atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. No atom of a set $X$
+that is unfounded with respect to $(T, \emptyset)$ can be the first of $X$ to be derived in $P^T$, so $X$ lies outside
+$\G(T)$. The operator
 \begin{align*}
 W_P(T, F) = \bigl(&\{\, h : \text{a rule for $h$ has a true body in $(T, F)$} \,\},\\
  &\At \setminus \G(T)\bigr)
 \end{align*}
 is iterated from $(T_0, F_0) = (\emptyset, \emptyset)$, and the limit of these \emph{stages} $(T_k, F_k)$ is again
-$(\Ts, \Fs)$.
+$(\Ts, \Fs)$~\cite{vangelder1993alternating}, which is therefore a fixpoint of $W_P$.
 
 \para{Many rounds in one component.} An atom \emph{depends} on the atoms in the bodies of its rules. A chain of negations
 $a_i \leftarrow \neg a_{i-1}$ propagates certainty by two atoms in each round, but evaluating its components in dependency order
@@ -200,7 +219,7 @@ model contains two least fixpoints, and each asks for its own level mapping.
   al.~\cite{lifschitz1995loop} and of Ferrand and Deransart~\cite{ferrand1993proof}. Each atom of $S$ has a rule of $P^T$
   whose positive premises are in $S$ and have smaller level, so that $S \subseteq \G(T)$.
 \end{itemize}
-For the mathematical argument take natural levels. The two-level Lean equivalence uses 64-bit levels on well-formed programs (Result~\ref{res:exact}). An evaluation provides both orders. $\sigma(a)$ is the stage at which $a$ is decided, and $\ell(a)$ is the step at which $a$ is
+An evaluation provides both orders. $\sigma(a)$ is the stage at which $a$ is decided, and $\ell(a)$ is the step at which $a$ is
 derived in $\G(\Ts)$. In program~\eqref{eq:example}, $\sigma$ is $1$ on $a$, $p$ and $q$, $2$ on $b$ and $3$ on $c$, and
 $\ell$ is $1$ on $a$, $x$ and $y$, $2$ on $c$ and $3$ on $z$.
 
@@ -259,8 +278,8 @@ so a head in $T$ by the first part of test~(1), and $\At \setminus \G(T_k) \subs
 because $\G$ is antimonotone.
 
 \emph{The model has a certificate.} Order the decided atoms by the stage $\sigma$ at which they are decided, put all
-undefined atoms after them in the order $\ell$ of their derivation in $\G(\Ts)$, and let
-$r(a)$ be the number of atoms strictly before $a$. Test~(1): a rule with a true body has a true head because the
+undefined atoms after them in the order $\ell$ of their derivation in $\G(\Ts)$, let atoms with equal $\sigma$ or equal $\ell$ tie, and let
+$r(a)$ be the number of atoms strictly before $a$, so that tied atoms have equal rank. Test~(1): a rule with a true body has a true head because the
 model is a fixpoint of $W_P$, and an atom that
 enters $T_k$ is the head of a rule whose body is true in $(T_{k-1}, F_{k-1})$, so that its premises were decided
 before stage $k$. Test~(2): an atom $a$ that enters $F_k$ is not in
@@ -298,37 +317,35 @@ $i + 1 < n$, every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < 
 the only certificate has $r(a_i) = i$ (Result~\ref{res:strict}). The guarded chain~\eqref{eq:guarded} has the same unique
 rank, although it is a single component (Result~\ref{res:rounds}).
 
-\section{Certifying Solver and Flat CSR Checkers}\label{sec:solver}
+\section{Certifying Solver and Linear-Time Checker}\label{sec:solver}
 
-A solver can propose ranks as it computes a model. For the flat representation we require $0<n<2^{32}$,
-$m<2^{32}$ and $L<2^{32}$, and one entry per atom in each status or level array.
+A solver can propose ranks as it computes a model. We store programs and ranks as arrays of 32-bit words and truth values as bytes, and require
+$0<n<2^{32}$, $m<2^{32}$ and $L<2^{32}$.
 
 \para{Evaluation by components.} The proposal routine finds the strongly connected components with Tarjan's
 algorithm~\cite{tarjan1972depth} and evaluates each one after those it depends on, by the alternating fixpoint restricted to that
-component. External premises have their final values by then, possibly undefined. A singleton without a self-edge
-needs only a body scan. With no internal negation, one local round suffices. Each least model
-is computed by the queue algorithm of Dowling and Gallier~\cite{dowling1984linear}. The proposal uses two orders. In each
-round, the atoms that become false form one unfounded set and share a stage, and each atom that becomes true takes the next stage,
+component. External premises have their final values by then, possibly undefined. Each least model
+is computed by the queue algorithm of Dowling and Gallier~\cite{dowling1984linear}. The evaluation already contains both orders.
+In each round, the atoms that become false form one unfounded set and share a stage, and each atom that becomes true takes the next stage,
 in the order of the queue. This is $\sigma$. When a component is finished, the queue of its last overestimate gives
-$\ell$ for its undefined atoms. The solver offsets stages and upper queue positions by the number of atoms in preceding components.
-The benchmark checks both columns against $n$ before sampling.
+$\ell$ for its undefined atoms. Stages and queue positions are offset by the number of atoms in preceding components.
 
 \begin{figure}[t]
 \centering
 \input{figures/buckets}
-\caption{Bucket compression for program~\eqref{eq:example} using the mathematical stages and reduct
-steps of Section~\ref{sec:wfs}. These illustrate the conversion independently of the solver's queue order.
-Each rank counts occupied buckets (grey) to the left.}\label{fig:buckets}
+\caption{Ranks from buckets for program~\eqref{eq:example}, with the stages $\sigma$ and derivation steps $\ell$ of
+Section~\ref{sec:wfs}, which count from one. The rank of an atom is the number of occupied buckets (grey) to the left of its own.}\label{fig:buckets}
 \end{figure}
 
 \para{Ranks from buckets.} Each atom gets the key
 \[ \kappa(a) = \sigma(a) \ \text{if $a$ is decided}, \qquad \kappa(a) = n + \ell(a) \ \text{if $a \in U$}, \]
-which is below $2n$ and places every decided atom before every undefined one. The rank of $a$ is the number of
+which places every decided atom before every undefined one. The solver counts stages and steps from zero, so that both
+columns are below $n$ and every key is below $2n$. The rank of $a$ is the number of
 distinct keys smaller than $\kappa(a)$. Three passes compute it without sorting: mark the bucket of each key in a table of $2n$
 entries, replace each entry by the number of marks before it, and look up each atom (Figure~\ref{fig:buckets}). The
-ranks are below $n$, they satisfy $r(a) < r(b)$ exactly if $\kappa(a) < \kappa(b)$, and they leave no gaps. Strict
-comparisons and ties are therefore both preserved, and every pair of columns $\sigma$ and $\ell$ below $n$ that passes
-the two-column check yields a rank that passes the three tests (Result~\ref{res:ranks}).
+ranks are below $n$ and satisfy $r(a) < r(b)$ exactly if $\kappa(a) < \kappa(b)$. Strict
+comparisons and ties are therefore both preserved, and every pair of columns $\sigma$ and $\ell$ below $n$ that meets the
+conditions of Section~\ref{sec:wfs} yields a rank that passes the three tests (Result~\ref{res:ranks}).
 
 \para{Certifying by checking.} The solver returns its answer only after the checker has accepted it. Its graph
 traversal and its queues are thus outside the trusted argument, since an error in them could only produce a
@@ -337,9 +354,8 @@ definitions of $W_P$ and of $\G(\Ts)$ directly and is proved to pass the check. 
 certificate for every well-formed program, and nothing for a malformed one (Result~\ref{res:solver}).
 
 \para{Data layout.} The program is stored in compressed sparse row (CSR) form: an array of $m$ heads, and for positive and negative
-premises each an array of $m + 1$ offsets and an array of atoms. All entries are 32-bit words. The truth values are
-bytes, and the ranks are 32-bit words. The checker first tests that the arrays have the lengths that belong together and that the
-offsets start at zero, do not decrease and end at the length of the premise arrays.
+premises each an array of $m + 1$ offsets and an array of atoms. The checker first tests
+that the arrays have the lengths that belong together and that the offsets start at zero, do not decrease and end at the length of the premise arrays.
 
 \para{One scan.} Tests~(1) and~(3) ask, for an atom, whether \emph{some} rule supports it. Closure and
 test~(2) ask something of \emph{every} rule. Boolean marks on the atoms record that a support has appeared, so the
@@ -350,35 +366,180 @@ is refused if an atom is out of range, if a body is true and its head is not, or
 blocked. Each atom has two marks, which the third and the fifth Boolean set for the head of the rule. A final pass over the atoms
 refuses an invalid truth value, a rank that is not below $n$, a true atom without both marks, and an undefined atom without the second.
 
-The scan visits each rule and each literal occurrence once. The scan over lists of rules keeps a single mark per atom, set by the third or the fifth Boolean as the
-truth value of the head requires. On arrays of length $n$ with $0 < n < 2^{32}$ it makes exactly $2n + m + L$ loop iterations: one for each mark initialized, each rule, each literal and each atom of the final pass. This is $33$ for
-program~\eqref{eq:example}. The list profile counts zero if this header check fails (Result~\ref{res:checker}).
-With constant-time word operations, array access and in-place updates to the marks, both scans take
-$O(n+m+L)$ time. The Lean theorem counts visits in the list implementation.
+The scan visits each rule and each literal occurrence once. For the formulation over lists of rules, which needs a single mark per atom, we prove an exact count of
+$2n + m + L$ loop iterations: one for each mark initialized, each rule, each literal and each atom of the final pass
+(Result~\ref{res:checker}). This is $33$ for program~\eqref{eq:example}. With constant-time word operations, array access and
+in-place updates, the time is $O(n+m+L)$, whatever the number of rounds that a solver needed.
 
-\para{Two and three columns.} The same scan checks two formats with more columns. The \emph{two-level} format keeps
-$\sigma$ and $\ell$ apart. The \emph{three-level} format splits $\sigma$ further into a stage and a derivation step, which
-are compared lexicographically among true atoms, and places the false atoms of a stage after its true atoms, so that a
-negated true atom of the same stage may block. For valid flat inputs all three formats admit certificates exactly for the well-founded model
-(Result~\ref{res:checker}), and one rank is the smallest of them.
+\section{Safe Datalog with Negation}\label{sec:datalog}
 
-\section{Linear-Size Zero-Knowledge Circuits}\label{sec:circuit}
+\para{Clauses and groundings.} A \emph{schema} gives each of finitely many relations an arity. A \emph{clause}
+\[ h \leftarrow b_1, \dots, b_k, \neg c_1, \dots, \neg c_l \]
+is built from atoms whose arguments are variables or constants, and constants are natural numbers. It is \emph{safe} if every variable of $h$ and of the $c_j$ occurs
+in some $b_i$. A \emph{database} $D$ is a finite list of facts, which are atoms without variables. We call the pair of a program $P$ and
+$D$ well formed if every clause is safe and every atom and fact has the arity of its relation. Let $N$ exceed every constant
+of $P$ and $D$. The \emph{Herbrand base} $H_N$ consists of all facts with arguments in $\{0,\dots,N-1\}$, and the \emph{full
+grounding} $G_N$ is the program over $H_N$ with the facts of $D$ and every instance of every clause under a substitution of values below $N$ for its
+variables. The well-founded model of $(P, D)$ over $N$ is that of $G_N$.
 
-A circuit that recomputes the model round by round contains a copy of the program for every round. A circuit that checks a certificate
-contains one. The three tests are conjunctions over atoms, rules and literals of conditions that
-mention a bounded number of truth values and ranks, with two exceptions. A conjunction over the body of a rule
-is as long as the body, and becomes a chain with one new word and one constraint per literal. The choice of a
-supporting rule ranges over all rules, and the circuit leaves that choice to the prover: the atom states the index of a
-rule, and a table lookup returns what the circuit has established about that rule.
+The base has $\sum_R N^{\mathrm{arity}(R)}$ facts and a clause with $v$ variables has $N^v$ instances. For
+rule~\eqref{eq:win} on the four positions $0,\dots,3$ with the moves $1 \to 0$, $2 \to 3$ and $3 \to 2$, these are $20$ facts and
+$16$ instances, and three of the instances have a move that exists (Figure~\ref{fig:envelope}).
+
+\para{The positive envelope.} Most of a full grounding is about facts that nobody could derive. Delete every negative literal from the
+clauses. This grants each negation, so the remaining positive program derives at least every fact that is true or undefined in the
+model. Let $A$ be any set of facts that contains $D$ and is closed under this positive program. If $h \notin A$, then
+every instance with head $h$ has a positive premise outside $A$, because otherwise closure would put $h$ into $A$. So
+$H_N \setminus A$ is an unfounded set, whatever the values inside $A$ are, and all its facts are false at the first stage. In terms
+of Definition~\ref{def:cert} they can share the rank $0$, since test~(2) compares a false atom with a false positive premise by $\le$. A
+client that knows $A$ therefore needs no entry for any fact outside it.
+
+\begin{figure}[t]
+\centering
+\input{figures/envelope}
+\caption{Rule~\eqref{eq:win} on four positions. Each cell is a fact of the Herbrand base. The six cells with a number are the
+table $A$ and show the rank. Facts in white cells are true and those in hatched cells undefined. The fourteen grey cells are outside the envelope and
+false.}\label{fig:envelope}
+\end{figure}
+
+\begin{dfn}[table certificate]\label{def:table}
+Let $(P, D)$ be well formed. A \emph{table certificate} is a strictly ordered list $A$ of facts, with one truth value and one rank per row, such
+that the following hold.
+\begin{enumerate}[label=(\alph*),leftmargin=2.1em]
+\item Every fact of $D$ is in $A$, and for every clause and every substitution that maps all its positive premises into $A$, the
+  instance of its head is in $A$.
+\item The values and ranks form a single-rank certificate for the \emph{active program} $\Act$. Its atoms are the rows of $A$. Its
+  rules are the facts of $D$ and the instances of clauses under the substitutions of~(a), without the negated facts that are not in $A$.
+\end{enumerate}
+\end{dfn}
+
+Safety makes this a finite and local condition. A substitution that sends the positive premises into $A$ is fixed on every
+variable of the clause, so the active rules are the results of joins over the table, and no domain is mentioned. In the example
+the table has the three moves and $\rel{win}(1)$, $\rel{win}(2)$ and $\rel{win}(3)$. The active rules are the moves and
+\begin{align*}
+\rel{win}(1) &\leftarrow \rel{move}(1,0), & \rel{win}(2) &\leftarrow \rel{move}(2,3), \neg \rel{win}(3),\\
+&& \rel{win}(3) &\leftarrow \rel{move}(3,2), \neg \rel{win}(2).
+\end{align*}
+The first has lost its literal $\neg\rel{win}(0)$, since $\rel{win}(0)$ is not in the table and hence false. The moves and
+$\rel{win}(1)$ are true, $\rel{win}(2)$ and $\rel{win}(3)$ are undefined, and the ranks $0$ for the moves and $1$ for the others pass.
+
+\begin{thm}[table certificates]\label{thm:table}
+Let $(P, D)$ be well formed and let $N$ exceed every constant of $P$ and $D$. An assignment of truth values to all facts is the
+well-founded model over $N$, with facts outside $H_N$ false, if and only if some table certificate with entries below $N$ has these values on its rows
+and all other facts are false.
+\end{thm}
+
+\emph{A table certificate gives the model.} We extend it to a single-rank certificate for $G_N$ and apply
+Theorem~\ref{thm:exact}. Facts outside $A$ become false with rank $0$. If there are any, every rank in the table is raised by one,
+which keeps the ranks below $|H_N|$. Consider an instance in $G_N$. If a positive premise is outside $A$, it is false with rank $0$. The
+body is then not true, which is all that closure asks, and if the head is false the instance meets test~(2), whatever rank the head has. By~(a) this covers every instance whose head is outside $A$. In the remaining
+case the instance is a rule of $\Act$, up to negated facts outside $A$. These are false and strictly earlier than every
+row of the table, so they satisfy the conditions of test~(1) on negated atoms, they are not true as test~(3) requires, and they block nothing. The three tests on $\Act$ therefore give the
+three tests on $G_N$, where the supports of true and undefined facts are those of $\Act$.
+
+\emph{The model has a table certificate.} Take for $A$ the least closed set, which the positive program derives from $D$. Its
+entries are constants of $P$ and $D$. By Theorem~\ref{thm:exact} the well-founded model of $\Act$ has ranks, and by the first part its values
+are those of the model over $N$. \qed
+
+\smallskip
+The table does not mention $N$. The same certificate thus determines the model over all sufficiently large domains, and these models agree on
+true and on undefined facts (Result~\ref{res:datalog}). The checker does not require $A$ to be least. A larger closed table is accepted as well, and only the
+solver undertakes to produce the least one.
+
+\para{Checking.} The checker tests arities, safety and the strict order of the rows, computes the joins of the
+clauses against the table, maps each instance to row numbers, and checks the three tests on the resulting rules by scans as in Section~\ref{sec:solver}. A join whose
+head is not in the table is refused at this point, so that~(a) needs no separate pass. For the joins the table
+is hashed by relation and by relation and first column, and row numbers are found in a third hash table that is filled in row
+order. A body of the form $R(u,v), Q(v,w)$ with distinct variables runs as a single loop with one bucket probe per
+row of $R$. The definitions that the proofs refer to use a balanced search tree and general joins. The compiled code is proved to return the same
+list of active rules, with the same order and multiplicity (Result~\ref{res:joins}). Hash probes have expected constant cost. For a fixed program the expected time is therefore linear
+in the size of $D$ and $A$ and the number of partial matches that the joins visit in the given literal order.
+
+\para{Solving.} The certifying solver starts from the deduplicated database and adds the heads of all joins until nothing
+changes. This takes at most as many steps as there are facts over the constants of $P$ and $D$, and yields the least closed table. It then builds
+$\Act$, runs the solver by components on it, and returns the table with values and ranks after the check has accepted
+them. Ranks are 32-bit words when the proposal is accepted, and natural numbers from the direct construction otherwise.
+An answer exists for every well-formed pair and for no other (Result~\ref{res:datalog-solver}).
+
+\section{Alternating Fixpoints, Games and Argumentation}\label{sec:alternating}
+
+\para{Operators with a finite presentation.} The well-founded model depends on the rules of a
+program only through the operator whose least fixpoint is $\G(J)$. Approximation fixpoint
+theory~\cite{denecker2000approximations,fitting2002fixpoint} takes such two-argument operators on lattices as its starting point and obtains the well-founded
+fixpoint from an antimonotone stable operator. We treat the case of a finite set with an operator given by rules. Let $\Phi$ map a guess $J$ and a set $I$ of
+derived atoms to a set of atoms. A ground program $P$ \emph{presents} $\Phi$ if $a \in \Phi_J(I)$ holds exactly if some rule of $P$ has head $a$, positive
+premises in $I$, and no negated atom in $J$. Then $\Phi$ is monotone in $I$ and antimonotone in $J$. Let
+$g(J)$ be the least fixpoint of $\Phi_J$.
+
+\begin{thm}[presented operators]\label{thm:alternating}
+Let $P$ be a ground program over $\At$ that presents $\Phi$. The map $g$ is antimonotone, $g^2$ is monotone, and $(T, F)$ has a single-rank
+certificate for $P$ if and only if $T$ is the least fixpoint of $g^2$ and $F = \At \setminus g(T)$.
+\end{thm}
+
+The proof identifies $\Phi_J$ with the consequence operator of the reduct $P^J$, whose least fixpoint is unique, so that $g = \G$. The use of the theorem is
+in the other direction. If $\Phi$ comes from a structure that is not a program, one can write down a presentation,
+simplify the three tests for it, and check them on the structure itself. The presentation then occurs in the proof and nowhere in the
+computation. We do this for two classical cases.
+
+\para{Win--move games.} Two players alternate in moving a token along the edges of a finite directed graph, and a player who cannot move
+loses. The set $\{\,v : \text{some successor of $v$ is not in $J$}\,\}$ is presented by the rules $v \leftarrow \neg w$ for the edges $v \to w$. Its
+alternating fixpoint gives the won positions as true, the lost ones as false and the drawn ones as undefined~\cite{vangelder1991wfs}. These rules have no positive premises and a single negative
+one, and Definition~\ref{def:cert} becomes a condition on each vertex.
+\begin{itemize}
+\item A won position has a lost successor of smaller rank.
+\item All successors of a lost position are won and have smaller rank.
+\item No successor of a drawn position is lost, and at least one is not won.
+\end{itemize}
+Closure, that a position with a lost successor is won, follows from the last two conditions. The third does not mention ranks, since only positive premises order undefined atoms.
+
+\begin{figure}[t]
+\centering
+\input{figures/arena}
+\caption{One graph read in two ways, with the ranks that pass in both. In the game an arrow is a move and the player who cannot move
+loses. In the framework an arrow points to an attacker. Won positions are the rejected
+arguments and lost positions the accepted ones.}\label{fig:arena}
+\end{figure}
+
+\para{Grounded argumentation.} An argumentation framework~\cite{dung1995acceptability} is a finite set of arguments with an attack
+relation. A set $S$ defends $a$ if every attacker of $a$ is attacked by a member of $S$, and the \emph{grounded extension} is the least fixpoint of the map $\Delta$ that takes $S$ to the arguments it
+defends. Let $g(J)$ be the set of arguments with no attacker in $J$, presented by one rule per argument, $a \leftarrow \neg b_1, \dots, \neg b_k$
+with the attackers of $a$. Then $g^2 = \Delta$, so the true atoms are the grounded extension, the \emph{accepted} arguments. The false atoms are the arguments that it attacks, the \emph{rejected}
+ones, and the others are \emph{undecided}. The tests become the following.
+\begin{itemize}
+\item All attackers of an accepted argument are rejected and have smaller rank.
+\item A rejected argument has an accepted attacker of smaller rank.
+\item No attacker of an undecided argument is accepted, and at least one is not rejected.
+\end{itemize}
+These are the conditions for the game, with \emph{rejected} for \emph{won} and \emph{accepted} for \emph{lost}. If the edges of the game lead
+from an argument to its attackers, one certificate serves both readings (Figure~\ref{fig:arena}).
+
+\para{One checker for both.} The graph is stored in CSR form, with the successors or the attackers of each vertex in one row. The scan
+reads each row once and keeps the Booleans that the three conditions ask for. The rows of an accepted input together hold exactly the stored edges, so the time is linear in vertices and edges, and no rule is built. Labels are accepted with some ranks if
+and only if they are those of the game, or of the grounded semantics (Result~\ref{res:graphs}).
+
+\para{Certificates for one position.} The labels above cover the whole graph. Thapa certifies the draw of a single
+position $q$ by ranked sets of won and lost positions and a set $Z \ni q$ disjoint from them, in which every
+position has a successor in $Z$ and all successors outside $Z$ are among the won ones~\cite{thapa2026causal}. Such a certificate exists for $q$ if and
+only if $q$ is drawn in the model that our labels describe (Result~\ref{res:graphs}).
+
+\section{A Linear-Size Constraint System}\label{sec:circuit}
+
+The certificate also turns a fixpoint into a statement of bounded depth: the model is the only interpretation for which ranks \emph{exist}
+that pass a conjunction of local tests. We make this precise by a system of Boolean constraints
+whose size is linear in the program. A system that recomputes the model round by round contains a copy of the program for every round, and a system that checks a certificate
+contains one. Each test mentions a bounded number of truth values and ranks, with two exceptions. A conjunction over the body of a rule
+becomes a chain with one new word and one constraint per literal. The choice of a
+supporting rule ranges over all rules, and the system leaves it to the assignment: the atom states the index of a
+rule, and a table lookup returns what has been established about that rule.
 
 \para{Constraint systems.} An assignment gives a 64-bit value to each of a fixed number of words. A linear
 form is the exclusive-or of a constant and of words shifted by constants. An \emph{AND constraint} states
 $A \wedge B = C$ bitwise for three linear forms. A \emph{lookup} states that a pair of linear forms is an address
 and the entry at that address in a table, and the table is itself a range of words of the assignment. Some words
-are designated as the \emph{public input}. A public input is \emph{satisfiable} if an assignment agrees with it on
+are designated as the \emph{input}. An input is \emph{satisfiable} if an assignment agrees with it on
 those words and satisfies every constraint.
 
-\para{Layout.} Each atom has ten words: its two status bits, $t$ and $f$, which are the public input; its rank;
+\para{Layout.} Each atom has ten words: its two status bits, $t$ and $f$, which are the input; its rank;
 a word for the range check $r(a) < n$; two masks derived from the status bits; and two rule indices with the two
 table entries read at them. Each rule has two bits, $v_1$ and $v_3$, which claim that the rule is a support in
 the sense of test~(1) and of test~(3), and one table entry that packs its head with the two bits. Each literal
@@ -387,8 +548,7 @@ occurrence has the auxiliary words of its comparisons and one bit that says whet
 \para{Comparisons.} For words $x$, $y$ and a third word $c$, the AND constraint
 \[ (x \oplus y) \wedge \bigl(y \oplus (c \ll 1)\bigr) \;=\; c \oplus (c \ll 1) \]
 holds exactly if $c$ is the word of borrows of the subtraction $x - y$, and then the highest bit of $c$ is $1$
-exactly if $x < y$ as unsigned numbers. A comparison ``$<$'' is one such borrow word, defined by this constraint, whose highest bit enters
-the constraints that depend on it. For ``$\le$'' the operands are exchanged and the bit is negated. A positive premise has three
+exactly if $x < y$ as unsigned numbers. For ``$\le$'' the operands are exchanged and the bit is negated. A positive premise has three
 comparisons, one for each test. A negated atom has one, $r(c) < r(a)$, which serves both support and blocking.
 
 \para{The tests as constraints.} For a rule, the constraints force $v_1 = 1$ to imply that every positive premise
@@ -402,35 +562,29 @@ meets the second condition, since its support for test~(1) is a support for test
 
 \para{Size.} Let $L^{+}$ and $L^{-}$ be the numbers of positive and negative literal
 occurrences and $M$ the length of the lookup table, which for $m < 2^{32}$ is the least power of two that is at least $\max(m, 2)$.
-Write $D=\max(M-m,0)$ for the number of padding entries. The emitted system has
+The system has
 \begin{align*}
 & 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
-& 11n + 6m + 11L^{+} + 8L^{-} + D \ \text{AND constraints}
+& 11n + 6m + 11L^{+} + 8L^{-} + (M-m) \ \text{AND constraints}
 \end{align*}
 and $2n$ lookups into one table of $M$ entries (Result~\ref{res:size}). For
 program~\eqref{eq:example}, with $L^{+} = 5$ and $L^{-} = 4$, these are 159 words, 223 AND constraints and 16
-lookups. The two-level circuit has the same number of words and $2n$ fewer AND constraints: identifying the two levels frees one word
-per atom, which the single-rank circuit spends on the range check of its rank. Appendix~\ref{app:measure} attributes the terms.
+lookups. Appendix~\ref{app:measure} attributes the terms.
 
-\para{Checking against unrolling.} On the guarded chain for $n>0$ the certificate changes the order of growth. An explicit unrolling of the
+\para{Checking against unrolling.} On the guarded chain the certificate changes the order of growth. An explicit unrolling of the
 alternating fixpoint has two reduct layers per round, and a layer has one gate for each literal, rule and atom.
 One consequence step already saturates each reduct of this program, so no layer has to be repeated. With
-$\lfloor n/2 \rfloor + 1$ rounds the unrolling has between $5n^2$ and $18n^2$ Boolean gates, while the certificate circuit has between
-$26n$ and $39n$ words (Result~\ref{res:size}).
+$\lfloor n/2 \rfloor + 1$ rounds the unrolling has between $5n^2$ and $18n^2$ Boolean gates, while the certificate system has between
+$26n$ and $39n$ words (Result~\ref{res:size}). At $n = 4{,}096$ these are 83,931,138 gates and 114,697 words.
 
-\para{Both directions, constructively.} Assume $0<n<2^{32}$, in-range rule atoms and $m<2^{32}$. A public input is satisfiable if and only if it is the status vector of the
-well-founded model. For arrays of $n$ truth values and $n$ natural ranks, an assignment that satisfies the system and carries these
-ranks exists if and only if the list checker of Section~\ref{sec:solver} accepts them (Result~\ref{res:circuit}). From a satisfying
+\para{Both directions, with a witness function.} Let $P$ be a ground program with $0<n<2^{32}$ and $m<2^{32}$ whose rules use only its atoms. An input is
+satisfiable if and only if it is the status vector of the well-founded model. For given truth values and natural ranks, a satisfying assignment that carries them
+exists if and only if the checker over lists of rules accepts them (Result~\ref{res:circuit}). From a satisfying
 assignment one reads the rank words. Conversely, a certificate determines the borrow words, the rule bits and the
-blocking bits, and the scan finds a supporting rule for each atom that needs one. The function that computes the assignment
-from an accepted flat certificate is part of the development, and its output is proved to satisfy the system.
+blocking bits, and the scan finds a supporting rule for each atom that needs one. A function in the
+development computes this assignment from an accepted flat certificate, and its output is proved to satisfy the system.
 
-\para{Zero-knowledge proofs.} A proof system for this constraint language turns the assignment into a proof about the public
-statement ``this is the well-founded model of $P$'', with the program and the status vector public and the ranks and all
-auxiliary words as the witness. The witness theorem applies to certificates accepted by the flat scan.
-The Lean results concern the relation and its witnesses. They do not prove properties of the Rust proof system,
-its serialization or the compiler. Section~\ref{sec:cost} reports the experiment.
-
+\input{tab-status}
 \section{Formal Results}\label{sec:proved}
 
 \input{results}

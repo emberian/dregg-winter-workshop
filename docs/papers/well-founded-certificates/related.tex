@@ -2,44 +2,50 @@
 sets~\cite{vangelder1991wfs}, and Van Gelder gives the alternating fixpoint~\cite{vangelder1993alternating}, which
 for a finite ground program takes a number of steps at most proportional to the number of atoms times the number
 of atom occurrences~\cite{lonc2001computing}. Faster
-algorithms exist for classes of programs~\cite{berman1995faster,lonc2001computing,brass2001transformation}. A recent
-solver that combines choices with well-founded evaluation computes an alternating fixpoint for each resolution of the
-choices that its SAT solver proposes, and learns clauses from the resolutions it rejects~\cite{eiter2026satwfs}. Any of
-these procedures can propose a certificate, and the checker does not depend on which one did.
+algorithms exist for classes of programs~\cite{berman1995faster,lonc2001computing,brass2001transformation}, and a recent solver combines
+well-founded evaluation with choices made by a SAT solver~\cite{eiter2026satwfs}. Any of
+these procedures can propose a certificate, and the checker does not depend on which one did. Systems for answer set
+programming instantiate rules only over atoms that are possibly derivable~\cite{kaufmann2016grounding}. The envelope of
+Section~\ref{sec:datalog} is the simplest such set. What we add is the proof that any closed table can be checked without
+trust in the grounder and determines the model of the full grounding.
 
 \para{Level mappings.} The two level conditions are known, each with an extremal clause. Test~(2) and the second half of test~(1) are
 conditions (WFii) and (WFi) of Hitzler and Wendt, with the same strict and weak comparisons, and their Theorem~5.2 states that the well-founded model is the
-\emph{greatest} model that meets them~\cite{hitzler2005uniform}. Undefined
-atoms carry no level there. In the other direction, Lemma~3 of Lifschitz, McCain, Przymusinski and St\"ark
+\emph{greatest} model that meets them~\cite{hitzler2005uniform}. In the other direction, Lemma~3 of Lifschitz, McCain, Przymusinski and St\"ark
 characterizes the well-founded model as the \emph{least} pair of sets that is closed under the rules and admits a level
-mapping on the atoms that are not false, strictly decreasing along positive premises~\cite{lifschitz1995loop}.
-Its conditions are the first half of test~(1) and test~(3) extended to all atoms that are not false. Hitzler
-and Wendt remark that the two characterizations are complementary. The same conditions are
-bottom-up and top-down closure in the proof method of Ferrand and Deransart, who
-prove with them that a specification includes the model~\cite{ferrand1993proof}, and Drabent restates that method with level
+mapping on the atoms that are not false, strictly decreasing along positive premises~\cite{lifschitz1995loop}. Hitzler
+and Wendt remark that the two characterizations are complementary. Ferrand and Deransart use the same conditions to
+prove that a specification includes the model~\cite{ferrand1993proof}, and Drabent restates their method with level
 mappings~\cite{drabent2025systematic}. Each characterization bounds the model from one side, and its extremal clause is not a test on the rules. The conjunction
 bounds it from both sides and needs neither clause. New here, to our knowledge, are the conjunction as an exact test, its
-form on one rank in $\{0, \dots, n-1\}$, and the tightness of that range. For stable models, a model is stable exactly if its true atoms have a level
+form on one rank in $\{0, \dots, n-1\}$, and the tightness of that range. A model is stable exactly if its true atoms have a level
 ranking that decreases along the positive premises of a supporting rule~\cite{niemela2008difference}, a characterization that Hitzler and Wendt
 attribute to Fages~\cite{fages1994consistency}.
 
-\para{Certificates and justifications.} Thapa gives certificates for the won, lost and drawn positions of a
-win-move game, and reaches programs through a compilation of a fixed program and a database into such a
-game~\cite{thapa2026causal}. Won and lost positions share one strict rank. A draw at $q$ is certified by ranked sets $W^{+}$ and $W^{-}$ of won and lost positions together with a set $Z$
-that contains $q$ and is disjoint from both, such that every position in $Z$ has at least one successor in $Z$ and all its successors outside $Z$ are in $W^{+}$. A game has no positive recursion, so its draws need no
-rank. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
-Justifications explain why an atom has its truth
+\para{Verified Datalog.} Benzaken, Contejean and Dumbrava verify inference engines for positive and stratified Datalog in
+Coq~\cite{benzaken2017certifying}. Tantow, Gerlach, Mennicke and Kr\"otzsch
+verify in Lean~4 the checking of proof trees and of ordered proof graphs for positive Datalog with variables~\cite{tantow2025datalog}. They name
+negation as future work, stratified or under a general semantics for normal programs, and observe that certificate
+checkers for stratified Datalog did not yet exist. They also point out the difficulty, that a proof of a negated fact has to refer to all facts of a certain shape. The table
+certificate does this through closure: one pass over the joins shows that everything outside the table is false. The checker of
+Section~\ref{sec:datalog} covers safe Datalog with negation through recursion, of which stratified programs are a special case. A proof
+graph can justify a single derived fact, while our certificate is always for a whole model.
+
+\para{Games and argumentation.} Thapa gives certificates for the won, lost and drawn positions of a
+win--move game, and reaches programs through a compilation of a fixed program and a database into such a
+game~\cite{thapa2026causal}. Our checker accepts a labeling of the whole game, and Result~\ref{res:graphs} relates the two notions of a draw. A game has no
+positive recursion, so its draws need no rank. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
+Dung introduced the grounded extension and related it to the well-founded semantics~\cite{dung1995acceptability}. Caminada and Dunne
+number the accepted and rejected arguments of an admissible labeling by alternating maxima and minima along attacks, and call the labeling strongly admissible if all
+numbers are finite. The grounded labeling is the largest strongly admissible
+one~\cite{caminada2019strong}. The tests of Section~\ref{sec:alternating} accept any numbering that decreases in the same places, and the test for undecided
+arguments replaces the maximality.
+
+\para{Certificates and justifications.} Justifications explain why an atom has its truth
 value~\cite{pontelli2009justifications} and have been developed into a semantic
 framework~\cite{denecker2015justifications}. Proof formats for answer set solvers certify
-inconsistency under the stable model semantics~\cite{alviano2019aspdrupe}. A concurrent preprint on incremental
+inconsistency under the stable model semantics~\cite{alviano2019aspdrupe}, and verified checkers of solver output are standard
+for propositional satisfiability~\cite{cruzfilipe2017rat}. A concurrent preprint on incremental
 well-founded evaluation describes levels on true atoms along positive premises and unranked witnesses for false
 atoms, and its mechanized verifier recomputes the model on the affected atoms~\cite{xsi2026proofcarrying}. Conditions of that form are also met by $x$ true and $y$ false for
 $x \leftarrow \neg y$, $y \leftarrow \neg x$, which test~(2) refuses by its strict comparison.
-
-\para{Verified checkers.} Verified checkers of solver output are standard
-for propositional satisfiability~\cite{cruzfilipe2017rat}. For Datalog, Tantow, Gerlach, Mennicke and Kr\"otzsch
-verify in Lean~4 the checking of proof trees and of ordered proof graphs, whose array index is a rank on derived
-facts~\cite{tantow2025datalog}. Their fragment is positive Datalog with variables, and they name negation as
-future work. The checkers of this paper cover negation through recursion and all three truth values, for ground
-programs. The verified certifying solver, the flat checkers, and the two-sided theorem for the circuit with its
-witness function are contributions of this paper.
