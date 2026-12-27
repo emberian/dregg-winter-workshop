@@ -367,9 +367,11 @@ export type ClaimsEnded = { deposit: string; batch: string; owner: string; lampo
 /** How long the proof of a venue's batch took its maker, and of how many orders it was. */
 export type VenueProof = { orders: number; lanes: number; micros: number; bytes: number };
 export type AgentLetter = { from: string; words: string[]; fee: string };
+/** The beacon trees whose revealed secrets supply an agent’s episode draws (`solana-squared-runtime/src/beacon.rs`). */
+export type AgentBeacon = { depth: number; roots: string[]; holders?: number[][] };
 /** An agent that nobody has the key of (`solana-squared-node/src/agent.rs`, `shown`). `next` is what anybody can do now to have it go on. */
 export type Agent = { address: string; terms: string; episodes: string; memory: string[]; treasury: string; held: string; reserve: string; spent: string; epoch_cap: string; epoch: string; epoch_slots: string; spent_epoch: string;
-  least_fee: string; bounty: string; room: number; words: number; lapse: string; inbox: AgentLetter[]; next: "cut" | "crank" | "pass" | null; wake_at: string | null;
+  least_fee: string; bounty: string; room: number; words: number; lapse: string; inbox: AgentLetter[]; next: "cut" | "crank" | "pass" | null; draw_slot?: string | null; beacon?: AgentBeacon; wake_at: string | null;
   dues: { to: string; lamports: string; way: "here" | "above" | "letter" | "call"; words: number[] | null; ask: { episode: string; place: string } | null; last_slot: string }[];
   /** The assets beside lamports that its terms name, the payments of them that wait, and the keys that it promises under. A node from before these has none of the three. */
   asset_treasury?: { asset: string; treasury: string; spent: string; reserve: string; epoch_cap: string; held: string }[];

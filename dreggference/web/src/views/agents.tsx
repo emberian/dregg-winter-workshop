@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Read an agent’s limits, write a public letter, run an episode and collect payments.
 import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
-import { type Agent, type AgentAct, type AgentLetter, U64 } from "../../wallet-ext/src/node";
-import { agentProof } from "../lib/agent_proof";
+import { type Agent, type AgentAct, type AgentBeacon, type AgentLetter, U64 } from "../../wallet-ext/src/node";
+import { agentProof, describeAgentBeacon } from "../lib/agent_proof";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, short, size, sol, some, units } from "../format";
 import type { Session } from "../session";
@@ -171,22 +171,45 @@ function EpochBudget(p: { agent: Agent; asset: string; balance: Balance; pool: s
   </div>;
 }
 
-function Circuit(p: { a: Agent }) {
+function Circuit(p: { a: Agent; proved: boolean; settled: boolean | undefined; networkBeacon: AgentBeacon | undefined }) {
   const kind = () => {
     const m = p.a.mind;
-    return m.is === "reflex" ? "Rules run by each node" : m.name === "letters" ? "Letter model with a proof" : "Custom program with a proof";
+    if (m.is === "reflex") return p.proved ? "Rules proved in the batch proof" : "Rules run by each node";
+    return m.name === "letters" ? "Letter model with a proof" : "Custom program with a proof";
   };
+  const beacon = createMemo(() => describeAgentBeacon(p.a.beacon, p.networkBeacon));
+  const proofSummary = () => !p.a.last
+    ? "None reported"
+    : p.a.last.proof_bytes
+      ? size(p.a.last.proof_bytes)
+      : p.proved && p.a.mind.is === "reflex"
+        ? p.settled === true
+          ? "Checked inside the batch proof"
+          : p.settled === false
+            ? "Waiting for batch settlement"
+            : "Settlement height unavailable"
+        : "None reported";
   return <Panel title="Decision circuit">
     <Facts of={[
       ["Running", kind()],
       ["Next change", p.a.next_mind ? "Eligible from slot " + p.a.next_mind.from_slot : "None scheduled"],
-      ["Last episode proof", p.a.last?.proof_bytes ? size(p.a.last.proof_bytes) : "None reported"],
+      ["Last episode proof", proofSummary()],
       ["Self-optimization", "No measurements reported"],
+      ...(beacon() ? [
+        ["Episode beacon", beacon()!.rootsLabel] as [string, JSX.Element],
+        ["Beacon root holders", beacon()!.holdersLabel] as [string, JSX.Element],
+      ] : []),
     ]} />
     <p class="fine">No one holds a spending key. The agent can schedule a new program. Its spending limits still apply.</p>
+    <Show when={beacon()?.singleRootWarning}>{w => <p class="fine">{w()}</p>}</Show>
+    <Show when={beacon()?.multiRootNote}>{n => <p class="fine">{n()}</p>}</Show>
     <details><summary>Program identifiers</summary>
       <Facts of={[["Active", <Copy text={p.a.mind.digest} what="active mind digest" />]]} />
       <Show when={p.a.next_mind}>{m => <Copy text={m().mind} what="scheduled mind digest" />}</Show>
+      <Show when={beacon()}>{b => <Facts of={b().roots.map((r, i) => [
+        b().holders?.[i] ? `Beacon root ${i} (node reports seats ${b().holders![i]!.map(s => "#" + s).join(", ")})` : `Beacon root ${i}`,
+        <Copy text={r} what={`beacon root ${i}`} />,
+      ] as [string, JSX.Element])} />}</Show>
     </details>
   </Panel>;
 }
@@ -211,7 +234,7 @@ function Bindings(p: { a: Agent }) {
   </Panel>;
 }
 
-function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | undefined }) {
+function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | undefined; proved?: boolean | undefined; settled?: boolean | undefined }) {
   const e = () => p.episode;
   const action = (x: AgentAct) => {
     switch (x.is) {
@@ -228,7 +251,7 @@ function EpisodeLog(p: { episode: NonNullable<Agent["last"]>; pool: string | und
   return <>
     <ol>
       <li>{e().woke ? "Scheduled wake-up" : "Inbox closed"} with {some(e().letters.length, "letter")}.</li>
-      <li>The episode used the draw for the slot after the inbox closed. {e().proof_bytes ? "The node reports a " + size(e().proof_bytes) + " proof." : "No separate proof was reported."}</li>
+      <li>The episode used the draw for the slot after the inbox closed. {e().proof_bytes ? "The node reports a " + size(e().proof_bytes) + " proof." : p.proved ? (p.settled === true ? "Solana checked this episode inside the settled batch proof." : p.settled === false ? "Waiting for Solana to settle this episode’s batch proof." : "Solana checks this agent’s moves inside the batch proof; settlement height is unavailable.") : "No separate proof was reported."}</li>
       <li>Terms applied. {count(e().done.length)} accepted, {count(e().refused.length)} blocked.</li>
     </ol>
     <For each={[true, false]}>{approved =>
@@ -362,7 +385,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
       </Panel>
       <div class="stack">
         <Panel title="Next episode">{now()}</Panel>
-        <Circuit a={a()} />
+        <Circuit a={a()} proved={proved()} settled={settled()} networkBeacon={chain.agentBeacon?.()} />
       </div>
     </div>
     <div class="columns found">
@@ -375,7 +398,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
       <Bindings a={a()} />
     </div>
     <Show when={last()}>{e => <Panel title={`Episode ${e().episode}`} side={<small>Keeper reward {sol(e().reward)}</small>}>
-      <EpisodeLog episode={e()} pool={pool()} />
+      <EpisodeLog episode={e()} pool={pool()} proved={proved()} settled={settled()} />
       <Show when={e().letters.length}>
         <Letters of={e().letters} me={mine()} became={answers(e().letters, e().done, e().refused, e().proof_bytes ? e().places : undefined)} />
       </Show>
@@ -414,13 +437,15 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
             ...(m.name === "letters" && a().memory.length >= 2 ? [["Letters read", a().memory[0]!], ["Accepted by model", a().memory[1]!]] as [string, string][] : []),
             ...(last()?.proof_bytes ? [["Last proof", size(last()!.proof_bytes)] as [string, string]] : []),
           ]} />
-        </> : <><p class="note">Every node runs these rules. A grant request starts with 1.</p>
+        </> : <><p class="note">{proved() ? "Solana checks these rules inside the batch proof. A grant request starts with 1." : "Every node runs these rules. A grant request starts with 1."}</p>
           <ul class="rows-plain"><For each={m.rules}>{r => <li>{r.tag === null ? "On waking" : `First word ${r.tag}`} ({Math.round(r.odds / 2.56)}%) {r.does.join(", ")}.</li>}</For></ul></>; })()}</div>
       <div class="text">
         <p>For a mind with one answer per prompt, the same letters and block draw give the same outcome. The supplied model has this property if its proof system is sound. A custom model may allow several answers.</p>
         <div class="theorem-chips">
           <TheoremChip name="reserve_never_touched" path="panzk/lean/PanZk/Zkvm/SovereignAgent.lean" />
           <TheoremChip name="episode_output_unique" path="panzk/lean/PanZk/Zkvm/SovereignAgent.lean" />
+          <TheoremChip name="agentBook_sound" path="panzk/lean/PanZk/Zkvm/SovereignBook/Sound.lean" />
+          <TheoremChip name="draws_unique" path="panzk/lean/PanZk/Zkvm/SovereignReflex.lean" />
           <TheoremChip name="net_has_one_thought" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
           <TheoremChip name="net_thinks" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
         </div>

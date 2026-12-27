@@ -58,3 +58,68 @@ test("agent settlement requires one policy for that account on a proof vault", a
   assert.equal(has({ ...row, l1Proved: false }), false);
   assert.equal(agentProof({ venueProofs: [row] }, key), false);
 });
+
+test("agent beacon summary computes quorum from holders, names node attribution, and flags single-root trust", async () => {
+  const { describeAgentBeacon, parseAgentBeacon } = await import("../src/lib/agent_proof.ts");
+  const r = n => n.toString(16).padStart(64, "0");
+  const committeeBeacon = {
+    depth: 22,
+    roots: [1, 2, 3, 4, 5, 6].map(r),
+    holders: [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+  };
+  const fourSeat = describeAgentBeacon({ depth: 22, roots: committeeBeacon.roots }, committeeBeacon);
+  assert.ok(fourSeat);
+  assert.equal(fourSeat.matchesNetwork, true);
+  assert.equal(fourSeat.lastCutSlot, (1n << 22n) - 2n);
+  assert.match(fourSeat.rootsLabel, /^6 roots \(depth 22,/);
+  assert.match(fourSeat.holdersLabel, /4 seats.*#0, #1, #2, #3.*6 trees, according to this node/);
+  assert.equal(fourSeat.singleRootWarning, undefined);
+  assert.match(fourSeat.multiRootNote ?? "", /According to this node, any 3 of the 4 seats open every slot/i);
+  assert.match(fourSeat.multiRootNote ?? "", /one machine dealt all seeds at setup/i);
+
+  // G2 negative controls: same seat/tree/min-len counts, but failing the actual set-cover/no-omniscient-seat property.
+  const seatZeroInAll = {
+    ...committeeBeacon,
+    holders: [[0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 1, 2, 3]],
+  };
+  assert.equal(describeAgentBeacon({ depth: 22, roots: committeeBeacon.roots }, seatZeroInAll)?.multiRootNote, undefined);
+
+  const dupSingleton = {
+    ...committeeBeacon,
+    holders: [[0, 0], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+  };
+  assert.equal(describeAgentBeacon({ depth: 22, roots: committeeBeacon.roots }, dupSingleton)?.multiRootNote, undefined);
+
+  const loneHolder = {
+    ...committeeBeacon,
+    holders: [[0], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]],
+  };
+  assert.equal(describeAgentBeacon({ depth: 22, roots: committeeBeacon.roots }, loneHolder)?.multiRootNote, undefined);
+
+  const singleNet = { depth: 14, roots: [r(9)], holders: [[0]] };
+  const single = describeAgentBeacon({ depth: 14, roots: [r(9)] }, singleNet);
+  assert.ok(single);
+  assert.equal(single.matchesNetwork, true);
+  assert.match(single.rootsLabel, /^1 root \(depth 14,/);
+  assert.match(single.holdersLabel, /seat #0.*according to this node/);
+  assert.match(single.singleRootWarning ?? "", /one root.*knows every future draw beforehand/i);
+
+  const ext = describeAgentBeacon({ depth: 14, roots: [r(77)] }, committeeBeacon);
+  assert.ok(ext);
+  assert.equal(ext.matchesNetwork, false);
+  assert.match(ext.holdersLabel, /External beacon/);
+  assert.match(ext.singleRootWarning ?? "", /one root/);
+
+  assert.equal(parseAgentBeacon({ depth: 0, roots: [r(1)] }), undefined);
+  assert.equal(parseAgentBeacon({ depth: 33, roots: [r(1)] }), undefined);
+  assert.equal(parseAgentBeacon({ depth: 14, roots: [] }), undefined);
+  assert.equal(parseAgentBeacon({ depth: 14, roots: ["not-hex"] }), undefined);
+  assert.equal(parseAgentBeacon({ depth: 14, roots: [r(1)], holders: [[0], [1]] }), undefined);
+});
+
+test("protocol_actions agent_create validates Cut 2 Terms with asks and beacon", async () => {
+  const { checkProtocolActions } = await import("./protocol-actions.mjs");
+  const failed = [];
+  checkProtocolActions((name, ok, why) => { if (!ok) failed.push(`${name}: ${why}`); });
+  assert.deepEqual(failed, []);
+});

@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { agentProof } from "../src/lib/agent_proof.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -376,8 +377,16 @@ try {
 
   // --- 6. Live Keyless SovereignAgent (#/apps) ---
   await page.goto(`${siteUrl}/#/apps`);
-  const agents = net.agents ? await fetchJson(nodeUrl + "/agents") : [];
-  const liveAgents = agents.filter(a => a.mind?.is === "brain" && a.mind.name === "letters" && BigInt(a.treasury) > 0n);
+  const stateForAgent = net.agents ? await fetchJson(nodeUrl + "/state") : null;
+  const agents = stateForAgent?.agents ?? (net.agents ? await fetchJson(nodeUrl + "/agents") : []);
+  const isProofNet = stateForAgent?.l1Proved === true || net.settledBy === "proof";
+  const fundedAgents = agents.filter(a => BigInt(a.treasury) > 0n);
+  const liveAgents = isProofNet
+    ? fundedAgents.filter(a => a.mind?.is === "reflex" && a.mind.rules?.some(r => r.tag === "1" && r.odds === 256) && agentProof(stateForAgent, a.address))
+    : fundedAgents.filter(a => a.mind?.is === "brain" && a.mind.name === "letters");
+  if (net.agents && isProofNet && liveAgents.length === 0) {
+    throw new Error("proof network advertises agents=true without a funded l1_proof reflex grant agent");
+  }
   await page.getByRole("heading", {level: 1, name: "Apps"}).waitFor();
   if (Array.isArray(liveAgents) && liveAgents.length > 0) {
     const selected = liveAgents[0];
