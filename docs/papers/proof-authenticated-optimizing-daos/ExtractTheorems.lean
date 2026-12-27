@@ -4,6 +4,7 @@ import Lean
 import PanZk.Bushel.Meta
 import PanZk.ZkLean.KernelConsistencyBook
 import PanZk.ZkLean.HolographicEnv
+import PanZk.ZkLean.ShardedReceiver
 import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.AgileVerifierConsistency
 import PanZk.ZkLean.AgileVerifierChain
@@ -64,6 +65,9 @@ def targets : Array (String × Name × Name) := #[
   ("LoopFrontRun", `PanZk.ZkLean.AutonomousBountyLoop, `PanZk.ZkLean.AutonomousBountyLoop.proof_names_one_finder),
   ("NoSecond", `PanZk.ZkLean.AutonomousBountyLoop, `PanZk.ZkLean.AutonomousBountyLoop.no_second_prize),
   ("Receiver", `PanZk.ZkLean.HolographicEnv, `PanZk.ZkLean.HolographicEnv.receiver_sound),
+  ("ShardReceiver", `PanZk.ZkLean.ShardedReceiver, `PanZk.ZkLean.HolographicEnv.sharded_receiver_sound),
+  ("ShardExample", `PanZk.ZkLean.ShardedReceiver, `PanZk.ZkLean.HolographicEnv.Shards.Control.nonvacuous),
+  ("ShardRefusal", `PanZk.ZkLean.ShardedReceiver, `PanZk.ZkLean.HolographicEnv.Shards.Control.refusal),
   ("Cycle", `PanZk.ZkLean.ReflectiveSkewRatchet, `PanZk.ZkLean.ReflectiveSkewRatchet.cyclic_level_refused),
   ("Typed", `PanZk.ZkLean.KernelConsistencyBook, `PanZk.ZkLean.KernelConsistencyBook.AcceptedRun.typed),
   ("False", `PanZk.ZkLean.KernelConsistencyBook, `PanZk.ZkLean.KernelConsistencyBook.run_not_false),
