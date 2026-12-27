@@ -18,6 +18,7 @@
   pdfauthor={Ember Arlynx},
   pdfsubject={26 December 2026}]{hyperref}
 \input{figures/preamble}
+\input{source-id}
 \input{tab-time}
 \input{tab-size}
 \input{tab-proof}
@@ -111,16 +112,16 @@ pass, and no assignment of ranks passes with other truth values. The contributio
 \item \emph{Exactness.} An interpretation passes the tests with some rank if and only if it is the well-founded
   model. There are programs for which the tests admit only one rank, and that rank uses all $n$ values
   (Section~\ref{sec:single}).
-\item \emph{A certifying solver and linear checkers.} The solver evaluates the program by components, reads the ranks off its
-  own evaluation order, and returns an accepted certificate for every well-formed program. The checker scans flat arrays of
-  32-bit words once (Section~\ref{sec:solver}).
-\item \emph{A linear-size circuit.} The tests compile to a constraint system over 64-bit words that is satisfiable
-  exactly for the well-founded model. A certificate determines a satisfying assignment, and a verified program computes
-  it, so that a zero-knowledge proof can take the place of the ranks (Section~\ref{sec:circuit}).
+\item \emph{A certifying solver and linear checkers.} The solver checks a proposal from its evaluation by components
+  and uses a proved reference construction on rejection. With $0<n<2^{32}$ the list checker tests length-$n$ status
+  and rank arrays in one rule scan. The flat format also requires fewer than $2^{32}$ rules and fewer than $2^{32}$
+  literal occurrences (Section~\ref{sec:solver}).
+\item \emph{A linear-size circuit.} For $0<n<2^{32}$ and fewer than $2^{32}$ rules the circuit accepts exactly the
+  model's status bits. A verified function extends accepted flat inputs to satisfying assignments (Section~\ref{sec:circuit}).
 \end{itemize}
-All formal results are machine-checked in Lean~4~\cite{demoura2021lean4} and collected in Section~\ref{sec:proved}. On a
-single component of 4,096 atoms, checking takes 0.33\,ms where solving takes 428\,ms, and the zero-knowledge proof is
-verified in 14\,ms (Section~\ref{sec:cost}).
+Section~\ref{sec:proved} states the Lean~4 results~\cite{demoura2021lean4}. The time bound assumes constant-time
+word operations and array access. Section~\ref{sec:cost} compares the scans with two solvers and measures proofs
+of the public model with the ranks as witness.
 
 \section{Preliminaries and Well-Founded Semantics}\label{sec:wfs}
 
@@ -151,8 +152,8 @@ $\Ts = \{a, c\}$ and $\Fs = \{b, p, q\}$, and $x$, $y$ and $z$ are undefined.
 The original definition~\cite{vangelder1991wfs} builds both sets at once. A set $X$ is \emph{unfounded} with respect to
 $(T, F)$ if every rule for an atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. If $F$ is
 disjoint from $\G(T)$, no atom of $X$ can be the first of $X$ to be derived in $P^T$, so $X$ lies outside $\G(T)$. The set
-$\At \setminus \G(T)$ is itself unfounded, and therefore the greatest such set. The proof of Theorem~\ref{thm:exact} uses the case
-$F = \emptyset$. The operator
+$\At \setminus \G(T)$ is itself unfounded, and therefore the greatest such set. The proof of Theorem~\ref{thm:exact} uses only the inclusion for $F=\emptyset$.
+The separate Lean lemma for greatest unfounded sets assumes a well-formed program and $F\cap\G(T)=\emptyset$. The operator
 \begin{align*}
 W_P(T, F) = \bigl(&\{\, h : \text{a rule for $h$ has a true body in $(T, F)$} \,\},\\
  &\At \setminus \G(T)\bigr)
@@ -162,7 +163,7 @@ $(\Ts, \Fs)$.
 
 \para{Many rounds in one component.} An atom \emph{depends} on the atoms in the bodies of its rules. A chain of negations
 $a_i \leftarrow \neg a_{i-1}$ propagates certainty by two atoms in each round, but evaluating its components in dependency order
-decides each atom once. The \emph{guarded chain} closes that shortcut. For atoms $a_0, \dots, a_{n-1}$ it has the rules
+decides each atom once. The \emph{guarded chain} closes that shortcut. For $n>0$ atoms $a_0, \dots, a_{n-1}$ it has the rules
 \begin{equation}\label{eq:guarded}
 \begin{array}{@{}l@{\quad}l@{\qquad}l@{}}
 a_0 \leftarrow a_0. & a_0 \leftarrow a_{n-1}, a_0. & \\
@@ -199,7 +200,7 @@ model contains two least fixpoints, and each asks for its own level mapping.
   al.~\cite{lifschitz1995loop} and of Ferrand and Deransart~\cite{ferrand1993proof}. Each atom of $S$ has a rule of $P^T$
   whose positive premises are in $S$ and have smaller level, so that $S \subseteq \G(T)$.
 \end{itemize}
-An evaluation provides both: $\sigma(a)$ is the stage at which $a$ is decided, and $\ell(a)$ is the step at which $a$ is
+For the mathematical argument take natural levels. The two-level Lean equivalence uses 64-bit levels on well-formed programs (Result~\ref{res:exact}). An evaluation provides both orders. $\sigma(a)$ is the stage at which $a$ is decided, and $\ell(a)$ is the step at which $a$ is
 derived in $\G(\Ts)$. In program~\eqref{eq:example}, $\sigma$ is $1$ on $a$, $p$ and $q$, $2$ on $b$ and $3$ on $c$, and
 $\ell$ is $1$ on $a$, $x$ and $y$, $2$ on $c$ and $3$ on $z$.
 
@@ -275,8 +276,8 @@ and precedes every undefined atom, or undefined with a smaller $\ell$. \qed
 arrow is a positive dependency, a dashed arrow a negative one. On the positive cycle, true or undefined atoms need
 strictly descending positive premises, which a cycle does not have, while false atoms pass with equal ranks. On the
 negative cycle, a true atom and a false atom would each need the other to be earlier, while the undefined pair passes without a
-comparison between $x$ and $y$, because in the reduct by the true atoms both rules are facts. Only the rule for $z$ bounds a rank here:
-$z \leftarrow x, c$ needs $r(x) < r(z)$.}\label{fig:cycles}
+comparison between $x$ and $y$, because in the reduct by the true atoms both rules are facts. In the full program, however,
+$z \leftarrow x,c$ needs both $r(x)<r(z)$ and $r(c)<r(z)$.}\label{fig:cycles}
 \end{figure}
 
 \para{The role of each comparison.} Figure~\ref{fig:cycles} shows the tests on the two cycles of
@@ -286,37 +287,38 @@ strictness in tests~(1) and~(2) refuses both stable models~\cite{gelfond1988stab
 needs the other earlier. Test~(3) makes ``undefined'' a claim that has to be supported. Without it, the program
 $p \leftarrow p$ passes with $p$ undefined.
 
-Without the ranks, the tests say that an atom is true, false or undefined as the bodies of its rules are, which makes the
+For program~\eqref{eq:example}, dropping the ranks leaves the requirement that an atom is true, false or undefined as the bodies of its rules are, which makes the
 interpretation a fixpoint of Fitting's three-valued operator~\cite{fitting1985kripke}. Among the $3^8$ interpretations of program~\eqref{eq:example}, enumeration finds
 nine of those: $p$ and $q$ both true, both false or both undefined, combined with $(x, y, z)$ true, false, true, or false,
 true, false, or all undefined. With the ranks, one of the nine remains (Result~\ref{res:example}).
 
-\para{Tightness of the range.} A fixed-width encoding needs $\lceil \log_2 n \rceil$ bits per atom, and no smaller range
-suffices for these tests. For $n > 0$, in the program with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$ for
+\para{Tightness of the range.} For $n>0$ a fixed-width encoding needs $\lceil \log_2 n \rceil$ bits per atom, and no smaller range
+suffices for these tests. In the program with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$ for
 $i + 1 < n$, every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < r(a_{n-1})$. Since ranks are below $n$,
 the only certificate has $r(a_i) = i$ (Result~\ref{res:strict}). The guarded chain~\eqref{eq:guarded} has the same unique
 rank, although it is a single component (Result~\ref{res:rounds}).
 
 \section{Certifying Solver and Flat CSR Checkers}\label{sec:solver}
 
-The proof of Theorem~\ref{thm:exact} reads the rank off an evaluation order. A solver that records when it decides each
-atom has therefore already done the work of certifying, and what remains is to turn its records into ranks and to check
-them.
+A solver can propose ranks as it computes a model. For the flat representation we require $0<n<2^{32}$,
+$m<2^{32}$ and $L<2^{32}$, and one entry per atom in each status or level array.
 
-\para{Evaluation by components.} The solver finds the strongly connected components with Tarjan's
+\para{Evaluation by components.} The proposal routine finds the strongly connected components with Tarjan's
 algorithm~\cite{tarjan1972depth} and evaluates each one after those it depends on, by the alternating fixpoint restricted to that
-component. The premises outside the component are decided by then and are replaced by their truth values. Each least model
-is computed by the queue algorithm of Dowling and Gallier~\cite{dowling1984linear}. The solver keeps two records. In each
+component. External premises have their final values by then, possibly undefined. A singleton without a self-edge
+needs only a body scan. With no internal negation, one local round suffices. Each least model
+is computed by the queue algorithm of Dowling and Gallier~\cite{dowling1984linear}. The proposal uses two orders. In each
 round, the atoms that become false form one unfounded set and share a stage, and each atom that becomes true takes the next stage,
 in the order of the queue. This is $\sigma$. When a component is finished, the queue of its last overestimate gives
-$\ell$ for its undefined atoms. Stages and queue positions are offset by the sizes of the components already evaluated, so both are below~$n$.
+$\ell$ for its undefined atoms. The solver offsets stages and upper queue positions by the number of atoms in preceding components.
+The benchmark checks both columns against $n$ before sampling.
 
 \begin{figure}[t]
 \centering
 \input{figures/buckets}
-\caption{Ranks for program~\eqref{eq:example}. The key of a decided atom is its stage $\sigma$, and that of an undefined
-atom is $n + \ell$ with $n = 8$. Occupied buckets are grey. The rank of a key is the number of occupied buckets to its
-left, so atoms with equal keys share a rank.}\label{fig:buckets}
+\caption{Bucket compression for program~\eqref{eq:example} using the mathematical stages and reduct
+steps of Section~\ref{sec:wfs}. These illustrate the conversion independently of the solver's queue order.
+Each rank counts occupied buckets (grey) to the left.}\label{fig:buckets}
 \end{figure}
 
 \para{Ranks from buckets.} Each atom gets the key
@@ -350,13 +352,14 @@ refuses an invalid truth value, a rank that is not below $n$, a true atom withou
 
 The scan visits each rule and each literal occurrence once. The scan over lists of rules keeps a single mark per atom, set by the third or the fifth Boolean as the
 truth value of the head requires. On arrays of length $n$ with $0 < n < 2^{32}$ it makes exactly $2n + m + L$ loop iterations: one for each mark initialized, each rule, each literal and each atom of the final pass. This is $33$ for
-program~\eqref{eq:example}. The scan accepts exactly the certificates of Definition~\ref{def:cert}, on every input
-(Result~\ref{res:checker}).
+program~\eqref{eq:example}. The list profile counts zero if this header check fails (Result~\ref{res:checker}).
+With constant-time word operations, array access and in-place updates to the marks, both scans take
+$O(n+m+L)$ time. The Lean theorem counts visits in the list implementation.
 
 \para{Two and three columns.} The same scan checks two formats with more columns. The \emph{two-level} format keeps
 $\sigma$ and $\ell$ apart. The \emph{three-level} format splits $\sigma$ further into a stage and a derivation step, which
 are compared lexicographically among true atoms, and places the false atoms of a stage after its true atoms, so that a
-negated true atom of the same stage may block. All three formats accept exactly the well-founded models
+negated true atom of the same stage may block. For valid flat inputs all three formats admit certificates exactly for the well-founded model
 (Result~\ref{res:checker}), and one rank is the smallest of them.
 
 \section{Linear-Size Zero-Knowledge Circuits}\label{sec:circuit}
@@ -401,30 +404,31 @@ meets the second condition, since its support for test~(1) is a support for test
 occurrences and $M$ the length of the lookup table, which for $m < 2^{32}$ is the least power of two that is at least $\max(m, 2)$. The emitted system has
 \begin{align*}
 & 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
-& 11n + 6m + 11L^{+} + 8L^{-} + (M - m) \ \text{AND constraints}
+& 11n + 6m + 11L^{+} + 8L^{-} + \max(M-m,0) \ \text{AND constraints}
 \end{align*}
 and $2n$ lookups into one table of $M$ entries (Result~\ref{res:size}). For
 program~\eqref{eq:example}, with $L^{+} = 5$ and $L^{-} = 4$, these are 159 words, 223 AND constraints and 16
 lookups. The two-level circuit has the same number of words and $2n$ fewer AND constraints: identifying the two levels frees one word
 per atom, which the single-rank circuit spends on the range check of its rank. Appendix~\ref{app:measure} attributes the terms.
 
-\para{Checking against unrolling.} On the guarded chain the certificate changes the order of growth. An explicit unrolling of the
+\para{Checking against unrolling.} On the guarded chain for $n>0$ the certificate changes the order of growth. An explicit unrolling of the
 alternating fixpoint has two reduct layers per round, and a layer has one gate for each literal, rule and atom.
 One consequence step already saturates each reduct of this program, so no layer has to be repeated. With
 $\lfloor n/2 \rfloor + 1$ rounds the unrolling has between $5n^2$ and $18n^2$ Boolean gates, while the certificate circuit has between
 $26n$ and $39n$ words (Result~\ref{res:size}).
 
-\para{Both directions, constructively.} Let $P$ be well formed with $m < 2^{32}$. A public input is satisfiable if and only if it is the status vector of the
-well-founded model. For any $n$ truth values and $n$ ranks, an assignment that satisfies the system and carries these
-ranks exists if and only if the checker of Section~\ref{sec:solver} accepts them (Result~\ref{res:circuit}). From a satisfying
+\para{Both directions, constructively.} Assume $0<n<2^{32}$, in-range rule atoms and $m<2^{32}$. A public input is satisfiable if and only if it is the status vector of the
+well-founded model. For arrays of $n$ truth values and $n$ natural ranks, an assignment that satisfies the system and carries these
+ranks exists if and only if the list checker of Section~\ref{sec:solver} accepts them (Result~\ref{res:circuit}). From a satisfying
 assignment one reads the rank words. Conversely, a certificate determines the borrow words, the rule bits and the
 blocking bits, and the scan finds a supporting rule for each atom that needs one. The function that computes the assignment
-from an accepted certificate is part of the development, and its output is proved to satisfy the system.
+from an accepted flat certificate is part of the development, and its output is proved to satisfy the system.
 
 \para{Zero-knowledge proofs.} A proof system for this constraint language turns the assignment into a proof about the public
 statement ``this is the well-founded model of $P$'', with the program and the status vector public and the ranks and all
-auxiliary words as the witness. A prover that computes the assignment with the verified function always has a
-valid witness, and by the theorem no witness exists for any other status vector. Section~\ref{sec:cost} measures such proofs.
+auxiliary words as the witness. The witness theorem applies to certificates accepted by the flat scan.
+The Lean results concern the relation and its witnesses. They do not prove properties of the Rust proof system,
+its serialization or the compiler. Section~\ref{sec:cost} reports the experiment.
 
 \section{Formal Results}\label{sec:proved}
 

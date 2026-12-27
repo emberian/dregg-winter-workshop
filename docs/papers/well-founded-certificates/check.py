@@ -320,7 +320,29 @@ def appendix(record):
     return "\n".join(chunks) + "\n"
 
 
+def revision():
+    """Identify a clean source snapshot, or retain the revision carried by the archive."""
+    if STANDALONE:
+        rev = (ROOT / "REVISION").read_text().strip()
+    else:
+        repo = ROOT.parents[2]
+        rev = run(["git", "rev-parse", "HEAD"], repo).strip()
+        paths = [ROOT, *proof_files(), repo / "LICENSE", repo / "dsig-v2/crates/dsig-slab/examples/wfs_single_rank.rs"]
+        require(not run(["git", "diff", "--name-only", rev, "--", *paths], repo),
+                "commit changes to the paper or its sources before stamping the archive")
+    require(re.fullmatch("[0-9a-f]{40}", rev), "invalid source revision")
+    return rev
+
+
 def typeset(out):
+    version = re.search(r'^version = "(\d+\.\d+\.\d+)"$', (ROOT / "lakefile.toml").read_text(), re.M)[1]
+    rev = revision()
+    (out / "REVISION").write_text(rev + "\n")
+    (out / "source-id.tex").write_text(f"\\newcommand{{\\SourceRevision}}{{{rev}}}\n"
+                                       f"\\newcommand{{\\PaperVersion}}{{{version}}}\n")
+    if STANDALONE and (ROOT / "source-id.tex").exists():
+        require((ROOT / "source-id.tex").read_bytes() == (out / "source-id.tex").read_bytes(),
+                "archive version or revision changed")
     for path in paper_sources():
         dest = out / path.relative_to(ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -351,13 +373,13 @@ def typeset(out):
 def paper_sources():
     yield ROOT / "main.tex"
     for pattern in ["*.tex", "*.bib", "*.bst", "*.sty", "figures/*.tex"]:
-        yield from (p for p in sorted(ROOT.glob(pattern)) if p.name not in ("main.tex", "theorems.tex"))
+        yield from (p for p in sorted(ROOT.glob(pattern)) if p.name not in ("main.tex", "theorems.tex", "source-id.tex"))
 
 
 def bundle(out, path):
     files = {p.relative_to(ROOT).as_posix(): p.read_bytes() for p in (
         *paper_sources(), ROOT / "ExtractTheorems.lean", ROOT / "check.py", ROOT / "README.md",
-        ROOT / "lean-toolchain", *(p for p in sorted(BENCH.rglob("*")) if p.is_file()
+        ROOT / "lean-toolchain", *(p for p in sorted(BENCH.glob("*")) if p.is_file()
             and p.suffix in {".txt", ".csv", ".md", ".lean", ".py", ".in"}))}
     files.update({p.relative_to(LEAN).as_posix(): p.read_bytes() for p in proof_files()})
     files["LICENSE"] = ((ROOT if STANDALONE else ROOT.parents[2]) / "LICENSE").read_bytes()
@@ -365,7 +387,7 @@ def bundle(out, path):
     if not STANDALONE:
         lake = lake.split("[[require]]")[0] + '[[lean_lib]]\nname = "Dsig"\n'
     files["lakefile.toml"] = lake.encode()
-    for name in ["theorems.json", "theorems.tex", "main.pdf"]:
+    for name in ["theorems.json", "theorems.tex", "main.pdf", "REVISION", "source-id.tex"]:
         files[name] = (out / name).read_bytes()
     files["SHA256SUMS"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                                   for name, data in sorted(files.items())).encode()

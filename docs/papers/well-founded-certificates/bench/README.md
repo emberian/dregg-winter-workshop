@@ -1,19 +1,33 @@
 # Well-founded certificates on flat programs
 
-From this directory run `python3 run.py --output results --cpu 25 --perf`
-on Linux with the pinned Lean 4.37.1 toolchain, Lake and Python 3. Choose a
-CPU in your affinity mask and a fresh output directory. Omit `--perf` if user
-hardware events are unavailable. The quick smoke test is `python3 run.py
---quick --output smoke`. To reuse a native binary built in the paper directory,
-pass `--binary ../.lake/build/bin/wfs-bench`.
+Use Python 3.9+, Lean 4.37.1 and Lake. A quick run from this directory is
+`python3 run.py --quick --output smoke`. For a new combined run build both
+executables first, then run the following from the repository root on Linux.
+Choose an allowed CPU, an idle machine with access to the perf events, and a
+fresh output directory.
 
-The archived timing and counter runs used logical CPU 25 of dregg-burst-3.
-Its idle fraction in a two-second /proc/stat sample immediately before selection
-was 0.954. It was a shared host. The one-minute load average at timing start
-was 32.30 on 48 logical CPUs. See environment.txt for all three readings.
-For a strict load cutoff, pass `--max-load 2`. This checks the one-minute
-average at the start, after the timings and after the counters. This run
-was above that cutoff.
+```sh
+paper=docs/papers/well-founded-certificates
+(cd "$paper" && lake build wfs-bench)
+cargo build --locked --profile measure -p dsig-slab --example wfs_single_rank
+python3 "$paper/bench/run.py" --cpu 1 --max-load 2 --perf --output results \
+  --binary "$paper/.lake/build/bin/wfs-bench" \
+  --slab-binary target/measure/examples/wfs_single_rank
+```
+
+The earlier records shipped here use separate Lean and Rust runs. Their
+machine details and thread counts are in environment.txt and slab.txt.
+The combined protocol below uses one machine for both.
+
+The UTC start time names the run. The driver pins itself and its children to
+one logical CPU. It checks the one-minute system load at each phase boundary
+and samples it every two seconds. If any reading reaches the cutoff, the
+driver leaves no completed run record. The JSON in `environment.txt` binds
+the hardware, binaries, driver, phase readings and all output hashes.
+If measuring prebuilt binaries away from the build tree, pass
+`--lean-version FILE` containing the output of `lean --version` from the
+benchmark build and `--rust-version FILE` for the output of `rustc --version`. Without the repository, omit `--slab-binary` to reproduce
+only the Lean portion. Omitting `--perf` skips the hardware counts.
 
 ## What each measurement includes
 
@@ -21,8 +35,7 @@ Every family is converted to CSR and round-tripped before timing. The encoded
 truth values are 0 for undefined, 1 for true and 2 for false. All three checkers
 run the same verified scan with different predicates and column counts.
 They validate offsets, lengths, atom references, status codes and support.
-At each size a fresh SCC trace supplies the columns. No timing uses prepared
-levels. The one-rank, dual and triple scans and the independent whole-program
+At each size a fresh SCC trace supplies the columns. Checks and bucket timings use those precomputed columns. The one-rank, dual and triple scans and the whole-program
 solver must agree before sampling. Changing the first status must fail.
 
 | Column | Native Lean computation |
@@ -92,18 +105,15 @@ of 373,041 decisions each.
 
 ## Native Slab proofs
 
-From the repository root run the following commands. The exported files
-are temporary. Only measurements and their input hashes are tracked.
-
-```sh
-(cd docs/papers/well-founded-certificates && lake build wfs-bench)
-docs/papers/well-founded-certificates/.lake/build/bin/wfs-bench --export wfs-cases
-DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo run --locked --profile measure -p dsig-slab --example wfs_single_rank -- wfs-cases
-```
-
-slab.csv holds one prove and verify call per fixture. slab.txt names the
-profile, timing boundaries, check desk ticket and SHA-256 hashes for
-the emitted SLBC descriptor, public words and complete assignment.
+The driver exports the Lean cases into a fresh directory and passes it to
+the Rust example with DSIG_THREADS and RAYON_NUM_THREADS both set to 1.
+The example uses Everyday80, Offchain and deterministic coins for the
+public synthetic programs. `slab.csv` holds one prove and verify call per
+fixture, in order, including cold initialization in the first case.
+The measurements exclude file access, descriptor decoding, witness checks
+and proof encoding and decoding. Proof bytes include the entire serialization.
+`slab.txt` records the SHA-256 hashes of the descriptors, public words and
+complete assignments.
 The example checks the assignment, verifies rejection of an out-of-range
 rank, serializes the proof and verifies a fresh decoding of those bytes.
 The paper checker rebuilds the exports and compares all twelve hashes.

@@ -1,11 +1,13 @@
 The evaluation asks how the cost of a check compares with the cost of solving, what it adds to a solver to emit the
 certificate, and what a zero-knowledge proof of the same statement costs.
 
-\para{Setting.} The solver, the rank generation and the checkers are compiled Lean~4 (version 4.37.1) and run on one pinned core
+\para{Setting.} The archived measurements use two runs. The Lean run,
+\texttt{WFS-20261227T002440Z}, exceeded a one-minute load cutoff of 2.
+The solver, the rank generation and the checkers are compiled Lean~4 (version 4.37.1) and run on one pinned core
 of a shared 48-processor AMD EPYC-Milan server under Linux. That core was idle for 95.4\% of the two seconds before the run, and the
-one-minute load average of the server was between 27 and 32 during it. Each time is the median of seven samples taken in rotation, and a sample is the
-mean over a batch sized to last about 5\,ms, or a single call if that takes longer. Hardware counters were read in separate batches. The proofs were made with four threads on an Intel Core i9-12900,
-one run per case.
+one-minute load average of the server was between 26.97 and 32.31 at the three readings. Each time is the median of seven samples taken in rotation, and a sample is the
+mean over a batch sized to last about 5\,ms, or a single call if that takes longer. Hardware counters were read in separate batches. The separate Rust run used four threads on an Intel Core i9-12900, one proof per case.
+The different machines and the load preclude a controlled comparison between scans and proofs.
 
 \para{Programs.} A \emph{chain} is the fact $a_0$ with the rules $a_i \leftarrow \neg a_{i-1}$. A \emph{cycle} is the
 positive ring $a_i \leftarrow a_{(i+1) \bmod n}$, one unfounded set. The \emph{guarded chain} is program~\eqref{eq:guarded}. A
@@ -31,7 +33,8 @@ Program & $n$ & $m$ & $L$ & SCCs & Rounds & One rank & Two & Three & Whole & By 
 \end{table*}
 
 \para{Checking against solving.} Table~\ref{tab:time} gives the times. Decomposition into components removes the
-quadratic growth from the chain and the mixed programs, whose components are settled in a few rounds each. On the guarded
+quadratic growth from the chain and the mixed programs. In the latter $c_0$ and $d_0$ form a cycle,
+but the component containing them settles in a few rounds. On the guarded
 chain there is nothing to decompose. The solver's time grows by a factor of 16 from 1,024 to 4,096 atoms and reaches
 428\,ms, while the check of the same program grows by a factor of four and takes 326\,\textmu s
 (Figure~\ref{fig:growth}). At 4,096 atoms the check is faster by a
@@ -85,12 +88,13 @@ Program & $n$ & Words & AND & (ms) & (ms) & (kB) \\
 \end{tabular}
 \end{table}
 
-\para{Zero-knowledge proofs.} The proofs of Table~\ref{tab:proof} are made with the hash-based proof system \texttt{dsig-slab} of the
-same repository, in its hiding mode and at the parameters that target an error of $2^{-80}$ against $2^{40}$ quantum queries and $2^{-104}$ against $2^{64}$
-classical ones. The assignments come from the verified witness function. At 4,096 atoms a proof takes 153 to 396\,ms to make and 14.0 to 14.4\,ms to
-verify. From 1,024 to 4,096 atoms the circuit grows by a factor of four, the time to verify by a factor of 1.7 to 2.2, and the proof by a factor of 1.6.
-A recipient who may see the ranks checks them directly, in 0.33\,ms and from 6\,kB of packed ranks. The proof serves a recipient who
-may not, or a larger proof in which this statement is one part.
+\para{Proof experiment.} The Rust example uses \texttt{dsig-slab} in hiding mode with the
+\texttt{Everyday80} profile and \texttt{Offchain} destination. It checks each exported assignment, checks that
+setting the first rank to $n$ fails, and verifies a proof decoded from its serialized bytes.
+The times exclude witness preparation, input checks and serialization. The first case includes cold initialization.
+The benchmark uses fixed coins on these public synthetic examples. It measures cost and tests interoperability.
+It gives no experimental evidence of privacy. For comparison, sending 4,096 packed 12-bit ranks takes
+6,144 bytes if the recipient may see them.
 
 \para{Exhaustive comparison on two atoms.} There are 32 rules over two atoms whose body is a set of positive premises
 and a set of negated atoms, and 41,449 programs with at most four of them. For every such program and each of

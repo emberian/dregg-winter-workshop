@@ -1,9 +1,9 @@
-The sources are identified by the SHA-256 digest
+The companion archive for version \PaperVersion{} contains the sources of this article and the measurement records. The Lean timings come from \texttt{WFS-20261227T002440Z}. The Rust sample was recorded separately. The Lean timings come from \texttt{WFS-20261227T002440Z}. The Rust sample was recorded separately. Its \texttt{REVISION} file identifies the source commit of the development repository
+\url{https://github.com/emberian/dregg-winter-workshop}.
+\begin{center}\small\texttt{\SourceRevision}\end{center}
+The SHA-256 digest of the 29 Lean modules, toolchain file, extractor and Lean benchmark, in the order used by
+\texttt{check.py}, is
 \begin{center}\small\texttt{937ffd6dce1a4cb28b20ab79ac52d050fccf8a75582d24207ba137287a7b95db}\end{center}
-which the script \texttt{check.py} of the archive computes over the 29 Lean modules that the statements depend on,
-the toolchain file, the extraction program and the measurement program. By default the script rebuilds the modules,
-extracts the statements, and compares the digest of the sources it built with the one printed here. Given a stored
-inventory of statements, it compares the digest stored in the inventory with the sources and with this one, and
-does not rebuild. The archive holds these sources. In the development repository,
-\url{https://github.com/emberian/dregg-winter-workshop}, they are the files of commit
-\texttt{c9d0f1528efc1dc460f0020f430a3db1ab75421e}.
+The default check builds those sources, extracts the declarations and verifies the digest, the exported proof inputs
+against their recorded hashes, and the tables against their samples. Typesetting from a saved inventory checks
+its source digest but skips compilation and the executable checks.

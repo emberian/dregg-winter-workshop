@@ -79,7 +79,7 @@ if and only if $T = \G^2(T)$, $T$ is included in every set $X$ with $\G^2(X) \su
 $F = \At \setminus \G(T)$. The two mappings $\sigma$ and $\ell$ of Section~\ref{sec:wfs} characterize the same model,
 and a single-rank certificate is the case in which they are equal and below $n$.
 \leanpart{\lean{wfsSingleRank\_iff}, \lean{wfsSingleRank\_gamma\_iff}, \lean{wfs\_dualRank\_iff}.}
-\rpart{Scope.} Every finite ground program, for the first two sentences. The two-mapping statements have levels
+\rpart{Scope.} The first two sentences require only in-range rule atoms, even for $n=0$. The two-mapping statements have levels
 in 64-bit words and hold for well-formed programs.
 \end{res}
 
@@ -102,16 +102,17 @@ strongly connected, its guard is false, round $k$ holds exactly the atoms $a_j$ 
 exactly $\lfloor n/2 \rfloor + 1$ rounds. Both programs have a certificate, and every certificate of either has $r(a_i) = i$.
 \leanpart{\lean{rounds\_le}, \lean{rounds\_model}, \lean{negChain\_rounds},
 \lean{singleSccChain\_stronglyConnected}, \lean{singleSccChain\_rounds}, \lean{singleSccChain\_tight}.}
-\rpart{Scope.} All $n > 0$. The count is of the rounds of $\G^2$ from the empty set.
+\rpart{Scope.} The general bound includes $n=0$. The model statement requires in-range rule atoms. Both chain descriptions assume $n>0$. We count rounds of $\G^2$ from the empty set.
 \end{res}
 
 \begin{res}[checkers]\label{res:checker}
 The flat single-rank scan accepts a program, an array of truth values and an array of 32-bit words if and only if the program is well
 formed, both arrays have length $n$, every truth value is valid, and the words are a rank with which the truth values
-pass the three tests. The two-level and three-level scans accept exactly the level conditions of their formats. For
-each of the three formats, columns that the scan accepts exist if and only if the program is well formed and the truth values
-are those of its well-founded model. The same characterizations hold for the single-rank scan over lists of rules, which on
-arrays of length $n$ with $0 < n < 2^{32}$ makes exactly $2n + m + L$ loop iterations.
+pass the three tests. The other two scans require the same program and status checks, one length-$n$ array per level and
+the conditions of their formats. For each format, accepted columns exist exactly for a well-formed flat program
+and a valid length-$n$ encoding of its model. The list checker has the corresponding single-rank equivalence
+with natural ranks and typed statuses, without the flat bounds on $m,L$. Its profile counts $2n+m+L$ visits
+when $0<n<2^{32}$ and both arrays have length $n$, and zero otherwise.
 \leanpart{\lean{checkSingleFlat\_iff\_wf}, \lean{checkSingleFlat\_exact}, \lean{checkDualFlat\_exact},
 \lean{checkTripleFlat\_exact}, \lean{checkSingleProfile\_eq}.}
 \rpart{Scope.} Every input, malformed ones included. The iteration count is that of the scan over lists.
@@ -121,26 +122,29 @@ arrays of length $n$ with $0 < n < 2^{32}$ makes exactly $2n + m + L$ loop itera
 If all keys of a solver's record on $n$ atoms are below $2n$, the bucket passes return $n$ ranks below $n$ with $r(a) < r(b)$ exactly if
 $\kappa(a) < \kappa(b)$, and every number below the count of distinct keys is a rank. If the
 two-level scan accepts the truth values with columns $\sigma$ and $\ell$ below $n$, the single-rank scan
-accepts them with these ranks. Two-level certificates with arbitrary 64-bit columns are converted to an accepted rank by a radix tree in exactly
-$130n$ steps, and applied to $\sigma$ and $\ell$ of the iteration of $W_P$ this conversion certifies the well-founded model.
+accepts them with these ranks. For a well-formed list program, the radix conversion takes any valid pair of 64-bit level mappings to a passing rank.
+It counts atoms with smaller keys, including multiplicities. The profiled compression makes $130n$ radix decisions.
+The canonical mappings from the stages and final reduct give such a certificate.
 \leanpart{\lean{Solver.buckets\_spec}, \lean{Solver.buckets\_accept}, \lean{compress\_spec},
 \lean{compress\_cost}, \lean{canonicalRanks\_spec}.}
-\rpart{Scope.} Fewer than $2^{32}$ atoms. The bucket theorems are about the function that the evaluation measures.
+\rpart{Scope.} For the bucket bound $n$ is the status array length and $n<2^{32}$. Conversion to an accepted flat rank
+requires both input columns bounded by $n-1$. List generation requires a length-$n$ status vector. The array
+variant reads absent level entries as zero and requires the resulting mappings to form a dual certificate.
 \end{res}
 
 \begin{res}[certifying solver]\label{res:solver}
 On every well-formed flat program the certifying solver returns truth values and ranks that the single-rank scan accepts. Whatever it
 returns, on any input, is accepted by that scan and is the well-founded model.
 \leanpart{\lean{solveAndCertify\_complete}, \lean{solveAndCertify\_sound}, \lean{reference\_ok}.}
-\rpart{Scope.} The composed function: the proposal of the component-wise evaluation if the scan accepts it, and the
-reference construction from the definitions otherwise.
+\rpart{Scope.} The guarantee covers the wrapper, which checks the proposal by components and uses the reference construction on rejection. It does not imply completeness of
+the component algorithm on its own.
 \end{res}
 
 \begin{res}[circuit]\label{res:circuit}
 Let $P$ be well formed with $m < 2^{32}$. A public input of the emitted constraint system is satisfiable if and only if it is
 the list of the $2n$ status bits of the well-founded model. For every array of truth values and every array of
-numbers, both of length $n$, a satisfying assignment with these truth values as public input and these numbers in the
-rank words exists if and only if the single-rank scan over lists accepts them. If the flat scan accepts a certificate, the assignment that the
+natural numbers, both of length $n$, a satisfying assignment with these truth values as public input and these numbers in the
+rank words exists if and only if the list checker accepts them. If the flat scan accepts a certificate, the assignment that the
 witness function computes from it satisfies the system and carries its ranks. The first statement holds for the two-level circuit as well.
 \leanpart{\lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_rank\_iff},
 \lean{emitWfsSingleRankCircuit\_eval\_witness}, \lean{emitWfsDualRankCircuit\_sat\_iff}.}
@@ -149,13 +153,14 @@ system that is applied to it.
 \end{res}
 
 \begin{res}[size]\label{res:size}
-For every program, the emitted system has the numbers of words, AND constraints and lookups given in Section~\ref{sec:circuit}, where $M$ is the length of its
-table. If $m < 2^{32}$, then $M$ is the least power of two that is at least $\max(m, 2)$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
+The size formulas of Section~\ref{sec:circuit} hold for every program with $M$ the actual table length and
+padding $\max(M-m,0)$. The least-power characterization assumes $m<2^{32}$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
 unrolling into two reduct layers per round has $2k(n + m + L)$ gates for $k$ rounds, and at $k = \lfloor n/2 \rfloor + 1$ it computes $\Ts$ and has between $5n^2$ and
 $18n^2$ gates.
 \leanpart{\lean{emitWfsSingleRankCircuit\_size}, \lean{ruleArenaLen\_least},
 \lean{Unroll.reduct\_unroll\_size}, \lean{Unroll.singleSccChain\_cost}.}
-\rpart{Scope.} The quadratic bounds are for this explicit unrolling, with one gate for each literal, rule and atom of a layer.
+\rpart{Scope.} The gate count concerns this explicit unrolling. Its evaluation as $k$ alternating rounds uses the
+guarded chain. The size bounds extend beyond the domain of the circuit correctness theorem.
 \end{res}
 
 \begin{res}[the example]\label{res:example}
@@ -168,6 +173,6 @@ two stable models, $\{a, c, y\}$ and $\{a, c, x, z\}$.
 \rpart{Scope.} Program~\eqref{eq:example}, for every array of ranks where the statement says so.
 \end{res}
 
-\para{The verified code is the measured code.} The evaluation runs the output of Lean's compiler. The scans, the solver, the bucket
-passes, the circuit emitter and the function that computes the assignment are the definitions of
-Results~\ref{res:checker} to~\ref{res:size}. The proof system reads the emitted circuit and assignment as bytes.
+\para{Scope of the measurements.} The evaluation uses Lean's compiled scans, buckets, certifying wrapper,
+emitter and witness function. The whole-program and raw component solvers are comparison implementations.
+On the timed inputs the single-rank scan checks proposals from both. Rust reads the circuit and assignment as bytes.

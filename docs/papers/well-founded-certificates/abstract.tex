@@ -1,13 +1,12 @@
-The well-founded semantics assigns to every normal logic program a three-valued model in which each atom is true,
+The well-founded semantics assigns to every finite ground normal program a three-valued model in which each atom is true,
 false or undefined. Computing this model by the alternating fixpoint can take linearly many rounds of linear-time
 least-model computations, even if the dependency graph is strongly connected, and a client that
 validates a reported model by recomputing it pays the same cost. We present a certificate that consists of one integer in
 $\{0, \dots, n-1\}$ per atom of a ground program with $n$ atoms, and a checker that scans the rules once. An
-interpretation is accepted with some certificate if and only if it is the well-founded model, and no smaller range of
-integers suffices for these tests. We give a certifying solver that derives the
-integers from its evaluation order, checkers over flat 32-bit arrays,
-and a compilation of the tests to a constraint system over 64-bit words of size linear in the program,
-with a function that computes its satisfying assignments. Exactness, the correctness of solver and
-checkers, the round bounds, and the soundness, completeness and size of the constraint system are machine-checked in
-Lean~4. On a strongly connected program with 4,096 atoms, checking takes 0.33\,ms and solving 428\,ms. A zero-knowledge proof
-for the same model has 218\,kB and is verified in 14\,ms.
+interpretation is accepted with some certificate if and only if it is the well-founded model. For each $n>0$ a chain needs all $n$ ranks.
+We give a certifying solver that derives the ranks from its evaluation order and checks them before returning the answer.
+For $0<n<2^{32}$ the checker reads two length-$n$ arrays. It runs in linear time on a word RAM with constant-time array access and updates.
+The tests compile to a linear-size constraint system over 64-bit words when the rule count also fits in 32 bits.
+The flat representation used by the solver also requires the total literal count to fit in 32 bits.
+Lean~4 verifies exactness, the list scan's visit count, the flat checkers, the solver with its reference branch,
+the round bounds and the circuit, including a function that computes satisfying assignments.

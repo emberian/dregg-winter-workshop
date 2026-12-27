@@ -13,7 +13,7 @@ beyond Lean's core.
 \item \lean{GroundProgram} is a ground normal program with its number of atoms \lean{numAtoms} and its list
   \lean{rules}. \lean{InRange P} states that the atoms of every rule are among them. A \lean{GroundRule} has a \lean{head}, positive premises \lean{pos} and negated atoms \lean{neg}.
   Atoms are the natural numbers below \lean{numAtoms}. \lean{P.WF} is well-formedness, and \lean{literalCount} is
-  $L$.
+  $L$. For the list checker, \lean{P.WF} adds $0<n<2^{32}$ to \lean{InRange P}.
 \item \lean{AtomSet} is a Boolean function on the natural numbers. \lean{SameSet} and \lean{SubSet} are equality
   and inclusion. \lean{gamma P J} is $\G(J)$ and \lean{complGamma P T} is $\At \setminus \G(T)$. \lean{wfsT P} and
   \lean{wfsF P} are $\Ts$ and $\Fs$, defined by iterating $W_P$. \lean{alternating P i} is $A_i$, and \lean{Rounds P k}
@@ -25,7 +25,7 @@ beyond Lean's core.
   of the rank. \lean{DecidedCert} is the same without test~(3). \lean{DualRankCert P t f sigma ellS} states the conditions
   on $\sigma$ and $\ell$ of Section~\ref{sec:wfs}, with closure and with levels that are 64-bit words.
 \item \lean{FlatProgram} is a program in CSR form, \lean{toGround} the program with lists of rules that it stands for, and
-  \lean{FlatProgram.WF} its well-formedness, which \lean{ready} decides. \lean{Values} is an array of bytes, $0$ for undefined, $1$ for true and $2$ for
+  \lean{FlatProgram.WF} its well-formedness (including monotone offsets, valid endpoints and $m,L<2^{32}$), which \lean{ready} decides. \lean{Values} is an array of bytes, $0$ for undefined, $1$ for true and $2$ for
   false, and \lean{Levels} an array of 32-bit words. \lean{flatT v} and \lean{flatF v} are the sets of true and false atoms,
   \lean{readLevel k a} is entry \lean{a} as a natural number and \lean{levelWord k a} as a 64-bit word.
   \lean{FlatModel P v} states that \lean{P} is well formed and \lean{v} is its well-founded model.
@@ -46,9 +46,9 @@ beyond Lean's core.
   \lean{computeBorrow64} computes it.
 \item \lean{SlabCircuit} is a constraint system over 64-bit words, and \lean{Sat pub w} states that the assignment
   \lean{w} satisfies it with public input \lean{pub}. \lean{emitWfsSingleRankCircuit} and
-  \lean{emitWfsDualRankCircuit} are the two emitters. \lean{wfsPubIo P} is the list of status bits of the
+  \lean{emitWfsDualRankCircuit} are the single-rank and two-level emitters. \lean{wfsPubIo P} is the list of status bits of the
   well-founded model, \lean{statusWords s} the list of status bits of an array of truth values, and
-  \lean{atomSigma a} the index of the rank word of atom \lean{a}. \lean{ruleArenaLen P} is the table length $M$, and
+  \lean{atomSigma a} the index of the rank word of atom \lean{a}. \lean{ruleArenaLen P} is the emitted length $M$ (padding uses truncated subtraction), and
   \lean{positiveLiterals P} and \lean{negativeLiterals P} are $L^{+}$ and $L^{-}$. \lean{proveWfsSingleRankWitness} is the witness function, and
   \lean{flatPublic} the status bits of an array of bytes. \lean{Chunks.chunked} is an emitter with the same output that builds it
   in chunks.

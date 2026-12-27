@@ -3,6 +3,8 @@
 
 import argparse
 import csv
+import hashlib
+import json
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import shutil
 from statistics import median
 import subprocess
 import tempfile
+import threading
 
 HERE = Path(__file__).resolve().parent
 HEADERS = {
@@ -59,17 +62,23 @@ def save_results(lines, dest):
     print((dest / "median.csv").read_text(encoding="utf-8"), end="")
 
 
-def environment(build, cpu):
+def environment(build, cpu, command, args):
     cpu_name = platform.processor()
     if Path("/proc/cpuinfo").is_file():
         for line in Path("/proc/cpuinfo").read_text().splitlines():
             if line.startswith("model name"):
                 cpu_name = line.split(":", 1)[1].strip()
                 break
-    lean = subprocess.check_output(["lean", "--version"], cwd=build, text=True).strip()
-    return "\n".join([datetime.now(timezone.utc).isoformat(), platform.platform(),
-                      cpu_name, f"pinned CPU: {cpu}", lean,
-                      f"load averages before run: {os.getloadavg()}" if hasattr(os, "getloadavg") else "", ""])
+    lean = (args.lean_version.read_text().strip() if args.lean_version else
+            subprocess.check_output(["lean", "--version"], cwd=build, text=True).strip())
+    return {"run": datetime.now(timezone.utc).strftime("WFS-%Y%m%dT%H%M%SZ"),
+            "os": platform.platform(), "processor": cpu_name, "cpu": cpu, "lean": lean,
+            "max_load": args.max_load, "loads": {}, "benchmark_sha256": sha(command[0]),
+            "driver_sha256": sha(__file__)}
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def count_batches(build, binary, output, n):
@@ -103,28 +112,63 @@ def count_batches(build, binary, output, n):
     write_csv(output / "perf.csv", "family,n,method,repetitions,elapsed_ns,instructions_u,cycles_u", rows)
 
 
-def check_load(limit):
-    if limit is not None:
-        observed = os.getloadavg()[0]
-        if not observed < limit:
-            raise SystemExit(f"One-minute load {observed:.2f} reached the cutoff {limit:g}")
+def collect(build, command, args):
+    output = args.output.resolve()
+    if args.cpu is not None:
+        os.sched_setaffinity(0, {args.cpu})
+    setup = environment(build, args.cpu, command, args)
 
+    def boundary(phase):
+        if hasattr(os, "getloadavg"):
+            loads = os.getloadavg()
+            setup["loads"][phase] = loads
+            print(setup["run"], phase, loads, flush=True)
+            if args.max_load is not None and not loads[0] < args.max_load:
+                raise SystemExit(f"One-minute load {loads[0]:.2f} reached the cutoff {args.max_load:g}")
 
-def collect(build, command, output, cpu, perf, max_load):
-    if cpu is not None:
-        os.sched_setaffinity(0, {cpu})
-    check_load(max_load)
-    setup = environment(build, cpu)
+    # Sample the one-minute average between phase boundaries as well.
+    stop = threading.Event()
+
+    def sample():
+        while not stop.wait(2):
+            setup["load_samples"].append(os.getloadavg()[0])
+
+    boundary("start")
+    if args.max_load is not None:
+        setup["load_samples"] = []
+        monitor = threading.Thread(target=sample, daemon=True)
+        monitor.start()
     lines = subprocess.check_output(command, cwd=build, text=True).splitlines()
-    setup += f"load averages after timing: {os.getloadavg()}\n" if hasattr(os, "getloadavg") else ""
-    check_load(max_load)
+    boundary("timing")
     output.mkdir(parents=True)
     save_results(lines, output)
-    if perf:
-        count_batches(build, command[0], output, 64 if "--quick" in command else 4096)
-        check_load(max_load)
-        setup += f"load averages after counters: {os.getloadavg()}\n"
-    (output / "environment.txt").write_text(setup, encoding="utf-8")
+    example = subprocess.check_output([command[0], "--example"], cwd=build)
+    (output / "example.txt").write_bytes(example)
+    if args.perf:
+        count_batches(build, command[0], output, 64 if args.quick else 4096)
+        boundary("counters")
+    if args.slab_binary:
+        binary = args.slab_binary.resolve()
+        setup["slab_sha256"] = sha(binary)
+        if args.rust_version:
+            setup["rust"] = args.rust_version.read_text().strip()
+        setup["slab_threads"] = 1
+        with tempfile.TemporaryDirectory(prefix="wfs-export-") as temp:
+            subprocess.run([command[0], "--export", temp], cwd=build, check=True)
+            hashes = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(Path(temp).iterdir()))
+            (output / "slab.txt").write_text(hashes)
+            boundary("exports")
+            env = dict(os.environ, DSIG_THREADS="1", RAYON_NUM_THREADS="1")
+            proofs = subprocess.check_output([binary, temp], cwd=build, env=env)
+            (output / "slab.csv").write_bytes(proofs)
+            boundary("proofs")
+    if args.max_load is not None:
+        stop.set()
+        monitor.join()
+        if any(x >= args.max_load for x in setup["load_samples"]):
+            raise SystemExit("One-minute load reached the cutoff during measurement")
+    setup["files"] = {p.name: sha(p) for p in sorted(output.iterdir())}
+    (output / "environment.txt").write_text(json.dumps(setup, indent=2) + "\n")
 
 
 def main():
@@ -137,21 +181,30 @@ def main():
     parser.add_argument("--quick", action="store_true", help="run only n=64 and the census")
     parser.add_argument("--perf", action="store_true", help="count user instructions and cycles per method at the largest size")
     parser.add_argument("--binary", type=Path, help="reuse an already built wfs-bench")
-    parser.add_argument("--max-load", type=float, help="require lower one-minute load at phase boundaries")
+    parser.add_argument("--slab-binary", type=Path, help="also run the native Rust proof example on the same CPU")
+    parser.add_argument("--lean-version", type=Path, help="lean --version output from the build of --binary")
+    parser.add_argument("--rust-version", type=Path, help="rustc --version output from the Slab build")
+    parser.add_argument("--max-load", type=float, help="require lower one-minute load at phase boundaries and every two seconds")
     args = parser.parse_args()
     if args.max_load is not None and (not hasattr(os, "getloadavg") or not args.max_load > 0):
         parser.error("a positive cutoff and load averages are required for --max-load")
-    if not args.lean_root:
+    if args.slab_binary and (args.cpu is None or args.quick):
+        parser.error("the proof experiment requires --cpu and the full benchmark")
+    if args.rust_version and not args.slab_binary:
+        parser.error("--rust-version requires --slab-binary")
+    if args.lean_version and not args.binary:
+        parser.error("--lean-version requires --binary")
+    if not args.lean_root and not (args.binary and args.lean_version):
         parser.error("supply --lean-root")
     if args.output.exists():
         parser.error("choose a fresh output directory")
     if args.cpu is not None and (not hasattr(os, "sched_getaffinity")
                                  or args.cpu not in os.sched_getaffinity(0)):
         parser.error("CPU pinning unavailable for selected CPU")
-    root = args.lean_root.resolve()
+    root = args.lean_root.resolve() if args.lean_root else HERE
     if args.binary:
         command = [str(args.binary.resolve())] + (["--quick"] if args.quick else [])
-        return collect(root, command, args.output, args.cpu, args.perf, args.max_load)
+        return collect(root, command, args)
     with tempfile.TemporaryDirectory(prefix="wfs-bench-") as temp:
         build = Path(temp)
         for source in (root / "lean-toolchain", HERE / "WfsBench.lean"):
@@ -162,7 +215,7 @@ def main():
         command = [str(build / ".lake" / "build" / "bin" / "wfs-bench")]
         if args.quick:
             command.append("--quick")
-        collect(build, command, args.output, args.cpu, args.perf, args.max_load)
+        collect(build, command, args)
 
 
 if __name__ == "__main__":

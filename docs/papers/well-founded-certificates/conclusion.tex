@@ -1,14 +1,15 @@
 The rule that justifies a true atom is already a support for it in the reduct, so only the undefined atoms need an order
-of their own. Placed after the decided atoms, they share one rank below $n$ with them, and equal ranks keep the weak
+of their own. Placed after the decided atoms, they share a single rank column with them, and equal ranks keep the weak
 comparison that an unfounded set needs. This one integer per atom replaces the rounds of the alternating fixpoint: a
-solver obtains it from its own evaluation order, a scan of flat arrays checks it, and a circuit of linear size carries it
-into a zero-knowledge proof. Each step from the definition of the semantics to the scan and the circuit is a theorem about the code that runs. A
+solver obtains it from its own evaluation order, a scan of flat arrays checks it, and a circuit of linear size lets a prover keep it
+private while the program and its model remain public. The circuit uses the word freed by the second column
+to check the range of the rank. A
 program with variables is certified through its grounding, and carrying the ranks through the grounding itself, so that
 a certificate has the size of the program with variables, is the natural next question.
 
 \para{Artifact and disclosure.} The archive that accompanies this paper contains the Lean~4 modules of
 Table~\ref{tab:status}, the program that prints Appendix~\ref{app:statements} from them, the measurement program with its
-raw data, and a script that rebuilds the proofs, the tables and this document. The development repository holds the same files at the state identified in
-Appendix~\ref{app:statements}, and the proof system of Section~\ref{sec:cost}. This article is designated
+raw data, and a script that rebuilds the proofs, the tables and this document. The repository revision in
+Appendix~\ref{app:statements} also supplies the Rust proof system used in Section~\ref{sec:cost}. This article is designated
 \textbf{Predominantly AI-generated work}: AI systems (Anthropic Claude and OpenAI GPT models) carried out the
 derivations, the Lean~4 proofs, the measurements and the drafting of the manuscript.

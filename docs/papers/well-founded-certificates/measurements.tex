@@ -1,6 +1,6 @@
 \section{Benchmark Programs and Circuit Accounting}\label{app:measure}
 
-\para{Mixed programs.} The mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
+\para{Mixed programs.} For $k>0$ the mixed program on $n = 4k$ atoms has four groups of atoms $c_i$, $d_i$,
 $w_i$ and $u_i$ with $0 \le i < k$. Write $j = (i + 1) \bmod k$. Its rules are the fact $c_0$, the $k - 1$ rules
 $c_i \leftarrow \neg c_{i-1}$ for $i > 0$, and five rules for every $i$:
 \[
@@ -14,9 +14,12 @@ These are $6k$ rules with $9k - 1$ literal occurrences. The atoms $c_i$ are alte
 chain. The atoms $d_i$ lie on a positive ring and are false, their second rule being blocked by $c_0$. The atoms
 $w_i$ lie on a ring of negations and are undefined, and each $u_i$ is undefined with $w_i$. In the rule for $u_i$,
 test~(3) compares an undefined atom with a true premise and with an undefined one. At the measured
-sizes the program has $2k + 1$ strongly connected components, of which one holds $c_0$ and the $d_i$ and another the $w_i$, and the alternating fixpoint needs $k/2 + 1$ rounds.
+sizes the program has $2k+1$ strongly connected components. In particular $c_0$ depends on $d_0$,
+and $d_0$ depends negatively on $c_0$. The resulting component contains $c_0$ and the whole $d$ ring.
+The $w$ ring forms another, and the remaining $c_i$ and $u_i$ are singletons. We observed $k/2+1$ whole-program
+rounds at these sizes.
 
-\para{Circuit sizes.} The formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
+\para{Circuit sizes.} For $m<2^{32}$ the formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
 range check of its rank. A rule has two words for its bits $v_1$ and $v_3$ and six AND constraints: two make them
 bits, one packs the table entry, and three state closure, blocking and the closure of $S$ under $P^T$. A positive
 literal occurrence has three borrow words and a blocking bit, and a negative one has one borrow word and a blocking
@@ -26,5 +29,5 @@ comparisons, and five words and eight AND constraints for a negative one. The ta
 constraint sets each of its $M - m$ padded entries to zero. The two-level
 circuit has the same words, with the second level in the place of the borrow word of the range check, and nine AND constraints per
 atom. The three-level circuit has $13n + M' + 2 + 20L^{+} + 10L^{-}$ words and
-$9n + 2 + 3m + 20L^{+} + 10L^{-} + (M' - m)$ AND constraints, where its table length $M'$ is a power of four
+$9n + 2 + 3m + 20L^{+} + 10L^{-} + \max(M' - m,0)$ AND constraints, where its table length $M'$ is a power of four
 (\lean{emitWfsTripleRankCircuit\_size}).
