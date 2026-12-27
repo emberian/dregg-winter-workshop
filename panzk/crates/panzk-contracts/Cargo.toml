@@ -1,0 +1,17 @@
+[package]
+name = "panzk-contracts"
+description = "Agile verifier, market rules and circuit offer checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-vm = { workspace = true }
+panzk-sequencing = { workspace = true }
+dsig-slab = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { version = "2.2" }
+
+[features]
+decode-counts = []

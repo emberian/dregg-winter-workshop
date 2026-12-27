@@ -229,9 +229,9 @@ A single tree wrapped this way expands the proof. Test shared openings
 across independent children, including the one-child case, and account for
 the constraints needed to reconstruct the transcript and fibers.
 
-[Fixed-point recursion](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+[Fixed-point recursion](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs)
 checks the leaf on the host and samples fresh public-matrix evaluations.
-[DAG PCD](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) extracts deferred
+[DAG PCD](../../panzk/crates/panzk-vm/src/dag_pcd.rs) extracts deferred
 claims but passes an empty sumcheck list in that path. Bind child spend
 statements, ordered state transitions, verifier checks and the terminal
 opening. Measure the total for independent clients, including all

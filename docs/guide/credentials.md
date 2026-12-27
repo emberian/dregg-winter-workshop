@@ -8,7 +8,7 @@ There are two kinds. Both give the same two outputs, so a venue handles them ali
 |---|---|---|
 | Issued by | an issuer that does nothing new: an SD-JWT (RFC 9901) or an ISO 18013-5 mobile driving licence, signed with ES256 | an issuer that enrols people in a tree for this purpose and signs its root with ML-DSA-44 |
 | Lean | `PanZk/Passkey/StandardVc`, `StandardVcSound`, `StandardVcMeaning`, `StandardVcOnce`, `StandardVcPresentation` | `PanZk/Authmesh/UniformBlindVcSlabEmit` |
-| Rust | `panzk-zkvm/src/standard_vc.rs` | `panzk-zkvm/src/uniform_blind_vc.rs` |
+| Rust | `panzk-vm/src/standard_vc.rs` | `panzk-vm/src/uniform_blind_vc.rs` |
 | Shows | chosen claims, ranges of numbers and dates, and the issuer's form, which says how long a field may be and not how long it is | chosen ones of six attributes, a range of the first, a delegated capability |
 
 An SD-JWT is signed with ES256, so a presentation of one is as strong as P-256 against forgery by the issuer's key, whatever the proof is.

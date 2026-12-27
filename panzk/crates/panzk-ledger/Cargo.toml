@@ -1,0 +1,205 @@
+[package]
+name = "panzk-ledger"
+description = "SolanaSquared ledger, step execution and settlement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-tibe = { workspace = true, optional = true }
+panzk-contracts = { workspace = true, optional = true }
+panzk-samasika = { workspace = true, optional = true }
+panzk-notes = { workspace = true, optional = true }
+panzk-orders = { workspace = true, optional = true }
+panzk-vm = { path = "../panzk-vm", default-features = false }
+panzk-sequencing = { workspace = true, optional = true }
+dsig-field = { workspace = true, features = ["std"] }
+dsig-binfield = { workspace = true }
+dsig-mldsa = { workspace = true }
+dsig-calltree = { workspace = true, optional = true }
+dsig-keccak-gkr = { workspace = true }
+dsig-realcrypto = { workspace = true }
+dsig-slab = { workspace = true }
+dsig-compress = { workspace = true }
+dsig-sheetpan = { workspace = true }
+dsig-twist = { workspace = true }
+dsig-hypergraph = { workspace = true }
+dsig-dark-coord = { workspace = true, optional = true }
+dsig-certs = { workspace = true, optional = true }
+dark-pouw = { workspace = true, optional = true }
+dregg-authmesh = { workspace = true, optional = true }
+oblivious-naming = { workspace = true, optional = true }
+dregg-tab = { workspace = true, features = ["alloc"], optional = true }
+dreggference-wire = { workspace = true, features = ["alloc"], optional = true }
+# The receiver of Qwen3.5 receipts (`solana_squared::qwen_gate`).
+dreggference-qwen-verify = { workspace = true, optional = true }
+# The receiver of mixture-of-experts receipts, for the same gate.
+dreggference-moe-verify = { workspace = true, optional = true }
+# The association prover for the Solana verifier (`pool5_joinsplit_poi::prove_pool5_association_sbf`).
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"], optional = true }
+panzk-zktls = { path = "../panzk-zktls", optional = true }
+# The runtime of a private instance (`solana_squared::private_l3`), which checks addresses for the public ones too.
+private-runtime = { path = "../private-runtime", optional = true }
+# Orders on baskets of goods and the account that holds their deposits (`solana_squared::basket_market`).
+panzk-unimodular-clearing = { workspace = true, optional = true }
+# One receipt per Solana slot (`solana_slot`): the BLS and Ed25519 receivers, and blst's hash to G2
+# for the receiver's own H.
+dsig-sidecar = { workspace = true, optional = true }
+blst = { version = "0.3.17", optional = true }
+# The receiver of a slot's shared fields (`solana_slot::rust_receive`): the CPU's SHA-256.
+sha2 = { workspace = true, optional = true }
+# The curve decision of the sBPF interpreter's program address derivations (`sbpf_zk_exec`).
+curve25519-dalek = { version = "4.1", optional = true }
+# The ledger's tree, the committee's and accounts' signatures (`solana_squared`).
+blake3 = { workspace = true, optional = true }
+# Notes' keys and spends' witnesses are wiped (`solana_squared::shielded_note`).
+zeroize = { workspace = true, optional = true }
+# Slot encryption (`solana_squared::slot_encrypt`): its SHAKE256 streams, the body of an order, and the logarithm
+# and sine of its noise as one software routine on every machine.
+sha3 = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+libm = { version = "0.2", optional = true }
+# Whose key signed a leg of an account with Ethereum's state (`solana_squared::evm_vk_account`).
+k256 = { version = "0.13.4", features = ["ecdsa"], optional = true }
+ed25519-dalek = { version = "2.2", optional = true }
+# The committee's schedule of ML-KEM-768 keys and its votes (`solana_squared::blind_seq`).
+pqtr-sched = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9", optional = true }
+# The envelopes of a queue's hidden entries (`solana_squared::sealed_queue`), with the version `pqtr` has.
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"], optional = true }
+# The attestations of a seat's enclave (`solana_squared::slot_encrypt::ggm_envelope`).
+tee-verify-core = { workspace = true, optional = true }
+# L1 in this process (`solana_squared::devnet`), and a post-quantum wallet's device keys for its demonstration.
+litesvm = { version = "0.18.3", optional = true }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"], optional = true }
+solana-account = { version = "4.3.0", optional = true }
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519"], optional = true }
+solana-clock = { version = "~3.2.0", optional = true }
+solana-instruction = { version = "~3.5.0", optional = true }
+solana-keypair = { version = "3.1.2", optional = true }
+solana-message = { version = "4.2.4", features = ["wincode"], optional = true }
+solana-program-runtime = { version = "4.3.2", optional = true }
+solana-signer = { version = "3.0.1", optional = true }
+solana-transaction = { version = "4.1.5", features = ["wincode"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["custom"] }
+
+[dev-dependencies]
+panzk-contracts = { workspace = true, features = ["decode-counts"] }
+dregg-onion = { workspace = true }
+tee-verify-core = { workspace = true, features = ["insecure-synthetic-pki"] }
+# The light client's updates with their BLS aggregates proved (eth_light_bls): the sidecar prover
+# and blst's hash to G2 for the receiver's own H.
+dsig-sidecar = { workspace = true }
+blst = "0.3.17"
+# The Accounts Lattice Hash computed independently of the Lean rows (cycle_spl_transfer).
+blake3 = { workspace = true }
+# Test-only tamper hook on `dsig_slab::hidden::HiddenProof` for verifier refusal tests.
+dsig-slab = { workspace = true, features = ["test-tamper"] }
+# The fixed test server identity (`key_schedule::test_server`), so the session tests run the
+# notary's real certificate policy.
+panzk-zktls = { path = "../panzk-zktls", features = ["test-fixtures"] }
+dregg-id = { path = "../../../identity/crates/dregg-id" }
+# A passkey delegation, one of the proofs `examples/proof_size_accounting` takes apart.
+panzk-passkey = { workspace = true }
+# A post-quantum wallet's device keys and signatures (solana_squared_pq_wallet), checked by `dsig-realcrypto`.
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
+# The L1 vault in an SVM, and the ELF loader of the deployed programs (solana_squared_e2e).
+litesvm = "0.18.3"
+solana-account = "4.3.0"
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519"] }
+solana-clock = "~3.2.0"
+solana-instruction = "~3.5.0"
+solana-keypair = "3.1.2"
+solana-message = { version = "4.2.4", features = ["wincode"] }
+solana-program-runtime = "4.3.2"
+solana-signer = "3.0.1"
+solana-transaction = { version = "4.1.5", features = ["wincode"] }
+# Enable deterministic fixed-seed ZK provers for integration tests only (never production builds).
+# Nothing under `src/` (nor a file it includes) may say `panzk_zkvm::`, behind an alias either: rustc then links this
+# second copy into the unit tests, and with `lean-native` its export to Lean (`panzk_rust_ts12`) is defined twice.
+panzk-ledger = { path = ".", default-features = false, features = ["deterministic-testing", "test-keyring", "devnet"] }
+
+[features]
+# Runtime ELF relocation without the full validator test harness.
+sbpf-loader = ["panzk-vm/sbpf-loader", "dep:solana-program-runtime", "solana-program-runtime/agave-unstable-api"]
+# Compiled Lean zkLean and zkHOL witness folds. Native hosts with the pinned Lean toolchain.
+lean-native = ["panzk-vm/lean-native"]
+policy-spend = ["panzk-vm/policy-spend", "full", "dreggference-wire/evm-proof"]
+default = ["full", "cap-fold"]
+# Local signed projection experiment. No node or wire support.
+flow-clearing-search = ["panzk-vm/flow-clearing-search", "full", "panzk-sequencing/flow-clearing-search"]
+# Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
+# `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
+full = [
+    "dep:panzk-tibe",
+    "dep:panzk-contracts",
+    "dep:panzk-samasika",
+    "dep:panzk-notes",
+    "dep:panzk-orders",
+    "panzk-vm/full",
+    "dep:panzk-sequencing",
+    "dep:dsig-calltree",
+    "dep:dark-pouw",
+    "dep:dsig-dark-coord",
+    "dep:dsig-certs",
+    "dep:dregg-authmesh",
+    "dep:oblivious-naming",
+    "dep:solana-address",
+    "dep:dregg-tab",
+    "dep:dreggference-wire",
+    "dreggference-wire/std",
+    "dep:dreggference-qwen-verify",
+    "dep:dreggference-moe-verify",
+    "dep:dsig-solana-wire",
+    "dep:panzk-zktls",
+    "dep:private-runtime",
+    "dep:panzk-unimodular-clearing",
+    "dep:dsig-sidecar",
+    "dep:blst",
+    "dep:sha2",
+    "dep:curve25519-dalek",
+    "dep:blake3",
+    "dep:zeroize",
+    "dep:sha3",
+    "dep:chacha20poly1305",
+    "dep:libm",
+    "dep:k256",
+    "dep:ed25519-dalek",
+    "dep:pqtr-sched",
+    "dep:pqtr-core",
+    "dep:libcrux-ml-kem",
+    "dep:tee-verify-core",
+]
+# The `solana_squared` program: the L1 vault in LiteSVM beside the engine.
+devnet = [
+    "panzk-vm/devnet",
+    "full",
+    "dep:litesvm",
+    "dep:ml-dsa",
+    "dep:solana-account",
+    "dep:solana-clock",
+    "dep:solana-instruction",
+    "dep:solana-keypair",
+    "dep:solana-message",
+    "dep:solana-program-runtime",
+    "dep:solana-signer",
+    "dep:solana-transaction",
+]
+# `cap_fold`, `tab` and `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
+cap-fold = ["panzk-vm/cap-fold", "full"]
+# Explicit Vulkan GPU acceleration (`dsig_slab::gpu`) for `BinPcs` / `PrefixBinPcs` /
+# `UniformPlan` (`ZKU1`) and `ZkSlab` sumchecks; proofs are bit-identical to the CPU prover.
+vulkan = ["panzk-vm/vulkan", "dsig-slab/vulkan"]
+# `BinTarget::Conventional128` in the profiling example: parameters for comparisons with systems
+# that use the conventional accounting. Never a security target (`dsig-binfield`).
+comparison-params = ["panzk-vm/comparison-params", "dsig-binfield/comparison-params"]
+# Opt-in reproducible fixed-seed ZK proving entry points (`*_with_fixed_seed_for_testing`) for
+# tests and deterministic benchmarks ONLY. Never enable in production!
+deterministic-testing = ["panzk-notes?/deterministic-testing", "panzk-orders?/deterministic-testing", "panzk-vm/deterministic-testing", "panzk-sequencing?/deterministic-testing"]
+session-fixtures = ["panzk-vm/session-fixtures", "full", "panzk-zktls/test-fixtures"]
+# The symmetric `MacKeyring` authenticator (`bushel_host::MacKeyring`), for tests and examples
+# ONLY: enabled by `[dev-dependencies]`, never by a deployment.
+test-keyring = ["panzk-vm/test-keyring", "full", "dregg-authmesh/test-keyring"]

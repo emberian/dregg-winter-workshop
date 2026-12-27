@@ -37,6 +37,14 @@ members = [
     "panzk/crates/panzk-unimodular-clearing",
     "panzk/crates/panzk-zktls",
     "panzk/crates/panzk-sequencing",
+    "panzk/crates/panzk-vm",
+    "panzk/crates/panzk-orders",
+    "panzk/crates/panzk-notes",
+    "panzk/crates/panzk-samasika",
+    "panzk/crates/panzk-contracts",
+    "panzk/crates/panzk-tibe",
+    "panzk/crates/panzk-ledger",
+    "panzk/crates/panzk-programs",
     "panzk/crates/panzk-zkvm",
     "panzk/crates/private-runtime",
     "panzk/crates/solana-squared-wire",
@@ -170,6 +178,14 @@ panzk-xorand = { path = "panzk/crates/panzk-xorand" }
 panzk-unimodular-clearing = { path = "panzk/crates/panzk-unimodular-clearing" }
 panzk-zktls = { path = "panzk/crates/panzk-zktls" }
 panzk-sequencing = { path = "panzk/crates/panzk-sequencing" }
+panzk-vm = { path = "panzk/crates/panzk-vm" }
+panzk-orders = { path = "panzk/crates/panzk-orders" }
+panzk-notes = { path = "panzk/crates/panzk-notes" }
+panzk-samasika = { path = "panzk/crates/panzk-samasika" }
+panzk-contracts = { path = "panzk/crates/panzk-contracts" }
+panzk-tibe = { path = "panzk/crates/panzk-tibe" }
+panzk-ledger = { path = "panzk/crates/panzk-ledger" }
+panzk-programs = { path = "panzk/crates/panzk-programs" }
 panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
 private-runtime = { path = "panzk/crates/private-runtime" }
 solana-squared-wire = { path = "panzk/crates/solana-squared-wire" }
@@ -287,6 +303,14 @@ opt-level = 3
 # field, hash and proof crates below, which keep 3. scripts/integrator.py compiles these incrementally (its QUICK).
 [profile.test.package]
 panzk-sequencing.opt-level = 1
+panzk-vm.opt-level = 1
+panzk-orders.opt-level = 1
+panzk-notes.opt-level = 1
+panzk-samasika.opt-level = 1
+panzk-contracts.opt-level = 1
+panzk-tibe.opt-level = 1
+panzk-ledger.opt-level = 1
+panzk-programs.opt-level = 1
 panzk-zkvm.opt-level = 1
 dreggference-node.opt-level = 1
 dreggference-sdk.opt-level = 1
@@ -311,6 +335,14 @@ overflow-checks = true
 
 [profile.measure.package]
 panzk-sequencing.opt-level = 3
+panzk-vm.opt-level = 3
+panzk-orders.opt-level = 3
+panzk-notes.opt-level = 3
+panzk-samasika.opt-level = 3
+panzk-contracts.opt-level = 3
+panzk-tibe.opt-level = 3
+panzk-ledger.opt-level = 3
+panzk-programs.opt-level = 3
 panzk-zkvm.opt-level = 3
 dreggference-node.opt-level = 3
 dreggference-sdk.opt-level = 3

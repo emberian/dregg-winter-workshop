@@ -41,13 +41,13 @@ pub mod pieces;
 pub mod sealed;
 pub mod solana;
 pub mod spend;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/tab.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/tab.rs"]
 #[allow(dead_code)]
 pub mod tab;
 #[allow(dead_code)]
 pub mod uniform_blind_vc;
 pub mod update;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/wire.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/wire.rs"]
 #[allow(dead_code)]
 mod wire;
 

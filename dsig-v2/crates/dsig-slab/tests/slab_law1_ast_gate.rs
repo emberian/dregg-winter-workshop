@@ -59,12 +59,12 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize, Does)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/transition/wrap/twiddle.rs", 3, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/vm.rs", 7, Author),
     ("dsig-v2/crates/dsig-slab/examples/binary_router.rs", 6, Bench),
-    ("panzk/crates/panzk-zkvm/src/solana_slot/partial_zk.rs", 1, Repeat),
-    ("panzk/crates/panzk-zkvm/src/word_ivc/arena.rs", 24, Author),
-    ("panzk/crates/panzk-zkvm/src/word_ivc/arena/projection.rs", 3, Author),
-    ("panzk/crates/panzk-zkvm/src/word_ivc/calls.rs", 18, Author),
-    ("panzk/crates/panzk-zkvm/src/word_ivc/calls/projected.rs", 1, Author),
-    ("panzk/crates/panzk-zkvm/src/word_ivc/sem.rs", 4, Author),
+    ("panzk/crates/panzk-vm/src/solana_slot/partial_zk.rs", 1, Repeat),
+    ("panzk/crates/panzk-vm/src/word_ivc/arena.rs", 24, Author),
+    ("panzk/crates/panzk-vm/src/word_ivc/arena/projection.rs", 3, Author),
+    ("panzk/crates/panzk-vm/src/word_ivc/calls.rs", 18, Author),
+    ("panzk/crates/panzk-vm/src/word_ivc/calls/projected.rs", 1, Author),
+    ("panzk/crates/panzk-vm/src/word_ivc/sem.rs", 4, Author),
     ("panzk/research/bank/src/chunk_relation.rs", 5, Author),
 ];
 
@@ -542,8 +542,8 @@ const TRANSPARENT_PROVER_ALLOWLIST: &[(&str, usize)] = &[
     ("panzk/crates/panzk-voleith/examples/sha256_spine.rs", 1),
     ("panzk/crates/panzk-xorand/examples/sha256.rs", 2),
     ("panzk/crates/panzk-xorand/src/blake3.rs", 1),
-    ("panzk/crates/panzk-zkvm/src/sem_vm.rs", 2),
-    ("panzk/crates/panzk-zkvm/src/solana_squared/canonical_markets/fixtures.rs", 1),
+    ("panzk/crates/panzk-vm/src/sem_vm.rs", 2),
+    ("panzk/crates/panzk-ledger/src/solana_squared/canonical_markets/fixtures.rs", 1),
     ("panzk/research/bank/src/proof.rs", 1),
 ];
 
@@ -611,11 +611,11 @@ fn rv_transparent_commit_and_wire_source_digest_stay_in_place() {
             let start = std::time::Instant::now();
             let mut p = SlabProver::commit(layout.clone(), words, target, dest, b"reads", &mut t).unwrap();
         "#),
-        ("panzk/crates/panzk-zkvm/src/solana_squared/canonical_markets.rs", r#"
+        ("panzk/crates/panzk-ledger/src/solana_squared/canonical_markets.rs", r#"
             #[cfg(any(test, feature = "deterministic-testing"))]
             pub mod fixtures;
         "#),
-        ("panzk/crates/panzk-zkvm/src/solana_squared/canonical_markets/fixtures.rs", r#"
+        ("panzk/crates/panzk-ledger/src/solana_squared/canonical_markets/fixtures.rs", r#"
             let mut t = BinTranscript::new(b"a slot made up");
             let mut p = SlabProver::commit_with_params(layout, words, params, b"a slot made up", &mut t).expect("a table");
         "#),
@@ -933,8 +933,8 @@ fn zero_entropy_seed_sites(src: &str) -> Vec<usize> {
 /// Loader/exporter boundary modules allowed to decode or emit `ZoleanDeclKind::Axiom` from
 /// verified `.olean` / `ZLFACE` artifacts.
 const ZOLEAN_AXIOM_BOUNDARY_HOME: &[&str] = &[
-    "panzk/crates/panzk-zkvm/src/zolean.rs",
-    "panzk/crates/panzk-zkvm/src/zolean_export.rs",
+    "panzk/crates/panzk-vm/src/zolean.rs",
+    "panzk/crates/panzk-vm/src/zolean_export.rs",
 ];
 
 /// Ratcheted legacy ceiling (`<= max_allowed`) for Tripwire B: non-test `ZoleanDeclKind::Axiom`
@@ -944,10 +944,10 @@ const ZOLEAN_AXIOM_BOUNDARY_HOME: &[&str] = &[
 /// `verify_closed` accepted its certificate.
 const ZOLEAN_AXIOM_MAX_ALLOWLIST: &[(&str, usize)] = &[
     ("dreggference/crates/dreggference-node/src/protocol_lab/zolean.rs", 1),
-    ("panzk/crates/panzk-zkvm/src/pancake_weld.rs", 2),
-    ("panzk/crates/panzk-zkvm/src/proof_compiler.rs", 6),
-    ("panzk/crates/panzk-zkvm/src/rv64im_gpt.rs", 2),
-    ("panzk/crates/panzk-zkvm/src/zolean/hol_to_lean.rs", 2),
+    ("panzk/crates/panzk-vm/src/pancake_weld.rs", 2),
+    ("panzk/crates/panzk-vm/src/proof_compiler.rs", 6),
+    ("panzk/crates/panzk-vm/src/rv64im_gpt.rs", 2),
+    ("panzk/crates/panzk-vm/src/zolean/hol_to_lean.rs", 2),
 ];
 
 /// Tripwire B: lines in non-test code constructing or importing `ZoleanDeclKind::Axiom` (including

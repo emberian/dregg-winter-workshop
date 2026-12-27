@@ -31,7 +31,7 @@ use panzk_unimodular_clearing::unimodular::{DualOrderWitness, OrderSide, Valuati
 
 /// The tries and headers that the canonical markets are tested on.
 #[allow(dead_code)]
-#[path = "../../panzk-zkvm/src/solana_squared/canonical_markets/tries.rs"]
+#[path = "../../panzk-ledger/src/solana_squared/canonical_markets/tries.rs"]
 mod tries;
 
 // --- Rounds ---

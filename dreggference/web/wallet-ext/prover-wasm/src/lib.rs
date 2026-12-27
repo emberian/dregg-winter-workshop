@@ -28,15 +28,15 @@ use zeroize::Zeroize;
 
 // What the engine's files take from their crate.
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_note.rs"]
 #[allow(dead_code)]
 pub mod shielded_note;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_spend.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_spend.rs"]
 #[allow(dead_code)]
 pub mod shielded_spend;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_consolidate.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_consolidate.rs"]
 #[allow(dead_code)]
 pub mod shielded_consolidate;
 #[cfg(feature = "spends")]
@@ -52,34 +52,34 @@ pub mod flow_curve;
 #[allow(dead_code)]
 mod tape;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_settle.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/flow_settle.rs"]
 #[allow(dead_code)]
 pub mod flow_settle;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_admit.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/flow_admit.rs"]
 #[allow(dead_code)]
 pub mod flow_admit;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/lattice_tibe.rs"]
+#[path = "../../../../../panzk/crates/panzk-tibe/src/solana_squared/lattice_tibe.rs"]
 #[allow(dead_code)]
 pub mod lattice_tibe;
 
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
+#[path = "../../../../../panzk/crates/panzk-contracts/src/solana_squared/market_rule.rs"]
 #[allow(dead_code)]
 pub mod market_rule;
 /// Programs over the claims of several markets.
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/portfolio.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/portfolio.rs"]
 #[allow(dead_code)]
 pub mod portfolio;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_key.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/partition_key.rs"]
 #[allow(dead_code)]
 pub mod partition_key;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_split.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/partition_split.rs"]
 #[allow(dead_code)]
 pub mod partition_split;
 
@@ -98,7 +98,7 @@ pub mod device;
 #[cfg(feature = "spends")]
 pub mod credentials;
 #[cfg(feature = "credentials")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/standard_vc.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/standard_vc.rs"]
 #[allow(dead_code)]
 pub mod standard_vc;
 #[cfg(feature = "credentials")]
@@ -106,15 +106,15 @@ mod vc_job;
 #[cfg(feature = "credentials")]
 mod descriptor;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/pool5_joinsplit_poi.rs"]
 #[allow(dead_code)]
 pub mod pool5_joinsplit_poi;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/tab.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/tab.rs"]
 #[allow(dead_code)]
 pub mod tab;
 #[allow(dead_code)]
 pub mod uniform_blind_vc;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/wire.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/wire.rs"]
 #[allow(dead_code)]
 pub mod wire;
 

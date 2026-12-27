@@ -37,4 +37,4 @@ for asset in 77 88; do
     panzk/lean/.lake/build/bin/panzk-verifier-emit --rvcfg-kv-leg \
         "$SSQ_KV_WORK/cfg.key" "$SSQ_KV_WORK/cfg.mosvk" 1 "$asset" "$SSQ_KV_WORK/$asset.semstate"
 done
-cargo test --locked -j8 -p panzk-zkvm --lib solana_squared::step::span::recursive::mosaic::kv::tests:: -- --include-ignored --nocapture --test-threads=1
+cargo test --locked -j8 -p panzk-ledger --lib solana_squared::step::span::recursive::mosaic::kv::tests:: -- --include-ignored --nocapture --test-threads=1

@@ -85,7 +85,7 @@ works for finding a frame in one source revision.
 
 ## What runs on the other side
 
-The [Rust host exercise](../../panzk/crates/panzk-zkvm/src/agent_continuation/res_bushel.rs)
+The [Rust host exercise](../../panzk/crates/panzk-vm/src/agent_continuation/res_bushel.rs)
 uses the real Bushel pending-form, checkpoint, kernel receipt and membrane
 APIs with the existing test keyring and floor checker. The fixture reserves
 selector 7 for one form and parks two independently proved Catena replies.

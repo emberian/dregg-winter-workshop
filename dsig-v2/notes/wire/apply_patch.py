@@ -104,14 +104,14 @@ edit("dsig-v2/crates/dsig-binfield/src/pcs.rs", [
     let fibers = OpenedFibers::rebuild('''),
 ])
 
-edit("panzk/crates/panzk-zkvm/src/sem_vm.rs", [
+edit("panzk/crates/panzk-vm/src/sem_vm.rs", [
 ("fn verify_traced<T>(name: &str, f: impl FnOnce() -> T) -> T {\n",
 '''fn verify_traced<T>(name: &str, f: impl FnOnce() -> T) -> T {
     dsig_field::transcript::wiretrace::push(format!("C {name} {}", dsig_field::transcript::wiretrace::perms()));
 '''),
 ])
 
-edit("panzk/crates/panzk-zkvm/src/sem_vm_query_tests.rs", [
+edit("panzk/crates/panzk-vm/src/sem_vm_query_tests.rs", [
 ("        r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();\n        let tv = t1.elapsed().as_secs_f64() * 1e3;",
 '''        dsig_field::transcript::wiretrace::set(true);
         r.prog.verify_binpcs(&e.statement, BinTarget::Classical128, &proof).unwrap();

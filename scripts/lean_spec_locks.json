@@ -196,15 +196,15 @@
     },
     {
       "name": "PrefixUmem",
-      "path": "panzk/crates/panzk-zkvm/src/prefix_umem.rs"
+      "path": "panzk/crates/panzk-vm/src/prefix_umem.rs"
     },
     {
       "name": "CommonsMind",
-      "path": "panzk/crates/panzk-zkvm/src/commons_mind.rs"
+      "path": "panzk/crates/panzk-programs/src/commons_mind.rs"
     },
     {
       "name": "Catena Umem",
-      "path": "panzk/crates/panzk-zkvm/src/catena_umem.rs"
+      "path": "panzk/crates/panzk-vm/src/catena_umem.rs"
     },
     {
       "name": "zero-custodian Dark-PoUW",

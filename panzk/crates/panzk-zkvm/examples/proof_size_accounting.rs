@@ -699,7 +699,7 @@ fn cert(s: &mut Sheet, c: &ZoleanCert) {
 }
 
 fn certificates() {
-    let corpus = include_str!("../src/zolean_corpus.export");
+    let corpus = include_str!("../../panzk-vm/src/zolean_corpus.export");
     // One more theorem, by the two lemmas before it: `lemma2 lemma1`.
     let text = format!("{}\n10000 #NS 2 thm_dag_sink\n10000 #EC 150\n10001 #EC 151\n10002 #EA 10001 10000\n#THM 10000 789 10002\n", corpus.trim_end());
     let file = LeanExportFile::parse(&text).expect("an export");

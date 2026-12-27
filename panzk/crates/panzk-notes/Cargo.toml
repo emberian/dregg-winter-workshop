@@ -1,0 +1,28 @@
+[package]
+name = "panzk-notes"
+description = "Shielded notes, credentials, nullifier routing and flow settlement"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-vm = { workspace = true }
+panzk-orders = { workspace = true }
+panzk-sequencing = { workspace = true }
+dsig-field = { workspace = true, features = ["std"] }
+dsig-binfield = { workspace = true }
+dsig-realcrypto = { workspace = true }
+dsig-slab = { workspace = true }
+dsig-sheetpan = { workspace = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+panzk-unimodular-clearing = { workspace = true }
+dreggference-wire = { workspace = true, features = ["alloc"] }
+blake3 = { workspace = true }
+zeroize = { workspace = true }
+chacha20poly1305 = { workspace = true }
+
+[features]
+default = ["full"]
+full = []
+deterministic-testing = []

@@ -4,7 +4,7 @@
 
 use crate::json::{self, Hex, Json, Value};
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/return_sweep.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/return_sweep.rs"]
 mod return_sweep;
 
 crate::record! {

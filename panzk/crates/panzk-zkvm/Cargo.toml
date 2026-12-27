@@ -38,6 +38,10 @@ path = "src/bin/solana_squared_desk.rs"
 required-features = ["full"]
 
 [dependencies]
+panzk-programs = { path = "../panzk-programs", default-features = false }
+panzk-ledger = { path = "../panzk-ledger", default-features = false }
+panzk-orders = { workspace = true, optional = true }
+panzk-vm = { path = "../panzk-vm", default-features = false }
 panzk-sequencing = { workspace = true, optional = true }
 dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield = { workspace = true }
@@ -148,16 +152,19 @@ panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-
 
 [features]
 # Runtime ELF relocation without the full validator test harness.
-sbpf-loader = ["dep:solana-program-runtime", "solana-program-runtime/agave-unstable-api"]
+sbpf-loader = ["panzk-programs/sbpf-loader", "panzk-ledger/sbpf-loader", "panzk-vm/sbpf-loader", "dep:solana-program-runtime", "solana-program-runtime/agave-unstable-api"]
 # Compiled Lean zkLean and zkHOL witness folds. Native hosts with the pinned Lean toolchain.
-lean-native = []
-policy-spend = ["full", "dreggference-wire/evm-proof"]
+lean-native = ["panzk-programs/lean-native", "panzk-ledger/lean-native", "panzk-vm/lean-native"]
+policy-spend = ["panzk-programs/policy-spend", "panzk-ledger/policy-spend", "panzk-vm/policy-spend", "full", "dreggference-wire/evm-proof"]
 default = ["full", "cap-fold"]
 # Local signed projection experiment. No node or wire support.
-flow-clearing-search = ["full", "panzk-sequencing/flow-clearing-search"]
+flow-clearing-search = ["panzk-programs/flow-clearing-search", "panzk-ledger/flow-clearing-search", "panzk-vm/flow-clearing-search", "full", "panzk-sequencing/flow-clearing-search"]
 # Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
 # `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
 full = [
+    "panzk-programs/full", "panzk-ledger/full",
+    "dep:panzk-orders",
+    "panzk-vm/full",
     "dep:panzk-sequencing",
     "dep:dsig-calltree",
     "dep:dark-pouw",
@@ -193,6 +200,8 @@ full = [
 ]
 # The `solana_squared` program: the L1 vault in LiteSVM beside the engine.
 devnet = [
+    "panzk-programs/devnet", "panzk-ledger/devnet",
+    "panzk-vm/devnet",
     "full",
     "dep:litesvm",
     "dep:ml-dsa",
@@ -206,17 +215,17 @@ devnet = [
     "dep:solana-transaction",
 ]
 # `cap_fold`, `tab` and `bushel_cap_fold`: zero-knowledge folded capability presentations as `BushelHost` call authority.
-cap-fold = ["full"]
+cap-fold = ["panzk-programs/cap-fold", "panzk-ledger/cap-fold", "panzk-vm/cap-fold", "full"]
 # Explicit Vulkan GPU acceleration (`dsig_slab::gpu`) for `BinPcs` / `PrefixBinPcs` /
 # `UniformPlan` (`ZKU1`) and `ZkSlab` sumchecks; proofs are bit-identical to the CPU prover.
-vulkan = ["dsig-slab/vulkan"]
+vulkan = ["panzk-programs/vulkan", "panzk-ledger/vulkan", "panzk-vm/vulkan", "dsig-slab/vulkan"]
 # `BinTarget::Conventional128` in the profiling example: parameters for comparisons with systems
 # that use the conventional accounting. Never a security target (`dsig-binfield`).
-comparison-params = ["dsig-binfield/comparison-params"]
+comparison-params = ["panzk-programs/comparison-params", "panzk-ledger/comparison-params", "panzk-vm/comparison-params", "dsig-binfield/comparison-params"]
 # Opt-in reproducible fixed-seed ZK proving entry points (`*_with_fixed_seed_for_testing`) for
 # tests and deterministic benchmarks ONLY. Never enable in production!
-deterministic-testing = ["panzk-sequencing?/deterministic-testing"]
-session-fixtures = ["full", "panzk-zktls/test-fixtures"]
+deterministic-testing = ["panzk-programs/deterministic-testing", "panzk-ledger/deterministic-testing", "panzk-orders?/deterministic-testing", "panzk-vm/deterministic-testing", "panzk-sequencing?/deterministic-testing"]
+session-fixtures = ["panzk-programs/session-fixtures", "panzk-ledger/session-fixtures", "panzk-vm/session-fixtures", "full", "panzk-zktls/test-fixtures"]
 # The symmetric `MacKeyring` authenticator (`bushel_host::MacKeyring`), for tests and examples
 # ONLY: enabled by `[dev-dependencies]`, never by a deployment.
-test-keyring = ["full", "dregg-authmesh/test-keyring"]
+test-keyring = ["panzk-programs/test-keyring", "panzk-ledger/test-keyring", "panzk-vm/test-keyring", "full", "dregg-authmesh/test-keyring"]

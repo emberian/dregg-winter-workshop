@@ -1,0 +1,17 @@
+[package]
+name = "panzk-samasika"
+description = "Samasika consensus and certified stake transitions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+panzk-vm = { workspace = true }
+panzk-orders = { workspace = true }
+dsig-field = { workspace = true, features = ["std"] }
+dsig-binfield = { workspace = true }
+dsig-realcrypto = { workspace = true }
+dsig-slab = { workspace = true }
+dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-features = false, features = ["std"] }
+zeroize = { workspace = true }

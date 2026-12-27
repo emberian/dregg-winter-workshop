@@ -27,20 +27,22 @@ pub enum StepError {
     NoAccount,
 }
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/accounts.rs"]
+#[path = "../../../../../panzk/crates/panzk-orders/src/solana_squared/accounts.rs"]
 mod accounts;
 pub use accounts::{Account, VkAccount, bump, net};
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/state.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/step/state.rs"]
 mod state;
+#[path = "../../../../../panzk/crates/panzk-orders/src/solana_squared/step/encoding.rs"]
+mod encoding;
 pub use state::Ledger;
 use state::narrow;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/replay.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/step/replay.rs"]
 mod replay;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/tree.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/step/tree.rs"]
 mod tree;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/stripes.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/stripes.rs"]
 pub mod stripes;
 
 /// The wallet verified the header signatures. Recheck every addressed row,

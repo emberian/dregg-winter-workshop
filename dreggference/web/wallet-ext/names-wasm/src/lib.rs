@@ -26,7 +26,7 @@ mod mirror_engine {
 }
 use mirror_engine::{Asset, Digest, Key, NATIVE, step};
 #[allow(dead_code)]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_note.rs"]
 pub mod shielded_note;
 
 use dsig_binfield::BinZkProfile;

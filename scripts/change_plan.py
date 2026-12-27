@@ -16,7 +16,7 @@ GATES = 'scripts/integrator-gates.tsv'
 ARTS = 'scripts/artifacts.tsv'
 # lb-rustc enables incremental test builds for these packages. Source paths
 # and test names always come from the proposed manifests and module trees.
-INCREMENTAL = {'solana-squared-runtime', 'solana-squared-rehearsal', 'solana-squared-wire', 'solana-squared-web', 'solana-squared-book', 'solana-squared-prover-market', 'panzk-zkvm', 'solana-squared-node', 'dreggference-node', 'dreggference-sdk'}
+INCREMENTAL = {'panzk-vm', 'panzk-ledger', 'panzk-orders', 'panzk-programs', 'panzk-tibe', 'panzk-notes', 'panzk-contracts', 'panzk-samasika', 'panzk-sequencing', 'solana-squared-runtime', 'solana-squared-rehearsal', 'solana-squared-wire', 'solana-squared-web', 'solana-squared-book', 'solana-squared-prover-market', 'panzk-zkvm', 'solana-squared-node', 'dreggference-node', 'dreggference-sdk'}
 
 
 def git(*args, data=None, env=None):

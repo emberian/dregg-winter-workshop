@@ -30,7 +30,7 @@ For each episode, generate the prompt with `Agent::rv64_prompt`, run `rv-cfg-wit
 
 ### Check a spending theorem at registration
 
-If you require a closed `.zolean` theorem about the brain and its spending policy, use [SpendPolicy](../../panzk/crates/panzk-zkvm/src/solana_squared/agent/brain/caps.rs). Pin the environment root and constant identifiers from a Lean interface you have reviewed. The interface decides the meaning of the statement. There is no default environment for this policy. A certificate cannot supply these pins.
+If you require a closed `.zolean` theorem about the brain and its spending policy, use [SpendPolicy](../../panzk/crates/panzk-ledger/src/solana_squared/agent/brain/caps.rs). Pin the environment root and constant identifiers from a Lean interface you have reviewed. The interface decides the meaning of the statement. There is no default environment for this policy. A certificate cannot supply these pins.
 
 The predicate takes four arguments. The first two are the 400-bit brain and terms digests. The third is the 64-bit epoch length. Encode bytes in order, each byte least significant bit first, preserving high zeros. The fourth is a list of triples of 64-bit strings for asset, reserve and epoch cap. Start with asset zero and then follow `Terms::asset_caps` exactly. Mark `Bits.nil`, `Bits.b0`, `Bits.b1`, `Caps.nil` and `Caps.cons` as constructors.
 
@@ -78,7 +78,7 @@ The opening is part of registration. For this vault, copy `fold::FOLD_OPENING` a
 
 ## Register a joined account
 
-Use the [CPI library](../../panzk/crates/panzk-zkvm/src/solana_squared/step/closing/cpi.rs) when private authorization and a public state transition must agree. The book calls two verifiers. Registration must pin the exact intended child programs. A proof submitted by a user is never a source of deployment keys.
+Use the [CPI library](../../panzk/crates/panzk-ledger/src/solana_squared/step/closing/cpi.rs) when private authorization and a public state transition must agree. The book calls two verifiers. Registration must pin the exact intended child programs. A proof submitted by a user is never a source of deployment keys.
 
 1. Register a state program with four arguments and 17 outputs. For persistent KV, use a program that authenticates every read and update against the previous root and binds the caller. A generic port program does not establish those facts. Use the program’s `LastWireProof::files` for the chosen room and `panzk-verifier-emit --descriptor DIR` to derive its descriptor.
 2. Build a Common128 word predicate with 25 public words, as in the table, and 32 context bytes. Run `cargo run --locked -p panzk-zkvm --example record_hiding -- DIR POLICY.slbc 32`, then `panzk-verifier-emit --hiding DIR`. Keep this descriptor and the matching circuit together.

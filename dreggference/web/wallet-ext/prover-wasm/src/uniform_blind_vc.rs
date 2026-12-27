@@ -9,11 +9,11 @@ pub enum ClockWheelError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatelessGapError {}
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/holder.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/uniform_blind_vc/holder.rs"]
 #[allow(dead_code)]
 mod holder;
 #[cfg(feature = "spends")]
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/presentation.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/uniform_blind_vc/presentation.rs"]
 #[allow(dead_code)]
 mod presentation;
 pub use holder::*;

@@ -9,7 +9,7 @@ pub enum ClockWheelError {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatelessGapError {}
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/holder.rs"]
+#[path = "../../../../../panzk/crates/panzk-vm/src/uniform_blind_vc/holder.rs"]
 #[allow(dead_code)]
 mod holder;
 pub use holder::*;

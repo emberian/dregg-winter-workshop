@@ -3,10 +3,10 @@
 
 use crate::{Digest, shielded_note, shielded_spend};
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/credentials/held.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/credentials/held.rs"]
 #[allow(dead_code)]
 mod held;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/credentials/proofs.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/credentials/proofs.rs"]
 #[allow(dead_code)]
 mod proofs;
 pub use held::*;

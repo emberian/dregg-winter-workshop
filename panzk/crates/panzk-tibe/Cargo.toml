@@ -1,0 +1,13 @@
+[package]
+name = "panzk-tibe"
+description = "Lattice threshold order sealer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-field = { workspace = true, features = ["std"] }
+pqtr-core = { git = "https://github.com/emberian/pqtr", rev = "756c413fcb9c4c6eb1c6316c92536dfdeed498f9" }
+zeroize = { workspace = true }
+chacha20poly1305 = { workspace = true }

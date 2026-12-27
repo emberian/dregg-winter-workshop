@@ -15,5 +15,5 @@ case $# in
     1) if [[ $1 == --live ]]; then export DWW_RES_LIVE=1; else export DWW_RES_AMOUNT="$1"; fi ;;
     *) echo "usage: run [--trace] [--live | 'copies * n']" >&2; exit 2 ;;
 esac
-exec cargo test --locked --offline -j2 -p panzk-zkvm --lib \
+exec cargo test --locked --offline -j2 -p panzk-vm --lib \
   agent_continuation::tests::res_bushel::repair -- --exact --ignored --nocapture --test-threads=1

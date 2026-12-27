@@ -189,7 +189,7 @@ scripts/emit-all panzk/zklean-vaultfloor     # the floors
 scripts/emit-all panzk/zklean-agile          # verifiers
 ```
 
-**4. Prove and verify.** `ZoleanCert` in `panzk/crates/panzk-zkvm/src/zolean.rs`: `prove_zklean_zk` makes a hiding certificate, `prove_zklean_zk_padded` one whose size says nothing of the proof's, and `verify_closed` checks one against an environment and a goal. A certificate of a floor is about 1.1 MB and took 11 to 146 seconds to make.
+**4. Prove and verify.** `ZoleanCert` in `panzk/crates/panzk-vm/src/zolean.rs`: `prove_zklean_zk` makes a hiding certificate, `prove_zklean_zk_padded` one whose size says nothing of the proof's, and `verify_closed` checks one against an environment and a goal. A certificate of a floor is about 1.1 MB and took 11 to 146 seconds to make.
 
 **What can go wrong.** The certificate is refused if the goal is another floor's, if a constant of the interface differs in one bit, or if the proof cites a constant that is not public. The kernel book checks a derivation. It does not search for one, so a proof that Lean's elaborator finds by unfolding for a long time has to be written out more directly.
 

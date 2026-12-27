@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 (cd docs && lake build atomic-payouts)
 docs/.lake/build/bin/atomic-payouts >"$work/expected"
-cp panzk/crates/panzk-zkvm/src/anchor_powercall.rs docs/notes/payout-oracle.rs "$work/"
+cp panzk/crates/panzk-vm/src/anchor_powercall.rs docs/notes/payout-oracle.rs "$work/"
 rustc +1.99.1 --edition 2024 -Ccodegen-units=1 -Copt-level=1 \
   -L "dependency=$(dirname "$PANZK")" --extern "original=$PANZK" \
   --extern "dsig_field=$FIELD" --extern "dsig_binfield=$BINFIELD" \

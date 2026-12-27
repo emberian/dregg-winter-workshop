@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroize;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/collection.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/collection.rs"]
 #[allow(dead_code)]
 pub mod collection;
 #[path = "../../../../crates/oblivious-naming/src/kept.rs"]

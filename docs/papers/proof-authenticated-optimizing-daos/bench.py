@@ -36,12 +36,12 @@ def require(ok, why):
 
 def build(profile):
     subprocess.run(["lake", "build", *(v[0] for v in CASES.values())], cwd=LEAN, check=True)
-    command = ["cargo", "test", "--lib", "-p", "panzk-zkvm", "--locked", "--no-run",
+    command = ["cargo", "test", "--lib", "-p", "panzk-ledger", "--locked", "--no-run",
                "--profile", profile, "--message-format=json-render-diagnostics"]
     stream = subprocess.check_output(command, cwd=ROOT, text=True)
     binaries = [row["executable"] for row in map(json.loads, stream.splitlines())
-                if row.get("executable") and row["target"]["name"] == "panzk_zkvm" and row["profile"]["test"]]
-    require(len(binaries) == 1, "Expected one panzk-zkvm library test binary")
+                if row.get("executable") and row["target"]["name"] == "panzk_ledger" and row["profile"]["test"]]
+    require(len(binaries) == 1, "Expected one panzk-ledger library test binary")
     return binaries[0]
 
 

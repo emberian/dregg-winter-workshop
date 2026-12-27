@@ -8,19 +8,19 @@ use dsig_field::keccak::digest50_framed as digest50;
 #[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/operator.rs"]
 #[allow(dead_code)]
 pub mod operator;
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/qwen_gate.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/qwen_gate.rs"]
 // The wallet has no screen to know, so what comes after one is never reached.
 #[allow(dead_code, unreachable_code, unused_variables)]
 pub mod qwen_gate;
 
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/guarded_wallet.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/guarded_wallet.rs"]
 #[allow(dead_code)]
 pub mod guarded_wallet;
 
 pub mod tree {
     pub use panzk_unimodular_clearing::trie::{Trie, value_hash};
 }
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/routed_nullifiers.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/routed_nullifiers.rs"]
 #[allow(dead_code)]
 pub mod routed_nullifiers;
 
@@ -32,32 +32,32 @@ pub mod flow_curve;
 pub mod flow_keeper;
 
 /// Notes, offers and spends of a shielded account.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_note.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_note.rs"]
 #[allow(dead_code)]
 pub mod shielded_note;
 
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/market_rule.rs"]
+#[path = "../../../../../panzk/crates/panzk-contracts/src/solana_squared/market_rule.rs"]
 #[allow(dead_code)]
 pub mod market_rule;
 /// Programs over the claims of several markets.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/portfolio.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/portfolio.rs"]
 #[allow(dead_code)]
 pub mod portfolio;
 /// Markets of claims: their keys, their legs' notes and what a spend of those is of.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_key.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/partition_key.rs"]
 #[allow(dead_code)]
 pub mod partition_key;
 /// The hall where those legs trade.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/partition_hall.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/partition_hall.rs"]
 #[allow(dead_code)]
 pub mod partition_hall;
 /// A piece of the studio as its holder has it.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/collection/held.rs"]
+#[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/collection/held.rs"]
 #[allow(dead_code)]
 pub mod held;
 /// Credentials as their holder keeps them, and what the prover on this device is given.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/credentials/held.rs"]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/credentials/held.rs"]
 #[allow(dead_code)]
 pub mod credentials;
 
@@ -74,7 +74,7 @@ pub mod slot_encrypt;
 use evidence::Address;
 
 /// One-time keys, and what that file takes from beside it.
-#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/keys.rs"]
+#[path = "../../../../../panzk/crates/panzk-orders/src/solana_squared/step/keys.rs"]
 mod one_time;
 use step::{KEY_DEPTH, Root};
 fn h(a: Root, b: Root) -> Root {

@@ -38,7 +38,7 @@ use super::{bad_request, hex, ms_since, str_field};
 /// The Lean 4 kernel `.export` corpus the custom inductive is checked against (the same file the
 /// crate's own custom-inductive tests use as their base environment).
 const LEAN4_CORPUS_EXPORT: &str =
-    include_str!("../../../../../panzk/crates/panzk-zkvm/src/zolean_corpus.export");
+    include_str!("../../../../../panzk/crates/panzk-vm/src/zolean_corpus.export");
 
 /// Tactic names accepted in `tactic`.
 pub const TACTICS: &[&str] = &[

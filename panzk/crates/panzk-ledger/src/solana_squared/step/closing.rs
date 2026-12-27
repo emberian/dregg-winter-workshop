@@ -1,0 +1,445 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A batch and the proofs of what it claims, as one proof.
+//!
+//! The program is Lean's `PanZk.Zkvm.SolanaSquared.Closing.closingBook`. Its run verifies the transparent proof of a batch, or of a fold of
+//! batches ([`super::fold`]), and beside it a proof of each claim that is shown so; its statement is the span's with the digest of the claims that are
+//! left. With none, whoever checks a [`ClosingZk`] holds nothing else: no proof of a market's orders, no bundle.
+//!
+//! What is shown so is a leg of an account whose key is a [`ProvenKey`]: it names the shapes of proofs of one program (the names of their
+//! [`Descriptor`]s), and a leg is good when one of those proofs says that the program's run on the key's terms goes from the account's commitment before
+//! to the one after, and gains what the leg moves. Any program with the statement of a venue's book will do ([`crate::solana_squared::fission`]): four words
+//! of terms, and the account's gain in lamports and in its asset as the second and third output. This program does not name it.
+//!
+//! An account whose program pays somebody has the other kind of key ([`ProvenKey::bound_vk`]): its proofs state the transaction, the count, the slot, the account and the ledger ([`Place`]) and are taken in a
+//! lane that compares them with the leg's (Lean `boundProg`, `bound_leg`). Under a [`ProvenKey::vk`] nothing says which transaction a proof was made for, so whoever makes the batch would choose who is paid.
+//!
+//! And the legs of who traded with a market: they signed orders ([`super::orders`]), and a proof of their legs is taken with the market's when both name the same orders, paid
+//! the same.
+//!
+//! And the leg of a ledger inside this one ([`super::child`]): what shows it is a proof under this proof's own keys of what that ledger did, a batch's, a fold's or another closing's, which leaves
+//! nothing to be claimed. So one proof is of a ledger and of all that is inside it, at any depth, and L1 checks that one (Lean `SolanaSquaredClosingTree.runs_settle`).
+//!
+//! **Who sees what.** The proofs taken here hide nothing. Whoever makes this proof has them whole, with what their makers wrote in them; so a leg
+//! that is to stay hidden from the maker of the batch is none of these, and is left. Whoever receives a [`ClosingZk`] sees its statement.
+
+#[path = "studio.rs"]
+pub mod studio;
+
+use std::sync::OnceLock;
+
+pub mod directory;
+pub mod cpi;
+
+use dsig_binfield::{BinZkProfile, Destination};
+
+use super::claims::Claim;
+use dsig_solana_wire::claim_run::child::lands;
+#[cfg(test)]
+use dsig_solana_wire::ledger_run::Crossing;
+use dsig_solana_wire::ledger_run::owe;
+
+use super::child::Settles;
+use super::fold::{CLOSING_KEY, Child, FOLD_OPENING, Flows, Keys, ORDERS_KEY, ROOMS, any_batch, fold_room};
+use super::last_wire::LastWireProof;
+use super::{FUEL, LIMIT, Root, StepError, ZERO, batch_statement, chain, h};
+use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
+use crate::verifier_machine::Descriptor;
+
+#[path = "program_call.rs"]
+mod program_call;
+pub use program_call::ProgramCall;
+pub(crate) use program_call::VERIFIER_BOOK;
+
+/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`).
+const ENTRY: u64 = 9;
+const LEFT: u64 = 13;
+const PROVED: u64 = 14;
+const DONE: u64 = 15;
+const TRADED: u64 = 16;
+const BELOW: u64 = 17;
+const BOUND: u64 = 18;
+
+/// The market whose proofs' shape Lean emits ([`crate::solana_squared::fission_child`]), and the proofs of orders: directories beside those of the rooms.
+pub const MARKET: &str = "cpmm";
+pub const ORDERS: &str = "orders";
+/// The proofs of closings, as another proof takes them in: a directory beside those.
+pub const SHAPE: &str = "closing";
+
+/// The lanes for ledgers inside one closing. Their proofs share the verifier with the batch's proof.
+pub const MAX_BELOW: usize = 3;
+
+/// The counts that a closing's proof is padded to. Up to four proofs share the verifier lanes
+/// inherited from [`fold_room`]. Three open proofs fit, four do not. Ledgers inside share 64 entry and 64 exit lanes.
+/// The table has `2^32` bits.
+pub fn room() -> SemTileCounts {
+    let mut room = fold_room();
+    let most = |x: &mut usize, n: usize| *x = n.max(*x);
+    most(&mut room.activations[0], 4);
+    most(&mut room.activations[4], 64);
+    // The parent batch and two child ledgers each need 1,441 word checks in the open room.
+    most(&mut room.activations[7], 4_608);
+    most(&mut room.activations[8], 12);
+    room.activations.truncate(9);
+    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3]);
+    room
+}
+
+/// How many times the digest of a [`ProvenKey`] ends in its last block: the levels of a tree of one-time keys (Lean `keyDepth`).
+const TAIL: usize = 10;
+
+/// The key of an account whose legs are shown by proofs (Lean `provenKey`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvenKey {
+    /// The names of the shapes that a proof may be of ([`Descriptor::digest`]): the program's proofs in each of its rooms.
+    pub shapes: Vec<Root>,
+    /// The program's four public arguments.
+    pub terms: Root,
+    /// The asset that its third output is of.
+    pub asset: u64,
+}
+
+impl ProvenKey {
+    /// The key. Nobody signs under it, whatever its shapes are (Lean `provenKey_is_not_one`).
+    pub fn vk(&self) -> Root {
+        self.of_kind(18)
+    }
+
+    /// The key of an account whose proofs say where their leg is ([`Place`]; Lean `boundKey`). It is no [`Self::vk`], and no lane takes a leg of the one for a leg of the other.
+    pub fn bound_vk(&self) -> Root {
+        self.of_kind(23)
+    }
+
+    fn of_kind(&self, kind: u64) -> Root {
+        let blocks = [chain(&self.shapes), self.terms].into_iter().chain([[19, 0, 0, 0]; TAIL]);
+        blocks.fold([kind, self.asset, 0, 0], h)
+    }
+}
+
+/// Where a leg is, as a program under a [`ProvenKey::bound_vk`] states it (Lean `Where`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub tx: Root,
+    /// The account's count: no two legs of it have one.
+    pub nonce: u64,
+    pub slot: u64,
+    pub key: Root,
+    pub inst: Root,
+}
+
+impl Place {
+    /// The place of the claim, in the ledger `inst`.
+    pub fn of(inst: &Root, claim: &Claim) -> Option<Self> {
+        let Claim::Leg { tx, key, nonce, slot, .. } = claim else { return None };
+        Some(Place { tx: *tx, nonce: *nonce, slot: *slot, key: *key, inst: *inst })
+    }
+
+    /// The program's outputs after the first, which is its own, and the account's gains in lamports and in the asset.
+    pub fn outs(&self) -> [u64; 14] {
+        let mut o = [0; 14];
+        o[..4].copy_from_slice(&self.tx);
+        o[4..6].copy_from_slice(&[self.nonce, self.slot]);
+        o[6..].copy_from_slice([self.key, self.inst].as_flattened());
+        o
+    }
+}
+
+/// A proof that shows a leg of an account under a [`ProvenKey`].
+#[derive(Clone, Debug)]
+pub struct ProvenLeg {
+    pub key: ProvenKey,
+    /// The proof's shape, one of the key's.
+    pub shape: Descriptor,
+    pub proof: LastWireProof,
+}
+
+/// The proof that shows the legs of a transaction's orders on a market ([`super::orders::prove`]).
+#[derive(Clone, Debug)]
+pub struct OrdersLegs {
+    pub shape: Descriptor,
+    pub proof: LastWireProof,
+}
+
+/// What shows the leg of a ledger inside: what the transaction that settles it is made of, the program that its account's key names ([`super::child::Code::program`]), and the proof of what it did.
+#[derive(Clone, Debug)]
+pub struct BelowLeg {
+    pub settles: Settles,
+    pub program: Root,
+    pub span: Child,
+}
+
+/// What becomes of the next claims of a batch, in their order.
+#[derive(Clone, Copy, Debug)]
+pub enum Shown<'a> {
+    /// One stays a claim, for whoever checks the proof.
+    Left,
+    /// A caller supplied the verifier block instead of a local program.
+    Transmitted(&'a Claim, &'a ProgramCall),
+    /// The proof shows a leg.
+    Proven(&'a Claim, &'a ProvenLeg),
+    /// The proof shows a leg of an account under a [`ProvenKey::bound_vk`], and says where it is.
+    Bound(&'a Claim, &'a ProvenLeg),
+    /// The first proof shows as many claims as it has orders, and the second the market's leg, which is the claim after them.
+    Traded(&'a OrdersLegs, &'a Claim, &'a ProvenLeg),
+    /// The proof of what a ledger inside did shows its account's leg.
+    Below(&'a Claim, &'a BelowLeg),
+}
+
+/// The program, whose keys' digest is in its statement ([`closing_book`]). L1 settles by a root over such a proof ([`super::fold::FoldBook::read_root`]).
+pub struct ClosingBook {
+    program: SemVmProgram,
+}
+
+/// A batch, or a span of them, proved with the proofs of its claims.
+#[derive(Clone, Debug)]
+pub struct ClosingZk {
+    /// The ledger's root after it.
+    pub post: Root,
+    pub acts: u64,
+    pub ret0: u64,
+    pub fuel_out: u64,
+    pub proof: SemVmZkProof,
+}
+
+/// The program, as Lean emits it.
+pub fn closing_book() -> &'static ClosingBook {
+    static BOOK: OnceLock<ClosingBook> = OnceLock::new();
+    BOOK.get_or_init(|| {
+        let program = SemVmProgram::from_lean_state_book_bytes(include_bytes!("../../../../panzk-zkvm/artifacts/sem_vm/solana_squared_closing.semstate")).expect("the emitted book loads");
+        assert_eq!(program.state_abi(), Some(StateAbi { nargs: 8, nouts: 13 }));
+        assert_eq!(
+            program.regions().len(),
+            room().activations.len(),
+            "stale closing program, refresh the closing book and verifier descriptors"
+        );
+        ClosingBook { program }
+    })
+}
+
+/// The descriptor that Lean emitted for the shape `name`, in the directory of all (`artifacts/sem_vm/verifier`).
+pub fn descriptor(dir: &std::path::Path, name: &str) -> Result<Descriptor, String> {
+    let path = dir.join(name).join("verifier.desc");
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e} (scripts/emit-all panzk/verifier)", path.display()))?;
+    Descriptor::from_bytes(&bytes).map_err(|e| format!("{}: {e:?}", path.display()))
+}
+
+/// Append `words` at an even cell of `heap`, where a digest or a proof's part may start, and return the cell.
+fn put(heap: &mut Vec<u64>, words: impl IntoIterator<Item = u64>) -> u64 {
+    heap.resize(heap.len().next_multiple_of(4), 0);
+    let at = heap.len() as u64 / 2;
+    heap.extend(words);
+    at
+}
+
+/// A proof's part of the heap, and the record that a lane takes it in by (Lean `takenM`): where the part is, the number of its shape's name among `names`, and where those are.
+fn taken(heap: &mut Vec<u64>, shape: &Descriptor, proof: &LastWireProof, names: &[Root]) -> Result<[u64; 4], StepError> {
+    let base = shape.append_main_block(heap, &proof.streams()?)?;
+    let at = put(heap, names.iter().flatten().copied());
+    let name = shape.digest();
+    let place = names.iter().position(|n| *n == name).unwrap_or(names.len());
+    Ok([base, place as u64, at, names.len() as u64])
+}
+
+/// The record of the leg of a ledger inside (Lean `belowProg`); `keys` is the cell of the names of the keys and how many they are.
+fn below(heap: &mut Vec<u64>, keys: &Keys, names: [u64; 2], claim: &Claim, by: &BelowLeg) -> Result<[Root; 7], StepError> {
+    let Claim::Leg { nonce, slot, .. } = claim else {
+        return Err(StepError::Shape("a claim that is no ledger's"));
+    };
+    let descriptor = keys.get(by.span.key).ok_or(StepError::Shape("a proof of no key"))?;
+    let base = descriptor.append_main_block(heap, &by.span.proof.streams()?)?;
+    let s = &by.settles;
+    let place = |k: &Root| s.touched.iter().position(|t| t == k).ok_or(StepError::Shape("an account that the transaction does not touch"));
+    let home = s.exits.iter().find(|x| lands(x)).map_or(Ok(0), |x| place(&x.to))?;
+    let touched = put(heap, s.touched.iter().flatten().copied());
+    let deposits = put(heap, s.deposits.iter().flat_map(|x| x.blocks(1)).flatten());
+    // Write in reverse so each exit carries the suffix owed after it, in original exit order.
+    let mut owed = ZERO;
+    let exits = put(heap, std::iter::repeat_n(0, 16 * s.exits.len()));
+    let start = 2 * exits as usize;
+    for (x, row) in s.exits.iter().zip(heap[start..].chunks_exact_mut(16)).rev() {
+        row[..12].copy_from_slice(x.blocks(2).as_flattened());
+        row[12..].copy_from_slice(&owed);
+        if !lands(x) {
+            owed = owe(x, &owed);
+        }
+    }
+    let len = |n: usize| n as u64;
+    Ok([
+        [base, by.span.key as u64, names[0], names[1]],
+        by.program,
+        s.key,
+        [s.number, *nonce, *slot, len(place(&s.key)?)],
+        [touched, len(s.touched.len()), len(home), 0],
+        [deposits, len(s.deposits.len()), exits, len(s.exits.len())],
+        owed,
+    ])
+}
+
+/// The record of a leg that a proof shows (Lean `legM`), under a key of either kind.
+fn leg(heap: &mut Vec<u64>, claim: &Claim, by: &ProvenLeg) -> Result<[Root; 9], StepError> {
+    let Claim::Leg { tx, key, commitment, moves, before, nonce, slot, .. } = claim else {
+        return Err(StepError::Shape("a claim that no program's proof shows"));
+    };
+    Ok([
+        *tx, *key, *commitment, moves.words(), *before, [*nonce, *slot, 0, 0], chain(&by.key.shapes), by.key.terms,
+        taken(heap, &by.shape, &by.proof, &by.key.shapes)?,
+    ])
+}
+
+/// Every proof puts its whole main block in the arena. Skip prefixes that cannot even hold
+/// those blocks, before building their transcripts. The actual run checks records and all other limits.
+fn below_limit(room: &SemTileCounts, keys: &Keys, batch: &Child, legs: &[(usize, &Claim, &BelowLeg)]) -> Result<usize, StepError> {
+    let words = |c: &Child| keys.get(c.key).map(Descriptor::block_words).ok_or(StepError::Shape("a proof of no key"));
+    let mut remaining = room.arena_words.saturating_sub(words(batch)?);
+    let mut count = 0;
+    for (_, _, by) in legs.iter().take(MAX_BELOW) {
+        let Some(rest) = remaining.checked_sub(words(&by.span)?) else { break };
+        remaining = rest;
+        count += 1;
+    }
+    Ok(count)
+}
+
+impl ClosingBook {
+    pub fn program(&self) -> &SemVmProgram {
+        &self.program
+    }
+
+    /// The run's heap (Lean `closingProg`): the batch's proof and the number of its key; the claims' records; and in cell 4 the keys. A record is its lane's number and what that lane reads.
+    fn arena(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<Vec<u64>, StepError> {
+        let mut heap = vec![0; 12];
+        let all = keys.names();
+        let first = put(&mut heap, all.iter().flatten().copied());
+        let names = [first, all.len() as u64];
+        heap[8..10].copy_from_slice(&names);
+        let descriptor = keys.get(batch.key).ok_or(StepError::Shape("a batch of no key"))?;
+        let base = descriptor.append_main_block(&mut heap, &batch.proof.streams()?)?;
+        heap[..2].copy_from_slice(&[base, batch.key as u64]);
+        let (mut records, mut claims) = (Vec::new(), &batch.claims[..]);
+        let mut next = |n: u64| -> Result<Root, StepError> {
+            let (some, rest) = usize::try_from(n).ok().and_then(|n| claims.split_at_checked(n)).ok_or(StepError::Shape("more shown than there are claims"))?;
+            claims = rest;
+            Ok(some.last().copied().unwrap_or_default())
+        };
+        for s in shown {
+            match s {
+                Shown::Left => records.extend_from_slice([[LEFT, 0, 0, 0], next(1)?].as_flattened()),
+                Shown::Transmitted(claim, by) => {
+                    next(1)?;
+                    let (tag, rec) = by.append(inst, &mut heap, claim)?;
+                    records.extend([tag, 0, 0, 0]);
+                    records.extend_from_slice(rec.as_flattened());
+                }
+                Shown::Proven(claim, by) | Shown::Bound(claim, by) => {
+                    next(1)?;
+                    records.extend([if matches!(s, Shown::Bound(..)) { BOUND } else { PROVED }, 0, 0, 0]);
+                    records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
+                }
+                Shown::Traded(orders, claim, by) => {
+                    next(orders.proof.statement.outs[0])?;
+                    next(1)?;
+                    records.extend([TRADED, 0, 0, 0]);
+                    let base = orders.shape.append_main_block(&mut heap, &orders.proof.streams()?)?;
+                    records.extend([base, ORDERS_KEY as u64, names[0], names[1]]);
+                    records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
+                }
+                Shown::Below(claim, by) => {
+                    next(1)?;
+                    records.extend([BELOW, 0, 0, 0]);
+                    records.extend_from_slice(below(&mut heap, keys, names, claim, by)?.as_flattened());
+                }
+            }
+        }
+        if !claims.is_empty() {
+            return Err(StepError::Shape("not a word on every claim"));
+        }
+        records.extend([DONE, 0, 0, 0]);
+        heap[2] = put(&mut heap, records);
+        Ok(heap)
+    }
+
+    fn execute(&self, inst: &Root, keys: &Root, pre: Root, heap: Vec<u64>) -> Result<SemExecution, SemVmError> {
+        self.program.execute_with_args(ENTRY, 0, 0, [*inst, *keys].as_flattened(), FUEL, pre, heap)
+    }
+
+    /// The run on the proof of a batch of the instance `inst`, of all whose claims, in order, `shown` says what becomes.
+    pub fn run(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>]) -> Result<SemExecution, StepError> {
+        let exec = self.execute(inst, &keys.digest(), batch.statement().pre_root, self.arena(inst, keys, batch, shown)?)?;
+        if exec.statement.outcome != SemOutcome::Ok {
+            return Err(StepError::Refused);
+        }
+        Ok(exec)
+    }
+
+    /// Prove [`Self::run`] and hide everything but its statement.
+    pub fn prove(&self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>], profile: BinZkProfile, entropy: [u8; 32]) -> Result<ClosingZk, StepError> {
+        let exec = self.run(inst, keys, batch, shown)?;
+        let s = &exec.statement;
+        let options = SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy);
+        Ok(ClosingZk { post: s.settled_root, acts: s.outs[0], ret0: s.ret0, fuel_out: s.fuel_out, proof: self.program.prove(&exec, &options)? })
+    }
+
+    /// The same run as a child of a fold or of another closing: a transparent proof in the room of closings. It names the claims that are left, and what the batch took in and paid.
+    pub fn prove_child(&'static self, inst: &Root, keys: &Keys, batch: &Child, shown: &[Shown<'_>], entropy: [u8; 32]) -> Result<Child, StepError> {
+        self.prove_run(batch, shown, self.run(inst, keys, batch, shown)?, entropy)
+    }
+
+    /// Take the longest fitting prefix and return how many legs it closed. Positions are among the claims
+    /// the batch still has. Only an oversized run may be split. A refused proof fails the whole closing.
+    pub fn prove_below(&'static self, inst: &Root, keys: &Keys, batch: &Child, legs: &[(usize, &Claim, &BelowLeg)], entropy: [u8; 32]) -> Result<(Child, usize), StepError> {
+        let room = room();
+        let count = below_limit(&room, keys, batch, legs)?;
+        let mut shown = vec![Shown::Left; batch.claims.len()];
+        for &(at, claim, by) in &legs[..count] {
+            let slot = shown.get_mut(at).ok_or(StepError::Shape("no such claim"))?;
+            if !matches!(slot, Shown::Left) {
+                return Err(StepError::Shape("the same claim twice"));
+            }
+            *slot = Shown::Below(claim, by);
+        }
+        for n in (1..=count).rev() {
+            let exec = self.run(inst, keys, batch, &shown)?;
+            if SemTileCounts::of(&exec).fits(&room) {
+                return Ok((self.prove_run(batch, &shown, exec, entropy)?, n));
+            }
+            shown[legs[n - 1].0] = Shown::Left;
+        }
+        Err(StepError::Shape("no ledger fits in this closing"))
+    }
+
+    fn prove_run(&'static self, batch: &Child, shown: &[Shown<'_>], exec: SemExecution, entropy: [u8; 32]) -> Result<Child, StepError> {
+        let proof = LastWireProof::of(&self.program, exec, FOLD_OPENING, &room(), entropy)?;
+        let (mut claims, mut at) = (Vec::new(), 0);
+        for s in shown {
+            match s {
+                Shown::Left => claims.push(batch.claims[at]),
+                Shown::Traded(orders, ..) => at += orders.proof.statement.outs[0] as usize,
+                Shown::Transmitted(..) | Shown::Proven(..) | Shown::Bound(..) | Shown::Below(..) => {}
+            }
+            at += 1;
+        }
+        Ok(Child { proof, key: CLOSING_KEY, claims, deposits: batch.deposits.clone(), exits: batch.exits.clone() })
+    }
+
+    /// What Lean reads of the shape of such a child ([`SHAPE`]). It is of the room's counts and of no keys in particular, so a batch that leaves no claim has it.
+    pub fn shape_files(&'static self, rooms: [Descriptor; ROOMS.len()]) -> Result<Vec<(&'static str, String)>, StepError> {
+        let (inst, child) = any_batch()?;
+        Ok(self.prove_child(&inst, &Keys::of_rooms(rooms), &child, &[], [3; 32])?.proof.files()?)
+    }
+
+    /// Check that batches of `inst` take the ledger under `pre` to one under `z.post`, have the flows `by`, and leave the claims whose digests are `left`, in
+    /// order; `keys` is [`Keys::digest`]. The claims left are still to be checked; with none, nothing is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify(&self, inst: &Root, keys: &Root, pre: &Root, left: &[Root], by: &Flows, profile: BinZkProfile, z: &ClosingZk) -> Result<(), SemVmError> {
+        if by.deposits.iter().chain(&by.exits).any(|x| x.n >= LIMIT) {
+            return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
+        }
+        let mut statement = batch_statement(inst, pre, &z.post, z.acts, &chain(left), [&by.deposits, &by.exits], [FUEL, z.ret0, z.fuel_out]);
+        statement.entry_region = ENTRY;
+        statement.args.extend(keys);
+        self.program.verify(&statement, &z.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
+    }
+}
+
+#[cfg(test)]
+#[path = "closing_tests.rs"]
+mod tests;

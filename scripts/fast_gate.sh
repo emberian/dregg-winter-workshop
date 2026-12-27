@@ -68,7 +68,7 @@ run "sheetpan: VK build, gadgets, Keccak layers" cargo test -p dsig-sheetpan --l
 run "sem_vm scenarios" cargo test -p panzk-zkvm --test sem_vm_v2
 run "sem_vm field rows" cargo test -p panzk-zkvm --test sem_vm_fields
 run "sem_vm ports" cargo test -p panzk-zkvm --test sem_vm_ports
-run "sem_vm library, layerless spine, grant merge" cargo test -p panzk-zkvm --lib -- \
+run "sem_vm library, layerless spine, grant merge" cargo test -p panzk-vm --lib -- \
   sem_vm:: perm_chain layerless_spine::tests \
   bushel_host::tests::grant_slices_merge_only_when_exactly_adjacent
 # One call, so a failing pin does not keep the other two from running.
