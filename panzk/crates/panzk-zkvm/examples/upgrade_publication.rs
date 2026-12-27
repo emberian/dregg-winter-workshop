@@ -5,7 +5,7 @@
 #[path = "repository/da.rs"]
 mod da;
 #[allow(dead_code)]
-#[path = "../src/lair/tests/upgrade_policy.rs"]
+#[path = "../../panzk-vm/src/lair/tests/upgrade_policy.rs"]
 mod upgrade_policy;
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
 use dsig_realcrypto::sha256::sha256;

@@ -215,7 +215,7 @@ impl ProgramCall {
         static BOOK: OnceLock<Result<SemVmProgram, String>> = OnceLock::new();
         let vm = BOOK.get_or_init(|| {
             let rooms = std::env::var_os("SSQ_L1_DIR").map(std::path::PathBuf::from).unwrap_or_else(||
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/solana_squared_l1"));
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm")).join("artifacts/sem_vm/solana_squared_l1"));
             let file = rooms.parent().ok_or("missing verifier directory")?.join(VERIFIER_BOOK);
             let b = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             SemVmProgram::from_lean_book_bytes(&b).map_err(|e| format!("{}: {e:?}", file.display()))

@@ -12,7 +12,7 @@ use dsig_binfield::{
     pcs::{WORD_CLAIM_INDEX_BITS, uniform::UniformPlan},
 };
 use dsig_slab::{Layout, SegId, zk::resolve_uniform_plan};
-#[path = "../src/fp_shape_trial.rs"]
+#[path = "../../panzk-vm/src/fp_shape_trial.rs"]
 mod fp_shape_trial;
 #[path = "profile_recursive_shape/combined.rs"]
 mod combined;
