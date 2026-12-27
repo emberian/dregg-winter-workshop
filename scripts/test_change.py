@@ -868,6 +868,11 @@ class Candidate(unittest.TestCase):
         bare, _ = self.make(files | {GATES: '# gates\n'})
         self.assertIn(built, plan(tree, bare.commit, {GATES})[0])
 
+    def test_release_node_script(self):
+        script = 'scripts/release-node'
+        tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
+        self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
+
     def test_heavy_node_gate_is_the_integrators(self):
         gate = 'heavy-page\ttree:w\tnode\t-\tbuild.mjs\theavy\t-\t-\nlight-page\ttree:w\tnode\t-\tbuild.mjs\tlight\tSIZE=1\t-\n'
         tree, _ = self.make({'w/build.mjs': 'export {}', GATES: '# gates\n' + gate})

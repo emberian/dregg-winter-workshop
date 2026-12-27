@@ -572,7 +572,7 @@ def plan(tree, base, paths):
             if not d or d == '.':
                 raise ValueError('no crate for ' + f)
             crates[d].add(f)
-        elif f.endswith('.sh') or f == 'scripts/check-consensus-wave':
+        elif f.endswith('.sh') or f in ('scripts/check-consensus-wave', 'scripts/release-node'):
             jobs.append(Job('lb', ('bash', '-n', f)))
         elif Path(f).name == '.gitignore':
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
