@@ -1649,7 +1649,7 @@ impl Claiming {
 
 /// One proof of a batch and one of each claim it leaves, and the parent settles all of it: a run of mainnet's token program,
 /// conservation steps, legs under a post-quantum wallet (its signatures in the leg, and in an aggregate), under an Ed25519 key and
-/// under a program's circuit, accounts and keys made in the batch, an upgrade with its consent and floor, and a deposit paid back.
+/// under a program's circuit, accounts and keys made in the batch, an upgrade with its consent and floor, and two exits.
 #[test]
 fn a_child_settles_with_what_it_claims() {
     let (u, holder) = (users(), user(66));
@@ -1677,8 +1677,7 @@ fn a_child_settles_with_what_it_claims() {
     let images = images.into_iter().map(|a| (a.pubkey, a)).collect();
     let mut c = Claiming { b: Batch::new(of.instance(), &ledger), chain, images, proofs: Vec::new() };
 
-    // Keys, accounts under them, one with a floor, and deposits: to two of them, to alice, who has no account, and to an address
-    // whose place the wallet has.
+    // Register the keys and create their accounts, one with a floor.
     let (pq, signer) = (VkDesc::PqWallet(keyset.clone()), VkDesc::Signer(addr(&holder)));
     for vk in [short(&pq), short(&signer), short(&naive.desc(&u.carol)), short(&one_row.desc(&u.carol))] {
         c.b.register(vk).unwrap();
@@ -1690,16 +1689,21 @@ fn a_child_settles_with_what_it_claims() {
     c.proofs.push(naive.proof(&u.carol));
     let mut squat = wallet_at;
     squat[31] ^= 1;
-    for (to, n) in [(alice, 100_000), (wallet_at, 50_000), (holder_at, 20_000)] {
+    // The fourth address shares 31 bytes with the wallet. Each gets its own deposit.
+    let deposits = [(alice, 120_000), (wallet_at, 30_000), (holder_at, 20_000), (squat, 70_000)];
+    for (to, n) in deposits {
         c.deposit_back(to, n, alice);
     }
-    c.b.deposit_back(root_of(&squat), 70_000, root_of(&alice)).unwrap();
+    assert_eq!(c.b.ledger().get(&root_of(&wallet_at)).unwrap().holds(), [(NATIVE, 30_000)]);
+    assert_eq!(c.b.ledger().get(&root_of(&squat)).unwrap().holds(), [(NATIVE, 70_000)]);
+    assert!(c.b.exits().is_empty());
 
     // The token program's run, a transfer, and an exit for carol.
     c.send(&u.alice, &[token_transfer(&u.alice, &u.bob, 250), transfer(alice, true, bob, 7), exit_to(alice, 30_000, carol)], None);
     // Two payments of the wallet, by two devices each: signatures in the leg, and stripped from it.
     let signed = |d: Digest| Proof::PqSigned { desc: pq.clone(), approval: [2, 0].map(|i| (i, devices[i as usize].sign(&d))).to_vec() };
-    c.send(&u.alice, &[transfer(wallet_at, false, bob, 3_000)], Some((wallet_at, [2; 4], -3_000, &signed)));
+    // Alice also withdraws 70,000 of her own deposit to the parent.
+    c.send(&u.alice, &[transfer(wallet_at, false, bob, 3_000), exit_to(alice, 70_000, alice)], Some((wallet_at, [2; 4], -3_000, &signed)));
     let kept = RefCell::new(Vec::new());
     let stripped = |d: Digest| {
         let one = |i: u8| {
@@ -1784,13 +1788,17 @@ fn a_child_settles_with_what_it_claims() {
     begin_with(&mut n, &CHILD, vk, ledger.commitment());
     let mut p = n.propose(&w, vec![Deposit::value(10_000_000, solana_key(&alice))]);
     p.act(Action::Deposit).unwrap();
-    // The parent's message makes the child's deposits and pays its exits, the one it sends back among them.
-    let mut asked: Vec<_> = [(alice, 100_000), (wallet_at, 50_000), (holder_at, 20_000), (squat, 70_000)].map(|(to, n)| into_child(alice, n, to)).to_vec();
-    asked.extend([give_back(alice, 70_000, 3), transfer(CHILD, false, carol, 30_000)]);
+    // The parent's message makes the child's deposits and pays its exits in order.
+    let mut asked = deposits.map(|(to, n)| into_child(alice, n, to)).to_vec();
+    asked.push(transfer(CHILD, false, carol, 30_000));
     let leg = |z: &BatchZk, b: &ClaimBundle, m: &[u8]| {
         let proof = StepProof { chain: code, message: m.to_vec(), called: vec![], batch: z.clone(), claims: b.clone() };
         vec![Leg { skip: 0, key: solana_key(&CHILD), commitment: after, deltas: lamports(140_000), proof: Proof::Step(Box::new(proof)) }]
     };
+    // Replacing Alice's exit with a refund of entry 3 must fail even with the same recipient and amount.
+    asked.push(give_back(alice, 70_000, 3));
+    assert_eq!(refused(send_with(&mut p, &u.alice, &asked, |_, m| leg(&z, &bundle, m))), Refused::Leg);
+    *asked.last_mut().unwrap() = transfer(CHILD, false, alice, 70_000);
     let mut run = |z: &BatchZk, b: &ClaimBundle| send_with(&mut p, &u.alice, &asked, |_, m| leg(z, b, m));
     // A claim left out with its proof: the batch's proof names them all.
     let (mut fewer, mut without) = (z.clone(), bundle.clone());
@@ -1799,7 +1807,7 @@ fn a_child_settles_with_what_it_claims() {
     assert_eq!(refused(run(&z, &ClaimBundle::default())), Refused::Leg);
     run(&z, &bundle).unwrap();
     let batch = p.finish();
-    // Alice paid 240,000 in and a fee, and has the 70,000 that nobody could take.
+    // Alice paid 240,000 in and a fee, and withdrew 70,000.
     assert_eq!((port(&n, &CHILD), balance(&n, &carol), balance(&n, &alice)), (140_000, 30_000, 10_000_000 - 240_000 - 5_000 + 70_000));
     let t = Instant::now();
     receive(&w, &w.chains[&n.chain], &batch, &batch.pre.commitment()).unwrap();
