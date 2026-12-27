@@ -1,17 +1,19 @@
 # Well-founded certificates on flat programs
 
-From this directory run `python3 run.py --output results --cpu 43 --perf`
+From this directory run `python3 run.py --output results --cpu 25 --perf`
 on Linux with the pinned Lean 4.37.1 toolchain, Lake and Python 3. Choose a
 CPU in your affinity mask and a fresh output directory. Omit `--perf` if user
 hardware events are unavailable. The quick smoke test is `python3 run.py
 --quick --output smoke`. To reuse a native binary built in the paper directory,
 pass `--binary ../.lake/build/bin/wfs-bench`.
 
-The archived timing and counter runs used logical CPU 43 of dregg-burst-3.
+The archived timing and counter runs used logical CPU 25 of dregg-burst-3.
 Its idle fraction in a two-second /proc/stat sample immediately before selection
-was 0.949. It was a shared host. The one-minute load average at timing start
-was 45.52 on 48 logical CPUs. See environment.txt for all three readings.
-The run does not meet a load-average cutoff of 2.
+was 0.954. It was a shared host. The one-minute load average at timing start
+was 32.30 on 48 logical CPUs. See environment.txt for all three readings.
+For a strict load cutoff, pass `--max-load 2`. This checks the one-minute
+average at the start, after the timings and after the counters. This run
+was above that cutoff.
 
 ## What each measurement includes
 
@@ -48,8 +50,8 @@ invocations. Seven samples rotate the order. time.csv records elapsed
 nanoseconds for each batch. median.csv gives per-invocation medians in
 microseconds. generation.csv is the projection of the bucket samples.
 At 4,096 atoms perf.csv records a separate batch per method. The native
-driver acknowledges perf's enable and disable commands around that
-batch only. Setup, the warmup and census are excluded. Tiny control and
+driver waits for perf to acknowledge the enable and disable commands
+around that batch only. Setup, the warmup and census are excluded. Tiny control and
 clock costs remain. Divide each hardware count by repetitions to obtain
 the per-call count. Wall-time samples and counter samples are distinct.
 
@@ -73,7 +75,10 @@ the per-call count. Wall-time samples and counter samples are distinct.
 
 The rounds column counts whole-program rounds including the equality
 test. local_rounds sums local rounds across components, counting an
-acyclic singleton as one evaluation. Components are counted separately.
+acyclic singleton as one evaluation. A component with no internal negative
+edges needs one local round. If its external inputs are settled, that round
+shares one Horn closure between the upper and lower sets. Components are
+counted separately.
 size.csv includes the unrolled AND rows and reads of the three actual
 emitters. The older emitter uses an even lookup address width.
 

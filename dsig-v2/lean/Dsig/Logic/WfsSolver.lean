@@ -203,12 +203,17 @@ def solve (P : FlatProgram) (split : Bool) : Trace := Id.run do
     for i in [:part.size] do loc := loc.set! part[i]! i
     let g := localize P idx part loc vals
     for a in part do loc := loc.set! a n
+    -- The local reduct is independent of the preceding interpretation
+    -- when all negative premises are external. With settled external
+    -- dependencies the lower and upper computations coincide as well.
+    let positive := split && g.negatives.all Array.isEmpty
+    let same := positive && g.canHigh == g.canLow
     let mut prev := Array.replicate part.size 0
     let mut next := base
     for _ in [:part.size+1] do
       rounds := rounds+1
       let hi := horn g g.canHigh prev
-      let lo := horn g g.canLow hi.step
+      let lo := if same then hi else horn g g.canLow hi.step
       let mut group := false
       for i in [:part.size] do
         let a := part[i]!
@@ -226,7 +231,7 @@ def solve (P : FlatProgram) (split : Bool) : Trace := Id.run do
           lower := lower.set! a (lo.step[i]! - 1).toUInt32
           next := next+1
           changed := true
-      if !changed then
+      if positive || !changed then
         for i in hi.order do
           upper := upper.set! part[i]! (base + hi.step[i]! - 1).toUInt32
         break
@@ -356,5 +361,16 @@ theorem solver_example :
       solveAndCertify p = some (#[0,0],#[1,0]) ∧ solveAndCertify {p with n := 0} = none := by
   decide +kernel
 
+set_option maxRecDepth 16000 in
+set_option maxHeartbeats 1000000 in
+/-- A positive cycle seeded by a fact takes one local closure. A second
+whole-program round is needed to observe equality. -/
+theorem stratified_example :
+    let p : FlatProgram := ⟨2,#[0,1,0],#[0,0,1,2],#[0,1],#[0,0,0,0],#[]⟩
+    (solveTarjanScc p).components = 1 ∧ (solveTarjanScc p).rounds = 1 ∧
+    (solveWhole p).rounds = 2 ∧ solveAndCertify p = some (#[1,1],#[0,1]) := by
+  decide +kernel
+
+#assert_std_axioms stratified_example
 #assert_std_axioms FlatProgram.ready_iff reference_ok solveAndCertify_complete solveAndCertify_sound solver_example
 end Dsig.Logic.WfsSingleRank

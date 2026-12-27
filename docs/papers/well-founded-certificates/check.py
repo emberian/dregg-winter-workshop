@@ -289,7 +289,7 @@ def appendix(record):
     if provenance.is_file():
         require(record["sha256"] in provenance.read_text(encoding="utf-8"), "article digest mismatch")
     rows = record["theorems"]
-    require(len({r["name"] for r in rows}) == len(rows) == 82, "wrong theorem inventory")
+    require(len({r["name"] for r in rows}) == len(rows) == 83, "wrong theorem inventory")
     chunks = [r"% Extracted from the compiled Lean environment",
               r"\begingroup\raggedright\setlength{\parindent}{0pt}"]
     last = None

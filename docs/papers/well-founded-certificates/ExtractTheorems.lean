@@ -42,7 +42,7 @@ def groups : List (Name × List Name) := [
   (`Dsig.Logic.WfsLevels, [``checkSingleFlat_exact, ``checkDualFlat_exact, ``triple_single,
     ``checkTripleFlat_exact, ``blocker_example]),
   (`Dsig.Logic.WfsSolver, [``FlatProgram.ready_iff, ``reference_ok, ``solveAndCertify_complete,
-    ``solveAndCertify_sound, ``solver_example]),
+    ``solveAndCertify_sound, ``solver_example, ``stratified_example]),
   (`Dsig.Logic.WfsBuckets, [``Solver.buckets_size, ``Solver.buckets_get, ``Solver.buckets_spec,
     ``Solver.buckets_accept, ``Solver.buckets_example]),
   (`Dsig.Logic.WfsSccChain, [``singleSccChain_stronglyConnected, ``singleSccChain_guard,

@@ -111,6 +111,9 @@ def validated (p : FlatProgram) : IO Solver.Trace := do
   unless p.ready do throw (IO.userError "invalid fixture")
   let t := solveTarjanScc p
   let k := Solver.buckets t
+  for levels in #[t.stage,t.derivStep,t.upper,k] do
+    unless levels.size == p.n.toNat && levels.all (· < p.n) do
+      throw (IO.userError "out-of-range solver level")
   unless checkSingleFlat p t.vals k && checkDualFlat p t.vals t.stage t.upper &&
       checkTripleFlat p t.vals t.stage t.derivStep t.upper do
     throw (IO.userError s!"SCC proposal failed {repr p.toGround} {t.vals} {k} {t.stage} {t.upper}")

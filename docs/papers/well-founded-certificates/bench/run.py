@@ -103,16 +103,26 @@ def count_batches(build, binary, output, n):
     write_csv(output / "perf.csv", "family,n,method,repetitions,elapsed_ns,instructions_u,cycles_u", rows)
 
 
-def collect(build, command, output, cpu, perf):
+def check_load(limit):
+    if limit is not None:
+        observed = os.getloadavg()[0]
+        if not observed < limit:
+            raise SystemExit(f"One-minute load {observed:.2f} reached the cutoff {limit:g}")
+
+
+def collect(build, command, output, cpu, perf, max_load):
     if cpu is not None:
         os.sched_setaffinity(0, {cpu})
+    check_load(max_load)
     setup = environment(build, cpu)
     lines = subprocess.check_output(command, cwd=build, text=True).splitlines()
     setup += f"load averages after timing: {os.getloadavg()}\n" if hasattr(os, "getloadavg") else ""
+    check_load(max_load)
     output.mkdir(parents=True)
     save_results(lines, output)
     if perf:
         count_batches(build, command[0], output, 64 if "--quick" in command else 4096)
+        check_load(max_load)
         setup += f"load averages after counters: {os.getloadavg()}\n"
     (output / "environment.txt").write_text(setup, encoding="utf-8")
 
@@ -127,7 +137,10 @@ def main():
     parser.add_argument("--quick", action="store_true", help="run only n=64 and the census")
     parser.add_argument("--perf", action="store_true", help="count user instructions and cycles per method at the largest size")
     parser.add_argument("--binary", type=Path, help="reuse an already built wfs-bench")
+    parser.add_argument("--max-load", type=float, help="require lower one-minute load at phase boundaries")
     args = parser.parse_args()
+    if args.max_load is not None and (not hasattr(os, "getloadavg") or not args.max_load > 0):
+        parser.error("a positive cutoff and load averages are required for --max-load")
     if not args.lean_root:
         parser.error("supply --lean-root")
     if args.output.exists():
@@ -138,7 +151,7 @@ def main():
     root = args.lean_root.resolve()
     if args.binary:
         command = [str(args.binary.resolve())] + (["--quick"] if args.quick else [])
-        return collect(root, command, args.output, args.cpu, args.perf)
+        return collect(root, command, args.output, args.cpu, args.perf, args.max_load)
     with tempfile.TemporaryDirectory(prefix="wfs-bench-") as temp:
         build = Path(temp)
         for source in (root / "lean-toolchain", HERE / "WfsBench.lean"):
@@ -149,7 +162,7 @@ def main():
         command = [str(build / ".lake" / "build" / "bin" / "wfs-bench")]
         if args.quick:
             command.append("--quick")
-        collect(build, command, args.output, args.cpu, args.perf)
+        collect(build, command, args.output, args.cpu, args.perf, args.max_load)
 
 
 if __name__ == "__main__":
