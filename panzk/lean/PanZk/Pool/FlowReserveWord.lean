@@ -60,6 +60,54 @@ theorem settleWord_conserves {owed has paid cap after : Nat} (fits : has < 2 ^ 6
   exact ⟨settle_conserves done, Nat.le_trans (Nat.mul_le_mul_right parts
     (show has - after ≤ cover owed has cap by omega)) (cover_bound owed has cap), by omega, small⟩
 
+/-! ## The fee check on a reserve-bearing crossing
+
+`OpenedFlow::lends` quotes against zero below one lot's fee. The
+settlement still uses the actual reserve, so even a batch with no buyers
+can credit a surplus. Set the cover cap to zero to implement exactly
+that ask without changing the balance used by `settleWord`. -/
+
+def lendingCap (fee cap : Nat) : Nat := if fee < clearingFee then 0 else cap
+
+theorem asked_lendingCap (fee owed has cap : Nat) :
+    asked owed has (lendingCap fee cap) =
+      asked owed (if fee < clearingFee then 0 else has) cap := by
+  by_cases low : fee < clearingFee
+  · simp [asked, cover, lendingCap, low]
+  · simp [lendingCap, low]
+
+/-- The bound on the actual debit implies the fee condition even when
+the venue pays more than the quote. -/
+theorem fundedDraw_of_settleWord {fee owed has paid cap after : Nat} (fits : has < 2 ^ 64)
+    (ok : settleWord owed has paid (lendingCap fee cap) = some after) :
+    fundedDraw fee has after := by
+  by_cases low : fee < clearingFee
+  · have bound := (settleWord_conserves fits ok).2.2.1
+    rw [lendingCap, ite_eq_left low] at bound
+    exact Or.inl (by omega)
+  · exact Or.inr (Nat.le_of_not_gt low)
+
+/-- A batch cannot recover its fees from the reserve. Both the fee
+condition and the settlement premise now follow from the word check. -/
+theorem no_harvest_of_settleWord {l : List FlowKeeperSettle.Order}
+    (ht : ∀ o ∈ l, o.tick.toNat < 128) {owed has paid after num den : Nat}
+    (hd : 0 < den) (fits : has < 2 ^ 64)
+    (ok : settleWord owed has paid (lendingCap (charge l) (drawCap num den)) = some after)
+    (draw : after < has) :
+    (has - after) * num < (l.map feeOf).sum * den ∧
+      (has - after) * num < clearingFee * den := by
+  have funded := fundedDraw_of_settleWord fits ok
+  have fee : clearingFee ≤ charge l := Or.resolve_left funded (Nat.not_le.mpr draw)
+  rw [lendingCap, ite_eq_right (Nat.not_lt.mpr fee)] at ok
+  exact no_harvest ht hd ((settleWord_iff fits).mp ok).1 funded draw
+
+#tooth tooth_lending_threshold :
+    settleWord 100 9 99 (lendingCap 4999 (drawCap 1 1)) = none ∧
+    settleWord 100 9 99 (lendingCap 5000 (drawCap 1 1)) = some 8 ∧
+    settleWord 100 9 101 (lendingCap 0 (drawCap 1 1)) = some 10 := by decide
+
+#assert_std_axioms asked_lendingCap fundedDraw_of_settleWord no_harvest_of_settleWord tooth_lending_threshold
+
 /-- The net direction selects the reserve to update. As in flow_ask,
 the difference must fit a word and both amounts must be below LIMIT.
 An internally matched batch has no venue payment. What a reserve gives is worth
