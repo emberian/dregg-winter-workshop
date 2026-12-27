@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# lb run --lane NAME -- 'scripts/node-test solana-squared-node health::tests::'
+# Retain incremental state for one node's lib tests across edits in the same
+# lane. Keep ordinary package feature resolution and the pool's dependency
+# profile. CARGO_INCREMENTAL would override the per-package choice.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+scripts/node-test {solana-squared-node|dreggference-node} FILTER [cargo test arguments]
+scripts/node-test PACKAGE --no-run [cargo test arguments]
+
+Runs cargo test --locked -p PACKAGE --lib with the remaining arguments.
+For repeated edits, reuse the same lb lane and package features. The first
+build writes incremental state under the lane's Cargo target directory.
+See docs/notes/node-test-cost.md for measurements and tradeoffs.
+EOF
+}
+
+case ${1-} in
+    --help|-h) usage; exit 0 ;;
+    solana-squared-node|dreggference-node) package=$1; shift ;;
+    *) usage >&2; exit 2 ;;
+esac
+# A bare option such as --timings would otherwise run the entire suite.
+case ${1-} in
+    --no-run) ;;
+    ''|-*) usage >&2; exit 2 ;;
+esac
+
+unset CARGO_INCREMENTAL
+exec cargo test --locked -p "$package" --lib \
+    --config profile.test.incremental=false \
+    --config "profile.test.package.$package.incremental=true" "$@"
