@@ -1270,3 +1270,55 @@ pub fn pool(h: &mut Head, data: &[u8]) -> Res {
     h.holds(&[o.tx, o.pool, com, [lamports, o.asset, tokens, 0], before, vk, h.inst, [1, nonce, slot, 0]]);
     Ok(())
 }
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    const LO: D50 = [0; 50];
+    const HI: D50 = [0xFF; 50];
+
+    /// The node at height `h` and place `i` over these leaves, which are empty but for the ones named.
+    fn node(leaves: &[(u64, D50)], h: usize, i: u64) -> D50 {
+        if !leaves.iter().any(|l| l.0 >> h == i) {
+            return empty_subtree(h);
+        }
+        match h {
+            0 => leaves.iter().find(|l| l.0 == i).unwrap().1,
+            _ => hash_node(&node(leaves, h - 1, 2 * i), &node(leaves, h - 1, 2 * i + 1)),
+        }
+    }
+
+    fn path(leaves: &[(u64, D50)], i: u64) -> Vec<u8> {
+        (0..START_DEPTH).flat_map(|h| node(leaves, h, i >> h ^ 1)).collect()
+    }
+
+    /// Split the whole gap at `slot` for `x` where `next` is the next leaf, by the paths of a tree with these leaves. `beside` is xored into the first
+    /// sibling of the leaf that is appended.
+    fn split(leaves: &[u64], slot: u64, next: u64, beside: u8) -> Res<(D50, u64)> {
+        let x = global_nullifier(&[9; 32]);
+        let mut of: Vec<_> = leaves.iter().map(|i| (*i, leaf(&LO, &HI))).collect();
+        let (root, own) = (node(&of, START_DEPTH, 0), path(&of, slot));
+        of.iter_mut().find(|l| l.0 == slot).unwrap().1 = leaf(&LO, &x);
+        let mut after = path(&of, next);
+        after[0] ^= beside;
+        let shown = [&slot.to_le_bytes()[..], &LO, &HI, &own, &after].concat();
+        let mut v = View { next: 0, left: [[ZERO; 3]; QUADS], n_anchors: 0, anchors: [ZERO; ANCHORS + 1], depth: START_DEPTH as u64, root: words50(&root), next_nf: next };
+        insert(&mut v, START_DEPTH, &x, &mut Reader(&shown))?;
+        of.push((next, leaf(&x, &HI)));
+        assert_eq!(bytes50(&v.root), node(&of, START_DEPTH, 0));
+        Ok((bytes50(&v.root), v.next_nf))
+    }
+
+    #[test]
+    fn an_insertion_splits_a_live_gap_and_appends_at_an_empty_leaf() {
+        assert_eq!(split(&[0], 0, 1, 0).unwrap().1, 2);
+        // A gap at a slot that was not given out yet.
+        assert_eq!(split(&[2], 2, 3, 0).unwrap().1, 4);
+        assert_eq!(split(&[2], 2, 1, 0), Err(Refused::Rule));
+        // The leaf after the last is taken, or its path is another tree's: the root after would be whatever the witness says.
+        assert_eq!(split(&[0, 1], 0, 1, 0), Err(Refused::Rule));
+        assert_eq!(split(&[0], 0, 1, 1), Err(Refused::Rule));
+    }
+}

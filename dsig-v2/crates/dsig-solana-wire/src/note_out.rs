@@ -873,7 +873,12 @@ mod tests {
         }
 
         fn new_at(depth: usize, port: u64, spent_vals: Vec<D50>, anchors: Vec<Key>) -> Self {
-            let words: Vec<u8> = [7u64, 0, 0, 1, 2, START_DEPTH as u64, MAX_DEPTH as u64, 1 << 12, 300]
+            Self::keyed([START_DEPTH, MAX_DEPTH], depth, port, spent_vals, anchors)
+        }
+
+        /// The account's key says that its nullifiers' tree has these depths, the least and the greatest.
+        fn keyed(depths: [usize; 2], depth: usize, port: u64, spent_vals: Vec<D50>, anchors: Vec<Key>) -> Self {
+            let words: Vec<u8> = [7u64, 0, 0, 1, 2, depths[0] as u64, depths[1] as u64, 1 << 12, 300]
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
                 .collect();
@@ -1165,5 +1170,25 @@ mod tests {
         assert_eq!(run_b.burn_masp(&VAULT, &TO, ASSET_B, Went::default(), &VERIFIER, &rcpt_a), Err(Refused::Receipt));
         let burned = run_b.burn_masp(&VAULT, &TO, ASSET_B, Went::default(), &VERIFIER, &rcpt_b).unwrap();
         assert_eq!((burned.asset, burned.units), (ASSET_B, 400));
+    }
+
+    /// The settled account is under the key that is shown, so nothing but the key's own depths is wrong.
+    #[test]
+    fn a_key_of_other_depths_is_refused_under_the_account_that_has_it() {
+        let open = |depths| World::keyed(depths, START_DEPTH, 1_000, vec![], vec![[0x52; 32]]).open(400, &[0x52; 32], &NFS).map(|_| ());
+        assert_eq!(open([START_DEPTH, MAX_DEPTH]), Ok(()));
+        for depths in [[START_DEPTH - 1, MAX_DEPTH], [START_DEPTH + 1, MAX_DEPTH], [START_DEPTH, MAX_DEPTH - 1], [START_DEPTH, MAX_DEPTH + 1]] {
+            assert_eq!(open(depths), Err(Refused::Key), "{depths:?}");
+        }
+    }
+
+    /// A gap in the tree at a slot that was not given out yet shows nothing.
+    #[test]
+    fn a_gap_at_a_slot_past_the_last_is_refused() {
+        let gap = ([0; 50], [0xFF; 50]);
+        let (root, paths) = tree(START_DEPTH, &[([0; 50], [0; 50]), gap]);
+        let shown = [&1u64.to_le_bytes()[..], &gap.0, &gap.1, paths[1].as_flattened()].concat();
+        let under = |next| opened(&mut Reader(&shown), START_DEPTH, next, &root, &global_nullifier(&NFS[0]));
+        assert_eq!((under(2), under(1)), (Ok(()), Err(Refused::Spent)));
     }
 }
