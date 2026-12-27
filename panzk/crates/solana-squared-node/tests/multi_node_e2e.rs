@@ -1151,7 +1151,8 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     let keys = [Keys::new([31; 32]), Keys::new([32; 32])];
     let at = keys.each_ref().map(|k| home_of(&k.vk(), None, &COMMITMENT, 0));
     let hashes: [[u8; 32]; 2] = at.map(|k| address_of(&k));
-    let (holder, carol) = (user(66), addr(&user(67)));
+    let (holder, carol_key) = (user(66), Keypair::new_from_array(user(67).to_bytes()));
+    let carol = carol_key.pubkey().to_bytes();
     for k in &keys {
         n.act(|_| MempoolAction::CreateAccount { vk: k.vk(), commitment: COMMITMENT, number: 0, signer_pubkey_hex: None });
     }
@@ -1236,9 +1237,18 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     homes.iter().for_each(|k| n.l1.airdrop_rpc(k, RENT).unwrap());
     let was = n.balances(&[carol, homes[0], homes[1], homes[2]]);
     let c = key_of(&carol);
-    escape(&c, thief, shows(&c, "self"), None, None).unwrap_err();
-    escape(&c, carol, shows(&c, "self"), None, None).unwrap();
-    escape(&c, carol, shows(&c, "self"), None, None).unwrap_err();
+    let opening = shows(&c, "self");
+    escape(&c, thief, opening.clone(), None, None).unwrap_err();
+    escape(&c, carol, opening.clone(), None, None).unwrap_err();
+    // Even a signed transaction cannot send Carol's balance to another signer.
+    let wrong = n.l1.escape_itself(&[], &Keypair::new_from_array(holder.to_bytes()), &opening).unwrap_err();
+    assert!(wrong.contains("MissingRequiredSignature"), "{wrong}");
+    assert_eq!(n.see().vault_lamports, rent + in_ledger);
+    n.l1.escape_itself(&[], &carol_key, &opening).unwrap();
+    assert_eq!(n.l1.balance(&carol).unwrap(), was[0] + 2_000_000);
+    let repeat = n.l1.escape_itself(&[], &carol_key, &opening).unwrap_err();
+    assert!(repeat.contains("InvalidAccountData"), "{repeat}");
+    assert_eq!(n.see().vault_lamports, rent + in_ledger - 2_000_000);
     let h = account_of(&holder);
     let consent = holder.sign(&escape_message(&n.vault(), &h, &homes[0])).to_bytes();
     escape(&h, thief, shows(&h, "signer"), Some(consent), None).unwrap_err();
