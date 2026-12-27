@@ -84,6 +84,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
 use oblivious_naming::remote::compact::CompactServer;
@@ -140,6 +141,91 @@ impl Mirror {
                 reader.answer(body).map_err(err)
             }
         }
+    }
+}
+
+/// Read-only cached descriptor and stateless 3-table vPIR mirror for public
+/// `GET /names/v2/snapshot` and `POST /names/v2/ask/<64-hex>` routes on any
+/// node (including `light-client`, which has no private blind seat in `Local`).
+/// Never serves cleartext `/opening` or stateful reader sessions.
+#[derive(Default)]
+pub struct PublicMirror {
+    descriptor: Mutex<Option<(Hash, Vec<u8>)>>,
+    mirror: Mutex<Option<Arc<(Hash, CompactServer)>>>,
+    work: Mutex<()>,
+}
+
+impl PublicMirror {
+    pub fn cached_snapshot(&self, v: &Value) -> bool {
+        snapshot(v).ok().is_some_and(|pins| {
+            lock(&self.descriptor).as_ref().is_some_and(|(h, _)| *h == pins)
+                || lock(&self.mirror).as_ref().is_some_and(|m| m.0 == pins)
+        })
+    }
+
+    pub fn cached_mirror(&self, v: &Value) -> bool {
+        snapshot(v).ok().is_some_and(|pins| lock(&self.mirror).as_ref().is_some_and(|m| m.0 == pins))
+    }
+
+    pub fn snapshot(&self, v: &Value) -> Result<Vec<u8>, String> {
+        let pins = snapshot(v)?;
+        if let Some((_, bytes)) = lock(&self.descriptor).as_ref().filter(|(h, _)| *h == pins) {
+            return Ok(bytes.clone());
+        }
+        if let Some(m) = lock(&self.mirror).as_ref().filter(|m| m.0 == pins) {
+            let bytes = m.1.descriptor.clone();
+            *lock(&self.descriptor) = Some((pins, bytes.clone()));
+            return Ok(bytes);
+        }
+        let _one = lock(&self.work);
+        if let Some((_, bytes)) = lock(&self.descriptor).as_ref().filter(|(h, _)| *h == pins) {
+            return Ok(bytes.clone());
+        }
+        if let Some(m) = lock(&self.mirror).as_ref().filter(|m| m.0 == pins) {
+            let bytes = m.1.descriptor.clone();
+            *lock(&self.descriptor) = Some((pins, bytes.clone()));
+            return Ok(bytes);
+        }
+        let scope = field(v, "scope")?;
+        let state = field(v, "dirStateCommit")?;
+        let preimage = field(v, "preimage")?;
+        let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(err)?;
+        let rows = v["records"]
+            .as_array()
+            .ok_or("no records")?
+            .iter()
+            .map(|e| hex::decode(e.as_str().ok_or("not a record")?).map_err(err))
+            .collect::<Result<Vec<_>, String>>()?;
+        let described = CompactServer::describe(scope, &preimage, setup.committee()?.as_ref(), &rows).map_err(err)?;
+        if described.state != state || sha256(&described.descriptor) != pins {
+            return Err("mirror disagrees with the certified snapshot".into());
+        }
+        *lock(&self.descriptor) = Some((pins, described.descriptor.clone()));
+        Ok(described.descriptor)
+    }
+
+    pub fn ask(&self, v: &Value, digest: &str, body: &[u8]) -> Result<Vec<u8>, super::No> {
+        let asked = bytes::<32>(digest).map_err(super::No::Bad)?;
+        let pins = snapshot(v).map_err(super::No::Bad)?;
+        if asked != pins {
+            return Err(super::No::Again);
+        }
+        let server = if let Some(m) = lock(&self.mirror).as_ref().filter(|m| m.0 == pins) {
+            m.clone()
+        } else {
+            let _one = lock(&self.work);
+            if let Some(m) = lock(&self.mirror).as_ref().filter(|m| m.0 == pins) {
+                m.clone()
+            } else {
+                let setup: Setup = serde_json::from_value(v["setup"].clone()).map_err(|e| super::No::Bad(err(e)))?;
+                let built = Mirror::build(v, &setup).map_err(super::No::Bad)?;
+                *lock(&self.descriptor) = Some((built.pins, built.native.descriptor.clone()));
+                let entry = Arc::new((built.pins, built.native));
+                *lock(&self.mirror) = Some(entry.clone());
+                entry
+            }
+        };
+        server.1.answer(body).map_err(|e| super::No::Bad(err(e)))
     }
 }
 
@@ -426,5 +512,92 @@ impl Local {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use oblivious_naming::living::{LivingPrincipalRecord, NameLocator, RoutedCapSlot};
+    use oblivious_naming::remote::active::Records;
+    use oblivious_naming::vpir::{COMPACT_RECORD_ROW_BYTES, CompactRecordHeaderRow, seal_living_record};
+
+    #[test]
+    fn public_mirror_serves_certified_snapshot_and_stateless_vpir_and_flags_stale_digest() {
+        let scope = [0x42u8; 32];
+        let auth_sk = SigningKey::from_bytes(&[0x11u8; 32]);
+        let authority = auth_sk.verifying_key().to_bytes();
+        let setup = Setup {
+            lease: None,
+            authority,
+            web: None,
+            toprf_key_commit: hex::encode([0u8; 50]),
+            params: String::new(),
+            threshold: 0,
+            schedules: vec![],
+        };
+        let sig = hex::encode(auth_sk.sign(&setup.message(&scope)).to_bytes());
+        let cfg = crate::names::v2::Op::Configure { setup, signature: sig }.encode();
+
+        let mut state = crate::names::v2::State::default();
+        state.apply(&scope, &authority, 1, &cfg, crate::names::v2::Came::Batch).unwrap();
+
+        let owner_sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from([0x22u8; 32]));
+        let owner_pk = owner_sk.verifying_key().encode();
+        let pin = oblivious_naming::principal_pin(&owner_pk);
+        let loc = NameLocator::ScopedPublic { owner_root: pin, path: "alice".into() };
+        let (name_key, enc_key) = loc.derive_zero_committee_keys().unwrap();
+        let living = LivingPrincipalRecord {
+            record_seq: 1,
+            principal_pin: pin,
+            edge_label: None,
+            slots: vec![
+                RoutedCapSlot::ExternalChainVoucher { chain_id: 501, scheme_tag: 1, external_addr: [0xaa; 32], vk_digest: [0; 32] },
+                RoutedCapSlot::ExternalChainVoucher { chain_id: 501, scheme_tag: 2, external_addr: [0xbb; 32], vk_digest: [0; 32] },
+            ],
+        };
+        let sealed = seal_living_record(&enc_key, &scope, &name_key, loc.mode_tag(), 0, 500, &living, [0x33u8; 24]).unwrap();
+        let msg = crate::names::v2::registration_message(&scope, &sealed, None);
+        let mldsa_sig = owner_sk.sign_deterministic(&msg, crate::names::v2::OWNER_CONTEXT).unwrap().encode();
+        let mut wire_sig = Vec::new();
+        wire_sig.extend_from_slice(&owner_pk);
+        wire_sig.extend_from_slice(&mldsa_sig);
+        wire_sig.extend_from_slice(&loc.scope_opening().unwrap().prove(&msg));
+        let reg = serde_json::from_value::<crate::names::v2::Op>(json!({
+            "op": "register",
+            "record": hex::encode(&sealed),
+            "signature": hex::encode(&wire_sig),
+            "attestation": null,
+        }))
+        .unwrap()
+        .encode();
+        state.apply(&scope, &authority, 1, &reg, crate::names::v2::Came::Queued).unwrap();
+
+        let v2_meta = state.metadata(&scope, &[0u8; 32], true).unwrap();
+        let snap_hex = v2_meta["snapshot"].as_str().unwrap().to_owned();
+        let mirror = PublicMirror::default();
+        assert!(!mirror.cached_snapshot(&v2_meta));
+        let desc = mirror.snapshot(&v2_meta).unwrap();
+        assert_eq!(hex::encode(sha256(&desc)), snap_hex);
+        assert!(mirror.cached_snapshot(&v2_meta));
+        // Second call hits the cache even without `records`/`setup` (metadata(false)).
+        let light_meta = state.metadata(&scope, &[0u8; 32], false).unwrap();
+        assert_eq!(mirror.snapshot(&light_meta).unwrap(), desc);
+
+        // Stateless 3-table vPIR query resolves the sealed living record.
+        let records = Records::read(&desc, &bytes::<32>(&snap_hex).unwrap(), &scope).unwrap();
+        let (query, pending) = records.ask(&name_key, &[0x44u8; 32]).unwrap();
+        let reply = mirror.ask(&v2_meta, &snap_hex, &query).unwrap();
+        assert!(mirror.cached_mirror(&light_meta));
+        let raw = pending.finish(&reply).unwrap().unwrap();
+        let (hdr, blob) = raw.split_at(COMPACT_RECORD_ROW_BYTES);
+        let opened = CompactRecordHeaderRow::from_bytes(hdr).unwrap().open_living(blob, &enc_key, &scope).unwrap();
+        assert_eq!(opened, living);
+
+        // Stale snapshot digest returns `No::Again` (HTTP 409) for automatic browser retry.
+        assert_eq!(mirror.ask(&v2_meta, &"00".repeat(32), &query), Err(crate::names_desk::No::Again));
+        // Malformed digest returns `No::Bad` (HTTP 400).
+        assert!(matches!(mirror.ask(&v2_meta, "not-hex", &query), Err(crate::names_desk::No::Bad(_))));
     }
 }

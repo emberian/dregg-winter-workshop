@@ -1179,6 +1179,11 @@ pub type Reply = Response<Full<Bytes>>;
 pub(crate) mod note_sync;
 pub(crate) mod blind_names;
 
+fn public_v2_ask(path: &str) -> Option<&str> {
+    path.strip_prefix("/names/v2/ask/")
+        .filter(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 pub(crate) struct Server {
     program_calls: bool,
     collection: Option<Arc<flow_collection::Collection>>,
@@ -1214,6 +1219,7 @@ pub(crate) struct Server {
     earned: Option<Box<dyn Fn() -> Value + Send + Sync>>,
     stop: watch::Receiver<bool>,
     names: Arc<Desk>,
+    v2_mirror: Arc<crate::names_desk::v2::PublicMirror>,
     local_names: Option<Arc<crate::names_desk::v2::Local>>,
     blind_gateway: Option<Arc<blind_names::Gateway>>,
     /// [`RoleConfig::private_names_from`].
@@ -1742,6 +1748,45 @@ impl Server {
         served.map(octets).map_err(|e| refuse(StatusCode::BAD_REQUEST, &e))
     }
 
+    /// Public certified `DRGACT05` descriptor for `GET /names/v2/snapshot`.
+    async fn v2_snapshot(&self) -> Result<Reply, Reply> {
+        let mut value = self.directory(false).await?.0;
+        if value["v2"].is_null() {
+            return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
+        }
+        if !self.v2_mirror.cached_snapshot(&value["v2"]) {
+            value = self.directory(true).await?.0;
+            if value["v2"].is_null() {
+                return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
+            }
+        }
+        let mirror = self.v2_mirror.clone();
+        aside(move || mirror.snapshot(&value["v2"]))
+            .await?
+            .map(octets)
+            .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, &e))
+    }
+
+    /// Stateless single-shot 3-table vPIR query for `POST /names/v2/ask/<64-hex-snapshot>`.
+    async fn v2_ask(&self, digest: &str, body: Vec<u8>) -> Result<Reply, Reply> {
+        let mut value = self.directory(false).await?.0;
+        if value["v2"].is_null() {
+            return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
+        }
+        if !self.v2_mirror.cached_mirror(&value["v2"]) {
+            value = self.directory(true).await?.0;
+            if value["v2"].is_null() {
+                return Err(refuse(StatusCode::NOT_FOUND, "no v2 directory on this network"));
+            }
+        }
+        let (mirror, digest) = (self.v2_mirror.clone(), digest.to_owned());
+        match aside(move || mirror.ask(&value["v2"], &digest, &body)).await? {
+            Ok(b) => Ok(octets(b)),
+            Err(No::Again) => Err(refuse(StatusCode::CONFLICT, "the directory has changed: ask for its snapshot again")),
+            Err(No::Bad(e)) => Err(refuse(StatusCode::BAD_REQUEST, &e)),
+        }
+    }
+
     /// The same certified arrays as /state, without serializing the note history.
     async fn desk_list(&self, field: &str) -> Result<Vec<Value>, Reply> {
         match self.ask(RpcRequest::GetDeskStateSince { leaves: usize::MAX, spent: usize::MAX, records: usize::MAX }).await? {
@@ -1909,6 +1954,14 @@ impl Server {
         // proof. A provisioned seat additionally checks the pinned view.
         if method == Method::GET && path == "/names/v2" && self.local_names.is_none() {
             return self.names("").await.unwrap_or_else(|r| r);
+        }
+        if method == Method::GET && path == "/names/v2/snapshot" && self.local_names.is_none() {
+            return self.v2_snapshot().await.unwrap_or_else(|r| r);
+        }
+        if method == Method::POST && self.local_names.is_none()
+            && let Some(digest) = public_v2_ask(path)
+        {
+            return self.v2_ask(digest, body).await.unwrap_or_else(|r| r);
         }
         if path == "/names/v2" || path.starts_with("/names/v2/") {
             let sub = path.strip_prefix("/names/v2/").unwrap_or("");
@@ -2181,8 +2234,8 @@ impl Server {
         if req.method() == Method::OPTIONS {
             return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
         }
-        let public_directory = (req.method() == Method::GET && matches!(path.as_str(), "/names/v2" | blind_names::PARAMS))
-            || (req.method() == Method::POST && (path == "/names/v2/submit" || blind_names::limit(&path).is_some()));
+        let public_directory = (req.method() == Method::GET && matches!(path.as_str(), "/names/v2" | "/names/v2/snapshot" | blind_names::PARAMS))
+            || (req.method() == Method::POST && (path == "/names/v2/submit" || public_v2_ask(&path).is_some() || blind_names::limit(&path).is_some()));
         if path.starts_with("/names/v2") && !public_directory
             && (self.local_names.is_none() || !self.authorized(req.headers())) {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
@@ -2792,7 +2845,7 @@ pub async fn start_daemon(
         None
     };
     let blind_gateway = blind_names::Gateway::load_dir(&names_v2_dir)?.map(Arc::new);
-    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { blind_gateway, program_calls: manifest.execution.program_calls(), collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), v2_mirror: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }

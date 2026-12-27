@@ -599,8 +599,145 @@ impl CompactRecordHeaderRow {
     }
 }
 
+/// Sparse depth-32 binary `TurboShake12` Merkle tree over 400-bit (`Digest50`) nodes,
+/// using `hash_node` (`DOMAIN_NODE = 0x1B`) and a caller-supplied empty leaf hash.
+/// Shared across `vpir::Index` and `oblivious_directory_account::Directory` so both
+/// compute bit-identical `DRGDIR/STATE/v3` roots in `O(log N)` per edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseTree400 {
+    zero_hashes: [Digest50; 33],
+    nodes: BTreeMap<(u8, u64), Digest50>,
+}
+
+impl SparseTree400 {
+    pub fn new(empty_leaf: Digest50) -> Self {
+        use dsig_field::keccak::hash_node;
+        let mut zero_hashes = [KEY_MIN; 33];
+        zero_hashes[0] = empty_leaf;
+        for lvl in 0..32 {
+            zero_hashes[lvl + 1] = hash_node(&zero_hashes[lvl], &zero_hashes[lvl]);
+        }
+        Self {
+            zero_hashes,
+            nodes: BTreeMap::new(),
+        }
+    }
+
+    pub fn empty_leaf(&self) -> Digest50 {
+        self.zero_hashes[0]
+    }
+
+    pub fn empty_root(&self) -> Digest50 {
+        self.zero_hashes[32]
+    }
+
+    pub fn node(&self, level: u8, idx: u64) -> Digest50 {
+        self.nodes
+            .get(&(level, idx))
+            .copied()
+            .unwrap_or(self.zero_hashes[level as usize])
+    }
+
+    pub fn leaf(&self, idx: u64) -> Digest50 {
+        self.node(0, idx)
+    }
+
+    pub fn root(&self) -> Digest50 {
+        self.node(32, 0)
+    }
+
+    pub fn set_leaf(&mut self, mut idx: u64, mut cur: Digest50) {
+        use dsig_field::keccak::hash_node;
+        if cur == self.zero_hashes[0] {
+            self.nodes.remove(&(0, idx));
+        } else {
+            self.nodes.insert((0, idx), cur);
+        }
+        for level in 0u8..32 {
+            let sib = self.node(level, idx ^ 1);
+            cur = if (idx & 1) == 1 {
+                hash_node(&sib, &cur)
+            } else {
+                hash_node(&cur, &sib)
+            };
+            idx >>= 1;
+            if cur == self.zero_hashes[(level + 1) as usize] {
+                self.nodes.remove(&(level + 1, idx));
+            } else {
+                self.nodes.insert((level + 1, idx), cur);
+            }
+        }
+    }
+
+    pub fn merkle_path(&self, mut idx: u64) -> [Digest50; 32] {
+        let mut out = [KEY_MIN; 32];
+        for (level, slot) in out.iter_mut().enumerate() {
+            *slot = self.node(level as u8, idx ^ 1);
+            idx >>= 1;
+        }
+        out
+    }
+}
+
+/// Canonical 50-byte record leaf for `DRGDIR/STATE/v3::record_root` (`176 B` -> 2 blocks).
+#[allow(clippy::too_many_arguments)]
+pub fn directory_entry_leaf(
+    name_key: &Digest50,
+    mode: u8,
+    seq: u64,
+    owner_pin: &[u8; 32],
+    ct_digest: &[u8; 32],
+    blob_digest: &[u8; 32],
+    lease_expiry: u64,
+) -> Digest50 {
+    tshake50(&[
+        b"DRGDIR/REC/v3",
+        name_key,
+        &[mode],
+        &seq.to_le_bytes(),
+        owner_pin,
+        ct_digest,
+        blob_digest,
+        &lease_expiry.to_le_bytes(),
+    ])
+}
+
+/// Lift a depth-`d` `SortedGapTree` root (`d <= 32`) to the canonical depth-32 `gap_root`.
+pub fn lift_gap_root_to_depth32(mut root: Digest50, depth: usize) -> Digest50 {
+    use dsig_field::keccak::hash_node;
+    let mut zero = GapLeaf::EMPTY.hash();
+    for lvl in 0..32 {
+        if lvl >= depth {
+            root = hash_node(&root, &zero);
+        }
+        zero = hash_node(&zero, &zero);
+    }
+    root
+}
+
+/// Canonical genesis `nullifier_root` for `DRGDIR/STATE/v3`: the root of the empty
+/// 256-level `TurboShake12` sparse Merkle tree (`h(a, b) = TurboSHAKE256(a_32 || b_32, 0x1F, 32)`),
+/// zero-padded to 50 bytes.
+pub fn empty_nullifier_root() -> Digest50 {
+    use std::sync::OnceLock;
+    static EMPTY: OnceLock<Digest50> = OnceLock::new();
+    *EMPTY.get_or_init(|| {
+        let mut cur = [0u8; 32];
+        let mut buf = [0u8; 64];
+        for _ in 0..256 {
+            buf[..32].copy_from_slice(&cur);
+            buf[32..].copy_from_slice(&cur);
+            dsig_field::keccak::turboshake256(&buf, 0x1f, &mut cur);
+        }
+        let mut out = [0u8; DIGEST_BYTES];
+        out[..32].copy_from_slice(&cur);
+        out
+    })
+}
+
 /// Public inputs to the directory account besides the records and epoch.
-/// The lease wheel is reconstructed from the global-handle records.
+/// The lease wheel commitment in `DRGDIR/STATE/v3` is zero; global handle expiry is
+/// checked at read and update time against `current_slot`.
 #[derive(Clone, Copy)]
 pub struct EpochContext {
     pub queue_head: Digest50,
@@ -621,7 +758,7 @@ pub struct AccountHistory {
 impl AccountHistory {
     fn empty(slot: u64, force_window: u64) -> Self {
         Self {
-            nullifier_root: KEY_MIN,
+            nullifier_root: empty_nullifier_root(),
             receipts_root: KEY_MIN,
             slot,
             force_window,
@@ -705,28 +842,25 @@ impl Index {
         }
         let mut gaps = SortedGapTree::new(depth)?;
         let mut records = SlotRecordMerkleTree::new(depth);
+        let mut rec_tree = SparseTree400::new(KEY_MIN);
         let mut slots = BTreeMap::new();
         let mut headers = vec![tshake32(&[&CompactRecordHeaderRow::empty().to_bytes()])];
-        let mut rec = KEY_MIN;
-        let mut wheel = KEY_MIN;
-        let mut next_slot = None;
-        // The account folds the registration list from the right. The two
-        // sparse Merkle trees use insertion order, independent of key order.
-        for (i, entry) in entries.iter().enumerate().rev() {
+        let mut prev_slot = None;
+        for (i, entry) in entries.iter().enumerate() {
             let (h, blob) = split_entry(entry)?;
             let (leaf, ct) = h.leaf(i as u64 + 1, blob)?;
             if h.flags & ROW_FLAG_LIVING_RECORD != 0 {
-                // The account signs and hashes the entire wire entry, including
-                // the stable slot. Expiration can leave holes in this numbering.
-                if next_slot.is_some_and(|n| h.slot_idx >= n) {
+                if prev_slot.is_some_and(|p| h.slot_idx <= p) {
                     return Err(BAD);
                 }
-                next_slot = Some(h.slot_idx);
+                prev_slot = Some(h.slot_idx);
             }
             if slots.insert(h.name_key, i + 1).is_some() {
                 return Err(BAD);
             }
             records.set_leaf(i as u64 + 1, leaf);
+            gaps.apply_batch(&[h.name_key])?;
+            headers.push(tshake32(&[&entry[..COMPACT_RECORD_ROW_BYTES]]));
             // Translate only the account view. The Merkle and AEAD checks
             // above use the actual on-wire sequence and lease.
             let (seq, expiry) = if h.flags & ROW_FLAG_LIVING_RECORD == 0 {
@@ -736,31 +870,22 @@ impl Index {
             } else {
                 (h.record_seq, h.lease_expiry)
             };
-            rec = tshake50(&[
-                b"DRGDIR/REC/v2",
-                &rec,
-                &h.name_key,
-                &[h.mode_tag],
-                &seq.to_le_bytes(),
-                &h.owner_principal_commit,
-                &ct,
-                &h.blob_digest,
-                &expiry.to_le_bytes(),
-            ]);
-            if h.mode_tag == 2 {
-                wheel = tshake50(&[b"DRGDIR/WHEEL/v2", &wheel, &expiry.to_le_bytes(), &h.name_key]);
-            }
+            rec_tree.set_leaf(
+                i as u64 + 1,
+                directory_entry_leaf(
+                    &h.name_key,
+                    h.mode_tag,
+                    seq,
+                    &h.owner_principal_commit,
+                    &ct,
+                    &h.blob_digest,
+                    expiry,
+                ),
+            );
         }
-        for entry in entries {
-            let (h, _) = split_entry(entry)?;
-            gaps.apply_batch(&[h.name_key])?;
-            headers.push(tshake32(&[&entry[..COMPACT_RECORD_ROW_BYTES]]));
-        }
-        let mut ordered = gaps.live_leaves().to_vec();
-        ordered.sort_unstable_by(|a, b| cmp_digest50(&a.lo, &b.lo));
-        let gap = ordered
-            .iter()
-            .fold(KEY_MIN, |acc, g| tshake50(&[b"DRGDIR/GAP/v2", &acc, &g.lo, &g.hi]));
+        let gap = lift_gap_root_to_depth32(gaps.root(), depth);
+        let rec = rec_tree.root();
+        let wheel = KEY_MIN;
         let parts: [&[u8]; 12] = [
             b"DRGDIR/STATE/v3",
             &gap,
@@ -1619,8 +1744,11 @@ impl VpirActiveClient {
             match s.finish(pending, mirror.respond(s.ksk(), &q)?)? {
                 Verified::Missing(item) => Ok(missing(item)),
                 Verified::Row(h, blob) => {
-                    if h.mode_tag != locator.mode_tag() || h.lease_expiry < s.root.epoch ||
-                        matches!(locator, NameLocator::ScopedPublic {owner_root, ..} if *owner_root != h.owner_principal_commit) {
+                    if h.mode_tag != locator.mode_tag()
+                        || h.lease_expiry < s.root.epoch
+                        || (h.mode_tag == 2 && h.lease_expiry <= s.root.current_slot)
+                        || matches!(locator, NameLocator::ScopedPublic {owner_root, ..} if *owner_root != h.owner_principal_commit)
+                    {
                         return Err(BAD);
                     }
                     let record = h.open_living(&blob, &k, &s.root.directory_scope)?;
@@ -1753,24 +1881,14 @@ pub(crate) mod tests {
         assert_eq!(snap.root, root);
         assert_eq!(snap.dir_state_commit().unwrap(), tshake50(&[&raw]));
         let dig = CapabilityBlobStore::compute_digest(&sealed.to_bytes());
-        assert_eq!(
-            &raw[65..115],
-            &tshake50(&[
-                b"DRGDIR/REC/v2",
-                &KEY_MIN,
-                &key,
-                &[2],
-                &1u64.to_le_bytes(),
-                &owner,
-                &sealed.ct_digest(),
-                &dig,
-                &u64::MAX.to_le_bytes(),
-            ])
+        let mut expected_rec = SparseTree400::new(KEY_MIN);
+        expected_rec.set_leaf(
+            1,
+            directory_entry_leaf(&key, 2, 1, &owner, &sealed.ct_digest(), &dig, u64::MAX),
         );
-        assert_eq!(
-            &raw[115..165],
-            &tshake50(&[b"DRGDIR/WHEEL/v2", &KEY_MIN, &u64::MAX.to_le_bytes(), &key])
-        );
+        assert_eq!(&raw[15..65], &lift_gap_root_to_depth32(root.gap_root, root.depth));
+        assert_eq!(&raw[65..115], &expected_rec.root());
+        assert_eq!(&raw[115..165], &KEY_MIN);
         assert_eq!(&raw[165..215], &[9; 50]);
         assert_eq!(&raw[215..273], &[0; 58]);
         assert_eq!(&raw[273..281], &root.epoch.to_le_bytes());
@@ -1936,25 +2054,49 @@ pub(crate) mod tests {
     #[test]
     fn expiry_preserves_the_signed_slot_and_account_opening() {
         let mut s = snapshot();
+        // Entry 0: a GlobalHandle whose lease (slot 5) has expired by current_slot = 6.
+        // Under E4 read-time expiry, it remains in gap_tree, rec_tree, and s.entries so
+        // slot indices never shift, while lookup refuses it once current_slot >= lease_expiry.
+        let expired_global = {
+            let mut key = [0u8; 50];
+            key[49] = 9;
+            let k = [0x44u8; 32];
+            seal_living_record(&k, &SCOPE, &key, 2, 0, 5, &record(false), [9; 24]).unwrap()
+        };
         let remaining = s.entries.pop().unwrap();
-        let (h, _) = split_entry(&remaining).unwrap();
-        assert_eq!(h.slot_idx, 1);
-        // After removing the first entry the remaining registration occupies
-        // the first live Merkle position, retaining its original signed slot.
+        let (h0, _) = split_entry(&expired_global).unwrap();
+        let (h1, _) = split_entry(&remaining).unwrap();
+        assert_eq!((h0.slot_idx, h1.slot_idx), (0, 1));
+        let mut expected_gaps = SortedGapTree::new(32).unwrap();
+        expected_gaps.apply_batch(&[h0.name_key, h1.name_key]).unwrap();
+        let mut expected_recs = SparseTree400::new(KEY_MIN);
+        expected_recs.set_leaf(
+            1,
+            directory_entry_leaf(
+                &h0.name_key,
+                2,
+                1,
+                &h0.owner_principal_commit,
+                &crate::sha256(&expired_global),
+                &h0.blob_digest,
+                5,
+            ),
+        );
+        expected_recs.set_leaf(
+            2,
+            directory_entry_leaf(
+                &h1.name_key,
+                0,
+                1,
+                &h1.owner_principal_commit,
+                &crate::sha256(&remaining),
+                &h1.blob_digest,
+                7,
+            ),
+        );
         let mut raw = b"DRGDIR/STATE/v3".to_vec();
-        let first = tshake50(&[b"DRGDIR/GAP/v2", &KEY_MIN, &KEY_MIN, &h.name_key]);
-        raw.extend(tshake50(&[b"DRGDIR/GAP/v2", &first, &h.name_key, &KEY_MAX]));
-        raw.extend(tshake50(&[
-            b"DRGDIR/REC/v2",
-            &KEY_MIN,
-            &h.name_key,
-            &[0],
-            &1u64.to_le_bytes(),
-            &h.owner_principal_commit,
-            &crate::sha256(&remaining),
-            &h.blob_digest,
-            &7u64.to_le_bytes(),
-        ]));
+        raw.extend(expected_gaps.root());
+        raw.extend(expected_recs.root());
         raw.extend(KEY_MIN);
         raw.extend([22; 50]);
         raw.extend(KEY_MIN);
@@ -1965,7 +2107,7 @@ pub(crate) mod tests {
         raw.extend(6u64.to_le_bytes());
         raw.extend(16u64.to_le_bytes());
         let mut preimage: DirectoryPreimage = raw.try_into().unwrap();
-        let s = VpirSnapshot::from_account(SCOPE, &preimage, vec![remaining]).unwrap();
+        let s = VpirSnapshot::from_account(SCOPE, &preimage, vec![expired_global, remaining]).unwrap();
         let server = crate::remote::active::RecordServer::from_account(SCOPE, &preimage, None, &s.entries).unwrap();
         let descriptor = &server.descriptor;
         let described = crate::remote::active::RecordServer::describe(SCOPE, &preimage, None, &s.entries).unwrap();
@@ -1983,10 +2125,13 @@ pub(crate) mod tests {
         }
         let (mirror, mut client) = pair(&s);
         let commit = tshake50(&[&preimage]);
+        // Non-global record at slot_idx = 1 still resolves cleanly even though slot_idx = 0 expired.
         let got = client
             .lookup_mode(&mirror, &s.root, &commit, &locator(2), None)
             .unwrap();
         assert!(matches!(got,VpirLookupOutcome::Living {slot_idx: 1, record: r, ..} if r == record(true)));
+        // Dropping the expired entry from the snapshot breaks the DRGDIR/STATE/v3 commitment check.
+        assert!(VpirSnapshot::from_account(SCOPE, &preimage, vec![s.entries[1].clone()]).is_err());
         for i in [15, 65, 115] {
             preimage[i] ^= 1;
             assert!(VpirSnapshot::from_account(SCOPE, &preimage, s.entries.clone()).is_err());

@@ -406,3 +406,63 @@ test("a failed seat requires a fresh owner, grant, blind and quorum on the same 
   assert.equal(ready,true);
   assert.deepEqual(rounds,[[0,1],[1,1],[1,2],[2,2],[1,9],[2,9]]);
 });
+
+test("directoryTerms forwards boundFrame to Call::Root and Call::Terms and submitNameV2 serializes lease_payment", async t => {
+  const { directoryTerms } = await import("../src/name-registration.ts");
+  const committee = "55".repeat(50), state = "ab".repeat(32);
+  const boundFrame = {
+    directory: "01".repeat(32), meta: "02".repeat(32), studio: "03".repeat(32), doors: "04".repeat(32),
+    config: "05".repeat(32), authority: "06".repeat(32), dirAuthority: "07".repeat(32), credShape: "08".repeat(32),
+    editPin: "09".repeat(32), gatePin: "0a".repeat(32), studioPin: "0b".repeat(32), mailRoot: "00".repeat(32),
+    v2Chain: "0c".repeat(32), liveCount: "0", nextFree: "1", metaSlot: "12", mailCount: "0", graceSlots: "24",
+  };
+  const calls = [];
+  const core = { call: r => { assert.ok(r.verifyAccount); return { commitment: state + "00".repeat(18) }; } };
+  const desk = { call: (req, blob) => {
+    calls.push({ req, blobLen: blob?.length ?? 0 });
+    if (req.root) return { ok: { epoch: "1" }, blob: new Uint8Array() };
+    return {
+      ok: { committee, total: 3, threshold: 2, nextSlot: "0", slot: "12", web: false, treasury: "47".repeat(32), lamports: "1000000", slots: "1000", graceSlots: "24", bound: true },
+      blob: new Uint8Array(),
+    };
+  } };
+  const posted = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p === "/names/v2/params") {
+      return Response.json({
+        ok: {
+          account: { package_hex: "00", owner_hex: null, data_hex: null, number: null, escape: { self: "00" } },
+          key_hex: "aa".repeat(32), root_hex: "11".repeat(32), letters_chain_hex: "22".repeat(32),
+          letters: "0", names: 0, private: false, studio_hex: "33".repeat(32), doors_hex: "44".repeat(32),
+          v2: { scope: "55".repeat(32) },
+          boundFrame,
+          profileProver: false,
+          params: "deadbeef",
+          seats: [{ id: 0, path: "/names/v2/blind-eval" }, { id: 1, path: "/names/v2/blind-eval" }, { id: 2, path: "/names/v2/blind-eval" }],
+        },
+      });
+    }
+    if (p === "/names/v2/submit") {
+      posted.push(init.body);
+      return Response.json({ ok: { seq: 5, promised: true } });
+    }
+    return Response.json({ error: "no such thing here" }, { status: 404 });
+  });
+  const res = await directoryTerms(core, desk, { sequencer: "https://node.example", anchor: "11".repeat(156), instance: "99".repeat(32) });
+  assert.equal(res.quote.graceSlots, "24");
+  assert.equal(res.quote.bound, true);
+  assert.deepEqual(calls[0].req.root.boundFrame, boundFrame);
+  assert.deepEqual(calls[1].req.v2.terms.boundFrame, boundFrame);
+  assert.equal(calls[1].req.v2.terms.state, state);
+
+  const node = new Node("https://node.example");
+  await node.submitNameV2({
+    op: "register", record: "aa", signature: "bb", attestation: "cc",
+    lease_payment: { payer: "11".repeat(32), pay_salt_seed: "22".repeat(32), auth: ["33"], change: { next: "44".repeat(32), auth: "55" }, until: new U64(99n) },
+  });
+  assert.deepEqual(JSON.parse(posted[0]), {
+    op: "register", record: "aa", signature: "bb", attestation: "cc",
+    lease_payment: { payer: "11".repeat(32), pay_salt_seed: "22".repeat(32), auth: ["33"], change: { next: "44".repeat(32), auth: "55" }, until: 99 },
+  });
+});

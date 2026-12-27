@@ -63,7 +63,7 @@ impl Update {
         let state = leg.check(&account, &tx, profile)?;
         let key = leg.key.digest();
         let mint = matches!(leg.action, CollectionMove::Mint(_));
-        let mut tape = Vec::with_capacity(if mint { 1064 } else { 436 });
+        let mut tape = Vec::with_capacity(if mint { 1088 } else { 436 });
         tape.extend([beside.directory, beside.doors, beside.config].into_iter().flatten());
         for d in [&key, &account, &leg.before.processes, &leg.before.pieces] {
             tape.extend(digest50_to_words(d));
@@ -103,6 +103,13 @@ impl Update {
                     tape.extend(digest50_to_words(d));
                 }
                 tape.extend_from_slice(&m.piece.canvas[..]);
+                // The bound mint checks two climbs per update with identical
+                // siblings. These are advice, including the intermediate root
+                // shared by the head and tail of the gap split.
+                tape.push(0);
+                for d in [&head.new_root, &tail.new_root, &state.pieces] {
+                    tape.extend(digest50_to_words(d));
+                }
             }
             CollectionMove::Transfer(t) => {
                 tape.push(t.piece.number);

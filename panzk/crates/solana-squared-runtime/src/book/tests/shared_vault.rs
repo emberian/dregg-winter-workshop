@@ -41,7 +41,7 @@ fn a_shared_account_batch_requires_its_venues_proof() {
         &Secret { seed: [41, 42, 43, 44], settings: 5 }, false, &dsig_realcrypto::mlkem_diversified::Address(payment(1)),
         t.member.of.profile, &[81; 32], [82; 32]).unwrap();
     let process = piece.process();
-    let mint = MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(piece)).to_bytes()) };
+    let mint = MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(piece)).to_bytes()), word_proof_hex: None };
 
     // Construct the presentation from the issuer's next tree, exactly as
     // a holder would after seeing that word. The vote follows it in order.

@@ -42,11 +42,14 @@ strip = true
 [profile.release.package.dsig-field]
 opt-level = 3
 [profile.release.package.dsig-binfield]
-opt-level = 3
+opt-level = "s"
 [profile.release.package.dsig-slab]
-opt-level = 2
+opt-level = "s"
 [profile.release.package.dsig-keccak-gkr]
-opt-level = 2
+opt-level = "s"
 
 [profile.test]
 opt-level = 3
+
+[build-dependencies]
+sha2 = { version = "0.10", default-features = false }

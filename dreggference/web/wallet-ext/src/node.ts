@@ -199,7 +199,7 @@ export async function privateNodeUrl(n: { sequencer: string; vault: string; anch
 export function actionJson(v: unknown): string {
   if (v instanceof U64) return v.n.toString();
   if (Array.isArray(v)) return "[" + v.map(actionJson).join() + "]";
-  if (v && typeof v === "object") return "{" + Object.entries(v).map(([k, x]) => JSON.stringify(k) + ":" + actionJson(x)).join() + "}";
+  if (v && typeof v === "object") return "{" + Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => JSON.stringify(k) + ":" + actionJson(x)).join() + "}";
   return JSON.stringify(v);
 }
 /** The four words of 32 bytes. */
@@ -393,15 +393,32 @@ export type Ticket = { slab: { seed: string; epoch: string; slab: number; ticket
 export type NodeBatch = Published & { seq: string; settled: boolean; exits: { recipient_hex: string; lamports: string; tokens?: string | null; kind: number; what_hex: string }[] };
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
+/** Bound-key composite directory account frame (`SolanaSquaredDirectoryLeg` `Frame`). */
+export type BoundFrame = {
+  directory: string; meta: string; studio: string; doors: string; config: string;
+  authority: string; dirAuthority: string; credShape: string; editPin: string; gatePin: string; studioPin: string;
+  mailRoot: string; v2Chain: string;
+  liveCount: string; nextFree: string; metaSlot: string; mailCount: string; graceSlots: string;
+};
+/** Optional atomic one-time key rollover bundled with a direct Solana² L2 directory lease payment. */
+export type LeaseKeyChange = { next: string; auth: string };
+/** Direct Solana² L2 `StepBook` lease payment leg (`leasePaidTx`) attached to `Op::Register`. */
+export type LeasePayment = {
+  payer: string;
+  pay_salt_seed: string;
+  auth: string[];
+  change?: LeaseKeyChange;
+  until: U64 | number;
+};
 /** Public directory v2 metadata exposed on `GET /names` and `GET /names/v2` when configured. */
 export type NodeNamesV2 = {
-  lease?: { treasury: (number | string)[]; lamports: string | number; slots: string | number } | null;
+  lease?: { treasury: (number | string)[]; lamports: string | number; slots: string | number; graceSlots?: string | number; grace_slots?: string | number } | null;
   scope: string; nextSlot: string; toprfKeyCommit: string; dirStateCommit: string; snapshot: string; count?: number };
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
-export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string; v2?: NodeNamesV2 | null };
-export type NameV2Op = { op: "register"; record: string; signature: string; attestation: string | null };
+export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string; v2?: NodeNamesV2 | null; boundFrame?: BoundFrame | null };
+export type NameV2Op = { op: "register"; record: string; signature: string; attestation: string | null; lease_payment?: LeasePayment };
 /** The studio of generative pieces, whose root is in the same account's state. */
-export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string };
+export type NodeStudio = { account: NodeAccount | null; key_hex: string; names_hex: string; studio_hex: string; doors_hex: string; pieces: number; room?: number; profile: string; boundFrame?: BoundFrame | null };
 export type NodeLetter = { number: string; envelope_hex: string };
 /** The node has another directory by now than the one it was asked of. */
 export class Changed extends Error {}
@@ -530,7 +547,7 @@ export class Node {
     return this.#ask("/names/v2/params");
   }
   namesV2(): Promise<NodeNames> { return this.#ask("/names/v2"); }
-  submitNameV2(op: NameV2Op): Promise<Receipt> { return this.#ask("/names/v2/submit", JSON.stringify(op)); }
+  submitNameV2(op: NameV2Op): Promise<Receipt> { return this.#ask("/names/v2/submit", actionJson(op)); }
   /** The letters that the node keeps, from number `from` on. */
   letters(from: bigint): Promise<NodeLetter[]> { return this.#ask("/names/letters/" + from); }
   /** Bytes of the directory, or the node's answer to bytes. */

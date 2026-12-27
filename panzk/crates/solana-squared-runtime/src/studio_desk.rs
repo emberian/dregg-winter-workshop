@@ -486,7 +486,7 @@ impl Proofs {
 
     /// The process of a mint and its bytes; `None` for any other action.
     pub fn of(action: &MempoolAction) -> Option<(String, Vec<u8>)> {
-        let MempoolAction::Piece { given_hex } = action else { return None };
+        let MempoolAction::Piece { given_hex, .. } = action else { return None };
         let b = hex::decode(given_hex).ok()?;
         let Given::New(p) = Given::from_bytes(&b)? else { return None };
         Some((hex::encode(p.process()), b))

@@ -96,10 +96,37 @@ pub const KEY_FILE: &str = "key.words";
 pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
-    use super::super::venue_circuit::general::LADDER_SHAPE;
-    SHAPES.iter().chain(&ROOMS).chain(&[super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE])
+    use super::super::fission_lob::personal;
+    use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE};
+    use super::closing::directory::BOUND_SHAPE_NAMES;
+    SHAPES
+        .iter()
+        .chain(&ROOMS)
+        .chain(&[
+            super::closing::MARKET,
+            CLMM,
+            ORDERBOOK,
+            personal::NAME,
+            ROOT_CLEARING,
+            LADDER_SHAPE,
+            DEALER_SHAPE,
+            "directory_edit_child",
+            "credential_gate_child",
+            "credential",
+            "move",
+            "agate",
+            "bloom",
+            "weave",
+        ])
+        .chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
-        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
+        .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()])
+        .collect()
+}
+/// Those that [`Keys::read`] takes where they are there, of the directory of all programs `dir`. The digest of its keys, which a network's manifest names, is of them too:
+/// whoever sends [`files`] to another machine sends these with them, or that machine is of another tree.
+pub fn beside(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    super::sbpf_closing::JOINED.iter().map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).filter(|f| dir.join(f).exists()).collect()
 }
 const ROOT_BOOK: &str = "solana_squared_root.semstate";
 

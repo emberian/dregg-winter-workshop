@@ -594,7 +594,7 @@ pub enum LocalnetAction {
         /// As `keygen`'s.
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
-        /// Turnkey demo mode: enables test credentials and runs `seed-demo` (demo credential enrollment, funded SovereignAgent, and resting FlowCurve counterparty liquidity) right after startup.
+        /// Turnkey demo mode: enables the priced v2 TOPRF directory (`--directory`) and runs `seed-demo` (funded SovereignAgent and resting FlowCurve counterparty liquidity) right after startup.
         #[arg(long, conflicts_with = "on_cluster")]
         demo: bool,
         /// What a new network calls itself, as `keygen` has it.
@@ -681,13 +681,13 @@ impl LocalnetAction {
             slot_len: slot_len.unwrap_or(named.slot_len),
             max_seqs: max_seqs.unwrap_or(named.max_seqs),
             pool: !no_pool,
-            credentials: credentials || demo || demo_cohort,
+            credentials: credentials || (demo_cohort && !directory && !demo),
             gated_pool,
             agent_lamports: if no_agent || on_cluster { 0 } else { crate::agent::DESK_LAMPORTS },
             layers,
             name,
             public_url,
-            directory,
+            directory: directory || demo,
             demo_cohort,
             relayer,
             forced_fee,
@@ -1804,7 +1804,24 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         shown_to_l1: !o.custody,
         proved: None,
     };
-    let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
+    let will_take_roots = match &o.execution {
+        L1ExecutionKind::L1ZkProof { room, root, tree } => {
+            if room.contains(':') {
+                root.is_some() && tree.is_some()
+            } else {
+                crate::core::has_roots(dsig_binfield::BinZkProfile::Everyday80)
+            }
+        }
+    };
+    if (o.directory || o.directory_toprf_key_commit.is_some() || o.directory_lease.is_some() || o.directory_receipt_roster.is_some())
+        && (o.credentials || o.gated_pool)
+        && will_take_roots
+    {
+        return Err("bound directory (--directory) cannot yet be combined with --credentials or --gated-pool until lane-18 CredentialGateChild doors land".into());
+    }
+    let issuer = (o.credentials || (o.demo_cohort && !o.directory))
+        .then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key")))
+        .transpose()?;
     let (directory_toprf_key_commit_hex, directory_epoch, directory_lease, directory_receipt_roster_hex) = if o.directory {
         let dir_setup = deal_directory_committee(
             &keys_dir,
@@ -1969,7 +1986,12 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         None if !o.chains.is_empty() => return Err("a network without markets follows no chain".into()),
         None => None,
     };
-    let mut accounts = crate::names::genesis();
+    let mut accounts = if will_take_roots && crate::names::bound::BoundDirectoryEnv::has_directory_pins(&manifest) {
+        let bound_env = crate::names::bound::BoundDirectoryEnv::load(&manifest, chain.instance())?;
+        crate::names::bound_genesis(&bound_env)
+    } else {
+        crate::names::genesis()
+    };
     if let Some(p) = &pool {
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
     }
@@ -2697,7 +2719,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             trampoline_program_id: o.trampoline_program_id,
             relays: o.relays,
             layers: o.layers.is_some(),
-            credentials: o.credentials || o.demo_cohort,
+            credentials: o.credentials || (o.demo_cohort && !o.directory),
             gated_pool: o.gated_pool,
             // A localnet does not fund native agent moves outside its proof.
             agent_lamports: 0,
@@ -2832,6 +2854,13 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             if l1.balance(&me)? < FAUCET_HAS / 2 {
                 l1.airdrop_rpc(&me, FAUCET_HAS)?;
             }
+        } else if !o.on_cluster && net.dir.join("keys/faucet.key").is_file() {
+            let pub_faucet = net.dir.join("keys/faucet.key");
+            let me = crate::config::load_ed25519_signing_key(&pub_faucet)?.verifying_key().to_bytes().into();
+            let l1 = SolanaRpcL1Client::from_manifest(&net.manifest, Some(&pub_faucet), None)?;
+            if l1.balance(&me)? < FAUCET_HAS / 2 {
+                l1.airdrop_rpc(&me, FAUCET_HAS)?;
+            }
         }
         last.into_iter().try_for_each(|p| net.spawn(p))?;
         // The network is good without the explorer, which reads all there is before it answers.
@@ -2924,8 +2953,14 @@ fn deal_directory_committee(
             grace_slots: DIRECTORY_LEASE_GRACE_SLOTS,
         },
     };
-    if lease.treasury == [0; 32] || lease.lamports == 0 || lease.slots == 0 {
-        return Err("--directory lease requires a non-zero treasury, positive fee lamports, and positive term slots".into());
+    if lease.treasury == [0; 32]
+        || lease.lamports < crate::names::v2::MIN_DIRECTORY_LEASE_LAMPORTS
+        || lease.slots == 0
+    {
+        return Err(format!(
+            "--directory lease requires a non-zero treasury, fee >= {} lamports (L1 exit rent floor), and positive term slots",
+            crate::names::v2::MIN_DIRECTORY_LEASE_LAMPORTS
+        ));
     }
     let seed = zeroize::Zeroizing::new(fresh("directory TOPRF committee")?);
     let committee = ToprfCommitteeSetup::deal_deterministic(epoch, threshold, total_seats, &seed)

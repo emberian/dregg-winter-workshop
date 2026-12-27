@@ -279,6 +279,10 @@ impl PublicParams {
         self.receipt_keys.len() == usize::from(self.total_seats) && self.threshold >= 2
     }
 
+    pub fn receipt_keys(&self) -> &[Vec<u8>] {
+        &self.receipt_keys
+    }
+
     pub fn subsets(&self) -> usize {
         self.subshare_vks.len()
     }

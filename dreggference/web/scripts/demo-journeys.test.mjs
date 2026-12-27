@@ -10,8 +10,9 @@
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
+import { watchChange } from "./kept-settlement.mjs";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { preview } from "vite";
 import { createRequire } from "node:module";
 import { createServer as tcp } from "node:net";
@@ -54,9 +55,12 @@ before(async () => {
     execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--execution", "l1-proof", "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", "--slot-orders", "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
-    // Keep the public opening grant separate from the credential issuer's daily claim.
+    // Keep the public opening grant separate from the credential issuer's daily claim when present.
     const port = base + 87;
-    faucet = spawn(bin, ["faucet", "--network", join(dir, "net/network.toml"), "--key-file", join(dir, "net/keys/credential-faucet.key"),
+    const faucetKey = existsSync(join(dir, "net/keys/credential-faucet.key"))
+      ? join(dir, "net/keys/credential-faucet.key")
+      : join(dir, "net/keys/faucet.key");
+    faucet = spawn(bin, ["faucet", "--network", join(dir, "net/network.toml"), "--key-file", faucetKey,
       "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + port, "--here", "20000000", "--above", "0", "--daily", "100"], { stdio: "inherit" });
     proxy = localProxy(NODE, port);
   }
@@ -279,11 +283,11 @@ row("apps: creation links and directory actions agree with this proof network", 
   await page.getByRole("heading", { name: proofApps || net.contracts || net.agents ? /Create an app account/ : /App accounts are unavailable/ }).waitFor();
   for (const kind of ["contract", "identity", "treasury", "agent"]) await link(kind + "/new", kind === "agent" ? net.agents : kind === "treasury" ? net.provenTreasuries || net.contracts : !net.provenContracts && net.contracts);
   for (const [part, supported, reason, action] of [
-    ["names", "directory", /Registration requires a proof/, /^Take it$/],
-    ["credentials", "credentials", /require a credential proof/, /Get a test credential|Vote for this|Claim for my account/],
-    ["studio", "studio", /Minting and transfers require a Studio proof/, /Mint it|Open wallet and mint/],
+    ["names", ["directoryV2", "directory"], /Registration requires a proof/, /^Take it$|^Register /],
+    ["credentials", ["credentials"], /require a credential proof/, /Get a test credential|Vote for this|Claim for my account/],
+    ["studio", ["studio"], /Minting and transfers require a Studio proof/, /Mint it|Open wallet and mint/],
   ]) {
-    if (!net[part] || await supports(supported)) continue;
+    if (!net[part] || (await Promise.all(supported.map(supports))).some(Boolean)) continue;
     await v.go("apps/" + part);
     await page.getByText(reason).first().waitFor();
     assert.equal(await page.getByRole("button", { name: action }).count(), 0, part);
@@ -362,14 +366,41 @@ row("withdraw: SOL from the public account to an address on Solana", async (t, v
 });
 
 row("name: a name is taken, and somebody with no wallet finds its account by it", async (t, visitor) => {
-  if (!net.names) return t.skip("this network has no names");
-  if (!await supports("directory")) return t.skip("no L1 proof for wallet name registration");
+  const forced = only?.includes("name");
+  if (!net.names) {
+    if (forced) assert.fail("this network has no names");
+    return t.skip("this network has no names");
+  }
+  const v2 = await supports("directoryV2"), v1 = !v2 && await supports("directory");
+  if (!v2 && !v1) {
+    if (forced) assert.fail("no L1 proof for wallet name registration (expected directoryV2 l1_proof)");
+    return t.skip("no L1 proof for wallet name registration");
+  }
   const a = await visitor("owner"), c = await visitor("reader"), name = "gate" + Date.now().toString(36);
   await a.account();
   await a.go("apps/names");
   const own = a.panel("Take a name"), field = at => at.locator("input:not([type=checkbox])").first();
   await field(own).fill(name);
-  await a.said(own, "Take it", /^It is yours\.$/);
+  if (v2) {
+    const names = await ask("/names"), state = await ask("/state");
+    assert.ok(names.v2, "directoryV2 l1_proof requires live v2 directory setup");
+    const policy = state.venueProofs?.find(p => p.venue === "directoryV2" && p.address === names.key_hex);
+    assert.equal(policy?.proofMode, "l1_proof", "directoryV2 must settle under l1_proof");
+    const settled = await watchChange(NODE, "directoryV2", T);
+    const register = own.getByRole("button", { name: "Register @" + name, exact: true });
+    await until("the page can register @" + name, () => register.isEnabled());
+    const out = await register.locator("xpath=..").locator(".outcome").elementHandle();
+    await register.click();
+    const result = await until("owner: Register @" + name, async () => {
+      const now = await out.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim(), here: e.isConnected }));
+      if (["done", "failed"].includes(now.is)) return now;
+      if (!now.here) throw new Error(`owner: Register @${name}: the page dropped the form before it said what came of it`);
+    });
+    assert.equal(result.is, "done", `owner: Register @${name}: ${result.text}`);
+    await settled();
+  } else {
+    await a.said(own, "Take it", /^It is yours\.$/);
+  }
   await c.go("apps/names");
   await field(c.panel("Look somebody up")).fill("@" + name);
   await c.page.getByRole("button", { name: "Look it up", exact: true }).click();
@@ -672,7 +703,24 @@ script("pages: every page has its heading, fits a desk and a phone, and says not
 script("bridge: a funding order for each chain and asset, and the least that the way back pays", () => !net.notes && "this network has no notes", () => check("bridge-check.mjs", SITE, NODE));
 script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
   () => check("lp-check.mjs", SITE, NODE));
-script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", async () => !(net.studio && net.names && await supports("studio") && await supports("directory")) && "no L1 proof for minting and wallet name registration", () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
+script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", async () => {
+  const forced = only?.includes("studio");
+  const available = net.studio && net.names && await supports("studio") &&
+    await supports("studioMove") && await supports("directoryV2");
+  if (forced) {
+    assert.equal(net.settledBy, "proof", "Studio requires a proof-settled network");
+    assert.ok(available, "no L1 proof for Studio and name registration");
+    const key = (await ask("/studio")).key_hex;
+    assert.equal(key, (await ask("/names")).key_hex);
+    for (const venue of ["studio", "studioMove", "directoryV2"]) {
+      const policies = (await ask("/state")).venueProofs?.filter(p => p.address === key && p.venue === venue);
+      assert.equal(policies?.length, 1, venue);
+      assert.equal(policies[0].proofMode, "l1_proof", venue);
+      assert.equal(policies[0].l1Proved, true, venue);
+    }
+  }
+  return !available && "no L1 proof for minting and wallet name registration";
+}, () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
 script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", async () => await elsewhere() || !flowProof(await ask("/state")) && "the notes account lacks an L1 proof for swaps", () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("visit: the overview's six steps by one visitor, from an account to a withdrawal", async () => await oneTime() || !net.notes && "this network has no private notes", () => check("first-visit.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("payments: links, requests, withdrawals and a passkey's account, among five visitors", elsewhere, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));

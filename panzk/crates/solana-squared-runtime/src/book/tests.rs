@@ -5,6 +5,7 @@ use super::*;
 mod across_tests;
 mod epoch_rotation;
 mod child_tests;
+mod directory_l1_proof;
 mod naming;
 mod doors_tests;
 mod flow_orders_tests;
@@ -13,6 +14,7 @@ mod locked_tests;
 mod private_lane;
 mod proved_tests;
 mod proved_vault;
+mod studio_l1_proof;
 mod sweep;
 mod venues_replay;
 mod work_parity;
@@ -1173,7 +1175,7 @@ fn a_batch_that_mints_pieces_has_room_in_its_proof_and_leaves_no_claim() {
     let mint = |k: u8| {
         let to = dsig_realcrypto::mlkem_diversified::Address(payment(k));
         let p = NewPiece::make(&key, &of, k % 3, &Secret { seed: [k.into(), 2, 3, 4], settings: 0x68 }, k % 2 == 0, &to, profile, &[k; 32], [k ^ 0x55; 32]).unwrap();
-        MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(p)).to_bytes()) }
+        MempoolAction::Piece { given_hex: hex::encode(Given::New(Box::new(p)).to_bytes()), word_proof_hex: None }
     };
     let job = Job { secret: [1; 32], random: [2; 32], scope: t.state.names.dir.directory_scope(), guardians: [0; 32], replaces: None, account: [1; 32], solana: [1; 32], payment: payment(1), name: "alice".into() };
     let name = MempoolAction::Name { tx_hex: hex::encode(ZeroRevealTx::of_job(&job, ZeroRevealProofBackend::MicroVoleith(dsig_slab::micro_voleith::MicroVoleithProfile::Qrom128)).unwrap().to_bytes()) };

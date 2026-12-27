@@ -176,6 +176,19 @@ impl ProgramCall {
     const MAX_WORDS: usize = (1 << 20) - 8192;
     pub const MAX_BYTES: usize = 8 + 8 * Self::MAX_WORDS;
 
+    #[cfg(test)]
+    pub(super) fn with_changed_absorption(&self) -> Self {
+        // ABSORBED is a word address in the expanded block. On an SSQPRG03
+        // wire it can lie inside a group of bit planes. Change the word, then
+        // use the ordinary encoder and require a successful decode.
+        let mut block = self.block.to_vec();
+        let at = block[4] as usize;
+        block[at] ^= 1;
+        let changed = Self::from_node_bytes(&wrap(encode(&block), &self.shapes)).unwrap();
+        assert_eq!(&*changed.block, block.as_slice());
+        changed
+    }
+
     pub fn from_node_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > Self::MAX_BYTES {
             return Err("program proof length".into());

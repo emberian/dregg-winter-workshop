@@ -143,6 +143,8 @@ struct DirectoryRootInput {
     account: String,
     state: String,
     instance: String,
+    #[serde(default)]
+    bound_frame: Option<v2::BoundFrameInput>,
 }
 
 /// What a name says.
@@ -249,16 +251,30 @@ impl Desk {
                 Ok((Value::Null, read.finish(blob).map_err(|e| said(&e))?.concat()))
             }
             Call::V2(call) => self.v2.call(call, blob),
-            Call::Root(DirectoryRootInput { root, letters_chain, letters, studio, doors, account, state, instance }) => {
+            Call::Root(DirectoryRootInput { root, letters_chain, letters, studio, doors, account, state, instance, bound_frame }) => {
                 let lies = "The node's directory of names is not the ledger's.";
+                let scope = ledger::scope(&bytes("the instance", &instance)?);
+                if bytes::<32>("the account", &account)? != ledger::ACCOUNT {
+                    return Err(lies.into());
+                }
+                let state_bytes = bytes::<32>("the state", &state)?;
+                if let Some(bf) = bound_frame {
+                    bf.verify_frame(&state_bytes).map_err(|_| lies)?;
+                    // W1(b): on a bound network `root` / `letters_chain` are not in the account's
+                    // commitment; clear any legacy root so `/names/whole` and v1 PIR cannot run.
+                    (self.root, self.whole, self.tables, self.asking) = (None, None, None, None);
+                    self.v2.set_bound(scope, state_bytes);
+                    return Ok((json!({ "epoch": "0", "root": hex::encode(state_bytes), "bound": true, "whole": false, "tables": false }), vec![]));
+                }
+                self.v2.clear_bound();
                 let r = hex::decode(root).ok().and_then(|b| DirectoryRoot::from_bytes(&b)).filter(|r| r.depth == ledger::DEPTH).ok_or(lies)?;
-                if r.directory_scope != ledger::scope(&bytes("the instance", &instance)?) {
+                if r.directory_scope != scope {
                     return Err("The directory is another ledger's.".into());
                 }
                 let sent = letters.parse::<u64>().map_err(|_| lies)?;
                 let names = ledger::names(&r, &bytes("the letters' chain", &letters_chain)?, sent);
                 let of = ledger::state(&names, &bytes("the studio's commitment", &studio)?, &bytes("the doors' digest", &doors)?);
-                if bytes::<32>("the account", &account)? != ledger::ACCOUNT || bytes::<32>("the state", &state)? != of {
+                if state_bytes != of {
                     return Err(lies.into());
                 }
                 // A header that was certified long ago is certified still.

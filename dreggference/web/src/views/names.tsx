@@ -70,7 +70,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const { session } = p, [name, setName] = createSignal(""), names = () => session.view()?.names ?? [];
   const [challenge, setChallenge] = createSignal(""), [progress, setProgress] = createSignal("");
   const [saved, setSaved] = createSignal<Recovery[]>([]);
-  const [alternative, setAlternative] = createSignal<{upload:LeaseUpload; vault:string}>();
+  const [alternative, setAlternative] = createSignal<{ upload: LeaseUpload; vault: string; lease?: { treasury: string; lamports: bigint; slots: bigint } }>();
   let active = true, resume: ((ok: boolean) => void) | undefined;
   onCleanup(() => { active = false; resume?.(false); });
   const [price, { refetch }] = createResource(
@@ -92,6 +92,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const mode = () => registrationKind(name()), bare = () => mode() === "global_handle";
   const label = () => (bare() ? "@" + name().trim().replace(/^@/,"") : name().trim());
   const ready = () => bare() ? !!quote() && quote()!.lamports !== "0" : mode() !== "web_attested" || !!quote()?.web;
+  const isBound = () => quote()?.bound === true;
   const persist = async (target: ReturnType<Session["ledger"]>, record: Recovery, guard?: () => void) => {
     guard?.();
     const store = target.wallet.lists();
@@ -139,27 +140,45 @@ export function YourName(p: { chain: Chain; session: Session }) {
       if (found.next >= packet.upload.parts.length) return "All parts are already in the Solana inbox. Directory execution is still unconfirmed.";
       await custody.resumeLease(packet.upload,found.next,packet.treasury,payer,current,(next,last) => persist(l,{...updated,next,last}));
     } else if (!packet && offer?.vault === n.vault) {
-      await custody.enqueueRegistration(offer.upload,payer,current);
+      if (offer.lease) {
+        let pending: Recovery = { vault: n.vault, payer: payer.publicKey, treasury: offer.lease.treasury, fee: String(offer.lease.lamports), upload: offer.upload };
+        await persist(l, pending, current);
+        await custody.enqueueLease(offer.upload, offer.lease, payer, {
+          assertCurrent: current,
+          refresh: async () => {},
+          beforeFirst(inboxSeq) { pending = { ...pending, startSeq: inboxSeq }; return persist(l, pending, current); },
+          confirmed(next, last) { return persist(l, { ...pending, next, last }); },
+        });
+      } else {
+        await custody.enqueueRegistration(offer.upload, payer, current);
+      }
       setAlternative(undefined);
     } else throw new Error("Use the original network and payer.");
     return "Sent to the Solana inbox. Directory execution is still unconfirmed.";
   });
   const run = doing(async () => {
-    const raw = name().trim(), kind = mode(), q = quote();
-    const l = session.ledger(), net = p.chain.network(), payer = session.solana.outside();
+    const raw = name().trim(), kind = mode(), q = quote(), bound = q?.bound === true;
+    const l = session.ledger(), net = p.chain.network();
     if (!net || !raw) throw new Error("Enter a name first.");
     const current = () => {
-      if (!active || net !== p.chain.network() || session.ledger() !== l || (kind === "global_handle" && payer !== session.solana.outside()))
-        throw new Error("The network, wallet or payer changed.");
+      if (!active || net !== p.chain.network() || session.ledger() !== l)
+        throw new Error("The network or wallet changed.");
     };
-    const offerInbox = (upload:LeaseUpload) => { current(); setAlternative({upload,vault:net.vault}); };
+    const offerInbox = bound ? undefined : (upload: LeaseUpload) => {
+      current();
+      setAlternative({
+        upload,
+        vault: net.vault,
+        ...(kind === "global_handle" && q ? { lease: { treasury: q.treasury, lamports: BigInt(q.lamports), slots: BigInt(q.slots) } } : {}),
+      });
+    };
     setAlternative(undefined);
     try {
-      if (kind === "scoped_public") return await session.act(x => x.takeName(raw,{ mode: kind, offerInbox }));
+      if (kind === "scoped_public") return await session.act(x => x.takeName(raw, { mode: kind, ...(offerInbox ? { offerInbox } : {}) }));
       if (kind === "scoped_secret") {
         const path = namedV2(raw.slice(7),{mode:kind}).name, salt = hex(crypto.getRandomValues(new Uint8Array(32)));
         await persist(l,{ vault: net.vault, secret: "secret:" + salt + "/" + path },current);
-        return await session.act(x => x.takeName(path,{ mode:kind, salt, offerInbox }));
+        return await session.act(x => x.takeName(path, { mode: kind, salt, ...(offerInbox ? { offerInbox } : {}) }));
       }
       if (!q) throw new Error("No verified registration terms are available.");
       const { name: handle, origin } = namedV2(raw,{mode:kind});
@@ -168,7 +187,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       if (kind === "web_attested") {
         if (!origin || !q.web) throw new Error("This network cannot verify that profile.");
         return await session.act(x => x.takeName(handle, {
-          mode:kind, evaluation, offerInbox,
+          mode: kind, evaluation, ...(offerInbox ? { offerInbox } : {}),
           async proveWeb(text,_record,tag) {
             current();
             if (!tag) throw new Error("Missing profile tag.");
@@ -182,24 +201,9 @@ export function YourName(p: { chain: Chain; session: Session }) {
           },
         }));
       }
-      if (!payer) throw new Error("Connect a Solana wallet to pay the lease and inbox rent.");
-      let pending: Recovery;
-      return await session.act(x => x.takeName(handle,{
-        mode:kind, evaluation,
-        lease: {
-          payer, assertCurrent: current, treasury: q.treasury, lamports: BigInt(q.lamports), slots: BigInt(q.slots),
-          async save(upload) {
-            pending = { vault: net.vault, payer: payer.publicKey, treasury:q.treasury, fee:q.lamports, upload };
-            await persist(l,pending,current);
-            setProgress("Approve " + upload.parts.length + " Solana transactions. Only the first pays the lease.");
-          },
-          beforeFirst(inboxSeq) {
-            pending = { ...pending, startSeq: inboxSeq };
-            return persist(l,pending,current);
-          },
-          confirmed(next,last) { return persist(l,{...pending,next,last}); },
-        },
-      }));
+      const entry = await session.act(x => x.takeName(handle, { mode: kind, evaluation, ...(offerInbox ? { offerInbox } : {}) }));
+      setName("");
+      return entry;
     } finally { resume = undefined; setChallenge(""); setProgress(""); }
   });
   const legacy = doing(async () => {
@@ -218,8 +222,13 @@ export function YourName(p: { chain: Chain; session: Session }) {
       </fieldset>
       <Switch>
         <Match when={bare() && ready()}>
-          <p><strong>{sol(quote()!.lamports)}</strong> for up to {count(BigInt(quote()!.slots))} ledger slots. The term starts at signing. Solana fees and inbox rent are extra.</p>
-          <p class="fine">The lease goes through the Solana inbox. The first transaction pays the lease even if another registration takes the name first. Check the inbox before retrying.</p>
+          <p><strong>{sol(quote()!.lamports)}</strong> for up to {count(BigInt(quote()!.slots))} ledger slots{BigInt(quote()!.graceSlots ?? "0") > 0n ? ` (plus ${count(BigInt(quote()!.graceSlots ?? "0"))} grace slots to renew)` : ""}. Paid directly from your Solana² account balance.</p>
+          <p class="fine">Paying this global handle lease from your public Solana² account permanently links that public account to {name().trim() ? label() : "@name"} in the batch.</p>
+          <Show when={isBound()} fallback={
+            <p class="fine">Direct Solana² registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If you instead use the optional Solana L1 forced-inbox fallback, that transaction pays on enqueue even if another registration arrives first.</p>
+          }>
+            <p class="fine">Direct Solana² registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If a submission goes unanswered, look the name up first and send again if it is not yours; your payment nonce lets it run once.</p>
+          </Show>
         </Match>
         <Match when={mode() === "scoped_public"}><p>This path belongs to your wallet’s public key. Share the full owner path after registration. No global lease fee.</p></Match>
         <Match when={mode() === "scoped_secret"}><p>Your wallet saves a private link. Anyone with the link can read the record. No global lease fee.</p></Match>
@@ -236,12 +245,12 @@ export function YourName(p: { chain: Chain; session: Session }) {
       </>}</Show>
       <Go of={run} name={mode() === "scoped_secret" ? "Create private link" : "Register " + (name().trim() ? label() : "a name")}
         disabled={!name().trim() || !ready() || busy()} busy={progress() || "Registering…"} />
-      <Show when={alternative()}>
-        <p>The node did not confirm this registration. Sending the signed record through Solana costs transaction fees and inbox rent.</p>
+      <Show when={!isBound() && alternative()}>
+        <p>{alternative()!.lease ? "The node did not confirm this registration. Check the directory and your Solana² balance first. The optional Solana L1 forced-inbox fallback pays the lease on enqueue even if your registration already ran or another arrives first, plus Solana fees and inbox rent." : "The node did not confirm this registration. Sending the signed record through Solana costs transaction fees and inbox rent."}</p>
         <button type="button" disabled={busy()} onClick={() => { setResuming(undefined); void inbox.start(); }}>Use the Solana inbox</button>
       </Show>
       <Outcome of={inbox} />
-      <Show when={bare() && !ready()}>
+      <Show when={bare() && !ready() && directoryWrite(p.chain, "directory")}>
         <div class="fine">A separate payment name is available in the original address book. It does not reserve a directory lease.</div>
         <Go of={legacy} name="Take it" disabled={busy()} busy="Waiting for a batch…" quiet />
       </Show>
@@ -349,7 +358,7 @@ function Seen(p: { of: Extract<Lookup, { kind: "Lookup" }> }) {
   const alone = () => p.of.looks.some(l => l.what === "GET /names/whole");
   return <div class="answer"><h3>Lookup requests</h3>
     <p class="fine">{alone() ? `Your browser searched all ${count(p.of.names)} ${p.of.names === 1 ? "name" : "names"} locally.`
-      : p.of.looks.some(l => l.what === "POST /names/ask") ? "Your browser sent encrypted queries of the same size for every name."
+      : p.of.looks.some(l => l.what === "POST /names/ask" || l.what.startsWith("POST /names/v2/ask/")) ? "Your browser sent encrypted queries of the same size for every name."
       : "The node reported an empty directory."} <a href="#/docs/privacy">What the node can see</a></p>
     <details><summary>Request sizes</summary><table class="stacks"><thead><tr><th scope="col">Request</th><th scope="col">Sent</th><th scope="col">Received</th></tr></thead>
       <tbody><For each={p.of.looks}>{l => <tr><td class="mono" data-name="Request">{l.what}</td><td class="n" data-name="Sent">{size(l.up)}</td><td class="n" data-name="Received">{size(l.down)}</td></tr>}</For></tbody></table></details>
@@ -874,7 +883,7 @@ function Search(p: { chain: Chain; session: Session; initial: string; routes: bo
           </Show>
         </Panel>
       }>
-        <Show when={directoryWrite(p.chain, "directory")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
+        <Show when={directoryWrite(p.chain, "directoryV2") || directoryWrite(p.chain, "directory")} fallback={<p class="empty" role="status">You can look up names. Registration requires a proof for the directory on this network.</p>}>
           <Show when={good(session.view()?.account)} fallback={<Panel title="Register a handle"><p>Give people a name they can pay. Anyone who guesses it can find both public accounts.</p><a href="#/you">Open your account</a></Panel>}>
             <YourName chain={p.chain} session={session} />
           </Show>

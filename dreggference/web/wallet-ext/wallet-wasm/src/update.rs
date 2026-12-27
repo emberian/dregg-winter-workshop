@@ -87,6 +87,8 @@ choice! {
         Listing { market: H32, asset: Num, slip: [Num; 8] },
         /// A sweep of a proof-settled price ladder (`DarkLadderSweep`), moving quote SOL and base tokens with `ladder`.
         Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
+        /// Direct Solana² L2 lease payment for a directory v2 registration or renewal (`leasePaidTx`).
+        DirectoryLease { directory: H32, treasury: H32, statement: Hex<50> },
     }
 }
 
@@ -270,6 +272,11 @@ impl Update {
                 let (agent, bytes) = (wide(&short(&agent.0)), deed.bytes(&wide(me), self.lamports.0));
                 short(&digest50(b"solana-squared.agent-asks/v1", &[&agent, &bytes, &self.salt.0[..8]]))
             }
+            What::DirectoryLease { statement, .. } => {
+                let w = dsig_field::keccak::digest50_to_words(&statement.0);
+                let c = dsig_solana_wire::ledger_run::compress(&[w[0], w[1], w[2], w[3]], &[w[4], w[5], w[6], 0]);
+                dsig_solana_wire::ledger_run::compress(&c, &short(&self.salt.0))
+            }
             _ => short(&self.salt.0),
         }
     }
@@ -305,6 +312,10 @@ impl Update {
                 11,
                 [&ladder.0[..], &asset.0.to_le_bytes(), &[u8::from(*buy)], &tokens.0.to_le_bytes()].concat(),
             ),
+            What::DirectoryLease { directory, treasury, statement } => (
+                12,
+                [&directory.0[..], &treasury.0[..], &statement.0[..]].concat(),
+            ),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         if let Some(cap) = self.max_fee {
@@ -338,6 +349,14 @@ impl Update {
                 }
                 if *buy && self.lamports.0 + self.fee.0 >= 1 << 62 {
                     return Err("not an amount".into());
+                }
+            }
+            What::DirectoryLease { directory, treasury, .. } => {
+                if self.lamports.0 == 0 || self.lamports.0 >= 1 << 62 || self.fee.0 != 0 {
+                    return Err("not an amount".into());
+                }
+                if directory.0 == [0; 32] || treasury.0 == [0; 32] {
+                    return Err("invalid directory lease account".into());
                 }
             }
             _ if self.lamports.0 == 0 => return Err("not an amount".into()),
@@ -490,6 +509,15 @@ impl Update {
                     ],
                 )
             }
+            What::DirectoryLease { directory, treasury, .. } => (
+                "Pay a directory lease",
+                vec![
+                    effect(Level::Pay, "Pays", n),
+                    info("Treasury", account(&solana_key(&treasury.0), &me.public_key.0)),
+                    info("Directory", account(&solana_key(&directory.0), &me.public_key.0)),
+                    warn("Public account link", "Paying from your public Solana² account permanently links this account to the handle in the batch."),
+                ],
+            ),
             What::Agent { agent, deed } => {
                 if self.fee.0 != 0 {
                     return Err("an agent's move has no fee of its own".into());
@@ -583,7 +611,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } => None,
+            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -600,6 +628,7 @@ impl Update {
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
             What::Sweep { buy, .. } => (vec![own(if *buy { -all } else { n - self.fee.0 as i64 })], vec![]),
+            What::DirectoryLease { treasury, .. } => (vec![own(-all)], vec![(short(&treasury.0), self.lamports.0)]),
             What::Order { .. } | What::Listing { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
@@ -613,6 +642,12 @@ impl Update {
             What::Sweep { ladder, asset, buy, tokens } => {
                 keys.push(short(&ladder.0));
                 token_moves = (asset.0, if *buy { tokens.0 } else { (-(tokens.0 as i64)) as u64 });
+            }
+            What::DirectoryLease { directory, .. } => {
+                if directory.0 == here {
+                    return Err("payer and directory accounts must differ".into());
+                }
+                keys.push(short(&directory.0));
             }
             // The note is a function of the request, so the same payment tried again is of the same note.
             What::ShieldReturn { account, asset, tokens } => {

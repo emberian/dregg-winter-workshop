@@ -19,23 +19,33 @@ open DirectoryFrame (commitM resultM)
 
 set_option autoImplicit false
 
-/-- The receiver returns the verified descriptor, then one word per
-public byte and the seven little-endian words of the 50-byte context.
-The last context word is compared in full, including the high zeros. -/
+/-- One output of the pinned child. A public byte of a seven-word
+digest occupies its own word. The binding uses whole little-endian
+words, including the high zeros in its last word. -/
+inductive OutputField where
+  | byte (x : Option (W .u64)) (shift : UInt8)
+  | whole (x : W .u64)
+
+def Request.fields (r : Request) : List OutputField :=
+  (r.publicIO.flatMap fun d => (List.range 50).map fun i =>
+    .byte d[i/8]? (UInt8.ofNat (8*(i%8)))) ++ r.binding.map OutputField.whole
+
+def OutputField.readM (z mask : W .u64) : OutputField → SemM (W .u64)
+  | .byte x shift => do andW (← shrW (x.getD z) shift) mask
+  | .whole x => pure x
+
+def compareM (out z mask : W .u64) (i : Nat) : List OutputField → SemM Unit
+  | [] => pure ()
+  | f :: fs => do
+    requireEqW (← f.readM z mask) (← wordM out i)
+    compareM out z mask (i+1) fs
+
 def receiveM (base : W .u64) (shape : DW) (r : Request) : SemM Unit := do
   let out ← childM base
   sameD shape (← fourM (fun i => wordM out (0+i)) 0)
   let z ← constW 0#64
   let mask ← constW 255#64
-  let mut atWord := nameWords
-  for d in r.publicIO do
-    for i in [0:50] do
-      let x ← shrW (d.getD (i/8) z) (UInt8.ofNat (8*(i%8)))
-      requireEqW (← andW x mask) (← wordM out atWord)
-      atWord := atWord + 1
-  for x in r.binding do
-    requireEqW x (← wordM out atWord)
-    atWord := atWord + 1
+  compareM out z mask nameWords r.fields
 
 /-- The common directory header, then the four descriptor names (Agate,
 Bloom, Weave and handover), then the update tape. The registry also
@@ -55,7 +65,7 @@ def boundEntry (mint : Bool) : SemM (W .u64) := do
   sameD (block 17) (block 7)
   sameD (block 18) (block 9)
   sameD (block 19) config
-  let (post, request) ← transitionM mint 68
+  let (post, request) ← transitionM mint 68 mint
   request.checkAccount inst
   let mut shape := block 16
   for i in [0:3] do
@@ -70,8 +80,9 @@ def boundBook (mint : Bool) : SemBook :=
   { name := if mint then "studio_mint_bound" else "studio_move_bound"
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
-    srcs := TransparentMachine.machineBook.srcs ++ [SemM.regionC 9 "studio_bound" 1 8 (boundEntry mint)] }
+    srcs := TransparentMachine.machineBook.srcs ++ [SemM.regionC 9 "studio_bound" 1 8 (boundEntry mint)] ++
+      (if mint then [SemM.regionC 10 "studio_climb" 1 15 climbM] else []) }
 
-#assert_std_axioms transitionM Request.commit receiveM boundEntry boundBook
+#assert_std_axioms climbM transitionM Request.commit receiveM boundEntry boundBook
 
 end PanZk.Zkvm.SolanaSquared.Studio

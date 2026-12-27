@@ -91,6 +91,20 @@ mod tests {
                 assert_eq!(r.bytes().await.unwrap().as_ref(), format!("{method} {target}").as_bytes(), "{at}");
             }
         }
+        // Public read-only directory v2 lookup routes pass through the front; cleartext `/opening` stays refused.
+        let snap = "ab".repeat(32);
+        let ask = format!("/names/v2/ask/{snap}");
+        for (method, target, body) in [(Method::GET, "/names/v2/snapshot", None), (Method::POST, ask.as_str(), Some(&b"query"[..]))] {
+            let mut req = http.request(method.clone(), format!("http://{addr}/node{target}"));
+            if let Some(b) = body { req = req.body(b); }
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{method} {target}");
+            assert_eq!(r.bytes().await.unwrap().as_ref(), format!("{method} {target}").as_bytes());
+        }
+        for (method, target) in [(Method::GET, ask.as_str()), (Method::POST, "/names/v2/snapshot"), (Method::POST, &format!("{ask}/opening"))] {
+            let r = http.request(method.clone(), format!("http://{addr}/node{target}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{method} {target} must be refused");
+        }
     }
 
     #[test]

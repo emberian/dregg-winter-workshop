@@ -9,7 +9,7 @@ const digest = /^(?!0{64}$)[0-9a-f]{64}$/;
 function changed(venue, before, after) {
   if (venue === "directoryV2") return after.v2?.count > (before.v2?.count ?? 0)
     && !!after.v2.dirStateCommit && after.v2.dirStateCommit !== before.v2?.dirStateCommit;
-  const field = { studio: "studio_hex", credentials: "doors_hex" }[venue];
+  const field = { studio: "studio_hex", studioMove: "studio_hex", credentials: "doors_hex" }[venue];
   return !!field && !!after[field] && after[field] !== before[field];
 }
 
@@ -46,7 +46,7 @@ export async function watchChange(url, venue, timeout = 300_000) {
   const [before, manifest] = await Promise.all(["/names", "/manifest"].map(p => getJson(url + p)));
   return async () => {
     const end = Date.now() + timeout;
-    const openingEnd = Math.min(end, Date.now() + 15_000);
+    const openingEnd = ["studio", "studioMove", "directoryV2"].includes(venue) ? end : Math.min(end, Date.now() + 15_000);
     let after = await getJson(url + "/names");
     while (!changed(venue, before, after) && Date.now() < openingEnd) {
       await new Promise(resolve => setTimeout(resolve, 500));

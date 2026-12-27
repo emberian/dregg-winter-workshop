@@ -82,7 +82,13 @@ export class Pieces {
     return { pixels: a.blob, traits: traitsOf(a.ok.traits), process: a.ok.process };
   }
 
-  async at(node: Node, n: Network): Promise<{ instance: string; level: number }> { return { instance: n.instance, level: this.#level((await node.studio()).profile) }; }
+  async at(node: Node, n: Network): Promise<{ instance: string; level: number; bound: boolean }> {
+    const [snapshot, state] = await Promise.all([node.studio(), node.state()]);
+    const policies = state.venueProofs?.filter(v => v.venue === "studio" && v.address === snapshot.key_hex);
+    const registered = policies?.length === 1 && policies[0]?.proofMode === "l1_proof";
+    if (Boolean(snapshot.boundFrame) !== registered) throw new Error("Studio proof registration disagrees with its account.");
+    return { instance: n.instance, level: this.#level(snapshot.profile), bound: registered };
+  }
   #level(profile: string): number {
     const level = LEVELS[profile];
     if (level === undefined) throw new Error("The network's proofs are of a level that this page does not know.");
@@ -104,7 +110,7 @@ export class Pieces {
         }
         const state = await directoryState(core, node, n.anchor, at);
         if (this.#whole?.state === state && this.#whole.all.length === at.pieces) return this.#whole.all;
-        const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, doors: at.doors_hex, account: at.key_hex, state } };
+        const bytes = await node.octets("/studio/whole"), request = { studio: { names: at.names_hex, doors: at.doors_hex, account: at.key_hex, state, ...(at.boundFrame ? { boundFrame: at.boundFrame } : {}) } };
         const all = (await this.run.ask<Piece[]>({ request, blob: bytes })).ok;
         if (all.length !== at.pieces) throw new Error("The piece count changed while reading the collection.");
         this.#whole = { state, bytes, request, all };
@@ -116,8 +122,8 @@ export class Pieces {
   picture(p: Held): Promise<Uint8Array> { return this.run.ask({ request: { picture: { number: p.number, contentKey: p.mine?.contentKey ?? null } } }).then(a => a.blob); }
 
   /** Prove the piece of `secret`, for the payment address `to`: what the node takes. */
-  async mint({ kind, ...secret }: Secret, shown: boolean, to: string, at: { instance: string; level: number }): Promise<Proved<{ process: string; proofBytes: number }>> {
-    return this.run.prove({ prove: { request: { mint: { kind, secret, shown, to, at, random: random() } } }, check: { request: { check: { at } } } });
+  async mint({ kind, ...secret }: Secret, shown: boolean, to: string, at: { instance: string; level: number; bound?: boolean }): Promise<Proved<{ process: string; proofBytes: number }>> {
+    return this.run.prove({ prove: { request: { mint: { kind, secret, shown, to, at, random: random(), bound: at.bound } } }, check: { request: { check: { at } } } });
   }
 
   /** Check a piece's proof as a member of the committee does, from the node's copy of it. */

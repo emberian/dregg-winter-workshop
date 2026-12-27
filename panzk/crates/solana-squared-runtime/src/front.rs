@@ -252,12 +252,16 @@ pub fn under<'a>(at: &str, path: &'a str) -> Option<&'a str> {
     path.strip_prefix(at)?.strip_prefix("/node").filter(|p| p.is_empty() || p.starts_with('/'))
 }
 
+fn is_v2_ask(path: &str) -> bool {
+    path.strip_prefix("/names/v2/ask/").is_some_and(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Whether `GET /node<path>` is somebody's look at the ledger.
 pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | crate::net::blind_names::PARAMS | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -303,6 +307,7 @@ pub fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
+    if is_v2_ask(path) { return true; }
     crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
@@ -503,6 +508,7 @@ pub fn post_limit(path: &str) -> usize {
         _ if improves(path) => BODY_SHARE,
         KEY => crate::names_desk::MOST_KEY,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
+        p if is_v2_ask(p) => crate::names_desk::MOST_ASK,
         "/names/ask" => crate::names_desk::MOST_ASK,
         "/names/v2/submit" => oblivious_naming::MAX_TX_BYTES,
         _ => MOST,
@@ -517,6 +523,7 @@ pub fn checked_post(path: &str, body: &[u8], improving: &Arc<Semaphore>) -> Resu
         // It costs the network nothing: the two networks of a swap are the demonstration's own.
         p if p.starts_with("/layers/swaps") => What::Look,
         p if crate::net::note_sync::public(p, true) => What::Query,
+        p if is_v2_ask(p) => What::Query,
         "/names/ask" | crate::net::blind_names::EVAL | crate::net::blind_names::PROFILE => What::Query,
         crate::net::blind_names::TICKET => What::Ticket,
         KEY => What::Key,
@@ -1033,6 +1040,9 @@ mod tests {
         let k = "ab".repeat(32);
         let submit = "/names/v2/submit";
         assert!(looks("/names/v2") && !takes("/names/v2"));
+        assert!(looks("/names/v2/snapshot") && !takes("/names/v2/snapshot"));
+        let v2_ask = format!("/names/v2/ask/{k}");
+        assert!(takes(&v2_ask) && !looks(&v2_ask) && post_limit(&v2_ask) == crate::names_desk::MOST_ASK);
         assert!(looks("/names/v2/params") && takes("/names/v2/blind-eval") && takes("/names/v2/ticket"));
         assert!(!takes("/names/v2/toprf/anything") && !takes("/names/v2/release"));
         assert!(takes(submit) && !looks(submit));
@@ -1041,7 +1051,9 @@ mod tests {
         assert!(acts(submit, br#"{"op":"register","record":"aa","signature":"bb","extra":true}"#).is_err());
         assert!(acts(submit, br#"{"op":"configure"}"#).is_err());
         for p in ["/names/v2/", "/names/v2/submit/", "/names/v2/toprf", "/names/v2/release/00",
-                  "/names/v2/blame/00", "/names/v2/approval/00", "/names/v2/escrow/00"] {
+                  "/names/v2/blame/00", "/names/v2/approval/00", "/names/v2/escrow/00",
+                  "/names/v2/ask", "/names/v2/ask/", "/names/v2/ask/zz",
+                  &format!("/names/v2/ask/{k}/opening"), &format!("/names/v2/ask/{k}/register")] {
             assert!(!looks(p) && !takes(p), "{p}");
         }
         for p in ["/network", "/manifest", "/state", "/bounties", "/pool/buckets", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {

@@ -95,6 +95,87 @@ private def less (a b : Words) : SemM Unit := do
 
 private def pair (dom : Nat) (a b : Words) := sponge dom [dg a, dg b]
 
+/- The path schedule, independently of the digest representation. The
+unrolled transition advances the old and new leaf together. A recursive
+region advances one leaf by two siblings per activation. -/
+namespace Paired
+variable {α : Type} (up : Nat → α → α → α)
+
+def both (i : Nat) (a b : α) : List α → α × α
+  | [] => (a,b)
+  | s :: ss => both (i / 2) (up i a s) (up i b s) ss
+
+/-- The final activation checks all seven words of its root. There is
+no accepting early exit or leftover sibling. -/
+def accepts : Nat → Nat → α → List α → α → Prop
+  | 0, _, x, [], r => x = r
+  | n+1, i, x, s :: t :: ss, r =>
+      accepts n (i / 2 / 2) (up (i / 2) (up i x s) t) ss r
+  | _, _, _, _, _ => False
+
+theorem same_write (n i : Nat) (a b : α) (ss : List α) (pre post : α) :
+    (accepts up n i a ss pre ∧ accepts up n i b ss post) ↔
+      ss.length = 2*n ∧ both up i a b ss = (pre,post) := by
+  induction n generalizing i a b ss with
+  | zero => cases ss <;> simp [accepts, both]
+  | succ n ih =>
+    cases ss with
+    | nil => simp [accepts, Nat.mul_succ]
+    | cons s ss =>
+      cases ss with
+      | nil => simp [accepts, Nat.mul_succ]
+      | cons t ss =>
+        simp only [accepts, both, ih, List.length_cons, Nat.mul_succ]
+        simp
+
+#assert_std_axioms same_write
+end Paired
+
+/-- Two consecutive 50-byte siblings occupy fourteen words. The tape
+stores each path at an odd word. Advancing seven cells leaves that
+offset unchanged. The same region checks all six climbs. -/
+def climbM : SemM Wire := do
+  let p ← arg0W
+  let left ← arg1W
+  let mut cur ← (List.range 7).mapM fun j => carryInW j
+  let mut i ← carryInW 7
+  let root ← (List.range 7).mapM fun j => carryInW (8+j)
+  let ws ← MlDsaBook.cellsW p 0 8
+  let zero ← k 0
+  for offset in [1,8] do
+    let sib := (ws.drop offset).take 7
+    requireEqW (← shrW (sib.getD 6 zero) 16) zero
+    let right ← bit0W i
+    let a ← (sib.zip cur).mapM fun (s,t) => muxW right s t
+    let b ← (sib.zip cur).mapM fun (s,t) => muxW right t s
+    cur ← pair 27 a b
+    i ← shrW i 1
+  let one ← k 1
+  let last ← eqW left one
+  -- sameL compares a common prefix. Never emit a comparison that
+  -- accepts a truncated digest, even after a change to the hash code.
+  if cur.length != 7 || root.length != 7 then
+    requireEqW zero one
+  whenW last (sameL cur root)
+  let _ ← withGuard (← ~w last) (do
+    callNextW (← k 10) (← addKW p 7#64) (← left -w one) (cur ++ [i] ++ root))
+  return one
+
+/-- The two calls for a single update. -/
+def pairedCallsM (cell : Word) (index : Wire) (old new root next : Words) : SemM Words := do
+  let p ← constW cell
+  let ten ← constW 10#64
+  let _ ← callW ten p ten (old ++ [index] ++ root)
+  let _ ← callW ten p ten (new ++ [index] ++ next)
+  return next
+
+/-- Both traversals use exactly the same address and index. The caller
+passes the checked new root to the next write or to the post-state. -/
+private def replaceM (root : Words) (index : Wire) (path : Nat) (old new next : Words) : SemM Words := do
+  requireW (← ltW index (← k (2^20)))
+  if path % 2 != 1 then requireEqW (← k 0) (← k 1)
+  pairedCallsM (BitVec.ofNat 64 (path / 2)) index old new root next
+
 private def replace (root : Words) (index : Wire) (path old new : Words) : SemM Words := do
   requireW (← ltW index (← k (2^20)))
   let mut a := old
@@ -160,7 +241,7 @@ def Request.checkAccount (r : Request) (inst : DW) : SemM Unit := do
 
 /-- Check the pre-state and compute the post-state and the corresponding
 guest statement. The frame opens both states with identical other roots. -/
-def transitionM (mint : Bool) (start : Nat := 0) : SemM (DW × Request) := do
+def transitionM (mint : Bool) (start : Nat := 0) (sharedPaths : Bool := false) : SemM (DW × Request) := do
   let word := fun i => word (start+i)
   let readWords := fun i => readWords (start+i)
   let digest := fun i => digest (start+i)
@@ -185,14 +266,14 @@ def transitionM (mint : Bool) (start : Nat := 0) : SemM (DW × Request) := do
   let fields ← [43,50,57,64].mapM digest
   let holder ← digest 71
   let envelope ← framed "solana-squared.collection.envelope/v1" [(1584, ← readWords 78 198), (72, ← readWords 276 9)]
-  let path ← digests 285 20
+  let path ← if mint && sharedPaths then pure [] else digests 285 20
   if mint then
     let process ← digest 425
     let slot ← word 432
     let lo ← digest 433
     let hi ← digest 440
-    let head ← digests 447 20
-    let tail ← digests 587 20
+    let head ← if sharedPaths then pure [] else digests 447 20
+    let tail ← if sharedPaths then pure [] else digests 587 20
     let canvas ← readWords 727 336
     let visible ← neZeroW shown
     let tag ← muxW visible (← k 0x53564e432f545241) (← k 0x485049432f545241)
@@ -204,10 +285,15 @@ def transitionM (mint : Bool) (start : Nat := 0) : SemM (DW × Request) := do
     less process hi
     let free ← addKW count 1#64
     requireW (← ltW slot free)
-    let mid ← replace processes slot head (← pair 26 lo hi) (← pair 26 lo process)
-    let inserted ← replace mid free tail (← pair 26 zero zero) (← pair 26 process hi)
+    let update := fun (root : Words) (i : Wire) (offset : Nat) (path old new : Words) (result : Nat) => do
+      if sharedPaths then
+        replaceM root i (start + offset) old new (← digest result)
+      else
+        replace root i path old new
+    let mid ← update processes slot 447 head (← pair 26 lo hi) (← pair 26 lo process) 1064
+    let inserted ← update mid free 587 tail (← pair 26 zero zero) (← pair 26 process hi) 1071
     let record ← leaf fields kind shown holder z
-    let appended ← replace pieces count path zero record
+    let appended ← update pieces count 285 path zero record 1078
     let binding ← framed "solana-squared.collection.mint/v1" [dg collection, dg account, dg record, dg envelope]
     let io := art :: process :: fields.drop 1
     return (← frame (← state inserted appended free), ⟨kind, collection, account, io, binding⟩)

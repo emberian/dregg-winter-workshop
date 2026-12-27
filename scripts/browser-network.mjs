@@ -57,12 +57,13 @@ async function throughProxy() {
   writeFileSync(pidFile, String(child.pid));      // `localnet down` stops it with the others.
 }
 try {
-  localnet("up", "--program", program, "--execution", "l1-proof", "--credentials", "--slot-orders",
-    "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []), ...(options.includes("--directory") ? ["--directory"] : []));
+  localnet("up", "--program", program, "--execution", "l1-proof", "--slot-orders",
+    "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []), ...(options.includes("--directory") ? ["--directory"] : ["--credentials"]));
   if (options.includes("--faulty-l1")) await throughProxy();
-  // The credentials issuer pays a separate, once-a-day claim. The payment
+  // The credentials issuer pays a separate, once-a-day claim when present. The payment
   // and private-note journeys start with the public demo grant of 0.02 SOL.
-  service("faucet", ["faucet", "--network", join(net, "network.toml"), "--key-file", join(net, "keys/credential-faucet.key"),
+  const faucetKey = existsSync(join(net, "keys/credential-faucet.key")) ? join(net, "keys/credential-faucet.key") : join(net, "keys/faucet.key");
+  service("faucet", ["faucet", "--network", join(net, "network.toml"), "--key-file", faucetKey,
     "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + (base + 87), "--here", "20000000", "--above", "0", "--daily", "100"]);
   const config = join(dir, "front.toml");
   // One browser holds the connections of several visitors, more than the front lets one address have (32, `front::CONNECTIONS`), and

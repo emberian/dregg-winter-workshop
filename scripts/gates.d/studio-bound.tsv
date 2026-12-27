@@ -1,0 +1,2 @@
+studio-bound	panzk-ledger	lib	-	solana_squared::step::closing::directory::tests::private_studio_mints_use_the_registered_receivers	heavy	GATE_GB=32	--exact --nocapture
+studio-bound	solana-squared-runtime	lib	-	book::tests::studio_l1_proof::studio_handover_closes_in_lane18_and_settles_on_l1_vault	heavy	GATE_GB=32 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture

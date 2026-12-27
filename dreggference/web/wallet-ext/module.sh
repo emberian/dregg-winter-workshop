@@ -36,12 +36,17 @@ module() { # NAME TARGET FEATURES LINK CARGO_FEATURES EXPORTS
   local opt=-O3
   if [ "$CRATE" = prover ]; then opt=-O1; fi
   if [ "$1" = names.threads.wasm ]; then opt=-O2; fi
+  if [ "$1" = art.threads.wasm ]; then opt=-Oz; fi
   # shellcheck disable=SC2086
   wasm-opt $features "$opt" "$WORK/$1" -o "$OUT/$1"
   size="$(wc -c < "$OUT/$1" | tr -d ' ')"
   # What a browser fetches (`scripts/pack.mjs`). Building dsig-slab for size takes a tenth off it, and a quarter more time a proof.
   packed="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/$1")"
-  [ "$packed" -lt 1600000 ] || { echo "$1 is $packed bytes under Brotli, over 1,600,000" >&2; exit 1; }
+  if [ "$CRATE" = art ]; then
+    [ "$packed" -le 1400000 ] || { echo "$1 exceeds 1,400,000 bytes under Brotli ($packed)" >&2; exit 1; }
+  else
+    [ "$packed" -lt 1600000 ] || { echo "$1 is $packed bytes under Brotli, over 1,600,000" >&2; exit 1; }
+  fi
   # A bare /root also matches the protocol label whir/root on a root build.
   ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/$1" || { echo "$1 names $HOME" >&2; exit 1; }
   echo "$OUT/$1 $size bytes, $packed under Brotli"

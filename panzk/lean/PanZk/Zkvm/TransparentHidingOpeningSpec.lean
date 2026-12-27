@@ -62,42 +62,7 @@ section Bank
 
 variable {F : ChallengeField} {S : Streams}
 
-theorem facs_shift (x : Nat) : ∀ (r : List F.E) (j : Nat), facs x r (j + 1) = facs (x / 2) r j
-  | [], _ => rfl
-  | r0 :: rs, j => by
-    unfold facs
-    rw [Nat.testBit_div_two, facs_shift x rs (j + 1)]
-
-private theorem mod_pow_succ_mod2 (x h : Nat) : (x % 2 ^ (h + 1)) % 2 = x % 2 :=
-  Nat.mod_mod_of_dvd x ⟨2 ^ h, by rw [Nat.pow_succ, Nat.mul_comm]⟩
-
-private theorem mod_pow_succ_div2 (x h : Nat) : (x % 2 ^ (h + 1)) / 2 = (x / 2) % 2 ^ h := by
-  have h1 : x % (2 * 2 ^ h) / 2 = x / 2 % 2 ^ h := by
-    rw [Nat.mod_mul_right_div_self]
-  rwa [Nat.pow_succ, Nat.mul_comm]
-
-theorem facs_split : ∀ (h : Nat) (x : Nat) (r : List F.E), h ≤ r.length →
-    prodL (facs (x % 2 ^ h) (r.take h) 0) * prodL (facs (x / 2 ^ h) (r.drop h) 0) = prodL (facs x r 0)
-  | 0, x, r, _ => by
-    simp only [Nat.pow_zero, Nat.mod_one, Nat.div_one, List.take_zero, List.drop_zero, facs, prodL]
-    show (1 : F.E) * prodL (facs x r 0) = prodL (facs x r 0)
-    grind
-  | h + 1, x, [], hh => absurd hh (by simp)
-  | h + 1, x, r0 :: rs, hh => by
-    have hh' : h ≤ rs.length := by simp at hh; omega
-    simp only [List.take_succ_cons, List.drop_succ_cons, facs]
-    have h0 : (x % 2 ^ (h + 1)).testBit 0 = x.testBit 0 := by
-      rw [Nat.testBit_zero, Nat.testBit_zero, mod_pow_succ_mod2]
-    have h1 := mod_pow_succ_div2 x h
-    have h2 : x / 2 ^ (h + 1) = (x / 2) / 2 ^ h := by
-      rw [Nat.pow_succ, Nat.mul_comm, ← Nat.div_div_eq_div_mul]
-    rw [facs_shift, facs_shift, h0, h1, h2]
-    have ih := facs_split h (x / 2) rs hh'
-    change ((if x.testBit 0 = true then r0 else 1 + r0) * prodL (facs (x / 2 % 2 ^ h) (rs.take h) 0)) *
-        prodL (facs (x / 2 / 2 ^ h) (rs.drop h) 0) =
-      (if x.testBit 0 = true then r0 else 1 + r0) * prodL (facs (x / 2) rs 0)
-    rw [← ih]
-    grind
+open TransparentHidingBlocks (facs_split facs_shift)
 
 theorem halves_spec {s : St F} (hs : Inv S s) {rs : List V} {r : List F.E} (hr : HoldsL S s rs r) :
     Spec S s (TransparentWiring.halves rs) True fun t s' =>
@@ -1921,7 +1886,7 @@ theorem program_grindHighOk (c : TransparentHiding.Circuit) (hwf : CircuitWf c) 
 
 end Program
 
-#assert_std_axioms facs_split halves_spec halvesAt_spec wordTrue_bankTerms hid_zero_of_wordTrue
+#assert_std_axioms TransparentHidingBlocks.facs_split halves_spec halvesAt_spec wordTrue_bankTerms hid_zero_of_wordTrue
   bankWeight_eq_mle bankWeight_spec wordBits_spec checkPacked_spec publicBits_spec checkPadding_spec
   checkPadding_lt publicBits_words grindHigh_spec grind_pow_zero hidingOpening_spec
   verifyAt_of_rounds_withWord hidingOpened_ring foldBank_spec_cur circuitWf_of_bool program_accepts_iff

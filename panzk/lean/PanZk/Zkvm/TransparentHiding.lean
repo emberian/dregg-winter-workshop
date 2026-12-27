@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentEmit
+import PanZk.Zkvm.TransparentHidingBlocks
 
 /-! # A bound hiding slab as verifier steps
 
@@ -109,6 +110,15 @@ def rowTerms (rows : Rows) (r rho : List V) (words : Array V) (γ γ2 : V) : VM 
   let wt ← TransparentRows.weight (eqI.getD · 0) (words.getD · 0) (fun op => (shifts.lookup op).getD 0) sides gs
   return (cs, wt)
 
+/-- The same choice for both systems. Keep the registered small
+descriptors byte-for-byte, including their shared word table. -/
+def wordTable (rho : List V) : VM F (List V) :=
+  if rho.length ≥ 24 then pure [] else eqTable (rho.drop 6)
+
+def selectedRows (rows : Rows) (r rho words : List V) (γ γ2 : V) : VM F (V × V) :=
+  if rho.length ≥ 24 then TransparentHidingBlocks.evaluate rows.terms rows.constants r rho γ γ2
+  else rowTerms rows r rho words.toArray γ γ2
+
 abbrev Claim := List V × H
 
 /-- The word system binds segment zero. The digest of the entire circuit
@@ -141,11 +151,11 @@ def wordRun (prod linear : Rows) (n : Nat) : VM F (Claim × List H × Nat) := do
   let z ← recv1
   let eq ← eqEval τ r
   let outerQ ← claim.plus (← (← ab.plus c).times eq)
-  let words := (← eqTable (rho.drop 6)).toArray
-  let (k, w) ← rowTerms prod r rho words γ γ2
+  let words ← wordTable rho
+  let (k, w) ← selectedRows prod r rho words γ γ2
   let (k, w) ← if linear.count == 0 then pure (k,w) else do
     let γ3 ← mul γ γ2
-    let (l,t) ← rowTerms linear u rho words γ γ2
+    let (l,t) ← selectedRows linear u rho words γ γ2
     pure (← add k (← mul γ3 l), ← add w (← mul γ3 t))
   -- The constant offset is part of the initial claim. Each inner
   -- quadratic round transports it with the coefficient r.

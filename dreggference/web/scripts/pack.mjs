@@ -7,7 +7,7 @@ import { brotliCompress, constants } from "node:zlib";
 
 const dir = process.argv[2] ?? "dist", brotli = promisify(brotliCompress);
 let from = 0, to = 0;
-await Promise.all((await readdir(dir, { recursive: true })).filter(n => /\.(wasm|js|css|svg|json|bin)$/.test(n)).map(async n => {
+await Promise.all((await readdir(dir, { recursive: true })).filter(n => /\.(wasm|js|css|svg|json|bin|slbc|slrn)$/.test(n)).map(async n => {
   const b = await readFile(`${dir}/${n}`);
   const p = await brotli(b, { params: { [constants.BROTLI_PARAM_LGWIN]: constants.BROTLI_MAX_WINDOW_BITS, [constants.BROTLI_PARAM_SIZE_HINT]: b.length } });
   if (p.length >= b.length) return;

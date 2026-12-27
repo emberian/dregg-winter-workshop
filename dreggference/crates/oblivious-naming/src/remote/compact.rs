@@ -32,10 +32,10 @@ mod tests {
     fn empty_directory_checks_the_account_pin_and_sends_all_queries() {
         let context = EpochContext { queue_head: [0; 50], toprf_key_commit: [1; 50], batch_seq: 0 };
         let mut snapshot = VpirSnapshot::living([2; 32], 0, context, vec![]).unwrap();
-        // ObliviousDirectoryAccount's independently computed genesis vector.
+        // ObliviousDirectoryAccount's independently computed E3 depth-32 Merkle genesis vector.
         let digest = snapshot.dir_state_commit().unwrap();
         let hex: String = digest.iter().map(|x| format!("{x:02x}")).collect();
-        assert_eq!(hex, "0ceefb00eef02c10ba1c269d3e6034e475166090e457c60e683fe7abeeb257bbc119b82a374d5269f37e44b22bfa74456fa2");
+        assert_eq!(hex, "0631780421a99a188f728528f1ad500e5363377a92e135276f1fe4c1156f63afaefdb5741a566173629fb4abddfbd124c111");
         snapshot.context.toprf_key_commit = [0; 50];
         let state = snapshot.dir_state_commit().unwrap();
         let server = CompactServer::from_snapshot(&snapshot, None).unwrap();

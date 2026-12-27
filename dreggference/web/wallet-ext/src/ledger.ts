@@ -5,7 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
-import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
+import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { CLEAN_VAULT_BYTES, CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
@@ -2193,17 +2193,31 @@ export class Ledger {
       this.#checked(n, s0);
       if (!info.v2) throw new Error("This network has no directory v2 setup.");
       this.#requireProofVenue("directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
+      const bound = !!info.boundFrame;
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
       const global = mode === "global_handle" && recordSeq === 1n;
       const lease = opts.lease && { ...opts.lease };
+      if (bound && lease) throw new Error("This network pays directory leases directly from your Solana² account; Solana inbox lease uploads are disabled.");
+      const directL2 = global && !lease;
       const evaluation = opts.evaluation && parsed.origin && !opts.evaluation.origin ? { ...opts.evaluation, origin: parsed.origin } : opts.evaluation;
-      if (global && (!lease || !evaluation)) throw new Error("Global leases require a paid L1 directory upload.");
+      if (global && !evaluation) throw new Error("Global handles require a blind committee evaluation.");
       if (lease && !global) throw new Error("Only a new global lease requires a payment.");
       if (evaluation && (opts.nameKey || opts.encKey || !["global_handle", "web_attested"].includes(mode) ||
           evaluation.committee !== info.v2.toprfKeyCommit || !this.wallet.approveEvaluatedName))
         throw new Error("This wallet or committee cannot perform the requested evaluation.");
       if (mode !== "web_attested" && opts.proveWeb) throw new Error("Only web profiles require a transcript.");
+      const parseLease = (terms: NodeNamesV2["lease"]) => {
+        if (!terms || [terms.lamports, terms.slots].some(v => typeof v === "number" && !Number.isSafeInteger(v)) ||
+            !Array.isArray(terms.treasury) || terms.treasury.length !== 32 ||
+            terms.treasury.some(x => !Number.isInteger(Number(x)) || Number(x) < 0 || Number(x) > 255))
+          throw new Error("Directory fee, treasury or duration differs from the approved lease.");
+        const treasury = hex(Uint8Array.from(terms.treasury.map(Number)));
+        const lamports = BigInt(String(terms.lamports)), slots = BigInt(String(terms.slots));
+        if (lamports <= 0n || lamports >= (1n << 62n) || slots <= 0n || treasury === "00".repeat(32))
+          throw new Error("Directory fee, treasury or duration differs from the approved lease.");
+        return { treasury, lamports, slots };
+      };
       const checkQuote = async () => {
         if (!evaluation || !("automatic" in evaluation)) return undefined;
         const q = await this.wallet.directoryQuote?.();
@@ -2213,24 +2227,31 @@ export class Ledger {
         return q;
       };
       const quote = await checkQuote();
+      const directLease = directL2 ? parseLease(info.v2.lease) : undefined;
+      if (directLease && quote && (directLease.treasury !== quote.treasury || directLease.lamports !== BigInt(quote.lamports) || directLease.slots !== BigInt(quote.slots)))
+        throw new Error("The certified directory terms changed. Review the lease again.");
       const now = BigInt(quote?.slot ?? s0.slot);
-      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (lease?.slots ?? 10_000n);
+      const leaseSlots = lease?.slots ?? directLease?.slots;
+      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (leaseSlots ?? 10_000n);
       const validateLease = (terms: NodeNamesV2["lease"], slot: bigint) => {
-        if (!lease) return;
-        if (!terms || [terms.lamports, terms.slots].some(v => typeof v === "number" && !Number.isSafeInteger(v)) ||
-            !Array.isArray(terms.treasury) || terms.treasury.length !== 32 ||
-            terms.treasury.some(x => !Number.isInteger(Number(x)) || Number(x) < 0 || Number(x) > 255) ||
-            hex(Uint8Array.from(terms.treasury.map(Number))) !== lease.treasury ||
-            String(terms.lamports) !== String(lease.lamports) || String(terms.slots) !== String(lease.slots) ||
-            lease.lamports <= 0n || expiry <= slot || expiry - slot > lease.slots)
+        const expected = lease ?? directLease;
+        if (!expected) return;
+        const parsedTerms = parseLease(terms);
+        if (parsedTerms.treasury !== expected.treasury || parsedTerms.lamports !== expected.lamports ||
+            parsedTerms.slots !== expected.slots || expiry <= slot || expiry - slot > expected.slots)
           throw new Error("Directory fee, treasury or duration differs from the approved lease.");
       };
       validateLease(info.v2.lease, now);
+      if (directLease) {
+        const account = await this.#mine();
+        if (BigInt(account.lamports) < directLease.lamports)
+          throw new Error(`Your Solana² account needs at least ${directLease.lamports} lamports to pay the directory lease.`);
+      }
       const meta: Record<string, unknown> = {
         slot: String(opts.slot ?? quote?.nextSlot ?? info.v2.nextSlot),
         expiry: String(expiry),
         recordSeq: String(recordSeq),
-        ...(mode === "web_attested" || evaluation ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
+        ...(info.v2.toprfKeyCommit ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
         ...(opts.poolHome ? { poolHome: opts.poolHome } : s0.of ? { poolHome: s0.of.account } : {}),
         ...(opts.mode ? { mode: opts.mode } : {}),
         ...(opts.salt ? { salt: opts.salt } : {}),
@@ -2241,6 +2262,7 @@ export class Ledger {
         ...(parsed.origin ? { origin: parsed.origin } : {}), v2: meta } };
       const approved = evaluation ? await this.wallet.approveEvaluatedName!(request, evaluation) : await this.wallet.approve(request);
       const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string;
+        attestation?: string | null; statement?: string | null;
         webChallenge?: string | null; webTag?: string | null; leaseUpload?: LeaseUpload | null } | undefined;
       if (!signed?.record || !signed?.signature) throw new Error("Directory v2 owner signing produced no record.");
       if (lease) {
@@ -2268,6 +2290,80 @@ export class Ledger {
         });
         return queued(receipt);
       }
+      if (directLease) {
+        if (!signed.attestation || !/^[0-9a-f]+$/.test(signed.attestation)) throw new Error("The global handle attestation is missing.");
+        if (!signed.statement || !/^[0-9a-f]{100}$/.test(signed.statement)) throw new Error("The directory statement for lease payment is missing.");
+        const paySaltSeed = hex(crypto.getRandomValues(new Uint8Array(32)));
+        let seq: number;
+        for (let choice = 0; ; ) {
+          const a = await this.#mine();
+          if (BigInt(a.lamports) < directLease.lamports)
+            throw new Error(`Your Solana² account needs at least ${directLease.lamports} lamports to pay the directory lease.`);
+          const paid = await this.wallet.approve({
+            update: {
+              nonce: a.nonce,
+              commitment: a.commitment,
+              key: a.under,
+              choice: String(choice),
+              lamports: directLease.lamports,
+              fee: 0n,
+              maxFee: 0n,
+              what: { directoryLease: { directory: info.key_hex, treasury: directLease.treasury, statement: signed.statement } },
+              until: 0n,
+              salt: paySaltSeed,
+            },
+          }) as { auth: string[]; change: Change | null; from: string; until: string; tx: string };
+          if (!paid?.auth?.length || !paid.from || !paid.until)
+            throw new Error("The wallet did not sign the directory lease payment.");
+          const lease_payment: LeasePayment = {
+            payer: paid.from,
+            pay_salt_seed: paySaltSeed,
+            auth: paid.auth,
+            ...(paid.change ? { change: { next: paid.change.next, auth: paid.change.auth } } : {}),
+            until: new U64(paid.until),
+          };
+          try {
+            ({ seq } = await node.submitNameV2({
+              op: "register",
+              record: signed.record,
+              signature: signed.signature,
+              attestation: signed.attestation,
+              lease_payment,
+            }));
+            break;
+          } catch (error) {
+            if (paid.change !== null && TAKEN.test(said(error)) && ++choice < 3) continue;
+            if (bound) {
+              // W2: on a bound network L1 forced-inbox lease uploads are refused (R1); never offer inbox fallback.
+              if (error instanceof Unanswered || error instanceof Unconfirmed) {
+                throw new Unconfirmed("The node did not confirm this registration. Look the name up first; if it is not yours, send again (your payment nonce lets it run once).");
+              }
+              if (error instanceof NotTaken) {
+                throw new Error("The node was busy and did not take this registration. Look the name up first; if it is not yours, send again.");
+              }
+            } else if (opts.offerInbox && signed.leaseUpload && (error instanceof NotTaken || error instanceof Unanswered || error instanceof Unconfirmed)) {
+              checkLeaseOperation(signed.leaseUpload, signed, BigInt(String(meta.slot)), expiry);
+              opts.offerInbox(signed.leaseUpload);
+            }
+            throw error;
+          }
+        }
+        await this.#until(node, n, BigInt(seq));
+        // W4: confirm owner === signed.principalPin before claiming registration or saving in wallet names.
+        const resolved = await failing(this.find(name));
+        if (!resolved || "error" in resolved) {
+          return {
+            seq: String(seq),
+            moved: String(-directLease.lamports),
+            detail: `Registration for @${name} was sent, not yet seen in the directory.`,
+          };
+        }
+        if (resolved.owner !== signed.principalPin) {
+          throw new Error(`Somebody else took @${name} first.`);
+        }
+        await this.#remember(name);
+        return { seq: String(seq), moved: String(-directLease.lamports), detail: `Registered @${name}.` };
+      }
       let attestation = opts.proof ?? null;
       if (mode === "web_attested" && opts.proveWeb) {
         if (!signed.webChallenge) throw new Error("The sealed profile has no challenge.");
@@ -2281,7 +2377,7 @@ export class Ledger {
       try {
         ({ seq } = await node.submitNameV2({ op: "register", record: signed.record, signature: signed.signature, attestation }));
       } catch (error) {
-        if (recordSeq === 1n && opts.offerInbox && (error instanceof NotTaken || error instanceof Unanswered || error instanceof Unconfirmed)) {
+        if (!bound && recordSeq === 1n && opts.offerInbox && (error instanceof NotTaken || error instanceof Unanswered || error instanceof Unconfirmed)) {
           opts.offerInbox(registrationUpload(signed.record,signed.signature,attestation));
         }
         throw error;
@@ -2373,19 +2469,28 @@ export class Ledger {
   mint(studio: Pieces, secret: Secret, shown: boolean, to: string | undefined, told: (p: Proved<{ process: string; proofBytes: number }>) => void): Promise<Entry> {
     return this.#do("Minted a piece", async () => {
       const { node, n } = await this.#pinned(), { process } = await studio.draw(secret);
+      const st = await node.state();
+      this.#requireProofVenue("studio", venueMode(undefined, st.venueProofs, undefined, "studio"));
       if ((await this.pieces(studio, false)).some(p => p.process === process)) throw new Error("This seed with these settings has a piece already. Draw another picture.");
       const made = await studio.mint(secret, shown, to ?? await this.wallet.receive(crypto.getRandomValues(new BigUint64Array(1))[0]!), await studio.at(node, n));
       told(made);
-      const seq = await this.#placed(node, n, studio, made.blob, all => all.some(p => p.process === made.ok.process));
+      let given = made.blob, wordProof: string | undefined;
+      if (given.length >= 12 && new TextDecoder().decode(given.subarray(0, 8)) === "SSQMVW01") {
+        const givenLen = new DataView(given.buffer, given.byteOffset + 8, 4).getUint32(0, true);
+        if (givenLen === 0 || 12 + givenLen >= given.length) throw new Error("Incomplete piece mint proof.");
+        wordProof = hex(given.subarray(12 + givenLen));
+        given = given.subarray(12, 12 + givenLen);
+      }
+      const seq = await this.#placed(node, n, studio, given, all => all.some(p => p.process === made.ok.process), wordProof);
       return { ...(seq === undefined ? {} : { seq }), detail: "Proved on this device." };
     });
   }
 
   /** Hand in a mint or a move until a batch has it, which `there` tells by the pieces. One that was handed in twice, for want of an answer, is refused the second time. */
-  async #placed(node: Node, n: Network, studio: Pieces, given: Uint8Array, there: (all: readonly Held[]) => boolean): Promise<string | undefined> {
+  async #placed(node: Node, n: Network, studio: Pieces, given: Uint8Array, there: (all: readonly Held[]) => boolean, wordProof?: string): Promise<string | undefined> {
     let seq: number | undefined;
     try {
-      ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given) }));
+      ({ seq } = await this.#handIn(node, { kind: "piece", given_hex: hex(given), ...(wordProof ? { word_proof_hex: wordProof } : {}) }));
       await this.#until(node, n, BigInt(seq));
     } catch (e) { if (!there(await this.pieces(studio, false).catch(() => []))) throw e; }
     if (!there(await this.pieces(studio, false))) throw new Error("The batch went without the piece. Try again.");
@@ -2396,8 +2501,14 @@ export class Ledger {
   handOn(studio: Pieces, p: Held, to: string, whom: string): Promise<Entry> {
     return this.#do(`Gave piece ${p.number} to ${whom}`, async () => {
       const { node, n } = await this.#pinned(), { level } = await studio.at(node, n);
-      const { spend } = await this.wallet.approve({ piece: { piece: { number: String(p.number), record: p.record, envelope: p.envelope }, to, level: String(level) } });
-      const seq = await this.#placed(node, n, studio, unhex(String(spend)), all => all.some(q => q.number === p.number && q.moves === p.moves + 1));
+      const st = await node.state();
+      this.#requireProofVenue(
+        "studioMove",
+        venueMode(undefined, st.venueProofs, undefined, "studioMove")
+          ?? venueMode(undefined, st.venueProofs, undefined, "studio"),
+      );
+      const { spend, wordProof } = await this.wallet.approve({ piece: { piece: { number: String(p.number), record: p.record, envelope: p.envelope }, to, level: String(level) } });
+      const seq = await this.#placed(node, n, studio, unhex(String(spend)), all => all.some(q => q.number === p.number && q.moves === p.moves + 1), typeof wordProof === "string" ? wordProof : undefined);
       return { ...(seq === undefined ? {} : { seq }), detail: "" };
     });
   }

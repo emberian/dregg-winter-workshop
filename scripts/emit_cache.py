@@ -252,11 +252,13 @@ def rust_inputs(d):
 # forms in this manifest participate. A changed shell program needs a review
 # of its reads before it is eligible again.
 COMMANDS = {
+    "panzk/recorded-directory-children": "c5996ef17868b215ccab2e71",
+    "panzk/verifier-directory-children": "4c9546c65518e9744337e98f",
     "panzk/recorded-directory": "603136ac35f3d14932bbef7a",
     "panzk/recorded-lob-personal": "b8fd124cf40508dd3553ec72",
     "panzk/recorded-venue-feeds": "06bb92ca5653b8687ee3f394",
     "panzk/recorded-general-venues": "7f94f7159408e7531d94b9d2",
-    "panzk/verifier-directory": "8c6664e977e8235f7466e5cd",
+    "panzk/verifier-directory": "069bf7b3ad39d8d59ca04a07",
     "panzk/verifier-lob-personal": "bd80fd228795507bec9b6013",
     "panzk/verifier-venue-feeds": "ceb13d308ff910a45b02f9b0",
     "panzk/verifier-general-venues": "a1a6fee63ca710f3e1ea2647",
@@ -276,8 +278,8 @@ COMMANDS = {
     "panzk/recorded-custody": "73cdb180bde5a13f79195ede",
     "panzk/recorded-fold": "31538781294037f33db82e24",
     "panzk/verifier-fold": "f16a3d42a63eb077b7ce4b62",
-    "panzk/recorded-hiding": "750a61838d32a980f0bd86b9",
-    "panzk/verifier-hiding": "1c46483e441e9c3b4a2c4672",
+    "panzk/recorded-hiding": "16e05c330f793a94807153eb",
+    "panzk/verifier-hiding": "412cab27b447ab003559a490",
     "panzk/recorded-320": "f6ccac0b8afaa39e63670372",
     "panzk/verifier320": "d39bbe1265b45d111051ceac",
     "panzk/fold-keys": "20c4a414dee7aedc78a87e7a",

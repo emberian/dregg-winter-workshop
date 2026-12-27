@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentHiding
 import PanZk.Zkvm.TransparentTables
+import PanZk.Zkvm.TransparentHidingBlocksSpec
 
 /-! # What the masked families of a hiding slab compute
 
@@ -484,6 +485,106 @@ theorem rowTerms_spec {s : St F} (hs : TransparentVmSpec.Inv S s) {rows : Transp
   rintro w s5 hE5 ⟨hwt, hc5, he5⟩
   exact Spec.pure hE5.inv _ ⟨(hk.mono hE4).mono hE5, hwt, by rw [hc5, hc4, hc3, hc2, hc1], by rw [he5, he4, he3, he2, he1]⟩
 
+open TransparentHidingBlocks (atomVal atomVal_split run_spec plan eqAt)
+open TransparentRows (bitsOf sided_spec sumAt_spec)
+
+set_option maxHeartbeats 3000000 in
+theorem evaluate_spec {s : St F} (hs : TransparentVmSpec.Inv S s) {rows : TransparentHiding.Rows}
+    {r rho : List V} {rv rhov : List F.E} {γ γ2 : V} {g g2 : F.E}
+    (hr : HoldsL S s r rv) (hrho : HoldsL S s rho rhov) (hg : Holds S s γ g) (hg2 : Holds S s γ2 g2)
+    (lr : r.length = rows.vars + 6) (lrho : 6 ≤ rho.length) (ok : RowsOk rows (eqTabL (rhov.drop 6)).length) :
+    Spec S s (TransparentHidingBlocks.evaluate rows.terms rows.constants r rho γ γ2) True
+      (fun o s' => Holds S s' o.1 (constVal rows rv g g2) ∧
+        Holds S s' o.2 (weightVal rows rv rhov (eqTabL (rhov.drop 6)) g g2) ∧ Same s s') := by
+  have lrv := All₂.length hr
+  have lJ : (eqTabL (rv.take 6)).length = 64 := by
+    rw [eqTabL_length, List.length_take, show min 6 rv.length = 6 by omega]
+  have li : (rv.drop 6).length = rows.vars := by rw [List.length_drop]; omega
+  have side : ∀ {s' : St F} {c : Prop}, Ext S s s' c → ∀ k, k ≠ 0 →
+      Holds S s' (TransparentWords.sideWeight γ γ2 k) (sideVal g g2 k) := fun hE k hk => by
+    unfold TransparentWords.sideWeight sideVal
+    rw [ite_eq_right_of_eq_false _ _ (eq_false hk)]
+    split
+    · exact hg.mono hE
+    · exact hg2.mono hE
+  unfold TransparentHidingBlocks.evaluate
+  refine Spec.bindT (eqTable_spec hs (All₂.takeN 6 hr)) ?_
+  rintro bits s1 h1 ⟨hb,c1,e1⟩
+  let bv := fun j => (eqTabL (rv.take 6)).getD j 0
+  let kv := fun p : Nat × Nat => total ((bitsOf p.1).map bv) * sideVal g g2 p.2
+  have kc : total ((rows.constants.map TransparentHidingBlocks.konst).map (atomVal (rv.drop 6) [] kv)) =
+      constVal rows rv g g2 := by
+    unfold constVal
+    rw [List.map_map]
+    congr 1
+    refine List.map_congr_left fun c hc => ?_
+    simp only [Function.comp_apply, TransparentHidingBlocks.konst]
+    rw [atomVal_split _ _ _ _ _ _ (by rw [li]; exact ok.const c hc) (by simp)]
+    rw [show eqAt ([] : List F.E) 0 = 1 by rfl]
+    unfold kv bv eqAt
+    grind
+  refine Spec.bindT (run_spec h1.inv (HoldsL.mono h1 (All₂.dropN 6 hr))
+    (wv := []) .nil _ kv (rows.constants.map TransparentHidingBlocks.konst) ?_) ?_
+  · intro p _ t ht
+    refine Spec.bindT (sumAt_spec ht.inv (bits.toArray.getD · 0) bv (bitsOf p.1.1) ?_) ?_
+    · intro j hj
+      exact table_at (HoldsL.mono ht hb) (by rw [lJ]; exact List.mem_range.mp (List.mem_filter.mp hj).1)
+    rintro v u hu ⟨hv,cv,ev⟩
+    exact (sided_spec hu _ (sideVal g g2) rfl p.1.2 hv (side (h1.trans ht) _)).conseq Iff.rfl
+      fun _ _ _ h => ⟨h.1,h.2.1.trans cv,h.2.2.trans ev⟩
+  rintro k s2 h2 ⟨hk,c2,e2⟩
+  rw [kc] at hk
+  have h12 := h1.trans h2
+  let ps := plan (rows.terms.map TransparentHidingBlocks.term)
+  refine Spec.bindT (shiftForms_spec h2.inv (ps.map fun x => x.1.1)
+    (HoldsL.mono h12 (All₂.takeN 6 hr)) (HoldsL.mono h12 (All₂.takeN 6 hrho))
+    (by rw [List.length_take]; omega) (by rw [List.length_take]; omega)) ?_
+  rintro l s3 h3 ⟨hl,hf,c3,e3⟩
+  let wv := fun p : Nat × Nat => shiftVal (rv.take 6) (rhov.take 6) p.1 * sideVal g g2 p.2
+  have wt : total ((rows.terms.map TransparentHidingBlocks.term).map
+      (atomVal (rv.drop 6) (rhov.drop 6) wv)) = weightVal rows rv rhov (eqTabL (rhov.drop 6)) g g2 := by
+    unfold weightVal
+    rw [List.map_map]
+    congr 1
+    refine List.map_congr_left fun t ht => ?_
+    simp only [Function.comp_apply, TransparentHidingBlocks.term]
+    rw [atomVal_split _ _ _ _ _ _ (by rw [li]; exact (ok.term t ht).2)
+      (by rw [← eqTabL_length]; exact (ok.term t ht).1)]
+    unfold wv eqAt
+    grind
+  have h13 := h12.trans h3
+  refine Spec.bindT (run_spec h3.inv (HoldsL.mono h13 (All₂.dropN 6 hr))
+    (HoldsL.mono h13 (All₂.dropN 6 hrho)) _ wv (rows.terms.map TransparentHidingBlocks.term) ?_) ?_
+  · intro p hp t ht
+    exact sided_spec ht _ (sideVal g g2) rfl p.1.2 ((hf.lookup (op := p.1.1)
+      (by rw [hl]; exact mem_eraseDups (List.mem_map.mpr ⟨p,hp,rfl⟩))).mono ht) (side h13 _)
+  rintro w s4 h4 ⟨hw,c4,e4⟩
+  rw [wt] at hw
+  exact Spec.pure h4.inv _ ⟨(hk.mono h3).mono h4,hw,by rw [c4,c3,c2,c1],by rw [e4,e3,e2,e1]⟩
+
+theorem wordTable_spec {s : St F} (hs : TransparentVmSpec.Inv S s) {rho : List V} {rhov : List F.E}
+    (hrho : HoldsL S s rho rhov) :
+    Spec S s (wordTable rho) True (fun w s' => (rho.length < 24 → HoldsL S s' w (eqTabL (rhov.drop 6))) ∧ Same s s') := by
+  unfold wordTable
+  split
+  · exact Spec.pure hs _ ⟨fun h => by omega,rfl,rfl⟩
+  · exact (eqTable_spec hs (All₂.dropN 6 hrho)).conseq Iff.rfl fun _ _ _ h => ⟨fun _ => h.1,h.2⟩
+
+theorem selectedRows_spec {s : St F} (hs : TransparentVmSpec.Inv S s) {rows : TransparentHiding.Rows}
+    {r rho words : List V} {rv rhov : List F.E} {γ γ2 : V} {g g2 : F.E}
+    (hr : HoldsL S s r rv) (hrho : HoldsL S s rho rhov)
+    (hw : rho.length < 24 → HoldsL S s words (eqTabL (rhov.drop 6)))
+    (hg : Holds S s γ g) (hg2 : Holds S s γ2 g2) (lr : r.length = rows.vars + 6)
+    (lrho : 6 ≤ rho.length) (ok : RowsOk rows (eqTabL (rhov.drop 6)).length) :
+    Spec S s (selectedRows rows r rho words γ γ2) True (fun o s' => Holds S s' o.1 (constVal rows rv g g2) ∧
+      Holds S s' o.2 (weightVal rows rv rhov (eqTabL (rhov.drop 6)) g g2) ∧ Same s s') := by
+  unfold selectedRows
+  split
+  · exact evaluate_spec hs hr hrho hg hg2 lr lrho ok
+  · exact rowTerms_spec hs hr hrho (hw (by omega)) hg hg2 lr lrho ok
+
+#assert_std_axioms evaluate_spec wordTable_spec selectedRows_spec
+
 /-! ## The word system -/
 
 /-- The claim after `i` masked rounds of degree three from zero: the messages from absorbed word `a` with the pads of the slots from `0`, the challenges from block `b`. -/
@@ -688,12 +789,12 @@ theorem wordRun_spec [OneBlock F] {s : St F} (hs : TransparentVmSpec.Inv S s) (p
   have hrho25 : HoldsL S s25 rho (W.rho S) := by up
   have lrho : (W.rho S).length = n := by simp [WordAt.rho, W, wordAt]
   have lrho' : rho.length = n := (All₂.length hrho25).trans lrho
-  refine Spec.bindT (eqTable_spec hE25.inv (All₂.dropN 6 hrho25)) ?_
+  refine Spec.bindT (wordTable_spec hE25.inv hrho25) ?_
   rintro words s26 hE26 ⟨hwords, c26, e26⟩
   have lw : (eqTabL ((W.rho S).drop 6)).length = 2 ^ (n - 6) := by rw [eqTabL_length, List.length_drop, lrho]
   have hr26 : HoldsL S s26 r (W.r S) := by up
   have lr : r.length = prod.vars + 6 := (All₂.length hr26).trans (by simp [WordAt.r, W, wordAt])
-  refine Spec.bindT (rowTerms_spec (γ := γ) (γ2 := γ2) hE26.inv hr26 (rhov := W.rho S) (by up) hwords (by up) (by up) lr (by omega) (by rw [lw]; exact okp)) ?_
+  refine Spec.bindT (selectedRows_spec (γ := γ) (γ2 := γ2) hE26.inv hr26 (rhov := W.rho S) (by up) hwords (by up) (by up) lr (by omega) (by rw [lw]; exact okp)) ?_
   rintro ⟨k, w⟩ s27 hE27 ⟨hk, hw, c27, e27⟩
   dsimp only at hk hw ⊢
   have add0 : ∀ x : F.E, x + 0 = x := fun x => by grind
@@ -715,7 +816,7 @@ theorem wordRun_spec [OneBlock F] {s : St F} (hs : TransparentVmSpec.Inv S s) (p
   have lu : u.length = linear.vars + 6 := (All₂.length hu27).trans (by simp [WordAt.u, W, wordAt, h0])
   refine Spec.bindT (mul_spec (a := γ) (b := γ2) hE27.inv (by up) (by up)) ?_
   rintro γ3 u1 hU1 ⟨hγ3, m1, n1⟩
-  refine Spec.bindT (rowTerms_spec (γ := γ) (γ2 := γ2) hU1.inv (HoldsL.mono hU1 hu27) (rho := rho) (rhov := W.rho S) (by up) (words := words) (wv := eqTabL ((W.rho S).drop 6)) (by up) (by up) (by up) lu (by omega) (by rw [lw]; exact okl h0)) ?_
+  refine Spec.bindT (selectedRows_spec (γ := γ) (γ2 := γ2) hU1.inv (HoldsL.mono hU1 hu27) (rho := rho) (rhov := W.rho S) (by up) (words := words) (fun h => HoldsL.mono (hE27.trans hU1) (hwords h)) (by up) (by up) lu (by omega) (by rw [lw]; exact okl h0)) ?_
   rintro ⟨l, t⟩ u2 hU2 ⟨hl, ht, m2, n2⟩
   dsimp only at hl ht ⊢
   refine Spec.bindT (mul_spec (a := γ3) (b := l) hU2.inv (by up) hl) ?_
