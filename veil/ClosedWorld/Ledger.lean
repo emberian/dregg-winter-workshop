@@ -114,6 +114,7 @@ def tell : Action Party → String
   | .deposit => "the next deposit is taken in"
   | .refund _ => "a deposit goes back"
   | .tick => "a slot"
+  | .draw n => s!"{n} lamports of fees are drawn"
 where
   maker : Evidence Party → String
     | .builtin p | .bytecode p | .ordered p => name (home p)
