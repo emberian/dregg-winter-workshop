@@ -182,6 +182,8 @@ mesh-market	dreggference-node	test:market_pool5	-	market_settles_on_pool5_deposi
 mesh-market	dreggference-node	test:agent_journey	-	agent_buys_its_thought_on_pool5	light	-	--ignored --nocapture --exact
 mesh-market	dreggference-node	lib	-	market_network::	light	-	-
 sp-hiding	dsig-sheetpan	lib	-	unified::tests::plain_mode_matches_the_transparent_prover unified::tests::hidden:: unified::tests::unified_step_co_combines weight_sink::tests	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
+sp-hiding	dsig-binfield	lib	-	pcs::fiber_pads::shipped_plan_maps_and_checks_match_lean_bridge	light	-	--exact
+sp-hiding	dsig-slab	lib	-	zk_shipped_privacy_tests::shipped_for_slab_128_bank_row_two_witness_exact_transcript_equality	light	-	--exact
 zkinfer	dsig-hypergraph	test:clear_infer	-	-	light	-	--nocapture
 mesh-market	dreggference-node	test:agent_journey	-	agent_buys_its_thought_on_the_local_stack	light	-	--nocapture --exact
 mesh-market	dreggference-node	test:agent_journey	-	agent_buys_its_thought_behind_a_relay	light	-	--nocapture --exact
