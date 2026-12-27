@@ -425,6 +425,7 @@ import PanZk.Zkvm.SolanaSquaredBook.SettleV3Entry
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3Sound
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3Kernel
 import PanZk.Zkvm.SolanaSquaredBook.SettledData
+import PanZk.Zkvm.SolanaSquaredBook.SettledDataZoda
 import PanZk.Zkvm.PrivateTier
 import PanZk.Zkvm.PrivateL3Svm
 import PanZk.Zkvm.LedgersAtAnyDepth
