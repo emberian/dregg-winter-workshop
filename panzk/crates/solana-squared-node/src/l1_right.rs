@@ -226,6 +226,28 @@ mod tests {
         let payer = l.payer().unwrap().pubkey().to_bytes();
         l.rpc.put(&[0x81; 32], &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
         l.settle_receipt([0x81; 32], &frame).unwrap();
+        // Use the command's parser, files and RPC transport. The payer's
+        // directory never needs the spending key of the private note.
+        let command = || {
+            let server = LiteSvmRpcServer::spawn(&l, "127.0.0.1:0").unwrap();
+            let mut net = m.clone();
+            net.l1_rpc_url = server.url.clone();
+            let manifest = dir.path().join("network.toml");
+            let payer_key = made.keys_dir.join("payer.key");
+            let holder_key = dir.path().join("holder.key");
+            let path = dir.path().join("right.bin");
+            net.save(&manifest).unwrap();
+            std::fs::write(&path, &bundle).unwrap();
+            let (holder, recipient) = (hex::encode(bytes(&owner)), hex::encode(to));
+            let mut args = vec!["solana-squared", "escape", "--manifest", manifest.to_str().unwrap(),
+                "--payer-key", payer_key.to_str().unwrap(), "--address", &holder, "--to", &recipient, "--right", path.to_str().unwrap()];
+            if !private {
+                std::fs::write(&holder_key, [19; 32]).unwrap();
+                args.extend(["--signer-key", holder_key.to_str().unwrap()]);
+            }
+            let Commands::Ops(ops) = Cli::try_parse_from(args).unwrap().command else { unreachable!() };
+            crate::ops::run(ops)
+        };
         let take = |key| l.escape_right(m, owner, to, key, &bundle);
         assert!(take(Some(&signer)).unwrap_err().contains("still settles"));
         l.warp_slots(m.wind_slots + 1).unwrap();
@@ -233,7 +255,7 @@ mod tests {
             assert!(take(Some(&signer)).is_err());
             assert!(l.escape_right(m, owner, [0xee; 32], None, &bundle).unwrap_err().contains("recipient"));
             let had = l.balance(&to).unwrap();
-            take(None).unwrap();
+            command().unwrap();
             l.warp_slots(1).unwrap();
             assert!(take(None).is_err());
             assert_eq!(l.balance(&to).unwrap(), had + cover.posted);
@@ -257,7 +279,7 @@ mod tests {
         assert!(l.account(&run).unwrap().is_some());
         l.warp_slots(1).unwrap();
         let had = l.balance(&to).unwrap();
-        take(Some(&signer)).unwrap();
+        command().unwrap();
         assert!(l.account(&run).unwrap().is_none());
         l.warp_slots(1).unwrap();
         assert!(take(Some(&signer)).is_err());

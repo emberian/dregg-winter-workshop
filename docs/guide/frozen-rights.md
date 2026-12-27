@@ -45,18 +45,24 @@ let spend = exit.custody_note(&vault, &pool, &note, recipient, tier, seed)?;
 let bundle = exit.custody_bundle(Some(&spend))?;
 ```
 
-Write the resulting bytes to `right.bin`. The command consumes a wallet
-export. It cannot reconstruct missing books or a missing note from an
+In both cases, write the resulting bytes to the file the payer will use.
+
+```rust
+std::fs::write("right.bin", bundle)?;
+```
+
+The command consumes a wallet export. It cannot reconstruct missing books or a missing note from an
 address. The quote and openings disclose the right, units and payout.
 
 ## Send the claim
 
-For a public cell use the account's Ed25519 key. The payer can be a
-different Solana key. For a private note omit `--signer-key holder.key`
+Use the network's TOML manifest. Give the two addresses in base58 or
+as 32 bytes in hex. For a public cell use the account's Ed25519 key.
+The payer can be a different Solana key. For a private note omit `--signer-key holder.key`
 and use the pool for `HOLDER`.
 
 ```sh
-solana-squared escape --manifest network.json --payer-key payer.json \
+solana-squared escape --manifest network.toml --payer-key payer.key \
   --address HOLDER --to RECIPIENT --right right.bin --signer-key holder.key
 ```
 
