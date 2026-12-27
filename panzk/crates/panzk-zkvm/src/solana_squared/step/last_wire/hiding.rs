@@ -103,6 +103,13 @@ pub(crate) fn assert_child(
         let bad = checks.iter().enumerate().filter(|(_, x)| **x != zero).map(|(i, _)| i).collect::<Vec<_>>();
         assert!(bad.is_empty(), "{name}: nonzero checks {bad:?} of {}", checks.len());
     }
+    let path = dir.join("verifier.sembook");
+    let book = SemVmProgram::from_lean_book_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let run = |s| book.execute(0, 0, 0, 1 << 40, [0; 4], s);
+    let rejected = |streams: &[Vec<u64>; 4]| {
+        let block = desc.main_block(streams).unwrap();
+        !matches!(run(block), Ok(e) if e.statement.outcome == SemOutcome::Ok)
+    };
     // Change a grinding bit above the tree height in both the draw and
     // its packed decomposition. The decomposition still agrees. Exactly
     // the additional high-bit constraint must now fail.
@@ -116,6 +123,7 @@ pub(crate) fn assert_child(
         ss[1][grind] ^= 1 << height;
         ss[2][at] ^= 1;
         assert_eq!(desc.checks(&ss).unwrap().iter().flatten().filter(|x| **x != zero).count(), 1);
+        assert!(rejected(&ss), "{name}: grinding");
         ss[1][grind] ^= 1 << height;
         ss[2][at] ^= 1;
     }
@@ -123,11 +131,9 @@ pub(crate) fn assert_child(
         let end = rec.header_words - 6;
         ss[0][end] ^= 1 << 63;
         assert!(desc.checks(&ss).unwrap().iter().flatten().any(|x| *x != zero), "unused context bytes");
+        assert!(rejected(&ss), "{name}: context padding");
         ss[0][end] ^= 1 << 63;
     }
-    let path = dir.join("verifier.sembook");
-    let book = SemVmProgram::from_lean_book_bytes(&std::fs::read(path).unwrap()).unwrap();
-    let run = |s| book.execute(0, 0, 0, 1 << 40, [0; 4], s);
     let block = desc.main_block(&ss).unwrap();
     let e = run(block.clone()).unwrap();
     println!("{name}: {:?} activations", e.activation_counts);
@@ -145,13 +151,23 @@ pub(crate) fn assert_child(
     drop(block);
     // Recompute all registers for each changed input, without going through
     // the native verifier. Test the arithmetic separately from duplex replay.
-    for (stream, index) in [(0, sh.public_at), (0, rec.header_words), (0, rec.lanes), (2, 0), (3, 5)] {
+    // The first two words after the header are pinned by word checks.
+    // The next is the first padded cubic message. Only field zero checks
+    // are returned by Descriptor::checks; the machine enforces all three
+    // kinds of constraint (field, word and tree).
+    for (stream, index, field) in [
+        (0, sh.public_at, true),
+        (0, rec.header_words, false),
+        (0, rec.header_words + 2, true),
+        (0, rec.lanes, true),
+        (2, 0, true),
+        (3, 5, false),
+    ] {
         ss[stream][index] ^= 1;
-        if stream != 3 {
+        if field {
             assert!(desc.checks(&ss).unwrap().iter().flatten().any(|x| *x != zero), "{name}: stream {stream} at {index}");
         }
-        let changed = desc.main_block(&ss).unwrap();
-        assert!(!matches!(run(changed), Ok(e) if e.statement.outcome == SemOutcome::Ok), "{name}: stream {stream} at {index}");
+        assert!(rejected(&ss), "{name}: stream {stream} at {index}");
         ss[stream][index] ^= 1;
     }
 }
