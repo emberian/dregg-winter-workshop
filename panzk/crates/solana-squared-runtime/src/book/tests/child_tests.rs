@@ -33,9 +33,22 @@ fn an_account_goes_into_a_child_and_comes_home_without_its_operator() {
     let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so");
     let elf = std::fs::read(built).expect("scripts/emit-all panzk/crossing-counter-sbf");
     let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
-    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs, ..KeygenOptions::new(dir.path().join("net")) };
+    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+    // The guest has no registered evidence key. Keep the parent and child
+    // transitions in memory and never install the guest in a network.
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    assert_eq!(crate::config::chain_of([0; 50], &m.execution, m.bin_profile(), &programs).err().unwrap(),
+        "the proof vault needs its registered sBPF evidence key");
+    let env = |n: u8| {
+        let mut e = Env::local_steps(&m, &dir.path().join(n.to_string()));
+        let chain = crate::config::deployed_chain(e.of.id, e.profile(), &programs).unwrap().unwrap();
+        e.of.solana = Some(chain.digest());
+        e.inst = e.of.instance();
+        e.world.add(chain.clone());
+        e.world.add_step(e.of);
+        e.solana = Some(chain);
+        e
+    };
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &m).unwrap();
     let chain = member.solana.clone().unwrap();
