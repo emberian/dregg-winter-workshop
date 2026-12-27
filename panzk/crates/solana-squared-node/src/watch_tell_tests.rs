@@ -140,8 +140,10 @@ fn a_disk_that_fills_is_told_in_time() {
     // It loses 10 GB an hour: 240 a day.
     let hour = 60 * MINUTE;
     says(&mut w, 0, 890 * GB);
-    says(&mut w, hour / 2, 100 * GB);
-    assert_eq!(hears(&mut t, &mut w, hour / 2 + 6_000), None, "half an hour says nothing of a day");
+    for (h, free) in [(1, 100), (5, 60), (9, 700)] {
+        says(&mut w, h * hour, free * GB);
+        assert_eq!(hears(&mut t, &mut w, h * hour + 6_000), None, "what a build takes and gives back says nothing of a day");
+    }
     let (mut w, mut told) = (a_watch(), vec![]);
     for h in 0..90 {
         let ms = h * hour;
@@ -150,9 +152,9 @@ fn a_disk_that_fills_is_told_in_time() {
             told.push((h, text));
         }
     }
-    // Four days of 240 GB are more than there is, so as soon as it is known; and the second time a day before the end.
-    assert_eq!(told.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 66], "{told:?}");
-    has(&told[0].1, &["The disk of sequencer will be full in a few days.", "880.0 GB of 900 GB are left", "loses 240.0 GB a day", "full in 3.7 days"]);
+    // Four days of 240 GB are more than there is, so as soon as a day is known; and the second time a day before the end.
+    assert_eq!(told.iter().map(|x| x.0).collect::<Vec<_>>(), [23, 66], "{told:?}");
+    has(&told[0].1, &["The disk of sequencer will be full in a few days.", "660.0 GB of 900 GB are left", "loses 240.0 GB a day", "full in 2.8 days"]);
     has(&told[1].1, &["The disk of sequencer is nearly full."]);
     assert!(w.broken().is_empty());
     says(&mut w, 200 * hour, 800 * GB);

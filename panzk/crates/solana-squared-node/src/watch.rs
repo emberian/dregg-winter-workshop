@@ -412,8 +412,8 @@ const PATIENT_MS: u64 = 300_000;
 const DISK_SHORT: (u64, u64) = (4, 20 << 30);
 const DISK_FULL: (u64, u64) = (1, 5 << 30);
 const DAY_MS: u64 = 86_400_000;
-/// How fast it fills is not known before an hour, and what it was is looked at so often.
-const DISK_LEAST_MS: u64 = 3_600_000;
+/// How fast it fills is not known before nearly a day, for builds and backups beside the nodes take some GB and give them back within hours. What it was is looked at so often.
+const DISK_LEAST_MS: u64 = 23 * 3_600_000;
 const DISK_EVERY_MS: u64 = 600_000;
 /// Hours of fees at which whoever settles is short, where nobody says another number.
 const PURSE_HOURS: u64 = 24;
