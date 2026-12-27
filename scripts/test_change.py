@@ -945,9 +945,13 @@ class Candidate(unittest.TestCase):
                          {Job('lb', ('git', 'diff', '--check', self.base, tree.commit))})
 
     def test_spec_locks_run_their_check(self):
-        tree, _ = self.make({'scripts/lean_spec_locks.json': '{}'})
-        self.assertEqual(plan(tree, self.base, {'scripts/lean_spec_locks.json'})[0],
-                         [Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py'))])
+        locks = 'scripts/lean_spec_locks.json'
+        findings = 'scripts/lean_known_findings/solana-lift.tsv'
+        tree, _ = self.make({locks: '{}', findings: 'example\n'})
+        for paths in ({locks}, {findings}, {locks, findings}):
+            with self.subTest(paths=paths):
+                self.assertEqual(plan(tree, self.base, paths)[0],
+                                 [Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py'))])
 
     def test_a_fixture_is_checked_by_the_rust_that_includes_it(self):
         fixture = 'dreggference/web/ext/fixtures/words.txt'

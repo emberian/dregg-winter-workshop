@@ -594,7 +594,8 @@ def plan(tree, base, paths):
         elif Path(f).name in ('lakefile.toml', 'lakefile.lean'):
             # Lake reads and resolves the project. What a new target builds is checked by its modules.
             jobs.append(Job('lb', ('sh', '-c', 'lake env true'), str(Path(f).parent)))
-        elif f == 'scripts/lean_spec_locks.json':
+        elif f == 'scripts/lean_spec_locks.json' or (
+                Path(f).parent == Path('scripts/lean_known_findings') and f.endswith('.tsv')):
             jobs.append(Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py')))
         elif f.startswith('docs/papers/') and f.endswith(('.json', '.tsv')):
             if f.endswith('.json') and f in tree.files:
