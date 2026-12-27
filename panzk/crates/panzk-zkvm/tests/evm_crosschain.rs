@@ -113,3 +113,15 @@ fn evm_crosschain_inbox_moves_the_cursor() {
         assert!(go(time, std::slice::from_ref(&e), &o).is_err());
     }
 }
+
+/// The certificate verifier's compiled bytes, under Jaune, on a certificate of Solana's mainnet: it marks the footer's bank hash, and one change in
+/// each part of the call makes it revert. `alpenglow-cert` is an executable of `dreggference/lean`.
+#[test]
+#[ignore = "needs ALPENGLOW_CERT, the executable alpenglow-cert of dreggference/lean"]
+fn a_mainnet_certificate_marks_its_bank_on_the_evm() {
+    let exe = std::env::var_os("ALPENGLOW_CERT").expect("ALPENGLOW_CERT: the executable alpenglow-cert of dreggference/lean");
+    let run = std::process::Command::new(exe).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).output().unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    println!("{said}{}", String::from_utf8_lossy(&run.stderr));
+    assert!(run.status.success() && said.trim_end().ends_with("all checks passed"));
+}

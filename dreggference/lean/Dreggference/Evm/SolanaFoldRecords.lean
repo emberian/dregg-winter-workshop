@@ -247,7 +247,7 @@ end
 
 namespace Example
 
-private def params : Params := ⟨1, 2, 0x3333, 0x4444, 0, by decide⟩
+private def params : Params := ⟨1, 2, 0x3333, 0x4444, 0, 3, by decide⟩
 private def outcome (key : UInt8) : SlotRecord :=
   ⟨Vector.replicate 32 key, 1, Vector.ofFn fun i =>
     "JSP2REV1".toUTF8.toList.getD i.val 0⟩

@@ -4,20 +4,23 @@ import Dreggference.Evm.KeccakSlabPcs
 import Dreggference.Evm.SolanaRecordsWprg
 import Dreggference.Evm.ForcedInclusionInbox
 import Dreggference.Evm.SendRun
+import Dreggference.Evm.AlpenglowCertData
 import Lean.Data.Json
 
 /-!
 # The contracts of one EVM chain as one deployment
 
-`KeccakSlabPcs`, `KeccakSlabVerifierJ128`, `WhirOrderGate.gate`, `OrderEscrow.escrow` and `ForcedInclusionInbox.inbox`, linked in that order: what each is built with is
-the address of the one before it, and every address is a `CREATE2` address of the bytes. `bundle` writes them for `dreggference/scripts/deploy-crosschain-escrow.mjs`, and
+`KeccakSlabPcs`, `KeccakSlabVerifierJ128`, `WhirOrderGate.gate`, `OrderEscrow.escrow`, `ForcedInclusionInbox.inbox` and `AlpenglowCertVerifier.verifier`. The first four are
+linked in that order, and the gate also to the last: what each is built with is the address of the ones it calls, and every address is a `CREATE2` address of the bytes. `bundle` writes them for `dreggference/scripts/deploy-crosschain-escrow.mjs`, and
 `run` deploys those bytes under Jaune and takes one order each way through them.
 
 * **The verifier is made with its commitment contract** (`verifierInit`). `initialize(address)` is anybody's to call, once. If a deployment made the contract first and called
   it after, somebody else could call it in between with a contract that says yes to everything, and the gate would admit any root. Here the creation code writes the slot, so
   `initialize` never succeeds, and the verifier's address is of that commitment contract and no other.
 * **An escrow's name is its chain's and its gate's** (`originOf`). The terms of an order name it, so one order is for one escrow.
-* **One key serves successive batches** (`SolanaRecordsWprg`). The configured authority registers each finalized anchor before admission.
+* **One key serves successive batches** (`SolanaRecordsWprg`). The configured authority registers each anchor before admission, and the gate takes it only with a bank hash
+  that the voters in `setup.json` finalized at the batch's slot (`AlpenglowCertVerifier`). They are the voters of ONE epoch, so a deployment registers no anchor of a later
+  epoch. The root of the records is the authority's word.
   The rehearsal supplies those calls locally. New orders stay closed until a live publisher can supply future anchors.
 -/
 
@@ -127,6 +130,9 @@ structure Setup where
   minSlot : Nat
   anchorAuthority : Nat
   gap : Nat
+  /-- The table of voters whose certificates the gate takes, ranked: Solana's for one epoch. -/
+  rows : List AlpenglowCertVerifier.Row
+  voters : AlpenglowCertVerifier.Params
   head : Batch
   rest : List Batch
   /-- A name for the escrow instead of `originOf`: for a rehearsal of orders that were made for that name. -/
@@ -162,8 +168,9 @@ structure Linked where
   gate : Contract
   escrow : Contract
   inbox : Contract
+  certificates : Contract
 
-def Linked.all (l : Linked) : List Contract := [l.pcs, l.verifier, l.gate, l.escrow, l.inbox]
+def Linked.all (l : Linked) : List Contract := [l.pcs, l.verifier, l.gate, l.escrow, l.inbox, l.certificates]
 
 def pcsAbi : List Abi := [⟨"pcsVerify(uint256[64],bytes)", (abiSelector32 "pcsVerify(uint256[64],bytes)").toNat, "abi", false⟩]
 def verifierAbi : List Abi := ["verifyReceipt(bytes32,bytes32,bytes)", KeccakSlab.stageSig, "pcs()"].map fun s => ⟨s, (abiSelector32 s).toNat, "abi", false⟩
@@ -173,13 +180,16 @@ def gateAbi : List Abi := [
   ⟨"known(bytes32)", OrderEscrow.Sel.known, "abi", false⟩,
   ⟨"admitted(bytes32)", Sel.admitted, "abi", false⟩,
   ⟨"latest()", Sel.latest, "abi", false⟩,
-  ⟨"setAnchor(bytes32)", Sel.setAnchor, "abi", false⟩,
+  ⟨"setAnchor(bytes32,uint64,bytes32,bytes32)", Sel.setAnchor, "abi", false⟩,
   ⟨"anchored(bytes32)", Sel.anchored, "abi", false⟩]
 def escrowAbi : List Abi := [⟨"fund()", OrderEscrow.Sel.fund, "packed:DRGXC/TERMS/v1,terms[376]", true⟩,
   ⟨"settle()", OrderEscrow.Sel.settle, "packed:DRGXC/TERMS/v1,terms[376],JSP2REV1/ACCOUNT/v1,program[32],genesis[32],record[32],outcome[101]", false⟩]
 def inboxAbi : List Abi := [⟨"force(uint256,address,bytes)", ForcedInclusionInbox.Sel.force, "abi", false⟩, ⟨"head()", ForcedInclusionInbox.Sel.head, "abi", false⟩]
 
-#guard (gateAbi ++ escrowAbi ++ inboxAbi).all fun a => (abiSelector32 a.signature).toNat == a.selector
+def certAbi : List Abi := [⟨"finalize()", AlpenglowCertVerifier.Sel.finalize, "packed:AlpenglowCertVerifier.finalizeC", false⟩,
+  ⟨"finalizedBank(uint64)", AlpenglowCertVerifier.Sel.finalizedBank, "abi", false⟩, ⟨"pinned()", AlpenglowCertVerifier.Sel.pinned, "abi", false⟩]
+
+#guard (gateAbi ++ escrowAbi ++ inboxAbi ++ certAbi).all fun a => (abiSelector32 a.signature).toNat == a.selector
 
 def compiled (name : String) : Except String ByteArray → Except String (List UInt8)
   | .ok b => pure b.toList
@@ -203,15 +213,20 @@ def link (s : Setup) : Except String Linked := do
   let pcs := make "KeccakSlabPcs" pcsCode (initOf [] pcsCode) [] pcsAbi
   let verifierCode ← compiled "KeccakSlabVerifierJ128" KeccakSlab.stagedJ128.compile
   let verifier := make "KeccakSlabVerifierJ128" verifierCode (verifierInit pcs.address verifierCode) [("pcs", jaddr pcs.address)] verifierAbi [(0, pcs.address)]
+  let certCode ← compiled "AlpenglowCertVerifier" (AlpenglowCertVerifier.verifier s.voters).prog.compile
+  let certificates := make "AlpenglowCertVerifier" certCode (initOf [] certCode)
+    [("table", jword s.voters.table), ("voters", .num s.voters.voters), ("shredVersion", .num s.voters.version), ("firstSlot", .num s.voters.first),
+     ("slots", .num s.voters.width)] certAbi
   if small : s.program < 2 ^ 256 ∧ s.genesis < 2 ^ 256 ∧ s.minSlot < 2 ^ 63 then
     let cfg := RecordsConfig.mk s.program s.genesis s.minSlot small
     let vk := vkDigest cfg
     let target := scopeOf s.program s.genesis s.vault
-    if hg : verifier.address < 2 ^ 160 ∧ vk < 2 ^ 256 ∧ s.program < 2 ^ 256 ∧ s.genesis < 2 ^ 256 ∧ s.anchorAuthority < 2 ^ 160 then
-      let gateCode ← compiled "WhirOrderGate" (gate ⟨verifier.address, vk, s.program, s.genesis, s.anchorAuthority, hg⟩).prog.compile
+    if hg : verifier.address < 2 ^ 160 ∧ vk < 2 ^ 256 ∧ s.program < 2 ^ 256 ∧ s.genesis < 2 ^ 256 ∧ s.anchorAuthority < 2 ^ 160 ∧
+        certificates.address < 2 ^ 160 then
+      let gateCode ← compiled "WhirOrderGate" (gate ⟨verifier.address, vk, s.program, s.genesis, s.anchorAuthority, certificates.address, hg⟩).prog.compile
       let gate := make "WhirOrderGate" gateCode (initOf [] gateCode)
         [("verifier", jaddr verifier.address), ("vkDigest", jword vk), ("program", jword s.program), ("genesis", jword s.genesis),
-         ("anchorAuthority", jaddr s.anchorAuthority)] gateAbi
+         ("anchorAuthority", jaddr s.anchorAuthority), ("certificates", jaddr certificates.address)] gateAbi
       let origin := s.origin.getD (originOf s.chain gate.address)
       if origin = 0 ∨ origin = target then throw "an escrow needs a name of its own"
       if he : origin < 2 ^ 256 ∧ target < 2 ^ 256 ∧ s.program < 2 ^ 256 ∧ s.genesis < 2 ^ 256 ∧ gate.address < 2 ^ 160 then
@@ -221,7 +236,7 @@ def link (s : Setup) : Except String Linked := do
         if hi : s.gap < 2 ^ 64 then
           let inboxCode ← compiled "ForcedInclusionInbox" (ForcedInclusionInbox.inbox ⟨s.gap, hi⟩).prog.compile
           let inbox := make "ForcedInclusionInbox" inboxCode (initOf [] inboxCode) [("gap", .num s.gap)] inboxAbi
-          return { setup := s, cfg, target, origin, pcs, verifier, gate, escrow, inbox }
+          return { setup := s, cfg, target, origin, pcs, verifier, gate, escrow, inbox, certificates }
         else throw "a gap of 2^64 seconds or more"
       else throw "an escrow's parameter is no word"
     else throw "a gate's parameter is no word"
@@ -268,6 +283,16 @@ def batchOf (j : Json) : Except String Batch := do
   if leaves.length > 2 ^ depth then throw "more records than a tree has places"
   return ⟨seq, bankHash, rootOf leaves, leaves⟩
 
+/-- The voters of an epoch as `evm-crosschain-deploy certificate` writes them. They have to be in Votor's order, with keys of the subgroup. Whether each had a proof of
+possession of its key is not in the file: Solana's vote program checks that before a key is in the stakes. -/
+def votersOf (j : Json) : Except String (List AlpenglowCertVerifier.Row × AlpenglowCertVerifier.Params) := do
+  let stakes ← (← (← field j "rows").getArr?).toList.mapM fun r => do
+    let some stake := (← (← field r "stake").getStr?).toNat? | throw "a stake that is no number"
+    return (⟨← bytesAt r "vote", ← bytesAt r "node", stake, ← bytesAt r "key"⟩ : AlpenglowCertVerifier.Stake)
+  unless AlpenglowCertVerifier.rankStakes stakes == stakes do throw "the voters are not in their order"
+  let rows ← AlpenglowCertVerifier.rowsOf stakes
+  return (rows, ← AlpenglowCertVerifier.paramsOf rows (← natAt j "version") (← natAt j "epoch") (← natAt j "width"))
+
 def setupOf (j : Json) : Except String Setup := do
   let (chain, salt, program, genesis, vault) := (← natAt j "chainId", ← wordAt j "salt", ← wordAt j "program", ← wordAt j "genesis", ← wordAt j "vault")
   let (minSlot, gap) := (← natAt j "minSlot", ← natAt j "gap")
@@ -278,9 +303,10 @@ def setupOf (j : Json) : Except String Setup := do
   let origin ← match j.getObjVal? "origin" with
     | .ok _ => some <$> wordAt j "origin"
     | .error _ => pure none
+  let (rows, voters) ← votersOf (← field j "voters")
   match ← (← (← field j "batches").getArr?).toList.mapM batchOf with
   | [] => throw "a rehearsal needs at least one batch"
-  | head :: rest => return { chain, salt, program, genesis, vault, minSlot, anchorAuthority, gap, head, rest, origin }
+  | head :: rest => return { chain, salt, program, genesis, vault, minSlot, anchorAuthority, gap, rows, voters, head, rest, origin }
 
 def Contract.json (c : Contract) : Json := .mkObj [
   ("name", .str c.name), ("address", jaddr c.address),
@@ -404,7 +430,18 @@ def run (dir : System.FilePath) : IO UInt32 := do
   let (leaf, late) := (leafOf c.settle, leafOf c.settleLate)
   check "the batch's records" (b.leaves == [leaf, late])
   let anchor := batchAnchor l.cfg b
-  w ← does "setAnchor" (send w c.now l.setup.anchorAuthority gateA 0 (selector Sel.setAnchor ++ abi [anchor]))
+  let register (root bank : Nat) : List UInt8 :=
+    selector Sel.setAnchor ++ abi [SolanaRecordsWprg.batchAnchorDigest l.cfg.program l.cfg.genesis b.seq root bank, b.seq, root, bank]
+  -- The certificate comes first, from anybody.
+  let certificate ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir / "finalize.json")) >>= (bytesAt · "data"))
+  refuses "setAnchor, before the certificate" (send w c.now l.setup.anchorAuthority gateA 0 (register b.root b.bankHash))
+  refuses "finalize, a changed certificate" (send w c.now anyone l.certificates.address 0 (certificate.modify (68 + 100) (· ^^^ 1)))
+  w ← does "finalize" (send w c.now anyone l.certificates.address 0 certificate)
+  check "the finalized bank" (asks w l.certificates.address AlpenglowCertVerifier.Sel.finalizedBank [b.seq] == b.bankHash)
+  refuses "setAnchor, from another than the authority" (send w c.now anyone gateA 0 (register b.root b.bankHash))
+  refuses "setAnchor, another bank hash" (send w c.now l.setup.anchorAuthority gateA 0 (register b.root (b.bankHash ^^^ 1)))
+  refuses "setAnchor, another root under the digest" (send w c.now l.setup.anchorAuthority gateA 0 (selector Sel.setAnchor ++ abi [anchor, b.seq, b.root ^^^ 1, b.bankHash]))
+  w ← does "setAnchor" (send w c.now l.setup.anchorAuthority gateA 0 (register b.root b.bankHash))
   check "anchor registered" (asks w gateA Sel.anchored [anchor] == 1)
   let admit (root seq : Nat) (e : List UInt8) : List UInt8 := selector Sel.admitBatch ++ abi [root, seq, anchor, 128, e.length] ++ padded e
   let rows := treeRows b.leaves

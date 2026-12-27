@@ -57,6 +57,8 @@ def otherGateA : Nat := 0x6a7e00000000000000000000000000000000000e
 def escrowA : Nat := 0xe5c40000000000000000000000000000000000f
 def anchorAuthA : Nat := 0xa4c404000000000000000000000000000000000a
 def anyoneA : Nat := 0xa11
+/-- Where the gate asks for finalized bank hashes: here a contract that answers with one. `alpenglow-cert` runs the real one. -/
+def certA : Nat := 0xce47000000000000000000000000000000000001
 def strangerA : Nat := 0x57a4
 
 def num (b : List UInt8) : Nat := Bytes.toNat b
@@ -100,7 +102,9 @@ def be (n k : Nat) : List UInt8 := (abi [k]).drop (32 - n)
 def fundData (t : List UInt8) : List UInt8 := selector OrderEscrow.Sel.fund ++ tag "DRGXC/TERMS/v1" ++ t
 def settleData (t r : List UInt8) : List UInt8 :=
   selector OrderEscrow.Sel.settle ++ tag "DRGXC/TERMS/v1" ++ t ++ tag "JSP2REV1/ACCOUNT/v1" ++ r
-def setAnchorData (anchor : Nat) : List UInt8 := selector Sel.setAnchor ++ abi [anchor]
+def setAnchorData (anchor seq root bank : Nat) : List UInt8 := selector Sel.setAnchor ++ abi [anchor, seq, root, bank]
+/-- A contract that answers `bank` to every question. -/
+def bankCode (bank : Nat) : ByteArray := codeOf (.ret (.ofList [.lit bank]))
 def admitData (root seq anchor : Nat) (π : List UInt8) : List UInt8 :=
   selector Sel.admitBatch ++ abi [root, seq, anchor, 128, π.length] ++ π ++ List.replicate ((32 - π.length % 32) % 32) 0
 def openData (root leaf i : Nat) (sibs : List Nat) : List UInt8 := selector Sel.proveLeaf ++ abi ([root, leaf, i] ++ sibs)
@@ -141,15 +145,15 @@ def plan (filled fill expired : List UInt8) : Option Plan :=
     let otherCfg : RecordsConfig := ⟨program, genesis, 2, ⟨h.2.2.1, h.2.2.2.1, by decide⟩⟩
     let vk := vkDigest cfg
     let otherVk := vkDigest otherCfg
-    if g : verifierA < 2 ^ 160 ∧ vk < 2 ^ 256 ∧ program < 2 ^ 256 ∧ genesis < 2 ^ 256 ∧ anchorAuthA < 2 ^ 160 then
-      if g' : verifierA < 2 ^ 160 ∧ otherVk < 2 ^ 256 ∧ program < 2 ^ 256 ∧ genesis < 2 ^ 256 ∧ anchorAuthA < 2 ^ 160 then
+    if g : verifierA < 2 ^ 160 ∧ vk < 2 ^ 256 ∧ program < 2 ^ 256 ∧ genesis < 2 ^ 256 ∧ anchorAuthA < 2 ^ 160 ∧ certA < 2 ^ 160 then
+      if g' : verifierA < 2 ^ 160 ∧ otherVk < 2 ^ 256 ∧ program < 2 ^ 256 ∧ genesis < 2 ^ 256 ∧ anchorAuthA < 2 ^ 160 ∧ certA < 2 ^ 160 then
         some {
           cfg := cfg
           otherCfg := otherCfg
           bankHash := bankHash
           anchor := anchor
-          gate := ⟨verifierA, vk, program, genesis, anchorAuthA, g⟩
-          other := ⟨verifierA, otherVk, program, genesis, anchorAuthA, g'⟩
+          gate := ⟨verifierA, vk, program, genesis, anchorAuthA, certA, g⟩
+          other := ⟨verifierA, otherVk, program, genesis, anchorAuthA, certA, g'⟩
           escrow := ⟨origin, target, program, genesis, gateA, h⟩
           leaves := leaves
           -- The expired order's record with a fill's kind and time, and the stranger for its payee.
@@ -237,6 +241,7 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
   w := w.setCode (adr otherGateA) g'
   w := w.setCode (adr verifierA) verifier
   w := w.setCode (adr pcsA) pcs
+  w := w.setCode (adr certA) (bankCode pl.bankHash)
   w := w.addBalance (adr maker) (Nat.toU256 (10 * amount))
   let bal (w : Jaune.State) (a : Nat) : Nat := (w.get (adr a)).balance.toNat
   let (fund, settle, admit, open_) := (fundData, settleData, admitData, openData)
@@ -263,11 +268,19 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
   let packet := KeccakSlab.stagedReceipt opening preview.output
   let digest := keccakNat packet
   -- The staged deployment only accepts the PCS address from its creation code.
-  refuses "strangerA setAnchor" (send w 2000 strangerA gateA 0 (setAnchorData pl.anchor))
-  refuses "anchorAuthA setAnchor(0)" (send w 2000 anchorAuthA gateA 0 (setAnchorData 0))
+  let register := setAnchorData pl.anchor 1 root pl.bankHash
+  refuses "strangerA setAnchor" (send w 2000 strangerA gateA 0 register)
+  refuses "anchorAuthA setAnchor(0)" (send w 2000 anchorAuthA gateA 0 (setAnchorData 0 1 root pl.bankHash))
+  refuses "setAnchor with a bank hash that is not finalized"
+    (send w 2000 anchorAuthA gateA 0 (setAnchorData (batchAnchorDigest pl.cfg.program pl.cfg.genesis 1 root (pl.bankHash ^^^ 1)) 1 root (pl.bankHash ^^^ 1)))
+  refuses "setAnchor where nothing is finalized" (send (w.setCode (adr certA) (bankCode 0)) 2000 anchorAuthA gateA 0 register)
+  refuses "setAnchor where nothing is finalized, for no bank hash" (send (w.setCode (adr certA) (bankCode 0)) 2000 anchorAuthA gateA 0
+    (setAnchorData (batchAnchorDigest pl.cfg.program pl.cfg.genesis 1 root 0) 1 root 0))
+  refuses "setAnchor with another root under the digest" (send w 2000 anchorAuthA gateA 0 (setAnchorData pl.anchor 1 madeRoot pl.bankHash))
+  refuses "setAnchor with another number under the digest" (send w 2000 anchorAuthA gateA 0 (setAnchorData pl.anchor 2 root pl.bankHash))
   refuses "admitBatch before setAnchor" (send w 2000 anyoneA gateA 0 (admit root 1 pl.anchor packet))
-  w ← does "setAnchor(pl.anchor)" (send w 2000 anchorAuthA gateA 0 (setAnchorData pl.anchor))
-  w ← does "setAnchor(pl.anchor) on otherGate" (send w 2000 anchorAuthA otherGateA 0 (setAnchorData pl.anchor))
+  w ← does "setAnchor(pl.anchor)" (send w 2000 anchorAuthA gateA 0 register)
+  w ← does "setAnchor(pl.anchor) on otherGate" (send w 2000 anchorAuthA otherGateA 0 register)
   check "anchor registered" (reads w Sel.anchored pl.anchor == 1 && reads w Sel.anchored 0 == 0)
   refuses "stageFront with no PCS" (send w 2000 anyoneA verifierA 0 (stage frontEnv digest))
   w := w.setStorageValue (adr verifierA) (Nat.toU256 KeccakSlab.slotPcs) (Nat.toU256 pcsA)
@@ -360,7 +373,7 @@ def replay (filled fill late expired : List UInt8) (pl : Plan) (proof : List UIn
     (traceCheck pl.cfg (recordsWitnessInputs pl.cfg 1 madeRoot pl.anchor pl.bankHash) 0#64 &&
      traceCheck pl.cfg (recordsWitnessInputs pl.cfg 1 madeRoot pl.anchor (pl.bankHash ^^^ 1)) 0#64)
   let b := funded
-  refuses "strangerA setAnchor for madeRoot" (send b 2000 strangerA gateA 0 (setAnchorData (batchAnchorDigest pl.cfg.program pl.cfg.genesis 1 madeRoot pl.bankHash)))
+  refuses "strangerA setAnchor for madeRoot" (send b 2000 strangerA gateA 0 (setAnchorData (batchAnchorDigest pl.cfg.program pl.cfg.genesis 1 madeRoot pl.bankHash) 1 madeRoot pl.bankHash))
   refuses "the batch's proof replayed for the made root" (send b 2000 strangerA gateA 0 (admit madeRoot 1 pl.anchor packet))
   if let some madeProof := madeProofOpt then
     match KeccakSlab.splitEnvelope madeProof with
@@ -403,8 +416,8 @@ def dryRecord (program genesis : Nat) (t : List UInt8) (kind time payee : Nat) :
     be 8 time ++ be 32 0x9a9e4 ++ be 20 payee
 
 /-- Gates pinned to the stand-in that says yes (at `0x7e5`) and to the one that says no (at `0x70`), and the escrow asking the first. -/
-def dryGate : Params := ⟨0x7e5, 0x5eed, 0x3333, 0x4444, anchorAuthA, by decide⟩
-def dryNoGate : Params := ⟨0x70, 0x5eed, 0x3333, 0x4444, anchorAuthA, by decide⟩
+def dryGate : Params := ⟨0x7e5, 0x5eed, 0x3333, 0x4444, anchorAuthA, certA, by decide⟩
+def dryNoGate : Params := ⟨0x70, 0x5eed, 0x3333, 0x4444, anchorAuthA, certA, by decide⟩
 def dryEscrow : OrderEscrow.Params := ⟨0x1111, 0x2222, 0x3333, 0x4444, gateA, by decide⟩
 
 def dry : IO UInt32 := do
@@ -421,13 +434,15 @@ def dry : IO UInt32 := do
   let (leaf1, leaf2) := (leafOf r1, leafOf r2)
   let leaves := [leaf1, leaf2]
   let (root, root2) := (rootOf leaves, rootOf [leaf2])
-  let anc1 : Nat := 0xa1101
+  let bank1 : Nat := 0xba4c
+  let anc1 := batchAnchorDigest pg.program pg.genesis 1 root bank1
   let mut w : Jaune.State := default
   w := w.setCode (adr escrowA) e
   w := w.setCode (adr gateA) g
   w := w.setCode (adr noGateA) gn
   w := w.setCode (adr yesA) yes
   w := w.setCode (adr noA) no
+  w := w.setCode (adr certA) (bankCode bank1)
   w := w.addBalance (adr makerA) (Nat.toU256 (10 ^ 9))
   let bal (w : Jaune.State) (a : Nat) : Nat := (w.get (adr a)).balance.toNat
   let reads (w : Jaune.State) (sel k : Nat) : Nat := num (send w 2000 anyoneA gateA 0 (selector sel ++ abi [k])).output
@@ -457,11 +472,11 @@ def dry : IO UInt32 := do
   refuses "a settlement with no root" (send w 2000 anyoneA escrowA 0 (settleData t1 r1))
   refuses "a leaf under a root not admitted" (send w 2000 anyoneA gateA 0 (openData root leaf1 0 (pathOf leaves 0)))
   -- Only `anchorAuthA` can register non-zero anchors, and unanchored batches are refused.
-  refuses "strangerA setAnchor" (send w 2000 strangerA gateA 0 (setAnchorData anc1))
-  refuses "anchorAuthA setAnchor(0)" (send w 2000 anchorAuthA gateA 0 (setAnchorData 0))
+  refuses "strangerA setAnchor" (send w 2000 strangerA gateA 0 (setAnchorData anc1 1 root bank1))
+  refuses "anchorAuthA setAnchor(0)" (send w 2000 anchorAuthA gateA 0 (setAnchorData 0 1 root bank1))
   refuses "admitBatch before setAnchor" (send w 2000 anyoneA gateA 0 (admitData root 1 anc1 π))
-  w ← does "setAnchor(anc1)" (send w 2000 anchorAuthA gateA 0 (setAnchorData anc1))
-  w ← does "setAnchor(anc1) on noGate" (send w 2000 anchorAuthA noGateA 0 (setAnchorData anc1))
+  w ← does "setAnchor(anc1)" (send w 2000 anchorAuthA gateA 0 (setAnchorData anc1 1 root bank1))
+  w ← does "setAnchor(anc1) on noGate" (send w 2000 anchorAuthA noGateA 0 (setAnchorData anc1 1 root bank1))
   check "anc1 anchored and 0 never anchored" (reads w Sel.anchored anc1 == 1 && reads w Sel.anchored 0 == 0)
   -- A root is marked when the verifier says yes under a registered anchor, and only then.
   refuses "a batch the verifier says no to" (send w 2000 anyoneA noGateA 0 (admitData root 1 anc1 π))
@@ -539,8 +554,8 @@ def dry : IO UInt32 := do
   let verifier := match keccakSlabVerifierJ128.compile with | .ok b => b | .error _ => .empty
   let pcs := match keccakSlabPcsProg.compile with | .ok b => b | .error _ => .empty
   let dryVk := vkDigest dryRecordsCfg
-  let drySlabGate : Params := ⟨verifierA, dryVk, dryRecordsCfg.program, dryRecordsCfg.genesis, anchorAuthA,
-    ⟨by decide, SolanaRecordsWprg.vkDigest_lt dryRecordsCfg, dryRecordsCfg.small.1, dryRecordsCfg.small.2.1, by decide⟩⟩
+  let drySlabGate : Params := ⟨verifierA, dryVk, dryRecordsCfg.program, dryRecordsCfg.genesis, anchorAuthA, certA,
+    ⟨by decide, SolanaRecordsWprg.vkDigest_lt dryRecordsCfg, dryRecordsCfg.small.1, dryRecordsCfg.small.2.1, by decide, by decide⟩⟩
   let gSlab := codeOf (gate drySlabGate)
   if verifier.size = 0 ∨ pcs.size = 0 ∨ gSlab.size = 0 then
     throw (.userError "KeccakSlabVerifierJ128 / KeccakSlabPcs / gate did not compile")
@@ -550,10 +565,11 @@ def dry : IO UInt32 := do
   ws := ws.setCode (adr gateA) gSlab
   ws := ws.setCode (adr verifierA) verifier
   ws := ws.setCode (adr pcsA) pcs
+  ws := ws.setCode (adr certA) (bankCode dryBankHash)
   ws := ws.addBalance (adr makerA) (Nat.toU256 (10 ^ 9))
   ws ← does "fund (J128)" (send ws 900 makerA escrowA 1000000 (fundData t2))
-  ws ← does "setAnchor (J128)" (send ws 2000 anchorAuthA gateA 0 (setAnchorData dryAnchor1))
-  refuses "strangerA setAnchor (J128)" (send ws 2000 strangerA gateA 0 (setAnchorData (batchAnchorDigest dryRecordsCfg.program dryRecordsCfg.genesis 1 madeRoot dryBankHash)))
+  ws ← does "setAnchor (J128)" (send ws 2000 anchorAuthA gateA 0 (setAnchorData dryAnchor1 1 root dryBankHash))
+  refuses "strangerA setAnchor (J128)" (send ws 2000 strangerA gateA 0 (setAnchorData (batchAnchorDigest dryRecordsCfg.program dryRecordsCfg.genesis 1 madeRoot dryBankHash) 1 madeRoot dryBankHash))
   refuses "uninitialized J128 admitBatch" (send ws 2000 strangerA gateA 0 (admitData madeRoot 1 dryAnchor1 π))
   ws ← does "initialize(pcsA) (J128)" (send ws 900 anyoneA verifierA 0 (initPcsData pcsA))
   check "J128 pcs() == pcsA" (num (send ws 900 anyoneA verifierA 0 pcsQueryData).output == pcsA)

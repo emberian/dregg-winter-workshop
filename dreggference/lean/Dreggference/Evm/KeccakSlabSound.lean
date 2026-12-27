@@ -1834,8 +1834,8 @@ private def logExample : Bool :=
   let cfg := sampleConfig
   let b : AnchoredBatch := ⟨1, sampleHonestRoot, sampleHonestBank, by decide⟩
   let a := sampleAnchor b.seq b.root b.bankHash
-  let p : Params := ⟨1, vkDigest sampleConfig, 0x3333, 0x4444, 2,
-    by exact ⟨by decide, vkDigest_lt _, by decide, by decide, by decide⟩⟩
+  let p : Params := ⟨1, vkDigest sampleConfig, 0x3333, 0x4444, 2, 3,
+    by exact ⟨by decide, vkDigest_lt _, by decide, by decide, by decide, by decide⟩⟩
   let key := recordsVkPayload cfg
   let block := blockBytes (recordsPublicPairs cfg b.seq b.root a 1#64)
   let packet := (word key.length).drop 28 ++ key ++ List.replicate 10 0 ++
@@ -1843,7 +1843,7 @@ private def logExample : Bool :=
   let sent : Nat → Bytes → Sent := fun caller data =>
     ({ (default : CallContext) with caller := caller.toU256.toAddress, calldata := data },
       { state := ∅, transientStorage := ∅ })
-  let register := sent 2 ((word WhirOrderGate.Sel.setAnchor).drop 28 ++ abi [a])
+  let register := sent 2 ((word WhirOrderGate.Sel.setAnchor).drop 28 ++ abi [a, b.seq, b.root, b.bankHash])
   let admit := sent 3 ((word WhirOrderGate.Sel.admitBatch).drop 28 ++
     abi [b.root, b.seq, a, 128, packet.length] ++ packet)
   let log := [admit, register]

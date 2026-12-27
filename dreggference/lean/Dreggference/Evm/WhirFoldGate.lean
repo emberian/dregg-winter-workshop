@@ -78,7 +78,7 @@ def gate (p : Params) (receiver : Receiver) : Cmd :=
 
 theorem independent (p : Params) (receiver : Receiver) (a : Nat) (ha : a < 2 ^ 160) :
     gate { p with anchorAuthority := a, small :=
-      ⟨p.small.1, p.small.2.1, p.small.2.2.1, p.small.2.2.2.1, ha⟩ } receiver = gate p receiver := rfl
+      ⟨p.small.1, p.small.2.1, p.small.2.2.1, p.small.2.2.2.1, ha, p.small.2.2.2.2.2⟩ } receiver = gate p receiver := rfl
 
 def envelope (ctx : CallContext) := cdRange ctx 196 (at_ ctx 164)
 def packet (ctx : CallContext) :=
@@ -493,7 +493,7 @@ private def expectCall (input : Bytes) : ByteArray :=
     .ret (.ofList [1])])
 
 private def dry : Bool := Id.run do
-  let p : Params := ⟨0x7e5, 0x5eed, 0x3333, 0x4444, 0x123, by decide⟩
+  let p : Params := ⟨0x7e5, 0x5eed, 0x3333, 0x4444, 0x123, 0x7e7, by decide⟩
   let recvr : Receiver := ⟨0x7e6, by decide⟩
   let addr := 0x6a7e
   let code := codeOf (gate p recvr)
@@ -515,7 +515,7 @@ private def dry : Bool := Id.run do
   return code.size > 0 && code.size ≤ 24576 && a.ok && a.fits && opened.ok && opened.fits &&
     reads Sel.admitted [root] == abi [1] && reads Sel.latest [] == abi [7] &&
     reads OrderEscrow.Sel.known [leaf] == abi [1] &&
-    (sendOrder w 2000 p.anchorAuthority addr 0 (callInput Sel.setAnchor [digest] [])).reverted &&
+    (sendOrder w 2000 p.anchorAuthority addr 0 (callInput Sel.setAnchor [digest, 7, root, 0xabc] [])).reverted &&
     (send base data).reverted &&
     (send w (admitData root 7 digest env [1, 2, 4])).reverted &&
     (send w (admitData root 7 digest (env.set 0 24) proof)).reverted &&

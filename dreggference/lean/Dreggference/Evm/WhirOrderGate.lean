@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.OrderEscrow
 import Dreggference.Evm.Erc8551Pack
+import Dreggference.Evm.Blake3Anchor
 
 /-!
 # A gate of records under proved roots
@@ -8,9 +9,11 @@ import Dreggference.Evm.Erc8551Pack
 `OrderEscrow.escrow` asks one contract `known(leaf)`. `gate` answers it from proofs: it keeps the roots of trees of records that its pinned
 verifier accepted a proof for, and the leaves somebody opened under one of them.
 
-* `setAnchor(bytes32 anchorDigest)`: callable only by `p.anchorAuthority` (the on-chain light-client / committee-anchor contract). Marks
-  a non-zero `anchorDigest` in bit 2 of its storage slot so ONE immutable verifying key `p.vk` settles unbounded sequences of batches
-  `seq = 1, 2, ...` without baking fixed batch digests into the circuit key.
+* `setAnchor(bytes32 anchorDigest, uint64 seq, bytes32 recordsRoot, bytes32 bankHash)`: callable only by `p.anchorAuthority`. The contract
+  `p.certificates` (`AlpenglowCertVerifier`) answers `finalizedBank(seq)` with `bankHash`, which is not zero, and `anchorDigest` is
+  the BLAKE3 digest of `(seq, recordsRoot, bankHash)` under the program and the genesis hash. Marks `anchorDigest` in bit 2 of its storage slot,
+  so ONE immutable verifying key `p.vk` settles batches `seq = 1, 2, ...`. **The certificate is about the bank hash. That `recordsRoot` is a tree of
+  records of that bank is the authority's word**: nothing that a validator signs names it.
 * `admitBatch(bytes32 recordsRoot, uint64 batchSeq, bytes32 anchorDigest, bytes proof)`: anybody. Requires `anchorDigest ≠ 0` and
   `anchored(anchorDigest) == 1`, computes the statement `keccak256(DRGXC/RECORDS/v1 ‖ program ‖ genesis ‖ batchSeq ‖ recordsRoot ‖ anchorDigest)`
   (six words), packs the 22 public words of `V_solana_records_wprg` into their `SolanaKeccakSlab` statements root
@@ -52,15 +55,17 @@ open Dreggference.Evm.P3WideTimes (word word_length toNat_word)
 set_option autoImplicit false
 
 /-- What a gate is deployed with: the proof verifier and its immutable key, whose records these
-are, and the on-chain `anchorAuthority` contract allowed to register finalized L1 anchor digests. -/
+are, the `anchorAuthority` that may register the anchors of batches, and the contract that keeps the bank hashes which
+Alpenglow certificates finalized. -/
 structure Params where
   verifier : Nat
   vk : Nat
   program : Nat
   genesis : Nat
   anchorAuthority : Nat
+  certificates : Nat
   small : verifier < 2 ^ 160 ∧ vk < 2 ^ 256 ∧ program < 2 ^ 256 ∧ genesis < 2 ^ 256 ∧
-    anchorAuthority < 2 ^ 160
+    anchorAuthority < 2 ^ 160 ∧ certificates < 2 ^ 160
 
 /-- `DRGXC/RECORDS/v1`, left-aligned in a word. -/
 def recordsTag : Nat := 0x44524758432f5245434f5244532f7631 * 2 ^ 128
@@ -95,7 +100,9 @@ def admitBatch : Nat := 0x651b18ea
 def proveLeaf : Nat := 0x88f98798
 def admitted : Nat := 0x43a4e56c
 def latest : Nat := 0x52bfe789
-def setAnchor : Nat := 0xf5da14c6
+def setAnchor : Nat := 0x6aa27acd
+/-- `AlpenglowCertVerifier`'s, which `setAnchor` calls. -/
+def finalizedBank : Nat := 0xcfdb00e6
 def anchored : Nat := 0xdd649146
 end Sel
 
@@ -103,7 +110,8 @@ end Sel
 #guard (abiSelector32 "proveLeaf(bytes32,bytes32,uint256,bytes32[16])").toNat == Sel.proveLeaf
 #guard (abiSelector32 "admitted(bytes32)").toNat == Sel.admitted
 #guard (abiSelector32 "latest()").toNat == Sel.latest
-#guard (abiSelector32 "setAnchor(bytes32)").toNat == Sel.setAnchor
+#guard (abiSelector32 "setAnchor(bytes32,uint64,bytes32,bytes32)").toNat == Sel.setAnchor
+#guard (abiSelector32 "finalizedBank(uint64)").toNat == Sel.finalizedBank
 #guard (abiSelector32 "anchored(bytes32)").toNat == Sel.anchored
 
 /-! ## The contract -/
@@ -144,11 +152,19 @@ def recordsEntries (stmt seq root anchor : Exp) : List (Nat × Exp) :=
 
 def setAnchorC : Cmd := .block [
   .require (.isz (.env .value)) 6,
-  .require (eq (.env .cdsize) 36) 1,
+  .require (eq (.env .cdsize) 132) 1,
   .require (eq (.env .caller) (.lit p.anchorAuthority)) 8,
-  .set 1 (.cd 4),
-  .require (lt 0 (v 1)) 7,
-  markAnchor (v 1),
+  .set 1 (.cd 36),
+  .set 2 (.cd 68),
+  .set 3 (.cd 100),
+  .require (lt (v 1) (.lit (2 ^ 64))) 2,
+  .require (lt 0 (v 3)) 9,
+  .call true (.lit p.certificates) Sel.finalizedBank (.ofList [v 1]) none [5] 9,
+  .require (eq (v 5) (v 3)) 9,
+  Blake3Anchor.anchorC (SolanaRecordsWprg.configBlake3Key p.program p.genesis),
+  .require (eq (v 4) (.cd 4)) 7,
+  .require (lt 0 (v 4)) 7,
+  markAnchor (v 4),
   .stop]
 
 def admitC : Cmd := .block [
@@ -262,6 +278,10 @@ theorem AcceptedBy.accepted {p : Params} {ctx : CallContext} {w : World} {seq ro
     Accepted p ctx w seq root anchor :=
   ⟨h.1, h.2.1, h.2.2.1, proof, h.2.2.2.2.choose, h.2.2.2.1, h.2.2.2.2.choose_spec⟩
 
+/-- `finalizedBank(slot)` of the pinned certificate verifier, called from the world `w`, answered `bank`, which is not zero. -/
+def Certified (p : Params) (ctx : CallContext) (w : World) (slot bank : Nat) : Prop :=
+  bank ≠ 0 ∧ ∃ w' : World, Ran ctx true w w' p.certificates 0 (callInput Sel.finalizedBank [slot] []) [bank]
+
 variable {ctx : CallContext} {p : Params}
 
 /-- What a finished call of the gate did. -/
@@ -286,8 +306,8 @@ inductive Outcome (p : Params) (ctx : CallContext) (w : World) : List Nat → Wo
       (roots : ∀ k, k < 2 ^ 256 → (isRoot ctx w' k ↔ isRoot ctx w k))
       (anchors : ∀ k, k < 2 ^ 256 → (isAnchor ctx w' k ↔ isAnchor ctx w k))
       (seq : latest ctx w' = latest ctx w) : Outcome p ctx w [] w'
-  /-- `setAnchor`: `p.anchorAuthority` registered the non-zero anchor digest at call data 4.
-  No leaf, no root, no other anchor, and not the sequence number changed. -/
+  /-- `setAnchor`: `p.anchorAuthority` registered the non-zero anchor digest at call data 4. It is the digest of the slot, the root and the bank hash
+  behind it, and the certificate verifier has that bank hash for that slot. Of the root it says nothing. No leaf, no root, no other anchor, and not the sequence number changed. -/
   | anchorSet (w' : World) (sel : selOf ctx = Sel.setAnchor)
       (auth : ctx.caller.toU256.toNat = p.anchorAuthority)
       (nonzero : at_ ctx 4 ≠ 0)
@@ -295,7 +315,10 @@ inductive Outcome (p : Params) (ctx : CallContext) (w : World) : List Nat → Wo
       (anchors : ∀ k, k < 2 ^ 256 → k ≠ at_ ctx 4 → (isAnchor ctx w' k ↔ isAnchor ctx w k))
       (leaves : ∀ k, k < 2 ^ 256 → (isLeaf ctx w' k ↔ isLeaf ctx w k))
       (roots : ∀ k, k < 2 ^ 256 → (isRoot ctx w' k ↔ isRoot ctx w k))
-      (seq : latest ctx w' = latest ctx w) : Outcome p ctx w [] w'
+      (seq : latest ctx w' = latest ctx w)
+      (small : at_ ctx 36 < 2 ^ 64)
+      (digest : at_ ctx 4 = SolanaRecordsWprg.batchAnchorDigest p.program p.genesis (at_ ctx 36) (at_ ctx 68) (at_ ctx 100))
+      (certified : Certified p ctx w (at_ ctx 36) (at_ ctx 100)) : Outcome p ctx w [] w'
   /-- `known`: whether the leaf is marked. -/
   | said (sel : selOf ctx = OrderEscrow.Sel.known) : Outcome p ctx w [slot ctx w (at_ ctx 4) % 2] w
   /-- `admitted`: whether the root is marked. -/
@@ -505,26 +528,52 @@ theorem climb_wp {Q : St → Prop} {c : Cmd} : ∀ (ks : List Nat) (τ : St),
 
 /-! ## The entry points -/
 
-theorem setAnchor_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.setAnchor) :
+theorem setAnchor_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.setAnchor) (pure : StaticPure ctx σ.w) :
     wp ctx (fun l w' => Outcome p ctx σ.w l w') True (setAnchorC p) Q σ := by
   simp only [setAnchorC, Cmd.block]
   need h0; need h1
   refine wp_req (fun _ => trivial) fun hAuth => ?_
   have hAuth' : ctx.caller.toU256.toNat = p.anchorAuthority := by
-    have hlt : p.anchorAuthority < 2 ^ 256 := Nat.lt_trans p.small.2.2.2.2 (by decide)
+    have hlt : p.anchorAuthority < 2 ^ 256 := Nat.lt_trans p.small.2.2.2.2.1 (by decide)
     rw [ev_eq] at hAuth
     have he : ctx.caller.toU256.toNat = p.anchorAuthority % 2 ^ 256 := bit_ne.mp hAuth
     rwa [Nat.mod_eq_of_lt hlt] at he
-  refine wp_set fun anc hanc => ?_
-  obtain rfl : anc = at_ ctx 4 := hanc
+  refine wp_set fun s hs => ?_
+  obtain rfl : s = at_ ctx 36 := hs
+  refine wp_set fun root hroot => ?_
+  obtain rfl : root = at_ ctx 68 := hroot
+  refine wp_set fun bank hbank => ?_
+  obtain rfl : bank = at_ ctx 100 := hbank
+  need h2
+  have h2 : at_ ctx 36 < 2 ^ 64 := h2
+  refine wp_req (fun _ => trivial) fun hb => ?_
+  have hb : at_ ctx 100 ≠ 0 := by
+    rw [ev_lt] at hb
+    have he : 0 < at_ ctx 100 := bit_ne.mp hb
+    omega
+  refine ⟨trivial, fun w0 outs hl ran => ?_⟩
+  obtain ⟨b, rfl⟩ : ∃ b, outs = [b] := List.length_eq_one_iff.mp hl
+  have st := pure _ _ _ _ _ ran
+  have e1 : ∀ τ : St, (Exp.lit p.certificates).ev ctx τ = p.certificates := fun _ => Nat.mod_eq_of_lt (Nat.lt_trans p.small.2.2.2.2.2 (by decide))
+  rw [e1] at ran
+  simp only [St.sets]
+  refine wp_req (fun _ => trivial) fun hc => ?_
+  obtain rfl : b = at_ ctx 100 := bit_ne.mp hc
+  have cert : Certified p ctx σ.w (at_ ctx 36) (at_ ctx 100) := ⟨hb, w0, ran⟩
+  refine Blake3Anchor.anchor_wp (seq := at_ ctx 36) (root := at_ ctx 68) (bank := at_ ctx 100) (by simp [St.set]) (by simp [St.set]) (by simp [St.set])
+    h2 fun τ tw _ _ _ _ t4 => ?_
+  replace tw : τ.w = w0 := tw
+  refine wp_req (fun _ => trivial) fun hd => ?_
+  have hd : τ.v 4 = at_ ctx 4 := bit_ne.mp hd
   refine wp_req (fun _ => trivial) fun hnz => ?_
   have hnz' : at_ ctx 4 ≠ 0 := by
     rw [ev_lt] at hnz
-    have he : 0 < at_ ctx 4 := bit_ne.mp hnz
+    have he : 0 < τ.v 4 := bit_ne.mp hnz
     omega
-  refine markAnchor_wp (K := at_ ctx 4) (by simp [ev_v, St.set]) (at_lt 4) fun w' b1 b2 b3 => ?_
-  replace b2 : slot ctx w' (at_ ctx 4) % 4 = slot ctx σ.w (at_ ctx 4) % 4 := b2
-  replace b3 : ∀ j, j < 2 ^ 256 → j ≠ at_ ctx 4 → slot ctx w' j = slot ctx σ.w j := b3
+  refine markAnchor_wp (K := at_ ctx 4) hd (at_lt 4) fun w' b1 b2 b3 => ?_
+  rw [tw] at b2 b3
+  replace b2 : slot ctx w' (at_ ctx 4) % 4 = slot ctx σ.w (at_ ctx 4) % 4 := b2.trans (by rw [st (at_ ctx 4)])
+  replace b3 : ∀ j, j < 2 ^ 256 → j ≠ at_ ctx 4 → slot ctx w' j = slot ctx σ.w j := fun j hj ne => (b3 j hj ne).trans (st j)
   refine Outcome.anchorSet w' hsel hAuth' hnz' ⟨hnz', b1⟩
     (fun j hj ne => by unfold isAnchor; rw [b3 j hj ne])
     (fun j hj => by
@@ -537,7 +586,7 @@ theorem setAnchor_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.setAnch
       by_cases e : j = at_ ctx 4
       · rw [e]; omega
       · rw [b3 j hj e])
-    (by unfold latest; rw [b3 0 (by decide) (Ne.symm hnz')])
+    (by unfold latest; rw [b3 0 (by decide) (Ne.symm hnz')]) h2 (hd.symm.trans t4) cert
 
 theorem admit_wp {σ : St} {Q : St → Prop} (hsel : selOf ctx = Sel.admitBatch) (pure : StaticPure ctx σ.w) :
     wp ctx (fun l w' => Outcome p ctx σ.w l w') True (admitC p) Q σ := by
@@ -743,7 +792,7 @@ theorem whirOrderGate_outcome {s t : Frame.State} {o : Bytes} (r : OrderEscrow.R
       · exact known_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) h0
       · exact admitted_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) h0
       · exact latest_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) h0
-      · exact setAnchor_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) h0
+      · exact setAnchor_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) h0 pure
       · exact anchored_wp (σ := St.set ⟨fun _ => 0, s.world⟩ 0 _) h0)
   rw [h] at g
   obtain ⟨l, h1, -, hz⟩ := g

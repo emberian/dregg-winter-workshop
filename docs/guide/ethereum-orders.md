@@ -2,7 +2,7 @@
 
 Alice has ETH and wants SOL in an account of the ledger. She locks the ETH in an escrow contract, under terms that name one deposit. A solver makes that deposit and takes the ETH. There is no wrapped token and no pool of bridged funds.
 
-The **solver** has been exercised on private test networks. There is no public deployment here. The proved-root gate relies on a separate authority to register finalized Solana batch anchors.
+The **solver** has been exercised on private test networks. There is no public deployment here. The proved-root gate relies on a separate authority to register the anchors of Solana batches. A certificate of Solana's validators has to stand behind the bank hash in an anchor. The records in it are the authority's word.
 
 ## The way of an order
 
@@ -53,10 +53,11 @@ The gate says which records exist on Solana. The escrow takes its address when i
 
 **Members.** `vouch`: `t` of a list of members have sent it the leaf (`vouch_said`). **Whoever controls `t` members can have an order settle wrongly.**
 
-**Proved roots.** `dreggference/lean/Dreggference/Evm/WhirOrderGate.lean` is a gate with no members. It is pinned to a proof verifier, a key, the vault program and the genesis hash, and anybody may call it.
+**Proved roots.** `dreggference/lean/Dreggference/Evm/WhirOrderGate.lean` is a gate with no members. It is pinned to a proof verifier, a key, the vault program, the genesis hash, an authority and a certificate verifier. Anybody may call it, except for `setAnchor`.
 
 | Function | Selector | |
 |---|---|---|
+| `setAnchor(bytes32 anchor, uint64 seq, bytes32 root, bytes32 bankHash)` | `0x6aa27acd` | **The authority alone.** The certificate verifier has `bankHash` for the slot `seq`, and `anchor` is the BLAKE3 digest of `seq`, `root` and `bankHash` under the program and the genesis hash. It marks the anchor |
 | `admitBatch(bytes32 root, uint64 seq, bytes32 anchor, bytes proof)` | `0x651b18ea` | Asks the verifier `verifyReceipt(key, statement, proof)`, the statement being the Keccak-256 hash of six words, `DRGXC/RECORDS/v1`, the program, the genesis hash, `seq`, `root`, `anchor`. On `true` it marks the root. Batches go in any order, and the gate keeps the highest `seq` |
 | `proveLeaf(bytes32 root, bytes32 leaf, uint256 index, bytes32[16] siblings)` | `0x88f98798` | The root is marked and sixteen Keccak-256 pairs lead from the leaf at `index` to it: it marks the leaf |
 | `known(bytes32)`, `admitted(bytes32)`, `latest()` | `0x1f414f7f`, `0x43a4e56c`, `0x52bfe789` | Whether a leaf is marked, whether a root is, the highest `seq` |
@@ -88,9 +89,43 @@ Whoever sends them reads the 64 words by a call of `stageFront` with any digest,
 | `stageFront` | 12,120,843 | 12,621,831 | 60,996 | 61,237 |
 | `admitBatch` | 10,092,777 | 11,241,077 | 71,588 | 71,831 |
 
-The last column is the type-2 transaction with its chain, fees, nonce, value and signature at their full widths. `evm-order-gate run` and `evm-crosschain-deploy run` send every transaction with `2^24 - 1` gas and fail when one that should succeed does not finish in it or is 131,072 bytes or more by that count, or when a refusal is not a revert inside the gas. The second creates the five contracts through the factory under the same two limits, and `deploy-crosschain-escrow.mjs` holds its rehearsal on a private node, and what it sends to a chain, to them: the largest creation, `KeccakSlabPcs`, is 4,428,547 gas and 20,353 bytes on the node. The test `the_escrow_settles_by_the_records` proves a batch, runs the first, and reads the gas and the bytes of every transaction from its report. `Crank.admit_staged_sound` (`KeccakSlabSound.lean`) is about the bytes: a finished `admitBatch` whose proof is such a call ran the commitment contract on it with the answer 1, and either an earlier finished `stageFront` at the verifier, for the gate's key and this batch's statements root, was given that call's hash, read its `front` to the end and computed that call's head, or two byte strings that the theorem names have one Keccak-256 hash.
+The last column is the type-2 transaction with its chain, fees, nonce, value and signature at their full widths. `evm-order-gate run` and `evm-crosschain-deploy run` send every transaction with `2^24 - 1` gas and fail when one that should succeed does not finish in it or is 131,072 bytes or more by that count, or when a refusal is not a revert inside the gas. The second creates the six contracts through the factory under the same two limits, and `deploy-crosschain-escrow.mjs` holds its rehearsal on a private node, and what it sends to a chain, to them: the largest creation, `KeccakSlabPcs`, is 4,428,547 gas and 20,353 bytes on the node. The test `the_escrow_settles_by_the_records` proves a batch, runs the first, and reads the gas and the bytes of every transaction from its report. `Crank.admit_staged_sound` (`KeccakSlabSound.lean`) is about the bytes: a finished `admitBatch` whose proof is such a call ran the commitment contract on it with the answer 1, and either an earlier finished `stageFront` at the verifier, for the gate's key and this batch's statements root, was given that call's hash, read its `front` to the end and computed that call's head, or two byte strings that the theorem names have one Keccak-256 hash.
 
-The authority remains responsible for checking that the tree contains the records of the named finalized bank. The circuit ties the public inputs to a bank hash through the registered anchor. It does not independently verify consensus or reconstruct the records from Solana accounts.
+**The authority remains responsible for the root**: that the tree contains the records of the named bank. The circuit ties the public inputs to a bank hash through the registered anchor, and the certificate verifier ties that bank hash to Solana's validators. Nothing reconstructs the records from Solana accounts.
+
+### What a certificate adds, and what it does not
+
+`setAnchor` takes a bank hash only if [`AlpenglowCertVerifier`](../../dreggference/lean/Dreggference/Evm/AlpenglowCertVerifier.lean) has it for that slot. Anybody can bring the certificate, by one call of `finalize()`:
+
+| Function | Selector | |
+|---|---|---|
+| `finalize()` | `0x4bb278f3` | Packed call data (`finalizeC` in that file has the layout): the slot, the BlockId, one or two aggregate signatures, the table of voters, a bitmap for each signature, and the opening of the BlockId, which is its tree and five data shreds |
+| `finalizedBank(uint64 slot)` | `0xcfdb00e6` | The bank hash finalized at the slot, or 0 |
+| `pinned()` | `0xc3543eb4` | The Keccak-256 hash of the table, the number of voters, the shred version, the epoch's first slot and the number of its slots |
+
+The table has to hash to the pinned one. The signers of the notarization need four fifths of the stake, or three fifths with a finalization signed by three fifths. Their keys are added up and each signature is checked with the precompiles of EIP-2537. The BlockId is opened to the footer's bank hash as `consensus/src/footer.rs` does it. `verifier_outcome` is about the compiled bytes: a call that ends well stored a bank hash that `Votor.receive` gives for the pinned table, or it showed another table with the same Keccak-256 hash. `anchors_certified` (`CertifiedAnchors.lean`): every anchor of the gate is the digest of a slot, a root and a bank hash that the table finalized at that slot.
+
+**A certificate says nothing about the root.** Validators sign the slot, the BlockId and the shred version. The BlockId opens to the bank hash, and the bank hash names no tree of records. For a finalized slot any record at all opens under some root whose anchor passes these checks (`tooth_certificate_leaves_root_free`), also a record that no program wrote and that pays its author. That is why only the authority may call `setAnchor`: **an authority that lies about a root can have every funded order settle wrongly**. The certificate takes one lie away from it, a bank hash that Solana never finalized. To take the other away, a proof would have to open the slot's account changes under the bank hash. The circuits for that are in `panzk/lean/PanZk/Solana` (`BankOpen`, `Fold`), and no contract checks one.
+
+**The table is good for one epoch**, about two days. The contract refuses slots outside it. Nothing here derives the next epoch's table, and what the validators sign does not name it. So a deployment registers no anchor after its epoch ends, and an order that is still open then waits for ever at that gate, since the escrow has no refund by Ethereum's clock. A maker compares `pinned()` with the stakes that Solana has for the epoch before funding, and funds only what can settle inside it.
+
+**What else is taken for granted**:
+* Fewer than a fifth of the pinned stake is faulty (`Votor`).
+* Each key in the table had a proof of possession. Without one, a voter who chooses a key after seeing the others' can cancel them and sign alone for all. Solana's vote program checks the proof when a key is registered. Neither the deployment tool nor the contract does.
+* The EVM's precompiles compute what Jaune's model of them computes. The curve in the theorem is Jaune's. The Solana receiver of this repository uses another implementation of it (`Dsig.Bls12381.blsVerify`), and no theorem says that the two agree. `alpenglow-cert` has both check one mainnet certificate.
+* No two of the byte strings hashed for the BlockId have one SHA-256 hash in the first 20 bytes, which is all that Solana's tree reads (`AlpenglowBlock.open_binds`).
+
+Gas under Jaune, the certificate being mainnet's of slot 482,658,308 (432 of the 644 voters of the epoch signed, in one round):
+
+| Call | Gas | As a transaction | Call data, bytes |
+|---|---:|---:|---:|
+| `finalize`, 644 voters, 432 signers | 792,636 | 2,796,320 | 71,090 |
+| `finalize`, 1,216 made voters, all signing, two rounds | 2,701,076 | 4,996,120 | 130,720 |
+| `setAnchor` | 47,724 | 70,500 | 132 |
+
+**The size of a transaction is the limit, not the gas.** A voter is 104 bytes of table and a bit in each bitmap, so 1,216 voters fit 131,072 bytes beside this block's opening and 1,222 do not. Votor allows 2,000. A larger table needs a contract that takes it in parts.
+
+`lake exe alpenglow-cert REPOSITORY` in `dreggference/lean` runs the bytes on that certificate, and expects a revert for a change in each part of the call. `evm-crosschain-deploy certificate REPOSITORY DIR` writes the epoch's voters, which `DIR/setup.json` takes under `voters`, and the call of `finalize()`.
 
 ## The terms
 
@@ -116,7 +151,7 @@ The **invoice** is 130 bytes: `SSQINV01`, the scope (32), lamports (8, little-en
 
 ## Run a solver
 
-The [Anvil and LiteSVM test](../../panzk/crates/solana-squared-node/tests/crosschain_solver.rs) shows how to create the private configuration, supply a signed invoice, prove a wallet exit and restart after a checkpoint changes. It supplies its own bank anchor and block checkpoints. It uses a local chain with ID 8453.
+The [Anvil and LiteSVM test](../../panzk/crates/solana-squared-node/tests/crosschain_solver.rs) shows how to create the private configuration, supply a signed invoice, prove a wallet exit and restart after a checkpoint changes. It supplies its own anchor and block checkpoints. The certificate is one of Solana's mainnet while the ledger is a private one, so the bank hash and the record are of two different chains. The gate cannot tell, and leaves it to the authority. It uses a local chain with ID 8453.
 
 Build the node's `crosschain-solver` binary and start one process per vault, chain and asset. `--once` takes one look. A waiting order needs further iterations. An error on one file leaves the others running.
 
@@ -141,7 +176,7 @@ The [configuration and request types](../../panzk/crates/solana-squared-node/src
 Publish requests by atomically renaming a complete file into `orders` with a `.json` extension. Keep the request available until its payment is final.
 
 * **Fill** (`kind = "fill"`). Supply `order_data_hex` from `Plan::order_data`, the `PaidNote` opening, and the `ShieldedRecordWire` discovery record. For a named invoice the payer first checks the signed request and directory. The solver needs neither the handle nor a spending key. The escrow transaction alone omits the invoice opening. The daemon watches the order's storage slot and checks the contract code and funding proof against the independently followed block. After the vault deposit reaches the ledger it submits `LandNote`.
-* **Reimburse**. Add `batch` to the fill file with `seq`, `bank_hash`, `anchor`, `index` and sixteen `siblings` from the leaf up. The authority must register the anchor. The solver reconstructs the root from its own vault record, proves the statement, submits `stageFront` and `admitBatch`, opens the leaf and settles. The solver cannot register anchors.
+* **Reimburse**. Add `batch` to the fill file with `seq`, `bank_hash`, `anchor`, `index` and sixteen `siblings` from the leaf up. `seq` is the slot of the bank. Somebody sends that slot's certificate to `finalize()`, and then the authority must register the anchor. The solver reconstructs the root from its own vault record, proves the statement, submits `stageFront` and `admitBatch`, opens the leaf and settles. The solver cannot register anchors.
 * **Cash out** (`kind = "cashout"`). After receiving the note, the wallet authorizes a `ShieldedExit`. Supply `to`, `lamports`, `fee`, `spend_wire_hex`, `change` and any required `admission_hex`. The solver relays the proof and claims the exit from the settled batch. The holder keeps the spending key.
 * **Deliver** (`kind = "deliver"`). Supply `terms_hex` of an order from the ledger ([below](#from-the-ledger-to-ethereum)). The solver checks that its lamports are locked, the price and the contract's code, pays by `deliver`, and hands in the receipt once the network follows a final block that has it. The lamports are paid on Solana to an address of this order's, and go on to the payer. For tokens the solver must approve `OrderDelivery`. Keep the request until the `.collected` marker appears.
 * **Refund** (`kind = "refund"`). Supply `terms_hex`, the refund `note` and its `record`. After the order's time the solver shows a final block without the receipt. It earns nothing by this, and anybody else can do it at any node.

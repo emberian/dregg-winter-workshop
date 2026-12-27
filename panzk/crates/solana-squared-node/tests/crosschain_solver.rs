@@ -255,13 +255,20 @@ fn round_trip(token_order: bool) {
     let l1 = SolanaRpcL1Client::from_manifest(m, None, None).unwrap();
     let (program, genesis, vault) = (m.program_id().unwrap(), m.namespace().unwrap(), m.vault_address().unwrap());
     let notes = PoolEnv::of(m).unwrap().unwrap().notes;
+    // The certificate is of a slot of Solana's mainnet, by the voters of its epoch. This ledger is a private one, so the bank hash is of another
+    // chain than the record: that the two belong together is what the gate leaves to its authority.
+    let deploy = std::env::var_os("EVM_CROSSCHAIN_DEPLOY").unwrap();
+    assert!(Command::new(&deploy).arg("certificate").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")).arg(dir).status().unwrap().success());
+    let made = |name: &str| -> Value { serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap() };
+    let (voters, finalize) = (made("voters.json"), made("finalize.json"));
+    let slot = finalize["slot"].as_u64().unwrap();
     let emit = |leaf: [u8; 32]| -> Value {
         save(&dir.join("setup.json"), &json!({
             "chainId":8453,"program":hex(&program),"genesis":hex(&genesis),"vault":hex(&vault),
-            "salt":hex(&[43;32]),"anchorAuthority":authority,"minSlot":1,"gap":60,
-            "batches":[{"seq":42,"bankHash":hex(&[27;32]),"leaves":[hex(&leaf)]}]
+            "salt":hex(&[43;32]),"anchorAuthority":authority,"minSlot":1,"gap":60,"voters":voters,
+            "batches":[{"seq":slot,"bankHash":finalize["bankHash"],"leaves":[hex(&leaf)]}]
         }));
-        assert!(Command::new(std::env::var_os("EVM_CROSSCHAIN_DEPLOY").unwrap()).arg("emit").arg(dir).status().unwrap().success());
+        assert!(Command::new(&deploy).arg("emit").arg(dir).status().unwrap().success());
         serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap()
     };
     let bundle = emit([1; 32]);
@@ -275,7 +282,7 @@ fn round_trip(token_order: bool) {
             rpc("anvil_setStorageAt", json!([c["address"],pair[0],pair[1]]));
         }
     }
-    let (verifier, gate, escrow) = (contract(1), contract(2), contract(3));
+    let (verifier, gate, escrow, certificates) = (contract(1), contract(2), contract(3), contract(5));
     let word = |n: u128| format!("{n:064x}");
     let address = |a: &[u8;20]| format!("{:0>64}", hex::encode(a));
     let (token, escrow) = if token_order {
@@ -357,7 +364,7 @@ fn round_trip(token_order: bool) {
     let leaf = H.keccak256(&settle[escrow::FUND_CALL..]);
     let block = &emit(leaf)["records"]["batches"][0];
     let opening = Opening {
-        seq: 42, bank_hash: bytes(&block["bankHash"]), anchor: bytes(&block["anchor"]), index: 0,
+        seq: slot, bank_hash: bytes(&block["bankHash"]), anchor: bytes(&block["anchor"]), index: 0,
         siblings: std::array::from_fn(|i| bytes(&block["records"][0]["siblings"][i])),
     };
     save(&orders.join("fill.json"), &order(Some(Box::new(opening))));
@@ -369,8 +376,25 @@ fn round_trip(token_order: bool) {
     wait("recipient note", || read_state()["leaves"].as_array()?.iter().any(|l| l == &cm).then_some(()));
     drop(solver);
     assert_eq!(balance(payee), before, "a solver must wait for the authority");
-    let register = [&H.keccak256(b"setAnchor(bytes32)")[..4], &bytes::<32>(&block["anchor"])].concat();
-    send(json!({"from":authority,"to":hex(&gate.address),"data":hex(&register)}));
+    let mut number = [0; 32];
+    number[24..].copy_from_slice(&slot.to_be_bytes());
+    let register = [&H.keccak256(b"setAnchor(bytes32,uint64,bytes32,bytes32)")[..4], &bytes::<32>(&block["anchor"]), &number, &bytes::<32>(&block["root"]), &bytes::<32>(&block["bankHash"])].concat();
+    let register = json!({"from":authority,"to":hex(&gate.address),"data":hex(&register)});
+    let refused = |tx: &Value| {
+        let v: Value = match ureq::post(&url).send_json(json!({"jsonrpc":"2.0","id":1,"method":"eth_call","params":[tx,"latest"]})) {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r.into_json().unwrap(),
+            Err(e) => panic!("{e}"),
+        };
+        v["error"]["message"].as_str().is_some_and(|m| m.contains("revert"))
+    };
+    // Not even the authority registers an anchor of a bank that no certificate finalized. Anybody brings the certificate.
+    assert!(refused(&register), "an anchor without a certificate");
+    let r = send(json!({"from":maker,"to":hex(&certificates.address),"data":finalize["data"]}));
+    println!("finalize: {} gas", u64::from_str_radix(&r["gasUsed"].as_str().unwrap()[2..], 16).unwrap());
+    let mut other = register.clone();
+    other["from"] = payee.clone();
+    assert!(refused(&other), "an anchor from another than the authority");
+    send(register);
     checkpoint();
     let solver = start();
     let scope = amm::scope(&m.step_chain().unwrap().instance(), &notes);

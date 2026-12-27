@@ -9,8 +9,9 @@
 // DIR has the `bundle.json` that `evm-crosschain-deploy emit DIR` writes from `DIR/setup.json` (dreggference/lean, Dreggference.Evm.CrosschainDeploy). Every address is a CREATE2
 // address of the bytes, so running this again sends only what is missing. `DIR/deployment.json` has the addresses for the page, and says whether the contracts are there.
 //
-// The private rehearsal registers each batch anchor locally. Deployment on a test chain still needs a live anchor publisher
-// before future orders can settle, so the bundle keeps `openToNewOrders` false.
+// The private rehearsal registers each batch anchor locally, after the certificate in `DIR/finalize.json` (`evm-crosschain-deploy certificate`). Deployment on a
+// test chain still needs a live anchor publisher before future orders can settle, so the bundle keeps `openToNewOrders` false. The gate takes certificates of the one
+// epoch whose voters are in `DIR/setup.json`.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,7 +28,7 @@ const FACTORY_CODE = "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffff
 /** What one transaction may take (EIP-7825). */
 export const MOST_GAS = 1 << 24, MAX_BYTES = 131_072;
 export const GAS_LIMIT = "0x" + (MOST_GAS - 1).toString(16);
-const ORDER = ["KeccakSlabPcs", "KeccakSlabVerifierJ128", "WhirOrderGate", "OrderEscrow", "ForcedInclusionInbox"];
+const ORDER = ["KeccakSlabPcs", "KeccakSlabVerifierJ128", "WhirOrderGate", "OrderEscrow", "ForcedInclusionInbox", "AlpenglowCertVerifier"];
 
 export const bytes = hex => { if (!/^0x([0-9a-f]{2})*$/.test(hex)) throw new Error(`not hex: ${String(hex).slice(0, 40)}`); return Uint8Array.from(Buffer.from(hex.slice(2), "hex")); };
 export const hex = b => "0x" + Buffer.from(b).toString("hex");
@@ -72,7 +73,7 @@ export function readBundle(dir) {
     need("0x" + keccak("0xff", FACTORY, b.salt, c.initCodeHash).slice(26) === c.address, `${c.name}: its address is not the factory's for these bytes.`);
     for (const f of c.functions) need(keccak(Buffer.from(f.signature)).slice(0, 10) === f.selector, `${f.signature}: another selector.`);
   }
-  const [pcs, verifier, gate, escrow] = b.contracts;
+  const [pcs, verifier, gate, escrow, , certificates] = b.contracts;
   // What one is built with is in its bytes, without the zeros in front.
   const has = (c, code, name, value) => need(c.built[name] === value && code.includes(value.slice(2).replace(/^(00)+/, "")), `${c.name} is not built with that ${name}.`);
   has(verifier, verifier.initCode, "pcs", pcs.address);
@@ -82,6 +83,8 @@ export function readBundle(dir) {
   const { anchorAuthority } = gate.built;
   need(bytes(anchorAuthority).length === 20 && BigInt(anchorAuthority) !== 0n, "The gate needs a nonzero anchor authority.");
   has(gate, gate.runtime, "anchorAuthority", anchorAuthority);
+  has(gate, gate.runtime, "certificates", certificates.address);
+  has(certificates, certificates.runtime, "table", certificates.built.table);
   for (const { anchor, statementsRoot } of b.records.batches) {
     need(bytes(anchor).length === 32 && BigInt(anchor) !== 0n, "Invalid batch anchor.");
     need(bytes(statementsRoot).length === 32, "Invalid statements root.");
@@ -199,7 +202,9 @@ export const admitBatch = (root, seq, anchor, e) => hex(Buffer.concat([
   bytes(keccak(Buffer.from("admitBatch(bytes32,uint64,bytes32,bytes)")).slice(0, 10)),
   bytes(root), word(seq), bytes(anchor), word(128), word(e.length), padded(e)
 ]));
-export const setAnchorData = anchor => keccak(Buffer.from("setAnchor(bytes32)")).slice(0, 10) + anchor.slice(2);
+export const setAnchorData = ({ anchor, seq, root, bankHash }) => hex(Buffer.concat([selector("setAnchor(bytes32,uint64,bytes32,bytes32)"), bytes(anchor), word(seq), bytes(root), bytes(bankHash)]));
+/** The call of `finalize()` that anybody sends before the anchor of its slot, from `evm-crosschain-deploy certificate`. */
+export const readCertificate = dir => { const at = join(dir, "finalize.json"); return existsSync(at) ? JSON.parse(readFileSync(at, "utf8")) : undefined; };
 
 /** Deploy the bundle on a private node and admit its batches there by the proofs in `dir`: what each transaction takes. */
 async function rehearse(b, dir) {
@@ -209,12 +214,19 @@ async function rehearse(b, dir) {
     for (const a of [from, anchorAuthority]) await n.rpc("anvil_setBalance", a, "0x3635c9adc5dea00000");
     const gas = await deploy(n.rpc, b, tx => n.send({ ...tx, from }));
     need(Object.keys(await deploy(n.rpc, b, () => { throw new Error("sent twice"); })).length === 0, "Running it again sends something.");
-    for (const [i, { root, seq, anchor, statementsRoot }] of b.records.batches.entries()) {
-      const at = join(dir, `records.batch${i}.j128.env`);
-      if (!existsSync(at)) { console.log(`Batch ${seq} has no proof here, so what admitting it takes is not known.`); continue; }
-      const registered = await n.send({ from: anchorAuthority, to: gate.address, value: "0x0", data: setAnchorData(anchor) });
+    const certificate = readCertificate(dir);
+    for (const [i, batch] of b.records.batches.entries()) {
+      const { root, seq, anchor, statementsRoot } = batch;
+      need(certificate?.slot === seq && certificate.bankHash === batch.bankHash, `There is no certificate of slot ${seq} here, and the gate takes no anchor without one.`);
+      checkSize(certificate.data);
+      const finalized = await n.send({ from, to: b.contracts[5].address, value: "0x0", data: certificate.data });
+      need(BigInt(finalized.status) === 1n, `The certificate of slot ${seq} is refused.`);
+      gas[`finalize ${seq}`] = Number(BigInt(finalized.gasUsed));
+      const registered = await n.send({ from: anchorAuthority, to: gate.address, value: "0x0", data: setAnchorData(batch) });
       need(BigInt(registered.status) === 1n, `The gate refuses the anchor of batch ${seq}.`);
       gas[`setAnchor ${seq}`] = Number(BigInt(registered.gasUsed));
+      const at = join(dir, `records.batch${i}.j128.env`);
+      if (!existsSync(at)) { console.log(`Batch ${seq} has no proof here, so what admitting it takes is not known.`); continue; }
       const verifier = b.contracts[1].address;
       const { front, packet } = await prepareAdmission(n.rpc, from, verifier, b.records.vkDigest, statementsRoot, readFileSync(at));
       const data = admitBatch(root, seq, anchor, packet);
@@ -232,8 +244,8 @@ async function rehearse(b, dir) {
 }
 /** What the page and an operator's file have of it. */
 export const deployment = (b, sent, more = {}) => {
-  const [pcs, verifier, gate, escrow, inbox] = b.contracts.map(c => c.address);
-  return { chainId: b.chainId, deployed: sent, escrowAddress: escrow, gateAddress: gate, inboxAddress: inbox, verifierAddress: verifier, commitmentAddress: pcs,
+  const [pcs, verifier, gate, escrow, inbox, certificates] = b.contracts.map(c => c.address);
+  return { chainId: b.chainId, deployed: sent, escrowAddress: escrow, gateAddress: gate, inboxAddress: inbox, certificatesAddress: certificates, verifierAddress: verifier, commitmentAddress: pcs,
     origin: b.origin, vaultScope: b.target, inboxGap: b.gap, openToNewOrders: b.openToNewOrders, anchorAuthority: b.contracts[2].built.anchorAuthority,
     admits: b.records.batches.map(({ seq, root, anchor }) => ({ seq, root, anchor })), ...more };
 };

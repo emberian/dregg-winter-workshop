@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One order each way through the compiled contracts, on a private local node.
 //
+//   evm-crosschain-deploy certificate REPOSITORY DIR   DIR/voters.json and DIR/finalize.json
 //   node crosschain-escrow-e2e.mjs prepare DIR      the calls, and DIR/setup.json for `evm-crosschain-deploy emit DIR`
 //   node crosschain-escrow-e2e.mjs run DIR          with DIR/bundle.json and the proof DIR/records.batch0.j128.env
 //
@@ -11,7 +12,7 @@ import assert from "node:assert/strict";
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GAS_LIMIT, MAX_BYTES, MOST_GAS, admitBatch, bytes, checkSize, deploy, hex, keccak, localNode, prepareAdmission, readBundle, setAnchorData, stageFront } from "./deploy-crosschain-escrow.mjs";
+import { GAS_LIMIT, MAX_BYTES, MOST_GAS, admitBatch, bytes, checkSize, deploy, hex, keccak, localNode, prepareAdmission, readBundle, readCertificate, setAnchorData, stageFront } from "./deploy-crosschain-escrow.mjs";
 import * as onboarding from "../web/src/evm_onboarding.ts";
 
 const DATA = fileURLToPath(new URL("../../panzk/crates/panzk-zkvm/tests/data/", import.meta.url)), CALLS = join(DATA, "evm_crosschain_calls.json");
@@ -45,10 +46,13 @@ function prepare() {
   assert.equal(readFileSync(CALLS, "utf8"), made, "the calls that Rust is held to");
   copyFileSync(CALLS, join(dir, "calls.json"));
   const c = JSON.parse(made), leaf = settle => keccak(bytes(settle).slice(394));
-  // The orders are for an escrow with this name, on Base's chain id so that the vault's rule for Base reads the inbox. The bank hash is a stand-in: no bank is looked at.
+  // The orders are for an escrow with this name, on Base's chain id so that the vault's rule for Base reads the inbox. The bank hash is that of the certified slot of
+  // Solana's mainnet, and the records are not of that bank: nothing here looks, which is why the gate has an authority.
+  const certificate = readCertificate(dir);
+  assert.ok(certificate, "evm-crosschain-deploy certificate comes first");
   const setup = { chainId: 8453, salt: hex(of(32, 0)), program: hex(PROGRAM), genesis: hex(GENESIS), vault: hex(VAULT), origin: "0x" + c.fund.slice(2 + 36, 2 + 36 + 64), gap: 12, minSlot: 1,
-    anchorAuthority: hex(of(20, 0xa4)),
-    batches: [{ seq: 1, bankHash: keccak(text("a bank of this test")), leaves: [leaf(c.settle), leaf(c.settleLate)] }] };
+    anchorAuthority: hex(of(20, 0xa4)), voters: JSON.parse(readFileSync(join(dir, "voters.json"), "utf8")),
+    batches: [{ seq: certificate.slot, bankHash: certificate.bankHash, leaves: [leaf(c.settle), leaf(c.settleLate)] }] };
   writeFileSync(join(dir, "setup.json"), JSON.stringify(setup, null, 2) + "\n");
 }
 
@@ -70,7 +74,7 @@ function header(b) {
 
 async function run() {
   const b = readBundle(dir), c = JSON.parse(readFileSync(CALLS, "utf8")), [batch] = b.records.batches;
-  const [, verifier, gate, escrow, inbox] = b.contracts, wei = BigInt(c.wei), anyone = "0x" + "a0".repeat(20), gas = {};
+  const [, verifier, gate, escrow, inbox, certificates] = b.contracts, wei = BigInt(c.wei), anyone = "0x" + "a0".repeat(20), gas = {};
   const n = await localNode(b.chainId, { timestamp: c.now });
   try {
     const { rpc } = n, balance = async a => BigInt(await rpc("eth_getBalance", a, "latest")), selector = s => keccak(text(s)).slice(0, 10);
@@ -124,7 +128,12 @@ async function run() {
     changed[changed.length - 1] ^= 1; moved[4 + 32 * 61] ^= 1;
     await refuses("settle, before the batch", anyone, escrow, c.settle);
     await refuses("admitBatch, before setAnchor", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, packet));
-    await does("setAnchor", gate.built.anchorAuthority, gate, setAnchorData(batch.anchor));
+    await refuses("setAnchor, before the certificate", gate.built.anchorAuthority, gate, setAnchorData(batch));
+    await does("finalize", anyone, certificates, readCertificate(dir).data);
+    await refuses("setAnchor, from another than the authority", anyone, gate, setAnchorData(batch));
+    await refuses("setAnchor, another bank hash", gate.built.anchorAuthority, gate, setAnchorData({ ...batch, bankHash: hex(of(32, 5)) }));
+    await refuses("setAnchor, another root", gate.built.anchorAuthority, gate, setAnchorData({ ...batch, root: hex(of(32, 5)) }));
+    await does("setAnchor", gate.built.anchorAuthority, gate, setAnchorData(batch));
     assert.equal(BigInt(await asks(gate, selector("anchored(bytes32)") + batch.anchor.slice(2))), 1n);
     await refuses("admitBatch, before stageFront", anyone, gate, admitBatch(batch.root, batch.seq, batch.anchor, packet));
     await refuses("stageFront, another statement", anyone, verifier, stageFront(b.records.vkDigest, hex(of(32, 5)), prefix, keccak(packet)));
