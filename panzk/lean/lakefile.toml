@@ -419,3 +419,8 @@ srcDir = "../../rvlift/lean"
 roots = ["RvLift.Isa.Machine", "RvLift.Isa.Instr", "RvLift.Isa.Decode",
   "RvLift.Isa.Decode16", "RvLift.Isa.Sem", "RvLift.Isa.Exec", "RvLift.Isa.StepLemmas",
   "RvLift.Run.Word", "RvLift.Run.Mem", "RvLift.Run.Machine", "RvLift.Arx.Bits"]
+
+# A registered receipt pair, for sizing the last proof before installing a circuit.
+[[lean_exe]]
+name = "ssq-relay-emit"
+root = "SsqRelayEmit"
