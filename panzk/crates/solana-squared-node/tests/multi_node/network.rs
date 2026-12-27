@@ -189,6 +189,23 @@ impl Shown {
     }
 }
 
+/// Key generation can start the parallel pool and bind its caller to one core.
+/// The test thread spawns the network and the ledger operators, which inherit
+/// that thread's CPU set. Keep it out of the pool even when cores are free.
+fn on_keygen_thread<T: Send>(generate: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| scope.spawn(generate).join().unwrap())
+}
+
+#[test]
+fn keygen_keeps_the_network_launcher_free() {
+    let launcher = std::thread::current().id();
+    // Check both sides of a dispatch even on a host too busy to reserve cores.
+    let current = || std::thread::current().id();
+    let (caller, helper) = on_keygen_thread(|| dsig_field::par::join(current, current));
+    assert_ne!(launcher, caller);
+    assert_ne!(launcher, helper);
+}
+
 impl Net {
     fn up(execution: L1ExecutionKind) -> Net {
         Self::with(|o| o.execution = execution)
@@ -210,7 +227,7 @@ impl Net {
         change(&mut options);
         // As `keygen` has it: the vault's window is no longer than its lease, and a proof takes a while.
         options.lease_slots = lease.unwrap_or_else(|| options.lease_slots.max(solana_squared_node::cli::own_lease(&options.execution, &options.producers, options.slot_len)));
-        let made = generate_cluster_configs(&options).unwrap();
+        let made = on_keygen_thread(|| generate_cluster_configs(&options)).unwrap();
         for path in made.committee.iter().chain(&made.provers).chain([&made.sequencer, &made.watchtower, &made.light_client]) {
             let c = RoleConfig::load(path).unwrap();
             RoleConfig { poll_interval_ms: 50, ..c }.save(path).unwrap();

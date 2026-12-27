@@ -470,6 +470,8 @@ ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks l1_refuses	light	-
 ssq18-l1-proof	panzk-zkvm	test:solana_squared_e2e	-	l1_checks_the_proof_of_a_hundred_actions	heavy	-	--ignored --nocapture
 ssq26-l1-claims	panzk-ledger	lib	-	solana_squared::step::l1_claims::	light	-	--nocapture
 ssq26-l1-claims	dsig-solana-wire	lib	std	wind_out:: places::	light	-	-
+ssq-launcher	solana-squared-node	test:multi_node_e2e	-	keygen_keeps_the_network_launcher_free	light	-	--exact
+ssq-launcher	solana-squared-node	test:all_protocol_journeys	-	keygen_keeps_the_network_launcher_free	light	-	--exact
 ssq-child-ledgers	panzk-ledger	lib	-	solana_squared::step::child::	light	-	-
 ssq-child-ledgers	solana-squared-node	test:multi_node_e2e	-	ledgers::	heavy	GATE_GB=64	--nocapture --test-threads=1
 ssq26-l1-claims	panzk-zkvm	test:solana_squared_e2e	-	l1_settles_claims	heavy	-	--nocapture
