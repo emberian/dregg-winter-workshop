@@ -4153,6 +4153,10 @@ mod tests {
         let mut forged = s3.history(&[[0x44; 32]], 1_000_000).unwrap();
         forged[0].nk = a;
         assert!(v.clone().spend(&[a], &forged).unwrap_err().contains("a note spent before, or its history"));
+        // So is that witness as it is, which would leave the note spent under the other's nullifier.
+        let others = s3.history(&[[0x44; 32]], 1_000_000).unwrap();
+        assert!(v.clone().spend(&[a], &others).unwrap_err().contains("a history of another nullifier"));
+        v.clone().spend(&[[0x44; 32]], &others).unwrap();
         // A stale witness from an earlier tree state is refused.
         let stale = s.history(&[[0x55; 32]], 0).unwrap();
         assert!(v.spend(&[[0x55; 32]], &stale).unwrap_err().contains("a note spent before, or its history"));
@@ -5496,5 +5500,64 @@ mod tests {
         let no_notes_st = state(&no_notes_made, s.commitment(), 10);
         let no_notes_leg = no_notes_made.leg.on_l1(&INST, &no_notes_st, profile).unwrap();
         assert_eq!(on_chain(&no_notes_leg, &no_notes_st, 1_300_000).unwrap_err(), claim_run::Refused::Rule);
+    }
+
+    /// The nullifiers' tree of the account that a leg begins with has a depth that there is, and as many leaves as fit.
+    #[test]
+    fn l1_begins_with_a_tree_of_a_depth_that_there_is() {
+        let s = Shielded::new(l1_key(4), INST, NOTES, 9);
+        let made = s.shield(vec![note(NATIVE, 5_000_000, 1).note], 0, Opening { exits: vec![], keys: vec![NOTES] }, 9).unwrap();
+        let st = state(&made, s.commitment(), 9);
+        let leg = made.leg.on_l1(&INST, &st, BinZkProfile::Everyday80).unwrap();
+        // Of the claims' account alone: the digest of what is written is compared later.
+        let begins = |depth: usize, next: u64| {
+            let mut leg = leg.clone();
+            let end = leg.account.len();
+            leg.account[end - 72..end - 64].copy_from_slice(&(depth as u64).to_le_bytes());
+            leg.account[end - 8..].copy_from_slice(&next.to_le_bytes());
+            let mut w = claims(leg.space());
+            let (h, m) = claim_run::split(slice(&mut w)).unwrap();
+            for (at, b) in leg.writes() {
+                claim_run::write(h, m, MESSAGE + at, b).unwrap();
+            }
+            on_l1::begin(h, m, &begun(&st, &leg))
+        };
+        let (least, most) = (NULLIFIER_START_DEPTH, NULLIFIER_MAX_DEPTH);
+        for (depth, next) in [(least, 1), (least, 1 << least), (most, 1 << most)] {
+            assert_eq!(begins(depth, next), Ok(()), "{depth} {next}");
+        }
+        for (depth, next) in [(least, 0), (least, (1 << least) + 1), (least - 1, 1), (most, (1 << most) + 1), (most + 1, 1)] {
+            assert_eq!(begins(depth, next), Err(claim_run::Refused::Account), "{depth} {next}");
+        }
+    }
+
+    /// A tree with no leaf left grows by a level, and at the greatest depth it takes no more nullifiers.
+    #[test]
+    fn a_full_tree_at_the_greatest_depth_takes_no_nullifier_on_l1() {
+        let owned = note(NATIVE, 5_000_000, 1);
+        let s = Shielded::new(l1_key(4), INST, NOTES, 9)
+            .shield(vec![owned.note], 0, Opening { exits: vec![], keys: vec![NOTES] }, 9)
+            .unwrap()
+            .after;
+        let spend = unproved(&s, &owned, [2, 3, 4].map(|n| note(NATIVE, 0, n).note.commitment()));
+        let made = s.renewed(spend, [1, 2, 0, 0], 9).unwrap();
+        // The account with its nullifiers' tree full at `depth`, and the first nullifier's witness for that depth, which no tree has.
+        let full = |depth: usize| {
+            let mut v = (*s.view).clone();
+            let root = *v.nullifiers.root();
+            v.nullifiers = GlobalVerifier::from_bytes(&[&(depth as u64).to_le_bytes()[..], &root, &(1u64 << depth).to_le_bytes()].concat()).unwrap();
+            let st = state(&made, v.commitment(), 9);
+            let mut leg = made.leg.on_l1(&INST, &st, BinZkProfile::Everyday80).unwrap();
+            (leg.account, leg.active) = v.l1_image();
+            leg.witness = vec![0; 2 * (108 + 100 * (depth + 1))];
+            let mut w = claims(leg.space());
+            let (h, m) = claim_run::split(slice(&mut w)).unwrap();
+            let refused = leg.run(h, m, MESSAGE, &begun(&st, &leg), &VERIFIER, 1_300_000).unwrap_err();
+            let at = MESSAGE + on_l1::places(leg.room, leg.op.len())[0] + leg.account.len() - 72;
+            (refused, u64::from_le_bytes(m[at..at + 8].try_into().unwrap()) as usize)
+        };
+        let most = NULLIFIER_MAX_DEPTH;
+        assert_eq!(full(most - 1), (claim_run::Refused::Rule, most), "it grows, and then the witness is not one");
+        assert_eq!(full(most), (claim_run::Refused::Rule, most));
     }
 }

@@ -815,6 +815,39 @@ fn fees_are_drawn_for_whoever_settles_and_no_more_than_there_are() {
     assert!(more.run().is_err(), "the program pays out a lamport that nobody paid");
 }
 
+/// The kernel, whoever makes a batch and whoever replays one each refuse a lamport more than the fees are, a lamport more than the vault has, and an exit more than
+/// a settlement records.
+#[test]
+fn a_draw_is_of_the_fees_and_of_the_vault_and_fits_the_settlement() {
+    use crate::solana_squared::{Refused, net};
+    use dsig_solana_wire::bridge_vault::MAX_EXITS;
+    let of = |fees, vault| Ledger { fees, vault, ..ledger() };
+    let kernel = |l: &Ledger, n| with_entries(l.inbox, &[], &[], |cfg| kernel_of(l).apply(cfg, &Sigs, &Action::Draw(n))).map(|s| (s.fees, net(&s.vault, NATIVE)));
+    let made = |l: &Ledger, n| {
+        let mut b = Batch::new(INST, l);
+        b.draw(n).map(|()| (b.ledger().fees, i128::from(b.ledger().vault)))
+    };
+    // The published data of a draw of all the fees, but that it says `n`.
+    let replayed = |l: &Ledger, n: u64| {
+        let mut b = Batch::new(INST, l);
+        b.draw(l.fees.min(l.vault)).unwrap();
+        let at = item_at(&b, 21);
+        b.tape[at] = n;
+        let mut after = l.clone();
+        after.replay(&b.published()).map(|()| (after.fees, i128::from(after.vault)))
+    };
+    let (fees_least, vault_least) = (of(500, 1_000), of(500, 100));
+    assert_eq!((kernel(&fees_least, 500), kernel(&vault_least, 100)), (Ok((0, 500)), Ok((400, 0))));
+    assert_eq!((kernel(&fees_least, 501), kernel(&vault_least, 101)), (Err(Refused::Amount), Err(Refused::Vault)));
+    for draw in [&made as &dyn Fn(&Ledger, u64) -> Result<(u64, i128), StepError>, &replayed] {
+        assert_eq!((draw(&fees_least, 500).unwrap(), draw(&vault_least, 100).unwrap()), ((0, 500), (400, 0)));
+        assert!(draw(&fees_least, 501).is_err() && draw(&vault_least, 101).is_err());
+    }
+    let mut b = Batch::new(INST, &of(1_000_000, 1_000_000));
+    (0..MAX_EXITS).for_each(|_| b.draw(1).unwrap());
+    assert!(b.draw(1).is_err());
+}
+
 /// The last inbox entry can be taken exactly once. A rejected return must not append even part of its item.
 #[test]
 fn taking_the_last_entry_never_wraps_the_inbox() {
