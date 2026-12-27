@@ -366,3 +366,6 @@ mod tests;
 
 #[path = "l1_da.rs"]
 mod recovered;
+
+#[path = "l1_program_escape.rs"]
+pub mod program;

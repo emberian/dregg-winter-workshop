@@ -28,13 +28,16 @@ use dsig_solana_wire::keccak::HostKeccak256;
 use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
+use panzk_zkvm::solana_squared::evidence::StepChain;
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow};
 use panzk_zkvm::solana_squared::shielded_amm::Shielded;
+use panzk_zkvm::solana_squared::step::child::Code;
 use panzk_zkvm::solana_squared::step::claims::key_of;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::{Ledger, Root, narrow};
 use serde_json::{Value, json};
 
+use crate::below::{self, Below};
 use crate::book::{Held, PoolEnv, accounts_of, address_of, flows_of, unhex};
 use crate::config::{NetworkManifest, decode_hex_exact};
 use crate::core::{Headed, unpacked_walk, vault_json};
@@ -215,6 +218,12 @@ struct Follower {
     /// The history of the account of private notes, where the network has one ([`crate::note_history`]).
     notes: Kept,
     pool: Option<(PoolEnv, Root)>,
+    /// The network's step chain and code for ledgers inside this one (`GET /ledger/<account>/…`).
+    of: StepChain,
+    below_code: Option<Code>,
+    /// Verified child-ledger states keyed by `(outer_account, committed_root)`, kept across unsettled
+    /// batches so a freeze rollback to an earlier L1-settled batch still serves the settled child state.
+    below: BTreeMap<(Root, Root), Arc<below::Kept>>,
     /// Solana's vault was last seen to have the state that the batches before this one make.
     agreed: u64,
     /// The number that the ledger on the disk is of.
@@ -235,6 +244,59 @@ struct Follower {
 const STEPS: &str = "steps";
 const LEDGER: &str = "ledger";
 const NOTES: &str = "notes";
+const BELOW: &str = "below";
+const BELOW_ROOTS_MAGIC: &[u8; 6] = b"BLWR01";
+
+fn write_below_roots(w: &mut BinWriter, map: &BTreeMap<(Root, Root), Arc<below::Kept>>) {
+    w.fixed(BELOW_ROOTS_MAGIC);
+    w.u32(map.len() as u32);
+    for ((k, root), kept) in map {
+        w.root(k);
+        w.root(root);
+        kept.write(w);
+    }
+}
+
+fn read_below_roots(r: &mut BinReader<'_>) -> Option<BTreeMap<(Root, Root), Arc<below::Kept>>> {
+    if r.fixed::<6>()? != *BELOW_ROOTS_MAGIC {
+        return None;
+    }
+    (0..r.u32()?)
+        .map(|_| Some(((r.root()?, r.root()?), Arc::new(below::Kept::read(r)?))))
+        .collect()
+}
+
+/// Verify that every child ledger in `below` (recursively) matches the account commitment in `parent`.
+fn verify_below_tree(parent: &Ledger, below: &Below, code: &Code) -> Result<(), String> {
+    let vk = code.digest();
+    for (child_key, kept) in below {
+        let a = parent
+            .get(child_key)
+            .and_then(|a| a.as_vk())
+            .filter(|v| v.vk == vk)
+            .ok_or_else(|| "a child ledger that the ledger above does not have".to_string())?;
+        let want = narrow(&a.commitment).ok_or_else(|| "a child ledger with a wide commitment".to_string())?;
+        if kept.ledger.root() != want {
+            return Err("a child ledger whose root is not what the ledger above commits to".into());
+        }
+        verify_below_tree(&kept.ledger, &kept.below, code)?;
+    }
+    Ok(())
+}
+
+/// Whether every non-empty child ledger account inside `ledger` is already cached with its committed root.
+fn below_complete(ledger: &Ledger, below: &Below, code: &Code) -> bool {
+    let vk = code.digest();
+    let empty = Ledger::default().root();
+    ledger.accounts().all(|(k, a)| {
+        let Some(v) = a.as_vk().filter(|v| v.vk == vk) else { return true };
+        let Some(want) = narrow(&v.commitment) else { return true };
+        if want == empty {
+            return true;
+        }
+        below.get(k).is_some_and(|sub| sub.ledger.root() == want && below_complete(&sub.ledger, &sub.below, code))
+    })
+}
 
 fn disk(e: std::io::Error) -> String {
     format!("this follower's disk: {e}")
@@ -253,8 +315,24 @@ impl Follower {
         // It goes by no step book, so the name of the ledger is the manifest's.
         let named: [u8; 32] = decode_hex_exact("step_instance_hex", &m.step_instance_hex)?;
         let pool = PoolEnv::of(&m)?.map(|p| (p, dsig_solana_wire::claim_run::dg(&named)));
+        let of = m.step_chain()?;
+        let below_code = m.execution.tree()?.map(|tree| Code { tree });
         let notes = marks.get(NOTES).ok().flatten().and_then(|b| Kept::from_bytes(&b)).unwrap_or_default();
-        let mut f = Follower { m, anchor, steps, sure: 0, batches, marks, at, notes, pool, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
+        let mut below = marks
+            .get(BELOW)
+            .ok()
+            .flatten()
+            .and_then(|b| {
+                let mut r = BinReader::new(&b);
+                read_below_roots(&mut r).filter(|_| r.is_empty())
+            })
+            .unwrap_or_default();
+        if let Some(code) = &below_code {
+            below.retain(|(_, root), kept| {
+                kept.ledger.root() == *root && verify_below_tree(&kept.ledger, &kept.below, code).is_ok()
+            });
+        }
+        let mut f = Follower { m, anchor, steps, sure: 0, batches, marks, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
         f.reload(u64::MAX)?;
         Ok(f)
     }
@@ -471,6 +549,9 @@ impl Follower {
             if frozen && self.at.next > n {
                 self.reload(n)?;
             }
+            if self.at.next == n {
+                self.prune_below_settled()?;
+            }
             if frozen && self.at.next == n && self.pool.is_some() && self.notes.before(n) != Some(n) && !std::mem::replace(&mut self.back, true) {
                 self.notes_back().unwrap_or_else(|e| eprintln!("the notes' history before batch {n} is not to be made of the batches here: {e}"));
             }
@@ -576,6 +657,97 @@ impl Follower {
         self.notes.told(self.at.next, had).map(|t| t.json()).ok_or_else(none)
     }
 
+    fn save_below(&mut self) -> Result<(), String> {
+        let mut w = BinWriter::new();
+        write_below_roots(&mut w, &self.below);
+        self.marks.put(BELOW, &w.finish()).map_err(disk)
+    }
+
+    /// Drop child-ledger states whose `(account, committed_root)` is no longer committed once
+    /// Solana has settled at `self.at.next` (never before, so a freeze rollback preserves them).
+    fn prune_below_settled(&mut self) -> Result<(), String> {
+        let Some(code) = &self.below_code else {
+            return Ok(());
+        };
+        let before = self.below.len();
+        let vk = code.digest();
+        let ledger = &self.at.ledger;
+        self.below.retain(|(k, root), kept| {
+            ledger
+                .get(k)
+                .and_then(|a| a.as_vk())
+                .filter(|v| v.vk == vk)
+                .and_then(|v| narrow(&v.commitment))
+                .is_some_and(|want| want == *root && kept.ledger.root() == want && verify_below_tree(&kept.ledger, &kept.below, code).is_ok())
+        });
+        if self.below.len() != before {
+            self.save_below()?;
+        }
+        Ok(())
+    }
+
+    /// View of cached child ledgers matching the current `self.at.ledger` commitments.
+    fn below_view(&self, code: &Code) -> Below {
+        let vk = code.digest();
+        self.at
+            .ledger
+            .accounts()
+            .filter_map(|(k, a)| {
+                let v = a.as_vk().filter(|v| v.vk == vk)?;
+                let want = narrow(&v.commitment)?;
+                self.below.get(&(*k, want)).map(|kept| (*k, Arc::clone(kept)))
+            })
+            .collect()
+    }
+
+    /// Child ledger accounts in `self.at.ledger` whose verified state (or a nested child's) is missing.
+    fn lacks_below(&self) -> Vec<Root> {
+        let Some(code) = &self.below_code else { return Vec::new() };
+        let vk = code.digest();
+        let empty = Ledger::default().root();
+        self.at
+            .ledger
+            .accounts()
+            .filter_map(|(k, a)| {
+                let v = a.as_vk().filter(|v| v.vk == vk)?;
+                let want = narrow(&v.commitment)?;
+                if want == empty {
+                    return None;
+                }
+                let ok = self.below.get(&(*k, want)).is_some_and(|kept| kept.ledger.root() == want && below_complete(&kept.ledger, &kept.below, code));
+                (!ok).then_some(*k)
+            })
+            .collect()
+    }
+
+    /// Take the child ledger state `told` for account `k` if it cryptographically matches `self.at.ledger`'s commitment.
+    /// Keeps earlier `(k, old_root)` states until Solana settles past them (`prune_below_settled`).
+    fn take_below(&mut self, k: Root, told: Value) -> Result<bool, String> {
+        let Some(code) = self.below_code else { return Ok(false) };
+        let Some(a) = self.at.ledger.get(&k).and_then(|a| a.as_vk()).filter(|v| v.vk == code.digest()) else {
+            return Ok(false);
+        };
+        let want = narrow(&a.commitment).ok_or("the ledger account has a wide commitment")?;
+        let kept = below::of_told(&told)?;
+        if kept.ledger.root() != want {
+            return Err("is of another batch than this follower's".into());
+        }
+        verify_below_tree(&kept.ledger, &kept.below, &code)?;
+        if !below_complete(&kept.ledger, &kept.below, &code) {
+            return Err("it left out a nested child ledger".into());
+        }
+        self.below.insert((k, want), Arc::new(kept));
+        self.save_below()?;
+        Ok(true)
+    }
+
+    /// Serve `GET /ledger/<outer>[/<inner>…]` from verified child ledgers kept on disk for `self.at.ledger`.
+    fn ledger_below(&self, path: &[Root]) -> Result<Value, String> {
+        let code = self.below_code.as_ref().ok_or("this network has no ledgers inside it")?;
+        let view = self.below_view(code);
+        Ok(below::Kept::find(&self.at.ledger, &view, &self.of, code, path)?.json(code))
+    }
+
     fn batch(&self, seq: u64) -> Result<Value, String> {
         let b = self.kept(seq).ok_or_else(|| format!("no batch {seq} here"))?;
         let settled = self.l1.as_ref().is_some_and(|(l, _)| l.seq > seq);
@@ -587,7 +759,7 @@ impl Follower {
         let settled = Some(&self.at.ledger).filter(|_| l1.is_some_and(|l| l.seq == self.at.next));
         json!({
             "role": "follower", "certified_seq": self.at.next.checked_sub(1), "l1_seq": l1.map(|l| l.seq), "l1_slot": l1.map(|l| l.slot), "agreed_seq": self.agreed,
-            "notes_seq": self.notes.seq(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
+            "notes_seq": self.notes.seq(), "below_count": self.below.len(), "shows_settled": l1.is_some_and(|l| l.seq <= self.at.next), "behind": self.behind(),
             "vault": l1.map(|l| vault_json(l, l.slot, settled)),
             "l1": { "answered_ms_ago": self.l1.as_ref().map(|(_, t)| t.elapsed().as_millis() as u64), "patience_ms": SILENT.as_millis() as u64, "error": self.l1_trouble },
             "sources": self.sources.iter().map(|s| json!({ "url": s.url, "trouble": s.trouble, "gave_wrong": s.lied })).collect::<Vec<_>>(),
@@ -755,6 +927,7 @@ impl Shared {
                 }
                 // The history of the notes after this batch, before the server has gone on: it tells the last one alone, and the vault may freeze in any of them.
                 self.notes();
+                self.below();
                 continue;
             }
             let (i, first) = self.order().swap_remove(0);
@@ -796,6 +969,22 @@ impl Shared {
     fn alone(&self) -> bool {
         let f = self.lock();
         f.l1.as_ref().is_none_or(|(l, _)| !l.frozen) && f.sources.iter().all(|s| s.silent)
+    }
+
+    /// Ask a server for the verified states of any child ledgers (`GET /ledger/<outer>`) missing here.
+    fn below(&self) {
+        let missing = self.lock().lacks_below();
+        for k in missing {
+            let hex_k = hex::encode(address_of(&k));
+            for (_, url) in self.order() {
+                let Ok(Said::Got(v)) = get(&self.agent, &format!("{url}/ledger/{hex_k}")) else { continue };
+                let mut f = self.lock();
+                match f.take_below(k, v) {
+                    Ok(_) => break,
+                    Err(e) => eprintln!("{url}: child ledger {hex_k}: {e}"),
+                }
+            }
+        }
     }
 
     /// Look at Solana, and then for what is new.
@@ -842,6 +1031,7 @@ impl Shared {
             }
         }
         self.notes();
+        self.below();
     }
 
     fn answer(&self, path: &str, query: Option<&str>) -> Result<Value, (StatusCode, String)> {
@@ -856,6 +1046,18 @@ impl Shared {
             _ => {
                 if let Some(n) = path.strip_prefix("/light/batch/") {
                     return f.batch(n.parse().map_err(|_| no("a batch's number".into()))?).map_err(no);
+                }
+                if let Some(p) = path.strip_prefix("/ledger/") {
+                    let segs: Vec<&str> = p.split('/').collect();
+                    if segs.is_empty() || segs.len() > dsig_solana_wire::wind_out::MAX_WAY {
+                        return Err((StatusCode::NOT_FOUND, "no such thing here".into()));
+                    }
+                    let way: Vec<Root> = segs
+                        .into_iter()
+                        .map(|seg| decode_hex_exact::<32>("a ledger", seg).map(|b| key_of(&b)))
+                        .collect::<Result<_, _>>()
+                        .map_err(no)?;
+                    return f.ledger_below(&way).map_err(no);
                 }
                 let key = path.strip_prefix("/light/account/").ok_or((StatusCode::NOT_FOUND, "no such thing here".to_string()))?;
                 let key: [u8; 32] = decode_hex_exact("an account", key).map_err(no)?;
@@ -885,6 +1087,13 @@ pub fn asked(path: &str) -> bool {
     matches!(path, "/status" | "/ready" | "/manifest" | "/network" | "/light/notes")
         || path.strip_prefix("/light/batch/").is_some_and(|n| matches!(n.len(), 1..=19) && n.bytes().all(|c| c.is_ascii_digit()))
         || path.strip_prefix("/light/account/").is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        || path.strip_prefix("/ledger/").is_some_and(|p| {
+            let mut n = 0usize;
+            p.split('/').all(|k| {
+                n += 1;
+                n <= dsig_solana_wire::wind_out::MAX_WAY && k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())
+            }) && n >= 1
+        })
 }
 
 /// The manifest that this follower goes by: the one in its directory, once it has one, whatever the servers say later.

@@ -451,3 +451,148 @@ fn who_leaves_waits_until_the_follower_has_seen_the_end() {
     assert_eq!(asked(vec![ended]), 1);
     assert_eq!(asked(vec![r#"{"ok":{"role":"light-client","vault":{"frozen":false}}}"#]), 1);
 }
+
+#[test]
+fn asked_accepts_ledger_paths_up_to_max_way_only() {
+    let h = "a1".repeat(32);
+    assert!(asked(&format!("/ledger/{h}")));
+    assert!(asked(&format!("/ledger/{h}/{h}")));
+    assert!(asked(&format!("/ledger/{h}/{h}/{h}")));
+    assert!(!asked("/ledger/"));
+    assert!(!asked(&format!("/ledger/{h}/{h}/{h}/{h}")));
+    assert!(!asked("/ledger/nothex"));
+    assert!(!asked(&format!("/ledger/{}", "a1".repeat(31))));
+}
+
+#[test]
+fn verify_below_tree_and_take_below_enforce_parent_commitments_and_persist() {
+    use panzk_zkvm::solana_squared::{Account, VkAccount, step::wide};
+    let w = World::new(&[]);
+    let code = Code { tree: [0x42; 4] };
+    let vk = code.digest();
+    let child_k: Root = [0x11, 2, 3, 4];
+    let grand_k: Root = [0x22, 5, 6, 7];
+    let alice_k: Root = [0x33, 8, 9, 10];
+    let alice_vk = wide(&[0x44; 4]);
+
+    let grand_ledger = Ledger::genesis(
+        vec![(alice_k, Account::Vk(VkAccount { vk: alice_vk, floor: None, commitment: wide(&[1; 4]), nonce: 0, port: vec![] }))],
+        &[],
+    ).unwrap();
+    let grand_kept = below::Kept { batches: 1, ledger: grand_ledger, below: BTreeMap::new() };
+    let child_ledger = Ledger::genesis(
+        vec![(grand_k, Account::Vk(VkAccount { vk, floor: None, commitment: wide(&grand_kept.ledger.root()), nonce: 1, port: vec![] }))],
+        &[],
+    ).unwrap();
+    let mut child_below = BTreeMap::new();
+    child_below.insert(grand_k, Arc::new(grand_kept.clone()));
+    let child_kept = below::Kept { batches: 1, ledger: child_ledger, below: child_below };
+    let parent_ledger = Ledger::genesis(
+        vec![(child_k, Account::Vk(VkAccount { vk, floor: None, commitment: wide(&child_kept.ledger.root()), nonce: 1, port: vec![] }))],
+        &[],
+    ).unwrap();
+
+    let mut top = BTreeMap::new();
+    top.insert(child_k, Arc::new(child_kept.clone()));
+    verify_below_tree(&parent_ledger, &top, &code).expect("honest nested tree must verify");
+    assert!(below_complete(&parent_ledger, &top, &code));
+
+    let mut incomplete_child = child_kept.clone();
+    incomplete_child.below.clear();
+    let mut top_incomplete = BTreeMap::new();
+    top_incomplete.insert(child_k, Arc::new(incomplete_child.clone()));
+    assert!(!below_complete(&parent_ledger, &top_incomplete, &code));
+
+    let mut forged_grand = grand_kept.clone();
+    forged_grand.ledger = Ledger::default();
+    let mut bad_child = child_kept.clone();
+    bad_child.below.insert(grand_k, Arc::new(forged_grand));
+    let mut top_bad = BTreeMap::new();
+    top_bad.insert(child_k, Arc::new(bad_child.clone()));
+    assert!(verify_below_tree(&parent_ledger, &top_bad, &code).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Follower::open(dir.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
+    f.below_code = Some(code);
+    f.at.ledger = parent_ledger;
+    assert_eq!(f.lacks_below(), vec![child_k]);
+
+    let honest_told = below::Kept::find(&f.at.ledger, &top, &f.of, &code, &[child_k]).unwrap().json(&code);
+    let incomplete_told = below::Kept::find(&f.at.ledger, &top_incomplete, &f.of, &code, &[child_k]).unwrap().json(&code);
+    assert!(f.take_below(child_k, incomplete_told).is_err(), "omitted grandchild must be rejected");
+    let bad_told = below::Kept::find(&f.at.ledger, &top_bad, &f.of, &code, &[child_k]).unwrap().json(&code);
+    assert!(f.take_below(child_k, bad_told).is_err(), "forged grandchild must be rejected");
+    let mut wrong_outer = honest_told.clone();
+    wrong_outer["commitment"] = json!(hex::encode([0xFFu8; 50]));
+    assert!(f.take_below(child_k, wrong_outer).is_err(), "mismatched commitment must be rejected");
+
+    assert_eq!(f.take_below(child_k, honest_told).unwrap(), true);
+    assert!(f.lacks_below().is_empty());
+    let served_outer = f.ledger_below(&[child_k]).unwrap();
+    let served_inner = f.ledger_below(&[child_k, grand_k]).unwrap();
+    assert_eq!(below::of_told(&served_outer).unwrap().ledger.root(), child_kept.ledger.root());
+    assert_eq!(below::of_told(&served_inner).unwrap().ledger.root(), grand_kept.ledger.root());
+}
+
+#[test]
+fn freeze_with_unsettled_tail_preserves_settled_child_state_and_reloads_from_disk() {
+    use panzk_zkvm::solana_squared::{Account, VkAccount, step::wide};
+    let w = World::new(&[]);
+    let code = Code { tree: [0x42; 4] };
+    let vk = code.digest();
+    let child_k: Root = [0x15, 2, 3, 4];
+    let alice_k: Root = [0x35, 8, 9, 10];
+    let alice_vk = wide(&[0x45; 4]);
+
+    // Child state A (at L1-settled batch n) and child state B (at certified-unsettled batch n+1).
+    let child_a_ledger = Ledger::genesis(
+        vec![(alice_k, Account::Vk(VkAccount { vk: alice_vk, floor: None, commitment: wide(&[1; 4]), nonce: 0, port: vec![] }))],
+        &[],
+    ).unwrap();
+    let child_a = below::Kept { batches: 1, ledger: child_a_ledger, below: BTreeMap::new() };
+    let parent_n = Ledger::genesis(
+        vec![(child_k, Account::Vk(VkAccount { vk, floor: None, commitment: wide(&child_a.ledger.root()), nonce: 1, port: vec![] }))],
+        &[],
+    ).unwrap();
+
+    let child_b_ledger = Ledger::genesis(
+        vec![(alice_k, Account::Vk(VkAccount { vk: alice_vk, floor: None, commitment: wide(&[2; 4]), nonce: 1, port: vec![] }))],
+        &[],
+    ).unwrap();
+    let child_b = below::Kept { batches: 2, ledger: child_b_ledger, below: BTreeMap::new() };
+    let parent_n1 = Ledger::genesis(
+        vec![(child_k, Account::Vk(VkAccount { vk, floor: None, commitment: wide(&child_b.ledger.root()), nonce: 2, port: vec![] }))],
+        &[],
+    ).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Follower::open(dir.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
+    f.below_code = Some(code);
+
+    // Take state A at batch n, then advance to unsettled batch n+1 and take state B.
+    f.at.ledger = parent_n.clone();
+    let mut view_a = BTreeMap::new();
+    view_a.insert(child_k, Arc::new(child_a.clone()));
+    let told_a = below::Kept::find(&f.at.ledger, &view_a, &f.of, &code, &[child_k]).unwrap().json(&code);
+    assert_eq!(f.take_below(child_k, told_a).unwrap(), true);
+
+    f.at.ledger = parent_n1.clone();
+    let mut view_b = BTreeMap::new();
+    view_b.insert(child_k, Arc::new(child_b.clone()));
+    let told_b = below::Kept::find(&f.at.ledger, &view_b, &f.of, &code, &[child_k]).unwrap().json(&code);
+    assert_eq!(f.take_below(child_k, told_b).unwrap(), true);
+    assert_eq!(f.below.len(), 2, "both settled A and unsettled B must be retained before L1 settles n+1");
+
+    // Reopen Follower from disk to verify BLWR01 persistence survives restart!
+    drop(f);
+    let mut f2 = Follower::open(dir.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
+    f2.below_code = Some(code);
+    assert_eq!(f2.below.len(), 2, "both A and B must reload from disk");
+
+    // Simulate vault freeze at batch n: parent rolls back to `parent_n`, then prunes obsolete B.
+    f2.at.ledger = parent_n;
+    f2.prune_below_settled().unwrap();
+    assert_eq!(f2.below.len(), 1, "unsettled B must be pruned once frozen at n");
+    let served = f2.ledger_below(&[child_k]).unwrap();
+    assert_eq!(below::of_told(&served).unwrap().ledger.root(), child_a.ledger.root(), "GET /ledger/<child> must serve batch n state A after freeze rollback!");
+}

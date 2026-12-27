@@ -41,6 +41,8 @@ pub mod hash_tick;
 pub(crate) mod shares;
 #[path = "ops_leaving.rs"]
 pub(crate) mod leaving;
+#[path = "ops_program_escape.rs"]
+mod program_escape;
 
 #[derive(Debug, Subcommand)]
 pub enum Ops {
@@ -213,6 +215,14 @@ pub enum Ops {
         /// <the account of the finished check>}`. For legs without `checked` it says what a proof has to be of, and does no more.
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["signer_key", "one_time_key", "recovery_code", "notes", "partition", "right", "share"])]
         legs: Option<PathBuf>,
+        /// Universal frozen-vault escape for any `boundKey` program, venue, hall, contract, agent,
+        /// or LP-tracked pool: a JSON descriptor pointing to a finished `wired_decider.so` `BoundLegStatement`
+        /// receipt (`bound_receipt`, optional `nonce` for voucher crash-recovery), `names_hex`, `terms_hex`,
+        /// `asset`, optional bridged SPL `(mint, decimals, reg_opening_hex)`, `l1_slot`, `tx_salt_hex`,
+        /// optional `vk_path`, and optional `holder_address` (Mode 1 `--signer-key` or Mode 2
+        /// `--one-time-key` / `--recovery-code`). Note: no standalone CLI prover for `BoundLegBook` is wired yet.
+        #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "partition", "right", "share", "treasury", "legs", "program_key", "spl_account", "home_below", "below", "below_state", "flow_order", "number", "step", "leaves"])]
+        program: Option<PathBuf>,
         /// The lamports that a treasury releases in all (default: what it has). The vault pays an account once: the rest stays in it for good.
         #[arg(long, requires = "treasury")]
         lamports: Option<u64>,
@@ -509,6 +519,19 @@ pub fn run(ops: Ops) -> Result<(), String> {
             }
             println!("{amount} lamports paid from the cleared order");
             Ok(())
+        }
+        Ops::Escape { by, address: at, to, program: Some(spec), signer_key, one_time_key, recovery_code, from, kept, .. } => {
+            program_escape::escape(
+                &by,
+                at.ok_or("--address")?,
+                to.ok_or("--to")?,
+                &spec,
+                signer_key.as_deref(),
+                one_time_key.as_deref(),
+                recovery_code.as_deref(),
+                from,
+                kept.as_deref(),
+            )
         }
         Ops::Escape { by, notes: true, to, recovery_code, from, stripe_peer, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from, &stripe_peer),
         Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, program_key, spl_account, home_below, treasury, legs, lamports, step, leaves, notes: false, stripe_peer, flow_order: None, .. } => {
