@@ -40,7 +40,11 @@ case "$1" in
       cd "$root"
       SSQ_COMMIT="$SOURCE_COMMIT" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
         cargo build --locked --release -p solana-squared-node --bin solana-squared
-      cp "$CARGO_TARGET_DIR/release/solana-squared" "$SOLANA_SQUARED_BIN"
+      # The other gate of this stage may be running the copy, which a write cannot open ("Text file busy"): a new one takes its name.
+      if ! cmp -s "$CARGO_TARGET_DIR/release/solana-squared" "$SOLANA_SQUARED_BIN"; then
+        cp "$CARGO_TARGET_DIR/release/solana-squared" "$SOLANA_SQUARED_BIN.new"
+        mv -f "$SOLANA_SQUARED_BIN.new" "$SOLANA_SQUARED_BIN"
+      fi
     ) 9>"$CARGO_TARGET_DIR/node.lock"
     if [[ "$1" == scripts/stranger-proof-trade-walk.mjs ]]; then
       exec node "$root/scripts/browser-network.mjs" --markets --faulty-l1 node "$1"
