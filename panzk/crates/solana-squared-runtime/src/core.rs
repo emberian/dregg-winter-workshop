@@ -46,6 +46,7 @@ mod slot_windows;
 mod states;
 pub(crate) mod venue_modes;
 mod voter;
+mod wish;
 
 pub use roots::Task;
 
@@ -658,7 +659,7 @@ struct Needs {
 enum Reading {
     Good(Needs),
     /// `times`: how often it was tried, each time after a longer while.
-    Not { by: (u64, usize, u64), ms: u64, times: u32 },
+    Not { by: (u64, usize, u64, u64), ms: u64, times: u32 },
 }
 
 
@@ -852,12 +853,18 @@ impl Common {
     /// Where the members vote for stake: what the votes for the next number weigh. It is what the stakers' signatures of its block will, so the lock and the certificate are of one
     /// table (Lean `Finality.one_lock`, `signers_agree`). The seats that have the keys of slot encryption are of the first table: orders are sealed to them as long as
     /// they open for every quorum of this one and for no third.
-    fn weigh(&mut self) {
-        let Some(k) = &self.chain else { return };
+    fn weigh(&mut self) -> Result<(), String> {
+        let Some(k) = &self.chain else { return Ok(()) };
+        let sights_changed = self.weighed.is_some_and(|w| w.3 != k.sights());
+        if sights_changed {
+            self.chain.as_mut().unwrap().redoubt_unlocked()?;
+            self.read.clear();
+        }
+        let Some(k) = &self.chain else { return Ok(()) };
         let (seq, table) = (k.next_seq(), |h: &SlotHeader| drawn_with(epoch_of(h.summary.global_slot)));
         let at = (seq, k.floor(), k.tip().root(), k.sights());
         if self.weighed.as_ref() == Some(&at) {
-            return;
+            return Ok(());
         }
         // One block more, or another chain: then all numbers again, for the locks that this node is shown of the last ones.
         let goes_on = self.weighed.as_ref().is_some_and(|w| w.0 + 1 == seq && w.1 == k.floor() && w.3 == k.sights() && k.header_before(w.0).is_ok_and(|h| h.root() == w.2));
@@ -878,6 +885,7 @@ impl Common {
             self.com.weigh(n, w);
         }
         self.weighed = Some(at);
+        Ok(())
     }
 
     /// Give the book whose stake counts for how much, as this node sees it on L1 now: when it has looked, and not with every message.
@@ -1405,9 +1413,9 @@ impl Common {
         if self.bodies.is_none() {
             out.extend(unshown.iter().filter_map(|d| self.ask_body(d, Some(from))));
         }
-        self.weigh();
+        self.weigh()?;
         out.extend(self.check_bodies(Some(from)));
-        self.weigh();
+        self.weigh()?;
         match wrong {
             Some(e) if out.is_empty() => Err(e),
             _ => Ok(out),
@@ -1495,9 +1503,47 @@ impl Common {
         committee::check_unopened(&mut self.env, &pre, &public).map(Some)
     }
 
-    /// What the reading of a batch goes by besides the batch, and that may be another later: the newest state, the tickets, and the committee's epoch.
-    fn reads_by(&self) -> (u64, usize, u64) {
-        (self.newest().seq, self.tickets.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize), self.com.roster.epoch)
+    /// What the reading of a batch goes by besides the batch, and that may be another later: the newest state, the tickets, the committee's epoch, and L1 conviction weights (`sights`).
+    fn reads_by(&self) -> (u64, usize, u64, u64) {
+        (self.newest().seq, self.tickets.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize), self.com.roster.epoch, self.chain.as_ref().map_or(0, Chain::sights))
+    }
+
+    /// Whether `plan` opens for every stake quorum at `seq` and stays shut
+    /// against any third. When `allow_before` is true (a block already
+    /// prevoted by a certified quorum before a conviction moved `sights`),
+    /// also accept `plan` if it held under a pre-conviction table in
+    /// `Weights::before`, matching `Weights::was_reached` on the polka.
+    pub(super) fn check_ticket_plan(&self, seq: u64, plan: &panzk_zkvm::solana_squared::slot_encrypt::ticket_lease::TicketPlan, allow_before: bool) -> Result<(), String> {
+        if let Some(w) = self.weighed_then(seq) {
+            let ok = |of: &[u64], total: u64| {
+                let seats = (0..of.len()).map(|i| u32::from(plan.columns.contains(&i))).collect();
+                let rule = slots::Seating { seats, threshold: plan.threshold as u32 };
+                rule.opens(of, total) && rule.shut(of, total)
+            };
+            if !ok(&w.of, w.total) && !(allow_before && w.before.iter().any(|(total, of)| ok(of, *total))) {
+                return Err("ticket not openable by every current stake quorum".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `e`'s ticket plan (when it has one) opens for every stake quorum at `seq`.
+    pub(super) fn check_envelope_openable(&self, seq: u64, e: &panzk_zkvm::solana_squared::slot_encrypt::SingleUseTicketEnvelope, allow_before: bool) -> Result<(), String> {
+        if let Some((plan, _)) = self.tickets.as_ref().and_then(|t| t.opening(e)) {
+            self.check_ticket_plan(seq, &plan, allow_before)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `slab`'s active seats currently produce a valid ticket plan openable at `seq`.
+    pub(super) fn slab_openable(&self, seq: u64, slab: u32) -> Result<(), String> {
+        let Some(t) = &self.tickets else { return Ok(()) };
+        let Some(s) = t.slab_of(slab) else { return Err("no such slab of tickets in this network".into()) };
+        let seats: Vec<usize> = t.seats(slab).collect();
+        let plan = panzk_zkvm::solana_squared::slot_encrypt::ticket_lease::TicketPlan::of(
+            s.roots.len(), s.threshold as usize, t.stakes_of(s), seats,
+        ).ok_or("ticket not openable by every current stake quorum")?;
+        self.check_ticket_plan(seq, &plan, false)
     }
 
     /// Whether `body` is the batch of the block `b`, which goes on from the last locked one, and one that the members may vote for. Once it is locked it is too late.
@@ -1528,6 +1574,10 @@ impl Common {
         // Nothing in it is open, and what it has sealed is a set that the members would open ([`crate::inputs`]). A member looks at it once more with its own log and state before it votes.
         let of = sealed_part(&self.env, self.tickets.as_deref(), b.seq, &said, &body.public)?;
         check_columns(self.tickets.as_deref(), &of, &body.shows)?;
+        let allow_before = self.chain.as_ref().is_some_and(|k| k.on_polka_path(&b.header.root()));
+        for e in &of.envelopes {
+            self.check_envelope_openable(b.seq, e, allow_before)?;
+        }
         Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()? })
     }
 
@@ -1677,7 +1727,7 @@ impl Common {
             if self.keep_body(b).is_ok() {
                 out.retain(|e| !matches!(e, NodeEffect::Send { msg: WireMsg::FetchBody { batch_root_hex }, .. } if *batch_root_hex == root));
                 out.extend(self.check_bodies(Some(from)));
-                self.weigh();
+                self.weigh()?;
             }
         }
         // The lock after the batch: it is of the block that the batch names.
@@ -2589,7 +2639,7 @@ impl NodeCore {
         {
             c.ahead = Some(Arc::new(s.head().clone()));
         }
-        c.weigh();
+        c.weigh()?;
         match input {
             NodeIn::Tick { now_ms, l1_slot } => {
                 (c.now_ms, c.l1_slot) = (c.now_ms.max(now_ms), c.l1_slot.max(l1_slot));
@@ -2599,7 +2649,7 @@ impl NodeCore {
                 }
                 out.extend(c.follow_terms()?);
                 out.extend(c.check_bodies(None));
-                c.weigh();
+                c.weigh()?;
                 out.extend(match &mut self.of {
                     Role::Sequencer(s) => s.tick(c, wal)?,
                     Role::Committee(s) => s.tick(c, wal)?,
@@ -2636,8 +2686,11 @@ impl NodeCore {
                     && c.l1.as_ref().is_none_or(|old| old.slot != l1.slot);
                 c.custody_batch = custody_batch;
                 c.l1 = Some(l1);
+                c.weigh()?;
                 let ask = |root| [send(c.maker(c.now_ms / c.retry_ms()), WireMsg::FetchStakes { root }), to_all(BroadcastTarget::AllCommittee, WireMsg::FetchStakes { root })];
                 let mut out: Effects = lacks.into_iter().flat_map(ask).collect();
+                out.extend(c.check_bodies(None));
+                c.weigh()?;
                 if self_propose {
                     out.push(NodeEffect::SubmitL1(L1Action::SettlePending));
                 }
@@ -2747,7 +2800,7 @@ impl NodeCore {
                 let new = c.keep_body(Body::from_owned_wire(body)?)?;
                 let mut out = c.check_bodies(Some(from));
                 out.extend(c.ask_on(from).filter(|_| new));
-                c.weigh();
+                c.weigh()?;
                 self.stirred(out)
             }
             NodeIn::Net { from, msg: WireMsg::SignedStatement { signed_hex } } => {
@@ -2783,10 +2836,70 @@ impl NodeCore {
                 let out = c.take_one(from, &Common::block_of(&block_hex)?, body, Some(&lock_cert_hex))?;
                 self.stirred(out)
             }
-            NodeIn::Net { from, msg: WireMsg::ProposeBlock { number, round, block_hex, body, polka_hex } } => {
+            NodeIn::Net { from, msg: WireMsg::FetchViewPath { number, tip } } => wish::serve(c, from, number, tip),
+            NodeIn::Net { from, msg: WireMsg::ProposeBlock { number, round, block_hex, body, polka_hex, proof } } => {
                 let block = Common::block_of(&block_hex)?;
-                let mut out = c.take_one(from, &block, body, None)?;
                 let polka = polka_hex.as_deref().map(Common::lock_of).transpose()?;
+                let mut out = vec![];
+                if c.manifest.two_gear.is_some() {
+                    // An announcement of a lottery winner or recovery data
+                    // alone carries no authority to start a voting round.
+                    let Some(proof) = proof else {
+                        if block.fast_view.is_none() {
+                            out = c.take_one(from, &block, body, None)?;
+                        }
+                        return self.stirred(out);
+                    };
+                    let voting = c.chain.as_ref().and_then(Chain::voting) == Some(number);
+                    let certified_polka = polka.as_ref().is_some_and(|p| {
+                        p.ballot.phase == panzk_zkvm::solana_squared::blind_seq::Phase::Prevote
+                            && p.ballot.lane.seq == number
+                            && p.ballot.batch == block.batch
+                            && c.com.certified(p).is_ok()
+                    });
+                    if block.fast_view.is_some() {
+                        if !voting {
+                            return Ok(vec![]);
+                        }
+                        if certified_polka {
+                            out = c.take_one(from, &block, body, None)?;
+                            if let Some(p) = polka.as_ref() && let Some(k) = &mut c.chain {
+                                let _ = k.prefer(p)?;
+                            }
+                            c.read.remove(&block.header.root());
+                            out.extend(c.check_bodies(Some(from)));
+                            c.weigh()?;
+                            if let Err(missing) = wish::verify_offer(c, number, round, &block, polka.as_ref(), &proof) {
+                                out.extend(missing.into_iter().map(|tip| send(from, WireMsg::FetchViewPath { number, tip })));
+                                return self.stirred(out);
+                            }
+                        } else {
+                            if let Err(missing) = wish::verify_offer(c, number, round, &block, polka.as_ref(), &proof) {
+                                out.extend(missing.into_iter().map(|tip| send(from, WireMsg::FetchViewPath { number, tip })));
+                                return self.stirred(out);
+                            }
+                            out = c.take_one(from, &block, body, None)?;
+                        }
+                    } else {
+                        out = c.take_one(from, &block, body, None)?;
+                        if voting {
+                            if certified_polka {
+                                if let Some(p) = polka.as_ref() && let Some(k) = &mut c.chain {
+                                    let _ = k.prefer(p)?;
+                                }
+                                c.read.remove(&block.header.root());
+                                out.extend(c.check_bodies(Some(from)));
+                                c.weigh()?;
+                            }
+                            if let Err(missing) = wish::verify_offer(c, number, round, &block, polka.as_ref(), &proof) {
+                                out.extend(missing.into_iter().map(|tip| send(from, WireMsg::FetchViewPath { number, tip })));
+                                return self.stirred(out);
+                            }
+                        }
+                    }
+                } else {
+                    out = c.take_one(from, &block, body, None)?;
+                }
                 match &mut self.of {
                     Role::Committee(s) => out.extend(s.called(c, from, number, round, &block, polka)?),
                     Role::Sequencer(s) => out.extend(s.hear(c, from, number, polka.as_ref())?),
@@ -2816,6 +2929,8 @@ impl NodeCore {
     fn stirred(&mut self, mut out: Effects) -> Result<Effects, String> {
         if let Role::Sequencer(s) = &mut self.of {
             out.extend(s.follow(&mut self.common, &mut self.wal)?);
+        } else if let Role::Committee(s) = &mut self.of {
+            s.recover_view(&mut self.common, &mut self.wal)?;
         }
         self.found(out)
     }

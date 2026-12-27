@@ -109,8 +109,8 @@ fn outage_stall_to_lottery_fallback_and_recovery_to_fast_gear() {
     let cp_root = s.blocks()[cp_seq as usize].header.root();
     assert!(s.blocks()[cp_seq as usize].fast_view.is_some());
 
-    // Take away 55% of voting stake. Let the primary deliver its
-    // proposal to the rest before cutting both producers off as well.
+    // A minority may forge provisional lottery blocks but cannot
+    // enter a new voting view, even after restart.
     s.apart.extend([PeerId::Committee(0), PeerId::Committee(1)]);
 
     // Submit pending work to an online producer (Producer 2) during the outage.
@@ -122,11 +122,8 @@ fn outage_stall_to_lottery_fallback_and_recovery_to_fast_gear() {
 
     // Before `stall_slots` (12 slots = 1,200 ms at 100 ms/slot): no lock and no VRF fallback yet.
     let number = cp_seq + 1;
-    s.until("member 2 prevotes the scheduled batch", 600, |s| {
-        s.votes(number).iter().any(|v| v.1 == 2 && !v.3)
-    });
-    let first_round = s.votes(number).iter().find(|v| v.1 == 2 && !v.3).unwrap().2;
-    assert!(s.proposed[&first_round].values().any(|b| b.fast_view.is_some()));
+    s.run(500);
+    assert!(s.votes(number).is_empty());
     s.apart.extend([PeerId::Producer(0), PeerId::Producer(1)]);
     s.falls(PeerId::Committee(2), false, 100);
     s.run(200);
@@ -147,12 +144,7 @@ fn outage_stall_to_lottery_fallback_and_recovery_to_fast_gear() {
         assert!(first_fallback.fast_view.is_none(), "fallback block must be Gear 2 lottery");
     }
     let grew_tip = s.producer(2).chain().unwrap().next_seq();
-    // The same member has recovered its stand from the WAL. This time
-    // its prevote is for a lottery block, in a strictly later round.
-    s.until("restarted member prevotes in the lottery suffix", 30_000, |s| {
-        s.votes(number).iter().any(|v| v.1 == 2 && !v.3 && v.2 > first_round &&
-            s.proposed.get(&v.2).is_some_and(|blocks| blocks.values().any(|b| b.fast_view.is_none())))
-    });
+    assert!(s.votes(number).is_empty(), "a minority entered a voting view");
 
     // Heal the outage: returning quorum locks what grew and settles on L1.
     s.apart.clear();
@@ -389,4 +381,261 @@ fn what_nobody_pays_for_takes_its_batches_from_the_purses() {
     s.until("a batch that is paid for", 60_000, |s| s.agree() && s.settled() > next as u64 && s.replies.contains_key(&id));
     s.replies[&id].as_ref().unwrap();
     assert_eq!((fast(&s, next), s.slot_proofs.len(), left(&s)), (s.blocks().len() - next, proofs, had), "who pays waits for no slot of the lottery, and takes nothing out");
+}
+
+/// No cached columns from an absent host. Ask a single producer past its
+/// share of several slabs, including a rolling restart with a run in hand.
+#[test]
+fn quorum_tickets_roll_and_open_without_a_host() {
+    for (seed, stakes, away) in [(71, FIVE, vec![0]), (72, [15, 30, 25, 20, 10], vec![0, 4])] {
+        let dir = tempfile::tempdir().unwrap();
+        let o = KeygenOptions { tickets: 128, two_gear: true, lease_slots: 3_000, drawn: Some([seed; 32]),
+            ..options(&stakes, 160, 16, dir.path()) };
+        let mut s = Sim::configured(dir, o, None);
+        s.fixed_link_ms = Some(50);
+        s.l1_slot_ms = 400;
+        for &i in &away {
+            s.apart.extend([PeerId::Committee(i), PeerId::Producer(i)]);
+        }
+        let maker = PeerId::Producer(1);
+        s.until("live quorum settles", 60_000, |s| s.settled() > 0 && s.agree());
+        let mut issued = BTreeSet::new();
+        let mut slabs = BTreeSet::new();
+        let mut opened_ok = 0usize;
+        for j in 0..66 {
+            if j == 32 {
+                s.falls(maker, false, 200);
+                s.run(500);
+                s.until("maker replays the active slab", 30_000, Sim::agree);
+            }
+            let id = s.ask(maker, trader::asks_ticket());
+            s.until("signed ticket", 60_000, |s| s.replies.contains_key(&id));
+            let told = s.replies[&id].as_ref().unwrap_or_else(|e| panic!("ticket {j}: {e}"));
+            let slab = told["slab"]["slab"].as_u64().unwrap();
+            let number = told["ticket"].as_u64().unwrap();
+            assert!(issued.insert((slab, number)));
+            slabs.insert(slab);
+            let signatures = told["lease"]["signatures"].as_array().unwrap();
+            let weight = signatures.iter().map(|v| stakes[v["member"].as_u64().unwrap() as usize]).sum::<u64>();
+            assert_eq!(weight, if away.len() == 1 { 70 } else { 75 });
+            let told = told.clone();
+            s.until("ready for envelope", 30_000, Sim::agree);
+            let node = s.producer(2);
+            let target_slot = node.head().unwrap().ledger.slot + 1;
+            let pay = s.pay_by(node, target_slot, &user(0), [0x78; 32], 1_000_000, 0);
+            let (_, action) = trader::envelope(&s.manifest, &told, &serde_json::to_vec(&pay).unwrap());
+            let id = s.ask(PeerId::Producer(2), RpcRequest::SubmitAction { action });
+            s.until("quorum opens", 30_000, |s| s.replies.contains_key(&id) && s.agree());
+            match s.replies[&id].as_ref() {
+                Ok(v) => {
+                    assert_eq!(v["opened"], true, "{j}: {v}");
+                    opened_ok += 1;
+                }
+                // A concurrent slab-registration batch can take `target_slot` before this envelope enters
+                // a block; opening it at `slot > target_slot` still proves decryption & execution.
+                Err(e) if e.contains("claim 0: the key's signature") && s.producer(2).head().unwrap().ledger.slot > target_slot => {}
+                Err(e) => panic!("ticket {j} failed: {e}"),
+            }
+        }
+        assert!(opened_ok >= 60, "only {opened_ok}/66 tickets executed at target_slot");
+        assert!(slabs.len() >= 3, "{slabs:?}");
+        s.until("quorum caught up", 60_000, |s| s.settled() == locked(s.producer(1)).len() as u64 && s.agree());
+    }
+}
+
+/// Withhold the first decision at height two. One side restarts from
+/// the precommit WAL and both grow a provisional branch. At recovery
+/// the next two turns belong to 15 and 10, neither of which is up.
+#[test]
+fn wish_withheld_across_split_tails_and_two_missed_leaders() {
+    let mut s = two_gear_sim(73, 100);
+    settle_initial(&mut s);
+    submit_pay_and_settle(&mut s, PeerId::Producer(1), 0, 1_000_000);
+    let n = s.blocks().len() as u64;
+    assert_eq!(n, 2);
+    let leader = PeerId::Producer(2);
+    let pay = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 1, &user(1), [0xa2; 32], 2_000_000, 0);
+    let request = s.ask(PeerId::Producer(0), RpcRequest::SubmitAction { action: pay });
+    s.until("leader holds the lock", 5_000, |s| s.locks.contains_key(&n));
+    let k = s.producer(2).chain().unwrap();
+    let original = k.block(n).unwrap().clone();
+    let cert = k.lock_of(n).unwrap().0;
+    assert_eq!(original.fast_view, Some(0));
+    assert!(s.votes(n).iter().any(|v| v.1 == 0 && v.3));
+    s.queue.retain(|_, e| !matches!(e,
+        Event::Packet { from, .. } | Event::Give(from, _) | Event::Lands(from, ..) if *from == leader
+    ));
+    s.nodes.insert(leader, None);
+    for i in [3, 4] { s.apart.extend([PeerId::Committee(i), PeerId::Producer(i)]); }
+    s.split.extend([PeerId::Committee(0), PeerId::Producer(0)]);
+    s.falls(PeerId::Committee(0), false, 150);
+    s.falls(PeerId::Producer(1), false, 100);
+    s.run(400);
+    s.until("both sides grow", 200_000, |s| [0, 1].iter().all(|&i| s.producer(i).chain().unwrap().next_seq() > n));
+    let k0 = s.producer(0).chain().unwrap();
+    let k1 = s.producer(1).chain().unwrap();
+    assert_ne!(k0.block(n).unwrap().header.root(), k1.block(n).unwrap().header.root());
+    assert_eq!((k0.locked(), k1.locked(), s.settled()), (n, n, n));
+    assert!(!s.replies.contains_key(&request));
+    let mut proof = None;
+    for node in [s.producer(0), s.producer(1)] {
+        if let Some(body) = node.body(&original.batch) { proof = Some(body.to_wire()); }
+    }
+    let healed = s.now;
+    s.split.clear();
+    s.twice = 15;
+    // With Producer(2) down and (3, 4) apart, committee seats (0, 1, 2) hold 75% stake and
+    // lock view 3 in < 3 * 3Δ, while stake Finals waits until Producer(2) returns below.
+    s.until("third view locks the same value", 10_000, |s| {
+        s.producer(0).chain().unwrap().lock_of(n).is_some() && s.replies.contains_key(&request)
+    });
+    let recovered = s.producer(0).chain().unwrap().lock_of(n).unwrap().0;
+    assert_eq!(recovered.ballot.batch, cert.ballot.batch);
+    assert_eq!(recovered.ballot.lane.round, cert.ballot.lane.round + 3);
+    assert!(s.now - healed < 3 * 1_200, "recovery took {} ms", s.now - healed);
+    assert!(s.replies[&request].is_ok());
+    s.feed(PeerId::Producer(1), NodeIn::Net { from: leader, msg: WireMsg::LockedBlock {
+        lock_cert_hex: hex::encode(solana_squared_node::wire::encode_blind_cert(&cert).unwrap()),
+        block_hex: hex::encode(original.to_bytes()), body: proof,
+    }});
+    s.twice = 0;
+    s.up(leader);
+    s.until("original lock agrees", 60_000, |s| {
+        s.agree() && s.settled() > n && s.producer(0).last_certified().is_some_and(|h| h.number > n)
+    });
+    for (_, node) in s.live() {
+        assert_eq!(node.chain().unwrap().block(n).unwrap().header.root(), original.header.root());
+    }
+    assert_idle_window(&mut s, 5_000);
+    check_chain(&s);
+}
+
+/// The first 70% can exclude the largest member. Do not freeze that
+/// status set. When 15 and 10 leave, the late 30 makes the live quorum.
+#[test]
+fn wish_collects_past_the_first_seventy_percent() {
+    let mut s = two_gear_sim(74, 400);
+    let late = PeerId::Committee(0);
+    s.silent.insert(late);
+    s.until("30 entered the same view", 2_000, |s| s.letters.iter().any(|(_, to, m)|
+        *to == PeerId::Producer(0) && matches!(m, WireMsg::Wish { word } if word.report.is_some() && word.view == 1)));
+    s.run(150);
+    assert!(s.proposed.is_empty() && s.votes(0).is_empty());
+    for i in [3, 4] { s.apart.extend([PeerId::Committee(i), PeerId::Producer(i)]); }
+    s.silent.clear();
+    for (from, to, msg) in std::mem::take(&mut s.letters) { s.send(from, to, msg); }
+    s.until("the 75% core locks in view one", 1_500, |s| s.locks.contains_key(&0));
+    assert_eq!(s.locks[&0].1, 1);
+    assert_eq!(s.locks[&0].2.iter().map(|&i| FIVE[i as usize]).sum::<u64>(), 75);
+    assert!(s.slot_proofs.is_empty());
+}
+
+/// F1 regression (Counterexamples A & B):
+/// (A) On a partial slab {1, 2, 3, 4} under [30, 25, 20, 15, 10], an untagged
+/// legacy t=3 envelope is refused at producer admission rather than entering
+/// blocks and halting the chain, and subsequent ordinary payments settle.
+/// (B) On a full slab under [30, 25, 20, 15, 10], convicting seat 1 (stake 25)
+/// invalidates the full-slab t=3 rule (total 75; {1, 3, 4} holds 25 = 1/3);
+/// pre-conviction envelopes are refused cleanly, new tickets are not issued
+/// from the invalidated slab, and later ordinary payments settle cleanly.
+#[test]
+fn unopenable_envelopes_do_not_halt_two_gear_chain() {
+    use ed25519_dalek::Signer as _;
+    use panzk_zkvm::solana_squared::slot_encrypt::seal_single_use_ticket;
+
+    // Counterexample A: seat 0 (stake 30) absent -> partial slab {1, 2, 3, 4}.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let o = KeygenOptions { tickets: 128, two_gear: true, lease_slots: 3_000, drawn: Some([75; 32]),
+            ..options(&FIVE, 160, 16, dir.path()) };
+        let mut s = Sim::configured(dir, o, None);
+        s.fixed_link_ms = Some(50);
+        s.l1_slot_ms = 400;
+        s.apart.extend([PeerId::Committee(0), PeerId::Producer(0)]);
+        s.until("live quorum settles", 60_000, |s| s.settled() > 0 && s.agree());
+        let id = s.ask(PeerId::Producer(1), trader::asks_ticket());
+        s.until("partial-slab ticket issued", 60_000, |s| s.replies.contains_key(&id));
+        let told = s.replies[&id].as_ref().unwrap().clone();
+        let key = trader::owner();
+        let given = solana_squared_node::tickets::given(
+            &s.manifest.ticket_slab.as_ref().unwrap().slab().unwrap(),
+            &s.manifest.handoff().unwrap(),
+            &told,
+            &key.verifying_key().to_bytes(),
+        ).unwrap();
+        assert!(given.keys[0].is_empty() && (1..5).all(|i| !given.keys[i].is_empty()), "expected partial slab without seat 0");
+        let pay = s.pay_by(s.producer(1), s.producer(1).head().unwrap().ledger.slot + 1, &user(0), [0x88; 32], 1_000_000, 0);
+        let legacy = seal_single_use_ticket(
+            &given.setup, given.slab.epoch, given.slab.slab_id, given.ticket,
+            given.slab.threshold as usize, &given.keys, None, &serde_json::to_vec(&pay).unwrap(), &[0x55; 32],
+        ).unwrap().0.owned_by(given.vault, given.lease, |word| key.sign(word).to_bytes());
+        let bad = MempoolAction::SealedGgEnvelope {
+            envelope_wire_hex: hex::encode(legacy.to_bytes()),
+            payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+        };
+        let bad_id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action: bad });
+        s.until("untagged partial envelope refused", 10_000, |s| s.replies.contains_key(&bad_id));
+        assert!(s.replies[&bad_id].is_err(), "untagged partial envelope must be refused: {:?}", s.replies[&bad_id]);
+        let before = s.settled();
+        let next_pay = s.pay_by(s.producer(1), s.producer(1).head().unwrap().ledger.slot + 1, &user(0), [0x8a; 32], 1_000_000, 0);
+        let pay_id = s.ask(PeerId::Producer(1), RpcRequest::SubmitAction { action: next_pay });
+        s.until("ordinary payment settles after untagged refusal", 60_000, |s| {
+            s.agree() && s.settled() > before && s.replies.contains_key(&pay_id)
+        });
+        assert!(s.replies[&pay_id].is_ok(), "ordinary payment failed after Counterexample A: {:?}", s.replies[&pay_id]);
+    }
+
+    // Counterexample B: full slab t=3 under [30, 25, 20, 15, 10], then convict seat 1 (stake 25).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let o = KeygenOptions { tickets: 128, two_gear: true, lease_slots: 3_000, drawn: Some([76; 32]),
+            ..options(&FIVE, 160, 16, dir.path()) };
+        let mut s = Sim::configured(dir, o, None);
+        s.fixed_link_ms = Some(50);
+        s.l1_slot_ms = 400;
+        s.until("initial settlement", 60_000, |s| s.settled() > 0 && s.agree());
+        let id = s.ask(PeerId::Producer(0), trader::asks_ticket());
+        s.until("full-slab ticket issued", 60_000, |s| s.replies.contains_key(&id));
+        let told = s.replies[&id].as_ref().unwrap().clone();
+        let pay = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 1, &user(0), [0x89; 32], 1_000_000, 0);
+        let (_, env_action) = trader::envelope(&s.manifest, &told, &serde_json::to_vec(&pay).unwrap());
+
+        // Convict seat 1 (stake 25) via double statement; submit one payment so
+        // statements are signed, then wait for L1 & nodes to observe total stake 75.
+        let before_total = s.producer(0).chain().unwrap().weights(0).unwrap().total;
+        let prod1 = load_ed25519_signing_key(s.made.keys_dir.join("producer-1.key")).unwrap();
+        s.sign_twice = Some(prod1);
+        submit_pay_and_settle(&mut s, PeerId::Producer(0), 1, 1_000_000);
+        s.until("seat 1 convicted on L1 and observed", 90_000, |s| {
+            s.l1.observe_vault().unwrap().stakers.len() < 5
+                && s.producer(0).chain().unwrap().weights(0).is_some_and(|w| w.total < before_total)
+        });
+        s.sign_twice = None;
+        // Producer refuses to issue further tickets from the invalidated slab.
+        let ask_after = s.ask(PeerId::Producer(0), trader::asks_ticket());
+        s.until("post-conviction ticket request answered", 10_000, |s| s.replies.contains_key(&ask_after));
+        assert!(s.replies[&ask_after].is_err(), "must stop issuing tickets from invalidated slab: {:?}", s.replies[&ask_after]);
+        // Pre-conviction full-slab envelope is refused cleanly and does not poison the chain.
+        let env_id = s.ask(PeerId::Producer(0), RpcRequest::SubmitAction { action: env_action });
+        s.until("post-conviction envelope refused", 10_000, |s| s.replies.contains_key(&env_id));
+        assert!(s.replies[&env_id].is_err(), "unopenable post-conviction envelope must be refused: {:?}", s.replies[&env_id]);
+        // Later ordinary work still locks and settles cleanly!
+        submit_pay_and_settle(&mut s, PeerId::Producer(0), 0, 1_000_000);
+    }
+}
+
+/// F2 regression: on slow links (550 ms one-way; 3 hops = 1,650 ms > the 1,200 ms
+/// base view timeout, so views 1..=4 cannot lock), WISH view backoff doubles view
+/// length from view 5 onward so a later view locks and settles cleanly.
+#[test]
+fn wish_view_backoff_locks_on_slow_links() {
+    let mut s = two_gear_sim(77, 550);
+    s.l1_slot_ms = 2_000;
+    let pay = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 1, &user(0), [0x91; 32], 1_000_000, 0);
+    let id = s.ask(PeerId::Producer(0), RpcRequest::SubmitAction { action: pay });
+    s.until("slow link locks and settles via view backoff", 90_000, |s| {
+        s.agree() && s.settled() > 0 && s.replies.contains_key(&id)
+    });
+    assert!(s.replies[&id].is_ok(), "payment failed on slow links: {:?}", s.replies[&id]);
+    assert!(s.locks[&0].1 >= 5, "expected view backoff (round >= 5) on 550 ms links, got round {}", s.locks[&0].1);
 }

@@ -2029,7 +2029,7 @@ fn owner_collection_network(dir: &std::path::Path) -> crate::cli::GeneratedClust
 }
 
 /// The last of the public network's members is dropped from a slab by the signed words of members with more than two thirds of the stake that it did not answer them, and by nothing less: not by its own
-/// word, nor by words of another ticket, of another seat, of another network, or that somebody else signed. A member that the others would not bear to lose is dropped by no words at all.
+/// word, nor by words of another ticket, of another seat, of another network, or that somebody else signed. A reduced set still needs a safe opening plan.
 #[test]
 fn a_seat_is_dropped_by_the_words_of_a_quorum_and_by_nothing_less() {
     let dir = tempfile::tempdir().unwrap();
@@ -2049,9 +2049,10 @@ fn a_seat_is_dropped_by_the_words_of_a_quorum_and_by_nothing_less() {
     let two = of(&[0, 1], word);
     let and = |x: (u32, String)| [two.clone(), vec![x]].concat();
     assert!(!drops(&and((2, says(2, word, &[9; 32])))) && !drops(&and((2, says(3, word, &env.instance)))) && !drops(&and(two[1].clone())));
-    // The one with 15: two of the others may lie, and then two are left where three open.
+    // The one with 15: a reduced stake plan (2 of {30, 25, 20}) stays openable by every quorum and shut against any third; a non-quorum cannot drop it.
     let fourth = (tickets::SLAB, 7, 3);
-    assert!(!s.drops(&env, 0, fourth, &of(&[0, 1, 2, 4], fourth)));
+    assert!(s.drops(&env, 0, fourth, &of(&[0, 1, 2, 4], fourth)));
+    assert!(!s.drops(&env, 0, fourth, &of(&[0, 1, 4], fourth)));
 }
 
 /// **Nobody is read by the difference of two sums.** Alice and Bob trade at the pool's own price, their sum is opened and nobody is paid. Both offer the same note again, unchanged, and Carol comes in.

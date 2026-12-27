@@ -154,6 +154,7 @@ pub(super) struct Seat {
     /// When it last said its next one.
     step_ms: u64,
     /// Votes it was asked for where there are many producers: another block may still come that everybody takes.
+    clock: super::wish::Clock,
     calls: Vec<Call>,
     /// The number and the time of its last prevote there.
     voted: Option<(u64, u64)>,
@@ -291,7 +292,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_prover: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_prover: None, flow_file: None, flow_zl_stock: None, flow_zl_file: None, zero_leak: None, zero_leak_replies: BTreeMap::new(), qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, clock: Default::default(), calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -710,6 +711,10 @@ impl Seat {
         out.extend(self.keep_slabs(c).unwrap_or_else(|e| vec![super::alert("tickets", e)]));
         out.extend(self.keep_asked(c));
         self.cut(c, wal)?;
+        if c.manifest.two_gear.is_some() {
+            self.recover_view(c, wal)?;
+            out.extend(self.clock.tick(c, wal, &mut self.said, self.index, &self.key)?);
+        }
         out.extend(self.decide(c, wal)?);
         out.extend(self.send_list(c)?);
         Ok(out)
@@ -828,9 +833,94 @@ impl Seat {
     /// In an old round it votes for the last block of its chain alone, and when no other came for a round's time after it asked for what the others have. A member that was away holds the chain of the
     /// time when it left. Some of those that stayed may have prevoted the last block of that, before they went on, also on another chain, and with its vote those old ones would be a quorum's: everybody
     /// has to go back to that block then (Lean `CertifiedGrowth.lock_keeps_what_grew`, whose `holds` are chains of these days). A block that a quorum prevoted is voted for at once.
+    fn keep_certificate(&mut self, wal: &mut Wal, p: &BlindCert) -> Result<(), String> {
+        let (number, round, phase) = (p.ballot.lane.seq, p.ballot.lane.round, p.ballot.phase);
+        if self.is_over(number) || self.said.certificates.get(&(number, phase)).is_some_and(|old| old.0 >= round) {
+            return Ok(());
+        }
+        let r = WalRecord::ViewCertificate { number, round, phase, cert: encode_blind_cert(p)? };
+        wal.append(&r).map_err(|e| e.to_string())?;
+        self.said.apply(&r);
+        Ok(())
+    }
+
+    /// Chain files are written before the WAL. Fill either side of the
+    /// crash interval before reporting or voting. Never treat a missing
+    /// proof of a precommit as permission to make a fresh proposal.
+    #[cfg(test)]
+    pub(super) fn sign_ballot(&self, epoch: u64, ballot: panzk_zkvm::solana_squared::blind_seq::Ballot) -> Vec<panzk_zkvm::solana_squared::blind_seq::Vote> {
+        self.members[&epoch].sign(&[ballot])
+    }
+
+    pub(super) fn recover_view(&mut self, c: &mut Common, wal: &mut Wal) -> Result<(), String> {
+        if c.manifest.two_gear.is_none() { return Ok(()); }
+        let Some(k) = &mut c.chain else { return Ok(()) };
+        if let Some(n) = k.locked().checked_sub(1)
+            && let Some((lock, _)) = k.lock_of(n) {
+            self.keep_certificate(wal, &lock)?;
+        }
+        let Some(number) = k.voting() else { return Ok(()) };
+        for phase in [Phase::Precommit, Phase::Prevote] {
+            if let Some((round, cert)) = self.said.certificates.get(&(number, phase))
+                && (phase == Phase::Precommit || k.polka().is_none_or(|(p, _)| p.ballot.lane.round < *round)) {
+                let p = decode_blind_cert(cert).ok_or("invalid view certificate in log")?;
+                if (p.ballot.lane.seq, p.ballot.phase, p.ballot.lane.round) != (number, phase, *round) {
+                    return Err("inconsistent view certificate in log".into());
+                }
+                if phase == Phase::Precommit {
+                    k.lock_by(&p, &c.com, &c.roster)?;
+                    if k.voting() == Some(number) { return Ok(()); }
+                    c.weigh()?;
+                    return Ok(());
+                }
+                c.com.certified(&p).map_err(why)?;
+                if !k.prefer(&p)? { return Ok(()); }
+            }
+        }
+        if let Some((p, _)) = k.polka() { self.keep_certificate(wal, p)?; }
+        Ok(())
+    }
+
+    fn decide_view(&mut self, c: &mut Common, wal: &mut Wal, number: u64) -> Result<Effects, String> {
+        let Some(round) = self.said.views.get(&number).map(|w| w.view) else { return Ok(vec![]) };
+        if !self.clock.voting(c, &self.said, number, round) { return Ok(vec![]); }
+        self.calls.retain(|x| x.number == number && x.round >= round);
+        let Some(i) = self.calls.iter().position(|x| x.round == round) else { return Ok(vec![]) };
+        let (block, batch) = (self.calls[i].block, self.calls[i].batch);
+        let k = c.chain.as_ref().unwrap();
+        // The leader proof selected a complete path, which need not be
+        // this voter's locally preferred tail. Check its actual first body.
+        let Some(path) = k.view_path(number, block) else { return Ok(vec![]) };
+        let Some(first) = path.first().and_then(|r| k.any(r)) else { return Ok(vec![]) };
+        if k.any(&block).is_none_or(|b| b.batch != batch) { return Ok(vec![]); }
+        let public = if let Some(bytes) = k.empty_on(&path[0]) {
+            PayloadBytes::from(bytes)
+        } else {
+            let Some(body) = c.bodies.as_ref().and_then(|all| all.get(&first.batch)) else { return Ok(vec![]) };
+            body.public.clone()
+        };
+        let x = self.calls.swap_remove(i);
+        match self.may_take(c, number, &public, x.polka.is_some()) {
+            Ok(VoteCheck::Ready) => {}
+            Ok(VoteCheck::Missing(lacks)) => return Ok(fetch_admissions(x.from[0], &lacks)),
+            Err(e) => return Ok(vec![super::alert("batch_not_voted", format!("this member does not vote for the block of number {number}: {e}"))]),
+        }
+        let member = own(&mut self.members, c.com.roster.epoch)?;
+        let old = member.stand(number);
+        // The first *voting* round of an adopted sparse tip is this
+        // view. A replay always presents the original value's polka.
+        let first = x.polka.as_ref().map_or(round, |p| p.ballot.lane.round);
+        let Some(b) = member.prevote_from(&c.com, c.com.round(number, round), x.batch, first, x.polka.as_ref()) else {
+            return self.show_polka(c);
+        };
+        let to: Vec<_> = (0..c.chain.as_ref().unwrap().producer_keys().len() as u32).map(PeerId::Producer).collect();
+        self.cast(wal, &to, old, b)
+    }
+
     fn decide(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let Some(k) = &c.chain else { return Ok(vec![]) };
         let Some(number) = k.voting().filter(|n| !self.is_over(*n)) else { return Ok(vec![]) };
+        if c.manifest.two_gear.is_some() { return self.decide_view(c, wal, number); }
         self.calls.retain(|x| x.number == number);
         let tip = k.tip().root();
         let since = self.tip.filter(|t| t.0 == tip).map_or(c.now_ms, |t| t.1);
@@ -900,7 +990,7 @@ impl Seat {
         // It votes for none that it would not open.
         // What the members have listed ([`crate::inclusion`]) decides no vote here. The block is in everybody's chain by now and nobody makes it anew, so one whose maker had not heard of a list would never be
         // locked, nor any after it. The makers take what is listed into the next batch.
-        match self.may_take(c, number, &public) {
+        match self.may_take(c, number, &public, x.polka.is_some()) {
             Ok(VoteCheck::Ready) => {}
             Ok(VoteCheck::Missing(lacks)) => return Ok(fetch_admissions(c.maker(c.now_ms / c.retry_ms()), &lacks)),
             Err(e) => return Ok(vec![super::alert("batch_not_voted", format!("this member does not vote for the block of number {number}: {e}"))]),
@@ -937,13 +1027,15 @@ impl Seat {
         if k.voting() != Some(number) {
             return Ok(self.elsewhere(c, from, number, &block.batch));
         }
+        let wish = c.manifest.two_gear.is_some();
+        if wish && self.said.views.get(&number).is_some_and(|w| w.view > round) { return Ok(vec![]); }
         if let Some((was, vote)) = self.said.committee_votes.get(&(number, round, Phase::Prevote)) {
             return Ok(if *was == block.batch { vec![send(from, Self::vote_msg(vote))] } else { vec![] });
         }
-        if k.slot(c.l1_slot).is_none_or(|now| round > now + 1) {
+        if !wish && k.slot(c.l1_slot).is_none_or(|now| round > now + 1) {
             return Err("a round to come".into());
         }
-        if polka.is_none() && round != block.slot() {
+        if !wish && polka.is_none() && round != block.slot() {
             return Err("a later round for a block that no quorum prevoted".into());
         }
         if let Some(p) = &polka {
@@ -954,7 +1046,7 @@ impl Seat {
             k.prefer(p)?;
         }
         let (root, mut out) = (block.header.root(), vec![]);
-        let old = polka.is_none() && is_old(k, c.l1_slot, round);
+        let old = !wish && polka.is_none() && is_old(k, c.l1_slot, round);
         if k.has(&root) && k.next_seq() > number && (!k.holds(block.seq, &block.batch) || old && goes_on(k, number, block.seq)) {
             // This one holds a better chain. Whoever asks may not have seen it.
             if let Some(tip) = k.whole(&k.tip().root()) {
@@ -1126,10 +1218,16 @@ impl Seat {
         if PublicPart::digest(public.as_slice()) != batch.public {
             return Err("not the public part that the batch names".into());
         }
-        if let VoteCheck::Missing(lacks) = self.may_take(c, lane.seq, public)? {
+        let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
+        let allow_before = polka.as_ref().is_some_and(|p| {
+            p.ballot.phase == Phase::Prevote
+                && p.ballot.lane.seq == lane.seq
+                && p.ballot.batch == root
+                && c.com.certified(p).is_ok()
+        });
+        if let VoteCheck::Missing(lacks) = self.may_take(c, lane.seq, public, allow_before)? {
             return Ok(fetch_admissions(from, &lacks));
         }
-        let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
         // The presence of arbitrary certificate bytes is not an exemption.
         // prevote verifies a prior quorum for this exact root on a reproposal.
         if batch.lane.round == lane.round {
@@ -1182,7 +1280,7 @@ impl Seat {
     /// of the orders: what too few could open would hold up every batch after it. And on the state before the batch, where this member has that state, the whole batch runs unopened and leaves every
     /// summed order waiting: its note is not spent, its anchor is one that the account keeps, and nothing before it in the batch takes it away. A member that is behind checks that against no state:
     /// the others do, and this one's own log keeps it from any order of a sum that it opened.
-    fn may_take(&mut self, c: &mut Common, seq: u64, public: &PayloadBytes) -> Result<VoteCheck, String> {
+    fn may_take(&mut self, c: &mut Common, seq: u64, public: &PayloadBytes, allow_before: bool) -> Result<VoteCheck, String> {
         c.knows_newest();
         let p = self.public_part(public)?;
         if let Some(plan) = &p.slot_window {
@@ -1203,8 +1301,15 @@ impl Seat {
             }
             // Its own key of the ticket, where the envelope is sealed to this member. It owes none of a slab that was made without it, nor of an envelope that was sealed after a batch
             // dropped it, nor of one that holds nothing ([`tickets::Tickets::sealed_to`]).
-            if c.tickets.as_ref().is_some_and(|t| t.sealed_to(e).is_some_and(|seats| seats.contains(&(self.index as usize)))) {
-                self.tickets.as_ref().ok_or("this member has no tickets")?.column(at)?;
+            if let Some((plan, _)) = c.tickets.as_ref().and_then(|t| t.opening(e)) {
+                // Also check legacy headers and changing predecessor
+                // weights. Unsafe old partial envelopes cannot enter a
+                // new lock; a block already prevoted by a certified polka
+                // keeps the pre-conviction weights it was checked under.
+                c.check_ticket_plan(seq, &plan, allow_before)?;
+                if plan.columns.contains(&(self.index as usize)) {
+                    self.tickets.as_ref().ok_or("this member has no tickets")?.column(at)?;
+                }
             }
         }
         if of.sum.is_some() && self.flow.is_none() {
@@ -1227,8 +1332,14 @@ impl Seat {
         if self.is_over(b.lane.seq) {
             return Ok(vec![]);
         }
+        if c.manifest.two_gear.is_some() && self.said.views.get(&b.lane.seq).is_some_and(|w| w.view > b.lane.round) {
+            return Ok(vec![]);
+        }
         if let Some((was, vote)) = self.said.committee_votes.get(&(b.lane.seq, b.lane.round, Phase::Precommit)) {
             return if *was == b.batch { Ok(vec![send(from, self.precommit_msg(b.lane.seq, b.lane.round, vote))]) } else { Err("another batch has this round's precommit".into()) };
+        }
+        if c.manifest.two_gear.is_some() && !self.clock.voting(c, &self.said, b.lane.seq, b.lane.round) {
+            return Ok(vec![]);
         }
         if self.said.committee_stands.get(&b.lane.seq).is_some_and(|s| s.released) {
             return Ok(self.votes_again(from, b.lane.seq, &b.batch));
@@ -1237,7 +1348,15 @@ impl Seat {
             if k.voting() != Some(b.lane.seq) {
                 return Ok(self.elsewhere(c, from, b.lane.seq, &b.batch));
             }
+            if b.phase != Phase::Prevote { return Err("not a prevote quorum".into()); }
             c.com.certified(&polka).map_err(why)?;
+            if c.manifest.two_gear.is_some() {
+                if k.of_batch(&b.batch).and_then(|r| k.any(&r)).is_some_and(|x| x.seq == b.lane.seq) {
+                    let _ = k.prefer(&polka)?;
+                }
+                let complete = k.of_batch(&b.batch).and_then(|r| k.view_path(b.lane.seq, r));
+                if complete.is_none() { return Ok(c.ask_chain_of(from, None).into_iter().collect()); }
+            }
             // It is on the disk that this member holds the block. A lock on one that it could not show would leave the others nothing to propose.
             // Late prevotes for a block that is not here, when a later quorum's are known, lock nothing.
             let here = k.prefer(&polka)? && k.of_batch(&b.batch).and_then(|r| k.any(&r)).is_some_and(|x| k.holds(x.seq, &b.batch) || k.fast_ready(x));
@@ -1245,12 +1364,17 @@ impl Seat {
                 return Ok(c.ask_chain_of(from, None).into_iter().collect());
             }
         }
+        if c.manifest.two_gear.is_some() { self.keep_certificate(wal, &polka)?; }
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(b.lane.seq);
         match member.precommit(&c.com, &polka) {
             Some(b) => {
                 // The ballot is in the log first. A stop between the two records leaves a bare vote, and no seed has left this seat.
-                let mut sent = self.cast(wal, &[from], old, b)?;
+                let to: Vec<_> = match c.chain.as_ref().filter(|_| c.manifest.two_gear.is_some()) {
+                    Some(k) => (0..k.producer_keys().len() as u32).map(PeerId::Producer).collect(),
+                    None => vec![from],
+                };
+                let mut sent = self.cast(wal, &to, old, b)?;
                 if let (Some(book), Some(batch), Some(member)) = (&mut self.rounds, &self.proposal, self.members.get(&b.lane.epoch))
                     && batch.root() == b.batch && b.lane.seq == batch.lane.seq
                 {
@@ -1399,7 +1523,8 @@ impl Seat {
             said.apply(&r);
             Ok(())
         })?;
-        Ok(vec![send(from, WireMsg::TicketLeased { slab: at.0, ticket: at.1, member: self.index, owner_hex: hex::encode(owner), signature_hex: hex::encode(signature) })])
+        let active_hex = t.active_word(at, &owner).map(|word| hex::encode(self.key.sign(&word).to_bytes()));
+        Ok(vec![send(from, WireMsg::TicketLeased { slab: at.0, ticket: at.1, member: self.index, owner_hex: hex::encode(owner), signature_hex: hex::encode(signature), active_hex })])
     }
 
     /// See to it that this member's release of `batch`, which `lock` locks, is in the log. `false`: where there are many producers it does not see on its chain that the batch is locked.
@@ -1428,12 +1553,13 @@ impl Seat {
                 if !(seq < k.locked() && k.holds(seq, &root)) {
                     return Ok(false);
                 }
-                c.weigh();
+                c.weigh()?;
             }
             // One that is long final has nobody's lock here any more.
             let Some(l) = c.chain.as_ref().and_then(|k| k.lock_of(seq)) else { return Ok(true) };
             (lock, above) = l;
         }
+        if c.manifest.two_gear.is_some() { self.keep_certificate(wal, &lock)?; }
         if let Some(was) = self.said.committee_releases.get(&seq) {
             if was.root != root {
                 return Err("the keys of this number were given for another batch".into());
@@ -1677,6 +1803,10 @@ impl Seat {
     fn all_said(&self) -> Vec<WalRecord> {
         let s = &self.said;
         let mut all = vec![WalRecord::CommitteeFloor { seq: s.committee_floor.0, pairs: s.committee_floor.1 }];
+        all.extend(s.views.values().cloned().map(WalRecord::ViewStatement));
+        for (&(number, phase), (round, cert)) in &s.certificates {
+            all.push(WalRecord::ViewCertificate { number, phase, round: *round, cert: cert.clone() });
+        }
         for ((seq, round, phase), (root, vote)) in &s.committee_votes {
             // The last stand of a number is the one that counts.
             all.push(WalRecord::CommitteeBallot {
@@ -1820,6 +1950,24 @@ impl Seat {
             return Err("this member's epoch is over".into());
         }
         match msg {
+            WireMsg::WakeView { number, producer, signature_hex } if c.manifest.two_gear.is_some() => {
+                if c.chain.as_ref().is_some_and(|k| number < k.locked()) {
+                    return super::wish::decision(c, from, number);
+                }
+                self.recover_view(c, wal)?;
+                self.clock.wake(c, number, producer, &signature_hex);
+                self.clock.tick(c, wal, &mut self.said, self.index, &self.key)
+            }
+            WireMsg::Wish { word } if c.manifest.two_gear.is_some() => {
+                if c.chain.as_ref().is_some_and(|k| word.number < k.locked()) {
+                    return super::wish::decision(c, from, word.number);
+                }
+                super::wish::prefer_report(c, &word)?;
+                self.recover_view(c, wal)?;
+                let mut out = self.clock.hear(c, from, word);
+                out.extend(self.clock.tick(c, wal, &mut self.said, self.index, &self.key)?);
+                Ok(out)
+            }
             WireMsg::FetchTicketKey { lane_hex, ticket } => {
                 let lane = lane_of_hex(&lane_hex)?;
                 let key = own(&mut self.members, lane.epoch)?.publish(&lane, ticket).map_err(why)?;
@@ -2301,14 +2449,14 @@ mod tests {
         let count = crate::book::PUBLIC_READS.get();
         let request: PayloadBytes = bytes.clone().into();
         let first = seat.public_part(&request).unwrap();
-        assert!(matches!(seat.may_take(c, 1, &request).unwrap(), VoteCheck::Ready));
+        assert!(matches!(seat.may_take(c, 1, &request, false).unwrap(), VoteCheck::Ready));
         let again = seat.public_part(&bytes.clone().into()).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
         assert_eq!(crate::book::PUBLIC_READS.get() - count, 1);
         let mut noncanonical = bytes;
         noncanonical.push(b' ');
         assert!(Inputs::read_public(&c.env, None, 1, &noncanonical).is_err());
-        assert!(seat.may_take(c, 1, &noncanonical.into()).is_err());
+        assert!(seat.may_take(c, 1, &noncanonical.into(), false).is_err());
     }
 
     #[test]
@@ -2326,7 +2474,7 @@ mod tests {
         seat.list_action(&node.common, action.clone()).unwrap();
         assert_eq!(seat.given.list(&seat.key, instance, 0, 0).unwrap().0.log_seq, 1);
         let public = PublicPart { items: vec![action.into()], ..PublicPart::default() };
-        assert!(matches!(seat.may_take(&mut node.common, 1, &public.inputs().into()).unwrap(), VoteCheck::Ready));
+        assert!(matches!(seat.may_take(&mut node.common, 1, &public.inputs().into(), false).unwrap(), VoteCheck::Ready));
         // The batch that this member would vote for was never certified. The next list must still ask for its action.
         assert_eq!(seat.given.list(&seat.key, instance, 0, 1).unwrap().1.len(), 1);
         seat.given.has(&public.items);
@@ -2520,6 +2668,361 @@ mod tests {
         for (inbox, amounts, ok) in [(0, &[5_000_000, 6_000_000][..], true), (1, &[6_000_000], true), (1, &[5_000_000], false), (0, &[5_000_001], false), (2, &[1], false)] {
             assert_eq!(takes(&node, 0, inbox, amounts).is_ok(), ok, "{amounts:?} from {inbox} on");
         }
+    }
+
+    /// A locked committee seat that lost `view_path` across restart must still emit
+    /// a `report: None` wish so WISH entry sync progresses, throttle `FetchChain`
+    /// retries via `self.sent`, never emit a report or vote before recovery, and
+    /// immediately upgrade to `report: Some(...)` once its locked polka + path arrive.
+    #[test]
+    fn locked_seat_missing_view_path_emits_wish_and_throttles_ask_chain() {
+        use crate::config::{TwoGear, load_ed25519_signing_key};
+        use crate::core::Role;
+        use panzk_zkvm::solana_squared::blind_seq::{Ballot, StandSnapshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 2, tickets: 0, ticket_bits: 0, pool: false,
+            producers: vec![30, 25, 20, 15, 10], seats: 16, slot_len: 1, two_gear: true,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        made.manifest.two_gear = Some(TwoGear { fast_timeout_ms: 600, stall_slots: 12 });
+
+        let mut members: Vec<NodeCore> = (0..5).map(|i| {
+            let cfg = RoleConfig { wal_dir: dir.path().join(format!("wal-c{i}")), ..RoleConfig::load(&made.committee[i]).unwrap() };
+            let mut n = NodeCore::open(&cfg, &made.manifest).unwrap();
+            let l1 = crate::core::wish::synth_l1(&n.common, 10, 15);
+            n.handle(NodeIn::L1Observed(l1)).unwrap();
+            n.common.weigh().unwrap();
+            n
+        }).collect();
+        let member_keys: Vec<SigningKey> = (0..5)
+            .map(|i| load_ed25519_signing_key(RoleConfig::load(&made.committee[i]).unwrap().secret_key_file.unwrap()).unwrap())
+            .collect();
+        let prod0_key = load_ed25519_signing_key(RoleConfig::load(&made.producers[0]).unwrap().secret_key_file.unwrap()).unwrap();
+
+        // Build a valid view-0 fast block X + 70-stake prevote polka for (seq=0, round=1).
+        let (x, body_x, polka_x) = {
+            let mut p0 = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-p0"), ..RoleConfig::load(&made.producers[0]).unwrap() }, &made.manifest).unwrap();
+            let l1 = crate::core::wish::synth_l1(&p0.common, 10, 15);
+            p0.handle(NodeIn::L1Observed(l1)).unwrap();
+            p0.common.weigh().unwrap();
+            let public = PublicPart { slot: 1, prices: [1, 1, 1000], ..PublicPart::default() }.to_bytes();
+            let digest = PublicPart::digest(&public);
+            let lane = p0.common.com.lane(0, 0);
+            let (prev, pair) = p0.common.chain.as_ref().unwrap().before(0).unwrap();
+            let (blind, availability) = BlindBatch::new(
+                lane, prev, pair, vec![], vec![],
+                crate::core::producers::proposed_by(&digest, &prod0_key.verifying_key().to_bytes(), 1, Some(0)),
+            ).unwrap();
+            let x = p0.common.chain.as_mut().unwrap().fast_block(&prod0_key, 1, 0, &blind, digest).unwrap();
+            let body_x = crate::core::Body { blind, availability, public: public.into(), shows: Shows::default() };
+            let ballot = Ballot { lane: p0.common.com.round(0, 1), phase: Phase::Prevote, batch: x.batch };
+            let votes: Vec<_> = [0usize, 1, 3].into_iter().flat_map(|i| {
+                let Role::Committee(s) = &members[i].of else { panic!() };
+                s.members[&0].sign(&[ballot])
+            }).collect();
+            let polka_x = BlindCert::gather(&p0.common.com, ballot, &votes).unwrap();
+            (x, body_x, polka_x)
+        };
+
+        // Simulate restarted locked seat 0 with BOTH stand locked at round 1 AND the persisted
+        // ViewCertificate for polka_x in the WAL, while missing X on disk (the exact state a
+        // precommitter has after losing its chain dir). Drive through `NodeIn::Tick` and
+        // `NodeIn::Net(Wish)` so `recover_view` -> `clock.tick` runs end-to-end.
+        let node0 = &mut members[0];
+        node0.common.now_ms = 1_000;
+        let cert_rec = WalRecord::ViewCertificate {
+            number: 0,
+            round: 1,
+            phase: Phase::Prevote,
+            cert: crate::wire::encode_blind_cert(&polka_x).unwrap(),
+        };
+        node0.wal.append(&cert_rec).unwrap();
+        let Role::Committee(seat0) = &mut node0.of else { panic!() };
+        seat0.said.apply(&cert_rec);
+        seat0.said.committee_stands.insert(0, StandSnapshot { prevoted: Some(1), locked: Some((1, x.batch)), released: false });
+
+        // Other peers [1, 2, 3, 4] (70 stake) wish for view 2 via real NodeIn::Net(Wish).
+        let mut saw_wish = false;
+        let mut fetch_chains = 0usize;
+        for m in [1u32, 2, 3, 4] {
+            let w = crate::core::wish::sign_word(&node0.common, 0, m, 2, None, &member_keys[m as usize]);
+            let out = node0.handle(NodeIn::Net { from: PeerId::Committee(m), msg: WireMsg::Wish { word: w } }).unwrap();
+            saw_wish |= out.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::Wish { word }, .. } if word.view == 2 && word.report.is_none()));
+            fetch_chains += out.iter().filter(|e| matches!(e, NodeEffect::Send { msg: WireMsg::FetchChain { .. }, .. })).count();
+        }
+        // First tick at t=1000: if not already emitted when view 2 entered, `NodeIn::Tick` emits
+        // `report: None` wish AND one `FetchChain` (never failing inside `recover_view`).
+        let out1 = node0.handle(NodeIn::Tick { now_ms: 1_000, l1_slot: 15 }).unwrap();
+        saw_wish |= out1.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::Wish { word }, .. } if word.view == 2 && word.report.is_none()));
+        fetch_chains += out1.iter().filter(|e| matches!(e, NodeEffect::Send { msg: WireMsg::FetchChain { .. }, .. })).count();
+        assert!(saw_wish, "locked seat with ViewCertificate in WAL must emit report: None wish via NodeIn::Tick");
+        assert!(fetch_chains >= 1, "locked seat missing block must emit FetchChain");
+        let Role::Committee(seat0) = &node0.of else { panic!() };
+        assert!(seat0.said.views.get(&0).is_some_and(|w| w.view == 2 && w.report.is_none()));
+        assert!(!seat0.clock.voting(&node0.common, &seat0.said, 0, 2));
+
+        // Immediate next tick (< retry_ms): throttled, zero wish/FetchChain spam!
+        let out2 = node0.handle(NodeIn::Tick { now_ms: 1_001, l1_slot: 15 }).unwrap();
+        assert!(!out2.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::Wish { .. }, .. } | NodeEffect::Send { msg: WireMsg::FetchChain { .. }, .. })),
+            "must throttle ask_chain and wish retries, got {out2:?}");
+
+        // After retry_ms: re-emits `report: None` wish + one `FetchChain` through `NodeIn::Tick`.
+        let retry = node0.common.retry_ms();
+        let out3 = node0.handle(NodeIn::Tick { now_ms: 1_001 + retry, l1_slot: 15 }).unwrap();
+        assert!(out3.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::Wish { word }, .. } if word.view == 2 && word.report.is_none())));
+        assert_eq!(out3.iter().filter(|e| matches!(e, NodeEffect::Send { msg: WireMsg::FetchChain { .. }, .. })).count(), 1);
+
+        // Deliver X + body (recover_view restores polka_x from the persisted WAL ViewCertificate!):
+        // immediate upgrade to `report: Some(...)` with prior = polka_x!
+        node0.common.take_one(PeerId::Producer(0), &x, Some(body_x.to_wire()), None).unwrap();
+        let out4 = node0.handle(NodeIn::Tick { now_ms: 1_002 + retry, l1_slot: 15 }).unwrap();
+        assert!(out4.iter().any(|e| matches!(e, NodeEffect::Broadcast { msg: WireMsg::Wish { word }, .. }
+            if word.view == 2 && word.report.as_ref().is_some_and(|r| r.prior.as_ref().is_some_and(|p| p.0 == x.header.root())))));
+        assert!(!out4.iter().any(|e| matches!(e, NodeEffect::Send { msg: WireMsg::FetchChain { .. }, .. })));
+        let Role::Committee(seat0) = &node0.of else { panic!() };
+        assert!(seat0.clock.voting(&node0.common, &seat0.said, 0, 2));
+    }
+
+    /// G1 / B1+B2+B3 regression for Counterexample B (convicting seat 1 / stake 25
+    /// on [30, 25, 20, 15, 10], dropping total stake from 100 -> 75 so full-slab
+    /// t=3 violates `shut`):
+    /// - B1: an envelope already in a producer's draft is evicted on conviction with
+    ///   an error to its sender, ticket issuance stops for the invalidated slab, and
+    ///   later work builds cleanly.
+    /// - B2: an unlocked non-polka block containing the envelope is re-doubted on
+    ///   conviction and refused by `may_take(..., false)`.
+    /// - B3 (G1): a block `X` that already earned a certified polka before conviction
+    ///   is re-offered by a view-2 leader producer that NEVER held the polka before
+    ///   conviction (having re-doubted `X` on conviction, then learning `polka_pre`
+    ///   solely from member 0's `Wish` report while members 2 & 3 report `prior: None`),
+    ///   and its real `in_turn`-emitted `ProposeBlock(X)` passes `prefer` +
+    ///   `allow_before` + `may_take(..., true)` and locks under all 4 live members
+    ///   including member 4 who held neither `X` nor `polka_pre` before conviction.
+    #[test]
+    fn conviction_handles_draft_unlocked_lottery_and_certified_polka_cleanly() {
+        use crate::config::{TwoGear, load_ed25519_signing_key};
+        use crate::core::{Role, decode_hex_exact};
+        use crate::wire::{RpcRequest, RpcResponse, decode_vote};
+        use panzk_zkvm::solana_squared::blind_seq::Ballot;
+        use panzk_zkvm::solana_squared::slot_encrypt::ticket_lease::{TicketLease, TicketName};
+        use panzk_zkvm::solana_squared::slot_encrypt::{Setup, seal_single_use_ticket, verify_all_ticket_columns};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 4, tickets: 16, ticket_bits: 0, pool: false,
+            producers: vec![30, 25, 20, 15, 10], seats: 16, slot_len: 1, two_gear: true,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        made.manifest.two_gear = Some(TwoGear { fast_timeout_ms: 600, stall_slots: 12 });
+
+        let mut members: Vec<NodeCore> = (0..5).map(|i| {
+            let cfg = RoleConfig { wal_dir: dir.path().join(format!("wal-c{i}")), ..RoleConfig::load(&made.committee[i]).unwrap() };
+            let mut n = NodeCore::open(&cfg, &made.manifest).unwrap();
+            let l1 = crate::core::wish::synth_l1(&n.common, 10, 15);
+            n.handle(NodeIn::L1Observed(l1)).unwrap();
+            n.common.weigh().unwrap();
+            n
+        }).collect();
+        let member_keys: Vec<SigningKey> = (0..5)
+            .map(|i| load_ed25519_signing_key(RoleConfig::load(&made.committee[i]).unwrap().secret_key_file.unwrap()).unwrap())
+            .collect();
+        let prod0_key = load_ed25519_signing_key(RoleConfig::load(&made.producers[0]).unwrap().secret_key_file.unwrap()).unwrap();
+
+        let l1_init = crate::core::wish::synth_l1(&members[0].common, 10, 15);
+        let mut l1_convicted = l1_init.clone();
+        l1_convicted.slot = 16;
+        let prod1_pk: [u8; 32] = decode_hex_exact("prod1", &made.manifest.producers.as_ref().unwrap().list[1].ed25519_pubkey_hex).unwrap();
+        let mem1_pk = members[0].common.roster[1];
+        let drop_stake = made.manifest.producers.as_ref().unwrap().list[1].stake;
+        l1_convicted.voters.retain(|v| v.key != prod1_pk && v.key != mem1_pk);
+        for t in &mut l1_convicted.tables {
+            t.left -= drop_stake;
+        }
+
+        // Build a valid full-slab (t=3, all 5 seats) leased SealedGgEnvelope on ticket (0, 0).
+        let slab = made.manifest.ticket_slab.as_ref().unwrap().slab().unwrap();
+        let setup = Setup::new_single_use(slab.seed, slab.roots.len()).unwrap();
+        let cols: Vec<_> = (0..5).map(|i| {
+            let Role::Committee(s) = &members[i].of else { panic!() };
+            s.tickets.as_ref().unwrap().column((slab.slab_id, 0)).unwrap()
+        }).collect();
+        let keys = verify_all_ticket_columns(&setup, slab.epoch, slab.slab_id, 0, slab.tickets, &slab.roots, &cols).unwrap();
+        let owner = SigningKey::from_bytes(&[0x42; 32]);
+        let owner_pk = owner.verifying_key().to_bytes();
+        let name = TicketName { vault: members[0].common.env.instance, epoch: slab.epoch, slab_id: slab.slab_id, ticket_j: 0 };
+        let lease_word = name.lease_word(&owner_pk);
+        let lease = TicketLease {
+            owner: owner_pk,
+            signatures: (0..5u32).map(|i| (i, member_keys[i as usize].sign(&lease_word).to_bytes())).collect(),
+        };
+        let env = seal_single_use_ticket(&setup, slab.epoch, slab.slab_id, 0, slab.threshold as usize, &keys, None, b"b123", &[0x33; 32])
+            .unwrap().0
+            .owned_by(members[0].common.env.instance, lease, |w| owner.sign(w).to_bytes());
+        let env_action = MempoolAction::SealedGgEnvelope {
+            envelope_wire_hex: hex::encode(env.to_bytes()),
+            payer_pubkey_hex: None, fee: 0, fee_signature_hex: None,
+        };
+        let shows = crate::inputs::Shows {
+            seal: None,
+            tickets_hex: vec![hex::encode(crate::tickets::Opening::encode(cols.iter(), std::iter::empty()))],
+        };
+
+        // --- B1: envelope sits in Producer 0's draft, then seat 1 is convicted ---
+        let mut p0 = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-p0"), ..RoleConfig::load(&made.producers[0]).unwrap() }, &made.manifest).unwrap();
+        p0.handle(NodeIn::L1Observed(l1_init.clone())).unwrap();
+        p0.common.weigh().unwrap();
+        // Submit first so Producer 0 records `lacks[(0, 0)]`, then deliver all 5 columns so it enters `draft`.
+        let sub_out = p0.handle(NodeIn::ClientRpc { req_id: 101, req: RpcRequest::SubmitAction { action: env_action.clone() } }).unwrap();
+        assert!(!sub_out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 101, resp: RpcResponse::Err(_) })),
+            "valid pre-conviction envelope must queue/enter draft, got {sub_out:?}");
+        for (i, col) in cols.iter().enumerate() {
+            let col_out = p0.handle(NodeIn::Net { from: PeerId::Committee(i as u32), msg: crate::tickets::column_msg(col) }).unwrap();
+            assert!(!col_out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 101, resp: RpcResponse::Err(_) })),
+                "column delivery must not reject valid envelope, got {col_out:?}");
+        }
+        // Tick once so Producer 0 runs `follow -> take` and moves the envelope into its live draft.
+        let tick_out = p0.handle(NodeIn::Tick { now_ms: 100, l1_slot: 15 }).unwrap();
+        assert!(!tick_out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 101, resp: RpcResponse::Err(_) })),
+            "valid pre-conviction envelope must enter draft on tick, got {tick_out:?}");
+        // Conviction arrives while envelope is sitting in draft: immediately evicted with error to sender!
+        let conv_out = p0.handle(NodeIn::L1Observed(l1_convicted.clone())).unwrap();
+        assert!(conv_out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 101, resp: RpcResponse::Err(msg) } if msg.contains("ticket not openable"))),
+            "B1: conviction must evict unopenable envelope from draft with error reply, got {conv_out:?}");
+        // Ticket issuance must refuse the invalidated slab.
+        let ask_out = p0.handle(NodeIn::ClientRpc { req_id: 102, req: RpcRequest::GetTicket { owner_hex: hex::encode(owner_pk) } }).unwrap();
+        assert!(ask_out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 102, resp: RpcResponse::Err(_) })),
+            "B1: must stop issuing tickets from invalidated slab, got {ask_out:?}");
+
+        // Build scheduled block X + body carrying env_action and its ticket columns.
+        let public_bytes = PublicPart {
+            slot: 1, prices: [1, 1, 1000],
+            items: vec![crate::book::PublicItem::from(env_action.clone())],
+            open_tickets: vec![crate::tickets::number((slab.slab_id, 0))],
+            ..PublicPart::default()
+        }.to_bytes();
+        let digest = PublicPart::digest(&public_bytes);
+        let (prev, pair) = members[0].common.chain.as_ref().unwrap().before(0).unwrap();
+        let (blind, availability) = BlindBatch::new(
+            members[0].common.com.lane(0, 0), prev, pair, vec![], vec![],
+            crate::core::producers::proposed_by(&digest, &prod0_key.verifying_key().to_bytes(), 1, Some(0)),
+        ).unwrap();
+        let mut p_builder = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-pb"), ..RoleConfig::load(&made.producers[0]).unwrap() }, &made.manifest).unwrap();
+        p_builder.handle(NodeIn::L1Observed(l1_init.clone())).unwrap();
+        let x = p_builder.common.chain.as_mut().unwrap().fast_block(&prod0_key, 1, 0, &blind, digest).unwrap();
+        let body_x = crate::core::Body { blind, availability, public: public_bytes.into(), shows };
+
+        // --- B2: unlocked block vouched before conviction is re-doubted & refused after conviction ---
+        let mut c_b2 = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-b2"), ..RoleConfig::load(&made.committee[0]).unwrap() }, &made.manifest).unwrap();
+        c_b2.handle(NodeIn::L1Observed(l1_init.clone())).unwrap();
+        c_b2.common.take_one(PeerId::Producer(0), &x, Some(body_x.to_wire()), None).unwrap();
+        assert!(c_b2.common.chain.as_ref().unwrap().doubts().is_empty(), "B2: block must be vouched before conviction");
+        c_b2.handle(NodeIn::L1Observed(l1_convicted.clone())).unwrap();
+        assert!(c_b2.common.chain.as_ref().unwrap().doubts().iter().any(|b| b.header.root() == x.header.root()),
+            "B2: unlocked block with unopenable envelope must be re-doubted after conviction");
+        let Role::Committee(seat_b2) = &mut c_b2.of else { panic!() };
+        assert!(seat_b2.may_take(&mut c_b2.common, 0, &body_x.public, false).is_err(),
+            "B2: may_take without certified polka must refuse unopenable envelope after conviction");
+
+        // --- B3 (G1): polka forms BEFORE conviction, then seat 1 is convicted BEFORE lock -> X still locks ---
+        // Dishonest leader only showed PolkaReached to seat 0 (30/75 > 1/3) and to NO producer;
+        // seats 2, 3, 4 and the view-2 leader producer never received the polka before conviction.
+        let ballot_pre = Ballot { lane: members[0].common.com.round(0, 1), phase: Phase::Prevote, batch: x.batch };
+        let pre_votes: Vec<_> = [0usize, 1, 3].into_iter().flat_map(|i| {
+            let Role::Committee(s) = &members[i].of else { panic!() };
+            s.members[&0].sign(&[ballot_pre])
+        }).collect();
+        let polka_pre = BlindCert::gather(&members[0].common.com, ballot_pre, &pre_votes).unwrap();
+        members[0].common.take_one(PeerId::Producer(0), &x, Some(body_x.to_wire()), None).unwrap();
+        assert!(members[0].common.chain.as_mut().unwrap().prefer(&polka_pre).unwrap());
+
+        // Identify the post-conviction view-2 scheduled leader producer, give it X + body_x
+        // WITHOUT polka_pre, then convict seat 1 (stake 25) everywhere.
+        for i in [0usize, 2, 3, 4] {
+            members[i].handle(NodeIn::L1Observed(l1_convicted.clone())).unwrap();
+            members[i].common.now_ms = 2_000;
+        }
+        let leader_pk = members[0].common.chain.as_ref().unwrap().scheduled(0, 1).unwrap();
+        let leader_idx = (0..5usize)
+            .find(|&i| load_ed25519_signing_key(RoleConfig::load(&made.producers[i]).unwrap().secret_key_file.unwrap()).unwrap().verifying_key().to_bytes() == leader_pk)
+            .expect("scheduled view-2 leader");
+        let mut leader_node = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-leader"), ..RoleConfig::load(&made.producers[leader_idx]).unwrap() }, &made.manifest).unwrap();
+        leader_node.handle(NodeIn::L1Observed(l1_init.clone())).unwrap();
+        leader_node.common.take_one(PeerId::Producer(0), &x, Some(body_x.to_wire()), None).unwrap();
+        assert!(leader_node.common.chain.as_ref().unwrap().doubts().is_empty(), "B3: leader vouches X before conviction");
+        leader_node.handle(NodeIn::L1Observed(l1_convicted.clone())).unwrap();
+        assert!(leader_node.common.chain.as_ref().unwrap().doubts().iter().any(|b| b.header.root() == x.header.root()),
+            "B3: leader without polka must re-doubt X on conviction");
+        leader_node.common.now_ms = 2_000;
+
+        // On the post-conviction scope, ONLY seat 0 (30/75 > 1/3) reports prior=polka_pre;
+        // seats 2 (20) and 3 (15) report prior=None (total 65/75 > 2/3).
+        let polka_hex = hex::encode(crate::wire::encode_blind_cert(&polka_pre).unwrap());
+        let reports: Vec<_> = [0usize, 2, 3].into_iter().map(|i| {
+            let tip = members[i].common.chain.as_ref().unwrap().tip().root();
+            let prior = (i == 0).then(|| (x.header.root(), polka_hex.clone()));
+            crate::core::wish::sign_word(
+                &members[i].common, 0, i as u32, 2,
+                Some(crate::wire::ViewReport { tip, prior }),
+                &member_keys[i],
+            )
+        }).collect();
+        // Deliver the 3 Wish reports to the leader producer, then tick past the 3Δ collection window:
+        // prefer_report + view_path_certified must clear doubt and emit a real ProposeBlock(X) with polka_pre!
+        for w in &reports {
+            leader_node.handle(NodeIn::Net { from: PeerId::Committee(w.member), msg: WireMsg::Wish { word: w.clone() } }).unwrap();
+        }
+        let leader_out = leader_node.handle(NodeIn::Tick { now_ms: 2_200, l1_slot: 16 }).unwrap();
+        let propose = leader_out.into_iter().find_map(|e| match e {
+            NodeEffect::Broadcast { target: crate::core::BroadcastTarget::AllCommittee, msg: msg @ WireMsg::ProposeBlock { number: 0, round: 2, polka_hex: Some(_), proof: Some(_), .. } } => Some(msg),
+            _ => None,
+        }).expect("B3 (G1): view-2 leader without prior polka must emit ProposeBlock(X) from Wish reports");
+        if let WireMsg::ProposeBlock { ref block_hex, .. } = propose {
+            assert_eq!(crate::core::Common::block_of(block_hex).unwrap().header.root(), x.header.root());
+        }
+        // Deliver other members' view-2 wishes and tick so each live member enters view 2
+        // with its own persisted ViewStatement report, then deliver the REAL leader-emitted ProposeBlock(X).
+        let mut post_prevotes = vec![];
+        for i in [0usize, 2, 3, 4] {
+            for w in reports.iter().filter(|w| w.member != i as u32) {
+                members[i].handle(NodeIn::Net { from: PeerId::Committee(w.member), msg: WireMsg::Wish { word: w.clone() } }).unwrap();
+            }
+            members[i].handle(NodeIn::Tick { now_ms: 2_000, l1_slot: 16 }).unwrap();
+            let out_p = members[i].handle(NodeIn::Net { from: PeerId::Producer(leader_idx as u32), msg: propose.clone() }).unwrap();
+            let out_t = members[i].handle(NodeIn::Tick { now_ms: 2_201, l1_slot: 16 }).unwrap();
+            for e in out_p.into_iter().chain(out_t) {
+                if let NodeEffect::Send { msg: WireMsg::CastVote { vote_wire_hex, .. }, .. } = e {
+                    let v = decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap();
+                    if v.ballot.phase == Phase::Prevote && v.ballot.lane.round == 2 && v.ballot.batch == x.batch && !post_prevotes.contains(&v) {
+                        post_prevotes.push(v);
+                    }
+                }
+            }
+        }
+        assert_eq!(post_prevotes.len(), 4, "B3 (G1): all 4 live members (incl. member 4 who lacked X before conviction) must prevote leader-emitted polka'd X");
+        // Gather post-conviction polka, deliver to all 4 -> precommits -> lock X!
+        let ballot_post = Ballot { lane: members[0].common.com.round(0, 2), phase: Phase::Prevote, batch: x.batch };
+        let polka_post = BlindCert::gather(&members[0].common.com, ballot_post, &post_prevotes).unwrap();
+        let polka_post_hex = hex::encode(crate::wire::encode_blind_cert(&polka_post).unwrap());
+        let mut post_precommits = vec![];
+        for i in [0usize, 2, 3, 4] {
+            let out = members[i].handle(NodeIn::Net { from: PeerId::Producer(leader_idx as u32), msg: WireMsg::PolkaReached { polka_cert_hex: polka_post_hex.clone() } }).unwrap();
+            for e in out {
+                if let NodeEffect::Send { msg: WireMsg::CastVote { vote_wire_hex, .. }, .. } = e {
+                    let v = decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap();
+                    if v.ballot.phase == Phase::Precommit && v.ballot.lane.round == 2 && v.ballot.batch == x.batch && !post_precommits.contains(&v) {
+                        post_precommits.push(v);
+                    }
+                }
+            }
+        }
+        assert_eq!(post_precommits.len(), 4, "B3 (G1): all 4 live members must precommit X");
+        let lock_ballot = Ballot { lane: members[0].common.com.round(0, 2), phase: Phase::Precommit, batch: x.batch };
+        let lock_cert = BlindCert::gather(&members[0].common.com, lock_ballot, &post_precommits).unwrap();
+        let c4 = &mut members[4].common;
+        c4.chain.as_mut().unwrap().lock_by(&lock_cert, &c4.com, &c4.roster).unwrap();
+        assert_eq!(c4.chain.as_ref().unwrap().locked(), 1, "B3 (G1): X must lock cleanly after conviction between polka and lock");
     }
 }
 

@@ -931,6 +931,14 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
             "tibe-zeta",
             format!("seq {seq} pool {pool}: {}", hex::encode(w_digest)),
         ),
+        WalRecord::ViewStatement(w) => (
+            "view",
+            format!("batch {}, view {}, member {}{}", w.number, w.view, w.member, if w.report.is_some() { ", report" } else { "" }),
+        ),
+        WalRecord::ViewCertificate { number, round, phase, cert } => (
+            "view-cert",
+            format!("batch {number}, round {round}, {phase:?}: {} bytes", cert.len()),
+        ),
     };
     if each {
         return all.iter().enumerate().map(|(i, r)| { let (kind, what) = line(r); format!("{i:>6} {kind:<10} {what}") }).collect();

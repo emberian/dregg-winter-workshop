@@ -399,6 +399,8 @@ impl Tally {
 
 /// A producer's side of the slots.
 struct Turn {
+    clock: super::wish::Clock,
+    proof: Option<wire::ViewProof>,
     draws: Draws,
     /// Height, slot and local time at the start of demand. Neither
     /// retries nor a new proposer move the outage deadline.
@@ -959,6 +961,11 @@ pub(super) struct Sequencer {
     granted: Vec<(u64, Value)>,
     logged: Option<(u64, Vec<Reservation>)>,
     blind: BTreeMap<u32, SealedOrder>,
+    /// The encryption lane round (`self.round(c)`) that every order currently
+    /// held in `self.blind` was checked against. If `self.round(c)` advances
+    /// before `close()`, stale lane-bound orders are drained and rejected rather
+    /// than packed into a later round's `BlindBatch`.
+    blind_round: Option<u8>,
     queue: VecDeque<Waits>,
     /// Actions whose proofs are being checked beside this node, by the number of the checks.
     checking: BTreeMap<u64, Waits>,
@@ -1054,6 +1061,7 @@ pub(super) struct Sequencer {
     ticket_asks: Vec<(u64, Ticket, u64, [u8; 32])>,
     /// The members' signatures that a ticket which was asked for is its asker's, as they come. With as many as open an envelope the ticket is answered.
     leases: BTreeMap<Ticket, TicketLease>,
+    active: BTreeMap<Ticket, ([u8; 32], BTreeMap<u32, [u8; 64]>)>,
     /// A seat that has not sent its key of a ticket that somebody waits for, and since when the members are asked for it too ([`Self::finds_silent`]).
     silent: Option<(Ticket, u32)>,
     /// By the ticket and the seat, the members that the seat did not answer, each with its signature of that ([`tickets::silent_word`]), and when the last of those came: a member sends its word again for as
@@ -1192,7 +1200,7 @@ impl Sequencer {
                 let mut draws = Draws::new(&key);
                 let (signed, proposed) = k.signed_position()?;
                 signed.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, demand: None, given_out: false, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, me: i.unwrap_or(0) as u32, turn_of: i.unwrap_or(0) as u64 + 1, lacks_ms: 0, lacks: (0, 0) });
+                turn = Some(Turn { clock: Default::default(), proof: None, draws, demand: None, given_out: false, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, me: i.unwrap_or(0) as u32, turn_of: i.unwrap_or(0) as u64 + 1, lacks_ms: 0, lacks: (0, 0) });
             }
         }
         // Which of the makers of batches this is, and of how many.
@@ -1266,6 +1274,7 @@ impl Sequencer {
             granted: vec![],
             logged: replay.reserved.map(|(seq, by)| (seq, by.into_iter().map(|(payer, signature)| Reservation { payer, signature }).collect())),
             blind: BTreeMap::new(),
+            blind_round: None,
             queue: VecDeque::new(),
             checking: BTreeMap::new(),
             flight: None,
@@ -1327,7 +1336,7 @@ impl Sequencer {
             unsure: BTreeMap::new(),
             signs: vec![],
             ticket_asks: vec![],
-            leases: BTreeMap::new(),
+            leases: BTreeMap::new(), active: BTreeMap::new(),
             silent: None,
             silent_words: BTreeMap::new(),
         })
@@ -1834,6 +1843,7 @@ impl Sequencer {
         }
         draft.hold(key)?;
         self.blind.insert(o.ticket, o);
+        self.blind_round = Some(want.round);
         let promised = self.promise(most);
         self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: most, promised, desk: false, signed: None });
         self.house(c, None)
@@ -1893,6 +1903,8 @@ impl Sequencer {
             if !t.owned(&e) {
                 return Err(format!("the envelope under ticket {} is not signed by the key that the ticket was given to: ask for a ticket under a key of your own (GET /ggm/ticket?owner=<key>) and sign the envelope with it", e.ticket_j));
             }
+            let (plan, _) = t.opening(&e).ok_or("the envelope is not sealed to a valid opening plan of its slab")?;
+            c.check_ticket_plan(self.head.seq, &plan, false)?;
         }
         match (&action, crate::book::spent_nullifiers(&action)) {
             (MempoolAction::FlowCurveOrder { .. } | MempoolAction::FissionOrder { .. }, _) => self.put_window(c, |_| true)?,
@@ -2028,7 +2040,7 @@ impl Sequencer {
             }
             let (late, asks): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| c.now_ms.saturating_sub(a.2) >= MOST_ASKED_MS);
             self.ticket_asks = asks;
-            late.iter().for_each(|a| drop(self.leases.remove(&a.1)));
+            late.iter().for_each(|a| { self.leases.remove(&a.1); self.active.remove(&a.1); });
             for a in late {
                 let lacks = self.lacks_of(c, a.1);
                 out.push(reply(a.0, Err(if lacks.is_empty() {
@@ -2478,8 +2490,10 @@ impl Sequencer {
             }
             // It is of the batch that takes what comes now.
             let (seq, epoch) = (self.next_seq(), c.env.shares.epoch_of(self.next_seq()));
-            // The log has them as given before anybody gets one.
-            if let Some(run) = self.stock.wants(t, epoch)? {
+            // The log has them as given before anybody gets one. Stop issuing
+            // from any slab whose opening rule no longer holds under the current
+            // stake weights (e.g. after an L1 conviction).
+            if let Some(run) = self.stock.wants_if(t, epoch, |slab| c.slab_openable(seq, slab).is_ok())? {
                 // Before a quorum has signed the state that has the slab, the members may not know it, and would seal nothing under it.
                 if !c.newest().seats.is_made(run.0) {
                     return Err("the members have just registered their keys of the next tickets: try again".into());
@@ -2590,12 +2604,14 @@ impl Sequencer {
     fn ask_lease(&self, c: &Common, at: Ticket, owner: &[u8; 32]) -> Effects {
         let have = self.leases.get(&at).filter(|l| l.owner == *owner);
         let seats = c.tickets.iter().flat_map(|t| t.seats(at.0));
-        let lacks = seats.filter(|m| have.is_none_or(|l| !l.signatures.iter().any(|s| s.0 as usize == *m)));
+        let word = c.tickets.as_ref().and_then(|t| t.active_word(at, owner));
+        let lacks = seats.filter(|m| have.is_none_or(|l| !l.signatures.iter().any(|s| s.0 as usize == *m))
+            || word.is_some_and(|w| self.active.get(&at).is_none_or(|(tag, by)| *tag != w || !by.contains_key(&(*m as u32)))));
         lacks.map(|m| send(PeerId::Committee(m as u32), WireMsg::LeaseTicket { slab: at.0, ticket: at.1, owner_hex: hex::encode(owner) })).collect()
     }
 
     /// A member's word that the ticket `at` is the key's that asked for it here.
-    fn on_leased(&mut self, c: &Common, from: PeerId, at: Ticket, member: u32, owner: &str, signature: &str) -> Result<Effects, String> {
+    fn on_leased(&mut self, c: &Common, from: PeerId, at: Ticket, member: u32, owner: &str, signature: &str, active: Option<&str>) -> Result<Effects, String> {
         let t = c.tickets.as_ref().ok_or("no tickets here")?;
         let (owner, signature): ([u8; 32], [u8; 64]) = (decode_hex_exact("a ticket's owner", owner)?, decode_hex_exact("a member's word of a ticket", signature)?);
         if from != PeerId::Committee(member) {
@@ -2607,6 +2623,13 @@ impl Sequencer {
         }
         if !t.is_gift(at, &owner, member, &signature) {
             return Err("not the member's word that the ticket is the key's that asked for it".into());
+        }
+        if let Some(word) = t.active_word(at, &owner) {
+            let Some(sig) = active.and_then(|s| decode_hex_exact("active seats", s).ok()) else { return Ok(vec![]) };
+            if !t.members_of(at.0).and_then(|m| m.get(member as usize)).is_some_and(|key| signed_by(key, &word, &sig)) { return Ok(vec![]); }
+            let (tag, by) = self.active.entry(at).or_default();
+            if *tag != word { *tag = word; by.clear(); }
+            by.insert(member, sig);
         }
         let lease = self.leases.entry(at).or_insert_with(|| TicketLease { owner, signatures: vec![] });
         if let Err(place) = lease.signatures.binary_search_by_key(&member, |s| s.0) {
@@ -2627,11 +2650,12 @@ impl Sequencer {
     /// The seats that `e` is sealed to and that have said nothing here for a while, where those that are left are too few to open it. None where it is sealed to every member: then whoever locks a
     /// batch opens it ([`tickets::opens`]). An envelope of a slab that is without a seat may be locked with that seat's vote, and by others than those that open it.
     fn silent_openers(&self, c: &Common, e: &SingleUseTicketEnvelope) -> Vec<u32> {
-        let Some((s, seats)) = c.tickets.as_ref().and_then(|t| t.slab_of(e.slab_id).zip(t.sealed_to(e))) else { return vec![] };
+        let Some((s, (plan, _))) = c.tickets.as_ref().and_then(|t| t.slab_of(e.slab_id).zip(t.opening(e))) else { return vec![] };
+        let seats = plan.columns;
         let all = seats.len();
         let answers = |i: &u32| self.heard.get(i).is_some_and(|at| c.now_ms <= at + 2 * c.retry_ms() + c.round_ms);
         let silent: Vec<u32> = seats.into_iter().map(|i| i as u32).filter(|i| !answers(i)).collect();
-        if all == s.roots.len() || all - silent.len() >= s.threshold as usize { vec![] } else { silent }
+        if all == s.roots.len() || all - silent.len() >= plan.threshold { vec![] } else { silent }
     }
 
     /// Whether `a` is an envelope that nothing opens yet, since a member's key of its ticket is not here, or since too few of those that it is sealed to answer. It is in no batch before: one that is
@@ -2711,7 +2735,14 @@ impl Sequencer {
             }
             // As many members as open an envelope say that the ticket is its asker's: before that it is told to nobody, since nobody would seal under it.
             let Some(lease) = self.leases.get(&at).filter(|l| t.leased(at, l)).cloned() else { return out };
+            let mut proof = None;
+            if let Some(word) = t.active_word(at, &lease.owner) {
+                let Some((_, by)) = self.active.get(&at).filter(|(tag, _)| *tag == word) else { return out };
+                if !self.head.seats.are_enough(&c.env, at.0, by.keys().copied()) { return out; }
+                proof = Some(by.iter().map(|(member, sig)| json!({ "member": member, "signature": hex::encode(sig) })).collect::<Vec<_>>());
+            }
             self.leases.remove(&at);
+            self.active.remove(&at);
             let all: Vec<_> = t.seats(at.0).filter_map(|i| all.get(&i).cloned()).collect();
             let (now, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ticket_asks).into_iter().partition(|a| a.1 == at);
             self.ticket_asks = wait;
@@ -2719,7 +2750,10 @@ impl Sequencer {
                 // Any of the others may be the one that opens what is sealed with it.
                 out.extend(all.iter().map(|k| to_all(BroadcastTarget::AllProducers, tickets::column_msg(k))));
             }
-            out.extend(now.into_iter().map(|a| reply(a.0, t.told_to(at, &all, c.walk(epoch), &lease))));
+            out.extend(now.into_iter().map(|a| reply(a.0, t.told_to(at, &all, c.walk(epoch), &lease).map(|mut v| {
+                if let Some(p) = &proof { v["lease"]["active"] = json!(p); }
+                v
+            }))));
         }
         out
     }
@@ -2884,6 +2918,9 @@ impl Sequencer {
             }
         };
         let (round, (prev, pair)) = (self.round(c), self.before(c));
+        if !self.blind.is_empty() && self.blind_round != Some(round) {
+            return Err(format!("stale lane-bound sealed orders for batch {}, round {round}", self.head.seq));
+        }
         let named = by.map_or(digest, |slot| proposed_by(&digest, &self.me(), slot, view));
         let lane = c.com.lane(self.head.seq, round);
         let (blind, availability) =
@@ -2891,6 +2928,7 @@ impl Sequencer {
         let p = Proposal { round, blind, availability, public: public.into(), shows, polka: None, lock: None };
         (self.draft, self.since) = (None, None);
         self.blind.clear();
+        self.blind_round = None;
         self.reservations.clear();
         Ok(Some(p))
     }
@@ -3111,8 +3149,32 @@ impl Sequencer {
         }
         let mut out = vec![];
         if let Some(clock) = c.manifest.two_gear {
-            let Some(slot) = k.slot(c.l1_slot) else { return Ok(out) };
             let Some(number) = k.voting() else { return Ok(out) };
+            if k.done() < number || self.head.seq < number { return Ok(out); }
+            // Process recovery proposals (`offer.tip.is_some()`) before both the
+            // L1 slot gate and the idle early return: replay signs no new slot and
+            // an otherwise idle restarted leader may hold the report quorum proving
+            // that a prior fast or lottery candidate must be replayed.
+            if let Some(offer) = t.clock.offer(c, number, &self.key)
+                && offer.tip.is_some()
+                && t.asked.as_ref().is_none_or(|a| a.number != number || a.round < offer.view)
+            {
+                let round = offer.view;
+                let root = offer.tip.expect("checked tip");
+                // Replay the entire checked value, never regenerate the
+                // body, take a new encryption lane, or sign another slot.
+                let batch = k.any(&root).ok_or("missing view candidate")?.batch;
+                t.proof = Some(super::wish::prove(c, number, round, root, offer.reports, &self.key)?);
+                if let Some(p) = &offer.polka && let Some(k) = &mut c.chain {
+                    let _ = k.prefer(p)?;
+                }
+                let polkas = offer.polka.into_iter().map(|p| (p.ballot.lane.round, p)).collect();
+                let asked = Asked { number, round, block: root, batch, tally: Tally { polkas, ..Default::default() },
+                    since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0 };
+                out.extend(self.ask(c, asked)?);
+                return Ok(out);
+            }
+            let Some(slot) = k.slot(c.l1_slot) else { return Ok(out) };
             let growing = k.next_seq() > number;
             let pending = k.pending_fast().map(|b| (b.slot(), b.fast_view.unwrap()));
             // An unlocked payload is still work. Only the first block of
@@ -3121,8 +3183,11 @@ impl Sequencer {
             let outstanding = growing && (k.empty_at(number).is_none()
                 || !self.queue.is_empty() || !self.checking.is_empty()
                 || c.l1.as_ref().is_some_and(|l| l.deposits_total_count > self.head.ledger.inbox));
-            if !growing && self.draft.is_some() {
-                out.extend(self.take_listed(c)?);
+            if !growing {
+                self.drop_stale_blind(c, &mut out)?;
+                if self.draft.is_some() {
+                    out.extend(self.take_listed(c)?);
+                }
             }
             let work = self.has_some(c);
             let pays = self.pays_its_way(c);
@@ -3130,7 +3195,7 @@ impl Sequencer {
             let given_out = !pays && pending.is_none() && self.purse.is_some_and(|p| p.left(c.now_ms).0 == 0);
             let k = c.chain.as_ref().expect("producer chain");
             let t = self.turn.as_mut().expect("producer turn");
-            if !outstanding && pending.is_none() && !work {
+            if !outstanding && pending.is_none() && !work && k.polka().is_none() && !growing {
                 t.demand = None;
                 return Ok(out);
             }
@@ -3139,27 +3204,26 @@ impl Sequencer {
                 t.demand = Some((number, slot, c.now_ms));
             }
             t.given_out = given_out;
-            let (_, began, since) = t.demand.unwrap();
+            let (_, began, _) = t.demand.unwrap();
+            if !given_out || growing || k.polka().is_some() || pending.is_some() {
+                out.extend(t.clock.demand(c, number, t.me, &self.key));
+            }
             let draw = self.draft.as_ref().is_some_and(|d| super::needs_draw(d.items()));
             let fallback = began.saturating_add(if draw || given_out { 0 } else { clock.stall_slots });
-            if !growing && slot < fallback {
-                // A timeout alone must not reuse a ballot round if the
-                // confirmed Solana clock stops. View zero also needs a
-                // fresh slot after the parent.
-                let first = began.max(k.tip().summary.global_slot.saturating_add(1));
-                let elapsed = c.now_ms.saturating_sub(since) / clock.fast_timeout_ms;
-                let view = u32::try_from(elapsed.min(slot.saturating_sub(first))).unwrap_or(u32::MAX);
-                if !work || self.head.seq != number || self.flight.is_some() || self.behind.len() >= MOST_UNSETTLED
-                    || k.polka().is_some() || t.draws.past(slot) || slot <= k.tip().summary.global_slot
-                    || pending.is_some_and(|(s, v)| s >= slot || v >= view)
-                    || t.proposed.is_some_and(|was| was >= (number, view))
-                    || k.scheduled(number, view) != Some(self.key.verifying_key().to_bytes())
-                    || t.mine.is_some()
-                    || k.of_number(number) >= usize::from(c.manifest.max_rounds)
+            let fresh_offer = t.clock.offer(c, number, &self.key)
+                .filter(|offer| offer.tip.is_none() && t.asked.as_ref().is_none_or(|a| a.number != number || a.round < offer.view));
+            if let Some(offer) = fresh_offer
+                && let Some(view) = offer.view.checked_sub(1).and_then(|v| u32::try_from(v).ok())
+            {
+                let round = offer.view;
+                let can_propose = !growing && work && !draw && !given_out && self.head.seq == number && self.flight.is_none()
+                    && self.behind.len() < MOST_UNSETTLED && k.polka().is_none() && !t.draws.past(slot)
+                    && slot > k.tip().summary.global_slot && pending.is_none_or(|(s, v)| s < slot && v < view)
+                    && t.proposed.is_none_or(|was| was < (number, view)) && t.mine.is_none()
+                    && k.of_number(number) < usize::from(c.manifest.max_rounds);
+                if can_propose
+                    && let Some(p) = self.prepare_block(c, wal, slot, Some(view), &mut out)?
                 {
-                    return Ok(out);
-                }
-                if let Some(p) = self.prepare_block(c, wal, slot, Some(view), &mut out)? {
                     let body = Body { blind: p.blind, availability: p.availability, public: p.public, shows: p.shows };
                     let k = c.chain.as_mut().expect("producer chain");
                     let t = self.turn.as_mut().expect("producer turn");
@@ -3168,6 +3232,7 @@ impl Sequencer {
                     match b {
                         Ok(block) => {
                             t.proposed = Some((number, view));
+                            t.proof = Some(super::wish::prove(c, number, round, block.header.root(), offer.reports, &self.key)?);
                             if let Some(p) = &mut self.purse {
                                 p.batch(c.now_ms, pays);
                             }
@@ -3180,13 +3245,14 @@ impl Sequencer {
                             out.push(alert("producer", e));
                         }
                     }
+                    return Ok(out);
                 }
-                return Ok(out);
             }
+            if !growing && slot < fallback { return Ok(out); }
             // No back-drawing into the fast rounds. Once the first VRF
             // block is held, only VRF wins can add to the unlocked suffix.
             if !growing {
-                t.draws.after(fallback.saturating_sub(1));
+                self.turn.as_mut().expect("producer turn").draws.after(fallback.saturating_sub(1));
             }
         }
         let k = c.chain.as_ref().expect("producer chain");
@@ -3214,11 +3280,38 @@ impl Sequencer {
         Ok(out)
     }
 
+    /// Whether any `SealedGgEnvelope` sitting in the current draft can no
+    /// longer be opened under the current stake weights (for instance, after an
+    /// L1 conviction).
+    fn has_unopenable_envelope(&self, c: &Common) -> bool {
+        self.waiting.iter().any(|w| {
+            envelope_of(&w.action).is_some_and(|e| {
+                c.tickets.as_ref().is_none_or(|t| t.opening(&e).is_none())
+                    || c.check_envelope_openable(self.head.seq, &e, false).is_err()
+            })
+        })
+    }
+
+    /// If `self.round(c)` advanced after a lane-bound sealed order entered
+    /// `self.blind` (for example, a view-0 proposal arrived before view-1
+    /// prepares a fresh block), or an L1 conviction invalidated an envelope
+    /// already in `self.waiting`, rebuild the draft so stale or unopenable
+    /// items are rejected cleanly with an error to their sender.
+    fn drop_stale_blind(&mut self, c: &mut Common, out: &mut Effects) -> Result<(), String> {
+        if (!self.blind.is_empty() && self.blind_round != Some(self.round(c))) || self.has_unopenable_envelope(c) {
+            let again = self.unmade(out);
+            self.queue.extend(again);
+            out.extend(self.take(c)?);
+        }
+        Ok(())
+    }
+
     fn prepare_block(&mut self, c: &mut Common, wal: &mut Wal, slot: u64, view: Option<u32>, out: &mut Effects) -> Result<Option<Proposal>, String> {
         // More blocks for this number than rounds: its orders would have the keys of another's.
         let rounds = c.chain.as_ref().is_some_and(|k| k.of_number(self.head.seq) < usize::from(c.manifest.max_rounds));
         let mut p = None;
         if self.level(c) && rounds && self.flight.is_none() && self.behind.len() < MOST_UNSETTLED {
+            self.drop_stale_blind(c, out)?;
             // [`Self::follow`] has said what is wrong with a draft that cannot be made.
             out.extend(self.take(c).unwrap_or_default());
             if self.draft.is_some() {
@@ -3331,15 +3424,16 @@ impl Sequencer {
             k.vouch(&root);
             k.choose(c.l1_slot)?;
         }
-        c.weigh();
+        c.weigh()?;
         let blocks = WireMsg::ChainBlocks { blocks_hex: vec![hex::encode(block.to_bytes())], locks_hex: vec![], begins: false };
         let mut out: Effects = [BroadcastTarget::AllLightClients, BroadcastTarget::AllWatchtowers, BroadcastTarget::AllProvers].map(|t| to_all(t, blocks.clone())).into();
         let k = c.chain.as_ref().expect("a chain");
         // The members vote for what goes on from a quorum's prevotes when those came to a lock.
-        let ask = (k.tip().root() == root || k.fast_ready(&block)) && k.polka().is_none();
+        let ask = (k.tip().root() == root || k.fast_ready(&block)) && k.polka().is_none()
+            && (c.manifest.two_gear.is_none() || block.fast_view.is_some());
         match k.voting().filter(|_| ask) {
             Some(number) => {
-                let a = Asked { number, round: slot, block: root, batch: block.batch, tally: Tally::default(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0 };
+                let a = Asked { number, round: block.fast_view.map_or(slot, |v| u64::from(v) + 1), block: root, batch: block.batch, tally: Tally::default(), since_ms: c.now_ms, sent_ms: c.now_ms, sent: 0 };
                 out.extend(self.ask(c, a)?);
             }
             None => {
@@ -3354,13 +3448,16 @@ impl Sequencer {
     fn call_msg(c: &Common, number: u64, round: u64, block: &Root, polka: Option<&BlindCert>) -> Result<WireMsg, String> {
         let b = c.chain.as_ref().and_then(|k| k.whole(block)).ok_or("a block that is not here")?;
         let body = c.bodies.as_ref().and_then(|x| x.get(&b.batch)).map(|b| b.to_wire());
-        Ok(WireMsg::ProposeBlock { number, round, block_hex: hex::encode(b.to_bytes()), body, polka_hex: polka.map(encode_blind_cert).transpose()?.map(hex::encode) })
+        Ok(WireMsg::ProposeBlock { number, round, block_hex: hex::encode(b.to_bytes()), body, polka_hex: polka.map(encode_blind_cert).transpose()?.map(hex::encode), proof: None })
     }
 
     /// Ask the members to vote.
     fn ask(&mut self, c: &Common, a: Asked) -> Result<Effects, String> {
-        let polka = a.tally.polkas.last_key_value().map(|p| p.1).filter(|p| p.ballot.lane.round < a.round);
-        let m = Self::call_msg(c, a.number, a.round, &a.block, polka)?;
+        let polka = a.tally.polkas.range(..a.round).next_back().map(|p| p.1);
+        let mut m = Self::call_msg(c, a.number, a.round, &a.block, polka)?;
+        if let WireMsg::ProposeBlock { proof, .. } = &mut m && c.manifest.two_gear.is_some() {
+            *proof = self.turn.as_ref().and_then(|t| t.proof.clone());
+        }
         // The producers have to know the block too, and the first time is when it is new.
         let mut out: Effects = [BroadcastTarget::AllCommittee, BroadcastTarget::AllProducers].into_iter().filter(|t| a.sent == 0 || *t == BroadcastTarget::AllCommittee).map(|t| to_all(t, m.clone())).collect();
         for p in a.tally.polkas.values().filter(|p| p.ballot.lane.round >= a.round) {
@@ -3377,6 +3474,14 @@ impl Sequencer {
     /// members that vote now may be a quorum with those that did before. So the quorum that comes back after days locks the last block, and all before it.
     fn call(&mut self, c: &Common) -> Result<Effects, String> {
         let (Some(k), Some(t)) = (&c.chain, &mut self.turn) else { return Ok(vec![]) };
+        if c.manifest.two_gear.is_some() {
+            if t.asked.as_ref().is_some_and(|a| k.voting() != Some(a.number)) {
+                t.asked = None;
+                t.proof = None;
+            }
+            let Some(a) = t.asked.take_if(|a| c.now_ms.saturating_sub(a.sent_ms) >= c.retry_ms()) else { return Ok(vec![]) };
+            return self.ask(c, Asked { sent_ms: c.now_ms, sent: a.sent.saturating_add(1), ..a });
+        }
         let pending = k.pending_fast();
         let Some(number) = k.voting().filter(|n| *n < k.next_seq() || pending.is_some() || k.polka().is_some()) else {
             t.asked = None;
@@ -3438,7 +3543,10 @@ impl Sequencer {
         if let Some(m) = t.mine.as_ref().filter(|m| lost(m)) {
             self.flow_limit.missed(m.2.iter().filter(|w| matches!(w.action, MempoolAction::FlowCurveOrder { .. })).count());
         }
-        if t.mine.as_ref().is_some_and(lost) || !self.level(c) && self.draft.is_some() {
+        if t.mine.as_ref().is_some_and(lost) || !self.level(c) && self.draft.is_some()
+            || !self.blind.is_empty() && self.blind_round != Some(self.round(c))
+            || self.has_unopenable_envelope(c)
+        {
             let waiting = self.unmade(&mut out);
             self.queue.extend(waiting);
         }
@@ -3573,6 +3681,7 @@ impl Sequencer {
         let mut all = std::mem::take(&mut self.waiting);
         all.extend(self.turn.as_mut().and_then(|t| t.mine.take()).into_iter().flat_map(|m| m.2));
         self.blind.clear();
+        self.blind_round = None;
         (self.draft, self.since) = (None, None);
         let mut again = vec![];
         for w in all {
@@ -3684,6 +3793,7 @@ impl Sequencer {
     fn on_block_vote(&mut self, c: &mut Common, wal: &mut Wal, v: Vote) -> Result<Effects, String> {
         let Some(t) = &mut self.turn else { return Ok(vec![]) };
         let Some(a) = t.asked.as_mut().filter(|a| a.number == v.ballot.lane.seq) else { return Ok(vec![]) };
+        if c.manifest.two_gear.is_some() && v.ballot.lane.round != a.round { return Ok(vec![]); }
         let (cert, fault) = a.tally.take(c, v, &a.batch);
         let mut out: Effects = fault.into_iter().collect();
         let (Some(cert), block) = (cert, a.block) else { return Ok(out) };
@@ -3698,8 +3808,9 @@ impl Sequencer {
         }
         let (number, b) = (cert.ballot.lane.seq, k.whole(&block).ok_or("a block that is not here")?);
         k.lock_by(&cert, &c.com, &c.roster)?;
-        c.weigh();
+        c.weigh()?;
         t.asked = None;
+        t.proof = None;
         // Only the first of the span has a body.
         let body = c.chain.as_ref().and_then(|k| k.block(number)).and_then(|f| c.bodies.as_ref()?.get(&f.batch)).filter(|_| b.seq == number).map(|b| b.to_wire());
         let msg = WireMsg::LockedBlock { lock_cert_hex: cert_hex, block_hex: hex::encode(b.to_bytes()), body };
@@ -3900,7 +4011,7 @@ impl Sequencer {
                     let e = &s.of.envelopes[i];
                     let columns = self.columns.get(&ticket_of(e))?;
                     let given = || s.given.values().map(|r| &r[i]);
-                    if t.needs_more(e, given().filter(|r| !r.bytes.is_empty()).count()) {
+                    if t.needs_more(e, given()) {
                         return None;
                     }
                     let holds = t.open_from(e, columns.values(), given()).ok()?;
@@ -4849,6 +4960,7 @@ impl Sequencer {
             out.push(NodeEffect::Proofs(prover_market::Event::Settled { next }));
         }
         out.extend(left.then_some(NodeEffect::SubmitL1(L1Action::Tidy)));
+        self.drop_stale_blind(c, &mut out)?;
         after_proofs(out, self.push(c))
     }
 
@@ -4973,6 +5085,13 @@ impl Sequencer {
             self.heard.insert(member, c.now_ms);
         }
         match msg {
+            WireMsg::Wish { word } if c.manifest.two_gear.is_some() => {
+                if c.chain.as_ref().is_some_and(|k| word.number < k.locked()) {
+                    return super::wish::decision(c, from, word.number);
+                }
+                super::wish::prefer_report(c, &word)?;
+                Ok(self.turn.as_mut().map_or_else(Vec::new, |t| t.clock.hear(c, from, word)))
+            }
             WireMsg::CastVote { vote_wire_hex } => self.on_vote(c, wal, from, &vote_wire_hex),
             WireMsg::TicketReleaseReply { member, seq, release_wire_hex, slot_key_hex, signature_hex, flow_share_hex, flow_proof_hex, tickets_hex, seal_vote_hex, .. } => {
                 let bytes = |what, x: Option<String>| x.map(|x| unhex(what, &x)).transpose();
@@ -5033,7 +5152,7 @@ impl Sequencer {
             WireMsg::FetchTicketColumn { slab, ticket, .. } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::SeatSilent { slab, ticket, seat, member, signature_hex } => self.on_silent(c, from, (slab, ticket), seat, member, &signature_hex),
-            WireMsg::TicketLeased { slab, ticket, member, owner_hex, signature_hex } => self.on_leased(c, from, (slab, ticket), member, &owner_hex, &signature_hex),
+            WireMsg::TicketLeased { slab, ticket, member, owner_hex, signature_hex, active_hex } => self.on_leased(c, from, (slab, ticket), member, &owner_hex, &signature_hex, active_hex.as_deref()),
             WireMsg::TibePrep { member, pool, package_hex } => self.on_tibe_prep(c, from, member, pool, &package_hex),
             WireMsg::TibeOmegaReply { seq, pool, omega_wire_hex } => self.on_tibe_omega(c, from, seq, pool, &omega_wire_hex),
             WireMsg::TibeEchoReply { seq, pool, echo_wire_hex } => self.on_tibe_echo(c, from, seq, pool, &echo_wire_hex),
@@ -6088,5 +6207,301 @@ mod tests {
         assert_eq!(zl_first, b"ZLMODE01");
         let legacy_after_zl = wal.record_flow_share_once(&mut replay, 11, venue, digest, &orders2, || Ok(b"LEGACY_SHARE".to_vec())).unwrap();
         assert_eq!(legacy_after_zl, b"ZLMODE01", "give_share must reject b\"ZLMODE01\" WAL entry");
+    }
+
+    /// Regression test: honest `[30, 25, 15]` (70 stake), silent `[20, 10]` (30 stake),
+    /// `fast_timeout_ms = 600` (`3Δ` collection window = `150ms`). Persist a prevote certificate
+    /// for block `X` across restart, give the idle scheduled leader an off-main-chain copy of `X`
+    /// plus conflicting provisional lottery candidate `Y`, with `outstanding = false`, no pending
+    /// fast block, no work, no local polka:
+    /// 1) `clock.offer()` is absent at `entry + 149ms` and ready at `entry + 150ms`;
+    /// 2) `in_turn()` at `+150ms` emits replay `ProposeBlock` for `X` with its `ViewProof`
+    ///    (never a fresh or `Y` proposal), both when L1 slot is absent and when `next_seq == number`
+    ///    with `pending_fast().is_none()` (where the old idle early return suppressed replay).
+    #[test]
+    fn idle_leader_replays_persisted_polka_at_3delta() {
+        use crate::config::{TwoGear, load_ed25519_signing_key};
+        use crate::core::wish;
+        use crate::wire::{ViewReport, encode_blind_cert};
+        use panzk_zkvm::solana_squared::blind_seq::{Ballot, Phase};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 2, tickets: 0, ticket_bits: 0, pool: false,
+            producers: vec![30, 25, 20, 15, 10], seats: 16, slot_len: 1, two_gear: true,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        made.manifest.two_gear = Some(TwoGear { fast_timeout_ms: 600, stall_slots: 12 });
+
+        let member_keys: Vec<SigningKey> = (0..5)
+            .map(|i| load_ed25519_signing_key(RoleConfig::load(&made.committee[i]).unwrap().secret_key_file.unwrap()).unwrap())
+            .collect();
+        let prod_keys: Vec<SigningKey> = (0..5)
+            .map(|i| load_ed25519_signing_key(RoleConfig::load(&made.producers[i]).unwrap().secret_key_file.unwrap()).unwrap())
+            .collect();
+
+        // Build fast block X (view 0 by Producer 0 at slot 1) + conflicting empty lottery Y (slot 2).
+        let mut p0 = NodeCore::open(&RoleConfig { wal_dir: dir.path().join("wal-p0"), ..RoleConfig::load(&made.producers[0]).unwrap() }, &made.manifest).unwrap();
+        p0.handle(NodeIn::L1Observed(wish::synth_l1(&p0.common, 10, 15))).unwrap();
+        p0.common.weigh().unwrap();
+        let public_x = PublicPart { slot: 1, prices: [1, 1, 1000], ..PublicPart::default() }.to_bytes();
+        let digest_x = PublicPart::digest(&public_x);
+        let (prev, pair) = p0.common.chain.as_ref().unwrap().before(0).unwrap();
+        let (blind_x, avail_x) = BlindBatch::new(
+            p0.common.com.lane(0, 0), prev, pair, vec![], vec![],
+            proposed_by(&digest_x, &prod_keys[0].verifying_key().to_bytes(), 1, Some(0)),
+        ).unwrap();
+        let block_x = p0.common.chain.as_mut().unwrap().fast_block(&prod_keys[0], 1, 0, &blind_x, digest_x).unwrap();
+        let body_x = Body { blind: blind_x, availability: avail_x, public: public_x.into(), shows: Shows::default() };
+        let block_y = p0.common.chain.as_ref().unwrap().unproved(&prod_keys[1], 2, [7; 4], None).unwrap();
+        assert_ne!(block_x.header.root(), block_y.header.root());
+
+        // Sign a 70-stake prevote certificate for X from honest [A=30 (0), B=25 (1), D=15 (3)].
+        let c_nodes: Vec<NodeCore> = [0usize, 1, 3].into_iter().map(|i| {
+            let cfg = RoleConfig { wal_dir: dir.path().join(format!("wal-c{i}")), ..RoleConfig::load(&made.committee[i]).unwrap() };
+            let mut n = NodeCore::open(&cfg, &made.manifest).unwrap();
+            n.handle(NodeIn::L1Observed(wish::synth_l1(&n.common, 10, 15))).unwrap();
+            n.common.weigh().unwrap();
+            n
+        }).collect();
+        let ballot_x = Ballot { lane: p0.common.com.round(0, 1), phase: Phase::Prevote, batch: block_x.batch };
+        let votes_x: Vec<_> = c_nodes.iter().flat_map(|n| {
+            let Role::Committee(s) = &n.of else { panic!() };
+            s.sign_ballot(0, ballot_x)
+        }).collect();
+        let polka_x = BlindCert::gather(&p0.common.com, ballot_x, &votes_x).unwrap();
+        let polka_x_hex = hex::encode(encode_blind_cert(&polka_x).unwrap());
+
+        // Persist the prevote certificate for X in committee-0's WAL and restart committee-0.
+        {
+            let cfg0 = RoleConfig { wal_dir: dir.path().join("wal-c0-restart"), ..RoleConfig::load(&made.committee[0]).unwrap() };
+            let mut n0 = NodeCore::open(&cfg0, &made.manifest).unwrap();
+            n0.handle(NodeIn::L1Observed(wish::synth_l1(&n0.common, 10, 15))).unwrap();
+            n0.common.weigh().unwrap();
+            n0.common.take_one(PeerId::Producer(0), &block_x, Some(body_x.to_wire()), None).unwrap();
+            let rec = WalRecord::ViewCertificate { number: 0, round: 1, phase: Phase::Prevote, cert: encode_blind_cert(&polka_x).unwrap() };
+            n0.wal.append(&rec).unwrap();
+            drop(n0);
+            let mut reopened = NodeCore::open(&cfg0, &made.manifest).unwrap();
+            reopened.handle(NodeIn::L1Observed(wish::synth_l1(&reopened.common, 10, 15))).unwrap();
+            reopened.common.weigh().unwrap();
+            reopened.common.take_one(PeerId::Producer(0), &block_x, Some(body_x.to_wire()), None).unwrap();
+            let Role::Committee(s0) = &mut reopened.of else { panic!() };
+            s0.recover_view(&mut reopened.common, &mut reopened.wal).unwrap();
+            assert_eq!(reopened.common.chain.as_ref().unwrap().polka().unwrap().1.header.root(), block_x.header.root());
+        }
+
+        // Case 1: Scheduled leader for view 2 (Producer 1) has off-main-chain X + conflicting
+        // provisional lottery Y on chain (pending_fast == None, local polka == None, no work,
+        // outstanding == false) AND no L1 slot available (`c.l1_slot < genesis`).
+        {
+            let cfg1 = RoleConfig { wal_dir: dir.path().join("wal-p1-case1"), ..RoleConfig::load(&made.producers[1]).unwrap() };
+            let mut p1 = NodeCore::open(&cfg1, &made.manifest).unwrap();
+            p1.handle(NodeIn::L1Observed(wish::synth_l1(&p1.common, 10, 15))).unwrap();
+            p1.common.weigh().unwrap();
+            p1.common.take_one(PeerId::Producer(0), &block_x, Some(body_x.to_wire()), None).unwrap();
+            p1.common.chain.as_mut().unwrap().told(&block_y, 15).unwrap();
+            p1.common.now_ms = 1_000;
+            // Verify preconditions: conflicting Y on main chain, no local polka, no pending fast, no work.
+            assert_eq!(p1.common.chain.as_ref().unwrap().tip().root(), block_y.header.root());
+            assert!(p1.common.chain.as_ref().unwrap().polka().is_none());
+            assert!(p1.common.chain.as_ref().unwrap().pending_fast().is_none());
+            let Role::Sequencer(seq1) = &mut p1.of else { panic!() };
+            assert!(!seq1.has_some(&p1.common));
+            // Deliver 70-stake view-2 reports from honest [0, 1, 3]; member 0 carries polka_x.
+            for (m, prior) in [(0u32, Some((block_x.header.root(), polka_x_hex.clone()))), (1, None), (3, None)] {
+                let w = wish::sign_word(&p1.common, 0, m, 2, Some(ViewReport { tip: block_y.header.root(), prior }), &member_keys[m as usize]);
+                seq1.turn.as_mut().unwrap().clock.hear(&p1.common, PeerId::Committee(m), w);
+            }
+            // Absent at entry + 149ms, ready at entry + 150ms.
+            p1.common.now_ms = 1_149;
+            assert!(seq1.turn.as_ref().unwrap().clock.offer(&p1.common, 0, &seq1.key).is_none());
+            p1.common.now_ms = 1_150;
+            let offer = seq1.turn.as_ref().unwrap().clock.offer(&p1.common, 0, &seq1.key).expect("offer at +150ms");
+            assert_eq!(offer.tip, Some(block_x.header.root()));
+            // Remove L1 slot availability (`l1_slot < genesis` => `k.slot(l1_slot) == None`): replay must still emit!
+            p1.common.l1_slot = 5;
+            assert!(p1.common.chain.as_ref().unwrap().slot(p1.common.l1_slot).is_none());
+            let out = seq1.in_turn(&mut p1.common, &mut p1.wal).unwrap();
+            let proposed = out.iter().find_map(|e| match e {
+                NodeEffect::Broadcast { msg: WireMsg::ProposeBlock { number, round, block_hex, polka_hex, proof, .. }, .. } => {
+                    Some((*number, *round, block_hex.clone(), polka_hex.clone(), proof.clone()))
+                }
+                _ => None,
+            }).expect("idle leader must emit replay ProposeBlock for X");
+            assert_eq!((proposed.0, proposed.1), (0, 2));
+            let decoded = Common::block_of(&proposed.2).unwrap();
+            assert_eq!(decoded.header.root(), block_x.header.root(), "must replay X, never fresh or Y");
+            assert!(proposed.3.is_some(), "replay must carry X's polka");
+            let proof = proposed.4.expect("replay must carry ViewProof");
+            wish::verify_offer(&p1.common, 0, 2, &decoded, Some(&polka_x), &proof).unwrap();
+        }
+
+        // Case 2: Exact idle-early-return gate (`next_seq == 0`, `outstanding == false`,
+        // `pending_fast().is_none()`, `!work`, `polka().is_none()`, L1 slot available).
+        // Use a non-empty off-main-chain lottery candidate X_lot in `k.side` with a valid 70-stake polka.
+        {
+            let cfg2 = RoleConfig { wal_dir: dir.path().join("wal-p1-case2"), ..RoleConfig::load(&made.producers[1]).unwrap() };
+            let mut p1 = NodeCore::open(&cfg2, &made.manifest).unwrap();
+            p1.handle(NodeIn::L1Observed(wish::synth_l1(&p1.common, 10, 15))).unwrap();
+            p1.common.weigh().unwrap();
+            let public_xl = PublicPart { slot: 3, prices: [1, 1, 1000], ..PublicPart::default() }.to_bytes();
+            let digest_xl = PublicPart::digest(&public_xl);
+            let (blind_xl, avail_xl) = BlindBatch::new(
+                p1.common.com.lane(0, 0), prev, pair, vec![], vec![],
+                proposed_by(&digest_xl, &prod_keys[0].verifying_key().to_bytes(), 3, None),
+            ).unwrap();
+            let x_lot = p1.common.chain.as_ref().unwrap().unproved(&prod_keys[0], 3, [9; 4], Some((blind_xl.root(), blind_xl.next_pair()))).unwrap();
+            let x_lot = Block { public: digest_xl, ..x_lot };
+            let body_xl = Body { blind: blind_xl, availability: avail_xl, public: public_xl.into(), shows: Shows::default() };
+            let ballot_xl = Ballot { lane: p1.common.com.round(0, 1), phase: Phase::Prevote, batch: x_lot.batch };
+            let votes_xl: Vec<_> = c_nodes.iter().flat_map(|n| {
+                let Role::Committee(s) = &n.of else { panic!() };
+                s.sign_ballot(0, ballot_xl)
+            }).collect();
+            let polka_xl = BlindCert::gather(&p1.common.com, ballot_xl, &votes_xl).unwrap();
+            let polka_xl_hex = hex::encode(encode_blind_cert(&polka_xl).unwrap());
+
+            // Keep X_lot off main chain (`told` leaves it in `side` until body vouches, then `next_seq` stays 0
+            // if we don't promote or we keep `x_lot` in `side` with `next_seq == 0`).
+            p1.common.chain.as_mut().unwrap().told(&x_lot, 15).unwrap();
+            p1.common.chain.as_ref().unwrap().keep_side(&x_lot).unwrap();
+            p1.common.keep_body(body_xl).unwrap();
+            p1.common.chain.as_mut().unwrap().vouch(&x_lot.header.root());
+            // Verify exact idle preconditions: next_seq == 0, pending_fast == None, polka == None, no work, L1 slot available!
+            assert_eq!(p1.common.chain.as_ref().unwrap().next_seq(), 0);
+            assert!(p1.common.chain.as_ref().unwrap().pending_fast().is_none());
+            assert!(p1.common.chain.as_ref().unwrap().polka().is_none());
+            assert!(p1.common.chain.as_ref().unwrap().slot(p1.common.l1_slot).is_some());
+            p1.common.now_ms = 2_000;
+            let parent_root = p1.common.chain.as_ref().unwrap().tip().root();
+            let Role::Sequencer(seq1) = &mut p1.of else { panic!() };
+            assert!(!seq1.has_some(&p1.common));
+            for (m, prior) in [(0u32, Some((x_lot.header.root(), polka_xl_hex))), (1, None), (3, None)] {
+                let w = wish::sign_word(&p1.common, 0, m, 2, Some(ViewReport { tip: parent_root, prior }), &member_keys[m as usize]);
+                seq1.turn.as_mut().unwrap().clock.hear(&p1.common, PeerId::Committee(m), w);
+            }
+            p1.common.now_ms = 2_149;
+            assert!(seq1.turn.as_ref().unwrap().clock.offer(&p1.common, 0, &seq1.key).is_none());
+            p1.common.now_ms = 2_150;
+            let offer = seq1.turn.as_ref().unwrap().clock.offer(&p1.common, 0, &seq1.key).expect("offer at +150ms");
+            assert_eq!(offer.tip, Some(x_lot.header.root()));
+            let out = seq1.in_turn(&mut p1.common, &mut p1.wal).unwrap();
+            let proposed = out.iter().find_map(|e| match e {
+                NodeEffect::Broadcast { msg: WireMsg::ProposeBlock { number, round, block_hex, polka_hex, proof, .. }, .. } => {
+                    Some((*number, *round, block_hex.clone(), polka_hex.clone(), proof.clone()))
+                }
+                _ => None,
+            }).expect("idle leader at next_seq==number must emit replay ProposeBlock");
+            assert_eq!((proposed.0, proposed.1), (0, 2));
+            let decoded = Common::block_of(&proposed.2).unwrap();
+            assert_eq!(decoded.header.root(), x_lot.header.root());
+            assert!(proposed.3.is_some());
+            wish::verify_offer(&p1.common, 0, 2, &decoded, Some(&polka_xl), &proposed.4.unwrap()).unwrap();
+        }
+    }
+
+    /// View-1 fresh `prepare_block` must never pack view-0 lane-bound slotted orders
+    /// left in `self.blind` after a view-0 block advances `self.round(c)` from 0 to 1.
+    #[test]
+    fn view_one_fresh_prepare_block_drops_view_zero_slotted_orders() {
+        use crate::book::PLAIN;
+        use crate::config::load_ed25519_signing_key;
+        use crate::l1::L1DepositWire;
+        use crate::slots::{Asks, Payer, SlotSender};
+        use panzk_zkvm::solana_squared::{
+            VkAccount,
+            blind_seq::Payload,
+            economics::Prices,
+            evidence::VkDesc,
+            step::{Ledger, claims::{key_of, vk_of}, wide},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            max_seqs: 4, max_rounds: 4, tickets: 0, ticket_bits: 0, pool: false,
+            producers: vec![30, 25, 20, 15, 10], seats: 5, slot_orders: true, slot_len: 1, two_gear: true,
+            no_lattice_tibe: true, ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let prod0_key = load_ed25519_signing_key(RoleConfig::load(&made.producers[0]).unwrap().secret_key_file.unwrap()).unwrap();
+        let payer = SigningKey::from_bytes(&[42; 32]);
+        let payer_pk = payer.verifying_key().to_bytes();
+
+        let mut manifest = made.manifest.clone();
+        let mut accounts: Vec<(Root, Account)> =
+            manifest.genesis_ledger().unwrap().accounts().map(|(k, a)| (*k, a.clone())).collect();
+        accounts.push((
+            key_of(&payer_pk),
+            Account::Vk(VkAccount {
+                vk: wide(&vk_of(&VkDesc::Signer(payer_pk))),
+                floor: None,
+                commitment: wide(&PLAIN),
+                port: vec![(0, 0)],
+                nonce: 0,
+            }),
+        ));
+        manifest.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+
+        // Open Producer 1 with a funded payer deposit so `sealed()` accepts a round-0 slotted order.
+        let mut p1 = NodeCore::open(
+            &RoleConfig { wal_dir: dir.path().join("wal-p1"), ..RoleConfig::load(&made.producers[1]).unwrap() },
+            &manifest,
+        ).unwrap();
+        let mut l1 = crate::core::wish::synth_l1(&p1.common, 10, 15);
+        let dep = panzk_zkvm::solana_squared::Deposit::value(500_000_000, solana_key(&payer_pk));
+        l1.deposits_total_count = 1;
+        l1.pending_deposits.push(L1DepositWire {
+            index: 0, asset: dep.asset, amount: dep.amount, to_hex: hex::encode(dep.to),
+            back_pubkey: [0; 32], kind: dep.kind, brings_hex: String::new(), since: 10,
+            mint: [0; 32], decimals: 0, custody_kind: None, chain: [0; 32],
+        });
+        p1.handle(NodeIn::L1Observed(l1)).unwrap();
+        p1.common.weigh().unwrap();
+
+        let Role::Sequencer(seq1) = &mut p1.of else { panic!() };
+        assert_eq!(seq1.round(&p1.common), 0);
+        seq1.begin(&mut p1.common).unwrap();
+        let columns = seq1.slot_columns(&p1.common).unwrap();
+        let sender = SlotSender::new(&manifest).unwrap();
+        let draft_ledger = seq1.draft.as_ref().unwrap().ledger();
+        let acc_key = account_of(draft_ledger, &payer_pk);
+        let acc_vk = draft_ledger.get(&acc_key).unwrap().as_vk().unwrap();
+        let com = narrow(&acc_vk.commitment).unwrap();
+        let sealed = sender.seal(&columns, &payer_pk, &Payload { message: b"v0".to_vec(), signatures: vec![] }.to_bytes()).unwrap();
+        let lane0 = sealed.0;
+        assert_eq!(lane0.round, 0);
+        let asks = Asks { bits: 10, tip: 0, prices: Prices { byte: seq1.prices.byte, bit: seq1.prices.bit, margin: seq1.prices.margin } };
+        let order = sender.order(&p1.common.env.inst, &Payer { key: &payer, account: acc_key, commitment: com, nonce: acc_vk.nonce, slot: draft_ledger.slot }, &asks, sealed).unwrap();
+        let action = MempoolAction::SubmitBlindOrder { lane_hex: hex::encode(lane0.bytes()), order_wire_hex: hex::encode(order.to_bytes()) };
+        seq1.sealed(&mut p1.common, Some(77), action).unwrap();
+        assert_eq!(seq1.blind.len(), 1);
+        assert_eq!(seq1.blind_round, Some(0));
+
+        // Now Producer 0's view-0 fast block arrives at Producer 1 -> `of_number(0)` becomes 1 -> `round()` becomes 1!
+        let public_v0 = PublicPart { slot: 1, prices: [1, 1, 1000], ..PublicPart::default() }.to_bytes();
+        let digest_v0 = PublicPart::digest(&public_v0);
+        let (prev, pair) = p1.common.chain.as_ref().unwrap().before(0).unwrap();
+        let (blind_v0, avail_v0) = BlindBatch::new(
+            p1.common.com.lane(0, 0), prev, pair, vec![], vec![],
+            proposed_by(&digest_v0, &prod0_key.verifying_key().to_bytes(), 1, Some(0)),
+        ).unwrap();
+        let block_v0 = p1.common.chain.as_mut().unwrap().fast_block(&prod0_key, 1, 0, &blind_v0, digest_v0).unwrap();
+        let body_v0 = Body { blind: blind_v0, availability: avail_v0, public: public_v0.into(), shows: Shows::default() };
+        p1.common.take_one(PeerId::Producer(0), &block_v0, Some(body_v0.to_wire()), None).unwrap();
+
+        let Role::Sequencer(seq1) = &mut p1.of else { panic!() };
+        assert_eq!(seq1.round(&p1.common), 1);
+
+        // View-1 fresh `prepare_block` must drop the stale round-0 slotted order cleanly,
+        // reject req_id 77 with the round-1 lane error, and emit a round-1 batch with ZERO round-0 orders.
+        let mut out = vec![];
+        let prop = seq1.prepare_block(&mut p1.common, &mut p1.wal, 2, Some(1), &mut out).unwrap()
+            .expect("deposit still yields a fresh view-1 proposal");
+        assert_eq!(prop.round, 1);
+        assert_eq!(prop.blind.lane.round, 1);
+        assert!(prop.blind.orders.is_empty(), "view-1 fresh proposal must not pack view-0 slotted orders");
+        assert!(seq1.blind.is_empty() && seq1.blind_round.is_none());
+        assert!(out.iter().any(|e| matches!(e, NodeEffect::RpcReply { req_id: 77, resp: RpcResponse::Err(msg) } if msg.contains("round 1"))),
+            "stale view-0 slotted order must be cleanly rejected, got {out:?}");
     }
 }

@@ -2231,6 +2231,29 @@ pub struct SignedPay {
     pub paid_hex: String,
 }
 
+/// Signed wishes have no report. On entering the view the member signs
+/// one immutable report as well; it subsumes the wish on retransmission.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewWord {
+    pub number: u64,
+    pub view: u64,
+    pub member: u32,
+    pub report: Option<ViewReport>,
+    pub signature_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewReport {
+    pub tip: Root,
+    pub prior: Option<(Root, String)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewProof {
+    pub reports: Vec<ViewWord>,
+    pub signature_hex: String,
+}
+
 /// Peer-to-peer protocol messages exchanged among `NodeCore` instances.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -2297,6 +2320,9 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         public_hex: Option<PayloadBytes>,
     },
+    WakeView { number: u64, producer: u32, signature_hex: String },
+    Wish { word: ViewWord },
+    FetchViewPath { number: u64, tip: Root },
     /// A producer asks for votes, where there are many: for a block of number `number` or any that goes on from there, in the round `round`. It is the slot of the block. With the prevotes of
     /// a quorum for the block it may be a later slot.
     ProposeBlock {
@@ -2309,6 +2335,8 @@ pub enum WireMsg {
         body: Option<BodyWire>,
         #[serde(default)]
         polka_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<ViewProof>,
     },
     FetchBody {
         batch_root_hex: String,
@@ -2628,6 +2656,8 @@ pub enum WireMsg {
         member: u32,
         owner_hex: String,
         signature_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_hex: Option<String>,
     },
     /// Sequencer/producer requests each committee member's erasure-free Gaussian preprocessing package for `pool`.
     TibePrepRequest {
