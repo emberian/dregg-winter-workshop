@@ -35,6 +35,13 @@ impl Sim {
 
     /// Node `p` sends L1 a transaction.
     pub(super) fn submits(&mut self, p: PeerId, a: L1Action) {
+        if let (ms @ 1.., L1Action::SimulatedCheck { header, .. }) = (self.settles_in, &a) {
+            if self.settling.insert((p, header.seq)) {
+                self.begun.entry(header.seq).or_default().push((p, self.now));
+                self.at(self.now + ms, Event::Lands(p, a, true));
+            }
+            return;
+        }
         // The weather draws from the simulation's own numbers.
         let w = std::mem::take(&mut self.weather);
         let way = w.way(|n| self.below(n));
@@ -51,6 +58,7 @@ impl Sim {
         if self.nodes.insert(p, None).flatten().is_none() {
             return;
         }
+        self.settling.retain(|s| s.0 != p);
         self.queue.retain(|_, e| !matches!(e, Event::Give(q, _) if *q == p));
         if torn {
             let dir = self.dir.path().join(format!("{p:?}"));

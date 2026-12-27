@@ -14,7 +14,7 @@ type Batches = BTreeMap<u64, Sequenced>;
 pub(super) struct Idle {
     pub span: Option<Span>,
     fallback: Option<u64>,
-    place: (u32, u32),
+    pub place: (u32, u32),
 }
 
 pub(super) struct Span {

@@ -390,3 +390,73 @@ fn what_nobody_pays_for_takes_its_batches_from_the_purses() {
     s.replies[&id].as_ref().unwrap();
     assert_eq!((fast(&s, next), s.slot_proofs.len(), left(&s)), (s.blocks().len() - next, proofs, had), "who pays waits for no slot of the lottery, and takes nothing out");
 }
+
+/// `batches` one after another in a network whose settlements take `ms`, with something that happens to producers on the way: who began to settle each of them, and when all are settled.
+fn who_settles(ms: u64, batches: usize, every_ms: u64, mut on_the_way: impl FnMut(&mut Sim)) -> (Sim, Vec<Vec<(PeerId, u64)>>, u64) {
+    let mut s = two_gear_sim(57, 100);
+    settle_initial(&mut s);
+    s.settles_in = ms;
+    let (first, began) = (s.blocks().len(), s.now);
+    for _ in 0..batches {
+        let n = s.blocks().len();
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 120_000, |s| s.blocks().len() > n);
+        let end = s.now + every_ms;
+        while s.now < end {
+            on_the_way(&mut s);
+            s.run(TICK);
+        }
+    }
+    let end = s.now + 2_000_000;
+    while (s.settled() as usize) < first + batches {
+        assert!(s.now < end, "batch {} of {} is not settled", s.settled(), first + batches);
+        on_the_way(&mut s);
+        s.run(TICK);
+    }
+    let all: Vec<_> = (first..first + batches).map(|n| s.begun.get(&(n as u64)).cloned().unwrap_or_default()).collect();
+    let took = s.now - began;
+    println!("settlements of {ms} ms, a batch in {every_ms} ms: {} begun for {batches} batches, all settled after {took} ms; {:?}", all.iter().map(Vec::len).sum::<usize>(), all.iter().map(Vec::len).collect::<Vec<_>>());
+    (s, all, took)
+}
+
+/// One producer settles a batch, and the next only when that one had its time: also where the batches come faster than they are settled, so that all of them are older than any pause when their turn comes.
+#[test]
+fn one_producer_settles_a_batch() {
+    for (ms, every_ms) in [(3_000, 5_000), (12_000, 5_000), (25_000, 5_000)] {
+        let (_, all, _) = who_settles(ms, 10, every_ms, |_| {});
+        // Where they take longer than the others give the first of them, those learn it from that one.
+        assert!(all.iter().skip(1).all(|b| b.len() == 1), "{all:?}");
+    }
+}
+
+/// A producer that is gone for good leaves batches of its own to the others, who settle them one after another, and one that goes down amid a settlement does not hold them for long.
+#[test]
+fn whoever_settles_may_go_away() {
+    let gone = std::cell::Cell::new(None);
+    let (_, all, _) = who_settles(15_000, 10, 5_000, |s| {
+        // Whoever began the third settlement goes down half way, for good.
+        if let Some((p, at)) = s.begun.values().nth(2).and_then(|b| b.first().copied()).filter(|_| gone.get().is_none())
+            && s.now >= at + 7_000
+        {
+            s.falls(p, false, 1 << 40);
+            gone.set(Some(p));
+        }
+    });
+    let gone = gone.get().expect("somebody went down");
+    assert!(all.iter().all(|b| !b.is_empty()), "{all:?}");
+    println!("{gone:?} went down; the longest wait for another {} ms", all.iter().filter(|b| b.len() > 1).map(|b| b[1].1 - b[0].1).max().unwrap_or(0));
+    assert!(all.iter().map(Vec::len).sum::<usize>() <= all.len() + 4, "{all:?}");
+}
+
+/// A producer whose purse is empty goes on making batches and settles none. Where batches wait in a queue, the others give it its time twice and not each time.
+#[test]
+fn nobody_waits_each_time_for_one_that_cannot_settle() {
+    let broke = PeerId::Producer(3);
+    let (s, all, _) = who_settles(12_000, 20, 5_000, |s| drop(s.broke.insert(broke)));
+    let first = s.blocks().len() - all.len();
+    let its: Vec<_> = (0..all.len()).filter(|i| PeerId::Producer(who(&s, &s.blocks()[first + i].producer) as u32) == broke).collect();
+    // From when it began to when the first of the others did.
+    let waits: Vec<u64> = its.iter().map(|i| all[*i].iter().find(|b| b.0 != broke).unwrap().1.saturating_sub(all[*i][0].1)).collect();
+    println!("its batches {its:?}, and the others began after {waits:?} ms");
+    assert!(its.len() > 2 && waits.iter().skip(2).all(|w| *w < 1_000), "{waits:?}");
+}
