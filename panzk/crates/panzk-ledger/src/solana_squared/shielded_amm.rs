@@ -4202,17 +4202,21 @@ mod tests {
         let ladder = FlowLadder { base: 10, step: 1, size: 7 };
         let (money_id, goods_id) = (note_asset(NATIVE), note_asset(7));
 
-        let run_case = |buy_lots: u64, sell_lots: u64, expect_pool: bool| {
-            let buy_col = ladder.collateral(FlowSide::Buy, 70).unwrap();
-            let sell_col = ladder.collateral(FlowSide::Sell, 50).unwrap();
-            let buy_amt = buy_lots * buy_col;
-            let sell_amt = sell_lots * sell_col;
-            let owned = [note(NATIVE, buy_amt + 1_000_000, 11), note(7, sell_amt + 1_000_000, 12)];
+        use FlowSide::{Buy, Sell};
+        let run_case = |specs: &[(FlowSide, u64)], expect_pool: bool| {
+            let buy_lots = |orders: &[(FlowSide, u64)]| orders.iter().filter(|o| o.0 == Buy).map(|o| o.1).sum::<u64>();
+            let sell_lots = specs.iter().filter(|o| o.0 == Sell).map(|o| o.1).sum::<u64>();
+            let owned: Vec<_> = specs.iter().enumerate().map(|(i, &(side, _))| {
+                note(if side == Buy { NATIVE } else { 7 }, 1_000_000, 11 + i as u64)
+            }).collect();
             let s = Shielded::new(key, INST, NOTES, 9)
                 .shield(owned.iter().map(|o| o.note).collect(), 0, Opening { exits: vec![], keys: vec![NOTES] }, 9)
                 .unwrap()
                 .after;
-            let make_order = |i: usize, side: FlowSide, lot_qty: u64, limit_tick: u8, col: u64, amount: u64| {
+            let (caps, orders): (Vec<_>, Vec<_>) = specs.iter().enumerate().map(|(i, &(side, lot_qty))| {
+                let limit_tick = if side == Buy { 70 } else { 50 };
+                let col = ladder.collateral(side, limit_tick).unwrap();
+                let amount = lot_qty * col;
                 let o = &owned[i];
                 let payee = FlowPayee { money_owner: o.note.owner_root, goods_owner: o.note.owner_root, salt: [0x20 + i as u8; 24] };
                 let cap = KeeperFillCap {
@@ -4230,11 +4234,9 @@ mod tests {
                 let ct_digest = [0x90 + i as u8; 32];
                 let fs = s.escrow(o, [escrow, change, fee], 20, ct_digest, profile, [0x50 + i as u8; 32]).unwrap();
                 (cap, fs)
-            };
-            let (cap0, fs0) = make_order(0, FlowSide::Buy, buy_lots, 70, buy_col, buy_amt);
-            let (cap1, fs1) = make_order(1, FlowSide::Sell, sell_lots, 50, sell_col, sell_amt);
+            }).unzip();
             let clear = FlowClear::new(&ladder, 60, GRAINS, GRAINS).unwrap();
-            let bought = buy_lots * GRAINS;
+            let bought = buy_lots(specs) * GRAINS;
             let sold = sell_lots * GRAINS;
             let ask = flow_ask(&clear, bought.into(), sold.into()).unwrap();
             assert_eq!(ask.is_some(), expect_pool);
@@ -4242,14 +4244,15 @@ mod tests {
                 let mut pool = POOL;
                 pool.take(&TERMS, &a).expect("pool fills residual").0
             });
-            let paid = FlowPaid::prove(&key, &s.scope(), clear, &[cap0, cap1], pool_paid, profile, [0x61; 32]).unwrap();
-            assert_eq!(paid.runs.len(), 1);
-            assert!(matches!(paid.runs[0].1, Proven::OnL1(_)));
+            let paid = FlowPaid::prove(&key, &s.scope(), clear, &caps, pool_paid, profile, [0x61; 32]).unwrap();
+            let fees: Vec<_> = specs.chunks(FLOW_RUN_L1).map(|run| buy_lots(run) * super::super::flow_keeper::CLEARING_FEE).collect();
+            assert_eq!(paid.runs.iter().map(|r| r.2).collect::<Vec<_>>(), fees);
+            assert!(paid.runs.iter().all(|r| matches!(r.1, Proven::OnL1(_))));
             // Wire round-trip preserves L1 FlowPaid.
             let rt = FlowPaid::from_bytes(&paid.to_bytes()).expect("FlowPaid round-trips");
-            assert_eq!((&rt.clear, &rt.notes, &rt.pool_paid, rt.runs.len()), (&paid.clear, &paid.notes, &paid.pool_paid, 1));
-            let batch = FlowBatch { orders: vec![fs0, fs1], waiting: Vec::new(), paid };
-            let fee = buy_lots * super::super::flow_keeper::CLEARING_FEE;
+            assert_eq!((&rt.clear, &rt.notes, &rt.pool_paid, rt.runs.len()), (&paid.clear, &paid.notes, &paid.pool_paid, fees.len()));
+            let batch = FlowBatch { orders, waiting: Vec::new(), paid };
+            let fee = fees.iter().sum::<u64>();
             assert_eq!(batch.paid.charged().unwrap(), fee);
             assert_eq!(rt.charged().unwrap(), fee);
             let fee_cm = batch.orders[0].spend.made[2];
@@ -4265,6 +4268,7 @@ mod tests {
             deferred.waiting.push(waiting);
             deferred.paid.notes.remove(0);
             deferred.paid.amounts.remove(0);
+            deferred.paid.runs.truncate(deferred.orders.len().div_ceil(FLOW_RUN_L1));
             // A deferred buy cannot lose its third output while the fee goes uncollected.
             assert_eq!(deferred.check(&key, &s.scope(), profile, None).unwrap_err(),
                 "Solana follows this account's legs, and reads no order that waits");
@@ -4281,7 +4285,10 @@ mod tests {
             };
             made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
             let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
-            assert_eq!(leg.proofs.iter().map(|p| p.vk_digest).collect::<Vec<_>>(), [SPEND_KEY_SBF, SPEND_KEY_SBF, FLOW_KEY_SBF]);
+            assert_eq!(leg.proofs.len(), specs.len() + fees.len());
+            let (spends, runs) = leg.proofs.split_at(specs.len());
+            assert!(spends.iter().all(|p| p.vk_digest == SPEND_KEY_SBF));
+            assert!(runs.iter().all(|p| p.vk_digest == FLOW_KEY_SBF));
             let (mut w, _calls) = on_chain(&leg, &st, 1_300_000).unwrap();
             let h = claim_run::split(slice(&mut w)).unwrap().0;
             assert_eq!(h.claims, claim(&key, &st));
@@ -4299,13 +4306,13 @@ mod tests {
             assert!(on_chain(&changed, &st, 1_300_000).is_err());
             let mut changed = leg.clone();
             let last = changed.op.len() - 8;
-            assert_eq!(&changed.op[last..], &fee.to_le_bytes());
+            assert_eq!(&changed.op[last..], &fees.last().unwrap().to_le_bytes());
             changed.op[last] ^= 1;
             assert!(on_chain(&changed, &st, 1_300_000).is_err());
 
             // Tampered settlement VK digest or tampered delta is refused by L1.
             let mut bad_vk = leg.clone();
-            bad_vk.proofs[2].vk_digest[0] ^= 1;
+            bad_vk.proofs[specs.len()].vk_digest[0] ^= 1;
             assert!(on_chain(&bad_vk, &st, 1_300_000).is_err());
             let mut bad_st = st.clone();
             bad_st.deltas[0].delta += 1;
@@ -4313,8 +4320,10 @@ mod tests {
         };
 
         // Balanced match (no pool order) and imbalanced match (residual crossed against CPMM pool).
-        run_case(2, 2, false);
-        run_case(3, 2, true);
+        run_case(&[(Buy, 2), (Sell, 2)], false);
+        run_case(&[(Buy, 3), (Sell, 2)], true);
+        // Two distinct charges. The check on the last eight bytes must hit the second run.
+        run_case(&[(Buy, 1), (Sell, 2), (Buy, 1), (Sell, 3), (Buy, 3)], false);
     }
 
     /// An `8-to-1` `Op::Consolidate` leg merges 3 diversified notes (distinct guardian roots, shared spend key)
