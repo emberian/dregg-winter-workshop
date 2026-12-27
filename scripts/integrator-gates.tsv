@@ -1349,6 +1349,8 @@ flow-zero-leak-node	solana-squared-runtime	lib	-	book::tests::zero_leak_clamped_
 certcall-quorum	panzk-zkvm	test:pqtlsn_quorum	-	-	light	-	--nocapture --test-threads=1
 ssq-kv	panzk-ledger	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::	light	-	-
 ssq-kv-guard	panzk-ledger	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::kv_guest_refused_by_ordinary_emitters	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit SSQ_RV_CFG_KEY=/tank/lanes/dww-integ-loop/src/rvlift/lean/.lake/build/bin/rv-cfg-key	--ignored --exact --nocapture
+ssq-kv-two-row-unit	panzk-ledger	test:kv_two_row	-	two_slot_split_preserves_tokens_and_refuses_foreign_slot	light	-	--exact
+ssq-kv-two-row	panzk-ledger	test:kv_two_row	-	two_row_kv_book_checks_both_merkle_paths	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit SSQ_RV_CFG_KEY=/tank/lanes/dww-integ-loop/src/rvlift/lean/.lake/build/bin/rv-cfg-key SSQ_RV_CFG_WIT=/tank/lanes/dww-integ-loop/src/rvlift/lean/.lake/build/bin/rv-cfg-wit	--ignored --exact --nocapture
 autopoietic-book	panzk-ledger	lib	-	venue_circuit::general::autopoietic::tests::	heavy	GATE_GB=30	--test-threads=1
 partition-feed	panzk-ledger	lib	-	venue_circuit::general::partition_feed::tests::	heavy	GATE_GB=30	--test-threads=1
 partition-hall	panzk-ledger	lib	-	venue_circuit::general::hall::tests::	heavy	GATE_GB=30	--test-threads=1
