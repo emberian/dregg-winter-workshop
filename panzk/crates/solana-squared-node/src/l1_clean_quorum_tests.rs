@@ -78,7 +78,11 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
             forged[1].epoch = 2;
             let lacks = assemble(&mut env, &state, &PublicPart { step_keys: forged.iter().map(hexed).collect(), ..public.clone() }, &[], false).unwrap().after;
             assert_eq!([0, 1, 2, 3].map(|i| lacks.seats.has_step(1, i)), [false, false, true, true]);
-            assert!(lacks.seats.rotation(&env, 1).unwrap_err().contains("too few members"));
+            assert_eq!(lacks.seats.key_ready_ok(&env, 1, |_| false), (false, 2, 4));
+            assert_eq!(
+                lacks.seats.rotation(&env, 1).unwrap_err(),
+                "the vault cannot go over to its epoch 1: key-ready stake 2 of 4 is at most two thirds"
+            );
         }
         let batch = assemble(&mut env, &state, &public, &[], false).unwrap();
         // Every node makes the settlement of the batch and what it sees of L1, and it is the one that the vault's own state gives, of an earlier slot that the vault takes too.
