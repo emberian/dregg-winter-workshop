@@ -622,8 +622,33 @@ def available():
     return max(1, limit >> 30)
 
 
+def pool_cargo(stage):
+    """Use the publisher's Cargo for the emitter process only.
+
+    Both the version query and the actual job must see the same dispatcher.
+    It selects the pinned rustc for the workspace and forwards standalone
+    manifests, explicit targets and toolchains to rustup.
+    """
+    sys.dont_write_bytecode = True
+    import integrator as I
+    selected = I.uniting(ROOT, True)
+    if not selected:
+        return
+    cargo, flags, rustc = selected
+    wrapper = stage / "bin/cargo"
+    wrapper.parent.mkdir()
+    wrapper.write_text(I.EMIT_CARGO.format(src=ROOT, cargo=cargo + flags, rustc=rustc))
+    wrapper.chmod(0o755)
+    os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
+    os.environ["PATH"] = f"{wrapper.parent}:{os.environ['PATH']}"
+    os.environ.update({k: v for k, v in I.BUILD_ENV.items() if k.startswith("CARGO_PROFILE_")})
+
+
 def emit(opts, stage):
     jobs, graph = selection(opts)
+    if ROOT == Path("/w/dww") and os.getenv("EMIT_SOURCE_ROOT") and any(
+            "cargo" in j["command"] or j["name"] == "panzk/passkey-wasm" for j in jobs.values()):
+        pool_cargo(stage)
     logs = stage / "logs"
     logs.mkdir()
     old = read_record(RECEIPT)

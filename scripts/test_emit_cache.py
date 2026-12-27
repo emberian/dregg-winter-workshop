@@ -354,6 +354,24 @@ mod tests {
         self.assertTrue(approved("panzk/verifier", "panzk/lean", target, args, "panzk/recorded-shapes"))
         self.assertFalse(approved("panzk/verifier", "panzk/lean", target.replace("small", "../other"), args, "panzk/recorded-shapes"))
 
+    def test_pool_emission_selects_the_publisher_cargo(self):
+        import emit_cache as E
+        import integrator as I
+        from unittest.mock import patch
+        host = self.write("nightly", '#!/bin/sh\necho "$RUSTC $*"\n')
+        host.chmod(0o755)
+        self.write(".cargo/bin/cargo", '#!/bin/sh\necho "rustup $*"\n').chmod(0o755)
+        with patch.dict(os.environ, HOME=str(self.root)), patch.object(E, "ROOT", self.root), \
+                patch.object(I, "uniting", return_value=(str(host), " -Zfeature-unification", "/pinned")):
+            (self.root / "stage").mkdir()
+            E.pool_cargo(self.root / "stage")
+            def run(*args):
+                return subprocess.check_output(["cargo", *args], cwd=self.root, text=True).strip()
+            self.assertEqual(run("-vV"), "/pinned -Zfeature-unification -vV")
+            self.assertEqual(run("run", "--locked"), "/pinned -Zfeature-unification run --locked")
+            self.assertEqual(run("+solana", "build"), "rustup +solana build")
+            self.assertEqual(run("run", "--manifest-path", "a"), "rustup run --manifest-path a")
+
     def test_sbf_uses_its_own_compiler_without_changing_other_jobs(self):
         self.write("bin/cargo-build-sbf", '#!/bin/sh\nprintf %s "$CARGO_BUILD_RUSTC" > "$1"\n').chmod(0o755)
         self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
