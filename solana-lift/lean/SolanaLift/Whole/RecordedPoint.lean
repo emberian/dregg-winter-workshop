@@ -82,6 +82,17 @@ private theorem below_query (p : Plan) (I : Bytes) (s : VSt) {w : Places} {sec :
     | none => exact .inr (Nat.zero_le _)
     | some f => exact .inl (Nat.le_trans hz h5)
 
+/-- A projected query can be followed only when all the writes of
+both query paths lie beyond the protected prefix. -/
+private theorem safe_of_followed_query {p : Plan} {I : Bytes} {x stop f i cap at_ final : Nat}
+    {w : Places} {sec : Option Second} {es : List Event} {d : Block} {a b : List Ext}
+    (ok : follows I x (project p x stop (.queries f i cap at_ final w sec) ++ es) d a b) :
+    safeQuery stop w sec := by
+  rw [project] at ok
+  split at ok
+  · assumption
+  · exact False.elim ok
+
 private theorem transfer (E : Env) (I : Bytes) (x n : Nat) (steps : List Step) (s : VSt)
     (a b : List Ext) (ha : holds x n s a)
     (ok : follows I x (steps.flatMap (project E.p x (x + 24*n))) s.dig a b) :
@@ -114,16 +125,14 @@ private theorem transfer (E : Env) (I : Bytes) (x n : Nat) (steps : List Step) (
           subst j
           rw [List.getElem_append_right (Nat.le_refl _), VSt.put_self]
           simp
-    | queries _ i cap at_ final w sec =>
-      rw [project] at ok
-      split at ok
-      · rename_i good
-        refine ih _ a ?_ ok
-        intro j hj hj'
-        simp only [Step.val, Step.val1]
-        rw [below_query _ _ _ good _ _ _ _ _ (by omega)]
-        exact ha j hj hj'
-      · exact False.elim ok
+    | queries f i cap at_ final w sec =>
+      have good := safe_of_followed_query ok
+      rw [project, ite_eq_left good] at ok
+      refine ih _ a ?_ ok
+      intro j hj hj'
+      simp only [Step.val, Step.val1]
+      rw [below_query _ _ _ good _ _ _ _ _ (by omega)]
+      exact ha j hj hj'
     | _ =>
       simp only [project] at ok
       first
@@ -312,6 +321,6 @@ theorem initial_at {p : Plan} (hp : MultiPlan p) (cap : ByteArray) (I : Bytes) :
   rw [eq, split, runV_eq, runS_append, stable cellsN (by omega), stable (cellsN + 48) (by omega), vals.one, natToRing_one]
   exact ⟨rfl, vals.zeta⟩
 
-#assert_std_axioms coordinates_at initial_at
+#assert_std_axioms safe_of_followed_query coordinates_at initial_at
 
 end SolanaLift.LastProof.OpeningRun.Weight

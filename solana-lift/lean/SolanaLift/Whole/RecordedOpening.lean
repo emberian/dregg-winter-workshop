@@ -174,6 +174,20 @@ private theorem without_conflict {k : ByteArray} (v : OracleView.View p k I) (cl
 
 attribute [local irreducible] Draw
 
+include r in
+/-- If the recorded run succeeded and the reference comparison did not,
+the saved weight differs at a nonzero evaluation. Locate the first
+differing operand on this run's schedule. -/
+theorem fault_of_rejection (clear : ¬ collisionAt p (cap R p) I)
+    (rejected : ¬ decoded p (cap R p) I) : ArithmeticFault R p I := by
+  have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
+  have aligned := fun D U h => (columns R r.size r.cols r.fits D U h).2
+  have ok := r.known _ rfl
+  obtain ⟨loaded, facts⟩ := r.runs.accepts_installed r.load ok
+  have mismatch : WeightMismatch p (cap R p) I := Classical.byContradiction fun same =>
+    rejected ((multi_decoded_iff r.image.plan bounds aligned loaded ok facts clear).mpr same)
+  exact ⟨clear, mismatch, Weight.different_of_mismatch r.image.plan bounds aligned ok facts mismatch⟩
+
 /-- Use the recorded success to recover the actual final comparison.
 The mismatch here is an outcome. A zero last polynomial never yields it. -/
 theorem execution :
@@ -183,26 +197,22 @@ theorem execution :
   by_cases clash : collisionAt p (cap R p) I
   · exact .inl clash
   right
-  have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
-  have aligned := fun D U h => (columns R r.size r.cols r.fits D U h).2
-  have ok := r.known _ rfl
-  obtain ⟨loaded, facts⟩ := r.runs.accepts_installed r.load ok
-  by_cases mismatch : WeightMismatch p (cap R p) I
-  · exact .inl ⟨clash, mismatch, Weight.different_of_mismatch r.image.plan bounds aligned ok facts mismatch⟩
-  right
-  have accepted := (multi_decoded_iff r.image.plan bounds aligned loaded ok facts clash).mpr mismatch
-  let view : OracleView.View p (cap R p) I :=
-    ⟨Opening.alphabet, Opening.msOf p, oracle p I, False, r.sound, fun _ => accepted⟩
-  let e : MultiExecution R c p I state base :=
-    ⟨r.size, r.cols, bounds, r.runs.receipt, r.known,
-      r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
-      fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
-      r.challenges, r.messages, view⟩
-  refine ⟨e, rfl, rfl, ?_⟩
-  have same : view.bad id = r.bad := by kernel_rfl
-  change view.Broke ↔ r.Hit
-  rw [without_conflict view id, same]
-  exact Iff.rfl
+  by_cases accepted : decoded p (cap R p) I
+  · right
+    have bounds := fun D U h => (columns R r.size r.cols r.fits D U h).1
+    let view : OracleView.View p (cap R p) I :=
+      ⟨Opening.alphabet, Opening.msOf p, oracle p I, False, r.sound, fun _ => accepted⟩
+    let e : MultiExecution R c p I state base :=
+      ⟨r.size, r.cols, bounds, r.runs.receipt, r.known,
+        r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
+        fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
+        r.challenges, r.messages, view⟩
+    refine ⟨e, rfl, rfl, ?_⟩
+    have same : view.bad id = r.bad := by kernel_rfl
+    change view.Broke ↔ r.Hit
+    rw [without_conflict view id, same]
+    exact Iff.rfl
+  · exact .inl (r.fault_of_rejection clash accepted)
 
 /-- Use the receipt consumer itself. Identification of a candidate table
 and any assumption about the fixed cells are unnecessary at this stage. -/
@@ -296,7 +306,7 @@ No view with these same committed words can then agree with the run. -/
   rw [same] at verdict
   exact (multi_decoded_iff recd.image.plan bounds aligned loaded ok facts fault.1).mp verdict fault.2.1
 
-#assert_std_axioms from_rows known no_substitute columns installed bounded execution accepted no_fault_of_addends accepted_of_addends accepted_of_terms evidence settled_run
+#assert_std_axioms from_rows known no_substitute columns installed bounded fault_of_rejection execution accepted no_fault_of_addends accepted_of_addends accepted_of_terms evidence settled_run
 
 end RecordedOpening
 end SolanaLift.SolanaSquared.Whole
