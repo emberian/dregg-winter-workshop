@@ -15,6 +15,7 @@ mod locked_tests;
 mod private_lane;
 mod proved_tests;
 mod proved_vault;
+mod readable;
 mod studio_l1_proof;
 mod sweep;
 mod venues_replay;

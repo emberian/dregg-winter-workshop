@@ -141,6 +141,7 @@ pub(super) struct Storm {
     trades: Vec<(usize, Asked)>,
     doing: Vec<(usize, Doing, Asked)>,
     people: Vec<Person>,
+    again: scenario::ReadAgain,
     /// Who wants to offer something as soon as it can: which side, and for how many slots.
     wants: Vec<(usize, bool, u64)>,
     offers: Vec<Offer>,
@@ -822,7 +823,7 @@ impl World for Storm {
         }
         let people = of.steps.iter().filter_map(|t| if let Step::Rush(n) = t.1 { Some(n as usize) } else { None }).max().unwrap_or(0).max(PEOPLE);
         Storm {
-            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..people).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, over: false, provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), queued: vec![], tickets: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
+            s, of: of.clone(), life: 0, paid: vec![], blind: vec![], trades: vec![], doing: vec![], people: (0..people).map(|i| Person { of: Trader::new(i as u8), funded: None }).collect(), again: Default::default(), wants: vec![], offers: vec![], read: (0, 0), newest: 0, slowest: 0, rough: 0, trouble: 0, over: false, provers: BTreeSet::new(), views: BTreeMap::new(), given: BTreeMap::new(), queued: vec![], tickets: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), calm: None, rivals: vec![], looked: 0, moved: 0, at: (0, 0),
         }
     }
 
@@ -916,6 +917,8 @@ impl World for Storm {
     }
 
     fn watch(&mut self) {
+        let read = self.again.look(self.s.nodes.iter().filter_map(|(p, n)| Some((*p, n.as_ref()?))));
+        *self.told.entry("states read again").or_default() += read;
         self.s.weather.now = self.s.now;
         self.life = self.s.weather.born[&SEQ];
         if self.s.is_up(SEQ) {

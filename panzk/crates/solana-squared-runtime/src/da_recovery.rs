@@ -47,7 +47,9 @@ use crate::{
 
 const MAGIC_V1: &[u8; 8] = b"SSQEXIT1";
 const MAGIC_V2: &[u8; 8] = b"SSQEXIT2";
-const V2_VERSION: u8 = 2;
+const V2_VERSION: u8 = 3;
+/// Of frames that have each ledger inside whole whenever it settled. They still read.
+const V2_WHOLE_BELOW: u8 = 2;
 const MOST: usize = 64 << 20;
 const MOST_DELTA_ITEMS: usize = 65_536;
 const MOST_RECORD_CT: usize = 64 << 10;
@@ -245,7 +247,8 @@ pub(crate) fn encode_v2_trailer(
     post_spent: &NoteLog<(Hash, u64)>,
     post_records: &[ShieldedRecordWire],
     seed_envelopes: &[CompactSeedEnvelope],
-    children: &Below,
+    // The ledgers inside as they were, and as they are.
+    [had, children]: [&Below; 2],
 ) -> Result<Vec<Root>, String> {
     if post_leaves.len() < pre_leaves_len || post_spent.len() < pre_spent_len {
         return Err("note history regressed across batch boundary".into());
@@ -266,7 +269,7 @@ pub(crate) fn encode_v2_trailer(
             || !batch_records.is_empty()
             || !seed_envelopes.is_empty()
     });
-    if changed.is_none() && children.is_empty() {
+    if changed.is_none() && children == had {
         return Ok(vec![]);
     }
     let mut w = BinWriter::new();
@@ -362,7 +365,8 @@ pub(crate) fn encode_v2_trailer(
         }
         w.fixed(&digest);
     }
-    Kept::write_all(&mut w, children);
+    // What was done to them, and not they: a ledger only grows, and how long a frame is nobody asks before the batch is locked.
+    Kept::write_changes(&mut w, children, had);
     Ok(pad_and_frame_roots(w.finish(), MAGIC_V2))
 }
 
@@ -380,12 +384,6 @@ pub(crate) fn beside_with_seed_envelopes(
     post: &DeskState,
     seed_envelopes: &[CompactSeedEnvelope],
 ) -> Result<Vec<Root>, String> {
-    let children: Below = post
-        .below
-        .iter()
-        .filter(|(k, state)| pre.below.get(*k) != Some(*state))
-        .map(|(k, state)| (*k, state.clone()))
-        .collect();
     encode_v2_trailer(
         pre.seq,
         pre.notes.as_deref(),
@@ -396,7 +394,7 @@ pub(crate) fn beside_with_seed_envelopes(
         &post.spent,
         &post.records.pool,
         seed_envelopes,
-        &children,
+        [&pre.below, &post.below],
     )
 }
 
@@ -471,6 +469,8 @@ pub struct Recovered {
     last_notes_commitment: Option<Hash>,
     last_v2_delta_seq: Option<u64>,
     delta_digests: Vec<(u64, Hash)>,
+    /// It has the notes and no ledger inside ([`notes_in`]). A frame says what a batch changed in those, so without them that part is passed over.
+    notes_alone: bool,
 }
 
 fn decode_flow_hex(flow_hex: &str) -> Option<([u64; 2], BTreeMap<Hash, FlowClear>)> {
@@ -498,7 +498,7 @@ fn decode_flow_hex(flow_hex: &str) -> Option<([u64; 2], BTreeMap<Hash, FlowClear
 /// `(anchors, reserve, pending, epoch)` of `prev`, the history before it: [`Told::first`] before batch 0.
 /// `Some(None)`: nothing changed. `None`: malformed batch data.
 pub(crate) fn notes_in(seq: u64, data: &[u8], prev: &Told) -> Option<Option<Told>> {
-    let mut one = Recovered::default();
+    let mut one = Recovered { notes_alone: true, ..Default::default() };
     one.seed_prior_context(prev)?;
     one.extend(seq, extra(data, !accounts_of(data)?.is_empty())?)?;
     let (reserve, pending) = (one.reserve, one.pending);
@@ -508,7 +508,7 @@ pub(crate) fn notes_in(seq: u64, data: &[u8], prev: &Told) -> Option<Option<Told
 impl Recovered {
     /// Before the first batch of a network whose private notes, if it has any, are `notes`: an account
     /// without a note has an anchor already, and the first frame says what changes beside it.
-    fn begin(ledger: Ledger, bridged_mints: Vec<crate::config::BridgedMint>, notes: Option<&Shielded>) -> Self {
+    pub(crate) fn begin(ledger: Ledger, bridged_mints: Vec<crate::config::BridgedMint>, notes: Option<&Shielded>) -> Self {
         Recovered {
             ledger,
             bridged_mints,
@@ -595,7 +595,8 @@ impl Recovered {
             return None;
         }
         let mut r = BinReader::new(bytes);
-        if r.u8()? != V2_VERSION {
+        let version = r.u8()?;
+        if ![V2_VERSION, V2_WHOLE_BELOW].contains(&version) {
             return None;
         }
         let parsed_notes = if r.bool()? {
@@ -719,8 +720,16 @@ impl Recovered {
             None
         };
 
-        let below = Kept::read_all(&mut r)?;
-        if !r.is_empty() {
+        let below = match version {
+            _ if self.notes_alone => None,
+            V2_WHOLE_BELOW => {
+                let mut all = self.below.clone();
+                all.extend(Kept::read_all(&mut r)?);
+                Some(all)
+            }
+            _ => Some(Kept::read_changes(&mut r, &self.below)?),
+        };
+        if below.is_some() && !r.is_empty() {
             return None;
         }
 
@@ -772,7 +781,9 @@ impl Recovered {
             self.last_v2_delta_seq = Some(seq);
             self.delta_digests.push((seq, claimed_digest));
         }
-        self.below.extend(below);
+        if let Some(below) = below {
+            self.below = below;
+        }
         Some(())
     }
 
@@ -1108,7 +1119,7 @@ mod tests {
             let post = pre.shield(vec![note], seq, Opening { exits: vec![], keys: vec![] }, 0).unwrap().after;
             leaves.append(&[note.commitment()]);
             let frame = roots_to_bytes(
-                &encode_v2_trailer(seq, Some(&pre), Some(&post), seq as usize, &leaves, 0, &spent, &[], &[], &Below::new()).unwrap(),
+                &encode_v2_trailer(seq, Some(&pre), Some(&post), seq as usize, &leaves, 0, &spent, &[], &[], [&Below::new(); 2]).unwrap(),
             );
             rec.extend(seq, extra(&frame, false).unwrap()).unwrap();
             // As a follower goes on, from the first batch too.
@@ -1134,7 +1145,7 @@ mod tests {
         let (s, _) = begins(&pool, inst);
         let leaves = NoteLog::from(vec![[1; 32]]);
         let post = Shielded::restore(pool.shielded, inst, pool.notes, 0, &[[1; 32]], vec![], &[], 0).unwrap();
-        let encode = |pre| encode_v2_trailer(0, pre, Some(&post), 0, &leaves, 0, &NoteLog::default(), &[], &[], &Below::new());
+        let encode = |pre| encode_v2_trailer(0, pre, Some(&post), 0, &leaves, 0, &NoteLog::default(), &[], &[], [&Below::new(); 2]);
         assert!(encode(None).is_err());
         assert!(encode(Some(&s)).is_ok());
     }
@@ -1193,7 +1204,7 @@ mod tests {
                 &spent,
                 &[],
                 &[env],
-                &Below::new(),
+                [&Below::new(); 2],
             )
             .unwrap();
             let v1 = encode_legacy_v1_trailer(b + 1, &s_post, &leaves, &spent, &[], [pre_leaves_len, 0, 0]);
@@ -1261,7 +1272,7 @@ mod tests {
         let one_leaf = NoteLog::from(vec![dup_note.commitment()]);
         let at = |anchor, epoch| Shielded::restore(pool.shielded, inst, pool.notes, 0, &[dup_note.commitment()], vec![[anchor; 32]], &[], epoch).unwrap();
         let frame = |seq, pre: &Shielded, post: &Shielded, had| {
-            roots_to_bytes(&encode_v2_trailer(seq, Some(pre), Some(post), had, &one_leaf, 0, &spent, &[], &[], &Below::new()).unwrap())
+            roots_to_bytes(&encode_v2_trailer(seq, Some(pre), Some(post), had, &one_leaf, 0, &spent, &[], &[], [&Below::new(); 2]).unwrap())
         };
         let mut ep_rec = begin();
         ep_rec.extend(0, extra(&frame(0, &first, &at(1, 2), 0), false).unwrap()).unwrap();
@@ -1295,7 +1306,7 @@ mod tests {
             let encode = |log: &[ShieldedRecordWire]| {
                 encode_v2_trailer(
                     seq, Some(&prev), Some(&next), leaves.len() - 1, &leaves,
-                    0, &spent, log, &[], &Below::new(),
+                    0, &spent, log, &[], [&Below::new(); 2],
                 ).unwrap()
             };
             let frame = encode(&records);
@@ -1314,7 +1325,7 @@ mod tests {
         assert_eq!(sizes.iter().sum::<usize>(), 8 * sizes[0]);
         assert!(encode_v2_trailer(
             8, Some(&prev), Some(&prev), leaves.len() + 1, &leaves, 0, &spent,
-            &records, &[], &Below::new(),
+            &records, &[], [&Below::new(); 2],
         ).is_err());
     }
 
@@ -1345,7 +1356,7 @@ mod tests {
         )
         .unwrap();
         let v2_bytes = roots_to_bytes(
-            &encode_v2_trailer(1, Some(&s0), Some(&s1), 1, &leaves, 0, &spent, &[], &[], &Below::new()).unwrap(),
+            &encode_v2_trailer(1, Some(&s0), Some(&s1), 1, &leaves, 0, &spent, &[], &[], [&Below::new(); 2]).unwrap(),
         );
 
         let mut rec = begins(&pool, inst).1;
@@ -1459,7 +1470,7 @@ mod tests {
             Bad::Elsewhere | Bad::After => (vec![env_b], vec![malformed_env, env_c]),
         };
         let t0 = roots_to_bytes(
-            &encode_v2_trailer(0, Some(&genesis), Some(&s0), 0, &leaves, 0, &spent, &[rec_a_wire], &envs_0, &Below::new()).unwrap(),
+            &encode_v2_trailer(0, Some(&genesis), Some(&s0), 0, &leaves, 0, &spent, &[rec_a_wire], &envs_0, [&Below::new(); 2]).unwrap(),
         );
 
         // Compute Note A's exact nullifier so batch 1 spends Note A.
@@ -1491,7 +1502,7 @@ mod tests {
                 &spent,
                 &[],
                 &envs_1,
-                &Below::new(),
+                [&Below::new(); 2],
             )
             .unwrap(),
         );
@@ -1510,7 +1521,7 @@ mod tests {
         )
         .unwrap();
         let t2 = roots_to_bytes(
-            &encode_v2_trailer(2, Some(&s1), Some(&s2), 3, &leaves, 1, &spent, &[], &[env_d], &Below::new()).unwrap(),
+            &encode_v2_trailer(2, Some(&s1), Some(&s2), 3, &leaves, 1, &spent, &[], &[env_d], [&Below::new(); 2]).unwrap(),
         );
 
         // Publish every batch trailer into a real ZODA codeword, drop >50% of stripes, corrupt
@@ -1573,5 +1584,23 @@ mod tests {
             .unwrap();
         assert_eq!(bob_unspent.len(), 1);
         assert_eq!(bob_unspent[0].note.commitment(), note_d.commitment());
+    }
+}
+
+#[cfg(all(test, feature = "litesvm-backend"))]
+impl Recovered {
+    /// What [`reconstruct_escape_from_zoda_stripes`] does with the data of batch `seq`, once it has it.
+    pub(crate) fn take(&mut self, seq: u64, data: &[u8]) -> Result<(), String> {
+        let images = accounts_of(data).ok_or("invalid recovered account images")?;
+        self.ledger.replay(data).map_err(|e| format!("batch {seq} replay: {e:?}"))?;
+        extra(data, !images.is_empty()).and_then(|f| self.extend(seq, f)).ok_or("invalid escape data")?;
+        self.held.extend(images);
+        self.held.retain(|k, h| self.ledger.data_of(&key_of(k)) == Some(h.digest()));
+        Ok(())
+    }
+
+    /// What it asks at the end.
+    pub(crate) fn whole(&self, code: Option<&Code>) -> Result<(), String> {
+        code.map_or(Ok(()), |c| Kept::hold(&self.below, &self.ledger, c))
     }
 }

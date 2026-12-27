@@ -249,6 +249,20 @@ impl At {
     }
 }
 
+/// What a follower does with the data of batch `seq`, and with its own mark after that: whether it reads it again, with the root `post`.
+#[cfg(all(test, feature = "litesvm-backend"))]
+pub(crate) fn reads_back(seq: u64, at: &mut (Ledger, BTreeMap<[u8; 32], Held>), data: &[u8], post: &[u8; 50]) -> Result<(), String> {
+    flows_of(data).ok_or("published data that is no batch's")?;
+    let accounts = accounts_of(data).ok_or("published data that is no batch's")?;
+    at.0.replay(data).map_err(|e| format!("its data makes no ledger: {e:?}"))?;
+    at.1.extend(accounts);
+    let ledger = &at.0;
+    at.1.retain(|k, h| ledger.data_of(&key_of(k)) == Some(h.digest()));
+    let whole = At { next: seq + 1, inbox_chain: [0; 32], trail: [0; 32], ledger: at.0.clone(), held: at.1.clone() };
+    let read = At::from_bytes(&whole.to_bytes()).ok_or("its own mark does not read")?;
+    if read.ledger.commitment() == *post && read.held == at.1 { Ok(()) } else { Err("it has another ledger".into()) }
+}
+
 /// One that serves the network's batches, and what is wrong with it now.
 struct Source {
     url: String,
