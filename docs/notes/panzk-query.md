@@ -3,8 +3,8 @@
 15 December 2026 · PanZK · hbox · baseline `c11f28a4`
 
 A payment leaf enters `FixedPointChildInput::Leaf` in
-[fixed_point_recursion.rs](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs).
-[record_zk_child](../../panzk/crates/panzk-zkvm/src/sem_vm.rs) validates
+[fixed_point_recursion.rs](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs).
+[record_zk_child](../../panzk/crates/panzk-vm/src/sem_vm.rs) validates
 shape and profile, derives placement, taps the bound transcript and calls
 `verify_claim_batch_hidden_with_weights`. Both the reduced point and the
 weight are consumed. The child proof alone must suffice after its owner

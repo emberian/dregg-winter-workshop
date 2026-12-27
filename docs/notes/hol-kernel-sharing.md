@@ -1,6 +1,6 @@
 # Compact HOL evidence under the existing checker
 
-[Builder::finish_compact](../../panzk/crates/panzk-zkvm/src/zkhol/sharing.rs)
+[Builder::finish_compact](../../panzk/crates/panzk-vm/src/zkhol/sharing.rs)
 now removes **33,301 of 250,491 memo rows** (13.3%) across seven public
 [OpenTheory articles](math-hol.md). Compared with free substitution
 sharing alone it removes another 20,825 rows (8.75%), or 666,400 bytes
@@ -49,7 +49,7 @@ in an individual proof class.
 
 ## Free-only control
 
-[Builder::finish_shared](../../panzk/crates/panzk-zkvm/src/zkhol/sharing.rs)
+[Builder::finish_shared](../../panzk/crates/panzk-vm/src/zkhol/sharing.rs)
 removed **12,476 of 250,491 memo rows** (5.0%) from the seven
 [OpenTheory articles](math-hol.md). The original HOL checker and
 `CheckedDag::append_pair` accepted both outputs relative to the same imports.

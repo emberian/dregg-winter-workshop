@@ -35,7 +35,7 @@ completely.
   different protocol.
 * [Partial fills](../../dreggference/crates/dreggference-program/src/coreceipt_flash.rs)
   already have a remainder, cancel branch and a route to a pinned external
-  predicate. [SemVM's cell port](../../panzk/crates/panzk-zkvm/src/pool5_cell_port.rs)
+  predicate. [SemVM's cell port](../../panzk/crates/panzk-vm/src/pool5_cell_port.rs)
   checks authorization, memory and conservation but accepts raw witnesses
   at its host boundary. A verified receipt could let a policy authorize a
   transition without passing note secrets to a general-purpose host.
@@ -196,8 +196,8 @@ and [PanZK link](../../panzk/crates/panzk-zkvm/src/lib.rs) use related
 domain labels with different payloads, rounds and digest widths. Specify
 one versioned statement and test vectors or prove an explicit translation.
 Truncating one digest does not establish equality. The
-[CoReceipt policy](../../panzk/crates/panzk-zkvm/src/co_receipt.rs) and
-[staged payout](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs)
+[CoReceipt policy](../../panzk/crates/panzk-vm/src/co_receipt.rs) and
+[staged payout](../../panzk/crates/panzk-vm/src/layerless_spine.rs)
 are useful components. The composition above is a proposal.
 
 ## Reproduce the note experiments

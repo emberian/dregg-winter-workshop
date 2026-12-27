@@ -53,7 +53,7 @@ its conclusion, and whether that union still fits the public class.
 
 ## One target, ordinary inference rules
 
-[Builder::bundle](../../panzk/crates/panzk-zkvm/src/zkhol/bundle.rs)
+[Builder::bundle](../../panzk/crates/panzk-vm/src/zkhol/bundle.rs)
 accepts a nonempty list of step handles with empty hypothesis lists.
 Let t be the reflexive equality of the Boolean identity function.
 For conclusions p₁ … pₖ construct
@@ -90,7 +90,7 @@ is true. Loading a proof-supplied theory would change the claim.
   they read one immutable DAG with a valid base. Group order and overlap
   do not matter. It also proves exact equality between checking an
   extended DAG and checking the old DAG plus the suffix. The Rust
-  [CheckedDag](../../panzk/crates/panzk-zkvm/src/zkhol/incremental.rs)
+  [CheckedDag](../../panzk/crates/panzk-vm/src/zkhol/incremental.rs)
   owns the frozen tables and checks suffixes in one or two pieces. A
   rejected suffix leaves the previous steps intact. This applies only
   while the term and memo tables, imports and previous steps are fixed.

@@ -1,6 +1,6 @@
 # Plan and check public observations
 
-[Proof queue](proof-queue.md) · [Why these equations](judgment-plans.md) · [Receiver API](../../panzk/crates/panzk-zkvm/src/word_ivc/arena/requests.rs)
+[Proof queue](proof-queue.md) · [Why these equations](judgment-plans.md) · [Receiver API](../../panzk/crates/panzk-vm/src/word_ivc/arena/requests.rs)
 
 Use this when a reader has an immutable image and wants proof that a
 specified collection of local checks succeeds. The reader already knows
@@ -27,7 +27,7 @@ uses its own article, export and index list, in a different order with
 repeats. The receiver API's framing and coverage rules (exact group
 coverage, truncation, trailing bytes, reordered groups, a damaged proof
 byte, a detached group) are cargo tests in
-[requests.rs](../../panzk/crates/panzk-zkvm/src/word_ivc/arena/requests.rs):
+[requests.rs](../../panzk/crates/panzk-vm/src/word_ivc/arena/requests.rs):
 `partition_requires_exact_coverage` and the ignored
 `mixed_arity_and_policy`.
 

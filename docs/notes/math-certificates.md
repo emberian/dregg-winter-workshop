@@ -8,7 +8,7 @@ a theorem under a particular substitution**, including every side condition.
 
 ## Running a competition
 
-The [library](../../panzk/crates/panzk-zkvm/src/zolean/search.rs) pins a
+The [library](../../panzk/crates/panzk-vm/src/zolean/search.rs) pins a
 domain, theory or environment root, goal digest, allowed public envelopes
 and proof profile. It accepts closed padded hiding theorem entries with
 no bus ports under the embedded book. A second representation with a

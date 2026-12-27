@@ -41,7 +41,7 @@ Of `dsig-v2/crates/dsig-solana-wire/src` unless a path says otherwise, at the co
 | Depth of ledgers inside that can leave | 3 | `wind_out.rs`, `MAX_WAY` |
 | Epoch of the stake table | 1,032,192 ledger slots | `samasika.rs:33` |
 | A proof's queries and stages of its opening, at most | 128, 8 | `semvm/machine.rs:93`, `:81` |
-| One batch in the room `venues` | 8 deposits to keys, 4 to others, 4 that share a place, 4 accounts that arrive, 4 given back, 20 transactions, 31 legs, 16 exits | `panzk-zkvm/src/solana_squared/step/l1.rs:113`, which `step/mosaic.rs` takes |
+| One batch in the room `venues` | 8 deposits to keys, 4 to others, 4 that share a place, 4 accounts that arrive, 4 given back, 20 transactions, 31 legs, 16 exits | `panzk-ledger/src/solana_squared/step/l1.rs:113`, which `step/mosaic.rs` takes |
 
 `--vault checks` in the staging script: lease 216,000 slots, wind 6,480,000, unbonding 216,000 (`scripts/stage-helius-devnet.sh:102`).
 
@@ -51,8 +51,8 @@ Of `dsig-v2/crates/dsig-solana-wire/src` unless a path says otherwise, at the co
 |---|---|---|
 | Field of words, of challenges | GF(2^64), GF(2^192) | `semvm/machine.rs:32` |
 | Transcript and Merkle trees of the batch's proof | Keccak-256, 32-byte digests | `semvm/machine.rs`, `turn`, `header` |
-| Target of the opening of the batch's proof | `Everyday80`: each round errs with at most 2^-168, and for the number of rounds both reckonings below hold | `dsig-binfield/src/accounting.rs:724`. The network's: `solana-squared-node/src/cli.rs:643`, `core.rs:3238` |
-| Its opening | rate 1/16, last polynomial of 6 variables, 20 bits of grinding, credited by half against quantum queries | `panzk-zkvm/src/sem_vm.rs:7660`, `solana_squared/step/l1.rs:36` |
+| Target of the opening of the batch's proof | `Everyday80`: each round errs with at most 2^-168, and for the number of rounds both reckonings below hold | `dsig-binfield/src/accounting.rs:724`. The network's: `solana-squared-runtime/src/cli.rs:651`, `core.rs:3238` |
+| Its opening | rate 1/16, last polynomial of 6 variables, 20 bits of grinding, credited by half against quantum queries | `panzk-vm/src/sem_vm.rs:7664`, `solana_squared/step/l1.rs:36` |
 | Number of queries | the least that meets the target | `accounting.rs:731` |
 | Private notes, browser and Solana | `Everyday80`: 98 or 109 queries, 16 bits of grinding, 16-byte salts | `pcs.rs:77` |
 

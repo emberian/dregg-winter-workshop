@@ -15,7 +15,7 @@ in this turn. The bounty belongs to the earlier upgrade.
 a second valid proof for the actual sibling. They had identical
 `statement_digest()` and `output_digest()`. Projecting either one onto the
 requested form gave the same 48-byte bus value. The sibling failed
-[proof verification](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs)
+[proof verification](../../panzk/crates/panzk-vm/src/agent_continuation.rs)
 under that form's digest. A port populated by just hashing the public
 statement would have missed this difference.
 
@@ -41,7 +41,7 @@ select a canonical actor history.
 
 ### A second consumer with a different write
 
-The [Catena frame verifier](../../panzk/crates/panzk-zkvm/src/catena_umem.rs)
+The [Catena frame verifier](../../panzk/crates/panzk-vm/src/catena_umem.rs)
 uses the same kernel on four open pages assembled from the sibling's actual
 arguments. Its [port map](../../dsig-v2/crates/dsig-hypergraph/src/umem_ports.rs)
 reads sensory data, weights, recurrent state and an inbox. The actor's
@@ -71,7 +71,7 @@ for other implementations.
 1. At suspension the receiver retains the two 64-bit target identifiers,
    the 50-byte pending form digest and a 32-byte context. These fields
    total 98 bytes before framing. The context commits to the deployment
-   and [handler message](../../panzk/crates/panzk-zkvm/src/bushel_host/agent/live.rs),
+   and [handler message](../../panzk/crates/panzk-vm/src/bushel_host/agent/live.rs),
    which includes the form and exact method descriptor. The same selector
    with the old circuit gives a different context. A separate 32-byte
    test owner MAC authorizes a resume with no additional action.
@@ -143,7 +143,7 @@ current heads and a recovery protocol for the actor and portal together.
 Use the warm full-feature library test binary and certificate directory
 from [the original rehearsal](funded-upgrade.md#reproduce) as
 `TEST_BINARY` and `CERTS`. After the paid restart audit the
-[Rust test](../../panzk/crates/panzk-zkvm/src/lair/tests/funded_upgrade/native_recovery.rs)
+[Rust test](../../panzk/crates/panzk-vm/src/lair/tests/funded_upgrade/native_recovery.rs)
 hands the parked, installed and delivered checkpoints to the example,
 then removes its temporary fixture directory.
 

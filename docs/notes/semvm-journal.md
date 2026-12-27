@@ -68,7 +68,7 @@ code across them. It has no predecessor route in this experiment.
 
 ## Registration and verification
 
-1. [Registration](../../panzk/crates/panzk-zkvm/src/fp_journal.rs)
+1. [Registration](../../panzk/crates/panzk-vm/src/fp_journal.rs)
    uses the receiver's verified reference to measure framing. The
    [successor plan](successor.md) determines runs, slots, claims, query
    ordinals and the opening descriptor. The grammar adds the measured
@@ -82,7 +82,7 @@ code across them. It has no predecessor route in this experiment.
    route could not consume the first payment parent. The runner checks
    the next width and query count before attempting another append.
    The [full placement check](successor.md) has further conditions.
-3. [StatementHead](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+3. [StatementHead](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs)
    encodes a nonzero little-endian u32 count and a 32-byte digest.
    The first digest is the domain-separated SemVM statement commitment
    over the book, effective sponge, statement, public trace shape and
@@ -92,7 +92,7 @@ code across them. It has no predecessor route in this experiment.
 4. The append process decodes a previous receipt and checks public pins.
    It still runs the hidden prefix natively, prepares advice, extracts
    matrix sources and folds claims. The guest checks the PCS openings.
-   A separate [cold verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_wire.rs)
+   A separate [cold verifier](../../panzk/crates/panzk-vm/src/fixed_point_wire.rs)
    verifies the parent. Its input directory contains no child proofs or
    opening plans.
 

@@ -1,7 +1,7 @@
 # When may two parents use the same opening?
 
 **Replay the same child proof. Give each newly proved parent fresh masks.**
-The [journal recorder](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+The [journal recorder](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs)
 reads a supplied child proof and replays its transcript. Repeating that
 read adds no equations on the child's pads. Asking for another opening of
 the same commitment can add equations, even at the same claim point.
@@ -23,7 +23,7 @@ execution on its resulting tape can change the law of the masks.
 |---|---|
 | Leaf issuer | Has the input and execution trace, plus the coins it supplies or retains. Hiding that same input from its issuer is outside the experiment. |
 | Append prover or aggregator | Sees supplied child statements and proofs, their shapes, digests, public claims and opening fields. It prepares the transcript, folds, Arena and VP export salt. A theorem about receipt bytes cannot protect inputs handed to this party. |
-| Lair or observer given a [receipt](../../panzk/crates/panzk-zkvm/src/fixed_point_wire.rs) | Sees the leaf book digest, budget, count, frontier, statement roots, fuel and return fields, VP commitment, matrix IDs, counts, points and values, and the encoded parent proof with its shape and length. The VP salt and child proofs are absent. A Lair that also appends has the preceding row's view too. |
+| Lair or observer given a [receipt](../../panzk/crates/panzk-vm/src/fixed_point_wire.rs) | Sees the leaf book digest, budget, count, frontier, statement roots, fuel and return fields, VP commitment, matrix IDs, counts, points and values, and the encoded parent proof with its shape and length. The VP salt and child proofs are absent. A Lair that also appends has the preceding row's view too. |
 | Observer of multiple deliveries | Add the union of the disclosures, including repeated identities, order, sizes and any supplied statements or child proofs. Include any separately opened bus payload and salt. |
 
 Different public arguments, shape, route, length or matrix groups can

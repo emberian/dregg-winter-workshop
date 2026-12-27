@@ -140,9 +140,9 @@ An oracle computed in response to the previous root cannot go into that root.
 
 The [state design](../../dsig-v2/notes/state-across-proofs.md) distinguishes
 opening one root for two adjacent readers from merging two different roots.
-[PrefixRadixUmem](../../panzk/crates/panzk-zkvm/src/prefix_umem.rs) provides
+[PrefixRadixUmem](../../panzk/crates/panzk-vm/src/prefix_umem.rs) provides
 spatial separation and frames. [Twist](../../dsig-v2/crates/dsig-twist/src/umem.rs)
-binds hidden page contents at boundaries. [Catena](../../panzk/crates/panzk-zkvm/src/catena_umem.rs)
+binds hidden page contents at boundaries. [Catena](../../panzk/crates/panzk-vm/src/catena_umem.rs)
 mounts read-only and mutable pages under the spatial root. Those are useful
 distinctions. The repeated work is paying for a page at each intermediate
 point in time.

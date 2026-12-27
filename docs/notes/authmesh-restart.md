@@ -12,17 +12,17 @@ non-folded calls.
 
 The
 [private API call](authmesh-journeys.md#a-privately-delegated-api-call)
-uses an embedded host. The [daemon](../../panzk/crates/panzk-zkvm/src/spined.rs)
+uses an embedded host. The [daemon](../../panzk/crates/panzk-vm/src/spined.rs)
 has a different authenticator and persistence path.
 
 | State | Where it comes from on restart |
 | --- | --- |
 | Principal keys and deployment | `SpinedGenesis::build_host` enrolls the ML-DSA-44 public keys. `LayerlessSpineHost::new` assigns the chain ID as the Bushel signing domain. |
-| Oracle declarations | [Registration](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L2677) verifies a host-bound tag and retains the terms. The host discards the registration tag. The [V3 snapshot](../../panzk/crates/panzk-zkvm/src/bushel_host/snapshot.rs) carries their digest. A fresh deployment supplies the declarations and signatures. The daemon genesis has no declarations yet. |
-| Mandatory conditions | [require_delegated_oracle](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L2789) checks the expected terms digest and accumulates conditions per root and exact object. A registered oracle alone puts no duty on a delegate to present evidence. A grant can carry its own caveats separately. |
-| Spent approvals | [The Bushel snapshot](../../panzk/crates/panzk-zkvm/src/bushel_host/snapshot.rs#L792) stores an 8-byte count and two little-endian `u64` values per key, `(verifier, discharge_nonce)`. Restore replaces the set and rejects duplicates. Approval IDs span all caveats of a verifier. |
+| Oracle declarations | [Registration](../../panzk/crates/panzk-vm/src/bushel_host.rs#L2183) verifies a host-bound tag and retains the terms. The host discards the registration tag. The [V3 snapshot](../../panzk/crates/panzk-vm/src/bushel_host/snapshot.rs) carries their digest. A fresh deployment supplies the declarations and signatures. The daemon genesis has no declarations yet. |
+| Mandatory conditions | [require_delegated_oracle](../../panzk/crates/panzk-vm/src/bushel_host.rs#L2295) checks the expected terms digest and accumulates conditions per root and exact object. A registered oracle alone puts no duty on a delegate to present evidence. A grant can carry its own caveats separately. |
+| Spent approvals | [The Bushel snapshot](../../panzk/crates/panzk-vm/src/bushel_host/snapshot.rs#L798) stores an 8-byte count and two little-endian `u64` values per key, `(verifier, discharge_nonce)`. Restore replaces the set and rejects duplicates. Approval IDs span all caveats of a verifier. |
 
-[Spined replays requests](../../panzk/crates/panzk-zkvm/src/spined.rs#L1731),
+[Spined replays requests](../../panzk/crates/panzk-vm/src/spined.rs#L1744),
 including refusals. The Bushel acceptance receipt omits discharge keys.
 Reconstructing the spent set from the receipt log alone is therefore
 insufficient. A changed policy can change an earlier verdict while leaving
@@ -31,10 +31,10 @@ the journal's request bytes identical.
 ## Minimal design for a fixed deployment
 
 1. **Keep the signed declarations with the deployment.** Retain the typed
-   [session and PQ TLS terms](../../panzk/crates/panzk-zkvm/src/zktls_oracle.rs),
+   [session and PQ TLS terms](../../panzk/crates/panzk-vm/src/zktls_oracle.rs),
    including committee, request constraints, response path, expected value
    and profile. Preserve public template placeholders and slot IDs. For
-   [Bonsai](../../panzk/crates/panzk-zkvm/src/zkml_oracle.rs), retain the
+   [Bonsai](../../panzk/crates/panzk-vm/src/zkml_oracle.rs), retain the
    public matrix and optional nonlinear graph needed by `validate_spec`.
    Save each registration tag and the deployment's list of required
    `(root, bushel, instance, verifier, caveat_id, expected_terms)` tuples.
@@ -60,7 +60,7 @@ the journal's request bytes identical.
    check the resulting policy commitment before consulting a snapshot or
    replaying any request. A missing or inconsistent deployment must stop
    opening even when the snapshot has been removed.
-4. **Use the configured base on both paths.** The [decoder](../../panzk/crates/panzk-zkvm/src/bushel_host/snapshot.rs#L620)
+4. **Use the configured base on both paths.** The [decoder](../../panzk/crates/panzk-vm/src/bushel_host/snapshot.rs#L631)
    already clones the base. Check the snapshot's policy commitment against
    that base in both directions, including the empty case. An incompatible
    snapshot can be discarded for full replay under the already checked
@@ -70,7 +70,7 @@ the journal's request bytes identical.
 
 ### Freshness is a separate decision
 
-The [companion file](../../panzk/crates/panzk-zkvm/src/spined/snapshot.rs)
+The [companion file](../../panzk/crates/panzk-vm/src/spined/snapshot.rs)
 checks its checksum and the journal tag at its zero-based frame index.
 Those checks detect accidental damage. To protect acknowledged approvals
 against rollback, retain a trusted latest frame count and tag outside the
@@ -118,10 +118,10 @@ Neither path here carries a Bonsai receipt.
 
 ## A cold verifier for a folded call
 
-The [Everyday80 regression](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs)
-runs two embedded checks in [child processes](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold/tests/cold.rs).
+The [Everyday80 regression](../../panzk/crates/panzk-vm/src/bushel_cap_fold.rs)
+runs two embedded checks in [child processes](../../panzk/crates/panzk-vm/src/bushel_cap_fold/tests/cold.rs).
 Each receives public deployment material, a checkpoint, a
-[folded call](../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/wire.rs)
+[folded call](../../panzk/crates/panzk-vm/src/uniform_blind_vc/wire.rs)
 and the test harness's expected digests and verdict. The harness plays the
 trusted deployment and checkpoint source. It supplies four public keys,
 the credential and grant roots, committee pins and a signed registration.

@@ -4,11 +4,11 @@
 needs B's answer. A goes offline. Can C finish if B restarts after committing
 the work but before sending the answer?
 
-The [CapTP test](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L3401)
+The [CapTP test](../../panzk/crates/panzk-vm/src/captp_vat.rs#L3377)
 passes the resolution directly between in-process vats. A fourth peer checks
-the resulting receipt. B and C [retain IDs in memory](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1010)
-and [reject duplicate calls](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L3502).
-B returns the [proof and opening](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1852)
+the resulting receipt. B and C [retain IDs in memory](../../panzk/crates/panzk-vm/src/captp_vat.rs#L991)
+and [reject duplicate calls](../../panzk/crates/panzk-vm/src/captp_vat.rs#L3475).
+B returns the [proof and opening](../../panzk/crates/panzk-vm/src/captp_vat.rs#L1831)
 to its caller. A surviving ID alone cannot supply them to C.
 
 ## What to reuse
@@ -41,7 +41,7 @@ signing key. The proposed collection capability confers no right to run B.
    generation. In a second run revoke the A→B membrane before retry. B retains
    its committed effect and withholds the answer.
 3. **Execution at C.** Check the resolution against the awaited port and
-   C's current authority, including [both membrane paths](../../panzk/crates/panzk-zkvm/src/captp_vat.rs#L1955).
+   C's current authority, including [both membrane paths](../../panzk/crates/panzk-vm/src/captp_vat.rs#L1933).
    Revoke after delivery but before execution and expect zero effects at C.
    In the live run lose C's acknowledgement. C should acknowledge the
    identical redelivery from its own journal. Require one effect and one

@@ -35,7 +35,7 @@ Changing only the representation of the public roots would hardly help.
 
 The native comparison
 uses the same two original
-[Lean descriptors and Rust trace builders](../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs)
+[Lean descriptors and Rust trace builders](../../panzk/crates/panzk-vm/src/pool5_joinsplit_poi.rs)
 for all three runs. These two inputs occupy different exclusion gaps.
 Every depth-six trace has 5,157 words, 5,222 logical AND rows and 18
 public words. In each trace 15 Keccak-p[1600,12] slots occupy 4,875

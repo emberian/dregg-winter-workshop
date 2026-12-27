@@ -43,10 +43,10 @@ text are public. Use distinct IDs for independent values. This mode
 requires a pinned POST target, excludes a separate public body interval,
 and uses one application record in each direction.
 
-The verifier chooses the template. The [Bushel caveat](../../panzk/crates/panzk-zkvm/src/zktls_oracle.rs)
-and [suspended tool spec](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs)
-commit to it before delivery. The [form codec](../../panzk/crates/panzk-zkvm/src/agent_continuation/codec.rs)
-uses tool tag 5 for the template variant. The [evidence codec](../../panzk/crates/panzk-zkvm/src/agent_continuation/evidence.rs)
+The verifier chooses the template. The [Bushel caveat](../../panzk/crates/panzk-vm/src/zktls_oracle.rs)
+and [suspended tool spec](../../panzk/crates/panzk-vm/src/agent_continuation.rs)
+commit to it before delivery. The [form codec](../../panzk/crates/panzk-vm/src/agent_continuation/codec.rs)
+uses tool tag 5 for the template variant. The [evidence codec](../../panzk/crates/panzk-vm/src/agent_continuation/evidence.rs)
 still carries the wire records and exchange proof. The verifier must
 recover the expected form from its own authenticated state.
 

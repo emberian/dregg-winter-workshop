@@ -239,7 +239,7 @@ documentation says what the program and the account have to be.
 * **What Solana takes it on**: the batch's proof, and its own run of the program on the account (section 6). For a vault of the first kind, the committee's certificate.
 * **Further down.** An account that came down can go on into an instance settled on this ledger, by the bridge's instruction 5 there, and come back up by 6, in the
   transaction that settles that instance's batch. It keeps its number, so its digest is the same on every layer below Solana (`own_number_is_fresh`).
-  A node settles it as `SettleChild` (`solana-squared-node/src/child.rs`): the message of this ledger, the child's own messages, and the proof of its batch.
+  A node settles it as `SettleChild` (`solana-squared-runtime/src/child.rs`): the message of this ledger, the child's own messages, and the proof of its batch.
   **Nobody operates a child.** Whether a batch of it settles is asked of the proof alone, and every node here does the child's messages again and has all of its state
   (`GET /child/<number>`). So when whoever collected its messages is gone, the holder signs the way home and anybody makes the batch. What was run and not settled has not happened.
   `solana-squared localnet up --layers crossing_counter.so` shows it on a page.
@@ -248,7 +248,7 @@ documentation says what the program and the account have to be.
   and beside it the child's, a proof under the same keys which leaves nothing, by the one verifier; compares the instance, the roots, the entries and the exits with the leg; and states the batch without the claim. The child's
   own children went into its proof in the same way, so one program serves every depth, and Solana checks one proof and hears of no child. The key of a child's account names the program and the keys (`ledgerKey`). The salt of
   the parent's transaction is of all that the child took in and paid. An exit of the child is an exit of that transaction, or with the data `LANDING` it is for the one other account in it. A node has it as `settle_below`
-  (`solana-squared-node/src/below.rs`), does the child's acts itself and gives its state (`GET /ledger/<account>/…`); `solana-squared ledger` runs one ([the guide](../../docs/guide/ledgers.md)).
+  (`solana-squared-runtime/src/below.rs`), does the child's acts itself and gives its state (`GET /ledger/<account>/…`); `solana-squared ledger` runs one ([the guide](../../docs/guide/ledgers.md)).
 * **When the committee is gone**, and the vault is wound out (section 6, either kind), `crossing::ESCAPE` lands it out of the last settled state, following it through up to two instances further down, out of
   none of which more is paid than the ledger above it holds for it; and `crossing::RECLAIM` one that no batch took in. Both are anybody's.
 * **As what it became.** An account comes home with the owner it has then. Where that is another program than the one it left with, that program's accounts have to cross to this
@@ -707,9 +707,8 @@ host gets its own nodes' keys and no others. There is no container and no orches
 
 **What it does not do.** Where one sequencer has the seat the network does not choose another: when it is gone, provers settle what was certified and
 nothing new is sequenced. Somebody who stakes on L1 and is not in the manifest is in the draw, and the slots they win stay empty: nodes take blocks of the manifest's producers. The committee hands over to itself with new keys (section 5), and nobody changes its members but by hand; where the vault is its stakers' there is no hand-over, and tickets end with the first `max_seqs_per_epoch` batches. A vault that asks for a run
-of each batch takes no action that leaves a claim. One that asks for a proof of each takes those that L1 can be shown (`l1_shown.rs`), and refuses the rest with the reason: a public account's own order for the pool, a treasury, a private child. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
-of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen`
-gives a vault whose batches L1 runs itself neither pool nor notes, and any other none with `--no-pool`. A vault that no batch settles in for the lease and
+of each batch takes no action that leaves a claim. One that asks for a proof of each takes those that L1 can be shown (`l1_shown.rs`), and refuses the rest with the reason: a public account's own order for the pool, a treasury. **`ESCAPE` pays accounts of a key or of L1's own.** The lamports
+of a public pool and of shielded notes have no holder it knows, and the fees that the ledger collected are nobody's: they stay in a vault that is wound out. `keygen` gives a vault no pool or notes with `--no-pool`. A vault that no batch settles in for the lease and
 `--wind-slots` more (216,000, which is 14 hours at 0.24 s a slot and a day at 0.4 s, unless `keygen` is told another number) can be frozen by anybody, for good, and the watchtower does it.
 
 ## 8. Lean and Rust

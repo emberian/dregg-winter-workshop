@@ -23,7 +23,7 @@ of one realization. It does not establish the optimal plan for this goal.
    against the previously verified conclusions in order. The namespace
    is identical. Substituting a proof with the same goal but another
    approved theory would require a separate transport argument.
-3. The public recipe applies [ordinary HOL rules](../../panzk/crates/panzk-zkvm/src/zkhol/bundle.rs)
+3. The public recipe applies [ordinary HOL rules](../../panzk/crates/panzk-vm/src/zkhol/bundle.rs)
    to the selector and does beta reduction. It pairs the resulting theorem
    with the first input. It checks the DAG and compares the result to a
    separately built expected goal. Alternatively a prover can put the

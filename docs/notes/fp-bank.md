@@ -35,7 +35,7 @@ uses Lagrange weights at 0, 1, 2 and 3 with the omitted second value
 reconstructed from the preceding claim.
 
 [Lean arithmetic fixture](../../panzk/lean/PanZk/Zkvm/FpBankProduct.lean) ·
-[Rust differential](../../panzk/crates/panzk-zkvm/src/fp_bank.rs)
+[Rust differential](../../panzk/crates/panzk-vm/src/fp_bank.rs)
 
 ## Reproduction and limits
 
@@ -103,7 +103,7 @@ needed for a short region. Both walks run once, over the longest region;
 a shorter region enters by its suffix selector. The greatest region
 dimensions must be the shared header's two round counts.
 
-The [Rust differential](../../panzk/crates/panzk-zkvm/src/fp_ragged.rs)
+The [Rust differential](../../panzk/crates/panzk-vm/src/fp_ragged.rs)
 runs under `DWW_FP_BANK=1` on each child the test build records. It compares the
 selected slot limbs with the complete native PCS WordClaim, including
 implicit zero coefficients, then executes the emitted verifier and

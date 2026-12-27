@@ -2,7 +2,7 @@
 
 Two policy-approved handoffs can spend the same paid prefix on different
 workers. A buyer's private transfer record carries the information needed
-to resume work. A separate [portal decision](../../panzk/crates/panzk-zkvm/src/anchor_powercall/publication.rs)
+to resume work. A separate [portal decision](../../panzk/crates/panzk-vm/src/anchor_powercall/publication.rs)
 specifies which record may proceed. It discloses only the public kernel,
 predecessor and winner digests to readers of the decision directory.
 
@@ -57,7 +57,7 @@ agreed with the durable choices, with exactly 16 files of 136 bytes each.
 This exercised process replacement and concurrent publication on local
 storage. It did not simulate device power loss.
 
-For a SemVM account the [Lair](../../panzk/crates/panzk-zkvm/src/lair/journal.rs)
+For a SemVM account the [Lair](../../panzk/crates/panzk-vm/src/lair/journal.rs)
 instead signs an Anchorcall consuming a predecessor nullifier and emitting
 a checkpoint commitment. Its ordering authority is a live shared portal.
 The local file decision above is for controllers that share storage and

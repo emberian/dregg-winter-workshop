@@ -1,7 +1,7 @@
 # Public routes for initial SemVM reads
 
 [ReadProjection.lean](ReadProjection.lean) proves that the projected read
-rows in [Heap::project](../../panzk/crates/panzk-zkvm/src/word_ivc/arena.rs)
+rows in [Heap::project](../../panzk/crates/panzk-vm/src/word_ivc/arena.rs)
 implement bounded immutable reads. A public route proposes one optional
 index per site. The verifier takes both cell words from its own image.
 **For a fixed trace and image, some plan passes exactly when every site
@@ -60,7 +60,7 @@ chosen image to any external state root remain separate obligations.
 ## Bundled observations
 
 [ObservationBatch.lean](ObservationBatch.lean) checks the interleaving in
-[ArenaQuery::bundle](../../panzk/crates/panzk-zkvm/src/word_ivc/arena/projection.rs).
+[ArenaQuery::bundle](../../panzk/crates/panzk-vm/src/word_ivc/arena/projection.rs).
 Local word j of observation i occupies j × n + i. The row loop skips
 exhausted observations. For any positive count n, `bundle_iff` proves
 that the resulting constraints and the head's external port check hold

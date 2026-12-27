@@ -23,7 +23,7 @@ has to cross each boundary.
   The joint proof took 476,008 B and 37.1 ms, including 207,800 B for its
   opening. Direct checking costs about 4.1 ms for sixteen. It covers only
   public conservation. Private legs, state and authorization still need
-  evidence. [Spine](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs)
+  evidence. [Spine](../../panzk/crates/panzk-vm/src/layerless_spine.rs)
   now checks the envelope and anchor before using Bushel's proof check
   once per CoReceipt or batch.
 * **Programs.** [SemVM and the RISC-V interpreter](rv64-execution.md)

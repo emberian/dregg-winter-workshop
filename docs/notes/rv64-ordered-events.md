@@ -3,7 +3,7 @@
 The [boundary verifier at 2e7ee28c](rv64-boundary.md) checks a SemVM
 execution with a settled event digest and a separate Twist continuation
 with the same RAM endpoints. The prover [constructs both witnesses and
-compares final images](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1729-L1784).
+compares final images](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1723-L1778).
 That comparison runs only on the host. Replacing the fixture's reload with
 a padding read preserves both memory images. Even an independent host
 check of every event would leave the verifier's statement unchanged.
@@ -12,7 +12,7 @@ check of every event would leave the verifier's statement unchanged.
 
 [Region 5](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean#L572-L640)
 already constrains the exact event tuple. For each enabled
-[`SemEffect::Hash(h)`](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L1985-L1996)
+[`SemEffect::Hash(h)`](../../panzk/crates/panzk-vm/src/sem_vm.rs#L3096-L3107)
 in `program.regions()[5].effects`, use bit 0 of `h.en_word`.
 The eight inputs are the previous four digest words followed by
 `[1, is_store, 8 * cell, full_word]`. The four outputs are the next digest.
@@ -71,7 +71,7 @@ table, a channel and constraints on the table and its links.
    shifting. [Translation](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean#L345-L356)
    bounds the relative index only.
 
-**Why order follows.** A [call lookup](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L23-L33)
+**Why order follows.** A [call lookup](../../panzk/crates/panzk-vm/src/sem_vm.rs#L23-L35)
 allows unused valid lanes. Region 5 has no adjacent-row execution
 guarantee. The multiset alone therefore cannot establish order or
 reachability. With the gates above, the reached guest path and the
@@ -93,7 +93,7 @@ from the guest relation. No check of `inc` can reconstruct it.
 
 ## Independent ELF test vector
 
-The [showcase inputs and instructions](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1929-L2005)
+The [showcase inputs and instructions](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1918-L2033)
 give `65539 * 42000 + 0x1234 + 0x2a = 2752642702 = 997 * 2760925 + 477`.
 The first four loads use the mapped object. Steps 11 and 12 use
 `sp + 16`. With zero-based cycles, the expected witness is
@@ -127,7 +127,7 @@ read immediately followed by a write of `0x11223344aa667788` at the
 same cell. Check that an unchanged-value store still consumes a live
 write slot.
 
-The [ELF regression](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L2045)
+The [ELF regression](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L2078)
 now computes the expected chain independently of the event log from the
 initial PC, argument and expected quotient. It checks the host trace and
 certificate against the result after the reload and distinguishes that

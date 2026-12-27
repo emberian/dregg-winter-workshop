@@ -2,14 +2,14 @@
 
 A source-level cost model for the [live-agent restart](live-agent-upgrade.md). No change to the acceptance path is proposed until the equivalence test below passes.
 
-The first reply in the [three-process exercise](../../panzk/crates/panzk-zkvm/src/agent_continuation/live_tests.rs#L68) encounters four checks of the same evidence along the ordinary successful path.
+The first reply in the [three-process exercise](../../panzk/crates/panzk-vm/src/agent_continuation/live_tests.rs#L68) encounters four checks of the same evidence along the ordinary successful path.
 
 | Step | What is checked | What changed since the last check |
 | --- | --- | --- |
-| First parking | [Check the tool answer](../../panzk/crates/panzk-zkvm/src/bushel_host/agent/live.rs#L127) against the form and registered kernel. | New evidence |
+| First parking | [Check the tool answer](../../panzk/crates/panzk-vm/src/bushel_host/agent/live.rs#L130) against the form and registered kernel. | New evidence |
 | Repeated parking | Verify again before comparing to the parked answer. | Identical fixture reply in the same process |
-| Restore after exit | [Rebuild the kernel registry and check parked evidence](../../panzk/crates/panzk-zkvm/src/bushel_host/agent/snapshot.rs#L186). | New process, independently configured host |
-| Deliver after upgrade | [Verify the reply inside resume](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs#L1019), compute the result write and check the action. | A handler is now available. Current authority and the live state determine whether the write may proceed. |
+| Restore after exit | [Rebuild the kernel registry and check parked evidence](../../panzk/crates/panzk-vm/src/bushel_host/agent/snapshot.rs#L188). | New process, independently configured host |
+| Deliver after upgrade | [Verify the reply inside resume](../../panzk/crates/panzk-vm/src/agent_continuation.rs#L967), compute the result write and check the action. | A handler is now available. Current authority and the live state determine whether the write may proceed. |
 
 The attempted resume while the handler is absent is a refusal control. The second pending operation has its own evidence and budget. The table counts only the named calls above, not total verifier invocations in every part of the harness.
 

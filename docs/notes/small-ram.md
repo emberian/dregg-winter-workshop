@@ -25,7 +25,7 @@ cannot hold this message.
    Bind the new domain, layout, dimensions, profile and both full roots
    before challenges. Pin the starting digest to the request. Feed both
    digests through a domain-separated version of the [existing root
-   compression](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L675-L691)
+   compression](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L661-L677)
    for SemVM settlement. Check the same roots in the Twist header.
 2. For each boundary commit a 32-word slab segment `[M[16], B[16]]`.
    Sample independent uniform blind words B per proof. Wire M to the
@@ -71,7 +71,7 @@ A count of 67 words per slot would save 16,512 words over 64 × 325
 when tiled, but needs a 128-word logical stride. The following alternative
 uses a single 4,096-word host. Give the GKR 64 explicit ports,
 `lane_vars = 0` and `stride_vars = 18` in bits. The [hash lookup
-target](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L3464-L3477)
+target](../../panzk/crates/panzk-vm/src/sem_vm.rs#L4890-L4903)
 sees the same segment as 64 records of 64 words each.
 
 * In records 0–59 store the message at offsets 0–7, checkpoint at

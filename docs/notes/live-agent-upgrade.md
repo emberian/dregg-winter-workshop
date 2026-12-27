@@ -1,7 +1,7 @@
 # A replacement owes something to the calls already in flight
 
 A class can satisfy its floor and still omit the method a sleeping caller
-needs. The [host](../../panzk/crates/panzk-zkvm/src/bushel_host/agent/live.rs)
+needs. The [host](../../panzk/crates/panzk-vm/src/bushel_host/agent/live.rs)
 takes a reservation signed by both the agent owner and class controller.
 The signed message includes the original form digest and the entire method
 entry. It can name a future handler. A proposed upgrade or optimizing
@@ -21,7 +21,7 @@ arbitrarily typed captured frame would require a separate semantics.
 
 ## Three processes
 
-The [restart test](../../panzk/crates/panzk-zkvm/src/agent_continuation/live_tests.rs)
+The [restart test](../../panzk/crates/panzk-vm/src/agent_continuation/live_tests.rs)
 uses Everyday80, the registered Catena kernel, real membrane proofs and
 a fixture floor. Every process exits before the next starts. The new host
 gets its own local authentication and floor configuration. It recovers

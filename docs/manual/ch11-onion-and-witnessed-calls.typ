@@ -343,7 +343,7 @@ In the fixture, missing evidence, an unbound token and a fresh holder proof for 
   outputs: [A verified receipt and the caveat's terms read from it. The host decides whether the operation is authorized and records consumption.],
   law: [The seats' signed statement commits to both record lists and to both traffic secrets. A disclosed secret opens records only after it matches its commitment. A required approval binds one action.],
   refusals: [Other seat keys, fewer signatures than the signed threshold, an inadmissible group, a changed record, wrong target, wrong response value, expired or spent approval.],
-  proof: [panzk-zktls/src/pqtlsn\_receipt.rs (pqtlsn's `pqtlsn-wire` types) · panzk-zkvm/src/{zktls\_oracle,bushel\_host}.rs],
+  proof: [panzk-zktls/src/pqtlsn\_receipt.rs (pqtlsn's `pqtlsn-wire` types) · panzk-vm/src/{zktls\_oracle,bushel\_host}.rs],
 )
 
 For the native receipt caveat, payment and domain checks here, the verifier opens the whole response under the disclosed server secret. The witnessed-call proof (#link(<sec-witnessed-call>)[below]) is about a plaintext that stays hidden. These receipt checks do not accept that proof. A separate test makes and checks one on recorded sessions.
@@ -418,7 +418,7 @@ Where does the blinding factor come from? If the holder chose it, each choice wo
 #counterexample-box(
   "One person, ten tags",
   [An issuer hands out ten copies of one licence, with ten salts and ten keys, so that a visitor can show a fresh one each time. Each copy has its own tag. The proof is right about each: this credential has not been here today. It never said "this person". A venue that needs that must have it from the issuer.],
-  src: "panzk-zkvm/src/standard_vc.rs",
+  src: "panzk-vm/src/standard_vc.rs",
 )
 
 For these ES256 credentials the issuer's signature still relies on P-256, whatever the security of the proof. #link(<sec-credentials>)[Chapter 12] has credentials made of hash trees and lattice signatures. The circuit checks bytes. For well-formed, readable templates, `json_meaning` and `item_meaning` show how the JSON document or CBOR item reads back with the values in its holes. With disjoint cells and two credentials satisfying the same request, `lengths_hidden` gives identical public words outside the pseudonym and port. The cell widths are public.

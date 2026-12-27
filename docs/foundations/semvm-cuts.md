@@ -33,7 +33,7 @@ the starting heap. The pair is atomic, including on failure of debit two.
 
 ## Why one opening still contains so much data
 
-[SemVM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L4937-L5024)
+[SemVM](../../panzk/crates/panzk-vm/src/sem_vm.rs#L6358-L6437)
 commits once, runs the region, pointer, hash, wiring and optional channel
 checks, then opens once. [Quarter JoinSplit](../../dreggference/crates/dreggference-wire/src/evm_joinsplit.rs#L170-L217)
 uses the same slab API directly. Its rows, wiring and permutations
@@ -53,10 +53,10 @@ answer to the original table and preserve hiding.
 
 ## Where RV64 can actually lose an opening
 
-The [ELF fixture](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1929-L2075)
+The [ELF fixture](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1918-L2065)
 loads four words or subwords from a certified object, stores the quotient
 to stack cell 2 and reloads it. Only the last two operations enter Twist.
-The [.zolean export](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1867-L1901)
+The [.zolean export](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1860-L1890)
 matches one 48-byte mapped-object commitment. The [portal](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean#L659-L683)
 calls region 7 inside the same book. Its second 48-byte commitment has
 no separate proof consumer in this wrapper.
@@ -65,7 +65,7 @@ no separate proof consumer in this wrapper.
 hashes the ordered RAM events, including load values supplied as hints.
 [Boot](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean#L844-L916)
 reads both RAM roots from the arena and binds them alongside the final
-event digest. The [wrapper](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1809-L1865)
+event digest. The [wrapper](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1802-L1858)
 checks both roots against Twist and requires the [caller's starting
 commitment and initial a0](../notes/rv64-boundary.md). The host supplies
 matching traces. Twist receives no event digest, so equality of the

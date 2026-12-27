@@ -7,7 +7,7 @@ plus map overhead and the verification context. Sharing a premise across
 two proofs does not divide its validity between the two consumers.
 
 This is the disjoint theorem route for [R041-2](market-log-dec15.md).
-The [resource DAG](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) now
+The [resource DAG](../../panzk/crates/panzk-vm/src/dag_pcd.rs) now
 accepts only SemVM transition certificates. CapTP and the resource
 accountant consume that type. A proposition's four hash words have no
 interpretation as an epoch, a balance, a state tag or a history. Paying
@@ -15,7 +15,7 @@ for a theorem still needs a separate policy, funding and one-use check.
 
 ## Receiver API
 
-Create a [TheoremDag](../../panzk/crates/panzk-zkvm/src/dag_pcd/theorems.rs)
+Create a [TheoremDag](../../panzk/crates/panzk-vm/src/dag_pcd/theorems.rs)
 from the receiver's chosen environment and profile. Submit the exact
 goals derived from its own declarations in any topological order.
 
@@ -40,7 +40,7 @@ Use `TheoremDag::with_budget` for a bounded DAG with the node profile
 selected by `DagPcdSecurityBudget`. Each accepted proof costs one node.
 An extra reference to a previously admitted export costs none. This
 count measures the accepted proof graph, excluding refused attempts.
-The existing [three-certificate linker](../../panzk/crates/panzk-zkvm/src/zolean.rs)
+The existing [three-certificate linker](../../panzk/crates/panzk-vm/src/zolean.rs)
 uses the same checker internally. It also supports the caller's explicit
 transparent target. That API pins the final goal and checks each closed
 parent against its required import slot, so callers need no separately
@@ -48,7 +48,7 @@ specified intermediate proposition.
 
 ## One run on the Lean export corpus
 
-The [test](../../panzk/crates/panzk-zkvm/src/zolean_export.rs) builds
+The [test](../../panzk/crates/panzk-vm/src/zolean_export.rs) builds
 the 262-entry trusted prefix ending before `ZoleanCorpus.lemma1`.
 Neither lemma is admitted in the prefix. Independent producers prove
 `ChainP` and `ChainP → ChainQ` in 395 and 512 facts. Both downstream

@@ -115,7 +115,7 @@ a chain-side verifier for new .zolean receipts.
 A permissionless **new** theorem admission still needs one of a direct
 verifier, a proven recursive adapter checking the full source verifier,
 or an explicitly trusted or challenge-based admission mechanism. The
-current [DAG frontier](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) checks
+current [DAG frontier](../../panzk/crates/panzk-vm/src/dag_pcd.rs) checks
 each supplied node. The [recursive word transition](general-induction.md)
 does not establish this full hiding theorem relation. Neither can turn
 a catalog hash into a proof of validity by itself.

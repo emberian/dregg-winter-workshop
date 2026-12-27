@@ -1,6 +1,6 @@
 # What does a SemVM proof pay for?
 
-[SemVM](../crates/panzk-zkvm/src/sem_vm.rs) runs a book of regions emitted by
+[SemVM](../crates/panzk-vm/src/sem_vm.rs) runs a book of regions emitted by
 Lean. A region is a circuit over 64-bit words with ports for effects. Rust
 evaluates it in stages and batches activations of the same region. Reads,
 calls and returns need their own consistency checks. The prover commits a
@@ -483,7 +483,7 @@ reflective LRAT path for the same `u64_roundtrip` statement, so the peak is not
 
 ## Optimizing exported Lean derivations
 
-The [private proof compiler](../crates/panzk-zkvm/src/proof_compiler.rs) rewrites
+The [private proof compiler](../crates/panzk-vm/src/proof_compiler.rs) rewrites
 the derivation before SemVM execution. A scaffolding pass used to snapshot the
 whole redirect table twice per fact. On a 64-bit host this requested
 `16 × facts²` bytes of copying per pass, about 10 GB for the larger example.

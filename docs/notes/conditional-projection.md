@@ -178,7 +178,7 @@ the killed buyer's outbox.
 
 ## Related laws
 
-1. **What did the owner authorize?** The [Bushel host](../../panzk/crates/panzk-zkvm/src/bushel_host/agent.rs)
+1. **What did the owner authorize?** The [Bushel host](../../panzk/crates/panzk-vm/src/bushel_host/agent.rs)
    checks an owner tag covering the form, result and action. If the owner
    leaves before the result exists, a grant must describe which pairs
    the delegate may finish. [ResultCharge](../../panzk/lean/PanZk/Bushel/ResultCharge.lean)

@@ -14,7 +14,7 @@ their own receipts.
 
 ## Reflected zkLean upgrade
 
-The [demo](../../panzk/crates/panzk-zkvm/src/fp_upgrade.rs) wraps the
+The [demo](../../panzk/crates/panzk-vm/src/fp_upgrade.rs) wraps the
 [UpgradeFloor theorem](../../panzk/lean/PanZk/ZkLean/UpgradeFloor.lean).
 The reflected command changes iterative spending to batched spending.
 The approved goal requires refinement and liveness. In particular a live
@@ -69,7 +69,7 @@ DWW_UPGRADE_DIR="$W/cold" DWW_FP_PCS_INLINE="$W/cold" t reopen
 
 ## Two independently issued HOL certificates
 
-The [pair guest](../../panzk/crates/panzk-zkvm/src/fp_hol.rs) checks
+The [pair guest](../../panzk/crates/panzk-vm/src/fp_hol.rs) checks
 the ordered results P(2026), P(2033), where P(n) means there exists a
 prime at least n. Each producer replays the [OpenTheory article](math-hol.md),
 specializes the approved unbounded-primes result, checks its conclusion
@@ -174,7 +174,7 @@ different registrations. Local runtime varies with concurrent work.
   using the checked role and transcript bit width. Each route binds the
   full parameter digest, ordinary opening statement and bank digest.
   An unregistered predecessor width cannot fall back to a native opening.
-* The [append harness](../../panzk/crates/panzk-zkvm/src/fixed_point_wire.rs)
+* The [append harness](../../panzk/crates/panzk-vm/src/fixed_point_wire.rs)
   decodes the prior receipt in the combined experiment and compares the
   expected step count and endpoints. It does not first verify its proof.
   The prover checks public pins and matrix claims, verifies the hidden
@@ -462,7 +462,7 @@ sets target tag 3 and recomputes the query count. The emitter takes
 the native query count as input. The independent statement binds the
 descriptor. The registered parameters must match the child.
 
-Use the [test harness](../../panzk/crates/panzk-zkvm/src/fp_pcs.rs)
+Use the [test harness](../../panzk/crates/panzk-vm/src/fp_pcs.rs)
 with a new directory for each receipt chain. Only test builds support
 the experimental registry override. The test process chooses its book
 once, before reading the receipt.

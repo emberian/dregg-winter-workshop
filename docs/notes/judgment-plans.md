@@ -45,7 +45,7 @@ Three questions decide whether apparent sharing is useful.
 
 ## A working instance
 
-[ArenaQuery](../../panzk/crates/panzk-zkvm/src/word_ivc/arena/projection.rs)
+[ArenaQuery](../../panzk/crates/panzk-vm/src/word_ivc/arena/projection.rs)
 asks whether one selected flat, memory-only entry returns a specified
 four-word record successfully with the specified arguments, its exact
 fuel cost and a particular immutable initial image. The receiver supplies
@@ -85,7 +85,7 @@ the address mismatch at `OuterFinal`, with no trusted issuer verdict.
 
 ### An actual article and the importance of layout
 
-The [HOL input builder](../../panzk/crates/panzk-zkvm/src/zolean.rs)
+The [HOL input builder](../../panzk/crates/panzk-vm/src/zolean.rs)
 now exposes the immutable image before execution. On export zero of
 `natural-prime-thm.art` there are 31,489 cells and 136 non-sentinel
 environment entries. The requested result comes from the certificate

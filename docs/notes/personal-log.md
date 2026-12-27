@@ -113,7 +113,7 @@ folded credential and two-hop delegation without enrolling the intermediate.
 
 ## Recovery contract
 
-* Keep the [deployment](../../panzk/crates/panzk-zkvm/src/spined/delegation.rs)
+* Keep the [deployment](../../panzk/crates/panzk-vm/src/spined/delegation.rs)
   independently of the request. It includes the chain and principal keys,
   issuer, credential root and minimum epoch, registry root, root grant and
   object, signed PQTLSN declaration and the initial checkpoint digest.
@@ -149,7 +149,7 @@ DSIG_THREADS=2 RAYON_NUM_THREADS=2 CARGO_PROFILE_TEST_DEBUG=0 \
   everyday80_folded_delegation spined::tests:: --nocapture --test-threads=1
 ```
 
-The [process harness](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold/tests/cold.rs)
+The [process harness](../../panzk/crates/panzk-vm/src/bushel_cap_fold/tests/cold.rs)
 uses test keys and local notary seats. The embedded fixture uses a test floor
 for initial registration. The node accepts that starting image by digest.
 The ordinary daemon retains its existing ML-DSA signature domain. The

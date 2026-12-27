@@ -45,7 +45,7 @@ A public rehearsal would also need independently checkable network scope, verifi
 
 A registrar-admitted root can exercise wallet plumbing locally, but it delegates validity to the registrar. Keep any such rehearsal out of the direct-verification and gas comparisons. If a complete proof exceeds the cap, price staged verification separately with the same immutable public claim and proof binding throughout, live checks at final consumption and accounting for every transaction.
 
-The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) rebuilds public matrix evaluators from the books and decides carried claims on the host. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
+The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs) rebuilds public matrix evaluators from the books and decides carried claims on the host. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
 
 ### Earlier December 15 model for a single call
 

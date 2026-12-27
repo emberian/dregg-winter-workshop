@@ -32,7 +32,7 @@ the following savings establishes validity of an unverified child.
 |---|---|---|
 | 1 · Proof and PanZK | [Six-round streaming](../../dsig-v2/crates/dsig-sheetpan/src/weight_sink.rs) → [binary joins](https://github.com/emberian/dregg-winter-workshop/blob/227105f14/dsig-v2/crates/dsig-sheetpan/src/transition/inner_stream.rs) | Reissue the same two-key payment join with retained SSP1s. Compare every byte, peak RSS and time. Refuse both independently issued false joins. |
 | 1 · Proof and induction | [QSAG](https://github.com/emberian/dregg-winter-workshop/blob/79625498e/qsag/crates/qsag-agg/src/zk_hem/v2/hash.rs) and [WHIR](../../dsig-v2/crates/dsig-whir/src/schedule.rs) sibling bounds → [Sheetpan framing](../../dsig-v2/crates/dsig-sheetpan/src/transition.rs) | Check the maximum over distinct counts and implement one BinPCS integer budget for merged openings. Compare the pinned payment frame, a mismatched frame-size refusal and the browser reader under a separately selected frame size. |
-| 1 · Proof, consensus and Solana | [Evidence search](../../panzk/crates/panzk-zkvm/src/zolean/search.rs) → [joint](solana-bank-joint.md), [imported](panzk-reuse.md) and [continued](panzk-recursive-fragment.md) bank evidence | Ask for exactly the same three results under the same pins. Vary what survives at the producer, who holds the ELF, and who must append. Reject a wrong anchor and a forbidden profile before ranking. |
+| 1 · Proof, consensus and Solana | [Evidence search](../../panzk/crates/panzk-vm/src/zolean/search.rs) → [joint](solana-bank-joint.md), [imported](panzk-reuse.md) and [continued](panzk-recursive-fragment.md) bank evidence | Ask for exactly the same three results under the same pins. Vary what survives at the producer, who holds the ELF, and who must append. Reject a wrong anchor and a forbidden profile before ranking. |
 | 2 · Settlement and proof | [Exit2 round grouping](p3-exit.md) ↔ [interleaved observations](observation-replay.md) | Try physical permutations on exactly the same logical operations. Record key, compiled products, first exhausted bank, transfer bytes and receiver time or gas. Check the same result and an incorrect last port on each feasible candidate. |
 | 2 · Market, personal and onion | [Durable acknowledgments](../../dreggference/crates/dreggference-node/src/paid_service/unix/frontier.rs) → [hop accounting](../../onion/crates/dregg-onion/src/relay_pay.rs) | Lose a reply after persisting a tick, restore a single hop, retry identically, then change one field. Require no extra charge, no skipped liability and no shared cross-hop identifier. |
 | 2 · Compute and market | [Authenticated registration](../../dreggference/crates/dreggference-node/src/dpw_packed_gpu/registration.rs) ↔ [checked bank fragments](../../panzk/research/bank/src/reuse.rs) | Use an explicit cache miss, exact hit, changed scope and interrupted write. Rebuild on a miss. A private buyer memo stays local. A bank import requires transferable evidence or an independently trusted pin. |
@@ -162,7 +162,7 @@ The two sibling maxima are 1,404 and 940. The current reservation pays
 for 1,600 more digests and 116 more extension symbols. The potential
 saving applies to padded frames only. It cannot reduce the already
 unpadded [17-receipt observation packet](observation-replay.md).
-[EndpointIvc::unframe](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
+[EndpointIvc::unframe](../../panzk/crates/panzk-vm/src/word_ivc/sem.rs)
 requires an exact length. Changing it also changes the [workbench
 fixture](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/src/flows/history-check.ts) and its pin.
 The historical capture stays as measured. A new frame needs its own
@@ -189,7 +189,7 @@ Compare routes only within a row and a common statement. Keep the
 [Osaka sampling check](solana-bank-keccak.md) separate from full
 arithmetic verification and from a payout. Charge an issuer once,
 each cold reader separately, and each missing recovery object at the
-handoff that needs it. The existing [cost frontier](../../panzk/crates/panzk-zkvm/src/zolean/search.rs)
+handoff that needs it. The existing [cost frontier](../../panzk/crates/panzk-vm/src/zolean/search.rs)
 is a starting point after eligibility is established.
 
 ## Transfer refusals that matter

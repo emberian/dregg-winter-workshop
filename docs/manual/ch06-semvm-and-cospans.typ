@@ -17,7 +17,7 @@ A *book* defines regions of 64-bit computation and their effects. Lean's `encode
   outputs: [`ret0`, `fuel_out`, `outcome`, four words of `settled_root` and any state entry outputs (`outs`).],
   law: [On success `RetWord` returns `[ret0, 0, 0, 0]`. In `ArenaHashPtr` two cells at `p` and `p ^ 1` supply the four words. The entry determines how to find `p`. On `Trap` or `OutOfFuel` the settled root equals `pre_root` and state outputs are zero.],
   refusals: [Pin the opening protocol and profile. A trap can have a valid proof. A payment receiver requires `Ok`.],
-  proof: [panzk-zkvm/src/sem_vm.rs · StateRootMode, statement_bytes],
+  proof: [panzk-vm/src/sem_vm.rs · StateRootMode, statement_bytes],
 )
 
 === Authenticating the starting heap

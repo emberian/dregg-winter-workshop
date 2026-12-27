@@ -119,7 +119,7 @@ These are readings of the sources, without rerunning those projects.
 
 ## Proof-carrying step
 
-[EndpointCall](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs) expects
+[EndpointCall](../../panzk/crates/panzk-vm/src/fp_checkpoint.rs) expects
 pre_root and settled_root = program hash(before || after). State::endpoints
 exports both SHA-256 state IDs as four LE u64 words each. The receiver
 must recompute before from its own stored state and after from the supplied

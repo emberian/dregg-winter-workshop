@@ -1,6 +1,6 @@
 # A Lair accepting a single recursive proof of SemVM payments
 
-[EndpointIvc](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs) compiles
+[EndpointIvc](../../panzk/crates/panzk-vm/src/word_ivc/sem.rs) compiles
 the selected SemVM regions and their hash calls into Sheetpan's recursive
 step circuit. A fresh verifier of a known claim needs the registered key,
 the initial and expected final frontiers, the invocation count and one
@@ -73,7 +73,7 @@ effective hash, channels and compiled transition key.
    omits native predecessor verification, local block evaluation as an
    admission test, the canopy diagnostic and the whole-table witness check.
    Producing bytes is never evidence of acceptance.
-3. A [receiver](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs)
+3. A [receiver](../../panzk/crates/panzk-vm/src/fp_checkpoint.rs)
    computes the expected frontier from its own retained head, requested
    calls and proposed new roots. `verify_extension` checks the final
    proof once, then returns a `CheckedSuffix` usable by the Lair.
@@ -174,7 +174,7 @@ DWW_IVC_BLOCKS=8 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- \
 ```
 
 Use a host with at least 12 GiB available for the prover. The
-[integration test](../../panzk/crates/panzk-zkvm/src/lair/tests/journal.rs)
+[integration test](../../panzk/crates/panzk-vm/src/lair/tests/journal.rs)
 launches a fresh copy of its own executable for each block and final
 decision. The measured builds linked scoped rustc targets to warm
 dependencies. No chain deployment or real transfer is involved.

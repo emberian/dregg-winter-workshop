@@ -80,7 +80,7 @@ per instance. On the large fixture this gives the following table sizes.
 The padding jump depends on packing. Multiple segments or a larger batch
 change it. These are exact sizes for this layout, excluding wiring, other
 hashes, prover scratch space and proof serialization. The built-in
-[SemVM sponge](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L3753) takes
+[SemVM sponge](../../panzk/crates/panzk-vm/src/sem_vm.rs#L4970) takes
 64-byte messages. A lowering needs the 135-byte slab directly or an in-place
 permutation with constrained padding, capacity, input and output links.
 

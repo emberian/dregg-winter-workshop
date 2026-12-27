@@ -14,7 +14,7 @@ own host ID. Only A has a funded reward.
 | C | zkHOL table plus locally approved interpretation and batch induction | 956,336 B | Installed in a fresh process without the replacement zkLean certificate |
 
 Three separate producer processes wrote padded Standard128 certificates
-using the [registered floor checkers](../../panzk/crates/panzk-zkvm/src/floor_checker.rs).
+using the [registered floor checkers](../../panzk/crates/panzk-vm/src/floor_checker.rs).
 Common registration is the original zkLean certificate (1,147,340 B).
 The replacement Lean certificate took 33.02 s to produce and occupied
 1,150,844 B. The HOL certificate took 69.41 s and occupied 956,332 B.
@@ -27,7 +27,7 @@ The runner copies only genesis and HOL evidence into its input directory.
 
 ## What the receiver must know
 
-The [demo policy](../../panzk/crates/panzk-zkvm/src/lair/tests/upgrade_policy.rs)
+The [demo policy](../../panzk/crates/panzk-vm/src/lair/tests/upgrade_policy.rs)
 fixes the exact method selectors, flags and two admitted code vectors.
 All three policies trust the corresponding finite-history preservation
 result for this ordered pair. A floor proof alone admits some changes
@@ -49,7 +49,7 @@ interpreter and certificate semantics is a manual correspondence.
 ## What actually commits
 
 1. A registers two requests that reserve different implementations of
-   the same selector. The [live test](../../panzk/crates/panzk-zkvm/src/lair/tests/upgrade_live.rs)
+   the same selector. The [live test](../../panzk/crates/panzk-vm/src/lair/tests/upgrade_live.rs)
    checks a 45,868-byte Catena proof and parks its reply under the future
    request. The same proof fails under the other request. Early delivery
    is refused.
@@ -134,9 +134,9 @@ scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" \
 ## Reboot at each boundary
 
 [The restart control](../../scripts/check-funded-recovery) launches the
-[native recovery test](../../panzk/crates/panzk-zkvm/src/lair/tests/funded_upgrade/native_recovery.rs).
+[native recovery test](../../panzk/crates/panzk-vm/src/lair/tests/funded_upgrade/native_recovery.rs).
 Each fresh worker starts with the terms of the bounty and follows the
-AnchorPortal's published decisions. The [Lair archive](../../panzk/crates/panzk-zkvm/src/lair/continuation/archive.rs)
+AnchorPortal's published decisions. The [Lair archive](../../panzk/crates/panzk-vm/src/lair/continuation/archive.rs)
 stores each complete body durably before publishing its address. The first
 worker takes the original and new certificates, the second only the new
 one. Delivery, onward spend and the final audit need no certificate files.
@@ -156,12 +156,12 @@ worker stops before delivery until the exact paid body is restored. A
 genuine earlier ledger paired with the genuine paid latch also fails.
 The final audit finds one award, one onward spend and no pending calls.
 
-The [Pool5 codec](../../panzk/crates/panzk-zkvm/src/pool5_cell_port/snapshot.rs)
+The [Pool5 codec](../../panzk/crates/panzk-vm/src/pool5_cell_port/snapshot.rs)
 replays committed public turns relative to an independently trusted funded
 prefix. It supports fixed ML-DSA cell authorities and no subsequent external
 deposits. A signed latch chain also needs its current tip. The host checks
 its deployment domain, local admission policy, class sequence and exact
-bounty. The [tests](../../panzk/crates/panzk-zkvm/src/lair/tests/settlement.rs)
+bounty. The [tests](../../panzk/crates/panzk-vm/src/lair/tests/settlement.rs)
 check that failed signatures leave ordinary Pool5 settlement and Anchorcall
 effects retryable. Bountied ratchets reuse prepared turns without cloning
 the whole ledger.

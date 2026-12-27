@@ -111,7 +111,7 @@ read gives no authority to fund again.
 
 ## Receiving a DRGPOOL5 note
 
-The [note-box route](../../panzk/crates/panzk-zkvm/src/solana_squared/named_crosschain_invoice.rs)
+The [note-box route](../../panzk/crates/panzk-programs/src/solana_squared/named_crosschain_invoice.rs)
 uses a separate billing signature. It accepts native ETH on Ethereum or Base
 with the escrow origin derived from the chain ID and gate address. It requires
 a vault that accepts the order and a gate that authenticates that vault's records.

@@ -74,7 +74,7 @@ $$
  c^\top y = (S H A^\top c/32)^\top x.
 $$
 
-The verifier reads the public weights, applies the transpose with signed additions and 696,320 group scale products for 17,408 outputs, and reduces the right side to one WHIR opening of $x$. No butterfly wires need commitments. The [full-size test](../../dsig-v2/crates/dsig-hypergraph/src/ternary_bonsai.rs#L1176-L1215) uses generated weights. [PanZK](../../panzk/crates/panzk-zkvm/src/zkml_oracle.rs#L369-L424) can pin the input commitment and output digest and check a lookup graph on a specified output prefix or its low bits. This field rotation omits the node's intervening floating-point quantization.
+The verifier reads the public weights, applies the transpose with signed additions and 696,320 group scale products for 17,408 outputs, and reduces the right side to one WHIR opening of $x$. No butterfly wires need commitments. The [full-size test](../../dsig-v2/crates/dsig-hypergraph/src/ternary_bonsai.rs#L1176-L1215) uses generated weights. [PanZK](../../panzk/crates/panzk-vm/src/zkml_oracle.rs#L369-L424) can pin the input commitment and output digest and check a lookup graph on a specified output prefix or its low bits. This field rotation omits the node's intervening floating-point quantization.
 
 ## A public projection returned by a droplet fleet
 

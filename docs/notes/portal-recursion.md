@@ -12,7 +12,7 @@ The first general recursion milestone is an independently checkable transition t
 
 ## Where the program belongs
 
-The [ordering tiers](../manual/ch05-anchors-syscalls.typ) let confluent work stay local and a cohort decide its own order. Strangers need a shared ordering point for exclusive consumption. In [Lair](../../panzk/crates/panzk-zkvm/src/lair.rs), policy runs with capabilities, Bushel state and Soonvars. The [calls](../../panzk/crates/panzk-zkvm/src/anchor_powercall.rs) cross that boundary in opposite directions.
+The [ordering tiers](../manual/ch05-anchors-syscalls.typ) let confluent work stay local and a cohort decide its own order. Strangers need a shared ordering point for exclusive consumption. In [Lair](../../panzk/crates/panzk-vm/src/lair.rs), policy runs with capabilities, Bushel state and Soonvars. The [calls](../../panzk/crates/panzk-vm/src/anchor_powercall.rs) cross that boundary in opposite directions.
 
 | Application | Private program | External obligation |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ An Anchorcall reads pinned roots, burns nullifiers, emits commitments and invoke
 
 ## General recursion acceptance
 
-The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) builds the public matrix registry from the selected leaf book and the embedded verifier book. The [RAM test](../../panzk/crates/panzk-zkvm/src/gigacircuit_ram.rs) drops the child tree, decodes the terminal SemVM proof and checks the independently computed frontier and budget. The parallel frontier takes the first pre-state and an ordered binary digest of shard post-states. Proving a merged dictionary or a whole world transition requires additional relations.
+The [fixed-point verifier](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs) builds the public matrix registry from the selected leaf book and the embedded verifier book. The [RAM test](../../panzk/crates/panzk-vm/src/gigacircuit_ram.rs) drops the child tree, decodes the terminal SemVM proof and checks the independently computed frontier and budget. The parallel frontier takes the first pre-state and an ordered binary digest of shard post-states. Proving a merged dictionary or a whole world transition requires additional relations.
 
 On December 15 the four-shard depth-two Qrom148 run produced **992,936 bytes** for the inner SemVM proof alone, including **565,368 bytes** of opening. The other **427,568 bytes** already exceed the [local vault proof limit](../../dreggference/lean/Dreggference/Evm/DreggFiVaultHelpers.lean#L401) of 131,072 bytes by 296,496 bytes. That baseline carried eight synthetic matrix groups. See the measured public encoding below. Even a free opening would leave the current program too large for that route.
 
@@ -48,13 +48,13 @@ DSIG_THREADS=2 cargo test --locked --offline -j2 -p panzk-zkvm --lib -- gigacirc
 
 ## Public interchain demonstration
 
-The [browser check](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-check.mjs) uses synthetic Solana terms and local spend verification. The [Lair watch](../../panzk/crates/panzk-zkvm/src/lair/interchain.rs) observes the authoritative origin escrow. Preselected settlements and refunds export XCESCR01. Successful open-solver credits export XCSOLP01, committing the full 32-byte winning account along with the outcome. A watch cannot prove remote finality or absence. Keep one escrow lifecycle.
+The [browser check](https://github.com/emberian/dregg-winter-workshop/blob/1a1b2a157/dreggference/web/scripts/evm-check.mjs) uses synthetic Solana terms and local spend verification. The [Lair watch](../../panzk/crates/panzk-vm/src/lair/interchain.rs) observes the authoritative origin escrow. Preselected settlements and refunds export XCESCR01. Successful open-solver credits export XCSOLP01, committing the full 32-byte winning account along with the outcome. A watch cannot prove remote finality or absence. Keep one escrow lifecycle.
 
 Require a real origin reservation, a finalized destination fill, independent recipient recovery and a private spend accepted on Sepolia. Settle the origin against authenticated remote evidence. In a separate run demonstrate the refund path and delayed delivery. Bind the full 32-byte Solana payout key separately from an EVM address. Publish both chains' receipts and identify the public amounts and linking identifiers. The [payment milestones](../../dreggference/evm/COMPARISON.md) cover the destination leg.
 
 ### Where the recursive bytes went
 
-The same fixture on a subsequent run encoded 997,096 bytes. The opening object varied from 565,368 to 569,528. Both runs left 427,568 bytes after subtracting the opening object. The [encoder](../../panzk/crates/panzk-zkvm/src/sem_vm.rs) now reports disjoint wire sections at the actual write boundaries.
+The same fixture on a subsequent run encoded 997,096 bytes. The opening object varied from 565,368 to 569,528. Both runs left 427,568 bytes after subtracting the opening object. The [encoder](../../panzk/crates/panzk-vm/src/sem_vm.rs) now reports disjoint wire sections at the actual write boundaries.
 
 | Section | Bytes on the 997,096-byte run |
 | --- | ---: |
@@ -81,7 +81,7 @@ The five active link sections cost 249,560 bytes. Start with the [pointer links]
 
 ### Interchain time and scope
 
-In the [two-phase origin model](../../dreggference/crates/dreggference-wire/src/interchain.rs), expiry 100 and grace 10 permit a first refund request at 111. That request opens another challenge period through 121. A finalized fill stamped 99 can settle during that window. Only the other reservation can refund at 122 in the [Lair test](../../panzk/crates/panzk-zkvm/src/lair/tests/interchain.rs). This depends on timely delivery of evidence and authenticated finalized roots.
+In the [two-phase origin model](../../dreggference/crates/dreggference-wire/src/interchain.rs), expiry 100 and grace 10 permit a first refund request at 111. That request opens another challenge period through 121. A finalized fill stamped 99 can settle during that window. Only the other reservation can refund at 122 in the [Lair test](../../panzk/crates/panzk-vm/src/lair/tests/interchain.rs). This depends on timely delivery of evidence and authenticated finalized roots.
 
 Keep the scope and address formats explicit. Nine 32-byte words occupy 288 bytes before additional fields. A namespace plus a full genesis hash needs more than one word unless committed separately, as does a direction plus a full policy digest. The 20-byte EVM claim cannot represent an arbitrary 32-byte source payout key. Bind both legs in the proved terms and check each against the relevant host.
 
@@ -112,11 +112,11 @@ DSIG_THREADS=2 cargo test --locked --offline -j2 -p dreggference-wire --lib -- i
 
 The interesting change is to share the pointer relation across widths. A shared target must bind the record type and width on both sides, separate target index spaces and preserve call order, activity and multiplicity. Compressing the value alone leaves the per-host pointer axes, target openings and masks. Price those separately. For a public schedule, first check whether the compiler can derive the target and the pullback of the actual query cheaply. For a conditional schedule, a gated equality only certifies enabled reads. A call with an effect also needs the callee's activity and consumption linked to the caller. Keep dynamic pointers as the control.
 
-For a diamond, [DagPcd](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) now exposes an optional host check for a single resource sink. Caller-supplied authorized allocations partition each verified export. Private openings allow the host to compare the original path-sum recurrence and the local issuance. This still visits the ancestry and requires a separate rule for competing frontiers. The next composition test must include an intervening Bushel mutation and bind both the state change and the consumed export.
+For a diamond, [DagPcd](../../panzk/crates/panzk-vm/src/dag_pcd.rs) now exposes an optional host check for a single resource sink. Caller-supplied authorized allocations partition each verified export. Private openings allow the host to compare the original path-sum recurrence and the local issuance. This still visits the ancestry and requires a separate rule for competing frontiers. The next composition test must include an intervening Bushel mutation and bind both the state change and the consumed export.
 
 ### Four shards, two folds and a fresh verifier
 
-[DRGFP001](../../panzk/crates/panzk-zkvm/src/fixed_point_wire.rs) serializes the public statement, budget, frontier, leaf book digest, VP export commitment, ordered matrix summaries and terminal SemVM proof. The verifier derives each public matrix family and arity locally. In the RAM regression a new test process reads the receipt on stdin, obtains the expected frontier independently, and uses the compiled books and its own budget. The private VP opening stays behind. The parent tests changed book and matrix values, truncation and trailing bytes.
+[DRGFP001](../../panzk/crates/panzk-vm/src/fixed_point_wire.rs) serializes the public statement, budget, frontier, leaf book digest, VP export commitment, ordered matrix summaries and terminal SemVM proof. The verifier derives each public matrix family and arity locally. In the RAM regression a new test process reads the receipt on stdin, obtains the expected frontier independently, and uses the compiled books and its own budget. The private VP opening stays behind. The parent tests changed book and matrix values, truncation and trailing bytes.
 
 | Qrom148 sample | Result |
 | --- | ---: |
@@ -129,7 +129,7 @@ For a diamond, [DagPcd](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) now expose
 | Tree check and folding after shard production | 15.31 s |
 | Fresh registry, decode and verify, excluding process launch and pipe | 52.71 ms |
 
-The [host replay](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) takes actual hidden ragged challenge points and evaluates wiring and constants on three sides per active leaf region. Previous synthetic Keccak probes are gone. The second fold takes the six reduced claims from each child. The fresh verifier decides the resulting groups locally. This checks transport and the existing terminal relation. The compiler still needs to bind source obligations inside the book, including child openings, Twist and the outstanding VP boundary. An ordered reduction of shard digests does not prove the merged dictionary. Opening size varies across runs.
+The [host replay](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs) takes actual hidden ragged challenge points and evaluates wiring and constants on three sides per active leaf region. Previous synthetic Keccak probes are gone. The second fold takes the six reduced claims from each child. The fresh verifier decides the resulting groups locally. This checks transport and the existing terminal relation. The compiler still needs to bind source obligations inside the book, including child openings, Twist and the outstanding VP boundary. An ordered reduction of shard digests does not prove the merged dictionary. Opening size varies across runs.
 
 Reproduce the RAM test above and the accompanying checks with
 
@@ -154,17 +154,17 @@ The [compiled site census](static-routes.md) counts 27 calls with constant calle
 
 On the four-shard RAM proof, thirteen Arena hosts sent 73,832 inner bytes before the outer hiding wrapper and framing. A model of the size priced shared row rounds at 6,416 B instead of 39,568 and joint segment dot product rounds at 1,296 B instead of 21,216: **20,760 B** with all other fields kept, a projected saving of 53,072 B. The [pointer link](../../dsig-v2/crates/dsig-slab/src/pointer_link.rs) now shares those rounds: one row sum-check for all hosts of a lookup and one claim batch for all its segments, with its hiding bound proved over the new verifier (`SemVmHiddenPointer.pointer_bound`). The model is deleted, and this RAM proof has not been measured in the new form; [proof-size.md](proof-size.md) has what the change took from a batch's proof for L1.
 
-[Virtual calls](../../panzk/crates/panzk-zkvm/src/sem_vm_virtual_calls.rs) uses the real book with synthetic all-active counts. With eight lanes per region the model combines eleven links into one routing space, reduces host instances from 15 to 6 and mask slots from 1,995 to 1,259. The logical pointer layout grows from 137 to 177 words. Compare the tiled slab and actual active shape before choosing this layout. The two models overlap in the techniques they use. Neither changes the production proof.
+[Virtual calls](../../panzk/crates/panzk-vm/src/sem_vm_virtual_calls.rs) uses the real book with synthetic all-active counts. With eight lanes per region the model combines eleven links into one routing space, reduces host instances from 15 to 6 and mask slots from 1,995 to 1,259. The logical pointer layout grows from 137 to 177 words. Compare the tiled slab and actual active shape before choosing this layout. The two models overlap in the techniques they use. Neither changes the production proof.
 
 The Qrom148 diamond checks an independently authorized host cut with a signed Bushel class registration between fork and merge. It preserves 100 units and distinguishes the previous journal head. The [checkpoint regression](epoch-frontier.md) demonstrates that replaying a later block alone omits the earlier effects. Cross-frontier single use, consensus finality and the recursive binding of these roots remain separate.
 
-The [Lair watch regression](../../panzk/crates/panzk-zkvm/src/lair/tests/interchain.rs) now exercises the host payout callback. A failed credit leaves the watch unresolved. In open mode the origin retains the winning account after credit so the callback can commit it without retaining the outbox path. Changing just byte 31 of the payout key changes the exported commitment for the same funded intent. The [wire tests](../../dreggference/crates/dreggference-wire/src/interchain.rs) stage a balance-sheet debit and recipient credit and check that a failed credit leaves the refund deadline and nonce intact. A later successful application resolves the escrow once. The host must still arrange rollback for its own writes. The outbox root in the fixture is synthetic.
+The [Lair watch regression](../../panzk/crates/panzk-vm/src/lair/tests/interchain.rs) now exercises the host payout callback. A failed credit leaves the watch unresolved. In open mode the origin retains the winning account after credit so the callback can commit it without retaining the outbox path. Changing just byte 31 of the payout key changes the exported commitment for the same funded intent. The [wire tests](../../dreggference/crates/dreggference-wire/src/interchain.rs) stage a balance-sheet debit and recipient credit and check that a failed credit leaves the refund deadline and nonce intact. A later successful application resolves the escrow once. The host must still arrange rollback for its own writes. The outbox root in the fixture is synthetic.
 
 ## A useful receipt after two workers leave
 
 Make the next recursion test a funded Powercall. Pin a host scope, request, allowed book, beneficiary, deadline, required ingress and response. Have two independent workers execute a capability handoff. Close both worker processes. A new consumer with the registered books and live request should release the agreed amount once or return it after expiry. Specify the beneficiary explicitly before crossing hosts. Native target-class credit and a Solana fulfiller signer need not identify the same party.
 
-Use [stitched verification](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) as the reference, with externally derived shard boundaries and the specific request bound into the environment. Check actual response and host effect at [fulfillment](../../panzk/crates/panzk-zkvm/src/anchor_powercall.rs). Run identical examples with a recursive replacement. Count which child obligations the verifier book itself discharges and what evidence a stranger still needs. In particular, closing child opening checks and the verifier port is different from deciding host-generated public matrix claims.
+Use [stitched verification](../../panzk/crates/panzk-vm/src/dag_pcd.rs) as the reference, with externally derived shard boundaries and the specific request bound into the environment. Check actual response and host effect at [fulfillment](../../panzk/crates/panzk-vm/src/anchor_powercall.rs). Run identical examples with a recursive replacement. Count which child obligations the verifier book itself discharges and what evidence a stranger still needs. In particular, closing child opening checks and the verifier port is different from deciding host-generated public matrix claims.
 
 The December 15 depth-two Qrom148 RAM rerun produced a 1,000,952-byte receipt. A fresh process rebuilt the registry and verified it in 52.89 ms on this run. The known registry now serves direct lookups instead of a fresh vector scan per group. Caller-supplied extras still use fallback search. SemVM also writes padded sponge witnesses directly into their slab slots. Both changes leave the proof format alone. None establishes recursive closure.
 

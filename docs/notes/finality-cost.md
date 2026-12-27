@@ -104,7 +104,7 @@ is 2,048 application AND rows and 4,096 words per recursive block.
 Literal placement of 58,368 rows needs at least 29 such blocks by
 row count alone. Even one pair needs wiring and a fitting verifier
 program. [Registration](../../dsig-v2/crates/dsig-sheetpan/src/transition.rs)
-uses four-word state ports and [the endpoint compiler](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
+uses four-word state ports and [the endpoint compiler](../../panzk/crates/panzk-vm/src/word_ivc/sem.rs)
 currently offers one-block TurboSHAKE12. There is no demonstrated SSZ
 lowering into those slots. The [64-compression benchmark](../../panzk/docs/VOLEITH.md#52-the-protocol-as-of-7fdeb37)
 reports 2.31 s proving, 0.44 s verifying and 341,152 bytes for the

@@ -49,7 +49,7 @@ families. Soundness and joint hiding for shared rounds remain open.
 
 ## A fixed q30 envelope
 
-[The trial](../../panzk/crates/panzk-zkvm/src/fp_shape_trial.rs) applies
+[The trial](../../panzk/crates/panzk-vm/src/fp_shape_trial.rs) applies
 only to the standalone merged one-claim q30 book, with folds 6, 3, 3, 2.
 The eager upper envelope covers all four merged climbs. For height h,
 the number of distinct parents is bounded by the sum of min(186, 2^d)
@@ -135,7 +135,7 @@ comparison above was disabled throughout the proof run.
 
 Use the workshop's shared build locks. The trial needs the native
 emitter (`lake build panzk-fp-pcs-emit` in `panzk/lean`) and the
-[opening harness](../../panzk/crates/panzk-zkvm/src/fp_pcs.rs).
+[opening harness](../../panzk/crates/panzk-vm/src/fp_pcs.rs).
 The default planner is unchanged. The fixed public ceilings apply only
 in a test build with the explicit caps flag.
 

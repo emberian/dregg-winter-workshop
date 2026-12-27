@@ -21,9 +21,9 @@ The binding argument is conditional on proof soundness and commitment
 binding. Two accepted openings with different strings would give two
 distinct preimages of the same commitment, since the encoding is injective.
 A host-supplied digest next to a proof cannot replace a certified export.
-The [CommonsMind](../../panzk/crates/panzk-zkvm/src/commons_mind.rs)
+The [CommonsMind](../../panzk/crates/panzk-programs/src/commons_mind.rs)
 `canonical_prompt_digest` identifies the state, inbox and episode.
-The [private frame](../../panzk/crates/panzk-zkvm/src/prefix_umem_circuit.rs)
+The [private frame](../../panzk/crates/panzk-vm/src/prefix_umem_circuit.rs)
 binds a region transition. Neither computes this port from a certified
 rendering. A producer circuit must impose that relation. Also distinguish
 the 256-bit port lifted to 48 bytes and the byte-stream bus envelope.
@@ -33,7 +33,7 @@ Their preimages differ from this word port.
 
 The experiment uses the same `WordSystemComposer` and `Wiring` as
 [the record proof](../../panzk/crates/panzk-zktls/src/lib.rs).
-It embeds the [SemVM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs)
+It embeds the [SemVM](../../panzk/crates/panzk-vm/src/sem_vm.rs)
 64-byte TurboSHAKE12 program three times and the TLS XOR3 program
 four times. Six internal digest words can reuse trace positions.
 

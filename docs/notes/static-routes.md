@@ -16,13 +16,13 @@ All 27 call sites resolve to constant region IDs. Eleven self-loops already use 
 | 0 → 6 sumcheck loop | 11 | nonzero sumcheck count |
 | 0 → 9 group loop | 15 | one |
 
-The [Lean entry](../../panzk/lean/PanZk/Zkvm/FixedPointSemVmVerifier.lean#L612) supplies these guards. Test replacing the calls with `SP.callRow0` while preserving those exact guards, fuel, return, status and carries. The [runtime](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L3211) groups ordinary lookups by width. Removing those five sites leaves wide widths 13, 17, 19, 34 and 35, plus the required width-8 exec proof. Each replacement still needs authenticated static linkage. Compare the resulting adjacent proof, masks, opening, time and full bytes with [the instrumented baseline](portal-recursion.md). Test both zero and nonzero sumcheck counts, absent targets, active row zero versus an uncalled prefix, changed carries, and the existing depth-two recursion and fresh-verifier tests. Regeneration changes the verifier book digest.
+The [Lean entry](../../panzk/lean/PanZk/Zkvm/FixedPointSemVmVerifier.lean#L612) supplies these guards. Test replacing the calls with `SP.callRow0` while preserving those exact guards, fuel, return, status and carries. The [runtime](../../panzk/crates/panzk-vm/src/sem_vm.rs#L4624) groups ordinary lookups by width. Removing those five sites leaves wide widths 13, 17, 19, 34 and 35, plus the required width-8 exec proof. Each replacement still needs authenticated static linkage. Compare the resulting adjacent proof, masks, opening, time and full bytes with [the instrumented baseline](portal-recursion.md). Test both zero and nonzero sumcheck counts, absent targets, active row zero versus an uncalled prefix, changed carries, and the existing depth-two recursion and fresh-verifier tests. Regeneration changes the verifier book digest.
 
 The other 11 pointer sites break down as follows.
 
 - Three 3 → 2 sponge chains per child have variable lengths. The 3 → 4 code point loop, 6 → 8 sumcheck rounds, and 9 → 12 hash chain also start at offsets that depend on earlier chains.
 - Region 9 conditionally calls 11, 10 and 8. Region 10 also calls 11. Both caller multiplicity and varying chain lengths affect placement. A single static region ID cannot stand in for a row index.
-- Region 3 calls the width-8 token sink 7 once per active child. This is a candidate for a same-index link if the compiler proves equal active prefixes and order. Keep the [added VP token channel](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs#L181) and the root exec proof.
+- Region 3 calls the width-8 token sink 7 once per active child. This is a candidate for a same-index link if the compiler proves equal active prefixes and order. Keep the [added VP token channel](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs#L249) and the root exec proof.
 
 ## Arena and hashing
 

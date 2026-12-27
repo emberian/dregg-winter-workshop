@@ -29,7 +29,7 @@ asks for the bound request's answer after a timeout. Discarding a
 branch never restores its choice. Keep the choice visible across undo.
 
 I would put the breakpoint *before dispatch*. The
-[Bushel host](../../../panzk/crates/panzk-zkvm/src/bushel_host/agent/live.rs)
+[Bushel host](../../../panzk/crates/panzk-vm/src/bushel_host/agent/live.rs)
 already separates inspection, parking verified evidence and authorized
 delivery. By parking time, the recipient may already have learned the
 answer, even from a low-entropy output digest. Distinct pending forms

@@ -25,7 +25,7 @@ The [joined EVM row opening](joined-row.md) costs 9.83M execution gas on a real 
 ## Private trading and reusable settlement
 
 * [Ethereum benchmarks](../../dreggference/evm/COMPARISON.md). Price a transfer (4,456,311 gas reference) and an atomic two-leg RFQ (8,790,619 gas) separately. Require independent witnesses, bound terms and expiry, both payouts recoverable and spendable, and no partial debit on failure. Count all transactions. Neither row has a complete DreggFi receipt yet.
-* [Native auction](../../panzk/crates/panzk-zkvm/src/dark_batch.rs). Clearing is proved. Settlement opens each participating order and compares public net flows. First try certifying a separate fill commitment inside clearing so owners can redeem without disclosing unused limits or original quantities. Measure extra work per admitted order versus a private proof per redemption. Public flows still expose executed quantities.
+* [Native auction](../../panzk/crates/panzk-vm/src/dark_batch.rs). Clearing is proved. Settlement opens each participating order and compares public net flows. First try certifying a separate fill commitment inside clearing so owners can redeem without disclosing unused limits or original quantities. Measure extra work per admitted order versus a private proof per redemption. Public flows still expose executed quantities.
 * Reuse the host check across a trade and a paid DreggOS job. Bind the certified result to the authorized asset changes, recipient and a unique consumption key. Test restart, duplicate delivery and an absent counterparty. Keep proof of work performed separate from authorization to charge.
 
 ## What the latest proposals actually changed

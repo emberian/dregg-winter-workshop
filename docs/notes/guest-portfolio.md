@@ -42,7 +42,7 @@ five-word mask bank from the selected plan's usable words.
 
 ## What an application can consume
 
-The original [transition mode](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+The original [transition mode](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs)
 expects entry and arguments `(0, 0, 0)` and settlement
 `TurboShake12(before || after)`. None of these statements passes that
 entry rule. [Journal mode](semvm-journal.md) now wraps all eight without

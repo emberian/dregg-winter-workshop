@@ -175,7 +175,7 @@ Keep the current proof as a control. First require a win against 71,984 B at equ
 
 ### 2. Close two real transitions before scaling the history
 
-[Sheetpan](../../dsig-v2/crates/dsig-sheetpan/src/step.rs) already checks a parent for a specialized receipt. [DAG PCD](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) can verify an ancestor slice. [SemVM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs) makes the program responsible for authenticating the initial heap against the prior root. A payment history proof needs all three concerns addressed.
+[Sheetpan](../../dsig-v2/crates/dsig-sheetpan/src/step.rs) already checks a parent for a specialized receipt. [DAG PCD](../../panzk/crates/panzk-vm/src/dag_pcd.rs) can verify an ancestor slice. [SemVM](../../panzk/crates/panzk-vm/src/sem_vm.rs) makes the program responsible for authenticating the initial heap against the prior root. A payment history proof needs all three concerns addressed.
 
 [PikkuFold](https://opencryptology.org/2026/1809) reports 5.7 KB beyond fresh commitments. Our [local lattice fixture](../map/MAP.md) spends 7,630 B on a fold, 9,408 B on a fresh commitment and 32 B on a seed. That 17,070 B step took 12,949,738 gas on Osaka. The smaller [bridge fixture](../../dsig-v2/crates/dsig-lattice-pcs/examples/emit_pikkufold_keccak_kats.rs) samples its witness independently of the statement. [Recording a periodic decision](../../dsig-v2/crates/dsig-lattice-pcs/src/pikkufold.rs) assumes a verified decision exists.
 

@@ -73,7 +73,7 @@ row handles at most 16 absorbed words and one squeeze. The matrix replay
 omits two final five-word values. At D duplex rows, budget 16D+10 words
 and D six-word draws. Charge two descriptor words even for matrix rows
 that use no descriptor. Including snapshots, headers, descriptors,
-coprocessors and groups, the [Arena constructor](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+coprocessors and groups, the [Arena constructor](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs)
 needs at most 911,892 words. The emitted allocation effects add at most
 6,384 words including alignment. This charges even disabled branches,
 except that [bankSlot](../../panzk/lean/PanZk/Zkvm/FpPcs.lean) allocates

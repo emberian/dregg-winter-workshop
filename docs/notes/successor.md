@@ -1,6 +1,6 @@
 # What opening must the next guest accept?
 
-[SemVmProgram::zk_successor](../../panzk/crates/panzk-zkvm/src/sem_vm/successor.rs)
+[SemVmProgram::zk_successor](../../panzk/crates/panzk-vm/src/sem_vm/successor.rs)
 answers this for any one standard hiding trace. Supply the registered
 program with all its channels, the public statement, the trace shape and
 the verifier's chosen profile. The calculation needs no proof, witness,

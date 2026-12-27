@@ -268,14 +268,14 @@ Rows outside the paths may still matter at missing links.
 
 ## Settlement evidence
 
-At `a8541af18b`, Rust's [`settlement_word`](../../panzk/crates/panzk-zkvm/src/solana_squared/step/approval.rs#L16) and Lean's
-[`settleOf`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3.lean#L237) list the same eight blocks. The [node](../../panzk/crates/solana-squared-node/src/quorum_seat.rs#L262)
+At `a8541af18b`, Rust's [`settlement_word`](../../panzk/crates/panzk-ledger/src/solana_squared/step/approval.rs#L16) and Lean's
+[`settleOf`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3.lean#L237) list the same eight blocks. The [node](../../panzk/crates/solana-squared-runtime/src/quorum_seat.rs#L348)
 computes `data_root(&h.zoda)` from the batch header. It goes in block seven, immediately before the nonce block.
 This comparison checks field order only.
 
-**Custody book and verifier.** `0201b98b6b` added [`Custody::run_input`](../../panzk/crates/panzk-zkvm/src/solana_squared/step/custody.rs#L225),
+**Custody book and verifier.** `0201b98b6b` added [`Custody::run_input`](../../panzk/crates/panzk-ledger/src/solana_squared/step/custody.rs#L233),
 which requires `Ok` and checks all 32 words of `SettleStatementV3` against the run's arguments, roots and outputs.
-The [custody room](../../panzk/crates/panzk-zkvm/src/solana_squared/step/custody_room.rs#L76) supplies a full sample batch
+The [custody room](../../panzk/crates/panzk-ledger/src/solana_squared/step/custody_room.rs#L113) supplies a full sample batch
 for `panzk/recorded-custody`. On a test overlay based on `7d17ef62a`, `solift/last-proof-custody` emitted the verifier
 on burst-3 using 256,835 of 262,144 rows. That leaves 5,309 rows for this version. An overlay on
 `068b91b88` with the custody changes from `0201b98b6b` reproduced the circuit name.
@@ -286,10 +286,10 @@ on burst-3 using 256,835 of 262,144 rows. That leaves 5,309 rows for this versio
 | Circuit name (`last_proof.name`) | `8c9a1c3bfa04dbea5d1e3d05441d0acba4e999e6762eb1ef64bcb849c33bc6af` |
 
 **Book tests.** Overlays on `b686ab637`, `f4644e228` and `068b91b88` each passed 13 book and approval tests, including
-[`an_exit_needs_the_committee`](../../panzk/crates/panzk-zkvm/src/solana_squared/step/custody_tests.rs#L85).
+[`an_exit_needs_the_committee`](../../panzk/crates/panzk-ledger/src/solana_squared/step/custody_tests.rs#L112).
 That test exercises the book's committee check. It does not settle a batch through the verifier.
 
-**Forced settlement in LiteSVM.** The [test](../../panzk/crates/solana-squared-node/src/l1_external_custody.rs#L25)
+**Forced settlement in LiteSVM.** The [test](../../panzk/crates/solana-squared-runtime/src/l1_external_custody.rs#L25)
 `a_custody_batch_settles_by_the_proof_of_its_own_run` landed in `ff1e0ffb13`. It passed on the `068b91b88` overlay
 with the circuit above. The verifier checked the statement and proof (210,465 bytes together) in three calls.
 **After the force window, without a committee**, the vault settled a lamport deposit and a token deposit.

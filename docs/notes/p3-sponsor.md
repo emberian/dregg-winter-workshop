@@ -101,7 +101,7 @@ final receipt arrives. This protects the limit at the expense of capacity.
 
 This single-writer model follows the service risk invariant.
 A possible integration would bind the accepted order in a
-[Lair Anchorcall](../../panzk/crates/panzk-zkvm/src/lair.rs) and grant
+[Lair Anchorcall](../../panzk/crates/panzk-vm/src/lair.rs) and grant
 each dispatch via a narrowly scoped Powercall. Pin chain, vault, router,
 packet digest, ordered cohort, consent, deadline, payer, nonce and exact
 transaction limits. Serialize reservations and cash receipt IDs in one

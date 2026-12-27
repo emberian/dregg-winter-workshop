@@ -2,7 +2,7 @@
 
 The [Lean emitter](../../panzk/lean/PanZk/Zkvm/RegisteredOrdinals.lean)
 turns a verifier-selected schedule into a standalone SemVM check.
-The [Rust differential](../../panzk/crates/panzk-zkvm/src/sem_vm/ordinals/registration.rs)
+The [Rust differential](../../panzk/crates/panzk-vm/src/sem_vm/ordinals/registration.rs)
 uses public statements from the [positional guest](guest-routes.md).
 The verifier's [structural recipe](guest-ordinals.md) counts checks and
 products. Replay supplies the offsets for this exact schedule.

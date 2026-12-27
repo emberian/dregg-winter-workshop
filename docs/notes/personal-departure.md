@@ -35,7 +35,7 @@ note path at insertion cannot establish current spendability.
 
 ## The departure cut
 
-* The [parent Book](../../panzk/crates/panzk-zkvm/src/lair/obligations.rs)
+* The [parent Book](../../panzk/crates/panzk-vm/src/lair/obligations.rs)
   admits a live service and a signed SOL order under one parent identity.
   The second child finishes first. A stale parent snapshot must catch up.
   The executor reserves the next event before signing it, independently

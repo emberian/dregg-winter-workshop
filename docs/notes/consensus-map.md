@@ -26,15 +26,15 @@ authorization for [which suspended call can resume](powercall-evidence.md).
 
 | Domain | Reusable code | Remaining obligation |
 |---|---|---|
-| Native Dregg | [LayerlessSpineHost](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs), [ForkTracker](../../panzk/crates/panzk-zkvm/src/spine_forks.rs), [Spined](../../panzk/crates/panzk-zkvm/src/spined.rs), [node backend](../../dreggference/crates/dreggference-node/src/settlement.rs) | The daemon applies checkpoints to a linear host. I found no Rust caller installing ForkTracker in the daemon. Define which effects stay pending across branch switches, what survives a restart, and the policy for irreversible consumption. The tracker's depth cut is a local policy. |
+| Native Dregg | [LayerlessSpineHost](../../panzk/crates/panzk-vm/src/layerless_spine.rs), [ForkTracker](../../panzk/crates/panzk-vm/src/spine_forks.rs), [Spined](../../panzk/crates/panzk-vm/src/spined.rs), [node backend](../../dreggference/crates/dreggference-node/src/settlement.rs) | The daemon applies checkpoints to a linear host. I found no Rust caller installing ForkTracker in the daemon. Define which effects stay pending across branch switches, what survives a restart, and the policy for irreversible consumption. The tracker's depth cut is a local policy. |
 | Solana | [Votor](votor-finality.md), [rank schedule](../../consensus/research/epoch/README.md), [bank and marker replay](frozen-bank.md) | Authenticate the snapshot that sets future voting power and use the epoch of the certificate target. Cover skipped slots, slow finality, deployment history and recovery. |
 | Ethereum | [Two-period replay](ethereum-finality.md), [historical queries](history-queries.md), [wire evidence](../../dreggference/crates/dreggference-wire/src/solana_fill/evidence.rs) | Make the verified execution block the only source of a production query tip. The captured mainnet receipt and Anvil workshop fill belong to different chains. Domains 8453 and 4663 are derived from a final state of Ethereum's by [RollupL2Bridge](../../dreggference/lean/Dreggference/Finality/RollupL2Bridge.lean) ([what it leaves open](fill-finality.md)). |
 
-The [native cursor proof](../../panzk/crates/panzk-zkvm/src/spine_sheetpan.rs)
+The [native cursor proof](../../panzk/crates/panzk-vm/src/spine_sheetpan.rs)
 checks nullifier freshness and accounting for the named fee. It leaves
 turn validity and the actual charged fee to the full host. Spined exports
 a last-step proof that must be resupplied after restart. Its [registered
-transition stream](../../panzk/crates/panzk-zkvm/src/spined/transition.rs)
+transition stream](../../panzk/crates/panzk-vm/src/spined/transition.rs)
 already checks local succession and saves a cumulative receipt across
 restart. The stream has no checkpoint or vault authority. Reuse the
 persistence pattern without silently promoting the stream.
@@ -53,7 +53,7 @@ persistence pattern without silently promoting the stream.
 
 [Fill finality](fill-finality.md) records the different statement encodings.
 An accumulator, a native cursor or a proof for another tip cannot stand
-in for the remote event. The [cross-anchor bridge](../../panzk/crates/panzk-zkvm/src/layerless_bridge.rs)
+in for the remote event. The [cross-anchor bridge](../../panzk/crates/panzk-vm/src/layerless_bridge.rs)
 already constructs native turns and Solana outbox witnesses.
 
 ## Sibling code worth integrating

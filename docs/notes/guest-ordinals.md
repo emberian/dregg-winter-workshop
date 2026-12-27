@@ -1,6 +1,6 @@
 # Absolute bank ordinals from the registered SemVM plan
 
-[SemVmProgram::zk_query_ordinals](../../panzk/crates/panzk-zkvm/src/sem_vm/ordinals.rs)
+[SemVmProgram::zk_query_ordinals](../../panzk/crates/panzk-vm/src/sem_vm/ordinals.rs)
 takes the statement and public trace shape for a registered book.
 It validates the shape, builds the standard hiding layout, and visits
 the verifier's coprocessors in transcript order without proof messages.

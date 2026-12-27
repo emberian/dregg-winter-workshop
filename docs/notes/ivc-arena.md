@@ -1,16 +1,16 @@
 # Immutable Arena reads in a Sheetpan transition
 
-[The compiler](../../panzk/crates/panzk-zkvm/src/word_ivc/arena.rs)
+[The compiler](../../panzk/crates/panzk-vm/src/word_ivc/arena.rs)
 lowers the memory effects of emitted SemVM regions to WordAnd equations.
 The initial Arena has a registered number of two-word cells. Each call
 may use fresh existential contents unless its registration fixes them.
 There is no automatic authentication of the heap by a state root.
 
 The same lowering serves three registrations. The standalone
-`ArenaRelation` returns a record. [EndpointIvc::register_with_arena](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
+`ArenaRelation` returns a record. [EndpointIvc::register_with_arena](../../panzk/crates/panzk-vm/src/word_ivc/sem.rs)
 takes `(entry, initial_cells)` pairs and binds the terminal record to the
 endpoint hash. The two payment entries fit together at four lanes with
-`[(0, 4), (1, 4)]` and TurboSHAKE12. The [call compiler](../../panzk/crates/panzk-zkvm/src/word_ivc/calls.rs)
+`[(0, 4), (1, 4)]` and TurboSHAKE12. The [call compiler](../../panzk/crates/panzk-vm/src/word_ivc/calls.rs)
 uses one read-only heap across every expanded frame.
 
 For receiver-held immutable inputs, [public read projections](judgment-plans.md)

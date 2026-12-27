@@ -32,12 +32,12 @@ an accounting control. Joint batching can change those other messages.
 
 ## Count words before choosing a row count
 
-[SemVM's hiding layout](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L3609-L3690)
+[SemVM's hiding layout](../../panzk/crates/panzk-vm/src/sem_vm.rs#L5102-L5184)
 already tiles heterogeneous regions. Each ordinary region pays its
 compiled word count times the next power of two in activations.
 Read the little-endian u32 at byte offset 8 of each embedded WPRG
 in the [guest book](../../panzk/crates/panzk-zkvm/artifacts/rv64im/rv64im_gpt_mmap.sembook).
-Use the lane exponents printed by the [fixture](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs)
+Use the lane exponents printed by the [fixture](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs)
 with absent regions contributing zero.
 
 | Region | R0 | R1 | R2 | R3 | R4 | R5 | R6 | R7 | R8 | R9 |
@@ -49,8 +49,8 @@ with absent regions contributing zero.
   adds 28 hashes, counting the 14-hash predicate and three-hash bus
   helper. Region 9 hashes eight descriptors twice each and five code
   pairs once each. Regions 6 and 7 add five hashes. The two RAM events
-  bring the total to 56. The [hiding sponge](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L360-L371)
-  uses 325 words per instance, and [shape rounding](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L2746-L2778)
+  bring the total to 56. The [hiding sponge](../../panzk/crates/panzk-vm/src/sem_vm.rs#L489-L500)
+  uses 325 words per instance, and [shape rounding](../../panzk/crates/panzk-vm/src/sem_vm.rs#L4168-L4203)
   allocates 64 instances, or **20,800 words**. Dropping both RAM hashes
   still leaves 54 instances rounded to 64. It could shrink the region
   circuit and its pointer ports, and would change the settled statement.
@@ -60,9 +60,9 @@ with absent regions contributing zero.
   layout rounds to the [128-word minimum](../../dsig-v2/crates/dsig-slab/src/layout.rs#L188-L206).
   In a shared layout add the segments once. Join rows, gates and masking
   still need space.
-* **The theorem adds at least 24,252 words.** The [witness](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1373-L1516)
+* **The theorem adds at least 24,252 words.** The [witness](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1385-L1523)
   has ten expressions, one level, one export and no shared facts.
-  [Depth four](../../panzk/crates/panzk-zkvm/src/zolean.rs#L162-L177)
+  [Depth four](../../panzk/crates/panzk-vm/src/zolean.rs#L208-L240)
   gives 31 [recursive calls including the root](../../panzk/lean/PanZk/ZkLean/SemVmBook.lean#L1083-L1150)
   to build the expression table. The [level and export roots](../../panzk/lean/PanZk/ZkLean/SemVmBook.lean#L2669-L2676)
   bring R4 to 33 activations. Its [compiled width](../../panzk/crates/panzk-zkvm/artifacts/zolean/zklean_semvm.sembook)
@@ -104,7 +104,7 @@ security before treating the screen as an opening design.
 ## What can move into one proof?
 
 A shared prover can commit the guest and Twist columns together and,
-if it has the theorem witness, include the [second SemVM execution](../../panzk/crates/panzk-zkvm/src/zolean.rs#L4538-L4558).
+if it has the theorem witness, include the [second SemVM execution](../../panzk/crates/panzk-vm/src/zolean.rs#L5002-L5021).
 Preserve the theorem's environment, goal and bus checks. Retain
 authentication against both [independently blinded snapshots](../../dsig-v2/crates/dsig-twist/src/umem.rs#L45-L88).
 Each contains 16 data and 16 blinding words plus a separate mask bank.

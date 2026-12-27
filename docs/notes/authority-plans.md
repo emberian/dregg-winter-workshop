@@ -97,7 +97,7 @@ the same snapshot returns the same prediction. It reserves nothing.
 The receiver must authenticate the catalog, check the actual proofs,
 verify the current class, sequence, table, layout, measure and policy,
 and authorize each payout against current state.
-[The Lair ratchet](../../panzk/crates/panzk-zkvm/src/lair.rs) stages a
+[The Lair ratchet](../../panzk/crates/panzk-vm/src/lair.rs) stages a
 local bounty and checks the installed measure before signing. A sponsor
 shared by sovereign hosts would need its own exclusive redemption
 mechanism. This example supplies neither that service nor atomic commit

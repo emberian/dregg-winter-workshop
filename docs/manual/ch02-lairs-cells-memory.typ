@@ -21,7 +21,7 @@ epoch and possible migration destination per cell. A tab, class instance,
 peer cohort and agent all draw from the same address space. Once the treasury
 occupies `(7, 1)`, opening a tab there fails even if the tab table is empty.
 
-The Rust `Lair` in `panzk-zkvm/src/lair.rs` puts several components under
+The Rust `Lair` in `panzk-vm/src/lair.rs` puts several components under
 one caller's control. Follow the owner of each fact when saving a machine.
 
 #manual-table(

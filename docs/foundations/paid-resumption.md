@@ -9,9 +9,9 @@ resource allocation. The pieces below exist separately.
 
 | Question | Existing mechanism | What a paid call still needs |
 | --- | --- | --- |
-| Who may call? | [Bushel host](../../panzk/crates/panzk-zkvm/src/bushel_host.rs) commits `CapSlot` IDs, ancestry and attenuated `AuthGrant` intervals in a sparse Merkle `CapNode`. | Resolve a named slot to a current capability and a particular interface. Recheck both on use. |
+| Who may call? | [Bushel host](../../panzk/crates/panzk-vm/src/bushel_host.rs) commits `CapSlot` IDs, ancestry and attenuated `AuthGrant` intervals in a sparse Merkle `CapNode`. | Resolve a named slot to a current capability and a particular interface. Recheck both on use. |
 | Who reserves capacity? | [The payer](../../dreggference/crates/dreggference-node/src/channel.rs) serializes one tab. Its optional rolling limit charges increases in the absolute tick. | Account for siblings together, including work admitted but still pending. Charge parked state and reserve enough local work to finish or cancel. |
-| What may resume? | [An agent turn](../../panzk/crates/panzk-zkvm/src/bushel_host/agent.rs) parks an owner-tagged form in a map of pending holes. [SoonTable](../../panzk/crates/panzk-zkvm/src/soonvar.rs) handles asynchronous results and expiry separately. | A callback may wake a waiter. Only the live pending form can authorize its effect. |
+| What may resume? | [An agent turn](../../panzk/crates/panzk-vm/src/bushel_host/agent.rs) parks an owner-tagged form in a map of pending holes. [SoonTable](../../panzk/crates/panzk-vm/src/soonvar.rs) handles asynchronous results and expiry separately. | A callback may wake a waiter. Only the live pending form can authorize its effect. |
 | What has been paid? | [PayWord](../../dreggference/docs/CHANNELS.md#what-a-tick-authorizes) releases a cumulative claim to one worker. | Preserve the absolute checkpoint across cancellation and restart. Record delivery of the frame and collection separately. |
 
 The useful real-time scheduling idea here is a replenishing allowance for
@@ -53,9 +53,9 @@ cannot establish that availability or justify changing slashing policy.
 
 ## Route an existing call
 
-1. Resolve a path such as `assistant/infer` inside the [Lair](../../panzk/crates/panzk-zkvm/src/lair.rs).
+1. Resolve a path such as `assistant/infer` inside the [Lair](../../panzk/crates/panzk-vm/src/lair.rs).
    Pin the slot ID, operation, worker key, model and permitted result prefix
-   when authorizing the [pending form](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs).
+   when authorizing the [pending form](../../panzk/crates/panzk-vm/src/agent_continuation.rs).
    Let memory name a slot. Only the capability table may grant its authority.
    Replacing the directory entry must never redirect an outstanding reply.
 2. Give the parent exclusive control of the payer. Suppose the tab has ten
@@ -68,7 +68,7 @@ cannot establish that availability or justify changing slashing policy.
 3. Suspend only the call. Park its result slot in caller-owned space and
    release shared state. A suspension records the wait. A continuation
    describes the work left. A resumption exercises permission to perform
-   that work once. [Read-only views](../../panzk/crates/panzk-zkvm/src/prefix_umem.rs)
+   that work once. [Read-only views](../../panzk/crates/panzk-vm/src/prefix_umem.rs)
    may be copied. A view containing only read-only pages still cannot confer
    a second right to spend. Keep the current radix layout while testing this.
 4. Check the model receipt against the pinned call. The existing

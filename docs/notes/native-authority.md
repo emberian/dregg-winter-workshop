@@ -19,8 +19,8 @@ wrote a result and earned zero.** Neither test runs the press.
 |---|---|---|
 | Encrypted R1 purchase | [Packed client](../../dreggference/crates/dreggference-node/src/dpw_packed_gpu.rs) checks the receipt and sketch. [Private step](../../dreggference/crates/dreggference-node/examples/private_step.rs) counts verified projections, issues PayWord per 24 and persists the frame. Managed mode publishes the result before the final voucher. [Market node](../../dreggference/crates/dreggference-node/src/market/encrypted.rs) recovers the funded prefix and replacement. | In this pilot the buyer controls the release. Each order has a separate local market. |
 | Whole-pass purchase | [InferencePolicy](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) resolves a Soonvar through Powercall and checks the admitted replay before paying. [Recorded client](../../dreggference/crates/dreggference-node/src/paid_service/client/recorded.rs) persists the callback. | The worker sees the prompt. [Recovery evidence](controller-restart.md) from this path cannot establish confidential execution. |
-| Model receipt | [AgentPendingForm](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs) pins channel, model ID, sequence, query root and worker key hash. [Bushel](../../panzk/crates/panzk-zkvm/src/bushel_host/agent/live.rs) checks the ML-DSA signature, parks evidence and requires separate authority to resume. | The model result digest covers output roots and fee. The model receipt alone supplies no arithmetic proof or right to charge. [The zkML caveat](../../panzk/crates/panzk-zkvm/src/zkml_oracle.rs) checks a different public layer relation. |
-| Paid class change | [Lair](../../panzk/crates/panzk-zkvm/src/lair.rs) prepares the Pool5 cell turn, runs the Bushel ratchet, checks its measure, signs the BeltLatch and commits the award. [Portal](../../panzk/crates/panzk-zkvm/src/anchor_powercall/publication.rs) selects one successor in trusted local storage. | The [Spined daemon](../../panzk/crates/panzk-zkvm/src/spined.rs) routes ordinary signed calls to Bushel. A network call to change a class does not automatically execute the Lair bounty wrapper. |
+| Model receipt | [AgentPendingForm](../../panzk/crates/panzk-vm/src/agent_continuation.rs) pins channel, model ID, sequence, query root and worker key hash. [Bushel](../../panzk/crates/panzk-vm/src/bushel_host/agent/live.rs) checks the ML-DSA signature, parks evidence and requires separate authority to resume. | The model result digest covers output roots and fee. The model receipt alone supplies no arithmetic proof or right to charge. [The zkML caveat](../../panzk/crates/panzk-vm/src/zkml_oracle.rs) checks a different public layer relation. |
+| Paid class change | [Lair](../../panzk/crates/panzk-vm/src/lair.rs) prepares the Pool5 cell turn, runs the Bushel ratchet, checks its measure, signs the BeltLatch and commits the award. [Portal](../../panzk/crates/panzk-vm/src/anchor_powercall/publication.rs) selects one successor in trusted local storage. | The [Spined daemon](../../panzk/crates/panzk-vm/src/spined.rs) routes ordinary signed calls to Bushel. A network call to change a class does not automatically execute the Lair bounty wrapper. |
 | Personal and consensus | [Personal continuation](personal-continuation.md) uses Lair and a strict local origin program. The [new reservation delegate](consensus-native.md) uses the native Lair obligation book. | The reservation delegate collects signed capacity receipts before funding. The [conditional ETH experiment](conditional-projection.md) still made voucher release decisions in Python. |
 | Settlement | [Retained claim](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/retained.rs) checks an ordered SDK effect, preserves exit space and supports recovery. | A receipt for a claim does not authorize the next purchase. The next spend requires a separate proof and authority. |
 
@@ -62,13 +62,13 @@ different questions.
 
 ## Run 2 · Native payment through an interrupted upgrade
 
-[New restart test](../../panzk/crates/panzk-zkvm/src/lair/tests/funded_upgrade/native_recovery.rs)
-· [Shared phase checks](../../panzk/crates/panzk-zkvm/src/lair/tests/funded_upgrade/restart.rs)
+[New restart test](../../panzk/crates/panzk-vm/src/lair/tests/funded_upgrade/native_recovery.rs)
+· [Shared phase checks](../../panzk/crates/panzk-vm/src/lair/tests/funded_upgrade/restart.rs)
 · [Prior funded upgrade](funded-upgrade.md)
 
 The previous supervisor selected a phase and supplied the latest image.
 Each Rust child now follows the existing portal decisions from a slot
-derived from the host and bounty terms. The [Lair archive](../../panzk/crates/panzk-zkvm/src/lair/continuation/archive.rs)
+derived from the host and bounty terms. The [Lair archive](../../panzk/crates/panzk-vm/src/lair/continuation/archive.rs)
 durably stores the body before publishing its address. The parent starts
 processes and injects failures. It never tells a child which stage won.
 

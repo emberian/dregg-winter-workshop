@@ -6,7 +6,7 @@ The fastest change was inside one certificate. The checker was answering **the s
 
 ## A repeated join inside a certificate
 
-For every abstraction with body B and binder type T, the checker requires a memo with kind K_BVOK, source B, environment T and cut zero. The [HOL checker](../../panzk/crates/panzk-zkvm/src/zkhol.rs) verifies each memo's rule independently. The [SemVM builder](../../panzk/crates/panzk-zkvm/src/zolean.rs) additionally needs the first matching index for packing.
+For every abstraction with body B and binder type T, the checker requires a memo with kind K_BVOK, source B, environment T and cut zero. The [HOL checker](../../panzk/crates/panzk-vm/src/zkhol.rs) verifies each memo's rule independently. The [SemVM builder](../../panzk/crates/panzk-vm/src/zolean.rs) additionally needs the first matching index for packing.
 
 The old lookup made 634,900,644 predicate tests on 250,491 memos. In `bc48d5c2`, a single pass inserts only zero-cut binder rows and retains the first occurrence at each (B,T) key. There were 18,951 distinct keys. Each abstraction probes the index. The two consumers use the same helper and construct their indices locally. Exact key equality resolves hash collisions. A missing match stays distinct from a valid witness at index zero. Non-abstractions retain the book's placeholder.
 

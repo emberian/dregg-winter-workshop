@@ -99,7 +99,7 @@ authenticating a checkpoint remain host obligations.
 1. Suspend an ordinary Bushel `ModelReceipt` form with a membrane and
    capability bounds. The form's tool-call identifier commits to the
    buyer's canonical request digest and pre-dispatch checker parameters.
-   The owner tags the host-bound [model charge message](../panzk/crates/panzk-zkvm/src/bushel_host/agent/charge.rs)
+   The owner tags the host-bound [model charge message](../panzk/crates/panzk-vm/src/bushel_host/agent/charge.rs)
    for one membrane statement, including its public inputs and outputs.
 2. The designated checker runs [conditional_replay](../dreggference/crates/dreggference-node/examples/conditional_replay.rs)
    on the recorded R1 request and reply. The checker supplies the
@@ -110,7 +110,7 @@ authenticating a checkpoint remain host obligations.
    receipt and worker ML-DSA-44 signature. The checker remains trusted
    for arithmetic replay, choice of verifier and observation time.
 3. A fresh host restores the parked checkpoint and calls
-   `resume_charged_model`. The [ordinary resume path](../panzk/crates/panzk-zkvm/src/bushel_host/agent.rs)
+   `resume_charged_model`. The [ordinary resume path](../panzk/crates/panzk-vm/src/bushel_host/agent.rs)
    rechecks the membrane proof, capability identity, expiry, live
    cumulative spend and writable cell. This entry cannot transfer a
    capability. It consumes one pending hole, advances the agent's meter

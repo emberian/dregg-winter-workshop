@@ -15,7 +15,7 @@ into the Lair. The Lair decides whether and how to act. An Anchorcall is
 the outbound frame for reading roots, burning nullifiers, emitting
 commitments and performing host IO. Specify which effects each host can
 actually implement atomically. No frame can make two chains atomic.
-Use the [existing ABI](../../../panzk/crates/panzk-zkvm/src/anchor_powercall.rs).
+Use the [existing ABI](../../../panzk/crates/panzk-vm/src/anchor_powercall.rs).
 
 ## Cycle 0.5 · What the scouts found
 
@@ -65,7 +65,7 @@ the original externally funded Powercall through the chain journey.
 
 ### A valid computation can consume an unrelated starting heap
 
-[SemVM](../../../panzk/crates/panzk-zkvm/src/sem_vm.rs) declares an
+[SemVM](../../../panzk/crates/panzk-vm/src/sem_vm.rs) declares an
 existential heap. The [payment regression](../../../panzk/crates/panzk-zkvm/tests/sem_vm_payment.rs)
 already shows why accepting a genuine proof with a chosen fallback
 pre-root is insufficient. Reuse the independent reconstruction of the

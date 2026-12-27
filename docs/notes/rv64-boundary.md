@@ -7,19 +7,19 @@ to the prover.
 
 ## Prepare a request
 
-1. Use [`commit_rv64_ram`](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1573-L1583)
+1. Use [`commit_rv64_ram`](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1567-L1577)
    on the 16-word image. Retain the public root through a trusted channel.
    Give the prover the private state. Committing the same words again
    samples fresh blinding and yields a different root.
 2. Derive the program digest from the requested ELF, portal ID and initial
-   `a1` with [`rv64_elf_program_gpt_digest`](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1585-L1595).
+   `a1` with [`rv64_elf_program_gpt_digest`](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1579-L1589).
    The standard layout fixes the other boot addresses. Put the initial
-   `a0` in [`Rv64GptMmapInputs`](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1531-L1541)
+   `a0` in [`Rv64GptMmapInputs`](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1525-L1535)
    separately. Supply the expected theorem environment, goal and profile.
-3. Pass those inputs to the [verifier](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1809-L1901).
+3. Pass those inputs to the [verifier](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L1802-L1890).
    It checks `a0` against the public SemVM argument and compares the full
    initial root with the certificate and Twist chain. The settled root
-   includes both compressed RAM commitments. The [ELF test](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1982-L2018)
+   includes both compressed RAM commitments. The [ELF test](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs#L2010-L2051)
    prepares the request before proving. Changing the expected starting
    root, `a0` or `a1` rejects the same valid certificate.
 

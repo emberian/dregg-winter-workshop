@@ -5,15 +5,15 @@
 15 December 2026 · [Proof log](proof-log.md) · [Lean results](journal-checkpoint.md)
 
 The [SemVM journal](semvm-journal.md) accepts an ordered list of successful
-statements. An [endpoint receiver](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs)
+statements. An [endpoint receiver](../../panzk/crates/panzk-vm/src/fp_checkpoint.rs)
 checks a stronger request. It reconstructs the statement for each operation
 from the current application state and the proposed successor, verifies the
-new leaf, and advances a temporary cursor. A [Lair](../../panzk/crates/panzk-zkvm/src/lair/journal.rs)
+new leaf, and advances a temporary cursor. A [Lair](../../panzk/crates/panzk-vm/src/lair/journal.rs)
 can publish that checked change through an Anchorcall.
 
 ## The decision
 
-In the [test](../../panzk/crates/panzk-zkvm/src/lair/tests/journal.rs) the
+In the [test](../../panzk/crates/panzk-vm/src/lair/tests/journal.rs) the
 receiver admits two plans from one account. Each transfer pays a unit fee.
 
 | Plan | Payer | Recipient | Fees | Journal entries |

@@ -92,7 +92,7 @@ charge binding constraints, framing, public data and settlement. The
    designated book and successful branch. An ordinary proof must never
    unlock it. Avoid a VM trace on ordinary transfers.
 2. Lift [Relation::plan](../../dreggference/crates/dreggference-wire/src/evm_joinsplit.rs)
-   and [SemVmProgram::prove_zk_with_shape](../../panzk/crates/panzk-zkvm/src/sem_vm.rs)
+   and [SemVmProgram::prove_zk_with_shape](../../panzk/crates/panzk-vm/src/sem_vm.rs)
    into preparation and replay phases. Allocate the segments together
    before deriving pointers and wiring. Remap segment IDs, including the
    fixed permutation host. Constrain equality of the actual spend fields
@@ -107,7 +107,7 @@ charge binding constraints, framing, public data and settlement. The
    recipient, wrong book, stale state and omitted policy all fail before
    atomically consuming nullifiers and updating outputs and policy state.
 
-The [fill fixture](../../panzk/crates/panzk-zkvm/src/defeasible_intent.rs)
+The [fill fixture](../../panzk/crates/panzk-vm/src/defeasible_intent.rs)
 has public packed arguments. Its 16-bit fill field would reveal an amount
 and cannot represent a general 128-bit EVM note amount.
 It does not authenticate price, time or credentials. For private amounts
@@ -122,7 +122,7 @@ expiry, state and replay context. Agree on which witness fields the parties
 can share. If neither can learn the other's opening, a separate protocol
 for linking private values is needed. A receipt verifier cannot merge two
 already sampled transcripts into one masked opening. The existing
-[cell port](../../panzk/crates/panzk-zkvm/src/pool5_cell_port.rs) checks
+[cell port](../../panzk/crates/panzk-vm/src/pool5_cell_port.rs) checks
 raw note witnesses at its host boundary and uses a different note format.
 
 On December 15 the funded run produced a 94,040-byte Quarter payment

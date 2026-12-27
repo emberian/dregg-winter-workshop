@@ -29,7 +29,7 @@ The current 13-region book derives the ClaimBatch starting value in its addition
 ## Earlier 12-region measurement
 
 The [Lean book](../../panzk/lean/PanZk/Zkvm/FixedPointSemVmVerifier.lean) and
-[arena builder](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+[arena builder](../../panzk/crates/panzk-vm/src/fixed_point_recursion.rs)
 used 12 regions at this point. Regeneration changes the verifier book digest.
 The serialized program shrinks from 189,909 to 181,097 bytes. These are program
 bytes. The proof carries a digest of the program, so measure that separately.

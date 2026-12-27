@@ -45,7 +45,7 @@ A mint is registered with its decimals. The manifest can list mints from the sta
 * **In.** A deposit of a registered mint goes to the balance of the recipient's account. The account must have held SOL before, and it can hold one asset beside SOL. A deposit that does not fit goes back whole.
 * **Here.** The tokens move like any asset of the ledger.
 * **Out.** `tokens_out` pays them from an account. Solana pays each exit from the vault's reserve of that mint.
-* **In private notes.** The network's private pool can be of the mint, and `shielded_tokens_out` pays from a note. This works only where the committee's signatures settle the batches. The custody vault's proof has no check of a note's spend yet, so a network with that vault refuses private notes, of SOL too.
+* **In private notes.** The network's private pool can be of the mint, and `shielded_tokens_out` pays from a note. This works on a vault that checks proofs itself, where L1 checks the spend claims beside the batch proof. The custody vault's proof has no check of a note's spend yet, so a network with that vault refuses private notes, of SOL too.
 
 No program of the ledger can issue such an asset, so no more tokens can leave than came in. A mint's own rules still hold on Solana: the issuer of a mint with a freeze authority or a permanent delegate can stop or take what the reserve has. The circuits for a frozen vault's `ESCAPE_FROZEN` cover SOL only so far: tokens that are still in accounts or notes when a vault freezes stay in the reserve until there is one for them.
 

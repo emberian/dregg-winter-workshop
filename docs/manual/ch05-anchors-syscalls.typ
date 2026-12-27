@@ -190,7 +190,7 @@ A Lair requests settlement through four verbs. Each host defines its own encodin
   outputs: [`BURN_NULLIFIERS` and `EMIT_COMMITS` update the accumulators. `HOST_IO` applies reserve deltas and records an optional signal.],
   law: [`READ_ROOTS` accepts a retained state root with the current era, gap and wheel roots. Flash terms constrain principal and repayment.],
   refusals: [Stale roots or witnesses, duplicate burns, insufficient reserves or failure of the supplied verification function.],
-  proof: [panzk-zkvm/src/anchor_powercall.rs · prepare_anchorcall],
+  proof: [panzk-vm/src/anchor_powercall.rs · prepare_anchorcall],
 )
 
 === What the treasury publishes

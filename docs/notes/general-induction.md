@@ -136,7 +136,7 @@ cargo test --offline --locked -j2 -p dsig-sheetpan --test transition -- --test-t
 cargo test --locked -j2 -p dsig-sheetpan --test transition_capacity --test permutation -- --test-threads=1
 ```
 
-The [PanZK evaluator](../../panzk/crates/panzk-zkvm/src/word_ivc.rs)
+The [PanZK evaluator](../../panzk/crates/panzk-vm/src/word_ivc.rs)
 uses the existing native witness compiler to fill intermediate words
 from the four state words and explicit advice indices. A relation can
 be provable from an externally supplied witness even when this
@@ -156,7 +156,7 @@ successful standalone opening check addresses only part of that test.
 
 ## Node admission and recovery
 
-The optional [native node stream](../../panzk/crates/panzk-zkvm/src/spined/transition.rs)
+The optional [native node stream](../../panzk/crates/panzk-vm/src/spined/transition.rs)
 registers the WPRG, the number of applications per block, the initial
 state and the advice positions at genesis, and registers a recursive
 cycle (`word_ivc::WordIvc`) from that constant state. Every advice word
@@ -186,7 +186,7 @@ facts.
 cargo test --locked -j2 -p panzk-zkvm --lib -- spined::transition word_ivc::tests
 ```
 
-For the wire protocol see [spined.rs](../../panzk/crates/panzk-zkvm/src/spined.rs).
+For the wire protocol see [spined.rs](../../panzk/crates/panzk-vm/src/spined.rs).
 Use `panzk-spined --help` for registration, submission and export flags.
 
 ## Factoring priorities

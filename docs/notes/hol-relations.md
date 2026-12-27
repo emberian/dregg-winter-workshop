@@ -1,6 +1,6 @@
 # Checking free substitution directly in an admitted HOL arena
 
-The [alternate producer and checker](../../panzk/crates/panzk-zkvm/src/zkhol/relations.rs)
+The [alternate producer and checker](../../panzk/crates/panzk-vm/src/zkhol/relations.rs)
 remove 112,902 memo rows from the seven [OpenTheory articles](math-hol.md).
 They add 6,685 term handles, one per source hypothesis at a substitution
 step. The two producers independently replay the same articles. They agree

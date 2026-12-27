@@ -9,7 +9,7 @@ It leaves the choice of which fill actually happened to the proof producer.
 
 *26 December 2026.* The pinned target block that the test below trusts can now come
 from a final state of Ethereum's. [RollupL2Bridge.lean](../../dreggference/lean/Dreggference/Finality/RollupL2Bridge.lean)
-and [l2_rollup_finality.rs](../../panzk/crates/panzk-zkvm/src/solana_squared/l2_rollup_finality.rs)
+and [l2_rollup_finality.rs](../../panzk/crates/panzk-ledger/src/solana_squared/l2_rollup_finality.rs)
 open the rollup's contract in that state, check what the anchor is a hash of, read
 the L2 header, walk to earlier headers, and read the `DRGFEV03`, `04` or `05`
 receipts there. The contracts were read on the mainnet:
@@ -87,10 +87,10 @@ The [EVM hashes](../../dreggference/evm/src/DreggFiTypes.sol) connect these valu
   uses `DRGSPT05/VALIDITY/STMT/v1`, vault, spine ID, serialized fields and a
   little-endian domain. The payout carries a 32-byte recipient and lamports.
   The EVM bridge expects a different statement and a fill-specific leaf.
-* Native [`bridge_cross_anchor_fill`](../../panzk/crates/panzk-zkvm/src/layerless_bridge.rs)
+* Native [`bridge_cross_anchor_fill`](../../panzk/crates/panzk-vm/src/layerless_bridge.rs)
   checks traded amount and a shared bus witness, producing a native turn,
   Solana Pool5 flash arguments and optionally a prefix outbox proof.
-  [`verify_sheetpan_tip`](../../panzk/crates/panzk-zkvm/src/spined.rs)
+  [`verify_sheetpan_tip`](../../panzk/crates/panzk-vm/src/spined.rs)
   checks a native checkpoint against a cursor and nullifier state. Neither
   establishes inclusion of EVM logs. The EVM fixture uses hashes of
   `link.lo` and `link.hi` as placeholders for the shared commitment.

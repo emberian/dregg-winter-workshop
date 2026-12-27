@@ -9,8 +9,8 @@ records a signal. Both local callback amounts are zero. The first
 reference experiment debited a local reserve and paid a local caller.
 That would duplicate an external payment. The integrated path removed it.
 
-[Host](../../panzk/crates/panzk-zkvm/src/lair/continuation.rs) ·
-[Decisions](../../panzk/crates/panzk-zkvm/src/lair/continuation/decision.rs) ·
+[Host](../../panzk/crates/panzk-vm/src/lair/continuation.rs) ·
+[Decisions](../../panzk/crates/panzk-vm/src/lair/continuation/decision.rs) ·
 [Process and bank test](../../dreggference/crates/dreggference-sdk/tests/personal_continuation.rs) ·
 [Runner](../../scripts/check-personal-continuation)
 

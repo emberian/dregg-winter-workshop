@@ -9,7 +9,7 @@ to an invariant, so the receiver need not replay it.
 
 ## Receiver contract
 
-The [Rust consumer](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs)
+The [Rust consumer](../../panzk/crates/panzk-vm/src/fp_checkpoint.rs)
 chooses a registration and holds its current pin independently of the
 checkpoint image. A 68-byte image encodes the 36-byte statement head
 and a 32-byte application root. At genesis the head bytes are zero.

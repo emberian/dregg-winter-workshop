@@ -1,8 +1,8 @@
 # What does the RV64 prover actually execute?
 
-RV64 is a guest of [SemVM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs).
+RV64 is a guest of [SemVM](../../panzk/crates/panzk-vm/src/sem_vm.rs).
 The [Lean program](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean)
-compiles a ten-region book. The [Rust wrapper](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs)
+compiles a ten-region book. The [Rust wrapper](../../panzk/crates/panzk-vm/src/rv64im_gpt.rs)
 loads that book, constructs witnesses and checks a bundle of three proofs.
 The interpreter and a static compiler experiment share the same backend.
 

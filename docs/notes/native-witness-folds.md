@@ -16,7 +16,7 @@ builds keep the Rust implementation and do not invoke Lean.
 
 Each topological pass owns one output ByteArray and borrows previously
 written rows for child lookups. The compiler consumes the array at each
-write. [The bridge](../../panzk/crates/panzk-zkvm/src/zolean/bridge.c)
+write. [The bridge](../../panzk/crates/panzk-vm/src/zolean/bridge.c)
 counts writes requiring copy-on-write. Tests require zero such events.
 Packing the inputs, transferring arrays at the boundary, allocating
 temporary digests and reconstructing Rust records still cost time.
@@ -106,7 +106,7 @@ same family. Six squarings reach 64, when the function is constant.
 The constant is the unique fixed point because the original function
 commutes with its iterates. [Feedback](../../panzk/lean/PanZk/Native/Feedback.lean)
 proves this and the three row equivalences over all 64-bit words.
-The [Rust evaluator](../../panzk/crates/panzk-zkvm/src/simd_jit.rs)
+The [Rust evaluator](../../panzk/crates/panzk-vm/src/simd_jit.rs)
 implements the six rounds. Packed 32-bit lanes and general recurrences
 retain their own solvers. The theorem covers the algebra. It does not
 verify the Rust compiler, row classification or FFI.

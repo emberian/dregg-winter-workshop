@@ -14,7 +14,7 @@ distinct indices. This run used 0 and 7.
 
 Each projection applies a different selector to the same bundle. Both
 use exactly one local axiom. The join uses two local axioms. The three
-conditional proofs use the existing [HOL rules](../../panzk/crates/panzk-zkvm/src/zkhol/bundle.rs).
+conditional proofs use the existing [HOL rules](../../panzk/crates/panzk-vm/src/zkhol/bundle.rs).
 A consumer needs the four receipts and the requested indices. It runs
 neither the selector derivations nor the original prime article.
 

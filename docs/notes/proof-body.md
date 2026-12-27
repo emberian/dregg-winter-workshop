@@ -90,7 +90,7 @@ sound checker. The numeric names in this example are local to one plan.
 They provide no authentication, global uniqueness or freshness.
 
 This screen neither installs code nor consumes effects. The
-[Lair ratchet](../../panzk/crates/panzk-zkvm/src/lair.rs) still needs
+[Lair ratchet](../../panzk/crates/panzk-vm/src/lair.rs) still needs
 the authoritative current class, authenticated call, actual table and
 layout, certificate and measured cost. [Pending handlers](live-agent-upgrade.md)
 and one-use settlement remain host obligations. The example supplies
@@ -109,8 +109,8 @@ LEAN_PATH="$PWD/.lake/build/lib/lean:$PWD/../../dsig-v2/lean/.lake/build/lib/lea
 
 ## What happens when the payout cannot be signed?
 
-The host now [stages the bounty](../../panzk/crates/panzk-zkvm/src/lair.rs)
-and uses the [Bushel precommit hook](../../panzk/crates/panzk-zkvm/src/bushel_host.rs)
+The host now [stages the bounty](../../panzk/crates/panzk-vm/src/lair.rs)
+and uses the [Bushel precommit hook](../../panzk/crates/panzk-vm/src/bushel_host.rs)
 to check the accepted measure and sign at the last fallible point. An
 ordinary refusal enters the journal and never asks for a signature.
 A signing error aborts before installing the class or consuming rights.

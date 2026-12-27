@@ -1,6 +1,6 @@
 # Bounded SemVM calls in a Sheetpan transition
 
-[CallRelation](../../panzk/crates/panzk-zkvm/src/word_ivc/calls.rs)
+[CallRelation](../../panzk/crates/panzk-vm/src/word_ivc/calls.rs)
 lowers one invocation of a SemVM region to a flat WordSystem. Each
 potential activation has its own copy of the emitted region equations.
 Sheetpan can verify this relation inside its recursive step. The verifier

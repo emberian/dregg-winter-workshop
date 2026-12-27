@@ -46,7 +46,7 @@ The test payload uses a fixed domain, program, genesis, tier and
 alter the request port. Each of the 48 bus changes leaves that projection
 unchanged. All 376 changes alter the ABI and intent. The independent
 TurboSHAKE implementation matches a frozen result from
-[AsyncPowercallRequest::request_port_commit48](../../panzk/crates/panzk-zkvm/src/anchor_powercall.rs)
+[AsyncPowercallRequest::request_port_commit48](../../panzk/crates/panzk-vm/src/anchor_powercall.rs)
 for test SoonId 7, zero local assets and local expiry era 15.
 The test payload omits deployment and spending policy and uses public salt.
 It cannot stand in for an original authorization. A real producer must
