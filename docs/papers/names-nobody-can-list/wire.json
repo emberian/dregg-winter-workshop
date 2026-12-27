@@ -1,0 +1,95 @@
+{
+  "base": "89cf033909319f290244696f72f4849efff5d253",
+  "naming_changes": "cedefd69dde59eee04d7bee80ad7c7c29e789c96",
+  "command": "python3 docs/papers/names-nobody-can-list/measure.py --smoke --cpu 0",
+  "host": "dregg-burst-7",
+  "profile": "measure",
+  "opt_level": 3,
+  "debug_assertions": false,
+  "rustc": "1.99.1",
+  "run_count": 1,
+  "quiet_runs": 0,
+  "notes": [
+    "Byte counts from one optimized run. Host load exceeded the timing limit.",
+    "TOPRF evaluates alice in GLOBAL with seats 0 and 1 of 3. The three requests use separate tickets.",
+    "Claim uses two releases out of three seats. Recovery uses guardians 0 and 2 of a two-of-three policy.",
+    "Lookup uses one ShieldedPay slot per record. Each size covers one hit and one miss with one registration.",
+    "The private query body omits the evaluation key. Its reader still processes the full descriptor.",
+    "The separate public opening reveals the lookup key. Verification uses the jointly certified account and root.",
+    "Counts exclude transport framing. The claim and release field sums use unframed widths."
+  ],
+  "bytes": {
+    "directory_function_lookup": {
+      "toprf.params": 98330,
+      "toprf.request_proof": [
+        296056,
+        296112,
+        296960
+      ],
+      "toprf.ticket": 9963,
+      "toprf.request": [
+        330647,
+        330703,
+        331551
+      ],
+      "toprf.share": 53514,
+      "toprf.name_key": 50
+    },
+    "claim_send_and_release": {
+      "send.ciphertext_3_seats": 3560,
+      "send.anchor": 64,
+      "send.anchor_fields_unpacked": 163,
+      "claim.proof": 108328,
+      "claim.notary_signature": 3309,
+      "claim.request_sum_of_fields": 113496,
+      "release.sealed_body": 146,
+      "release.packet_without_request_fields": 5147,
+      "release.packet_sum_of_fields": 6838
+    },
+    "recovery_proof": {
+      "recovery.one_guardian_release": 274,
+      "recovery.proof": 224392
+    },
+    "detection_flag": {
+      "detection.flag": 8217,
+      "detection.public_key": 32813,
+      "detection.server_key": 75
+    },
+    "lookup_among_1000": {
+      "lookup.record_header": 340,
+      "lookup.record_sidecar": 192,
+      "short.account": 397,
+      "short.root": 189,
+      "short.hit_opening": 3840,
+      "short.miss_opening": 1708,
+      "lookup.descriptor": 540610,
+      "lookup.registration": 3207168,
+      "lookup.request": 26021,
+      "lookup.reply": 18612
+    },
+    "lookup_among_100000": {
+      "lookup.record_header": 340,
+      "lookup.record_sidecar": 192,
+      "short.account": 397,
+      "short.root": 189,
+      "short.hit_opening": 3840,
+      "short.miss_opening": 1708,
+      "lookup.descriptor": 54000610,
+      "lookup.registration": 3207168,
+      "lookup.request": 2417666,
+      "lookup.reply": 23977
+    }
+  },
+  "empirical_foreign_rates_and_local_intersection": {
+    "wallets": 256,
+    "flags_per_wallet": 4096,
+    "trials": 1048576,
+    "mirror_hits": [
+      130509,
+      131553,
+      131495,
+      131677
+    ],
+    "intersection": 257
+  }
+}
