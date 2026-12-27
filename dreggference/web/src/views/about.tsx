@@ -75,7 +75,7 @@ export function About(p: { chain: Chain }) {
         <details class="chapter">
           <summary>What if batches stop settling?</summary>
           <p>After the waiting period, anyone can freeze the vault permanently.<Show when={vault()?.wind_slots_left != null && !vault()?.frozen}> The node reports {some(vault()!.wind_slots_left!, "slot")} left if nothing settles.</Show> To recover a balance you need your account record and its path under the last settled root. The root alone is insufficient.</p>
-          <p>The browser wallet can’t submit a frozen-vault exit. Check your <a href="#/you/keys">recovery options</a> before you deposit. The command-line tool supports recovery codes, but has no passkey exit. Funds in pools, order books, markets, agents and bounty contracts must return to a key account while batches still settle. <a href="#/docs/architecture/what-you-keep-when-everybody-is-gone">Recovery by account type</a></p>
+          <p>Your account, private notes and unclaimed payment links can leave from <a href="#/you/escape">Frozen exit</a> on the site where you made the wallet, with its passkey or its recovery code. The command-line tool takes the recovery code. Older vaults pay fewer kinds of balance. Check your <a href="#/you/keys">recovery options</a> before you deposit. Funds in pools, order books, markets, agents and bounty contracts must return to a key account while batches still settle. <a href="#/docs/architecture/what-you-keep-when-everybody-is-gone">Recovery by account type</a></p>
         </details>
         <details class="chapter">
           <summary>What has been proved in Lean?</summary>
