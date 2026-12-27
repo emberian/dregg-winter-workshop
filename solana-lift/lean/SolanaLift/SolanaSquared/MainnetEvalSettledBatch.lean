@@ -39,8 +39,8 @@ structure SettleOnce (day : Runtime) (K : List UInt8 → Nat → UInt64) (Q : As
   /-- The vault is the program's, by owner, length and tag. -/
   isVault : IsVault g (D + l) (A 1)
   roots : SettledRoots g m A
-  /-- The vault's pin is the hash of the verifier's program, the circuit's name and the statement's first four words. -/
-  pin : ∀ j, j < 4 → wd g (A 1 + (aData + v3VkHash + 8 * j)) = some (K (receiptKeyBytes g (A 2)) j)
+  /-- The stored pin authenticates this verifier, circuit and vault directly or by three SSQVKS03 nodes. -/
+  pin : ApprovedKey K g A
   committee : Committee K g m A D l
   inbox : InboxNamed g A D l
   /-- The batch's number and the cursor go forward; what the receipt sets aside for exits leaves the reserve and stays in the vault. -/

@@ -1661,6 +1661,56 @@ pub fn settle_vk_hash_v3(
     h.keccak256_slices(&[SETTLE_VK_TAG_V3, decider_program, circuit_or_key_id, vault_key])
 }
 
+/// A settlement key is indivisible: an approved circuit cannot be moved to a different owner.
+pub type SettleKeyV3 = (Digest, Digest);
+pub const MAX_SETTLE_KEYS_V3: usize = 8;
+pub const SETTLE_SET_TAG_V3: &[u8; 8] = b"SSQVKS03";
+
+/// Membership in a one- or eight-leaf tree. Repeat the final live leaf for padding.
+/// This keeps every opening the same size except the original singleton (no suffix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettlePinV3 {
+    pub root: Digest,
+    path: Option<(u64, [Digest; 3])>,
+}
+
+impl SettlePinV3 {
+    pub fn new(h: &impl Keccak256Oracle, vault: &Digest, keys: &[SettleKeyV3], selected: SettleKeyV3) -> Option<Self> {
+        if keys.is_empty() || keys.len() > MAX_SETTLE_KEYS_V3 || keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key)) {
+            return None;
+        }
+        let index = keys.iter().position(|key| *key == selected)?;
+        let mut level = [[0; 32]; MAX_SETTLE_KEYS_V3];
+        for (dst, (program, circuit)) in level.iter_mut().zip(keys) {
+            *dst = settle_vk_hash_v3(h, program, circuit, vault);
+        }
+        if keys.len() == 1 {
+            return Some(Self { root: level[0], path: None });
+        }
+        let last = level[keys.len() - 1];
+        level[keys.len()..].fill(last);
+        let mut siblings = [[0; 32]; 3];
+        for (depth, sibling) in siblings.iter_mut().enumerate() {
+            *sibling = level[(index >> depth) ^ 1];
+            for i in 0..(MAX_SETTLE_KEYS_V3 >> (depth + 1)) {
+                level[i] = h.keccak256_slices(&[SETTLE_SET_TAG_V3, &level[2*i], &level[2*i+1]]);
+            }
+        }
+        Some(Self { root: level[0], path: Some((index as u64, siblings)) })
+    }
+
+    /// The rotation, if any, retains its original offsets. The path ends immediately before the program ID.
+    #[cfg(feature = "std")]
+    pub fn encode(&self, rotation: Option<(Digest, Digest)>) -> alloc::vec::Vec<u8> {
+        let mut data = encode_settle_v3(rotation);
+        if let Some((index, siblings)) = &self.path {
+            data.extend_from_slice(&index.to_le_bytes());
+            data.extend_from_slice(siblings.as_flattened());
+        }
+        data
+    }
+}
+
 /// `escape_vk_hash = Keccak256(b"SSQEVK01" || decider_program (32) || circuit_or_key_id (32) || vault_key (32))`.
 pub fn escape_vk_hash_v3(
     h: &impl Keccak256Oracle,
@@ -2287,6 +2337,42 @@ pub fn stake_slash_equivocation_v3_accounts(
 mod tests {
     use super::*;
     use crate::keccak::HostKeccak256 as H;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn clean_settle_pin_authenticates_each_pair_and_vault() {
+        let vault = [42; 32];
+        let keys: [SettleKeyV3; 9] = core::array::from_fn(|i| ([i as u8 + 1; 32], [i as u8 + 10; 32]));
+        let pin = |keys: &[SettleKeyV3], selected| SettlePinV3::new(&H, &vault, keys, selected);
+        assert!(pin(&[], keys[0]).is_none());
+        assert!(pin(&keys, keys[0]).is_none());
+        assert!(pin(&[keys[0]; 2], keys[0]).is_none());
+        assert!(pin(&keys[..2], (keys[0].0, keys[1].1)).is_none());
+        for k in 1..=8 {
+            let keys = &keys[..k];
+            let root = pin(keys, keys[0]).unwrap().root;
+            assert_ne!(root, SettlePinV3::new(&H, &[43; 32], keys, keys[0]).unwrap().root);
+            for (i, &(program, circuit)) in keys.iter().enumerate() {
+                let path = pin(keys, keys[i]).unwrap();
+                assert_eq!(path.root, root);
+                for rotation in [None, Some(([5; 32], [6; 32]))] {
+                    let data = path.encode(rotation);
+                    let prefix = encode_settle_v3(rotation);
+                    let suffix = data.strip_prefix(prefix.as_slice()).unwrap();
+                    assert_eq!(suffix.len(), if k == 1 { 0 } else { 104 });
+                    let mut node = settle_vk_hash_v3(&H, &program, &circuit, &vault);
+                    if k != 1 {
+                        assert_eq!(suffix[..8], (i as u64).to_le_bytes());
+                        for (j, sibling) in suffix[8..].chunks_exact(32).enumerate() {
+                            let (l, r) = if i & (1 << j) == 0 { (node.as_slice(), sibling) } else { (sibling, node.as_slice()) };
+                            node = H.keccak256_slices(&[b"SSQVKS03", l, r]);
+                        }
+                    }
+                    assert_eq!(node, root);
+                }
+            }
+        }
+    }
 
     /// Lean `tooth_fixed_count_split_quorum`, `twoThirdsRule_sound`.
     #[test]

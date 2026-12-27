@@ -12,10 +12,10 @@ A receipt names a committee at bytes 312 to 344 of its data and a successor at 2
 `settled_committee`: of every successful run of the handler,
 
 * the named committee is the one the vault holds, or it is zero (the branch of the force window);
-* where the receipt carries no successor, the instruction is one byte and the vault keeps its
+* where the receipt carries no successor, the instruction prefix is one byte and the vault keeps its
   committee, its key and its epoch;
 * where it carries one, the receipt names a committee, so the vault's (a settlement of the force
-  window hands nothing over), the instruction is 65 bytes, its bytes 1 to 33 are not zero, the receipt's
+  window hands nothing over), the instruction prefix is 65 bytes, its bytes 1 to 33 are not zero, the receipt's
   32 bytes are the hash of `SSQROT01` and the 64 bytes of the instruction, the vault's committee
   and key are those 64 bytes after the run, and its epoch is one more and did not wrap.
 
@@ -50,7 +50,7 @@ def rotationBytes (g : GuestMem) (D : Nat) : List UInt8 :=
 /-- The receipt carries no successor: the vault keeps what it has. -/
 structure Stays (g m : GuestMem) (A : Nat → Nat) (l : Nat) : Prop where
   silent : Zero32 g (A 2) (aData + 232)
-  short : l = 1
+  short : l = 1 ∨ l = 1 + vkPathLen
   committee : Same32 g (A 1) (aData + v3CommitteeRoot) m (A 1) (aData + v3CommitteeRoot)
   key : Same32 g (A 1) (aData + v3EpochEncKey) m (A 1) (aData + v3EpochEncKey)
   epoch : ∃ e, wd g (A 1 + (aData + v3Epoch)) = some e ∧ wd m (A 1 + (aData + v3Epoch)) = some e
@@ -60,7 +60,7 @@ structure Rotates (K : List UInt8 → Nat → UInt64) (g m : GuestMem) (A : Nat 
   named : Some32 g (A 2) (aData + 232)
   /-- The receipt names a committee: it is not one of the force window. -/
   seated : Some32 g (A 2) (aData + 312)
-  long : l = settleRotIxLen
+  long : l = settleRotIxLen ∨ l = settleRotIxLen + vkPathLen
   committee : Same32 g D 1 m (A 1) (aData + v3CommitteeRoot)
   key : Same32 g D 33 m (A 1) (aData + v3EpochEncKey)
   nonzero : Some32 g D 1
@@ -79,7 +79,7 @@ namespace Handover
 /-- The receipt's successor is zero. -/
 def silent : Test := eq (any32 (acct 2) (aData + 232)) 0
 
-def keep : Stm := must 327 (eq ixl 1)
+def keep : Stm := settleLength 327 1
 
 def slicesRot : List (E × E) := [(lit (nameAt 0), 8), (ixd + lit 1, 32), (ixd + lit 33, 32)]
 
@@ -89,7 +89,7 @@ def sliceWords (D : Nat) : List (UInt64 × UInt64) :=
 /-- The branch that installs a successor. -/
 def install : Stm := .all [
   must 338 (ne (any32 (acct 2) (aData + 312)) 0),
-  must 328 (eq ixl (lit settleRotIxLen)),
+  settleLength 328 settleRotIxLen,
   must 329 (ne (vf (acct 1) v3Epoch) (.lit 0xffffffffffffffff)),
   nonzero 330 32 ixd 1,
   putName 0 "SSQROT01",
@@ -257,8 +257,32 @@ theorem all_cons {fs : List Stm} {a : Stm} {k : List Stm} {x y z : GuestMem} (hk
 
 theorem remaining_some : remaining ≠ [] := by decide +kernel
 
+theorem need_same {fs : List Stm} {r : Nat} : ∀ {ts : List Test} {x y : GuestMem},
+    (need r ts).eval S fs (n + 1) d x = .ok y → y = x
+  | [], _, _, h => by cases h
+  | t :: ts, x, y, h => by
+    change (match t.val x with | none => Res.no | some true => .ok x | some false => (need r ts).eval S fs (n + 1) d x) = _ at h
+    split at h
+    · cases h
+    · cases h; rfl
+    · exact need_same h
+
+theorem length_ok {code base : Nat} {x y : GuestMem}
+    (h : (settleLength code base).eval S statements (n + 1) d x = .ok y) :
+    (ixl.val x = some (.ofNat base) ∨ ixl.val x = some (.ofNat (base + vkPathLen))) ∧ y = x := by
+  refine ⟨?_, need_same h⟩
+  obtain ⟨t, ht, v⟩ := need_held h
+  rcases List.mem_cons.mp ht with rfl | ht
+  · obtain ⟨_, a, b⟩ := eq_held v
+    cases b
+    exact .inl a
+  · cases List.mem_singleton.mp ht
+    obtain ⟨_, a, b⟩ := eq_held v
+    cases b
+    exact .inr a
+
 theorem branch (r : writes.eval S statements (n + 1) d u = .ok m) :
-    (silent.val u = some true ∧ ixl.val u = some (.ofNat 1) ∧ (Stm.all remaining).eval S statements (n + 1) d u = .ok m) ∨
+    (silent.val u = some true ∧ (ixl.val u = some (.ofNat 1) ∨ ixl.val u = some (.ofNat (1 + vkPathLen))) ∧ (Stm.all remaining).eval S statements (n + 1) d u = .ok m) ∨
     (silent.val u = some false ∧ (Stm.all (install :: remaining)).eval S statements (n + 1) d u = .ok m) := by
   rw [writes_eq] at r
   obtain ⟨y, hx, hr⟩ := all_cut (a := Stm.ite silent keep install) (l := remaining) remaining_some r
@@ -269,11 +293,9 @@ theorem branch (r : writes.eval S statements (n + 1) d u = .ok m) :
   split at hx
   · cases hx
   · rename_i t
-    obtain ⟨one, back⟩ := must_ok hx
+    obtain ⟨one, back⟩ := length_ok hx
     rw [back] at hr
-    obtain ⟨x, h1, h2⟩ := eq_held one
-    cases h2
-    exact .inl ⟨t, h1, hr⟩
+    exact .inl ⟨t, one, hr⟩
   · rename_i t
     exact .inr ⟨t, all_cons remaining_some hx hr⟩
 
@@ -287,15 +309,7 @@ theorem must_next {fs : List Stm} {r : Nat} {t : Test} {b : Stm} {k : List Stm} 
   rw [back] at h2
   exact ⟨held, h2⟩
 
-theorem need_same {fs : List Stm} {r : Nat} : ∀ {ts : List Test} {x y : GuestMem},
-    (need r ts).eval S fs (n + 1) d x = .ok y → y = x
-  | [], _, _, h => by cases h
-  | t :: ts, x, y, h => by
-    change (match t.val x with | none => Res.no | some true => .ok x | some false => (need r ts).eval S fs (n + 1) d x) = _ at h
-    split at h
-    · cases h
-    · cases h; rfl
-    · exact need_same h
+
 
 theorem slice_words {w : GuestMem} (P : Points u dataAt (.ofNat D)) (F : Flat u) (f : Found u w)
     (j : Nat) (x : E × E) (y : UInt64 × UInt64)
@@ -315,7 +329,7 @@ theorem slice_words {w : GuestMem} (P : Points u dataAt (.ofNat D)) (F : Flat u)
 theorem installed (T : Tidy S) (H : Hashes S K) (B : Began u u 7 A L D l)
     (e : install.eval S statements (n + 1) d u = .ok m) :
     Some32 u (A 2) (aData + 312) ∧
-    l = settleRotIxLen ∧
+    (l = settleRotIxLen ∨ l = settleRotIxLen + vkPathLen) ∧
     (∃ x, wd u (A 1 + (aData + v3Epoch)) = some x ∧ x ≠ 0xffffffffffffffff) ∧
     Some32 u D 1 ∧
     ∀ j, j < 4 → wd u (A 2 + (aData + 232 + 8 * j)) = some (K (rotationBytes u D) j) := by
@@ -327,7 +341,9 @@ theorem installed (T : Tidy S) (H : Hashes S K) (B : Began u u 7 A L D l)
   have hi := B.walked.high
   unfold install at e
   obtain ⟨seated, e⟩ := must_next e
-  obtain ⟨len, e⟩ := must_next e
+  obtain ⟨_, lenCheck, e⟩ := all_ok e
+  obtain ⟨len, back⟩ := length_ok lenCheck
+  rw [back] at e
   obtain ⟨below, e⟩ := must_next e
   obtain ⟨m₃, e₃, e⟩ := all_ok e
   have nz := nonzero_held e₃
@@ -360,9 +376,7 @@ theorem installed (T : Tidy S) (H : Hashes S K) (B : Began u u 7 A L D l)
   · obtain ⟨x, y, hx, hy, ne⟩ := ne_held seated
     cases hy
     exact any32_some p (by decide) hx ne
-  · obtain ⟨x, h1, h2⟩ := eq_held len
-    cases h2
-    exact len_is B.walked h1 (by decide)
+  · exact len.imp (fun h => len_is B.walked h (by decide)) (fun h => len_is B.walked h (by decide))
   · obtain ⟨x, y, hx, hy, ne⟩ := ne_held below
     cases hy
     rw [vf, w8, acct, v.ld, ofNat_off _ (by decide)] at hx
@@ -558,7 +572,7 @@ theorem settled_committee {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 
     obtain ⟨words, epoch⟩ := Bool.and_eq_true_iff.mp ok
     have word := fun j (hj : j < 4) =>
       Bool.and_eq_true_iff.mp (List.all_eq_true.mp words j (List.mem_range.2 hj))
-    refine ⟨fun j hj => ?_, len_is Bu.walked one (by decide), fun j hj => ?_, fun j hj => ?_, ?_⟩
+    refine ⟨fun j hj => ?_, one.imp (fun h => len_is Bu.walked h (by decide)) (fun h => len_is Bu.walked h (by decide)), fun j hj => ?_, fun j hj => ?_, ?_⟩
     · rw [← k 2 (by decide) _ (by omega)]
       exact z j hj
     · obtain ⟨x, hg, hu⟩ := vw (aData + v3CommitteeRoot + 8 * j) (by simp only [aData, v3CommitteeRoot, v3BatchSeq]; omega)
@@ -580,7 +594,7 @@ theorem settled_committee {S : Runtime} {K : List UInt8 → Nat → UInt64} {g0 
     have word := fun j (hj : j < 4) =>
       Bool.and_eq_true_iff.mp (List.all_eq_true.mp words j (List.mem_range.2 hj))
     have ix := ix_reads T.tidy B h
-    have l65 : l = 65 := long
+    have l65 : 65 ≤ l := by unfold settleRotIxLen at long; omega
     have pre : rotationBytes u D = rotationBytes g D := by
       unfold rotationBytes
       rw [Found.bytes f (a := .ofNat (D + 1)) (n := 32) ⟨by rw [lit_toNat (by omega)]; omega, by rw [lit_toNat (by omega)]; omega⟩,

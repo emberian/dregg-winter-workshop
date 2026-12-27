@@ -12,7 +12,7 @@ Implements the 7-opcode non-reentrant Solana² L1 custody vault (`[1, 2, 3, 4, 5
    `InboxRecord` PDA (`[b"SSQINBOX", vault, seq_le8]`) of an amount below `2^62`, auto-initializing the canonical reserve ATA
    `[b"SSQRESRV", vault, mint]` on first deposit and recording only the spendable reserve delta after any Token-2022 withheld fee.
 3. `OP_SETTLE (3)` — Verifies an external `>= 448`-byte `VerifiedReceipt` (`status == 2`,
-   `owner == vault.decider_program`, `vk == vault.vk_hash`), monotonic non-suicidal `l1_ref_slot`
+   owner and circuit approved under `vault.vk_hash`), monotonic non-suicidal `l1_ref_slot`
    (`last_l1_ref_slot <= l1_ref_slot <= Clock::slot` and `< next_record.posted_slot + lag_slots`),
    Stage-2 `force_window` permissionless self-propose (`proved_committee_root == [0; 32]`), optional
    `SSQROT01` committee/epoch-key rotation (only of a settlement that names the vault's committee), and creates
@@ -519,6 +519,27 @@ def checkInboxRecordAt (r : Nat) (v recAcct : E) (seqSlot : Nat) : Stm := .all [
   findPda [(lit (nameAt 0), 8), (v + lit aKey, 32), (lit seqSlot, 8)],
   isPda r recAcct]
 
+/-- The optional suffix is a little-endian index, then three siblings, leaf first.
+The walk points `pid` at the first byte after the instruction. The old 1/65-byte
+messages still authorize only the original verifier. -/
+def vkPathLen : Nat := 104
+
+def vkSibling (j : Nat) : E := pid - lit (96 - 32 * j)
+def vkIndex : E := w8 (pid - lit vkPathLen) 0
+
+def vkNode (j : Nat) : Stm :=
+  let digest := lit cDigest1
+  let sib := vkSibling j
+  let combine (a b : E) := hash digest [(lit (nameAt 0), 8), (a, 32), (b, 32)]
+  .ite (eq (.bin .and vkIndex (lit (2 ^ j))) 0) (combine digest sib) (combine sib digest)
+
+def vkPath : Stm := .ite (lt ixl (lit vkPathLen))
+  (same 305 32 (acct 2) (acct 1) aOwner (aData + v3Decider))
+  (.all [must 339 (lt vkIndex 8), putName 0 "SSQVKS03", vkNode 0, vkNode 1, vkNode 2])
+
+def settleLength (r base : Nat) : Stm :=
+  need r [eq ixl (lit base), eq ixl (lit (base + vkPathLen))]
+
 def settle : Stm :=
   let payer := acct 0
   let v := acct 1
@@ -526,18 +547,18 @@ def settle : Stm :=
   let ob := acct 3
   .all [
     must 300 (eq (at_ countAt) 7),
-    need 301 [eq ixl 1, eq ixl (lit settleRotIxLen)],
+    need 301 [eq ixl 1, eq ixl (lit settleRotIxLen), eq ixl (lit (1 + vkPathLen)), eq ixl (lit (settleRotIxLen + vkPathLen))],
     signer 302 payer,
     isSystem 303 (acct 4),
     isLiveCleanVault v,
     must 304 (ne (vf v v3BatchSeq) (.lit 0xffffffffffffffff)),
-    -- Verify external `VerifiedReceipt` (`len >= 448`, `owner == vault.decider_program`, `status == 2`, 56 guard zero bytes).
-    same 305 32 rcpt v aOwner (aData + v3Decider),
+    -- Verify external `VerifiedReceipt` (`len >= 448`, owner included in the leaf, `status == 2`, 56 guard zero bytes).
     must 306 (.mk .ge (w8 rcpt aLen) (lit receiptMinLen)),
     must 307 (eq (w8 rcpt aData) 2),
     allZero 308 56 rcpt (aData + 392),
     putName 0 "SSQVVK01",
     hash (lit cDigest1) [(lit (nameAt 0), 8), (rcpt + lit aOwner, 32), (rcpt + lit (aData + 8), 32), (rcpt + lit (aData + 136), 32)],
+    vkPath,
     same 309 32 (lit cDigest1) v 0 (aData + v3VkHash),
     same 310 32 rcpt v (aData + 136) aKey,
     same 311 32 rcpt v (aData + 168) (aData + v3StateRoot),
@@ -583,11 +604,11 @@ def settle : Stm :=
       must 326 (lt (at_ cRefSlot) (w8 (acct 6) (aData + inPostedSlot) + vf v v3LagSlots))],
     -- Optional epoch / committee rotation (`rcpt[232..264)`).
     .ite (eq (any32 rcpt (aData + 232)) 0)
-      (must 327 (eq ixl 1))
+      (settleLength 327 1)
       (.all [
         -- Only a settlement that names the vault's committee hands over: one of the force window names none.
         must 338 (ne (any32 rcpt (aData + 312)) 0),
-        must 328 (eq ixl (lit settleRotIxLen)),
+        settleLength 328 settleRotIxLen,
         must 329 (ne (vf v v3Epoch) (.lit 0xffffffffffffffff)),
         nonzero 330 32 ixd 1,
         putName 0 "SSQROT01",

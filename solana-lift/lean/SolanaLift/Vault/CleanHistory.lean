@@ -34,7 +34,8 @@ theorem wordsAt_like {x y : Acc} (same : x.Like y) {o : Nat} (size : o + 32 ≤ 
   rw [← Nat.add_assoc aData o] at eq
   rw [eq]
 
-/-- The receipt owner is the decider named in the vault. Both roots
+/-- A singleton checks the decider field directly. For a set, the pin in Transition binds
+the actual owner and circuit to the stored root. Both roots
 are read from the same receipt, including on an outbox creation. -/
 structure Settlement (I : Dg) (r : Past_) (vault receipt : Dg) : Prop where
   owned : (r.before vault).own I
@@ -43,7 +44,7 @@ structure Settlement (I : Dg) (r : Past_) (vault receipt : Dg) : Prop where
   lengthAfter : (r.after vault).len = vaultV3Len
   size : receiptMinLen ≤ (r.before receipt).len
   checked : (r.before receipt).w 0 = some 2
-  owner : ∀ j, j < 4 → (r.before receipt).hw (aOwner + 8*j) =
+  owner : ∀ u, Walks r.runtime r.input u → (wd u lenAt).getD 0 < UInt64.ofNat vkPathLen → ∀ j, j < 4 → (r.before receipt).hw (aOwner + 8*j) =
     (r.before vault).w (v3Decider + 8*j)
   pre : wordsAt (r.before receipt) 168 = wordsAt (r.before vault) v3StateRoot
   post : wordsAt (r.after vault) v3StateRoot = wordsAt (r.before receipt) 200
@@ -61,7 +62,7 @@ section
 variable {day : Runtime} {K : List UInt8 → Nat → UInt64} {I : Dg} {Vs : Dg → Prop}
   {Q : Asked} {r : Past_} {g m : GuestMem} {A : Nat → Nat} {D l : Nat}
 
-theorem settlement_of_turn
+theorem settlement_of_turn (F : Flat r.input) (walk : Walks r.runtime r.input g)
     (t : Turn day r.runtime K I Vs Q r.before r.after g m 7 A D l)
     (own : (r.before (keyOf_ g A 1)).own I)
     (live : (r.before (keyOf_ g A 1)).w 0 ≠ some 0)
@@ -73,14 +74,20 @@ theorem settlement_of_turn
   have v0 := wordsAt_like v (o := v3StateRoot) (by rw [lv]; decide)
   have a0 := wordsAt_like a (o := 168) (Nat.le_trans (by decide : 168 + 32 ≤ receiptMinLen) la)
   have a1 := wordsAt_like a (o := 200) (Nat.le_trans (by decide : 200 + 32 ≤ receiptMinLen) la)
-  refine ⟨own, live, lv, ?_, la, ?_, fun j hj => ?_, a0.symm.trans (h.matched.trans v0), ?_, ?_⟩
+  refine ⟨own, live, lv, ?_, la, ?_, fun u w short j hj => ?_, a0.symm.trans (h.matched.trans v0), ?_, ?_⟩
   · rw [t.after 1 (by decide)]; exact h.vaultLenAfter
   · rw [← a.data 0 (Nat.le_trans (by decide : 0 + 8 ≤ receiptMinLen) la)]
     exact h.status
   · rw [← a.owner j hj, ← v.data (v3Decider + 8*j) (by rw [lv]; unfold v3Decider vaultV3Len; omega)]
     unfold Acc.w dw
     rw [← Nat.add_assoc aData v3Decider]
-    exact h.owner j hj
+    obtain ⟨_, _, _, run, _, k, _⟩ := walk
+    obtain ⟨_, _, _, run', _, k', _⟩ := w
+    cases Stm.eval_one run run'
+    obtain ⟨_, _, _, _, _, before, _⟩ := walked F run
+    rw [k'.wd before.flat (p := lenAt) (by decide) (by decide),
+      ← k.wd before.flat (p := lenAt) (by decide) (by decide)] at short
+    exact h.owner short j hj
   · rw [t.after 1 (by decide)]
     exact h.stored.trans a1
   · rw [t.after 1 (by decide), ← v0]
@@ -99,7 +106,7 @@ def Transition (day : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked)
     Turn day r.runtime K I Vs Q r.before r.after g m c A D l ∧
     Dispatched r.runtime g m op ∧ Custody r.runtime g m op ∧ FinalWrites m op (A 1) ∧
     (op = opSettle → SettledRoots g m A ∧
-      (∀ j, j < 4 → wd g (A 1 + (aData + v3VkHash + 8 * j)) = some (K (receiptKeyBytes g (A 2)) j)) ∧
+      ApprovedKey K g A ∧
       Settlement I r (keyOf_ g A 1) (keyOf_ g A 2))
 
 theorem transition_of_run {out : Assembled} {h : SyscallHandler} {vm v : VmState} {k slot : Nat}
@@ -123,7 +130,7 @@ theorem transition_of_run {out : Assembled} {h : SyscallHandler} {vm v : VmState
   | settle e =>
     obtain ⟨rfl, roots⟩ := settled_roots host.tidy host.system B e
     exact ⟨roots, settled_vk host.tidy.tidy host.hashes B e,
-      settlement_of_turn (r := ⟨W, W', slot, S, vm.mem⟩) t owned live roots⟩
+      settlement_of_turn (r := ⟨W, W', slot, S, vm.mem⟩) F walk t owned live roots⟩
 
 /-- The later settlement checked that the account belongs to the program
 and bears the vault magic. This excludes zeroed allocations made between

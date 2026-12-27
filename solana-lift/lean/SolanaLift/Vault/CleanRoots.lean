@@ -30,7 +30,7 @@ structure SettledRoots (g m : GuestMem) (A : Nat → Nat) : Prop where
   receiptLen : receiptMinLen ≤ (Acc.mk g (A 2)).len
   vaultLenAfter : (Acc.mk m (A 1)).len = vaultV3Len
   status : wd g (A 2 + aData) = some 2
-  owner : ∀ j, j < 4 → wd g (A 2 + (aOwner + 8*j)) = wd g (A 1 + (aData + v3Decider + 8*j))
+  owner : (wd g lenAt).getD 0 < UInt64.ofNat vkPathLen → ∀ j, j < 4 → wd g (A 2 + (aOwner + 8*j)) = wd g (A 1 + (aData + v3Decider + 8*j))
   scope : ∀ j, j < 4 → wd g (A 2 + (aData + 136 + 8*j)) = wd g (A 1 + (aKey + 8*j))
   readable : ∀ j, j < 4 → ∃ pre post,
     wd g (A 2 + (aData + 168 + 8*j)) = some pre ∧ wd g (A 2 + (aData + 200 + 8*j)) = some post
@@ -195,7 +195,7 @@ theorem lengths (T : Tidy S) (F : Flat g) (w : Walked g 7 A L D l)
   simp only [Acc.len, Acc.hw, wd, hv, hr, Option.getD_some]
   exact ⟨rfl, ge⟩
 
-/-- Checks 305 and 310 compare the receipt's owner and vault fields. -/
+/-- Checks 310 and 311 compare the vault address and state root. -/
 theorem linked_words (T : Tidy S) (F : Flat g) (w : Walked g 7 A L D l)
     (h : checks.eval S statements (n + 1) d g = .ok u)
     {r a b : Nat} (ha : a < 32000) (hb : b < 32000)
@@ -351,8 +351,6 @@ theorem settled_roots {S : Runtime} {g0 g m : GuestMem} {A L : Nat → Nat} {n d
   subst c
   have eqs := linked_words T.tidy B.flat B.walked h (r := 311) (a := aData + 168) (b := aData + v3StateRoot)
     (by decide) (by decide) (by decide +kernel)
-  have own := linked_words T.tidy B.flat B.walked h (r := 305) (a := aOwner) (b := aData + v3Decider)
-    (by decide) (by decide) (by decide +kernel)
   have scope := linked_words T.tidy B.flat B.walked h (r := 310) (a := aData + 136) (b := aKey)
     (by decide) (by decide) (by decide +kernel)
   obtain ⟨status, readable⟩ := checked T.tidy B.flat B.walked h
@@ -394,8 +392,28 @@ theorem settled_roots {S : Runtime} {g0 g m : GuestMem} {A L : Nat → Nat} {n d
     intro j hj
     have := List.mem_range.1 hj
     rw [k 2 (by decide) _ (by simp only [aData]; omega)]
-  · intro j hj
-    obtain ⟨_, h1, h2⟩ := own j hj
+  · intro short j hj
+    obtain ⟨a, b, f, _, e⟩ := atoms_held T.tidy checks_quiet B.flat h (a := vkPath) (by decide +kernel)
+    have len : ixl.val a = wd g lenAt := by
+      rw [ixl, at_val]
+      exact f.load B.flat (a := .ofNat lenAt) (w := .b8) (by unfold Given; decide)
+    have yes : (lt ixl (lit vkPathLen)).val a = some true := by
+      rw [B.walked.long, Option.getD_some] at short
+      rw [B.walked.long] at len
+      show (ixl.val a).bind (fun x => some (evalJcc64 .lt x (.ofNat vkPathLen))) = _
+      rw [len, Option.bind_some]
+      simp [evalJcc64, short]
+    have cmp : (same 305 32 (acct 2) (acct 1) aOwner (aData + v3Decider)).eval S statements (n + 1) d a = .ok b := by
+      unfold vkPath at e
+      rw [Stm.eval, Stm.evalWith, yes] at e
+      exact e
+    have v := B.walked.acct_points (i := 1) (by decide)
+    have p := B.walked.acct_points (i := 2) (by decide)
+    obtain ⟨_, h1, h2⟩ := (same_words cmp).2 j hj
+    have oa : aOwner + 8*j < 32768 := by unfold aOwner; omega
+    have ob : aData + v3Decider + 8*j < 32768 := by unfold aData v3Decider; omega
+    rw [w8, acct, OrderFill.sees_val f B.flat (p.sees_ld .b8 oa), p.ld, ofNat_off _ oa] at h1
+    rw [w8, acct, OrderFill.sees_val f B.flat (v.sees_ld .b8 ob), v.ld, ofNat_off _ ob] at h2
     exact h1.trans h2.symm
   · intro j hj
     obtain ⟨_, h1, h2⟩ := scope j hj
