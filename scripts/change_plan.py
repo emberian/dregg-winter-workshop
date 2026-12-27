@@ -150,7 +150,9 @@ def rust(tree, directory, files, gates, notes):
                      (f == manifest or f.endswith('.rs')))
     cfg = tomllib.loads(src[manifest])
     package = cfg['package']['name']
-    crate = 'path:' + directory if any(g[1] == 'path:' + directory for g in gates) else package
+    # A crate that is a workspace of its own has no name in the root's.
+    alone = directory != '.' and 'workspace' in cfg
+    crate = 'path:' + directory if alone or any(g[1] == 'path:' + directory for g in gates) else package
     # Supply gate_census.walk with candidate blobs, including mod, #[path] and include!.
     class File(Path):
         def is_file(self):

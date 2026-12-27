@@ -253,6 +253,13 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(by[False]), {'tests::one', 'tests::four'})
         self.assertEqual(set(by[True]), {'tests::one', 'tests::by_proof::two', 'tests::three', 'tests::four'})
 
+    def test_a_workspace_of_its_own_is_named_by_its_path(self):
+        files = {'a/Cargo.toml': '[package]\nname="pkg"\n[workspace]\n', 'a/src/lib.rs': '',
+                 'b/Cargo.toml': '[package]\nname="other"\n', 'b/src/lib.rs': ''}
+        tree, _ = self.make(files)
+        self.assertEqual([j.args for j in plan(tree, self.base, {'a/src/lib.rs'})[0]], [('cargo', 'path:a', '--lib')])
+        self.assertEqual([j.args for j in plan(tree, self.base, {'b/src/lib.rs'})[0]], [('cargo', 'other', '--lib')])
+
     def test_ignored_tests_run_only_for_a_gate(self):
         files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '#[cfg(test)] mod tests;',
                  'a/src/tests.rs': '#[test]\nfn one() {}\n#[test]\n#[ignore]\nfn survey() {}\n#[test]\n#[ignore]\nfn asked() {}',
