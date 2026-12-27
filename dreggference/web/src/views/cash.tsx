@@ -3,6 +3,7 @@
 import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createResource, createSignal, on, onCleanup } from "solid-js";
 import { FlowSettlement } from "./flow_settlement";
 import type { Chain } from "../chain";
+import { flowProof } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
 import type { Cleared, ClearedFlow, NodeState } from "../../wallet-ext/src/node";
@@ -23,6 +24,10 @@ const feeOf = (pool: NonNullable<NodeState["pool"]> & { feeParts?: string }) => 
 type Way = "add" | "swap" | "limit" | "order" | "send" | "receive";
 const PRIVATE = [["swap", "Swap"], ["limit", "Limit order"]] as const;
 const BALANCE = [["receive", "Receive"], ["send", "Send to Solana"]] as const;
+
+export function privateOrders(chain: Chain) {
+  return !!chain.network()?.flow && (!chain.runs().proved || flowProof(chain.state()));
+}
 
 export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool" | "balance"; at: string }) {
   const { chain, session, kind } = p, proved = () => chain.network()?.oneTime === true;
@@ -58,6 +63,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
       const [here, m] = await Promise.all([session.accountKey(), chain.node().markets()]).catch(() => [undefined, null] as const);
       return here && m && !m.gives.to.includes(here) ? owner : undefined;
     });
+  const trade = () => privateOrders(chain);
   const notesURL = () => "#/markets/notes/" + base58(chain.state()!.of!.account);
   const publicURL = () => "#/markets/pool/" + base58(chain.state()!.of!.pool.slice(0, 64));
   return <div class="stage">
@@ -70,20 +76,20 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
       <Show when={bad(chain.light())}>{e => <p class="banner" role="alert">Could not verify the latest state. {e()} <a href="#/network/node">Check node</a></p>}</Show>
     </div>
     <section class="card" aria-label={kind === "balance" ? "Manage private notes" : kind === "pool" ? "Public order" : "Private order"}>
-      <Show when={ways.length > 1 && (kind === "balance" || !!chain.network()?.flow)}
+      <Show when={ways.length > 1 && (kind === "balance" || trade())}
         fallback={<h2>{kind === "notes" ? "Private orders" : "Public order"}</h2>}>
         <Tabs name={kind === "notes" ? "Order type" : "Private notes"} of={ways} value={way()} set={setWay} />
       </Show>
       <Show when={price() || kind === "balance"} fallback={<p class="empty">{pool() ? "This pool has no liquidity." : "This network has no pool."} <a href="#/markets">View markets</a></p>}>
         <Switch>
-          <Match when={kind === "notes" && !chain.network()?.flow}>
-            <p class="empty">Private orders are unavailable on {chain.network()?.name}.</p>
-            <Show when={!proved()} fallback={<a href="#/network/node">Choose another node</a>}>
+          <Match when={kind === "notes" && !trade()}>
+            <p class="empty">Private orders are unavailable on {chain.network()?.name}. <Show when={chain.network()?.flow}>This account needs an L1 proof for private swaps.</Show></p>
+            <Show when={!proved() && !chain.runs().proved} fallback={<a href="#/network/node">Choose another node</a>}>
               <a href={publicURL()}>Place a public order</a>
             </Show>
           </Match>
           <Match when={kind === "pool" && proved()}>
-            <p class="empty">This pool only takes private orders. <a href={notesURL()}>Open private swaps</a></p>
+            <p class="empty">This pool takes no public orders. <Show when={trade()}><a href={notesURL()}>Open private swaps</a></Show></p>
           </Match>
           <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
           <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
@@ -103,7 +109,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
         <Waits session={session} />
       </Show>
       <Show when={kind === "balance"}>
-        <Show when={chain.network()?.flow}><p><a href={notesURL()}>Trade with private notes</a></p></Show>
+        <Show when={trade()}><p><a href={notesURL()}>Trade with private notes</a></p></Show>
       <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes">
         <Discovery chain={chain} session={session} />
         <Switch fallback={<><Tabs name="Whose eyes" of={[["mine", "What you see"], ["all", "What everybody sees"]]} value={eyes()} set={setEyes} />
@@ -135,7 +141,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
             <Go of={fund} name="Get test funds" busy="Getting test funds…" />
           </Show>
         </Panel>
-        <Show when={chain.network()?.flow}><p><a href={notesURL()}>Swap with private notes</a></p></Show>
+        <Show when={trade()}><p><a href={notesURL()}>Swap with private notes</a></p></Show>
       </Show>
     </div>
   </div>;

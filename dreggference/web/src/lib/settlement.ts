@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import type { ProofMode } from "../../wallet-ext/src/node";
+import type { NodeState, ProofMode } from "../../wallet-ext/src/node";
 import type { Thing } from "../objects";
+
+/** Flow shares the notes account with other operations. A pool or a different
+ * venue at the same address cannot vouch for this order. */
+export function flowProof(state: Pick<NodeState, "of" | "venueProofs" | "l1Proved"> | undefined) {
+  const of = state?.of;
+  if (!of?.account || state?.l1Proved === false || of.l1Proved === false) return false;
+  const rows = state?.venueProofs?.filter(v => v.venue === "flowCurve" && v.address === of.account);
+  if (rows?.length && (rows.length !== 1 || rows[0]?.proofMode !== "l1_proof")) return false;
+  return (of.proofMode ?? rows?.[0]?.proofMode) === "l1_proof";
+}
 
 const labels = {
   l1_proof: "Settled in L1 batch proof",

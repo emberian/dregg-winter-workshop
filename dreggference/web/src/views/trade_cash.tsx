@@ -30,7 +30,7 @@ import {
   TheoremChip,
   doing,
 } from "../ui";
-import { Cash } from "./cash";
+import { Cash, privateOrders } from "./cash";
 import { Markets } from "./markets";
 
 type Desk = { chain: Chain; session: Session };
@@ -79,7 +79,7 @@ function Actions(p: ObjectActions) {
         <a href="#/network/sealed">Private order window</a>
         <Show when={chain.runs().credentials}><a href="#/apps/credentials">Credential requirements</a></Show>
       </nav></Show>
-      <Show when={kind === "notes" && chain.network()?.flow && reserves()}>{pool =>
+      <Show when={kind === "notes" && privateOrders(chain) && reserves()}>{pool =>
         <Tool title="Split a private order across prices">
           <FlowCurveInstrument chain={chain} session={session} pool={pool()} />
         </Tool>

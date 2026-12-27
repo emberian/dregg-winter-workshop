@@ -8,6 +8,7 @@
 // The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
+import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
@@ -346,7 +347,7 @@ row("withdraw: SOL from the public account to an address on Solana", async (t, v
   await page.getByLabel("Amount").first().fill(net.oneTime ? "0.01" : "0.1");
   await page.getByLabel("Solana address").first().fill(solana);
   await page.locator("main .go button", { hasText: "Withdraw" }).first().click();
-  await until("Solana has what was withdrawn", async () => BigInt(await lamportsOnSolana(solana) - had) === amount);
+  await until("Solana has what was withdrawn", async () => { await v.noFailure(); return BigInt(await lamportsOnSolana(solana) - had) === amount; });
   await v.settled("Sent to Solana");
   await v.end();
 });
@@ -565,6 +566,17 @@ row("private: SOL swapped for the token out of private notes, and what came of i
     assert.notEqual(env.DEMO_ONLY, "private", "selected network has no private orders");
     return t.skip("this network has no private orders");
   }
+  const state = await ask("/state");
+  if (!flowProof(state)) {
+    const v = await visitor("reader"), { page } = v;
+    await v.go("markets/notes/" + base58(state.of.account));
+    await page.getByText(/Private orders are unavailable/).waitFor();
+    assert.equal(await page.locator('[aria-label="Order type"], [aria-label="Private order"] .go').count(), 0);
+    assert.equal(await page.getByText("Split a private order across prices").count(), 0);
+    await v.end();
+    assert.notEqual(env.DEMO_ONLY, "private", "the notes account lacks an L1 proof for private orders");
+    return t.skip("checked that swap and split are unavailable without an L1 proof");
+  }
   await readyNode(SITE, NODE, T, true);
   const v = await visitor("trader"), { page, context } = v;
   await context.addInitScript(openDialogs);
@@ -622,7 +634,7 @@ script("bridge: a funding order for each chain and asset, and the least that the
 script("gauge: what shares of a funded venue redeem for, as the node quotes it", async () => !(net.markets && (await ask("/markets")).autopoieticVenues?.some(v => BigInt(v.totalShares) > 0n)) && "this network has no funded venue",
   () => check("lp-check.mjs", SITE, NODE));
 script("studio: a piece is minted, checked, one trait of it shown, and given away by a name", async () => !(net.studio && net.names && await supports("studio") && await supports("directory")) && "no L1 proof for minting and wallet name registration", () => check("studio-check.mjs", "--site", SITE, "--node", NODE, ...minutes, ...pictures("--shots")));
-script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", oneTime, () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
+script("notes: SOL paid into notes, swapped, sent to Solana, and found again by the recovery code", async () => await oneTime() || !flowProof(await ask("/state")) && "the notes account lacks an L1 proof for swaps", () => check("notes-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("payments: links, requests, withdrawals and a passkey's account, among five visitors", oneTime, () => check("journey-check.mjs", "--site", SITE, ...minutes, ...pictures("--shots")));
 script("keys: no page takes a wallet's key away before its owner has the recovery code", async () => await oneTime() || !await served("/play") && "the site has no second network at /play", () => check("keys-check.mjs", SITE, ...pictures()));
 

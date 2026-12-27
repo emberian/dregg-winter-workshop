@@ -400,6 +400,27 @@ try {
     location.hash = "#/network/provers/peer/7";
     await wait(() => el('a[href="#/network/provers/job/fold-2-5"]'), "prover jobs");
     check("proof frontier links last settled batch", el('a[href="#/network/batch/3"]'));
+    const { flowProof } = await import("/src/lib/settlement.ts");
+    const row = { venue: "flowCurve", address: b, proofMode: "l1_proof" };
+    const hasFlow = (of, ...venueProofs) => flowProof({ of: { account: b, ...of }, venueProofs });
+    check("only the notes account's private order proof enables swaps", hasFlow({}, row) && hasFlow({ proofMode: "l1_proof" }) &&
+      !hasFlow({}, { ...row, address: a }) && !hasFlow({}, { ...row, venue: "swapClear" }) && !hasFlow({}, row, row) &&
+      !hasFlow({ proofMode: "circuit_checked" }, row) && !hasFlow({ proofMode: "l1_proof" }, { ...row, proofMode: "committee_checked" }));
+    net2.flow = net.flow;
+    window.testSession.showing = () => false;
+    window.testSession.hasExtension = () => false;
+    const market = { ...state2, pool: { lamports: "1000000000", tokens: "10000000" } };
+    connect(market);
+    location.hash = "#/markets/notes/" + base58(b);
+    await wait(() => root.innerText.includes("Private orders are unavailable"), "no proof for swaps");
+    const splitOrder = () => root.textContent.includes("Split a private order across prices");
+    check("no single or split private order without venue proof", !el('[aria-label="Order type"]') && !splitOrder());
+    connect({ ...market, venueProofs: [row] });
+    await wait(() => el('[aria-label="Order type"]') && splitOrder(), "private order forms");
+    connect({ ...market, of: { ...market.of, proofMode: "circuit_checked" } });
+    await wait(() => root.innerText.includes("Private orders are unavailable"), "proof withdrawn");
+    check("both private order forms close when only a circuit is checked", !el('[aria-label="Order type"]') && !splitOrder());
+    connect(state2);
     const { directoryProof } = await import("/src/lib/directory_proof.ts");
     const { appEnabled } = await import("/src/lib/action_outcome.ts");
     const address = "cd".repeat(32), dirPolicy = { venue: "directoryV2", address, proofMode: "l1_proof" };
