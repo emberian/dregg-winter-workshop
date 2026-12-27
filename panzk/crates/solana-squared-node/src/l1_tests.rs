@@ -78,6 +78,11 @@ pub(crate) fn opened(n: &Net) -> InMemoryLiteSvmL1 {
 }
 
 impl Net {
+    /// What `keygen` wrote.
+    pub(crate) fn dir(&self) -> PathBuf {
+        self.keys.parent().unwrap().into()
+    }
+
     /// The vault, in the slot after its ledger's first, which is the genesis block's.
     fn open(&self) -> InMemoryLiteSvmL1 {
         let l = bootstrap_l1(&self.manifest, &program(), &self.keys).unwrap();

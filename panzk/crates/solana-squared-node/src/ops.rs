@@ -94,6 +94,8 @@ pub enum Ops {
         #[arg(long)]
         action: PathBuf,
     },
+    /// When a network is over: print what each of its keys has on Solana, and with `--execute` send all of it to one address. Refuses while the vault holds anybody's lamports or nodes answer.
+    Sweep(crate::sweep::Options),
     /// An account as a certified batch has it, with what proves it. Keep what this prints: `escape --kept` takes the account out of a frozen vault by it, as long as no later batch has settled.
     Account {
         #[arg(long)]
@@ -263,7 +265,7 @@ impl Payer {
 }
 
 /// An address, as Solana writes it or in hex.
-fn address(s: &str) -> Result<Pubkey, String> {
+pub(crate) fn address(s: &str) -> Result<Pubkey, String> {
     s.parse().or_else(|_| decode_hex_exact::<32>("an address", s).map(Pubkey::new_from_array))
 }
 
@@ -316,6 +318,7 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Keys { what } => crate::keys::run(&what),
         Ops::Status { manifest, url, json } => status(manifest.as_deref(), url, json),
         Ops::Watch(o) => crate::watch::run(&o),
+        Ops::Sweep(o) => crate::sweep::run(&o),
         Ops::Wal { dir, records } => {
             let (all, torn) = Wal::read(&dir).map_err(|e| e.to_string())?;
             wal_lines(&all, records).iter().for_each(|l| println!("{l}"));

@@ -9,7 +9,7 @@
 //! * [`terms`]: the committees of a vault one after another, [`handover`]: the end of a member's epoch, [`durable`]: records that no stop loses;
 //! * [`l1`]: the vault on Solana, over JSON-RPC or in this process; [`l1_proof`]: its check of a proof, here; [`prove`]: provers outside the network, and [`till`]: what they are paid;
 //! * [`vault_program`]: the program that the vault runs on, Lean's where that is enough;
-//! * [`purse`]: what the operator settles for nothing;
+//! * [`purse`]: what the operator settles for nothing, and [`sweep`]: what its keys still have when a network is over, all of it to one address;
 //! * [`config`], [`cli`], [`deploy`]: configurations, keys, networks on one machine, `systemd` units; [`ops`]: what an operator does by hand; [`keys`]: which keys there are, and whether each is as it has to be;
 //! * [`markets`]: a pool with concentrated liquidity, order books, and a hall where orders on baskets of goods meet;
 //! * [`front`]: what strangers reach of a network, and the web app; [`faucet`]: test lamports for them;
@@ -89,6 +89,7 @@ pub mod rehearse;
 pub mod seats;
 pub mod slots;
 pub mod studio_desk;
+pub mod sweep;
 pub mod terms;
 pub mod tickets;
 pub mod till;

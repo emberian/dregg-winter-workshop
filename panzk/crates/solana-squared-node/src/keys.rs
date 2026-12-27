@@ -109,6 +109,11 @@ pub const KINDS: &[Kind] = &[
 ];
 
 impl Kind {
+    /// Whether its public key may have lamports on Solana.
+    pub fn on_solana(&self) -> bool {
+        self.ed25519
+    }
+
     pub fn of(file: &str) -> Option<&'static Kind> {
         KINDS.iter().find(|k| match k.name.split_once('*') {
             None => k.name == file,

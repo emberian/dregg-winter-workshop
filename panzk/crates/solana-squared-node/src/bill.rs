@@ -136,7 +136,7 @@ impl Bill {
     /// Of the network in `dir`, for a client `l1` of its payer. `sealer` is the key of the manifest's sealer, which seals what is not there yet; without it the payer and the
     /// authority do. `at_least` is what the payer is brought up to beside what it deposits, if its parts come to less, and `faucet` what the faucet's key is.
     pub fn of<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, sealer: Option<&Keypair>, at_least: u64, faucet: u64) -> Result<Self, String> {
-        const SWEPT: &str = "what is left of it, by a transfer from that key";
+        const SWEPT: &str = "what is left of it, by `solana-squared sweep`";
         const LENT: &str = "within the minute of each settlement, to the same key, and from there by a transfer";
         const CLOSED: &str = "when the key that sealed them closes their accounts, after the network has ended";
         if let Some(k) = sealer.filter(|k| m.sealer().ok().flatten() != Some(k.pubkey().to_bytes())) {

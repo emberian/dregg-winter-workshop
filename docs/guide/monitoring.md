@@ -224,3 +224,17 @@ solana-squared escape   --manifest network.toml --payer-key <key> --address <acc
 * **Private notes** leave with `escape --notes --recovery-code <file> --to <address>`: every note of lamports that the wallet has, each by a proof that its owner makes, in about 60 transactions. The owner pays the fees and lends some rent, or anybody does: `--payer-key` need not be theirs. Notes of the test token stay, since there is nothing on Solana to pay them in. In a network that its committee settles, the first to leave also seals the spend circuit's key, whose rent is 1.7 SOL; where proofs settle, `bootstrap` has done that.
 
 `escape` asks a light client of the manifest for the account's path. Keep one running until everybody has left. Where there is none, `--from <url>` asks [a follower](following.md), which anybody can run, and `--kept <file>` goes by what the holder kept. [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
+
+### Empty the purses
+
+When everybody is out and the nodes are stopped, the keys of the payer, the producers, the provers, the operator, the authority, the watchtower and the faucet still hold SOL.
+
+```sh
+solana-squared sweep --dir net --to <address>             # what each key has and what would go; sends nothing
+solana-squared sweep --dir net --to <address> --execute
+```
+
+* Each key sends all that it has, less the fee of that one transaction, so none is left with a rest. The signature of each is printed.
+* It refuses while the vault holds lamports beyond its rent or has entries in its queue, and while a node of the network answers. `--although-the-vault-owes` and `--although-nodes-answer` go on all the same. What the vault holds is not touched, but whoever pays people out of it needs a purse for the fees. A pool that nobody can take out keeps the vault from ever being empty, and that is a case for the first flag.
+* It refuses an address that is one of the network's own keys, a program, or an account of a program.
+* **What it does not bring back:** the rent of the programs, which their upgrade authority gets by closing them (`solana program close`), the rent of the sealed keys and circuits, for which there is no command yet, and stakes. Take the stakes out with `unstake` and `release`. Stop the faucet and the maker too: they pay from these keys and are not asked.

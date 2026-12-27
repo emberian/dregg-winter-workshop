@@ -792,7 +792,7 @@ pub fn decode_transaction(b: &[u8]) -> Result<VersionedTransaction, String> {
 
 /// A signed transaction of `instructions`, paid by the first of `by`. It is a legacy one, which every cluster takes, where it fits in
 /// 1,232 bytes, and a v1 one of up to 4,096 otherwise: a certificate or a path under a state is longer than a legacy packet.
-fn signed_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, blockhash: Hash) -> Result<VersionedTransaction, String> {
+pub(crate) fn signed_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, blockhash: Hash) -> Result<VersionedTransaction, String> {
     tipped_tx(instructions, by, units, 0, blockhash)
 }
 
