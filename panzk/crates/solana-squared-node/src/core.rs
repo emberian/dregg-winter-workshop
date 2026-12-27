@@ -2889,6 +2889,16 @@ fn root_book() -> Result<&'static fold::FoldBook, String> {
 
 /// What folds and roots are made with, out of the directory `programs`, which has [`fold::files`].
 fn folding_in(programs: &std::path::Path) -> Result<(fold::Keys, &'static fold::FoldBook), String> {
+    // Venue proofs and transmitted programs can first be requested well
+    // after startup. Check the whole deployment manifest while still here.
+    for file in fold::files() {
+        let path = programs.join(file);
+        let meta = std::fs::File::open(&path).and_then(|f| f.metadata())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("{}: expected a nonempty proof file", path.display()));
+        }
+    }
     let keys = fold::Keys::read(&programs.join("verifier"))?;
     closing::descriptor(&programs.join("verifier"), closing::MARKET)?;
     let root = fold::FoldBook::read_root(programs, &keys)?;
