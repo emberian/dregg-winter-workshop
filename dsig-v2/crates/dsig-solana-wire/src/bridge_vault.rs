@@ -230,7 +230,8 @@ pub const V_MINT: usize = 106;
 /// The token account that holds every staker's bond, owned by the vault.
 pub const V_BOND_ACCOUNT: usize = 138;
 /// The current committee: [`Handoff::to_bytes`] without the instance, which is the vault's address.
-/// In the stripped non-reentrant `vault_node.so`, `[V_COMMITTEE..V_COMMITTEE + 8)` holds `epoch` (`0`),
+/// The following offsets describe the old unified log layout. Use [`VaultV3`]
+/// for the current `vault_node.so` account. In the unified log layout, `[V_COMMITTEE..V_COMMITTEE + 8)` holds `epoch` (`0`),
 /// `[V_TRAMPOLINE_PROGRAM..V_TRAMPOLINE_PROGRAM + 32)` pins the authorized stateless `trampoline.so` program ID,
 /// `[V_LOG_SEQ..V_LOG_SEQ + 8)` counts `SSQULOG1` (`ANCHOR 41` + `SEAL 84`) entries,
 /// `[V_INPUTS_CHAIN..V_INPUTS_CHAIN + 32)` holds their rolling Keccak `SSQDLNK2` chain, and
@@ -775,8 +776,8 @@ pub fn burn_and_bounty(s: u64) -> (u64, u64) {
 
 // --- Lock B: Unified `fall`-free log, `< 150 ms` `ANCHOR` Witness Seal & Locked Root Public Frame ---
 
-/// Non-reentrant `vault_node.so` `OPEN (32)` admissibility: both `wind_slots != 0` (`<= MAX_WIND_SLOTS`) and `execution != [0; 32]` are mandatory
-/// (`0` immortal unfreezable vaults, `0` no-proof committee settlements).
+/// The lease, wind and execution checks of `vault_handlers.so` [`OPEN`] (32).
+/// The v3 `vault_node.so` interface uses [`encode_init_vault_v3`] (1) instead.
 pub fn strict_open_valid(lease_slots: u64, wind_slots: u64, execution: &[u8; 32]) -> bool {
     lease_slots != 0
         && wind_slots != 0
@@ -2439,6 +2440,8 @@ mod tests {
     #[test]
     fn unified_log_anchor_double_seal_and_root_frame() {
         assert!(VAULT_NODE_OPCODES.is_sorted());
+        assert!(!VAULT_NODE_OPCODES.contains(&OPEN));
+        assert!(!VAULT_NODE_OPCODES.contains(&SETTLE));
         assert!(!VAULT_NODE_OPCODES.contains(&HANDOFF));
         assert!(!VAULT_NODE_OPCODES.contains(&TRAMPOLINE_OP));
         assert!(!strict_open_valid(100, 0, &[1; 32]));
