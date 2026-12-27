@@ -379,9 +379,9 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
     };
     let ((buys, tree), (sells, _)) = (of(w, NATIVE), of(&other, usd));
     let t = Instant::now();
-    let (buy, left) = order(n, network, w, &s, &buys, &tree, FlowSide::Buy, 1_000_000_000, 80, [2, 3]);
+    let (buy, left, bought) = order(n, network, w, &s, &buys, &tree, FlowSide::Buy, 1_000_000_000, 80, [2, 3]);
     println!("an order of the flow curve: the owner makes and proves it in {:.2?}, {} bytes", t.elapsed(), buy.to_string().len());
-    let (sell, _) = order(n, network, &other, &s, &sells, &tree, FlowSide::Sell, 200_000_000, 50, [2, 3]);
+    let (sell, _, sold_cap) = order(n, network, &other, &s, &sells, &tree, FlowSide::Sell, 200_000_000, 50, [2, 3]);
     let mut bent = buy.clone();
     bent["until"] = json!((num(&buy["until"]) + 1).to_string());
     println!("  refused: an order that is good for longer than was proved: {}", n.post("/swap", &bent).unwrap_err());
@@ -392,6 +392,19 @@ fn orders_cross_by_their_sum(n: &Net, network: &Value, w: &Notes, state: &impl F
     // Where the members did not seal the batch's inputs in their round, both orders wait for the next one, and the second is told so as the first was.
     until("both orders to be met", || (state()["cleared"]["filled"].as_u64() == Some(2)).then_some(()));
     println!("  refused: the same note again: {}", n.post("/swap", &buy).unwrap_err());
+    let env = PoolEnv::of(n.m()).unwrap().expect("a pool");
+    let mut sold = sold;
+    if !env.shielded.on_l1() {
+        // Each owner settles its own by what the batch cleared at, and nobody else could.
+        use solana_squared_node::flow_claim::{cleared_at, escrow_of, settlement};
+        let scope = amm::scope(&n.inst, &env.notes);
+        for (cap, order) in [(&bought, &buy), (&sold_cap, &sell)] {
+            let clear = cleared_at(&state(), &escrow_of(&env, cap)).expect("its escrow waits");
+            let body = settlement(&env, &scope, cap, &order["payout"], &clear, n.m().bin_profile()).unwrap();
+            sold = n.post("/flow-settle", &body).unwrap();
+            println!("  refused: the same order settled again: {}", n.post("/flow-settle", &body).unwrap_err());
+        }
+    }
     let has_in = |s: &Value, w: &Notes, asset: u64| w.find(s).0.into_iter().filter(|m| m.1.note.asset_id == amm::note_asset(asset) && m.1.note.amount > 0).map(|m| m.1.note.commitment()).collect::<Vec<_>>();
     let (had, now) = (has_in(&s, &other, NATIVE), state());
     let has = |w: &Notes, asset: u64| has_in(&now, w, asset);

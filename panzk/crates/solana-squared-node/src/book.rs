@@ -336,6 +336,8 @@ pub struct Env {
     admissions: PathBuf,
 }
 
+/// Why an order without what opens it is refused where a keeper pays it in the batch.
+pub(crate) const ASKS_A_KEEPER: &str = "Solana follows every leg of this network's private account and reads no order that waits for its owner: an order here names what pays it (keeper_cap_hex)";
 /// How an error begins that says that a draft is full.
 pub(crate) const NO_ROOM: &str = "the batch has no room left";
 
@@ -456,9 +458,27 @@ impl Env {
         self.of.profile
     }
 
-    /// Parse and validate a `FlowCurveOrder`'s `KeeperFillCap` without mutating `self.flow_caps`.
+    /// Whether orders of the flow curve are paid in their batch, by whoever has what opens them: where Solana follows every leg of the account itself
+    /// (`ShieldedKey::on_l1`), and reads no order that waits. Everywhere else a batch records what it cleared at beside each order's escrow, its owner settles it, and nobody is sent what opens an order.
+    pub fn keeps_caps(&self) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.shielded.on_l1())
+    }
+
+    /// Take what opens an order out of `a`, where nobody needs it.
+    pub(crate) fn drop_cap(&self, a: &mut MempoolAction) {
+        if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = a
+            && !self.keeps_caps()
+        {
+            *keeper_cap_hex = None;
+        }
+    }
+
+    /// Parse and validate a `FlowCurveOrder`'s `KeeperFillCap` without mutating `self.flow_caps`. Where nobody needs one it is not read.
     fn read_cap(&self, a: &MempoolAction, slot: u64) -> Result<Option<(Hash, KeeperFillCap, u64)>, String> {
         let MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(cap), until, .. } = a else { return Ok(None) };
+        if !self.keeps_caps() {
+            return Ok(None);
+        }
         if *until < slot {
             return Err("an offer past its last slot".into());
         }
@@ -2953,9 +2973,6 @@ impl Work {
             MempoolAction::FlowSelfSettle { escrow_cm_hex, money_record, goods_record, proof_hex } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let notes = self.state.notes.clone().ok_or("no shielded account")?;
-                if notes.key.out.is_some() {
-                    return Err("a frozen vault cannot unwind a pending flow escrow".into());
-                }
                 let escrow_cm = decode_hex_exact::<32>("escrow_cm_hex", escrow_cm_hex)?;
                 let money_cm = decode_hex_exact::<32>("money_record.commitment_hex", &money_record.commitment_hex)?;
                 let goods_cm = decode_hex_exact::<32>("goods_record.commitment_hex", &goods_record.commitment_hex)?;
@@ -4190,8 +4207,8 @@ impl Draft {
             if flow_admit_hex.is_none() {
                 return Err("flow order requires a flow admission proof".into());
             }
-            if keeper_cap_hex.is_none() && env.pool.as_ref().is_some_and(|p| p.shielded.out.is_some()) {
-                return Err("a frozen vault cannot unwind a pending flow escrow".into());
+            if keeper_cap_hex.is_none() && env.keeps_caps() {
+                return Err(ASKS_A_KEEPER.into());
             }
         }
         self.apply_item(env, Cow::Owned(item))
@@ -4378,14 +4395,10 @@ impl Draft {
         self.swaps.len() >= LEAST_ORDERS || !self.trades.is_empty() || !self.orders.is_empty() || !self.offered_tickets.is_empty()
     }
 
-    /// The items whose orders are to be summed: those that this node can pay or that settle via keeperless self-settlement on an off-vault account, and that are in no sum of `before`.
+    /// The items whose orders are to be summed: all that wait, or where a keeper pays them in the batch ([`Env::keeps_caps`]) those that this node can pay; and none that is in a sum of `before`.
     pub(crate) fn flow_items(&self, env: &Env, before: &BTreeSet<Hash>) -> Vec<u32> {
-        let on_l1 = self.w.state.notes.as_ref().is_some_and(|n| n.key.on_l1());
-        let allow_deferred = self.w.state.notes.as_ref().is_some_and(|n| n.key.out.is_none());
-        let good = |s: &&FlowSwap| {
-            let can_clear = env.flow_caps.contains_key(&s.intent.note) || allow_deferred;
-            can_clear && !before.contains(&s.intent.note)
-        };
+        let on_l1 = env.keeps_caps();
+        let good = |s: &&FlowSwap| (!on_l1 || env.flow_caps.contains_key(&s.intent.note)) && !before.contains(&s.intent.note);
         let mut all: Vec<u32> = self.swaps.iter().filter(good).filter_map(|s| Some(s.item? as u32)).collect();
         all.sort_unstable();
         if on_l1 {
@@ -4459,6 +4472,14 @@ impl Draft {
             validate_flow_cap(p, &venue_id, &spend.made[0], &cap)?;
         } else if let Some((cap, _)) = env.flow_caps.get(&spend.made[0]) {
             validate_flow_cap(p, &venue_id, &spend.made[0], cap)?;
+        }
+        // An escrow is recorded under its commitment when its batch clears. Two orders of one commitment (one owner's, by the same salt and terms) would be one record, and the batch that is locked with
+        // the second could not be run: it is refused here, where it costs nobody anything.
+        if notes.pending().contains_key(&spend.made[0]) {
+            return Err("an order with this escrow cleared and waits for its owner: settle it, or make the new order's note with another salt".into());
+        }
+        if self.swaps.iter().any(|s| s.intent.note == spend.made[0] && s.intent.nullifiers != spend.nullifiers) {
+            return Err("another order of this batch has this escrow".into());
         }
         env.checked(|| crate::inputs::check_flow_admission(env, &ciphertext, &spend.made[2], flow_admit_hex.as_deref()))?;
         recorded(change.as_ref(), &spend.made[1])?;
@@ -4552,11 +4573,17 @@ impl Draft {
         }
     }
 
-    /// Pay the orders `of` a flow curve that opened to `opened`, all of them, in one transaction with the pool (or resting `DarkLadder` liquidity), settling kept orders in-block and recording keeperless orders in `View::pending`.
+    /// Clear the orders `of` a flow curve that opened to `opened`, all of them, in one transaction with the pool (or resting `DarkLadder` liquidity).
+    ///
+    /// The clearing is a function of the sum, the ladder and the state here, and nobody chooses: each order's escrow is recorded beside what the batch cleared at, and its owner settles it. A batch that says another
+    /// clearing, or none where there is one, is no batch. Where nobody's order meets another's the clearing gives every order nothing and all of its escrow back. `None`: some would meet, and the venue
+    /// pays for no crossing of theirs. Then no order was made: its note is unspent.
+    ///
+    /// Where Solana follows every leg ([`Env::keeps_caps`]) the orders are paid in the batch by whoever can open them.
     fn pay_flow(&mut self, env: &Env, public: &PublicPart, prove: bool, p: &PoolEnv, of: &[usize], opened: &OpenedFlow) -> Result<Option<(FlowClear, FlowFees)>, String> {
         let demand = opened.demand();
         let (notes, pool) = self.w.state.notes.as_deref().zip(self.w.state.pool).ok_or("no shielded account")?;
-        let clears = FlowClear::candidates(&p.ladder, demand);
+        let clears = if notes.key.on_l1() { FlowClear::candidates(&p.ladder, demand) } else { FlowClear::clearings(&p.ladder, demand) };
         let dl_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e, _)| e.dark_ladder_key.asset == p.shielded.asset);
         let reserve = notes.reserve();
         let slot = self.w.slot();
@@ -4579,45 +4606,30 @@ impl Draft {
         let lends = opened.lends(&p.shielded, reserve)?;
         let route = amm::flow_route(&clears, demand, lends, top, venue);
         self.flow_owed = route.is_some();
+        let by_rule = (!notes.key.on_l1())
+            .then(|| route.as_ref().map(|(clear, crossing)| FlowPaid::waiting(*clear, demand, crossing.as_ref().map(|x| x.1), of.iter().map(|i| self.swaps[*i].intent.note).collect())))
+            .flatten()
+            .transpose()?;
         let paid = match &public.flow_paid_hex {
+            _ if !notes.key.on_l1() => match (by_rule, &public.flow_paid_hex) {
+                (Some(paid), Some(h)) if unhex("flow_paid_hex", h)? == paid.to_bytes() => paid,
+                (Some(paid), None) if prove => paid,
+                (None, None) => return Ok(None),
+                (Some(_), None) => return Err("a batch that opens a sum and does not say what it cleared at".into()),
+                (_, Some(_)) => return Err("a clearing that is not what the sums and the venue make it".into()),
+            },
             Some(h) => FlowPaid::from_bytes(&unhex("flow_paid_hex", h)?).ok_or("not how orders are paid")?,
             None if prove => {
                 let mut kept_caps = Vec::new();
-                let mut waiting_escrows = Vec::new();
                 for &i in of {
                     let s = &self.swaps[i];
-                    if let Some((cap, _)) = env.flow_caps.get(&s.intent.note) {
-                        kept_caps.push(cap.clone());
-                    } else if notes.key.out.is_none() {
-                        waiting_escrows.push(s.intent.note);
-                    } else {
-                        return Ok(None);
-                    }
+                    let Some((cap, _)) = env.flow_caps.get(&s.intent.note) else { return Ok(None) };
+                    kept_caps.push(cap.clone());
                 }
                 let Some((clear, crossing)) = route else { return Ok(None) };
                 let pool_paid = crossing.map(|(_, paid, _)| paid);
                 let seed = env.seed(b"flow", &[&self.w.state.ledger.commitment(), &self.w.state.seq.to_le_bytes()]);
-                let mut paid = FlowPaid::prove_hybrid(
-                    &p.shielded,
-                    &notes.scope(),
-                    clear,
-                    &kept_caps,
-                    [0, 0],
-                    waiting_escrows.clone(),
-                    pool_paid,
-                    env.profile(),
-                    seed,
-                )?;
-                if !waiting_escrows.is_empty() {
-                    let [kept_into, kept_out] = paid.kept_crossed();
-                    let lhs = clear.bought(demand) + kept_out;
-                    let rhs = clear.sold(demand) + kept_into;
-                    paid.waiting_crossed = [
-                        u64::try_from(lhs.saturating_sub(rhs)).map_err(|_| "waiting crossed overflow")?,
-                        u64::try_from(rhs.saturating_sub(lhs)).map_err(|_| "waiting crossed overflow")?,
-                    ];
-                }
-                paid
+                FlowPaid::prove(&p.shielded, &notes.scope(), clear, &kept_caps, pool_paid, env.profile(), seed)?
             }
             None => return Ok(None),
         };
@@ -4640,9 +4652,6 @@ impl Draft {
         }
         if waiting_of.is_empty() && paid.waiting_crossed != [0, 0] {
             return Err("waiting crossed grains without waiting orders".into());
-        }
-        if !waiting_of.is_empty() && notes.key.out.is_some() {
-            return Err("a frozen vault cannot unwind a pending flow escrow".into());
         }
         // The clearing is what the sums make of it, and so are the grains that cross: an order whose ciphertext says something else than its escrow pays nobody.
         let clear = paid.clear;
@@ -4823,7 +4832,7 @@ impl Draft {
         let mut clear = None;
         if let Some((of, opened)) = &summed {
             let flow = FlowClearedSummary::from_excess_demand(opened.demand(), of.len() as u32);
-            if flow.matched_lots > 0 {
+            if flow.matched_lots > 0 || !env.keeps_caps() {
                 // Every order that the sums are of is paid, whether it was filled or not. So the block says nothing of who was.
                 clear = self.pay_flow(env, public, prove, &p, of, opened)?.map(|(c, fees)| {
                     (c, FlowClearedSummary { fee: fees.pool_fee.saturating_add(fees.settler_fee).saturating_add(fees.venue_fee - fees.venue_back), fees, ..flow })
@@ -6216,7 +6225,8 @@ mod tests {
             let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
             let c = again(&mut self.member, &self.state, &told, &a.header).unwrap();
             assert_eq!((b.after.to_bytes(), c.to_bytes()), (a.after.to_bytes(), a.after.to_bytes()));
-            // Whoever opened the sum with other members' shares, and proved the payment with randomness of its own, has the same state after it.
+            // Whoever opened the sum with other members' shares, and has randomness of its own, has the same state after it. Where a keeper pays the orders its proof is another; and where their owners settle them
+            // there is none, and what the batch cleared at is the same to the byte.
             if !public.flow_shares_hex.is_empty() {
                 let (sum, _) = sum_of(&self.member, &public).unwrap().unwrap();
                 let mut other = PublicPart { flow_paid_hex: None, ..public.clone() };
@@ -6225,7 +6235,7 @@ mod tests {
                 other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(hex::encode);
                 let o = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap();
                 self.sequencer.entropy = own;
-                assert!(other.flow_shares_hex != public.flow_shares_hex && (public.flow_paid_hex.is_none() || other.flow_paid_hex != public.flow_paid_hex));
+                assert!(other.flow_shares_hex != public.flow_shares_hex && (public.flow_paid_hex.is_none() || (other.flow_paid_hex != public.flow_paid_hex) == self.member.keeps_caps()));
                 assert_eq!((o.header, o.after.to_bytes()), (a.header, a.after.to_bytes()));
                 // Without the shares it is another state, or none.
                 let shut = PublicPart { flow_shares_hex: vec![], ..public.clone() };
@@ -7206,7 +7216,7 @@ mod tests {
         assert!(fill.paid > 412_827 && fill.gave <= ask.amount && fill.fee == 36_001 && fill.back <= 10);
         assert_eq!(fill.gave, 1_800_000 + fill.fee - fill.back);
         let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
-        assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string())), "{:?}", a.results);
+        assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true))), "{:?}", a.results);
         a.tape.run().unwrap();
         let clear = FlowPaid::from_bytes(&hex::decode(PublicPart::from_bytes(&a.script.public).unwrap().flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear;
         let x = flow_audit(&pool, &before, &t.state, &clear, &caps_of(&orders));
@@ -7253,6 +7263,21 @@ mod tests {
         orders.iter().map(|o| cap(&o.0)).collect()
     }
 
+    /// Each owner of `orders`, which cleared at `clear` and wait, settles its own: the actions, in their order.
+    fn settlements(t: &Two, orders: &[(MempoolAction, Spend)], clear: &FlowClear) -> Vec<MempoolAction> {
+        let pool = t.member.pool.as_ref().unwrap();
+        let terms = SelfTerms { venue: address_of(&pool.pool), money: amm::note_asset(NATIVE), goods: amm::note_asset(pool.shielded.asset), clear: *clear };
+        let bound = flow_self_settle_binding(&t.state.notes.as_ref().unwrap().scope());
+        let settle = |((action, spend), cap): (&(MempoolAction, Spend), KeeperFillCap)| {
+            let MempoolAction::FlowCurveOrder { payout, .. } = action else { unreachable!() };
+            let (made, amounts, proof) = panzk_zkvm::solana_squared::flow_settle::prove_self_settle(&terms, &cap, &bound, t.member.profile(), [0x91; 32]).unwrap();
+            assert_eq!(made[0], spend.made[0]);
+            let of = |i: usize| ShieldedRecordWire { commitment_hex: hex::encode(made[i + 1]), sealed_hex: Some(hex::encode(amounts[i])), ..payout.clone() };
+            MempoolAction::FlowSelfSettle { escrow_cm_hex: hex::encode(made[0]), money_record: of(0), goods_record: of(1), proof_hex: hex::encode(proof.to_bytes()) }
+        };
+        orders.iter().zip(caps_of(orders)).map(settle).collect()
+    }
+
     /// A batch at the pool's own price, whose odd grain the pool pays a little under that price because it takes a fee. Nobody is paid while the venue's
     /// reserve is empty, as it was before there was one. Once a crossing away from the pool's price has left the reserve something, a batch of the same
     /// orders is paid: the reserve gives the nineteen tokens that are missing, the pool has its fee of 55 lamports, and every unit is where the record says.
@@ -7281,7 +7306,7 @@ mod tests {
             let public = PublicPart::from_bytes(&a.script.public).unwrap();
             FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear
         };
-        let paid_all = |a: &Assembled| a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string()));
+        let paid_all = |a: &Assembled| a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true)));
         let held = |s: &DeskState| s.ledger.get(&pool.notes).unwrap().as_vk().unwrap().port.clone();
 
         let spot = Pool { lamports: lot_money, tokens: lot_goods, ..t.state.pool.unwrap() };
@@ -7453,15 +7478,17 @@ mod tests {
         assert_eq!((fc.order_count, fc.clearing_tick), (5, paid.clear.tick));
         assert!(fc.matched_lots > 0);
 
-        // Each order has its two notes in the block that cleared it, by the rule, which its owner works out from the clearing alone; and its change, filled or not.
-        assert_eq!(t.state.leaves.len() - leaves, 3 * caps.len());
+        // Each order's escrow waits beside the clearing, by which its owner works out what it has, filled or not; and the block has the change of each spend and no more: the third output is the fee. No proof of a payment is in it, and nobody was
+        // sent what opens an order: what a wallet sent of it was dropped where it came in.
+        assert_eq!(t.state.leaves.len() - leaves, caps.len());
+        assert!(paid.notes.is_empty() && paid.runs.is_empty() && t.sequencer.flow_caps.is_empty());
+        let waits: Vec<Hash> = orders.iter().map(|o| o.1.made[0]).collect();
+        assert_eq!(t.state.notes.as_ref().unwrap().pending().iter().map(|(cm, c)| (*cm, *c)).collect::<BTreeMap<_, _>>(), waits.iter().map(|cm| (*cm, paid.clear)).collect());
         let (money, goods) = (amm::note_asset(NATIVE), amm::note_asset(pool.shielded.asset));
         let mut got = [0i128; 2];
-        for ((c, r), n) in caps.iter().zip(&a.results).zip(&paid.notes) {
+        for ((c, r), cm) in caps.iter().zip(&a.results).zip(&waits) {
             let m = c.mint(&paid.clear, &money, &goods).unwrap();
-            assert_eq!([m.money.commitment(), m.goods.commitment()], *n);
-            assert!(n.iter().all(|cm| t.state.leaves.iter().skip(leaves).any(|c| c == cm)));
-            assert_eq!(r.as_ref().unwrap()["money"], json!(hex::encode(n[0])));
+            assert_eq!(r.as_ref().unwrap()["escrowCm"], json!(hex::encode(cm)));
             got[0] += i128::from(m.money.amount);
             got[1] += i128::from(m.goods.amount);
         }
@@ -7483,6 +7510,16 @@ mod tests {
         for i in 0..2 {
             assert_eq!(after[i] - before[i], got[i] - gave[i] + i128::from(x.reserve_gain[i]), "asset {i}");
         }
+        // The owners settle, in a later batch and in any order: each has its two notes.
+        let (there, mut settle) = (t.state.leaves.len(), settlements(&t, &orders, &paid.clear));
+        settle.reverse();
+        let b = t.batch(&[], settle, &[]);
+        assert!(b.results.iter().all(Result::is_ok), "{:?}", b.results);
+        assert_eq!((t.state.leaves.len() - there, t.state.notes.as_ref().unwrap().pending().len(), held(&t)), (2 * caps.len(), 0, after));
+        for c in &caps {
+            let m = c.mint(&paid.clear, &money, &goods).unwrap();
+            assert!([m.money, m.goods].iter().all(|n| t.state.leaves.iter().skip(there).any(|cm| *cm == n.commitment())));
+        }
         // An owner spends what it was paid, as any note.
         let usd = pool.shielded.asset;
         let m = caps[0].mint(&paid.clear, &money, &goods).unwrap();
@@ -7492,11 +7529,18 @@ mod tests {
         let back = who[0].renew(&t, &bought);
         assert!(t.batch(&[], vec![back], &[]).results[0].is_ok(), "{usd}");
 
-        // Another payment of the same orders is no batch: the notes of two owners in each other's place, and a clearing that the sums do not make.
+        // Another clearing of the same orders is no batch: one that the sums do not make, other grains, the escrows in another order or one left out, and none at all.
         let mut another = env(3);
         another.pool.as_mut().unwrap().flow_key = t.member.pool.as_ref().unwrap().flow_key.clone();
-        assert!(assemble(&mut another, &pre_flow, &public, &[], false).unwrap().results.iter().all(|r| r.as_ref().is_ok_and(|r| r["money"].is_string())), "and the payment as it was is one");
-        let bends: [fn(&mut FlowPaid); 3] = [|p| p.notes.swap(0, 1), |p| p.clear.tick ^= 1, |p| p.runs[0].0[0] += 1];
+        assert!(assemble(&mut another, &pre_flow, &public, &[], false).unwrap().results.iter().all(|r| r.as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true))), "and the clearing as it was is one");
+        let silent = PublicPart { flow_paid_hex: None, ..public.clone() };
+        let refused = assemble(&mut another, &pre_flow, &silent, &[], false).unwrap();
+        assert!(refused.results.iter().all(Result::is_err), "a sum that is opened is cleared");
+        // Whoever follows by the script comes to the same state where the orders were refused.
+        assert_eq!(again(&mut another, &pre_flow, &refused.script, &refused.header).unwrap().made, refused.after.made);
+        let bends: [fn(&mut FlowPaid); 6] = [
+            |p| p.clear.tick ^= 1, |p| p.clear.k_buy ^= 1, |p| p.waiting_crossed[0] += 1, |p| p.waiting_escrows.swap(0, 1), |p| drop(p.waiting_escrows.pop()), |p| p.pool_paid = p.pool_paid.map(|n| n - 1),
+        ];
         for bend in bends {
             let mut p = paid.clone();
             bend(&mut p);
@@ -7607,16 +7651,18 @@ mod tests {
             assert!(crate::inputs::sum_of(&t.member, &batch).is_err());
         }
         let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
-        for bad in [&missing, &wrong, &bad_payout_cm, &bad_payout_sealed, &bad_cap_bytes, &bad_cap_escrow, &bad_ct_with_good_cap] {
+        for bad in [&missing, &wrong, &bad_payout_cm, &bad_payout_sealed, &bad_ct_with_good_cap] {
             assert!(draft.offer(&mut t.sequencer, bad.clone().into()).is_err(), "tampered order must fail at ingress");
             assert!(!t.sequencer.flow_caps.contains_key(&template_spend.made[0]), "rejected order must not pollute flow_caps");
         }
         assert!(draft.swaps.is_empty());
 
-        // `keep_cap` strips `keeper_cap_hex` even when rejecting a bad capability, so nothing private leaks out.
-        let mut stripped = bad_cap_escrow.clone();
-        assert!(t.sequencer.keep_cap(&mut stripped, t.state.tip.slot + 1).is_err());
-        assert!(matches!(stripped, MempoolAction::FlowCurveOrder { keeper_cap_hex: None, .. }));
+        // What opens an order is dropped and not read, whatever it is: no order here is paid by whoever has it.
+        for sent in [&template, &bad_cap_bytes, &bad_cap_escrow] {
+            let mut stripped = sent.clone();
+            t.sequencer.keep_cap(&mut stripped, t.state.tip.slot + 1).unwrap();
+            assert!(matches!(stripped, MempoolAction::FlowCurveOrder { keeper_cap_hex: None, .. }) && t.sequencer.flow_caps.is_empty());
+        }
 
         // Now run a real batch mixing honest orders with tampered ones: tampered items are rejected
         // by both sequencer and member while the two honest orders clear cleanly via `Op::Flow`.
@@ -7628,11 +7674,8 @@ mod tests {
         assert!(fc.matched_lots > 0);
     }
 
-    /// Keeperless `FlowCurveOrder`s omit `keeper_cap_hex`, prove ciphertext-to-escrow validity via mandatory
-    /// `FlowOrderAdmission` (`flow_admit_hex`), refuse vault-backed (`key.out.is_some()`) pending escrows and
-    /// unproved keeper orders (`inputs::sum_of` & `Draft::offer`), clear in a hybrid batch on an off-vault
-    /// shielded account with authenticated `World::flow` (`OpenedFlow`) verification in `stripped()`, persist
-    /// `Pending` across `DeskState` serialization & follower replay, and settle once via `FlowSelfSettle`.
+    /// Orders of the flow curve on an account with a vault behind it, as every network has. Each comes with its admission proof (`flow_admit_hex`) and is refused without it, at the draft and in the sum. The
+    /// batch clears them by the sum that the seats opened and records each escrow beside the clearing; the state that has them reads back and is followed; and each owner settles once.
     #[test]
     fn keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end() {
         use panzk_zkvm::solana_squared::flow_admit::prove_flow_admission;
@@ -7641,60 +7684,16 @@ mod tests {
         use panzk_zkvm::solana_squared::flow_settle::prove_self_settle;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-        let m = &mut made.manifest;
-        // First check: a vault-backed shielded account (`key.out.is_some()`) refuses keeperless pending escrows.
-        {
-            let env_v = |n: u8| Env::new(m, None, &dir.path().join(format!("v{n}"))).unwrap();
-            let (mut seq_v, mem_v) = (env_v(1), env_v(2));
-            seq_v.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
-            let st_v = DeskState::genesis(&mem_v, m).unwrap();
-            let mut tv = Two::new(seq_v, mem_v, st_v);
-            let pool_v = tv.member.pool.clone().unwrap();
-            assert!(pool_v.shielded.out.is_some());
-            tv.batch(&[(pool_v.faucet, 1 << 44), (address_of(&pool_v.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
-            let mut w0 = Trader::new(0);
-            assert!(tv.batch(&[], vec![MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w0.payee().0) }], &[]).results[0].is_ok());
-            let (mut kl_on_vault, _) = w0.offer(&tv, false, 2 * SOL, 80, tv.state.tip.slot + 4);
-            if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut kl_on_vault {
-                *keeper_cap_hex = None;
-            }
-            let mut draft_v = Draft::new(&mut tv.sequencer, &tv.state, &[]).unwrap();
-            assert!(draft_v.offer(&mut tv.sequencer, kl_on_vault.into()).unwrap_err().contains("frozen vault"));
-        }
-
-        // Switch the manifest's shielded account to off-vault (`out == None`) for keeperless clearing.
-        let mut off_shielded = Env::new(m, None, &dir.path().join("probe")).unwrap().pool.unwrap().shielded;
-        off_shielded.out = None;
-        let notes_key = Env::new(m, None, &dir.path().join("probe")).unwrap().pool.unwrap().notes;
-        let off_vault_vk = wide(&vk_of(&VkDesc::Shielded(off_shielded)));
-        let accounts: Vec<(Root, Account)> = m
-            .genesis_ledger()
-            .unwrap()
-            .accounts()
-            .map(|(&k, a)| {
-                let mut a = a.clone();
-                if k == notes_key
-                    && let Account::Vk(v) = &mut a
-                {
-                    v.vk = off_vault_vk;
-                }
-                (k, a)
-            })
-            .collect();
-        let rebuilt = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap();
-        m.genesis_ledger_hex = hex::encode(rebuilt.to_snapshot_bytes());
-        let env = |n: u8| {
-            let mut e = Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
-            e.pool.as_mut().unwrap().shielded.out = None;
-            e
-        };
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, m).unwrap();
         let mut t = Two::new(sequencer, member, state);
         let pool = t.member.pool.clone().unwrap();
-        assert!(pool.shielded.out.is_none());
+        // A pool with a vault behind it, as every one that keygen makes.
+        assert!(pool.shielded.out.is_some() && !t.member.keeps_caps());
         let venue_id = address_of(&pool.pool);
         t.batch(&[(pool.faucet, 1 << 44), (venue_id, m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
         let mut who: Vec<Trader> = (0..3).map(Trader::new).collect();
@@ -7775,14 +7774,14 @@ mod tests {
         assert!(draft.offer(&mut t.sequencer, poisoned.into()).is_err());
         assert!(draft.swaps.is_empty());
 
-        // 3. Hybrid batch clears all 3 orders: 2 keeperless orders go to `Pending`, 1 keeper order settles in-block.
+        // 3. The batch clears all three: each waits for its owner, and the one whose wallet sent what opens it as well.
         let pre_hybrid = t.state.clone();
         let buy_keeper_order = buy_keeper.clone();
         let cleared = t.batch(&[], vec![buy_kl, sell_kl, buy_keeper], &[]);
         assert!(cleared.results.iter().all(Result::is_ok), "{:?}", cleared.results);
         assert_eq!(cleared.results[0].as_ref().unwrap()["pendingSelfSettle"], json!(true));
         assert_eq!(cleared.results[1].as_ref().unwrap()["pendingSelfSettle"], json!(true));
-        assert!(cleared.results[2].as_ref().unwrap()["money"].is_string());
+        assert_eq!(cleared.results[2].as_ref().unwrap()["pendingSelfSettle"], json!(true));
 
         // Step-proof verification WITHOUT authenticated `World::flow` MUST reject deferred `Op::Flow` legs!
         assert!(stripped(&t.member.world, &t.member.of, cleared.batch.claims(), &cleared.proofs).is_err());
@@ -7791,13 +7790,12 @@ mod tests {
         let sell_escrow = sell_cap.escrow(&money_asset, &goods_asset).commitment();
         let keeper_escrow = keeper_spend.made[0];
         let notes_after_clear = t.state.notes.as_ref().unwrap();
-        assert_eq!(notes_after_clear.pending().len(), 2);
+        assert_eq!(notes_after_clear.pending().len(), 3);
         let clear = *notes_after_clear.pending().get(&buy_escrow).expect("buy escrow pending");
         assert_eq!(notes_after_clear.pending().get(&sell_escrow), Some(&clear));
-        assert!(!notes_after_clear.pending().contains_key(&keeper_escrow));
+        assert_eq!(notes_after_clear.pending().get(&keeper_escrow), Some(&clear));
 
-        // Every unit, with two of the three orders not settled yet: what their owners will be paid by the rule is in the account beside the kept order's
-        // notes and the reserve. Eighty grains were bought of the pool, which has its fee.
+        // Every unit, with no order settled yet: what their owners will be paid by the rule is in the account beside the reserve. Eighty grains were bought of the pool, which has its fee.
         let MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(kept), .. } = &buy_keeper_order else { unreachable!() };
         let all_caps = [buy_cap.clone(), sell_cap.clone(), KeeperFillCap::from_bytes(&hex::decode(kept).unwrap()).unwrap()];
         let x = flow_audit(&pool, &pre_hybrid, &t.state, &clear, &all_caps);
@@ -7840,14 +7838,20 @@ mod tests {
 
         let s_batch = t.batch(&[], vec![settle_buy.clone(), settle_sell], &[]);
         assert!(s_batch.results.iter().all(Result::is_ok), "{:?}", s_batch.results);
-        assert!(t.state.notes.as_ref().unwrap().pending().is_empty());
-        assert_eq!(&t.state.notes.as_ref().unwrap().shown()[..50], &t.state.notes.as_ref().unwrap().flow_pending_base()[..]);
+        assert_eq!(t.state.notes.as_ref().unwrap().pending().keys().collect::<Vec<_>>(), [&keeper_escrow]);
 
         // 6. Double-claim of an already self-settled escrow MUST be refused.
         let replay = t.batch(&[], vec![settle_buy], &[]);
         assert!(replay.results[0].is_err(), "double self-settle must fail");
 
-        // 7. Attempting FlowSelfSettle on a keeper-settled escrow MUST be refused.
+        // The third settles much later, and nothing waits any more.
+        t.batch(&[], vec![], &[]);
+        let last = settlements(&t, &[(buy_keeper_order, keeper_spend)], &clear);
+        assert!(t.batch(&[], last, &[]).results[0].is_ok());
+        assert!(t.state.notes.as_ref().unwrap().pending().is_empty());
+        assert_eq!(&t.state.notes.as_ref().unwrap().shown()[..50], &t.state.notes.as_ref().unwrap().flow_pending_base()[..]);
+
+        // 7. An escrow that does not wait is settled by nobody.
         let fake_keeper_settle = MempoolAction::FlowSelfSettle {
             escrow_cm_hex: hex::encode(keeper_escrow),
             money_record: ShieldedRecordWire { sealed_hex: Some("00".repeat(24)), ..buy_rec.clone() },
@@ -7855,7 +7859,51 @@ mod tests {
             proof_hex: "00".into(),
         };
         let bad_keeper_claim = t.batch(&[], vec![fake_keeper_settle], &[]);
-        assert!(bad_keeper_claim.results[0].is_err(), "keeper-settled escrow cannot be self-settled");
+        assert!(bad_keeper_claim.results[0].is_err(), "an escrow that does not wait");
+    }
+
+    /// Orders of which none meets another clear as well: each waits with a clearing that gives it nothing and all of its escrow back, no more and no less, and the pool is not asked. And an escrow that waits is not made
+    /// again: a second order with it is refused where it comes in, and not in the batch that is locked with it.
+    #[test]
+    fn orders_that_meet_nobody_have_all_of_it_back_and_an_escrow_waits_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (mut sequencer, member) = (env(1), env(2));
+        sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        t.batch(&[(pool.faucet, 1 << 44), (address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports)], vec![], &[]);
+        let mut who: Vec<Trader> = (0..4).map(Trader::new).collect();
+        let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
+        assert!(t.batch(&[], pays, &[]).results.iter().all(Result::is_ok));
+        // Buyers alone, buyers under the sellers, and sellers alone.
+        for (sides, ticks) in [([false, false], [80, 20]), ([false, true], [20, 80]), ([true, true], [10, 90])] {
+            let until = t.state.tip.slot + 3;
+            let amount = |sell: bool| if sell { 300_000_000 } else { 2 * SOL };
+            let orders = [0, 1].map(|i| who[i].offer(&t, sides[i], amount(sides[i]), ticks[i], until));
+            let (before, caps) = (t.state.clone(), caps_of(&orders));
+            let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
+            assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true))), "{sides:?} {:?}", a.results);
+            let clear = *t.state.notes.as_ref().unwrap().pending().get(&orders[0].1.made[0]).unwrap();
+            assert_eq!((clear.k_buy, clear.k_sell), (0, 0));
+            let x = flow_audit(&pool, &before, &t.state, &clear, &caps);
+            assert_eq!((x.crossed, x.gave, x.paid, x.pool_fee), ([0, 0], 0, 0, 0));
+            let back = |c: &KeeperFillCap| { let m = c.mint(&clear, &amm::note_asset(NATIVE), &amm::note_asset(pool.shielded.asset)).unwrap(); (m.money.amount, m.goods.amount) };
+            for (c, sell) in caps.iter().zip(sides) {
+                assert_eq!(back(c), if sell { (0, c.amount) } else { (c.amount, 0) });
+            }
+            // The same escrow again, by another note of its owner: it waits already.
+            let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+            assert!(draft.offer(&mut t.sequencer, orders[0].0.clone().into()).is_err());
+            assert!(draft.swaps.is_empty());
+            drop(draft);
+            let settle = settlements(&t, &orders, &clear);
+            assert!(t.batch(&[], settle, &[]).results.iter().all(Result::is_ok));
+            assert!(t.state.notes.as_ref().unwrap().pending().is_empty());
+        }
     }
 
     #[test]

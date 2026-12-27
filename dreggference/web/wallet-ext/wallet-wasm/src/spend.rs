@@ -140,8 +140,8 @@ record! {
         avoid: Option<Vec<Hex<32>>>,
         /// What the account's venue asks beside the spend, where it asks for anything.
         gate: Option<Gate>,
-        /// Explicit opt-in to disclose plaintext order terms (`KeeperFillCap`) to the sequencer for same-block keeper settlement.
-        /// Defaults to `false` (keeperless zero-disclosure mode: proved by `FlowOrderAdmission`, self-settled by the owner).
+        /// The user lets the sequencer read the order (`KeeperFillCap`), which then pays it in its batch. It is asked for, and sent, only where Solana follows every leg of the account itself and reads no
+        /// order that waits. Everywhere else nobody is sent what opens an order, whatever this says: it clears by its ciphertext, and this wallet settles it.
         use_keeper: Option<bool>,
     }
 }
@@ -912,8 +912,8 @@ impl Swap {
         let order = FlowOrder::new(pins, &self.of, self.sell, amount, least, self.until.0, self.to.as_ref())?;
         let FlowOrder { market, scope, venue, ladder, give, goods, spec, collateral, intent, .. } = order;
         let FlowOrderSpec { lot_qty: lots, limit_tick, .. } = spec;
-        let keeperless = !self.use_keeper.unwrap_or(false);
-        if keeperless && self.of.exit.is_some() {
+        let keeperless = !self.of.key().on_l1();
+        if !keeperless && !self.use_keeper.unwrap_or(false) {
             return Err("This vault requires a keeper. Review disclosure of the order terms before submitting.".into());
         }
         let key = FlowEpochKey::from_bytes(&market.epoch_key.0).map_err(|e| format!("Invalid pinned flow epoch key: {e:?}"))?;
@@ -945,7 +945,7 @@ impl Swap {
         let terms_effect = if keeperless {
             info(
                 "Who learns the terms",
-                "The sequencer receives an encrypted order. You must collect the payout after clearing.",
+                "Nobody. The sequencer receives an encrypted order, of which only the sum over a batch is ever opened. This wallet collects the payout after clearing.",
             )
         } else {
             warn(
@@ -1010,7 +1010,7 @@ impl Swap {
 
 impl SelfSettle {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<SelfSettlePlan, String> {
-        if self.of.exit.is_some() {
+        if self.of.key().on_l1() {
             return Err("This vault requires keeper settlement.".into());
         }
         let order = FlowOrder::new(pins, &self.of, self.sell, self.amount.0, self.least.0, self.until.0, self.to.as_ref())?;

@@ -215,11 +215,11 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     assert_eq!(clean(&n), [0, 1, 2, 3], "what the faucet pays is clean");
 
     let until = n.t.state.tip.slot + 40;
-    let (bare, _) = who[0].offer(&n.t, false, SOL, 1, until);
+    let (bare, good_spend) = who[0].offer(&n.t, false, SOL, 1, until);
     let good = with(&bare, &admission(&n, &who[0], &alice, 1).unwrap());
     // Bob is of another region, and Alice's admission is for her own spend.
     let abroad = with(&bare, &admission(&n, &who[0], &bob, 2).unwrap());
-    let (hers, _) = who[1].offer(&n.t, true, 200_000_000, 0, until);
+    let (hers, sale_spend) = who[1].offer(&n.t, true, 200_000_000, 0, until);
     let sale = with(&hers, &admission(&n, &who[1], &alice, 3).unwrap());
     let MempoolAction::FlowCurveOrder { admission_hex: Some(a), .. } = &good else { unreachable!() };
     let all_of = [bare.clone(), abroad, with(&hers, a), with(&bare, "00"), good.clone(), sale.clone()];
@@ -229,7 +229,11 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     refused(&a.results[1], "attribute 1");
     refused(&a.results[2], "does not hold here");
     refused(&a.results[3], "not an admission");
-    assert!(a.results[4..].iter().all(|r| r.as_ref().unwrap()["money"].is_string()), "{:?}", a.results);
+    assert!(a.results[4..].iter().all(|r| r.as_ref().unwrap()["pendingSelfSettle"] == json!(true)), "{:?}", a.results);
+    // Each owner settles its own, and what an admitted order comes to is clean as well.
+    let clear = *n.t.state.notes.as_ref().unwrap().pending().values().next().unwrap();
+    let settle = super::settlements(&n.t, &[(good.clone(), good_spend), (sale.clone(), sale_spend)], &clear);
+    assert!(n.t.batch(&[], settle, &[]).results.iter().all(Result::is_ok));
     let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
     let traded = all(&n);
     assert!(traded.len() > 4 && clean(&n) == traded, "what an admitted trade makes is clean");

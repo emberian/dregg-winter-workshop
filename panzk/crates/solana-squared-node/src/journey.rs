@@ -631,7 +631,8 @@ impl Journey {
         Ok((ticket, named.unwrap_or(next.saturating_sub(1))))
     }
 
-    /// Build a confidential `FlowCurveOrder` (`Pool5Spend` + `FlowOrderCiphertext` + `KeeperFillCap`) and return `(swap_body, change_cm, spent_nullifier)`.
+    /// Build a confidential `FlowCurveOrder` (`Pool5Spend` + `FlowOrderCiphertext` + `KeeperFillCap`) and return `(swap_body, change_cm, spent_nullifier, cap)`.
+    /// What opens the order goes with it only where Solana follows every leg of the account, and a keeper pays it.
     #[allow(clippy::too_many_arguments)]
     fn build_flow_order(
         &self,
@@ -645,7 +646,7 @@ impl Journey {
         give: u64,
         limit_tick: u8,
         slot: u64,
-    ) -> Result<(Value, [u8; 32], [u8; 32]), String> {
+    ) -> Result<(Value, [u8; 32], [u8; 32], KeeperFillCap), String> {
         let inst = self.m.step_chain()?.instance();
         let (scope, venue) = (amm::scope(&inst, &pool_env.notes), amm::flow_venue(&pool_env.shielded));
         let gives = if side == FlowSide::Sell { pool_env.amm.asset } else { NATIVE };
@@ -675,7 +676,7 @@ impl Journey {
             .prove_for(self.m.bin_profile(), fresh_secret()?, pool_env.shielded.on_l1())
             .map_err(|e| format!("flow spend proof: {e:?}"))?;
         let nf = spend.nullifiers[0];
-        let body = json!({
+        let mut body = json!({
             "venueId": hex::encode(venue),
             "until": until.to_string(),
             "spend": hex::encode(spend.to_bytes()),
@@ -683,14 +684,16 @@ impl Journey {
             "flowAdmit": flow_admit_hex,
             "payout": wallet_record_json(&payout),
             "change": wallet_record_json(&change),
-            "keeperCap": hex::encode(cap.to_bytes()),
         });
-        Ok((body, left.commitment(), nf))
+        if pool_env.shielded.on_l1() {
+            body["keeperCap"] = json!(hex::encode(cap.to_bytes()));
+        }
+        Ok((body, left.commitment(), nf, cap))
     }
 
     /// Submit two crossing confidential `FlowCurveOrder`s (`buyer` using the note shielded from L1 + `seller` using USD),
-    /// verify same-block `Op::Flow` clearing mints both 2-output `DRGPOOL5` note pairs, nullifiers enter oblivious buckets,
-    /// and the clearing batch settles on L1.
+    /// have each owner settle its own once the batch has cleared both, verify that each finds its 2-output `DRGPOOL5` note pair, that the nullifiers enter
+    /// the oblivious buckets, and that the clearing batch settles on L1.
     fn exercise_flow_curve_clearing(
         &self,
         dir: &Path,
@@ -729,14 +732,14 @@ impl Journey {
         let (mut bought, mut sold) = (None, None);
         // The change and the nullifier of each order that went out, bought and sold: the node may have met one and been gone before it said so. Then the change is among the notes, and the order is not offered
         // again.
-        let mut offered = [vec![], vec![]];
+        let mut offered: [Vec<([u8; 32], [u8; 32], KeeperFillCap, Value)>; 2] = [vec![], vec![]];
         self.until("both flow orders to be met", || {
             self.certified()?;
             let state = self.ask("/state", None)?;
             let leaves = state["of"]["leaves"].as_array().ok_or("state.of.leaves is not an array")?;
             for (went, done) in offered.iter().zip([&mut bought, &mut sold]) {
                 if done.is_none() {
-                    *done = went.iter().find(|(change, _)| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(change)))).map(|(change, nf)| (Value::Null, *change, *nf));
+                    *done = went.iter().find(|x| leaves.iter().any(|l| l.as_str() == Some(&hex::encode(x.0)))).map(|x| (Value::Null, x.0, x.1));
                 }
             }
             if bought.is_some() && sold.is_some() {
@@ -753,17 +756,17 @@ impl Journey {
             let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)).transpose()?;
             let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)).transpose()?;
             for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
-                went.extend(order.as_ref().map(|(_, change, nf)| (*change, *nf)));
+                went.extend(order.as_ref().map(|(body, change, nf, cap)| (*change, *nf, cap.clone(), body["payout"].clone())));
             }
             // Together, so that one batch may have both.
             let [b, a] = std::thread::scope(|s| {
                 [&buy, &sell].map(|o| o.as_ref().map(|(body, ..)| s.spawn(move || self.ask("/swap", Some(body))))).map(|t| t.map(|t| t.join().unwrap_or_else(|_| Err("a thread that offered an order panicked".into()))))
             });
-            let met = |v: &Value| v["money"].is_string() && v["goods"].is_string();
+            let met = |v: &Value| v["pendingSelfSettle"] == true || v["money"].is_string() && v["goods"].is_string();
             let mut wrong = None;
             for (order, answer, done) in [(buy, b, &mut bought), (sell, a, &mut sold)] {
                 match (order, answer) {
-                    (Some((_, change, nf)), Some(Ok(v))) if met(&v) => *done = Some((v, change, nf)),
+                    (Some((_, change, nf, _)), Some(Ok(v))) if met(&v) => *done = Some((v, change, nf)),
                     (_, Some(Err(e))) => wrong = Some(e),
                     _ => {}
                 }
@@ -775,9 +778,29 @@ impl Journey {
         })?;
         let ((bought, buy_change_cm, buy_nf), (sold, _, sell_nf)) = bought.zip(sold).ok_or("orders that were met and are gone")?;
         self.certified()?;
-
+        let clearing = self.ask("/state", None)?;
+        // Nobody else can open either order, so each owner settles its own, a batch or a year later. Whoever's answer was lost finds it settled.
+        let of = |v: &Value| v.as_str().map(String::from);
+        let mut seller_has = [of(&sold["money"]), of(&sold["goods"])];
+        if !pool_env.shielded.on_l1() {
+            let scope = amm::scope(&self.m.step_chain()?.instance(), &pool_env.notes);
+            for (i, (went, nf)) in offered.iter().zip([&buy_nf, &sell_nf]).enumerate() {
+                let (_, _, cap, payout) = went.iter().find(|x| x.1 == *nf).ok_or("an order that was met and never went out")?;
+                let escrow = crate::flow_claim::escrow_of(pool_env, cap);
+                let clear = crate::flow_claim::cleared_at(&clearing, &escrow).ok_or("a cleared order whose escrow does not wait")?;
+                let body = crate::flow_claim::settlement(pool_env, &scope, cap, payout, &clear, self.m.bin_profile())?;
+                if i == 1 {
+                    seller_has = [of(&body["moneyRecord"]["commitment"]), of(&body["goodsRecord"]["commitment"])];
+                }
+                self.until("an owner's settlement of its order", || match self.ask("/flow-settle", Some(&body)) {
+                    Ok(_) => Ok(Some(())),
+                    Err(e) => Ok(crate::flow_claim::cleared_at(&self.ask("/state", None)?, &escrow).is_none().then_some(())).and_then(|done| if done.is_some() { Ok(done) } else { Err(e) }),
+                })?;
+            }
+            self.certified()?;
+        }
         let after = self.ask("/state", None)?;
-        let cleared = &after["cleared"];
+        let cleared = &clearing["cleared"];
         if num(&cleared["filled"])? < 2 {
             return Err(format!("expected >= 2 filled orders in Op::Flow clearing, got {cleared}"));
         }
@@ -798,8 +821,8 @@ impl Journey {
         let has = |cm: Option<&str>, asset, amount: &dyn Fn(u64) -> bool| {
             seller_after.iter().any(|(_, o)| cm.is_none_or(|cm| hex::encode(o.note.commitment()) == cm) && o.note.asset_id == asset && amount(o.note.amount))
         };
-        let paid = has(sold["money"].as_str(), amm::note_asset(NATIVE), &|n| n > 0);
-        if !paid && !has(sold["goods"].as_str(), amm::note_asset(pool_env.amm.asset), &|n| n == sell_collateral) {
+        let paid = has(seller_has[0].as_deref(), amm::note_asset(NATIVE), &|n| n > 0);
+        if !paid && !has(seller_has[1].as_deref(), amm::note_asset(pool_env.amm.asset), &|n| n == sell_collateral) {
             return Err(format!("the seller was paid nothing and does not have the {sell_collateral} units back that it offered"));
         }
         if !paid {
@@ -828,7 +851,7 @@ fn is(what: &str, got: u64, want: u64) -> Result<(), String> {
 /// Take it on the network of `manifest`. The users' keys are kept in `dir`, so that nothing they hold is lost.
 /// When `manifest.genesis_pool` is present, this also verifies the confidential DeFi path end-to-end:
 /// `/v1/oblivious/l1-snapshot`, `/pool/buckets`, `MempoolAction::Shield` into `DRGPOOL5`, single-use GGM `/ggm/ticket` + `SealedGgEnvelope`,
-/// and crossing `FlowCurveOrder`s clearing via same-block `Op::Flow` into 2-output `DRGPOOL5` notes and settling on L1.
+/// and crossing `FlowCurveOrder`s that clear by their sum, are settled by their owners into 2-output `DRGPOOL5` notes, and settle on L1.
 ///
 /// The last line it prints says in which batch each step was, and names the steps that were left out ([`ENVELOPE`], [`ORDERS`], [`NOTE`]): a network may lack what they need. `private_orders` is
 /// whether to bring any.
@@ -919,7 +942,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         if flow_active && private_orders {
             let (cleared_seq, tick) = j.exercise_flow_curve_clearing(dir, &mut buyer, cm, &pool_env, &network)?;
             flow_cleared = Some((cleared_seq, tick));
-            j.say(format_args!("crossing FlowCurveOrders cleared via same-block Op::Flow in batch {cleared_seq}{} and settled on L1", tick.map_or(String::new(), |t| format!(" (tick {t})"))));
+            j.say(format_args!("crossing FlowCurveOrders cleared in batch {cleared_seq}{}, each owner settled its own, and the batch settled on L1", tick.map_or(String::new(), |t| format!(" (tick {t})"))));
         }
     }
 

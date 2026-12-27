@@ -172,7 +172,7 @@ pub enum WalRecord {
         seq: u64,
         by: Vec<([u8; 32], [u8; 64])>,
     },
-    /// A sequencer's: an order of a flow curve that it proposes a batch with, as JSON, with what pays it, which no batch has.
+    /// A sequencer's: an order of a flow curve that it proposes a batch with, as JSON, and with what pays it where a keeper does, which no batch has. The state names those that wait and does not have them.
     FlowOrderTaken {
         order: Vec<u8>,
     },

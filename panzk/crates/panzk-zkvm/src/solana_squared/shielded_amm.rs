@@ -1103,6 +1103,17 @@ impl FlowPaid {
         Self::prove_hybrid(key, scope, clear, caps, [0, 0], Vec::new(), pool_paid, profile, seed)
     }
 
+    /// What a batch says that lets all of its orders wait for their owners: no more than the clearing, the grains that cross, what the venue paid for them, and the escrows. It has no proof and nothing to choose, so whoever
+    /// opens the sums makes the same one.
+    pub fn waiting(clear: FlowClear, demand: &super::flow_curve::AggregateExcessDemand, pool_paid: Option<u64>, escrows: Vec<Hash>) -> Result<Self, String> {
+        let (bought, sold) = (clear.bought(demand), clear.sold(demand));
+        let crossed = |more: u128, less: u128| u64::try_from(more.saturating_sub(less)).map_err(|_| "more grains than an order can be of".to_string());
+        Ok(FlowPaid {
+            clear, notes: vec![], runs: vec![], amounts: vec![], pool_paid,
+            waiting_crossed: [crossed(bought, sold)?, crossed(sold, bought)?], waiting_escrows: escrows,
+        })
+    }
+
     /// Pay the kept orders in `caps` (which may be empty for a pure-keeperless batch), recording `waiting_crossed`
     /// grains and `waiting_escrows` for the keeperless `waiting` orders of the same clearing (`PanZk.Pool.FlowSelfSettle.Hybrid`).
     #[allow(clippy::too_many_arguments)]
@@ -1319,7 +1330,7 @@ impl OpenedFlow {
         let c = f.paid.clear;
         if *scope != self.scope || self.terms.venue != flow_venue(key)
             || self.terms.money != note_asset(NATIVE) || self.terms.goods != note_asset(key.asset)
-            || !FlowClear::candidates(&self.terms.ladder, &self.demand).contains(&c)
+            || !FlowClear::clearings(&self.terms.ladder, &self.demand).contains(&c)
             || self.orders.len() != f.orders.len() + f.waiting.len()
             || f.orders.iter().chain(&f.waiting).any(|o| self.orders.get(&o.spend.made[0]) != Some(&(o.ciphertext, o.spend.made[2]))) {
             return Err("a deferred clearing outside the admitted sum".into());
@@ -1409,8 +1420,8 @@ impl FlowBatch {
             || !self.paid.waiting_escrows.iter().copied().eq(self.waiting.iter().map(|o| o.spend.made[0])) {
             return Err("duplicate, zero or mismatched flow escrows".into());
         }
-        if !self.waiting.is_empty() && key.out.is_some() {
-            return Err("a frozen vault cannot unwind a pending flow escrow".into());
+        if !self.waiting.is_empty() && on_l1 {
+            return Err("Solana follows this account's legs, and reads no order that waits".into());
         }
         if self.waiting.is_empty() && self.paid.waiting_crossed != [0, 0] {
             return Err("waiting crossed grains without waiting orders".into());
@@ -2262,9 +2273,6 @@ impl Shielded {
 
     /// Pay the orders of a flow curve, at `slot`.
     pub fn flowed(&self, f: FlowBatch, slot: u64, opened: Option<&OpenedFlow>) -> Result<Made, String> {
-        if self.key.out.is_some() && !f.waiting.is_empty() {
-            return Err("a frozen vault cannot unwind a pending flow escrow".into());
-        }
         let m = f.moves(&self.key, self.view.reserve, opened)?.1;
         self.made(Op::Flow(Box::new(f)), m, slot)
     }

@@ -534,7 +534,8 @@ export class Wallet {
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
     try {
-      const shown = await this.ask<string>("intent", { origin, review, network: name, proves, presents, submitsFlow: kind === "submitFlowOrder" }, undefined, proves ? work : undefined);
+      // An order that cleared is settled without another question, in the wallet's own page: the user approved whom it pays and at what limit, and this names nobody else and spends nothing.
+      const shown = kind === "settleFlowOrder" && review.refused === null && (this.own || origin === OWN) ? review.shown : await this.ask<string>("intent", { origin, review, network: name, proves, presents, submitsFlow: kind === "submitFlowOrder" }, undefined, proves ? work : undefined);
       if (review.refused !== null && (presents || gated) && !this.own && origin !== OWN) throw new Error(DECLINED);
       if (review.refused !== null) throw new Error(presents || gated || this.own || origin === OWN ? review.refused.charAt(0).toUpperCase() + review.refused.slice(1) + "." : "Blind signing refused: " + review.refused + ".");
       if (shown !== review.shown) throw new Error(DECLINED);

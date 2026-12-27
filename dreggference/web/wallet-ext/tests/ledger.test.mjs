@@ -457,6 +457,29 @@ test("a cleared escrow outlives expiry and both spent inputs, and can be collect
   assert.equal((await ledger.settleFlow("order")).seq, "3");
   assert.deepEqual((await ledger.overview()).waiting, []);
   await assert.rejects(ledger.settleFlow("order"), /no pending payout/);
+  assert.equal(await ledger.collectOrders(), 0);
+});
+
+test("cleared orders are collected without being asked for, and one that fails waits for the next time", async () => {
+  const orders = [1, 2].map(i => ({ id: "order" + i, status: "done", offer: { intent: h(32 + i), sell: false, amount: "9000", least: "512", until: "2", nullifier: h(40 + i) } }));
+  const of = { spent: orders.map(o => o.offer.nullifier), leaves: [], records: [], asset: "7" };
+  const net = { batches: 4, exits: {}, state: { of, pendingFlowSettles: orders.map(o => ({ escrowCm: o.offer.intent, tick: 4, price: "14", size: "1", kBuy: "256", kSell: "256" })) } };
+  const { wallet, ledger } = played(net, orders);
+  let away = orders[0].offer.nullifier;
+  wallet.approve = async ({ settleFlowOrder: r }) => {
+    if (r.nullifier === away) throw new Error("The prover stopped.");
+    const escrowCm = orders.find(o => o.offer.nullifier === r.nullifier).offer.intent;
+    return { escrowCm, moneyRecord: { commitment: "aa" + escrowCm.slice(2) }, goodsRecord: { commitment: "bb" + escrowCm.slice(2) }, proof: "cafe" };
+  };
+  net.settle = body => {
+    net.state.pendingFlowSettles = net.state.pendingFlowSettles.filter(c => c.escrowCm !== body.escrowCm);
+    const [money, goods] = [body.moneyRecord.commitment, body.goodsRecord.commitment];
+    of.leaves.push(money, goods);
+    return { money, goods };
+  };
+  assert.deepEqual([await ledger.collectOrders(), net.state.pendingFlowSettles.length], [1, 1]);
+  away = "";
+  assert.deepEqual([await ledger.collectOrders(), await ledger.collectOrders(), net.state.pendingFlowSettles.length], [1, 0, 0]);
 });
 
 test("a shut window ends an offer without a new batch, but an escrow still pays", async () => {

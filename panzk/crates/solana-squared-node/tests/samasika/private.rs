@@ -9,7 +9,7 @@ use serde_json::json;
 use solana_squared_node::book::PublicPart;
 use solana_squared_node::note_history::Told;
 
-use super::trader::{Trader, asks_ticket, envelope, usd};
+use super::trader::{Trader, asks_ticket, envelope, settles, usd};
 use super::*;
 
 /// The stakes of the public network, in least bonds.
@@ -161,11 +161,12 @@ fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
     s.look_for(&mut [&mut buyer, &mut seller], [2, 2]);
 
     // The first producer is asked for what the others have, so it stays: an order in a batch of its own is taken back, and offered anew.
-    let mut maker = 0;
+    let (mut maker, mut bought) = (0, None);
     for _ in 0..12 {
         let (from, note, had) = (s.blocks().len() as u64, buyer.largest(NATIVE), buyer.notes.len());
-        let (buy, _, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &note, SOL, 80, 1_000);
-        let id = s.act(p(1), buy);
+        let (buy, cap, _) = buyer.offer_of(s.producer(0), FlowSide::Buy, &note, SOL, 80, 1_000);
+        let id = s.act(p(1), buy.clone());
+        bought = Some((buy, cap));
         assert_eq!(s.told(id).unwrap()["waits"], true);
         s.until("one state", 60_000, Sim::agree);
         let has = |n: &u64| PublicPart::from_bytes(&s.body(*n).public).unwrap().items.iter().any(|i| matches!(i.action, MempoolAction::FlowCurveOrder { .. }));
@@ -189,10 +190,16 @@ fn an_order_that_waits_outlives_a_restart_of_all_and_whoever_made_its_batch() {
 
     let had = [buyer.notes.len(), seller.notes.len()];
     let note = seller.largest(usd(s.producer(0)));
-    let (sell, _, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &note, 200_000_000, 50, 1_000);
+    let (sell, cap, _) = seller.offer_of(s.producer(0), FlowSide::Sell, &note, 200_000_000, 50, 1_000);
     let to = (1..5).find(|i| *i != maker as u32).unwrap();
-    s.act(p(to), sell);
-    s.until("both are paid", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
+    s.act(p(to), sell.clone());
+    s.until("both have cleared", 240_000, |s| s.producer(0).head().unwrap().cleared.as_ref().is_some_and(|c| c.filled == 2));
+    s.until("one state", 60_000, Sim::agree);
+    for (order, cap) in [bought.unwrap(), (sell, cap)] {
+        let id = s.act(p(0), settles(s.producer(0), &order, &cap));
+        s.told(id).unwrap();
+        s.until("one state", 60_000, Sim::agree);
+    }
     s.look_for(&mut [&mut buyer, &mut seller], [had[0] + 2, had[1] + 2]);
     assert_eq!(waits(&s), 0);
 }
@@ -252,18 +259,19 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
     // Two orders to two producers, neither of whom knows who makes the batch. One alone is opened by nobody.
     let from = s.blocks().len() as u64;
     let had = [buyer.notes.len(), seller.notes.len()];
-    let mut cleared = false;
+    let (mut cleared, mut made) = (false, vec![]);
     for _ in 0..6 {
-        let (buy, _) = buyer.offer(s.producer(0), FlowSide::Buy, SOL, 80);
-        let first = s.act(p(1), buy);
+        let (buy, buy_cap) = buyer.offer(s.producer(0), FlowSide::Buy, SOL, 80);
+        let first = s.act(p(1), buy.clone());
         assert_eq!(s.told(first).unwrap()["waits"], true);
         assert!(s.openings(from).is_empty());
         s.until("one state", 60_000, Sim::agree);
-        let (sell, _) = seller.offer(s.producer(0), FlowSide::Sell, 200_000_000, 50);
-        let second = s.act(p(3), sell);
+        let (sell, sell_cap) = seller.offer(s.producer(0), FlowSide::Sell, 200_000_000, 50);
+        let second = s.act(p(3), sell.clone());
+        made = vec![(buy, buy_cap), (sell, sell_cap)];
         match s.told(second) {
             Ok(sold) => {
-                assert!(sold["money"].is_string() && sold["goods"].is_string(), "{sold}");
+                assert!(sold["pendingSelfSettle"] == true, "{sold}");
                 cleared = true;
             }
             // Nothing is opened for a block that loses its number to another: an order that was in such a block is shut to nobody, and no owner is told that it was opened.
@@ -280,6 +288,14 @@ fn whoever_wins_the_slot_its_lock_opens_what_its_batch_has_sealed() {
         }
     }
     assert!(cleared, "two private orders never met");
+    // Each owner settles its own, by whichever producer: nobody else can.
+    s.until("one state", 60_000, Sim::agree);
+    for (order, cap) in &made {
+        let settles = settles(s.producer(0), order, cap);
+        let id = s.act(p(2), settles);
+        s.told(id).unwrap();
+        s.until("one state", 60_000, Sim::agree);
+    }
     s.look_for(&mut [&mut buyer, &mut seller], [had[0] + 2, had[1] + 2]);
     let opened = s.openings(from);
     let [(seq, public)] = &opened[..] else { panic!("{} batches opened something", opened.len()) };

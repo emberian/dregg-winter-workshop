@@ -91,6 +91,11 @@ pub(crate) struct Caps {
 }
 
 impl Caps {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
+
     pub(crate) fn get(&self, note: &Hash) -> Option<&(KeeperFillCap, u64)> {
         self.of.get(note)
     }

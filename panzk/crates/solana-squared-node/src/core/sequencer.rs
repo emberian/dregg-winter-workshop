@@ -921,7 +921,8 @@ impl Sequencer {
             let a: MempoolAction = serde_json::from_slice(b).map_err(why)?;
             let of = intent_of(&a).ok_or("an order in the log that is none")?;
             // One that is past its last slot is nobody's any more.
-            if (resumed.contains(&of) || !replay.flow_opened.contains(&of)) && c.env.keep_cap(&mut a.clone(), head.ledger.slot + 1).is_ok() {
+            let good = matches!(&a, MempoolAction::FlowCurveOrder { until, .. } if *until > head.ledger.slot);
+            if good && (resumed.contains(&of) || !replay.flow_opened.contains(&of)) && c.env.keep_cap(&mut a.clone(), head.ledger.slot + 1).is_ok() {
                 taken.insert(of, a);
             }
         }
@@ -1151,6 +1152,8 @@ impl Sequencer {
             return Ok(vec![reply(req_id, Err(format!("this network stands still at batch {}, which nobody can prove: nothing is taken", s.seq)))]);
         }
         c.know_draw(self.head.seq);
+        // What opens an order is dropped here, before it is held, logged or passed to the other producers: an order clears by its ciphertext, and nobody needs to read it.
+        c.env.drop_cap(&mut a);
         if let Err(e) = self.thoughts.add(&c.env, &self.head, a.does_mut()) {
             return Ok(vec![reply(req_id, Err(e))]);
         }
@@ -1427,14 +1430,16 @@ impl Sequencer {
         Ok(())
     }
 
-    fn act(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
+    fn act(&mut self, c: &mut Common, req_id: Option<u64>, mut action: MempoolAction) -> Result<(), String> {
         let desk = desks(&action);
+        // Another producer may have sent it.
+        c.env.drop_cap(&mut action);
         if let MempoolAction::FlowCurveOrder { keeper_cap_hex, flow_admit_hex, .. } = &action {
             if flow_admit_hex.is_none() {
                 return Err("flow order requires a flow admission proof".into());
             }
-            if keeper_cap_hex.is_none() && c.env.pool.as_ref().is_some_and(|p| p.shielded.out.is_some()) {
-                return Err("a frozen vault cannot unwind a pending flow escrow".into());
+            if keeper_cap_hex.is_none() && c.env.keeps_caps() {
+                return Err(crate::book::ASKS_A_KEEPER.into());
             }
         }
         if intent_of(&action).is_some_and(|n| self.summed.contains(&n)) {
@@ -1657,7 +1662,7 @@ impl Sequencer {
         let public = self.inputs(c, None)?;
         let Some(p) = self.close(c, None, public, &mut out)? else { return Ok(out) };
         let waiting = std::mem::take(&mut self.waiting);
-        self.keep_caps(wal, &waiting)?;
+        self.keep_orders(wal, &waiting)?;
         self.log(c, wal, &p)?;
         out.extend(self.launch(c, wal, p, waiting)?);
         Ok(out)
@@ -1690,9 +1695,10 @@ impl Sequencer {
         }
     }
 
-    /// Have the log keep the orders of a flow curve among `waiting` with what pays them, which no batch says: whoever starts again pays them by the log.
-    fn keep_caps(&mut self, wal: &mut Wal, waiting: &[Waiting]) -> Result<(), String> {
-        for a in waiting.iter().map(|w| &w.action).filter(|a| matches!(a, MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(_), .. })) {
+    /// Have the log keep the orders of a flow curve among `waiting`: the state after a batch names those that wait and does not have them, so whoever starts again has them from here, with what pays
+    /// them where a keeper does.
+    fn keep_orders(&mut self, wal: &mut Wal, waiting: &[Waiting]) -> Result<(), String> {
+        for a in waiting.iter().map(|w| &w.action).filter(|a| matches!(a, MempoolAction::FlowCurveOrder { .. })) {
             if !self.summed.contains(&intent_of(a).ok_or("not an order")?) {
                 self.keep_order(wal, a)?;
             }
@@ -1700,7 +1706,7 @@ impl Sequencer {
         Ok(())
     }
 
-    /// Have the log keep the order `a` with what pays it.
+    /// Have the log keep the order `a`, with what pays it where a keeper does.
     fn keep_order(&mut self, wal: &mut Wal, a: &MempoolAction) -> Result<(), String> {
         let of = intent_of(a).ok_or("not an order")?;
         if !self.taken.contains_key(&of) {
@@ -1858,10 +1864,10 @@ impl Sequencer {
         self.try_open(c, wal)
     }
 
-    /// Whether this node can pay the orders of the sum that `s` has: it has what pays each of them, or the account is one whose owners claim what they are owed themselves. Whoever has all of that pays
-    /// them the same notes, so each such node makes the same batch.
+    /// Whether this node can say what becomes of the orders of the sum that `s` has. Whoever opened the sum can, for the clearing is a function of it and each owner settles its own; where a keeper pays them
+    /// in the batch ([`crate::book::Env::keeps_caps`]) it has to have what pays each. All who can say the same, so each makes the same batch.
     fn pays(c: &Common, s: &Sealed) -> bool {
-        s.of.sum.is_none() || c.env.pool.as_ref().is_some_and(|p| p.shielded.out.is_none()) || s.of.orders.iter().all(|o| c.env.flow_caps.contains_key(o))
+        s.of.sum.is_none() || !c.env.keeps_caps() || s.of.orders.iter().all(|o| c.env.flow_caps.contains_key(o))
     }
 
     // --- Tickets that are used once ---
@@ -2369,7 +2375,7 @@ impl Sequencer {
             if p.is_some() {
                 // A producer that starts again pays the orders of its own batch by its log, as one sequencer does.
                 let waiting = std::mem::take(&mut self.waiting);
-                let kept = self.keep_caps(wal, &waiting);
+                let kept = self.keep_orders(wal, &waiting);
                 self.waiting = waiting;
                 kept?;
             }
@@ -2646,7 +2652,7 @@ impl Sequencer {
             let found = taken.get(&of(&action));
             if found.is_some() {
                 // The order may wait after this batch, and this node pay it in one of its own, also after it started again: whoever made the batch may be away by then.
-                let order = matches!(action, MempoolAction::FlowCurveOrder { keeper_cap_hex: Some(_), .. }).then(|| action.clone());
+                let order = matches!(action, MempoolAction::FlowCurveOrder { .. }).then(|| action.clone());
                 if c.env.keep_cap(&mut action, self.head.ledger.slot + 1).is_ok()
                     && let Some(order) = order
                 {
@@ -2913,7 +2919,8 @@ impl Sequencer {
                 (public.opened_ggm_hex, shows.tickets_hex) = all.into_iter().unzip();
             }
             shows.seal = Some(seal);
-            public.flow_paid_hex = f.paid.clone();
+            // Where the clearing is a function of the sum it is nobody's word.
+            public.flow_paid_hex = f.paid.clone().filter(|_| c.env.keeps_caps());
             // It asked for how they are paid, and nothing came since: not from the others, nor what pays them.
             if f.paid_ms.is_some() && f.paid.is_none() && !Self::pays(c, s) {
                 return Ok(self.ask_paid(c));

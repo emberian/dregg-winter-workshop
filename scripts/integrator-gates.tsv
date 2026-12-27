@@ -567,6 +567,7 @@ closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	a_chec
 closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	census_reports_build_errors_and_continues	light	CLOSED_WORLD_ADVERSARY=/tank/lanes/dww-integ-loop/src/veil/.lake/build/bin/closed-world-adversary LEAN_NUM_THREADS=6	--ignored --nocapture
 closed-world	path:dsig-v2/crates/crossing-counter-sbf	test:closed_world	-	sealed_entry_opens_or_expires	light	CLOSED_WORLD_ENDS=/tank/lanes/dww-integ-loop/src/veil/.lake/build/bin/closed-world-ends LEAN_NUM_THREADS=6	--ignored --nocapture
 ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-	--nocapture
+ssq-escape-item	path:dsig-v2/crates/crossing-counter-sbf	test:escape_item	-	-	light	-	--nocapture
 ssq-clean-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:clean_crossing	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:sbpf_zk_settlement_cu	-	-	light	-	--nocapture
@@ -1079,6 +1080,8 @@ blind-clearing	panzk-zkvm	test:blind_combinatorial	-	packed_book_clears_across_s
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	emitted_circuit_enforces_two_rational_bundles_and_their_note_outputs	heavy	-	-
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
 flow-admit	panzk-zkvm	lib	-	solana_squared::flow_admit:: solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
+frozen-escape	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::a_notes_trace solana_squared::frozen_escape::tests::a_legs_trace solana_squared::frozen_escape::tests::the_vault_that_checks solana_squared::frozen_escape::tests::a_waiting_order_is_read solana_squared::shielded_amm::tests::a_waiting_escrow_is_shown_by_a_path	light	-	--nocapture
+frozen-escape-l1	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::notes_and_cleared_orders_leave_the_frozen_vault	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 flow-self-settle-node	solana-squared-node	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture
 envelope-fee-node	solana-squared-node	lib	-	book::tests::envelope_fee_is_signed_debited_once_and_required_before_execution	light	-	--nocapture
 flow-reserve-node	solana-squared-node	lib	-	book::tests::a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve	light	-	--nocapture

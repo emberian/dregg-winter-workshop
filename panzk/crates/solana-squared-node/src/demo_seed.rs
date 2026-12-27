@@ -1068,10 +1068,12 @@ impl Seeder {
             "flowAdmit": flow_admit_hex,
             "payout": wallet_rec(&payout_rec),
             "change": wallet_rec(&kept_rec),
-            "keeperCap": hex::encode(cap.to_bytes()),
             "epochKey": epoch_key_hex,
         });
 
+        if pool_env.shielded.on_l1() {
+            body["keeperCap"] = json!(hex::encode(cap.to_bytes()));
+        }
         // If the shielded pool is credential-gated, attach a real zero-knowledge Admission proof.
         if self.m.genesis_credentials.as_ref().is_some_and(|c| c.gated_pool) {
             let h = holder.ok_or("gated_pool enabled but no enrolled demo credential available for maker admission")?;
@@ -1084,7 +1086,7 @@ impl Seeder {
         // Save before the POST so a lost response can be reconciled on rerun.
         fs::write(&marker, format!("{side_label} {intent}")).map_err(|e| format!("{}: {e}", marker.display()))?;
         let reply = self.ask("/swap", Some(&body))?;
-        if reply["waits"] != true && !reply["money"].is_string() {
+        if reply["waits"] != true && reply["pendingSelfSettle"] != true && !reply["money"].is_string() {
             return Err("maker was not admitted to the window and did not clear".into());
         }
         let (status, window_len) = self.until("maker escrow in window or its change in certified leaves", || {

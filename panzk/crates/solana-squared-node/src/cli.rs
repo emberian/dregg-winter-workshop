@@ -1506,7 +1506,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         epoch_slots: if proved { PROVED_EPOCH } else { 16 },
         exit_verifier_hex: hex::encode(exit_verifier),
         exit_tier: 1,
-        shown_to_l1: proved,
+        // A vault beside its verifier takes one receipt for a batch and follows no leg: only the vault that checks proofs itself is shown each.
+        shown_to_l1: proved && !o.custody,
         proved: None,
     };
     let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;

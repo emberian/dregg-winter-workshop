@@ -5,7 +5,7 @@ fn record(r: &NoteRecord) -> Value {
     json!({ "commitment": hex::encode(r.cm), "leafIndex": "0", "ciphertext": hex::encode(&r.kem[..]), "body": hex::encode(r.body), "sealed": null })
 }
 
-/// Make a wallet's /swap request, including the proof for this ciphertext and the spend bound to it.
+/// Make a wallet's /swap request, including the proof for this ciphertext and the spend bound to it: the request, what is left of the note, and what opens the order, which its owner settles it by.
 #[allow(clippy::too_many_arguments)]
 fn wallet_swap(
     m: &NetworkManifest,
@@ -19,7 +19,7 @@ fn wallet_swap(
     limit_tick: u8,
     payees: [u8; 2],
     last: u64,
-) -> (Value, DrgPool5Note) {
+) -> (Value, DrgPool5Note, KeeperFillCap) {
     let env = PoolEnv::of(m).unwrap().expect("a pool");
     let scope = amm::scope(&m.step_chain().unwrap().instance(), &env.notes);
     let venue = amm::flow_venue(&env.shielded);
@@ -36,9 +36,13 @@ fn wallet_swap(
     let (left, change) = amm::pay_to(&back, gives, note.note.amount - give - third.amount, &[payees[1]; 32]).unwrap();
     let (ct, admission) = solana_squared_node::demo_seed::admitted_order(&env, key, &cap, m.bin_profile()).unwrap();
     let spend = Spending::new(scope, flow_order_binding(&scope, &venue, last, &ct), note, *at, tree, [escrow, left, third], 0).unwrap().prove_for(m.bin_profile(), [payees[0]; 32], env.shielded.on_l1()).unwrap();
-    let body = json!({
+    let mut body = json!({
         "venueId": hex::encode(venue), "until": last.to_string(), "spend": hex::encode(spend.to_bytes()), "flowCiphertext": hex::encode(ct), "flowAdmit": admission,
-        "payout": record(&payout), "change": record(&change), "keeperCap": hex::encode(cap.to_bytes()),
+        "payout": record(&payout), "change": record(&change),
     });
-    (body, left)
+    // Where Solana follows every leg of the account a keeper pays the order, and nowhere else is what opens it sent.
+    if env.shielded.on_l1() {
+        body["keeperCap"] = json!(hex::encode(cap.to_bytes()));
+    }
+    (body, left, cap)
 }

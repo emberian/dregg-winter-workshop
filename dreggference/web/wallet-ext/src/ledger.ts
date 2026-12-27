@@ -475,15 +475,15 @@ export class Ledger {
       const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0, until = BigInt(s0.slot) + WAITS;
       const avoid = (await this.activity()).flatMap(a => a.offer ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
       if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
-      const p = await this.wallet.approve({ submitFlowOrder: { of, sell, amount, least, until, to, avoid, useKeeper: of.exit != null, gate: await this.#gate(node) } });
+      const p = await this.wallet.approve({ submitFlowOrder: { of, sell, amount, least, until, to, avoid, useKeeper: (of.exit as { legs?: boolean } | null | undefined)?.legs === true, gate: await this.#gate(node) } });
       const offer = { intent: String(p.spend).slice(192, 256), nullifier: String(p.nullifier),
         ...(typeof p.secondNullifier === "string" ? { secondNullifier: p.secondNullifier } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least), until: String(p.until) };
       const result = p.settled as { pendingSelfSettle?: boolean; unanswered?: boolean; closed?: boolean; shut?: boolean; waits?: boolean; price?: string; money?: string; goods?: string };
       if (result.unanswered) return { status: "unconfirmed", offer, detail: "The keeper did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
       if (result.shut) return { offer, detail: "Window closed without a trade. Check the note in your wallet." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
-      if (result.pendingSelfSettle) return { offer, detail: "The order cleared. Collect the payout from your waiting offers." };
-      if (result.waits) return { offer, detail: "The encrypted order is waiting for a clearing batch." };
+      if (result.pendingSelfSettle) return { offer, detail: "The order cleared. This wallet collects the payout." };
+      if (result.waits) return { offer, detail: "The encrypted order is waiting for a clearing batch. This wallet collects the payout when it clears." };
       if (!result.money || !result.goods || result.price === undefined) throw new Error("The keeper returned an incomplete settlement receipt.");
       const s = await this.#shielded(node, n), seq = this.#checked(n, s)!.seq;
       const held = to === undefined ? await this.wallet.holdings(s.of) : [];
@@ -499,6 +499,21 @@ export class Ledger {
       return { seq, detail: `The wallet opened ${received} ${sell ? "lamports" : "units of asset " + of.asset}, with ${returned} units of the input returned.` };
     });
   }
+
+  /** Collect every order of this wallet that cleared, one after another, and how many. Nobody else can, and nothing is asked of the user: a settlement pays whom the approved order names, by the rule that
+   *  the clearing is, and spends nothing. What fails stays where it is, for as long as it takes, and is tried again at the next call. */
+  async collectOrders(): Promise<number> {
+    if (this.#collecting) return 0;
+    this.#collecting = true;
+    let done = 0;
+    try {
+      const { node, n } = await this.#pinned();
+      const cleared = this.#waiting(await this.#shielded(node, n), await this.activity()).filter(w => w.cleared);
+      for (const { id } of cleared) await this.settleFlow(id).then(() => { done++; }, () => {});
+    } finally { this.#collecting = false; }
+    return done;
+  }
+  #collecting = false;
 
   /** Recreate an order from the sealed activity log and the current public clearing. */
   settleFlow(id: string): Promise<Entry> {

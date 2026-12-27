@@ -56,6 +56,52 @@ theorem Hybrid.crossed {b : Hybrid} {c : Clear} {t : Fin 128} (hc : c.tick.toNat
   simp only [Hybrid.orders, List.map_append, List.sum_append] at x y
   exact ⟨by simpa only [Hybrid.sums, Hybrid.orders, List.map_append] using x, by simpa only [Hybrid.sums, Hybrid.orders, List.map_append] using y⟩
 
+/-! ## Orders that meet nobody
+
+At the tick that clears (`Clears`) there may be nobody on one side. Such a batch clears too, with no grain for the orders at the tick (`FlowClear::nothing`): it is one of the clearings that a sum makes, so whoever
+opens the sum comes to it, and no order of an opened sum is left in between. -/
+
+theorem zero_of_sum {A : Type} (f : A → Nat) : ∀ {l : List A}, (l.map f).sum = 0 → ∀ a ∈ l, f a = 0
+  | [], _, _, h => nomatch h
+  | x :: l, z, a, h => by
+    simp only [List.map_cons, List.sum_cons] at z
+    rcases List.mem_cons.1 h with rfl | h
+    · omega
+    · exact zero_of_sum f (by omega) a h
+
+/-- **Orders that meet nobody have all of it back**: where one side of the clearing tick is empty, the clearing without a grain for the orders at the tick gives no grain to any order of the batch, crosses none with the
+venue, and pays each its whole escrow. -/
+theorem orders_that_meet_nobody_have_all_back {c : Clear} {t : Fin 128} (hc : c.tick.toNat = t.val) (kb : c.kBuy.toNat = 0) (ks : c.kSell.toNat = 0) {l : List Order}
+    (ht : ∀ o ∈ l, o.tick.toNat < 128) (clears : Clears (sumSchedules (l.map Order.schedule)) t)
+    (alone : FlowCurve.buyDemandByTick (sumSchedules (l.map Order.schedule)) t = 0 ∨ FlowCurve.sellSupplyByTick (sumSchedules (l.map Order.schedule)) t = 0) :
+    boughtOf (sumSchedules (l.map Order.schedule)) t c.kBuy.toNat = 0 ∧ soldOf (sumSchedules (l.map Order.schedule)) t c.kSell.toNat = 0 ∧
+      ∀ o ∈ l, o.mint c = if o.sell then (0, o.amount.toNat) else (o.amount.toNat, 0) := by
+  have mono := (FlowCurve.prefix_sum_excess_demand_exact_and_monotone (l.map Order.schedule)).2.2
+  have x := bought_of_aggregate hc ht
+  have y := sold_of_aggregate hc l
+  rw [total_some] at x y
+  generalize sumSchedules (l.map Order.schedule) = s at *
+  have past : demandPast s t = 0 ∧ supplyPast s t = 0 := by
+    obtain ⟨a, b⟩ := clears
+    have d : demandPast s t ≤ FlowCurve.buyDemandByTick s t := by
+      unfold demandPast; split
+      · exact (mono t _ (Nat.le_succ _)).1
+      · exact Nat.zero_le _
+    have u : supplyPast s t ≤ FlowCurve.sellSupplyByTick s t := by
+      unfold supplyPast; split
+      · exact (mono _ t (Nat.sub_le _ _)).2.1
+      · exact Nat.zero_le _
+    omega
+  have b : boughtOf s t c.kBuy.toNat = 0 := by simp [boughtOf, past.1, kb]
+  have g : soldOf s t c.kSell.toNat = 0 := by simp [soldOf, past.2, ks]
+  refine ⟨b, g, fun o ho => ?_⟩
+  have h₁ := zero_of_sum _ (x.trans b) o ho
+  have h₂ := zero_of_sum _ (y.trans g) o ho
+  have z : o.fill c = 0 := by
+    unfold buys at h₁; unfold sells at h₂
+    cases e : o.sell <;> simp only [e, ite_true, ite_false, Bool.false_eq_true] at h₁ h₂ <;> assumption
+  simp only [Order.mint, Order.got, Order.spent, z, Nat.zero_mul, Nat.sub_zero]
+
 /-! ## The circuit -/
 
 /-- The public words of an order that its owner settles. -/
@@ -263,6 +309,7 @@ end PanZk.Pool.FlowSelfSettle
 #assert_std_axioms
   PanZk.Pool.FlowSelfSettle.clearing_invariant
   PanZk.Pool.FlowSelfSettle.Hybrid.crossed
+  PanZk.Pool.FlowSelfSettle.orders_that_meet_nobody_have_all_back
   PanZk.Pool.FlowSelfSettle.selfCircuit_sound
   PanZk.Pool.FlowSelfSettle.selfKey_settles
   PanZk.Pool.FlowSelfSettle.selfKey_complete

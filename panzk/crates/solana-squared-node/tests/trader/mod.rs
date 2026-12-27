@@ -7,8 +7,9 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_curve::{FlowOrderSpec, FlowSide};
 use panzk_zkvm::solana_squared::flow_keeper::{FlowPayee, KeeperFillCap};
+use panzk_zkvm::solana_squared::flow_settle::{SelfTerms, prove_self_settle};
 use panzk_zkvm::solana_squared::shielded_amm::{self as amm, NoteRecord, Op, Owned};
-use panzk_zkvm::solana_squared::shielded_note::flow_ciphertext_digest;
+use panzk_zkvm::solana_squared::shielded_note::{flow_ciphertext_digest, flow_self_settle_binding};
 use serde_json::Value;
 use solana_squared_node::config::{NetworkManifest, decode_hex_exact};
 use solana_squared_node::core::NodeCore;
@@ -45,6 +46,19 @@ pub fn envelope(m: &NetworkManifest, told: &Value, plain: &[u8]) -> (u32, Mempoo
 
 fn wired(r: &NoteRecord) -> ShieldedRecordWire {
     ShieldedRecordWire { commitment_hex: hex::encode(r.cm), leaf_index: 0, ciphertext_hex: hex::encode(&r.kem[..]), body_hex: hex::encode(r.body), sealed_hex: None }
+}
+
+/// What the owner of `order`, which `cap` opens, sends once a batch cleared it: the proof of its two notes at the clearing that the state has beside its escrow.
+pub fn settles(n: &NodeCore, order: &MempoolAction, cap: &KeeperFillCap) -> MempoolAction {
+    let MempoolAction::FlowCurveOrder { payout, .. } = order else { panic!("an order") };
+    let env = n.env();
+    let (key, notes) = (&env.pool.as_ref().unwrap().shielded, n.head().unwrap().notes.as_ref().unwrap());
+    let (money, goods) = (amm::note_asset(NATIVE), amm::note_asset(key.asset));
+    let clear = *notes.pending().get(&cap.escrow(&money, &goods).commitment()).expect("its escrow waits");
+    let terms = SelfTerms { venue: amm::flow_venue(key), money, goods, clear };
+    let (made, amounts, proof) = prove_self_settle(&terms, cap, &flow_self_settle_binding(&notes.scope()), env.profile(), [0x91; 32]).unwrap();
+    let of = |i: usize| ShieldedRecordWire { commitment_hex: hex::encode(made[i + 1]), sealed_hex: Some(hex::encode(amounts[i])), ..payout.clone() };
+    MempoolAction::FlowSelfSettle { escrow_cm_hex: hex::encode(made[0]), money_record: of(0), goods_record: of(1), proof_hex: hex::encode(proof.to_bytes()) }
 }
 
 /// Somebody with private notes.
@@ -91,7 +105,7 @@ impl Trader {
         *self.notes.iter().filter(|o| o.note.asset_id == amm::note_asset(asset)).max_by_key(|o| o.note.amount).expect("a note")
     }
 
-    /// An order of the flow curve that escrows `amount`, and what the keeper pays it by.
+    /// An order of the flow curve that escrows `amount`, and what opens it. The action has that as well, as a wallet of before may send it: a node drops it unread.
     pub fn offer(&mut self, n: &NodeCore, side: FlowSide, amount: u64, limit_tick: u8) -> (MempoolAction, KeeperFillCap) {
         let owned = self.largest(if side == FlowSide::Sell { usd(n) } else { NATIVE });
         let (action, cap, _) = self.offer_of(n, side, &owned, amount, limit_tick, 15);

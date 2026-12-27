@@ -143,6 +143,7 @@ impl FlowClear {
         let a = at(agg, tick);
         let (long, past, short) = if a.demand >= a.supply { (a.demand, a.past_demand, a.supply) } else { (a.supply, a.past_supply, a.demand) };
         if short == 0 {
+            // [`Self::nothing`] is what these come to.
             return vec![];
         }
         let (some, all) = (u128::from(GRAINS) * u128::from(short.saturating_sub(past)), u128::from(long - past));
@@ -151,6 +152,19 @@ impl FlowClear {
         let mut k = vec![few, more];
         k.dedup();
         k.into_iter().filter_map(|k| if a.demand >= a.supply { Self::new(ladder, tick, k, GRAINS) } else { Self::new(ladder, tick, GRAINS, k) }).collect()
+    }
+
+    /// The clearing of sums in which nobody meets anybody, for which there is no candidate: at the clearing tick, with no grain for any order. Every order is whole on the other side of the tick or at it, so it
+    /// gets nothing and has all of its escrow back.
+    fn nothing(ladder: &FlowLadder, agg: &AggregateExcessDemand) -> Option<Self> {
+        let c = Self::new(ladder, clearing_tick(agg), 0, 0)?;
+        (c.bought(agg) == 0 && c.sold(agg) == 0).then_some(c)
+    }
+
+    /// The clearings of orders that wait for their owners: the [`Self::candidates`], and where there is none that of sums in which nobody meets anybody.
+    pub fn clearings(ladder: &FlowLadder, agg: &AggregateExcessDemand) -> Vec<Self> {
+        let c = Self::candidates(ladder, agg);
+        if c.is_empty() { Self::nothing(ladder, agg).into_iter().collect() } else { c }
     }
 
     /// Grains that the batch's buyers get (Lean `boughtOf`).

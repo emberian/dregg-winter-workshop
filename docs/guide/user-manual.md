@@ -38,12 +38,12 @@ What the machines in the middle can do to you depends on [how the vault settles]
 | Way | For whom | What it hides | Where it works |
 |---|---|---|---|
 | Public account | Payments that may be seen, first steps | Nothing | Devnet and every other network |
-| Private notes with a private order | Trades whose size and side the market must not see | Owner, amounts and limits, except for the terms given to the keepers | A network with `flow` and compatible settlement |
+| Private notes with a private order | Trades whose size and side the market must not see | Owner, amounts and limits | A network with `flow` and compatible settlement |
 | Private notes through relays | The same, without your IP address | Also who asks, from the node | A network whose manifest names two relays |
 | Sealed envelope | Something that must not be front-run | What it is and who sent it, until its place is fixed | A network with `tickets` |
 | Order from Ethereum | Whoever has ETH and no SOL | Nothing until the money is in a note | Not deployed anywhere |
 
-**There is no way yet that hides an order from everybody.** Encryption keeps a private order from the committee, from the other traders and from the published data. On the keeper path the settlement capability gives the sequencer the side, size and limit in the clear. Producers that receive this capability learn the same terms. If the operator of a network must not know your position, do not trade it there today.
+**A private order is read by nobody while it is one of several.** The sequencer, the producers and the committee get a ciphertext, and only the sum over a batch is ever opened. What opens an order stays in your wallet, which collects the payout itself. Two things to know: with two orders in a batch each trader has the other's by subtraction, and whoever fills a batch with orders of its own reads what is left. On a network whose vault checks proofs itself and follows every private trade, a keeper pays the orders and can read them; the wallet warns you before it sends one there.
 
 ### Who sees what
 
@@ -51,7 +51,7 @@ What the machines in the middle can do to you depends on [how the vault settles]
 |---|---|---|---|---|
 | Pay from a public account | The node: all of it | The same | Accounts, amount, time | The node: your IP address |
 | Pay into a private note | The node: all of it | The same | Which account paid, and how much | The same |
-| Private order | The keepers see side, size and limit | The committee: the sum of all orders in the batch | The sum, the price, how many orders, what the pool traded. No order | The node, unless you use relays |
+| Private order | Nobody sees it alone | The committee: the sum of all orders in the batch | The sum, the price, how many orders, what the pool traded. No order | The node, unless you use relays |
 | Take SOL from a note to Solana | The node: address and amount. Not whose note | The same | Address and amount | The node, unless you use relays |
 | Sealed envelope | Its length and ticket | Opened after more than two thirds have signed the inputs | What was in it, if it was opened | The node, unless you use relays |
 | Envelope that was left out | Its length and ticket | Stays sealed | Nothing | The same |
@@ -130,16 +130,16 @@ A vault that settles by a proof takes no orders from public accounts to the conc
 You say what you give and the least you take. The wallet makes of that a side, a number of lots and one limit, on a ladder of 128 prices that `flow` in `/network` describes. Then:
 
 1. **Your device** spends a note into an escrow note, encrypts the order as a step on the ladder and includes both the spend proof and the Flow admission proof (`flowAdmit`). The ciphertext has 88,200 bytes whatever the size of the order.
-2. **The sequencer** gets the ciphertext, the proof and the settlement capability. The order waits until there is another: one order's sum would be that order, so no member opens it.
+2. **The sequencer** gets the ciphertext and the proofs, and passes them to the other producers. Nobody gets what opens the order. The order waits until there is another: one order's sum would be that order, so no member opens it.
 3. **The committee** signs the batch's inputs. Each partial decryption of the sum has a 4,096-byte payload, 4,210 bytes with signed framing. A quorum is needed to open it. What opens is how much is bought and sold at each price.
 4. **One price clears the batch**: the price at which the most is traded. An order with a better limit is filled whole. The orders at the price itself, on the longer side, get equal parts of each lot.
-5. **Every order gets two new notes** in the same block, one of money and one of goods, whether it was filled, filled in part, or not at all. So the block does not say who was filled. A proof shows that they are what the price makes of the escrows.
+5. **Your wallet collects.** The batch records the price beside each order's escrow, whether it was filled, filled in part, or not at all, so it does not say who was filled. Your wallet then proves that two new notes, one of money and one of goods, are what that price makes of your escrow. It does this by itself the next time it is open. There is no deadline, and nobody else can collect or redirect it.
 
-The sequencer cannot take your money with the capability. It has no spend key in it, and the amounts and owners of both notes follow from the order and the price (`keeper_zero_theft_authority`). It can read the order, trade on what it read, or leave it out.
+If the network ends and its vault on Solana is frozen before you collected, the escrow is still yours: the vault's programs pay the lamports that the batch owes you, on a proof with your own key (`PanZk.Zkvm.ShieldedFlowFrozenExit`). No command and no page makes that proof for you yet.
 
-**If your order does not clear**, your note is not spent. If the sum was opened and no price served both sides, offer it anew, for no order goes into two sums. You can take a waiting order back at any time by spending the note yourself.
+**If your order does not clear**, your note is not spent. If the sum was opened and the pool did not pay for the grains that were left over, offer it anew, for no order goes into two sums. An order that met nobody comes back whole when your wallet collects it; a buyer has paid the clearing fee for it all the same, for its sum was opened and the order is spent. You can take a waiting order back at any time by spending the note yourself.
 
-**Try it.** The web wallet requests `submitFlowOrder`. A proof network needs a compatible wallet WASM build, the keeper capability and an L1 settlement verifier. A waiting offer is still open. Look for both payout commitments and the spend in a certified batch, then wait for settlement on Solana.
+**Try it.** The web wallet requests `submitFlowOrder`. A proof network needs a compatible wallet WASM build. A waiting offer is still open. Look for both payout commitments and the spend in a certified batch, then wait for settlement on Solana.
 
 On a [network you started](localnet.md#start-it), run `solana-squared journey --dir net --payer-key net/keys/payer.key`. Its two crossing orders require the shielded pool and Flow. Check which exercises ran before counting a successful journey as a swap.
 

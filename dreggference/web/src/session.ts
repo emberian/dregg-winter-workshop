@@ -275,7 +275,7 @@ export function createSession(chain: Chain) {
         if (there && since() === undefined) setSince(Number(there.seq));
         setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && bad(now.account));
         if (bad(now.solana)) retry = setTimeout(() => { if (active()) void refresh(); }, 5_000);
-        void collect();
+        void collect(); void settled(now.waiting.some(w => w.cleared));
       } catch (e) { if (active()) setTrouble(said(e)); }
     })().finally(() => { if (reading === pending) reading = undefined; });
     return reading = pending;
@@ -294,6 +294,14 @@ export function createSession(chain: Chain) {
     try { await l.claim(due.id); if (ledger === l) await again(); }
     catch { /* It has a button too, which says why not. */ }
     finally { if (ledger === l) paying = false; }
+  }
+
+  /** The wallet of this page settles the private orders that cleared, unasked: the user said whom they pay when they sent them, nobody else can settle them, and it spends nothing (`Ledger.collectOrders`). What stays is looked at again
+   *  with the next batch, and has a button. */
+  async function settled(some: boolean): Promise<void> {
+    if (!some || !keeper || !ledger) return;
+    const l = ledger;
+    if (await l.collectOrders().catch(() => 0) && ledger === l) await again();
   }
 
   /** Read again what changed: called whenever the node's state or the vault moved. */

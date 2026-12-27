@@ -231,17 +231,27 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     let cash_before = n.shown(&env.notes);
     let (mine, tree) = buyer.find(&state);
     let sells = seller.find(&state).0.into_iter().find(|(_, o)| o.note.asset_id == amm::note_asset(env.amm.asset)).unwrap();
-    let (buy, left) = order(&n, &network, &buyer, &state, &mine[0], &tree, FlowSide::Buy, give, 63, [2,3]);
-    let (sell, rest) = order(&n, &network, &seller, &state, &sells, &tree, FlowSide::Sell, goods, 63, [4,5]);
+    let (buy, left, bought) = order(&n, &network, &buyer, &state, &mine[0], &tree, FlowSide::Buy, give, 63, [2,3]);
+    let (sell, rest, sold) = order(&n, &network, &seller, &state, &sells, &tree, FlowSide::Sell, goods, 63, [4,5]);
     let mut wrong = buy.clone();
     wrong["until"] = json!((num(&buy["until"]) + 1).to_string());
     let why = n.post("/swap", &wrong).unwrap_err();
     assert!(why.contains("the proof is not of this spend"), "{why}");
     assert_eq!(n.post("/swap", &buy).unwrap()["waits"], true);
-    let receipt = n.post("/swap", &sell).unwrap();
+    n.post("/swap", &sell).unwrap();
     until("two admitted orders to clear", || (n.get("/state")["cleared"]["filled"] == 2).then_some(()));
+    // What opens an order went to nobody, and each owner settles its own: the escrow waits beside what the batch cleared at.
+    assert!(!env.shielded.on_l1() && buy["keeperCap"].is_null() && sell["keeperCap"].is_null());
+    let cleared = n.get("/state");
+    let scope = amm::scope(&n.inst, &env.notes);
+    for (cap, action) in [(&bought, &buy), (&sold, &sell)] {
+        let at = solana_squared_node::flow_claim::cleared_at(&cleared, &solana_squared_node::flow_claim::escrow_of(&env, cap)).expect("its escrow waits");
+        let body = solana_squared_node::flow_claim::settlement(&env, &scope, cap, &action["payout"], &at, n.m().bin_profile()).unwrap();
+        n.post("/flow-settle", &body).unwrap();
+        n.post("/flow-settle", &body).unwrap_err();
+    }
     let state = checked(&n, &env);
-    let summary = &state["cleared"]["flow"];
+    let summary = &cleared["cleared"]["flow"];
     let cash_after = n.shown(&env.notes);
     // The two limit orders cross exactly. Neither pool reserve moves.
     assert_eq!(num(&summary["crossedIn"]), 0);
@@ -251,17 +261,13 @@ fn leased_payment_funds_a_dark_flow_crossing() {
     }
     assert_eq!([num(&summary["orders"]), num(&summary["tick"]), num(&summary["unclaimed"])], [2, 63, 0]);
     let clear = FlowClear::new(&ladder, 63, GRAINS, GRAINS).unwrap();
-    for (w, action, change, amount, asset) in [(&buyer, &buy, left, goods, env.amm.asset), (&seller, &sell, rest, give, NATIVE)] {
-        let cap = KeeperFillCap::from_bytes(&unhex(&action["keeperCap"])).unwrap();
+    for (w, cap, change, amount, asset) in [(&buyer, &bought, left, goods, env.amm.asset), (&seller, &sold, rest, give, NATIVE)] {
         let mint = cap.mint(&clear, &amm::note_asset(NATIVE), &amm::note_asset(env.amm.asset)).unwrap();
         let payout = if asset == NATIVE { mint.money } else { mint.goods };
         assert_eq!(payout.amount, amount);
         let notes = w.find(&state).0;
         for expected in [change, payout] {
             assert!(notes.iter().any(|(_, o)| o.note == expected));
-        }
-        if asset == NATIVE && receipt["waits"] != true {
-            assert_eq!(receipt["money"], hex::encode(payout.commitment()));
         }
     }
     let why = n.post("/swap", &buy).unwrap_err();

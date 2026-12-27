@@ -50,6 +50,11 @@ fn flow_market() -> &'static Value {
 }
 
 /// What of an order's job the prover makes the spend from (`KeeperFillCap::spend_job` or `admit_spend_job`).
+/// What opens the order of a job. The job is for the prover on the same device, and nobody else has it.
+fn cap_of(job: &[u8]) -> KeeperFillCap {
+    let r = job.strip_prefix(solana2_prover::flow_keeper::FLOW_ADMIT_SPEND_JOB).expect("an order's job");
+    KeeperFillCap::from_bytes(&r[32 + 32 + 5 * 8 + 32..][..KeeperFillCap::WIRE_BYTES]).unwrap()
+}
 fn spend_of(job: &[u8]) -> &[u8] {
     use solana2_prover::flow_keeper::{FLOW_ADMIT_SPEND_JOB, FLOW_SPEND_JOB, KeeperFillCap};
     let rest = if let Some(r) = job.strip_prefix(FLOW_ADMIT_SPEND_JOB) {
@@ -815,7 +820,7 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     let r = review(&request);
     assert_eq!(r["refused"], Value::Null, "{r}");
     let text = text_of(&r);
-    for says in ["Gives at most: 2.5 SOL", "For at least: 400 base units of asset 7", "a new address of this wallet", "a note of 3 SOL; 0.5 SOL comes back", "2 lots of 256 units, at tick 127", "slot 99", "You must collect the payout", "Everyday80"] {
+    for says in ["Gives at most: 2.5 SOL", "For at least: 400 base units of asset 7", "a new address of this wallet", "a note of 3 SOL; 0.5 SOL comes back", "2 lots of 256 units, at tick 127", "slot 99", "Who learns the terms: Nobody", "Everyday80"] {
         assert!(text.contains(says), "{says}: {text}");
     }
     assert!(take_job().is_none(), "a reading leaves nothing to prove");
@@ -827,20 +832,30 @@ fn an_order_is_shown_and_then_left_for_the_prover() {
     assert!(take_job().is_none(), "it is given once");
     let job = Job::from_bytes(spend_of(&bytes)).unwrap();
     let x = &job.spending;
-    // Explicit keeper opt-in still produces the capability and warns the user.
+    // With a vault behind the pool as well, and also when a page asks for a keeper: what opens the order does not leave the wallet.
+    for asks in [Value::Null, json!(false), json!(true)] {
+        let mut vault_request = request.clone();
+        vault_request["submitFlowOrder"]["of"] = shielded();
+        vault_request["submitFlowOrder"]["useKeeper"] = asks;
+        let v = review(&vault_request);
+        assert!(v["refused"].is_null() && text_of(&v).contains("Who learns the terms: Nobody"), "{v}");
+        assert_eq!(sign(&vault_request, &v["shown"]).unwrap()["keeperCap"], Value::Null);
+        assert!(take_job().is_some());
+    }
+    // Where Solana follows every leg, the user lets the sequencer read it, and is told so.
     let mut keeper_req = request.clone();
+    keeper_req["submitFlowOrder"]["of"] = shielded();
+    keeper_req["submitFlowOrder"]["of"]["exit"]["legs"] = json!(true);
+    keeper_req["submitFlowOrder"]["of"]["exit"]["key"] = json!(hex(&solana2_prover::shielded_note::SPEND_KEY_SBF));
+    assert!(review(&keeper_req)["refused"].as_str().unwrap().contains("requires a keeper"));
     keeper_req["submitFlowOrder"]["useKeeper"] = json!(true);
     assert!(sign(&keeper_req, &r["shown"]).is_err() && take_job().is_none());
-    let mut vault_request = request.clone();
-    vault_request["submitFlowOrder"]["of"] = shielded();
-    assert!(review(&vault_request)["refused"].as_str().unwrap().contains("requires a keeper"));
-    vault_request["submitFlowOrder"]["useKeeper"] = json!(true);
-    assert_eq!(review(&vault_request)["refused"], Value::Null);
     let kr = review(&keeper_req);
     assert!(text_of(&kr).contains("https://node.example"));
     let ks = sign(&keeper_req, &kr["shown"]).unwrap();
     assert!(take_job().expect("keeper job").starts_with(b"SSQFLOW2"));
-    let cap = KeeperFillCap::from_bytes(&un(&ks["keeperCap"])).unwrap();
+    KeeperFillCap::from_bytes(&un(&ks["keeperCap"])).unwrap();
+    let cap = cap_of(&bytes);
     // What the node reads of the answer, by its own readers: the ciphertext, and the binding to the spend.
     let wire = un(&s["flowCiphertext"]);
     let ct = FlowOrderCiphertext::from_bytes(&wire).unwrap();
