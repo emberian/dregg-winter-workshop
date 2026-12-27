@@ -121,6 +121,14 @@ pub struct Recovered {
     reserve: [u64; 2],
 }
 
+/// What batch `seq` did to the history of the private notes, by the data that it published, as an answer to somebody who has the history before it. `Some(None)`: nothing. `None`: this is no batch's data.
+pub(crate) fn notes_in(seq: u64, data: &[u8]) -> Option<Option<Told>> {
+    let mut one = Recovered::default();
+    one.extend(seq, extra(data, !accounts_of(data)?.is_empty())?)?;
+    let (reserve, pending) = (one.reserve, one.pending);
+    Some(one.notes.map(|t| t.with_coded_flow(reserve, &pending)))
+}
+
 impl Recovered {
     fn extend(&mut self, seq: u64, bytes: &[u8]) -> Option<()> {
         if bytes.is_empty() {

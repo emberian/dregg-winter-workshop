@@ -137,6 +137,25 @@ impl Told {
         self
     }
 
+    /// The same with the reserve and the pending table, which a coded batch carries beside its history.
+    pub(crate) fn with_coded_flow(mut self, reserve: [u64; 2], pending: &BTreeMap<Hash, FlowClear>) -> Self {
+        self.flow = hex::encode(encode_flow(reserve, pending));
+        self
+    }
+
+    /// Of an account in which nothing has happened, after `seq` batches.
+    pub(crate) fn first(seq: u64, s: &Shielded) -> Self {
+        Told { seq, epoch: s.nullifiers().epoch(), anchors: s.anchors().iter().map(hex::encode).collect(), leaves: vec![], spent: vec![], records: vec![], flow: String::new() }.with_flow(s)
+    }
+
+    /// This and then `next`, which begins where it ends.
+    pub(crate) fn then(&mut self, mut next: Told) {
+        self.leaves.append(&mut next.leaves);
+        self.spent.append(&mut next.spent);
+        self.records.append(&mut next.records);
+        (self.seq, self.epoch, self.anchors, self.flow) = (next.seq, next.epoch, next.anchors, next.flow);
+    }
+
     pub fn json(&self) -> Value {
         json!(self)
     }
@@ -345,6 +364,11 @@ impl Kept {
             self.points = old_points;
         }
         result
+    }
+
+    /// The last of the batches up to `seq` after which the history is here.
+    pub(crate) fn before(&self, seq: u64) -> Option<u64> {
+        self.points.iter().rev().map(|p| p.seq).find(|s| *s <= seq)
     }
 
     /// What whoever asks this follower is told of the account after `seq` batches.
