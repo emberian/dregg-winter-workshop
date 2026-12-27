@@ -10,9 +10,10 @@ In dsig-slab/src/zk.rs, compare_whole_views applies each of the 64 binary
 basis scalars to each pad shift **before** evaluating the batch. This file
 uses the honest sum-check of the expanded product weights (ClaimBatch)
 and the table-order words (OpeningShipped). Its matrix is over GF(2).
-A single solution corrects the specified residual. Covering every target
-would follow from a separate, much larger, elimination test. Neither the
-opening pencil nor PadRows.five_pivots supplies that test. -/
+A single solution corrects the specified residual. For a general
+sufficient test, remove the final c0 fixed by the endpoints before
+counting pivots. Neither the opening pencil nor PadRows.five_pivots
+supplies that test. -/
 
 namespace Dsig.Crypto.UniformZkWholeProofHvzk.Batch
 open Dsig.BinField Dsig.Spine Dsig.Spine.ClaimBatch Dsig.Spine.HonestRounds
@@ -300,6 +301,16 @@ explained difference. This is delta_b_batch in compare_whole_views. -/
 def rebank (p : Nat → BinExt320) (initial : Table) (i : Nat) :=
   add (p i) (clear B initial i)
 
+private theorem sent_of_zero (x y initial : Table) (p : Nat → BinExt320) (i : Nat)
+    (hz : clear B (OpeningMask.add (OpeningMask.add x y) initial) i = zero) :
+    sent B x p i = sent B y (rebank B p initial) i := by
+  rw [clear_add, clear_add, add_assoc] at hz
+  have eq (u v : BinExt320) (hv : add u v = zero) : u = v := by
+    have e := congrArg (fun z => add z v) hv
+    simpa only [add_assoc, twice, add_zero, zero_add] using e
+  unfold sent rebank
+  rw [eq _ _ hz, add_assoc, add_comm (clear B initial i)]
+
 /-- Correct all c0/c2 pairs, including those omitted from the solve.
 The separation check includes the selected shift, not just the residual.
 The bank, the opening itself and the final evaluation have separate laws. -/
@@ -311,15 +322,179 @@ theorem all_rounds (κ : Nat → Table) (a : Nat → GF2) (d : Nat) (x y initial
     sent B x p i = sent B (OpeningMask.add y (combine κ a d)) (rebank B p initial) i := by
   by_cases lo : i < first B.plan
   · have hz := low_zero B _ fit sep i lo
-    rw [clear_add, clear_add, add_assoc] at hz
-    have eq (u v : BinExt320) (hv : add u v = zero) : u = v := by
-      have e := congrArg (fun z => add z v) hv
-      simpa only [add_assoc, twice, add_zero, zero_add] using e
-    unfold sent rebank
-    rw [eq _ _ hz, add_assoc, add_comm (clear B initial i)]
+    exact sent_of_zero B _ _ _ _ i hz
   · obtain ⟨s, rfl⟩ := Nat.exists_eq_add_of_le (Nat.le_of_not_lt lo)
     exact corrects B κ a d x y p (rebank B p initial) h s (by unfold slots; omega)
 
+/-! ## The dependent coordinate
+
+The difference of the two sum-checks starts and ends at zero when their
+claims and final evaluations agree. Once all other messages agree, the
+last c0 is then fixed. Requiring a pivot there would be too strong. -/
+
+def stateAt (x : Table) (j : Nat) : BinExt320 :=
+  honestSum B.plan.bitVars (weight B) (tableBits B.plan x) (B.point.toList.take j)
+
+private theorem constant_eval (g : UniPoly BinExt320) (hlen : g.coeffs.length = 3)
+    (sum : add (g.eval zero) (g.eval one) = zero) (top : g.coeffs.getD 2 zero = zero)
+    (v : BinExt320) : g.eval v = g.coeffs.getD 0 zero := by
+  obtain ⟨cs⟩ := g
+  rcases cs with _ | ⟨a, cs⟩
+  · simp at hlen
+  rcases cs with _ | ⟨b, cs⟩
+  · simp at hlen
+  rcases cs with _ | ⟨c, l⟩
+  · simp at hlen
+  have he : l = [] := by simpa using hlen
+  subst l
+  change c = zero at top
+  subst c
+  simp only [UniPoly.eval, UniPoly.evalCoeffs, mul_zero, add_zero, zero_mul, one_mul] at sum ⊢
+  rw [← add_assoc, twice, zero_add] at sum
+  rw [sum, mul_zero, add_zero] <;> rfl
+
+/-- With a zero incoming claim and zero c2 the next claim is c0. -/
+private theorem next_state (x : Table) (j : Nat) (hj : j < B.plan.bitVars)
+    (current : stateAt B x j = zero) (top : clear B x (2*j+1) = zero) :
+    stateAt B x (j+1) = clear B x (2*j) := by
+  let rs := B.point.toList.take j
+  have hj' : j < B.point.toList.length := by simpa using hj
+  have lt : rs.length < B.plan.bitVars := by simpa [rs, Nat.min_eq_left (Nat.le_of_lt hj)] using hj
+  have sum := honestSum_split B.plan.bitVars (weight B) (tableBits B.plan x) rs lt
+  unfold stateAt at current ⊢
+  unfold rs at sum
+  rw [current, ← honestPoly_eval _ _ _ _ lt, ← honestPoly_eval _ _ _ _ lt] at sum
+  rw [List.take_succ_eq_append_getElem hj', ← honestPoly_eval _ _ _ _ lt]
+  simp only [clear, show (2*j+1) % 2 ≠ 0 by omega, show (2*j) % 2 = 0 by omega,
+    show (2*j+1) / 2 = j by omega, show (2*j) / 2 = j by omega, ↓reduceIte] at top ⊢
+  exact constant_eval _ (honestPoly_length _ _ _ _) sum.symm top _
+
+theorem recover_last (x : Table) (start : stateAt B x 0 = zero)
+    (finish : stateAt B x B.plan.bitVars = zero)
+    (rest : ∀ i, i < 2 * B.plan.bitVars → i + 2 ≠ 2 * B.plan.bitVars → clear B x i = zero)
+    (i : Nat) (hi : i < 2 * B.plan.bitVars) : clear B x i = zero := by
+  by_cases last : i + 2 = 2 * B.plan.bitVars
+  · have prev (j : Nat) (hj : j < B.plan.bitVars) : stateAt B x j = zero := by
+      induction j with
+      | zero => exact start
+      | succ j ih =>
+        rw [next_state B x j (by omega) (ih (by omega)) (rest _ (by omega) (by omega))]
+        exact rest _ (by omega) (by omega)
+    let j := B.plan.bitVars - 1
+    have hj : j < B.plan.bitVars := by unfold j; omega
+    rw [show i = 2*j by unfold j; omega,
+      ← next_state B x j hj (prev j hj) (rest _ (by omega) (by omega)),
+      show j + 1 = B.plan.bitVars by unfold j; omega]
+    exact finish
+  · exact rest i hi last
+
+/-- The same block check also forces the initial weighted sum to vanish. -/
+theorem separated_start (x : Table) (fit : 6 + PadRows.width B.plan ≤ B.plan.bitVars)
+    (sep : separate B x = true) : stateAt B x 0 = zero := by
+  let w := 6 + PadRows.width B.plan
+  unfold stateAt
+  rw [List.take_zero, honestSum_nil]
+  apply sumTo_eq_zero
+  intro i hi
+  have range : i / 2^(w-0) < 2^(B.plan.bitVars - w) := by
+    rw [Nat.sub_zero, Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add,
+      Nat.sub_add_cancel fit]
+    exact hi
+  have either := Bool.or_eq_true_iff.mp (List.all_eq_true.mp sep _ (List.mem_range.mpr range))
+  have blank (f : Nat → BinExt320) (h : zeroBlock f w (i / 2^(w-0)) = true) : f i = zero := by
+    simpa using smaller (Nat.zero_le w) h 0 (by decide)
+  rcases either with a | a
+  · rw [blank _ a, zero_mul]
+  · rw [blank _ a, mul_zero]
+
+/-- Skip the penultimate slot (last c0), keeping the final c2. -/
+def skipLastConstant (p : Row) (i : Nat) :=
+  if i < 320 * (slots p - 2) then i else i + 320
+
+/-- The solution is checked independently of the endpoint conditions. -/
+def projectedCheck (κ : Nat → Table) (a : Nat → GF2) (d : Nat) (x : Table) : Bool :=
+  (List.range (320 * (slots B.plan - 1))).all fun i =>
+    let k := skipLastConstant B.plan i
+    decide (psum d (fun j => matrix B κ k j * a j) = packed B (clear B x) k)
+
+/-- Only the projected matrix needs pivots. This is a sufficient
+criterion for the specified change x in the two tables and their bank.
+The two endpoint and separation conditions concern the resulting shift. -/
+theorem projected_correction (κ : Nat → Table) (d : Nat) (x : Table)
+    (fit : 6 + PadRows.width B.plan < B.plan.bitVars)
+    (rank : (RowRank.eliminate (320 * (slots B.plan - 1)) d
+      (fun i => matrix B κ (skipLastConstant B.plan i))).2.length =
+      320 * (slots B.plan - 1)) :
+    ∃ a : Nat → GF2, projectedCheck B κ a d x = true ∧
+      let z := OpeningMask.add x (combine κ a d)
+      separate B z = true → stateAt B z 0 = zero →
+        stateAt B z B.plan.bitVars = zero →
+        ∀ i, i < 2 * B.plan.bitVars → clear B z i = zero := by
+  have two : (2 : GF2) = 0 := by decide
+  obtain ⟨a, _, solve⟩ := RowRank.solvable_of_eliminate two _ _ _ rank
+    (fun i => packed B (clear B x) (skipLastConstant B.plan i))
+  refine ⟨a, List.all_eq_true.mpr (fun i hi => decide_eq_true (solve i (List.mem_range.mp hi))), ?_⟩
+  intro z sep start finish
+  refine recover_last B z start finish ?_
+  intro i hi ne
+  by_cases lo : i < first B.plan
+  · exact low_zero B z (Nat.le_of_lt fit) sep i lo
+  obtain ⟨s, rfl⟩ := Nat.exists_eq_add_of_le (Nat.le_of_not_lt lo)
+  have n : 2 ≤ slots B.plan := by unfold slots first; omega
+  have hs : s < slots B.plan ∧ s + 2 ≠ slots B.plan := by unfold slots; omega
+  have same : clear B (combine κ a d) (first B.plan + s) = clear B x (first B.plan + s) := by
+    apply extBit_inj
+    intro k hk
+    change k < 320 at hk
+    have index : ∃ j, j < 320 * (slots B.plan - 1) ∧
+        skipLastConstant B.plan j = 320*s+k := by
+      by_cases h : s < slots B.plan - 2
+      · exact ⟨320*s+k, by omega, ite_eq_left (by omega)⟩
+      · refine ⟨320*s+k-320, by omega, ?_⟩
+        rw [skipLastConstant, ite_eq_right (by omega)]
+        omega
+    obtain ⟨j, hj, e⟩ := index
+    have eq := solve j hj
+    dsimp only at eq
+    rw [e, ← packed_combine] at eq
+    unfold packed at eq
+    rw [show (320*s+k)/320 = s by omega, show (320*s+k)%320 = k by omega] at eq
+    exact GF2.ofBool_inj.mp eq
+  unfold z
+  rw [clear_add, same, twice]
+
+/-- With changes confined to blocks separate from the claim weights and
+invisible to the final evaluation, projected coverage suffices to match
+all masked messages. There is no need for a pivot on the final c0.
+For the 18-variable, 59-query example this asks for 3520 binary pivots.
+This is a conditional criterion, not an assertion that production checks
+the rank or that all admissible coin draws have it. -/
+theorem projected_rounds (κ : Nat → Table) (d : Nat) (x y initial : Table)
+    (p : Nat → BinExt320) (fit : 6 + PadRows.width B.plan < B.plan.bitVars)
+    (rank : (RowRank.eliminate (320 * (slots B.plan - 1)) d
+      (fun i => matrix B κ (skipLastConstant B.plan i))).2.length =
+      320 * (slots B.plan - 1)) :
+    ∃ a : Nat → GF2,
+      projectedCheck B κ a d (OpeningMask.add (OpeningMask.add x y) initial) = true ∧
+      let y' := OpeningMask.add y (combine κ a d)
+      let z := OpeningMask.add (OpeningMask.add x y') initial
+      separate B z = true →
+        Dsig.Piop.Twist.mle (tableBits B.plan z) B.point.toList = zero →
+        ∀ i, i < 2 * B.plan.bitVars → sent B x p i = sent B y' (rebank B p initial) i := by
+  obtain ⟨a, solved, h⟩ := projected_correction B κ d (OpeningMask.add (OpeningMask.add x y) initial) fit rank
+  refine ⟨a, solved, ?_⟩
+  intro y' z sep eval i hi
+  have eq : OpeningMask.add (OpeningMask.add (OpeningMask.add x y) initial) (combine κ a d) = z := by
+    funext j
+    simp only [OpeningMask.add, z, y']
+    grind
+  dsimp only at h
+  rw [eq] at h
+  have finish : stateAt B z B.plan.bitVars = zero := by
+    unfold stateAt
+    rw [List.take_of_length_le (by simp), honestSum_final _ _ _ _ (by simp), eval, mul_zero]
+  exact sent_of_zero B x y' initial p i (h sep (separated_start B z (Nat.le_of_lt fit) sep) finish i hi)
+
 #assert_std_axioms active_size clear_add packed_combine corrects combine_quiet combine_support
-  checks_of_full_rank low_zero all_rounds
+  checks_of_full_rank low_zero all_rounds recover_last separated_start projected_correction projected_rounds
 end Dsig.Crypto.UniformZkWholeProofHvzk.Batch
