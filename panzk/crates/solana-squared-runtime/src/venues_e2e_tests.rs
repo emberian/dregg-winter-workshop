@@ -60,6 +60,8 @@ fn setup_user(n: &mut Net, seed: u8, lamports: u64, tokens: u64) -> User {
 /// - sequencer == member headers, `DeskState` round-trip, and `Proof::ScoringDealer` wire + `stripped()` verification all pass.
 #[test]
 fn keyless_scoring_dealer_trades_and_exposes_hull_nurbs_view_without_operator_key() {
+    use panzk_zkvm::solana_squared::scoring_dealer::{Q62_ONE, dealer_leg_sub_asset};
+
     let mut n = Net::new();
     let alice = setup_user(&mut n, 0x51, 50 * SOL, 0);
     // Strip the operator's house signing key completely from both sequencer and member!
@@ -98,35 +100,19 @@ fn keyless_scoring_dealer_trades_and_exposes_hull_nurbs_view_without_operator_ke
     let net_into_dealer: i128 = q["netLamportsIntoDealer"].as_str().unwrap().parse().unwrap();
     assert!(net_into_dealer < 0, "the dealer pays for the claims it receives: {q}");
     assert_eq!(net_into_dealer, q["fee"].as_str().unwrap().parse::<i128>().unwrap() - q["debit"].as_str().unwrap().parse::<i128>().unwrap());
-    let dealer_addr = n.m().claims[&market_key].dealer.as_ref().unwrap().address;
 
-    // 3. A fill moves its claims as its lamports: Alice's leg gives the dealer claims of the first leg. She has none, so the trade is refused, and the dealer has what it had.
-    let salt = [0xD1, 0xD2, 0xD3, 1];
-    let tx = tx_of(&salt, &[], [alice.at(0), dealer_addr].into_iter());
-    let claim = panzk_zkvm::solana_squared::scoring_dealer::dealer_leg_sub_asset(&panzk_zkvm::solana_squared::step::wide(&dealer_addr), 0);
-    let gives = Moves { asset: claim, amount: -(receive[0] as i64), ..Moves::lamports(-(net_into_dealer as i64) - FEE as i64) };
-    let trade = |n: &Net, moves: Moves| {
-        let d = leg_message(&n.member.inst, &n.next(), tx, alice.at(0), &alice.pk(), moves).unwrap();
-        MarketAct::Claims {
-            of: Act::DealerTrade {
-                market: market_key,
-                receive: receive.clone(),
-                deliver: deliver.clone(),
-                max_cost: None,
-                min_payout: Some((-net_into_dealer) as u64),
-                salt,
-                payer: Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: alice.sign(&d) },
-                fee: FEE,
-            },
-        }
-    };
-    let before = n.m().claims[&market_key].dealer.as_ref().unwrap().state.clone();
-    for moves in [gives, Moves { asset: NATIVE, amount: 0, ..gives }] {
-        let act = trade(&n, moves);
-        let why = n.refused(act);
-        println!("a dealer's trade without its claims: {why}");
-    }
-    assert_eq!(n.m().claims[&market_key].dealer.as_ref().unwrap().state, before);
+    // 3. Sign the actual bearer changes: Alice cannot collect this payout without the claims.
+    let before = n.m().claims[&market_key].dealer.as_ref().unwrap().clone();
+    let dealer_addr = before.address;
+    assert_eq!(n.has(&dealer_addr, NATIVE)[0], before.state.cash);
+    assert_eq!(balance(&n.state.ledger, dealer_addr, 0, alice.at(0)), 0);
+    let sell = authorize(&n, &alice, Act::DealerTrade {
+        market: market_key, receive, deliver, max_cost: None, min_payout: Some((-net_into_dealer) as u64),
+        salt: [0xD1, 0xD2, 0xD3, 1], payer: account_payer(&alice), fee: FEE,
+    });
+    let why = n.refused(sell);
+    assert!(why.contains("invalid bearer balance"), "{why}");
+    assert_eq!(n.m().claims[&market_key].dealer.as_ref().unwrap(), &before);
 
     // Tampering with persisted `ScoringDealer` state fails `DeskState::from_bytes`.
     let mut tampered = n.state.clone();
@@ -134,43 +120,129 @@ fn keyless_scoring_dealer_trades_and_exposes_hull_nurbs_view_without_operator_ke
     assert!(DeskState::from_bytes(&n.member, &tampered.to_bytes()).is_err());
 
     // 4. Permissionlessly seed a new keyless `ScoringDealer` on `"Whether SOL falls by a tenth"` (starts without a dealer).
-    let rises_entry = claims_arr
+    // The binary market has two pure outcomes and an even split on failure.
+    let binary = claims_arr
         .iter()
         .find(|v| v["name"] == "Whether SOL falls by a tenth")
         .expect("genesis non-dealer market");
-    assert!(rises_entry["dealer"].is_null());
-    let rises_key = key_of(&decode_hex_exact("market", rises_entry["of"]["address"].as_str().unwrap()).unwrap());
-    let seed_cfg = DealerConfig { subsidy: 5_000_000, b: 256, kappa_bps: 30, kappa_prime_bps: 15 };
-    let (states, _, _) = key_dealer_states(&n.m().claims[&rises_key].market.key).unwrap();
-    let zero_state = panzk_unimodular_clearing::scoring_dealer::ScoringDealerState {
-        b: seed_cfg.b,
-        cash: 0,
-        inventory: vec![0u64; n.m().claims[&rises_key].market.key.basis.legs()],
-        states,
-        kappa_bps: seed_cfg.kappa_bps,
-        kappa_prime_bps: seed_cfg.kappa_prime_bps,
+    assert!(binary["dealer"].is_null());
+    let address = binary["of"]["address"].as_str().unwrap();
+    let market = key_of(&decode_hex_exact("market", address).unwrap());
+    let cfg = DealerConfig { subsidy: 5_000_000, b: 256, kappa_bps: 30, kappa_prime_bps: 15 };
+    let (states, _, _) = key_dealer_states(&n.m().claims[&market].market.key).unwrap();
+    let half = Q62_ONE / 2;
+    assert_eq!(states, [vec![Q62_ONE, 0], vec![0, Q62_ONE], vec![half, half]]);
+    let empty = ScoringDealerState {
+        b: cfg.b, cash: 0, inventory: vec![0; 2], states, kappa_bps: cfg.kappa_bps, kappa_prime_bps: cfg.kappa_prime_bps,
     };
-    let dkey = DealerKey::of(rises_key, &zero_state, 0);
-    let new_dealer_addr = home_of(&vk_of(&VkDesc::ScoringDealer(dkey)), None, &short(&dealer_commitment(&zero_state)), 0);
-    let seed_salt = [0xD1, 0xD2, 0xD3, 2];
-    let seed_tx = tx_of(&seed_salt, &[], [alice.at(0), new_dealer_addr].into_iter());
-    let seed_sig = {
-        let next = n.next();
-        let d = leg_message(&n.member.inst, &next, seed_tx, alice.at(0), &alice.pk(), Moves::lamports(-((seed_cfg.subsidy + FEE) as i64))).unwrap();
-        alice.sign(&d)
+    let vk = vk_of(&VkDesc::ScoringDealer(DealerKey::of(market, &empty, 0)));
+    let home = home_of(&vk, None, &short(&dealer_commitment(&empty)), 0);
+    let salt = [0xD1, 0xD2, 0xD3, 2];
+    let tx = tx_of(&salt, &[], [alice.at(0), home].into_iter());
+    let seed = |n: &Net, subsidy: u64| {
+        let pays = Moves::lamports(-((subsidy + FEE) as i64));
+        let msg = leg_message(&n.member.inst, &n.next(), tx, alice.at(0), &alice.pk(), pays).unwrap();
+        let payer = Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: alice.sign(&msg) };
+        MarketAct::Claims { of: Act::SeedDealer { market, config: DealerConfig { subsidy, ..cfg.clone() }, salt, payer, fee: FEE } }
     };
-    let seeded = n.act(vec![MarketAct::Claims {
-        of: Act::SeedDealer {
-            market: rises_key,
-            config: seed_cfg,
-            salt: seed_salt,
-            payer: Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: seed_sig },
-            fee: FEE,
-        },
-    }]);
+    let required = empty.subsidy().unwrap();
+    let why = n.refused(seed(&n, required - 1));
+    assert!(why.contains("insolvent after funding"), "{why}");
+    assert!(n.state.ledger.get(&home).is_none());
+    let wallet = n.has(&alice.at(0), NATIVE)[0];
+    let seeded = n.act(vec![seed(&n, cfg.subsidy)]);
+    let funded = n.m().claims[&market].dealer.as_ref().unwrap();
+    let cash = i128::from(cfg.subsidy);
+    assert_eq!(funded.address, home);
+    assert_eq!(funded.state, ScoringDealerState { cash, ..empty });
+    assert_eq!(n.has(&home, NATIVE)[0], cash);
+    assert_eq!(n.has(&alice.at(0), NATIVE)[0], wallet - cash - i128::from(FEE));
     assert_eq!(seeded[0]["keyless"], json!(true));
+    assert_eq!(seeded[0]["cash"], cash.to_string());
+    assert_eq!(seeded[0]["subsidy"], dec(required));
+    assert_eq!(seeded[0]["potential"], (cash - i128::from(required)).to_string());
+    assert_eq!(seeded[0]["proofMode"], "circuit_checked");
+
+    // At zero inventory the first state gets the spare Q62 unit. The odd
+    // failure weight splits in half, leaving both marginals half a unit off
+    // (`pricesQ62Exact == false`), while the convex-hull marginals stay
+    // strictly within < 1 ULP and sum to Q62_ONE (`dutchBookFree == true`).
+    let one = u128::from(Q62_ONE);
+    let mass = one * one;
+    assert_eq!(seeded[0]["hullMass"], dec(Q62_ONE));
+    assert_eq!(seeded[0]["hullNumeratorsQ62"], json!([((mass + one) / 2).to_string(), ((mass - one) / 2).to_string()]));
+    assert_eq!(seeded[0]["pricesQ62"], json!([dec(half), dec(half)]));
+    assert_eq!(seeded[0]["pricesQ62Exact"], json!(false));
     assert_eq!(seeded[0]["dutchBookFree"], json!(true));
-    assert!(n.m().claims[&rises_key].dealer.is_some());
+
+    // A malformed payoff row (sum != Q62_ONE) must report dutchBookFree=false and drop to unproved.
+    let mut bad_dealer = funded.clone();
+    bad_dealer.state.states[0][0] -= 1;
+    let bad_view = bad_dealer.view(&n.member, &n.state.ledger);
+    assert_eq!(bad_view["dutchBookFree"], json!(false));
+    assert_eq!(bad_view["pricesQ62Exact"], json!(false));
+    assert_eq!(bad_view["proofMode"], "unproved");
+
+    // 5. Buy the first leg directly against the newly seeded keyless dealer.
+    let units = 6 * cfg.b;
+    let receive = vec![0, 0];
+    let deliver = vec![units, 0];
+    let q = quote(&n.member, &n.state, &MarketQuote::ScoringDealer {
+        address: address.into(), receive: receive.clone(), deliver: deliver.clone(),
+    }).unwrap();
+    assert_eq!(q["current"], seeded[0]);
+    let cost: u64 = q["netLamportsIntoDealer"].as_str().unwrap().parse().unwrap();
+    let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+    assert_eq!(fee, units * (cfg.kappa_bps + cfg.kappa_prime_bps) / 10_000);
+    assert!(cost > fee && fee > 0);
+    assert_eq!(i128::from(cost), i128::from(fee) - q["debit"].as_str().unwrap().parse::<i128>().unwrap());
+    let salt = [0xD1, 0xD2, 0xD3, 3];
+    let order = |payer| Act::DealerTrade {
+        market, receive: receive.clone(), deliver: deliver.clone(), max_cost: Some(cost), min_payout: None, salt, payer, fee: FEE,
+    };
+    let buy = authorize(&n, &alice, order(account_payer(&alice)));
+    let mut capped = buy.clone();
+    let MarketAct::Claims { of: Act::DealerTrade { max_cost, .. } } = &mut capped else { unreachable!() };
+    *max_cost = Some(cost - 1);
+    let why = n.refused(capped);
+    assert!(why.contains("exceeds max_cost"), "{why}");
+    // On a fill that can execute, neither a cash-only signature nor one
+    // treating the claim as an ordinary token authorizes the bearer change.
+    let mut rights = panzk_zkvm::solana_squared::step::StepRightsBook::default();
+    rights.issue(home, 0, alice.at(0), units as i64).unwrap();
+    let tx = tx_of(&salt, &[], [alice.at(0), home].into_iter().chain(rights.keys()));
+    let payment = Moves::lamports(-((cost + FEE) as i64));
+    let claim = dealer_leg_sub_asset(&wide(&home), 0);
+    for moves in [payment, Moves { asset: claim, amount: units as i64, ..payment }] {
+        let msg = leg_message(&n.member.inst, &n.next(), tx, alice.at(0), &alice.pk(), moves).unwrap();
+        let payer = Payer::Account { signer_pubkey_hex: alice.hex(), signature_hex: alice.sign(&msg) };
+        let why = n.refused(MarketAct::Claims { of: order(payer) });
+        assert!(why.contains("bearer's signature"), "{why}");
+    }
+    let before_trade = n.has(&alice.at(0), NATIVE)[0];
+    let filled = n.act(vec![buy]);
+    let dealer = n.m().claims[&market].dealer.as_ref().unwrap();
+    assert_eq!(n.has(&alice.at(0), NATIVE)[0], before_trade - i128::from(cost + FEE));
+    assert_eq!(n.has(&home, NATIVE)[0], cash + i128::from(cost));
+    assert_eq!(dealer.state.cash + i128::from(units), n.has(&home, NATIVE)[0]);
+    assert_eq!(dealer.state.inventory, [0, units]);
+    assert_eq!(dealer.fees_collected, fee);
+    assert_eq!(dealer.state.potential().unwrap(), cash - i128::from(required) + i128::from(fee));
+    assert_eq!(balance(&n.state.ledger, home, 0, alice.at(0)), units as i64);
+    assert_eq!(balance(&n.state.ledger, home, 0, home), -(units as i64));
+
+    // State inventories [0, 6b, 3b] give exponential weights 64 : 1 : 8; the failure weight is now even.
+    let failure = 1 + 8 * (one - 3) / 73;
+    assert_eq!(failure % 2, 0);
+    let second = 1 + (one - 3) / 73 + failure / 2;
+    let live = &filled[0]["view"];
+    assert_eq!(live["pricesQ62"], json!([(one - second).to_string(), second.to_string()]));
+    assert_eq!(live["hullNumeratorsQ62"], json!([((one - second) * one).to_string(), (second * one).to_string()]));
+    assert_eq!(live["pricesQ62Exact"], json!(true));
+    assert_eq!(live["dutchBookFree"], json!(true));
+    let claims = endpoint_view(&n.member, &n.state.ledger, n.m(), n.slot());
+    let published = claims["claims"].as_array().unwrap().iter().find(|v| v["of"]["address"] == address).unwrap();
+    assert_eq!(&published["dealer"], live);
 }
 
 /// `DarkLadder` tap-in (`PostBin`), reversible sweep (`Sweep` + `PrefixOptimalCert`),
@@ -997,6 +1069,10 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     }
     dealers(&markets);
     assert!(index.iter().all(|row| row["proofMode"] != "l1_proof" && row["l1Proved"] == false));
+    // A dealer whose payoff matrix is outside `dealer_supported` falls back to `unproved`.
+    let mut unsupported = n.m().claims.values().find_map(|h| h.dealer.as_ref()).unwrap().clone();
+    unsupported.state.states[0][0] -= 1;
+    assert_eq!(ProofMode::dealer(&n.member, &n.state.ledger, &unsupported), ProofMode::Unproved);
     // Only a proof vault that actually shows its note legs can use the L1 label.
     n.member.claimless = true;
     n.member.proved = true;
@@ -1017,6 +1093,31 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     let with_room = view(&n.member, &n.state);
     dealers(&with_room);
     assert_eq!(with_room["darkLadder"]["proofMode"], "circuit_checked");
+
+    // Real `venues`-room proof network (`KeygenOptions::new` -> `L1ExecutionKind::in_room("venues")`):
+    // accounts with proved L1 keys (`clmm`, house book, `rootBook`, `flowCurve`) report `l1_proof`,
+    // legacy circuit-checked venues (`darkLadder`) remain `circuit_checked`, and unproved venues
+    // (`hall`, claims markets) remain `unproved`.
+    let proved_dir = tempfile::tempdir().unwrap();
+    let made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions {
+        max_seqs: 1,
+        max_rounds: 1,
+        ticket_bits: 0,
+        ..crate::cli::KeygenOptions::new(proved_dir.path().join("venues"))
+    })
+    .unwrap();
+    let mut proved_env = crate::book::Env::new(&made.manifest, None, &proved_dir.path().join("env")).unwrap();
+    assert!(proved_env.proved && proved_env.venues && proved_env.claimless);
+    let proved_state = DeskState::genesis(&proved_env, &made.manifest).unwrap();
+    let proved_markets = view(&proved_env, &proved_state);
+    assert_eq!(proved_markets["l1Proved"], true);
+    assert_eq!(proved_markets["clmm"]["proofMode"], "l1_proof");
+    assert_eq!(proved_markets["books"][0]["proofMode"], "l1_proof");
+    assert_eq!(proved_markets["rootBook"]["proofMode"], "l1_proof");
+    assert_eq!(proved_markets["flowCurve"]["proofMode"], "l1_proof");
+    assert_eq!(proved_markets["hall"]["proofMode"], "unproved");
+    assert_eq!(proved_markets["darkLadder"]["proofMode"], "circuit_checked");
+
     let mosaic_venues = [
         ("scoringDealer", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::ScoringDealer),
         ("darkLadder", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::DarkLadder),
@@ -1032,13 +1133,13 @@ fn settlement_modes_follow_claims_not_the_network_label() {
         });
         mosaic_accounts.push((name, addr, acc));
     }
-    let mut mosaic_state = n.state.clone();
+    let mut mosaic_state = proved_state.clone();
     mosaic_state.ledger = panzk_zkvm::solana_squared::step::Ledger::genesis(
         mosaic_accounts.iter().map(|(_, addr, acc)| (*addr, acc.clone())).collect(),
         &[],
     )
     .unwrap();
-    let mosaic_rows = crate::core::venue_modes::venue_proofs(&n.member, &mosaic_state);
+    let mosaic_rows = crate::core::venue_modes::venue_proofs(&proved_env, &mosaic_state);
     for (name, addr, _) in &mosaic_accounts {
         let hex_addr = hex::encode(address_of(addr));
         assert!(
@@ -1047,8 +1148,8 @@ fn settlement_modes_follow_claims_not_the_network_label() {
         );
     }
     // On an unproved vault, even Mosaic-keyed accounts never claim l1_proof.
-    n.member.proved = false;
-    let unproved_rows = crate::core::venue_modes::venue_proofs(&n.member, &mosaic_state);
+    proved_env.proved = false;
+    let unproved_rows = crate::core::venue_modes::venue_proofs(&proved_env, &mosaic_state);
     assert!(unproved_rows.iter().all(|row| row["proofMode"] != "l1_proof" && row["l1Proved"] == false));
 }
 

@@ -402,26 +402,48 @@ pub(crate) fn key_dealer_states(key: &MarketKey) -> Result<(Vec<Vec<u64>>, Optio
 /// Marginals of the very matrix used for the quote. Project state
 /// probabilities back onto legs with cumulative rounding. The numerator
 /// of every leg is retained even when the Q62 quotient is inexact.
+/// Returns `Some((prices, numerators, q62_exact))` only when every payoff row
+/// and the state weight vector lie on the `Q62_ONE` simplex, the exact convex
+/// combination sums to `Q62_ONE^2`, and every rounded price stays strictly
+/// within 1 ULP of its exact numerator (`|(p << 62) - n| < Q62_ONE`).
 fn matrix_prices(s: &ScoringDealerState) -> Option<(Vec<u64>, Vec<u128>, bool)> {
+    let k = s.inventory.len();
+    if k == 0
+        || s.states.is_empty()
+        || !s.states.iter().all(|r| {
+            r.len() == k && r.iter().try_fold(0u128, |a, &x| a.checked_add(u128::from(x))) == Some(u128::from(Q62_ONE))
+        })
+    {
+        return None;
+    }
     let values = s.states.iter().map(|r| state_inventory(r, &s.inventory).ok()).collect::<Option<Vec<_>>>()?;
     let weights = prices_of(s.b, Q62_ONE, &values).ok()?;
-    let mut numerators = vec![0u128; s.inventory.len()];
+    if weights.len() != s.states.len()
+        || weights.iter().try_fold(0u128, |a, &w| a.checked_add(u128::from(w))) != Some(u128::from(Q62_ONE))
+    {
+        return None;
+    }
+    let mut numerators = vec![0u128; k];
     for (row, weight) in s.states.iter().zip(weights) {
         for (n, x) in numerators.iter_mut().zip(row) {
             *n = n.checked_add(u128::from(*x) * u128::from(weight))?;
         }
     }
     let (mut sum, mut last) = (0u128, 0u64);
-    let mut prices = Vec::with_capacity(numerators.len());
+    let mut prices = Vec::with_capacity(k);
     let mut exact = true;
     for &n in &numerators {
         sum = sum.checked_add(n)?;
         let end = u64::try_from(sum >> 62).ok()?;
-        prices.push(end - last);
+        let p = end.checked_sub(last)?;
+        if (u128::from(p) << 62).abs_diff(n) >= u128::from(Q62_ONE) {
+            return None;
+        }
+        prices.push(p);
         last = end;
         exact &= n % u128::from(Q62_ONE) == 0;
     }
-    (sum == 1u128 << 124).then_some((prices, numerators, exact))
+    (sum == 1u128 << 124 && last == Q62_ONE).then_some((prices, numerators, exact))
 }
 
 /// Keyless Q62 hull-projected `ScoringDealer` vault bound to a claims market (zero operator signing key).
@@ -488,10 +510,20 @@ impl ScoringDealerVault {
                 }
             } else {
                 let raw = prices_of(self.state.b, Q62_ONE, &self.state.inventory).unwrap_or_default();
-                let (p, numerators, exact) = matrix_prices(&self.state).unwrap_or_default();
                 let show = |v: Vec<u64>| v.iter().map(u64::to_string).collect::<Vec<_>>();
-                let mass = (!p.is_empty()).then(|| Q62_ONE.to_string());
-                (show(p), show(raw), vec![], mass, numerators.iter().map(u128::to_string).collect(), exact, exact, vec![])
+                match matrix_prices(&self.state) {
+                    Some((p, numerators, exact)) => (
+                        show(p),
+                        show(raw),
+                        vec![],
+                        Some(Q62_ONE.to_string()),
+                        numerators.iter().map(u128::to_string).collect(),
+                        exact,
+                        true,
+                        vec![],
+                    ),
+                    None => (vec![], show(raw), vec![], None, vec![], false, false, vec![]),
+                }
             };
         json!({
             "address": hex::encode(address_of(&self.address)),
@@ -2329,5 +2361,42 @@ mod dealer_grid_tests {
         }
         assert!(finite_prices(&Basis::Spline { cells: 1, width: 511, degree: 1 }, 8).is_none());
         assert!(finite_prices(&Basis::Waterfall { unit: 1, owed: vec![1_000_000_000_000] }, 100_000_000).is_none());
+    }
+
+    #[test]
+    fn matrix_prices_separates_exact_q62_from_convex_hull_validity() {
+        let half = Q62_ONE / 2;
+        // Binary ranges + even failure row: 3 states give odd weight on the half-row,
+        // so the exact convex combination is not a Q62 multiple (`exact == false`),
+        // yet the rounded marginals sum to Q62_ONE within < 1 ULP (Dutch-book free).
+        let with_failure = ScoringDealerState {
+            b: 256,
+            cash: 5_000_000,
+            inventory: vec![0, 0],
+            states: vec![vec![Q62_ONE, 0], vec![0, Q62_ONE], vec![half, half]],
+            kappa_bps: 30,
+            kappa_prime_bps: 15,
+        };
+        let (p, nums, exact) = matrix_prices(&with_failure).expect("valid 3-state matrix");
+        assert!(!exact, "odd failure weight leaves a half-ULP remainder");
+        assert_eq!(p.iter().map(|&v| u128::from(v)).sum::<u128>(), u128::from(Q62_ONE));
+        assert_eq!(nums.iter().copied().sum::<u128>(), 1u128 << 124);
+        for (&pj, &nj) in p.iter().zip(&nums) {
+            assert!((u128::from(pj) << 62).abs_diff(nj) < u128::from(Q62_ONE));
+        }
+
+        // Pure 2-state simplex at equal inventory is exact in Q62.
+        let exact_state = ScoringDealerState {
+            states: vec![vec![Q62_ONE, 0], vec![0, Q62_ONE]],
+            ..with_failure.clone()
+        };
+        let (p2, _, exact2) = matrix_prices(&exact_state).expect("valid 2-state matrix");
+        assert!(exact2);
+        assert_eq!(p2, vec![half, half]);
+
+        // A payoff row that violates unit sum must be rejected (never Dutch-book free).
+        let mut malformed = with_failure;
+        malformed.states[0][0] -= 1;
+        assert!(matrix_prices(&malformed).is_none());
     }
 }
