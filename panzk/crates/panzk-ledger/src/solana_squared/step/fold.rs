@@ -92,18 +92,25 @@ pub const ROOT: &str = "root";
 /// The file of its key beside its verifier, for a network of `Everyday80` ([`FoldBook::root_key`]).
 pub const KEY_FILE: &str = "key.words";
 
-/// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shape of the proofs of a market's orders), in the directory of all programs.
+/// The files that folds, closings and roots are made with ([`Keys::read`], [`FoldBook::read_root`], and the shapes of the proofs that a node takes in), in the directory of all programs.
 pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::blind_combinatorial::funded::ROOT_CLEARING;
     use super::super::fission_child::{CLMM, ORDERBOOK};
-    use super::super::venue_circuit::general::LADDER_SHAPE;
+    use super::super::fission_lob::personal;
+    use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE};
     use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, WORD_SHAPE};
     SHAPES.iter().chain(&ROOMS).chain(&[
-        super::closing::MARKET, CLMM, ORDERBOOK, ROOT_CLEARING, LADDER_SHAPE,
+        super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE,
     ])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
+}
+
+/// Those that [`Keys::read`] takes where they are there, of the directory of all programs `dir`. The digest of its keys, which a network's manifest names, is of them too:
+/// whoever sends [`files`] to another machine sends these with them, or that machine is of another tree.
+pub fn beside(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    super::sbpf_closing::JOINED.iter().map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc")).filter(|f| dir.join(f).exists()).collect()
 }
 const ROOT_BOOK: &str = "solana_squared_root.semstate";
 

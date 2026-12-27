@@ -456,7 +456,7 @@ pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(P
         files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
         // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
         let beside = rooms.parent().ok_or("no directory of the programs")?;
-        files.extend(fold::files().into_iter().map(|f| (beside.join(&f), f)));
+        files.extend(fold::files().into_iter().chain(fold::beside(beside)).map(|f| (beside.join(&f), f)));
     }
     Ok(files)
 }
@@ -869,6 +869,7 @@ mod tests {
             Programs::read(&rooms, name).unwrap();
         }
         assert!(rooms.join(fold::ROOT).join(fold::KEY_FILE).exists() && fold::files().iter().all(|f| dir.path().join(f).exists()));
+        assert_eq!(fold::Keys::read(&dir.path().join("verifier")).unwrap().digest(), crate::core::tree_keys().unwrap().digest(), "the machine is of the same tree");
         assert!(write_artifacts("no-such-room", dir.path()).is_err());
     }
 

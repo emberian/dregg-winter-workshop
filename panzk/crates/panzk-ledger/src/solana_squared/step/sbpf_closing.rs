@@ -138,6 +138,9 @@ pub fn supports(keys: &Keys, engine: Engine) -> bool {
     keys.get(engine.index()).is_some()
 }
 
+/// The directories of the optional joined children: the sparse one, and the batched one that needs it.
+pub(super) const JOINED: [&str; 2] = ["sbpf-evidence", "trjitt-evidence"];
+
 /// The registry is deployment data. Loading the optional joined children
 /// changes Keys::digest, which both the node and the emitted book must pin.
 pub(super) fn read_execution(dir: &std::path::Path, keys: Keys) -> Result<Keys, String> {
@@ -148,7 +151,7 @@ pub(super) fn read_execution(dir: &std::path::Path, keys: Keys) -> Result<Keys, 
         }
         super::closing::descriptor(dir, name).map(Some)
     };
-    match (read("sbpf-evidence")?, read("trjitt-evidence")?) {
+    match (read(JOINED[0])?, read(JOINED[1])?) {
         (None, None) => Ok(keys),
         (None, Some(_)) => Err("a batched execution key needs the sparse fallback".into()),
         (Some(sparse), optional) => with_execution(keys, sparse, optional).map_err(|e| format!("{e:?}")),
