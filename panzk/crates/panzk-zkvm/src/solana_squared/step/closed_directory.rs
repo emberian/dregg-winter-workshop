@@ -2,13 +2,17 @@
 //! A directory account with no token port. A seal can move the clock
 //! and advances the batch number. It must leave the records, gaps,
 //! wheel, committee, histories and deadline policy alone. This lane
-//! applies to the drained state, after authorization and queue processing.
+//! applies to the drained state. The second lane checks edit policy,
+//! both state hashes and which roots may change. The verifier replays
+//! table reads, writes and authorizations and opens the resulting digest
+//! via [`super::ClosedZk::verify_directory`]. No directory signing key exists.
 
 use super::mosaic::{Transition, Venue};
 use dsig_field::rng::XofRng;
-use super::{Auth, Batch, Moves, Root, Shown, StepLeg, Transaction, ZERO, wide};
+use super::{Auth, Batch, Claim, Moves, Root, Shown, StepLeg, Transaction, ZERO, chain, h, tx_of, wide};
 use crate::solana_squared::Account;
-use crate::solana_squared::oblivious_directory_account::{Action, Directory, Judge};
+use crate::solana_squared::oblivious_directory_account::{Action, Directory, Mode, Receipt, Refusal, Registration};
+pub use crate::solana_squared::oblivious_directory_account::Judge;
 use crate::solana_squared::step::short;
 
 impl Transition {
@@ -16,30 +20,35 @@ impl Transition {
     /// independently compiled circuit must agree on both commitments.
     /// Registration and update certificates are separate operations.
     pub fn directory_seal(before: &Directory, after: &Directory) -> Result<Self, String> {
-        if before.queue().next().is_some() {
-            return Err("drain the forced queue before sealing the directory".into());
-        }
-        let mut words = [0u64; 55];
-        words[..4].copy_from_slice(&[before.slot(), after.slot(), before.batch_seq(), after.batch_seq()]);
-        let mut opening = before.preimage();
-        // DRGDIR/STATE/v3 || five digests || epoch || batchSeq ||
-        // two history digests || currentSlot || forceWindow.
-        const SEQUENCE: usize = 15 + 5 * 50 + 8;
-        const SLOT: usize = SEQUENCE + 8 + 2 * 50;
-        opening[SEQUENCE..SEQUENCE + 8].fill(0);
-        opening[SLOT..SLOT + 8].fill(0);
-        for (word, bytes) in words[4..54].iter_mut().zip(opening.chunks(8)) {
-            let mut le = [0; 8];
-            le[..bytes.len()].copy_from_slice(bytes);
-            *word = u64::from_le_bytes(le);
-        }
-        words[54] = 1;
+        let words = seal_inputs(before, after)?;
         let t = Venue::DirectorySeal.registration().prepare(&words, 0, [ZERO; 3])?;
         if t.before() != short(&before.commitment()) || t.after() != short(&after.commitment()) {
             return Err("directory seal does not open the two account states".into());
         }
         Ok(t)
     }
+}
+
+fn seal_inputs(before: &Directory, after: &Directory) -> Result<[u64; 55], String> {
+    if before.queue().next().is_some() {
+        return Err("drain the forced queue before sealing the directory".into());
+    }
+    let mut words = [0u64; 55];
+    words[..4].copy_from_slice(&[before.slot(), after.slot(), before.batch_seq(), after.batch_seq()]);
+    let mut opening = before.preimage();
+    // DRGDIR/STATE/v3 || five digests || epoch || batchSeq ||
+    // two history digests || currentSlot || forceWindow.
+    const SEQUENCE: usize = 15 + 5 * 50 + 8;
+    const SLOT: usize = SEQUENCE + 8 + 2 * 50;
+    opening[SEQUENCE..SEQUENCE + 8].fill(0);
+    opening[SLOT..SLOT + 8].fill(0);
+    for (word, bytes) in words[4..54].iter_mut().zip(opening.chunks(8)) {
+        let mut le = [0; 8];
+        le[..bytes.len()].copy_from_slice(bytes);
+        *word = u64::from_le_bytes(le);
+    }
+    words[54] = 1;
+    Ok(words)
 }
 
 /// Apply the native seal to a private copy, then prepare the matching
@@ -51,10 +60,16 @@ pub fn seal(before: &Directory, judge: &impl Judge, slot: u64) -> Result<(Direct
     Ok((after, transition))
 }
 
-/// The verifier key is the canonical 32-byte Mosaic registration. This
-/// account holds the projected directory commitment alone.
+const TAG: u64 = u64::from_le_bytes(*b"DIRKEY1\0");
+
+/// Both registrations are fixed by the emitted book, in this order.
+pub fn program_key() -> Root {
+    h([TAG, 0, 0, 0], h(Venue::DirectorySeal.registration().step_key(), Venue::DirectoryEdit.registration().step_key()))
+}
+
+/// This account holds the projected directory commitment alone.
 pub fn account(state: &Directory) -> Account {
-    super::super::account(&Venue::DirectorySeal.registration().step_key(), &short(&state.commitment()))
+    super::super::account(&program_key(), &short(&state.commitment()))
 }
 
 /// Seal a drained directory in a Mosaic batch. Return the evidence to
@@ -63,10 +78,17 @@ pub fn seal_in(batch: &mut Batch, key: Root, state: &mut Directory, judge: &impl
     -> Result<Shown, String> {
     let held = batch.ledger().get(&key).and_then(Account::as_vk).ok_or("missing directory account")?;
     let (next, t) = seal(state, judge, batch.ledger().slot)?;
+    let salt = [u64::from_le_bytes(*b"ssq-seal"), held.nonce, state.batch_seq(), batch.ledger().slot];
+    let shown = apply(batch, key, salt, t, rng)?;
+    *state = next;
+    Ok(shown)
+}
+
+fn apply(batch: &mut Batch, key: Root, salt: Root, t: Transition, rng: &mut XofRng) -> Result<Shown, String> {
+    let held = batch.ledger().get(&key).and_then(Account::as_vk).ok_or("missing directory account")?;
     if held.vk != wide(&t.vk()) || held.commitment != wide(&t.before()) {
         return Err("wrong directory account opening or registered program".into());
     }
-    let salt = [u64::from_le_bytes(*b"ssq-seal"), held.nonce, state.batch_seq(), batch.ledger().slot];
     let mut draft = batch.clone();
     draft.transaction(&Transaction { salt, legs: vec![StepLeg {
         key, commitment: t.after(), moves: Moves::default(), auth: Auth::Claimed,
@@ -75,8 +97,205 @@ pub fn seal_in(batch: &mut Batch, key: Root, state: &mut Directory, judge: &impl
     let proof = t.prove(draft.instance(), claim, rng)?;
     t.verify(draft.instance(), claim, &proof)?;
     *batch = draft;
-    *state = next;
     Ok(t.show(proof))
+}
+
+/// Native replay supplies the public observations and the candidate state.
+struct Edit {
+    reads: [u64; 20],
+    selector: usize,
+    after: Directory,
+    receipt: Option<Receipt>,
+}
+
+pub(super) fn salt(reads: &[u64], nonce: u64) -> Root {
+    h(reads[16..20].try_into().unwrap(), [TAG, nonce, reads[0], reads[2]])
+}
+
+fn registration_reads(r: &Registration, d: &Directory, w: &mut [u64; 20]) {
+    w[4] = u64::from(r.name_key != [0; 50] && r.name_key != [0xff; 50]);
+    w[5] = u64::from(d.entry(&r.name_key).is_some());
+    w[6] = u64::from(d.has_spent(&r.fee_nullifier));
+    w[7] = u64::from(r.mode == Mode::GlobalHandle);
+    w[8] = r.lease_expiry;
+}
+
+impl Edit {
+    fn checked(before: &Directory, action: &Action, judge: &impl Judge) -> Result<Self, String> {
+        use dsig_field::keccak::digest50_framed;
+        let mut after = before.clone();
+        let receipt = after.step(judge, action).map_err(|e| format!("{e:?}"))?;
+        let mut w = [0; 20];
+        w[1] = before.slot();
+        w[2] = after.slot();
+        w[11] = 1; // The native action checked the pin, queue opening or deadline.
+        w[14] = before.len() as u64;
+        w[15] = after.len() as u64;
+        let home = judge.home();
+        let (branch, statement, evidence): (usize, _, &[u8]) = match action {
+            Action::Register(r, payload) => {
+                registration_reads(r, before, &mut w);
+                w[3] = 1;
+                w[10] = 1;
+                (w[7] as usize, r.statement(&home, before.top()), payload)
+            }
+            Action::EnqueueForced(f) => {
+                w[0] = 1;
+                w[13] = f.enqueued_slot;
+                (11, f.of.statement(&home, before.top()), &f.payload_digest)
+            }
+            Action::DrainForced(payload) => {
+                let f = before.queue().next().ok_or("empty directory queue")?;
+                registration_reads(&f.of, before, &mut w);
+                w[0] = 2;
+                w[3] = u64::from(!matches!(&receipt, Some(r) if r.reason == Refusal::Proof));
+                w[10] = u64::from(receipt.is_none());
+                w[12] = receipt.as_ref().map_or(0, |r| r.reason as u64 + 1);
+                w[13] = f.enqueued_slot;
+                let branch = if w[12] == 0 { 2 + w[7] } else { 3 + w[12] };
+                (branch as usize, f.of.statement(&home, before.top()), payload)
+            }
+            Action::Update(u, signature) => {
+                let old = before.entry(&u.name_key).ok_or("missing prior directory entry")?;
+                w[0] = 3;
+                w[3] = 1;
+                w[5] = 1;
+                w[7] = u64::from(old.mode == Mode::GlobalHandle);
+                w[8] = u.lease_expiry;
+                w[9] = old.seq;
+                w[10] = u.seq;
+                (9 + w[7] as usize, u.digest(&home), signature)
+            }
+            Action::AdvanceClock(slot) => {
+                w[0] = 4;
+                w[13] = before.last_clock();
+                (12, digest50_framed(b"DRGDIR/CLOCK/v1", &[&slot.to_le_bytes()]), &[])
+            }
+            Action::SealBatch(_) => return Err("use the directory seal lane".into()),
+        };
+        let fact = digest50_framed(b"DRGDIR/EDIT/v1", &[&home, &[w[0] as u8], &statement, evidence]);
+        w[16..20].copy_from_slice(&short(&fact));
+        Ok(Self { reads: w, selector: branch, after, receipt })
+    }
+
+    fn inputs(&self, before: &Directory) -> [u64; 133] {
+        let mut words = [0; 133];
+        words[..20].copy_from_slice(&self.reads);
+        for (base, d) in [(20, before), (70, &self.after)] {
+            let mut opening = d.preimage();
+            // Columns 1 and 2 supply the clocks in the two final rate blocks.
+            opening[381..389].fill(0);
+            for (i, byte) in opening.iter().enumerate() {
+                words[base + i / 8] |= u64::from(*byte) << (8 * (i % 8));
+            }
+        }
+        words[120 + self.selector] = u64::MAX;
+        words
+    }
+
+    fn prepare(&self, before: &Directory) -> Result<Transition, String> {
+        let t = Venue::DirectoryEdit.registration().prepare(&self.inputs(before), 0, [ZERO; 3])?;
+        if t.before() != short(&before.commitment()) || t.after() != short(&self.after.commitment()) {
+            return Err("directory program and native transition disagree".into());
+        }
+        Ok(t)
+    }
+}
+
+/// A member checking the live directory computes its own witness. Its
+/// expected public values come from native replay, independently of the
+/// witness. This is a row check, without generating a proof per draft.
+pub struct Replay {
+    venue: Venue,
+    expected: Vec<u64>,
+    after: Directory,
+    receipt: Option<Receipt>,
+    pub witness: Vec<u64>,
+}
+
+impl Replay {
+    pub fn new(before: &Directory, judge: &impl Judge, action: &Action) -> Result<Self, String> {
+        let (venue, after, receipt, mut expected, witness) = if let Action::SealBatch(_) = action {
+            let mut after = before.clone();
+            after.step(judge, action).map_err(|e| format!("{e:?}"))?;
+            let venue = Venue::DirectorySeal;
+            let witness = venue.registration().run(&seal_inputs(before, &after)?)?;
+            let public = vec![after.slot()];
+            (venue, after, None, public, witness)
+        } else {
+            let edit = Edit::checked(before, action, judge)?;
+            let venue = Venue::DirectoryEdit;
+            let witness = venue.registration().run(&edit.inputs(before))?;
+            (venue, edit.after, edit.receipt, edit.reads.to_vec(), witness)
+        };
+        expected.extend(short(&before.commitment()));
+        expected.extend(short(&after.commitment()));
+        Ok(Self { venue, expected, after, receipt, witness })
+    }
+
+    /// Release the candidate state only if every row and both native
+    /// commitment projections agree with the registered circuit.
+    pub fn verify(self) -> Result<(Directory, Option<Receipt>), String> {
+        self.venue.registration().check(&self.expected, &self.witness)?;
+        Ok((self.after, self.receipt))
+    }
+}
+
+/// Supply the opening for one edit in claim order. The nonce is the
+/// account's before the edit. The key and the verifier are receiver pins.
+pub struct Opening<'a> {
+    pub before: &'a Directory,
+    pub action: &'a Action,
+    pub nonce: u64,
+}
+
+/// The receiver pins one directory account and verifier. Opening the
+/// exact preimages also binds any intervening seals to their state.
+pub struct Checks<'a, J> {
+    pub key: Root,
+    pub judge: &'a J,
+    pub openings: &'a [Opening<'a>],
+}
+
+impl<J: Judge> Checks<'_, J> {
+    pub(super) fn digest(&self, inst: &Root) -> Result<Root, String> {
+        if self.openings.is_empty() { return Err("missing directory receipts".into()); }
+        pending(inst, self.key, self.judge, self.openings)
+    }
+}
+
+fn pending(inst: &Root, key: Root, judge: &impl Judge, openings: &[Opening<'_>]) -> Result<Root, String> {
+    let mut tail = ZERO;
+    for opening in openings.iter().rev() {
+        let Opening { before, action, nonce } = *opening;
+        let edit = Edit::checked(before, action, judge)?;
+        let tx = tx_of(&salt(&edit.reads, nonce), &[], std::iter::once(key));
+        let claim = Claim::Leg {
+            tx, key, commitment: short(&edit.after.commitment()), moves: Moves::default(),
+            before: short(&before.commitment()), vk: program_key(), nonce, slot: edit.after.slot(),
+        };
+        let groups: &[Root] = edit.reads.as_chunks::<4>().0;
+        tail = h(tail, h(claim.digest(inst).ok_or("directory claim")?, chain(groups)));
+        if tail == ZERO { return Err("empty edit digest".into()); }
+    }
+    Ok(tail)
+}
+
+/// Register, enqueue, drain, update or expire at this ledger slot. Advance
+/// the directory clock before editing in a later slot. Only a forced drain
+/// can succeed with a refusal receipt. No input changes on error.
+pub fn edit_in(batch: &mut Batch, key: Root, state: &mut Directory, judge: &impl Judge,
+    action: &Action, rng: &mut XofRng) -> Result<(Shown, Option<Receipt>), String> {
+    let held = batch.ledger().get(&key).and_then(Account::as_vk).ok_or("missing directory account")?;
+    if held.vk != wide(&program_key()) || held.commitment != wide(&short(&state.commitment())) {
+        return Err("wrong directory opening".into());
+    }
+    let edit = Edit::checked(state, action, judge)?;
+    if edit.after.slot() != batch.ledger().slot { return Err("directory clock is not the ledger slot".into()); }
+    let t = edit.prepare(state)?;
+    let shown = apply(batch, key, salt(&edit.reads, held.nonce), t, rng)?;
+    *state = edit.after;
+    Ok((shown, edit.receipt))
 }
 
 #[cfg(test)]
@@ -167,5 +386,199 @@ mod tests {
         // Modify a message word *after* the host has checked the proof.
         closed.tape[44 + 7] ^= 1;
         assert!(closed.run().is_err());
+    }
+
+    // Certificates of the exact registration; the update key is separate.
+    struct Issuer;
+    impl Judge for Issuer {
+        fn home(&self) -> [u8; 50] { [23; 50] }
+        fn certified_key(&self, _: &[u8; 50], statement: &[u8; 50], payload: &[u8]) -> Option<(Mode, [u8; 50])> {
+            if payload.len() != 101 || payload[51..] != statement[..] { return None; }
+            let mode = match payload[0] { 1 => Mode::ScopedPublic, 2 => Mode::GlobalHandle, _ => return None };
+            Some((mode, payload[1..51].try_into().ok()?))
+        }
+    }
+
+    fn certificate(r: &Registration, d: &Directory) -> Vec<u8> {
+        [&[r.mode as u8][..], &r.name_key, &r.statement(&Issuer.home(), d.top())].concat()
+    }
+
+    fn first(mode: Mode) -> Registration {
+        use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed};
+        let pk = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[4; 32]).0;
+        Registration { name_key: [37; 50], mode, owner_pin: oblivious_naming::principal_pin(&pk),
+            ciphertext_digest: [0x33; 32], blob_digest: [0x44; 32], lease_expiry: 3, fee_nullifier: [0x55; 32] }
+    }
+
+    fn update(r: &Registration) -> Action {
+        use crate::solana_squared::oblivious_directory_account::{Update, UPDATE_CONTEXT};
+        use dsig_mldsa::{MlDsaLevel, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
+        let (mut pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[4; 32]);
+        let u = Update { name_key: r.name_key, seq: 2, owner_pin: [91; 32],
+            ciphertext_digest: [11; 32], blob_digest: [12; 32], lease_expiry: 4 };
+        pk.extend(ml_dsa_sign_deterministic(&sk, &u.digest(&Issuer.home()), UPDATE_CONTEXT).unwrap());
+        Action::Update(u, pk)
+    }
+
+    fn checked(d: &mut Directory, action: &Action) -> usize {
+        let edit = Edit::checked(d, action, &Issuer).unwrap();
+        let t = edit.prepare(d).unwrap();
+        assert_eq!(t.vk(), program_key());
+        let mut words = edit.inputs(d);
+        words[12] ^= 1;
+        assert!(Venue::DirectoryEdit.registration().prepare(&words, 0, [ZERO; 3]).is_err());
+        *d = edit.after;
+        edit.selector
+    }
+
+    #[test]
+    fn every_directory_branch_runs_and_rechecks_its_result() {
+        let mut hit = [false; 13];
+        for mode in [Mode::ScopedPublic, Mode::GlobalHandle] {
+            let mut d = Directory::genesis([10; 50], FORCE_WINDOW);
+            let r = first(mode);
+            let payload = certificate(&r, &d);
+            let mut direct = d.clone();
+            hit[checked(&mut direct, &Action::Register(r.clone(), payload.clone()))] = true;
+            let enqueue = |r: Registration, payload: &[u8]| Action::EnqueueForced(Forced {
+                enqueued_slot: 0, of: r, payload_digest: Forced::digest(payload),
+            });
+            hit[checked(&mut d, &enqueue(r.clone(), &payload))] = true;
+            hit[checked(&mut d, &Action::DrainForced(payload.clone()))] = true;
+            assert_eq!(d, direct);
+            let mut bad = update(&r);
+            let Action::Update(_, sig) = &mut bad else { unreachable!() };
+            sig[0] ^= 1;
+            assert!(Edit::checked(&d, &bad, &Issuer).is_err());
+            hit[checked(&mut d, &update(&r))] = true;
+            let mut wrong_seq = Edit::checked(&direct, &update(&r), &Issuer).unwrap().inputs(&direct);
+            wrong_seq[10] = 3;
+            assert!(Venue::DirectoryEdit.registration().prepare(&wrong_seq, 0, [ZERO; 3]).is_err());
+            assert_eq!(d.entry(&r.name_key).unwrap().seq, 2);
+            for reason in 1..=5 {
+                let mut other = r.clone();
+                match reason {
+                    1 => {}
+                    2 => other.name_key = [0; 50],
+                    3 => {} // both key and fee already taken: the key wins
+                    4 => other.name_key = [39; 50],
+                    _ => {
+                        other.name_key = [41; 50];
+                        other.fee_nullifier = [44; 32];
+                        other.mode = Mode::GlobalHandle;
+                        other.lease_expiry = 0;
+                    }
+                }
+                let bytes = if reason == 1 { vec![] } else { certificate(&other, &d) };
+                checked(&mut d, &enqueue(other, &bytes));
+                assert!(Edit::checked(&d, &Action::AdvanceClock(FORCE_WINDOW), &Issuer).is_err());
+                assert!(Edit::checked(&d, &Action::DrainForced(vec![9]), &Issuer).is_err());
+                let branch = checked(&mut d, &Action::DrainForced(bytes));
+                assert_eq!(branch, 3 + reason);
+                hit[branch] = true;
+            }
+            hit[checked(&mut d, &Action::AdvanceClock(3))] = true;
+            assert!(d.entry(&r.name_key).is_some());
+            checked(&mut d, &Action::AdvanceClock(4));
+            assert_eq!(d.entry(&r.name_key).is_none(), mode == Mode::GlobalHandle);
+        }
+        assert!(hit.into_iter().all(|ran| ran));
+    }
+
+    #[test]
+    fn directory_edits_and_seal_share_a_key_and_return_the_exact_native_checks() {
+        let mut d = Directory::genesis([11; 50], FORCE_WINDOW);
+        let vault = [91; 32];
+        let opening = super::super::custody::opening(&vault, [43; 50]);
+        let key = [231; 4];
+        let genesis = Ledger::genesis(vec![(key, account(&d))], &[]).unwrap();
+        let mut batch = Batch::new(opening.instance(), &genesis);
+        let mut rng = XofRng::from_seed([44; 32]);
+        let r = first(Mode::GlobalHandle);
+        let register = Action::Register(r.clone(), certificate(&r, &d));
+        let original = d.clone();
+        let (a, _) = edit_in(&mut batch, key, &mut d, &Issuer, &register, &mut rng).unwrap();
+        let registered = d.clone();
+        let rotate = update(&r);
+        let (b, _) = edit_in(&mut batch, key, &mut d, &Issuer, &rotate, &mut rng).unwrap();
+        let c = seal_in(&mut batch, key, &mut d, &Issuer, &mut rng).unwrap();
+        let closed = Closed::of(batch, opening, &[a,b,c]).unwrap();
+        let edits = [
+            super::Opening { before: &original, action: &register, nonce: 0 },
+            super::Opening { before: &registered, action: &rotate, nonce: 1 },
+        ];
+        let checks = Checks { key, judge: &Issuer, openings: &edits };
+        let expected = checks.digest(&opening.instance()).unwrap();
+        assert_ne!(expected, ZERO);
+        assert_eq!(closed.run_directory(&checks).unwrap().statement.outs[1..5], expected);
+        assert!(closed.run().is_err());
+        // The custody book takes the base closed arena with an additional
+        // inbox opening. It cannot settle edits that require a receiver.
+        let custody = super::super::custody::Custody::new(closed.clone(), vault, vec![], [0; 32], 0).unwrap();
+        assert!(custody.run().is_err());
+        assert!(closed.run_directory(&Checks { openings: &edits[..1], ..checks }).is_err());
+        let changed = [super::Opening { nonce: 1, ..edits[0] }, super::Opening { nonce: 2, ..edits[1] }];
+        assert!(closed.run_directory(&Checks { openings: &changed, ..checks }).is_err());
+        for at in [4 + 20, 4 + 25, 44 + 3, 44 + 120, 44 + 70 + 28] {
+            let mut wrong = closed.clone();
+            wrong.tape[at] ^= 1;
+            assert!(wrong.run_directory(&checks).is_err(), "tape word {at}");
+        }
+    }
+
+    #[test]
+    fn directory_lifecycle_receipt_proof() {
+        let mut d = Directory::genesis([47; 50], FORCE_WINDOW);
+        let opening = Opening { id: [41; 50], chain: [31; 50] };
+        let key = [211; 4];
+        let inst = opening.instance();
+        let genesis = Ledger::genesis(vec![(key, account(&d))], &[]).unwrap();
+        let mut batch = Batch::new(inst, &genesis);
+        let r = first(Mode::GlobalHandle);
+        let other = Registration { name_key: [38; 50], fee_nullifier: [0xac; 32], ..r.clone() };
+        let payload = certificate(&other, &d);
+        let enqueue = Action::EnqueueForced(Forced { enqueued_slot: 0, of: other, payload_digest: Forced::digest(&payload) });
+        let actions = [
+            Action::Register(r.clone(), certificate(&r, &d)),
+            enqueue.clone(), Action::DrainForced(payload.clone()),
+            enqueue, Action::DrainForced(payload),
+            update(&r), Action::AdvanceClock(4),
+        ];
+        let mut rng = XofRng::from_seed([2; 32]);
+        let mut shown = Vec::new();
+        let mut states = Vec::new();
+        for (i, action) in actions.iter().enumerate() {
+            if let Action::AdvanceClock(slot) = action {
+                assert_eq!(d.len(), 2);
+                for _ in 0..*slot { batch.tick(); }
+            }
+            states.push(d.clone());
+            let (claim, receipt) = edit_in(&mut batch, key, &mut d, &Issuer, action, &mut rng).unwrap();
+            assert_eq!(receipt.map(|r| r.reason), (i == 4).then_some(Refusal::KeyTaken));
+            shown.push(claim);
+        }
+        assert!(d.is_empty() && d.queue().next().is_none());
+        shown.push(seal_in(&mut batch, key, &mut d, &Issuer, &mut rng).unwrap());
+        assert_eq!((d.batch_seq(), d.slot()), (1, 4));
+        let closed = Closed::of(batch, opening, &shown).unwrap();
+        let proofs: Vec<_> = states.iter().zip(&actions).enumerate().map(|(i, (before, action))|
+            super::Opening { before, action, nonce: i as u64 }).collect();
+        let checks = Checks { key, judge: &Issuer, openings: &proofs };
+        let profile = dsig_binfield::BinZkProfile::Everyday80;
+        let (proof, ledger) = closed.prove_directory(profile, [15; 32], &checks).unwrap();
+        assert_eq!(ledger.root(), proof.post);
+        let swapped: Vec<_> = proofs.iter().rev().map(|e| super::Opening {
+            before: e.before, action: e.action, nonce: e.nonce,
+        }).collect();
+        assert!(proof.verify_directory(&inst, &genesis.root(), &[], &[], profile,
+            &Checks { openings: &swapped, ..checks }).is_err());
+        let held = ledger.get(&key).unwrap().as_vk().unwrap();
+        assert_eq!((held.vk, held.commitment, held.nonce), (wide(&program_key()), wide(&short(&d.commitment())), 8));
+        proof.verify_directory(&inst, &genesis.root(), &[], &[], profile, &checks).unwrap();
+        assert!(proof.verify(&inst, &genesis.root(), &[], &[], profile).is_err());
+        let other_key = Checks { key: [7; 4], ..checks };
+        assert!(proof.verify_directory(&inst, &genesis.root(), &[], &[], profile, &other_key).is_err());
+        let other_judge = Checks { key, judge: &Registrar, openings: &proofs };
+        assert!(proof.verify_directory(&inst, &genesis.root(), &[], &[], profile, &other_judge).is_err());
     }
 }

@@ -264,6 +264,16 @@ impl Directory {
         self.slot
     }
 
+    pub(super) fn top(&self) -> &Digest { &self.toprf_key }
+
+    pub(super) fn has_spent(&self, fee: &Hash) -> bool { self.spent.contains(fee) }
+
+    /// Last reachable clock, including it. A deadline beyond the word
+    /// range permits the whole remaining interval.
+    pub(super) fn last_clock(&self) -> u64 {
+        self.queue.iter().map(|f| f.enqueued_slot.saturating_add(self.window - 1)).min().unwrap_or(u64::MAX)
+    }
+
     pub fn batch_seq(&self) -> u64 {
         self.batch_seq
     }

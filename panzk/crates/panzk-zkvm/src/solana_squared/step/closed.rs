@@ -13,6 +13,9 @@
 //! which sign as the key asks ([`key_of_several`]); the present key's consent to a change of key, by its signature or by those of its several ([`consent_of`] is what
 //! they sign: the claim with the instance, [`seal`]); and a floor that is a list of the keys an account may have ([`KeyList`]), in which the next key is shown at its
 //! place. And a leg under a key that is a program ([`program`]): the lane of that program runs it on the leg and on a message that stays here.
+//! The extended Mosaic book returns a commitment to the ordered directory
+//! edits. [`ClosedZk::verify_directory`] replays those native openings against
+//! the receiver's Judge. Ordinary verification and L1 closure require zero.
 //! [`Closed::of`] names the first claim that is of none of these; such a batch is settled with its claims.
 
 use std::sync::OnceLock;
@@ -535,11 +538,23 @@ impl Closed {
         Ok(exec)
     }
 
-    /// Run the program: the step, and its claims.
+    /// Run with no outside receipts. Directory edits use [`Self::run_directory`].
     pub fn run(&self) -> Result<SemExecution, StepError> {
+        self.run_checked(ZERO)
+    }
+
+    /// The public output must name exactly the checks the receiver performed.
+    pub fn run_directory(&self, checks: &directory::Checks<'_, impl directory::Judge>) -> Result<SemExecution, StepError> {
+        self.run_checked(checks.digest(&self.batch.inst).map_err(|_| StepError::Refused)?)
+    }
+
+    fn run_checked(&self, expected: Root) -> Result<SemExecution, StepError> {
         let exec = self.execute(self.arena())?;
         if exec.statement.settled_root != self.batch.ledger.root() {
             return Err(StepError::Shape("a ledger that is not the one the program leaves"));
+        }
+        if exec.statement.outs[1..5] != expected {
+            return Err(StepError::Shape("wrong or missing directory openings"));
         }
         Ok(exec)
     }
@@ -547,7 +562,19 @@ impl Closed {
     /// Close the batch with a hiding proof for whoever holds the ledger's root before, and the ledger after it. The proof names no claim, and what showed each
     /// of them stays with its maker: the messages, the keys and their signatures.
     pub fn prove(self, profile: BinZkProfile, entropy: [u8; 32]) -> Result<(ClosedZk, Ledger), StepError> {
-        let exec = self.run()?;
+        self.prove_checked(profile, entropy, ZERO)
+    }
+
+    /// A receipt-bearing proof. Supply the same openings in claim order to
+    /// [`ClosedZk::verify_directory`]. The plain verifier only accepts zero.
+    pub fn prove_directory(self, profile: BinZkProfile, entropy: [u8; 32],
+        checks: &directory::Checks<'_, impl directory::Judge>) -> Result<(ClosedZk, Ledger), StepError> {
+        let expected = checks.digest(&self.batch.inst).map_err(|_| StepError::Refused)?;
+        self.prove_checked(profile, entropy, expected)
+    }
+
+    fn prove_checked(self, profile: BinZkProfile, entropy: [u8; 32], expected: Root) -> Result<(ClosedZk, Ledger), StepError> {
+        let exec = self.run_checked(expected)?;
         let s = &exec.statement;
         let proof = self.program().prove(&exec, &SemProveOptions::new(SemHidingPolicy::new(profile, Destination::Offchain), entropy))?;
         Ok((ClosedZk { mosaic: self.mosaic, post: s.settled_root, acts: s.outs[0], ret0: s.ret0, fuel_out: s.fuel_out, proof }, self.batch.ledger))
@@ -577,10 +604,23 @@ impl ClosedZk {
     /// Check that a batch of the instance `inst` takes the ledger under `pre` to one under `self.post`, taking in `deposits` and paying `exits`, in order.
     /// The base book has Lean theorem `closed_settles`. The venue extension also checks the registered SLBC rows.
     pub fn verify(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing], profile: BinZkProfile) -> Result<(), SemVmError> {
+        self.verify_checked(inst, pre, deposits, exits, profile, ZERO)
+    }
+
+    /// The account and certificate verifier are chosen by the receiver.
+    /// Rebuild the public digest without trusting any result from the sender.
+    pub fn verify_directory(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing],
+        profile: BinZkProfile, checks: &directory::Checks<'_, impl directory::Judge>) -> Result<(), SemVmError> {
+        let expected = checks.digest(inst).map_err(SemVmError::InvalidStatement)?;
+        self.verify_checked(inst, pre, deposits, exits, profile, expected)
+    }
+
+    fn verify_checked(&self, inst: &Root, pre: &Root, deposits: &[Crossing], exits: &[Crossing],
+        profile: BinZkProfile, expected: Root) -> Result<(), SemVmError> {
         if deposits.iter().chain(exits).any(|x| x.lamports() >= LIMIT) {
             return Err(SemVmError::InvalidStatement("an amount the program does not take".into()));
         }
-        let st = batch_statement(inst, pre, &self.post, self.acts, &ZERO, [deposits, exits], [super::FUEL, self.ret0, self.fuel_out]);
+        let st = batch_statement(inst, pre, &self.post, self.acts, &expected, [deposits, exits], [super::FUEL, self.ret0, self.fuel_out]);
         let program = if self.mosaic { mosaic::book() } else { closed_book() };
         program.verify(&st, &self.proof, &SemHidingPolicy::new(profile, Destination::Offchain))
     }

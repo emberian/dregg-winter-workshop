@@ -1063,6 +1063,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/bands4.slrn
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/directory.slbc
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/directory.slrn
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/directory_edit.slbc
+/panzk/crates/panzk-zkvm/artifacts/polytope_margin/directory_edit.slrn
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/dealer.slbc
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/dealer.slrn
 /panzk/crates/panzk-zkvm/artifacts/polytope_margin/ladder.slbc

@@ -4,7 +4,7 @@ import PanZk.Zkvm.ScoringDealer
 import PanZk.Zkvm.DarkLadderVenue
 
 import PanZk.Zkvm.MosaicVkRegistry
-import PanZk.Zkvm.DirectorySeal
+import PanZk.Zkvm.DirectoryEdit
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgram
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
 import PanZk.Zkvm.ProofFission.Program
@@ -42,17 +42,18 @@ def bountyRows : SlabM Unit := do
 def bounty : SlabCircuit := SlabM.build bountyRows
 end
 
-/-- The order of the five lanes in the separate venue book. -/
+/-- The order of the six lanes in the separate venue book. -/
 def circuits : List SlabCircuit :=
   [ScoringDealer.marketScoringDealerCircuit.base, DarkLadderVenue.darkLadderCircuit.base,
-   PolytopeVault.bandCircuit, bounty, PanZk.Zkvm.ObliviousDirectoryAccount.Seal.circuit]
+   PolytopeVault.bandCircuit, bounty, PanZk.Zkvm.ObliviousDirectoryAccount.Seal.circuit, PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit]
 
-/-- Use the exact input maps and schedules that the five SLRN files carry. -/
+/-- Use the exact input maps and schedules that the six SLRN files carry. -/
 def admitted (i : Nat) (base : SlabCircuit) : Bool :=
   let c : SlabCall.Circuit := ⟨base, []⟩
   let inputs := if i == 0 then ScoringDealer.scoringDealerInputs
     else if i == 1 then DarkLadderVenue.darkLadderInputs
     else if i == 4 then List.range PanZk.Zkvm.ObliviousDirectoryAccount.Seal.inputs
+    else if i == 5 then List.range PanZk.Zkvm.ObliviousDirectoryAccount.Edit.inputs
     else List.range 7
   let ds := if i == 0 then ScoringDealer.scoringDealerDefs
     else if i == 1 then DarkLadderVenue.darkLadderDefs else c.schedule inputs
@@ -102,7 +103,14 @@ private def lane (i : Nat) (c : SlabCircuit) : SemM Wire := do
   let amount := x 14
   let before := d 16
   let vk := d 20
-  sameD vk (← constantKey c)
+  if i == 4 || i == 5 then
+    -- Pin the ordered pair in the verifier, never from the private tape.
+    let tag ← constW PanZk.Zkvm.ObliviousDirectoryAccount.Edit.tagWord
+    let sealKey ← constantKey PanZk.Zkvm.ObliviousDirectoryAccount.Seal.circuit
+    let editKey ← constantKey PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit
+    sameD vk (← PanZk.Zkvm.ObliviousDirectoryAccount.Edit.programKey hashD ⟨tag, zero, zero, zero⟩ sealKey editKey)
+  else
+    sameD vk (← constantKey c)
   let n := (c.numWords + 3) / 4 * 2
   let values := (← cellsM (← addKW p 20#64) n).toArray
   let w := fun j => values[j]?.getD zero
@@ -146,6 +154,14 @@ private def lane (i : Nat) (c : SlabCircuit) : SemM Wire := do
       requireEqW (x 25) (w 1)
       sameD before (dg 1006)
       sameD com (dg 1331)
+    else if i == 5 then
+      requireEqW cash zero
+      requireEqW (x 25) (w 2)
+      sameD before (dg PanZk.Zkvm.ObliviousDirectoryAccount.Edit.prior)
+      sameD com (dg PanZk.Zkvm.ObliviousDirectoryAccount.Edit.next)
+      let tag ← constW PanZk.Zkvm.ObliviousDirectoryAccount.Edit.tagWord
+      let salt ← hashD (dg 16) ⟨tag, x 24, w 0, x 25⟩
+      sameD tx (← hashD (← hashD z (← hashD salt z)) (d 4))
     else if i == 2 then
       -- Initial posting against a previously registered four-band sale.
       requireEqW (x 24) zero
@@ -165,12 +181,57 @@ private def lane (i : Nat) (c : SlabCircuit) : SemM Wire := do
   let y ← chainM z [tx, d 4, com, ⟨cash, asset, amount, zero⟩, before, vk, inst, ⟨one, x 24, x 25, zero⟩]
   let acc ← hashD (dwAt 2) y
   let q ← addKW p (BitVec.ofNat 64 (20 + n))
-  nextM q acc (dwAt 6) (⟨10⟩, ⟨11⟩, ⟨12⟩) inst
+  let tail ← nextM q acc (dwAt 6) (⟨10⟩, ⟨11⟩, ⟨12⟩) inst
+  if i == 5 then
+    -- The receiver opens exactly this row of reads against the directory,
+    -- authenticates its certificate, and recomputes the exact leg.
+    let reads ← chainM z [dg 0, dg 4, dg 8, dg 12, dg 16]
+    let pending ← hashD (← readD tail) (← hashD y reads)
+    apartM pending z
+    return (← allocD pending).fromHashPtr
+  else
+    pure tail
+
+-- The ordinary lanes tail-call the next claim. Only edits contribute
+-- to the returned hash. A seal or a venue-only batch still leaves zero.
+private def finishMosaic : SemM Wire := do
+  let zero ← endProg
+  return (← allocD ⟨zero, zero, zero, zero⟩).fromHashPtr
+
+-- Same ABI as closeProg, but preserve the digest returned by the lanes.
+private def closeMosaic : SemM (W .u64) := do
+  let pre : DW := dwAt 2
+  let inst : DW := dwAt 6
+  let zero ← constW 0#64
+  let k ← constW (BitVec.ofNat 64 rEntry)
+  let r ← callW k zero zero (pre.wires ++ inst.wires)
+  let (root, l) ← consReadW r.toConsPtr
+  let (acts, l₁) ← consReadW l.toConsPtr
+  let (a, l₂) ← consReadW l₁.toConsPtr
+  let (b, l₃) ← consReadW l₂.toConsPtr
+  let (c, l₄) ← consReadW l₃.toConsPtr
+  let (d, l₅) ← consReadW l₄.toConsPtr
+  let nine ← constW 9#64
+  let (tape, names) ← consReadW nine.toConsPtr
+  let here ← hereM names inst zero
+  let pending ← nextM tape ⟨zero, zero, zero, zero⟩ ⟨a, b, c, d⟩ here inst
+  let rest ← readD pending
+  let s4 ← consAllocW rest.d l₅
+  let s3 ← consAllocW rest.c s4.fromConsPtr
+  let s2 ← consAllocW rest.b s3.fromConsPtr
+  let s1 ← consAllocW rest.a s2.fromConsPtr
+  let s0 ← consAllocW acts s1.fromConsPtr
+  let ret ← consAllocW root s0.fromConsPtr
+  pure ret.fromConsPtr
 
 def stateBook : ByteArray :=
   let extra := circuits.zipIdx.map fun (c,i) =>
     SemM.regionC (rProg + programs.length + i) s!"ssq_mosaic_{i}" 1 15 (lane i c)
-  encodeStateBook { closedStepBook with name := "solana_squared_mosaic_step_v1", srcs := closedStepBook.srcs ++ extra } stepAbi
+  let entry := SemM.regionC 0 "ssq_close_mosaic" 1 8 closeMosaic
+  let finish := SemM.regionC rEnd "ssq_finish_mosaic" 1 15 finishMosaic
+  let srcs := entry :: (stepSrcs ++ [openSrc, finish, sentSrc, paidSrc, consentSrc, floorSrc,
+    legClaimSrc, agreedSrc, memberSrc] ++ progSrcs ++ extra)
+  encodeStateBook { closedStepBook with name := "solana_squared_mosaic_step_v2", srcs } stepAbi
 
 end PanZk.Zkvm.SolanaSquared.Book.Mosaic
 
@@ -183,7 +244,9 @@ def main (args : List String) : IO UInt32 := do
   let kernel := StructuredKernels.artifact "bounty" 7 (some bounty)
   let directory := StructuredKernels.artifact "directory" PanZk.Zkvm.ObliviousDirectoryAccount.Seal.inputs
     (some PanZk.Zkvm.ObliviousDirectoryAccount.Seal.circuit)
-  unless kernel.length == 2 && bandArtifacts.length == 2 && directory.length == 2 do
+  let editFiles := StructuredKernels.artifact "directory_edit" PanZk.Zkvm.ObliviousDirectoryAccount.Edit.inputs
+    (some PanZk.Zkvm.ObliviousDirectoryAccount.Edit.circuit)
+  unless kernel.length == 2 && bandArtifacts.length == 2 && directory.length == 2 && editFiles.length == 2 do
     throw (IO.userError "a circuit has no complete witness order")
   for (c, i) in circuits.zipIdx do
     unless admitted i c do throw (IO.userError s!"invalid Mosaic registration {i}")
@@ -194,6 +257,6 @@ def main (args : List String) : IO UInt32 := do
   for (name, circuit, order) in venues do
     IO.FS.writeBinFile s!"{dir}/{name}.slbc" circuit
     IO.FS.writeBinFile s!"{dir}/{name}.slrn" order
-  for (name, bytes) in bandArtifacts ++ kernel ++ directory do IO.FS.writeBinFile s!"{dir}/{name}" bytes
+  for (name, bytes) in bandArtifacts ++ kernel ++ directory ++ editFiles do IO.FS.writeBinFile s!"{dir}/{name}" bytes
   IO.FS.writeBinFile s!"{dir}/mosaic.semstate" stateBook
   return 0
