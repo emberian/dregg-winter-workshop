@@ -620,6 +620,7 @@ ssq-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:on_solana	-	-	light	-
 ssq-escape-item	path:dsig-v2/crates/crossing-counter-sbf	test:escape_item	-	-	light	-	--nocapture
 settle-solvency	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	solvency::settle_refuses_exits_exceeding_deposited_sum	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture
 vault-guards	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	vault_guards::	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--nocapture
+rights-guards	path:dsig-v2/crates/crossing-counter-sbf	test:rights_guards	-	rights_close_refuses_quote_bound_to_another_vault rights_close_refuses_quote_bound_to_another_payer	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --test-threads=2
 ssq-clean-crossing	path:dsig-v2/crates/crossing-counter-sbf	test:clean_crossing	-	-	light	-	--nocapture
 ssq-public-shares	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	public_shares::	light	-	--nocapture
 slab-verifier-l1	path:dsig-v2/crates/dsig-solana-sbf	test:svm_pq_zk_verifier	-	-	light	-	--nocapture
