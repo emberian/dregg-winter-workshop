@@ -55,6 +55,35 @@ The gate filters are `jorts_tick::tests::` and `step_payword_tick` in
 compares a real Step signature and a seven-tick PayWord advance with
 `sig_ok` and `Meter::take`.
 
+## Matched Step batches
+
+`ops::hash_tick::compare_inline_step_and_tick` signs seven successive
+one-lamport exits. It runs the same initial ledger, deposits, accounts,
+transactions, nonces and exits in both paths. It verifies both Standard128
+hiding Step proofs, checks equality of their post-roots, then verifies one
+Qrom128 tick on precisely the seven claims from the second proof.
+
+| Work | Step signature lanes | Step hashes | Counted bits | Prover time |
+|---|---:|---:|---:|---:|
+| Inline Step | 224 | 3,335 | 134,217,728 | 1,254.725 ms |
+| Step leaving the claims | 0 | 1,249 | 67,108,864 | 676.847 ms |
+| Separate tick | | | 8,388,608 | 131.285 ms |
+| Step and tick combined | 0 | 1,249 | 75,497,472 | 808.132 ms |
+
+Each claim adds one hash to the claim chain, so removing 299 signature
+hashes saves 298 Step hashes per leg. Counted bits are the Step hiding
+table (`zk_trace_bits`) plus the tick boundary table. The difference is
+58,720,256 bits, exactly 8,388,608 per signature in this batch, or 43.75%.
+On this shared burst-2 run the combined proving time was 446.593 ms less,
+about 64 ms per signature. The timers include Step execution inside
+`Batch::prove` and tick construction inside `Batch::prove` of the node
+adapter. They exclude signing, setup and verification.
+
+The tick here is transparent. Its boundary table and the Step hiding
+table have different padding and disclosure properties. The comparison
+excludes any recursive proof for the tick and uses adaptive Step sizes.
+A fixed custody room still reserves its signature capacity.
+
 ## Running the bound port
 
 ```sh

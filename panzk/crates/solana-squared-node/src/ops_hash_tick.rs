@@ -128,3 +128,62 @@ fn compare_seven_step_openings() {
     assert_eq!((together.0, separate.0), (8_388_608, 14_680_064));
     println!("seven Step signatures (committed bits, proof components in bytes, prover time): together={together:?} separate={separate:?}");
 }
+
+/// Matched ledger transitions. The second path still needs a recursive
+/// tick receiver before its claims can be considered closed on L1.
+#[cfg(test)]
+#[test]
+fn compare_inline_step_and_tick() {
+    use dsig_binfield::BinZkProfile;
+    use dsig_solana_wire::ledger_run::Crossing;
+    use panzk_zkvm::solana_squared::step::{self, Auth, Keys, Ledger, Moves, StepLeg, Transaction};
+    use std::time::Instant;
+
+    let instance = [21; 4];
+    let account = [23; 4];
+    let keys = Keys::new([47; 32]);
+    let start = Ledger::genesis(vec![(account, step::account(&keys.vk(), &[1; 4]))], &[]).unwrap();
+    let profile = BinZkProfile::Standard128;
+    let mut inline = step::Batch::new(instance, &start);
+    inline.deposit(account, 10).unwrap();
+    let mut external = inline.clone();
+    let mut signatures = vec![];
+    for n in 0..7 {
+        let leg = StepLeg { key: account, commitment: [n+2; 4], moves: Moves::lamports(-1), auth: Auth::Claimed };
+        let mut tx = Transaction { salt: [n + 17; 4], legs: vec![leg], exits: vec![Crossing::value([31; 4], 1)], ..Transaction::default() };
+        external.transaction(&tx).unwrap();
+        let claim = external.claims().last().unwrap();
+        let m = claim.digest(&instance).unwrap();
+        let sig = keys.sign(n, &m).unwrap();
+        tx.legs[0].auth = Auth::Signed(sig.clone());
+        inline.transaction(&tx).unwrap();
+        signatures.push(sig);
+    }
+    let run = |batch: step::Batch, seed| {
+        let deposits = batch.proving_tape().deposits;
+        let exits = batch.exits().to_vec();
+        let trace = batch.run().unwrap();
+        let now = Instant::now();
+        let (proved, _) = batch.prove(profile, [seed; 32]).unwrap();
+        let elapsed = now.elapsed();
+        step::verify_batch_zk(&instance, &start.root(), &deposits, &exits, profile, &proved).unwrap();
+        let bits = step::step_book().zk_trace_bits(&proved.proof.trace_shape).unwrap();
+        let cost = (trace.activation_counts[2], trace.hash_ops.len(), bits, elapsed);
+        (proved, cost)
+    };
+    let (signed, a) = run(inline, 17);
+    let (claimed, b) = run(external, 18);
+    assert_eq!(signed.post, claimed.post);
+    assert!(signed.claims.is_empty());
+    assert_eq!(claimed.claims.len(), 7);
+    let tick = Batch { instance, legs: &claimed.claims, tabs: &[] };
+    let bits = tick.tick().unwrap().cells().unwrap().committed_bits;
+    let started = Instant::now();
+    let proof = tick.prove(&signatures).unwrap();
+    let time = started.elapsed();
+    tick.verify(&proof).unwrap();
+    println!("Seven matched payments (signature lanes, hashes, trace bits, proving). Inline {a:?}, claimed {b:?}, tick ({bits}, {time:?})");
+    // signedM takes 299 hashes. A claimed leg also pays one hash for
+    // appending its digest to the chain of outstanding claims.
+    assert_eq!((a.0 - b.0, a.1 - b.1), (7 * 32, 7 * (299 - 1)));
+}
