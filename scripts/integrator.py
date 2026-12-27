@@ -1100,8 +1100,10 @@ finish() {
     awk -v b="$before" '$1=="usage_usec" {printf "Build CPU %.3fs\n", ($2-b)/1e6}' "$cg/cpu.stat" >&2 || :
 }
 trap finish EXIT
+# sccache 0.10 creates a second Unix socket under TMPDIR during startup.
+# A long ticket path can exceed sun_path. Leave Cargo's TMPDIR alone.
 if timeout 3 bash -c 'exec 3<>/dev/tcp/127.0.0.1/6390 && printf "PING\r\n" >&3 && read -t 2 -u 3 p && [[ $p == +PONG* ]]' 2>/dev/null &&
-   "$sc" --start-server >/dev/null 2>&1; then
+   TMPDIR="$dir" "$sc" --start-server >/dev/null 2>&1; then
     if [[ -n ${RUSTC_WRAPPER:-} ]]; then export DWW_SCCACHE=$sc; else export RUSTC_WRAPPER=$sc; fi
 else
     echo "Shared cache unavailable, compiling locally" >&2
