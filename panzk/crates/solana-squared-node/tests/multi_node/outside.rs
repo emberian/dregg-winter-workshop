@@ -68,8 +68,10 @@ fn provers_outside_come_and_go() {
     let (job, leased) = (job.expect("a job"), Instant::now());
     let ProverJob::OffchainStepBatch { seq, .. } = &job else { panic!("a batch's job") };
 
-    // Another gets nothing meanwhile, and the one that has it gets the same again.
-    assert!(liar.lease(Duration::ZERO).unwrap().job.is_none());
+    // A batch is proved twice, for the committee and for L1. Another gets no more than the other of the two, which it leaves lying as well; and the one that has this one gets the same again.
+    if let Some(other) = liar.lease(Duration::ZERO).unwrap().job {
+        assert!(matches!(&other, ProverJob::L1TransparentSpan { first_seq, last_seq, .. } if [first_seq, last_seq] == [seq; 2]), "one job given to two");
+    }
     let again = gone.lease(Duration::ZERO).unwrap().job.unwrap();
     assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&job).unwrap());
 

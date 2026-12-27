@@ -1582,7 +1582,8 @@ fn prover_backlog_var_backpressure_and_a_batch_whose_sequencer_is_gone() {
 /// log, it shows L1 the promise again, and the bond is gone. The promises that the operator kept cost it nothing.
 #[test]
 fn one_broken_promise_costs_the_bond_though_the_watchtower_forgets_and_l1_moves_on() {
-    let c = cluster((4, 1), |_| ());
+    // What was lost is sent again a quarter of a lease later: 10 s here.
+    let c = cluster_with((4, 1), |o| o.lease_slots = 100, |_| ());
     let mut s = Sim::new(&c, 7, 0, None);
     let tower = PeerId::Watchtower(0);
     let operator = load_ed25519_signing_key(c.key("operator.key")).unwrap();

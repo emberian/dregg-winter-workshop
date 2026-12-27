@@ -1614,9 +1614,13 @@ PANIC = re.compile(r"thread '([^']*)'[^\n]*panicked at ([^\n]+)\n([^\n]*)(?:\n +
 
 
 def whys(text, src):
-    """[test, place, message] for each panic a test run printed, the first of each test."""
+    """[test, place, message] for each panic a test run printed, the first of each test. One that is to panic and is not among the run's failures did as it should."""
+    failed = set(re.findall(r"^    (\S+)$", text.rpartition("\nfailures:\n")[2], re.M))
+    meant = set(re.findall(r"\btest (\S+) - should panic \.\.\.", text)) - failed
     out = {}
     for m in PANIC.finditer(text):
+        if m[1] in meant:
+            continue
         msg = m[3].strip() + (f" ({m[4].strip()[:60]} / {m[5].strip()[:60]})" if m[4] else "")
         out.setdefault(m[1], [m[1], m[2].strip().rstrip(":").replace(str(src) + "/", ""), msg[:300]])
     return list(out.values())

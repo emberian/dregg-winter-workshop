@@ -68,7 +68,8 @@ fn statements(r: &Value) -> std::collections::BTreeSet<&str> {
 /// not told, and says that they are silent, that L1 stands, and which entry was to be taken in by when; it tells a person that they do not answer, and that all is whole when they are back.
 #[test]
 fn a_watcher_says_what_is_broken() {
-    let n = Net::with(|o| o.pool = false);
+    // A promise is late when a window is over, which is as long as the lease: here a minute, where a network's own is ten.
+    let n = Net::with_lease(Some(300), |o| o.pool = false, |_| ());
     let alice = user(60);
     n.open_account(&alice);
     n.deposit(&addr(&alice), 1_000_000);
