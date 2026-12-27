@@ -3214,13 +3214,23 @@ pub(crate) fn folding() -> Result<(), String> {
 pub(crate) const SPAN_ROOM: &str = fold::ROOMS[1];
 
 /// The shape of the proofs of a pool's orders that a batch's proof takes in ([`panzk_zkvm::solana_squared::fission_child`]).
+/// The descriptor of the shape `name`, which is among the files that a machine without a checkout is sent ([`fold::files`]). One that is not is refused where there is a checkout too,
+/// so that the first test which reads it says so, and not the first machine that lacks it.
+pub(crate) fn installed(name: &str) -> Result<Descriptor, String> {
+    let file = std::path::Path::new("verifier").join(name).join("verifier.desc");
+    if !fold::files().contains(&file) {
+        return Err(format!("{} is not among the files that a node is sent: name it in step::fold::files", file.display()));
+    }
+    closing::descriptor(&sem_vm_dir()?.join("verifier"), name)
+}
+
 pub(crate) fn proved_pool_shape() -> Result<Arc<Descriptor>, String> {
     static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
     if let Some(d) = &*read {
         return Ok(d.clone());
     }
-    Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), closing::MARKET)?)).clone())
+    Ok(read.insert(Arc::new(installed(closing::MARKET)?)).clone())
 }
 
 pub(crate) fn listing_descriptor() -> Result<Arc<Descriptor>, String> {
@@ -3228,7 +3238,7 @@ pub(crate) fn listing_descriptor() -> Result<Arc<Descriptor>, String> {
     static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
     if let Some(d) = &*read { return Ok(d.clone()); }
-    Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), personal::NAME)?)).clone())
+    Ok(read.insert(Arc::new(installed(personal::NAME)?)).clone())
 }
 
 pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
@@ -3237,7 +3247,7 @@ pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
     if let Some(d) = &*read {
         return Ok(d.clone());
     }
-    Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), ROOT_CLEARING)?)).clone())
+    Ok(read.insert(Arc::new(installed(ROOT_CLEARING)?)).clone())
 }
 
 pub(crate) fn ladder_descriptor() -> Result<Arc<Descriptor>, String> {
@@ -3246,10 +3256,7 @@ pub(crate) fn ladder_descriptor() -> Result<Arc<Descriptor>, String> {
     if let Some(d) = &*read {
         return Ok(d.clone());
     }
-    Ok(read.insert(Arc::new(closing::descriptor(
-        &sem_vm_dir()?.join("verifier"),
-        panzk_zkvm::solana_squared::venue_circuit::general::LADDER_SHAPE,
-    )?)).clone())
+    Ok(read.insert(Arc::new(installed(panzk_zkvm::solana_squared::venue_circuit::general::LADDER_SHAPE)?)).clone())
 }
 
 /// The descriptor order is shared with the receiver's World::venue_shapes.
@@ -3257,8 +3264,7 @@ fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
     static READ: Mutex<Option<[Arc<Descriptor>; 2]>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
     if let Some(d) = &*read { return Ok(d.clone()); }
-    let dir = sem_vm_dir()?.join("verifier");
-    let load = |name| closing::descriptor(&dir, name).map(Arc::new);
+    let load = |name| installed(name).map(Arc::new);
     Ok(read.insert([load(fission_child::CLMM)?, load(fission_child::ORDERBOOK)?]).clone())
 }
 
