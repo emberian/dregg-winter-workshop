@@ -65,6 +65,8 @@ try {
   service("faucet", ["faucet", "--network", join(net, "network.toml"), "--key-file", join(net, "keys/credential-faucet.key"),
     "--ledger", join(dir, "public-payments"), "--bind-addr", "127.0.0.1:" + (base + 87), "--here", "20000000", "--above", "0", "--daily", "100"]);
   const config = join(dir, "front.toml");
+  // One browser holds the connections of several visitors, more than the front lets one address have (32, `front::CONNECTIONS`), and
+  // it closes the next unanswered. So it takes this machine for a proxy of its own; it lets that run only where Linux confines it.
   writeFileSync(config, `bind_addr = "127.0.0.1:${base + 90}"
 web_root = ${JSON.stringify(resolve("dist"))}
 node = "${url(2)}"
@@ -72,7 +74,7 @@ others = ["${url(1)}"]
 faucet = "${url(87)}"
 explorer = "${url(8)}"
 sequencer = "${url(1)}"
-limits = { looks = 3000, actions = 200, all_actions = 300, faucet = 80, sockets = 60, keys = 40, all_keys = 80, queries = 600, all_queries = 900, solana = 400 }
+${process.platform === "linux" ? 'behind = ["127.0.0.1"]\n' : ""}limits = { looks = 3000, actions = 200, all_actions = 300, faucet = 80, sockets = 60, keys = 40, all_keys = 80, queries = 600, all_queries = 900, solana = 400 }
 `);
   service("front", ["front", "--config", config]);
   const site = "http://localhost:" + (base + 90), node = site + "/node";
