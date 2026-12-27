@@ -438,11 +438,14 @@ mod tests {
         make_batch(Transition::margin(20, [12, 13, 20, 9], [8, 9]).unwrap())
     }
 
+    fn bounty() -> Transition {
+        let tx = tx_of(&[7; 4], &[], [KEY, PAYER].into_iter());
+        Venue::KernelBounty.registration().prepare(&[5, 4, 1, 100, 80, 0, 80], 0, [[6; 4], [7; 4], tx]).unwrap()
+    }
+
     #[test]
     fn venue_book_checks_the_other_three_lanes() {
-        let tx = tx_of(&[7; 4], &[], [KEY, PAYER].into_iter());
-        let bounty = Venue::KernelBounty.registration().prepare(&[5, 4, 1, 100, 80, 0, 80], 0, [[6; 4], [7; 4], tx]).unwrap();
-        for t in [bounty, ladder(), dealer()] {
+        for t in [bounty(), ladder(), dealer()] {
             let venue = t.venue;
             let (batch, shown) = make_batch(t);
             let mut closed = Closed::of(batch, NAMES, &[shown]).unwrap();
@@ -466,13 +469,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn l1_discharges_a_margin_posting() {
-        let (batch, shown) = posting();
+    fn discharge((batch, shown): (Batch, Shown)) {
+        let expected = batch.ledger().root();
         let (proof, ledger) = l1_claims::prove_mosaic(batch, NAMES, &[shown], l1::Opening1::EVERYDAY, [9; 32]).unwrap();
-        assert_eq!(proof.statement.settled_root, ledger.root());
+        assert_eq!(ledger.root(), expected);
+        assert_eq!(proof.statement.settled_root, expected);
         assert_eq!(proof.statement.outs[1..5], ZERO);
         assert_eq!(proof.program.book_digest(), book().book_digest());
         proof.verify().unwrap();
     }
+
+    #[test]
+    fn l1_discharges_a_margin_posting() { discharge(posting()); }
+
+    #[test]
+    fn l1_discharges_a_dealer_fill() { discharge(make_batch(dealer())); }
+
+    #[test]
+    fn l1_discharges_a_ladder_sweep() { discharge(make_batch(ladder())); }
+
+    #[test]
+    fn l1_discharges_a_kernel_improvement() { discharge(make_batch(bounty())); }
 }
