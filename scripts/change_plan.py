@@ -118,12 +118,30 @@ def lean(tree, files, rows, notes):
                 deps.add(path)
                 todo.extend(imports[path])
         yield Job('lb', ('lake', '--log-level=error', 'build', *sorted(mods)), d, sources=frozenset(deps))
+    # An emitter is often a thin root over the edited module: it is written again
+    # with the direct clients above. One further away is named, not run: an edit
+    # low in a project would write everything.
+    def reaches(d, root):
+        seen, todo = set(), [root]
+        while todo:
+            for path in paths[todo.pop()] - seen:
+                if path in files:
+                    return True
+                seen.add(path)
+                todo.extend(imports[path])
+        return False
+
+    far = []
     for name, kind, d, target, args, outputs, cap, after in rows:
-        if any(proj == d and root in names and (target == exe if kind == 'lean'
-               else re.search(r'(?<![\w-])' + re.escape(exe) + r'(?![\w-])', target))
-               for (proj, exe), root in emitters.items()):
+        written = [root for (proj, exe), root in emitters.items() if proj == d and (target == exe if kind == 'lean'
+                   else re.search(r'(?<![\w-])' + re.escape(exe) + r'(?![\w-])', target))]
+        if any(root in names or '+' + root in targets.get(d, ()) for root in written):
             notes.append(f'{name} writes {len(outputs.split())} outputs')
             yield Job('lb', ('scripts/emit-all', name))
+        elif any(reaches(d, root) for root in written):
+            far.append(name)
+    if far:
+        notes.append(f'not written again, their emitters import the edit from further away: {" ".join(far)}')
 
 
 def rust(tree, directory, files, gates, notes):

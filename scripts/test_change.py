@@ -202,6 +202,15 @@ class Candidate(unittest.TestCase):
         self.assertEqual([job.args[3:] for job in jobs if job.args[0] == 'lake'], [('+M',), ('+Client',)])
         self.assertIn(Job('lb', ('scripts/emit-all', 'out')), jobs)
 
+    def test_emitter_that_imports_the_edit(self):
+        files = {'p/lakefile.toml': 'name="p"\n[[lean_exe]]\nname="near"\nroot="Near"\n[[lean_exe]]\nname="far"\nroot="Far"',
+                 'p/M.lean': 'def n := 1', 'p/Near.lean': 'import M', 'p/Mid.lean': 'import M', 'p/Far.lean': 'import Mid',
+                 ARTS: 'one\tlean\tp\tnear\t-\tone.bin\t1\t-\ntwo\tlean\tp\tfar\t-\ttwo.bin\t1\t-\n'}
+        tree, _ = self.make(files)
+        jobs, notes = plan(tree, self.base, {'p/M.lean'})
+        self.assertEqual([j.args for j in jobs if j.args[0] == 'scripts/emit-all'], [('scripts/emit-all', 'one')])
+        self.assertTrue(any('not written again' in n and n.endswith(' two') for n in notes), notes)
+
     def test_rust_exact_test_from_external_module(self):
         files = {'a/Cargo.toml': '[package]\nname="pkg"',
                  'a/src/lib.rs': '#[cfg(test)] mod tests;',
