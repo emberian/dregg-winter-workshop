@@ -62,10 +62,19 @@ fn keys() -> &'static [Key; 2] {
     })
 }
 
+const L1_SELF: &[u8] = include_bytes!("../../artifacts/private_defi/flow_self_settle.slbc");
+
+/// The existing FlowSelfSettle circuit under the slab verifier on Solana.
+pub fn l1_self_key() -> (&'static [u8], [u8; 32]) {
+    static K: OnceLock<(Vec<u8>, [u8; 32])> = OnceLock::new();
+    let k = K.get_or_init(|| encode_slbc_vk_payload_for_sbf(L1_SELF).expect("the owner settlement lowers to the slab verifier"));
+    (&k.0, k.1)
+}
+
 fn self_key() -> &'static Key {
     static K: OnceLock<Key> = OnceLock::new();
     K.get_or_init(|| {
-        let c = include_bytes!("../../artifacts/private_defi/flow_self_settle.slbc");
+        let c = L1_SELF;
         let kept = include_bytes!("../../artifacts/private_defi/flow_self_settle.kept");
         Key {
             circuit: LoadedSlabCircuit::from_slbc_bytes(c).expect("the self-settlement circuit loads"),
@@ -109,6 +118,20 @@ impl SelfTerms {
         checked::slab(&self_key().circuit, &public, binding, profile, proof).map_err(|e| format!("the self-settlement: {e}"))
     }
 
+    /// The account selects the proof format. The Solana statement has
+    /// exactly the 29 public words. Its escrow must also be consumed from
+    /// the authenticated pending table of the account.
+    pub fn check_for(&self, settled: &Settled, binding: &[u8], profile: BinZkProfile, proof: &Proven, l1: bool) -> Result<(), String> {
+        match (proof, l1) {
+            (Proven::Here(p), false) => self.check(settled, binding, profile, p),
+            (Proven::OnL1(_), true) => {
+                let public = self.public_words(settled).ok_or("no self-settlement")?;
+                proof.check_l1(l1_self_key(), &public, profile)
+            }
+            _ => Err("the owner proof is in the wrong format for this account".into()),
+        }
+    }
+
     /// Prove keeperless owner self-settlement for `cap`, returning `(settled, sealed_amounts, proof)`.
     pub fn prove(
         &self,
@@ -117,6 +140,20 @@ impl SelfTerms {
         profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<(Settled, [[u8; 24]; 2], SlabCircuitProof), String> {
+        let (paid, amounts, proof) = self.prove_for(cap, binding, profile, seed, false)?;
+        let Proven::Here(p) = proof else { unreachable!() };
+        Ok((paid, amounts, p))
+    }
+
+    /// Produce the proof for the verifier named by the account. As with
+    /// keeper proofs, on Solana the binding contributes to prover entropy
+    /// and the reader constructs the statement from the account and leg.
+    pub fn prove_for(
+        &self, cap: &KeeperFillCap, binding: &[u8], profile: BinZkProfile, seed: [u8; 32], l1: bool,
+    ) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
+        if cap.venue_id != self.venue {
+            return Err("the escrow belongs to another venue".into());
+        }
         let paid = cap.mint(&self.clear, &self.money, &self.goods).ok_or("an escrow that does not cover its order")?;
         let settled: Settled = [cap.escrow(&self.money, &self.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
         let public = self.public_words(&settled).ok_or("no self-settlement")?;
@@ -124,8 +161,15 @@ impl SelfTerms {
         let key = self_key();
         let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
         let mut rng = XofRng::bound(seed, b"solana-squared/flow-self-settle/v1", &[binding], &[&w]);
-        let proof = prove_slab_circuit(&key.circuit, &public, &w, binding, profile, Destination::Offchain, &mut rng)
-            .map_err(|e| format!("the self-settlement: {e:?}"))?;
+        let proof = if l1 {
+            let w = Zeroizing::new(extend_slbc_witness(L1_SELF, &w).map_err(|e| format!("the self-settlement: {e:?}"))?);
+            let placed: Vec<(u16, u64)> = (0..).zip(public.iter().copied()).collect();
+            let entropy = Zeroizing::new(bytes(&std::array::from_fn(|_| rng.next_u64())));
+            Proven::OnL1(prove_solana_slab_batch_for_sbf(l1_self_key().0, &[&w], &[&placed], tier(profile), &entropy).proof_bytes)
+        } else {
+            Proven::Here(prove_slab_circuit(&key.circuit, &public, &w, binding, profile, Destination::Offchain, &mut rng)
+                .map_err(|e| format!("the self-settlement: {e:?}"))?)
+        };
         let amounts = [seal_flow_amount(&paid.money)?, seal_flow_amount(&paid.goods)?];
         Ok((settled, amounts, proof))
     }
@@ -466,6 +510,32 @@ mod tests {
         (swapped[0][1], swapped[1][1]) = (orders[1][1], orders[0][1]);
         assert!(terms.check_for(&swapped, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
         assert!(Terms { clear: FlowClear { price: terms.clear.price + 1, ..terms.clear }, ..terms }.check_for(&orders, b"leg", BinZkProfile::Everyday80, &proof, true).is_err());
+    }
+
+    #[test]
+    fn an_owner_proves_the_two_notes_under_the_solana_key() {
+        let (terms, caps) = batch();
+        let st = SelfTerms { venue: terms.venue, money: terms.money, goods: terms.goods, clear: terms.clear };
+        let prof = BinZkProfile::Everyday80;
+        let (settled, amounts, proof) = st.prove_for(&caps[1], b"owner", prof, [7; 32], true).unwrap();
+        let paid = caps[1].mint(&st.clear, &st.money, &st.goods).unwrap();
+        assert_eq!(settled[1..], [paid.money.commitment(), paid.goods.commitment()]);
+        assert_eq!(amounts, [seal_flow_amount(&paid.money).unwrap(), seal_flow_amount(&paid.goods).unwrap()]);
+        let proof = Proven::from_bytes(&proof.to_bytes()).unwrap();
+        assert!(matches!(proof, Proven::OnL1(_)));
+        let check = |s: &SelfTerms, order: &Settled| s.check_for(order, b"owner", prof, &proof, true);
+        check(&st, &settled).unwrap();
+        assert!(st.check_for(&settled, b"owner", prof, &proof, false).is_err());
+        for i in 0..3 {
+            let mut changed = settled;
+            changed[i][9] ^= 1;
+            assert!(check(&st, &changed).is_err());
+        }
+        assert!(check(&SelfTerms { clear: FlowClear { k_buy: 127, ..st.clear }, ..st }, &settled).is_err());
+        assert!(check(&SelfTerms { venue: [11; 32], ..st }, &settled).is_err());
+        let (_, _, here) = st.prove_for(&caps[1], b"owner", prof, [8; 32], false).unwrap();
+        assert!(st.check_for(&settled, b"owner", prof, &here, true).is_err());
+        println!("owner public={} proof={} key={} pin={:02x?}", st.public_words(&settled).unwrap().len(), proof.byte_len(), l1_self_key().0.len(), l1_self_key().1);
     }
 
     #[test]

@@ -1209,3 +1209,4 @@ ssq-sweep	solana-squared-node	lib	-	sweep::tests::	light	-	--nocapture
 ssq-follow-waiting	solana-squared-node	lib	-	note_history::tests::waiting_orders_survive_follower_restart_and_disappear_on_collection	light	-	--exact
 ssq-frozen-flow-owner	solana-squared-node	lib	-	l1::notes::frozen_flow_opening_is_bound_to_the_account_owner_and_recipient	light	-	--exact
 ssq-idle	solana-squared-node	lib	-	bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
+ssq-owner-slab	panzk-zkvm	lib	-	solana_squared::flow_settle::tests::an_owner_proves_the_two_notes_under_the_solana_key	light	-	--exact
