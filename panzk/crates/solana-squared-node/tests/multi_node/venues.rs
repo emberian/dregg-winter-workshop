@@ -4,7 +4,7 @@
 use super::*;
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove, lp_kind};
 use panzk_zkvm::solana_squared::dark_ladder::{
-    DarkLadderLeg, DarkLadderMove, read_ladder_vault, vault_commitment, write_ladder_vault,
+    DarkLadderLeg, DarkLadderMove, DarkLadderVault, read_ladder_vault, vault_commitment, write_ladder_vault,
 };
 use panzk_zkvm::solana_squared::polytope_margin::settlement::Cover;
 use panzk_zkvm::solana_squared::step::{OwingPort, StepRightsBook, narrow, short};
@@ -138,6 +138,13 @@ fn ladder_post_sweep_and_signed_tap_only_with_proved_writes() {
     let cfg = n.m().genesis_markets.as_ref().unwrap();
     let e = MarketsEnv::of(cfg).unwrap();
     let home = e.dark_ladder;
+    let ladder_root = |vault: &DarkLadderVault| {
+        if e.ladder_shape.is_some() {
+            panzk_zkvm::solana_squared::venue_circuit::general::ladder_commitment(&e.dark_ladder_key, vault).unwrap()
+        } else {
+            short(&vault_commitment(vault))
+        }
+    };
     let mut vault = Markets::genesis(&e, cfg).unwrap().dark_ladder;
     let price = vault.book[0].price - 1;
     let lot = e.dark_ladder_key.lot_size;
@@ -153,7 +160,7 @@ fn ladder_post_sweep_and_signed_tap_only_with_proved_writes() {
         assert_eq!(read_ladder_vault(&mut wire).unwrap(), vault);
         assert!(wire.is_empty());
         let (from, lp) = (n.shown(&key), n.shown(&home));
-        assert_eq!(commitment(&lp), short(&vault_commitment(&vault)));
+        assert_eq!(commitment(&lp), ladder_root(&vault));
         let leg = DarkLadderLeg { key: e.dark_ladder_key, before: vault, action, signature: None };
         let (after, cash, tokens, _) = leg.step().unwrap();
         let (slot, salt) = (n.still().1, n.salt());
@@ -192,7 +199,7 @@ fn ladder_post_sweep_and_signed_tap_only_with_proved_writes() {
             DarkLadderMove::TapOut { .. } => {
                 let m = Moves { lamports: cash as i64, asset, amount: tokens as i64 };
                 let msg = n.leg(&tx, &home, &lp, &vk_of(&VkDesc::DarkLadder(e.dark_ladder_key)),
-                    &short(&vault_commitment(&after)), m, lp.nonce, slot);
+                    &ladder_root(&after), m, lp.nonce, slot);
                 let r = n.market(MarketAct::DarkLadderTapOut { owner_key: key, signer_pubkey_hex: pk, price: Some(price),
                     salt, fee: FEE, lp_signature_hex: signature(&sk, &wide(&msg)), account_signature_hex: sig });
                 assert_eq!([num(&r["quoteOut"]), num(&r["tokensOut"])], if cash < 0 { [price, 0] } else { [0, lot] });
@@ -203,7 +210,7 @@ fn ladder_post_sweep_and_signed_tap_only_with_proved_writes() {
         assert_eq!(paid.holds(e.asset), from.holds(e.asset) - tokens);
         assert_eq!(settled.holds(NATIVE), lp.holds(NATIVE) + cash);
         assert_eq!(settled.holds(e.asset), lp.holds(e.asset) + tokens);
-        assert_eq!(commitment(&settled), short(&vault_commitment(&after)));
+        assert_eq!(commitment(&settled), ladder_root(&after));
         vault = after;
     }
     assert_eq!(n.shown(&key).lamports, initial.lamports - 4 * FEE);
