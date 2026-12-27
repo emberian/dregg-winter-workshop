@@ -320,6 +320,7 @@ fn with(a: &MempoolAction, admission: &str) -> MempoolAction {
 #[test]
 fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     let mut n = Network::new(true);
+    assert!(n.t.member.proved && n.t.member.keeps_caps(), "default gated pool runs on the L1 proof vault");
     n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
     n.office.enroll(BOB.0, vc_hold(&BOB.1)).unwrap();
     assert!(n.word(TODAY));
@@ -333,25 +334,37 @@ fn a_gated_pool_trades_in_nobodys_batch_without_an_admission() {
     assert_eq!(clean(&n), [0, 1, 2, 3], "what the faucet pays is clean");
 
     let until = n.t.state.tip.slot + 40;
-    let (bare, good_spend) = who[0].offer(&n.t, false, SOL, 1, until);
+    let (bare, _good_spend) = who[0].offer(&n.t, false, SOL, 1, until);
     let good = with(&bare, &admission(&n, &who[0], &alice, 1).unwrap());
+    // Deferred self-settle clearing without a keeper capability is refused under L1 proof until op 5 has an authenticated aggregate.
+    let mut keeperless = good.clone();
+    if let MempoolAction::FlowCurveOrder { keeper_cap_hex, .. } = &mut keeperless {
+        *keeper_cap_hex = None;
+    }
+    let mut probe = Draft::new(&mut n.t.sequencer, &n.t.state, &[]).unwrap();
+    let why_keeperless = probe.offer(&mut n.t.sequencer, keeperless.into()).unwrap_err();
+    assert!(why_keeperless.contains("keeper_cap_hex"), "{why_keeperless}");
+    drop(probe);
     // Bob is of another region, and Alice's admission is for her own spend.
     let abroad = with(&bare, &admission(&n, &who[0], &bob, 2).unwrap());
-    let (hers, sale_spend) = who[1].offer(&n.t, true, 200_000_000, 0, until);
+    let (hers, _sale_spend) = who[1].offer(&n.t, true, 200_000_000, 0, until);
     let sale = with(&hers, &admission(&n, &who[1], &alice, 3).unwrap());
     let MempoolAction::FlowCurveOrder { admission_hex: Some(a), .. } = &good else { unreachable!() };
     let all_of = [bare.clone(), abroad, with(&hers, a), with(&bare, "00"), good.clone(), sale.clone()];
-    // The seats open the sum of the two that are admitted.
+    // The seats open the sum of the two that are admitted and settle both in-batch by L1 proof.
     let a = n.t.batch(&[], all_of.into(), &[]);
     refused(&a.results[0], "only with a credential's admission");
     refused(&a.results[1], "attribute 1");
     refused(&a.results[2], "does not hold here");
     refused(&a.results[3], "not an admission");
-    assert!(a.results[4..].iter().all(|r| r.as_ref().unwrap()["pendingSelfSettle"] == json!(true)), "{:?}", a.results);
-    // Each owner settles its own, and what an admitted order comes to is clean as well.
-    let clear = *n.t.state.notes.as_ref().unwrap().pending().values().next().unwrap();
-    let settle = super::settlements(&n.t, &[(good.clone(), good_spend), (sale.clone(), sale_spend)], &clear);
-    assert!(n.t.batch(&[], settle, &[]).results.iter().all(Result::is_ok));
+    for r in &a.results[4..] {
+        let settled = r.as_ref().unwrap_or_else(|e| panic!("admitted L1 flow order must settle: {e}"));
+        let money = decode_hex_exact::<32>("money", settled["money"].as_str().expect("in-batch money commitment")).unwrap();
+        let goods = decode_hex_exact::<32>("goods", settled["goods"].as_str().expect("in-batch goods commitment")).unwrap();
+        assert!(n.t.state.leaves.iter().any(|l| l == &money) && n.t.state.leaves.iter().any(|l| l == &goods), "settled payout notes must land in tree: {settled}");
+    }
+    let shown = crate::l1_shown::Shown::of(&n.t.member, a.batch.claims(), &a.proofs).unwrap().expect("L1 claims script for flow batch");
+    shown.whole(&n.t.member.instance).unwrap();
     let all = |n: &Network| (0..n.t.state.leaves.len() as u64).collect::<Vec<_>>();
     let traded = all(&n);
     assert!(traded.len() > 4 && clean(&n) == traded, "what an admitted trade makes is clean");
@@ -393,6 +406,7 @@ fn merge(n: &Network, who: &mut Trader, of: &[Owned], seed: u8) -> (MempoolActio
 #[test]
 fn a_gated_pool_keeps_merged_notes_clean_with_an_admission() {
     let mut n = Network::new(true);
+    assert!(n.t.member.proved && n.t.member.keeps_caps(), "default gated pool runs on the L1 proof vault");
     n.office.enroll(ALICE.0, vc_hold(&ALICE.1)).unwrap();
     assert!(n.word(TODAY));
     let alice = n.held(0, ALICE);

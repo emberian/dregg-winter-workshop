@@ -2103,8 +2103,31 @@ impl ShieldedLeg {
                 }
                 proofs.push(slab(&s.proof, on_l1::SELF_KEY_SBF, &public)?);
             }
-            Op::Bought(_) | Op::Pay { .. } | Op::Consolidate { .. } => {
-                return Err("the orders of a private child, a payment to a market, or consolidation, which L1 does not follow".into());
+            Op::Pay { spend, out, salt, opening } => {
+                let few = |n: usize| u8::try_from(n).ok().filter(|&m| usize::from(m) <= on_l1::MAX_PAY_OPENING).ok_or("more accounts or exits than a leg names");
+                let out_i = i64::try_from(*out).map_err(|_| "an amount")?;
+                let moved = fission::moved(st, k.asset)?;
+                let token = if moved == [-out_i, 0] {
+                    false
+                } else if moved == [0, -out_i] {
+                    true
+                } else {
+                    return Err("a payment whose movement does not match its amount".into());
+                };
+                let asset = note_asset(if token { k.asset } else { NATIVE });
+                w.push(on_l1::PAY);
+                w.push(u8::from(token));
+                w.extend(bytes(salt));
+                w.extend(out.to_le_bytes());
+                w.extend([few(opening.keys.len())?, few(opening.exits.len())?]);
+                w.extend(head(spend));
+                opening.keys.iter().for_each(|k| w.extend(bytes(k)));
+                opening.exits.iter().for_each(|x| w.extend([&bytes(&x.to)[..], &x.n.to_le_bytes(), &x.kind.to_le_bytes(), &bytes(&x.data)].concat()));
+                let words = spend.words_of(&scope, (&asset, *out), &pay_binding(&scope, &short(&st.tx), *out));
+                proofs.push(slab(&spend.proof, SPEND_KEY_SBF, &words)?);
+            }
+            Op::Bought(_) | Op::Consolidate { .. } => {
+                return Err("the orders of a private child or consolidation, which L1 does not follow".into());
             }
         }
         let extra = if matches!(&self.op, Op::FlowSelfSettle(_)) {
@@ -3557,6 +3580,7 @@ mod tests {
             Op::Shield { notes, nonce, opening } => tx_of(&shield_salt(notes, *nonce), &opening.exits, opening.keys.iter().copied()),
             Op::Exit { to, lamports, salt, .. } => tx_of(salt, &[Crossing::value(*to, *lamports)], [NOTES].into_iter()),
             Op::Renew { salt, .. } | Op::Consolidate { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
+            Op::Pay { salt, opening, .. } => tx_of(salt, &opening.exits, opening.keys.iter().copied()),
             Op::FlowSelfSettle(s) => tx_of(&s.salt, &[], [NOTES].into_iter()),
             _ => [6; 4],
         };
@@ -4290,5 +4314,104 @@ mod tests {
 
         // Replaying the consolidation on `made.after` fails because all 3 nullifiers are spent.
         assert!(made.after.consolidated((**consolidation).clone(), [11, 12, 13, 14], 11).is_err());
+    }
+
+    /// A shielded `Op::Pay` leg (both NATIVE lamports and the pool's bearer asset, including multi-account
+    /// transactions and token exits) settles through `claim_run::shielded` (`Body::Pay`, opcode 7),
+    /// matching the engine's claim digest, and rejects tampered assets, amounts, openings, non-token exits, or proofs.
+    #[test]
+    fn l1_follows_a_pay_leg_as_the_engine_does() {
+        use dsig_solana_wire::ledger_run::token_kind;
+
+        let profile = BinZkProfile::Everyday80;
+        let key = l1_key(4);
+        let other = [9, 9, 9, 9];
+        let payer = [7, 7, 7, 7];
+        let lam_note = note(NATIVE, 50_000, 11);
+        let tok_note = note(7, 40_000, 12);
+        let s = Shielded::new(key, INST, NOTES, 9)
+            .shield(vec![lam_note.note, tok_note.note], 0, Opening { exits: vec![], keys: vec![NOTES] }, 9)
+            .unwrap()
+            .after;
+
+        // 1. NATIVE lamports payment in a 3-account transaction.
+        let salt = [0xAA, 0xBB, 0xCC, 0xDD];
+        let opening = Opening { exits: vec![], keys: vec![payer, other, NOTES] };
+        let tx = tx_of(&salt, &opening.exits, opening.keys.iter().copied());
+        let spend = s.pay_out(&lam_note, 530, &tx, [0x33; 24], profile, [0x41; 32]).unwrap();
+        let made = s.paid(spend.clone(), 530, salt, opening.clone(), 10).unwrap();
+        assert_replay(&s, &made, 10);
+        let st = state(&made, s.commitment(), 10);
+        made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
+        let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
+        assert_eq!(leg.proofs.len(), 1);
+        assert_eq!(leg.proofs[0].vk_digest, SPEND_KEY_SBF);
+        let (mut w, _calls) = on_chain(&leg, &st, 1_300_000).unwrap();
+        let h = claim_run::split(slice(&mut w)).unwrap().0;
+        assert_eq!((h.claims, h.phase), (claim(&key, &st), claim_run::IDLE));
+
+        // Tampered statement amount, tx, or proof VK digest is refused by L1 with the exact reason.
+        let mut bad_amt = st.clone();
+        bad_amt.deltas[0].delta -= 1;
+        assert_eq!(on_chain(&leg, &bad_amt, 1_300_000).unwrap_err(), claim_run::Refused::Amount);
+        let mut bad_tx = st.clone();
+        bad_tx.tx[0] ^= 1;
+        assert_eq!(on_chain(&leg, &bad_tx, 1_300_000).unwrap_err(), claim_run::Refused::Signature);
+        let mut bad_vk = leg.clone();
+        bad_vk.proofs[0].vk_digest[0] ^= 1;
+        assert_eq!(on_chain(&bad_vk, &st, 1_300_000).unwrap_err(), claim_run::Refused::Signature);
+
+        // Cross-asset forgery: a true lamport spend proof presented with token=1 and bearer moves must fail statement verification.
+        let mut forged_as_token = leg.clone();
+        assert_eq!(forged_as_token.op[dsig_solana_wire::note_out::KEY], on_l1::PAY);
+        assert_eq!(forged_as_token.op[dsig_solana_wire::note_out::KEY + 1], 0);
+        forged_as_token.op[dsig_solana_wire::note_out::KEY + 1] = 1;
+        let mut forged_as_token_st = st.clone();
+        forged_as_token_st.deltas = vec![Delta { asset: NATIVE, delta: 0 }, Delta { asset: 7, delta: -530 }];
+        assert_eq!(on_chain(&forged_as_token, &forged_as_token_st, 1_300_000).unwrap_err(), claim_run::Refused::Signature);
+
+        // 2. Bearer token payment with a token exit.
+        let tok_salt = [0x11, 0x22, 0x33, 0x44];
+        let tok_exit = Crossing { to: [3; 4], n: 1_250, kind: token_kind(6), data: [5; 4] };
+        assert!(tok_exit.is_token());
+        let tok_opening = Opening { exits: vec![tok_exit], keys: vec![other, NOTES] };
+        let tok_tx = tx_of(&tok_salt, &tok_opening.exits, tok_opening.keys.iter().copied());
+        let tok_spend = made.after.pay_right(&tok_note, 1_250, &tok_tx, [0x44; 24], profile, [0x52; 32]).unwrap();
+        let tok_made = made.after.paid_right(tok_spend, 1_250, tok_salt, tok_opening, 11).unwrap();
+        assert_replay(&made.after, &tok_made, 11);
+        let tok_st = state(&tok_made, made.after.commitment(), 11);
+        tok_made.leg.verify(&INST, &tok_st, &Book::default(), profile).unwrap();
+        let tok_leg = tok_made.leg.on_l1(&INST, &tok_st, profile).unwrap();
+        assert_eq!(tok_leg.proofs.len(), 1);
+        let (mut w2, _) = on_chain(&tok_leg, &tok_st, 1_300_000).unwrap();
+        let h2 = claim_run::split(slice(&mut w2)).unwrap().0;
+        assert_eq!((h2.claims, h2.phase), (claim(&key, &tok_st), claim_run::IDLE));
+
+        // Reverse cross-asset forgery: a true bearer-token spend proof presented with token=0 and lamport moves must fail statement verification.
+        let mut forged_as_lam = tok_leg.clone();
+        assert_eq!(forged_as_lam.op[dsig_solana_wire::note_out::KEY + 1], 1);
+        forged_as_lam.op[dsig_solana_wire::note_out::KEY + 1] = 0;
+        let mut forged_as_lam_st = tok_st.clone();
+        forged_as_lam_st.deltas = vec![Delta { asset: NATIVE, delta: -1_250 }, Delta { asset: 7, delta: 0 }];
+        assert_eq!(on_chain(&forged_as_lam, &forged_as_lam_st, 1_300_000).unwrap_err(), claim_run::Refused::Signature);
+
+        // Non-token (value) exit in Body::Pay is refused by L1 as Refused::Rule even if the spend proof matches tx.
+        let val_exit = Crossing::value([3; 4], 530);
+        let bad_opening = Opening { exits: vec![val_exit], keys: vec![NOTES] };
+        let bad_tx_root = tx_of(&salt, &bad_opening.exits, bad_opening.keys.iter().copied());
+        let bad_spend = s.pay_out(&lam_note, 530, &bad_tx_root, [0x55; 24], profile, [0x63; 32]).unwrap();
+        let bad_made = s.paid(bad_spend, 530, salt, bad_opening, 10).unwrap();
+        let bad_st = state(&bad_made, s.commitment(), 10);
+        let bad_leg = bad_made.leg.on_l1(&INST, &bad_st, profile).unwrap();
+        assert_eq!(on_chain(&bad_leg, &bad_st, 1_300_000).unwrap_err(), claim_run::Refused::Rule);
+
+        // Missing NOTES from keys is refused by L1 as Refused::Rule.
+        let no_notes_opening = Opening { exits: vec![], keys: vec![payer, other] };
+        let no_notes_tx = tx_of(&salt, &[], no_notes_opening.keys.iter().copied());
+        let no_notes_spend = s.pay_out(&lam_note, 530, &no_notes_tx, [0x66; 24], profile, [0x74; 32]).unwrap();
+        let no_notes_made = s.paid(no_notes_spend, 530, salt, no_notes_opening, 10).unwrap();
+        let no_notes_st = state(&no_notes_made, s.commitment(), 10);
+        let no_notes_leg = no_notes_made.leg.on_l1(&INST, &no_notes_st, profile).unwrap();
+        assert_eq!(on_chain(&no_notes_leg, &no_notes_st, 1_300_000).unwrap_err(), claim_run::Refused::Rule);
     }
 }

@@ -2717,6 +2717,20 @@ pub fn spent_nullifiers(a: &MempoolAction) -> Vec<Hash> {
     if let Some(nfs) = spends(a) {
         return nfs.to_vec();
     }
+    if let MempoolAction::AcrossInstances { legs, .. } = a {
+        let mut out = Vec::new();
+        for l in legs {
+            if let AcrossProof::ShieldedPay(markets::NotePays { spend_wire_hex: x, .. }) = &l.shown
+                && let (Some(a), Some(b)) = (
+                    x.get(64..128).and_then(|s| decode_hex_exact("a nullifier", s).ok()),
+                    x.get(128..192).and_then(|s| decode_hex_exact("a nullifier", s).ok()),
+                )
+            {
+                out.extend([a, b]);
+            }
+        }
+        return out;
+    }
     if let MempoolAction::ShieldedConsolidate { consolidation_wire_hex, .. } = a {
         let mut out = Vec::new();
         for i in 0..8 {
@@ -3125,6 +3139,34 @@ impl Work {
         self.history.spend(nfs, epoch);
     }
 
+    /// A shielded note pays `out` of `asset` (either `NATIVE` or the pool's bearer asset) in the transaction opened by `opening` with `salt`.
+    fn from_note_asset(&mut self, env: &Env, x: &NotePays, asset: u64, out: u64, salt: Root, opening: Opening) -> Result<(Root, Proof), String> {
+        let max_open = dsig_solana_wire::claim_run::shielded::MAX_PAY_OPENING;
+        if opening.keys.is_empty() || opening.keys.len() > max_open || opening.exits.len() > max_open {
+            return Err("more accounts or exits than a shielded payment leg names".into());
+        }
+        let pool = env.pool.as_ref().ok_or("no shielded account")?;
+        let s = Spend::from_bytes(&unhex("a spend", &x.spend_wire_hex)?).ok_or("not a spend")?;
+        recorded(x.change.as_ref(), &s.made[0])?;
+        let there = self.state.notes.as_deref().ok_or("no shielded account")?;
+        let tx = tx_of(&salt, &opening.exits, opening.keys.iter().copied());
+        let binding = panzk_zkvm::solana_squared::shielded_note::pay_binding(&there.scope(), &tx, out);
+        fresh_of(env, self, there, &s, (asset, out), &binding)?;
+        let clean = self.passes(env, &s, x.admission_hex.as_deref(), false)?;
+        let (made, nfs) = (s.made, s.nullifiers);
+        let paid = if asset == NATIVE {
+            there.paid(s, out, salt, opening, self.slot())?
+        } else if asset == pool.shielded.asset {
+            there.paid_right(s, out, salt, opening, self.slot())?
+        } else {
+            return Err("shielded payment asset is not held by this pool".into());
+        };
+        let com = paid.after.commitment();
+        self.notes_made(env, paid.after, made, x.change.iter().cloned().collect(), clean);
+        self.spent(&pool.shielded, nfs);
+        Ok((com, Proof::Shielded(Box::new(paid.leg))))
+    }
+
     fn is_spent(&self, nf: &Hash) -> bool {
         self.history.contains(&self.state.spent, nf)
     }
@@ -3340,9 +3382,11 @@ impl Work {
                 }
             }
             MempoolAction::AcrossInstances { salt, legs, fee } => {
+                let keys: Vec<Root> = legs.iter().map(|l| l.account).collect();
                 let mut proofs = Vec::new();
                 let mut steps = Vec::with_capacity(legs.len());
                 for l in legs {
+                    let mut commitment = l.commitment;
                     let auth = match &l.shown {
                         AcrossProof::OneTime(s) => authority(s, None)?.0,
                         AcrossProof::Proven(_) => {
@@ -3361,6 +3405,26 @@ impl Work {
                             proofs.push(l.proof()?);
                             Auth::Claimed
                         }
+                        AcrossProof::ShieldedPay(note_pays) => {
+                            let pool = env.pool.as_ref().ok_or("no shielded account")?;
+                            if l.account != pool.notes {
+                                return Err("shielded payment leg must name the shielded account".into());
+                            }
+                            let (out, asset) = if l.lamports < 0 && l.amount == 0 && l.asset == NATIVE {
+                                (l.lamports.unsigned_abs(), NATIVE)
+                            } else if l.lamports == 0 && l.amount < 0 && l.asset == pool.shielded.asset {
+                                (l.amount.unsigned_abs(), pool.shielded.asset)
+                            } else {
+                                return Err("shielded payment leg must debit NATIVE lamports or the pool asset".into());
+                            };
+                            let (pool_com, pool_proof) = self.from_note_asset(env, note_pays, asset, out, *salt, Opening { exits: vec![], keys: keys.clone() })?;
+                            if l.commitment != [0; 4] && l.commitment != pool_com {
+                                return Err("shielded payment commitment does not match the note state".into());
+                            }
+                            commitment = pool_com;
+                            proofs.push(pool_proof);
+                            Auth::Claimed
+                        }
                         AcrossProof::Mosaic(_) if !env.venues => return Err("the vault has no Mosaic venue key".into()),
                         _ => {
                             proofs.push(l.proof()?);
@@ -3368,7 +3432,7 @@ impl Work {
                         }
                     };
                     let moves = Moves { lamports: l.lamports, asset: l.asset, amount: l.amount };
-                    steps.push(StepLeg { key: l.account, commitment: l.commitment, moves, auth });
+                    steps.push(StepLeg { key: l.account, commitment, moves, auth });
                 }
                 self.run(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs).map(|()| Value::Null)
             }
@@ -4316,6 +4380,13 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
         MempoolAction::ShieldedRenew { kept, .. } | MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),
         MempoolAction::EvmAccountStep { pool_spend: Some(ps), .. } => ps.change.iter().collect(),
+        MempoolAction::AcrossInstances { legs, .. } => legs
+            .iter()
+            .filter_map(|l| match &l.shown {
+                AcrossProof::ShieldedPay(n) => n.change.as_ref(),
+                _ => None,
+            })
+            .collect(),
         _ => vec![],
     }
 }
@@ -4413,7 +4484,11 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
         MempoolAction::CreateAccount { vk, commitment, number, .. } => vec![home_of(vk, None, commitment, *number)],
         MempoolAction::TransferOrExit { from, to, .. } => std::iter::once(*from).chain(*to).collect(),
         MempoolAction::ChangeKey { account, then, .. } => std::iter::once(*account).chain(then.iter().flat_map(|a| touches(env, a))).collect(),
-        MempoolAction::AcrossInstances { legs, .. } => legs.iter().map(|l| l.account).collect(),
+        MempoolAction::AcrossInstances { legs, .. } => legs
+            .iter()
+            .filter(|l| !matches!(l.shown, AcrossProof::ShieldedPay(_)))
+            .map(|l| l.account)
+            .collect(),
         MempoolAction::SettleBelow(s) => s.touches(),
         MempoolAction::FissionOrder { owner_key, .. } => vec![*owner_key],
         MempoolAction::Market { act } => markets::touches(env, act),

@@ -934,6 +934,8 @@ pub enum AcrossProof {
     Panel(String),
     /// `atomic::BookLeg::to_bytes`.
     Book(String),
+    /// A `DRGPOOL5` shielded note payment (`shielded_amm::Op::Pay`) participating atomically in this transaction.
+    ShieldedPay(crate::markets::NotePays),
 }
 
 impl AcrossLeg {
@@ -950,6 +952,7 @@ impl AcrossLeg {
             AcrossProof::Lane(b) => Proof::Lane(Box::new(LaneLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a step's account")?)),
             AcrossProof::Panel(b) => Proof::Panel(Box::new(PanelLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a panel's account")?)),
             AcrossProof::Book(b) => Proof::Book(Box::new(BookLeg::from_bytes(&bytes(b)?).ok_or("not an entry of a book")?)),
+            AcrossProof::ShieldedPay(_) => return Err("shielded payments are checked against the note tree".into()),
         })
     }
 }

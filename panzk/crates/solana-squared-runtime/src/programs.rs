@@ -160,6 +160,8 @@ pub(crate) struct Call {
     pub amount: i64,
     pub fee: u64,
     pub payer: Option<AcrossLeg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_spend: Option<AcrossLeg>,
     pub previous_root_hex: Option<String>,
     pub evm: Option<EvmState>,
 }
@@ -207,6 +209,21 @@ impl Call {
             cash += i128::from(p.lamports);
             tokens += i128::from(p.amount);
             legs.push(p);
+        }
+        if let Some(ps) = self.pool_spend {
+            if ps.account == account || legs.iter().any(|l| l.account == ps.account) || !matches!(ps.shown, AcrossProof::ShieldedPay(_)) {
+                return Err("expected a shielded payment leg on a distinct account".into());
+            }
+            if ps.amount == 0 {
+                if ps.lamports >= 0 || ps.asset != NATIVE {
+                    return Err("lamport shielded payment must debit NATIVE with asset 0".into());
+                }
+            } else if ps.lamports != 0 || ps.amount >= 0 || ps.asset != self.asset {
+                return Err("token shielded payment must debit only the program asset".into());
+            }
+            cash += i128::from(ps.lamports);
+            tokens += i128::from(ps.amount);
+            legs.push(ps);
         }
         if (cash, tokens) != (0, 0) {
             return Err("program, payer and fee do not balance".into());
@@ -322,5 +339,43 @@ pub(crate) mod tests {
         t.circuit = Some([1; 50]);
         e.terms_hex = hex::encode(t.to_bytes());
         assert!(e.state(17, c.digest50()).is_err());
+    }
+
+    #[test]
+    fn program_call_balances_payer_and_shielded_pay_legs() {
+        let account = [1; 4];
+        let vk = [2; 4];
+        let before = [3; 4];
+        let post = [4; 4];
+        let payer_acc = [5; 4];
+        let notes_acc = [6; 4];
+        let moves = Moves { lamports: 600, asset: NATIVE, amount: 0 };
+        let salt = crate::below::program_salt(account, vk, before, post, 0, moves);
+        let tx = panzk_zkvm::solana_squared::step::tx_of(&salt, &[], [account, payer_acc, notes_acc].into_iter());
+        let payer = AcrossLeg {
+            account: payer_acc, commitment: [1, 0, 0, 0], lamports: -75, asset: NATIVE, amount: 0,
+            shown: AcrossProof::Signed { signer_pubkey_hex: "00".repeat(32), signature_hex: "00".repeat(64) },
+        };
+        let pool_spend = AcrossLeg {
+            account: notes_acc, commitment: [0; 4], lamports: -530, asset: NATIVE, amount: 0,
+            shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
+                spend_wire_hex: "00".repeat(192), change: None, admission_hex: None,
+            }),
+        };
+        let make = |payer_lamports: i64| Call {
+            account_hex: show(&account), vk_hex: show(&vk), before_hex: show(&before), commitment_hex: show(&post),
+            nonce: 0, fee: 5, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: "00".into(),
+            asset: NATIVE, lamports: 600, amount: 0,
+            payer: Some(AcrossLeg { lamports: payer_lamports, ..payer.clone() }),
+            pool_spend: Some(pool_spend.clone()),
+            previous_root_hex: None, evm: None,
+        };
+        let action = make(-75).action(false).unwrap();
+        let MempoolAction::AcrossInstances { legs, fee, .. } = action else { unreachable!() };
+        assert_eq!((legs.len(), fee), (3, 5));
+        assert!(make(-74).action(false).unwrap_err().contains("balance"));
+        let mut bad_asset = make(-75);
+        bad_asset.pool_spend.as_mut().unwrap().asset = 999;
+        assert!(bad_asset.action(false).unwrap_err().contains("NATIVE"));
     }
 }

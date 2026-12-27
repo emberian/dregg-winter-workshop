@@ -541,3 +541,169 @@ fn authored_program_moves_custody_under_the_vault_proof() {
     assert_eq!((net(&holdings(payer), NATIVE), net(&holdings(payer), 17)), (12, 3));
     settle_program(dir, generated.keys_dir, m, &t, &a);
 }
+
+/// Book-level `AcrossInstances` with `AcrossProof::ShieldedPay` settles on the default L1 proof vault
+/// in both NATIVE lamports and the pool's bearer asset, passes `Shown::of(..).whole(..)`, records change
+/// notes, survives state serialization, refuses spend replay, and refuses non-NATIVE lamport asset words (A1)
+/// and transactions exceeding `MAX_PAY_OPENING` legs (A2) at admission.
+#[test]
+fn across_instances_shielded_pay_settles_on_l1_for_lamports_and_tokens() {
+    use dreggference_wire::pool5::DrgPool5Note;
+    use panzk_zkvm::solana_squared::shielded_note::{Owned as OwnedNote, note_asset, owner_of};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+    let made = generate_cluster_configs(&options).unwrap();
+    let m = &made.manifest;
+    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), m).unwrap());
+    assert!(t.member.proved && t.member.claimless, "default network settles by L1 proof");
+    let pool = t.member.pool.clone().unwrap();
+    let usd = pool.shielded.asset;
+
+    let payer_sk = SigningKey::from_bytes(&[0x41; 32]);
+    let payer_pk = payer_sk.verifying_key().to_bytes();
+    let payer_vk = vk_of(&VkDesc::Signer(payer_pk));
+    let payer = home_of(&payer_vk, None, &PLAIN, 0);
+    let keys = Keys::new([0x42; 32]);
+    let trader = home_of(&keys.vk(), None, &PLAIN, 0);
+
+    let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    let b0 = t.batch(
+        &[begins.as_slice(), &[(address_of(&payer), 10 * SOL), (address_of(&trader), 10 * SOL)]].concat(),
+        vec![
+            MempoolAction::CreateAccount { vk: payer_vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(payer_pk)) },
+            MempoolAction::CreateAccount { vk: keys.vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None },
+        ],
+        &[],
+    );
+    assert_eq!(ok(&b0), [true, true], "{:?}", b0.results);
+
+    // Acquire pool bearer tokens via one-time FissionOrder on the proved pool.
+    let proved_pool = pool.proved.unwrap();
+    let until = t.state.ledger.slot + 3;
+    let o = orders::Order { market: proved_pool.at, asset: usd, sell: false, amount: 2 * SOL, least: 10_000, fee: 5_000, last: until };
+    let osig = keys.sign(0, &o.said(&t.member.inst, &trader, 0)).unwrap();
+    let trade = MempoolAction::FissionOrder {
+        owner_key: trader, signer_pubkey_hex: String::new(), sell: false, amount: 2 * SOL, least: 10_000, fee: 5_000, until,
+        signature_hex: hex::encode(osig.to_bytes()),
+    };
+    let b1 = t.batch(&[], vec![trade], &[]);
+    assert_eq!(ok(&b1), [true], "{:?}", b1.results);
+
+    // Shield one NATIVE lamport note and one bearer-token note from `trader`.
+    let (sk_lam, g_lam) = ([0x51; 32], [0x61; 32]);
+    let (sk_tok, g_tok) = ([0x52; 32], [0x62; 32]);
+    let lam_note = DrgPool5Note::standard(note_asset(NATIVE), 5_000, owner_of(&sk_lam, &g_lam), [0x11; 24]);
+    let tok_note = DrgPool5Note::standard(note_asset(usd), 4_000, owner_of(&sk_tok, &g_tok), [0x22; 24]);
+    let shield_salt = amm::shield_salt(&[lam_note, tok_note], 1);
+    let shield_tx = tx_of(&shield_salt, &[], [trader, pool.notes].into_iter());
+    let shield_leg = Claim::Leg {
+        tx: shield_tx, key: trader, commitment: PLAIN,
+        moves: Moves { lamports: -5_000, asset: usd, amount: -4_000 },
+        before: PLAIN, vk: keys.vk(), nonce: 1, slot: t.state.ledger.slot + 1,
+    };
+    let shield = MempoolAction::Shield {
+        from: trader, from_new_commitment: PLAIN, fee: 0, signer_pubkey_hex: None,
+        notes: vec![
+            PaidNote { asset: NATIVE, amount: 5_000, owner_hex: hex::encode(lam_note.owner_root), salt_hex: hex::encode(lam_note.salt) },
+            PaidNote { asset: usd, amount: 4_000, owner_hex: hex::encode(tok_note.owner_root), salt_hex: hex::encode(tok_note.salt) },
+        ],
+        records: vec![a_record(&lam_note.commitment()), a_record(&tok_note.commitment())],
+        auth_hex: hex::encode(keys.sign(1, &shield_leg.digest(&t.member.inst).unwrap()).unwrap().to_bytes()),
+    };
+    let b2 = t.batch(&[], vec![shield], &[]);
+    assert_eq!(ok(&b2), [true], "{:?}", b2.results);
+
+    // 1. Lamport ShieldedPay via AcrossInstances + A1 (bogus asset) and A2 (>16 keys) admission refusals.
+    let owned_lam = OwnedNote { note: lam_note, key: sk_lam, guard: g_lam };
+    let salt1 = [0xAA, 1, 2, 3];
+    let tx1 = tx_of(&salt1, &[], [payer, pool.notes].into_iter());
+    let spend1 = t.state.notes.as_ref().unwrap().pay_out(&owned_lam, 1_200, &tx1, [0x33; 24], t.member.profile(), [0x71; 32]).unwrap();
+    let leg_p1 = Claim::Leg {
+        tx: tx1, key: payer, commitment: PLAIN, moves: Moves::lamports(1_200),
+        before: PLAIN, vk: payer_vk, nonce: 0, slot: t.state.ledger.slot + 1,
+    };
+    let sig_p1 = payer_sk.sign(&wide(&leg_p1.digest(&t.member.inst).unwrap())).to_bytes();
+    let note_pays1 = crate::markets::NotePays {
+        spend_wire_hex: hex::encode(spend1.to_bytes()), change: Some(a_record(&spend1.made[0])), admission_hex: None,
+    };
+    let good_lam = MempoolAction::AcrossInstances {
+        salt: salt1, fee: 0,
+        legs: vec![
+            AcrossLeg {
+                account: payer, commitment: PLAIN, lamports: 1_200, asset: NATIVE, amount: 0,
+                shown: AcrossProof::Signed { signer_pubkey_hex: hex::encode(payer_pk), signature_hex: hex::encode(sig_p1) },
+            },
+            AcrossLeg {
+                account: pool.notes, commitment: [0; 4], lamports: -1_200, asset: NATIVE, amount: 0,
+                shown: AcrossProof::ShieldedPay(note_pays1.clone()),
+            },
+        ],
+    };
+    // A1: non-zero asset word on a lamport ShieldedPay must be refused at admission (before L1 rejects it).
+    let mut bad_a1 = good_lam.clone();
+    if let MempoolAction::AcrossInstances { legs, .. } = &mut bad_a1 {
+        legs[1].asset = 999;
+    }
+    // A2: > MAX_PAY_OPENING (16) legs with ShieldedPay must be refused at admission.
+    let mut too_many_legs = vec![AcrossLeg {
+        account: pool.notes, commitment: [0; 4], lamports: -1_200, asset: NATIVE, amount: 0,
+        shown: AcrossProof::ShieldedPay(note_pays1.clone()),
+    }];
+    too_many_legs.extend((0..16u64).map(|i| AcrossLeg {
+        account: [i + 100, 0, 0, 0], commitment: PLAIN, lamports: 0, asset: NATIVE, amount: 0,
+        shown: AcrossProof::Signed { signer_pubkey_hex: hex::encode(payer_pk), signature_hex: hex::encode(sig_p1) },
+    }));
+    let bad_a2 = MempoolAction::AcrossInstances { salt: salt1, fee: 0, legs: too_many_legs };
+    let mut probe = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+    assert!(probe.offer(&mut t.sequencer, bad_a1.into()).unwrap_err().contains("NATIVE"));
+    assert!(probe.offer(&mut t.sequencer, bad_a2.into()).unwrap_err().contains("more accounts or exits"));
+    drop(probe);
+
+    let before_lam = net(&t.state.ledger.get(&payer).unwrap().holds(), NATIVE);
+    let b3 = t.batch(&[], vec![good_lam.clone()], &[]);
+    assert_eq!(ok(&b3), [true], "{:?}", b3.results);
+    assert_eq!(net(&t.state.ledger.get(&payer).unwrap().holds(), NATIVE) - before_lam, 1_200);
+    assert!(t.state.leaves.iter().any(|l| l == &spend1.made[0]), "lamport change note must land in note tree");
+    let shown1 = crate::l1_shown::Shown::of(&t.member, b3.batch.claims(), &b3.proofs).unwrap().expect("L1 claims script");
+    shown1.whole(&t.member.instance).unwrap();
+    // Replaying the same spend in the next batch is refused.
+    let replay = t.batch(&[], vec![good_lam], &[]);
+    assert!(replay.results[0].as_ref().unwrap_err().contains("a note spent before"), "{:?}", replay.results);
+
+    // 2. Bearer-token ShieldedPay via AcrossInstances settles on L1 too.
+    let owned_tok = OwnedNote { note: tok_note, key: sk_tok, guard: g_tok };
+    let salt2 = [0xBB, 4, 5, 6];
+    let tx2 = tx_of(&salt2, &[], [payer, pool.notes].into_iter());
+    let spend2 = t.state.notes.as_ref().unwrap().pay_right(&owned_tok, 1_500, &tx2, [0x44; 24], t.member.profile(), [0x72; 32]).unwrap();
+    let leg_p2 = Claim::Leg {
+        tx: tx2, key: payer, commitment: PLAIN, moves: Moves { lamports: 0, asset: usd, amount: 1_500 },
+        before: PLAIN, vk: payer_vk, nonce: 1, slot: t.state.ledger.slot + 1,
+    };
+    let sig_p2 = payer_sk.sign(&wide(&leg_p2.digest(&t.member.inst).unwrap())).to_bytes();
+    let good_tok = MempoolAction::AcrossInstances {
+        salt: salt2, fee: 0,
+        legs: vec![
+            AcrossLeg {
+                account: payer, commitment: PLAIN, lamports: 0, asset: usd, amount: 1_500,
+                shown: AcrossProof::Signed { signer_pubkey_hex: hex::encode(payer_pk), signature_hex: hex::encode(sig_p2) },
+            },
+            AcrossLeg {
+                account: pool.notes, commitment: [0; 4], lamports: 0, asset: usd, amount: -1_500,
+                shown: AcrossProof::ShieldedPay(crate::markets::NotePays {
+                    spend_wire_hex: hex::encode(spend2.to_bytes()), change: Some(a_record(&spend2.made[0])), admission_hex: None,
+                }),
+            },
+        ],
+    };
+    let b4 = t.batch(&[], vec![good_tok], &[]);
+    assert_eq!(ok(&b4), [true], "{:?}", b4.results);
+    assert_eq!(net(&t.state.ledger.get(&payer).unwrap().holds(), usd), 1_500);
+    assert!(t.state.leaves.iter().any(|l| l == &spend2.made[0]), "token change note must land in note tree");
+    let shown2 = crate::l1_shown::Shown::of(&t.member, b4.batch.claims(), &b4.proofs).unwrap().expect("L1 claims script");
+    shown2.whole(&t.member.instance).unwrap();
+    // State survives binary round-trip after both L1 Op::Pay legs.
+    let raw = t.state.to_bytes();
+    assert_eq!(DeskState::from_bytes(&t.member, &raw).unwrap().to_bytes(), raw);
+}

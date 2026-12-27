@@ -316,7 +316,7 @@ impl Operation {
                 let call = Call {
                     account_hex: show(&key), salt_hex: show(&salt), tx_hex: show(&tx), nonce: *nonce, vk_hex: d.vk_hex, before_hex: d.commitment_hex,
                     commitment_hex: show(&statement.settled_root), proof_hex: hex::encode(leg.node_bytes().map_err(why)?),
-                    asset: d.asset, lamports: moves.lamports, amount: moves.amount, fee: *fee, payer, evm, previous_root_hex,
+                    asset: d.asset, lamports: moves.lamports, amount: moves.amount, fee: *fee, payer, pool_spend: None, evm, previous_root_hex,
                 };
                 println!("Account {}\nProposed commitment {}", account, call.commitment_hex);
                 input.submit(author, vault, if call.evm.is_some() { "/evm/step" } else { "/programs/call" }, &call)
@@ -429,7 +429,7 @@ pub(crate) fn authored_call(dir: &std::path::Path, inst: Root, slot: u64, vault:
     let call = Call {
         account_hex: show(&account), vk_hex: show(&vk), before_hex: show(&before), commitment_hex: show(&post),
         nonce: 0, fee: 0, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(bytes), asset: 17, lamports: -12, amount: 8,
-        payer: Some(other), evm: None, previous_root_hex: None,
+        payer: Some(other), pool_spend: None, evm: None, previous_root_hex: None,
     };
     let action = sign("/programs/call", serde_json::to_string(&call).unwrap()).unwrap();
     (account, deploy, action)
@@ -535,7 +535,7 @@ fn weth9_registered_transition_checks_the_port_and_both_roots() {
         account_hex: d.account_hex, vk_hex: d.vk_hex, before_hex: d.commitment_hex, commitment_hex: show(&commitment(&post)),
         nonce: 0, fee: 0, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(proof), asset: 0, lamports: 12, amount: 0,
         payer: Some(payer.sign(&ctx, salt, moves, 0, SigningKey::from_bytes(&[89; 32])).unwrap()),
-        evm: Some(end), previous_root_hex: Some(start.root_hex),
+        pool_spend: None, evm: Some(end), previous_root_hex: Some(start.root_hex),
     };
     sign("/evm/step", serde_json::to_string(&call).unwrap()).unwrap();
     call.previous_root_hex = Some(show(&after));

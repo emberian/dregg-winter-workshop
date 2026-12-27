@@ -2,8 +2,8 @@
 //! A leg of an account of private notes, and of the pool that its owners trade with, established here.
 //!
 //! Such an account holds `DRGPOOL5` notes. Its commitment is of the tree of the notes' commitments, the roots that notes may be spent under, and the
-//! nullifiers (`panzk_zkvm::solana_squared::shielded_amm::View`). A leg makes notes of what another account pays in, spends one to an address above or into
-//! others, or trades many owners' notes at one price. Off chain a receiver checks it with `ShieldedLeg::verify`; here the same is done in as many calls as it
+//! nullifiers (`panzk_zkvm::solana_squared::shielded_amm::View`). A leg makes notes of what another account pays in, spends one to an address above, to
+//! other accounts of a transaction, or into others, or trades many owners' notes at one price. Off chain a receiver checks it with `ShieldedLeg::verify`; here the same is done in as many calls as it
 //! takes. Whoever shows a leg writes three things into the memory ([`super::write`]), and [`begin`] says how long they are:
 //!
 //! * the account before, whose digest has to be the commitment that the step's proof names;
@@ -237,6 +237,10 @@ pub const SELF_KEY_SBF: Key = [
 /// Spare 50-byte cells beyond the active nullifiers while folding a claim.
 pub const COLLECTION_ROOM: usize = WAIT_DEPTH;
 pub const COLLECT: u8 = 6;
+/// A shielded note paying other accounts of a multi-leg transaction (`shielded_amm::Op::Pay`).
+pub const PAY: u8 = 7;
+/// Maximum account keys or token exits opened by one L1 `Body::Pay` leg (keeps `read` bounded).
+pub const MAX_PAY_OPENING: usize = 16;
 
 /// Owner collection. The statement has the venue, the two assets, the
 /// clearing and the three commitments. Only the escrow and clearing enter
@@ -346,6 +350,8 @@ enum Body<'a> {
     Swap(Trade<'a>),
     Flow(Flow<'a>),
     Collect(Collection<'a>),
+    /// Spend one or two notes to pay other accounts (and optional token exits) in the same transaction.
+    Pay { token: bool, salt: Dg, out: u64, spend: &'a [u8], keys: &'a [u8], exits: &'a [u8] },
 }
 
 struct Flow<'a> {
@@ -521,6 +527,16 @@ impl<'a> Op<'a> {
                 })
             }
             COLLECT => Body::Collect(Collection::read(&mut r)?),
+            PAY => {
+                let token = r.u8()?;
+                let salt = r.dg()?;
+                let out = r.u64()?;
+                let (k, x) = (r.u8()? as usize, r.u8()? as usize);
+                if token > 1 || k == 0 || k > MAX_PAY_OPENING || x > MAX_PAY_OPENING {
+                    return Err(Refused::Shape);
+                }
+                Body::Pay { token: token == 1, salt, out, spend: r.take(SPENT)?, keys: r.take(32 * k)?, exits: r.take(80 * x)? }
+            }
             _ => return Err(Refused::Shape),
         };
         let pending = if r.0.is_empty() { None } else { Some(d50(&mut r)?) };
@@ -537,7 +553,7 @@ impl<'a> Op<'a> {
     fn spends(&self) -> &'a [u8] {
         match &self.body {
             Body::Shield { .. } | Body::Collect(_) => &[],
-            Body::Exit { spend, .. } | Body::Renew { spend, .. } => spend,
+            Body::Exit { spend, .. } | Body::Renew { spend, .. } | Body::Pay { spend, .. } => spend,
             Body::Swap(t) => t.spends,
             Body::Flow(f) => f.spends,
         }
@@ -565,7 +581,7 @@ impl<'a> Op<'a> {
     fn notes(&self) -> usize {
         match &self.body {
             Body::Shield { notes, .. } => notes.len() / NOTE,
-            Body::Exit { .. } | Body::Renew { .. } => 3,
+            Body::Exit { .. } | Body::Renew { .. } | Body::Pay { .. } => 3,
             Body::Swap(t) => 3 * t.payouts.len() / 32 + 1,
             Body::Flow(f) => 4 * f.n(),
             Body::Collect(_) => 2,
@@ -583,7 +599,7 @@ impl<'a> Op<'a> {
                 (0..3).for_each(|k| w[13 + k] = r.u64().expect("8 bytes"));
                 hashed(NOTE_TAG, &w)
             }
-            Body::Exit { spend, .. } | Body::Renew { spend, .. } => root_at(spend, 3 + i),
+            Body::Exit { spend, .. } | Body::Renew { spend, .. } | Body::Pay { spend, .. } => root_at(spend, 3 + i),
             Body::Swap(t) => {
                 let n = t.payouts.len() / 32;
                 match i.checked_sub(n) {
@@ -657,23 +673,33 @@ impl<'a> Op<'a> {
             }
         } else {
             let s = &self.spends()[i * SPENT..(i + 1) * SPENT];
-            let (out, binding) = match &self.body {
+            let (asset, out, binding) = match &self.body {
                 // Whether the sum is in range is `read`'s to say.
-                Body::Exit { to, lamports, fee, .. } => (lamports.wrapping_add(*fee), hash32(b"solana-squared.shielded-exit/v1", &[bytes(&scope), bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes()])),
-                Body::Swap(t) => (0, hash32(b"solana-squared.intent/v1", &[bytes(&scope), &self.vk(), &t.until[8 * i..8 * i + 8]])),
+                Body::Exit { to, lamports, fee, .. } => (
+                    ZERO,
+                    lamports.wrapping_add(*fee),
+                    hash32(b"solana-squared.shielded-exit/v1", &[bytes(&scope), bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes()]),
+                ),
+                Body::Pay { token, out, .. } => (
+                    if *token { [self.of.asset, 0, 0, 0] } else { ZERO },
+                    *out,
+                    hash32(b"solana-squared.shielded-pay/v1", &[bytes(&scope), bytes(&of[0]), &out.to_le_bytes()]),
+                ),
+                Body::Swap(t) => (ZERO, 0, hash32(b"solana-squared.intent/v1", &[bytes(&scope), &self.vk(), &t.until[8 * i..8 * i + 8]])),
                 Body::Flow(f) => (
+                    ZERO,
                     0,
                     hash32(
                         b"solana-squared.flow-order/v2",
                         &[bytes(&scope), &self.of.pool[..32], &f.until[8 * i..8 * i + 8], &f.ciphertexts[32 * i..32 * i + 32]],
                     ),
                 ),
-                _ => (0, hash32(b"solana-squared.shielded-renew/v1", &[bytes(&scope)])),
+                _ => (ZERO, 0, hash32(b"solana-squared.shielded-renew/v1", &[bytes(&scope)])),
             };
             p.dg(&root_at(s, 0));
             p.dg(&scope);
             (1..6).for_each(|j| p.dg(&root_at(s, j)));
-            p.dg(&ZERO);
+            p.dg(&asset);
             p.word(out);
             p.dg(&binding);
         }
@@ -1218,6 +1244,25 @@ fn read(p: &Parts<'_>) -> Res {
             (tx(salt, &owe(&Crossing::value(*to, *lamports), &ZERO), bytes(&of[1])), [-(out as i64), 0])
         }
         Body::Collect(c) => (tx(&c.salt, &ZERO, bytes(&of[1])), [0, 0]),
+        Body::Pay { token, salt, out, spend, keys, exits } => {
+            let out = Some(*out).filter(|n| *n < LIMIT && *n != 0).ok_or(Refused::Amount)?;
+            if !known(spend) || !(0..keys.len() / 32).any(|i| root_at(keys, i) == of[1]) {
+                return Err(Refused::Rule);
+            }
+            let mut owed = ZERO;
+            for x in exits.chunks_exact(80).rev() {
+                let mut r = Reader(x);
+                let mut w = || r.u64().expect("8 bytes");
+                let to = [w(), w(), w(), w()];
+                let c = Crossing { to, n: w(), kind: w(), data: [w(), w(), w(), w()] };
+                if !c.is_token() {
+                    return Err(Refused::Rule);
+                }
+                owed = owe(&c, &owed);
+            }
+            let moved = if *token { [0, -(out as i64)] } else { [-(out as i64), 0] };
+            (tx(salt, &owed, keys), moved)
+        }
         Body::Renew { salt, spend } => {
             if !known(spend) {
                 return Err(Refused::Rule);
