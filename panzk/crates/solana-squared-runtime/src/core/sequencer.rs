@@ -980,7 +980,6 @@ pub(super) struct Sequencer {
     made: Option<(Digest, Assembled)>,
     /// When L1 last settled a batch, or there was last none to settle.
     moved_ms: u64,
-    settlers: Settlers,
     /// The number of a batch that came without its script.
     bare: Option<u64>,
     /// What the members want in the next batches, and what of it was offered to the draft of which number.
@@ -1120,58 +1119,6 @@ fn order_of(a: &MempoolAction) -> Option<SealedOrder> {
 /// How long a batch's maker has to get it certified and settled before the other producers see to it.
 fn standby_ms(c: &Common) -> u64 {
     12 * c.round_ms
-}
-
-/// Whose turn it is to settle the batch that L1 waits for. Its maker begins at once. The others begin one after another, and not together: each when the ones before it have had the time that a settlement takes,
-/// counted from when L1 could have taken the batch, for in a queue the last one was made long before that.
-#[derive(Default)]
-struct Settlers {
-    now: Option<Awaited>,
-    /// What the last settlement took, of a batch without proofs that L1 is shown one after another and of one with them.
-    took: [Option<u64>; 2],
-    /// Makers whose last batches were not settled in the time of one turn: how many, and until when nobody waits for them. One whose purse is empty goes on making batches.
-    late: BTreeMap<usize, (u32, u64)>,
-}
-
-/// The batch that L1 waits for.
-#[derive(Clone, Copy)]
-struct Awaited {
-    seq: u64,
-    maker: usize,
-    long: bool,
-    turn: u64,
-    /// When L1 could take it.
-    since: u64,
-}
-
-impl Settlers {
-    /// For how many turns nobody waits for a maker that was late twice.
-    const REST: u64 = 16;
-
-    /// When the producer `i` of `n` begins with batch `seq` of `maker`. `standby`: what a settlement has at the least.
-    fn begins(&mut self, (i, n): (u32, u32), seq: u64, maker: usize, long: bool, standby: u64, now_ms: u64) -> u64 {
-        self.over(seq, now_ms);
-        // A quarter more than the last one took. After one that somebody else had to end that is too much, and the next that its maker settles brings it down.
-        let turn = self.took[usize::from(long)].map_or(standby * (1 + u64::from(long)), |t| (t + t / 4).clamp(standby, 4 * standby));
-        let w = *self.now.get_or_insert(Awaited { seq, maker, long, turn, since: now_ms });
-        let rank = (u64::from(i) + u64::from(n) - maker as u64 - 1) % u64::from(n);
-        let waits = self.late.get(&maker).is_none_or(|l| l.0 < 2 || l.1 <= now_ms);
-        w.since + (u64::from(waits) + rank) * w.turn
-    }
-
-    /// L1 has settled what is before `next`.
-    fn over(&mut self, next: u64, now_ms: u64) {
-        let Some(w) = self.now.take_if(|w| w.seq < next) else { return };
-        let took = now_ms.saturating_sub(w.since);
-        self.took[usize::from(w.long)] = Some(took);
-        if took < w.turn {
-            // Within a rest it was perhaps somebody else who settled it.
-            self.late.retain(|m, l| *m != w.maker || l.0 >= 2 && l.1 > now_ms);
-        } else {
-            let l = self.late.entry(w.maker).or_default();
-            *l = (l.0 + 1, now_ms + Self::REST * w.turn);
-        }
-    }
 }
 
 /// Once a proof has been stored or the frontier advanced, its journal event
@@ -1316,7 +1263,6 @@ impl Sequencer {
             spoils_replay: None,
             made: None,
             moved_ms: 0,
-            settlers: Settlers::default(),
             bare: None,
             lists: Lists::default(),
             offered: (0, BTreeSet::new()),
@@ -4738,10 +4684,6 @@ impl Sequencer {
             out.push(alert("root_refused", format!("L1 did not take the batches {first} to {} by one proof: they settle one by one", s.last)));
             return Ok(out);
         }
-        self.settlers.over(first, c.now_ms);
-        if self.is_anothers_turn(c, first) {
-            return Ok(out);
-        }
         let Some((action, last, proof)) = self.next_settlement(c, first)? else { return Ok(out) };
         let now = c.now_ms;
         self.sent = Some(again.filter(|s| s.last == last).map_or(Sent { first, last, since_ms: now, at_ms: now, refused: 0 }, |s| Sent { at_ms: now, ..s }));
@@ -4750,18 +4692,6 @@ impl Sequencer {
         }
         out.push(NodeEffect::SubmitL1(action));
         Ok(out)
-    }
-
-    /// Whether somebody before this producer has the time to settle the batch `first`, which L1 waits for and could take.
-    fn is_anothers_turn(&mut self, c: &Common, first: u64) -> bool {
-        let Some(q) = self.behind.get(&first).filter(|q| q.until_ms.is_some() && self.idle.span.is_none()) else { return false };
-        if q.cert.as_ref().is_none_or(|w| c.warrant(first, w).is_none()) {
-            return false;
-        }
-        let Some(maker) = c.chain.as_ref().and_then(|k| k.position(&k.block(first)?.producer)) else { return false };
-        // L1 is shown the proofs about private notes one after another, which takes longer than the rest.
-        let long = q.a.proofs.iter().any(|p| !matches!(p, Proof::Signed { .. }));
-        c.now_ms < self.settlers.begins(self.idle.place, first, maker, long, standby_ms(c), c.now_ms)
     }
 
     /// The action, last batch and exact prover task chosen for this settlement. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other

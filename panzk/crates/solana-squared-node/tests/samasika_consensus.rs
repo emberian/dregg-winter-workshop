@@ -133,12 +133,6 @@ struct Sim {
     replies: BTreeMap<u64, Result<Value, String>>,
     asked: u64,
     alerts: Vec<(PeerId, String)>,
-    /// How long a settlement takes, if not no time, and who began to settle which batch.
-    settles_in: u64,
-    settling: BTreeSet<(PeerId, u64)>,
-    /// Producers whose settlements come to nothing, for their purses are empty.
-    broke: BTreeSet<PeerId>,
-    begun: BTreeMap<u64, Vec<(PeerId, u64)>>,
     acts: Vec<(PeerId, String, Result<u64, String>)>,
     prove: bool,
     proved: BTreeSet<u64>,
@@ -282,7 +276,7 @@ impl Sim {
         }
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
-            alerts: vec![], settles_in: 0, settling: BTreeSet::new(), broke: BTreeSet::new(), begun: BTreeMap::new(), acts: vec![], prove, proved: BTreeSet::new(), proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
+            alerts: vec![], acts: vec![], prove, proved: BTreeSet::new(), proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
             delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), no_strips: None, votes_fly: 0, bends: None, purse: None,
         };
@@ -647,15 +641,7 @@ impl Sim {
                     Event::Down(p, torn, ms) => self.falls(p, torn, ms),
                     Event::Up(p) if self.nodes[&p].is_none() => self.up(p),
                     Event::Up(_) => {}
-                    Event::Lands(p, a, answered) => {
-                        if let L1Action::SimulatedCheck { header, .. } = &a {
-                            // What a node had begun ends with it.
-                            if self.settles_in > 0 && (!self.settling.remove(&(p, header.seq)) || self.broke.contains(&p)) {
-                                continue;
-                            }
-                        }
-                        self.lands(p, &a, answered)
-                    }
+                    Event::Lands(p, a, answered) => self.lands(p, &a, answered),
                 }
             }
             self.now = tick;
