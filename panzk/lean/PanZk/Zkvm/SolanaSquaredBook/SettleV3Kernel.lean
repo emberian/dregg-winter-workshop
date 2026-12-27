@@ -178,7 +178,7 @@ theorem Run.final_inbox {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k 
     rw [ih root, move, Nat.add_assoc, Left.add, List.length_append]
 
 /-- An action either leaves the cursor alone or takes exactly its next entry. -/
-private theorem cursor_step {be : Backend Seal} {s u : L2State} {a : Action Seal}
+private theorem cursor_step {E : Type} {be : Backend E} {s u : L2State} {a : Action E}
     (h : apply cfg be s a = some u) :
     u.inbox = s.inbox ∨ u.inbox = s.inbox + 1 ∧ (a = .deposit ∨ ∃ d, a = .refund d) := by
   cases a with
@@ -203,7 +203,7 @@ private theorem cursor_step {be : Backend Seal} {s u : L2State} {a : Action Seal
     rw [(refund_some h).2.2]
     exact .inr ⟨rfl, .inr ⟨d, rfl⟩⟩
 
-private theorem cursor_le {be : Backend Seal} {s u : L2State} {as : List (Action Seal)}
+private theorem cursor_le {E : Type} {be : Backend E} {s u : L2State} {as : List (Action E)}
     (h : applyAll cfg be s as = some u) : u.inbox ≤ s.inbox + as.length := by
   induction as generalizing s with
   | nil => obtain rfl := Option.some.inj h; exact Nat.le_refl _
@@ -217,7 +217,7 @@ private theorem cursor_le {be : Backend Seal} {s u : L2State} {as : List (Action
     rcases cursor_step ev with same | ⟨next, _⟩ <;> omega
 
 /-- One action per record, in queue order. A refund is possible only when credit fails. -/
-def forcedPlan (H : Comp) (cfg : Config) (s : L2State) : List Record → List (Action Seal)
+def forcedPlan {E : Type} (H : Comp) (cfg : Config) (s : L2State) : List Record → List (Action E)
   | [] => []
   | r :: rs =>
     let d := depositOf H r
@@ -226,7 +226,7 @@ def forcedPlan (H : Comp) (cfg : Config) (s : L2State) : List Record → List (A
 
 /-- **D1.** The cursor, the word comparison and the queue determine the entire list and the
 end state. The only remaining alternative is at least one full turn of the action counter. -/
-theorem forced_custody_actions {be : Backend Seal} {s u : L2State} {as : List (Action Seal)}
+theorem forced_custody_actions {E : Type} {be : Backend E} {s u : L2State} {as : List (Action E)}
     {rs : List Record} (run : applyAll cfg be s as = some u)
     (queue : ∀ j (hj : j < rs.length), cfg.deposits[s.inbox + j]? = some (depositOf H rs[j]))
     (cursor : u.inbox = s.inbox + rs.length) (few : rs.length < 2 ^ 64)
