@@ -19,14 +19,18 @@ const TOKEN: u64 = 77;
 const TERMS: Terms = Terms { fee: Rate { parts: 30, cap: LIMIT }, transfer: Rate { parts: 100, cap: 5_000 } };
 
 /// The descriptor emitted for `name`: the market's proofs, the fold, or a room.
+fn verifier_dir() -> std::path::PathBuf {
+    std::env::var_os("SSQ_VERIFIER_DIR").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm", "/artifacts/sem_vm/verifier").into(), Into::into)
+}
+
 fn descriptor(name: &str) -> Descriptor {
-    let dir: std::path::PathBuf = std::env::var_os("SSQ_VERIFIER_DIR").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm", "/artifacts/sem_vm/verifier").into(), Into::into);
-    let path = dir.join(name).join("verifier.desc");
+    let path = verifier_dir().join(name).join("verifier.desc");
     Descriptor::from_bytes(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/verifier)", path.display()))).unwrap()
 }
 
+/// The tree that the emitted root has as a constant, with the descriptors of executions that are there.
 fn keys() -> Keys {
-    Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), descriptor(RIGHTS), ROOMS.map(descriptor))
+    Keys::read(&verifier_dir()).unwrap()
 }
 
 fn market() -> ProvenKey {
@@ -445,8 +449,8 @@ fn a_ledger_inside_closes_with_its_proof() {
     }
 }
 
-/// Three open proofs fit together but a fourth proof, even a small one, exhausts the shared verifier. Take the first two legs
-/// requested, in reverse claim order, and check the remaining statement and proof.
+/// Three open proofs fit together, and a fourth, even a small one, does not: beside three open ones it has no room in the arena, and beside
+/// two the verifier runs out of lanes. Take the first two legs requested, in reverse claim order, and check the remaining statement and proof.
 #[test]
 fn a_ledger_inside_closes_with_its_proof_beside_another() {
     let (book, keys, buyer) = (closing_book(), keys(), Signers::new([1; 32]));
@@ -455,31 +459,36 @@ fn a_ledger_inside_closes_with_its_proof_beside_another() {
     let mut b = Batch::new(INST, &above);
     b.deposit(BUYER, 5_000).unwrap();
     let mut legs = Vec::new();
-    for n in 0..3 {
+    for n in 0..4 {
         let mut c = Batch::new(name(&INST, &IN), &ledger);
         c.deposit_back(BUYER, 900, BUYER).unwrap();
         let (claim, settles) = settled(&mut b, IN, &c, vec![entry(BUYER, 900, &BUYER)], &buyer, n, -900, 0);
-        let (span, post) = c.prove_child(if n == 1 { "small" } else { "open" }, [31 + n as u8; 32]).unwrap();
+        let (span, post) = c.prove_child(if n % 2 == 1 { "small" } else { "open" }, [31 + n as u8; 32]).unwrap();
         ledger = post;
         legs.push((claim, BelowLeg { settles, program: Code::program(), span }));
     }
-    let batch = b.prove_child("open", [34; 32]).unwrap().0;
-    let wanted = [2, 0, 1].map(|i| (i, &legs[i].0, &legs[i].1));
-    // Isolate the main-block limit by reserving exactly three open blocks. In the actual room
-    // there is space for the small block as well, but the verifier runs out of lanes.
+    let batch = b.prove_child("open", [38; 32]).unwrap().0;
+    let of = |order: [usize; 3]| order.map(|i| (i, &legs[i].0, &legs[i].1));
+    let wanted = of([2, 0, 1]);
+    // Reserve exactly three open blocks. The actual room has space for no small one beside them either.
     let mut tight = room();
     tight.arena_words = 3 * keys.get(batch.key).unwrap().block_words();
     assert_eq!(below_limit(&tight, &keys, &batch, &[wanted[0]; 3]).unwrap(), 2);
-    assert_eq!(below_limit(&room(), &keys, &batch, &wanted).unwrap(), 3);
-    let all = legs.iter().map(|(claim, by)| Shown::Below(claim, by)).collect::<Vec<_>>();
-    let counts = SemTileCounts::of(&book.run(&INST, &keys, &batch, &all).unwrap());
+    assert_eq!(below_limit(&room(), &keys, &batch, &wanted).unwrap(), 2);
+    // One open ledger and two small ones have space in the arena.
+    let lanes = of([2, 1, 3]);
+    assert_eq!(below_limit(&room(), &keys, &batch, &lanes).unwrap(), 3);
+    let shown = legs.iter().enumerate().map(|(i, (claim, by))| if i == 0 { Shown::Left } else { Shown::Below(claim, by) }).collect::<Vec<_>>();
+    let counts = SemTileCounts::of(&book.run(&INST, &keys, &batch, &shown).unwrap());
     assert!(counts.arena_words <= room().arena_words && !counts.fits(&room()), "{counts:?}");
+    let (closed, used) = book.prove_below(&INST, &keys, &batch, &lanes, [39; 32]).unwrap();
+    assert_eq!((used, closed.claims), (2, vec![batch.claims[0], batch.claims[3]]));
     assert!(book.prove_below(&INST, &keys, &batch, &[wanted[0]; 2], [35; 32]).is_err());
     let wrong = [wanted[0], (0, &legs[0].0, &legs[1].1)];
     assert!(matches!(book.prove_below(&INST, &keys, &batch, &wrong, [36; 32]), Err(StepError::Refused)));
     let (closed, used) = book.prove_below(&INST, &keys, &batch, &wanted, [37; 32]).unwrap();
     assert_eq!(used, 2);
-    assert_eq!(closed.claims, [batch.claims[1]]);
+    assert_eq!(closed.claims, [batch.claims[1], batch.claims[3]]);
     let mut expected = stated(batch.statement());
     expected.3[1..5].copy_from_slice(&chain(&closed.claims));
     assert_eq!(stated(closed.statement()), expected);

@@ -601,15 +601,24 @@ mod tests {
     const B: Root = [2, 0, 0, 0];
     const L1: Root = [900, 0, 0, 0];
 
+    fn verifier_dir() -> std::path::PathBuf {
+        std::env::var_os("SSQ_VERIFIER_DIR").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm", "/artifacts/sem_vm/verifier").into(), Into::into)
+    }
+
     /// The descriptor emitted for `name`: `fold`, `below`, `orders`, or a room.
     fn descriptor(name: &str) -> Descriptor {
-        let dir: std::path::PathBuf = std::env::var_os("SSQ_VERIFIER_DIR").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm", "/artifacts/sem_vm/verifier").into(), Into::into);
-        let path = dir.join(name).join("verifier.desc");
+        let path = verifier_dir().join(name).join("verifier.desc");
         Descriptor::from_bytes(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e} (scripts/emit-all panzk/verifier)", path.display()))).unwrap()
     }
 
-    fn keys() -> Keys {
+    /// The descriptors of the spans alone, before any of executions.
+    fn span_keys() -> Keys {
         Keys(SHAPES.iter().chain(&ROOMS).map(|n| descriptor(n)).collect())
+    }
+
+    /// The tree that the emitted root has as a constant, with the descriptors of executions that are there.
+    fn keys() -> Keys {
+        super::super::sbpf_closing::read_execution(&verifier_dir(), span_keys()).unwrap()
     }
 
     /// The keys of `a` and `b`, and a ledger that holds nothing but their accounts.
@@ -726,7 +735,7 @@ mod tests {
         let out = base + 2 * heap[base + 9] as usize;
         // The blocks: the second child's two claims, and the first's deposit and exit, three blocks each; and the keys.
         let list = |at: usize| (2 * heap[at] as usize, heap[at + 1] as usize);
-        assert_eq!([list(8 + 2).1, list(4).1, list(6).1, list(2).1, list(8 + 4).1, list(16).1], [2, 3, 3, 0, 0, 6]);
+        assert_eq!([list(8 + 2).1, list(4).1, list(6).1, list(2).1, list(8 + 4).1, list(16).1], [2, 3, 3, 0, 0, keys.0.len()]);
         for (what, at) in [
             ("a call", head(2) + 3),
             ("the header", head(4) + 30),
@@ -754,7 +763,7 @@ mod tests {
             ("a claim too many", 8 + 3, 3),
             ("no deposit", 5, 0),
             ("the second child's claims as the first's", 3, 2),
-            ("a key left out", 17, 5),
+            ("a key left out", 17, keys.0.len() as u64 - 1),
         ] {
             let mut heap = heap.clone();
             heap[at] = to;
@@ -863,7 +872,7 @@ mod tests {
     #[test]
     fn the_room_holds_any_two_children_up_to_the_payload_limit() {
         let (book, room) = (fold_book(), fold_room());
-        let keys = keys().with_execution_descriptors(descriptor("orders"), Some(descriptor("orders"))).unwrap();
+        let keys = span_keys().with_execution_descriptors(descriptor("orders"), Some(descriptor("orders"))).unwrap();
         let (signers, mut at) = setup();
         // Seven open batches of 126 blocks and an eighth of 124 blocks (1,006 total).
         let mut prefix = None::<(Told, Child)>;
