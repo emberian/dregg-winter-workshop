@@ -622,7 +622,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   const before = await ask("/state"), swap = observeSwap(context, NODE);
   if (before.of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   const owner = before.of.exit?.legs ? undefined : observeCollection(context, NODE, T);
-  const minimumLine = await trade.locator("dt", { hasText: /^Minimum received$/ }).locator("xpath=following-sibling::dd[1]").innerText();
+  const minimumLine = await trade.locator("dt", { hasText: /^Minimum if filled whole$/ }).locator("xpath=following-sibling::dd[1]").innerText();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = page.locator("dialog main");
   await until("private order review", async () => { await v.noFailure(); return dialog.isVisible(); });

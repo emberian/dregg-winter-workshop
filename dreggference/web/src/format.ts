@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Numbers and bytes as people read them.
-export { Reader, base58, concat, units } from "../wallet-ext/src/wire";
+export { Reader, base58, concat, units } from "../wallet-ext/src/wire.ts";
 
 export function decimal(n: bigint, places: number): string {
   const digits = (n < 0n ? -n : n).toString().padStart(places + 1, "0"), cut = digits.length - places;

@@ -194,7 +194,7 @@ try {
     await u.press("Swap", u.page.locator(".card .go"));
     if (asks) await u.wallet("Allow a site to ask", "Allow");
     await shows(u, "Submit a shielded flow order", "Approve", new RegExp(`Gives at most\\s+${give} SOL, of a shielded note`));
-    await u.said("Swap", /The order cleared|The keeper reports two payout notes at price|The wallet opened [\d.,]+ tUSD/);
+    await u.said("Swap", /The order cleared|The keeper reports two payout notes at price|You got [\d.,]+ tUSD for/);
     await checkClearing(await swap(), NODE, before, (await ask("/network")).flow.epochKey, 240_000, owner);
     step(`${u.who}: a private swap, proved in the browser and certified in ${((Date.now() - t) / 1000).toFixed(1)} s`);
   }

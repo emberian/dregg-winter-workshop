@@ -334,6 +334,13 @@ function venueMode(
   return undefined;
 }
 
+/** What a private swap came to, as amounts that a page can write in SOL and in the token. */
+export function settledSwap(sell: boolean, asset: string, escrow: bigint, received: bigint, returned: bigint): string {
+  const token = "units of asset " + asset, [gave, got] = sell ? [token, "lamports"] : ["lamports", token];
+  if (returned === escrow) return `Nothing was traded. All ${returned} ${gave} came back to your notes.`;
+  return `You got ${received} ${got} for ${escrow - returned} ${gave}.` + (returned ? ` ${returned} ${gave} were not traded and came back to your notes.` : "");
+}
+
 export class Ledger {
   readonly wallet: Party;
   /** What this instance is at. An entry of an earlier one that still says so was cut short. */
@@ -750,7 +757,7 @@ export class Ledger {
       if (result.unanswered) return { status: "unconfirmed", offer, detail: "The node did not acknowledge the order. Private swaps cannot enter the L1 inbox. Submit the same terms to check the original order and retry it if needed." };
       if (result.shut) return { offer, detail: "Window closed without a trade. Check the note in your wallet." };
       if (result.closed) return { detail: "The earlier order expired or its note was spent. Check the wallet balance before placing another order." };
-      if (result.waits === false && !result.pendingSelfSettle && !result.money) return { offer, detail: "The sum was opened and nobody was paid. Your note is unspent. Take it back before you offer it again: no note goes into two sums." };
+      if (result.waits === false && !result.pendingSelfSettle && !result.money) return { offer, detail: "The sum was opened and nobody was paid. Your note is unspent. Most often no other order in the batch met your minimum. Take the note back, then offer it again with a lower one: no note goes into two sums." };
       if (delegated && (result.waits || result.pendingSelfSettle)) return { offer, detail: "The keeper can collect both notes after clearing. You can also collect them yourself." };
       if (result.pendingSelfSettle) return { offer, detail: "The order cleared. This wallet collects the payout." };
       if (result.waits) return { offer, detail: useKeeper ? "The keeper will settle when the order clears." : "Waiting for clearing. Reopen this wallet here to collect both notes." };
@@ -772,7 +779,7 @@ export class Ledger {
       // applies to the portion of the escrow traded, excluding that fee.
       const escrow = amount - BigInt(String(p.clearingFee ?? "0"));
       if (escrow <= 0n || returned > escrow || received * escrow < least * (escrow - returned)) throw new Error("The payout notes do not satisfy the approved limit.");
-      return { seq, detail: `The wallet opened ${received} ${sell ? "lamports" : "units of asset " + of.asset}, with ${returned} units of the input returned.` };
+      return { seq, detail: settledSwap(sell, String(of.asset), escrow, received, returned) };
     });
   }
 

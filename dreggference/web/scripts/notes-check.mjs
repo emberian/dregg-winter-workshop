@@ -67,7 +67,7 @@ try {
   const trade = ana.page.getByRole("region", { name: "Private order" });
   await trade.getByLabel("Give", { exact: true }).fill(DEMO_BUY_SOL);
   await until("a price", async () => { await ana.well(); return (await ana.page.getByText(/^1 SOL = /).count()) > 0; });
-  const minimumLine = await trade.locator("dt", { hasText: /^Minimum received$/ }).locator("xpath=following-sibling::dd[1]").innerText();
+  const minimumLine = await trade.locator("dt", { hasText: /^Minimum if filled whole$/ }).locator("xpath=following-sibling::dd[1]").innerText();
   const { of } = await ask("/state");
   if (of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
