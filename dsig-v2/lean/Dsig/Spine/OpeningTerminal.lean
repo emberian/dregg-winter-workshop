@@ -64,6 +64,7 @@ private theorem challengeD (t : Transcript) (ht : IsD t) : IsD t.challengeExt.2 
   obtain ⟨d, rfl⟩ := ht
   exact ⟨_, rfl⟩
 
+omit [Permutation] in
 private theorem runD (f : Nat → Transcript → (Dsig.BinField.BinExt320 × Dsig.BinField.BinExt320) × Transcript)
     (hf : ∀ i t, IsD t → IsD (f i t).2)
     (i n : Nat) (t : Transcript) (ht : IsD t) : IsD (runRounds f i n t).2 := by
