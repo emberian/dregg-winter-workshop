@@ -1,3 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! `solana-squared place`: which machine runs which node, checked so that any one of them can be lost for good with its disk.
+//!
+//! A batch is certified when members with more than two thirds of the stake signed it, and each wrote its rows of the batch to its disk before it signed ([`crate::da`]). So where no place that can be lost at once has a
+//! third of the stake or more,
+//! * the others go on certifying batches, for they have more than two thirds;
+//! * of whoever signed any certified batch more than a third of the stake is left, whose rows make the batch again.
+//!
+//! A place is a `site`: machines with one power supply, one disk array or one landlord have the same. The stake of a site is that of every seat of which it has the producer or the member, for a seat needs both.
+//!
+//! [`crate::deploy`] checks that the nodes can run where they are put, and writes what takes them there.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{ClusterManifest, ClusterNodeSpec, NetworkManifest, RelayHost, RoleKind};
 
 /// An example six-machine layout for stakes `30,25,20,15,10`, two provers and two relays.
 pub const EXAMPLE_TOML: &str = r#"# SPDX-License-Identifier: AGPL-3.0-or-later
@@ -59,26 +79,6 @@ addr = "203.0.113.20"
 operator = "a third person"
 runs = ["relay-second"]
 "#;
-// SPDX-License-Identifier: AGPL-3.0-or-later
-//! `solana-squared place`: which machine runs which node, checked so that any one of them can be lost for good with its disk.
-//!
-//! A batch is certified when members with more than two thirds of the stake signed it, and each wrote its rows of the batch to its disk before it signed ([`crate::da`]). So where no place that can be lost at once has a
-//! third of the stake or more,
-//! * the others go on certifying batches, for they have more than two thirds;
-//! * of whoever signed any certified batch more than a third of the stake is left, whose rows make the batch again.
-//!
-//! A place is a `site`: machines with one power supply, one disk array or one landlord have the same. The stake of a site is that of every seat of which it has the producer or the member, for a seat needs both.
-//!
-//! [`crate::deploy`] checks that the nodes can run where they are put, and writes what takes them there.
-
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
-use std::path::Path;
-
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-
-use crate::config::{ClusterManifest, ClusterNodeSpec, NetworkManifest, RelayHost, RoleKind};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
