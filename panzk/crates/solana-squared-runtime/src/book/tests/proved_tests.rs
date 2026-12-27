@@ -819,6 +819,53 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
         let shown = taken_in(&bad).collect::<Vec<_>>();
         assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).is_err());
     }
+    // Verify canonical SSQPRG01 register padding refusal and per-region verifier refusal
+    // across every region of the block (descriptor, absorbed, drawn, exports, trees,
+    // lanes, columns, packs, out, and active register words).
+    assert_eq!(&encoded[5..13], b"SSQPRG01");
+    let block_offset = 13usize;
+    let head = |i: usize| -> usize {
+        let off = block_offset + i * 8;
+        u64::from_le_bytes(encoded[off..off + 8].try_into().unwrap()) as usize
+    };
+    let file_word = 2 * head(8);
+    let out_word = 2 * head(9);
+    // Flipping a register's unused 4th padding word must fail canonical SSQPRG01 decode.
+    let mut pad_flip = encoded.clone();
+    pad_flip[block_offset + (file_word + 3) * 8] ^= 1;
+    assert!(decode_claim_proof(&pad_flip).is_none(), "nonzero SSQPRG01 4th register word must fail decode");
+    // Flipping an active word in every region must be refused by `all_shown` (and mid active register by `prove_span`).
+    let mid_reg_word = ((mid - block_offset) / 8) & !3;
+    let region_flips = [
+        ("descriptor", 32usize),
+        ("absorbed", head(4)),
+        ("drawn", head(5)),
+        ("exports", head(10)),
+        ("trees", head(13)),
+        ("lanes", head(14)),
+        ("columns", head(15)),
+        ("packs", head(16)),
+        ("out", out_word),
+        ("file_r0", file_word),
+        ("file_mid_r0", mid_reg_word),
+    ];
+    for (region, word_idx) in region_flips {
+        let mut tampered = encoded.clone();
+        tampered[block_offset + word_idx * 8] ^= 1;
+        match decode_claim_proof(&tampered) {
+            None => println!("dark_ladder tamper region={region} word={word_idx}: refused at decode"),
+            Some(forged) => {
+                let bad = vec![forged];
+                let err = all_shown(&mut s.t.member, claims, &bad, None)
+                    .expect_err(&format!("tampered region={region} word={word_idx} must be refused by all_shown"));
+                println!("dark_ladder tamper region={region} word={word_idx}: refused by all_shown ({err})");
+                if region == "file_mid_r0" {
+                    let shown = taken_in(&bad).collect::<Vec<_>>();
+                    assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).is_err());
+                }
+            }
+        }
+    }
     let inside = taken_in(&decoded).collect::<Vec<_>>();
     for tamper in [0u8, 1, 2] {
         let mut changed = a.tape.clone();

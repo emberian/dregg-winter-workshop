@@ -64,11 +64,9 @@ impl ProvenLeg {
             return Err(StepError::Shape("program registration"));
         }
         let block = self.shape.main_block(&self.proof.streams()?)?;
-        if block.len() > ProgramCall::MAX_WORDS {
-            let file = register_file(&block, block.len()).ok_or(StepError::Shape("program proof too large"))?;
-            if block[file..].chunks_exact(4).any(|r| r[3] != 0) {
-                return Err(StepError::Shape("program register padding"));
-            }
+        let file = register_file_at(&block, block.len()).ok_or(StepError::Shape("program proof too large"))?;
+        if block[file..].chunks_exact(4).any(|r| r[3] != 0) {
+            return Err(StepError::Shape("program register padding"));
         }
         let bytes = wrap(encode(&block), shapes);
         if bytes.len() > ProgramCall::MAX_BYTES {
@@ -80,14 +78,18 @@ impl ProvenLeg {
 
 // Only fixed offsets FILE and STOP are consulted. Bound the expansion
 // before allocating. The register tail always takes six bytes per decoded word.
-fn register_file(head: &[u64], n: usize) -> Option<usize> {
+fn register_file_at(head: &[u64], n: usize) -> Option<usize> {
     let file = usize::try_from(*head.get(8)?).ok()?.checked_mul(2)?;
-    if n <= ProgramCall::MAX_WORDS || n > root_room().arena_words || file < 32 || file > n
+    if n > root_room().arena_words || file < 32 || file > n
         || !file.is_multiple_of(4) || !n.is_multiple_of(4)
     {
         return None;
     }
     Some(file)
+}
+
+fn register_file(head: &[u64], n: usize) -> Option<usize> {
+    (n > ProgramCall::MAX_WORDS).then(|| register_file_at(head, n)).flatten()
 }
 
 fn shared(shapes: &[Root], name: &Root) -> bool {
@@ -229,7 +231,12 @@ impl ProgramCall {
             }
             out.into()
         } else if tag == MAGIC && raw.len().is_multiple_of(16) {
-            words.collect()
+            let block: Arc<[u64]> = words.collect();
+            let file = register_file_at(&block, block.len()).ok_or("program register file bounds")?;
+            if block[file..].chunks_exact(4).any(|r| r[3] != 0) {
+                return Err("program register padding".into());
+            }
+            block
         } else {
             return Err("program proof format".into());
         };
@@ -420,6 +427,18 @@ mod tests {
         assert!(ProgramCall::from_node_bytes(&encode(&bad)).is_err());
         bad[8] = 33; // FILE > STOP
         assert!(ProgramCall::from_node_bytes(&encode(&bad)).is_err());
+        // SSQPRG01 register file alignment and unused 4th-word padding checks.
+        let mut padded = block.clone();
+        padded[63] = 1; // 4th word of register 0
+        assert!(ProgramCall::from_node_bytes(&encode(&padded)).is_err());
+        let mut odd_file = block.clone();
+        odd_file[8] = 29; // FILE = 58 words (not 4-word register aligned)
+        assert!(ProgramCall::from_node_bytes(&encode(&odd_file)).is_err());
+        let mut odd_stop = vec![0u64; 62];
+        odd_stop[9] = 16;
+        odd_stop[8] = 30;
+        odd_stop[17] = 31; // STOP = 62 words (partial register)
+        assert!(ProgramCall::from_node_bytes(&encode(&odd_stop)).is_err());
 
         let mut big = vec![0; ProgramCall::MAX_WORDS + 4];
         big[..32].copy_from_slice(&block[..32]);
