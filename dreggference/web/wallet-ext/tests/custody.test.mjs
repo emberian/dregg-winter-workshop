@@ -67,7 +67,7 @@ function rpc(t, data, behavior) {
     if (method === "getLatestBlockhash") return ok({ value: { blockhash: base58(hex(key(9))) } });
     if (method === "sendTransaction") {
       sent.push(Buffer.from(params[0], "base64"));
-      data.set(le(seq + 1n), 312);
+      data.set(le(seq + BigInt(sent.length)), 312);
       if (behavior === "race" && sent.length === 1) return Response.json({ error: { code: -32002, message: "simulation failed" } });
       return ok("signature");
     }
@@ -235,4 +235,86 @@ test("SOL and token payouts sign only the pinned vault, outbox, refund or checke
   set(receipt,rcpt);
   await assert.rejects(client.escapeFrozen(hex(receipt)),/wrong owner/);
   assert.equal(sent.length,10);
+});
+
+test("one-time actions retain all chain values, path, deadline and 64-bit words", async () => {
+  const { oneTimeAction } = await import("../src/custody.ts");
+  const sig = Buffer.concat([le(3), le(4), Buffer.of(128, 0, 0, 0), bytes(4096, 17), Buffer.of(10, 0, 0, 0), bytes(320, 19)]);
+  const trade = { ...order, signer_pubkey_hex: "", signature_hex: hex(sig) };
+  assert.deepEqual(Buffer.from(oneTimeAction(trade)), Buffer.concat([
+    Buffer.of(1, 1), key(255), Buffer.of(0), le(2n ** 57n + 5n), le(1), le(5000), le(39), sig,
+  ]));
+  // Paired with turn_sys_one_time_action_matches_wallet_words.
+  assert.equal(hex(hash(oneTimeAction(trade))), "325f762a8f3c345fafae04bfae40ebcd4c845081a42419dd174ef6a9afa36f56");
+  assert.equal(oneTimeAction(order), undefined);
+  for (const i of [16, 4116]) {
+    const bad = Buffer.from(sig);
+    bad[i] ^= 1;
+    assert.throws(() => oneTimeAction({ ...trade, signature_hex: hex(bad) }));
+  }
+  assert.throws(() => oneTimeAction({ ...trade, amount: 2 ** 60 }));
+  assert.throws(() => oneTimeAction({ ...trade, signature_hex: hex(sig.subarray(1)) }));
+  for (const deadline of [Buffer.alloc(0), le(seq)]) {
+    const exit = { kind: "transfer_or_exit", salt: words(hex(key(1))), from: words(hex(key(2))),
+      from_new_commitment: words(hex(key(3))), exit_recipient_hex: hex(key(4)), lamports: new U64(9),
+      asset: 0, token_amount: 0, fee: 11, auth_hex: hex(Buffer.concat([sig, deadline])) };
+    assert.deepEqual(Buffer.from(oneTimeAction(exit)), Buffer.concat([Buffer.of(1, deadline.length ? 3 : 2),
+      key(1), key(2), key(3), key(4), le(9), le(0), le(0), le(11), sig, deadline]));
+    assert.equal(hex(hash(oneTimeAction(exit))), deadline.length ?
+      "70e5a1f31b45d5bb2b0628344a8884245be0a1d79ce9866892f7d50f65dac898" :
+      "277d97ff215bb560b48eccf99e84abfde1a2842aab5c493aa5a5b24bf52bd84a");
+    assert.equal(oneTimeAction({ ...exit, to: trade.owner_key }), undefined);
+  }
+});
+
+test("offline fallback posts both encrypted parts before the one-time order capsule", { skip: !process.env.WALLET_WASM }, async t => {
+  const data = state(), sent = rpc(t, data, "down");
+  const core = await Core.load(await readFile(process.env.WALLET_WASM));
+  core.open(key(5));
+  const pins = { bridge: n.bridge, vault: n.vault };
+  const wallet = { account: core.call("account"), core, network: async () => n, approve: async request => {
+    const review = core.call({ review: { request, pins } });
+    assert.equal(review.refused, null);
+    return core.call({ authorize: { request, pins, shown: review.shown, random: key(5) } });
+  } };
+  const sig = Buffer.concat([le(3), le(4), Buffer.of(128, 0, 0, 0), bytes(4096, 17), Buffer.of(10, 0, 0, 0), bytes(320, 19)]);
+  const trade = { ...order, signer_pubkey_hex: "", signature_hex: hex(sig) };
+  const down = { submit: async () => { throw new Unanswered("offline"); } };
+  const result = await submitOrEnqueue(wallet, n, down, trade);
+  assert.deepEqual(result.parts.map(p => p.inboxSeq), [String(seq), String(seq + 1n)]);
+  assert.equal(result.inboxSeq, String(seq + 2n));
+  assert.deepEqual(sent.map(b => b.length - 331 - 64), [2328, 2328, 2089]);
+  for (const b of sent.slice(0, 2)) assert.equal(b.subarray(331, 339).toString(), "SSQACTP1");
+  assert.ok(sent.every(b => !b.includes(key(17))));
+});
+
+test("resuming a partial force reuses the sealed bytes and checks the last PDA on a retry", async t => {
+  const data = state(), sent = rpc(t, data, "down");
+  let seals = 0, approvals = 0;
+  const wallet = { account: { publicKey: hex(key(8)) }, network: async () => n,
+    core: { call(r) {
+      if (r.vaultV3) return { inboxSeq: String(data.readBigUInt64LE(312)), epoch: "7", epochEncKeyHash: hex(hash(pk)) };
+      if (r.sealL1) { seals++; return "ab".repeat(2328) + "cd".repeat(2328) + "ef".repeat(2089); }
+      if (r.vaultTransaction) return "01" + "00".repeat(64);
+      throw new Error("unexpected call");
+    } }, approve: async ({ custody }) => {
+      approvals++;
+      if (approvals === 2) throw new Error("declined");
+      assert.equal(custody.operation.force.envelope.slice(0, 2), ["ab", "", "cd", "ef"][approvals - 1]);
+      return { signedTransaction: "01" + "11".repeat(64) };
+    } };
+  const client = new CleanVault(wallet, n);
+  const bytes = new Uint8Array(4507);
+  bytes.set([1, 1]);
+  let interrupted;
+  await assert.rejects(client.force(bytes), e => { interrupted = e; return e.confirmed?.length === 1; });
+  assert.equal(sent.length, 1);
+  t.mock.method(Solana.prototype, "send", async () => {
+    data.set(le(seq + (approvals === 3 ? 2048n : 2049n)), 312);
+    if (approvals === 4) throw new Error("Solana: competing entry");
+    return "signature";
+  });
+  await assert.rejects(interrupted.resume(), /expired/);
+  assert.equal(seals, 1);
+  assert.equal(approvals, 4);
 });

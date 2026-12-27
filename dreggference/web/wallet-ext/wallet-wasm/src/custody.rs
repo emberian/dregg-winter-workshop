@@ -4,6 +4,7 @@
 extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
 use dsig_solana_wire::{bridge_vault as v, keccak::HostKeccak256 as H, semvm::last_proof::CHECKED};
+use crate::engine::slot_encrypt::l1_epoch_envelope::forced_action;
 use crate::engine::slot_encrypt::{L1EpochEnvelope, L1EpochPublicKey, RANK, seal_l1_epoch_envelope};
 use crate::intent::{Effect, Pins, info, pinned, warn};
 use crate::json::{Bytes, Hex, Num};
@@ -143,6 +144,11 @@ pub fn seal(pins: &Pins, raw: &[u8], key: &[u8], plaintext: &[u8], random: &Key)
     if pk.key_hash() != a.epoch_enc_key_hash() {
         return Err("epoch key does not match the vault".into());
     }
+    // Fixed-size two-part ciphertext followed by its sealed capsule.
+    if forced_action::is_action(plaintext) {
+        let parts = forced_action::seal(&pk, &address, plaintext, random).map_err(|_| invalid)?;
+        return Ok(Bytes(parts.concat()));
+    }
     if plaintext.is_empty() || plaintext.len() > L1EpochEnvelope::MAX_PLAINTEXT {
         return Err("an inbox message must hold 1 to 568 bytes".into());
     }
@@ -214,11 +220,15 @@ impl Custody {
                 let (mint, amount, decimals, to, kind, payload) = match &self.operation {
                     Force { envelope } => {
                         if a.seal_window_log2() != 0 { return Err(NO_WINDOW.into()); }
-                        let e = L1EpochEnvelope::from_bytes(&envelope.0).map_err(|_| "invalid envelope")?;
-                        if e.epoch != a.epoch() || e.key_hash != a.epoch_enc_key_hash() || e.ciphertext.is_empty() {
-                            return Err("wrong epoch or empty envelope".into());
+                        if forced_action::is_part(&envelope.0) {
+                            effects.push(warn("Force inclusion", "Post one of two public data parts. The third entry submits the sealed action. Each entry costs rent and any forced fee."));
+                        } else {
+                            let e = L1EpochEnvelope::from_bytes(&envelope.0).map_err(|_| "invalid envelope")?;
+                            if e.epoch != a.epoch() || e.key_hash != a.epoch_enc_key_hash() || e.ciphertext.is_empty() {
+                                return Err("wrong epoch or empty envelope".into());
+                            }
+                            effects.push(warn("Force inclusion", format!("Post {} encrypted bytes for epoch {}. Your address will be public. The action may already have reached the node.", e.ciphertext.len(), a.epoch())));
                         }
-                        effects.push(warn("Force inclusion", format!("Post {} encrypted bytes for epoch {}. Your address will be public. The action may already have reached the node.", e.ciphertext.len(), a.epoch())));
                         (SYSTEM, 0, 0, payer, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, envelope.0.as_slice())
                     }
                     Deposit { to, amount, mint, decimals } => {

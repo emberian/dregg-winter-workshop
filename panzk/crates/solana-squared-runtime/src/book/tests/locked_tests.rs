@@ -264,3 +264,160 @@ fn turn_sys_runs_a_public_ticket_trade_before_clearing() {
     assert_eq!(receipt, &json!({ "opened": true, "ticket_j": 5 }));
     assert!(a.after.proved_pool.unwrap().lamports > s.t.state.proved_pool.unwrap().lamports);
 }
+
+/// The same one-time signatures as on /submit, forced without any help
+/// from /submit. The exit's two parts survive a batch and a cold restart.
+#[test]
+fn turn_sys_runs_finalized_one_time_trade_and_exit() {
+    use forced_action::detached;
+    use panzk_zkvm::solana_squared::slot_encrypt::partial_decrypt_l1_inbox_entry;
+    let mut s = Sealed::new(Some(L1ExecutionKind::in_room(crate::cli::ROOM)), 1);
+    assert!(s.t.member.proved && s.t.member.claimless);
+    let key = s.proved_account();
+    let vault = s.t.member.instance;
+    let recipient = [0x77; 32];
+    let (pk, mut seats) = L1EpochPublicKey::deal(1, 2, &[1, 1, 1], &[9; 32]).unwrap();
+    let entry = |brings: Vec<u8>| {
+        let hash = HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]);
+        let of = Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what: dsig_solana_wire::claim_run::dg(&hash) };
+        Entry { of, brings }
+    };
+    let balance = |state: &DeskState| {
+        let account = vk_account(&state.ledger, &key).unwrap();
+        (account.nonce, net(&account.port, NATIVE))
+    };
+    for nonce in 0..2 {
+        let fee = 500;
+        let action = if nonce == 0 {
+            s.proved_buys()
+        } else {
+            let salt = [1, 2, 3, 4];
+            let slot = s.t.state.ledger.slot + 5;
+            let tx = tx_of(&salt, &[Crossing::value(key_of(&recipient), SOL)], [key].into_iter());
+            let claim = Claim::Leg { tx, key, commitment: PLAIN, moves: Moves::lamports(-((SOL + fee) as i64)),
+                before: PLAIN, vk: s.proved_key.vk(), nonce, slot };
+            let signature = s.proved_key.sign(nonce, &claim.digest(&s.t.member.inst).unwrap()).unwrap();
+            MempoolAction::TransferOrExit {
+                salt, from: key, from_new_commitment: PLAIN, to: None, to_new_commitment: None, to_new_vk: None,
+                exit_recipient_hex: Some(hex::encode(recipient)), lamports: SOL, asset: NATIVE, token_amount: 0,
+                fee, auth_hex: hex::encode(signature.to_bytes_until(slot)), signer_pubkey_hex: None,
+            }
+        };
+        let bytes = forced_action::encode(&action).unwrap();
+        assert_eq!(bytes.len(), if nonce == 0 { 4507 } else { 4610 });
+        let [a, b, last] = detached::seal(&pk, &vault, &bytes, &[77 + nonce as u8; 32]).unwrap();
+        assert_eq!([a.len(), b.len(), last.len()], [2328, 2328, 2089]);
+        let envelope = L1EpochEnvelope::from_bytes(&last).unwrap();
+        let mut entries = vec![entry(a), entry(b)];
+        let first = s.t.state.ledger.inbox;
+        let seq = first + 2;
+        let before = balance(&s.t.state);
+        if nonce == 1 {
+            let partial = s.t.take(std::mem::take(&mut entries), vec![], &[]);
+            assert_eq!(partial.script.epoch_openings, [None, None]);
+            s.t.state = DeskState::from_bytes(&s.t.member, &partial.after.to_bytes()).unwrap();
+            assert_eq!(balance(&s.t.state), before);
+        }
+        let final_entry = entry(last);
+        entries.push(final_entry.clone());
+        let mut public = s.public(vec![]);
+        public.deposits = entries.iter().map(|e| e.to_bytes().into()).collect();
+        assert!(assemble(&mut s.t.member, &s.t.state, &public, &[], false).is_err());
+        let shares: Vec<_> = seats.iter_mut().map(|seat| {
+            seat.record_finalized(&vault, seq, &envelope.envelope_hash()).unwrap();
+            partial_decrypt_l1_inbox_entry(seat, &vault, seq, &envelope).unwrap()
+        }).collect();
+        for env in [&mut s.t.sequencer, &mut s.t.member] {
+            env.open_finalized_epoch_entry(seq, &final_entry, &pk.key_hash(), &pk, &shares).unwrap();
+        }
+        if nonce == 0 {
+            let mut damaged = entries[0].brings.clone();
+            damaged[100] ^= 1;
+            let mut bad = public.clone();
+            bad.deposits[0] = entry(damaged).to_bytes().into();
+            let void = s.locked(&bad, &[]);
+            assert_eq!(balance(&void.after), before);
+            assert_eq!(void.after.proved_pool, s.t.state.proved_pool);
+        }
+        let run = s.locked(&public, &[]);
+        let capsule = run.script.epoch_openings.last().unwrap().as_deref().unwrap();
+        assert_eq!(capsule.len(), 97);
+        assert_eq!(run.after.forced_parts.action(&vault, seq, capsule), Some(action.clone()));
+        assert!(!detached::is_capsule(&[1; 96]));
+        assert!(!detached::is_capsule(&[1; 98]));
+        assert_eq!(run.after.forced_parts.action(&vault, first + 2049, capsule), None);
+        if nonce == 0 {
+            let mut parts = forced_action::Parts::default();
+            assert_eq!(parts.action(&vault, first, capsule), None);
+            parts.remember(first, &entries[1].brings);
+            parts.remember(first + 1, &entries[1].brings);
+            assert_eq!(parts.action(&vault, seq, capsule), None);
+            parts.remember(seq, &entries[0].brings);
+            assert_eq!(parts.action(&vault, seq + 1, capsule), Some(action));
+            parts.prune(first + 2050);
+            assert_eq!(parts.action(&vault, first + 2050, capsule), None);
+        }
+        assert_eq!(run.after.forced_parts.action(&vault, first + 1, capsule), None);
+        assert_eq!(run.after.forced_parts.action(&[0xAA; 32], seq, capsule), None);
+        let mut changed = capsule.to_vec();
+        changed[1] ^= 1;
+        assert_eq!(run.after.forced_parts.action(&vault, seq, &changed), None);
+        assert_eq!(run.after.ledger.inbox, seq + 1);
+        assert_eq!(balance(&run.after), (nonce + 1, before.1 - i128::from((2 - nonce) * SOL + fee)));
+        if nonce == 0 {
+            let pool = run.after.proved_pool.unwrap();
+            let paid = s.t.state.proved_pool.unwrap().tokens - pool.tokens;
+            assert!(paid > 0 && pool.lamports > s.t.state.proved_pool.unwrap().lamports);
+            assert_eq!(net(&vk_account(&run.after.ledger, &key).unwrap().port, s.pool().proved.unwrap().key.asset), i128::from(paid));
+            assert!(run.proofs.iter().any(|p| matches!(p, Proof::Ordered(_))));
+        } else {
+            assert!(run.exits.contains(&Exit::pay(recipient, SOL)));
+        }
+        s.t.member.forget_settled_openings(seq + 1);
+        let script = Script::from_bytes(&run.script.to_bytes()).unwrap();
+        let replay = again(&mut s.t.member, &s.t.state, &script, &run.header).unwrap();
+        assert_eq!(replay.to_bytes(), run.after.to_bytes());
+        s.t.state = replay;
+        if nonce == 1 {
+            // A second finalized posting, still before its signed deadline,
+            // resolves the same bytes but the ledger has spent this nonce.
+            let next = seq + 1;
+            let shares: Vec<_> = seats.iter_mut().map(|seat| {
+                seat.record_finalized(&vault, next, &envelope.envelope_hash()).unwrap();
+                partial_decrypt_l1_inbox_entry(seat, &vault, next, &envelope).unwrap()
+            }).collect();
+            for env in [&mut s.t.sequencer, &mut s.t.member] {
+                env.open_finalized_epoch_entry(next, &final_entry, &pk.key_hash(), &pk, &shares).unwrap();
+            }
+            let mut duplicate = s.public(vec![]);
+            duplicate.deposits = vec![final_entry.to_bytes().into()];
+            let twice = s.locked(&duplicate, &[]);
+            assert_eq!(balance(&twice.after), balance(&s.t.state));
+            assert!(!twice.exits.contains(&Exit::pay(recipient, SOL)));
+        }
+    }
+}
+
+/// Same complete wire vectors as wallet-ext/tests/custody.test.mjs.
+/// The synthetic authentication bytes exercise framing only.
+#[test]
+fn turn_sys_one_time_action_matches_wallet_words() {
+    let sig = Signature { nonce: 3, salt: 4, shown: vec![key_of(&[17; 32]); 128], path: vec![key_of(&[19; 32]); 10] };
+    let order = MempoolAction::FissionOrder {
+        owner_key: [u64::MAX; 4], signer_pubkey_hex: String::new(), sell: false,
+        amount: (1 << 57) + 5, least: 1, fee: 5000, until: 39, signature_hex: hex::encode(sig.to_bytes()),
+    };
+    let exit = |signature| MempoolAction::TransferOrExit {
+        salt: key_of(&[1; 32]), from: key_of(&[2; 32]), from_new_commitment: key_of(&[3; 32]),
+        to: None, to_new_commitment: None, to_new_vk: None, exit_recipient_hex: Some(hex::encode([4; 32])),
+        lamports: 9, asset: 0, token_amount: 0, fee: 11, auth_hex: hex::encode(signature), signer_pubkey_hex: None,
+    };
+    for (action, hash) in [
+        (order, "325f762a8f3c345fafae04bfae40ebcd4c845081a42419dd174ef6a9afa36f56"),
+        (exit(sig.to_bytes()), "277d97ff215bb560b48eccf99e84abfde1a2842aab5c493aa5a5b24bf52bd84a"),
+        (exit(sig.to_bytes_until((1 << 55) + 1)), "70e5a1f31b45d5bb2b0628344a8884245be0a1d79ce9866892f7d50f65dac898"),
+    ] {
+        let bytes = forced_action::encode(&action).unwrap();
+        assert_eq!(hex::encode(HostKeccak256.keccak256_slices(&[&bytes])), hash);
+    }
+}

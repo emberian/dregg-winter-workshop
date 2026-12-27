@@ -29,6 +29,7 @@ use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, c
 use std::borrow::Cow;
 use std::cell::RefCell;
 pub mod custody;
+pub mod forced_action;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
@@ -1050,6 +1051,8 @@ pub struct DeskState {
     pub epoch_keys: BTreeMap<u64, crate::l1::clean::EpochKeyDescriptor>,
     /// Consumed L1 inbox records persisted in certified batches and `After` checkpoints for replay across `close_consumed`.
     pub consumed_inbox: BTreeMap<u64, crate::l1::clean::ConsumedInboxRecord>,
+    /// Encrypted pieces of pending forced orders and exits from L1.
+    pub forced_parts: forced_action::Parts,
 }
 
 /// The committee's seats, as batches have changed them.
@@ -1853,7 +1856,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), forced_parts: Default::default(), names: Arc::new(Names::new(&env.inst)?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2038,7 +2041,7 @@ impl DeskState {
             children, below, contracts, kernel_contracts,
             evm_accounts, evm_circuits, cells,
             window, pending_flow_clean, opened_notes, cleared,
-            markets, seats, epoch_keys, consumed_inbox,
+            markets, seats, epoch_keys, consumed_inbox, forced_parts,
         } = self;
         if seq != &other.seq { return Err("seq"); }
         if inbox_chain != &other.inbox_chain { return Err("inbox_chain"); }
@@ -2118,6 +2121,7 @@ impl DeskState {
         if markets != &other.markets { return Err("markets"); }
         if !seats.same_as(&other.seats) { return Err("seats"); }
         if epoch_keys != &other.epoch_keys { return Err("epoch_keys"); }
+        if forced_parts != &other.forced_parts { return Err("forced_parts"); }
         if consumed_inbox != &other.consumed_inbox { return Err("consumed_inbox"); }
         Ok(())
     }
@@ -2305,6 +2309,7 @@ impl DeskState {
                 w.bytes(&serde_json::to_vec(rec).expect("consumed inbox record is JSON"));
             }
         }
+        self.forced_parts.write(&mut w);
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
         w.opt(self.doors.as_ref(), |w, d| w.bytes(&d.to_bytes()));
@@ -2464,6 +2469,7 @@ impl DeskState {
             } else {
                 (BTreeMap::new(), BTreeMap::new())
             };
+            let forced_parts = forced_action::Parts::read(&mut r, ledger.inbox)?;
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -2480,10 +2486,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, forced_parts, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, forced_parts, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, forced_parts, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -5797,6 +5803,7 @@ impl Draft {
                 }
             };
         }
+        if !raw.starts_with(b"{") { return Err("unknown sealed payload".into()); }
         let a: MempoolAction = serde_json::from_slice(raw).map_err(why)?;
         if bits.is_some() {
             paid_for(match &a {
@@ -5806,6 +5813,10 @@ impl Draft {
                 _ => return Err("not a supported sealed action".into()),
             })?;
         }
+        self.run_opened_action(env, a)
+    }
+
+    fn run_opened_action(&mut self, env: &mut Env, a: MempoolAction) -> Result<(), String> {
         if let Err(e) = env.judges(&a, &self.w.state.admitted) {
             self.unjudged = Some(e.clone());
             return Err(e);
@@ -6452,22 +6463,34 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let mut epoch_openings = Vec::new();
     for (index, entry) in (public.inbox..).zip(next.iter().take(d.deposits())).filter(|(_, e)| e.of.kind == KIND_SEAL) {
         let hash = entry.epoch_digest().ok_or("uncommitted inbox payload")?;
+        let part = forced_action::detached::is_part(&entry.brings);
+        let unsealed = part || is_forced(&entry.brings);
         let outcome = if let Some(recorded) = replay {
             let there = recorded.get(epoch_openings.len()).ok_or("missing epoch opening in script")?.clone();
-            if is_forced(&entry.brings) && there.is_some() {
+            if unsealed && there.is_some() {
                 return Err("an opening of an entry that is not sealed".into());
             }
             there
-        } else if is_forced(&entry.brings) || env.custody.is_none() && L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
+        } else if unsealed || env.custody.is_none() && L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
             None
         } else {
             env.epoch_openings.get(&(index, hash)).ok_or("waiting for a finalized inbox opening")?.clone()
         };
-        if let Some(raw) = &outcome {
-            let _ = d.run_opened_ggm_bytes(env, raw, None);
+        if part {
+            d.w.state.forced_parts.remember(index, &entry.brings);
+        } else if let Some(raw) = &outcome {
+            if forced_action::detached::is_capsule(raw) {
+                if let Some(action) = d.w.state.forced_parts.action(&env.instance, index, raw) {
+                    let _ = d.run_opened_action(env, action);
+                }
+            } else {
+                let _ = d.run_opened_ggm_bytes(env, raw, None);
+            }
         }
         epoch_openings.push(outcome);
     }
+    let next_inbox = d.ledger().inbox;
+    d.w.state.forced_parts.prune(next_inbox);
     if replay.is_some_and(|r| r.len() != epoch_openings.len()) {
         return Err("extra epoch opening in script".into());
     }

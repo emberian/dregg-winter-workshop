@@ -26,6 +26,9 @@ use super::{
 };
 use L1EnvelopeError::MalformedCiphertextVoid as Void;
 
+#[path = "forced_action.rs"]
+pub mod forced_action;
+
 const BITS: usize = 25;
 const DU: usize = 11;
 const DV: usize = 5;

@@ -94,12 +94,30 @@ It contains the eight-byte tag, epoch, threshold weight, seat count, seat weight
 little-endian u64), 32-byte matrix seed and five 256-coefficient polynomials (little-endian u32).
 Refresh it after key rotation. The wallet checks the epoch and hash against Solana before sealing.
 
-If submission fails, a public pool order or signed ledger message that fits in 568 bytes
-can go to the inbox with a separate approval for rent and fees. The L1 payer is public.
-`vault.force(bytes, key?)` accepts a signed action in the node's JSON format or a serialized
-`SealedPayload`. The V1 transaction needs a cluster that accepts large packets.
-Keep the returned `inboxSeq`, `inbox` and `signature` until the ledger processes the entry.
-A confirmed enqueue alone says nothing about the action's execution.
+On a vault using an untimed epoch key, `submitOrEnqueue` can fall back to the inbox
+when the sequencer does not answer. The payer is public. The cluster must accept large
+V1 transactions. A confirmed enqueue records a submission. Check the subsequent batch
+for the actual fill or exit.
+
+* `vault.force(bytes, key?)` accepts a signed JSON object or serialized `SealedPayload`
+  of at most 568 bytes in one entry.
+* For a one-time `fission_order` or native exit (`transfer_or_exit` with a recipient
+  and no second account), `submitOrEnqueue` packs the signed words automatically.
+  To go directly to L1, pass the result of `oneTimeAction(action)` to `vault.force`
+  after checking it is defined. The full one-time signature alone is 4,440 bytes.
+  Use a deadline that allows time for three transactions and batch inclusion.
+  A slot-specific exit is valid only in its signed ledger slot.
+* The wallet writes two encrypted body records of 2,328 bytes each and then a
+  2,089-byte epoch envelope. Its 97-byte plaintext holds the version, body key
+  and both ciphertext hashes. Each entry needs approval, rent and any forced fee.
+  Both parts must be among the 2,048 inbox positions preceding the final entry.
+  Unrelated L1 traffic counts toward this limit. An incomplete, expired or invalid
+  action leaves the account unchanged.
+* Keep the returned `inboxSeq`, `inbox` and `signature` and both receipts in `parts`
+  for rent recovery. On `InterruptedForce`, check the last attempted position on L1
+  before retrying. If it did not land, `resume()` reuses the same ciphertext and skips
+  confirmed entries while the object remains in memory. A new epoch or expired
+  upload needs fresh sealing.
 
 Private `/swap` orders carry a FlowCurve ciphertext, spend proof and admission. The ledger
 excludes these orders from epoch envelopes. Retry the same terms to reconcile the saved

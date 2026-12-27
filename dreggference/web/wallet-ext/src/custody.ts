@@ -5,14 +5,29 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import type { Party, Payer } from "./ledger.ts";
 import type { Network } from "./wallet.ts";
-import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed, actionJson, type Receipt } from "./node.ts";
+import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed, U64, actionJson, type Receipt } from "./node.ts";
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
 export type VaultHead = {
   epoch: string; epochEncKeyHash: string; inboxSeq: string; consumedSeq: string; batchSeq: string;
   frozen: boolean; stateRoot: string; decider: string; inbox: string; outbox: string;
 };
-export type Enqueued = { inboxSeq: string; inbox: string; signature: string };
+export type Enqueued = { inboxSeq: string; inbox: string; signature: string; parts?: Enqueued[] };
+/** Keep these exact encrypted bytes in memory for a retry. Check the last
+ * attempted inbox position first if the RPC response was lost. */
+export class InterruptedForce extends Unconfirmed {
+  readonly confirmed: readonly Enqueued[];
+  readonly attempted: string | undefined;
+  readonly resume: () => Promise<Enqueued>;
+  constructor(records: Enqueued[], attempted: string | undefined, reason: unknown, resume: () => Promise<Enqueued>) {
+    super(records.length + " of 3 entries confirmed." + (attempted ? " Check inbox entry " + attempted + " before resuming." : "") +
+      " " + String(reason));
+    this.confirmed = records.slice();
+    this.attempted = attempted;
+    this.resume = resume;
+  }
+}
+
 export type LeaseUpload = { id: string; parts: string[] };
 export type LeaseTerms = { treasury: string; lamports: bigint; slots: bigint };
 
@@ -124,6 +139,38 @@ const le = (x: bigint) => {
   return b;
 };
 
+// The compact wire understood by book::forced_action. Keep the signature
+// intact, including the optional expiry of an exit. Never round a ledger word.
+export function oneTimeAction(a: Record<string, unknown>): Uint8Array | undefined {
+  const order = a.kind === "fission_order" && a.signer_pubkey_hex === "";
+  const exit = a.kind === "transfer_or_exit" && a.exit_recipient_hex != null && a.signer_pubkey_hex == null &&
+    a.to == null && a.to_new_commitment == null && a.to_new_vk == null;
+  if (!order && !exit) return;
+  const bad = new Error("Expected a complete one-time order or exit.");
+  function word(n: unknown) {
+    if (n instanceof U64) return le(n.n);
+    if (typeof n === "number" && Number.isSafeInteger(n)) return le(BigInt(n));
+    throw bad;
+  }
+  function root(r: unknown) {
+    if (!Array.isArray(r) || r.length !== 4) throw bad;
+    return concat([word(r[0]), word(r[1]), word(r[2]), word(r[3])]);
+  }
+  const auth = order ? a.signature_hex : a.auth_hex;
+  if (typeof auth !== "string" || !(auth.length === 8880 || (exit && auth.length === 8896))) throw bad;
+  const sig = unhex(auth), v = new DataView(sig.buffer, sig.byteOffset, sig.byteLength);
+  if (v.getUint32(16, true) !== 128 || v.getUint32(4116, true) !== 10) throw bad;
+  if (order) {
+    if (typeof a.sell !== "boolean") throw bad;
+    return concat([Uint8Array.of(1, 1), root(a.owner_key), Uint8Array.of(+a.sell),
+      word(a.amount), word(a.least), word(a.fee), word(a.until), sig]);
+  }
+  if (typeof a.exit_recipient_hex !== "string" || a.exit_recipient_hex.length !== 64) throw bad;
+  return concat([Uint8Array.of(1, sig.length === 4440 ? 2 : 3), root(a.salt), root(a.from),
+    root(a.from_new_commitment), unhex(a.exit_recipient_hex), word(a.lamports), word(a.asset),
+    word(a.token_amount), word(a.fee), sig]);
+}
+
 /** The first byte of an exit's kind says that it is tokens, and the second has the mint's decimals (`ledger_run::TOKEN`). */
 const isToken = (e: { kind: number }) => (e.kind & 0xff) === 5;
 
@@ -226,10 +273,11 @@ export class CleanVault {
     return this.#rpc.send(unhex(signed));
   }
 
-  async #enqueue(start: Snapshot, operation: object, token2022 = false, source?: string, by?: Payer): Promise<Enqueued> {
+  async #enqueue(start: Snapshot, operation: object, token2022 = false, source?: string, by?: Payer, before?: (s: Snapshot) => void): Promise<Enqueued> {
     let s = start;
     for (let tries = 1; ; tries++) {
       const { inboxSeq, inbox } = s.head;
+      before?.(s);
       try {
         return { inboxSeq, inbox, signature: await this.#send(s, operation, token2022, source, by) };
       } catch (e) {
@@ -411,16 +459,57 @@ export class CleanVault {
     return last!;
   }
 
-  /** Already signed MempoolAction JSON or a serialized SealedPayload. */
+  /** Already signed JSON, a SealedPayload, or a compact one-time action.
+   * For a detached body the receipt is for the final (executable) entry. */
   async force(plaintext: Uint8Array, key = this.#network.l1EpochKey): Promise<Enqueued> {
     if (!key) throw new Error("This network has no L1 epoch public key.");
-    if (!plaintext.length || plaintext.length > 568) throw new Error("A forced action must fit in 568 bytes.");
+    const detached = plaintext[0] === 1 && ((plaintext[1] === 1 && plaintext.length === 4507) ||
+      (plaintext[1] === 2 && plaintext.length === 4602) || (plaintext[1] === 3 && plaintext.length === 4610));
+    if (!plaintext.length || (!detached && plaintext.length > 568)) throw new Error("A forced action must fit in 568 bytes.");
     const message = plaintext.slice();
     const s = await this.#read(), random = crypto.getRandomValues(new Uint8Array(32));
     let envelope: string;
     try { envelope = this.#wallet.core.call<string>({ sealL1: { pins: this.#pins, key, plaintext: message, random } }, s.data); }
     finally { random.fill(0); message.fill(0); }
-    return this.#enqueue(s, { force: { envelope } });
+    if (!detached) return this.#enqueue(s, { force: { envelope } });
+    const width = 2328 * 2; // hex digits per authenticated body part
+    if (envelope.length !== 2 * width + 2089 * 2) throw new Error("Invalid sealed action length.");
+    const records: Enqueued[] = [];
+    const epoch = s.head.epoch, hash = s.head.epochEncKeyHash;
+    let busy = false;
+    const post = async (first?: Snapshot): Promise<Enqueued> => {
+      if (busy) throw new Error("Already submitting this action.");
+      busy = true;
+      let attempted: string | undefined;
+      const check = ({ head }: Snapshot) => {
+        attempted = undefined;
+        if (head.epoch !== epoch || head.epochEncKeyHash !== hash) throw new Error("The vault changed epoch.");
+        const seq = BigInt(head.inboxSeq);
+        if (records.length && (seq <= BigInt(records.at(-1)!.inboxSeq) ||
+            seq + BigInt(2 - records.length) > BigInt(records[0]!.inboxSeq) + 2048n))
+          throw new Error("The inbox is stale or the first part has expired.");
+        attempted = head.inboxSeq;
+      };
+      try {
+        while (records.length < 3) {
+          const i = records.length, part = envelope.slice(i * width, (i + 1) * width);
+          // Check the exact position used in the signed transaction on every
+          // retry. A competing enqueue changes the PDA and requires a new check.
+          const record = await this.#enqueue(first ?? await this.#read(), { force: { envelope: part } },
+            false, undefined, undefined, check);
+          records.push(record);
+          first = undefined;
+          attempted = undefined;
+        }
+        return { ...records[2]!, parts: records.slice(0, 2) };
+      } catch (e) {
+        if (!records.length && !(e instanceof Unanswered)) throw e;
+        throw new InterruptedForce(records, attempted, e, () => post());
+      } finally {
+        busy = false;
+      }
+    };
+    return post(s);
   }
 
   /** The program closes the outbox when the last exit is paid. */
@@ -473,7 +562,10 @@ export class CleanVault {
 /** Try the signed packet once. A sequencing receipt without a preconfirmation
  * still counts. A queued L1 entry has no batch number or fill yet. */
 export async function submitOrEnqueue(wallet: Reader, n: Network, node: Node, action: Record<string, unknown>): Promise<Receipt | Enqueued> {
+  // Snapshot the signed bytes before awaiting an untrusted node.
   const body = actionJson(action);
+  let compact: Uint8Array | undefined, invalid: unknown;
+  try { compact = oneTimeAction(action); } catch (e) { invalid = e; }
   try {
     const receipt = await node.submit(action);
     if (!receipt || receipt.seq === undefined) throw new Unanswered("The node gave no receipt.");
@@ -482,6 +574,7 @@ export async function submitOrEnqueue(wallet: Reader, n: Network, node: Node, ac
     if (!n.l1EpochKey || (!(e instanceof Unanswered) && !(e instanceof Error && e.message.startsWith("The node:")))) throw e;
     if (!(e instanceof Unanswered) && /^The node: (invalid (action|signature)|an order past its last slot|more than the account has|the owner's signature of an order)\b/i.test(e.message)) throw e;
     if (action.kind === "flow_curve_order") throw new Error("The ledger cannot clear a FlowCurve order inside an epoch envelope.");
-    return new CleanVault(wallet, n).force(new TextEncoder().encode(body));
+    if (invalid) throw invalid;
+    return new CleanVault(wallet, n).force(compact ?? new TextEncoder().encode(body));
   }
 }
