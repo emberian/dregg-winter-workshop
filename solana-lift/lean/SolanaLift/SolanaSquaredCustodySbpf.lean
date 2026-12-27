@@ -128,15 +128,14 @@ theorem custody_writes {cfg : Config} (bc : BookCfg H Q cfg) {s : PanZk.Zkvm.Sol
     Broken H Q ∨ ∃ (acts : List (Action (Seen M ⊕ List (BookRun K)))) (after : L2State),
       applyAll cfg (l1WithRuns K env r H Q N inst) before acts = some after ∧ rootOf H after = s.post ∧
       ∀ a e b, acts = a ++ .exec e :: b → e.writes ≠ [] →
-        ∃ m runs, applyAll cfg (l1WithRuns K env r H Q N inst) before a = some m ∧
-          (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ [] ∧
-          (Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs) := by
+        (∃ m, applyAll cfg (l1WithRuns K env r H Q N inst) before a = some m) ∧
+        (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
+        ∀ m, applyAll cfg (l1WithRuns K env r H Q N inst) before a = some m →
+          ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
+            Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs := by
   refine (settled_batch_is_the_runtimes bc checked g w ri root nd).imp id ?_
   rintro ⟨acts, after, run, _, _, _, endAt, _, _, _, _, written, _⟩
-  refine ⟨acts, after, run, endAt, ?_⟩
-  intro a e b pos nonempty
-  obtain ⟨⟨m, prefixRun⟩, ⟨runs, tag, someRun⟩, proved⟩ := written a e b pos nonempty
-  exact ⟨m, runs, prefixRun, tag, someRun, proved m prefixRun runs tag⟩
+  exact ⟨acts, after, run, endAt, written⟩
 
 /-- Lift a tree-level `PanZk.Zkvm.SolanaSquared.Closing.Joined` premise to `CustodySbpf.Joined` at any closing heap. -/
 theorem joined_of_closing {Says : Dg → (Nat → Word) → Prop} {ev : Dg → Backend E}
@@ -184,9 +183,11 @@ theorem tree_custody_writes {cfg : Config} {Says : Dg → (Nat → Word) → Pro
       applyAll cfg be before acts = some after ∧ Good after ∧ rootOf H after = post ∧
       acts.flatMap exitsOf = es.map (fun x => x.pays H) ∧
       ∀ a e b, acts = a ++ .exec e :: b → e.writes ≠ [] →
-        ∃ m runs, applyAll cfg be before a = some m ∧
-          (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ [] ∧
-          (Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs) := by
+        (∃ m, applyAll cfg be before a = some m) ∧
+        (∃ runs, (e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs)) ∧ runs ≠ []) ∧
+        ∀ m, applyAll cfg be before a = some m →
+          ∀ runs, e.evidence = .bytecode (.inr runs) ∨ e.evidence = .ordered (.inr runs) →
+            Ran env r m e runs ∨ RequiredClash env r (statementOf m e) runs := by
   intro ev be
   haveI : Nonempty (Seen M) := ⟨.oneTime default []⟩
   haveI : Nonempty (Seen M ⊕ List (BookRun K)) := ⟨.inr []⟩
@@ -245,8 +246,16 @@ theorem tree_custody_writes {cfg : Config} {Says : Dg → (Nat → Word) → Pro
       rw [hev] at acc
       cases p <;> simp [PanZk.Zkvm.SolanaSquared.evidenceOk, be, withRuns, insideLeg] at acc
   obtain ⟨p, hev⟩ := kind
-  obtain ⟨⟨m, preRun⟩, ⟨runs', rfl, someRun⟩, ran⟩ := applyAll_ran run a e b p pos hev nonempty
-  exact ⟨m, runs', preRun, hev, someRun, ran m preRun runs' rfl⟩
+  obtain ⟨hm, ⟨runs', rfl, someRun⟩, ran⟩ := applyAll_ran run a e b p pos hev nonempty
+  refine ⟨hm, ⟨runs', hev, someRun⟩, fun m preRun runs hruns => ?_⟩
+  have hEq : runs = runs' := by
+    rcases hev with h1 | h1 <;> rcases hruns with h2 | h2
+    · rw [h1] at h2; cases h2; rfl
+    · rw [h1] at h2; cases h2
+    · rw [h1] at h2; cases h2
+    · rw [h1] at h2; cases h2; rfl
+  subst hEq
+  exact ran m preRun runs rfl
 
 #assert_std_axioms execution_answers closing_checks custody_writes joined_of_closing tree_custody_writes
 
