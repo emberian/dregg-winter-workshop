@@ -1006,8 +1006,8 @@ pub struct VaultClient<R> {
     sealer: Option<Pubkey>,
     /// The digests of the keys that the vault takes proofs under, one after another.
     proven_by: Vec<u8>,
-    /// Keys of proofs that are sealed, by digest. Held while one is written, so that it is written once.
-    keys: Mutex<BTreeMap<[u8; 32], Pubkey>>,
+    /// Keys of proofs that are sealed, by the program and the digest. Held while one is written, so that it is written once.
+    keys: Mutex<BTreeMap<(Address, [u8; 32]), Pubkey>>,
 }
 
 /// L1 over HTTP: `solana-test-validator`, Solana Devnet, `emberdancer` or a [`LiteSvmRpcServer`].
@@ -1559,7 +1559,7 @@ impl<R: L1Rpc> VaultClient<R> {
         let payer = self.payer()?;
         let (payload, digest) = (sealed(vk_words), sealed_key_digest(vk_words));
         let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
-        if let Some(k) = keys.get(&digest) {
+        if let Some(k) = keys.get(&(self.program_id, digest)) {
             return Ok(*k);
         }
         let account = self.pda(&[wire::VK_SEED, payer.pubkey().as_ref(), &digest]);
@@ -1568,12 +1568,12 @@ impl<R: L1Rpc> VaultClient<R> {
             && let Some(by) = self.sealer.filter(|k| *k != payer.pubkey())
             && let Some(theirs) = self.sealed_by(&by, &digest, &payload)?
         {
-            keys.insert(digest, theirs);
+            keys.insert((self.program_id, digest), theirs);
             return Ok(theirs);
         }
         match &head {
             Some(h) if h.get(wire::VK_PHASE) == Some(&wire::PHASE_FROZEN) => {
-                keys.insert(digest, account);
+                keys.insert((self.program_id, digest), account);
                 return Ok(account);
             }
             Some(_) => {}
@@ -1583,7 +1583,7 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         self.write_bytes(self.program(), account, &payload)?;
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_FREEZE_VK])], &[payer], HEAVY_UNITS)?;
-        keys.insert(digest, account);
+        keys.insert((self.program_id, digest), account);
         Ok(account)
     }
 

@@ -2,7 +2,7 @@
 //! A network opened as on a cluster, on an L1 in this process. It needs `solana_squared_sbf.so`, `dsig_solana_sbf.so` and the artifacts of `scripts/emit-all panzk/solana-squared-l1`.
 
 use dsig_solana_wire::wire;
-use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_spend_key};
+use panzk_zkvm::solana_squared::shielded_amm::{l1_clear_key, l1_flow_key, l1_spend_key};
 
 use super::*;
 use crate::cli::{KeygenOptions, generate_cluster_configs};
@@ -140,4 +140,61 @@ fn what_is_lent_for_the_sealing_is_asked_for_once() {
     assert_eq!(takes(vec![purse(100, 30, 0), purse(50, 0, 0)]), (fees + 120, 0));
     assert_eq!(takes(vec![purse(100, 30, 0), purse(20, 0, 0)]), (fees + 90, 10));
     assert_eq!(takes(vec![purse(100, 30, 90), purse(20, 0, 25)]), (fees, 10));
+}
+
+/// An account as the slab verifier's program leaves one that `by` sealed over `payload`, before its source goes.
+fn sealed_whole(by: &Pubkey, payload: &[u8], digest: &[u8; 32]) -> Vec<u8> {
+    let len = (payload.len() as u32).to_le_bytes();
+    [&wire::VK_MAGIC[..], by.as_ref(), digest, &[wire::PHASE_FROZEN, 0, 0, 0], &len, &len, payload].concat()
+}
+
+/// A sealing that stopped after a circuit was frozen and before its source went goes on there: the rent comes back, and nothing is kept for good that still has its source. An account counts for the
+/// program that it is of, and for no other.
+#[test]
+fn a_circuit_that_was_left_whole_is_slimmed_before_it_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sealer = Arc::new(Keypair::new());
+    let o = KeygenOptions { max_seqs: 2, max_rounds: 1, ticket_bits: 1, execution: L1ExecutionKind::in_room("open"), custody: false, sealer: Some(sealer.pubkey().to_bytes()), ..KeygenOptions::new(tmp.path().join("net")) };
+    let m = generate_cluster_configs(&o).unwrap().manifest;
+    let verifier = decode_hex_exact("", &m.genesis_pool.as_ref().unwrap().exit_verifier_hex).unwrap();
+    let rpc = Arc::new(LiteSvmRpc::new(&m.program_id().unwrap(), &so("SOLANA_SQUARED_SBF_SO")).unwrap());
+    let (program, another) = (so("DSIG_SOLANA_SBF_SO"), [77; 32]);
+    for at in [verifier, another] {
+        rpc.add_program(&at, &program).unwrap();
+    }
+    rpc.airdrop(&sealer.pubkey().to_bytes(), 1_000_000_000).unwrap();
+    let client = || VaultClient::new(rpc.clone(), &m, Some(sealer.clone()), None).unwrap();
+    let address = |of: &[u8; 32], digest: &[u8; 32]| Pubkey::find_program_address(&[wire::VK_SEED, sealer.pubkey().as_ref(), digest], &Pubkey::new_from_array(*of)).0;
+    let circuits = [l1_spend_key(), l1_clear_key(), l1_flow_key()];
+    let l = client();
+
+    // What is no key that this program froze under the digest is none, whatever else is right about it.
+    let (spend, digest) = circuits[0];
+    let (at, whole) = (address(&verifier, &digest), sealed_whole(&sealer.pubkey(), spend, &digest));
+    let with = |i: usize, b: u8| { let mut w = whole.clone(); w[i] = b; w };
+    let looks = |owner: &[u8; 32], data: Vec<u8>| { rpc.put(&at.to_bytes(), owner, data).unwrap(); l.circuit_at(&verifier, &digest).unwrap().is_some() };
+    assert!(looks(&verifier, whole.clone()));
+    assert!(!looks(&another, whole.clone()) && !looks(&m.program_id().unwrap(), whole.clone()) && !looks(&[0; 32], whole.clone()));
+    assert!((0..=6).filter(|p| *p != wire::PHASE_FROZEN).all(|p| !looks(&verifier, with(wire::VK_PHASE, p))));
+    assert!(!looks(&verifier, with(0, b'P')) && !looks(&verifier, with(wire::VK_DIGEST + 31, digest[31] ^ 1)) && !looks(&verifier, whole[..wire::VK_HEADER_BYTES - 1].to_vec()));
+
+    for (k, d) in circuits {
+        rpc.put(&address(&verifier, &d).to_bytes(), &verifier, sealed_whole(&sealer.pubkey(), k, &d)).unwrap();
+    }
+    let had = l.balance(&sealer.pubkey().to_bytes()).unwrap();
+    client().seal_circuits(&m, true).unwrap();
+    let mut back = 0;
+    for (k, d) in circuits {
+        let at = address(&verifier, &d);
+        let a = l.account(&at).unwrap().unwrap();
+        assert!(a.data.len() < wire::VK_HEADER_BYTES + k.len(), "{at} has its source for good");
+        assert_eq!(a.data[wire::VK_WRITER..wire::VK_DIGEST], at.to_bytes(), "{at} is not kept");
+        assert_eq!(a.lamports, rpc.rent_exempt_minimum(a.data.len()).unwrap());
+        back += rpc.rent_exempt_minimum(wire::VK_HEADER_BYTES + k.len()).unwrap() - a.lamports;
+    }
+    assert!(l.balance(&sealer.pubkey().to_bytes()).unwrap() > had + back - 1_000_000);
+
+    // One client that asks for the same circuit of two programs has an account of each.
+    rpc.put(&address(&another, &digest).to_bytes(), &another, sealed_whole(&sealer.pubkey(), spend, &digest)).unwrap();
+    assert_eq!([verifier, another].map(|p| l.seal_circuit(&p, spend, &digest).unwrap()), [verifier, another].map(|p| address(&p, &digest)));
 }

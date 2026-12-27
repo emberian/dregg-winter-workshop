@@ -106,11 +106,11 @@ impl<R: L1Rpc> VaultClient<R> {
     /// The sealed key `payload`, a circuit's with the digest `digest`, of the slab verifier's program at `verifier`; made unless it is there.
     pub fn seal_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
         let mut keys = self.keys.lock().map_err(|_| "a thread stopped while it sealed a key")?;
-        if let Some(k) = keys.get(digest) {
+        if let Some(k) = keys.get(&(*verifier, *digest)) {
             return Ok(*k);
         }
         let at = self.sealed_circuit(verifier, payload, digest)?;
-        keys.insert(*digest, at);
+        keys.insert((*verifier, *digest), at);
         Ok(at)
     }
 
@@ -126,8 +126,15 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// The same, for whoever has [`Self::keys`] in hand.
     fn sealed_circuit(&self, verifier: &Address, payload: &[u8], digest: &[u8; 32]) -> Result<Pubkey, String> {
-        if let Some((theirs, _)) = self.circuit_at(verifier, digest)? {
-            return Ok(theirs);
+        let slim = |at: &Pubkey, head: &[u8]| {
+            if let Err(e) = self.slim(verifier, at, head, payload.len()) {
+                eprintln!("the circuit at {at} keeps the rent of its source: {e}");
+            }
+        };
+        // It is this client's own where the authority or the sealer goes on with what it had begun, which can have stopped before the source went.
+        if let Some((there, head)) = self.circuit_at(verifier, digest)? {
+            slim(&there, &head);
+            return Ok(there);
         }
         let (payer, program) = (self.payer()?, Pubkey::new_from_array(*verifier));
         let at = Pubkey::find_program_address(&[wire::VK_SEED, payer.pubkey().as_ref(), digest], &program).0;
@@ -161,13 +168,19 @@ impl<R: L1Rpc> VaultClient<R> {
         if !is_sealed(&head, digest) {
             return Err(format!("the account {at} is sealed under another digest than the circuit's"));
         }
-        // What the program checked the circuit's rows against is read by no proof's check: most of the rent, which comes back here. A key serves as well with it, and a program from before this has no such call.
-        if head[wire::VK_TOTAL_LEN..wire::VK_WRITTEN] == (payload.len() as u32).to_le_bytes()
-            && let Err(e) = self.send(&[ix(own(), vec![wire::OP_SLIM_VK])], &[payer], HEAVY_UNITS)
-        {
-            eprintln!("the circuit at {at} keeps the rent of its source: {e}");
-        }
+        slim(&at, &head);
         Ok(at)
+    }
+
+    /// Take the source out of the key at `at`, sealed over `whole` bytes, which begins with `head`: what the program checked the circuit's rows against is read by no proof's check, and is most of the rent,
+    /// which comes back here. Nothing is sent where it is gone already or another key than this client's payer sealed it. A key serves as well with it, and a program from before this has no such call.
+    fn slim(&self, program: &Address, at: &Pubkey, head: &[u8], whole: usize) -> Result<(), String> {
+        let payer = self.payer()?;
+        if head.get(wire::VK_WRITER..wire::VK_DIGEST) == Some(payer.pubkey().as_ref()) && head.get(wire::VK_TOTAL_LEN..wire::VK_WRITTEN) == Some(&(whole as u32).to_le_bytes()[..]) {
+            let slim = Instruction { program_id: Pubkey::new_from_array(*program), accounts: vec![signer(payer), rw(*at)], data: vec![wire::OP_SLIM_VK] };
+            self.send(&[slim], &[payer], HEAVY_UNITS)?;
+        }
+        Ok(())
     }
 
     /// Lamports that sealing takes for the keys that [`Self::seal_circuits`] has still to make: what stays there, and what it lends beside that until the last is sealed. One is sealed after another,
@@ -192,6 +205,9 @@ impl<R: L1Rpc> VaultClient<R> {
         for (k, d) in l1_circuit_keys() {
             let at = self.seal_circuit(&verifier, k, &d)?;
             if keep {
+                // The rent of what is in a key that is kept never comes back, so its source goes before, or it is not kept.
+                let head = self.rpc.data_prefix(&at, wire::VK_HEADER_BYTES)?.unwrap_or_default();
+                self.slim(&verifier, &at, &head, k.len()).map_err(|e| format!("the circuit at {at} still has its source, so it is not kept: {e}"))?;
                 self.keep_sealed(&verifier, &at)?;
             }
         }
