@@ -2,7 +2,7 @@
 //! Mutation-sweep killer tests for the sBPF evidence book, sBPF closing book,
 //! CustodyWrap, close_posts, and FoldBook slot 6-7 exclusion (`3775fd8196`).
 //!
-//! Covers E03..E08, E10..E12, E14..E22 (all 20 previously-unheld panzk-ledger guards).
+//! Covers E03 to E08, E10, E11 and E14 to E22. That `Stretch::execute` takes no run that the book refuses (E12) has no test here: none is known that `Stretch::new` lets through.
 
 use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
@@ -339,18 +339,17 @@ fn e05_to_e12_evidence_book_host_guards() {
         );
     }
 
-    // E12: an account with 2^62 lamports or more has no leaf, so its claim has no digest and Stretch::new refuses the run
-    // before the book's program sees it.
+    // Amounts of 2^62 and more have no digest as a claim, so a stretch with such a payer is refused before the book is run.
     {
-        let mut huge_imgs = imgs.clone();
-        huge_imgs[0].lamports = (1u64 << 62) + 5_000;
-        let huge_run = PostedRun::replay(&chain, &msg, &huge_imgs, &aside, 0)
-            .expect("host replay succeeds with lamports >= 2^62");
-        let claim = huge_run.claim(0);
-        assert!(
-            matches!(Stretch::new(&chain, ZERO, &[huge_run], &[claim]), Err(StepError::Shape("invalid evidence"))),
-            "an account past the ledger's amounts must be refused"
-        );
+        let with = |lamports| {
+            let mut imgs = imgs.clone();
+            imgs[0].lamports = lamports;
+            let run = PostedRun::replay(&chain, &msg, &imgs, &aside, 0).expect("the host replays it");
+            let claim = run.claim(0);
+            Stretch::new(&chain, ZERO, &[run], &[claim]).map(|_| ())
+        };
+        assert!(with(imgs[0].lamports).is_ok());
+        assert!(matches!(with((1 << 62) + 5_000), Err(StepError::Shape("invalid evidence"))));
     }
 }
 
