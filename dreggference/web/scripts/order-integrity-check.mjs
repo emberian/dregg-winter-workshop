@@ -75,6 +75,7 @@ try {
       me: () => ({ address: "here" }), elsewhere: () => undefined, asset: () => "1", accountKey: async () => "here",
       ledger: () => ledger, actEntry: run => run(ledger), act: run => run(ledger),
       view: () => ({ account: { mine: true, lamports: "1", tokens: "1" }, activity: [] }),
+      hasExtension: () => false, ofPasskey: async () => false,
     };
     const record = kind => async (...args) => { calls.push([kind, ...args]); return kind; };
     ledger = {
