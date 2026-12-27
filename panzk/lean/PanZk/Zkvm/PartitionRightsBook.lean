@@ -1,11 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.MarginPlan
+import PanZk.Zkvm.PartitionFeed
 
 /-! Complete sets held as bearer rights. A price vector can come only from
-the previous, settled commitment or from the market's missed deadline.
-The program cannot select an oracle result. The issuer is a bound account
-and opens the same transaction as the rights book, with two owners, no
-exits, the cells that changed and the reserved rights account last. -/
+a settled commitment, an authenticated observation or expiry. For bearer changes the issuer opens the transaction of the rights book, with two owners, no exits, the changed cells and the reserved rights account last. -/
 
 namespace PanZk.Zkvm.GeneralVenueBook.Partition
 
@@ -139,12 +136,14 @@ margin release touches neither cash nor bearer cells. -/
 def dispatch : SemM U := do
   let z ← lit 0
   let readOnly ← eqW (← atD 12).a (← lit 4)
-  let id ← muxW readOnly (← lit 5) (← lit 6)
+  let publish ← eqW (← atD 12).a (← lit 5)
+  let id ← muxW readOnly (← lit 5) (← muxW publish (← lit 7) (← lit 6))
   callW id z z ((dwAt 2).wires ++ (dwAt 6).wires)
 
-def book := program "partition_rights_v2" [
+def book := program "partition_rights_v3" [
   region 0 8 "dispatch" dispatch, region 1 22 "row" row, region 2 22 "account" account,
   region 3 10 "cells" cells, region 4 10 "close" close,
-  region 5 8 "observe" MarginPlan.observe, region 6 8 "entry" entry]
+  region 5 8 "observe" MarginPlan.observe, region 6 8 "entry" entry,
+  region 7 8 "resolve" PartitionFeed.resolve]
 
 end PanZk.Zkvm.GeneralVenueBook.Partition
