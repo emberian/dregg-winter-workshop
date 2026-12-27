@@ -1217,3 +1217,4 @@ ssq-frozen-flow-owner	solana-squared-node	lib	-	l1::notes::frozen_flow_opening_i
 ssq-idle	solana-squared-node	lib	-	bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
 ssq-owner-slab	panzk-zkvm	lib	-	solana_squared::flow_settle::tests::an_owner_proves_the_two_notes_under_the_solana_key	light	-	--exact
 ssq-owner-claim-leg	panzk-zkvm	lib	-	solana_squared::shielded_amm::tests::l1_collects_one_waiting_escrow_and_preserves_the_rest	light	-	--exact
+ssq-owner-frozen-leg	panzk-zkvm	test:solana_squared_e2e	-	note_out_l1::waiting_order_leaves_a_frozen_proof_vault_once	heavy	-	--exact --nocapture

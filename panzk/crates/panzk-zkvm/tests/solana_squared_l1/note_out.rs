@@ -54,6 +54,10 @@ impl L1 {
     /// Seal the spend circuit's key in the verifier program: its account, under the digest that a shielded key names.
     fn seal_spend_key(&mut self) -> Pubkey {
         let (payload, digest) = banked_sbf_vk(BankedCircuit::Spend, 12).unwrap();
+        self.seal_note_key(&payload, &digest)
+    }
+
+    fn seal_note_key(&mut self, payload: &[u8], digest: &[u8; 32]) -> Pubkey {
         let (payer, salt) = (self.payer.pubkey(), [0x5A; 32]);
         let account = Pubkey::find_program_address(&[wire::VK_SEED, payer.as_ref(), &salt], &VERIFIER).0;
         let signer = AccountMeta::new(payer, true);
@@ -69,20 +73,23 @@ impl L1 {
             self.send_in(&[Self::verifier(vec![signer.clone(), rw(account)], vec![wire::OP_FREEZE_VK])], false, 1_400_000).unwrap();
             calls += 1;
         }
-        assert_eq!(self.svm.get_account(&account).unwrap().data[wire::VK_DIGEST..wire::VK_PHASE], digest);
-        println!("the spend circuit's key: {} bytes, sealed in {calls} calls", payload.len());
+        assert_eq!(self.svm.get_account(&account).unwrap().data[wire::VK_DIGEST..wire::VK_PHASE], digest[..]);
+        println!("the withdrawal circuit's key: {} bytes, sealed in {calls} calls", payload.len());
         account
     }
 
     /// Stage a proof in the verifier program, and have it checked: the stage, which its writer alone can spend.
     fn stage_proof(&mut self, vk: Pubkey, salt: u8, proved: &ProvedSlab) -> Pubkey {
+        self.stage_with_key(vk, salt, proved, banked_sbf_vk(BankedCircuit::Spend, 12).unwrap().0)
+    }
+
+    fn stage_with_key(&mut self, vk: Pubkey, salt: u8, proved: &ProvedSlab, key: &[u8]) -> Pubkey {
         let (payer, salt, proof) = (self.payer.pubkey(), [salt; 32], &proved.proof_bytes);
         let stage = Pubkey::find_program_address(&[wire::STAGE_SEED, payer.as_ref(), &salt], &VERIFIER).0;
         let signer = AccountMeta::new(payer, true);
         let init = [&[wire::OP_INIT_STAGE][..], &salt, &proved.statements_root, &1u16.to_le_bytes(), &[TIER], &(proof.len() as u32).to_le_bytes()].concat();
         self.send(&[Self::verifier(vec![signer.clone(), ro(vk), rw(stage), ro(Pubkey::default())], init)], false).unwrap();
         // The stage has the verifier's state before the proof and its scratch after, and grows a step a call.
-        let key = banked_sbf_vk(BankedCircuit::Spend, 12).unwrap().0;
         let tail = VkView::parse(key).unwrap().wprg.scratch_tail_bytes_for_tier(TIER);
         let size = wire::slab_stage_size(TIER, 0, proof.len(), tail).unwrap();
         while self.svm.get_account(&stage).unwrap().data.len() < size {
@@ -100,7 +107,7 @@ impl L1 {
             calls += 1;
             assert!(calls < 256, "a proof that is not checked");
         }
-        println!("a spend's proof: {} bytes, checked in {calls} calls of at most {most} CU", proof.len());
+        println!("a withdrawal proof: {} bytes, checked in {calls} calls of at most {most} CU", proof.len());
         stage
     }
 
@@ -110,8 +117,12 @@ impl L1 {
 
     /// Begin a run with a spend, the account's key and its record.
     fn note_open(&mut self, salt: u64, begun: &[u8]) -> TransactionResult {
+        self.open_with_op(note_out::OPEN, salt, begun)
+    }
+
+    fn open_with_op(&mut self, op: u8, salt: u64, begun: &[u8]) -> TransactionResult {
         let accounts = vec![AccountMeta::new(self.payer.pubkey(), true), ro(self.vault), rw(self.note_run(salt)), ro(Pubkey::default())];
-        self.send_in(&[self.ix(accounts, [&[note_out::OPEN][..], &salt.to_le_bytes(), begun].concat())], false, 1_400_000)
+        self.send_in(&[self.ix(accounts, [&[op][..], &salt.to_le_bytes(), begun].concat())], false, 1_400_000)
     }
 
     /// An item is in the transaction, or, when it has no room for it, in an account.
@@ -146,6 +157,34 @@ impl L1 {
     }
 }
 
+/// Start with an authenticated account in genesis. Prove and settle a batch funding its port.
+fn funded_port(chain: &mut Child, key: ShieldedKey, s: &Shielded, held: u64) -> (L1, Address, Address, Vec<u8>) {
+    let address = root_of(&NOTES);
+    let mut accounts: Vec<(Root, Account)> = chain.ledger.accounts().map(|(k, a)| (*k, a.clone())).collect();
+    accounts.push((address, step::account(&step::claims::vk_of(&VkDesc::Shielded(key)), &s.commitment())));
+    chain.ledger = StepLedger::genesis(accounts, &[]).unwrap();
+    let genesis = chain.ledger.clone();
+    // What the port has comes in by a batch that settles by its proof: the vault has the name of the instance and of the proof's key.
+    let mut b = chain.batch();
+    b.deposit(address, held).unwrap();
+    let (counts, programs) = room("small");
+    let (proof, last) = b.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis.commitment(), step_name(chain, &[digest]));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    let so = std::env::var_os("DSIG_SOLANA_SBF_SO").map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
+    l.svm.add_program(VERIFIER, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
+    l.deposit(held, at(&address));
+    let (key_there, words) = (l.seal(&proof, &programs), proof.words().unwrap());
+    let (check, _) = l.upload(&key_there, &words, 50);
+    l.check(&key_there, check, &words).unwrap();
+    l.tell(check, &[entry(address, held)], &[], &[digest]).unwrap();
+    let h = Header { inbox: 1, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
+    let record = last.escape(&address, wind_out::ONE_TIME).unwrap()[1..].to_vec();
+    (l, digest, dsig_solana_wire::ledger_run::bytes(&address), record)
+}
+
 /// Three owners have notes of lamports in a shielded account, one of them spent before the last settlement. The vault is frozen. The first owner leaves with her note,
 /// and nobody leaves by it again; the spent one is refused where its block has it; a proof for one recipient pays no other; and no more leaves than the account's port has.
 #[test]
@@ -175,30 +214,9 @@ fn notes_leave_the_frozen_vault() {
     let anchors: Vec<[u8; 32]> = older.chain(made.anchors().iter().copied()).collect();
     let s = Shielded::restore(key, inst, address, 0, &leaves, anchors.clone(), &[(spent, 2), ([0x99; 32], 5)], 5).unwrap();
 
-    let mut accounts: Vec<(Root, Account)> = chain.ledger.accounts().map(|(k, a)| (*k, a.clone())).collect();
-    accounts.push((address, step::account(&step::claims::vk_of(&VkDesc::Shielded(key)), &s.commitment())));
-    chain.ledger = StepLedger::genesis(accounts, &[]).unwrap();
-    let genesis = chain.ledger.clone();
-    // What the port has comes in by a batch that settles by its proof: the vault has the name of the instance and of the proof's key.
-    let mut b = chain.batch();
-    b.deposit(address, held).unwrap();
-    let (counts, programs) = room("small");
-    let (proof, last) = b.prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
-    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
-    let mut l = L1::open_with(&genesis.commitment(), step_name(&chain, &[digest]));
-    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
-    let so = std::env::var_os("DSIG_SOLANA_SBF_SO").map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
-    l.svm.add_program(VERIFIER, &std::fs::read(&so).unwrap_or_else(|e| panic!("{}: {e}", so.display()))).unwrap();
-    l.deposit(held, at(&address));
-    let (key_there, words) = (l.seal(&proof, &programs), proof.words().unwrap());
-    let (check, _) = l.upload(&key_there, &words, 50);
-    l.check(&key_there, check, &words).unwrap();
-    l.tell(check, &[entry(address, held)], &[], &[digest]).unwrap();
-    let h = Header { inbox: 1, ..header_of(&l, &genesis.commitment(), last.commitment(), &[]) };
-    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
+    let (mut l, digest, account, record) = funded_port(&mut chain, key, &s, held);
 
     // What each owner makes on its own device, and what anybody reads of the settled state.
-    let (account, record) = (dsig_solana_wire::ledger_run::bytes(&address), last.escape(&address, wind_out::ONE_TIME).unwrap()[1..].to_vec());
     let (bob, eve) = ([0xB0; 32], [0xE0; 32]);
     let prove = |o: &Owned, n: u64, seed: u8| {
         let t = std::time::Instant::now();
@@ -291,3 +309,72 @@ fn notes_leave_the_frozen_vault() {
 
 #[path = "frozen_rights.rs"]
 mod frozen_rights;
+
+/// Exercise OPEN_LEG in the Rust proof vault. The pending state is given here,
+/// so this tests withdrawal independently of the leg that creates the escrow.
+#[test]
+fn waiting_order_leaves_a_frozen_proof_vault_once() {
+    use panzk_zkvm::solana_squared::{
+        flow_curve::{FlowOrderSpec, FlowSide},
+        flow_keeper::{FlowClear, FlowLadder, FlowPayee, GRAINS, KeeperFillCap},
+        frozen_escape::leg_key,
+    };
+    let mut chain = step_ledger(solana_key(&L1::vault_address().to_bytes()));
+    let pool = [4; 4];
+    let key = ShieldedKey {
+        asset: USD, pool: step::wide(&pool), slack: [4096; 2], floor: 1_000, epoch_slots: 2,
+        out: Some(WayOut::by(VERIFIER.to_bytes(), TIER).for_legs()),
+    };
+    let owner = |n| owner_of(&[n; 32], &[n ^ 0xff; 32]);
+    let mut s = Shielded::new(key, chain.chain.instance(), root_of(&NOTES), 0);
+    let ladder = FlowLadder { base: 1_000, step: 100, size: 4_096 };
+    let spec = FlowOrderSpec { side: FlowSide::Sell, lot_qty: 2, limit_tick: 50 };
+    let collateral_per_lot = ladder.collateral(spec.side, spec.limit_tick).unwrap();
+    let cap = KeeperFillCap {
+        venue_id: dsig_solana_wire::ledger_run::bytes(&pool), spec, collateral_per_lot, amount: 2 * collateral_per_lot + 5,
+        owner: owner(12), salt: [10; 24],
+        to: FlowPayee { money_owner: owner(10), goods_owner: owner(11), salt: [72; 24] },
+    };
+    let escrow = cap.escrow(&note_asset(NATIVE), &note_asset(USD)).commitment();
+    let clear = FlowClear::new(&ladder, 60, 100, GRAINS).unwrap();
+    s.restore_pending([(escrow, clear), ([22; 32], clear)].into());
+    let (mut l, ledger_key, account, record) = funded_port(&mut chain, key, &s, 9_000_000);
+    let (bob, eve) = ([0xB0; 32], [0xE0; 32]);
+    let x = s.escape_leg(&cap, (&[10; 32], &[245; 32]), &bob, TIER, [8; 32]).unwrap();
+    assert_eq!(x.amount, 512 * 7_000);
+    let pieces = s.escape_items(&x).unwrap();
+    let marks = note_out::leg_ids(&H, &escrow);
+    let named = [&[1][..], &ledger_key, &chain.chain.shown(&World::default()).unwrap()].concat();
+    let opening = |to: &Address| [&named[..], to, &x.amount.to_le_bytes(), &escrow, &clear.to_bytes(), &s.key_shown(), &record].concat();
+    let (payload, digest) = leg_key();
+    let vk = l.seal_note_key(payload, digest);
+    let stage = l.stage_with_key(vk, 1, &x.proof, payload);
+    l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
+    assert!(says(&l.open_with_op(note_out::OPEN_LEG, 1, &opening(&bob)), "InvalidAccountData", &[]));
+    l.wind_out().unwrap();
+    assert!(no(&l.open_with_op(note_out::OPEN_LEG, 1, &opening(&bob)[named.len()..]), No::Ledger));
+    let read = |l: &mut L1, salt, to| {
+        let mut cu = units(l.open_with_op(note_out::OPEN_LEG, salt, &opening(&to)));
+        for piece in &pieces {
+            cu += units(l.note_item(salt, piece));
+        }
+        cu
+    };
+    read(&mut l, 2, eve);
+    assert!(no(&l.note_pay(2, &account, eve, &marks, stage), No::Receipt));
+    let cost = read(&mut l, 3, bob);
+    let to = Pubkey::new_from_array(bob);
+    let before = (l.svm.get_balance(&to).unwrap_or(0), l.svm.get_balance(&l.vault).unwrap());
+    let paid = units(l.note_pay(3, &account, bob, &marks, stage));
+    println!("frozen escrow, {cost} CU to read, {paid} CU to pay");
+    assert_eq!(l.svm.get_balance(&to), Some(before.0 + x.amount));
+    assert_eq!(l.svm.get_balance(&l.vault), Some(before.1 - x.amount));
+
+    // A fresh run, verified receipt and enough money left to pay again.
+    let again = l.stage_with_key(vk, 2, &x.proof, payload);
+    read(&mut l, 4, bob);
+    let r = l.note_pay(4, &account, bob, &marks, again);
+    assert!(says(&r, "InvalidSeeds", &[]), "{r:?}");
+    assert_eq!(l.svm.get_balance(&to), Some(before.0 + x.amount));
+    assert_eq!(l.svm.get_balance(&l.vault), Some(before.1 - x.amount));
+}
