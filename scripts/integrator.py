@@ -187,12 +187,12 @@ def sha(data):
     return hashlib.sha256(data if isinstance(data, bytes) else data.encode()).hexdigest()[:20]
 
 
-def file_sha(p, full=False):
+def file_sha(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
         while b := f.read(1 << 20):
             h.update(b)
-    return h.hexdigest() if full else h.hexdigest()[:20]
+    return h.hexdigest()[:20]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1637,73 +1637,6 @@ def to_away(*a):
         raise Lost(f"rsync {a[-1]}: {r.stderr.strip()[-200:]}")
 
 
-# Opt in on ONE worker with loop/gate-reuse.on. Its daily sweep also covers
-# the normal change-based skips. Removing the file restores the old policy.
-def sweep_start():
-    return int(time.time() // 86400) * 86400 if (LOOP / "gate-reuse.on").is_file() else 0
-
-
-# Only these exact libtest invocations. The first uses KAT zero and an embedded
-# descriptor, the second a fixed committee (salt 0xCAFE) and the t=4 circuit.
-# Review the test again before changing a source pin. No broad filters, sibling
-# timing tests, external entropy, native programs or runtime input directories.
-EXACT_GATES = {
-    "descriptors\tdsig-realcrypto\ttest:mldsa65_circuit\t-\tpublic_columns_at_the_ends_of_their_ranges\tlight\t-\t--exact":
-        ("tests/mldsa65_circuit.rs", "a63e78e0659df7c704a617d6488cfef20266b4f057946b6a92ed264ef470095e",
-         ("tests/kat/mldsa65.kat.txt", "descriptors/mldsa65_verify.dsig.cbor")),
-    "census\tdsig-agg\tlib\t-\tqrom_agg::tests::no_word_of_a_signer_in_an_anonymous_quorum_can_be_another\theavy\t-\t--exact":
-        ("src/qrom_agg.rs", "b024765088cd0e7fccc4c526fb9c80d898ace144700af460983b8ec5e0cd9f3e",
-         ("descriptors/qrom_anon_quorum_t4.slbc",)),
-}
-
-
-def exact_inputs(src, g):
-    """All fixture bytes, even those also embedded. Never infer equality from a timestamp or a path."""
-    if g["line"] not in EXACT_GATES or len(g["exes"]) != 1 or any(g.get(k) for k in ("request", "cmd", "older", "waits", "absent")):
-        return None
-    if g["filters"] != g["line"].split("\t")[4] or g["args"] != "--exact" or g["env"]:
-        return None
-    source, pin, fixtures = EXACT_GATES[g["line"]]
-    base = src / g["dir"]
-    try:
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        if not boot or file_sha(base / source, full=True) != pin:
-            return None
-        files = [file_sha(p, full=True) for p in [g["exes"][0], *(base / f for f in fixtures)]]
-    except OSError:
-        return None
-    return hashlib.sha256(json.dumps([socket.gethostname(), boot, ROLE, g["line"], g["dir"], pin, files]).encode()).hexdigest()
-
-
-def gate_due(g, old, c, sweep):
-    """Return (run, reason for carrying an earlier green). Pending work gets no new credit."""
-    if not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued"):
-        return True, ""
-    exact = sweep and not old.get("queued") and g["line"] in EXACT_GATES
-    if sweep and not old.get("queued"):
-        if not sweep <= old.get("ranat", 0) <= time.time() or old.get("line") != g["line"]:
-            return True, ""
-        if exact and (not g.get("exact") or g["exact"] != old.get("exact") or old.get("older")):
-            return True, ""
-    diff = changed(old["commit"], c)
-    if diff is None or g["target"] in READS_ALL_RUST and any(p.endswith(".rs") or p == "scripts/artifacts.tsv" for p in diff) or any(
-            under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff):
-        return True, ""
-    if sweep and len(S["artlog"]) >= 20000 and old["seq"] < S["artlog"][0][0]:
-        return True, ""  # some newer artifact changes may have fallen off the log
-    art = {p for n, p in S["artlog"] if n > old["seq"]}
-    sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])
-    if sb:
-        return True, ""
-    if exact:
-        # The sole extra exemption is a change elsewhere in the emitted
-        # artifacts of a dependency. Every fixture the test uses matched.
-        return False, "same binary, fixtures and exact arguments on the same boot"
-    if any(under(p, g["closure"]) for p in art):
-        return True, ""
-    return False, "unchanged executable or command and no tracked input change"
-
-
 def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", view=None, takes=None, at_once=None, on=None, tree=None):
     env = {"RUST_TEST_THREADS": str(at_once or threads), "RAYON_NUM_THREADS": str(threads), "DSIG_THREADS": str(threads),
            "CARGO_MANIFEST_DIR": str(src / g["dir"]), "CARGO_PKG_NAME": g["name"], "RUST_BACKTRACE": "1",
@@ -1753,17 +1686,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     p = re.search(r"panicked at ([^\n]+)\n([^\n]*)", text)
     if st != "green" and p:
         note += f" [{p[1].strip().removeprefix(str(src) + '/')} {p[2].strip()[:160]}]"
-    res = {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": whys(text, src) if st != "green" else []}
-    if st == "green" and g.get("exact") and not on:
-        # Check the files the runner actually saw, including the hard links
-        # in a slow queue. A changed snapshot cannot seed the next batch.
-        where = view.at / "src" if view else tree / "src" if tree else src
-        paths = [view.exe(x) for x in exes] if view else exes
-        if ran != {g["filters"]} or f"test {g['filters']} ... ok" not in text.splitlines():
-            res.update(status="no-test-matched", note="missing successful exact libtest result")
-        elif exact_inputs(where, g | {"exes": paths}) == g["exact"]:
-            res["exact"] = g["exact"]
-    return res
+    return {"status": st, "secs": s, "peak": pk, "log": str(lg), "note": note.strip(), "why": whys(text, src) if st != "green" else []}
 
 
 def lagging(g, res, behind):
@@ -2002,7 +1925,7 @@ def tried(x):
 
 def record(g, res, commit, batch, exesha, seq, begun=None):
     with LOCK:
-        if not g.get("request") and res["status"] in ("green", "red", "no-test-matched", *CUT):
+        if not g.get("request") and res["status"] in ("green", "red", *CUT):
             ends(g["id"], commit, res)
         old = S["gates"].get(g["id"], {})
         if begun and old.get("begun", 0) > begun:    # a later batch has judged it already
@@ -2131,12 +2054,6 @@ def aim(tip):
     return tip
 
 
-def main_sweep_due(batches, sweep):
-    # Record the sweep at selection time, so a previous day's batch
-    # that finished after midnight cannot suppress today's full pass.
-    return bool(sweep and not any(b.get("sweep") == sweep and not b.get("wide") for b in batches))
-
-
 def batch_loop():
     last, tested, first = S["batches"][-1]["commit"] if S["batches"] else None, None, True
     then = S["then"]                                 # what follows the last batch, over a restart too: three restarts in a row once cost the standalone workspaces their turn
@@ -2152,9 +2069,6 @@ def batch_loop():
             if (LIGHT_PART or GPU) and (LOOP / "emitted.json").exists():        # the relay brought the artifacts of the machine that emits
                 S["emitted"] = json.loads((LOOP / "emitted.json").read_text())
             tip, pick = pick, aim(pick)
-            sweep = sweep_start()
-            if main_sweep_due(S["batches"], sweep):
-                last = None  # take the daily pass even on quiet main with requests waiting
             reqs = list((LOOP / "requests").glob("*.json"))
             # While a batch's tests run, requests have builds of their own, and once more before the next batch, which needs what they build and
             # takes ten minutes more. Those that come then it takes with it, so that no number of them keeps main from being judged. (One for
@@ -2184,11 +2098,7 @@ def batch_loop():
             if then:
                 then.pop(0)
                 diff = changed(S["alone"], pick) if S["alone"] else None
-                prev = max((b["at"] for b in S["batches"] if b["id"].endswith("s")), default=0)
-                interval = RED_S if any(not_green(k) and x["line"].split("\t")[1].startswith("path:") for k, x in S["gates"].items()) else ALONE_S
-                daily = sweep and not any(b.get("sweep") == sweep and b["id"].endswith("s") for b in S["batches"])
-                moved = diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)
-                if (daily or time.time() - prev > interval and moved) and batch(pick, alone=True):
+                if time.time() - max((b["at"] for b in S["batches"] if b["id"].endswith("s")), default=0) > (RED_S if any(not_green(k) and x["line"].split("\t")[1].startswith("path:") for k, x in S["gates"].items()) else ALONE_S) and (diff is None or any(x.endswith((".rs", ".toml", ".lock")) for x in diff)) and batch(pick, alone=True):
                     S["alone"] = pick
                 continue
             if S["emitted"] and rev() != tested:
@@ -2199,7 +2109,7 @@ def batch_loop():
                 (LOOP / "pin").unlink()
             began = max((b["at"] for b in S["batches"] if not b.get("wide")), default=0)
             waits = not LIGHT_PART and not pinned and any(g.get("queued") for g in S["gates"].values()) and time.time() - began < WIDE_S
-            if not pinned and (waits or pick == last and (not LIGHT_PART or sweep)):
+            if not LIGHT_PART and not pinned and (waits or pick == last):
                 # Nothing new, or the heavy gates of the last batch still run: one feature set, the one longest without a build.
                 k = due_set()
                 at = whole(pick) if k else None
@@ -2356,7 +2266,7 @@ def batch_of(c, wide, asked, alone):
     t["build"] = time.time() - t0 - sum(t.values())
     # What has to run: gates whose executable changed, or whose data did (files in the crate's
     # directories that are not Rust or Lean, artifacts, SBF programs), or that never ran.
-    run, seq, shas, sweep = [], S["artseq"], {}, sweep_start()
+    run, seq, shas = [], S["artseq"], {}
     outputs = [o for j in art_jobs(src) for o in j["outputs"].split()] if behind else []
     moved = changed(arts, c) or [] if behind else []
     absent = [o for o in outputs if not (src / o).exists()]          # declared by this commit, and not emitted yet
@@ -2406,17 +2316,23 @@ def batch_of(c, wide, asked, alone):
                 shas[x] = file_sha(x)
         g["bins"] = sha("".join(shas[x] for x in g["exes"]))              # what the slow loop finds again in its hard links; `sha` has the Lean programs of the row too
         g["sha"] = sha("".join(shas[x] for x in used) + ("".join(oid(c, x) for x in g["closure"]) if g.get("cmd") else ""))
-        if sweep and g["line"] in EXACT_GATES and not (behind or swaps):
-            g["exact"] = exact_inputs(src, g)
         old = S["gates"].get(g["id"])
-        stale, reason = gate_due(g, old, c, sweep)
-        with LOCK:
-            if stale or old is not S["gates"].get(g["id"]):
-                run.append(g)
-            elif not old.get("queued") and old["status"] == "green":
+        # One that is not green runs again whatever changed: what was wrong may have been this loop or the machine.
+        stale = not old or old.get("exe") != g["sha"] or g.get("request") or old["status"] != "green" and not old.get("queued")
+        if not stale:
+            diff = changed(old["commit"], c)
+            stale = diff is None or g["target"] in READS_ALL_RUST and any(p.endswith(".rs") or p == "scripts/artifacts.tsv" for p in diff) or any(under(p, g["closure"]) and (g.get("cmd") or not re.search(r"\.(rs|lean|md)$|Cargo\.toml$", p)) for p in diff)
+        if not stale:
+            art = {p for n, p in S["artlog"] if n > old["seq"]}
+            sb = any(p.startswith("sbf:") for p in art) and any(re.search(r'[A-Z]_SO\b', Path(x).read_text(errors="replace")) for x in g["sources"])
+            stale = sb or any(under(p, g["closure"]) for p in art)
+        if stale:
+            run.append(g)
+        elif not old.get("queued"):
+            with LOCK:
                 old["commit"], old["seq"], old["older"] = c, seq, g["older"]
-                old["skipped"] = f"{reason} (last run {old.get('batch', '?')})"
-                vouch(old, g, c, seq)
+                if old["status"] == "green":
+                    vouch(old, g, c, seq)
     slow = [g for g in run if (not LIGHT_PART or g["target"] == "browser" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
@@ -2489,9 +2405,7 @@ def batch_of(c, wide, asked, alone):
     def queue_up(gs):
         """Of gates whose turn did not come, those that are not green, to the slow loop. On 2026-12-24 twenty-two that a repaired crate had kept from
         compiling were built in six batches in a row, and stood as not compiled for three hours."""
-        # A daily run still due must survive a batch cutoff even on quiet main.
-        bad = [g for g in gs if S["gates"].get(g["id"], {}).get("status") != "green"
-               or S["gates"][g["id"]].get("ranat", 0) < sweep]
+        bad = [g for g in gs if S["gates"].get(g["id"], {}).get("status") != "green"]
         if bad:
             keep_tree(f"{bid}-{c[:9]}", view)
         with LOCK:
@@ -2556,7 +2470,7 @@ def batch_of(c, wide, asked, alone):
         t["tests"] = time.time() - t0 - sum(t.values())
         with LOCK:
             S["batches"] = (S["batches"] + [{"id": bid, "commit": c, "arts": arts, "at": time.time(), "secs": round(time.time() - t0),
-                                             "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or alone, "sweep": sweep, "dropped": dropped[0],
+                                             "stages": {k: round(v) for k, v in t.items()}, "ran": len(light), "runs": len(work), "slow": len(slow), "wide": wide or alone, "dropped": dropped[0],
                                              "red": sum(1 for g in light if S["gates"].get(g["id"], {}).get("status") not in ("green", None)),
                                              "swaps": [[p, g_, n] for (p, g_), n in swaps.items()], "dir": str(d)}])[-300:]
         log(f"batch {bid} {c[:9]}: {round(time.time() - t0)}s {t} light {len(light)} slow {len(slow)} swaps {len(swaps)}")
@@ -2618,7 +2532,7 @@ def queue(g, c, bid, seq, behind=None, view=None):
         for x in (view.at / "sbf" if view else SBF / "current").glob("*.so"):
             os.link(x, HEAVY_BINS / own / "sbf" / x.name)
         (HEAVY_BINS / own / "tree").write_text(f"{bid}-{c[:9]}")
-    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins", "exact")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
+    return {"tree": f"{bid}-{c[:9]}"} | {k: g[k] for k in ("exes", "sha", "dir", "name", "env", "filters", "args", "lane", "line", "id")} | {k: g.get(k, "") for k in ("crate", "target", "cmd", "bins")} | {"commit": c, "batch": bid, "seq": seq, "own": own, "behind": behind, "waits": g.get("waits", []), "absent": g.get("absent", []), "older": g.get("older", "")}
 
 
 def may_name(rq, f):
@@ -3019,9 +2933,6 @@ def render(states):
     for x in g.values():
         cnt[x["status"]] = cnt.get(x["status"], 0) + 1
     o.append(f"Gates: {len(g)}; " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())) + f"; {sum(1 for x in g.values() if x.get('queued'))} waiting in the slow loops.")
-    skipped = sum(bool(x.get("skipped")) and not x.get("queued") for x in g.values())
-    if skipped:
-        o.append(f"{skipped} gates skipped on unchanged inputs. See verdict-detail.txt for each reason and last run.")
     ages = sorted((time.time() - x["sure"][1]) / 60 for x in g.values() if x["status"] == "green" and x.get("sure"))
     o.append(f"Of the green ones {len(ages)} are known to be green with the artifacts of their own commit" + (f", half of them seen so in the last {ages[len(ages) // 2]:.0f} minutes, nine in ten in {ages[len(ages) * 9 // 10]:.0f}" if ages else "")
              + f"; {cnt.get('green', 0) - len(ages)} are green so far in part on older ones, until the emission of a commit they ran at is here.")
@@ -3079,10 +2990,9 @@ def render(states):
         n = repo_git("rev-list", "--count", f"{old['commit']}..{tip}").strip() if tip and old.get("commit") else ""
         o.insert(1, f"The oldest result that is not green is {(time.time() - old['ranat']) / 60:.0f} minutes old and {n or '?'} commits behind main: {old['status']}, {' '.join(f for f in old['line'].split(chr(9))[:5] if f != '-')[:120]}"
                  + f", on {old['host']}{', waiting in its slow loop' if old.get('queued') else ''}. {sum(time.time() - x.get('ranat', 0) > 3600 for x in red)} of {len(red)} are older than an hour.")
-    det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate\tdecision"]
+    det = ["status\tcommit\tran on older\tsecs\tpeak MiB\tslow\thost\tgate"]
     for x in sorted(g.values(), key=lambda x: -x["secs"]):
-        decision = "queued" if x.get("queued") else "skipped: " + x["skipped"] if x.get("skipped") else "-"
-        det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x.get('older') or '-'}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")) + "\t" + decision)
+        det.append(f"{x['status']}\t{str(x['commit'])[:9]}\t{x.get('older') or '-'}\t{x['secs']}\t{x['peak']}\t{'slow' if x.get('slow') else ''}\t{x['host']}\t" + " ".join(x["line"].split("\t")))
     return "\n".join(o) + "\n", "\n".join(det) + "\n"
 
 
