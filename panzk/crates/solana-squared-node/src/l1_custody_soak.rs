@@ -21,7 +21,6 @@ use panzk_zkvm::solana_squared::{
     slot_encrypt::{L1EpochPublicKey, combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope},
     step::{self, Batch, Ledger, short},
 };
-use solana_signer::Signer as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -135,6 +134,18 @@ fn last_batch(pins: &Pins) -> Frozen {
     Frozen { notes, note, sell, state: bytes(&last.root()), opening }
 }
 
+/// A closed account returns all its lamports. The transaction fee is separate,
+/// including when the refund address is also the fee payer.
+#[track_caller]
+fn refunded(l: &InMemoryLiteSvmL1, at: Pubkey, to: Pubkey, close: impl FnOnce() -> Result<u64, String>) {
+    let rent = l.account(&at).unwrap().unwrap().lamports;
+    let net = || l.balance(to.as_array()).unwrap() + l.rpc.fees_paid(&to);
+    let before = net();
+    close().unwrap();
+    assert!(l.account(&at).unwrap().is_none(), "account {at} still open");
+    assert_eq!(net(), before + rent, "refund of {at} to {to}");
+}
+
 fn take(l: &InMemoryLiteSvmL1, f: &Frozen, pins: &Pins, item: EscapeItem, salt: u64) {
     let payer = l.payer().unwrap();
     let run = Pubkey::find_program_address(&[frozen::RUN_SEED, payer.pubkey().as_ref(), &salt.to_le_bytes()], &ESCAPE.into()).0;
@@ -156,7 +167,11 @@ fn take(l: &InMemoryLiteSvmL1, f: &Frozen, pins: &Pins, item: EscapeItem, salt: 
             l.with_written(&piece, |at| send(vec![signer(payer), rw(run), ro(at)], data)).unwrap();
         }
     }
-    send(vec![signer(payer), rw(run), ro(pins.verifier.into()), rw(stage)], vec![frozen::CERTIFY]).unwrap();
+    // CERTIFY reads the receipt via OP_FINALIZE_EPHEMERAL_CLOSE, returning
+    // the checked stage's rent to its writer in this same transaction.
+    refunded(l, stage, payer.pubkey(), || {
+        send(vec![signer(payer), rw(run), ro(pins.verifier.into()), rw(stage)], vec![frozen::CERTIFY])
+    });
     let receipt = l.account(&run).unwrap().unwrap();
     assert_eq!(receipt.owner, ESCAPE);
     assert_eq!(receipt.data[..vault::VERIFIED_RECEIPT_V3_MIN_LEN],
@@ -166,7 +181,7 @@ fn take(l: &InMemoryLiteSvmL1, f: &Frozen, pins: &Pins, item: EscapeItem, salt: 
     assert!(l.escape_frozen(run.to_bytes(), None).is_err());
     assert_eq!(l.balance(&item.to).unwrap() - before, item.amount);
     assert_eq!(l.head().unwrap().reserve, h.reserve - item.amount);
-    send(vec![signer(payer), rw(run), rw(payer.pubkey())], vec![frozen::CLOSE]).unwrap();
+    refunded(l, run, payer.pubkey(), || send(vec![signer(payer), rw(run), rw(payer.pubkey())], vec![frozen::CLOSE]));
 }
 
 fn envelope(l: &InMemoryLiteSvmL1, pk: &L1EpochPublicKey, seats: &mut [L1EpochSeatShare], msg: &[u8], nonce: u8) -> Vec<u8> {
@@ -289,8 +304,10 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let terms = Terms { fee: Rate { parts: 30, cap: 10_000 }, transfer: Rate { parts: 0, cap: 0 } };
     let asks = [false, true].map(|sell| Ask { sell, amount: u64_at(&opened, 8 * sell as usize).unwrap(), least: 1 });
     let (out, _) = fission::run(&PoolKey { terms, asset: TOKEN_ID }, &pool, &asks).unwrap();
-    assert_eq!(out.paid.len(), 2);
-    assert!(out.paid.iter().all(|paid| *paid > 0));
+    // Buy with 1,994,000 after the 6,000 fee. Selling 2,000 into the
+    // resulting reserves pays 2,179,026 less 6,538 (30 bps, rounded up).
+    assert_eq!(out.paid, [1_813, 2_172_488]);
+    assert_eq!(out.after, Pool { lamports: 19_814_974, tokens: 20_187, fees: 12_538, withheld: 0 });
     let [sol, spl] = out.after.holds();
     assert_eq!((sol + out.paid[1], spl + out.paid[0]), (22_000_000, 22_000));
 
@@ -327,14 +344,17 @@ fn exchange_conviction_handover_halt_and_wind_out() {
         let proof = l.prove_decider_settlement(&frame, &circuit, &witness).unwrap();
         let receipt = l.verify_external(&proof, vault::VERIFIED_RECEIPT_V3_MIN_LEN, false).unwrap();
         if to == 5 {
-            user.execute_action(&L1Action::SettlePending).unwrap();
+            assert!(user.execute_action(&L1Action::SettlePending).unwrap() > 0);
         } else {
             l.settle_receipt(receipt, &frame).unwrap();
         }
+        let settled = l.head().unwrap();
         assert!(l.settle_receipt(receipt, &frame).is_err());
-        l.close_receipt(receipt).unwrap();
+        assert_eq!(l.head().unwrap(), settled);
+        refunded(&l, receipt.into(), l.payer().unwrap().pubkey(), || l.close_receipt(receipt));
         for i in before.consumed..to {
-            l.close_consumed(i).unwrap();
+            let refund = l.inbox_record(i).unwrap().refund;
+            refunded(&l, l.record(INBOX, i), refund.into(), || l.close_consumed(i));
         }
         let after = l.head().unwrap();
         assert_eq!((after.batch, after.consumed, after.state), (before.batch + 1, to, post));
@@ -428,6 +448,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     assert_eq!(count(&tramp, vault::TRAMPOLINE_OP), 1);
     assert_eq!(count(&m.custody.as_ref().unwrap().stake, vault::OP_STAKE_SLASH_EQUIVOCATION), 1);
     assert_eq!(count(&ESCAPE, frozen::CERTIFY), 2);
+    assert_eq!(count(&ESCAPE, frozen::CLOSE), 2);
     let spent = l.rpc.spent(&l.program_id);
     let calls = |op| spent.iter().flat_map(|t| &t.ops).filter(|(code, _)| *code == op).count();
     assert_eq!(calls(vault::OP_SETTLE), 3);
