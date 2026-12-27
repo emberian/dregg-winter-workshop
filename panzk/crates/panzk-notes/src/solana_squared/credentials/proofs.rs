@@ -209,6 +209,20 @@ impl Innocence {
     /// somebody holds innocent notes, and not which. The answer is the first note's name under `scope`: the same note has the same
     /// name there again, and another one under any other scope.
     pub fn check_held(&self, depth: usize, sets: &Sets, scope: &Hash, anchor: &Hash, memo: &Hash, profile: BinZkProfile) -> Result<Hash, Refused> {
+        self.check_held_mode(depth, sets, scope, anchor, memo, PoiMode::Both, profile)
+    }
+
+    /// [`Self::check_held`] enforcing an explicit [`PoiMode`] (`CleanInclusion`, `BadGapExclusion`, or `Both`).
+    pub fn check_held_mode(
+        &self,
+        depth: usize,
+        sets: &Sets,
+        scope: &Hash,
+        anchor: &Hash,
+        memo: &Hash,
+        mode: PoiMode,
+        profile: BinZkProfile,
+    ) -> Result<Hash, Refused> {
         let (o, no) = (&self.ownership, Refused::Innocence);
         if o.pool_scope != *scope || o.pool_root != *anchor {
             return Err(no("it is of another spend"));
@@ -227,7 +241,7 @@ impl Innocence {
                 poi_link_commit: link,
                 clean_assoc_root: sets.clean_root,
                 bad_gap_root: sets.bad_gap_root,
-                mode: PoiMode::Both,
+                mode,
             };
             if *st != asked {
                 return Err(no("it is by other sets than the venue's are now"));
@@ -242,14 +256,31 @@ impl Innocence {
     pub fn prove(
         spending: &Spending, seed: [u8; 32], clean: &CleanAssociationTree, bad: &BadDepositGapTree, port: &Hash, profile: BinZkProfile, entropy: [u8; 32],
     ) -> Result<Self, String> {
-        Self::prove_held(spending, spending.second_input(seed), clean, bad, port, profile, entropy)
+        Self::prove_mode(spending, seed, clean, bad, port, PoiMode::Both, profile, entropy)
+    }
+
+    /// [`Self::prove`] with an explicit [`PoiMode`] (`CleanInclusion`, `BadGapExclusion`, or `Both`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_mode(
+        spending: &Spending, seed: [u8; 32], clean: &CleanAssociationTree, bad: &BadDepositGapTree, port: &Hash, mode: PoiMode, profile: BinZkProfile, entropy: [u8; 32],
+    ) -> Result<Self, String> {
+        Self::prove_held_mode(spending, spending.second_input(seed), clean, bad, port, mode, profile, entropy)
     }
 
     /// [`Self::prove`] with the second input given: for a note that is held and not spent, `spending` is of the note under the
     /// reader's scope, and the second input is any key, guard and empty note of theirs (ignored when `spending.second` is `Some`).
     pub fn prove_held(
-        spending: &Spending, (key, guard, empty): (Hash, Hash, DrgPool5Note), clean: &CleanAssociationTree, bad: &BadDepositGapTree, port: &Hash,
+        spending: &Spending, second: (Hash, Hash, DrgPool5Note), clean: &CleanAssociationTree, bad: &BadDepositGapTree, port: &Hash,
         profile: BinZkProfile, entropy: [u8; 32],
+    ) -> Result<Self, String> {
+        Self::prove_held_mode(spending, second, clean, bad, port, PoiMode::Both, profile, entropy)
+    }
+
+    /// [`Self::prove_held`] with an explicit [`PoiMode`] (`CleanInclusion`, `BadGapExclusion`, or `Both`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_held_mode(
+        spending: &Spending, (key, guard, empty): (Hash, Hash, DrgPool5Note), clean: &CleanAssociationTree, bad: &BadDepositGapTree, port: &Hash,
+        mode: PoiMode, profile: BinZkProfile, entropy: [u8; 32],
     ) -> Result<Self, String> {
         let (owned, depth) = (&spending.owned, clean.depth());
         if bad.depth() != depth {
@@ -305,15 +336,23 @@ impl Innocence {
             prove_slab_circuit(ownership_circuit(), &ownership.public_words(), &trace, &[OWNERSHIP, &binding[..]].concat(), profile, Destination::Offchain, &mut rng)
                 .map_err(|e| format!("the ownership proof: {e:?}"))?;
         let real_poi = |at: u32, cm: Hash, bus_salt: Hash| -> Result<Pool5PoiWitness, String> {
-            let (assoc_leaf_idx, clean_path) = clean.inclusion_proof(at.into(), cm).map_err(|_| "The note is not in the venue's clean set.")?;
-            let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = bad.exclusion_proof(at.into()).map_err(|_| "The note is in the venue's bad set.")?;
+            let (assoc_leaf_idx, clean_path) = if mode.requires_clean() {
+                clean.inclusion_proof(at.into(), cm).map_err(|_| "The note is not in the venue's clean set.")?
+            } else {
+                (0u64, vec![nothing; depth])
+            };
+            let (bad_gap_lo, bad_gap_hi, gap_slot_idx, gap_path) = if mode.requires_gap() {
+                bad.exclusion_proof(at.into()).map_err(|_| "The note is in the venue's bad set.")?
+            } else {
+                (0u64, u64::MAX, 0u64, vec![nothing; depth])
+            };
             Ok(Pool5PoiWitness {
                 depth,
                 pool_scope: spending.scope,
                 bus_schema: POOL5_POI_BUS_SCHEMA_V1,
                 clean_assoc_root: clean.root(),
                 bad_gap_root: bad.root(),
-                mode: PoiMode::Both,
+                mode,
                 is_dummy: false,
                 note_cm: cm,
                 deposit_leaf_idx: at.into(),
@@ -329,7 +368,7 @@ impl Innocence {
         let poi0 = real_poi(spending.at, cm0, salt0)?;
         let poi1 = match &spending.second {
             Some(sec) => real_poi(sec.at, sec.owned.note.commitment(), salt1)?,
-            None => Pool5PoiWitness::dummy_for_joinsplit(depth, spending.scope, clean.root(), bad.root(), PoiMode::Both, empty.commitment(), 0, salt1),
+            None => Pool5PoiWitness::dummy_for_joinsplit(depth, spending.scope, clean.root(), bad.root(), mode, empty.commitment(), 0, salt1),
         };
         let prove = |w: &Pool5PoiWitness, e: Hash| prove_poi_uniform(w, profile, e).map_err(|e| format!("the association proof: {e:?}"));
         let association = [prove(&poi0, e0)?, prove(&poi1, e1)?];
@@ -474,6 +513,17 @@ fn ownership_bytes(o: &Pool5JoinSplitPublic) -> Vec<u8> {
     out
 }
 
+const POI_MODE_MAGIC: &[u8; 5] = b"SQPM1";
+
+pub fn poi_mode_of(m: u8) -> Option<PoiMode> {
+    match m {
+        0 => Some(PoiMode::CleanInclusion),
+        1 => Some(PoiMode::BadGapExclusion),
+        2 => Some(PoiMode::Both),
+        _ => None,
+    }
+}
+
 impl Innocence {
     fn put(&self, out: &mut Vec<u8>) {
         out.extend(ownership_bytes(&self.ownership));
@@ -484,7 +534,7 @@ impl Innocence {
         }
     }
 
-    fn read(b: &mut &[u8]) -> Option<Self> {
+    fn read_mode(b: &mut &[u8], mode: PoiMode) -> Option<Self> {
         let ownership = Pool5JoinSplitPublic {
             pool_root: take_hash(b)?,
             pool_scope: take_hash(b)?,
@@ -507,7 +557,7 @@ impl Innocence {
                 poi_link_commit: link,
                 clean_assoc_root: take_hash(b)?,
                 bad_gap_root: take_hash(b)?,
-                mode: PoiMode::Both,
+                mode,
             };
             Some((st, SlabCircuitProof::from_bytes(take_blob(b)?)?))
         };
@@ -515,16 +565,32 @@ impl Innocence {
         Some(Innocence { ownership, ownership_proof, association })
     }
 
+    fn read(b: &mut &[u8]) -> Option<Self> {
+        Self::read_mode(b, PoiMode::Both)
+    }
+
     /// The ownership statement and proof, and each association statement's roots and proof. The rest of those statements is the
-    /// receiver's.
+    /// receiver's. Legacy `PoiMode::Both` keeps exact byte layout; non-`Both` modes carry a `SQPM1` mode prefix.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
+        let mode = self.association[0].0.mode;
+        if mode != PoiMode::Both || self.association[1].0.mode != PoiMode::Both {
+            out.extend_from_slice(POI_MODE_MAGIC);
+            out.push(mode.as_u64() as u8);
+        }
         self.put(&mut out);
         out
     }
 
     pub fn from_bytes(mut b: &[u8]) -> Option<Self> {
-        let i = Self::read(&mut b)?;
+        let mode = if let Some(rest) = b.strip_prefix(POI_MODE_MAGIC) {
+            let (&m, tail) = rest.split_first()?;
+            b = tail;
+            poi_mode_of(m)?
+        } else {
+            PoiMode::Both
+        };
+        let i = Self::read_mode(&mut b, mode)?;
         b.is_empty().then_some(i)
     }
 }

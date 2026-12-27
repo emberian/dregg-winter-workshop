@@ -152,9 +152,11 @@ pub mod scoring_dealer;
 pub mod self_upgrade;
 pub mod shielded_amm;
 pub mod windowed_tachygrams;
+pub use panzk_notes::solana_squared::shielded_audit;
 pub use panzk_notes::solana_squared::shielded_consolidate;
 pub mod shielded_dispatch;
 pub use panzk_notes::solana_squared::shielded_note;
+pub use panzk_notes::solana_squared::shielded_payword;
 pub use panzk_notes::solana_squared::shielded_spend;
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod simulator;

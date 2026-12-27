@@ -87,6 +87,7 @@ pub use super::shielded_note::{
     CIRCUITS, CLEAR_KEY_SBF, CONSOLIDATE_CIRCUIT, ConsolidateInput, ConsolidateJob, Consolidating, FLOW_KEY_SBF, Hash, MASP_ASSET, NoteRecord, Offer, Owned, Rate, SPEND_KEY_SBF, SecondInput, ShieldedKey, Spending, WayOut, bytes, note_asset, owner_of, pay_to, receive, scope, shield_salt, words,
 };
 pub use super::shielded_consolidate::{Consolidation, consolidate_circuit};
+pub use super::shielded_payword::{PayWordSettlement, payword_binding, payword_circuit};
 pub use super::shielded_spend::{Proven, Spend, l1_spend_key, spend_circuit, tier};
 use super::step::{LIMIT, Ledger, Root, short, tx_of, wide};
 use super::tape::Tape;
@@ -158,7 +159,7 @@ impl Frontier {
     }
 
     /// How many notes, and the full nodes left of the next one.
-    pub(super) fn shape(&self) -> (u32, Vec<u8>) {
+    pub(crate) fn shape(&self) -> (u32, Vec<u8>) {
         (self.next, (0..POOL5_QUAD_DEPTH).flat_map(|l| self.left[l][..self.digit(l)].concat()).collect())
     }
 
@@ -245,7 +246,7 @@ impl View {
         super::shielded_note::pending_growing(&self.flow_pending_base(), &self.pending_leaves())
     }
 
-    pub(super) fn pending_leaves(&self) -> Vec<Digest> {
+    pub(crate) fn pending_leaves(&self) -> Vec<Digest> {
         self.pending.iter().map(|(cm, clear)| super::shielded_note::pending_leaf(cm, &clear.to_bytes())).collect()
     }
 
@@ -1742,6 +1743,9 @@ pub enum Op {
     Renew { spend: Box<Spend>, salt: Root },
     /// Merge 2 to 8 notes of the same asset into 1 fresh standard note of this account (`Pool5Consolidate`). Nothing moves.
     Consolidate { consolidation: Box<Consolidation>, salt: Root },
+    /// Settle (`settle_mode = 0`) or unilaterally refund after expiry (`settle_mode = 1`) a `DRGPAYW/v1`
+    /// shielded PayWord streaming channel note into payee proceeds and/or payer refund notes. Nothing moves.
+    PayWordSettle { settlement: Box<PayWordSettlement>, salt: Root },
 }
 
 /// Chosen by the verifier, never inferred from the prover's wire format.
@@ -1773,6 +1777,7 @@ impl Op {
             Op::FlowSelfSettle(s) => (vec![], s.notes.to_vec()),
             Op::Exit { spend, .. } | Op::Pay { spend, .. } | Op::Renew { spend, .. } => (spend.nullifiers.to_vec(), spend.made.to_vec()),
             Op::Consolidate { consolidation, .. } => (consolidation.active_nullifiers(), vec![consolidation.out_cm]),
+            Op::PayWordSettle { settlement, .. } => (vec![settlement.nullifier], settlement.output_commitments()),
         }
     }
 
@@ -2112,6 +2117,18 @@ impl Op {
                 view.add([consolidation.out_cm])?;
                 vec![]
             }
+            Op::PayWordSettle { settlement, salt } => {
+                if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, salt) {
+                    return Err("the transaction does something else".into());
+                }
+                if !view.anchors.contains(&settlement.anchor) {
+                    return Err("a PayWord settlement under a root the account does not keep".into());
+                }
+                settlement.check_at(scope, &payword_binding(scope), st.slot, profile, key.on_l1())?;
+                view.spend(&[settlement.nullifier], routed)?;
+                view.add(settlement.output_commitments())?;
+                [0, 0]
+            }
         };
         view.close();
         Ok(moved)
@@ -2329,6 +2346,9 @@ impl ShieldedLeg {
             }
             Op::Consolidate { .. } => {
                 return Err("a consolidation, which L1 does not follow".into());
+            }
+            Op::PayWordSettle { .. } => {
+                return Err("a PayWord settlement uses ClosingBook lane 18 on L1".into());
             }
         }
         let extra = if matches!(&self.op, Op::FlowSelfSettle(_)) {
@@ -3250,6 +3270,17 @@ impl Shielded {
         self.made(Op::Consolidate { consolidation: Box::new(consolidation), salt }, [0, 0], slot)
     }
 
+    /// Settle (`settle_mode = 0`) or unilaterally refund after expiry (`settle_mode = 1`) a `DRGPAYW/v1`
+    /// shielded PayWord channel note at `slot`.
+    pub fn payword_settled(&self, settlement: PayWordSettlement, salt: Root, slot: u64) -> Result<Made, String> {
+        let scope = self.scope();
+        settlement
+            .statement(&scope, &payword_binding(&scope))
+            .check_onchain_invariants(slot)
+            .map_err(|e| format!("a PayWord settlement violates slot or mode invariants: {e:?}"))?;
+        self.made(Op::PayWordSettle { settlement: Box::new(settlement), salt }, [0, 0], slot)
+    }
+
     /// Spend `owned` to the address `to` above, in the transaction of this account alone with the salt `salt`, at `slot`.
     #[allow(clippy::too_many_arguments)]
     pub fn exit(
@@ -3429,6 +3460,9 @@ pub fn proof_bytes(op: &Op) -> BTreeMap<&'static str, usize> {
         }
         Op::Consolidate { consolidation, .. } => {
             m.insert("consolidation", consolidation.proof.byte_len());
+        }
+        Op::PayWordSettle { settlement, .. } => {
+            m.insert("payword_settlement", settlement.proof.byte_len());
         }
         Op::Flow(f) => {
             m.insert("spends", f.orders.iter().chain(&f.waiting).map(|o| o.spend.proof.byte_len()).sum());
@@ -4139,7 +4173,7 @@ mod tests {
         let tx = match &m.leg.op {
             Op::Shield { notes, nonce, opening } => tx_of(&shield_salt(notes, *nonce), &opening.exits, opening.keys.iter().copied()),
             Op::Exit { to, lamports, salt, .. } => tx_of(salt, &[Crossing::value(*to, *lamports)], [NOTES].into_iter()),
-            Op::Renew { salt, .. } | Op::Consolidate { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
+            Op::Renew { salt, .. } | Op::Consolidate { salt, .. } | Op::PayWordSettle { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
             Op::Pay { salt, opening, .. } => tx_of(salt, &opening.exits, opening.keys.iter().copied()),
             Op::FlowSelfSettle(s) => tx_of(&s.salt, &[], [NOTES].into_iter()),
             _ => [6; 4],

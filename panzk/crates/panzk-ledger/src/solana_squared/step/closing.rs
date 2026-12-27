@@ -31,6 +31,7 @@ pub mod directory;
 pub mod credential_door;
 pub mod cpi;
 pub mod masp;
+pub mod payword;
 
 use dsig_binfield::{BinZkProfile, Destination};
 

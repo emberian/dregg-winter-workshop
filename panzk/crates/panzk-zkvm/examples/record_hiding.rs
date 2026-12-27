@@ -2,7 +2,7 @@
 //! Registration needs only the pinned circuit and the context byte count.
 //! `record_hiding DIR pool5|credential|PATH.slbc|PATH.slcl CONTEXT_BYTES`
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use panzk_zkvm::solana_squared::{shielded_spend::spend_circuit, step::last_wire::hiding};
+use panzk_zkvm::solana_squared::{shielded_payword::payword_circuit, shielded_spend::spend_circuit, step::last_wire::hiding};
 use std::path::PathBuf;
 
 fn main() {
@@ -14,6 +14,7 @@ fn main() {
     let loaded;
     let circuit = match name.as_str() {
         "pool5" => spend_circuit(),
+        "payword" => payword_circuit(),
         "credential" => {
             loaded = LoadedSlabCircuit::from_slbc_bytes(include_bytes!("../descriptors/uniform_blind_vc_c5_r5_h2.slbc")).unwrap();
             &loaded

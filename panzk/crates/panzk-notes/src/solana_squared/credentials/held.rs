@@ -165,6 +165,8 @@ pub struct HeldNotes {
     pub notes: Vec<Job>,
     /// Whole-note openings proved against their singleton `(leaf_index, commitment)` depth-2 association tree.
     pub opened: Vec<Job>,
+    /// Proof-of-Innocence mode: `0` = CleanInclusion, `1` = BadGapExclusion, `2` = Both (default).
+    pub mode: u8,
 }
 
 /// What a reader who has an innocence of a held note has its proofs checked by (`Innocence::check_held`). Nothing in it is secret.
@@ -180,6 +182,8 @@ pub struct HeldCheck {
     pub name: Hash,
     /// `Innocence::to_bytes`.
     pub innocence: Vec<u8>,
+    /// Proof-of-Innocence mode: `0` = CleanInclusion, `1` = BadGapExclusion, `2` = Both (default).
+    pub mode: u8,
 }
 
 /// The most items of an association set: those of a tree of depth 12.
@@ -383,12 +387,20 @@ impl GatedMerge {
 
 impl HeldNotes {
     pub const TAG: &'static [u8; 8] = b"SSQHELD2";
+    pub const TAG_MODE: &'static [u8; 8] = b"SSQHELD3";
     /// The most notes of one job.
     pub const MOST: usize = 64;
 
     pub fn to_bytes(&self) -> Option<Zeroizing<Vec<u8>>> {
+        if self.mode > 2 {
+            return None;
+        }
         let total = self.notes.len() + self.opened.len();
-        let mut w = writer(Self::TAG, ROOM + self.sets.room() + (4 + (4 << 10)) * total + 4);
+        let tag = if self.mode == 2 { Self::TAG } else { Self::TAG_MODE };
+        let mut w = writer(tag, ROOM + self.sets.room() + (4 + (4 << 10)) * total + 8);
+        if self.mode != 2 {
+            w.u8(self.mode);
+        }
         w.raw(&self.memo);
         put_sets(&mut w, &self.sets);
         w.u32(self.notes.len() as u32);
@@ -399,20 +411,34 @@ impl HeldNotes {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, WireError> {
-        let mut r = reader(Self::TAG, b)?;
+        let (mode, mut r) = if let Some(rest) = b.strip_prefix(Self::TAG_MODE) {
+            let mut r = WireReader::new(rest)?;
+            let m = r.u8()?;
+            if m > 2 {
+                return Err(WireError::Invalid("a PoI mode"));
+            }
+            (m, r)
+        } else {
+            (2u8, reader(Self::TAG, b)?)
+        };
         let (memo, sets) = (r.arr()?, get_sets(&mut r)?);
         let notes: Vec<Job> = (0..r.count(1 << 10, Self::MOST)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
         let left = Self::MOST.saturating_sub(notes.len());
         let opened: Vec<Job> = (0..r.count(1 << 10, left)?).map(|_| get_job(&mut r)).collect::<Result<_, _>>()?;
-        r.end().map(|()| HeldNotes { memo, sets, notes, opened })
+        r.end().map(|()| HeldNotes { memo, sets, notes, opened, mode })
     }
 }
 
 impl HeldCheck {
     pub const TAG: &'static [u8; 8] = b"SSQCHCK1";
+    pub const TAG_MODE: &'static [u8; 8] = b"SSQCHCK2";
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = writer(Self::TAG, ROOM + self.innocence.len());
+        let tag = if self.mode == 2 { Self::TAG } else { Self::TAG_MODE };
+        let mut w = writer(tag, ROOM + self.innocence.len() + 1);
+        if self.mode != 2 {
+            w.u8(self.mode);
+        }
         put_profile(&mut w, self.profile);
         w.usize(self.depth);
         [self.sets.clean_root, self.sets.bad_gap_root, self.scope, self.anchor, self.memo, self.name].iter().for_each(|h| w.raw(h));
@@ -421,10 +447,19 @@ impl HeldCheck {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, WireError> {
-        let mut r = reader(Self::TAG, b)?;
+        let (mode, mut r) = if let Some(rest) = b.strip_prefix(Self::TAG_MODE) {
+            let mut r = WireReader::new(rest)?;
+            let m = r.u8()?;
+            if m > 2 {
+                return Err(WireError::Invalid("a PoI mode"));
+            }
+            (m, r)
+        } else {
+            (2u8, reader(Self::TAG, b)?)
+        };
         let (profile, depth) = (get_profile(&mut r)?, r.usize()?);
         let sets = Sets { clean_root: r.arr()?, bad_gap_root: r.arr()? };
-        let c = HeldCheck { profile, depth, sets, scope: r.arr()?, anchor: r.arr()?, memo: r.arr()?, name: r.arr()?, innocence: r.blob(1 << 23)?.to_vec() };
+        let c = HeldCheck { profile, depth, sets, scope: r.arr()?, anchor: r.arr()?, memo: r.arr()?, name: r.arr()?, innocence: r.blob(1 << 23)?.to_vec(), mode };
         r.end().map(|()| c)
     }
 }
