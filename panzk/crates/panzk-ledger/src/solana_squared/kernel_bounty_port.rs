@@ -294,10 +294,37 @@ impl Transition {
         if report.new_nodes > terms.max_nodes {
             return Err("a kernel of more nodes than the terms allow".into());
         }
+        let old_c = Circuit::decode(&before.slbc).map_err(|e| format!("old slbc: {e:?}"))?;
+        let new_c = Circuit::decode(&new_slbc).map_err(|e| format!("new slbc: {e:?}"))?;
+        let passes = decode_passes(&certificate[104..]).map_err(|e| format!("passes: {e:?}"))?;
+        let witness = build_pass_witness(&old_c, &new_c, &passes)?;
+        Self::improve_with(vk, terms, before, new_slbc, new_slrn, [old_w, new_w], &witness, finder, salt, payout, place)
+    }
+
+    /// The transition whose tape carries the tables `witness`, for kernels of the weights `[old_w, new_w]`.
+    /// [`Self::improve`] makes the tables from passes that the host has replayed. Nothing here asks whether
+    /// they are of any passes: that is the book's to refuse, and a test hands it tables that are of none.
+    #[allow(clippy::too_many_arguments)]
+    fn improve_with(
+        vk: Root,
+        terms: KernelTerms,
+        before: &KernelContract,
+        new_slbc: Vec<u8>,
+        new_slrn: Vec<u8>,
+        [old_w, new_w]: [u64; 2],
+        witness: &PassWitness,
+        finder: [u8; 32],
+        salt: Root,
+        payout: KernelPayout,
+        place: Place,
+    ) -> Result<Self, String> {
+        if new_w >= old_w {
+            return Err("no improvement: it is no cheaper".into());
+        }
         if before.principal >= LIMIT || before.bounty >= LIMIT {
             return Err("an amount".into());
         }
-        let prize = (u128::from(terms.reward).saturating_mul(old_w_u128 - new_w_u128))
+        let prize = (u128::from(terms.reward).saturating_mul(u128::from(old_w - new_w)))
             .min(u128::from(before.bounty)) as u64;
         if prize >= LIMIT {
             return Err("an amount".into());
@@ -330,7 +357,7 @@ impl Transition {
             return Err("the improvement transaction does not credit the finder".into());
         }
 
-        // Parse circuits, orders, and passes to synthesize the witness tables.
+        // Parse circuits and orders for the offsets and the tables beside the witness.
         let old_c = Circuit::decode(&before.slbc).map_err(|e| format!("old slbc: {e:?}"))?;
         let new_c = Circuit::decode(&after.slbc).map_err(|e| format!("new slbc: {e:?}"))?;
         let old_o = Order::decode(&before.slrn).map_err(|e| format!("old slrn: {e:?}"))?;
@@ -338,9 +365,6 @@ impl Transition {
         if old_c.cost().shout_lookups != 0 || new_c.cost().shout_lookups != 0 {
             return Err("lane-18 kernel bounty book requires table-free circuits".into());
         }
-        let passes = decode_passes(&certificate[104..]).map_err(|e| format!("passes: {e:?}"))?;
-        let witness = build_pass_witness(&old_c, &new_c, &passes)?;
-
         // Offsets in raw SLBC / SLRN bytes.
         let (old_row_off, old_mul_off) = slbc_offsets(&before.slbc)?;
         let (new_row_off, new_mul_off) = slbc_offsets(&after.slbc)?;
@@ -431,6 +455,7 @@ impl Transition {
                 new_c.muls.len() as u64,
                 witness.n_factors,
                 old_c.words as u64,
+                dead_def_w,
             ],
         );
         let extra_w = push_words(&mut tape, &[dead_def_w, witness.n_factors, factors_w, meta_w, old_in_pair_w]);

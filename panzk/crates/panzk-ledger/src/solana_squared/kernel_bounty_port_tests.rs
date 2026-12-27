@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-use crate::solana_squared::bounty_hunter::{supercompile_for_bounty, supercompile_slbc_slrn};
+use crate::solana_squared::bounty_hunter::{Upgrade, supercompile_for_bounty, supercompile_slbc_slrn};
 use crate::solana_squared::step::closing::descriptor;
 use std::path::PathBuf;
 use std::process::Command;
@@ -362,4 +362,135 @@ fn compact_proofs() {
         tx[0] ^= 1;
     }
     assert!(ProgramCall::from_node_bytes(&imp_bytes).unwrap().check_node(&inst, &bad_tx).is_err());
+}
+
+/// An `SLBC` of rows alone, whose terms are bare words.
+fn rows_slbc(words: u32, public: &[u32], rows: &[[&[u32]; 3]]) -> Vec<u8> {
+    let mut raw = b"SLBC".to_vec();
+    for x in [1, words, public.len() as u32, rows.len() as u32, 0, 0, 0] {
+        raw.extend(x.to_le_bytes());
+    }
+    for p in public {
+        raw.extend(p.to_le_bytes());
+    }
+    for form in rows.iter().flatten() {
+        raw.extend(0u64.to_le_bytes());
+        raw.extend((form.len() as u32).to_le_bytes());
+        for word in form.iter() {
+            raw.extend(word.to_le_bytes());
+            raw.extend([0u8, 0]);
+        }
+    }
+    raw
+}
+
+fn order_slrn(slbc: &[u8], defs: Vec<Def>) -> Vec<u8> {
+    Order { inputs: vec![(0, 0), (1, 1), (2, 2)], defs }.encode(&Circuit::decode(slbc).unwrap())
+}
+
+/// The public words are `p0..p3`, the first three given, and word 4 is private. Every kernel here says `p3 = p0 ^ p1`.
+const SUM: [&[u32]; 3] = [&[], &[], &[3, 0, 1]];
+/// `x = p0 & p1`.
+const AND: [&[u32]; 3] = [&[0], &[1], &[4]];
+/// `x = p2`.
+const SAME: [&[u32]; 3] = [&[], &[], &[4, 2]];
+
+fn sum_terms(slbc: &[u8], slrn: &[u8]) -> KernelTerms {
+    let (c, o) = (Circuit::decode(slbc).unwrap(), Order::decode(slrn).unwrap());
+    KernelTerms {
+        owner: [0x31; 32],
+        sponsor: [0x32; 32],
+        reward: 1_000,
+        given: 3,
+        weights: crate::solana_squared::bounty_hunter::Weights { mul: 16, and: 4, shifted: 1, shout: 8 },
+        max_steps: o.defs.len() as u64,
+        max_nodes: c.nodes(&o),
+        number: 3,
+    }
+}
+
+/// A kernel that also asserts `p2 = p0 & p1`, by a private word that two rows determine, pays nobody for a kernel that
+/// has forgotten the assertion. The host's passes cannot say that the two are one statement (deleting either row leaves
+/// the word read by the other); the tables on the book's tape could, by naming both rows as the deleted definition of the
+/// word. The control is the kernel without the second row, whose one deletion the book takes from tables of the same shape.
+#[test]
+#[ignore = "requires emitted kernel_bounty SemVM books"]
+fn two_deleted_definitions_of_one_word_are_refused() {
+    let books = load_books();
+    let (vk, inst, finder) = ([0x42; 4], [0x99; 4], [0x57; 32]);
+    let define = |row: u32| Def::Word { kind: Kind::Row, x: 4, row };
+    let output = |row: u32| Def::Word { kind: Kind::Row, x: 3, row };
+    let new_slbc = rows_slbc(4, &[0, 1, 2, 3], &[SUM]);
+    let new_slrn = order_slrn(&new_slbc, vec![output(0)]);
+    // (live, new place, rank of deletion, factor) of each old word: the public ones stay and word 4 goes.
+    let word_info = vec![1, 0, 0, 0, 1, 1, 0, 0, 1, 2, 0, 0, 1, 3, 0, 0, 0, 0, 1, 0];
+    let improve = |old_slbc: Vec<u8>, old_slrn: Vec<u8>, old_row_tag: Vec<u64>, kept: u64| {
+        let terms = sum_terms(&old_slbc, &old_slrn);
+        let first = KernelContract::new(old_slbc, old_slrn);
+        let key = address(vk, &terms, &first).unwrap();
+        let before = KernelContract { principal: 5_000, bounty: 50_000, ..first };
+        let weights = [
+            before.weight(&terms).unwrap() as u64,
+            KernelInput::new(&new_slbc, &new_slrn).weight(&terms.weights).unwrap() as u64,
+        ];
+        let witness = PassWitness {
+            word_info: word_info.clone(),
+            old_row_tag,
+            old_mul_tag: vec![],
+            new_row_back: vec![0, kept],
+            new_mul_back: vec![],
+            // The deleted definition of word 4 is old row 0.
+            dead_def: vec![0; 10],
+            factors: vec![],
+            n_factors: 0,
+        };
+        let salt = [41; 4];
+        let prize = (weights[0] - weights[1]) * terms.reward;
+        let tx = tx_of(&salt, &[Crossing::value(key_of(&finder), prize)], std::iter::once(key));
+        let place = Place { inst, key, nonce: 1, slot: 6, tx };
+        let made = Transition::improve_with(
+            vk, terms, &before, new_slbc.clone(), new_slrn.clone(), weights, &witness, finder, salt, KernelPayout::Above, place,
+        );
+        (terms, before, place, made.unwrap())
+    };
+
+    // Control: row 0 alone determines word 4 and nothing reads it. Rows are (deleted, word, kind) or (kept, new row, 0).
+    let alone = rows_slbc(5, &[0, 1, 2, 3], &[AND, SUM]);
+    let alone_slrn = order_slrn(&alone, vec![define(0), output(1)]);
+    let (_, _, _, honest) = improve(alone, alone_slrn, vec![1, 4, 0, 0, 0, 0], 1);
+    honest.execute(books[1]).expect("CONTROL-REFUSED: one deleted definition of a word that nothing reads");
+
+    // The assertion: row 1 determines word 4 as well.
+    let asserting = rows_slbc(5, &[0, 1, 2, 3], &[AND, SAME, SUM]);
+    let asserting_slrn = order_slrn(&asserting, vec![define(0), output(2)]);
+    let (terms, before, place, forged) = improve(asserting.clone(), asserting_slrn.clone(), vec![1, 4, 0, 1, 4, 0, 0, 0, 0], 2);
+    // At (p0, p1, p2, p3) = (1, 1, 0, 0) the old kernel has no witness (`x = 1` by row 0, `x = 0` by row 1) and the new one has.
+    let (p0, p1, p2, p3) = (1u64, 1u64, 0u64, 0u64);
+    assert!((p0 & p1) != p2 && p3 == (p0 ^ p1));
+    // The host refuses the passes that the tables stand for.
+    let old = Circuit::decode(&asserting).unwrap();
+    let passes = vec![
+        Pass::Dead { x: 4, kind: Kind::Row, row: old.rows[0].clone() },
+        Pass::Dead { x: 4, kind: Kind::Row, row: old.rows[1].clone() },
+        Pass::Subst(vec![]),
+    ];
+    let up = Upgrade {
+        slbc: new_slbc.clone(),
+        slrn: new_slrn.clone(),
+        passes,
+        before: old.cost(),
+        after: Circuit::decode(&new_slbc).unwrap().cost(),
+        words: [5, 4],
+    };
+    let cert = up.certificate(&asserting, &asserting_slrn, &finder);
+    let host = Transition::improve(
+        vk, terms, &before, new_slbc.clone(), new_slrn.clone(), &cert, finder, [41; 4], KernelPayout::Above, place,
+    );
+    let why = host.err().expect("the host took passes that delete two definitions of one word");
+    assert!(why.contains("its passes do not lead there"), "{why}");
+    // So does the book.
+    match forged.execute(books[1]) {
+        Ok(_) => panic!("FORGED-ACCEPTED: the book took a kernel that no longer asserts p2 = p0 & p1"),
+        Err(why) => eprintln!("the book refuses it: {why}"),
+    }
 }

@@ -701,6 +701,8 @@ def parseSlrn (slrnByte slrnLen defOffW : Wire) : SemM (List Wire) := do
 * `mode = 2`: `old_muls[idx]` (`Kept`, `DeadMul`, `FactorM`, `FactorN`)
 * `mode = 3`: `new_row_back[idx]`
 * `mode = 4`: `new_mul_back[idx]`
+A `Dead` row and a `DeadMul` product are each the entry of `dead_def` for the words they define (mode 6 of
+Region 4 checks the other direction), so a word has one deleted definition.
 Carry: `[mode, metaW, newSlrnByte, newDefOffW, birthW]`. -/
 def constraintLoop : SemM Wire := do
   let idx ← arg0W
@@ -735,6 +737,7 @@ def constraintLoop : SemM Wire := do
     let nNewMuls ← load (← plus metaW 15)
     let nFactors ← load (← plus metaW 16)
     let wOld ← load (← plus metaW 17)
+    let deadDefW ← load (← plus metaW 18)
     let isDef ← mode === z
     let isORow ← mode === one
     let isOMul ← mode === two
@@ -781,6 +784,10 @@ def constraintLoop : SemM Wire := do
         requireLtW a0 wOld
         let dr ← load (← plus (← addW wordInfoW (← shlW a0 2)) 2)
         requireLtW z dr
+        -- `dead_def[a0]` names this row: no second row is deleted as a definition of the same word.
+        let dd ← addW deadDefW (← shlW a0 1)
+        requireEqW (← load dd) z
+        requireEqW (← load (← plus dd 1)) idx
         pure dr
       let _ ← withGuard fsum do
         requireLtW a0 nFactors
@@ -842,6 +849,11 @@ def constraintLoop : SemM Wire := do
         let drHi ← load (← plus (← addW wordInfoW (← shlW omHi 2)) 2)
         requireLtW z drLo
         requireEqW drLo drHi
+        -- `dead_def[lo]` and `dead_def[hi]` name this product: neither half has another deleted definition.
+        for h in [omLo, omHi] do
+          let dd ← addW deadDefW (← shlW h 1)
+          requireEqW (← load dd) one
+          requireEqW (← load (← plus dd 1)) idx
         for r in [wa, wb] do
           let rBase ← addW wordInfoW (← shlW r 2)
           requireW (← orW (← (← load rBase) === one) (← drLo <w (← load (← plus rBase 2))))
@@ -1144,7 +1156,7 @@ def improveEntry : SemM Wire := do
   let newMulBackW ← addW newBackW (← shlW nNewRows 1)
   let expectedMeta := [oldSlbcByte, newSlbcByte, oldRowOffW, oldMulOffW, newRowOffW, newMulOffW,
     wordInfoW, oldRowTagW, oldMulTagW, newBackW, newMulBackW, factorsW,
-    nOldRows, nOldMuls, nNewRows, nNewMuls, nFactors, wOld]
+    nOldRows, nOldMuls, nNewRows, nNewMuls, nFactors, wOld, deadDefW]
   for (v, i) in expectedMeta.zipIdx do
     requireEqW (← load (← plus metaW i)) v
   -- Region 4 mode 3: check `new_inputs`.
