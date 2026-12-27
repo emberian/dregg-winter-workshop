@@ -172,6 +172,11 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
     short[0]["lots"][4] = json!(1);
     assert!(ask(&n, request(short)).unwrap_err().contains("source-good backing"));
     assert!(ask(&n, request(json!([orders[0], orders[0]]))).unwrap_err().contains("combine"));
+    for (field, value) in [("scale", 0), ("search_budget", MAX_ROOT_SEARCH + 1)] {
+        let mut invalid = request(orders.clone());
+        invalid[field] = json!(value);
+        assert!(ask(&n, invalid).is_err());
+    }
     let before = n.state.to_bytes();
     let q = ask(&n, request(orders.clone())).unwrap();
     assert_eq!(q["settled"], false);
@@ -192,7 +197,7 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
     assert_eq!(r["proofMode"], "committee_checked");
     assert_eq!(q["legs"], r["legs"]);
     let rec = n.m().root_last.as_ref().unwrap();
-    assert!(rec.funded);
+    assert_eq!(rec.orders, 2);
     assert_eq!(view(&n.member, &n.state)["rootBook"]["lastClear"]["indicative"], false);
     assert_eq!(view(&n.member, &n.state)["rootBook"]["lastClear"]["proofMode"], "committee_checked");
     assert_eq!(rec.fills, bid.iter().zip(&offer).map(|(x,y)| x+y).collect::<Vec<_>>());

@@ -273,7 +273,6 @@ pub fn seed(dir: &Path, seconds: u64) -> Result<Value, String> {
             "commitment":hex::encode(root), "dealers":names, "venue":venue, "locked_dregg":locked,
             "ladder_lots":ladder["totalLots"], "root_channels":channels, "kernel":contract,
             "directory":hex::encode(pin), "pqtr16_proof_bytes":proof_bytes, "agent":a["address"], "densities":densities,
-            "indicative_orders":markets["rootBook"]["queuedOrders"],
         })))
     })
 }

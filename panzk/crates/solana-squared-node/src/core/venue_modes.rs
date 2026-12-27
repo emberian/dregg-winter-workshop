@@ -14,7 +14,6 @@ pub(crate) enum ProofMode {
     L1Proof,
     CircuitChecked,
     CommitteeChecked,
-    IndicativeOnly,
 }
 
 use ProofMode::*;
@@ -51,10 +50,7 @@ impl ProofMode {
         }
     }
 
-    // A root book batch that every owner signed moves cash and goods. A clearing of the queue moves nothing.
-    pub(crate) fn root_clear(funded: bool) -> Self {
-        if funded { CommitteeChecked } else { IndicativeOnly }
-    }
+    pub(crate) const ROOT_BOOK: Self = CommitteeChecked;
 
     // Cover.bands_sets is committed only after verification against the
     // position's coefficients, binding and posted amount in polytope_cover.
@@ -126,8 +122,7 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         for k in m.venues.keys() {
             add("autopoieticVenue", address_of(k), CommitteeChecked);
         }
-        add("rootBook", e.root_book.venue(), ProofMode::root_clear(true));
-        add("rootBookQueue", e.root_book.venue(), ProofMode::root_clear(false));
+        add("rootBook", e.root_book.venue(), ProofMode::ROOT_BOOK);
     }
     rows
 }

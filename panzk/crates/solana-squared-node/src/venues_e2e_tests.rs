@@ -942,7 +942,7 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     let mut n = Net::new();
     let markets = view(&n.member, &n.state);
     assert_eq!(markets["rootBook"]["proofMode"], "committee_checked");
-    assert_eq!(markets["rootBook"]["queueProofMode"], "indicative_only");
+    assert!(markets["rootBook"].get("queueProofMode").is_none());
     assert_eq!(markets["hall"]["proofMode"], "committee_checked");
     assert_eq!(markets["clmm"]["proofMode"], "circuit_checked");
     assert_eq!(markets["books"][0]["proofMode"], "circuit_checked");
@@ -962,7 +962,7 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     let mixed = view(&n.member, &n.state);
     assert_eq!(mixed["flowCurve"]["proofMode"], "l1_proof");
     assert_eq!(mixed["hall"]["proofMode"], "committee_checked");
-    assert_eq!(mixed["rootBook"]["queueProofMode"], "indicative_only");
+    assert!(mixed["rootBook"].get("queuedOrders").is_none());
     assert_eq!(mixed["books"][0]["proofMode"], "circuit_checked");
 }
 

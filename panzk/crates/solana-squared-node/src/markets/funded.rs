@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! A public, synchronous account batch alongside the indicative queue.
+//! A public, synchronous account batch for signed root orders.
 //! Reserve the maximum outlay from the pre-state, solve the packed book,
 //! and settle the net difference in the same draft. No note opening
 //! supplied by a client counts as evidence of an account balance.
@@ -15,9 +15,59 @@ pub struct Order {
     pub lots: Vec<u64>,
 }
 
-pub(super) fn solve(
+/// Per-signer solver input derived from the checked ledger balances.
+struct RootBookOrderRecord {
+    owner: Hash,
+    lots: Vec<u64>,
+    cash_amount: u64,
+    cash_salt: [u8; 24],
+    good_amounts: Vec<u64>,
+    good_salts: Vec<[u8; 24]>,
+    cash_escrow_cm: Hash,
+    good_escrow_cms: Vec<Hash>,
+}
+
+impl RootBookOrderRecord {
+    fn notes(&self, book: &RootSystemFlowBook) -> Result<(DrgPool5Note, Vec<DrgPool5Note>), String> {
+        let terms = book.escrow_terms(&self.lots).map_err(|err| format!("root book order: {err:?}"))?;
+        if self.cash_amount < terms.cash {
+            return Err(format!("insufficient cash escrow: have {}, need {}", self.cash_amount, terms.cash));
+        }
+        if self.good_amounts.len() != book.goods() || self.good_salts.len() != book.goods() {
+            return Err("amounts and salts must match root book good count".into());
+        }
+        let note = |asset_id, amount, salt| DrgPool5Note { asset_id, amount, salt, owner_root: self.owner, app_tag: terms.app_tag };
+        let mut goods = Vec::with_capacity(book.goods());
+        for (i, &amount) in self.good_amounts.iter().enumerate() {
+            if amount < terms.goods[i] {
+                return Err(format!("insufficient source-good {i} escrow: have {amount}, need {}", terms.goods[i]));
+            }
+            goods.push(note(book.assets()[i], amount, self.good_salts[i]));
+        }
+        Ok((note(book.cash(), self.cash_amount, self.cash_salt), goods))
+    }
+
+    fn commitments(&self) -> impl Iterator<Item = Hash> + '_ {
+        std::iter::once(self.cash_escrow_cm).chain(self.good_escrow_cms.iter().copied())
+    }
+
+    /// Derive commitments from the openings.
+    fn checked(mut self, book: &RootSystemFlowBook, used: &mut BTreeSet<Hash>, total: &mut u64) -> Result<Self, String> {
+        let (cash, goods) = self.notes(book)?;
+        self.cash_escrow_cm = cash.commitment();
+        self.good_escrow_cms = goods.iter().map(DrgPool5Note::commitment).collect();
+        if !self.commitments().all(|cm| used.insert(cm)) {
+            return Err("duplicate root-book escrow note commitment".into());
+        }
+        *total = self.lots.iter().try_fold(*total, |a, n| a.checked_add(*n))
+            .filter(|total| *total <= FLOW_MAX_AGGREGATE_LOTS).ok_or("too many lots to clear in one batch")?;
+        Ok(self)
+    }
+}
+
+fn solve(
     env: &Env, e: &MarketsEnv, orders: &[RootBookOrderRecord], seq: u64,
-    clear_scale: u64, budget: usize, funded: bool,
+    clear_scale: u64, budget: usize,
 ) -> Result<(RootBookClearingRecord, Vec<Vec<DrgPool5Note>>), String> {
     if clear_scale == 0 {
         return Err("root book price scale must be positive".into());
@@ -62,11 +112,7 @@ pub(super) fn solve(
         .map(|s| s.partial_decrypt(batch.aggregate(), seq))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| format!("root book share: {err:?}"))?;
-    let (price, fills) = if funded {
-        e.root_book.clear_funded(key, &batch, seq, &shares, clear_scale, budget)?
-    } else {
-        e.root_book.clear(key, &batch, seq, &shares, clear_scale, budget)?
-    };
+    let (price, fills) = e.root_book.clear_funded(key, &batch, seq, &shares, clear_scale, budget)?;
     e.root_book
         .verify_clearing(key, &batch, seq, &shares, clear_scale, &price, &fills)
         .map_err(|err| format!("root book verify clearing: {err:?}"))?;
@@ -76,17 +122,17 @@ pub(super) fn solve(
         .map_err(|err| format!("root book settlement escrows: {err:?}"))?;
     let order_count = orders.len();
     Ok((RootBookClearingRecord {
-        seq, funded, orders: order_count, prices_num: price.num, prices_denom: price.denom, fills,
+        seq, orders: order_count, prices_num: price.num, prices_denom: price.denom, fills,
     }, outputs))
 }
 
-pub(super) fn summary(rec: &RootBookClearingRecord, notes: usize) -> Value {
+fn summary(rec: &RootBookClearingRecord) -> Value {
     json!({
-        "indicative": !rec.funded, "proofMode": ProofMode::root_clear(rec.funded), "seq": dec(rec.seq), "orders": rec.orders,
+        "indicative": false, "proofMode": ProofMode::ROOT_BOOK, "seq": dec(rec.seq), "orders": rec.orders,
         "pricesNum": rec.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
         "pricesDenom": dec(rec.prices_denom),
         "fills": rec.fills.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
-        "outputNotes": notes,
+        "outputNotes": 0,
     })
 }
 
@@ -161,7 +207,7 @@ pub fn plan(
         signers.push(owner);
     }
 
-    let (result, outputs) = solve(env, e, &rows, seq, scale, budget, true)?;
+    let (result, outputs) = solve(env, e, &rows, seq, scale, budget)?;
     if result.fills.iter().all(|&n| n == 0) { return Err("no root fills".into()); }
     opening.u64_slice(&result.prices_num);
     opening.u64(result.prices_denom);
@@ -217,7 +263,7 @@ impl Plan {
     }
 
     pub(super) fn view(&self, settled: bool) -> Value {
-        let mut result = summary(&self.result, 0);
+        let mut result = summary(&self.result);
         result["settled"] = json!(settled);
         result["slot"] = json!(dec(self.slot));
         result["message_hex"] = json!(hex::encode(self.message));

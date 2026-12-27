@@ -268,7 +268,7 @@ The public front does not serve these routes. Successful snapshot, TOPRF, query 
 
 On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_post`, `dark_ladder_tap_out` or `dark_ladder_sweep`. A positive sweep buys base lots. A negative sweep sells them. A tap-out needs both the liquidity provider and account signatures.
 
-The RootBook is an indicative queue. The node receives the owner, lots, cash and good amounts and salts in the clear. Use fresh example salts. No funds move. Quote the lots at `POST /markets/quote` with `venue` set to `root_book`, then use `root_book_order` or `root_book_clear` at `POST /market`. Under the model's clearing check, each good balances and the allocation maximizes surplus among feasible allocations (`root_clearing_conserves_and_maximizes` in `panzk/lean/PanZk/Zkvm/BlindCombinatorialClearing.lean`).
+For a [funded RootBook batch](trading.md#the-acts), send `venue` set to `root_book_settle` to `POST /markets/quote`. Review the fills, slot and account changes. Every owner signs the same `message_hex` bytes. Submit the orders and signatures together to `POST /market` with `act` set to `root_book_settle`.
 
 ### Kernel bounties
 

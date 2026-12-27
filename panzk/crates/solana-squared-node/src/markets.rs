@@ -434,67 +434,13 @@ pub struct Resolved {
     pub of: Resolution,
 }
 
-// Bound the work each receiver repeats when it clears the queued orders.
+// Bound the work each receiver repeats when it clears a funded batch.
 const MAX_ROOT_ORDERS: usize = panzk_zkvm::solana_squared::blind_combinatorial::funded::MAX_ORDERS;
 const MAX_ROOT_SEARCH: usize = 4_096;
-
-/// A public order for indicative clearing. Its openings describe hypothetical notes.
-/// The calculation checks backing amounts but neither reserves nor spends ledger notes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RootBookOrderRecord {
-    pub owner: Hash,
-    pub lots: Vec<u64>,
-    pub cash_amount: u64,
-    pub cash_salt: [u8; 24],
-    pub good_amounts: Vec<u64>,
-    pub good_salts: Vec<[u8; 24]>,
-    pub cash_escrow_cm: Hash,
-    pub good_escrow_cms: Vec<Hash>,
-}
-
-impl RootBookOrderRecord {
-    fn notes(&self, book: &RootSystemFlowBook) -> Result<(DrgPool5Note, Vec<DrgPool5Note>), String> {
-        let terms = book.escrow_terms(&self.lots).map_err(|err| format!("root book order: {err:?}"))?;
-        if self.cash_amount < terms.cash {
-            return Err(format!("insufficient cash escrow: have {}, need {}", self.cash_amount, terms.cash));
-        }
-        if self.good_amounts.len() != book.goods() || self.good_salts.len() != book.goods() {
-            return Err("good_amounts and good_salts_hex must match root book good count".into());
-        }
-        let note = |asset_id, amount, salt| DrgPool5Note { asset_id, amount, salt, owner_root: self.owner, app_tag: terms.app_tag };
-        let mut goods = Vec::with_capacity(book.goods());
-        for (i, &amount) in self.good_amounts.iter().enumerate() {
-            if amount < terms.goods[i] {
-                return Err(format!("insufficient source-good {i} escrow: have {amount}, need {}", terms.goods[i]));
-            }
-            goods.push(note(book.assets()[i], amount, self.good_salts[i]));
-        }
-        Ok((note(book.cash(), self.cash_amount, self.cash_salt), goods))
-    }
-
-    fn commitments(&self) -> impl Iterator<Item = Hash> + '_ {
-        std::iter::once(self.cash_escrow_cm).chain(self.good_escrow_cms.iter().copied())
-    }
-
-    /// Derive commitments from the openings both at admission and when reading a saved queue.
-    fn checked(mut self, book: &RootSystemFlowBook, used: &mut BTreeSet<Hash>, total: &mut u64) -> Result<Self, String> {
-        let (cash, goods) = self.notes(book)?;
-        self.cash_escrow_cm = cash.commitment();
-        self.good_escrow_cms = goods.iter().map(DrgPool5Note::commitment).collect();
-        if !self.commitments().all(|cm| used.insert(cm)) {
-            return Err("duplicate root-book escrow note commitment".into());
-        }
-        *total = self.lots.iter().try_fold(*total, |a, n| a.checked_add(*n))
-            .filter(|total| *total <= FLOW_MAX_AGGREGATE_LOTS).ok_or("too many lots to clear in one batch")?;
-        Ok(self)
-    }
-}
 
 /// Most recent verified `RootSystemFlowBook` combinatorial clearing batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootBookClearingRecord {
-    #[serde(default)]
-    pub funded: bool,
     pub seq: u64,
     pub orders: usize,
     pub prices_num: Vec<u64>,
@@ -528,8 +474,6 @@ pub struct Markets {
     pub polytope_covers: Vec<claims::PolytopeCoverRecord>,
     /// Public books at the last accepted move of each self-funding venue.
     pub venues: gauge::Openings,
-    /// Queued collateralized root-system combinatorial orders awaiting clearing.
-    pub root_orders: Vec<RootBookOrderRecord>,
     /// Most recent verified `RootSystemFlowBook` clearing batch.
     pub root_last: Option<RootBookClearingRecord>,
 }
@@ -552,7 +496,6 @@ impl Markets {
             dark_ladder_last: None,
             polytope_covers: vec![],
             venues: c.cohort()?.into_iter().map(|g| (short(&g.venue.key.home()), std::sync::Arc::new(g.venue))).collect(),
-            root_orders: if c.cohort_mint_hex.is_some() { cohort::orders(e)? } else { vec![] },
             root_last: None,
         })
     }
@@ -636,23 +579,14 @@ impl Markets {
             w.u32(self.venues.len() as u32);
             self.venues.values().for_each(|leg| w.bytes(&leg.to_bytes()));
         }
-        // Markets are the final field in DeskState. Preserve the prior encoding until the first order.
-        if self.root_orders.is_empty() && self.root_last.is_none() {
+        // Preserve the wire encoding of funded snapshots, including the empty queue count.
+        if self.root_last.is_none() {
             return;
         }
-        w.u32(self.root_orders.len() as u32);
-        for o in &self.root_orders {
-            w.fixed(&o.owner);
-            w.u64_slice(&o.lots);
-            w.u64(o.cash_amount);
-            w.fixed(&o.cash_salt);
-            w.u64_slice(&o.good_amounts);
-            o.good_salts.iter().for_each(|s| w.fixed(s));
-        }
+        w.u32(0);
         w.opt(self.root_last.as_ref(), |w, r| {
             w.u64(r.seq);
-            // The high bit is clear in every earlier indicative record.
-            w.u64(r.orders as u64 | (u64::from(r.funded) << 63));
+            w.u64(r.orders as u64 | (1 << 63));
             w.u64_slice(&r.prices_num);
             w.u64(r.prices_denom);
             w.u64_slice(&r.fills);
@@ -707,39 +641,20 @@ impl Markets {
             }
         }
         let venues = if header & (1 << 29) != 0 { gauge::read(r)? } else { BTreeMap::new() };
-        let has_orders = !r.is_empty();
-        let count = if has_orders { r.u32()? } else { 0 };
-        let (mut used, mut total) = (BTreeSet::new(), 0);
-        if count as usize > MAX_ROOT_ORDERS {
-            return None;
-        }
-        let root_orders: Vec<RootBookOrderRecord> = (0..count)
-            .map(|_| {
-                let owner = r.fixed()?;
-                let lots = r.u64_vec(256)?;
-                let cash_amount = r.u64()?;
-                let cash_salt = r.fixed()?;
-                let good_amounts = r.u64_vec(8)?;
-                let good_salts = (0..e.root_book.goods()).map(|_| r.fixed()).collect::<Option<Vec<_>>>()?;
-                RootBookOrderRecord {
-                    owner, lots, cash_amount, cash_salt, good_amounts, good_salts, cash_escrow_cm: [0; 32], good_escrow_cms: vec![],
-                }.checked(&e.root_book, &mut used, &mut total).ok()
-            })
-            .collect::<Option<_>>()?;
-        let root_last = if !has_orders { None } else {
-            r.opt(|r| {
+        // Refuse snapshots carrying retired queued orders or an unfunded result.
+        let root_last = if r.is_empty() { None } else {
+            if r.u32()? != 0 { return None; }
+            Some(r.opt(|r| {
                 let (seq, word) = (r.u64()?, r.u64()?);
+                if word >> 63 != 1 { return None; }
                 let rec = RootBookClearingRecord {
-                    seq, funded: word >> 63 == 1, orders: usize::try_from(word & (u64::MAX >> 1)).ok()?, prices_num: r.u64_vec(8)?,
+                    seq, orders: usize::try_from(word & (u64::MAX >> 1)).ok()?, prices_num: r.u64_vec(8)?,
                     prices_denom: r.u64()?, fills: r.u64_vec(256)?,
                 };
-                ((1..=MAX_ROOT_ORDERS).contains(&rec.orders) && rec.prices_denom != 0 && rec.prices_num.len() == e.root_book.goods()
+                ((2..=MAX_ROOT_ORDERS).contains(&rec.orders) && rec.prices_denom != 0 && rec.prices_num.len() == e.root_book.goods()
                     && rec.fills.len() == e.root_book.channels().len() * e.root_book.tiers()).then_some(rec)
-            })?
+            })??)
         };
-        if has_orders && root_last.is_none() && root_orders.is_empty() {
-            return None;
-        }
         Some(Markets {
             clmm,
             books,
@@ -755,7 +670,6 @@ impl Markets {
             dark_ladder_last,
             polytope_covers,
             venues,
-            root_orders,
             root_last,
         })
     }
@@ -1251,23 +1165,6 @@ pub enum MarketAct {
         fee: u64,
         signature_hex: String,
     },
-    /// Queue an indicative order with public cash and source-good amounts. Use fresh example salts.
-    RootBookOrder {
-        owner_hex: String,
-        lots: Vec<u64>,
-        cash_amount: u64,
-        cash_salt_hex: String,
-        good_amounts: Vec<u64>,
-        good_salts_hex: Vec<String>,
-    },
-    /// Clear all queued `RootSystemFlowBook` combinatorial orders at uniform rational prices,
-    /// verifying aggregate clearing and settlement escrow coverage.
-    RootBookClear {
-        #[serde(default)]
-        scale: Option<u64>,
-        #[serde(default)]
-        search_budget: Option<usize>,
-    },
     /// All owners authorize this complete, funded batch in the quoted slot.
     RootBookSettle { orders: Vec<funded::Order>, scale: u64, search_budget: usize, signatures: Vec<String> },
     /// Something with a market of claims.
@@ -1307,7 +1204,7 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
         MarketAct::RootBookSettle { orders, .. } => orders.iter().filter_map(|o| signer(&o.signer_pubkey_hex))
             .flat_map(|s| std::iter::once(holding(&s, 0)).chain(env.markets.iter().flat_map(|e| &e.goods).map(move |g| holding(&s, g.asset))))
             .collect(),
-        MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } | MarketAct::RootBookOrder { .. } | MarketAct::RootBookClear { .. } => vec![],
+        MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let goods = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0])..=usize::from(basket[1]))).unwrap_or_default();
             let from: Vec<u64> = if *sell { goods.iter().map(|g| g.asset).collect() } else { vec![0] };
@@ -1633,46 +1530,6 @@ impl Work {
                     "discount": dec(clear.cert.discount),
                     "certValid": clear.cert.verify(&m.dark_ladder.book),
                 })
-            }
-            MarketAct::RootBookOrder { owner_hex, lots, cash_amount, cash_salt_hex, good_amounts, good_salts_hex } => {
-                let owner: Hash = decode_hex_exact("owner_hex", owner_hex)?;
-                let cash_salt: [u8; 24] = decode_hex_exact("cash_salt_hex", cash_salt_hex)?;
-                let terms = e.root_book.escrow_terms(lots).map_err(|err| format!("root book order: {err:?}"))?;
-                if m.root_orders.len() >= MAX_ROOT_ORDERS {
-                    return Err("the root book is full".into());
-                }
-                if good_salts_hex.len() != e.root_book.goods() {
-                    return Err("one salt per good required".into());
-                }
-                let good_salts = good_salts_hex.iter().map(|h| decode_hex_exact("good_salts_hex", h)).collect::<Result<_, _>>()?;
-                let mut used = m.root_orders.iter().flat_map(RootBookOrderRecord::commitments).collect();
-                let mut total = m.root_orders.iter().flat_map(|o| &o.lots).copied().sum();
-                let order = RootBookOrderRecord {
-                    owner, lots: lots.clone(), cash_amount: *cash_amount, cash_salt,
-                    good_amounts: good_amounts.clone(), good_salts, cash_escrow_cm: [0; 32], good_escrow_cms: vec![],
-                }.checked(&e.root_book, &mut used, &mut total)?;
-                let (cash_escrow_cm, good_escrow_cms) = (order.cash_escrow_cm, order.good_escrow_cms.clone());
-                m.root_orders.push(order);
-                json!({
-                    "indicative": true, "proofMode": ProofMode::IndicativeOnly,
-                    "queued": m.root_orders.len(),
-                    "appTag": hex::encode(terms.app_tag),
-                    "requiredCash": dec(terms.cash),
-                    "requiredGoods": terms.goods.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
-                    "cashEscrowCm": hex::encode(cash_escrow_cm),
-                    "goodEscrowCms": good_escrow_cms.iter().map(hex::encode).collect::<Vec<_>>(),
-                })
-            }
-            MarketAct::RootBookClear { scale, search_budget } => {
-                if m.root_orders.is_empty() {
-                    return Err("no root-book orders queued to clear".into());
-                }
-                let (rec, outputs) = funded::solve(env, e, &m.root_orders, self.state.seq, scale.unwrap_or(100),
-                    search_budget.unwrap_or(MAX_ROOT_SEARCH), false)?;
-                m.root_orders.clear();
-                let result = funded::summary(&rec, outputs.len() * (e.root_book.goods() + 1));
-                m.root_last = Some(rec);
-                result
             }
             MarketAct::RootBookSettle { orders, scale, search_budget, signatures } => {
                 let plan = funded::plan(env, e, self.batch.ledger(), self.slot(), self.state.seq, orders, *scale, *search_budget)?;
@@ -2180,10 +2037,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         },
         "polytopeCovers": m.polytope_covers.iter().map(claims::PolytopeCoverRecord::view).collect::<Vec<_>>(),
         "rootBook": {
-            "indicative": m.root_last.as_ref().is_none_or(|r| !r.funded),
-            "queueIndicative": true,
-            // The committee checks a batch that its owners signed. The queue beside it moves nothing.
-            "proofMode": ProofMode::root_clear(true), "queueProofMode": ProofMode::root_clear(false),
+            "proofMode": ProofMode::ROOT_BOOK,
             "venue": hex::encode(e.root_book.venue()),
             "cash": hex::encode(e.root_book.cash()),
             "assets": e.root_book.assets().iter().map(hex::encode).collect::<Vec<_>>(),
@@ -2193,9 +2047,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
                 "source": c.source, "target": c.target, "marginal": c.marginal,
             })).collect::<Vec<_>>(),
             "tiers": e.root_book.tiers(),
-            "queuedOrders": m.root_orders.len(),
             "lastClear": m.root_last.as_ref().map(|r| json!({
-                "indicative": !r.funded, "proofMode": ProofMode::root_clear(r.funded),
+                "indicative": false, "proofMode": ProofMode::ROOT_BOOK,
                 "seq": dec(r.seq),
                 "orders": r.orders,
                 "pricesNum": r.prices_num.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
@@ -2239,8 +2092,6 @@ pub enum MarketQuote {
     },
     /// Live reversible quote from the `DarkLadder` vault for a signed `delta_lots` sweep.
     DarkLadder { delta_lots: i64 },
-    /// Quote required cash + source-good `DrgPool5Note` escrow terms for a root-system combinatorial order.
-    RootBook { lots: Vec<u64> },
     /// Verified next-slot settlement and the common signing message.
     RootBookSettle { orders: Vec<funded::Order>, scale: u64, search_budget: usize },
     /// Solve cross-market `PolytopeMarginCert` over live claims markets (and optionally prove `bands4.slbc`).
@@ -2328,17 +2179,6 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let slot = state.ledger.slot.checked_add(1).ok_or("slot overflow")?;
             let seq = state.seq;
             Ok(funded::plan(env, e, &state.ledger, slot, seq, orders, *scale, *search_budget)?.quote())
-        }
-        MarketQuote::RootBook { lots } => {
-            let terms = e.root_book.escrow_terms(lots).map_err(|err| format!("root book quote: {err:?}"))?;
-            Ok(json!({
-                "venue": hex::encode(e.root_book.venue()),
-                "indicative": true, "proofMode": ProofMode::IndicativeOnly,
-                "appTag": hex::encode(terms.app_tag),
-                "requiredCash": dec(terms.cash),
-                "requiredGoods": terms.goods.iter().map(|n| dec(*n)).collect::<Vec<_>>(),
-                "queuedOrders": m.root_orders.len(),
-            }))
         }
         MarketQuote::PortfolioMargin { markets, coef, prompt, salt, prove_bands, destinations } => {
             claims::quote_portfolio_margin(env, m, markets, coef, *prompt, *salt, *prove_bands, destinations.as_ref())
