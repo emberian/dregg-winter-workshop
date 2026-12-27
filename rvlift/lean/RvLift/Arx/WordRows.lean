@@ -116,6 +116,11 @@ def lower (key : Key) (ts : Array (Dsig.Compiler.Arx.Prog 64 × Nat)) :
   let mut blocks := #[]
   let mut defs : Array Def := #[]
   let mut next := base.numWords
+  -- Align the low seven bits of the local words with the local rows
+  -- on large circuits. No row references a padding word. The order
+  -- treats these holes as inputs so runOkFast also checks coverage.
+  let align := if base.numWords ≥ 128 then 128 else 1
+  let mut padding := #[]
   for call in key.calls do
     let some (_,p) := programs.find? (fun (bs,_) => call.tag == "arx" && bs == call.params)
       | throw "call has no registered RV64 template"
@@ -130,20 +135,24 @@ def lower (key : Key) (ts : Array (Dsig.Compiler.Arx.Prog 64 × Nat)) :
     for f in call.families do
       unless f.ins.length == call.ins && f.outs.length == call.outs do throw "wrong family ports"
       let args := (f.ins ++ f.outs).map fun (off, stride) => BlockRef.affine off stride
-      let localRefs := (List.range width).map fun j => BlockRef.affine (next+j) width
+      let first := (next + align - 1) / align * align
+      let stride := (width + align - 1) / align * align
+      for j in [next:first] do padding := padding.push j
+      let localRefs := (List.range width).map fun j => BlockRef.affine (first+j) stride
       let index := blocks.size
       blocks := blocks.push ({count := f.count, idxBase := 0, refs := args ++ localRefs,
                               templateAndRows := rows} : UniformRowBlock)
       for i in [0:f.count] do
         for j in [0:width] do
-          let dst := next + i*width + j
+          let dst := first + i*stride + j
           defs := defs.push (if lane.carry[j]?.getD false then .bcarry dst index i j else .brow dst index i j)
-      next := next + width*f.count
+        for j in [width:stride] do padding := padding.push (first + i*stride + j)
+      next := first + stride*f.count
   let c := { base with numWords := next, blocks := blocks.toList }
   let circuit : Circuit := ⟨c, []⟩
-  let inputs := List.range base.numWords
+  let inputs := (List.range base.numWords) ++ padding.toList
   let order := defs.toList
   unless circuit.runOkFast (fun _ => none) inputs order do throw "invalid word-only witness order"
-  return (c, encodeRun circuit (inputs.map fun i => (i,i)) order)
+  return (c, encodeRun circuit ((List.range base.numWords).map fun i => (i,i)) order)
 
 end RvLift.Arx.WordRows

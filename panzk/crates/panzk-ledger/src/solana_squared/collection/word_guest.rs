@@ -4,7 +4,11 @@
 //! from the trusted build of the guest, never from a presentation.
 //!
 //! Common128 over BinExt192 with CanopyPaths is a distinct proof format. These proofs
-//! cannot be substituted for a Studio record's Standard128 evidence.
+//! supplement the collection evidence, which still checks at the network's
+//! configured level. Both proofs have to hide the same private input. The
+//! recursive step checks this registered word circuit and its public
+//! statement. The ARX-to-word translation is part of the trusted build.
+//! Witness-order validation alone does not prove it preserves RV64 semantics.
 
 use super::{Digest, Guest, LoadedSlabCircuit, XofRng, digest50};
 use dsig_binfield::BinExt192;
@@ -60,6 +64,26 @@ impl<'a> WordGuest<'a> {
             .map_err(|e| format!("prove Studio words: {e:?}"))
     }
 
+    /// Reconstruct the statement from the ordinary mint. Only the proof
+    /// crosses the wire. Neither the output nor the context is chosen by
+    /// the word prover independently of the collection record.
+    pub fn mint_statement(&self, key: &super::CollectionKey, account: &Digest, piece: &super::NewPiece)
+        -> Result<Digest, String>
+    {
+        if !std::ptr::eq(self.source, key.draws(piece.kind)?) {
+            return Err("wrong Studio drawing program".into());
+        }
+        let (record, _) = super::minted(piece.kind, &piece.written, piece.shown, piece.holder);
+        Ok(super::mint_binding(key, account, &record, &piece.envelope))
+    }
+
+    pub fn mint(&self, key: &super::CollectionKey, account: &Digest, piece: &super::NewPiece,
+                secret: &super::Secret, seed: [u8; 32]) -> Result<Proof, String> {
+        let context = self.mint_statement(key, account, piece)?;
+        let [a,b,c,d] = secret.seed;
+        self.prove(&[a,b,c,d,secret.settings], &piece.written[..], &context, seed)
+    }
+
     /// Additional evidence for a free Studio handover under the bound
     /// account. The owner makes it at the same time as the ordinary proof.
     pub fn handover(&self, key: &super::CollectionKey, account: &Digest, piece: &super::Handover,
@@ -108,7 +132,10 @@ mod tests {
         let altered: Vec<_> = c.pub_io_words().iter().map(|&i| w[i]).collect();
         assert!(c.check_witness(&altered, &w).is_err());
         w[out] ^= 1;
-        w[source.words()] ^= 1;
+        // WordRows aligns large drawing blocks to 128 words. Mutate
+        // the first defined word, skipping any unused alignment gap.
+        let first = if source.words() >= 128 { source.words().next_multiple_of(128) } else { source.words() };
+        w[first] ^= 1;
         assert!(c.check_witness(&io, &w).is_err());
         if prove {
             let mut bytes: Vec<_> = io.into_iter().map(|x| u8::try_from(x).unwrap()).collect();
