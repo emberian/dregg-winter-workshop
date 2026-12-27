@@ -34,7 +34,7 @@ use panzk_zkvm::solana_squared::evidence::{Aside, Exit, Proof, SolanaProof, Step
 use panzk_zkvm::solana_squared::fission::{Ask, Filled, Order as FissionOrder, Pool, PoolLeg};
 use panzk_zkvm::solana_squared::guarded_wallet::{Approval as WalletApproval, Devices as WalletDevices, Formula as WalletFormula, Move as WalletMove, Policy as WalletPolicy, Request as WalletRequest, Slot as WalletSlot, State as WalletState, WalletLeg};
 use panzk_zkvm::solana_squared::routed_nullifiers::{spend_from_bytes, spend_to_bytes};
-use panzk_zkvm::solana_squared::shielded_amm::{Buy, Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Proven, Routed, SLOTS, ShieldedLeg, Spend, Swap as ShieldedSwap, View as ShieldedView};
+use panzk_zkvm::solana_squared::shielded_amm::{Buy, Consolidation, FlowBatch, FlowSelfSettle, HidingKey, HidingLeg, Op as ShieldedOp, Opening as TxOpening, Routed, ShieldedLeg, Spend, View as ShieldedView};
 use panzk_zkvm::solana_squared::step::stuck::StuckProof;
 use panzk_zkvm::solana_squared::fission_child::ProvedPool;
 use panzk_zkvm::solana_squared::step::child::{ChildLeg, Code, Settles};
@@ -467,25 +467,8 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                     w.u64(*nonce);
                     write_tx_opening(w, opening);
                 }
-                ShieldedOp::Swap(sw) => {
-                    w.u8(1);
-                    w.bool(sw.ask.sell);
-                    w.u64(sw.ask.amount);
-                    w.u64(sw.ask.least);
-                    w.u64(sw.paid);
-                    w.u64(sw.fee);
-                    sw.rate.iter().for_each(|x| w.u64(*x));
-                    w.u32(sw.intents.len() as u32);
-                    for ((sp, until), po) in sw.intents.iter().zip(&sw.until).zip(&sw.payouts) {
-                        w.bytes(&sp.to_bytes());
-                        w.u64(*until);
-                        w.fixed(po);
-                    }
-                    w.fixed(&sw.back);
-                    w.u32(sw.passed.len() as u32);
-                    sw.passed.iter().for_each(|x| w.fixed(x));
-                    w.bytes(&sw.proof.to_bytes());
-                }
+                // Standalone clearing proofs have no network encoding. Nodes exchange sealed flow orders.
+                ShieldedOp::Swap(_) => return Err("standalone swaps cannot be sent to a node".into()),
                 ShieldedOp::Flow(f) => {
                     w.u8(6);
                     w.bytes(&f.to_bytes());
@@ -1052,6 +1035,33 @@ fn hiding_account_wire_keeps_the_clear_tag() {
     assert!(decode_claim_proof(&encoded).is_none());
 }
 
+#[test]
+fn shielded_wire_rejects_retired_tag_and_keeps_bought() {
+    use panzk_zkvm::solana_squared::shielded_amm::{Proven, ShieldedKey};
+    let key = ShieldedKey { asset: 7, pool: [3; 50], slack: [0; 2], floor: 1, epoch_slots: 10, out: None };
+    let mut w = BinWriter::new();
+    w.u8(5);
+    write_shielded_key(&mut w, &key);
+    w.bytes(&ShieldedView::new(0).to_bytes());
+    w.u32(0);
+    let prefix = w.finish();
+    let bought = [&prefix[..], &[2, 0, 0, 0, 0]].concat();
+    assert_eq!(encode_claim_proof(&decode_claim_proof(&bought).unwrap()).unwrap(), bought);
+
+    // A complete old frame with no intents, so a short read cannot explain rejection.
+    let mut w = BinWriter::new();
+    w.u8(1);
+    w.bool(false);
+    for _ in 0..8 {
+        w.u64(1);
+    }
+    w.u32(0);
+    w.fixed(&[0; 32]);
+    w.u32(0);
+    w.bytes(&Proven::OnL1(b"SLAB".to_vec()).to_bytes());
+    assert!(decode_claim_proof(&[prefix, w.finish()].concat()).is_none());
+}
+
 /// What shows a claim, by itself: as a prover's job has it.
 pub fn encode_claim_proof(p: &Proof) -> Result<Vec<u8>, String> {
     let mut w = BinWriter::new();
@@ -1170,41 +1180,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                         opening: read_tx_opening(r)?,
                     }
                 }
-                1 => {
-                    let ask = Ask {
-                        sell: r.bool()?,
-                        amount: r.u64()?,
-                        least: r.u64()?,
-                    };
-                    let paid = r.u64()?;
-                    let fee = r.u64()?;
-                    let rate = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
-                    let ni = r.u32()? as usize;
-                    if ni > SLOTS {
-                        return None;
-                    }
-                    let (mut intents, mut until, mut payouts) = (vec![], vec![], vec![]);
-                    for _ in 0..ni {
-                        intents.push(Spend::from_bytes(r.slice(8 << 20)?)?);
-                        until.push(r.u64()?);
-                        payouts.push(r.fixed::<32>()?);
-                    }
-                    let back = r.fixed::<32>()?;
-                    let passed = (0..r.u32().filter(|n| *n as usize <= SLOTS)?).map(|_| r.fixed::<32>()).collect::<Option<Vec<_>>>()?;
-                    let proof = Proven::from_bytes(r.slice(16 << 20)?)?;
-                    ShieldedOp::Swap(Box::new(ShieldedSwap {
-                        ask,
-                        paid,
-                        fee,
-                        rate,
-                        intents,
-                        until,
-                        payouts,
-                        back,
-                        passed,
-                        proof,
-                    }))
-                }
+                // Tag 1 is retired. Keep the remaining operation numbers stable.
                 2 => {
                     let nb = r.u32()? as usize;
                     if nb > 256 {
