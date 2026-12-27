@@ -3,6 +3,7 @@ import Dsig.Tactics.StdAxioms
 import Dsig.Prelude.CountingGame
 import Dsig.Prelude.ProbabilisticRelationalHoare
 import Dsig.Crypto.OpeningMask
+import Dsig.Crypto.OpeningShipped
 import Dsig.Crypto.RowRank
 import Dsig.Crypto.ZkSumcheckChar2
 import Dsig.Crypto.UniformZkWholeProofHvzk
@@ -248,7 +249,176 @@ theorem h2_from_pencil_rank {F : Type} [Field F] [DecidableEq F] (h2 : (2 : F) =
   exact rowsReach_of_reaches_le h2 hS (hC w0) (hC w1) hn emb out hemb_supp hemb_fib hstage hfac
     (Dsig.Crypto.RowRank.reaches_of_rank h2 J n hJ w0 w1 hRank)
 
+/-- The two committed words a,b in each limb encode a + b(X + X²).
+The prefix product p rescales both. The incoming claim difference d supplies
+the linear term. This is the update checked by equation 3 in pcs_prefix. -/
+def directRound {K : Type} [CommRing K] (p a b d x : K) : K :=
+  p * a + x * (d + p * b + x * (p * b))
+
+theorem directRound_conservation (h2 : (2 : F) = 0) (p a b d x : F) :
+    directRound p a b d 0 + directRound p a b d 1 = d ∧
+    directRound p a b d x = d * x + p * (a + (x + x * x) * b) := by
+  unfold directRound
+  constructor <;> grind
+
+/-- At fixed prior challenges every message displacement has a unique
+preimage on the corresponding committed coefficient. The zero-prefix
+case is excluded by the public row check. -/
+theorem directRound_bijection {K : Type} [Field K] (h2 : (2 : K) = 0)
+    (p : K) (hp : p ≠ 0) (a x y : K) :
+    let shift := fun t : K => t + p⁻¹ * (x + y)
+    shift (shift a) = a ∧ y + p * shift a = x + p * a := by
+  have hi := Field.mul_inv_cancel hp
+  dsimp only
+  constructor <;> grind
+
+/-- H2 for the constant-weight row fold of prfpcs/2. After the opened
+fibers have been cancelled, the remaining coefficients are those of a
+multiple of their common vanishing polynomial. Each coefficient uses
+the same five-by-six matrix of row weights (up to the common nonzero high
+selector). No degree shift or affine pencil is involved. -/
+theorem h2_from_direct_rank {K : Type} [Field K] [DecidableEq K] (h2 : (2 : K) = 0)
+    {I A B C : Type} {row : I → Bool}
+    {Fib : (I → K) → A → K} {S : (I → K) → B → K}
+    (M : Nat → Nat → K) (high : K) (hne : high ≠ 0)
+    (emb : (C → Nat → K) → I → K) (out : (C → Fin 5 → K) → B → K)
+    (hemb : ∀ e, Supp row (emb e) ∧ Fib (emb e) = zero)
+    (hstage : ∀ e, S (emb e) = out (fun c i => high *
+      Dsig.Crypto.ZkSumcheckChar2.psum 6 (fun j => M i.val j * e c j)))
+    (hfac : ∀ x, Fib x = zero → ∃ T, S x = out T)
+    (hs : Additive S) (rank : (Dsig.Crypto.RowRank.eliminate 5 6 M).2.length = 5) :
+    RowsReachStage row Fib S := by
+  intro x hx
+  obtain ⟨T, hT⟩ := hfac x hx
+  have sol (c : C) := Dsig.Crypto.RowRank.solvable_of_eliminate h2 5 6 M rank
+    (fun i => if hi : i < 5 then high⁻¹ * T c ⟨i, hi⟩ else 0)
+  let e := fun c => Classical.choose (sol c)
+  refine ⟨emb e, (hemb e).1, (hemb e).2, ?_⟩
+  have hit : (fun c (i : Fin 5) => high *
+      Dsig.Crypto.ZkSumcheckChar2.psum 6 (fun j => M i.val j * e c j)) = T := by
+    funext c i
+    have he := (Classical.choose_spec (sol c)).2 i.val i.isLt
+    simp only [i.isLt, ↓reduceDIte] at he
+    unfold e
+    rw [he, ← Semiring.mul_assoc, Field.mul_inv_cancel hne, Semiring.one_mul]
+  rw [hs x (emb e), hT, hstage, hit, add_self_char_two h2]
+
 end DirectMaskAlgebra
+
+namespace ConstantFold
+
+open Dsig.Crypto.ZkSumcheckChar2 (psum psum_add psum_congr psum_mul_left)
+open Dsig.Crypto.PadsInterpolation (psum_zero')
+open Dsig.Crypto.OpeningShipped (psum_comm)
+
+variable {K Q : Type} [Field K] [DecidableEq K]
+
+/-- Order the six uniform rows first, then all the live data rows. A fiber
+is the same linear functional of every row (the queried column of the code). -/
+def fibers (width : Nat) (atQ : Q → Nat → K) (x : Nat × Nat → K) (j : Nat × Q) : K :=
+  psum width (fun y => atQ j.2 y * x (j.1, y))
+
+/-- Five limbs at each coefficient of the folded polynomial. M's first six
+columns are the limbs of the six row weights, in the same basis as the data
+weights. Multiplying the entire output by a common nonzero field element
+does not change the kernel. -/
+def stage (n : Nat) (M : Nat → Nat → K) (x : Nat × Nat → K) (i : Fin 5 × Nat) : K :=
+  psum n (fun j => M i.1.val j * x (j, i.2))
+
+private theorem initialSix (f : Nat → K) (hf : ∀ j, 6 ≤ j → f j = 0) (n : Nat) (hn : 6 ≤ n) :
+    psum n f = psum 6 f := by
+  induction n with
+  | zero => omega
+  | succ n ih =>
+    by_cases h : n < 6
+    · rw [show n + 1 = 6 by omega]
+    rw [psum, hf n (by omega), Semiring.add_zero, ih (by omega)]
+
+/-- No polynomial factorization hypothesis. Solve just once for the
+five-limb weight of each source row. The resulting linear combination
+is applied to every column of that row. Hence it preserves *all* zero
+fibers simultaneously, for arbitrary linear encoding and any query set. -/
+theorem rowsReach (h2 : (2 : K) = 0) (n width : Nat) (hn : 6 ≤ n)
+    (atQ : Q → Nat → K) (M : Nat → Nat → K)
+    (rank : (Dsig.Crypto.RowRank.eliminate 5 6 M).2.length = 5) :
+    RowsReachStage (fun j => decide (j.1 < 6)) (fibers width atQ) (stage n M) := by
+  intro x hx
+  have sol (u : Nat) := Dsig.Crypto.RowRank.solvable_of_eliminate h2 5 6 M rank (fun i => M i u)
+  let a := fun u => Classical.choose (sol u)
+  let e := fun j : Nat × Nat => psum n (fun u => a u j.1 * x (u, j.2))
+  have off (j y : Nat) (hj : 6 ≤ j) : e (j,y) = 0 := by
+    unfold e
+    refine (psum_congr n _ (fun _ => 0) ?_).trans (psum_zero' n)
+    intro u _
+    rw [show a u j = 0 from (Classical.choose_spec (sol u)).1 j hj, Semiring.zero_mul]
+  refine ⟨e, ?_, ?_, ?_⟩
+  · rintro ⟨j,y⟩ h
+    apply off
+    simp at h
+    exact h
+  · funext jq
+    unfold fibers e
+    simp only [← psum_mul_left]
+    rw [psum_comm (fun y u => atQ jq.2 y * (a u jq.1 * x (u,y))) n width]
+    refine (psum_congr n _ (fun _ => 0) ?_).trans (psum_zero' n)
+    intro u _
+    have ht : psum width (fun y => atQ jq.2 y * x (u,y)) = 0 :=
+      congrFun hx (u, jq.2)
+    rw [psum_congr width _ (fun y => a u jq.1 * (atQ jq.2 y * x (u,y))) (fun _ _ => by grind),
+      psum_mul_left, ht, Semiring.mul_zero]
+  · have he : stage n M e = stage n M x := by
+      funext i
+      unfold stage
+      rw [initialSix _ (fun j hj => by rw [off j i.2 hj, Semiring.mul_zero]) n hn]
+      unfold e
+      simp only [← psum_mul_left]
+      rw [psum_comm (fun j u => M i.1.val j * (a u j * x (u,i.2))) n 6]
+      apply psum_congr
+      intro u _
+      have hu : psum 6 (fun j => M i.1.val j * a u j) = M i.1.val u :=
+        (Classical.choose_spec (sol u)).2 i.1.val i.1.isLt
+      rw [psum_congr 6 _ (fun j => x (u,i.2) * (M i.1.val j * a u j)) (fun _ _ => by grind),
+        psum_mul_left, hu]
+      grind
+    have hs : stage n M (add x e) = add (stage n M x) (stage n M e) := by
+      funext i
+      simp only [add, stage, Semiring.left_distrib, psum_add]
+    rw [hs, he, add_self_char_two h2]
+
+
+/-- Restrict the preceding calculation to the actual finite table. In particular
+the tape index in the coupling does not include infinitely many unused rows. -/
+def extend {n w : Nat} (x : Fin n × Fin w → K) (j : Nat × Nat) : K :=
+  if hj : j.1 < n then if hy : j.2 < w then x (⟨j.1,hj⟩, ⟨j.2,hy⟩) else 0 else 0
+
+theorem finiteRowsReach (h2 : (2 : K) = 0) (n w : Nat) (hn : 6 ≤ n)
+    (atQ : Q → Nat → K) (M : Nat → Nat → K)
+    (rank : (Dsig.Crypto.RowRank.eliminate 5 6 M).2.length = 5) :
+    RowsReachStage (fun j : Fin n × Fin w => decide (j.1.val < 6))
+      (fun x (j : Fin n × Q) => fibers w atQ (extend x) (j.1.val,j.2))
+      (fun x (i : Fin 5 × Fin w) => stage n M (extend x) (i.1,i.2.val)) := by
+  intro x hx
+  have hx' : fibers w atQ (extend x) = zero := by
+    funext j
+    by_cases h : j.1 < n
+    · exact congrFun hx (⟨j.1,h⟩,j.2)
+    · simp only [fibers, extend, h, ↓reduceDIte, Semiring.mul_zero, psum_zero', zero]
+  obtain ⟨e, hs, hf, he⟩ := rowsReach h2 n w hn atQ M rank _ hx'
+  let z := fun j : Fin n × Fin w => e (j.1.val, j.2.val)
+  refine ⟨z, fun j hj => hs (j.1.val,j.2.val) hj, ?_, ?_⟩
+  · funext j
+    refine Eq.trans ?_ (congrFun hf (j.1.val,j.2))
+    apply psum_congr
+    intro y hy
+    simp only [extend, z, j.1.isLt, hy, ↓reduceDIte]
+  · funext i
+    refine Eq.trans ?_ (congrFun he (i.1,i.2.val))
+    apply psum_congr
+    intro j hj
+    simp only [extend, z, add, i.2.isLt, hj, ↓reduceDIte]
+
+end ConstantFold
+
 
 /-! ## 2. Joint Tape Bijection & Exact `pRHL` `TV = 0` Whole-Proof HVZK -/
 
@@ -553,6 +723,37 @@ theorem char2Split_prhl_zero_dist (h2 : (2 : F) = 0) {tapeSize : Nat}
 
 end Char2Split
 
+/-- Six constant-weight rows suffice for the fixed-coin split-tape view.
+The encoder supplies the vanishing-polynomial factorization and the ordinary
+pad condition. The only rank premise is the one checked by direct_row_rank. -/
+theorem directSix_prhl_zero_dist {K C : Type} [Field K] [DecidableEq K]
+    {m nf ns tapeSize : Nat}
+    (base : UniformWholeSystem K Idx KF KL KS KW Shape PubIo Witness Coins m)
+    (γ : K) (fibPos : KMF → Fin nf → Idx) (fibWeight : KMF → Fin nf → K)
+    (stagePos : KS → Fin ns → Sum Idx KL) (stageWeight : KS → Fin ns → K)
+    (check : PublicStatement Shape PubIo → Coins → Bool)
+    (h2 : (2 : K) = 0)
+    (codec : DirectTapeCodec K Idx (Sum Idx KL) base.pad base.row tapeSize)
+    (hpads : PadsReachFibers base.pad base.row base.Fib)
+    (M : Nat → Nat → K) (high : K) (hne : high ≠ 0)
+    (emb : (C → Nat → K) → Idx → K) (out : (C → Fin 5 → K) → KS → K)
+    (hemb : ∀ e, Supp base.row (emb e) ∧ base.Fib (emb e) = zero)
+    (hstage : ∀ e, base.S (emb e) = out (fun c i => high *
+      Dsig.Crypto.ZkSumcheckChar2.psum 6 (fun j => M i.val j * e c j)))
+    (hfac : ∀ x, base.Fib x = zero → ∃ T, base.S x = out T)
+    (rank : (Dsig.Crypto.RowRank.eliminate 5 6 M).2.length = 5)
+    (stmt : PublicStatement Shape PubIo) (coins : Coins) (w0 w1 : Witness)
+    (hw0 : base.validWitness stmt w0) (hw1 : base.validWitness stmt w1) :
+    let sys := ofChar2Split base γ fibPos fibWeight stagePos stageWeight check
+    let p := directProverDist sys codec stmt coins w0
+    let q := directProverDist sys codec stmt coins w1
+    PrhlTriple tapeSize p q Eq 0 ∧ PrhlCoupling tapeSize tapeSize p q Eq 0 ∧
+      ∀ D : Option (DirectMaskedView K KF KMF KL KS) → Bool, natAbsDiff (p.mass D) (q.mass D) = 0 := by
+  exact char2Split_prhl_zero_dist base γ fibPos fibWeight stagePos stageWeight check h2 codec hpads
+    (h2_from_direct_rank h2 M high hne emb out hemb hstage hfac base.hS rank)
+    stmt coins w0 w1 hw0 hw1
+
+
 /-- **Zero Witness-Dependent Retry Leakage (`direct_mask_zero_retry_leakage`):**
 Whether `pencilCheck` passes depends exclusively on `(stmt, coins)` and never on the witness. -/
 theorem direct_mask_zero_retry_leakage
@@ -624,6 +825,8 @@ end ConcreteTeeth
 end Dsig.Crypto.UniformChar2MaskHvzk
 
 #assert_std_axioms
+  Dsig.Crypto.UniformChar2MaskHvzk.ConstantFold.finiteRowsReach
+  Dsig.Crypto.UniformChar2MaskHvzk.ConstantFold.rowsReach
   Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_char2Split
   Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_of_pads_and_rows
   Dsig.Crypto.UniformChar2MaskHvzk.directLRReach_toy
@@ -631,6 +834,9 @@ end Dsig.Crypto.UniformChar2MaskHvzk
   Dsig.Crypto.UniformChar2MaskHvzk.virtualStage1Cancel_of_linear
   Dsig.Crypto.UniformChar2MaskHvzk.direct_masked_ker_of_pencil
   Dsig.Crypto.UniformChar2MaskHvzk.h2_from_pencil_rank
+  Dsig.Crypto.UniformChar2MaskHvzk.directRound_conservation
+  Dsig.Crypto.UniformChar2MaskHvzk.directRound_bijection
+  Dsig.Crypto.UniformChar2MaskHvzk.h2_from_direct_rank
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskTape.shift_invol
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskTape.shift_injective
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskTape.shift_surjective
@@ -638,6 +844,7 @@ end Dsig.Crypto.UniformChar2MaskHvzk
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.direct_mask_prhl_zero_dist
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.ofChar2Split
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.char2Split_prhl_zero_dist
+  Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.directSix_prhl_zero_dist
   Dsig.Crypto.UniformChar2MaskHvzk.DirectMaskedUniformSystem.direct_mask_zero_retry_leakage
   Dsig.Crypto.UniformChar2MaskHvzk.tooth_unmasked_lr_leaks_without_h3
   Dsig.Crypto.UniformChar2MaskHvzk.tooth_omitting_mS1_breaks_direct_cancel

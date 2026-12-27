@@ -938,7 +938,9 @@ impl CoPrefixStatement {
     pub fn validate(&self) -> Result<(), CoSnarkError> {
         self.plan.validate()?;
         if self.n_parties < 2
-            || self.plan.uniform_rows() == 0
+            // This collaborative protocol reveals authenticated intermediate
+            // messages before the local direct-mode retry decision.
+            || self.plan.uniform_rows() < crate::pcs::uniform::MIN_UNIFORM_ROWS_128
             || self.plan.params().target != BinTarget::Qrom128
         {
             return Err(CoSnarkError::Shape);
@@ -1707,7 +1709,7 @@ fn prove_co_prefix_binpcs_inner(
         let c0 = net.open_and_verify(&c0_auth, sf, mf)?;
         let c2 = net.open_and_verify(&c2_auth, None, None)?;
 
-        let [mu0, mu2] = blind.stage0_round_mask(round);
+        let [mu0, mu2] = blind.stage0_round_mask(round, &r_row);
         let msg = [c0 ^ mu0, c2 ^ mu2];
         stage0_sumcheck.push(msg);
         // Match `pcs.rs::sumcheck_challenge` bit-for-bit.
@@ -2959,6 +2961,14 @@ mod tests {
     fn qrom128_hiding_plan() -> PrefixBinPcs {
         let params = BinPcsParams::for_target(20, BinTarget::Qrom128).unwrap();
         PrefixBinPcs::new_hiding(params, 2, 16).unwrap()
+    }
+
+    #[test]
+    fn co_prefix_requires_legacy_rows_before_any_seat_sends() {
+        let params = BinPcsParams::for_target(20, BinTarget::Qrom128).unwrap();
+        let plan = PrefixBinPcs::new_direct_hiding(params, 2).unwrap();
+        let statement = CoPrefixStatement { plan, n_parties: 3, linear_constraints: vec![], quad_block: None };
+        assert!(matches!(statement.validate(), Err(CoSnarkError::Shape)));
     }
 
     /// Build a valid witness + public statement containing:

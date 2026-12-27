@@ -317,3 +317,52 @@ fn tiled_lanes_are_one_block_with_the_rows_of_every_slot() {
     pad[3 * stride + 6] ^= 1;
     prove_verify(&pad).unwrap();
 }
+
+#[test]
+fn direct_prefix_slab_binds_the_real_coprocessors_and_bank() {
+    use dsig_slab::zk::{PlanChoice, direct::DirectOpening};
+    use dsig_binfield::{BinPcsParams, BinTarget};
+    let s = setup();
+    let data = honest(&s);
+    let co = WordAndCo::new(&s.layout, "prog", &s.sys).unwrap();
+    let w = wiring(&s, &co, &s.inputs);
+    let shapes = vec![co.hidden_shape(&s.layout).mask_shape(), w.hidden_shape(&s.layout).mask_shape()];
+    let profile = BinZkProfile::Standard128;
+    let choice = PlanChoice::Pinned(BinPcsParams::for_target(20, BinTarget::Qrom128).unwrap());
+    let mut rng = XofRng::from_seed([38; 32]);
+    let tx = || BinTranscript::new(b"direct-slab-test");
+    let mut tp = tx();
+    let mut p = ZkSlabProver::commit_direct(s.layout.clone(), &data, &shapes, b"stmt", profile, &choice, &mut rng, &mut tp).unwrap();
+    let cp = p.run_hidden(&co, &mut rng, &mut tp).unwrap();
+    let wp = p.run_hidden(&w, &mut rng, &mut tp).unwrap();
+    let opening = p.open_direct(&mut tp).unwrap();
+    let bytes = opening.direct_bytes().unwrap();
+    assert!(ZkUniformOpening::from_bytes(&bytes).is_none());
+    assert!(DirectOpening::from_direct_bytes(&bytes[..bytes.len()-1]).is_none());
+    assert!(DirectOpening::from_direct_bytes(&[&bytes[..], &[0]].concat()).is_none());
+    let row_count = 8 + 8 + 48 + 8 + opening.batch.byte_len();
+    let trace_count = row_count + 8 + 48;
+    let unification_count = trace_count + 8 + 320 * 8 + 3 * 40;
+    for at in [row_count, trace_count, unification_count, bytes.len() - 8] {
+        let mut malformed = bytes.clone();
+        malformed[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(DirectOpening::from_direct_bytes(&malformed).is_none(), "count at {at}");
+    }
+    assert_eq!(DirectOpening::from_direct_bytes(&bytes).as_ref(), Some(&opening));
+    let opening = DirectOpening::from_direct_bytes(&bytes).unwrap();
+    let check = |o: &DirectOpening, tv: &mut BinTranscript| {
+        let mut v = ZkSlabVerifier::new_direct(s.layout.clone(), &shapes, o, b"stmt", profile, &choice, tv).unwrap();
+        v.run_hidden(&co, &cp, tv).unwrap();
+        v.run_hidden(&w, &wp, tv).unwrap();
+        v.finish_direct(o, tv)
+    };
+    let mut tv = tx();
+    check(&opening, &mut tv).unwrap();
+    assert_eq!(tp.challenge_ext(), tv.challenge_ext());
+    let mut changed = opening.clone();
+    changed.batch.value ^= BinExt::ONE;
+    assert!(check(&changed, &mut tx()).is_err());
+    let mut changed = opening;
+    changed.pcs.zk_blind.as_mut().unwrap().blind_opening.base_fibers[0] ^= GF2_64::ONE;
+    assert!(check(&changed, &mut tx()).is_err());
+}

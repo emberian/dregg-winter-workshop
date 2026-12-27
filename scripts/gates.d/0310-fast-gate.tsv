@@ -1,3 +1,4 @@
 fast-gate	dsig-field	lib	-	par::	light	-	-
 fast-gate	dsig-binfield	lib	-	pcs:: pcs_plan::	light	-	-
 fast-gate	dsig-binfield	lib	-	gf256_rank::tests::	light	-	-
+fast-gate	dsig-binfield	lib	row-lab	pcs::prefix::tests::keccak_prefix_real_fibers_refuse_native_and_streaming	light	-	--exact

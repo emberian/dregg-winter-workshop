@@ -22,6 +22,9 @@
 //!   and every linear bank query is folded into a single [`WordClaim`] discharged in ONE coset
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
+#[path = "zk_direct.rs"]
+pub mod direct;
+
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
 use dsig_binfield::pcs_plan::Destination;
 #[cfg(feature = "bilinear-probe")]
@@ -101,11 +104,11 @@ pub enum ZkSlabError<E> {
 /// padded claim-batch sum-check proof (with clear final `m~(r)`), and one `BinPcsProof` with a
 /// folded bank [`WordClaim`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZkUniformOpening<E: ChallengeField = BinExt> {
+pub struct ZkUniformOpening<E: ChallengeField = BinExt, P = BinPcsProof<E>> {
     pub profile: BinZkProfile,
     pub commitment: BinCommitment,
     pub batch: ClaimBatchProof<E>,
-    pub pcs: BinPcsProof<E>,
+    pub pcs: P,
 }
 
 /// The wire tag of a [`ZkUniformOpening`].
@@ -532,6 +535,7 @@ pub(crate) fn bank_word_claim<E: ChallengeField>(reserved: &ReservedLayout, q: S
 #[derive(Clone, Copy)]
 enum UniformBackend {
     Coset,
+    Direct,
     #[cfg(feature = "row-lab")]
     RowLab,
 }
@@ -570,6 +574,11 @@ impl UniformBackend {
             };
             _t.absorb_header(LABEL_STATEMENT, domain);
         }
+        if matches!(self, Self::Direct) {
+            let prefix = direct::prefix(&plan, &reserved)?;
+            _t.absorb_header(LABEL_STATEMENT, b"dsig-spine/zk/pcs/direct/v2");
+            _t.absorb_words(LABEL_STATEMENT, &prefix.descriptor_words());
+        }
         Ok((plan, reserved))
     }
 
@@ -607,10 +616,11 @@ impl UniformBackend {
         refill: Option<&dyn Fn() -> Vec<u64>>,
         bank: &[E],
         coins: &mut XofRng,
-    ) -> Result<CommittedPcs, PaddingError> {
+    ) -> Result<(CommittedPcs, Option<Vec<u64>>), ZkSlabError<core::convert::Infallible>> {
         match self {
+            Self::Direct => direct::commit(plan, reserved, data, bank, coins),
             Self::Coset => {
-                reserved.check_padding(data)?;
+                reserved.check_padding(data).map_err(ZkSlabError::Padding)?;
                 let words = code_order(plan, reserved, data, bank, coins);
                 let refill = refill.filter(|_| !pcs::keeps_code(&plan.params));
                 if refill.is_some() {
@@ -622,12 +632,12 @@ impl UniformBackend {
                     data.0 = refill();
                     assert_eq!(data.len(), reserved.logical().words(), "the logical table again");
                 }
-                Ok(CommittedPcs::Coset(state))
+                Ok((CommittedPcs::Coset(state), None))
             }
             #[cfg(feature = "row-lab")]
             Self::RowLab => {
-                let table = SecretWords(self.table(plan, reserved, data, bank, coins)?);
-                Ok(CommittedPcs::RowLab(pcs::row_lab::RowState::commit(&table)))
+                let table = SecretWords(self.table(plan, reserved, data, bank, coins).map_err(ZkSlabError::Padding)?);
+                Ok((CommittedPcs::RowLab(pcs::row_lab::RowState::commit(&table)), None))
             }
         }
     }
@@ -638,6 +648,7 @@ impl UniformBackend {
     /// Commit a table given in its own order, any words in it.
     fn commit_table(self, plan: &UniformPlan, table: &[u64]) -> CommittedPcs {
         match self {
+            Self::Direct => unreachable!("direct commitments retain the table"),
             Self::Coset => {
                 let code_order = arena::map(table.len(), 1 << 14, |c| GF2_64(table[plan.table_index(c)]));
                 CommittedPcs::Coset(pcs::commit_owned(&plan.params, code_order).1)
@@ -742,6 +753,7 @@ fn into_code_order(plan: &UniformPlan, table: &mut [GF2_64]) {
 
 enum CommittedPcs {
     Coset(BinProverState),
+    Direct(Box<pcs::prefix::PrefixProverState>, XofRng),
     #[cfg(feature = "row-lab")]
     RowLab(pcs::row_lab::RowState),
 }
@@ -750,6 +762,7 @@ impl CommittedPcs {
     fn commitment(&self) -> &BinCommitment {
         match self {
             Self::Coset(state) => state.commitment(),
+            Self::Direct(state, _) => state.commitment(),
             #[cfg(feature = "row-lab")]
             Self::RowLab(state) => state.commitment(),
         }
@@ -974,6 +987,7 @@ impl<E: MulField> ZkSlabProver<E> {
         let shape_bytes: Vec<u8> = shape_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let rng_label: &[u8] = match backend {
             UniformBackend::Coset => LABEL_PROVER_RNG,
+            UniformBackend::Direct => b"dsig-spine/zk/prover-rng/direct/v2",
             #[cfg(feature = "row-lab")]
             UniformBackend::RowLab => b"dsig-spine/zk/prover-rng/quarter-row-lab/v1",
         };
@@ -1029,7 +1043,7 @@ impl<E: MulField> ZkSlabProver<E> {
         let on_device = None;
         let (pcs_state, committed_table) = match on_device {
             Some(committed) => committed,
-            None => (backend.commit(&plan, &reserved, &mut data, refill, &bank.values, rng).map_err(ZkSlabError::Padding)?, None),
+            None => backend.commit(&plan, &reserved, &mut data, refill, &bank.values, rng)?,
         };
         laps.lap("zk commit: code order, encode, Merkle");
         if crate::slab::trace_enabled() {
@@ -1121,6 +1135,39 @@ impl<E: MulField> ZkSlabProver<E> {
         self.open_uniform_encoded(pcs::FiberWire::Full, t)
     }
 
+    fn reduce_claims(
+        &mut self, table: &[u64], start: crate::slab::Span, t: &mut BinTranscript,
+    ) -> Result<(ClaimBatchProof<E>, Vec<E>, Option<WordClaim<E>>), ZkSlabError<core::convert::Infallible>> {
+        let n_claims = self.claims.len();
+        let batch_base = self.batch_mask.1.offsets[0];
+        let batch_pads = self.batch_mask.0.polys[0].as_slice();
+        let (batch, point, batch_q) = prove_claim_batch_hidden(
+            &self.uniform.reserved,
+            table,
+            &self.claims,
+            batch_base,
+            batch_pads,
+            t,
+        )
+        .map_err(|_| ZkSlabError::Batch)?;
+        if let Some(q) = batch_q {
+            self.sparse.push(q);
+        }
+        let word_claim = fold_bank_queries(&self.uniform.reserved, self.bank.values.len(), &self.sparse, t)?;
+        if crate::slab::trace_enabled() {
+            crate::slab::trace(
+                "zk uniform batch",
+                start,
+                format_args!(
+                    "{n_claims} claims, {} queries -> {} word terms",
+                    self.sparse.len(),
+                    word_claim.as_ref().map_or(0, |w| w.terms.len())
+                ),
+            );
+        }
+        Ok((batch, point, word_claim))
+    }
+
     /// Apply the enclosing protocol's wire codec after generating the same opening.
     pub fn open_uniform_encoded(
         mut self,
@@ -1164,33 +1211,7 @@ impl<E: MulField> ZkSlabProver<E> {
         };
         self.data_words.clear();
         let table: &[u64] = held.as_deref().unwrap_or(as_words(&made));
-        let n_claims = self.claims.len();
-        let batch_base = self.batch_mask.1.offsets[0];
-        let batch_pads = self.batch_mask.0.polys[0].as_slice();
-        let (batch, point, batch_q) = prove_claim_batch_hidden(
-            &self.uniform.reserved,
-            table,
-            &self.claims,
-            batch_base,
-            batch_pads,
-            t,
-        )
-        .map_err(|_| ZkSlabError::Batch)?;
-        if let Some(q) = batch_q {
-            self.sparse.push(q);
-        }
-        let word_claim = fold_bank_queries(&self.uniform.reserved, self.bank.values.len(), &self.sparse, t)?;
-        if crate::slab::trace_enabled() {
-            crate::slab::trace(
-                "zk uniform batch",
-                start,
-                format_args!(
-                    "{n_claims} claims, {} queries -> {} word terms",
-                    self.sparse.len(),
-                    word_claim.as_ref().map_or(0, |w| w.terms.len())
-                ),
-            );
-        }
+        let (batch, point, word_claim) = self.reduce_claims(table, start, t)?;
         let start = crate::slab::Span::now();
         let eval_claim = [(point, batch.value)];
         // The probe reads `GF(2^320)` claims.
@@ -1209,6 +1230,7 @@ impl<E: MulField> ZkSlabProver<E> {
         }
         let u = &mut *self.uniform;
         let pcs = match &mut u.pcs_state {
+            CommittedPcs::Direct(..) => return Err(ZkSlabError::Pcs(BinPcsError::Shape)),
             CommittedPcs::Coset(state) => {
                 // The opening reads the state's coefficients.
                 if state.is_aside() {
@@ -1303,10 +1325,10 @@ impl<E: MulField> ZkSlabVerifier<E> {
         Self::new_with_backend(layout, shapes, opening, statement, profile, choice, t, UniformBackend::RowLab)
     }
 
-    fn new_with_backend(
+    fn new_with_backend<P>(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
-        opening: &ZkUniformOpening<E>,
+        opening: &ZkUniformOpening<E, P>,
         statement: &[u8],
         profile: BinZkProfile,
         choice: &PlanChoice,
@@ -1410,14 +1432,9 @@ impl<E: MulField> ZkSlabVerifier<E> {
         self.finish_with_rows(opening, wire, t, #[cfg(feature = "row-lab")] |_| {})
     }
 
-    /// Deliver the reconstructed columns only after the complete native row check.
-    pub fn finish_with_rows(
-        mut self,
-        opening: &ZkUniformOpening<E>,
-        wire: pcs::FiberWire,
-        t: &mut BinTranscript,
-        #[cfg(feature = "row-lab")] emit: impl FnOnce(pcs::row_lab::RowOpening),
-    ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+    fn check_claims<P>(
+        &mut self, opening: &ZkUniformOpening<E, P>, t: &mut BinTranscript,
+    ) -> Result<((Vec<E>, E), Option<WordClaim<E>>), ZkSlabError<core::convert::Infallible>> {
         if opening.profile != self.profile {
             return Err(ZkSlabError::ProfileMismatch);
         }
@@ -1430,7 +1447,7 @@ impl<E: MulField> ZkSlabVerifier<E> {
         // `DSIG_SLAB_TRACE=1`: the claim batch's and the bank fold's wall times; the opening's
         // parts are `DSIG_PCS_TRACE=1`'s `verify:` lines.
         let mut laps = crate::slab::PhaseTimer::start();
-        let u = *self.uniform;
+        let u = &*self.uniform;
         let batch_base = self.batch_layout.offsets[0];
         let (reduced, batch_q) = verify_claim_batch_hidden(&u.reserved, &self.claims, batch_base, &opening.batch, t)
             .map_err(|_| ZkSlabError::Batch)?;
@@ -1444,7 +1461,21 @@ impl<E: MulField> ZkSlabVerifier<E> {
             _ => return Err(ZkSlabError::Masks),
         };
         laps.lap("verify: bank fold");
+        Ok((reduced, word_claim))
+    }
+
+    /// Deliver the reconstructed columns only after the complete native row check.
+    pub fn finish_with_rows(
+        mut self,
+        opening: &ZkUniformOpening<E>,
+        wire: pcs::FiberWire,
+        t: &mut BinTranscript,
+        #[cfg(feature = "row-lab")] emit: impl FnOnce(pcs::row_lab::RowOpening),
+    ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+        let (reduced, word_claim) = self.check_claims(opening, t)?;
+        let u = *self.uniform;
         match u.backend {
+            UniformBackend::Direct => Err(ZkSlabError::Pcs(BinPcsError::Shape)),
             UniformBackend::Coset => u.plan
                 .verify_bound_encoded(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, wire, t)
                 .map_err(ZkSlabError::Pcs),
@@ -2067,6 +2098,7 @@ mod tests {
         }
         let eval = (r_batch.clone(), batch_a.value);
         let (pcs_a, solver) = match &state_a {
+            CommittedPcs::Direct(..) => unreachable!("affine solver"),
             CommittedPcs::Coset(state) => {
                 let claims = [eval];
                 let (proof, coins) = plan
@@ -2301,6 +2333,7 @@ mod tests {
 
         let eval_b = (r_batch_b, batch_b.value);
         let pcs_b = match &state_b {
+            CommittedPcs::Direct(..) => unreachable!("affine solver"),
             CommittedPcs::Coset(state) => plan
                 .open_bound(&bound_b, state, &[eval_b], word_claim_b.as_ref(), &mut t_b)
                 .expect("general position"),
@@ -2334,6 +2367,7 @@ mod tests {
         }
         let vwc = fold_bank_queries(&reserved, total_slots, &vq, &mut tv_b).unwrap();
         match backend {
+            UniformBackend::Direct => unreachable!("affine solver"),
             UniformBackend::Coset => plan.verify_bound(&bound_b, comm_b, &[vred], vwc.as_ref(), &pcs_b, &mut tv_b).unwrap(),
             #[cfg(feature = "row-lab")]
             UniformBackend::RowLab => pcs::row_lab::verify(&bound_b, comm_b, &vred, vwc.as_ref().unwrap(), &pcs_b, &mut tv_b).unwrap(),

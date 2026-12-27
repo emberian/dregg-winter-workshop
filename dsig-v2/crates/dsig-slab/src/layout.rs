@@ -1089,6 +1089,16 @@ impl ReservedLayout {
         self.pieces.len()
     }
 
+    /// Exclusive word bound for the public placement. A prefix commitment may
+    /// omit rows beyond it regardless of the witness or sampled bank values.
+    pub(crate) fn live_word_end(&self) -> usize {
+        let piece = self.by_offset.last().map_or(0, |&i| {
+            let p = &self.pieces[i];
+            (p.offset + (1u64 << p.vars)).div_ceil(64) as usize
+        });
+        self.bank_ranges.iter().map(|r| r.end).max().unwrap_or(0).max(piece)
+    }
+
     pub fn bank_words(&self) -> usize {
         self.bank_words
     }
