@@ -197,7 +197,7 @@ theorem withdraw_signs (r : Dispatched S g m opWithdrawStake) (B : Began g₀ g 
     obtain ⟨m1, h1, r1⟩ := all_ok r
     rw [(must_ok h1).2] at r1
     obtain ⟨m2, h2, r2⟩ := all_ok r1
-    rw [(must_ok h2).2] at r2
+    rw [AccountScan.need_same h2] at r2
     obtain ⟨m3, h3, -⟩ := all_ok r2
     obtain ⟨x, y, hx, hy, ne⟩ := ne_held (must_ok h3).1
     cases hy
