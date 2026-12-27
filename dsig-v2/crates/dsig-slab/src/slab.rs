@@ -363,8 +363,9 @@ pub struct SlabProver<E: ChallengeField = BinExt> {
     bound: BoundStatement,
     /// The logical table.
     words: Vec<u64>,
-    /// The committed table, when the layout is tiled (else `words` is committed).
-    dense: Option<Vec<u64>>,
+    /// A tiled layout's committed words. Large path commitments consume this
+    /// scratch and repack from the immutable logical table on first use.
+    dense: std::sync::OnceLock<Vec<u64>>,
     state: BinProverState,
     claims: Vec<Claim<E>>,
     /// The linear claims ([`Self::run_linear`]); they leave only through [`SlabProver::open_linear`].
@@ -436,13 +437,24 @@ impl<E: ChallengeField> SlabProver<E> {
         self.defer(t)?.open(t)
     }
 
-    // The coprocessors have finished reading the logical table. On tiled layouts the
-    // claim batch needs only the dense words, and the PCS already owns its coefficients.
+    // The coprocessors have finished reading the logical table. Batch from the
+    // packed words alone. Leave the coefficients set aside until the batch's
+    // dense sumcheck tables have gone away.
     fn batch_for_opening(&mut self, t: &mut BinTranscript) -> Result<(Option<ClaimBatchProof<E>>, Vec<Claim<E>>), BinPcsError> {
         if !self.lin.is_empty() {
             return Err(BinPcsError::Claims);
         }
-        if let Some(dense) = self.dense.take() {
+        if self.state.is_aside() {
+            // Reuse the coprocessors' arena pages. The bit and early word
+            // rounds read u64s from this same buffer before restore runs
+            // the in-place Möbius transform on it.
+            let packed = self.packed_for_opening();
+            self.words = Vec::new();
+            let words = dsig_binfield::gf64::as_words(&packed);
+            let batch = consolidate(&self.layout, words, &self.claims, &self.bound_claims, t)?;
+            self.state.restore(packed);
+            Ok(batch)
+        } else if let Some(dense) = self.dense.take() {
             self.words = Vec::new();
             consolidate(&self.layout, &dense, &self.claims, &self.bound_claims, t)
         } else {
@@ -541,7 +553,7 @@ impl<E: ChallengeField> SlabProver<E> {
             return Err(SlabError::Pcs(BinPcsError::Shape));
         }
         let start = Span::now();
-        let dense = layout.committed_table(&words).map_err(SlabError::Padding)?;
+        let mut dense = layout.committed_table(&words).map_err(SlabError::Padding)?;
         if let Some(d) = &dense {
             dsig_field::traffic::stream(core::mem::size_of_val(words.as_slice()), core::mem::size_of_val(d.as_slice()));
         }
@@ -562,13 +574,21 @@ impl<E: ChallengeField> SlabProver<E> {
             None if dense.is_none() => crate::gpu::maybe_resident_table(&words, &[]),
             None => None,
         };
+        let mut commit = || match dense.as_deref_mut() {
+            Some(scratch) => pcs::commit_repackable(&pcs_params, scratch),
+            None => pcs::commit(&pcs_params, &words),
+        };
         #[cfg(feature = "vulkan")]
         let (commitment, state) = match &resident {
             Some(guard) => crate::gpu::commit_resident(guard, &pcs_params, crate::gpu::TableOrder::Code),
-            None => pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words)),
+            None => commit(),
         };
         #[cfg(not(feature = "vulkan"))]
-        let (commitment, state) = pcs::commit(&pcs_params, dense.as_deref().unwrap_or(&words));
+        let (commitment, state) = commit();
+        let dense = match dense {
+            Some(d) if !state.is_aside() => std::sync::OnceLock::from(d),
+            _ => std::sync::OnceLock::new(),
+        };
         if trace_enabled() {
             trace("commit", start, format_args!("2^{} bits", layout.committed_vars()));
         }
@@ -644,7 +664,23 @@ impl<E: ChallengeField> SlabProver<E> {
     /// The committed table: the dense table of the pieces when the layout is tiled, else the
     /// logical table.
     pub fn committed_words(&self) -> &[u64] {
-        self.dense.as_deref().unwrap_or(&self.words)
+        if self.layout.is_tiled() { self.dense.get_or_init(|| self.repack()) } else { &self.words }
+    }
+
+    fn packed_for_opening(&mut self) -> dsig_field::arena::Buf<dsig_binfield::GF2_64> {
+        use dsig_binfield::{GF2_64, gf64::as_words_mut};
+        debug_assert!(self.layout.is_tiled());
+        if let Some(dense) = self.dense.take() {
+            self.words = Vec::new();
+            return dsig_field::arena::map(dense.len(), 1 << 14, |i| GF2_64(dense[i]));
+        }
+        dsig_field::arena::fill(self.layout.committed_words(), GF2_64::ZERO, 1 << 12, |off, part| {
+            self.layout.fill_tiled_chunk(&self.words, off, as_words_mut(part));
+        })
+    }
+
+    fn repack(&self) -> Vec<u64> {
+        self.layout.committed_table(&self.words).expect("padding checked at commitment").expect("a tiled layout")
     }
 
     /// Open the collected claims without the claim batch: the `BinPcs` opening takes them as they
@@ -1068,6 +1104,12 @@ fn releasing_the_logical_table_preserves_the_opening() {
             (z, v)
         }).collect();
         p.push_claims(claims, &mut t).unwrap();
+        if layout.is_tiled() {
+            let dense = p.dense.take().unwrap();
+            let packed = p.packed_for_opening();
+            assert_eq!(dsig_binfield::gf64::as_words(&packed), dense);
+            assert_eq!(p.committed_words(), dense);
+        }
         let mut reference = t.clone();
         let (batch, claims) = consolidate(&layout, p.committed_words(), &p.claims, &p.bound_claims, &mut reference).unwrap();
         reference.align();

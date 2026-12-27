@@ -889,23 +889,28 @@ impl Layout {
             return Err(PaddingError::Tail);
         }
         let mut dense = vec![0u64; self.committed_words()];
-        par::for_each_chunk_mut(&mut dense, 1 << 12, |off, part| {
-            let end = off + part.len();
-            let first = self.by_offset.partition_point(|&i| {
-                let p = &self.pieces[i];
-                ((p.offset + (1u64 << p.vars)) / 64) as usize <= off
-            });
-            for &i in &self.by_offset[first..] {
-                let p = &self.pieces[i];
-                let (ps, pe) = ((p.offset / 64) as usize, ((p.offset + (1u64 << p.vars)) / 64) as usize);
-                if ps >= end {
-                    break;
-                }
-                let src = &logical[self.word_range(SegId(p.seg))];
-                self.copy_piece(p, src, ps.max(off) - ps..pe.min(end) - ps, &mut part[ps.max(off) - off..]);
-            }
-        });
+        par::for_each_chunk_mut(&mut dense, 1 << 12, |off, part| self.fill_tiled_chunk(logical, off, part));
         Ok(Some(dense))
+    }
+
+    /// Fill a zeroed interval of the packed table from a previously checked
+    /// logical table. The prover also uses this to pack directly into the
+    /// coefficient buffer after the last logical read.
+    pub(crate) fn fill_tiled_chunk(&self, logical: &[u64], off: usize, part: &mut [u64]) {
+        let end = off + part.len();
+        let first = self.by_offset.partition_point(|&i| {
+            let p = &self.pieces[i];
+            ((p.offset + (1u64 << p.vars)) / 64) as usize <= off
+        });
+        for &i in &self.by_offset[first..] {
+            let p = &self.pieces[i];
+            let (ps, pe) = ((p.offset / 64) as usize, ((p.offset + (1u64 << p.vars)) / 64) as usize);
+            if ps >= end {
+                break;
+            }
+            let src = &logical[self.word_range(SegId(p.seg))];
+            self.copy_piece(p, src, ps.max(off) - ps..pe.min(end) - ps, &mut part[ps.max(off) - off..]);
+        }
     }
 
     /// Copy the words `local` of piece `p` from its segment's logical words `src` into `dst`.

@@ -1,0 +1,200 @@
+//! A canopy-path commitment for a table the caller can pack again.
+//!
+//! Keep the tree from height 6 up. Each group of 64 leaves is itself a
+//! contiguous additive FFT domain, so one evaluation per query recovers
+//! both the requested fiber and every sibling below the retained tree.
+//! The hash addresses always refer to the whole original tree.
+
+use super::*;
+use dsig_field::keccak::hash_addressed_nodes_batch;
+
+const OMIT: usize = 6;
+const PART_BITS: usize = 23;
+
+/// Commit a temporary copy of a packed table. When the result is set aside
+/// ([`BinProverState::is_aside`]), the scratch now holds coefficients. Restore
+/// the original table before opening. Otherwise the scratch is unchanged.
+pub fn commit_repackable(params: &BinPcsParams, scratch: &mut [u64]) -> (BinCommitment, BinProverState) {
+    let k = params.fold_schedule[0];
+    let height = params.word_vars + params.log_inv_rate - k;
+    // Only replace large CPU path commitments. In particular, merged
+    // openings need the complete tree for their shared sibling frontier.
+    if params.encoding != OpeningEncoding::CanopyPaths || params.uses_keccak_merkle()
+        || params.word_vars + params.log_inv_rate <= KEPT_CODE_BITS
+        || params.word_vars < PART_BITS || k + OMIT > 12
+        || params.canopy_depth(height) + OMIT > height
+        || keeps_code(params)
+    {
+        return commit(params, scratch);
+    }
+    let state = commit_at(params, scratch, PART_BITS);
+    (state.commitment.clone(), state)
+}
+
+fn commit_at(params: &BinPcsParams, scratch: &mut [u64], part_bits: usize) -> BinProverState {
+    assert_eq!(scratch.len(), 1 << params.word_vars);
+    // SAFETY: GF2_64 is repr(transparent) over u64 with no invalid bit patterns.
+    let coeffs = unsafe { core::slice::from_raw_parts_mut(scratch.as_mut_ptr().cast::<GF2_64>(), scratch.len()) };
+    mobius_gf64(coeffs);
+    let height = params.word_vars + params.log_inv_rate - params.fold_schedule[0];
+    let n = 1usize << (height - OMIT);
+    let mut nodes = Vec::with_capacity(2 * n);
+    nodes.resize(n, [0; BIN_DIGEST_BYTES]);
+    append_roots(params, coeffs, part_bits, OMIT, &mut nodes);
+    let tree = BinMerkleTree::build_with(0, nodes, n, |level, index, children, parents| {
+        hash_addressed_nodes_batch(params.digest_width(), 0, level + OMIT as u32, index, children, parents)
+    });
+    BinProverState {
+        params: params.clone(),
+        commitment: BinCommitment { root: tree.root() },
+        coeffs: Buf::empty(),
+        code0: Buf::empty(),
+        code_parts: Vec::new(),
+        tree0: Some(tree),
+        accel: None,
+    }
+}
+
+/// The full subtree of an aligned run starting at leaf `first`.
+fn subtree(params: &BinPcsParams, first: usize, code: &[GF2_64]) -> BinMerkleTree {
+    let k = params.fold_schedule[0];
+    let n = code.len() >> k;
+    debug_assert!(n.is_power_of_two() && first.is_multiple_of(n));
+    let hash = params.merkle_hash();
+    let mut nodes = vec![[0; BIN_DIGEST_BYTES]; 2 * n];
+    hash.hash_leaves_gf64_at(0, first, code, 1 << k, &mut nodes[n..]);
+    BinMerkleTree::build_with(0, nodes, n, |level, offset, children, parents| {
+        hash_addressed_nodes_batch(hash.width, 0, level, (first >> level) as u64 + offset, children, parents)
+    })
+}
+
+fn append_roots(params: &BinPcsParams, coeffs: &[GF2_64], part_bits: usize, omit: usize, roots: &mut Vec<BinDigest>) {
+    let k = params.fold_schedule[0];
+    let mut encoder = PartEncoder::with_parts(params, part_bits);
+    let mut trace = PhaseTrace::start();
+    for part in 0..1usize << (params.word_vars + params.log_inv_rate - part_bits) {
+        let code = encoder.encode(coeffs, part, None);
+        let tree = subtree(params, part << (part_bits - k), &code);
+        roots.extend_from_slice(tree.level(part_bits - k - omit));
+        trace.lap(format_args!("commit: part {part} encoded and reduced"));
+    }
+}
+
+/// Encode the first folded polynomial directly into the retained extension
+/// code. Each limb uses a transform of only the polynomial's own padded
+/// length on successive cosets. At m=20 this takes 16 MiB per FFT buffer,
+/// and no additional full set of limb codes is resident.
+pub(super) fn encode_folded<E: ChallengeField>(params: &BinPcsParams, subs: &Subspaces, step: usize, low: &[E], high: E) -> Vec<E> {
+    let m = params.word_vars - step;
+    let vars = m + 1;
+    let n = 1usize << vars;
+    let mut out = vec![E::ZERO; 1 << (m + params.log_inv_rate)];
+    let mut luts: Vec<_> = (0..vars).map(|s| subs.byte_luts(step + s)).collect();
+    // The high coefficient is at 2^m, index 1 after bit reversal.
+    for limb in 0..E::WORDS {
+        let row = par::map_range(n, 1 << 14, |i| {
+            if i == 1 {
+                high.words()[limb]
+            } else if i & 1 == 0 {
+                low[i.reverse_bits() >> (usize::BITS as usize - vars)].words()[limb]
+            } else {
+                GF2_64::ZERO
+            }
+        });
+        for (part, dst) in out.chunks_exact_mut(n).enumerate() {
+            set_fft_part(subs, step, &mut luts, vars, part);
+            let code = additive_fft_luts(&row, vars, &luts, 0);
+            par::for_each_chunk_mut(dst, 1 << 12, |off, chunk| {
+                for (o, &x) in chunk.iter_mut().zip(&code[off..]) {
+                    o.words_mut()[limb] = x;
+                }
+            });
+            dsig_field::traffic::stream(n * 8, n * 8);
+        }
+    }
+    out
+}
+
+/// A caller requesting a deeper auxiliary canopy than we kept can still
+/// export it, regenerating the code a part at a time.
+pub(super) fn canopy(state: &BinProverState, tree: &BinMerkleTree, depth: usize) -> Vec<BinDigest> {
+    let p = &state.params;
+    let height = p.word_vars + p.log_inv_rate - p.fold_schedule[0];
+    let depth = depth.min(height);
+    if depth <= tree.num_leaves().ilog2() as usize {
+        tree.level(depth).to_vec()
+    } else {
+        let mut level = Vec::with_capacity(1 << depth);
+        append_roots(p, &state.coeffs, PART_BITS.min(p.word_vars), height - depth, &mut level);
+        level
+    }
+}
+
+pub(super) fn paths<E: ChallengeField>(state: &BinProverState, tree: &BinMerkleTree, drawn: &[usize], depth: usize) -> TreeOpening<E> {
+    let params = &state.params;
+    let k = params.fold_schedule[0];
+    let queries: Vec<_> = drawn.iter().map(|&q| q >> OMIT).collect();
+    let mut blocks = vec![GF2_64::ZERO; queries.len() << (k + OMIT)];
+    encode_fibers(params, &state.coeffs, &queries, &mut blocks, k + OMIT);
+    let mut base_fibers = Vec::with_capacity(drawn.len() << k);
+    let height = params.word_vars + params.log_inv_rate - k;
+    let mut siblings = Vec::with_capacity(drawn.len() * (height - depth));
+    for (&q, block) in drawn.iter().zip(blocks.chunks_exact(1 << (k + OMIT))) {
+        let group = q >> OMIT;
+        let local = q - (group << OMIT);
+        let lower = subtree(params, group << OMIT, block);
+        base_fibers.extend_from_slice(&block[local << k..(local + 1) << k]);
+        siblings.extend(lower.path(local, 0));
+        siblings.extend(tree.path(group, depth));
+    }
+    TreeOpening { base_fibers, ext_fibers: Vec::new(), siblings }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn regenerated_paths_match_the_full_tree_and_transcript() {
+        for k in [5, 6] {
+            compare_paths(k);
+        }
+    }
+
+    fn compare_paths(k: usize) {
+        let params = BinPcsParams::new_with_schedule(23, 3, vec![k, 10 - k], 7, BinTarget::Common128, 0)
+            .unwrap().with_encoding(OpeningEncoding::CanopyPaths);
+        let mut rng = SplitMix64::new(0xfeed);
+        let words: Vec<_> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
+        let (root, full) = commit(&params, &words);
+        let mut short = commit_at(&params, &mut words.clone(), 17);
+        assert_eq!(short.commitment(), &root);
+        assert!(short.is_aside());
+        short.restore(arena::map(words.len(), 1 << 12, |i| GF2_64(words[i])));
+        let height = params.stage_leaf_bits()[0];
+        for depth in [0, height - OMIT, height - 1] {
+            assert_eq!(short.stage0_canopy(depth), full.stage0_canopy(depth));
+        }
+        let part = 1 << (17 - k);
+        let edges = [(1 << height) - 1, 63, 64, 0, 65, part - 1, part, part + 63, part + 64];
+        let positions: [usize; 55] = core::array::from_fn(|i| edges[i % edges.len()]);
+        let paths = |state| canopy_path_openings::<BinExt192>(&params, state, &[], &positions);
+        assert_eq!(paths(&short), paths(&full));
+        let point: Vec<_> = (0..params.bit_vars).map(|_| BinExt192([(); 3].map(|_| GF2_64(rng.next_u64())))).collect();
+        let claims = [(point.clone(), crate::poly::mle_eval_bits(&words, &point))];
+        let transcript = || BinTranscript::new(b"streamed-paths");
+        let prove = |state| {
+            let mut t = transcript();
+            let proof = open(&params, state, &claims, &mut t).unwrap();
+            (proof, t.device_duplex())
+        };
+        let (mut proof, after) = prove(&short);
+        let (want, expected) = prove(&full);
+        assert_eq!(proof.to_bytes(), want.to_bytes());
+        assert_eq!(after, expected);
+        verify(&params, &root, &claims, &proof, &mut transcript()).unwrap();
+        proof.openings[0].siblings[0][0] ^= 1;
+        assert!(verify(&params, &root, &claims, &proof, &mut transcript()).is_err());
+    }
+}

@@ -51,6 +51,8 @@ use crate::transcript::BinTranscript;
 #[path = "pcs_merkle.rs"]
 mod pcs_merkle;
 mod merged_budget;
+mod streamed;
+pub use streamed::commit_repackable;
 pub mod first_stage;
 mod code_device;
 pub use code_device::{BinCodeDevice, CodeJob, with_code_device};
@@ -1467,13 +1469,15 @@ pub struct BinProverState {
     params: BinPcsParams,
     commitment: BinCommitment,
     /// The committed polynomial's novel-basis (= multilinear monomial) coefficients (empty when
-    /// `accel` holds a device-resident prover state).
+    /// set aside or when `accel` holds a device-resident prover state).
     coeffs: Buf<GF2_64>,
     /// The code in one piece, up to [`WHOLE_CODE_BITS`]; else empty.
     code0: Buf<GF2_64>,
     /// A longer code's parts ([`PartEncoder`]), up to [`KEPT_CODE_BITS`]; a code past them is not
     /// kept ([`BinProverState::fibers`] evaluates the fibers it is asked for).
     code_parts: Vec<Buf<GF2_64>>,
+    /// Complete on the CPU except for streamed path commitments, where the
+    /// leaf count encodes the retained height. A device owns its own tree.
     tree0: Option<BinMerkleTree>,
     accel: Option<AccelStateHandle>,
 }
@@ -1529,7 +1533,9 @@ impl BinProverState {
             let o = accel.with(|a| a.open_stage0(queries));
             return TreeOpening { base_fibers: o.base_fibers, ext_fibers: Vec::new(), siblings: o.siblings };
         }
-        TreeOpening { base_fibers: self.fibers(queries), ext_fibers: Vec::new(), siblings: self.tree0.as_ref().expect("CPU tree0 present").open(queries) }
+        let tree = self.tree0.as_ref().expect("CPU tree0 present");
+        debug_assert_eq!(tree.num_leaves(), 1 << self.params.stage_leaf_bits()[0], "merged openings require the whole tree");
+        TreeOpening { base_fibers: self.fibers(queries), ext_fibers: Vec::new(), siblings: tree.open(queries) }
     }
 
     /// The code's fibers at the indices `queries`, in their order (any order, repeats kept): read
@@ -1549,7 +1555,7 @@ impl BinProverState {
         } else if !self.code_parts.is_empty() {
             self.code_parts.iter().enumerate().for_each(|(i, part)| read(i * part.len(), part));
         } else {
-            encode_fibers(&self.params, &self.coeffs, queries, &mut out);
+            encode_fibers(&self.params, &self.coeffs, queries, &mut out, self.params.fold_schedule[0]);
         }
         out
     }
@@ -1559,7 +1565,7 @@ impl BinProverState {
         if let Some(accel) = &self.accel {
             accel.with(|a| a.stage0_canopy(depth))
         } else {
-            self.tree0.as_ref().expect("CPU tree0 present").level(depth).to_vec()
+            streamed::canopy(self, self.tree0.as_ref().expect("CPU tree0 present"), depth)
         }
     }
 }
@@ -2009,9 +2015,9 @@ struct PartEncoder {
 // Layer s uses index idx >> (s + 1), with the part number above its low
 // p - s - 1 bits. The first byte table carries the entire affine offset.
 // Entry zero gives its current value, even after a previous part or a repeat.
-fn set_fft_part(subs: &Subspaces, luts: &mut [[[GF2_64; 256]; 4]], p: usize, part: usize) {
+fn set_fft_part(subs: &Subspaces, step: usize, luts: &mut [[[GF2_64; 256]; 4]], p: usize, part: usize) {
     for (s, lut) in luts.iter_mut().enumerate() {
-        let delta = subs.twiddle(s, part << (p - s - 1)) ^ lut[0][0];
+        let delta = subs.twiddle(step + s, part << (p - s - 1)) ^ lut[0][0];
         if delta != GF2_64::ZERO {
             lut[0].iter_mut().for_each(|x| *x ^= delta);
         }
@@ -2046,7 +2052,7 @@ impl PartEncoder {
             weights.extend_from_within(..);
             weights[1 << i..].iter_mut().for_each(|w| *w = *w * factor);
         }
-        set_fft_part(&self.subs, &mut self.luts, p, part);
+        set_fft_part(&self.subs, 0, &mut self.luts, p, part);
         // SAFETY: `cache_blocks` writes every word before anything reads it.
         let mut code: Buf<GF2_64> = unsafe { arena::uninit(1 << p) };
         cache_blocks(Columns::Folded { coeffs, weights: &weights }, &mut code, p.min(m), &self.luts);
@@ -2064,8 +2070,8 @@ impl PartEncoder {
 /// A fiber is a part of the code ([`PartEncoder`]) of `2^k0` words: the coefficients folded over their high bits at the fiber's
 /// weights, then a transform of size `2^k0`. The folds of all the fibers are one pass over the coefficients, a block that
 /// fits in cache at a time: a block's rows are folded at the weights of the row's low bits, and that at its high bits' one.
-fn encode_fibers(params: &BinPcsParams, coeffs: &[GF2_64], queries: &[usize], out: &mut [GF2_64]) {
-    let (m, k0) = (params.word_vars, params.fold_schedule[0]);
+fn encode_fibers(params: &BinPcsParams, coeffs: &[GF2_64], queries: &[usize], out: &mut [GF2_64], k0: usize) {
+    let m = params.word_vars;
     let f0 = 1usize << k0;
     assert!(coeffs.len() == 1 << m && out.len() == queries.len() << k0, "a fiber a query");
     let subs = params.subspaces(m);
@@ -2108,7 +2114,7 @@ fn encode_fibers(params: &BinPcsParams, coeffs: &[GF2_64], queries: &[usize], ou
     let mut luts: Vec<_> = (0..k0).map(|s| subs.byte_luts(s)).collect();
     let (mut a, mut b) = (vec![GF2_64::ZERO; f0], vec![GF2_64::ZERO; f0]);
     for ((&q, folded), out) in queries.iter().zip(folded.chunks_exact(f0)).zip(out.chunks_exact_mut(f0)) {
-        set_fft_part(&subs, &mut luts, k0, q);
+        set_fft_part(&subs, 0, &mut luts, k0, q);
         // The destination is free until the transform finishes.
         for (i, x) in out.iter_mut().enumerate() {
             *x = folded[bit_reverse(i, k0)];
@@ -3642,6 +3648,9 @@ fn open_pre_and_post<E: ChallengeField>(
                 code_device::stage_code(device.as_ref(), params, &subs, step, tree_id, next_fold, &p_cur, high)
             } else {
                 let code_ext = match inner_trees.last() {
+                    None if state.tree0.as_ref().is_some_and(|tree| tree.num_leaves() < 1 << (d0 - step)) => {
+                        streamed::encode_folded(params, &subs, step, &p_cur, high)
+                    }
                     None => encode_stage(params, &subs, step, &p_cur, high),
                     Some((code, _, _)) => fold_code(Code::Ext(code), stage_first, &stage_coins, &subs),
                 };
@@ -3737,9 +3746,14 @@ fn canopy_path_openings<E: ChallengeField>(
     let mut openings = Vec::with_capacity(params.fold_schedule.len());
     let mut canopies = Vec::with_capacity(params.fold_schedule.len());
     let tree0 = state.tree0.as_ref().expect("CPU tree0 present");
-    let c0 = params.canopy_depth(tree0.num_leaves().trailing_zeros() as usize);
-    let siblings = drawn.iter().flat_map(|&q| tree0.path(q, c0)).collect();
-    openings.push(TreeOpening { base_fibers: state.fibers(drawn), ext_fibers: Vec::new(), siblings });
+    let height = params.word_vars + params.log_inv_rate - params.fold_schedule[0];
+    let c0 = params.canopy_depth(height);
+    openings.push(if tree0.num_leaves() < 1 << height {
+        streamed::paths(state, tree0, drawn, c0)
+    } else {
+        let siblings = drawn.iter().flat_map(|&q| tree0.path(q, c0)).collect();
+        TreeOpening { base_fibers: state.fibers(drawn), ext_fibers: Vec::new(), siblings }
+    });
     canopies.push(tree0.level(c0).to_vec());
     let mut prev: Vec<usize> = drawn.to_vec();
     for (code, tree, k) in inner_trees {
