@@ -228,6 +228,13 @@ theorem Installed.batch_small (site : Installed x R)
   · exact Dsig.Verifier.ClaimBatchSpec.shape_claim_batch_sound (layout x.batch) (layout_wf _ site.valid)
       bin192.elems bin192.nodup_elems (bits m) (x.exported S) (claims_length _) hf (x.rounds S) (fun _ _ => (x.reduced S).2)
 
+/-- Outside the small batch-draw failure set (`¬ x.BatchSmall S m`), a true reduced evaluation
+for `m` implies every exported claim of `x` holds on `m` (`x.AllTrue S m`). -/
+theorem Installed.allTrue_of_not_batchSmall (site : Installed x R)
+    (h : LastProofSteps.Whole R.progs R.circuit R.hashing stmt S) (m : Member)
+    (holds : (x.reduced S).Holds (bits m)) (ok : ¬ x.BatchSmall S m) : x.AllTrue S m :=
+  Classical.byContradiction fun bad => ok (site.batch_small h m holds bad)
+
 /-- On this replay either a *single* listed table satisfies all the exported
 claims, the opening draw is counted, or a batch draw is counted for a list member. -/
 theorem Installed.reduce (site : Installed x R)
@@ -251,7 +258,7 @@ theorem Installed.reduce (site : Installed x R)
       (x.lanes S) (x.ring S) (x.finalPoly S) (finalEvalM custodyShape.final) (x.weight S) (x.paths S)
       False ms ev.honest ev.proximity (fun m hm => .inl ⟨x.reduced S, List.mem_cons_self, fun ht => good ⟨m, hm, ht⟩⟩) id
 
-#assert_std_axioms draw_mem Installed.accepted Installed.source Installed.batch_small Installed.reduce
+#assert_std_axioms draw_mem Installed.accepted Installed.source Installed.batch_small Installed.allTrue_of_not_batchSmall Installed.reduce
 
 end
 end SolanaLift.SolanaSquared.Whole.CustodyOpening

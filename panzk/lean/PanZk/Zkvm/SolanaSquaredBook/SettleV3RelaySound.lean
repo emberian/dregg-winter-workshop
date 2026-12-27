@@ -227,6 +227,15 @@ private theorem read_child {pins : Pins} {mem : Heap} {dom : UInt8} {pre vault :
   · rw [h.words, project_order]
     exact List.map_congr_left fun i hi => same i (LastProofSteps.Shown.custody_covers.2.2.2 i hi).1
 
+/-- Under no descriptor-hash collision (`¬ Collision mem d`), a checked relay run selecting `d`
+directly establishes `Accepted d tag`. -/
+theorem accepted_of_checked {pins : Pins} {mem : Heap} {dom : UInt8} {pre vault : Dg} {ret tag : Word}
+    (h : Checked pins mem (BookSem (book pins) mem (realSponge 12 dom)) pre vault ret)
+    (d : Registered) (he : heapStream mem (out mem) nameWords = tag)
+    (hn : dgS (heapStream mem (out mem)) 0 = d.name) (clear : ¬ Collision mem d) :
+    Accepted d tag (result mem pre vault ret) :=
+  (read_child h d he hn).resolve_left clear
+
 /-- A successful relay run under the installed descriptor pair accepts
 one of those two proofs, with exactly the vault's public words. -/
 theorem relay_sound (room span : Registered) {mem : Heap} {dom : UInt8} {r : SRec}
@@ -246,6 +255,6 @@ theorem relay_sound (room span : Registered) {mem : Heap} {dom : UInt8} {r : SRe
   · exact (by decide : (0#64 : Word) ≠ 9#64) (e.symm.trans he)
   · exact hn e
 
-#assert_std_axioms project_order installed checked relay_sound wrong_branch_refused
+#assert_std_axioms project_order installed checked accepted_of_checked relay_sound wrong_branch_refused
 
 end PanZk.Zkvm.SolanaSquared.Book.Relay
