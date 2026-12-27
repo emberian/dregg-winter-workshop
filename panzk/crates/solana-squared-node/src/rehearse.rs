@@ -705,8 +705,14 @@ struct Net {
     urls: BTreeMap<String, String>,
 }
 
+/// The processors that this thread may run on, and with it all that it starts, as Linux says it.
+fn processors() -> String {
+    let said = fs::read_to_string("/proc/thread-self/status").unwrap_or_default();
+    said.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap_or_default().trim().to_string()
+}
+
 fn up(p: &Plan) -> Result<Net, String> {
-    let out = p.out();
+    let (out, begun_on) = (p.out(), processors());
     let (net, keys) = (out.join("net"), out.join("solana-keys"));
     if net.exists() || keys.exists() || out.join("run").exists() {
         return Err(format!("{} has a rehearsal that was not taken down", out.display()));
@@ -741,6 +747,10 @@ fn up(p: &Plan) -> Result<Net, String> {
     })?;
     program_keys(&made.manifest, &net, &keys)?;
     let rollout = out.join("rollout");
+    // What is started from here on inherits them.
+    if processors() != begun_on {
+        return Err(format!("this command began on the processors {begun_on} and is on {} after the keys: the network would be there too", processors()));
+    }
     let nodes = steps.step("what each machine is sent", || {
         let m = cluster(p, &made.cluster)?;
         emit_deployment(&m, &rollout, Start::Processes(&p.processes()))?;

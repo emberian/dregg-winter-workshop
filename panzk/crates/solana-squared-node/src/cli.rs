@@ -702,6 +702,11 @@ fn share(s: &str) -> Result<crate::claims::Share, String> {
 }
 
 pub fn run_cli(cli: Cli) -> Result<(), String> {
+    // Whoever proves all day keeps cores to itself, and says so below. Any other command that computes would be pinned to one, and whatever it starts afterwards would be on that core with it: a
+    // rehearsal that dealt its keys had a whole network there.
+    if !matches!(cli.command, Commands::Node { .. } | Commands::Prove { .. } | Commands::ProveBench { .. }) {
+        dsig_field::par::configure(None, false);
+    }
     match cli.command {
         Commands::FlowCeremony(action) => action.run(),
         Commands::PolytopeSettle { at, escrow, quote, receipt, only, legacy } => {

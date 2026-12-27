@@ -134,6 +134,30 @@ fn a_request_to_a_solana_far_away_takes_longer() {
 mod on_linux {
     use super::*;
 
+    /// A thread that is pinned is seen to be, by itself and by what it starts, and that is what `up` looks for after the keys.
+    #[test]
+    fn who_is_pinned_is_seen_to_be() {
+        let theirs = || {
+            let o = Command::new("sh").args(["-c", "grep Cpus_allowed_list: /proc/self/status | cut -f2"]).output().unwrap();
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        };
+        let all = processors();
+        assert!(!all.is_empty());
+        assert_eq!(theirs(), all);
+        let first: usize = all.split([',', '-']).next().unwrap().parse().unwrap();
+        let (own, started) = std::thread::spawn(move || {
+            // SAFETY: a set is plain data, and the processor is one of this process's own.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(first, &mut set);
+                assert_eq!(libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set), 0);
+            }
+            (processors(), theirs())
+        }).join().unwrap();
+        assert_eq!((own, started), (first.to_string(), first.to_string()));
+        assert_eq!(processors(), all);
+    }
+
     /// What a process and those that it started have is what this machine says of them, and one that is down has no line.
     #[test]
     fn the_memory_of_a_process_is_its_groups() {
