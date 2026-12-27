@@ -19,6 +19,8 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
 
+#[path = "on_solana/ledger.rs"]
+mod ledger;
 #[path = "on_solana/tokens.rs"]
 mod tokens;
 
@@ -39,6 +41,8 @@ struct Net {
     vault: Address,
     /// The counter the calls are about.
     counter: Address,
+    /// The keys that the vault's ledger is named with.
+    keys: Vec<u8>,
     /// What the payer paid for signatures so far.
     fees: u64,
 }
@@ -57,7 +61,7 @@ fn word(b: &[u8], at: usize) -> u64 {
 }
 
 impl Net {
-    /// A vault its committee vouches for, and alice's counter at 3.
+    /// A vault whose ledger has the counters' program ([`ledger`]), and alice's counter at 3.
     fn new() -> Self {
         let mut svm = LiteSVM::new();
         let so = std::env::var("SOLANA_SQUARED_SBF_SO").unwrap_or(concat!(env!("CARGO_MANIFEST_DIR"), "/../solana-squared-sbf/target/deploy/solana_squared_sbf.so").into());
@@ -68,12 +72,17 @@ impl Net {
             svm.airdrop(&k.pubkey(), 10_000_000_000).unwrap();
         }
         let (vault, bump) = Address::find_program_address(&[v::VAULT_SEED, payer.pubkey().as_ref(), &[0; 32]], &PROGRAM);
-        let mut net = Net { svm, alice, payer, vault, counter: COUNTER, fees: 0 };
+        let mut net = Net { svm, alice, payer, vault, counter: COUNTER, keys: vec![], fees: 0 };
         let mut b = vec![0; v::VAULT_SPACE];
         b[..8].copy_from_slice(v::VAULT_SEED);
         b[v::V_AUTHORITY..v::V_NAMESPACE].copy_from_slice(net.payer.pubkey().as_ref());
         b[v::V_BUMP] = bump;
+        let of = ledger::with(&vault, &COUNTERS, include_bytes!("../artifacts/crossing_counter.so"));
+        b[v::V_EXECUTION..v::V_WINDOW].copy_from_slice(&of.execution);
         net.put(vault, PROGRAM, 50_000_000, b);
+        net.put(ledger::CLAIMS, PROGRAM, 1_000_000_000, of.claims);
+        net.put(ledger::SEALED, PROGRAM, 1_000_000_000, of.sealed);
+        net.keys = of.keys;
         net.put(COUNTER, COUNTERS, LAMPORTS, vec![0; 40]);
         net.count(0).unwrap();
         net.count(3).unwrap();
@@ -127,8 +136,8 @@ impl Net {
         let code = at(&[COUNTERS.as_ref()], &loader);
         let record = at(&[MOVER_SEED, self.vault.as_ref(), COUNTERS.as_ref()], &PROGRAM);
         let payer = AccountMeta::new(self.payer.pubkey(), true);
-        let alice = AccountMeta::new_readonly(self.alice.pubkey(), true);
-        self.send(PROGRAM, vec![payer, ro(self.vault), alice, ro(SYSTEM), ro(COUNTERS), ro(code), rw(record), ro(SYSTEM)], vec![MOVER])
+        let data = [&[MOVER][..], &self.keys].concat();
+        self.send(PROGRAM, vec![payer, ro(self.vault), ro(ledger::CLAIMS), ro(ledger::SEALED), ro(COUNTERS), ro(code), rw(record), ro(SYSTEM)], data)
     }
 
     fn leave(&mut self) -> Result<u64, String> {
@@ -826,8 +835,12 @@ fn a_program_somebody_can_change_does_not_send_its_accounts() {
     let code = at(&[COUNTERS.as_ref()], &loader);
     let mut a = net.get(&code);
     a.data[12] = 1;
-    net.svm.set_account(code, a).unwrap();
+    net.svm.set_account(code, a.clone()).unwrap();
     refused(net.mover(), STATE);
+    // Once nobody can, it does.
+    a.data[12] = 0;
+    net.svm.set_account(code, a).unwrap();
+    net.mover().unwrap();
 }
 
 // --- Accounts made on either side ---
