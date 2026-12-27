@@ -23,6 +23,13 @@ class Verdict(unittest.TestCase):
         self.assertEqual(c.result(2, log + '\ncheck: END red exit 2', 'desk')[0], 2)
         self.assertEqual(c.result(2, 'change: candidate ready\n' + log + '\nlb: END 2', 'lb')[0], 2)
 
+    def test_a_row_alone_may_test_what_main_has(self):
+        log = 'check: NOTHING WAS COMPILED: none of your files\ntest m::a ... ok\ntest result: ok. 1 passed;\ncheck: END green exit 0'
+        self.assertEqual(c.result(0, log, 'desk', ['m::a'], True)[0], 0)
+        self.assertEqual(c.result(0, log, 'desk', ['m::b'], True)[0], 2)
+        self.assertEqual(c.result(0, log, 'desk', ['m::a'])[0], 2)
+        self.assertEqual(c.result(0, log, 'desk', (), True)[0], 2)
+
     def test_real_failure_has_location(self):
         log = 'warning: old\n  --> stale.rs:1:1\nerror[E0308]: mismatch\n --> src/lib.rs:17:9\ncheck: END red exit 101'
         rc, text = c.result(101, log, 'desk')

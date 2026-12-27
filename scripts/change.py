@@ -179,7 +179,7 @@ ERR = re.compile(r'^(?:error(?:\[\w+\])?:|.*?:\d+(?::\d+)?: error|.*?\(\d+,\d+\)
                  r'AssertionError|SyntaxError|TypeError|.*panicked at|.*: trailing whitespace|.*: new blank line)')
 
 
-def result(rc, log, engine, tests=()):
+def result(rc, log, engine, tests=(), rows=False):
     text = re.sub(r'\x1b\[[0-9;]*m', '', log)
     lines = text.strip().splitlines()
     end = lines[-1] if lines else ''
@@ -205,7 +205,8 @@ def result(rc, log, engine, tests=()):
     if not rc:
         if not desk and 'change: run ' not in text:
             return 2, 'no selected check ran'
-        if 'NOTHING WAS COMPILED' in text:
+        # A row for a test that main has asks about main, so nothing of the change is in the build.
+        if 'NOTHING WAS COMPILED' in text and not (rows and tests):
             return 2, 'the desk compiled none of the changed files'
         for name in tests:
             if not re.search(r'^test ' + re.escape(name) + r' \.\.\. ok\s*$', text, re.M):
@@ -234,7 +235,7 @@ def result(rc, log, engine, tests=()):
     return 2, ' | '.join(l for l in lines[-9:] if l.strip() and not l.startswith(('lb: END', 'check: END')))[:550]
 
 
-def run(argv, engine, log, tests=()):
+def run(argv, engine, log, tests=(), rows=False):
     lines, queued = [], False
     say(f'log {log}')
     with log.open('w') as out, subprocess.Popen(argv, text=True, errors='replace', env=dict(os.environ, DWW_PINNED_CHANGE='1'),
@@ -264,7 +265,7 @@ def run(argv, engine, log, tests=()):
             if line.startswith(('lb: every box', 'lb: another call', 'lb: exit ', 'check: ticket ', 'check: asked on ', 'change: run ',
                                 'check-artifacts ', 'test result:')):
                 say(line.rstrip()[:350])
-    return result(p.returncode, ''.join(lines), engine, tests)
+    return result(p.returncode, ''.join(lines), engine, tests, rows)
 
 
 def expected(job):
@@ -735,6 +736,7 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
     patch(tmp, parent, rev)
     pool_jobs = [j for j in jobs if j.engine == 'lb']
     desk_jobs = [j for j in jobs if j.engine == 'desk']
+    rows = set(git('diff', '--no-renames', '--name-only', parent, rev).decode().split()) <= {GATES, ARTS, '.gitignore'}
 
     def desk():
         for i, job in enumerate(desk_jobs):
@@ -744,7 +746,7 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
             # ten minutes, and alone may take fifteen.
             argv = [sys.executable, '-B', 'scripts/check.py', args[0], '--lane', lane, '--at', parent,
                     '--limit', '30', '--patch', str(tmp / 'delta'), *args[1:]]
-            answer = run(argv, 'desk', logs / f'desk-{i}.log', tests)
+            answer = run(argv, 'desk', logs / f'desk-{i}.log', tests, rows)
             if answer[0]:
                 return answer
         return 0, ''
