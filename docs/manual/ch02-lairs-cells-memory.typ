@@ -12,13 +12,14 @@ Somebody still has to keep the state that opens that commitment.
 
 == Inside a Lair
 
-A *Cell* has an address `(BushelId, InstanceId)`. Alice's treasury `(7, 1)`
-and grant pool `(7, 2)` use the same class and can have different controllers,
-memory roots and ordering domains. The Lean model in `Bushel/Lair.lean`
-records a kind, class key, controller, memory root, epoch and possible
-migration destination for each cell. A tab, class instance, peer cohort and
-agent all draw from the same address space. Once the treasury occupies
-`(7, 1)`, opening a tab there fails even if the tab table is empty.
+The Rust Bushel host addresses a *Cell* by `(BushelId, InstanceId)`.
+Alice's treasury `(7, 1)` and grant pool `(7, 2)` share a class but can
+have different states and ordering domains. The host embeds the numeric
+index in a 50-byte `ObjectName` to form the target used in Lean.
+`Bushel/Lair.lean` records a kind, class key, controller, memory root,
+epoch and possible migration destination per cell. A tab, class instance,
+peer cohort and agent all draw from the same address space. Once the treasury
+occupies `(7, 1)`, opening a tab there fails even if the tab table is empty.
 
 The Rust `Lair` in `panzk-zkvm/src/lair.rs` puts several components under
 one caller's control. Follow the owner of each fact when saving a machine.
@@ -43,15 +44,16 @@ verified handoff before relying on a move (#link(<ch-anchors>)[Chapter 5]).
 
 == From a handle to a debit
 
-Suppose Bob holds an attenuated `SwissCap` (handle `0x104`) under membrane
-$m_1$ and scoped to balance prefix `[0, 1]`. A membrane is a revocable
+Suppose Bob holds an attenuated `SwissCap` under membrane $m_1$ and scoped
+to balance prefix `[0, 1]`. A membrane is a revocable
 boundary carried by references crossing it (#link(<appA-captp>)[Appendix A]).
-The receiving vat looks up the exported handle and checks the port against its
-retained salt. It combines the stored and presented membrane stacks, checks
+The Rust vat looks up the 32-byte Swiss number and checks the port against
+its retained salt. The export names a vat-local cell number as well as the
+target. The vat combines the stored and presented membrane stacks, checks
 their liveness, and checks the operation and prefix against the export and
-the operation against its backing local slot. Arguments carrying capabilities
-must already carry the required membranes. The vat wraps returned capabilities
-in the effective stack.
+the operation against its backing local slot. Capabilities listed as arguments
+must already carry the required membranes. The vat wraps the capabilities
+listed for return in the effective stack.
 
 In the Lean rule `Lair.invokeSwissCap`, the authorization context must also
 name this target and match the exported grant. The rule retires the
@@ -119,7 +121,9 @@ cannot stand in for the treasury's grant.
   caption: [The admission rule in `Lair.lean`. A successful check updates the spent approvals. Executing a method and signing a receipt are further steps.],
 ) <fig-lair-cspace>
 
-In Rust, `invoke_exported_cap` calls a supplied function on a vat cell.
+In Rust, `invoke_exported_cap` gives a supplied function the whole mutable
+vat cell. The function must respect the declared prefix. Its ordinary result
+bypasses the wrapping step, so list returns separately.
 The application must still relate the operation, prior state, payee and
 amount to the Bushel call and to any ledger turn. A permit to invoke
 withdrawal says little about whether a particular withdrawal has settled.
@@ -148,9 +152,9 @@ at some bit. Thus `[0, 1]` is disjoint from `[1]` and overlaps its ancestor
   [*Region*], [*Committed data*], [*Use*],
   [`RwTwistPage`], [Size and page commitment], [An exclusive page of mutable memory.],
   [`RoShoutPage`], [Size and table commitment], [Read-only tables. Two views can share the same leaf.],
-  [`ConfluentJoin`], [Carrier digest], [A join operation merges concurrent updates.],
+  [`ConfluentJoin`], [Carrier digest], [The application supplies the join. The leaf itself is exclusive.],
   [`SaltedSparseMap`], [Map root], [Sparse indices with individually addressed entries.],
-  [`SealedRegion`], [Seal descriptor and committed payload], [An opaque frame, local prover, graded encrypted value or threshold cohort.],
+  [`SealedRegion`], [Seal, regime, payload commitment and optional witness digest], [An opaque frame, local prover, graded encrypted value or threshold cohort.],
 )
 
 #block(breakable: false)[
@@ -285,8 +289,8 @@ give two workers separate slots.
 #manual-table(
   (106pt, 160pt, 1fr),
   [*Consumer*], [*Shared decision*], [*Recovery requirement*],
-  [SemVM account], [`anchor_journal` rechecks a verified suffix against the live journal, burns an eternal nullifier for the prior pin and emits a new checkpoint commitment.], [Use the same portal and registered kernel. Keep the journal image and current pin. The signed observation authenticates the publication. It grants no withdrawal.],
-  [Local controllers], [`publish_successor` links one synced record into a trusted directory under a kernel and predecessor key. Its winner digest binds the target.], [Save the eligible private intent first. On retry, reconcile the published winner before effects. A conflict tells the loser which intent to recover.],
+  [SemVM account], [`anchor_journal` compares the verified suffix's prior pin with the live journal, burns an eternal nullifier for that pin and emits a new checkpoint commitment.], [Use the same portal and registered kernel. Keep the journal image and current pin. The signed observation authenticates the publication. It grants no withdrawal.],
+  [Local controllers], [`publish_successor` links one synced record into a trusted directory under a kernel and predecessor key. The caller must bind the target into the winner digest.], [Save the eligible private intent first. On retry, reconcile the published winner before effects. A conflict returns the winning digest.],
 )
 
 Directory synchronization makes the local decision recoverable across
@@ -318,7 +322,7 @@ The payment uses a dedicated Lair identity and a single outbound slot.
 Before funding, the owner can authorize a holder to finish that slot.
 `FinishGate` checks the mandate, holder signature, exact object, zero-budget
 grant and current slot lineage against the controller's clock and grant head.
-Grant writers share the controller's lock. The holder answers a challenge
+Grant writers must share the controller's lock. The holder answers a challenge
 for the selected draft. The executor stays with the controller. The bank
 has already determined the payout (#link(<ch-soonvars>)[Chapter 4]).
 
@@ -336,8 +340,9 @@ and an independently protected digest. Keep key custody and the latest
 digest separate from the restore set. Erasure coding addresses loss of a
 store. It cannot identify the newest valid backup.
 
-In one workshop run the controller recovered 40,904 private bytes from
-two shards of 20,609 bytes each after losing a signature. Once a service
+In the run recorded in `docs/notes/personal-departure.md`, the controller
+recovered 40,904 private bytes from two shards of 20,609 bytes each after
+losing a signature. Once a service
 payment had arrived but its acknowledgement was missing, each surviving
 shard occupied 165,669 bytes. This second image had to restore 331,000
 bytes including evidence for the service. These sizes exclude the bank,
