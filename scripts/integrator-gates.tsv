@@ -1206,3 +1206,4 @@ proof-contracts	solana-squared-node	lib	-	book::tests::across_tests::sealed_kern
 ssq-front	solana-squared-node	lib	-	upstream::tests	light	-	-
 ssq-front	solana-squared-node	test:multi_node_e2e	-	front::	heavy	-	--nocapture --test-threads=2
 ssq-sweep	solana-squared-node	lib	-	sweep::tests::	light	-	--nocapture
+ssq-follow-waiting	solana-squared-node	lib	-	note_history::tests::waiting_orders_survive_follower_restart_and_disappear_on_collection	light	-	--exact

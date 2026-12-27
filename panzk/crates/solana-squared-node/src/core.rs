@@ -1802,7 +1802,7 @@ impl Common {
     fn note_history(&self, had: [usize; 3]) -> Result<Value, String> {
         let s = self.state();
         let (made, kept) = (s.notes.as_ref().ok_or("this network has no private notes")?, self.notes.as_ref().ok_or("this role does not archive payments")?);
-        let mut v = crate::note_history::Told::of(s.seq, made, &s.leaves, &s.spent, kept.before(s.seq), had).json();
+        let mut v = crate::note_history::Told::of(s.seq, made, &s.leaves, &s.spent, kept.before(s.seq), had).with_flow(made).json();
         v["whole"] = Value::Bool(kept.whole(s.seq));
         Ok(v)
     }

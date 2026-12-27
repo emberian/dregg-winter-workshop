@@ -2,13 +2,15 @@
 //! The public history of the account of private notes, and how a note leaves a frozen vault by it.
 //!
 //! The settled state has one digest for the whole of that account. To spend a note one has to know what the digest is of: every note's commitment, every nullifier with the epoch it was spent in, and
-//! the roots that the account keeps ([`Shielded::restore`]). All of it is public and only grows, and nobody is believed about it: [`History::account`] makes the account and compares its commitment
+//! the roots that the account keeps, the reserve and the still unclaimed orders. Spends and commitments only grow. Every reply replaces the other lists in full. [`History::account`] makes the account and compares its commitment
 //! with the ledger's. The payments by which an owner finds a note are kept beside it. They are in no digest; one that is missing or changed finds nothing, and the note's owner can ask another server.
 //!
 //! The network's light client serves it (`GET /light/notes`), and so does whoever follows the network ([`crate::follow`]), which keeps the history of the last batches ([`Kept`]): the vault ends in the
 //! state of one of them. So an owner needs their recovery code, a follower and Solana, and nobody of the network (Lean `PanZk.Zkvm.ShieldedFrozenExit`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
+use panzk_zkvm::solana_squared::flow_keeper::FlowClear;
 use std::io::{self, Write};
 
 use dreggference_wire::pool5::pool5_pk_prf;
@@ -27,6 +29,43 @@ type Hash = [u8; 32];
 /// The batches of which a follower can still make the account.
 const LAST: usize = 64;
 
+// Only the low bits are needed for at most 256 anchors. Old checkpoints
+// have no flag. Keep writing exactly those bytes for empty flow state.
+const HAS_FLOW: u32 = 1 << 31;
+
+/// The two reserve amounts, then the same sorted (escrow, clearing) pairs
+/// as the account and the frozen path. A snapshot never contains a cap.
+fn flow_bytes(s: &Shielded) -> Vec<u8> {
+    if s.pending().is_empty() && s.reserve() == [0; 2] {
+        return Vec::new();
+    }
+    let mut b = s.reserve().map(u64::to_le_bytes).as_flattened().to_vec();
+    for (cm, clear) in s.pending() {
+        b.extend(cm);
+        b.extend(clear.to_bytes());
+    }
+    b
+}
+
+fn flow_state(b: &[u8]) -> Option<([u64; 2], BTreeMap<Hash, FlowClear>)> {
+    let mut pending = BTreeMap::new();
+    if b.is_empty() {
+        return Some(([0; 2], pending));
+    }
+    let mut r = BinReader::new(b);
+    let reserve = [r.u64()?, r.u64()?];
+    let mut last = [0; 32];
+    while !r.is_empty() {
+        let cm = r.fixed::<32>()?;
+        if cm <= last {
+            return None;
+        }
+        pending.insert(cm, FlowClear::from_bytes(&r.fixed()?)?);
+        last = cm;
+    }
+    (reserve != [0; 2] || !pending.is_empty()).then_some((reserve, pending))
+}
+
 /// The account after the first `seq` batches: how much of the lists it has, and what does not only grow.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Point {
@@ -35,6 +74,7 @@ struct Point {
     spent: usize,
     epoch: u64,
     anchors: Vec<Hash>,
+    flow: Arc<[u8]>,
 }
 
 /// What a server answers: the account after `seq` batches, without that much of the beginning of each list as the asker said it has.
@@ -47,12 +87,15 @@ pub struct Told {
     /// Each with the epoch it was spent in.
     pub spent: Vec<(String, u64)>,
     pub records: Vec<ShieldedRecordWire>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    flow: String,
 }
 
 /// The whole of it after one batch.
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub seq: u64,
+    flow: Arc<[u8]>,
     epoch: u64,
     anchors: Vec<Hash>,
     leaves: Vec<Hash>,
@@ -78,7 +121,15 @@ impl Told {
             leaves: leaves.iter().skip(had[0]).map(hex::encode).collect(),
             spent: spent.iter().skip(had[1]).map(|(n, e)| (hex::encode(n), *e)).collect(),
             records: records.skip(had[2]).cloned().collect(),
+            flow: String::new(),
         }
+    }
+
+    /// Light clients need this on every reply, even with no new notes.
+    /// Coded recovery writes both fields separately after the old JSON.
+    pub(crate) fn with_flow(mut self, s: &Shielded) -> Self {
+        self.flow = hex::encode(flow_bytes(s));
+        self
     }
 
     pub fn json(&self) -> Value {
@@ -96,6 +147,7 @@ impl History {
 
     fn go_on(&mut self, t: &Told) -> Result<(), String> {
         let spent = t.spent.iter().map(|(n, e)| Ok((hash(n)?, *e))).collect::<Result<Vec<_>, String>>()?;
+        self.flow = hex::decode(&t.flow).map_err(|_| "invalid flow history")?.into();
         (self.seq, self.epoch, self.anchors) = (t.seq, t.epoch, hashes(&t.anchors)?);
         self.leaves.extend(hashes(&t.leaves)?);
         self.spent.extend(spent);
@@ -115,7 +167,10 @@ impl History {
             let (a, b) = count.get();
             count.set((a + leaves.len(), b + spent.len()));
         });
-        let s = prefix.extend_history(leaves, self.anchors.clone(), spent, self.epoch)?;
+        let (reserve, pending) = flow_state(&self.flow).ok_or("invalid flow history")?;
+        let mut s = prefix.extend_history(leaves, self.anchors.clone(), spent, self.epoch)?;
+        s.restore_reserve(reserve);
+        s.restore_pending(pending);
         if s.commitment() == *commitment { Ok(s) } else { Err("it is not the history of the account that the ledger has".into()) }
     }
 
@@ -207,7 +262,7 @@ impl Kept {
     /// The history after `seq` batches.
     pub fn at(&self, seq: u64) -> Option<History> {
         let p = self.points.iter().find(|p| p.seq == seq)?;
-        Some(History { seq, epoch: p.epoch, anchors: p.anchors.clone(), leaves: self.leaves[..p.leaves].to_vec(), spent: self.spent[..p.spent].to_vec(), records: self.records.clone() })
+        Some(History { seq, flow: p.flow.clone(), epoch: p.epoch, anchors: p.anchors.clone(), leaves: self.leaves[..p.leaves].to_vec(), spent: self.spent[..p.spent].to_vec(), records: self.records.clone() })
     }
 
     /// Go on by what a server told after [`Self::had`], if that makes the account with this commitment. Otherwise everything is as it was.
@@ -254,7 +309,11 @@ impl Kept {
             self.record_bytes += record_bytes(&records) + u64::from(r != 0 && !records.is_empty());
             self.records.extend(records);
             self.points.retain(|p| p.seq < t.seq);
-            self.points.push_back(Point { seq: t.seq, leaves: self.leaves.len(), spent: self.spent.len(), epoch: h.epoch, anchors: h.anchors });
+            let flow = match self.points.back() {
+                Some(last) if last.flow == h.flow => last.flow.clone(),
+                _ => h.flow,
+            };
+            self.points.push_back(Point { seq: t.seq, leaves: self.leaves.len(), spent: self.spent.len(), epoch: h.epoch, anchors: h.anchors, flow });
             while self.points.len() > LAST {
                 self.points.pop_front();
             }
@@ -278,6 +337,7 @@ impl Kept {
         Some(Told {
             seq,
             epoch: p.epoch,
+            flow: hex::encode(&p.flow),
             anchors: p.anchors.iter().map(hex::encode).collect(),
             leaves: self.leaves[..p.leaves].iter().skip(had[0]).map(hex::encode).collect(),
             spent: self.spent[..p.spent].iter().skip(had[1]).map(|(n, e)| (hex::encode(n), *e)).collect(),
@@ -302,15 +362,20 @@ impl Kept {
             for n in [p.seq, p.leaves as u64, p.spent as u64, p.epoch] {
                 w.write_all(&n.to_le_bytes())?;
             }
-            w.write_all(&count(p.anchors.len() as u64)?)?;
+            let flag = if p.flow.is_empty() { 0 } else { HAS_FLOW };
+            w.write_all(&((p.anchors.len() as u32) | flag).to_le_bytes())?;
             w.write_all(p.anchors.as_flattened())?;
+            if !p.flow.is_empty() {
+                w.write_all(&count(p.flow.len() as u64)?)?;
+                w.write_all(&p.flow)?;
+            }
         }
         Ok(())
     }
 
     pub(crate) fn save(&self, marks: &mut crate::durable::Records, name: &str) -> io::Result<()> {
         // Four u32 lengths, two JSON brackets, and four u64 fields plus an anchor count per point.
-        let points = self.points.iter().map(|p| 36 + 32 * p.anchors.len() as u64).sum::<u64>();
+        let points = self.points.iter().map(|p| 36 + 32 * p.anchors.len() as u64 + if p.flow.is_empty() { 0 } else { 4 + p.flow.len() as u64 }).sum::<u64>();
         let len = 18 + 32 * self.leaves.len() as u64 + 40 * self.spent.len() as u64 + self.record_bytes + points;
         marks.put_stream(name, len, |w| self.write_to(w))
     }
@@ -328,8 +393,17 @@ impl Kept {
         let records: Vec<ShieldedRecordWire> = serde_json::from_slice(r.slice(b.len())?).ok()?;
         let point = |r: &mut BinReader<'_>| {
             let [seq, l, s, epoch] = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
-            let anchors = (0..r.u32()?).map(|_| r.fixed()).collect::<Option<_>>()?;
-            Some(Point { seq, leaves: usize::try_from(l).ok().filter(|n| *n <= leaves.len())?, spent: usize::try_from(s).ok().filter(|n| *n <= spent.len())?, epoch, anchors })
+            let n = r.u32()?;
+            let anchors = (0..(n & !HAS_FLOW)).map(|_| r.fixed()).collect::<Option<_>>()?;
+            let flow = if n & HAS_FLOW == 0 {
+                Arc::default()
+            } else {
+                let bytes = r.slice(b.len())?;
+                if bytes.is_empty() { return None; }
+                flow_state(bytes)?;
+                Arc::from(bytes)
+            };
+            Some(Point { seq, leaves: usize::try_from(l).ok().filter(|n| *n <= leaves.len())?, spent: usize::try_from(s).ok().filter(|n| *n <= spent.len())?, epoch, anchors, flow })
         };
         let points = (0..r.u32()?).map(|_| point(&mut r)).collect::<Option<_>>()?;
         r.is_empty().then(|| Kept { leaves, spent, record_bytes: record_bytes(&records), records, points, verified: None })
@@ -417,8 +491,8 @@ mod tests {
             records,
             verified: None,
             points: VecDeque::from([
-                Point { seq: 10, leaves: 1, spent: 1, epoch: 1, anchors: vec![[3; 32]] },
-                Point { seq: 11, leaves: 3, spent: 2, epoch: 2, anchors: vec![[4; 32], [5; 32]] },
+                Point { flow: Arc::default(), seq: 10, leaves: 1, spent: 1, epoch: 1, anchors: vec![[3; 32]] },
+                Point { flow: Arc::default(), seq: 11, leaves: 3, spent: 2, epoch: 2, anchors: vec![[4; 32], [5; 32]] },
             ]),
         };
         let bytes = original(&k);
@@ -429,6 +503,7 @@ mod tests {
             let h = k.at(seq).unwrap();
             for had in [[0; 3], [1, 0, 22], [2, 1, 24], k.had(), [usize::MAX; 3]] {
                 let expected = Told {
+                    flow: String::new(),
                     seq,
                     epoch: h.epoch,
                     anchors: h.anchors.iter().map(hex::encode).collect(),
@@ -457,6 +532,7 @@ mod tests {
             spent.push((nf, epoch));
             let want = Shielded::restore(pool.shielded, inst, pool.notes, 0, &leaves, vec![anchor], &spent, epoch).unwrap();
             let delta = Told {
+                flow: String::new(),
                 seq: i.into(), epoch, anchors: vec![hex::encode(anchor)], leaves: vec![hex::encode(cm)],
                 spent: vec![(hex::encode(nf), epoch)], records: vec![],
             };
@@ -481,7 +557,7 @@ mod tests {
         }
         assert_eq!(REPLAYED.replace((0, 0)), (10, 10));
         // A turn can close epochs without adding any commitments or spends.
-        let empty = Told { seq: 11, epoch: 5, anchors: vec![], leaves: vec![], spent: vec![], records: vec![] };
+        let empty = Told { flow: String::new(), seq: 11, epoch: 5, anchors: vec![], leaves: vec![], spent: vec![], records: vec![] };
         let want = Shielded::restore(pool.shielded, inst, pool.notes, 0, &leaves, vec![], &spent, 5).unwrap();
         k.take(&empty, &pool, inst, &want.commitment()).unwrap();
         assert_eq!(REPLAYED.get(), (0, 0));
@@ -503,6 +579,7 @@ mod tests {
         let pool = PoolEnv::of(&generate_cluster_configs(&opts).unwrap().manifest).unwrap().unwrap();
         let inst = [1; 4];
         let batch = |i: u8| Told {
+            flow: String::new(),
             seq: i.into(), epoch: 0, anchors: vec![hex::encode([i; 32])],
             leaves: vec![hex::encode([i; 32])], spent: vec![], records: vec![record(i.into())],
         };
@@ -547,5 +624,56 @@ mod tests {
         assert_eq!(k.records[0].ciphertext_hex.as_ptr(), start);
         assert_eq!(k.had(), [2, 0, 2]);
         assert_eq!(k.to_bytes(), original(&k));
+    }
+
+    #[test]
+    fn waiting_orders_survive_follower_restart_and_disappear_on_collection() {
+        use crate::cli::{KeygenOptions, generate_cluster_configs};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let pool = PoolEnv::of(&generate_cluster_configs(&opts).unwrap().manifest).unwrap().unwrap();
+        let inst = [1; 4];
+        let mut s = Shielded::new(pool.shielded, inst, pool.notes, 0);
+        let c = FlowClear { tick: 3, price: 13, size: 2, k_buy: 19, k_sell: 256 };
+        let (a, b) = ([31; 32], [99; 32]);
+        s.restore_pending(BTreeMap::from([(b, c), (a, c)]));
+        let full = s.commitment();
+        let mut kept = Kept::default();
+        let snapshot = |seq, s: &Shielded| Told::of(seq, s, &NoteLog::from(vec![]), &NoteLog::from(vec![]), std::iter::empty(), [0; 3]);
+        assert!(snapshot(1, &s).json().get("flow").is_none(), "coded recovery carries these fields separately");
+        let told = |seq, s: &Shielded| {
+            let v = snapshot(seq, s).with_flow(s).json();
+            serde_json::from_value::<Told>(v).unwrap()
+        };
+        let mut changed = told(1, &s);
+        changed.flow = hex::encode(&flow_bytes(&s)[..16 + 65]);
+        assert!(kept.take(&changed, &pool, inst, &full).is_err());
+        let mut twice = flow_bytes(&s);
+        twice.extend_from_within(16 + 65..);
+        assert!(flow_state(&twice).is_none());
+        kept.take(&told(1, &s), &pool, inst, &full).unwrap();
+        // A collection replaces the table. An unchanged leaf now has another path.
+        s.restore_pending(BTreeMap::from([(b, c)]));
+        let one = s.commitment();
+        assert_ne!(full, one);
+        kept.take(&told(2, &s), &pool, inst, &one).unwrap();
+        let raw = kept.to_bytes();
+        assert!(Kept::from_bytes(&raw[..raw.len() - 1]).is_none());
+        let mut kept = Kept::from_bytes(&raw).unwrap();
+        assert_eq!(kept.to_bytes(), raw);
+        let before = kept.at(1).unwrap().account(&pool, inst, &full).unwrap();
+        let history = History::of(&kept.told(2, [0; 3]).unwrap()).unwrap();
+        let after = history.account(&pool, inst, &one).unwrap();
+        assert!(before.shown_pending(&a).is_some() && after.shown_pending(&a).is_none());
+        assert_ne!(before.shown_pending(&b).unwrap().1[1], after.shown_pending(&b).unwrap().1[1]);
+        assert_eq!(after.shown(), s.shown());
+        s.restore_pending(BTreeMap::new());
+        s.restore_reserve([7, 5]);
+        let reserve = s.commitment();
+        kept.take(&told(3, &s), &pool, inst, &reserve).unwrap();
+        assert_eq!(kept.at(3).unwrap().account(&pool, inst, &reserve).unwrap().reserve(), [7, 5]);
+        s.restore_reserve([0, 0]);
+        kept.take(&told(4, &s), &pool, inst, &s.commitment()).unwrap();
+        assert_eq!(kept.verified.unwrap().shown(), s.shown());
     }
 }
