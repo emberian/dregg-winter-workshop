@@ -60,7 +60,7 @@ A staker that holds the lock of a batch signs that its block is the next final o
 
 **What costs a stake.** Two blocks for one slot, two promises for one slot or number, two certified statements for one number, or a promise where Solana settled another batch. The whole stake goes: 90% burnt, 10% to whoever showed it. The vault would also take a stake for a strip of data that is not the header's, but nodes sign the data they serve as another message than the one the vault reads, so today that costs nobody a stake: a watchtower only prints a warning. Stake that stands behind a convicted staker goes too, for two statements of one number.
 
-**Nobody pays a staker yet.** A producer or a staker can lose the whole stake and earns nothing: no node divides the fees that a batch collects. Only whoever shows a fault is paid.
+**By default nobody pays a staker.** A producer or a staker can lose the whole stake and earns nothing, and only whoever shows a fault is paid. A producer whose file has `provers_share_fees = true` divides the fees of the batches that it makes: [half of what is left after data and proofs is its own, and the stakers share the rest by stake](provers.md#getting-paid). It pays that out of its own purse.
 
 **The key on the producer's machine is the whole stake.** One Ed25519 key signs the blocks, puts the stake in, takes it out and names the account it is paid back to. Whoever copies it can take the stake out to an account of their own, and there is no second key to stop that with. Until there is, keep no more behind such a key than you would leave on that machine.
 
@@ -89,6 +89,8 @@ solana-squared unstake --manifest https://<host>/node --staker-key <your key>
 ## Sealed orders
 
 `keygen --slot-orders` has the members register keys of slot encryption. A network of many producers always has them. In a network of one sequencer they end with the first epoch: the committee hands over to itself with new keys for its votes and none for sealed orders, and from then on such an order is refused. The construction is Construction S: one short ciphertext to the whole committee, under lattice keys.
+
+**Without keys for each batch.** `keygen` now gives every network of several members one public key for such orders, `tibeMasterPk` in `/network`, and needs no `--slot-orders` for it. A sender seals with that key alone. No member registers keys for batches and nobody asks for columns, and when a batch is locked the members make its one key together. It ends with the first epoch all the same. What follows about registered keys, columns, pairs and windows is of a network made with `--no-lattice-tibe`, or before 27 December 2026.
 
 1. The sender reads `slot_orders` in `/status` (the round and the root of the batch before) and the members' keys at `GET /slot-keys`, and checks each column against its root. The manifest pins the first roots. A quorum of that roster signs each later set.
 2. It seals the order: about 2.3 kB beside its content for four members, 3.5 kB at 128 seats. A payer has one order a round.

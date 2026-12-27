@@ -16,7 +16,7 @@ What to do, in order, when a network is opened, changed or in trouble. [A public
 
 ## Open a network
 
-Which vault: `--vault checks` is the one that settles by proof today. `--vault custody`, the default of the script, is the seven-instruction vault beside a verifier. No job of this repository emits its `last_proof.so`, so such a network opens and then settles nothing. Choose it only with a verifier of your own two circuits.
+Which vault: `--vault checks` for a network that people use. `--vault custody`, the default of the script, is the seven-instruction vault beside a verifier. `scripts/emit-all solift/last-proof-custody` writes its `last_proof.so`, with the name of its circuit in `last_proof.name`, and a node built with `--features last-proof` settles by them. That circuit has no room for opening an account or for a payment under an Ed25519 key, and [only a local network of one sequencer](../mainnet-evaluation/last-proof-settled-batch.md) has settled by it. Choose this vault to try that, or with a verifier of your own two circuits.
 
 1. **Programs.** `checks` takes `solana_squared_sbf.so`, `trampoline.so` and `dsig_solana_sbf.so`. `custody` takes `vault_node.so`, `stake.so`, `trampoline.so` and `last_proof.so`, and `escape_item.so` (`scripts/emit-all solift/escape-item`), which `keygen` pins unless you name an escape circuit of the verifier's own. With `escape_item.so` goes `dsig_solana_sbf.so`, at the address of `keys/verifier.key`: a private note leaves a frozen vault only on that program's word, and the address stands in the notes' key for good. It takes `crossing.so` too where the ledger runs programs of Solana, and that one the script does not deploy. `bootstrap` refuses to open the vault until each program that the manifest names is there.
 2. **Look at the plan.** Without `--execute-stage` the script changes nothing.
@@ -33,14 +33,14 @@ solana-squared keys inspect --dir <deployment>/net-trial1
 scripts/stage-helius-devnet.sh --execute-stage --vault checks --rev trial1 --funder-key <key> program
 ```
 
-4. **Money.** `bootstrap` adds up what all purses lack before it pays the first, and pays nobody when the funder has less. About 50 SOL on Devnet for five producers with a pool.
+4. **Money.** `bootstrap` adds up what all purses lack before it pays the first, and pays nobody when the funder has less. The script's `bill` says beforehand what it all takes, line by line, with the programs that are not there yet.
 
 ```sh
 scripts/stage-helius-devnet.sh --execute-stage --vault checks --rev trial1 --funder-key <key> bootstrap
 solana-squared vault --manifest <deployment>/net-trial1/network.toml
 ```
 
-`programs` in that answer names who may replace each program. After the script this is the funder's key, for all of them: [give it away](upgrades.md#who-may-replace-the-programs) before others put anything in.
+`programs` in that answer names who may replace each program. The script has handed all of them to the address in `SSQ_PROGRAM_AUTHORITY`, and on a public cluster it deploys none without one. [Whose that should be](upgrades.md#who-may-replace-the-programs).
 
 5. **Nodes.** `up` starts them and waits for `/ready` of each. Then `stage`, `journey` and the two browser gates, [as described](operating.md#open-the-vault).
 6. **Machines.** `solana-squared doctor --manifest <deployment>/net-trial1/network.toml`, once nodes run, says from any machine whether builds, clocks and Solana agree: [before a new host joins](operating.md#check-a-running-network-from-a-new-host).
@@ -170,6 +170,6 @@ solana-squared escape   --manifest network.toml --payer-key <key> --address <acc
 ```
 
 * **A vault that checks proofs itself, or goes by its committee** counts the lease and then the wind time. `wind-out` freezes it, and each command after it works.
-* **The vault beside a verifier** counts the wind time alone, from its last batch. It has no instruction that only freezes: `wind-out` gives the oldest entry back that no batch took, and that freezes it. With an empty queue it says so. The first `escape` past that time freezes it as well. `escape` writes the receipt that this vault asks for and has the account paid, whole and once, and a Solana address signs there too, with `--signer-key`. It needs `escape_item.so` pinned when the vault was opened. Private notes, cleared orders and treasuries have a way out in the program and no command yet: [what it can take out](architecture.md#what-you-keep-when-everybody-is-gone).
+* **The vault beside a verifier** counts the wind time alone, from its last batch. It has no instruction that only freezes: `wind-out` gives the oldest entry back that no batch took, and that freezes it. With an empty queue it says so. The first `escape` past that time freezes it as well. `escape` writes the receipt that this vault asks for and has the account paid, whole and once, and a Solana address signs there too, with `--signer-key`. It needs `escape_item.so` pinned when the vault was opened. Private notes leave with `--notes`, cleared orders with `--flow-order` and treasuries with `--treasury`: [what it can take out](architecture.md#what-you-keep-when-everybody-is-gone).
 
 [What leaves by which way](architecture.md#what-you-keep-when-everybody-is-gone).
