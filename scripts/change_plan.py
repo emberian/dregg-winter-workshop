@@ -256,7 +256,7 @@ def cargo_test(crate, target, features, env, args, names, exact=True):
     return Job('desk', ('test', crate, target, *flags, *names, '--', *opts))
 
 
-def web(tree, files, gates):
+def web(tree, files, gates, notes):
     remaining = set(files)
     dirs = {g[1][5:].split(',')[0] for g in gates if g[1].startswith('tree:') and g[2] in ('node', 'browser')}
     sources = tree.texts(f for f in tree.files if f.endswith(('.js', '.ts', '.tsx', '.mjs'))
@@ -287,8 +287,11 @@ def web(tree, files, gates):
                             need = True
                 if linked & files:
                     rel = f[len(d)+1:]
-                    cmd = ('node', '--test', rel) if target == 'node' else ('bash', '../../scripts/browser-gate.sh', rel)
-                    yield Job('lb', cmd + tuple(shlex.split(args)), d, tuple(shlex.split(env)),
+                    if target == 'browser':
+                        # It needs a built site and Chromium, which only the integrator's machine has.
+                        notes.append(f'omit {rel} (browser, the integrator runs it)')
+                        continue
+                    yield Job('lb', ('node', '--test', rel) + tuple(shlex.split(args)), d, tuple(shlex.split(env)),
                               need and d.startswith('dreggference/web'))
                     remaining -= linked
     for f in sorted(remaining):
@@ -397,7 +400,7 @@ def plan(tree, base, paths):
     if GATES in paths:
         added_gates(tree, base, jobs, scripts)
     if scripts:
-        jobs.extend(web(tree, scripts, gates))
+        jobs.extend(web(tree, scripts, gates, notes))
     # A freshly generated file must reach its consumer in the same workspace.
     emit = {j.args[1] for j in jobs if j.args[0] == 'scripts/emit-all'}
     if ARTS in paths:

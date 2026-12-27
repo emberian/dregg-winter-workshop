@@ -490,6 +490,13 @@ class Candidate(unittest.TestCase):
                          {Job('lb', ('git', 'diff', '--check', self.base, tree.commit)),
                           Job('lb', ('python3', '-B', 'scripts/check_manual_sources.py', tree.commit))})
 
+    def test_browser_gate_is_left_to_the_integrator(self):
+        tree, _ = self.make({'web/a.ts': 'export {}', 'web/package.json': '{}', 'web/tsconfig.json': '{}',
+                             'web/page.mjs': 'import "./a.ts"', GATES: 'web\ttree:web\tbrowser\t-\tpage.mjs\tlight\t-\t-\n'})
+        jobs, notes = plan(tree, self.base, {'web/a.ts'})
+        self.assertEqual([j.args[1] for j in jobs], ['node_modules/typescript/bin/tsc'])
+        self.assertIn('omit page.mjs (browser, the integrator runs it)', notes)
+
     def test_types_of_a_project_below_its_package(self):
         files = {'web/package.json': '{}', 'web/tsconfig.json': '{}', 'web/ext/tsconfig.json': '{}',
                  'web/a.ts': 'export {}', 'web/ext/b.ts': 'export {}'}
