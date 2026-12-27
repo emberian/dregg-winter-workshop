@@ -743,6 +743,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_ladder/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_dealer/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_gauge/header.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_autopoietic/header.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_feed/header.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_hall/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/clmm/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orderbook/cursors.txt
@@ -750,6 +753,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_ladder/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_dealer/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_gauge/cursors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_autopoietic/cursors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_feed/cursors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_hall/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/clmm/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orderbook/calls.txt
@@ -757,6 +763,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_ladder/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_dealer/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_gauge/calls.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_autopoietic/calls.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_feed/calls.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_hall/calls.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/clmm/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orderbook/shape.txt
@@ -764,6 +773,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_ladder/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_dealer/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_gauge/shape.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_autopoietic/shape.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_feed/shape.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_hall/shape.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/cpmm/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/clmm/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orderbook/runs.txt
@@ -771,6 +783,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_ladder/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_dealer/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_gauge/runs.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_autopoietic/runs.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_feed/runs.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_hall/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/fold/header.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/fold/cursors.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/fold/calls.txt
@@ -933,6 +948,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_margin_vault.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_bands.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_gauge.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/general_autopoietic.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/general_partition_feed.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/general_partition_hall.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_partition.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/lob_fission.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/lob_personal.semstate
@@ -1388,6 +1406,9 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_ladder/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_dealer/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_gauge/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_autopoietic/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_feed/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/general_partition_hall/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/fold/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/keys.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/transparent_static_reads/manifest.txt

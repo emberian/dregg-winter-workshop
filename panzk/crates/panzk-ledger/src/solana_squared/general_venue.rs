@@ -21,6 +21,15 @@ pub type Context = [u64; 14];
 #[path = "margin_quote.rs"]
 pub mod quote;
 
+#[path = "autopoietic_book.rs"]
+pub mod autopoietic;
+
+#[path = "partition_feed.rs"]
+pub mod partition_feed;
+
+#[path = "partition_hall_book.rs"]
+pub mod hall;
+
 fn load(bytes: &[u8], nouts: usize) -> SemVmProgram {
     let program = SemVmProgram::from_lean_state_book_bytes(bytes).expect("general venue state book");
     assert_eq!(program.state_abi(), Some(StateAbi { nargs: 4, nouts }));
@@ -398,8 +407,9 @@ impl Run {
     /// terms and the asset all enter the bound verification key.
     pub fn key(&self, shape: Root) -> ProvenKey {
         let mut shapes = vec![shape];
-        if std::ptr::eq(self.program, dealer_book()) { shapes.push(RIGHTS_MARK); }
-        let asset = if std::ptr::eq(self.program, ladder_book()) { self.terms[1] } else { 0 };
+        let lp = std::ptr::eq(self.program, autopoietic::book());
+        if lp || std::ptr::eq(self.program, hall::book()) || std::ptr::eq(self.program, partition_feed::issuer()) || std::ptr::eq(self.program, dealer_book()) { shapes.push(RIGHTS_MARK); }
+        let asset = if lp { self.heap[16] } else if std::ptr::eq(self.program, ladder_book()) { self.terms[1] } else { 0 };
         ProvenKey { shapes, terms: self.terms, asset }
     }
 
