@@ -9,7 +9,19 @@
 | `node.sha256` | `solana-squared`, the node and all commands |
 | `steps.log`, `machine.txt` | what was done, when, on what |
 
-**Not shown yet: that two machines make the same bytes.** The first run on an empty home began on 27 December 2026 at 06:42 UTC on a rented Debian 13 server, at the commit in Scope. Its digests, and how they compare with those of the build that a network is made from, belong here.
+## What came out, 27 December 2026
+
+At the commit in Scope, on rented Debian 13 servers of one kind. The whole run took 2 hours 48 minutes on eight threads and 46 GB of disk.
+
+| File | SHA-256 |
+|---|---|
+| `solana_squared_sbf.so` | `c9a6ab95ab7405f7f6211f15ab0eb59deb50b126f51503e57019575ea9bd6358` |
+| `dsig_solana_sbf.so` | `53c8b46d30709a2fd94663b1be459131cee6f3371b4d840b9fa2e2280a957ede` |
+| `trampoline.so` | `22b03e86808080e2068d9c053508e8a4efe71ca07aed4996c6c55bf6bced9601` |
+
+* **The two Rust programs are the same bytes only when they are built by `scripts/build-programs.sh`.** Five builds by it were alike: two machines, two directories and homes on each, and once more from the whole of `clean-build.sh`. Built with `cargo build-sbf` where the checkout lies, one commit gave two programs in two directories, for Cargo hashes the absolute path of the libraries beside them. The script builds at `/mnt/repo`, whatever the directory. **A program that was deployed from any other build cannot be compared with its source.** `solana_squared_sbf.so` and `dsig_solana_sbf.so` of networks before this script are of that kind.
+* **Emitted files**: of 1,240, 1,222 are the same bytes as in the build that networks are made from, 22 commits later and on another machine: `trampoline.so` and all seven of the room `venues` among them. The other 18 are of the closings, the root, a margin and a partition book, an export and `private_runtime.so`. We take the first ones for changes of those 22 commits and have not followed each. `private_runtime.so` is a Rust program built where the checkout lies; this network does not use it.
+* **The node** was built once, so of its digest nothing is shown.
 
 ## A network against the source
 

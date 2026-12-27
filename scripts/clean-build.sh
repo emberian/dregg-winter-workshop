@@ -20,8 +20,8 @@ export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH" CARGO_BUILD_JOBS=$T RAYON_N
 step clone git clone https://github.com/emberian/dregg-winter-workshop repo || exit 1
 cd repo || exit 1; step checkout git checkout --detach "$C" || exit 1
 step sbf-tool cargo install --locked cargo-build-sbf --version 4.0.0
-step sbf-vault bash -c 'cd dsig-v2/crates/solana-squared-sbf && cargo build-sbf --arch v3 -- --locked'
-step sbf-notes bash -c 'cd dsig-v2/crates/dsig-solana-sbf && cargo build-sbf --arch v3 -- --locked'
+# At one path, for the bytes of a program follow the directory that it is built in.
+step programs "$(dirname "$SELF")/build-programs.sh" "$PWD"
 digest_sbf(){ sha256sum dsig-v2/crates/{solana-squared-sbf,dsig-solana-sbf}/target/deploy/*.so >"$W/out/sbf.sha256"; }
 step digest-sbf digest_sbf
 # trampoline.so, the third program of such a network, is one of what these jobs write.
