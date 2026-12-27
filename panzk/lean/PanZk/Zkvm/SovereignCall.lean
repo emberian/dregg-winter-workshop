@@ -5,12 +5,16 @@ import PanZk.Zkvm.SovereignReflex
 /-!
 # The receipts of an agent's calls
 
-An agent asks for a call of a service by the digest of its terms, and sets money aside under a number (`Ask`). A keeper makes the call as a session that a notary's seats watch, and shows it. Of the 387 bytes that the
+An agent names the service, request and reveal by digest and reserves money for one `Ask`. The current Rust receiver uses
+`readOrigin` below. The application service authenticates both direction roots of its own session and the context. WitnessedCall checks
+what they open to. The keeper receives one payment per offer, even if the service signs multiple sessions.
+
+The earlier seat protocol remains a separate model for comparison. Of the 387 bytes that the
 seats sign (`PqTlsn.Spec.Wire`), 32 are the session's `context`, which the prover fixes in its hello, before the session's keys are made. For an agent's call they are `askContext`: the Keccak-256 of the agent's account, the
 number, the request's digest and the account of the keeper. The service sees nothing of it.
 
 `reads` is what a receiver makes of what a keeper shows (`hand`): the number and the keeper in the clear, and the session, which the notary's keys, the certificates and the terms of the call are checked on outside this
-file (`notary`). It is the `Host.answers` that `panzk_zkvm::solana_squared::agent::call` runs.
+file (`notary`). The current receiver rejects that wire format.
 
 * `reads_hand`: a session made for a call, a number and a keeper is read as that.
 * `a_session_is_of_one_call`: a session's signed statement is of one agent, one number, one request and one keeper, whatever is shown with it, or two different contexts are here with one Keccak-256.
@@ -139,6 +143,79 @@ theorem a_session_pays_once {M : Type} {H : Host M} {T : Terms} {s t u : Agent M
     (same : x.statement = x'.statement) (first : step H T i s (.fulfil k r) = some t) (run : Run H T t u) :
     step H T j u (.fulfil l r') = none ∨ GuardedWallet.Broken keccak256Sponge [askPreimage me a.ask a.request a.keeper, askPreimage me a'.ask a'.request a'.keeper] :=
   (a_session_is_of_one_call hr hr' hx hx' same).imp (fun one => a_call_is_paid_once g (by rw [host]; exact hr) (by rw [host]; exact hr') one.2.1.symm first run) id
+
+/-! ## Origin authentication
+
+The parser recovers the call terms, context, signed roots, signature, proof and
+reveal from the bytes after the offer number and keeper. The request digest
+identifies the origin key, template layout and JSON path. Both validators
+consume exactly the same roots and request. Signature verification is a host
+operation. The proof verifier checks the registered WitnessedCall program.
+These are parameters here, with no claim that a TLS traffic secret alone
+authenticates a server or that the signature is checked by the VM. -/
+
+structure OriginReceipt where
+  request : Digest
+  context : Bytes
+  reqRoot : BitVec 256
+  respRoot : BitVec 256
+  signature : Bytes
+  proof : Bytes
+  words : List Nat
+
+structure OriginChecks where
+  parse : Bytes → Option OriginReceipt
+  signed : Digest → Bytes → BitVec 256 → BitVec 256 → Bytes → Bool
+  proved : Digest → BitVec 256 → BitVec 256 → List Nat → Bytes → Bool
+
+def readOrigin (v : OriginChecks) (me : Key) (r : Bytes) : Option Answer :=
+  if r.length < 66 then none
+  else (v.parse (r.drop 66)).bind fun x =>
+    let ask : Ask := ⟨num (r.take 8), num ((r.drop 8).take 8)⟩
+    let keeper : Key := BitVec.ofNat 400 (num ((r.drop 16).take 50))
+    if x.context = askContext me ask x.request keeper ∧
+      v.signed x.request x.context x.reqRoot x.respRoot x.signature = true ∧
+      v.proved x.request x.reqRoot x.respRoot x.words x.proof = true
+    then some ⟨x.request, ask, keeper, x.words⟩ else none
+
+theorem readOrigin_some {v : OriginChecks} {me : Key} {r : Bytes} {a : Answer} (h : readOrigin v me r = some a) :
+    ∃ x, v.parse (r.drop 66) = some x ∧ x.context = askContext me a.ask a.request a.keeper ∧
+      v.signed a.request x.context x.reqRoot x.respRoot x.signature = true ∧
+      v.proved a.request x.reqRoot x.respRoot a.words x.proof = true ∧
+      a.ask.episode < 256 ^ 8 ∧ a.ask.place < 256 ^ 8 := by
+  unfold readOrigin at h
+  split at h
+  · cases h
+  obtain ⟨x, hx, h⟩ := Option.bind_eq_some_iff.1 h
+  dsimp only at h
+  split at h
+  · rename_i ok
+    obtain rfl := Option.some.inj h
+    have word : ∀ b : Bytes, num (b.take 8) < 256 ^ 8 := fun b =>
+      Nat.lt_of_lt_of_le (num_lt _) (Nat.pow_le_pow_right (by decide) (List.length_take_le ..))
+    exact ⟨x, hx, ok.1, ok.2.1, ok.2.2, word _, word _⟩
+  · cases h
+
+/-- Even a second valid proof and signature for this context cannot
+collect a second payment, unless the two context preimages collide. -/
+theorem origin_pays_once {M : Type} {H : Host M} {T : Terms} {s t u : Agent M} {i j : Nat} {k l : Key}
+    {v : OriginChecks} {me : Key} {r r' : Bytes} {a a' : Answer} {x x' : OriginReceipt}
+    (host : H.answers = readOrigin v me) (g : Good T s) (hr : readOrigin v me r = some a)
+    (hr' : readOrigin v me r' = some a') (hx : v.parse (r.drop 66) = some x)
+    (hx' : v.parse (r'.drop 66) = some x') (same : x.context = x'.context)
+    (first : step H T i s (.fulfil k r) = some t) (run : Run H T t u) :
+    step H T j u (.fulfil l r') = none ∨
+      GuardedWallet.Broken keccak256Sponge [askPreimage me a.ask a.request a.keeper, askPreimage me a'.ask a'.request a'.keeper] := by
+  obtain ⟨y, hy, c, _, _, e, p⟩ := readOrigin_some hr
+  obtain ⟨y', hy', c', _, _, e', p'⟩ := readOrigin_some hr'
+  obtain rfl := Option.some.inj (hx.symm.trans hy)
+  obtain rfl := Option.some.inj (hx'.symm.trans hy')
+  by_cases eq : askPreimage me a.ask a.request a.keeper = askPreimage me a'.ask a'.request a'.keeper
+  · have one := askPreimage_inj e p e' p' eq
+    exact .inl (a_call_is_paid_once g (by rw [host]; exact hr) (by rw [host]; exact hr') one.2.1.symm first run)
+  · exact .inr ⟨_, by simp, _, by simp, eq, c.symm.trans (same.trans c')⟩
+
+#assert_std_axioms readOrigin_some origin_pays_once
 
 namespace Kat
 
