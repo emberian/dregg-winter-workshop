@@ -5,7 +5,7 @@
 //   npm run build:wasm && npm run build
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/live-check.mjs --bin SOLANA_SQUARED [--program VAULT_SO] [--dist DIR] [--shots DIR]
 // The binary is `cargo build -p solana-squared-node --bin solana-squared`, and the program `cargo build-sbf` in dsig-v2/crates/solana-squared-sbf.
-import { checkClearing, observeCollection, observeSwap, readyNode } from "./demo-checks.mjs";
+import { checkClearing, observeCollection, observeSwap, openDialogs, optionalLine, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -75,7 +75,7 @@ try {
 
   const errors = [];
   function heard(who, page) {
-    page.on("console", m => { if (m.type() === "error" || m.type() === "warning") errors.push(who + ": " + m.text()); });
+    page.on("console", m => { if ((m.type() === "error" || m.type() === "warning") && !optionalLine(m)) errors.push(who + ": " + m.text()); });
     page.on("pageerror", e => errors.push(who + ": " + e));
   }
   /** What a user of the page does, whichever wallet answers. */
@@ -101,8 +101,24 @@ try {
     return { who, page, context, go, venue, panel, press, said, shot, notes, wallet: inWallet(page, context) };
   }
 
-  /** What a wallet asks before it signs says `like`. The one in the page asks nothing: what the user pressed there is their answer. */
-  const shows = async (u, title, name, like) => { if (u.asks) assert.match(await u.wallet(title, name), like); };
+  /** The embedded wallet reviews shielded orders in its own dialog. */
+  const shows = async (u, title, name, like) => {
+    if (u.asks) assert.match(await u.wallet(title, name), like);
+    else if (title === "Submit a shielded flow order") {
+      const review = await u.page.locator("dialog main").innerText();
+      assert.ok(review.startsWith(title));
+      assert.match(review, like);
+      await u.press(name);
+    }
+  };
+  const connect = async u => {
+    await u.go("you/crossing", "Move SOL");
+    await u.press("Open a wallet");
+    if (u.asks) await u.wallet("Connect", "Allow");
+    await u.page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
+    await u.page.goto(SITE + "/#/you/notes");
+    await u.panel("Manage private notes").waitFor();
+  };
 
   // --- The wallet in the page ---
   async function embedded(who) {
@@ -110,10 +126,8 @@ try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await context.addInitScript(node => { localStorage.setItem("solana2/node", localStorage.getItem("solana2/node") ?? node); }, who === "ana" ? PROXY : NODE);
     const u = { ...await user(who, context, () => async () => ""), asks: false };
-    await u.page.goto(SITE + "/#/you/notes");
-    await u.panel("Manage private notes").waitFor();
-    await u.press("Open wallet", u.page.locator("header.top"));
-    await u.page.getByRole("link", { name: /^Your wallet/ }).waitFor();
+    await context.addInitScript(openDialogs);
+    await connect(u);
     return u;
   }
   /** The extension, whose questions are windows. It is set up from its own page first. Chrome runs an extension without a window at the lowest
@@ -142,10 +156,7 @@ try {
     await own.getByRole("button", { name: "Connect" }).click();
     await inWindow("Pin this network", "Pin it");
     const u = { ...await user(who, context, () => inWindow), asks: true };
-    await u.page.goto(SITE + "/#/you/notes");
-    await u.panel("Manage private notes").waitFor();
-    await u.press("Open wallet", u.page.locator("header.top"));
-    await u.wallet("Connect", "Allow");
+    await connect(u);
     assert.equal(await u.page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault")), null, "the wallet in the page steps aside");
     return u;
   }
@@ -193,6 +204,7 @@ try {
     await u.panel("Private order").getByLabel("Give").fill(give);
     await u.page.getByLabel("You want at least").fill(want);
     const before = await ask("/state");
+    if (before.of.exit?.legs) await u.panel("Private order").getByLabel("Let a keeper collect for me").check();
     await u.press("Leave the offer");
     await shows(u, "Submit a shielded flow order", "Approve", /If the price does not reach the limit/);
     await u.said("Leave the offer", /waiting for a clearing batch/i);
@@ -207,19 +219,37 @@ try {
     assert.equal((await ask("/state")).window.length, before.window.length);
     step(`${u.who}: an offer above the price waited, and was taken back`);
   }
+  async function addressFor(u) {
+    await u.page.evaluate(() => { delete window.copied; });
+    const label = u.panel("Manage private notes").locator("details .code");
+    const previous = await label.allTextContents();
+    await u.press("New address");
+    await until("a fresh address", async () => (await label.allTextContents()).some(t => !previous.includes(t)));
+    const copy = u.page.getByRole("button", { name: "Copy shielded address", exact: true });
+    await copy.click();
+    return until(u.who + " copies a payment address", () => u.page.evaluate(() => window.copied));
+  }
   async function receives(u) {
     await u.press("Receive", u.panel("Manage private notes"));
-    await u.press("Get test notes");
-    // A payment address, and then the sight of the notes.
-    await u.wallet("Allow a site to ask", "Allow"); await u.wallet("Allow a site to ask", "Allow");
-    await u.said("Get test notes", /Two notes were paid/);
+    // Seed both private assets from the local node. The public SOL faucet
+    // on a proof network cannot supply tUSD for this two-wallet test.
+    const fresh = addressFor(u);
+    if (u.asks) await u.wallet("Allow a site to ask", "Allow");
+    const address = await fresh;
+    assert.match(address, /^[a-f0-9]+$/);
+    await ask("/faucet", { address });
+    if (u.asks) {
+      await u.press("Show my notes", u.panel("Your notes"));
+      await u.wallet("Allow a site to ask", "Allow");
+    }
     await u.notes("5 SOL", "1,000 tUSD");
+    return address;
   }
 
   const [ana, ben] = await Promise.all([embedded("ana"), extended("ben")]);
   step("two users: one with the wallet in the page, one with the extension");
   const me = await ana.page.getByRole("link", { name: /^Your wallet/ }).getAttribute("title");
-  // --- Ana trades in private, sends out a note, brings SOL in, trades in the open, and takes it back ---
+  // --- Ana trades in private, sends out a note, brings SOL in and takes it back ---
   async function works() {
     await receives(ana); await swaps(ana, "2", undefined, true);
     await waits(ana, "1", "900");
@@ -244,17 +274,13 @@ try {
     await here.getByText("2 SOL", { exact: true }).waitFor();
     step("SOL came from Solana into the public account");
     await ana.venue("pool");
-    await ana.panel("Public order").getByLabel("Give").fill("0.25");
-    await ana.panel("Public order").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
-    await ana.press("Place the order");
-    await ana.wallet("Allow a site to ask", "Allow");
-    await shows(ana, "Swap with a public pool", "Approve", /Gives\s+0\.25 SOL/);
-    await ana.said("Place the order", /^Filled: [\d.]+ tUSD/);
+    await ana.page.getByText("This pool only takes private orders.", { exact: false }).waitFor();
+    assert.equal(await ana.page.getByRole("button", { name: "Place the order" }).count(), 0);
     await ana.go("you/crossing", "Move SOL");
     await ana.page.getByLabel("Amount").fill("0.75");
     await ana.press("Withdraw to Solana");
     await ana.wallet("Approve an update of an account", "Approve");
-    await here.getByText("0.99999 SOL").waitFor();
+    await here.getByText("1.249995 SOL").waitFor();
     for (const [to, lamports, fee] of [[other, 500_000_000n, 0n], [me, 750_000_000n, 5_000n]]) {
       const row = ana.page.locator(".exits > li", { hasText: (Number(lamports) / 1e9) + " SOL" }), before = await balance(to);
       await row.getByRole("button", { name: to === other ? "Claim with my address visible" : "Pay it out", exact: true }).click();
@@ -265,13 +291,14 @@ try {
   await ana.page.getByLabel("Address", { exact: true }).fill(me);
   await ana.press("Look up address"); await ana.page.locator(".found").getByText("On Solana.").waitFor();
   await ana.shot("crossing");
-  step("an order in the open, a withdrawal, and two exits claimed and paid on Solana");
+  step("a private-only pool, a withdrawal, and two exits claimed and paid on Solana");
   }
 
   // --- Ben gets notes and an address, and tries the gate ---
   async function tries() {
-    await receives(ben); await ben.press("New address");
-    const address = await until("ben's address", async () => { await ben.page.locator(".address .copy").click(); const t = await ben.page.evaluate(() => window.copied); return /^[0-9a-f]{1000,}$/.test(t) && t; });
+    const used = await receives(ben);
+    const address = await addressFor(ben);
+    assert.notEqual(address, used, "a new payer needs a fresh address");
     step("the extension: notes, and an address to be paid at");
     await ben.go("apps/gate", "Withdrawal policy demo");
     await ben.press("Judge and prove");
@@ -301,6 +328,7 @@ try {
   const total = Number((await ask("/state")).batches), rows = ana.page.locator(".batches tbody tr");
   await until("every batch", async () => await rows.count() === Math.min(total, 50));
   assert.match(await rows.last().innerText(), /2 deposits/);
+  await waitForSettlement(NODE, total);
   await until("their settlement", async () => !(await ana.page.locator(".waits").count()));
   await ana.shot("ledger");
   await rows.filter({ hasText: "withdrawal" }).first().getByRole("link").first().click();
@@ -313,7 +341,7 @@ try {
   const holder = (await history.getAttribute("href")).split("/").at(-1);
   await history.click();
   await ana.page.locator(`.address-line button.copy[title="${holder}"]`).waitFor();
-  await ana.panel("Balance").getByText("0.99999 SOL").waitFor(); await ana.panel("Who can move it").waitFor();
+  await ana.panel("Balance").getByText("1.249995 SOL").waitFor(); await ana.panel("Who can move it").waitFor();
   await ana.shot("account");
   step(`${total} batches in the list, one checked byte by byte, and an account opened under the last header`);
 

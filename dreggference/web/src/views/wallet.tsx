@@ -51,6 +51,15 @@ export function You(p: Personal & { at: string }) {
   </>;
 }
 
+/** The local key is usable for recovery before the network has an account.
+ * Keep its Solana address distinct from the pending Solana² account. */
+function NewWallet(p: { me: Me }) {
+  return <Panel title="On Solana" side={<a href="#/you/keys">Keys and recovery</a>}>
+    <Facts of={[["Address", <Copy text={p.me.address} what="your Solana address" />]]} />
+    <p class="fine">Your wallet is connected. You can review its recovery options while balances load.</p>
+  </Panel>;
+}
+
 function Accounts(p: Personal) {
   const { chain, session } = p;
   const opens = doing(session.openAccount);
@@ -73,12 +82,10 @@ function Accounts(p: Personal) {
         <Show when={session.trouble()}>{reason => <p class="banner" role="alert">
           Wallet data may be out of date. {reason()} <button class="text" type="button" onClick={() => void session.refresh()}>Retry</button>
         </p>}</Show>
-        <Show when={session.view() && session.me()} keyed
-          fallback={<Panel title="On Solana" side={<a href="#/you/keys">Keys and recovery</a>}>
-            <Facts of={[["Address", <Copy text={session.me()!.address} what="your Solana address" />]]} />
-            <Show when={!session.trouble()}><p class="empty" role="status">Reading balances…</p></Show>
-          </Panel>}>
-          {me => <Holdings chain={chain} session={session} me={me} />}
+        <Show when={session.me()} keyed>{me =>
+          <Show when={session.view()} fallback={<NewWallet me={me} />}>
+            <Holdings chain={chain} session={session} me={me} />
+          </Show>}
         </Show>
       </Match>
     </Switch>
@@ -393,6 +400,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
         <Match when={!session.me() && !session.opening()}><h1>{session.waits() ? "Welcome back" : task()}</h1>
           <Show when={session.trouble()}>{e => <p class="banner" role="alert">{e()}</p>}</Show>
           <p class="lead">{session.waits() ? "Use your passkey to reopen your account." : chain.network() ? `Open an account to continue on ${chain.network()!.name}.` : "Connecting to the network…"}</p></Match>
+        <Match when={!account() && session.registering()}>{step => <><h1>Opening your account</h1><p class="lead" role="status">{step()}</p></>}</Match>
         <Match when={none()}><h1>{chain.restarted() ? "Open your account again" : "Your account is not open yet"}</h1><p class="lead">Open a public account on {chain.network()?.name}. The wallet will request {chain.network()?.oneTime ? "test SOL" : "private test notes"} from the faucet.</p></Match>
         <Match when={other()}><h1>Your account</h1><p class="banner" role="alert">This account is under a key that is not this wallet's, so it cannot pay from here. Do not send SOL to it.</p></Match>
         <Match when={account()}>{a => <><h1 class="balance-of">Public balance</h1><p class="balance">{decimal(BigInt(a().lamports), 9)} <span>SOL</span></p><Locked session={session} /></>}</Match>
@@ -411,11 +419,12 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       </Switch>
     </section></Show>
     <div class="stage-side">
+      <Show when={!session.elsewhere() && !account() && session.me()}>{me => <NewWallet me={me()} />}</Show>
       <Unsaved session={session} holds={BigInt(account()?.lamports ?? 0) > 0n} />
       <Waiting chain={chain} session={session} />
       <Activity chain={chain} session={session} />
       <Show when={session.me() && !session.elsewhere()}>
-        <p class="actions"><a href="#/you">View accounts</a><Show when={chain.runs().names}><a href="#/apps/names">Manage names</a></Show><a href="#/you/keys">Keys and recovery</a></p>
+        <p class="actions"><a href="#/you">View accounts</a><Show when={chain.runs().names}><a href="#/apps/names">Manage names</a></Show><Show when={account()}><a href="#/you/keys">Keys and recovery</a></Show></p>
       </Show>
       <p class="notice">Test SOL has no monetary value. <Show when={chain.status()?.settled_by === "committee"}>The vault accepts committee signatures to settle batches. </Show><Show when={chain.status()?.settled_by === "proof"}>Solana checks a proof of each batch. </Show><a href="#/docs/about">How settlement works</a></p>
     </div>

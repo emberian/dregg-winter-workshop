@@ -10,7 +10,7 @@
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
 import { nextReads } from "./market-responses.mjs";
-import { doneAgain } from "./demo-checks.mjs";
+import { doneAgain, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -22,6 +22,7 @@ const playwright = createRequire(import.meta.url)("playwright");
 const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const NODE = arg("--node"), shots = arg("--shots"), dist = arg("--dist") ?? join(root, "dist");
 if (!NODE) throw new Error("Name the network's light client with --node.");
+await readyNode("", NODE);
 if (shots) await mkdir(shots, { recursive: true });
 const began = Date.now(), say = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
 // The light client says "ask again" of an account in a batch that it has not followed yet.
@@ -255,28 +256,42 @@ const VISITS = {
   }
   // Each set that comes back is a batch, until the one that the market looks at is over.
   let sets = 0;
-  while ((await claim()).outcome === null && sets < 30) { await back(); sets++; }
+  while ((await claim()).outcome === null) {
+    assert(BigInt((await claim()).sets) > 1n, "no outcome with only one unredeemed set left");
+    await back(); sets++;
+  }
   const over = await until("the ledger ends the market", async () => { const c = await claim(); return c.outcome && c; });
   assert.deepEqual([over.outcome.number, over.outcome.pays], ["0", ["10000000", "0"]]);
   // A busy button changes its name. Only the decrease in the winning
   // balance after a fresh read is evidence that a note was redeemed.
-  const winning = own.locator("li > strong").filter({ hasText: / of It is not$/ });
-  const balance = async () => {
-    const bad = own.locator('[data-is="failed"], [data-is="unconfirmed"]');
-    if (await bad.count()) throw new Error(await bad.first().innerText());
-    if (await own.getByText("Looking through the notes…").count()) return;
-    const [line] = await winning.allInnerTexts();
-    return line ? Number(line.split(" ")[0].replaceAll(",", "")) : 0;
-  };
+  const balance = () => own.evaluate(el => {
+    const bad = el.querySelector('[data-is="failed"], [data-is="unconfirmed"]');
+    if (bad) throw new Error(bad.innerText);
+    const legs = [...el.querySelectorAll("li > strong")].map(x => x.innerText.replaceAll(",", ""));
+    const winning = legs.find(t => t.endsWith(" of It is not"));
+    if (winning) return Number(winning.split(" ")[0]);
+    // This wallet still holds the losing leg after the last payment.
+    if (legs.some(t => t.endsWith(" of It is"))) return 0;
+  });
   const redeem = own.getByRole("button", { name: /^Redeem [1-9]\d*$/ }).first();
-  await until("a winning claim after give-backs", async () => await balance() > 0 && await redeem.isEnabled().catch(() => false));
-  for (let left = await balance(); left; ) {
+  let left = await until("a winning claim after give-backs", async () => {
+    const n = await balance();
+    return n > 0 && await redeem.isEnabled().catch(() => false) && n;
+  });
+  while (left > 0) {
     const amount = Number((await redeem.innerText()).split(" ")[1]);
-    await redeem.click();
+    assert(amount > 0 && amount <= left);
+    const [receipt] = await Promise.all([
+      page.waitForResponse(r => r.url() === NODE + "/market" && r.request().method() === "POST" &&
+        r.request().postDataJSON()?.of?.do === "redeem" && r.ok()),
+      redeem.click(),
+    ]);
+    assert(BigInt((await receipt.json()).ok.lamports) > 0n, "the node paid this claim");
     const next = left - amount;
     await until("winning balance falls from " + left + " to " + next, async () => await balance() === next);
     left = next;
   }
+  await waitForSettlement(NODE, (await ask("/state")).batches);
   await shot("claims-over");
   step(`${sets} sets came back, the ledger ended the market with nobody's word, and the leg was paid`);
  },

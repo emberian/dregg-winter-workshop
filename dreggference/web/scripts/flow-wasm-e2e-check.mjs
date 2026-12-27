@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Default: run the real private swap in Chromium on a proof-settled demo.
+// Supply DEMO_SITE [DEMO_NODE] or SOLANA_SQUARED_BIN and SOLANA_SQUARED_SBF_SO.
+// --offline-benchmark is a separate wallet performance and isolation check.
 // Orders of a flow curve from the built page in Chromium, with the page's own modules: a wallet is opened by its button, orders are approved in the wallet's own dialog, and
 // what the page sends its node is checked by a receiver that has nothing else. No network runs: the node here plays a header that a committee signed, and takes orders.
 //   npm run build:wasm && npm run build
 //   cargo build --locked --profile test --example check_flow_order --manifest-path wallet-ext/prover-wasm/Cargo.toml     (CARGO_TARGET_DIR as in build-wasm.sh)
-//   NODE_PATH=~/tools/playwright/node_modules node scripts/flow-wasm-e2e-check.mjs [--dist DIR] [--checker FILE] [--warm 12] [--budget MS] [--json FILE]
+//   NODE_PATH=~/tools/playwright/node_modules node scripts/flow-wasm-e2e-check.mjs --offline-benchmark [--dist DIR] [--checker FILE] [--warm 12] [--budget MS] [--json FILE]
 // What is checked:
 //   - The keys stay in the wallet's worker. Chrome's inspector gives out no ArrayBuffer of a heap, so this looks at every way by which bytes come into a window, from before the
 //     page's first script on: each message it reads, its random bytes, and each answer of WebCrypto. Beside that it takes the live memory of the window's modules, what is
@@ -26,8 +29,20 @@ import { Core } from "../wallet-ext/src/core.ts";
 import { seedOf } from "../wallet-ext/src/vault.ts";
 import { hex, unhex } from "../wallet-ext/src/wire.ts";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
 const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
+if (!process.argv.includes("--offline-benchmark")) {
+  const env = { ...process.env, DEMO_ONLY: "private" };
+  for (const [flag, key] of [["--site", "DEMO_SITE"], ["--node", "DEMO_NODE"], ["--dist", "DIST"]]) {
+    if (arg(flag)) env[key] = arg(flag);
+  }
+  for (const flag of ["--checker", "--warm", "--budget", "--json"]) {
+    assert.ok(!process.argv.includes(flag), flag + " requires --offline-benchmark");
+  }
+  execFileSync(process.execPath, ["--test", join(root, "scripts/demo-journeys.test.mjs")], { env, stdio: "inherit" });
+  process.exit(0);
+}
+
+const { chromium } = createRequire(import.meta.url)("playwright");
 const DIST = arg("--dist") ?? join(root, "dist"), WARM = Number(arg("--warm") ?? 12), BUDGET = arg("--budget") === undefined ? undefined : Number(arg("--budget"));
 const CHECKER = arg("--checker") ?? join(process.env.CARGO_TARGET_DIR ?? join(root, "../../target/wallet-wasm"), "debug/examples/check_flow_order");
 await stat(CHECKER).catch(() => { throw new Error("No receiver at " + CHECKER + ". The head of this script says how it is built."); });

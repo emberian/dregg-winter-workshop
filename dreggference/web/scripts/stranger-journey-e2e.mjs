@@ -334,6 +334,7 @@ try {
     await submitBtn.waitFor();
     await until("executable order", () => submitBtn.isEnabled());
     const beforeSwap = await fetchJson(`${nodeUrl}/state`);
+    if (beforeSwap.of.exit?.legs) await flowPanel.getByLabel("Let a keeper collect for me").check();
     const owner = beforeSwap.of.exit?.legs ? undefined : observeCollection(context, nodeUrl, TIMEOUT_MS);
     const swapResponse = observeSwap(context, nodeUrl);
     const swapStart = Date.now();

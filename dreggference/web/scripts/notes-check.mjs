@@ -65,6 +65,7 @@ try {
   const trade = ana.page.getByRole("region", { name: "Private order" });
   await trade.getByLabel("Give", { exact: true }).fill("0.004");
   await until("a price", async () => { await ana.well(); return (await ana.page.getByText(/^1 SOL = /).count()) > 0; });
+  if ((await ask("/state")).of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = ana.page.locator("dialog main");
   await until("the wallet to show the order", async () => { await ana.well(); return dialog.isVisible(); });
