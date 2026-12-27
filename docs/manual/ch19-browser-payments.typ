@@ -6,13 +6,13 @@ Mira gives Jo her public wallet descriptor and closes her browser. Jo spends two
 
 The browser prover this chapter describes, `dreggference-p3`, was removed from the workshop on 2026-12-22 and can be read at revision `818992368`. The Lean verifier and its theorems remain.
 
-In this local experiment Chrome runs the wallet and direct Plonky3 prover in WebAssembly. Lean generates the EVM verifier and vault for Osaka Anvil. The `DirectP3Lab` delivery router requires chain ID 31337. This profile uses synthetic credentials and test wei, with no public deployment or production security designation.
+In the recorded experiments Chrome ran the wallet and direct Plonky3 prover in WebAssembly. Lean generated the EVM verifier and vault for Osaka Anvil. The `DirectP3Lab` fixtures pinned the delivery router to chain ID 31337. The following walkthrough uses those local runs, with synthetic credentials and test wei.
 
 == The bytes Jo authorizes
 
 The EVM variant of #link(<ch-pool5>)[Pool5] keeps the ownership and nullifier derivations. Its note commitment hashes a 143-byte preimage with Keccak-256. The seven bytes `DRGPN5K` precede a 32-byte asset, a 16-byte big-endian amount, a 32-byte owner root, a 32-byte application tag and a fresh 24-byte note salt. The vault uses Keccak-256 for its four-child tree too. The EVM join-split has two inputs and three output slots.
 
-Jo's wallet checks each 1,728-byte descriptor and matches the output owner to it. Jo must still authenticate the descriptor's source. Anyone can generate their own. For each slot the wallet seals the pool scope, action kind and complete note preimage inside a `DRGDISC2` envelope using ML-KEM-1024 and the SDK's TurboSHAKE encrypt-then-MAC construction. The `DRGUMEM1` header plus three ordered 2,126-byte envelopes gives a 6,386-byte memo, even for a withdrawal.
+Jo's wallet checks each 1,728-byte descriptor and matches the output owner to it. Jo must still authenticate the descriptor's source. Anyone can generate their own. For each slot the wallet seals the pool scope, action kind and complete note preimage inside a `DRGDISC2` envelope using ML-KEM-1024 and the SDK's TurboSHAKE encrypt-then-MAC construction. The `DRGUMEM1` header plus three ordered 2,126-byte envelopes gives a 6,386-byte memo. The prepared withdrawals below also use it. A full cash-out has an empty-memo option.
 
 #manual-table((1fr, 2.15fr, 2.45fr),
   [*Bytes*], [*Public statement*], [*Meaning for this transfer*],
@@ -26,7 +26,7 @@ Jo's wallet checks each 1,728-byte descriptor and matches the output owner to it
 The proof takes all eleven 32-byte words. The router publishes the 352-byte statement and memo as one 6,738-byte field, occupying 6,816 bytes with ABI framing. To reproduce the vault's spend digest, prefix the fields with `DRGPOOL5/EVM/SPEND/v1`, pack the amount and address into 16 and 20 bytes respectively and hash with Keccak-256. The router rejects nonzero high padding before packing.
 
 #rationale("What a delivery receipt promises")[
-  Both `spendDelivered` and `spendDeliveredViaBook` require the memo. The router checks its length, header and hash, verifies the proof and calls the vault. Only then does it emit the statement and ciphertext together. A revert undoes the whole operation. A dishonest sender can still commit to unreadable ciphertext. Mira needs a successful opening and an exact match to her slot before acknowledging delivery.
+  For a transfer both `spendDelivered` and `spendDeliveredViaBook` require the encrypted memo. The router checks its length, header and hash, verifies the proof and calls the vault. Only then does it emit the statement and ciphertext together. A revert undoes the whole operation. A dishonest sender can still commit to unreadable ciphertext. Mira needs a successful opening and an exact match to her slot before acknowledging delivery.
 ]
 
 #pagebreak(weak: true)
@@ -44,7 +44,7 @@ Supply the restored wallet with the intended chain, pinned vault and router addr
   Jo's two deposits occupy leaves 0 and 1. The payments occupy 2, 3 and 4. Mira's envelope occupies slot 1, so her note commitment must equal bytes 160–191 of the statement. Her nullifier uses leaf index 3. Another funded copy at index 9 has a different nullifier. Deduplicating by commitment could make a real balance disappear.
 ]
 
-Jo's spend consumes both nullifiers immediately. The new leaves await `commitRoot()`, which anyone may call. After publication, Mira can supply the returned path and index as one real input and a zero-value dummy as the other. Her exit creates three zero-value outputs and authorizes a public withdrawal of 70 to her chosen address. The vault pays in the spend transaction. The next root publication can follow later.
+Jo's spend consumes both nullifiers immediately. In this deferred-publication run the new leaves await `commitRoot()`, which anyone may call. After publication, Mira can supply the returned path and index as one real input and a zero-value dummy as the other. Her exit creates three zero-value outputs and authorizes a public withdrawal of 70 to her chosen address. The vault pays in the spend transaction. The next root publication can follow later.
 
 The balance scan requests the same public history for an owner and a stranger. Local work can still affect timing. The published root authenticates the commitment prefix. The vault exposes no corresponding digest of the complete burn history. A provider that silently omits an escrow burn can therefore make a spent note look available. The live vault rejects a repeat spend. Consensus finality remains outside this check.
 
@@ -76,15 +76,15 @@ All three recipients in the example prepare their withdrawals against the same p
   #text(size: 8.6pt)[`PreparedExit.oneStep` in `docs/notes/PreparedExit.lean` models these transitions. The implementation checks are in `DreggFiVault.lean`.]
 ]
 
-The model assumes static validity, backing, insertion capacity, an accepting destination, sufficient gas and inclusion. It leaves bytecode correspondence and time to inclusion open. A competing spend of either input breaks the hypothesis. Anyone who holds the prepared bytes can trigger the fixed payout while the guards hold. A wallet that needs control over timing must also control release of those bytes. The fixture keeps them in memory.
+Applying the model to a real payout also requires static validity, backing, insertion capacity, an accepting destination, sufficient gas and inclusion. `oneStep` leaves bytecode correspondence and time to inclusion open. A competing spend of either input breaks the hypothesis. Anyone who holds the prepared bytes can trigger the fixed payout while the guards hold. A wallet that needs control over timing must also control release of those bytes. The fixture keeps them in memory.
 
-At rate 8, recovery and preparation took 8.76–8.91 seconds per recipient. The local automining chain returned a receipt about 23–44 milliseconds after submission. Each spend still consumed 11.31–11.35 million gas. Preparation moves proving outside the interval between release and payment. Network inclusion and finality remain separate delays.
+At rate 8, recovery and preparation took 8.76–8.91 seconds per recipient. The local automining chain returned a receipt 23.4–43.3 milliseconds after submission. Each spend still consumed 11.31–11.35 million gas. Preparation moves proving outside the interval between release and payment. Network inclusion and finality remain separate delays.
 
 #pagebreak(weak: true)
 
 == Pricing a payment
 
-Count each external payment once and exclude change from the denominator. Each phase includes individual calls, any certificate and one vault root publication. Gas excludes deployment, deposits, initial publication and branch tests. Round after division.
+Count each external payment once and exclude change from the denominator. Each phase in the table includes individual calls, any certificate and one vault root publication. Gas excludes deployment, deposits, initial publication and branch tests. Round after division.
 
 #manual-table((1.76fr, 0.46fr, 0.77fr, 1fr, 0.91fr, 1.08fr),
   [*Send pattern*], [*Rate*], [*Payments*], [*Send total*], [*Send each*], [*Each through all exits*],
@@ -109,8 +109,9 @@ In the third row Jo has the exact total for three payees. Their independent exit
 
 What if Mira has only one note and wants all of it? The wallet can
 use the dummy second input and three canonical empty outputs. It binds
-the hash of an empty memo. The vault has no new spendable output to
-publish, so this particular exit finishes in one vault transaction.
+the hash of an empty memo. After checking the proof, the router replaces the three canonical commitments
+with absent slots for the vault. No leaf is appended, so this exit needs no
+root publication.
 The browser still proves the full relation.
 
 The rate-8 standalone recipient used 11,139,227 gas to take 150 test
@@ -134,11 +135,11 @@ How much does the proof reveal about the payment witness? Salted Merkle leaves a
 
 Rate-8 wallets here run a local rank check to test whether masks cover the algebraic measurements for the realized challenges. The rate-5 fixtures omit it. In the shared harness only a rank refusal permits another draw, up to three attempts with fresh proof entropy and unchanged payment and memo. Two sends and two exits each needed one retry in the paired rate-8 run. The program key alone cannot attest to this local policy.
 
-The conditional *witness indistinguishability* result `screened` in Lean compares two valid witnesses for the same public statement, program and observation policy. For each complete challenge sequence, the fixed-challenge masking argument gives equal multiplicities of measured views under its algebraic hypotheses. Filter each list by replaying the transcript and retaining only consistent sequences. If every successful execution corresponds to exactly one retained entry and a refusal to none, the full released packets and a single generic refusal have equal multiplicities. This reasoning allows challenges to depend on earlier messages.
+The conditional *witness indistinguishability* argument uses `screened` in `P3Hiding.lean`. It compares two modeled sources with the same public data and release rule over a complete, duplicate-free list of coins. For each complete challenge sequence, the fixed-challenge masking argument gives equal multiplicities of measured views under its algebraic hypotheses. Filter each list by replaying the transcript and retaining only consistent sequences. If every successful execution corresponds to exactly one retained entry and a refusal to none, the released observations and a single generic refusal have equal multiplicities. Applying this to whole packets requires the model to account for everything released. This reasoning allows challenges to depend on earlier messages.
 
 Correspondence between the model and wallet remains an assumption. The hiding argument for unopened leaves additionally uses ideal independent salts and a classical random oracle. The wallet derives mask and salt seeds from one fresh 32-byte input. A joint argument for replacing these generators, an efficient witness-free simulator and an analysis of the complete Fiat–Shamir system remain open. The result gives no general zero-knowledge or quantum security guarantee. The `retries` lemma covers ordered independent attempts. Timing and distinguishable errors require further analysis. Public withdrawal terms and certificate groupings remain visible.
 
-Soundness has its own assumptions. In the interactive model for the earlier N01 arithmetic, `native_or_pcs` bounds acceptance of a table with a nonzero gate residual by $137 / abs(S)$ plus the probability of accepting a false opening. This assumes a fixed table, compiler laws and 69 independent uniform draws from a nonempty finite set $S$ in a characteristic-two integral domain. The theorem leaves the opening error unevaluated and gives no security level for S03.
+Soundness has its own assumptions. In the interactive model, `native_or_pcs` in `NativePaymentSound.lean` bounds acceptance of a table with a nonzero gate residual by $137 / abs(S)$ plus the probability of accepting a false opening. This assumes a fixed table, compiler laws and 69 independent uniform draws from a nonempty finite set $S$ in a characteristic-two integral domain. The theorem leaves the opening error unevaluated and gives no security level for S03.
 
 == Reproducing the checks
 
@@ -148,4 +149,4 @@ Run this check from the repository root.
 (cd dreggference/lean && lean -j1 ../../docs/notes/PreparedExit.lean)
 ```
 
-At revision `818992368`, `cargo test --locked -p dreggference-p3 --test payment` proves and verifies the S03 transfer and the ExitP withdrawal natively, and `scripts/check-pool5-preproduction exit` settles both from the browser on loopback Anvil. See `p3-paired-exits.md` for the recorded two-note payouts and `p3-salted-simulation.md` for the conditional privacy proof.
+At revision `818992368`, `cargo test --locked -p dreggference-p3 --test payment` proves and verifies an S03 transfer and an ExitP withdrawal natively. `scripts/check-pool5-preproduction exit` uses Node Wasm by default. Set `POOL5_CHROME=1` for Chrome on loopback Anvil. This checks a separate 739-wei payout. The earlier split and batch drivers are at revision `3713280c43` in `dreggference/web/scripts/{p3-delivery-wallet,p3-batch-wallet}.mjs`. See `docs/notes/p3-paired-exits.md` and `docs/notes/p3-salted-simulation.md` for the two-note payouts and the conditional privacy argument.
