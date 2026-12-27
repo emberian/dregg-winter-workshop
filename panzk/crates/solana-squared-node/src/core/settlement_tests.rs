@@ -32,6 +32,9 @@ struct Bus {
     spans: Vec<((u32, u64, u64), String)>,
     /// The batches whose headers the sequencer had certified.
     certified: Vec<u64>,
+    custody: Vec<ProverJob>,
+    submissions: Vec<crate::l1::L1Action>,
+    lost_reply: Option<WireMsg>,
 }
 
 impl Bus {
@@ -47,6 +50,11 @@ impl Bus {
     }
 
     fn send(&mut self, from: PeerId, to: PeerId, mut msg: WireMsg) {
+        if let WireMsg::HeaderSignatureReply { member, settlement_signature_hex: Some(_), .. } = &msg
+            && self.loses == Some(*member)
+        {
+            self.lost_reply = Some(msg.clone());
+        }
         if let WireMsg::HeaderSignatureReply { member, settlement_signature_hex, .. } = &mut msg {
             self.sent.extend(settlement_signature_hex.clone().map(|s| (*member, s)));
             if self.loses == Some(*member) && settlement_signature_hex.take().is_some() {
@@ -88,7 +96,14 @@ impl Bus {
                     let all: Vec<_> = self.nodes.keys().copied().filter(|q| *q != p && to(q)).collect();
                     all.into_iter().for_each(|q| self.send(p, q, msg.clone()));
                 }
-                // The proof that L1 checks is not what is looked at here.
+                #[cfg(feature = "last-proof")]
+                NodeEffect::RunProverJob(job @ ProverJob::Custody { .. }) => {
+                    assert_eq!(p, PeerId::Prover(0));
+                    self.custody.push(job);
+                }
+                // On first observation a fresh sequencer asks to clean up abandoned uploads.
+                NodeEffect::SubmitL1(crate::l1::L1Action::Tidy) => {}
+                NodeEffect::SubmitL1(action) => self.submissions.push(action),
                 NodeEffect::RunProverJob(job @ ProverJob::OffchainStepBatch { .. }) => {
                     let out = execute_prover_job(&job, self.made.manifest.bin_profile(), 0, false).unwrap();
                     self.queue.push_back((p, NodeIn::ProverCompleted(out)));
@@ -133,10 +148,14 @@ impl Bus {
 }
 
 fn cluster(dir: &std::path::Path, max_seqs: u64) -> GeneratedCluster {
+    network(dir, max_seqs, format!("open:{}", hex::encode([7; 32])))
+}
+
+fn network(dir: &std::path::Path, max_seqs: u64, room: String) -> GeneratedCluster {
     generate_cluster_configs(&KeygenOptions {
         custody: true,
         pool: false,
-        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        execution: L1ExecutionKind::in_room(room),
         max_rounds: 4,
         max_seqs,
         ticket_bits: 0,
@@ -169,7 +188,7 @@ fn the_network_goes_on_under_the_next_keys() {
     let verifier = crate::vault_program::decider_of(None).unwrap().expect("emit solift/decider");
     let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(&verifier)).unwrap();
     let first = l1.head().unwrap().committee;
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![] };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None };
     (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
     for seq in 0..3 {
         b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
@@ -222,7 +241,7 @@ fn the_seats_sign_what_a_batch_settles_as() {
     let members = made.committee.len() as u32;
     let quorum = made.manifest.handoff().unwrap().quorum;
     assert_eq!((members, quorum), (4, 3));
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![], certified: vec![] };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None };
     // One member is away, so the word of each of the others is needed.
     (0..quorum).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
 
@@ -262,7 +281,7 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
     let p = made.manifest.custody.as_mut().unwrap();
     (p.batch_circuit, p.escape_circuit) = ([1; 32], [2; 32]);
     let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(crate::vault_program::LEAN)).unwrap();
-    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![] };
+    let mut b = Bus { made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: None, lost: 0, sent: vec![], spans: vec![], certified: vec![], custody: vec![], submissions: vec![], lost_reply: None };
     (0..4).map(PeerId::Committee).chain([PeerId::Sequencer, PeerId::Prover(0)]).for_each(|p| b.up(p));
     for seq in 0..2 {
         b.l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000 + seq, None, &[], None).unwrap();
@@ -301,4 +320,160 @@ fn the_seats_sign_what_two_batches_settle_as_at_once() {
     let after = b.ask(1, 1);
     assert_eq!(after.keys().copied().collect::<Vec<_>>(), [0, 2, 3]);
     assert!(after.iter().all(|(i, s)| words[i] == *s));
+}
+
+#[cfg(feature = "last-proof")]
+mod custody {
+    use super::*;
+    use crate::l1::L1Action;
+    use panzk_zkvm::solana_squared::step::closed::custody::Custody;
+
+    /// Start a real network with one absent member and lose a second member's settlement signature, but deliver
+    /// its header signature. Sending the wrong word must not unlock an assignment. Then let the original through.
+    fn approved(dir: &std::path::Path, circuit: [u8; 32], verifier: &[u8]) -> (Bus, ProverJob, Frame) {
+        let mut made = network(dir, 4, format!("custody:{}", hex::encode(circuit)));
+        let p = made.manifest.custody.as_mut().unwrap();
+        (p.batch_circuit, p.escape_circuit) = (circuit, [0xe3; 32]);
+        let l1 = bootstrap_l1_with_verifier(&made.manifest, crate::vault_program::LEAN, &made.keys_dir, Some(verifier)).unwrap();
+        l1.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
+        let before = l1.head().unwrap();
+        assert_eq!((before.batch, before.consumed, before.total), (0, 0, 1));
+        assert!(!before.can_self_propose());
+        let mut b = Bus {
+            made, l1, nodes: BTreeMap::new(), queue: VecDeque::new(), now: 0, loses: Some(1), lost: 0, sent: vec![], spans: vec![],
+            certified: vec![], custody: vec![], submissions: vec![], lost_reply: None,
+        };
+        let (maker, worker) = (PeerId::Sequencer, PeerId::Prover(0));
+        (0..3).map(PeerId::Committee).chain([maker, worker]).for_each(|p| b.up(p));
+        b.until("the header alone", |b| b.certified.contains(&0) && b.lost > 0);
+        let poll = |b: &mut Bus| {
+            let msg = WireMsg::PollProverJob { prover_id: 0, within: Some((0, 0)) };
+            let out = b.nodes.get_mut(&maker).unwrap().handle(NodeIn::Net { from: worker, msg }).unwrap();
+            assert!(out.iter().any(|e| matches!(e, NodeEffect::Send { to, msg: WireMsg::ProverJobAssigned { job: None } } if *to == worker)));
+            assert!(b.approval(0).is_none(), "a missing signature counted");
+            assert!(b.custody.is_empty(), "prover ran without approval");
+            assert!(b.submissions.is_empty(), "L1 requests before approval: {:?}", b.submissions);
+            assert_eq!(b.l1.head().unwrap(), before);
+        };
+        poll(&mut b);
+        let mut other = b.lost_reply.clone().unwrap();
+        let WireMsg::HeaderSignatureReply { settlement_signature_hex, .. } = &mut other else { unreachable!() };
+        *settlement_signature_hex = Some(b.sent.iter().find(|(i, _)| *i == 0).unwrap().1.clone());
+        let effects = b.nodes.get_mut(&maker).unwrap().handle(NodeIn::Net { from: PeerId::Committee(1), msg: other }).unwrap();
+        assert!(effects.iter().any(|e| matches!(e, NodeEffect::WsBroadcast(WsEvent::WatchtowerAlert { kind, .. }) if kind == "settlement_signature")));
+        b.carry(maker, effects);
+        poll(&mut b);
+        b.loses = None;
+        let original = b.lost_reply.take().unwrap();
+        b.queue.push_back((maker, NodeIn::Net { from: PeerId::Committee(1), msg: original }));
+        b.until("the approved batch at its prover", |b| !b.custody.is_empty());
+        assert_eq!(b.custody.len(), 1);
+        let job = b.custody.pop().unwrap();
+        let job: ProverJob = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+        let frame = crate::core::custody::frame(&job).unwrap();
+        let (statement, data, approval) = b.approval(0).unwrap();
+        let header = b.nodes[&maker].common.header_at(0).unwrap();
+        assert_eq!(data, panzk_zkvm::solana_squared::batch::data_root(&header.zoda));
+        assert_eq!((approval.threshold, approval.members.len(), approval.members.iter().filter(|(_, s)| s.is_some()).count()), (3, 4, 3));
+        let inst = &b.nodes[&maker].common.env.inst;
+        approval.check(&before.committee, &settlement_word(&statement, &data, approval.nonce, inst)).unwrap();
+        let mut wrong_data = data;
+        wrong_data[0] ^= 1;
+        assert!(approval.check(&before.committee, &settlement_word(&statement, &wrong_data, approval.nonce, inst)).is_err());
+        // The very same change in the book's advice, with the members' original signatures.
+        let ProverJob::Custody { arena, .. } = &job else { unreachable!() };
+        let root = dsig_solana_wire::claim_run::dg(&data);
+        let at = arena.windows(4).position(|w| w == root).expect("the batch's data root");
+        let mut changed = arena.clone();
+        changed[at] ^= 1;
+        assert!(Custody::run_input(&statement, changed).is_err());
+        assert_eq!(b.l1.head().unwrap(), before);
+        assert_eq!(frame.statement, statement);
+        assert_eq!(statement.post_root[..], header.post_state[..32]);
+        assert_ne!(statement.post_root, before.state);
+        assert_eq!((statement.pre_root, statement.consumed_to, statement.consumed_inbox_chain), (before.state, 1, before.tip));
+        assert!(b.submissions.is_empty());
+        (b, job, frame)
+    }
+
+    #[test]
+    fn only_the_signed_batch_reaches_the_custody_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, job, frame) = approved(dir.path(), [1; 32], crate::vault_program::LEAN);
+        let ProverJob::Custody { arena, .. } = job else { unreachable!() };
+        let mut other = frame.statement;
+        other.post_root[0] ^= 1;
+        assert!(Custody::run_input(&other, arena.clone()).is_err());
+        let run = Custody::run_input(&frame.statement, arena).unwrap();
+        let counts = panzk_zkvm::sem_vm::SemTileCounts::of(&run);
+        assert!(counts.fits(&panzk_zkvm::solana_squared::step::closed::custody_room::ROOM.counts().unwrap()), "{counts:?}");
+        assert_eq!(b.l1.head().unwrap().batch, 0);
+    }
+
+    #[test]
+    #[ignore = "proves the custody room and runs the emitted last-proof verifier on LiteSVM"]
+    fn the_prover_settles_one_approved_batch_by_its_checked_receipt() {
+        let book = panzk_zkvm::solana_squared::step::closed::custody::custody_book();
+        let path = crate::core::custody::artifacts();
+        let plan = std::fs::read_to_string(path.join("wired-18.plan")).unwrap();
+        eprintln!("custody book {} regions {}, {}", hex::encode(book.book_digest()), book.regions().len(), plan.lines().nth(2).unwrap());
+        let name = std::fs::read_to_string(path.join("last_proof.name")).unwrap();
+        let circuit = crate::config::decode_hex_exact("last proof", name.trim()).unwrap();
+        let verifier = crate::vault_program::last_proof_of(Some(&path.join("last_proof.so"))).unwrap().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut b, job, expected) = approved(dir.path(), circuit, &verifier);
+        let proof = execute_prover_job(&job, b.made.manifest.bin_profile(), 0, false).unwrap();
+        let worker = PeerId::Prover(0);
+        let effects = b.nodes.get_mut(&worker).unwrap().handle(NodeIn::ProverCompleted(proof)).unwrap();
+        b.carry(worker, effects);
+        assert_eq!(b.submissions.len(), 1);
+        let action = b.submissions.pop().unwrap();
+        let L1Action::SettleExternal { frame, proof, state_size } = &action else { panic!("expected the verifier upload") };
+        assert_eq!(*frame, expected);
+        let before = b.l1.head().unwrap();
+        assert!(!before.can_self_propose());
+        // Interrupt between verification and submission. The ordinary action must resume from this exact checked receipt.
+        let mut damaged = proof.clone();
+        damaged[320] ^= 1;
+        assert!(b.l1.verify_external(&damaged, *state_size, false).is_err());
+        assert_eq!(b.l1.head().unwrap(), before);
+        let at = b.l1.verify_external(proof, *state_size, false).unwrap();
+        let receipt = b.l1.account(&at.into()).unwrap().unwrap();
+        assert_eq!(receipt.owner, b.made.manifest.custody.as_ref().unwrap().decider);
+        assert_eq!(&receipt.data[..8], &2u64.to_le_bytes());
+        assert_eq!(receipt.data[8..40], circuit);
+        assert_eq!(receipt.data[136..392], frame.bytes());
+        assert_eq!(receipt.data[392..448], [0; 56]);
+        for word in 0..32 {
+            let mut wrong = *frame;
+            let mut public = frame.bytes();
+            public[8 * word] ^= 1;
+            wrong.statement = SettleStatementV3::from_bytes(&public).unwrap();
+            assert!(b.l1.settle_receipt(at, &wrong).is_err(), "changed statement word {word}");
+        }
+        let unchanged = b.l1.head().unwrap();
+        assert_eq!((unchanged.state, unchanged.batch), (before.state, before.batch));
+        let now_ms = b.now + 4 * b.nodes[&worker].common.retry_ms();
+        let effects = b.nodes.get_mut(&worker).unwrap().handle(NodeIn::Tick { now_ms, l1_slot: before.slot }).unwrap();
+        assert!(!effects.iter().any(|e| matches!(e, NodeEffect::RunProverJob(_) | NodeEffect::Send { msg: WireMsg::PollProverJob { .. }, .. })));
+        b.carry(worker, effects);
+        let [retry @ L1Action::SettleExternal { frame: again, proof: bytes, state_size: size }] = b.submissions.as_slice() else { panic!("expected one retry") };
+        assert_eq!((again, bytes, size), (frame, proof, state_size));
+        let units = b.l1.execute_action(retry).unwrap();
+        let after = b.l1.head().unwrap();
+        assert_eq!((after.batch, after.state, after.consumed), (before.batch + 1, expected.statement.post_root, 1));
+        assert_eq!(after.committee, before.committee);
+        eprintln!("batch {} → {}, root {}, verifier receipt {}, settle {units}", before.batch, after.batch, hex::encode(after.state), hex::encode(at));
+        assert!(b.l1.settle_receipt(at, frame).is_err());
+        assert!(b.l1.execute_action(&action).is_err());
+        let last = b.l1.head().unwrap();
+        assert_eq!((last.batch, last.state, last.consumed), (after.batch, after.state, after.consumed));
+        let seen = b.l1.observe_vault().unwrap();
+        for peer in [worker, PeerId::Sequencer] {
+            let node = b.nodes.get_mut(&peer).unwrap();
+            let mut out = node.handle(NodeIn::L1Observed(seen.clone())).unwrap();
+            out.extend(node.handle(NodeIn::Tick { now_ms: now_ms + 4 * node.common.retry_ms(), l1_slot: seen.slot }).unwrap());
+            assert!(!out.iter().any(|e| matches!(e, NodeEffect::SubmitL1(L1Action::SettleExternal { .. }))));
+        }
+    }
 }

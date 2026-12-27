@@ -85,13 +85,16 @@ impl Worker {
 
     pub(super) fn tick(&mut self, c: &mut Common) -> Result<Effects, String> {
         let mut out = self.rescue(c)?;
-        // However long it takes here, it is not to be made twice.
-        let at_it = self.busy.is_some_and(|(id, since)| id & OWN_JOB == 0 && c.now_ms.saturating_sub(since) < LONGEST_PROOF_MS);
+        // Keep the lease through the last proof and its upload. Do not ask for the same advice again while settling.
+        let submitting = matches!(&self.proved, Some((_, L1Action::SettleExternal { .. })));
+        let at_it = submitting || self.busy.is_some_and(|(id, since)| {
+            id & OWN_JOB == 0 && (c.manifest.execution.custody_room() || c.now_ms.saturating_sub(since) < LONGEST_PROOF_MS)
+        });
         if at_it && c.now_ms.saturating_sub(self.said_ms) >= super::sequencer::lease_ms(c) / 4 {
             self.said_ms = c.now_ms;
             out.push(send(self.of, WireMsg::AtProverJob { prover_id: self.id }));
         }
-        if self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
+        if !submitting && self.busy.is_none() && self.asked_ms.is_none_or(|t| c.now_ms.saturating_sub(t) >= c.poll_ms) {
             self.asked_ms = Some(c.now_ms);
             self.asked += 1;
             out.push(send(c.maker(self.asked), WireMsg::PollProverJob { prover_id: self.id, within: None }));
@@ -103,6 +106,24 @@ impl Worker {
     /// A prover that lacks the batch asks the committee for it.
     fn rescue(&mut self, c: &mut Common) -> Result<Effects, String> {
         let Some(l1) = &c.l1 else { return Ok(vec![]) };
+        // A custody prover can resume its own verifier upload, but the public strip alone has no committee approval.
+        #[cfg(feature = "last-proof")]
+        if c.manifest.execution.custody_room() {
+            self.proved.take_if(|(seq, _)| *seq < l1.seq);
+            if let Some((_, action)) = self.proved.as_ref().filter(|(seq, _)| *seq == l1.seq && !l1.frozen)
+                && self.rescue.is_none_or(|(_, t)| c.now_ms.saturating_sub(t) >= 4 * c.retry_ms())
+            {
+                let L1Action::SettleExternal { frame, .. } = action else { return Err("expected a custody receipt".into()) };
+                let p = c.manifest.proof_programs().ok_or("no custody vault")?;
+                if let Err(e) = super::custody::current(c, frame, p.decider, p.batch_circuit) {
+                    self.proved = None;
+                    return Err(e);
+                }
+                self.rescue = Some((l1.seq, c.now_ms));
+                return Ok(vec![NodeEffect::SubmitL1(action.clone())]);
+            }
+            return Ok(vec![]);
+        }
         let (_, since) = *self.waits.insert(self.waits.filter(|w| w.0 == l1.seq).unwrap_or((l1.seq, c.l1_slot)));
         let long = RESCUE.min(l1.lease_slots / 2);
         let made = self.strips.get(&l1.seq).map(|s| s.header.tip.slot);
@@ -164,8 +185,21 @@ impl Worker {
 
     pub(super) fn on_output(&mut self, c: &mut Common, o: ProverOutput) -> Result<Effects, String> {
         let id = match &o {
+            #[cfg(feature = "last-proof")]
+            ProverOutput::Custody { job_id, .. } => *job_id,
             ProverOutput::OffchainStepBatch { job_id, .. } | ProverOutput::L1TransparentSpan { job_id, .. } | ProverOutput::PermissionlessSettledOnL1 { job_id, .. } | ProverOutput::Folded { job_id, .. } => *job_id,
         };
+        #[cfg(feature = "last-proof")]
+        if let ProverOutput::Custody { frame, proof, .. } = o {
+            if self.busy.take_if(|b| b.0 == id).is_none() {
+                return Ok(vec![]);
+            }
+            super::custody::current(c, &frame, proof.program, proof.circuit)?;
+            let action = L1Action::SettleExternal { frame, proof: proof.bytes, state_size: proof.state };
+            self.proved = Some((frame.batch, action.clone()));
+            self.rescue = Some((frame.batch, c.now_ms));
+            return Ok(vec![NodeEffect::SubmitL1(action)]);
+        }
         if self.busy.is_some_and(|b| b.0 == id) {
             self.busy = None;
         }
@@ -206,6 +240,13 @@ impl Worker {
             WireMsg::ProverJobAssigned { job: Some(job) } => {
                 if !matches!(from, PeerId::Sequencer | PeerId::Producer(_)) {
                     return Err("jobs are the sequencer's to give".into());
+                }
+                #[cfg(feature = "last-proof")]
+                if let ProverJob::Custody { seq, verifier, circuit, .. } = &job {
+                    super::custody::current(c, &super::custody::frame(&job)?, *verifier, *circuit)?;
+                    if self.proved.as_ref().is_some_and(|p| p.0 == *seq) {
+                        return Ok(vec![]);
+                    }
                 }
                 let id = job.id() & !OWN_JOB;
                 if let Some((_, msg)) = self.done.as_ref().filter(|d| d.0 == id) {

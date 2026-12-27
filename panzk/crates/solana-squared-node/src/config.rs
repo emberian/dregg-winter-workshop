@@ -71,6 +71,11 @@ pub enum L1ExecutionKind {
 }
 
 impl L1ExecutionKind {
+    /// A new custody network names its last-proof circuit before the seats make their keys.
+    pub(crate) fn custody_room(&self) -> bool {
+        matches!(self, Self::L1ZkProof { room, root: None, tree: None } if room.starts_with("custody:"))
+    }
+
     /// Of a vault that takes proofs in the room `room` alone.
     pub fn in_room(room: impl Into<String>) -> Self {
         Self::L1ZkProof { room: room.into(), root: None, tree: None }
@@ -393,10 +398,11 @@ pub(crate) fn ledger_code(execution: &L1ExecutionKind, profile: &str, programs: 
 
 /// The configuration by which the ledger `id` runs `programs`; `None` when there are none.
 fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
-    if programs.is_empty() {
+    // The custody book opens the Solana configuration even when no programs were deployed (SettleV3Program.instM).
+    if programs.is_empty() && !execution.custody_room() {
         return Ok(None);
     }
-    if *execution != L1ExecutionKind::CommitteeFastPath {
+    if !programs.is_empty() && *execution != L1ExecutionKind::CommitteeFastPath {
         return Err("programs for a ledger whose batches L1 runs or checks itself".into());
     }
     let mut deployed: Vec<([u8; 32], Program)> = Vec::new();

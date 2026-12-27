@@ -760,6 +760,13 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 [false, false] => false,
                 _ => return Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into()),
             };
+            #[cfg(feature = "last-proof")]
+            let execution = if custody {
+                let pin = std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT").map_err(|e| e.to_string())?;
+                L1ExecutionKind::in_room(format!("custody:{pin}"))
+            } else {
+                execution
+            };
             let made = generate_with_flow(&KeygenOptions {
                 custody,
                 committee_size,

@@ -825,6 +825,9 @@ pub(super) struct Sequencer {
     behind: BTreeMap<u64, Sequenced>,
     /// Where the vault takes proofs: which batches settle together.
     roots: Option<Roots>,
+    /// The chain of the vault inbox through the last settled prefix. This differs from the ledger's deposit chain.
+    #[cfg(feature = "last-proof")]
+    custody_prefix: (u64, [u8; 32]),
     idle: idle::Idle,
     /// The jobs that provers have, and when each prover last asked.
     lent: BTreeMap<Task, Lent>,
@@ -1115,7 +1118,9 @@ impl Sequencer {
             flight: None,
             behind: BTreeMap::new(),
             idle: idle::Idle::new(place),
-            roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
+            #[cfg(feature = "last-proof")]
+            custody_prefix: (0, [0; 32]),
+            roots: (matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }) && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
             wanted: vec![],
@@ -1587,6 +1592,9 @@ impl Sequencer {
     fn sealed(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
         let MempoolAction::SubmitBlindOrder { lane_hex: lane, order_wire_hex: order } = &action else { return Err("not a sealed order".into()) };
         // The payer's signature is one of the claims, and a vault that L1 runs the batches of is shown none.
+        if c.manifest.execution.custody_room() {
+            return Err(crate::book::CUSTODY_CLAIM.into());
+        }
         if c.env.claimless && !c.env.proved {
             return Err("L1 runs this vault's batches itself, and nobody would show it a sealed order's fee".into());
         }
@@ -3694,6 +3702,16 @@ impl Sequencer {
         let (now, at) = (c.now_ms, self.at_l1(c));
         let mine = |q: &Sequenced| q.until_ms.is_none_or(|t| t <= now);
         let mut all: Vec<Task> = self.behind.iter().filter(|(_, q)| q.settled.is_none() && q.cert.is_none() && mine(q)).map(|b| Task::Committee(*b.0)).collect();
+        #[cfg(feature = "last-proof")]
+        if c.manifest.execution.custody_room() {
+            if let Some(l1) = c.l1.as_ref().filter(|l| !l.frozen)
+                && self.behind.get(&l1.seq).is_some_and(|q| mine(q) && q.cert.is_some())
+                && self.approval(c, l1.seq).is_some()
+            {
+                all.insert(0, Task::Alone(l1.seq));
+            }
+            return Ok(all);
+        }
         let Some(r) = &mut self.roots else { return Ok(all) };
         if self.idle.plan(c, r, &self.behind, at.next, &mut all) {
             return Ok(all);
@@ -3782,7 +3800,9 @@ impl Sequencer {
         let t = {
             let (none, wanted) = (Lent::default(), |t: &&Task| within.is_none_or(|(a, b)| a <= t.first() && t.last() <= b));
             let lent = |t: &Task| self.lent.get(t).unwrap_or(&none);
-            let may: Vec<Task> = tasks.iter().filter(wanted).copied().collect();
+            let may: Vec<Task> = tasks.iter().filter(wanted)
+                .filter(|t| !(is_stranger(id) && c.manifest.execution.custody_room() && matches!(t, Task::Alone(_))))
+                .copied().collect();
             let had = may.iter().find(|t| lent(t).has(id));
             let next = || {
                 let open: Vec<Task> = may.iter().filter(|t| is_stranger(id) || lent(t).free_for(id)).copied().collect();
@@ -3804,8 +3824,17 @@ impl Sequencer {
             out.push(send(from, WireMsg::ProverJobAssigned { job: None }));
             return Ok(out);
         };
+        let job = match t {
+            #[cfg(feature = "last-proof")]
+            Task::Alone(seq) if c.manifest.execution.custody_room() => {
+                let q = self.behind.get(&seq).ok_or("no custody batch")?;
+                let signed = self.approval(c, seq).ok_or("no committee approval")?;
+                Some(super::custody::job(c, q.job.id() ^ 1, &q.a, signed, self.custody_prefix)?)
+            }
+            _ => self.job_of(c, &t),
+        };
         self.lent.entry(t).or_default().lend(id, now, now + lease(&t));
-        out.push(send(from, WireMsg::ProverJobAssigned { job: self.job_of(c, &t) }));
+        out.push(send(from, WireMsg::ProverJobAssigned { job }));
         Ok(out)
     }
 
@@ -3953,6 +3982,8 @@ impl Sequencer {
                     }
                 }
             }
+            #[cfg(feature = "last-proof")]
+            ProverOutput::Custody { .. } => Err("custody proofs go directly to the vault verifier".into()),
             ProverOutput::PermissionlessSettledOnL1 { .. } => Ok(vec![]),
         }
     }
@@ -4155,6 +4186,10 @@ impl Sequencer {
     /// The action, last batch and exact prover task chosen for this settlement. `None` while something is still to be made. Anybody may settle a batch: its maker does, and the other
     /// producers when that takes too long.
     fn next_settlement(&self, c: &Common, first: u64) -> Result<Option<(L1Action, u64, Option<Task>)>, String> {
+        // The custody prover submits its checked receipt. A legacy step proof cannot stand in for one.
+        if c.manifest.execution.custody_room() {
+            return Ok(None);
+        }
         let warrant = |seq: u64| self.behind.get(&seq).and_then(|q| c.warrant(seq, q.cert.as_ref()?));
         if let Some(s) = self.idle.span.as_ref().filter(|s| s.first == first) {
             let last = s.last;
@@ -4237,6 +4272,10 @@ impl Sequencer {
         let left = self.begun.take().is_some_and(|b| !b.contains(&l1.seq));
         let next = l1.seq;
         let mut out = self.settled(c, wal)?;
+        #[cfg(feature = "last-proof")]
+        if let Some(l) = c.l1.as_ref().filter(|l| l.inbox == l.deposits_total_count) {
+            self.custody_prefix = (l.inbox, l.inbox_chain);
+        }
         if self.paid_to != Some(next) {
             self.paid_to = Some(next);
             self.lent.retain(|t, _| t.first() >= next);
@@ -4279,6 +4318,10 @@ impl Sequencer {
             wal.append(&step).map_err(|e| e.to_string())?;
             let WalRecord::LedgerStep { beside: by, .. } = step else { unreachable!() };
             let (_, mut q) = self.behind.pop_first().expect("the first");
+            #[cfg(feature = "last-proof")]
+            if let Some(s) = q.settles.filter(|_| q.a.header.inbox > q.a.inbox) {
+                self.custody_prefix = (s.statement.consumed_to, s.statement.consumed_inbox_chain);
+            }
             out.extend(Self::let_go(c, seq, &mut q)?);
             let whole = q.after.whole.map(|_| q.a.after);
             self.published.drop_batches((seq + 1).saturating_sub(KEPT as u64));

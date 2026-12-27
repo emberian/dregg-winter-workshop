@@ -144,6 +144,7 @@ const UNREAD: &str = "the batch proof cannot settle this action. Use provedPool 
 const NO_PROVED_POOL: &str = "this network settles by proofs and has no pool whose orders the proof of a batch takes in: its pool takes the orders of private notes alone, and there are no other markets";
 /// Said of a private order on a custody vault: the proof of its batches leaves no claim, and its book has no lane that checks a spend of private notes.
 const NOTES_UNSHOWN: &str = "this network settles by a proof that does not read private notes, so an order of one could never settle: nothing of it was taken";
+pub(crate) const CUSTODY_CLAIM: &str = "the custody prover has no closed witness for this claim";
 /// Why a vault that L1 runs the batches of refuses an action that leaves a claim.
 pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody would show it what this action leaves to be shown";
 /// The salts of the transactions the proposer makes itself.
@@ -325,6 +326,8 @@ pub struct Env {
     pub claimless: bool,
     /// L1 checks proofs of the batches, and then what they leave as well ([`crate::l1_shown`]).
     pub proved: bool,
+    /// This room proves the closed batch itself. A separate L1 claim check cannot discharge a claim in it.
+    custody_room: bool,
     /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
     below: Option<Code>,
     /// Bytes of a batch's key set of slot encryption. Zero: the committee has no such keys.
@@ -464,6 +467,7 @@ impl Env {
             house: None,
             claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
             proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
+            custody_room: m.execution.custody_room(),
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
             below: m.execution.tree()?.map(|tree| Code { tree }),
@@ -551,6 +555,7 @@ impl Env {
     /// Whether an order `a` leaves legs that somebody can show whoever settles this network's batches. It is asked of an order that everybody sees and of one that an envelope held.
     fn trades_here(&self, a: &MempoolAction) -> Result<(), String> {
         match a {
+            MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.custody_room => Err(CUSTODY_CLAIM.into()),
             // It is cleared inside the batch ([`Draft::pay_flow`]), where nothing asks [`Self::shows`] any more, so it is refused before it is taken.
             MempoolAction::FlowCurveOrder { .. } if self.claimless && self.pool.as_ref().is_some_and(|p| !p.shielded.on_l1()) => Err(NOTES_UNSHOWN.into()),
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { .. } if self.claimless && !self.proved => Err(CLAIMLESS.into()),
@@ -569,6 +574,11 @@ impl Env {
         }
     }
 
+    /// The node currently builds this room's closed batch with no claim witnesses.
+    fn custody_claims(&self, claims: &[Claim]) -> Result<(), String> {
+        if self.custody_room && !claims.is_empty() { Err(CUSTODY_CLAIM.into()) } else { Ok(()) }
+    }
+
     /// Whether L1 can be shown the claims `claims`, where it takes nobody's word for them.
     fn shows(&self, claims: &[Claim], proofs: &[Proof]) -> Result<(), String> {
         if !self.claimless || claims.is_empty() {
@@ -577,6 +587,7 @@ impl Env {
         if !self.proved {
             return Err(CLAIMLESS.into());
         }
+        self.custody_claims(claims)?;
         let shown = crate::l1_shown::Shown::and_over(self, claims, proofs).map_err(|e| format!("L1 cannot be shown it: {e}"))?;
         if shown.is_none_or(|s| s.1 == 0) {
             return Ok(());
@@ -691,6 +702,7 @@ impl Env {
     /// The extra blocks are unreferenced advice. Each adds four arena words.
     pub(crate) fn has_room(&self, batch: &mut Batch, beside: usize) -> Result<(), String> {
         let Some(room) = &self.room else { return Ok(()) };
+        self.custody_claims(batch.claims())?;
         let mut counts = batch.tile_counts().map_err(|e| format!("the ledger refuses it: {e:?}"))?;
         counts.arena_words += 4 * beside;
         if counts.fits(room) { Ok(()) } else { Err(format!("{NO_ROOM} for it in its proof: send it for the next")) }
@@ -5828,6 +5840,8 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let made = env.with_tables(public, |env| run(env, pre, public, blind, prove, None, &Idle::default()));
     let Checks::Noted(checks) = std::mem::take(env.checks.get_mut()) else { unreachable!("they are noted") };
     let made = made?;
+    // Include claims introduced outside an individual action trial before the seats see a header.
+    env.custody_claims(made.batch.claims())?;
     let (zoda, coded) = publish(&made.data).map_err(why)?;
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
@@ -7085,6 +7099,41 @@ mod tests {
         assert_eq!(t.records.len(), 1);
         assert_eq!(t.records[0].leaf_index, t.state.notes.as_ref().unwrap().find(&b.note).unwrap() as u64);
         assert_eq!(recipient.notes(&t, NATIVE)[0].note, note);
+    }
+
+    #[cfg(feature = "last-proof")]
+    #[test]
+    fn custody_refuses_a_leg_that_only_the_separate_claim_checker_takes() {
+        use panzk_zkvm::solana_squared::step::account;
+        let payer = SigningKey::from_bytes(&[0x31; 32]);
+        let desc = VkDesc::Signer(payer.verifying_key().to_bytes());
+        let vk = vk_of(&desc);
+        let key = home_of(&vk, None, &PLAIN, 0);
+        let ledger = Ledger::genesis(vec![(key, account(&vk, &PLAIN))], &[]).unwrap();
+        for (room, custody) in [("open", false), ("custody", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let execution = L1ExecutionKind::in_room(format!("{room}:{}", hex::encode([7; 32])));
+            let made = generate_cluster_configs(&KeygenOptions {
+                custody, execution, pool: false, max_seqs: 4, ticket_bits: 0, tickets: 0, relays: Some(0),
+                ..KeygenOptions::new(dir.path().join("net"))
+            }).unwrap();
+            let env = Env::new(&made.manifest, None, &made.keys_dir).unwrap();
+            let mut b = Batch::new(env.inst, &ledger);
+            b.tick();
+            b.deposit(key, 9_000).unwrap();
+            env.has_room(&mut b, 0).unwrap();
+            b.transaction(&Transaction {
+                salt: [4; 4], legs: vec![leg(key, PLAIN, -1_000, (NATIVE, 0), Auth::Claimed)],
+                exits: vec![Crossing::value([7; 4], 1_000)], ..Transaction::default()
+            }).unwrap();
+            let [claim @ Claim::Leg { .. }] = b.claims() else { panic!("expected one payment leg") };
+            let signature = payer.sign(&wide(&claim.digest(&env.inst).unwrap())).to_bytes();
+            let proofs = [Proof::Signed { desc: desc.clone(), signature }];
+            assert!(crate::l1_shown::Shown::of(&env, b.claims(), &proofs).unwrap().is_some());
+            let expected = if custody { Err(CUSTODY_CLAIM.to_owned()) } else { Ok(()) };
+            assert_eq!(env.shows(b.claims(), &proofs), expected);
+            assert_eq!(env.has_room(&mut b, 0), expected);
+        }
     }
 
     /// A change of key and the payment that the next key signs are one action, on a vault whose batches Solana checks by proof: both are in the batch, without a claim, or neither. Afterwards the

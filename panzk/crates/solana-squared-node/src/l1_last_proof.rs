@@ -62,6 +62,10 @@ impl LastProver {
         Ok(LastProver { key: wired::Key::new(Plan::read(plan).ok_or("not a plan")?, circuit)?, program, state, gpu })
     }
 
+    pub(crate) fn circuit_name(&self) -> Address {
+        self.key.name
+    }
+
     /// The commitment to the circuit, which the program is written for.
     pub fn commitment(&self) -> Vec<u8> {
         self.key.cap()

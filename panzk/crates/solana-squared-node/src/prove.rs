@@ -285,6 +285,8 @@ pub enum Turn {
 
 pub(crate) fn name_of(j: &ProverJob) -> String {
     match j {
+        #[cfg(feature = "last-proof")]
+        ProverJob::Custody { seq, .. } => format!("custody batch {seq} for L1"),
         ProverJob::OffchainStepBatch { seq, .. } => format!("batch {seq}"),
         ProverJob::L1TransparentSpan { first_seq, room_name, .. } => format!("batch {first_seq} for L1 in {}", crate::l1::room_name(room_name)),
         ProverJob::PermissionlessDaFallback { seq, .. } => format!("lapsed batch {seq}"),

@@ -30,6 +30,8 @@
 
 mod bodies;
 mod committee;
+#[cfg(feature = "last-proof")]
+mod custody;
 pub(crate) mod rounds;
 mod finals;
 mod observer;
@@ -2137,6 +2139,12 @@ impl NodeCore {
     pub fn open_from(cfg: &RoleConfig, manifest: &NetworkManifest, genesis: impl FnOnce(&Env) -> Result<DeskState, String>) -> Result<Self, String> {
         // Before the log is touched: what is in it is of the network's ledger.
         manifest.step_chain()?;
+        if manifest.execution.custody_room() {
+            let p = manifest.proof_programs().ok_or("the custody proof room needs a custody vault")?;
+            if p.batch_circuit == [0; 32] || manifest.execution.keys()? != [p.batch_circuit] {
+                return Err("the custody room and the vault must name the same batch circuit".into());
+            }
+        }
         manifest.has_our_studio()?;
         if manifest.two_gear.is_some_and(|t| t.fast_timeout_ms == 0 || t.stall_slots == 0 || manifest.producers.is_none()) {
             return Err("the on-demand clock requires producers and positive timeouts".into());
@@ -2794,6 +2802,10 @@ fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
 
 /// The step library shares the built-in room counts with recursive provers.
 pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
+    #[cfg(feature = "last-proof")]
+    if name == "custody" {
+        return custody::draft_room();
+    }
     if name == mosaic::ROOM {
         return mosaic::counts().map_err(why);
     }
@@ -3097,6 +3109,10 @@ pub fn folds_slowly() -> Option<String> {
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
     let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Ok(()) };
     manifest.step_chain()?;
+    #[cfg(feature = "last-proof")]
+    if manifest.execution.custody_room() {
+        return custody::check_prover(manifest);
+    }
     is_key_of(room, &l1_key(manifest, crate::l1::room_name(room))?[0])?;
     if let L1ExecutionKind::L1ZkProof { root: Some(root), .. } = &manifest.execution {
         is_key_of(&format!("{}:{root}", fold::ROOT), &root_key()?[0])?;
@@ -3235,6 +3251,8 @@ fn prove_room(tape: &ProvingTape, name: &str, profile: BinZkProfile, counts: &Se
 /// Do a proving job, on this thread. The daemon's worker and the tests both call it.
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
+        #[cfg(feature = "last-proof")]
+        ProverJob::Custody { .. } => custody::prove(job),
         ProverJob::OffchainStepBatch {
             job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, at_trail_hex, inbox, pre_state_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
         } => {

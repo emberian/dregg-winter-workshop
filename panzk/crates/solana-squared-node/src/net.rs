@@ -559,6 +559,7 @@ const SEALS_AT_ONCE: u64 = 64;
 fn settles(a: &L1Action) -> Option<(u64, u64)> {
     match a {
         L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } => Some((header.seq, header.seq)),
+        L1Action::SettleExternal { frame, .. } => Some((frame.batch, frame.batch)),
         L1Action::SettleTrustlessProof { header, between, .. } => Some((header.seq - between.len() as u64, header.seq)),
         #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { header, .. } => Some((header.seq, header.seq)),
