@@ -154,6 +154,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-belt"
+version = "0.1.0"
+dependencies = [
+ "dsig-mldsa",
+]
+
+[[package]]
 name = "dregg-id"
 version = "0.1.0"
 dependencies = [
@@ -201,12 +208,14 @@ dependencies = [
 name = "dsig-agg"
 version = "0.1.0"
 dependencies = [
+ "dregg-belt",
  "dsig-binfield",
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-piop",
  "dsig-ring-switch",
  "dsig-slab",
+ "dsig-solana-wire",
  "dsig-whir",
 ]
 
@@ -254,6 +263,10 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
 ]
+
+[[package]]
+name = "dsig-mldsa"
+version = "0.1.0"
 
 [[package]]
 name = "dsig-piop"
