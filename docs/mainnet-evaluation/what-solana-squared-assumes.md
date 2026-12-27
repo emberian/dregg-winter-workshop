@@ -66,17 +66,13 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 | Where it enters | What is taken there |
 |---|---|
-| `Dreggference.D12LedgerCircuit.AllVerified` | the proof system, at each admitted append's proof shown |
-| `Dreggference.D12LedgerCircuit.Verified` | the proof system, at the append's proof shown |
-| `Dreggference.Evm.BlockKeys.Proved` | the proof system, at each lane: proved_of_verified takes the soundness of the check of the backend (sound) and that its exceptional event misses this batch and proof (good) as premises |
-| `Dreggference.Evm.Erc8551.Verifier.Backed` | the proof system, at the proof shown |
-| `Dreggference.Evm.Seg.Accepted` | the proof system, at each instance's proof shown |
-| `Dreggference.Evm.Seg.KeccakReqs` | the Keccak coprocessor's proof, at the proof shown |
-| `Dreggference.Evm.Seg.MemTable.Holds` | the memory table's and Keccak coprocessor's proofs, at the proofs shown |
+| `Dreggference.D12LedgerCircuit.AllVerified` | Each admitted spend or collection needs a trace against the ledger prefix at that step. checkHistory_sound replays disclosed traces. The auction and credit regressions exercise neither circuit. |
+| `Dreggference.D12LedgerCircuit.Verified` | The spend or PayWord proof presented for this append has a trace matching its public words, with the trace’s queries logged. checkAppend_sound checks both given the trace. |
+| `Dreggference.Evm.BlockKeys.Proved` | One batch supplies the witnesses for all covered frames. proved_of_verified requires backend soundness and the exclusion of the exceptional event for this batch and proof. The stage map for trimmed stacks needs a witness per emitted stack. checkMembers and checkStack replay disclosed witnesses. |
+| `Dreggference.Evm.Erc8551.Verifier.Backed` | The policy screen, batch or refutation proof has a trace on the indexed public words. replay_sound checks a disclosed trace. The Solana records trace covers a different circuit. |
+| `Dreggference.Evm.Seg.KeccakReqs` | A separate sponge proof needs a witness for the compact key on the published answer and the rate words derived from the table. checkReqs_sound can instead replay the Keccak calls on those words. |
+| `Dreggference.Evm.Seg.MemTable.Holds` | A receiver relying only on a table proof needs the checked records and range calls for this frame. With the data, MemTable.check_sound derives validity from balance and order and replays the hashes on the same reads. |
 | `Dreggference.Evm.SolanaSquaredEvmAccount.ChecksRun` | the verifier of Solana's side, at the proof shown: an accepted one means the transfer program ran (SvmRan) |
-| `Dreggference.Evm.Sym.KeyFrame.Accepted` | the proof system, at the frame's proofs shown |
-| `Dreggference.Evm.Sym.KeyTree.Accepted` | the proof system, at each frame's proofs shown |
-| `Dreggference.Evm.Sym.KeyTree.AllAccepted` | the proof system, at each frame's proofs shown |
 | `Dsig.CallTree.Authorization.Authorized` | that the call tree's circuit has a witness (`proof`); its other fields are what the verifier decodes and checks |
 | `Dsig.Compiler.SlabCall.Linked` | the cross-table evaluation claims of dsig_slab::deferred, which give the link of a block into the coprocessor's table |
 | `Dsig.Compiler.SlabCall.LinkedAll` | the cross-table evaluation claims, block after block |

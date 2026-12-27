@@ -1,14 +1,7 @@
-premise never established	Dreggference.D12LedgerCircuit.AllVerified	trust [PROOF-EXTRACTION]: the proof system, at each admitted append's proof shown
-premise never established	Dreggference.D12LedgerCircuit.Verified	trust [PROOF-EXTRACTION]: the proof system, at the append's proof shown
-premise never established	Dreggference.Evm.BlockKeys.FrameIn	run: the frame's circuits are lanes of the block's members
-premise never established	Dreggference.Evm.BlockKeys.KeccakRel	meant: the node's relation table names keccak-f1600 as Keccak-f
-premise never established	Dreggference.Evm.BlockKeys.Proved	trust [PROOF-EXTRACTION]: the proof system, at each lane: proved_of_verified takes the soundness of the check of the backend (sound) and that its exceptional event misses this batch and proof (good) as premises
-premise never established	Dreggference.Evm.BlockKeys.TreeIn	run: every frame of the call tree is among the members' lanes
-premise never established	Dreggference.Evm.BlockKeys.TreesIn	run: every frame of the call trees is among the members' lanes
+premise never established	Dreggference.Evm.BlockKeys.KeccakRel	meant: a generic backend must interpret keccak-f1600 as Keccak-f. replay_keccak proves this for replayRels.
 premise never established	Dreggference.Evm.BlockLog.Source	run: the read's source entry in the log (the block plan)
 premise never established	Dreggference.Evm.BlockLog.Stmts.Wired	run: the block plan gives every read a source and chains pre/post
 premise never established	Dreggference.Evm.BlockLog.WdOk	size: no withdrawal credit wraps a balance (ether supply far below 2^256)
-premise never established	Dreggference.Evm.Erc8551.Verifier.Backed	trust [PROOF-EXTRACTION]: the proof system, at the proof shown
 premise never established	Dreggference.Evm.Erc8551.Verifier.Clash	trust [HASH-COLLISION]: no keccak collision between the two lists' blocks, nor one to zero (located)
 premise never established	Dreggference.Evm.ForcedInclusionInbox.Bad	meant: two given byte strings with one Keccak-256 hash; only its growth along the port (Bad.grows) assumes it
 premise never established	Dreggference.Evm.ForcedInclusionInbox.LinkClash	meant: a located collision between two lists' links; only its monotonicity (LinkClash.mono) assumes it
@@ -83,10 +76,7 @@ premise never established	Dreggference.Evm.PikkuFoldSeam.Scan	run: the verifier 
 premise never established	Dreggference.Evm.PikkuFoldSeam.St	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.PikkuFoldSeam.Tested	run: the verifier program's state at this point, set by the code before it
 premise never established	Dreggference.Evm.PikkuFoldSeam.Vars	run: the verifier program's state at this point, set by the code before it
-premise never established	Dreggference.Evm.Seg.Accepted	trust [PROOF-EXTRACTION]: the proof system, at each instance's proof shown
 premise never established	Dreggference.Evm.Seg.Handoff.Words	run: what the cut's stack words say of the jump, checked by the receiver
-premise never established	Dreggference.Evm.Seg.KeccakReqs	trust [PROOF-EXTRACTION]: the Keccak coprocessor's proof, at the proof shown
-premise never established	Dreggference.Evm.Seg.MemTable.Holds	trust [PROOF-EXTRACTION]: the memory table's and Keccak coprocessor's proofs, at the proofs shown
 premise never established	Dreggference.Evm.Seg.SegChain	run: the receiver's checks of a frame's instances and hand-offs
 premise never established	Dreggference.Evm.SegStack.Plain	run: a shape test of the template (no blocks, no lookups)
 premise never established	Dreggference.Evm.SolanaSquaredEvmAccount.ChecksRun	trust [PROOF-EXTRACTION]: the verifier of Solana's side, at the proof shown: an accepted one means the transfer program ran (SvmRan)
@@ -103,9 +93,6 @@ premise never established	Dreggference.Evm.Sym.FrameEnd.Res	run: the published e
 premise never established	Dreggference.Evm.Sym.FrameGas.Meters	run: the frame circuit's gas rows price each node against one gas word
 premise never established	Dreggference.Evm.Sym.Gate.On	run
 premise never established	Dreggference.Evm.Sym.InputsHold	run: the circuit's limbs of each expression, as the lowering lays them
-premise never established	Dreggference.Evm.Sym.KeyFrame.Accepted	trust [PROOF-EXTRACTION]: the proof system, at the frame's proofs shown
-premise never established	Dreggference.Evm.Sym.KeyTree.Accepted	trust [PROOF-EXTRACTION]: the proof system, at each frame's proofs shown
-premise never established	Dreggference.Evm.Sym.KeyTree.AllAccepted	trust [PROOF-EXTRACTION]: the proof system, at each frame's proofs shown
 premise never established	Dreggference.Evm.Sym.KeyTree.Linked	run: guards, observations and calls along the linked run, left to other checks
 premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt	run: the statement published for call i applies and is linked
 premise never established	Dreggference.Evm.Sym.MemShape.Ok	run: each named word sits at its named offset mod 32

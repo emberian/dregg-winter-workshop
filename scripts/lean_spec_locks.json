@@ -275,7 +275,7 @@
       "unread": 0,
       "max_to_prove": 1,
       "max_vacuous": 0,
-      "max_trust": 18,
+      "max_trust": 8,
       "max_cited": 0,
       "args": [
         "--scope",
@@ -589,6 +589,30 @@
     }
   ],
   "unreported_premises": {
+    "Dreggference.D12LedgerCircuit.AllVerified": {
+      "file": "dreggference/lean/Dreggference/D12LedgerCircuit.lean",
+      "why": "trust [PROOF-EXTRACTION]: Each admitted spend or collection needs a trace against the ledger prefix at that step. checkHistory_sound replays disclosed traces. The auction and credit regressions exercise neither circuit."
+    },
+    "Dreggference.D12LedgerCircuit.Verified": {
+      "file": "dreggference/lean/Dreggference/D12LedgerCircuit.lean",
+      "why": "trust [PROOF-EXTRACTION]: The spend or PayWord proof presented for this append has a trace matching its public words, with the trace\u2019s queries logged. checkAppend_sound checks both given the trace."
+    },
+    "Dreggference.Evm.BlockKeys.Proved": {
+      "file": "dreggference/lean/Dreggference/Evm/BlockKeys.lean",
+      "why": "trust [PROOF-EXTRACTION]: One batch supplies the witnesses for all covered frames. proved_of_verified requires backend soundness and the exclusion of the exceptional event for this batch and proof. The stage map for trimmed stacks needs a witness per emitted stack. checkMembers and checkStack replay disclosed witnesses."
+    },
+    "Dreggference.Evm.Erc8551.Verifier.Backed": {
+      "file": "dreggference/lean/Dreggference/Evm/Erc8551Meaning.lean",
+      "why": "trust [PROOF-EXTRACTION]: The policy screen, batch or refutation proof has a trace on the indexed public words. replay_sound checks a disclosed trace. The Solana records trace covers a different circuit."
+    },
+    "Dreggference.Evm.Seg.KeccakReqs": {
+      "file": "dreggference/lean/Dreggference/Evm/SegMem.lean",
+      "why": "trust [PROOF-EXTRACTION]: A separate sponge proof needs a witness for the compact key on the published answer and the rate words derived from the table. checkReqs_sound can instead replay the Keccak calls on those words."
+    },
+    "Dreggference.Evm.Seg.MemTable.Holds": {
+      "file": "dreggference/lean/Dreggference/Evm/SegFrame.lean",
+      "why": "trust [PROOF-EXTRACTION]: A receiver relying only on a table proof needs the checked records and range calls for this frame. With the data, MemTable.check_sound derives validity from balance and order and replays the hashes on the same reads."
+    },
     "SolanaLift.Vault.Meter.Rates": {
       "file": "solana-lift/lean/SolanaLift/Vault/MeterRun.lean",
       "why": "trust [COMPUTE-UNITS, SOLANA-RUNTIME]: a call of the runtime costs no more than a tariff (Meter.tariff for the vault's four witness instructions, Clean.Budget.prices for the custody program), and nothing is paid back; the audit counts it as concluded, by charge_rates and Clean.Budget.rates, which are about machines that charge the tariff itself"
