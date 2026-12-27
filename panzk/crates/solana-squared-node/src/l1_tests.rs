@@ -2232,3 +2232,284 @@ fn a_vault_ends_only_at_a_time_it_named() {
         }
     }
 }
+
+/// End-to-end 4-way fee & void-reserve conservation on a real LiteSVM vault:
+/// real 2D `(bytes, trace_bits)` metering + valid vs void blind orders -> L1 vault
+/// pays `SETTLER` strictly to the settlement carrier (refusing passive signers and
+/// double claims) -> `Till::pay` distributes dyadic prover, producer, stake-weighted
+/// committee, and excess void-refund shares on-chain, once, conserving every lamport.
+#[test]
+fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
+    use crate::book::{
+        DeskState, Env, PLAIN, PublicPart, Unsealed, address_of, assemble, blind_fee_message, transfer_bits,
+    };
+    use crate::core::Task;
+    use crate::prover_market::{self, Event as ProofEvent};
+    use crate::till::Till;
+    use crate::wire::MempoolAction;
+    use panzk_zkvm::solana_squared::batch::{claim_data_with_path, exit_tree};
+    use panzk_zkvm::solana_squared::blind_seq::{Payload, SealedOrder};
+    use panzk_zkvm::solana_squared::economics::{Prices, sealed_fees};
+    use panzk_zkvm::solana_squared::evidence::VkDesc;
+    use panzk_zkvm::solana_squared::slot_encrypt::SealedPayload;
+    use panzk_zkvm::solana_squared::step::claims::vk_of;
+    use panzk_zkvm::solana_squared::NATIVE;
+    use panzk_zkvm::solana_squared::step::home_of;
+
+    const ONE_SOL: u64 = 1_000_000_000;
+
+    let n = net();
+    let l = opened(&n);
+    let vault_addr = n.manifest.vault_address().unwrap();
+    let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
+    env.key_set = 301;
+    let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
+
+    // Three users funded through real L1 vault deposits: Alice submits a valid
+    // blind order, while Bob and Carol submit two void blind orders sharing one key set.
+    let users = [0x31u8, 0x32, 0x33].map(|b| {
+        let sk = SigningKey::from_bytes(&[b; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let vk = vk_of(&VkDesc::Signer(pk));
+        let key = home_of(&vk, None, &PLAIN, 0);
+        (sk, pk, vk, key)
+    });
+    let mut creates = Vec::new();
+    for (_, pk, vk, key) in &users {
+        l.deposit(20 * ONE_SOL, &solana_key(&address_of(key)), None).unwrap();
+        creates.push(MempoolAction::CreateAccount {
+            vk: *vk,
+            commitment: PLAIN,
+            number: 0,
+            signer_pubkey_hex: Some(hex::encode(pk)),
+        });
+    }
+    let pending = l.observe_vault().unwrap().pending_deposits;
+    assert_eq!(pending.len(), 3);
+    let public0 = PublicPart {
+        slot: state.ledger.slot + 1,
+        inbox: state.ledger.inbox,
+        deposits: pending.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect(),
+        prices: [1, 1, 1_000],
+        items: creates.into_iter().map(Into::into).collect(),
+        ..PublicPart::default()
+    };
+    let a0 = assemble(&mut env, &state, &public0, &[], false).unwrap();
+    assert!(a0.results.iter().all(Result::is_ok));
+    let h0 = next(&l, vault_addr, a0.header.post_state, &[]);
+    l.execute_action(&settle(&h0, n.certify(&h0, &[0, 1, 2]))).unwrap();
+    state = a0.after;
+
+    // Pick 2D prices so void_cost is odd (3_010_301 lamports -> canonical ticket-order
+    // split 1_505_151 / 1_505_150), every role payout exceeds Till's 1_000_000 floor,
+    // and prover_pool % 48 > 0 so prover division dust explicitly stays with the carrier.
+    let bits = transfer_bits(1, 0);
+    let mut bit_price = 2_000_003u64.saturating_mul(1_000_000).div_ceil(bits);
+    while (u128::from(bits) * u128::from(bit_price)).div_ceil(1_000_000) % 4 == 0 {
+        bit_price += 1;
+    }
+    let prices = Prices { byte: 10_001, bit: bit_price, margin: 5_000 };
+    let tip = 1_000_007u64;
+    let [normal, most] = sealed_fees(&prices, env.key_set, 320, bits, tip).unwrap();
+    let void_cost = prices.byte * env.key_set;
+    assert_eq!(void_cost, 3_010_301);
+    assert_eq!(most - normal, void_cost);
+
+    let raw_payload = SealedPayload::SovereignAgentTurn {
+        agent_key: [9; 32],
+        episode_nonce: 0,
+        reply_encrypt_pk: [2; 32],
+        message_bytes: vec![3; 24],
+    }
+    .to_bytes();
+    let payload = Payload { message: raw_payload, signatures: vec![] };
+
+    let [ann, ben, cat, check] = [0xC1u8, 0xC2, 0xC3, 0xC4].map(|b| [b; 32]);
+    let committee = [0xD0u8, 0xD1, 0xD2, 0xD3].map(|b| [b; 32]);
+    let producer = committee[0];
+    let weights = [1u64, 3, 2, 2];
+
+    let mut total_collected = 0u64;
+    let mut carrier_kept = 0u64;
+    let mut prover_pool = 0u64;
+    let mut events: Vec<ProofEvent<Option<Address>>> = Vec::new();
+    let bal = |st: &DeskState, key: &panzk_zkvm::solana_squared::step::Root| {
+        st.ledger.get(key).unwrap().as_vk().unwrap().port.iter().filter(|(a, _)| *a == NATIVE).map(|(_, n)| *n).sum::<i128>()
+    };
+
+    for idx in 0..4u64 {
+        let slot = state.ledger.slot + 1;
+        let inst = env.inst;
+        let make = |u_idx: usize, ticket: u32, void: bool| {
+            let (sk, pk, _, key) = &users[u_idx];
+            let nonce = state.ledger.get(key).unwrap().as_vk().unwrap().nonce;
+            let ciphertext = vec![(idx as u8) ^ (u_idx as u8); 320];
+            let pair = |amt: u64| {
+                let m = blind_fee_message(&inst, *key, pk, &PLAIN, nonce, slot, &ciphertext, amt);
+                let sig = sk.sign(&m).to_bytes();
+                (m, sig)
+            };
+            let (fee, fee_signature) = pair(normal);
+            let other = pair(most);
+            Unsealed {
+                order: SealedOrder {
+                    ticket,
+                    payer: *pk,
+                    ciphertext,
+                    bits,
+                    tip,
+                    fee_signature,
+                    fee,
+                    void: Some(other),
+                    signature: [0; 64],
+                },
+                holds: (!void).then(|| payload.clone()),
+                void,
+            }
+        };
+        let before = users.each_ref().map(|u| bal(&state, &u.3));
+        let public = PublicPart {
+            slot,
+            inbox: state.ledger.inbox,
+            prices: [prices.byte, prices.bit, prices.margin],
+            ..PublicPart::default()
+        };
+        let blind = [make(0, 1 << 31, false), make(1, (1 << 31) + 1, true), make(2, (1 << 31) + 2, true)];
+        let a = assemble(&mut env, &state, &public, &blind, false).unwrap();
+
+        // Valid opened blind order pays `normal` alone (0 void reserve forfeited);
+        // each void order authorizes `most` and shares one key set in canonical ticket order.
+        assert_eq!(before[0] - bal(&a.after, &users[0].3), i128::from(normal));
+        assert_eq!(before[1] - bal(&a.after, &users[1].3), i128::from(most));
+        assert_eq!(before[2] - bal(&a.after, &users[2].3), i128::from(most));
+        assert_eq!(a.meter.void_cost, void_cost);
+        assert_eq!(a.meter.refunds[&users[1].1], 1_505_150);
+        assert_eq!(a.meter.refunds[&users[2].1], 1_505_151);
+
+        let collected = a.after.ledger.fees - a.meter.opening_fees;
+        assert_eq!(collected, normal + 2 * most);
+        let (kept, due) = prover_market::allocate(idx, collected, &a.meter, 0, 5_000, producer, &committee, Some(&weights)).unwrap();
+        for ev in &due {
+            if let ProofEvent::Collected { lamports, .. } = ev {
+                prover_pool += *lamports;
+            }
+        }
+        carrier_kept += kept;
+        total_collected += collected;
+        events.extend(due);
+        events.push(ProofEvent::Proved { by: Some(check), task: Task::Committee(idx) });
+        state = a.after;
+    }
+
+    // Complete the 4-batch dyadic prover tree: ann [0,2), ben [2,4), cat fold+root [0,4).
+    for (first, who) in [(0, ann), (2, ben)] {
+        for task in [Task::Child(first), Task::Child(first + 1), Task::Fold { first, mid: first + 1, last: first + 1 }] {
+            events.push(ProofEvent::Proved { by: Some(who), task });
+        }
+    }
+    for task in [Task::Fold { first: 0, mid: 2, last: 3 }, Task::Root { first: 0, last: 3 }] {
+        events.push(ProofEvent::Proved { by: Some(cat), task });
+    }
+
+    // Real L1 vault settlement carried by `carrier` (not a committee signer, not `rival`).
+    let carrier_kp = Keypair::new_from_array([0xE1; 32]);
+    let carrier = carrier_kp.pubkey().to_bytes();
+    let rival_kp = Keypair::new_from_array([0xE2; 32]);
+    let rival = rival_kp.pubkey().to_bytes();
+    let c0_kp = Keypair::new_from_array(n.committee[0].to_bytes());
+    let c0 = c0_kp.pubkey().to_bytes();
+    for who in [carrier, rival, c0] {
+        l.airdrop(&who, 10 * ONE_SOL).unwrap();
+    }
+    let carrier_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(carrier_kp)), None).unwrap();
+    let rival_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(rival_kp)), None).unwrap();
+    let c0_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(c0_kp)), None).unwrap();
+
+    l.warp_slots(n.manifest.slot_len).unwrap();
+    let exits = vec![Exit::pay(vault::SETTLER, total_collected)];
+    let h = next(&l, vault_addr, state.ledger.commitment(), &exits);
+    carrier_client.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+
+    // SettlerPay: neither the passive claim signer (`rival`) nor a committee signer (`c0`)
+    // may divert the SETTLER exit to itself.
+    let (_, paths) = exit_tree(&vault_addr, h.seq, &exits);
+    let claim_bytes = [&[vault::CLAIM][..], &claim_data_with_path(h.seq, &exits[0], 0, &paths[0])].concat();
+    let record = l.record(vault::BATCH_SEED, h.seq);
+    for (thief_client, thief_addr) in [(&rival_client, rival), (&c0_client, c0)] {
+        let bad_ix = thief_client.ix(
+            vec![rw(l.vault()), rw(record), rw(Pubkey::new_from_array(thief_addr)), rw(Pubkey::new_from_array(carrier))],
+            claim_bytes.clone(),
+        );
+        assert!(thief_client.send(&[bad_ix], &[thief_client.payer().unwrap()], CALL_UNITS).is_err());
+    }
+
+    // Honest claim submitted by `rival` pays `total_collected` strictly from the vault to `carrier`
+    // (plus returning the batch PDA rent that `carrier` fronted when closing the last exit), once.
+    let vault_before = l.balance(&vault_addr).unwrap();
+    let record_rent = l.balance(&record.to_bytes()).unwrap();
+    let carrier_before = l.balance(&carrier).unwrap();
+    let rival_before = l.balance(&rival).unwrap();
+    rival_client.execute_action(&L1Action::ClaimExit { first: h.seq, exits: exits.clone(), index: 0 }).unwrap();
+    assert_eq!(vault_before - l.balance(&vault_addr).unwrap(), total_collected);
+    assert_eq!(l.balance(&record.to_bytes()).unwrap(), 0);
+    assert_eq!(l.balance(&carrier).unwrap() - carrier_before, total_collected + record_rent);
+    assert!(l.balance(&rival).unwrap() < rival_before);
+    refused(rival_client.execute_action(&L1Action::ClaimExit { first: h.seq, exits, index: 0 }), "all it pays is claimed");
+
+    // Persist events in Till across a disk restart, mature on settlement, and pay on-chain via Till::pay.
+    let till_dir = tempfile::tempdir().unwrap();
+    {
+        let mut till = Till::open(till_dir.path()).unwrap();
+        for &ev in &events {
+            till.hears(ev, 0).unwrap();
+        }
+        assert_eq!(till.owes(&ann), 0);
+        assert_eq!(till.owes(&committee[1]), 0);
+        assert_eq!(till.owes(&users[1].1), 0);
+    }
+    let op_payer = l.payer().unwrap().pubkey().to_bytes();
+    l.airdrop(&op_payer, total_collected + 10 * ONE_SOL).unwrap();
+    let mut till = Till::open(till_dir.path()).unwrap();
+    till.hears(ProofEvent::Settled { next: 4 }, 0).unwrap();
+    drop(till);
+    let mut till = Till::open(till_dir.path()).unwrap();
+    let mut till_paid = 0u64;
+    loop {
+        let now = till.pay(&l).unwrap();
+        if now == 0 {
+            break;
+        }
+        till_paid += now;
+    }
+
+    // Restart Till, replay every event + settlement, and pay again: zero double payment.
+    drop(till);
+    let mut till = Till::open(till_dir.path()).unwrap();
+    for &ev in &events {
+        till.hears(ev, 0).unwrap();
+    }
+    till.hears(ProofEvent::Settled { next: 4 }, 0).unwrap();
+    assert_eq!(till.pay(&l).unwrap(), 0);
+
+    // Every single role (dyadic provers, producer+committee, committee seats, void refunds)
+    // received a real L1 payout above Till's floor, and carrier_retained + on_chain_paid == total_collected.
+    let recipients = [
+        ann, ben, cat, check,
+        committee[0], committee[1], committee[2], committee[3],
+        users[1].1, users[2].1,
+    ];
+    for who in recipients {
+        assert!(l.balance(&who).unwrap() >= 1_000_000, "recipient {who:?} must be paid on-chain");
+        assert_eq!(till.owes(&who), 0);
+    }
+    let unit = prover_pool / 48;
+    let prover_dust = prover_pool % 48;
+    assert!(prover_dust > 0, "prover division dust must be non-zero");
+    assert_eq!([ann, ben, cat, check].map(|k| l.balance(&k).unwrap()), [12 * unit, 12 * unit, 16 * unit, 8 * unit]);
+    assert_eq!((l.balance(&users[1].1).unwrap(), l.balance(&users[2].1).unwrap()), (4 * 1_505_150, 4 * 1_505_151));
+    let on_chain_paid: u64 = recipients.iter().map(|k| l.balance(k).unwrap()).sum();
+    assert_eq!(on_chain_paid, till_paid);
+    let carrier_retained = total_collected - on_chain_paid;
+    assert_eq!(carrier_retained, carrier_kept + prover_dust);
+    assert_eq!(carrier_retained + on_chain_paid, total_collected);
+}
