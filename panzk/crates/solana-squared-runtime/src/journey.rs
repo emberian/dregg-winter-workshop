@@ -740,7 +740,7 @@ impl Journey {
             return Err("/network flow.epochKey does not match manifest genesis_pool.flow_epoch_key_hex".into());
         }
         let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
-        let buy_collateral = ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?;
+        let buy_give = ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?.checked_add(crate::book::CLEARING_FEE).ok_or("buy lot fee overflow")?;
         let sell_collateral = ladder.collateral(FlowSide::Sell, 50).ok_or("sell collateral")?;
 
         let mut seller = ShieldedWallet::open(dir, "shielded-seller")?;
@@ -806,7 +806,7 @@ impl Journey {
             if made_new {
                 return Ok(None);
             }
-            let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_collateral, 80, slot)).transpose()?;
+            let buy = bought.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, buyer, &buy_owned, &tree, FlowSide::Buy, buy_give, 80, slot)).transpose()?;
             let sell = sold.is_none().then(|| self.build_flow_order(pool_env, &flow_key, &ladder, &mut seller, &sell_owned, &tree, FlowSide::Sell, sell_collateral, 50, slot)).transpose()?;
             for (went, order) in offered.iter_mut().zip([&buy, &sell]) {
                 went.extend(order.as_ref().map(|(body, change, nf, cap)| (*change, *nf, cap.clone(), body["payout"].clone())));
@@ -984,7 +984,7 @@ pub fn journey(manifest: &Path, dir: &Path, payer_key: &Path, patience: Duration
         let shield_amt = if flow_active {
             let flow = &network["flow"];
             let ladder = FlowLadder { base: num(&flow["base"])?, step: num(&flow["step"])?, size: num(&flow["size"])? };
-            ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?.saturating_add(SHIELD_CHANGE_LAMPORTS)
+            ladder.collateral(FlowSide::Buy, 80).ok_or("buy collateral")?.saturating_add(crate::book::CLEARING_FEE).saturating_add(SHIELD_CHANGE_LAMPORTS)
         } else {
             DEFAULT_SHIELD_LAMPORTS
         };
