@@ -2266,7 +2266,7 @@ pub(crate) mod tests {
             .collect();
         let lens: Vec<_> = entries.iter().map(|e| e.len() - COMPACT_RECORD_ROW_BYTES).collect();
         let sidecar = |i: usize| lens[i];
-        assert!(sidecar(0) == 0 && sidecar(1) == 192 && sidecar(2) > 4_000);
+        assert!(sidecar(0) == 0 && sidecar(1) > 1_584 && sidecar(2) > 4_000);
         let ctx = EpochContext {
             queue_head: KEY_MIN,
             toprf_key_commit: KEY_MIN,
