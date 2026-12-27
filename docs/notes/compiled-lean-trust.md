@@ -427,7 +427,7 @@ What else the theorems leave to Rust:
 
 ## `PanZk.Zkvm.HonestCoresC`
 
-`panzk/lean/PanZk/Zkvm/HonestCoresC.lean`; linked by `panzk/crates/solana-squared-node/build.rs`; Rust: `panzk/crates/solana-squared-node/src/honest_cores.rs`; model: `PanZk.Zkvm.HonestCoresCSound.instModel`.
+`panzk/lean/PanZk/Zkvm/HonestCoresC.lean`; linked by `panzk/crates/solana-squared-runtime/build.rs`; Rust: `panzk/crates/solana-squared-runtime/src/honest_cores.rs`; model: `PanZk.Zkvm.HonestCoresCSound.instModel`.
 
 One instance, `PanZk.Zkvm.HonestCoresCSound.instModel`: the input a list of naturals, the output a list a push appends to; `decideSignsOnce_eq_model` proves `hc_signs_once_decide` equal to `SignsOnce.write` over `(run, height, round)` places with compaction floor, `decideVoter_eq_model` proves `hc_voter_decide` equal to the monotone finality voter WAL guard, `decideHolderRecord_eq_model` proves `hc_holder_record_decide` equal to `SignsOnce.write Signed.place` (`HolderRecord`), and `runHolderPlan_eq_planned` proves `hc_holder_plan` equal to `Holder.planned`.
 
@@ -438,7 +438,7 @@ One instance, `PanZk.Zkvm.HonestCoresCSound.instModel`: the input a list of natu
 
 What else the theorems leave to Rust:
 
-* This module supplies those two operations (`hc_word`, `hc_push`) over a [`Cx`] whose address every call passes, so the code keeps no global state, and writes the inputs in the encodings the Lean module's docstring fixes. (`panzk/crates/solana-squared-node/src/honest_cores.rs`)
+* This module supplies those two operations (`hc_word`, `hc_push`) over a [`Cx`] whose address every call passes, so the code keeps no global state, and writes the inputs in the encodings the Lean module's docstring fixes. (`panzk/crates/solana-squared-runtime/src/honest_cores.rs`)
 
 ## Lean definitions that run as C
 

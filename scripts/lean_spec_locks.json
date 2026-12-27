@@ -1205,7 +1205,7 @@
     },
     "panzk/lean/PanZk/Zkvm/HonestCoresC.lean": {
       "namespace": "PanZk.Zkvm.HonestCoresC",
-      "linked_by": "panzk/crates/solana-squared-node/build.rs",
+      "linked_by": "panzk/crates/solana-squared-runtime/build.rs",
       "model_files": [
         "panzk/lean/PanZk/Zkvm/HonestCoresCSound.lean"
       ],
