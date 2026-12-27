@@ -69,7 +69,8 @@ fn provision(dir: &Path, m: &NetworkManifest) -> (Hops, OnionClient) {
 
 #[test]
 fn certified_read_and_renew_over_three_relays() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room("open"));
+    assert_eq!(n.status()["settled_by"], "proof");
     let dir = tempfile::tempdir().unwrap();
     let (_hops, client) = provision(dir.path(), n.m());
     let call = |path: &str, body: Vec<u8>| {
@@ -78,6 +79,7 @@ fn certified_read_and_renew_over_three_relays() {
         data
     };
     let env = PoolEnv::of(n.m()).unwrap().unwrap();
+    assert!(env.shielded.on_l1(), "the vault must check the shielded leg");
     let payer = user(51);
     let from = account_of(&payer);
     n.open_account(&payer);
@@ -147,9 +149,10 @@ fn certified_read_and_renew_over_three_relays() {
     let proof = Spending::new(scope, renew_binding(&scope), &owned, at, &tree, made, 0).unwrap()
         .prove_for(n.m().bin_profile(), [36;32], env.shielded.on_l1()).unwrap();
     let request = json!({"spend": hex::encode(proof.to_bytes()), "kept":record_json(&kept)});
+    let before = n.settled_root();
     let reply: Value = serde_json::from_slice(&call("/renew", serde_json::to_vec(&request).unwrap())).unwrap();
     assert_eq!(reply["ok"]["commitment"], hex::encode(next.commitment()));
-    n.settled_root();
+    assert_ne!(n.settled_root(), before);
     assert!(n.get("/state")["of"]["spent"].as_array().unwrap().contains(&json!(hex::encode(proof.nullifiers[0]))));
 }
 
