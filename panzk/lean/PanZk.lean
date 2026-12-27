@@ -503,6 +503,7 @@ import PanZk.Pool.RoutedNullifiersStep
 import PanZk.Pool.RoutedNullifiersSlabEmit
 import PanZk.Pool.RoutedNullifiersSlabSat
 import PanZk.Pool.GlobalNullifiers
+import PanZk.Pool.WindowedTachygrams
 import PanZk.Solana.FoldBlocksCycle
 import PanZk.Solana.PohSlab
 import PanZk.ZkLean.ReflectiveTacticLratFarkas
