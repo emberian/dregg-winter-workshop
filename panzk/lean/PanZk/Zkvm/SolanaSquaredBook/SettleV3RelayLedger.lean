@@ -66,11 +66,14 @@ def LedgerStep {E : Type} (H : Comp) (Q : Asked) (P : Permutation) (cfg : Config
         (fun acts => acts.length = owes es (w64 st.inbox) ds ∧
           acts.length = rs.length + spanCalls es (w64 st.inbox) ds)))
 
-/-- A concrete checked span whose closing witness is still owed. -/
+/-- The span program has a run at these words, and in none of its runs at them does the closing it checked have a witness. One run without
+a witness would say less: proofs of false statements exist, so a statement with an honest run has such runs too. -/
 def ClosingGap {E : Type} (H : Comp) (Q : Asked) (P : Permutation) (sp : SpongeRel) (fixed : Dg)
     (s : Settled) (ev : Dg → Backend E) (Says : Dg → (Nat → Word) → Prop) : Prop :=
-  ∃ (mem : Heap) (ret : Word) (run : SpanRun H Q P (BookSem (custodySpanBook fixed) mem sp) mem fixed s.pre s.vault ret),
-    run.s = s ∧ ¬ Closing.Runs H Q ev Says run.inst s.pre s.post (spanChildOuts mem run.base run.key)
+  (∃ (mem : Heap) (ret : Word) (run : SpanRun H Q P (BookSem (custodySpanBook fixed) mem sp) mem fixed s.pre s.vault ret),
+    run.s = s) ∧
+  ∀ (mem : Heap) (ret : Word) (run : SpanRun H Q P (BookSem (custodySpanBook fixed) mem sp) mem fixed s.pre s.vault ret),
+    run.s = s → ¬ Closing.Runs H Q ev Says run.inst s.pre s.post (spanChildOuts mem run.base run.key)
 
 private theorem same_frame {x y : Settled} (h : x.words = y.words) : x = y := by
   cases x
@@ -113,11 +116,18 @@ theorem receipt_ledger {E : Type} [Nonempty E] {H : Comp} {Q : Asked} {P : Permu
   · refine .inr ?_
     by_cases r : Returns (custodySpanBook fixed) sp 9#64 s
     · obtain ⟨mem, rec, sem, reg, ok, before, vault, after, outs⟩ := r
-      obtain ⟨a⟩ := custodySpanBook_run hs hp hk fixed mem rec sem reg ok
-      rw [before, vault] at a
-      have equal : a.s = s := by
+      obtain ⟨a₀⟩ := custodySpanBook_run hs hp hk fixed mem rec sem reg ok
+      rw [before, vault] at a₀
+      have equal₀ : a₀.s = s := by
         apply same_frame
-        rw [a.words, ← a.retPost, after, ← a.retOuts, outs, Settled.words_outs]
+        rw [a₀.words, ← a₀.retPost, after, ← a₀.retOuts, outs, Settled.words_outs]
+      refine .inr ?_
+      by_cases closed : ∃ (mem : Heap) (ret : Word)
+          (run : SpanRun H Q P (BookSem (custodySpanBook fixed) mem sp) mem fixed s.pre s.vault ret),
+          run.s = s ∧ Closing.Runs H Q ev Says run.inst s.pre s.post (spanChildOuts mem run.base run.key)
+      case neg =>
+        exact .inl ⟨⟨mem, rec.ret, a₀, equal₀⟩, fun m x run e c => closed ⟨m, x, run, e, c⟩⟩
+      obtain ⟨mem, ret, a, equal, child⟩ := closed
       have state : SpanTaken H s.ref (w64 st.inbox) a.rs a.ds →
           s.consumedTo = w64 st.inbox + w64 a.rs.length →
           Continuation H Q cfg st s a.rs a.es (spanDepositOf H) (Closing.insideBackend H Q ev Says a.inst)
@@ -138,18 +148,15 @@ theorem receipt_ledger {E : Type} [Nonempty E] {H : Comp} {Q : Asked} {P : Permu
           have hx := a.forced
           rw [equal] at hx
           exact (hx z).1
+      have child' : Closing.Runs H Q ev Says a.inst s.pre a.s.post (spanChildOuts mem a.base a.key) := by
+        rw [equal]; exact child
       refine .inr ?_
-      by_cases child : Closing.Runs H Q ev Says a.inst s.pre s.post (spanChildOuts mem a.base a.key)
-      · have child' : Closing.Runs H Q ev Says a.inst s.pre a.s.post (spanChildOuts mem a.base a.key) := by
-          rw [equal]; exact child
-        refine .inr ?_
-        rcases custodySpan_settles bc a child' g w ri pre with bad | ⟨taken, cursor, next⟩
-        · exact .inl bad
-        rw [equal] at taken cursor next
-        refine .inr (state taken cursor (fun queue => ?_))
-        obtain ⟨acts, last, run, good, state', inRoot, post, paid, cap, curs, forced, _⟩ := next queue
-        exact ⟨acts, last, run, good, state', inRoot, post, paid, cap, curs, fun z => ⟨(forced z).1, (forced z).2.1⟩⟩
-      · exact .inl ⟨mem, rec.ret, a, equal, child⟩
+      rcases custodySpan_settles bc a child' g w ri pre with bad | ⟨taken, cursor, next⟩
+      · exact .inl bad
+      rw [equal] at taken cursor next
+      refine .inr (state taken cursor (fun queue => ?_))
+      obtain ⟨acts, last, run, good, state', inRoot, post, paid, cap, curs, forced, _⟩ := next queue
+      exact ⟨acts, last, run, good, state', inRoot, post, paid, cap, curs, fun z => ⟨(forced z).1, (forced z).2.1⟩⟩
     · exact .inl ⟨many.named recursive, r⟩
 
 #assert_std_axioms receipt_ledger
