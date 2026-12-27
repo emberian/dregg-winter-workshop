@@ -567,7 +567,8 @@ def plan(tree, base, paths):
             # Included by the lease host outside its crate. The audit also needs
             # the activity compiler, its paths and the generated settlement driver.
             jobs.append(Job('lb', ('activities/build.sh', '--check')))
-        elif f.endswith(('.rs', '/Cargo.toml', '/Cargo.lock')):
+        elif f.endswith(('.rs', '/Cargo.toml', '/Cargo.lock')) or '/shaders/' in f and f.endswith(('.comp', '.glsl')):
+            # A shader is compiled by its crate's build script, with the compiler the crate pins: a check of the crate runs it.
             d = next((str(p) for p in Path(f).parents if str(p / 'Cargo.toml') in tree.files), None)
             if not d or d == '.':
                 raise ValueError('no crate for ' + f)

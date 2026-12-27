@@ -852,6 +852,14 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
         self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
 
+    def test_a_shader_is_checked_by_its_crate(self):
+        shader = 'g/shaders/include/sum.glsl'
+        tree, _ = self.make({'g/Cargo.toml': '[package]\nname = "gpu"\n', 'g/build.rs': 'fn main() {}', 'g/src/lib.rs': '',
+                             shader: '#version 450\n', 'tools/sum.comp': '#version 450\n'})
+        self.assertEqual(plan(tree, self.base, {shader})[0], [Job('desk', ('cargo', 'gpu', '--lib'))])
+        with self.assertRaisesRegex(ValueError, 'no narrow check known for tools/sum.comp'):
+            plan(tree, self.base, {'tools/sum.comp'})
+
     def test_a_gate_that_needs_a_gpu_is_only_compiled(self):
         gate = 'cards\tpkg\tlib\tvulkan\tpay::\tlight\tDSIG_VULKAN_REQUIRE_GPU=1\t-\nplain\tpkg\tlib\t-\tpay::cpu\tlight\t-\t-\n'
         files = {'p/Cargo.toml': '[package]\nname = "pkg"\n', 'p/src/lib.rs': 'mod pay;',
