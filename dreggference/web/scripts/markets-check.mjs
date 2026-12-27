@@ -9,6 +9,8 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
 // The network is one of `solana-squared localnet up`, whose light client is at URL. With --site it is the app that is served there, and else the one built in DIR.
 import assert from "node:assert/strict";
+import { nextReads } from "./market-responses.mjs";
+import { doneAgain } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -38,15 +40,18 @@ async function visitor(who, does) {
   if (/^http:\/\/127\./.test(SITE)) await context.route(SITE + "/**", r => r.continue({ headers: { ...r.request().headers(), "x-forwarded-for": from } }));
   context.setDefaultTimeout(300_000);
   await context.addInitScript(node => { localStorage.setItem("solana2/node", node); }, NODE);
-  const page = await context.newPage(), errors = [];
+  const page = await context.newPage(), errors = [], next = nextReads();
   // The wallet signs an order again that came a batch too late, and the browser notes the first answer. For a picture Playwright gives WebKit a style that the page does not allow.
   // A node that stands alone has no list of relays, and the page asks every node for one.
   const alone = url => new URL(url).pathname.endsWith("/relays");
-  page.on("console", m => { if (m.type() === "error" && !/status of 4(00|29)/.test(m.text()) && !(/status of 404/.test(m.text()) && alone(m.location().url)) && !(shots && /^Refused to apply a stylesheet/.test(m.text()))) errors.push(m.text()); });
+  page.on("console", m => { if (m.type() === "error" && !next.consoleLine(m) && !/status of 4(00|29)/.test(m.text()) && !(/status of 404/.test(m.text()) && alone(m.location().url)) && !(shots && /^Refused to apply a stylesheet/.test(m.text()))) errors.push(m.text()); });
   page.on("pageerror", e => errors.push(String(e)));
   /** What the node refused, and why: the console has only that it did. */
-  const refused = [];
-  page.on("response", async r => { if (r.status() >= 400 && !(r.status() === 404 && alone(r.url()))) refused.push(`${new URL(r.url()).pathname} ${r.status()}: ${await r.text().catch(() => "")} <- ${(r.request().postData() ?? "").slice(0, 40)}`); });
+  const replies = [];
+  page.on("response", r => {
+    if (next.response(r) || r.status() < 400 || (r.status() === 404 && alone(r.url()))) return;
+    replies.push(r.text().catch(() => "").then(text => `${new URL(r.url()).pathname} ${r.status()}: ${text} <- ${(r.request().postData() ?? "").slice(0, 40)}`));
+  });
   const panel = name => page.getByRole("region", { name, exact: true });
   const said = async (at, button, says) => {
     const out = at.locator(".go", { has: page.getByRole("button", { name: button, exact: true }) }).locator(".outcome");
@@ -95,7 +100,9 @@ async function visitor(who, does) {
   // A signature is for one batch and one state of the account. Where others closed that batch first the node refuses it and the wallet signs again: that, and nothing
   // else, may be refused, beside what one address asks at once (all visitors of a run share one) and an account that the light client does not have yet in the batch
   // that was just made, which it says to ask for again.
-  const again = refused.filter(r => /\/market 400: .*(signature|closed|a nullifier's insertion)|\/submit 400: .*(not the lane of batch|locked without it: seal it for the next)| 429: .*sending too much at once| 400: .*does not have the state of this ledger yet: ask again/.test(r)), others = refused.filter(r => !again.includes(r));
+  const refused = await Promise.all(replies);
+  assert.deepEqual([...next.waiting], [], "GET /next returned 503 without a later 200 at the same URL");
+  const again = refused.filter(doneAgain), others = refused.filter(r => !again.includes(r));
   if (refused.length) say(who + ": refused:\n" + refused.join("\n"));
   assert.deepEqual(others, []);
   assert.deepEqual(errors.filter(e => !/status of 4(00|29)/.test(e)), []);

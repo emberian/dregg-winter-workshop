@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
+import { nextReads } from "./market-responses.mjs";
 import { checkClearing, flowEvidence, observeSwap, readyNode } from "./demo-checks.mjs";
 
 const input = "aa".repeat(32), escrow = "bb".repeat(32);
@@ -69,4 +70,29 @@ test("only the selected request and a matching settled batch pass the gate", asy
   l1 = 3;
   await check();
   await assert.rejects(checkClearing(reply, url, state, "test", 100), /replayed/);
+});
+
+test("a 503 reading the next batch needs a later successful read of that URL", () => {
+  const next = nextReads(), url = "http://localhost/node/next";
+  const answer = (code, method = "GET", at = url) => next.response({
+    request: () => ({ method: () => method }), url: () => at, status: () => code,
+  });
+  const line = { location: () => ({ url }), text: () => "Failed to load resource: the server responded with a status of 503 (Service Unavailable)" };
+  assert.equal(answer(503, "POST"), false);
+  assert.equal(answer(503, "GET", url + "-other"), false);
+  assert.equal(answer(500), false);
+  assert.equal(next.consoleLine(line), false);
+  answer(200);
+  assert.equal(answer(503), true);
+  assert.equal(next.consoleLine(line), true);
+  assert.equal(next.consoleLine(line), false);
+  answer(200, "POST");
+  answer(200, "GET", url + "?different");
+  answer(200, "GET", "http://localhost/play/node/next");
+  assert.deepEqual([...next.waiting], [url]);
+  answer(503);
+  answer(200);
+  assert.deepEqual([...next.waiting], []);
+  answer(503);
+  assert.deepEqual([...next.waiting], [url]);
 });
