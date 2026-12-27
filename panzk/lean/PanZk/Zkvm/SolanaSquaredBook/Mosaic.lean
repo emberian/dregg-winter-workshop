@@ -75,7 +75,7 @@ private def linear (w : Nat → Wire) (l : SlabLin) : SemM Wire := do
   pure a
 
 /-- Recheck the witness in the execution. No verifier answer is read from the tape. -/
-private def rows (c : SlabCircuit) (w : Nat → Wire) : SemM Unit := do
+def rows (c : SlabCircuit) (w : Nat → Wire) : SemM Unit := do
   for r in c.allAndRows do
     requireEqW (← andW (← linear w r.a) (← linear w r.b)) (← linear w r.c)
   for r in c.mulRows do
@@ -83,7 +83,7 @@ private def rows (c : SlabCircuit) (w : Nat → Wire) : SemM Unit := do
     requireEqW lo (← linear w r.lo)
     requireEqW hi (← linear w r.hi)
 
-private def constantKey (c : SlabCircuit) : SemM DW := do
+def constantKey (c : SlabCircuit) : SemM DW := do
   let bytes := MosaicVk.circuitMosaicVk ⟨c, []⟩
   let atByte := fun i => constW (MosaicVkRegistry.packWord64LE ((bytes.drop i).take 8))
   return ⟨← atByte 0, ← atByte 8, ← atByte 16, ← atByte 24⟩
