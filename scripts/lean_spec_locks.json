@@ -273,7 +273,7 @@
       "package": "dreggference/lean",
       "known": "scripts/lean_known_findings/dreggference.tsv",
       "unread": 0,
-      "max_to_prove": 4,
+      "max_to_prove": 1,
       "max_vacuous": 0,
       "max_trust": 18,
       "max_cited": 0,

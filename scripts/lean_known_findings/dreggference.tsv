@@ -111,7 +111,6 @@ premise never established	Dreggference.Evm.Sym.KeyTree.LinkedAt	run: the stateme
 premise never established	Dreggference.Evm.Sym.MemShape.Ok	run: each named word sits at its named offset mod 32
 premise never established	Dreggference.Evm.Sym.ObsLink	run: the observed word from the word its key holds, checked with the code table
 premise never established	Dreggference.Evm.Sym.PathHyp	run: what the published words claim of the environment, checked on the receiver
-premise never established	Dreggference.Evm.Sym.SettleAgree	to prove: when the recipient has the empty account word, where the view does not show whether the account exists; settleAgree_of_word gives the rest from one read
 premise never established	Dreggference.Evm.Sym.StageOk	run: what stage s checks of its bases and outputs
 premise never established	Dreggference.Evm.Sym.Tree.Conds	run: every guard of the tree holds in the environment, as its circuit checks
 premise never established	Dreggference.Evm.Sym.Tree.GasMatch	run: the gas words the frame circuit publishes, read along the run
@@ -119,7 +118,6 @@ premise never established	Dreggference.Evm.Sym.Tree.GasRest	run: SSTORE original
 premise never established	Dreggference.Evm.Sym.Tree.Linked	run: guards, observations and calls along the linked run, left to other checks
 premise never established	Dreggference.Evm.Sym.Tree.Observed	run: observations and child results are the environment's words along the run
 premise never established	Dreggference.Evm.SysStmt.SysEnd.OfEnd	run: a check on published ending words
-premise never established	Dreggference.Evm.SysStmt.SysEnd.Rest	to prove: for a frame whose selected path makes a message call; CallTree.published gives the output of a path that makes none
 premise never established	Dreggference.Evm.Tactics.IsRevertWithSelectorOrOog	meant: the reverting outcomes a test names
 premise never established	Dreggference.Evm.TmplBlock.OneCalls	run: a shape test of the key (one instance per call family)
 premise never established	Dreggference.Evm.TokenBlockCircuit.KeepsCode	run: what the code rows of an account say (codeW_sound)
@@ -135,7 +133,6 @@ premise never established	Dreggference.Evm.TxPlainCircuit.InsStep	run: an insert
 premise never established	Dreggference.Evm.TxPlainCircuit.Step	run: an account piece's opened paths and roots
 premise never established	Dreggference.Evm.TxSig.RecoverAgrees	to prove: proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported
 premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.OfEnd	run: a check on published ending words
-premise never established	Dreggference.Evm.TxTreeStmt.RootEnd.Rest	to prove: for a frame whose selected path makes a message call, whose logs are its own and those of its children; CallTree.published gives the logs of a path that makes none
 premise never established	Dreggference.Evm.Weth9Block.AcctAt	run: the account update piece's opened path
 premise never established	Dreggference.Evm.Weth9Block.StepsRun	run
 premise never established	Dreggference.Evm.Weth9Block.WriteAt	run: the opened storage path of a slot, with the root its write gives

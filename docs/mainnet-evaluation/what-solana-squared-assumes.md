@@ -355,10 +355,7 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 
 | Premise | What is missing |
 |---|---|
-| `Dreggference.Evm.Sym.SettleAgree` | when the recipient has the empty account word, where the view does not show whether the account exists; settleAgree_of_word gives the rest from one read |
-| `Dreggference.Evm.SysStmt.SysEnd.Rest` | for a frame whose selected path makes a message call; CallTree.published gives the output of a path that makes none |
 | `Dreggference.Evm.TxSig.RecoverAgrees` | proved as DsigReal.Secp256k1Recover.recoverAgrees in lean-real, not imported |
-| `Dreggference.Evm.TxTreeStmt.RootEnd.Rest` | for a frame whose selected path makes a message call, whose logs are its own and those of its children; CallTree.published gives the logs of a path that makes none |
 | `Dsig.Crypto.UniformZkWholeProofHvzk.PadKernelReachesCoupling` | of the shipped claim coupling at the coins of an opening; shippedCoupling_of_eliminate takes the lifted kernel columns and their five pivots as premises, and the prover computes no rank of the coupling |
 | `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
 | `SolanaLift.Ran.Course.Careful` | of the vault program, from its code: that every invocation it comes to is laid out as careful_of_headers asks (LaidCall) and gives no executable account to be written |
