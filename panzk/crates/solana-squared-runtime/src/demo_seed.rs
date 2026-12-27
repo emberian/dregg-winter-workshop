@@ -1153,7 +1153,7 @@ impl Seeder {
         } else {
             owned.note.amount.min(min_sol)
         };
-        let rate = if side == FlowSide::Buy && !pool_env.shielded.on_l1() { crate::book::CLEARING_FEE } else { 0 };
+        let rate = if side == FlowSide::Buy { crate::book::CLEARING_FEE } else { 0 };
         let unit = collateral_per_lot.checked_add(rate).ok_or("flow lot overflow")?;
         let lot_qty = (max_spend / unit).max(1);
         let amount = lot_qty
