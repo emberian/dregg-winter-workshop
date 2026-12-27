@@ -7,9 +7,9 @@ A prover can hand the receiver a type derivation, a list of clauses, or a set of
 
 == The Calculus of Inductive Constructions and universe arithmetic <appD-cic>
 
-Lean 4's kernel implements the *Calculus of Inductive Constructions (CIC)* (`[MU21]`): a dependently typed lambda calculus in which propositions are types (`P : Prop`) and proofs are programs (`h : P`) inhabiting those types (the Curry–Howard correspondence). Checking a mathematical proof therefore reduces to running one small, deterministic *typechecker* over a proof term—no search, no heuristics, and no theorem-proving tactics appear inside the kernel.
+Lean 4's core theory is a variant of the *Calculus of Inductive Constructions (CIC)* (`[MU21]`). In this dependently typed calculus, propositions are types (`P : Prop`) and a proof is a term (`h : P`) inhabiting such a type. This is the Curry–Howard correspondence. Tactics can search for the proof. The kernel checks the resulting term against its type.
 
-Four core constructs form the expression language checked by `.zolean`'s `R_0..R_16`:
+Four ideas help us read the typing and conversion judgments checked in `.zolean`'s `R_0..R_16`.
 - *Universes (`Sort u`):* Every type itself has a type. To avoid Russell's paradox (`Type : Type` proves `False`), types sit in a stratified hierarchy: `Prop = Sort 0`, `Type 0 = Sort 1`, `Type 1 = Sort 2`, and in general `Type u = Sort (u + 1)`.
 - *Dependent products (`∀ x : A, B x` or `Π x : A, B x`):* Functions whose return type `B x` may depend on the input value `x`. When `x` does not appear in `B`, this specializes to ordinary function space `A -> B` (and logical implication).
 - *Abstraction and application:* `fun x : A => body` introduces a function; `f a` applies `f : Π x : A, B x` to `a : A`, yielding type `B[a / x]`.
@@ -19,12 +19,12 @@ Four core constructs form the expression language checked by `.zolean`'s `R_0..R
 
 A function type `Π x : A, B x` where `A : Sort u` and `B x : Sort v` lives in universe `Sort (imax u v)`, where the *impredicative maximum* operator is defined by
 $ "imax"(u, v) = cases(0 &"if" v = 0, max(u, v) &"if" v > 0). $
-Why `imax` instead of plain `max`? Suppose `P : Type 0 -> Prop` is a predicate over all types (so `A = Type 0 : Sort 2`, `v = 0`). Because `v = 0`, `imax 2 0 = 0`, keeping `∀ α : Type 0, P α` inside `Prop = Sort 0`! That impredicativity allows higher-order logic inside `Prop` while preventing larger `Type` universes from collapsing into smaller `Type` universes when `v > 0`.
+Why `imax` instead of plain `max`? Suppose `P : Type 0 -> Prop` is a predicate over small types (so `A = Type 0 : Sort 2`, `v = 0`). Because `v = 0`, `imax 2 0 = 0`, keeping `∀ α : Type 0, P α` inside `Prop = Sort 0`! That impredicativity allows higher-order logic inside `Prop` while preventing larger `Type` universes from collapsing into smaller `Type` universes when `v > 0`.
 
-For universe-polymorphic declarations the checker must decide `Level.leq u v` for all assignments. With three parameters there are eight ways to choose which parameters vanish. Within each case a normal form records a constant bound and offsets for the remaining parameters. These summaries fit in twenty six-bit lanes when both levels mention only parameters 0, 1 and 2 and each level evaluates below 64 with every parameter set to one. These are explicit hypotheses of `level_leq_iff_swar128Leq`. The implementation compares even and odd lanes separately in each of two words, using four guarded subtractions.
+For universe-polymorphic declarations the checker must decide `Level.leq u v` for all assignments. With three parameters there are eight ways to choose which parameters vanish. Within each case a normal form records a constant bound and offsets for the remaining parameters. These summaries fit in twenty six-bit lanes when both levels mention only parameters 0, 1 and 2 and each level evaluates below 64 with every parameter set to one. These are explicit hypotheses of `level_leq_iff_swar128Leq`. The comparison splits each of two words into even and odd lanes. Each of the four groups takes one guarded subtraction.
 
 #example-box("Branchless Swar128 borrow-guard comparison across packed 6-bit lanes")[
-  To see how `swarEvenLeq` compares five 6-bit lanes in one integer subtraction with zero inter-lane borrow, illustrate two even lanes packed into bits `0..5` (lane 0) and `12..17` (lane 2), with guard bits at bit `6` and bit `18` (`guardMask = 0x040040`, setting value `64` immediately above each lane):
+  To see how `swarEvenLeq` compares five 6-bit lanes in one integer subtraction with zero inter-lane borrow, illustrate two even lanes packed into bits `0..5` (lane 0) and `12..17` (lane 2), with guard bits at bit `6` and bit `18` (`guardMask = 0x040040` for just these two lanes).
   - *Passing comparison `a = [5, 10] <= b = [9, 12]` (`a = 0x00a005`, `b = 0x00c009`):*
     Setting guards gives `b | guardMask = 0x04c049`. Subtracting `a` yields lane 0 = $(64 + 9) - 5 = 68 = "0x44"$ (bit 6 stays `1`!) and lane 2 = $(64 + 12) - 10 = 66 = "0x42"$ (bit 18 stays `1`!). Masking with `guardMask` returns `0x040040 == guardMask` $->$ `true`.
   - *Failing comparison `a = [5, 14]` vs. `b = [9, 10]` (`a = 0x00e005`, `b = 0x00a009`):*
@@ -42,15 +42,15 @@ python3 scripts/check_lean_spec_lock.py --artifacts \
   PanZk.ZkLean.SemVmBookSound
 ```
 
-The gate opens the quantified binders and separates hypotheses from the conclusion. It requires a premise mentioning the designated artifact and looks for the target judgment in the conclusion. It rejects a target imported through a premise, as well as several vacuous forms such as a conclusion that repeats a premise. The checks are structural.
+The gate opens the quantified binders and separates hypotheses from the conclusion. It requires a parameter-dependent premise mentioning the designated artifact and looks for the target judgment in the conclusion. It rejects a target imported through a premise, as well as several vacuous forms such as a conclusion that repeats a premise. The checks are structural.
 
-Now read the theorem itself in `PanZk/ZkLean/ZkHolBookSound.lean`. The run starts in region zero with empty carry and succeeds in closed mode. Its premises include a committed theory, well-formed tables, and a matching goal hash. The conclusion offers three possibilities. There is a collision among the relevant hash inputs, the trace queried a leaf hashing to the empty digest, or the checker extracts a valid derivation graph and establishes the requested judgment relative to the theory axioms. A reader who searched only for the judgment name would miss both exceptional cases.
+Now read the theorem itself in `PanZk/ZkLean/ZkHolBookSound.lean`. The run starts in region zero with empty carry and succeeds in closed mode. Its premises include a committed theory tree of depth below 30, well-formed tables and a matching goal hash. The conclusion offers three possibilities. There is a collision among the relevant hash inputs, the trace queried a leaf hashing to the empty digest, or the checker extracts a valid derivation graph and establishes the requested judgment relative to the theory axioms. A reader who searched only for the judgment name would miss both exceptional cases.
 
 #example-box("Read a compiler theorem from the outside in")[
   Consider `saltedDelivery_refines` in `Dreggference/Evm/NativePayment.lean`, used to reason about the program of #link(<ch-browser>)[Chapter 19].
 
-  + Fix the component addresses and the batch flag. Assume compilation of that configuration returns the specified byte array, the call context contains those bytes and the initial machine stack is empty.
-  + The conclusion compares `Jaune.Frame.run` from program counter zero with evaluation of the source program. In `CompileSoundAux.lean`, `ExitObsEq` requires matching exit kinds and compares faults, returned or reverted bytes, or halt reasons as applicable. For successful machine exits it also compares memory, gas, return data, world, substate and trail. Frame settlement discards the machine stack.
+  + Fix the chain, component addresses and batch flag. Assume compilation of that configuration returns the specified byte array, the call context contains those bytes and the initial machine stack is empty.
+  + The conclusion compares `Jaune.Frame.run` from program counter zero with evaluation of the source program. In `CompileSoundAux.lean`, `ExitObsEq` requires matching exit kinds and compares faults, returned or reverted bytes, or halt reasons as applicable. For a return, revert or halt it also compares memory, remaining gas, state gas, return data, world, substate and trail. Frame settlement discards the machine stack.
   + Substitute the wrong verifier address in both the program and its compilation. The same theorem can still apply. The receiver must independently authenticate the intended links and code. A correct compilation can also faithfully reproduce a rejection.
 ]
 
@@ -58,16 +58,16 @@ The technical distinction matters when combining results. A proof of compilation
 
 == Strict positivity, Prop elimination, and recursor iota-reduction <appD-positivity>
 
-Adding user-defined `inductive` data types (`Nat`, `List`, `Eq`, or protocol state machines) gives CIC expressive power, yet two subtle restrictions are mandatory to keep the logic consistent. Both are enforced directly in `.zolean`'s custom-inductive regions `R_17..R_23` (Chapter 7).
+When a user declares an `inductive` type, two checks deserve special attention. Strict positivity governs the arguments to its constructors. The elimination rule governs what the recursor may compute. The Lean model and the custom-inductive regions `R_17..R_23` of Chapter 7 express these checks at different levels.
 
 === Why non-positive inductives prove `False`
 
-An inductive type `I` is *strictly positive* if every recursive mention of `I` inside the arguments of its constructors occurs only to the *right* of function arrows (never as the input domain of an arrow, such as `(I -> False) -> I`). Dropping strict positivity immediately turns the typechecker into an inconsistent system that proves `False` in six lines:
+Consider a constructor field of type `A → I`. The recursive result is allowed if the domain is free of `I`. In the single-type fragment here the same rule applies down a chain of dependent arrows, ending in a checked application of `I`. A field of type `I → False` fails this strict positivity test.
 
-#example-box("Six-line proof of False from a negative inductive type")[
+#example-box("How a negative inductive type would give a proof of False")[
   Suppose the kernel permitted the following non-positive declaration, where `Bad` sits to the *left* of an arrow inside `Bad.mk`:
   ```lean
-  inductive Bad : Prop
+  inductive Bad : Type
     | mk : (Bad → False) → Bad
 
   def selfApply (b : Bad) : False :=
@@ -75,18 +75,18 @@ An inductive type `I` is *strictly positive* if every recursive mention of `I` i
     | Bad.mk f => f b
 
   def omega : Bad := Bad.mk selfApply
-  theorem absurd : False := selfApply omega
+  theorem badFalse : False := selfApply omega
   ```
-  The actual checker rejects the declaration of `Bad`. In the hypothetical system its recursor would allow the following loop upon unfolding `absurd` and reducing the match.
-  $ "selfApply" ("Bad.mk" "selfApply") arrow.r.bar_iota "selfApply" ("Bad.mk" "selfApply") arrow.r.bar_iota dots $
-  The term reduces to itself forever (Curry's paradox, mirroring untyped lambda calculus's $Omega = (lambda x. thick x x)(lambda x. thick x x)$), inhabiting `False` with an infinite loop! That is why `.zolean` regions `R_18..R_19` (`checkStrictPosFuel`) check that every recursive occurrence of `I` lies to the right of arrows—and also block hiding `I` inside an alias definition (`Hide Bad`) or an unopened `OpaqueSubterm`.
+  The actual checker rejects the declaration of `Bad`. In the hypothetical system its recursor would allow the following loop upon unfolding `badFalse` and reducing the match.
+  $ "selfApply" ("Bad.mk" "selfApply") arrow.r "selfApply" ("Bad.mk" "selfApply") arrow.r dots $
+  Each reduction returns us to the same application. In the Lean model, `checkStrictPosFuel` rejects the negative field and the wrapper `Hide Bad`. In the book, `R_19` calls `R_18` to inspect the field. A check that a subterm is free of `I` refuses an unopened `OpaqueSubterm`.
 ]
 
 === Why multi-constructor `Prop` types cannot eliminate into `Type u`
 
-In Lean 4, `Prop` satisfies *Proof Irrelevance*: any two proofs `h1, h2 : P` of the same proposition `P : Prop` are definitionally equal (`h1 = h2`). Proof irrelevance is essential for mathematical ergonomics and lets `.zolean`'s `ProofCompiler` quotient `Prop`-irrelevant sub-DAGs to minimum cost (`quotientPropDag`). Combining proof irrelevance with unrestricted *large elimination* (pattern-matching a `Prop` value to compute a `Type 0` value such as a `Nat`), however, immediately proves `0 = 1`:
+By *proof irrelevance*, any two proofs `h1, h2 : P` of the same proposition `P : Prop` are definitionally equal. The proof compiler can reuse a cheaper proof of that proposition. Its `quotientPropDag` pass keeps the rewrite only if the new certificate checks and its cost does not increase. Now suppose we also permit unrestricted *large elimination*, matching on a proof to compute data such as a `Nat`.
 
-#example-box("Five-line proof of 0 = 1 from unrestricted Prop large elimination")[
+#example-box("How unrestricted Prop elimination would give 0 = 1")[
   Suppose `PBool : Prop` had two constructors (`ptrue` and `pfalse`) and the kernel allowed eliminating `PBool` into `Nat : Type 0`:
   ```lean
   inductive PBool : Prop | ptrue | pfalse
@@ -98,21 +98,21 @@ In Lean 4, `Prop` satisfies *Proof Irrelevance*: any two proofs `h1, h2 : P` of 
   Evaluating `toNat PBool.ptrue` gives `0` while `toNat PBool.pfalse` gives `1`, contradicting `PBool.ptrue = PBool.pfalse`!
 ]
 
-For a single inductive type in `Prop`, `smallOnlyOf` in `R_21` allows elimination into larger universes when there are no constructors, as for `False`, or one constructor whose fields are proofs or occur as result indices. `Or` has two constructors. `Exists` has one constructor whose witness can carry data outside `Prop` and does not appear as an index. Both therefore require small elimination.
+For a single inductive type in `Prop`, `smallOnlyOf` permits large elimination when the type has no constructors, as with `False`, or one constructor whose fields are proofs or appear directly as result indices. In the book, `R_23` checks the flag and `R_21` requires a motive in universe zero when the flag is set. `Or` has two constructors. `Exists` has one constructor whose witness can carry data outside `Prop` and does not appear as an index. Both therefore require small elimination.
 
 === Recursor $iota$-reduction synthesis
 
-Once an inductive type passes positivity, universe bounds, and the `Prop` elimination gate (@fig-appD-ind-gate), the kernel generates its canonical recursor `I.rec` taking `(params, motive, minors, indices, major)` together with one $iota$-reduction rule (`RecRule`) per constructor `c_j`: applying `I.rec` to a constructor application `c_j args` reduces directly to the corresponding minor premise `minor_j` applied to `args` and the recursive calls on any recursive fields (`recursorSynth_iota_sound`).
+For a block accepted by `checkCustomInductive`, `recursorSynth_iota_sound` identifies one recursor with one motive and a minor premise and reduction rule (`RecRule`) per constructor. Its arguments are the parameters, motive, minors, indices and major premise, in that order. With the right arities, a constructor in the major position selects the rule whose body applies the minor to the fields and induction hypotheses. The theorem gives raw conversion, and typed `DefEq` when the redex is typed. The book checks supplied recursor instances (@fig-appD-ind-gate).
 
 #example-box([Tracing $iota$-reduction on `Nat.rec` to compute `1 + 1 = 2`])[
-  In Lean 4's kernel, natural numbers are an inductive type with two constructors (`zero : Nat` and `succ : Nat -> Nat`), and addition is defined via the recursor `Nat.rec`:
-  - `Nat.rec m z s Nat.zero` $arrow.r.bar_iota$ `z`
-  - `Nat.rec m z s (Nat.succ k)` $arrow.r.bar_iota$ `s k (Nat.rec m z s k)`
+  Lean's `Nat` has two constructors, `zero : Nat` and `succ : Nat → Nat`. Write the motive of `Nat.rec` explicitly in the following schematic equations.
+  - `@Nat.rec m z s Nat.zero` $arrow.r.bar_iota$ `z`
+  - `@Nat.rec m z s (Nat.succ k)` $arrow.r.bar_iota$ `s k (@Nat.rec m z s k)`
 
-  Define `add a b := Nat.rec (fun _ => Nat) a (fun _ ih => Nat.succ ih) b`. Evaluating `add 1 1` (where `1 = Nat.succ Nat.zero`) fires two $iota$-reductions:
-  1. `Nat.rec ... 1 s (Nat.succ Nat.zero)` $arrow.r.bar_iota$ `Nat.succ (Nat.rec ... 1 s Nat.zero)`
+  Take `def add (a b : Nat) := Nat.rec (motive := fun _ => Nat) a (fun _ ih => Nat.succ ih) b`. Evaluating `add 1 1` (where `1 = Nat.succ Nat.zero`) fires two $iota$-reductions:
+  1. `Nat.rec ... 1 s (Nat.succ Nat.zero)` $arrow.r$ `Nat.succ (Nat.rec ... 1 s Nat.zero)`
   2. `Nat.succ (Nat.rec ... 1 s Nat.zero)` $arrow.r.bar_iota$ `Nat.succ 1 = 2`.
-  Hence `rfl : add 1 1 = 2` checks purely by $delta$-unfolding and $iota$-reduction—with zero built-in integer arithmetic axioms in the core kernel! For large 64-bit numbers, `.zolean`'s `CertCut` reflection pass (Chapter 7) accelerates these chains into single-row `R_14` steps backed by a proved equivalence theorem.
+  After unfolding `add` and applying the recursor rules and $beta$-reductions, reflexivity proves `add 1 1 = 2`. The book also has a separate rule `R_14` for addition and multiplication of `Nat` literals. It checks a typing premise and rejects results that overflow 64 bits. A `certCut` in the proof DAG instead cites a checked certificate for a closed goal.
 ]
 
 #figure(
@@ -123,22 +123,22 @@ Once an inductive type passes positivity, universe bounds, and the `Prop` elimin
     node((0, 0), fill: rgb("#eaf0f6"), inset: 5.5pt, corner-radius: 4pt, width: 102pt)[
       #set par(justify: false, leading: 0.42em)
       *1. Positivity*\
-      #text(size: 7.0pt)[`R_18..R_19`: $I$ only right\ of arrows; no aliases]
+      #text(size: 7.0pt)[`R_18`, `R_19`\ Check recursive fields]
     ],
     node((1, 0), fill: rgb("#f5f8fc"), inset: 5.5pt, corner-radius: 4pt, width: 102pt)[
       #set par(justify: false, leading: 0.42em)
-      *2. `Swar128` Levels*\
-      #text(size: 7.0pt)[`R_17`: `swar128Leq`\ across all `imax` sets]
+      *2. Universe bounds*\
+      #text(size: 7.0pt)[`R_17` packs levels\ `R_19` checks bounds]
     ],
     node((2, 0), fill: rgb("#fdf8f2"), inset: 5.5pt, corner-radius: 4pt, width: 104pt)[
       #set par(justify: false, leading: 0.42em)
-      *3. `Prop` Gate*\
-      #text(size: 7.0pt)[`R_21`: `smallOnlyOf`\ blocks `0 = 1` elim]
+      *3. `Prop` gate*\
+      #text(size: 7.0pt)[`R_23` checks the flag\ `R_21` checks the motive]
     ],
     node((3, 0), fill: rgb("#f3faf4"), inset: 5.5pt, corner-radius: 4pt, width: 102pt)[
       #set par(justify: false, leading: 0.42em)
-      *4. `I.rec` & $iota$-Rules*\
-      #text(size: 7.0pt)[`R_20, R_22..R_23`:\ emit `RecRule` + root]
+      *4. Recursor rules*\
+      #text(size: 7.0pt)[`R_20`, `R_21`\ Check minor and rule]
     ],
     edge((0, 0), (1, 0), "->"),
     edge((1, 0), (2, 0), "->"),
@@ -159,12 +159,12 @@ Once an inductive type passes positivity, universe bounds, and the `Prop` elimin
     edge((1, 0), (1, 1), "->", stroke: 0.7pt + rgb("#8a2424")),
     edge((2, 0), (2, 1), "->", stroke: 0.7pt + rgb("#8a2424")),
   ),
-  caption: [Acceptance pipeline for user-declared custom inductives in `.zolean` (`zklean_semvm.sembook` `R_17..R_23`). Each gate blocks a classical soundness paradox before synthesizing canonical recursor $iota$-reduction rules.],
+  caption: [Checks for a custom inductive in `zklean_semvm.sembook`, grouped by purpose. The field universe bound in `R_19` is waived for a result identically in `Prop`. `R_22` folds the new leaves and `R_23` binds the extended root.],
 ) <fig-appD-ind-gate>
 
 == Tseitin bitblasting and LRAT / Reverse Unit Propagation (RUP) <appD-lrat-rup>
 
-Suppose we want to prove a bitvector theorem such as `∀ x : UInt64, u64_roundtrip x` (Chapter 7). Checking all $2^(64)$ inputs is impossible, and building a raw CIC term by hand is enormous. Instead, we *bitblast* the negated property (`∃ x, ¬ u64_roundtrip x`) into a Boolean formula in Conjunctive Normal Form (CNF—a conjunction of clauses, each a disjunction of literals $x_i$ or $not x_i$) using the *Tseitin transformation*: assign one fresh Boolean variable $t_g$ to the output of every logic gate and emit 3–4 tiny clauses encoding its truth table (for example, $t = a and b$ becomes $(not t or a) and (not t or b) and (t or not a or not b)$). The resulting CNF has size linear in the circuit and is *unsatisfiable* (UNSAT) if and only if the original universal theorem holds for all $2^(64)$ inputs!
+Consider `ZkLeanBench.u64_roundtrip` (Chapter 7). It says that unpacking a `UInt64` into eight bytes and repacking gives the original word. Its negation asks for an input with at least one changed bit. We can *bitblast* that question into conjunctive normal form (CNF), a conjunction of clauses, each a disjunction of literals $x_i$ or $not x_i$. The *Tseitin transformation* names each gate output with a fresh variable and adds clauses enforcing its truth table. Asserting the output of the counterexample circuit yields a formula linear in the number of bounded-width gates. A faithful encoding has a satisfying assignment exactly when there is a counterexample among the $2^(64)$ inputs.
 
 #example-box("Tseitin bitblasting of y = (a AND b) XOR c into 7 linear CNF clauses")[
   Expanding a deep chain of `XOR` gates directly into CNF by distributivity blows up exponentially ($2^(n-1)$ clauses for an $n$-bit parity chain). Tseitin avoids blowup by introducing one helper variable $t_1$ for the `AND` gate ($t_1 <-> a and b$) and $t_2$ for the `XOR` gate ($t_2 <-> t_1 xor c$):
@@ -173,9 +173,9 @@ Suppose we want to prove a bitvector theorem such as `∀ x : UInt64, u64_roundt
   Only `7` clauses of width `<= 3` encode the entire 2-gate circuit, and asserting `y = 0` adds a single unit clause $(not t_2)$. The size bound is linear in the expanded gate circuit. The cost of producing that circuit depends on the arithmetic operation and the word width.
 ]
 
-A SAT solver can supply a certificate whose steps are checked by *Reverse Unit Propagation (RUP)*, a rule used in *LRAT* (`[HKB17]`). A new clause $C = (ell_1 or ... or ell_k)$ is *RUP-implied* by the current clause database $cal(F)$ if assuming the negation of $C$—setting $not ell_1, ..., not ell_k$ true—triggers a chain of forced *unit propagations* (clauses with all literals falsified except one, forcing that last literal true) that ends in a *conflict* (a clause with every literal falsified). Because any satisfying assignment of $cal(F)$ that falsified $C$ would trigger the exact same contradiction, $cal(F)$ entails $C$!
+A SAT solver can supply a certificate whose steps are checked by *Reverse Unit Propagation (RUP)*, a rule used in *LRAT* (`[CHH+17]`). A new clause $C = (ell_1 or ... or ell_k)$ is *RUP-implied* by the current clause database $cal(F)$ if assuming the negation of $C$—setting $not ell_1, ..., not ell_k$ true—triggers a chain of forced *unit propagations* (clauses with all literals falsified except one, forcing that last literal true) that ends in a *conflict* (a clause with every literal falsified). Because any satisfying assignment of $cal(F)$ that falsified $C$ would trigger the exact same contradiction, $cal(F)$ entails $C$!
 
-In the RUP portion of an *LRAT* certificate, each derived clause carries an explicit list of *hint clause IDs* specifying the exact order in which to inspect unit clauses—eliminating all searching and backtracking inside the checker. Once the empty clause $bot$ is derived by RUP, the original CNF is proved unsatisfiable.
+In the RUP portion of an *LRAT* certificate, each derived clause carries an explicit list of *hint clause IDs* specifying the order in which to inspect unit clauses and the final conflict clause. The checker need not search for a propagation order. Once the empty clause $bot$ is derived by RUP, the original CNF is proved unsatisfiable.
 
 #example-box("Four-clause RUP/LRAT UNSAT trace")[
   Consider the four-clause CNF database $cal(F)$ over variables $x_1, x_2, x_3$:
@@ -191,7 +191,7 @@ In the RUP portion of an *LRAT* certificate, each derived clause carries an expl
      - Inspect hint $C_4 = (not x_3)$: unit clause forces *$x_3 = "false"$*.
      - Inspect hint $C_5 = (x_3)$: falsified $->$ *Conflict!* Database $cal(F)$ is UNSAT!
 
-  Inside `.zolean`'s `R_lrat_rup` (`reflective_tactics.sembook`), each variable stores a monotonic `generation` timestamp rather than a boolean array: starting a new RUP check simply increments `gen += 1` in $O(1)$ without zeroing memory or hashing, certifying `∀ x : UInt64, u64_roundtrip x` in `0.83 s` standalone (`25.1 ms` linked `.zolean` verify).
+  In `reflective_tactics.sembook` the checker stamps each assignment with a 24-bit step ID. Each assignment cited to justify a propagation must carry the current ID. Advancing the ID in `R_4` (`lrat_rup`) avoids clearing the table. The propagation loop uses no hashes. The receipt hashes the problem. For the round trip, the linked benchmark calls `verify_conditional` and assumes the implication from the reflected predicate to the Lean goal at slot 0.
 ]
 
 #figure(
@@ -257,7 +257,7 @@ In the RUP portion of an *LRAT* certificate, each derived clause carries an expl
 
 == Exact floating-point accumulation and KKT contact complementarity <appD-numerics>
 
-For inference (Chapter 13), the receiver needs a specified rounding decision. For contact physics (Chapter 24), it needs a state satisfying fixed-point constraints. Both checks depend on the exact meaning of the represented numbers.
+In the floating-point example in Chapter 13 the receiver needs a specified rounding decision. For contact physics (Chapter 24) it needs a state satisfying fixed-point constraints. Both checks depend on the exact meaning of the represented numbers.
 
 === IEEE-754 non-associativity and the Kulisch–Ziv accumulator
 
@@ -267,14 +267,14 @@ The Rust `ExactBf16Accum` in `dreggference-node/src/verifiable_math.rs` keeps tw
 
 #example-box("Exact 640-bit Kulisch trace defeating cancellation error")[
   Revisit the catastrophic-cancellation dot product $a = [2^(66), -2^(66), 1]$, $b = [1, 1, 1]$ (where $2^(66) approx 7.38 times 10^(19)$).
-  - *IEEE-754 `BF16` left-to-right:* $(2^(66) + (-2^(66))) + 1 = 0 + 1 = 1.0$.
-  - *IEEE-754 `BF16` right-to-left:* $2^(66) + ((-2^(66)) + 1) = 2^(66) + (-2^(66)) = 0.0$ (because `1` sits `66` bits below the `8`-bit significand of $-2^(66)$ and rounds away!).
+  - *`BF16` rounded to nearest, left-to-right* $(2^(66) + (-2^(66))) + 1 = 0 + 1 = 1.0$.
+  - *`BF16` rounded to nearest, right-to-left* $2^(66) + ((-2^(66)) + 1) = 2^(66) + (-2^(66)) = 0.0$. The two leading bits are 66 places apart, so the unit rounds away at eight bits of precision.
   - *Kulisch accumulation.* The first two products set bit $266 + 66 = 332$ in the positive and negative magnitudes respectively. The third sets bit 266 of the positive magnitude. Subtraction cancels bit 332 and leaves bit 266, representing exactly one.
 ]
 
 === When can the fast path round safely?
 
-Ziv's test starts with an approximation $a$ to an exact sum $s$ and a certified bound $abs(a-s) <= e$. If the approximation is in range and the nearest rounding boundary is strictly farther away than $e$, every point in the interval rounds the same way. Otherwise the implementation needs the exact result. At a power of two even the distances on the two sides differ. The `BF16` neighbors of one are $1-2^(-8)$ and $1+2^(-7)$. The closest midpoint is therefore only $2^(-9)$ away. A symmetric margin of $2^(-8)$ would be too generous below one.
+Ziv's test starts with an approximation $a$ to an exact sum $s$ and a certified bound $abs(a-s) <= e$. If the approximation is in range and the nearest rounding boundary is strictly farther away than $e$, every point in the interval rounds the same way. Otherwise the implementation needs the exact result. At a power of two above the smallest normal the distances on the two sides differ. The `BF16` neighbors of one are $1-2^(-8)$ and $1+2^(-7)$. The closest midpoint is therefore only $2^(-9)$ away. A symmetric margin of $2^(-8)$ would be too generous below one.
 
 In `ZivCanonicalMatmul.lean`, `ziv_cross_hardware_bit_deterministic` takes *two* error bounds relative to *one* exact rational sum. It proves equality of the two canonical rounding results, including the `none` outcome on overflow. Applying this theorem to an accelerator requires establishing its bound and the correspondence of its fallback with exact arithmetic.
 
@@ -282,7 +282,7 @@ In `ZivCanonicalMatmul.lean`, `ziv_cross_hardware_bit_deterministic` takes *two*
 
 A solver proposes impulses. For each contact the certificate in `StreamingVoleAndKkt.lean` uses a normal velocity slack $g = n dot (v'_B-v'_A) + b$, with bias $b$ and wall velocity zero. The normal impulse $lambda$ must satisfy
 $ g >= 0, quad lambda >= 0, quad lambda g = 0. $
-A positive slack forces zero normal impulse. The friction cone then forces zero tangential impulse too. A positive normal impulse forces zero slack. In the one-dimensional unit step below, choosing the bias equal to the initial gap makes $g$ numerically equal to the final gap $d'$. This special choice lets us draw the two cases in distance units.
+A positive slack forces zero normal impulse. The friction cone then forces zero tangential impulse too. A positive normal impulse forces zero slack. In the one-dimensional unit step below take a unit mass, unit impulse scale, upward unit normal, zero tangential impulse and zero gravity. Setting the bias to the initial gap makes $g$ numerically equal to the final gap $d'$. This special choice lets us draw the two cases in distance units.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -332,16 +332,16 @@ A positive slack forces zero normal impulse. The friction cone then forces zero 
 
 For the approaching block at gap 2 with velocity $-5$, the impulse $3$ gives velocity $-2$ and gap zero. The block reaches the floor with a nonzero velocity. A following tick must satisfy its own constraints.
 
-The premise `KktCertValid` also checks the position update, momentum equation, signs, scales and friction bounds. For *every* pair of bodies with center difference $p$ after the tick it requires a separating vector $n$ with $norm(n)^2 <= S^2$ and $n dot p >= S(r_i+r_j)$ for positive scale $S$. Cauchy–Schwarz gives $norm(p)^2 >= (r_i+r_j)^2$. Omitting a touching pair from the contact list cannot remove this all-pairs obligation. The theorem `kkt_contact_certificate_conserves_momentum_and_nonpenetration` uses these premises to derive separation, the contact dichotomy and global momentum balance including walls and gravity.
+The premise `KktCertValid` also requires the position update and momentum equation, nonnegative radii, positive normal scale and friction denominator, and the friction bounds. For *every* pair of bodies with center difference $p$ after the tick it requires a separating vector $n$ with $norm(n)^2 <= S^2$ and $n dot p >= S(r_i+r_j)$ for positive scale $S$. Cauchy–Schwarz gives $norm(p)^2 >= (r_i+r_j)^2$. Omitting a touching pair from the contact list cannot remove this all-pairs obligation. The theorem `kkt_contact_certificate_conserves_momentum_and_nonpenetration` uses these premises to derive separation, the contact dichotomy and global momentum balance including walls and gravity.
 
 === Mapping verification and numeric foundations onto DreggOS
 
 #manual-table(
   (108pt, 146pt, 1fr),
   [*Foundational concept*], [*DreggOS module*], [*Role across the system*],
-  [CIC kernel & `imax` `Swar128`], [`zklean_semvm.sembook` (`R_0..R_24`)], [Zero-knowledge verification of Lean 4 upgrade floors, `Ratchets` certificates (`ParetoRatchetFloor`), and custom inductives (Chapters 3 & 7).],
-  [Positivity & `smallOnlyOf`], [`InductiveKernelCheck.lean`], [Blocks Curry's paradox (`Bad -> False`) and `0 = 1` large elimination in zero-rehash custom inductives (Chapter 7).],
-  [Tseitin & LRAT/RUP SAT], [`R_lrat_rup` (`reflective_tactics`)], [Zero-hash generation-stamped UNSAT checking for universal 64-bit theorems exported over `PROPV1` (Chapter 7).],
-  [Kulisch / Ziv `640`-bit accum.], [`ZivCanonicalMatmul.lean`], [Canonical rounding under certified error bounds (Chapter 13).],
+  [CIC kernel & `imax` `Swar128`], [`zklean_semvm.sembook` (`R_0..R_24`)], [Checks certificates for upgrade floors such as `ParetoRatchetFloor.Ratchets`, with separate regions for custom inductives (Chapters 3 and 7).],
+  [Positivity & `smallOnlyOf`], [`InductiveKernelCheck.lean`], [Rejects negative recursion and restricts elimination from `Prop`. The checks in `R_17..R_20` use no sponge operations (Chapter 7).],
+  [Tseitin & LRAT/RUP SAT], [`R_4` (`lrat_rup` in `reflective_tactics.sembook`)], [Checks stamped RUP steps. The round-trip example exports a proposition commitment over `PROPV1` (Chapter 7).],
+  [Kulisch / Ziv `640`-bit accum.], [`verifiable_math.rs` and `ZivCanonicalMatmul.lean`], [Rust exact fallback and Lean agreement under certified error bounds (Chapter 13).],
   [Fixed-point KKT contact], [`StreamingVoleAndKkt.lean`], [Momentum balance and pairwise separation for a valid certificate (Chapter 24).],
 )
