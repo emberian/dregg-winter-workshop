@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredFoldSound
+import PanZk.Zkvm.SolanaSquaredClosingTree
 import Dsig.Piop.MosaicGbf2Acc
 import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
@@ -77,7 +77,9 @@ theorem decidePending_spec {s out : DeferredAccState E} {p : PendingReducedFold 
   simp [decidePending, discharge_iff, h]
 
 /-- Each leaf identifies a registered key and a statement in its relation.
-There is no same-shape premise on a join. Shapes remain in execution order. -/
+There is no same-shape premise on a join. Shapes remain in execution order.
+The count check is the checked addition in `FoldPlan::then`. A wrapped count
+would not be the length of the concatenated kernel trace. -/
 inductive SpanTree (H : Comp) (Q : Asked) (inst : Dg)
     (registered : Dg → Dg → Dg → List Word → Prop) :
     List Dg → Dg → Dg → List Word → List (PendingReducedFold E) → Prop
@@ -88,6 +90,7 @@ inductive SpanTree (H : Comp) (Q : Asked) (inst : Dg)
       SpanTree H Q inst registered ls l.pre l.post l.outs lp →
       SpanTree H Q inst registered rs r.pre r.post r.outs rp →
       Kids H Q l.pre zeroAc [l,r] →
+      Closing.countsFit [l,r] = true →
       SpanTree H Q inst registered (ls ++ rs) l.pre r.post
         (endAc H zeroAc [l,r]).words (lp ++ rp ++ [p])
 
@@ -102,7 +105,7 @@ theorem spanTree_folded
     Folded H Q inst a b o ∧ ps.length + 1 = ks.length := by
   induction tree with
   | leaf h => exact ⟨.leaf (leafSound _ _ _ _ h), rfl⟩
-  | @join l r ls rs lp rp p _ _ kids left right =>
+  | @join l r ls rs lp rp p _ _ kids _ left right =>
     constructor
     · refine .fold [l,r] (by simp) kids ?_
       intro k hk
@@ -210,7 +213,75 @@ theorem span_claims_single_decision
     · contradiction
   · rw [promoted, List.length_map, size]
 
+/-! ## Closing the claims before folding
+
+A closing changes the claims output. Its statement need not be an `IsRun`
+with that shorter list. Keep the evidence for the removed claims in
+`Closing.Runs` all the way to the kernel. -/
+
+open PanZk.Zkvm.SemBookWP
+variable {Says : Dg → (Nat → Word) → Prop} {sponge : SpongeRel} {ns : List Dg}
+
+omit [CommRingOps E] [DecidableEq E] in
+theorem spanTree_runs
+    (nb : ¬ Book.Broken H Q)
+    (leaf : ∀ key u v w, registered key u v w → Closing.Runs H Q Says inst u v w)
+    (tree : SpanTree H Q inst registered ks a b o ps) :
+    Closing.Runs H Q Says inst a b o ∧ ps.length + 1 = ks.length := by
+  induction tree with
+  | leaf h => exact ⟨leaf _ _ _ _ h, rfl⟩
+  | @join l r ls rs lp rp p _ _ kids fit left right =>
+    constructor
+    · apply Closing.Runs.fold
+      refine Closing.fold_closed nb (ks := [l,r]) (by simp) kids fit ?_
+      intro k hk
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hk
+      rcases hk with rfl | rfl
+      · exact left.1.unfold
+      · exact right.1.unfold
+    · simp only [List.length_append, List.length_singleton]
+      omega
+
+/-- A span received against the empty residual claim chain settles without
+any additional claim bundle. Extraction is of the actual batch, fold and
+closing books under the same descriptor list, including all nested ledgers.
+`Says` is the relation of the registered program descriptors. -/
+theorem closed_span_settles
+    (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sponge)
+    (hns : ChainIn H Q Dg.zero ns)
+    (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
+    (extracted : ∀ key u v w, registered key u v w → Closing.Proofs H Q Says sponge ns inst u v w)
+    {cfg : Config} (bc : BookCfg H Q cfg) {n : Word} {ds es : List Crossing}
+    (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
+    (tree : SpanTree H Q inst registered ks a b
+      (n :: (Dg.zero.words ++ ((chain H (inBlocks ds)).words ++ (chain H (outBlocks es)).words))) ps)
+    {s out : DeferredAccState E} {p : PendingReducedFold E} (ok : settle ps s p = some out)
+    {before : L2State} (g : Good before) (w : StateIn H Q before) (ri : RootIn H Q before)
+    (e : rootOf H before = a) (nd : NextDeposits H Q cfg before.inbox ds) :
+    ps.length + 1 = ks.length ∧ IsFlushedAccState out ∧
+    (∀ q ∈ p :: ps, q.witness.holds ∧ q.matrix.holds) ∧
+    ∃ (acts : List (Action Unit)) (after : L2State),
+      applyAll cfg (Closing.insideBackend H Q Says inst) before acts = some after ∧
+      Good after ∧ StateIn H Q after ∧ RootIn H Q after ∧ rootOf H after = b ∧
+      acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧
+      acts.flatMap exitsOf = es.map fun x => x.pays := by
+  obtain ⟨runs, count⟩ := spanTree_runs nb
+    (fun k u v o h => Closing.tree_runs hs nb hns signed (extracted k u v o h)) tree
+  have applied := (Closing.runs_settle bc hd he runs g w ri e nd).resolve_left nb
+  unfold settle at ok
+  split at ok
+  · rename_i all
+    obtain ⟨hp, hm, flushed, _⟩ := decidePending_spec ok
+    refine ⟨count, flushed, ?_, applied⟩
+    intro q h
+    rcases List.mem_cons.mp h with rfl | h
+    · exact ⟨hp, hm⟩
+    · exact (discharge_iff _).mp (List.all_eq_true.mp all _ h)
+  · contradiction
+
 #assert_std_axioms
+  spanTree_runs
+  closed_span_settles
   span_claims_single_decision
   discharge_iff
   reducedPair_equation
