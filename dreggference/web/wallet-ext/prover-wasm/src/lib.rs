@@ -82,6 +82,8 @@ pub mod partition_key;
 #[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/partition_split.rs"]
 #[allow(dead_code)]
 pub mod partition_split;
+#[cfg(all(feature = "spends", target_arch = "wasm32"))]
+mod split_bytes;
 
 // A frozen replay is public and runs only on demand. It shares the node's
 // row decoder and ledger without putting them in the signing module.
