@@ -185,21 +185,25 @@ def interp (inv : R → R) (xs : List R) (u : R) (g : R → R) : R :=
 @[reducible] def PointsOk (inv : R → R) (xs : List R) : Prop :=
   xs.Nodup ∧ ∀ x ∈ xs, ∀ y ∈ xs, x ≠ y → mul (sub x y) (inv (sub x y)) = one
 
+omit [DecidableEq R] in
 theorem PointsOk.tail {inv : R → R} {y : R} {xs : List R} (h : PointsOk inv (y :: xs)) :
     PointsOk inv xs :=
   ⟨(List.nodup_cons.mp h.1).2, fun x hx z hz hne =>
     h.2 x (List.mem_cons_of_mem y hx) z (List.mem_cons_of_mem y hz) hne⟩
 
+omit [DecidableEq R] in
 theorem PointsOk.head_ne {inv : R → R} {y : R} {xs : List R} (h : PointsOk inv (y :: xs))
     {x : R} (hx : x ∈ xs) : x ≠ y := by
   intro e
   rw [e] at hx
   exact (List.nodup_cons.mp h.1).1 hx
 
+omit [LawfulCommRing R] in
 theorem others_cons_ne {y x : R} (xs : List R) (h : y ≠ x) :
     others (y :: xs) x = y :: others xs x :=
   List.filter_cons_of_pos (decide_eq_true h)
 
+omit [LawfulCommRing R] in
 theorem others_cons_self {y : R} {xs : List R} (h : y ∉ xs) : others (y :: xs) y = xs := by
   have h1 : others (y :: xs) y = others xs y :=
     List.filter_cons_of_neg (fun hh => (of_decide_eq_true hh) rfl)
@@ -260,6 +264,7 @@ theorem interp_shift (inv : R → R) {y : R} {xs : List R} (h : PointsOk inv (y 
   rw [hhead, zero_add, lsum_map_congr htail]
   exact lsum_map_mul_left (sub u y) (fun x => mul (lagAt inv xs u x) (g x)) xs
 
+omit [DecidableEq R] in
 theorem inv_swap (inv : R → R) {x y : R} (h1 : mul (sub x y) (inv (sub x y)) = one)
     (h2 : mul (sub y x) (inv (sub y x)) = one) : inv (sub x y) = neg (inv (sub y x)) := by
   calc inv (sub x y) = mul (inv (sub x y)) (mul (sub y x) (inv (sub y x))) := by rw [h2, mul_one]
@@ -380,6 +385,7 @@ theorem interp_horner (inv : R → R) : ∀ (cs : List R) {xs : List R}, PointsO
     rw [hone, hsh, ih1, ih2]
     field_alg
 
+omit [DecidableEq R] in
 theorem horner_zero (cs : List R) : horner cs zero = cs.headD zero := by
   cases cs with
   | nil => rfl
@@ -522,6 +528,7 @@ instance (ck : CommitKey R) (L : Nat) (Cy Cs : Anchor R) (c : R) (z rz : Nat →
 @[reducible] def KernelHit (ck : CommitKey R) (dlt : Nat → R) : Prop :=
   (∃ k, k < ck.mr ∧ dlt k ≠ zero) ∧ ∀ i, i < ck.k0 → mulVec ck.mr ck.B0 dlt i = zero
 
+omit [DecidableEq R] in
 /-- A partial made as the protocol says passes the seat's check. -/
 theorem honest_partial_passes (ck : CommitKey R) (L : Nat) (y ry sv rs : Nat → R) (c : R) :
     SeatOk ck L (anchorOf ck y ry) (anchorOf ck sv rs) c
@@ -536,6 +543,7 @@ theorem honest_partial_passes (ck : CommitKey R) (L : Nat) (y ry sv rs : Nat →
     rw [mulVec_lin]
     field_alg
 
+omit [DecidableEq R] in
 /-- **A wrong partial is named.** A partial that passes the check against the anchors of `(y, r_y)`
 and `(sv, r_s)` is `y + c sv` on its `L` coordinates, or its opening differs from the honest one by
 a `KernelHit`. -/
@@ -591,7 +599,7 @@ theorem firstBad_cons_pos {ck : CommitKey R} {L : Nat} {anch : R → Anchor R ×
     firstBad ck L anch c (p :: ps) = firstBad ck L anch c ps := by
   show (if SeatOk ck L (anch p.x).1 (anch p.x).2 c p.z p.rz then firstBad ck L anch c ps
     else some p.x) = firstBad ck L anch c ps
-  exact if_pos hp
+  exact ite_eq_left hp
 
 theorem firstBad_cons_neg {ck : CommitKey R} {L : Nat} {anch : R → Anchor R × Anchor R} {c : R}
     {p : Partial R} (ps : List (Partial R))
@@ -727,6 +735,7 @@ theorem honest_firstBad_none (ck : CommitKey R) (d : Deal R) (ry rs : R → Nat 
       (honest_partial_passes ck d.L (d.nonce x) (ry x) (d.share x) (rs x) c)).trans
       (honest_firstBad_none ck d ry rs c xs)
 
+omit [DecidableEq R] in
 theorem honest_points (d : Deal R) (ry rs : R → Nat → R) (c : R) :
     ∀ xs : List R, ((xs.map (honestPartial d ry rs c)).map fun p => p.x) = xs
   | [] => rfl
@@ -738,6 +747,7 @@ theorem honest_combine_ok (ck : CommitKey R) (d : Deal R) (ry rs : R → Nat →
     ∃ z, combine ck d.L (dealAnchors ck d ry rs) inv c (xs.map (honestPartial d ry rs c)) = .ok z :=
   ⟨_, combine_of_none (honest_firstBad_none ck d ry rs c xs)⟩
 
+omit [DecidableEq R] in
 /-- An honest partial's opening is the honest one: no `KernelHit`. -/
 theorem honest_no_hit (ck : CommitKey R) (d : Deal R) (ry rs : R → Nat → R) (c x : R) :
     ¬ KernelHit ck (fun k => sub ((honestPartial d ry rs c x).rz k)

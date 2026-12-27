@@ -667,7 +667,7 @@ theorem map_initL {β : Type} (f : Nat → β) : ∀ v : List Nat,
   | [_] => rfl
   | x :: y :: l => by
     show f x :: (initL (y :: l)).map f = (f x :: f y :: l.map f).dropLast
-    rw [List.dropLast_cons₂]
+    rw [List.dropLast_cons_cons]
     exact congrArg (List.cons (f x)) (map_initL f (y :: l))
 
 theorem psmul_replicate_zero (c : PField q) : ∀ n : Nat,
@@ -803,6 +803,7 @@ def wRowsR (c : Rq q m) (z : List (Rq q m)) :
   | row :: rows, zp :: zps, b :: bs => sub (add (dotR row z) zp) (mul c b) :: wRowsR c z rows zps bs
   | _, _, _ => []
 
+omit hq in
 theorem length_dotN (z : List (List Nat)) (hz : ∀ p ∈ z, p.length = m + 1) :
     ∀ row : List (List Nat), (dotN q m row z).length = m + 1 := by
   induction z with
