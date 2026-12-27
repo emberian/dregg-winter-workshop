@@ -4,6 +4,9 @@
 //!
 //! What a last proof's program says that it checked is written here as that program leaves it; everything else is what a holder sends.
 
+#[path = "escape_accounts/rights.rs"]
+mod rights;
+
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault as v;
 use dsig_solana_wire::claim_run::{BRIDGE, book_vk, bytes, child, dg};
@@ -59,11 +62,15 @@ fn pins() -> [u8; PINS] {
 
 /// A state with these records and no others, and what opens each.
 fn state_of(records: &[[Dg; 6]]) -> ([u8; 32], Vec<Vec<u8>>) {
+    registered_state(records, [2; 4])
+}
+
+fn registered_state(records: &[[Dg; 6]], registry: Dg) -> ([u8; 32], Vec<Vec<u8>>) {
     let leaves: Vec<_> = records.iter().map(|r| (digit(&place(&r[0]), 0), chain_from(ZERO, r))).collect();
     let up = |r: &[Dg; 6]| among(&leaves, digit(&place(&r[0]), 0));
     let a = chain_from(ZERO, &[up(&records[0]).1, [1; 4], [7, INBOX, 0, 0]]);
-    let root = *bytes(&chain_from(ZERO, &[a, [2; 4], [RESERVE, SLOT, 9, 0]]));
-    let opening = |r: &[Dg; 6]| [le(&[1, 1, 1, 1, 2, 2, 2, 2, RESERVE, 7, SLOT, 9]), le(r.as_flattened()), le(&[1]), le(up(r).0.as_flattened())].concat();
+    let root = *bytes(&chain_from(ZERO, &[a, registry, [RESERVE, SLOT, 9, 0]]));
+    let opening = |r: &[Dg; 6]| [le(&[1; 4]), le(&registry), le(&[RESERVE, 7, SLOT, 9]), le(r.as_flattened()), le(&[1]), le(up(r).0.as_flattened())].concat();
     (root, records.iter().map(opening).collect())
 }
 
@@ -79,6 +86,10 @@ struct Net {
 impl Net {
     /// A vault past its last slot, whose settled state has `records`.
     fn frozen(records: &[[Dg; 6]]) -> Self {
+        Self::at_state(state_of(records))
+    }
+
+    fn at_state((root, opened): ([u8; 32], Vec<Vec<u8>>)) -> Self {
         let mut svm = LiteSVM::new().with_feature_set(LiteSVM::mainnet_feature_set()).with_builtins().with_precompiles().with_sigverify(true);
         for (id, so) in [(VAULT_PROGRAM, "vault_node.so"), (PROGRAM, "escape_item.so")] {
             let path = format!("{}/artifacts/{so}", env!("CARGO_MANIFEST_DIR"));
@@ -88,7 +99,6 @@ impl Net {
         svm.airdrop(&payer.pubkey(), 1 << 39).unwrap();
         let me = payer.pubkey();
         let vault = Address::find_program_address(&[v::VAULT_SEED, me.as_ref(), &[0x77; 32]], &VAULT_PROGRAM).0;
-        let (root, opened) = state_of(records);
         let mut n = Net { svm, payer, vault, root, opened, salt: 0 };
         n.svm.warp_to_slot(100);
         let ix = v::encode_init_vault_v3(
