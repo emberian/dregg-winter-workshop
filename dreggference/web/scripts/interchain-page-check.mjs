@@ -2,6 +2,7 @@
 // `#/markets/interchain` in a browser, with no node behind it: both chains, recorded proof and price disclosures, both themes and a phone's width.
 //   npm run build && node scripts/interchain-page-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. $DIST is another build than dist/.
+import { recordNode } from "./demo-checks.mjs";
 import { createServer } from "node:http";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
@@ -25,7 +26,7 @@ async function chain(id) {
   const context = await browser.newContext({ viewport: { width: 1320, height: 900 }, colorScheme: "light" }), page = await context.newPage();
   page.on("console", m => { if (m.type() === "error") errors.push(`${id}: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${id}: ${e.message}`));
-  await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ error: "no node in this check" }) }));
+  await recordNode(page, origin);
   await page.goto(`${origin}/#/markets/interchain/${id}`);
   await page.waitForSelector('[data-testid="ia-hops"]');
   const snapshot = page.getByRole("region", { name: id === "base" ? "ETH on Uniswap" : "NVDA on Chainlink" });
@@ -56,7 +57,7 @@ async function chain(id) {
 }
 try {
   await Promise.all([chain("base"), chain("robinhood")]);
-  const page = await browser.newPage(); await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: '{"error":"no node"}' }));
+  const page = await browser.newPage(); await recordNode(page, origin);
   await page.goto(origin + "/#/markets/interchain");
   const prices = page.getByRole("region", { name: "Recorded prices" });
   await prices.waitFor();

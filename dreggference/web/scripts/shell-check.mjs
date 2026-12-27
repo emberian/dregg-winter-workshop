@@ -3,6 +3,7 @@
 // Run against a built site via DIST. Live instruments require real reserves and are checked by the journey scripts.
 //   npm run build && node scripts/shell-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
+import { recordNode } from "./demo-checks.mjs";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
@@ -41,12 +42,7 @@ async function open(path, scheme = "light", viewport = { width: 1320, height: 90
   const page = await context.newPage();
   page.on("console", m => { if (m.type() === "error") errors.push(`${path}: console: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${path}: page: ${e.message}`));
-  if (node) await page.routeWebSocket(/.*/, () => {});
-  await page.route(u => u.origin !== origin, r => {
-    const req = r.request(), path = new URL(req.url()).pathname;
-    const answer = node ? { ok: node(path, req.postData()) } : { error: "no node in this check" };
-    return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(answer) });
-  });
+  await recordNode(page, origin, node);
   page.setDefaultTimeout(6000);
   await page.goto(origin + path);
   await page.waitForSelector("header.top nav a");

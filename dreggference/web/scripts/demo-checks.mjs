@@ -59,6 +59,19 @@ export async function getJson(url, init) {
   return body.ok ?? body.result ?? body;
 }
 
+/** Exercise a page built for either a standalone node or a front with
+ * its node mounted at /node. Let the server handle the actual assets. */
+export async function recordNode(page, origin, answer) {
+  await page.routeWebSocket(/.*/, () => {});
+  await page.route(url => url.origin !== origin || url.pathname === "/networks" || url.pathname.startsWith("/node/"), route => {
+    const request = route.request(), url = new URL(request.url());
+    const path = url.origin === origin ? url.pathname.slice("/node".length) : url.pathname;
+    const body = url.origin === origin && url.pathname === "/networks" ? { ok: [] }
+      : answer ? { ok: answer(path, request.postData()) } : { error: "no node in this check" };
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+}
+
 // A page asks its server for the site's networks, and a node at an address of this machine whether it is a relay gateway.
 // A node or a front that is neither says 404, and Chromium writes each such answer to the console as well.
 export function optionalLook(url) {

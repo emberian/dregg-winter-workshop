@@ -9,7 +9,7 @@ import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
 import { flowQuote, flowLimit } from "../src/flow-order.ts";
 import { units } from "../wallet-ext/src/wire.ts";
-import { DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+import { recordNode, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
 
 test("wallet approval matches the minimum and asset and note amounts retain base units", () => {
   const review = "Submit a shielded flow order\nGives at most\n0.005 SOL, of a shielded note\nFor at least\n1038090 base units of asset 7 where it is filled whole";
@@ -172,4 +172,19 @@ test("local proof launch uses the bundled verifier and respects an explicit pin"
   assert.throws(() => localProofEnv(vault, { DSIG_SOLANA_SBF_SO: pinned }), /DSIG_SOLANA_SBF_SO/);
   writeFileSync(pinned, "selected");
   assert.equal(localProofEnv(vault, { DSIG_SOLANA_SBF_SO: pinned }).DSIG_SOLANA_SBF_SO, pinned);
+});
+
+test("the recording node sees mounted and standalone requests, never the page assets", async () => {
+  const origin = "http://localhost:4000", calls = [];
+  let matches, reply;
+  await recordNode({ routeWebSocket() {}, route(m, r) { matches = m; reply = r; } }, origin,
+    (path, body) => { calls.push([path, body]); return 7; });
+  const ask = url => {
+    assert.ok(matches(new URL(url)));
+    return reply({ request: () => ({ url: () => url, postData: () => "draft" }), fulfill: r => JSON.parse(r.body) });
+  };
+  for (const asset of ["/", "/assets/prover.wasm", "/node.js", "/studio/abc"]) assert.ok(!matches(new URL(origin + asset)));
+  assert.deepEqual(ask(origin + "/networks"), { ok: [] });
+  for (const url of [origin + "/node/submit?q=1", "http://localhost:18902/submit"]) assert.deepEqual(ask(url), { ok: 7 });
+  assert.deepEqual(calls, [["/submit", "draft"], ["/submit", "draft"]]);
 });
