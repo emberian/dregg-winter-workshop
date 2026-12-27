@@ -83,8 +83,8 @@ use panzk_zkvm::solana_squared::step::fold::{Child, Told};
 use panzk_zkvm::solana_squared::step::{Root, narrow};
 use panzk_zkvm::solana_squared::Account;
 
-/// Keep proof traffic below half a public part. Always allow a pair to try
-/// the draft's hard byte bound, since a single order cannot open. After a
+/// Keep proof traffic below half a public part. Always allow a private crowd
+/// (`LEAST_PRIVATE_ORDERS`) to try the draft's hard byte bound. After a
 /// block of this node with orders lost its number to another (the members read
 /// every proof before they vote), halve the number that it had. Recover only
 /// when one with orders is locked.
@@ -5239,16 +5239,16 @@ mod apart {
     #[test]
     fn flow_limit_tracks_attempted_orders_and_ignores_other_batches() {
         let mut limit = super::FlowLimit::FULL;
-        for (attempt, expected) in [(8, 4), (4, 2), (2, 2), (0, 2)] {
+        for (attempt, expected) in [(8, 4), (4, 3), (2, 3), (0, 3)] {
             limit.missed(attempt);
             assert_eq!(limit.0, expected);
             limit.locked(0);
             assert_eq!(limit.0, expected);
         }
         limit.locked(2);
-        assert_eq!(limit.0, 4);
+        assert_eq!(limit.0, 6);
         limit.locked(4);
-        assert_eq!(limit.0, 8);
+        assert_eq!(limit.0, 12);
     }
 
     #[test]
