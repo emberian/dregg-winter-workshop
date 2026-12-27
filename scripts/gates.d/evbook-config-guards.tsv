@@ -1,0 +1,1 @@
+evbook-guards	solana-squared-runtime	test:evbook_config_guards	-	e24a_e24b_chain_of_requires_root_and_matching_tree_digest e24c_chain_of_requires_sparse_evidence_key	light	-	--exact --test-threads=1
