@@ -2420,7 +2420,9 @@ pub(crate) struct Work {
     batches: evm_vk_account::BatchMemo,
     history: DraftHistory,
     pub(crate) batch: Batch,
-    proofs: Vec<Proof>,
+    /// What shows each claim of `batch`, in their order. A place is empty where the proof is its maker's alone and this node makes the batch again without it: a pool's or a book's of the orders it took.
+    /// So the maker and the members have as many places, and whatever is a function of them is the same at both.
+    proofs: Vec<Option<Proof>>,
     pub(crate) state: DeskState,
     /// The accounts that went home, as they left.
     gone: Vec<([u8; 32], Held)>,
@@ -2697,6 +2699,11 @@ impl Work {
     }
 
     pub(crate) fn run(&mut self, t: &Transaction, proofs: Vec<Proof>) -> Result<(), String> {
+        self.run_shown(t, proofs.into_iter().map(Some).collect())
+    }
+
+    /// The same, where a proof is its maker's alone: whoever makes the batch without it leaves its place empty ([`Work::proofs`]).
+    pub(crate) fn run_shown(&mut self, t: &Transaction, proofs: Vec<Option<Proof>>) -> Result<(), String> {
         if self.unsigned.is_none() {
             self.unsigned = self.not_signed(t);
         }
@@ -2747,7 +2754,7 @@ impl Work {
         let (mut before, mut aside, mut legs) = (Vec::new(), Aside::default(), vec![]);
         if let Some((leg, shown, brought)) = below {
             (legs, aside.brought) = (vec![leg], brought);
-            self.proofs.push(shown);
+            self.proofs.push(Some(shown));
         }
         for k in ledger_accounts(chain, message, &legs.iter().map(|g| wide(&g.key)).collect::<Vec<_>>())? {
             let mut a = self.state.image(self.batch.ledger(), &k)?;
@@ -2760,7 +2767,7 @@ impl Work {
         }
         let (t, proof, did) = solana_run(chain, message.to_vec(), signatures, before, &aside, legs)?;
         enter(&mut self.batch, &t).map_err(why)?;
-        self.proofs.push(proof);
+        self.proofs.push(Some(proof));
         for a in did.after {
             match did.marks.get(&a.pubkey) {
                 Some(mark) => self.update_svm(a.pubkey, Some(Held { owner: a.owner, data: a.data, mark: *mark })),
@@ -2805,7 +2812,7 @@ impl Work {
                 if let Err(e) = tried(env, self, run) {
                     let p = self.stays_out(env, &to, d.amount, brings).ok_or_else(|| format!("entry {index} runs on L1 and not here: {e}"))?;
                     self.batch.bounce(to, d.amount, back, d.what).map_err(why)?;
-                    self.proofs.push(Proof::Stuck(Box::new(p)));
+                    self.proofs.push(Some(Proof::Stuck(Box::new(p))));
                 }
             }
             ACCOUNT => {
@@ -2816,7 +2823,7 @@ impl Work {
                     Err(StepError::Place) => {
                         let p = taken(self.batch.ledger(), &to, d.amount, &d.what).ok_or("a place that is taken by nothing")?;
                         self.batch.send_back(to, d.amount, back, d.what).map_err(why)?;
-                        self.proofs.push(Proof::Stuck(Box::new(p)));
+                        self.proofs.push(Some(Proof::Stuck(Box::new(p))));
                     }
                     Err(e) => return Err(why(e)),
                 }
@@ -3255,7 +3262,7 @@ impl Work {
                 let (vk, floor) = (vk_of(&desc), short(floor));
                 self.register(vk);
                 let key = self.batch.create(vk, Some(floor), short(&vault::commitment(0)), 0).map_err(why)?;
-                self.proofs.push(Proof::Floor { desc, admission: Some((statement_words.clone(), unhex("zolean_cert_hex", zolean_cert_hex)?)) });
+                self.proofs.push(Some(Proof::Floor { desc, admission: Some((statement_words.clone(), unhex("zolean_cert_hex", zolean_cert_hex)?)) }));
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::TreasuryPay { address_hex, payouts, vault_proof_wire_hex, .. } => {
@@ -3286,13 +3293,13 @@ impl Work {
                 let floor = vk_account(self.batch.ledger(), &key)?.floor.is_some();
                 self.register(vk);
                 self.batch.upgrade(key, vk, Auth::Claimed).map_err(why)?;
-                self.proofs.push(Proof::Signed { desc: now, signature: decode_hex_exact("consent_signature_hex", consent_signature_hex)? });
+                self.proofs.push(Some(Proof::Signed { desc: now, signature: decode_hex_exact("consent_signature_hex", consent_signature_hex)? }));
                 if floor {
                     if let VkDesc::Vault { floor, circuit, .. } = &next {
                         self.state.admitted.insert((*floor, *circuit));
                     }
                     let cert = zolean_cert_hex.as_deref().map(|c| unhex("zolean_cert_hex", c)).transpose()?;
-                    self.proofs.push(Proof::Floor { desc: next, admission: statement_words.clone().zip(cert) });
+                    self.proofs.push(Some(Proof::Floor { desc: next, admission: statement_words.clone().zip(cert) }));
                 }
                 none
             }
@@ -3303,7 +3310,7 @@ impl Work {
                 self.register(vk);
                 let key = self.batch.create(vk, Some(short(&first.terms.floor_digest())), short(&held.commitment()), 0).map_err(why)?;
                 self.state.cells.insert(key, Evolving { terms: first.terms.clone(), held, state: (first.terms.store == agile::Store::Opened).then(|| first.state.clone()) });
-                self.proofs.push(Proof::AgileFirst(Box::new(first)));
+                self.proofs.push(Some(Proof::AgileFirst(Box::new(first))));
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::AgileMove { address_hex, salt, move_hex, shown_hex, exits, fee, other, other_new_commitment, auth_hex, signer_pubkey_hex } => {
@@ -3350,7 +3357,7 @@ impl Work {
                 let vk = vk_of(&desc);
                 self.register(vk);
                 let key = self.batch.create(vk, Some(floor), short(&first.commitment()), 0).map_err(why)?;
-                self.proofs.push(Proof::Floor { desc, admission: Some((statement_words.clone(), unhex("zolean_cert_hex", zolean_cert_hex)?)) });
+                self.proofs.push(Some(Proof::Floor { desc, admission: Some((statement_words.clone(), unhex("zolean_cert_hex", zolean_cert_hex)?)) }));
                 self.state.contracts.insert(key, (terms, first));
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
@@ -3398,7 +3405,7 @@ impl Work {
                 let vk = vk_of(&desc);
                 self.register(vk);
                 let key = self.batch.create(vk, Some(floor), short(&first.commitment(&terms)?), 0).map_err(why)?;
-                self.proofs.push(Proof::Floor { desc, admission: None });
+                self.proofs.push(Some(Proof::Floor { desc, admission: None }));
                 self.state.kernel_contracts.insert(key, (terms, first));
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
@@ -3593,7 +3600,7 @@ impl Work {
                 let vk = vk_of(&desc);
                 self.register(vk);
                 let key = self.batch.create(vk, Some(floor), short(&first.commitment()), *number).map_err(why)?;
-                self.proofs.push(Proof::Floor { desc, admission: None });
+                self.proofs.push(Some(Proof::Floor { desc, admission: None }));
                 self.state.agents.insert(key, AgentKept { terms, agent: first, draw: None, last: None });
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
@@ -3660,14 +3667,19 @@ impl Work {
             let f = orders::Filled { commitment, paid: *paid, slot: self.slot(), ..a.order.clone() };
             legs.push(StepLeg { key: f.key, commitment, moves: f.order.moves(*paid).ok_or("an amount")?, auth: Auth::Claimed });
             fee = fee.checked_add(f.order.fee).ok_or("an amount")?;
-            proofs.push(Proof::Ordered(Box::new(f)));
+            proofs.push(Some(Proof::Ordered(Box::new(f))));
         }
         legs.push(StepLeg { key: p.at, commitment: o.after.commitment(), moves: Moves { lamports: o.gained[0], asset: p.key.asset, amount: o.gained[1] }, auth: Auth::Claimed });
-        proofs.extend(shown);
+        proofs.push(shown);
         self.state.proved_pool = Some(o.after);
-        self.run(&Transaction { salt: [self.state.seq, PROVED_SALT, 0, 0], legs, fee, ..Transaction::default() }, proofs)?;
+        self.run_shown(&Transaction { salt: [self.state.seq, PROVED_SALT, 0, 0], legs, fee, ..Transaction::default() }, proofs)?;
         self.fits(env)?;
         Ok(o.paid)
+    }
+
+    /// What shows each claim, by its place.
+    fn shown(&self) -> Vec<Option<&Proof>> {
+        self.proofs.iter().map(Option::as_ref).collect()
     }
 
     /// Whether one proof takes this batch, with what it leaves of its names at its end.
@@ -3676,9 +3688,14 @@ impl Work {
             // Retain the measurement before the temporary seal. The next
             // action then extends this prefix even when names are present.
             if env.venues {
-                let direct = self.proofs.iter().any(|p| matches!(p, Proof::Mosaic(_)));
-                let recursive = self.proofs.iter().any(crate::core::is_taken_in);
-                if (direct && recursive) || (!recursive && !mosaic::fits(&self.proofs)) {
+                let shown = self.shown();
+                // A claim without a place, or a place without a claim, would come out where the batch is made for good, and that is after its lock.
+                if shown.len() != self.batch.claims().len() {
+                    return Err("a claim that nothing in the batch shows".into());
+                }
+                let direct = shown.iter().flatten().any(|p| matches!(p, Proof::Mosaic(_)));
+                let recursive = shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
+                if (direct && recursive) || (!recursive && !mosaic::fits(&shown)) {
                     return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
                 }
             }
@@ -3980,10 +3997,12 @@ impl Work {
             return Err(format!("a prover takes its proof in, and the fee for that is {} lamports: it offers {}", below::PROOF_FEE, s.fee));
         }
         // Each is a proof more to be made before L1 has the batch.
-        if self.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count() >= below::MOST_INSIDE {
+        if self.proofs.iter().flatten().filter(|p| matches!(p, Proof::Child(_))).count() >= below::MOST_INSIDE {
             return Err(format!("{NO_ROOM} for a ledger inside: send it for the next"));
         }
-        s.run(&env.of, env.code_below()?, &mut self.batch, &mut self.proofs, &mut self.state.below)?;
+        let mut shown = vec![];
+        s.run(&env.of, env.code_below()?, &mut self.batch, &mut shown, &mut self.state.below)?;
+        self.proofs.extend(shown.into_iter().map(Some));
         let kept = &self.state.below[&s.account];
         Ok(json!({ "batches": dec(kept.batches), "commitment": hex::encode(wide(&kept.ledger.root())) }))
     }
@@ -4925,7 +4944,7 @@ impl Draft {
         let asset = p.shielded.asset;
         let salt = [self.w.state.seq, FLOW_SALT, 0, 0];
         let mut legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed)];
-        let mut proofs = vec![Proof::Shielded(Box::new(m.leg))];
+        let mut proofs = vec![Some(Proof::Shielded(Box::new(m.leg)))];
         let mut tx_fee = 0u64;
         if let Some(ask) = ask {
             if let FlowWay::Venue(home) = way {
@@ -4937,7 +4956,7 @@ impl Draft {
                 let (lamports, tokens) = if ask.sell { (-signed(fill.paid)?, signed(fill.gave)?) } else { (signed(fill.gave)?, -signed(fill.paid)?) };
                 legs.push(leg(home, short(&fill.after.commitment()), lamports, (asset, tokens), Auth::Claimed));
                 let action = AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() };
-                proofs.push(Proof::AutopoieticVenue(Box::new(AutopoieticLeg { key: open.key.clone(), before: open.before.clone(), action })));
+                proofs.push(Some(Proof::AutopoieticVenue(Box::new(AutopoieticLeg { key: open.key.clone(), before: open.before.clone(), action }))));
                 venues.insert(home, Arc::new(AutopoieticLeg { key: open.key.clone(), before: fill.after, action: AutopoieticMove::TickGauge }));
                 tx_fee = ask.amount - fill.gave;
                 (fees.venue, fees.venue_fee, fees.venue_back) = (Some(hex::encode(address_of(&home))), fill.fee, fill.back);
@@ -4951,7 +4970,7 @@ impl Draft {
                     (signed(ask.amount - surplus_fee)?, -signed(paid_dl)?)
                 };
                 legs.push(leg(me.dark_ladder, short(&vault_commitment(&after_dl)), dl_lamports, (asset, dl_tokens), Auth::Claimed));
-                proofs.push(Proof::DarkLadder(Box::new(dl_leg)));
+                proofs.push(Some(Proof::DarkLadder(Box::new(dl_leg))));
                 markets_state.dark_ladder = after_dl;
                 markets_state.dark_ladder_last = Some((self.w.state.seq, dl_res));
                 tx_fee = surplus_fee;
@@ -4959,9 +4978,10 @@ impl Draft {
                 let o = if prove {
                     let seed = env.seed(b"flow pool", &[&self.w.state.ledger.commitment(), &self.w.state.seq.to_le_bytes()]);
                     let (o, l) = fission::prove(&p.amm, &pool, &[ask], env.profile(), seed).map_err(why)?;
-                    proofs.push(Proof::FissionedPool(Box::new(l)));
+                    proofs.push(Some(Proof::FissionedPool(Box::new(l))));
                     o
                 } else {
+                    proofs.push(None);
                     fission::run(&p.amm, &pool, &[ask]).map_err(why)?.0
                 };
                 legs.push(leg(p.pool, o.after.commitment(), o.gained[0], (asset, o.gained[1]), Auth::Claimed));
@@ -5002,7 +5022,7 @@ impl Draft {
         }
         self.w.notes_made(env, m.after, cms, records, clean);
         self.w.spent(&p.shielded, nfs);
-        self.w.run(&Transaction { salt, legs, fee: tx_fee, ..Transaction::default() }, proofs)?;
+        self.w.run_shown(&Transaction { salt, legs, fee: tx_fee, ..Transaction::default() }, proofs)?;
         self.flow_paid = made_here;
         Ok(Some((clear, fees)))
     }
@@ -5122,16 +5142,16 @@ impl Draft {
         let mut proofs = Vec::new();
         let mut fee = 0u64;
         legs.push(leg(p.pool, o.after.commitment(), o.gained[0], (asset, o.gained[1]), Auth::Claimed));
-        proofs.extend(pool_proof.map(|l| Proof::FissionedPool(Box::new(l))));
+        proofs.push(pool_proof.map(|l| Proof::FissionedPool(Box::new(l))));
         for (t, paid) in self.trades.iter().zip(&o.paid) {
             let m = t.order.moves(*paid).ok_or("an amount")?;
             let com = narrow(&vk_account(w.batch.ledger(), &t.owner)?.commitment).ok_or("a commitment")?;
             legs.push(leg(t.owner, com, m[0], (asset, m[1]), Auth::Claimed));
-            proofs.push(Proof::Filled(Box::new(Filled { signer: t.signer, order: t.order, signature: t.signature, paid: *paid })));
+            proofs.push(Some(Proof::Filled(Box::new(Filled { signer: t.signer, order: t.order, signature: t.signature, paid: *paid }))));
             fee = fee.checked_add(t.order.fee).ok_or("an amount")?;
         }
         w.state.pool = Some(o.after);
-        w.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)
+        w.run_shown(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)
     }
 
     /// The trades of one-time keys with their pool, a transaction. What fails here is nobody else's.
@@ -5374,10 +5394,12 @@ fn tried_with<R, T: Clone>(
         if alone.batch.exits().iter().any(|x| x.to == key_of(&env.instance)) {
             return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
         }
-        env.shows(alone.batch.claims(), &alone.proofs)?;
+        // An action by itself brings all of its proofs: what a maker's alone can show is made where the batch is.
+        let shown = std::mem::take(&mut alone.proofs).into_iter().collect::<Option<Vec<_>>>().ok_or("an action that leaves a claim to its maker")?;
+        env.shows(alone.batch.claims(), &shown)?;
         alone.state.shown_to(env);
         alone.batch.run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
-        all_shown(env, alone.batch.claims(), &alone.proofs, Some(&alone.batches))
+        all_shown(env, alone.batch.claims(), &shown, Some(&alone.batches))
     });
     let good = if env.is_told() {
         Ok(())
@@ -5456,6 +5478,7 @@ pub struct Assembled {
     pub tape: ProvingTape,
     pub data: Vec<u8>,
     pub availability: Availability,
+    /// What shows the claims. All of them at the maker of the batch; a member lacks those that are the maker's alone.
     pub proofs: Vec<Proof>,
     pub deposits: Vec<Deposit>,
     pub exits: Vec<Exit>,
@@ -5985,9 +6008,11 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;
     // The recovery readers locate names and account images from the end.
     // Keep those trailers last. Recursive jobs use the ordinary step tape.
-    if env.venues && !proofs.iter().any(crate::core::is_taken_in) {
-        mosaic::attach(&mut tape, &proofs)?;
+    let shown: Vec<_> = proofs.iter().map(Option::as_ref).collect();
+    if env.venues && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
+        mosaic::attach(&mut tape, &shown)?;
     }
+    let proofs = proofs.into_iter().flatten().collect();
     history.finish(&mut state);
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
     tape.far.extend(book.published());

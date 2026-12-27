@@ -24,7 +24,7 @@ fn staged_work_matches_clone_and_discard_across_rejections() {
         w.history.clone().finish(&mut state);
         state.to_bytes()
     };
-    let proof_bytes = |w: &Work| w.proofs.iter().map(|p| crate::wire::encode_claim_proof(p).unwrap()).collect::<Vec<_>>();
+    let proof_bytes = |w: &Work| w.proofs.iter().flatten().map(|p| crate::wire::encode_claim_proof(p).unwrap()).collect::<Vec<_>>();
 
     // A second transaction with salt 1 fails at the done-tree write. Salt 2 is refused
     // by the recorded room check, then retried. It must still have its place and nonce.

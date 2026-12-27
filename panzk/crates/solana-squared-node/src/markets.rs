@@ -1720,7 +1720,7 @@ pub(crate) fn trade(env: &Env, w: &mut Work, venue: Root, trades: &[Trade], prov
         (b.book.commitment(), o.gained, o.answers, l.map(|l| Proof::FissionedOrderbook(Box::new(l))), took)
     };
     let mut legs = vec![leg(venue, commitment, gained[0], (e.asset, gained[1]), Auth::Claimed)];
-    let (mut proofs, mut fee, mut told): (Vec<Proof>, u64, Vec<_>) = (proof.into_iter().collect(), 0, vec![]);
+    let (mut proofs, mut fee, mut told) = (vec![proof], 0u64, vec![]);
     for (t, a) in trades.iter().zip(answers) {
         let com = narrow(&vk_account(w.batch.ledger(), &t.owner)?.commitment).ok_or("a commitment")?;
         let (moved, pays, proof, say) = match (&t.what, a) {
@@ -1740,14 +1740,14 @@ pub(crate) fn trade(env: &Env, w: &mut Work, venue: Root, trades: &[Trade], prov
         };
         let moved = moved.ok_or("an amount")?;
         legs.push(leg(t.owner, com, moved[0], (e.asset, moved[1]), Auth::Claimed));
-        proofs.push(proof);
+        proofs.push(Some(proof));
         fee = fee.checked_add(pays).ok_or("an amount")?;
         told.push((t.item, say));
     }
     let salt = [w.state.seq, VENUE_SALT, venue[0], venue[1]];
     m.books.retain(|k, b| *k == e.book || b.book.slots != Orderbook::EMPTY.slots);
     w.state.markets = Some(m);
-    w.run(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
+    w.run_shown(&Transaction { salt, legs, fee, ..Transaction::default() }, proofs)?;
     Ok(told)
 }
 

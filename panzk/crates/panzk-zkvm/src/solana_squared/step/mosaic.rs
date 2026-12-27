@@ -436,11 +436,11 @@ pub fn has_walk(published: &[u8]) -> bool {
 
 /// The step and the venue book have different numbers of regions. Limit the
 /// step prefix independently, then account for the appended walk.
-pub fn fits(proofs: &[Proof]) -> bool {
+pub fn fits(shown: &[Option<&Proof>]) -> bool {
     let mut used = [false; VENUES.len()];
     let mut left = 0;
-    for p in proofs {
-        if let Proof::Mosaic(t) = p {
+    for p in shown {
+        if let Some(Proof::Mosaic(t)) = p {
             let Some(slot) = used.get_mut(t.venue as usize) else { return false };
             if std::mem::replace(slot, true) { return false; }
         } else {
@@ -452,18 +452,23 @@ pub fn fits(proofs: &[Proof]) -> bool {
 
 /// Advice follows the step's existing far blocks. No address in the published
 /// step changes. Header cell 9 points to the same ordered walk on every peer.
-pub fn attach(t: &mut ProvingTape, proofs: &[Proof]) -> Result<(), String> {
-    if proofs.len() != t.claims.len() || !fits(proofs) {
+///
+/// `shown` has a place for every claim, in their order. A place is empty where
+/// whoever makes the batch again has no proof: a pool's is its maker's alone.
+/// The walk keeps such a claim for the vault, as it does one with its proof,
+/// so the maker and the members publish the same words.
+pub fn attach(t: &mut ProvingTape, shown: &[Option<&Proof>]) -> Result<(), String> {
+    if shown.len() != t.claims.len() || !fits(shown) {
         return Err("venue witnesses do not fit the batch".into());
     }
-    walk(t, proofs)
+    walk(t, shown)
 }
 
-fn walk(t: &mut ProvingTape, proofs: &[Proof]) -> Result<(), String> {
+fn walk(t: &mut ProvingTape, shown: &[Option<&Proof>]) -> Result<(), String> {
     let mut words = Vec::new();
     for (i, c) in t.claims.iter().enumerate() {
         let digest = c.digest(&t.inst).ok_or("claim without a digest")?;
-        if let Some(Proof::Mosaic(v)) = proofs.get(i) {
+        if let Some(Some(Proof::Mosaic(v))) = shown.get(i) {
             v.check_node(c)?;
             words.extend([TAKE, 0, 0, 0]);
             words.extend(digest);
@@ -707,8 +712,8 @@ mod tests {
             let (batch, _) = make_batch(t);
             let mut tape = batch.proving_tape();
             let proof = Proof::Mosaic(Box::new(v));
-            assert!(!fits(&[proof.clone(), proof.clone()]));
-            attach(&mut tape, &[proof]).unwrap();
+            assert!(!fits(&[Some(&proof), Some(&proof)]));
+            attach(&mut tape, &[Some(&proof)]).unwrap();
             assert_eq!(tape.run().unwrap().statement.settled_root, tape.post);
             let run = |words| execute(program, &tape.inst, tape.pre, words);
             let arena = tape.arena();

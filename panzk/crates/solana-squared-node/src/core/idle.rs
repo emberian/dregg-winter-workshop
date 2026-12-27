@@ -94,7 +94,7 @@ fn together(c: &Common, b: &Batches, first: u64, last: u64) -> Option<String> {
         return None;
     }
     if c.env.venues {
-        mosaic::attach(&mut tape, &b[&last].a.proofs).ok()?;
+        mosaic::attach(&mut tape, &b[&last].a.proofs.iter().map(Some).collect::<Vec<_>>()).ok()?;
     }
     Some(hex::encode(wire::encode_proving_tape(&tape)))
 }
