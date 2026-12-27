@@ -304,5 +304,7 @@ from the checked receipt. The vault advanced from batch 0 to 1, consumed one rec
 The test rejected a changed data root, a damaged proof, a change to each of the 32 statement words and a replay.
 It exercised no exit, payout or handover.
 
-These results cover the stated test versions. They establish no live settlement.
+These results cover the stated test versions.
+
+**Settlement by a running network.** On 27 December 2026 a local network of nine processes settled a batch that its committee had approved, and its exit was claimed. The chain was LiteSVM. [Every transaction, and what the theorem assumes of it](last-proof-settled-batch.md).
 The three-call run above predates the change in `b7ac619679` to two calls for [`plan18`](../../solana-lift/lean/SolanaLift/LastProof/Plan.lean).

@@ -178,7 +178,9 @@ The staging script does all of this in the units `ssqnew-watch` and `solana2-wat
 
 ## What it costs
 
-Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent.
+**A batch costs 2.46 million units in 64 transactions, and 320,000 lamports of fees, in a vault [beside a verifier](architecture.md#two-kinds-of-vault).** Measured on 27 December 2026, on one batch of a local network whose chain was LiteSVM. [Every transaction of it](../mainnet-evaluation/last-proof-settled-batch.md), with what is proved and what is assumed.
+
+A vault that checks proofs itself, as public Devnet's does and as `keygen` makes by default, costs more. Measured on Devnet on 2026-12-23, at 2,575 lamports a byte of rent:
 
 | | |
 |---|---|

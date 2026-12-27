@@ -42,8 +42,6 @@ FIGURES = [
     ("docs/guide/monitoring.md", r"million units, ([\d,]+) lamports,", "fees", 0.05),
     ("docs/guide/monitoring.md", r"The program, ([\d,]+) bytes", "program_bytes", 0),
     ("docs/guide/monitoring.md", r"first \d+ batches \(`(\w+)`\)", "vault", None),
-    ("docs/guide/architecture.md", r"\[([\d.]+) million units in \d+ transactions\]", "million_units", 0.02),
-    ("docs/guide/architecture.md", r"million units in (\d+) transactions\]", "transactions", 0.05),
     ("docs/manual/ch08-ledger-and-private-value.typ", r"some (\d+) transactions", "transactions", 0.05),
     ("docs/manual/ch08-ledger-and-private-value.typ", r"\[([\d.]+) million on Devnet", "million_units", 0.02),
     ("docs/manual/ch22-operations.typ", r"about ([\d,]+) lamports on Devnet", "fees", 0.05),

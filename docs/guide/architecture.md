@@ -31,11 +31,11 @@ Two programs can settle a proof. Which one a network uses also determines what c
 |---|---|---|
 | Made with | `keygen` by default, or `--vault checks` in the staging script | `--execution l1-proof` with the digests of the circuits, or `--vault custody` in the staging script |
 | Program | `solana_squared_sbf.so`, in Rust | `vault_node.so`, seven instructions written in Lean, with `last_proof.so`, `stake.so`, `trampoline.so` and, unless its operator names another circuit for the way out, `escape_item.so` |
-| Which networks | Local proof networks by default, public Devnet and the network of several producers that takes its place | None yet. No job emits the verifier of a network's batches |
+| Which networks | Local proof networks by default, public Devnet and the network of several producers that takes its place | No public one. A local network [has settled a batch](../mainnet-evaluation/last-proof-settled-batch.md) |
 | Solana checks | The proof of the whole batch, the queue, the totals and the quorum's signatures | A receipt of the verifier for a proof of the whole batch, the queue and the totals |
 | A dishonest quorum can | Stop or delay batches or withhold data. It cannot settle a false state | The same |
 | Without the quorum | **Nothing settles** | After the force window anybody may settle a proved batch that takes in the queue |
-| Cost of a batch on Solana | [59.1 million units in 134 transactions](monitoring.md#what-it-costs) on Devnet. [Batches that wait](provers.md#when-more-batches-come-than-solana-takes-one-by-one) share one proof | [The last proof](#the-last-proof) |
+| Cost of a batch on Solana | [Some 24 times as much](monitoring.md#what-it-costs) on Devnet. [Batches that wait](provers.md#when-more-batches-come-than-solana-takes-one-by-one) share one proof | [2.46 million units in 64 transactions](../mainnet-evaluation/last-proof-settled-batch.md), on a local chain |
 | Accounts | Public accounts under one-time and Ed25519 keys, a shielded pool, takers' orders at the pools and the house's book, ledgers inside. No Solana programs, agents or contracts | Public accounts without private notes |
 | Theorems about its program | None. It is tested against the Lean program | Those of [what is proved](#what-is-proved) |
 
@@ -71,7 +71,7 @@ The step-book results below start with a run. The vault-model and full-program r
 
 ### The last proof
 
-A batch's proof is cheap to make and dear to check on Solana, because one product in its field takes 1,241 units there. The last proof is a second proof, over a prime field, that the first was checked. Its verifier is written in Lean as sBPF and took 2.53 million units in three calls for a batch of 28 actions, on a test machine. One real batch has settled by one, in a vault on a test machine and by a run by hand; no vault on a network has, and the deployed program has no instruction for it. `accepted_verifier` starts from the algebraic checks and detailed circuit and opening conditions. For the multi-call verifier, `MultiExecution.accepted` relates a completed receipt to those checks given defined reads, transcript and opening evidence. [The settlement result](../mainnet-evaluation/settled-batch.md) still allows an accepted proof without a corresponding book run. See `docs/notes/last-proof.md`.
+A batch's proof is cheap to make and dear to check on Solana, because one product in its field takes 1,241 units there. The last proof is a second proof, over a prime field, that the first was checked. Its verifier is written in Lean as sBPF and runs in two calls. A local network of nine processes has settled a batch by one, for 2.46 million units in 64 transactions: [the transactions, the theorem and what it assumes](../mainnet-evaluation/last-proof-settled-batch.md). No public network has, and the program on Devnet has no instruction for it. `accepted_verifier` starts from the algebraic checks and detailed circuit and opening conditions. For the multi-call verifier, `MultiExecution.accepted` relates a completed receipt to those checks given defined reads, transcript and opening evidence. [The settlement result](../mainnet-evaluation/settled-batch.md) still allows an accepted proof without a corresponding book run. See `docs/notes/last-proof.md`.
 
 ## What is hidden, and by what
 
