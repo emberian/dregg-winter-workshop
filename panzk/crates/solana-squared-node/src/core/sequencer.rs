@@ -2941,6 +2941,8 @@ impl Sequencer {
         let mut waiting = vec![];
         let mut all = self.unmade(out);
         all.extend(std::mem::take(&mut self.queue));
+        // Also one whose proofs are still being checked here: the batch has it, so they are good, and tried after this batch it would be refused for having run.
+        all.extend(self.checking.extract_if(.., |_, w| taken.contains_key(&of(&w.action))).map(|(_, w)| w));
         for Waits { req_id, mut action, signed, .. } in all {
             let found = taken.get(&of(&action));
             if found.is_some() {

@@ -149,6 +149,8 @@ struct Sim {
     together: BTreeSet<u64>,
     /// The proofs of won slots are kept back until [`Sim::give`].
     keep: bool,
+    /// A producer that has proofs checked beside its state machine, as a node that is a process does, and the milliseconds that it takes.
+    beside: Option<(PeerId, u64)>,
     /// Producers whose letters are kept back, and those letters.
     silent: BTreeSet<PeerId>,
     letters: Vec<(PeerId, PeerId, WireMsg)>,
@@ -237,7 +239,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            keep: false, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
+            keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
             delay: None, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
         };
         let t = Instant::now();
@@ -434,7 +436,11 @@ impl Sim {
 
     fn carry(&mut self, p: PeerId, e: NodeEffect) {
         match e {
-            NodeEffect::Check { jobs, .. } => panic!("these nodes check by themselves: {jobs:?}"),
+            NodeEffect::Check { id, jobs } => {
+                let ms = self.beside.filter(|b| b.0 == p).unwrap_or_else(|| panic!("{p:?} checks by itself: {jobs:?}")).1;
+                jobs.run();
+                self.at(self.now + ms, Event::Give(p, NodeIn::Checked { id }));
+            }
             NodeEffect::Sitting(s) => panic!("a vault of stakers has no seats that change hands: {s:?}"),
             NodeEffect::MakeKeys(job) => {
                 assert!(job.slab.is_some(), "a vault of stakers has no committee that hands over: {job:?}");

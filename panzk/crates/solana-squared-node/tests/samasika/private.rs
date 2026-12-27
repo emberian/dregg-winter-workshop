@@ -248,6 +248,38 @@ fn what_the_faucet_signs_again_is_paid_by_a_producer_that_is_a_batch_behind() {
     each_paid_once(&mut s, asked);
 }
 
+/// A producer checks the proof of what it was sent for a minute, and passes it on at once. Another producer's block has it meanwhile. Whoever sent it is told that it ran, and is never told that it was
+/// refused when it did run.
+#[test]
+fn what_another_block_has_is_answered_while_its_proof_is_checked() {
+    let slow = PeerId::Producer(1);
+    let mut s = Sim::staked(&PUBLIC, 96, None, 16);
+    s.until("a first batch", 200_000, |s| s.settled() >= 1 && s.agree());
+    let mut owner = Trader::new(1);
+    let id = s.act(PeerId::Producer(0), MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(owner.address().0) });
+    s.told(id).unwrap();
+    s.look_for(&mut [&mut owner], [2]);
+    s.beside = Some((slow, 60_000));
+    s.nodes.get_mut(&slow).unwrap().as_mut().unwrap().check_beside();
+    let mut elsewhere = 0;
+    for _ in 0..10 {
+        s.until("one state", 60_000, Sim::agree);
+        let (from, note, had) = (s.blocks().len() as u64, *owner.notes.last().unwrap(), owner.notes.len());
+        let renewal = owner.renew(s.producer(0), &note);
+        let id = s.act(slow, renewal);
+        let told = s.told(id);
+        s.until("one state", 60_000, Sim::agree);
+        s.look(&mut [&mut owner]);
+        // It is good for one slot. Where the block of that slot went without it, it is refused, and nothing ran.
+        assert_eq!(told.is_ok(), owner.notes.len() > had, "{told:?}");
+        elsewhere += usize::from(told.is_ok() && s.maker(from) != 1);
+        if elsewhere == 2 {
+            return;
+        }
+    }
+    panic!("{elsewhere} of ten were in a block of another producer");
+}
+
 /// The producer with the key loses the block that a payment was in, and has taken another request meanwhile, which now comes first. The others have the payment as it was signed: signed again for its new
 /// place in the same batch it would be paid twice.
 #[test]
