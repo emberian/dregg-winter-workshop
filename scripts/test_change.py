@@ -259,6 +259,8 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make(files)
         self.assertEqual([j.args for j in plan(tree, self.base, {'a/src/lib.rs'})[0]], [('cargo', 'path:a', '--lib')])
         self.assertEqual([j.args for j in plan(tree, self.base, {'b/src/lib.rs'})[0]], [('cargo', 'other', '--lib')])
+        tree, _ = self.make(files | {'a/Cargo.lock': 'version = 4\n'})
+        self.assertEqual([j.args for j in plan(tree, self.base, {'a/Cargo.lock'})[0]], [('cargo', 'path:a', '--lib')])
 
     def test_ignored_tests_run_only_for_a_gate(self):
         files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '#[cfg(test)] mod tests;',

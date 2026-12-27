@@ -381,7 +381,7 @@ def plan(tree, base, paths):
     for f in sorted(paths):
         if f.endswith('.lean') and not f.endswith('lakefile.lean'):
             leans.add(f)
-        elif f.endswith(('.rs', '/Cargo.toml')):
+        elif f.endswith(('.rs', '/Cargo.toml', '/Cargo.lock')):
             d = next((str(p) for p in Path(f).parents if str(p / 'Cargo.toml') in tree.files), None)
             if not d or d == '.':
                 raise ValueError('no crate for ' + f)
