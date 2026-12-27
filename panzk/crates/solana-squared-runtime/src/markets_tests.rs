@@ -529,7 +529,7 @@ fn the_guide_has_the_fields_of_every_act() {
         (_, "salt") => json!([1, 2, 3, 4]),
         ("basket", "basket") => json!([0, 1]),
         ("order", "limit") | (_, "lower" | "upper") => json!("1"),
-        (_, "venue" | "book" | "owner_key") => json!([1, 2, 3, 4]),
+        (_, "venue" | "book" | "owner_key" | "market") => json!([1, 2, 3, 4]),
         (_, "sell" | "ask") => json!(true),
         (_, "signatures" | "deposits") => json!(["00"]),
         (_, "takes") => json!([{ "asset": 1, "leave_hex": "00", "to_hex": "00" }]),

@@ -43,9 +43,10 @@ Post JSON to `/market` with an `act`. It answers when the batch is certified. Th
 | `collect` | `signer_pubkey_hex`, `deposits`, `takes` | For each asset, in an entry of `takes` with `asset`, `leave_hex` and `to_hex`: that the deposits leave the hall and that your account takes them |
 | `dark_ladder_sweep` | `owner_key`, `signer_pubkey_hex` (empty), `delta_lots`, `max_quote`, `min_quote`, `salt`, `fee`, `signature_hex` | The leg of your account, by its one-time key. A positive quantity buys and a negative one sells |
 | `root_book_settle` | `orders`, `scale`, `search_budget`, `signatures` | Exchange funded cash and goods together at the quoted prices |
+| `dealer_fill` | `owner_key`, `market`, `signer_pubkey_hex` (empty), `number`, `kind`, `units`, `cost`, `fee`, `until`, `signature_hex` | The leg of your account, by its one-time key, in the transaction of rights numbered `number` with the bound dealer of the market of claims `market`: positive `units` of the claim `kind` bought for `cost` lamports, negative ones given back for them. Only where the dealer settles by proof; it is carried out when the batch closes |
 | `claims` | `of` | See [markets of claims](markets.md) |
 
-`venue`, `book` and `owner_key` are roots: 32 bytes as four numbers. `sell` gives the token for SOL. `until` is the last slot that an order is good in, and the account's nonce makes it good once.
+`venue`, `book`, `owner_key` and `market` are roots: 32 bytes as four numbers. `sell` gives the token for SOL. `until` is the last slot that an order is good in, and the account's nonce makes it good once.
 
 **Funded batches.** Read `rootBook.schedule` on `GET /markets`. In each channel, list a quantity per marginal price, then concatenate the channels in order. A null endpoint denotes cash. Send `{"venue":"root_book_settle","orders":[...],"scale":100,"search_budget":4096}` to `POST /markets/quote`.
 
