@@ -418,6 +418,27 @@ mod tests {
         E.source.cache_clear()
         self.assertFalse(E.unchanged(r))
 
+    def test_ledger_does_not_build_its_vm_test_fixture(self):
+        """A fresh ledger build needs no recorder. The VM tests still need the q22 source."""
+        import argparse
+        import contextlib
+        from unittest.mock import patch
+        from emit_cache import selection
+
+        def jobs(crate, tests=False):
+            opts = argparse.Namespace(jobs=[], crates=[] if tests else [crate],
+                                      tests=[crate] if tests else [], run=[])
+            return selection(opts)[0]
+
+        with contextlib.chdir(HERE.parent), patch.dict(os.environ, EMIT_MANIFEST=""):
+            ledger = jobs("panzk-ledger")
+            self.assertIn("panzk/sem-vm-state", ledger)
+            for selected in (ledger, jobs("panzk-ledger", tests=True)):
+                self.assertEqual([n for n in selected if n.startswith("panzk/recorded-")], [])
+            vm = jobs("panzk-vm", tests=True)
+            source = "panzk/crates/panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt"
+            self.assertTrue(any(source in j["outputs"] for j in vm.values()))
+
     def test_every_command_of_the_manifest_is_reviewed(self):
         """A row whose command changed is made again by every emission and every lane, until its fingerprint in COMMANDS is renewed.
         See first that it opens nothing but its sources and files of the jobs before it."""

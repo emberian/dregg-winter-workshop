@@ -221,8 +221,7 @@ pub fn registered_leaf_files() -> Result<Vec<(&'static str, String)>, DagPcdErro
 #[test]
 fn q22_receiver_source_registration_rows() {
     let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program().unwrap();
-    check_receiver_source_table(program,
-        include_bytes!("../../panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt")).unwrap();
+    check_receiver_source_table(program, fixture::SOURCE).unwrap();
 }
 
 /// Parents whose changed leaf source descriptors the registered book refused.
@@ -250,7 +249,7 @@ fn registered_book_follows_leaf_source_descriptors() {
     let leaf = embedded_gigacircuit_shard_program().unwrap();
     let registration = super::FixedPointRegistration::from_parallel_book(
         &book, &pinned, Some(dir.clone()), leaf,
-        include_bytes!("../../panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt"),
+        fixture::SOURCE,
     ).unwrap();
     assert_eq!(registration.program().regions().len(), 49);
     let budget = DagPcdSecurityBudget::ZERO_LOSS_128_1M;
@@ -260,4 +259,12 @@ fn registered_book_follows_leaf_source_descriptors() {
         &tree, [0x77; 32], &registration,
     ).unwrap();
     assert_eq!(SOURCE_PROBES.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+// Keep the generated registration on the test side of the build graph.
+// The VM used to produce it has to compile on a fresh checkout.
+// Keep this module last. check-artifacts treats the remainder as test code.
+#[cfg(test)]
+mod fixture {
+    pub(super) const SOURCE: &[u8] = include_bytes!("../../panzk-zkvm/artifacts/sem_vm/fp_parallel_q22/source.txt");
 }
