@@ -1763,8 +1763,8 @@ export class Ledger {
   forget(petname: string): Promise<Pin[]> { return this.#keep(this.#book.unpin(petname)); }
 
   /** Take a name for the wallet's account. Pass `v2` options to register or update a directory v2
-   *  living record (`POST /names/v2/submit`) with ML-DSA-44 owner signing inside `names-wasm`
-   *  (zero bytes added to `wallet-wasm`). */
+   *  living record with ML-DSA-44 owner signing inside `names-wasm`.
+   *  A first global lease needs a paid L1 upload. Other records go to `POST /names/v2/submit`. */
   takeName(text: string, v2?: TakeNameV2Options): Promise<Entry> {
     const name = named(text);
     if (v2) return this.#takeNameV2(name, v2);
@@ -2075,7 +2075,7 @@ export class Ledger {
   }
 }
 
-/** Options for registering or updating a directory v2 living record via `POST /names/v2/submit`. */
+/** Options for registering or updating a directory v2 living record. */
 export type TakeNameV2Options = {
   /** Use independently pinned parameters, a rate ticket and the blind seat transport. */
   evaluation?: BlindEvaluation;
@@ -2088,7 +2088,7 @@ export type TakeNameV2Options = {
   proveWeb?: (challenge: string, record: string, webTag?: string) => Promise<string>;
   /** Override target slot index (defaults to `GET /names/v2`'s `v2.nextSlot`). */
   slot?: bigint | string;
-  /** Lease expiry slot (defaults to current slot + 10,000). */
+  /** Expiry defaults to the approved lease term, otherwise 10,000 slots. */
   expiry?: bigint | string;
   /** Record sequence (`1` for initial registration, `> 1` for ML-DSA-44 owner update). */
   recordSeq?: bigint | string;

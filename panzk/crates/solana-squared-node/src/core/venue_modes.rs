@@ -162,8 +162,8 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         }
     };
     // Members check every v2 directory step against the Mosaic rows.
-    // Notary and owner signatures, table openings, escrow, configuration
-    // and the outer studio/doors commitment are still checked natively.
+    // Members also check owner signatures, web transcripts, lease payments,
+    // table openings, escrow and the shared commitment outside the proof.
     if state.names.v2.setup.is_some() {
         add("directoryV2", address_of(&crate::names::account()), CommitteeChecked);
     }
