@@ -837,7 +837,9 @@ BUILDING = threading.Event()   # a build of tests: minutes that a new version of
 def lean_loop():
     while True:
         try:
-            if NEXT.exists():                        # a new version takes over: it begins the emission
+            # A new version takes over once the slow gates that run have ended, up to 90 minutes: the emission goes on until then. On 2026-12-26 it stood still for
+            # half an hour of that, and the light gates met artifacts of an hour ago: 89 of them did not build.
+            if NEXT.exists() and not RUNNING:
                 doing("lean", "begins nothing: a new version of this loop takes over")
                 time.sleep(10)
                 continue
