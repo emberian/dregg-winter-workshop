@@ -73,7 +73,8 @@ scripts/stage-helius-devnet.sh --env-file operator.env --execute-stage teardown
 
 **What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer, the front, the maker and the watch. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, `swap` puts all of it back and starts what ran before; `back` does the same later, and also after a swap that was killed half way.
 
-**A Playground beside it.** A proof network has no markets, contracts or credentials. With `--playground` (or `SSQ_PLAYGROUND=1`) `/play` shows a second network of the same release, which its own committee settles on a Solana in memory, and which has them. Without it `/play` is the proof network again. `deploy`, `stage` and `swap` need the same choice, since the gate looks at it. It takes 100 ports from `--play-base-port` and some 4 GB. Each start of it is a new network, so what visitors had on it is gone. `SSQ_PLAY_OFFERS` names what `solana-squared bounty offers` made, for contracts that pay for a cheaper circuit. Neither network has agents: they need producers.
+**The Playground shares the network.** The staged and public fronts each route `/play/node` and `/node` to the same light client. Both paths use the same sequencer, faucet and explorer. Run `stage` again before swapping a release that used a separate Playground.
+
 
 * `SSQ_PUBLIC_BIND_ADDR` is where the TLS proxy reaches the front. When that is another machine, give this one's address on the private network, and list the proxy in `SSQ_BEHIND_PROXIES`.
 * The staged network needs ports of its own beside the one that runs: `--base-port`. `network` refuses ports that something listens on.

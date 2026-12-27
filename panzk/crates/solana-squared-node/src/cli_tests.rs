@@ -593,7 +593,7 @@ fn the_staging_script_runs_commands_of_this_program() {
     let at = std::fs::canonicalize(dir.path()).unwrap();
     let mut seen = std::collections::BTreeSet::new();
     let to = Pubkey::new_from_array([7; 32]).to_string();
-    let deploy = vec!["--vault", "checks", "--playground", "deploy"];
+    let deploy = vec!["--vault", "checks", "deploy"];
     for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--give-up-vault", "--erase", "teardown"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
         // What earlier networks left there is named by its address on Solana.
@@ -606,17 +606,27 @@ fn the_staging_script_runs_commands_of_this_program() {
         // `deploy` is every step, in the order in which one needs the other: the journey before a maker stands, and a gate only when one does.
         if sub == deploy {
             let steps: Vec<&str> = said.lines().filter_map(|l| l.split("] == ").nth(1)).filter(|l| !l.contains(": done")).collect();
-            let want = ["release", "network", "program", "bootstrap", "up", "playground", "stage", "journey", "maker", "maker-stands", "playwright", "maker-stands", "stranger"];
+            let want = ["release", "network", "program", "bootstrap", "up", "stage", "journey", "maker", "maker-stands", "playwright", "maker-stands", "stranger"];
             assert_eq!(steps, want, "{said}");
-            assert!(said.contains("localnet up --dir") && said.contains("--own-playground"), "{said}");
+            assert!(said.contains("--execution l1-proof") && !said.contains("localnet up --dir"), "{said}");
+            let mut fronts = 0;
+            for block in said.split(".toml (mode 644):\n").skip(1) {
+                let lines: Vec<_> = block.lines().map_while(|l| l.strip_prefix("  | ")).collect();
+                let front: toml::Value = toml::from_str(&lines.join("\n")).unwrap();
+                if front.get("node").is_none() { continue; }
+                let aliases = front["also"].as_array().unwrap();
+                assert_eq!(aliases.len(), 1);
+                assert_eq!(aliases[0]["at"].as_str(), Some("/play"));
+                for key in ["node", "faucet", "explorer", "sequencer", "limits"] {
+                    assert_eq!(aliases[0].get(key), front.get(key), "{key}");
+                }
+                fronts += 1;
+            }
+            assert!(fronts >= 2, "{said}");
         }
         for line in said.lines().filter(|l| l.contains(BIN)) {
             // As `printf %q` writes a word: with a backslash before what a shell would read as something else.
             let words: Vec<String> = line.split(BIN).nth(1).unwrap().split_whitespace().map(|w| w.trim_end_matches(')').replace('\\', "")).collect();
-            // The Playground's script only names the program there.
-            if words.is_empty() {
-                continue;
-            }
             if let Err(e) = Cli::try_parse_from(std::iter::once("solana-squared".to_string()).chain(words.clone())) {
                 panic!("the staging script runs `{}`, and this program says: {e}", words.join(" "));
             }
