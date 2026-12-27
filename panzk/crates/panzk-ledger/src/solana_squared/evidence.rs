@@ -179,6 +179,13 @@ impl Chain {
         digest50(what, &[id, assets, bridged, programs, token, profile, rent])
     }
 
+    /// The text whose digest the chain's name is.
+    pub(crate) fn name_text(&self) -> Vec<u8> {
+        let parts = self.parts();
+        let framed = [&b"solana-squared.chain/v1"[..], &self.id].into_iter().chain(parts.iter().map(Vec::as_slice));
+        framed.flat_map(|p| [&(p.len() as u64).to_le_bytes()[..], p].concat()).collect()
+    }
+
     /// What its digests are of but which instance it is: the assets, those that are bridged, the digest of each program, the token program, the profile, the rent.
     pub(crate) fn parts(&self) -> [Vec<u8>; 6] {
         let assets: Vec<u8> = self.assets.iter().flat_map(|(k, a)| [&k[..], &a.to_le_bytes()].concat()).collect();

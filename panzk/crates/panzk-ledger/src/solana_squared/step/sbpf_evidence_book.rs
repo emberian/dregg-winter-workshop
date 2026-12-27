@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Posted V3 messages over the legacy contiguous input ABI. A program
-//! manifest has a counter (sBPF v3) and SPL Token (sBPF v0). One state
-//! child takes a nonempty contiguous range (`1..=64`) of the batch's typed
-//! evidence claims under one universal verifier key.
+//! Posted V3 messages over the legacy contiguous input ABI: one instruction of any
+//! program in the chain's name, on any accounts of the ledger. One state child takes a
+//! nonempty contiguous range (`1..=64`) of the batch's typed evidence claims under one
+//! universal verifier key.
 
 use std::sync::OnceLock;
 
 use super::super::{
     Digest,
-    evidence::{self, Address, Aside, Chain, INSTRUCTION_UNITS, Instruction},
+    evidence::{self, Address, Aside, Chain, INSTRUCTION_UNITS},
 };
 use super::{
     Batch, Ledger, Root, StepError, Transaction,
@@ -22,7 +22,7 @@ use crate::{
     bushel_host::digest50,
     sbpf_zk_exec::{
         self as sbpf, SbpfVersion, SparsePublicIo,
-        cpi::{self, Program, Programs, RENT, Reserved},
+        cpi::{self, on_curve, Program, Programs, RENT, Reserved},
     },
     sem_vm::{SemEffect, SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi},
     solana_slot::account_proof::AccountInfoSnapshot as Image,
@@ -31,7 +31,7 @@ use dsig_binfield::BinZkProfile;
 use dsig_solana_wire::{
     bridge_vault::inbox_payload_hash_v3,
     claim_run::{TOKEN, dg},
-    crossing::marked,
+    crossing::{ends, marked},
     keccak::HostKeccak256,
 };
 
@@ -51,9 +51,10 @@ pub fn sbpf_evidence_book() -> &'static SemVmProgram {
     })
 }
 
-/// Universal 1..2-run room covering both sBPF v3 `crossing_counter.so` and
-/// sBPF v0 `spl_token.so` `TransferChecked` (singly or paired in one stretch)
-/// under one slot-6 verifier descriptor that fits inside [`super::closing::room`].
+/// The room of a short run or two, of any programs: about 300 instructions, ten addresses in the messages, four programs in the chain's name. Each instruction of the token
+/// program has a run that fits, and two transfers do. Two addresses may be shown to be wallets, the payers' among them: a product of words costs the closing's proof
+/// about eight of its checks, which are its tightest count beside this child. Every kind of instruction has some places, so that what a run is made of matters less than how long it is.
+/// One slot-6 verifier descriptor for all, which fits inside [`super::closing::room`].
 ///
 /// The underlying book ([`sbpf_evidence_book`]) accepts stretches of `1..=64` runs
 /// up to `200_000` CU per run; batches exceeding this room's tile counts either
@@ -62,32 +63,49 @@ pub fn room() -> SemTileCounts {
     SemTileCounts {
         activations: vec![
             2,   // 0: sparseEntry
-            80,  // 1: rAlu
-            0,   // 2: rShift
+            96,  // 1: rAlu
+            8,   // 2: rShift
             8,   // 3: rCall
-            0,   // 4: rMul
-            96,  // 5: rMem
+            4,   // 4: rMul
+            112, // 5: rMem
             96,  // 6: rDict
-            2,   // 7: tapeHash
-            96,  // 8: rBranch
-            256, // 9: rDecode
-            0,   // 10: rOpTab (checked once via region 29)
-            0,   // 11: rDiv
-            0,   // 12: rEndian
+            16,  // 7: tapeHash
+            112, // 8: rBranch
+            320, // 9: rDecode
+            0,   // 10: rOpTab (checked once, by region 29)
+            2,   // 11: rDiv
+            4,   // 12: rEndian
             16,  // 13: rMemSplit
-            0,   // 14: rRodata
-            0, 0, 0, 0, // 15..18: sysSrcs
-            0, 0, 0, 0, // 19..22: recSrcs
-            192, // 23: rOpen
+            8,   // 14: rRodata
+            2,   // 15: rSys
+            16,  // 16: rSysCopy
+            4,   // 17: rSysCmp
+            2,   // 18: rSysRet
+            2,   // 19: rRec
+            6,   // 20: rRecChunk
+            12,  // 21: rRecBytes
+            2,   // 22: rRecEnd
+            256, // 23: rOpen
             1,   // 24: entry
-            2,   // 25: runOne
-            96,  // 26: touches
-            2,   // 27: projectCounter
-            2,   // 28: projectToken
-            256, // 29: opTabBoth
+            2,   // 25: run
+            112, // 26: touches
+            16,  // 27: data_head
+            24,  // 28: data_block
+            256, // 29: op_table_pair
+            10,  // 30: text
+            10,  // 31: account
+            10,  // 32: position
+            10,  // 33: distinct
+            12,  // 34: program
+            24,  // 35: tail
+            4,   // 36: names
+            4,   // 37: directory
+            4,   // 38: asks
+            2,   // 39: curve
+            8,   // 40: reduces
         ],
-        arena_words: 8_192,
-        hash_ops: 512,
+        arena_words: 10_240,
+        hash_ops: 768,
     }
 }
 
@@ -157,55 +175,30 @@ impl Chain {
     }
 }
 
-fn op_tables() -> Result<([u64; 256], [u64; 256]), StepError> {
-    let prog = sbpf_evidence_book();
-    let region = prog
-        .regions()
-        .get(29)
-        .ok_or(StepError::Shape("missing op_table_pair region"))?;
-    let rows = region
-        .effects
-        .iter()
-        .find_map(|e| match e {
-            SemEffect::TableRead(p) => Some(p.rows()),
-            _ => None,
-        })
-        .ok_or(StepError::Shape("missing opcode table"))?;
-    let mut v0 = [0u64; 256];
-    let mut v3 = [0u64; 256];
-    let mut count = 0usize;
-    for (i, r) in rows.enumerate() {
-        if i < 256 {
-            v0[i] = r[SbpfVersion::V0 as usize];
-            v3[i] = r[SbpfVersion::V3 as usize];
-        }
-        count += 1;
-    }
-    if count != 256 {
-        return Err(StepError::Shape("bad opcode table length"));
-    }
-    Ok((v0, v3))
+/// The opcode table of a version, as the book has it.
+fn op_table(version: SbpfVersion) -> Result<Vec<u64>, StepError> {
+    let region = sbpf_evidence_book().regions().get(29).ok_or(StepError::Shape("no opcode table region"))?;
+    let table = region.effects.iter().find_map(|e| match e {
+        SemEffect::TableRead(p) => Some(p.rows().map(|r| r[version as usize]).collect::<Vec<_>>()),
+        _ => None,
+    });
+    table.filter(|t| t.len() == 256).ok_or(StepError::Shape("no opcode table"))
 }
 
+/// The opening of a chain whose programs the book reads out of its name.
 pub fn opening(chain: &Chain) -> Result<Opening, StepError> {
-    let [(key, counter), (token, spl)] = chain.programs.deployed.as_slice() else {
-        return Err(StepError::Shape("expected two sparse programs"));
-    };
-    if counter.version() != SbpfVersion::V3
-        || spl.version() != SbpfVersion::V0
-        || *token != TOKEN
+    let deployed = &chain.programs.deployed;
+    let names = |k: &Address| deployed.iter().filter(|p| p.0 == *k).count();
+    if !(1..=255).contains(&deployed.len())
+        || deployed.iter().any(|(k, _)| names(k) != 1 || [[0; 32], [0xff; 32], evidence::BRIDGE_PROGRAM].contains(k))
         || chain.programs.token != TOKEN
         || chain.programs.rent != RENT
         || !chain.assets.is_empty()
         || !chain.bridged.is_empty()
-        || [TOKEN, [0; 32], evidence::BRIDGE_PROGRAM].contains(key)
     {
-        return Err(StepError::Shape("unsupported sparse deployment"));
+        return Err(StepError::Shape("a chain whose programs the book does not read"));
     }
-    Ok(Opening {
-        id: chain.id,
-        chain: chain.digest(),
-    })
+    Ok(Opening { id: chain.id, chain: chain.digest() })
 }
 
 fn has_internal_calls(code: &[u64]) -> bool {
@@ -240,6 +233,141 @@ fn words(data: &[u8]) -> impl Iterator<Item = u64> + '_ {
         .map(|x| x.iter().rev().fold(0, |w, b| (w << 8) | u64::from(*b)))
 }
 
+/// Whether a call asks for the rent alone: all its bytes, which are in the chain's name.
+fn asks_rent(r: &cpi::SbpfCallRecord) -> bool {
+    use sbpf::syscall_number::{GET_RENT_SYSVAR, GET_SYSVAR};
+    r.number == GET_RENT_SYSVAR || r.number == GET_SYSVAR && (r.args[2], r.args[3]) == (0, RENT.len() as u64) && r.reads.first().is_some_and(|x| x.1 == sbpf::SYSVAR_RENT_ID)
+}
+
+/// Where the input of a run begins.
+const INPUT: u64 = 0x4_0000_0000;
+
+/// Append words from an even cell on. The cell.
+fn put(arena: &mut Vec<u64>, words: impl IntoIterator<Item = u64>) -> u64 {
+    arena.resize(arena.len().next_multiple_of(4), 0);
+    let at = arena.len() / 2;
+    arena.extend(words);
+    at as u64
+}
+
+/// The parts of a message that the book reads: one signer, who pays, and one instruction, each length in its shortest form.
+struct Message<'a> {
+    keys: Vec<Address>,
+    /// How many of the last addresses are read-only.
+    read_only: usize,
+    accounts: &'a [u8],
+    data: &'a [u8],
+}
+
+impl<'a> Message<'a> {
+    fn read(chain: &Chain, msg: &'a [u8]) -> Result<Self, String> {
+        let (&[1, 0, read_only, n], rest) = msg.split_first_chunk::<4>().ok_or("a short message")? else {
+            return Err("a message of more than one signer".into());
+        };
+        let (read_only, n) = (usize::from(read_only), usize::from(n));
+        if !(2..128).contains(&n) || read_only >= n || msg.len() >= 1 << 16 {
+            return Err("the message's addresses".into());
+        }
+        let (keys, rest) = rest.split_at_checked(32 * n).ok_or("a short message")?;
+        let keys: Vec<Address> = keys.chunks_exact(32).map(|k| k.try_into().expect("32 bytes")).collect();
+        if !chain.names(msg) {
+            return Err("a message for another instance".into());
+        }
+        let Some((&[1, program, nacc], rest)) = rest.get(32..).and_then(|r| r.split_first_chunk::<3>()) else {
+            return Err("a message of more than one instruction".into());
+        };
+        let (accounts, rest) = rest.split_at_checked(usize::from(nacc)).filter(|_| nacc < 128).ok_or("the instruction's accounts")?;
+        let (len, data) = match rest {
+            [a, data @ ..] if *a < 128 => (usize::from(*a), data),
+            [a, b @ 1..=127, data @ ..] => (usize::from(*a & 127) | usize::from(*b) << 7, data),
+            _ => return Err("the length of the instruction's data".into()),
+        };
+        if data.len() != len || usize::from(program) >= n || accounts.iter().any(|&a| usize::from(a) >= n) {
+            return Err("the message's instruction".into());
+        }
+        Ok(Self { keys, read_only, accounts, data })
+    }
+
+    fn writable(&self, i: usize) -> bool {
+        i == 0 || i + self.read_only < self.keys.len()
+    }
+}
+
+/// An address of a message as the book has it: its account before the run and after, word by word as the input has it.
+#[derive(Clone, Debug)]
+struct Account {
+    cells: Vec<[u64; 2]>,
+    /// The first place that the instruction names it in.
+    first: u64,
+    mark: Option<u64>,
+    /// Its entry among the chain's programs, or the one before its place.
+    entry: u64,
+    /// For an address with nothing that did not come down: that it is a wallet's.
+    point: Option<Vec<u64>>,
+}
+
+/// What the region `curve` reads of an address that is a point of the curve of Ed25519: a root of `(y² - 1)(d y² + 1)`, and the quotient and the
+/// remainder of each product by `2^255 - 19`.
+fn point(key: &Address) -> Option<Vec<u64>> {
+    type N = [u64; 4];
+    const D: N = [0x75eb_4dca_1359_78a3, 0x0070_0a4d_4141_d8ab, 0x8cc7_4079_7779_e898, 0x5203_6cee_2b6f_fe73];
+    const P_LESS_ONE: N = [u64::MAX - 19, u64::MAX, u64::MAX, u64::MAX >> 1];
+    /// `a` and `by b`, in place; nothing is over the ninth word.
+    fn add(a: &mut [u64; 9], b: &[u64], by: u64) {
+        let mut carry = 0u128;
+        for (i, x) in a.iter_mut().enumerate() {
+            carry += u128::from(*x) + u128::from(by) * u128::from(b.get(i).copied().unwrap_or(0));
+            *x = carry as u64;
+            carry >>= 64;
+        }
+    }
+    /// `a b + e` by the modulus.
+    fn divide(a: &N, b: &N, e: u64) -> [N; 2] {
+        let mut left = [0; 9];
+        left[0] = e;
+        for (i, x) in a.iter().enumerate() {
+            let mut row = vec![0; i];
+            row.extend(b);
+            add(&mut left, &row, *x);
+        }
+        let mut quotient = [0; 9];
+        loop {
+            // 2^255 is 19.
+            let high: Vec<u64> = (3..9).map(|i| left[i] >> 63 | left.get(i + 1).map_or(0, |x| x << 1)).collect();
+            if high.iter().all(|x| *x == 0) {
+                break;
+            }
+            add(&mut quotient, &high, 1);
+            left[3] &= u64::MAX >> 1;
+            left[4..].fill(0);
+            add(&mut left, &high, 19);
+        }
+        [quotient, left].map(|x| x[..4].try_into().expect("four words"))
+    }
+    let root: N = dg(&sbpf::address::shown_by(key).filter(|_| on_curve(key))?);
+    let mut y = dg(key);
+    y[3] &= u64::MAX >> 1;
+    let [q1, r1] = divide(&y, &y, 0);
+    let [q2, r2] = divide(&D, &r1, 1);
+    let mut less = [0; 9];
+    less[..4].copy_from_slice(&r1);
+    add(&mut less, &P_LESS_ONE, 1);
+    let [q3, r3] = divide(&less[..4].try_into().expect("four words"), &r2, 0);
+    let [q4, r4] = divide(&root, &root, 0);
+    // One remainder for both: the least.
+    if r3 != r4 {
+        return None;
+    }
+    Some([root, q1, r1, q2, r2, q3, r3, q4, r4].concat())
+}
+
+/// The addresses of the chain's programs as they rise, with the place of each in the chain's name.
+fn directory(chain: &Chain) -> Vec<(Root, usize)> {
+    let mut d: Vec<_> = chain.programs.deployed.iter().enumerate().map(|(i, p)| (dg(&p.0), i)).collect();
+    d.sort_unstable();
+    d
+}
+
 #[derive(Clone, Debug)]
 pub struct PostedRun {
     instance: Root,
@@ -247,104 +375,15 @@ pub struct PostedRun {
     after: Vec<Image>,
     items: Vec<EvItem>,
     io: SparsePublicIo,
-    meta: [u64; 7],
-    compact: Vec<[u64; 2]>,
+    message: Vec<u8>,
+    /// The indices of the instruction's accounts, and the words after them in the input: the data's length, the data, the program's address.
+    indices: Vec<u8>,
+    last_words: Vec<u64>,
+    accounts: Vec<Account>,
+    /// The message's addresses in the order in which they rise.
+    order: Vec<u64>,
+    program_entry: u64,
     sparse: Vec<u64>,
-}
-
-/// Recover all message bytes from the permitted legacy instruction and
-/// compare with the posted bytes, including the instance lifetime and nonce.
-fn decode(
-    chain: &Chain,
-    msg: &[u8],
-    before: &[Image],
-    aside: &Aside,
-) -> Result<(bool, u64, u64, u64, u64), String> {
-    let (spl, mark, payer, ix) = match before {
-        [payer, counter] if msg.len() == 139 && aside.marks.len() == 1 => {
-            let mark = *aside
-                .marks
-                .get(&counter.pubkey)
-                .ok_or("no crossing number")?;
-            let program = chain.programs.deployed[0].0;
-            if msg[138] == 0
-                || counter.owner != program
-                || counter.data.len() != 40
-                || counter.data[..32] != payer.pubkey
-            {
-                return Err("counter or holder mismatch".into());
-            }
-            (
-                false,
-                mark,
-                payer,
-                Instruction {
-                    program,
-                    accounts: vec![(counter.pubkey, false, true), (payer.pubkey, true, false)],
-                    data: vec![msg[138]],
-                },
-            )
-        }
-        [payer, src, dst, mint] if msg.len() == 214 && aside.marks.is_empty() => {
-            let asset = super::asset_of(&dg(&mint.pubkey));
-            if asset == 0 || super::is_l1_asset(asset) {
-                return Err("not a ledger mint".into());
-            }
-            if [src, dst, mint].iter().any(|x| x.owner != TOKEN)
-                || src.data.len() != 165
-                || dst.data.len() != 165
-                || mint.data.len() != 82
-                || [src, dst].iter().any(|a| a.data[108..113] != [1, 0, 0, 0, 0])
-                || src.data[32..64] != payer.pubkey
-                || src.data[..32] != mint.pubkey
-                || dst.data[..32] != mint.pubkey
-                || msg[204] != 12
-            {
-                return Err("SPL account, owner or instruction mismatch".into());
-            }
-            (
-                true,
-                0,
-                payer,
-                Instruction {
-                    program: TOKEN,
-                    accounts: vec![
-                        (src.pubkey, false, true),
-                        (mint.pubkey, false, false),
-                        (dst.pubkey, false, true),
-                        (payer.pubkey, true, false),
-                    ],
-                    data: msg[204..].to_vec(),
-                },
-            )
-        }
-        _ => return Err("not a supported posted message".into()),
-    };
-    if payer.owner != [0; 32]
-        || !payer.data.is_empty()
-        || !aside.brought.is_empty()
-        || before.iter().any(|a| a.executable)
-    {
-        return Err("invalid posted account type".into());
-    }
-    let at = 4 + 32 * (before.len() + 1) + 24;
-    let nonce = u64::from_le_bytes(msg[at..at + 8].try_into().expect("canonical length"));
-    let (amount, decimals) = if spl {
-        (
-            u64::from_le_bytes(ix.data[1..9].try_into().expect("eight bytes")),
-            u64::from(ix.data[9]),
-        )
-    } else {
-        (u64::from(ix.data[0]), 0)
-    };
-    if msg != evidence::message(chain, nonce, &payer.pubkey, &[ix])
-        || !evidence::ledger_accounts(chain, msg, &[])?
-            .into_iter()
-            .eq(before.iter().map(|a| a.pubkey))
-    {
-        return Err("noncanonical message or other vault".into());
-    }
-    Ok((spl, nonce, mark, amount, decimals))
 }
 
 impl PostedRun {
@@ -363,86 +402,126 @@ impl PostedRun {
         Self::reexecute(chain, msg, before, aside)
     }
 
-    /// Re-execute the signed posted message under the legacy ledger ABI
-    /// (`features = 0`, `vasAdjust = false`, `directMapping = false`, `gaps = spl`)
-    /// without trusting any external capture trace. Callers bridging captures
-    /// produced under newer runtime features compare CU, exit code, and every
-    /// post-account image separately via [`Self::check_capture`]; the resulting
-    /// proof independently establishes the legacy-ABI execution.
+    /// Run a posted message again: one instruction of any program of the chain, on any accounts of the ledger. The input is one copied region
+    /// without account mappings (`features = 0`), and the stack has the gaps of version 0. No capture is trusted: a caller that has one compares
+    /// it by [`Self::check_capture`].
+    ///
+    /// A run that fails, invokes a program, derives an address or asks for a sysvar other than the rent is refused.
     pub fn reexecute(
         chain: &Chain,
         msg: &[u8],
         before: &[Image],
         aside: &Aside,
     ) -> Result<Self, String> {
-        let inst = opening(chain).map_err(|e| format!("{e:?}"))?.instance();
-        let (spl, nonce, mark, amount, decimals) = decode(chain, msg, before, aside)?;
-        let (key, program) = &chain.programs.deployed[usize::from(spl)];
+        Self::run(chain, msg, before, aside, true)
+    }
+
+    /// What a prover would claim who takes whatever the program left in its input for the accounts after, whether or not the program may change them.
+    /// The book refuses it where [`Self::reexecute`] does.
+    #[doc(hidden)]
+    pub fn lawless(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside) -> Result<Self, String> {
+        Self::run(chain, msg, before, aside, false)
+    }
+
+    fn run(chain: &Chain, msg: &[u8], before: &[Image], aside: &Aside, lawful: bool) -> Result<Self, String> {
+        let instance = opening(chain).map_err(|e| format!("{e:?}"))?.instance();
+        let m = Message::read(chain, msg)?;
+        if !evidence::ledger_accounts(chain, msg, &[])?.into_iter().eq(before.iter().map(|a| a.pubkey)) {
+            return Err("not the message's accounts in its order".into());
+        }
+        if !aside.brought.is_empty() || before.iter().any(|a| a.executable) {
+            return Err("invalid posted account type".into());
+        }
+        // The fee is a step of the System program: it is paid from an account of its own, without data.
+        if lawful && before.first().is_none_or(|a| a.pubkey != m.keys[0] || a.owner != [0; 32] || !a.data.is_empty()) {
+            return Err("a payer that is no wallet".into());
+        }
+        let places = directory(chain);
+        let entry_of = |k: &Address| places.partition_point(|e| e.0 <= dg(k)) as u64;
+        let at = |b: &[u8], i: usize| {
+            let mut w = [0; 8];
+            b.get(i..).unwrap_or_default().iter().take(8).zip(&mut w).for_each(|(x, y)| *y = *x);
+            u64::from_le_bytes(w)
+        };
         let mut result = None;
-        let walked = evidence::walk(
-            chain,
-            msg,
-            before,
-            aside,
-            &Default::default(),
-            &mut |i, t, ix| {
-                if i != 0 || result.is_some() || t.keys[ix.program] != *key {
-                    return Err("other invocation".into());
-                }
-                let (mut input, sr) = program
-                    .start(t, ix, INSTRUCTION_UNITS, Some(&RENT))
-                    .map_err(|e| format!("{e:?}"))?;
-                // Match `Svm.Program.stackGaps = version.stackFrameGaps && !vasAdjust`
-                // and `Trjitt.MainnetBench.scenarioVm` stack sizing under `vasAdjust = false`.
-                input.layout.gaps = spl;
-                input.layout.stack_len = legacy_stack_len(program);
-                let (trace, io, exec) = sbpf::execute_sparse_run(&input, program.sparse_image())
-                    .map_err(|e| format!("{e:?}"))?;
-                if io.exit_code != 0 || io.calls_digest != sbpf::tape_digest(&[]) {
-                    return Err("unsuccessful invocation or CPI".into());
-                }
-                let after = cpi::input_after(&sr, &trace.post_ram);
-                let mut next = t.clone();
+        let mut taken = Vec::new();
+        let walked = evidence::walk(chain, msg, before, aside, &Default::default(), &mut |_, t, ix| {
+            let key = t.keys[ix.program];
+            let (_, program) = chain.programs.deployed.iter().find(|p| p.0 == key).ok_or("not a program of the chain")?;
+            if ![SbpfVersion::V0, SbpfVersion::V3].contains(&program.version()) {
+                return Err("a program of version 1 or 2".into());
+            }
+            if before.iter().any(|b| t.keys.iter().zip(&t.accounts).any(|(k, a)| *k == b.pubkey && a.owner != b.owner)) {
+                return Err("a call that sends an account away".into());
+            }
+            // Who takes no rule for one runs a program on any address.
+            let free = (!lawful).then(|| cpi::Txn { came: None, ..t.clone() });
+            let t = free.as_ref().unwrap_or(t);
+            let (mut input, sr) = program.start(t, ix, INSTRUCTION_UNITS, Some(&RENT)).map_err(|e| format!("{e:?}"))?;
+            input.layout.gaps = program.version() == SbpfVersion::V0;
+            input.layout.stack_len = legacy_stack_len(program);
+            let (trace, io, exec) = sbpf::execute_sparse_run(&input, program.sparse_image()).map_err(|e| format!("{e:?}"))?;
+            if io.exit_code != 0 {
+                return Err("a run that fails".into());
+            }
+            if sbpf::recorded_calls(&trace).iter().any(|r| !asks_rent(r)) {
+                return Err("a run that invokes a program, or asks for more than the rent".into());
+            }
+            let after = cpi::input_after(&sr, &trace.post_ram);
+            let mut next = t.clone();
+            if lawful {
                 cpi::deserialize(&mut next, ix, &sr, &after).map_err(|e| format!("{e:?}"))?;
-                let touched = |word| {
-                    trace
-                        .slots
-                        .iter()
-                        .position(|r| r.addr == 0x400000000u64 + 8u64 * word)
-                        .map(|i| i as u64)
-                        .ok_or("claimed data word was not touched")
-                };
-                let (i0, i1, gaps): (_, _, &[usize]) = if spl {
-                    (
-                        touched(20u64)?,
-                        touched(76u64 + 2 * 1280)?,
-                        &[33, 56, 89, 101],
-                    )
-                } else {
-                    (touched(16u64)?, 0, &[17, 29])
-                };
-                let mut compact = Vec::with_capacity(if spl { 109 } else { 36 });
-                for (i, (a, b)) in words(&sr.buffer).zip(words(&after)).enumerate() {
-                    if gaps
-                        .iter()
-                        .enumerate()
-                        .any(|(j, g)| (g + 1280 * j..g + 1280 * (j + 1)).contains(&i))
-                    {
-                        continue;
-                    }
-                    compact.push([a, b]);
+            } else {
+                for (x, place) in ix.accounts.iter().zip(&sr.places) {
+                    let from = (place.key - 8 - INPUT) as usize;
+                    let a = &mut next.accounts[x.index];
+                    a.owner = after[from + 40..from + 72].try_into().expect("32 bytes");
+                    a.lamports = at(&after, from + 72);
+                    a.data = after[from + 88..].iter().take(at(&after, from + 80) as usize).copied().collect();
                 }
-                let meta = [nonce, io.cu_used, mark, amount, decimals, i0, i1];
-                result = Some((io, meta, compact, exec.arena_words));
-                Ok(next)
-            },
-        )?;
-        let (io, meta, compact, sparse) = result.ok_or("did not execute a deployed program")?;
-        if walked.fee != 5000
-            || walked.after.len() != before.len()
-            || walked.marks != aside.marks
-            || !walked.exits.is_empty()
-        {
+            }
+            let accounts = t.keys.iter().zip(&t.accounts).enumerate().map(|(i, (k, a))| {
+                let first = ix.accounts.iter().position(|x| x.index == i);
+                let cells = match first {
+                    Some(f) => {
+                        let from = (sr.places[f].key - 8 - INPUT) as usize;
+                        let len = at(&sr.buffer, from + 80).max(at(&after, from + 80)) as usize;
+                        (0..11 + len.div_ceil(8)).map(|j| [at(&sr.buffer, from + 8 * j), at(&after, from + 8 * j)]).collect()
+                    }
+                    None => {
+                        let flags = [0xff, u8::from(i == 0), u8::from(m.writable(i)), u8::from(a.executable), 0, 0, 0, 0];
+                        let b = [&flags[..], k, &a.owner, &a.lamports.to_le_bytes(), &(a.data.len() as u64).to_le_bytes(), &a.data].concat();
+                        words(&b).map(|w| [w, w]).collect()
+                    }
+                };
+                let mark = aside.marks.get(k).copied();
+                let bare = !a.executable && a.owner == [0; 32] && a.data.is_empty() && mark.is_none();
+                Account { cells, first: first.unwrap_or(0) as u64, mark, entry: entry_of(k), point: bare.then(|| point(k)).flatten() }
+            });
+            let last_words = std::iter::once(m.data.len() as u64).chain(words(&[m.data, &key].concat())).collect();
+            result = Some((io, accounts.collect(), last_words, entry_of(&key), exec.arena_words));
+            if !lawful {
+                let left = |b: &Image| {
+                    let a = &next.accounts[t.keys.iter().position(|k| *k == b.pubkey).expect("an account of the message")];
+                    let gone = ends(a.lamports, &a.owner);
+                    let (owner, data) = if gone { ([0; 32], Vec::new()) } else { (a.owner, a.data.clone()) };
+                    Image { pubkey: b.pubkey, owner, lamports: a.lamports, executable: a.executable, data }
+                };
+                taken = before.iter().map(left).collect();
+            }
+            Ok(next)
+        });
+        let (io, accounts, last_words, program_entry, sparse) = match (result, &walked) {
+            (Some(r), _) => r,
+            (None, Err(e)) => return Err(e.clone()),
+            (None, Ok(_)) => return Err("did not execute a deployed program".into()),
+        };
+        let walked = if lawful {
+            walked?
+        } else {
+            evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new() }
+        };
+        if walked.fee != 5000 || walked.after.len() != before.len() || walked.marks != aside.marks || !walked.exits.is_empty() {
             return Err("unexpected effects".into());
         }
         let mut items = vec![EvItem::Posted];
@@ -461,16 +540,57 @@ impl PostedRun {
             transaction.writes.push((key, new.clone()));
             items.push(EvItem::Write { key, old, new });
         }
+        let mut order: Vec<u64> = (0..m.keys.len() as u64).collect();
+        order.sort_unstable_by_key(|&i| dg(&m.keys[i as usize]));
         Ok(Self {
-            instance: inst,
+            instance,
             transaction,
             items,
             after: walked.after,
             io,
-            meta,
-            compact,
+            message: msg.to_vec(),
+            indices: m.accounts.to_vec(),
+            last_words,
+            accounts,
+            order,
+            program_entry,
             sparse,
         })
+    }
+
+    /// Lay the run's advice out behind `arena`. Where its eight cells are, and those of the sparse machine.
+    fn lay(&self, arena: &mut Vec<u64>, slot: u64) -> (usize, usize) {
+        let message = put(arena, words(&[&b"SSQPLD01"[..], &self.message].concat()));
+        let cells: Vec<u64> = self.accounts.iter().map(|a| put(arena, a.cells.iter().flatten().copied())).collect();
+        let points: Vec<u64> = self.accounts.iter().map(|a| a.point.as_ref().map_or(0, |p| put(arena, p.iter().copied()))).collect();
+        let keys = self.accounts.iter().zip(&cells).zip(&points);
+        let keys = put(arena, keys.flat_map(|((a, &c), &p)| [c, a.first, a.mark.unwrap_or(0), a.mark.is_some().into(), a.entry, p, 0, 0]).collect::<Vec<_>>());
+        let last_words = put(arena, self.last_words.iter().flat_map(|&w| [w, 0]).collect::<Vec<_>>());
+        let mut start = 1;
+        let mut segments = vec![0, 1, 0, self.indices.len() as u64];
+        for (i, &a) in self.indices.iter().enumerate() {
+            let account = &self.accounts[usize::from(a)];
+            if account.first == i as u64 {
+                let end = start + account.cells[10][0].div_ceil(8) + 11 + 1280 + 1;
+                segments.extend([start, end, account.cells.len() as u64, cells[usize::from(a)]]);
+                start = end;
+            } else {
+                segments.extend([start, start + 1, 0, account.first]);
+                start += 1;
+            }
+        }
+        segments.extend([start, 1 << 29, self.last_words.len() as u64 | 1 << 32, last_words]);
+        let segments = put(arena, segments);
+        let order = put(arena, self.order.iter().flat_map(|&i| [i, 0]).collect::<Vec<_>>());
+        let base = put(arena, self.sparse.iter().copied());
+        let tx = self.transaction.digest();
+        let at = put(
+            arena,
+            [base, 0, slot, self.io.cu_used, message, self.message.len() as u64, keys, segments, last_words, order, self.program_entry, 0]
+                .into_iter()
+                .chain(tx),
+        );
+        (at as usize, base as usize)
     }
 
     pub fn check_capture(&self, cu: u64, exit: u64, after: &[Image]) -> Result<(), StepError> {
@@ -523,25 +643,41 @@ impl Stretch {
         let opening = opening(chain)?;
         let instance = opening.instance();
         let count = runs.len() as u64;
-        let mut arena = vec![count, 31];
+        // Sixteen cells that all runs share, then what they name.
+        let mut arena = vec![count, 0];
         arena.extend(words(&opening.id));
         arena.extend(words(&opening.chain));
         arena.extend(words(step_book().book_digest()));
-        for (key, program) in &chain.programs.deployed {
-            let e = ProgramEntry::of(program);
-            arena.extend(dg(key));
-            arena.extend(e.shape());
-            arena.extend(e.code_root);
-            arena.extend(e.ro_root);
-            arena.extend([e.stack_len, e.text_vaddr]);
+        assert_eq!(arena.len(), 22);
+        arena.resize(32, 0);
+        let deployed = &chain.programs.deployed;
+        let images: Vec<u64> = deployed
+            .iter()
+            .flat_map(|(key, program)| {
+                let e = ProgramEntry::of(program);
+                [dg(key), e.shape(), e.code_root, e.ro_root].concat().into_iter().chain([e.stack_len, e.text_vaddr])
+            })
+            .collect();
+        let images = put(&mut arena, images);
+        let mut entries = vec![0; 6];
+        for (key, i) in directory(chain) {
+            entries.extend(key);
+            entries.extend([images + 9 * i as u64, i as u64]);
         }
-        arena.extend([u64::from(chain.profile.id()), 0]);
-        // Cell 30: shared (tab_v0, tab_v3) opcode tables appended after all runs.
-        arena.extend([0, 0]);
-        assert_eq!(arena.len(), 62);
+        entries.extend([u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0]);
+        let entries = put(&mut arena, entries);
+        let name = put(&mut arena, words(&chain.name_text()));
+        let one = runs[0].io.version;
+        let other = runs.iter().map(|r| r.io.version).find(|v| *v != one).unwrap_or(one);
+        if runs.iter().any(|r| ![one, other].contains(&r.io.version)) {
+            return Err(StepError::Shape("programs of more than two versions"));
+        }
+        arena[22..28].copy_from_slice(&[u64::from(chain.profile.id()), 0, deployed.len() as u64, images, entries, name]);
+        arena[30..32].copy_from_slice(&[one.as_u64(), other.as_u64()]);
         let mut after = before;
-        let mut bases: Vec<(usize, bool)> = Vec::with_capacity(runs.len());
-        for (i, (run, c)) in runs.iter().zip(claims).enumerate() {
+        let mut link = 1;
+        let mut bases: Vec<(usize, SbpfVersion)> = Vec::with_capacity(runs.len());
+        for (run, c) in runs.iter().zip(claims) {
             let Claim::Evidence { slot, .. } = c else {
                 return Err(StepError::Shape("expected execution claim"));
             };
@@ -555,31 +691,21 @@ impl Stretch {
                 c.digest(&instance)
                     .ok_or(StepError::Shape("invalid evidence"))?,
             );
-            let p = arena.len();
-            arena.extend([0, 0, *slot]);
-            arena.extend(run.meta);
-            arena.extend(run.compact.iter().flatten().copied());
-            arena.resize(arena.len().next_multiple_of(4), 0);
-            let base = arena.len() / 2;
-            arena[p] = base as u64;
-            bases.push((base, run.io.version == SbpfVersion::V0));
-            arena.extend_from_slice(&run.sparse);
-            arena.resize(arena.len().next_multiple_of(4), 0);
-            if i + 1 < runs.len() {
-                arena[p + 1] = (arena.len() / 2) as u64;
-            }
+            let (at, base) = run.lay(&mut arena, *slot);
+            arena[link] = at as u64;
+            link = 2 * at + 1;
+            bases.push((base, run.io.version));
         }
-        let (ctl_v0, ctl_v3) = op_tables()?;
-        let tab_v0 = (arena.len() / 2) as u64;
-        arena.extend(ctl_v0.iter().flat_map(|&c| [c, 0]));
-        let tab_v3 = (arena.len() / 2) as u64;
-        arena.extend(ctl_v3.iter().flat_map(|&c| [c, 0]));
-        arena[60] = tab_v0;
-        arena[61] = tab_v3;
-        for (base, is_spl) in bases {
-            let tab_abs = if is_spl { tab_v0 } else { tab_v3 };
-            arena[2 * base + 25] = tab_abs - base as u64;
+        // The machine finds the table of its version behind its own cells.
+        let mut table = |v| Ok::<_, StepError>(put(&mut arena, op_table(v)?.into_iter().flat_map(|c| [c, 0]).collect::<Vec<_>>()));
+        let first = table(one)?;
+        let second = if other == one { first } else { table(other)? };
+        arena[28..30].copy_from_slice(&[first, second]);
+        for (base, version) in bases {
+            arena[2 * base + 25] = if version == one { first } else { second } - base as u64;
         }
+        // A lane reads a whole block, of which the last may be behind the end.
+        arena.resize(arena.len() + 40, 0);
         Ok(Self {
             instance,
             before,
@@ -689,7 +815,7 @@ fn full() -> Result<SemExecution, StepError> {
         executable: false,
     };
     let aside = Aside::from([(counter_key, 1u64)].into_iter().collect::<evidence::Marks>());
-    let ix = Instruction {
+    let ix = evidence::Instruction {
         program: prog_key,
         accounts: vec![(counter_key, false, true), (holder, true, false)],
         data: vec![7],

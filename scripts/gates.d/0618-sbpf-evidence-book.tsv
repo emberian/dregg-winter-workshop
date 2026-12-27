@@ -1,1 +1,1 @@
-sbpf-evidence-book	panzk-zkvm	test:sbpf_evidence_book	-	roots_and_ordered_runs v0_callx_with_nonzero_text_offset_matches_solana	light	-	--nocapture
+sbpf-evidence-book	panzk-zkvm	test:sbpf_evidence_book	-	roots_and_ordered_runs v0_callx_with_nonzero_text_offset_matches_solana a_third_program_matches_solana the_token_program_instructions the_rules_for_accounts wallets_and_derived_addresses a_token_account_from_above_stays a_changed_word_says_nothing_else	light	-	--nocapture

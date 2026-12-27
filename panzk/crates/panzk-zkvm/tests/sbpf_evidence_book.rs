@@ -73,6 +73,30 @@ fn image(pubkey: [u8; 32], owner: [u8; 32], data: Vec<u8>) -> Image {
     }
 }
 
+fn token_images(h: &[u8; 32]) -> [Image; 4] {
+    let token = |key, amount: u64| {
+        let mut data = vec![0; 165];
+        data[..32].copy_from_slice(&MINT);
+        data[32..64].copy_from_slice(h);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1;
+        image(key, TOKEN, data)
+    };
+    let mut mint = vec![0; 82];
+    mint[36..44].copy_from_slice(&1000u64.to_le_bytes());
+    mint[44..46].copy_from_slice(&[6, 1]);
+    [image(*h, [0; 32], vec![]), token(SRC, 1000), token(DST, 0), image(MINT, TOKEN, mint)]
+}
+
+fn token_message(chain: &Chain, h: &[u8; 32]) -> Vec<u8> {
+    let transfer = Instruction {
+        program: TOKEN,
+        accounts: vec![(SRC, false, true), (MINT, false, false), (DST, false, true), (*h, true, false)],
+        data: [&[12][..], &42u64.to_le_bytes(), &[6]].concat(),
+    };
+    evidence::message(chain, 102, h, &[transfer])
+}
+
 fn counter_and_token_runs(chain: &Chain) -> ([PostedRun; 2], Vec<Claim>, [u64; 4]) {
     let h = SigningKey::from_bytes(&[0x61; 32])
         .verifying_key()
@@ -90,34 +114,8 @@ fn counter_and_token_runs(chain: &Chain) -> ([PostedRun; 2], Vec<Claim>, [u64; 4
     let a = PostedRun::replay(chain, &msg, &counter_imgs, &aside, 0).unwrap();
     assert_eq!(a.after()[1].data[32..], 47u64.to_le_bytes());
 
-    let token_img = |key, amount: u64| {
-        let mut data = vec![0; 165];
-        data[..32].copy_from_slice(&MINT);
-        data[32..64].copy_from_slice(&h);
-        data[64..72].copy_from_slice(&amount.to_le_bytes());
-        data[108] = 1;
-        image(key, TOKEN, data)
-    };
-    let mut mint_data = vec![0; 82];
-    mint_data[36..44].copy_from_slice(&1000u64.to_le_bytes());
-    mint_data[44..46].copy_from_slice(&[6, 1]);
-    let spl = [
-        payer,
-        token_img(SRC, 1000),
-        token_img(DST, 0),
-        image(MINT, TOKEN, mint_data),
-    ];
-    let transfer = Instruction {
-        program: TOKEN,
-        accounts: vec![
-            (SRC, false, true),
-            (MINT, false, false),
-            (DST, false, true),
-            (h, true, false),
-        ],
-        data: [&[12][..], &42u64.to_le_bytes(), &[6]].concat(),
-    };
-    let token_msg = evidence::message(chain, 102, &h, &[transfer]);
+    let spl = token_images(&h);
+    let token_msg = token_message(chain, &h);
     let b = PostedRun::replay(chain, &token_msg, &spl, &Aside::default(), 0).unwrap();
     assert_eq!(b.after()[1].data[64..72], 958u64.to_le_bytes());
     assert_eq!(b.after()[2].data[64..72], 42u64.to_le_bytes());
@@ -225,382 +223,411 @@ fn roots_and_ordered_runs() {
     assert!(a.check_capture(cu, 0, &wrong_after).is_err());
 
     let runs = [a, b];
-    let before = [7; 4];
-    assert!(Stretch::new(&chain, before, &[], &[]).is_err());
-    assert!(
-        Stretch::new(
-            &chain,
-            before,
-            &runs,
-            &[claims[1].clone(), claims[0].clone()]
-        )
-        .is_err()
-    );
+    assert!(Stretch::new(&chain, BEFORE, &[], &[]).is_err());
+    assert!(Stretch::new(&chain, BEFORE, &runs, &[claims[1].clone(), claims[0].clone()]).is_err());
     let mut forged = claims.clone();
     if let Claim::Evidence { items, .. } = &mut forged[0] {
         items.remove(0);
     }
-    assert!(Stretch::new(&chain, before, &runs, &forged).is_err());
+    assert!(Stretch::new(&chain, BEFORE, &runs, &forged).is_err());
 
-    let vm = sbpf_evidence_book();
-    let run = |r: &[PostedRun], c: &[Claim]| {
-        Stretch::new(&chain, before, r, c)
-            .unwrap()
-            .execute(vm)
-            .unwrap()
-    };
-    let counter = run(&runs[..1], &claims[..1]);
+    let counter = execute(&chain, &runs[..1], &claims[..1]);
+    let token = execute(&chain, &runs[1..], &claims[1..]);
     let adv = &counter.arena_words;
-    let p = 2 * adv[1] as usize;
-    let base = 2 * adv[p] as usize;
-    let dense = p + 10;
-    let rejected = |label: &str, heap: Vec<u64>, instance: [u64; 4]| {
-        if let Ok(x) = vm.execute_with_args(24, 0, 0, &instance, 1 << 29, before, heap) {
-            assert!(
-                x.statement.outcome != SemOutcome::Ok
-                    || x.statement.settled_root != counter.statement.settled_root
-                    || x.statement.outs != [1],
-                "negative control {label} was unexpectedly accepted!"
-            );
-        }
-    };
     let mut wrong_inst = inst;
     wrong_inst[0] ^= 1;
-    rejected("wrong_inst", adv.clone(), wrong_inst);
-    for index in [
-        0,
-        2,
-        30,
-        34,
-        38,
-        39,
-        56,
-        57,
-        59,
-        60,
-        61,
-        p + 3,
-        p + 4,
-        base + 8,
-        base + 9,
-        base + 17,
-        base + 25,
-        base + 36,
-        base + 38,
-        base + 39,
-        dense + 2 * 18,
-        dense + 2 * 16 + 1,
-    ] {
+    assert!(accepted(wrong_inst, adv.clone()).is_none());
+    let p = 2 * adv[1] as usize;
+    for (what, at, value) in [("units", p + 3, 200_001), ("count", 0, 65), ("count", 0, 0), ("features", 23, 1)] {
         let mut heap = adv.clone();
-        heap[index] ^= 1;
-        rejected(&format!("index={index}"), heap, inst);
+        heap[at] = value;
+        assert!(accepted(inst, heap).is_none(), "{what} = {value}");
     }
-    for bad_stk in [0u64, 4096, 4097, 8192, 131_072, 262_144 + 4096] {
-        let mut heap = adv.clone();
-        heap[base + 39] = bad_stk;
-        rejected(&format!("bad_stk={bad_stk}"), heap, inst);
+    // A stack of another length and a text at another address than the program's name says: the machine's run is valid.
+    let token_msg = token_message(&chain, &h);
+    let token_images = token_images(&h);
+    let none = Aside::default();
+    for (stack, text) in [(8192, 0x1_0000_0000), (131_072, 0x1_0000_0000), (65_536, 0x1_0000_0120)] {
+        assert!(accepted(inst, spliced(&chain, 0, &msg, &counter_imgs, &aside, &counter, stack, text)).is_none(), "{stack} {text:#x}");
     }
-    // Real adversarial sparse-run stack controls: execute the program validly under a wrong
-    // stack_len (so the sparse proof & executionRoot themselves succeed) and splice that trace
-    // against the manifest that commits the program's true legacy_stack_len.
-    let assert_wrong_stack_refused = |c: &Chain,
-                                      m: &[u8],
-                                      imgs: &[Image],
-                                      as_: &Aside,
-                                      good_exec: &SemExecution,
-                                      inst_arg: [u64; 4],
-                                      wrong_stk: u64| {
-        let (_, prog) = &c.programs.deployed[0];
-        let mut forged_sparse = None;
-        evidence::walk(c, m, imgs, as_, &Default::default(), &mut |i, t, ix| {
-            assert_eq!(i, 0);
-            let (mut input, sr) = prog.start(t, ix, INSTRUCTION_UNITS, Some(&RENT)).unwrap();
-            input.layout.gaps = false;
-            input.layout.stack_len = wrong_stk;
-            let (trace, io, exec) = sbpf_zk_exec::execute_sparse_run(&input, prog.sparse_image()).unwrap();
-            assert_eq!(io.exit_code, 0);
-            let i0 = trace
-                .slots
-                .iter()
-                .position(|r| r.addr == 0x400000000u64 + 8 * 16)
-                .unwrap() as u64;
-            forged_sparse = Some((io.cu_used, i0, exec.arena_words));
-            let after = sbpf_zk_exec::cpi::input_after(&sr, &trace.post_ram);
-            let mut next = t.clone();
-            sbpf_zk_exec::cpi::deserialize(&mut next, ix, &sr, &after).unwrap();
-            Ok(next)
-        })
-        .unwrap();
-        let (bad_cu, bad_i0, bad_sparse) = forged_sparse.unwrap();
-        let good = &good_exec.arena_words;
-        let rp = 2 * good[1] as usize;
-        let rbase = 2 * good[rp] as usize;
-        let tabs = &good[good.len() - 1024..];
-        let mut heap = good[..rbase].to_vec();
-        heap[rp + 4] = bad_cu;
-        heap[rp + 8] = bad_i0;
-        heap.extend_from_slice(&bad_sparse);
-        heap.resize(heap.len().next_multiple_of(4), 0);
-        let new_tab_v0 = (heap.len() / 2) as u64;
-        heap.extend_from_slice(&tabs[..512]);
-        let new_tab_v3 = (heap.len() / 2) as u64;
-        heap.extend_from_slice(&tabs[512..]);
-        heap[60] = new_tab_v0;
-        heap[61] = new_tab_v3;
-        heap[rbase + 25] = new_tab_v3 - (rbase / 2) as u64;
-        let x = vm.execute_with_args(24, 0, 0, &inst_arg, 1 << 29, before, heap);
-        assert!(
-            !x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok),
-            "book accepted valid sparse run with wrong stack_len={wrong_stk}"
-        );
-    };
-    // Control 1 & 2: crossing_counter.so (v3 with internal calls -> stack_len = 65,536) refuses
-    // genuine sparse runs executed with stk = 8,192 and with stk = 131,072.
-    assert_eq!(ProgramEntry::of(&chain.programs.deployed[0].1).stack_len, 65_536);
-    assert_wrong_stack_refused(&chain, &msg, &counter_imgs, &aside, &counter, inst, 8192);
-    assert_wrong_stack_refused(&chain, &msg, &counter_imgs, &aside, &counter, inst, 131_072);
-    // Control 3: leaf v3 counter without internal calls (stack_len = 4,096) passes at 4,096 and
-    // refuses a genuine stk = 8,192 run.
-    {
-        let leaf_prog = Program::new(
-            SbpfVersion::V3,
-            vec![
-                insn::ldxdw(SbpfVersion::V3, 2, 1, 128),
-                insn::add64_imm(2, 7),
-                insn::stxdw(SbpfVersion::V3, 1, 2, 128),
-                insn::mov64_imm(0, 0),
-                insn::exit(),
-            ],
-            0,
-            vec![],
-        );
-        assert_eq!(ProgramEntry::of(&leaf_prog).stack_len, 4096);
-        let mut leaf_chain = chain.clone();
-        leaf_chain.programs.deployed[0].1 = leaf_prog;
-        leaf_chain = leaf_chain.with_sparse_programs();
-        let leaf_msg = evidence::message(
-            &leaf_chain,
-            101,
-            &h,
-            &[Instruction {
-                program: PROGRAM,
-                accounts: vec![(COUNTER, false, true), (h, true, false)],
-                data: vec![7],
-            }],
-        );
-        let leaf_run = PostedRun::replay(&leaf_chain, &leaf_msg, &counter_imgs, &aside, 0).unwrap();
-        assert_eq!(leaf_run.after()[1].data[32..], 47u64.to_le_bytes());
-        let leaf_inst = Opening {
-            id: leaf_chain.id,
-            chain: leaf_chain.digest(),
-        }
-        .instance();
-        let leaf_ledger = Ledger::genesis_with(Default::default(), &[], &[]).unwrap();
-        let mut leaf_batch = Batch::new(leaf_inst, &leaf_ledger);
-        leaf_batch
-            .arrive(
-                dg(&COUNTER),
-                counter_imgs[1].lamports,
-                dg(&h),
-                marked(1, &PROGRAM, &counter_imgs[1].data),
-            )
-            .unwrap();
-        leaf_batch
-            .call(dg(&h), 5_000_000, dg(&h), leaf_run.transaction())
-            .unwrap();
-        let leaf_claims = leaf_batch.claims().to_vec();
-        let leaf_exec = Stretch::new(&leaf_chain, before, &[leaf_run], &leaf_claims)
-            .unwrap()
-            .execute(vm)
-            .unwrap();
-        assert_wrong_stack_refused(
-            &leaf_chain,
-            &leaf_msg,
-            &counter_imgs,
-            &aside,
-            &leaf_exec,
-            leaf_inst,
-            8192,
-        );
-    }
-    {
-        let mut heap = adv.clone();
-        heap[p + 4] = 200_001;
-        rejected("cu=200001", heap, inst);
-    }
-    {
-        let mut heap = adv.clone();
-        heap[0] = 65;
-        rejected("count=65", heap, inst);
-    }
-    // Forge both the projected counter value and the terminal RMW word (recomputing words_digest);
-    // the VM still rejects because the executed program did not perform that store.
-    let mut forged_heap = adv.clone();
-    let rec = base + 2 * adv[base + 19] as usize;
-    let row = rec + 4 * adv[p + 8] as usize;
-    let last = rec + 4 * adv[row + 2] as usize;
-    assert_eq!(adv[last + 1], 47);
-    forged_heap[last + 1] = 48;
-    forged_heap[dense + 2 * 16 + 1] = 48;
-    let x = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, forged_heap);
-    assert!(!x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok));
+    assert!(accepted(inst, spliced(&chain, 0, &msg, &counter_imgs, &aside, &counter, 65_536, 0x1_0000_0000)).is_some());
+    assert!(accepted(inst, spliced(&chain, 1, &token_msg, &token_images, &none, &token, 131_072, 0x1_0000_0000)).is_none());
+    assert!(accepted(inst, spliced(&chain, 1, &token_msg, &token_images, &none, &token, 131_072, 0x1_0000_0120)).is_some());
 
-    // SPL Token TransferChecked (v0, gaps=true, text_vaddr=0x1_0000_0120) + negative controls
-    // flipping gaps (1 -> 0) and splicing valid sparse runs executed with wrong text_vaddr.
-    let token = run(&runs[1..], &claims[1..]);
-    {
-        let mut heap = token.arena_words.clone();
-        let tp = 2 * heap[1] as usize;
-        let tbase = 2 * heap[tp] as usize;
-        assert_eq!(heap[tbase + 36], 0x1_0000_0120);
-        assert_eq!(heap[tbase + 38], 1);
-        heap[tbase + 38] = 0;
-        let x = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, heap);
-        assert!(!x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok));
-    }
-    // Real adversarial sparse-run text_vaddr controls: execute validly under a wrong text_vaddr
-    // (so the sparse proof & executionRoot succeed) and splice into the stretch arena against
-    // the honest manifest (and also with manifest word 17 forged to match).
-    let assert_wrong_text_vaddr_refused = |is_spl: bool,
-                                           m: &[u8],
-                                           imgs: &[Image],
-                                           as_: &Aside,
-                                           good_exec: &SemExecution,
-                                           wrong_text: u64| {
-        let (_, prog) = &chain.programs.deployed[usize::from(is_spl)];
-        let mut forged_sparse = None;
-        evidence::walk(&chain, m, imgs, as_, &Default::default(), &mut |i, t, ix| {
-            assert_eq!(i, 0);
-            let (mut input, sr) = prog.start(t, ix, INSTRUCTION_UNITS, Some(&RENT)).unwrap();
-            input.layout.gaps = is_spl;
-            input.layout.stack_len = sbpf_evidence_book::legacy_stack_len(prog);
-            input.layout.text_vaddr = wrong_text;
-            let (trace, io, exec) =
-                sbpf_zk_exec::execute_sparse_run(&input, prog.sparse_image()).unwrap();
-            assert_eq!(io.exit_code, 0);
-            let touched = |word: u64| {
-                trace
-                    .slots
-                    .iter()
-                    .position(|r| r.addr == 0x400000000u64 + 8 * word)
-                    .unwrap() as u64
-            };
-            let (i0, i1) = if is_spl {
-                (touched(20), touched(76 + 2 * 1280))
-            } else {
-                (touched(16), 0)
-            };
-            forged_sparse = Some((io.cu_used, i0, i1, exec.arena_words));
-            let after = sbpf_zk_exec::cpi::input_after(&sr, &trace.post_ram);
-            let mut next = t.clone();
-            sbpf_zk_exec::cpi::deserialize(&mut next, ix, &sr, &after).unwrap();
-            Ok(next)
-        })
-        .unwrap();
-        let (bad_cu, bad_i0, bad_i1, bad_sparse) = forged_sparse.unwrap();
-        let good = &good_exec.arena_words;
-        let rp = 2 * good[1] as usize;
-        let rbase = 2 * good[rp] as usize;
-        let tabs = &good[good.len() - 1024..];
-        let mut heap = good[..rbase].to_vec();
-        heap[rp + 4] = bad_cu;
-        heap[rp + 8] = bad_i0;
-        heap[rp + 9] = bad_i1;
-        heap.extend_from_slice(&bad_sparse);
-        heap.resize(heap.len().next_multiple_of(4), 0);
-        let new_tab_v0 = (heap.len() / 2) as u64;
-        heap.extend_from_slice(&tabs[..512]);
-        let new_tab_v3 = (heap.len() / 2) as u64;
-        heap.extend_from_slice(&tabs[512..]);
-        heap[60] = new_tab_v0;
-        heap[61] = new_tab_v3;
-        let tab_abs = if is_spl { new_tab_v0 } else { new_tab_v3 };
-        heap[rbase + 25] = tab_abs - (rbase / 2) as u64;
-        // 1) Honest manifest refuses the wrong-text_vaddr sparse trace.
-        let x = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, heap.clone());
-        assert!(
-            !x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok),
-            "book accepted valid sparse run (is_spl={is_spl}) with wrong text_vaddr={wrong_text:#x}"
-        );
-        // 2) Forging manifest word 17 to match wrong_text still fails the instance commitment.
-        let manifest_word17 = if is_spl { 2 * 20 + 17 } else { 2 * 11 + 17 };
-        heap[manifest_word17] = wrong_text;
-        let y = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, heap);
-        assert!(
-            !y.is_ok_and(|y| y.statement.outcome == SemOutcome::Ok),
-            "book accepted forged manifest word 17 (is_spl={is_spl}) with wrong text_vaddr={wrong_text:#x}"
-        );
-    };
-    // Counter (v3, text_vaddr=0x1_0000_0000) refuses valid sparse run at 0x1_0000_0120.
-    assert_wrong_text_vaddr_refused(false, &msg, &counter_imgs, &aside, &counter, 0x1_0000_0120);
-    // SPL Token (v0, text_vaddr=0x1_0000_0120) refuses valid sparse run at hardcoded 0x1_0000_0000.
-    {
-        let token_img = |key, amount: u64| {
-            let mut data = vec![0; 165];
-            data[..32].copy_from_slice(&MINT);
-            data[32..64].copy_from_slice(&h);
-            data[64..72].copy_from_slice(&amount.to_le_bytes());
-            data[108] = 1;
-            image(key, TOKEN, data)
-        };
-        let mut mint_data = vec![0; 82];
-        mint_data[36..44].copy_from_slice(&1000u64.to_le_bytes());
-        mint_data[44..46].copy_from_slice(&[6, 1]);
-        let spl_imgs = [
-            image(h, [0; 32], vec![]),
-            token_img(SRC, 1000),
-            token_img(DST, 0),
-            image(MINT, TOKEN, mint_data),
-        ];
-        let transfer = Instruction {
-            program: TOKEN,
-            accounts: vec![
-                (SRC, false, true),
-                (MINT, false, false),
-                (DST, false, true),
-                (h, true, false),
-            ],
-            data: [&[12][..], &42u64.to_le_bytes(), &[6]].concat(),
-        };
-        let token_msg = evidence::message(&chain, 102, &h, &[transfer]);
-        assert_wrong_text_vaddr_refused(
-            true,
-            &token_msg,
-            &spl_imgs,
-            &Aside::default(),
-            &token,
-            0x1_0000_0000,
-        );
-    }
-
-    // Mixed 2-run stretch [counter (v3), token (v0)] and swapped-order refusal.
-    let both = run(&runs, &claims);
+    let both = execute(&chain, &runs, &claims);
     assert_eq!(both.statement.outs, [2]);
-    let swapped = Stretch::new(
-        &chain,
-        before,
-        &[runs[1].clone(), runs[0].clone()],
-        &[claims[1].clone(), claims[0].clone()],
-    )
-    .unwrap()
-    .execute(vm)
-    .unwrap();
+    let swapped = execute(&chain, &[runs[1].clone(), runs[0].clone()], &[claims[1].clone(), claims[0].clone()]);
     assert_ne!(swapped.statement.settled_root, both.statement.settled_root);
 
-    // Every case must fit inside the universal room().
     let cap = room();
     for (label, exec) in [("counter", &counter), ("token", &token), ("both", &both)] {
         let c = SemTileCounts::of(exec);
+        println!("{label}: {c:?}");
         assert!(
-            c.activations
-                .iter()
-                .zip(&cap.activations)
-                .all(|(x, y)| x <= y)
-                && c.arena_words <= cap.arena_words
-                && c.hash_ops <= cap.hash_ops,
+            c.activations.iter().zip(&cap.activations).all(|(x, y)| x <= y) && c.arena_words <= cap.arena_words && c.hash_ops <= cap.hash_ops,
             "{label} exceeded universal room(): {c:?} vs {cap:?}"
         );
     }
+}
+
+const BEFORE: [u64; 4] = [7; 4];
+
+fn execute(chain: &Chain, runs: &[PostedRun], claims: &[Claim]) -> SemExecution {
+    Stretch::new(chain, BEFORE, runs, claims).unwrap().execute(sbpf_evidence_book()).unwrap()
+}
+
+/// The root that the book ends with on this advice, if it takes it.
+fn accepted(inst: [u64; 4], heap: Vec<u64>) -> Option<[u64; 4]> {
+    let x = sbpf_evidence_book().execute_with_args(24, 0, 0, &inst, 1 << 29, BEFORE, heap).ok()?;
+    (x.statement.outcome == SemOutcome::Ok).then_some(x.statement.settled_root)
+}
+
+/// The advice of one run with the machine's part of it made again, the stack `stack` bytes long and the text at `text`.
+#[allow(clippy::too_many_arguments)]
+fn spliced(chain: &Chain, program: usize, msg: &[u8], images: &[Image], aside: &Aside, good: &SemExecution, stack: u64, text: u64) -> Vec<u64> {
+    let (_, prog) = &chain.programs.deployed[program];
+    let mut forged = None;
+    evidence::walk(chain, msg, images, aside, &Default::default(), &mut |_, t, ix| {
+        let (mut input, sr) = prog.start(t, ix, INSTRUCTION_UNITS, Some(&RENT)).unwrap();
+        input.layout.gaps = prog.version() == SbpfVersion::V0;
+        input.layout.stack_len = stack;
+        input.layout.text_vaddr = text;
+        let (trace, io, exec) = sbpf_zk_exec::execute_sparse_run(&input, prog.sparse_image()).unwrap();
+        assert_eq!(io.exit_code, 0);
+        forged = Some((io.cu_used, exec.arena_words));
+        let mut next = t.clone();
+        sbpf_zk_exec::cpi::deserialize(&mut next, ix, &sr, &sbpf_zk_exec::cpi::input_after(&sr, &trace.post_ram)).unwrap();
+        Ok(next)
+    })
+    .unwrap();
+    let (units, sparse) = forged.unwrap();
+    let mut heap = good.arena_words.clone();
+    let p = 2 * heap[1] as usize;
+    let table = 2 * heap[28] as usize;
+    let table = heap[table..table + 512].to_vec();
+    heap.resize(heap.len().next_multiple_of(4), 0);
+    let base = heap.len();
+    heap.extend(sparse);
+    heap.resize(heap.len().next_multiple_of(4), 0);
+    let at = heap.len() / 2;
+    heap.extend(table);
+    heap.resize(heap.len() + 40, 0);
+    heap[p] = base as u64 / 2;
+    heap[p + 3] = units;
+    heap[28..30].fill(at as u64);
+    heap[base + 25] = (at - base / 2) as u64;
+    heap
+}
+
+/// A version 0 program that is neither the counter nor the token program, and reads where its accounts are. Its accounts are two of its own, the payer, and the first again.
+/// It moves the lamports that its instruction says from the first to the second, changes the last byte of the first, and makes the second longer by sixteen bytes.
+fn mover() -> Vec<u64> {
+    let v = SbpfVersion::V0;
+    let next_account = |to: u8, len: u8, data: u8| {
+        [insn::mov64_reg(to, len), insn::add64_imm(to, 7), insn::and64_imm(to, -8), insn::add64_reg(to, data), insn::add64_imm(to, 10_248)]
+    };
+    let mut code = vec![insn::mov64_reg(2, 1), insn::add64_imm(2, 8), insn::ldxdw(v, 3, 2, 80), insn::mov64_reg(4, 2), insn::add64_imm(4, 88)];
+    code.extend(next_account(5, 3, 4));
+    code.extend([insn::ldxdw(v, 6, 5, 80), insn::mov64_reg(7, 5), insn::add64_imm(7, 88)]);
+    code.extend(next_account(8, 6, 7));
+    code.extend([
+        // The payer has no data, and the first account's second mention is one word.
+        insn::add64_imm(8, 88 + 10_248 + 8),
+        insn::ldxdw(v, 9, 8, 8),
+        insn::ldxdw(v, 0, 2, 72),
+        insn::sub64_reg(0, 9),
+        insn::stxdw(v, 2, 0, 72),
+        insn::ldxdw(v, 0, 5, 72),
+        insn::add64_reg(0, 9),
+        insn::stxdw(v, 5, 0, 72),
+        insn::mov64_reg(0, 4),
+        insn::add64_reg(0, 3),
+        insn::ldxb(v, 3, 0, -1),
+        insn::xor64_reg(3, 9),
+        insn::stxb(v, 0, 3, -1),
+        insn::mov64_reg(3, 6),
+        insn::add64_imm(3, 16),
+        insn::stxdw(v, 5, 3, 80),
+        insn::mov64_reg(0, 7),
+        insn::add64_reg(0, 6),
+        insn::stxb(v, 0, 9, 0),
+        insn::stxb(v, 0, 9, 15),
+        insn::mov64_imm(0, 0),
+        insn::exit(),
+    ]);
+    code
+}
+
+const FIRST: [u8; 32] = [0xd1; 32];
+const SECOND: [u8; 32] = [0x2d; 32];
+const MOVER: [u8; 32] = [0x7a; 32];
+
+/// The mover's message, what it is given and what Solana's runtime makes of it.
+struct Moved {
+    chain: Chain,
+    before: [Image; 3],
+    aside: Aside,
+    message: Vec<u8>,
+    solana: [Image; 2],
+}
+
+fn moved(lens: [usize; 2], amount: u64, seed: u8) -> Moved {
+    use litesvm::LiteSVM;
+    use solana_account::Account as SvmAccount;
+    use solana_address::Address as Pubkey;
+    use solana_instruction::{AccountMeta, Instruction as SvmIx};
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+    use solana_transaction::Transaction as SvmTx;
+
+    let bytes = v0_elf(&mover());
+    let payer = Keypair::new_from_array([0x61; 32]);
+    let h = payer.pubkey().to_bytes();
+    let data = |n: usize, by: u8| -> Vec<u8> { (0..n).map(|i| (i as u8).wrapping_mul(by) ^ seed).collect() };
+    let own = |k, d| Image { lamports: 50_000_000, ..image(k, MOVER, d) };
+    let before = [image(h, [0; 32], vec![]), own(FIRST, data(lens[0], 31)), own(SECOND, data(lens[1], 77))];
+    // Bytes of its own behind the amount, so that the end of the input is at any place of a word.
+    let call = [&amount.to_le_bytes()[..], &vec![seed; usize::from(seed % 11)]].concat();
+
+    let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
+    svm.add_program(Pubkey::new_from_array(MOVER), &bytes).unwrap();
+    svm.airdrop(&payer.pubkey(), 10_000_000_000).unwrap();
+    for a in &before[1..] {
+        let account = SvmAccount { lamports: a.lamports, data: a.data.clone(), owner: Pubkey::new_from_array(MOVER), executable: false, rent_epoch: u64::MAX };
+        svm.set_account(Pubkey::new_from_array(a.pubkey), account).unwrap();
+    }
+    let meta = |k: [u8; 32]| AccountMeta::new(Pubkey::new_from_array(k), false);
+    let ix = SvmIx {
+        program_id: Pubkey::new_from_array(MOVER),
+        accounts: vec![meta(FIRST), meta(SECOND), AccountMeta::new_readonly(payer.pubkey(), true), meta(FIRST)],
+        data: call.clone(),
+    };
+    svm.send_transaction(SvmTx::new_signed_with_payer(&[ix], Some(&payer.pubkey()), &[&payer], svm.latest_blockhash())).unwrap();
+    let solana = [FIRST, SECOND].map(|k| {
+        let a = svm.get_account(&Pubkey::new_from_array(k)).unwrap();
+        Image { pubkey: k, owner: a.owner.to_bytes(), data: a.data, lamports: a.lamports, executable: a.executable }
+    });
+
+    let mut chain = chain();
+    chain.programs.deployed.push((MOVER, elf::load_elf_bytes(&bytes)));
+    let chain = chain.with_sparse_programs();
+    let ix = Instruction {
+        program: MOVER,
+        accounts: vec![(FIRST, false, true), (SECOND, false, true), (h, true, false), (FIRST, false, true)],
+        data: call,
+    };
+    let message = evidence::message(&chain, 7, &h, &[ix]);
+    let aside = Aside::from([(FIRST, 3), (SECOND, 4)].into_iter().collect::<evidence::Marks>());
+    // The ledger's accounts are in the order of the message.
+    let [payer, first, second] = before;
+    Moved { chain, before: [payer, first, second], aside, message, solana }
+}
+
+/// A program that is neither of the two the book began with, over accounts of many lengths: Solana's runtime, the machine and the book agree.
+#[test]
+fn a_third_program_matches_solana() {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut draw = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    // Lengths at which the text of an account's digest ends at the edges of a block, and some others.
+    let mut lens = vec![[1, 0], [40, 41], [45, 24], [46, 25], [41, 47], [181, 160], [182, 161], [300, 1000]];
+    lens.extend((0..8).map(|_| [1 + draw(400) as usize, draw(400) as usize]));
+    for (i, lens) in lens.into_iter().enumerate() {
+        let m = moved(lens, 1 + draw(1_000_000), 1 + i as u8);
+        let run = PostedRun::reexecute(&m.chain, &m.message, &m.before, &m.aside).unwrap();
+        assert_eq!(run.after()[1..], m.solana, "{lens:?}");
+        let claim = run.claim(5);
+        let exec = execute(&m.chain, &[run], std::slice::from_ref(&claim));
+        println!("{lens:?}: {:?}", SemTileCounts::of(&exec));
+    }
+}
+
+/// A version 0 program of this code with the payer, `FIRST` (its own) and `SECOND` (of `owner`, read-only if `fixed`), and what the book says of a prover who claims
+/// whatever it left.
+fn left_by(body: &[u64], owner: [u8; 32], fixed: bool) -> (Result<(), String>, bool) {
+    let mut code = body.to_vec();
+    code.extend([insn::mov64_imm(0, 0), insn::exit()]);
+    let h = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+    let mut chain = chain();
+    chain.programs.deployed.push((MOVER, elf::load_elf_bytes(&v0_elf(&code))));
+    let chain = chain.with_sparse_programs();
+    let accounts = vec![(FIRST, false, true), (SECOND, false, !fixed), (h, true, false)];
+    let message = evidence::message(&chain, 7, &h, &[Instruction { program: MOVER, accounts, data: vec![] }]);
+    let of = |k, owner, n| Image { lamports: 50_000_000, ..image(k, owner, vec![1; n]) };
+    let mut before = vec![image(h, [0; 32], vec![]), of(FIRST, MOVER, 40), of(SECOND, owner, 37)];
+    let place = evidence::ledger_accounts(&chain, &message, &[]).unwrap();
+    before.sort_by_key(|a| place.iter().position(|k| *k == a.pubkey));
+    let aside = Aside::from([(FIRST, 3), (SECOND, 4)].into_iter().collect::<evidence::Marks>());
+    let lawful = PostedRun::reexecute(&chain, &message, &before, &aside).map(drop);
+    let run = PostedRun::lawless(&chain, &message, &before, &aside).unwrap();
+    let claim = run.claim(5);
+    let taken = Stretch::new(&chain, BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok();
+    (lawful, taken)
+}
+
+/// Who may change what of an account: the book takes what Solana's rules allow and nothing else. The accounts have 40 bytes and 37, so that the second begins at `1 + 11 + 5 + 1281` words.
+#[test]
+fn the_rules_for_accounts() {
+    const LAMPORTS: i16 = 8 + 72;
+    const LEN: i16 = 8 + 80;
+    const DATA: i16 = 8 + 88;
+    let v = SbpfVersion::V0;
+    let other = [0x99; 32];
+    // `r2` is where the second account's words are, by the first's places.
+    let second = [insn::mov64_reg(2, 1), insn::add64_imm(2, 8 * (11 + 5 + 1281))];
+    let add = |base: u8, at: i16, n: i32| [insn::ldxdw(v, 3, base, at), insn::add64_imm(3, n), insn::stxdw(v, base, 3, at)];
+    let with = |parts: &[&[u64]]| [&second[..], &parts.concat()].concat();
+    let own = |k: [u8; 32]| (k, false);
+    let cases: Vec<(&str, Vec<u64>, ([u8; 32], bool), bool)> = vec![
+        ("nothing", with(&[]), own(other), true),
+        ("lamports to another's account", with(&[&add(1, LAMPORTS, -9), &add(2, LAMPORTS, 9)]), own(other), true),
+        ("lamports from another's account", with(&[&add(1, LAMPORTS, 9), &add(2, LAMPORTS, -9)]), own(other), false),
+        ("lamports from its own", with(&[&add(1, LAMPORTS, 9), &add(2, LAMPORTS, -9)]), own(MOVER), true),
+        ("lamports from nowhere", with(&[&add(1, LAMPORTS, 9)]), own(other), false),
+        ("lamports to nowhere", with(&[&add(1, LAMPORTS, -9)]), own(other), false),
+        ("lamports to a read-only account", with(&[&add(1, LAMPORTS, -9), &add(2, LAMPORTS, 9)]), (MOVER, true), false),
+        ("its own data", with(&[&add(2, DATA, 1)]), own(MOVER), true),
+        ("another's data", with(&[&add(2, DATA, 1)]), own(other), false),
+        ("read-only data", with(&[&add(2, DATA, 1)]), (MOVER, true), false),
+        ("another's length", with(&[&add(2, LEN, 8)]), own(other), false),
+        ("its own length", with(&[&add(2, LEN, 8)]), own(MOVER), true),
+        ("shorter", with(&[&add(2, LEN, -13)]), own(MOVER), true),
+        ("too long", with(&[&add(2, LEN, 10_241)]), own(MOVER), false),
+        ("as long as it may be", with(&[&add(2, LEN, 10_240)]), own(MOVER), true),
+        ("less than its rent", with(&[&add(1, LAMPORTS, -49_900_000), &add(2, LAMPORTS, 49_900_000)]), own(other), false),
+        ("emptied", with(&[&add(1, LAMPORTS, -50_000_000), &add(2, LAMPORTS, 50_000_000)]), own(other), true),
+        ("another owner", with(&[&add(2, 8 + 40, 1)]), own(MOVER), false),
+        ("behind the end of another's data", with(&[&[insn::mov64_imm(3, 5), insn::stxb(v, 2, 3, 8 + 88 + 37)]]), own(other), true),
+        ("words that nobody reads back", with(&[&add(2, 0, 1 << 24), &add(2, 8, 1), &add(1, DATA + 48, 7)]), own(other), true),
+    ];
+    for (what, code, (owner, fixed), fine) in cases {
+        let (lawful, taken) = left_by(&code, owner, fixed);
+        println!("{what}: {lawful:?}, the book takes it: {taken}");
+        assert_eq!((lawful.is_ok(), taken), (fine, fine), "{what}");
+    }
+}
+
+/// Instructions of the deployed token program, two of which ask for the rent, and what a run of each takes. The ledger's own rules say what they leave.
+#[test]
+fn the_token_program_instructions() {
+    let chain = chain().with_sparse_programs();
+    let h = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+    let some = |k: [u8; 32]| [&1u32.to_le_bytes()[..], &k].concat();
+    let [payer, src, dst, mint] = token_images(&h);
+    let mint = Image { data: [&some(h)[..], &mint.data[36..]].concat(), ..mint };
+    let empty = Image { data: [&[0; 64][..], &[0; 101]].concat().iter().enumerate().map(|(i, _)| src.data[i] * u8::from(!(64..72).contains(&i))).collect(), ..src.clone() };
+    let blank_account = Image { data: vec![0; 165], ..src.clone() };
+    let blank_mint = Image { data: vec![0; 82], ..mint.clone() };
+    let n = 42u64.to_le_bytes();
+    let w = |k| (k, false, true);
+    let r = |k| (k, false, false);
+    let me = (h, true, false);
+    let cases: Vec<(&str, Vec<([u8; 32], bool, bool)>, Vec<u8>, Vec<&Image>)> = vec![
+        ("Transfer", vec![w(SRC), w(DST), me], [&[3][..], &n].concat(), vec![&src, &dst]),
+        ("Approve", vec![w(SRC), r(DST), me], [&[4][..], &n].concat(), vec![&src, &dst]),
+        ("Revoke", vec![w(SRC), me], vec![5], vec![&src]),
+        ("SetAuthority", vec![w(SRC), me], [&[6, 2, 1][..], &DST].concat(), vec![&src]),
+        ("MintTo", vec![w(MINT), w(DST), me], [&[7][..], &n].concat(), vec![&mint, &dst]),
+        ("Burn", vec![w(SRC), w(MINT), me], [&[8][..], &n].concat(), vec![&src, &mint]),
+        ("CloseAccount", vec![w(SRC), w(DST), me], vec![9], vec![&empty, &dst]),
+        ("InitializeAccount3", vec![w(SRC), r(MINT)], [&[18][..], &DST].concat(), vec![&blank_account, &mint]),
+        ("InitializeMint2", vec![w(MINT)], [&[20, 6][..], &DST, &[0]].concat(), vec![&blank_mint]),
+        ("TransferChecked to itself", vec![w(SRC), r(MINT), w(SRC), me], [&[12][..], &n, &[6]].concat(), vec![&src, &mint]),
+    ];
+    for (what, accounts, data, images) in cases {
+        let message = evidence::message(&chain, 9, &h, &[Instruction { program: TOKEN, accounts, data }]);
+        let place = evidence::ledger_accounts(&chain, &message, &[]).unwrap();
+        let mut before = vec![payer.clone()];
+        before.extend(images.into_iter().cloned());
+        before.sort_by_key(|a| place.iter().position(|k| *k == a.pubkey));
+        let run = PostedRun::reexecute(&chain, &message, &before, &Aside::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let (units, claim) = (run.io().cu_used, run.claim(5));
+        let exec = execute(&chain, &[run], &[claim]);
+        let counts = SemTileCounts::of(&exec);
+        println!("{what}: {units} units, {counts:?}");
+        assert!(counts.fits(&room()), "{what}");
+    }
+}
+
+/// Who may be the payer, and whom a message may name: a wallet, and no address that a program derived, which may have an account above.
+#[test]
+fn wallets_and_derived_addresses() {
+    let code = [insn::mov64_imm(0, 0), insn::exit()];
+    let mut chain = chain();
+    chain.programs.deployed.push((MOVER, elf::load_elf_bytes(&v0_elf(&code))));
+    let chain = chain.with_sparse_programs();
+    let wallet = |n: u8| SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes();
+    let derived = (0..=255u8).map(|n| [n; 32]).find(|k| !sbpf_zk_exec::cpi::on_curve(k)).unwrap();
+    let judge = |payer: [u8; 32], owner: [u8; 32], named: [u8; 32]| {
+        let accounts = vec![(named, false, true), (payer, true, false)];
+        let message = evidence::message(&chain, 3, &payer, &[Instruction { program: MOVER, accounts, data: vec![] }]);
+        let before = [image(payer, owner, vec![]), Image { lamports: 0, ..image(named, [0; 32], vec![]) }];
+        let lawful = PostedRun::reexecute(&chain, &message, &before, &Aside::default()).map(drop);
+        let run = PostedRun::lawless(&chain, &message, &before, &Aside::default()).unwrap();
+        let claim = run.claim(5);
+        let taken = Stretch::new(&chain, BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok();
+        (lawful.is_ok(), taken)
+    };
+    // Both forms of the sign bit and many ordinates.
+    for n in 1..40 {
+        assert_eq!(judge(wallet(n), [0; 32], wallet(n + 100)), (true, true), "{n}");
+    }
+    assert_eq!(judge(wallet(1), [0; 32], derived), (false, false), "an account that may live above");
+    assert_eq!(judge(derived, [0; 32], wallet(1)), (false, false), "a payer that a program derived");
+    assert_eq!(judge(wallet(1), MOVER, wallet(2)), (false, false), "a payer that a program has");
+}
+
+/// A token account that came down stays one: it cannot be closed here.
+#[test]
+fn a_token_account_from_above_stays() {
+    let chain = chain().with_sparse_programs();
+    let h = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+    let [payer, _, dst, _] = token_images(&h);
+    let closing = Image { pubkey: SRC, ..dst.clone() };
+    let accounts = vec![(SRC, false, true), (DST, false, true), (h, true, false)];
+    let message = evidence::message(&chain, 9, &h, &[Instruction { program: TOKEN, accounts, data: vec![9] }]);
+    for came in [false, true] {
+        let aside = Aside::from(came.then_some((SRC, 8)).into_iter().collect::<evidence::Marks>());
+        let before = [payer.clone(), closing.clone(), dst.clone()];
+        assert_eq!(PostedRun::reexecute(&chain, &message, &before, &aside).is_ok(), !came);
+        let run = PostedRun::lawless(&chain, &message, &before, &aside).unwrap();
+        let claim = run.claim(5);
+        assert_eq!(Stretch::new(&chain, BEFORE, &[run], &[claim]).unwrap().execute(sbpf_evidence_book()).is_ok(), !came, "came down: {came}");
+    }
+}
+
+/// No word of the advice can be changed so that the book says something else of the same message.
+#[test]
+fn a_changed_word_says_nothing_else() {
+    let m = moved([60, 100], 1234, 9);
+    let run = PostedRun::reexecute(&m.chain, &m.message, &m.before, &m.aside).unwrap();
+    let claim = run.claim(5);
+    let inst = sbpf_evidence_book::opening(&m.chain).unwrap().instance();
+    let good = execute(&m.chain, &[run], &[claim]);
+    let heap = &good.arena_words;
+    let root = accepted(inst, heap.clone()).unwrap();
+    let p = 2 * heap[1] as usize;
+    let keys = 2 * heap[p + 6] as usize;
+    // What the ledger knows and the book only states: the slot, and the numbers of the accounts that came down.
+    let stated: Vec<usize> = std::iter::once(p + 2).chain((0..4).flat_map(|a| [keys + 8 * a + 2, keys + 8 * a + 3])).collect();
+    let mut refused = 0;
+    for at in (0..2 * heap[p] as usize + 124).filter(|at| !stated.contains(at)) {
+        for bit in [0, 40] {
+            let mut heap = heap.clone();
+            heap[at] ^= 1 << bit;
+            match accepted(inst, heap) {
+                None => refused += 1,
+                // A word that no lane reads.
+                Some(r) => assert_eq!(r, root, "word {at}, bit {bit}"),
+            }
+        }
+    }
+    println!("{refused} changes refused");
+    assert!(refused > 500);
 }
 
 #[test]
@@ -640,9 +667,12 @@ fn proves_universal_room_and_fits_closing() {
 
     let mut joined_v = None;
     for (i, (label, exec)) in cases.into_iter().enumerate() {
+        let started = std::time::Instant::now();
         let proof =
             LastWireProof::of(vm, exec, LastOpening::ROOM, &cap, [i as u8; 32]).unwrap();
+        let proved = started.elapsed();
         proof.verify().unwrap();
+        println!("{label}: proved in {proved:?}, verified in {:?}", started.elapsed() - proved);
         let cost = observe(&base_dir, &desc_dir, &proof);
         println!(
             "{label}: proof_bytes={} verifier={cost:?}",
@@ -669,6 +699,31 @@ fn proves_universal_room_and_fits_closing() {
         .unwrap();
     let fold_v = observe(&base_dir, &base_dir.join("fold"), &folded.proof);
     assert!(pair("sbpf-evidence+fold", &joined_v, &fold_v));
+}
+
+/// What a stretch of so many runs costs to prove, half of them the counter's and half `TransferChecked`, in a room of just its own counts.
+#[test]
+#[ignore = "a measurement, up to 64 runs in one proof"]
+fn what_a_batch_costs() {
+    let chain = chain().with_sparse_programs();
+    let (runs, _, _) = counter_and_token_runs(&chain);
+    let peak = || {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status.lines().find_map(|l| l.strip_prefix("VmHWM:")).map_or(String::new(), |x| x.trim().to_owned())
+    };
+    for n in [1, 2, 16, 64] {
+        let runs: Vec<PostedRun> = runs.iter().cycle().take(n).cloned().collect();
+        let claims: Vec<Claim> = runs.iter().map(|r| r.claim(5)).collect();
+        let started = std::time::Instant::now();
+        let exec = execute(&chain, &runs, &claims);
+        let executed = started.elapsed();
+        let counts = SemTileCounts::of(&exec);
+        let started = std::time::Instant::now();
+        let proof = LastWireProof::of(sbpf_evidence_book(), exec, LastOpening::ROOM, &counts, [n as u8; 32]).unwrap();
+        let proved = started.elapsed();
+        proof.verify().unwrap();
+        println!("{n} runs: laid out and run in {executed:?}, proved in {proved:?}, {} bytes, peak memory of the process {}, {counts:?}", proof.proof.to_bytes().len(), peak());
+    }
 }
 
 fn observe(verifier_dir: &Path, desc_dir: &Path, p: &LastWireProof) -> SemTileCounts {
@@ -741,7 +796,11 @@ fn build_v0_callx_offset_elf() -> Vec<u8> {
     slots.push(insn::mov64_imm(0, 42));
     slots.push(insn::exit());
     assert_eq!(slots.len(), 46);
+    v0_elf(&slots)
+}
 
+/// A deployable sBPF v0 file of this code, with `.text` at `0x120`.
+fn v0_elf(slots: &[u64]) -> Vec<u8> {
     let text_off: u64 = 0x120;
     let text_len: u64 = (slots.len() * 8) as u64;
     let shstrtab: &[u8] = b"\0.text\0.shstrtab\0";
