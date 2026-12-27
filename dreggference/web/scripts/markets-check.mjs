@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The markets of a network that runs which its proofs cover, in the built app in Chromium, by two visitors at once, each with an account and test SOL of its own:
+// The markets of a network that runs which its proofs cover, in the built app in Chromium, by one visitor per venue, each with an account and test SOL of its own:
 //   pool    an order to the pool.
+//   claims  a purchase and sale of a bearer claim with a proof-settled dealer.
 //   books   an order to a book, and a form for a book of one's own where the node proves it.
 // What the page says is held against what the node says to this script. `--only pool` has one of them.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
@@ -116,6 +117,37 @@ async function visitor(who, does) {
 }
 
 const VISITS = {
+ async claims({ page, panel, step, shot }) {
+    const m = await ask("/markets"), claim = m.claims.find(c => c.dealer?.proofMode === "l1_proof");
+    assert.ok(claim, "no dealer with a registered proof");
+    const before = claim.dealer, key = before.address;
+    assert.ok(m.venueProofs.some(v => v.venue === "scoringDealer" && v.address === key && v.proofMode === "l1_proof"));
+    await page.goto(SITE + "/#/markets/claims/" + base58(claim.of.address));
+    await page.getByRole("button", { name: "Dealer", exact: true }).click();
+    const form = panel("Scoring dealer");
+    for (const [i, buy] of [true, false].entries()) {
+      await form.getByText(buy ? "Buy from dealer" : "Sell to dealer", { exact: true }).click();
+      await form.getByLabel("Claim units").fill("100000");
+      const receipt = page.waitForResponse(r => r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "dealer_fill", { timeout: 300_000 });
+      await form.getByRole("button", { name: buy ? "Buy from the dealer" : "Sell to the dealer", exact: true }).click();
+      const response = await receipt, sent = response.request().postDataJSON(), body = await response.json();
+      assert.equal(sent.signer_pubkey_hex, "");
+      assert.ok(sent.signature_hex);
+      assert.equal(sent.units, buy ? 100000 : -100000);
+      assert.equal(body.ok?.dealer, key, JSON.stringify(body.error));
+      const after = await until("the ledger shows the dealer trade", async () => {
+        const now = (await ask("/markets")).claims.find(c => c.dealer?.address === key)?.dealer;
+        return now && BigInt(now.trades) === BigInt(before.trades) + BigInt(i + 1) && now;
+      });
+      if (buy) assert.notDeepEqual(after.inventory, before.inventory);
+      else assert.deepEqual(after.inventory, before.inventory, "selling every unit restores inventory");
+      const batches = (await ask("/state")).batches;
+      await waitForSettlement(NODE, batches);
+      await shot(buy ? "claims-dealer-buy" : "claims-dealer-sell");
+      step(`one-time ${buy ? "purchase" : "sale"} of 100000 bearer units at dealer ${key}, settled through batch ${BigInt(batches) - 1n}`);
+    }
+ },
+
  async pool({ page, panel, said, step, shot, venue }) {
   await venue("clmm");
   const trade = panel("Trade with the pool");

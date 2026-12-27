@@ -40,14 +40,14 @@ export function You(p: Personal & { at: string }) {
   return <>
     <nav ref={tabs} class="tabs" aria-label="You">
       <For each={SECTIONS}>{([path, label]) =>
-        <a href={path ? "#/you/" + path : "#/you"} aria-current={path === p.at ? "page" : undefined}>{label}</a>}
+        <a href={path ? "#/you/" + path : "#/you"} aria-current={path === (p.at === "move" ? "crossing" : p.at) ? "page" : undefined}>{label}</a>}
       </For>
     </nav>
     <Switch fallback={<><h1>Page unavailable</h1><a href="#/you">View your accounts</a></>}>
       <Match when={p.at === ""}><Accounts chain={chain} session={session} /></Match>
       <Match when={p.at === "pay"}><Wallet chain={chain} session={session} /></Match>
       <Match when={p.at === "notes"}><TradeCash chain={chain} session={session} kind="balance" address="" /></Match>
-      <Match when={p.at === "crossing"}><Crossing chain={chain} session={session} /></Match>
+      <Match when={p.at === "crossing" || p.at === "move"}><Crossing chain={chain} session={session} /></Match>
       <Match when={p.at === "keys"}><Keys chain={chain} session={session} /></Match>
     </Switch>
   </>;
@@ -631,14 +631,14 @@ function Waiting(p: { chain: Chain; session: Session }) {
     <Rows each={letters()} by={l => l.number}>{l => <Waits session={p.session} of={l} />}</Rows>
     <Rows each={exits()} by={x => x.id}>{x => {
       const at = () => p.chain.settles(Number(x.seq)), claim = doing(async () => { await p.session.act(l => l.claim(x.id, p.session.solana.outside())); });
-      return <li><strong>{sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
+      return <li><strong>{x.token ? decimal(BigInt(x.token.amount), x.token.decimals) + " SPL · " + short(base58(x.token.mint)) : sol(x.lamports)}</strong><div><span>To {short(base58(x.to), 4, 4)} on Solana</span>
         <Show when={x.settled || at().done} fallback={<small>Waiting for Solana to settle <a href={"#/network/batch/" + x.seq}>batch {x.seq}</a>, {about(at().seconds)} left</small>}>
           <small>Batch settled. Awaiting payout.</small></Show></div>
         <Show when={x.settled && p.session.overdue(x.id)}><Go of={claim} name="Pay it out" busy="Waiting for Solana…" quiet /></Show></li>;
     }}</Rows>
     <Rows each={shown()} by={x => x.id}>{x => {
       const back = doing(async () => { await p.session.act(l => l.take(x.seed)); }), tell = doing(async () => { await p.session.act(l => l.tell(x.id)); });
-      return <li><strong>{sol(x.lamports)}</strong><div><Show when={x.name} fallback={<><span>Unclaimed link</span><small>Anyone with the link can claim it</small></>}>{n => <><span>{x.untold ? "Paid" : "Sent"} to @{n()}</span><small>{x.untold ? "They were not told, so they cannot take it yet" : "Not taken yet"}</small></>}</Show></div>
+      return <li><strong>{sol(x.lamports)}{x.tokens && " + " + money(x.tokens[0], x.tokens[1])}</strong><div><Show when={x.name} fallback={<><span>Unclaimed link</span><small>Anyone with the link can claim it</small></>}>{n => <><span>{x.untold ? "Paid" : "Sent"} to @{n()}</span><small>{x.untold ? "They were not told, so they cannot take it yet" : "Not taken yet"}</small></>}</Show></div>
         <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /></Show><Show when={x.untold}><Go of={tell} name="Tell them" busy="Telling them, a few seconds…" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
     }}</Rows>
   </ul><Show when={links().length > SHOWN_LINKS && !all()}><p class="fine"><button type="button" class="text" onClick={() => { setAll(true); void p.session.refresh(true); }}>Show all {some(links().length, "open link", "open links")}</button></p></Show></Panel></Show>;

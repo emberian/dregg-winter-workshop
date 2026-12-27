@@ -297,7 +297,7 @@ impl ProgramCall {
         Ok(())
     }
 
-    fn registration(&self, inst: &Root, claim: &Claim) -> Result<(ProvenKey, bool), String> {
+    pub(in crate::solana_squared::step) fn registration(&self, inst: &Root, claim: &Claim) -> Result<(ProvenKey, bool), String> {
         let Claim::Leg { tx, key: acct, commitment, moves, before, vk, nonce, slot } = claim else {
             return Err("a program only proves a leg".into());
         };

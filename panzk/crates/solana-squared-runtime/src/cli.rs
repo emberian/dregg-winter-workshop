@@ -572,6 +572,9 @@ pub enum LocalnetAction {
         /// The address of the vault program, for programs that were built to name it.
         #[arg(long, value_parser = l1_address)]
         program_id: Option<Pubkey>,
+        /// Use the V3 custody proof room and register a Solana token at genesis (base58 mint:decimals). May be repeated.
+        #[arg(long = "bridge-mint", value_parser = bridge_mint, conflicts_with = "on_cluster")]
+        bridged_mints: Vec<crate::config::BridgedMint>,
         /// As `keygen`'s: the address of the stateless trampoline program on L1.
         #[arg(long, value_parser = l1_address)]
         trampoline_program_id: Option<Pubkey>,
@@ -649,7 +652,7 @@ impl LocalnetAction {
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
-            directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
+            directory, bridged_mints, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             forced_fee, seal_window_log2,
             no_agent,
         } = self
@@ -673,6 +676,7 @@ impl LocalnetAction {
             trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
             relays,
             on_cluster,
+            bridged_mints,
             producers: if producers.is_empty() { named.producers.clone() } else { producers },
             slot_orders: slot_orders || named.slot_orders,
             lattice_tibe: if no_lattice_tibe { false } else { lattice_tibe || named.lattice_tibe },
@@ -688,6 +692,7 @@ impl LocalnetAction {
             name,
             public_url,
             directory,
+            demo_dealer: demo,
             demo_cohort,
             relayer,
             forced_fee,
@@ -750,6 +755,11 @@ impl Profile {
 
 fn l1_address(s: &str) -> Result<Pubkey, String> {
     s.parse().map_err(|_| format!("{s}: not an address of L1"))
+}
+
+fn bridge_mint(s: &str) -> Result<crate::config::BridgedMint, String> {
+    let (mint, decimals) = s.split_once(':').ok_or("write <mint>:<decimals>")?;
+    Ok(crate::config::BridgedMint::of(&l1_address(mint)?.to_bytes(), decimals.parse().map_err(|_| "invalid mint decimals")?))
 }
 
 fn program_entry(s: &str) -> Result<ProgramEntry, String> {
@@ -1066,7 +1076,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                         Err(e) => eprintln!("demo-markets: {e}"),
                     }
                 }
-                if demo && !on_cluster {
+                if demo && !on_cluster && !net.manifest.execution.custody_room() {
                     let mut seed_args = crate::demo_seed::SeedDemoArgs::for_localnet(&net.dir);
                     seed_args.no_agent = no_agent;
                     match crate::demo_seed::seed_demo(&seed_args) {
@@ -1311,6 +1321,8 @@ pub struct KeygenOptions {
     /// Rich deployable demo cohort seeding: live zero-signer canonical markets across Ethereum 1, Solana, Base 8453,
     /// and Robinhood Chain 4663 wired to checkpoints, credentials faucet, and generous gift reserves.
     pub demo_cohort: bool,
+    /// Endow the ranges dealer by an L1 deposit on a disposable proof demo.
+    pub demo_dealer: bool,
     /// Other chains that a network with markets follows, beside those of a demo cohort.
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` configuration attached to the light-client node when chain markets are enabled.
@@ -1381,6 +1393,7 @@ impl KeygenOptions {
             directory_lease: None,
             directory_receipt_roster: None,
             demo_cohort: false,
+            demo_dealer: false,
             chains: Default::default(),
             relayer: None,
             forced_fee: 0,
@@ -1955,10 +1968,15 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 m.house_tokens = 0;
                 m.gift_tokens = 0;
                 m.house_goods = 0;
-                // Subsidies also enter through the vault. The dealer's
-                // bearer transitions require a distinct settlement proof.
-                for claim in &mut m.claims {
-                    claim.dealer = None;
+                // Seed only the ranges dealer on the proof network. Its subsidy
+                // still enters through the vault. No private-note market leg is enabled.
+                for c in &mut m.claims {
+                    if !o.demo_dealer || !matches!(c.shape, crate::claims::Shape::Ranges { .. }) || !matches!(&o.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == ROOM) {
+                        c.dealer = None;
+                    }
+                }
+                if m.claims.iter().any(|c| c.dealer.is_some()) {
+                    m.dealer_shape_hex = Some(hex::encode(crate::book::address_of(&crate::core::dealer_descriptor()?.digest())));
                 }
             }
             m.chains.ethereum.extend(o.chains.ethereum.iter().cloned());
@@ -2334,6 +2352,8 @@ const CLAIMS_A_DAY: usize = 500;
 /// What `solana-squared localnet up` starts.
 #[derive(Clone, Debug)]
 pub struct LocalnetOptions {
+    /// Solana token mints registered in the new ledger.
+    pub bridged_mints: Vec<crate::config::BridgedMint>,
     /// Holds the network, and `pids`, `logs` and `wal` of its processes. A network that `keygen` made there is taken as it is, and then
     /// the numbers here are not used.
     pub dir: PathBuf,
@@ -2377,6 +2397,8 @@ pub struct LocalnetOptions {
     pub directory_lease: Option<crate::names::v2::Lease>,
     /// Turnkey demo cohort mode: rich cross-chain canonical markets, credentials faucet, and live companion workers (`hunt-bounties`, `chain_relayer`).
     pub demo_cohort: bool,
+    /// Endow the ranges dealer by an L1 deposit on a disposable proof demo.
+    pub demo_dealer: bool,
     /// As [`KeygenOptions`] has them.
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` config for the light-client node.
@@ -2398,6 +2420,7 @@ impl LocalnetOptions {
             execution: k.execution,
             programs: k.programs,
             program_id: k.program_id,
+            bridged_mints: k.bridged_mints,
             trampoline_program_id: k.trampoline_program_id,
             relays: k.relays,
             producers: k.producers,
@@ -2420,6 +2443,7 @@ impl LocalnetOptions {
             directory: false,
             directory_lease: None,
             demo_cohort: false,
+            demo_dealer: false,
             chains: Default::default(),
             relayer: None,
             forced_fee: 0,
@@ -2683,7 +2707,18 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             None => (o.programs.clone(), o.program_id),
         };
         let made = KeygenOptions::new(&dir);
+        // SPL reserves are an operation of the V3 vault. The native venues vault
+        // has a different queue and no token claim instruction.
+        let custody = !o.bridged_mints.is_empty();
+        let execution = if custody {
+            if !cfg!(feature = "last-proof") { return Err("--bridge-mint requires a node built with --features last-proof".into()); }
+            let circuit = std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT").map_err(|_| "--bridge-mint needs SOLANA_SQUARED_BATCH_CIRCUIT")?;
+            L1ExecutionKind::in_room(format!("custody:{circuit}"))
+        } else {
+            o.execution.clone()
+        };
         generate_cluster_configs(&KeygenOptions {
+            custody,
             name: o.name.clone().unwrap_or(made.name.clone()),
             public_url: o.public_url.clone(),
             committee_size: o.committee_size,
@@ -2691,12 +2726,13 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             provers: o.provers,
             base_port: o.base_port,
             gpu: o.gpu,
-            execution: o.execution.clone(),
+            execution,
             programs,
             program_id,
             trampoline_program_id: o.trampoline_program_id,
             relays: o.relays,
             layers: o.layers.is_some(),
+            bridged_mints: o.bridged_mints.clone(),
             credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
             // A localnet does not fund native agent moves outside its proof.
@@ -2716,6 +2752,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             directory: o.directory,
             directory_lease: o.directory_lease.clone(),
             demo_cohort: o.demo_cohort,
+            demo_dealer: o.demo_dealer,
             chains: o.chains.clone(),
             relayer: o.relayer.clone(),
             forced_fee: o.forced_fee,

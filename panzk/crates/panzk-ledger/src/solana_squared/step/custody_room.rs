@@ -36,7 +36,7 @@ pub const SMALL: Room = Room {
     ..MICRO
 };
 
-/// The full room. The rows of its last proof are 249,489 of the 262,144 that the largest plan holds (`k = 18`, with `draws: 1`), by what `ssq-lastproof-emit` prints. Tokens that stay and tokens that
+/// The full room. The last proof must fit the 262,144 rows of the largest plan (`k = 18`), including one account creation and one draw. Tokens that stay and tokens that
 /// leave take about 5,900 of them however few a batch has, so it has two changes of key and not four. It cannot do without the tokens: anybody can have a mint registered and send some, no batch
 /// leaves out an entry, and one that has no room here is an entry past which the vault never settles.
 pub const ROOM: Room = Room {
@@ -89,6 +89,11 @@ impl Room {
                 b.tokens(x.to, x.n, back, mint, decimals).map(drop)
             }
         })?;
+        // Opening a new public account (including a bearer payment link) is tag 14.
+        // Measuring key registration alone does not reserve that region.
+        if self.actions.registers != 0 {
+            b.create([1 << 20, 1, 0, 0], None, [1, 0, 0, 0], 0)?;
+        }
         for _ in 0..self.tokens_back {
             let mint = [0xcc; 32];
             let (x, back) = record(&[5; 4], 1, mint, 6);
@@ -136,6 +141,23 @@ mod tests {
         oversized.hash_ops += 1;
         assert_eq!(select(&oversized, &[MICRO]).unwrap(), None);
         assert_eq!(select(&ROOM.counts().unwrap(), &[MICRO, SMALL, ROOM]).unwrap(), Some(2));
+    }
+
+    #[test]
+    fn custody_room_carries_a_registered_wallet_opening() {
+        let mut batch = Batch::new([3; 4], &Ledger::genesis(vec![], &[]).unwrap());
+        let vk = Keys::new([6; 32]).vk();
+        batch.register(vk).unwrap();
+        batch.create(vk, None, [1, 0, 0, 0], 0).unwrap();
+        // The draft picker counts the step prefix, before approval and the V3 walks.
+        let used = batch.tile_counts().unwrap();
+        let fits = |r: Room| {
+            let mut cap = r.counts().unwrap();
+            cap.activations.truncate(used.activations.len());
+            used.fits(&cap)
+        };
+        assert!(fits(ROOM));
+        assert!(!fits(MICRO) && !fits(SMALL));
     }
 
     #[test]

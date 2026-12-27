@@ -131,8 +131,13 @@ const isToken = (e: { kind: number }) => (e.kind & 0xff) === 5;
  * sibling of a value exit. Only the supplied value is claimed, after WASM
  * checks the path against Solana. Empty subtrees are shared at each level. */
 export function nativeExitProof(vault: string, batch: bigint, exits: NodeBatch["exits"], index: number): ExitProof {
+  return valueExitProof(vault, batch, exits, index);
+}
+
+export function valueExitProof(vault: string, batch: bigint, exits: NodeBatch["exits"], index: number, mint?: string): ExitProof {
   const x = exits[index];
-  if (!x || x.kind === 1 || isToken(x) || exits.length > 2048) throw new Error("No native value exit at this index.");
+  if (!x || x.kind === 1 || exits.length > 2048 || (mint === undefined ? isToken(x) : !isToken(x) || x.what_hex !== mint || x.tokens == null))
+    throw new Error("No matching value exit at this index.");
   const settler = hex(tag("SSQ exit to whoever settled this"));
   const to = (e: typeof x) => e.kind === 0 && e.recipient_hex === settler ? "ff".repeat(32) : e.recipient_hex;
   const leaf = concat([tag("SSQEXIT3"), unhex(vault)]), zero = unhex(SOL);
@@ -153,7 +158,7 @@ export function nativeExitProof(vault: string, batch: bigint, exits: NodeBatch["
     layer = next;
     empty = parent(empty, empty);
   }
-  return { batch, index: BigInt(index), recipient: to(x), amount: BigInt(x.lamports), siblings };
+  return { batch, index: BigInt(index), recipient: to(x), amount: BigInt(mint === undefined ? x.lamports : x.tokens!), ...(mint ? { mint } : {}), siblings };
 }
 
 /** A client for one pinned vault. The program checks the accounts again on execution. */
@@ -243,8 +248,9 @@ export class CleanVault {
   }
 
   /** Deposit SOL or SPL tokens. The wallet funds the first reserve, if needed. */
-  async deposit(to: string, amount: bigint, mint = SOL, source?: string, by?: Payer): Promise<Enqueued> {
+  async deposit(to: string, amount: bigint, mint = SOL, source?: string, by?: Payer, expectedDecimals?: number): Promise<Enqueued> {
     const { decimals, token2022 } = await this.#asset(mint);
+    if (expectedDecimals !== undefined && expectedDecimals !== decimals) throw new Error("Wrong mint decimals.");
     return this.#enqueue(await this.#read(), { deposit: { to, amount, mint, decimals } }, token2022, source, by);
   }
 

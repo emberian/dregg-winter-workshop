@@ -68,7 +68,12 @@ function acts(desk: Desk) {
   let next: { name: string; order: BearerOrder } | undefined;
   const of = doing(async () => {
     const { name, order } = next!;
-    await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order)));
+    if (desk.chain.network()?.oneTime && order.action.do === "dealer_trade") {
+      const changes = order.changes.filter(c => c.delta !== 0n);
+      if (changes.length !== 1) throw new Error("Choose one leg per order.");
+      const { kind, delta } = changes[0]!;
+      await desk.session.act(l => l.dealerFill(name, order.home, kind, delta, -order.cash));
+    } else await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order)));
     desk.refresh();
     return "Done. It is in your public account.";
   });
@@ -125,7 +130,7 @@ function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder
       <p class="fine">With your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
       <button type="button" class="primary" disabled={!online() || busy()} aria-busy={busy()} onClick={() => p.by.start(p.name, p.order)}>{busy() ? "Sending…" : p.name}</button>
     </Show>
-    <details class="desk-sign"><summary>{p.label}</summary>
+    <Show when={!p.desk.chain.network()?.oneTime || p.order.action.do !== "dealer_trade"}><details class="desk-sign"><summary>{p.label}</summary>
     <p class="fine">An external signer is required. The node sees your public account and order. Network fee {sol(actionFee)}.</p>
     <Field name="Account public key" value={key()} set={s => { setKey(s); setReview(); ask.clear(); send.clear(); }} />
     <Go of={ask} name="Check account and quote" disabled={!key() || !online() || send.state().is === "busy"} />
@@ -139,7 +144,7 @@ function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder
       <Field name="Detached signature (hex)" value={sig()} set={setSig} />
     </>}</Show>
     <Go of={send} name="Submit signed order" disabled={!online() || !current() || !sig()} />
-  </details></Show>;
+  </details></Show></Show>;
 }
 
 // These actions have no Cipherclerk approval method yet. Let a signer review the

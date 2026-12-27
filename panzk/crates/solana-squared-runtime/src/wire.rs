@@ -358,6 +358,8 @@ const PROVED_POOL: u8 = 42;
 const ORDERED: u8 = 43;
 const ROOT_PAYMENT: u8 = 54;
 const ROOT_CLEARING: u8 = 55;
+const ISSUED: u8 = 56;
+const ISSUE_PART: u8 = 57;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
 const MOSAIC: u8 = 45;
@@ -587,6 +589,16 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.u8(34);
             w.bytes(&l.to_bytes());
         }
+        Proof::Issued(i) => {
+            w.u8(ISSUED);
+            w.u64(i.number);
+            w.u64(i.kind);
+            w.u64(i.units as u64);
+            w.u64(i.signed.until);
+            w.bytes(&i.signed.by.to_bytes());
+            w.bytes(&i.program.node_bytes());
+        }
+        Proof::IssuePart => w.u8(ISSUE_PART),
         Proof::Proven(t) => {
             w.u8(PROVEN);
             w.bytes(&t.node_bytes());
@@ -1077,6 +1089,14 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
+        ISSUED => {
+            use panzk_zkvm::solana_squared::step::rights_proof::{Issue, Signed};
+            let (number, kind, units, until) = (r.u64()?, r.u64()?, r.u64()? as i64, r.u64()?);
+            let signed = Signed { by: Signature::from_bytes(r.slice(1 << 16)?)?, until };
+            let program = ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?;
+            Proof::Issued(Box::new(Issue { program, number, kind, units, signed }))
+        }
+        ISSUE_PART => Proof::IssuePart,
         PROVEN => Proof::Proven(Box::new(ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?)),
         MOSAIC => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(r.slice(1024)?).ok()?)),
         PANEL => Proof::Panel(Box::new(PanelLeg::from_bytes(r.slice(1 << 17)?)?)),

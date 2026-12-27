@@ -29,6 +29,7 @@ use dreggference_wire::pool5::DrgPool5Note;
 use crate::keys::{Account, NO_VAULT, in_vault};
 use crate::notes::{NoteKeys, Record};
 use crate::solana::{account, sol};
+use dsig_solana_wire::ledger_run::{Crossing, compress, owed, token_kind};
 
 type H32 = Hex<32>;
 
@@ -41,6 +42,8 @@ record! {
         commitment: Hex<50>,
         /// The nonces of its account that were signed for here.
         signed: Option<Vec<Num>>,
+        /// Token asset and amount transferred alongside the lamports.
+        tokens: Option<[Num; 2]>,
     }
 }
 
@@ -64,6 +67,7 @@ choice! {
     pub enum What {
         /// Lamports to an address on L1.
         Leave { to: H32 },
+        TokensOut { to: H32, mint: H32, decimals: Num, amount: Num },
         /// Lamports into a link.
         Give { link: Link },
         /// Lamports out of one.
@@ -86,6 +90,7 @@ choice! {
         /// Two receipt blocks for a personal book. The one-time leg binds the exact net moves.
         Listing { market: H32, asset: Num, slip: [Num; 8] },
         /// A sweep of a proof-settled price ladder (`DarkLadderSweep`), moving quote SOL and base tokens with `ladder`.
+        Dealer { issuer: H32, number: Num, kind: Num, buy: bool, units: Num },
         Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
     }
 }
@@ -278,8 +283,16 @@ impl Update {
     pub fn shown(&self) -> Digest {
         let (kind, other) = match &self.what {
             What::Leave { to } => (0u8, to.0.to_vec()),
-            What::Give { link } => (1, link.seed.0.to_vec()),
-            What::Take { link } => (2, link.seed.0.to_vec()),
+            What::TokensOut { to, mint, decimals, amount } => (
+                12, [&to.0[..], &mint.0, &decimals.0.to_le_bytes(), &amount.0.to_le_bytes()].concat(),
+            ),
+            What::Give { link } | What::Take { link } => {
+                let mut data = link.seed.0.to_vec();
+                if let Some(pair) = link.tokens {
+                    for n in pair { data.extend(n.0.to_le_bytes()); }
+                }
+                (if matches!(self.what, What::Give { .. }) { 1 } else { 2 }, data)
+            }
             What::Agent { agent, deed } => (5, [&agent.0[..], &deed.bytes(&[0; 50], self.lamports.0)].concat()),
             What::Fund { contract } => (3, contract.0.to_vec()),
             What::Earn { contract } => (4, contract.0.to_vec()),
@@ -301,6 +314,9 @@ impl Update {
                 }
                 (9, data)
             }
+            What::Dealer { issuer, number, kind, buy, units } => (
+                13, [&issuer.0[..], &number.0.to_le_bytes(), &kind.0.to_le_bytes(), &[u8::from(*buy)], &units.0.to_le_bytes()].concat(),
+            ),
             What::Sweep { ladder, asset, buy, tokens } => (
                 11,
                 [&ladder.0[..], &asset.0.to_le_bytes(), &[u8::from(*buy)], &tokens.0.to_le_bytes()].concat(),
@@ -320,6 +336,13 @@ impl Update {
             return Err("fee exceeds the approved maximum".into());
         }
         match &self.what {
+            What::TokensOut { mint, decimals, amount, .. } => {
+                if mint.0 == [0; 32] || decimals.0 > 255 || amount.0 == 0 || amount.0 >= 1 << 62 || self.lamports.0 != 0 || self.fee.0 >= 1 << 62 {
+                    return Err("Invalid SPL withdrawal".into());
+                }
+            }
+            What::Give { link } | What::Take { link } if link.tokens.is_some_and(|[a, n]| a.0 == 0 || n.0 == 0 || n.0 >= 1 << 62) =>
+                return Err("Invalid token payment".into()),
             What::ShieldReturn { asset, tokens, .. } if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 >= 1 << 62 =>
                 return Err("A token payment needs a non-native asset and a positive amount below the ledger limit.".into()),
             What::ShieldReturn { .. } => {}
@@ -332,6 +355,12 @@ impl Update {
                 }
             }
             What::Listing { .. } => return Err("Invalid order book receipt".into()),
+            What::Dealer { units, kind, .. } => {
+                if kind.0 >= 32 || units.0 == 0 || units.0 >= 1 << 62 || self.lamports.0 == 0 || self.lamports.0 >= 1 << 62
+                    || self.fee.0 >= 1 << 62 || self.lamports.0 + self.fee.0 >= 1 << 62 {
+                    return Err("Invalid dealer payment".into());
+                }
+            }
             What::Sweep { asset, buy, tokens, .. } => {
                 if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 == 0 || self.lamports.0 >= 1 << 62 || self.fee.0 >= 1 << 62 {
                     return Err("A ladder sweep needs a non-native asset, positive amounts, and amounts below the ledger limit.".into());
@@ -354,7 +383,7 @@ impl Update {
     /// Everywhere else it changes the key first and draws which comes next, and where a leg begins under it. The ledger takes an order at the account's own nonce and beside no change of key, so
     /// an order's place cannot be drawn: it is signed when the change is done.
     fn places(&self, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
-        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. }));
+        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Dealer { .. }));
         let of = now / GENERATION;
         // The choice that a nonce changes the key to, if it is for that.
         let chose = |n: u64| step::LEG_KEYS.checked_sub(place_of(n)).filter(|c| *c < u64::from(step::CHOICES)).map(|c| c as u32);
@@ -392,15 +421,25 @@ impl Update {
         // The number of the wallet's part where the next key begins is drawn when it signs, and is in nothing that is said here.
         let (change_at, leg_at, _) = self.places(0, 0, None)?;
         let (n, fee) = (sol(self.lamports.0), effect(Level::Pay, "Fee", sol(self.fee.0)));
+        let link_amount = |l: &Link| match l.tokens {
+            Some([a, t]) => format!("{} and {}", n, of_asset(a.0, t.0)),
+            None => n.clone(),
+        };
         let (title, mut effects) = match &self.what {
             What::Leave { to } => {
                 let to = account(&solana_key(&to.0), &me.public_key.0);
                 ("Pay to a Solana address", vec![effect(Level::Pay, "Pays", n), info("On Solana, to", to), fee])
             }
+            What::TokensOut { to, mint, decimals, amount } => (
+                "Withdraw SPL tokens",
+                vec![info("Mint", account(&solana_key(&mint.0), &me.public_key.0)),
+                     effect(Level::Pay, "Pays", format!("{} base units ({} decimals)", amount.0, decimals.0)),
+                     info("On Solana, to", account(&solana_key(&to.0), &me.public_key.0)), fee],
+            ),
             What::Give { link } => (
                 "Pay by a link",
                 vec![
-                    effect(Level::Pay, "Pays", n),
+                    effect(Level::Pay, "Pays", link_amount(link)),
                     warn("To whoever opens the link", "until somebody has taken it, you can take it back"),
                     fee,
                     info("The link's account", at_link(link)?),
@@ -408,7 +447,7 @@ impl Update {
             ),
             What::Take { link } => (
                 "Take a payment",
-                vec![effect(Level::Receive, "Receives", n), info("From the link's account", at_link(link)?)],
+                vec![effect(Level::Receive, "Receives", link_amount(link)), info("From the link's account", at_link(link)?)],
             ),
             What::Fund { contract } => (
                 "Pay into a contract",
@@ -474,6 +513,12 @@ impl Update {
                 }
                 ("Swap on a proof-settled venue", e)
             }
+            What::Dealer { issuer, kind, buy, units, .. } => (
+                if *buy { "Buy a bearer claim" } else { "Sell a bearer claim" },
+                vec![info("Issuer", account(&solana_key(&issuer.0), &me.public_key.0)),
+                    effect(if *buy { Level::Receive } else { Level::Pay }, "Bearer claim", format!("{} units of leg {}", units.0, kind.0 + 1)),
+                    effect(if *buy { Level::Pay } else { Level::Receive }, "SOL", n), fee],
+            ),
             What::Sweep { ladder, asset, buy, tokens } => {
                 let (title, pay, get) = if *buy {
                     ("Buy from the price ladder", n, of_asset(asset.0, tokens.0))
@@ -545,9 +590,25 @@ impl Update {
         } else {
             None
         };
-        if matches!(&self.what, What::Listing { .. } | What::Order { .. }) {
+        if matches!(&self.what, What::Listing { .. } | What::Order { .. } | What::Dealer { .. }) {
             let mine = next.as_ref().unwrap_or(now);
             let (market, tx) = match &self.what {
+                What::Dealer { issuer, number, kind, buy, units } => (*issuer, if let Some(nonce) = plan_leg {
+                    // RightsTx::salt and ::names. Cell order is issue(holder, issuer).
+                    use dsig_solana_wire::{ledger_run::home_of, wind_out::rights::cell_vk};
+                    let (home, at) = (short(&issuer.0), short(&here));
+                    let d = if *buy { units.0 } else { units.0.wrapping_neg() };
+                    let changes = |delta| chain(&[home, [kind.0, delta, 0, 0]]);
+                    let salt = chain(&[[26, number.0, 0, 0], home, changes(d.wrapping_neg()), at, changes(d)]);
+                    let cell = |k: Root| home_of(&cell_vk(&home, kind.0), None, &[0, k[1], k[2], k[3]], k[0]);
+                    let rights = home_of(&[28, 0, 0, 0], None, &[0; 4], 0);
+                    let tx = step::tx_of(&salt, &[], &[home, at, cell(at), cell(home), rights]);
+                    let delta = if *buy { -all } else { n - self.fee.0 as i64 };
+                    let state = short(&self.commitment.0);
+                    let digest = chain(&[tx, at, state, [delta as u64, 0, 0, 0], state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
+                    push_sig(mine, here, nonce, &digest, None, &mut auth, &mut uses)?;
+                    tx
+                } else { [0; 4] }),
                 What::Listing { market, asset, slip } => (*market, if let Some(nonce) = plan_leg {
                     let [a, b, c, d, e, f, g, h] = slip.map(|v| v.0);
                     let salt = chain(&[[a, b, c, d], [e, f, g, h], [nonce, 0, 0, 0]]);
@@ -583,7 +644,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } => None,
+            What::TokensOut { .. } | What::Dealer { .. } | What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -592,6 +653,7 @@ impl Update {
             _ => plan_shared(l.nonce.0, &nonces(&l.signed), draw(8)),
         }, state: short(&l.commitment.0), moves, keys });
         let (legs, exits) = match &self.what {
+            What::TokensOut { .. } => (vec![own(-all)], vec![]),
             What::Leave { to } => (vec![own(-all)], vec![(short(&to.0), self.lamports.0)]),
             What::Give { .. } => ([Some(own(-all)), of_link(n)].into_iter().flatten().collect(), vec![]),
             What::Take { .. } => ([of_link(-all), Some(own(n))].into_iter().flatten().collect(), vec![]),
@@ -600,7 +662,7 @@ impl Update {
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
             What::Sweep { buy, .. } => (vec![own(if *buy { -all } else { n - self.fee.0 as i64 })], vec![]),
-            What::Order { .. } | What::Listing { .. } => unreachable!(),
+            What::Dealer { .. } | What::Order { .. } | What::Listing { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
@@ -646,8 +708,21 @@ impl Update {
             }
             _ => {}
         }
-        let tx = step::tx_of(&salt, &exits, &keys);
-        for g in &legs {
+        let tx = if let What::TokensOut { to, mint, decimals, amount } = &self.what {
+            // step::encoding::l1_asset and tx_of, with a token crossing, never a native exit.
+            let mint = short(&mint.0);
+            let d = decimals.0 as u8;
+            let asset = (chain(&[mint, [19, token_kind(d), 0, 0]])[0] & 0xffff_ffff_ffff) | (0x351d << 48);
+            token_moves = (asset, amount.0.wrapping_neg());
+            let exit = Crossing::token_back(short(&to.0), amount.0, d, mint);
+            chain(&[compress(&salt, &owed(&[exit])), keys[0]])
+        } else {
+            step::tx_of(&salt, &exits, &keys)
+        };
+        for (i, g) in legs.iter().enumerate() {
+            if let Some([a, t]) = other.as_ref().and_then(|(_, link)| link.tokens) {
+                token_moves = (a.0, if i == 0 { t.0.wrapping_neg() } else { t.0 });
+            }
             let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, token_moves.0, token_moves.1, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.until.0, 0]]);
             push_sig(g.keys, g.address, g.nonce, &digest, Some(self.until.0), &mut auth, &mut uses)?;
         }

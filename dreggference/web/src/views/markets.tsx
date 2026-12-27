@@ -113,7 +113,12 @@ export function Markets(p: {
           </Show>
           <WayOut session={session} into="trade" />
         </section></Show>
-        <Show when={closed(x())}><p class="notice" role="status">This network settles by proofs, and they don’t cover this market yet. You can look at it, but you can’t trade in it. <a href="#/markets/notes">Trade where you can</a></p></Show>
+        <Show when={closed(x())}><p class="notice" role="status">
+          <Show when={kind === "claims" && x().claims.some(c => c.of.address === address && c.dealer?.proofMode === "l1_proof")}
+            fallback={<>This network settles by proofs, and they don’t cover this market yet. You can look at it, but you can’t trade in it. <a href="#/markets/notes">Trade where you can</a></>}>
+            Choose Dealer to buy or sell public bearer claims. Private claims and orders in the hall are unavailable here.
+          </Show>
+        </p></Show>
         <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>

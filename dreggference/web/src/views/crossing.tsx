@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // One account, one life that moves: SOL between Solana and the ledger, what is on its way home, and where an account is now.
-import { Match, Show, Switch, createSignal } from "solid-js";
+import { For, Match, Show, Switch, createSignal } from "solid-js";
 import type { Crossing as Where } from "../../wallet-ext/src/ledger";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, size, sol, units } from "../format";
 import { PAYMENT_FEE, mostOut } from "../lib/own_account";
 import type { Session } from "../session";
-import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
+import { Copy, CopyButton, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
-import { onDevnet } from "./links";
+import type { BridgedMint } from "../../wallet-ext/src/wallet";
+import { linkTo, onDevnet } from "./links";
 import { depositFloor, payable, rentAt, solanaRent, toPayIn } from "./outside";
 import { WayOut } from "./way_out";
 
@@ -72,9 +73,12 @@ export function Crossing(p: { chain: Chain; session: Session }) {
           </Switch>
         </Panel>
       </div>
+      <Show when={account()?.mine && p.chain.network()?.oneTime && p.chain.network()?.proved}>
+        <For each={p.chain.network()?.bridgedMints}>{mint => <TokenMove mint={mint} chain={p.chain} session={session} />}</For>
+      </Show>
       <Show when={session.view()?.exits.length}><Panel title="Withdrawals to Solana">
         <ul class="exits"><Rows each={session.view()!.exits} by={x => x.id}>{x => { const claim = doing(async () => { await session.act(l => l.claim(x.id)); }); return <li>
-          <strong>{sol(x.lamports)}</strong>
+          <strong>{x.token ? decimal(BigInt(x.token.amount), x.token.decimals) + " SPL · " + base58(x.token.mint) : sol(x.lamports)}</strong>
           <span class="quiet">{x.claimed ? "Paid out on Solana" : x.settled ? "Settled, and ready to be paid out" : <>Solana has not settled <a href={"#/network/batch/" + x.seq}>batch {x.seq}</a> yet</>}</span>
           <Show when={x.settled && !x.claimed}><Show when={x.ofNote}><small>This came from a private note. Claiming it publicly links your address with the recipient’s address on Solana. The recipient or anyone else can claim it instead.</small></Show><Go of={claim} name={x.ofNote ? "Claim with my address visible" : "Pay it out"} quiet={x.ofNote} /></Show></li>; }}</Rows></ul>
       </Panel></Show>
@@ -92,6 +96,38 @@ export function Crossing(p: { chain: Chain; session: Session }) {
       <Show when={connected()}><Activity session={session} /></Show>
     </div>
   </>;
+}
+
+function TokenMove(p: { mint: BridgedMint; chain: Chain; session: Session }) {
+  const b = p.mint, [amount, setAmount] = createSignal(""), [to, setTo] = createSignal(""), [link, setLink] = createSignal("");
+  const available = () => {
+    const a = good(p.session.view()?.account);
+    return a?.asset === b.asset ? BigInt(a.tokens) : 0n;
+  };
+  const read = () => {
+    const n = units(amount(), b.decimals);
+    if (!n) throw new Error("Enter a positive token amount.");
+    return n;
+  };
+  const deposit = doing(() => p.session.act(l => l.depositTokens(b, read())));
+  const withdraw = doing(() => p.session.act(l => l.withdrawTokens(b, read(), to())));
+  const send = doing(async () => {
+    setLink("");
+    const entry = await p.session.actEntry(l => l.give(PAYMENT_FEE, [b.asset, String(read())]), true);
+    if (entry.link) setLink(linkTo(p.chain, entry.link.seed));
+  });
+  return <Panel title="SPL tokens">
+    <Facts of={[["Mint", <Copy text={base58(b.mint)} what="the mint" />], ["On Solana²", <strong>{decimal(available(), b.decimals)} SPL</strong>]]} />
+    <Field name="Token amount" value={amount()} set={v => { setAmount(v); deposit.clear(); send.clear(); withdraw.clear(); }} numeric placeholder="0" />
+    <Go of={deposit} name="Deposit tokens" busy="Depositing…" />
+    <p class="fine">Deposit from the associated token account of your Solana address. You need SOL there for fees and rent.</p>
+    <Go of={send} name="Make a token link" disabled={!available()} busy="Making the link…" quiet />
+    <p class="fine">Anyone with the link can take the tokens and 0.000005 SOL for their withdrawal fee. Sending costs another 0.000005 SOL.</p>
+    <Show when={link()}>{url => <CopyButton name="Copy token link" text={url()} />}</Show>
+    <Field name="Solana recipient" value={to()} set={v => { setTo(v); withdraw.clear(); }} placeholder={p.session.me()?.address ?? ""} />
+    <p class="fine">Enter the owner’s address, or leave it blank for your own. The recipient needs an associated token account for this mint.</p>
+    <Go of={withdraw} name="Withdraw tokens" disabled={!available()} busy="Withdrawing…" quiet />
+  </Panel>;
 }
 
 /** Where an account is, as each side says it. */

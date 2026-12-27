@@ -106,7 +106,9 @@ impl ProofMode {
     // The variable-width book checks a legacy dealer locally. The Mosaic
     // key is specific to the old three-pure-payout statement.
     pub(crate) fn dealer(env: &Env, ledger: &Ledger, dealer: &ScoringDealerVault) -> Self {
-        if !panzk_zkvm::solana_squared::venue_circuit::dealer_supported(&dealer.state) {
+        if env.proved && env.venues && env.markets.as_ref().and_then(|e| e.dealer_shape).is_some_and(|s| dealer.bound_at(ledger, s)) {
+            L1Proof
+        } else if !panzk_zkvm::solana_squared::venue_circuit::dealer_supported(&dealer.state) {
             Unproved
         } else if is_mosaic_account(env, ledger, &dealer.address, mosaic::Venue::ScoringDealer)
             && panzk_zkvm::solana_squared::venue_circuit::mosaic_dealer_supported(&dealer.state) {

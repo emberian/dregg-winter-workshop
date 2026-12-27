@@ -124,6 +124,28 @@ npm run dev        # http://127.0.0.1:5173
 
 The modules took half an hour to build on the same machine, the first time.
 
+## Bring an SPL token in and take it out
+
+A fresh localnet with `--bridge-mint <base58-mint>:<decimals>` opens the V3 custody vault. The mint must exist on the local Solana cluster before you deposit. Use a node built with `--features last-proof` and its matching batch circuit, as below. You can repeat the option for more mints. The public account holds SOL and one other asset at a time. The recipient of a withdrawal needs the associated token account for that mint.
+
+On the **You** page, open **Move SOL** and find the mint under **SPL tokens**. You can deposit tokens from your Solana wallet, send some by a link, or withdraw to a Solana account owner. A link includes 0.000005 SOL for the receiver's withdrawal fee. Keep the link private until it is taken.
+
+To run the two-wallet Chromium journey on a machine with Playwright, build the app first, then run the following from the repository root. The test starts a separate localnet at base port 28400. It creates a fresh mint, gives the sender its fixed supply, and checks the vault settlement, payout and exact token balances.
+
+```sh
+scripts/emit-all solift/last-proof-custody solift/vault-node solift/stake solift/vault-trampoline solift/escape-item
+cargo build --locked --release -p solana-squared-node --bin solana-squared --features last-proof
+export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
+export SOLANA_SQUARED_SBF_SO="$PWD/dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so"
+export LAST_PROOF_ROOM="$PWD/dsig-v2/crates/dsig-lastproof/artifacts"
+export SOLANA_SQUARED_LAST_PROOF_SO="$LAST_PROOF_ROOM/last_proof.so"
+export SOLANA_SQUARED_BATCH_CIRCUIT="$(cat "$LAST_PROOF_ROOM/last_proof.name")"
+cd dreggference/web
+DEMO_ONLY=spl_crossing node --test scripts/demo-journeys.test.mjs
+```
+
+Keep the node and verifier from the same build. The custody proof includes opening a public account. Adding that operation changes the verifier and its circuit name. The normal demo in the venues room uses a separate vault and has no SPL reserve.
+
 ## A network that stays
 
 A local Solana validator keeps its ledger on disk across restarts. A proof network has one of two vaults. Where `keygen` finds the name of the batches' circuit in its environment, the vault is `vault_node.so` beside a verifier, a stake program and a trampoline, and the rest of this section is about that one. Where it finds none, the vault is `solana_squared_sbf.so`, which checks each proof itself: name it with `--program` or `SOLANA_SQUARED_SBF_SO`. The escape circuit's name alone is refused.
