@@ -70,6 +70,8 @@ test("readNetwork and Wallet.connect preserve L1 proof settlement status and rej
     { l1Proved: 1 },
     { settledBy: "magic" },
     { proved: true, settledBy: "committee" },
+    { l1Proved: false, settledBy: "proof" },
+    { settled_by: "proof", settledBy: "committee" },
     { proved: false, l1_proofs: { room: "venues" } },
     { l1Proofs: { room: "" } },
     { l1Proofs: { room: "venues", venues: [{ venue: "DarkLadder", vk: "deadbeef" }] } },

@@ -93,11 +93,7 @@ export function readNetwork(v: unknown): Network {
     const s = n[k];
     if (s !== undefined) {
       if (s !== "proof" && s !== "committee") throw new Error(k + " is not proof or committee.");
-      const isProof = s === "proof";
-      // `l1Proved: false` with `settledBy: "proof"` can occur on StepLedgerRun (claimless without ZK proof);
-      // reject only an explicit claim that `proved` is true on a committee vault.
-      if (proved === true && !isProof) throw new Error("Conflicting L1 proof settlement mode.");
-      if (proved === undefined) proved = isProof;
+      checkBool(k, s === "proof");
     }
   }
   let l1Proofs: L1ProofsStatus | undefined;
