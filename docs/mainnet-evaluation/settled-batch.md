@@ -85,13 +85,18 @@ the wiring, trace and links from a single member whose claims are true. The alte
 opening or batch set for this replay. Neither result extracts a trace from acceptance alone. Those interactive counts
 give no bound here on choosing a replay adaptively from hash challenges.
 
-[`settled_ledger_from_calls`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalRecordedLedger.lean)
-combines this reduction with [`RecordedOpening.evidence`](../../solana-lift/lean/SolanaLift/Whole/RecordedOpening.lean).
+[`settled_ledger_from_calls`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalRecordedLedger.lean#L31)
+combines this reduction with [`RecordedOpening.evidence`](../../solana-lift/lean/SolanaLift/Whole/RecordedOpening.lean#L254).
 It starts from recorded verifier calls and a journal, without taking a ready-made oracle view or `MultiEvidence`.
-It still takes the installed image and transcript conditions, defined inputs, opening soundness, binding and fixed cells,
+[`RecordedOpening.known`](../../solana-lift/lean/SolanaLift/Whole/RecordedOpening.lean#L120) uses those calls and proof that
+each loaded the image's read-only bytes to establish that every simulated read is defined (`KnownInputs`).
+The ledger theorem still takes the installed image and transcript conditions, opening soundness, binding and fixed cells,
 matching receipt and custody room, the three extraction conditions above and the ledger and journal inputs.
-A conflict in the authenticated opening or a discrepancy in the closing arithmetic is a separate outcome.
-After the verifier exceptions, it gives the 32 statement words, `SettledRun` and `SettledBy`. The ledger hash and
+
+An authenticated opening conflict and a closing arithmetic discrepancy are separate from the counted cases
+(`Unlucky`, `Hit`, `OpeningSmall` and `BatchSmall`). For `plan18` with column offsets, the [first 30 of 41 weight inputs agree](../../solana-lift/lean/SolanaLift/Whole/RecordedSeed.lean#L383).
+The [first difference](../../solana-lift/lean/SolanaLift/Whole/RecordedSeed.lean#L356), if any, must be among the seven products or four opening batches.
+Outside the verifier exceptions, `settled_ledger_from_calls` gives the 32 statement words, `SettledRun` and `SettledBy`. The ledger hash and
 prefix-conflict alternatives still apply. The ledger branch gives the actions and exact cursor.
 With a trace satisfying `Rows`, `Covered` and `LinksOk custodyBook`, [`settled_ledger_of_extraction`](../../solana-lift/lean/SolanaLift/Whole/CustodyLedger.lean)
 is the shorter route from `MultiEvidence`.
@@ -195,8 +200,23 @@ The proof recovers the outbox tag, exit root and exit count from the [settlement
 The [first 80 data bytes](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveOutbox.lean#L251) persist up to the claim.
 The claimed count and bitmap can change.
 
-For a direct exit without a call or settler sentinel, [`claim_native`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditNative.lean)
-proves the native credit, including a possible return of rent when the recipient also opened the account.
+[`Archive.archived_claim`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveSettled.lean#L67)
+starts from a checkpoint, settlement and later claim in one `CleanAssumes` history. It takes `SettleInput`,
+the claim opcode and matching keys, the record conditions above for a partial cut, `Fresh` and `Outbox.Survives`.
+It still needs `MultiEvidence`, `ReceiptAt`, `CustodyRoom` for `custodyBookWords`, `BookCfg` and a valid starting
+ledger under the pre-root with the hash evidence above.
+The old cursor must match the ledger's inbox index and the queue must agree on the records consumed by this settlement.
+
+The proof reconstructs the journal and boundary. It gives both account walks, layouts and dispatches,
+`SettleOnce`, the claim's `Turn` and `SameOutbox`. It uses `settled_claim_at_run`, retaining `Unlucky`, `View.Broke`,
+`Groundless`, `Broken` and `PrefixConflict` as alternatives to `SettledActions` with the exact final cursor and
+`PaidAt` (indexed exit or path collision).
+
+Two balance guarantees hold even in the five exception cases. If [`PaysLamports`](../../solana-lift/lean/SolanaLift/Vault/CleanReserve.lean#L36)
+holds, the vault's balance falls by the amount shown. If the mint and call hash are zero and the recipient differs
+from the settler sentinel, [`claim_native`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditNative.lean#L187)
+proves that the recipient gains that amount, plus a possible rent refund if the recipient also opened the outbox.
+
 For a positive classic token payment, [`claim_site`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditSite.lean)
 identifies the transfer invocation. [`CleanAssumes.claim_credit`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCredit.lean)
 derives the change to the destination token account given `OwnerCalls` for the invoked SPL program and room for the amount
@@ -232,7 +252,7 @@ reserve and rent covered (`clean_vault_sol_reserve_accounting_sound`), and only 
 
 ## Open
 
-* **History and verifier.** The history assumes careful invocations (`Fair.careful`), including distinct keys for distinct key pointers and no writable executable accounts. [`History.custody_today`](../../solana-lift/lean/SolanaLift/Ran/CustodyAdmission.lean) derives those conditions for a transaction with the specified replay checks, decoded sysvar, course log and layout exclusions. The general `MultiEvidence` interface assumes opening agreement (`View.agrees`) and defined inputs (`MultiExecution.known`). The recorded-call route replaces the former with explicit failure cases. The remaining requirements are tracked in the [assumptions register](what-solana-squared-assumes.md#owed).
+* **History and verifier.** The history assumes careful invocations (`Fair.careful`), including distinct keys for distinct key pointers and no writable executable accounts. [`History.custody_today`](../../solana-lift/lean/SolanaLift/Ran/CustodyAdmission.lean) derives those conditions for a transaction with the specified replay checks, decoded sysvar, course log and layout exclusions. The general `MultiEvidence` interface assumes opening agreement (`View.agrees`) and defined inputs (`MultiExecution.known`). The recorded-call route derives defined reads and replaces the agreement premise with explicit failure cases. The remaining requirements are tracked in the [assumptions register](what-solana-squared-assumes.md#owed).
 * **Account history.** Applying these results to a deployment still requires a matching history and the checkpoint, key, header and funding observations above. The starting ledger's inbox index must equal the vault's old cursor. Each consumed record must map to the deposit at the corresponding queue index. The account history alone does not establish either ledger premise.
 * **Exits.** The classic token result needs callee evidence. It does not establish credits for every token program or every escape. [`escape_item.so`](../../solana-lift/lean/SolanaLift/Shown/EscapeItemBase.lean#L156) can write the separate receipt for `OP_ESCAPE_FROZEN`.
 * **Forced inclusion.** With a zero committee root the [vault code](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L580) requires an expired force window and strict cursor progress. A forced call enters the book as value. Replaying the deposit does not execute the call's payload.
