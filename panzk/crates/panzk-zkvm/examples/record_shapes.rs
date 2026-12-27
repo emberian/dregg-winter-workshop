@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|general-ladder|orders|fold|keys|root|root-key|l1|last|custody|micro|small]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|general-ladder|general-dealer|general-gauge|orders|fold|keys|root|root-key|l1|last|custody|micro|small]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -145,6 +145,14 @@ fn run() -> Result<(), Failed> {
             "general-ladder" => {
                 use panzk_zkvm::solana_squared::venue_circuit::general;
                 write(&format!("verifier/{}", general::LADDER_SHAPE), &mut || Ok(general::ladder_shape_files()?))?;
+            }
+            "general-dealer" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general;
+                write(&format!("verifier/{}", general::DEALER_SHAPE), &mut || Ok(general::dealer_shape_files()?))?;
+            }
+            "general-gauge" => {
+                use panzk_zkvm::solana_squared::venue_circuit::general;
+                write(&format!("verifier/{}", general::GAUGE_SHAPE), &mut || Ok(general::gauge_shape_files()?))?;
             }
             "legs" => {
                 write("verifier/cpmm", &mut || Ok(fission_child::shape_files()?))?;

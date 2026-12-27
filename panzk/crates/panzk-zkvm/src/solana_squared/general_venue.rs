@@ -453,6 +453,79 @@ pub fn ladder_shape_files() -> Result<Vec<(&'static str, String)>,String> {
     full_ladder().prove(ladder_room(), [71;32])?.files().map_err(|e| format!("ladder descriptor: {e:?}"))
 }
 
+/// Settlement of a complete dealer delivery uses two bearer cells for
+/// every changed inventory entry. The 16-column preset has room for the
+/// categorical rows plus a separate failure payout.
+pub const DEALER_SHAPE: &str = "general_dealer";
+pub const DEALER_COLUMNS: usize = 16;
+pub const DEALER_ROWS: usize = DEALER_COLUMNS + 1;
+/// A fixed-depth gauge is valid only between changes to the LP supply.
+pub const GAUGE_SHAPE: &str = "general_gauge";
+pub const GAUGE_UPDATES: usize = 16;
+
+fn full_dealer() -> Result<Run, String> {
+    use super::super::scoring_dealer::{DealerMove, ScoringDealerLeg, identity_states_q62, quote_bearer_fill};
+    let n = DEALER_COLUMNS;
+    let mut states = identity_states_q62(n);
+    states.push(vec![Q62_ONE / n as u64; n]);
+    let before = ScoringDealerState::founded_with_states(1003, 1_000_000, states, 112, 87)
+        .map_err(|e| format!("dealer sizing state: {e:?}"))?;
+    let key = DealerKey::of([31; 4], &before, 1);
+    let fill = quote_bearer_fill(&before, vec![0; n], (1..=n as u64).collect())?;
+    let action = DealerMove::Trade { fill: fill.clone() };
+    let (after, _) = ScoringDealerLeg { key, before: before.clone(), action }.step()?;
+    let parties = Parties { holder: [21; 4], number: 1 };
+    let mut place = [11; 14];
+    place[..4].copy_from_slice(&parties.transaction([11; 4], &fill)?);
+    trade(&key, &before, &after, &fill, parties, place)
+}
+
+fn full_gauge() -> Result<Run, String> {
+    use super::super::autopoietic_venue::{Cohort, DepthCurve, WatchedFeed, demo_kernel, kernel_digest};
+    use super::super::{bounty::KernelTerms, bounty_hunter::Weights, market_rule::Feed};
+    let (slbc, slrn) = demo_kernel();
+    let keeper = Curve { grace: 1, per_slot: 20, cap: 100 };
+    let feed = Feed::Ledger { inst: [7; 4], key: [8; 4], block: 4, way: vec![] };
+    let key = VenueKey {
+        base: 7, lot_size: 1, quote: 0, reward: 0, prices: vec![100],
+        kappa_bps: 12, kappa_prime_bps: 18, dealer: None, compile_bps: 1500, keeper_bps: 500,
+        reserve_floor: 100, epoch_cap: 1000, epoch_slots: 8,
+        liquidity: DepthCurve { target: 200, per_slot: 20 },
+        feeds: vec![WatchedFeed { feed, curve: keeper, slots_per_block: 1, from_block: 0 }],
+        keeper, kernel: KernelTerms {
+            owner: [0; 32], sponsor: [0; 32], reward: 50, given: 2, weights: Weights::default(),
+            max_steps: 8, max_nodes: 64, number: 0,
+        },
+        first_kernel: kernel_digest(&slbc, &slrn), min_shares: 1, start_slot: 0, number: 0,
+    };
+    let mut venue = key.genesis(slbc, slrn)?;
+    venue.gauge.endowment = 10_000;
+    venue.vault.base_lots = 100;
+    venue.vault.cohorts.push(Cohort { epoch: 0, shares: 100, fee_start: 0, inc_start: 0 });
+    let mut place = [11; 14];
+    place[5] = GAUGE_UPDATES as u64;
+    let updates = (0..GAUGE_UPDATES).map(|i| (place[5], 1001 + i as u64)).collect::<Vec<_>>();
+    gauge(&key, &venue, 0, &updates, place)
+}
+
+pub fn dealer_room() -> &'static SemTileCounts {
+    static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
+    ROOM.get_or_init(|| full_dealer().and_then(|r| r.room()).expect("registered dealer matrix"))
+}
+
+pub fn gauge_room() -> &'static SemTileCounts {
+    static ROOM: OnceLock<SemTileCounts> = OnceLock::new();
+    ROOM.get_or_init(|| full_gauge().and_then(|r| r.room()).expect("registered gauge window"))
+}
+
+pub fn dealer_shape_files() -> Result<Vec<(&'static str, String)>, String> {
+    full_dealer()?.prove(dealer_room(), [72; 32])?.files().map_err(|e| format!("dealer descriptor: {e:?}"))
+}
+
+pub fn gauge_shape_files() -> Result<Vec<(&'static str, String)>, String> {
+    full_gauge()?.prove(gauge_room(), [73; 32])?.files().map_err(|e| format!("gauge descriptor: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +660,24 @@ mod tests {
             proof.statement.outs[7] ^= 1;
             assert!(proof.verify().is_err());
         }
+    }
+
+    #[test]
+    fn registered_dealer_and_gauge_bind_the_credit_and_place() {
+        let dealer = full_dealer().unwrap();
+        let counts = dealer.execute().unwrap().activation_counts;
+        assert_eq!(counts[3], DEALER_ROWS * DEALER_COLUMNS);
+        let gauge = full_gauge().unwrap();
+        assert_eq!(gauge.execute().unwrap().activation_counts, [1, GAUGE_UPDATES, 1]);
+        for (run, room) in [(dealer, dealer_room()), (gauge, gauge_room())] {
+            let mut proof = run.prove(room, [24; 32]).unwrap();
+            for i in [1, 3, 8] {
+                proof.statement.outs[i] ^= 1;
+                assert!(proof.verify().is_err(), "changed word {i}");
+                proof.statement.outs[i] ^= 1;
+            }
+            proof.verify().unwrap();
+        }
+        assert!(order(DEALER_COLUMNS + 1).prove(dealer_room(), [27; 32]).is_err());
     }
 }
