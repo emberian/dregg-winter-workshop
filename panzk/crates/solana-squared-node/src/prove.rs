@@ -416,10 +416,11 @@ pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), Str
 /// check, as a job does.
 pub fn bench(room: &str, profile: BinZkProfile, gpu: bool, runs: u32) -> Result<(), String> {
     use panzk_zkvm::solana_squared::step::closed::mosaic;
-    let base = if room == mosaic::ROOM { "open" } else { room };
-    let full = ROOMS.iter().find(|r| r.0 == base).ok_or_else(|| format!("{room}: no such room"))?.1.full().map_err(|e| format!("{e:?}"))?;
-    let mut tape = full.proving_tape();
-    if room == mosaic::ROOM { mosaic::attach(&mut tape, &[])?; }
+    let tape = if room == mosaic::ROOM {
+        mosaic::sizing_tape()?
+    } else {
+        ROOMS.iter().find(|r| r.0 == room).ok_or_else(|| format!("{room}: no such room"))?.1.full().map_err(|e| format!("{e:?}"))?.proving_tape()
+    };
     let ms = |f: &dyn Fn() -> Result<usize, String>| -> Result<(), String> {
         for _ in 0..runs {
             let start = Instant::now();
@@ -450,7 +451,21 @@ fn prove_l1(room: &str, tape: &ProvingTape, profile: BinZkProfile, gpu: bool) ->
 mod tests {
     use super::*;
 
-    /// The size that the guide gives an operator is that of the proof for Solana that a network of `keygen`'s asks for, within a twentieth.
+    #[test]
+    fn mosaic_venues_benchmark_preserves_bounced_entries() {
+        use panzk_zkvm::solana_squared::step::closed::mosaic;
+        let tape = mosaic::sizing_tape().unwrap();
+        assert!(!tape.claims.is_empty());
+        assert!(mosaic::has_walk(&tape.published()));
+        let plain = ROOMS.iter().find(|r| r.0 == "open").unwrap().1.full().unwrap().proving_tape();
+        assert!(!mosaic::has_walk(&plain.published()));
+        assert_eq!(plain.claims, tape.claims);
+        let proof = mosaic::prove(mosaic::node_book(&crate::core::rooms_dir()).unwrap(), &tape.inst, tape.pre, tape.arena(), l1_opening(BinZkProfile::Everyday80, mosaic::ROOM), [1; 32]).unwrap();
+        assert_eq!(proof.statement.outs, plain.run().unwrap().statement.outs);
+        println!("full venues room: {} proof bytes", proof.words().unwrap().len() * 8);
+    }
+
+    /// The historical open-room measurement stays within a twentieth of today's proof size.
     #[test]
     fn the_guide_has_the_size_of_the_proof_that_a_network_asks_for() {
         let guide = include_str!("../../../../docs/guide/provers.md");

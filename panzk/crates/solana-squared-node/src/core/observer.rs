@@ -126,6 +126,11 @@ impl Worker {
                 Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert: warrant })])
             }
             L1ExecutionKind::L1ZkProof { room, .. } => {
+                // An ordinary step with recursive claims needs the child
+                // proofs. Its published step data alone cannot settle it.
+                if c.env.venues && !super::mosaic::has_walk(&s.data) {
+                    return Ok(vec![]);
+                }
                 let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
                 let at = l1.place(c.env.instance, header.tip)?;
                 let made = header_of(&at, l1.inbox, &header.prev_state, &header.post_state, &deposits, &exits, header.zoda).map_err(why)?;

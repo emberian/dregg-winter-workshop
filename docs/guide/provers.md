@@ -43,13 +43,25 @@ The build compiles the shaders with the `glslang` release that `dsig-v2/crates/d
 ## Measure a machine
 
 ```sh
-target/release/solana-squared prove-bench --room open --threads 8
-target/release/solana-squared prove-bench --room open --gpu
+target/release/solana-squared prove-bench --room venues --threads 8
+target/release/solana-squared prove-bench --room venues --gpu
 ```
 
 It times a full batch, once for the committee and once for Solana, checks each proof, and sends nothing anywhere. `--profile` is the network's, which its `/status` names; the default is what `keygen` writes, `everyday80`.
 
-A *room* is the shape a proof is made for: how many of each kind of action fit. A vault names one key, so it has one room. `keygen` makes a vault for the room `open`, since it is the smallest that takes every kind of entry of the queue. It has room for 20 transactions, 12 deposits, of which 8 to accounts of keys, 16 exits and 8 new accounts. A full batch of it at `everyday80`, on one core of a Ryzen AI 9 HX 370 held at 4 GHz with nothing else on it (2026-12-24, when it had room for 2 new accounts and 4 deposits to accounts of keys; its tables are as long now):
+A *room* fixes the shape of the proof. For a new proof network, `keygen` pins the
+`venues` key for a single batch. Use the room in `/status` when measuring an existing
+network. The venue room takes the same step as `open`, including 20 transactions,
+16 exits and 8 new accounts. It also checks one [public order per Mosaic
+venue](http-api.md#public-venue-transactions) and can leave up to 64 claims for
+Solana. All the step limits still apply. Send an order that does not fit with
+the others for the next batch. The benchmark fills the step and retains the
+claims of returned entries. The proof has the fixed room shape even when
+the step has no venue orders. At `everyday80` this full step produced
+282,696 bytes of proof words on 26 December 2026.
+
+The following measurements are for the earlier `open` room at `everyday80`,
+on one core of a Ryzen AI 9 HX 370 held at 4 GHz on 24 December 2026.
 
 | Room | Proof | Size | Proved in | Memory |
 |---|---|---|---|---|
@@ -80,7 +92,11 @@ A root settles all the batches under it, 64 at most, with 256 exits between them
 
 The sequencer decides by itself, and there is nothing to set. It measures how long a settlement and each kind of proof take. A batch is proved alone if Solana would come to it before it could be under a root, and is folded otherwise. A root is begun when Solana will need it by the time it is made, over the first proof that there is then, so that it has as many batches under it as could be folded until that moment. How many that is depends on the provers. Whatever the depth, each batch costs about one proof of the size of a fold, so with two provers that take 15 s for one, and a Solana that takes 8 s for a settlement, two batches settle at once; with six such provers, or a Solana that takes 30 s, it is four and more. `together.takes_ms` in the sequencer's `/status` has what it reckons with. A batch in which a [ledger inside the network](ledgers.md) settled always goes this way, by a root of its own if it comes alone. When Solana would wait and nothing is ready, the next batch is proved alone after all: one of the operator's provers that takes a fold and does nothing holds up the others for its lease, which is twice as long as such a fold has taken here, and for 30 seconds at least. A root that two provers in turn have let lie, each for its lease, is given up: its batches settle one by one, no other is begun for ten times as long as was lost, and the sequencer says `root_not_made`. Those in which a ledger inside settled have no other way, and wait for the next root.
 
-A batch may also come too late. Solana's vault takes none that leaves a deposit behind which has waited out the vault's window, whenever the batch was made. It asks that of the last batch of a settlement alone, so the sequencer sees to it that a root goes far enough, and a network whose provers were away gets through. That works for as long as the batch that took the oldest deposit in is among the next 64.
+A batch with a Mosaic venue order always settles alone. A root ends before
+that batch, and the next root can begin after it. Keep provers available
+to settle direct batches before a later deposit is overdue.
+
+A batch may also come too late. Solana's vault takes none that leaves a deposit behind which has waited out the vault's window, whenever the batch was made. It asks that of the last batch of a settlement alone, so the sequencer sees to it that a root goes far enough, and a network whose provers were away gets through. This requires a foldable span that takes the oldest deposit within 64 batches.
 
 **Which proofs are folded follows from the numbers of the batches.** The batches `a` to `b - 1` are folded at the number strictly between `a` and `b` that the largest power of two divides, and both halves in the same way: 3 to 9 are 3 and 4 to 7 in one half, and 8 and 9 in the other. So provers who know nothing of each other make proofs that fit, whatever the order, and none becomes useless because another chose other pairs. A batch that is late keeps back only the folds that have it. `n` batches take `n - 1` folds, of which at most `log2 n + 2` lie on top of one another. As long as somebody proves what can be proved, a span is done in that many rounds, whoever stalls (`PanZk.Zkvm.SplitRangeProverMarket`). A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
 

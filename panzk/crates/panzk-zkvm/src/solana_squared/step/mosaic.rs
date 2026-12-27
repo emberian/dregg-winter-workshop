@@ -407,8 +407,30 @@ pub fn counts() -> Result<SemTileCounts, StepError> {
     Ok(c)
 }
 
+fn base_room() -> l1::Room {
+    l1::ROOMS.iter().find(|r| r.0 == "open").expect("open step room").1
+}
+
 pub fn step_room() -> Result<SemTileCounts, StepError> {
-    l1::ROOMS.iter().find(|r| r.0 == "open").expect("open step room").1.counts()
+    base_room().counts()
+}
+
+/// A full open step can include bounced entries. Preserve their claims for
+/// the vault when measuring the fixed shape without any venue orders.
+pub fn sizing_tape() -> Result<ProvingTape, String> {
+    let mut t = base_room().full().map_err(|e| format!("{e:?}"))?.proving_tape();
+    if t.claims.len() > MAX_LEFT {
+        return Err("more external claims than fit the venue room".into());
+    }
+    walk(&mut t, &[])?;
+    Ok(t)
+}
+
+/// Recursive settlements have no direct claim walk. The observer must
+/// leave them to a closing and a root, even when their step data is public.
+pub fn has_walk(published: &[u8]) -> bool {
+    let start = 8 * super::CLAIMS_AT;
+    published.get(start..start + 8).is_some_and(|p| p != [0; 8])
 }
 
 /// The step and the venue book have different numbers of regions. Limit the
@@ -433,10 +455,14 @@ pub fn attach(t: &mut ProvingTape, proofs: &[Proof]) -> Result<(), String> {
     if proofs.len() != t.claims.len() || !fits(proofs) {
         return Err("venue witnesses do not fit the batch".into());
     }
+    walk(t, proofs)
+}
+
+fn walk(t: &mut ProvingTape, proofs: &[Proof]) -> Result<(), String> {
     let mut words = Vec::new();
-    for (c, p) in t.claims.iter().zip(proofs) {
+    for (i, c) in t.claims.iter().enumerate() {
         let digest = c.digest(&t.inst).ok_or("claim without a digest")?;
-        if let Proof::Mosaic(v) = p {
+        if let Some(Proof::Mosaic(v)) = proofs.get(i) {
             v.check_node(c)?;
             words.extend([TAKE, 0, 0, 0]);
             words.extend(digest);
