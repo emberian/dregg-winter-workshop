@@ -133,13 +133,29 @@ def row_file(path):
     return Path(path).name == '.gitignore' or any(registries.matches(path, key) for key in (GATES, ARTS))
 
 
+def three_way(path, old, ours, theirs):
+    """Git's own merge of one file. Edits that touch or overlap need a person."""
+    with tempfile.TemporaryDirectory(dir=Path.home() / 'claude-tmp') as d:
+        names = []
+        for name, value in (('ours', ours), ('old', old), ('main', theirs)):
+            (Path(d) / name).write_bytes(git('cat-file', 'blob', value[1]))
+            names.append(str(Path(d) / name))
+        p = subprocess.run(['git', 'merge-file', '-p', *names], capture_output=True)
+    if p.returncode:
+        raise ValueError(f'{path} also changed on main, at the same lines. Prepare a clean copy from main and use --base REV --as COPY {path}')
+    say(f'{path} also changed on main, elsewhere in the file: merged')
+    return p.stdout
+
+
 def merge(path, old, ours, theirs):
     if old == theirs or ours == theirs:
         return ours
     if old == ours:
         return theirs
-    if not row_file(path) or not all((old, ours, theirs)) or len({old[0], ours[0], theirs[0]}) != 1:
+    if not all((old, ours, theirs)) or len({old[0], ours[0], theirs[0]}) != 1:
         raise ValueError(f'{path} also changed on main. Prepare a clean copy from main and use --base REV --as COPY {path}')
+    if not row_file(path):
+        return old[0], git('hash-object', '-w', '--stdin', data=three_way(path, old, ours, theirs)).decode().strip()
     merged = registry(path, *(git('cat-file', 'blob', oid).splitlines(keepends=True)
                               for mode, oid in (old, ours, theirs)))
     return old[0], git('hash-object', '-w', '--stdin', data=merged).decode().strip()
@@ -971,6 +987,26 @@ def push(rev, parent, logs):
     return tip
 
 
+def breaks_everybody(parent, tree, changed):
+    """What would stop other lanes and the emission and is known here in seconds: a script that does not parse, a generated file that nobody writes.
+    A registry that is wrong on main already is not this change's fault."""
+    for f in sorted(changed):
+        if f.startswith('scripts/') and f.endswith('.py') and tree.files.get(f):
+            try:
+                compile(git('cat-file', 'blob', tree.files[f][1]), f, 'exec')
+            except SyntaxError as e:
+                return f'{f}:{e.lineno} {e.msg}'
+
+    def registry_of(rev):
+        try:
+            p = subprocess.run(['scripts/check-artifacts', rev], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return ''                  # no answer is no red; the integrator asks the same
+        return (p.stdout + p.stderr).strip()[-600:] if p.returncode == 1 else ''
+    found = registry_of(tree.commit)
+    return found if found and not registry_of(parent) else ''
+
+
 def execute(args):
     root = Path(git('rev-parse', '--show-toplevel').decode().strip())
     name = args.lane or os.getenv('SWARM_LANE') or os.getenv('LB_LANE')
@@ -1052,6 +1088,8 @@ def execute(args):
                     raise ValueError('an input changed during the check. Nothing pushed')
                 if answer := landing.join(name, parent, tree, changed, msg.read_text(), held):
                     return answer
+            if fast and (found := breaks_everybody(parent, tree, changed)):
+                return 1, found
             status, reason = (0, 'pushed without its tests; the integrator tests main') if fast else checks.check(tmp, parent, tree, jobs, logs)
             if status or not args.land:
                 if status or 'Rust over verified' in reason:

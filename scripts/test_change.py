@@ -2,6 +2,7 @@
 """Focused regressions for check.py change. No network, compiler or shared index."""
 from pathlib import Path
 import os
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -274,6 +275,34 @@ class Candidate(unittest.TestCase):
         self.assertEqual(git('show', 'origin/main:README.md'), b'new\n')
         self.assertTrue(git('ls-tree', 'origin/main', 'README.md').startswith(b'100755'))
 
+    def test_edits_of_one_file_merge_when_they_do_not_touch(self):
+        text = ''.join(f'line {i}\n' for i in range(40))
+        old, _ = self.make({'a.rs': text})
+        mine, _ = self.make({'a.rs': text.replace('line 3\n', 'line 3\nmine\n')})
+        main, _ = self.make({'a.rs': text.replace('line 30\n', 'main\n')})
+        near, _ = self.make({'a.rs': text.replace('line 3\n', 'other\n')})
+        got = c.merge('a.rs', *(x.files['a.rs'] for x in (old, mine, main)))
+        self.assertEqual(git('cat-file', 'blob', got[1]).decode(), text.replace('line 3\n', 'line 3\nmine\n').replace('line 30\n', 'main\n'))
+        with self.assertRaisesRegex(ValueError, 'same lines'):
+            c.merge('a.rs', *(x.files['a.rs'] for x in (old, mine, near)))
+        with self.assertRaisesRegex(ValueError, 'also changed on main'):
+            c.merge('a.rs', old.files['a.rs'], None, main.files['a.rs'])
+
+    def test_what_breaks_everybody_is_not_pushed(self):
+        good, _ = self.make({'scripts/x.py': 'a = 1\n', 'b.rs': ''})
+        bad, _ = self.make({'scripts/x.py': 'a = (\n'})
+        answers = {good.commit: 0, bad.commit: 0}
+        run = subprocess.run
+        def fake(argv, **k):
+            return subprocess.CompletedProcess(argv, answers[argv[1]], 'no job writes z', '') if argv[0] == 'scripts/check-artifacts' else run(argv, **k)
+        with patch.object(c.subprocess, 'run', fake):
+            self.assertIn('scripts/x.py:1', c.breaks_everybody(good.commit, bad, {'scripts/x.py'}))
+            self.assertEqual(c.breaks_everybody(good.commit, good, {'scripts/x.py'}), '')
+            answers[bad.commit] = 1
+            self.assertIn('no job writes z', c.breaks_everybody(good.commit, bad, {'b.rs'}))
+            answers[good.commit] = 1
+            self.assertEqual(c.breaks_everybody(good.commit, bad, {'b.rs'}), '')
+
     def test_racing_push_merges_disjoint_rows(self):
         # A real local bare origin moves after the client has checked its candidate.
         remote = self.scratch / 'origin'
@@ -295,7 +324,7 @@ class Candidate(unittest.TestCase):
                 git('push', '-q', 'origin', other.commit + ':refs/heads/main')
             return 0, ''
 
-        with patch.object(c, 'check', builder), patch.object(Path, 'home', return_value=self.scratch):
+        with patch.object(c, 'check', builder), patch.object(Path, 'home', return_value=self.scratch), patch.dict(os.environ, CHANGE_TESTS='1'):
             self.assertEqual(c.main(['land', '--lane', 'fixture', GATES, '-m', 'register']), 0)
         self.assertEqual(len(checked), 2)
         self.assertEqual(git('rev-parse', 'origin/main').decode().strip(), checked[1])
@@ -324,7 +353,7 @@ class Candidate(unittest.TestCase):
                 return 0, ''
             return 1, 'Client.lean:2 rfl failed'
 
-        with patch.object(c, 'check', builder), patch.object(Path, 'home', return_value=self.scratch):
+        with patch.object(c, 'check', builder), patch.object(Path, 'home', return_value=self.scratch), patch.dict(os.environ, CHANGE_TESTS='1'):
             self.assertEqual(c.main(['land', '--lane', 'fixture', 'p/M.lean']), 1)
         self.assertEqual(git('rev-parse', 'origin/main').decode().strip(), peer.commit)
 
