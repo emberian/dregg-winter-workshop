@@ -20,7 +20,8 @@ const OP_STAGE_CLOSE: u8 = 252;
 // Direct verifier-owned staging uses v1 Solana transactions (up to 4,096 B),
 // carrying 3,600 B of proof payload per packet instead of BPFLoaderUpgradeab1e's
 // 900 B legacy-decoded writes.
-const WRITE_SIZE: usize = 3_600;
+const WRITE_SIZE: usize = CHUNK;
+const SMALL_WRITE: usize = 900;
 
 const DECIDER_STATE: usize = vault::VERIFIED_RECEIPT_V3_MIN_LEN;
 const _: () = assert!(ssqbdec1::PROOF_PREFIX == P_STATEMENT);
@@ -114,12 +115,13 @@ fn check_proof_buffer(
 fn proof_windows<'a>(
     bytes: &'a [u8],
     held: Option<&[u8]>,
+    chunk: usize,
 ) -> impl Iterator<Item = Vec<(usize, &'a [u8])>> {
     let mut missing = bytes
-        .chunks(WRITE_SIZE)
+        .chunks(chunk)
         .enumerate()
         .filter_map(move |(i, piece)| {
-            let offset = P_STATEMENT + i * WRITE_SIZE;
+            let offset = P_STATEMENT + i * chunk;
             let found = held.is_some_and(|b| b[offset..offset + piece.len()] == *piece);
             (!found).then_some((offset, piece))
         });
@@ -140,35 +142,53 @@ impl<R: L1Rpc> VaultClient<R> {
     ) -> Result<(), String> {
         // Staging writes at disjoint offsets commute. Wait for every window
         // before starting another one or calling the verifier.
-        for mut window in proof_windows(bytes, held.map(|a| a.data.as_slice())) {
-            for attempt in 0.. {
-                let hash = self.rpc.latest_blockhash()?;
-                let txs = window
-                    .iter()
-                    .map(|&(offset, piece)| {
-                        let rel = u32::try_from(offset - P_STATEMENT)
-                            .map_err(|_| "staging offset overflow".to_string())?;
-                        let write = stage_write_ix(verifier, buffer, payer, rel, piece);
-                        signed_tx(&[write], &[payer], CALL_UNITS, hash)
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                match self.rpc.submit_all(&txs, Until::Confirmed) {
-                    Ok(_) => break,
-                    Err(Unlanded::Unanswered(_) | Unlanded::Expired(_)) if attempt < STANDS => {
-                        // Any subset can have landed, including the last
-                        // piece. Never infer a prefix from a single offset.
-                        let b = self.account(&buffer)?.ok_or("proof buffer disappeared")?;
-                        check_proof_buffer(&b, &verifier, &payer.pubkey(), bytes.len())?;
-                        window.retain(|&(offset, piece)| {
-                            b.data[offset..offset + piece.len()] != *piece
-                        });
-                        if window.is_empty() {
-                            break;
+        let mut chunk = WRITE_SIZE;
+        let mut recovered = None;
+        'upload: loop {
+            let previous = recovered.take();
+            let have = previous.as_ref().or(held).map(|a| a.data.as_slice());
+            for mut window in proof_windows(bytes, have, chunk) {
+                for attempt in 0.. {
+                    let hash = self.rpc.latest_blockhash()?;
+                    let txs = window
+                        .iter()
+                        .map(|&(offset, piece)| {
+                            let rel = u32::try_from(offset - P_STATEMENT)
+                                .map_err(|_| "staging offset overflow".to_string())?;
+                            let write = stage_write_ix(verifier, buffer, payer, rel, piece);
+                            signed_tx(&[write], &[payer], CALL_UNITS, hash)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    match self.rpc.submit_all(&txs, Until::Confirmed) {
+                        Ok(_) => break,
+                        Err(Unlanded::Refused(why) | Unlanded::Unanswered(why))
+                            if chunk == WRITE_SIZE && super::slab::packet_refused(&why)
+                                && txs.iter().any(|tx| matches!(tx.message, VersionedMessage::V1(_))) =>
+                        {
+                            // Any subset of this window can already be on chain.
+                            let current = self.account(&buffer)?.ok_or("proof buffer disappeared")?;
+                            check_proof_buffer(&current, &verifier, &payer.pubkey(), bytes.len())?;
+                            recovered = Some(current);
+                            chunk = SMALL_WRITE;
+                            continue 'upload;
                         }
+                        Err(Unlanded::Unanswered(_) | Unlanded::Expired(_)) if attempt < STANDS => {
+                            // Any subset can have landed, including the last
+                            // piece. Never infer a prefix from a single offset.
+                            let b = self.account(&buffer)?.ok_or("proof buffer disappeared")?;
+                            check_proof_buffer(&b, &verifier, &payer.pubkey(), bytes.len())?;
+                            window.retain(|&(offset, piece)| {
+                                b.data[offset..offset + piece.len()] != *piece
+                            });
+                            if window.is_empty() {
+                                break;
+                            }
+                        }
+                        Err(e) => return Err(format!("writing proof at {}: {e}", window[0].0)),
                     }
-                    Err(e) => return Err(format!("writing proof at {}: {e}", window[0].0)),
                 }
             }
+            break;
         }
         Ok(())
     }
@@ -669,7 +689,8 @@ mod tests {
         let bytes = vec![7; 1 << 20];
         let mut held = vec![0; P_STATEMENT + bytes.len()];
         let mut sizes = vec![];
-        for window in proof_windows(&bytes, None) {
+        assert_eq!(proof_windows(&vec![7; 206_000], None, WRITE_SIZE).flatten().count(), 58);
+        for window in proof_windows(&bytes, None, WRITE_SIZE) {
             sizes.push(window.len());
             for (offset, piece) in window.into_iter().rev() {
                 held[offset..offset + piece.len()].copy_from_slice(piece);
@@ -677,7 +698,7 @@ mod tests {
         }
         assert_eq!(sizes, [256, 36]);
         assert_eq!(&held[P_STATEMENT..], bytes);
-        assert!(proof_windows(&bytes, Some(&held)).next().is_none());
+        assert!(proof_windows(&bytes, Some(&held), WRITE_SIZE).next().is_none());
         let holes = [
             P_STATEMENT,
             P_STATEMENT + 256 * WRITE_SIZE,
@@ -686,7 +707,7 @@ mod tests {
         for offset in holes {
             held[offset] ^= 1;
         }
-        let resumed: Vec<_> = proof_windows(&bytes, Some(&held)).flatten().collect();
+        let resumed: Vec<_> = proof_windows(&bytes, Some(&held), WRITE_SIZE).flatten().collect();
         assert_eq!(resumed.len(), holes.len());
         for (&(offset, piece), expected) in resumed.iter().zip(holes) {
             assert_eq!(offset, expected);
@@ -695,9 +716,10 @@ mod tests {
         assert_eq!(resumed.last().unwrap().1.len(), bytes.len() % WRITE_SIZE);
     }
 
-    // Lose the first write and its entire window's reply. The rest land
-    // in reverse order. The next submission should repair only that hole.
+    // The RPC can accept disjoint writes before refusing v1, losing
+    // a reply or expiring a retry. Only the remaining holes need repair.
     struct Interrupted {
+        legacy: bool,
         inner: Arc<LiteSvmRpc>,
         windows: Mutex<Vec<(usize, Hash)>>,
     }
@@ -731,18 +753,33 @@ mod tests {
             let hash = *txs[0].message.recent_blockhash();
             for tx in txs {
                 assert_eq!(*tx.message.recent_blockhash(), hash);
-                assert!(encode_transaction(tx).unwrap().len() <= 4_096);
+                if self.legacy && matches!(tx.message, VersionedMessage::V1(_)) {
+                    assert!(txs.len() > 3);
+                    self.inner.submit(txs.last().unwrap())?;
+                    self.inner.submit(&txs[1])?;
+                    return Err(Unlanded::Refused("v1 transaction too large".into()));
+                }
+                let wire = encode_transaction(tx).unwrap();
+                if self.legacy {
+                    assert!(wire.len() <= LEGACY_BYTES);
+                    assert!(matches!(decode_transaction(&wire).unwrap().message, VersionedMessage::Legacy(_)));
+                } else {
+                    assert!(wire.len() <= v1::MAX_TRANSACTION_SIZE);
+                }
             }
             let mut windows = self.windows.lock().unwrap();
             assert!(windows.iter().all(|&(_, previous)| previous != hash));
             windows.push((txs.len(), hash));
             if windows.len() == 1 {
-                for tx in txs[1..].iter().rev() {
-                    self.inner.submit(tx)?;
+                assert!(txs.len() > 5);
+                for (i, tx) in txs.iter().enumerate().rev() {
+                    if !matches!(i, 0 | 2 | 4) { self.inner.submit(tx)?; }
                 }
                 return Err(Unlanded::Unanswered("lost window".into()));
             }
             if windows.len() == 2 {
+                assert_eq!(txs.len(), 3);
+                self.inner.submit(&txs[1])?;
                 return Err(Unlanded::Expired("expired retry".into()));
             }
             self.inner.submit_all(txs, until)
@@ -823,25 +860,37 @@ mod tests {
             "only transaction fees remain"
         );
 
-        let interrupted = Arc::new(Interrupted {
-            inner: client.rpc.clone(),
-            windows: Mutex::default(),
-        });
-        let retry = VaultClient::new(interrupted.clone(), &m, client.payer.clone(), None).unwrap();
-        let resumed = retry.verify_external(&bytes, size, false).unwrap();
-        assert_eq!(resumed, receipt);
-        assert_eq!(
-            retry.account(&resumed.into()).unwrap().unwrap().data,
-            a.data
-        );
-        let windows = interrupted.windows.lock().unwrap();
-        let writes = bytes.len().div_ceil(WRITE_SIZE);
-        assert_eq!(windows[0].0, writes.min(PIECES_AT_ONCE));
-        assert!(windows[0].0 > 1);
-        assert_eq!((windows[1].0, windows[2].0), (1, 1));
-        assert_eq!(windows.len(), writes.div_ceil(PIECES_AT_ONCE) + 2);
-        drop(windows);
-        retry.close_receipt(resumed).unwrap();
+        for legacy in [false, true] {
+            let interrupted = Arc::new(Interrupted {
+                legacy,
+                inner: client.rpc.clone(),
+                windows: Mutex::default(),
+            });
+            let retry = VaultClient::new(interrupted.clone(), &m, client.payer.clone(), None).unwrap();
+            let resumed = retry.verify_external(&bytes, size, false).unwrap();
+            assert_eq!(resumed, receipt);
+            assert_eq!(
+                retry.account(&resumed.into()).unwrap().unwrap().data,
+                a.data
+            );
+            let windows = interrupted.windows.lock().unwrap();
+            let writes = if legacy {
+                // The second and last wide writes landed before refusal.
+                let last = bytes.len().div_ceil(WRITE_SIZE) - 1;
+                bytes.chunks(WRITE_SIZE).enumerate()
+                    .filter(|(i, _)| *i != 1 && *i != last)
+                    .flat_map(|(_, piece)| piece.chunks(SMALL_WRITE))
+                    .filter(|p| p.iter().any(|&b| b != 0)).count()
+            } else {
+                bytes.len().div_ceil(WRITE_SIZE)
+            };
+            assert_eq!(windows[0].0, writes.min(PIECES_AT_ONCE));
+            assert!(windows[0].0 > 1);
+            assert_eq!((windows[1].0, windows[2].0), (3, 2));
+            assert_eq!(windows.len(), writes.div_ceil(PIECES_AT_ONCE) + 2);
+            drop(windows);
+            retry.close_receipt(resumed).unwrap();
+        }
 
         // Adversarial staging and receipt-separation checks on the live emitted sBPF verifier.
         let verifier = Pubkey::new_from_array(m.custody.as_ref().unwrap().decider);
