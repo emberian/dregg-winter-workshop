@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# From dreggference/web in the retained batch. The four gates share one build.
+set -euo pipefail
+: "${BROWSER_STAGE:?}" "${BROWSER_TOOLS:?}" "${CARGO_TARGET_DIR:?}" "${SOURCE_REPO:?}" "${SOURCE_COMMIT:?}"
+[[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+root=$(cd ../.. && pwd)
+tools=$(realpath "$BROWSER_TOOLS")
+export NODE_PATH="$tools/node_modules" PLAYWRIGHT="$tools/node_modules/playwright/index.mjs"
+export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers" FONTCONFIG_FILE="$tools/fonts.conf"
+export LD_LIBRARY_PATH="$tools/host/usr/lib/x86_64-linux-gnu:$tools/host/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export XDG_CACHE_HOME="$tools/cache" WEB_BUILD_TOOLS=1 BINARYEN_CORES=4 CARGO_BUILD_JOBS=4
+mkdir -p "$CARGO_TARGET_DIR" "$BROWSER_STAGE"
+# Both the Rust toolchains and Cargo's outputs are shared across batches. Only the
+# staging directory is per snapshot. Never write through its source hard links.
+page="$BROWSER_STAGE/site/dreggference/web"
+(
+  flock 9
+  if [[ ! -f "$page/dist/index.html" ]]; then
+    stage=$(mktemp -d "$BROWSER_STAGE/build.XXXXXXXX")
+    VITE_SOLANA2_NODE=node node scripts/check-build.mjs --stage "$stage"
+    mv -T "$stage" "$BROWSER_STAGE/site"
+  fi
+) 9>"$CARGO_TARGET_DIR/page.lock"
+cd "$page"
+# A shallow batch repository may lack origin/main. A changed file or an
+# unresolvable revision is always fatal, even when the build itself succeeded.
+for stamp in "$(node scripts/commit.mjs)" "$(cat src/wasm/COMMIT)"; do
+  echo "browser build $stamp"
+  [[ "$stamp" == "$SOURCE_COMMIT" || "$stamp" == "$SOURCE_COMMIT, which is not on the public main" ]] || exit 1
+done
+case "$1" in
+  scripts/demo-journeys.test.mjs)
+    : "${SOLANA_SQUARED_SBF_SO:?}"
+    test -s "$SOLANA_SQUARED_SBF_SO"
+    export SOLANA_SQUARED_BIN="$BROWSER_STAGE/solana-squared"
+    (
+      flock 9
+      cd "$root"
+      SSQ_COMMIT="$SOURCE_COMMIT" CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+        cargo build --locked --release -p solana-squared-node --bin solana-squared
+      cp "$CARGO_TARGET_DIR/release/solana-squared" "$SOLANA_SQUARED_BIN"
+    ) 9>"$CARGO_TARGET_DIR/node.lock"
+    exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
+  wallet-ext/passkey-check.mjs)
+    node "$1" --wasm src/wasm
+    echo 'passkey pass 1' ;;
+  scripts/order-integrity-check.mjs|scripts/shell-check.mjs)
+    exec node --test --test-reporter=spec "$1" ;;
+  *) echo "Unknown browser gate $1" >&2; exit 2 ;;
+esac

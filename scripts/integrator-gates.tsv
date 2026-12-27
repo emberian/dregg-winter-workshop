@@ -1,6 +1,6 @@
 # Each lane's narrow tests; scripts/integrator.py runs them in batches on origin/main. One per line,
 # tab-separated: lane, crate (or path:<dir> for a standalone workspace, or tree:<dir>[,<dir>...] for tests that are not
-# cargo's, whose target is a runner of integrator.py: node | forge | tsc), target (lib | test:<name> |
+# cargo's, whose target is a runner of integrator.py: node | browser | forge | tsc), target (lib | test:<name> |
 # bin:<name> | example:<name> | all), features, filters (space-separated; the narrowest that proves the
 # work), class (light | heavy: over 8 GB or 90 seconds), env (VAR=value ...), test args (--nocapture,
 # --ignored, --exact ...); "-" for none. A gate runs when its executable or its crate's data changed. The env
@@ -925,10 +925,11 @@ web-build	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,
 web-flow-owner	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo	node	-	scripts/check-build.mjs	heavy	FLOW_OWNER_TEST=1 WEB_BUILD_TOOLS=1 GATE_GB=24 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so BINARYEN_CORES=4 CARGO_BUILD_JOBS=4	-
 web-wallet	tree:dreggference/web	node	-	scripts/order-quotes.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/quoting-check.mjs	light	-	-
-#cannot-run	web-wallet	tree:dreggference/web	node	scripts/order-integrity-check.mjs	needs Chromium and Playwright, which no machine that runs gates has
-#cannot-run	web-wallet	tree:dreggference/web	node	scripts/shell-check.mjs	needs Chromium and Playwright, which no machine that runs gates has, and a built page
-#cannot-run	web-wallet	tree:dreggference/web	node	wallet-ext/passkey-check.mjs	needs Chromium and Playwright, which no machine that runs gates has, and the built modules
-#cannot-run	web-wallet	tree:dreggference/web	node	scripts/demo-journeys.test.mjs	needs Chromium and Playwright, which no machine that runs gates has, and a page, its modules and a network of one commit
+# Browser tests use the light worker’s slow queue and share a production build of the retained batch.
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh	browser	-	scripts/order-integrity-check.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh	browser	-	scripts/shell-check.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh	browser	-	wallet-ext/passkey-check.mjs	light	GATE_GB=12	-
+web-wallet	tree:dreggference/web,dreggference/crates,dsig-v2/crates,panzk/crates,panzk/scripts/build_passkey_wasm.sh,identity/crates,hfhss/crates,hfhss/benches,onion/crates,tee-verify/crates,rvlift/guests,docs/guide,Cargo.toml,Cargo.lock,rust-toolchain.toml,.cargo,scripts/browser-gate.sh,scripts/browser-network.mjs	browser	-	scripts/demo-journeys.test.mjs	light	GATE_GB=12	-
 web-wallet	tree:dreggference/web,panzk/crates/panzk-zkvm/tests/data	node	-	scripts/dcapi-check.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/q3-protocols.test.mjs	light	-	-
 web-wallet	tree:dreggference/web	node	-	scripts/naming.test.mjs	light	-	-

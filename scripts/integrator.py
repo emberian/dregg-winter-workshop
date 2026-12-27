@@ -1015,6 +1015,7 @@ PACKAGES = ('for L in . .. ../.. ../../..; do [ ! -f $L/package-lock.json ] || {
             'cp $L/package.json $L/package-lock.json "$N" && (cd "$N" && npm ci --ignore-scripts --no-audit --no-fund) && { mv -T "$N" "$M" 2>/dev/null || rm -rf "$N"; }; } && '
             'ln -sfn "$M/node_modules" $L/node_modules; break; }; done && ' % shlex.quote(str(ROOT / "tools")))
 RUNNERS = {
+    "browser": (lambda f, a: PACKAGES + "bash ../../scripts/browser-gate.sh " + shlex.join(f + a), r"^\S+ pass (\d+)$", r"^✖ ([^\n(]+)"),
     "node": (lambda f, a: PACKAGES + "node --test " + " ".join(f + a), r"^\S+ pass (\d+)$", r"^✖ ([^\n(]+)"),
     "forge": (lambda f, a: " ".join(["forge test -j 4", *(["--match-contract", shlex.quote(f"^({'|'.join(f)})$")] if f else []), *a]), r"(\d+) tests? passed", r"^\[FAIL[^\n]*\] (\w+)\("),
     "tsc": (lambda f, a: PACKAGES + "node node_modules/typescript/bin/tsc --noEmit && echo 1 project checked", r"^(\d+) project checked$", r"^(\S+\.tsx?\(\d+,\d+\)): error"),
@@ -1645,6 +1646,10 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
                              for e in exes) + "exit $rc"
     if g.get("cmd"):
         cmd = f"cd {shlex.quote(str(src / g['dir']))} && {g['cmd']}"
+    if g.get("target") == "browser":
+        # The light worker has the browser. Its slow queue retains both the source tree and this batch's SBF images.
+        env |= {"BROWSER_TOOLS": str(ROOT / "tools/browser"), "BROWSER_STAGE": str(tree / "browser"),
+                "SOURCE_REPO": str(GIT), "SOURCE_COMMIT": g["commit"], "CARGO_TARGET_DIR": str(GATE / "target/browser")}
     if view:
         cmd = view.inside(cmd, src / g["dir"])
     if tree and not on:
@@ -2223,6 +2228,23 @@ def batch_of(c, wide, asked, alone):
     absent = [o for o in outputs if not (src / o).exists()]          # declared by this commit, and not emitted yet
     aged = {o for j in art_jobs(src) for o in j["outputs"].split() if any(under(p, lean_deps(src, j["dir"])) and p.endswith(".lean") for p in moved)} if behind else set()
     for g in good:
+        if g["target"] == "browser":
+            # Never replace a queued, coherent run with a mixture while waiting for the next emission.
+            reason = ""
+            if not LIGHT_BOX or not (ROOT / "tools/browser/node_modules/playwright/index.mjs").is_file():
+                reason = "the light worker needs its tools/browser installation"
+            elif arts != c:
+                reason = "waiting for the batch of the emitted artifacts"
+            elif swaps:
+                reason = "waiting for a batch without source substitutions"
+            elif g["filters"].endswith("demo-journeys.test.mjs") and S["sbf"].get("SOLANA_SQUARED_SBF_SO", {}).get("status") != "green":
+                reason = "waiting for the vault program to build"
+            if reason:
+                with LOCK:
+                    old = S["gates"].setdefault(g["id"], never(g, c, bid))
+                    if not old.get("queued") and old["status"] == "never-run":
+                        old["note"] = reason
+                continue
         ks = [(g["pid"], g["features"]) + tuple(x) for x in g["targets"]]
         miss = [k for k in ks if k not in exe]
         if miss:
@@ -2267,7 +2289,7 @@ def batch_of(c, wide, asked, alone):
                 old["commit"], old["seq"], old["older"] = c, seq, g["older"]
                 if old["status"] == "green":
                     vouch(old, g, c, seq)
-    slow = [g for g in run if (not LIGHT_PART or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
+    slow = [g for g in run if (not LIGHT_PART or g["target"] == "browser" or S["gates"].get(g["id"], {}).get("slow")) and not g.get("request")]
     asks = [g for g in run if g.get("request")]
     light = [g for g in run if g not in slow and g not in asks]
     light.sort(key=lambda g: (S["gates"].get(g["id"], {}).get("status") == "green",
@@ -2703,6 +2725,12 @@ def slow_loop(who, heavy):
             with LOCK:                               # not one that still runs from an older build
                 q = [(not any(x in S["gates"][k]["line"] for x in first), S["gates"][k].get("status") != "never-run", S["gates"][k].get("status") == "green", S["gates"][k].get("ranat", 0), k) for k in S["gates"] if S["gates"][k].get("queued")
                      and not any(r.startswith(f"{k}-") for r in RUNNING) and not only_away(k) and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
+                # Do not park the other slow workers on the same build lock. Once the page exists,
+                # its callers can run alongside the network journey.
+                if LIGHT_BOX and any("\tbrowser\t" in g["line"] and any(r.startswith(k + "-") for r in RUNNING)
+                                     for k, g in S["gates"].items()):
+                    q = [item for item in q if "\tbrowser\t" not in S["gates"][item[-1]]["line"]
+                         or (TREES / S["gates"][item[-1]]["queued"]["tree"] / "browser/site").is_dir()]
             if not q:
                 doing(who, "idle")
                 time.sleep(20)
@@ -2747,10 +2775,10 @@ def slow_loop(who, heavy):
             def go(cap):
                 begins(gid, j["commit"], cap)
                 save()
-                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
+                return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy or j.get("target") == "browser" else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
                                 takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None, tree=TREES / j["tree"])
             res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, says(j["line"], HEAVY_GUESS if heavy else 2300))
-            if LIGHT_PART and res["status"] == "oom":         # hbox has the memory
+            if LIGHT_PART and res["status"] == "oom" and j.get("target") != "browser":  # only the light worker has the browser
                 ends(gid, j["commit"], res)
                 shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
                 with LOCK:
