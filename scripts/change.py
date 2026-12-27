@@ -485,10 +485,11 @@ def warm(lane):
 
 
 def route(jobs, lane):
-    candidates = {j for j in jobs if j.engine == 'desk' and j.args[1] in INCREMENTAL}
+    sticky = os.getenv('LB_STICKY') == '1'
+    candidates = {j for j in jobs if j.engine == 'desk' and (sticky or j.args[1] in INCREMENTAL)}
     if not candidates:
         return jobs
-    if os.getenv('LB_STICKY') == '1':
+    if sticky:
         say('Rust: LB_STICKY requested the lane workspace')
     elif not warm(lane):
         say('Rust: no warm incremental workspace found, using the desk')

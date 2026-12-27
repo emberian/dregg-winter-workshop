@@ -226,7 +226,7 @@ class Candidate(unittest.TestCase):
         tree, _ = self.make(files)
         jobs, notes = plan(tree, old.commit, {'fresh/src/moved.rs'})
         self.assertEqual(len(jobs), 1)
-        with patch.object(c, 'warm', return_value=False):
+        with patch.dict(os.environ, LB_STICKY='0'), patch.object(c, 'warm', return_value=False):
             self.assertEqual(c.route(jobs, 'cold')[0].engine, 'desk')
         with patch.object(c, 'warm', return_value=True):
             jobs = c.route(jobs, 'warm')
@@ -238,6 +238,17 @@ class Candidate(unittest.TestCase):
         log = 'test newname::sub::a ... ok\ntest newname::sub::b ... FAILED\n'
         self.assertEqual(c.test_count(jobs, [(job, log)]), '2/3 Rust module tests ran')
         self.assertEqual(c.test_count(jobs, []), '0/3 Rust module tests ran')
+
+    def test_sticky_batch_includes_standalone_consumers(self):
+        jobs = [Job('desk', ('cargo', 'path:apps/consumer', '--lib')),
+                Job('desk', ('cargo', 'panzk-zkvm', '--lib')),
+                Job('lb', ('scripts/check-artifacts', 'rev'))]
+        with patch.dict(os.environ, LB_STICKY='1'):
+            selected = c.route(jobs, 'lane')
+        self.assertEqual([j.engine for j in selected], ['lb', 'lb', 'lb'])
+        self.assertEqual(selected[0].args, ('cargo', 'check', '--locked', '--manifest-path',
+                                            'apps/consumer/Cargo.toml', '--lib'))
+        self.assertEqual(selected[2], jobs[2])
 
     def test_verified_backport_and_landing_gate(self):
         code = 'pkg/src/payment.rs'
