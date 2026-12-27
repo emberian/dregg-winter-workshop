@@ -1255,3 +1255,6 @@ general-venue-grid	solana-squared-node	lib	-	forecast_and_loan_grids_cover_every
 stake-custody	solana-squared-node	lib	-	ops::bond::tests::split_stake_cli	light	-	--nocapture
 step-payword-tick	solana-squared-node	lib	-	ops::hash_tick::	light	-	--nocapture
 ssq-cpi	panzk-zkvm	lib	-	solana_squared::step::closing::cpi:: last_partial_value_tracks_the_aligned_export_boundary	light	-	--nocapture
+wallet-authority	wallet-authority	test:belt_device	-	charter_payment_uses_only_its_approving_device	light	-	-
+wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_port	light	-	--nocapture
+wallet-authority	panzk-zkvm	lib	-	wallet_authority_account::tests::wallet_authority_last_wire	heavy	-	--nocapture

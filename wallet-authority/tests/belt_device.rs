@@ -74,3 +74,51 @@ fn belt_device_freezes_after_checkpointed_quorum() {
     assert!(log(0, false).is_err());
     assert!(log(0, true).is_err());
 }
+
+#[test]
+fn charter_payment_uses_only_its_approving_device() {
+    use common::{SHOP, WALLET, sol_transfer, solana};
+    use panzk_zkvm::solana_squared::{step, wallet_authority_account as native};
+    use wallet_authority::port::{Location, Native};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clocks = [1, 2].map(Authorities::clock);
+    let guardians = [3, 4, 5].map(Authorities::guardian);
+    let witnesses = [50, 51, 52].map(Device::new);
+    let c = charter(&witnesses.each_ref(), &clocks.each_ref(), &guardians.each_ref());
+    let devices = [1, 2, 3].map(Device::new);
+    let keys = Keys::thresholds(devices.iter().map(Device::authority).collect(), [1, 2, 3]).unwrap();
+    let mut directory = DeviceKeys::default();
+    for d in &devices { directory.add(&d.pk).unwrap(); }
+    let s = State::genesis(&c, keys, limits(), 0).unwrap();
+    let hot = step::Keys::new([31; 32]);
+    let laptop = step::Keys::new([32; 32]);
+    let cold = step::Keys::new([33; 32]);
+    let p = Native {
+        devices: [hot.vk(), laptop.vk(), cold.vk()], payee: SHOP, window_slots: 4, freeze_slots: 8,
+        drawdown_lamports: 500_000,
+    };
+    let before = native::State { wallet: step::short(&s.commitment()), ..Default::default() };
+    let turn = Turn::Spend { hot: true, payload: solana(&[sol_transfer(WALLET, SHOP, 10_000)], WALLET), quote: None };
+    let approval = devices[0].sign(&s.signing_digest(&c, &turn).unwrap());
+    let e = Envelope { turn, approval: vec![(0, approval)], witnesses: vec![] };
+    let check = |slot| p.check(&c, &s, &directory, &e, &Proven::default(), &before, Location { instance: [11; 4], nonce: 0, slot });
+    let checked = check(17).unwrap();
+    let tick = Envelope {
+        turn: Turn::Tick { time: common::HOUR, releases: vec![(0, clocks[0].tick(common::HOUR)), (1, clocks[1].tick(common::HOUR))] },
+        approval: vec![], witnesses: vec![],
+    };
+    let ticked = p.check_after(&c, &s, &directory, &[tick], &e, &Proven::default(), &before, Location { instance: [11; 4], nonce: 0, slot: 17 }).unwrap();
+    assert_eq!(ticked.next().clock, common::HOUR);
+    assert_ne!(ticked.turn().message().unwrap(), checked.turn().message().unwrap());
+    let mut log = belt::log(dir.path().join("hot"), [41; 32], Remote::default(), true).unwrap();
+    assert!(checked.sign(1, &laptop, &mut log).is_err());
+    let signature = checked.sign(0, &hot, &mut log).unwrap();
+    assert_eq!(checked.sign(0, &hot, &mut log).unwrap(), signature);
+    assert!(check(18).unwrap().sign(0, &hot, &mut log).is_err());
+    let tx = checked.turn().transaction().unwrap();
+    assert_eq!(tx.exits[0].n, 10_000);
+    assert_eq!(tx.legs[0].moves.lamports, -(10_000 + tx.fee as i64));
+    assert_eq!(checked.turn().after().unwrap().wallet, step::short(&checked.next().commitment()));
+    checked.turn().run(&[Some(signature), None, None]).unwrap();
+}

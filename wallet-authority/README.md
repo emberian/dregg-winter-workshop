@@ -105,6 +105,39 @@ vetoes. A charter chooses the number.
   withhold a voucher and cannot make one. `ThresholdScheme` is where a threshold signature goes. The one implemented
   here, `MlDsaCommittee`, is a list of ML-DSA-65 signatures; a scheme for Ed25519 or ECDSA chains is not here.
 
+## Three-device native payment port
+
+This is a development account for proof tests. **Do not put funds at risk.**
+The frozen-vault receiver expects a book key and a different exit statement.
+It cannot yet release an account under a closing `boundKey`.
+
+`port::Native` combines the device-side Charter check with a narrower Step
+account program. Use a new Step tree and checkpoint log per device and
+instance. Verify the descriptor, terms, enrolled keys and payee on every
+device before opening. There is no automatic rotation of these Step trees.
+
+* `Native::genesis` derives the address from the descriptor of
+  `wallet_authority_port`, the policy and the initial commitment. Use
+  `Policy::key(descriptor).bound_vk()` in Step registration and creation.
+* `Native::check_after` checks private clock and recovery updates, then
+  the authorized envelope. It settles any stripped signatures against the
+  verified aggregate. Each approving device uses `Checked::sign` separately.
+* `Turn::transaction` pays the pinned L1 address. Supply the device
+  signatures to `Turn::prove` and pass `Discharge::shown` to the closing
+  book. Its 17 outputs include the debit, transaction, nonce, slot, account
+  and ledger instance. The fee is the difference between debit and exit.
+
+The child checks one, two or three distinct Step approvals for hot,
+standard and cold execution. One device may freeze once until the freeze
+expires. Three may thaw early. Hot and standard share four payment records,
+a sliding slot window and a lifetime lamport budget. A fifth payment waits
+for a record to expire. Cold can pay the pinned recipient past every cap.
+
+The child authenticates a digest of the private wallet state. Honest
+devices must still run the payload decoder, quote-based drawdown check,
+witness and PQTR16 checks. A guardian turn does not replace the port's
+Step keys. The general Charter and the native port have separate clocks.
+
 ## The Lean specification
 
 `panzk/lean/PanZk/Bushel/WalletAuthority.lean`, on the signatures, formulas and lanes of `PqSmartWallet`.
