@@ -129,6 +129,8 @@ A vault that settles by a proof takes no orders from public accounts to the conc
 
 Give the amount you want to trade and the least you will accept. The wallet uses the market’s 128 prices to set a limit and a whole number of lots. It calculates the quote on this device.
 
+A proof-settled network with custody currently refuses private swaps, even with a keeper.
+
 Leave **Let a keeper collect for me** unchecked for owner collection. You can close the wallet after the order is accepted. Keep this browser’s wallet and order history until you have collected, even if you chose to pay someone else. The recovery code alone does not contain the order details.
 
 1. **Your device** spends a note into an escrow note, encrypts the order as a step on the ladder and includes both the spend proof and the Flow admission proof (`flowAdmit`). The ciphertext has 88,200 bytes whatever the size of the order.
@@ -139,7 +141,7 @@ Leave **Let a keeper collect for me** unchecked for owner collection. You can cl
 
 **To stay offline**, check **Let a keeper collect for me** before approving. The receiving node can now read your side, size and limit and may trade on them. It can collect without you. It cannot redirect the payout. If it stops, you can collect a pending payout yourself. Some vaults require a keeper to pay both notes in the clearing batch. On those networks the producers receiving the opening can read the terms too. Decline and use another network if you want owner collection.
 
-If the network ends and its vault on Solana is frozen before you collected, the escrow is still yours: the vault's programs pay the lamports that the batch owes you, on a proof with your own key (`PanZk.Zkvm.ShieldedFlowFrozenExit`). No command and no page makes that proof for you yet.
+If the vault freezes with a payout still pending, the [escape command](coded-escape.md) can withdraw the SOL owed to you. It needs a private order file and the account history. Keep the file on your device. The web wallet has no button for this withdrawal. The recipient and amount become public on Solana. This command cannot withdraw the token side of the order.
 
 **If the order expires before clearing**, your note remains unspent. You can also spend the note yourself to withdraw a waiting order. If the venue cannot cover the balance after the sum opens, the batch leaves your note alone. Press **Take back** before you offer it again: no note goes into two sums, because [the difference of the two could be somebody else's order](consensus.md#what-a-sum-of-orders-tells). An order that clears with a zero fill is different. Collect it to get the input back, less any clearing fee. A buyer on a network with a reserve pays 5,000 lamports per submitted lot when the order clears.
 
