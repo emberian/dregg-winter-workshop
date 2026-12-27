@@ -22,8 +22,9 @@ pub fn run_salt(n: u64) -> [u8; 8] {
 pub fn split<'a>(root: &Digest, inbox: u64, issuer: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Refused> {
     let mut r = Reader(issuer);
     r.take(16)?;
-    account(root, inbox, &mut r)?;
-    account(root, inbox, &mut r)?;
+    let state = crate::ledger_run::wide(&crate::claim_run::dg(root));
+    account(&state, inbox, &mut r)?;
+    account(&state, inbox, &mut r)?;
     Ok(issuer.split_at(issuer.len() - r.0.len()))
 }
 
