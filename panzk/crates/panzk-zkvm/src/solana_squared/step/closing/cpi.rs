@@ -30,7 +30,7 @@ use super::{Claim, Place, ProgramCall, ProvenKey, ProvenLeg};
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, SemVmStatement, StateAbi};
 use crate::solana_squared::step::{
     Auth, Batch, FUEL, LIMIT, Moves, Root, StepError, StepLeg, Transaction, ZERO, chain, h,
-    last_wire::{LastOpening, LastWireProof, hiding}, span::recursive::Discharge, tx_of, wide,
+    fold::FOLD_OPENING, last_wire::{LastWireProof, hiding}, span::recursive::Discharge, tx_of, wide,
 };
 use crate::verifier_machine::Descriptor;
 
@@ -215,7 +215,7 @@ impl Contract<'_> {
         if !SemTileCounts::of(&exec).fits(room) {
             return Err(StepError::Shape("CPI room exceeded"));
         }
-        let proof = LastWireProof::of(self.book, exec, LastOpening::ROOM, room, seed)?;
+        let proof = LastWireProof::of(self.book, exec, FOLD_OPENING, room, seed)?;
         Ok(ProvenLeg { key: self.key(shape), shape: shape.clone(), proof })
     }
 }
