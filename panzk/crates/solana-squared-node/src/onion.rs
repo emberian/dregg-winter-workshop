@@ -67,8 +67,10 @@ const MAGIC: &[u8; 8] = b"SSQONIO1";
 /// Which side a sealed text is of, in the place of [`seal_worker_payload`]'s tick.
 const ASKED: u64 = 0;
 const ANSWERED: u64 = 1;
-/// The least that a request is filled up to. It holds a private order, which is 1.33 MB: the proofs of its spend and of its admission, in hex. So a look is as long as an order.
-const LEAST_REQUEST: usize = 2 << 20;
+/// A lookup and a complete proved order (including the spend and ciphertext)
+/// use the same first bucket. Both relay routes use this request codec.
+const LEAST_REQUEST: usize = 512 << 10;
+const STANDARD_REQUEST: usize = 1 << 20;
 const LEAST_ANSWER: usize = 512 << 10;
 /// Each size has this many times the one before.
 const STEP: usize = 4;
@@ -129,6 +131,95 @@ impl<'a> Fields<'a> {
     }
 }
 
+/// Inside the sealed request only, POST kind 2 carries the long single-case hex
+/// strings of a swap as bytes. Each record has a u32 byte count, with bit 31 set
+/// for binary and bit 30 for uppercase. Literal gaps keep the exact HTTP body, including whitespace.
+/// Only one record can refer to the public epoch key. All other records
+/// expand by at most two. The original HTTP body limit applies after expansion.
+const HEX_RUN: u32 = 1 << 31;
+const UPPER: u32 = 1 << 30;
+// Zero is never a literal length. Follow it with the hash of the exact hex text.
+const EPOCH_KEY: u32 = 0;
+
+fn swap_path(target: &str) -> bool {
+    matches!(target.split('?').next(), Some("/swap" | "/swap/keeper"))
+}
+
+fn pack_swap(body: &[u8]) -> Option<Vec<u8>> {
+    fn literal(out: &mut Vec<u8>, part: &[u8]) {
+        if !part.is_empty() {
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+    }
+    // The browser also journals the key used to encrypt the order. Reference
+    // only that top-level field, never a lookalike in the spend or a memo.
+    #[derive(Deserialize)]
+    struct Hint<'a> {
+        #[serde(rename = "epochKey", alias = "epoch_key")]
+        key: &'a str,
+    }
+    let key = serde_json::from_slice::<Hint<'_>>(body).ok().map(|h| h.key.as_bytes());
+    let mut out = Vec::new();
+    let (mut first, mut at) = (0, 0);
+    for part in body.split(|&b| b == b'"') {
+        if part.starts_with(b"464c4f574b455931") && key.is_some_and(|k| std::ptr::eq(k, part)) {
+            literal(&mut out, &body[first..at]);
+            out.extend_from_slice(&EPOCH_KEY.to_le_bytes());
+            out.extend_from_slice(blake3::hash(part).as_bytes());
+            first = at + part.len();
+        } else if part.len() >= 128 && part.len() % 2 == 0 && part.iter().all(u8::is_ascii_hexdigit) {
+            let upper = part.iter().any(u8::is_ascii_uppercase);
+            if upper && part.iter().any(u8::is_ascii_lowercase) {
+                at += part.len() + 1;
+                continue;
+            }
+            literal(&mut out, &body[first..at]);
+            let n = part.len() / 2;
+            let flags = if upper { HEX_RUN | UPPER } else { HEX_RUN };
+            out.extend_from_slice(&(flags | n as u32).to_le_bytes());
+            let start = out.len();
+            out.resize(start + n, 0);
+            hex::decode_to_slice(part, &mut out[start..]).ok()?;
+            first = at + part.len();
+        }
+        at += part.len() + 1;
+    }
+    if first == 0 { return None; }
+    literal(&mut out, &body[first..]);
+    (out.len() < body.len()).then_some(out)
+}
+
+fn unpack_swap(encoded: &[u8], mut epoch: Option<&str>) -> Option<Vec<u8>> {
+    let mut r = Fields(encoded);
+    let mut body = Vec::new();
+    while !r.0.is_empty() {
+        let tag = u32::from_le_bytes(r.array()?);
+        if tag == EPOCH_KEY {
+            let key = epoch.take()?.as_bytes();
+            if key.len() > MAX_BODY - body.len() || &r.array::<32>()? != blake3::hash(key).as_bytes() {
+                return None;
+            }
+            body.extend_from_slice(key);
+            continue;
+        }
+        let part = r.take((tag & !(HEX_RUN | UPPER)) as usize)?;
+        if tag & (HEX_RUN | UPPER) == UPPER { return None; }
+        let binary = tag & HEX_RUN != 0;
+        let size = part.len().checked_mul(if binary { 2 } else { 1 })?;
+        if size == 0 || size > MAX_BODY - body.len() { return None; }
+        if binary {
+            let start = body.len();
+            body.resize(start + size, 0);
+            hex::encode_to_slice(part, &mut body[start..]).ok()?;
+            if tag & UPPER != 0 { body[start..].make_ascii_uppercase(); }
+        } else {
+            body.extend_from_slice(part);
+        }
+    }
+    Some(body)
+}
+
 /// One request of a wallet: `GET` without a body, `POST` with one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OnionRequest {
@@ -139,30 +230,34 @@ pub struct OnionRequest {
 }
 
 impl OnionRequest {
-    fn encode(&self, unix_s: u64) -> Result<Vec<u8>, String> {
+    fn encode(&self, unix_s: u64, least: usize) -> Result<Vec<u8>, String> {
         let len = u16::try_from(self.target.len()).map_err(|_| "a path that is too long".to_string())?;
         if self.body.len() > MAX_BODY {
             return Err(format!("a body of more than {} MiB", MAX_BODY >> 20));
         }
         let mut head = unix_s.to_le_bytes().to_vec();
-        head.push(u8::from(self.post));
+        let packed = if self.post && swap_path(&self.target) && self.body.len() + 15 + self.target.len() > least {
+            pack_swap(&self.body)
+        } else { None };
+        head.push(if packed.is_some() { 2 } else { u8::from(self.post) });
         head.extend_from_slice(&len.to_le_bytes());
         head.extend_from_slice(self.target.as_bytes());
-        Ok(padded(head, &self.body, LEAST_REQUEST, MAX_BODY))
+        Ok(padded(head, packed.as_deref().unwrap_or(&self.body), least, MAX_BODY))
     }
 
-    fn decode(plain: &[u8]) -> Option<(u64, Self)> {
+    fn decode(plain: &[u8], epoch: Option<&str>) -> Option<(u64, Self)> {
         let mut r = Fields(plain);
         let unix_s = u64::from_le_bytes(r.array()?);
-        let post = match r.array::<1>()? {
-            [0] => false,
-            [1] => true,
-            _ => return None,
-        };
+        let [kind] = r.array()?;
         let len = u16::from_le_bytes(r.array()?) as usize;
         let target = std::str::from_utf8(r.take(len)?).ok()?.to_string();
-        let body = r.body()?.to_vec();
-        if r.0.iter().any(|&x| x != 0) { return None; }
+        let data = r.body()?;
+        if data.len() > MAX_BODY || r.0.iter().any(|&x| x != 0) { return None; }
+        let (post, body) = match kind {
+            0 | 1 => (kind == 1, data.to_vec()),
+            2 if swap_path(&target) => (true, unpack_swap(data, epoch)?),
+            _ => return None,
+        };
         Some((unix_s, OnionRequest { post, target, body }))
     }
 }
@@ -326,6 +421,8 @@ impl OnionRoute {
 
 /// Asks a node through its relays, a new stream for each request.
 pub struct OnionClient {
+    // Fixed by the network before the first request, never by the order.
+    request_min: usize,
     compact: Option<compact::Route>,
     route: OnionRoute,
     anchor: Option<dsig_solana_wire::bridge_vault::Handoff>,
@@ -344,7 +441,7 @@ impl OnionClient {
         if keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] {
             return Err("the relays and node need three different keys".into());
         }
-        Ok(OnionClient { compact: compact::Route::load()?, ingress, egress, node, route, anchor: None, slots: None })
+        Ok(OnionClient { request_min: LEAST_REQUEST, compact: compact::Route::load()?, ingress, egress, node, route, anchor: None, slots: None })
     }
 
     /// With a network file, the CLI gateway checks the read quorum locally too.
@@ -356,6 +453,9 @@ impl OnionClient {
     /// check of all live accounts at the receiver's tip.
     pub fn with_verified_slots(m: &NetworkManifest, file: Option<&Path>) -> Result<Self, String> {
         let mut client = Self::new(OnionRoute::of(m)?)?;
+        if m.bin_profile() == dsig_binfield::BinZkProfile::Standard128 {
+            client.request_min = STANDARD_REQUEST;
+        }
         if let Some(path) = file {
             client.slots = Some(slots::Pins::open(path, m.program_id()?)?);
         }
@@ -393,7 +493,7 @@ impl OnionClient {
 
     fn stream(&self, req: &OnionRequest) -> Result<(u16, Vec<u8>), String> {
         let (capsule, key) = encapsulate_worker_session_key(&self.node, 0).map_err(|e| format!("the node's key: {e}"))?;
-        let sealed = seal_worker_payload(&key, ASKED, 0, &req.encode(now())?).map_err(|e| e.to_string())?;
+        let sealed = seal_worker_payload(&key, ASKED, 0, &req.encode(now(), self.request_min)?).map_err(|e| e.to_string())?;
         let mut wire = Vec::with_capacity(MAGIC.len() + SETUP_CAPSULE_LEN + 4 + sealed.len());
         wire.extend_from_slice(MAGIC);
         wire.extend_from_slice(&capsule.mlkem_ct);
@@ -457,6 +557,7 @@ impl Seen {
 }
 
 struct Listener {
+    epoch: Option<String>,
     key: WorkerKeypair,
     seen: Mutex<Seen>,
     server: Arc<Server>,
@@ -484,7 +585,7 @@ impl Listener {
             let key = decapsulate_worker_session_key(&self.key, &capsule, 0).ok()?;
             let mut sealed = Vec::new();
             (&mut conn).take(len as u64).read_to_end(&mut sealed).await.ok()?;
-            let (stamp, req) = OnionRequest::decode(&open_worker_payload(&key, ASKED, 0, &sealed).ok()?)?;
+            let (stamp, req) = OnionRequest::decode(&open_worker_payload(&key, ASKED, 0, &sealed).ok()?, self.epoch.as_deref())?;
             Some((key, *blake3::hash(&head[8..8 + SETUP_CAPSULE_LEN]).as_bytes(), stamp, req))
         };
         let (key, id, stamp, req) = tokio::time::timeout(READ_TIMEOUT, read).await.ok()??;
@@ -507,8 +608,8 @@ impl Listener {
 }
 
 /// Take requests from egress relays on `listener` until `stop`.
-pub(crate) async fn serve(listener: TcpListener, key: WorkerKeypair, server: Arc<Server>, mut stop: watch::Receiver<bool>) {
-    let onion = Arc::new(Listener { key, server, seen: Mutex::new(Seen { since: now(), capsules: HashMap::new() }) });
+pub(crate) async fn serve(listener: TcpListener, key: WorkerKeypair, server: Arc<Server>, epoch: Option<String>, mut stop: watch::Receiver<bool>) {
+    let onion = Arc::new(Listener { key, server, epoch, seen: Mutex::new(Seen { since: now(), capsules: HashMap::new() }) });
     let room = Arc::new(Semaphore::new(MAX_STREAMS));
     let mut open = tokio::task::JoinSet::new();
     loop {
@@ -593,19 +694,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_large_swap_round_trips_in_the_lookup_bucket() {
+        let key = format!("464c4f574b455931{}", "ff".repeat(102_600));
+        let text = format!(r#"{{ "epochKey":"{key}", "spend":"{}", "flowCiphertext":"{}", "flowAdmit":"{}", "extra":"ABC" }}"#,
+            "EF".repeat(104_920), "01".repeat(88_200), "bc".repeat(320_784));
+        let ask = OnionRequest { post: true, target: "/swap".into(), body: text.into_bytes() };
+        let lookup = OnionRequest { post: false, target: "/health".into(), body: vec![] };
+        let plain = ask.encode(42, LEAST_REQUEST).unwrap();
+        assert_eq!(plain.len(), lookup.encode(42, LEAST_REQUEST).unwrap().len());
+        assert_eq!(plain[8], 2);
+        assert_eq!(ask.encode(42, STANDARD_REQUEST).unwrap().len(), lookup.encode(42, STANDARD_REQUEST).unwrap().len());
+        assert!(OnionRequest::decode(&plain, None).is_none());
+        assert!(OnionRequest::decode(&plain, Some("other key")).is_none());
+        assert_eq!(OnionRequest::decode(&plain, Some(&key)), Some((42, ask)));
+        let mut bad = plain;
+        bad[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(OnionRequest::decode(&bad, Some(&key)).is_none());
+        assert!(unpack_swap(&[1, 0, 0, 128], None).is_none());
+        assert!(unpack_swap(&[0; 4], None).is_none());
+        let n = MAX_BODY / 2 + 1;
+        let mut large = (HEX_RUN | n as u32).to_le_bytes().to_vec();
+        large.resize(n + 4, 0);
+        assert!(unpack_swap(&large, None).is_none());
+    }
+
+    #[test]
     fn a_request_reads_back_and_its_length_says_little() {
         let mut lens = std::collections::BTreeSet::new();
-        // Include a body larger than the first reply class. The relay test sends a real proved order.
-        for n in [0, 1, 2 * 2_432 + 70_000, LEAST_ANSWER, LEAST_REQUEST - 24] {
+        // The header takes 15 bytes plus the path. Check the exact boundary.
+        for n in [0, 1, 2 * 2_432 + 70_000, LEAST_REQUEST / 2, LEAST_REQUEST - 24] {
             let r = OnionRequest { post: n > 0, target: "/swap?x=1".into(), body: vec![7; n] };
-            let plain = r.encode(9).unwrap();
-            assert_eq!(OnionRequest::decode(&plain), Some((9, r)));
-            assert_eq!(OnionRequest::decode(&plain[..20]), None);
+            let plain = r.encode(9, LEAST_REQUEST).unwrap();
+            assert_eq!(OnionRequest::decode(&plain, None), Some((9, r)));
+            assert_eq!(OnionRequest::decode(&plain[..20], None), None);
             lens.insert(plain.len());
         }
         assert_eq!(lens.into_iter().collect::<Vec<_>>(), [LEAST_REQUEST]);
-        assert!(OnionRequest { post: true, target: "/submit".into(), body: vec![0; MAX_BODY + 1] }.encode(0).is_err());
-        let most = OnionRequest { post: true, target: "x".repeat(u16::MAX as usize), body: vec![0; MAX_BODY] }.encode(0).unwrap();
+        let over = OnionRequest { post: true, target: "/swap?x=1".into(), body: vec![7; LEAST_REQUEST - 23] };
+        assert_eq!(over.encode(9, LEAST_REQUEST).unwrap().len(), STEP * LEAST_REQUEST);
+        assert!(OnionRequest { post: true, target: "/submit".into(), body: vec![0; MAX_BODY + 1] }.encode(0, LEAST_REQUEST).is_err());
+        let most = OnionRequest { post: true, target: "x".repeat(u16::MAX as usize), body: vec![0; MAX_BODY] }.encode(0, LEAST_REQUEST).unwrap();
         assert!(most.len() + WORKER_E2E_OVERHEAD <= most_sealed(MAX_BODY));
         // Of all lengths there are a few, and none is longer than what the other side reads.
         let sizes: std::collections::BTreeSet<_> = (0..=MAX_ANSWER + BESIDE).step_by(99_991).map(|n| filled(n, LEAST_ANSWER, MAX_ANSWER + BESIDE)).collect();

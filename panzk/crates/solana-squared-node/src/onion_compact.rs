@@ -151,7 +151,7 @@ impl Route {
         timeout(&s)?;
         send(&mut s, &pending.paid_cell(&ticks).map_err(reason)?)?;
         let circuit = pending.finalize_nested_with_worker_key(&recv(&mut s, 4096)?, crate::cli::fresh_secret()?).map_err(reason)?;
-        let mut body = req.encode(now())?;
+        let mut body = req.encode(now(), client.request_min)?;
         body.extend((offset as u32).to_le_bytes());
         let (packet, waiting) = wallet::request(&circuit, &client.node, &body).map_err(reason)?;
         send(&mut s, &packet.to_wire())?;
@@ -302,7 +302,7 @@ impl Listener {
             let id = *blake3::hash(&sealed).as_bytes();
             let (plain, tickets) = wallet::open(&self.key, 0, cohort, &sealed).ok()?;
             let (request, offset) = plain.split_last_chunk::<4>()?;
-            let (stamp, req) = OnionRequest::decode(request)?;
+            let (stamp, req) = OnionRequest::decode(request, self.epoch.as_deref())?;
             let offset = u32::from_le_bytes(*offset) as usize;
             if req.post && offset != 0 { return None; }
             Some((id, stamp, req, tickets, offset))
@@ -424,7 +424,7 @@ mod tests {
             let (plain, tickets) = wallet::open(&worker, 0, 7, &recv(&mut conn, MAX_FRAME).unwrap()).unwrap();
             let (request, offset) = plain.split_last_chunk::<4>().unwrap();
             assert_eq!(*offset, [0;4]);
-            let (_, req) = OnionRequest::decode(request).unwrap();
+            let (_, req) = OnionRequest::decode(request, None).unwrap();
             assert_eq!(req.target, "/renew");
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
             let spend = Spend::from_bytes(&hex::decode(v["spend"].as_str().unwrap()).unwrap()).unwrap();

@@ -2,11 +2,10 @@
 //! Zero-knowledge proof that a Hint-MLWE flow-curve ciphertext encrypts the exact funded limit order
 //! committed in its `DRGPOOL5` escrow note (Lean `PanZk.Pool.FlowOrderAdmission`).
 //!
-//! Public inputs are the market `(venue, money, goods)`, price ladder `(base, step, size, most)`,
-//! escrow and fee commitments, blinded `TurboSHAKE256` chain digest `digest` of the packed short words
-//! `(r_o, \tilde{e}_1, \tilde{e}_2)`, and four Fiat–Shamir random linear combinations of the CRT
-//! MLWE equations modulo `[Q0, Q0, Q1, Q1]` derived deterministically from `(market, ladder, cm,
-//! digest, epoch_key, ciphertext)`.
+//! The twelve public words are the escrow and fee commitments and the blinded short-word
+//! digest. The verifier specializes a Lean-emitted SLBC4 template with its own market,
+//! ladder and two triples of Fiat–Shamir draws, bound to the epoch key and ciphertext.
+//! Each triple shares one weighted sum, with independent 100-bit digits.
 //!
 //! Every rank-dependent dimension is derived from [`FLOW_RANK`] and [`FLOW_DEGREE`], and all large
 //! polynomial buffers live on the heap so both native nodes and `wasm32` browser provers remain
@@ -19,7 +18,7 @@ use std::sync::OnceLock;
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::keccak::TurboShake256;
 use dsig_field::rng::XofRng;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use zeroize::Zeroizing;
 
 use super::flow_curve::{
@@ -30,7 +29,7 @@ use super::flow_curve::{
     i128_to_crt, intt256_q0, intt256_q1, mul_mod, ntt256_q0, ntt256_q1,
 };
 use super::flow_keeper::{CLEARING_FEE, FlowLadder, GRAINS, KeeperFillCap, TERMS_TAG};
-use super::shielded_note::{Hash, flow_admit_binding, flow_ciphertext_digest, words};
+use super::shielded_note::{Hash, flow_admit_binding, flow_ciphertext_digest, hash32, words};
 use super::tape::Tape;
 use crate::checked;
 
@@ -53,22 +52,24 @@ pub const CUT_WORDS: usize = E2_BASE + E2_WORDS;
 /// Number of 12-word `TurboSHAKE256` chain blocks (at least 12 blinding words at the tail).
 pub const BLOCKS: usize = (CUT_WORDS + 12).div_ceil(12);
 
-/// Maximum single-order lot count admissible by `admitCircuit` without 64-bit limb overflow
-/// (`2^30` lots; `g_lo < 2^31` => `g_lo * qty < 2^61`).
+/// Maximum single-order lot count admitted by the ledger.
 pub const FLOW_ADMIT_MAX_LOTS: u64 = 1u64 << 30;
 
-const LIMB_BITS: u32 = 31;
-const LIMB: u64 = 1u64 << LIMB_BITS;
-const LIMB_MASK: u64 = LIMB - 1;
+// Each sum row accepts at most 1,023 linear terms including the previous sum.
+const CHUNK: usize = 960;
+const TAIL: usize = 13 * CHUNK;
+const TERMS: usize = SHORT_WORDS + FLOW_DEGREE;
+const OFFSETS: usize = 16 + 2 * (TERMS + 1);
+const _: () = assert!(TAIL <= SHORT_WORDS && TERMS - TAIL + 1 < 1024);
 const MASK61: u64 = (1u64 << 61) - 1;
-const MODULI: [u64; 4] = [Q0, Q0, Q1, Q1];
+const MODULI: [u64; 6] = [Q0, Q0, Q0, Q1, Q1, Q1];
 const CHAIN_TAG: &[u8; 7] = b"DRGFADM";
 const NOTE_TAG: &[u8] = b"DRGPN5\x01";
 
-/// A circuit, and for each of its words the word of Lean `admitCircuit` it is.
-struct Key {
-    circuit: LoadedSlabCircuit,
-    kept: Vec<usize>,
+/// Only embedded data names patch sites. No wire or prover-controlled indices.
+struct Template {
+    raw: Vec<u8>,
+    offsets: Vec<usize>,
 }
 
 /// Expand the two static files from Lean `PrivateDefiEmit.packAdmission`.
@@ -79,7 +80,7 @@ fn unpack_admission(src: &[u8]) -> Option<Vec<u8>> {
         *src = rest;
         Some(u32::from_le_bytes(*a) as usize)
     }
-    let mut src = src.strip_prefix(b"FAP1")?;
+    let mut src = src.strip_prefix(b"FLAD")?;
     let size = word(&mut src)?;
     let mut out = Vec::new();
     out.try_reserve_exact(size).ok()?;
@@ -109,21 +110,28 @@ fn unpack_admission(src: &[u8]) -> Option<Vec<u8>> {
     (out.len() == size).then_some(out)
 }
 
-// The pre-FAP1 circuit used a different wire order. Rebuild the pair together
-// instead of interpreting an old SLBC with the current witness layout.
-fn load_admission(circuit: &[u8], kept: &[u8]) -> Result<Key, &'static str> {
-    let c = unpack_admission(circuit).ok_or("expected a packed FAP1 circuit")?;
-    let kept = unpack_admission(kept).ok_or("expected packed FAP1 word indices")?;
-    let circuit = LoadedSlabCircuit::from_slbc_bytes(&c).map_err(|_| "invalid SLBC")?;
-    let (indices, tail) = kept.as_chunks::<4>();
-    if !tail.is_empty() || indices.len() != circuit.num_words() {
-        return Err("expected one index per circuit word");
+fn load_admission(circuit: &[u8], indices: &[u8]) -> Result<Template, &'static str> {
+    let raw = unpack_admission(circuit).ok_or("expected a packed FLAD circuit")?;
+    let indices = unpack_admission(indices).ok_or("expected packed FLAD weight offsets")?;
+    if !raw.starts_with(b"SLBC\x04\0\0\0") || indices.len() != 4 * OFFSETS {
+        return Err("expected the compact SLBC4 admission template");
     }
-    Ok(Key { circuit, kept: indices.iter().map(|k| u32::from_le_bytes(*k) as usize).collect() })
+    let mut offsets = Vec::with_capacity(OFFSETS);
+    let mut end = 40;
+    for (i, &k) in indices.as_chunks::<4>().0.iter().enumerate() {
+        let off = u32::from_le_bytes(k) as usize;
+        let width = if i < 16 { 8 } else { 40 };
+        if off < end || raw.get(off..).and_then(|b| b.get(..width)) != Some(&[0u8; 40][..width]) {
+            return Err("invalid admission weight offset");
+        }
+        offsets.push(off);
+        end = off + width;
+    }
+    Ok(Template { raw, offsets })
 }
 
-fn admit_key() -> Result<&'static Key, String> {
-    static K: OnceLock<Result<Key, &'static str>> = OnceLock::new();
+fn template() -> Result<&'static Template, String> {
+    static K: OnceLock<Result<Template, &'static str>> = OnceLock::new();
     K.get_or_init(|| load_admission(
         include_bytes!("../../artifacts/private_defi/flow_order_admit.slbc"),
         include_bytes!("../../artifacts/private_defi/flow_order_admit.kept"),
@@ -141,26 +149,64 @@ pub struct AdmitStatement {
     pub most: u64,
 }
 
-/// One Fiat–Shamir random linear combination of the CRT Hint-MLWE equations (Lean `Equation`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdmissionEquation {
-    pub lo: Vec<u64>,
-    pub hi: Vec<u64>,
-    pub lot_lo: [u64; FLOW_DEGREE],
-    pub lot_hi: [u64; FLOW_DEGREE],
-    pub side_lo: u64,
-    pub side_hi: u64,
+impl AdmitStatement {
+    fn check(&self) -> Result<(), String> {
+        if self.money == self.goods || self.most == 0 || self.most > FLOW_ADMIT_MAX_LOTS
+            || self.ladder.price(0).is_none() || self.ladder.price(127).is_none()
+        {
+            return Err("invalid admission statement parameters".into());
+        }
+        Ok(())
+    }
 }
 
-impl AdmissionEquation {
-    fn extend_public(&self, out: &mut Vec<u64>) {
-        out.extend_from_slice(&self.lo);
-        out.extend_from_slice(&self.hi);
-        out.extend_from_slice(&self.lot_lo);
-        out.extend_from_slice(&self.lot_hi);
-        out.push(self.side_lo);
-        out.push(self.side_hi);
+/// The 13,056 short-word and 256 step coefficients, then the right side.
+struct Equation {
+    coef: Vec<u64>,
+    rhs: u64,
+}
+
+fn settings(st: &AdmitStatement) -> [u64; 16] {
+    let mut out = [0; 16];
+    for (dst, h) in out.chunks_exact_mut(4).zip([st.venue, st.money, st.goods]) {
+        dst.copy_from_slice(&words(&h));
     }
+    out[12..].copy_from_slice(&[st.ladder.base, st.ladder.step, st.ladder.size, st.most]);
+    out
+}
+
+/// Little-endian digits at offsets 0, 100 and 200. Each value fits 100 bits.
+fn pack([a, b, c]: [u128; 3]) -> [u64; 5] {
+    debug_assert!((a | b | c) < 1 << 100);
+    [a as u64, (a >> 64) as u64 | (b << 36) as u64, (b >> 28) as u64,
+        (b >> 92) as u64 | (c << 8) as u64, (c >> 56) as u64]
+}
+
+fn specialize(st: &AdmitStatement, eqs: &[Equation; 6]) -> Result<LoadedSlabCircuit, String> {
+    let t = template()?;
+    let mut raw = t.raw.clone();
+    let mut offsets = t.offsets.iter();
+    for x in settings(st) {
+        let &at = offsets.next().expect("one offset per market parameter");
+        raw[at..at + 8].copy_from_slice(&x.to_le_bytes());
+    }
+    let mut put = |weight: [u64; 5]| {
+        let &at = offsets.next().expect("one offset per weight");
+        for (dst, word) in raw[at..at+40].chunks_exact_mut(8).zip(weight) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    for triple in eqs.chunks_exact(3) {
+        // Product terms precede the linear terms of the last (step) row.
+        for i in 0..TERMS {
+            if i == TAIL {
+                put(pack(std::array::from_fn(|j| triple[j].rhs.into())));
+            }
+            put(pack(std::array::from_fn(|j| triple[j].coef[i].into())));
+        }
+    }
+    debug_assert!(offsets.next().is_none());
+    LoadedSlabCircuit::from_slbc_bytes(&raw).map_err(|e| format!("flow admission template: {e:?}"))
 }
 
 /// Zero-knowledge ciphertext-to-escrow admission proof (`[digest (32 B) || fee commitment (32 B) || proof_bytes]`).
@@ -279,40 +325,27 @@ fn intt_prime(p: [u64; FLOW_DEGREE], limb_idx: usize) -> [u64; FLOW_DEGREE] {
     if limb_idx == 0 { intt256_q0(p) } else { intt256_q1(p) }
 }
 
-/// Deterministically derive the 4 Fiat–Shamir CRT linear equations modulo `[Q0, Q0, Q1, Q1]`
-/// tying the short encryption words `(r_o, \tilde{e}_1, \tilde{e}_2)` and order `(place, qty)`
-/// to the decompressed Hint-MLWE ciphertext `ct` under `epoch_key`.
-pub fn derive_flow_admission_equations(
-    st: &AdmitStatement,
-    cm: &Hash,
-    digest: &Hash,
+/// Independent, rejection-sampled coordinates at each prime. The digest fixes
+/// the blinded short witness, and cm fixes the step before any draw.
+fn derive_flow_admission_equations(
     epoch_key: &FlowEpochKey,
     ct: &FlowOrderCiphertext,
-) -> Result<[(u64, AdmissionEquation); 4], String> {
+    statement: &Hash,
+) -> Result<[Equation; 6], String> {
+    if epoch_key.b_agg.iter().flatten().any(|&[a, b]| a >= Q0 || b >= Q1) {
+        return Err("noncanonical flow key coefficient".into());
+    }
     let u_decomp = ct.decompress_u().map_err(|e| format!("decompress u: {e:?}"))?;
     let w_decomp = ct.decompress_w().map_err(|e| format!("decompress w: {e:?}"))?;
     let a_hat = expand_flow_matrix_ntt(&epoch_key.matrix_seed);
-    let key_dg = epoch_key_digest(epoch_key);
-    let ct_bytes = ct.to_bytes();
-
-    let mut eqs = Vec::with_capacity(4);
+    let mut eqs = Vec::with_capacity(6);
     for (eq_idx, &q) in MODULI.iter().enumerate() {
-        let limb_idx = if eq_idx < 2 { 0 } else { 1 };
+        let limb_idx = eq_idx / 3;
         let delta_mod_q = if limb_idx == 0 { FLOW_DELTA_MOD_Q0 } else { FLOW_DELTA_MOD_Q1 };
 
         let mut ts = TurboShake256::new(0x1F);
-        ts.absorb(b"ssq/flow-admit-eq/v1");
-        ts.absorb(&st.venue);
-        ts.absorb(&st.money);
-        ts.absorb(&st.goods);
-        ts.absorb(&st.ladder.base.to_le_bytes());
-        ts.absorb(&st.ladder.step.to_le_bytes());
-        ts.absorb(&st.ladder.size.to_le_bytes());
-        ts.absorb(&st.most.to_le_bytes());
-        ts.absorb(cm);
-        ts.absorb(digest);
-        ts.absorb(&key_dg);
-        ts.absorb(&ct_bytes);
+        ts.absorb(b"ssq/flow-admit-eq/v2");
+        ts.absorb(statement);
         ts.absorb(&[eq_idx as u8]);
 
         let mut alpha_u = Vec::with_capacity(FLOW_RANK);
@@ -328,20 +361,19 @@ pub fn derive_flow_admission_equations(
         // Negacyclic adjoint: <alpha, P * r> = <INTT(NTT(alpha) * rev(NTT(P))), r> in Z_q[X]/(X^256 + 1).
         let mut coeff_r = Vec::with_capacity(FLOW_RANK);
         for j in 0..FLOW_RANK {
-            let mut acc_hat = [0u64; FLOW_DEGREE];
-            for i in 0..FLOW_RANK {
-                let p_hat = &a_hat[i][j];
-                let au_hat = &alpha_u_hat[i];
-                for t in 0..FLOW_DEGREE {
-                    let rev = p_hat[FLOW_DEGREE - 1 - t][limb_idx];
-                    acc_hat[t] = add_mod(acc_hat[t], mul_mod(au_hat[t], rev, q), q);
+            // Canonical NTT factors, 26 products of < 122 bits. Reduce once.
+            let mut sums = [0u128; FLOW_DEGREE];
+            for i in 0..=FLOW_RANK {
+                let (p, alpha) = if i == FLOW_RANK {
+                    (&epoch_key.b_agg[j], &alpha_w_hat)
+                } else {
+                    (&a_hat[i][j], &alpha_u_hat[i])
+                };
+                for ((dst, x), y) in sums.iter_mut().zip(p.iter().rev()).zip(alpha) {
+                    *dst += u128::from(x[limb_idx]) * u128::from(*y);
                 }
             }
-            let b_hat = &epoch_key.b_agg[j];
-            for t in 0..FLOW_DEGREE {
-                let rev = b_hat[FLOW_DEGREE - 1 - t][limb_idx];
-                acc_hat[t] = add_mod(acc_hat[t], mul_mod(alpha_w_hat[t], rev, q), q);
-            }
+            let acc_hat = sums.map(|v| (v % u128::from(q)) as u64);
             coeff_r.push(intt_prime(acc_hat, limb_idx));
         }
 
@@ -365,65 +397,29 @@ pub fn derive_flow_admission_equations(
         rhs = add_mod(rhs, mul_mod(1u64 << 16, sum_e1, q), q);
         rhs = add_mod(rhs, mul_mod(1u64 << 18, sum_e2, q), q);
 
-        let mut lo = Vec::with_capacity(SHORT_WORDS);
-        let mut hi = Vec::with_capacity(SHORT_WORDS);
-        for row in &coeff_r {
-            for &v in row {
-                lo.push(v & LIMB_MASK);
-                hi.push(v >> LIMB_BITS);
-            }
-        }
-        for row in &alpha_u {
-            for &v in row {
-                lo.push(v & LIMB_MASK);
-                hi.push(v >> LIMB_BITS);
-            }
-        }
-        for &v in &alpha_w {
-            lo.push(v & LIMB_MASK);
-            hi.push(v >> LIMB_BITS);
-        }
-
-        let mut lot_lo = [0u64; FLOW_DEGREE];
-        let mut lot_hi = [0u64; FLOW_DEGREE];
-        for c in 0..FLOW_DEGREE {
-            let v = mul_mod(alpha_w[c], delta_mod_q, q);
-            lot_lo[c] = v & LIMB_MASK;
-            lot_hi[c] = v >> LIMB_BITS;
-        }
-
-        eqs.push((q, AdmissionEquation { lo, hi, lot_lo, lot_hi, side_lo: rhs & LIMB_MASK, side_hi: rhs >> LIMB_BITS }));
+        let mut coef = Vec::with_capacity(TERMS);
+        coef.extend_from_slice(coeff_r.as_flattened());
+        coef.extend_from_slice(alpha_u.as_flattened());
+        coef.extend_from_slice(&alpha_w);
+        coef.extend(alpha_w.map(|v| mul_mod(v, delta_mod_q, q)));
+        eqs.push(Equation { coef, rhs });
     }
-    Ok(eqs.try_into().expect("4 equations"))
+    Ok(eqs.try_into().ok().expect("six equations"))
 }
 
-/// Assemble Lean `FlowOrderAdmission.publics`:
-/// `venue(4) ++ money(4) ++ goods(4) ++ [base, step, size, most] ++ cm(4) ++ fee_cm(4) ++ digest(4) ++ eqWords(eqs)`.
-pub fn public_words(st: &AdmitStatement, cm: &Hash, fee_cm: &Hash, digest: &Hash, eqs: &[(u64, AdmissionEquation); 4]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(28 + 4 * (2 * SHORT_WORDS + 2 * FLOW_DEGREE + 2));
-    for h in [&st.venue, &st.money, &st.goods] {
-        out.extend_from_slice(&words(h));
-    }
-    out.extend_from_slice(&[st.ladder.base, st.ladder.step, st.ladder.size, st.most]);
-    out.extend_from_slice(&words(cm));
-    out.extend_from_slice(&words(fee_cm));
-    out.extend_from_slice(&words(digest));
-    for (_, eq) in eqs {
-        eq.extend_public(&mut out);
+fn public_words(cm: &Hash, fee_cm: &Hash, digest: &Hash) -> [u64; 12] {
+    let mut out = [0; 12];
+    for (dst, h) in out.chunks_exact_mut(4).zip([cm, fee_cm, digest]) {
+        dst.copy_from_slice(&words(h));
     }
     out
 }
 
-/// Post-order binary-tree mux matching Lean `FlowOrderAdmission.pickM`.
-fn pick_tape(t: &mut Tape, bits: &[bool], table: &[u64]) -> u64 {
-    match bits.split_first() {
-        None => table.first().copied().unwrap_or(0),
-        Some((&b, rest)) => {
-            let half = 1usize << rest.len();
-            let lo = pick_tape(t, rest, &table[..half.min(table.len())]);
-            let hi = pick_tape(t, rest, if table.len() > half { &table[half..] } else { &[] });
-            t.select(b, [hi], [lo])[0]
-        }
+fn steps_tape(t: &mut Tape, bits: &[bool], qty: u64) {
+    if let Some((&bit, bits)) = bits.split_first() {
+        let [lo, hi] = t.words(if bit { [0, qty] } else { [qty, 0] });
+        steps_tape(t, bits, lo);
+        steps_tape(t, bits, hi);
     }
 }
 
@@ -517,32 +513,12 @@ fn build_short_blocks(
     Ok(blocks)
 }
 
-/// Lean `productsM` followed by the levels of `treeSumM`. The last unpaired
-/// word of an odd level passes through without allocating another wire.
-fn dot_tape(t: &mut Tape, xs: &[u64], coeffs: &[u64]) -> Result<u64, String> {
-    let mut level = Zeroizing::new(Vec::with_capacity(xs.len()));
-    for (&x, &c) in xs.iter().zip(coeffs) {
-        level.push(t.word(x.checked_mul(c).ok_or("dot product overflow")?));
-    }
-    let mut n = level.len();
-    while n > 1 {
-        for i in 0..n / 2 {
-            level[i] = t.add(level[2 * i], level[2 * i + 1]).ok_or("dot sum overflow")?;
-        }
-        if n % 2 == 1 {
-            level[n / 2] = level[n - 1];
-        }
-        n = n.div_ceil(2);
-    }
-    Ok(level.first().copied().unwrap_or(0))
-}
-
-/// Synthesize the full Lean `FlowOrderAdmission.admitM` witness trace.
+/// The trace of Lean `Compact.portsM` and its two running sums.
 fn build_witness(
     st: &AdmitStatement,
     cap: &KeeperFillCap,
     blocks: &[[u64; 12]],
-    eqs: &[(u64, AdmissionEquation); 4],
+    eqs: &[Equation; 6],
     public: &[u64],
 ) -> Result<Zeroizing<Vec<u64>>, String> {
     let mask = |b: bool| if b { u64::MAX } else { 0 };
@@ -557,6 +533,8 @@ fn build_witness(
     let (venue_w, money_w, goods_w) = (words(&st.venue), words(&st.money), words(&st.goods));
     let mut t = Tape(public.to_vec());
 
+    t.words(settings(st));
+    t.word(1);
     // `orderM`:
     t.word(0); // zero ← litW 0
     t.words([0; 4]); // none4 ← allocPrivVec 4
@@ -623,62 +601,43 @@ fn build_witness(
         s = t.sponge(CHAIN_TAG, &[&s[..], &b[..]].concat());
     }
 
-    // `cutsM (bs.flatMap words) x.zero cuts`
-    let xs = unpack_cuts(blocks.as_flattened());
-    for &x in &xs {
-        t.word(x);
+    let xs = Zeroizing::new(unpack_cuts(blocks.as_flattened()));
+    for (part, lo, hi) in [
+        (&xs[..RANK_COEFFS], 4, 12),
+        (&xs[RANK_COEFFS..2 * RANK_COEFFS], 32764, 98308),
+        (&xs[2 * RANK_COEFFS..], 131068, 393220),
+    ] {
+        t.0.extend_from_slice(part);
+        t.words([lo, hi]);
+        for &x in part {
+            t.at_most(lo, x);
+            t.at_most(x, hi);
+        }
     }
+    let mut bits = [sell; 8];
+    bits[1..].copy_from_slice(&tick_bits);
+    steps_tape(&mut t, &bits, qty);
 
-    // `equationsM x.zero xs (x.sell :: x.ticks) x.qty eqs`
-    let mut place_bits = [false; 8];
-    place_bits[0] = sell;
-    place_bits[1..].copy_from_slice(&tick_bits);
-
-    for (q, eq) in eqs {
-        let s_lo = dot_tape(&mut t, &xs, &eq.lo)?;
-        let s_hi = dot_tape(&mut t, &xs, &eq.hi)?;
-        let g_lo = pick_tape(&mut t, &place_bits, &eq.lot_lo);
-        let g_hi = pick_tape(&mut t, &place_bits, &eq.lot_hi);
-        let m_lo = t.word(g_lo.checked_mul(qty).ok_or("lot lo mul overflow")?);
-        let m_hi = t.word(g_hi.checked_mul(qty).ok_or("lot hi mul overflow")?);
-        let l_lo = t.add(s_lo, m_lo).ok_or("lhs lo overflow")?;
-        let l_hi = t.add(s_hi, m_hi).ok_or("lhs hi overflow")?;
-
-        let lhs_total = u128::from(l_lo) + (u128::from(l_hi) << LIMB_BITS);
-        let rhs_total = u128::from(eq.side_lo) + (u128::from(eq.side_hi) << LIMB_BITS);
-        if lhs_total < rhs_total || (lhs_total - rhs_total) % u128::from(*q) != 0 {
-            return Err("ciphertext does not satisfy derived MLWE admission equation".into());
+    let place = usize::from(sell) * 128 + usize::from(cap.spec.limit_tick);
+    for (group, triple) in eqs.chunks_exact(3).enumerate() {
+        let q = u128::from(MODULI[3 * group]);
+        let mut sums = [0u128; 3];
+        for (k, chunk) in xs[..TAIL].chunks_exact(CHUNK).enumerate() {
+            for (acc, eq) in sums.iter_mut().zip(triple) {
+                for (&x, &c) in chunk.iter().zip(&eq.coef[k * CHUNK..]) {
+                    *acc += u128::from(x) * u128::from(c);
+                }
+            }
+            t.words(pack(sums));
         }
-        let times = u64::try_from((lhs_total - rhs_total) / u128::from(*q)).map_err(|_| "quotient exceeds u64")?;
-        t.word(times);
-        let q_lo = t.word(*q & LIMB_MASK);
-        let q_hi = t.word(*q >> LIMB_BITS);
-        let n_lo = t.word(q_lo.checked_mul(times).ok_or("q_lo * times overflow")?);
-        let n_hi = t.word(q_hi.checked_mul(times).ok_or("q_hi * times overflow")?);
-        let r_lo = t.add(eq.side_lo, n_lo).ok_or("rhs lo overflow")?;
-        let r_hi = t.add(eq.side_hi, n_hi).ok_or("rhs hi overflow")?;
-
-        let diff = i128::from(l_lo) - i128::from(r_lo);
-        if diff.unsigned_abs() & u128::from(LIMB_MASK) != 0 {
-            return Err("limb carry alignment mismatch".into());
-        }
-        let (x, y) = if diff >= 0 {
-            (0u64, u64::try_from(diff >> LIMB_BITS).map_err(|_| "carry y overflow")?)
-        } else {
-            (u64::try_from((-diff) >> LIMB_BITS).map_err(|_| "carry x overflow")?, 0u64)
-        };
-        t.words([x, y, LIMB]);
-        let kx = t.word(LIMB.checked_mul(x).ok_or("limb * x overflow")?);
-        let ky = t.word(LIMB.checked_mul(y).ok_or("limb * y overflow")?);
-        let a = t.add(l_lo, kx).ok_or("a = l_lo + k*x overflow")?;
-        let b = t.add(r_lo, ky).ok_or("b = r_lo + k*y overflow")?;
-        if a != b {
-            return Err("low limb equation mismatch".into());
-        }
-        let c = t.add(l_hi, y).ok_or("c = l_hi + y overflow")?;
-        let d = t.add(r_hi, x).ok_or("d = r_hi + x overflow")?;
-        if c != d {
-            return Err("high limb equation mismatch".into());
+        for (acc, eq) in sums.into_iter().zip(triple) {
+            let tail: u128 = xs[TAIL..].iter().zip(&eq.coef[TAIL..SHORT_WORDS])
+                .map(|(&x, &c)| u128::from(x) * u128::from(c)).sum();
+            let total = acc + tail + u128::from(qty) * u128::from(eq.coef[SHORT_WORDS + place]);
+            if total % q != u128::from(eq.rhs) || total / q >= 1 << 35 {
+                return Err("ciphertext does not satisfy derived MLWE admission equation".into());
+            }
+            t.word((total / q) as u64);
         }
     }
 
@@ -686,7 +645,7 @@ fn build_witness(
 }
 
 /// Prove that `ct` encrypts the exact funded limit order opening `cap` under `epoch_key`
-/// (`PanZk.Pool.FlowOrderAdmission.admitKey`).
+/// (`PanZk.Pool.FlowOrderAdmission.Compact.rows`).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_flow_admission(
     st: &AdmitStatement,
@@ -697,9 +656,7 @@ pub fn prove_flow_admission(
     profile: BinZkProfile,
     seed: [u8; 32],
 ) -> Result<FlowAdmissionProof, String> {
-    if st.money == st.goods || st.most == 0 || st.most > FLOW_ADMIT_MAX_LOTS {
-        return Err("invalid admission statement parameters".into());
-    }
+    st.check()?;
     if cap.venue_id != st.venue || ct.venue_id != st.venue {
         return Err("flow admission venue mismatch".into());
     }
@@ -714,21 +671,24 @@ pub fn prove_flow_admission(
     let blocks = build_short_blocks(epoch_key, ct, r_o, &schedule, &mut blind_rng)?;
     let digest_w = chain_blocks(&blocks);
     let digest: Hash = std::array::from_fn(|i| digest_w[i / 8].to_le_bytes()[i % 8]);
-    let eqs = derive_flow_admission_equations(st, &cm, &digest, epoch_key, ct)?;
+    let key_dg = epoch_key_digest(epoch_key);
     let fee_cm = cap.fee_note(&cap.escrow(&st.money, &st.goods)).ok_or("flow fee overflow")?.commitment();
-    let public = public_words(st, &cm, &fee_cm, &digest, &eqs);
-    let full = build_witness(st, cap, &blocks, &eqs, &public)?;
-    let key = admit_key()?;
-    let mut w = Zeroizing::new(Vec::with_capacity(key.kept.len()));
-    for &k in &key.kept {
-        w.push(*full.get(k).ok_or("flow admission key index outside the witness")?);
-    }
-    drop(full);
-    let binding = flow_admit_binding(&st.venue, &cm, &digest, &ct_dg);
+    let binding = binding(st, &cm, &fee_cm, &digest, &key_dg, &ct_dg);
+    let eqs = derive_flow_admission_equations(epoch_key, ct, &binding)?;
+    let public = public_words(&cm, &fee_cm, &digest);
+    let w = build_witness(st, cap, &blocks, &eqs, &public)?;
+    let circuit = specialize(st, &eqs)?;
     let mut prove_rng = XofRng::bound(seed, b"solana-squared/flow-admit-prove/v1", &[&binding], &[&w]);
-    let proof = prove_slab_circuit(&key.circuit, &public, &w, &binding, profile, Destination::Offchain, &mut prove_rng)
+    let proof = prove_slab_circuit(&circuit, &public, &w, &binding, profile, Destination::Chain, &mut prove_rng)
         .map_err(|e| format!("flow admission proof: {e:?}"))?;
     Ok(FlowAdmissionProof { digest, fee_cm, proof })
+}
+
+/// One transcript prefix for the six draws, the proof and the verification cache.
+/// Both note commitments and the blinded chain digest precede every draw.
+fn binding(st: &AdmitStatement, cm: &Hash, fee: &Hash, digest: &Hash, key: &Hash, ct: &Hash) -> Hash {
+    let market = settings(st).map(u64::to_le_bytes);
+    hash32(b"ssq/flow-admit/v2", &[&flow_admit_binding(&st.venue, cm, digest, ct), fee, key, market.as_flattened()])
 }
 
 /// Verify a [`FlowAdmissionProof`] against `(st, cm, epoch_key, ct)` without knowing any order plaintext.
@@ -740,18 +700,31 @@ pub fn verify_flow_admission(
     admit: &FlowAdmissionProof,
     profile: BinZkProfile,
 ) -> Result<(), String> {
-    if st.money == st.goods || st.most == 0 || st.most > FLOW_ADMIT_MAX_LOTS {
-        return Err("invalid admission statement parameters".into());
-    }
+    st.check()?;
     if ct.venue_id != st.venue || ct.escrow_note_cm != *cm || *cm == [0; 32] {
         return Err("flow admission ciphertext header mismatch".into());
     }
-    let eqs = derive_flow_admission_equations(st, cm, &admit.digest, epoch_key, ct)?;
-    let public = public_words(st, cm, &admit.fee_cm, &admit.digest, &eqs);
+    // Check both vector lengths before looking up their concatenated wire digest.
+    if ct.u_compressed.len() != super::flow_curve::FLOW_U_COMPRESSED_BYTES
+        || ct.w_compressed.len() != super::flow_curve::FLOW_W_COMPRESSED_BYTES {
+        return Err("flow admission ciphertext length mismatch".into());
+    }
+    let key_dg = epoch_key_digest(epoch_key);
     let ct_dg = flow_ciphertext_digest(&ct.to_bytes());
-    let binding = flow_admit_binding(&st.venue, cm, &admit.digest, &ct_dg);
-    checked::slab(&admit_key()?.circuit, &public, &binding, profile, &admit.proof)
-        .map_err(|e| format!("flow order admission: {e}"))
+    let binding = binding(st, cm, &admit.fee_cm, &admit.digest, &key_dg, &ct_dg);
+    let public = public_words(cm, &admit.fee_cm, &admit.digest);
+    let cache = checked::key("flow-admission-v2", &[&binding, &[profile.id()], &admit.proof.to_bytes()]);
+    let st = *st;
+    let check = move |key: &FlowEpochKey, ct: &FlowOrderCiphertext, proof: &FlowAdmissionProof| {
+        let eqs = derive_flow_admission_equations(key, ct, &binding)?;
+        let circuit = specialize(&st, &eqs)?;
+        verify_slab_circuit(&circuit, &public, &binding, profile, Destination::Chain, &proof.proof)
+            .map_err(|e| format!("flow order admission: {e:?}"))
+    };
+    checked::once(cache, || check(epoch_key, ct, admit), || {
+        let (key, ct, admit) = (epoch_key.clone(), ct.clone(), admit.clone());
+        Box::new(move || check(&key, &ct, &admit))
+    })
 }
 
 #[cfg(test)]
@@ -813,29 +786,82 @@ mod tests {
     }
 
     #[test]
-    fn admission_rejects_stale_and_incomplete_embedded_keys() {
+    fn admission_rejects_malformed_and_incomplete_embedded_keys() {
         let pack = |raw: &[u8]| {
             let n = (raw.len() as u32).to_le_bytes();
-            [&b"FAP1"[..], &n, &n, &[0; 4], raw].concat()
+            [&b"FLAD"[..], &n, &n, &[0; 4], raw].concat()
         };
-        // One circuit word. Its index must have exactly four bytes.
-        let mut raw = [0u8; 32];
-        raw[..4].copy_from_slice(b"SLBC");
-        raw[4] = 1;
-        raw[8] = 1;
-        let literal = pack(&raw);
-        assert_eq!(load_admission(&literal, &pack(&[0; 4])).unwrap().kept, [0]);
-        for n in [3, 5, 8] {
-            assert_eq!(load_admission(&literal, &pack(&[0; 8][..n])).err(), Some("expected one index per circuit word"));
-        }
-        assert_eq!(load_admission(b"SLBC", &[]).err(), Some("expected a packed FAP1 circuit"));
-        assert_eq!(load_admission(&literal, &[0; 4]).err(), Some("expected packed FAP1 word indices"));
+        let raw = b"SLBC\x04\0\0\0";
+        let literal = pack(raw);
+        assert!(load_admission(&literal, &pack(&[0; 4])).is_err());
+        assert!(load_admission(&literal, &pack(&vec![0; 4 * OFFSETS])).is_err());
+        assert!(load_admission(b"SLBC", &[]).is_err());
         for n in 0..literal.len() {
             assert!(unpack_admission(&literal[..n]).is_none());
         }
         // No previous pair of words, and a distance shorter than a word.
-        assert!(unpack_admission(b"FAP1\x02\0\0\0\x02\0\0\0\x02\0\0\0").is_none());
-        assert!(unpack_admission(b"FAP1\x04\0\0\0\x02\0\0\0\0\0\0\0ab\x02\0\0\0\x01\0\0\0").is_none());
+        assert!(unpack_admission(b"FLAD\x02\0\0\0\x02\0\0\0\x02\0\0\0").is_none());
+        assert!(unpack_admission(b"FLAD\x04\0\0\0\x02\0\0\0\0\0\0\0ab\x02\0\0\0\x01\0\0\0").is_none());
+    }
+
+    #[test]
+    fn compact_range_endpoints_are_inclusive() {
+        // Isolate the range checks. Zero weights remove the ciphertext equations
+        // from this fixture only. Recompute the chain and its public digest after
+        // every edit, so only the interval can distinguish the two witnesses.
+        let (st, _, cap, ct, _) = fixture(FlowSide::Sell, FLOW_ADMIT_MAX_LOTS, 127, 3);
+        let cm = ct.escrow_note_cm;
+        let fee_cm = cap.fee_note(&cap.escrow(&st.money, &st.goods)).unwrap().commitment();
+        let eqs = std::array::from_fn(|_| Equation { coef: vec![0; TERMS], rhs: 0 });
+        let circuit = specialize(&st, &eqs).unwrap();
+        let mut blocks = vec![[0; 12]; BLOCKS];
+        let segments = [(0, E1_BASE, 4, 16, 4, 12),
+            (E1_BASE, E2_BASE, 17, 3, 32764, 98308),
+            (E2_BASE, CUT_WORDS, 19, 3, 131068, 393220)];
+        for (start, end, width, count, lo, hi) in segments {
+            let word = (0..count).fold(0u64, |w, i| w | (if i == 1 { hi } else { lo }) << (i * width));
+            blocks.as_flattened_mut()[start..end].fill(word);
+        }
+        let check = |bs: &[[u64; 12]]| {
+            let dg = chain_blocks(bs);
+            let digest = std::array::from_fn(|i| dg[i / 8].to_le_bytes()[i % 8]);
+            let public = public_words(&cm, &fee_cm, &digest);
+            let full = build_witness(&st, &cap, bs, &eqs, &public).unwrap();
+            circuit.lean_check(&public, &full)
+        };
+        assert!(check(&blocks));
+        for (start, _, width, _, _, _) in segments {
+            let saved = blocks.as_flattened()[start];
+            for bad in [saved - 1, saved + (1 << width)] {
+                blocks.as_flattened_mut()[start] = bad;
+                assert!(!check(&blocks), "word {start}");
+            }
+            blocks.as_flattened_mut()[start] = saved;
+        }
+    }
+
+    #[test]
+    fn maximum_short_words_and_lots_have_separate_accumulators() {
+        let (st, _, cap, ct, _) = fixture(FlowSide::Sell, FLOW_ADMIT_MAX_LOTS, 127, 3);
+        let fee = cap.fee_note(&cap.escrow(&st.money, &st.goods)).unwrap().commitment();
+        let mut blocks = vec![[0; 12]; BLOCKS];
+        let flat = blocks.as_flattened_mut();
+        flat[..E1_BASE].fill(0xcccc_cccc_cccc_cccc);
+        flat[E1_BASE..E2_BASE].fill(98308 * (1 + (1 << 17) + (1 << 34)));
+        flat[E2_BASE..CUT_WORDS].fill(393220 * (1 + (1 << 19) + (1 << 38)));
+        let dg = chain_blocks(&blocks);
+        let digest = std::array::from_fn(|i| dg[i / 8].to_le_bytes()[i % 8]);
+        let public = public_words(&ct.escrow_note_cm, &fee, &digest);
+        let total = 6400 * (12 + 98308) + 256 * 393220 + FLOW_ADMIT_MAX_LOTS;
+        let eqs = std::array::from_fn(|i| {
+            // Each weight is -(i+1) in its prime. Compute the right side
+            // independently of both the witness loop and the NTT.
+            let n = (i + 1) as u64;
+            let q = MODULI[i];
+            Equation { coef: vec![q - n; TERMS], rhs: q - total * n }
+        });
+        let w = build_witness(&st, &cap, &blocks, &eqs, &public).unwrap();
+        assert!(specialize(&st, &eqs).unwrap().lean_check(&public, &w));
     }
 
     #[test]
@@ -848,24 +874,42 @@ mod tests {
             let blocks = build_short_blocks(&key, &ct, &r_o, &schedule, &mut rng).unwrap();
             let digest_w = chain_blocks(&blocks);
             let digest: Hash = std::array::from_fn(|i| digest_w[i / 8].to_le_bytes()[i % 8]);
-            let eqs = derive_flow_admission_equations(&st, &cm, &digest, &key, &ct).unwrap();
             let note = cap.fee_note(&cap.escrow(&st.money, &st.goods)).unwrap();
             assert_eq!(note.amount, if side == FlowSide::Buy { 15_000 } else { 0 });
             let fee_cm = note.commitment();
-            let public = public_words(&st, &cm, &fee_cm, &digest, &eqs);
+            let bind = |bytes: &[u8]| binding(&st, &cm, &fee_cm, &digest, &epoch_key_digest(&key), &flow_ciphertext_digest(bytes));
+            let eqs = derive_flow_admission_equations(&key, &ct, &bind(&ct.to_bytes())).unwrap();
+            let public = public_words(&cm, &fee_cm, &digest);
             let full = build_witness(&st, &cap, &blocks, &eqs, &public).unwrap();
-            let adm_key = admit_key().unwrap();
-            let w: Vec<u64> = adm_key.kept.iter().map(|&k| full[k]).collect();
-            assert!(adm_key.circuit.lean_check(&public, &w), "side={side:?}");
+            let circuit = specialize(&st, &eqs).unwrap();
+            let (words, and, mul, reads, calls) = circuit.mosaic_cost_counts();
+            let products: usize = circuit.mul_shapes().iter().map(|(_, n)| n).sum();
+            assert_eq!(circuit.pub_io_len(), 12);
+            assert!(words <= 115_361 && and <= 138_684);
+            assert_eq!((mul, products - mul), (4, 28));
+            println!("compact admission {words} words, {and} AND, {mul} mul, {} sum rows", products - mul);
+            assert_eq!((reads, calls), (0, 0));
+            assert!(circuit.lean_check(&public, &full), "side={side:?}");
+            let mut changed = full.clone();
+            // Two tails of 13 five-word partial sums and three quotient digits.
+            for end in [full.len() - (13 * 5 + 3), full.len()] {
+                for i in end - 3..end {
+                    changed[i] ^= 1;
+                    assert!(!circuit.lean_check(&public, &changed), "quotient at {i}");
+                    changed[i] ^= 1;
+                }
+            }
+            let bad_st = AdmitStatement { most: st.most - 1, ..st };
+            assert!(!specialize(&bad_st, &eqs).unwrap().lean_check(&public, &full));
 
             // Poisoning a ciphertext byte breaks the derived equations.
             let mut poisoned_bytes = ct.to_bytes();
             let last = poisoned_bytes.len() - 1;
             poisoned_bytes[last] ^= 1;
             let poisoned_ct = FlowOrderCiphertext::from_bytes(&poisoned_bytes).unwrap();
-            let bad_eqs = derive_flow_admission_equations(&st, &cm, &digest, &key, &poisoned_ct).unwrap();
-            let bad_pub = public_words(&st, &cm, &fee_cm, &digest, &bad_eqs);
-            assert!(build_witness(&st, &cap, &blocks, &bad_eqs, &bad_pub).is_err());
+            let bad_eqs = derive_flow_admission_equations(&key, &poisoned_ct, &bind(&poisoned_bytes)).unwrap();
+            assert!(build_witness(&st, &cap, &blocks, &bad_eqs, &public).is_err());
+            assert!(!specialize(&st, &bad_eqs).unwrap().lean_check(&public, &full));
         }
     }
 
@@ -873,10 +917,23 @@ mod tests {
     fn flow_admission_proof_verifies_and_rejects_tampering() {
         let (st, key, cap, ct, r_o) = fixture(FlowSide::Buy, 4, 65, 7);
         let cm = cap.escrow(&st.money, &st.goods).commitment();
+        let started = std::time::Instant::now();
         let admit = prove_flow_admission(&st, &cap, &key, &ct, &r_o, BinZkProfile::Everyday80, [0x77; 32]).unwrap();
+        let proving = started.elapsed();
         let wire = admit.to_bytes();
+        let started = std::time::Instant::now();
         let decoded = FlowAdmissionProof::from_bytes(&wire).unwrap();
         verify_flow_admission(&st, &cm, &key, &ct, &decoded, BinZkProfile::Everyday80).unwrap();
+
+        println!("flow admission Everyday80, {} bytes, prove {proving:?}, decode and verify {:?}", wire.len(), started.elapsed());
+        let mut changed = decoded.clone();
+        changed.digest[0] ^= 1;
+        assert!(verify_flow_admission(&st, &cm, &key, &ct, &changed, BinZkProfile::Everyday80).is_err());
+
+        let mut shifted = ct.clone();
+        shifted.w_compressed.insert(0, shifted.u_compressed.pop().unwrap());
+        assert_eq!(shifted.to_bytes(), ct.to_bytes());
+        assert!(verify_flow_admission(&st, &cm, &key, &shifted, &decoded, BinZkProfile::Everyday80).is_err());
 
         let mut changed = decoded.clone();
         changed.fee_cm[0] ^= 1;
@@ -894,6 +951,10 @@ mod tests {
         assert!(verify_flow_admission(&st, &bad_cm, &key, &ct, &decoded, BinZkProfile::Everyday80).is_err());
 
         // Different ladder must fail verification.
+        for ladder in [FlowLadder { base: 0, ..LADDER }, FlowLadder { size: 0, ..LADDER },
+            FlowLadder { step: u64::MAX / 126, ..LADDER }] {
+            assert!(AdmitStatement { ladder, ..st }.check().is_err());
+        }
         let bad_st = AdmitStatement { ladder: FlowLadder { base: LADDER.base + 1, ..LADDER }, ..st };
         assert!(verify_flow_admission(&bad_st, &cm, &key, &ct, &decoded, BinZkProfile::Everyday80).is_err());
     }

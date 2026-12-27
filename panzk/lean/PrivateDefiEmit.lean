@@ -2,7 +2,7 @@
 import PanZk.Pool.RootFlowAdmission
 import PanZk.Pool.FlowKeeperSettle
 import PanZk.Pool.FlowSelfSettle
-import PanZk.Pool.FlowOrderAdmission
+import PanZk.Pool.FlowOrderAdmissionCompact
 import PanZk.Pool.FrozenEscape
 import PanZk.Pool.SwapClearSlabEmit
 import PanZk.Zkvm.BlindCombinatorialClearing
@@ -14,7 +14,8 @@ import PanZk.Zkvm.PartitionSplit
 `private-defi-emit settle N OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowKeeperSettle.settleKey N` and `settleCircuit N`.
 `private-defi-emit self-settle OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowSelfSettle.selfKey` and `selfCircuit`.
 `private-defi-emit escape-note OUT.slbc OUT.kept`, `escape-leg OUT.slbc OUT.kept`: what leaves a frozen vault, the same of `PanZk.Pool.FrozenEscape.noteKey` and `legKey`.
-`private-defi-emit flow-order-admit OUT.slbc OUT.kept`: the same of `PanZk.Pool.FlowOrderAdmission.admitKey` and `admitCircuit`, both files packed (FAP1). Use `flow-order-admit-raw` for plain SLBC and u32 indices.
+`private-defi-emit flow-order-admit-compact OUT.slbc OUT.kept`: the packed SLBC4 template
+and offsets of the verifier's weights (u32 LE) of `FlowOrderAdmission.Compact`.
 `private-defi-emit dispatch DIR`: `PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planCircuit` and `sumCircuit` of each of `planShapes` and `sumShapes`,
 `DIR/dispatch_plan_TxB_P.slbc` and `DIR/dispatch_sum_CxM.slbc`.
 `private-defi-emit split DIR`: `PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit` of each of its `sizes`, `DIR/split_N.slbc`. -/
@@ -28,7 +29,7 @@ def emit (name out : String) (c : Dsig.Compiler.SlabCircuit.SlabCircuit) : IO UI
 /- The admission key has long runs of identical gadgets on consecutive wires. Keep
    canonical SLBC and u32 indices as the underlying formats. For the embedded
    files only, store runs of u16s with zero second difference modulo 65536.
-   FAP1, expanded byte count, then (byte count, byte distance) pairs, all u32 LE.
+   FLAD, expanded byte count, then (byte count, byte distance) pairs, all u32 LE.
    Distance zero introduces literal bytes. Otherwise a word is twice the word
    one distance back minus the word two distances back. See flow_admit.rs. -/
 private def halfWord (b : ByteArray) (i : Nat) : UInt16 :=
@@ -36,14 +37,14 @@ private def halfWord (b : ByteArray) (i : Nat) : UInt16 :=
 
 private def packAdmission (b : ByteArray) : ByteArray := Id.run do
   let header := Dsig.Compiler.SlabCircuit.pushU32LE
-  let mut out := header "FAP1".toUTF8 b.size
+  let mut out := header "FLAD".toUTF8 b.size
   let mut start := 0
   for i in [0:b.size / 2] do
     let at_ := 2 * i
     if at_ < start then continue
-    -- Hints only: chain block, addition, product, three and sixteen cuts, index.
+    -- Hints only: chain block, two inequalities, three and sixteen cuts, sum term, index.
     -- Every predicted word is checked, so changes of layout cost only space.
-    for d in [71322, 174, 66, 144, 768, 4] do
+    for d in [73242, 228, 144, 768, 52, 4] do
       if 2 * d > at_ then continue
       let mut stop := at_
       for j in [i:b.size / 2] do
@@ -116,21 +117,13 @@ def main (args : List String) : IO UInt32 := do
     let some (key, kept) := PanZk.Pool.FrozenEscape.legKey | throw (IO.userError "the linear words of a leg's way out do not eliminate")
     IO.FS.writeBinFile words (kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty)
     emit "escape-leg" out key
-  | [mode, out, words] =>
-    unless mode == "flow-order-admit" || mode == "flow-order-admit-raw" do
-      throw (IO.userError s!"unknown three-argument mode: {mode}")
-    let some (key, kept) := PanZk.Pool.FlowOrderAdmission.admitKey | throw (IO.userError "the flow admission circuit's linear words do not eliminate")
-    let indices := kept.foldl Dsig.Compiler.SlabCircuit.pushU32LE ByteArray.empty
-    if mode == "flow-order-admit-raw" then
-      IO.FS.writeBinFile words indices
-      emit mode out key
-    else
-      let raw := Dsig.Compiler.SlabCircuit.encodeSlabCircuitSlbc key
-      let packed := packAdmission raw
-      IO.FS.writeBinFile words (packAdmission indices)
-      IO.FS.writeBinFile out packed
-      IO.println s!"{mode}: words={key.numWords} raw={raw.size} packed={packed.size}"
-      return 0
+  | ["flow-order-admit-compact", out, words] =>
+    let (raw, offsets) := FlowOrderAdmission.Compact.emitTemplate ()
+    let packed := packAdmission raw
+    IO.FS.writeBinFile words (packAdmission offsets)
+    IO.FS.writeBinFile out packed
+    IO.println s!"flow-order-admit-compact: raw={raw.size} packed={packed.size} weights={offsets.size / 4}"
+    return 0
   | ["dispatch", dir] =>
     for (s, p) in PanZk.Zkvm.SolanaSquared.ShieldedDispatch.planShapes do
       let name := s!"dispatch_plan_{s.T}x{s.B}_{p}"
@@ -143,4 +136,4 @@ def main (args : List String) : IO UInt32 := do
     for n in PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.sizes do
       let _ ← emit s!"split {n}" s!"{dir}/split_{n}.slbc" (PanZk.Zkvm.SolanaSquared.PartitionMarket.Split.splitCircuit n)
     return 0
-  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | escape-note OUT KEPT | escape-leg OUT KEPT | flow-order-admit OUT KEPT | flow-order-admit-raw OUT KEPT | dispatch DIR | split DIR")
+  | _ => throw (IO.userError "usage: private-defi-emit root-admission OUT.slbc | flow-dealer OUT.slbc | combinatorial ORDERS GOODS OUT.slbc OUT.slrn | clear N OUT KEPT | settle N OUT KEPT | self-settle OUT KEPT | escape-note OUT KEPT | escape-leg OUT KEPT | flow-order-admit-compact OUT OFFSETS | dispatch DIR | split DIR")

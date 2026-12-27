@@ -218,6 +218,17 @@ fn flow_admit_and_self_settle_jobs_prove_and_verify() {
     assert_eq!(sp.made[2], admit.fee_cm);
     let st = AdmitStatement { venue: cap.venue_id, money, goods, ladder, most: FLOW_ADMIT_MAX_LOTS };
     verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &admit, j.profile).unwrap();
+    let binary = parts[0].len() + ct.to_bytes().len() + parts[1].len();
+    println!("Everyday80 spend {}, ciphertext {}, admission {}, binary {binary}", parts[0].len(), ct.to_bytes().len(), parts[1].len());
+    assert!(binary < 512 << 10, "the three fields alone exceed the relay bucket");
+    let mut other = key.clone();
+    other.matrix_seed[0] ^= 1;
+    assert!(verify_flow_admission(&st, &ct.escrow_note_cm, &other, &ct, &admit, j.profile).is_err());
+    let mut bad = parts[1].clone();
+    *bad.last_mut().unwrap() ^= 1;
+    if let Some(changed) = FlowAdmissionProof::from_bytes(&bad) {
+        assert!(verify_flow_admission(&st, &ct.escrow_note_cm, &key, &ct, &changed, j.profile).is_err());
+    }
 
     // 2. Keeperless FlowSelfSettle job (`SSQSELF1`).
     let clear = FlowClear::new(&ladder, 60, 128, GRAINS).unwrap();

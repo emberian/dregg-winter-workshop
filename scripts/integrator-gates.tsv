@@ -544,7 +544,7 @@ webgpu	dsig-binfield	lib	-	pcs::code_device::tests	light	-	-
 ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_squared::shielded_amm::tests	light	-	--nocapture
 ssq-doctor	solana-squared-node	lib	-	ops::doctor::tests	light	-	--nocapture
 ssq-doctor	solana-squared-node	test:doctor	-	doctor_checks_the_deployment	light	-	--nocapture
-ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests keys::tests config::profile_tests health::tests net::tests inputs::flow_admission prove::tests	light	-	--nocapture
+ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests keys::tests config::profile_tests health::tests net::tests prove::tests	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	core::stake_tests:: demo_seed::maker::tests:: follow::tests:: inputs::a_batch_that_opens watch::tell::tests::	light	-	--nocapture
 ssq-node	solana-squared-node	test:multi_node_e2e	-	maker::	heavy	GATE_GB=16	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	net::tests::success_envelopes_preserve_the_wire_values	light	-	--exact
@@ -790,7 +790,8 @@ census	dsig-solana-wire	lib	std	prover::hvzk_tests slbc::tests pcs::tests sealed
 census	dsig-solana-wire	test:evm_field_kats	-	-	light	-	-
 census	solana-squared-node	test:samasika_consensus	-	what_a_node_holds_to calls_for_blocks_that_nobody every_producer_has_the_batches	light	-	--nocapture
 census	solana-squared-node	test:chaos_netsim	-	an_empty_purse_does_not	light	-	--nocapture
-census	solana-squared-node	test:onion_e2e	-	-	light	-	--nocapture
+flow-relay	solana-squared-node	test:onion_e2e	-	a_wallet_asks_a_sequencer_through_two_relays	light	-	--nocapture
+census	solana-squared-node	test:onion_e2e	-	a_gateway_listens_on_its_own_machine_only a_pinned_wallet_checks_the_whole_finalized_window_through_two_seats outside_member_checks_headers_and_streamed_bodies	light	-	--nocapture
 census	solana-squared-node	lib	-	onion::tests bounty::tests	light	-	--nocapture
 census	dreggference-sdk	test:svm_e2e	-	-	light	-	-
 census	dreggference-sdk	test:svm_spine_vault	-	-	light	-	-
@@ -1124,11 +1125,13 @@ blind-clearing	panzk-zkvm	lib	-	full_rank_dealer_and_order_tapes	light	-	-
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	packed_book_clears_across_slot_128_and_refuses_conflicting_releases half_unit_quote_pays_one_cash_unit_for_two_lots attested_quorum_opens_and_solves_the_bound_book unbacked_sell_and_zero_limit_spread_are_deterministically_rejected	light	-	-
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	emitted_circuit_enforces_two_rational_bundles_and_their_note_outputs	heavy	-	-
 flow-keeper	panzk-zkvm	lib	-	solana_squared::flow_keeper:: solana_squared::flow_settle:: solana_squared::flow_curve::	light	-	--nocapture
-flow-admit	panzk-zkvm	lib	-	solana_squared::flow_admit:: solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
+flow-admit-compact	panzk-zkvm	lib	-	solana_squared::flow_admit::tests::	light	DSIG_THREADS=1 RAYON_NUM_THREADS=1	--nocapture --test-threads=1
+flow-self-settle	panzk-zkvm	lib	-	solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
 partition-note-trace	panzk-zkvm	lib	-	partition_note_trace_and_recovery	light	-	--nocapture
 partition-command	solana-squared-node	lib	-	ops::partition_escape::tests::	light	-	--nocapture
 frozen-escape	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::a_notes_trace solana_squared::frozen_escape::tests::a_legs_trace solana_squared::frozen_escape::tests::the_vault_that_checks solana_squared::frozen_escape::tests::a_waiting_order_is_read solana_squared::shielded_amm::tests::a_waiting_escrow_is_shown_by_a_path	light	-	--nocapture
 frozen-escape-l1	panzk-zkvm	lib	-	solana_squared::frozen_escape::tests::notes_and_cleared_orders_leave_the_frozen_vault solana_squared::frozen_escape::tests::partition::partition_holders_leave_once	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+flow-admit-node	solana-squared-node	lib	-	inputs::flow_admission	light	-	--nocapture
 flow-self-settle-node	solana-squared-node	lib	-	book::tests::keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end	light	-	--nocapture
 envelope-fee-node	solana-squared-node	lib	-	book::tests::envelope_fee_is_signed_debited_once_and_required_before_execution	light	-	--nocapture
 flow-reserve-node	solana-squared-node	lib	-	book::tests::a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve	light	-	--nocapture

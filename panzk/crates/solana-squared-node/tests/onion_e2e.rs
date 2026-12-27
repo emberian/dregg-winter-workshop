@@ -144,7 +144,9 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
     tokio::task::spawn_blocking(move || {
         let wallet = OnionClient::new(route.clone()).unwrap();
         // The same answers as of the node itself, for what it shows and for orders its state machine judges.
-        let swap = shielded_swap(&net.manifest);
+        let mut swap = shielded_swap(&net.manifest);
+        // Include the full epoch key just as the browser does.
+        swap["epochKey"] = json!(net.manifest.genesis_pool.as_ref().unwrap().flow_epoch_key_hex.as_ref().unwrap().to_ascii_lowercase());
         println!("{} bytes in a proved /swap request body", swap.to_string().len());
         let quote = json!({ "sell": true, "amount": "1000000" });
         let rpc_health = json!({ "method": "health" });
@@ -191,7 +193,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         assert_eq!(seen.len(), 18);
         let proof = swap["flowAdmit"].as_str().unwrap().as_bytes();
         for wire in &seen {
-            assert_eq!(wire.len(), REQUEST_HEADER + (2 << 20) + WORKER_E2E_OVERHEAD);
+            assert_eq!(wire.len(), REQUEST_HEADER + (512 << 10) + WORKER_E2E_OVERHEAD);
             for word in [&b"swap"[..], b"quote", b"health", b"getBalance", b"flowAdmit", &proof[..16]] {
                 assert!(!wire.windows(word.len()).any(|w| w == word));
             }

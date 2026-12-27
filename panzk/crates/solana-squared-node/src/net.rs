@@ -2801,7 +2801,9 @@ async fn start_daemon(
         tasks.spawn(collection.run(server.clone()));
     }
     if let Some((listener, key)) = onion {
-        tasks.spawn(crate::onion::serve(listener, key, server.clone(), stopping.clone()));
+        let epoch = manifest.genesis_pool.as_ref().and_then(|pool| pool.flow_epoch_key_hex.as_ref())
+            .map(|key| key.to_ascii_lowercase());
+        tasks.spawn(crate::onion::serve(listener, key, server.clone(), epoch, stopping.clone()));
     }
     if let Some(desk) = issuer {
         let (server, mut stopping) = (server.clone(), stopping.clone());
