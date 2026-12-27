@@ -179,6 +179,25 @@ pub enum WalRecord {
     FlowOrderTaken {
         order: Vec<u8>,
     },
+    /// Committee member post-lock lattice TIBE binding (`Lock`-before-`ω`), durably persisted BEFORE emitting any `PreShare`.
+    TibeLock {
+        epoch: u64,
+        seq: u64,
+        pool: u64,
+        batch_id: [u8; 32],
+    },
+    /// Committee member lattice TIBE `Echo` vote on certified challenge `w_digest`, durably persisted BEFORE sending `SignedEcho`.
+    TibeEcho {
+        pool: u64,
+        w_digest: [u8; 32],
+    },
+    /// Committee member lattice TIBE `ζ` release (`RelShare`s) for `(seq, pool, w_digest)`, durably persisted BEFORE erasing pool share and sending `SignedZeta`.
+    TibeZeta {
+        seq: u64,
+        pool: u64,
+        w_digest: [u8; 32],
+        zeta_wire: Vec<u8>,
+    },
 }
 
 /// Tickets as runs.
@@ -407,6 +426,25 @@ impl WalRecord {
                 out.push(16);
                 put_bytes(&mut out, order);
             }
+            WalRecord::TibeLock { epoch, seq, pool, batch_id } => {
+                out.push(20);
+                put_u64(&mut out, *epoch);
+                put_u64(&mut out, *seq);
+                put_u64(&mut out, *pool);
+                out.extend_from_slice(batch_id);
+            }
+            WalRecord::TibeEcho { pool, w_digest } => {
+                out.push(21);
+                put_u64(&mut out, *pool);
+                out.extend_from_slice(w_digest);
+            }
+            WalRecord::TibeZeta { seq, pool, w_digest, zeta_wire } => {
+                out.push(22);
+                put_u64(&mut out, *seq);
+                put_u64(&mut out, *pool);
+                out.extend_from_slice(w_digest);
+                put_bytes(&mut out, zeta_wire);
+            }
         }
         out
     }
@@ -540,6 +578,22 @@ impl WalRecord {
                 let word = |r: &[u8; 40], i: usize| u32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
                 WalRecord::GgmTicketOwners { owners: all.iter().map(|r| (word(r, 0), word(r, 4), r[8..].try_into().expect("32 bytes"))).collect() }
             }
+            20 => WalRecord::TibeLock {
+                epoch: take_u64(&mut b)?,
+                seq: take_u64(&mut b)?,
+                pool: take_u64(&mut b)?,
+                batch_id: take::<32>(&mut b)?,
+            },
+            21 => WalRecord::TibeEcho {
+                pool: take_u64(&mut b)?,
+                w_digest: take::<32>(&mut b)?,
+            },
+            22 => WalRecord::TibeZeta {
+                seq: take_u64(&mut b)?,
+                pool: take_u64(&mut b)?,
+                w_digest: take::<32>(&mut b)?,
+                zeta_wire: take_vec(&mut b)?,
+            },
             _ => return None,
         };
         b.is_empty().then_some(rec)
@@ -627,6 +681,16 @@ pub struct ReplayState {
     pub steps: BTreeMap<u64, Step>,
     /// What a watchtower was shown, in that order.
     pub watchtower_preconfs: Vec<(Preconf, [u8; 64])>,
+    /// Durable lattice TIBE post-lock single-syndrome guard (`Lock`-before-`ω` -> `Echo` -> `ζ` + pool erasure).
+    pub tibe_guard: panzk_zkvm::solana_squared::lattice_tibe::LockGuard,
+    /// Durable post-lock TIBE bindings by `(epoch, seq)` -> `(pool, batch_id)`. Never dropped across floors.
+    pub tibe_locks: BTreeMap<(u64, u64), (u64, [u8; 32])>,
+    /// Durable TIBE `Echo` challenge bindings by `pool` -> `w_digest`. Never dropped across floors.
+    pub tibe_echoes: BTreeMap<u64, [u8; 32]>,
+    /// Durable TIBE `ζ` releases by `seq` -> `(pool, w_digest, zeta_wire)` above floor (plus consumed marker in `tibe_guard`).
+    pub tibe_zetas: BTreeMap<u64, (u64, [u8; 32], Vec<u8>)>,
+    /// Pools whose `ζ` release has already consumed & erased the pool share (`pool -> (seq, w_digest)`). Never dropped across floors.
+    pub tibe_consumed: BTreeMap<u64, (u64, [u8; 32])>,
 }
 
 impl ReplayState {
@@ -697,6 +761,7 @@ impl ReplayState {
                 self.witness_seals = self.witness_seals.split_off(&from);
                 self.flow_share_releases = self.flow_share_releases.split_off(&(from, [0; 32]));
                 self.ggm_ticket_releases = self.ggm_ticket_releases.split_off(&from);
+                self.tibe_zetas = self.tibe_zetas.split_off(&from);
             }
             WalRecord::LedgerBase { seq, whole, beside } => {
                 self.base = Some((*seq, *whole, beside.clone()));
@@ -737,6 +802,21 @@ impl ReplayState {
                 }
             }
             WalRecord::FlowOrderTaken { order } => self.flow_taken.push(order.clone()),
+            WalRecord::TibeLock { epoch, seq, pool, batch_id } => {
+                let _ = self.tibe_guard.bind_after_lock(*epoch, *seq, *pool, *batch_id);
+                self.tibe_locks.entry((*epoch, *seq)).or_insert((*pool, *batch_id));
+            }
+            WalRecord::TibeEcho { pool, w_digest } => {
+                let _ = self.tibe_guard.record_echo(*pool, *w_digest);
+                self.tibe_echoes.entry(*pool).or_insert(*w_digest);
+            }
+            WalRecord::TibeZeta { seq, pool, w_digest, zeta_wire } => {
+                let _ = self.tibe_guard.consume_for_zeta(*pool, *w_digest);
+                self.tibe_consumed.entry(*pool).or_insert((*seq, *w_digest));
+                if *seq >= self.committee_floor.0 && !zeta_wire.is_empty() {
+                    self.tibe_zetas.entry(*seq).or_insert((*pool, *w_digest, zeta_wire.clone()));
+                }
+            }
         }
     }
 }
@@ -1217,6 +1297,9 @@ mod tests {
             WalRecord::RoundRelease { seq: 65, round: 3, batch_root: [0x55; 50], layer: vec![0x56; 425] },
             WalRecord::GgmTicketsUsed { runs: vec![(0, 7, 7), (3, 9, 12)] },
             WalRecord::GgmTicketOwners { owners: vec![(0, 7, [0x53; 32]), (3, u32::MAX, [0x54; 32])] },
+            WalRecord::TibeLock { epoch: 0, seq: 65, pool: 65, batch_id: [0x61; 32] },
+            WalRecord::TibeEcho { pool: 65, w_digest: [0x62; 32] },
+            WalRecord::TibeZeta { seq: 65, pool: 65, w_digest: [0x62; 32], zeta_wire: vec![0x63; 64] },
         ]
     }
 

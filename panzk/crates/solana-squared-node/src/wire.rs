@@ -3497,6 +3497,53 @@ pub enum WireMsg {
         owner_hex: String,
         signature_hex: String,
     },
+    /// Sequencer/producer requests each committee member's erasure-free Gaussian preprocessing package for `pool`.
+    TibePrepRequest {
+        pool: u64,
+    },
+    /// Committee member returns its erasure-free `DealerPoolPackage` (`tibe::encode_prep_package`) for `pool`.
+    TibePrep {
+        member: u32,
+        pool: u64,
+        package_hex: String,
+    },
+    /// Sequencer presents the `> 2/3`-stake lock certificate + qualified preprocessing bundle to request post-lock `ω` pre-shares.
+    TibeLockOmega {
+        batch_wire_hex: String,
+        lock_cert_hex: String,
+        pool: u64,
+        prep_bundle_hex: String,
+    },
+    /// Committee member returns signed post-lock `ω` pre-shares (`tibe::SignedOmega::to_bytes`).
+    TibeOmegaReply {
+        seq: u64,
+        pool: u64,
+        omega_wire_hex: String,
+    },
+    /// Sequencer broadcasts certified `ω` shares (`tibe::encode_w_cert`) to gather `Echo` quorum votes.
+    TibeCertW {
+        seq: u64,
+        pool: u64,
+        w_cert_hex: String,
+    },
+    /// Committee member returns signed `Echo` vote (`tibe::SignedEcho::to_bytes`) on verified challenge `w`.
+    TibeEchoReply {
+        seq: u64,
+        pool: u64,
+        echo_wire_hex: String,
+    },
+    /// Sequencer broadcasts `>= threshold` `Echo` quorum certificate (`tibe::encode_echo_cert`) to trigger `ζ` release.
+    TibeEchoCert {
+        seq: u64,
+        pool: u64,
+        echo_cert_hex: String,
+    },
+    /// Committee member returns signed `ζ` release shares (`tibe::SignedZeta::to_bytes`) after erasing the pool share.
+    TibeZetaReply {
+        seq: u64,
+        pool: u64,
+        zeta_wire_hex: String,
+    },
 }
 
 impl WireMsg {

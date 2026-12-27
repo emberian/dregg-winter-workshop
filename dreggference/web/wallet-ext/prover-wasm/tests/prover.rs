@@ -367,6 +367,57 @@ fn two_input_job_and_consolidate_job_prove_and_verify() {
 }
 
 #[test]
+fn offline_lattice_tibe_sealer_job_matches_master_pk_and_rejects_wrong_pin() {
+    use solana2_prover::lattice_tibe::{
+        C1Params, Ciphertext, Mpk, PoolSampler, RingCtx, ShamirCtx, TibeBatchId, TibeSealJob,
+        TibeSetup, order_aad, public_epoch_seeds, reopen_with_seed, run_epoch_dkg,
+    };
+    let params = C1Params::P_R4096_N4;
+    let setup = TibeSetup::try_new(params, 4, 1).unwrap();
+    let ring = RingCtx::new(params);
+    let shamir = ShamirCtx::new(params.q, setup.n);
+    let sampler = PoolSampler::new(&params);
+    let (rho_a, rho_t) = public_epoch_seeds(&[0x31; 32], 0, &[0x32; 32]);
+    let dealers: Vec<_> = (0..4).map(|i| (i, [0x40 + i as u8; 32])).collect();
+    let dkg = run_epoch_dkg(&setup, &ring, &shamir, &sampler, rho_a, rho_t, &dealers).unwrap();
+    let mpk = Mpk::new(&ring, dkg.mpk.clone());
+    let id = TibeBatchId {
+        instance: [0x31; 32],
+        epoch: 0,
+        seq: 1024,
+        batch_id: [0x55; 32],
+    }
+    .to_identity_bytes();
+    let payer = [0x88; 32];
+    let aad = order_aad(7, &payer);
+    let seed = [0xcd; 32];
+    let pt = b"offline sealed basket order for batch 1024 with zero GetSlotColumns";
+
+    let job = TibeSealJob {
+        mpk_bytes: dkg.mpk.to_bytes(),
+        expected_mpk_digest: mpk.digest,
+        id_bytes: id.to_vec(),
+        aad: aad.to_vec(),
+        seed,
+        plaintext: pt.to_vec(),
+    };
+    let ct_bytes = prove(&job.to_bytes()).unwrap();
+    assert_eq!(ct_bytes.len(), params.ciphertext_overhead() + pt.len());
+    let ct = Ciphertext::from_bytes(&params, &ct_bytes).unwrap();
+    assert_eq!(reopen_with_seed(&ring, &mpk, &id, &ct, &aad, &seed).unwrap(), pt);
+
+    // Wrong pinned mpk digest is refused before sealing.
+    let mut bad_pin = job.clone();
+    bad_pin.expected_mpk_digest[0] ^= 1;
+    assert!(prove(&bad_pin.to_bytes()).is_err());
+
+    // Zero seed is refused.
+    let mut zero_seed = job;
+    zero_seed.seed = [0; 32];
+    assert!(prove(&zero_seed.to_bytes()).is_err());
+}
+
+#[test]
 fn hiding_machine_spend_job() {
     let j = job(BinZkProfile::Everyday80);
     let raw = [b"SSQZKU11".as_slice(), &j.to_bytes().unwrap()[9..]].concat();

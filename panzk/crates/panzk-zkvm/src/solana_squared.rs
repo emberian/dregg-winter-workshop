@@ -154,6 +154,7 @@ pub mod shielded_spend;
 #[cfg(any(test, feature = "deterministic-testing"))]
 pub mod simulator;
 pub mod slot_encrypt;
+pub mod lattice_tibe;
 pub mod step;
 mod tape;
 pub mod tree;

@@ -108,6 +108,7 @@ use crate::quorum_seat::NextKey;
 use crate::seats::{Gift, Holder, Sitting};
 use crate::terms::{KeyJob, MadeKeys, Terms, read_steps};
 use crate::slots::{self, SlotKeys};
+use crate::tibe::{self, TibeKeys};
 use crate::tickets::{SlabKeys, Tickets};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
 use crate::wal::{ReplayState, Wal, WalRecord};
@@ -634,6 +635,8 @@ struct Common {
     sitting: Sitting,
     /// The committee's keys of slot encryption, in a network that has them.
     slots: Option<Arc<SlotKeys>>,
+    /// The committee's compact lattice TIBE master public key (`0` `.reg` files, unbounded batches), when enabled.
+    tibe: Option<Arc<TibeKeys>>,
     windows: slots::windows::Windows,
     /// Its tickets that are used once, in a network that has them.
     tickets: Option<Arc<Tickets>>,
@@ -798,7 +801,9 @@ impl Common {
                     let mut rules = s.com.rules();
                     if let Some(id) = self.windows.active.keys().next_back() { rules.pairs = (id + 1).saturating_mul(slots::windows::WIDTH); }
                     rules
-                });
+                }).or_else(|| self.tibe.as_ref()
+                    .filter(|t| t.seating.opens(&w.of, w.total) && t.seating.shut(&w.of, w.total))
+                    .map(|t| t.rules()));
             }
             self.com.weigh(n, w);
         }
@@ -2168,14 +2173,18 @@ impl NodeCore {
         let handoff = manifest.handoff()?;
         let mut com = Committee::staked(handoff, &roster, &manifest.stakes(), manifest.ticket_bits, &manifest.member_registrations()?).map_err(why)?;
         let slots = slots::load(manifest, &cfg.network_manifest.with_file_name("slot-keys"))?;
+        let tibe = tibe::load(manifest)?;
+        if slots.is_some() && tibe.is_some() {
+            return Err("manifest sets both slot_keys and tibe_master_pk; pick one".into());
+        }
         if manifest.producers.is_some() {
             // Nobody is a quorum before L1 has said whose stake it is.
             com.weights = Some(BTreeMap::new());
         } else {
-            com.slots = slots.as_ref().map(|s| s.com.rules());
+            com.slots = slots.as_ref().map(|s| s.com.rules()).or_else(|| tibe.as_ref().map(|t| t.rules()));
         }
         let mut env = Env::new(manifest, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
-        env.key_set = slots.as_ref().map_or(0, |s| s.key_set() as u64);
+        env.key_set = slots.as_ref().map(|s| s.key_set() as u64).or_else(|| tibe.as_ref().map(|t| t.key_set() as u64)).unwrap_or(0);
         let genesis = genesis(&env)?;
         let terms = match &manifest.producers {
             None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff)?),
@@ -2199,6 +2208,7 @@ impl NodeCore {
             env,
             com,
             slots,
+            tibe,
             windows: Default::default(),
             tickets: Tickets::of(manifest)?.map(Arc::new),
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,

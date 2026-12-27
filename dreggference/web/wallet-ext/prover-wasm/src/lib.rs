@@ -59,6 +59,10 @@ pub mod flow_settle;
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/flow_admit.rs"]
 #[allow(dead_code)]
 pub mod flow_admit;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/lattice_tibe.rs"]
+#[allow(dead_code)]
+pub mod lattice_tibe;
 
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
 #[cfg(feature = "spends")]
@@ -204,6 +208,8 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         Some(flow_keeper::FLOW_ADMIT_SPEND_JOB) => prove_flow_admit(&job[8..]),
         #[cfg(feature = "spends")]
         Some(flow_keeper::FLOW_SELF_SETTLE_JOB) => prove_flow_self_settle(&job[8..]),
+        #[cfg(feature = "spends")]
+        Some(lattice_tibe::PROVER_SEAL_JOB_TAG) => lattice_tibe::TibeSealJob::from_payload(&job[8..])?.execute(),
         #[cfg(feature = "spends")]
         Some(b"SSQZODA1") => frozen_reader::replay_job(job),
         #[cfg(feature = "credentials")]

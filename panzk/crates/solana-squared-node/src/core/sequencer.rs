@@ -59,6 +59,7 @@ use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1_shown::Shown;
 use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
+use crate::tibe::{self, SignedEcho, SignedOmega, SignedZeta, TibeKeys};
 use crate::anchor::{AnchorVote, SealVotes, SealWire, batch_seal};
 use crate::inclusion::{Heard, Lists, listed};
 use crate::inputs::{Inputs, MOST_ORDERS, Shows};
@@ -438,6 +439,35 @@ impl Turn {
     }
 }
 
+/// Per-batch lattice TIBE extraction state (`Prep -> Lock -> ω -> WCert -> Echo -> ζ -> Comb`).
+struct TibeFlight {
+    pool: u64,
+    preps: BTreeMap<u32, panzk_zkvm::solana_squared::lattice_tibe::DealerPoolPackage>,
+    prep_bundle: Option<Vec<u8>>,
+    omegas: BTreeMap<u32, SignedOmega>,
+    w_cert: Option<(Vec<u8>, panzk_zkvm::solana_squared::lattice_tibe::CertifiedOmega)>,
+    echoes: BTreeMap<u32, SignedEcho>,
+    echo_cert: Option<Vec<u8>>,
+    zetas: BTreeMap<u32, SignedZeta>,
+    combined: Option<panzk_zkvm::solana_squared::lattice_tibe::CombinedKey>,
+}
+
+impl TibeFlight {
+    fn new(pool: u64) -> Self {
+        Self {
+            pool,
+            preps: BTreeMap::new(),
+            prep_bundle: None,
+            omegas: BTreeMap::new(),
+            w_cert: None,
+            echoes: BTreeMap::new(),
+            echo_cert: None,
+            zetas: BTreeMap::new(),
+            combined: None,
+        }
+    }
+}
+
 /// The batch that is with the committee.
 struct Flight {
     p: Proposal,
@@ -452,6 +482,8 @@ struct Flight {
     block: Option<Block>,
     releases: BTreeMap<u32, TicketRelease>,
     slot_keys: BTreeMap<u32, Release>,
+    /// Post-lock lattice TIBE extraction state when `c.tibe` is active and the batch has slotted orders.
+    tibe: Option<TibeFlight>,
     /// What it has sealed that its lock opens, and what the members gave for that.
     sealed: Option<Sealed>,
     /// How the orders of its sum are paid, as another producer has said it, where this one was not given what pays them; and when it asked for that last.
@@ -1242,16 +1274,22 @@ impl Sequencer {
             return Err("a batch is with the committee: ask again when it is locked".into());
         }
         let (prev, pair) = self.before(c);
-        let s = c.slot_keys(pair).filter(|_| pair < rules.pairs).ok_or("waiting for slot registrations")?;
-        let mut v = s.columns(&c.com.lane(self.head.seq, self.round(c)), &prev, pair)?;
-        if s.id != 0 {
-            let proof = c.windows.active[&s.id].proof.as_ref().ok_or("waiting for slot window signatures")?;
-            v["sealers"]["certificate"] = json!(proof);
-        }
+        let lane = c.com.lane(self.head.seq, self.round(c));
+        let (mut v, hall_bytes) = if let Some(t) = &c.tibe {
+            (t.metadata_json(&lane, &prev, pair), c.env.markets.as_ref().map(|e| t.hall_bytes(e.goods.len())))
+        } else {
+            let s = c.slot_keys(pair).filter(|_| pair < rules.pairs).ok_or("waiting for slot registrations")?;
+            let mut v = s.columns(&lane, &prev, pair)?;
+            if s.id != 0 {
+                let proof = c.windows.active[&s.id].proof.as_ref().ok_or("waiting for slot window signatures")?;
+                v["sealers"]["certificate"] = json!(proof);
+            }
+            (v, c.env.markets.as_ref().map(|e| s.hall_bytes(e.goods.len())))
+        };
         // What else its sender needs: the prices it pays by, and the batch's slot, which its payer's signatures name.
         v["prices"] = json!({ "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin });
         v["slot"] = json!(self.head.ledger.slot + 1);
-        v["hall_bytes"] = json!(c.env.markets.as_ref().map(|e| s.hall_bytes(e.goods.len())));
+        v["hall_bytes"] = json!(hall_bytes);
         v["hall_bits"] = json!(c.env.markets.as_ref().map(crate::markets::most_sealed_bits));
         Ok(v)
     }
@@ -1302,12 +1340,21 @@ impl Sequencer {
             "tickets_left": c.tickets.as_ref().map(|t| self.stock.left(t, c.env.shares.epoch_of(next))),
             "round": self.flight.as_ref().map(|f| f.p.round), "unsettled": self.behind.len(), "waiting": self.queue.len(), "standing": self.standing(c),
             "unprovable": json!({ "count": self.unprovable, "held_back": self.held_back.as_ref().map(|u| json!({ "seq": u.seq, "entry": u.entry, "for_ms": c.now_ms.saturating_sub(u.since_ms), "why": u.why })) }),
-            "slot_orders": c.slot_keys(pair).filter(|s| self.open_round(c) && c.com.slots.is_some_and(|r| pair < r.pairs)
-                && (s.id == 0 || c.windows.active[&s.id].proof.is_some())).map(|s| json!({
-                "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
-                "window": s.id, "roots": s.com.roots().iter().map(hex::encode).collect::<Vec<_>>(),
-                "pairs": (s.id + 1).saturating_mul(slots::windows::WIDTH), "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
-            })),
+            "slot_orders": if let Some(t) = c.tibe.as_ref().filter(|_| self.open_round(c)) {
+                Some(json!({
+                    "mode": "lattice_tibe", "profile": t.config.profile, "unbounded": true,
+                    "mpk_digest_hex": t.config.mpk_digest_hex,
+                    "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
+                    "pairs": t.rules().pairs, "key_set_bytes": t.key_set(),
+                }))
+            } else {
+                c.slot_keys(pair).filter(|s| self.open_round(c) && c.com.slots.is_some_and(|r| pair < r.pairs)
+                    && (s.id == 0 || c.windows.active[&s.id].proof.is_some())).map(|s| json!({
+                    "lane_hex": hex::encode(c.com.lane(self.head.seq, self.round(c)).bytes()), "anchor_hex": hex::encode(prev), "pair": pair,
+                    "window": s.id, "roots": s.com.roots().iter().map(hex::encode).collect::<Vec<_>>(),
+                    "pairs": (s.id + 1).saturating_mul(slots::windows::WIDTH), "key_set_bytes": s.key_set(), "sealed_across_rounds": s.seals_twins(),
+                }))
+            },
             "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
             "proving": self.lent.iter().filter(|l| l.1.is_lent()).map(|(t, l)| {
                 let by: Vec<Lease> = l.own.iter().chain(&l.strangers).copied().collect();
@@ -1321,7 +1368,7 @@ impl Sequencer {
             }),
             "purse": self.purse.map(|p| p.left(c.now_ms)).map(|(ready, next_ms)| json!({ "batches": ready, "next_ms": next_ms })),
             "promised_lamports": self.open.to_string(), "load_bps": self.load(),
-            "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(), "sealed_round": c.slots.as_ref().map(|_| self.sealed_round(c)),
+            "headroom_lamports": self.desk.map_or(0, |d| d.headroom()).to_string(), "sealed_round": (c.slots.is_some() || c.tibe.is_some()).then(|| self.sealed_round(c)),
         })
     }
 
@@ -1644,7 +1691,7 @@ impl Sequencer {
         if self.blind.contains_key(&o.ticket) {
             return Err("the ticket has its order".into());
         }
-        if o.slotted() && c.slot_keys(pair).is_none() {
+        if o.slotted() && c.tibe.is_none() && c.slot_keys(pair).is_none() {
             return Err("waiting for slot registrations".into());
         }
         if o.slotted() && self.blind.values().filter(|o| o.slotted()).count() >= MOST_SLOT_ORDERS {
@@ -2670,13 +2717,15 @@ impl Sequencer {
         if let Some((orders, tickets)) = sealed {
             self.are_spent(wal, seq, orders, tickets)?;
         }
+        out.extend(self.drive_tibe(c)?);
         Ok(out)
     }
 
     fn flight(c: &Common, p: Proposal, public: PublicPart, block: Option<Block>, waiting: Vec<Waiting>) -> Result<Flight, String> {
         let polkas = p.polka.iter().map(|q| (q.ballot.lane.round, q.clone())).collect();
         let sealed = Sealed::of(c, p.blind.lane.seq, p.public.as_slice(), &public)?;
-        Ok(Flight { root: p.blind.root(), p, public, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), sealed, paid: None, paid_ms: None, waiting })
+        let tibe = (c.tibe.is_some() && p.blind.slotted().next().is_some()).then(|| TibeFlight::new(p.blind.lane.seq));
+        Ok(Flight { root: p.blind.root(), p, public, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), tibe, sealed, paid: None, paid_ms: None, waiting })
     }
 
     /// What shows the members the lock of `b`. With the batch's public part where it has something sealed: by it they give what opens that.
@@ -2745,6 +2794,7 @@ impl Sequencer {
             for at in tickets {
                 out.extend(self.ask_opening(c, at));
             }
+            out.extend(self.drive_tibe(c)?);
             return Ok(out);
         }
         // A member that was away needs the lock before, or it cannot check this batch.
@@ -2755,6 +2805,7 @@ impl Sequencer {
         for p in f.tally.polkas.values() {
             out.push(all(WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(p)?) }));
         }
+        out.extend(self.drive_tibe(c)?);
         Ok(out)
     }
 
@@ -3137,6 +3188,7 @@ impl Sequencer {
                 out.push(to_all(BroadcastTarget::AllCommittee, f.p.locked(f.sealed.is_some())?));
             }
             self.flight = Some(f);
+            out.extend(self.drive_tibe(c)?);
             out.extend(self.try_open(c, wal)?);
         }
         Ok(out)
@@ -3408,6 +3460,7 @@ impl Sequencer {
         if let Some((orders, tickets)) = sealed {
             self.are_spent(wal, b.lane.seq, orders, tickets)?;
         }
+        out.extend(self.drive_tibe(c)?);
         out.extend(self.try_open(c, wal)?);
         Ok(out)
     }
@@ -3473,11 +3526,18 @@ impl Sequencer {
         let Ok(opened) = c.com.open(&f.p.blind, &|t| Ok(keys[&t].clone()), &releases) else { return Ok(vec![]) };
         let (mut part, mut slotted) = (None, vec![]);
         if f.p.blind.slotted().next().is_some() {
-            let Some(s) = c.slot_keys(f.p.blind.pair) else { return Ok(vec![]) };
-            let keys: Vec<Release> = f.slot_keys.values().cloned().collect();
-            let Some(p) = s.part(&f.p.blind, &keys)? else { return Ok(vec![]) };
-            slotted = s.read(&f.p.blind, &p)?;
-            part = Some(hex::encode(slots::encode_part(&p)));
+            if let Some(t) = &c.tibe {
+                let Some(comb) = f.tibe.as_ref().and_then(|tf| tf.combined.as_ref()) else { return Ok(vec![]) };
+                let p = t.part(&f.p.blind, &comb.key)?;
+                slotted = t.read(&f.p.blind, &p)?;
+                part = Some(hex::encode(p.encode()));
+            } else {
+                let Some(s) = c.slot_keys(f.p.blind.pair) else { return Ok(vec![]) };
+                let keys: Vec<Release> = f.slot_keys.values().cloned().collect();
+                let Some(p) = s.part(&f.p.blind, &keys)? else { return Ok(vec![]) };
+                slotted = s.read(&f.p.blind, &p)?;
+                part = Some(hex::encode(slots::encode_part(&p)));
+            }
         }
         let f = self.flight.as_mut().expect("a flight");
         let public = &mut f.public;
@@ -3718,7 +3778,7 @@ impl Sequencer {
         // Where there are many producers the chain has it.
         self.last = Some((f.p.blind, lock)).filter(|_| self.turn.is_none());
         self.keys.retain(|k, _| k.0 > seq);
-        if c.slots.is_some() {
+        if c.slots.is_some() || c.tibe.is_some() {
             let m = WireMsg::OpenedBatch { batch_wire_hex: how.batch_wire_hex.clone(), lock_cert_hex: how.lock_cert_hex.clone(), slot_part_hex: how.slot_part_hex.clone() };
             out.extend(mine.then(|| to_all(BroadcastTarget::AllLightClients, m.clone())));
             keep(&mut self.opened, seq, m);
@@ -4531,6 +4591,10 @@ impl Sequencer {
             WireMsg::FetchTicketColumn { slab, ticket, .. } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::TicketLeased { slab, ticket, member, owner_hex, signature_hex } => self.on_leased(c, from, (slab, ticket), member, &owner_hex, &signature_hex),
+            WireMsg::TibePrep { member, pool, package_hex } => self.on_tibe_prep(c, from, member, pool, &package_hex),
+            WireMsg::TibeOmegaReply { seq, pool, omega_wire_hex } => self.on_tibe_omega(c, from, seq, pool, &omega_wire_hex),
+            WireMsg::TibeEchoReply { seq, pool, echo_wire_hex } => self.on_tibe_echo(c, from, seq, pool, &echo_wire_hex),
+            WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex } => self.on_tibe_zeta(c, wal, from, seq, pool, &zeta_wire_hex),
             WireMsg::PublishDaStrip { seq, .. } if self.unseen(c) == Some(seq) => {
                 let s = Strip::read(&msg)?;
                 if s.header.post_state != self.head.ledger.commitment() {
@@ -4577,6 +4641,207 @@ impl Sequencer {
             }
             WireMsg::PublishDaStrip { .. } | WireMsg::DaSampleReply { .. } => Ok(vec![]),
             _ => Err("not a message for the sequencer".into()),
+        }
+    }
+
+    // --- Erasure-free adaptive lattice TIBE extraction driver (`Prep -> Lock -> ω -> WCert -> Echo -> ζ -> Comb`) ---
+
+    fn drive_tibe(&self, c: &Common) -> Result<Effects, String> {
+        let (Some(f), Some(tibe)) = (&self.flight, &c.tibe) else { return Ok(vec![]) };
+        let Some(tf) = &f.tibe else { return Ok(vec![]) };
+        if tf.combined.is_some() {
+            return Ok(vec![]);
+        }
+        let n = c.roster.len() as u32;
+        let seq = f.p.blind.lane.seq;
+        let pool = tf.pool;
+        if tf.prep_bundle.is_none() {
+            let msg = WireMsg::TibePrepRequest { pool };
+            return Ok((0..n).filter(|m| !tf.preps.contains_key(m)).map(|m| send(PeerId::Committee(m), msg.clone())).collect());
+        }
+        // Strict `Lock`-before-`ω` boundary: never ask for `ω`, `Echo`, or `ζ` before the batch lock exists.
+        let Some(lock) = &f.p.lock else { return Ok(vec![]) };
+        if tf.w_cert.is_none() {
+            let prep_bundle = tf.prep_bundle.as_ref().expect("prep_bundle checked");
+            let msg = WireMsg::TibeLockOmega {
+                batch_wire_hex: hex::encode(encode_blind_batch(&f.p.blind)),
+                lock_cert_hex: hex::encode(encode_blind_cert(lock)?),
+                pool,
+                prep_bundle_hex: hex::encode(prep_bundle),
+            };
+            return Ok((0..n).filter(|m| !tf.omegas.contains_key(m)).map(|m| send(PeerId::Committee(m), msg.clone())).collect());
+        }
+        if tf.echo_cert.is_none() {
+            let (w_bytes, _) = tf.w_cert.as_ref().expect("w_cert checked");
+            let msg = WireMsg::TibeCertW { seq, pool, w_cert_hex: hex::encode(w_bytes) };
+            return Ok((0..n).filter(|m| !tf.echoes.contains_key(m)).map(|m| send(PeerId::Committee(m), msg.clone())).collect());
+        }
+        let echo_bytes = tf.echo_cert.as_ref().expect("echo_cert checked");
+        let _ = tibe;
+        let msg = WireMsg::TibeEchoCert { seq, pool, echo_cert_hex: hex::encode(echo_bytes) };
+        Ok((0..n).filter(|m| !tf.zetas.contains_key(m)).map(|m| send(PeerId::Committee(m), msg.clone())).collect())
+    }
+
+    fn on_tibe_prep(&mut self, c: &Common, from: PeerId, member: u32, pool: u64, package_hex: &str) -> Result<Effects, String> {
+        if from != PeerId::Committee(member) {
+            return Err("tibe prep from another member".into());
+        }
+        let tibe = c.tibe.as_ref().ok_or("no lattice TIBE configured")?;
+        let pkg = tibe::decode_prep_package(&unhex("tibe prep", package_hex)?).ok_or("malformed tibe prep package")?;
+        if pkg.dealer != member as usize
+            || pkg.pool != pool
+            || pkg.key_commits.len() != tibe.setup.n
+            || pkg.envelopes.len() != tibe.setup.n
+        {
+            return Err("tibe prep dealer, pool, or seat count mismatch".into());
+        }
+        let Some(tf) = self.flight.as_mut().and_then(|f| f.tibe.as_mut()).filter(|tf| tf.pool == pool) else {
+            return Ok(vec![]);
+        };
+        if tf.prep_bundle.is_some() {
+            return Ok(vec![]);
+        }
+        tf.preps.insert(member, pkg);
+        let dealer_seats: usize = tf
+            .preps
+            .keys()
+            .map(|&m| tibe.seating.seats.get(m as usize).copied().unwrap_or(0) as usize)
+            .sum();
+        if dealer_seats >= tibe.setup.prep_min_qualified() {
+            let pkgs: Vec<_> = tf.preps.values().cloned().collect();
+            tf.prep_bundle = Some(tibe::encode_prep_bundle(&pkgs));
+            return self.drive_tibe(c);
+        }
+        Ok(vec![])
+    }
+
+    fn on_tibe_omega(&mut self, c: &Common, from: PeerId, seq: u64, pool: u64, omega_wire_hex: &str) -> Result<Effects, String> {
+        let tibe = c.tibe.as_ref().ok_or("no lattice TIBE configured")?;
+        let omega = SignedOmega::from_bytes(tibe.params(), &unhex("tibe omega", omega_wire_hex)?).ok_or("malformed tibe omega")?;
+        if from != PeerId::Committee(omega.member) || omega.seq != seq || omega.pool != pool {
+            return Err("tibe omega sender or seq/pool mismatch".into());
+        }
+        if !omega.verify(&c.roster, &tibe.seating, tibe.params()) {
+            return Err("tibe omega invalid signature or seat ownership".into());
+        }
+        let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == seq && f.p.lock.is_some()) else {
+            return Ok(vec![]);
+        };
+        if omega.batch_root != f.root {
+            return Err("tibe omega batch root mismatch".into());
+        }
+        let Some(tf) = f.tibe.as_mut().filter(|tf| tf.pool == pool) else {
+            return Ok(vec![]);
+        };
+        if tf.w_cert.is_some() {
+            return Ok(vec![]);
+        }
+        tf.omegas.insert(omega.member, omega);
+        let shares: Vec<_> = tf.omegas.values().flat_map(|o| o.shares.iter().cloned()).collect();
+        if shares.len() < tibe.setup.agree_min() {
+            return Ok(vec![]);
+        }
+        let salt = TibeKeys::batch_tibe_id(&f.p.blind).batch_id;
+        match tibe.certify_omega(&f.p.blind, pool, &shares, &salt) {
+            Ok(cw) => {
+                let mut out: Effects = cw
+                    .off_seats
+                    .iter()
+                    .map(|&seat| {
+                        let holder = tibe.seating.holder(seat as u32);
+                        alert("committee_bad_release", format!("tibe seat {seat} (member {holder:?}) sent off-polynomial omega share at seq {seq}"))
+                    })
+                    .collect();
+                let all_omegas: Vec<_> = tf.omegas.values().cloned().collect();
+                tf.w_cert = Some((tibe::encode_w_cert(tibe.params(), &all_omegas), cw));
+                out.extend(self.drive_tibe(c)?);
+                Ok(out)
+            }
+            // Still collecting honest shares to outnumber a Byzantine seat.
+            Err(_) => Ok(vec![]),
+        }
+    }
+
+    fn on_tibe_echo(&mut self, c: &Common, from: PeerId, seq: u64, pool: u64, echo_wire_hex: &str) -> Result<Effects, String> {
+        let tibe = c.tibe.as_ref().ok_or("no lattice TIBE configured")?;
+        let echo = SignedEcho::from_bytes(&unhex("tibe echo", echo_wire_hex)?).ok_or("malformed tibe echo")?;
+        if from != PeerId::Committee(echo.member) || echo.seq != seq || echo.pool != pool {
+            return Err("tibe echo sender or seq/pool mismatch".into());
+        }
+        if !echo.verify(&c.roster) {
+            return Err("tibe echo invalid signature".into());
+        }
+        let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == seq && f.p.lock.is_some()) else {
+            return Ok(vec![]);
+        };
+        let Some(tf) = f.tibe.as_mut().filter(|tf| tf.pool == pool) else {
+            return Ok(vec![]);
+        };
+        let Some((_, cw)) = &tf.w_cert else {
+            return Ok(vec![]);
+        };
+        if echo.batch_root != f.root || echo.w_digest != cw.w_digest {
+            return Err("tibe echo batch root or challenge digest mismatch".into());
+        }
+        if tf.echo_cert.is_some() {
+            return Ok(vec![]);
+        }
+        tf.echoes.insert(echo.member, echo);
+        let seats: usize = tf.echoes.keys().map(|&m| tibe.seating.seats.get(m as usize).copied().unwrap_or(0) as usize).sum();
+        if seats >= tibe.setup.threshold {
+            let list: Vec<_> = tf.echoes.values().cloned().collect();
+            tf.echo_cert = Some(tibe::encode_echo_cert(&list));
+            return self.drive_tibe(c);
+        }
+        Ok(vec![])
+    }
+
+    fn on_tibe_zeta(&mut self, c: &mut Common, wal: &mut Wal, from: PeerId, seq: u64, pool: u64, zeta_wire_hex: &str) -> Result<Effects, String> {
+        let tibe = c.tibe.clone().ok_or("no lattice TIBE configured")?;
+        let zeta = SignedZeta::from_bytes(tibe.params(), &unhex("tibe zeta", zeta_wire_hex)?).ok_or("malformed tibe zeta")?;
+        if from != PeerId::Committee(zeta.member) || zeta.seq != seq || zeta.pool != pool {
+            return Err("tibe zeta sender or seq/pool mismatch".into());
+        }
+        if !zeta.verify(&c.roster, &tibe.seating, tibe.params()) {
+            return Err("tibe zeta invalid signature or seat ownership".into());
+        }
+        let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == seq && f.p.lock.is_some()) else {
+            return Ok(vec![]);
+        };
+        let Some(tf) = f.tibe.as_mut().filter(|tf| tf.pool == pool) else {
+            return Ok(vec![]);
+        };
+        let Some((_, cw)) = &tf.w_cert else {
+            return Ok(vec![]);
+        };
+        if zeta.batch_root != f.root || zeta.w_digest != cw.w_digest {
+            return Err("tibe zeta batch root or challenge digest mismatch".into());
+        }
+        if tf.combined.is_some() {
+            return Ok(vec![]);
+        }
+        tf.zetas.insert(zeta.member, zeta);
+        let shares: Vec<_> = tf.zetas.values().flat_map(|z| z.shares.iter().cloned()).collect();
+        if shares.len() < tibe.setup.agree_min() {
+            return Ok(vec![]);
+        }
+        let salt = TibeKeys::batch_tibe_id(&f.p.blind).batch_id;
+        match tibe.combine_zeta(&f.p.blind, pool, &cw.w, &shares, &salt) {
+            Ok(comb) => {
+                let mut out: Effects = comb
+                    .off_seats
+                    .iter()
+                    .map(|&seat| {
+                        let holder = tibe.seating.holder(seat as u32);
+                        alert("committee_bad_release", format!("tibe seat {seat} (member {holder:?}) sent off-polynomial zeta share at seq {seq}"))
+                    })
+                    .collect();
+                tf.combined = Some(comb);
+                out.extend(self.try_open(c, wal)?);
+                Ok(out)
+            }
+            // Still collecting honest shares to outnumber a Byzantine seat.
+            Err(_) => Ok(vec![]),
         }
     }
 }

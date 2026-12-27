@@ -95,6 +95,7 @@ pub mod slots;
 pub mod studio_desk;
 pub mod sweep;
 pub mod terms;
+pub mod tibe;
 pub mod tickets;
 pub mod till;
 mod upstream;

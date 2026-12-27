@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{Block, Chain, Common, Effects, Follower, Value, WireMsg, json, send, unhex, why};
 use crate::book::Unsealed;
 use crate::slots::{self, SlotKeys};
+use crate::tibe::TibeKeys;
 use crate::wire;
 
 /// How many of the last blocks and batches `/status` has.
@@ -45,11 +46,17 @@ impl Course {
 }
 
 /// What the orders of the locked batch `b` came to, by its key part. Without orders there is none.
-fn read(s: &SlotKeys, b: &BlindBatch, part: Option<&str>) -> Result<Course, String> {
-    let orders = match part {
-        Some(p) => s.read(b, &slots::decode_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
-        None if b.slotted().next().is_some() => return Err("nothing opens the orders of this batch".into()),
-        None => vec![],
+fn read(s: Option<&SlotKeys>, t: Option<&TibeKeys>, b: &BlindBatch, part: Option<&str>) -> Result<Course, String> {
+    let orders = match (part, s, t) {
+        (Some(p), Some(s), _) => s.read(b, &slots::decode_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
+        (Some(p), None, Some(t)) => {
+            let kp = panzk_zkvm::solana_squared::lattice_tibe::TibeKeyPart::decode(&unhex("a tibe key part", p)?)
+                .ok_or("not a tibe key part")?;
+            t.read(b, &kp)?
+        }
+        (None, ..) if b.slotted().next().is_some() => return Err("nothing opens the orders of this batch".into()),
+        (None, ..) => vec![],
+        (Some(_), None, None) => return Err("this network has no slot encryption keys".into()),
     };
     Ok(Course::of(&b.root(), &orders))
 }
@@ -104,7 +111,7 @@ impl Common {
     pub(super) fn producers_json(&self) -> Value {
         let (Some(k), Some(f)) = (&self.chain, &self.finals) else { return Value::Null };
         let by = k.all_weights().get(&self.table_after(&f.last_certified()));
-        let seats = self.slots.as_ref().map(|s| &s.seating.seats);
+        let seats = self.slots.as_ref().map(|s| &s.seating.seats).or_else(|| self.tibe.as_ref().map(|t| &t.seating.seats));
         let keys = k.producer_keys();
         let stake = |key: &[u8; 32]| by.as_ref().map(|w| w.of.get(key).copied().unwrap_or(0));
         let list: Vec<Value> = keys
@@ -124,7 +131,9 @@ impl Common {
 
     /// The keys that open sealed orders, and what became of the last batches' orders; `null` where the network takes none.
     pub(super) fn sealed_json(&self) -> Value {
-        let Some(s) = &self.slots else { return Value::Null };
+        if self.slots.is_none() && self.tibe.is_none() {
+            return Value::Null;
+        }
         // A batch is locked before it is certified.
         let next = self.views.last_key_value().map(|v| v.0 + 1).max(self.courses.last_key_value().map(|c| c.0 + 1)).unwrap_or(0);
         let one = |seq: u64| {
@@ -132,6 +141,15 @@ impl Common {
             v["seq"] = seq.into();
             Some(v)
         };
+        if let Some(t) = &self.tibe {
+            return json!({
+                "mode": "lattice_tibe", "profile": t.config.profile, "unbounded": true,
+                "seats": t.seating.seats.iter().sum::<u32>(), "threshold": t.seating.threshold,
+                "mpk_digest_hex": t.config.mpk_digest_hex,
+                "batches": (next.saturating_sub(LAST)..next).rev().filter_map(one).collect::<Vec<_>>(),
+            });
+        }
+        let s = self.slots.as_ref().expect("slots checked above");
         json!({
             "seats": s.seating.seats.iter().sum::<u32>(), "threshold": s.seating.threshold, "sealed_across_rounds": s.seals_twins(),
             "batches": (next.saturating_sub(LAST)..next).rev().filter_map(one).collect::<Vec<_>>(),
@@ -160,7 +178,9 @@ impl Common {
 
     /// Somebody shows this node a locked batch with what opened it. It has checked the lock and the opening when it takes it.
     fn on_opened(&mut self, batch: &str, lock: &str, part: Option<&str>) -> Result<(), String> {
-        if self.slots.is_none() { return Ok(()); }
+        if self.slots.is_none() && self.tibe.is_none() {
+            return Ok(());
+        }
         let b = wire::decode_blind_batch(&unhex("a batch", batch)?).ok_or("not a batch")?;
         let seq = b.lane.seq;
         if self.course(seq).is_some() {
@@ -175,11 +195,15 @@ impl Common {
                 self.committee_of(b.lane.epoch).ok_or("a batch of another committee")?.locks(&lock, &b, &[]).map_err(why)?;
             }
         }
-        if self.seats.1.slot_windows.first().is_some_and(|p| crate::slots::windows::window(b.pair) < p.id && b.pair >= crate::slots::windows::WIDTH) {
-            return Err("the locked batch predates the retained slot windows".into());
-        }
-        let s = self.slot_keys(b.pair).ok_or("waiting for the locked batch's slot window")?;
-        let c = read(s, &b, part)?;
+        let c = if self.tibe.is_some() {
+            read(None, self.tibe.as_deref(), &b, part)?
+        } else {
+            if self.seats.1.slot_windows.first().is_some_and(|p| crate::slots::windows::window(b.pair) < p.id && b.pair >= crate::slots::windows::WIDTH) {
+                return Err("the locked batch predates the retained slot windows".into());
+            }
+            let s = self.slot_keys(b.pair).ok_or("waiting for the locked batch's slot window")?;
+            read(Some(s), None, &b, part)?
+        };
         if let Some(shelf) = &self.shelf {
             shelf.put_course(seq, &c)?;
         }
@@ -191,7 +215,7 @@ impl Common {
 impl Follower {
     /// Ask who makes batches for what opened the last ones, one after another, where this light client was not told.
     pub(super) fn ask_opened(&mut self, c: &Common) -> Effects {
-        if c.slots.is_none() || c.now_ms.saturating_sub(self.opened_ms) < 2 * c.retry_ms() {
+        if (c.slots.is_none() && c.tibe.is_none()) || c.now_ms.saturating_sub(self.opened_ms) < 2 * c.retry_ms() {
             return vec![];
         }
         let Some(last) = c.views.last_key_value().map(|v| *v.0) else { return vec![] };

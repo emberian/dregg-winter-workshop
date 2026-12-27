@@ -861,6 +861,18 @@ fn wal_lines(all: &[WalRecord], each: bool) -> Vec<String> {
         WalRecord::FlowOrderTaken { order } => ("flow-taken", format!("{} bytes", order.len())),
         WalRecord::GgmTicketsUsed { runs } => ("ggm-used", format!("{} tickets", runs.iter().map(|r| u64::from(r.2.saturating_sub(r.1)) + 1).sum::<u64>())),
         WalRecord::GgmTicketOwners { owners } => ("ggm-owners", format!("{} tickets", owners.len())),
+        WalRecord::TibeLock { epoch, seq, pool, batch_id } => (
+            "tibe-lock",
+            format!("epoch {epoch} seq {seq} pool {pool}: {}", hex::encode(batch_id)),
+        ),
+        WalRecord::TibeEcho { pool, w_digest } => (
+            "tibe-echo",
+            format!("pool {pool}: {}", hex::encode(w_digest)),
+        ),
+        WalRecord::TibeZeta { seq, pool, w_digest, .. } => (
+            "tibe-zeta",
+            format!("seq {seq} pool {pool}: {}", hex::encode(w_digest)),
+        ),
     };
     if each {
         return all.iter().enumerate().map(|(i, r)| { let (kind, what) = line(r); format!("{i:>6} {kind:<10} {what}") }).collect();

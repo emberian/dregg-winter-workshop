@@ -443,6 +443,7 @@ import PanZk.Zkvm.SlotWraps
 import PanZk.Zkvm.BlindKem
 import PanZk.Zkvm.TicketLease
 import PanZk.Zkvm.LockOpens
+import PanZk.Zkvm.LatticeTibeMempool
 import PanZk.Zkvm.RoundKeyLayer
 import PanZk.Zkvm.MemberVotes
 import PanZk.Zkvm.CommitteeProgram

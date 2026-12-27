@@ -347,6 +347,9 @@ pub struct NetworkManifest {
     /// The members' keys of slot encryption, whose registrations are in `slot-keys` beside this file. `None`: orders are sealed to reserved tickets.
     #[serde(default)]
     pub slot_keys: Option<crate::slots::SlotKeysConfig>,
+    /// Compact erasure-free adaptive lattice threshold IBE master public key (`pqtr-c1`, `0` `.reg` files, unbounded batches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tibe_master_pk: Option<crate::tibe::TibeMasterPkConfig>,
     /// The members' keys of the tickets that are used once. `None`: this network takes no envelopes under them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_slab: Option<crate::tickets::SlabConfig>,
@@ -801,6 +804,14 @@ impl NetworkManifest {
             "anchor": hex::encode(handoff.to_bytes()),
             // Whom orders are sealed to. Null: orders are not sealed here, or not by a wallet.
             "sealers": self.slot_keys.as_ref().map(|k| k.sealers()).transpose()?.map(|s| hex::encode(s.digest())),
+            // Compact lattice TIBE master key (0 `.reg` files, unbounded batches, 0 `GetSlotColumns` round-trip).
+            "tibe": self.tibe_master_pk.as_ref().map(|t| serde_json::json!({
+                "profile": t.profile,
+                "mpkDigest": t.mpk_digest_hex.to_ascii_lowercase(),
+                "seats": t.seating.seats.iter().sum::<u32>(),
+                "threshold": t.seating.threshold,
+                "unbounded": true,
+            })),
             // The same of envelopes under tickets that are used once.
             "tickets": self.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| hex::encode(s.digest())),
             // What it has beside accounts that pay. A node that does not say has it not.

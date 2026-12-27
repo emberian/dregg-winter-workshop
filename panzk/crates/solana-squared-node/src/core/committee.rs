@@ -41,6 +41,7 @@ use crate::l1_shown::Shown;
 use crate::quorum_seat::{self, Part, SeatKeys};
 use crate::terms::{KeyJob, MadeKeys, secret_file};
 use crate::slots;
+use crate::tibe::{self, SignedEcho, SignedOmega, SignedZeta, TibeKeys, TibeMemberSecret};
 use crate::tickets::{self, Keys, SlabJob, SlabKeys, ticket_of};
 use crate::wire::{
     BinReader, MempoolAction, PayloadBytes, Sequencing, decode_availability, decode_blind_batch, decode_blind_cert, decode_settled_step_batch, decode_ticket_key, decode_ticket_release, encode_blind_cert, encode_registration, encode_ticket_key,
@@ -64,6 +65,17 @@ struct Asked {
     key: Option<SingleUseTicketColumn>,
     /// Who asked this member for it.
     by: BTreeSet<PeerId>,
+}
+
+/// Active post-lock lattice TIBE extraction held by a committee member until `ζ` consumes and erases `pool_shares`.
+struct ActiveTibeExtraction {
+    pool: u64,
+    batch: BlindBatch,
+    pool_shares: Option<Vec<(usize, panzk_zkvm::solana_squared::lattice_tibe::PoolShare)>>,
+    omega_wire: Vec<u8>,
+    w_digest: Option<[u8; 32]>,
+    w: Option<panzk_zkvm::solana_squared::lattice_tibe::Poly>,
+    echo_wire: Option<Vec<u8>>,
 }
 
 pub(super) struct Seat {
@@ -117,6 +129,10 @@ pub(super) struct Seat {
     over: bool,
     /// The secrets of its seats of slot encryption, by pair. They are taken when their keys are made, and those are written before they are sent.
     slots: windows::Secrets,
+    /// Per-member private lattice TIBE key material (`tibe-seat-<member>.key`, zero `.reg` files), cached prep packages, and active post-lock extractions.
+    tibe_secret: Option<TibeMemberSecret>,
+    tibe_preps: BTreeMap<u64, Vec<u8>>,
+    tibe_active: BTreeMap<u64, ActiveTibeExtraction>,
     /// Its keys of the tickets that are used once, and its share of the key that orders of the flow curve are encrypted to.
     tickets: Option<Keys>,
     flow: Option<FlowSeatSecret>,
@@ -247,7 +263,7 @@ impl Seat {
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
             index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
-            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
+            shows: BTreeMap::new(), follows: Follower::default(), slots: windows::Secrets::default(), tibe_secret: None, tibe_preps: BTreeMap::new(), tibe_active: BTreeMap::new(), tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, parts: BTreeMap::new(), step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
         let now = c.com.roster.epoch;
@@ -278,6 +294,13 @@ impl Seat {
             }
             if separate && (next >= WIDTH || c.slots.is_none() || !seat.first_secret.exists()) {
                 forget(&path).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(tibe) = c.tibe.as_ref().filter(|_| first && !seat.has_closed(&c.dir, &c.com.roster).unwrap_or(false)) {
+            let keys_dir = seat.first_secret.parent().unwrap_or_else(|| Path::new("."));
+            let tibe_path = TibeMemberSecret::file(keys_dir, index);
+            if tibe_path.exists() {
+                seat.tibe_secret = Some(TibeMemberSecret::load_for(tibe, index, &tibe_path)?);
             }
         }
         // Its keys of the tickets are of the epochs whose secrets it has: whoever starts again in a later one has that one's.
@@ -509,6 +532,9 @@ impl Seat {
         self.rounds = None;
         self.proposal = None;
         self.slots.close()?;
+        self.tibe_secret = None;
+        self.tibe_preps.clear();
+        self.tibe_active.clear();
         self.qax.remove(&now.epoch);
         // Nothing of the epoch is to be said any more.
         if let Some(mut m) = self.members.remove(&now.epoch) {
@@ -537,6 +563,9 @@ impl Seat {
         self.proposal = None;
         self.qax.clear();
         self.slots.close()?;
+        self.tibe_secret = None;
+        self.tibe_preps.clear();
+        self.tibe_active.clear();
         self.unwritten.clear();
         (self.tickets, self.flow, self.flow_prover) = (None, None, None);
         self.tickets_unwritten.clear();
@@ -933,6 +962,7 @@ impl Seat {
         self.unwritten = self.unwritten.split_off(&to);
         self.tickets_unwritten = self.tickets_unwritten.split_off(&to);
         self.unlocked = self.unlocked.split_off(&to);
+        self.tibe_active = self.tibe_active.split_off(&to);
         wal.compact(&self.all_said()).map_err(|e| e.to_string())?;
         self.ballots = 0;
         Ok(())
@@ -1377,7 +1407,7 @@ impl Seat {
             }
         } else {
             if !self.unwritten.contains_key(&seq) {
-                if batch.slotted().next().is_some() {
+                if batch.slotted().next().is_some() && c.tibe.is_none() {
                     let keys = c.slot_keys(batch.pair).ok_or("missing slot window")?;
                     if keys.id > window(self.slots.next) {
                         // A catch-up lock permits retiring *earlier* windows.
@@ -1391,7 +1421,7 @@ impl Seat {
                 let r = member.release(&c.com, &lock, batch, &above).map_err(why)?;
                 let release_wire = r.as_ref().map(encode_ticket_release).transpose()?;
                 let stand = member.stand(seq).ok_or("a stand")?;
-                let slot_key = self.slots.release(batch).as_ref().map(slots::encode_slot_keys);
+                let slot_key = if c.tibe.is_some() { None } else { self.slots.release(batch).as_ref().map(slots::encode_slot_keys) };
                 self.unwritten.insert(seq, WalRecord::CommitteeRelease { seq, round: batch.lane.round, batch_root: root, stand, release_wire, slot_key });
             }
             let r = &self.unwritten[&seq];
@@ -1554,8 +1584,13 @@ impl Seat {
         let releases = how.releases.iter().map(|r| decode_ticket_release(&unhex("a release", r)?).ok_or("not a release".to_string()));
         let releases = releases.collect::<Result<Vec<_>, _>>()?;
         let opened = c.com.open(&batch, &|t| Ok(keys.get(&t).cloned().unwrap_or_default()), &releases).map_err(why)?;
-        let slotted = match (&how.slot_part_hex, c.slot_keys(batch.pair)) {
-            (Some(p), Some(s)) => s.read(&batch, &slots::decode_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
+        let slotted = match (&how.slot_part_hex, c.slot_keys(batch.pair), &c.tibe) {
+            (Some(p), Some(s), _) => s.read(&batch, &slots::decode_part(&unhex("a key part", p)?).ok_or("not a key part")?)?,
+            (Some(p), None, Some(t)) => {
+                let kp = panzk_zkvm::solana_squared::lattice_tibe::TibeKeyPart::decode(&unhex("a tibe key part", p)?)
+                    .ok_or("not a tibe key part")?;
+                t.read(&batch, &kp)?
+            }
             _ if batch.slotted().next().is_some() => return Err("nothing opens the orders under slot encryption".into()),
             _ => vec![],
         };
@@ -1665,6 +1700,16 @@ impl Seat {
                 tickets_wire: tickets_wire.clone(),
             });
         }
+        for (&(epoch, seq), &(pool, batch_id)) in &s.tibe_locks {
+            all.push(WalRecord::TibeLock { epoch, seq, pool, batch_id });
+        }
+        for (&pool, &w_digest) in &s.tibe_echoes {
+            all.push(WalRecord::TibeEcho { pool, w_digest });
+        }
+        for (&pool, &(seq, w_digest)) in &s.tibe_consumed {
+            let zeta_wire = s.tibe_zetas.get(&seq).filter(|z| z.0 == pool).map(|z| z.2.clone()).unwrap_or_default();
+            all.push(WalRecord::TibeZeta { seq, pool, w_digest, zeta_wire });
+        }
         all
     }
 
@@ -1772,8 +1817,233 @@ impl Seat {
             },
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.hears_key(c, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::LeaseTicket { slab, ticket, owner_hex } => self.lease(c, wal, from, (slab, ticket), &owner_hex),
+            WireMsg::TibePrepRequest { pool } => self.on_tibe_prep_request(c, from, pool),
+            WireMsg::TibeLockOmega { batch_wire_hex, lock_cert_hex, pool, prep_bundle_hex } => {
+                self.on_tibe_lock_omega(c, wal, from, &batch_wire_hex, &lock_cert_hex, pool, &prep_bundle_hex)
+            }
+            WireMsg::TibeCertW { seq, pool, w_cert_hex } => self.on_tibe_cert_w(c, wal, from, seq, pool, &w_cert_hex),
+            WireMsg::TibeEchoCert { seq, pool, echo_cert_hex } => self.on_tibe_echo_cert(c, wal, from, seq, pool, &echo_cert_hex),
             _ => Err("not a message for a member of the committee".into()),
         }
+    }
+
+    // --- Erasure-free adaptive lattice TIBE (`pqtr-c1`, `LatticeTibeMempool.lean`) ---
+
+    fn on_tibe_prep_request(&mut self, c: &Common, from: PeerId, pool: u64) -> Result<Effects, String> {
+        let (Some(tibe), Some(sec)) = (&c.tibe, &self.tibe_secret) else {
+            return Err("this member has no lattice TIBE keys".into());
+        };
+        let bytes = if let Some(cached) = self.tibe_preps.get(&pool) {
+            cached.clone()
+        } else {
+            let pkg = sec.deal_pool(tibe, pool);
+            let encoded = tibe::encode_prep_package(&pkg);
+            keep(&mut self.tibe_preps, pool, encoded.clone());
+            encoded
+        };
+        Ok(vec![send(from, WireMsg::TibePrep { member: self.index, pool, package_hex: hex::encode(bytes) })])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_tibe_lock_omega(
+        &mut self,
+        c: &mut Common,
+        wal: &mut Wal,
+        from: PeerId,
+        batch_hex: &str,
+        lock_hex: &str,
+        pool: u64,
+        prep_bundle_hex: &str,
+    ) -> Result<Effects, String> {
+        let tibe = c.tibe.clone().ok_or("this network has no lattice TIBE master key")?;
+        if self.tibe_secret.is_none() {
+            return Err("this member has no lattice TIBE secret".into());
+        }
+        let batch = decode_blind_batch(&unhex("a batch", batch_hex)?).ok_or("not a batch")?;
+        let lock = decode_blind_cert(&unhex("a certificate", lock_hex)?).ok_or("not a certificate")?;
+        let seq = batch.lane.seq;
+        if batch.slotted().next().is_none() {
+            return Err("tibe lock omega requested for a batch without sealed orders".into());
+        }
+        if !self.release_locked(c, wal, &batch, &lock)? {
+            return Ok(c.ask_chain_of(from, None).into_iter().collect());
+        }
+        if self.said.committee_releases.get(&seq).is_none_or(|r| r.root != batch.root()) {
+            return Ok(vec![]);
+        }
+        let tibe_id = TibeKeys::batch_tibe_id(&batch);
+        // Check durable post-lock single-syndrome binding BEFORE touching any shares or replaying.
+        let mut guard = self.said.tibe_guard.clone();
+        guard
+            .record_lock(tibe.params().release_budget(), pool, &tibe_id)
+            .map_err(|e| format!("SignsOnce TIBE lock conflict at seq {seq}: {e:?}"))?;
+        if let Some((was_pool, _, zeta_wire)) = self.said.tibe_zetas.get(&seq) {
+            if *was_pool == pool && !zeta_wire.is_empty() {
+                return Ok(vec![send(from, WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex: hex::encode(zeta_wire) })]);
+            }
+        }
+        if let Some(active) = self.tibe_active.get(&seq) {
+            if active.pool == pool && active.batch.root() == batch.root() {
+                return Ok(vec![send(from, WireMsg::TibeOmegaReply { seq, pool, omega_wire_hex: hex::encode(&active.omega_wire) })]);
+            }
+        }
+        let pkgs = tibe::decode_prep_bundle(&unhex("tibe prep bundle", prep_bundle_hex)?).ok_or("malformed tibe prep bundle")?;
+        let mut seen_dealers = BTreeSet::new();
+        let mut dealer_seats = 0usize;
+        for p in &pkgs {
+            if p.pool != pool || p.dealer >= c.roster.len() || !seen_dealers.insert(p.dealer) {
+                return Err("tibe prep bundle has duplicate, wrong-pool, or unknown dealer".into());
+            }
+            dealer_seats += tibe.seating.seats.get(p.dealer).copied().unwrap_or(0) as usize;
+        }
+        if dealer_seats < tibe.setup.prep_min_qualified() {
+            return Err("tibe prep bundle has too few qualified dealer seats".into());
+        }
+        // Durable `Lock`-before-`ω` WAL write strictly BEFORE computing/emitting any `PreShare`.
+        if !self.said.tibe_locks.contains_key(&(tibe_id.epoch, tibe_id.seq)) {
+            let rec = WalRecord::TibeLock { epoch: tibe_id.epoch, seq: tibe_id.seq, pool, batch_id: tibe_id.batch_id };
+            wal.append(&rec).map_err(|e| e.to_string())?;
+            self.said.apply(&rec);
+        }
+        let sec = self.tibe_secret.as_ref().ok_or("this member has no lattice TIBE secret")?;
+        let pool_shares = sec.receive_pool(&tibe, pool, &pkgs)?;
+        let id_bytes = tibe_id.to_identity_bytes();
+        let pre_shares: Vec<_> = pool_shares
+            .iter()
+            .map(|(seat_idx, ps)| {
+                panzk_zkvm::solana_squared::lattice_tibe::PreShare::compute(
+                    &tibe.ring,
+                    &tibe.mpk,
+                    &id_bytes,
+                    *seat_idx,
+                    pool,
+                    ps,
+                )
+            })
+            .collect();
+        let omega = SignedOmega::sign(&self.key, self.index, seq, pool, batch.root(), tibe.params(), pre_shares);
+        let omega_wire = omega.to_bytes(tibe.params());
+        keep(
+            &mut self.tibe_active,
+            seq,
+            ActiveTibeExtraction {
+                pool,
+                batch,
+                pool_shares: Some(pool_shares),
+                omega_wire: omega_wire.clone(),
+                w_digest: None,
+                w: None,
+                echo_wire: None,
+            },
+        );
+        Ok(vec![send(from, WireMsg::TibeOmegaReply { seq, pool, omega_wire_hex: hex::encode(omega_wire) })])
+    }
+
+    fn on_tibe_cert_w(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, pool: u64, w_cert_hex: &str) -> Result<Effects, String> {
+        let tibe = c.tibe.as_ref().ok_or("this network has no lattice TIBE master key")?;
+        if let Some((was_pool, _, zeta_wire)) = self.said.tibe_zetas.get(&seq) {
+            if *was_pool == pool && !zeta_wire.is_empty() {
+                return Ok(vec![send(from, WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex: hex::encode(zeta_wire) })]);
+            }
+        }
+        let Some(active) = self.tibe_active.get_mut(&seq).filter(|a| a.pool == pool) else {
+            return Ok(vec![]);
+        };
+        if let Some(echo_wire) = &active.echo_wire {
+            return Ok(vec![send(from, WireMsg::TibeEchoReply { seq, pool, echo_wire_hex: hex::encode(echo_wire) })]);
+        }
+        let omegas = tibe::decode_w_cert(tibe.params(), &unhex("tibe w cert", w_cert_hex)?).ok_or("malformed tibe w cert")?;
+        let batch_root = active.batch.root();
+        let mut seen_members = BTreeSet::new();
+        let mut all_shares = Vec::new();
+        for o in &omegas {
+            if o.seq != seq || o.pool != pool || o.batch_root != batch_root || !seen_members.insert(o.member) {
+                return Err("tibe w cert contains mismatched or duplicate member".into());
+            }
+            if !o.verify(&c.roster, &tibe.seating, tibe.params()) {
+                return Err("tibe w cert contains invalid member signature".into());
+            }
+            all_shares.extend(o.shares.iter().cloned());
+        }
+        let salt = TibeKeys::batch_tibe_id(&active.batch).batch_id;
+        let cert_w = tibe.certify_omega(&active.batch, pool, &all_shares, &salt)?;
+        let mut guard = self.said.tibe_guard.clone();
+        guard
+            .record_echo(pool, cert_w.w_digest)
+            .map_err(|e| format!("SignsOnce TIBE echo conflict at pool {pool}: {e:?}"))?;
+        if !self.said.tibe_echoes.contains_key(&pool) {
+            let rec = WalRecord::TibeEcho { pool, w_digest: cert_w.w_digest };
+            wal.append(&rec).map_err(|e| e.to_string())?;
+            self.said.apply(&rec);
+        }
+        let echo = SignedEcho::sign(&self.key, self.index, seq, pool, batch_root, cert_w.w_digest);
+        let echo_wire = echo.to_bytes();
+        active.w_digest = Some(cert_w.w_digest);
+        active.w = Some(cert_w.w);
+        active.echo_wire = Some(echo_wire.clone());
+        Ok(vec![send(from, WireMsg::TibeEchoReply { seq, pool, echo_wire_hex: hex::encode(echo_wire) })])
+    }
+
+    fn on_tibe_echo_cert(&mut self, c: &Common, wal: &mut Wal, from: PeerId, seq: u64, pool: u64, echo_cert_hex: &str) -> Result<Effects, String> {
+        let tibe = c.tibe.as_ref().ok_or("this network has no lattice TIBE master key")?;
+        let sec = self.tibe_secret.as_ref().ok_or("this member has no lattice TIBE secret")?;
+        if let Some((was_pool, _, zeta_wire)) = self.said.tibe_zetas.get(&seq) {
+            if *was_pool == pool && !zeta_wire.is_empty() {
+                return Ok(vec![send(from, WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex: hex::encode(zeta_wire) })]);
+            }
+        }
+        let Some(active) = self.tibe_active.get_mut(&seq).filter(|a| a.pool == pool) else {
+            return Ok(vec![]);
+        };
+        let (Some(w_digest), Some(w)) = (active.w_digest, active.w.as_ref()) else {
+            return Ok(vec![]);
+        };
+        let echoes = tibe::decode_echo_cert(&unhex("tibe echo cert", echo_cert_hex)?).ok_or("malformed tibe echo cert")?;
+        let batch_root = active.batch.root();
+        let mut seen_members = BTreeSet::new();
+        let mut echoed_seats = 0usize;
+        for e in &echoes {
+            if e.seq != seq || e.pool != pool || e.batch_root != batch_root || e.w_digest != w_digest || !seen_members.insert(e.member) {
+                return Err("tibe echo cert contains mismatched or duplicate echo".into());
+            }
+            if !e.verify(&c.roster) {
+                return Err("tibe echo cert contains invalid signature".into());
+            }
+            echoed_seats += tibe.seating.seats.get(e.member as usize).copied().unwrap_or(0) as usize;
+        }
+        if echoed_seats < tibe.setup.threshold {
+            return Err("tibe echo cert has fewer seats than threshold".into());
+        }
+        let mut guard = self.said.tibe_guard.clone();
+        guard
+            .consume_for_zeta(pool, w_digest)
+            .map_err(|e| format!("SignsOnce TIBE zeta conflict at pool {pool}: {e:?}"))?;
+        // Consume and erase `pool_shares` strictly on ζ release (`PoolShare` is `ZeroizeOnDrop`).
+        let pool_shares = active.pool_shares.take().ok_or("tibe pool share already erased")?;
+        if pool_shares.len() != sec.seat_shares.len() {
+            return Err("tibe pool share count mismatch".into());
+        }
+        let mut rel_shares = Vec::with_capacity(pool_shares.len());
+        for (ms, (seat_idx, ps)) in sec.seat_shares.iter().zip(pool_shares.into_iter()) {
+            if ms.seat != seat_idx {
+                return Err("tibe seat index mismatch".into());
+            }
+            rel_shares.push(panzk_zkvm::solana_squared::lattice_tibe::RelShare::compute(
+                &tibe.ring,
+                &tibe.mpk,
+                pool,
+                w_digest,
+                w,
+                ms,
+                &ps,
+            ));
+        }
+        let zeta = SignedZeta::sign(&self.key, self.index, seq, pool, batch_root, w_digest, tibe.params(), rel_shares);
+        let zeta_wire = zeta.to_bytes(tibe.params());
+        let rec = WalRecord::TibeZeta { seq, pool, w_digest, zeta_wire: zeta_wire.clone() };
+        wal.append(&rec).map_err(|e| e.to_string())?;
+        self.said.apply(&rec);
+        Ok(vec![send(from, WireMsg::TibeZetaReply { seq, pool, zeta_wire_hex: hex::encode(zeta_wire) })])
     }
 }
 
