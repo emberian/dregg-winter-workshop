@@ -11,9 +11,8 @@ const LATE: u64 = 2_000_000;
 const PAST: u64 = 100;
 /// How many leave at a time, each lot with a payer of its own: what a call has no room for goes through an account of the payer's.
 const LEAVE_AT_ONCE: usize = 8;
-/// How long whoever is refused asks again. A follower has batches that Solana never settled, and answers by the last of them until it has seen that the vault is frozen, for which it looks every fifteen
-/// seconds. A refusal costs nothing.
-const ASKS_FOR: Duration = Duration::from_secs(60);
+/// How long a follower may take to see that the vault is frozen. It looks every two seconds once nobody answers it, and has to give up on each server first.
+const SEES_WITHIN: Duration = Duration::from_secs(60);
 
 /// This program, as a stranger gives it a command: what it says.
 fn tool(args: &[&str]) -> Result<String, String> {
@@ -87,7 +86,7 @@ impl Running<'_> {
         calls("wind-out", &[])?;
         // Until the follower has seen the freeze it answers by batches that Solana never settled, and by those somebody may have nothing who has something here.
         let (ends, since) = (number(&vault()?["next_batch"])?, Instant::now());
-        until("the follower to show the state that the vault is frozen in", ASKS_FOR, || {
+        until("the follower to show the state that the vault is frozen in", SEES_WITHIN, || {
             let s = get(&format!("{follower}/status"))?;
             if s["vault"]["frozen"] == true && s["agreed_seq"].as_u64() == Some(ends) && s["behind"].is_null() { Ok(()) } else { Err(format!("{} of {ends}, {}", s["agreed_seq"], s["behind"])) }
         })?;
@@ -111,8 +110,6 @@ impl Running<'_> {
         }
         let instance = NetworkManifest::load(&kept)?.step_chain()?.instance();
         let went: Mutex<(u32, u64)> = Mutex::default();
-        // Of those who were refused at first and left: how many, and how long the longest had to ask.
-        let again: Mutex<(u32, Duration)> = Mutex::default();
         // Whether whoever has `key` had anything, and has left with it.
         let payers = (0..LEAVE_AT_ONCE).map(|i| {
             let path = people.join(format!("leaves-{i}.json"));
@@ -127,26 +124,12 @@ impl Running<'_> {
                 return Ok(());
             }
             let address = Pubkey::new_from_array(crate::book::address_of(&account)).to_string();
-            let (since, mut refused) = (Instant::now(), false);
-            let left = loop {
-                match tool(&["escape", "--manifest", &kept_, "--payer-key", payer, "--address", &address, "--one-time-key", &key.to_string_lossy(), "--to", &Pubkey::new_from_array(home).to_string(), "--from", &follower]) {
-                    Err(_) if since.elapsed() < ASKS_FOR => {
-                        refused = true;
-                        std::thread::sleep(Duration::from_secs(2));
-                    }
-                    done => break done,
-                }
-            };
-            match left {
+            match tool(&["escape", "--manifest", &kept_, "--payer-key", payer, "--address", &address, "--one-time-key", &key.to_string_lossy(), "--to", &Pubkey::new_from_array(home).to_string(), "--from", &follower]) {
                 Ok(_) => {
                     let mut w = went.lock().unwrap_or_else(|e| e.into_inner());
                     *w = (w.0 + 1, w.1 + lamports);
-                    if refused {
-                        let mut a = again.lock().unwrap_or_else(|e| e.into_inner());
-                        *a = (a.0 + 1, a.1.max(since.elapsed()));
-                    }
                 }
-                Err(e) => self.fails(format!("{address} has {lamports} lamports and cannot leave, asked for {} s: {e}", since.elapsed().as_secs())),
+                Err(e) => self.fails(format!("{address} has {lamports} lamports and cannot leave: {e}")),
             }
             Ok(())
         };
@@ -164,7 +147,6 @@ impl Running<'_> {
             all.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("a thread in which somebody left panicked".into()))).collect::<Result<(), String>>()
         })?;
         let (left, owed) = went.into_inner().unwrap_or_else(|e| e.into_inner());
-        let waited = again.into_inner().unwrap_or_else(|e| e.into_inner());
         let (got, after) = (l1.balance(&home)? - had, vault()?);
         if got != owed {
             self.fails(format!("those who left had {owed} lamports, and {got} came"));
@@ -173,7 +155,7 @@ impl Running<'_> {
         if out != owed + waited_in {
             self.fails(format!("{out} lamports went out of the vault, and {} were somebody's", owed + waited_in));
         }
-        Ok(json!({ "people_who_left": left, "follower_saw_the_freeze_after_s": saw, "refused_at_first": waited.0, "longest_asked_s": waited.1.as_secs(), "lamports": owed, "reclaimed": waited_in, "still_in_the_vault": number(&after["lamports"])? - number(&after["rent"])? }))
+        Ok(json!({ "people_who_left": left, "follower_saw_the_freeze_after_s": saw, "lamports": owed, "reclaimed": waited_in, "still_in_the_vault": number(&after["lamports"])? - number(&after["rent"])? }))
     }
 }
 
