@@ -83,3 +83,51 @@ fn forty_batches_are_made_up_on_a_slow_link() {
     s.up(PeerId::Producer(0));
     s.until("the state after them", 10_000, |s| s.producer(0).head().unwrap().seq == locked(s));
 }
+
+/// A member goes down when it has a block and its batch, and neither the block's lock nor the state before it. When it is back it hears of all states up to the last at once, and has let go of the one that the
+/// batch would run on. The lock of the block is enough: it comes level, and votes.
+#[test]
+fn a_member_that_went_past_the_state_before_its_block_takes_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { two_gear: true, ..options(&[30, 25, 20, 15, 10], 160, 16, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    s.fixed_link_ms = Some(50);
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    let it = PeerId::Committee(0);
+    let locked = |s: &Sim| s.producer(1).chain().unwrap().locked();
+    // It is slow to hear the certified batches, as one that reads much is, and so has none of the states.
+    let has = |s: &Sim| {
+        let n = s.nodes[&it].as_ref().unwrap();
+        let k = n.chain().unwrap();
+        k.of_number(k.locked()) > 0 && n.view().map_or(0, |v| v.header.seq + 1) < k.locked()
+    };
+    s.no_strips = Some(it);
+    for _ in 0..12 {
+        let n = locked(&s);
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        let end = s.now + 60_000;
+        while locked(&s) <= n && !has(&s) && s.now < end { s.run(10); }
+        if has(&s) { break; }
+        s.until("one more batch", 60_000, |s| locked(s) > n);
+    }
+    assert!(has(&s), "it never had a block without its lock");
+    s.falls(it, false, 1 << 40);
+    for _ in 0..5 {
+        let n = locked(&s);
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 400_000, |s| locked(s) > n);
+    }
+    s.until("L1 has all of it", 120_000, |s| s.settled() >= locked(s));
+    s.no_strips = None;
+    s.up(it);
+    // The first that it lacks comes last, and with it all states up to now, before it looks at anything.
+    for seq in (0..locked(&s)).rev() {
+        s.feed(PeerId::Committee(1), NodeIn::Net { from: it, msg: WireMsg::SampleDa { seq, include_full_data: true } });
+    }
+    s.until("it has the chain", 60_000, Sim::agree);
+    // The others are no quorum without it and one more.
+    s.falls(PeerId::Committee(1), false, 1 << 40);
+    let n = s.settled();
+    s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+    s.until("a batch by its vote", 400_000, |s| s.settled() > n);
+}

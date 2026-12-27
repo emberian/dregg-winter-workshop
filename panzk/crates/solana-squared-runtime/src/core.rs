@@ -1382,6 +1382,8 @@ impl Common {
             }
             // What this node cannot say yet, since it is behind L1, it says when it looks again.
             let good = matches!(self.read.get(&root), Some(Reading::Good(n)) if self.on_l1(b.seq, n).is_ok());
+            // Once it is read this node knows that the batch names this block, and it may take the block's lock, whether or not it can run the batch: a quorum has.
+            let new = matches!(self.read.get(&root), Some(Reading::Good(_))) && self.chain.as_mut().is_some_and(|k| k.name(&root));
             if !good {
                 continue;
             }
@@ -1392,7 +1394,11 @@ impl Common {
                     self.read.insert(root, not);
                     out.extend(committee::fetch_admissions(from.unwrap_or(self.maker(self.now_ms / self.retry_ms())), &lacks));
                 }
-                // It says so when it has that state.
+                // It says so when it has that state. One that has a later state already has let go of that one, and the block's lock is all that it waits for.
+                Ok(None) if new && self.newest().seq > b.seq => {
+                    let to = from.unwrap_or(self.maker(self.now_ms / self.retry_ms()));
+                    out.extend(self.ask_on(to));
+                }
                 Ok(None) => {}
                 Err(e) => {
                     self.read.insert(root, not);

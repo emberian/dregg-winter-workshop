@@ -1431,6 +1431,13 @@ impl Chain {
         self.doubt.iter().filter_map(|r| self.any(r).cloned()).collect()
     }
 
+    /// This node has read the batch of the block with the root `root`, and it names that block: a lock or a quorum's prevotes for the batch are of this block. Whether that is new. The block may be in doubt still.
+    pub fn name(&mut self, root: &Root) -> bool {
+        let new = self.unnamed.remove(root);
+        self.stirred |= new;
+        new
+    }
+
     /// The batch of the block with the root `root` is one that the members may vote for, and so it is that block's.
     pub fn vouch(&mut self, root: &Root) {
         self.stirred |= self.unnamed.remove(root);

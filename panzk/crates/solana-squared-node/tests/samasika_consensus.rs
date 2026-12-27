@@ -195,6 +195,8 @@ struct Sim {
     purse: Option<PurseToml>,
     /// Who signed two blocks of a slot or two statements of a number when nothing was lost, so that whoever watches has both.
     signed_two: BTreeSet<[u8; 32]>,
+    /// A node that no certified batch reaches.
+    no_strips: Option<PeerId>,
     /// When the last vote that was sent is read.
     votes_fly: u64,
     /// A producer that breaks the rules, and what it does to its batches.
@@ -260,7 +262,7 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
-            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), votes_fly: 0, bends: None, purse: None,
+            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), no_strips: None, votes_fly: 0, bends: None, purse: None,
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -403,6 +405,9 @@ impl Sim {
         asked[0] += u64::from(matches!(msg, WireMsg::FetchBody { .. }));
         asked[1] += u64::from(matches!(msg, WireMsg::FetchChain { .. }));
         if self.apart.contains(&from) || self.apart.contains(&to) || self.split.contains(&from) != self.split.contains(&to) || self.weather.parts(from, to) {
+            return;
+        }
+        if self.no_strips == Some(to) && matches!(msg, WireMsg::PublishDaStrip { .. }) {
             return;
         }
         if self.silent.contains(&from) {
