@@ -43,6 +43,9 @@ use solana_squared_node::wire::{
     BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert,
 };
 
+#[path = "custody_live_batch/programs.rs"]
+mod programs;
+
 const PATIENCE: Duration = Duration::from_secs(900);
 const COMMITMENT: Root = [1, 0, 0, 0];
 const DEPOSIT_LAMPORTS: u64 = 10_000_000;

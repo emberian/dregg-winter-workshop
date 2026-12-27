@@ -2019,6 +2019,12 @@ impl Server {
                     Err(e) => bad(e),
                 };
             }
+            if let Some(key) = crate::front::deployed_at(path) {
+                return match root_of_hex(key) {
+                    Ok(address) => self.asked(RpcRequest::GetDeployment { address }).await,
+                    Err(e) => bad(e),
+                };
+            }
             if let Some(key) = path.strip_prefix("/light/account/") {
                 return match root_of_hex(key) {
                     Ok(account_key) => self.asked(RpcRequest::GetAccountLightProof { account_key }).await,
@@ -2107,6 +2113,7 @@ impl Server {
                 "/markets" => self.asked(RpcRequest::GetMarkets).await,
                 "/claims" => self.asked(RpcRequest::GetClaims).await,
                 "/evm" => self.asked(RpcRequest::GetEvmAccounts).await,
+                crate::front::DEPLOYED => self.asked(RpcRequest::GetDeployments).await,
                 "/chains" => self.asked(RpcRequest::GetChains).await,
                 "/bounties" => self.desk_list("bounties").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 "/agents" => self.desk_list("agents").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
@@ -2180,6 +2187,16 @@ impl Server {
                     Err(r) => r,
                 }
             }
+            // Reading a file as the loader does takes a while, and asks nothing of the ledger.
+            crate::front::DEPLOY_CHECK => match aside(move || parse::<crate::book::deployments::Question>(&body).and_then(|q| q.answer())).await {
+                Ok(Ok(v)) => success(v, true),
+                Ok(Err(e)) => bad(e),
+                Err(r) => r,
+            },
+            crate::front::DEPLOY => self.act(path, body, |b| match parse::<MempoolAction>(b)? {
+                a if matches!(a.does(), MempoolAction::DeployProgram { .. }) => Ok(a),
+                _ => Err("not a deployment of a program".into()),
+            }).await,
             "/submit" | "/improve" => self.act(path, body, |b| parse(b)).await,
             "/focil" => match parse(&body) {
                 Ok(action) => self.asked(RpcRequest::ListAction { action }).await,

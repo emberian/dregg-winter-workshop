@@ -43,7 +43,7 @@ pub(crate) fn lamport_fee(action: &MempoolAction) -> u64 {
     match action.does() {
         SealedGgEnvelope { fee, .. } | TransferOrExit { fee, .. } | TokensOut { fee, .. } | AcrossInstances { fee, .. } | FissionOrder { fee, .. }
         | Shield { fee, .. } | LandNote { fee, .. } | ShieldedExit { fee, .. } | AgileMove { fee, .. }
-        | ReverseOrderFund { fee, .. } | BountyFund { fee, .. } | KernelBountyFund { fee, .. } | EvmAccountStep { fee, .. } | PortTurn { fee, .. } => *fee,
+        | ReverseOrderFund { fee, .. } | BountyFund { fee, .. } | KernelBountyFund { fee, .. } | EvmAccountStep { fee, .. } | PortTurn { fee, .. } | DeployProgram { fee, .. } => *fee,
         SettleBelow(s) => s.fee,
         Message { message_hex, .. } | SettleChild { above: crate::wire::SignedMessage { message_hex, .. }, .. } => {
             use panzk_zkvm::solana_slot::partial_zk::{parse_solana_message, transaction_fee};

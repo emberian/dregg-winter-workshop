@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 
 use crate::{
     below::{Below, Kept},
-    book::{DeskState, Held, NoteLog, PoolEnv, accounts_of, address_of, flows_of},
+    book::{DeskState, Held, NoteLog, PoolEnv, accounts_of, address_of, flows_of, programs_of, without_programs},
     config::NetworkManifest,
     l1::L1VaultSnapshot,
     note_history::{History, Keys, Told},
@@ -458,6 +458,8 @@ pub struct Recovered {
     pub ledger: Ledger,
     pub below: Below,
     pub held: BTreeMap<[u8; 32], Held>,
+    /// The files of the programs that were deployed on the ledger, by address.
+    pub programs: BTreeMap<[u8; 32], Vec<u8>>,
     pub bridged_mints: Vec<crate::config::BridgedMint>,
     notes: Option<Told>,
     anchors: Vec<Hash>,
@@ -500,7 +502,7 @@ fn decode_flow_hex(flow_hex: &str) -> Option<([u64; 2], BTreeMap<Hash, FlowClear
 pub(crate) fn notes_in(seq: u64, data: &[u8], prev: &Told) -> Option<Option<Told>> {
     let mut one = Recovered { notes_alone: true, ..Default::default() };
     one.seed_prior_context(prev)?;
-    one.extend(seq, extra(data, !accounts_of(data)?.is_empty())?)?;
+    one.extend(seq, extra(without_programs(data)?.0, !accounts_of(data)?.is_empty())?)?;
     let (reserve, pending) = (one.reserve, one.pending);
     Some(one.notes.map(|t| t.with_coded_flow(reserve, &pending)))
 }
@@ -879,7 +881,7 @@ impl Recovered {
         Ok(json!({
             "lamports": net(&a.holds(), NATIVE).to_string(), "nonce": a.as_vk().map(|v| v.nonce.to_string()),
             "account_hex": hex::encode(a.to_bytes()), "owner_hex": held.map(|h| hex::encode(h.owner)),
-            "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
+            "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.and_then(|h| h.came()).map(|n| n.to_string()),
             "bridged": bridged,
             "bridge_openings": bridge_openings,
             "escape": { "self": page, "one_time": page }
@@ -1001,7 +1003,9 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
         if h.post_state != state.ledger.commitment() {
             return Err(format!("batch {seq} state mismatch"));
         }
-        extra(&data, !images.is_empty())
+        state.programs.extend(programs_of(&data).ok_or("invalid recovered programs")?);
+        without_programs(&data)
+            .and_then(|d| extra(d.0, !images.is_empty()))
             .and_then(|f| state.extend(seq, f))
             .ok_or("invalid escape data")?;
         // Bind each batch's SSQEXIT2 post_commitment directly against the settled ledger account.

@@ -171,6 +171,21 @@ impl Holder {
         })
     }
 
+    /// The two last things that this holder signs: the leg that `leg` makes for a nonce and the account's key, and the change of that key to `next`, which is none of its own. Each time it is asked it
+    /// takes two nonces that nothing was signed for.
+    pub fn gives_up(&self, v: &VkAccount, next: &Root, leg: impl FnOnce(u64, Root) -> Claim) -> Result<(String, String), String> {
+        let keys = self.keys(v)?;
+        let n = self.signed.next(&self.inst, |had| {
+            let had = had.ok_or("nobody noted here that this account was made with this secret, so it may have signed somewhere else")?;
+            let n = had.iter().max().map_or(0, |m| m + 1).max(v.nonce);
+            Ok((vec![n, n + 1], n))
+        })?;
+        let leg = leg(n, keys.vk()).digest(&self.inst).ok_or("a leg")?;
+        let none = "the account has no one-time key left that signs this";
+        let (leg, change) = (keys.sign(n, &leg).ok_or(none)?, keys.changes(&self.account, next, n + 1, &self.inst).ok_or(none)?);
+        Ok((hex::encode(leg.to_bytes()), hex::encode(change.to_bytes())))
+    }
+
     /// Send what `send` makes of a turn, trying another key if the ledger refuses the proposed change.
     pub fn send<T>(&self, mut send: impl FnMut(u32) -> Result<T, String>) -> Result<T, String> {
         let mut last = Err(TAKEN.to_string());

@@ -118,6 +118,38 @@ An exit can be a call. `INVOKE` makes it once, signed by the address `[SSQCALLR,
 
 To be told more, ask for it: the batch, the exit's number, the lamports and the account then follow the instruction's data (`bridge_vault::ORIGIN`).
 
+## Deploy a program on the ledger
+
+Anybody deploys a Solana program on a network with a [custody vault](localnet.md#a-vault-beside-a-verifier), while it runs and without asking its operator. There is nothing to switch on. The network settles the deployment by the proof of its batch. A network with the older vault takes programs only where its manifest names some. The page is `#/apps/solana`, and the commands are these.
+
+```sh
+solana-squared solana-program check program.so
+solana-squared solana-program deploy --network net/network.toml --key-file me.key --pay 40000000 program.so
+solana-squared solana-program call --network net/network.toml --payer solana.json --account payer:ws --account system --data 0401 <address>
+solana-squared solana-program account --network net/network.toml <address>
+```
+
+* **The file.** What `cargo build-sbf` writes, for sBPF versions 0 to 3, up to 1 MiB. Every node reads it with Solana's loader and refuses what that refuses, and a file that calls a syscall which Solana does not have. A syscall that Solana has and the ledger does not (the clock, Keccak, curves) is named before you pay: a run that comes to one fails.
+* **The price.** `(128 + bytes) * 6960` lamports out of an account under one-time keys, into the ledger's fees. They are not given back.
+* **The address** is a hash of the program and a number. The same program under another number is a second copy. An address that somebody paid into before keeps those lamports in the program's account.
+* **For good.** There is no upgrade authority and no closing. To know what a program is, build its source and compare the name that `check` gives your file with the name in the ledger: the name is of what the loader makes of a file. Nothing signs for a program's account (`DeployedPrograms.a_program_stays`).
+* **From the next batch on,** where the network’s proof takes calls (`calls` in `GET /solana/programs`). A call in the batch of the deployment is refused. The messages of one batch have 1,400,000 compute units together, and one instruction 200,000. What does not fit goes in the next batch.
+
+**A program that has its address compiled in** (`declare_id!`, so every Anchor program) refuses to run anywhere else. Make its address first, build it for that, and deploy it there:
+
+```sh
+solana-squared solana-program reserve --network net/network.toml --secret program.key    # prints the address
+solana-squared solana-program deploy --network net/network.toml --key-file me.key --at program.key --pay 40000000 program.so
+```
+
+**Its accounts** are made on the ledger by the System program, as on Solana, and need their rent. They are at addresses that did not come down from Solana, and they never go there. A deployed program makes no token accounts: those only come down. That nothing is at an address here says nothing of Solana: a program that asks is answered for this ledger alone. An account that [crossed](#let-your-accounts-cross) belongs to a program of the network's manifest and is not given to a deployed one.
+
+**A message for it in Solana's queue** goes back to its sender. Send calls to a node. An address that came down and that such a message assigns to a deployed program stays on the ledger for good.
+
+**If the vault freezes, what is in its accounts stays there.** Lamports in an account that a program made on the ledger, and in the program's own account, have no way out of a frozen vault today (`FrozenVaultItems`). Do not leave in a program what you cannot lose in that case.
+
+**What is proved.** A deployment is an item of the step book, and Solana checks it with the rest of the batch. A call leaves a claim that its batch's proof has to take in, and a network whose prover has no closed witness for it refuses the call.
+
 ## Let your accounts cross
 
 An account of your program can go down to the ledger, be used there by the same bytecode, and come back to its address. It is in one place at a time (`AccountHomes.one_place`), and between ledgers that are settled honestly only a run of the program changes it (`moving_changes_nothing`).

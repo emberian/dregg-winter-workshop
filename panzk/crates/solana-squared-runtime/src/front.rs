@@ -184,7 +184,8 @@ const KINDS: [&str; 17] = [
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 34] = [
+const NOT_HERE: [(&str, &str); 35] = [
+    ("deploy_program", "a program is deployed at /solana/programs/deploy"),
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
@@ -236,8 +237,21 @@ pub const EXIT_FETCHES: usize = 4;
 /// for seconds.
 const PORT: &str = "/custody/port";
 const PROVE: &str = "/custody/port/prove";
+/// The Solana programs that were deployed on the ledger; one of them is at its address after this.
+pub const DEPLOYED: &str = "/solana/programs";
+/// What a program's file would be here ([`crate::book::deployments::Question`]), and its deployment.
+pub const DEPLOY_CHECK: &str = "/solana/programs/check";
+pub const DEPLOY: &str = "/solana/programs/deploy";
+
+/// The address in the path of one program.
+pub fn deployed_at(path: &str) -> Option<&str> {
+    path.strip_prefix(DEPLOYED)?.strip_prefix('/').filter(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// An Agile move submits both the admission and its equivalence or migration proof in hex.
 const MOST_IMPROVEMENT: usize = crate::net::MAX_BODY;
+/// The longest file in hex, and its payment.
+const MOST_DEPLOYMENT: usize = 2 * panzk_zkvm::solana_squared::deployed::MOST_ELF + (256 << 10);
 /// The limit for concurrent bodies from one address and for a standalone certificate check.
 /// A larger improvement must be the only request body from that address.
 const BODY_SHARE: usize = 8 << 20;
@@ -280,8 +294,9 @@ pub fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/exit.ssq" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | DEPLOYED | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/v2/snapshot" | crate::net::blind_names::PARAMS | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree")
         || crate::faucet::asked_for(path).is_some()
+        || deployed_at(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
         || tail("/light/account/").or_else(|| tail("/programs/")).or_else(|| tail("/light/agent/")).is_some_and(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -327,7 +342,7 @@ pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY | DEPLOY_CHECK | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -407,7 +422,11 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY_CHECK | PORT | PROVE => Ok(()),
+        DEPLOY => match serde_json::from_slice::<Kind>(body) {
+            Ok(k) if all(&k, |k| k.kind == "deploy_program") => Ok(()),
+            _ => Err("not a deployment of a program"),
+        },
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         // Signed records only. No seat RPC or network setup through the browser's directory route.
         "/names/v2/submit" => {
@@ -466,7 +485,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
 /// action tells everybody (a quote's side and amount, an order's opening for a keeper), nor what the issuer or the faucet of one node does.
 pub fn elsewhere(path: &str, body: &[u8]) -> bool {
     match path {
-        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/flow-settle" => true,
+        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY | PORT | PROVE | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/flow-settle" => true,
         "/swap" => !opened(body),
         _ => false,
     }
@@ -529,13 +548,14 @@ pub fn runs_once(path: &str, body: &[u8]) -> bool {
 }
 
 fn improves(path: &str) -> bool {
-    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/praod/prepare" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT)
+    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/praod/prepare" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | DEPLOY | DEPLOY_CHECK | PORT)
 }
 
 pub fn post_limit(path: &str) -> usize {
     if let Some(n) = crate::net::blind_names::limit(path) { return n; }
     match path {
         "/improve" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT => MOST_IMPROVEMENT,
+        DEPLOY | DEPLOY_CHECK => MOST_DEPLOYMENT,
         _ if improves(path) => BODY_SHARE,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
         p if is_v2_ask(p) => crate::names_desk::MOST_ASK,
@@ -1169,6 +1189,8 @@ follower = "http://127.0.0.1:18994"
         for p in ["/peer", "/peer/light-client"] {
             assert!(!looks(p) && !takes(p), "{p}");
         }
+        assert!(looks(DEPLOYED) && looks(&format!("{DEPLOYED}/{k}")) && !looks(DEPLOY) && !looks(DEPLOY_CHECK) && takes(DEPLOY) && takes(DEPLOY_CHECK));
+        assert!(acts(DEPLOY, br#"{"kind":"deploy_program"}"#).is_ok() && acts(DEPLOY, br#"{"kind":"message"}"#).is_err() && acts("/submit", br#"{"kind":"deploy_program"}"#).is_err());
         assert!(looks("/markets") && !looks("/markets/quote") && acts("/market", b"{}").is_ok());
         assert!(acts("/submit", br#"{"kind":"transfer_or_exit","lamports":1}"#).is_ok() && acts("/submit", br#"{"kind":"shield","notes":[]}"#).is_ok() && acts("/submit", br#"{"kind":"name","tx_hex":""}"#).is_ok() && acts("/submit", br#"{"kind":"piece","given_hex":""}"#).is_ok());
         for p in ["/credentials", "/credentials/tree"] {

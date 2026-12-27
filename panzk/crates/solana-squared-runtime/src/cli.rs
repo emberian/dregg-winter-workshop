@@ -53,6 +53,9 @@ pub enum Commands {
     /// Register or invoke a bounded SLBC program on a proof-settled network.
     #[command(subcommand)]
     Program(crate::program_cli::Operation),
+    /// Deploy a Solana program on a running network, call one, and read its accounts.
+    #[command(subcommand)]
+    SolanaProgram(crate::solana_program_cli::Operation),
     /// Run one round of Flow epoch key generation or resharing with other operators.
     #[command(subcommand)]
     FlowCeremony(flow_ceremony::Action),
@@ -806,6 +809,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
     }
     match cli.command {
         Commands::Program(action) => action.run(),
+        Commands::SolanaProgram(action) => action.run(),
         Commands::FlowCeremony(action) => action.run(),
         Commands::SealWindow { network, payer, descriptor, columns, plaintext, recipient, amount, refund, rpc_url } => {
             use crate::l1::clean::EpochKeyDescriptor;

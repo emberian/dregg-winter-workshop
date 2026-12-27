@@ -133,6 +133,10 @@ One JSON object a message, by its `event`:
 | `POST /praod/prepare` | yes | Prepare an unsigned proof of funding or release for an exact payment floor. Send `opening`, `address`, `owner`, `nonce`, `slot`, `principal`, `bounty`, `pay`, `first`. Use integer lamports and zero the unused amounts. Limit 8 KiB. Returns the salt, movement, new commitment, opening and program proof for the wallet to pair with its own one-time leg at `/improve`. |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
+| `GET /solana/programs` | yes | The [Solana programs that anybody deployed](solana-programs.md#deploy-a-program-on-the-ledger): `runs`, `calls` (whether the proof of a batch takes calls of them), `lifetime_hex`, `perByte`, `overhead`, `mostBytes`, `programs` |
+| `GET /solana/programs/<64 hex>` | yes | One of them with its file, `elf_hex`. `null` where none is |
+| `POST /solana/programs/check` | yes | `{ "elf_hex", "number", "at" }`: address, name, price and `lacks` of a file. It changes nothing |
+| `POST /solana/programs/deploy` | yes | The action `deploy_program`, alone or after a change of key |
 | `POST /programs/deploy`, `/programs/call` | yes | Signed [program registration and execution](#registered-programs) |
 | `POST /evm/create`, `/evm/step` | yes | Signed [EVM circuit registration and execution](#evm-accounts) |
 | `POST /custody/port`, `/custody/port/prove` | yes | A turn of [a wallet of three devices](#a-wallet-of-three-devices) with its proof, and the proof of a turn that the devices signed |

@@ -930,7 +930,7 @@ fn bound_directory_f2_f4_f6_and_p4_exit_cap() {
             book: names::Book::default(),
             unsigned: None,
             recursive: false,
-            first_programs: 0,
+            first_programs: 0, units: 0,
             pending_doors: vec![],
         };
         w.batch.tick();

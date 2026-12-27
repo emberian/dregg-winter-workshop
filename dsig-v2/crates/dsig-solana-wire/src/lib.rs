@@ -13,6 +13,7 @@ pub mod blake3;
 pub mod bridge_vault;
 pub mod claim_run;
 pub mod crossing;
+pub mod deployed;
 pub mod escape_item;
 pub mod field;
 pub mod finality;

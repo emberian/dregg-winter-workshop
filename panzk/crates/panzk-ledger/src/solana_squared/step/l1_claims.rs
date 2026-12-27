@@ -99,7 +99,8 @@ pub fn programs(chain: &Chain) -> Vec<Vec<u64>> {
     let of = |(k, p): &(Address, crate::sbpf_zk_exec::cpi::Program)| {
         l1::program_words(k, p.version().as_u64(), p.entry(), p.text_vaddr(), p.code(), p.rodata())
     };
-    chain.programs.deployed.iter().map(of).collect()
+    // L1 has sealed those in the chain's name. A message for one that was deployed here is given back above ([`stuck::BLOCKED`](l1::stuck::BLOCKED)): its address is an account of a key.
+    chain.programs.deployed.iter().filter(|p| !p.1.is_native()).map(of).collect()
 }
 
 /// The data that opens an account of claims for the ledger `of`.

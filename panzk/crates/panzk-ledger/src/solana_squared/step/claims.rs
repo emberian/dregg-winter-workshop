@@ -267,6 +267,8 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
     let mut v = Verifier::of(world, Form::Step(of), Stripped::Collect(Default::default()));
     v.batches = memo;
     let rights = super::rights::checked(solana, claims, proofs)?;
+    // A signed message runs by the programs that were deployed here too.
+    let running = of.solana.as_ref().and_then(|d| world.deployed.get(d)).or(solana);
     let mut fill_end = 0;
     let mut issue_end = 0;
     let mut group_end = 0;
@@ -338,7 +340,9 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
             {
                 Err("an account into or from what is no child that settles here".into())
             }
-            _ => check(&v, solana, c, p, rights.get(&i)),
+            // What L1's queue ordered is checked as L1 would run it.
+            (Claim::Evidence { items, .. }, _) if items.first() == Some(&EvItem::Posted) => check(&v, solana, c, p, rights.get(&i)),
+            _ => check(&v, running, c, p, rights.get(&i)),
         };
         if let Err(e) = shown && !checked::pending() {
             return Err(format!("claim {i}: {e}"));

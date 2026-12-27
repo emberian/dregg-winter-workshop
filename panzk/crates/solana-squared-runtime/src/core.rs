@@ -2974,7 +2974,7 @@ impl NodeCore {
     fn rpc(&mut self, req_id: u64, req: RpcRequest) -> Result<Effects, String> {
         let c = &mut self.common;
         let of_state = matches!(req, RpcRequest::GetDeskState | RpcRequest::GetDeskStateSince { .. } | RpcRequest::GetNoteHistory { .. } | RpcRequest::QuoteAmm { .. } | RpcRequest::GetMarkets
-            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts | RpcRequest::GetProgram { .. }
+            | RpcRequest::GetAgentBrain { .. } | RpcRequest::GetClaims | RpcRequest::GetChains | RpcRequest::GetEvmAccounts | RpcRequest::GetDeployments | RpcRequest::GetDeployment { .. } | RpcRequest::GetProgram { .. }
             | RpcRequest::QuoteMarket { .. } | RpcRequest::GetAccountLightProof { .. } | RpcRequest::GetChild { .. } | RpcRequest::GetLedger { .. } | RpcRequest::GetNames { .. }
             | RpcRequest::GetStudio { .. } | RpcRequest::GetDoors { .. } | RpcRequest::GetPoolBuckets { .. } | RpcRequest::JudgeVerifier { .. }
             | RpcRequest::JudgeImprovement { .. });
@@ -2997,6 +2997,8 @@ impl NodeCore {
                 .as_ref()
                 .map_or(Value::Null, |m| crate::claims::endpoint_view(&c.env, &c.state().ledger, m, c.state().ledger.slot + 1))),
             RpcRequest::GetEvmAccounts => Ok(c.state().evm_view()),
+            RpcRequest::GetDeployments => Ok(c.state().programs_view(&c.env)),
+            RpcRequest::GetDeployment { address } => Ok(c.state().program_view(&crate::book::address_of(&address))),
             RpcRequest::GetChains => Ok(c.state().markets.as_ref().map_or(Value::Null, |m| m.chains.view())),
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             // A market's records are in no state.
@@ -3968,7 +3970,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
         #[cfg(feature = "last-proof")]
         ProverJob::Custody { .. } => custody::prove(job, gpu),
         ProverJob::OffchainStepBatch {
-            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, at_trail_hex, inbox, pre_state_hex, tape_wire_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
+            job_id, seq, at_instance_hex, at_epoch, at_inbox_chain_hex, at_tip_hex, at_trail_hex, inbox, pre_state_hex, tape_wire_hex, beside_hex, claim_proofs_wire_hex, deposits_wire, exits_wire, ..
         } => {
             let tape = wire::decode_proving_tape(&unhex("a tape", tape_wire_hex)?).ok_or("not a tape")?;
             let pre: Digest = decode_hex_exact("pre_state_hex", pre_state_hex)?;
@@ -3991,7 +3993,8 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
                 trail: decode_hex_exact("at_trail_hex", at_trail_hex)?,
             };
             let batch = prove_batch(&tape, profile, gpu)?;
-            let settled = Settled::new(&at, *inbox, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, tape.published()).map_err(why)?;
+            let data = [tape.published(), unhex("what a batch publishes beside its tape", beside_hex)?].concat();
+            let settled = Settled::new(&at, *inbox, &pre, batch, ClaimBundle { proofs, pq: None }, deposits, exits, data).map_err(why)?;
             let settled_wire_hex = hex::encode(wire::encode_settled_step_batch(&settled)?);
             Ok(ProverOutput::OffchainStepBatch { job_id: *job_id, prover_id, seq: *seq, settled_wire_hex })
         }

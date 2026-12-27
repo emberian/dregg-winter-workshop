@@ -479,7 +479,7 @@ fn a_search_is_shown_and_not_believed() {
     let programs = chain().programs;
     let of = |a: AccountInfoSnapshot| cpi::Account { lamports: a.lamports, data: a.data, owner: a.owner, executable: a.executable };
     let five = AccountInfoSnapshot { pubkey: k, ..counter(&hers, 5) };
-    let mut txn = cpi::Txn { keys: vec![k, hers, COUNTER_PROGRAM], accounts: vec![of(five), of(nothing(hers, 1_000_000)), cpi::Account { lamports: 1, data: vec![], owner: [2; 32], executable: true }], stack: vec![], trace: 0, resize: 0, came: Some(vec![true, false, false]) };
+    let mut txn = cpi::Txn { keys: vec![k, hers, COUNTER_PROGRAM], accounts: vec![of(five), of(nothing(hers, 1_000_000)), cpi::Account { lamports: 1, data: vec![], owner: [2; 32], executable: true }], stack: vec![], trace: 0, resize: 0, came: Some(vec![true, false, false].into()) };
     let role = |index, writable| cpi::InstrAccount { index, writable, signer: index == 1 };
     let instr = cpi::Instr { program: 2, accounts: vec![role(0, true), role(1, true)], data: vec![4, 1] };
     txn.push(&instr).unwrap();
@@ -642,7 +642,7 @@ fn the_rent_is_the_instances() {
         stack: vec![],
         trace: 0,
         resize: 0,
-        came: Some(vec![true, false, false, false]),
+        came: Some(vec![true, false, false, false].into()),
     };
     let role = |index, both| cpi::InstrAccount { index, writable: both, signer: index == 1 };
     let instr = cpi::Instr { program: 3, accounts: vec![role(0, true), role(1, true), role(2, false)], data: vec![0, bump] };

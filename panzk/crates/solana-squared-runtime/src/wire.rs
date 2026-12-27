@@ -1978,6 +1978,23 @@ pub enum MempoolAction {
         /// Of the message's signers, in its order.
         signatures_hex: Vec<String>,
     },
+    /// Deploy a Solana program on this ledger, for good ([`crate::book::deployments`]). `fee` is at least [`price`](panzk_zkvm::solana_squared::deployed::price) of the file, and `payer` signs for the
+    /// transaction whose salt is [`salt`](panzk_zkvm::solana_squared::deployed::salt) of the address and the program's name, so for this program there and no other.
+    DeployProgram {
+        elf_hex: String,
+        /// Tells apart two deployments of one program.
+        #[serde(default)]
+        number: u64,
+        fee: u64,
+        payer: Root,
+        payer_new_commitment: Root,
+        auth_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signer_pubkey_hex: Option<String>,
+        /// Of a program that has its address compiled in: the account that was made for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<crate::book::deployments::ReservedAddress>,
+    },
     /// Native wallet leg. Public evidence contains no guardian openings.
     WalletAuthority { turn_hex: String },
     /// One leg of an account under a program's bound key that pays an address on L1, as a turn of a wallet's native port does
@@ -2921,6 +2938,9 @@ pub enum ProverJob {
         inbox: u64,
         pre_state_hex: String,
         tape_wire_hex: String,
+        /// What the batch publishes after its tape and the proof has only names of: the files of the programs that were deployed in it.
+        #[serde(default)]
+        beside_hex: String,
         claim_proofs_wire_hex: Vec<String>,
         deposits_wire: Vec<(String, u64)>,
         exits_wire: Vec<(String, u64)>,
@@ -3138,6 +3158,10 @@ pub enum RpcRequest {
     GetClaims,
     /// `GET /evm`: live `VkDesc::EvmAccount` Ethereum-state accounts and the digests of the circuits admitted for them.
     GetEvmAccounts,
+    /// `GET /solana/programs`: the Solana programs that were deployed on the ledger, and what one costs.
+    GetDeployments,
+    /// `GET /solana/programs/<address>`: one of them, with its file.
+    GetDeployment { address: Root },
     /// `GET /chains`: what the network follows of other chains.
     GetChains,
     /// The other venues, and what an order there would come to.

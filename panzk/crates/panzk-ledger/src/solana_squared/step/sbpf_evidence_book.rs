@@ -519,7 +519,7 @@ impl PostedRun {
         let walked = if lawful {
             walked?
         } else {
-            evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new() }
+            evidence::Walked { after: taken, ports: Vec::new(), fee: 5000, exits: Vec::new(), marks: aside.marks.clone(), gone: Vec::new(), most: Vec::new(), units: io.cu_used }
         };
         if walked.fee != 5000 || walked.after.len() != before.len() || walked.marks != aside.marks || !walked.exits.is_empty() {
             return Err("unexpected effects".into());

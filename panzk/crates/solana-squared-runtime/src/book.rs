@@ -11,7 +11,7 @@
 //! ledger refuses leaves the state as it was, and so does an opened order that holds no transaction (Lean `garbage_changes_nothing`): its fee
 //! is paid.
 //!
-//! A network whose manifest names Solana programs runs them. Their accounts come down from L1 with their bytes, which the state keeps beside
+//! A network whose manifest names Solana programs runs them, and one that has the configuration for it runs those that anybody deploys while it runs ([`deployments`]). Their accounts come down from L1 with their bytes, which the state keeps beside
 //! the ledger's digests of them ([`Held`]), and a message changes them as it would there. Nobody proves the run: whoever makes the batch again has
 //! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
 //! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
@@ -27,6 +27,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 pub mod private_notes;
 pub mod custody;
+pub mod deployments;
 pub mod port;
 pub mod proven_contract;
 pub use proven_contract::{ProvenContract, ProvenContractEnv};
@@ -123,6 +124,7 @@ use crate::tickets::{self, Later, SlabKeys};
 use crate::slots::slot_fees;
 use crate::below;
 use crate::child::{self, Brought, Kept};
+use deployments::Deployments;
 use crate::terms::Shares;
 use crate::wire::HexBytes;
 use crate::wire::{
@@ -213,6 +215,10 @@ pub struct Env {
     pub world: World,
     /// The Solana programs that run here, if any do.
     pub solana: Option<Chain>,
+    /// The same with the programs that were deployed here before the batch that is being made, and those ([`Self::runs`]). What L1's queue orders runs by [`Self::solana`] alone: L1 can show of a message for
+    /// a program that it has no copy of that it does not run, and of no other.
+    pub(crate) solana_now: Option<Chain>,
+    pub(crate) deployed: Deployments,
     pub pool: Option<PoolEnv>,
     /// The doors that take a credential.
     pub doors: Option<DoorsEnv>,
@@ -403,6 +409,8 @@ impl Env {
             seated: Seated::of(m)?,
             stakers: m.producers.is_some(),
             world,
+            solana_now: None,
+            deployed: Deployments::default(),
             solana,
             doors: match &m.genesis_credentials {
                 Some(c) => {
@@ -598,6 +606,16 @@ impl Env {
             MempoolAction::FissionOrder { signer_pubkey_hex, .. } if self.proved && !signer_pubkey_hex.trim().is_empty() => Err(UNSIGNED.into()),
             _ => Ok(()),
         }
+    }
+
+    /// Whether anybody deploys a Solana program here: wherever the ledger's name has the configuration that programs run by.
+    pub fn takes_programs(&self) -> bool {
+        self.solana.is_some()
+    }
+
+    /// Whether a batch here takes the runs of Solana programs that somebody signed. Its proof has to show each, and no prover makes that proof yet.
+    pub fn takes_calls(&self) -> bool {
+        self.solana.is_some() && !self.proved
     }
 
     /// The node currently builds this room's closed batch with no claim witnesses.
@@ -952,7 +970,8 @@ impl Env {
 /// A floor, and a circuit admitted for it.
 pub type Admission = (Digest, Digest);
 
-/// A Solana account that came down, but for its lamports, which the ledger has with a digest of the rest: the program whose it is, its data, and its number.
+/// A Solana account that came down, but for its lamports, which the ledger has with a digest of the rest: the program whose it is, its data, and its number. One that a program deployed here made has none,
+/// [`Self::BORN`], and never leaves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
     pub owner: [u8; 32],
@@ -961,8 +980,19 @@ pub struct Held {
 }
 
 impl Held {
+    /// In place of a number, which counts the entries of L1's queue and does not come this far.
+    pub const BORN: u64 = u64::MAX;
+
     pub fn digest(&self) -> Root {
-        marked(self.mark, &self.owner, &self.data)
+        match self.came() {
+            Some(n) => marked(n, &self.owner, &self.data),
+            None => panzk_zkvm::solana_squared::evidence::born(&self.owner, &self.data),
+        }
+    }
+
+    /// The number that it came down under.
+    pub fn came(&self) -> Option<u64> {
+        (self.mark != Self::BORN).then_some(self.mark)
     }
 
     pub(crate) fn write(&self, w: &mut BinWriter) {
@@ -1087,6 +1117,8 @@ pub struct DeskState {
     pub brains: BTreeMap<Digest, Arc<Brain>>,
     /// The accounts that came down and are here, by address.
     pub svm: BTreeMap<[u8; 32], Held>,
+    /// The Solana programs that were deployed here, with their files, by address.
+    pub programs: Deployments,
     /// The directory of handles, whose root the ledger has, and the letters beside it.
     pub names: Arc<Names>,
     /// The generative pieces of the ledger's studio, beside it in the same account's state.
@@ -1967,7 +1999,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), programs: Deployments::default(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new(&env.inst, &env.bound_names)), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -1988,6 +2020,7 @@ impl DeskState {
         if !with_data.eq(sorted(&self.svm)) {
             return Err("the data of an account is not the ledger's".into());
         }
+        self.has_programs()?;
         if self.names.v2.setup.as_ref().is_some_and(|s| s.authority != env.naming_authority)
             || self.names.v2.check_manifest_pins(&env.directory_pins).is_err()
             || self.doors.is_some() != env.doors.is_some() || self.studio.key != names::studio().key || !names::held_by(&self.names, &self.studio, &self.ledger, &env.bound_names) {
@@ -2154,7 +2187,7 @@ impl DeskState {
         let Self {
             seq, inbox_chain, tip, trail, made, ledger,
             pool, proved_pool, notes, leaves, spent, records,
-            admitted, agents, brains, svm, names, studio, doors,
+            admitted, agents, brains, svm, programs, names, studio, doors,
             children, below, contracts, kernel_contracts, proven_contracts,
             evm_accounts, evm_circuits, cells,
             window, opened_notes, cleared,
@@ -2194,6 +2227,9 @@ impl DeskState {
             return Err("brains");
         }
         if svm != &other.svm { return Err("svm"); }
+        if !Arc::ptr_eq(programs, &other.programs) && !programs.iter().map(|(k, p)| (k, &p.elf)).eq(other.programs.iter().map(|(k, p)| (k, &p.elf))) {
+            return Err("programs");
+        }
         if !(Arc::ptr_eq(names, &other.names)
             || (names.uploads == other.names.uploads && names.v2.machine.commitment() == other.names.v2.machine.commitment()))
         {
@@ -2338,6 +2374,7 @@ impl DeskState {
         for c in self.evm_circuits.values() {
             w.bytes(c.source_bytes());
         }
+        self.write_programs(&mut w);
         w.u32(self.cells.len() as u32);
         for (k, c) in &self.cells {
             w.root(k);
@@ -2498,6 +2535,7 @@ impl DeskState {
                     Some((*c.digest50(), Arc::new(c)))
                 })
                 .collect::<Option<_>>()?;
+            let programs = deployments::read_programs(&mut r)?;
             let cells = (0..r.u32()?)
                 .map(|_| {
                     let (k, mut b) = (r.root()?, r.slice(MOST_VERIFIER)?);
@@ -2604,10 +2642,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, programs, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, proven_contracts, evm_accounts, evm_circuits, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, programs, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, programs, children, below, contracts, kernel_contracts, proven_contracts, evm_accounts, evm_circuits, cells, window, opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -2909,6 +2947,8 @@ pub(crate) struct Work {
     /// Number of `requires_first()` program claims (e.g. bound credential actions) already
     /// appended to `batch`, tracked identically on `prove == true` and `prove == false`.
     first_programs: usize,
+    /// Compute units that the batch's Solana programs used, against [`deployments::MOST_UNITS`].
+    units: u64,
     /// Execute each door transition where it appears. Keep its witness
     /// at that claim index for the producer to prove after assembly.
     pending_doors: Vec<(usize, Arc<doors::BoundDoorPrepared>)>,
@@ -3164,7 +3204,7 @@ impl Work {
         (self.state.svm, self.state.records) = (svm, records);
         let (history, book, unsigned) = (self.history.clone(), self.book.clone(), self.unsigned.clone());
         let finality = self.finality.len();
-        let (proofs, kernel_bounty, gone, recursive, first_programs, pending) = (self.proofs.len(), self.kernel_bounty.len(), self.gone.len(), self.recursive, self.first_programs, self.pending_doors.len());
+        let (proofs, kernel_bounty, gone, recursive, first_programs, units, pending) = (self.proofs.len(), self.kernel_bounty.len(), self.gone.len(), self.recursive, self.first_programs, self.units, self.pending_doors.len());
         let result = f(self);
         if result.is_err() {
             for (key, old) in self.svm_undo.drain(..).rev() {
@@ -3176,7 +3216,7 @@ impl Work {
             self.state.records.pool.truncate(pool);
             self.state.records.markets.truncate(markets);
             (state.svm, state.records) = (std::mem::take(&mut self.state.svm), std::mem::take(&mut self.state.records));
-            (self.state, self.history, self.book, self.unsigned, self.recursive, self.first_programs) = (state, history, book, unsigned, recursive, first_programs);
+            (self.state, self.history, self.book, self.unsigned, self.recursive, self.first_programs, self.units) = (state, history, book, unsigned, recursive, first_programs, units);
             self.pending_doors.truncate(pending);
             self.proofs.truncate(proofs);
             self.finality.truncate(finality);
@@ -3209,17 +3249,18 @@ impl Work {
         let alone = Batch::new(*self.batch.instance(), self.batch.ledger());
         let batch = std::mem::replace(&mut self.batch, alone);
         let finality = std::mem::take(&mut self.finality);
-        let (proofs, kernel_bounty, gone, unsigned, recursive, first_programs, pending_doors) = (
+        let (proofs, kernel_bounty, gone, unsigned, recursive, first_programs, units, pending_doors) = (
             std::mem::take(&mut self.proofs),
             std::mem::take(&mut self.kernel_bounty),
             std::mem::take(&mut self.gone),
             self.unsigned.take(),
             std::mem::replace(&mut self.recursive, false),
             std::mem::replace(&mut self.first_programs, 0),
+            std::mem::take(&mut self.units),
             std::mem::take(&mut self.pending_doors),
         );
         let result = self.with_state(|w| Err::<(), _>(f(w))).unwrap_err();
-        (self.batch, self.proofs, self.kernel_bounty, self.gone, self.unsigned, self.recursive, self.first_programs, self.pending_doors) = (batch, proofs, kernel_bounty, gone, unsigned, recursive, first_programs, pending_doors);
+        (self.batch, self.proofs, self.kernel_bounty, self.gone, self.unsigned, self.recursive, self.first_programs, self.units, self.pending_doors) = (batch, proofs, kernel_bounty, gone, unsigned, recursive, first_programs, units, pending_doors);
         self.finality = finality;
         result
     }
@@ -3312,7 +3353,8 @@ impl Work {
     fn message_with(
         &mut self, env: &Env, message: &[u8], signatures: Vec<[u8; 64]>, paid: Option<([u8; 32], u64)>, below: Option<(StepLeg, Proof, BTreeMap<[u8; 32], Brought>)>, enter: impl FnOnce(&mut Batch, &Transaction) -> Result<(), StepError>,
     ) -> Result<(), String> {
-        let chain = env.solana.as_ref().ok_or("this network runs no Solana programs")?;
+        // What the queue orders, whose payer is given its lamports with it, may be asked of L1.
+        let chain = if paid.is_some() { &env.solana } else { &env.solana_now }.as_ref().or(env.solana.as_ref()).ok_or("this network runs no Solana programs")?;
         let (mut before, mut aside, mut legs) = (Vec::new(), Aside::default(), vec![]);
         if let Some((leg, shown, brought)) = below {
             (legs, aside.brought) = (vec![leg], brought);
@@ -3325,15 +3367,25 @@ impl Work {
                 a.lamports = a.lamports.checked_add(n).ok_or("an amount")?;
             }
             before.extend(a);
-            aside.marks.extend(self.state.svm.get(&k).map(|h| (k, h.mark)));
+            aside.marks.extend(self.state.svm.get(&k).and_then(|h| Some((k, h.came()?))));
         }
         let (t, proof, did) = solana_run(chain, message.to_vec(), signatures, before, &aside, legs)?;
+        // What the queue orders is never put off: L1 would show no reason for it.
+        self.units += did.units;
+        if paid.is_none() && did.units > deployments::MOST_UNITS {
+            return Err(format!("the message uses {} compute units, and a whole batch has {}", did.units, deployments::MOST_UNITS));
+        }
+        if paid.is_none() && self.units > deployments::MOST_UNITS {
+            return Err(format!("{NO_ROOM} for the compute units of this message: send it for the next"));
+        }
         enter(&mut self.batch, &t).map_err(why)?;
         self.proofs.push(Some(proof));
         for a in did.after {
             match did.marks.get(&a.pubkey) {
                 Some(mark) => self.update_svm(a.pubkey, Some(Held { owner: a.owner, data: a.data, mark: *mark })),
                 None if a.owner == SYSTEM_PROGRAM_ID && a.data.is_empty() => self.update_svm(a.pubkey, None),
+                // Also of a message that the queue orders: it names an account of such a program without calling it, and runs above too.
+                None if self.state.programs.contains_key(&a.owner) => self.update_svm(a.pubkey, Some(Held { owner: a.owner, data: a.data, mark: Held::BORN })),
                 None => return Err("an account with data that did not come down".into()),
             }
         }
@@ -3347,7 +3399,7 @@ impl Work {
         let named = env.solana.as_ref().and_then(|c| ledger_accounts(c, message, &[]).ok()).unwrap_or_default();
         // An account of a key among them has no image, and is why the message does not run.
         let before: Vec<_> = named.iter().filter_map(|k| self.state.image(ledger, k).ok().flatten()).collect();
-        let marks = named.iter().filter_map(|k| Some((*k, self.state.svm.get(k)?.mark))).collect();
+        let marks = named.iter().filter_map(|k| Some((*k, self.state.svm.get(k)?.came()?))).collect();
         l1_claims::stuck(&env.world, &env.of, ledger, to, lamports, Some(message), &before, &marks)
     }
 
@@ -3629,6 +3681,7 @@ impl Work {
                         return Err("the key is not the signer's".into());
                     }
                 }
+                deployments::is_not_given(vk)?;
                 env.may_begin(vk, commitment)?;
                 self.register(*vk);
                 let key = self.batch.create(*vk, None, *commitment, *number).map_err(why)?;
@@ -3639,6 +3692,7 @@ impl Work {
             MempoolAction::ReverseOrderSettle { leg_hex, refund, record } => self.reverse_settle(env, reverse_leg(leg_hex)?, refund.as_ref(), record.as_ref()),
             MempoolAction::TransferOrExit { .. } => self.transfer(env, action).map(|()| Value::Null),
             MempoolAction::ChangeKey { account, next, auth_hex, then } => {
+                deployments::is_not_given(next)?;
                 let by = Signature::from_bytes(&unhex("a signature", auth_hex)?).ok_or("not a one-time signature")?;
                 if vk_account(self.batch.ledger(), account)?.floor.is_some() {
                     return Err("an account with a floor changes its key by what its floor asks".into());
@@ -3657,7 +3711,7 @@ impl Work {
                         a @ (MempoolAction::ChangeKey { .. } | MempoolAction::CreateAccount { .. } | MempoolAction::TransferOrExit { .. } | MempoolAction::AgentMove { .. } | MempoolAction::AgileMove { .. }
                         | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. }
                         | MempoolAction::KernelBountyFund { .. } | MempoolAction::KernelBountyImprove { .. }
-                        | MempoolAction::TokensOut { .. } | MempoolAction::Shield { .. }),
+                        | MempoolAction::TokensOut { .. } | MempoolAction::Shield { .. } | MempoolAction::DeployProgram { .. }),
                     ) => self.act(env, a, beside),
                     Some(a) if crate::treasury::paired(a) => self.act(env, a, beside),
                     Some(_) => Err("this does not go in one action with a change of key: send the change first".into()),
@@ -4466,6 +4520,9 @@ impl Work {
                 self.message(env, &unhex("a message", message_hex)?, signatures, None, |b, t| b.transaction(t))?;
                 none
             }
+            MempoolAction::DeployProgram { elf_hex, number, fee, payer, payer_new_commitment, auth_hex, signer_pubkey_hex, at } => self.deploy(env, &deployments::Asked {
+                elf_hex, number: *number, fee: *fee, payer: *payer, payer_new_commitment: *payer_new_commitment, auth_hex, signer_pubkey_hex: signer_pubkey_hex.as_deref(), at: at.as_ref(),
+            }),
             MempoolAction::Market { act } => self.market(env, act, beside.paid),
             MempoolAction::FissionOrder { .. } | MempoolAction::FlowCurveOrder { .. } => Err("trades run together".into()),
             MempoolAction::SealedGgEnvelope { .. } => Err("single-use GGM envelopes open in phase 3".into()),
@@ -5052,6 +5109,7 @@ impl Work {
             (Some(to), true) => {
                 let com = to_new_commitment.ok_or("the receiver's commitment")?;
                 if let Some(vk) = to_new_vk {
+                    deployments::is_not_given(vk)?;
                     env.may_begin(vk, &com)?;
                     self.register(*vk);
                     if self.batch.create(*vk, None, com, 0).map_err(why)? != *to {
@@ -5129,7 +5187,7 @@ impl Work {
         if narrow(&vk_account(self.batch.ledger(), &c.key)?.commitment) != Some(kept.ledger.root()) {
             return Err("the child is in another state here".into());
         }
-        let next = kept.next(&c, &message, &arrivals, calls, |k| self.state.svm.get(k).map(|h| h.mark))?;
+        let next = kept.next(&c, &message, &arrivals, calls, |k| self.state.svm.get(k).and_then(Held::came))?;
         if batch.post != next.after.ledger.root() {
             return Err("the child's messages do not come to the state that its proof is of".into());
         }
@@ -5331,6 +5389,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
             .into_iter()
             .collect(),
         MempoolAction::PortTurn { account, .. } => vec![*account],
+        MempoolAction::DeployProgram { payer, at, .. } => std::iter::once(*payer).chain(at.iter().map(|r| r.account)).collect(),
         MempoolAction::ReverseOrderFund { terms_hex, .. } => reverse_terms(terms_hex).map(|t| t.address()).into_iter().collect(),
         MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map(|l| l.terms.address()).into_iter().collect(),
         MempoolAction::LandNote { note, fee, memo, .. } => note_box(env, note, *fee, *memo).map(|(b, _)| b.address()).into_iter().collect(),
@@ -5363,6 +5422,7 @@ fn knows(env: &mut Env, state: &DeskState) {
     // and in nobody else's.
     env.world.agents.brains = state.brains.clone();
     env.world.evm_circuits = state.evm_circuits.clone();
+    env.runs(&state.programs);
     env.world.doors.clear();
     state.shown_to(env);
 }
@@ -5404,7 +5464,7 @@ impl Draft {
         }
         let opening_fees = batch.ledger().fees;
         let inbox = state.ledger.inbox;
-        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], finality: vec![], kernel_bounty: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, pending_doors: vec![] };
+        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], finality: vec![], kernel_bounty: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, units: 0, pending_doors: vec![] };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -5498,6 +5558,7 @@ impl Draft {
             MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map_or(0, |l| l.terms.lamports),
             MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
             MempoolAction::PortTurn { debit, .. } => *debit,
+            MempoolAction::DeployProgram { fee, .. } => *fee,
             MempoolAction::BountyPay { lamports, .. }
             | MempoolAction::KernelBountyPay { lamports, .. }
             | MempoolAction::KernelBountyRefund { lamports, .. } => *lamports,
@@ -7534,7 +7595,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
     tape.far.extend(book.published());
     tape.far.extend(accounts);
-    let data = tape.published();
+    let mut data = tape.published();
+    // A program's file goes to whoever reads the batch and not to whoever proves it: the proof has its name, and a room for a proof has no place for a file.
+    data.extend(programs_beside(&tape, &state.programs)?);
     let exits: Vec<Exit> = tape.exits.iter().map(Exit::of).collect();
     let place = pre.place(env, public.slot).ok_or("a batch in a slot that is over")?;
     state.ledger = batch.ledger().clone();
@@ -7597,6 +7660,8 @@ struct Told {
     exits: Vec<Exit>,
     /// The accounts whose data came or changed, and the exits that are accounts: each with the digest it has then.
     accounts: Vec<(Root, Root)>,
+    /// The programs that it deployed: each address with the program's name.
+    programs: Vec<(Root, Root)>,
 }
 
 fn told_of(data: &[u8]) -> Option<Told> {
@@ -7614,7 +7679,8 @@ fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
     // The header has how many entries the ledger had taken in.
     let (mut t, first) = (words.get(20..)?, *words.get(14)?);
     let (mut deposits, mut exits) = (Vec::new(), Vec::new());
-    let (mut there, mut gone) = (BTreeMap::new(), Vec::new());
+    let (mut there, mut gone, mut programs) = (BTreeMap::new(), Vec::new(), Vec::new());
+    let deployed = panzk_zkvm::solana_squared::deployed::vk();
     let root = |w: &[u64], at: usize| -> Option<Root> { w.get(at..at + 4)?.try_into().ok() };
     while let Some(&tag) = t.first() {
         let w = t.get(4..)?;
@@ -7650,7 +7716,12 @@ fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
                 16
             }
             10 => 4,
-            11 => 36,
+            11 => {
+                if root(w, 24)? == deployed {
+                    programs.push((root(w, 0)?, root(w, 16)?));
+                }
+                36
+            }
             12 => {
                 deposits.push(entry(0, 12, VALUE, root(w, 16)?)?);
                 20
@@ -7683,7 +7754,13 @@ fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
                 exits.push(Exit::of(&entry(0, 12, *w.get(13)?, root(w, 8)?)?));
                 16
             }
-            14 => 20,
+            14 => {
+                let (vk, name) = (root(w, 0)?, root(w, 8)?);
+                if vk == deployed {
+                    programs.push((home_of(&vk, None, &name, *w.get(15)?), name));
+                }
+                20
+            }
             15 => 8,
             21 => {
                 exits.push(Exit::of(&Crossing::value(settler(), *w.first()?)));
@@ -7693,7 +7770,7 @@ fn told_items(words: &[u64]) -> Option<(Told, &[u64])> {
         };
         t = w.get(len..)?;
     }
-    Some((Told { deposits, exits, accounts: there.into_iter().chain(gone).collect() }, t))
+    Some((Told { deposits, exits, accounts: there.into_iter().chain(gone).collect(), programs }, t))
 }
 
 /// What goes after the tape in a batch's published data: the bytes of each account that came down, changed or went home in it, so that whoever has
@@ -7725,13 +7802,57 @@ fn accounts_beside(tape: &ProvingTape, svm: &BTreeMap<[u8; 32], Held>, gone: &[(
     Ok(words.as_chunks::<4>().0.to_vec())
 }
 
+/// What goes after all that: the file of each program that was deployed in the batch, by its address. Nothing for a batch without any. Else they are in blocks of four words, and the last word of all counts
+/// the words before it. It is no part of the tape that is proved.
+fn programs_beside(tape: &ProvingTape, deployed: &Deployments) -> Result<Vec<u8>, String> {
+    let (told, _) = told_items(&tape.tape).ok_or("a tape that does not read")?;
+    if told.programs.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut w = BinWriter::new();
+    w.u32(told.programs.len() as u32);
+    for (k, name) in &told.programs {
+        let k = address_of(k);
+        let p = deployed.get(&k).filter(|p| p.checked.name == *name).ok_or("a program whose file nobody has")?;
+        w.fixed(&k);
+        w.bytes(&p.elf);
+    }
+    let mut b = w.finish();
+    b.resize((b.len() + 8).next_multiple_of(32) - 8, 0);
+    b.extend((b.len() as u64 / 8).to_le_bytes());
+    Ok(b)
+}
+
+/// A batch's published data without the programs' files, and those: whatever else is read from its end is read from the end of the first. `None` for what is no batch's data.
+pub(crate) fn without_programs(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    if told_of(data)?.programs.is_empty() {
+        return Some((data, &[]));
+    }
+    let (rest, count) = data.split_last_chunk::<8>()?;
+    let from = rest.len().checked_sub(usize::try_from(u64::from_le_bytes(*count)).ok()?.checked_mul(8)?)?;
+    Some(rest.split_at(from))
+}
+
+/// The programs that were deployed in a batch, by its published data: each address with the program's file. `None` when they are not the ones its tape has the names of.
+pub fn programs_of(data: &[u8]) -> Option<Vec<([u8; 32], Vec<u8>)>> {
+    use panzk_zkvm::solana_squared::deployed;
+    let told = told_of(data)?.programs;
+    if told.is_empty() {
+        return Some(vec![]);
+    }
+    let mut r = BinReader::new(without_programs(data)?.1);
+    let all = (0..r.u32()?).map(|_| Some((r.fixed()?, r.vec(deployed::MOST_ELF)?))).collect::<Option<Vec<([u8; 32], Vec<u8>)>>>()?;
+    let named = |(k, elf): &([u8; 32], Vec<u8>)| Some((key_of(k), deployed::check(elf).ok()?.name));
+    (all.iter().map(named).collect::<Option<Vec<_>>>()? == told).then_some(all)
+}
+
 /// The accounts that came down, changed or went home in a batch, by its published data. `None` when they are not the ones its tape has the digests of.
 pub fn accounts_of(data: &[u8]) -> Option<Vec<([u8; 32], Held)>> {
     let told = told_of(data)?.accounts;
     if told.is_empty() {
         return Some(vec![]);
     }
-    let (rest, count) = data.split_last_chunk::<8>()?;
+    let (rest, count) = without_programs(data)?.0.split_last_chunk::<8>()?;
     let from = rest.len().checked_sub(usize::try_from(u64::from_le_bytes(*count)).ok()?.checked_mul(8)?)?;
     let mut r = BinReader::new(&rest[from..]);
     let all = (0..r.u32()?).map(|_| Some((r.fixed()?, Held::read(&mut r)?))).collect::<Option<Vec<([u8; 32], Held)>>>()?;
@@ -7740,7 +7861,9 @@ pub fn accounts_of(data: &[u8]) -> Option<Vec<([u8; 32], Held)>> {
 
 /// The names that a batch registered or changed, as it left them, the letters in it, and its pieces, by its published data. `None` for data that is no batch's.
 pub fn names_of(data: &[u8]) -> Option<names::Published> {
-    let after = if told_of(data)?.accounts.is_empty() { 0 } else { usize::try_from(u64::from_le_bytes(*data.last_chunk::<8>()?)).ok()?.checked_add(1)? };
+    let none = told_of(data)?.accounts.is_empty();
+    let data = without_programs(data)?.0;
+    let after = if none { 0 } else { usize::try_from(u64::from_le_bytes(*data.last_chunk::<8>()?)).ok()?.checked_add(1)? };
     names::published_in(data, after)
 }
 

@@ -418,7 +418,7 @@ pub(crate) fn ledger_code(execution: &L1ExecutionKind, profile: &str, programs: 
     of.code(&world).ok_or_else(|| "a ledger of programs that are not here".into())
 }
 
-/// The configuration by which the ledger `id` runs `programs`; `None` when there are none.
+/// The configuration by which the ledger `id` runs `programs` and those that anybody deploys on it; `None` where it runs none.
 pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
     if programs.is_empty() {
         // Even a program-free custody book opens the Solana configuration.

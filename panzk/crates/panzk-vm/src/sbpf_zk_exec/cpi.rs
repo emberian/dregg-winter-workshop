@@ -20,7 +20,7 @@
 //! (`SolanaLift.Layout.instructions_today_are_the_older_ones`, which names what it leaves out); a program that reads
 //! past an account's data goes through here alone (`the_layouts_differ`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use curve25519_dalek::edwards::CompressedEdwardsY;
@@ -179,7 +179,28 @@ pub struct Txn {
     pub resize: i64,
     /// On an instance, for each account whether its address came down from the layer above, so that an account may be made or given to a program there (Lean
     /// `AccountHomes.Homed`). `None` on Solana, where every address begins.
-    pub came: Option<Vec<bool>>,
+    pub came: Option<Came>,
+}
+
+/// Which addresses of a transaction on an instance came down from the layer above, and which are programs that were deployed on the instance itself.
+///
+/// A program that is above too may have made its account at an address there, so it gets one here only where the address came down. A program that is here alone has made none above: it gets
+/// one only where the address did **not** come down, and since nothing leaves without the number that it came under, no account of such a program ever leaves (Lean
+/// `AccountHomes.one_account_an_address`, whose premise is that the programs which make accounts below do not move).
+///
+/// L1 does not know what was deployed here, so a message that its queue orders may give an address that came down to such a program all the same. The bridge does not take that account ([`rule`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Came {
+    /// For each account of the transaction.
+    pub down: Vec<bool>,
+    /// The addresses of all programs that were deployed here, whether the transaction names them or not.
+    pub native: Arc<BTreeSet<Key>>,
+}
+
+impl From<Vec<bool>> for Came {
+    fn from(down: Vec<bool>) -> Self {
+        Came { down, native: Arc::default() }
+    }
 }
 
 const MAX_STACK: usize = 5;
@@ -241,14 +262,34 @@ impl Txn {
 
     /// Whether an account may be made at the address, or the address may leave.
     fn here(&self, a: InstrAccount) -> bool {
-        self.came.as_ref().is_none_or(|c| c[a.index])
+        self.came.as_ref().is_none_or(|c| c.down[a.index])
+    }
+
+    /// Whether data may be allotted at the address: where it came down, or on an instance with programs of its own, one of which is to have it when the transaction ends
+    /// (`evidence::walk`).
+    fn may_allot(&self, a: InstrAccount) -> bool {
+        self.here(a) || self.came.as_ref().is_some_and(|c| !c.native.is_empty())
+    }
+
+    /// Whether the program at `owner` was deployed on this instance.
+    fn is_native(&self, owner: &Key) -> bool {
+        self.came.as_ref().is_some_and(|c| c.native.contains(owner))
+    }
+
+    /// Whether the account may be given to `owner`.
+    fn may_give(&self, a: InstrAccount, owner: &Key) -> bool {
+        match &self.came {
+            None => true,
+            // What only the bridge has, it takes itself.
+            Some(c) => *owner != BRIDGE_PROGRAM && may_own(owner) && c.down[a.index] != self.is_native(owner),
+        }
     }
 
     /// Whether account `i` is an address that lives above for all that is known here: nothing but lamports is at it, it did not come down, and it is derived, so that a program may have made its
     /// account there. No program is told that nothing is there (Lean `AccountHomes.Step.run`, `there`). An address of the curve is a wallet's.
     fn lives_above(&self, i: usize) -> bool {
         let a = &self.accounts[i];
-        self.came.as_ref().is_some_and(|c| !c[i]) && a.owner == SYSTEM_PROGRAM && a.data.is_empty() && !on_curve(&self.keys[i])
+        self.came.as_ref().is_some_and(|c| !c.down[i]) && a.owner == SYSTEM_PROGRAM && a.data.is_empty() && !on_curve(&self.keys[i])
     }
 
     fn owned(&self, instr: &Instr, a: &Account) -> bool {
@@ -500,13 +541,15 @@ pub const SYSTEM_PROGRAM: Key = [0; 32];
 pub struct Reserved {
     pub refused: Vec<Key>,
     pub upgradeable_loader: Key,
+    /// On an instance, the programs that were deployed on it.
+    pub native: Arc<BTreeSet<Key>>,
 }
 
 impl Reserved {
     /// `Svm.Sys.authorizedProgram`: the native loader, the two older BPF loaders and the ed25519, secp256k1
     /// and secp256r1 precompiles.
     pub fn runtime() -> Self {
-        Self { refused: RESERVED.to_vec(), upgradeable_loader: UPGRADEABLE_LOADER }
+        Self { refused: RESERVED.to_vec(), upgradeable_loader: UPGRADEABLE_LOADER, native: Arc::default() }
     }
 }
 
@@ -889,6 +932,8 @@ pub struct Program {
     pub(crate) entry: usize,
     pub(crate) rodata: Vec<u8>,
     pub(crate) text_vaddr: u64,
+    /// Deployed on the instance that runs it, and named by an account of its ledger and not by the chain.
+    native: bool,
     image: OnceLock<Arc<super::SparseProgramImage>>,
 }
 
@@ -908,8 +953,19 @@ impl Program {
             entry,
             rodata,
             text_vaddr: super::SBPF_MM_RODATA_START,
+            native: false,
             image: OnceLock::new(),
         }
+    }
+
+    /// The same program as one that was deployed on the instance.
+    pub fn deployed_here(mut self) -> Self {
+        self.native = true;
+        self
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.native
     }
 
     /// Set the virtual address at which the loader maps `.text`.
@@ -934,7 +990,8 @@ impl Program {
     /// The run of `instr`, which is on top of `txn`'s stack, with `units` and no call records yet. A program that asks is told the `rent`;
     /// where there is none, its run fails.
     pub fn start(&self, txn: &Txn, instr: &Instr, units: u64, rent: Option<&Rent>) -> Res<(SbpfShardInput, Serialized)> {
-        if instr.accounts.iter().any(|a| txn.lives_above(a.index)) {
+        // A program of this instance alone has no accounts above that it could be told are missing.
+        if !self.native && instr.accounts.iter().any(|a| txn.lives_above(a.index)) {
             return Err(CpiError::AccountRule("an address that lives above"));
         }
         let sr = serialize(txn, instr)?;
@@ -1086,7 +1143,7 @@ fn system(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
     };
     let allocate = |out: &mut Txn, i: usize, space: u64| -> Res<()> {
         let (r, a) = out.at(instr, i)?;
-        if !r.signer || !a.data.is_empty() || a.owner != SYSTEM_PROGRAM || !out.here(r) {
+        if !r.signer || !a.data.is_empty() || a.owner != SYSTEM_PROGRAM || !out.may_allot(r) {
             return Err(CpiError::Callee("not an address where an account may be made"));
         }
         out.may_resize(instr, i, usize::try_from(space).unwrap_or(usize::MAX))?;
@@ -1097,8 +1154,7 @@ fn system(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
         if a.owner == *owner {
             return Ok(());
         }
-        // What only the bridge has, it takes itself.
-        if !r.signer || !out.here(r) || out.came.is_some() && (*owner == BRIDGE_PROGRAM || !may_own(owner)) {
+        if !r.signer || !out.may_give(r, owner) {
             return Err(CpiError::Callee("not an account to give to that program"));
         }
         out.put_owner(instr, i, *owner)
@@ -1139,7 +1195,7 @@ fn bridge_take(txn: &Txn, instr: &Instr, units: u64) -> Res<Outcome> {
         [TAKE, bump] => derive_address(&[SIGNER_SEED.to_vec(), vec![bump]], &a.owner) == Some(txn.keys[signer.index]),
         _ => return Err(CpiError::Callee("not a call of the bridge")),
     };
-    if !key.writable || a.executable || !signer.signer || !own || !txn.here(key) || a.data.len() > MAX_DATA {
+    if !key.writable || a.executable || !signer.signer || !own || !txn.here(key) || txn.is_native(&a.owner) || a.data.len() > MAX_DATA {
         return Err(CpiError::Callee("the bridge does not take the account"));
     }
     if units < TAKE_UNITS {

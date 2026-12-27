@@ -4259,6 +4259,7 @@ impl Sequencer {
             inbox: a.inbox,
             pre_state_hex: hex::encode(self.head.ledger.commitment()),
             tape_wire_hex: hex::encode(wire::encode_proving_tape(&a.tape)),
+            beside_hex: hex::encode(&a.data[a.tape.published().len()..]),
             claim_proofs_wire_hex: proofs,
             deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
             exits_wire: a.exits.iter().map(|e| (hex::encode(e.crossing().to_bytes()), e.amount)).collect(),

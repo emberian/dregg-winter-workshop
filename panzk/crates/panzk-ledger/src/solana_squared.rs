@@ -105,6 +105,8 @@ pub mod confidential_bonding_launch;
 pub use panzk_notes::solana_squared::credentials;
 pub mod dark_ladder;
 pub mod dark_portfolio_rotation;
+#[cfg(feature = "sbpf-loader")]
+pub mod deployed;
 #[cfg(feature = "devnet")]
 pub mod devnet;
 pub mod economics;

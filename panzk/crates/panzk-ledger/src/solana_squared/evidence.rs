@@ -179,6 +179,20 @@ impl Chain {
         digest50(what, &[id, assets, bridged, programs, token, profile, rent])
     }
 
+    /// The same instance with `here` beside its own programs, which were deployed on it ([`super::deployed`]). Its name stays: what shows them is the root of its state.
+    pub fn with_deployed(&self, here: impl Iterator<Item = (Address, cpi::Program)>) -> Self {
+        let mut c = self.clone();
+        c.programs.deployed.retain(|p| !p.1.is_native());
+        c.programs.deployed.extend(here.filter(|p| p.1.is_native()));
+        c.programs.reserved.native = Arc::new(c.programs.deployed.iter().filter(|p| p.1.is_native()).map(|p| p.0).collect());
+        c
+    }
+
+    /// Whether the program at `k` was deployed on this instance.
+    pub fn is_deployed_here(&self, k: &Address) -> bool {
+        self.programs.reserved.native.contains(k)
+    }
+
     /// The text whose digest the chain's name is.
     pub(crate) fn name_text(&self) -> Vec<u8> {
         let parts = self.parts();
@@ -194,6 +208,7 @@ impl Chain {
             .programs
             .deployed
             .iter()
+            .filter(|p| !p.1.is_native())
             .flat_map(|(k, p)| step::sbpf_evidence_book::ProgramEntry::of(p).digest(k))
             .collect();
         [assets, bridged, programs, self.programs.token.to_vec(), vec![self.profile.id()], self.programs.rent.to_vec()]
@@ -279,6 +294,11 @@ pub fn step_account(a: &AccountInfoSnapshot) -> Result<Account, String> {
         *data = step::wide(&step::short(data));
     }
     Ok(read)
+}
+
+/// The digest that a step ledger keeps of the owner and the data of an account that was made in it.
+pub fn born(owner: &Address, data: &[u8]) -> Root {
+    step::short(&account_digest(owner, false, data))
 }
 
 /// The numbers of the accounts that came down from the layer above, by address ([`dsig_solana_wire::crossing`]). The ledger's digest of such an
@@ -1036,6 +1056,8 @@ pub struct Walked {
     pub gone: Vec<(u64, AccountInfoSnapshot)>,
     /// The most bytes that each account had between two instructions, in the order of the statement.
     pub most: Vec<usize>,
+    /// The compute units that its programs used, where the message was run here ([`SolanaProof::run`]).
+    pub units: u64,
 }
 
 type RunStep<'a> = dyn FnMut(usize, &Txn, &Instr) -> Result<Txn, String> + 'a;
@@ -1149,6 +1171,8 @@ fn walk_images(
     let mut owners = Vec::new();
     let mut most: Vec<usize> = images.iter().map(|a| a.data.len()).collect();
     let see = |most: &mut Vec<usize>, images: &[AccountInfoSnapshot]| most.iter_mut().zip(images).for_each(|(m, a)| *m = a.data.len().max(*m));
+    let native = &chain.programs.reserved.native;
+    let is_native = |k: &Address| native.contains(k);
     for (i, ix) in msg.instructions.iter().enumerate() {
         see(&mut most, &images);
         let program = *msg.static_keys.get(ix.program_idx as usize).ok_or("the instruction's program is not among the message's keys")?;
@@ -1287,7 +1311,7 @@ fn walk_images(
                 stack: Vec::new(),
                 trace,
                 resize: 0,
-                came: Some(msg.static_keys.iter().map(|k| marks.contains_key(k)).collect()),
+                came: Some(cpi::Came { down: msg.static_keys.iter().map(|k| marks.contains_key(k)).collect(), native: native.clone() }),
             };
             txn.push(&instr).map_err(|e| format!("{e:?}"))?;
             let mut after = if deployed { run(i, &txn, &instr)? } else { cpi::rule(&txn, &instr, INSTRUCTION_UNITS).map_err(|e| format!("{e:?}"))?.0 };
@@ -1310,9 +1334,10 @@ fn walk_images(
                         }
                     }
                     // An account is given to a program only at an address that came down, empty or not: one made at another would be a second account of
-                    // an address that lives above (Lean `AccountHomes.Homed`, `tooth_empty_in_two_places`).
+                    // an address that lives above (Lean `AccountHomes.Homed`, `tooth_empty_in_two_places`). One that was deployed here has no accounts above, and gets one only where nothing came
+                    // down, so that none of its accounts ever leaves.
                     Some(_) if marks.contains_key(k) && !stays_token(&was.owner, &a.owner) => return Err("a token account that came down made another's".into()),
-                    Some(_) if was.owner != a.owner && ![SYSTEM_PROGRAM_ID, BRIDGE_PROGRAM].contains(&a.owner) && !(marks.contains_key(k) && may_own(&a.owner)) => {
+                    Some(_) if was.owner != a.owner && ![SYSTEM_PROGRAM_ID, BRIDGE_PROGRAM].contains(&a.owner) && !(may_own(&a.owner) && marks.contains_key(k) != is_native(&a.owner)) => {
                         return Err("an account given to a program".into());
                     }
                     Some(i) => {
@@ -1349,13 +1374,17 @@ fn walk_images(
     if flows != *calls {
         return Err("the legs do not move what the message does".into());
     }
-    for (a, was) in images.iter().zip(&was).filter(|(a, _)| marks.contains_key(&a.pubkey)) {
+    for (a, was) in images.iter().zip(&was).filter(|(a, _)| marks.contains_key(&a.pubkey) || is_native(&a.owner)) {
         stays(a, *was)?;
+    }
+    // Data may be allotted before it is given to the program that asked for it, and no further.
+    if !native.is_empty() && images.iter().any(|a| a.owner == SYSTEM_PROGRAM_ID && !a.data.is_empty() && !marks.contains_key(&a.pubkey)) {
+        return Err("data that was given to no program".into());
     }
     for a in images.iter_mut().filter(|a| ends(a.lamports, &a.owner)) {
         *a = absent(&a.pubkey);
     }
-    Ok(Walked { after: images, ports, fee, exits, marks, gone, most })
+    Ok(Walked { after: images, ports, fee, exits, marks, gone, most, units: 0 })
 }
 
 /// The most bytes that each account a message names has in it while it is carried out, `before` being those that were there. Whoever runs it again in a place with fixed
@@ -1446,7 +1475,14 @@ impl SolanaProof {
     ) -> Result<(Self, Walked), String> {
         let calls = native_calls(calls.iter().map(|c| (&c.0, &c.1[..])))?;
         let images = images_of(named.iter().copied(), &before)?;
-        let walked = walk_images(chain, &message, images.into(), aside, &calls, &mut executed(chain))?;
+        let mut units = 0;
+        let mut run = |_: usize, txn: &Txn, instr: &Instr| {
+            let (after, used) = cpi::execute(&chain.programs, txn, instr, INSTRUCTION_UNITS).map_err(|e| format!("{e:?}"))?;
+            units += used;
+            Ok(after)
+        };
+        let walked = walk_images(chain, &message, images.into(), aside, &calls, &mut run)?;
+        let walked = Walked { units, ..walked };
         check_conservation_steps(&walked.ports).map_err(conservation_error)?;
         Ok((SolanaProof { message, signatures, before, aside: aside.clone(), runs: BTreeMap::new(), steps: None }, walked))
     }
@@ -1573,6 +1609,9 @@ pub struct World {
     /// The signed sum verified against this batch's admitted orders, scoped like the stake tables.
     pub flow: Option<Arc<super::shielded_amm::OpenedFlow>>,
     pub chains: BTreeMap<Digest, Chain>,
+    /// The same with the programs that were deployed on the instance ([`super::deployed`]), by the chain's digest: what signed messages run by. A message that L1's queue orders runs, or is shown not to, by
+    /// [`Self::chains`], for L1 knows of no others.
+    pub deployed: BTreeMap<Digest, Chain>,
     /// Receiver-approved DRGRIGHT openings, by instance digest and asset. Independent of proof order.
     pub sub_assets: BTreeMap<(Digest, Asset), (Key, u64)>,
     pub registry: Option<RefCell<AdmittedVkRegistry>>,

@@ -107,6 +107,7 @@ mod rehearse;
 pub mod sbpf_proved;
 pub mod seats;
 pub mod slots;
+pub mod solana_program_cli;
 pub mod stateless_validator;
 pub mod studio_desk;
 pub mod sweep;
