@@ -1,0 +1,2 @@
+oob-zoda-recovery	panzk-ledger	lib	-	solana_squared::oob_capability_note::tests::	light	-	-
+oob-zoda-recovery	solana-squared-runtime	lib	-	da::recovery::tests::	light	-	-

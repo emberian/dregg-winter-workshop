@@ -23,6 +23,7 @@ Ask it first. It compares the ledger's name, the vault's key and the version of 
 ```
 
 * **It finds nothing**: replace the binary on one node after another, and wait for `/ready` each time. A committee keeps its quorum so.
+* **All seats at once, where the published data changes.** Every member makes a batch's data itself and signs its digest, so seats of two builds that write it differently sign different batches, and `check` does not see it. The build that brings the `SSQEXIT2` blocks is one: stop every seat, replace the binary, and start them together. Followers and light clients first: they read the old blocks and the new.
 * **It names other sources** for a program on Solana (`is built from the sources …`): the node and the program are of different commits. The network would stand at the first batch of a kind that has changed between them. The programs in Rust say in themselves what they were built from, and the vault that Lean writes is compared byte for byte (`of_other_sources`). It looks at the vault's program and the verifier of private notes, and at no other: compare `last_proof.so`, `stake.so` and `trampoline.so` with your own build.
 * **It names another ledger or another key**: that build makes another network. [What then](operating.md#upgrade).
 * **Going back** to an older binary works until the new one has written what the old one cannot read. A log that a newer build put under a key is such a thing.

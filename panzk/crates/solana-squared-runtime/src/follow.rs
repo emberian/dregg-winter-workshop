@@ -635,14 +635,14 @@ impl Follower {
         if far || !begins && self.notes.seq() != Some(seq) {
             return Ok(());
         }
-        let told = match crate::da::recovery::notes_in(seq, &b.data).ok_or("it published no account of its notes that reads")? {
+        let prev = if begins {
+            Told::first(0, &Shielded::new(pool.shielded, *inst, pool.notes, 0))
+        } else {
+            self.notes.told(seq, self.notes.had()).ok_or("the history before it is gone")?
+        };
+        let told = match crate::da::recovery::notes_in(seq, &b.data, &prev).ok_or("it published no account of its notes that reads")? {
             Some(t) => t,
-            None if begins => Told::first(1, &Shielded::new(pool.shielded, *inst, pool.notes, 0)),
-            None => {
-                let mut same = self.notes.told(seq, self.notes.had()).ok_or("the history before it is gone")?;
-                same.seq = seq + 1;
-                same
-            }
+            None => Told { seq: seq + 1, ..prev },
         };
         // What is not on the disk is made again of the batches there.
         self.take_notes(told, false, (seq + 1).is_multiple_of(16)).map(drop)
@@ -659,7 +659,7 @@ impl Follower {
         };
         for seq in from.unwrap_or(0)..self.at.next {
             let b = self.kept(seq).ok_or_else(|| format!("batch {seq} is not on this follower's disk"))?;
-            if let Some(next) = crate::da::recovery::notes_in(seq, &b.data).ok_or_else(|| format!("batch {seq} published no account of its notes that reads"))? {
+            if let Some(next) = crate::da::recovery::notes_in(seq, &b.data, &all).ok_or_else(|| format!("batch {seq} published no account of its notes that reads"))? {
                 all.then(next);
             }
         }

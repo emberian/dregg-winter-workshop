@@ -28,9 +28,11 @@ The client checks handovers and stake signatures from the pinned committee,
 reconstructs each batch from zero up to the frozen batch count exclusive,
 and replays the step tape against each header. It checks both the final root
 and the number of inbox entries consumed on L1. A note or order also needs
-the account's matching history. The `SSQEXIT1` blocks carry public additions
-to the note history, encrypted records, the anchor window, reserve, pending
-clearings and updated child snapshots. Older publications without those
+the account's matching history. The `SSQEXIT2` blocks carry what each batch
+changed: additions to the note history, encrypted records, the roots that came
+and went, the reserve, changed pending clearings and updated child snapshots.
+Earlier batches have `SSQEXIT1` blocks, with the whole window of roots and all
+pending clearings each time. The client reads both. Older publications without those
 records cannot retroactively supply them. A wallet can discover a note from
 its recovery code only if its encrypted payment record was actually published.
 
