@@ -599,7 +599,8 @@ then every round message `(c0, c2)` across all `2 * bitVars` rounds vanishes ide
 theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Table)
     (hbit : B.plan.bitVars = 6 + rowBits B.plan + PadRows.f0 B.plan)
     (hj : jBits < PadRows.f0 B.plan)
-    (wDisj : ∀ u, u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u →
+    (wDisj : ∀ u, u < 2 ^ PadRows.f0 B.plan →
+      (u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u) →
       ∀ i, i < 2 ^ (6 + rowBits B.plan) → weight B (u * 2 ^ (6 + rowBits B.plan) + i) = zero)
     (zData : ∀ u, B_rows ≤ u → u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits →
       ∀ y, y < 2 ^ rowBits B.plan → z (u, y) = 0)
@@ -695,16 +696,28 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
       by_cases hu : B_rows ≤ u ∧ u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits
       · exact (congrArg (mul _ ·) (pair_zero_of_block (tableBits B.plan z) rs j wRow
           (by rw [hlenR]; omega) (zRowZero u hu.1 hu.2)).1).trans (mul_zero _)
-      · have hdisj : u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u := by omega
+      · have huLt : u < 2 ^ PadRows.f0 B.plan := by
+          dsimp only [u]
+          change j < 2 ^ (B.plan.bitVars - rs.length - 1) at hj
+          rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add]
+          rw [hlenR] at hj ⊢
+          rwa [show PadRows.f0 B.plan + (wRow - (r + 1)) = B.plan.bitVars - r - 1 by omega]
+        have hdisj : u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u := by omega
         exact (congrArg (mul · _) (pair_zero_of_block (weight B) rs j wRow
-          (by rw [hlenR]; omega) (wDisj u hdisj)).1).trans (zero_mul _)
+          (by rw [hlenR]; omega) (wDisj u huLt hdisj)).1).trans (zero_mul _)
     · let u := j / 2 ^ (wRow - (rs.length + 1))
       by_cases hu : B_rows ≤ u ∧ u < 2 ^ PadRows.f0 B.plan - 2 ^ jBits
       · exact (congrArg (mul _ ·) (pair_zero_of_block (tableBits B.plan z) rs j wRow
           (by rw [hlenR]; omega) (zRowZero u hu.1 hu.2)).2).trans (mul_zero _)
-      · have hdisj : u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u := by omega
+      · have huLt : u < 2 ^ PadRows.f0 B.plan := by
+          dsimp only [u]
+          change j < 2 ^ (B.plan.bitVars - rs.length - 1) at hj
+          rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _), ← Nat.pow_add]
+          rw [hlenR] at hj ⊢
+          rwa [show PadRows.f0 B.plan + (wRow - (r + 1)) = B.plan.bitVars - r - 1 by omega]
+        have hdisj : u < B_rows ∨ 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u := by omega
         exact (congrArg (mul · _) (pair_zero_of_block (weight B) rs j wRow
-          (by rw [hlenR]; omega) (wDisj u hdisj)).2).trans (zero_mul _)
+          (by rw [hlenR]; omega) (wDisj u huLt hdisj)).2).trans (zero_mul _)
   · by_cases h2 : r < top
     · -- Range 2: inside the aligned `2^jBits`-row blocks (`wRow ≤ r < wRow + jBits`).
       let rsMid := (B.point.toList.drop wRow).take (r - wRow)
@@ -712,11 +725,12 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
       have hrsSplit : rs = rsRow ++ rsMid := by
         dsimp only [rs, rsRow, rsMid]
         rw [← List.take_add, show wRow + (r - wRow) = r by omega]
-      have wRowFoldZero (u : Nat) (hu : 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u) :
+      have wRowFoldZero (u : Nat) (huLt : u < 2 ^ PadRows.f0 B.plan)
+          (hu : 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ u) :
           foldAll (weight B) rsRow u = zero := by
         apply fold_blank
         rw [hlenRow]
-        exact wDisj u (Or.inr hu)
+        exact wDisj u huLt (Or.inr hu)
       split <;> simp only [honestPoly, List.getD_eq_getElem?_getD, List.getElem?_cons_zero,
         List.getElem?_cons_succ, Option.getD_some] <;>
         refine sumTo_eq_zero _ fun j hj => ?_
@@ -740,13 +754,17 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
           exact (congrArg (mul _ ·) (pair_zero_of_block (rowFold B z) rsMid j jBits
             (by rw [hlenMid]; omega) hz).1).trans (mul_zero _)
         · have hw0 : ∀ k, k < 2 ^ jBits → foldAll (weight B) rsRow (blk * 2 ^ jBits + k) = zero := by
-            intro k _
+            intro k hk
+            have hblk_eq : blk = 2 ^ (PadRows.f0 B.plan - jBits) - 1 :=
+              Nat.le_antisymm (Nat.le_sub_one_of_lt hblk) (Nat.sub_le_of_le_add (Nat.le_of_not_lt hlast))
             have hge : 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ blk * 2 ^ jBits := by
-              have hblk_eq : blk = 2 ^ (PadRows.f0 B.plan - jBits) - 1 :=
-                Nat.le_antisymm (Nat.le_sub_one_of_lt hblk) (Nat.sub_le_of_le_add (Nat.le_of_not_lt hlast))
               rw [hblk_eq, Nat.sub_mul, Nat.one_mul, ← hpowF0]
               exact Nat.le_refl _
-            exact wRowFoldZero _ (Nat.le_trans hge (Nat.le_add_right _ _))
+            have hltU : blk * 2 ^ jBits + k < 2 ^ PadRows.f0 B.plan := by
+              have hle : (blk + 1) * 2 ^ jBits ≤ 2 ^ PadRows.f0 B.plan := by
+                rw [hpowF0]; exact Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hblk)
+              rw [Nat.add_mul, Nat.one_mul] at hle; omega
+            exact wRowFoldZero _ hltU (Nat.le_trans hge (Nat.le_add_right _ _))
           exact (congrArg (mul · _) (pair_zero_of_block (foldAll (weight B) rsRow) rsMid j jBits
             (by rw [hlenMid]; omega) hw0).1).trans (zero_mul _)
       · change j < 2 ^ (B.plan.bitVars - rs.length - 1) at hj
@@ -769,13 +787,17 @@ theorem bankRow_all_rounds_zero (B : Batch.Inputs) (B_rows jBits : Nat) (z : Tab
           exact (congrArg (mul _ ·) (pair_zero_of_block (rowFold B z) rsMid j jBits
             (by rw [hlenMid]; omega) hz).2).trans (mul_zero _)
         · have hw0 : ∀ k, k < 2 ^ jBits → foldAll (weight B) rsRow (blk * 2 ^ jBits + k) = zero := by
-            intro k _
+            intro k hk
+            have hblk_eq : blk = 2 ^ (PadRows.f0 B.plan - jBits) - 1 :=
+              Nat.le_antisymm (Nat.le_sub_one_of_lt hblk) (Nat.sub_le_of_le_add (Nat.le_of_not_lt hlast))
             have hge : 2 ^ PadRows.f0 B.plan - 2 ^ jBits ≤ blk * 2 ^ jBits := by
-              have hblk_eq : blk = 2 ^ (PadRows.f0 B.plan - jBits) - 1 :=
-                Nat.le_antisymm (Nat.le_sub_one_of_lt hblk) (Nat.sub_le_of_le_add (Nat.le_of_not_lt hlast))
               rw [hblk_eq, Nat.sub_mul, Nat.one_mul, ← hpowF0]
               exact Nat.le_refl _
-            exact wRowFoldZero _ (Nat.le_trans hge (Nat.le_add_right _ _))
+            have hltU : blk * 2 ^ jBits + k < 2 ^ PadRows.f0 B.plan := by
+              have hle : (blk + 1) * 2 ^ jBits ≤ 2 ^ PadRows.f0 B.plan := by
+                rw [hpowF0]; exact Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hblk)
+              rw [Nat.add_mul, Nat.one_mul] at hle; omega
+            exact wRowFoldZero _ hltU (Nat.le_trans hge (Nat.le_add_right _ _))
           exact (congrArg (mul · _) (pair_zero_of_block (foldAll (weight B) rsRow) rsMid j jBits
             (by rw [hlenMid]; omega) hw0).2).trans (zero_mul _)
     · -- Range 3: above `top = wRow + jBits`. Every top block of `z` is zero!

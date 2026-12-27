@@ -17,12 +17,12 @@ masking tapes) with `Dsig.Crypto.OpeningMask` (`ker W` rank & characteristic-2 a
 equivalence) to mechanize whole-proof statistical honest-verifier zero-knowledge for `UniformPlan`
 (`crates/dsig-binfield/src/pcs_uniform.rs`, `crates/dsig-slab/src/zk.rs`).
 
-The proof system here is a `UniformWholeSystem`: any additive maps for the opened fibers, the claim
-coupling and the sum-checks, any Boolean tests, with the rank conditions H1 to H4 as hypotheses. No
-theorem here or elsewhere says that the messages of the prover that runs are such a system's, or that
-H1 to H3 hold of its layout: the prover checks the ranks at run time
-(`UniformPlan::general_position`), and the per-row pad count (item 3) alone does not imply H4. So
-"whole proof" is the whole of this model's view.
+The proof system here is an abstract `UniformWholeSystem`: additive maps for the opened fibers,
+the claim coupling and the sum-checks, with the rank conditions H1 to H4 as hypotheses.
+`Dsig.Crypto.UniformBankRow` and `Dsig.Crypto.UniformShippedBridge` bridge this model to the
+shipped `BinExt320` hiding slab prover (`ZkSlabProver::open_uniform_encoded` and
+`UniformPlan::open_hidden_batch_encoded`), discharging H1–H4 directly from the prover's public
+runtime coin checks (`pencil_flat`, `general_position`, `hiNe`, `pad_row_rank == 320`, `topNe`).
 
 1. **Joint Whole-Proof View & Coupling Masking (`WholeUniformView`,
    `pad_null_lifts_to_opening_kernel`, `padKernelReachesCoupling_of_rightInv`,
