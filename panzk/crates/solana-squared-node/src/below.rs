@@ -89,6 +89,38 @@ impl Word {
     }
 }
 
+/// Gains of a registered program and the one-time account signing the
+/// opposite leg. The signer commits to both accounts in this order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramPorts {
+    pub asset: u64,
+    pub lamports: i64,
+    pub amount: i64,
+    pub payer: Root,
+    pub commitment: Root,
+    pub auth_hex: String,
+}
+
+impl ProgramPorts {
+    fn legs(&self, program: Root) -> Result<(Moves, StepLeg), String> {
+        use panzk_zkvm::solana_squared::step::LIMIT;
+        if self.payer == program || (self.asset == NATIVE && self.amount != 0)
+            || [self.lamports, self.amount].iter().any(|n| n.unsigned_abs() >= LIMIT)
+        {
+            return Err("invalid program custody ports".into());
+        }
+        // The three-output book authenticates gains but has no recipient.
+        if self.lamports < 0 || self.amount < 0 {
+            return Err("a debit needs a transaction-bound program".into());
+        }
+        let moves = Moves { lamports: self.lamports, asset: self.asset, amount: self.amount };
+        let opposite = Moves { lamports: -self.lamports, asset: self.asset, amount: -self.amount };
+        let auth = authority(&self.auth_hex, None)?.0;
+        Ok((moves, StepLeg { key: self.payer, commitment: self.commitment, moves: opposite, auth }))
+    }
+}
+
 /// What is done in a ledger below.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "act", rename_all = "snake_case")]
@@ -107,10 +139,18 @@ pub enum Act {
         exits: Vec<Out>,
         fee: u64,
     },
-    /// A state-only transition already proved in the enclosing settlement.
+    /// A transition already proved in the enclosing settlement.
     /// For a Surface call the terms are all four words of the Mosaic key.
     /// The account pins both those words and the verifier descriptor.
-    Program { account: Root, descriptor: Root, terms: Root, commitment: Root, salt: Root },
+    Program {
+        account: Root,
+        descriptor: Root,
+        terms: Root,
+        commitment: Root,
+        salt: Root,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ports: Option<ProgramPorts>,
+    },
     /// The account goes over to its holder's next one-time key.
     ChangeKey { account: Root, next: Root, auth_hex: String },
     /// A batch of a ledger inside that one.
@@ -191,14 +231,17 @@ impl Next {
             return Err("the place of an address that lamports go down to is taken by another account there".into());
         }
         for (i, a) in acts.iter().enumerate() {
-            if replay && let Act::Program { account, descriptor, terms, commitment, salt } = a {
-                let key = ProvenKey { shapes: vec![*descriptor], terms: *terms, asset: NATIVE };
+            if replay && let Act::Program { account, descriptor, terms, commitment, salt, ports } = a {
+                let pair = ports.as_ref().map(|p| p.legs(*account)).transpose()?;
+                let moves = pair.as_ref().map_or(Moves::default(), |(m, _)| *m);
+                let key = ProvenKey { shapes: vec![*descriptor], terms: *terms, asset: moves.asset };
                 let v = n.batch.ledger().get(account).and_then(Account::as_vk).ok_or("no program account")?;
                 if v.vk != wide(&key.vk()) {
                     return Err("the account is under another program".into());
                 }
-                let leg = StepLeg { key: *account, commitment: *commitment, moves: Moves::default(), auth: panzk_zkvm::solana_squared::step::Auth::Claimed };
-                n.batch.transaction(&Transaction { salt: *salt, legs: vec![leg], ..Transaction::default() }).map_err(why)?;
+                let mut legs = vec![StepLeg { key: *account, commitment: *commitment, moves, auth: panzk_zkvm::solana_squared::step::Auth::Claimed }];
+                legs.extend(pair.map(|(_, payer)| payer));
+                n.batch.transaction(&Transaction { salt: *salt, legs, ..Transaction::default() }).map_err(why)?;
                 continue;
             }
             Self::act(&mut n.batch, &mut n.shown, &mut n.after.below, of, code, a).map_err(|e| format!("act {i} there: {e}"))?;
@@ -264,7 +307,7 @@ impl Next {
 }
 
 impl Settle {
-    /// Make a settlement containing state-only calls, optionally alongside
+    /// Make a settlement containing program calls, optionally alongside
     /// account openings and signed transfers. The caller supplies one
     /// registered program proof per call in order. Only the closed child
     /// travels up, and the parent verifies it under its own tree.
@@ -463,7 +506,7 @@ mod tests {
         let vk = ProvenKey { shapes: vec![descriptor], terms, asset: NATIVE }.vk();
         let account = home_of(&vk, None, &before, 0);
         let open = Act::Open { vk, commitment: before, number: 0 };
-        let call = |descriptor, terms| Act::Program { account, descriptor, terms, commitment, salt: [7; 4] };
+        let call = |descriptor, terms| Act::Program { account, descriptor, terms, commitment, salt: [7; 4], ports: None };
         let kept = Kept::default();
         let replay = |a| Next::build(&of, &code, &kept, &[], &[open.clone(), a], true);
         assert!(Next::of(&of, &code, &kept, &[], &[open.clone(), call(descriptor, terms)]).is_err());
@@ -474,6 +517,40 @@ mod tests {
         assert!(matches!(&n.batch.claims()[0], Claim::Leg { vk: k, commitment: c, moves, .. }
             if *k == vk && *c == commitment && *moves == Moves::default()));
         assert_eq!(n.after.ledger.get(&account).unwrap().as_vk().unwrap().commitment, wide(&commitment));
+    }
+
+    #[test]
+    fn program_gains_are_the_signed_accounts_debits() {
+        use dsig_binfield::BinZkProfile;
+        use panzk_zkvm::solana_squared::{VkAccount, step::{Keys, tx_of}};
+        let of = StepChain { id: [1; 50], profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let code = Code { tree: [2; 4] };
+        let (descriptor, terms, asset, salt) = ([3; 4], [4; 4], 17, [7; 4]);
+        let (account, payer, commitment) = ([5; 4], [6; 4], [8; 4]);
+        let owner = Keys::new([31; 32]);
+        let vk = ProvenKey { shapes: vec![descriptor], terms, asset }.vk();
+        let at = |vk, port| Account::Vk(VkAccount { vk: wide(&vk), floor: None, commitment: wide(&[9; 4]), nonce: 0, port });
+        let ledger = Ledger::genesis(vec![(account, at(vk, vec![])), (payer, at(owner.vk(), vec![(NATIVE, 0), (asset, 11)]))], &[vk, owner.vk()]).unwrap();
+        let kept = Kept { ledger, ..Kept::default() };
+        let entries = [Entry { to: payer, lamports: 30, back: [10; 4] }];
+        let n = Next::of(&of, &code, &kept, &entries, &[]).unwrap();
+        let tx = tx_of(&salt, &[], [account, payer].into_iter());
+        let m = n.batch.leg_digest(&tx, &payer, &commitment, &Moves { lamports: -12, asset, amount: -8 }).unwrap();
+        let auth_hex = hex::encode(owner.sign(0, &m).unwrap().to_bytes());
+        let call = |amount| Act::Program {
+            account, descriptor, terms, commitment, salt,
+            ports: Some(ProgramPorts { asset, lamports: 12, amount, payer, commitment, auth_hex: auth_hex.clone() }),
+        };
+        let replay = |amount| Next::build(&of, &code, &kept, &entries, &[call(amount)], true);
+        let n = replay(8).unwrap();
+        n.batch.run().unwrap();
+        let holds = |a| n.after.ledger.get(&a).unwrap().holds();
+        assert_eq!((net(&holds(account), NATIVE), net(&holds(account), asset)), (12, 8));
+        assert_eq!((net(&holds(payer), NATIVE), net(&holds(payer), asset)), (18, 3));
+        assert!(matches!(n.claims(), [Claim::Leg { moves, .. }] if *moves == Moves { lamports: 12, asset, amount: 8 }));
+        assert!(replay(7).unwrap().batch.run().is_err());
+        assert!(replay(12).is_err());
+        assert!(replay(i64::MIN).is_err());
     }
 
     /// Use the installed market descriptor as a state-only program: the
@@ -504,7 +581,7 @@ mod tests {
         let account = parent.create(code.vk(), None, kept.ledger.root(), 0).unwrap();
         let acts = vec![
             Act::Open { vk, commitment, number: 0 },
-            Act::Program { account: home_of(&vk, None, &commitment, 0), descriptor, terms, commitment, salt: [7; 4] },
+            Act::Program { account: home_of(&vk, None, &commitment, 0), descriptor, terms, commitment, salt: [7; 4], ports: None },
         ];
         let mut s = Settle { account, number: 0, entries: vec![], acts, with: vec![], at: 0, fee: 0, proof_hex: String::new() };
         assert!(s.prove_programs(&of, &code, &kept, &[], || panic!("missing evidence")).is_err());
@@ -524,7 +601,7 @@ mod tests {
         let mut wrong_pre = Settle {
             acts: vec![
                 Act::Open { vk, commitment: bad_pre_com, number: 0 },
-                Act::Program { account: bad_pre_account, descriptor, terms, commitment, salt: [7; 4] },
+                Act::Program { account: bad_pre_account, descriptor, terms, commitment, salt: [7; 4], ports: None },
             ],
             ..s.clone()
         };
