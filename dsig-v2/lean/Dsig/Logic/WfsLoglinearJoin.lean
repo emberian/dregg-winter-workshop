@@ -935,17 +935,18 @@ private structure ScanAcc where
   marks : Array Bool
   visits : Nat
 
-@[inline] private def scanRule (n : Nat) (t f : AtomSet) (k : Nat → Nat)
-    (s : ScanAcc) (r : GroundRule) : ScanAcc :=
-  let h := k r.head
-  let pos := r.pos.foldl (bodyPos n t f k h) bodyInit
-  let body := r.neg.foldl (bodyNeg n t f k h) pos
-  let th := t r.head
-  let good := decide (r.head < n) && body.inside && (!body.holds || th) &&
-    (!f r.head || body.blocked)
-  let mark := if th then body.earlier else body.possible
-  ⟨s.ok && good, if mark then s.marks.setIfInBounds r.head true else s.marks,
-    s.visits + 1 + body.visits⟩
+@[inline] private def scanRule (n : Nat) (t f : AtomSet) (k : Nat → Nat) :
+    ScanAcc → GroundRule → ScanAcc
+  | ⟨ok, marks, visits⟩, r =>
+    let h := k r.head
+    let pos := r.pos.foldl (bodyPos n t f k h) bodyInit
+    let body := r.neg.foldl (bodyNeg n t f k h) pos
+    let th := t r.head
+    let good := decide (r.head < n) && body.inside && (!body.holds || th) &&
+      (!f r.head || body.blocked)
+    let mark := if th then body.earlier else body.possible
+    let marks' := if mark then marks.setIfInBounds r.head true else marks
+    ⟨ok && good, marks', visits + 1 + body.visits⟩
 
 private def finishScan (n : Nat) (f : AtomSet) (k : Nat → Nat) (s : ScanAcc) : Bool × Nat :=
   n.fold (fun a _ (acc : Bool × Nat) =>
@@ -1008,6 +1009,7 @@ private theorem scanRule_eq (n : Nat) (t f : AtomSet) (k : Nat → Nat) (s : Sca
       ⟨s.ok && ruleAdmissible n t f k r,
         if ruleSupports t f k r then s.marks.setIfInBounds r.head true else s.marks,
         s.visits + 1 + (r.pos.length + r.neg.length)⟩ := by
+  cases s
   simp [scanRule, bodyNeg_eq, bodyPos_eq, bodyInit, ruleAdmissible, ruleSupports,
     Bool.and_assoc, Bool.or_assoc, Bool.and_comm, Bool.and_left_comm]
 
