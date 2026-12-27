@@ -204,25 +204,17 @@ pub(crate) fn parse_ticket_place(network: &Value, told: &Value, first: &TicketSl
 /// A node of a network.
 struct Node(Desk, NetworkManifest);
 
-fn listings(state: &Value) -> Result<Vec<Listing>, String> {
+/// What `/bounties` lists: contracts, and the brains that agents pay to have cheaper.
+fn listings(all: &Value) -> Result<Vec<Listing>, String> {
     let mut out = Vec::new();
-    let contracts = state.as_array().or_else(|| state["contracts"].as_array()).ok_or("no bounty listings")?;
-    let brains = state.get("brains").and_then(Value::as_array).into_iter().flatten();
-    for (i, contract) in contracts.iter().chain(brains).enumerate() {
-        match Listing::read(contract) {
+    for (i, one) in all.as_array().ok_or("no bounty listings")?.iter().enumerate() {
+        match Listing::read(one) {
             Ok(Some(l)) => out.push(l),
             Ok(None) => (),
             Err(e) => eprintln!("skipping bounty listing {i}: {e}"),
         }
     }
     Ok(out)
-}
-
-fn discover(get: impl Fn(&str) -> Result<Value, String>) -> Result<Vec<Listing>, String> {
-    match get("/bounties").and_then(|v| listings(&v)) {
-        Ok(found) => Ok(found),
-        Err(_) => listings(&get("/state")?),
-    }
 }
 
 // A queued envelope has no result yet. A failed or missing opening must
@@ -236,7 +228,7 @@ fn opened(receipt: &Value, ticket: u32) -> Result<(), String> {
 
 impl Board for Node {
     fn listings(&self) -> Result<Vec<Listing>, String> {
-        discover(|path| self.0.ask(path, None))
+        listings(&self.0.ask("/bounties", None)?)
     }
 
     fn place(&self, owner: &[u8; 32]) -> Result<Place, String> {
@@ -475,8 +467,7 @@ mod tests {
         });
         let mut invalid = kernel.clone();
         invalid["maxSteps"] = json!("unknown");
-        let state = json!({ "contracts": [{"circuit": "00"}, invalid, kernel] });
-        let mut found = listings(&state).unwrap();
+        let mut found = listings(&json!([{"circuit": "00"}, invalid, kernel])).unwrap();
         assert_eq!(found.len(), 1);
         let live = found.pop().unwrap();
         let mut service = BountyHunterService::new(&hall, [7; 32], 100);
@@ -498,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn hunter_discovers_contracts_and_agent_brains_on_either_board() {
+    fn hunter_reads_contracts_and_agent_brains() {
         let [slbc, slrn] = two_products();
         let contract = json!({
             "kind": "kernel", "address": hex::encode([1; 32]), "slbc": hex::encode(slbc), "slrn": hex::encode(slrn),
@@ -510,19 +501,10 @@ mod tests {
         brain["address"] = json!(hex::encode([2; 32]));
         brain.as_object_mut().unwrap().remove("maxSteps");
         brain.as_object_mut().unwrap().remove("maxNodes");
-        let direct = discover(|path| {
-            assert_eq!(path, "/bounties");
-            Ok(json!([contract, brain]))
-        }).unwrap();
-        let fallback = discover(|path| match path {
-            "/bounties" => Err("no such route".into()),
-            "/state" => Ok(json!({ "contracts": [contract], "brains": [brain] })),
-            _ => unreachable!(),
-        }).unwrap();
-        assert_eq!(direct, fallback);
-        assert_eq!(direct.iter().map(|l| l.address).collect::<Vec<_>>(), [[1; 32], [2; 32]]);
-        assert_eq!(direct[1].max_nodes, u64::MAX);
-        assert!(discover(|_| Err("offline".into())).is_err());
+        let found = listings(&json!([contract, brain])).unwrap();
+        assert_eq!(found.iter().map(|l| l.address).collect::<Vec<_>>(), [[1; 32], [2; 32]]);
+        assert_eq!(found[1].max_nodes, u64::MAX);
+        assert!(listings(&json!({ "contracts": [contract] })).is_err());
     }
 
     #[test]
