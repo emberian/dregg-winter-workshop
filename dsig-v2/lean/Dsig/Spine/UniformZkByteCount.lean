@@ -478,7 +478,7 @@ noncomputable def outsideCount {X : Type} (xs covered : List X) : Nat :=
   (xs.filter fun x => decide (x ∉ covered)).length
 
 open Classical in
-private theorem covered_count {X B : Type} (xs : List X) (nd : xs.Nodup)
+theorem covered_count {X B : Type} (xs : List X) (nd : xs.Nodup)
     (parts : List B) (group : B → List X) (budget : B → Nat) (ok : X → Bool)
     (localBound : ∀ b ∈ parts, ((group b).filter ok).length ≤ budget b) :
     (xs.filter ok).length ≤ outsideCount xs (parts.flatMap group) +
@@ -503,10 +503,43 @@ private theorem covered_count {X B : Type} (xs : List X) (nd : xs.Nodup)
     rw [List.flatMap_cons, List.filter_append, List.length_append, List.map_cons, List.sum_cons]
     exact Nat.add_le_add (localBound b (by simp)) (ih fun x hx => localBound x (by simp [hx]))
 
-private theorem share_mono {n a b : Nat} (hn : 0 < n) (h : a ≤ b) :
+theorem share_mono {n a b : Nat} (hn : 0 < n) (h : a ≤ b) :
     Frac.ofDiv a n ≤ Frac.ofDiv b n := by
   simp only [Frac.ofDiv, dite_eq_left hn, Frac.le_def]
   exact Nat.mul_le_mul_right _ h
+
+/-- Count one comparison class before adding the different classes'
+integer budgets. -/
+theorem Part.count (b : Part) (c : SlabCircuit) (pubIo : Array UInt64)
+    (dest : Destination) (A : Strategy ByteArray)
+    (hRows : c.allAndRows.length ≤ 2 ^ circuitRowVars c)
+    (valid : b.plan.Valid ∧ b.plan.row.shapeOk = true)
+    (capacity : ∀ cs, (b.family.claims cs).length +
+      wordCount (bankClaim (b.family.wc cs)) ≤ Row.maxClaims)
+    (lens : ∀ cs, ∀ cl ∈ b.family.claims cs, cl.1.length = 6 + b.plan.row.shape.wordVars)
+    (bind : b.family.Binds b.bank b.plan b.lowering c (pubIoToBitVecs pubIo) b.members)
+    (wordOk : ∀ cs, wcBad b.plan.row (b.family.claims cs).length (b.family.wc cs) = false)
+    (folds : ∀ m ∈ b.members, m.trueFinal = deployedFold b.plan.row m.wTable)
+    (bf : ∀ cs η α, CWYZ26_AffineBaseFoldSound bin320 b.plan.row.shape
+      (reads b.worlds c pubIo dest A cs η α) (b.members.map BinPcsMember.trueFinal) False)
+    (align : ∀ σ ∈ b.worlds, ∀ v, runAt c pubIo dest A σ = .ok v →
+      v.plan.toUniformPlanSpec = b.plan ∧ BankHolds b.bank v.replay.queries ∧ b.family.Follows v b.bank)
+    (unsat : ¬ ∃ w, c.Sat (pubIoToBitVecs pubIo) w) :
+    (b.worlds.filter fun σ => (runAt c pubIo dest A σ).isOk).length ≤
+      b.budget c pubIo dest A := by
+  apply Nat.le_min.mpr
+  refine ⟨List.length_filter_le _ _, ?_⟩
+  by_cases pos : 0 < b.worlds.length
+  · have hs : 0 < (coinPairs b.worlds (pads b.plan.row)).length := by
+      rw [length_coinPairs]; exact Nat.mul_pos pos (pads_pos _)
+    have h := byte_unsat_le b.worlds pos c pubIo dest A b.plan valid.1 b.lowering
+      b.family b.bank b.members (b.factor c pubIo dest A) valid.2 hRows
+      capacity lens bind wordOk folds bf align
+      ((concentration_le _ hs _ _ _).mp (Nat.le_refl _)) unsat
+    rw [Frac.ofDiv, dite_eq_left pos, Frac.le_def] at h
+    exact (Nat.le_div_iff_mul_le (Frac.pos _)).mpr h
+  · have hz : b.worlds = [] := List.eq_nil_of_length_eq_zero (by omega)
+    simp [hz]
 
 /-- Adaptive families. Count each part with its own normalized experiment
 and charge uncovered permutations in full. Overlap only increases the bound.
@@ -538,22 +571,11 @@ theorem perm_parts_le (c : SlabCircuit) (pubIo : Array UInt64) (dest : Destinati
   have hlocal : ∀ b ∈ parts, (b.worlds.filter fun σ => (runAt c pubIo dest A σ).isOk).length ≤
       b.budget c pubIo dest A := by
     intro b hb
-    apply Nat.le_min.mpr
-    refine ⟨List.length_filter_le _ _, ?_⟩
-    by_cases pos : 0 < b.worlds.length
-    · have hs : 0 < (coinPairs b.worlds (pads b.plan.row)).length := by
-        rw [length_coinPairs]; exact Nat.mul_pos pos (pads_pos _)
-      have h := byte_unsat_le b.worlds pos c pubIo dest A b.plan (valid b hb).1 b.lowering
-        b.family b.bank b.members (b.factor c pubIo dest A) (valid b hb).2 hRows
-        (capacity b hb) (lens b hb) (bind b hb) (wordOk b hb) (folds b hb) (bf b hb) (align b hb)
-        ((concentration_le _ hs _ _ _).mp (Nat.le_refl _)) unsat
-      rw [Frac.ofDiv, dite_eq_left pos, Frac.le_def] at h
-      exact (Nat.le_div_iff_mul_le (Frac.pos _)).mpr h
-    · have hz : b.worlds = [] := List.eq_nil_of_length_eq_zero (by omega)
-      simp [hz]
+    exact b.count c pubIo dest A hRows (valid b hb) (capacity b hb) (lens b hb) (bind b hb)
+      (wordOk b hb) (folds b hb) (bf b hb) (align b hb) unsat
   have cnt := covered_count worlds (nodup_orderings allStates_nodup) parts Part.worlds
     (fun b => b.budget c pubIo dest A) (fun σ => (runAt c pubIo dest A σ).isOk) hlocal
   exact share_mono hw cnt
 
-#assert_std_axioms reweight_honest completion_example perm_parts_le concentration_le perm_unsat_le count_transfer share_transfer padded_transfer runBytes_keccak compare_run byte_unsat_le permFrac_isOk
+#assert_std_axioms Part.count reweight_honest completion_example perm_parts_le concentration_le perm_unsat_le count_transfer share_transfer padded_transfer runBytes_keccak compare_run byte_unsat_le permFrac_isOk
 end Dsig.Spine.UniformZkByteCount
