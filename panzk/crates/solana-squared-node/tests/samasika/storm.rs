@@ -76,6 +76,8 @@ struct Payment {
     stale: bool,
     /// In an envelope. That it was opened does not say that the payment ran.
     sealed: bool,
+    /// A member was asked to list it, and nobody answers for it.
+    listed: bool,
 }
 
 struct Blind {
@@ -86,10 +88,20 @@ struct Blind {
 
 /// Networks whose keys are drawn from a number, so that the same producers win the same slots whenever a seed is run again. A scenario has a copy of the one of its seed: beside a key is what it signed.
 #[derive(Default)]
-pub(super) struct Made([[OnceLock<(GeneratedCluster, tempfile::TempDir)>; 7]; 2]);
+pub(super) struct Made([[OnceLock<(GeneratedCluster, tempfile::TempDir)>; 7]; 4]);
 
 /// Batches that an epoch has numbers for.
 const SEQS: u64 = 96;
+
+/// The same where somebody is away for more batches than anybody keeps, with their proofs or on the clock with turns.
+fn seqs(long: bool) -> u64 {
+    if long { 240 } else { SEQS }
+}
+
+/// Whether a scenario takes longer than any that [`Scenario::draw`] makes.
+fn is_long(of: &Scenario) -> bool {
+    of.storm > 200_000
+}
 
 /// Among how many the keys of slot encryption are shared out.
 fn shares(kind: Kind) -> u32 {
@@ -135,7 +147,7 @@ fn copied(dir: &Path, to: &Path, was: &Path, is: &Path) {
 }
 
 impl Made {
-    fn of(&self, kind: Kind, seed: u64, proved: bool, two_gear: bool) -> GeneratedCluster {
+    fn of(&self, (kind, seed, proved, long): (Kind, u64, bool, bool), two_gear: bool) -> GeneratedCluster {
         let n = match kind {
             Kind::Public => 6,
             Kind::Seats => 4 + seed as usize % 2,
@@ -143,7 +155,7 @@ impl Made {
         };
         let make = || {
             let dir = tempfile::tempdir().unwrap();
-            let mut o = options(kind.stakes(), SEQS, shares(kind), dir.path());
+            let mut o = options(kind.stakes(), seqs(long), shares(kind), dir.path());
             if proved {
                 o.execution = solana_squared_node::config::L1ExecutionKind::in_room(solana_squared_node::cli::ROOM);
                 // The vault's program opens none that takes proofs and has no time after which it is wound out.
@@ -151,7 +163,7 @@ impl Made {
             }
             (generate_cluster_configs(&KeygenOptions { two_gear, drawn: Some([n as u8 + 1; 32]), lease_slots: kind.lease(), ..o }).unwrap(), dir)
         };
-        self.0[usize::from(proved)][n].get_or_init(make).0.clone()
+        self.0[usize::from(proved) + 2 * usize::from(long)][n].get_or_init(make).0.clone()
     }
 }
 
@@ -210,9 +222,13 @@ pub(super) struct Storm<const TWO_GEAR: bool = false> {
     seals: Vec<usize>,
     /// When a quorum of the stake was last up, and the most blocks that anybody had seen locked up to [`FLIES`] after that.
     quorate: u64,
+    /// When the votes that were cast by then are read.
+    flown: u64,
     most: u64,
     /// The batch that is locked and that nobody has opened, and since when, with nothing in the way.
     shut: Option<(u64, u64)>,
+    /// The private orders that were sent, and who sends what again.
+    old: Vec<([u8; 32], MempoolAction)>,
     /// Who is behind what L1 has in the calm, and since when.
     behind: BTreeMap<PeerId, u64>,
 }
@@ -254,7 +270,7 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
     }
 
     fn waits(&self, a: &Asked) -> bool {
-        !self.s.replies.contains_key(&a.id) && self.s.weather.born[&a.to] == a.born
+        !self.s.replies.contains_key(&a.id) && self.s.weather.born[&a.to] == a.born && self.s.nodes[&a.to].is_some()
     }
 
     fn came(&self, asked: &[Asked]) -> Came {
@@ -279,7 +295,7 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
         let slot = if stale { slot.saturating_sub(1 + self.s.below(3)) } else { slot };
         let action = self.s.pay_by(self.node(best), slot, &super::user(user), [0x20 + user as u8; 32], UNIT << number, later);
         let asked = vec![self.ask(to, RpcRequest::SubmitAction { action: action.clone() })];
-        self.paid.push(Payment { user, number, action, asked, stale, sealed: false });
+        self.paid.push(Payment { user, number, action, asked, stale, sealed: false, listed: false });
         self.count(if stale { "stale" } else { "payments" });
     }
 
@@ -308,7 +324,7 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
             let pay = self.s.pay_by(self.node(best), slot, &super::user(user), [0x20 + user as u8; 32], UNIT << number, 0);
             let (_, action) = envelope(&self.s.manifest, &told, &serde_json::to_vec(&pay).unwrap());
             let asked = vec![self.ask(to, RpcRequest::SubmitAction { action: action.clone() })];
-            self.paid.push(Payment { user, number, action, asked, stale: false, sealed: true });
+            self.paid.push(Payment { user, number, action, asked, stale: false, sealed: true, listed: false });
             self.count("envelopes");
         }
     }
@@ -326,16 +342,30 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
     /// Nothing is locked while no quorum of the stake is up.
     fn locks_by_a_quorum(&mut self) {
         let stakes = self.kind.stakes();
-        let up: u64 = (0..).zip(stakes).filter(|(i, _)| self.s.nodes[&PeerId::Committee(*i)].is_some()).map(|s| *s.1).sum();
+        // Whose stake was taken counts for nothing any more, up or down.
+        let l1 = self.s.l1.observe_vault().unwrap();
+        let has = |i: u32| {
+            let key = self.s.manifest.producers.as_ref().unwrap().keys().unwrap()[i as usize];
+            let was = self.bonds.iter().find(|b| b.0 == key).map(|b| b.1);
+            l1.stakers.iter().find(|x| x.key == key).map(|x| x.bonded) == was
+        };
+        let stakes: Vec<u64> = (0..).zip(stakes).map(|(i, s)| if has(i) { *s } else { 0 }).collect();
+        let up_now: u64 = (0..).zip(&stakes).filter(|(i, _)| self.s.nodes[&PeerId::Committee(*i)].is_some()).map(|s| *s.1).sum();
         // Of those that are up now. The one that has the most may be down, or everybody.
         let locked = self.s.live().filter_map(|n| n.1.chain()).map(|k| k.locked()).max().unwrap_or(0);
-        if 3 * up > 2 * stakes.iter().sum::<u64>() {
-            self.quorate = self.s.now;
+        if 3 * up_now > 2 * stakes.iter().sum::<u64>() {
+            (self.quorate, self.flown) = (self.s.now, self.s.votes_fly);
         }
-        if self.s.now <= self.quorate + FLIES {
+        // Those that a quorum cast may be read later, by whoever is slow.
+        if self.s.now <= self.quorate.max(self.flown) + FLIES {
             self.most = self.most.max(locked);
         }
-        assert!(locked <= self.most, "block {} was locked while members with {up} of {} were up, and no more for {} ms", self.most, stakes.iter().sum::<u64>(), self.s.now - self.quorate);
+        if locked > self.most {
+            let who: Vec<_> = self.s.live().filter_map(|n| Some((n.0, n.1.chain()?.locked()))).filter(|n| n.1 > self.most).collect();
+            let up = |p: &PeerId| self.s.weather.born[p];
+            panic!("block {} was locked while members with {up_now} of {} were up, and no more for {} ms: {:?} have it; its lock {:?}, the votes for it {:?}, and the members are up since {:?}", self.most, stakes.iter().sum::<u64>(), self.s.now - self.quorate,
+                who, self.s.locks.get(&self.most), self.s.votes(self.most), (0..stakes.len() as u32).map(|i| up(&PeerId::Committee(i))).collect::<Vec<_>>());
+        }
     }
 
     /// Whoever locks a batch opens it: while a quorum of the stake is up and nothing is in its way, no batch stays locked and shut.
@@ -478,7 +508,8 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
             let lasts = if lasts == 0 { LASTS } else { lasts };
             let (action, _, nullifiers) = self.people[who].0.offer_of(self.s.nodes[&best].as_ref().unwrap(), side, &note, amount, tick, lasts);
             let (intent, until) = (intent_of(&action).unwrap(), self.node(best).head().unwrap().ledger.slot + 1 + lasts);
-            let asked = self.ask(to, RpcRequest::SubmitAction { action });
+            let asked = self.ask(to, RpcRequest::SubmitAction { action: action.clone() });
+            self.old.push((intent, action));
             self.offers.push(Offer { who, sell, intent, note, nullifiers, asked, at: self.s.now, until, over: false, expired: false });
             self.count("private orders");
         }
@@ -619,9 +650,11 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
         if v.seq < n {
             return Some(format!("L1 has {} batches of {n}", v.seq));
         }
-        let waiting = self.paid.iter().flat_map(|p| &p.asked).chain(self.blind.iter().map(|b| &b.asked)).filter(|a| self.waits(a)).count();
-        if waiting > 0 {
-            return Some(format!("{waiting} requests have no answer"));
+        let mut waiting: Vec<String> = self.paid.iter().flat_map(|p| p.asked.iter().map(move |a| (p, a))).filter(|x| self.waits(x.1))
+            .map(|(p, a)| format!("{} {} of user {}, number {}, sent to {:?}", a.id, if p.listed { "listed payment" } else if p.sealed { "envelope" } else { "payment" }, p.user, p.number, a.to)).collect();
+        waiting.extend(self.blind.iter().filter(|b| self.waits(&b.asked)).map(|b| format!("{} a sealed order", b.asked.id)));
+        if !waiting.is_empty() {
+            return Some(format!("{} requests have no answer: {waiting:?}", waiting.len()));
         }
         (!self.s.agree()).then(|| "there is no one chain and state".into())
     }
@@ -673,7 +706,7 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
             assert!(ran.iter().all(|n| mine.iter().any(|p| p.number == *n)), "user {user} never made payments {ran:?}");
             for p in mine {
                 let (came, did) = (self.came(&p.asked), ran.contains(&p.number));
-                let ok = came == Came::Open || (came == Came::Ran) == did || p.sealed && came == Came::Ran;
+                let ok = p.listed || came == Came::Open || (came == Came::Ran) == did || p.sealed && came == Came::Ran;
                 assert!(ok && !(p.stale && did), "payment {} of user {user} {}: {came:?}, stale {}, {:?}", p.number, if did { "ran" } else { "did not run" }, p.stale, p.asked.iter().map(|a| self.s.replies.get(&a.id)).collect::<Vec<_>>());
             }
             let sealed = self.paid.iter().filter(|p| p.user == user && p.sealed && ran.contains(&p.number)).count() as u64;
@@ -690,8 +723,8 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
     type Made = Made;
 
     fn begin(of: &Scenario, made: &Made) -> Self {
-        NEXT.set(Some(made.of(of.kind, of.seed, of.proved, TWO_GEAR)));
-        let mut s = Sim::staked(of.kind.stakes(), SEQS, None, shares(of.kind));
+        NEXT.set(Some(made.of((of.kind, of.seed, of.proved, is_long(of)), TWO_GEAR)));
+        let mut s = Sim::staked(of.kind.stakes(), seqs(is_long(of)), None, shares(of.kind));
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());
         for (p, how) in &of.wrong {
@@ -710,7 +743,7 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
         }
         let v = s.l1.observe_vault().unwrap();
         let people = of.steps.iter().filter_map(|t| if let Step::Rush(n) = t.1 { Some(n as usize) } else { None }).max().unwrap_or(0).max(PEOPLE);
-        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, most: 0, shut: None, behind: BTreeMap::new() }
+        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, flown: 0, most: 0, shut: None, old: vec![], behind: BTreeMap::new() }
     }
 
     fn now(&self) -> u64 {
@@ -733,6 +766,32 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
                     self.paid[n].asked.push(a);
                     self.count("sent again");
                 }
+            }
+            Step::Everything(to) => {
+                let up = |s: &Self, p: PeerId| s.s.nodes[&p].is_some();
+                let Some(to) = to.filter(|p| up(self, *p)).or_else(|| self.someone()) else { return };
+                for n in 0..self.paid.len() {
+                    let a = self.ask(to, RpcRequest::SubmitAction { action: self.paid[n].action.clone() });
+                    self.paid[n].asked.push(a);
+                    self.count("sent again");
+                }
+                let bad = |o: &Offer| o.over && !o.expired && !self.summed.contains_key(&o.intent);
+                let orders: Vec<_> = self.old.iter().filter(|x| self.offers.iter().any(|o| o.intent == x.0 && !bad(o))).map(|x| x.1.clone()).collect();
+                for action in orders {
+                    self.ask(to, RpcRequest::SubmitAction { action });
+                    self.count("private orders sent again");
+                }
+            }
+            Step::Listed { user, member } => {
+                let to = PeerId::Committee((*member % self.kind.stakes().len() as u64) as u32);
+                let user = payer(*user);
+                if self.s.nodes[&to].is_none() { return; }
+                let (Some(number), Some(best)) = (self.number(user), self.best()) else { return };
+                let slot = self.node(best).head().unwrap().ledger.slot + 2;
+                let action = self.s.pay_by(self.node(best), slot, &super::user(user), [0x20 + user as u8; 32], UNIT << number, 0);
+                let asked = vec![self.ask(to, RpcRequest::ListAction { action: action.clone() })];
+                self.paid.push(Payment { user, number, action, asked, stale: false, sealed: false, listed: true });
+                self.count("listed at a member");
             }
             Step::Blind(_) => self.seal(),
             Step::Deposit { user, lamports } => {
@@ -877,6 +936,24 @@ fn envelopes_go_on_without_the_last_member() {
 #[test]
 fn some_that_nobody_has_seen() {
     scenario::drive::<Storm>(Family::Producers, scenario::fresh(Family::Producers, 4));
+}
+
+#[test]
+#[ignore = "a sweep of the harder ones: HARD_SEEDS=<first>..<past the last>"]
+fn hard_lottery() {
+    scenario::drive::<Storm>(Family::Producers, scenario::asked_hard());
+}
+
+#[test]
+#[ignore = "a sweep of the harder ones: HARD_SEEDS=<first>..<past the last>"]
+fn hard_two_gear() {
+    scenario::drive::<Storm<true>>(Family::Producers, scenario::asked_hard());
+}
+
+#[test]
+#[ignore = "a sweep: CHAOS_SEEDS=<first>..<past the last>"]
+fn drawn_two_gear() {
+    scenario::drive::<Storm<true>>(Family::Producers, scenario::asked(Family::Producers));
 }
 
 #[test]

@@ -176,9 +176,29 @@ enum VoteCheck {
     Missing(Vec<Admission>),
 }
 
-fn fetch_admissions(from: PeerId, lacks: &[Admission]) -> Effects {
+pub(super) fn fetch_admissions(from: PeerId, lacks: &[Admission]) -> Effects {
     let ask = |(f, k): &Admission| WireMsg::FetchAdmission { floor_hex: hex::encode(f), circuit_hex: hex::encode(k) };
     lacks.iter().map(ask).flat_map(|m| [send(from, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)]).collect()
+}
+
+/// Run the batch with the public part `p` on `pre` with nothing opened: whether it can be made at all, and whether each order that it sums waits then. What it answers with is the certificates that this
+/// node lacks to say so: a payment may need one that it missed, and it asks for those.
+pub(super) fn check_unopened(env: &mut Env, pre: &DeskState, p: &PublicPart) -> Result<Vec<Admission>, String> {
+    let run = assemble(env, pre, p, &[], false);
+    if run.is_err() && p.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) {
+        let lacks = env.lacks(&pre.admitted)?;
+        if !lacks.is_empty() {
+            checked::none_waits()?;
+            return Ok(lacks);
+        }
+    }
+    let unopened = run?;
+    let waits = |i: &u32| unopened.results.get(*i as usize).is_some_and(|r| r.as_ref().is_ok_and(|v| v["waits"] == true));
+    if let Some(i) = p.flow_items.iter().find(|i| !waits(i)) {
+        return Err(format!("item {i} is summed, and the state before batch {} does not take it as an order that waits", pre.seq));
+    }
+    checked::none_waits()?;
+    Ok(vec![])
 }
 
 /// A block that somebody asks for votes for.
@@ -861,12 +881,12 @@ impl Seat {
         };
         let held = |x: &&Call| ready(x) && above(x);
         let Some(round) = self.calls.iter().filter(held).map(|x| x.round).max() else {
-            // The network may lose a question or its answer.
+            // The network may lose a question or its answer. All are asked, for one alone may have been away as long: this member's own host has a producer. It has a round to hear of what grew.
             if c.now_ms < self.asked_ms + c.retry_ms() || !self.calls.iter().any(|x| old(x) && above(x)) {
                 return Ok(vec![]);
             }
             self.asked_ms = c.now_ms;
-            return Ok(c.ask_chain_of(c.maker(c.now_ms / c.retry_ms()), None).into_iter().collect());
+            return Ok(c.ask_chain(None).map(|m| super::to_all(super::BroadcastTarget::AllProducers, m)).into_iter().collect());
         };
         // A lock is of all the blocks from this number on, and the first of them alone has anything sealed. The chain that a member holds has no block whose batch it has not read
         // ([`Chain::vouch`], [`Chain::of_batch`]), and it has asked for that batch ([`Common::check_bodies`]). Were there one, this member would not vote for it.
@@ -1191,29 +1211,11 @@ impl Seat {
             return Err("this member has no share of the key that the orders are encrypted to".into());
         }
         c.know_draw(seq);
-        let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).cloned();
-        if let Some(pre) = pre.as_deref().filter(|_| !p.flow_items.is_empty()) {
-            return Self::check_unopened(&mut c.env, pre, &p);
-        }
-        checked::none_waits()?;
-        Ok(VoteCheck::Ready)
-    }
-
-    // Only a completed run tells us which orders wait. A payment may need a certificate this member missed.
-    // Ask now so a repeated proposal can pass. Certification only starts after a quorum has voted.
-    fn check_unopened(env: &mut Env, pre: &DeskState, p: &PublicPart) -> Result<VoteCheck, String> {
-        let run = assemble(env, pre, p, &[], false);
-        if run.is_err() && p.items.iter().any(|i| matches!(i.action, MempoolAction::TreasuryPay { .. })) {
-            let lacks = env.lacks(&pre.admitted)?;
-            if !lacks.is_empty() {
-                checked::none_waits()?;
-                return Ok(VoteCheck::Missing(lacks));
-            }
-        }
-        let unopened = run?;
-        let waits = |i: &u32| unopened.results.get(*i as usize).is_some_and(|r| r.as_ref().is_ok_and(|v| v["waits"] == true));
-        if let Some(i) = p.flow_items.iter().find(|i| !waits(i)) {
-            return Err(format!("item {i} is summed, and the state before batch {} does not take it as an order that waits", pre.seq));
+        // A block that is on this member's chain was run before it came there ([`Common::runs`]), or a quorum has prevoted it.
+        let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|g| g.seq == seq)).filter(|_| c.chain.is_none()).cloned();
+        if let Some(pre) = pre.as_deref() {
+            let lacks = check_unopened(&mut c.env, pre, &p)?;
+            return Ok(if lacks.is_empty() { VoteCheck::Ready } else { VoteCheck::Missing(lacks) });
         }
         checked::none_waits()?;
         Ok(VoteCheck::Ready)
@@ -2258,12 +2260,12 @@ mod tests {
 
         // At the assembly step, only a payment needs the missing admission.
         let mut p = PublicPart { slot: 1, ..PublicPart::default() };
-        assert!(matches!(Seat::check_unopened(&mut c.env, pre, &p).unwrap(), VoteCheck::Ready));
+        assert!(check_unopened(&mut c.env, pre, &p).unwrap().is_empty());
         p.items.push(MempoolAction::TreasuryPay {
             address_hex: hex::encode([5; 32]), payouts: vec![(hex::encode([6; 32]), 1)],
             vault_proof_wire_hex: "00".into(), wires: vec![],
         }.into());
-        let VoteCheck::Missing(lacks) = Seat::check_unopened(&mut c.env, pre, &p).unwrap() else { panic!("ready without the certificate") };
+        let lacks = check_unopened(&mut c.env, pre, &p).unwrap();
         let out = fetch_admissions(PeerId::Sequencer, &lacks);
         let asks = |m: &WireMsg| matches!(m, WireMsg::FetchAdmission { floor_hex, circuit_hex }
             if *floor_hex == hex::encode(missing.0) && *circuit_hex == hex::encode(missing.1));
@@ -2471,7 +2473,7 @@ mod tests {
         let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
         let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
-        let options = KeygenOptions { max_seqs: 8, producers: vec![400, 250, 200, 100, 50], seats: 5, slot_len: 1, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let options = KeygenOptions { execution: crate::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, max_seqs: 8, producers: vec![400, 250, 200, 100, 50], seats: 5, slot_len: 1, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
         let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };

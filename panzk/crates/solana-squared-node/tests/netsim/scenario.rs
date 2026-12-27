@@ -151,6 +151,10 @@ pub enum Step {
     },
     /// So many people offer a private order in the same instant, half of them to buy and half to sell.
     Rush(u64),
+    /// (Of [`Scenario::hard`] alone.) Somebody sends the node, or any maker, all that was ever sent to one before: everybody has it, for it is in the batches.
+    Everything(Option<PeerId>),
+    /// (The same.) A payment that is sent to a member, for its list.
+    Listed { user: u64, member: u64 },
     Deposit { user: u64, lamports: u64 },
     /// All of these at once, `after` milliseconds from now, for `ms`.
     Down { who: Vec<PeerId>, torn: bool, after: u64, ms: u64 },
@@ -495,6 +499,103 @@ impl Scenario {
         }
         steps.sort_by_key(|s| s.0);
         Scenario { seed, kind, corrupt, wrong, drift, storm, steps, ends: false, proved: false }
+    }
+
+    /// Rollouts with a member that is late, people who ask for tickets and send envelopes, orders and old messages at each, and somebody who is away for more batches than anybody keeps.
+    pub fn hard(seed: u64) -> Self {
+        let of = |what: &str| Rng(u64::from_le_bytes(blake3::hash(format!("hard {seed} {what}").as_bytes()).as_bytes()[..8].try_into().unwrap()));
+        let r = &mut of("network");
+        let kind = r.one(&[Kind::Public, Kind::Public, Kind::Public, Kind::Producers, Kind::Seats]);
+        let (all, n) = (kind.nodes(), kind.members());
+        let most = r.one(&[0, 1, 20, 200]);
+        let drift = all.iter().map(|p| (*p, r.below(2 * most + 1) as i64 - most as i64)).collect();
+        let wrong = if r.percent(40) { Self::wrong(&mut of("wrong"), kind, 0) } else { vec![] };
+        let far = r.percent(35);
+        let storm = if far { r.between(260_000, 330_000) } else { r.between(40_000, 100_000) };
+        let mut steps: Vec<(u64, Step)> = vec![(0, Step::Reads(r.one(&[0, 0, 4_000, 10_000])))];
+        let makers: Vec<PeerId> = (0..n).map(PeerId::Producer).collect();
+        if r.percent(50) {
+            steps.push((1_000, Step::Slow { who: makers.clone(), by: r.one(&[500, 1_000, 2_000]), ms: storm }));
+        }
+        let user = |r: &mut Rng| r.next() >> 32;
+        let mut away = vec![];
+        if far {
+            let i = r.below(u64::from(n)) as u32;
+            away.push(PeerId::Producer(i));
+            // Its seat too, where the others are a quorum.
+            if r.percent(40) && 3 * kind.stakes()[i as usize] < kind.stakes().iter().sum::<u64>() {
+                away.push(PeerId::Committee(i));
+            }
+            let back = storm - r.between(15_000, 30_000);
+            steps.push((9_000, Step::Down { who: away.clone(), torn: r.percent(50), after: 0, ms: back - 9_000 }));
+            steps.extend((0..100).map(|k| (10_000 + k * (back - 12_000) / 100, Step::Deposit { user: k, lamports: 1_000 })));
+            for k in 0..4 {
+                steps.push((back + 100 + k * r.between(200, 3_000), Step::Everything(Some(away[0]))));
+            }
+        }
+        let every = if far { 60_000 } else { r.between(9_000, 20_000) };
+        let mut at = r.between(4_000, 9_000);
+        while at + 5_000 < storm {
+            let up: Vec<PeerId> = all.iter().copied().filter(|p| !away.contains(p)).collect();
+            let ms = r.between(300, 2_500);
+            match r.below(4) {
+                // One after another, as `rollout` does it.
+                0 => {
+                    let gap = r.between(200, 4_000);
+                    for (k, p) in up.iter().enumerate() {
+                        steps.push((at + k as u64 * gap, Step::Down { who: vec![*p], torn: r.percent(20), after: 0, ms }));
+                    }
+                }
+                // All at once, and some of them later than the others.
+                w => {
+                    let late: Vec<PeerId> = (0..w.min(2)).map(|_| r.one(&up)).collect();
+                    let (b, a): (Vec<_>, Vec<_>) = up.iter().copied().partition(|p| late.contains(p));
+                    steps.push((at, Step::Down { who: a, torn: r.percent(20), after: 0, ms }));
+                    steps.push((at, Step::Down { who: b, torn: r.percent(20), after: 0, ms: ms + r.between(500, 6_000) }));
+                }
+            }
+            let from = at + ms.saturating_sub(300);
+            for u in 0..r.below(5) {
+                steps.push((from + 350 + r.below(3_000), if r.percent(75) { Step::Envelope(u) } else { Step::Ticket(u) }));
+            }
+            if r.percent(60) {
+                let (a, b) = (r.below(4), r.below(4_000));
+                for k in 0..2 {
+                    let lasts = if r.percent(20) { r.between(150, 600) } else { 0 };
+                    steps.push((from + 350 + b + k * r.below(3_000), Step::Order { user: a + k, sell: k == 1, lasts }));
+                }
+            }
+            for _ in 0..r.below(4) {
+                steps.push((from + r.below(6_000), if r.percent(70) { Step::Pay(user(r)) } else { Step::Again(user(r)) }));
+            }
+            if r.percent(50) {
+                steps.push((from + r.below(5_000), Step::Everything(None)));
+            }
+            for _ in 0..r.below(3) {
+                steps.push((at + r.below(ms + 1_500), Step::Listed { user: user(r), member: user(r) }));
+            }
+            at += every + r.below(every);
+        }
+        // And the weather of another storm.
+        if r.percent(40) {
+            let weather = Self::draw(seed, Family::Producers).steps.into_iter().filter(|s| matches!(s.1, Step::Wall { .. } | Step::Net { .. } | Step::L1 { .. } | Step::Behind { .. } | Step::Keeps { .. } | Step::Slow { .. }));
+            steps.extend(weather.filter(|s| match &s.1 {
+                Step::Wall { from, to, .. } => from.iter().chain(to).all(|p| all.contains(p)),
+                Step::Keeps { who, .. } | Step::Slow { who, .. } => who.iter().all(|p| all.contains(p)),
+                Step::Behind { who, .. } => all.contains(who),
+                _ => true,
+            }));
+        }
+        if r.percent(12) {
+            let i = r.below(u64::from(n)) as u32;
+            if 3 * kind.stakes()[i as usize] < kind.stakes().iter().sum::<u64>() && !far && wrong.is_empty() {
+                let when = r.below(storm);
+                steps.extend([PeerId::Committee(i), PeerId::Producer(i)].map(|p| (when, Step::Gone(p))));
+            }
+        }
+        steps.retain(|s| s.0 < storm);
+        steps.sort_by_key(|s| s.0);
+        Scenario { seed, kind, corrupt: 0, wrong, drift, storm, steps, ends: false, proved: false }
     }
 
     /// No more of them than the network bears with those that cheat: one member of four and two of seven, and among stakers less than a third of the stake.
@@ -944,6 +1045,16 @@ pub fn asked(family: Family) -> Vec<Scenario> {
     (a.parse().unwrap()..b.parse().unwrap()).map(|seed| Scenario::draw(seed, family)).collect()
 }
 
+/// `HARD_SEEDS=1000..3000`.
+pub fn asked_hard() -> Vec<Scenario> {
+    if ["CHAOS_SEED", "CHAOS_SCENARIO"].iter().any(|v| std::env::var_os(v).is_some()) {
+        return vec![];
+    }
+    let s = std::env::var("HARD_SEEDS").expect("HARD_SEEDS=<first>..<past the last>");
+    let (a, b) = s.split_once("..").expect("HARD_SEEDS=<first>..<past the last>");
+    (a.parse().unwrap()..b.parse().unwrap()).map(Scenario::hard).collect()
+}
+
 /// A seed gives the same scenario every time, and a night of them has everything there is to draw, some storms with hardly anything in them and some where everybody goes down at once.
 #[test]
 fn every_kind_of_step_is_drawn() {
@@ -966,7 +1077,7 @@ fn every_kind_of_step_is_drawn() {
             }
         };
     }
-    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Rush, Deposit, Down, Wall, Slow, Net, L1, Behind, Keeps, Reads; Gone, Dies, Rival; Ticket);
+    coverage!(Pay, Stale, Again, Trade, Blind, Envelope, Order, Rush, Deposit, Down, Wall, Slow, Net, L1, Behind, Keeps, Reads; Gone, Dies, Rival; Ticket, Everything, Listed);
 
     for family in [Family::Committee, Family::Producers] {
         let all: Vec<Scenario> = (0..2_000).map(|n| Scenario::draw(n, family)).collect();

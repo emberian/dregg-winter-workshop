@@ -968,6 +968,8 @@ pub(super) struct Sequencer {
     /// What a test has spoil a batch.
     #[cfg(test)]
     spoils: Option<fn(&PublicPart) -> bool>,
+    #[cfg(debug_assertions)]
+    pub(super) bends: Option<fn(&mut PublicPart)>,
     /// What a test has spoil only member replay after `assemble(..., true)` and `provable` pass.
     #[cfg(test)]
     spoils_replay: Option<fn(&PublicPart) -> bool>,
@@ -1248,6 +1250,8 @@ impl Sequencer {
             takes_in: None,
             #[cfg(test)]
             spoils: None,
+            #[cfg(debug_assertions)]
+            bends: None,
             #[cfg(test)]
             spoils_replay: None,
             made: None,
@@ -2793,6 +2797,12 @@ impl Sequencer {
         let d = self.draft.as_ref().ok_or("no draft")?;
         let (items, entries) = (d.items().len(), d.deposits());
         let made = self.rehearse(c, &public);
+        #[cfg(debug_assertions)]
+        let public = self.bends.map_or(public.clone(), |how| {
+            let mut p = public.clone();
+            how(&mut p);
+            p
+        });
         let shows = self.keys_with(c, &public)?;
         let public = public.to_bytes();
         let digest = match made {

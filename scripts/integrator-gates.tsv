@@ -797,6 +797,10 @@ ssq-follow	solana-squared-node	lib	-	note_history::	light	-	-
 ssq-follow-delta	solana-squared-node	lib	-	note_history::tests::verified_prefix_replays_only_the_delta_until_restart_or_failure	light	-	--exact
 ssq-follow	solana-squared-node	test:multi_node_e2e	-	follow::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	the_chain_goes_on_past	light	-	--nocapture
+ssq-node	solana-squared-node	test:samasika_consensus	-	away::	heavy	GATE_GB=8	--nocapture --test-threads=1
+ssq-node	solana-squared-node	test:samasika_consensus	-	breaks::	heavy	GATE_GB=8	--nocapture --test-threads=1
+scenarios	solana-squared-node	test:samasika_consensus	-	storm::hard_two_gear	heavy	HARD_SEEDS=0..8 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
+scenarios	solana-squared-node	test:samasika_consensus	-	storm::hard_lottery	heavy	HARD_SEEDS=0..8 CHAOS_THREADS=2 DSIG_THREADS=2 GATE_GB=12	--ignored --exact --nocapture --test-threads=1
 custody-epochs	solana-squared-node	lib	-	unified_three_epoch_custody_rotation	light	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	test:samasika_consensus	-	the_stakes_turn_while	light	-	--nocapture
 ssq-standing	solana-squared-node	test:multi_node_e2e	-	producers::one_command_starts	heavy	-	--nocapture --test-threads=1

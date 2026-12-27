@@ -59,6 +59,8 @@ mod storm;
 mod fast_clock;
 #[path = "samasika/two_gear.rs"]
 mod two_gear;
+#[path = "samasika/breaks.rs"]
+mod breaks;
 #[path = "samasika/away.rs"]
 mod away;
 
@@ -190,6 +192,10 @@ struct Sim {
     hands: BTreeMap<PeerId, scenario::Hands>,
     /// Who signed two blocks of a slot or two statements of a number when nothing was lost, so that whoever watches has both.
     signed_two: BTreeSet<[u8; 32]>,
+    /// When the last vote that was sent is read.
+    votes_fly: u64,
+    /// A producer that breaks the rules, and what it does to its batches.
+    bends: Option<(PeerId, fn(&mut solana_squared_node::book::PublicPart))>,
 }
 
 impl Sim {
@@ -251,7 +257,7 @@ impl Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
-            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
+            delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), votes_fly: 0, bends: None,
         };
         let t = Instant::now();
         let n = stakes.len() as u32;
@@ -278,8 +284,11 @@ impl Sim {
             std::fs::copy(&own, &there).unwrap();
             *own = there;
         }
-        let node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
+        let mut node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
+        if let Some((_, how)) = self.bends.filter(|b| b.0 == p) {
+            node.bends_its_batches(how);
+        }
         self.nodes.insert(p, Some(node));
         self.weather.starts(p, self.now);
         let l1 = self.seen(p);
@@ -424,6 +433,9 @@ impl Sim {
         for _ in 0..1 + u64::from(self.below(100) < self.twice) {
             let reaches = self.now + self.weather.slowness(to) + self.fixed_link_ms.unwrap_or_else(|| 1 + self.below(self.delay.unwrap_or(20 + 4 * self.lost)));
             let when = self.weather.read((from, to), reaches, &msg, body.len());
+            if matches!(msg, WireMsg::CastVote { .. }) {
+                self.votes_fly = self.votes_fly.max(when);
+            }
             self.at(when, Event::Packet { from, to, msg: msg.clone() });
         }
     }

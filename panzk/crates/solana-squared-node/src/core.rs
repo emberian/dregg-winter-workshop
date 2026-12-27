@@ -598,7 +598,8 @@ struct Needs {
 /// ([`Common::reads_by`]), or after a while.
 enum Reading {
     Good(Needs),
-    Not { by: (u64, usize, u64), ms: u64 },
+    /// `times`: how often it was tried, each time after a longer while.
+    Not { by: (u64, usize, u64), ms: u64, times: u32 },
 }
 
 
@@ -688,6 +689,8 @@ struct Common {
     shelf: Option<Shelf>,
     /// The states before batches, by number, in a member and a light client: those after the views, and the one after a batch that this member signed and has not seen certified.
     before: BTreeMap<u64, Arc<DeskState>>,
+    /// The state from which a producer makes its next batch. It has opened the one before, and nobody needs to have certified that yet.
+    ahead: Option<Arc<DeskState>>,
     /// Those that a node which follows the ledger has on its disk, and whether it asked for a whole one.
     states: Option<States>,
     wants_whole: Option<u64>,
@@ -1355,10 +1358,15 @@ impl Common {
         for b in &doubts {
             let root = b.header.root();
             let by = self.reads_by();
-            let again = match self.read.get(&root) {
-                Some(Reading::Good(_)) => false,
-                Some(Reading::Not { by: was, ms }) if *was == by && self.now_ms < ms + self.retry_ms() => continue,
-                _ => true,
+            let (again, times) = match self.read.get(&root) {
+                Some(Reading::Good(_)) => (false, 0),
+                Some(Reading::Not { by: was, ms, times }) if *was == by => {
+                    if self.now_ms < ms + (self.retry_ms() << (*times).min(6)) {
+                        continue;
+                    }
+                    (true, times + 1)
+                }
+                _ => (true, 0),
             };
             if again {
                 let Some(body) = self.bodies.as_ref().and_then(|all| all.get(&b.batch)) else {
@@ -1368,12 +1376,28 @@ impl Common {
                 let of = self.reading(b, &body);
                 drop(body);
                 self.reads += 1;
-                self.read.insert(root, of.map_or(Reading::Not { by, ms: self.now_ms }, Reading::Good));
+                self.read.insert(root, of.map_or(Reading::Not { by, ms: self.now_ms, times }, Reading::Good));
             }
             // What this node cannot say yet, since it is behind L1, it says when it looks again.
             let good = matches!(self.read.get(&root), Some(Reading::Good(n)) if self.on_l1(b.seq, n).is_ok());
-            if let Some(k) = self.chain.as_mut().filter(|_| good) {
-                k.vouch(&root);
+            if !good {
+                continue;
+            }
+            let not = Reading::Not { by, ms: self.now_ms, times };
+            match self.runs(b) {
+                Ok(Some(lacks)) if lacks.is_empty() => self.chain.iter_mut().for_each(|k| k.vouch(&root)),
+                Ok(Some(lacks)) => {
+                    self.read.insert(root, not);
+                    out.extend(committee::fetch_admissions(from.unwrap_or(self.maker(self.now_ms / self.retry_ms())), &lacks));
+                }
+                // It says so when it has that state.
+                Ok(None) => {}
+                Err(e) => {
+                    self.read.insert(root, not);
+                    if times == 0 {
+                        out.push(alert("block_not_taken", format!("the block of number {} in slot {} is on no chain of this node: {e}", b.seq, b.slot())));
+                    }
+                }
             }
         }
         let l1 = self.l1_slot;
@@ -1382,6 +1406,22 @@ impl Common {
             let _ = k.choose(l1);
         }
         out
+    }
+
+    /// The state before batch `seq`, where this node has it.
+    fn state_before(&self, seq: u64) -> Option<Arc<DeskState>> {
+        let first = || Some(&self.genesis).filter(|g| g.seq == seq);
+        self.before.get(&seq).or_else(first).or(self.ahead.as_ref().filter(|s| s.seq == seq)).cloned()
+    }
+
+    /// Run the batch of the block `b` on the state before it, with all that it has sealed still shut. All that is locked goes on from it, so one that no node could open or prove would be the last: its
+    /// lock comes only if a quorum's members had run it, and until then nobody who keeps to the rules has it on its chain or builds on it. The state is everybody's, and so is what comes of this. What it
+    /// lacks of the certificates that payments go by; `None`: this node has not the state yet.
+    fn runs(&mut self, b: &Block) -> Result<Option<Vec<crate::book::Admission>>, String> {
+        let Some(pre) = self.state_before(b.seq) else { return Ok(None) };
+        let public = self.bodies.as_ref().and_then(|all| all.get(&b.batch)).map(|x| PublicPart::from_bytes(&x.public)).ok_or("its batch is not here")??;
+        self.know_draw(b.seq);
+        committee::check_unopened(&mut self.env, &pre, &public).map(Some)
     }
 
     /// What the reading of a batch goes by besides the batch, and that may be another later: the newest state, the tickets, and the committee's epoch.
@@ -2295,6 +2335,7 @@ impl NodeCore {
             views: BTreeMap::new(),
             shelf: matches!(cfg.role, RoleKind::Committee | RoleKind::LightClient).then(|| Shelf::open(cfg.wal_dir.join("batches"))).transpose()?,
             before: BTreeMap::new(),
+            ahead: None,
             states: (!matches!(cfg.role, RoleKind::Prover | RoleKind::Watchtower)).then(|| States::open(cfg.wal_dir.join("states"))).transpose()?,
             wants_whole: None,
             until: 0,
@@ -2342,6 +2383,15 @@ impl NodeCore {
     /// Have proofs checked beside this state machine, by whoever carries out [`NodeEffect::Check`]. Otherwise it checks them itself.
     pub fn check_beside(&mut self) {
         self.common.beside = true;
+    }
+
+    /// A producer that breaks the rules, for tests: `how` changes the public part of each batch that it makes, after the batch was found to be good.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub fn bends_its_batches(&mut self, how: fn(&mut PublicPart)) {
+        if let Role::Sequencer(s) = &mut self.of {
+            s.bends = Some(how);
+        }
     }
 
     /// The studio book of the last certified state, shared via `Arc` with zero canvas serialization.
@@ -2411,6 +2461,12 @@ impl NodeCore {
 
     fn step(&mut self, input: NodeIn) -> Result<Vec<NodeEffect>, String> {
         let (c, wal) = (&mut self.common, &mut self.wal);
+        if let Role::Sequencer(s) = &self.of
+            && c.chain.is_some()
+            && c.ahead.as_ref().is_none_or(|a| a.seq != s.head().seq)
+        {
+            c.ahead = Some(Arc::new(s.head().clone()));
+        }
         c.weigh();
         match input {
             NodeIn::Tick { now_ms, l1_slot } => {

@@ -890,7 +890,7 @@ impl World for Storm {
                 self.count("deposits");
             }
             Step::Down { who, torn, after, ms } => self.go_down(who, *torn, *after, *ms),
-            Step::Ticket(_) => unreachable!("a step of the producers' scenarios"),
+            Step::Ticket(_) | Step::Everything(_) | Step::Listed { .. } => unreachable!("a step of the producers' scenarios"),
             Step::Gone(p) => {
                 self.s.leaves.insert(*p);
                 self.count("a prover gone for good");
