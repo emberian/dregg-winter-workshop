@@ -311,8 +311,7 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
     }
     let shown = taken_in(&a.proofs).collect::<Vec<_>>();
     let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).unwrap();
-    span.holds().unwrap();
-    assert!(span.claims.is_empty());
+    crate::core::check_venue_root(&a.tape, &span);
     assert_eq!((span.statement().pre_root, span.statement().settled_root), (a.tape.pre, a.tape.post));
 }
 
@@ -562,8 +561,7 @@ fn funded_root_payments_and_certificate_close_as_one_group() {
     let inside = taken_in(&proofs).collect::<Vec<_>>();
     assert!(crate::core::prove_span(&changed, crate::core::SPAN_ROOM, &inside, false).is_err());
     let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &inside, false).unwrap();
-    span.holds().unwrap();
-    assert!(span.claims.is_empty());
+    crate::core::check_venue_root(&a.tape, &span);
     let replay = t.batch(&[], vec![action(&signatures)], &[]);
     assert!(replay.results[0].is_err() && replay.batch.claims().is_empty());
 }

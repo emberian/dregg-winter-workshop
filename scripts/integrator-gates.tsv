@@ -1235,7 +1235,7 @@ venues-private-orders	solana-squared-node	lib	-	core::sequencer::tests::producer
 k1-venues-replay	solana-squared-node	lib	-	book::tests::venues_replay::private_orders_beside_venue_trades_are_made_again_and_settle	heavy	GATE_GB=16 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--exact --nocapture
 settlers-purse	solana-squared-node	lib	-	private_lane:: a_demo_leaves_a_settler a_settler_without_the_rent_is_told_at_once	light	-	--nocapture
 venue-flow-crossing-node	solana-squared-node	lib	-	a_batchs_residual_crosses_with_a_self_funding_venue	heavy	-	-
-closed-by-proofs	solana-squared-node	lib	-	book::tests::proved_tests::	light	-	--nocapture
+closed-by-proofs	solana-squared-node	lib	-	book::tests::proved_tests::	heavy	GATE_GB=26	--test-threads=1 --nocapture
 closed-by-proofs-vault	solana-squared-node	lib	-	book::tests::proved_vault::	heavy	GATE_GB=24 SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 ssq-escape-accounts	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	-	light	-	--nocapture
 ssq-prop-ledger	solana-squared-node	lib	-	ledger_properties::	light	-	-

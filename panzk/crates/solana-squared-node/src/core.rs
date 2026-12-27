@@ -2926,6 +2926,23 @@ pub(crate) fn tree_keys() -> Result<Arc<fold::Keys>, String> {
     Ok(read.insert(Arc::new(fold::Keys::read(&sem_vm_dir()?.join("verifier"))?)).clone())
 }
 
+/// A venue is closed only when a root under the deployed keys can take
+/// the span with no residual claims. Exercise the proof L1 actually takes.
+#[cfg(test)]
+pub(crate) fn check_venue_root(tape: &ProvingTape, span: &fold::Child) {
+    span.holds().unwrap();
+    assert!(span.claims.is_empty());
+    let keys = tree_keys().unwrap();
+    let mut root = root_book().unwrap().prove_l1(
+        &tape.inst, &keys, span, Opening1::EVERYDAY, [57; 32],
+    ).unwrap();
+    root.verify().unwrap();
+    assert_eq!((root.statement.pre_root, root.statement.settled_root), (tape.pre, tape.post));
+    assert_eq!(root.statement.outs[1..5], [0; 4]);
+    root.statement.settled_root[0] ^= 1;
+    assert!(root.verify().is_err(), "a different final ledger must invalidate the L1 proof");
+}
+
 /// The root's program.
 fn root_book() -> Result<&'static fold::FoldBook, String> {
     static READ: Mutex<Option<&'static fold::FoldBook>> = Mutex::new(None);
