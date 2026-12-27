@@ -260,23 +260,24 @@ pub enum Commands {
         #[arg(long)]
         key_file: PathBuf,
     },
-    /// Run one of the two relays between wallets and a node. The first sees the wallet's address, the second the node's, and neither the request.
-    /// Whoever runs both sees who asks which node, so two operators run them.
+    /// Run a relay. Set SSQ_COMPACT_RELAY to the station TOML for a paid three-hop circuit.
+    /// Without it this serves the two-hop stream protocol. Use independent operators.
     OnionRelay {
         /// The relay's own key, as `onion-key` makes it.
         #[arg(long)]
         key_file: PathBuf,
         #[arg(long)]
         bind_addr: String,
-        /// Where it may pass streams on to, as HOST:PORT: the second relay for the first, the node's `onion_bind_addr` for the second.
+        /// Destination in HOST:PORT form. A compact relay takes exactly one next address.
+        /// The last hop forwards to the node's `onion_bind_addr`.
         #[arg(long, required = true)]
         next: Vec<String>,
         /// The public key of a first relay. With one or more this is a second relay, and takes streams from those alone.
         #[arg(long)]
         ingress_key: Vec<String>,
     },
-    /// Serve a node's HTTP on this machine and ask the node through two relays (`onion-relay`): the node does not learn who asks, nor the
-    /// relays what.
+    /// Serve a node's HTTP locally. Set SSQ_COMPACT_ROUTE to the middle key and credential
+    /// configuration for three paid hops. Without it the gateway uses the two-hop stream.
     OnionGateway {
         /// The network's manifest, which names its relays and who vouches for each: a file, or the network's address. Whoever asks that address shows it theirs this once.
         #[arg(long, required_unless_present = "route")]
@@ -851,6 +852,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
             let key = crate::onion::load_key(&key_file)?;
             let public = crate::onion::public_hex(&key.public);
             let listener = std::net::TcpListener::bind(&bind_addr).map_err(|e| format!("{bind_addr}: {e}"))?;
+            if let Some(station) = std::env::var_os("SSQ_COMPACT_RELAY") {
+                return crate::onion::compact::run(std::path::Path::new(&station), key, listener, &next);
+            }
             let relay = crate::onion::spawn_relay(key, listener, next, &ingress_key)?;
             eprintln!("the {} relay on {}, key {public}", if ingress_key.is_empty() { "first" } else { "second" }, relay.local_addr());
             loop {

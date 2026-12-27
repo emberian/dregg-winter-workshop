@@ -293,6 +293,9 @@ fn canonical_base_market_and_robinhood_finality() {
 #[path = "multi_node/cash.rs"]
 mod cash;
 
+#[path = "multi_node/private_sync.rs"]
+mod private_sync;
+
 #[path = "multi_node/keyless.rs"]
 mod keyless;
 

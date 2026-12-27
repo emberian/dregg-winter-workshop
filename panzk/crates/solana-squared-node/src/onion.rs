@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Requests of wallets through two relays, so that the node does not learn a wallet's address and the relays do not learn what it asks.
+//! With SSQ_COMPACT_ROUTE, three paid DRGHOR03 hops with dual-MAC replies (see compact).
+//! Legacy requests of wallets through two relays, so that the node does not learn a wallet's address and the relays do not learn what it asks.
 //!
 //! ```text
 //! wallet ──▶ gateway ──▶ ingress relay ──▶ egress relay ──▶ node's onion listener
@@ -55,6 +56,9 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::config::NetworkManifest;
 use crate::net::{ANSWER_TIMEOUT, MAX_BODY, Server, refuse, reply, set};
+
+#[path = "onion_compact.rs"]
+pub(crate) mod compact;
 
 #[path = "onion_slots.rs"]
 mod slots;
@@ -157,7 +161,9 @@ impl OnionRequest {
         };
         let len = u16::from_le_bytes(r.array()?) as usize;
         let target = std::str::from_utf8(r.take(len)?).ok()?.to_string();
-        Some((unix_s, OnionRequest { post, target, body: r.body()?.to_vec() }))
+        let body = r.body()?.to_vec();
+        if r.0.iter().any(|&x| x != 0) { return None; }
+        Some((unix_s, OnionRequest { post, target, body }))
     }
 }
 
@@ -320,6 +326,7 @@ impl OnionRoute {
 
 /// Asks a node through its relays, a new stream for each request.
 pub struct OnionClient {
+    compact: Option<compact::Route>,
     route: OnionRoute,
     anchor: Option<dsig_solana_wire::bridge_vault::Handoff>,
     slots: Option<slots::Pins>,
@@ -337,7 +344,7 @@ impl OnionClient {
         if keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] {
             return Err("the relays and node need three different keys".into());
         }
-        Ok(OnionClient { ingress, egress, node, route, anchor: None, slots: None })
+        Ok(OnionClient { compact: compact::Route::load()?, ingress, egress, node, route, anchor: None, slots: None })
     }
 
     /// With a network file, the CLI gateway checks the read quorum locally too.
@@ -360,6 +367,31 @@ impl OnionClient {
 
     /// Ask, and wait for the status and body of the answer. After an error the request may still have been carried out. Blocks.
     pub fn call(&self, req: &OnionRequest) -> Result<(u16, Vec<u8>), String> {
+        let (status, body) = match &self.compact {
+            Some(route) => route.call(self, req)?,
+            None => self.stream(req)?,
+        };
+        if status == 200 && !req.post && req.target.split('?').next() == Some("/v1/oblivious/l1-snapshot")
+            && let Some(anchor) = &self.anchor
+        {
+            let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+            crate::journey::verify_snapshot(anchor, &v["ok"])?;
+            if let Some(slots) = &self.slots {
+                slots.check(&anchor.instance, &v["ok"])?;
+            }
+        }
+        if status == 200 && !req.post && req.target == "/network" && let Some(route) = &self.compact {
+            let mut v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+            if let Some(ok) = v.get_mut("ok").and_then(|v| v.as_object_mut()) {
+                ok.remove("syncMirrors");
+                if !route.sync_mirrors.is_empty() { ok.insert("syncMirrors".into(), serde_json::json!(route.sync_mirrors)); }
+            }
+            return Ok((status, v.to_string().into_bytes()));
+        }
+        Ok((status, body))
+    }
+
+    fn stream(&self, req: &OnionRequest) -> Result<(u16, Vec<u8>), String> {
         let (capsule, key) = encapsulate_worker_session_key(&self.node, 0).map_err(|e| format!("the node's key: {e}"))?;
         let sealed = seal_worker_payload(&key, ASKED, 0, &req.encode(now())?).map_err(|e| e.to_string())?;
         let mut wire = Vec::with_capacity(MAGIC.len() + SETUP_CAPSULE_LEN + 4 + sealed.len());
@@ -393,15 +425,6 @@ impl OnionClient {
         let mut r = Fields(&plain);
         let read = r.array().map(u16::from_le_bytes).zip(r.body());
         let (status, body) = read.ok_or("an answer that cannot be read")?;
-        if status == 200 && !req.post && req.target.split('?').next() == Some("/v1/oblivious/l1-snapshot")
-            && let Some(anchor) = &self.anchor
-        {
-            let v: serde_json::Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-            crate::journey::verify_snapshot(anchor, &v["ok"])?;
-            if let Some(slots) = &self.slots {
-                slots.check(&anchor.instance, &v["ok"])?;
-            }
-        }
         Ok((status, body.to_vec()))
     }
 }
@@ -442,9 +465,13 @@ struct Listener {
 impl Listener {
     /// Answer the one request of a connection. A request that does not open gets no answer: there is no key to seal one under.
     async fn serve(&self, mut conn: TcpStream) -> Option<()> {
+        let mut protocol = [0; 8];
+        tokio::time::timeout(READ_TIMEOUT, conn.read_exact(&mut protocol)).await.ok()?.ok()?;
+        if &protocol == compact::MAGIC { return self.compact(conn).await; }
         let read = async {
             let mut head = [0u8; 8 + SETUP_CAPSULE_LEN + 4];
-            conn.read_exact(&mut head).await.ok()?;
+            head[..8].copy_from_slice(&protocol);
+            conn.read_exact(&mut head[8..]).await.ok()?;
             let mut r = Fields(&head);
             if r.array::<8>()? != *MAGIC {
                 return None;
@@ -543,7 +570,12 @@ async fn pass_on(client: Arc<OnionClient>, req: Request<Incoming>) -> hyper::Res
     let target = req.uri().path_and_query().map_or("/", |t| t.as_str()).to_string();
     // What this is, which the node cannot say.
     if target == "/relays" {
-        return reply(StatusCode::OK, br#"{"ok":{"relays":2}}"#.to_vec(), true);
+        let path = if client.compact.is_some() {
+            serde_json::json!({"ok":{"relays":3,"worker":hex::encode(client.node.ek_hash())}})
+        } else {
+            serde_json::json!({"ok":{"relays":2}})
+        };
+        return reply(StatusCode::OK, path.to_string().into_bytes(), true);
     }
     let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(b) => b.to_bytes().to_vec(),

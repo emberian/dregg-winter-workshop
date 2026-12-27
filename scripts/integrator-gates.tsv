@@ -1060,6 +1060,9 @@ bounty-contract	panzk-zkvm	lib	-	bounty_hunter_shift_batch bounty_hunter_compact
 bounty-contract	solana-squared-node	test:all_protocol_journeys	-	hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1
 ssq-journeys-directory	solana-squared-node	test:all_protocol_journeys	-	directory::multi_seat_directory_graduation_and_recovery directory::vault_node_multipart_registration_and_duplicate_receipt	heavy	GATE_GB=36	--nocapture --test-threads=1
 ssq-journeys-agent	solana-squared-node	test:all_protocol_journeys	-	keyless::two_assets_and_a_soonvar_in_one_episode	light	-	--nocapture
+ssq-note-sync	solana-squared-node	test:all_protocol_journeys	-	private_sync::certified_read_and_renew_over_three_relays	heavy	GATE_GB=36	--nocapture --test-threads=1 --exact
+ssq-note-sync	solana-squared-node	lib	-	onion::compact::tests::pages_cover_an_archive_but_never_repeat_a_spend	light	-	--exact
+ssq-note-sync	solana-squared-node	lib	-	onion::compact::tests::fresh_phone_recovers_and_sends_a_proved_renewal	heavy	GATE_GB=36	--nocapture --exact
 ssq-journeys-cash	solana-squared-node	test:all_protocol_journeys	-	cash::shield_split_discover_and_exit_to_native_sol cash::leased_payment_funds_a_dark_flow_crossing	heavy	GATE_GB=36	--nocapture --test-threads=1
 ssq-journeys-venues	solana-squared-node	test:all_protocol_journeys	-	venues::spline_dealer_quote_and_bearer_inventory venues::ladder_post_sweep_and_signed_tap venues::lp_gauge_burn_after_a_fee_paying_trade venues::two_market_margin_pays_claimant_and_refunds_owner	heavy	GATE_GB=36	--nocapture --test-threads=1
 ssq-journeys-finality	solana-squared-node	test:all_protocol_journeys	-	canonical_base_market_and_robinhood_finality	heavy	GATE_GB=36	--nocapture --test-threads=1
