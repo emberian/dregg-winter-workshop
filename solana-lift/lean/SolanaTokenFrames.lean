@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Ran.TokenReplay
+import SolanaLift.Ran.CustodyExample
 import SolanaLift.Vault.Emitted
 import SolanaLift.Cpi.MappedFee
 import Svm.Harness.PToken
@@ -10,6 +11,8 @@ solana-lift/lean. The optional second image is from trjitt/corpus/mainnet.
 The caller uses the vault's walk, account metas, C ABI and token helpers.
 The two initialized accounts receive transfers, then the source burns
 tokens and changes its close and account authorities.
+The emitted custody vault also takes both deposits and settles a supplied
+receipt on both layouts. The replay check runs on its copied-buffer courses.
 -/
 
 namespace TokenFrames
@@ -120,6 +123,9 @@ def test (file digest : String) (program : Pubkey) : IO Unit := do
     match run elf program mapped with
     | .error msg => throw (IO.userError s!"{label} {msg}")
     | .ok cu => IO.println s!"{label} tags=[1,18,3,12,8,6,6] CU={cu} wrong-decimals rejected"
+  match CustodyExample.exercise elf program with
+  | .error msg => throw (IO.userError s!"{file} vault_node.so {msg}")
+  | .ok tags => IO.println s!"{file} vault_node.so both layouts, deposit tags={repr tags}, batch 1, cursor 2, reserve 34, replay rejected"
 
 end TokenFrames
 
