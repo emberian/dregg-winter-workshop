@@ -457,8 +457,19 @@ class Candidate(unittest.TestCase):
         self.assertIn('omit tests::survey (ignored, and no gate asks for it)', notes)
 
     def test_lakefile_is_read_by_lake(self):
-        tree, _ = self.make({'p/lakefile.toml': 'name="p"'})
-        self.assertEqual(plan(tree, self.base, {'p/lakefile.toml'})[0], [Job('lb', ('sh', '-c', 'lake env true'), 'p')])
+        for config, text in [('p/lakefile.toml', 'name="p"'), ('p/lakefile.lean', 'import Lake')]:
+            tree, _ = self.make({config: text})
+            self.assertEqual(plan(tree, self.base, {config})[0], [Job('lb', ('sh', '-c', 'lake env true'), 'p')])
+
+    def test_paper_metadata_and_measurements(self):
+        meta = 'docs/papers/article/hexagon_meta.json'
+        data = 'docs/papers/article/benchmarks.tsv'
+        tree, _ = self.make({meta: '{}', data: 'n\tbytes\n'})
+        jobs, _ = plan(tree, self.base, {meta, data})
+        self.assertIn(Job('lb', ('python3', '-m', 'json.tool', meta, '/dev/null')), jobs)
+        self.assertIn(Job('lb', ('git', 'diff', '--check', self.base, tree.commit)), jobs)
+        with self.assertRaisesRegex(ValueError, 'no narrow check'):
+            plan(tree, self.base, {'runtime/config.json'})
 
     def test_rust_heavy_and_nested_module_after_move(self):
         files = {'fresh/Cargo.toml': '[package]\nname="solana-squared-node"\n[lib]\npath="src/entry.rs"',

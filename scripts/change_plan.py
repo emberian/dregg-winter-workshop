@@ -504,11 +504,15 @@ def plan(tree, base, paths):
             scripts.add(f)
         elif any(registries.matches(f, key) for key in (GATES, ARTS)) or f == 'scripts/check-artifacts':
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
-        elif Path(f).name == 'lakefile.toml':
+        elif Path(f).name in ('lakefile.toml', 'lakefile.lean'):
             # Lake reads and resolves the project. What a new target builds is checked by its modules.
             jobs.append(Job('lb', ('sh', '-c', 'lake env true'), str(Path(f).parent)))
         elif f == 'scripts/lean_spec_locks.json':
             jobs.append(Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py')))
+        elif f.startswith('docs/papers/') and f.endswith(('.json', '.tsv')):
+            if f.endswith('.json') and f in tree.files:
+                jobs.append(Job('lb', ('python3', '-m', 'json.tool', f, '/dev/null')))
+            jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
         elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib', '.typ')):
             jobs.append(Job('lb', ('git', 'diff', '--check', base, tree.commit)))
         elif f.endswith('.py') or f == 'scripts/protocol-benchmarks':
