@@ -16,7 +16,6 @@ use oblivious_naming::toprf::{
     RateIssuer, RateTokenAdmission, ToprfClient, ToprfPublicParams, ToprfSeat,
 };
 use oblivious_naming::vpir::{COMPACT_RECORD_ROW_BYTES, CompactRecordHeaderRow, seal_living_record};
-use panzk_zkvm::solana_squared::VkAccount;
 use panzk_zkvm::solana_squared::oblivious_directory_account as od;
 use panzk_zkvm::solana_squared::step::closed::directory::Replay;
 use panzk_zkvm::solana_squared::step::closing::directory::{
@@ -424,22 +423,18 @@ fn bound_directory_direct_paid_lease_settles_on_l1_proof_vault() {
         let before_dir = t.state.names.v2.machine.clone();
         let before_meta = t.state.names.v2.bound_meta();
         let before_frame = bound_env.frame_for(&before_dir, &before_meta, &t.state.studio);
-        let dir_funded = Account::Vk(VkAccount {
-            vk: wide(&bound_env.key.bound_vk()),
-            floor: None,
-            commitment: wide(&before_frame.commitment()),
-            port: vec![(NATIVE, 10_000_000)],
-            nonce: 0,
-        });
-        let payer_acc = Account::Vk(VkAccount {
-            vk: wide(&payer1_keys.vk()),
-            floor: None,
-            commitment: wide(&PLAIN),
-            port: vec![(NATIVE, 10_000_000)],
-            nonce: 0,
-        });
-        let l_p2 = Ledger::genesis(vec![(payer1, payer_acc), (names::account(), dir_funded)], &[]).unwrap();
+        let l_p2 = Ledger::genesis(
+            vec![
+                (payer1, step::account(&payer1_keys.vk(), &PLAIN)),
+                (names::account(), step::account(&bound_env.key.bound_vk(), &before_frame.commitment())),
+            ],
+            &[],
+        )
+        .unwrap();
         let mut b_p2 = Batch::new(t.member.inst, &l_p2);
+        for key in [payer1, names::account()] {
+            b_p2.deposit(key, 10_000_000).unwrap();
+        }
         while b_p2.ledger().slot < before_dir.slot() {
             b_p2.tick();
         }
