@@ -1,4 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dsig.Tactics.StdAxioms
+
 /-!
 # `SolanaLift.LastProof.Plan` — the shape of a last proof: its opening, its transcript's order, where each part lies
 
@@ -169,6 +171,14 @@ def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 1
 def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
 def plan9 : Plan := ⟨9, [⟨6, 20, 37, 6, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [.rows 1], none⟩
 def plan10 : Plan := ⟨10, [⟨6, 21, 37, 6, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 18, 20, 5, 5⟩], 7, 20, ⟨6, 5⟩, [.rows 0, .opened], none⟩
+/-- A four-round uncut capacity probe. Of 26 variables, fold six,
+then five twice, then four. The final six are sent.
+This is outside the deployed list until a circuit fits the transaction budget. -/
+def plan15 : Plan :=
+  ⟨15, [⟨6, 24, 54, 0, 12⟩, ⟨5, 22, 31, 0, 11⟩, ⟨5, 21, 20, 0, 11⟩, ⟨4, 19, 17, 0, 11⟩], 6, 21, ⟨13, 2⟩, [], none⟩
+
+theorem plan15_sound : plan15.sound = true := by decide +kernel
+
 /-- With 55 draws the top dozen levels usually include the shared siblings.
 Transmit only the prover tree's root. The fixed cap is in the program, so it
 can keep 256 nodes without adding a single digest to the proof. -/
@@ -187,5 +197,7 @@ def plans : List Plan := [plan6, plan7, plan8, plan9, plan10, plan17, plan18]
 
 /-- Every round of every plan errs with probability at most `2^-128`. -/
 theorem plans_sound : plans.all Plan.sound = true := by decide +kernel
+
+#assert_std_axioms plan15_sound plan16_sound
 
 end SolanaLift.LastProof
