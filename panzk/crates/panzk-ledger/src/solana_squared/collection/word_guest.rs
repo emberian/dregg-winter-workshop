@@ -12,6 +12,14 @@ use dsig_slab::slab_circuit::{SlabCircuitProof, machine};
 
 pub type Proof = SlabCircuitProof<BinExt192>;
 
+/// The owner's evidence for a free handover, and what it is bound to. The studio's module for browsers has this file too, and no recorder of
+/// transcripts: `step::closing::directory::handover_streams` makes the one that crosses the node boundary.
+pub struct HandoverProof {
+    pub proof: Proof,
+    pub context: Digest,
+    pub public: Vec<u64>,
+}
+
 pub struct WordGuest<'a> {
     source: &'a Guest,
     key: LoadedSlabCircuit,
@@ -54,9 +62,8 @@ impl<'a> WordGuest<'a> {
 
     /// Additional evidence for a free Studio handover under the bound
     /// account. The owner makes it at the same time as the ordinary proof.
-    /// Only the resulting transcript crosses the node boundary.
     pub fn handover(&self, key: &super::CollectionKey, account: &Digest, piece: &super::Handover,
-                    held: &super::Held, sk: &[u8; 32], seed: [u8; 32]) -> Result<[Vec<u64>; 4], String> {
+                    held: &super::Held, sk: &[u8; 32], seed: [u8; 32]) -> Result<HandoverProof, String> {
         use super::{move_binding, move_program, moved, words4};
         if !std::ptr::eq(self.source, move_program()) {
             return Err("the registered guest is not Move".into());
@@ -65,9 +72,7 @@ impl<'a> WordGuest<'a> {
         let context = move_binding(key, account, &[0;50], piece.number, [&piece.before, &after], &piece.envelope);
         let input = [words4(sk), words4(&held.guard), held.blind].concat();
         let proof = self.prove(&input, &piece.before.holder, &context, seed)?;
-        let public = piece.before.holder.map(u64::from);
-        crate::solana_squared::step::last_wire::hiding::streams(self.circuit(), &public, &context, &proof)
-            .map_err(|e| format!("Move transcript: {e:?}"))
+        Ok(HandoverProof { proof, context, public: piece.before.holder.iter().copied().map(u64::from).collect() })
     }
 
     pub fn verify(&self, written: &[u8], binding: &Digest, proof: &Proof) -> Result<(), String> {

@@ -524,6 +524,11 @@ impl Candidate {
     }
 }
 
+/// The transcript of a Studio handover's proof, as the account's bound program reads it.
+pub fn handover_streams(guest: &crate::solana_squared::collection::word_guest::WordGuest, h: &crate::solana_squared::collection::word_guest::HandoverProof) -> Result<[Vec<u64>; 4], String> {
+    crate::solana_squared::step::last_wire::hiding::streams(guest.circuit(), &h.public, &h.context, &h.proof).map_err(|e| format!("Move transcript: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,7 +633,7 @@ mod tests {
         let order = std::fs::read(path.join("guest.words.slrn")).unwrap();
         let pin = WordGuest::registration(move_program(), &key, &order);
         let guest = WordGuest::load(move_program(), &key, &order, &pin).unwrap();
-        let ss = guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37;32]).unwrap();
+        let ss = handover_streams(&guest, &guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37;32]).unwrap()).unwrap();
         let mut arena = transfer.arena.clone();
         arena[10] = descriptor.append_main_block(&mut arena, &ss).unwrap();
         let run = transfer.execute(arena).unwrap();

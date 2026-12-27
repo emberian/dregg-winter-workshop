@@ -8,7 +8,7 @@ use dsig_realcrypto::mlkem_diversified::Wallet;
 use panzk_zkvm::solana_squared::{
     collection::{Book, CollectionKey, CollectionMove, STUDIO, Secret, move_program, word_guest::WordGuest},
     oblivious_directory_account::{Action, Directory, Judge, Mode},
-    step::{wide, closed::directory::Replay, closing::{descriptor, directory::{Binding, Candidate, Frame, Pins, StudioKeys}},
+    step::{wide, closed::directory::Replay, closing::{descriptor, directory::{Binding, Candidate, Frame, Pins, StudioKeys, handover_streams}},
            last_wire::LastWireProof},
 };
 
@@ -62,7 +62,7 @@ fn main() {
     let pin = WordGuest::registration(move_program(), &key, &order);
     let guest = WordGuest::load(move_program(), &key, &order, &pin).unwrap();
     let CollectionMove::Transfer(t) = &moved.action else { unreachable!() };
-    let streams = guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37;32]).unwrap();
+    let streams = handover_streams(&guest, &guest.handover(&moved.key, &account, &t.piece, &held, &sk, [37;32]).unwrap()).unwrap();
     let handover = Candidate::studio(pins, keys, here, frame, &moved, profile).unwrap();
     write(&verifier.join("studio_move_bound"), handover.prove_studio(&shape, &streams, [42;32]).unwrap());
 }
