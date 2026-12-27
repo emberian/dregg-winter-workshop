@@ -249,38 +249,33 @@ impl Ledger {
         wide(&self.root())
     }
 
-    /// Deterministic binary snapshot of the full step [`Ledger`], verified against [`Self::root`] on decode.
-    pub fn to_snapshot_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"SSQLED02");
+    /// The numbers, and then of the accounts and of what was done and registered all that is not in `was`.
+    fn lay_out(&self, was: &Ledger, out: &mut Vec<u8>) {
         let put_root = |out: &mut Vec<u8>, r: &Root| out.extend(r.iter().flat_map(|w| w.to_le_bytes()));
-        put_root(&mut out, &self.root());
         for v in [self.vault, self.fees, self.inbox, self.slot, self.bond_pool] {
             out.extend(v.to_le_bytes());
         }
-        let accounts: Vec<_> = self.accounts().collect();
+        let accounts: Vec<_> = self.accounts().filter(|(k, a)| was.get(k) != Some(a)).collect();
         out.extend((accounts.len() as u32).to_le_bytes());
         for (k, a) in accounts {
-            put_root(&mut out, k);
+            put_root(out, k);
             let ab = a.to_bytes();
             out.extend((ab.len() as u32).to_le_bytes());
             out.extend(ab);
         }
-        for tree in [&self.done, &self.registry] {
-            let mut all = tree.entries();
+        for (tree, had) in [(&self.done, &was.done), (&self.registry, &was.registry)] {
+            let mut all: Vec<_> = tree.entries().into_iter().filter(|e| had.get(e.0).is_none()).collect();
             all.sort_unstable_by_key(|e| e.0);
             out.extend((all.len() as u32).to_le_bytes());
             for (key, Kept(second)) in all {
-                put_root(&mut out, key);
-                put_root(&mut out, second);
+                put_root(out, key);
+                put_root(out, second);
             }
         }
-        out
     }
 
-    /// Restore a step [`Ledger`] from [`Self::to_snapshot_bytes`], checking the reconstructed root matches.
-    pub fn from_snapshot_bytes(mut b: &[u8]) -> Option<Self> {
-        b = b.strip_prefix(b"SSQLED02")?;
+    /// Put what [`Self::lay_out`] wrote on this ledger. All of `b` is read, and its lengths are held to the bytes that there are.
+    fn lay_down(&mut self, mut b: &[u8]) -> Option<()> {
         fn take_u32(b: &mut &[u8]) -> Option<u32> {
             let (c, rest) = b.split_first_chunk::<4>()?;
             *b = rest;
@@ -294,12 +289,10 @@ impl Ledger {
         fn take_root(b: &mut &[u8]) -> Option<Root> {
             Some([take_u64(b)?, take_u64(b)?, take_u64(b)?, take_u64(b)?])
         }
-        let expected_root = take_root(&mut b)?;
-        let (vault, fees, inbox, slot, bond_pool) =
-            (take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?, take_u64(&mut b)?);
-        let mut l = Ledger { vault, fees, inbox, slot, bond_pool, ..Ledger::default() };
-        let n_acc = take_u32(&mut b)? as usize;
-        for _ in 0..n_acc {
+        for n in [&mut self.vault, &mut self.fees, &mut self.inbox, &mut self.slot, &mut self.bond_pool] {
+            *n = take_u64(&mut b)?;
+        }
+        for _ in 0..take_u32(&mut b)? {
             let k = take_root(&mut b)?;
             let alen = take_u32(&mut b)? as usize;
             let (mut ab, rest) = b.split_at_checked(alen)?;
@@ -308,15 +301,53 @@ impl Ledger {
             if !ab.is_empty() {
                 return None;
             }
-            l.put(k, acc).ok()?;
+            self.put(k, acc).ok()?;
         }
-        for tree in [&mut l.done, &mut l.registry] {
-            let n_leaves = take_u32(&mut b)? as usize;
-            for _ in 0..n_leaves {
+        // The keys are put in beside the index of their first words.
+        self.issuers.take();
+        for tree in [&mut self.done, &mut self.registry] {
+            for _ in 0..take_u32(&mut b)? {
                 let (key, second) = (take_root(&mut b)?, take_root(&mut b)?);
                 Self::mark(tree, key, second).ok()?;
             }
         }
-        (b.is_empty() && l.root() == expected_root).then_some(l)
+        b.is_empty().then_some(())
+    }
+
+    /// Deterministic binary snapshot of the full step [`Ledger`], verified against [`Self::root`] on decode.
+    pub fn to_snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = b"SSQLED02".to_vec();
+        out.extend(self.root().iter().flat_map(|w| w.to_le_bytes()));
+        self.lay_out(&Ledger::default(), &mut out);
+        out
+    }
+
+    /// Restore a step [`Ledger`] from [`Self::to_snapshot_bytes`], checking the reconstructed root matches.
+    pub fn from_snapshot_bytes(b: &[u8]) -> Option<Self> {
+        let (root, rest) = b.strip_prefix(b"SSQLED02")?.split_first_chunk::<32>()?;
+        let mut l = Ledger::default();
+        l.lay_down(rest)?;
+        (wide(&l.root())[..32] == *root).then_some(l)
+    }
+
+    /// What this ledger has that `was`, an earlier state of it, had not or had otherwise. Nothing ever leaves a ledger, so whoever has that state has this one with it ([`Self::with_changes`]). It is as long
+    /// as what was done in between, however large the ledger is.
+    pub fn changes_since(&self, was: &Ledger) -> Vec<u8> {
+        let mut out = b"SSQLEDC1".to_vec();
+        out.extend([was.root(), self.root()].as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+        self.lay_out(was, &mut out);
+        out
+    }
+
+    /// The ledger that [`Self::changes_since`] is of, from this one: `None` where that was said of another state than this, or makes another than it says.
+    pub fn with_changes(&self, b: &[u8]) -> Option<Self> {
+        let (was, rest) = b.strip_prefix(b"SSQLEDC1")?.split_first_chunk::<32>()?;
+        let (root, rest) = rest.split_first_chunk::<32>()?;
+        if wide(&self.root())[..32] != *was {
+            return None;
+        }
+        let mut l = self.clone();
+        l.lay_down(rest)?;
+        (wide(&l.root())[..32] == *root).then_some(l)
     }
 }
