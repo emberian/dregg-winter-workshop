@@ -228,7 +228,7 @@
       "package": "panzk/lean",
       "known": "scripts/lean_known_findings/panzk.tsv",
       "unread": 0,
-      "max_to_prove": 2,
+      "max_to_prove": 1,
       "max_vacuous": 0,
       "max_trust": 44,
       "max_cited": 0,
@@ -617,6 +617,10 @@
     "Dreggference.Evm.Seg.MemTable.Holds": {
       "file": "dreggference/lean/Dreggference/Evm/SegFrame.lean",
       "why": "trust [PROOF-EXTRACTION]: A receiver relying only on a table proof needs the checked records and range calls for this frame. With the data, MemTable.check_sound derives validity from balance and order and replays the hashes on the same reads."
+    },
+    "PanZk.Zkvm.BlindSequencing.Kem.Roster.GoodKey": {
+      "file": "panzk/lean/PanZk/Zkvm/BlindKem.lean",
+      "why": "trust [LATTICE-HIDING]: The key of an honest order and the keys of its seats are a good draw. Of independent CBD₂ draws of every seat’s key and coins, at most n · 2⁻⁴⁵ are not (mlkem768_roster_goodKey_failure_le; 2⁻³⁸ at 128 seats), and at most 2⁻¹⁴² for up to 2,048 seats where the 10-bit rounding error of u is an independent factor (mlkem768_fips203_roster_n2048_failure_le), which is a model of that rounding. That vectors expanded from a seed are such draws is taken. Neither count holds of a sender that searches for a key: then two sets of seats may read differently (openWith_eq_or_bad_preimage, tooth_bad_cbd2_splits_unrestricted_envelope)."
     },
     "PanZk.Zkvm.SolanaSquared.Closing.Joined": {
       "file": "panzk/lean/PanZk/Zkvm/SolanaSquaredClosingSound.lean",

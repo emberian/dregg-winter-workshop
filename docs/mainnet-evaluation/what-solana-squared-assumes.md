@@ -162,6 +162,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Dsig.Crypto.PqMultiKeyFmd.DecisionRingLwe` | decision Ring-LWE for a hidden mirror's public row, measured in accepting tapes for the given test. coalition_key_isolation and coalition_rows_isolation require both adjacent keys at each replacement. |
 | `Dsig.Crypto.PqMultiKeyFmd.ExpandPseudorandom` | the PRF assumption on the key derivation from the root, a bound for the given tapes and one test that also sees the payment, sender seed and a fresh key (coalition_key_isolation asks it at two tests; PrfExpand and PrfExpandOthers are those instances) |
 | `Dsig.Crypto.PqMultiKeyFmd.FlagHidden` | to the coalition a flag is a uniform tag conditioned on its mirrors accepting, a bound for the given tapes and test (header and outside shares pseudorandom; not derived from a lattice problem) |
+| `PanZk.Zkvm.BlindSequencing.Kem.Roster.GoodKey` | The key of an honest order and the keys of its seats are a good draw. Of independent CBD₂ draws of every seat’s key and coins, at most n · 2⁻⁴⁵ are not (mlkem768_roster_goodKey_failure_le; 2⁻³⁸ at 128 seats), and at most 2⁻¹⁴² for up to 2,048 seats where the 10-bit rounding error of u is an independent factor (mlkem768_fips203_roster_n2048_failure_le), which is a model of that rounding. That vectors expanded from a seed are such draws is taken. Neither count holds of a sender that searches for a key: then two sets of seats may read differently (openWith_eq_or_bad_preimage, tooth_bad_cbd2_splits_unrestricted_envelope). |
 
 ## Bounds that papers prove
 
@@ -357,7 +358,6 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 
 | Premise | What is missing |
 |---|---|
-| `PanZk.Zkvm.BlindSequencing.Recombines` | Kem.Roster.recombines requires inside for every key and seat. The product and norm criteria are conditional. Establish them for deployed draws or state recombination on good draws and bound the probability of failure. |
 | `PanZk.Zkvm.SlotEncryption.Recovers` | Wraps.Block.recovers requires Shipped and ShortCoins for every tape and seat. Show that the deployed sampler meets these bounds or restrict recovery to good draws and bound the probability of failure. |
 | `SolanaLift.SolanaSquared.Whole.Grants.certified` | that the vault settles only the state of a certified block |
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |
