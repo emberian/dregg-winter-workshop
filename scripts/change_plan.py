@@ -474,8 +474,21 @@ def cargo_roots(tree, crate):
     return tuple(d + '/' for d in found)
 
 
-def retry_jobs(previous, selected, old, tree):
-    """Compare consecutive candidate trees, not the moving shared checkout."""
+# The node's consensus, the vault's programs and the ledger's step with its books.
+TIP = re.compile(r'panzk/crates/solana-squared-(?:runtime|node)/src/(?:.*/)?(?:core|sequencer|committee|producers)(?:/|\.rs$|_)|'
+                 r'dsig-v2/crates/(?:solana-squared-sbf|crossing-counter-sbf|dsig-solana-wire)/|solana-lift/lean/|'
+                 r'panzk/crates/panzk-ledger/src/solana_squared/step|panzk/lean/PanZk/Zkvm/SolanaSquared')
+
+
+def retry_jobs(previous, selected, old, tree, edited=()):
+    """Compare consecutive candidate trees, not the moving shared checkout.
+
+    No compiler or test reads the list of gates, and a row that selects other
+    tests makes another job. For the paths of TIP a new row counts all the same.
+    """
+    shared = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', ARTS}
+    if any(TIP.match(f) for f in edited):
+        shared.add(GATES)
     delta = {f for f in old.files.keys() | tree.files.keys() if old.files.get(f) != tree.files.get(f)}
     lake_config = any(Path(f).name in ('lakefile.toml', 'lakefile.lean', 'lean-toolchain', 'lake-manifest.json')
                       for f in delta)
@@ -497,7 +510,7 @@ def retry_jobs(previous, selected, old, tree):
             if crate not in roots:
                 roots[crate] = cargo_roots(tree, crate)
             return emitting or not roots[crate] or any(
-                f in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rust-toolchain', ARTS, GATES) or
+                f in shared or
                 f.startswith(roots[crate] + ('.cargo/', 'scripts/emit')) for f in delta)
         if 'scripts/test_integrator.py' in job.args and 'scripts/integrator.py' in delta:
             return True

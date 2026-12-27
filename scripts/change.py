@@ -849,7 +849,7 @@ def execute(args):
             selected, notes = plan(tree, parent, changed)
             selected = route(selected, name)
             if attempt:
-                jobs = retry_jobs(previous, selected, old_tree, tree)
+                jobs = retry_jobs(previous, selected, old_tree, tree, changed)
                 say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
             else:
                 jobs = selected.copy()

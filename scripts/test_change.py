@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import change as c
-from change_plan import GATES, ARTS, Job, Tree, git, plan
+from change_plan import GATES, ARTS, Job, Tree, git, plan, retry_jobs
 
 
 class Verdict(unittest.TestCase):
@@ -191,6 +191,18 @@ class Candidate(unittest.TestCase):
         self.assertEqual(c.retry_jobs(jobs, jobs, old, other), [])
         peer, _ = self.make(files | {'dep/src/lib.rs': 'pub const N: u8 = 2;'})
         self.assertEqual(c.retry_jobs(jobs, jobs, old, peer), jobs)
+
+    def test_a_new_gate_row_keeps_the_rust_answers(self):
+        files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '', GATES: '# one\n'}
+        old, _ = self.make(files)
+        new, _ = self.make(files | {GATES: '# one\n# two\n'})
+        job = [Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib'))]
+        self.assertEqual(retry_jobs(job, job, old, new, {'a/src/lib.rs'}), [])
+        for f in ('panzk/crates/solana-squared-runtime/src/core/sequencer.rs', 'panzk/crates/solana-squared-runtime/src/core.rs',
+                  'dsig-v2/crates/solana-squared-sbf/src/program/bridge.rs', 'panzk/crates/panzk-ledger/src/solana_squared/step.rs'):
+            self.assertEqual(retry_jobs(job, job, old, new, {f}), job, f)
+        moved, _ = self.make(files | {'a/src/lib.rs': '// x'})
+        self.assertEqual(retry_jobs(job, job, old, moved, {'b'}), job)
 
     def test_lane_defaults_exclude_neighbors(self):
         def lock(name, file):
