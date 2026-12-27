@@ -711,6 +711,29 @@ fn processors() -> String {
     said.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap_or_default().trim().to_string()
 }
 
+/// The processors of each process in `root`, one line for each of those that it is: its directory's name, and what each of its threads may run on.
+fn on_processors(root: &str) -> String {
+    format!(
+        "cd '{root}' || exit 1; for f in */pid; do n=${{f%/pid}}; g=$(cat \"$f\"); for p in $(ps -eo pid=,pgid= | awk -v g=\"$g\" '$2 == g {{ print $1 }}'); do \
+         echo \"$n $(cat /proc/$p/task/*/status 2> /dev/null | awk '/^Cpus_allowed_list:/ {{ print $2 }}' | sort -u | tr '\\n' ' ')\"; done; done"
+    )
+}
+
+/// Who has fewer than `least` processors by those lines, all threads of a process together: a prover pins some of its own.
+fn starved(said: &str, least: usize) -> Vec<String> {
+    let few = |l: &str| {
+        let (name, lists) = l.split_once(' ')?;
+        let mut all = BTreeSet::new();
+        for part in lists.split([' ', ',']).filter(|x| !x.is_empty()) {
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            all.extend(a.parse::<usize>().ok()?..=b.parse().ok()?);
+        }
+        // One that ended meanwhile says nothing.
+        (!all.is_empty() && all.len() < least).then(|| format!("{name} has {} of {least} processors ({})", all.len(), lists.trim()))
+    };
+    said.lines().filter_map(few).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 fn up(p: &Plan) -> Result<Net, String> {
     let (out, begun_on) = (p.out(), processors());
     let (net, keys) = (out.join("net"), out.join("solana-keys"));
@@ -855,6 +878,13 @@ fn up(p: &Plan) -> Result<Net, String> {
                 r#"bad=''; for w in{urls}; do ok=''; for i in $(seq 30); do said=$(curl -sS --max-time 12 "${{w#*=}}" -w ' %{{http_code}}' 2>&1) || true; [ "${{said##* }}" = 200 ] && {{ ok=1; break; }}; sleep 1; done; [ "$ok" ] || bad="$bad
 ${{w%%=*}}: $said"; done; [ -z "$bad" ] || {{ echo "not reached or not ready:$bad" >&2; exit 1; }}"#
             ))
+        }))
+    })?;
+    steps.step("every process has the processors of the plan", || {
+        whole(each(p, |m| {
+            let cores = looks.iter().find(|l| l.machine == m.name).map_or(1, |l| l.cores as usize);
+            let few = starved(&m.sh(&on_processors(&p.root(m)))?, m.threads.map_or(cores, |t| t.min(cores)));
+            if few.is_empty() { Ok(()) } else { Err(few.join("; ")) }
         }))
     })?;
     if p.rich {

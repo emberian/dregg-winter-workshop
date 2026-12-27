@@ -118,6 +118,8 @@ solana-squared rehearse up --plan rehearsal.toml
 solana-squared rehearse down --plan rehearsal.toml
 ```
 
+`up` stops when a process of the network may run on fewer processors than the machine's `threads`, or, where the plan gives none, than the machine had for it at the beginning. A network on one core is only slow, and nothing else says why.
+
 `up` looks at every machine before it starts anything, and refuses one with too little disk, a clock that is off, a port that is taken or a rehearsal that is still there. It is done when every node is ready and every machine has reached every node by its address. It prints the manifest, which `status`, `journey`, `follow` and the other commands take, and the address of the front.
 
 `down` stops each process by the number that it was started under, keeps the logs, and removes the directories. It needs the plan alone, so it works after an `up` that failed anywhere, and a second time. A process whose number was lost is named and left, and its directory with it.

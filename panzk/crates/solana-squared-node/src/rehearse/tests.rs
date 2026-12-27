@@ -134,6 +134,29 @@ fn a_request_to_a_solana_far_away_takes_longer() {
 mod on_linux {
     use super::*;
 
+    /// A process on one processor is said to be starved, by what this machine says of it, and one that is free is not.
+    #[test]
+    fn a_process_on_one_processor_is_starved() {
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let dir = tempfile::tempdir().unwrap();
+        let first = processors().split([',', '-']).next().unwrap().to_string();
+        let mut all: Vec<_> = [("free", vec!["sleep", "60"]), ("pinned", vec!["taskset", "-c", first.as_str(), "sleep", "60"])].into_iter().map(|(n, args)| {
+            fs::create_dir(dir.path().join(n)).unwrap();
+            let c = Command::new("setsid").args(args).spawn().unwrap();
+            fs::write(dir.path().join(n).join("pid"), format!("{}\n", c.id())).unwrap();
+            c
+        }).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let said = bash(&on_processors(&dir.path().to_string_lossy()));
+        all.iter_mut().for_each(|c| {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        });
+        assert!(said.0 && said.1.contains("free ") && said.1.contains("pinned "), "{said:?}");
+        let few = starved(&said.1, cores);
+        assert_eq!(few, if cores > 1 { vec![format!("pinned has 1 of {cores} processors ({first})")] } else { vec![] }, "{said:?}");
+    }
+
     /// A thread that is pinned is seen to be, by itself and by what it starts, and that is what `up` looks for after the keys.
     #[test]
     fn who_is_pinned_is_seen_to_be() {
@@ -393,6 +416,14 @@ fn a_node_is_killed_amid_each_part_of_a_batch() {
         let (amid, others): (Vec<_>, Vec<_>) = mixed.into_iter().partition(|(_, f)| matches!(f, Fault::Amid { .. }));
         assert_eq!((others, amid.len()), (all, 3));
     }
+}
+
+/// All threads of a process count together, and one that has ended says nothing.
+#[test]
+fn processors_are_counted_over_the_threads() {
+    let said = "prover-0 0,24 1 2 3 \nsequencer 0,1 \nproducer-1 0-47 \nfront \n";
+    assert_eq!(starved(said, 4), ["sequencer has 2 of 4 processors (0,1)"]);
+    assert_eq!(starved(said, 6).len(), 2);
 }
 
 /// Who voted twice or gave what is wrong is read from the logs of those who make batches as they say it, and from no other alarm.
