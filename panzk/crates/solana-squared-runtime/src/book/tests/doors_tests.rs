@@ -417,10 +417,22 @@ fn a_pass_goes_with_one_payment_and_leaves_no_tag() {
     let after = held(&n);
     assert_eq!((after.0, &after.1, &after.2), (before.0 + 1, &before.1, &before.2), "a pass changed the doors");
     let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&a.proofs).collect();
-    assert!(matches!(&shown[..], [(_, Proof::Door(w))] if w.requires_first()));
-    let span = crate::core::prove_span(&a.tape, "small", &shown, false).unwrap();
-    span.holds().unwrap();
-    assert!(span.claims.is_empty());
+    assert!(matches!(&shown[..], [(_, Proof::Door(w))] if !w.requires_first()));
+    let closes = |a: &Assembled, shown: &[(usize, &Proof)]| {
+        let span = crate::core::prove_span(&a.tape, "small", shown, false).unwrap();
+        span.holds().unwrap();
+        assert!(span.claims.is_empty());
+    };
+    closes(&a, &shown);
+
+    // A vote closes first, and a pass has room beside it.
+    let paid = pays(&n, [1, 2, 3, 6], [1, 2, 3, 6], 900, &bob, 6);
+    let vote = MempoolAction::Door { act: n.vote(&alice, 0, 7) };
+    let a = n.t.batch(&[], vec![paid, vote], &[]);
+    assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+    let shown: Vec<(usize, &Proof)> = crate::core::taken_in(&a.proofs).collect();
+    assert_eq!(shown.len(), 2);
+    closes(&a, &shown);
 
     // Bob's list is over when he is revoked, and so is his pass.
     let late = pays(&n, other, other, 900, &bob, 5);

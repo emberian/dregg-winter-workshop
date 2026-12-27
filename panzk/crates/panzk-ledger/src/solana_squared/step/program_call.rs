@@ -6,13 +6,13 @@
 //! also omits empty bit planes in the prefix following the header. The
 //! original 32 header words are literal. The exact decoded length is bounded
 //! by the verifier room. The credential action exceeds a half-room and
-//! carries only its stream words under SSQVC001, and a pass under SSQVP001. That decoder reconstructs
+//! carries only its stream words under SSQVC001. That decoder reconstructs
 //! registers exclusively from the installed credential descriptor.
 //! The receiver never loads the caller's VM code or interprets its descriptor as a
 //! host allocation plan. The same verifier reads the same relative block alone at
 //! admission and again inside the closing proof.
 //!
-//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, SSQPRG03, SSQVC001 or SSQVP001
+//! For shared bound accounts, SSQREG01 prefixes an SSQPRG01, SSQPRG02, SSQPRG03 or SSQVC001
 //! block with a count and the ordered descriptor names. The checked output selects a
 //! member. The ledger authenticates the whole list via bound_vk.
 //!
@@ -37,7 +37,6 @@ const MAGIC: &[u8; 8] = b"SSQPRG01";
 const PACKED: &[u8; 8] = b"SSQPRG02";
 const PLANES: &[u8; 8] = b"SSQPRG03";
 const CREDENTIAL: &[u8; 8] = b"SSQVC001";
-const PASS: &[u8; 8] = b"SSQVP001";
 const SHARED: &[u8; 8] = b"SSQREG01";
 const MAX_SHAPES: usize = 6; // seal, edit, scoped, trade, mint, move
 const OUTS_AT: usize = 19;
@@ -48,8 +47,8 @@ const BOUND_OUTS: usize = 17;
 pub struct ProgramCall {
     block: Arc<[u64]>,
     shapes: Arc<[Root]>,
-    // Set only by the installed credential decoder: the mark of an action or of a pass.
-    credential: Option<&'static [u8; 8]>,
+    // Set only by the installed credential decoder.
+    credential: bool,
     // Only immutable proof data is cached. Always check the actual claim and instance.
     verified: Arc<OnceLock<Result<(), String>>>,
 }
@@ -71,10 +70,11 @@ impl ProvenLeg {
         }
         let block = self.shape.main_block(&self.proof.streams()?)?;
         if block.len() > root_room().arena_words {
-            let mark = [CREDENTIAL, PASS].into_iter()
-                .find(|m| registered_action(shapes, m).is_ok_and(|d| d.words() == self.shape.words()))
-                .ok_or(StepError::Shape("unregistered large program"))?;
-            let bytes = wrap(encode_action(&block, mark), shapes);
+            let desc = registered_action(shapes).map_err(|_| StepError::Shape("unregistered large program"))?;
+            if self.shape.words() != desc.words() {
+                return Err(StepError::Shape("credential action descriptor"));
+            }
+            let bytes = wrap(encode_action(&block), shapes);
             if bytes.len() > ProgramCall::MAX_BYTES {
                 return Err(StepError::Shape("credential action too large"));
             }
@@ -99,7 +99,7 @@ impl ProvenLeg {
 // Activation counts of the nine TransparentMachine regions. The digest
 // consumes 16 words per activation. Each segment occupies four cells,
 // with three (start, end) ranges of loads, gates and word checks.
-fn lanes(desc: &Descriptor) -> Option<[usize; 9]> {
+pub(super) fn lanes(desc: &Descriptor) -> Option<[usize; 9]> {
     let w = desc.words();
     let span = |first: usize| usize::try_from(w.get(first+1)?.checked_sub(*w.get(first)?)?).ok();
     let segments = span(6)?;
@@ -127,7 +127,7 @@ pub(super) fn action_fits(act: &Descriptor, companion: &Descriptor) -> bool {
         && act.block_words().saturating_add(companion.block_words()).saturating_add(overhead) <= cap.arena_words
 }
 
-/// The names of the doors' three programs, and the installed verifiers of `[word, act, pass, the credential's own proof]`. An act and a pass fit beside a batch's proof in every room.
+/// The names of the doors' three programs, and the installed verifiers of `[word, act, pass, the credential's own proof]`. An act fits beside a batch's proof in every room. The two others are programs like any.
 fn doors_descriptors() -> Result<&'static ([Root; 3], [Descriptor; 4]), String> {
     use super::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, PASS_SHAPE, WORD_SHAPE};
     static DOORS: OnceLock<Result<([Root; 3], [Descriptor; 4]), String>> = OnceLock::new();
@@ -138,7 +138,7 @@ fn doors_descriptors() -> Result<&'static ([Root; 3], [Descriptor; 4]), String> 
         let all = [descriptor(&dir, WORD_SHAPE)?, descriptor(&dir, ACT_SHAPE)?, descriptor(&dir, PASS_SHAPE)?, descriptor(&dir, CRED_CHILD_SHAPE)?];
         for name in ROOMS {
             let beside = descriptor(&dir, name)?;
-            if !all[1..3].iter().all(|d| action_fits(d, &beside)) {
+            if !action_fits(&all[1], &beside) {
                 return Err(format!("credential proof does not fit beside {name}"));
             }
         }
@@ -158,12 +158,11 @@ pub(super) fn installed_child(shapes: &[Root; 3]) -> Result<&'static Descriptor,
     Ok(&doors_descriptors()?.1[3])
 }
 
-fn registered_action(shapes: &[Root], mark: &[u8; 8]) -> Result<&'static Descriptor, String> {
+fn registered_action(shapes: &[Root]) -> Result<&'static Descriptor, String> {
     if shapes.len() != 3 {
         return Err("credential registry length".into());
     }
-    let (names, [_, act, pass, _]) = doors_descriptors()?;
-    let desc = if mark == PASS { pass } else { act };
+    let (names, [_, desc, ..]) = doors_descriptors()?;
     if shapes != names || desc.block_words() <= root_room().arena_words || desc.block_words() > super::room().arena_words {
         return Err("unregistered credential proof".into());
     }
@@ -172,16 +171,16 @@ fn registered_action(shapes: &[Root], mark: &[u8; 8]) -> Result<&'static Descrip
 
 // Words ABSORBED..COLUMNS contain the four streams in order. The
 // transposed columns, packs, outputs and registers are all derived.
-fn encode_action(block: &[u64], mark: &[u8; 8]) -> Vec<u8> {
-    let mut out = mark.to_vec();
+fn encode_action(block: &[u64]) -> Vec<u8> {
+    let mut out = CREDENTIAL.to_vec();
     for w in &block[block[4] as usize..block[15] as usize] {
         out.extend(w.to_le_bytes());
     }
     out
 }
 
-fn decode_action(raw: &[u8], shapes: &[Root], mark: &[u8; 8]) -> Result<Arc<[u64]>, String> {
-    let desc = registered_action(shapes, mark)?;
+fn decode_action(raw: &[u8], shapes: &[Root]) -> Result<Arc<[u64]>, String> {
+    let desc = registered_action(shapes)?;
     let [a, d, e, t, end] = [4, 5, 10, 13, 15].map(|i| desc.words()[i] as usize);
     if !(a == desc.words().len() && a <= d && d <= e && e <= t && t <= end && end <= desc.block_words())
         || raw.len() != (end - a) * 8
@@ -296,14 +295,13 @@ impl ProgramCall {
     /// Check the installed key of three shapes and reserve room for either raw
     /// batch. Call when admitting a credential venue from a manifest.
     pub fn credential_registry(shapes: &[Root]) -> Result<(), String> {
-        registered_action(shapes, CREDENTIAL)?;
-        registered_action(shapes, PASS).map(|_| ())
+        registered_action(shapes).map(|_| ())
     }
 
     /// This program needs to close directly against the original batch.
     /// The assembler must reserve that position before certifying the batch.
     pub fn requires_first(&self) -> bool {
-        self.credential.is_some()
+        self.credential
     }
 
     // Leave space in a 16 MiB hex request for the other legs and framing.
@@ -349,9 +347,9 @@ impl ProgramCall {
             return Err("program proof length".into());
         }
         let mut words = raw.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()));
-        let credential = [CREDENTIAL, PASS].into_iter().find(|m| tag == *m);
-        let block: Arc<[u64]> = if let Some(mark) = credential {
-            decode_action(raw, &shapes, mark)?
+        let credential = tag == CREDENTIAL;
+        let block: Arc<[u64]> = if credential {
+            decode_action(raw, &shapes)?
         } else if tag == PACKED || tag == PLANES {
             let head: [u64; 32] = std::array::from_fn(|_| words.next().unwrap());
             let n = usize::try_from(head[17]).ok().and_then(|v| v.checked_mul(2)).ok_or("program proof length")?;
@@ -406,7 +404,7 @@ impl ProgramCall {
     }
 
     pub fn node_bytes(&self) -> Vec<u8> {
-        wrap(if let Some(mark) = self.credential { encode_action(&self.block, mark) } else { encode(&self.block) }, &self.shapes)
+        wrap(if self.credential { encode_action(&self.block) } else { encode(&self.block) }, &self.shapes)
     }
 
     /// The shapes named by the account's key (`ProvenKey::shapes`).
@@ -440,7 +438,7 @@ impl ProgramCall {
         // Ordinary programs reserve half the lanes for the batch. Locally
         // pinned actions have already been sized beside each raw room.
         // The closing still checks the combined execution against room().
-        let room = if self.credential.is_some() { super::room() } else { root_room() };
+        let room = if self.credential { super::room() } else { root_room() };
         let lanes = &room.activations[..9];
         let exec = vm.execute(0, 0, 0, lanes.iter().sum::<usize>() as u64, ZERO, self.block.to_vec())
             .map_err(|e| format!("program verifier: {e:?}"))?;

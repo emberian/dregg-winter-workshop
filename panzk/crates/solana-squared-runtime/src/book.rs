@@ -3727,9 +3727,6 @@ impl Work {
                             if (l.lamports, l.amount) != (0, 0) || passed.is_some() {
                                 return Err("a pass pays nothing".into());
                             }
-                            if self.first_programs != 0 {
-                                return Err(format!("{NO_ROOM} for more than one credential action in a batch: send it for the next batch"));
-                            }
                             if !e.has_proved_credentials(self.batch.ledger()) {
                                 return Err("credential door account is not bound to its pinned verifying key".into());
                             }
@@ -3753,7 +3750,6 @@ impl Work {
                 let at = self.proofs.len();
                 self.run_shown(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs)?;
                 if let Some((n, pass)) = passed {
-                    self.first_programs += 1;
                     self.mark_recursive();
                     self.pending_doors.push((at + n, Arc::new(pass)));
                 }

@@ -266,10 +266,18 @@ fn credential_door_closes_its_shapes() {
         assert_eq!(fits, matches!(name, "small" | "open"), "{name} beside credential action");
     }
     let passes = descriptor(PASS_SHAPE);
-    for name in ["small", "open"] {
-        assert!(closing::program_call::action_fits(&passes, &descriptor(name)), "a pass beside {name}");
+    // A pass and a word are programs like any: with half a room for each a batch has as many as it likes.
+    let half = crate::solana_squared::step::fold::root_room();
+    for (name, d) in [("word", &word), ("pass", &passes)] {
+        assert!(d.block_words() <= half.arena_words, "{name}");
+        assert!(closing::program_call::lanes(d).unwrap().iter().zip(&half.activations).all(|(n, most)| n <= most), "{name}");
     }
     let key = t.proven_key([word.digest(), act.digest(), passes.digest()]);
+    // What keygen and every node ask of the network's manifest.
+    closing::ProgramCall::credential_registry(&key.shapes).unwrap();
+    for wrong in [vec![word.digest(), act.digest()], vec![word.digest(), passes.digest(), act.digest()]] {
+        assert!(closing::ProgramCall::credential_registry(&wrong).is_err());
+    }
     let signer = Signers::new([31; 32]);
     let keys = Keys::read(&dir()).unwrap();
     let genesis = Ledger::genesis(vec![
@@ -298,9 +306,6 @@ fn credential_door_closes_its_shapes() {
         if !issuer {
             // SSQREG01 + count + three names, followed by the local stream codec.
             assert_eq!(&encoded[112..120], b"SSQVC001");
-            let mut as_pass = encoded.clone();
-            as_pass[112..120].copy_from_slice(b"SSQVP001");
-            assert!(closing::ProgramCall::from_node_bytes(&as_pass).is_ok_and(|c| c.check_node(&INST, &claim).is_err()) || closing::ProgramCall::from_node_bytes(&as_pass).is_err());
             let mut other_registry = encoded.clone();
             other_registry[16] ^= 1;
             assert!(closing::ProgramCall::from_node_bytes(&other_registry).is_err());

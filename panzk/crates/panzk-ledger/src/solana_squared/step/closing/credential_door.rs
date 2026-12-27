@@ -640,9 +640,9 @@ impl DoorWork {
         DoorWork { which, shapes, terms: before.terms.commitment(), before: before.commitment(), after, place, header, streams, ran: Arc::new(OnceLock::from(Ok(()))) }
     }
 
-    /// An act's proof and a pass's close directly over the batch's ([`super::ProgramCall::requires_first`]).
+    /// An act's proof closes directly over the batch's ([`super::ProgramCall::requires_first`]).
     pub fn requires_first(&self) -> bool {
-        self.which != Which::Word
+        self.which == Which::Act
     }
 
     fn key(&self) -> ProvenKey {

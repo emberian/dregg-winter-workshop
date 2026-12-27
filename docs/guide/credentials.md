@@ -96,7 +96,7 @@ Know these limits:
 
 * The issuer's list has room for 1,024 people for as long as `dir` is kept. A revoked one keeps the place.
 * The issuer's day is the scope of a claim. If the node with the issuer is away at midnight UTC, the old day goes on until it is back.
-* A batch takes up to sixteen names, claims and votes together. The door takes at most one vote, faucet claim or pass in that batch. Its proof needs the first closing of the original batch.
+* A batch takes up to sixteen names, claims and votes together. The door takes at most one vote or faucet claim in that batch, for its proof needs the first closing of the original batch. A pass has no such limit.
 * The door keeps 65,536 spent tags across all scopes. At that limit it refuses further votes and claims. A new day does not free space.
 
 ## Whom you trust
