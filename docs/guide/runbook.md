@@ -122,7 +122,20 @@ Which changes need a new network, and which do not: [Upgrades](upgrades.md).
 
 **Nodes over several machines**: `rollout.sh`, which goes from one node to the next when `/ready` says 200.
 
-**The staged public host**: `swap` puts one release in the place of another, and `back` the old one again.
+**Same vault, next release**: `upgrade` rolls a new bundle's binary (and page, unless `--no-web`) onto the standing `net-fi` network one host after another, and `back` rolls it back the same way.
+
+```sh
+scripts/stage-helius-devnet.sh --bundle <dir> --rev <rev> upgrade
+scripts/stage-helius-devnet.sh --execute-stage --confirm-public-cutover --bundle <dir> --rev <rev> upgrade
+scripts/stage-helius-devnet.sh --execute-stage --confirm-public-cutover --rev <rev> back
+```
+
+* Before touching any unit, `upgrade` refuses if the bundle's `SHA256SUMS`, vault programs (on disk or on Solana), step book, rooms, or manifest differ from the standing network, or if the target `--rev` matches `bin/current`.
+* Before beginning, it checks whether the old binary will still read the disk records (including an unkeyed-to-`SSQKEYED` migration). If not, it stops and says `NO WAY BACK`; pass `--allow-no-way-back` to proceed without a way back.
+* Each unit's own binary is pinned on disk (`release.conf` drop-in) before any unit restarts, so a crash or reboot half-way starts each unit on the version meant for it. It advances to the next host only after `/ready`, a matching build label, a batch settled through that host, and WAL readability by the old binary, then rolls back automatically if a visitor through the public front does not get through.
+* `net-fi/node.env` keeps pointing at the pre-upgrade bundle's verified-identical `programs/` and `artifacts/` paths: keep that directory on disk for future restarts.
+
+**Another vault or full cutover**: `swap` puts one staged release in the place of another, and `back` the old one again.
 
 ```sh
 scripts/stage-helius-devnet.sh --rev <rev> --web <web> swap

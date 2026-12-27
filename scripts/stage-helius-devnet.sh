@@ -16,6 +16,8 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 # Load trusted operator settings before defaults. CLI options win.
+ENV_BUNDLE_PRE="${SSQ_BUNDLE:-${BUNDLE:-}}"
+ENV_REV_PRE="${SSQ_REV:-}"
 ENV_FILE="${SSQ_STAGE_ENV_FILE:-}"
 env_root="${SSQ_DEPLOY_DIR:-$HOME/solana-squared-devnet}"
 for ((i=1; i <= $#; i++)); do
@@ -43,6 +45,19 @@ REV="${SSQ_REV:-$(git -C "$REPO_ROOT" rev-parse --short=9 HEAD 2>/dev/null || ec
 BIN_TAG="${SSQ_BIN_TAG:-$REV}"
 BIN="${SOLANA_SQUARED_BIN:-}"
 WEB_TAG="${SSQ_WEB_TAG:-}"
+
+# Record which program/artifact env overrides were explicitly set (before $REPO_ROOT defaults) so `upgrade` without `--bundle` only compares explicit overrides.
+EXPLICIT_CHECKS_SO="${SSQ_CHECKS_SO:-}"
+EXPLICIT_NOTES_SO="${DSIG_SOLANA_SBF_SO:-}"
+EXPLICIT_VAULT_NODE_SO="${VAULT_NODE_SO:-}"
+EXPLICIT_VAULT_NODE_OPCODES="${VAULT_NODE_OPCODES:-}"
+EXPLICIT_STAKE_SO="${SOLANA_SQUARED_STAKE_SO:-}"
+EXPLICIT_STAKE_OPCODES="${STAKE_OPCODES:-}"
+EXPLICIT_TRAMPOLINE_SO="${SOLANA_SQUARED_TRAMPOLINE_SO:-${TRAMPOLINE_SO:-}}"
+EXPLICIT_LAST_PROOF_SO="${SOLANA_SQUARED_LAST_PROOF_SO:-}"
+EXPLICIT_ESCAPE_SO="${SOLANA_SQUARED_ESCAPE_SO:-}"
+EXPLICIT_L1_DIR="${SSQ_L1_DIR:-}"
+EXPLICIT_FLOOR_DIR="${SSQ_FLOOR_DIR:-}"
 
 # Which vault settles the batches. `custody`: Lean's vault_node.so beside a program that verifies the network's batches (last_proof.so) and one that
 # writes the receipts by which accounts leave it frozen (escape_item.so), for a private note on the word of dsig_solana_sbf.so. An operator whose verifier writes those too names its circuit in
@@ -117,6 +132,10 @@ NETWORK_NAME="${SSQ_NETWORK_NAME:-Solana² Devnet}"
 
 # Where the release was unpacked: `deploy` takes the binary and the page from it where they are not in the deployment directory yet.
 BUNDLE_DIR="${SSQ_BUNDLE:-${BUNDLE:-}}"
+# `upgrade`: optional manifest to compare against the standing network's, whether to keep the current web page, and whether to go on when the old binary cannot read the disk afterwards.
+UPGRADE_MANIFEST="${SSQ_UPGRADE_MANIFEST:-}"
+UPGRADE_NO_WEB=0
+ALLOW_NO_WAY_BACK=0
 # `teardown`: who gets what the network's keys, accounts and programs hold, whether that is done although its vault owes, and whether the release's files go too.
 SWEEP_TO="${SSQ_SWEEP_TO:-}"
 GIVE_UP_VAULT=0
@@ -213,7 +232,17 @@ Subcommands:
   swap          Cut over live `net-fi`, `bin/current`, `web/current`, units
                 (including 2 HORNET relays), and retire legacy services.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
-  back          Restore links, services and publications from `swap-<rev>.was`.
+  upgrade       Roll a new release's node (and page) onto the standing `net-fi` network,
+                under the same vault: refuses if the vault's programs, the step book,
+                the rooms or the manifest differ; pins each unit's binary on disk so
+                crashes or reboots mid-rollout start what was meant; rolls one host
+                after another, moving on only when the last is ready and a batch has
+                settled through it; checks that disk records stay readable to the old
+                binary (or says before beginning that there is no way back); and rolls
+                back automatically if a visitor does not get through.
+                REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
+  back          Restore links, services and publications from `swap-<rev>.was`, or
+                roll an upgraded release back host by host from `upgrade-<rev>.was`.
                 REFUSES unless BOTH `--execute-stage` AND `--confirm-public-cutover`.
   status        Read-only status of staged `ssqnew-*` units and `/network`, and whether
                 anybody is told when the network stops.
@@ -222,12 +251,16 @@ Subcommands:
 Safety Flags:
   --dry-run                   Default. Print planned commands/configs; mutate nothing.
   --execute-stage             Allow executing staging commands (`program`..`playwright`).
-  --confirm-public-cutover    Required with `--execute-stage` for `swap` and `back`.
+  --confirm-public-cutover    Required with `--execute-stage` for `swap`, `upgrade` and `back`.
 
 Options:
   --env-file PATH             Source operator env overrides (kept outside Git).
   --deploy-dir PATH           Deployment root (default: $SSQ_DEPLOY_DIR or ~/solana-squared-devnet).
   --rev SHA                   Release revision tag (default: git short HEAD).
+  --bundle PATH               Unpacked release directory (overrides SSQ_BUNDLE / BUNDLE).
+  --manifest PATH             With `upgrade`: manifest file to verify matches the standing network.
+  --no-web                    With `upgrade`: upgrade nodes and services only, leaving web/current as is.
+  --allow-no-way-back         With `upgrade`: proceed even when the old binary will not read disk records afterwards.
   --bin PATH                  Path to `solana-squared` binary.
   --web TAG                   Web release directory tag under `<deploy-dir>/web/<TAG>`.
   --vault custody|checks      Lean's vault beside a verifier of the network's circuits (default), or the
@@ -308,9 +341,13 @@ write_file_or_preview() {
 # --- Parse CLI flags ---
 SUBCMD=""
 EXTRA_ARGS=()
+CLI_REV_SET=0
+CLI_WEB_SET=0
+CLI_BIN_SET=0
+CLI_BUNDLE_SET=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--lottery-only|--erase|--give-up-vault|--help|--) ;;
+    --dry-run|--execute-stage|--confirm-public-cutover|--no-gpu|--credentials|--lottery-only|--erase|--give-up-vault|--no-web|--allow-no-way-back|--help|--) ;;
     --*) [[ $# -ge 2 && "$2" != --* ]] || die "$1 requires a value" ;;
   esac
   case "$1" in
@@ -319,9 +356,13 @@ while [[ $# -gt 0 ]]; do
     --confirm-public-cutover) CONFIRM_PUBLIC_CUTOVER=1; shift ;;
     --env-file) shift 2 ;;
     --deploy-dir) DEPLOY_DIR="$2"; shift 2 ;;
-    --rev) REV="$2"; BIN_TAG="$2"; shift 2 ;;
-    --bin) BIN="$2"; shift 2 ;;
-    --web) WEB_TAG="$2"; shift 2 ;;
+    --rev) REV="$2"; BIN_TAG="$2"; CLI_REV_SET=1; shift 2 ;;
+    --bundle) BUNDLE_DIR="$2"; CLI_BUNDLE_SET=1; shift 2 ;;
+    --manifest) UPGRADE_MANIFEST="$2"; shift 2 ;;
+    --no-web) UPGRADE_NO_WEB=1; shift ;;
+    --allow-no-way-back) ALLOW_NO_WAY_BACK=1; shift ;;
+    --bin) BIN="$2"; CLI_BIN_SET=1; shift 2 ;;
+    --web) WEB_TAG="$2"; CLI_WEB_SET=1; shift 2 ;;
     --vault) VAULT_KIND="$2"; shift 2 ;;
     --funder-key) FUNDER_KEY="$2"; shift 2 ;;
     --solana-bin-dir) SOLANA_BIN_DIR="$2"; shift 2 ;;
@@ -381,7 +422,7 @@ UNITS="$HOME/.config/systemd/user"
 RUNTIME_UNITS="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/user"
 BACKUP="$DEPLOY_DIR/swap-$REV.was"
 DONE="$NET_DIR/.done"
-if [[ "$EXECUTE" == 1 && "$SUBCMD" != back && "$SUBCMD" != refill && "$SUBCMD" != status ]]; then
+if [[ "$EXECUTE" == 1 && "$SUBCMD" != back && "$SUBCMD" != refill && "$SUBCMD" != status && "$SUBCMD" != upgrade ]]; then
   [[ ! -L "$NET_DIR" ]] && python3 -I -c 'import os, sys
 sys.exit(os.path.realpath(sys.argv[1]) == os.path.realpath(sys.argv[2]))' "$NET_DIR" "$DEPLOY_DIR/net-fi" || die "refusing to stage over an active or linked network"
 fi
@@ -2073,6 +2114,15 @@ PY
 }
 
 cmd_back() {
+  local upgrade_dir="$DEPLOY_DIR/upgrade-$REV.was"
+  if [[ -f "$upgrade_dir/status" ]]; then
+    case "$(cat "$upgrade_dir/status")" in
+      in-progress|done|rolling-back)
+        cmd_upgrade_back "$upgrade_dir"
+        return
+        ;;
+    esac
+  fi
   if [[ "$EXECUTE" == 0 ]]; then
     note "restore links, unit files, manifests and exactly the previously active services from $BACKUP"
     return
@@ -2081,6 +2131,1526 @@ cmd_back() {
   # A swap, or a way back, that was broken off before the links were changed has stopped services all the same.
   [[ -L "$DEPLOY_DIR/net-fi" ]] && { [[ "$DEPLOY_DIR/net-fi" -ef "$NET_DIR" ]] || [[ -f "$BACKUP/ready" && "$(readlink "$DEPLOY_DIR/net-fi")" == "$(cat "$BACKUP/net-fi")" ]]; } || die "revision is not current"
   restore_release
+}
+
+# --- Rolling in-place upgrade of the standing network under the same vault ---
+
+realpath_py() {
+  python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+upgrade_lock() {
+  mkdir -p "$DEPLOY_DIR"
+  exec 9> "$DEPLOY_DIR/.upgrade.lock"
+  flock -n 9 || die "another upgrade or rollback is running in $DEPLOY_DIR"
+}
+
+unit_name_norm() {
+  case "$1" in
+    *.service) printf '%s' "$1" ;;
+    *) printf '%s.service' "$1" ;;
+  esac
+}
+
+# UNIT: print the arguments after the binary path from the base systemd unit file (never from release.conf).
+base_unit_execstart() {
+  local unit base inst=""
+  unit="$(unit_name_norm "$1")"
+  if [[ "$unit" == solana2@*.service ]]; then
+    inst="${unit#solana2@}"
+    inst="${inst%.service}"
+    base="$UNITS/solana2@.service"
+  else
+    base="$UNITS/$unit"
+  fi
+  [[ -r "$base" ]] || die "missing unit file $base"
+  python3 -I - "$base" "$inst" <<'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+inst = sys.argv[2]
+exec_line = None
+for line in text.splitlines():
+    s = line.strip()
+    if s.startswith("ExecStart="):
+        val = s[len("ExecStart="):].strip()
+        if val:
+            exec_line = val
+if not exec_line:
+    sys.exit(f"no ExecStart= in {sys.argv[1]}")
+if inst:
+    exec_line = exec_line.replace("%i", inst)
+parts = exec_line.split(None, 1)
+if len(parts) < 2:
+    sys.exit(f"unexpected ExecStart= in {sys.argv[1]}: {exec_line}")
+print(parts[1])
+PY
+}
+
+# UNIT TARGET_BIN: pin this unit's own binary in a per-unit systemd drop-in on disk so a crash or reboot starts what was meant.
+pin_unit_binary() {
+  local unit target_bin args dropin
+  unit="$(unit_name_norm "$1")"
+  target_bin="$2"
+  args="$(base_unit_execstart "$unit")"
+  dropin="$UNITS/${unit}.d/release.conf"
+  write_file_or_preview "$dropin" 644 <<EOF
+[Service]
+ExecStart=
+ExecStart=${target_bin} ${args}
+EOF
+}
+
+# UNIT: binary path pinned in release.conf, or empty if none.
+unit_pinned_bin() {
+  local unit dropin
+  unit="$(unit_name_norm "$1")"
+  dropin="$UNITS/${unit}.d/release.conf"
+  [[ -r "$dropin" ]] || return 0
+  python3 -I - "$dropin" <<'PY'
+import pathlib, sys
+for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    s = line.strip()
+    if s.startswith("ExecStart="):
+        val = s[len("ExecStart="):].strip()
+        if val:
+            print(val.split(None, 1)[0])
+            break
+PY
+}
+
+# Remove only our temporary release.conf drop-ins (never memory.conf or other drop-ins).
+clear_release_dropins() {
+  local f dir
+  [[ -d "$UNITS" ]] || return 0
+  for f in "$UNITS"/solana2*.service.d/release.conf; do
+    [[ -e "$f" ]] || continue
+    dir="$(dirname "$f")"
+    rm -f -- "$f"
+    rmdir "$dir" 2>/dev/null || true
+  done
+}
+
+# UNIT TARGET_BIN: true iff UNIT is active, pinned (or linked) to TARGET_BIN, and its running executable matches TARGET_BIN.
+unit_is_on() {
+  local unit target_bin want pinned actual pid exe
+  unit="$(unit_name_norm "$1")"
+  target_bin="$2"
+  systemctl --user is-active --quiet "$unit" || return 1
+  want="$(realpath_py "$target_bin")"
+  pinned="$(unit_pinned_bin "$unit")"
+  if [[ -n "$pinned" ]]; then
+    actual="$(realpath_py "$pinned")"
+  else
+    actual="$(realpath_py "$DEPLOY_DIR/bin/current/solana-squared")"
+  fi
+  [[ "$actual" == "$want" ]] || return 1
+  pid="$(systemctl --user show -p MainPID --value "$unit" 2>/dev/null || true)"
+  if [[ "$pid" =~ ^[1-9][0-9]*$ && -L "/proc/$pid/exe" ]]; then
+    exe="$(realpath_py "/proc/$pid/exe" 2>/dev/null || true)"
+    [[ -z "$exe" || "$exe" == "$want" ]] || return 1
+  fi
+  return 0
+}
+
+# BIN: print the commit label reported by `--version`, or empty if unlabelled.
+binary_build_label() {
+  local out label
+  out="$("$1" --version 2>/dev/null || true)"
+  label="${out#solana-squared }"
+  if [[ -z "$label" || "$label" == "$out" || "$label" == *"names no commit"* ]]; then
+    return 0
+  fi
+  printf '%s' "$label"
+}
+
+# LIVE_NET: load live front/faucet/explorer addresses from front.toml when present.
+upgrade_load_live_front() {
+  local live_net="$1"
+  [[ -r "$live_net/front.toml" ]] || return 0
+  eval "$(python3 -I - "$live_net/front.toml" <<'PY'
+import shlex, sys, tomllib
+d = tomllib.loads(open(sys.argv[1], encoding="utf-8").read())
+def strip_http(u):
+    if not isinstance(u, str): return ""
+    for p in ("http://", "https://"):
+        if u.startswith(p): return u[len(p):].rstrip("/")
+    return u.rstrip("/")
+if d.get("bind_addr"):
+    print("PUBLIC_BIND_ADDR=" + shlex.quote(d["bind_addr"]))
+if d.get("faucet"):
+    print("PUBLIC_FAUCET_ADDR=" + shlex.quote(strip_http(d["faucet"])))
+if d.get("explorer"):
+    print("PUBLIC_EXPLORER_ADDR=" + shlex.quote(strip_http(d["explorer"])))
+PY
+)"
+}
+
+# LIVE_NET: print rolling host groups, one per line: "<host_label> <kind> <unit1> [unit2 ...]"
+# Producers are grouped with their matching committee member, smallest stake first (canary) ending at host-0 (sequencer + committee-0).
+discover_upgrade_hosts() {
+  local live_net="$1"
+  python3 -I - "$live_net" <<'PY'
+import glob, os, sys, tomllib
+live = sys.argv[1]
+m = tomllib.loads(open(os.path.join(live, "network.toml"), encoding="utf-8").read())
+nodes = {}
+for p in sorted(glob.glob(os.path.join(live, "*.toml"))):
+    base = os.path.basename(p)[:-5]
+    if base in ("network", "cluster", "front", "front-stage", "front-public"):
+        continue
+    d = tomllib.loads(open(p, encoding="utf-8").read())
+    role = d.get("role")
+    if isinstance(role, str):
+        nodes[base] = d
+
+producers = (m.get("producers") or {}).get("list") or []
+emitted = set()
+if producers:
+    # Order by ascending stake (smallest first as canary), breaking ties by higher index first (so host-0 is last).
+    order = sorted(range(len(producers)), key=lambda i: (int(producers[i].get("stake", 0)), -i))
+    for i in order:
+        units = []
+        c = f"committee-{i}"
+        p = "sequencer" if i == 0 else f"producer-{i}"
+        if c in nodes:
+            units.append(f"solana2@{c}.service"); emitted.add(c)
+        if p in nodes:
+            units.append(f"solana2@{p}.service"); emitted.add(p)
+        if units:
+            print(f"host-{i} producer-host " + " ".join(units))
+else:
+    committees = sorted((int(k.split("-", 1)[1]), k) for k in nodes if k.startswith("committee-"))
+    for idx, c in reversed(committees):
+        print(f"committee-{idx} committee-host solana2@{c}.service")
+        emitted.add(c)
+    if "sequencer" in nodes:
+        print("sequencer sequencer-host solana2@sequencer.service")
+        emitted.add("sequencer")
+
+provers = sorted((int(k.split("-", 1)[1]), k) for k in nodes if k.startswith("prover-"))
+for _, pr in provers:
+    print(f"{pr} prover-host solana2@{pr}.service")
+    emitted.add(pr)
+if "watchtower" in nodes:
+    print("watchtower watchtower-host solana2@watchtower.service")
+    emitted.add("watchtower")
+if "light-client" in nodes:
+    print("light-client light-client-host solana2@light-client.service")
+    emitted.add("light-client")
+for rest in sorted(set(nodes) - emitted):
+    print(f"{rest} other-host solana2@{rest}.service")
+PY
+}
+
+# Run all pre-flight upgrade compatibility checks (vault programs, step book, rooms, manifest, disk record readability).
+# Prints NO_WAY_BACK reason into UPGRADE_NO_WAY_BACK_REASON when the old binary cannot read disk records afterwards.
+upgrade_check_compat() {
+  local live_net="$1" old_bin="$2" cand_bin="$3" tmp="$4"
+  UPGRADE_NO_WAY_BACK_REASON=""
+
+  # 1. Bundle integrity (SHA256SUMS), vault programs, rooms, step book / verifier / floor artifacts, and manifest files.
+  local env_dump="$tmp/standing.env.json"
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$live_net/node.env"
+    set +a
+    python3 -I -c 'import json, os; print(json.dumps(dict(os.environ)))' > "$env_dump"
+  )
+  local bundle_env_dump="$tmp/bundle.env.json"
+  if [[ -n "$BUNDLE_DIR" && -r "$BUNDLE_DIR/operator.env" ]]; then
+    env -i PATH="$PATH" HOME="$HOME" bash -c 'set -a; source "$1"; set +a; python3 -I -c "import json, os; print(json.dumps(dict(os.environ)))"' _ "$BUNDLE_DIR/operator.env" > "$bundle_env_dump"
+  else
+    printf '{}\n' > "$bundle_env_dump"
+  fi
+
+  local cli_env_dump="$tmp/cli.env.json"
+  python3 -I - "$VAULT_KIND" "$EXPLICIT_CHECKS_SO" "$EXPLICIT_NOTES_SO" "$EXPLICIT_VAULT_NODE_SO" "$EXPLICIT_VAULT_NODE_OPCODES" "$EXPLICIT_STAKE_SO" "$EXPLICIT_STAKE_OPCODES" "$EXPLICIT_TRAMPOLINE_SO" "$EXPLICIT_LAST_PROOF_SO" "$EXPLICIT_ESCAPE_SO" "$EXPLICIT_L1_DIR" "$EXPLICIT_FLOOR_DIR" <<'PY' > "$cli_env_dump"
+import json, sys
+keys = ["SSQ_VAULT", "SSQ_CHECKS_SO", "DSIG_SOLANA_SBF_SO", "SOLANA_SQUARED_SBF_SO", "VAULT_NODE_OPCODES",
+        "SOLANA_SQUARED_STAKE_SO", "STAKE_OPCODES", "SOLANA_SQUARED_TRAMPOLINE_SO", "SOLANA_SQUARED_LAST_PROOF_SO",
+        "SOLANA_SQUARED_ESCAPE_SO", "SSQ_L1_DIR", "SSQ_FLOOR_DIR"]
+print(json.dumps(dict(zip(keys, sys.argv[1:]))))
+PY
+
+  python3 -I - "$live_net" "$BUNDLE_DIR" "$UPGRADE_MANIFEST" "$env_dump" "$bundle_env_dump" "$cli_env_dump" "$tmp/new-paths.json" <<'PY'
+import hashlib, json, os, pathlib, sys, tomllib
+
+live_net = pathlib.Path(sys.argv[1])
+bundle_dir = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
+explicit_manifest = pathlib.Path(sys.argv[3]) if sys.argv[3] else None
+standing = json.loads(pathlib.Path(sys.argv[4]).read_text())
+bundle_env = json.loads(pathlib.Path(sys.argv[5]).read_text())
+cli_env = json.loads(pathlib.Path(sys.argv[6]).read_text())
+out_paths = pathlib.Path(sys.argv[7])
+
+def sha256(path: pathlib.Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def fail(msg: str):
+    sys.stderr.write(f"error: refusing upgrade: {msg}\n")
+    sys.exit(1)
+
+# 1a. Bundle SHA256SUMS verification
+if bundle_dir is not None:
+    if not bundle_dir.is_dir():
+        fail(f"bundle directory does not exist: {bundle_dir}")
+    sums = bundle_dir / "SHA256SUMS"
+    if sums.is_file():
+        for lineno, raw in enumerate(sums.read_text(encoding="utf-8").splitlines(), 1):
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                fail(f"{sums}:{lineno}: malformed checksum line")
+            want, rel = parts[0], parts[1].lstrip("*")
+            target = (bundle_dir / rel).resolve()
+            try:
+                target.relative_to(bundle_dir.resolve())
+            except ValueError:
+                fail(f"{sums}:{lineno}: path escapes bundle: {rel}")
+            if not target.is_file():
+                fail(f"{sums}:{lineno}: missing file {rel}")
+            got = sha256(target)
+            if got != want:
+                fail(f"{sums}:{lineno}: checksum mismatch for {rel}")
+
+# 1b. Standing manifest
+m = tomllib.loads((live_net / "network.toml").read_text(encoding="utf-8"))
+vault_kind = "checks" if m.get("custody") is None else "custody"
+if standing.get("SSQ_VAULT", "custody") != vault_kind:
+    fail(f"standing node.env SSQ_VAULT={standing.get('SSQ_VAULT')} disagrees with network.toml ({vault_kind})")
+
+# 1c. Explicit or bundle network.toml manifest comparison
+for label, cand_m_path in [
+    ("--manifest", explicit_manifest),
+    ("bundle network.toml", (bundle_dir / "network.toml") if (bundle_dir and (bundle_dir / "network.toml").is_file()) else None),
+]:
+    if cand_m_path is None:
+        continue
+    if not cand_m_path.is_file():
+        fail(f"{label} not found: {cand_m_path}")
+    cand_m = tomllib.loads(cand_m_path.read_text(encoding="utf-8"))
+    if cand_m != m:
+        diff_keys = sorted({k for k in set(m) | set(cand_m) if m.get(k) != cand_m.get(k)})
+        fail(f"manifest differs from standing network ({label}; keys: {', '.join(diff_keys)})")
+
+# 1d. Bundle operator.env immutable network identity comparison
+if bundle_env:
+    if "SSQ_VAULT" in bundle_env and bundle_env["SSQ_VAULT"] != vault_kind:
+        fail(f"manifest/vault kind differs: standing is {vault_kind}, bundle operator.env has SSQ_VAULT={bundle_env['SSQ_VAULT']}")
+    if "SSQ_LOTTERY_ONLY" in bundle_env:
+        standing_lottery = "1" if m.get("two_gear") is None else "0"
+        if bundle_env["SSQ_LOTTERY_ONLY"] != standing_lottery:
+            fail(f"manifest clock differs: standing lottery_only={standing_lottery}, bundle operator.env has SSQ_LOTTERY_ONLY={bundle_env['SSQ_LOTTERY_ONLY']}")
+    if "SSQ_SLOT_LEN" in bundle_env and m.get("slot_len") is not None:
+        if str(m["slot_len"]) != str(bundle_env["SSQ_SLOT_LEN"]):
+            fail(f"manifest slot_len differs: standing={m['slot_len']}, bundle operator.env={bundle_env['SSQ_SLOT_LEN']}")
+    if "SSQ_PRODUCERS" in bundle_env and m.get("producers", {}).get("list"):
+        standing_stakes = ",".join(str(p["stake"]) for p in m["producers"]["list"])
+        if standing_stakes != bundle_env["SSQ_PRODUCERS"]:
+            fail(f"manifest producers differ: standing={standing_stakes}, bundle operator.env={bundle_env['SSQ_PRODUCERS']}")
+    if "SSQ_TICKETS" in bundle_env and m.get("ticket_slab", {}).get("tickets") is not None:
+        if str(m["ticket_slab"]["tickets"]) != str(bundle_env["SSQ_TICKETS"]):
+            fail(f"manifest ticket_slab differs: standing={m['ticket_slab']['tickets']}, bundle operator.env={bundle_env['SSQ_TICKETS']}")
+    if "SSQ_RELAYS" in bundle_env:
+        has_relays = m.get("relays") is not None
+        want_relays = str(bundle_env["SSQ_RELAYS"]) != "0"
+        if has_relays != want_relays:
+            fail(f"manifest relays differ: standing has_relays={has_relays}, bundle operator.env SSQ_RELAYS={bundle_env['SSQ_RELAYS']}")
+
+# 1e. Vault programs byte-for-byte comparison
+if vault_kind == "checks":
+    prog_vars = [
+        ("solana_squared_sbf.so", "SSQ_CHECKS_SO"),
+        ("trampoline.so", "SOLANA_SQUARED_TRAMPOLINE_SO"),
+        ("dsig_solana_sbf.so", "DSIG_SOLANA_SBF_SO"),
+    ]
+else:
+    prog_vars = [
+        ("vault_node.so", "SOLANA_SQUARED_SBF_SO"),
+        ("vault_node.opcodes", "VAULT_NODE_OPCODES"),
+        ("stake.so", "SOLANA_SQUARED_STAKE_SO"),
+        ("stake.opcodes", "STAKE_OPCODES"),
+        ("trampoline.so", "SOLANA_SQUARED_TRAMPOLINE_SO"),
+        ("last_proof.so", "SOLANA_SQUARED_LAST_PROOF_SO"),
+    ]
+    c = m.get("custody") or {}
+    if c.get("escape_verifier"):
+        prog_vars.extend([
+            ("escape_item.so", "SOLANA_SQUARED_ESCAPE_SO"),
+            ("dsig_solana_sbf.so", "DSIG_SOLANA_SBF_SO"),
+        ])
+    if c.get("crossing"):
+        prog_vars.append(("crossing.so", "SOLANA_SQUARED_CROSSING_SO"))
+
+bundle_progs = (bundle_dir / "programs") if (bundle_dir and (bundle_dir / "programs").is_dir()) else None
+for default_name, var in prog_vars:
+    old_val = standing.get(var, "")
+    if not old_val:
+        continue
+    old_p = pathlib.Path(old_val)
+    if not old_p.is_file():
+        fail(f"standing network program missing on disk: {var}={old_p}")
+    new_p = None
+    if bundle_progs is not None:
+        base = old_p.name
+        cand = bundle_progs / base
+        if not cand.is_file() and (bundle_progs / "last-proof-samples" / base).is_file():
+            cand = bundle_progs / "last-proof-samples" / base
+        if not cand.is_file():
+            fail(f"vault program {base} ({var}) is missing from new bundle {bundle_progs}")
+        new_p = cand
+    elif cli_env.get(var) and pathlib.Path(cli_env[var]).is_file() and os.path.realpath(cli_env[var]) != os.path.realpath(old_p):
+        new_p = pathlib.Path(cli_env[var])
+    if new_p is not None:
+        h_old, h_new = sha256(old_p), sha256(new_p)
+        if h_old != h_new:
+            fail(f"vault program {old_p.name} differs (standing={h_old[:16]}, new={h_new[:16]})")
+
+# 1f. Rooms and step book / verifier / floor artifacts byte-for-byte comparison
+old_l1 = pathlib.Path(standing["SSQ_L1_DIR"]) if standing.get("SSQ_L1_DIR") else None
+old_floor = pathlib.Path(standing["SSQ_FLOOR_DIR"]) if standing.get("SSQ_FLOOR_DIR") else None
+new_l1 = None
+new_floor = None
+if bundle_dir is not None and (bundle_dir / "artifacts").is_dir():
+    new_l1 = bundle_dir / "artifacts/sem_vm/solana_squared_l1"
+    new_floor = bundle_dir / "artifacts"
+else:
+    if cli_env.get("SSQ_L1_DIR") and old_l1 and pathlib.Path(cli_env["SSQ_L1_DIR"]).is_dir() and os.path.realpath(cli_env["SSQ_L1_DIR"]) != os.path.realpath(old_l1):
+        new_l1 = pathlib.Path(cli_env["SSQ_L1_DIR"])
+    if cli_env.get("SSQ_FLOOR_DIR") and old_floor and pathlib.Path(cli_env["SSQ_FLOOR_DIR"]).is_dir() and os.path.realpath(cli_env["SSQ_FLOOR_DIR"]) != os.path.realpath(old_floor):
+        new_floor = pathlib.Path(cli_env["SSQ_FLOOR_DIR"])
+
+def tree_hashes(root: pathlib.Path, pred=None):
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if pred and not pred(rel):
+            continue
+        out[rel] = sha256(p)
+    return out
+
+def diff_trees(label: str, old_d: pathlib.Path, new_d: pathlib.Path, pred=None):
+    if not old_d.is_dir():
+        fail(f"standing {label} directory missing: {old_d}")
+    if not new_d.is_dir():
+        fail(f"new release lacks {label} directory: {new_d}")
+    a, b = tree_hashes(old_d, pred), tree_hashes(new_d, pred)
+    if a != b:
+        changed = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+        shown = ", ".join(changed[:8]) + (f" (+{len(changed) - 8} more)" if len(changed) > 8 else "")
+        fail(f"{label} differ between standing network and new release: {shown}")
+
+if old_l1 and new_l1:
+    diff_trees("rooms", old_l1, new_l1)
+    old_ver, new_ver = old_l1.parent / "verifier", new_l1.parent / "verifier"
+    if old_ver.is_dir() or new_ver.is_dir():
+        diff_trees("step book verifier", old_ver, new_ver)
+    old_root, new_root = old_l1.parent / "solana_squared_root.semstate", new_l1.parent / "solana_squared_root.semstate"
+    if old_root.is_file() or new_root.is_file():
+        if not (old_root.is_file() and new_root.is_file()) or sha256(old_root) != sha256(new_root):
+            fail("step book root (solana_squared_root.semstate) differs between standing network and new release")
+
+if old_floor and new_floor:
+    floor_pred = lambda rel: "/" not in rel and (rel.endswith(".export") or ".zl" in rel)
+    old_fl = tree_hashes(old_floor, floor_pred)
+    new_fl = tree_hashes(new_floor, floor_pred)
+    if old_fl != new_fl:
+        changed = sorted(k for k in set(old_fl) | set(new_fl) if old_fl.get(k) != new_fl.get(k))
+        shown = ", ".join(changed[:8]) + (f" (+{len(changed) - 8} more)" if len(changed) > 8 else "")
+        fail(f"step book floor statements differ between standing network and new release: {shown}")
+
+out_paths.write_text(json.dumps({
+    "new_l1_dir": str(new_l1) if new_l1 else standing.get("SSQ_L1_DIR", ""),
+    "new_floor_dir": str(new_floor) if new_floor else standing.get("SSQ_FLOOR_DIR", ""),
+    "bundle_no_way_back": bundle_env.get("SSQ_NO_WAY_BACK", ""),
+}))
+PY
+
+  local check_l1_dir check_floor_dir bundle_nwb
+  check_l1_dir="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["new_l1_dir"])' "$tmp/new-paths.json")"
+  check_floor_dir="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["new_floor_dir"])' "$tmp/new-paths.json")"
+  bundle_nwb="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["bundle_no_way_back"])' "$tmp/new-paths.json")"
+
+  # 2. Public manifest export parity between old binary and new binary on the standing network.
+  if [[ "$EXECUTE" == 0 ]]; then
+    note "checking manifest export parity: $(quote_cmd "$cand_bin" manifest --manifest "$live_net/network.toml" --out "$tmp/new-manifest.toml")"
+  fi
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$live_net/node.env"
+    set +a
+    "$old_bin" manifest --manifest "$live_net/network.toml" --out "$tmp/old-manifest.toml" > /dev/null
+  ) || die "refusing upgrade: standing binary failed to export manifest for $live_net/network.toml"
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$live_net/node.env"
+    [[ -z "$check_l1_dir" ]] || export SSQ_L1_DIR="$check_l1_dir"
+    [[ -z "$check_floor_dir" ]] || export SSQ_FLOOR_DIR="$check_floor_dir"
+    set +a
+    "$cand_bin" manifest --manifest "$live_net/network.toml" --out "$tmp/new-manifest.toml" > /dev/null
+  ) || die "refusing upgrade: new binary failed to export manifest for $live_net/network.toml"
+  python3 -I - "$tmp/old-manifest.toml" "$tmp/new-manifest.toml" <<'PY' || die "refusing upgrade: manifest exported by new binary differs from standing binary"
+import sys, tomllib
+a = tomllib.loads(open(sys.argv[1], encoding="utf-8").read())
+b = tomllib.loads(open(sys.argv[2], encoding="utf-8").read())
+if a != b:
+    diff = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+    sys.stderr.write(f"manifest keys differ: {', '.join(diff)}\n")
+    sys.exit(1)
+PY
+
+  # 3. Binary-level `check` on standing configs: step book, ledger name, room VK, on-chain program sources, keys, WALs.
+  local node_names=() n check_out check_rc
+  local saved_net_dir="$NET_DIR" saved_exec="$EXECUTE"
+  NET_DIR="$live_net" EXECUTE=1
+  node_list
+  NET_DIR="$saved_net_dir" EXECUTE="$saved_exec"
+
+  run_cand_check() {
+    local cfg="$1" mode="$2"
+    local args=(check --config "$cfg")
+    [[ "$mode" == offline ]] && args+=(--offline)
+    (
+      set -a
+      # shellcheck disable=SC1090
+      source "$live_net/node.env"
+      [[ -z "$check_l1_dir" ]] || export SSQ_L1_DIR="$check_l1_dir"
+      [[ -z "$check_floor_dir" ]] || export SSQ_FLOOR_DIR="$check_floor_dir"
+      set +a
+      "$cand_bin" "${args[@]}" 2>&1
+    )
+  }
+
+  for n in "${node_names[@]}"; do
+    local mode=offline
+    if [[ "$n" == sequencer || "$n" == prover-0 ]]; then mode=online; fi
+    check_rc=0
+    check_out="$(run_cand_check "$live_net/$n.toml" "$mode")" || check_rc=$?
+    if [[ "$check_rc" != 0 ]]; then
+      # On a healthy already-running network, a settler's purse can have spent below what a fresh start asks for;
+      # warn instead of refusing when purse balance is the sole FAIL line, while still refusing any other FAIL.
+      local purse_warn=""
+      if [[ "$mode" == online ]] && purse_warn="$(python3 -I -c '
+import sys
+fails = [l for l in sys.stdin.read().splitlines() if l.startswith("FAIL ")]
+if fails and all("pays for this node" in l and "it needs" in l for l in fails):
+    print("; ".join(l[5:].strip() for l in fails))
+    sys.exit(0)
+sys.exit(1)
+' <<<"$check_out")"; then
+        note "warning: $n purse is below fresh-start threshold (continuing upgrade of running network): $purse_warn"
+      else
+        printf '%s\n' "$check_out" >&2
+        die "refusing upgrade: $cand_bin check failed on $live_net/$n.toml"
+      fi
+    fi
+    if grep -qE 'is built from the sources|does not say from which sources' <<<"$check_out"; then
+      printf '%s\n' "$check_out" >&2
+      die "refusing upgrade: vault program on Solana differs from new binary's sources ($n)"
+    fi
+  done
+
+  # 4. Disk record readability & no-way-back check (before touching any live unit).
+  local reasons=() wal_dir
+  for n in "${node_names[@]}"; do
+    wal_dir="$(python3 -I -c 'import sys, tomllib; print(tomllib.loads(open(sys.argv[1], encoding="utf-8").read()).get("wal_dir", ""))' "$live_net/$n.toml")"
+    [[ -n "$wal_dir" && -f "$wal_dir/node.wal" ]] || continue
+    if ! "$cand_bin" wal --dir "$wal_dir" > /dev/null 2>&1; then
+      die "refusing upgrade: new binary cannot read existing WAL at $wal_dir"
+    fi
+    if ! "$old_bin" wal --dir "$wal_dir" > /dev/null 2>&1; then
+      reasons+=("old binary already cannot read $wal_dir/node.wal")
+    fi
+  done
+
+  # 4b. Unkeyed-to-SSQKEYED log migration probe (using exact BLAKE3 SSQKEYED header from durable.rs).
+  local unkeyed_log
+  unkeyed_log="$(python3 -I - "$live_net" "$tmp/keyed-probe" <<'PY'
+import glob, os, pathlib, struct, sys
+
+live = pathlib.Path(sys.argv[1])
+probe = pathlib.Path(sys.argv[2])
+unkeyed = []
+for pat in ("wal/*/node.wal", "wal/*/made.log"):
+    for p in sorted(live.glob(pat)):
+        if p.is_file() and p.stat().st_size > 0:
+            head = p.read_bytes()[:8]
+            if head != b"SSQKEYED":
+                unkeyed.append(str(p))
+if not unkeyed:
+    sys.exit(0)
+
+# Pure-Python single-chunk BLAKE3 (len <= 1024) matching durable.rs Frames::head_sum.
+IV = [0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19]
+PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+M32 = 0xFFFFFFFF
+def ror(x, n): return ((x >> n) | ((x << (32 - n)) & M32)) & M32
+def g(s, a, b, c, d, mx, my):
+    s[a] = (s[a] + s[b] + mx) & M32; s[d] = ror(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & M32;      s[b] = ror(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b] + my) & M32; s[d] = ror(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & M32;      s[b] = ror(s[b] ^ s[c], 7)
+def compress(cv, block, blen, flags):
+    m = list(struct.unpack("<16I", block.ljust(64, b"\0")))
+    s = list(cv) + IV[:4] + [0, 0, blen, flags]
+    for _ in range(7):
+        g(s,0,4,8,12,m[0],m[1]);  g(s,1,5,9,13,m[2],m[3])
+        g(s,2,6,10,14,m[4],m[5]); g(s,3,7,11,15,m[6],m[7])
+        g(s,0,5,10,15,m[8],m[9]); g(s,1,6,11,12,m[10],m[11])
+        g(s,2,7,8,13,m[12],m[13]);g(s,3,4,9,14,m[14],m[15])
+        m = [m[i] for i in PERM]
+    return [(s[i] ^ s[i + 8]) & M32 for i in range(8)]
+def blake3_short(data: bytes) -> bytes:
+    cv = list(IV)
+    blocks = [data[i:i+64] for i in range(0, len(data), 64)] or [b""]
+    for i, b in enumerate(blocks):
+        fl = (1 if i == 0 else 0) | ((2 | 8) if i == len(blocks) - 1 else 0)
+        cv = compress(cv, b, len(b), fl)
+    return struct.pack("<8I", *cv)
+
+probe.mkdir(parents=True, exist_ok=True)
+key = bytes(range(1, 33))
+tag = blake3_short(b"solana-squared.wal.frame/v1" + b"SSQKEYED" + key)[:8]
+(probe / "node.wal").write_bytes(b"SSQKEYED" + key + tag)
+print(unkeyed[0])
+PY
+)"
+  if [[ -n "$unkeyed_log" ]]; then
+    if "$cand_bin" wal --dir "$tmp/keyed-probe" > /dev/null 2>&1 && ! "$old_bin" wal --dir "$tmp/keyed-probe" > /dev/null 2>&1; then
+      reasons+=("existing log $unkeyed_log is unkeyed; the new binary rewrites it under SSQKEYED and the old binary cannot read keyed logs")
+    fi
+  fi
+
+  # 4c. Explicit bundle / environment one-way markers or sample WAL check.
+  if [[ "${SSQ_NO_WAY_BACK:-0}" == 1 || "$bundle_nwb" == 1 ]]; then
+    reasons+=("SSQ_NO_WAY_BACK=1 declared for this release")
+  fi
+  if [[ -n "$BUNDLE_DIR" ]]; then
+    local marker
+    for marker in "$BUNDLE_DIR/NO_WAY_BACK" "$BUNDLE_DIR/ONE_WAY_UPGRADE"; do
+      if [[ -e "$marker" ]]; then
+        reasons+=("bundle marks one-way upgrade ($(head -n 1 "$marker" 2>/dev/null || basename "$marker"))")
+      fi
+    done
+    if [[ -f "$BUNDLE_DIR/disk-format" ]]; then
+      local old_fmt="" new_fmt
+      new_fmt="$(tr -d ' \r\n' < "$BUNDLE_DIR/disk-format")"
+      if [[ -f "$live_net/.disk-format" ]]; then
+        old_fmt="$(tr -d ' \r\n' < "$live_net/.disk-format")"
+      elif [[ -n "$check_l1_dir" ]]; then
+        local old_bundle_fmt
+        old_bundle_fmt="$(python3 -I -c 'import json, pathlib, sys; p = json.load(open(sys.argv[1])).get("SSQ_L1_DIR",""); print(pathlib.Path(p).parents[2] / "disk-format" if len(pathlib.Path(p).parents) > 2 else "")' "$env_dump")"
+        [[ -f "$old_bundle_fmt" ]] && old_fmt="$(tr -d ' \r\n' < "$old_bundle_fmt")"
+      fi
+      if [[ -n "$old_fmt" && "$old_fmt" != "$new_fmt" ]]; then
+        reasons+=("disk format changes from $old_fmt to $new_fmt")
+      fi
+    fi
+    if [[ -f "$BUNDLE_DIR/wal-sample/node.wal" ]]; then
+      if ! "$old_bin" wal --dir "$BUNDLE_DIR/wal-sample" > /dev/null 2>&1; then
+        reasons+=("old binary cannot read records written by the new binary ($BUNDLE_DIR/wal-sample)")
+      fi
+    fi
+  fi
+
+  if (( ${#reasons[@]} > 0 )); then
+    UPGRADE_NO_WAY_BACK_REASON="$(printf '%s; ' "${reasons[@]}")"
+    UPGRADE_NO_WAY_BACK_REASON="${UPGRADE_NO_WAY_BACK_REASON%; }"
+    note "NO WAY BACK: $UPGRADE_NO_WAY_BACK_REASON"
+    if [[ "$ALLOW_NO_WAY_BACK" != 1 ]]; then
+      die "NO WAY BACK: $UPGRADE_NO_WAY_BACK_REASON — the old binary will not read the disk afterwards. Pass --allow-no-way-back to proceed without rollback"
+    fi
+    note "proceeding with --allow-no-way-back (automatic and manual rollback disabled)"
+  fi
+}
+
+# Copy the new binary (and web page, if requested) from BUNDLE_DIR or an external --bin into DEPLOY_DIR/bin/<tag> after compat checks pass.
+upgrade_install_release() {
+  local bin_tag="$1" web_tag="$2" src_bin="$3" tmp
+  local bin_dir="$DEPLOY_DIR/bin/$bin_tag"
+  local dest_bin="$bin_dir/solana-squared"
+  if [[ ! -x "$dest_bin" || ( -x "$src_bin" && ! "$src_bin" -ef "$dest_bin" ) ]]; then
+    local copy_from="$src_bin"
+    if [[ ! -x "$copy_from" ]]; then
+      [[ -n "$BUNDLE_DIR" && -x "$BUNDLE_DIR/bin/solana-squared" ]] || die "no executable binary at $src_bin or $BUNDLE_DIR/bin/solana-squared"
+      copy_from="$BUNDLE_DIR/bin/solana-squared"
+    fi
+    mkdir -p "$bin_dir"
+    cp -- "$copy_from" "$dest_bin.new"
+    chmod 755 "$dest_bin.new"
+    mv -T -- "$dest_bin.new" "$dest_bin"
+    note "installed $dest_bin from $copy_from"
+  fi
+  if [[ -n "$web_tag" && ! -s "$DEPLOY_DIR/web/$web_tag/index.html" ]]; then
+    [[ -n "$BUNDLE_DIR" && -s "$BUNDLE_DIR/web/index.html" ]] || die "missing built web app at $DEPLOY_DIR/web/$web_tag and $BUNDLE_DIR/web"
+    mkdir -p "$DEPLOY_DIR/web"
+    tmp="$DEPLOY_DIR/web/.$web_tag.new.$$"
+    rm -rf -- "$tmp"
+    cp -r -- "$BUNDLE_DIR/web" "$tmp"
+    mv -T -- "$tmp" "$DEPLOY_DIR/web/$web_tag"
+    note "installed $DEPLOY_DIR/web/$web_tag from $BUNDLE_DIR"
+  fi
+}
+
+# LIVE_NET OLD_BIN UNITS...: verify OLD_BIN still reads every node WAL of these units.
+upgrade_check_old_reads_wals() {
+  local live_net="$1" old_bin="$2"
+  shift 2
+  local unit node wal_dir
+  for unit in "$@"; do
+    [[ "$unit" == solana2@*.service ]] || continue
+    node="${unit#solana2@}"
+    node="${node%.service}"
+    [[ -r "$live_net/$node.toml" ]] || continue
+    wal_dir="$(python3 -I -c 'import sys, tomllib; print(tomllib.loads(open(sys.argv[1], encoding="utf-8").read()).get("wal_dir", ""))' "$live_net/$node.toml")"
+    [[ -n "$wal_dir" && -f "$wal_dir/node.wal" ]] || continue
+    "$old_bin" wal --dir "$wal_dir" > /dev/null 2>&1 || return 1
+  done
+  return 0
+}
+
+# LIVE_NET: current settled batch count (l1_seq) from light-client or any responsive node.
+upgrade_l1_seq_now() {
+  local live_net="$1"
+  python3 -I - "$live_net" <<'PY'
+import glob, json, os, sys, tomllib, urllib.request
+live = sys.argv[1]
+candidates = []
+for name in ("light-client", "sequencer", "producer-1", "committee-0", "committee-1"):
+    p = os.path.join(live, f"{name}.toml")
+    if os.path.isfile(p):
+        candidates.append(p)
+for p in sorted(glob.glob(os.path.join(live, "*.toml"))):
+    if p not in candidates and os.path.basename(p)[:-5] not in ("network", "cluster", "front", "front-stage", "front-public"):
+        candidates.append(p)
+for p in candidates:
+    try:
+        addr = tomllib.loads(open(p, encoding="utf-8").read()).get("bind_addr", "")
+        if not addr: continue
+        with urllib.request.urlopen(f"http://{addr}/status", timeout=5) as r:
+            ok = json.load(r).get("ok") or {}
+        seq = ok.get("l1_seq")
+        if isinstance(seq, int):
+            print(seq)
+            sys.exit(0)
+    except Exception:
+        continue
+PY
+}
+
+# LIVE_NET HOST_LABEL HOST_KIND TARGET_BIN S_AFTER_READY VOTES_JSON LOG_OFFSETS_JSON UNITS...
+# Wait until a batch seq >= S_AFTER_READY has settled on Solana THROUGH this host.
+upgrade_wait_batch_through_host() {
+  local live_net="$1" host_label="$2" host_kind="$3" target_bin="$4" s_after="$5" votes_json="$6" offsets_json="$7"
+  shift 7
+  local host_units=("$@")
+  local deadline=$((SECONDS + READY_SECONDS)) last_nudge=0 nudge_n=0
+  local started=$SECONDS
+
+  while true; do
+    local settled_seq=""
+    settled_seq="$(python3 -I - "$live_net" "$host_label" "$host_kind" "$s_after" "$votes_json" "$offsets_json" "${host_units[@]}" <<'PY'
+import json, os, re, sys, tomllib, urllib.request
+
+live, host_label, host_kind = sys.argv[1], sys.argv[2], sys.argv[3]
+s_after = int(sys.argv[4])
+votes_before = json.loads(sys.argv[5])
+offsets = json.loads(sys.argv[6])
+units = sys.argv[7:]
+
+def node_name(u):
+    u = u[:-8] if u.endswith(".service") else u
+    return u[len("solana2@"):] if u.startswith("solana2@") else u
+
+def bind_addr(name):
+    return tomllib.loads(open(os.path.join(live, f"{name}.toml"), encoding="utf-8").read())["bind_addr"]
+
+def get_json(url):
+    with urllib.request.urlopen(url, timeout=6) as r:
+        return json.load(r).get("ok")
+
+nodes = [node_name(u) for u in units]
+statuses = {}
+for n in nodes:
+    try:
+        statuses[n] = get_json(f"http://{bind_addr(n)}/status")
+    except Exception:
+        sys.exit(1)
+
+# Determine settled batch count visible across the host and light-client.
+l1_seqs = [st.get("l1_seq") for st in statuses.values() if isinstance(st, dict) and isinstance(st.get("l1_seq"), int)]
+if len(l1_seqs) != len(nodes):
+    sys.exit(1)
+cur_l1 = min(l1_seqs)
+
+lc_addr = None
+if os.path.isfile(os.path.join(live, "light-client.toml")):
+    lc_addr = bind_addr("light-client")
+    try:
+        lc_st = get_json(f"http://{lc_addr}/status")
+        if isinstance(lc_st.get("l1_seq"), int):
+            cur_l1 = min(cur_l1, lc_st["l1_seq"])
+    except Exception:
+        pass
+
+if cur_l1 <= s_after:
+    sys.exit(1)
+
+def log_has(name, pattern):
+    p = os.path.join(live, "logs", f"{name}.log")
+    if not os.path.isfile(p):
+        return None
+    off = int(offsets.get(name, 0))
+    with open(p, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        f.seek(off if size >= off else 0)
+        chunk = f.read().decode("utf-8", errors="replace")
+    return bool(re.search(pattern, chunk))
+
+def fetch_batches(seq):
+    urls = []
+    if lc_addr:
+        urls.append(f"http://{lc_addr}/light/batch/{seq}")
+    for n in nodes:
+        if n.startswith("committee-") or n == "light-client":
+            urls.append(f"http://{bind_addr(n)}/light/batch/{seq}")
+    out = []
+    for u in urls:
+        try:
+            b = get_json(u)
+            if isinstance(b, dict):
+                out.append(b)
+        except Exception:
+            continue
+    return out
+
+for seq in range(cur_l1 - 1, s_after - 1, -1):
+    if host_kind == "producer-host":
+        idx = int(host_label.split("-", 1)[1])
+        c_name = f"committee-{idx}"
+        p_name = "sequencer" if idx == 0 else f"producer-{idx}"
+        ok = True
+        if p_name in statuses:
+            ps = statuses[p_name]
+            if not (ps.get("l1_seq", 0) > seq and ps.get("shows_settled") is True and (ps.get("certified_seq") is not None and int(ps["certified_seq"]) >= seq)):
+                ok = False
+        if c_name in statuses:
+            cs = statuses[c_name]
+            if not (cs.get("l1_seq", 0) > seq and cs.get("shows_settled") is True and (cs.get("certified_seq") is not None and int(cs["certified_seq"]) >= seq) and int(cs.get("state_seq") or 0) > seq):
+                ok = False
+            voted = log_has(c_name, rf"amid the votes on batch {seq}\b")
+            if voted is False:
+                vb = votes_before.get(c_name) or {}
+                if cs.get("votes") == vb.get("votes") and cs.get("headers_signed") == vb.get("headers_signed"):
+                    ok = False
+        if not ok:
+            continue
+        batches = fetch_batches(seq)
+        if not any(b.get("settled") is True for b in batches):
+            continue
+        participated = False
+        for b in batches:
+            fin = b.get("final")
+            blk = b.get("block")
+            if isinstance(fin, dict) and isinstance(fin.get("signers"), list) and idx in fin["signers"]:
+                participated = True
+            if isinstance(blk, dict) and blk.get("producer") == idx:
+                participated = True
+        # Also check the producer's own status `producers.final` (every producer records its own signature there).
+        if not participated and p_name in statuses:
+            pf = (statuses[p_name].get("producers") or {}).get("final")
+            if isinstance(pf, dict) and pf.get("seq") == seq and isinstance(pf.get("signers"), list) and idx in pf["signers"]:
+                participated = True
+        if participated:
+            print(seq)
+            sys.exit(0)
+    elif host_kind == "committee-host":
+        c_name = nodes[0]
+        cs = statuses[c_name]
+        if not (cs.get("l1_seq", 0) > seq and cs.get("shows_settled") is True and (cs.get("certified_seq") is not None and int(cs["certified_seq"]) >= seq) and int(cs.get("state_seq") or 0) > seq):
+            continue
+        voted = log_has(c_name, rf"amid the votes on batch {seq}\b")
+        if voted is False:
+            vb = votes_before.get(c_name) or {}
+            if cs.get("votes") == vb.get("votes") and cs.get("headers_signed") == vb.get("headers_signed"):
+                continue
+        print(seq)
+        sys.exit(0)
+    elif host_kind == "sequencer-host":
+        ps = statuses[nodes[0]]
+        if not (ps.get("l1_seq", 0) > seq and ps.get("shows_settled") is True and (ps.get("certified_seq") is not None and int(ps["certified_seq"]) >= seq)):
+            continue
+        if any(b.get("settled") is True for b in fetch_batches(seq)):
+            print(seq)
+            sys.exit(0)
+    elif host_kind == "prover-host":
+        pr = nodes[0]
+        if statuses[pr].get("l1_seq", 0) <= seq:
+            continue
+        proved = log_has(pr, rf"amid the (?:proofs|settlement) of batch {seq}\b")
+        if proved is True or proved is None:
+            print(seq)
+            sys.exit(0)
+    elif host_kind == "light-client-host":
+        lc = statuses[nodes[0]]
+        if not (lc.get("l1_seq", 0) > seq and int(lc.get("batches") or 0) > seq and (lc.get("certified_seq") is not None and int(lc["certified_seq"]) >= seq) and lc.get("shows_settled") is True):
+            continue
+        if any(b.get("settled") is True for b in fetch_batches(seq)):
+            print(seq)
+            sys.exit(0)
+    else:
+        st = statuses[nodes[0]]
+        if st.get("l1_seq", 0) > seq and st.get("shows_settled") is True and (st.get("certified_seq") is not None and int(st["certified_seq"]) >= seq):
+            print(seq)
+            sys.exit(0)
+sys.exit(1)
+PY
+)" && [[ -n "$settled_seq" ]] && {
+      note "batch $settled_seq settled through $host_label"
+      return 0
+    }
+
+    if (( SECONDS >= deadline )); then
+      die "no batch settled through $host_label within $READY_SECONDS s (needed seq >= $s_after)"
+    fi
+
+    # On an idle network, trigger a real batch directly via the network manifest (preserving public front IP action limits).
+    if (( SECONDS - started >= 8 && (last_nudge == 0 || SECONDS - last_nudge >= 25) )); then
+      nudge_n=$((nudge_n + 1))
+      last_nudge=$SECONDS
+      note "network idle for $host_label: sending a direct visitor to settle a batch through it"
+      (
+        set -a
+        # shellcheck disable=SC1090
+        source "$live_net/node.env"
+        set +a
+        "$target_bin" journey --dir "$live_net/visitors/upgrade-${REV}-${host_label}-$(date -u +%Y%m%dT%H%M%SZ)-${nudge_n}" \
+          --manifest "$live_net/network.toml" --payer-key "$live_net/keys/payer.key" \
+          --no-private-orders --patience-s "$READY_SECONDS"
+      ) || die "visitor did not get through while verifying $host_label"
+      continue
+    fi
+    sleep 2
+  done
+}
+
+# LIVE_NET BIN LABEL: send a real visitor through the public front.
+upgrade_run_visitor() {
+  local live_net="$1" bin="$2" label="$3"
+  note "sending a visitor through http://$PUBLIC_BIND_ADDR/node ($label)"
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$live_net/node.env"
+    set +a
+    "$bin" journey --dir "$live_net/visitors/upgrade-${REV}-${label}-$(date -u +%Y%m%dT%H%M%SZ)" \
+      --manifest "http://$PUBLIC_BIND_ADDR/node" --payer-key "$live_net/keys/payer.key" \
+      --no-private-orders --patience-s "$READY_SECONDS"
+  ) || die "a visitor did not get through http://$PUBLIC_BIND_ADDR/node ($label)"
+}
+
+# HOST:PORT: wait for TCP connect within READY_SECONDS (for binary HORNET relays).
+upgrade_wait_tcp() {
+  local addr="$1" deadline=$((SECONDS + READY_SECONDS))
+  while true; do
+    if python3 -I - "$addr" <<'PY'
+import socket, sys
+h, _, p = sys.argv[1].rpartition(":")
+with socket.create_connection((h, int(p)), timeout=4):
+    pass
+PY
+    then
+      return 0
+    fi
+    (( SECONDS < deadline )) || die "relay does not listen at $addr"
+    sleep 1
+  done
+}
+
+# LIVE_NET TARGET_BIN TARGET_WEB_TAG OTHER_BIN CHECK_WAL_WITH_OTHER REQUIRE_BATCHES MODE(forward|back|auto-rollback) UPGRADE_DIR
+# Unified rolling engine: one host after another, per-unit release.conf pinning, zero all-at-once stop.
+upgrade_roll_units() {
+  local live_net="$1" target_bin="$2" target_web="$3" other_bin="$4" check_other_wal="$5" require_batches="$6" mode="$7" upgrade_dir="$8"
+  local target_build=""
+  target_build="$(binary_build_label "$target_bin")"
+
+  # Snapshot of managed units from the upgrade state directory.
+  local managed=() u
+  while IFS= read -r u; do
+    [[ -n "$u" ]] && managed+=("$(unit_name_norm "$u")")
+  done < "$upgrade_dir/units"
+  is_managed() {
+    local want="$1" m
+    for m in "${managed[@]}"; do [[ "$m" == "$want" ]] && return 0; done
+    return 1
+  }
+
+  local host_lines=() line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && host_lines+=("$line")
+  done < <(discover_upgrade_hosts "$live_net")
+
+  # Reverse host order during auto-rollback so the last touched host rolls back first.
+  if [[ "$mode" == auto-rollback ]]; then
+    local rev_lines=() idx
+    for ((idx = ${#host_lines[@]} - 1; idx >= 0; idx--)); do
+      rev_lines+=("${host_lines[$idx]}")
+    done
+    host_lines=("${rev_lines[@]}")
+  fi
+
+  local canary_done=0
+  local vault_hex
+  vault_hex="$(read_manifest_field "$live_net/network.toml" vault_address_hex "")"
+
+  # Helper: roll one side service if it is in the managed list and not yet on target_bin (and target_web for front).
+  roll_side_service() {
+    local unit="$1" check_kind="$2" check_arg="${3:-}"
+    unit="$(unit_name_norm "$unit")"
+    is_managed "$unit" || return 0
+    if unit_is_on "$unit" "$target_bin" && [[ "$check_kind" != front || -z "$target_web" || "$(readlink "$DEPLOY_DIR/web/current" 2>/dev/null || true)" == "$target_web" ]]; then
+      [[ "$mode" == auto-rollback ]] || note "$unit already runs target release; skipping"
+      return 0
+    fi
+    note "== $mode: $unit"
+    if [[ "$check_kind" == front && -n "$target_web" ]]; then
+      replace_link "$target_web" "$DEPLOY_DIR/web/current"
+    fi
+    pin_unit_binary "$unit" "$target_bin"
+    if [[ "$unit" == solana2-watch.service && -f "$UNITS/solana2-watch-died.service" ]]; then
+      pin_unit_binary solana2-watch-died.service "$target_bin"
+    fi
+    systemctl --user daemon-reload
+    systemctl --user restart "$unit"
+    case "$check_kind" in
+      tcp)
+        [[ -z "$check_arg" ]] || upgrade_wait_tcp "$check_arg"
+        require_active "$unit" ;;
+      http-ready)
+        wait_http "http://$check_arg/ready"
+        require_active "$unit" ;;
+      http-health)
+        wait_http "http://$check_arg/health"
+        require_active "$unit" ;;
+      front)
+        wait_http "http://$PUBLIC_BIND_ADDR/node/network" "$vault_hex"
+        wait_http "http://$PUBLIC_BIND_ADDR/play/node/network" "$vault_hex"
+        if [[ -n "$target_web" ]]; then
+          curl -fsS --max-time 8 "http://$PUBLIC_BIND_ADDR/" | cmp -s - "$DEPLOY_DIR/web/$target_web/index.html" \
+            || die "public front at http://$PUBLIC_BIND_ADDR/ is not serving web/$target_web/index.html"
+        fi
+        require_active "$unit" ;;
+      active)
+        sleep 1
+        require_active "$unit" ;;
+      maker)
+        # Maker exits 0 on a network without Flow orders; only fail if it entered failed state.
+        sleep 1
+        [[ "$(systemctl --user show -p ActiveState --value "$unit")" != failed ]] || die "$unit failed after restart" ;;
+    esac
+    if [[ "$check_kind" != maker ]] || systemctl --user is-active --quiet "$unit"; then
+      unit_is_on "$unit" "$target_bin" || die "$unit is not running $target_bin after restart"
+    fi
+  }
+
+  local r1_addr r2_addr
+  r1_addr="$(read_manifest_field "$live_net/network.toml" "relays.first.addr" "")"
+  r2_addr="$(read_manifest_field "$live_net/network.toml" "relays.second.addr" "")"
+
+  # During emergency auto-rollback, restore front/page and side services first if they were already flipped.
+  if [[ "$mode" == auto-rollback ]]; then
+    roll_side_service solana2-watch.service active
+    roll_side_service solana2-maker.service maker
+    roll_side_service solana2-front.service front
+    roll_side_service solana2-explorer.service http-health "$PUBLIC_EXPLORER_ADDR"
+    roll_side_service solana2-faucet.service http-ready "$PUBLIC_FAUCET_ADDR"
+    roll_side_service solana2-relay-first.service tcp "$r1_addr"
+    roll_side_service solana2-relay-second.service tcp "$r2_addr"
+  fi
+
+  # Roll node hosts one after another.
+  local host_label host_kind
+  for line in "${host_lines[@]}"; do
+    local parts=()
+    read -r -a parts <<<"$line"
+    host_label="${parts[0]}"
+    host_kind="${parts[1]}"
+    local host_units=() hu
+    for hu in "${parts[@]:2}"; do
+      is_managed "$hu" && host_units+=("$hu")
+    done
+    (( ${#host_units[@]} > 0 )) || continue
+
+    # Check if every unit of this host already runs target_bin (e.g. resuming after a reboot/kill).
+    # If already running target_bin, wait for /ready rather than interrupting an in-progress boot.
+    local all_on=1
+    for hu in "${host_units[@]}"; do
+      if ! unit_is_on "$hu" "$target_bin"; then all_on=0; break; fi
+    done
+    if [[ "$all_on" == 1 ]]; then
+      local n addr
+      for hu in "${host_units[@]}"; do
+        n="${hu#solana2@}"; n="${n%.service}"
+        addr="$(read_manifest_field "$live_net/$n.toml" bind_addr "")"
+        wait_http "http://$addr/ready" ready
+      done
+      note "== $mode: $host_label already runs target binary and is ready; skipping"
+      continue
+    fi
+
+    # Before rolling back a host onto the old binary, refuse if the old binary cannot read its WAL.
+    if [[ "$mode" != forward ]]; then
+      if ! upgrade_check_old_reads_wals "$live_net" "$target_bin" "${host_units[@]}"; then
+        die "refusing to roll back $host_label: $target_bin cannot read WAL written by $other_bin"
+      fi
+    fi
+
+    note "== $mode: $host_label (${host_units[*]})"
+
+    # Snapshot pre-restart log offsets and l1_seq.
+    local s_before offsets_json votes_json
+    s_before="$(upgrade_l1_seq_now "$live_net")"
+    s_before="${s_before:-0}"
+    offsets_json="$(python3 -I - "$live_net" "${host_units[@]}" <<'PY'
+import json, os, sys
+live = sys.argv[1]
+out = {}
+for u in sys.argv[2:]:
+    n = u[len("solana2@"):] if u.startswith("solana2@") else u
+    n = n[:-8] if n.endswith(".service") else n
+    p = os.path.join(live, "logs", f"{n}.log")
+    out[n] = os.path.getsize(p) if os.path.isfile(p) else 0
+print(json.dumps(out))
+PY
+)"
+
+    for hu in "${host_units[@]}"; do
+      pin_unit_binary "$hu" "$target_bin"
+    done
+    systemctl --user daemon-reload
+    systemctl --user restart "${host_units[@]}"
+
+    # Wait for every unit of this host to be active, on target_bin, matching build label (if any), and /ready.
+    local n addr s_after="$s_before"
+    for hu in "${host_units[@]}"; do
+      n="${hu#solana2@}"; n="${n%.service}"
+      addr="$(read_manifest_field "$live_net/$n.toml" bind_addr "")"
+      wait_http "http://$addr/ready" ready
+      require_active "$hu"
+      unit_is_on "$hu" "$target_bin" || die "$hu is not running $target_bin after restart"
+      if [[ -n "$target_build" ]]; then
+        local status_json
+        status_json="$(curl -fsS --max-time 8 "http://$addr/status")"
+        python3 -I -c '
+import json, sys
+ok = json.loads(sys.argv[1]).get("ok") or {}
+got, want, name = ok.get("build", ""), sys.argv[2], sys.argv[3]
+if got != want:
+    sys.exit(f"{name} reported build {got!r}, expected {want!r}")
+' "$status_json" "$target_build" "$n"
+      fi
+    done
+
+    if [[ "$require_batches" == 1 ]]; then
+      # Record baseline l1_seq and committee vote counters right after becoming ready.
+      local s_ready
+      s_ready="$(upgrade_l1_seq_now "$live_net")"
+      if [[ -n "$s_ready" ]] && (( s_ready > s_after )); then s_after="$s_ready"; fi
+      votes_json="$(python3 -I - "$live_net" "${host_units[@]}" <<'PY'
+import json, os, sys, tomllib, urllib.request
+live = sys.argv[1]
+out = {}
+for u in sys.argv[2:]:
+    n = u[len("solana2@"):] if u.startswith("solana2@") else u
+    n = n[:-8] if n.endswith(".service") else n
+    if not n.startswith("committee-"): continue
+    try:
+        addr = tomllib.loads(open(os.path.join(live, f"{n}.toml"), encoding="utf-8").read())["bind_addr"]
+        with urllib.request.urlopen(f"http://{addr}/status", timeout=5) as r:
+            ok = json.load(r).get("ok") or {}
+        out[n] = {"votes": ok.get("votes"), "headers_signed": ok.get("headers_signed")}
+    except Exception:
+        pass
+print(json.dumps(out))
+PY
+)"
+      upgrade_wait_batch_through_host "$live_net" "$host_label" "$host_kind" "$target_bin" "$s_after" "$votes_json" "$offsets_json" "${host_units[@]}"
+
+      # Verify records written by the new binary remain readable to the old binary (when reversible).
+      if [[ "$mode" == forward && "$check_other_wal" == 1 ]]; then
+        if ! upgrade_check_old_reads_wals "$live_net" "$other_bin" "${host_units[@]}"; then
+          echo 1 > "$upgrade_dir/no_way_back"
+          die "after settling a batch on $host_label, $other_bin cannot read the WAL written by $target_bin — stopping without rolling back this host"
+        fi
+      fi
+
+      # After the first upgraded host in forward mode, send a canary visitor through the public front.
+      if [[ "$mode" == forward && "$canary_done" == 0 ]]; then
+        canary_done=1
+        upgrade_run_visitor "$live_net" "$target_bin" "canary-$host_label"
+      fi
+    fi
+  done
+
+  # Roll side services after backend hosts (forward and planned rolling back).
+  if [[ "$mode" != auto-rollback ]]; then
+    roll_side_service solana2-relay-second.service tcp "$r2_addr"
+    roll_side_service solana2-relay-first.service tcp "$r1_addr"
+    roll_side_service solana2-faucet.service http-ready "$PUBLIC_FAUCET_ADDR"
+    roll_side_service solana2-explorer.service http-health "$PUBLIC_EXPLORER_ADDR"
+    roll_side_service solana2-front.service front
+    roll_side_service solana2-maker.service maker
+    roll_side_service solana2-watch.service active
+  fi
+  if [[ -f "$UNITS/solana2-refill.service" ]]; then
+    pin_unit_binary solana2-refill.service "$target_bin"
+    systemctl --user daemon-reload
+  fi
+
+  # Final public-front visitor gate (on forward, planned back, and post-auto-rollback verification).
+  upgrade_run_visitor "$live_net" "$target_bin" "$mode-final"
+}
+
+cmd_upgrade() {
+  # Standing operator.env often sets BUNDLE/SSQ_REV/SSQ_WEB_TAG for the already-running release.
+  # Never treat standing operator.env's BUNDLE as a new release bundle unless passed via --bundle or outer env.
+  if [[ "$CLI_BUNDLE_SET" == 0 && -z "$ENV_BUNDLE_PRE" ]]; then
+    BUNDLE_DIR=""
+  fi
+  # When --bundle is given without --rev (and outer SSQ_REV was unset), derive REV from the new bundle's operator.env or SOURCE.
+  if [[ "$CLI_BUNDLE_SET" == 1 && "$CLI_REV_SET" == 0 && -z "$ENV_REV_PRE" && -d "$BUNDLE_DIR" ]]; then
+    local derived_rev=""
+    derived_rev="$(python3 -I - "$BUNDLE_DIR" <<'PY'
+import pathlib, re, sys
+b = pathlib.Path(sys.argv[1])
+op = b / "operator.env"
+if op.is_file():
+    m = re.search(r'^\s*SSQ_REV=([^\s#"\']+)', op.read_text(encoding="utf-8"), re.M)
+    if m:
+        print(m.group(1).strip())
+        sys.exit(0)
+src = b / "SOURCE"
+if src.is_file():
+    m = re.search(r'^\s*commit\s+([0-9a-fA-F]{9,40})\b', src.read_text(encoding="utf-8"), re.M)
+    if m:
+        print(m.group(1)[:9])
+        sys.exit(0)
+PY
+)"
+    if [[ -n "$derived_rev" ]]; then
+      check_tag "$derived_rev"
+      REV="$derived_rev"
+      BIN_TAG="$derived_rev"
+      if [[ "$CLI_BIN_SET" == 0 ]]; then
+        BIN="$DEPLOY_DIR/bin/$BIN_TAG/solana-squared"
+      fi
+    fi
+  fi
+
+  local live_net="" upgrade_dir="$DEPLOY_DIR/upgrade-$REV.was"
+  if [[ "$EXECUTE" == 1 && "$CONFIRM_PUBLIC_CUTOVER" != 1 ]]; then
+    die "refusing public rollout 'upgrade' without BOTH --execute-stage AND --confirm-public-cutover"
+  fi
+
+  # In --dry-run without a standing live network yet (e.g., CLI dry-run validation on an empty directory), print the plan and exit cleanly.
+  if [[ "$EXECUTE" == 0 && ! -s "$DEPLOY_DIR/net-fi/network.toml" ]]; then
+    local web_plan="${WEB_TAG:-$REV}"
+    [[ "$UPGRADE_NO_WEB" == 1 ]] && web_plan="(unchanged)"
+    note "DRY-RUN rolling upgrade plan (pass --execute-stage --confirm-public-cutover to execute):"
+    note "  standing network: $DEPLOY_DIR/net-fi (not present yet)"
+    note "  target release:   bin tag $BIN_TAG, web $web_plan"
+    note "  1. Check bundle SHA256SUMS, vault programs, step book, rooms, manifest, and disk record readability:"
+    printf '[dry-run] %s\n' "$(quote_cmd "$BIN" manifest --manifest "$DEPLOY_DIR/net-fi/network.toml" --out "$DEPLOY_DIR/upgrade-$REV.was/manifest.toml")"
+    printf '[dry-run] %s\n' "$(quote_cmd "$BIN" check --config "$DEPLOY_DIR/net-fi/sequencer.toml")"
+    printf '[dry-run] %s\n' "$(quote_cmd "$BIN" check --config "$DEPLOY_DIR/net-fi/prover-0.toml")"
+    printf '[dry-run] %s\n' "$(quote_cmd "$BIN" wal --dir "$DEPLOY_DIR/net-fi/wal/sequencer")"
+    note "  2. Pin every active solana2* unit's own binary in \$UNITS/<unit>.d/release.conf before restarting any unit"
+    note "  3. Roll one host after another (smallest-stake producer host first, ending at host-0, then provers, watchtower, light-client, relays, faucet, explorer, front+page, maker, watch)"
+    note "  4. Move to the next host only after /ready, running binary check, a settled batch through the host, and WAL readability by the old binary"
+    note "  5. Verify with a public-front visitor and automatically roll back to the old binary on failure:"
+    printf '[dry-run] %s\n' "$(quote_cmd "$BIN" journey --dir "$DEPLOY_DIR/net-fi/visitors/upgrade-$REV" --manifest "http://$PUBLIC_BIND_ADDR/node" --payer-key "$DEPLOY_DIR/net-fi/keys/payer.key" --no-private-orders --patience-s "$READY_SECONDS")"
+    return 0
+  fi
+
+  [[ -L "$DEPLOY_DIR/net-fi" && -s "$DEPLOY_DIR/net-fi/network.toml" && -r "$DEPLOY_DIR/net-fi/node.env" ]] \
+    || die "no standing network at $DEPLOY_DIR/net-fi"
+  live_net="$(realpath_py "$DEPLOY_DIR/net-fi")"
+  upgrade_load_live_front "$live_net"
+
+  # Check for another in-progress upgrade.
+  local other other_rev other_st
+  for other in "$DEPLOY_DIR"/upgrade-*.was; do
+    [[ -d "$other" && -f "$other/status" ]] || continue
+    other_rev="$(basename "$other")"
+    other_rev="${other_rev#upgrade-}"; other_rev="${other_rev%.was}"
+    other_st="$(cat "$other/status")"
+    if [[ "$other_rev" != "$REV" && ( "$other_st" == in-progress || "$other_st" == rolling-back ) ]]; then
+      die "another upgrade ($other_rev) is $other_st: finish with --rev $other_rev upgrade or --rev $other_rev back"
+    fi
+  done
+
+  local resuming=0 from_bin_tag="" from_bin="" from_web_tag="" to_bin_tag="$BIN_TAG" to_bin="$BIN" to_web_tag="" cand_bin=""
+  if [[ -f "$upgrade_dir/status" ]]; then
+    case "$(cat "$upgrade_dir/status")" in
+      in-progress)
+        resuming=1
+        from_bin_tag="$(cat "$upgrade_dir/from_bin_tag")"
+        from_bin="$(cat "$upgrade_dir/from_bin")"
+        from_web_tag="$(cat "$upgrade_dir/from_web_tag")"
+        to_bin_tag="$(cat "$upgrade_dir/to_bin_tag")"
+        to_bin="$(cat "$upgrade_dir/to_bin")"
+        to_web_tag="$(cat "$upgrade_dir/to_web_tag")"
+        [[ "$(cat "$upgrade_dir/net_dir")" == "$live_net" ]] || die "standing net-fi ($live_net) changed since upgrade $REV began"
+        cand_bin="$to_bin"
+        note "resuming interrupted upgrade to $REV (from $from_bin_tag to $to_bin_tag)"
+        ;;
+      rolling-back)
+        die "upgrade to $REV is rolling back: finish it with --rev $REV back"
+        ;;
+      done)
+        if [[ -L "$DEPLOY_DIR/bin/current" && "$(readlink "$DEPLOY_DIR/bin/current")" == "$(cat "$upgrade_dir/to_bin_tag")" ]]; then
+          note "standing network is already upgraded to $REV"
+          return 0
+        fi
+        ;;
+      rolled-back)
+        if [[ "$EXECUTE" == 1 ]]; then
+          mv -T -- "$upgrade_dir" "$upgrade_dir.rolled-back.$(date -u +%Y%m%dT%H%M%SZ)"
+        fi
+        ;;
+    esac
+  fi
+
+  if [[ "$resuming" == 0 ]]; then
+    [[ -L "$DEPLOY_DIR/bin/current" ]] || die "expected a symlink at $DEPLOY_DIR/bin/current"
+    from_bin_tag="$(readlink "$DEPLOY_DIR/bin/current")"
+    from_bin="$(realpath_py "$DEPLOY_DIR/bin/current/solana-squared")"
+    [[ -x "$from_bin" ]] || die "standing binary is not executable: $from_bin"
+    [[ "$to_bin_tag" != "$from_bin_tag" ]] \
+      || die "refusing upgrade: target --rev ($to_bin_tag) matches standing bin/current ($from_bin_tag); pass a new --rev so the standing binary stays intact for rollback"
+    if [[ -L "$DEPLOY_DIR/web/current" ]]; then
+      from_web_tag="$(readlink "$DEPLOY_DIR/web/current")"
+    fi
+    if [[ "$UPGRADE_NO_WEB" == 1 ]]; then
+      to_web_tag=""
+    elif [[ "$CLI_WEB_SET" == 1 ]]; then
+      to_web_tag="$WEB_TAG"
+    elif [[ -n "$BUNDLE_DIR" && -s "$BUNDLE_DIR/web/index.html" ]]; then
+      to_web_tag="$REV"
+    elif [[ -s "$DEPLOY_DIR/web/$REV/index.html" ]]; then
+      to_web_tag="$REV"
+    else
+      to_web_tag=""
+    fi
+    if [[ -n "$to_web_tag" && "$to_web_tag" == "$from_web_tag" && -n "$BUNDLE_DIR" && -s "$BUNDLE_DIR/web/index.html" ]]; then
+      cmp -s "$BUNDLE_DIR/web/index.html" "$DEPLOY_DIR/web/$from_web_tag/index.html" \
+        || die "refusing upgrade: target --web ($to_web_tag) matches standing web/current ($from_web_tag) while bundle web differs; pass a new --web or --rev"
+    fi
+    if [[ "$CLI_BIN_SET" == 1 ]]; then
+      [[ -x "$to_bin" ]] || die "no executable new binary at --bin $to_bin"
+      cand_bin="$to_bin"
+    elif [[ -n "$BUNDLE_DIR" && -x "$BUNDLE_DIR/bin/solana-squared" ]]; then
+      cand_bin="$BUNDLE_DIR/bin/solana-squared"
+    elif [[ -x "$to_bin" ]]; then
+      cand_bin="$to_bin"
+    else
+      die "no executable new binary at $to_bin and no \$BUNDLE_DIR/bin/solana-squared"
+    fi
+  fi
+
+  # Pre-flight compatibility checks (run in BOTH --dry-run and --execute-stage before mutating anything!).
+  local tmp
+  tmp="$(mktemp -d "$DEPLOY_DIR/.upgrade-check.XXXXXXXX")"
+  trap 'rm -rf -- "$tmp"' EXIT
+  upgrade_check_compat "$live_net" "$from_bin" "$cand_bin" "$tmp"
+  rm -rf -- "$tmp"
+  trap - EXIT
+
+  if [[ "$EXECUTE" == 0 ]]; then
+    note "DRY-RUN compatibility checks PASSED for upgrading $live_net from $from_bin_tag to $to_bin_tag (web: ${to_web_tag:-unchanged})"
+    note "planned host order:"
+    discover_upgrade_hosts "$live_net" | sed 's/^/  - /'
+    if [[ -n "$UPGRADE_NO_WAY_BACK_REASON" ]]; then
+      note "NO WAY BACK: $UPGRADE_NO_WAY_BACK_REASON"
+    else
+      note "disk records remain readable to $from_bin (way back available via \`back\`)"
+    fi
+    return 0
+  fi
+
+  upgrade_lock
+  # Before starting a fresh rolling upgrade, require every configured node unit to be active so stopping one host cannot drop quorum.
+  if [[ "$resuming" == 0 ]]; then
+    local pre_nodes=() pn
+    local saved_nd="$NET_DIR"
+    NET_DIR="$live_net"
+    node_list
+    pre_nodes=("${node_names[@]}")
+    NET_DIR="$saved_nd"
+    for pn in "${pre_nodes[@]}"; do
+      systemctl --user is-active --quiet "solana2@$pn.service" \
+        || die "refusing to start rolling upgrade: solana2@$pn.service is not active (restore full quorum first)"
+    done
+  fi
+  upgrade_install_release "$to_bin_tag" "$to_web_tag" "$cand_bin"
+  to_bin="$DEPLOY_DIR/bin/$to_bin_tag/solana-squared"
+
+  if [[ "$resuming" == 0 ]]; then
+    mkdir -m 700 -p "$upgrade_dir"
+    printf '%s\n' "$from_bin_tag" > "$upgrade_dir/from_bin_tag"
+    printf '%s\n' "$from_bin" > "$upgrade_dir/from_bin"
+    printf '%s\n' "$from_web_tag" > "$upgrade_dir/from_web_tag"
+    printf '%s\n' "$to_bin_tag" > "$upgrade_dir/to_bin_tag"
+    printf '%s\n' "$to_bin" > "$upgrade_dir/to_bin"
+    printf '%s\n' "$to_web_tag" > "$upgrade_dir/to_web_tag"
+    printf '%s\n' "$live_net" > "$upgrade_dir/net_dir"
+    printf '%s\n' "$([[ -n "$UPGRADE_NO_WAY_BACK_REASON" ]] && echo 1 || echo 0)" > "$upgrade_dir/no_way_back"
+    active_units > "$upgrade_dir/units"
+    [[ -s "$upgrade_dir/units" ]] || die "no active solana2* units found"
+    printf 'in-progress\n' > "$upgrade_dir/status"
+  fi
+
+  # Pin EVERY managed unit that does not yet have a release.conf to from_bin BEFORE restarting any unit.
+  # Thus bin/current stays on from_bin_tag and a crash or reboot mid-rollout always starts each unit on its intended binary.
+  local u
+  while IFS= read -r u; do
+    [[ -n "$u" ]] || continue
+    u="$(unit_name_norm "$u")"
+    [[ "$u" == *.service ]] || continue
+    if [[ -z "$(unit_pinned_bin "$u")" ]]; then
+      pin_unit_binary "$u" "$from_bin"
+    fi
+  done < "$upgrade_dir/units"
+  for u in solana2-watch-died.service solana2-refill.service; do
+    if [[ -f "$UNITS/$u" && -z "$(unit_pinned_bin "$u")" ]]; then
+      pin_unit_binary "$u" "$from_bin"
+    fi
+  done
+  systemctl --user daemon-reload
+
+  local check_wal=1 rc=0
+  [[ "$(cat "$upgrade_dir/no_way_back")" == 1 ]] && check_wal=0
+
+  # Run the rolling upgrade in a subshell with `set -e` active (never left of `||`, which disables errexit in bash).
+  set +e
+  ( set -euo pipefail; upgrade_roll_units "$live_net" "$to_bin" "$to_web_tag" "$from_bin" "$check_wal" 1 forward "$upgrade_dir" )
+  rc=$?
+  set -e
+  if [[ "$rc" != 0 ]]; then
+    note "upgrade to $REV failed (rc=$rc)"
+    if [[ "$(cat "$upgrade_dir/no_way_back" 2>/dev/null || echo 0)" == 1 ]]; then
+      note "NO WAY BACK: leaving services as they stand; inspect $upgrade_dir and logs"
+      exit "$rc"
+    fi
+    note "stopping rollout and rolling upgraded units back to $from_bin_tag ($from_bin)"
+    printf 'rolling-back\n' > "$upgrade_dir/status"
+    local rb_rc=0
+    set +e
+    ( set -euo pipefail; upgrade_roll_units "$live_net" "$from_bin" "$from_web_tag" "$to_bin" 0 0 auto-rollback "$upgrade_dir" )
+    rb_rc=$?
+    set -e
+    if [[ "$rb_rc" == 0 ]]; then
+      replace_link "$from_bin_tag" "$DEPLOY_DIR/bin/current"
+      [[ -L "$DEPLOY_DIR/bin/door" ]] && replace_link current "$DEPLOY_DIR/bin/door"
+      [[ -n "$from_web_tag" ]] && replace_link "$from_web_tag" "$DEPLOY_DIR/web/current"
+      clear_release_dropins
+      systemctl --user daemon-reload
+      printf 'rolled-back\n' > "$upgrade_dir/status"
+      note "automatic rollback to $from_bin_tag succeeded; standing network verified"
+    else
+      note "WARNING: automatic rollback failed (rc=$rb_rc); run --rev $REV back after inspecting logs"
+    fi
+    exit "$rc"
+  fi
+
+  # Every host, side service and final public visitor succeeded: flip bin/current and remove temporary per-unit drop-ins.
+  replace_link "$to_bin_tag" "$DEPLOY_DIR/bin/current"
+  [[ -L "$DEPLOY_DIR/bin/door" ]] && replace_link current "$DEPLOY_DIR/bin/door"
+  clear_release_dropins
+  systemctl --user daemon-reload
+  if [[ -n "$BUNDLE_DIR" && -f "$BUNDLE_DIR/disk-format" ]]; then
+    cp -- "$BUNDLE_DIR/disk-format" "$live_net/.disk-format"
+  fi
+  printf 'done\n' > "$upgrade_dir/status"
+  note "upgrade to $REV complete (bin/current -> $to_bin_tag, web/current -> ${to_web_tag:-unchanged}; way back: \`--rev $REV back\`)"
+  note "$live_net/node.env keeps its artifact and program paths from before the upgrade (verified identical): keep that directory on disk"
+}
+
+cmd_upgrade_back() {
+  local upgrade_dir="$1"
+  local live_net from_bin_tag from_bin from_web_tag to_bin_tag to_bin to_web_tag nwb
+  from_bin_tag="$(cat "$upgrade_dir/from_bin_tag")"
+  from_bin="$(cat "$upgrade_dir/from_bin")"
+  from_web_tag="$(cat "$upgrade_dir/from_web_tag")"
+  to_bin_tag="$(cat "$upgrade_dir/to_bin_tag")"
+  to_bin="$(cat "$upgrade_dir/to_bin")"
+  to_web_tag="$(cat "$upgrade_dir/to_web_tag")"
+  live_net="$(cat "$upgrade_dir/net_dir")"
+  nwb="$(cat "$upgrade_dir/no_way_back" 2>/dev/null || echo 0)"
+
+  if [[ "$nwb" == 1 ]]; then
+    die "NO WAY BACK: upgrade $REV was marked irreversible (or wrote records unreadable to $from_bin)"
+  fi
+  [[ -x "$from_bin" ]] || die "previous binary is gone: $from_bin"
+  [[ -z "$from_web_tag" || -s "$DEPLOY_DIR/web/$from_web_tag/index.html" ]] || die "previous web release is gone: $DEPLOY_DIR/web/$from_web_tag"
+
+  upgrade_load_live_front "$live_net"
+
+  # Check every existing WAL is still readable by the old binary before touching any unit.
+  local node_names=() n wal_dir
+  local saved_net_dir="$NET_DIR" saved_exec="$EXECUTE"
+  NET_DIR="$live_net" EXECUTE=1
+  node_list
+  NET_DIR="$saved_net_dir" EXECUTE="$saved_exec"
+  for n in "${node_names[@]}"; do
+    wal_dir="$(python3 -I -c 'import sys, tomllib; print(tomllib.loads(open(sys.argv[1], encoding="utf-8").read()).get("wal_dir", ""))' "$live_net/$n.toml")"
+    [[ -n "$wal_dir" && -f "$wal_dir/node.wal" ]] || continue
+    "$from_bin" wal --dir "$wal_dir" > /dev/null 2>&1 || die "NO WAY BACK: $from_bin cannot read $wal_dir/node.wal written since the upgrade"
+  done
+
+  if [[ "$EXECUTE" == 0 ]]; then
+    note "DRY-RUN rolling rollback of upgrade $REV: back from $to_bin_tag to $from_bin_tag (web: ${from_web_tag:-unchanged}) one host after another; all WALs verified readable by $from_bin"
+    discover_upgrade_hosts "$live_net" | sed 's/^/  - /'
+    return 0
+  fi
+  [[ "$CONFIRM_PUBLIC_CUTOVER" == 1 ]] || die "back requires --confirm-public-cutover"
+
+  upgrade_lock
+  # Pin every unpinned managed unit to to_bin before rolling back so crashes/reboots mid-rollback never cross versions.
+  local u
+  while IFS= read -r u; do
+    [[ -n "$u" ]] || continue
+    u="$(unit_name_norm "$u")"
+    [[ "$u" == *.service ]] || continue
+    if [[ -z "$(unit_pinned_bin "$u")" ]]; then
+      pin_unit_binary "$u" "$to_bin"
+    fi
+  done < "$upgrade_dir/units"
+  for u in solana2-watch-died.service solana2-refill.service; do
+    if [[ -f "$UNITS/$u" && -z "$(unit_pinned_bin "$u")" ]]; then
+      pin_unit_binary "$u" "$to_bin"
+    fi
+  done
+  systemctl --user daemon-reload
+  printf 'rolling-back\n' > "$upgrade_dir/status"
+
+  upgrade_roll_units "$live_net" "$from_bin" "$from_web_tag" "$to_bin" 0 1 back "$upgrade_dir"
+
+  replace_link "$from_bin_tag" "$DEPLOY_DIR/bin/current"
+  [[ -L "$DEPLOY_DIR/bin/door" ]] && replace_link current "$DEPLOY_DIR/bin/door"
+  [[ -n "$from_web_tag" ]] && replace_link "$from_web_tag" "$DEPLOY_DIR/web/current"
+  clear_release_dropins
+  systemctl --user daemon-reload
+  printf 'rolled-back\n' > "$upgrade_dir/status"
+  note "rolling rollback of $REV complete (bin/current -> $from_bin_tag, web/current -> ${from_web_tag:-unchanged})"
 }
 
 # The binary and the page of the release, from where it was unpacked to where the units name them.
@@ -2385,6 +3955,7 @@ case "$SUBCMD" in
   stranger)      cmd_stranger ;;
   sync-manifest) cmd_sync_manifest ;;
   swap)          cmd_swap ;;
+  upgrade)       cmd_upgrade ;;
   back)       cmd_back ;;
   status)     cmd_status ;;
   *)          die "unknown subcommand: $SUBCMD (try --help)" ;;

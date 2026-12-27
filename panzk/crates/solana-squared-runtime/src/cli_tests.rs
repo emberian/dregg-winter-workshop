@@ -624,7 +624,7 @@ fn the_staging_script_runs_commands_of_this_program() {
     let mut seen = std::collections::BTreeSet::new();
     let to = Pubkey::new_from_array([7; 32]).to_string();
     let deploy = vec!["--vault", "checks", "deploy"];
-    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], deploy.clone(), vec!["--sweep-to", &to, "--give-up-vault", "--erase", "teardown"], vec!["--producer-hours", "18", "refill"], vec!["--producer-hours", "18", "bootstrap"], vec!["--lottery-only", "network"]] {
+    for sub in [vec![], vec!["--vault", "checks"], vec!["seed"], vec!["maker"], vec!["journey"], vec!["sync-manifest"], vec!["upgrade"], deploy.clone(), vec!["--sweep-to", &to, "--give-up-vault", "--erase", "teardown"], vec!["--producer-hours", "18", "refill"], vec!["--producer-hours", "18", "bootstrap"], vec!["--lottery-only", "network"]] {
         let args = [&["--dry-run", "--rev", "trial1", "--web", "trial1", "--bin", BIN, "--deploy-dir", at.to_str().unwrap()][..], &sub[..]].concat();
         // What earlier networks left there is named by its address on Solana.
         let there = Pubkey::new_from_array([9; 32]).to_string();
@@ -675,7 +675,7 @@ fn the_staging_script_runs_commands_of_this_program() {
             seen.insert(words[0].clone());
         }
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "refill", "seed-demo", "sweep", "watch"]);
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["bootstrap", "check", "explorer", "faucet", "front", "journey", "keygen", "manifest", "node", "onion-gateway", "onion-relay", "refill", "seed-demo", "sweep", "wal", "watch"]);
 }
 
 /// Money leaves the funder by itself only when somebody said how much and switched it on: without a number there is no refill, and with one the swap writes a timer that nothing starts.
@@ -893,6 +893,189 @@ esac
     let (ok, said) = run();
     assert!(!ok && said.contains("decider.key differs from network.toml") && !deployed.exists(), "{said}");
 }
+
+/// `upgrade` refuses mismatched vault programs, rooms, step-book roots, manifests, on-chain program sources,
+/// same-rev targets, and missing confirmation flags; validates that the script's `SSQKEYED` WAL probe is
+/// accepted bit-for-bit by real `Wal::read`; and orders producer hosts smallest-stake first.
+#[test]
+fn the_staging_script_upgrades_and_checks_keyed_wal_compatibility() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let at = std::fs::canonicalize(dir.path()).unwrap();
+    let net_old = at.join("net-old");
+    let made = generate_cluster_configs(&KeygenOptions {
+        pool: false,
+        custody: false,
+        execution: L1ExecutionKind::in_room("open"),
+        producers: vec![30, 25, 25, 20],
+        seats: 5,
+        ..small(net_old.clone())
+    })
+    .unwrap();
+    symlink("net-old", at.join("net-fi")).unwrap();
+
+    // Populate matching old and new release bundles (programs, rooms, verifier, root, floor, web, mock binaries).
+    let make_bundle = |name: &str, bin_body: &str, web_html: &str| {
+        let b = at.join(name);
+        for rel in ["bin", "web", "programs", "artifacts/sem_vm/solana_squared_l1/open", "artifacts/sem_vm/verifier"] {
+            std::fs::create_dir_all(b.join(rel)).unwrap();
+        }
+        std::fs::write(b.join("programs/solana_squared_sbf.so"), b"VAULT-V1").unwrap();
+        std::fs::write(b.join("programs/trampoline.so"), b"TRAMP-V1").unwrap();
+        std::fs::write(b.join("programs/dsig_solana_sbf.so"), b"NOTES-V1").unwrap();
+        std::fs::write(b.join("artifacts/sem_vm/solana_squared_l1/open/header.txt"), b"room-v1\n").unwrap();
+        std::fs::write(b.join("artifacts/sem_vm/verifier/v.bin"), b"ver-v1").unwrap();
+        std::fs::write(b.join("artifacts/sem_vm/solana_squared_root.semstate"), b"root-v1").unwrap();
+        std::fs::write(b.join("artifacts/zklean_floor.zlface"), b"floor-v1").unwrap();
+        std::fs::write(b.join("web/index.html"), web_html).unwrap();
+        let bin = b.join("bin/solana-squared");
+        std::fs::write(&bin, bin_body).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        b
+    };
+
+    let old_script = r#"#!/bin/sh
+cmd="$1"; shift
+case "$cmd" in
+  --version) echo "solana-squared old-11111111" ;;
+  manifest)
+    while [ $# -gt 0 ]; do case "$1" in --manifest) m="$2"; shift 2;; --out) o="$2"; shift 2;; *) shift;; esac; done
+    cp "$m" "$o" ;;
+  wal)
+    while [ $# -gt 0 ]; do case "$1" in --dir) d="$2"; shift 2;; *) shift;; esac; done
+    if [ "${OLD_REJECT_KEYED:-0}" = 1 ] && head -c 8 "$d/node.wal" | grep -q '^SSQKEYED$'; then exit 1; fi ;;
+  *) ;;
+esac
+"#;
+    let new_script = r#"#!/bin/sh
+cmd="$1"; shift
+case "$cmd" in
+  --version) echo "solana-squared new-22222222" ;;
+  manifest)
+    while [ $# -gt 0 ]; do case "$1" in --manifest) m="$2"; shift 2;; --out) o="$2"; shift 2;; *) shift;; esac; done
+    cp "$m" "$o" ;;
+  check)
+    if [ "${NEW_WARN_SOURCES:-0}" = 1 ]; then
+      echo "WARN the vault's program 1111 is built from the sources aaaa, and this program from bbbb"
+    elif [ "${NEW_LOW_PURSE:-0}" = 1 ] && ! printf '%s' " $* " | grep -q ' --offline '; then
+      echo "FAIL 1111 pays for this node's transactions and has 100000000 lamports: it needs 2000000000"
+      if [ "${NEW_ALSO_FAIL:-0}" = 1 ]; then
+        echo "FAIL another ledger than the network's"
+      fi
+      exit 1
+    else
+      echo "OK all checks passed"
+    fi ;;
+  wal)
+    while [ $# -gt 0 ]; do case "$1" in --dir) d="$2"; shift 2;; *) shift;; esac; done
+    if [ -n "${CAPTURE_PROBE_DIR:-}" ] && head -c 8 "$d/node.wal" | grep -q '^SSQKEYED$'; then
+      mkdir -p "$CAPTURE_PROBE_DIR"
+      cp "$d/node.wal" "$CAPTURE_PROBE_DIR/node.wal"
+    fi ;;
+  *) ;;
+esac
+"#;
+    let old_b = make_bundle("bundle-old", old_script, "<html>v1</html>");
+    let new_b = make_bundle("bundle-new", new_script, "<html>v2</html>");
+    std::fs::create_dir_all(at.join("bin/old")).unwrap();
+    std::fs::copy(old_b.join("bin/solana-squared"), at.join("bin/old/solana-squared")).unwrap();
+    std::fs::set_permissions(at.join("bin/old/solana-squared"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("old", at.join("bin/current")).unwrap();
+    std::fs::create_dir_all(at.join("web/old")).unwrap();
+    std::fs::write(at.join("web/old/index.html"), "<html>v1</html>").unwrap();
+    symlink("old", at.join("web/current")).unwrap();
+
+    std::fs::write(
+        net_old.join("node.env"),
+        format!(
+            "SSQ_VAULT=checks\nSSQ_CHECKS_SO={0}/programs/solana_squared_sbf.so\nDSIG_SOLANA_SBF_SO={0}/programs/dsig_solana_sbf.so\nSOLANA_SQUARED_TRAMPOLINE_SO={0}/programs/trampoline.so\nSSQ_L1_DIR={0}/artifacts/sem_vm/solana_squared_l1\nSSQ_FLOOR_DIR={0}/artifacts\nSOLANA_SQUARED_L1_RPC_URL=http://127.0.0.1:8899\n",
+            old_b.display()
+        ),
+    )
+    .unwrap();
+
+    // Seed an unkeyed WAL for sequencer to trigger the script's pure-Python BLAKE3 SSQKEYED migration probe.
+    let seq_wal_dir = RoleConfig::load(&made.sequencer).unwrap().wal_dir;
+    std::fs::create_dir_all(&seq_wal_dir).unwrap();
+    std::fs::write(seq_wal_dir.join("node.wal"), b"SSQW01unkeyed").unwrap();
+
+    let run = |extra_args: &[&str], extra_env: &[(&str, &Path)]| {
+        let mut args = vec!["--deploy-dir", at.to_str().unwrap(), "--bundle", new_b.to_str().unwrap()];
+        args.extend_from_slice(extra_args);
+        stage(&args, extra_env)
+    };
+
+    // 1. Safety gate: --execute-stage without --confirm-public-cutover refused.
+    let (ok, said) = run(&["--rev", "new", "--execute-stage", "upgrade"], &[]);
+    assert!(!ok && said.contains("--confirm-public-cutover"), "{said}");
+
+    // 2. Same --rev as standing bin/current refused (protects rollback binary).
+    let (ok, said) = run(&["--rev", "old", "--dry-run", "upgrade"], &[]);
+    assert!(!ok && said.contains("matches standing bin/current (old)"), "{said}");
+
+    // 3. Unkeyed-to-SSQKEYED migration probe: refused as NO WAY BACK and probe bytes accepted by REAL Wal::read!
+    let probe_dir = at.join("captured-probe");
+    let (ok, said) = run(
+        &["--rev", "new", "--dry-run", "upgrade"],
+        &[("OLD_REJECT_KEYED", Path::new("1")), ("CAPTURE_PROBE_DIR", &probe_dir)],
+    );
+    assert!(!ok && said.contains("NO WAY BACK") && said.contains("SSQKEYED"), "{said}");
+    let (records, torn) = crate::wal::Wal::read(&probe_dir).expect("script's pure-Python BLAKE3 SSQKEYED probe must be accepted by real Wal::read");
+    assert!(records.is_empty() && torn == 0, "expected clean empty keyed WAL header, got {records:?}, torn={torn}");
+
+    // 3b. --allow-no-way-back allows proceeding in dry-run with explicit warning.
+    let (ok, said) = run(
+        &["--rev", "new", "--dry-run", "--allow-no-way-back", "upgrade"],
+        &[("OLD_REJECT_KEYED", Path::new("1"))],
+    );
+    assert!(ok && said.contains("proceeding with --allow-no-way-back"), "{said}");
+
+    // Replace sequencer WAL with the verified keyed header for the remaining compatibility checks.
+    std::fs::copy(probe_dir.join("node.wal"), seq_wal_dir.join("node.wal")).unwrap();
+
+    // 4. Vault program mismatch refused.
+    std::fs::write(new_b.join("programs/solana_squared_sbf.so"), b"VAULT-V2").unwrap();
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[]);
+    assert!(!ok && said.contains("vault program solana_squared_sbf.so differs"), "{said}");
+    std::fs::write(new_b.join("programs/solana_squared_sbf.so"), b"VAULT-V1").unwrap();
+
+    // 5. Room mismatch refused.
+    std::fs::write(new_b.join("artifacts/sem_vm/solana_squared_l1/open/header.txt"), b"room-v2\n").unwrap();
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[]);
+    assert!(!ok && said.contains("rooms differ"), "{said}");
+    std::fs::write(new_b.join("artifacts/sem_vm/solana_squared_l1/open/header.txt"), b"room-v1\n").unwrap();
+
+    // 6. Step book root mismatch refused.
+    std::fs::write(new_b.join("artifacts/sem_vm/solana_squared_root.semstate"), b"root-v2").unwrap();
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[]);
+    assert!(!ok && said.contains("step book root"), "{said}");
+    std::fs::write(new_b.join("artifacts/sem_vm/solana_squared_root.semstate"), b"root-v1").unwrap();
+
+    // 7. Manifest mismatch refused.
+    let bad_manifest = at.join("bad-network.toml");
+    let mut m_diff = made.manifest.clone();
+    m_diff.lease_slots += 1;
+    m_diff.save(&bad_manifest).unwrap();
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "--manifest", bad_manifest.to_str().unwrap(), "upgrade"], &[]);
+    assert!(!ok && said.contains("manifest differs"), "{said}");
+
+    // 8. On-chain vault program source warning refused.
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[("NEW_WARN_SOURCES", Path::new("1"))]);
+    assert!(!ok && said.contains("vault program on Solana differs"), "{said}");
+
+    // 8b. A used purse on an already-running node is warned (not refused), unless another FAIL accompanies it.
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[("NEW_LOW_PURSE", Path::new("1"))]);
+    assert!(ok && said.contains("purse is below fresh-start threshold") && said.contains("DRY-RUN compatibility checks PASSED"), "{said}");
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[("NEW_LOW_PURSE", Path::new("1")), ("NEW_ALSO_FAIL", Path::new("1"))]);
+    assert!(!ok && said.contains("check failed"), "{said}");
+
+    // 9. Matching bundle passes dry-run and orders producer hosts smallest-stake first (30,25,25,20 -> host-3, host-2, host-1, host-0).
+    let (ok, said) = run(&["--rev", "new", "--dry-run", "upgrade"], &[]);
+    assert!(ok && said.contains("DRY-RUN compatibility checks PASSED"), "{said}");
+    let pos = |label: &str| said.find(label).unwrap_or_else(|| panic!("missing {label} in:\n{said}"));
+    assert!(pos("host-3 producer-host") < pos("host-2 producer-host") && pos("host-2 producer-host") < pos("host-1 producer-host") && pos("host-1 producer-host") < pos("host-0 producer-host") && pos("host-0 producer-host") < pos("prover-0 prover-host"), "{said}");
+}
+
 
 /// A network that proofs settle has the vault beside a verifier where it is asked for, with the keys of that vault's programs, and otherwise the vault that checks each proof
 /// itself: its manifest has no custody that could not be opened.
