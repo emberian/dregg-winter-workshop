@@ -24,7 +24,9 @@ const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN, PROGRAM = arg("--pro
 if (!BIN) throw new Error("Name the solana-squared binary with --bin.");
 const shots = arg("--shots"), dist = arg("--dist") ?? join(root, "dist"), PASS = "correct horse battery";
 if (shots) await mkdir(shots, { recursive: true });
-const tmp = await mkdtemp(join(tmpdir(), "solana2-app-")), net = join(tmp, "net");
+// The browser runner owns its localnet and stops it after the last script.
+const shared = process.env.DEMO_NET_DIR;
+const tmp = await mkdtemp(join(tmpdir(), "solana2-app-")), net = shared || join(tmp, "net");
 const began = Date.now(), step = s => console.log(((Date.now() - began) / 1000).toFixed(1).padStart(6) + " s  " + s);
 
 const run = (...args) => execFileSync(BIN, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
@@ -55,16 +57,18 @@ const PROXY = "http://127.0.0.1:" + between.address().port;
 const open = []; let up = false, server;
 try {
   // --- The network and the site ---
-  const [extension, base] = await Promise.all([buildExtension(join(tmp, "ext"), join(root, "src/wasm")).then(d => d.chrome), ports(96)]);
-  run("keygen", "--out-dir", net, "--base-port", String(base));
-  up = true;
-  run("localnet", "up", "--dir", net, "--program", PROGRAM);
+  const extension = (await buildExtension(join(tmp, "ext"), join(root, "src/wasm"))).chrome;
+  if (!shared) {
+    run("keygen", "--out-dir", net, "--base-port", String(await ports(96)));
+    up = true;
+    run("localnet", "up", "--dir", net, "--program", PROGRAM);
+  }
   const manifest = await readFile(join(net, "network.toml"), "utf8"), named = k => manifest.match(new RegExp(`^${k} = "(.*)"`, "m"))[1];
   const NODE = to = named("light_client_url").replace(/\/$/, ""), l1 = named("l1_rpc_url");
   const ask = (path, body) => fetch(NODE + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(answer);
   const rpc = (method, ...params) => fetch(l1, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer);
   const balance = async a => BigInt((await rpc("getBalance", a)).value);
-  await readyNode("", NODE, 90_000);
+  await readyNode("", NODE, 90_000, !!shared);
   step("a network of processes has certified its first batch");
   server = await preview({ root, configFile: join(root, "vite.config.ts"), logLevel: "error", build: { outDir: dist }, preview: { port: 0, strictPort: false } });
   const SITE = "http://127.0.0.1:" + server.httpServer.address().port;

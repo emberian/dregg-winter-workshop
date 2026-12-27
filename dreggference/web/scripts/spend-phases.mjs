@@ -29,7 +29,7 @@ const site = createServer((q, r) => {
     "Cross-Origin-Resource-Policy": "same-origin", ...packed.has(p) ? { "Content-Encoding": "br" } : {} }).end(packed.get(p) ?? b);
 });
 await new Promise(d => site.listen(0, "127.0.0.1", d));
-const browser = await chromium.launch({ channel: "chrome", headless: true, args: js ? [`--js-flags=${js}`] : [] });
+const browser = await chromium.launch({ channel: process.env.CUSTODY_CHROME_CHANNEL ?? "chrome", headless: true, args: js ? [`--js-flags=${js}`] : [] });
 const said = { cpu: cpus()[0].model, cores: cpus().length, chrome: browser.version(), load: [loadavg()], packed: [...packed].map(([p, b]) => [p, b.length]), runs: [] };
 const page = async () => {
   const p = await (await browser.newContext()).newPage();

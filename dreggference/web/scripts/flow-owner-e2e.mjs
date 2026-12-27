@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { locks } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
@@ -21,8 +21,9 @@ import { Wallet } from "../wallet-ext/src/wallet.ts";
 if (!navigator.locks) Object.defineProperty(navigator, "locks", { value: locks });
 const bin = resolve(process.argv[2] ?? "../../target/debug/solana-squared");
 const modules = process.argv[3] ?? "src/wasm";
-const scratch = process.env.FLOW_TEST_DIR ?? join(homedir(), "claude-tmp/astra-flow-owner-settlement");
-const base = Number(process.env.FLOW_BASE_PORT ?? 22000 + (process.pid % 350) * 100);
+const scratch = process.env.FLOW_TEST_DIR ?? tmpdir();
+const shared = process.env.DEMO_NET_DIR;
+const base = Number(shared ? process.env.DEMO_BASE : process.env.FLOW_BASE_PORT ?? 22000 + (process.pid % 350) * 100);
 const url = "http://127.0.0.1:" + (base + 2), node = new Node(url);
 const bytes = await readFile(join(modules, "wallet.wasm"));
 const load = () => readFile(join(modules, "prover.wasm"));
@@ -285,16 +286,18 @@ async function run() {
   console.log("Explicit keeper collected both notes while buyer stayed offline");
 }
 await mkdir(scratch, { recursive: true });
-const dir = await mkdtemp(join(scratch, "owner-net-"));
+const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
 const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { timeout: 300000, stdio: "inherit" });
 try {
-  network("up", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
+  if (!shared) network("up", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
   await run();
   if (failed) throw failed;
 } catch (error) {
   throw failed ?? error;
 } finally {
   globalThis.fetch = fetchReal;
-  network("down");
-  await rm(dir, { recursive: true });
+  if (!shared) {
+    network("down");
+    await rm(dir, { recursive: true });
+  }
 }

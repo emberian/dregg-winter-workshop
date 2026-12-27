@@ -55,19 +55,19 @@ limits = { looks = 3000, actions = 200, all_actions = 300, faucet = 80, sockets 
   service("maker", ["seed-demo", "--dir", net, "--payer-key", join(net, "keys/payer.key"), "--keep"]);
   service("onion", ["onion-gateway", "--network", join(net, "network.toml"), "--bind-addr", "127.0.0.1:" + (base + 89)]);
   const cmd = spawn(process.argv[2], process.argv.slice(3), { stdio: "inherit",
-    env: { ...process.env, DEMO_SITE: site, DEMO_NODE: node, ONION_URL: url(89), DEMO_BASE: String(base) } });
+    env: { ...process.env, DEMO_SITE: site, DEMO_NODE: node, ONION_URL: url(89), DEMO_BASE: String(base), DEMO_NET_DIR: net } });
   const [code] = await once(cmd, "exit");
   process.exitCode = code ?? 1;
 } finally {
-  for (const child of children.reverse()) {
-    if (child.exitCode === null && child.signalCode === null) {
-      const args = execFileSync("ps", ["-o", "pid,etime,args", "-p", String(child.pid)], { encoding: "utf8" });
-      assert.ok(args.includes(dir), "unexpected service process");
-      const ended = once(child, "exit");
-      child.kill("SIGTERM");
-      await ended;
-    }
-  }
+  const stopped = await Promise.allSettled(children.map(async child => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const args = execFileSync("ps", ["-ww", "-o", "pid,etime,args", "-p", String(child.pid)], { encoding: "utf8" });
+    assert.ok(args.includes(dir), "unexpected service process");
+    const ended = once(child, "exit");
+    child.kill("SIGTERM");
+    await ended;
+  }));
   localnet("down");
+  for (const result of stopped) if (result.status === "rejected") throw result.reason;
   rmSync(dir, { recursive: true, force: true });
 }

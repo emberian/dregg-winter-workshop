@@ -57,7 +57,7 @@ const made = p => p.evaluate(async () => {
   return { "a spend, 80 bits": job(0, 0), "a spend, 128 bits": job(1, 0), "for Solana, 80 bits": job(0, 1), "for Solana, 128": job(1, 1) };
 });
 
-const chrome = more => chromium.launch({ channel: "chrome", headless: true, ...more }), all = await chrome({}), noGpu = await chrome({ args: ["--disable-gpu", "--disable-features=WebGPU"] });
+const chrome = more => chromium.launch({ channel: process.env.CUSTODY_CHROME_CHANNEL ?? "chrome", headless: true, ...more }), all = await chrome({}), noGpu = await chrome({ args: ["--disable-gpu", "--disable-features=WebGPU"] });
 try {
   const jobs = await made(await page(all, true));
   for (const [what, browser, apart] of [["one thread", all, false], ["threads", noGpu, true], ["threads and the GPU", all, true]]) {
