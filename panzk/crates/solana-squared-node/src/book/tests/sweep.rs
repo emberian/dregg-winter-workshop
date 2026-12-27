@@ -4,12 +4,26 @@ use dsig_solana_wire::bridge_vault::{self as vault, ReturnSweep};
 use dsig_solana_wire::ledger_run::{bytes, token_kind};
 use panzk_zkvm::solana_squared::return_sweep::Returned;
 
-/// The native recipient pays exactly its change into a note, in the batch
-/// taking the entries. An SPL exit is not a second credit to the ledger.
 #[test]
 fn spend_sweep_change_and_recover_the_tokens_once() {
+    settlement(false, 40);
+}
+
+#[test]
+fn spend_both_registered_returns() {
+    settlement(true, 40);
+    settlement(true, 0);
+}
+
+/// The mint can stay only when registered. The recipient has an open
+/// account before the call, so it can receive both assets and sign once.
+fn settlement(registered: bool, change: u64) {
+    let mint = crate::config::BridgedMint::of(&[3; 32], 6);
     let dir = tempfile::tempdir().unwrap();
-    let m = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap().manifest;
+    let m = generate_cluster_configs(&KeygenOptions {
+        bridged_mints: if registered { vec![mint.clone()] } else { vec![] }, pool_of_bridged: registered,
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap().manifest;
     let env = |i: u8| Env::new(&m, None, &dir.path().join(i.to_string())).unwrap();
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &m).unwrap();
@@ -19,39 +33,57 @@ fn spend_sweep_change_and_recover_the_tokens_once() {
     let vk = vk_of(&VkDesc::Signer(pk));
     let from = home_of(&vk, None, &PLAIN, 0);
     let create = MempoolAction::CreateAccount { vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(pk)) };
-    let starts: Vec<_> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    let mut starts: Vec<_> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    starts.push((address_of(&from), 1));
     assert!(t.batch(&starts, vec![create], &[]).results[0].is_ok());
 
-    let terms = ReturnSweep { out_mint: [3; 32], min_out: 42, stealth_out_recipient: [4; 32], stealth_refund_recipient: address_of(&from), recovery: [6; 32] };
+    let terms = ReturnSweep { out_mint: [3; 32], min_out: 42, stealth_out_recipient: address_of(&from), stealth_refund_recipient: address_of(&from), recovery: [6; 32] };
     let first = t.state.ledger.inbox;
-    let (returned, entries) = invoke(terms, first, 40);
-    let change = returned.change.unwrap();
+    let (returned, entries) = invoke(terms, first, change as u8);
 
     let mut user = Trader::new(1);
-    let (note, discovery) = amm::pay_to(&user.payee(), NATIVE, change.amount, &[0x31; 32]).unwrap();
-    let notes = t.member.pool.as_ref().unwrap().notes;
-    let tx = tx_of(&amm::shield_salt(&[note], 0), &[], [from, notes].into_iter());
-    let leg = Claim::Leg { tx, key: from, commitment: PLAIN, moves: Moves::lamports(-(change.amount as i64)), before: PLAIN, vk, nonce: 0, slot: t.state.tip.slot + 1 };
+    let pool = t.member.pool.as_ref().unwrap();
+    let (notes, asset) = (pool.notes, pool.shielded.asset);
+    if registered { assert_eq!(asset, mint.asset().unwrap()); }
+    let mut payments = vec![];
+    if registered { payments.push((asset, returned.proceeds.amount)); }
+    if let Some(r) = returned.change { payments.push((NATIVE, r.amount)); }
+    let (mut made, mut paid, mut discovery) = (vec![], vec![], vec![]);
+    for &(id, amount) in &payments {
+        let (note, record) = amm::pay_to(&user.payee(), id, amount, &[0x31 + made.len() as u8; 32]).unwrap();
+        made.push(note);
+        paid.push(PaidNote { asset: id, amount, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) });
+        discovery.push(wired(&record));
+    }
+    let tx = tx_of(&amm::shield_salt(&made, 0), &[], [from, notes].into_iter());
+    let mut moves = Moves::lamports(-(change as i64));
+    if registered { moves.asset = asset; moves.amount = -(returned.proceeds.amount as i64); }
+    let leg = Claim::Leg { tx, key: from, commitment: PLAIN, moves, before: PLAIN, vk, nonce: 0, slot: t.state.tip.slot + 1 };
     let shield = MempoolAction::Shield {
-        from, from_new_commitment: PLAIN,
-        notes: vec![PaidNote { asset: NATIVE, amount: change.amount, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) }],
-        records: vec![wired(&discovery)], fee: 0, auth_hex: hex::encode(signer.sign(&wide(&leg.digest(&t.member.inst).unwrap())).to_bytes()),
-        signer_pubkey_hex: Some(hex::encode(pk)),
+        from, from_new_commitment: PLAIN, notes: paid, records: discovery,
+        fee: 0, auth_hex: hex::encode(signer.sign(&wide(&leg.digest(&t.member.inst).unwrap())).to_bytes()), signer_pubkey_hex: Some(hex::encode(pk)),
     };
-    let in_notes = |t: &Two| net(&t.state.ledger.get(&notes).unwrap().holds(), NATIVE);
-    let before = in_notes(&t);
-    let made = t.take(entries, vec![shield], &[]);
-    assert!(made.results[0].is_ok(), "{:?}", made.results);
-    assert_eq!(t.state.ledger.inbox, first + 2);
-    assert_eq!(made.exits, [Exit { recipient: terms.recovery, amount: 42, kind: token_kind(6), data: key_of(&terms.out_mint) }]);
-    assert_eq!(net(&t.state.ledger.get(&from).unwrap().holds(), NATIVE), 0);
-    assert_eq!(in_notes(&t) - before, i128::from(change.amount));
-    let mine = user.notes(&t, NATIVE);
-    assert_eq!(mine.len(), 1);
-    assert_eq!(mine[0].note.amount, 40);
-    let spend = user.renew(&t, &mine[0]);
-    assert!(t.batch(&[], vec![spend.clone()], &[]).results[0].is_ok());
-    assert!(t.batch(&[], vec![spend], &[]).results[0].is_err());
+    let ports = |t: &Two| [NATIVE, asset].map(|id| net(&t.state.ledger.get(&notes).unwrap().holds(), id));
+    let before = ports(&t);
+    let result = t.take(entries, vec![shield], &[]);
+    assert!(result.results[0].is_ok(), "{:?}", result.results);
+    assert_eq!(t.state.ledger.inbox, first + 1 + u64::from(change != 0));
+    if registered {
+        assert!(result.exits.is_empty());
+    } else {
+        assert_eq!(result.exits, [Exit { recipient: terms.recovery, amount: 42, kind: token_kind(6), data: key_of(&terms.out_mint) }]);
+    }
+    let balance = t.state.ledger.get(&from).unwrap().holds();
+    assert_eq!((net(&balance, NATIVE), net(&balance, asset)), (1, 0));
+    assert_eq!(ports(&t), [before[0] + i128::from(change), before[1] + if registered { 42 } else { 0 }]);
+    for (id, amount) in payments {
+        let mine = user.notes(&t, id);
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].note.amount, amount);
+        let spend = user.renew(&t, &mine[0]);
+        assert!(t.batch(&[], vec![spend.clone()], &[]).results[0].is_ok());
+        assert!(t.batch(&[], vec![spend], &[]).results[0].is_err());
+    }
 }
 
 /// Start from an already settled exit. Only the prior vault and outbox are
