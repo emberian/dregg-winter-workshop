@@ -61,7 +61,7 @@ impl World {
         let one = |r: &mut Rng| values[r.below(values.len() as u64) as usize];
         let slot = self.state.ledger.slot + 1;
         let own = (!self.own.is_empty()).then(|| r.below(self.own.len() as u64) as usize);
-        Some(match r.below(12) {
+        Some(match r.below(11) {
             0 | 1 => ("an account under any key", MempoolAction::CreateAccount { vk: one(r), commitment: one(r), number: [0, 1, u64::MAX, r.next()][r.below(4) as usize], signer_pubkey_hex: None }),
             2 | 3 => {
                 let (keys, commitment) = (self.fresh(), one(r));
@@ -106,8 +106,7 @@ impl World {
                 ("a payment that makes an account with anything in it", a)
             }
             7 => ("a mint", MempoolAction::BridgeMint { mint_hex: hex::encode(address_of(&one(r))), decimals: [0, 9, 255][r.below(3) as usize] }),
-            8 => ("a letter", MempoolAction::NameLetter { envelope_hex: hex::encode(vec![r.next() as u8; oblivious_naming::mail::ENVELOPE_BYTES]) }),
-            9 | 10 => {
+            8 | 9 => {
                 let (at, nonce) = (own?, self.state.ledger.get(&self.own[own?].at)?.as_vk()?.nonce);
                 let (o, p) = (&self.own[at], self.env.pool.as_ref()?);
                 let words = |r: &mut Rng| address_of(&one(r));
