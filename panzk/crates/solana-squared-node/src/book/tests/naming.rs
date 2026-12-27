@@ -2,6 +2,9 @@
 //! Submit through a draft, compare independent member replay, then read the
 //! restored state through the same binary responders used by the HTTP desk.
 use super::*;
+
+#[path = "shared_vault.rs"]
+mod shared_vault;
 use crate::names::v2::{Approval, Lock, Op, Schedule, Setup, registration_message};
 use crate::names_desk::v2::{Local, Share};
 use ed25519_dalek::SigningKey;

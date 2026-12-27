@@ -69,6 +69,9 @@ pub(crate) fn settle_all(
         }
         let before = l.observe_vault().unwrap();
         assert_eq!(before.state, a.header.prev_state);
+        // The identical certificate without the proof cannot advance the vault.
+        assert!(l.execute_action(&settle(&a.header, n.certify(&a.header, &[0, 1, 2]))).is_err());
+        assert_eq!(l.observe_vault().unwrap().state, before.state);
         let action = L1Action::SettleTrustlessProof {
             header: a.header, cert: n.certify(&a.header, &[0, 1, 2]).into(), between: vec![],
             vk_words: vk_words.clone(), book_words: book_words.clone(), proof_words, deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
