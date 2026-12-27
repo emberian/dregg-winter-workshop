@@ -704,27 +704,51 @@ def callFail (reg : Addr) (signed : Bool) (ka owner kk : Svm.Pubkey) (pkey : Byt
   else some 3
 
 set_option maxRecDepth 8000 in
+/-- The generated comparisons read at most the serialized argument prefix.
+Prove this once for both the memory and the instruction-offset obligations. -/
+theorem cellPre_comparisons (reg : Addr) (sg : ProgSig) (h8 : 8 ≤ sg.nargs) :
+    ∀ q ∈ cellPre reg sg, ∃ c : Chk, q = .chk c ∧ c.inBuf (argsOff sg + 8 * sg.nargs) := by
+  have o := cell_offs sg
+  intro q hq
+  simp only [cellPre, isAddr, sameAddr, List.cons_append, List.nil_append, List.mem_cons,
+    List.not_mem_nil, or_false] at hq
+  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals refine ⟨_, rfl, ?_⟩
+  all_goals simp only [Chk.inBuf]
+  all_goals (repeat' apply And.intro) <;> omega
+
+theorem Chk.inBuf_mono {n m : Nat} {c : Chk} (h : c.inBuf n) (le : n ≤ m) : c.inBuf m := by
+  cases c with
+  | is w off v code => cases w <;> simp only [Chk.inBuf] at * <;> omega
+  | same => exact ⟨Nat.le_trans h.1 le, Nat.le_trans h.2 le⟩
+
+/-- The cell base sits at byte 32768. Every comparison that fits in the first
+65536 bytes is reachable using signed 16-bit offsets. -/
+theorem Chk.fits_cell_of_inBuf {n : Nat} {c : Chk} (sg : ProgSig) (h : c.inBuf n) (le : n ≤ 65536) :
+    c.fits (cellLayout sg) := by
+  have reach : ∀ off : Nat, off < n → (cellLayout sg).reach off := by
+    intro off ho
+    simp only [Layout.reach, cellLayout]
+    omega
+  cases c with
+  | is w off v code =>
+    exact reach off (by cases w <;> simp only [Chk.inBuf] at h <;> omega)
+  | same a b code =>
+    simp only [Chk.inBuf] at h
+    exact ⟨reach a (by omega), reach b (by omega)⟩
+
 theorem cellPre_inBuf (reg : Addr) (sg : ProgSig) {b : ByteArray}
     (big : argsOff sg + 8 * sg.nargs ≤ b.size) (h8 : 8 ≤ sg.nargs) :
     ∀ q ∈ cellPre reg sg, q.inBuf b.size := by
-  have o := cell_offs sg
   intro q hq
-  simp only [cellPre, isAddr, sameAddr, List.cons_append, List.nil_append, List.mem_cons,
-    List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  all_goals simp only [Pre.inBuf, Chk.inBuf]
-  all_goals (repeat' apply And.intro) <;> omega
+  obtain ⟨c, rfl, hc⟩ := cellPre_comparisons reg sg h8 q hq
+  exact Chk.inBuf_mono hc big
 
-set_option maxRecDepth 8000 in
 theorem cellPre_fits (reg : Addr) (sg : ProgSig) (hfit : argsOff sg + 8 * sg.nargs ≤ 65536)
     (h8 : 8 ≤ sg.nargs) : ∀ q ∈ cellPre reg sg, q.fits (cellLayout sg) := by
-  have o := cell_offs sg
   intro q hq
-  simp only [cellPre, isAddr, sameAddr, List.cons_append, List.nil_append, List.mem_cons,
-    List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  all_goals simp only [Pre.fits, Chk.fits, Layout.reach, cellLayout]
-  all_goals (repeat' apply And.intro) <;> omega
+  obtain ⟨c, rfl, hc⟩ := cellPre_comparisons reg sg h8 q hq
+  exact Chk.fits_cell_of_inBuf sg hc hfit
 
 set_option maxRecDepth 8000 in
 open SolanaLift.Refine in

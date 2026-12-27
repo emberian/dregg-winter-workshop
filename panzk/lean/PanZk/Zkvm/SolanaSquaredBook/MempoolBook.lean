@@ -64,16 +64,29 @@ theorem next_word {i : Word} (room : i + 1#64 ≠ 0#64) : (i + 1#64).toNat = i.t
 /-- The numbers of `ds` from `i` on are words, none of them past the last. -/
 def Fits (i : Word) (ds : List Crossing) : Prop := i.toNat + ds.length < 2 ^ 64
 
+/-- The nonzero increment required by entry steps rules out precisely the carry
+that would make the suffix start again at zero. -/
+theorem fits_cons_iff {i : Word} {d : Crossing} {ds : List Crossing} :
+    Fits i (d :: ds) ↔ i + 1#64 ≠ 0#64 ∧ Fits (i + 1#64) ds := by
+  simp only [Fits, List.length_cons]
+  constructor
+  · intro h
+    have e : (i + 1#64).toNat = i.toNat + 1 := by
+      rw [BitVec.toNat_add]; simp only [BitVec.toNat_ofNat]; omega
+    exact ⟨fun z => by rw [z] at e; simp at e, by omega⟩
+  · rintro ⟨room, h⟩
+    rw [next_word room] at h
+    omega
+
 /-- What went back before the entries `ds` is nothing to them. -/
 theorem owes_skip {a b : List Crossing} : ∀ {ds : List Crossing} {i : Word}, Fits i ds → (∀ j : Word, i.toNat ≤ j.toNat → wentBack a j = false) →
     owes (a ++ b) i ds = owes b i ds
   | [], _, _, _ => rfl
   | d :: ds, i, f, h => by
-    have ei : (i + 1#64).toNat = i.toNat + 1 := by
-      unfold Fits at f; simp only [List.length_cons] at f
-      rw [BitVec.toNat_add]; simp only [BitVec.toNat_ofNat]; omega
+    obtain ⟨room, tail⟩ := fits_cons_iff.mp f
+    have ei := next_word room
     unfold owes
-    rw [wentBack_append, h i (Nat.le_refl _), Bool.false_or, owes_skip (by unfold Fits at *; simp only [List.length_cons] at f; omega)
+    rw [wentBack_append, h i (Nat.le_refl _), Bool.false_or, owes_skip tail
       fun j g => h j (by omega)]
 
 theorem back_word (back : Dg) (n i j : Word) : wentBack [givenBack back n i] j = decide (i = j) := by
@@ -107,7 +120,7 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
         have en := next_word room
         rw [ei] at hb hf ha
         rw [en] at hb
-        have f : Fits c.inbox (d :: y.deposits) := by unfold Fits at *; rw [en] at hf; simp only [List.length_cons]; omega
+        have f : Fits c.inbox (d :: y.deposits) := fits_cons_iff.mpr ⟨room, hf⟩
         have none_ : wentBack y.exits c.inbox = false := not_back hb
         refine ⟨?_, by simpa [Left.add, hd] using f, ?_⟩
         · intro e m k
@@ -151,6 +164,10 @@ theorem acts_at_least {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c 
       exact plain rfl rfl (fun e m => by rw [List.mem_singleton.1 m]; exact fun e : z.kind = kBack => absurd (e ▸ token) (by decide)) (by simp [opened])
     | bounce _ _ back _ n _ _ idle room => exact entry _ idle room rfl rfl rfl (.inr ⟨⟨back, n, rfl⟩, idle⟩)
     | call _ _ _ _ _ _ _ _ _ _ _ idle room => exact entry _ idle room rfl rfl rfl (.inl ⟨(fun _ m => nomatch m), fun _ => show (1#64 : Word) ≠ 0#64 by decide⟩)
+
+/-- Entry numbering cannot wrap on a run, including a run that returns a deposit. -/
+theorem run_deposits_fit {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r) :
+    Fits c.inbox x.deposits := (acts_at_least run).fits
 
 /-- What L1 or a member sees as an entry that does not stay is one: in the state with that root no account can take it, or it is a call that `law` has nothing for.
 
@@ -232,6 +249,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
     have hx : ∀ z ∈ x.claims, Held H Q be c.inst z := fun z m => held z (List.mem_append_left _ m)
     have hy : ∀ z ∈ y.claims, Held H Q be c.inst z := fun z m => held z (List.mem_append_right _ m)
     have least := acts_at_least rest
+    have suffixFit := run_deposits_fit rest
     -- An item that is no entry's leaves too many.
     have other : c'.inbox = c.inbox → x.deposits = [] → x.exits = [] → 1 ≤ x.acts + (if c'.op = 0#64 then 0 else 1) →
         (x.add y).acts = owes (x.add y).exits c.inbox (x.add y).deposits → False := fun ei hd he hn e => by
@@ -346,7 +364,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       obtain ⟨_, go⟩ := ih rfl hy
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
       refine go s salt _ _ _ _ ?_ (exit_refines h amount small held_ he) (List.mem_append_left _ mem) w nd
-      have skip : owes ([z] ++ y.exits) c.inbox y.deposits = owes y.exits c.inbox y.deposits := owes_skip least.fits fun j _ => by
+      have skip : owes ([z] ++ y.exits) c.inbox y.deposits = owes y.exits c.inbox y.deposits := owes_skip suffixFit fun j _ => by
         simp [wentBack, own]
       simp only [Left.add, List.nil_append, Nat.zero_add] at e
       rw [e, skip]
@@ -355,7 +373,7 @@ theorem run_entries [Nonempty P] (nb : ¬ Broken H Q) (bc : BookCfg H Q cfg) (ho
       refine ⟨fun _ idle _ _ _ => absurd idle opened, fun s salt items gs l₁ l e h mem w nd => ?_⟩
       refine go s salt _ _ _ _ ?_ (send_refines bc h (mintAsset_fromL1 H z.kind z.data) amount flow he) (List.mem_append_left _ mem) w nd
       have own : z.kind ≠ kBack := fun e => by rw [e] at token; exact absurd token (by decide)
-      have skip : owes ([z] ++ y.exits) c.inbox y.deposits = owes y.exits c.inbox y.deposits := owes_skip least.fits fun j _ => by
+      have skip : owes ([z] ++ y.exits) c.inbox y.deposits = owes y.exits c.inbox y.deposits := owes_skip suffixFit fun j _ => by
         simp [wentBack, own]
       simp only [Left.add, List.nil_append, Nat.zero_add] at e
       rw [e, skip]

@@ -176,6 +176,28 @@ theorem coReceipt_negated_deltas_commits (co : CoReceipt) (fill : CounterpartyFi
     rw [heq]; exact balanced_append_negateDeltas co.legA.deltas hneg
   exact (coReceipt_assembles_balanced_mixedJoint co fill hbal).1
 
+/-- Construct the counterparty's vector only when each word implements integer negation.
+Comparing the signed results also catches the self-negating minimum word. -/
+def counterDeltas? (ds : DeltaVec) : Option DeltaVec :=
+  if ds.all (fun d => (-d.delta).toInt == -d.delta.toInt) then some (negateDeltas ds) else none
+
+theorem counterDeltas_spec {ds out : DeltaVec} (h : counterDeltas? ds = some out) :
+    (∀ d ∈ ds, deltaNegatable d) ∧ out = negateDeltas ds := by
+  unfold counterDeltas? at h
+  split at h
+  · rename_i ok
+    refine ⟨fun d hd bad => ?_, (Option.some.inj h).symm⟩
+    have eq := beq_iff_eq.mp (List.all_eq_true.mp ok d hd)
+    have e : d.delta = 0x8000000000000000#64 := BitVec.eq_of_toNat_eq bad
+    rw [e] at eq
+    exact absurd eq (by decide)
+  · cases h
+
+theorem counterDeltas_commits (co : CoReceipt) (fill : CounterpartyFill)
+    (h : counterDeltas? co.legA.deltas = some fill.legB.deltas) :
+    MixedJoint.Commits (assembleCoReceipt co fill) :=
+  coReceipt_negated_deltas_commits co fill (counterDeltas_spec h).1 (counterDeltas_spec h).2
+
 /-- A published circuit built from the condition and its public parameters runs the condition for every
 owner: on two hidden states and one fill its outputs agree exactly when the condition's do. -/
 theorem coReceipt_two_owners (tables : List (List Word64)) (spec : BushelMembraneSpec)

@@ -197,6 +197,29 @@ def PtrsFit (L : PLay) (Lk : Link) : Prop :=
   ∀ k (hk : k < Lk.hosts.length) p, p < Lk.hosts[k].ports.length → ∀ u, u < Lk.hosts[k].lanes.length →
     Lk.ptr k p u < 2 ^ L.w
 
+/-- A lossless pointer encoder. Test all real rows, including disabled ports,
+before committing their one-hot words. No check is needed on padding. -/
+def checkedPtrSegs (L : PLay) (lk : Link) : Option (List Seg) :=
+  let ok := (List.finRange lk.hosts.length).all fun k =>
+    (List.range (lk.hosts.get k).ports.length).all fun p =>
+      (List.range (lk.hosts.get k).lanes.length).all fun u =>
+        let x := lk.ptr k.val p u
+        (BitVec.ofNat L.w x).toNat == x
+  if ok then some (ptrSegs L lk.ptr) else none
+
+theorem checkedPtrSegs_spec {L : PLay} {lk : Link} {segs : List Seg}
+    (ok : checkedPtrSegs L lk = some segs) : PtrsFit L lk ∧ segs = ptrSegs L lk.ptr := by
+  unfold checkedPtrSegs at ok
+  dsimp only at ok
+  split at ok
+  · rename_i pass
+    refine ⟨fun k hk p hp u hu => ?_, (Option.some.inj ok).symm⟩
+    simp only [List.all_eq_true, List.mem_range, beq_iff_eq] at pass
+    have e : (BitVec.ofNat L.w (lk.ptr k p u)).toNat = lk.ptr k p u :=
+      pass ⟨k, hk⟩ (by simp) p hp u hu
+    exact Nat.lt_of_le_of_lt (Nat.le_of_eq e.symm) (BitVec.ofNat L.w (lk.ptr k p u)).isLt
+  · cases ok
+
 /-- What a trace's prover arranges besides disjoint segments: the arena fits its segment, the sponge's
 record is at distinct words of its slot, the slots fill the sponge's segment, a checked aligned port
 has no more words than the record, and every pointer names an entry. -/
@@ -267,6 +290,14 @@ theorem ptrSegs_placed {l : List Seg} (hp : l.Pairwise Apart) (L : PLay) (Lk : L
       Nat.div_eq_of_lt hp2, Nat.zero_add]
   rw [hread]
   exact fun σ h1 h2 => readsAs_unique ⟨h1, h2⟩ (hotWord_reads L hfit _ hσ)
+
+/-- Placement for the actual segments returned by the checked encoder. -/
+theorem checkedPtrSegs_placed {l segs : List Seg} (hp : l.Pairwise Apart) (L : PLay) (lk : Link) (sp : List HSpec)
+    (hP : L.hosts = sp.filterMap HSpec.pho) (hL : lk.hosts = sp.filterMap HSpec.lho)
+    (hlanes : ∀ s ∈ sp, s.lanes.length ≤ 2 ^ s.m) (hfit : ∀ i, i < L.d → L.off i + 2 ^ L.wd i ≤ 64)
+    (ok : checkedPtrSegs L lk = some segs) (hs : ∀ s ∈ segs, s ∈ l) : PtrPlaced L (tableOf l) lk := by
+  obtain ⟨fit, rfl⟩ := checkedPtrSegs_spec ok
+  exact ptrSegs_placed hp L lk sp hP hL hlanes hfit fit hs
 
 theorem chunks_fit {L : PLay} {n : Nat} (hL : L.ws = chunkWidths n) (h1 : 1 ≤ n) (h : n ≤ 32) :
     ∀ i, i < L.d → L.off i + 2 ^ L.wd i ≤ 64 := fun i hi => by

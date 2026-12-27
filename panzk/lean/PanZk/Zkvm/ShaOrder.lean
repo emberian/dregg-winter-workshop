@@ -223,12 +223,17 @@ theorem majW_grows (a b c : Word) {pre : Nat → Prop} (hpre : Mono pre) (ha : �
   Grows.bind hpre (andW_grows (xorW a b) (xorW b c) hpre (fun n h => (ha n h).xor (hb n h))
     fun n h => (hb n h).xor (hc n h)) fun _ => Grows.pure fun n h => (hb n h.1).xor h.2
 
+/-- The initial schedule uses the very same wires as the block vector. -/
+theorem VecBelow.toList {n k : Nat} {v : Vector Word k} (h : VecBelow n v) :
+    ListBelow n v.toList := by
+  intro x hx
+  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hx
+  simp only [Vector.getElem_toList]
+  exact h i (by simpa using hi)
+
 theorem schedW_grows (m : Vector Word 16) {pre : Nat → Prop} (hpre : Mono pre) (hm : ∀ n, pre n → VecBelow n m) :
     ∀ k, Grows (schedW m k) pre fun n l => ListBelow n l
-  | 0 => Grows.pure fun n hn x hx => by
-      obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hx
-      simp only [Vector.getElem_toList]
-      exact hm n hn i (by simpa using hi)
+  | 0 => Grows.pure fun n hn => (hm n hn).toList
   | k + 1 => by
     refine Grows.bind hpre (schedW_grows m hpre hm k) fun ws => ?_
     refine Grows.bind (hpre.and (Mono.list ws)) (addW_grows _ _ (hpre.and (Mono.list ws))
@@ -316,14 +321,22 @@ theorem compressW_grows (hin : Vector Word 8) (m : Vector Word 16) {pre : Nat �
 
 /-! ## The circuit -/
 
-/-- **The row order of `shaCircuit`**, from the builder, with no evaluation of its rows. -/
-theorem shaCircuit_ordered : Ordered shaCircuit.inputs shaCircuit.rows := by
+/-- The 768 input wires are followed by the builder's allocations. Its feed-forward
+output uses only wires below the resulting counter. -/
+theorem shaRun_bounds : Rows 768 shaRun.next shaRun.rows ∧ ListBelow shaRun.next shaRun.val := by
   have hpre : Mono fun n => 768 ≤ n := fun _ _ h hn => Nat.le_trans hn h
   have hh : ∀ n, 768 ≤ n → VecBelow n hinW := fun n hn i hi => by
     simp only [hinW, Vector.getElem_ofFn]; exact WordBelow.input (by omega)
   have hm : ∀ n, 768 ≤ n → VecBelow n blockW := fun n hn i hi => by
     simp only [blockW, Vector.getElem_ofFn]; exact WordBelow.input (by omega)
-  have hrows := (compressW_grows hinW blockW hpre hh hm 768 (Nat.le_refl _)).1
+  exact compressW_grows hinW blockW hpre hh hm 768 (Nat.le_refl _)
+
+theorem shaRun_output_below (j : Nat) : WordBelow shaRun.next (shaRun.val.getD j zeroW) :=
+  shaRun_bounds.2.getD j
+
+/-- **The row order of `shaCircuit`**, from the builder, with no evaluation of its rows. -/
+theorem shaCircuit_ordered : Ordered shaCircuit.inputs shaCircuit.rows := by
+  have hrows := shaRun_bounds.1
   exact (Rows.ordered 768 (Nat.le_refl _) hrows).2
 
 end PanZk.Zkvm.ShaOrder

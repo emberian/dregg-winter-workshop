@@ -34,6 +34,18 @@ def entries : List EnvEntry := entriesOf (fun _ => 0#64) zeroOne env order
 /-- **Every published entry is true of the floor's environment.** -/
 theorem entries_ok : entriesOk env entries = true := by decide +kernel
 
+/-- Canonical bodies of the published typing, delta and recursor leaves.
+The statement covers the level and body hashes used by instantiated entries. -/
+theorem published_body_ok (H : Sponge64) (env₀ env₁ : Env) (goal : Expr) (mode : BitVec 64)
+    {en : EnvEntry} {lps : List Nat} {e : Expr} {bd : EnvBody}
+    (mem : en ∈ entries) (body : KernelConsistencyBook.declarationBody en = some (lps, e, bd)) :
+    (bd.canon H env₀ lps e).Ok H (· ∈ statementBlocks H env₀ env₁ entries goal mode) lps e := by
+  have ok := entries_ok
+  unfold entriesOk at ok
+  have h := KernelConsistencyBook.checked_body_ok H env₀ (tableDepth entries.length)
+    (BitVec.ofNat 64 entries.length) ((Bool.and_eq_true _ _).mp ok).1 mem body
+  exact h.mono fun _ hx => List.mem_append_left _ (List.mem_append_left _ hx)
+
 /-- Every declared constant is published. -/
 theorem order_covers : env.consts.all (fun ci => order.contains ci.name) = true := by decide +kernel
 

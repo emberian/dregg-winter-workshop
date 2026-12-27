@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.Recording
+import Dreggference.Evm.BlockLog
 
 /-!
 # Which block statement covers each operation of a recorded block
@@ -142,16 +143,71 @@ def classifyTx (s : TxShape) : String × List String :=
     (if s.lowTarget then ["target below 2^16"] else [])
   if tmplFails.isEmpty then ("tmplStmt", []) else ("plainStmt", tmplFails.map ("not tmpl: " ++ ·))
 
+/-- Replay credits in order so that a second withdrawal to the same address sees
+the first one's new balance. -/
+def creditStep (acc : State × Bool) (w : Withdrawal) : State × Bool :=
+  let b := (acc.1.get w.address).balance + w.amount * (10 ^ 9 : Nat).toU256
+  (acc.1.addBalance w.address (w.amount * (10 ^ 9 : Nat).toU256),
+    acc.2 && (b != 0 || (acc.1.get w.address).balance == 0))
+
+open BlockLog in
+/-- The census rules out precisely the nonzero-to-zero transition that could
+erase storage. Other modular overflows are outside this claim. -/
+theorem credits_wdOk (ws : List Withdrawal) (st : State)
+    (ok : (ws.foldl creditStep (st, true)).2 = true) : WdOk (fun a => acctW (st.get a)) ws := by
+  suffices aux : ∀ (xs : List Withdrawal) (s : State) (passed : Bool) (cur : Address → AcctW),
+      (xs.foldl creditStep (s, passed)).2 = true →
+      (∀ a, (cur a).balance = (s.get a).balance.toNat) → passed = true ∧ WdOk cur xs from
+    (aux ws st true (fun a => acctW (st.get a)) ok (fun _ => rfl)).2
+  intro xs
+  induction xs with
+  | nil => exact fun _ _ _ h _ => ⟨h, trivial⟩
+  | cons w xs ih =>
+    intro s passed cur h agree
+    let v := w.amount * (10 ^ 9 : Nat).toU256
+    have e : wdBal (cur w.address) w = ((s.get w.address).balance + v).toNat := by
+      rw [wdBal, agree, toU256_toNat]
+    let next := fun a => if a = w.address then { cur w.address with balance := wdBal (cur w.address) w } else cur a
+    have same : ∀ a, (next a).balance = ((s.addBalance w.address v).get a).balance.toNat := by
+      intro a
+      rw [TxEnvelope.get_addBalance]
+      unfold next
+      by_cases ha : a = w.address
+      · rw [if_pos ha, if_pos ha]
+        dsimp only
+        rw [e]
+        generalize (s.get w.address).balance + v = b
+        by_cases empty : ((s.get w.address).withBalance b).isEmpty
+        · have zero : b = 0 := empty.2.2
+          rw [Account.clearIfEmpty, if_pos empty, zero]
+          rfl
+        · rw [TxEnvelope.clearIfEmpty_of_not_isEmpty empty]; rfl
+      · rw [if_neg ha, if_neg ha, agree]
+    obtain ⟨pass, tail⟩ := ih (s.addBalance w.address v) (creditStep (s, passed) w).2 next h same
+    change (passed && (((s.get w.address).balance + v != 0) || (s.get w.address).balance == 0)) = true at pass
+    obtain ⟨prior, guard⟩ := (Bool.and_eq_true _ _).mp pass
+    refine ⟨prior, fun zero => ?_, tail⟩
+    have z : (s.get w.address).balance + v = 0 := U256.toNat_inj _ _ (e.symm.trans zero)
+    rw [agree]
+    simp [z] at guard
+    rw [guard]; rfl
+
+open BlockLog in
+/-- A covered withdrawals operation can immediately supply its block-log statement. -/
+def coveredWithdrawals {X : Address → Prop} (block : BlockContext) (ws : List Withdrawal)
+    (index : Nat) (st : State) (ok : (ws.foldl creditStep (st, true)).2 = true)
+    (Q : BlockOutput → Prop)
+    (hQ : ∀ o tr bal, Q o → Q { o with withdrawalsTrie := tr, blockAccessListBuilder := bal }) :
+    OpStmt X block (.withdrawals ws index) :=
+  withdrawalsStmt block ws index _ (credits_wdOk ws st ok) Q hQ
+
 /-- The covering form of an operation that is not a transaction. -/
 def classifyOp (block : BlockContext) (st : State) : BodyOperation → String × List String
   | .systemCall a _ _ =>
     if decide (isValidDelegation (st.getCode a)) then ("none", ["hdel: delegated system contract"])
     else if decide (block.rules.isPrecompile a) then ("none", ["hpre: precompile"]) else ("sysStmt", [])
   | .withdrawals ws _ =>
-    let ok := (ws.foldl (fun (acc : State × Bool) w =>
-      let b := (acc.1.get w.address).balance + w.amount * (10 ^ 9 : Nat).toU256
-      (acc.1.addBalance w.address (w.amount * (10 ^ 9 : Nat).toU256),
-        acc.2 && (b != 0 || (acc.1.get w.address).balance == 0))) (st, true)).2
+    let ok := (ws.foldl creditStep (st, true)).2
     if ok then ("withdrawalsStmt", []) else ("none", ["WdOk: a credit wraps a balance to zero"])
   | .depositRequests => ("depositStmt", [])
   | .requestCall _ a _ =>

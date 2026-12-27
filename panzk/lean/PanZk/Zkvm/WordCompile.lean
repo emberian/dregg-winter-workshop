@@ -1423,6 +1423,14 @@ private theorem bv_mux_and_xor_complete (m t e : BitVec 64) :
   simp only [BitVec.getLsbD_and, BitVec.getLsbD_xor]
   cases m.getLsbD i <;> cases t.getLsbD i <;> cases e.getLsbD i <;> rfl
 
+/-- The multiplier allocates two consecutive words after the existing inputs.
+All four indices are in the enlarged witness. -/
+theorem IntMul64Row.fresh_bounded {n x y : Nat} (hx : x < n) (hy : y < n) :
+    IntMul64Row.Bounded (n + 2)
+      ⟨WordLin.word x, WordLin.word y, WordLin.word n, WordLin.word (n + 1)⟩ :=
+  ⟨WordLin.bounded_word (by omega), WordLin.bounded_word (by omega),
+    WordLin.bounded_word (by omega), WordLin.bounded_word (by omega)⟩
+
 private theorem emitPrim_spec (op : BOp) (hop : op.IsWord) (x y : Nat) (st : WBuild)
     (hx : x < st.nextWord) (hy : y < st.nextWord) (hb : st.Bounded) :
     let (out, st1) := emitPrim op x y st
@@ -1727,8 +1735,7 @@ private theorem emitPrim_spec (op : BOp) (hop : op.IsWord) (x y : Nat) (st : WBu
       by simp, ?_, ?_, ?_⟩
     · refine ⟨fun r hr => WordAndRow.bounded_mono (by simp) (hb.1 r hr), fun r hr => ?_⟩
       rcases List.mem_cons.mp hr with rfl | hr
-      · exact ⟨WordLin.bounded_word (by simp; omega), WordLin.bounded_word (by simp; omega),
-          WordLin.bounded_word (by simp), WordLin.bounded_word (by simp)⟩
+      · exact IntMul64Row.fresh_bounded hx hy
       · exact IntMul64Row.bounded_mono (by simp) (hb.2 r hr)
     · intro w hsat
       have hrow := hsat.2 _ List.mem_cons_self
@@ -3034,9 +3041,10 @@ theorem emitCopyOutputs_bounded (outs : Array Nat) : ∀ (js : List Nat) (st : W
         (WordLin.bounded_word (Nat.lt_succ_of_lt hj))
     · exact WordAndRow.bounded_mono (Nat.le_succ _) (hb.1 r hr)
 
-/-- Every word index in the circuit of a word region is below the circuit's word count. -/
-theorem compileWordRegion_bounded {a b : Nat} (r : Region a b) (hr : r.IsWord) :
-    ∀ lin ∈ (compileWordRegion r).allLins, lin.Bounded (compileWordRegion r).numWords := by
+/-- Each emitted row refers only to the witness the compiler allocated. -/
+theorem compileWordRegion_rows_bounded {a b : Nat} (r : Region a b) (hr : r.IsWord) :
+    (∀ row ∈ (compileWordRegion r).andRows, row.Bounded (compileWordRegion r).numWords) ∧
+    (∀ row ∈ (compileWordRegion r).mulRows, row.Bounded (compileWordRegion r).numWords) := by
   let initSt : WBuild := ⟨a, [], []⟩
   let insArr : Array Nat := Array.ofFn (fun i : Fin a => i.val)
   have hins : ∀ i : Fin a, insArr.getD i.val 0 < initSt.nextWord := fun i => by
@@ -3045,12 +3053,13 @@ theorem compileWordRegion_bounded {a b : Nat} (r : Region a b) (hr : r.IsWord) :
   obtain ⟨_, hout, hb1, _, _⟩ := lowerWordRegionAux_spec r hr insArr initSt hins hb0
   have hb2 := emitCopyOutputs_bounded (lowerWordRegionAux r insArr initSt).1 (List.range b)
     (lowerWordRegionAux r insArr initSt).2 (fun j hj => hout ⟨j, List.mem_range.mp hj⟩) hb1
-  have hand : ∀ row ∈ (compileWordRegion r).andRows,
-      row.Bounded (compileWordRegion r).numWords :=
-    fun row hrow => hb2.1 row (List.mem_reverse.mp hrow)
-  have hmul : ∀ row ∈ (compileWordRegion r).mulRows,
-      row.Bounded (compileWordRegion r).numWords :=
-    fun row hrow => hb2.2 row (List.mem_reverse.mp hrow)
+  exact ⟨fun row hrow => hb2.1 row (List.mem_reverse.mp hrow),
+    fun row hrow => hb2.2 row (List.mem_reverse.mp hrow)⟩
+
+/-- Every word index in the circuit of a word region is below the circuit's word count. -/
+theorem compileWordRegion_bounded {a b : Nat} (r : Region a b) (hr : r.IsWord) :
+    ∀ lin ∈ (compileWordRegion r).allLins, lin.Bounded (compileWordRegion r).numWords := by
+  obtain ⟨hand, hmul⟩ := compileWordRegion_rows_bounded r hr
   intro lin hlin
   simp only [WordCircuit.allLins, List.mem_append, List.mem_flatMap] at hlin
   rcases hlin with ⟨row, hrow, hl⟩ | ⟨row, hrow, hl⟩

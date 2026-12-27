@@ -516,6 +516,50 @@ theorem writer_composition {α : Type} (verify : Bytes → Option α)
   rw [sdk_exact xs ok]
   rfl
 
+/-- The adapter bounds the allocated account, including its twelve header bytes.
+A successful append therefore admits this page as a standalone SDK payload. -/
+theorem append_allowed {cap : Nat} {written after : Bytes} {p : Packet}
+    (h : append cap written p = some after) : Allowed cap := by
+  unfold append at h
+  split at h
+  · unfold Allowed
+    omega
+  · cases h
+
+theorem completed_page_exact {cap : Nat} {written after : Bytes} {p : Packet}
+    (h : append cap written p = some after) (full : after.length = cap) :
+    ((parts after).mapM stage).bind (fun raw => receive raw true) = some after :=
+  sdk_exact after (by rw [full]; exact append_allowed h)
+
+/-- The reader accepts smaller frames than the SDK creates. When the first
+page has also passed the account close check, its allocation supplies the
+missing lower bound. The reader limits the whole payload across all pages. -/
+theorem staged_closed_allowed {first data : Bytes} {rest : List Bytes} {auth : Bool}
+    {rent recipient : Nat} {result : Nat × Nat} (read : staged (first :: rest) = some data)
+    (closed : close auth first rent recipient = some result) : Allowed data.length := by
+  obtain ⟨_, _, upper, ps, frames, flat, _⟩ := staged_sound read
+  refine ⟨?_, upper⟩
+  have len : 104 ≤ first.length := by
+    unfold close at closed
+    split at closed
+    · rename_i passed; exact passed.2.1
+    · cases closed
+  cases ps with
+  | nil => cases frames
+  | cons x xs =>
+    simp only [framed, List.map_cons, List.cons.injEq] at frames
+    have eq : first = frame x.length x := frames.1
+    rw [eq] at len
+    simp only [frame, List.length_append, leBytes_length, show tag.length = 8 by rfl] at len
+    rw [flat, List.flatten_cons, List.length_append]
+    omega
+
+theorem restage_closed_payload {α : Type} (verify : Bytes → Option α)
+    {first data : Bytes} {rest : List Bytes} {auth : Bool} {rent recipient : Nat} {result : Nat × Nat}
+    (read : staged (first :: rest) = some data) (closed : close auth first rent recipient = some result) :
+    (((parts data).mapM stage).bind (fun raw => receive raw true)).bind verify = verify data :=
+  writer_composition verify data (staged_closed_allowed read closed)
+
 theorem mainnet_cost :
     pageSizes 137354 = [45785,45785,45784] ∧
     quote 137354 = (45,49,97,699891920,485000,700356920) := by decide

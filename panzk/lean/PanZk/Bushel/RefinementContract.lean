@@ -107,6 +107,32 @@ theorem fits_alt_iff (budget : Nat) (a b : NoiseGrade) :
     (alt a b).fits budget ↔ a.fits budget ∧ b.fits budget := by
   simp only [fits, alt]; omega
 
+/-- Allocate a computation on a graded FHE seal, preserving the key owner. Check
+the input before subtracting its grade, then charge the computation to the
+remaining budget. The scheme supplies the budget and the grades. -/
+def advance? (budget : Nat) (cost : NoiseGrade) : SealFunctor → Option SealFunctor
+  | .fheGraded owner used =>
+    if used ≤ budget ∧ cost.ν ≤ budget - used then some (.fheGraded owner (used + cost.ν)) else none
+  | _ => none
+
+theorem advance_fits {budget used : Nat} {owner : PrincipalId} {cost : NoiseGrade} {out : SealFunctor}
+    (ok : advance? budget cost (.fheGraded owner used) = some out) :
+    out = .fheGraded owner (used + cost.ν) ∧ (seq ⟨used⟩ cost).fits budget := by
+  rw [advance?] at ok
+  split at ok
+  · exact ⟨(Option.some.inj ok).symm, by show used + cost.ν ≤ budget; omega⟩
+  · cases ok
+
+/-- After admitting a branch, either arm can run under the same owner's key
+from the input seal, accounting for all noise already spent. -/
+theorem branch_budget {budget used : Nat} {owner : PrincipalId} {a b : NoiseGrade} {out : SealFunctor}
+    (ok : advance? budget (alt a b) (.fheGraded owner used) = some out) :
+    sealLocus out = some (.fhe owner) ∧
+      (seq ⟨used⟩ a).fits budget ∧ (seq ⟨used⟩ b).fits budget := by
+  obtain ⟨rfl, fitsBoth⟩ := advance_fits ok
+  rw [seq_distrib_alt] at fitsBoth
+  exact ⟨rfl, (fits_alt_iff _ _ _).mp fitsBoth⟩
+
 end NoiseGrade
 
 /-- `immediateZk` does not launder an optimistic input (`PanZk.Bushel.CertGrade`). -/

@@ -149,6 +149,32 @@ def Entry.Valid (e : Entry) (s : Shape) : Prop :=
   (∀ l, l < e.count → e.b.addr l < 2^s.word) ∧
   (∀ arm, e.c = some arm → ∀ l, l < e.count → arm.addr l < 2^s.word)
 
+/-- The last active address is maximal since the stride is positive.
+An empty arm has no address to check. -/
+def Arm.within (a : Arm) (count bits : Nat) : Bool :=
+  count == 0 || decide (a.addr (count - 1) < 2 ^ bits)
+
+theorem Arm.addr_lt_of_within {a : Arm} {count bits : Nat} (ok : a.within count bits = true)
+    (l : Nat) (hl : l < count) : a.addr l < 2 ^ bits := by
+  simp only [within, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  exact Nat.lt_of_le_of_lt
+    (Nat.add_le_add_left (Nat.mul_le_mul_left (2 ^ a.logStride) (show l ≤ count - 1 by omega)) a.base)
+    (ok.resolve_left (by omega))
+
+/-- Check the occurrence, rule, lane capacity and at most three endpoints, without
+enumerating a potentially large number of lanes. -/
+def Entry.checkShape (e : Entry) (s : Shape) : Bool :=
+  decide (e.pair < 2^s.pair ∧ e.rule < 2^s.rule ∧ e.count ≤ 2^s.lane) &&
+  e.a.within e.count s.word && e.b.within e.count s.word &&
+  (match e.c with | none => true | some c => c.within e.count s.word)
+
+theorem Entry.valid_of_checkShape {e : Entry} {s : Shape} (h : e.checkShape s = true) : e.Valid s := by
+  simp only [checkShape, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨p, r, n⟩, a⟩, b⟩, c⟩ := h
+  refine ⟨p, r, n, Arm.addr_lt_of_within a, Arm.addr_lt_of_within b, fun arm eq => ?_⟩
+  rw [eq] at c
+  exact Arm.addr_lt_of_within c
+
 def Entry.incidence (e : Entry) (s : Shape) : Nat → R :=
   let v := column (R := R) s e.pair e.rule e.count
   match e.c with
@@ -205,6 +231,11 @@ theorem claim_iff (q : Query R) (es : List Entry) (h : ∀ e ∈ es, e.Valid q.s
     PublicMatrixClaim.Holds (matrix q.shape es) (q.point, v) ↔ evaluate q es = v := by
   change Dsig.Category.mle q.point (fun bs => incidence q.shape es (bitIndex bs)) = v ↔ _
   rw [packed, links_mle q es h]
+
+theorem checked_claim_iff (q : Query R) (es : List Entry)
+    (checked : es.all (fun e => e.checkShape q.shape) = true) (v : R) :
+    PublicMatrixClaim.Holds (matrix q.shape es) (q.point, v) ↔ evaluate q es = v :=
+  claim_iff q es (fun e he => Entry.valid_of_checkShape (List.all_eq_true.mp checked e he)) v
 
 #assert_std_axioms packed column_mle plane_mle links_mle claim_iff
 

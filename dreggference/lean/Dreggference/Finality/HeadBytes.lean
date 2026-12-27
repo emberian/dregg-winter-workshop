@@ -390,6 +390,21 @@ theorem scope_roundtrip {h : Head} {s : History.Scope} {g : Nat}
       read_be ch, read_be va, read_be co]
   exact ⟨rfl,trivial⟩
 
+/-- The width of every decoded field is determined by the checkpoint layout.
+This says nothing about recovering arbitrary naturals supplied to `packLane`. -/
+theorem scope_fits (h : Head) : ScopeFits (scope h) ∧ genesisRoot h < 256^32 := by
+  obtain ⟨_, sp, _, tail, _, _, g, _⟩ := layout_valid true h
+  refine ⟨⟨read_bound sp, ?_, ?_, ?_⟩, read_bound g⟩
+  · exact read_bound (xs := (layout true h).laneTail.take 8) (by simp [tail])
+  · exact read_bound (xs := ((layout true h).laneTail.drop 8).take 20) (by simp [tail])
+  · exact read_bound (xs := (layout true h).laneTail.drop 28) (by simp [tail])
+
+/-- Re-enrolling a decoded scope and genesis root preserves all five fields. -/
+theorem repacked_scope {old new : Head}
+    (eq : new.lane = packLane (scope old) (genesisRoot old)) :
+    scope new = scope old ∧ genesisRoot new = genesisRoot old :=
+  scope_roundtrip eq (scope_fits old).1 (scope_fits old).2
+
 /-- Rust genesis starts zero-initialized. Pending and finalized heads can
 have exactly the same payload but only the latter projects to a tip. -/
 def genesis (s : History.Scope) (g beacon slot observed : Nat) : Bytes :=

@@ -128,6 +128,13 @@ theorem words_slot (w : SlotW) : wordsOf w.slot = w := by
 /-- Makers' numbers are words. -/
 def Named (b : Orderbook) : Prop := ∀ s ∈ b.slots, s.maker < 2 ^ 64
 
+/-- Decoding the committed slots reads the maker from a full word. -/
+theorem bookOf_named (res : Dg) (next : Word) (slots : List SlotW) :
+    Named (bookOf res next slots) := by
+  intro s hs
+  obtain ⟨w, _, rfl⟩ := List.mem_map.mp (show s ∈ slots.map SlotW.slot from hs)
+  exact w.maker.isLt
+
 theorem book_words {b : Orderbook} (h : b.Ok) (m : Named b) : bookOf (dgOf b.reserves) (w64 b.next) (b.slots.map wordsOf) = b := by
   have n := h.next
   unfold lim at n
@@ -214,6 +221,17 @@ theorem orderbook_fission_sound (nb : ¬ Broken H Q) {t post : Dg} {n d0 d1 : Wo
       ∀ k ∈ ks, (opOf k, answerOf k) ∈ ((lob (termsOf t) ht).runs b (ks.map opOf)).2 := by
   obtain ⟨q, ht, _, post_, _, f, _⟩ := lob_batch_fills nb okb named asked canon hin h
   exact ⟨ht, by rw [f]; exact post_, fun k hk => by rw [f]; exact List.mem_map_of_mem (f := fun k => (opOf k, answerOf k)) hk⟩
+
+/-- At the wire boundary, use the preimage of the book commitment directly. -/
+theorem decoded_orderbook_fission_sound (nb : ¬ Broken H Q) {t post res : Dg} {next n d0 d1 : Word}
+    {slots : List SlotW} (okb : (bookOf res next slots).Ok)
+    (asked : ChainIn H Q Dg.zero (blocksOf res next slots)) {ks : List Slip}
+    (canon : ∀ k ∈ ks, k.Canon) (hin : ChainIn H Q Dg.zero (flat ks))
+    (h : Accepted H Q (chain H (blocksOf res next slots)) t post (n :: d0 :: d1 :: (chain H (flat ks)).words)) :
+    ∃ ht : (termsOf t).Ok, wide post = commitOf H ((lob (termsOf t) ht).runs (bookOf res next slots) (ks.map opOf)).1 ∧
+      ∀ k ∈ ks, (opOf k, answerOf k) ∈ ((lob (termsOf t) ht).runs (bookOf res next slots) (ks.map opOf)).2 := by
+  rw [← words_book] at asked h
+  exact orderbook_fission_sound nb okb (bookOf_named _ _ _) asked canon hin h
 
 /-- **A batch settles as its operations' transactions do**: the kernel opens the ledger at the book once. The kernel took one transaction
 with the book's leg and the makers' and takers', and is at `u`. Transactions with one operation each, `sides` being the owners' parts of

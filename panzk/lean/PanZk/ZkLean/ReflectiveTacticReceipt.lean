@@ -1063,6 +1063,72 @@ def WF (p : TacticProblem) : Prop :=
       (∀ n ∈ nodes, match n with | .atom _ => True | .app f a => f < 2 ^ 32 ∧ a < 2 ^ 64) ∧
       ∀ h ∈ hyps, h.1 < 2 ^ 64 ∧ h.2 < 2 ^ 64
 
+/-- Receiver-side admission for the five encodings. Compare each unsigned field
+with its word image and check coefficient magnitudes against the signed payload.
+Check the cell count before building the statement, in particular before enumerating
+the rectangular matrix of a linear problem. -/
+def wordExact (w n : Nat) : Bool := (BitVec.ofNat w n).toNat == n
+
+theorem wordExact_iff (w n : Nat) : wordExact w n = true ↔ n < 2 ^ w := by
+  simp only [wordExact, beq_iff_eq]
+  exact ⟨fun e => Nat.lt_of_le_of_lt (Nat.le_of_eq e.symm) (BitVec.ofNat w n).isLt,
+    fun h => by rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt h]⟩
+
+def countCells : TacticProblem → Nat
+  | .cnf φ => φ.flatten.length + φ.length
+  | .lin n sys => (n + 1) * sys.length
+  | .pac gs goal => gs.length + (gs.flatten.length + goal.length)
+  | .crt _ gs goal => gs.length + (gs.flatten.length + goal.length)
+  | .cc ns hs _ _ => ns.length + (hs.length + 1)
+
+theorem countCells_eq (p : TacticProblem) : p.countCells = p.statement.cells.length := by
+  cases p <;> simp only [countCells, statement, cnfCells_length, linCells, polyCells_length, ccCells,
+    List.length_append, List.length_map, List.length_range, List.length_cons, List.length_nil, Nat.zero_add]
+
+def fieldsExact : TacticProblem → Bool
+  | .cnf φ => φ.all fun c => c.all (wordExact 64)
+  | .lin n sys => sys.all fun q => q.coeffs.length == n &&
+      (q.coeffs.all (fun a => wordExact 31 a.natAbs) && wordExact 31 q.rhs.natAbs)
+  | .pac gs goal => (gs.all fun g => g.all fun t => wordExact 31 t.2.natAbs) &&
+      goal.all fun t => wordExact 31 t.2.natAbs
+  | .crt point gs goal => wordExact 64 point &&
+      ((gs.all fun g => g.all fun c => wordExact 31 c.natAbs) && goal.all fun c => wordExact 31 c.natAbs)
+  | .cc ns hs s t => decide (s < ns.length) && (decide (t < ns.length) &&
+      ((ns.all fun n => match n with
+        | .atom _ => true
+        | .app f a => wordExact 32 f && wordExact 64 a) &&
+      hs.all fun h => wordExact 64 h.1 && wordExact 64 h.2))
+
+def encode? (p : TacticProblem) : Option TacticStatement :=
+  if 0 < p.countCells ∧ wordExact 32 p.countCells = true ∧ p.fieldsExact = true
+  then some p.statement else none
+
+theorem wf_of_encode {p : TacticProblem} {st : TacticStatement} (h : p.encode? = some st) :
+    p.WF ∧ st = p.statement := by
+  unfold encode? at h
+  split at h
+  · rename_i ok
+    rw [countCells_eq, wordExact_iff] at ok
+    refine ⟨⟨ok.1, ok.2.1, ?_⟩, (Option.some.inj h).symm⟩
+    have e := ok.2.2
+    cases p <;> simp only [fieldsExact, List.all_eq_true, Bool.and_eq_true, beq_iff_eq,
+      decide_eq_true_eq, wordExact_iff] at e
+    all_goals first | exact e | skip
+    refine ⟨e.1, e.2.1, fun n hn => ?_, e.2.2.2⟩
+    have a := e.2.2.1 n hn
+    cases n with
+    | atom => trivial
+    | app => simpa only [Bool.and_eq_true, wordExact_iff] using a
+  · cases h
+
+#guard (TacticProblem.cnf [[0], [1]]).encode?.isSome
+#guard (TacticProblem.cnf [[2 ^ 64]]).encode?.isNone
+#guard (TacticProblem.lin 2 [⟨[1, -1], -2⟩]).encode?.isSome
+#guard (TacticProblem.lin 2 [⟨[1], -2⟩]).encode?.isNone
+#guard (TacticProblem.pac [[(1#64, 1)]] [(1#64, 2 ^ 31)]).encode?.isNone
+#guard (TacticProblem.crt (2 ^ 64) [[1, 1]] [1, 2, 1]).encode?.isNone
+#guard (TacticProblem.cc [.atom 0, .app (2 ^ 32) 0] [] 0 1).encode?.isNone
+
 /-- What an accepted receipt establishes. -/
 def Holds : TacticProblem → Prop
   | .cnf φ => CNF.Unsat φ
@@ -1405,6 +1471,14 @@ theorem receipt_or_collision {p : TacticProblem} (h : ReceiptFor H mem rec p) :
   obtain ⟨tr, htr, hc | hp⟩ := reflectiveReceipt_sound H mem rec hsem hentry hok p h.1 h.2.1 h.2.2
   · exact Or.inl ⟨tr, htr, hc⟩
   · exact Or.inr hp
+
+/-- Compare the standalone receipt to the admitted encoding. The caller supplies
+the receiver's original problem and the public words, with no separate size proof. -/
+theorem admitted_receipt_or_collision {p : TacticProblem} {st : TacticStatement}
+    (enc : p.encode? = some st) (arg : rec.arg1 = st.arg1 false)
+    (root : readHash4 mem rec.ret = st.digest H) : ReceiptCollision H mem rec p ∨ p.Holds := by
+  obtain ⟨wf, rfl⟩ := TacticProblem.wf_of_encode enc
+  exact receipt_or_collision H mem rec hsem hentry hok ⟨wf, arg, root⟩
 
 /-- LRAT: every assignment falsifies the receiver's CNF. -/
 theorem lratReceipt_unsat {φ : CNF} (h : ReceiptFor H mem rec (.cnf φ)) :

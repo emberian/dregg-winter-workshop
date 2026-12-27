@@ -2130,6 +2130,9 @@ def NullifierClass.inU64 : NullifierClass → Prop
   | .eternal => True
   | .mortal e => e < 2 ^ 64
 
+theorem MortalBucketCommit.class_inU64 (b : MortalBucketCommit) :
+    (NullifierClass.mortal b.expiryEra.toNat).inU64 := b.expiryEra.toBitVec.isLt
+
 /-- Two distinct `NullifierClass`es ALWAYS produce distinct domain-separated byte encodings
 (constructive proof: tag byte `0 ≠ 1` separates eternal from mortal, and injective 8-byte LE
 encoding separates distinct mortal expiry eras!). -/
@@ -2185,6 +2188,17 @@ theorem nullifier_class_disjoint_or_collision (H : List UInt8 → Digest50)
       List.append_cancel_right (List.append_cancel_right hTail)
     exact hne (encNullifierClass_injective c1 c2 hCls hb1 hb2)
   · exact Or.inl hEq
+
+theorem bucket_class_separation (H : List UInt8 → Digest50) (nk rho : Digest50)
+    (a b : MortalBucketCommit) (ne : a.expiryEra ≠ b.expiryEra) :
+    let x := NullifierClass.mortal a.expiryEra.toNat
+    let y := NullifierClass.mortal b.expiryEra.toNat
+    nfOfClassed H nk rho x ≠ nfOfClassed H nk rho y ∨
+      (encNfClassed nk rho x ≠ encNfClassed nk rho y ∧
+       H (encNfClassed nk rho x) = H (encNfClassed nk rho y)) := by
+  exact nullifier_class_disjoint_or_collision H nk rho _ _ (by
+    intro h
+    exact ne (UInt64.toNat_inj.mp (NullifierClass.mortal.inj h))) a.class_inU64 b.class_inU64
 
 /-- Global block-wide nullifier uniqueness predicate across eternal + all live mortal accumulators:
 no raw nullifier may appear twice in the block or collide with eternal or any live mortal bucket. -/

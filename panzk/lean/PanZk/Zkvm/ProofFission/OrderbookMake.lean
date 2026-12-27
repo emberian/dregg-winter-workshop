@@ -185,6 +185,18 @@ theorem leaveM_bwp {zero one lim_ a b next : W .u64} {ok₀ own good stays : W .
   · rfl
 end
 
+/-- The two `requireLtW` instructions compare unsigned words against the
+literal used by `makeProg`, before the price and quantity enter the book. -/
+theorem opAt_inRange_of_checks (mem : Heap) (op bound : Word)
+    (limit : bound = 0x4000000000000000#64)
+    (hp : (recAt mem op).b.toNat < bound.toNat) (hq : (recAt mem op).c.toNat < bound.toNat) :
+    (opAt mem op).InRange := by
+  subst bound
+  unfold opAt opOf
+  split
+  · exact ⟨hp, hq⟩
+  · trivial
+
 variable {H : Comp} {Q : Asked} {sponge : SpongeRel}
 
 set_option maxRecDepth 8000 in
@@ -232,15 +244,15 @@ theorem lob_make_region (hs : IsComp H Q sponge) : RegionSatisfiesContract lobFi
     rw [e2, maskOf_getLsbD_zero, e1] at e3; exact e3
   have quot : isQuote (V w.1.a.id) = true := by
     rw [e5, maskOf_getLsbD_zero, e4] at e6; exact e6
-  rw [k3] at pl ql
-  have pl : (V w.1.b.id).toNat < lim := pl
-  have ql : (V w.1.c.id).toNat < lim := ql
   rw [v1] at eo em
   have opat : opAt mem (V 1) = .quote (V w.2.id).toNat (V w.1.d.id).toNat ((V w.1.a.id).getLsbD 0) (V w.1.b.id).toNat (V w.1.c.id).toNat := by
     unfold opAt opOf
     rw [← eo, ← em]
     show (if isQuote (V w.1.a.id) then _ else _) = _
     rw [quot, ite_eq_left rfl]; rfl
+  have range := opAt_inRange_of_checks mem (V 1) (V limit_.id) k3
+    (by rw [← eo]; exact pl) (by rw [← eo]; exact ql)
+  rw [opat] at range
   generalize hab : (V w.1.a.id).getLsbD 0 = ab at *
   refine SemBWP.step (readD_bwp (by wlt)) ?_
   intro st _ _ _ ⟨_, hst, _⟩
@@ -274,7 +286,7 @@ theorem lob_make_region (hs : IsComp H Q sponge) : RegionSatisfiesContract lobFi
   have okn : Slot.Ok sn := by
     rw [← hsn]; unfold fresh; split
     · exact ⟨by decide, by decide, by decide, by decide⟩
-    · exact ⟨pl, ql, okb.next, by show 0 < lim; decide⟩
+    · exact ⟨range.1, range.2, okb.next, by show 0 < lim; decide⟩
   refine (goodM_bwp e0 g1 (by wlt) (by wlt) (by wlt) (by wlt) (hsl.mono (by omega)) (by decide)).step ?_
   intro good _ _ _ ⟨_, _, d1⟩
   bstep u₄ al
@@ -333,7 +345,6 @@ theorem lob_make_region (hs : IsComp H Q sponge) : RegionSatisfiesContract lobFi
     V r.2.2.1.id, V zero.id, V zero.id, vs V slots', vs V slots'⟩ (V ret.id) := go
   unfold Run at go
   dsimp only at go
-  have range : (LobOp.quote (V w.2.id).toNat (V w.1.d.id).toNat ab (V w.1.b.id).toNat (V w.1.c.id).toNat).InRange := ⟨pl, ql⟩
   -- What the lane leaves is what the operation does.
   have key : quote (bookOf (cw.res.v V) (V cw.next.id) (vs V cw.slots)) (V w.2.id).toNat (V w.1.d.id).toNat ab (V w.1.b.id).toNat (V w.1.c.id).toNat =
       (bookOf ⟨V r.2.1.1.id, V r.2.1.2.id, V cw.res.c.id, V cw.res.d.id⟩ (V r.2.2.1.id) (vs V slots'), (V r.2.2.2.1.id).toInt, (V r.2.2.2.2.id).toInt) := by

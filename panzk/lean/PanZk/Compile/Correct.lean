@@ -90,6 +90,25 @@ theorem compile_sound (L : Layout) (amb : CrepState) (p : FStmt) (sIn sOut : MSt
   rw [show sOut.vars = _ from hv, show sOut.mem = _ from hm, show sOut.clock = _ from hc]
   exact h
 
+/-- Acceptance by the executable unrolling certifies both its dynamic loop
+budgets and the honest descriptor witness for the resulting state. -/
+theorem compile_of_mexec_ok (L : Layout) (p : FStmt) (sIn : MSt)
+    (hwf : p.WF L) (hb : p.BoundsWord) (hin : sIn.Shaped L)
+    (cost : compileCost L p ≤ 2 ^ 24) (ok : (mexec L p true (accepted sIn)).ok = true) :
+    p.FitsExec L (accepted sIn) ∧
+      Sat (compileDescriptor L p) (statementOf L p sIn (mexec L p true (accepted sIn)))
+        (regionWitness (fragRegion L p) (inputWords L sIn)) := by
+  have hc := compileRegion_complete (fragRegion L p) (fragRegion_isWord L p hwf hb) cost
+    (inputWords L sIn) (encode_lt L _)
+  rw [inputWords, fragRegion_eval L p (accepted sIn) hin hwf hb] at hc
+  have e : accepted (mexec L p true (accepted sIn)) = mexec L p true (accepted sIn) := by
+    cases hmx : mexec L p true (accepted sIn) with
+    | mk vars mem clock valid =>
+      have : valid = true := by simpa [hmx] using ok
+      simp [accepted, this]
+  refine ⟨fitsExec_of_mexec_ok L p _ ok, ?_⟩
+  simpa [statementOf, inputWords, compileDescriptor, e] using hc
+
 /-- **Completeness.** If crepLang evaluates the program from `sIn` normally, and the initial
 clock is within every loop bound, then the statement `sIn ↦ sOut` for the final state `sOut`
 is satisfied by dsig's honest witness for the region. -/
@@ -109,15 +128,7 @@ theorem compile_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
     rw [h] at e
     injection e with e
     exact (Prod.mk.inj e).2
-  · have hc := compileRegion_complete (fragRegion L p) (fragRegion_isWord L p hwf hb) hfit
-      (inputWords L sIn) (encode_lt L _)
-    rw [inputWords, fragRegion_eval L p (accepted sIn) hin hwf hb] at hc
-    have e : accepted (mexec L p true (accepted sIn)) = mexec L p true (accepted sIn) := by
-      cases hmx : mexec L p true (accepted sIn) with
-      | mk vars mem clock ok =>
-        have : ok = true := by simpa [hmx] using hok
-        simp [accepted, this]
-    simpa [statementOf, inputWords, compileDescriptor, e] using hc
+  · exact (compile_of_mexec_ok L p sIn hwf hb hin hfit hok).2
 
 /-- **Per-loop tight completeness.** If crepLang evaluates `p` normally and each dynamic loop
 execution stays within its own per-loop bound (`FitsExec`), then dsig's honest witness satisfies
@@ -138,14 +149,6 @@ theorem compile_complete_tight (L : Layout) (amb : CrepState) (p : FStmt) (sIn :
     rw [h] at e
     injection e with e
     exact (Prod.mk.inj e).2
-  · have hc := compileRegion_complete (fragRegion L p) (fragRegion_isWord L p hwf hb) hfit
-      (inputWords L sIn) (encode_lt L _)
-    rw [inputWords, fragRegion_eval L p (accepted sIn) hin hwf hb] at hc
-    have e : accepted (mexec L p true (accepted sIn)) = mexec L p true (accepted sIn) := by
-      cases hmx : mexec L p true (accepted sIn) with
-      | mk vars mem clock ok =>
-        have : ok = true := by simpa [hmx] using hok
-        simp [accepted, this]
-    simpa [statementOf, inputWords, compileDescriptor, e] using hc
+  · exact (compile_of_mexec_ok L p sIn hwf hb hin hfit hok).2
 
 end PanZk.Compile

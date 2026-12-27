@@ -230,6 +230,22 @@ theorem capped_roll_accepted {c : AuthCtx} {s s' : TabState} {e : BitVec 64} {ds
     exact ⟨hfit, h⟩
   · cases h
 
+/-- The roll checks the new expiry, independently of the old deadline. -/
+theorem capped_roll_deadline {c : AuthCtx} {s s' : TabState} {e : BitVec 64} {ds : DeltaVec}
+    (h : tabStepCapped c s (.roll e) = .accepted (s', ds)) : DeadlineFits s' := by
+  obtain ⟨hfit, hstep⟩ := capped_roll_accepted h
+  obtain ⟨_, _, _, rfl, _⟩ := tabStep_roll_accepted hstep
+  exact hfit
+
+/-- The payer can reclaim at the newly admitted deadline. -/
+theorem capped_roll_can_expire {c : AuthCtx} {s s' : TabState} {e : BitVec 64} {ds : DeltaVec}
+    (h : tabStepCapped c s (.roll e) = .accepted (s', ds)) :
+    tabStep (AuthCtx.self s'.payer ⟨0#64, 0#400⟩ (s'.expiry + s'.grace)) s' .expire =
+      .accepted ({ s' with closed := 1#64 }, [⟨s'.asset, 0#64 - (s'.budget - s'.settled)⟩]) :=
+  tab_payer_can_expire s' (by
+    obtain ⟨_, hc, _, rfl, _⟩ := tabStep_roll_accepted (capped_roll_accepted h).2
+    exact hc) (capped_roll_deadline h)
+
 theorem capped_refines : CodeRefines tabStepCapped := by
   rintro ⟨c, s, o, s', ds⟩ h
   have h' : tabStepCapped c s o = .accepted (s', ds) := h
@@ -258,10 +274,7 @@ theorem capped_keeps_deadline (c : AuthCtx) (s s' : TabState) (o : TabOp) (ds : 
     obtain ⟨_, _, _, _, _, _, _, rfl, _⟩ :=
       tabStep_settle_accepted (show tabStep c s (.settle tick) = .accepted (s', ds) from h)
     exact hd
-  | roll e =>
-    obtain ⟨hfit, hstep⟩ := capped_roll_accepted h
-    obtain ⟨_, _, _, rfl, _⟩ := tabStep_roll_accepted hstep
-    exact hfit
+  | roll e => exact capped_roll_deadline h
   | expire =>
     obtain ⟨_, _, _, _, rfl, _⟩ :=
       tabStep_expire_accepted (show tabStep c s .expire = .accepted (s', ds) from h)

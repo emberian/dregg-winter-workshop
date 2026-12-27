@@ -47,10 +47,54 @@ structure AcceptedRun (H : Sponge64) (V : Env) (goal : Expr) where
 def typingEntries : List EnvEntry :=
   E.consts.map fun ci => .typing ci.name (if isCtorConst E ci.name then 3#64 else 0#64) ci (.raw ci.lparams.length zeroHash256)
 
+theorem typingEntries_checked : typingEntries.all (EnvEntry.check E) = true := by decide +kernel
+
 /-- A receiver's check of those entries passes, so the root built from them (`envStatement_built`) states `E`. -/
-theorem typingEntries_say : ∀ en ∈ typingEntries, en.Says E := by
-  have h : typingEntries.all (EnvEntry.check E) = true := by decide +kernel
-  exact fun en hen => EnvEntry.says_of_check (List.all_eq_true.mp h en hen)
+theorem typingEntries_say : ∀ en ∈ typingEntries, en.Says E :=
+  fun en hen => EnvEntry.says_of_check (List.all_eq_true.mp typingEntries_checked en hen)
+
+/-- Identify the exact expression and parameters committed by a declaration leaf. -/
+def declarationBody : EnvEntry → Option (List Nat × Expr × EnvBody)
+  | .typing _ _ ci bd => some (ci.lparams, ci.type, bd)
+  | .delta _ _ lps v bd => some (lps, v, bd)
+  | .schema _ _ _ lps _ rule bd => some (lps, rule.rhs, bd)
+  | _ => none
+
+/-- The receiver checks the arity and the numbers in the committed form, which
+may be the raw expression or the result of instantiating the universe levels. -/
+theorem checked_body_fits {V : Env} {en : EnvEntry} {lps : List Nat} {e : Expr} {bd : EnvBody}
+    (ok : en.check V = true) (body : declarationBody en = some (lps, e, bd)) : bd.Fits lps e := by
+  have h := EnvEntry.says_of_check ok
+  cases en <;> simp only [declarationBody, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at body
+  case typing => obtain ⟨rfl, rfl, rfl⟩ := body; exact h.2.2.1
+  case delta => obtain ⟨rfl, rfl, rfl⟩ := body; exact h.2.2
+  case schema => obtain ⟨rfl, rfl, rfl⟩ := body; exact h.2.2.2.2.1
+  all_goals cases body
+
+/-- Every block needed for the canonical body is in the receiver's environment
+statement, including both queries for a nonempty level instantiation. -/
+theorem checked_body_ok (H : Sponge64) (env₀ : Env) (depth : Nat) (count : BitVec 64)
+    {V : Env} {es : List EnvEntry} {en : EnvEntry} {lps : List Nat} {e : Expr} {bd : EnvBody}
+    (ok : es.all (EnvEntry.check V) = true) (mem : en ∈ es)
+    (body : declarationBody en = some (lps, e, bd)) :
+    (bd.canon H env₀ lps e).Ok H (· ∈ envStatementBlocks H env₀ depth es count) lps e := by
+  have fits := checked_body_fits (List.all_eq_true.mp ok en mem) body
+  refine (bd.canon_ok H env₀ fits).mono fun x hx =>
+    List.mem_cons_of_mem _ (List.mem_append_right _ (List.mem_flatMap.mpr ⟨en, mem, ?_⟩))
+  cases en <;> simp only [declarationBody, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at body
+  case typing => obtain ⟨rfl, rfl, rfl⟩ := body; exact List.mem_append_right _ hx
+  case delta => obtain ⟨rfl, rfl, rfl⟩ := body; exact List.mem_append_right _ hx
+  case schema => obtain ⟨rfl, rfl, rfl⟩ := body; exact List.mem_append_right _ (List.mem_cons_of_mem _ hx)
+  all_goals cases body
+
+/-- Raw declarations of the concrete three-universe environment. -/
+theorem typing_body_ok (H : Sponge64) (env₀ : Env) (depth : Nat) (count : BitVec 64)
+    {ci : ConstInfo} (mem : ci ∈ E.consts) :
+    ((EnvBody.raw ci.lparams.length zeroHash256).canon H env₀ ci.lparams ci.type).Ok H
+      (· ∈ envStatementBlocks H env₀ depth typingEntries count) ci.lparams ci.type :=
+  checked_body_ok H env₀ depth count typingEntries_checked
+    (en := .typing ci.name (if isCtorConst E ci.name then 3#64 else 0#64) ci (.raw ci.lparams.length zeroHash256))
+    (by unfold typingEntries; exact List.mem_map.mpr ⟨ci, mem, rfl⟩) rfl
 
 /-- The blocks of the run and of its statement contain a hash event. -/
 def AcceptedRun.Event {H : Sponge64} {V : Env} {goal : Expr} (r : AcceptedRun H V goal) : Prop :=

@@ -150,6 +150,18 @@ theorem transfer_log_eval (env : Env) (t caller : Address) (v to wad : Nat) (hre
     hrec, hcl, logs, List.getD_cons_zero, List.getD_cons_succ]
 
 set_option maxRecDepth 100000 in
+/-- The two transfer accesses in `body` use segments 4,6,9 and 5,7,11 of
+the thirteen-word path. Each segment has all four limbs. -/
+theorem transfer_accs_ok (ex : WVec transferSpec.size) :
+    AccsOk [(wseg ex.words 4, wseg ex.words 6, wseg ex.words 9),
+            (wseg ex.words 5, wseg ex.words 7, wseg ex.words 11)] := by
+  have len : ex.words.length = 52 := ex.len_eq.trans transferSpec_size
+  intro e he
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at he
+  rcases he with rfl | rfl <;> exact ⟨wseg_length _ _ (by omega), wseg_length _ _ (by omega),
+    wseg_length _ _ (by omega)⟩
+
+set_option maxRecDepth 100000 in
 /-- **An accepted WETH9 `transfer` frame establishes `FrameRuns`.** -/
 theorem body_sound (w : Nat → BitVec 64) (c v : List WWord) (as : List (List WWord))
     (hc : c.length = 4) (hv : v.length = 4) (has : as.length = 2) (hae : ∀ a ∈ as, a.length = 4) :
@@ -179,10 +191,7 @@ theorem body_sound (w : Nat → BitVec 64) (c v : List WWord) (as : List (List W
   apply (neW_sound w _ _ (by rw [hc4 7 (by decide)]; rfl)).step; intro _ h70
   apply (neW_sound w _ _ (by rw [hc4 9 (by decide)]; rfl)).step; intro _ h90
   refine (neW_sound w _ _ (by rw [hc4 11 (by decide)]; rfl)).step fun _ h110 => SlabSound.pure w _ ⟨?_, ?_⟩
-  · refine ⟨rfl, fun e he => ?_, rfl, rfl⟩
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at he
-    rcases he with rfl | rfl <;> exact ⟨wseg_length _ _ (by omega), wseg_length _ _ (by omega),
-      wseg_length _ _ (by omega)⟩
+  · exact ⟨rfl, transfer_accs_ok ex, rfl, rfl⟩
   intro t caller hcl ctx s hrec hcode hcd hcaller hval hstat hpr hnet hsen hstk hmem horig hwarm hreads hgas
   -- the words
   generalize hvsDef : ex.words.map (·.val w) = vs at hvs

@@ -1126,6 +1126,38 @@ def SStmt.BoundsWord : SStmt → Prop
   | .ite _ t e => t.BoundsWord ∧ e.BoundsWord
   | .while n _ b => n < W64 ∧ b.BoundsWord
 
+/-- Recognition installs the same machine clock at every loop, including both
+branches of conditionals. It does not cast an arbitrary trip count to a word. -/
+theorem SStmt.boundsWord_ofCrep (clock : BitVec 64) :
+    ∀ (p : Crep.Prog) (f : SStmt), SStmt.ofCrep clock.toNat p = some f → f.BoundsWord
+  | .Skip, _, h => by simp [SStmt.ofCrep] at h; subst h; trivial
+  | .Assign _ _, _, h => by
+    simp only [SStmt.ofCrep, Option.map_eq_some_iff] at h
+    obtain ⟨_, _, rfl⟩ := h; trivial
+  | .Store a v, _, h | .StoreByte a v, _, h | .Store32 a v, _, h => by
+    simp only [SStmt.ofCrep] at h
+    cases ha : SExp.ofCrep a <;> cases hv : SExp.ofCrep v <;> simp [ha, hv] at h
+    subst h; trivial
+  | .Seq a b, _, h => by
+    simp only [SStmt.ofCrep] at h
+    cases ha : SStmt.ofCrep clock.toNat a <;> cases hb : SStmt.ofCrep clock.toNat b <;> simp [ha, hb] at h
+    subst h
+    exact ⟨SStmt.boundsWord_ofCrep clock a _ ha, SStmt.boundsWord_ofCrep clock b _ hb⟩
+  | .If c t e, _, h => by
+    simp only [SStmt.ofCrep] at h
+    cases hc : SExp.ofCrep c <;> cases ht : SStmt.ofCrep clock.toNat t <;>
+      cases he : SStmt.ofCrep clock.toNat e <;> simp [hc, ht, he] at h
+    subst h
+    exact ⟨SStmt.boundsWord_ofCrep clock t _ ht, SStmt.boundsWord_ofCrep clock e _ he⟩
+  | .While c b, _, h => by
+    simp only [SStmt.ofCrep] at h
+    cases hc : SExp.ofCrep c <;> cases hb : SStmt.ofCrep clock.toNat b <;> simp [hc, hb] at h
+    subst h
+    exact ⟨clock.isLt, SStmt.boundsWord_ofCrep clock b _ hb⟩
+  | .Dec _ _ _, _, h | .StoreGlob _ _, _, h | .Break, _, h | .Continue, _, h
+  | .Call _ _ _, _, h | .ExtCall _ _ _ _ _, _, h | .Raise _, _, h | .Return _, _, h
+  | .ShMem _ _ _, _, h | .Tick, _, h => by simp [SStmt.ofCrep] at h
+
 /-- Extended layout adding `p.scratch` scratch variable slots above `L.nvars`. -/
 def extLayout (L : Layout) (p : SStmt) : Layout :=
   ⟨L.nvars + p.scratch, L.ncells, L.base⟩
@@ -2283,6 +2315,19 @@ theorem subword_sound (L : Layout) (amb : CrepState) (p : SStmt) (sIn sOut : MSt
     simp [dropScratch, accepted, extState, MSt.toCrep, ht]
   rw [hdropIn, ← heq] at hev
   simpa [dropScratch, accepted, MSt.toCrep] using hev
+
+/-- Soundness for the original crepLang program recognized with the input clock. -/
+theorem recognized_subword_sound (L : Layout) (amb : CrepState) (prog : Crep.Prog)
+    (p : SStmt) (sIn sOut : MSt) (found : SStmt.ofCrep sIn.clock.toNat prog = some p)
+    (hwf : p.WF L) (hin : sIn.Shaped L) (hout : sOut.Shaped (extLayout L p))
+    (hcost : compileCost (extLayout L p) (lowerStmt amb.be L.nvars p) ≤ 2 ^ 24)
+    (wit : TableAssignment)
+    (hsat : Sat (compileDescriptor (extLayout L p) (lowerStmt amb.be L.nvars p))
+      (statementOf (extLayout L p) (lowerStmt amb.be L.nvars p) (extState sIn p.scratch) sOut) wit) :
+    Crep.evaluate prog (sIn.toCrep amb L.base) =
+      .ok (none, (dropScratch L.nvars sOut).toCrep amb L.base) := by
+  rw [← SStmt.toCrep_ofCrep _ _ _ found]
+  exact subword_sound L amb p sIn sOut hwf (SStmt.boundsWord_ofCrep sIn.clock _ _ found) hin hout hcost wit hsat
 
 /-- **Twist-RAM (`O(1)` per access) soundness for subword programs.**
 Subword programs lowered by `lowerStmt` compile directly through `TwistRam.twistRegion` with zero

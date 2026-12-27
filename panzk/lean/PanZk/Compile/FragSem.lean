@@ -630,6 +630,37 @@ def FStmt.FitsExec (L : Layout) : FStmt → MSt → Prop
     if (c.eval L s).1 ≠ 0 then t.FitsExec L s0 else e.FitsExec L s0
   | .while n c b, s => FitsLoop L c b (b.FitsExec L) n s
 
+/-- An accepted unrolling witnesses its own iteration budget. At depth zero the
+final guard is tested. At a live iteration acceptance propagates backwards through
+the remaining iterations to the body, including its nested loops. -/
+theorem fitsLoop_of_mloop_ok (L : Layout) (c : FExp) (b : FStmt)
+    (body : ∀ s, (mexec L b true s).ok = true → b.FitsExec L s) :
+    ∀ n s, (mloop L c (mexec L b) n true s).ok = true → FitsLoop L c b (b.FitsExec L) n s
+  | 0, s, h => by
+    rw [mloop_zero] at h
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    exact fun _ => h.2.2
+  | n + 1, s, h => by
+    intro live
+    rw [mloop_succ_live L c _ n s live.2.1] at h
+    exact ⟨body _ (mloop_ok_mono L c _ (mexec_ok_mono L b) n true _ h),
+      fitsLoop_of_mloop_ok L c b body n _ h⟩
+
+theorem fitsExec_of_mexec_ok (L : Layout) (p : FStmt) (s : MSt)
+    (h : (mexec L p true s).ok = true) : p.FitsExec L s := by
+  induction p generalizing s with
+  | skip | assign | store => trivial
+  | seq a b iha ihb =>
+    rw [mexec] at h
+    exact ⟨iha _ (mexec_ok_mono L b _ _ h), ihb _ h⟩
+  | ite c t e iht ihe =>
+    by_cases z : (c.eval L s).1 = 0
+    · rw [mexec_ite_zero L c t e s z] at h
+      simpa only [FStmt.FitsExec, z, ne_eq, not_true_eq_false, ite_false] using ihe _ h
+    · rw [mexec_ite_nonzero L c t e s z] at h
+      simpa only [FStmt.FitsExec, if_pos z] using iht _ h
+  | «while» n c b ih => exact fitsLoop_of_mloop_ok L c b ih n s h
+
 /-- Tight per-loop classification: from an accepted state satisfying `FitsExec`, crepLang ends
 normally iff the unrolled run is accepted, and otherwise with `Error` or `TimeOut`. -/
 def ClassAtTight (L : Layout) (amb : CrepState) (p : FStmt) : Prop :=

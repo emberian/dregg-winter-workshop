@@ -537,6 +537,34 @@ theorem ZodaHeader.bytes_injective (h₁ h₂ : ZodaHeader) (hw₁ : h₁.WellFo
   have hx := List.append_inj hxy.1 (by rw [a₁, a₂])
   rw [hx.1, hx.2, hxy.2]
 
+/-- Split the fixed-size packet only after checking that there are exactly three roots. -/
+def ZodaHeader.decode (raw : List UInt8) : Option ZodaHeader :=
+  if raw.length = 3 * zodaRootBytes then
+    some ⟨raw.take zodaRootBytes, (raw.drop zodaRootBytes).take zodaRootBytes, raw.drop (2 * zodaRootBytes)⟩
+  else none
+
+theorem ZodaHeader.decode_spec {raw : List UInt8} {h : ZodaHeader} (ok : decode raw = some h) :
+    h.WellFormed ∧ h.bytes = raw := by
+  unfold decode at ok
+  split at ok
+  · rename_i len
+    cases ok
+    constructor
+    · simp [WellFormed, len, zodaRootBytes]
+    · simp only [bytes, List.append_assoc]
+      rw [show 2 * zodaRootBytes = zodaRootBytes + zodaRootBytes by decide,
+        ← List.drop_drop, List.take_append_drop, List.take_append_drop]
+  · cases ok
+
+theorem ZodaHeader.decode_bytes {raw : List UInt8} {h : ZodaHeader} (ok : decode raw = some h) :
+    decode h.bytes = some h ∧ h.bytes.length = 144 := by
+  obtain ⟨wf, e⟩ := decode_spec ok
+  exact ⟨by rwa [e], h.bytes_length wf⟩
+
+#guard (ZodaHeader.decode (List.replicate 143 1)).isNone
+#guard (ZodaHeader.decode (List.replicate 144 1)).isSome
+#guard (ZodaHeader.decode (List.replicate 145 1)).isNone
+
 /-- The values of `f` on the cube `{0,1}^n`, in the order `cubeSum` adds them. -/
 def cubeVals {R : Type} : Nat → (List Bool → R) → List R
   | 0, f => [f []]

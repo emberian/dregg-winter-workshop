@@ -82,7 +82,7 @@ set_option maxHeartbeats 1600000 in
 /-- **Soundness of `R_8: pac_merge` (`pacMerge_sound`):**
 Canonical sorted sparse-monomial merge verifies exact polynomial identity
 `O = A + (tCoeff · tMon) · B` in `ℤ[x₀, x₁, x₂, x₃]` (zero characteristic-2 wraparound!). -/
-theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
+theorem pacMerge_checked {heap : BitVec 64 → BitVec 64 × BitVec 64}
     {sponge : List (BitVec 64) → Prop} {r : SRec}
     (hbook : BookSem reflectiveTacticsSemBook heap sponge r)
     (hreg : r.region = 8#64) (hst : r.status = 0#64) :
@@ -95,7 +95,7 @@ theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
     let (ptrO, lenO) := heap (cfg + 2#64)
     let (tMon, tCoeffW) := heap (cfg + 3#64)
     let tCoeff := SignedCoeff.unpack tCoeffW
-    ∀ env : Fin 4 → Int,
+    ∀ env : Fin 4 → Int, monLaneValid tMon ∧
       (SPolySlice heap ptrO iO lenO.toNat).eval env =
         (SPolySlice heap ptrA iA lenA.toNat).eval env +
           (tCoeff.toInt * monEval env tMon) * (SPolySlice heap ptrB iB lenB.toNat).eval env := by
@@ -114,11 +114,12 @@ theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
           ((SignedCoeff.unpack (heap (cfg + 3#64)).2).toInt * monEval env (heap (cfg + 3#64)).1) *
             (SPolySlice heap (heap (cfg + 1#64)).1 (extractField64 32 32 c.arg0).toNat (heap (cfg + 1#64)).2.toNat).eval env
     have hlogOk : LogOk heap Pcall (evalSrc pacMergeSrc r0.arg0 r0.arg1 r0.fuelIn r0.carry rs).log :=
-      logOk_of_book hrep (fun c hc => fun hr hs => ih c (hcalls ▸ hc) hr hs env)
+      logOk_of_book hrep (fun c hc => fun hr hs => (ih c (hcalls ▸ hc) hr hs env).2)
     refine evalSrc_wpLogC 8 "pac_merge" 1 4 pacMergeProg heap Pcall
       r0.arg0 r0.arg1 r0.fuelIn r0.carry hcl rs
       (fun _ =>
         let cfg := r0.carry.getD 0 0#64
+        monLaneValid (heap (cfg + 3#64)).1 ∧
         (SPolySlice heap (heap (cfg + 2#64)).1 (extractField64 0 32 r0.arg1).toNat (heap (cfg + 2#64)).2.toNat).eval env =
           (SPolySlice heap (heap cfg).1 (extractField64 0 32 r0.arg0).toNat (heap cfg).2.toNat).eval env +
             ((SignedCoeff.unpack (heap (cfg + 3#64)).2).toInt * monEval env (heap (cfg + 3#64)).1) *
@@ -139,6 +140,7 @@ theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
     let tMon := (heap (cfg + 3#64)).1; let tCoeffW := (heap (cfg + 3#64)).2
     let tCoeff := SignedCoeff.unpack tCoeffW
     have htValid : monLaneValid tMon := by dsimp only [monLaneValid, tMon, cfg]; assumption
+    refine ⟨htValid, ?_⟩
     have hiA32 : iAW.toNat < 2 ^ 32 := extractField64_lt 0 32 r0.arg0 (by decide)
     have hiB32 : iBW.toNat < 2 ^ 32 := extractField64_lt 32 32 r0.arg0 (by decide)
     have hiO32 : iOW.toNat < 2 ^ 32 := extractField64_lt 0 32 r0.arg1 (by decide)
@@ -409,6 +411,40 @@ theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
           rw [← Int.add_mul, hCancel, Int.zero_mul]
         dsimp only [ptrA, ptrB, ptrO, iAW, iBW, iOW, lenA, lenB, lenO, aMon, aCoeff, rawBMon, rawBCoeff, tMon, tCoeff, tCoeffW, cfg] at hsum0 ⊢
         omega
+
+theorem pacMerge_sound {heap : BitVec 64 → BitVec 64 × BitVec 64}
+    {sponge : List (BitVec 64) → Prop} {r : SRec}
+    (hbook : BookSem reflectiveTacticsSemBook heap sponge r)
+    (hreg : r.region = 8#64) (hst : r.status = 0#64) :
+    let iA := (extractField64 0 32 r.arg0).toNat
+    let iB := (extractField64 32 32 r.arg0).toNat
+    let iO := (extractField64 0 32 r.arg1).toNat
+    let cfg := r.carry.getD 0 0#64
+    let (ptrA, lenA) := heap cfg
+    let (ptrB, lenB) := heap (cfg + 1#64)
+    let (ptrO, lenO) := heap (cfg + 2#64)
+    let (tMon, tCoeffW) := heap (cfg + 3#64)
+    let tCoeff := SignedCoeff.unpack tCoeffW
+    ∀ env : Fin 4 → Int,
+      (SPolySlice heap ptrO iO lenO.toNat).eval env =
+        (SPolySlice heap ptrA iA lenA.toNat).eval env +
+          (tCoeff.toInt * monEval env tMon) * (SPolySlice heap ptrB iB lenB.toNat).eval env :=
+  fun env => (pacMerge_checked hbook hreg hst env).2
+
+/-- In each lane the validated multiplier can be doubled without a carry.
+The bound is independent of the valuation of the polynomial. -/
+theorem pacMerge_lane_bound {heap : BitVec 64 → BitVec 64 × BitVec 64}
+    {sponge : List (BitVec 64) → Prop} {r : SRec}
+    (hbook : BookSem reflectiveTacticsSemBook heap sponge r)
+    (hreg : r.region = 8#64) (hst : r.status = 0#64) (i : Fin 4) :
+    monExp (heap (r.carry.getD 0 0#64 + 3#64)).1 i < 2 ^ 15 := by
+  let m := (heap (r.carry.getD 0 0#64 + 3#64)).1
+  have valid : monLaneValid m := (pacMerge_checked hbook hreg hst (fun _ => 0)).1
+  have bound : monExp (m + m) i < 2 ^ 16 :=
+    extractField64_lt (16 * i.val) 16 (m + m) (by have := i.isLt; omega)
+  rw [monExp_add valid valid] at bound
+  change monExp m i < 2 ^ 15
+  omega
 
 /-- **Soundness of `R_13: pac_merge_driver` (`pacMergeDriver_sound`):** if the accumulator is in the
 ideal, so is the goal. Each step adds its term to the cofactor of the generator it names. -/
