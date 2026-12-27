@@ -77,24 +77,122 @@ export class U64 { readonly n: bigint; constructor(n: bigint | string) { this.n 
 type SnapshotRow = { seq: string; data_hex: string };
 export type L1Snapshot = { settled: string; from: string; vault_hex: string; records: SnapshotRow[]; inbox: SnapshotRow[]; witness_hex: string; light_hex: string };
 
-const gateways = new Map<string, Promise<boolean>>();
+export type AdvertisedRelay = { seat: number; addr: string; key: string };
+export type AdvertisedRelays = {
+  hops: number;
+  first: AdvertisedRelay;
+  second: AdvertisedRelay;
+  door: { addr: string; key: string };
+  /** Local loopback onion-gateway URL when running beside a local node. Never trusted from remote origins. */
+  gateway?: string;
+};
+export type RelayProbe = { relays: 2 | 3; healthy: boolean; worker?: string };
+export type TransportStatus =
+  | { mode: "onion"; hops: 2 | 3; gateway: string; worker?: string; advertisedHops: number }
+  | { mode: "direct"; advertisedHops: number; local: boolean };
+export type SyncBucketsRoot = {
+  first_epoch: string; epoch: string; seq: string; pin: string;
+  row_width: number; row_count: number; offsets: number[];
+  notes_hex: string; account: NodeAccount | null;
+};
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+export function isLoopbackUrl(url: string): boolean {
+  try { return LOOPBACK_HOSTS.has(new URL(url).hostname); } catch { return false; }
+}
+
+const relayProbes = new Map<string, Promise<RelayProbe | null>>();
+const knownRelays = new Map<string, RelayProbe>();
+/** Clear cached relay probe results (for tests or after switching local gateways). */
+export function resetRelayCache(): void { relayProbes.clear(); knownRelays.clear(); }
+
+/** Synchronous check for a loopback URL that has already been verified as a `>= 2`-hop onion gateway. */
+export function knownBehindRelays(node: string): boolean {
+  try { return knownRelays.has(baseUrl(node, "node's address")); } catch { return false; }
+}
+
+/** Probe a loopback node URL for a live `solana-squared onion-gateway` (`GET /relays`).
+ * Non-loopback URLs are never probed and always return `null`. */
+export function probeRelays(node: string): Promise<RelayProbe | null> {
+  if (!isLoopbackUrl(node)) return Promise.resolve(null);
+  const normalized = baseUrl(node, "node's address");
+  let probe = relayProbes.get(normalized);
+  if (!probe) {
+    probe = asked(normalized + "/relays", "The node", undefined, LOOK).then((v): RelayProbe | null => {
+      const ok = v.ok as { relays?: unknown; healthy?: unknown; worker?: unknown } | undefined;
+      const hops = ok?.relays;
+      if ((hops === 2 || hops === 3) && ok?.healthy !== false) {
+        const res: RelayProbe = { relays: hops, healthy: true, ...(typeof ok?.worker === "string" && /^[0-9a-f]{64}$/.test(ok.worker) ? { worker: ok.worker } : {}) };
+        knownRelays.set(normalized, res);
+        return res;
+      }
+      // A plain local node returns its normal missing-path response; an explicitly disabled mock reports 0.
+      if (v.error === "no such thing here" || hops === 0) {
+        knownRelays.delete(normalized);
+        return null;
+      }
+      throw new Unanswered("Cannot determine whether this node is a relay gateway.");
+    });
+    relayProbes.set(normalized, probe);
+    probe.catch(() => { relayProbes.delete(normalized); knownRelays.delete(normalized); });
+  }
+  return probe;
+}
+
 /** Whether what answers at a node's address is the local relay gateway (`solana-squared onion-gateway`), which is on this machine or nowhere. Then nobody but the node is asked for anything: whoever
  *  else is would see this machine's address beside what the wallet asks about. An address of this machine that does not answer is no "no". */
 export function behindRelays(node: string): Promise<boolean> {
-  if (!["localhost", "127.0.0.1", "[::1]"].includes(new URL(node).hostname)) return Promise.resolve(false);
-  let is = gateways.get(node);
-  if (!is) {
-    is = asked(node + "/relays", "The node", undefined, LOOK).then(v => {
-      const hops = (v.ok as { relays?: unknown } | undefined)?.relays;
-      if (hops === 2 || hops === 3) return true;
-      // A plain local node returns its normal missing-path response.
-      if (v.error === "no such thing here") return false;
-      throw new Unanswered("Cannot determine whether this node is a relay gateway.");
-    });
-    gateways.set(node, is);
-    is.catch(() => gateways.delete(node));
+  return probeRelays(node).then(p => p !== null);
+}
+
+/** Determine the real, verified transport mode for a node URL and optional advertised/local gateway.
+ * Never claims onion privacy unless a loopback `onion-gateway` actually confirms `>= 2` healthy relays
+ * (and matches `pin` when switching from a direct node URL to a local gateway). */
+export async function transportStatus(
+  nodeUrl: string,
+  relays?: AdvertisedRelays | null,
+  onionGateway?: string,
+  pin?: { vault: string; anchor: string },
+): Promise<TransportStatus> {
+  const normalized = baseUrl(nodeUrl, "node's address");
+  const local = isLoopbackUrl(normalized);
+  const advertisedHops = relays && Number.isInteger(relays.hops) && relays.hops >= 2 ? relays.hops : 0;
+  const directProbe = await probeRelays(normalized).catch(() => null);
+  if (directProbe) {
+    return { mode: "onion", hops: directProbe.relays, gateway: normalized, ...(directProbe.worker ? { worker: directProbe.worker } : {}), advertisedHops: Math.max(directProbe.relays, advertisedHops) };
   }
-  return is;
+  // Only a loopback gateway on this machine can hide this machine's IP. Never trust a remote gateway URL.
+  const candidate = onionGateway && isLoopbackUrl(onionGateway)
+    ? baseUrl(onionGateway, "onion gateway")
+    : local && advertisedHops >= 2 && relays?.gateway && isLoopbackUrl(relays.gateway)
+      ? baseUrl(relays.gateway, "onion gateway")
+      : undefined;
+  if (candidate && candidate !== normalized) {
+    const gwProbe = await probeRelays(candidate).catch(() => null);
+    if (gwProbe) {
+      if (pin) {
+        const net = await new Node(candidate).network().catch(() => undefined);
+        if (!net || net.vault !== pin.vault || net.anchor !== pin.anchor) {
+          return { mode: "direct", advertisedHops, local };
+        }
+      }
+      return { mode: "onion", hops: gwProbe.relays, gateway: candidate, ...(gwProbe.worker ? { worker: gwProbe.worker } : {}), advertisedHops: Math.max(gwProbe.relays, advertisedHops) };
+    }
+  }
+  return { mode: "direct", advertisedHops, local };
+}
+
+/** Resolve the preferred node URL for private reads and shielded writes: automatically uses a verified
+ * local 2-hop/3-hop `dregg-onion` gateway whenever one is active or advertised for the pinned vault,
+ * without sending unsolicited `/relays` probes to plain direct nodes that advertise no gateway. */
+export async function privateNodeUrl(n: { sequencer: string; vault: string; anchor: string; relays?: AdvertisedRelays | null; onionGateway?: string }): Promise<string> {
+  const normalized = baseUrl(n.sequencer, "node's address");
+  if (knownRelays.has(normalized)) return normalized;
+  const hasCandidate = (!!n.onionGateway && isLoopbackUrl(n.onionGateway))
+    || (isLoopbackUrl(normalized) && (n.relays?.hops ?? 0) >= 2 && !!n.relays?.gateway && isLoopbackUrl(n.relays.gateway));
+  if (!hasCandidate) return normalized;
+  const status = await transportStatus(normalized, n.relays, n.onionGateway, { vault: n.vault, anchor: n.anchor });
+  return status.mode === "onion" ? status.gateway : normalized;
 }
 
 /** JSON as the node reads its own actions: digits and all. */
@@ -332,13 +430,28 @@ export class Node {
       throw e;
     }
   }
-  buckets(from: string): Promise<{ first_epoch: string; from: string; epoch: string; notes_hex: string; buckets: string[][]; account: NodeAccount | null }> {
-    return this.#ask("/pool/buckets?from=" + encodeURIComponent(from) + "&to=18446744073709551615");
+  async buckets(from: string): Promise<{ first_epoch: string; from: string; epoch: string; notes_hex: string; buckets: string[][]; account: NodeAccount | null }> {
+    const hidden = knownBehindRelays(this.url);
+    const askFrom = hidden ? "0" : from;
+    const reply = await this.#ask<{ first_epoch: string; from: string; epoch: string; notes_hex: string; buckets: string[][]; account: NodeAccount | null }>("/pool/buckets?from=" + encodeURIComponent(askFrom) + "&to=18446744073709551615");
+    if (!hidden) return reply;
+    const want = BigInt(from), first = BigInt(reply.first_epoch), gotFrom = BigInt(reply.from);
+    const start = want > first ? want : first;
+    if (start <= gotFrom) return reply;
+    return { ...reply, from: start.toString(), buckets: reply.buckets.slice(Number(start - gotFrom)) };
   }
+  syncRoot(): Promise<{ epoch: string; seq: string; pin: string; certificate: string }> { return this.#ask("/sync/root"); }
+  syncTags(epoch: string): Promise<Uint8Array> { return this.octets("/sync/tags/" + encodeURIComponent(epoch)); }
+  syncFmd(mirror: number, epoch: string): Promise<Uint8Array> { return this.octets(`/sync/fmd/${mirror}/${encodeURIComponent(epoch)}`); }
+  syncVpir(epoch: string, query: Uint8Array): Promise<Uint8Array> { return this.octets("/sync/vpir/" + encodeURIComponent(epoch), query); }
+  syncBucketsRoot(): Promise<SyncBucketsRoot> { return this.#ask("/sync/buckets/root"); }
+  syncBucketsTable(epoch: string): Promise<Uint8Array> { return this.octets("/sync/buckets/table/" + encodeURIComponent(epoch)); }
+  syncBucketsVpir(epoch: string, query: Uint8Array): Promise<Uint8Array> { return this.octets("/sync/buckets/vpir/" + encodeURIComponent(epoch), query); }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
   status(): Promise<NodeStatus> { return this.#ask("/status"); }
-  /** The last batch, and the shielded account whole. Of its lists a node is asked for what came since the last look, whatever is this wallet's in them. */
+  /** The last batch, and the shielded account whole. Behind relays, always ask uniformly so successive circuits share no cursor. */
   async state(): Promise<NodeState> {
+    if (knownBehindRelays(this.url)) return this.#ask("/state");
     return readState(this.url, path => this.#ask(path));
   }
   /** The batch that an action sent now goes into, and its slot. */

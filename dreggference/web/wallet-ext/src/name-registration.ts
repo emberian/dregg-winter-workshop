@@ -3,7 +3,7 @@
 // number on the pinned node. A relay connection is never bypassed.
 import type { Core } from "./core.ts";
 import type { Desk } from "./module.ts";
-import { Node, behindRelays } from "./node.ts";
+import { Node, behindRelays, privateNodeUrl } from "./node.ts";
 import { concat, hex, unhex } from "./wire.ts";
 import type { Network } from "./wallet.ts";
 
@@ -16,8 +16,9 @@ const endpoint = "/names/v2/blind-eval";
 const fresh = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 
 export async function directoryTerms(core: Core, desk: Desk, net: Network) {
-  await behindRelays(net.sequencer);
-  const node = new Node(net.sequencer), view = await node.nameParams(), account = view.account;
+  const url = await privateNodeUrl(net);
+  await behindRelays(url);
+  const node = new Node(url), view = await node.nameParams(), account = view.account;
   if (!account || !view.v2) throw new Error("This network has no certified directory.");
   const opening = account.escape.self ?? account.escape.signer ?? account.escape.one_time ?? account.escape.owner;
   if (!opening) throw new Error("Missing directory opening.");

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { Solana, behindRelays } from "../src/node.ts";
+import { Node, Solana, behindRelays, privateNodeUrl, resetRelayCache, transportStatus } from "../src/node.ts";
 
 /** A server that answers `says(path, body)` with a status and a body, and what it was asked. */
 async function serving(t, says) {
@@ -43,3 +43,49 @@ test("a gateway that does not answer is not gone around", async t => {
 });
 
 test("a node elsewhere is no gateway, and is not asked", async () => { assert.equal(await behindRelays("https://net.example/node"), false); });
+
+test("transportStatus honestly distinguishes 2-hop onion, remote advertised relays, and local dev without relays", async t => {
+  resetRelayCache();
+  t.after(resetRelayCache);
+  const vault = "22".repeat(32), anchor = "55".repeat(156);
+  const direct = await serving(t, path => {
+    if (path === "/relays") return [404, { error: "no such thing here" }];
+    if (path === "/network") return [200, { ok: { vault, anchor } }];
+    return [404, { error: "no such thing here" }];
+  });
+  const gw = await serving(t, path => {
+    if (path === "/relays") return [200, { ok: { relays: 2, healthy: true, worker: "ab".repeat(32) } }];
+    if (path === "/network") return [200, { ok: { vault, anchor } }];
+    if (path.startsWith("/pool/buckets")) return [200, { ok: { first_epoch: "0", from: "0", epoch: "2", notes_hex: "00", buckets: [[], ["aa".repeat(32)], ["bb".repeat(32)]], account: null } }];
+    if (path === "/state") return [200, { ok: { batches: "1", slot: "1", commitment: "00".repeat(32), light: "", of: null, pool: null, window: [], cleared: null } }];
+    return [404, { error: "no such thing here" }];
+  });
+  const advertised = {
+    hops: 2,
+    first: { seat: 1, addr: "127.0.0.1:7001", key: "aa".repeat(64) },
+    second: { seat: 2, addr: "127.0.0.1:7002", key: "bb".repeat(64) },
+    door: { addr: "127.0.0.1:7003", key: "cc".repeat(64) },
+    gateway: gw.url,
+  };
+
+  // Single-node local dev instance with no relays must report direct, never onion!
+  assert.deepEqual(await transportStatus(direct.url, null, undefined, { vault, anchor }), { mode: "direct", advertisedHops: 0, local: true });
+  // Remote HTTPS node advertising 2 relays without a local gateway must report direct with advertisedHops: 2!
+  assert.deepEqual(await transportStatus("https://net.example/node", advertised), { mode: "direct", advertisedHops: 2, local: false });
+  // Local node with verified loopback 2-hop gateway matching vault/anchor auto-routes through 2-hop onion!
+  const active = await transportStatus(direct.url, advertised, undefined, { vault, anchor });
+  assert.equal(active.mode, "onion");
+  assert.equal(active.hops, 2);
+  assert.equal(active.gateway, gw.url);
+  assert.equal(await privateNodeUrl({ sequencer: direct.url, vault, anchor, relays: advertised }), gw.url);
+
+  // Behind relays, Node.buckets("1") requests uniform from=0 (zero cursor leak) and slices locally to from="1"!
+  const gwNode = new Node(gw.url);
+  const b = await gwNode.buckets("1");
+  assert.equal(b.from, "1");
+  assert.equal(b.buckets.length, 2);
+  await gwNode.state();
+  await gwNode.state();
+  assert.ok(gw.asked.includes("/pool/buckets?from=0&to=18446744073709551615"), "must query uniform from=0 behind relays");
+  assert.equal(gw.asked.some(p => p.includes("from=1") || p.includes("leaves=")), false, "must never leak user cursors behind relays");
+});

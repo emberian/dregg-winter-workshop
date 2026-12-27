@@ -11,9 +11,9 @@ import type { Mine } from "./pieces.ts";
 import { type AuthorityRegistration, type SignedAssertion, checkAssertion } from "./passkey.ts";
 import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
-import { rememberBuckets, resumeBuckets, verificationBuckets } from "./bucket-history.ts";
+import { decodeBucketsFromRows, rememberBuckets, resumeBuckets, verificationBuckets, verifyBucketTable } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
-import { type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
+import { type AdvertisedRelays, type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf, isLoopbackUrl, knownBehindRelays, privateNodeUrl, transportStatus } from "./node.ts";
 import { type TibeMasterPk, encodeSealedPayload, readTibeMasterPk, reviewSealedHolds, sealOfflineOrderWithTibe, sealOfflineWithTibe, tibeBatchIdBytes } from "./tibe.ts";
 import { base58, concat, encode, framed, hex, unhex } from "./wire.ts";
 
@@ -31,8 +31,12 @@ export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Pr
 export type Network = {
   /** `rpc` is Solana's, `sequencer` a node that serves wallets. */
   name: string; rpc: string; sequencer: string;
-  /** Independent, locally pinned compact gateways in mirror order. */
+  /** Independent, locally pinned relay gateways in mirror order (2-hop or 3-hop dregg-onion). */
   syncMirrors?: string[];
+  /** Seat-vouched dregg-onion relays advertised by `/network`, or `null` when none exist. */
+  relays?: AdvertisedRelays | null;
+  /** Locally verified loopback `onion-gateway` URL used by default for private reads & writes. */
+  onionGateway?: string;
   /** The L1 vault's program and its address, the digest of the instance's configuration, its name in a step ledger, and the committee's first entry. */
   bridge: string; vault: string; chain: string; instance: string; anchor: string;
   /** Where the ledger runs Solana programs: what its messages are known by, and the programs, each fixed for good at its address on L1. */
@@ -56,7 +60,7 @@ export type Network = {
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "l1EpochKey" | "proved" | "l1Proofs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "relays" | "onionGateway" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "tibeMasterPk" | "flow" | "l1EpochKey" | "proved" | "l1Proofs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
@@ -70,12 +74,43 @@ export function readNetwork(v: unknown): Network {
   if (tickets !== null && !of(tickets, 32)) throw new Error("tickets is not 32 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
   const sequencer = baseUrl(n.sequencer, "sequencer");
+  let onionGateway: string | undefined;
+  if (n.onionGateway != null) {
+    onionGateway = baseUrl(n.onionGateway, "onion gateway");
+    if (!isLoopbackUrl(onionGateway)) throw new Error("An onion gateway must run on this machine.");
+  }
+  let relays: AdvertisedRelays | null | undefined;
+  if (n.relays === null) {
+    relays = null;
+  } else if (n.relays !== undefined) {
+    const r = n.relays as Record<string, unknown> | null;
+    const endpoint = (x: unknown, withSeat: boolean) => {
+      const e = x as Record<string, unknown> | null;
+      if (!e || typeof e !== "object" || typeof e.addr !== "string" || !e.addr.trim() ||
+          typeof e.key !== "string" || !/^[0-9a-f]{64,4096}$/.test(e.key)) throw new Error("Invalid relay endpoint.");
+      if (withSeat && (typeof e.seat !== "number" || !Number.isInteger(e.seat) || e.seat < 0)) throw new Error("Invalid relay seat.");
+      return { ...(withSeat ? { seat: e.seat as number } : {}), addr: e.addr, key: e.key };
+    };
+    if (!r || typeof r !== "object" || Array.isArray(r) || typeof r.hops !== "number" || !Number.isInteger(r.hops) || r.hops < 2 || r.hops > 8) {
+      throw new Error("Invalid relay descriptor.");
+    }
+    const first = endpoint(r.first, true) as AdvertisedRelays["first"];
+    const second = endpoint(r.second, true) as AdvertisedRelays["second"];
+    const door = endpoint(r.door, false) as AdvertisedRelays["door"];
+    let gateway: string | undefined;
+    if (r.gateway != null) {
+      gateway = baseUrl(r.gateway, "relay gateway");
+      if (!isLoopbackUrl(gateway)) throw new Error("A relay gateway must run on this machine.");
+    }
+    relays = { hops: r.hops, first, second, door, ...(gateway ? { gateway } : {}) };
+  }
   let syncMirrors: string[] | undefined;
   if (n.syncMirrors !== undefined) {
     if (!Array.isArray(n.syncMirrors) || n.syncMirrors.length < 2 || n.syncMirrors.length > 32) throw new Error("Choose 2 to 32 mirrors.");
     syncMirrors = n.syncMirrors.map(v => baseUrl(v, "mirror"));
-    const all = [sequencer, ...syncMirrors];
-    if (new Set(all).size !== all.length || all.some(v => !["127.0.0.1", "localhost", "[::1]"].includes(new URL(v).hostname))) {
+    const primary = onionGateway ?? sequencer;
+    const all = [primary, ...syncMirrors];
+    if (new Set(all).size !== all.length || all.some(v => !isLoopbackUrl(v))) {
       throw new Error("Private discovery requires distinct local gateways.");
     }
   }
@@ -135,7 +170,7 @@ export function readNetwork(v: unknown): Network {
       && ("mpkHex" in (n.tibe as Record<string, unknown>) || "mpk_hex" in (n.tibe as Record<string, unknown>))
       ? n.tibe : undefined);
   const tibeMasterPk = rawTibe != null ? readTibeMasterPk(rawTibe) : undefined;
-  return { ...(syncMirrors ? { syncMirrors } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */
@@ -401,7 +436,12 @@ export class Wallet {
     const [net, status] = await Promise.all([node.network(), node.status().catch(() => undefined)]);
     const l1Proofs = net.l1Proofs ?? net.l1_proofs ?? status?.l1_proofs;
     const proved = net.proved ?? net.l1Proved ?? status?.l1Proved ?? (net.settledBy !== undefined ? net.settledBy === "proof" : status?.settled_by !== undefined ? status.settled_by === "proof" : undefined);
-    return this.setNetwork(networkOf({ ...net, ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), sequencer: node.url }));
+    const parsed = networkOf({ ...net, ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), sequencer: node.url });
+    const transport = await transportStatus(parsed.sequencer, parsed.relays, parsed.onionGateway, { vault: parsed.vault, anchor: parsed.anchor });
+    const pinned = transport.mode === "onion" && transport.gateway !== parsed.sequencer
+      ? { ...parsed, onionGateway: transport.gateway }
+      : parsed;
+    return this.setNetwork(pinned);
   }
 
   async #allow(origin: string, method: Method): Promise<void> {
@@ -707,10 +747,10 @@ export class Wallet {
   }
 
   async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean, remember: (order: SubmittedFlow) => Promise<void>): Promise<Record<string, unknown>> {
-    const current = (await this.network())?.flow;
-    if (!current) throw new Error("No pinned flow market.");
+    const net = await this.network(), current = net?.flow;
+    if (!net || !current) throw new Error("No pinned flow market.");
     await remember(order);
-    const node = new Node(current.keeper);
+    const node = new Node(current.keeper === net.sequencer ? await privateNodeUrl(net) : current.keeper);
     const receipt = (settled: unknown) => ({
       spend: order.spend, nullifier: order.nullifier, secondNullifier: order.secondNullifier, until: order.until, clearingFee: order.clearingFee ?? "0", settled,
       // The embedded wallet displays the admission it sent. Other sites get only the receipt.
@@ -758,11 +798,11 @@ export class Wallet {
       // entire list against the account opening before computing either payout.
       const order = request.settleFlowOrder as { of?: { account?: string } };
       const address = order.of?.account, anchor = pins.anchor;
-      const flow = pins.flow as Network["flow"];
-      if (!address || !anchor || !flow) throw new Error("No pinned flow account.");
-      const node = new Node(flow.keeper);
+      const net = await this.network(), flow = pins.flow as Network["flow"];
+      if (!net || !address || !anchor || !flow) throw new Error("No pinned flow account.");
+      const node = new Node(flow.keeper === net.sequencer ? await privateNodeUrl(net) : flow.keeper);
       const cursor = this.core.call<string>({ bucketCursor: { anchor, address } });
-      const [state, b] = await Promise.all([node.state(), node.buckets(cursor)]);
+      const [state, b] = await Promise.all([node.state(), this.#buckets(net, node, cursor)]);
       if (state.of?.account !== address || !state.flowPendingBase || !state.pendingFlowSettles?.length || !b.account?.escape.self) {
         throw new Error("No pending clearing with a certified account opening.");
       }
@@ -961,16 +1001,92 @@ export class Wallet {
   /** What it has of a market whose claims add up, among the notes that the market has. */
   async claims(of: Record<string, unknown>): Promise<Claim[]> { return this.core.call({ claimHoldings: { of, pins: await this.pins() } }); }
   /** The profile is pinned by the wallet. Never query a direct node as a
-   * fallback after a refusal. A local gateway holds independent hop tickets. */
+   * fallback after a refusal. Local gateways hold independent 2-hop or 3-hop onion routes. */
   async #syncRoutes(n: Network) {
-    const routes = [n.sequencer, ...n.syncMirrors!].map(url => new Node(url));
+    const primary = await privateNodeUrl(n);
+    const routes = [primary, ...n.syncMirrors!].map(url => new Node(url));
     const identities = await Promise.all(routes.map(async node => {
       const data = JSON.parse(new TextDecoder().decode(await node.octets("/relays")));
-      if (data?.ok?.relays !== 3 || !/^[0-9a-f]{64}$/.test(data.ok.worker)) throw new Error("Private discovery needs three-hop gateways.");
+      const hops = data?.ok?.relays;
+      if ((hops !== 2 && hops !== 3) || data?.ok?.healthy === false || !/^[0-9a-f]{64}$/.test(data.ok?.worker)) {
+        throw new Error("Private discovery needs at least two-hop onion gateways.");
+      }
       return data.ok.worker as string;
     }));
     if (new Set(identities).size !== routes.length) throw new Error("Each mirror needs a separate worker key.");
     return routes;
+  }
+
+  /** Derive one independent split-key FMD detection subkey per mirror without exporting the
+   * wallet's view or spend key. Each mirror receives only its own 83-byte `[epoch || ServerDetectionKey]`. */
+  async provisionMirrorKeys(mirrors: number): Promise<{ epoch: string; pin: string; capabilities: { mirror: number; bytes: Uint8Array }[] }> {
+    if (!Number.isInteger(mirrors) || mirrors < 2 || mirrors > 32) throw new Error("Choose 2 to 32 mirrors.");
+    const n = await this.network();
+    if (!n) throw new Error("No network is pinned.");
+    if (!this.#noteReader) throw new Error("This wallet has no private note reader.");
+    const server = new Node(await privateNodeUrl(n));
+    const root = JSON.parse(new TextDecoder().decode(await server.octets("/sync/root"))).ok;
+    if (!root || !/^[0-9]{1,20}$/.test(root.epoch)) throw new Error("No certified note epoch.");
+    const { epoch, pin, certificate } = root;
+    const reader = await this.#noteReader();
+    this.core.call({ mirrorKey: { anchor: n.anchor, now: String(Math.floor(Date.now() / 1000)), epoch, pin, certificate } });
+    const grant = this.core.takeJob();
+    if (!grant) throw new Error("Missing local detection key.");
+    try {
+      const capabilities = Array.from({ length: mirrors }, (_, index) => ({
+        mirror: index,
+        bytes: reader.call({ mirror: { capability: { mirrors, index } } }, grant).blob,
+      }));
+      return { epoch, pin, capabilities };
+    } finally { grant.fill(0); }
+  }
+
+  /** Retrieve nullifier buckets via active 4-probe StreamReinsPire vPIR (`POST /sync/buckets/vpir/<epoch>`)
+   * whenever the private reader is loaded and the node exposes `/sync/buckets/root`, falling back to
+   * uniform `/pool/buckets` (with `from=0` behind relays) on older nodes. */
+  async #buckets(n: Network, server: Node, from: string): Promise<{ first_epoch: string; from: string; epoch: string; notes_hex: string; buckets: string[][]; account: import("./node.ts").NodeAccount | null }> {
+    const useVpir = !!this.#noteReader && (!!n.syncMirrors || knownBehindRelays(server.url));
+    if (!useVpir) return server.buckets(from);
+    let root: import("./node.ts").SyncBucketsRoot;
+    try {
+      root = await server.syncBucketsRoot();
+    } catch (e) {
+      if (e instanceof Error && /unknown sync request|no such thing here|HTTP 404/i.test(e.message)) {
+        return server.buckets(from);
+      }
+      throw e;
+    }
+    const first = BigInt(root.first_epoch), end = BigInt(root.epoch);
+    const want = BigInt(from), askFrom = want > first ? want : first;
+    const epochOffset = Number(askFrom - first);
+    const startRow = root.offsets[epochOffset] ?? 0;
+    const endRow = root.offsets[root.offsets.length - 1] ?? root.row_count;
+    if (askFrom > end || !Array.isArray(root.offsets) || epochOffset >= root.offsets.length - 1 || endRow <= startRow || endRow > root.row_count) {
+      throw new Error("Invalid nullifier bucket epoch layout.");
+    }
+    const reader = await this.#noteReader!();
+    const table = await server.syncBucketsTable(root.epoch);
+    const { rowWidth } = verifyBucketTable({ vault: n.vault, firstEpoch: root.first_epoch, epoch: root.epoch, seq: root.seq, notes: root.notes_hex, pin: root.pin }, table);
+    if (rowWidth !== root.row_width) throw new Error("Unexpected nullifier bucket row width.");
+    const needed = Array.from({ length: Math.max(0, endRow - startRow) }, (_, i) => startRow + i);
+    const width = rowWidth;
+    const recovered = new Uint8Array(needed.length * width);
+    // Always send fixed-width 16-row active vPIR batches so row counts and requested epochs stay hidden.
+    for (let offset = 0; offset < Math.max(1, needed.length); offset += 16) {
+      const slice = needed.slice(offset, offset + 16);
+      const picks = Array.from({ length: 16 }, (_, i) => slice[i] ?? 0);
+      const random = hex(crypto.getRandomValues(new Uint8Array(32)));
+      const ask = reader.call({ noteRead: { pin: root.pin, random, width, picks } }, table);
+      const { blob } = reader.call("noteFinish", await server.syncBucketsVpir(root.epoch, ask.blob));
+      if (blob.length !== width * picks.length || blob.some((b, i) => b !== table[picks[Math.floor(i / width)]! * width + i % width])) {
+        throw new Error("The private nullifier bucket reply disagrees with the certified bucket table.");
+      }
+      for (let i = 0; i < slice.length; i++) {
+        recovered.set(blob.subarray(i * width, (i + 1) * width), (offset + i) * width);
+      }
+    }
+    const buckets = decodeBucketsFromRows(askFrom.toString(), end.toString(), recovered);
+    return { first_epoch: root.first_epoch, from: askFrom.toString(), epoch: root.epoch, notes_hex: root.notes_hex, buckets, account: root.account };
   }
 
   async #plan(n: Network, history?: ShieldedAccount) {
@@ -1052,7 +1168,8 @@ export class Wallet {
       const address = of.account, anchor = n.anchor;
       const pool = anchor + "/" + address;
       const resume = await resumeBuckets(pool, this.core.call<string>({ bucketCursor: { anchor, address } }));
-      const b = await new Node(n.sequencer).buckets(resume.from);
+      const server = new Node(await privateNodeUrl(n));
+      const b = await this.#buckets(n, server, resume.from);
       if (!b.account && !resume.hasHead && resume.memory === 0n && !holdings.length && !b.buckets.some(bucket => bucket.length)) return answer([]);
       const opening = b.account?.escape.self;
       if (!opening || !b.account) throw new Error("The node did not open the shielded account.");
@@ -1082,7 +1199,7 @@ export class Wallet {
   async #node(): Promise<Node> {
     const n = await this.network();
     if (!n) throw new Error("No network is pinned.");
-    return new Node(n.sequencer);
+    return new Node(await privateNodeUrl(n));
   }
 
   /** What a site is told of them: how each stands with its issuer, by the list that the pinned network's node has. */

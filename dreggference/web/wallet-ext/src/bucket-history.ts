@@ -2,6 +2,99 @@
 // Public nullifier buckets for each certified pool. The current epoch can grow. Closed epochs are
 // immutable. On reopening, the wallet replays the saved prefix into WASM and verifies the complete
 // ladder against the current certified account before it returns holdings.
+import { turboshake256 } from "@noble/hashes/sha3-addons.js";
+import { concat, hex, unhex } from "./wire.ts";
+
+/** Fixed-width `SSQBK001` vPIR bucket row geometry matching `oblivious_naming::remote::notes`. */
+export const BUCKET_PAGE_NULLIFIERS = 16;
+export const BUCKET_ROW_HEADER = 26;
+export const BUCKET_ROW_BYTES = BUCKET_ROW_HEADER + BUCKET_PAGE_NULLIFIERS * 32;
+const BUCKET_MAGIC = new TextEncoder().encode("SSQBK001");
+const TAG_PIN = new TextEncoder().encode("SSQBKPIN");
+const TAG_ROW = new TextEncoder().encode("SSQBKROW");
+
+function le64(n: bigint): Uint8Array {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, n, true);
+  return b;
+}
+
+function tshake32(parts: Uint8Array[]): Uint8Array {
+  return turboshake256(concat(parts), { D: 0x1f, dkLen: 32 });
+}
+
+/** Verify a fixed-width `538 B` nullifier-bucket vPIR table against its canonical `SSQBKPIN` digest
+ * (matching `oblivious_naming::remote::notes::bucket_snapshot` bit-for-bit, adding 0 B to WASM). */
+export function verifyBucketTable(
+  params: { vault: string; firstEpoch: string; epoch: string; seq: string; notes: string; pin: string },
+  table: Uint8Array,
+): { rowWidth: number; rows: number } {
+  if (!table.length || table.length % BUCKET_ROW_BYTES !== 0 || table.length > (64 << 20)) {
+    throw new Error("Invalid nullifier bucket table.");
+  }
+  const rows = table.length / BUCKET_ROW_BYTES;
+  let root = tshake32([
+    TAG_PIN,
+    unhex(params.vault),
+    le64(BigInt(params.firstEpoch)),
+    le64(BigInt(params.epoch)),
+    le64(BigInt(params.seq)),
+    unhex(params.notes),
+    le64(BigInt(rows)),
+  ]);
+  for (let i = 0; i < rows; i++) {
+    root = tshake32([TAG_ROW, root, table.subarray(i * BUCKET_ROW_BYTES, (i + 1) * BUCKET_ROW_BYTES)]);
+  }
+  if (hex(root) !== params.pin.toLowerCase()) {
+    throw new Error("The nullifier bucket table does not match its snapshot pin.");
+  }
+  return { rowWidth: BUCKET_ROW_BYTES, rows };
+}
+
+/** Strictly decode verified `SSQBK001` vPIR bucket rows for `fromEpoch..=toEpoch` into hex nullifier lists. */
+export function decodeBucketsFromRows(fromEpoch: string, toEpoch: string, bytes: Uint8Array): string[][] {
+  if (!bytes.length || bytes.length % BUCKET_ROW_BYTES !== 0) {
+    throw new Error("Invalid nullifier bucket rows.");
+  }
+  const first = BigInt(fromEpoch), last = BigInt(toEpoch);
+  if (last < first) throw new Error("Invalid nullifier bucket epoch range.");
+  const span = Number(last - first + 1n);
+  const out: string[][] = Array.from({ length: span }, () => []);
+  const totals: (number | undefined)[] = Array(span).fill(undefined);
+  const pages: number[] = Array(span).fill(0);
+  const count = bytes.length / BUCKET_ROW_BYTES;
+  for (let i = 0; i < count; i++) {
+    const row = bytes.subarray(i * BUCKET_ROW_BYTES, (i + 1) * BUCKET_ROW_BYTES);
+    for (let k = 0; k < 8; k++) if (row[k] !== BUCKET_MAGIC[k]) throw new Error("Bad bucket row magic.");
+    const view = new DataView(row.buffer, row.byteOffset, row.byteLength);
+    const epoch = view.getBigUint64(8, true);
+    const total = view.getUint32(16, true);
+    const page = view.getUint32(20, true);
+    const items = view.getUint16(24, true);
+    if (items > BUCKET_PAGE_NULLIFIERS || epoch < first || epoch > last) {
+      throw new Error("Invalid nullifier bucket row header.");
+    }
+    const idx = Number(epoch - first);
+    if (pages[idx] !== page) throw new Error("Out-of-order nullifier bucket page.");
+    if (totals[idx] !== undefined && totals[idx] !== total) throw new Error("Conflicting nullifier bucket count.");
+    totals[idx] = total;
+    const end = BUCKET_ROW_HEADER + items * 32;
+    for (let j = end; j < BUCKET_ROW_BYTES; j++) {
+      if (row[j] !== 0) throw new Error("Non-zero padding in nullifier bucket row.");
+    }
+    for (let j = 0; j < items; j++) {
+      out[idx]!.push(hex(row.subarray(BUCKET_ROW_HEADER + j * 32, BUCKET_ROW_HEADER + (j + 1) * 32)));
+    }
+    pages[idx]! += 1;
+  }
+  for (let idx = 0; idx < span; idx++) {
+    if (totals[idx] === undefined || out[idx]!.length !== totals[idx]) {
+      throw new Error("Incomplete nullifier bucket reply.");
+    }
+  }
+  return out;
+}
+
 type Head = { first: string; epoch: string; open: string[] };
 type Reply = { first_epoch: string; from: string; epoch: string; buckets: string[][] };
 type Resume = { from: string; memory: bigint; closed: string[][]; hasHead: boolean };

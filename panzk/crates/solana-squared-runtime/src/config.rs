@@ -818,9 +818,22 @@ impl NetworkManifest {
             "keySetBytes": v["keySetBytes"],
             "unbounded": true,
         }));
+        let relays = self
+            .relays
+            .as_ref()
+            .filter(|p| self.public_url.as_deref().is_none_or(crate::l1::is_local) || !p.is_local())
+            .map(|p| {
+                serde_json::json!({
+                    "hops": 2,
+                    "first": { "seat": p.first.seat, "addr": p.first.addr, "key": p.first.key_hex },
+                    "second": { "seat": p.second.seat, "addr": p.second.addr, "key": p.second.key_hex },
+                    "door": { "addr": p.door.addr, "key": p.door.key_hex },
+                })
+            });
         let L1ExecutionKind::L1ZkProof { room, .. } = &self.execution;
         Ok(serde_json::json!({
             "flow": flow,
+            "relays": relays,
             "name": self.name,
             "rpc": self.l1_rpc_url,
             "sequencer": self.public_url.as_ref().unwrap_or(&self.light_client_url),

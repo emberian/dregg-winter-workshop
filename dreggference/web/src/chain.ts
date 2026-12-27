@@ -3,7 +3,7 @@
 // any keys: it checks each header against the committee's entry that was pinned when the node was first seen.
 import { batch as update, createSignal } from "solid-js";
 import { Core } from "../wallet-ext/src/core";
-import { Node, type NodeState, baseUrl, behindRelays } from "../wallet-ext/src/node";
+import { Node, type NodeState, type TransportStatus, baseUrl, behindRelays, transportStatus } from "../wallet-ext/src/node";
 import { fetched } from "../wallet-ext/src/prover";
 import { type Network, networkOf } from "../wallet-ext/src/wallet";
 import { unhex } from "../wallet-ext/src/wire";
@@ -116,6 +116,7 @@ export function createChain() {
   const [url, setUrl] = createSignal(begin());
   const [link, setLink] = createSignal<{ is: "connecting" | "up" } | { is: "down"; why: string }>({ is: "connecting" });
   const [network, setNetwork] = createSignal<Network>(), [stranger, setStranger] = createSignal<string>();
+  const [transport, setTransport] = createSignal<TransportStatus>();
   const [status, setStatus] = createSignal<Status>(), [state, setState] = createSignal<State>();
   const [runs, setRuns] = createSignal<Runs>(runsOf({})), [networks, setNetworks] = createSignal<readonly Place[]>([]);
   const [light, setLight] = createSignal<Light | { error: string }>();
@@ -193,7 +194,7 @@ export function createChain() {
     read.clear();
     update(() => {
       setUrl(at); setLink({ is: "connecting" }); setRestarted(false); setStranger(undefined);
-      setNetwork(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
+      setNetwork(undefined); setTransport(undefined); setRuns(runsOf({})); setStatus(undefined); setState(undefined);
       setLight(undefined); setRound(undefined); setSeen([]); setPace(SETTLES);
     });
     try { node = new Node(at); } catch (e) { setLink({ is: "down", why: said(e) }); return; }
@@ -250,7 +251,10 @@ export function createChain() {
           localStorage.setItem(PINS, JSON.stringify({ ...pins(), [node.url]: got.anchor }));
           setRuns(runsOf(raw));
           setRestarted(ours && localStorage.getItem(RESTARTED + got.vault) !== null);
-          setNetwork(n = got);
+          const tx = await transportStatus(node.url, got.relays, got.onionGateway, { vault: got.vault, anchor: got.anchor });
+          if (mine !== run) return;
+          setTransport(tx);
+          setNetwork(n = tx.mode === "onion" && tx.gateway !== got.sequencer ? { ...got, onionGateway: tx.gateway } : got);
         }
         const begins = first; first = undefined;
         await look(node, mine, n, begins);
@@ -287,7 +291,7 @@ export function createChain() {
     settles(seq: number): { done: boolean; seconds: number } { const v = status()?.vault?.seq ?? 0; return { done: v > seq, seconds: Math.max(1, seq - v + 1) * pace() }; },
     /** Who makes the batches, where that is not one sequencer. */
     producers: () => status()?.producers ?? undefined,
-    url, link, network, status, state, light, seen, stranger, restarted, round, batch,
+    url, link, network, transport, status, state, light, seen, stranger, restarted, round, batch,
     /** This browser has an account on the new network. */
     arrived() { localStorage.removeItem(RESTARTED + network()?.vault); setRestarted(false); },
     node: () => new Node(url()),

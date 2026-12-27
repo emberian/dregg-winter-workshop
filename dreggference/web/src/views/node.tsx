@@ -5,6 +5,7 @@ import { type Chain, HOME, LOCAL } from "../chain";
 import { count, said, some } from "../format";
 import { Copy, Facts, Panel, type Fact, bad, good } from "../ui";
 import { Reference } from "./explorer/parts";
+import { TransportNote, transportFact } from "./transport";
 
 /** The commit that this page is of, and that of its WebAssembly modules, as the build found them (`scripts/commit.mjs`): 40 digits only where the sources were that commit's. */
 const COMMIT = (import.meta.env.VITE_SOURCE_COMMIT as string | undefined) ?? "", MODULES = (import.meta.env.VITE_MODULES_COMMIT as string | undefined) ?? "";
@@ -89,7 +90,8 @@ export function NodePage(p: { chain: Chain }) {
           <Show when={link() === "down"}><p class="mono">{chain.url()}</p></Show>
           <ConnectionError chain={chain} />
           <Show when={chain.network()}>{n => <>
-            <Facts of={[["Network", <a href="#/docs/about">{n().name}</a>], ["Active URL", <span class="mono">{chain.url()}</span>], ["Node role", s()?.role ?? "Unknown"], header()]} />
+            <Facts of={[["Network", <a href="#/docs/about">{n().name}</a>], ["Active URL", <span class="mono">{chain.url()}</span>], ["Node role", s()?.role ?? "Unknown"], transportFact(chain), header()]} />
+            <TransportNote chain={chain} />
             <p class="fine">The browser checks the latest state against the committee’s signatures. A connected node can still withhold data.</p>
           </>}</Show>
         </Panel>

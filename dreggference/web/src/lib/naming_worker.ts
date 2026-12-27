@@ -3,7 +3,7 @@ import { ClerkRpc } from "../../wallet-ext/src/clerk-rpc";
 import { Core } from "../../wallet-ext/src/core";
 import { Desk } from "../../wallet-ext/src/module";
 import { Names } from "../../wallet-ext/src/names";
-import { Node } from "../../wallet-ext/src/node";
+import { Node, privateNodeUrl } from "../../wallet-ext/src/node";
 import { answered, type Exports, fetched } from "../../wallet-ext/src/prover";
 import { browserKey } from "../../wallet-ext/src/vault";
 import { alone, compiled, run, timed } from "../../webgpu-prover/run";
@@ -31,7 +31,7 @@ const externalRoots: ContactRoots = {
 };
 
 async function directory({ network, custody }: Extract<StartNaming, { network: unknown }>) {
-  const node = new Node(network.sequencer);
+  const node = new Node(await privateNodeUrl(network));
   let desk: Promise<Desk> | undefined;
   const load = () => desk ??= compiled(provers.names).then(alone).then(Desk.of).catch(e => { desk = undefined; throw e; });
   const names = new Names(load);

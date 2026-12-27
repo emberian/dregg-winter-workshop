@@ -140,7 +140,8 @@ impl Route {
         let dir = reserve(&self.credentials)?;
         let pass = |i| EpochPass::from_bytes(&fs::read(dir.join(format!("{i}.pass"))).map_err(reason)?).map_err(reason);
         let passes = [pass(1)?, pass(2)?, pass(3)?];
-        let count = if req.target.starts_with("/sync/vpir/") { 256 }
+        let count = if req.target.starts_with("/sync/vpir/") || req.target.starts_with("/sync/buckets/vpir/") { 256 }
+            else if req.target.starts_with("/sync/buckets/table/") || req.target.starts_with("/sync/tags/") { 4096 }
             else if req.target.starts_with("/sync/") || req.post { 64 } else { 4096 };
         let pending = ClientCircuit::build_pq_setup([1,2,3], &keys, 4, self.cohort, 0, count, Some(&passes)).map_err(reason)?;
         let sessions = pending.pay_sessions();

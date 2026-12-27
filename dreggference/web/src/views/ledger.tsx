@@ -15,6 +15,7 @@ import { Sent, acted } from "./explorer/parts";
 import { Participants, Vault } from "./explorer/vault";
 import { Chains, Envelopes } from "./explorer/records";
 import { NodePage, Offline } from "./node";
+import { TransportBadge } from "./transport";
 import { Provers } from "./producers";
 
 const PAGES = [
@@ -63,7 +64,7 @@ function NetworkList(p: { chain: Chain }) {
       case "sealed": return s.ticket_slabs ? some(ticketSlabs(s, false).length, "ticket slab") :
         s.sealed ? <>{s.sealed.threshold} of {s.sealed.seats} keys required</> : chain.state()?.window?.length ? some(chain.state()!.window.length, "private order") : "Unavailable";
       case "chains": return chain.runs().markets ? "Markets enabled" : "No markets";
-      case "node": return chain.link().is === "up" ? s.role : chain.link().is === "down" ? "Disconnected" : "Connecting…";
+      case "node": return chain.link().is === "up" ? <>{s.role} <TransportBadge chain={chain} /></> : chain.link().is === "down" ? "Disconnected" : "Connecting…";
     }
   };
   return <>

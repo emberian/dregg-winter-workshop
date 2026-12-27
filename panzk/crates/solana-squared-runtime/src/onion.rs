@@ -424,12 +424,20 @@ pub struct OnionClient {
     // Fixed by the network before the first request, never by the order.
     request_min: usize,
     compact: Option<compact::Route>,
+    sync_mirrors: Vec<String>,
     route: OnionRoute,
     anchor: Option<dsig_solana_wire::bridge_vault::Handoff>,
     slots: Option<slots::Pins>,
     ingress: WorkerPublicKey,
     egress: WorkerPublicKey,
     node: WorkerPublicKey,
+}
+
+fn env_sync_mirrors() -> Vec<String> {
+    std::env::var("SSQ_SYNC_MIRRORS")
+        .ok()
+        .map(|raw| raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
 }
 
 impl OnionClient {
@@ -441,7 +449,21 @@ impl OnionClient {
         if keys[0] == keys[1] || keys[0] == keys[2] || keys[1] == keys[2] {
             return Err("the relays and node need three different keys".into());
         }
-        Ok(OnionClient { request_min: LEAST_REQUEST, compact: compact::Route::load()?, ingress, egress, node, route, anchor: None, slots: None })
+        let compact = compact::Route::load()?;
+        let sync_mirrors = compact
+            .as_ref()
+            .filter(|r| !r.sync_mirrors.is_empty())
+            .map(|r| r.sync_mirrors.clone())
+            .unwrap_or_else(env_sync_mirrors);
+        Ok(OnionClient { request_min: LEAST_REQUEST, compact, sync_mirrors, ingress, egress, node, route, anchor: None, slots: None })
+    }
+
+    /// Pin local independent mirror gateway URLs onto this onion gateway (2-hop or 3-hop).
+    pub fn with_sync_mirrors(mut self, mirrors: Vec<String>) -> Self {
+        if !mirrors.is_empty() {
+            self.sync_mirrors = mirrors;
+        }
+        self
     }
 
     /// With a network file, the CLI gateway checks the read quorum locally too.
@@ -477,11 +499,20 @@ impl OnionClient {
                 slots.check(&anchor.instance, &v["ok"])?;
             }
         }
-        if status == 200 && !req.post && req.target == "/network" && let Some(route) = &self.compact {
+        if status == 200 && !req.post && req.target == "/network" {
             let mut v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
             if let Some(ok) = v.get_mut("ok").and_then(|v| v.as_object_mut()) {
+                // Never accept remote-supplied mirror URLs; only local gateway config may supply them.
                 ok.remove("syncMirrors");
-                if !route.sync_mirrors.is_empty() { ok.insert("syncMirrors".into(), serde_json::json!(route.sync_mirrors)); }
+                let mirrors = self
+                    .compact
+                    .as_ref()
+                    .filter(|r| !r.sync_mirrors.is_empty())
+                    .map(|r| &r.sync_mirrors)
+                    .unwrap_or(&self.sync_mirrors);
+                if !mirrors.is_empty() {
+                    ok.insert("syncMirrors".into(), serde_json::json!(mirrors));
+                }
             }
             return Ok((status, v.to_string().into_bytes()));
         }
@@ -668,11 +699,14 @@ async fn pass_on(client: Arc<OnionClient>, req: Request<Incoming>) -> hyper::Res
     let target = req.uri().path_and_query().map_or("/", |t| t.as_str()).to_string();
     // What this is, which the node cannot say.
     if target == "/relays" {
-        let path = if client.compact.is_some() {
-            serde_json::json!({"ok":{"relays":3,"worker":hex::encode(client.node.ek_hash())}})
-        } else {
-            serde_json::json!({"ok":{"relays":2}})
-        };
+        let hops = if client.compact.is_some() { 3 } else { 2 };
+        let path = serde_json::json!({
+            "ok": {
+                "relays": hops,
+                "healthy": true,
+                "worker": hex::encode(client.node.ek_hash()),
+            }
+        });
         return reply(StatusCode::OK, path.to_string().into_bytes(), true);
     }
     let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {

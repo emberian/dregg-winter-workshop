@@ -201,4 +201,240 @@ fn certified_read_and_renew_over_three_relays() {
     assert!(n.get("/state")["of"]["spent"].as_array().unwrap().contains(&json!(hex::encode(proof.nullifiers[0]))));
 }
 
+#[test]
+fn proof_settled_cohort_syncs_and_spends_via_split_key_fmd_vpir_and_two_hop_onion() {
+    use oblivious_naming::remote::notes::{
+        BUCKET_ROW_BYTES, bucket_snapshot, decode_buckets_from_rows, decode_tag_stream,
+    };
+    use panzk_zkvm::solana_squared::routed_nullifiers::ObliviousSync;
+    use panzk_zkvm::solana_squared::shielded_note::nullifiers_commitment_of_shown;
+    use solana_squared_node::onion::spawn_relay;
+
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
+    assert_eq!(n.status()["settled_by"], "proof");
+    let net_json = n.get("/network");
+    assert_eq!(net_json["relays"]["hops"], 2, "proof-settled cohort must advertise >= 2 relays in /network");
+    let env = PoolEnv::of(n.m()).unwrap().unwrap();
+    assert!(env.shielded.on_l1(), "vault must verify the shielded leg");
+
+    // Record every wire frame arriving at the node's onion door to assert zero cleartext leakage.
+    let door = &n.m().relays.as_ref().unwrap().door;
+    let door_addr: std::net::SocketAddr = door.addr.parse().unwrap();
+    let tap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tap_addr = tap_listener.local_addr().unwrap();
+    let observed_wires: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Default::default();
+    let wires_out = observed_wires.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        let header_len = 8 + dregg_onion::hornet::SETUP_CAPSULE_LEN + 4;
+        for mut from in tap_listener.incoming().flatten() {
+            let wires = wires_out.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; header_len];
+                if from.read_exact(&mut buf).is_err() { return; }
+                let len = u32::from_le_bytes(buf[header_len - 4..].try_into().unwrap()) as usize;
+                buf.resize(header_len + len, 0);
+                if from.read_exact(&mut buf[header_len..]).is_err() { return; }
+                wires.lock().unwrap().push(buf.clone());
+                let Ok(mut node) = std::net::TcpStream::connect(door_addr) else { return; };
+                if node.write_all(&buf).is_err() { return; }
+                let _ = std::io::copy(&mut node, &mut from);
+            });
+        }
+    });
+
+    // Spawn 2-hop ML-KEM/Decaf448 dregg-onion relays to the primary node through the tap.
+    let bind = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (k1, k2) = (WorkerKeypair::from_seed(&[0x91; 32]), WorkerKeypair::from_seed(&[0x92; 32]));
+    let (h1, h2) = (public_hex(&k1.public), public_hex(&k2.public));
+    let _egress = spawn_relay(k2, bind(), vec![tap_addr.to_string()], std::slice::from_ref(&h1)).unwrap();
+    let _ingress = spawn_relay(k1, bind(), vec![_egress.local_addr().to_string()], &[]).unwrap();
+    let primary_route = OnionRoute {
+        ingress_addr: _ingress.local_addr().to_string(),
+        ingress_key_hex: h1,
+        egress_addr: _egress.local_addr().to_string(),
+        egress_key_hex: h2,
+        node_addr: tap_addr.to_string(),
+        node_key_hex: door.key_hex.clone(),
+    };
+    let client = OnionClient::new(primary_route).unwrap();
+    let call = |path: &str, body: Vec<u8>| {
+        assert!(!path.starts_with("/light/notes") && !path.starts_with("/pool/buckets"), "cleartext sync path forbidden: {path}");
+        let (status, data) = client.call(&OnionRequest { post: !body.is_empty(), target: path.into(), body }).unwrap();
+        assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&data));
+        data
+    };
+
+    // Fund and shield a split-key FMD-tagged DRGPOOL5 note, settled by L1 proof.
+    let payer = user(52);
+    let from = account_of(&payer);
+    n.open_account(&payer);
+    n.deposit(&address_of(&from), 200_000_000);
+    let sk = [0x61; 32];
+    let fresh = || Wallet::from_seed(&[0x62; 32], &pool5_pk_prf(&sk));
+    let vault = n.vault();
+    let epoch = env.shielded.epoch(n.still().1);
+    let secret = || sync::schedule(&sk, &vault, epoch, &[3; 3]).unwrap();
+    let to = fresh().address(&fresh().index(&[21; 8]));
+    let address = sync::address(&to, &vault, epoch, &secret().public_key());
+    let amount = 80_000_000;
+    let fee = 5_000;
+    let (note, rec, ct) = sync::payment(&address, NATIVE, amount, &[6; 32]).unwrap();
+    let record = solana_squared_node::wire::ShieldedRecordWire {
+        commitment_hex: hex::encode(rec.cm), leaf_index: 0, ciphertext_hex: hex::encode(ct),
+        body_hex: hex::encode(rec.body), sealed_hex: None,
+    };
+    n.act(|slot| {
+        let account = n.shown(&from);
+        let tx = tx_of(&amm::shield_salt(&[note], account.nonce), &[], [from, env.notes].into_iter());
+        let msg = n.leg(&tx, &from, &account, &vk_of(&VkDesc::Signer(addr(&payer))), &COMMITMENT,
+            Moves::lamports(-((amount + fee) as i64)), account.nonce, slot);
+        MempoolAction::Shield {
+            from, from_new_commitment: COMMITMENT, fee, records: vec![record.clone()],
+            notes: vec![solana_squared_node::wire::PaidNote { asset: NATIVE, amount, owner_hex: hex::encode(note.owner_root), salt_hex: hex::encode(note.salt) }],
+            auth_hex: hex::encode(payer.sign(&wide(&msg)).to_bytes()), signer_pubkey_hex: Some(hex::encode(addr(&payer))),
+        }
+    });
+    n.settled_root();
+
+    // Sync strictly via 2-hop onion: /state, /sync/root, compact /sync/tags/<epoch>, independent 2-hop FMD mirrors,
+    // active 4-probe vPIR notes (/sync/vpir/<epoch>), and active 4-probe vPIR nullifier buckets (/sync/buckets/*).
+    let state: Value = serde_json::from_slice(&call("/state", vec![])).unwrap();
+    let state = &state["ok"];
+    let of = &state["of"];
+    let digest = |v: &Value| <[u8; 32]>::try_from(unhex(v)).unwrap();
+    let leaves: Vec<_> = of["leaves"].as_array().unwrap().iter().map(digest).collect();
+    let spent: Vec<_> = of["spent"].as_array().unwrap().iter().map(digest).collect();
+    let entries = of["records"].as_array().unwrap().iter().map(|v| {
+        sync::Entry::new(&digest(&v["commitment"]), num(&v["leafIndex"]), &unhex(&v["ciphertext"]),
+            &unhex(&v["body"]).try_into().unwrap(), None).unwrap()
+    }).collect::<Vec<_>>();
+    let root_resp: Value = serde_json::from_slice(&call("/sync/root", vec![])).unwrap();
+    let cert = &root_resp["ok"];
+    let pin = sync::snapshot(&vault, epoch, num(&state["batches"]), &leaves, &spent, &entries);
+    assert_eq!(digest(&cert["pin"]), pin);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert_eq!(light::note_archive(&n.m().handoff().unwrap().to_bytes(), now, &unhex(&cert["certificate"]),
+        |minute| sync::witness(&pin, minute)), Some(vault));
+
+    // Verify compact FMD tag stream (`/sync/tags/<epoch>`) binds cleanly to `pin` without full ML-KEM bodies.
+    let tag_bytes = call(&format!("/sync/tags/{epoch}"), vec![]);
+    let tag_stream = decode_tag_stream(&tag_bytes).expect("valid compact FMD tag stream");
+    assert_eq!((tag_stream.vault, tag_stream.epoch, tag_stream.pin, tag_stream.entries.len()), (vault, epoch, pin, entries.len()));
+
+    // Query 3 independent FMD mirrors, each over its own 2-hop dregg-onion circuit with ONLY its own 75 B subkey!
+    let replies: Vec<Vec<u8>> = secret().detection_keys().iter().enumerate().map(|(i, k)| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let seed = [0xa0 + i as u8; 32];
+        let worker_key = public_hex(&WorkerKeypair::from_seed(&seed).public);
+        let cap = dir.join("capability");
+        fs::write(&cap, [&epoch.to_le_bytes()[..], &k.to_bytes()[..]].concat()).unwrap();
+        let worker = dir.join("worker.key");
+        fs::write(&worker, seed).unwrap();
+        let (http_sock, onion_sock) = (bind(), bind());
+        let state_url = format!("http://{}/state", http_sock.local_addr().unwrap());
+        let onion_addr = onion_sock.local_addr().unwrap().to_string();
+        let cfg_path = dir.join("mirror.toml");
+        RoleConfig {
+            bind_addr: http_sock.local_addr().unwrap().to_string(),
+            wal_dir: dir.join("wal"),
+            onion_bind_addr: Some(onion_addr.clone()),
+            onion_key_file: Some(worker),
+            relayer: None,
+            ..RoleConfig::load(n.of.dir.join("light-client.toml")).unwrap()
+        }.save(&cfg_path).unwrap();
+        drop((http_sock, onion_sock));
+        let mut child = Hops(vec![Command::new(env!("CARGO_BIN_EXE_solana-squared"))
+            .env("SSQ_FMD_CAPABILITY", cap).args(["node", "--config"]).arg(cfg_path).spawn().unwrap()]);
+        until("2-hop FMD mirror at tip", || {
+            assert!(child.0[0].try_wait().unwrap().is_none(), "mirror exited");
+            let st: Value = serde_json::from_reader(ureq::get(&state_url).call().ok()?.into_reader()).ok()?;
+            (num(&st["ok"]["batches"]) == num(&state["batches"])).then_some(())
+        });
+        let (rk1, rk2) = (WorkerKeypair::from_seed(&[0xb0 + i as u8; 32]), WorkerKeypair::from_seed(&[0xc0 + i as u8; 32]));
+        let (rh1, rh2) = (public_hex(&rk1.public), public_hex(&rk2.public));
+        let _re = spawn_relay(rk2, bind(), vec![onion_addr.clone()], std::slice::from_ref(&rh1)).unwrap();
+        let _ri = spawn_relay(rk1, bind(), vec![_re.local_addr().to_string()], &[]).unwrap();
+        let mc = OnionClient::new(OnionRoute {
+            ingress_addr: _ri.local_addr().to_string(),
+            ingress_key_hex: rh1,
+            egress_addr: _re.local_addr().to_string(),
+            egress_key_hex: rh2,
+            node_addr: onion_addr,
+            node_key_hex: worker_key,
+        }).unwrap();
+        assert_ne!(mc.call(&OnionRequest { post: false, target: format!("/sync/fmd/{}/{epoch}", (i + 1) % 3), body: vec![] }).unwrap().0, 200);
+        let (st, bits) = mc.call(&OnionRequest { post: false, target: format!("/sync/fmd/{i}/{epoch}"), body: vec![] }).unwrap();
+        assert_eq!(st, 200);
+        bits
+    }).collect();
+
+    let selected = sync::candidates(&secret(), pin, &vault, epoch, &entries, &replies.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
+    assert_eq!(selected.len(), 1);
+    let rows: Vec<_> = entries.into_iter().map(|e| e.row).collect();
+    let picks: [usize; READS] = std::array::from_fn(|i| selected.get(i).copied().unwrap_or(0));
+    let (wire, read) = NoteRead::ask(&pin, &rows, &picks, &[41; 32]).unwrap();
+    let reply = call(&format!("/sync/vpir/{epoch}"), wire);
+    let row = &read.finish(&reply).unwrap()[0];
+    let cm = row[..32].try_into().unwrap();
+    let at = u64::from_le_bytes(row[32..40].try_into().unwrap()) as u32;
+    let end = 40 + dsig_realcrypto::mlkem_diversified::CT_BYTES;
+    let record = NoteRecord { cm, kem: Box::new(row[40..end].try_into().unwrap()), body: row[end..end + 40].try_into().unwrap() };
+    let owned = record.open(&fresh(), &sk).unwrap();
+    assert_eq!(owned.note.amount, amount);
+
+    // Retrieve nullifier buckets via active 4-probe vPIR (`/sync/buckets/*`) and verify with ObliviousSync!
+    let broot: Value = serde_json::from_slice(&call("/sync/buckets/root", vec![])).unwrap();
+    let broot = &broot["ok"];
+    let first_epoch = num(&broot["first_epoch"]);
+    let b_epoch = num(&broot["epoch"]);
+    let b_seq = num(&broot["seq"]);
+    let b_pin = digest(&broot["pin"]);
+    let notes_bytes = unhex(&broot["notes_hex"]);
+    let table_bytes = call(&format!("/sync/buckets/table/{b_epoch}"), vec![]);
+    assert_eq!(table_bytes.len() % BUCKET_ROW_BYTES, 0);
+    let bucket_rows: Vec<Vec<u8>> = table_bytes.chunks_exact(BUCKET_ROW_BYTES).map(<[u8]>::to_vec).collect();
+    assert_eq!(bucket_snapshot(&vault, first_epoch, b_epoch, b_seq, &notes_bytes, &bucket_rows), b_pin);
+    let bpicks: [usize; READS] = std::array::from_fn(|i| if i < bucket_rows.len() { i } else { 0 });
+    let (bwire, bread) = NoteRead::ask(&b_pin, &bucket_rows, &bpicks, &[43; 32]).unwrap();
+    let breply = call(&format!("/sync/buckets/vpir/{b_epoch}"), bwire);
+    let bdecoded = bread.finish(&breply).unwrap();
+    let brefs: Vec<&[u8]> = bdecoded[..bucket_rows.len()].iter().map(Vec::as_slice).collect();
+    let buckets = decode_buckets_from_rows(first_epoch, b_epoch, &brefs).expect("canonical vPIR buckets");
+    let acct_cm_bytes = unhex(&broot["account"]["commitment_hex"]);
+    let acct_words = panzk_zkvm::solana_squared::shielded_note::words(acct_cm_bytes.first_chunk::<32>().unwrap());
+    let nf_state = nullifiers_commitment_of_shown(&notes_bytes, &acct_words).expect("certified bucket root");
+    let mut oblivious = ObliviousSync::starting(amm::LADDER, first_epoch);
+    oblivious.absorb(&buckets, &nf_state).expect("ObliviousSync verifies vPIR buckets");
+    let scope = amm::scope(&n.inst, &env.notes);
+    let nf0 = dreggference_wire::pool5::pool5_nullifier(&sk, &cm, u64::from(at), &scope);
+    assert!(oblivious.has_history_for_key(&nf0), "note must be unspent in verified vPIR nullifier ladder");
+
+    // Prove and spend (`/renew`) through the 2-hop onion gateway and wait for L1 proof settlement.
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    for leaf in leaves { tree.insert(leaf).unwrap(); }
+    let (next, kept) = amm::pay_to(&to, NATIVE, amount, &[45; 32]).unwrap();
+    let made = renew_notes(&owned, amount, (next.owner_root, next.salt), (next.owner_root, [74; 24])).unwrap();
+    let proof = Spending::new(scope, renew_binding(&scope), &owned, at, &tree, made, 0).unwrap()
+        .prove_for(n.m().bin_profile(), [46; 32], env.shielded.on_l1()).unwrap();
+    let request = json!({"spend": hex::encode(proof.to_bytes()), "kept": record_json(&kept)});
+    let before = n.settled_root();
+    let renew_resp: Value = serde_json::from_slice(&call("/renew", serde_json::to_vec(&request).unwrap())).unwrap();
+    assert_eq!(renew_resp["ok"]["commitment"], hex::encode(next.commitment()));
+    assert_ne!(n.settled_root(), before);
+    assert!(n.get("/state")["of"]["spent"].as_array().unwrap().contains(&json!(hex::encode(proof.nullifiers[0]))));
+
+    // Assert every wire frame seen by the egress tap was encrypted & padded (zero plaintext keywords).
+    let seen = observed_wires.lock().unwrap();
+    assert!(seen.len() >= 8, "expected all sync + vPIR + spend calls to traverse 2-hop onion, got {}", seen.len());
+    let cm_hex = hex::encode(cm);
+    let nf_hex = hex::encode(proof.nullifiers[0]);
+    for wire in seen.iter() {
+        for forbidden in [b"/renew".as_slice(), b"/sync/vpir", b"/sync/buckets", b"/light/notes", b"/pool/buckets", cm_hex.as_bytes(), nf_hex.as_bytes()] {
+            assert!(!wire.windows(forbidden.len()).any(|w| w == forbidden), "plaintext leaked across egress relay");
+        }
+    }
+}
+
 fn record_json(r: &NoteRecord) -> Value { super::record(r) }

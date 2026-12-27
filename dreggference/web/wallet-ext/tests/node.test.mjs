@@ -249,6 +249,32 @@ test("what the front turns away for now has not run, and what the node may have 
     assert.ok(unconfirmed(await said(status, error)), status + " " + error);
 });
 
+test("readNetwork validates advertised relays and loopback onionGateway strictly", () => {
+  const h = n => "11".repeat(n), base = {
+    name: "n", rpc: "https://rpc.example", sequencer: "https://node.example",
+    bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156),
+    solana: null, programs: [], sealers: null, tickets: null, oneTime: true, notes: true,
+  };
+  const relays = {
+    hops: 2,
+    first: { seat: 1, addr: "r1.example:7001", key: h(64) },
+    second: { seat: 2, addr: "r2.example:7002", key: h(64) },
+    door: { addr: "door.example:7003", key: h(64) },
+  };
+  const ok = readNetwork({ ...base, relays, onionGateway: "http://127.0.0.1:18990" });
+  assert.deepEqual(ok.relays, relays);
+  assert.equal(ok.onionGateway, "http://127.0.0.1:18990");
+  assert.equal(readNetwork({ ...base, relays: null }).relays, null);
+  for (const bad of [
+    { onionGateway: "https://remote.example" },
+    { relays: { ...relays, hops: 1 } },
+    { relays: { ...relays, gateway: "https://remote.example" } },
+    { relays: { ...relays, first: { seat: -1, addr: "a:1", key: h(64) } } },
+  ]) {
+    assert.throws(() => readNetwork({ ...base, ...bad }), JSON.stringify(bad));
+  }
+});
+
 test("directory jobs use the same reader after a blind exchange and tolerate a transferred prover job", async () => {
   const committee = "55".repeat(50), keys = new Map();
   const storage = { get: async k => keys.get(k), set: async (k, v) => { keys.set(k, v); } };

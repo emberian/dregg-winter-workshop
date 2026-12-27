@@ -235,9 +235,20 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             let want = http(&direct, target, body);
             assert_eq!(through(&wallet, target, body).unwrap(), want, "{target}");
             assert_eq!(http(&local, target, body), want, "{target} by the gateway");
+            if target == "/network" {
+                assert_eq!(want.1["ok"]["relays"]["hops"], 2);
+                assert!(want.1["ok"]["relays"]["first"]["key"].as_str().is_some());
+                assert!(want.1["ok"]["relays"]["second"]["key"].as_str().is_some());
+                assert!(want.1["ok"]["relays"]["door"]["key"].as_str().is_some());
+            }
         }
         // What only the gateway says, and only the node behind relays does: there is no Solana here, and the node asked for it.
-        assert_eq!((http(&local, "/relays", None), http(&direct, "/relays", None).0), ((200, json!({ "ok": { "relays": 2 } })), 404));
+        let (relays_status, relays_body) = http(&local, "/relays", None);
+        assert_eq!(relays_status, 200);
+        assert_eq!(relays_body["ok"]["relays"], 2);
+        assert_eq!(relays_body["ok"]["healthy"], true);
+        assert!(relays_body["ok"]["worker"].as_str().is_some_and(|w| w.len() == 64 && w.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert_eq!(http(&direct, "/relays", None).0, 404);
         let balance = json!({ "method": "getBalance", "params": ["11111111111111111111111111111111"] });
         assert_eq!(http(&direct, "/solana", Some(&balance)).0, 404);
         let (status, said) = http(&local, "/solana", Some(&balance));

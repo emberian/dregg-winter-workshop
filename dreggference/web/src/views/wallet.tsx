@@ -15,6 +15,7 @@ import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Waits, Who, addressed } from "./names";
 import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
 import { Discovery } from "./cash";
+import { TransportBadge, TransportNote } from "./transport";
 import { TradeCash } from "./trade_cash";
 import { Crossing } from "./crossing";
 import { priceOf } from "./ranges";
@@ -114,7 +115,8 @@ function Holdings(p: Personal & { me: Me }) {
   });
   return <div class="columns">
     <div class="stack wide">
-      <Panel title={chain.network()?.name ?? "Balances"} side={<a href="#/you/pay">Send or request SOL</a>}>
+      <Panel title={chain.network()?.name ?? "Balances"} side={<span class="actions"><TransportBadge chain={chain} /><a href="#/you/pay">Send or request SOL</a></span>}>
+        <TransportNote chain={chain} />
         <h3>Public account</h3>
         <Switch fallback={<Show when={!session.registering()}><p class="empty">No public account yet. <a href="#/you/pay">Open an account</a></p></Show>}>
           <Match when={bad(session.view()?.account)}>{e => <p class="outcome" role="alert" data-is="failed">

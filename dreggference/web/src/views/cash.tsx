@@ -16,6 +16,7 @@ import { flowLimit, flowLot, flowQuote, lotSize } from "../flow-order";
 import { recordQuoteMs } from "../lens";
 import { quoteConstantProductLocal } from "../quoting";
 import { Choice, Copy, CopyButton, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
+import { TransportBadge, transportSummary } from "./transport";
 
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
@@ -323,16 +324,19 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
 
 export function Discovery(p: { chain: Chain; session: Session }) {
   const history = () => p.chain.state()?.of;
-  const mirrors = () => (p.chain.network() as { syncMirrors?: string[] } | undefined)?.syncMirrors?.length;
+  const mirrors = () => p.chain.network()?.syncMirrors?.length;
+  const tx = () => p.chain.transport();
+  const info = () => transportSummary(p.chain);
   return <details class="settings">
     <summary>Note discovery, {bad(p.session.view()?.batch) ? "Verification failed" : !p.session.showing() ? "Hidden" :
-      history()?.recordsWhole === false ? "Partial history" : mirrors() ? "Split-key sync" : "Local scan"}</summary>
+      history()?.recordsWhole === false ? "Partial history" : mirrors() ? "Split-key FMD + vPIR" : tx()?.mode === "onion" ? "Onion + vPIR buckets" : "Local scan"}</summary>
     <Facts of={[
       ["Shielded pool", "DRGPOOL5"],
+      ["Transport", <TransportBadge chain={p.chain} />, info().tone],
       ["Payment records", history() ? String(history()!.records.length) : "Unavailable"],
-      ["Discovery", mirrors() ? `${mirrors()} mirrors · 16 private reads` : "On this device"],
+      ["Discovery", mirrors() ? `${mirrors()} FMD mirrors · 16 active vPIR reads` : tx()?.mode === "onion" ? "vPIR nullifier buckets over onion" : "On this device"],
     ]} />
-    <p class="fine">{mirrors() ? "Your wallet checks the signed payment history, compares mirror results and verifies encrypted replies before opening notes. The first sync downloads the encrypted archive." : "This browser checks payment records locally. The node sees when you sync."} <a href="#/docs/privacy">What stays private</a></p>
+    <p class="fine">{mirrors() ? "Your wallet distributes split-key FMD subkeys across independent mirrors, verifies active 4-probe vPIR note and nullifier-bucket replies before decrypting, and routes private traffic through dregg-onion." : info().detail} <a href="#/docs/privacy">What stays private</a></p>
   </details>;
 }
 
