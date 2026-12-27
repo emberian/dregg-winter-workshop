@@ -177,7 +177,7 @@ impl Net {
             Some(p) => o.signed_limited_digest(&self.member.inst, &k, self.nonce(&k), p),
             None => o.signed_digest(&self.member.inst, &k, self.nonce(&k)),
         };
-        MarketAct::Order { venue, owner_key: k, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee: 500, until, signature_hex: u.sign(&d) }
+        MarketAct::Order { venue, owner_key: k, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee: 500, until, once: None, signature_hex: u.sign(&d) }
     }
 
     fn own_book(&self, u: &User) -> Root {
@@ -190,7 +190,7 @@ impl Net {
         let (k, until) = (u.at(0), self.slot());
         let q = MakerOrder { book: wide(&book), asset: self.e().asset, maker: 1, quote: Quote { slot: 0, ask, price, qty }, fee: 500, until };
         let d = q.signed_digest(&self.member.inst, &k, self.nonce(&k));
-        MarketAct::Quote { book, owner_key: k, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee: 500, until, signature_hex: u.sign(&d) }
+        MarketAct::Quote { book, owner_key: k, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee: 500, until, once: None, signature_hex: u.sign(&d) }
     }
 
     fn basket(&self, u: &User, sell: bool, basket: [u8; 2], limit: u64, lots: u64) -> MarketAct {

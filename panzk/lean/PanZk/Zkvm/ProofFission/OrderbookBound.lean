@@ -8,7 +8,9 @@ import PanZk.Zkvm.SolanaSquaredBook.ClosedStep
 A personal listing has one maker, whose full account address is hashed with
 both roots. A taker can trade with it, but a quote, including a cancellation
 or collection, requires the maker as the other account in this transaction.
-The transaction has no exits. Its salt commits to the order and answer.
+The transaction has no exits. Its salt commits to the order, the answer and
+a per-act word `once` (cell 53, first word), so equal trades or reposted
+offers under distinct `once` values produce distinct transaction digests.
 The step book checks the other account's leg and conservation. The closing
 checks the instance, slot, nonce, transaction and market against the claim.
 
@@ -38,6 +40,7 @@ def program : SemM (W .u64) := do
   let x ← readD (← constW 48#64)
   let y ← readD (← constW 50#64)
   let time ← consReadW (← constW 52#64).toConsPtr
+  let once ← consReadW (← constW 53#64).toConsPtr
   sameD (← hashD owner before) (dwAt 2)
   let two ← bit0W (← shrW x.a 1)
   requireW two
@@ -55,7 +58,8 @@ def program : SemM (W .u64) := do
   let c ← consReadW b.2.toConsPtr
   let d ← consReadW c.2.toConsPtr
   sameD ⟨a.1, b.1, c.1, d.1⟩ salt
-  let tx ← chainM z [← hashD salt z, market, actor]
+  let uniq ← hashD salt ⟨once.1, zero, zero, zero⟩
+  let tx ← chainM z [← hashD uniq z, market, actor]
   let post ← allocD (← hashD owner after)
   let c16 ← consAllocW inst.d zero
   let c15 ← consAllocW inst.c c16.fromConsPtr
@@ -90,17 +94,18 @@ def stateBook : ByteArray := encodeStateBook book abi
 def bookDigest : List UInt8 :=
   Dsig.Emit.turboShake256List stateBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
 
-def txBlocks (H : Comp) (market actor : Dg) (k : Slip) : List Dg :=
-  [H (chain H k.blocks) Dg.zero, market, actor]
+def txBlocks (H : Comp) (market actor : Dg) (k : Slip) (once : Word) : List Dg :=
+  [H (H (chain H k.blocks) ⟨once, 0#64, 0#64, 0#64⟩) Dg.zero, market, actor]
 
 def Said (H : Comp) (Q : Asked) (pre t post : Dg) (outs : List Word) : Prop :=
-  ∃ (owner market actor inst before after : Dg) (k : Slip) (nonce slot count d0 d1 : Word),
+  ∃ (owner market actor inst before after : Dg) (k : Slip) (nonce slot once count d0 d1 : Word),
     pre = H owner before ∧ Q owner before ∧ post = H owner after ∧ Q owner after ∧
     k.two = true ∧ (isQuote k.x.a = true → owner = actor) ∧
-    ChainIn H Q Dg.zero k.blocks ∧ Q (chain H k.blocks) Dg.zero ∧
-    ChainIn H Q Dg.zero (txBlocks H market actor k) ∧
+    ChainIn H Q Dg.zero k.blocks ∧ Q (chain H k.blocks) ⟨once, 0#64, 0#64, 0#64⟩ ∧
+    Q (H (chain H k.blocks) ⟨once, 0#64, 0#64, 0#64⟩) Dg.zero ∧
+    ChainIn H Q Dg.zero (txBlocks H market actor k once) ∧
     Accepted H Q before t after (count :: d0 :: d1 :: (chain H k.blocks).words) ∧
-    outs = count :: d0 :: d1 :: ((chain H (txBlocks H market actor k)).words ++
+    outs = count :: d0 :: d1 :: ((chain H (txBlocks H market actor k once)).words ++
       (nonce :: slot :: (market.words ++ inst.words)))
 
 def contracts (H : Comp) (Q : Asked) : BookContracts book :=
@@ -116,7 +121,7 @@ private theorem old_region (hs : IsComp H Q sponge) {s : SemSrc} (m : s ∈ lobF
     (ne : s.regionId ≠ 4) (calls : s.ops.all (callsOf (· == 74)) = true) :
     RegionSatisfiesContract book sponge (contracts H Q) s := by
   intro mem a b fuel cs rs hc st log
-  rw [contracts, if_neg ne]
+  rw [contracts, ite_eq_right ne]
   apply lobFissionBook_regions hs s m mem a b fuel cs rs hc st
   intro qr h
   refine ⟨(log qr h).1, fun c e ok => ?_⟩
@@ -165,6 +170,8 @@ theorem personal_region (hs : IsComp H Q sponge) : RegionSatisfiesContract book 
   bfrag readD_bwp (by wlt) with y vy
   bstep p7 f7
   bstep time ti
+  bstep p8 f8
+  bstep once ho
   bfrag hashD_bwp hs (by dlt) (by dlt) with pre rp
   refine (sameD_bwp (by dlt) (by dlt)).step ?_
   intro _ _ _ _ ⟨_, eqp⟩
@@ -198,6 +205,7 @@ theorem personal_region (hs : IsComp H Q sponge) : RegionSatisfiesContract book 
   bstep d hd
   refine (sameD_bwp (by dlt) (by dlt)).step ?_
   intro _ _ _ _ ⟨_, eqs⟩
+  bfrag hashD_bwp hs (by dlt) (by dlt) with uniq uniqH
   bfrag hashD_bwp hs (by dlt) (by dlt) with salted saltedH
   refine (chainM_bwp hs _ (by dlt) ?_).step ?_
   · intro w hw
@@ -241,8 +249,10 @@ theorem personal_region (hs : IsComp H Q sponge) : RegionSatisfiesContract book 
   have blocks : k.blocks = [x.v V, y.v V] := by rw [Slip.blocks, kt]; rfl
   have digest : salt.v V = chain H k.blocks := by rw [blocks]; exact saltH.1
   have inside : ChainIn H Q Dg.zero k.blocks := by rw [blocks]; exact ⟨firstH.2, saltH.2, trivial⟩
+  have vo1 : DW.v V ⟨once.1, zero, zero, zero⟩ = ⟨V once.1.id, 0#64, 0#64, 0#64⟩ := by simp [DW.v, h0]
+  rw [digest, vo1] at uniqH
+  rw [uniqH.1] at saltedH
   have txH := hh rfl
-  rw [digest] at saltedH
   simp only [List.map_cons, List.map_nil, z, saltedH.1] at txH
   have st := unpack batch
   simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, ← eh.1, ← eh.2,
@@ -250,11 +260,11 @@ theorem personal_region (hs : IsComp H Q sponge) : RegionSatisfiesContract book 
   rw [← ea] at st
   have matchSalt := (eqs rfl).trans digest
   refine .pure fun _ _ _ => ⟨hcs, owner.v V, market.v V, actor.v V, inst.v V, before.v V, after.v V, k,
-    V time.1.id, V time.2.id, V count.1.id, V d0.1.id, V d1.1.id, (eqp rfl).symm.trans rp.1, rp.2, ?_, rpost.2,
-    kt, auth, inside, saltedH.2, txH.2, ?_, ?_⟩
+    V time.1.id, V time.2.id, V once.1.id, V count.1.id, V d0.1.id, V d1.1.id, (eqp rfl).symm.trans rp.1, rp.2, ?_, rpost.2,
+    kt, auth, inside, uniqH.2, saltedH.2, txH.2, ?_, ?_⟩
   · rw [kr]; exact rootEq.trans rpost.1
   · rw [← matchSalt]; exact st
-  · rw [kr, ← show tx.v V = chain H (txBlocks H (market.v V) (actor.v V) k) from txH.1]
+  · rw [kr, ← show tx.v V = chain H (txBlocks H (market.v V) (actor.v V) k (V once.1.id)) from txH.1]
     simp only [List.range, List.range.loop, List.map_cons, List.map_nil, spineWord, spinePtr, k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15, k16]
     rfl
 
@@ -282,21 +292,21 @@ every maker operation, including a zero-quantity withdrawal. -/
 theorem single_fill (nb : ¬ Broken H Q) {owner t post : Dg} {b : Orderbook} {outs : List Word}
     (okb : b.Ok) (named : Named b) (opened : ChainIn H Q Dg.zero (ownBlocks b))
     (made : Q owner (chain H (ownBlocks b))) (h : Said H Q (H owner (chain H (ownBlocks b))) t post outs) :
-    ∃ (market actor inst after : Dg) (k : Slip) (nonce slot d0 d1 : Word) (q : Orderbook) (ht : (termsOf t).Ok),
+    ∃ (market actor inst after : Dg) (k : Slip) (nonce slot once d0 d1 : Word) (q : Orderbook) (ht : (termsOf t).Ok),
       (isQuote k.x.a = true → owner = actor) ∧ q.Ok ∧ post = H owner after ∧ wide after = commitOf H q ∧
       (lob (termsOf t) ht).runs b [opOf k] = (q, [(opOf k, answerOf k)]) ∧
       (∀ asset, legMoves asset d0 d1 = movesTo asset b.reserves q.reserves) ∧
-      outs = 1#64 :: d0 :: d1 :: ((chain H (txBlocks H market actor k)).words ++
+      outs = 1#64 :: d0 :: d1 :: ((chain H (txBlocks H market actor k once)).words ++
         (nonce :: slot :: (market.words ++ inst.words))) := by
-  obtain ⟨owner', market, actor, inst, before, after, k, nonce, slot, count, d0, d1,
-    pre, used, p, _, two, auth, hashed, _, _, accepted, output⟩ := h
+  obtain ⟨owner', market, actor, inst, before, after, k, nonce, slot, once, count, d0, d1,
+    pre, used, p, _, two, auth, hashed, _, _, _, accepted, output⟩ := h
   obtain ⟨rfl, rfl⟩ := block_inj nb made used pre
   have canon : ∀ x ∈ [k], x.Canon := by simp [Slip.Canon, two]
   have single : flat [k] = k.blocks := by simp [flat]
   rw [← single] at hashed accepted
   obtain ⟨q, ht, okq, afterEq, n, runs, gain⟩ := lob_batch_fills nb okb named opened canon hashed accepted
   rw [n] at output
-  exact ⟨market, actor, inst, after, k, nonce, slot, d0, d1, q, ht, auth, okq, p, afterEq, runs, gain, output⟩
+  exact ⟨market, actor, inst, after, k, nonce, slot, once, d0, d1, q, ht, auth, okq, p, afterEq, runs, gain, output⟩
 
 #assert_std_axioms personal_region anchors regions semantics single_fill
 

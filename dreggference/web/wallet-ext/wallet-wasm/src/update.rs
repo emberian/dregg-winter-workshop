@@ -545,53 +545,40 @@ impl Update {
         } else {
             None
         };
-        if let What::Listing { market, asset, slip } = &self.what {
+        if matches!(&self.what, What::Listing { .. } | What::Order { .. }) {
             let mine = next.as_ref().unwrap_or(now);
-            let tx = if let Some(nonce) = plan_leg {
-                let [a, b, c, d, e, f, g, h] = slip.map(|v| v.0);
-                let salt = chain(&[[a, b, c, d], [e, f, g, h]]);
-                let at = short(&here);
-                let tx = step::tx_of(&salt, &[], &[short(&market.0), at]);
-                let [cash, tokens] = listing(slip)?;
-                let state = short(&self.commitment.0);
-                let delta = [(cash - self.fee.0 as i64) as u64, asset.0, tokens as u64, 0];
-                let digest = chain(&[tx, at, state, delta, state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
-                let s = mine.sign(nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
-                if !step::sig_ok(&mine.vk(), nonce, &digest, &s) {
-                    return Err("The signature does not verify. Nothing was signed.".into());
-                }
-                auth.push(Bytes(s.to_bytes()));
-                uses.push(Use { account: Hex(here), nonce: Num(nonce), digest: Hex(bytes(&digest)) });
-                tx
-            } else { [0; 4] };
-            return Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(here), to: Some(*market), until: self.until, paid: None, returned: None });
-        }
-        if let What::Order { market, asset, sell, amount, least, limit } = &self.what {
-            let mine = next.as_ref().unwrap_or(now);
-            let tx = if let Some(nonce) = plan_leg {
-                // `panzk_zkvm::solana_squared::step::orders::Order::said` (Lean `Filled.blocks`).
-                let how = u64::from(*sell) | (u64::from(limit.is_some()) << 1);
-                let mut digest = chain(&[
-                    inst,
-                    short(&here),
-                    short(&market.0),
-                    [asset.0, how, amount.0, least.0],
-                    [self.fee.0, self.until.0, nonce, 20],
-                ]);
-                if let Some([lo, hi]) = limit {
-                    digest = dsig_solana_wire::ledger_run::compress(&digest, &[lo.0, hi.0, 0, 0]);
-                }
-                let s = mine.sign(nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
-                if !step::sig_ok(&mine.vk(), nonce, &digest, &s) {
-                    return Err("The signature does not verify. Nothing was signed.".into());
-                }
-                auth.push(Bytes(s.to_bytes()));
-                uses.push(Use { account: Hex(here), nonce: Num(nonce), digest: Hex(bytes(&digest)) });
-                digest
-            } else {
-                [0; 4]
+            let (market, tx) = match &self.what {
+                What::Listing { market, asset, slip } => (*market, if let Some(nonce) = plan_leg {
+                    let [a, b, c, d, e, f, g, h] = slip.map(|v| v.0);
+                    let salt = chain(&[[a, b, c, d], [e, f, g, h], [nonce, 0, 0, 0]]);
+                    let at = short(&here);
+                    let tx = step::tx_of(&salt, &[], &[short(&market.0), at]);
+                    let [cash, tokens] = listing(slip)?;
+                    let state = short(&self.commitment.0);
+                    let delta = [(cash - self.fee.0 as i64) as u64, asset.0, tokens as u64, 0];
+                    let digest = chain(&[tx, at, state, delta, state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
+                    push_sig(mine, here, nonce, &digest, None, &mut auth, &mut uses)?;
+                    tx
+                } else { [0; 4] }),
+                What::Order { market, asset, sell, amount, least, limit } => (*market, if let Some(nonce) = plan_leg {
+                    // `panzk_zkvm::solana_squared::step::orders::Order::said` (Lean `Filled.blocks`).
+                    let how = u64::from(*sell) | (u64::from(limit.is_some()) << 1);
+                    let mut digest = chain(&[
+                        inst,
+                        short(&here),
+                        short(&market.0),
+                        [asset.0, how, amount.0, least.0],
+                        [self.fee.0, self.until.0, nonce, 20],
+                    ]);
+                    if let Some([lo, hi]) = limit {
+                        digest = dsig_solana_wire::ledger_run::compress(&digest, &[lo.0, hi.0, 0, 0]);
+                    }
+                    push_sig(mine, here, nonce, &digest, None, &mut auth, &mut uses)?;
+                    digest
+                } else { [0; 4] }),
+                _ => unreachable!(),
             };
-            return Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(here), to: Some(*market), until: self.until, paid: None, returned: None });
+            return Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(here), to: Some(market), until: self.until, paid: None, returned: None });
         }
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
@@ -662,13 +649,27 @@ impl Update {
         let tx = step::tx_of(&salt, &exits, &keys);
         for g in &legs {
             let digest = chain(&[tx, short(&g.address), g.state, [g.moves as u64, token_moves.0, token_moves.1, 0], g.state, g.keys.vk(), inst, [1, g.nonce, self.until.0, 0]]);
-            let s = g.keys.sign(g.nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
-            if !step::sig_ok(&g.keys.vk(), g.nonce, &digest, &s) {
-                return Err("The signature does not verify. Nothing was signed.".into());
-            }
-            auth.push(Bytes(s.to_bytes_until(self.until.0)));
-            uses.push(Use { account: Hex(g.address), nonce: Num(g.nonce), digest: Hex(bytes(&digest)) });
+            push_sig(g.keys, g.address, g.nonce, &digest, Some(self.until.0), &mut auth, &mut uses)?;
         }
         Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(legs[0].address), to: legs.get(1).map(|g| Hex(g.address)), until: self.until, paid, returned })
     }
+}
+
+#[inline(never)]
+fn push_sig(
+    keys: &Keys,
+    account: [u8; 32],
+    nonce: u64,
+    digest: &Root,
+    until: Option<u64>,
+    auth: &mut Vec<Bytes>,
+    uses: &mut Vec<Use>,
+) -> Result<(), String> {
+    let s = keys.sign(nonce, digest).ok_or("The account is under another key than the wallet was told.")?;
+    if !step::sig_ok(&keys.vk(), nonce, digest, &s) {
+        return Err("The signature does not verify. Nothing was signed.".into());
+    }
+    auth.push(Bytes(match until { Some(u) => s.to_bytes_until(u), None => s.to_bytes() }));
+    uses.push(Use { account: Hex(account), nonce: Num(nonce), digest: Hex(bytes(digest)) });
+    Ok(())
 }

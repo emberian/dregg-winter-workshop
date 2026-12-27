@@ -165,7 +165,7 @@ fn an_order_that_nobody_could_show_l1_is_refused_by_itself() {
     let forged = MempoolAction::FissionOrder { owner_key, signer_pubkey_hex: String::new(), sell, amount, least: 2, fee, until, signature_hex };
     let signer = hex::encode(s.house.verifying_key().to_bytes());
     let signed = MempoolAction::FissionOrder { owner_key: s.at[1], signer_pubkey_hex: signer.clone(), sell: false, amount: SOL, least: 1, fee: FEE, until, signature_hex: hex::encode([0; 64]) };
-    let personal = MempoolAction::Market { act: MarketAct::Order { venue: s.pool().at, owner_key: s.at[1], signer_pubkey_hex: signer, sell: false, amount: SOL, least: 1, limit: None, fee: FEE, until, signature_hex: hex::encode([0; 64]) } };
+    let personal = MempoolAction::Market { act: MarketAct::Order { venue: s.pool().at, owner_key: s.at[1], signer_pubkey_hex: signer, sell: false, amount: SOL, least: 1, limit: None, fee: FEE, until, once: None, signature_hex: hex::encode([0; 64]) } };
     let venue = MempoolAction::Market { act: MarketAct::Call {} };
     let before = s.has(1);
     let a = s.t.batch(&[], vec![forged, signed, personal, venue, good], &[]);
@@ -255,7 +255,7 @@ impl Street {
         let signature = self.keys[i].sign(nonce, &order.said_with_limit(&self.t.member.inst, &owner_key, nonce, limit)).unwrap();
         MempoolAction::Market { act: MarketAct::Order {
             venue, owner_key, signer_pubkey_hex: String::new(), sell: false, amount: SOL, least: 1, fee: FEE, until,
-            limit: limit.map(|p| p.to_string()), signature_hex: hex::encode(signature.to_bytes()),
+            limit: limit.map(|p| p.to_string()), once: None, signature_hex: hex::encode(signature.to_bytes()),
         } }
     }
 }
@@ -352,7 +352,7 @@ fn fixed_proof_keys_refuse_maker_and_range_rights() {
     let owner_key = s.at[0];
     let acts = [
         MarketAct::Quote { book: e.book, owner_key, signer_pubkey_hex: String::new(), slot: 0, ask: true,
-            price: 1, qty: 0, fee: FEE, until: 100, signature_hex: String::new() },
+            price: 1, qty: 0, fee: FEE, until: 100, once: None, signature_hex: String::new() },
         MarketAct::MintRange { owner_key, signer_pubkey_hex: String::new(), lower: "1".into(), upper: "2".into(),
             liquidity: 1, lamports: 1, tokens: 1, nonce: 0, fee: FEE, signature_hex: String::new() },
         MarketAct::BurnRange { range: 0, liquidity: 1, signature_hex: String::new() },
@@ -618,7 +618,7 @@ fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
     let buy = s.bounded(1, e.book, Some(u64::MAX.into()));
     let start = s.t.batch(&[], vec![buy], &[]);
     assert!(start.results[0].is_ok(), "{:?}", start.results);
-    let amount = u64::try_from(s.has(1)[1]).unwrap().min(40_000);
+    let amount = u64::try_from(s.has(1)[1] / 2).unwrap().min(40_000);
     assert!(amount > 1);
     let (maker, seller) = (s.at[0], s.at[1]);
     let market = markets::own_book(&e, &s.t.state.ledger, &maker).0;
@@ -629,17 +629,39 @@ fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
     let nonce = |s: &Street, k| vk_account(&s.t.state.ledger, &k).unwrap().nonce;
     let count = nonce(&s, maker);
     let mut expected = personal::Listing { owner: maker, book: Orderbook::EMPTY };
-    for (j, (i, op)) in [(0, quote(100_000)), (1, take), (0, quote(100_000 - amount)), (0, quote(0))].into_iter().enumerate() {
+    let mut first_take_once = None;
+    for (j, (i, op)) in [
+        (0, quote(100_000)),
+        (1, take),
+        (1, take),
+        (0, quote(100_000 - 2 * amount)),
+        (0, quote(0)),
+    ].into_iter().enumerate() {
         let actor = [maker, seller][i];
         let n = nonce(&s, actor);
-        let until = s.t.state.ledger.slot + 2;
-        let f = personal::preview(expected, &key, personal::Action { market, actor, op }).unwrap();
-        let claim = Claim::Leg { tx: f.tx, key: actor, before: PLAIN, commitment: PLAIN, moves: f.other(FEE).unwrap(), slot: until, nonce: n, vk: s.keys[i].vk() };
-        let signature_hex = hex::encode(s.keys[i].sign(n, &claim.digest(&s.t.member.inst).unwrap()).unwrap().to_bytes());
-        let act = match op {
-            LobOp::Quote { quote: q, .. } => MarketAct::Quote { book: market, owner_key: actor, signer_pubkey_hex: String::new(), slot: q.slot, ask: q.ask, price: q.price, qty: q.qty, fee: FEE, until, signature_hex },
-            LobOp::Take { ask, .. } => MarketAct::Order { venue: market, owner_key: actor, signer_pubkey_hex: String::new(), sell: ask.sell, amount, least: 1, limit: Some(SCALE.to_string()), fee: FEE, until, signature_hex },
+        let build = |s: &Street, once: u64| {
+            let until = s.t.state.ledger.slot + 2;
+            let f = personal::preview(expected, &key, personal::Action { market, actor, op, once }).unwrap();
+            let claim = Claim::Leg { tx: f.tx, key: actor, before: PLAIN, commitment: PLAIN, moves: f.other(FEE).unwrap(), slot: until, nonce: n, vk: s.keys[i].vk() };
+            let signature_hex = hex::encode(s.keys[i].sign(n, &claim.digest(&s.t.member.inst).unwrap()).unwrap().to_bytes());
+            let act = match op {
+                LobOp::Quote { quote: q, .. } => MarketAct::Quote { book: market, owner_key: actor, signer_pubkey_hex: String::new(), slot: q.slot, ask: q.ask, price: q.price, qty: q.qty, fee: FEE, until, once: Some(once), signature_hex },
+                LobOp::Take { ask, .. } => MarketAct::Order { venue: market, owner_key: actor, signer_pubkey_hex: String::new(), sell: ask.sell, amount, least: 1, limit: Some(SCALE.to_string()), fee: FEE, until, once: Some(once), signature_hex },
+            };
+            (f, act)
         };
+        if j == 1 {
+            first_take_once = Some(n);
+        }
+        if j == 2 {
+            // Reusing the first take's `once` collides on `tx` in `Ledger::mark` ("Place") and is refused.
+            let (_, replay) = build(&s, first_take_once.unwrap());
+            let r = s.t.batch(&[], vec![MempoolAction::Market { act: replay }], &[]);
+            assert_eq!(r.results[0].as_ref().unwrap_err(), "Place");
+            assert!(r.batch.claims().is_empty());
+            assert_eq!(nonce(&s, actor), n);
+        }
+        let (f, act) = build(&s, n);
         let mut bad = act.clone();
         match &mut bad {
             MarketAct::Quote { fee, .. } => *fee += 1,
@@ -655,7 +677,7 @@ fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
         let saved = s.t.state.to_bytes();
         s.t.state = DeskState::from_bytes(&s.t.member, &saved).unwrap();
         let books = &s.t.state.markets.as_ref().unwrap().books;
-        if j == 3 {
+        if j == 4 {
             assert!(!books.contains_key(&market));
         } else {
             assert_eq!(books[&market].book, expected.book);
@@ -667,7 +689,25 @@ fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
         }
     }
     assert_eq!(nonce(&s, maker), count + 3);
-    assert_eq!(s.has(0), [before[0] - i128::from(3 * FEE + amount), before[1] + i128::from(amount)]);
+    assert_eq!(s.has(0), [before[0] - i128::from(3 * FEE + 2 * amount), before[1] + i128::from(2 * amount)]);
+    // Omitted `once` must not serialize `"once":null`, preserving legacy batch JSON digests on replay.
+    let legacy_order = MarketAct::Order {
+        venue: e.book, owner_key: maker, signer_pubkey_hex: String::new(), sell: false, amount: 1, least: 1,
+        limit: None, fee: FEE, until: 1, once: None, signature_hex: String::new(),
+    };
+    let legacy_quote = MarketAct::Quote {
+        book: e.book, owner_key: maker, signer_pubkey_hex: String::new(), slot: 0, ask: true,
+        price: SCALE, qty: 1, fee: FEE, until: 1, once: None, signature_hex: String::new(),
+    };
+    assert!(!serde_json::to_string(&legacy_order).unwrap().contains("\"once\""));
+    assert!(!serde_json::to_string(&legacy_quote).unwrap().contains("\"once\""));
+    // Non-personal venues refuse `once`.
+    let mut bad_house = legacy_order;
+    if let MarketAct::Order { once, .. } = &mut bad_house {
+        *once = Some(0);
+    }
+    let rej = s.t.batch(&[], vec![MempoolAction::Market { act: bad_house }], &[]);
+    assert_eq!(rej.results[0].as_ref().unwrap_err(), "once is for personal books alone");
 }
 
 /// Resting `DarkLadder` liquidity settles reversibly via one-time-signed sweeps

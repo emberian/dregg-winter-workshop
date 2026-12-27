@@ -433,7 +433,7 @@ mod tests {
             let o = Order { pool: wide(&venue), asset: n.e().asset, ask: Ask { sell: false, amount, least: 1 }, fee, until: n.slot() };
             let signature_hex = u.sign(&o.signed_digest(&n.member.inst, &owner_key, nonce));
             MempoolAction::Market { act: MarketAct::Order {
-                venue, owner_key, signer_pubkey_hex: u.hex(), sell: false, amount, least: 1, limit: None, fee, until: n.slot(), signature_hex,
+                venue, owner_key, signer_pubkey_hex: u.hex(), sell: false, amount, least: 1, limit: None, fee, until: n.slot(), once: None, signature_hex,
             }}
         };
         let low = order(&user, 500, 100_000_000);

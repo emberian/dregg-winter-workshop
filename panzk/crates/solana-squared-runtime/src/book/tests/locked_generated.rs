@@ -315,7 +315,7 @@ impl Street {
                 let o = Order { pool: wide(&venue), asset: e.asset, ask: Ask { sell, amount, least }, fee, until };
                 let nonce = vk_account(l, &at).ok()?.nonce;
                 let d = limit.map_or_else(|| o.signed_digest(&inst, &at, nonce), |p| o.signed_limited_digest(&inst, &at, nonce, p));
-                MempoolAction::Market { act: MarketAct::Order { venue, owner_key: at, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee, until, signature_hex: u.sign(&d) } }
+                MempoolAction::Market { act: MarketAct::Order { venue, owner_key: at, signer_pubkey_hex: u.hex(), sell, amount, least, limit: limit.map(|p| p.to_string()), fee, until, once: None, signature_hex: u.sign(&d) } }
             }
             // A quote in a book of one's own, which the first opens.
             11 => {
@@ -327,7 +327,7 @@ impl Street {
                 let qty = Self::amount(r, has(l, &at, if ask { token } else { NATIVE }));
                 let q = MakerOrder { book: wide(&book), asset: e.asset, maker: 1, quote: Quote { slot: 0, ask, price, qty }, fee, until };
                 let d = q.signed_digest(&inst, &at, vk_account(l, &at).ok()?.nonce);
-                MempoolAction::Market { act: MarketAct::Quote { book, owner_key: at, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee, until, signature_hex: u.sign(&d) } }
+                MempoolAction::Market { act: MarketAct::Quote { book, owner_key: at, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee, until, once: None, signature_hex: u.sign(&d) } }
             }
             // The dark ladder: more of it, or a sweep through it.
             12 | 13 => {

@@ -241,17 +241,17 @@ impl Work {
     pub(crate) fn personal_fill(&mut self, env: &Env, act: &MarketAct) -> Result<Value, String> {
         let (e, mut m) = self.venues(env)?;
         if !e.personal(act) { return Err("no proved personal listing here".into()); }
-        let (market, actor, op, fee, until, signature) = match act {
-            MarketAct::Quote { book, owner_key, slot, ask, price, qty, fee, until, signature_hex, signer_pubkey_hex }
+        let (market, actor, op, fee, until, once, signature) = match act {
+            MarketAct::Quote { book, owner_key, slot, ask, price, qty, fee, until, once, signature_hex, signer_pubkey_hex }
                 if signer_pubkey_hex.is_empty() => {
                 let quote = Quote { slot: *slot, ask: *ask, price: *price, qty: *qty };
-                (*book, *owner_key, LobOp::Quote { maker: 1, quote }, *fee, *until, signature_hex)
+                (*book, *owner_key, LobOp::Quote { maker: 1, quote }, *fee, *until, *once, signature_hex)
             }
-            MarketAct::Order { venue, owner_key, sell, amount, least, limit: Some(limit), fee, until, signature_hex, signer_pubkey_hex }
+            MarketAct::Order { venue, owner_key, sell, amount, least, limit: Some(limit), fee, until, once, signature_hex, signer_pubkey_hex }
                 if signer_pubkey_hex.is_empty() => {
                 let ask = Ask { sell: *sell, amount: *amount, least: *least };
                 let limit = Some(limit.parse::<u64>().map_err(|_| "a book price must fit one word")?);
-                (*venue, *owner_key, LobOp::Take { ask, limit }, *fee, *until, signature_hex)
+                (*venue, *owner_key, LobOp::Take { ask, limit }, *fee, *until, *once, signature_hex)
             }
             _ => return Err("a personal listing needs a one-time signature and an explicit price".into()),
         };
@@ -262,14 +262,14 @@ impl Work {
         if number.is_none() && !e.known_listing(&market, &b, self.batch.ledger()) {
             return Err("no registered personal listing here".into());
         }
-        let key = e.listing_key();
-        let action = personal::Action { market, actor, op };
-        let f = personal::preview(opening, &key, action).map_err(why)?;
-        let other = f.other(fee).ok_or("an amount")?;
         let batch = &self.batch;
         let v = vk_account(batch.ledger(), &actor)?;
         let commitment = narrow(&v.commitment).ok_or("an account commitment")?;
         let slot = batch.ledger().slot;
+        let key = e.listing_key();
+        let action = personal::Action { market, actor, op, once: once.unwrap_or(v.nonce) };
+        let f = personal::preview(opening, &key, action).map_err(why)?;
+        let other = f.other(fee).ok_or("an amount")?;
         let sig = Signature::from_bytes(&crate::book::unhex("signature_hex", signature)?).ok_or("a one-time signature")?;
         let word = batch.leg_digest_until(&f.tx, &actor, &commitment, &other, v.nonce, until).ok_or("a leg")?;
         if slot > until || sig.nonce != v.nonce || !narrow(&v.vk).is_some_and(|vk| sig_ok(&vk, v.nonce, &word, &sig)) {
@@ -303,8 +303,8 @@ impl Work {
         if b.book.slots == Orderbook::EMPTY.slots { m.books.remove(&market); } else { m.books.insert(market, b); }
         self.state.markets = Some(m);
         Ok(match f.answer {
-            Answer::Moved(g) => json!({ "gained": g.map(|n| n.to_string()), "filled": g != [0; 2], "proof": true }),
-            Answer::Paid(n) => json!({ "paid": dec(n), "filled": n != 0, "proof": true }),
+            Answer::Moved(g) => json!({ "gained": g.map(|n| n.to_string()), "filled": g != [0; 2], "proof": true, "proofMode": ProofMode::L1Proof }),
+            Answer::Paid(n) => json!({ "paid": dec(n), "filled": n != 0, "proof": true, "proofMode": ProofMode::L1Proof }),
         })
     }
 }

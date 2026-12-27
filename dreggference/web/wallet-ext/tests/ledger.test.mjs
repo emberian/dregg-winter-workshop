@@ -805,7 +805,7 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     const submitted = [], approved = [];
     wallet.approve = async req => {
       approved.push(req);
-      return { auth: ["aa".repeat(16)], change: null, until: String(req.update.until) };
+      return { auth: ["aa".repeat(16)], uses: [{ account: h(32), nonce: String(req.update.nonce), digest: h(32) }], change: null, until: String(req.update.until) };
     };
     const baseFetch = globalThis.fetch;
     const address = "99".repeat(32);
@@ -842,8 +842,22 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       assert.deepEqual(listing.slip, [7n, 1_000_000n, 100n, 0n, 1n, 0n, (1n << 64n) - 100n, 0n]);
       assert.equal(submitted.length, 1);
       assert.equal(submitted[0].act, "quote");
+      assert.equal(submitted[0].once, 1);
       assert.equal(submitted[0].signer_pubkey_hex, "");
       assert.equal(submitted[0].signature_hex, "aa".repeat(16));
+      // A listing signed without a recorded leg use must be refused rather than falling back to a pre-rotation nonce.
+      const prevApprove = wallet.approve;
+      wallet.approve = async req => ({ auth: ["aa".repeat(16)], change: null, until: String(req.update.until) });
+      await assert.rejects(ledger.rest(true, 1_000_000n, 100n), /did not record the nonce/);
+      // With a key change + leg use, `once` carries the leg's post-rotation nonce (`uses.at(-1)`).
+      wallet.approve = async req => ({
+        auth: ["aa".repeat(16)],
+        uses: [{ account: h(32), nonce: "1022", digest: h(32) }, { account: h(32), nonce: "1024", digest: h(32) }],
+        change: null, until: String(req.update.until),
+      });
+      await ledger.rest(true, 1_000_000n, 100n);
+      assert.equal(submitted[1].once, 1024);
+      wallet.approve = prevApprove;
     } finally { globalThis.fetch = baseFetch; }
   }
 

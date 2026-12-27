@@ -1189,11 +1189,13 @@ pub enum MarketAct {
         limit: Option<String>,
         fee: u64,
         until: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        once: Option<u64>,
         signature_hex: String,
     },
     /// Make a slot of a book what its maker wants there; `qty` of zero empties it. What takers paid for the old quote comes back with it. An account that
     /// has no book opens [`own_book`] with it, and a book is closed when its last slot is empty.
-    Quote { book: Root, owner_key: Root, signer_pubkey_hex: String, slot: u64, ask: bool, price: u64, qty: u64, fee: u64, until: u64, signature_hex: String },
+    Quote { book: Root, owner_key: Root, signer_pubkey_hex: String, slot: u64, ask: bool, price: u64, qty: u64, fee: u64, until: u64, #[serde(default, skip_serializing_if = "Option::is_none")] once: Option<u64>, signature_hex: String },
     /// Pay for an order of the hall: from the owner's first account, or, to sell goods, from those that have them, a transaction and a signature for each in
     /// their order. With `note`, a shielded note pays for a purchase, and there is no signature: the owner is whom the goods are for.
     Basket { #[serde(default)] note: Option<Box<NotePays>>, signer_pubkey_hex: String, batch: u64, limit: u64, lots: u64, sell: bool, basket: [u8; 2], salt_hex: String, fee: u64, signatures: Vec<String> },
@@ -1702,7 +1704,10 @@ impl Trade {
         let l = w.batch.ledger();
         let known = |venue: &Root| if *venue == e.clmm || m.books.contains_key(venue) { Ok(()) } else { Err("no such venue") };
         let (venue, owner, signer, what, signature, until) = match a {
-            MarketAct::Order { venue, owner_key, signer_pubkey_hex, sell, amount, least, limit, fee, until, signature_hex } => {
+            MarketAct::Order { venue, owner_key, signer_pubkey_hex, sell, amount, least, limit, fee, until, once, signature_hex } => {
+                if once.is_some() {
+                    return Err("once is for personal books alone".into());
+                }
                 known(venue)?;
                 let limit = limit.as_deref().map(|p| p.parse::<u128>().map_err(|_| "a price")).transpose()?;
                 if *venue != e.clmm && limit.is_some_and(|p| p >= u128::from(LIMIT)) {
@@ -1711,7 +1716,10 @@ impl Trade {
                 let o = Order { pool: wide(venue), asset: e.asset, ask: Ask { sell: *sell, amount: *amount, least: *least }, fee: *fee, until: *until };
                 (venue, owner_key, signer_pubkey_hex, What::Take(o, limit), signature_hex, *until)
             }
-            MarketAct::Quote { book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until, signature_hex } => {
+            MarketAct::Quote { book, owner_key, signer_pubkey_hex, slot, ask, price, qty, fee, until, once, signature_hex } => {
+                if once.is_some() {
+                    return Err("once is for personal books alone".into());
+                }
                 let b = m.quoted(e, l, book, owner_key, *qty != 0)?.1;
                 let maker = b.key.maker(&wide(owner_key)).ok_or("the book has another maker")?;
                 quoted = Some(b);

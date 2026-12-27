@@ -5167,7 +5167,10 @@ impl Draft {
         let (market, asset, owner_key, sell, amount, least, limit, fee, until, signature_hex) = match a {
             MempoolAction::FissionOrder { owner_key, sell, amount, least, fee, until, signature_hex, .. } =>
                 (p.at, p.key.asset, owner_key, sell, amount, least, None, fee, until, signature_hex),
-            MempoolAction::Market { act: MarketAct::Order { venue, owner_key, sell, amount, least, limit, fee, until, signature_hex, .. } } => {
+            MempoolAction::Market { act: MarketAct::Order { venue, owner_key, sell, amount, least, limit, fee, until, once, signature_hex, .. } } => {
+                if once.is_some() {
+                    return Err("once is for personal books alone".into());
+                }
                 let e = env.markets.as_ref().filter(|e| e.proved_market(venue).is_some()).ok_or(UNREAD)?;
                 let price = limit.as_deref().map(|p| p.parse::<u128>().map_err(|_| "invalid price limit")).transpose()?;
                 if *venue == e.book && price.is_some_and(|p| p > u128::from(u64::MAX)) {

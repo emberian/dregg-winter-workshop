@@ -1740,10 +1740,12 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
     }
 
     // One order book, exact transaction receipts and exact actor legs.
+    let mut take_txs = Vec::new();
     for (i, slip, cash, qty) in [
         (3u64, [7, 1_000_000, 100, 0, 1, 0, (-100i64) as u64, 0], -5000i64, -100i64),
         (4, [2, 40, 40, 40, 1_000_000, 0, 0, 0], -5040, 40),
-        (5, [7, 1_000_000, 0, 0, 1, 40, 60, 0], -4960, 60),
+        (5, [2, 40, 40, 40, 1_000_000, 0, 0, 0], -5040, 40),
+        (6, [7, 1_000_000, 0, 0, 1, 40, 60, 0], -4960, 60),
     ] {
         let mut req = make(i, json!([(i-1).to_string()]), None, false, 1, 1, 50);
         req["update"]["what"] = json!({"listing":{"market":hex(&market),"asset":"7","slip":slip.map(|v|v.to_string())}});
@@ -1751,8 +1753,10 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
         assert!(r["refused"].is_null(), "{r}");
         let signed = sign(&req, &r["shown"]).unwrap();
         let sig = Signature::from_bytes(&un(&signed["auth"][0])).unwrap();
-        let salt = chain(&[slip[..4].try_into().unwrap(), slip[4..].try_into().unwrap()]);
+        let salt = chain(&[slip[..4].try_into().unwrap(), slip[4..].try_into().unwrap(), [i, 0, 0, 0]]);
         let tx = solana2_wallet::engine::step::tx_of(&salt, &[], &[word(&market), here_root]);
+        assert_eq!(signed["tx"], json!(hex(&solana2_wallet::engine::step::wide(&tx)[..32])));
+        if slip[0] == 2 { take_txs.push(tx); }
         let com = [1, 0, 0, 0];
         let digest = chain(&[tx, here_root, com, [cash as u64, 7, qty as u64, 0], com, word(&mine), inst, [1, i, 50, 0]]);
         assert!(sig_ok(&word(&mine), i, &digest, &sig));
@@ -1762,6 +1766,7 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
             assert!(sign(&bad, &r["shown"]).is_err());
         }
     }
+    assert_ne!(take_txs[0], take_txs[1], "equal takes at successive nonces must have distinct tx digests");
 
     // Proof-settled DarkLadder sweeps (`What::Sweep`) sign the exact two-leg step transaction
     // (`keys: [here, ladder]`) with `Signature::to_bytes_until(until)` for both buys and sells.

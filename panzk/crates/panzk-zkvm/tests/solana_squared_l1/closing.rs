@@ -212,9 +212,9 @@ fn one_time_maker_settles_fills_and_reclaims_in_the_vault() {
         (0, quote(0), Answer::Moved([0, 60_000])),
     ].into_iter().enumerate() {
         let actor = [maker, taker][i];
-        let a = personal::Action { market, actor, op };
         let nonce = b.ledger().get(&actor).unwrap().as_vk().unwrap().nonce;
         let count = b.ledger().get(&market).unwrap().as_vk().unwrap().nonce;
+        let a = personal::Action { market, actor, op, once: nonce };
         let (f, proof) = personal::prove(opening, &key, a, inst, count, b.ledger().slot, [81 + j as u8; 32]).unwrap();
         assert_eq!(f.answer, answer);
         let other = f.other(0).unwrap();

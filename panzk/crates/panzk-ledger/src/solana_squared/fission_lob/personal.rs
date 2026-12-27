@@ -26,7 +26,7 @@ pub fn room() -> SemTileCounts {
     SemTileCounts {
         activations: vec![1, 1, 1, steps, 1],
         arena_words: 76 + 32 + 8 + 4 * steps + 20 + 40,
-        hash_ops: 2 * (2 + 2 * SLOTS) + 2 * steps + 8,
+        hash_ops: 2 * (2 + 2 * SLOTS) + 2 * steps + 9,
     }
 }
 
@@ -45,6 +45,7 @@ pub struct Action {
     pub market: Root,
     pub actor: Root,
     pub op: LobOp,
+    pub once: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +85,7 @@ fn prepare(at: Listing, key: &fission::PoolKey, a: Action) -> Result<(Fill, Take
     }
     let gain = |i: usize| after.book.holds()[i].wrapping_sub(at.book.holds()[i]) as i64;
     let moves = Moves { lamports: gain(0), asset: key.asset, amount: gain(1) };
-    let salt = chain(&a.op.blocks(&taken.answer));
+    let salt = h(chain(&a.op.blocks(&taken.answer)), [a.once, 0, 0, 0]);
     let tx = tx_of(&salt, &[], [a.market, a.actor].into_iter());
     Ok((Fill { after, answer: taken.answer, moves, salt, tx }, taken))
 }
@@ -100,7 +101,7 @@ fn heap(at: Listing, a: Action, taken: Taken, inst: Root, nonce: u64, slot: u64)
     heap[first - 4] += 16;
     heap[first - 3] += 16;
     let mut metadata = [at.book.commitment(), at.owner, a.market, a.actor, inst, blocks[0], blocks[1]].concat();
-    metadata.extend([nonce, slot, 0, 0]); // Keep the next digest on an even cell.
+    metadata.extend([nonce, slot, a.once, 0]); // Cell 52: (nonce, slot); Cell 53: (once, 0). Keep the next digest on an even cell.
     heap.splice(first..first, metadata);
     heap
 }
@@ -127,7 +128,7 @@ pub fn shape_files() -> Result<Vec<(&'static str, String)>, SemVmError> {
     let key = fission::PoolKey { terms: Terms { fee: none, transfer: none }, asset: 1 };
     let at = Listing { owner: [1; 4], book: Orderbook::EMPTY };
     let op = LobOp::Quote { maker: 1, quote: Quote { slot: 0, ask: true, price: SCALE, qty: 100 } };
-    let a = Action { market: [2; 4], actor: at.owner, op };
+    let a = Action { market: [2; 4], actor: at.owner, op, once: 0 };
     prove(at, &key, a, [3; 4], 0, 0, [0; 32])?.1.files()
 }
 
@@ -142,22 +143,29 @@ mod tests {
         let (owner, market, buyer, inst) = ([1; 4], [2; 4], [3; 4], [4; 4]);
         for ask in [true, false] {
             let at = Listing { owner, book: Orderbook::EMPTY };
-            let quote = |qty| Action { market, actor: owner, op: LobOp::Quote { maker: 1, quote: Quote { slot: 0, ask, price: SCALE, qty } } };
-            let (post, _) = run(at, &key, quote(100), inst, 0, 3).unwrap();
+            let quote = |qty, once| Action { market, actor: owner, op: LobOp::Quote { maker: 1, quote: Quote { slot: 0, ask, price: SCALE, qty } }, once };
+            let (post, _) = run(at, &key, quote(100, 0), inst, 0, 3).unwrap();
             assert_eq!(post.after.book.slots[0].qty, 100);
             let op = LobOp::Take { ask: Ask { sell: !ask, amount: 40, least: 40 }, limit: Some(SCALE) };
-            let trade = Action { market, actor: buyer, op };
-            let (take, _) = run(post.after, &key, trade, inst, 1, 3).unwrap();
+            let trade = |once| Action { market, actor: buyer, op, once };
+            let (take, _) = run(post.after, &key, trade(10), inst, 1, 3).unwrap();
             assert_eq!(take.answer, Answer::Paid(40));
+            // Two equal takes with the same `once` give one `tx`; distinct `once` values give distinct `tx`s.
+            let (same, _) = run(post.after, &key, trade(10), inst, 1, 3).unwrap();
+            assert_eq!((same.salt, same.tx), (take.salt, take.tx));
+            let (again, _) = run(post.after, &key, trade(11), inst, 1, 3).unwrap();
+            assert_ne!(again.salt, take.salt);
+            assert_ne!(again.tx, take.tx);
             let rest = take.after;
             assert_eq!((rest.book.slots[0].qty, rest.book.slots[0].owed), (60, 40));
-            let (claim, _) = run(rest, &key, quote(60), inst, 2, 3).unwrap();
+            let (claim, _) = run(rest, &key, quote(60, 1), inst, 2, 3).unwrap();
             assert_eq!(claim.answer, Answer::Moved(if ask { [40, 0] } else { [0, 40] }));
-            let (cancel, _) = run(claim.after, &key, quote(0), inst, 3, 3).unwrap();
+            let (cancel, _) = run(claim.after, &key, quote(0, 2), inst, 3, 3).unwrap();
             assert_eq!(cancel.answer, Answer::Moved(if ask { [0, 60] } else { [60, 0] }));
             assert_eq!(cancel.after.book.holds(), [0, 0]);
-            let (_, taken) = prepare(rest, &key, quote(0)).unwrap();
-            let honest = heap(rest, quote(0), taken, inst, 2, 3);
+            let (_, taken) = prepare(rest, &key, quote(0, 7)).unwrap();
+            let honest = heap(rest, quote(0, 7), taken, inst, 2, 3);
+            let good_exec = program().execute_with_args(4, 0, 0, &key.terms.words(), FUEL, rest.commitment(), honest.clone()).unwrap();
             // Bypass prepare. Substituting the owner, the actor or either
             // receipt block must fail in the emitted program itself.
             for i in [40, 44, 48, 50] {
@@ -166,6 +174,12 @@ mod tests {
                 let exec = program().execute_with_args(4, 0, 0, &key.terms.words(), FUEL, rest.commitment(), h);
                 assert!(!exec.is_ok_and(|e| e.statement.outcome == SemOutcome::Ok), "changed cell {i}");
             }
+            // Changing `once` in the arena alone changes the committed `tx` output (words 3..7).
+            let mut changed_once = honest.clone();
+            changed_once[2 * 53] ^= 1;
+            let alt_exec = program().execute_with_args(4, 0, 0, &key.terms.words(), FUEL, rest.commitment(), changed_once).unwrap();
+            assert_eq!(alt_exec.statement.outcome, SemOutcome::Ok);
+            assert_ne!(alt_exec.statement.outs[3..7], good_exec.statement.outs[3..7]);
         }
     }
 }

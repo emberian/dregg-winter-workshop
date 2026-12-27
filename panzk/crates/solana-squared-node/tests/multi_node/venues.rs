@@ -246,7 +246,7 @@ fn lp_gauge_burn_after_a_fee_paying_trade_only_with_proved_writes() {
         let digest = order.signed_digest(&n.inst, &owner_key, account.nonce);
         n.reject(MarketAct::Order {
             venue: e.clmm, owner_key, signer_pubkey_hex: hex::encode(addr(&signer)), sell: false,
-            amount: 100_000, least: 1, limit: None, fee: FEE, until, signature_hex: signature(&signer, &digest),
+            amount: 100_000, least: 1, limit: None, fee: FEE, until, once: None, signature_hex: signature(&signer, &digest),
         }, "sign the order with the one-time key");
         return;
     }

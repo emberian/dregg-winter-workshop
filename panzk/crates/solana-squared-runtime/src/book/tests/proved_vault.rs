@@ -105,6 +105,7 @@ fn settle_trades(bounded: bool) {
                 fee: FEE,
                 until,
                 limit: limit.map(|p| p.to_string()),
+                once: None,
                 signature_hex: hex::encode(sig.to_bytes()),
             },
         }

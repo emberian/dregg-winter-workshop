@@ -1605,7 +1605,7 @@ export class Ledger {
           what,
           until, salt,
         },
-      }) as { auth: string[]; change: Change | null; until: string };
+      }) as { auth: string[]; uses?: { nonce: string }[]; change: Change | null; until: string };
       if (signed.change !== null) {
         const changeSlot = (await node.next()).slot;
         try {
@@ -1630,8 +1630,14 @@ export class Ledger {
           throw new Error("Could not sign the order after rotating the account key.");
         }
       }
+      let once: { once?: U64 } = {};
+      if ("listing" in what) {
+        const used = signed.uses?.at(-1)?.nonce;
+        if (used === undefined) throw new Error("The wallet did not record the nonce it signed for this listing.");
+        once = { once: new U64(used) };
+      }
       const act = {
-        ...action, owner_key: words(here), signer_pubkey_hex: "",
+        ...action, ...once, owner_key: words(here), signer_pubkey_hex: "",
         fee: new U64(FEE),
         ...(opts.withSalt ? { salt: words(salt) } : { until: new U64(signed.until) }),
         signature_hex: signed.auth[0],
