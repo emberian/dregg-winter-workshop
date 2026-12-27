@@ -1,4 +1,4 @@
-import Std.Tactic.BVDecide
+import Dsig.Tactics.StdAxioms
 
 /-! A six-round solver for the strictly upward comparison rows in SemVM.
 The identity is independent of the operands, including the incoming
@@ -22,7 +22,10 @@ def Affine.square (r : Affine) : Affine where
 
 private theorem distribute (g p a b c : Word) :
     (g ^^^ (p &&& a)) ^^^ ((p &&& b) &&& c) =
-    g ^^^ (p &&& (a ^^^ (b &&& c))) := by bv_decide
+    g ^^^ (p &&& (a ^^^ (b &&& c))) := by
+  ext i hi
+  simp only [BitVec.getElem_xor, BitVec.getElem_and, Bool.and_xor_distrib_left,
+    Bool.and_assoc, Bool.xor_assoc]
 
 theorem square_eval (r : Affine) (d : Word) :
     r.square.eval d = r.eval (r.eval d) := by
@@ -67,18 +70,26 @@ theorem right_row (a b c d : Word) :
     ((a &&& (b ^^^ (d <<< 1))) ^^^ c ^^^ (d <<< 1)) = d ↔
       d = solve ((a &&& b) ^^^ c) (~~~a) := by
   rw [← unique]
-  bv_decide
+  refine iff_of_eq (congrArg (· = d) ?_)
+  ext i hi
+  simp only [BitVec.getElem_xor, BitVec.getElem_and, BitVec.getElem_not]
+  cases (d <<< 1 : Word)[i] <;> cases a[i] <;> simp
 
 theorem left_row (a b c d : Word) :
     (((a ^^^ (d <<< 1)) &&& b) ^^^ c ^^^ (d <<< 1)) = d ↔
       d = solve ((a &&& b) ^^^ c) (~~~b) := by
-  rw [← unique]
-  bv_decide
+  rw [BitVec.and_comm _ b, BitVec.and_comm a b]
+  exact right_row b a c d
 
 theorem both_row (a b c d : Word) :
     (((a ^^^ (d <<< 1)) &&& (b ^^^ (d <<< 1))) ^^^ c ^^^ (d <<< 1)) = d ↔
       d = solve ((a &&& b) ^^^ c) (a ^^^ b) := by
   rw [← unique]
-  bv_decide
+  refine iff_of_eq (congrArg (· = d) ?_)
+  ext i hi
+  simp only [BitVec.getElem_xor, BitVec.getElem_and]
+  cases (d <<< 1 : Word)[i] <;> cases a[i] <;> cases b[i] <;> simp
+
+#assert_std_axioms distribute square_eval commute fixed unique right_row left_row both_row
 
 end PanZk.Native.Feedback
