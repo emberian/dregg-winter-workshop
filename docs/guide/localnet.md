@@ -68,7 +68,7 @@ That starts thirteen processes:
 | `--producers` | none | Stakes, as `keygen` has them. The producers are the committee then |
 | `--slot-orders`, `--lattice-tibe`, `--no-lattice-tibe`, `--seats`, `--slot-len`, `--max-seqs`, `--no-pool`, `--program-id`, `--trampoline-program-id`, `--relays` | as `keygen` | They go before what the profile says (`--lattice-tibe` defaults on for proof-settled multi-member networks with 0 `.reg` files; pass `--no-lattice-tibe` for legacy `.reg` slot keys; `--relays` defaults to `2` seat-vouched relays when `n >= 3`, or `0` for none) |
 | `--provers` | 2 | |
-| `--execution` | `l1-proof` | All profiles use the `venues` room by default. For direct execution use `step-ledger-run`. See [the kinds of vault](architecture.md#two-kinds-of-vault) |
+| `--execution` | `l1-proof` | All profiles use the `venues` room by default. See [the kinds of vault](architecture.md#two-kinds-of-vault) |
 | `--solana-program` | none | The proof network does not run guest Solana programs |
 | `--layers` | none | The counter example requires guest program support |
 | `--no-agent` | off | Skip agent seeding. The default proof network starts without an agent |

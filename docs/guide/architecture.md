@@ -41,8 +41,6 @@ Two programs can settle a proof. Which one a network uses also determines what c
 
 Run `solana-squared vault --manifest network.toml` to identify your vault. A vault beside a verifier lists `last_proof` among its programs. Both report `proof` in the `settledBy` field of `GET /network`.
 
-For direct execution, `step-ledger-run` has Solana run the batch's items itself. It needs the Rust vault program with `RUN_OPEN` and starts without a shielded pool.
-
 ## What is proved
 
 For the seven-instruction proof vault, start with [what a settled batch proves](../mainnet-evaluation/settled-batch.md).
