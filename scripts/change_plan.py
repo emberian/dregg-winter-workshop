@@ -144,7 +144,7 @@ def lean(tree, files, rows, notes):
         notes.append(f'not written again, their emitters import the edit from further away: {" ".join(far)}')
 
 
-def rust(tree, directory, files, gates, notes):
+def rust(tree, directory, files, gates, notes, *, new_member=False):
     manifest = directory + '/Cargo.toml'
     src = tree.texts(f for f in tree.files if f.startswith(directory + '/') and
                      (f == manifest or f.endswith('.rs')))
@@ -246,6 +246,13 @@ def rust(tree, directory, files, gates, notes):
         checked.discard(target)
     if files - wanted:
         checked.add('lib' if 'lib' in roots else next(iter(roots)))
+    # A recorder package can introduce dozens of binaries. One locked check
+    # with repeated --bin flags needs just one pass through the emission guard.
+    if new_member:
+        bins = sorted(t for t in checked if t.startswith('bin:') and not omitted[t])
+        if len(bins) > 1:
+            yield Job('desk', ('cargo', crate, *(arg for t in bins for arg in target_args(t))))
+            checked.difference_update(bins)
     for t in sorted(checked):
         job = Job('desk', ('cargo', crate, *target_args(t)), omitted=tuple(sorted(omitted[t])))
         yield job
@@ -369,6 +376,72 @@ def added_gates(tree, base, jobs, scripts):
             jobs.append(cargo_test(crate, target, features, env, args, remaining, exact=False))
 
 
+def check_new_members(tree, base, paths):
+    """The crate checks cover new workspace members and references to them.
+    Other root edits can affect the resolution or build of unchanged crates.
+    """
+    old = Tree(base)
+    root = {'Cargo.toml', 'Cargo.lock'}
+    if not root <= paths or not root <= old.files.keys() & tree.files.keys():
+        raise ValueError('adding workspace members requires both Cargo.toml and Cargo.lock')
+    before, after = old.texts(root), tree.texts(root)
+    a, b = (tomllib.loads(t['Cargo.toml']) for t in (before, after))
+    members = a.get('workspace', {}).pop('members', [])
+    proposed = b.get('workspace', {}).pop('members', [])
+    added = set(proposed) - set(members)
+    if (a != b or not added or len(proposed) != len(members) + len(added)
+            or [m for m in proposed if m not in added] != members):
+        raise ValueError('no narrow check for workspace changes beyond adding members')
+
+    # Only literal paths with new package manifests. Each also goes through rust().
+    manifests = tree.texts(f'{d}/Cargo.toml' for d in proposed if f'{d}/Cargo.toml' in paths)
+    configs = {str(Path(f).parent): tomllib.loads(text) for f, text in manifests.items()}
+    if (not added <= configs.keys() or any(f'{d}/Cargo.toml' in old.files for d in added)
+            or any('workspace' in cfg or not cfg.get('package', {}).get('name') for cfg in configs.values())):
+        raise ValueError('expected a new package manifest for each new workspace member')
+
+    # Cargo.lock omits features. A new member requesting a registry dependency
+    # or forwarding extra features can change the unified build of old members.
+    # Accept simple dependencies on packages the workspace already builds.
+    # A path dependency can still enable defaults that another caller disables.
+    # The integrator checks the unified build, here we check the changed packages.
+    for d in added:
+        cfg = configs[d]
+        if (any(k in cfg for k in ('target', 'build-dependencies', 'dev-dependencies'))
+                or any('/' in f for group in cfg.get('features', {}).values() for f in group)):
+            raise ValueError('no narrow check for new workspace feature or target dependencies')
+        for name, dep in cfg.get('dependencies', {}).items():
+            rootdir = d
+            if isinstance(dep, dict) and dep.get('workspace') and not dep.get('features'):
+                dep = b['workspace'].get('dependencies', {}).get(name)
+                rootdir = '.'
+            if (not isinstance(dep, dict) or 'path' not in dep or dep.get('features')
+                    or os.path.normpath(os.path.join(rootdir, dep['path'])) not in proposed):
+                raise ValueError('new workspace members must use local dependencies without extra features')
+    new = {configs[d]['package']['name'] for d in added}
+    callers = {configs[d]['package']['name'] for d in configs.keys() - added}
+
+    # Removing the additions must recover the old lock exactly, including every
+    # external version, source, checksum and dependency of an existing package.
+    prior, lock = (tomllib.loads(t['Cargo.lock']) for t in (before, after))
+    packages = []
+    seen = set()
+    for pkg in lock.get('package', []):
+        if 'source' not in pkg:
+            if pkg['name'] in new:
+                seen.add(pkg['name'])
+                continue
+            if pkg['name'] in callers and 'dependencies' in pkg:
+                deps = [d for d in pkg.pop('dependencies') if d not in new]
+                if deps:
+                    pkg['dependencies'] = deps
+        packages.append(pkg)
+    lock['package'] = packages
+    if seen != new or lock != prior:
+        raise ValueError('no narrow check for other workspace lock changes')
+    return added
+
+
 def plan(tree, base, paths):
     jobs, notes, leans, crates, scripts = [], [], set(), defaultdict(set), set()
     meta = tree.texts([GATES, ARTS])
@@ -378,9 +451,17 @@ def plan(tree, base, paths):
             if l.strip() and not l.startswith(('#', 'name\t'))]
     if any(len(r) != 8 for r in gates + rows):
         raise ValueError('expected eight columns per registry row')
-    for f in sorted(paths):
+    paths = set(paths)
+    workspace = {'Cargo.toml', 'Cargo.lock'} & paths
+    added_members = check_new_members(tree, base, paths) if workspace else set()
+    if workspace:
+        jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
+    for f in sorted(paths - workspace):
         if f.endswith('.lean') and not f.endswith('lakefile.lean'):
             leans.add(f)
+        elif f == 'scripts/emit-all':
+            jobs.append(Job('lb', ('bash', '-n', f)))
+            scripts.add('scripts/test_emit_cache.test.mjs')
         elif f.endswith(('.rs', '/Cargo.toml', '/Cargo.lock')):
             d = next((str(p) for p in Path(f).parents if str(p / 'Cargo.toml') in tree.files), None)
             if not d or d == '.':
@@ -413,7 +494,7 @@ def plan(tree, base, paths):
     if leans:
         jobs.extend(lean(tree, leans, rows, notes))
     for d, files in crates.items():
-        jobs.extend(rust(tree, d, files, gates, notes))
+        jobs.extend(rust(tree, d, files, gates, notes, new_member=d in added_members))
     if GATES in paths:
         added_gates(tree, base, jobs, scripts)
     if scripts:
@@ -436,6 +517,9 @@ def plan(tree, base, paths):
         notes.append('emitting ' + ', '.join(sorted(emit)) + ' before consumers')
         jobs = [j for j in jobs if j.args[0] == 'lake'] + [Job('lb', ('scripts/emit-all', *sorted(emit)))] + [
             pool_cargo(j) if j.engine == 'desk' else j for j in jobs if j.args[0] not in ('lake', 'scripts/emit-all')]
+    elif workspace:
+        # Check the fresh members with --locked in the candidate workspace.
+        jobs = [pool_cargo(j) if j.engine == 'desk' else j for j in jobs]
     return list(dict.fromkeys(jobs)), notes
 
 

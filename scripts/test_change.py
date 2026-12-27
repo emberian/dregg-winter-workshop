@@ -253,6 +253,59 @@ class Candidate(unittest.TestCase):
         self.assertEqual(set(by[False]), {'tests::one', 'tests::four'})
         self.assertEqual(set(by[True]), {'tests::one', 'tests::by_proof::two', 'tests::three', 'tests::four'})
 
+    def test_emit_all_runs_shell_and_emission_cache_checks(self):
+        script = 'scripts/emit-all'
+        tree, _ = self.make({script: '#!/bin/bash\n', 'scripts/test_emit_cache.test.mjs': '',
+                             GATES: 'cache\ttree:scripts\tnode\t-\ttest_emit_cache.test.mjs\tlight\t-\t-\n'})
+        self.assertEqual(set(plan(tree, self.base, {script})[0]), {
+            Job('lb', ('bash', '-n', script)),
+            Job('lb', ('node', '--test', 'test_emit_cache.test.mjs'), 'scripts'),
+        })
+
+    def test_root_lock_can_add_members_and_edges_to_them(self):
+        base = {
+            'Cargo.toml': '[workspace]\nmembers=["caller"]\n',
+            'Cargo.lock': 'version = 4\n[[package]]\nname="caller"\nversion="1.0.0"\n',
+            'caller/Cargo.toml': '[package]\nname="caller"\nversion="1.0.0"\n',
+            'caller/src/lib.rs': '',
+        }
+        old, _ = self.make(base)
+        change = {
+            'Cargo.toml': '[workspace]\nmembers=["new-dir","caller"]\n',
+            'Cargo.lock': base['Cargo.lock'] + 'dependencies=["fresh"]\n[[package]]\nname="fresh"\nversion="1.0.0"\n',
+            'caller/Cargo.toml': base['caller/Cargo.toml'] + '[dev-dependencies]\nfresh={path="../new-dir"}\n',
+            'new-dir/Cargo.toml': '[package]\nname="fresh"\nversion="1.0.0"\n',
+            'new-dir/src/main.rs': 'fn main() {}',
+            'new-dir/src/bin/second.rs': 'fn main() {}',
+        }
+
+        def planned(delta):
+            tree, _ = self.make(base | delta)
+            return tree, plan(tree, old.commit, set(delta))[0]
+
+        tree, jobs = planned(change)
+        self.assertEqual(set(jobs), {
+            Job('lb', ('scripts/check-artifacts', tree.commit)),
+            Job('lb', ('cargo', 'check', '--locked', '-p', 'caller', '--lib')),
+            Job('lb', ('cargo', 'check', '--locked', '-p', 'fresh', '--bin', 'fresh', '--bin', 'second')),
+        })
+        for delta in (
+            {'Cargo.lock': change['Cargo.lock']},
+            change | {'Cargo.toml': change['Cargo.toml'] + 'resolver="3"\n'},
+            change | {'Cargo.lock': change['Cargo.lock'].replace('1.0.0', '2.0.0', 1)},
+            change | {'Cargo.lock': change['Cargo.lock'] + 'source="registry+unrelated"\n'},
+            change | {'new-dir/Cargo.toml': '[workspace]\n'},
+            change | {'new-dir/Cargo.toml': change['new-dir/Cargo.toml'] + '[dependencies]\nrand="0.8"\n'},
+            change | {'new-dir/Cargo.toml': change['new-dir/Cargo.toml'] +
+                      '[dependencies]\ncaller={path="../caller", features=["extra"]}\n'},
+            change | {'new-dir/Cargo.toml': change['new-dir/Cargo.toml'] +
+                      '[dependencies]\ncaller={path="../caller"}\n[features]\ndefault=["caller/extra"]\n'},
+            {p: v for p, v in change.items() if p != 'caller/Cargo.toml'},
+            {p: v for p, v in change.items() if p != 'new-dir/Cargo.toml'},
+        ):
+            with self.subTest(paths=delta), self.assertRaisesRegex(ValueError, 'workspace'):
+                planned(delta)
+
     def test_a_workspace_of_its_own_is_named_by_its_path(self):
         files = {'a/Cargo.toml': '[package]\nname="pkg"\n[workspace]\n', 'a/src/lib.rs': '',
                  'b/Cargo.toml': '[package]\nname="other"\n', 'b/src/lib.rs': ''}
