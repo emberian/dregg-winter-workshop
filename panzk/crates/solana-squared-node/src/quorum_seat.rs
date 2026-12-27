@@ -363,12 +363,11 @@ impl Part {
     }
 }
 
-/// The root of the data of a span: the chain of its batches' (Lean `spanData`). One batch has its own.
+/// Lean `SettledSpanData.spanData`. Start at zero even for a singleton.
+/// This is separate from reusing a batch's already signed level-zero
+/// settlement in `joined` (Lean `SettledData.settled_data_is_held`).
 pub fn span_data(roots: &[[u8; 32]]) -> [u8; 32] {
-    match roots {
-        [one] => *one,
-        _ => *bytes(&chain(&roots.iter().map(|r| dg(r)).collect::<Vec<_>>())),
-    }
+    *bytes(&chain(&roots.iter().map(|r| dg(r)).collect::<Vec<_>>()))
 }
 
 /// What the batches `parts` settle as at once: from the root before the first to the root after the last, with the exits of all in their order, and with the last entry of the inbox that one of them took. A successor
@@ -376,6 +375,8 @@ pub fn span_data(roots: &[[u8; 32]]) -> [u8; 32] {
 pub fn joined(shares: &Shares, inst: &Root, parts: &[Part]) -> Result<Settlement, String> {
     let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Err("no batch".into()) };
     if parts.len() == 1 {
+        // Its level-zero number has already signed the batch's own data
+        // root. Never ask for a second word under that one-time key.
         return Ok(first.settlement);
     }
     let level = u64::from(parts.len().trailing_zeros());
@@ -581,6 +582,27 @@ mod tests {
             l1_ref_slot: 100 + seq,
         };
         Part { seq, settlement: Settlement { statement, data: [60 + seq as u8; 32], nonce: 0, word: [0; 4] }, exits }
+    }
+
+    #[test]
+    fn span_data_starts_at_zero_even_for_one_root() {
+        let roots = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        // Lean chainFrom H Dg.zero ds = ds.foldl H Dg.zero.
+        let mut acc = [0u64; 4];
+        assert_eq!(span_data(&[]), *bytes(&acc));
+        for (i, root) in roots.iter().enumerate() {
+            let [a, b, c, d] = acc;
+            let [e, f, g, h] = dg(root);
+            acc = panzk_zkvm::sem_vm::HashSpongeKind::TurboShake12.hash64([a, b, c, d, e, f, g, h]);
+            assert_eq!(span_data(&roots[..=i]), *bytes(&acc));
+        }
+        assert_ne!(span_data(&roots[..1]), roots[0]);
+        let shares = Shares { first: 100, each: 100 };
+        let first = part(0, &[], vec![], 0);
+        let second = part(1, std::slice::from_ref(&first), vec![], 0);
+        let data = [first.settlement.data, second.settlement.data];
+        assert_eq!(joined(&shares, &INST, std::slice::from_ref(&first)).unwrap(), first.settlement);
+        assert_eq!(joined(&shares, &INST, &[first, second]).unwrap().data, span_data(&data));
     }
 
     /// A span settles as its batches do one after another, and nothing that one of them says is lost: not an exit, not an entry, not whose data it is.
