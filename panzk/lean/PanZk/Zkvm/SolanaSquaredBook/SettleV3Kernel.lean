@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3Sound
+import PanZk.Zkvm.SolanaSquaredBook.MempoolBook
 
 /-!
 # What a custody statement settles of the kernel
@@ -8,6 +9,8 @@ import PanZk.Zkvm.SolanaSquaredBook.SettleV3Sound
 * `custody_settles`: with that queue as the kernel's, the run is a batch of the kernel from the ledger under the root before to one under
   the root after, which takes in those records and pays the exits that the statement's tree is of; every transaction of it that wrote a
   Solana account is an order that ran.
+* `forced_custody_actions`: without a committee the very same actions are the records in
+  queue order, or the action counter wrapped. `SettledBy` bounds the record count alone.
 
 All hold unless the blocks `Q` that were compressed are `Broken`.
 -/
@@ -85,6 +88,194 @@ theorem Taken.next {ref : Word} : ∀ {i : Word} {rs : List Record} {ds : List C
 
 /-! ## The kernel -/
 
+/-- Custody never enters a call. In particular a refunded token costs one action. -/
+theorem Taken.owes_eq {ref i : Word} {rs : List Record} {ds : List Crossing}
+    (h : Taken H ref i rs ds) (es : List Crossing) : owes es i ds = rs.length := by
+  induction h with
+  | nil => rfl
+  | @cons i r x rs ds _ _ enters _ ih =>
+    have ne : x.kind ≠ kCall := by
+      cases enters with
+      | lamports => exact (by decide : kValue ≠ kCall)
+      | tokens =>
+        intro e
+        have t := tokenKind_low r.decimals
+        change tokenKind r.decimals = kCall at e
+        rw [e] at t
+        exact absurd t (by decide)
+    simp only [owes, ne, false_and, ite_false, ih, List.length_cons, Nat.add_comm 1]
+
+/-- The final header counts entries independently of the action word. -/
+theorem Run.final_inbox {k : Nat} {c : Cx} {x : Left} {r : Dg} (run : Run H Q k c x r)
+    (nb : ¬ Broken H Q) {u : L2State} (g : Good u) (w : StateIn H Q u) (ri : RootIn H Q u)
+    (root : rootOf H u = r) : u.inbox = c.inbox.toNat + x.deposits.length := by
+  induction run with
+  | halt c _ h₁ h₂ => exact (rel_of_root nb g w ri h₁ h₂ root.symm).inbox
+  | @more k k' c c' x y r step _ ih =>
+    have move : c'.inbox.toNat = c.inbox.toNat + x.deposits.length := by
+      cases step <;> first | rfl | exact succ_word (by assumption)
+    rw [ih root, move, Nat.add_assoc, Left.add, List.length_append]
+
+/-- An action either leaves the cursor alone or takes exactly its next entry. -/
+private theorem cursor_step {be : Backend Seal} {s u : L2State} {a : Action Seal}
+    (h : apply cfg be s a = some u) :
+    u.inbox = s.inbox ∨ u.inbox = s.inbox + 1 ∧ (a = .deposit ∨ ∃ d, a = .refund d) := by
+  cases a with
+  | exec e => exact .inl (Mempool.exec_inbox h)
+  | tick | register => obtain rfl := (Option.some.inj h).symm; exact .inl rfl
+  | create => obtain ⟨_, _, _, _, rfl⟩ := create_some h; exact .inl rfl
+  | upgrade =>
+    simp only [apply] at h
+    split at h
+    · obtain ⟨_, _, _, _, rfl⟩ := rekey_some h
+      exact .inl rfl
+    · cases h
+  | deposit =>
+    simp only [apply] at h
+    split at h
+    · cases h
+    split at h
+    · cases h
+    obtain rfl := (Option.some.inj h).symm
+    exact .inr ⟨rfl, .inl rfl⟩
+  | refund d =>
+    rw [(refund_some h).2.2]
+    exact .inr ⟨rfl, .inr ⟨d, rfl⟩⟩
+
+private theorem cursor_le {be : Backend Seal} {s u : L2State} {as : List (Action Seal)}
+    (h : applyAll cfg be s as = some u) : u.inbox ≤ s.inbox + as.length := by
+  induction as generalizing s with
+  | nil => obtain rfl := Option.some.inj h; exact Nat.le_refl _
+  | cons a as ih =>
+    simp only [applyAll] at h
+    split at h
+    · cases h
+    rename_i v ev
+    have := ih h
+    rw [List.length_cons]
+    rcases cursor_step ev with same | ⟨next, _⟩ <;> omega
+
+/-- One action per record, in queue order. A refund is possible only when credit fails. -/
+def forcedPlan (cfg : Config) (s : L2State) : List Record → List (Action Seal)
+  | [] => []
+  | r :: rs =>
+    let d := depositOf r
+    (if (Mempool.credit cfg s d).isSome then .deposit else .refund d) ::
+      forcedPlan cfg (Mempool.take cfg (fun _ _ => none) s d) rs
+
+/-- **D1.** The cursor, the word comparison and the queue determine the entire list and the
+end state. The only remaining alternative is at least one full turn of the action counter. -/
+theorem forced_custody_actions {be : Backend Seal} {s u : L2State} {as : List (Action Seal)}
+    {rs : List Record} (run : applyAll cfg be s as = some u)
+    (queue : ∀ j (hj : j < rs.length), cfg.deposits[s.inbox + j]? = some (depositOf rs[j]))
+    (cursor : u.inbox = s.inbox + rs.length) (few : rs.length < 2 ^ 64)
+    (count : w64 as.length = w64 rs.length) :
+    2 ^ 64 ≤ as.length ∨ as.length = rs.length ∧ as = forcedPlan cfg s rs ∧
+      u = Mempool.replay cfg (fun _ _ => none) s (rs.map depositOf) := by
+  by_cases big : 2 ^ 64 ≤ as.length
+  · exact .inl big
+  have len := w64_inj (Nat.lt_of_not_ge big) few count
+  refine .inr ⟨len, ?_⟩
+  clear few big count
+  induction rs generalizing as s with
+  | nil =>
+    have e : as = [] := List.length_eq_zero_iff.mp len
+    subst as
+    exact ⟨rfl, (Option.some.inj run).symm⟩
+  | cons r rs ih =>
+    cases as with
+    | nil => simp at len
+    | cons a as =>
+      have tail : as.length = rs.length := Nat.succ.inj len
+      simp only [applyAll] at run
+      split at run
+      · cases run
+      rename_i v ev
+      have le := cursor_le run
+      rw [List.length_cons] at cursor
+      rcases cursor_step ev with same | ⟨next, kind⟩
+      · omega
+      have first : cfg.deposits[s.inbox]? = some (depositOf r) := queue 0 (by simp)
+      have rest := ih run (fun j hj => by
+        rw [next, Nat.add_assoc, Nat.add_comm 1]
+        exact queue (j + 1) (Nat.succ_lt_succ hj)) (by omega) tail
+      have one : a = (if (Mempool.credit cfg s (depositOf r)).isSome then .deposit else .refund (depositOf r)) ∧
+          Mempool.take cfg (fun _ _ => none) s (depositOf r) = v := by
+        rcases kind with rfl | ⟨d, rfl⟩
+        · rw [Mempool.apply_deposit first] at ev
+          simp only [Mempool.take, ev, Option.isSome_some, ite_true]
+          exact ⟨trivial, rfl⟩
+        · obtain ⟨q, why, rfl⟩ := refund_some ev
+          obtain rfl := Option.some.inj (first.symm.trans q)
+          have fail : Mempool.credit cfg s (depositOf r) = none := by
+            simp only [depositOf, Option.isSome_none, Bool.false_eq_true, or_false] at why
+            change credited cfg s.accounts (depositOf r) = none at why
+            rw [Mempool.credit, why]; rfl
+          simp only [Mempool.take, fail, Option.isSome_none, Bool.false_eq_true, ite_false]
+          exact ⟨trivial, rfl⟩
+      simp only [forcedPlan, Mempool.replay, List.map_cons, List.foldl_cons, one.2]
+      exact ⟨by rw [one.1, rest.1], rest.2⟩
+
+/-- Each non-halt row can end at most one action. This is the size check needed
+when supplying a counted tape in place of the unbounded relational run. -/
+theorem Tape.action_bound {rows k : Nat} {c : Cx} {x : Left} {r : Dg}
+    (t : Tape H Q rows k c x r) : x.acts ≤ rows := by
+  induction t with
+  | halt => exact Nat.le_refl _
+  | @more rows k k' c c' x y r step _ ih =>
+    have le : x.acts ≤ 1 := by cases step <;> first | exact (Nat.zero_le 1) | exact (Nat.le_refl 1)
+    change x.acts + y.acts ≤ rows + 1
+    omega
+
+/-- The word equality alone cannot discharge the size alternative. -/
+#tooth tooth_action_word_wrap : w64 (2 ^ 64 + 1) = w64 1 ∧ 2 ^ 64 + 1 ≠ (1 : Nat) := by decide
+
+/-- A native credit followed by a token refund. A tick has the right cost for
+the second record but leaves the cursor one short. -/
+#tooth tooth_forced_refund :
+    let r : Record := ⟨0#64, 0#64, Dg.zero, 5#64, Dg.zero, Dg.zero, 0#64, Dg.zero⟩
+    let t := { r with seq := 1#64, mint := ⟨1#64, 0#64, 0#64, 0#64⟩ }
+    let c := { Example.cfg with bridged := fun a => a == native, deposits := [depositOf r, depositOf t] }
+    let s := { Example.start with accounts := [] }
+    let as : List (Action Seal) := [.deposit, .refund (depositOf t)]
+    let u := Mempool.replay c (fun _ _ => none) s ([r,t].map depositOf)
+    ∀ be : Backend Seal, applyAll c be s as = some u ∧
+      as.length < 2 ^ 64 ∧ as = forcedPlan c s [r,t] ∧ u.inbox = 2 ∧
+      (applyAll c be s [.deposit, .tick]).map (·.inbox) = some 1 ∧
+      ∃ ds, Taken H 0#64 0#64 [r,t] ds ∧ as.length = owes [] 0#64 ds := by
+  intro r t c s as u be
+  obtain ⟨x, hx⟩ := EntersAs.total H r
+  obtain ⟨y, hy⟩ := EntersAs.total H t
+  have taken : Taken H 0#64 0#64 [r,t] [x,y] :=
+    .cons rfl (Nat.le_refl _) hx (.cons rfl (Nat.le_refl _) hy (.nil _))
+  have keeps : Mempool.Keeps (fun _ _ => none) := fun _ _ _ e => nomatch e
+  have two : u.inbox = 2 := by
+    simp only [u, Mempool.replay, List.map_cons, List.map_nil, List.foldl_cons, List.foldl_nil,
+      Mempool.take_inbox keeps]
+    rfl
+  let v := Mempool.take c (fun _ _ => none) s (depositOf r)
+  have first : apply c be s .deposit = some v := by rfl
+  have second : apply c be v (.refund (depositOf t)) = some u := by
+    have nonzero : t.mint ≠ Dg.zero := by change (⟨1#64,0#64,0#64,0#64⟩ : Dg) ≠ Dg.zero; decide
+    have off : c.bridged (depositOf t).asset = false := by
+      simp only [depositOf, nonzero, ite_false]
+      change (mintAsset ⟨1#64,0#64,0#64,0#64⟩ == native) = false
+      decide
+    have fail : credited c v.accounts (depositOf t) = none := by simp [credited, off]
+    rw [apply, ite_eq_left ⟨rfl, .inl fail⟩]
+    change some (Mempool.back v) = some (Mempool.take c (fun _ _ => none) v (depositOf t))
+    rw [Mempool.take, Mempool.credit, fail]; rfl
+  have run : applyAll c be s as = some u := by
+    rw [show as = [.deposit, .refund (depositOf t)] from rfl, applyAll_one first, applyAll_one second]
+    rfl
+  have queue : ∀ j (hj : j < [r,t].length), c.deposits[s.inbox + j]? = some (depositOf [r,t][j]) := by
+    intro j hj
+    have cases : j = 0 ∨ j = 1 := by simp at hj; omega
+    rcases cases with rfl | rfl <;> rfl
+  have lt : as.length < 2^64 := (by decide : 2 < 2^64)
+  have plan := (forced_custody_actions run queue two lt rfl).resolve_left (Nat.not_le.mpr lt)
+  exact ⟨run, lt, plan.2.1, two, by rfl, _, taken, (taken.owes_eq []).symm⟩
+
 /-- **A proof of the custody book settles a batch of the kernel.** The ledger `st` is under the root before, and the queue `cfg.deposits`
 has the records the run walked at the ledger's count of entries. Then some actions of the kernel, under the verifiers that take orders and
 what keys say and nothing else, take `st` to a ledger under the root after; they pay the exits that the statement's tree is of, and every
@@ -100,11 +291,15 @@ theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h
       ((∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf rs[j])) →
         ∃ (acts : List (Action Seal)) (st' : L2State), applyAll cfg (closedBackend H Q P inst) st acts = some st' ∧
           rootOf H st' = s.post ∧ acts.flatMap exitsOf = es.map (fun x => x.pays) ∧
+          es.length ≤ 2048 ∧ st'.inbox = st.inbox + rs.length ∧
+          (s.committee = Dg.zero → w64 acts.length = w64 rs.length ∧
+            (2 ^ 64 ≤ acts.length ∨ acts.length = owes es (w64 st.inbox) ds ∧
+              acts = forcedPlan cfg st rs ∧ st' = Mempool.replay cfg (fun _ _ => none) st (rs.map depositOf))) ∧
           ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
             ∃ m t, applyAll cfg (closedBackend H Q P inst) st before = some m ∧ RanAt H P cfg inst m x t) := by
   by_cases nb : Broken H Q
   · exact .inl nb
-  obtain ⟨inst, here, x, i0, rs, ds, es, prev, io, step, hin, named, ⟨acc, done, reg, held, fees, slot, bond, o₁, o₂, o₃⟩, taken, carried, hd, ed, he, ee, _,
+  obtain ⟨inst, here, x, i0, rs, ds, es, prev, io, step, hin, named, ⟨acc, done, reg, held, fees, slot, bond, o₁, o₂, o₃⟩, taken, carried, hd, ed, he, ee, exitsFit,
     _, _, exits, count, total, inbox, upTo, few, approved, forced⟩ := h
   -- The count of entries that the run opened is the ledger's.
   have i0e : i0 = w64 st.inbox := by
@@ -122,10 +317,21 @@ theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h
     refine ⟨x, step, hin, named, ?_⟩
     rw [ed, ee]
     simp only [Ac.words, Ac.after, zeroAc, chain, BitVec.zero_add]
-  rcases closed_settles_on_l1 bc hd he closed g w ri e nd with b | ⟨acts, st', run, root, _, pays, orders⟩
+  haveI : Nonempty Seal := ⟨none⟩
+  rcases closed_settles bc (closedBackend_keys inst) (closedBackend_orders inst) hd he closed g w ri e nd with
+    b | ⟨acts, st', run, g', w', ri', root, len, pays⟩
   · exact absurd b nb
-  · exact ⟨acts, st', run, root, pays, orders⟩
+  have cursor : st'.inbox = st.inbox + rs.length := by
+    obtain ⟨k, c, op, ci, h₁, h₂, ep, tape⟩ := step
+    have rel := rel_of_root nb g w ri h₁ h₂ (ep.trans e.symm)
+    have dep := inBlocks_inj (chain_eq nb hd hin.deposits ed)
+    rw [tape.final_inbox nb g' w' ri' root, rel.inbox, taken.length, dep]
+  refine ⟨acts, st', run, root, pays, exitsFit, cursor, fun z => ?_, closed_batch_is_orders bc run⟩
+  have count := len.trans (forced z).2
+  rw [taken.owes_eq]
+  exact ⟨count, forced_custody_actions run queue cursor few count⟩
 
-#assert_std_axioms tokenKind_low EntersAs.entryIs Taken.next custody_settles
+#assert_std_axioms tokenKind_low EntersAs.entryIs Taken.next Taken.owes_eq Run.final_inbox
+  forced_custody_actions Tape.action_bound tooth_action_word_wrap tooth_forced_refund custody_settles
 
 end PanZk.Zkvm.SolanaSquared.Book
