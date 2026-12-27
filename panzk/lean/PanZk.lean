@@ -606,3 +606,5 @@ import PanZk.Zkvm.TransparentHidingSpec
 import PanZk.Zkvm.TransparentHidingWireSpec
 
 import PanZk.Zkvm.WalletAuthorityBookSound
+
+import PanZk.Pool.CompactDarkOrder
