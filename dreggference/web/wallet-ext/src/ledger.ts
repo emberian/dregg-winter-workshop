@@ -7,12 +7,12 @@
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeNamesV2, type NodeState, NotTaken, type PolytopeCover, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
-import { CLEAN_VAULT_BYTES, CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof } from "./custody.ts";
+import { CLEAN_VAULT_BYTES, CleanVault, checkLeaseOperation, registrationUpload, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
-import type { BlindEvaluation, Claim, Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
+import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { evidence, transactions } from "./tape.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
@@ -94,6 +94,8 @@ function wireVenueAction(a: VenueOrderAction): Record<string, unknown> {
 /** The state an account is made with that a key alone signs for. It says nothing. */
 const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 
+type TokenExit = { mint: string; amount: string; decimals: number };
+type LinkTokens = [asset: string, amount: string];
 export type Entry = {
   id: string; at: number; title: string; status: "working" | "done" | "failed" | "unconfirmed"; detail: string;
   /** The batch that has it. */
@@ -105,13 +107,13 @@ export type Entry = {
   /** A forced L1 entry, before the ledger executes it. */
   inboxSeq?: string;
   inbox?: string;
-  /** Lamports on their way to L1. */
-  exit?: { to: string; lamports: string; index: number; claimed: boolean; ofNote?: boolean };
+  /** SOL or tokens on their way to L1. A token exit pays zero lamports. */
+  exit?: { token?: TokenExit; to: string; lamports: string; index: number; claimed: boolean; ofNote?: boolean };
   /** The same before a batch is known to have it: noted before the action is handed in, so that no lost answer and no closed page loses it. The batches from `from` on
    *  are still to be looked through, up to `until`. */
-  leaving?: { to: string; lamports: string; from: string; until: string; ofNote: boolean } | undefined;
+  leaving?: { token?: TokenExit; to: string; lamports: string; from: string; until: string; ofNote: boolean } | undefined;
   /** Lamports in an account that this seed opens, for whoever has it. */
-  link?: { seed: string; lamports: string; taken: boolean };
+  link?: { tokens?: LinkTokens; seed: string; lamports: string; taken: boolean };
   /** Saved before the signing wallet can send the order. Match its local receipt after an interruption. */
   draft?: { sell: boolean; amount: string; least: string; to?: string; delegated?: boolean; useKeeper?: boolean; tradeNow?: boolean } | undefined;
   /** An offer of a shielded note, by the intent's commitment and the note's nullifier. `gone`: its note is spent, or no batch fills it any more. */
@@ -141,9 +143,9 @@ export type Letter = { number: string; seed: string };
 /** An offer that no batch has filled yet. Its note is not spent. `over`: no batch fills it any more. */
 export type Waiting = { id: string; sell: boolean; amount: string; least: string; until: string; over: boolean; cleared?: boolean; unknown?: boolean; /** Its sum was opened and paid nobody: the note is in no other, and has to be taken back before it is offered again. */ opened?: boolean; /** Owner's wait ran out without clearing; ask wait on / trade now / take back (never fall back silently). */ waited?: boolean; waitUntilMs?: number; tradeNow?: boolean; windowTotal?: number; windowNonPublic?: number; windowPublicMaker?: number };
 /** `untold`: it is paid to a name, and whoever has the name was not told, so that they cannot take it. */
-export type Payment = { id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
+export type Payment = { tokens?: LinkTokens; id: string; seed: string; lamports: string; taken: boolean; name?: string; untold?: boolean };
 /** `ofNote`: a note paid it. Whoever then asks Solana for the payment signs for it there, beside the address that is paid. */
-export type Exit = { id: string; seq: string; to: string; lamports: string; settled: boolean; claimed: boolean; ofNote: boolean };
+export type Exit = { token?: TokenExit; id: string; seq: string; to: string; lamports: string; settled: boolean; claimed: boolean; ofNote: boolean };
 type Or<T> = T | { error: string };
 export type Overview = {
   network: { name: string; node: string };
@@ -566,7 +568,7 @@ export class Ledger {
         : this.#claim(a).then(x => x.claimed)) === true);
       // Somebody else had it paid, as the network's faucet does.
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
-      return { id: a.id, seq: a.seq!, to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
+      return { id: a.id, seq: a.seq!, ...(a.exit!.token && { token: a.exit!.token }), to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
     }));
     const [exits, links, { names, letters }] = await Promise.all([exitsPromise, linksPromise, lettersPromise]);
     return { names, letters, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
@@ -582,12 +584,12 @@ export class Ledger {
       if (a.status === "failed" && a.seq === undefined && mode !== "all" && !(wanted && wanted.has(a.id))) return [];
       const check = mode === "all" || (wanted ? wanted.has(a.id) : checkedOpen++ < cap);
       if (!check) {
-        return [{ id: a.id, seed, lamports, taken: false, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+        return [{ id: a.id, seed, lamports, ...(a.link!.tokens && { tokens: a.link!.tokens }), taken: false, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
       }
       const now = await stillIn(a.link!, s => this.payment(s));
       if (now === null) return [];
-      if (now === 0n) await this.#note(a.id, { link: { seed, lamports, taken: true } });
-      return [{ id: a.id, seed, lamports, taken: now === 0n, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
+      if (now === 0n) await this.#note(a.id, { link: { ...a.link!, taken: true } });
+      return [{ id: a.id, seed, lamports, ...(a.link!.tokens && { tokens: a.link!.tokens }), taken: now === 0n, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
     }))).flat();
   }
 
@@ -1153,14 +1155,14 @@ export class Ledger {
   }
 
   /** Hand in the action `act`, which takes `lamports` to `to` on Solana and says the first batch that may have it; and find it there. */
-  async #leaves(id: string, node: Node, n: Network, to: string, lamports: bigint, act: () => Promise<bigint | Enqueued>, ofNote = false): Promise<Partial<Entry>> {
+  async #leaves(id: string, node: Node, n: Network, to: string, lamports: bigint, act: () => Promise<bigint | Enqueued>, ofNote = false, token?: TokenExit): Promise<Partial<Entry>> {
     const from = BigInt((await node.state()).batches);
-    await this.#note(id, { leaving: { to, lamports: String(lamports), from: String(from), until: String(from + LOOKS), ofNote } });
+    await this.#note(id, { leaving: { ...(token && { token }), to, lamports: String(lamports), from: String(from), until: String(from + LOOKS), ofNote } });
     const seq = await act();
     if (typeof seq !== "bigint") return queued(seq);
     const s = await node.state();
     this.#checked(n, s);
-    const left = await this.#left(node, seq, BigInt(s.batches), to, lamports, ofNote);
+    const left = await this.#left(node, seq, BigInt(s.batches), to, lamports, ofNote, token);
     if (!left) throw new Unconfirmed("The wallet is still looking for the batch that pays this exit.");
     return left;
   }
@@ -1168,7 +1170,7 @@ export class Ledger {
   /** Look for what an entry says is leaving in the batches that came since the last look. One that none of them has was never taken by the node. */
   async #looks(node: Node, s: NodeState, a: Entry): Promise<void> {
     const { to, lamports, from, until, ofNote } = a.leaving!, now = BigInt(s.batches), end = now < BigInt(until) ? now : BigInt(until);
-    const left = await failing(this.#left(node, BigInt(from), end, to, BigInt(lamports), ofNote));
+    const left = await failing(this.#left(node, BigInt(from), end, to, BigInt(lamports), ofNote, a.leaving!.token));
     if (left && "error" in left) return;
     const change: Partial<Entry> = left ? { status: "done", ...left } : { leaving: end === BigInt(until) ? undefined : { ...a.leaving!, from: String(end) } };
     Object.assign(a, change);
@@ -1176,12 +1178,12 @@ export class Ledger {
   }
 
   /** Find the exit in the batches from `from` to before `end`, by the headers. */
-  async #left(node: Node, from: bigint, end: bigint, to: string, lamports: bigint, ofNote = false): Promise<Partial<Entry> | null> {
+  async #left(node: Node, from: bigint, end: bigint, to: string, lamports: bigint, ofNote = false, token?: TokenExit): Promise<Partial<Entry> | null> {
     const known = new Set((await this.activity()).filter(a => a.exit).map(a => a.seq + "/" + a.exit!.index));
     for (let seq = from; seq < end; seq++) {
-      const b = await node.batch(seq), paying = await this.#paying(b, to);
+      const b = await node.batch(seq), paying = await this.#paying(b, to, token);
       const found = paying.find(x => BigInt(b.exits[x]!.lamports) === lamports && !known.has(seq + "/" + x));
-      if (found !== undefined) return { seq: String(seq), moved: String(-(lamports + FEE)), exit: { to, lamports: String(lamports), index: found, claimed: false, ...(ofNote ? { ofNote } : {}) }, leaving: undefined, detail: "" };
+      if (found !== undefined) return { seq: String(seq), moved: String(-(lamports + FEE)), exit: { ...(token && { token }), to, lamports: String(lamports), index: found, claimed: false, ...(ofNote ? { ofNote } : {}) }, leaving: undefined, detail: "" };
     }
     return null;
   }
@@ -1341,6 +1343,12 @@ export class Ledger {
       records: paid.map(([, p]) => ({ commitment_hex: p.record.commitment, leaf_index: 0, ciphertext_hex: p.record.ciphertext, body_hex: p.record.body })),
     });
     const action = (s: typeof signed): Record<string, unknown> => {
+      if (what.tokensOut) {
+        const { mint, decimals, amount, to } = what.tokensOut;
+        return { kind: "tokens_out", salt: words(salt), from: words(s.from), from_new_commitment: stays,
+          mint_hex: mint, decimals: Number(decimals), amount: new U64(String(amount)), to_hex: to, fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null };
+      }
+      const pair = ((what.give ?? what.take)?.link as { tokens?: LinkTokens } | undefined)?.tokens;
       if (what.shieldReturn) {
         const paid = s.returned;
         if (!paid || paid.length !== (lamports === 0n ? 1 : 2) || paid[0]?.[0] !== what.shieldReturn.asset || paid[0]?.[1].amount !== what.shieldReturn.tokens ||
@@ -1349,7 +1357,7 @@ export class Ledger {
       }
       return s.paid ? shield(s, [["0", s.paid]]) : of ? { ...of, salt: words(salt), auth_hex: s.auth.join(","), signer_pubkey_hex: null } : to ? { kind: "agent_move", address_hex: to.address, what: to.what, number: words(salt)[0], with: agent(s) } : { kind: "transfer_or_exit", salt: words(salt), from: words(s.from), from_new_commitment: stays, to: s.to === null ? null : words(s.to),
       to_new_commitment: s.to === null ? null : stays, to_new_vk: under === undefined ? null : words(under), exit_recipient_hex: leave?.to ?? null,
-      lamports: new U64(lamports), asset: new U64(0n), token_amount: new U64(0n), fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null };
+      lamports: new U64(lamports), asset: new U64(pair?.[0] ?? 0n), token_amount: new U64(pair?.[1] ?? 0n), fee: new U64(fee), auth_hex: s.auth.join(","), signer_pubkey_hex: null };
     };
     /** What was signed so far, and the first batch that was not looked through for it. */
     const txs = new Set([signed.tx]);
@@ -1591,25 +1599,31 @@ export class Ledger {
 
   /** Lamports in the account that a link's seed opens: `null` when no batch has made it. */
   async payment(seed: string): Promise<string | null> {
+    return (await this.paymentAccount(seed))?.lamports ?? null;
+  }
+
+  async paymentAccount(seed: string) {
     const { address } = this.wallet.core.call<{ address: string }>({ link: { vault: (await this.#sides()).n.vault, seed } });
-    return (await this.#account(address))?.lamports ?? null;
+    return this.#account(address);
   }
 
   /** Pay whoever gets a link. The seed that opens it is in the list of what was done before anything is paid. */
-  give(lamports: bigint): Promise<Entry> {
-    return this.#do("Sent by link", async id => ({ seq: (await this.#given(id, lamports)).seq, moved: String(-(lamports + FEE)), detail: "" }));
+  give(lamports: bigint, tokens?: LinkTokens): Promise<Entry> {
+    return this.#do("Sent by link", async id => ({ seq: (await this.#given(id, lamports, tokens)).seq, moved: String(-(lamports + FEE)), detail: "" }));
   }
 
   /** Lamports into the account of a fresh seed: the seed, and the batch. */
-  async #given(id: string, lamports: bigint): Promise<{ seed: string; seq: string }> {
+  async #given(id: string, lamports: bigint, tokens?: LinkTokens): Promise<{ seed: string; seq: string }> {
     // A payment tried again at the same state of the account is into the same link, so that it is the same transaction.
     // In another network the account may stand at the same nonce, and whoever has the first link would open the second.
     const { vault } = (await this.#pinned()).n, a = await this.#mine(), kept = await this.#lists.get("link") as { vault: string; nonce: string; seed: string } | undefined;
+    if (tokens && lamports <= 0n) throw new Error("Include SOL for the recipient’s fee.");
+    if (tokens && (tokens[0] !== a.asset || BigInt(tokens[1]) <= 0n || BigInt(tokens[1]) > BigInt(a.tokens))) throw new Error("Insufficient token balance.");
     const seed = kept?.vault === vault && kept.nonce === a.nonce ? kept.seed : [...crypto.getRandomValues(new Uint8Array(32))].map(x => x.toString(16).padStart(2, "0")).join("");
     await this.#lists.set("link", { vault, nonce: a.nonce, seed });
     const to = this.wallet.core.call<{ address: string; key: string }>({ link: { vault, seed } });
-    await this.#note(id, { link: { seed, lamports: String(lamports), taken: false } });
-    const seq = await this.#update(a, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE } } }, to.key);
+    await this.#note(id, { link: { seed, lamports: String(lamports), taken: false, ...(tokens && { tokens }) } });
+    const seq = await this.#update(a, lamports, FEE, { give: { link: { seed, nonce: "0", commitment: PLAIN_STATE, ...(tokens && { tokens }) } } }, to.key);
     await this.#note(id, { seq: String(seq) });
     // The batch has it. Whoever has the link may have been here already.
     await this.#appears(() => this.payment(seed));
@@ -1630,9 +1644,47 @@ export class Ledger {
         await this.#make(node, n, await this.wallet.oneTimeKey());
         await this.#appears(there);
       }
-      const seq = await this.#update(await this.#mine(), BigInt(from.lamports), 0n, { take: { link: { seed, nonce: from.nonce, commitment: from.commitment } } });
+      const recipient = await this.#mine();
+      if (from.tokens !== "0" && recipient.tokens !== "0" && from.asset !== recipient.asset)
+        throw new Error("Move the other token out of your account before taking this payment.");
+      const seq = await this.#update(recipient, BigInt(from.lamports), 0n, { take: { link: { seed, nonce: from.nonce, commitment: from.commitment, ...(from.tokens !== "0" && { tokens: [from.asset, from.tokens] }) } } });
       await this.#ended(seed);
       return { seq: String(seq), moved: from.lamports, detail: "" };
+    });
+  }
+
+  /** SPL deposits and exits use the very same mint and decimals on both sides. */
+  async #token(b: BridgedMint, amount: bigint) {
+    const { n, here, node, me } = await this.#pinned(), account = await this.#mine();
+    if (!n.oneTime || !n.proved || !n.bridgedMints?.some(x => x.mint === b.mint && x.decimals === b.decimals && x.asset === b.asset))
+      throw new Error("This network has no such bridged mint.");
+    if (amount <= 0n || amount >= 1n << 62n) throw new Error("Enter a positive token amount within the ledger limit.");
+    if (account.tokens !== "0" && account.asset !== b.asset) throw new Error("This account already holds a different token.");
+    return { n, here, node, me, account };
+  }
+
+  depositTokens(b: BridgedMint, amount: bigint): Promise<Entry> {
+    return this.#do("Added SPL tokens", async () => {
+      const { n, here, account } = await this.#token(b, amount);
+      const expected = BigInt(account.tokens) + amount;
+      if (expected >= 1n << 62n) throw new Error("The balance would exceed the ledger limit.");
+      const vault = new CleanVault(this.wallet, n);
+      const { signature, inboxSeq, inbox } = await vault.deposit(here, amount, b.mint, undefined, undefined, b.decimals);
+      for (const end = Date.now() + 90_000; Date.now() < end; await wait(500)) {
+        const now = await this.#account(here);
+        if (now?.asset === b.asset && BigInt(now.tokens) === expected && BigInt((await vault.head()).consumedSeq) > BigInt(inboxSeq))
+          return { seq: now.seq, signature, inboxSeq, inbox, detail: `${amount} base units deposited.` };
+      }
+      return { signature, inboxSeq, inbox, detail: "Solana accepted the deposit. Check the account before making another deposit." };
+    });
+  }
+
+  withdrawTokens(b: BridgedMint, amount: bigint, address: string): Promise<Entry> {
+    return this.#do("Sent SPL tokens to Solana", async id => {
+      const { n, node, me, account } = await this.#token(b, amount);
+      if (BigInt(account.tokens) < amount || BigInt(account.lamports) < FEE) throw new Error("The account needs the tokens and the SOL fee.");
+      const to = address.trim() ? address32(address) : me, token = { mint: b.mint, decimals: b.decimals, amount: String(amount) };
+      return this.#leaves(id, node, n, to, 0n, () => this.#update(account, 0n, FEE, { tokensOut: { ...token, decimals: String(b.decimals), to } }), false, token);
     });
   }
 
@@ -1785,7 +1837,7 @@ export class Ledger {
     n: Network,
     what: Record<string, unknown>,
     action: Record<string, unknown>,
-    opts: { lamports?: bigint; withSalt?: boolean } = {},
+    opts: { lamports?: bigint; withSalt?: boolean; bid?: boolean } = {},
   ): Promise<T> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -1799,7 +1851,7 @@ export class Ledger {
           what,
           until, salt,
         },
-      }) as { auth: string[]; uses?: { nonce: string }[]; change: Change | null; until: string };
+      }) as { tx: string; auth: string[]; uses?: { nonce: string; digest: string }[]; change: Change | null; until: string };
       if (signed.change !== null) {
         const changeSlot = (await node.next()).slot;
         try {
@@ -1836,7 +1888,17 @@ export class Ledger {
         if (used === undefined) throw new Error("The wallet did not record the nonce it signed for this listing.");
         once = { once: new U64(used) };
       }
-      const act = {
+      const bid = opts.bid ? { ...action, owner_key: words(here), fee: new U64(FEE), until: new U64(signed.until) } : null;
+      if (bid) {
+        const q = await node.marketQuote<{ tx: string; holder: string; home: string; message_hex: string; nonce: string;
+          until: string; lamports: string; amount: string; rights: unknown[]; proofMode: string }>({ venue: "venue_order", order: bid });
+        const last = signed.uses?.at(-1);
+        if (!last || q.proofMode !== "l1_proof" || q.home !== action.address || q.holder !== here ||
+          q.tx !== signed.tx || q.nonce !== last.nonce || q.message_hex !== last.digest || q.until !== signed.until ||
+          BigInt(q.lamports) !== -(opts.lamports! + FEE) || q.amount !== "0" || q.rights.length !== 0)
+          throw new Error("The partition bid changed. Check the book and review it again.");
+      }
+      const act = bid ? { act: "venue_order", order: bid, signature_hex: signed.auth[0] } : {
         ...action, ...once, owner_key: words(here), signer_pubkey_hex: "",
         fee: new U64(FEE),
         ...(opts.withSalt ? { salt: words(salt) } : { until: new U64(signed.until) }),
@@ -1898,6 +1960,50 @@ export class Ledger {
       );
       const { asset } = await this.#markets(node), { seq } = await this.#at(node, n, before.slot);
       return { seq, moved: String(-net - FEE), detail: `${base > 0n ? "Got" : "Gave"} ${base > 0n ? base : -base} units of asset ${asset}.` };
+    });
+  }
+
+  /** The public hall is a separate account from both its issuer and the private note market. */
+  hallBid(hall: string, mask: bigint, lots: bigint, limit: bigint): Promise<Entry> {
+    return this.#do("Bid in a partition hall", async () => {
+      const { node, n } = await this.#pinned(), m = await this.#markets(node);
+      const listing = m.bearerPartitions?.find(p => p.hall?.address === hall), h = listing?.hall;
+      if (!h || !n.oneTime || !n.proved || listing?.proofMode !== "l1_proof" || h.proofMode !== "l1_proof" ||
+        !m.venueProofs?.some(v => v.venue === "hall" && v.address === hall && v.proofMode === "l1_proof"))
+        throw new Error("No proof-settled public hall at this address.");
+      const before = await node.state(), deposit = lots * limit;
+      if (h.cleared || BigInt(before.slot) + 1n >= BigInt(h.closes) || h.orders.length >= h.maxOrders)
+        throw new Error("This hall has no space for another bid.");
+      if (mask < 1n || mask > 3n || lots <= 0n || limit <= 0n || deposit + FEE >= 1n << 62n ||
+        BigInt((await this.#mine()).lamports) < deposit + FEE) throw new Error("Check the bid and available SOL.");
+      const rows = h.orders.map(o => [...words(o.owner).map(w => String(w.n)), o.sell ? "1" : "0",
+        String(o.mask), o.lots, o.limit, o.cash, ...o.units, "0"]);
+      const reply = await this.#signedVenue<{ address: string; proofMode: string }>(node, n, { hallBid: { hall, mask, lots, limit, rows } },
+        { address: hall, number: new U64(BigInt(rows.length)), action: { do: "bid", mask: new U64(mask), lots: new U64(lots), limit: new U64(limit) } },
+        { lamports: deposit, bid: true });
+      if (reply.address !== hall || reply.proofMode !== "l1_proof") throw new Unconfirmed("Check your bid before submitting another.");
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(-deposit - FEE), detail: "The public hall holds the deposit until clearing or expiry." };
+    });
+  }
+
+  /** A one-time order changes one kind of a bound dealer's bearer balances. */
+  dealerFill(name: string, issuer: string, kind: bigint, delta: bigint, cost: bigint): Promise<Entry> {
+    return this.#do(name, async () => {
+      const { node, n } = await this.#pinned(), m = await this.#markets(node);
+      const market = m.claims.find(c => c.dealer?.address === issuer), d = market?.dealer;
+      if (!market || !d || !n.oneTime || d.proofMode !== "l1_proof") throw new Error("No proof-settled dealer here.");
+      this.#requireProofVenue("scoringDealer", venueMode(d.proofMode, m.venueProofs, issuer, "scoringDealer"));
+      const buy = delta > 0n, amount = buy ? delta : -delta, net = buy ? cost : -cost;
+      if (!amount || net <= 0n || kind < 0n || kind >= BigInt(d.inventory.length)) throw new Error("Invalid dealer quote.");
+      if (BigInt((await this.#mine()).lamports) < cost + FEE) throw new Error("Not enough SOL for this purchase and fee.");
+      const number = crypto.getRandomValues(new BigUint64Array(1))[0]!;
+      const before = await node.state();
+      await this.#signedVenue(node, n, { dealer: { issuer, number, kind, buy, units: amount } }, {
+        act: "dealer_fill", market: words(market.of.address), number: new U64(number), kind: new U64(kind), units: new U64(delta), cost: new U64(cost),
+      }, { lamports: net });
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: String(-cost - FEE), detail: `${amount} bearer units ${buy ? "received" : "returned"}.` };
     });
   }
 
@@ -2897,9 +3003,12 @@ export class Ledger {
   // --- Claims on L1 ---
 
   /** The numbers of the exits of `b` that pay `to`. */
-  async #paying(b: NodeBatch, to: string): Promise<number[]> {
+  async #paying(b: NodeBatch, to: string, token?: TokenExit): Promise<number[]> {
     // An exit of tokens is no lamports to anybody.
     const paying = this.wallet.core.call<number[]>({ exits: { pins: await this.wallet.pins(), of: this.#exits(b), to } });
+    // The same WASM call verified the whole exit list against the pinned header.
+    if (token) return b.exits.flatMap((x, i) => x.recipient_hex === to && x.kind === 5 + token.decimals * 256 &&
+      x.what_hex === token.mint && x.tokens === token.amount ? [i] : []);
     return paying.filter(i => b.exits[i]!.tokens == null);
   }
   #exits(b: NodeBatch) { return { header: b.header_hex, exits: b.exits.map(x => ({ to: x.recipient_hex, lamports: x.tokens ?? x.lamports, kind: String(x.kind), data: x.what_hex })) }; }
@@ -2940,15 +3049,16 @@ export class Ledger {
         const client = new CleanVault(this.wallet, n), batch = BigInt(a.seq);
         if (!await client.claimed(batch, a.exit.index)) {
           const b = await new Node(n.sequencer).batch(batch);
-          const proof = nativeExitProof(n.vault, batch, b.exits, a.exit.index);
-          if (proof.recipient !== a.exit.to || proof.amount !== BigInt(a.exit.lamports)) throw new Error("The exit has changed.");
+          const proof = valueExitProof(n.vault, batch, b.exits, a.exit.index, a.exit.token?.mint);
+          if (proof.recipient !== a.exit.to || proof.amount !== BigInt(a.exit.token?.amount ?? a.exit.lamports)) throw new Error("The exit has changed.");
           const signature = await client.claimExit(proof, undefined, by);
           await this.#note(id, { exit: { ...a.exit, claimed: true } });
-          return { seq: a.seq, signature, detail: `${a.exit.lamports} lamports arrived at the address on Solana.` };
+          return { seq: a.seq, signature, detail: a.exit.token ? `${a.exit.token.amount} base units arrived on Solana.` : `${a.exit.lamports} lamports arrived at the address on Solana.` };
         }
         await this.#note(id, { exit: { ...a.exit, claimed: true } });
         return { seq: a.seq, detail: "It was paid already." };
       }
+      if (a.exit.token) throw new Error("SPL withdrawals require a proof vault.");
       const { of, record, claimed } = await this.#claim(a);
       if (!claimed) {
         const [has, least] = await Promise.all([solana.balance(base58(a.exit.to)), solana.rent(0)]);

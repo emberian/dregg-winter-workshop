@@ -5,7 +5,7 @@
 //   starting one (`localnet up --demo`): SOLANA_SQUARED_BIN=<solana-squared> SOLANA_SQUARED_SBF_SO=<vault program> [DIST=dist] node --test scripts/demo-journeys.test.mjs
 // Put dsig_solana_sbf.so beside the vault or set DSIG_SOLANA_SBF_SO to the private-note verifier.
 // PLAYWRIGHT names Playwright's index.mjs where it is not installed. DEMO_ONLY=account,link runs some rows; DEMO_SHOTS=<dir> keeps a picture of the page where a row ends.
-// The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
+// The rows: account, apps, private, credential, link, withdraw, name, agent, passkey, request, crossing, spl_crossing, pool, ladder, liquidity, markets (hall, pool, books, claims: `markets-check.mjs`), pages, bridge, gauge, studio, senders; and where the network has one-time
 // keys, notes, payments and keys. For those DEMO_SITE is a front with the network at /node, by a name, since a passkey is of no numeric address; for keys it has a second network at /play. A row whose part the network does not run is skipped, and says so.
 import assert from "node:assert/strict";
 import { flowProof, venueTakesActs } from "../src/lib/settlement.ts";
@@ -26,8 +26,10 @@ import { announce, solanaKey, DEMO_BUY_SOL, noteTotal, reviewPrivateBuy, checkCl
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const only = env.DEMO_ONLY?.split(","), runs = row => !only || only.includes(row);
-const T = Number(env.DEMO_PATIENCE_MS ?? 300_000), shots = env.DEMO_SHOTS;
+const T = Number(env.DEMO_PATIENCE_MS ?? (only?.includes("spl_crossing") ? 2_400_000 : 300_000)), shots = env.DEMO_SHOTS;
 if (shots) mkdirSync(shots, { recursive: true });
+// Run spl_crossing alone with the custody verifier. The normal venues vault has no SPL reserve.
+const spl = only?.length === 1 && only[0] === "spl_crossing" && !env.DEMO_NODE && !env.DEMO_SITE ? solanaKey() : undefined;
 const batch = { timeout: T };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const until = async (what, f, within = T) => { for (const end = Date.now() + within; Date.now() < end; await sleep(250)) { const x = await f(); if (x) return x; } throw new Error(what + ": not within " + within / 1000 + " s"); };
@@ -47,12 +49,16 @@ before(async () => {
     const bin = env.SOLANA_SQUARED_BIN, program = env.SOLANA_SQUARED_SBF_SO;
     assert.ok(bin && program, "Name a network that runs (DEMO_SITE, DEMO_NODE), or the node and the vault program to start one (SOLANA_SQUARED_BIN, SOLANA_SQUARED_SBF_SO).");
     const dir = mkdtempSync(join(tmpdir(), "demo-journeys-"));
-    let base = 23_000 + (process.pid % 250) * 96;
+    const feeds = !spl && env.DEMO_BEARER_FEEDS;
+    let base = spl || feeds ? 28400 : 23_000 + (process.pid % 250) * 96;
+    if (spl || feeds) assert.ok((await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean), "Localnet ports are in use");
     while (!(await Promise.all(Array.from({ length: 96 }, (_, i) => free(base + i)))).every(Boolean)) base = 23_000 + ((base - 23_000 + 96) % 28_000);
     let faucet;
     down = () => { faucet?.kill(); try { execFileSync(bin, ["localnet", "down", "--dir", join(dir, "net")], { stdio: "ignore", timeout: 60_000 }); } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
     const offers = env.DEMO_OFFERS ? ["--offers", resolve(env.DEMO_OFFERS)] : [];
-    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", "--slot-orders", "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
+    const mode = spl ? ["--bridge-mint", spl.address + ":6", "--no-pool", "--no-agent", "--relays", "0", "--max-seqs", "32"] : ["--slot-orders"];
+    if (feeds) mode.push("--bearer-feeds", resolve(feeds), "--no-agent", "--relays", "0", "--max-seqs", "64");
+    execFileSync(bin, ["localnet", "up", "--dir", join(dir, "net"), "--base-port", String(base), "--profile", env.DEMO_PROFILE ?? "one-sequencer", "--demo", ...mode, "--slot-len", "1", "--provers", "1", "--program", resolve(program), ...offers],
       { env: localProofEnv(program), stdio: ["ignore", "inherit", "inherit"], timeout: 600_000 });
     NODE = readFileSync(join(dir, "net/network.toml"), "utf8").match(/^light_client_url = "(.*)"/m)[1].replace(/\/+$/, "");
     // Keep the public opening grant separate from the credential issuer's daily claim when present.
@@ -70,8 +76,19 @@ before(async () => {
     SITE = "http://localhost:" + server.httpServer.address().port;
     if (proxy) NODE = SITE + "/node";
   }
-  NODE = await readyNode(SITE, NODE, T);
+  if (!spl) NODE = await readyNode(SITE, NODE, T);
   net = await ask("/network");
+  if (spl) {
+    const m = await ask("/manifest");
+    assert.equal((await ask("/status")).settled_by, "proof");
+    assert.equal(net.settledBy, "proof");
+    assert.equal(m.execution.mode, "l1-zk-proof");
+    assert.match(m.execution.room, /^custody:(?!0{64}$)[0-9a-f]{64}$/);
+    assert.equal(m.execution.room, "custody:" + env.SOLANA_SQUARED_BATCH_CIRCUIT);
+    assert.equal(m.vault_address_hex, net.vault);
+    assert.ok(m.custody);
+    assert.equal(net.bridgedMints[0].mint, spl.publicKey.toString("hex"));
+  }
   browser = await chromium.launch();
 });
 after(async () => { await browser?.close(); server?.close(); down?.(); });
@@ -176,9 +193,19 @@ async function visitor(t, who, all, { key } = {}) {
     if (t.name.startsWith("account:")) assert.ok(visible < 1000, "address and recovery took " + visible + " ms");
     await page.locator("dt", { hasText: /^Public account$/ }).waitFor(batch);
     const opened = Date.now() - began;
+    let reopened = false;
     const initial = BigInt((await ask("/faucet")).lamports);
     assert.ok(initial > 0n, "the public faucet offers SOL");
-    await until(who + " receives " + sol(initial), () => holds(initial));
+    await until(who + " receives " + sol(initial), async () => {
+        if (await holds(initial)) return true;
+        if (spl && Date.now() - began > 120_000 && !reopened && BigInt((await ask("/status")).vault?.inbox ?? 0) > 0n) {
+          // A cold prover may keep the first payment pending for several minutes.
+          // The recovery path must also show the grant after a reload.
+          reopened = true;
+          await page.reload();
+        }
+        return false;
+      });
     assert.ok(await page.evaluate(() => localStorage.getItem("solana2-cipherclerk/2/vault") !== null), "the wallet is kept in this browser");
     t.diagnostic(`${who}: the account was there ${(opened / 1000).toFixed(1)} s after the press${net.notes ? `, the faucet paid ${((Date.now() - began) / 1000).toFixed(1)} s after it` : ""}`);
     return initial;
@@ -525,6 +552,70 @@ row("request: one visitor asks for SOL by a link, another pays it from a Solana 
   await a.end(); await b.end();
 });
 
+row("spl_crossing: Solana SPL deposit, token link between two accounts and proof vault payout", async (t, visitor) => {
+  if (!spl) return t.skip("run DEMO_ONLY=spl_crossing on a fresh localnet with its V3 custody verifier");
+  const { issue } = await import("./spl-issuance.mjs");
+  const a = await visitor("sender"), b = await visitor("receiver");
+  t.diagnostic(JSON.stringify({ time: new Date().toISOString(), site: SITE, rpc: net.rpc, vault: base58(net.vault), room: net.l1Proofs.room, mint: spl.address, chromium: browser.version() }));
+  console.log("Opening the sender wallet", new Date().toISOString());
+  await a.account();
+  console.log("Opening grant received", new Date().toISOString());
+  const { solana } = await a.addresses();
+  await airdrop(solana, 1_000_000_000);
+  const token = await issue(net, spl, solana, 1_000_000n);
+  console.log("SPL issuance", token.issuance, "mint", spl.address, "ATA", token.ata);
+  const panel = v => v.panel("SPL tokens");
+  const held = (v, value) => until(v.who + " holds " + value + " SPL", async () => {
+    await v.noFailure();
+    return await panel(v).getByText(value + " SPL", { exact: true }).isVisible();
+  });
+  const press = (v, name) => panel(v).getByRole("button", { name, exact: true }).click(batch);
+  await a.go("you/move");
+  await held(a, "0");
+  console.log("SPL deposit form visible");
+  await panel(a).getByLabel("Token amount").fill("0.700001");
+  await press(a, "Deposit tokens");
+  await held(a, "0.700001");
+  console.log("SPL credited on Solana²", (await ask("/state")).batches);
+  await waitForSettlement(NODE, (await ask("/state")).batches, T);
+  assert.equal(await token.balance(), 299_999n);
+  const deposit = await token.deposited(700_001n);
+  t.diagnostic(JSON.stringify({ ...deposit, owner: solana, ata: token.ata, issuance: token.issuance, before: "1000000", afterDeposit: "299999" }));
+  await panel(a).getByLabel("Token amount").fill("0.300001");
+  await press(a, "Make a token link");
+  await held(a, "0.4");
+  console.log("SPL payment in the link", (await ask("/state")).batches);
+  await press(a, "Copy token link");
+  const link = await until("token link copied", () => a.page.evaluate(() => window.__copied));
+  assert.match(link, /#\/take\//);
+  await b.page.goto(SITE + "/" + link.slice(link.indexOf("#")));
+  await b.page.getByText("0.300001 SPL · " + spl.address, { exact: true }).waitFor(batch);
+  await b.page.getByRole("button", { name: /^Take .*300,001 of asset [0-9]+$/ }).click(batch);
+  await b.page.getByRole("heading", { name: /^You received .*300,001 of asset/ }).waitFor(batch);
+  const receiver = await b.addresses();
+  await airdrop(receiver.solana, 100_000_000);
+  await b.go("you/move");
+  await held(b, "0.300001");
+  console.log("SPL in recipient account", (await ask("/state")).batches);
+  assert.equal(await token.balance(), 299_999n);
+  await panel(b).getByLabel("Token amount").fill("0.200001");
+  await panel(b).getByLabel("Solana recipient").fill(solana);
+  await press(b, "Withdraw tokens");
+  await held(b, "0.1");
+  console.log("SPL exit in batch", BigInt((await ask("/state")).batches) - 1n);
+  await waitForSettlement(NODE, (await ask("/state")).batches, T);
+  await until("the settled withdrawal reaches the original ATA", async () => { await b.noFailure(); return await token.balance() === 500_000n; });
+  const receipt = await token.receipt(200_001n);
+  const settled = await ask("/light/batch/" + receipt.batch), exit = settled.exits[receipt.index];
+  assert.ok(settled.settled && exit);
+  assert.equal(exit.what_hex, spl.publicKey.toString("hex"));
+  assert.equal(exit.tokens, "200001");
+  assert.equal(exit.lamports, "0");
+  assert.equal(base58(exit.recipient_hex), solana);
+  t.diagnostic(JSON.stringify({ ...receipt, afterClaim: "500000", delta: "200001", senderL2: "400000", receiverL2: "100000", time: new Date().toISOString() }));
+  await a.end(); await b.end();
+});
+
 row("crossing: SOL of the wallet's own address on Solana moved in, and moved back out", async (t, visitor) => {
   const v = await visitor("mover"), { page } = v;
   const initial = await v.account();
@@ -702,10 +793,25 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await v.end();
 });
 
+// Run just the bearer hall with DEMO_ONLY=hall and DEMO_BEARER_FEEDS pointing to the localnet feed specifications.
+test("hall: a public bid settles at the registered partition hall", { skip: !only?.includes("hall"), timeout: 4 * T }, async t => {
+  const manifest = await ask("/manifest");
+  assert.equal(manifest.execution.mode, "l1-zk-proof");
+  assert.match(manifest.execution.room, /^venues:(?!0{64}$)[0-9a-f]{64}$/);
+  assert.ok(net.oneTime && net.settledBy === "proof");
+  t.diagnostic(JSON.stringify({ site: SITE, vault: base58(net.vault), room: manifest.execution.room, chromium: browser.version() }));
+  await check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", "hall", ...pictures("--shots"));
+  const markets = await ask("/markets");
+  t.diagnostic(JSON.stringify({ batches: (await ask("/state")).batches, settled: (await ask("/status")).l1_seq, halls: markets.bearerPartitions.map(v => v.hall) }));
+});
+
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T, concurrency: 4 }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
   const m = await ask("/markets");
-  const venues = [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books"].filter(Boolean);
+  const venues = [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books",
+    m.bearerPartitions?.some(p => p.proofMode === "l1_proof" && p.hall?.proofMode === "l1_proof" &&
+      !p.hall.cleared && p.hall.orders.length < p.hall.maxOrders && BigInt(m.slot) + 1n < BigInt(p.hall.closes)) && "hall",
+    m.claims?.some(c => c.dealer?.proofMode === "l1_proof") && "claims"].filter(Boolean);
   if (!venues.length) return t.skip("no proof-settled markets on this network");
   // One visitor for each venue, at once, as `markets-check.mjs` has them: a row for each.
   const ends = await Promise.allSettled(venues.map(which => t.test(which, () => check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", which, ...pictures("--shots")))));

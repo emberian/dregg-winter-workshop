@@ -121,3 +121,86 @@ fn a_wallet_reads_this_node_and_the_next_one() {
 }
 
 const FEE: &str = "5000";
+
+/// Check the browser's derived salt, cell order, terminal address and exact signed changes
+/// against the native rights transaction on both sides of a trade.
+#[test]
+fn wallet_and_ledger_agree_on_one_time_dealer_orders() {
+    use panzk_zkvm::solana_squared::step::{
+        Auth, Moves, Signature, StepLeg, StepRightsBook, claims::Claim, rights_proof::{RightsTx, said}, sig_ok,
+    };
+    use dsig_solana_wire::claim_run::dg;
+    let pins = json!({ "bridge": hex::encode([97; 32]), "vault": hex::encode([8; 32]),
+        "chain": hex::encode([11; 50]), "instance": hex::encode([10; 32]) });
+    let word = |v: &Value| dg(&hex::decode(v.as_str().unwrap()).unwrap());
+    let issuer = [0x44; 32];
+    let inst = dg(&[10; 32]);
+    let mut commitment = [0; 50];
+    commitment[0] = 1;
+    solana2_wallet::open(&mut [7; 32]);
+    let key = call("oneTimeKeyIn", json!({"vault": pins["vault"]}), &[]).unwrap();
+    let holder = word(&call("accountAt", json!({"key": key}), &[]).unwrap());
+    let leg = |key, n| StepLeg { key, commitment: [1, 0, 0, 0], moves: Moves::lamports(n), auth: Auth::Claimed };
+    for (nonce, buy, units, cost, history) in [(0_u64, true, 8000, 14000, json!([])), (1, false, -8000, -13750, json!(["0"]))] {
+        let dealer = json!({"issuer":hex::encode(issuer), "number":"91", "kind":"2", "buy":buy, "units":"8000"});
+        let mut request = json!({"update": { "nonce":nonce.to_string(), "signed":history, "commitment":hex::encode(commitment),
+            "lamports": if buy { "14000" } else { "13750" }, "fee":"5000", "maxFee":"5000", "until":"58",
+            "what": {"dealer":dealer}, "salt":hex::encode([3;32]) }});
+        let review = call("review", json!({"pins":pins, "request":request}), &[]).unwrap();
+        let sign = |r: &Value| call("authorize", json!({"pins":pins, "request":r, "shown":review["shown"], "random":hex::encode([1;32])}), &[]);
+        let signed = sign(&request).unwrap();
+        let sig = Signature::from_bytes(&hex::decode(signed["auth"][0].as_str().unwrap()).unwrap()).unwrap();
+        let mut rights = StepRightsBook::default();
+        rights.issue(dg(&issuer), 2, holder, units).unwrap();
+        let owner = leg(holder, -cost - 5000);
+        let t = RightsTx::new(91, vec![leg(dg(&issuer), cost)], vec![owner.clone()], rights, 5000).unwrap();
+        assert_eq!(word(&signed["tx"]), t.digest());
+        let claim = Claim::Leg { tx:t.digest(), key:holder, commitment:owner.commitment, before:owner.commitment, moves:owner.moves, vk:word(&key), nonce, slot:1 };
+        assert!(sig_ok(&word(&key), nonce, &said(&inst, &claim, 58).unwrap(), &sig));
+        request["update"]["what"]["dealer"]["kind"] = json!("1");
+        assert!(sign(&request).is_err());
+    }
+    solana2_wallet::lock();
+}
+
+/// A bid is a cash pair in the order hall, holder. An earlier offer changes
+/// both the deposit index and the escrowed units in the new commitment.
+#[test]
+fn one_time_hall_bid_agrees_with_the_public_book() {
+    use dsig_solana_wire::claim_run::dg;
+    use panzk_zkvm::solana_squared::{
+        venue_circuit::general::hall::{Action, BatchKey, Order, State, plan},
+        step::{Moves, Signature, claims::Claim, closing::Place, rights_proof::said, sig_ok},
+    };
+    let pins = json!({ "bridge": hex::encode([97; 32]), "vault": hex::encode([8; 32]),
+        "chain": hex::encode([11; 50]), "instance": hex::encode([10; 32]) });
+    let word = |v: &Value| dg(&hex::decode(v.as_str().unwrap()).unwrap());
+    let home = [0x44; 32];
+    let inst = dg(&[10; 32]);
+    let mut commitment = [0; 50];
+    commitment[0] = 1;
+    solana2_wallet::open(&mut [7; 32]);
+    let key = call("oneTimeKeyIn", json!({"vault": pins["vault"]}), &[]).unwrap();
+    let holder = word(&call("accountAt", json!({"key": key}), &[]).unwrap());
+    let k = BatchKey { issuer: [17; 4], q: 100_000_000, lot: 1, closes: 500, deadline: 2000 };
+    let place = Place { inst, slot: 5, key: dg(&home), nonce: 1, tx: [0; 4] };
+    let offer = Action::Offer(Order { owner: [21; 4], mask: 3, lots: 2, limit: 5 });
+    let before = plan(&k, &State::default(), &offer, place).unwrap().after;
+    let bid = Action::Bid(Order { owner: holder, mask: 2, lots: 1, limit: 10_000_000 });
+    let p = plan(&k, &before, &bid, place).unwrap();
+    let mut request = json!({"update": { "nonce":"0", "signed":[], "commitment":hex::encode(commitment),
+        "lamports":"10000000", "fee":"5000", "maxFee":"5000", "until":"58",
+        "what":{"hallBid":{"hall":hex::encode(home), "mask":"2", "lots":"1", "limit":"10000000",
+            "rows":[["21","21","21","21","1","3","2","5","0","2","2","0"]]}}, "salt":hex::encode([3;32]) }});
+    let review = call("review", json!({"pins":pins, "request":request}), &[]).unwrap();
+    let sign = |r: &Value| call("authorize", json!({"pins":pins, "request":r, "shown":review["shown"], "random":hex::encode([1;32])}), &[]);
+    let signed = sign(&request).unwrap();
+    assert_eq!(word(&signed["tx"]), p.place.tx);
+    let sig = Signature::from_bytes(&hex::decode(signed["auth"][0].as_str().unwrap()).unwrap()).unwrap();
+    let claim = Claim::Leg { tx:p.place.tx, key:holder, commitment:[1,0,0,0], before:[1,0,0,0],
+        moves:Moves::lamports(-p.moves.lamports - 5000), vk:word(&key), nonce:0, slot:5 };
+    assert!(sig_ok(&word(&key), 0, &said(&inst, &claim, 58).unwrap(), &sig));
+    request["update"]["what"]["hallBid"]["mask"] = json!("1");
+    assert!(sign(&request).is_err());
+    solana2_wallet::lock();
+}

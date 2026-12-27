@@ -65,10 +65,6 @@ function publicKey(input: string) {
 // action and independently reconstructs the next-slot bearer signing message.
 /** An act of the visitor's wallet on a venue. It is of the panel and not of the form: the batch that does it changes the quote, and with it the form is made again, which would lose what came of the act
  *  and let it be pressed a second time while it is under way. */
-type DealerFillLedger = {
-  dealerFill?: (name: string, issuer: string, kind: bigint, delta: bigint, cost: bigint) => Promise<unknown>;
-};
-
 /** Apply exact BigInt basis-point slippage tolerance to a dealer net lamports quote. */
 function dealerBounds(net: bigint, slippageBps: bigint): { maxCost: bigint; minPayout: bigint } {
   if (net > 0n) {
@@ -108,15 +104,12 @@ function acts(desk: Desk) {
       return "Done. It is in your public account.";
     }
     if (desk.chain.network()?.oneTime && order.action.do === "dealer_trade") {
-      const l = desk.session.ledger() as unknown as DealerFillLedger;
-      if (typeof l.dealerFill === "function") {
-        const changes = order.changes.filter(c => c.delta !== 0n);
-        if (changes.length !== 1) throw new Error("Choose one leg per order on this one-time dealer route.");
-        const { kind, delta } = changes[0]!;
-        await desk.session.act(() => l.dealerFill!(name, order.home, kind, delta, -order.cash) as never);
-        desk.refresh();
-        return "Done. It is in your public account.";
-      }
+      const changes = order.changes.filter(c => c.delta !== 0n);
+      if (changes.length !== 1) throw new Error("Choose one leg per order on this one-time dealer route.");
+      const { kind, delta } = changes[0]!;
+      await desk.session.act(l => l.dealerFill(name, order.home, kind, delta, -order.cash));
+      desk.refresh();
+      return "Done. It is in your public account.";
     }
     await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order), venueName));
     desk.refresh();

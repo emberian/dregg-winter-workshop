@@ -629,3 +629,56 @@ fn general_gauge_and_bands_close_in_closing_book() {
     assert_eq!(bexec.activation_counts[18], 1);
     assert!(SemTileCounts::of(&bexec).fits(&room()));
 }
+
+/// One real holder, both signed cells and the compulsory rights account.
+/// Neither a program proof by itself nor membership of the account in the
+/// venue index is evidence that this transaction has closed.
+#[test]
+fn dealer_and_holder_close_every_claim_together() {
+    use panzk_zkvm::solana_squared::{
+        scoring_dealer::{DealerKey, DealerMove, ScoringDealerLeg, ScoringDealerState, quote_bearer_fill},
+        step::{StepRightsBook, closing::{RIGHTS, RightsLegs}, rights_proof::{self, RightsTx, Signed, said}},
+        venue_circuit::general as venue,
+    };
+    let dir = verifier_dir();
+    let descriptor_dealer = descriptor(&dir, venue::DEALER_SHAPE).unwrap();
+    let before = ScoringDealerState::founded(1_003, 1_000_000, 2, 112, 87).unwrap();
+    let key = DealerKey::of([31, 32, 33, 34], &before, 1);
+    let fill = quote_bearer_fill(&before, vec![0, 0], vec![0, 8976]).unwrap();
+    let (after, gain) = ScoringDealerLeg { key, before: before.clone(), action: DealerMove::Trade { fill: fill.clone() } }.step().unwrap();
+    let reg = ProvenKey { shapes: vec![descriptor_dealer.digest(), venue::RIGHTS_MARK], terms: venue::dealer_terms(&key, &before).unwrap(), asset: 0 };
+    let buyer = Signers::new([9; 32]);
+    let ledger = Ledger::genesis(vec![
+        (POOL, account(&reg.bound_vk(), &venue::dealer_commitment(&before).unwrap())),
+        (BUYER, account(&buyer.vk(), &ZERO)),
+    ], &[]).unwrap();
+    let mut b = Batch::new(INST, &ledger);
+    b.deposit(POOL, 1_000_000).unwrap();
+    b.deposit(BUYER, 500_000).unwrap();
+    let mut cells = StepRightsBook::default();
+    cells.issue(POOL, 1, BUYER, 8976).unwrap();
+    let parties = venue::Parties { holder: BUYER, number: 55 };
+    let dealer = StepLeg { key: POOL, commitment: venue::dealer_commitment(&after).unwrap(), moves: Moves::lamports(gain as i64), auth: Auth::Claimed };
+    let holder = StepLeg { key: BUYER, commitment: ZERO, moves: Moves::lamports(-gain as i64 - 5000), auth: Auth::Claimed };
+    let tx = RightsTx::new(parties.number, vec![dealer], vec![holder], cells, 5000).unwrap();
+    assert_eq!(tx.digest(), parties.transaction(POOL, &fill).unwrap());
+    tx.append(&mut b).unwrap();
+    let claims = b.claims().to_vec();
+    let signed = Signed { by: buyer.sign(0, &said(&INST, &claims[1], 12).unwrap()).unwrap(), until: 12 };
+    let auth = rights_proof::prove(&INST, &ZERO, &tx, &claims, &[&reg], &[signed], [27; 32]).unwrap();
+    let rights = RightsLegs { claims: 4, shape: descriptor(&dir, RIGHTS).unwrap(), proof: auth };
+    let place = Place::of(&INST, &claims[0]).unwrap();
+    let run = venue::trade(&key, &before, &after, &fill, parties, place.outs()).unwrap();
+    let leg = run.bound(&INST, &claims[0], &descriptor_dealer, venue::dealer_room(), [28; 32]).unwrap();
+    let wire = ProgramCall::from_node_bytes(&leg.node_bytes().unwrap()).unwrap();
+    let batch = b.prove_child("open", [29; 32]).unwrap().0;
+    let keys = Keys::read(&dir).unwrap();
+    let shown = [Shown::Transmitted(&claims[0], &wire), Shown::Rights(&rights)];
+    let book = closing_book();
+    let exec = book.run(&INST, &keys, &batch, &shown).unwrap();
+    assert_eq!(exec.activation_counts[18..20], [1, 1]);
+    assert_eq!(exec.statement.outs[1..5], ZERO);
+    assert!(SemTileCounts::of(&exec).fits(&room()), "{:?}", SemTileCounts::of(&exec));
+    assert!(book.run(&INST, &keys, &batch, &[Shown::Left, Shown::Rights(&rights)]).is_ok_and(|e| e.statement.outs[1..5] != ZERO));
+    assert!(book.run(&INST, &keys, &batch, &shown[..1]).is_err());
+}

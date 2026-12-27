@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The markets of a network that runs which its proofs cover, in the built app in Chromium, by two visitors at once, each with an account and test SOL of its own:
+// The markets of a network that runs which its proofs cover, in the built app in Chromium, by one visitor per venue, each with an account and test SOL of its own:
 //   pool    an order to the pool.
+//   hall    a public bid at a registered binary hall (only when explicitly requested).
+//   claims  a purchase and sale of a bearer claim with a proof-settled dealer.
 //   books   an order to a book, and a form for a book of one's own where the node proves it.
 // What the page says is held against what the node says to this script. `--only pool` has one of them.
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/markets-check.mjs --node URL [--site URL | --dist DIR] [--shots DIR] [--browser webkit|firefox] [--width 390]
@@ -87,10 +89,10 @@ async function visitor(who, does) {
   await page.locator("dt", { hasText: /^Public account$/ }).waitFor({ timeout: 300_000 });
   const initial = BigInt((await ask("/faucet")).lamports);
   assert.ok(initial > 0n, "the public faucet offers SOL");
-  const want = `${initial / 1_000_000_000n}.${String(initial % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
+  const want = sol(initial);
   await until(who + ": receives " + want, async () => await page.locator("p.balance").first().innerText({ timeout: 1_000 }).catch(() => "") === want);
   step("a one-time account funded with " + want + " from the faucet");
-  await does({ page, panel, said, press, step, shot, venue });
+  await does({ page, panel, said, press, step, shot, venue, initial });
   const pages = [["clmm", "Trade with the pool"], ["book", "Trade with this book"]];
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 900 });
@@ -115,7 +117,71 @@ async function visitor(who, does) {
   await context.close();
 }
 
+const sol = n => `${n / 1_000_000_000n}.${String(n % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
 const VISITS = {
+ async hall({ page, panel, step, shot, initial }) {
+    const m = await ask("/markets"), listing = m.bearerPartitions?.find(p =>
+      p.proofMode === "l1_proof" && p.hall?.proofMode === "l1_proof" && !p.hall.cleared &&
+      p.hall.orders.length < p.hall.maxOrders && BigInt(m.slot) + 1n < BigInt(p.hall.closes));
+    assert.ok(listing, "no registered public partition hall open for bids");
+    const h = listing.hall;
+    assert.ok(m.venueProofs.some(v => v.venue === "hall" && v.address === h.address && v.proofMode === "l1_proof"));
+    await page.goto(SITE + "/#/markets/claims/" + base58(listing.basisOf));
+    const form = panel("Public partition hall").filter({ hasText: base58(h.address) });
+    await form.getByLabel("Claims to buy").selectOption("2");
+    await form.getByLabel("Lots to bid").fill("1");
+    await form.getByLabel("SOL per lot").fill("0.01");
+    const posted = page.waitForResponse(r => r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "venue_order");
+    await form.getByRole("button", { name: "Place public bid", exact: true }).click();
+    const response = await posted, sent = response.request().postDataJSON(), { ok, error } = await response.json();
+    assert.equal(ok?.address, h.address, JSON.stringify(error));
+    assert.equal(ok.proofMode, "l1_proof");
+    assert.ok(sent.signature_hex);
+    assert.equal(sent.order.address, h.address);
+    assert.deepEqual(sent.order.action, { do: "bid", mask: 2, lots: 1, limit: 10_000_000 });
+    const q = await until("new cash deposit in the public hall", async () => {
+      const v = (await ask("/markets")).bearerPartitions.find(v => v.hall?.address === h.address);
+      return v?.hall?.orders.length === h.orders.length + 1 && v.hall.orders.at(-1);
+    });
+    assert.deepEqual([q.mask, q.sell, q.lots, q.limit, q.cash, q.units], [2, false, "1", "10000000", "10000000", ["0", "0"]]);
+    const batches = (await ask("/state")).batches;
+    await waitForSettlement(NODE, batches);
+    await panel("Your account").getByText(sol(initial - 10_005_000n), { exact: true }).waitFor();
+    await shot("public-hall-bid");
+    step("public bid for the second claim settled through batch " + (BigInt(batches) - 1n) + " in " + h.address);
+ },
+
+ async claims({ page, panel, step, shot }) {
+    const m = await ask("/markets"), claim = m.claims.find(c => c.dealer?.proofMode === "l1_proof");
+    assert.ok(claim, "no dealer with a registered proof");
+    const before = claim.dealer, key = before.address;
+    assert.ok(m.venueProofs.some(v => v.venue === "scoringDealer" && v.address === key && v.proofMode === "l1_proof"));
+    await page.goto(SITE + "/#/markets/claims/" + base58(claim.of.address));
+    await page.getByRole("button", { name: "Dealer", exact: true }).click();
+    const form = panel("Scoring dealer");
+    for (const [i, buy] of [true, false].entries()) {
+      await form.getByText(buy ? "Buy from dealer" : "Sell to dealer", { exact: true }).click();
+      await form.getByLabel("Claim units").fill("100000");
+      const receipt = page.waitForResponse(r => r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "dealer_fill", { timeout: 300_000 });
+      await form.getByRole("button", { name: buy ? "Buy from the dealer" : "Sell to the dealer", exact: true }).click();
+      const response = await receipt, sent = response.request().postDataJSON(), body = await response.json();
+      assert.equal(sent.signer_pubkey_hex, "");
+      assert.ok(sent.signature_hex);
+      assert.equal(sent.units, buy ? 100000 : -100000);
+      assert.equal(body.ok?.dealer, key, JSON.stringify(body.error));
+      const after = await until("the ledger shows the dealer trade", async () => {
+        const now = (await ask("/markets")).claims.find(c => c.dealer?.address === key)?.dealer;
+        return now && BigInt(now.trades) === BigInt(before.trades) + BigInt(i + 1) && now;
+      });
+      if (buy) assert.notDeepEqual(after.inventory, before.inventory);
+      else assert.deepEqual(after.inventory, before.inventory, "selling every unit restores inventory");
+      const batches = (await ask("/state")).batches;
+      await waitForSettlement(NODE, batches);
+      await shot(buy ? "claims-dealer-buy" : "claims-dealer-sell");
+      step(`one-time ${buy ? "purchase" : "sale"} of 100000 bearer units at dealer ${key}, settled through batch ${BigInt(batches) - 1n}`);
+    }
+ },
+
  async pool({ page, panel, said, step, shot, venue }) {
   await venue("clmm");
   const trade = panel("Trade with the pool");
@@ -158,7 +224,7 @@ const VISITS = {
 };
 
 try {
-  const only = arg("--only")?.split(",") ?? Object.keys(VISITS), ends = await Promise.allSettled(only.map(who => visitor(who, VISITS[who]).catch(e => { say(who + ": FAILED " + (e?.message ?? e)); throw e; })));
+  const only = arg("--only")?.split(",") ?? Object.keys(VISITS).filter(who => who !== "hall"), ends = await Promise.allSettled(only.map(who => visitor(who, VISITS[who]).catch(e => { say(who + ": FAILED " + (e?.message ?? e)); throw e; })));
   const wrong = ends.flatMap((e, i) => e.status === "rejected" ? [`${only[i]}: ${e.reason?.stack ?? e.reason}`] : []);
   if (wrong.length) throw new Error(wrong.join("\n\n"));
 } finally {

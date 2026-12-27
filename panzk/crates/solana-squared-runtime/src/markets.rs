@@ -123,6 +123,8 @@ pub struct MarketsConfig {
     pub root_clearing_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ladder_shape_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dealer_shape_hex: Option<String>,
     /// Only a disposable rich rehearsal locks test tokens for a founding LP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_mint_hex: Option<String>,
@@ -205,6 +207,7 @@ impl MarketsConfig {
             proof_shapes: None,
             root_clearing_hex: None,
             ladder_shape_hex: None,
+            dealer_shape_hex: None,
             cohort_mint_hex: None,
             clmm_address_hex: at(0xd1),
             book_address_hex: at(0xd2),
@@ -357,7 +360,7 @@ impl MarketsConfig {
             all.push((*k, account(&VkDesc::BasketStore(e.store(g.asset)), PLAIN, g.asset, 0)));
             all.push((holding(&e.house, g.asset), account(&house, PLAIN, g.asset, self.house_goods)));
         }
-        all.extend(claims::accounts(e.clmm, &e.chains, &self.claims)?);
+        all.extend(claims::accounts_with_dealer(e.clmm, &e.chains, &self.claims, e.dealer_shape)?);
         Ok(all)
     }
 }
@@ -376,6 +379,7 @@ pub struct MarketsEnv {
     pub(crate) personal_shape: Option<Root>,
     pub proof_shapes: Option<[Root; 2]>,
     pub ladder_shape: Option<Root>,
+    pub dealer_shape: Option<Root>,
     pub clmm_key: ClmmKey,
     pub clmm: Root,
     pub book: Root,
@@ -441,6 +445,7 @@ impl MarketsEnv {
             proof_shapes: c.proof_shapes,
             ladder_shape,
             shared: c.proof_shapes.map(|_| shared::home(terms,c.asset,shared_minimum)).transpose()?,
+            dealer_shape: c.dealer_shape_hex.as_deref().map(|s| at("dealer_shape_hex", s)).transpose()?,
             personal_shape: c.proof_shapes.map(|_| crate::core::listing_descriptor().map(|s| s.digest())).transpose()?,
             clmm_key: ClmmKey { terms, asset: c.asset },
             clmm: at("clmm_address_hex", &c.clmm_address_hex)?,
@@ -1103,7 +1108,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         // that has no form would be the last.
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
-        | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_) | Proof::RootPayment(_) | Proof::RootClearing(_)
+        | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_)
         | Proof::ClmmRange(_) | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
@@ -1238,6 +1243,8 @@ pub enum MarketAct {
     },
     /// All owners authorize this complete, funded batch in the quoted slot.
     RootBookSettle { orders: Vec<funded::Order>, scale: u64, search_budget: usize, signatures: Vec<String> },
+    /// One kind of public bearer claim bought from or returned to a bound dealer.
+    DealerFill { owner_key: Root, market: Root, signer_pubkey_hex: String, number: u64, kind: u64, units: i64, cost: i64, fee: u64, until: u64, signature_hex: String },
     /// Something with a market of claims.
     Claims { of: claims::Act },
 }
@@ -1267,6 +1274,7 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
         MarketAct::Order { owner_key, .. }
         | MarketAct::Quote { owner_key, .. }
         | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
+        MarketAct::DealerFill { owner_key, market, .. } => vec![*owner_key, *market],
         MarketAct::Claims { of } => claims::touches(of),
         MarketAct::RootBookSettle { orders, .. } => env.markets.iter()
             .flat_map(|e| orders.iter().filter_map(|o| o.accounts(e).ok()).flatten()).collect(),
@@ -1492,6 +1500,7 @@ impl Work {
                 self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
             }
+            MarketAct::DealerFill { .. } => return Err("dealer fills execute at the close".into()),
             MarketAct::RootBookSettle { orders, scale, search_budget, signatures } => {
                 let plan = funded::plan(env, e, self.batch.ledger(), self.slot(), self.state.seq, orders, *scale, *search_budget)?;
                 let result = plan.view(true);

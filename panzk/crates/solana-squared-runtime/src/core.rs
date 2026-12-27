@@ -3413,6 +3413,13 @@ pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(installed(ROOT_CLEARING)?)).clone())
 }
 
+pub(crate) fn dealer_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read { return Ok(d.clone()); }
+    Ok(read.insert(Arc::new(installed(panzk_zkvm::solana_squared::venue_circuit::general::DEALER_SHAPE)?)).clone())
+}
+
 pub(crate) fn ladder_descriptor() -> Result<Arc<Descriptor>, String> {
     static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
     let mut read = READ.lock().map_err(why)?;
@@ -3478,7 +3485,7 @@ fn proven_market(pool: &ProvedPool, claim: &Claim) -> Result<closing::ProvenLeg,
 
 /// Whether the proof of a batch takes in what shows a claim, and leaves L1 nothing of it.
 pub(crate) fn is_taken_in(p: &Proof) -> bool {
-    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::RootPayment(_) | Proof::RootClearing(_))
+    matches!(p, Proof::Child(_) | Proof::Ordered(_) | Proof::ProvedPool(_) | Proof::Proven(_) | Proof::Issued(_) | Proof::IssuePart | Proof::RootPayment(_) | Proof::RootClearing(_))
 }
 
 /// Those of `proofs`, with the places of the claims they show.
@@ -3486,9 +3493,12 @@ pub(crate) fn taken_in(proofs: &[Proof]) -> impl Iterator<Item = (usize, &Proof)
     proofs.iter().enumerate().filter(|p| is_taken_in(p.1))
 }
 
+use panzk_zkvm::solana_squared::step::rights_proof::{self, Issue};
+
 /// What a batch's proof takes in at once.
 pub(crate) enum Inside<'a> {
     Program(usize, &'a closing::ProgramCall),
+    Issue(usize, &'a Issue),
     /// The leg of a ledger inside, whose claim is at this place.
     Below(usize, &'a ChildLeg),
     /// The leg of a pool, and those of its orders at the places before it.
@@ -3500,7 +3510,15 @@ pub(crate) enum Inside<'a> {
 pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>, String> {
     let (mut all, mut orders, mut first) = (Vec::new(), Vec::new(), 0);
     let mut payments = Vec::new();
-    for &(at, p) in shown {
+    let mut parts = 0;
+    for (pos, &(at, p)) in shown.iter().enumerate() {
+        if parts != 0 {
+            if !matches!(p, Proof::IssuePart) || at != shown[pos - 1].0 + 1 {
+                return Err("a gap in a rights issue".into());
+            }
+            parts -= 1;
+            continue;
+        }
         if !payments.is_empty() && at != first + payments.len() {
             return Err("a gap in root payments".into());
         }
@@ -3522,12 +3540,17 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
                 orders.push((**f).clone());
             }
             Proof::ProvedPool(pool) if !orders.is_empty() => all.push(Inside::Traded { first, orders: std::mem::take(&mut orders), pool }),
+            Proof::Issued(issue) if orders.is_empty() && payments.is_empty() => {
+                all.push(Inside::Issue(at, issue));
+                parts = Issue::CLAIMS - 1;
+            }
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
             Proof::Child(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Below(at, l)),
             Proof::ProvedPool(_) => return Err("a pool's leg without its orders".into()),
             _ => return Err("a claim that a batch's proof does not take in here".into()),
         }
     }
+    if parts != 0 { return Err("truncated rights issue".into()); }
     if !payments.is_empty() { return Err("root payments without a clearing".into()); }
     if !orders.is_empty() { return Err("orders that no pool's leg follows".into()); }
     let first_count = all.iter().filter(|x| matches!(x, Inside::Program(_, by) if by.requires_first())).count();
@@ -3609,6 +3632,26 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
             left.iter().filter(|i| !places.contains(*i) || **i == first).map(|i| if *i == first { Closes::Traded(&by, last, &leg) } else { Closes::Left }).collect();
         span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(below.len() + 1 + 2 * n)))?.map_err(why)?;
         left.retain(|i| !places.contains(i));
+    }
+    // Consume the issuer and every claim its signed rights proof covers
+    // together. The prefix excludes groups already closed, in claim order.
+    for item in &inside {
+        let Inside::Issue(at, issue) = *item else { continue };
+        let end = at.checked_add(Issue::CLAIMS).ok_or("issue range")?;
+        let claims = tape.claims.get(at..end).ok_or("missing rights claims")?;
+        let (t, key) = issue.checked(&tape.inst, claims)?;
+        let place = left.binary_search(&at).map_err(|_| "missing rights issuer")?;
+        if !left[place..].iter().copied().take(Issue::CLAIMS).eq(at..end) { return Err("noncontiguous rights claims".into()); }
+        let before = left[..place].iter().map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
+        let proof = on_device(gpu, || rights_proof::prove(&tape.inst, &chain(&before), &t, claims, &[&key],
+            std::slice::from_ref(&issue.signed), seed(program_seed)))?.map_err(why)?;
+        let by = closing::RightsLegs { claims: Issue::CLAIMS - 1, shape: keys.rights().clone(), proof };
+        let mut closes = vec![Closes::Left; left.len() - Issue::CLAIMS + 2];
+        closes[place] = Closes::Transmitted(&claims[0], &issue.program);
+        closes[place+1] = Closes::Rights(&by);
+        span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed + 1)))?.map_err(why)?;
+        program_seed += 2;
+        left.drain(place..place + Issue::CLAIMS);
     }
     // Each closing consumes one remaining program. Retain the relative order of all
     // remaining claims, including those that L1 is shown separately.

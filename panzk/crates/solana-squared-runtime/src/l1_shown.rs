@@ -232,7 +232,12 @@ impl Shown {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
         }
         let inside = crate::core::taken_in(proofs).collect::<Vec<_>>();
-        crate::core::inside(&inside)?;
+        for group in crate::core::inside(&inside)? {
+            if let crate::core::Inside::Issue(at, issue) = group {
+                if !env.proved || !env.venues || env.code_below().is_err() { return Err("rights need a recursive venues root".into()); }
+                issue.checked(&env.inst, &claims[at..at + panzk_zkvm::solana_squared::step::rights_proof::Issue::CLAIMS])?;
+            }
+        }
         for (claim, proof) in claims.iter().zip(proofs) {
             if let Proof::Proven(t) = proof {
                 if !env.proved || env.code_below().is_err() {

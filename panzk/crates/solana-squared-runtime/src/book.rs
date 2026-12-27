@@ -356,6 +356,12 @@ impl Env {
                 }
                 world.root_clearing = Some(shape);
             }
+            if let Some(pin) = &config.dealer_shape_hex {
+                let shape = key_of(&decode_hex_exact("dealer proof", pin)?);
+                if world.venue_shapes.is_none() || shape != crate::core::dealer_descriptor()?.digest() {
+                    return Err("unrecognized scoring dealer proof key".into());
+                }
+            }
             if let Some(pin) = config.ladder_shape_hex.as_ref() {
                 let shape = key_of(&decode_hex_exact("dark ladder proof", pin)?);
                 if world.venue_shapes.is_none() || shape != crate::core::ladder_descriptor()?.digest() {
@@ -573,6 +579,8 @@ impl Env {
             }
             MempoolAction::Market { act: MarketAct::Quote { .. } }
                 if self.proved => Err("the batch proof covers takers only. Maker quotes cannot settle here".into()),
+            MempoolAction::Market { act: MarketAct::DealerFill { signer_pubkey_hex, .. } }
+                if self.proved && self.venues && signer_pubkey_hex.is_empty() && self.markets.as_ref().is_some_and(|e| e.dealer_shape.is_some()) => Ok(()),
             MempoolAction::Market { act: MarketAct::RootBookSettle { .. } }
                 if self.proved && self.world.root_clearing.is_some() => Ok(()),
             MempoolAction::Market { act: MarketAct::DarkLadderSweep { signer_pubkey_hex, .. } }
@@ -3040,6 +3048,7 @@ enum Step {
     Order(Asked),
     /// A sweep of the proved `DarkLadder` vault.
     Ladder(markets::LadderSweep),
+    Deal(Box<MarketAct>),
     /// An order of a hall, with the accounts that it moves.
     Venue(markets::Trade, Vec<Root>),
     /// Already committed to the draft after the last check. What its sender is told, and which intent it takes back.
@@ -3093,6 +3102,7 @@ pub struct Draft {
     orders: Vec<Asked>,
     /// Sweeps of the proved `DarkLadder` vault.
     ladders: Vec<markets::LadderSweep>,
+    dealers: Vec<(Option<usize>, Box<MarketAct>)>,
     /// Those with the other venues.
     venues: Vec<markets::Trade>,
     /// Whether the batch goes on without anybody's action: it resolved a batch of the hall, or an order there waits.
@@ -3246,6 +3256,17 @@ impl Work {
         if self.proofs.len() != self.batch.claims().len() {
             return Err(format!("{} proof slots for {} claims", self.proofs.len(), self.batch.claims().len()));
         }
+        Ok(())
+    }
+
+    pub(crate) fn issue(&mut self, t: &panzk_zkvm::solana_squared::step::rights_proof::RightsTx) -> Result<(), String> {
+        use panzk_zkvm::solana_squared::step::rights_proof::Issue;
+        let start = self.proofs.len();
+        t.append(&mut self.batch).map_err(why)?;
+        if start + Issue::CLAIMS != self.batch.claims().len() { return Err("wrong number of issued claims".into()); }
+        self.proofs.push(None);
+        self.proofs.resize(start + Issue::CLAIMS, Some(Proof::IssuePart));
+        self.mark_recursive();
         Ok(())
     }
 
@@ -3693,7 +3714,7 @@ impl Work {
                         a @ (MempoolAction::ChangeKey { .. } | MempoolAction::CreateAccount { .. } | MempoolAction::TransferOrExit { .. } | MempoolAction::AgentMove { .. } | MempoolAction::AgileMove { .. }
                         | MempoolAction::BountyFund { .. } | MempoolAction::BountyImprove { .. }
                         | MempoolAction::KernelBountyFund { .. } | MempoolAction::KernelBountyImprove { .. }
-                        | MempoolAction::Shield { .. }),
+                        | MempoolAction::TokensOut { .. } | MempoolAction::Shield { .. }),
                     ) => self.act(env, a, beside),
                     Some(a) if crate::treasury::paired(a) => self.act(env, a, beside),
                     Some(_) => Err("this does not go in one action with a change of key: send the change first".into()),
@@ -5418,6 +5439,7 @@ impl Draft {
             trades: vec![],
             orders: vec![],
             ladders: vec![],
+            dealers: vec![],
             venues: vec![],
             goes_on,
             held: BTreeSet::new(),
@@ -5637,6 +5659,10 @@ impl Draft {
                 let told = tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), Env::takes)?;
                 Ok(Step::Moves { told, back: None })
             }
+            MempoolAction::Market { act: act @ MarketAct::DealerFill { .. } } => {
+                self.w.isolated(|w| { w.issue_claim(env, act, false)?; w.run_check() })?;
+                Ok(Step::Deal(Box::new(act.clone())))
+            }
             MempoolAction::Market { act: act @ MarketAct::DarkLadderSweep { .. } }
                 if env.proved && env.markets.as_ref().is_some_and(|e| e.has_proved_ladder(self.ledger())) =>
             {
@@ -5704,6 +5730,11 @@ impl Draft {
                 self.orders.push(a);
                 Ok(Value::Null)
             }
+            Step::Deal(act) => {
+                if let MarketAct::DealerFill { owner_key, market, .. } = &*act { self.held.extend([*owner_key, *market]); }
+                self.dealers.push((Some(self.results.len()), act));
+                Ok(Value::Null)
+            }
             Step::Ladder(s) => {
                 self.held.insert(s.owner_key);
                 self.ladders.push(s);
@@ -5732,7 +5763,7 @@ impl Draft {
     /// Whether something here may clear: orders enough for a sum of them, trades with the pool, or envelopes.
     pub fn clears(&self, _env: &Env) -> bool {
         let crowds: Vec<FlowOrderCrowd> = self.swaps.iter().map(|s| s.intent.crowd).collect();
-        flow_crowd_allows_any(&crowds) || !self.trades.is_empty() || !self.orders.is_empty() || !self.ladders.is_empty() || !self.offered_tickets.is_empty()
+        flow_crowd_allows_any(&crowds) || !self.trades.is_empty() || !self.orders.is_empty() || !self.ladders.is_empty() || !self.dealers.is_empty() || !self.offered_tickets.is_empty()
     }
 
     /// The items whose orders are to be summed: all that wait, or where a keeper pays them in the batch ([`Env::keeps_caps`]) those that this node can pay; and none that is in a sum of `before`.
@@ -6557,6 +6588,12 @@ impl Draft {
             }
             MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.personal(act)) => {
                 tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), |_| Ok(()))?;
+                Ok(())
+            }
+            MempoolAction::Market { act: act @ MarketAct::DealerFill { .. } } => {
+                self.w.isolated(|w| { w.issue_claim(env, act, false)?; w.run_check() })?;
+                self.held.extend(markets::touches(env, act));
+                self.dealers.push((None, Box::new(act.clone())));
                 Ok(())
             }
             MempoolAction::Market { act: act @ MarketAct::DarkLadderSweep { .. } }
@@ -7393,6 +7430,14 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     d.trade_proved(env, prove);
     d.trade_ladders(env, prove);
     if prove { d.prove_doors(env)?; }
+    for (at, act) in std::mem::take(&mut d.dealers) {
+        let result = d.w.try_append(|w| {
+            let told = w.issue_claim(env, &act, prove)?;
+            w.fits(env)?;
+            Ok(told)
+        });
+        if let Some(slot) = at.and_then(|i| d.results.get_mut(i)) { *slot = result; }
+    }
     d.trade_venues(env, prove);
     let told = std::mem::take(&mut d.results);
     results

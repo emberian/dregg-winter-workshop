@@ -25,7 +25,7 @@ const FEE: u64 = 5_000;
 impl Street {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let options = KeygenOptions { max_seqs: 8, max_rounds: 1, ticket_bits: 0, execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net")) };
+        let options = KeygenOptions { demo_dealer: true, max_seqs: 8, max_rounds: 1, ticket_bits: 0, execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
@@ -44,7 +44,17 @@ impl Street {
         assert_eq!(toml::from_str::<markets::MarketsConfig>(&toml).unwrap().proof_shapes, markets.proof_shapes);
         let venues = markets.deposits().unwrap();
         let e = t.member.markets.as_ref().unwrap();
-        assert_eq!(venues.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [address_of(&e.clmm), address_of(&e.book)]);
+        let mut expected = vec![address_of(&e.clmm), address_of(&e.book)];
+        let dealers: Vec<_> = t.state.markets.as_ref().unwrap().claims.values().filter_map(|h| h.dealer.as_ref()).collect();
+        let shape = panzk_zkvm::solana_squared::venue_circuit::general::DEALER_SHAPE;
+        let file = std::path::Path::new("verifier").join(shape).join("verifier.desc");
+        assert!(panzk_zkvm::solana_squared::step::fold::files().contains(&file));
+        assert_eq!(dealers.len(), 1);
+        for d in dealers {
+            assert!(venues.contains(&(address_of(&d.address), d.state.cash as u64)));
+            expected.push(address_of(&d.address));
+        }
+        assert_eq!(venues.iter().map(|(at, _)| *at).collect::<Vec<_>>(), expected);
         assert!(venues.iter().all(|(_, cash)| *cash != 0));
         t.batch(&venues, vec![], &[]);
         let create = |i: usize| MempoolAction::CreateAccount { vk: keys[i].vk(), commitment: PLAIN, number: 0, signer_pubkey_hex: None };

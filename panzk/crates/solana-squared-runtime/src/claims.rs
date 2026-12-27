@@ -461,7 +461,25 @@ pub struct ScoringDealerVault {
     pub fees_collected: u64,
 }
 
+use panzk_zkvm::solana_squared::venue_circuit::general as bound_dealer;
+use panzk_zkvm::solana_squared::step::closing::{Place, ProgramCall, ProvenKey};
+
 impl ScoringDealerVault {
+    fn registration(&self, shape: Root) -> Result<ProvenKey, String> {
+        Ok(ProvenKey {
+            shapes: vec![shape, bound_dealer::RIGHTS_MARK],
+            terms: bound_dealer::dealer_terms(&self.key, &self.state)?,
+            asset: NATIVE,
+        })
+    }
+
+    pub(crate) fn bound_at(&self, ledger: &Ledger, shape: Root) -> bool {
+        let Ok(key) = self.registration(shape) else { return false };
+        let Ok(root) = bound_dealer::dealer_commitment(&self.state) else { return false };
+        ledger.get(&self.address).and_then(Account::as_vk).is_some_and(|a|
+            a.vk == wide(&key.bound_vk()) && a.commitment == wide(&root))
+    }
+
     /// Seed a keyless `ScoringDealerVault` for `market_addr` under `key.basis` and `cfg`.
     pub fn seed(market_addr: Root, key: &MarketKey, cfg: &DealerConfig, number: u64) -> Result<Self, String> {
         let (states, nurbs, sample_states) = key_dealer_states(key)?;
@@ -868,6 +886,10 @@ pub fn genesis(inst: &Root, pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Re
 
 /// The accounts of a ledger that begins with `all`, including any seeded keyless `ScoringDealer` accounts.
 pub fn accounts(pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Result<Vec<(Root, Account)>, String> {
+    accounts_with_dealer(pool, pins, all, None)
+}
+
+pub(crate) fn accounts_with_dealer(pool: Root, pins: &Pins, all: &[ClaimsConfig], shape: Option<Root>) -> Result<Vec<(Root, Account)>, String> {
     let market_acc = |h: &Held| Account::Vk(VkAccount { vk: wide(&vk_of(&desc(&h.market.key))), floor: None, commitment: wide(&commitment(&h.market)), port: vec![(NATIVE, 0)], nonce: 0 });
     let mut out = Vec::new();
     for (k, h) in genesis(&[0; 4], pool, pins, all)? {
@@ -876,9 +898,9 @@ pub fn accounts(pool: Root, pins: &Pins, all: &[ClaimsConfig]) -> Result<Vec<(Ro
             out.push((
                 d.address,
                 Account::Vk(VkAccount {
-                    vk: wide(&vk_of(&VkDesc::ScoringDealer(d.key))),
+                    vk: wide(&match shape { Some(s) => d.registration(s)?.bound_vk(), None => vk_of(&VkDesc::ScoringDealer(d.key)) }),
                     floor: None,
-                    commitment: wide(&short(&dealer_commitment(&d.state))),
+                    commitment: wide(&match shape { Some(_) => bound_dealer::dealer_commitment(&d.state)?, None => short(&dealer_commitment(&d.state)) }),
                     port: vec![(NATIVE, 0)],
                     nonce: 0,
                 }),
@@ -913,6 +935,7 @@ pub fn holds(all: &All, l: &Ledger) -> bool {
             l.get(&d.address)
                 .and_then(Account::as_vk)
                 .is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::ScoringDealer(d.key))) && v.commitment == wide(&short(&dealer_commitment(&d.state))))
+                || crate::core::dealer_descriptor().is_ok_and(|s| d.bound_at(l, s.digest()))
         });
         market_ok && dealer_ok
     })
@@ -1732,6 +1755,61 @@ impl Work {
         }
         self.paid_for(env, m, payer, fee, salt, opening.clone(), moves)?;
         Ok(json!({ "sets": of.iter().map(|s| dec(s.sets)).collect::<Vec<_>>() }))
+    }
+
+    /// All members execute both books. Only the maker needs the dealer's proof.
+    pub(crate) fn issue_claim(&mut self, env: &Env, a: &crate::markets::MarketAct, prove: bool) -> Result<Value, String> {
+        use panzk_zkvm::solana_squared::step::{Signature, rights_proof::{Issue, RightsTx, Signed}};
+        let crate::markets::MarketAct::DealerFill { owner_key, market, signer_pubkey_hex, number, kind, units, cost, fee, until, signature_hex } = a
+            else { return Err("a single dealer fill".into()) };
+        let mut m = self.state.markets.clone().ok_or("no markets")?;
+        let h = m.claims.get_mut(market).ok_or("no such market")?;
+        if h.market.state.outcome.is_some() { return Err("the market already has an outcome".into()); }
+        let d = h.dealer.as_mut().ok_or("no dealer")?;
+        if !signer_pubkey_hex.is_empty() || ProofMode::dealer(env, self.batch.ledger(), d) != ProofMode::L1Proof ||
+            *units == 0 || units.unsigned_abs() >= LIMIT || *kind >= d.state.inventory.len() as u64 {
+            return Err("not a supported one-time dealer fill".into());
+        }
+        let actor = vk_account(self.batch.ledger(), owner_key)?;
+        let com = narrow(&actor.commitment).ok_or("holder commitment")?;
+        let signed = Signed { by: Signature::from_bytes(&unhex("signature", signature_hex)?).ok_or("a one-time signature")?, until: *until };
+        let mut receive = vec![0; d.state.inventory.len()];
+        let mut deliver = receive.clone();
+        (if *units > 0 { &mut deliver } else { &mut receive })[*kind as usize] = units.unsigned_abs();
+        let (trade, proof, after) = BearerTrade::dealer(d, *owner_key, &receive, &deliver)?;
+        let DealerMove::Trade { fill } = proof.action else { unreachable!() };
+        if trade.moved.lamports != *cost { return Err("the dealer price changed".into()); }
+        let delta = signed_delta(-i128::from(*cost) - i128::from(*fee))?;
+        let parts = bound_dealer::Parties { holder: *owner_key, number: *number };
+        let holder = leg(*owner_key, com, delta, (NATIVE, 0), Auth::Claimed);
+        let issuer = leg(d.address, bound_dealer::dealer_commitment(&after)?, *cost, (NATIVE, 0), Auth::Claimed);
+        let tx = RightsTx::new(*number, vec![issuer], vec![holder], trade.rights, *fee).map_err(why)?;
+        let first = self.batch.claims().len();
+        self.issue(&tx)?;
+        let claims = &self.batch.claims()[first..];
+        let desc = crate::core::dealer_descriptor()?;
+        let key = d.registration(desc.digest())?;
+        let run = bound_dealer::trade(&d.key, &d.state, &after, &fill, parts, Place::of(&env.inst, &claims[0]).ok_or("dealer leg")?.outs())?;
+        run.check_leg(&env.inst, &claims[0], desc.digest())?;
+        // Execute both books before spending time on a proof for this order.
+        panzk_zkvm::solana_squared::step::rights_proof::run(&env.inst, &[0; 4], &tx, claims, &[&key], std::slice::from_ref(&signed)).map_err(why)?;
+        if !matches!(&claims[1], Claim::Leg { nonce, .. } if *nonce == signed.by.nonce) { return Err("wrong holder nonce".into()); }
+        if prove {
+            let seed = env.seed(b"issued dealer right", &[&address_of(&tx.digest()), &self.slot().to_le_bytes()]);
+            let proven = run.bound(&env.inst, &claims[0], &desc, bound_dealer::dealer_room(), seed)?;
+            let program = ProgramCall::from_node_bytes(&proven.node_bytes().map_err(why)?)?;
+            let issue = Issue { program, number: *number, kind: *kind, units: *units, signed };
+            issue.checked(&env.inst, claims)?;
+            self.set_proof(first, Proof::Issued(Box::new(issue)));
+        } else {
+            run.execute()?;
+        }
+        d.state = after;
+        d.trades = d.trades.checked_add(1).ok_or("trade count overflow")?;
+        d.fees_collected = d.fees_collected.checked_add(fill.fee).ok_or("fee overflow")?;
+        let result = json!({"dealer": hex::encode(address_of(&d.address)), "trades": dec(d.trades), "netLamportsIntoDealer": cost.to_string()});
+        self.state.markets = Some(m);
+        Ok(result)
     }
 
     /// Permissionlessly seed a keyless Q62 hull `ScoringDealer` account on an open claims market.

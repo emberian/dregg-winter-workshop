@@ -266,7 +266,16 @@ export type Judged = { taken: boolean; why: string | null; asked: { name: string
 export type HallOrder = { sell: boolean; basket: [number, number]; limit: string; lots: string };
 export type HallResult = { seq: string; batch: string; prices: string[]; least: [number, number][]; orders: (HallOrder & { deposit: string; fill: string; back: string[]; house: boolean; owner: string })[] };
 /** What there is to trade on beside the constant-product pool. */
+export type BearerPartition = VenueStatus & {
+  address: string; basisOf: string; name: string; legs: string[]; deadline: string; trust: string;
+  cut: string; publicationSlot: string; feed: { address: string; reporters: string[] };
+  hall: (VenueStatus & {
+    address: string; closes: string; lot: string; cleared: boolean; maxOrders: number;
+    orders: { owner: string; sell: boolean; mask: number; lots: string; limit: string; cash: string; units: [string, string] }[];
+  }) | null;
+};
 export type Markets = {
+  bearerPartitions?: BearerPartition[];
   ownBookProofMode?: ProofMode;
   openSharedBook?: { address: string; proofMode: ProofMode } | null;
   sharedMinimum?: { quote: string; base: string };

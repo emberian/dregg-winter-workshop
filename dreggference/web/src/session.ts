@@ -372,7 +372,14 @@ export function createSession(chain: Chain) {
     const state = chain.state();
     const now = state?.batches + "/" + chain.status()?.vault?.seq + "/" +
       (state?.window.filter(o => o.shut).map(o => o.intent).join(",") ?? "");
-    if (!ledger || now === seen || document.visibilityState !== "visible" || Date.now() - touched > 5 * 60_000) return;
+    if (!ledger || now === seen || document.visibilityState !== "visible") return;
+    // A V3 settlement can outlast the idle window. Keep following the
+    // visible wallet until its deposit or payout has been observed.
+    if (Date.now() - touched > 5 * 60_000) {
+      const v = view();
+      if (chain.network()?.l1Proofs?.room !== "custody" || !(registering() || v?.exits.some(e => !e.claimed) ||
+          v?.activity.some(a => a.status === "working" || (a.signature && !a.seq && (a.inboxSeq || a.moved))))) return;
+    }
     seen = now;
     void again();
   }
@@ -419,10 +426,10 @@ export function createSession(chain: Chain) {
   }
 
   /** What is in the account that a link opens: `null` where no batch has made it. It takes no wallet. */
-  async function payment(seed: string): Promise<string | null> {
+  async function payment(seed: string) {
     const network = chain.network();
     if (!network) throw new Error("There is no network yet.");
-    return reader(await checker(), network).payment(seed);
+    return reader(await checker(), network).paymentAccount(seed);
   }
 
   /** What anybody's account holds. It takes no wallet. */

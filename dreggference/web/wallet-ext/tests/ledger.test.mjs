@@ -131,7 +131,7 @@ function network1(vault = h(32)) {
       if (r.accountAt) return at;
       if (r.link) return { address: LINK(r.link.seed), key: h(32) };
       if (r.verifyLight) return { seq: String(net.batches.length - 1), postState: "s", signers: 3, soundnessBits: 80 };
-      if (r.verifyAccount) { const a = net.accounts.get(r.verifyAccount.account.address); return { seq: String(net.batches.length - 1), mine: !a.under, held: null, plain: false, under: a.under ?? h(32), commitment: h(50), nonce: String(a.nonce), lamports: String(a.lamports) }; }
+      if (r.verifyAccount) { const a = net.accounts.get(r.verifyAccount.account.address); return { seq: String(net.batches.length - 1), mine: !a.under, held: null, plain: false, under: a.under ?? h(32), commitment: h(50), nonce: String(a.nonce), asset: a.asset ?? "0", tokens: a.tokens ?? "0", lamports: String(a.lamports) }; }
       if (r.verifyBatch) return { seq: reads.shift() };
       if (r.exits) return r.exits.of.exits.flatMap((x, index) => x.to === r.exits.to ? [index] : []);
       if (r.places) return { vault: base58, records: [base58] };
@@ -154,6 +154,17 @@ function network1(vault = h(32)) {
   return { net, wallet, make, done, LINK };
 }
 const SEED = "77".repeat(32), ANA = "a1".repeat(32), BEN = "b2".repeat(32);
+
+test("a token link waits when the recipient holds a different asset", async () => {
+  const { net, wallet, LINK } = network1(), ben = wallet("ben", BEN);
+  net.accounts.set(BEN, { nonce: 3, lamports: 9000, tokens: "1", asset: "23" });
+  const link = { nonce: 1, lamports: 5000, tokens: "300001", asset: "24" };
+  net.accounts.set(LINK(SEED), { ...link });
+  await assert.rejects(ben.ledger.take(SEED), /Move the other token out/);
+  assert.equal(net.signings ?? 0, 0);
+  assert.deepEqual(net.sent, []);
+  assert.deepEqual(net.accounts.get(LINK(SEED)), link);
+});
 
 test("of two who open one link at once, one is told that the other has it", async () => {
   const { net, wallet, make, done, LINK } = network1(), ben = wallet("ben", BEN);

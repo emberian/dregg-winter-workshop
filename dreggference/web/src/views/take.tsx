@@ -3,9 +3,9 @@
 import { Match, Show, Switch, createEffect, createResource, createSignal, on } from "solid-js";
 import { address32 } from "../../wallet-ext/src/wire";
 import { type Chain, asked } from "../chain";
-import { said, short, sol, units } from "../format";
+import { base58, decimal, money, said, short, sol, units } from "../format";
 import type { Session } from "../session";
-import { Code2D, Facts, Field, Go, doing } from "../ui";
+import { Code2D, Facts, Field, Go, doing, good } from "../ui";
 import { Seen, askedFor, onDevnet, payCode } from "./links";
 import { verifiedAccount } from "./explorer/account";
 import { ByPasskey } from "./passkey";
@@ -14,7 +14,15 @@ import { Connected, DevnetFirst, PickWallet, onPhone, payable, rentAt, solanaBal
 /** Somebody was sent a link. */
 export function Take(p: { chain: Chain; session: Session; seed: string }) {
   const { chain, session } = p, ok = () => /^[0-9a-f]{64}$/.test(p.seed);
-  const [holds, { refetch }] = createResource(() => ok() && chain.state() ? { seed: p.seed, batches: chain.state()!.batches } : undefined, ({ seed }) => session.payment(seed).then(n => ({ n }), e => ({ error: said(e) })));
+  const [holds, { refetch }] = createResource(() => ok() && chain.state() ? { seed: p.seed, batches: chain.state()!.batches } : undefined,
+    ({ seed }) => session.payment(seed).then(a => {
+      if (!a) return { n: null };
+      const asset = a.tokens === "0" ? undefined : a.asset;
+      const mint = asset && chain.network()?.bridgedMints?.find(m => m.asset === asset);
+      const denomination = mint ? decimal(BigInt(a.tokens), mint.decimals) + " SPL · " + base58(mint.mint) : undefined;
+      const n = a.lamports === "0" ? "0" : sol(a.lamports) + (asset ? " + " + money(asset, a.tokens) : "");
+      return { asset, denomination, n };
+    }, e => ({ error: said(e) })));
   /** What is being taken. Its batch empties the link before the wallet has seen that it was its own, and the page would call it empty meanwhile. */
   const [taking, setTaking] = createSignal<string>();
   const there = () => { const h = holds.latest; return taking() ?? (h && "n" in h && h.n !== null && h.n !== "0" ? h.n : undefined); };
@@ -30,14 +38,18 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
       if (seed !== p.seed || network !== chain.network() || !enabled()) throw new Error("Review the payment again on this network.");
       const entry = await session.actEntry(x => x.take(seed), true);
       if (seed !== p.seed || network !== chain.network()) return;
-      if (entry.status === "done" && entry.moved) setTaken(entry.moved);
+      if (entry.status === "done" && entry.moved) setTaken(taking() ?? sol(entry.moved));
     } finally {
       // Where it did not go through, what the link holds now says whether it can be tried again.
       await refetch();
       setTaking(undefined);
     }
   };
-  const enabled = () => chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere();
+  const otherToken = () => {
+    const a = good(session.view()?.account), h = holds.latest;
+    return a && a.tokens !== "0" && h && "asset" in h && h.asset && a.asset !== h.asset;
+  };
+  const enabled = () => chain.link().is === "up" && !chain.status()?.vault?.frozen && !session.elsewhere() && !otherToken();
   const go = doing(() => take("new"));
   /** Where the device holds passkeys, that is the way to take it that leaves nothing to write down. */
   const byPasskey = () => !session.me() && !session.opening() && !session.hasExtension() && session.passkeys() !== "no", first = () => byPasskey() && (session.waits() || session.passkeys() === "yes");
@@ -45,19 +57,21 @@ export function Take(p: { chain: Chain; session: Session; seed: string }) {
   return <div class="narrow alone">
     <Switch fallback={<><h1>A payment for you</h1><p class="empty" role="status">Looking it up…</p></>}>
       <Match when={!ok()}><h1>This link is incomplete</h1><p class="lead">Ask the sender for the complete link.</p></Match>
-      <Match when={taken()}>{n => <><h1>You received {sol(n())}</h1><p class="lead">You can send it on or withdraw it to Solana.</p><p><a class="button primary" href="#/you">Open your account</a></p>
+      <Match when={taken()}>{n => <><h1>You received {n()}</h1><p class="lead">You can send it on or withdraw it to Solana.</p><p><a class="button primary" href="#/you">Open your account</a></p>
         <Show when={!session.hasExtension() && ofPasskey() !== undefined}><p class="fine">{ofPasskey() ? "Use the same passkey to reopen your account." : "Save the recovery code in Keys and recovery before clearing this browser’s data."}</p></Show></>}</Match>
+      <Match when={there() && !taking() && otherToken()}><h1>A payment for you</h1><p role="status">Your account holds another token. <a href="#/you/move">Move it out</a> before taking this payment.</p></Match>
       <Match when={there() && !taking() && !enabled()}><h1>A payment for you</h1><p role="status">Connect an account on this network while the vault is open to claim it.</p></Match>
-      <Match when={there()}>{n => <><h1>Somebody sent you {sol(n())}</h1>
+      <Match when={there()}>{n => <><h1>Somebody sent you {n()}</h1>
+        <Show when={holds.latest && "denomination" in holds.latest && holds.latest.denomination}>{value => <Facts of={[["Tokens", value()]]} />}</Show>
         <p class="lead">{session.me() || session.waits() ? `Claim this payment on ${chain.network()?.name}.` : "You can claim this payment without a wallet. Choose how to open your account."}</p>
-        <Show when={first()}><ByPasskey session={session} name={`Take ${sol(n())} with ${session.waits() ? "your" : "a"} passkey`} busy="Claiming payment…" then={take} />
+        <Show when={first()}><ByPasskey session={session} name={`Take ${n()} with ${session.waits() ? "your" : "a"} passkey`} busy="Claiming payment…" then={take} />
           <p class="or">Or store the keys in this browser and save a recovery code.</p></Show>
-        <Go of={go} name={`Take ${sol(n())}`} busy="Claiming payment…" disabled={session.opening()} quiet={first()} />
-        <Show when={byPasskey() && !first()}><p class="or">Or use a passkey to reopen your account later.</p><ByPasskey session={session} name={`Take ${sol(n())} with a passkey`} busy="Claiming payment…" quiet then={take} /></Show>
+        <Go of={go} name={`Take ${n()}`} busy="Claiming payment…" disabled={session.opening()} quiet={first()} />
+        <Show when={byPasskey() && !first()}><p class="or">Or use a passkey to reopen your account later.</p><ByPasskey session={session} name={`Take ${n()} with a passkey`} busy="Claiming payment…" quiet then={take} /></Show>
         <Show when={!session.me() && !session.opening() && !session.hasExtension() && session.solana.found().length}><p class="or">Or sign in with your Solana wallet.</p><PickWallet session={session} quiet then={() => take("solana")} /></Show></>}</Match>
       <Match when={holds.latest && "error" in holds.latest && holds.latest.error}>{e => <><h1>This payment cannot be looked up</h1><p class="banner" role="alert">{e()}</p><p><button type="button" onClick={() => void refetch()}>Try again</button></p></>}</Match>
       <Match when={holds.latest && "n" in holds.latest && holds.latest.n === null}><h1>Nothing is at this link</h1><p class="lead">No payment found on {chain.network()?.name}. New payments appear automatically. <Show when={elsewhere()} fallback="Old links expire when a test network restarts.">{to => <button type="button" class="text" onClick={() => chain.go(to().url)}>Check {to().name}</button>}</Show></p><p><a class="button" href="#/you">Open your account</a></p></Match>
-      <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the SOL already, or the sender took it back.</p><p><a class="button" href="#/you">Open your account</a></p></Match>
+      <Match when={holds.latest}><h1>This link is empty</h1><p class="lead">Somebody has taken the payment already, or the sender took it back.</p><p><a class="button" href="#/you">Open your account</a></p></Match>
     </Switch>
     <p class="notice">Test SOL has no monetary value. <a href="#/docs/user-manual">How it works</a></p>
   </div>;

@@ -28,7 +28,9 @@ export type Store = { get(key: string): Promise<unknown>; set(key: string, value
 export type Ask = <T>(kind: Kind, details: unknown, attempt?: Attempt, work?: Promise<unknown>) => Promise<T | undefined>;
 
 /** The deployment the user pinned. The wallet asks these two and nobody else (`ledger.ts`), and tells a connected page of them. */
+export type BridgedMint = { mint: string; decimals: number; asset: string };
 export type Network = {
+  bridgedMints?: BridgedMint[];
   /** `rpc` is Solana's, `sequencer` a node that serves wallets. */
   name: string; rpc: string; sequencer: string;
   /** Independent, locally pinned relay gateways in mirror order (2-hop or 3-hop dregg-onion). */
@@ -60,7 +62,6 @@ export type Network = {
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
   /** Bridged SPL / Token-2022 mints registered on this network. */
-  bridgedMints?: { mint: string; decimals: number; asset: string }[];
   /** Pinned frozen-vault escape programs and note-escape metadata. */
   escape?: { direct?: boolean; named?: string; authority?: string; verifier: string; circuit?: string; exitVerifier?: string; exitTier?: number; notesAccount?: string; poolAsset?: string; notesKeyShown?: string; sealer?: string };
 };
@@ -77,6 +78,11 @@ export function readNetwork(v: unknown): Network {
   if (sealers !== null && !of(sealers, 32)) throw new Error("sealers is not 32 bytes in hex.");
   if (tickets !== null && !of(tickets, 32)) throw new Error("tickets is not 32 bytes in hex.");
   if (!Array.isArray(programs) || programs.length > 64 || !programs.every(p => of(p, 32)) || (programs.length > 0 && solana === null)) throw new Error("programs is not a list of addresses in hex.");
+  const bridgedMints = n.bridgedMints ?? [];
+  if (!Array.isArray(bridgedMints) || bridgedMints.length > 256 || !bridgedMints.every(m => m && of(m.mint, 32) && !/^0+$/.test(m.mint) &&
+      Number.isInteger(m.decimals) && m.decimals >= 0 && m.decimals <= 255 && typeof m.asset === "string" && /^[1-9][0-9]{0,19}$/.test(m.asset) &&
+      BigInt(m.asset) >> 48n === 0x351dn) || new Set(bridgedMints.map(m => m.mint)).size !== bridgedMints.length ||
+      new Set(bridgedMints.map(m => m.asset)).size !== bridgedMints.length) throw new Error("Invalid bridged mint list.");
   const sequencer = baseUrl(n.sequencer, "sequencer");
   let onionGateway: string | undefined;
   if (n.onionGateway != null) {
@@ -172,14 +178,6 @@ export function readNetwork(v: unknown): Network {
       && ("mpkHex" in (n.tibe as Record<string, unknown>) || "mpk_hex" in (n.tibe as Record<string, unknown>))
       ? n.tibe : undefined);
   const tibeMasterPk = rawTibe != null ? readTibeMasterPk(rawTibe) : undefined;
-  let bridgedMints: Network["bridgedMints"];
-  if (Array.isArray(n.bridgedMints)) {
-    bridgedMints = n.bridgedMints.flatMap(item => {
-      const m = item as Record<string, unknown> | null;
-      if (!m || typeof m !== "object" || !of(m.mint, 32) || typeof m.decimals !== "number" || typeof m.asset !== "string") return [];
-      return [{ mint: m.mint, decimals: m.decimals, asset: m.asset }];
-    });
-  }
   let escape: Network["escape"];
   if (n.escape && typeof n.escape === "object" && !Array.isArray(n.escape)) {
     const e = n.escape as Record<string, unknown>;
@@ -201,7 +199,7 @@ export function readNetwork(v: unknown): Network {
       };
     }
   }
-  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), ...(bridgedMints?.length ? { bridgedMints } : {}), ...(escape ? { escape } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(relays !== undefined ? { relays } : {}), ...(onionGateway ? { onionGateway } : {}), ...(tibeMasterPk ? { tibeMasterPk } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), ...(bridgedMints.length ? { bridgedMints } : {}), ...(escape ? { escape } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */

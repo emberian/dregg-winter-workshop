@@ -267,6 +267,7 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
     v.batches = memo;
     let rights = super::rights::checked(solana, claims, proofs)?;
     let mut fill_end = 0;
+    let mut issue_end = 0;
     let mut group_end = 0;
     for (i, (c, p)) in claims.iter().zip(proofs).enumerate() {
         let shown = match (c, p) {
@@ -302,6 +303,16 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
                 }
                 Ok(())
             }
+            (_, Proof::Issued(issue)) => {
+                issue_end = i + super::rights_proof::Issue::CLAIMS;
+                if issue_end > claims.len() || !proofs[i+1..issue_end].iter().all(|p| matches!(p, Proof::IssuePart))
+                    || (i..issue_end).any(|k| rights.contains_key(&k)) {
+                    return Err("incomplete or overlapping rights group".into());
+                }
+                issue.checked(&of.instance(), &claims[i..issue_end]).map(|_| ())
+            }
+            (_, Proof::IssuePart) if i < issue_end => Ok(()),
+            (_, Proof::IssuePart) => Err("orphan right".into()),
             (_, Proof::Proven(t)) if !rights.contains_key(&i) => t.check_node(&of.instance(), c),
             (_, Proof::Mosaic(t)) if !rights.contains_key(&i) => t.check_node(c),
             (_, Proof::OwingPort(_)) => Ok(()),
