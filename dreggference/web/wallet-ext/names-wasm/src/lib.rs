@@ -94,7 +94,7 @@ enum Call {
     NoteFinish,
     /// Take the directory's root: `state` is the state of the ledger's account `account`, as the caller has checked it under a header, and beside the root it is of the letters'
     /// chain and number, of the studio's commitment and of the digest of the doors that take a credential.
-    Root { root: String, letters_chain: String, letters: String, studio: String, doors: String, account: String, state: String, instance: String },
+    Root(DirectoryRootInput),
     /// Take all of the directory in: the blob.
     Whole,
     /// Look a name up in it.
@@ -123,6 +123,22 @@ enum Call {
     Repin { petname: String },
     Unpin { petname: String },
     Pins,
+}
+
+/// Node-supplied directory root pointers verified against the certified ledger account.
+/// Unknown future node fields (such as `proofMode` or extra metadata) are ignored, while
+/// every required field remains strictly checked.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectoryRootInput {
+    root: String,
+    letters_chain: String,
+    letters: String,
+    studio: String,
+    doors: String,
+    account: String,
+    state: String,
+    instance: String,
 }
 
 /// What a name says.
@@ -229,7 +245,7 @@ impl Desk {
                 Ok((Value::Null, read.finish(blob).map_err(|e| said(&e))?.concat()))
             }
             Call::V2(call) => self.v2.call(call, blob),
-            Call::Root { root, letters_chain, letters, studio, doors, account, state, instance } => {
+            Call::Root(DirectoryRootInput { root, letters_chain, letters, studio, doors, account, state, instance }) => {
                 let lies = "The node's directory of names is not the ledger's.";
                 let r = hex::decode(root).ok().and_then(|b| DirectoryRoot::from_bytes(&b)).filter(|r| r.depth == ledger::DEPTH).ok_or(lies)?;
                 if r.directory_scope != ledger::scope(&bytes("the instance", &instance)?) {

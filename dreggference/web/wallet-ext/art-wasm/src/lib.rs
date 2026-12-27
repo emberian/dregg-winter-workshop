@@ -95,7 +95,7 @@ enum Call {
     /// Check such a blob as a member of the committee does.
     Check { at: At },
     /// Take the studio: the blob, `names` and `doors` being the names' and the doors' parts of the state `state` of the account `account`.
-    Studio { names: String, doors: String, account: String, state: String },
+    Studio(StudioState),
     /// The picture of piece `number`, for whoever has the key it is encrypted under, or without one where it was shown.
     Picture { number: u64, content_key: Option<String> },
     /// Check that the blob, a mint, is that of piece `number`.
@@ -115,9 +115,22 @@ struct Drawn {
     detail: u8,
 }
 
-/// The ledger, by its instance, and the level of its proofs: 0 for 80 bits, 1 for 128.
+/// Node-supplied studio pointers verified against the certified ledger state.
+/// Unknown future node fields (such as `proofMode` or extra metadata) are ignored, while
+/// every required field remains strictly validated.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+struct StudioState {
+    names: String,
+    doors: String,
+    account: String,
+    state: String,
+}
+
+/// The ledger, by its instance, and the level of its proofs: 0 for 80 bits, 1 for 128.
+/// Derived from node `/network` and `/studio` metadata, so unknown future node fields are ignored.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct At {
     instance: String,
     level: u8,
@@ -258,7 +271,7 @@ impl Desk {
                 };
                 checked.map(|()| (Value::Null, vec![])).map_err(|e| format!("The proof does not check: {e}."))
             }
-            Call::Studio { names, doors, account, state } => {
+            Call::Studio(StudioState { names, doors, account, state }) => {
                 let lies = "The node's studio is not the ledger's.";
                 let b = Book::from_bytes(blob).ok_or(lies)?;
                 if b.key != studio() {
@@ -471,5 +484,65 @@ mod tests {
         assert!(book.envelopes[0].open(&friend, &pool5_pk_prf(&[7; 32]), &book.records[0]).is_some());
         ask(&mut d, show(&book), &book.to_bytes());
         ask(&mut d, json!({ "provenance": { "number": 0, "at": at } }), &mint);
+    }
+
+    #[test]
+    fn node_records_ignore_unknown_fields_while_commands_stay_strict() {
+        let mut d = Desk::default();
+        let (names, doors) = ([6; 32], [8; 32]);
+        let book = Book::new(studio());
+        let state = hex::encode(kept::state(&names, &book.state().commitment(), &doors));
+        let base_studio = json!({
+            "names": hex::encode(names),
+            "doors": hex::encode(doors),
+            "account": hex::encode(kept::ACCOUNT),
+            "state": state,
+        });
+        let expected = ask(&mut d, json!({ "studio": base_studio }), &book.to_bytes()).0;
+
+        // Extra future node fields on `studio` (e.g. `proofMode`, nested metadata) are ignored.
+        let mut extended = base_studio.clone();
+        extended["proofMode"] = json!("l1_proof");
+        extended["l1Proved"] = json!(true);
+        extended["futureMeta"] = json!({ "rate": -0.25, "tags": ["v2"] });
+        assert_eq!(ask(&mut d, json!({ "studio": extended }), &book.to_bytes()).0, expected);
+
+        // Missing or wrong-typed required fields on `studio` still fail.
+        for missing in ["names", "doors", "account", "state"] {
+            let mut bad = base_studio.clone();
+            bad.as_object_mut().unwrap().remove(missing);
+            assert!(d.call(json!({ "studio": bad }).to_string().as_bytes(), &book.to_bytes()).is_err(), "missing {missing}");
+        }
+        let mut bad_type = base_studio.clone();
+        bad_type["state"] = json!(42);
+        assert!(d.call(json!({ "studio": bad_type }).to_string().as_bytes(), &book.to_bytes()).is_err());
+
+        // `at` tolerates extra node-derived metadata while still requiring `instance` and `level`.
+        // Note: an empty blob fails at piece decoding ("Not a piece."), NOT JSON parsing ("Not a request:").
+        let at_extra = json!({ "instance": hex::encode([5; 32]), "level": 0, "proofMode": "l1_proof", "profile": "everyday80" });
+        let err = d.call(json!({ "check": { "at": at_extra } }).to_string().as_bytes(), &[]).unwrap_err();
+        assert_eq!(err, "Not a piece.");
+        for bad_at in [json!({ "instance": hex::encode([5; 32]) }), json!({ "level": 0 }), json!({ "instance": 7, "level": 0 })] {
+            let err = d.call(json!({ "check": { "at": bad_at } }).to_string().as_bytes(), &[]).unwrap_err();
+            assert!(err.starts_with("Not a request:"), "expected request parse error, got {err}");
+        }
+
+        // Page-to-worker command envelopes and `Drawn` remain strict.
+        let secret = json!({ "seed": hex::encode([9; 32]), "palette": 5, "detail": 9 });
+        let mut extra_secret = secret.clone();
+        extra_secret["extra"] = json!(true);
+        for bad_cmd in [
+            json!({ "draw": { "kind": 0, "secret": extra_secret } }),
+            json!({ "draw": { "kind": 0, "secret": secret, "extra": 1 } }),
+            json!({ "elf": { "which": 0, "extra": 1 } }),
+            json!({ "picture": { "number": 0, "contentKey": null, "extra": 1 } }),
+            json!({ "check": { "at": at_extra, "extra": 1 } }),
+            json!({ "provenance": { "number": 0, "at": at_extra, "extra": 1 } }),
+            json!({ "checkTrait": { "number": 0, "which": 0, "least": 0, "most": 1, "asked": "x", "level": 0, "extra": 1 } }),
+            json!({ "unknownCommand": {} }),
+        ] {
+            let err = d.call(bad_cmd.to_string().as_bytes(), &[]).unwrap_err();
+            assert!(err.starts_with("Not a request:"), "command {bad_cmd} should fail parse, got {err}");
+        }
     }
 }

@@ -162,3 +162,50 @@ fn active_table_checks_pin_and_reply_before_opening_record() {
         }
     }
 }
+
+#[test]
+fn begin_ignores_unknown_node_fields_while_locator_and_commands_stay_strict() {
+    let mut d = Desk::default();
+    let mut op = local();
+    op["begin"]["proofMode"] = json!("l1_proof");
+    op["begin"]["l1Proved"] = json!(true);
+    op["begin"]["futureMeta"] = json!({ "epoch": 9, "nested": [1, -0.5] });
+    assert_eq!(call(&mut d, op.clone(), &[]).unwrap().0, json!({ "step": "ready" }));
+    let sealed = seal(&mut d);
+
+    // `begin` with node-supplied `pin` + extra future fields parses cleanly past JSON
+    // (failing only at snapshot blob verification on an empty blob, not "Not a request:").
+    op["begin"]["pin"] = json!("ab".repeat(32));
+    let err = call(&mut d, op.clone(), &[]).unwrap_err();
+    assert_eq!(err, "The naming data does not check.");
+
+    // `begin` without `pin` + extra future fields opens the sealed record identically.
+    op["begin"].as_object_mut().unwrap().remove("pin");
+    assert_eq!(call(&mut d, op.clone(), &[]).unwrap().0, json!({ "step": "ready" }));
+    let (opened, _) = call(&mut d, json!("open"), &sealed).unwrap();
+    assert_eq!(opened["step"], "opened");
+    assert_eq!(opened["principal"], "02".repeat(32));
+
+    // Missing required fields in `begin` still fail.
+    for missing in ["locator", "instance", "random"] {
+        let mut bad = local();
+        bad["begin"].as_object_mut().unwrap().remove(missing);
+        let err = call(&mut d, bad, &[]).unwrap_err();
+        assert!(err.starts_with("Not a request:"), "missing {missing}: {err}");
+    }
+
+    // Nested `locator` stays strictly `deny_unknown_fields`.
+    let mut bad_loc = local();
+    bad_loc["begin"]["locator"]["extra"] = json!("nope");
+    assert!(call(&mut d, bad_loc, &[]).unwrap_err().starts_with("Not a request:"));
+
+    // Other v2 command envelopes stay strictly `deny_unknown_fields`.
+    for bad_cmd in [
+        json!({ "seal": { "slot": "0", "expiry": "90", "nonce": "33".repeat(24), "extra": 1 } }),
+        json!({ "ask": { "random": "88".repeat(32), "extra": 1 } }),
+        json!({ "unknownV2Op": {} }),
+    ] {
+        let err = call(&mut d, bad_cmd.clone(), &[]).unwrap_err();
+        assert!(err.starts_with("Not a request:"), "command {bad_cmd} should fail parse, got {err}");
+    }
+}

@@ -43,18 +43,25 @@ impl Locator {
     }
 }
 
+/// Start a v2 lookup or sealing exchange. Includes node-supplied directory/committee
+/// pins and rate tokens, so unknown future node metadata fields (such as `proofMode`)
+/// are ignored while required fields and the nested `locator` stay strictly validated.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct BeginInput {
+    locator: Locator,
+    instance: String,
+    route: Option<String>,
+    pin: Option<String>,
+    committee: Option<String>,
+    token: Option<String>,
+    random: String,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub(super) enum Call {
-    Begin {
-        locator: Locator,
-        instance: String,
-        route: Option<String>,
-        pin: Option<String>,
-        committee: Option<String>,
-        token: Option<String>,
-        random: String,
-    },
+    Begin(BeginInput),
     Unblind,
     Seal {
         slot: String,
@@ -115,7 +122,7 @@ impl Reader {
                 *self = Self::default();
                 Ok(status("closed", vec![]))
             }
-            Call::Begin { locator, instance, route, pin, committee, token, random } => {
+            Call::Begin(BeginInput { locator, instance, route, pin, committee, token, random }) => {
                 *self = Self::default();
                 let scope = ledger::scope(&bytes("instance", &instance)?);
                 let mut loc = locator.parse()?;

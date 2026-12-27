@@ -130,3 +130,44 @@ fn a_saved_name_that_is_not_what_it_was_is_said() {
     pin(d, "unpin", "Mum").unwrap();
     assert_eq!(finds(d, "alice"), Ok(Value::Null));
 }
+
+#[test]
+fn root_ignores_unknown_node_fields_while_commands_stay_strict() {
+    let dir = published(&[("alice", 1)], 2);
+    let mut d = Desk::default();
+    let expected = call(&mut d, json!({ "root": shows(&dir.0) }), &[]).unwrap();
+
+    // Unknown future node fields on `root` (e.g. `proofMode`, nested metadata) are ignored.
+    let mut extended = shows(&dir.0);
+    extended["proofMode"] = json!("l1_proof");
+    extended["l1Proved"] = json!(true);
+    extended["futureMeta"] = json!({ "rate": -0.25, "v": [1, 2] });
+    assert_eq!(call(&mut d, json!({ "root": extended }), &[]).unwrap(), expected);
+
+    // Missing or malformed required fields on `root` still fail.
+    for missing in ["root", "lettersChain", "letters", "studio", "doors", "account", "state", "instance"] {
+        let mut bad = shows(&dir.0);
+        bad.as_object_mut().unwrap().remove(missing);
+        let err = call(&mut d, json!({ "root": bad }), &[]).unwrap_err();
+        assert!(err.starts_with("Not a request:"), "missing {missing}: {err}");
+    }
+    let mut bad_type = shows(&dir.0);
+    bad_type["letters"] = json!(4);
+    assert!(call(&mut d, json!({ "root": bad_type }), &[]).unwrap_err().starts_with("Not a request:"));
+
+    // Page-to-worker command envelopes stay strict and refuse unknown fields.
+    for bad_cmd in [
+        json!({ "find": { "name": "alice", "extra": 1 } }),
+        json!({ "pin": { "petname": "Mum", "extra": 1 } }),
+        json!({ "repin": { "petname": "Mum", "extra": 1 } }),
+        json!({ "unpin": { "petname": "Mum", "extra": 1 } }),
+        json!({ "keys": { "random": hex::encode([1; 32]), "extra": 1 } }),
+        json!({ "ask": { "name": "alice", "extra": 1 } }),
+        json!({ "book": { "digest": null, "extra": 1 } }),
+        json!({ "seal": { "to": "00", "seed": "00", "random": "00", "extra": 1 } }),
+        json!({ "unknownCommand": {} }),
+    ] {
+        let err = call(&mut d, bad_cmd.clone(), &[]).unwrap_err();
+        assert!(err.starts_with("Not a request:"), "command {bad_cmd} should fail parse, got {err}");
+    }
+}
