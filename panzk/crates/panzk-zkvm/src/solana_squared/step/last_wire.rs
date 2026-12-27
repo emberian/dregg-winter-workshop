@@ -419,25 +419,61 @@ impl OpeningView<'_> {
     /// The values the opening's program is given beside the proof's words (`PanZk.Zkvm.TransparentOpeningNative`): the drawn words from the
     /// grinding's on, as many as make whole values, taken apart. First each bit below a place's bits, word after word (Lean `bitAt`), then
     /// of each value of three words its bits at each position above, one a word (`highAt`).
-    fn given(&self, s: &Schedule) -> Result<Vec<[u64; E::WORDS]>, SemVmError> {
-        let (count, bits) = ((s.queries + E::WORDS) / E::WORDS, s.places.1);
-        // The grinding's word is the one before the first place's.
-        let words = self.squeezed.as_flattened().get(s.places.0 - 1..).and_then(|w| w.get(..E::WORDS * count));
-        let words = words.ok_or_else(|| SemVmError::Opening("the last drawn value is past the last block".into()))?;
+    fn given_at(&self, s: &Schedule, exports: &[u64]) -> Result<Vec<[u64; E::WORDS]>, SemVmError> {
+        let bits = s.places.1;
+        // The grinding word and every query must be drawn. A final
+        // *partial* value also loads at most two non-query words. In
+        // TransparentMachineChild.descriptor the next cell after the
+        // aligned draws starts the exports. Mirror exactly those words.
+        let words = given_words(self.squeezed.as_flattened(), s.places.0, s.queries, exports)?;
         let low = words.iter().flat_map(|w| (0..bits).map(move |i| [w >> i & 1, 0, 0]));
         let high = words.chunks_exact(E::WORDS).flat_map(|v| (bits..64).map(move |i| [v[0] >> i & 1, v[1] >> i & 1, v[2] >> i & 1]));
         Ok(low.chain(high).collect())
     }
 
+    #[cfg(test)]
+    fn given(&self, s: &Schedule) -> Result<Vec<[u64; E::WORDS]>, SemVmError> {
+        self.given_at(s, &[])
+    }
+
     fn append_given(&self, exports: &mut Vec<u64>, s: &Schedule) -> Result<(), SemVmError> {
         // The last value's zero word is read by nothing, so it takes no row.
         exports.pop();
-        for row in self.given(s)?.chunks(ROW_VALUES) {
+        for row in self.given_at(s, exports)?.chunks(ROW_VALUES) {
             exports.resize(exports.len().next_multiple_of(STREAM_ROW), 0);
             exports.extend(row.as_flattened());
         }
         Ok(())
     }
+}
+
+fn given_words(draws: &[u64], first: usize, queries: usize, exports: &[u64]) -> Result<Vec<u64>, SemVmError> {
+    let bad = || SemVmError::Opening("a query or its final value is outside the opening streams".into());
+    let start = first.checked_sub(1).ok_or_else(bad)?;
+    let end = first.checked_add(queries).ok_or_else(bad)?;
+    let mut words = draws.get(start..end).ok_or_else(bad)?.to_vec();
+    let target = words.len().next_multiple_of(E::WORDS);
+    for i in end..end + (target - words.len()) {
+        words.push(if i < draws.len() {
+            draws[i]
+        } else if i == draws.len() && i % 2 == 1 {
+            0
+        } else {
+            *exports.get(i - draws.len().next_multiple_of(2)).ok_or_else(bad)?
+        });
+    }
+    Ok(words)
+}
+
+#[test]
+fn last_partial_value_tracks_the_aligned_export_boundary() {
+    let draws: Vec<u64> = (1..=34).collect();
+    let tail = [81, 91];
+    assert_eq!(&given_words(&draws, 1, 33, &tail).unwrap()[33..], &[34, 81, 91]);
+    assert_eq!(&given_words(&draws[..33], 3, 30, &tail).unwrap()[30..], &[33, 0, 81]);
+    assert_eq!(&given_words(&draws, 1, 31, &tail).unwrap()[31..], &[32, 33]);
+    assert!(given_words(&draws, 1, 34, &tail).is_err());
+    assert!(given_words(&draws, 1, 33, &[81]).is_err());
 }
 
 impl LastWireProof {

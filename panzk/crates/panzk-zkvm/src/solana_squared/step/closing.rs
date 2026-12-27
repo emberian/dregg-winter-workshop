@@ -28,6 +28,7 @@ pub mod studio;
 use std::sync::OnceLock;
 
 pub mod directory;
+pub mod cpi;
 
 use dsig_binfield::{BinZkProfile, Destination};
 

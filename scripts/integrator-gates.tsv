@@ -1252,3 +1252,4 @@ general-venues	panzk-zkvm	lib	-	venue_circuit::general::tests gauge_book_accrues
 general-venue-grid	solana-squared-node	lib	-	forecast_and_loan_grids_cover_every_payout	light	-	-
 stake-custody	solana-squared-node	lib	-	ops::bond::tests::split_stake_cli	light	-	--nocapture
 step-payword-tick	solana-squared-node	lib	-	ops::hash_tick::	light	-	--nocapture
+ssq-cpi	panzk-zkvm	lib	-	solana_squared::step::closing::cpi:: last_partial_value_tracks_the_aligned_export_boundary	light	-	--nocapture
