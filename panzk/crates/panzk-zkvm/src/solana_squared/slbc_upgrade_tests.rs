@@ -124,7 +124,7 @@ fn goals_are_of_one_offer_and_one_finder() {
 fn the_kernel_takes_the_steps_for_each_finder() {
     let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts"));
     for finder in [[0x99; 32], [0; 32]] {
-        let (wit, env) = feeless_steps(dir, &finder).unwrap();
+        let (wit, env) = Upgrade::Feeless.steps(dir, &finder).unwrap();
         let (run, proved) = wit.execute(&env).unwrap();
         assert_eq!(run.statement.outcome, crate::sem_vm::SemOutcome::Ok);
         assert_eq!(proved, goal(&withdrawal(CAP), 9, &feeless(), &finder).unwrap());
@@ -140,7 +140,7 @@ fn a_certificate_swaps_the_kernel_of_an_account_and_pays_its_finder() {
     let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts"));
     let (finder, thief) = ([0x99; 32], [0x98; 32]);
     let start = Instant::now();
-    let (certificate, took) = prove_feeless(dir, crate::zolean::kept::dir().as_deref(), &finder).unwrap();
+    let (certificate, took) = Upgrade::Feeless.prove(dir, crate::zolean::kept::dir().as_deref(), &finder).unwrap();
     eprintln!("FLOOR_FACTORY proof_bytes={} prove={took:?} all={:?}", certificate.len(), start.elapsed());
 
     let weights = Weights { mul: 8, and: 1, shifted: 1, shout: 4 };
@@ -185,4 +185,63 @@ fn a_certificate_swaps_the_kernel_of_an_account_and_pays_its_finder() {
     assert!(t.improved(&was, &slbc, &slrn, &certificate, &finder).unwrap_err().contains("no proof that this kernel keeps the floor"));
     // The kernel bounty that asks for the same behaviour refuses this one: the fee is another.
     assert!(was.after(&kernel, &improve(finder, &certificate)).is_err());
+}
+
+/// Lean `SlbcRows.withheld`, which grants all but bit 63 by way of a word of its own, and `SlbcRows.whole`.
+fn rights_kernels() -> [(Vec<u8>, Vec<u8>); 2] {
+    let w = |i| form(0, &[(i, ShiftOp::Id)]);
+    let kernel = |words, rows: Vec<Row>, defs: &[u32]| {
+        let mut c = Offer { given: vec![0, 1], outs: vec![2], words, gates: vec![] }.write().0;
+        c.rows = rows;
+        let defs = defs.iter().zip(0..).map(|(x, row)| Def::Word { kind: Kind::Row, x: *x, row }).collect();
+        (c.encode(), Order { inputs: vec![(0, 0), (1, 1)], defs }.encode(&c))
+    };
+    [kernel(4, vec![Row([w(0), w(1), w(3)]), Row([w(3), form(!0 >> 1, &[]), w(2)])], &[3, 2]), kernel(3, vec![Row([w(0), w(1), w(2)])], &[2])]
+}
+
+/// A circuit that is no list of gates has a goal too, the one that Lean wrote beside the root.
+#[test]
+fn a_goal_of_rows_is_the_one_that_lean_writes() {
+    let [old, new] = rights_kernels();
+    assert_eq!([&old.0[..], &new.0[..]], [include_bytes!("../../artifacts/slbc_rows_withheld.slbc").as_slice(), include_bytes!("../../artifacts/slbc_rows_whole.slbc")]);
+    let decode = |k: &(Vec<u8>, Vec<u8>)| Circuit::decode(&k.0).unwrap();
+    assert!(read(&decode(&new), &Order::decode(&new.1).unwrap(), 2).is_err());
+    let s = Statement::rows().unwrap();
+    // `shifts` has a term of every operation, so that the tables are compared as well.
+    let mut shifts = decode(&new);
+    shifts.rows[0].0[0] = form(0x8000_0000_0000_0005, &[(0, ShiftOp::Sll(3)), (1, ShiftOp::Srl(63)), (0, ShiftOp::Sar(2)), (1, ShiftOp::Rotr64(5)), (0, ShiftOp::Rotr32(7)), (1, ShiftOp::Sll32(4)), (0, ShiftOp::Srl32(9)), (1, ShiftOp::sll16(1))]);
+    shifts.muls = vec![Mul([0, 1, 2, 0].map(|i| form(1, &[(i, ShiftOp::Sll(1))])))];
+    for (label, c) in [("granted", decode(&new)), ("withheld", decode(&old)), ("shifts", shifts)] {
+        let bare = term_hash(&s.row_goal(&rights(), 2, &c, 2).unwrap(), &BTreeSet::new());
+        let hex: String = bare.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(crate::zolean_statement::GENESIS.lines().any(|l| l == format!("goal slbc_rows - {label} {hex}")), "{label} {hex}");
+    }
+    assert!(goal(&rights(), 2, &feeless(), &[1; 32]).is_err());
+    assert_eq!(Ident::from_bytes(&rights().to_bytes()), Some(rights()));
+}
+
+/// The kernel that grants a right more takes the place of the one that withholds it, which no list of passes could show, since the two do not do the same.
+#[test]
+#[ignore = "makes a kernel certificate: some gigabytes"]
+fn a_certificate_of_rows_swaps_a_kernel_that_does_something_else() {
+    use std::time::Instant;
+    let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts"));
+    let finder = [0x99; 32];
+    let (certificate, took) = Upgrade::Granted.prove(dir, crate::zolean::kept::dir().as_deref(), &finder).unwrap();
+    let [(slbc, slrn), (new, order)] = rights_kernels();
+    let kernel = KernelTerms { owner: [1; 32], sponsor: [2; 32], reward: 100, given: 2, weights: Weights::default(), max_steps: 8, max_nodes: 64, number: 0 };
+    let t = FloorTerms { kernel, ident: rights() };
+    let was = KernelContract { slbc, slrn, principal: 0, bounty: 1_000 };
+    let start = Instant::now();
+    let (next, prize) = t.improved(&was, &new, &order, &certificate, &finder).unwrap();
+    eprintln!("ROWS_LEDGER proof_bytes={} prove={took:?} verify={:?} prize={prize}", certificate.len(), start.elapsed());
+    assert_eq!((next.slbc, next.bounty), (new.clone(), 1_000 - prize));
+    let mut c = Circuit::decode(&new).unwrap();
+    let o = Order::decode(&order).unwrap();
+    // One that grants what is asked for and not held, and one that takes the grant from outside.
+    c.rows[0].0[0] = c.rows[0].0[1].clone();
+    assert!(t.improved(&was, &c.encode(), &o.encode(&c), &certificate, &finder).unwrap_err().contains("no proof that this kernel keeps the floor"));
+    let given = Order { inputs: vec![(0, 0), (1, 1), (2, 2)], defs: vec![] };
+    assert!(t.improved(&was, &new, &given.encode(&Circuit::decode(&new).unwrap()), &certificate, &finder).unwrap_err().contains("not given"));
+    assert!(t.improved(&was, &new, &order, &certificate, &[0x98; 32]).is_err());
 }

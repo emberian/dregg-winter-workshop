@@ -5,8 +5,11 @@
 //! that every kernel in force must serve. A `.zolean` certificate of Lean `PanZk.ZkLean.SlbcUpgradeFloor.SlbcAdmits` shows both of a new kernel, with fewer rows than the one in force, and that every word
 //! of it follows from the given ones. It names the finder ([`crate::named_goal`]).
 //!
-//! What the certificate says is of a list of gates. [`read`] takes the list from a circuit (`SLBC`) and its order (`SLRN`), writes both again from the list as Lean `SlbcUpgrade.circuit` does, and
+//! There are two statements, and a certificate is of either. What `SlbcAdmits` says is of a list of gates. [`read`] takes the list from a circuit (`SLBC`) and its order (`SLRN`), writes both again from the list as Lean `SlbcUpgrade.circuit` does, and
 //! refuses them if one byte differs. So the theorems of `PanZk.ZkLean.SlbcUpgrade` are about the circuit that is put in force: `keeps`, `serves`, `one_way`.
+//!
+//! `PanZk.ZkLean.SlbcRowFloor.RowAdmits` is of the rows as they are, so every circuit without table reads has a goal ([`row_goal`], Lean `SlbcRows.offerOf`), and a floor can say of two words that the
+//! one has no bit that the other has not. That the kernel runs from its given words is no part of it, and is looked at here for both (Lean `SlbcRows.way_out`).
 //!
 //! Nobody's signature is asked for. The first kernel is its maker's choice, and no certificate is of it; what holds of every later one is `Line.admitted`.
 
@@ -35,6 +38,8 @@ use crate::zolean_statement::{env_root, term_hash};
 const NS: &str = "PanZk.ZkLean.SlbcUpgradeFloor";
 const BITS: &str = "PanZk.ZkLean.VaultFloor.Bits";
 const NAMES: &str = include_str!("../../artifacts/zklean_slbc_upgrade.zlnames");
+const ROWS: &str = "PanZk.ZkLean.SlbcRowFloor";
+const ROW_NAMES: &str = include_str!("../../artifacts/zklean_slbc_rows.zlnames");
 /// The most bytes that an identity is written in, and how deep it goes.
 pub const MOST_IDENT: usize = 4096;
 const DEEPEST: usize = 64;
@@ -56,6 +61,8 @@ pub enum Rel {
     True,
     Eq(Poly, Poly),
     Le(Poly, Poly),
+    /// Public word `0` has no bit that public word `1` has not. For kernels with a certificate of their rows (Lean `SlbcRowFloor.Rel.within`).
+    Within(u32, u32),
     And(Box<Rel>, Box<Rel>),
     Or(Box<Rel>, Box<Rel>),
 }
@@ -75,6 +82,11 @@ pub fn withdrawal(cap: u64) -> Ident {
     let capped = || Rel::Le(At(1), Num(cap));
     let fee = Rel::Le(Poly::Mul(Box::new(Num(100)), Box::new(At(3))), At(1));
     Ident { request: and(Rel::Le(At(1), At(0)), capped()), floor: and(sum(3, 2, 1), and(sum(1, 4, 0), and(capped(), fee))) }
+}
+
+/// Nothing is granted that is not held and asked for (Lean `SlbcRows.rights`). The public words are what is held, what is asked for and what is granted.
+pub fn rights() -> Ident {
+    Ident { request: Rel::True, floor: Rel::And(Box::new(Rel::Within(2, 0)), Box::new(Rel::Within(2, 1))) }
 }
 
 /// A gate by the places of its words (Lean `Gate`).
@@ -188,8 +200,9 @@ pub fn read(c: &Circuit, o: &Order, given: usize) -> Result<Offer, String> {
     if circuit == *c && order == *o { Ok(offer) } else { Err("a kernel that is not written as its gates are".into()) }
 }
 
-/// The statement as a receiver holds it.
+/// A statement as a receiver holds it.
 struct Statement {
+    ns: &'static str,
     root: BinDigest,
     names: GoalNames,
     ids: BTreeMap<&'static str, u64>,
@@ -198,14 +211,21 @@ struct Statement {
 type Term = Result<CodeTerm, String>;
 
 impl Statement {
+    fn load(stem: &str, ns: &'static str, names: &'static str) -> Result<Self, String> {
+        let root = env_root(stem, &BTreeSet::new()).ok_or("Lean computed no root of the statement about a floor for less")?;
+        Ok(Statement { ns, root, names: GoalNames::parse(names)?, ids: zlnames(names).map_err(|e| e.to_string())? })
+    }
+
+    /// `SlbcAdmits`.
     fn get() -> Result<&'static Self, String> {
         static S: OnceLock<Result<Statement, String>> = OnceLock::new();
-        S.get_or_init(|| {
-            let root = env_root("slbc_upgrade", &BTreeSet::new()).ok_or("Lean computed no root of the statement about a floor for less")?;
-            Ok(Statement { root, names: GoalNames::parse(NAMES)?, ids: zlnames(NAMES).map_err(|e| e.to_string())? })
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+        S.get_or_init(|| Self::load("slbc_upgrade", NS, NAMES)).as_ref().map_err(Clone::clone)
+    }
+
+    /// `RowAdmits`.
+    fn rows() -> Result<&'static Self, String> {
+        static S: OnceLock<Result<Statement, String>> = OnceLock::new();
+        S.get_or_init(|| Self::load("slbc_rows", ROWS, ROW_NAMES)).as_ref().map_err(Clone::clone)
     }
 
     fn named(&self, full: &str, args: impl IntoIterator<Item = CodeTerm>) -> Term {
@@ -214,6 +234,11 @@ impl Statement {
     }
 
     fn at(&self, name: &str, args: impl IntoIterator<Item = CodeTerm>) -> Term {
+        self.named(&format!("{}.{name}", self.ns), args)
+    }
+
+    /// A constant that the statement about rows has from the one about gates.
+    fn of_gates(&self, name: &str, args: impl IntoIterator<Item = CodeTerm>) -> Term {
         self.named(&format!("{NS}.{name}"), args)
     }
 
@@ -231,25 +256,26 @@ impl Statement {
 
     fn poly(&self, p: &Poly) -> Term {
         match p {
-            Poly::At(i) => self.at("Poly.at", [self.place(*i)?]),
-            Poly::Num(n) => self.at("Poly.num", [self.bits(*n)?]),
-            Poly::Add(a, b) => self.at("Poly.add", [self.poly(a)?, self.poly(b)?]),
-            Poly::Mul(a, b) => self.at("Poly.mul", [self.poly(a)?, self.poly(b)?]),
+            Poly::At(i) => self.of_gates("Poly.at", [self.place(*i)?]),
+            Poly::Num(n) => self.of_gates("Poly.num", [self.bits(*n)?]),
+            Poly::Add(a, b) => self.of_gates("Poly.add", [self.poly(a)?, self.poly(b)?]),
+            Poly::Mul(a, b) => self.of_gates("Poly.mul", [self.poly(a)?, self.poly(b)?]),
         }
     }
 
     fn rel(&self, r: &Rel) -> Term {
         match r {
-            Rel::True => self.at("Rel.tt", []),
-            Rel::Eq(a, b) => self.at("Rel.eq", [self.poly(a)?, self.poly(b)?]),
-            Rel::Le(a, b) => self.at("Rel.le", [self.poly(a)?, self.poly(b)?]),
-            Rel::And(p, q) => self.at("Rel.and", [self.rel(p)?, self.rel(q)?]),
-            Rel::Or(p, q) => self.at("Rel.or", [self.rel(p)?, self.rel(q)?]),
+            Rel::True => self.of_gates("Rel.tt", []),
+            Rel::Eq(a, b) => self.of_gates("Rel.eq", [self.poly(a)?, self.poly(b)?]),
+            Rel::Le(a, b) => self.of_gates("Rel.le", [self.poly(a)?, self.poly(b)?]),
+            Rel::And(p, q) => self.of_gates("Rel.and", [self.rel(p)?, self.rel(q)?]),
+            Rel::Or(p, q) => self.of_gates("Rel.or", [self.rel(p)?, self.rel(q)?]),
+            Rel::Within(..) => Err("a floor that speaks of bits asks for a certificate of the rows".into()),
         }
     }
 
     fn pins(&self, l: &[u32]) -> Term {
-        l.iter().rev().try_fold(self.at("Pins.nil", [])?, |t, i| self.at("Pins.cons", [self.place(*i)?, t]))
+        l.iter().rev().try_fold(self.of_gates("Pins.nil", [])?, |t, i| self.of_gates("Pins.cons", [self.place(*i)?, t]))
     }
 
     fn gate(&self, g: Gate) -> Term {
@@ -271,6 +297,65 @@ impl Statement {
         let offer = self.at("Offer.mk", [self.pins(&o.given)?, self.pins(&o.outs)?, self.place(o.words)?, gates])?;
         self.at("SlbcAdmits", [self.at("Claim.mk", [ident, self.place(rows)?, offer])?])
     }
+}
+
+impl Statement {
+    /// Lean `SlbcRowFloor.Rel`: what is said of numbers is inside `num`.
+    fn row_rel(&self, r: &Rel) -> Term {
+        match r {
+            Rel::True | Rel::Eq(..) | Rel::Le(..) => self.at("Rel.num", [self.rel(r)?]),
+            Rel::Within(i, j) => self.at("Rel.within", [self.place(*i)?, self.place(*j)?]),
+            Rel::And(p, q) => self.at("Rel.and", [self.row_rel(p)?, self.row_rel(q)?]),
+            Rel::Or(p, q) => self.at("Rel.or", [self.row_rel(p)?, self.row_rel(q)?]),
+        }
+    }
+
+    /// Lean `SlbcRows.opOf`: a table says of each bit which bit of the word it is.
+    fn op(&self, op: ShiftOp) -> Term {
+        match op {
+            ShiftOp::Id => self.at("Op.id", []),
+            ShiftOp::Sll(k) => self.at("Op.up", [self.place(k.into())?]),
+            ShiftOp::Srl(k) => self.at("Op.down", [self.place(k.into())?]),
+            op => {
+                let t = (0..64).rev().try_fold(self.at("Srcs.nil", [])?, |t, i| match op.src_bit(i) {
+                    Some(j) => self.at("Srcs.some", [self.place(j as u32)?, t]),
+                    None => self.at("Srcs.none", [t]),
+                })?;
+                self.at("Op.table", [t])
+            }
+        }
+    }
+
+    fn form(&self, f: &Form) -> Term {
+        let terms = f.terms.iter().rev().try_fold(self.at("Terms.nil", [])?, |t, (w, op)| self.at("Terms.cons", [self.place(*w)?, self.op(*op)?, t]))?;
+        self.at("Lin.mk", [self.bits(f.k)?, terms])
+    }
+
+    /// `RowAdmits` of the identity, the count of rows in force and the circuit (Lean `SlbcRows.offerOf`).
+    fn row_goal(&self, ident: &Ident, rows: usize, c: &Circuit, given: usize) -> Term {
+        let rows = u32::try_from(rows).ok().filter(|n| *n <= MOST).ok_or("more rows in force than a statement has")?;
+        if c.cost().shout_lookups != 0 || c.rows.len() + c.muls.len() > MOST as usize {
+            return Err("table reads, or more rows than a statement has".into());
+        }
+        let (at, outs) = c.public.split_at_checked(given).ok_or("more given words than public ones")?;
+        let list = |name: &str, all: Vec<&[Form]>| {
+            all.into_iter().rev().try_fold(self.at(&format!("{name}.nil"), [])?, |t, fs| {
+                let mut args = fs.iter().map(|f| self.form(f)).collect::<Result<Vec<_>, _>>()?;
+                args.push(t);
+                self.at(&format!("{name}.cons"), args)
+            })
+        };
+        let (ands, muls) = (list("Rows", c.rows.iter().map(|r| &r.0[..]).collect())?, list("Muls", c.muls.iter().map(|m| &m.0[..]).collect())?);
+        let ident = self.at("Ident.mk", [self.row_rel(&ident.request)?, self.row_rel(&ident.floor)?])?;
+        let offer = self.at("Offer.mk", [self.pins(at)?, self.pins(outs)?, ands, muls])?;
+        self.at("RowAdmits", [self.at("Claim.mk", [ident, self.place(rows)?, offer])?])
+    }
+}
+
+/// The goal that a certificate of a circuit's rows by `finder` proves, in the place of a circuit of `rows` rows. Of the circuit's public words the first `given` are given.
+pub fn row_goal(ident: &Ident, rows: usize, c: &Circuit, given: usize, finder: &[u8; 32]) -> Result<BinDigest, String> {
+    let s = Statement::rows()?;
+    Ok(term_hash(&s.names.named(s.row_goal(ident, rows, c, given)?, finder), &BTreeSet::new()))
 }
 
 /// The goal that a certificate by `finder` proves, of `offer` in the place of a circuit of `rows` rows.
@@ -337,6 +422,10 @@ impl Rel {
                 a.put(out);
                 b.put(out);
             }
+            Rel::Within(i, j) => {
+                out.push(5);
+                [i, j].iter().for_each(|n| out.extend(n.to_le_bytes()));
+            }
             Rel::And(p, q) | Rel::Or(p, q) => {
                 out.push(if matches!(self, Rel::And(..)) { 3 } else { 4 });
                 p.put(out);
@@ -355,6 +444,13 @@ impl Rel {
             2 => Rel::Le(Poly::take(b, deep)?, Poly::take(b, deep)?),
             3 => Rel::And(Box::new(Rel::take(b, deep)?), Box::new(Rel::take(b, deep)?)),
             4 => Rel::Or(Box::new(Rel::take(b, deep)?), Box::new(Rel::take(b, deep)?)),
+            5 => {
+                let (n, rest) = b.split_first_chunk::<8>()?;
+                *b = rest;
+                let n = u64::from_le_bytes(*n);
+                let [i, j] = [n as u32, (n >> 32) as u32];
+                (i < MOST && j < MOST).then_some(Rel::Within(i, j))?
+            }
             _ => return None,
         })
     }
@@ -405,9 +501,12 @@ impl FloorTerms {
         if c.public.len() != old.public.len() {
             return Err("another count of public words".into());
         }
-        let offer = read(&c, &o, given)?;
         if !run_ok(&c, &o) {
             return Err("its order does not compute every word".into());
+        }
+        // Nor does it take a word from elsewhere: a factor could be handed in as one (Lean `Kernel.direct`).
+        if !o.inputs.iter().all(|(w, at)| (*at as usize) < given && c.public.get(*at as usize) == Some(w)) {
+            return Err("its order takes an input that is not given".into());
         }
         if o.defs.len() as u64 > t.max_steps || c.nodes(&o) > t.max_nodes {
             return Err("a larger kernel than the terms allow".into());
@@ -420,9 +519,14 @@ impl FloorTerms {
         if after >= before {
             return Err("it weighs no less".into());
         }
-        let goal = goal(&self.ident, (cost.and_rows + cost.mul_rows) as usize, &offer, finder)?;
-        check_certificate(&Statement::get()?.root, &goal, certificate, true, FLOOR_PROFILE)
-            .map_err(|e| format!("the certificate is no proof that this kernel keeps the floor for less, by this finder: {e:?}"))?;
+        let rows = (cost.and_rows + cost.mul_rows) as usize;
+        let of_rows = row_goal(&self.ident, rows, &c, given, finder)?;
+        // Not every kernel is a list of gates, and not every floor is one of numbers.
+        let of_gates = read(&c, &o, given).and_then(|offer| goal(&self.ident, rows, &offer, finder)).ok();
+        let statement = Statement::get()?;
+        let check = |s: &Statement, goal: &BinDigest| check_certificate(&s.root, goal, certificate, true, FLOOR_PROFILE);
+        let taken = check(Statement::rows()?, &of_rows).or_else(|e| of_gates.map_or(Err(e), |g| check(statement, &g)));
+        taken.map_err(|e| format!("the certificate is no proof that this kernel keeps the floor for less, by this finder: {e:?}"))?;
         let prize = u128::from(t.reward).saturating_mul(before - after).min(u128::from(was.bounty)) as u64;
         Ok((KernelContract { slbc: slbc.to_vec(), slrn: slrn.to_vec(), principal: was.principal, bounty: was.bounty - prize }, prize))
     }
@@ -461,22 +565,37 @@ impl FloorLeg {
     }
 }
 
-/// The kernel's steps that show, for `finder`, that the withdrawal without a fee is admitted in the place of nine rows (Lean `Proofs.feeless`), from what
-/// `scripts/emit-all panzk/zklean-slbc-upgrade` leaves in `dir`; and the environment that they are in.
-fn feeless_steps(dir: &Path, finder: &[u8; 32]) -> Result<(ZoleanWitness, HolographicEnv), String> {
-    let why = |e| format!("{e:?}");
-    let face = ZkLeanFace::parse(&text(dir, "zklean_slbc_upgrade.zlface")?).map_err(|e| format!("{e:?}"))?.genesis_env("slbc_upgrade", &BTreeSet::new()).map_err(why)?;
-    let mut file = LeanExportFile::parse(&text(dir, "zklean_slbc_upgrade_proofs.export")?).map_err(why)?;
-    let env = HolographicExportEnv::from_zlface_and_export(&face, &text(dir, "zklean_slbc_upgrade.zlnames")?, &file).map_err(why)?;
-    let name = name_theorem(&mut file, &format!("{NS}.Export.feeless"), finder)?;
-    Ok((ZoleanDerivationCompiler::compile_sharded_theorem(&env, &file, &name, &[], None, true).map_err(why)?.witness, face))
+/// A theorem that Lean exports for a finder to make a certificate of: `scripts/emit-all panzk/zklean-slbc-upgrade` leaves it in the artifacts.
+#[derive(Clone, Copy, Debug)]
+pub enum Upgrade {
+    /// The withdrawal without a fee is admitted in the place of nine rows (Lean `SlbcUpgradeFloor.Proofs.feeless`).
+    Feeless,
+    /// Rights are granted by one row in the place of two (Lean `SlbcRowFloor.Proofs.granted`).
+    Granted,
 }
 
-/// The certificate of it, which hides the steps.
-pub fn prove_feeless(dir: &Path, kept: Option<&Path>, finder: &[u8; 32]) -> Result<(Vec<u8>, Option<Duration>), String> {
-    let (wit, face) = feeless_steps(dir, finder)?;
-    let seed = crate::fresh_zk_seed(b"solana-squared/slbc-upgrade/v1", [0; 32]).map_err(|e| e.to_string())?;
-    sharded_cert(kept, "zklean_slbc_upgrade_feeless", &[text(dir, "zklean_slbc_upgrade_proofs.export")?.as_bytes(), finder], wit, &face, FLOOR_PROFILE, true, seed)
+impl Upgrade {
+    /// The kernel's steps that show it for `finder`, and the environment that they are in.
+    fn steps(self, dir: &Path, finder: &[u8; 32]) -> Result<(ZoleanWitness, HolographicEnv), String> {
+        let why = |e| format!("{e:?}");
+        let (stem, ns, thm) = match self {
+            Upgrade::Feeless => ("slbc_upgrade", NS, "feeless"),
+            Upgrade::Granted => ("slbc_rows", ROWS, "granted"),
+        };
+        let read = |end: &str| text(dir, &format!("zklean_{stem}{end}"));
+        let face = ZkLeanFace::parse(&read(".zlface")?).map_err(|e| format!("{e:?}"))?.genesis_env(stem, &BTreeSet::new()).map_err(why)?;
+        let mut file = LeanExportFile::parse(&read("_proofs.export")?).map_err(why)?;
+        let env = HolographicExportEnv::from_zlface_and_export(&face, &read(".zlnames")?, &file).map_err(why)?;
+        let name = name_theorem(&mut file, &format!("{ns}.Export.{thm}"), finder)?;
+        Ok((ZoleanDerivationCompiler::compile_sharded_theorem(&env, &file, &name, &[], None, true).map_err(why)?.witness, face))
+    }
+
+    /// The certificate of it, which hides the steps.
+    pub fn prove(self, dir: &Path, kept: Option<&Path>, finder: &[u8; 32]) -> Result<(Vec<u8>, Option<Duration>), String> {
+        let (wit, face) = self.steps(dir, finder)?;
+        let seed = crate::fresh_zk_seed(b"solana-squared/slbc-upgrade/v1", [0; 32]).map_err(|e| e.to_string())?;
+        sharded_cert(kept, &format!("zklean_slbc_{self:?}"), &[finder], wit, &face, FLOOR_PROFILE, true, seed)
+    }
 }
 
 #[cfg(test)]

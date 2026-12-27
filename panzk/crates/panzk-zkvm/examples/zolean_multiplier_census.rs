@@ -2,11 +2,14 @@
 //! What the rules of a `.zolean` proof are spent on, and how much a better test of `x ∉ FV(e)` could save.
 //!
 //! `R_10 sub=7` keeps `abstractAt x e = e` when the greatest free variable of `e` is below `x`. Lean `ClosureNbeAndPropErasure.fvarBloom` is a finer test, one word of 64 bits. For every witness this
-//! counts the facts, then those that are left when each `abstractAt` whose source passes the finer test is kept, and those that an exact test would leave. The rest of the table is the share of each rule.
+//! counts the facts, then those that are left when each `abstractAt` whose source passes the finer test is kept, and those that an exact test would leave. As a control, `all` keeps every `abstractAt`.
+//!
+//! `M2` leaves out every substitution fact (class 4), which is the most that an evaluator with closures could save of them. `places` counts the facts that differ in more than their context.
+//! The rest of the table is the share of each rule.
 //!
 //! `cargo run -p panzk-zkvm --example zolean_multiplier_census -- <artifacts dir> <stem>...`, for the stems of `zklean_<stem>_proofs.export`. Every theorem of the file is compiled by itself.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -91,8 +94,8 @@ fn main() {
     let read = |f: String| std::fs::read_to_string(Path::new(dir).join(&f)).unwrap_or_else(|e| panic!("{f}: {e}"));
     let end = Instant::now() + Duration::from_secs(std::env::var("CENSUS_SECS").map_or(60, |s| s.parse().expect("seconds")));
     let (mut rules, mut theorems, mut left_out) = (BTreeMap::<String, usize>::new(), 0, 0);
-    let (mut now, mut bloom, mut exact, mut plain) = (0, 0, 0, 0);
-    println!("facts\tbloom\texact\tno-M1\ttheorem");
+    let mut totals = [0; 7];
+    println!("facts\tbloom\texact\tall\tM2\tplaces\tno-M1\ttheorem");
     for stem in stems {
         let file = LeanExportFile::parse(&read(format!("zklean_{stem}_proofs.export"))).expect("an export");
         let face = ZkLeanFace::parse(&read(format!("zklean_{stem}.zlface"))).expect("an interface").genesis_env(stem, &BTreeSet::new()).expect("an environment");
@@ -118,20 +121,26 @@ fn main() {
                 let f = &w.facts[i];
                 f.cls == 4 && f.op_tag == 2 && fv[f.a_expr as usize].as_ref().is_some_and(|s| test(s, f.f3_lo as u64))
             };
+            let without = ZoleanDerivationCompiler::compile_sharded_theorem(&env, &file, thm, &[], None, false).map_or(0, |c| c.witness.facts.len());
+            let places: HashSet<_> = w.facts.iter().map(|f| (f.cls, f.n3_or_cut, f.op_tag, f.c_field, f.a_expr, f.b_expr, f.f3_lo, f.f3_hi, name(&f.rule, f.op_tag))).collect();
             let counts = [
                 live(w, |_| false),
                 live(w, |i| abstracts(i, &|s, x| s.iter().fold(0, |m, y| m | fvar_bit_mask(*y)) & fvar_bit_mask(x) == 0)),
                 live(w, |i| abstracts(i, &|s, x| !s.contains(&x))),
+                live(w, |i| abstracts(i, &|_, _| true)),
+                w.facts.iter().filter(|f| f.cls != 4).count(),
+                places.len(),
+                without,
             ];
-            let without = ZoleanDerivationCompiler::compile_sharded_theorem(&env, &file, thm, &[], None, false).map_or(0, |c| c.witness.facts.len());
-            println!("{}\t{}\t{}\t{without}\t{thm}", counts[0], counts[1], counts[2]);
-            (now, bloom, exact, plain, theorems) = (now + counts[0], bloom + counts[1], exact + counts[2], plain + without, theorems + 1);
+            println!("{}\t{thm}", counts.map(|n| n.to_string()).join("\t"));
+            totals.iter_mut().zip(counts).for_each(|(t, n)| *t += n);
+            theorems += 1;
             for f in &w.facts {
                 *rules.entry(name(&f.rule, f.op_tag)).or_default() += 1;
             }
         }
     }
-    println!("TOTAL {theorems} theorems, {left_out} left out: {now} facts, {bloom} with the Bloom test, {exact} with an exact one, {plain} without M1");
+    println!("TOTAL {theorems} theorems, {left_out} left out: {}", totals.map(|n| n.to_string()).join(" "));
     let mut rules: Vec<_> = rules.into_iter().collect();
     rules.sort_by_key(|r| std::cmp::Reverse(r.1));
     let all: usize = rules.iter().map(|r| r.1).sum();

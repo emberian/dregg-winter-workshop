@@ -712,6 +712,7 @@ word-ratchet	panzk-zkvm	lib	-	solana_squared::word_ratchet::	light	-	-
 word-ratchet	panzk-zkvm	lib	-	solana_squared::word_ratchet::tests::a_bounty_pays_the_finder_that_a_kernel_certificate_names	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::	light	-	-
 slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::tests::a_certificate_swaps_the_kernel_of_an_account_and_pays_its_finder	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
+slbc-upgrade	panzk-zkvm	lib	-	solana_squared::slbc_upgrade::tests::a_certificate_of_rows_swaps_a_kernel_that_does_something_else	heavy	GATE_GB=40	--ignored --exact --nocapture --test-threads=1
 slbc-upgrade	solana-squared-node	test:kernel_floor_wire	-	a_kernel_under_a_floor_goes_over_the_wire	light	-	-
 bounty-contract	solana-squared-node	test:multi_node_e2e	-	bounty::a_contract_pays_strangers	heavy	-	--nocapture --test-threads=1
 bounty-contract	solana-squared-node	lib	-	bounty::tests	light	-	-
