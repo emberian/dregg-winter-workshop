@@ -12,6 +12,8 @@ import PanZk.ZkLean.ReflectiveSkewRatchet
 import PanZk.ZkLean.SkewRatchetBounty
 import PanZk.ZkLean.AutonomousBountyLoop
 import PanZk.ZkLean.SealedBounty
+import PanZk.ZkLean.PendingMigration
+import PanZk.ZkLean.WordRatchet
 
 /-!
 Theorem boxes for "Proof-Authenticated Optimizing DAOs". Run in `panzk/lean`:
@@ -72,6 +74,12 @@ def targets : Array (String × Name × Name) := #[
   ("WayOut", `PanZk.ZkLean.AgileVerifierPending, `PanZk.ZkLean.AgileVerifier.deferred_way_out),
   ("Pending", `PanZk.ZkLean.AgileVerifierPending, `PanZk.ZkLean.AgileVerifier.PendingMigration.one_move_sound),
   ("Sweep", `PanZk.ZkLean.ReflectiveSkewRatchet, `PanZk.ZkLean.ReflectiveSkewRatchet.sweep_exit),
+  ("Lots", `PanZk.ZkLean.WordRatchet, `PanZk.ZkLean.WordRatchet.lots_same),
+  ("WordBalance", `PanZk.ZkLean.PendingMigration, `PanZk.ZkLean.AgileVerifier.PendingMigration.balance_iff),
+  ("Inbox", `PanZk.ZkLean.PendingMigration, `PanZk.ZkLean.AgileVerifier.PendingMigration.Asset.conserved),
+  ("ShortInbox", `PanZk.ZkLean.PendingMigration, `PanZk.ZkLean.AgileVerifier.PendingMigration.sweep_refused),
+  ("CheckedMove", `PanZk.ZkLean.PendingMigration, `PanZk.ZkLean.AgileVerifier.PendingMigration.checked_move),
+  ("CheckedSweep", `PanZk.ZkLean.PendingMigration, `PanZk.ZkLean.ReflectiveSkewRatchet.checked_sweep_exit),
   ("Exit", `PanZk.ZkLean.AgileVerifierPending, `PanZk.ZkLean.AgileVerifier.PendingMigration.exit_available)
 ]
 
