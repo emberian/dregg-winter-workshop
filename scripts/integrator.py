@@ -51,6 +51,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
@@ -598,96 +599,6 @@ def art_jobs(src):
     return jobs
 
 
-def lake_exes(job):
-    """The (project, executable) pairs a job runs, those its command builds itself included."""
-    if job["kind"] == "lean":
-        return [(job["dir"], job["target"])]
-    cmd = f"{job['target']} {job['args']}"
-    return [(os.path.normpath(Path(job["dir"]) / (m[1] or ".")), m[2]) for m in re.finditer(r"(?:cd ([^\s;]+)(?: &&|;) )?lake build -q ([\w/-]+)", cmd)]
-
-
-def outputs_sig(src, job):
-    sig = []
-    for o in job["outputs"].split():
-        try:
-            st = (src / o).stat()
-            sig.append([o, st.st_mtime_ns, 0 if o.endswith("/") else st.st_size])
-        except OSError:
-            sig.append([o, 0, -1])
-    return sig
-
-
-def cargo_dirs(src, job, commit):
-    """Directories a job that calls cargo is built from."""
-    cmd = f"{job['target']} {job['args']}"
-    pk = re.findall(r"(?:-p|--package) +([\w-]+)", cmd)
-    man = re.findall(r"--manifest-path +(\S+)", cmd)
-    dirs = set()
-    base = Path(job["dir"])
-    try:
-        for m in man:
-            rel = os.path.normpath(base / m)
-            dirs |= set(Workspace.of(src, rel, commit).closure(pk[0] if pk else None))
-        if not man and pk:
-            for p in pk:
-                dirs |= set(Workspace.of(src, "Cargo.toml", commit).closure(p))
-        if not man and not pk and (src / base / "Cargo.toml").exists() and job["dir"] != ".":
-            dirs |= set(Workspace.of(src, str(base / "Cargo.toml"), commit).closure())
-    except (RuntimeError, KeyError, TypeError) as e:
-        log(f"emit: closure of {job['name']}: {e}")
-    return dirs or {"dsig-v2/crates", "panzk/crates", "dreggference/crates", "hfhss/crates", str(base)}
-
-
-def job_parts(src, job, commit, trees):
-    """What decides a job's outputs beside those of the jobs it comes after (fed): its row, its emitters' bytes, its inputs."""
-    cmd = f"{job['target']} {job['args']}"
-    parts = [job["row"]]
-    exes = [src / d / ".lake/build/bin" / n for d, n in lake_exes(job) if "/" not in n]
-    exes += [src / job["dir"] / b for b in re.findall(r"(\.lake/\S*?bin/[\w-]+)", cmd)]
-    for e in dict.fromkeys(exes):
-        parts.append(sum_of(e) if e.is_file() else "absent")
-    for p in re.findall(r"@SRC@/([^\s\"')]+)", cmd):
-        o = oid(commit, p)
-        if not o:
-            f = src / p
-            o = file_sha(f) if f.is_file() else ""
-        parts.append(f"{p}={o}")
-    if "zklean" in job["name"]:                        # loads Lean modules when it runs
-        parts.append(oid(commit, "panzk/lean"))
-    if re.search(r"cargo|\.sh\b", cmd):
-        for d in sorted(cargo_dirs(src, job, commit)):
-            if (d) not in trees:
-                trees[d] = oid(commit, d)
-            parts.append(f"{d}={trees[d]}")
-    if job["kind"] == "cmd" and not exes and "cargo" not in cmd:
-        parts.append(oid(commit, job["dir"]))
-    return parts
-
-
-def sum_of(f):
-    """file_sha, kept until the file's time or size changes: the emitters are gigabytes, and are read from a slow disk."""
-    st, k = f.stat(), str(f)
-    if S["sums"].get(k, [])[:2] != [st.st_mtime_ns, st.st_size]:
-        S["sums"][k] = [st.st_mtime_ns, st.st_size, file_sha(f)]
-    return S["sums"][k][2]
-
-
-def fed(src, jobs):
-    """The bytes that these jobs have written, as one hash."""
-    out = []
-    for o in sorted({o for j in jobs for o in j["outputs"].split()}):
-        for f in sorted((src / o).rglob("*")) if o.endswith("/") else [src / o]:
-            if f.is_file():
-                out.append(f"{f.relative_to(src)} {sum_of(f)}")
-    return sha("\n".join(out))
-
-
-# Jobs no batch waits for: one that takes the better part of an hour, and the optimised wasm packages,
-# which no gate reads. They are emitted after the others are stored.
-LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-wasm", "dregg/hfhss-wire-wasm", "hfhss/wire-wasm",
-              "dragons/studio-wasm"}
-
-
 # The jobs call cargo for a crate each; every call had other features, and so its own build of most of what is under it.
 EMIT_CARGO = """#!/bin/bash
 # About the workspace, the cargo that unites its features; any other call is rustup's. A program of a workspace of its own is run from a target of its
@@ -700,130 +611,96 @@ exec "$HOME/.cargo/bin/cargo" "$@"
 """
 
 
-def emit(commit, long=False):
-    """Bring the Lean tree's artifacts to `commit` and store them in ARTS. The tree is claimed.
-    True when a job of LATER_JOBS is stale and was left for a second call with long=True."""
+def publish_emission(src, commit, directory, secs):
+    """Publish only the files verified by the successful invocation. A failed
+    copy leaves the preceding generation readable, with its own marker."""
+    receipt = "target/emit-all/inputs.json"
+    raw = (src / receipt).read_bytes()
+    manifest, _ = json.loads(raw)
+    if manifest["manifest"] != hashlib.sha256((src / "scripts/artifacts.tsv").read_bytes()).hexdigest():
+        raise RuntimeError("the emitter inventory belongs to a different manifest")
+    paths = {p for j in art_jobs(src) for p in manifest["jobs"][j["name"]]["files"]}
+    paths |= {lean_exe_path(*x) for x in gate_lean_exes(src, light=True)}
+    paths.add(receipt)
+    outputs = "".join(f"{p}\n" for p in sorted(paths))
+    (directory / "outputs").write_text(outputs)
+    ARTS.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="publish-") as tmp:
+        prepared = Path(tmp) / "next"
+        prepared.mkdir()
+        # Reuse unchanged files without touching the reader's generation.
+        r = subprocess.run(["rsync", "-rlic", "--files-from=-", f"--link-dest={ARTS}", f"{src}/", f"{prepared}/"],
+                           input=outputs, capture_output=True, text=True, check=True)
+        wrote = sum(line.startswith(">f") and not line.endswith(" " + receipt) for line in r.stdout.splitlines())
+        old = S["emitted"] or {}
+        stamp = time.time()
+        marker = {"commit": commit, "at": stamp, "secs": secs, "verified": hashlib.sha256(raw).hexdigest(),
+                  "rev": stamp if wrote or not old.get("rev") else old["rev"]}
+        (LOOP / "outputs.new").write_text(outputs)
+        (LOOP / "emitted.new").write_text(json.dumps(marker))
+        with stored():
+            last_list = LOOP / "outputs"
+            if last_list.exists():
+                os.link(last_list, Path(tmp) / "old-list")
+            previous = Path(tmp) / "previous"
+            ARTS.rename(previous)
+            try:
+                prepared.rename(ARTS)
+                (LOOP / "outputs.new").replace(LOOP / "outputs")
+                (LOOP / "emitted.new").replace(LOOP / "emitted.json")
+            except BaseException:
+                if ARTS.exists():
+                    ARTS.rename(prepared)
+                previous.rename(ARTS)
+                if (Path(tmp) / "old-list").exists():
+                    (Path(tmp) / "old-list").replace(last_list)
+                else:
+                    last_list.unlink(missing_ok=True)
+                raise
+            with LOCK:
+                S.update(emitted=marker, emit={})
+            (LOOP / "emit-failed.json").unlink(missing_ok=True)
+        save()
+    return wrote
+
+
+def emit(commit):
+    """The same job selection and input hashes as a clone and the desk."""
     src, d = LEAN / "src", LOOP / "logs" / f"emit-{time.strftime('%m%d-%H%M%S')}-{commit[:9]}"
     if tree_gb(ROOT / "target-head") > 8:            # this thread's own target: no cargo works in it now
         ws = Workspace.of(src, "Cargo.toml", commit)
         clear_stale(ws.member, [ROOT / "target-head"], 0, 2, 1, united=bool(uniting(src, True)), also={t["name"] for i in ws.member.values() for t in ws.pkg[i]["targets"]})
-    jobs = art_jobs(src)
-    # The emitters of each project that changed since they were last built, or whose list did, one lake call a project.
-    prev = S["emitted"] and S["emitted"]["commit"]
-    diff = changed(prev, commit)
+    # Lake programs used directly by gates are outside the emission manifest.
     exes = {}
-    for j in jobs:
-        for proj, n in lake_exes(j):       # built here, so that no two jobs run Lake in one project at once
-            exes.setdefault(proj, dict())[n] = 1
     for proj, n in gate_lean_exes(src):
         exes.setdefault(proj, dict())[n] = 1
-    env = BUILD_ENV | {"CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "20" if BOX else "8"}
+    env = BUILD_ENV | {"EMIT_STORE": str(ROOT / "emit-cache"), "CARGO_TARGET_DIR": str(ROOT / "target-head"), "LEAN_NUM_THREADS": "20" if BOX else "8"}
     unite = uniting(src, True)
     if unite:
         (LOOP / "emit-bin").mkdir(exist_ok=True)
         (LOOP / "emit-bin/cargo").write_text(EMIT_CARGO.format(src=src, cargo=unite[0] + unite[1], rustc=unite[2]))
         (LOOP / "emit-bin/cargo").chmod(0o755)
         env["PATH"] = f"{LOOP}/emit-bin:{os.environ['PATH']}"
-    broken, secs = set(), 0
-    for proj, names in exes.items():
-        if S["built"].get(proj) == sorted(names) and diff is not None and not any(under(p, lean_deps(src, proj)) for p in diff):
-            continue
-        doing("lean", f"building the emitters of {proj} at {commit[:9]}")
-        rc, s, _, _ = step("lean", "exes", "lake build -q --log-level=error " + " ".join(names),
-                           d / f"build-{proj.replace('/', '_')}.log", BUILD_MEM, 2 * 3600, src / proj, env, "integ-lean", weight=400)
+    secs = 0
+    steps = [(src / proj, "lake build -q --log-level=error " + " ".join(names), f"build-{proj.replace('/', '_')}")
+             for proj, names in exes.items()]
+    steps.append((src, f"bash scripts/emit-all -j {12 if BOX else 6}", "emit"))
+    for cwd, command, label in steps:
+        doing("lean", f"{label} at {commit[:9]}")
+        lg = d / f"{label}.log"
+        rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 3 * 3600, cwd, env, "integ-lean", weight=400)
         secs += s
-        with LOCK:
-            S["built"][proj] = [] if rc else sorted(names)
         if rc:
-            for n in names:
-                if subprocess.run(["lake", "build", "--no-build", "-q", n], cwd=src / proj, capture_output=True).returncode:
-                    broken.add((proj, n))
-    own, trees, before, was = {}, {}, {}, {}           # before: all that a job comes after, through others too
-    for j in jobs:
-        n, todo = j["name"], j["after"].split(",")
-        parts = job_parts(src, j, commit, trees)
-        own[n] = sha("\n".join(parts))
-        # An entry from before 12-24, 11:00, which had its predecessors' keys in its own, is taken over when it is still right.
-        was[n] = sha("\n".join(parts + [was.get(a, "") for a in todo if a != "-"]))
-        before[n] = set()
-        while todo:
-            a = todo.pop()
-            if a != "-" and a not in before[n]:
-                before[n].add(a)
-                todo += [x for k in jobs if k["name"] == a for x in k["after"].split(",")]
-    for j in jobs:
-        n, old = j["name"], S["arts"].get(j["name"], {})
-        if old and "fed" not in old and old.get("key") == was[n]:
-            S["arts"][n] = old | {"key": own[n], "fed": fed(src, [k for k in jobs if k["name"] in before[n]])}
-
-    def due(among):
-        """Of these jobs those that have to run, and those that have to when one of the first, which they come after, writes something new.
-        Until 2026-12-24 whatever came after a job that ran did run: twenty minutes for each commit, and four emissions in a row then
-        wrote 0, 1, 9 and 23 files that were not there before."""
-        must = {j["name"] for j in jobs if j["name"] in among and not (j["kind"] == "lean" and lake_exes(j)[0] in broken)
-                and [S["arts"].get(j["name"], {}).get(k) for k in ("key", "sig", "fed")]
-                != [own[j["name"]], outputs_sig(src, j), fed(src, [k for k in jobs if k["name"] in before[j["name"]]])]}
-        return must, {j["name"] for j in jobs if j["name"] in among and before[j["name"]] & must and not (j["kind"] == "lean" and lake_exes(j)[0] in broken)} - must
-    later = due(LATER_JOBS)[0]
-    failed = {}
-    for proj, n in broken:
-        for j in jobs:
-            if (proj, n) in lake_exes(j):
-                failed[j["name"]] = str(d / f"build-{proj.replace('/', '_')}.log")
-    new = 0
-
-    def after_cargo(j):
-        return j["kind"] == "cmd" or any(after_cargo(k) for k in jobs if k["name"] in j["after"].split(","))
-
-    def store():
-        """What a batch reads never changes under it, and is of one commit: what Lean writes was once stored minutes before the rest, and a test that
-        reads of both was red between them."""
-        nonlocal new
-        doing("lean", f"storing the artifacts of {commit[:9]}")
-        ARTS.mkdir(exist_ok=True)
-        d.mkdir(parents=True, exist_ok=True)
-        lst = d / "outputs"
-        outs = {o for j in jobs for o in j["outputs"].split()} | {lean_exe_path(*x) for x in gate_lean_exes(src, light=True)}
-        lst.write_text("".join(sorted(o + "\n" for o in outs if (src / o).exists())))
-        with stored():
-            wrote = len(copy_new(lst, src, ARTS, (S["emitted"] or {}).get("at")))
-            (LOOP / "outputs").write_text(lst.read_text())
-            new += wrote
+            bad = re.findall(r"^emit-all: FAIL (\S+)", lg.read_text(errors="replace"), re.M) or [label]
             with LOCK:
-                # `rev` moves when a stored file did: a batch copies the artifacts, and runs the same commit again, only then.
-                S["emitted"] = {"commit": commit, "at": time.time(), "secs": secs,
-                                "rev": time.time() if wrote or not (S["emitted"] or {}).get("rev") else S["emitted"]["rev"]}
-                (LOOP / "emitted.json").write_text(json.dumps(S["emitted"]))
-                S["emit"] = {n: {"log": p, "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n, p in failed.items()}
-        save()
-
-    # What Lean writes by itself first: the jobs that go through cargo include it.
-    slow = {j["name"] for j in jobs if after_cargo(j)}
-    passes = [{j["name"] for j in jobs if (j["name"] in slow) == s and (long or j["name"] not in LATER_JOBS)} for s in (False, True)]
-    ran, kept = [0, 0], 0
-    for k, among in enumerate(passes):
-        must, maybe = due(among)
-        names = sorted(must | maybe)
-        if names:
-            doing("lean", f"emitting {len(names)} of {len(jobs)} artifact jobs at {commit[:9]}{', those that go through cargo' if k else ''}")
-            lg = d / f"emit-{k}.log"
-            rc, s, _, _ = step("lean", "emit", f"bash scripts/emit-all --reuse -j {12 if BOX else 6} --if-new " + shlex.quote(" ".join(sorted(maybe))) + " " + " ".join(map(shlex.quote, names)),
-                               lg, BUILD_MEM, 3 * 3600, src, env, "integ-lean", weight=400)
-            secs += s
-            out = lg.read_text(errors="replace")
-            bad = set(re.findall(r"^emit-all: (?:FAIL|SKIP) (\S+)", out, re.M)) | set(re.findall(r"^NOT EMITTED +\S+ +\((\S+)\)", out, re.M))
-            if rc and not bad:                       # it did not get to its jobs
-                bad = set(names)
-            failed |= {n: str(lg) for n in bad}
-            idle = len(re.findall(r"^emit-all: kept ", out, re.M))
-            ran[k], kept = len(names) - idle, kept + idle
-            for j in jobs:
-                if j["name"] in names and j["name"] not in failed:
-                    S["arts"][j["name"]] = {"key": own[j["name"]], "sig": outputs_sig(src, j), "fed": fed(src, [x for x in jobs if x["name"] in before[j["name"]]])}
-    store()
-    log(f"emit {commit[:9]}: {ran[0]} + {ran[1]} jobs ran, {kept} kept, {new} files new, {len(failed)} failed, {secs}s")
-    save()
-    return bool(later) and not long
+                S["emit"] = {n: {"log": str(lg), "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n in bad}
+                (LOOP / "emit-failed.new").write_text(json.dumps(S["emit"]))
+                (LOOP / "emit-failed.new").replace(LOOP / "emit-failed.json")
+            save()
+            raise RuntimeError(f"emission failed at {commit[:9]} ({lg}), retaining previous generation")
+    doing("lean", f"storing the artifacts of {commit[:9]}")
+    wrote = publish_emission(src, commit, d, secs)
+    log(f"emit {commit[:9]}: {wrote} files new, {secs}s")
 
 
 BUSY = set()                 # what the slow loops give way to: hbox's build of a whole batch, which replaces what they have queued
@@ -846,7 +723,7 @@ def lean_loop():
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
             # A job that failed runs again with the next commit's emission, or after a while: it may have been ended for want of memory.
-            if e and e["commit"] == c and S["lean"] and not (S["emit"] and time.time() - e["at"] > 600):
+            if e and e.get("verified") and e["commit"] == c and not S["emit"] and (S["lean"] or BOX):
                 doing("lean", "idle")
                 time.sleep(30)
                 continue
@@ -855,14 +732,11 @@ def lean_loop():
             checkout(src, c)
             EMITTING.set()
             try:
-                later = emit(c)
+                emit(c)
             finally:
                 EMITTING.clear()
-            still = fetch() == c
-            # What takes long waits until main stands still, or two hours: on 2026-12-26 it never stood still, and a table kept a column's old name all day.
-            if still and not cargo_checks(c, "lean") and later or later and time.time() - S.get("long_at", 0) > 2 * 3600:
-                S["long_at"] = time.time()
-                emit(c, long=True)
+            if fetch() == c:
+                cargo_checks(c, "lean")
         except Exception:
             log("lean: " + traceback.format_exc()[-1500:])
             doing("lean", "failed; see runner.log")
@@ -3202,9 +3076,12 @@ def relay():
             at = A_LIGHT if h == THE_LIGHT and A_LIGHT else THE_BOX
             t0, sh = time.time(), f"ssh -i {at['key']} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
             there = f"-e {shlex.quote(sh)} {at['from']}:{a}"
-            fetch_ = (f"rsync -a --delete --compress-choice=zstd --compress-level=1 -z --timeout=600 --rsync-path={shlex.quote(f'flock -s -w 500 {a}/store.lock rsync')} {there}/artifacts/ {r}/artifacts/"
-                      f" && rsync -a --timeout=60 {there}/loop/outputs {r}/loop/outputs.new && mv {r}/loop/outputs.new {r}/loop/outputs")
-            got = ssh(h, f"mkdir -p {r}/artifacts && flock -x -w 500 {r}/store.lock bash -c {shlex.quote(fetch_)} && cat > {r}/loop/emitted.new && mv {r}/loop/emitted.new {r}/loop/emitted.json", want, timeout=3600)
+            # Take the marker, inventory and files in the same sender lock.
+            # The earlier probe (want) may already refer to a previous generation.
+            fetch_ = (f"rsync -aRc --delete --delay-updates --compress-choice=zstd --compress-level=1 -z --timeout=600 "
+                      f"--rsync-path={shlex.quote(f'flock -s -w 500 {a}/store.lock rsync')} "
+                      f"{there}/./artifacts :{a}/./loop/outputs :{a}/./loop/emitted.json {r}/")
+            got = ssh(h, f"mkdir -p {r}/artifacts && flock -x -w 500 {r}/store.lock bash -c {shlex.quote(fetch_)}", timeout=3600)
             with open(ST / "mac.log", "a") as g:
                 g.write(time.strftime("%m-%d %H:%M:%S ") + f"the artifacts of {json.loads(want)['commit'][:9]} to {h} in {time.time() - t0:.0f}s: {'taken' if not got.returncode else got.stderr[-200:]}\n")
         return

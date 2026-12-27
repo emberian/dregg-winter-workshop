@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Preserve the caller's Cargo (including wrappers). Emission itself may use it.
+set -eu
+self=$(cd "$(dirname "$0")" && pwd)
+export PATH=${PATH/"$self:"/}
+exec python3 "$self/../emit_cache.py" --cargo "$@"

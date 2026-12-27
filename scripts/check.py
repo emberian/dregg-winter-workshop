@@ -20,7 +20,8 @@ Options, anywhere before a `--`:
   --again              run it, even when the answer is known or somebody runs the same
   --mem <GB> (8; tests 12)   --limit <minutes> (10; tests and run 20; at most 60)   --jobs <n> (6)   --lane <name>
 What follows `--` goes to the test executable (`-- --nocapture`), or to cargo check.
-A generated artifact that main needs and the integrator has not emitted yet is taken from your checkout.
+Cargo checks resolve generated inputs after laying your files over the snapshot.
+If emission is unavailable, there is no Rust verdict.
 The Lean files you name are laid over main by themselves.
 
 Think first: a machine is shared by sixty lanes. Trace the change through its callers, write the whole step, check it
@@ -447,7 +448,9 @@ def observed(req, mine):
     try:
         known, tip = json.loads(js[-1].read_text()), I.git("rev-parse", "refs/heads/main").strip()
         if req["do"] == "cargo":
-            if not crates or not all(known.get("closure", {}).get(c) for c in crates):
+            # A Lean overlay, changed job argument or fixture can change a Rust include
+            # without touching a crate directory. Only reuse a matched follower snapshot.
+            if mine or known["commit"] != tip or not known.get("matched") or not crates or not all(known.get("closure", {}).get(c) for c in crates):
                 return None
             dirs = sorted({d for c in crates for d in known["closure"][c]})
             if set(req["args"]) - {"--lib"} or any(I.under(p, dirs) for p in mine):
@@ -491,7 +494,7 @@ def serve():
             left -= len(b)
     # What is asked, without the content of the files; and with it, by which two callers' questions are the same.
     names, h = [], hashlib.sha256(json.dumps([req[k] for k in ("do", "files", "crate", "target", "args", "filters", "after", "at", "gone", "dirs", "patches", "cmd")]).encode())
-    if req["do"] == "test":
+    if req["do"] in {"cargo", "test"}:
         h.update(json.dumps(test_inputs()).encode())
     with tarfile.open(new / "files.tar") as t:
         for m in sorted((m for m in t if not m.isdir()), key=lambda m: m.name):
@@ -734,7 +737,7 @@ def run_it(v, req):
     put(v, req)
     # Root mounts the overlay in a mount namespace of the scope's own, then becomes this user again.
     inner = f'set -e; mount -t overlay overlay -o "volatile,{"userxattr," * bool(POOL)}lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$3"; '
-    if req["do"] == "run" and req["kind"] == "rust" and any(GENS.glob("lean-*.json")):
+    if req["kind"] == "rust" and any(GENS.glob("lean-*.json")):
         # A command may build a Lean program and then test it: the Lean tree's builds appear in the Rust one.
         lean, known, keep_lean = newest("lean")
         for i, d in enumerate(p for p in known["projects"] if (lean / "src" / p / ".lake").is_dir()):
@@ -916,6 +919,25 @@ def pass_on(pipe, src, cwd, lost, keep=None):
                 lost.add(str(q.relative_to(src)))
 
 
+def guard_cargo(src, argv, marker, seconds):
+    """Interpose after overlays, including for cargo calls in a shell command."""
+    if REPO:
+        return argv
+    marker.unlink(missing_ok=True)
+    if not (src / "scripts/emit-bin/cargo").is_file():
+        if argv[0] == "cargo" or re.search(r"\bcargo\b", " ".join(argv)):
+            marker.write_text("snapshot lacks the generation guard")
+            return ["false"]
+        return argv
+    guard = ["--guard-cargo", json.dumps(argv)] if argv[0] == "cargo" else ["--guard"]
+    settings = [f"EMIT_STORE={I.ROOT}/emit-cache"]
+    if (BASE / "emit-remote.json").is_file():
+        remote = json.loads((BASE / "emit-remote.json").read_text())
+        settings += [f"EMIT_REMOTE={remote['store']}", f"EMIT_RSH={remote['rsh']}"]
+    return ["env", *settings, f"EMIT_BLOCKED={marker}", f"EMIT_LIMIT={max(1, min(120, int(seconds) - 5))}",
+            "bash", str(src / "scripts/emit-all"), *guard, "--", *argv]
+
+
 def work(v):
     """Inside the view, as the user. Runs the request, and again at the tip of main when an older commit gave red."""
     v = Path(v)
@@ -957,6 +979,8 @@ def work(v):
             for cwd, argv in todo:
                 print(f"check: {shlex.join(argv)}" + (f"  (in {cwd.relative_to(src)})" if cwd != src else ""), flush=True)
                 left = req["limit"] * 60 - (time.time() - t0)
+                marker = v / "emit-blocked"
+                argv = guard_cargo(src, argv, marker, left)
                 p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
                 t = threading.Thread(target=pass_on, args=(p.stdout, src, cwd, lost), daemon=True)
                 t.start()
@@ -967,6 +991,9 @@ def work(v):
                     p.wait()
                     r = 124
                 t.join(5)
+                if marker.is_file():
+                    res.update(status="emission unavailable", rc=2, commit=at, note=marker.read_text()[:500])
+                    return
                 rc = rc or r
                 if r == 124:
                     break
@@ -1021,7 +1048,7 @@ def joint(v, req, src, at, res, t0):
             all_[i] = (own, r)
 
     def tell(i, status, said=""):
-        ans = {"status": status, "said": said, "secs": round(time.time() - t0), "peak": 0, "commit": at, "rc": int(status != "green")}
+        ans = {"status": status, "said": said, "secs": round(time.time() - t0), "peak": 0, "commit": at, "rc": 2 if status == "emission unavailable" else int(status != "green")}
         if i == req["id"]:
             res.update({"status": status, "rc": ans["rc"], "note": "in one run with other lanes' files; if yours need theirs, land after them. " + said})
         else:
@@ -1045,10 +1072,16 @@ def joint(v, req, src, at, res, t0):
         print(f"check: {shlex.join(argv)}", flush=True)
         if req["do"] == "test":
             argv = [*argv[:3], "--no-fail-fast", *argv[3:]]
+        marker = v / "emit-blocked"
+        argv = guard_cargo(src, argv, marker, req["limit"] * 60 - (time.time() - t0))
         p = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         said = []
         pass_on(p.stdout, src, cwd, set(), said)
         rc, text = p.wait(), b"".join(said).decode(errors="replace")
+        if marker.is_file():
+            for i in here:
+                done |= tell(i, "emission unavailable", marker.read_text()[:500])
+            return done
         end = {m[1]: m[2] for m in re.finditer(r"^test (\S+)(?: - should panic)? \.\.\. (?:.*?)(ok|FAILED|ignored)\b", text, re.M)}
         if rc == 0 and req["do"] == "cargo":
             for i in here:
@@ -1184,10 +1217,21 @@ def step(name, cmd, cwd, mem, limit_s, weight=300, env=None, share=None):
     return rc, round(time.time() - t0), lg
 
 
-def artifacts(src):
+def emitted_commit():
+    """Followers build exactly the generation that arrived under store.lock."""
+    with I.stored(read=True):
+        record = json.loads((I.LOOP / "emitted.json").read_text())
+        if not record.get("verified"):
+            raise RuntimeError("waiting for the first verified emission")
+        return record["commit"]
+
+
+def artifacts(src, expected=None):
     """The generated files Git does not hold, as the integrator last emitted them; what it has not emitted
     yet, as a caller sent it."""
     with I.stored(read=True):
+        if expected and json.loads((I.LOOP / "emitted.json").read_text())["commit"] != expected:
+            raise RuntimeError("new emission during checkout, taking it on the next pass")
         has = set((I.LOOP / "outputs").read_text().split("\n"))
         sent = [f for f in (W / "extra").rglob("*") if f.is_file()]
         # A file that has been committed since a caller sent it is Git's: the old copy was laid over it in every tree (rollup_anchors.txt, 2026-12-26).
@@ -1203,6 +1247,9 @@ def artifacts(src):
         if not mark.exists() or mark.read_text() != now:
             I.copy_new(I.LOOP / "outputs", I.ARTS, src, json.loads(mark.read_text()).get("rev") if mark.exists() else None)
             mark.write_text(now)
+        if expected:
+            pinned = json.loads(now)["verified"]
+            subprocess.run(["python3", "scripts/emit_cache.py", "--verify-files", pinned], cwd=src, check=True)
 
 
 def failed(lg):
@@ -1213,19 +1260,20 @@ def rust_loop():
     src, done = W / "rust/src", None
     while True:
         try:
-            c = fetch()
+            fetch()
+            c = emitted_commit()
             now = (c, (W / "extra").stat().st_mtime, (I.LOOP / "emitted.json").stat().st_mtime)
             if now == done or heard_of() and time.time() - STATE.get("rust_at", 0) < 1200:      # on hbox once in 20 minutes: what is asked here needs hbox itself, and a red goes on at the tip
                 time.sleep(10)
                 continue
             STATE["rust_at"] = time.time()
             I.checkout(src, c)
-            artifacts(src)
+            artifacts(src, c)
             rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600, weight=2000)
             red = failed(lg) or (["the workspace"] if rc else [])
             STATE["good"] = STATE["good"] if red else c
             ws = I.Workspace.of(src, "Cargo.toml", c)
-            info = {"red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
+            info = {"matched": True, "red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
                     "errors": "\n".join(re.findall(r"^error.*\n.*-->.*", lg.read_text(errors="replace"), re.M)[:20])}
 
             def share():
@@ -1278,7 +1326,7 @@ def one_pass(stage, commit):
     src = W / "rust/src"
     src.mkdir(exist_ok=True)
     I.checkout(src, commit)
-    artifacts(src)
+    artifacts(src, commit)
     if stage == "lib":
         cmd, name = "cargo check --locked --workspace --lib --keep-going", "rust-lib"
     else:
@@ -1310,7 +1358,8 @@ def layer_loop():
             if (CODE / "check.py").stat().st_mtime != born:
                 time.sleep(2)
                 os.execv(sys.executable, [sys.executable, "-I", str(CODE / "check.py"), "_follow"])
-            c = fetch()
+            fetch()
+            c = emitted_commit()
             mark = (c, (I.LOOP / "emitted.json").read_text(), (W / "extra").stat().st_mtime)
             stage = "lib" if done.get("lib") != mark else "tests" if done.get("tests") != mark else None
             if not stage or min(free_gb("/"), free_gb(W)) < 60:
@@ -1336,7 +1385,7 @@ def layer_loop():
                 lib = {k: got[k] for k in ("red", "closure", "dir", "errors")}
                 STATE["good"] = STATE["good"] if got["red"] else c
             n = GENS / f"rust-{stamp}-{c[:9]}.json"
-            n.with_suffix(".new").write_text(json.dumps({"commit": c, "at": time.time(), "layers": stack, "good": STATE["good"], "tests": done.get("tests") is not None or stage == "tests", **(lib or got)}))
+            n.with_suffix(".new").write_text(json.dumps({"commit": c, "at": time.time(), "layers": stack, "matched": True, "good": STATE["good"], "tests": done.get("tests") is not None or stage == "tests", **(lib or got)}))
             n.with_suffix(".new").replace(n)
             done[stage] = mark
             log(f"rust {c[:9]}: {stage} exit {got['rc']}, {round(time.time() - t0)} s, {len(stack)} layers, red {got['red'][:6]}")

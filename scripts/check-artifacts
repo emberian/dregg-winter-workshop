@@ -26,27 +26,42 @@ this file); `scripts/emit-all <job>` brings the others when they have written no
 """
 import fnmatch, functools, hashlib, json, os, re, subprocess, sys, tempfile, tomllib
 
-top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
-if top:                                  # a bare repository has none, and needs none
-    os.chdir(top)
-args, wanted = sys.argv[1:], None
-to_run, of_jobs = args[:1] == ["--jobs-to-run"], args[:1] == ["--jobs-before"]
-if to_run or of_jobs or args[:1] == ["--jobs-for"]:
-    n = args.index("--at") if "--at" in args else len(args)
-    args, wanted = args[n + 1:], args[1:n]
-rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (args[0] if args else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
-if not rev:
-    sys.exit(f"check-artifacts: no commit {sys.argv[1:]}")
-git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, errors="replace").stdout
-# One Git gives all that is read. What a Rust file includes and names is kept by the id of its content, so that a run reads only the
-# files that no run here has read (80 MB otherwise, by forty lanes); another version of this script keeps its own.
-blob = {}                                                                        # in the order of the tree
-for l in git("ls-tree", "-r", "-z", rev).split("\0"):
-    if l:
-        meta, p = l.split("\t", 1)
-        blob[p] = meta.split()[2]
+# The emitter needs the view after lane overlays, including new files and exports
+# with no .git. Never use this path for the commit gate.
+workspace = sys.argv[1:] == ["--emit-graph"]
+if workspace:
+    wanted, of_jobs, blob, files = None, False, {}, {}
+    for base, children, names in os.walk("."):
+        children[:] = [d for d in children if d not in
+                       {".git", ".lake", ".lb", "target", "node_modules", "vendor-target", "__pycache__"}]
+        for name in names:
+            if name.endswith(".rs") or name in {"Cargo.toml", ".gitignore", "lakefile.toml", "lakefile.lean", "artifacts.tsv"}:
+                p = os.path.join(base, name)[2:]
+                blob[p] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+                files[blob[p]] = p
+    KEPT = "target/emit-all/facts.json"
+else:
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if top:                                  # a bare repository has none, and needs none
+        os.chdir(top)
+    args, wanted = sys.argv[1:], None
+    to_run, of_jobs = args[:1] == ["--jobs-to-run"], args[:1] == ["--jobs-before"]
+    if to_run or of_jobs or args[:1] == ["--jobs-for"]:
+        n = args.index("--at") if "--at" in args else len(args)
+        args, wanted = args[n + 1:], args[1:n]
+    rev = subprocess.run(["git", "rev-parse", "--verify", "--quiet", (args[0] if args else "HEAD") + "^{commit}"], capture_output=True, text=True).stdout.strip()
+    if not rev:
+        sys.exit(f"check-artifacts: no commit {sys.argv[1:]}")
+    git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, errors="replace").stdout
+    # One Git gives all that is read. What a Rust file includes and names is kept by the id of its content, so that a run reads only the
+    # files that no run here has read (80 MB otherwise, by forty lanes); another version of this script keeps its own.
+    blob = {}                                                                        # in the order of the tree
+    for l in git("ls-tree", "-r", "-z", rev).split("\0"):
+        if l:
+            meta, p = l.split("\t", 1)
+            blob[p] = meta.split()[2]
+    KEPT = os.path.join(git("rev-parse", "--absolute-git-dir").strip(), "check-artifacts.json")
 tracked = blob.keys()
-KEPT = os.path.join(git("rev-parse", "--absolute-git-dir").strip(), "check-artifacts.json")
 ME = hashlib.sha256(open(__file__, "rb").read()).hexdigest()
 try:
     with open(KEPT) as f:
@@ -57,6 +72,11 @@ except (OSError, ValueError, KeyError, TypeError):
 
 def blobs(ids):
     """The text of each. The ids come from a file: written to a pipe, while Git writes to another that nobody reads yet, they hang."""
+    if workspace:
+        for i in ids:
+            with open(files[i], errors="replace") as f:
+                yield i, f.read()
+        return
     with tempfile.TemporaryFile() as ask:
         ask.write("".join(f"{i}\n" for i in ids).encode()); ask.seek(0)
         with subprocess.Popen(["git", "cat-file", "--batch"], stdin=ask, stdout=subprocess.PIPE) as cat:
@@ -69,7 +89,8 @@ show = lambda p: read(p) if p in tracked else ""
 bad = []
 
 jobs = {}
-for l in show("scripts/artifacts.tsv").splitlines():
+manifest = open(os.environ["EMIT_MANIFEST"]).read() if workspace else show("scripts/artifacts.tsv")
+for l in manifest.splitlines():
     if l and not l.startswith(("#", "name\t")):
         name, kind, d, target, args, outs, _cap, after = l.split("\t")
         jobs[name] = dict(kind=kind, dir=d, target=target, cmd=f"{target} {args}", outs=outs.split(), after=[a for a in after.split(",") if a != "-"])
@@ -193,16 +214,18 @@ bins = [f for f in tracked if "/src/bin/" in f]
 def of_crate(x):
     """The sources of the crate in `x`, but for tests."""
     d, more = x
-    t = toml(f"{d}/Cargo.toml")
+    t = toml(f"{d}/Cargo.toml".lstrip("/"))
     roots = {f"{d}/{t.get('lib', {}).get('path', 'src/lib.rs')}", f"{d}/src/main.rs", f"{d}/build.rs", *more, *(f for f in bins if f.startswith(f"{d}/src/bin/"))}
+    roots = {p.lstrip("/") for p in roots}
     return {f for r in roots for f in modules(r, set(), roots)}
 
 @functools.cache
-def crate_reads(d, more):
+def crate_reads(d, more, dev=False):
     """The jobs that write what the crate in `d` includes outside of its tests, and the directories of the crates it is built with."""
-    t, deps = toml(f"{d}/Cargo.toml"), []
+    t, deps = toml(f"{d}/Cargo.toml".lstrip("/")), []
     for part in (t, *t.get("target", {}).values()):
-        for n, s in [*part.get("dependencies", {}).items(), *part.get("build-dependencies", {}).items()]:
+        for n, s in [*part.get("dependencies", {}).items(), *part.get("build-dependencies", {}).items(),
+                     *(part.get("dev-dependencies", {}) if dev else {}).items()]:
             under = d
             if isinstance(s, dict) and s.get("workspace"):
                 s, under = toml("Cargo.toml")["workspace"]["dependencies"].get(n, {}), ""
@@ -210,7 +233,7 @@ def crate_reads(d, more):
                 deps.append(os.path.normpath(os.path.join(under, s["path"])))
     found = set()
     for f in of_crate((d, more)):
-        found |= {made(p) for name, uses in fact(f)["built"] for p in paths(name, uses, f) if p not in tracked} - {None}
+        found |= {made(p) for name, uses in fact(f)["built"] for p in paths(name, uses, f) if workspace or p not in tracked} - {None}
     return found, deps
 
 def build_reads(todo, done=None):
@@ -246,7 +269,7 @@ def built_by(j):
             out.add((d, tuple(f"{d}/examples/{x}.rs" for x in re.findall(r"--example (\S+)", c))))
     return out
 
-runs = lambda d, key="run": toml(f"{d}/Cargo.toml").get("package", {}).get("metadata", {}).get("artifacts", {}).get(key, [])
+runs = lambda d, key="run": toml(f"{d}/Cargo.toml".lstrip("/")).get("package", {}).get("metadata", {}).get("artifacts", {}).get(key, [])
 
 def jobs_for(names, to_run):
     for n in names:
@@ -261,6 +284,53 @@ def jobs_for(names, to_run):
         out |= new
         new = build_reads({b for k in new for b in built_by(jobs[k])}) - out
     return [n for n in jobs if n in out]
+if workspace:
+    # Name the included outputs for each command individually. Adding these edges
+    # makes Cargo inputs part of the key even when "after" relies on the Lean barrier.
+    def reads(files, kind):
+        return {j for f in files for name, uses in fact(f)[kind] for p in paths(name, uses, f)
+                if (j := made(p))}
+
+    def closure(roots):
+        done, needs = set(), set()
+        for d, more in roots:
+            found, deps = crate_reads(d, more, True)
+            needs |= found | build_reads(((p, ()) for p in deps), done)
+            done.add((d, more))
+        return sorted(needs), done
+
+    def external(files, kind):
+        return {p for f in files for expr, uses in fact(f)[kind]
+                for p in paths(expr, uses, f) if not made(p)}
+
+    def missing(paths):
+        return sorted(p for p in paths if not os.path.isfile(p))
+
+    graph = {}
+    for n, j in jobs.items():
+        roots = built_by(j)
+        if n == "panzk/passkey-wasm" and "panzk-passkey-wasm" in crates():
+            roots.add((crates()["panzk-passkey-wasm"], ()))
+        needs, built = closure(roots)
+        inputs = external({f for x in built for f in of_crate(x)}, "built")
+        graph[n] = {"needs": [a for a in needs if a != n], "dirs": sorted({d for d, _ in built}),
+                    "includes": sorted(inputs), "missing": missing(inputs)}
+    by_dir = {}
+    for p in rust:
+        by_dir.setdefault(crate_of(p), []).append(p)
+    consumers = {}
+    for n, d in crates().items():
+        done = set()
+        built = build_reads([(d, ())], done)
+        dev, dev_done = closure([(d, ())])
+        tests_ = (set(dev) | reads(by_dir.get(d, []), "all")) - built
+        direct = external({f for x in done for f in of_crate(x)}, "built")
+        test_files = external(by_dir.get(d, []), "all") | external({f for x in dev_done - done for f in of_crate(x)}, "built")
+        consumers[n] = dict(dir=d, build=sorted(built), tests=sorted(tests_), run=runs(d),
+                            missing=missing(direct), missing_tests=missing(test_files))
+    print(json.dumps(dict(crates=consumers, jobs=graph)))
+    sys.exit()
+
 if of_jobs:
     reads = build_reads({b for n in wanted if n in jobs for b in built_by(jobs[n])})
     print("\n".join(n for n in jobs if n in reads and n not in wanted))

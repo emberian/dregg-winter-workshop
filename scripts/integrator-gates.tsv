@@ -1229,6 +1229,7 @@ ssq-way-out	solana-squared-node	lib	-	l1::way_out::tests:: ops::leaving::tests::
 ssq-locked-batches	solana-squared-node	lib	-	book::tests::locked_generated:: a_step_through_a_door what_comes_in_at_a_door a_sealed_payment_that_a_node a_batch_is_of_the_state a_blind_name_pays	light	SSQ_BOOK_CASES=150	--nocapture
 zolean-ports	panzk-zkvm	lib	-	vk_registry::tests::standalone_and_single_shard_certificates_share_export_and_import_rules	light	-	--exact
 integrator	tree:scripts	node	-	test_integrator.test.mjs	light	-	-
+astra-emission-cache	tree:scripts	node	-	test_emit_cache.test.mjs	light	-	-
 protocol-benchmarks	panzk-zkvm	example:protocol_benchmarks	-	sample_returns_the_last_of_the_requested_calls	light	-	--exact
 proof-contracts	panzk-zkvm	lib	-	program_call_wire_framing_and_bounds custody_words_and_state_framing	light	-	-
 proof-contracts	solana-squared-node	lib	-	programs::tests::	light	-	-
