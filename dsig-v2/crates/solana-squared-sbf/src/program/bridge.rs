@@ -1000,6 +1000,15 @@ pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) 
         WIND_OUT if data.is_empty() => wind_out(id, a),
         RECLAIM if data.is_empty() => reclaim(id, a),
         DEPOSIT_CLOSE if data.is_empty() => deposit_close(id, a),
+        // Even a single-tree opening is larger than a Solana packet (wind_out::DATA).
+        // Like ESCAPE_BELOW, accept a slice of a final account. The old inline form
+        // can never be nine bytes. Both forms go through the same checks and marks.
+        ESCAPE | ESCAPE_UNMADE if data.len() == 9 && data[0] == 1 => {
+            let (from, rest) = a.split_last_mut().ok_or(BAD)?;
+            let bytes = from.try_borrow()?;
+            let opening = brought(&mut Reader(data), &bytes)?;
+            if op == ESCAPE { escape(id, rest, opening) } else { escape_unmade(id, rest, opening) }
+        }
         ESCAPE => escape(id, a, data),
         ESCAPE_CONSENT => escape_consent(id, a, data),
         ESCAPE_BELOW => escape_below(id, a, data),

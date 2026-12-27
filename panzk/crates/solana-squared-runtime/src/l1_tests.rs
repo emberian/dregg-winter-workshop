@@ -2197,7 +2197,23 @@ fn what_waits_for_a_key_leaves_a_dead_vault() {
         l.execute_action(&L1Action::EscapeUnmade { key: dsig_solana_wire::ledger_run::bytes(&his.address()), recipient, escape_data, ed25519_consent: None, onetime_consent_run: Some(run) })
     };
     refused(leave(homes[0]), DENIED);
-    println!("what waited for an account that was not made: {units} units for an Ed25519 key, {} for one-time keys", leave(homes[1]).unwrap());
+    // The browser cannot send a 1,426-byte opening inline. Carry the identical bytes
+    // in a temporary account. The signed destination and the paid mark still bind.
+    let bytes = [last.escape(&his.address(), wind_out::ONE_TIME).unwrap(), his.bytes().to_vec()].concat();
+    assert!(bytes.len() > 1_232);
+    let by_reference = |destination: Address| l.with_written(&bytes, |held| {
+        let key = ledger_run::bytes(&his.address());
+        let record = |tag: &[u8]| rw(l.pda(&[tag, &l.vault_address, &key]));
+        let payer = l.payer()?;
+        let accounts = vec![
+            signer(payer), rw(l.vault()), record(vault::ESCAPE_SEED), record(vault::WENT_SEED),
+            rw(Pubkey::new_from_array(destination)), ro(SYSTEM), ro(Pubkey::new_from_array(run)), ro(held),
+        ];
+        let data = [&[vault::ESCAPE_UNMADE][..], &brought_from(0, bytes.len())].concat();
+        l.send(&[l.ix(accounts, data)], &[payer], HEAVY_UNITS)
+    });
+    refused(by_reference(homes[0]), DENIED);
+    println!("what waited for an account that was not made: {units} units for an Ed25519 key, {} for one-time keys", by_reference(homes[1]).unwrap());
     refused(leave(homes[1]), STATE);
     assert_eq!(homes.map(|k| l.balance(&k).unwrap()), [HELD; 2]);
     assert_eq!(l.observe_vault().unwrap().vault_lamports, rent);
