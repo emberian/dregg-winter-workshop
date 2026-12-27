@@ -756,9 +756,13 @@ impl NetworkManifest {
             "provers": self.any_prover,
             "markets": self.genesis_markets.is_some(),
             "credentials": self.genesis_credentials.is_some(),
-            // Their legs are claims, which only a committee takes so far. An agent waits for the draws of blocks too, which producers make.
+            // Native agent and bounty actions leave committee-checked claims. An agent waits for the draws of blocks too, which producers make.
+            // Proof-settled networks discharge registered SSQMOSVK1 SLBC program calls via closed recursive child spans (`programLegs`) and the four
+            // fixed Mosaic venues (dealer, dark ladder, polytope margin, kernel bounty) in the `venues` L1 proof room (`mosaicVenues`).
             "agents": self.execution == L1ExecutionKind::CommitteeFastPath && self.producers.is_some(),
             "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
+            "programLegs": self.execution.takes_roots(),
+            "mosaicVenues": matches!(&self.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM),
             "layers": self.layers_url.is_some(),
             "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },
             // Accounts under one-time keys, whose signatures a batch's proof checks itself: where L1 checks such proofs, and where there are no notes to hold instead.

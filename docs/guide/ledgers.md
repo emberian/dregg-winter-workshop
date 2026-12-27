@@ -11,7 +11,7 @@ It is an account of the ledger above it. The account's state is the inner ledger
 * **Lamports go in** from an account above, whose holder signs a transaction that names the address below and the amount.
 * **Lamports come out** to an account above, or to a Solana address. In the second case each ledger on the way passes them on in its own batch, and the vault pays them.
 * **Each batch has a proof** of its own, which whoever runs the ledger makes. A prover of the network checks it inside the proof of the network's batch, and Solana checks that one. It hears of no ledger, and its check costs the same for none and for many. A ledger inside a ledger goes into the outer one's proof in the same way, by the same program at every depth.
-* **Its accounts are under one-time keys**, which the ledger's own program reads. So a proof of a batch leaves nothing for anybody else to check.
+* **A batch must leave no unchecked claims.** The step book reads one-time signatures. A closing can also check a proof of a registered program's state transition.
 * **Every node of the network has its state.** The batch carries what was done, and each node does it again.
 
 Whoever runs a ledger can leave out what somebody hands in. They cannot move anybody's lamports, and they cannot stop the ledger: when they are gone, anybody makes the next batch from the state that a node gives.
@@ -66,6 +66,29 @@ solana-squared ledger accept $L --key them.key --payment payment.json
 **What you sign.** A deposit, or a withdrawal to an account above, is part of one transaction above with the whole inner batch in its digest. Whoever runs the ledger makes and proves the batch first and then shows you what it is of. The program checks that it takes what you asked and no more, and signs. If the network has moved on by then, it asks again.
 
 `solana-squared ledger show $N --in <account>` prints what a node of the network has of the ledger. Ask a node and not whoever runs it.
+
+## Prove a program call in a child ledger
+
+A program account can change its own state without moving lamports or tokens. The network must accept recursive roots. This path uses the child ledger's proof. The custody vault's separate batch circuit does not accept these calls.
+
+The following local example registers a Surface payment program and proves one call. Its loop updates three balances held in program state. Start in a checkout with the usual node artifacts and the files from `scripts/emit-all solift/surface-slab`.
+
+```sh
+stem="$PWD/dsig-v2/crates/dsig-slab/descriptors/surface_pay3"
+work=$(mktemp -d)
+(cd panzk/lean && lake exe panzk-verifier-emit --mosaic-leg "$stem.slbc" 3 "$work/call.semstate")
+cargo run --locked -p panzk-zkvm --example ssq_mosaic_leg -- record "$stem" 3 "$work"
+(cd panzk/lean && lake exe panzk-verifier-emit --descriptor "$work")
+cargo run --locked -p panzk-zkvm --example ssq_mosaic_leg -- prove "$stem" 3 "$work"
+```
+
+The number `3` is the length of each state in 64-bit words. The public words of the circuit are arguments, old state and new state, in that order. The example uses the first call in `surface_pay3.calls`. It makes a local proof and submits no transaction.
+
+**Derive the account key yourself.** The four terms of `ProvenKey` are all 32 bytes of the circuit's `SSQMOSVK1` key. Its single shape is the digest of the verifier descriptor compiled for that state book. Compare the whole account key, including the shape. A matching circuit digest alone tells you nothing about a descriptor supplied by somebody else.
+
+For a network submission, use the Rust API in `solana_squared_node::below`. Open the account with `Act::Open`. Include an `Act::Program` for each call in the settlement, with its descriptor digest, terms, account, new commitment and transaction salt. Give `Settle::prove_programs` the parent chain, child code, current child state, proofs in call order and a fresh seed source. Submit the resulting settlement with the ordinary fee and authorizations above it. A bare program act sent to the ledger's queue is refused.
+
+The prover sees the transparent witness. The outer statement commits to the state change. The program must enforce any authorization it needs on its arguments. The emitter accepts call-free SLBC v1 and v2 circuits without lookup tables, and each proof has to fit one closing room.
 
 ## A ledger inside that one
 

@@ -229,3 +229,187 @@ fn mosaic_venues_settle_in_one_node_proof() {
     });
     crate::l1::tests::settle_proved_batch(dir, generated.keys_dir, m, &a, proof_words, shown);
 }
+
+/// Real `(SLBC, SLRN)` supercompiler bounty (`c*a + c*b -> c*(a+b)`) sealed in a 3-of-4 GGM ticket
+/// envelope, opened after threshold release, checked against finder-swap frontrunning, and settled
+/// through the proof-mode `venues` L1 proof room + `l1_proof::check`.
+#[test]
+fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
+    use panzk_zkvm::solana_squared::bounty::{KernelContract, KernelLeg, KernelMove, KernelPayout, KernelTerms};
+    use panzk_zkvm::solana_squared::bounty_hunter::{Ticket, Weights, seal, supercompile_slbc_slrn};
+    use panzk_zkvm::solana_squared::slot_encrypt::{GgmTicketMaster, Release, SealedPayload, Setup, open_single_use_ticket, verify_all_ticket_columns};
+    use panzk_zkvm::solana_squared::step::{KEY_DEPTH, account, closed::mosaic::Transition};
+
+    // `x = c * a + c * b` on words `c, a, b, lo, hi, lo, hi, x`.
+    let u = |xs: &[u32]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let form = |ts: &[(u32, bool)]| {
+        let terms = ts.iter().flat_map(|(w, d)| [&w.to_le_bytes()[..], if *d { &[1, 1] } else { &[0, 0] }].concat());
+        [vec![0; 8], u(&[ts.len() as u32]), terms.collect()].concat()
+    };
+    let bare = |w: u32| form(&[(w, false)]);
+    let sum = [form(&[(5, true), (7, true)]), form(&[(3, true), (7, true)]), form(&[(3, true), (5, true), (3, false), (5, false), (7, true), (7, false)])].concat();
+    let muls: Vec<u8> = [0, 1, 3, 4, 0, 2, 5, 6].into_iter().flat_map(bare).collect();
+    let old_slbc = [b"SLBC".to_vec(), u(&[1, 8, 4, 1, 2, 0, 0]), u(&[0, 1, 2, 7]), sum, muls].concat();
+    let old_slrn = [b"SLRN".to_vec(), u(&[1, 3, 0, 0, 1, 1, 2, 2, 3, 5, 3, 4, 0, 5, 5, 6, 1, 12, 7, 0])].concat();
+
+    let sponsor = SigningKey::from_bytes(&[0x41; 32]);
+    let owner = SigningKey::from_bytes(&[0x42; 32]);
+    let finder_signer = SigningKey::from_bytes(&[0x43; 32]);
+    let thief_signer = SigningKey::from_bytes(&[0x44; 32]);
+    let finder = finder_signer.verifying_key().to_bytes();
+    let thief = thief_signer.verifying_key().to_bytes();
+    let finder_vk = vk_of(&VkDesc::Signer(finder));
+    let thief_vk = vk_of(&VkDesc::Signer(thief));
+    let finder_acc = home_of(&finder_vk, None, &[0; 4], 0);
+    let thief_acc = home_of(&thief_vk, None, &[0; 4], 0);
+
+    let terms = KernelTerms {
+        owner: owner.verifying_key().to_bytes(),
+        sponsor: sponsor.verifying_key().to_bytes(),
+        given: 3,
+        weights: Weights::default(),
+        reward: 10,
+        max_steps: 256,
+        max_nodes: 256,
+        number: 0,
+    };
+    let before = KernelContract { slbc: old_slbc.clone(), slrn: old_slrn.clone(), principal: 5_000, bounty: 200_000 };
+    let bounty_at = [92; 4];
+
+    // Supercompile `c*a + c*b -> c*(a+b)` and seal into a threshold 3-of-4 GGM ticket envelope.
+    let up = supercompile_slbc_slrn(&old_slbc, &old_slrn, &terms.weights).unwrap().expect("factors two products");
+    let expected_prize = (up.before.weigh(&terms.weights) - up.after.weigh(&terms.weights))
+        .saturating_mul(u128::from(terms.reward))
+        .min(before.bounty as u128) as u64;
+    assert!(expected_prize > 0);
+    let setup = Setup::new_single_use([0x55; 32], 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| m.build_slab_tree(&setup, 0, 8).unwrap()).collect();
+    let roots: Vec<_> = trees.iter().map(|tr| tr.root()).collect();
+    let cols: Vec<_> = trees.iter().map(|tr| tr.open_column(0).unwrap()).collect();
+    let ticket_keys = verify_all_ticket_columns(&setup, 1, 0, 0, 8, &roots, &cols).unwrap();
+    let envelope = seal(
+        &up,
+        (&old_slbc, &old_slrn),
+        address_of(&bounty_at),
+        finder,
+        &terms.weights,
+        Ticket { setup: &setup, epoch: 1, slab: 0, index: 0, threshold: 3, keys: &ticket_keys, token: None },
+        &[0x77; 32],
+    )
+    .unwrap();
+    let releases: Vec<Release> = masters.iter_mut().take(3).map(|m| m.release_and_puncture(&setup, 0, 0).unwrap().into_release()).collect();
+    let (_, opened_bytes) = open_single_use_ticket(&setup, 3, &ticket_keys, &envelope, &releases).unwrap();
+    let SealedPayload::ZoleanSupercompilerBounty { submitter_owner, slbc_bytes, slrn_bytes, ratchet_cert_bytes, .. } =
+        SealedPayload::from_bytes(&opened_bytes).unwrap()
+    else {
+        panic!("expected ZoleanSupercompilerBounty payload");
+    };
+    assert_eq!(submitter_owner, finder);
+
+    let salt = [9, 8, 7, 6];
+    // Anti-frontrunning: swapping the finder in the opened payload or diverting payout to a thief must fail.
+    let thief_tx = tx_of(&salt, &[], [bounty_at, thief_acc].into_iter());
+    let stolen_cert_leg = KernelLeg {
+        terms,
+        before: before.clone(),
+        action: KernelMove::Improve { slbc: slbc_bytes.clone(), slrn: slrn_bytes.clone(), certificate: ratchet_cert_bytes.clone(), finder: thief },
+        salt,
+        payout: KernelPayout::Here(thief_acc),
+        signature: None,
+    };
+    assert!(Transition::bounty(&stolen_cert_leg, bounty_at, thief_tx).is_err(), "swapped finder must fail certificate binding");
+    let diverted_payout_leg = KernelLeg {
+        terms,
+        before: before.clone(),
+        action: KernelMove::Improve { slbc: slbc_bytes.clone(), slrn: slrn_bytes.clone(), certificate: ratchet_cert_bytes.clone(), finder },
+        salt,
+        payout: KernelPayout::Here(thief_acc),
+        signature: None,
+    };
+    assert!(Transition::bounty(&diverted_payout_leg, bounty_at, thief_tx).is_err(), "diverted payout must fail pays_finder");
+
+    let tx = tx_of(&salt, &[], [bounty_at, finder_acc].into_iter());
+    let leg = KernelLeg {
+        terms,
+        before,
+        action: KernelMove::Improve { slbc: slbc_bytes, slrn: slrn_bytes, certificate: ratchet_cert_bytes, finder },
+        salt,
+        payout: KernelPayout::Here(finder_acc),
+        signature: None,
+    };
+    let bounty = Transition::bounty(&leg, bounty_at, tx).unwrap();
+    assert_eq!(bounty.moves().lamports, -(expected_prize as i64));
+
+    let dir = tempfile::tempdir().unwrap();
+    let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
+    let options = KeygenOptions { execution, pool: false, max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+    let mut m = generate_cluster_configs(&options).unwrap().manifest;
+    let info = m.as_named().unwrap();
+    assert_eq!(info["mosaicVenues"], json!(true));
+    assert_eq!(info["programLegs"], json!(m.execution.takes_roots()));
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { unreachable!() };
+    let room = room.clone();
+
+    let mut accounts = crate::names::genesis();
+    accounts.push((finder_acc, account(&finder_vk, &[0; 4])));
+    let mut bounty_account = account(&bounty.vk(), &bounty.before());
+    let Account::Vk(held) = &mut bounty_account else { unreachable!() };
+    held.nonce = 1 << KEY_DEPTH;
+    accounts.push((bounty_at, bounty_account));
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    t.batch(&[(address_of(&bounty_at), 205_000)], vec![], &[]);
+
+    let slot = t.state.ledger.slot + 1;
+    let venue_leg = AcrossLeg {
+        account: bounty_at,
+        commitment: bounty.after(),
+        lamports: bounty.moves().lamports,
+        asset: NATIVE,
+        amount: 0,
+        shown: AcrossProof::Mosaic(hex::encode(bounty.node_bytes().unwrap())),
+    };
+    let finder_claim = Claim::Leg {
+        tx,
+        key: finder_acc,
+        commitment: [0; 4],
+        moves: Moves::lamports(expected_prize as i64),
+        before: [0; 4],
+        vk: finder_vk,
+        nonce: 0,
+        slot,
+    };
+    let finder_sig = finder_signer.sign(&wide(&finder_claim.digest(&t.member.inst).unwrap())).to_bytes();
+    let paid_leg = AcrossLeg {
+        account: finder_acc,
+        commitment: [0; 4],
+        lamports: expected_prize as i64,
+        asset: NATIVE,
+        amount: 0,
+        shown: AcrossProof::Signed { signer_pubkey_hex: hex::encode(finder), signature_hex: hex::encode(finder_sig) },
+    };
+    let action = MempoolAction::AcrossInstances { salt, legs: vec![venue_leg, paid_leg], fee: 0 };
+    let a = t.batch(&[], vec![action], &[]);
+    assert_eq!(ok(&a), [true], "{:?}", a.results);
+    assert_eq!(t.commitment(&bounty_at), wide(&bounty.after()));
+    assert_eq!(net(&t.state.ledger.get(&finder_acc).unwrap().holds(), NATIVE), i128::from(expected_prize));
+
+    let shown = crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &a.proofs).unwrap().unwrap();
+    assert_eq!(shown.calls.len(), 1);
+    let [key, book] = crate::core::vault_key(&m).unwrap();
+    let job = ProverJob::L1TransparentSpan {
+        job_id: 1, first_seq: a.header.seq, last_seq: a.header.seq, room_name: room, tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)),
+    };
+    let out = crate::core::execute_prover_job(&job, m.bin_profile(), 0, false).unwrap();
+    let ProverOutput::L1TransparentSpan { proof_words, post_root, .. } = out else { unreachable!() };
+    assert_eq!(post_root, a.tape.post);
+    let words = Words { key: &key, book: &book, proof: &proof_words };
+    let claimed = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: Some(&shown) };
+    let takes = Takes::of(&m).unwrap();
+    check(&takes, words, &claimed).unwrap();
+    assert!(check(&takes, words, &Claimed { shown: None, ..claimed }).is_err());
+}

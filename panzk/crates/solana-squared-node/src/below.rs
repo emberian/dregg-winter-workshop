@@ -7,12 +7,11 @@
 //! them.
 //!
 //! **Nobody has a ledger below in their hands.** Every node here does its acts itself and has its state, which it gives to whoever asks (`GET /ledger/<account>/<account>/…`). What an account below does, its
-//! holder signs, and the proof of the batch says that they did. So whoever runs one can leave acts out and no more than that, and when they are gone anybody makes the next batch from the state that a node
+//! holder signs or its registered program proves, and the proof of the batch checks that authorization. So whoever runs one can leave acts out and no more than that, and when they are gone anybody makes the next batch from the state that a node
 //! has.
 //!
 //! **One proof.** What an act brings is a proof of what the ledger did, under the keys of the network's own folds, which has taken in the proofs of the ledgers inside that one. A prover takes it into the proof of the network's
-//! batch ([`panzk_zkvm::solana_squared::step::closing`]), so L1 checks what it checks of any batch, and is paid nothing for how many ledgers are inside. Such a proof leaves nothing to be claimed: whoever holds an account in a
-//! ledger inside signs with one-time keys, which the ledger's program reads itself.
+//! batch ([`panzk_zkvm::solana_squared::step::closing`]), so L1 checks what it checks of any batch, and is paid nothing for how many ledgers are inside. Such a proof leaves nothing to be claimed: the step book reads one-time signatures and the closing book takes in program proofs.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,6 +21,8 @@ use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::solana_squared::evidence::{Proof, StepChain};
 use panzk_zkvm::solana_squared::step::child::{self, ChildLeg, Code, Settles};
 use panzk_zkvm::solana_squared::step::claims::Claim;
+use panzk_zkvm::solana_squared::step::closing::{ProvenKey, ProvenLeg};
+use panzk_zkvm::solana_squared::step::span::recursive::Discharge;
 use panzk_zkvm::solana_squared::step::{Batch, Ledger, Moves, Root, Signature, StepLeg, Transaction, narrow, wide};
 use panzk_zkvm::solana_squared::{Account, NATIVE, net};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,10 @@ pub enum Act {
         exits: Vec<Out>,
         fee: u64,
     },
+    /// A state-only transition already proved in the enclosing settlement.
+    /// For a Surface call the terms are all four words of the Mosaic key.
+    /// The account pins both those words and the verifier descriptor.
+    Program { account: Root, descriptor: Root, terms: Root, commitment: Root, salt: Root },
     /// The account goes over to its holder's next one-time key.
     ChangeKey { account: Root, next: Root, auth_hex: String },
     /// A batch of a ledger inside that one.
@@ -171,6 +176,13 @@ pub struct Next {
 impl Next {
     /// The batch of `of`, a ledger of the code `code` in the state `kept`, that takes in `entries` and does `acts`.
     pub fn of(of: &StepChain, code: &Code, kept: &Kept, entries: &[Entry], acts: &[Act]) -> Result<Self, String> {
+        Self::build(of, code, kept, entries, acts, false)
+    }
+
+    // An open proposal needs evidence for each claim. During replay of a
+    // settlement, the enclosing ChildLeg instead requires the proof of
+    // exactly these roots, action count and flows with an empty claim chain.
+    fn build(of: &StepChain, code: &Code, kept: &Kept, entries: &[Entry], acts: &[Act], replay: bool) -> Result<Self, String> {
         let mut n = Next { batch: Batch::new(of.instance(), &kept.ledger), shown: vec![], after: kept.clone(), entries: entries.iter().map(Entry::crossing).collect() };
         for e in entries {
             n.batch.deposit_back(e.to, e.lamports, e.back).map_err(why)?;
@@ -179,6 +191,16 @@ impl Next {
             return Err("the place of an address that lamports go down to is taken by another account there".into());
         }
         for (i, a) in acts.iter().enumerate() {
+            if replay && let Act::Program { account, descriptor, terms, commitment, salt } = a {
+                let key = ProvenKey { shapes: vec![*descriptor], terms: *terms, asset: NATIVE };
+                let v = n.batch.ledger().get(account).and_then(Account::as_vk).ok_or("no program account")?;
+                if v.vk != wide(&key.vk()) {
+                    return Err("the account is under another program".into());
+                }
+                let leg = StepLeg { key: *account, commitment: *commitment, moves: Moves::default(), auth: panzk_zkvm::solana_squared::step::Auth::Claimed };
+                n.batch.transaction(&Transaction { salt: *salt, legs: vec![leg], ..Transaction::default() }).map_err(why)?;
+                continue;
+            }
             Self::act(&mut n.batch, &mut n.shown, &mut n.after.below, of, code, a).map_err(|e| format!("act {i} there: {e}"))?;
         }
         (n.after.ledger, n.after.batches) = (n.batch.ledger().clone(), kept.batches + 1);
@@ -235,12 +257,34 @@ impl Next {
                 }
                 batch.change_key(*account, *next, by).map_err(why)
             }
+            Act::Program { .. } => Err("submit a program call in a proved settlement".into()),
             Act::Settle(s) => s.run(of, code, batch, shown, below),
         }
     }
 }
 
 impl Settle {
+    /// Make a settlement containing state-only calls, optionally alongside
+    /// account openings and signed transfers. The caller supplies one
+    /// registered program proof per call in order. Only the closed child
+    /// travels up, and the parent verifies it under its own tree.
+    pub fn prove_programs(&mut self, parent: &StepChain, code: &Code, kept: &Kept, proofs: &[ProvenLeg], entropy: impl FnMut() -> [u8; 32]) -> Result<(), String> {
+        let keys = crate::core::tree_keys()?;
+        if keys.digest() != code.tree {
+            return Err("another tree of child proofs".into());
+        }
+        let of = child::below(parent, &self.account);
+        let next = Next::build(&of, code, kept, &self.entries, &self.acts, true)?;
+        if !next.shown.is_empty() {
+            return Err("a nested settlement needs its own ledger proof".into());
+        }
+        let evidence = proofs.iter().map(Discharge::Program).collect::<Vec<_>>();
+        let span = next.batch.proving_tape().prove_closed_child(crate::core::SPAN_ROOM, &keys, &evidence, entropy).map_err(why)?;
+        span.holds()?;
+        self.proof_hex = hex::encode(span.to_bytes());
+        Ok(())
+    }
+
     /// How many ledgers deep it goes, its own counted.
     pub fn depth(&self) -> usize {
         1 + self.acts.iter().map(|a| if let Act::Settle(s) = a { s.depth() } else { 0 }).max().unwrap_or(0)
@@ -263,7 +307,7 @@ impl Settle {
         if self.at > self.with.len() {
             return Err("a place beside the accounts that there are".into());
         }
-        let next = Next::of(&child::below(of, &self.account), code, &kept, &self.entries, &self.acts)?;
+        let next = Next::build(&child::below(of, &self.account), code, &kept, &self.entries, &self.acts, true)?;
         let settles = next.settles(self.account, self.number, self.touches());
         let (legs, words): (Vec<_>, Vec<_>) = self.with.iter().map(Word::leg).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let t = settles.transaction(next.after.ledger.root(), legs, self.fee)?;
@@ -408,6 +452,110 @@ pub fn of_told(v: &Value) -> Result<Kept, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_only_replays_under_the_enclosing_child_proof() {
+        use dsig_binfield::BinZkProfile;
+        use panzk_zkvm::solana_squared::step::home_of;
+        let of = StepChain { id: [1; 50], profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let code = Code { tree: [2; 4] };
+        let (descriptor, terms, before, commitment) = ([3; 4], [4; 4], [5; 4], [6; 4]);
+        let vk = ProvenKey { shapes: vec![descriptor], terms, asset: NATIVE }.vk();
+        let account = home_of(&vk, None, &before, 0);
+        let open = Act::Open { vk, commitment: before, number: 0 };
+        let call = |descriptor, terms| Act::Program { account, descriptor, terms, commitment, salt: [7; 4] };
+        let kept = Kept::default();
+        let replay = |a| Next::build(&of, &code, &kept, &[], &[open.clone(), a], true);
+        assert!(Next::of(&of, &code, &kept, &[], &[open.clone(), call(descriptor, terms)]).is_err());
+        assert!(replay(call([0; 4], terms)).is_err());
+        assert!(replay(call(descriptor, [0; 4])).is_err());
+        let n = replay(call(descriptor, terms)).unwrap();
+        assert_eq!(n.batch.claims().len(), 1);
+        assert!(matches!(&n.batch.claims()[0], Claim::Leg { vk: k, commitment: c, moves, .. }
+            if *k == vk && *c == commitment && *moves == Moves::default()));
+        assert_eq!(n.after.ledger.get(&account).unwrap().as_vk().unwrap().commitment, wide(&commitment));
+    }
+
+    /// Use the installed market descriptor as a state-only program: the
+    /// requested price goes unfilled, so neither custody port may move.
+    #[test]
+    #[ignore = "proves child, parent closing span, and L1 root (~4 min); run via heavy gate"]
+    fn a_program_proof_settles_in_the_parent() {
+        use dsig_binfield::BinZkProfile;
+        use panzk_zkvm::solana_squared::{fission::{Ask, Pool, PoolKey, Rate, Terms}, fission_child};
+        use panzk_zkvm::solana_squared::step::{LIMIT, home_of, l1::Opening1};
+        let of = StepChain { id: [1; 50], profile: BinZkProfile::Everyday80, solana: None, floors: None };
+        let keys = crate::core::tree_keys().unwrap();
+        let code = Code { tree: keys.digest() };
+        let shape = crate::core::proved_pool_shape().unwrap();
+        let rate = Rate { parts: 0, cap: LIMIT };
+        let pool = Pool { lamports: 1_000_000, tokens: 1_000_000, fees: 0, withheld: 0 };
+        let rule = PoolKey { terms: Terms { fee: rate, transfer: rate }, asset: NATIVE };
+        let ask = Ask { sell: false, amount: 1_000, least: 100_000 };
+        let (out, proof) = fission_child::prove(&rule, &pool, &[ask], [11; 32]).unwrap();
+        assert_eq!(out.gained, [0, 0]);
+        let descriptor = shape.digest();
+        let key = fission_child::key_of(&rule, descriptor);
+        let (terms, vk, commitment) = (key.terms, key.vk(), pool.commitment());
+        let leg = ProvenLeg { key, shape: (*shape).clone(), proof };
+        let kept = Kept::default();
+        let mut parent = Batch::new(of.instance(), &Ledger::default());
+        parent.register(code.vk()).unwrap();
+        let account = parent.create(code.vk(), None, kept.ledger.root(), 0).unwrap();
+        let acts = vec![
+            Act::Open { vk, commitment, number: 0 },
+            Act::Program { account: home_of(&vk, None, &commitment, 0), descriptor, terms, commitment, salt: [7; 4] },
+        ];
+        let mut s = Settle { account, number: 0, entries: vec![], acts, with: vec![], at: 0, fee: 0, proof_hex: String::new() };
+        assert!(s.prove_programs(&of, &code, &kept, &[], || panic!("missing evidence")).is_err());
+        // The key, terms and proof are still correct. Only the post-state named
+        // by the ledger changes, so the in-book comparison must reject it.
+        let mut wrong_post = s.clone();
+        let Act::Program { commitment: post_c, .. } = &mut wrong_post.acts[1] else { unreachable!() };
+        post_c[0] ^= 1;
+        let mut seed = 20;
+        assert!(wrong_post.prove_programs(&of, &code, &kept, std::slice::from_ref(&leg), || { seed += 1; [seed; 32] }).is_err());
+        assert!(wrong_post.proof_hex.is_empty());
+        // Mirror image: mutate only the account's pre-state commitment while
+        // keeping the valid proof and unchanged post-state.
+        let mut bad_pre_com = commitment;
+        bad_pre_com[0] ^= 1;
+        let bad_pre_account = home_of(&vk, None, &bad_pre_com, 0);
+        let mut wrong_pre = Settle {
+            acts: vec![
+                Act::Open { vk, commitment: bad_pre_com, number: 0 },
+                Act::Program { account: bad_pre_account, descriptor, terms, commitment, salt: [7; 4] },
+            ],
+            ..s.clone()
+        };
+        assert!(wrong_pre.prove_programs(&of, &code, &kept, std::slice::from_ref(&leg), || { seed += 1; [seed; 32] }).is_err());
+        assert!(wrong_pre.proof_hex.is_empty());
+
+        let mut n = 12;
+        s.prove_programs(&of, &code, &kept, &[leg], || { n += 1; [n; 32] }).unwrap();
+        let mut proofs = vec![];
+        let mut ledgers = Below::new();
+        s.run(&of, &code, &mut parent, &mut proofs, &mut ledgers).unwrap();
+        let [Proof::Child(child)] = proofs.as_slice() else { panic!("expected the enclosing proof alone") };
+        let claim = parent.claims().last().unwrap();
+        let by = child.below(&keys, &of.instance(), claim).unwrap();
+        assert!(by.span.claims.is_empty());
+        by.span.holds().unwrap();
+        let mut other = claim.clone();
+        let Claim::Leg { commitment, .. } = &mut other else { panic!("expected a leg") };
+        commitment[0] ^= 1;
+        assert!(child.below(&keys, &of.instance(), &other).and_then(|l| l.span.holds()).is_err());
+        let inside = crate::core::taken_in(&proofs).collect::<Vec<_>>();
+        let span = crate::core::prove_span(&parent.proving_tape(), crate::core::SPAN_ROOM, &inside, false).unwrap();
+        assert!(span.claims.is_empty());
+        span.holds().unwrap();
+        // Close all the way to the L1 root proof over the parent span: zero claims remain.
+        let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm"));
+        let root_book = panzk_zkvm::solana_squared::step::fold::FoldBook::read_root(sem_vm, &keys).unwrap();
+        let root_proof = root_book.prove_l1(&of.instance(), &keys, &span, Opening1::EVERYDAY, [44; 32]).unwrap();
+        assert_eq!(root_proof.statement.outs[1..5], [0; 4]);
+        root_proof.verify().unwrap();
+    }
 
     #[test]
     fn refused_registration_preserves_the_ledger_and_all_advice() {
