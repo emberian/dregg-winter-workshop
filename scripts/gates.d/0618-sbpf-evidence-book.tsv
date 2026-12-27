@@ -1,1 +1,1 @@
-sbpf-evidence-book	panzk-zkvm	test:sbpf_evidence_book	-	roots_and_ordered_runs	light	-	--nocapture
+sbpf-evidence-book	panzk-zkvm	test:sbpf_evidence_book	-	roots_and_ordered_runs v0_callx_with_nonzero_text_offset_matches_solana	light	-	--nocapture

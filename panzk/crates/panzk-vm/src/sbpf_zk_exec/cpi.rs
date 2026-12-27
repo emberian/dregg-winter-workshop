@@ -888,6 +888,7 @@ pub struct Program {
     pub(crate) code: Vec<u64>,
     pub(crate) entry: usize,
     pub(crate) rodata: Vec<u8>,
+    pub(crate) text_vaddr: u64,
     pub sparse_identity: bool,
     image: OnceLock<Arc<super::SparseProgramImage>>,
 }
@@ -898,9 +899,25 @@ impl Program {
     pub fn rodata(&self) -> &[u8] { &self.rodata }
     pub fn entry(&self) -> usize { self.entry }
     pub fn version(&self) -> super::SbpfVersion { self.version }
+    /// Virtual address of `.text`, from which `callx` computes 8-byte slot indices.
+    pub fn text_vaddr(&self) -> u64 { self.text_vaddr }
 
     pub fn new(version: super::SbpfVersion, code: Vec<u64>, entry: usize, rodata: Vec<u8>) -> Self {
-        Self { version, code, entry, rodata, sparse_identity: false, image: OnceLock::new() }
+        Self {
+            version,
+            code,
+            entry,
+            rodata,
+            text_vaddr: super::SBPF_MM_RODATA_START,
+            sparse_identity: false,
+            image: OnceLock::new(),
+        }
+    }
+
+    /// Set the virtual address at which the loader maps `.text`.
+    pub fn with_text_vaddr(mut self, text_vaddr: u64) -> Self {
+        self.text_vaddr = text_vaddr;
+        self
     }
 
     /// A program of the third version, as `cargo build-sbf --arch v3` writes it. `None` for a file that the loader does not take.
@@ -927,7 +944,7 @@ impl Program {
         regs[0] = SBPF_MM_INPUT_START;
         regs[9] = SBPF_MM_STACK_START
             + if self.version.manual_stack_frame_bump() { 64 * super::SBPF_FRAME_SIZE } else { super::SBPF_FRAME_SIZE };
-        let layout = SbpfLayout::for_version(self.version, sr.buffer.len() as u64);
+        let layout = SbpfLayout::for_program(self.version, self.text_vaddr, sr.buffer.len() as u64);
         let sys = super::SbpfSysCfg {
             stack_height: txn.stack.len() as u64,
             program_id: txn.keys[instr.program],

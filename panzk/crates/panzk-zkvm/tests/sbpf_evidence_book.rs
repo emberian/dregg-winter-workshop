@@ -167,6 +167,9 @@ fn roots_and_ordered_runs() {
         chain.clone().with_sparse_programs().digest()
     );
     let entry = ProgramEntry::of(&chain.programs.deployed[0].1);
+    let spl_entry = ProgramEntry::of(&chain.programs.deployed[1].1);
+    assert_eq!(entry.text_vaddr, 0x1_0000_0000);
+    assert_eq!(spl_entry.text_vaddr, 0x1_0000_0120);
     let changed = |mutator: fn(&mut ProgramEntry)| {
         let mut x = entry.clone();
         mutator(&mut x);
@@ -178,6 +181,12 @@ fn roots_and_ordered_runs() {
     changed(|e| e.code_root[2] ^= 1);
     changed(|e| e.ro_root[1] ^= 1);
     changed(|e| e.stack_len ^= 4096);
+    changed(|e| e.text_vaddr ^= 8);
+    {
+        let mut x = spl_entry.clone();
+        x.text_vaddr = 0x1_0000_0000;
+        assert_ne!(spl_entry.digest(&TOKEN), x.digest(&TOKEN));
+    }
 
     let h = SigningKey::from_bytes(&[0x61; 32])
         .verifying_key()
@@ -264,7 +273,9 @@ fn roots_and_ordered_runs() {
         30,
         34,
         38,
+        39,
         56,
+        57,
         59,
         60,
         61,
@@ -274,6 +285,7 @@ fn roots_and_ordered_runs() {
         base + 9,
         base + 17,
         base + 25,
+        base + 36,
         base + 38,
         base + 39,
         dense + 2 * 18,
@@ -433,16 +445,132 @@ fn roots_and_ordered_runs() {
     let x = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, forged_heap);
     assert!(!x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok));
 
-    // SPL Token TransferChecked (v0, gaps=true) + negative control flipping gaps (1 -> 0).
+    // SPL Token TransferChecked (v0, gaps=true, text_vaddr=0x1_0000_0120) + negative controls
+    // flipping gaps (1 -> 0) and splicing valid sparse runs executed with wrong text_vaddr.
     let token = run(&runs[1..], &claims[1..]);
     {
         let mut heap = token.arena_words.clone();
         let tp = 2 * heap[1] as usize;
         let tbase = 2 * heap[tp] as usize;
+        assert_eq!(heap[tbase + 36], 0x1_0000_0120);
         assert_eq!(heap[tbase + 38], 1);
         heap[tbase + 38] = 0;
         let x = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, heap);
         assert!(!x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok));
+    }
+    // Real adversarial sparse-run text_vaddr controls: execute validly under a wrong text_vaddr
+    // (so the sparse proof & executionRoot succeed) and splice into the stretch arena against
+    // the honest manifest (and also with manifest word 17 forged to match).
+    let assert_wrong_text_vaddr_refused = |is_spl: bool,
+                                           m: &[u8],
+                                           imgs: &[Image],
+                                           as_: &Aside,
+                                           good_exec: &SemExecution,
+                                           wrong_text: u64| {
+        let (_, prog) = &chain.programs.deployed[usize::from(is_spl)];
+        let mut forged_sparse = None;
+        evidence::walk(&chain, m, imgs, as_, &Default::default(), &mut |i, t, ix| {
+            assert_eq!(i, 0);
+            let (mut input, sr) = prog.start(t, ix, INSTRUCTION_UNITS, Some(&RENT)).unwrap();
+            input.layout.gaps = is_spl;
+            input.layout.stack_len = sbpf_evidence_book::legacy_stack_len(prog);
+            input.layout.text_vaddr = wrong_text;
+            let (trace, io, exec) =
+                sbpf_zk_exec::execute_sparse_run(&input, prog.sparse_image()).unwrap();
+            assert_eq!(io.exit_code, 0);
+            let touched = |word: u64| {
+                trace
+                    .slots
+                    .iter()
+                    .position(|r| r.addr == 0x400000000u64 + 8 * word)
+                    .unwrap() as u64
+            };
+            let (i0, i1) = if is_spl {
+                (touched(20), touched(76 + 2 * 1280))
+            } else {
+                (touched(16), 0)
+            };
+            forged_sparse = Some((io.cu_used, i0, i1, exec.arena_words));
+            let after = sbpf_zk_exec::cpi::input_after(&sr, &trace.post_ram);
+            let mut next = t.clone();
+            sbpf_zk_exec::cpi::deserialize(&mut next, ix, &sr, &after).unwrap();
+            Ok(next)
+        })
+        .unwrap();
+        let (bad_cu, bad_i0, bad_i1, bad_sparse) = forged_sparse.unwrap();
+        let good = &good_exec.arena_words;
+        let rp = 2 * good[1] as usize;
+        let rbase = 2 * good[rp] as usize;
+        let tabs = &good[good.len() - 1024..];
+        let mut heap = good[..rbase].to_vec();
+        heap[rp + 4] = bad_cu;
+        heap[rp + 8] = bad_i0;
+        heap[rp + 9] = bad_i1;
+        heap.extend_from_slice(&bad_sparse);
+        heap.resize(heap.len().next_multiple_of(4), 0);
+        let new_tab_v0 = (heap.len() / 2) as u64;
+        heap.extend_from_slice(&tabs[..512]);
+        let new_tab_v3 = (heap.len() / 2) as u64;
+        heap.extend_from_slice(&tabs[512..]);
+        heap[60] = new_tab_v0;
+        heap[61] = new_tab_v3;
+        let tab_abs = if is_spl { new_tab_v0 } else { new_tab_v3 };
+        heap[rbase + 25] = tab_abs - (rbase / 2) as u64;
+        // 1) Honest manifest refuses the wrong-text_vaddr sparse trace.
+        let x = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, heap.clone());
+        assert!(
+            !x.is_ok_and(|x| x.statement.outcome == SemOutcome::Ok),
+            "book accepted valid sparse run (is_spl={is_spl}) with wrong text_vaddr={wrong_text:#x}"
+        );
+        // 2) Forging manifest word 17 to match wrong_text still fails the instance commitment.
+        let manifest_word17 = if is_spl { 2 * 20 + 17 } else { 2 * 11 + 17 };
+        heap[manifest_word17] = wrong_text;
+        let y = vm.execute_with_args(24, 0, 0, &inst, 1 << 29, before, heap);
+        assert!(
+            !y.is_ok_and(|y| y.statement.outcome == SemOutcome::Ok),
+            "book accepted forged manifest word 17 (is_spl={is_spl}) with wrong text_vaddr={wrong_text:#x}"
+        );
+    };
+    // Counter (v3, text_vaddr=0x1_0000_0000) refuses valid sparse run at 0x1_0000_0120.
+    assert_wrong_text_vaddr_refused(false, &msg, &counter_imgs, &aside, &counter, 0x1_0000_0120);
+    // SPL Token (v0, text_vaddr=0x1_0000_0120) refuses valid sparse run at hardcoded 0x1_0000_0000.
+    {
+        let token_img = |key, amount: u64| {
+            let mut data = vec![0; 165];
+            data[..32].copy_from_slice(&MINT);
+            data[32..64].copy_from_slice(&h);
+            data[64..72].copy_from_slice(&amount.to_le_bytes());
+            data[108] = 1;
+            image(key, TOKEN, data)
+        };
+        let mut mint_data = vec![0; 82];
+        mint_data[36..44].copy_from_slice(&1000u64.to_le_bytes());
+        mint_data[44..46].copy_from_slice(&[6, 1]);
+        let spl_imgs = [
+            image(h, [0; 32], vec![]),
+            token_img(SRC, 1000),
+            token_img(DST, 0),
+            image(MINT, TOKEN, mint_data),
+        ];
+        let transfer = Instruction {
+            program: TOKEN,
+            accounts: vec![
+                (SRC, false, true),
+                (MINT, false, false),
+                (DST, false, true),
+                (h, true, false),
+            ],
+            data: [&[12][..], &42u64.to_le_bytes(), &[6]].concat(),
+        };
+        let token_msg = evidence::message(&chain, 102, &h, &[transfer]);
+        assert_wrong_text_vaddr_refused(
+            true,
+            &token_msg,
+            &spl_imgs,
+            &Aside::default(),
+            &token,
+            0x1_0000_0000,
+        );
     }
 
     // Mixed 2-run stretch [counter (v3), token (v0)] and swapped-order refusal.
@@ -575,4 +703,256 @@ fn pair(label: &str, a: &SemTileCounts, b: &SemTileCounts) -> bool {
         cap.arena_words
     );
     fits
+}
+
+/// Build a valid deployable sBPF v0 ELF whose `.text` begins at `sh_addr = sh_offset = 0x120`
+/// (matching `spl_token.so`, so `text_vaddr = 0x1_0000_0120`) and executes an indirect `callx`
+/// (`0x8d`) to `0x1_0000_0120 + 8 * 8` (slot 8). Slot 8 performs the token balance update and
+/// returns `0`, while slot `8 + 36 = 44` (where the old hardcoded `text_vaddr = 0x1_0000_0000`
+/// lands, since `0x120 / 8 = 36`) is a decoy returning error `42`.
+fn build_v0_callx_offset_elf() -> Vec<u8> {
+    let v = SbpfVersion::V0;
+    let [lddw_lo, lddw_hi] = insn::lddw(4, 0x1_0000_0120 + 8 * 8);
+    let mut slots: Vec<u64> = vec![
+        insn::mov64_reg(2, 1),          // 0: r2 = input
+        insn::add64_imm(2, 41785),      // 1: r2 = &ix_data[1] (amount low byte)
+        insn::ldxb(v, 3, 2, 0),         // 2: r3 = amount (42)
+        lddw_lo,                        // 3: r4 = 0x1_0000_0160 (slot 8 under text_vaddr=0x1_0000_0120)
+        lddw_hi,                        // 4
+        insn::callx(v, 4),              // 5: callx r4 -> slot 8 (or slot 44 under buggy 0x1_0000_0000)
+        insn::exit(),                   // 6: return helper's r0
+        insn::mov64_imm(0, 99),         // 7: unreachable filler
+        // Slot 8..17: honest target at 0x1_0000_0120 + 8 * 8 = 0x1_0000_0160
+        insn::ldxdw(v, 5, 1, 160),      // 8: r5 = SRC.amount
+        insn::sub64_reg(5, 3),          // 9: r5 -= amount
+        insn::stxdw(v, 1, 5, 160),      // 10: SRC.amount = r5
+        insn::mov64_reg(2, 1),          // 11: r2 = input
+        insn::add64_imm(2, 21088),      // 12: r2 = &DST.amount
+        insn::ldxdw(v, 5, 2, 0),        // 13: r5 = DST.amount
+        insn::add64_reg(5, 3),          // 14: r5 += amount
+        insn::stxdw(v, 2, 5, 0),        // 15: DST.amount = r5
+        insn::mov64_imm(0, 0),          // 16: r0 = 0
+        insn::exit(),                   // 17: return to slot 6
+    ];
+    while slots.len() < 44 {
+        slots.push(insn::mov64_imm(0, 99));
+    }
+    // Slot 44..45: decoy at pc = 8 + 0x120 / 8 = 44 (reached if text_vaddr were 0x1_0000_0000).
+    slots.push(insn::mov64_imm(0, 42));
+    slots.push(insn::exit());
+    assert_eq!(slots.len(), 46);
+
+    let text_off: u64 = 0x120;
+    let text_len: u64 = (slots.len() * 8) as u64;
+    let shstrtab: &[u8] = b"\0.text\0.shstrtab\0";
+    let shstr_off = text_off + text_len;
+    let shoff = (shstr_off + shstrtab.len() as u64).next_multiple_of(8);
+
+    let mut elf = vec![0u8; 64];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    elf[18..20].copy_from_slice(&247u16.to_le_bytes()); // EM_BPF
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    elf[24..32].copy_from_slice(&text_off.to_le_bytes()); // e_entry = 0x120
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[40..48].copy_from_slice(&shoff.to_le_bytes()); // e_shoff
+    elf[48..52].copy_from_slice(&0u32.to_le_bytes()); // e_flags = SBPF v0
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    elf[60..62].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+    elf[62..64].copy_from_slice(&2u16.to_le_bytes()); // e_shstrndx
+
+    // Program header 0: PT_LOAD (PF_R | PF_X) at 0x120
+    elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    elf.extend_from_slice(&5u32.to_le_bytes()); // p_flags = PF_R | PF_X
+    elf.extend_from_slice(&text_off.to_le_bytes()); // p_offset
+    elf.extend_from_slice(&text_off.to_le_bytes()); // p_vaddr
+    elf.extend_from_slice(&text_off.to_le_bytes()); // p_paddr
+    elf.extend_from_slice(&text_len.to_le_bytes()); // p_filesz
+    elf.extend_from_slice(&text_len.to_le_bytes()); // p_memsz
+    elf.extend_from_slice(&4096u64.to_le_bytes()); // p_align
+    assert_eq!(elf.len(), 120);
+    elf.resize(text_off as usize, 0);
+    for w in slots {
+        elf.extend_from_slice(&w.to_le_bytes());
+    }
+    elf.extend_from_slice(shstrtab);
+    elf.resize(shoff as usize, 0);
+
+    // Section 0: SHT_NULL
+    elf.extend_from_slice(&[0u8; 64]);
+    // Section 1: .text (sh_addr = sh_offset = 0x120)
+    elf.extend_from_slice(&1u32.to_le_bytes()); // sh_name = ".text"
+    elf.extend_from_slice(&1u32.to_le_bytes()); // sh_type = SHT_PROGBITS
+    elf.extend_from_slice(&6u64.to_le_bytes()); // sh_flags = SHF_ALLOC | SHF_EXECINSTR
+    elf.extend_from_slice(&text_off.to_le_bytes()); // sh_addr
+    elf.extend_from_slice(&text_off.to_le_bytes()); // sh_offset
+    elf.extend_from_slice(&text_len.to_le_bytes()); // sh_size
+    elf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
+    elf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+    elf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
+    elf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
+    // Section 2: .shstrtab
+    elf.extend_from_slice(&7u32.to_le_bytes()); // sh_name = ".shstrtab"
+    elf.extend_from_slice(&3u32.to_le_bytes()); // sh_type = SHT_STRTAB
+    elf.extend_from_slice(&0u64.to_le_bytes()); // sh_flags
+    elf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
+    elf.extend_from_slice(&shstr_off.to_le_bytes()); // sh_offset
+    elf.extend_from_slice(&(shstrtab.len() as u64).to_le_bytes()); // sh_size
+    elf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
+    elf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
+    elf.extend_from_slice(&1u64.to_le_bytes()); // sh_addralign
+    elf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
+    elf
+}
+
+#[test]
+fn v0_callx_with_nonzero_text_offset_matches_solana() {
+    use litesvm::LiteSVM;
+    use solana_account::Account as SvmAccount;
+    use solana_address::Address as Pubkey;
+    use solana_instruction::{AccountMeta, Instruction as SvmIx};
+    use solana_keypair::Keypair;
+    use solana_signer::Signer;
+    use solana_transaction::Transaction as SvmTx;
+
+    let elf_bytes = build_v0_callx_offset_elf();
+
+    // 1. Real Solana runtime (LiteSVM / Agave solana-sbpf): callx jumps to slot 8 (SRC: 1000->958, DST: 0->42).
+    let prog_pk = Pubkey::new_from_array([0xca; 32]);
+    let src_pk = Pubkey::new_from_array(SRC);
+    let mint_pk = Pubkey::new_from_array(MINT);
+    let dst_pk = Pubkey::new_from_array(DST);
+    let payer_kp = Keypair::new_from_array([0x61; 32]);
+    let h = payer_kp.pubkey().to_bytes();
+
+    let make_token_data = |amount: u64| {
+        let mut data = vec![0u8; 165];
+        data[..32].copy_from_slice(&MINT);
+        data[32..64].copy_from_slice(&h);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1;
+        data
+    };
+    let mut mint_data = vec![0u8; 82];
+    mint_data[36..44].copy_from_slice(&1000u64.to_le_bytes());
+    mint_data[44..46].copy_from_slice(&[6, 1]);
+
+    let mut svm = LiteSVM::new().with_mainnet_features().with_builtins();
+    svm.add_program(prog_pk, &elf_bytes)
+        .expect("Agave LiteSVM loads valid v0 callx ELF");
+    svm.airdrop(&payer_kp.pubkey(), 10_000_000_000).unwrap();
+    for (pk, data) in [
+        (src_pk, make_token_data(1000)),
+        (mint_pk, mint_data.clone()),
+        (dst_pk, make_token_data(0)),
+    ] {
+        svm.set_account(
+            pk,
+            SvmAccount {
+                lamports: 5_000_000,
+                data,
+                owner: prog_pk,
+                executable: false,
+                rent_epoch: u64::MAX,
+            },
+        )
+        .unwrap();
+    }
+    let ix_data = [&[12u8][..], &42u64.to_le_bytes(), &[6u8]].concat();
+    let svm_ix = SvmIx {
+        program_id: prog_pk,
+        accounts: vec![
+            AccountMeta::new(src_pk, false),
+            AccountMeta::new_readonly(mint_pk, false),
+            AccountMeta::new(dst_pk, false),
+            AccountMeta::new_readonly(payer_kp.pubkey(), true),
+        ],
+        data: ix_data.clone(),
+    };
+    let tx = SvmTx::new_signed_with_payer(
+        &[svm_ix],
+        Some(&payer_kp.pubkey()),
+        &[&payer_kp],
+        svm.latest_blockhash(),
+    );
+    svm.send_transaction(tx)
+        .expect("LiteSVM v0 callx execution succeeds at slot 8");
+    let svm_src = svm.get_account(&src_pk).unwrap();
+    let svm_dst = svm.get_account(&dst_pk).unwrap();
+    assert_eq!(&svm_src.data[64..72], &958u64.to_le_bytes());
+    assert_eq!(&svm_dst.data[64..72], &42u64.to_le_bytes());
+
+    // 2. panzk-vm loader preserves text_vaddr = 0x1_0000_0120, and sbpfEvidenceBook accepts the exact run.
+    let v0_prog = elf::load_elf_bytes(&elf_bytes);
+    assert_eq!(v0_prog.text_vaddr(), 0x1_0000_0120);
+    assert_eq!(ProgramEntry::of(&v0_prog).text_vaddr, 0x1_0000_0120);
+    assert_eq!(ProgramEntry::of(&v0_prog).stack_len, 131_072);
+
+    let mut c = chain();
+    c.programs.deployed[1].1 = v0_prog.clone();
+    let c = c.with_sparse_programs();
+    let spl_imgs = [
+        image(h, [0; 32], vec![]),
+        image(SRC, TOKEN, make_token_data(1000)),
+        image(DST, TOKEN, make_token_data(0)),
+        image(MINT, TOKEN, mint_data),
+    ];
+    let transfer = Instruction {
+        program: TOKEN,
+        accounts: vec![
+            (SRC, false, true),
+            (MINT, false, false),
+            (DST, false, true),
+            (h, true, false),
+        ],
+        data: ix_data,
+    };
+    let token_msg = evidence::message(&c, 202, &h, &[transfer]);
+    let run = PostedRun::replay(&c, &token_msg, &spl_imgs, &Aside::default(), 0).unwrap();
+    assert_eq!(run.after()[1].data[64..72], svm_src.data[64..72]);
+    assert_eq!(run.after()[2].data[64..72], svm_dst.data[64..72]);
+
+    let initial = spl_imgs[1..]
+        .iter()
+        .cloned()
+        .map(|mut x| {
+            x.lamports = 0;
+            (dg(&x.pubkey), evidence::step_account(&x).unwrap())
+        })
+        .collect();
+    let ledger = Ledger::genesis_with(initial, &[], &[dg(&MINT)]).unwrap();
+    let inst = Opening {
+        id: c.id,
+        chain: c.digest(),
+    }
+    .instance();
+    let mut batch = Batch::new(inst, &ledger);
+    for x in &spl_imgs[1..] {
+        batch.deposit(dg(&x.pubkey), x.lamports).unwrap();
+    }
+    batch.call(dg(&h), 5_000_000, dg(&h), run.transaction()).unwrap();
+    let claims = batch.claims().to_vec();
+    let exec = Stretch::new(&c, [9; 4], &[run], &claims)
+        .unwrap()
+        .execute(sbpf_evidence_book())
+        .unwrap();
+    assert_eq!(exec.statement.outcome, SemOutcome::Ok);
+
+    // 3. Contrast: forcing the old hardcoded text_vaddr = 0x1_0000_0000 jumps 36 slots too far
+    //    into the decoy at slot 44 and diverges with exit_code = 42!
+    let mut buggy_exit = None;
+    let _ = evidence::walk(&c, &token_msg, &spl_imgs, &Aside::default(), &Default::default(), &mut |_, t, ix| {
+        let (mut input, _) = v0_prog.start(t, ix, INSTRUCTION_UNITS, Some(&RENT)).unwrap();
+        assert_eq!(input.layout.text_vaddr, 0x1_0000_0120);
+        input.layout.gaps = true;
+        input.layout.stack_len = sbpf_evidence_book::legacy_stack_len(&v0_prog);
+        input.layout.text_vaddr = 0x1_0000_0000;
+        let (_, io, _) = sbpf_zk_exec::execute_sparse_run(&input, v0_prog.sparse_image()).unwrap();
+        buggy_exit = Some(io.exit_code);
+        Err("expected divergence".into())
+    });
+    assert_eq!(buggy_exit, Some(42));
 }

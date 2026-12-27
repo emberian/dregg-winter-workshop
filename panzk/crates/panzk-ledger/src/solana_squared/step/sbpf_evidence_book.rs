@@ -93,7 +93,8 @@ pub fn room() -> SemTileCounts {
 
 /// The loader's relocated program. Both trees use the existing sparse
 /// machine's padding and hash, including its one leaf for empty rodata,
-/// and `stack_len` pins the legacy VM stack size derived from the bytecode.
+/// `stack_len` pins the legacy VM stack size derived from the bytecode,
+/// and `text_vaddr` pins the loader's `.text` virtual address used by `callx`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProgramEntry {
     pub version: SbpfVersion,
@@ -103,6 +104,7 @@ pub struct ProgramEntry {
     pub code_root: Root,
     pub ro_root: Root,
     pub stack_len: u64,
+    pub text_vaddr: u64,
 }
 
 fn bytes(d: Root) -> [u8; 32] {
@@ -124,6 +126,7 @@ impl ProgramEntry {
             code_root,
             ro_root,
             stack_len: legacy_stack_len(program),
+            text_vaddr: program.text_vaddr(),
         }
     }
 
@@ -140,6 +143,7 @@ impl ProgramEntry {
                 &bytes(self.code_root),
                 &bytes(self.ro_root),
                 &self.stack_len.to_le_bytes(),
+                &self.text_vaddr.to_le_bytes(),
             ],
         )
     }
@@ -187,7 +191,7 @@ fn op_tables() -> Result<([u64; 256], [u64; 256]), StepError> {
     Ok((v0, v3))
 }
 
-fn opening(chain: &Chain) -> Result<Opening, StepError> {
+pub fn opening(chain: &Chain) -> Result<Opening, StepError> {
     let [(key, counter), (token, spl)] = chain.programs.deployed.as_slice() else {
         return Err(StepError::Shape("expected two sparse programs"));
     };
@@ -535,7 +539,7 @@ impl Stretch {
             arena.extend(e.shape());
             arena.extend(e.code_root);
             arena.extend(e.ro_root);
-            arena.extend([e.stack_len, 0]);
+            arena.extend([e.stack_len, e.text_vaddr]);
         }
         arena.extend([u64::from(chain.profile.id()), 0]);
         // Cell 30: shared (tab_v0, tab_v3) opcode tables appended after all runs.
