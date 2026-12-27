@@ -2312,11 +2312,12 @@ def batch_loop():
                 ensure(e["commit"])
                 diff = changed(e["commit"], pick)
                 if needs_emission(diff) or lacks(pick):
+                    red = {*S["emit"], *e.get("failed", ())}          # a machine that does not emit knows them from the marker alone
                     # A few failed jobs keep only their own readers from an answer: one red recorder had held back every heavy gate for an hour (2026-12-27).
-                    if len(S["emit"]) < FEW and e["commit"] != last and not lacks(e["commit"], S["emit"]):
+                    if len(red) < FEW and e["commit"] != last and not lacks(e["commit"], red):
                         pick = e["commit"]
                     elif time.time() - began < 3 * 3600:
-                        doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(S['emit'])} jobs failed in the last one)")
+                        doing("batch", f"waiting for the emission: the artifacts of {pick[:9]} are not there yet ({len(lacks(pick))} files missing, {len(red)} jobs failed in the last one)")
                         time.sleep(20)
                         continue
             if not pick or pick == last:
