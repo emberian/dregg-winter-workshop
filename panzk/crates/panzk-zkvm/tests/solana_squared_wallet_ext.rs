@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use dsig_binfield::{TensorZodaPlan, ZodaSampleProof, ZodaSecurityTarget};
 use dsig_field::keccak::digest50_framed;
-use dsig_solana_wire::bridge_vault::{HEADER_BYTES, Header};
+use dsig_solana_wire::bridge_vault::{HANDOFF_BYTES, HANDOFF_TAG, HEADER_BYTES, Header, MAX_MEMBERS};
+use dsig_solana_wire::claim_run::{Reader, Refused};
 use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::{VkDesc, exits_of, handover_tx, tx_digest};
@@ -152,19 +153,41 @@ fn the_browser_wallets_letters_are_the_agents_moves() {
     }
 }
 
-/// The package a page shows the wallet has two hand-offs of 513 bytes, the header, a certificate of 325, and the sample.
+/// The wallet's compact certificate (`wallet-wasm/src/light.rs`, `write_cert`). Even a roster with one vote each has a stake flag.
+fn skip_wallet_certificate(r: &mut Reader<'_>) -> Result<(), Refused> {
+    let (members, signers) = (r.u8()? as usize, r.u8()? as usize);
+    assert!(members <= MAX_MEMBERS && signers <= members);
+    r.take(32 * members)?;
+    match r.u8()? {
+        0 => (),
+        1 => { r.take(8 * members)?; }
+        _ => return Err(Refused::Shape),
+    }
+    r.take((1 + 64) * signers)?;
+    Ok(())
+}
+
+/// The sample in the wallet's package opens under its header and fails under the next sequence number.
 #[test]
-fn the_browser_wallet_samples_a_batch_as_a_light_client_does() {
+fn the_browser_wallet_samples_a_batch_as_a_light_client_does() -> Result<(), Refused> {
     let file = include_str!("../../../../dreggference/web/wallet-ext/fixtures/light.json");
     let package = unhex(file.split("\"package\":\"").nth(1).unwrap().split('"').next().unwrap());
-    let (_, rest) = package.split_at(1 + 2 * 513);
-    let (header, rest) = rest.split_first_chunk::<HEADER_BYTES>().unwrap();
-    let (word_vars, rest) = rest[325..].split_first().unwrap();
-    let (published, sample) = rest.split_first_chunk::<50>().unwrap();
-    let plan = TensorZodaPlan::for_word_table(*word_vars as usize, 2, ZodaSecurityTarget::Das128).unwrap();
-    let a = Availability { word_vars: *word_vars, published: *published, sample: ZodaSampleProof::from_bytes(&plan, sample).unwrap() };
-    let mut header = Header::from_bytes(header);
+    let mut r = Reader(&package);
+    let handoffs = r.u8()?;
+    for _ in 0..handoffs {
+        assert!(r.take(HANDOFF_BYTES)?.starts_with(HANDOFF_TAG));
+        r.take(32)?; // Closing batch digest.
+        skip_wallet_certificate(&mut r)?;
+    }
+    let mut header = Header::from_bytes(r.take(HEADER_BYTES)?.try_into().unwrap());
+    skip_wallet_certificate(&mut r)?;
+    let word_vars = r.u8()?;
+    assert_eq!((handoffs, header.seq, word_vars), (2, 41, 8));
+    let published = r.take(50)?.try_into().unwrap();
+    let plan = TensorZodaPlan::for_word_table(word_vars as usize, 2, ZodaSecurityTarget::Das128).unwrap();
+    let a = Availability { word_vars, published, sample: ZodaSampleProof::from_bytes(&plan, r.0).unwrap() };
     assert!(a.sample_ok(&header));
     header.seq += 1;
     assert!(!a.sample_ok(&header));
+    Ok(())
 }
