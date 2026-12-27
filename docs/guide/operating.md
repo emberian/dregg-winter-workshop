@@ -13,7 +13,7 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 | `--unbond-slots` | 216,000 on a cluster. Count from unbonding and check the recorded release slot |
 | `--slot-len` | 1 slot of Solana for each of the ledger's with `--producers`, and 5 without them or with `--lottery-only` |
 | `--max-seqs` and `--first-epoch` | The CLI defaults to 256 batches and a first epoch of the same size. Staging requests 16,384 and 64. These do not impose a lifetime on producer networks |
-| `--ticket-bits` and `--tickets` | Staging passes 12 for the legacy width. Producer keygen normalizes it to zero. The separate `--tickets 4096` enables rolling single-use GGM slabs |
+| `--tickets` | Staging requests 4,096, the number of single-use tickets in a slab. The members make the next slab before one is used up |
 | `--relays` | Staging requests two seat-vouched HORNET relays. Local addresses test routing only |
 | `--pool-lamports` and `--faucet-lamports` | Leave the pool enabled. The latter funds private notes. At zero it still gives test tokens. Bootstrap funds the public faucet separately |
 
@@ -110,7 +110,7 @@ solana-squared journey --manifest https://<host>/node --dir visitor --payer-key 
 
 It shows what no rehearsal does: that the proxy before the front lets a private order through, which is 1.5 MB.
 
-**The Playground shares the network.** The staged and public fronts each route `/play/node` and `/node` to the same light client. Both paths use the same sequencer, faucet and explorer. Run `stage` again before swapping a release that used a separate Playground.
+**The Playground shares the network.** The staged and public fronts each route `/play/node` and `/node` to the same light client. Both paths use the same sequencer, faucet and explorer.
 
 
 * `SSQ_PUBLIC_BIND_ADDR` is where the TLS proxy reaches the front. When that is another machine, give this one's address on the private network, and list the proxy in `SSQ_BEHIND_PROXIES`.

@@ -93,7 +93,6 @@ SEATS="${SSQ_SEATS:-16}"
 SLOT_LEN="${SSQ_SLOT_LEN:-}"
 # 1: a network whose blocks come by the private lottery alone, one in forty of the ledger's slots, empty ones too. Fixed at `network`.
 LOTTERY_ONLY="${SSQ_LOTTERY_ONLY:-0}"
-TICKET_BITS="${SSQ_TICKET_BITS:-12}"
 TICKETS="${SSQ_TICKETS:-4096}"
 RELAYS="${SSQ_RELAYS:-2}"
 PROVERS="${SSQ_PROVERS:-1}"
@@ -241,7 +240,6 @@ Options:
                               private lottery after a stall of 12 ledger slots.
   --lottery-only              Blocks by the private lottery alone, one in forty ledger slots, as the
                               networks before the on-demand clock. The default for --slot-len is 2 then.
-  --ticket-bits N             Legacy width (default 12, normalized to 0 by producer keygen).
   --tickets N                 GGM single-use ticket slab size (power of 2; default: 4096).
   --relays N                  Number of seat-vouched HORNET relays (default: 2).
   --provers N                 Number of prover daemons (default: 1).
@@ -331,7 +329,6 @@ while [[ $# -gt 0 ]]; do
     --seats) SEATS="$2"; shift 2 ;;
     --slot-len) SLOT_LEN="$2"; shift 2 ;;
     --lottery-only) LOTTERY_ONLY=1; shift ;;
-    --ticket-bits) TICKET_BITS="$2"; shift 2 ;;
     --tickets) TICKETS="$2"; shift 2 ;;
     --relays) RELAYS="$2"; shift 2 ;;
     --provers) PROVERS="$2"; shift 2 ;;
@@ -403,7 +400,6 @@ validate_topology() {
       die "refusing legacy Rust vault binary '$VAULT_NODE_SO': deploy Lean vault_node.so (scripts/emit-all solift/vault-node)"
       ;;
   esac
-  [[ "$TICKET_BITS" =~ ^(0|[1-9][0-9]{0,2})$ && "$TICKET_BITS" -le 255 ]] || die "--ticket-bits must fit a u8"
   [[ "$TICKETS" =~ ^[1-9][0-9]{0,9}$ && "$TICKETS" -ge 256 && "$TICKETS" -le 2147483648 ]] || die "--tickets must be a power of two >= 256"
   [[ "$PUBLIC_FAUCET_FUNDS" =~ ^[1-9][0-9]*$ ]] || die "fund the public faucet"
   [[ "$STAGE_FAUCET_A_DAY" =~ ^[1-9][0-9]{0,5}$ ]] || die "SSQ_STAGE_FAUCET_A_DAY is a number of requests"
@@ -903,10 +899,10 @@ PY
     --seats "$SEATS"
     --slot-orders
     --slot-len "$SLOT_LEN"
-    --ticket-bits "$TICKET_BITS"
     --tickets "$TICKETS"
     --relays "$RELAYS"
     --pool-lamports "$POOL_LAMPORTS"
+    --market-lamports "$MARKET_LAMPORTS"
     --faucet-lamports "$FAUCET_LAMPORTS"
     --lease-slots "$LEASE_SLOTS"
     --unbond-slots "$UNBOND_SLOTS"
@@ -921,7 +917,6 @@ PY
   if [[ "$LOTTERY_ONLY" -eq 1 ]]; then
     keygen_args+=(--lottery-only)
   fi
-  if program_takes keygen --market-lamports; then keygen_args+=(--market-lamports "$MARKET_LAMPORTS"); fi
   if [[ "$USE_GPU" -eq 1 ]]; then
     keygen_args+=(--gpu)
   fi
@@ -982,7 +977,6 @@ if sys.argv[6] == "1":
     assert clock is None, "--lottery-only, and the manifest has the on-demand clock"
 else:
     assert clock == {"fast_timeout_ms": 1200, "stall_slots": 12}, "expected on-demand producer clock"
-assert m["ticket_bits"] == 0, "unexpected producer ticket policy"
 assert m["genesis_pool"]["flow_epoch_key_hex"], "Flow key missing"
 assert len(m["producers"]["list"]) == len(sys.argv[4].split(",")), "producer count"
 if sys.argv[5] == "checks":
@@ -1025,20 +1019,13 @@ cmd_bootstrap() {
   if [[ -n "$PRODUCER_HOURS" && " ${EXTRA_ARGS[*]-} " != *" --producer-hours"* ]]; then hours=(--producer-hours "$PRODUCER_HOURS"); fi
   if [[ "$EXECUTE" -eq 1 ]]; then
     [[ -r "$NET_DIR/node.env" ]] || die "missing $NET_DIR/node.env (run 'network' first)"
-    # It goes on from what is there. On a slow Solana it can stop between two steps, for a balance that it read too soon, and then it is begun again.
-    local try
-    for try in 1 2 3; do
-      if (
-        set -a
-        # shellcheck disable=SC1090
-        source "$NET_DIR/node.env"
-        set +a
-        "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
-      ); then break; fi
-      (( try < 3 )) || die "bootstrap did not end well, three times. What it paid is where it says: the same command goes on"
-      note "bootstrap is begun again in 10 s"
-      sleep 10
-    done
+    (
+      set -a
+      # shellcheck disable=SC1090
+      source "$NET_DIR/node.env"
+      set +a
+      "$BIN" bootstrap --dir "$NET_DIR" --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+    ) || die "bootstrap did not end well. What it paid is where it says: the same command goes on"
     [[ " ${EXTRA_ARGS[*]-} " == *" --dry-run "* ]] || is_done bootstrap
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' \
@@ -1285,9 +1272,6 @@ awk 'NR == 1 { sub(/^.* is in trouble\\./, "Trouble."); sub(/^.* is whole again/
 EOF
 }
 
-# COMMAND FLAG: whether this release's program takes it. The script may be newer than the program.
-program_takes() { [[ "$EXECUTE" == 0 ]] || "$BIN" "$1" --help 2>/dev/null | grep -e "$2" > /dev/null; }
-
 somebody_is_told() { [[ -n "$TELL_CMD" || -n "$NTFY_TOPIC_FILE" || -s "$(tell_file)" ]]; }
 
 # NET: the arguments of the watch over the network in that directory, in `watch_args`. The provers are in no manifest.
@@ -1299,13 +1283,7 @@ watch_command() {
     watch_args+=(--node "prover-$i=http://$(read_manifest_field "$NET_DIR/prover-$i.toml" bind_addr "127.0.0.1:$((BASE_PORT + 74 + i))")")
   done
   # A purse is short at half of what it is filled with, and not at the watch's own 24 hours, which one of 18 never has.
-  if [[ -n "$PRODUCER_HOURS" ]]; then
-    if program_takes watch --purse-hours; then
-      watch_args+=(--purse-hours "$((PRODUCER_HOURS / 2 > 0 ? PRODUCER_HOURS / 2 : 1))")
-    elif (( PRODUCER_HOURS <= 24 )); then
-      note "THIS RELEASE'S WATCH SAYS THAT THE PURSES ARE SHORT FROM THE FIRST MINUTE ON: it warns at 24 hours of fees, and they are filled for $PRODUCER_HOURS"
-    fi
-  fi
+  if [[ -n "$PRODUCER_HOURS" ]]; then watch_args+=(--purse-hours "$((PRODUCER_HOURS / 2 > 0 ? PRODUCER_HOURS / 2 : 1))"); fi
   if somebody_is_told; then watch_args+=(--tell "$net/tell.sh" --told "$net/told.json"); fi
 }
 
@@ -1525,10 +1503,6 @@ install_refill_units() {
     note "no refill is prepared: it wants SSQ_REFILL_LAMPORTS_A_DAY and SSQ_REFILL_KEY"
     return
   fi
-  if ! program_takes refill --most-lamports-a-day; then
-    note "no refill is prepared: this release's program has none"
-    return
-  fi
   refill_command "$net"
   write_file_or_preview "$UNITS/solana2-refill.service" 644 <<EOF
 [Unit]
@@ -1603,12 +1577,6 @@ net, binary, web, app = map(pathlib.Path, [net, binary, web, app])
 front = tomllib.loads((net / "front-stage.toml").read_text())
 if front["web_root"] != str(web) or front["bind_addr"] != bind or not (web / "index.html").is_file():
     sys.exit("the staged front must serve the selected web release")
-# Reject a previous release's separate network even if it has a valid gate stamp.
-for path in ["front-stage.toml", "front.toml"]:
-    config = tomllib.loads((net / path).read_text())
-    alias = {"at": "/play", **{k: config[k] for k in ("node", "others", "faucet", "explorer", "sequencer", "limits") if k in config}}
-    if config.get("also") != [alias]:
-        sys.exit(f"{path} must mount the same network at /play. Run stage again.")
 files = [binary, net / "node.env", *net.glob("*.toml"), app / "scripts/demo-flow-e2e.mjs",
          app / "scripts/demo-checks.mjs", app / "wallet-ext/build.mjs"]
 for root in [web, app / "wallet-ext/src", app / "src/wasm"]:

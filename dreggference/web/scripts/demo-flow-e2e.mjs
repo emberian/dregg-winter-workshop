@@ -209,7 +209,6 @@ try {
       "--producers", "30,25,20,15,10",
       "--seats", "16",
       "--slot-orders",
-      "--ticket-bits", "12",
       "--tickets", "4096",
       "--relays", "2",
       "--base-port", String(basePort),
