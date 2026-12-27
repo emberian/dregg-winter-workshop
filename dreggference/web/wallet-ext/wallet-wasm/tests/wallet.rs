@@ -2978,6 +2978,75 @@ fn an_older_state_of_the_notes_is_not_taken_after_a_newer_one() {
     assert!(sync(&later, u64::MAX, &[&[]]).unwrap_err().contains("Invalid epoch range"));
 }
 
+/// Reading a second shielded account or a second network replaces only the reusable ladder and
+/// never clears the high-water sequence of an `(anchor, address)` already seen.
+#[test]
+fn an_older_state_is_not_taken_after_reading_another_account() {
+    use solana2_wallet::engine::global_nullifiers::GlobalArchive;
+    me();
+    let (at_a, at_b, scope) = ([0x63; 32], [0x64; 32], hex(&[7; 32]));
+    let note = {
+        let to = ask1("address", json!({ "nonce": "6" })).unwrap();
+        let mut r = ask1("pay", json!({ "address": to["address"], "note": { "asset": "0", "amount": "91" }, "random": hex(&[5; 32]) })).unwrap();
+        r["leafIndex"] = json!("13");
+        ask1("scan", json!({ "records": [r], "scope": scope })).unwrap()[0].clone()
+    };
+    let mine: [u8; 32] = un(&note["nullifier"]).try_into().unwrap();
+    let holding = json!({ "commitment": note["commitment"], "leafIndex": "13", "asset": "0", "amount": "91", "spent": false });
+    let signed = |at: [u8; 32], other_net: bool, seq: u64, spends: &[[u8; 32]]| {
+        let mut tree = GlobalArchive::new();
+        spends.iter().for_each(|nf| { tree.insert(nf).unwrap(); });
+        let (growing, anchor, nullifiers) = ([0x44; 50], [0x55; 32], [&(tree.depth() as u64).to_le_bytes()[..], &tree.root(), &tree.next().to_le_bytes()].concat());
+        let state = short(&digest50(b"solana-squared.shielded/v3", &[&growing, &anchor, &tree.commitment()]));
+        let zero = [0; 4];
+        let (mut net_anchor, mut p, opening) = opened_account([short(&[&at[..], &[0; 18]].concat()), [1, 2, 3, 4], [5, 0, 0, 0], zero, state, zero]);
+        if other_net {
+            net_anchor = roster(&committee(30), 2, [0x99; 32], [0x99; 32]);
+            p.walk.clear();
+        }
+        p.header.seq = seq;
+        (at, net_anchor, resampled(&p, &committee(30)).to_bytes(), opening, [&growing[..], &1u16.to_le_bytes(), &anchor, &nullifiers].concat())
+    };
+    type Signed = ([u8; 32], Handoff, Vec<u8>, Vec<u8>, Vec<u8>);
+    let sync = |(at, net_anchor, package, opening, notes): &Signed, from: u64, buckets: &[&[[u8; 32]]]| -> Result<bool, String> {
+        let buckets: Vec<Vec<String>> = buckets.iter().map(|b| b.iter().map(|nf| hex(nf)).collect()).collect();
+        let batch = json!({ "anchor": hex(&net_anchor.to_bytes()), "account": { "address": hex(at), "opening": hex(opening), "held": null }, "first": "7",
+            "from": from.to_string(), "epoch": from.wrapping_add(buckets.len() as u64 - 1).to_string(), "buckets": buckets, "notes": hex(notes) });
+        call(json!({ "syncBuckets": { "batch": batch, "holdings": [holding], "scope": scope } }).to_string().as_bytes(), package)
+            .map(|v| serde_json::from_str::<Value>(&v.to_string()).unwrap()[0]["spent"].as_bool().unwrap())
+    };
+    let other = [0x7c; 32];
+    let a_old = signed(at_a, false, 41, &[other]);
+    let a_new = signed(at_a, false, 42, &[other, mine]);
+    let b_cur = signed(at_b, false, 10, &[other]);
+    let a_other_net = signed(at_a, true, 10, &[other]);
+    assert_ne!(a_new.1.to_bytes(), a_other_net.1.to_bytes());
+    let cursor = |at: &[u8; 32], net_anchor: &Handoff| {
+        ask1("bucketCursor", json!({ "anchor": hex(&net_anchor.to_bytes()), "address": hex(at) })).unwrap()
+    };
+
+    // 1. Account A on network 1 accepts seq 42 where `mine` is spent.
+    assert_eq!(sync(&a_new, 7, &[&[other, mine]]), Ok(true));
+    assert_eq!(cursor(&at_a, &a_new.1), "7");
+    // 2. A failing answer for Account B leaves Account A's cached ladder intact.
+    assert!(sync(&b_cur, 8, &[&[]]).is_err());
+    assert_eq!(cursor(&at_a, &a_new.1), "7");
+    // 3. Switching to Account B replaces only the cached ladder, not A's high-water seq.
+    assert_eq!(sync(&b_cur, 7, &[&[other]]), Ok(false));
+    assert_eq!(cursor(&at_a, &a_new.1), "0");
+    assert_eq!(cursor(&at_b, &b_cur.1), "7");
+    assert!(sync(&a_old, 7, &[&[other]]).unwrap_err().contains("older state"));
+    assert_eq!(cursor(&at_b, &b_cur.1), "7");
+    // 4. Switching to the same address on a second network also preserves network 1's high-water seq.
+    assert_eq!(sync(&a_other_net, 7, &[&[other]]), Ok(false));
+    assert_eq!(cursor(&at_a, &a_other_net.1), "7");
+    assert!(sync(&a_old, 7, &[&[other]]).unwrap_err().contains("older state"));
+    assert_eq!(cursor(&at_a, &a_other_net.1), "7");
+    // 5. Account A on network 1 at seq 42 still syncs cleanly from first_epoch and keeps `mine` spent.
+    assert_eq!(sync(&a_new, 7, &[&[other, mine]]), Ok(true));
+    assert_eq!(cursor(&at_a, &a_new.1), "7");
+}
+
 #[test]
 fn directory_lease_matches_receivers_lease_paid_tx_and_handles_rollover_and_controls() {
     use dsig_field::keccak::digest50_to_words;

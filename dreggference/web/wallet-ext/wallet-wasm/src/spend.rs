@@ -337,13 +337,17 @@ record! {
 
 type Ladder = crate::engine::global_nullifiers::GlobalSync;
 type NetworkAnchor = Hex<{ crate::light::ANCHOR_BYTES }>;
-/// The newest certified state of an account that was read here. `seq` outlives the ladder: an answer that does not fit
-/// takes the ladder away, and what comes after is still no older than `seq`.
-struct Synced { anchor: NetworkAnchor, address: Hex<32>, seq: u64, ladder: Option<Ladder> }
-thread_local! { static SYNC: RefCell<Option<Synced>> = const { RefCell::new(None) }; }
+/// The newest certified state read for each `(anchor, address)`, kept beside the one reusable ladder.
+/// Switching accounts or networks replaces only the ladder; every seen `(anchor, address)` keeps its
+/// high-water sequence, and an answer that does not fit takes only the matching ladder away.
+struct SyncCache {
+    seen: Vec<(NetworkAnchor, Hex<32>, u64)>,
+    ladder: Option<(NetworkAnchor, Hex<32>, Ladder)>,
+}
+thread_local! { static SYNC: RefCell<SyncCache> = const { RefCell::new(SyncCache { seen: Vec::new(), ladder: None }) }; }
 
 pub fn bucket_cursor(anchor: &NetworkAnchor, address: &Hex<32>) -> Num {
-    SYNC.with_borrow(|s| Num(s.as_ref().filter(|c| c.anchor == *anchor && c.address == *address).and_then(|c| c.ladder.as_ref()).map_or(0, Ladder::from)))
+    SYNC.with_borrow(|s| Num(s.ladder.as_ref().filter(|(a, p, _)| a == anchor && p == address).map_or(0, |(_, _, l)| l.from())))
 }
 
 impl BucketBatch {
@@ -358,12 +362,12 @@ impl BucketBatch {
         if self.from.0.checked_add(buckets.len() as u64).and_then(|n| n.checked_sub(1)) != Some(self.epoch.0) || self.epoch.0 == u64::MAX {
             return Err("Invalid epoch range.".into());
         }
-        SYNC.with_borrow_mut(|cached| {
-            let here = |c: &Synced| c.anchor == self.anchor && c.address == address;
-            if cached.as_ref().is_some_and(|c| here(c) && account.seq.0 < c.seq) {
+        SYNC.with_borrow_mut(|cache| {
+            let slot = cache.seen.iter_mut().find(|(a, p, _)| *a == self.anchor && *p == address);
+            if slot.as_ref().is_some_and(|(_, _, seq)| account.seq.0 < *seq) {
                 return Err("The node shows an older state of the notes than this wallet has seen.".into());
             }
-            let (seq, kept) = cached.take_if(|c| here(c)).map_or((None, None), |c| (Some(c.seq), c.ladder));
+            let kept = cache.ladder.take_if(|(a, p, _)| *a == self.anchor && *p == address).map(|(_, _, l)| l);
             let absorb = |mut ladder: Ladder| -> Result<Ladder, String> {
                 if self.from.0 != ladder.from() { return Err("Stale nullifier checkpoint.".into()); }
                 ladder.absorb(&buckets, &state)?;
@@ -377,18 +381,15 @@ impl BucketBatch {
                 Some(ladder) => absorb(ladder).or_else(|e| if self.from.0 == self.first.0 { first() } else { Err(e) }),
                 None => first(),
             };
-            match read {
-                Ok(ladder) => {
-                    for h in &mut holdings {
-                        h.spent = !ladder.has_history_for_key(&keys.nullifier(&h.commitment.0, h.leaf_index.0, &scope.0));
-                    }
-                    *cached = Some(Synced { anchor: self.anchor, address, seq: account.seq.0, ladder: Some(ladder) });
-                }
-                Err(e) => {
-                    if let Some(seq) = seq { *cached = Some(Synced { anchor: self.anchor, address, seq, ladder: None }); }
-                    return Err(e);
-                }
+            let ladder = read?;
+            for h in &mut holdings {
+                h.spent = !ladder.has_history_for_key(&keys.nullifier(&h.commitment.0, h.leaf_index.0, &scope.0));
             }
+            match slot {
+                Some((_, _, seq)) => *seq = account.seq.0,
+                None => cache.seen.push((self.anchor, address, account.seq.0)),
+            }
+            cache.ladder = Some((self.anchor, address, ladder));
             Ok(holdings)
         })
     }
