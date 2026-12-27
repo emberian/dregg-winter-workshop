@@ -2896,7 +2896,8 @@ theorem zku1_layer_emulates_zero
     rw [codec.decode_encode, h01_10]
     exact codec.encode_decode j
   · intro i
-    dsimp only [zku1ProofHandler, Dsig.Crypto.UniformShippedBridge.ShippedZku1Context.proverDist]
+    dsimp only [zku1ProofHandler, Dsig.Crypto.UniformShippedBridge.ShippedZku1Context.proverDist,
+      Dsig.Crypto.UniformShippedBridge.AtWidth.ShippedZku1Context.proverDist]
     rw [codec.decode_encode]
     exact (hOutEq (codec.decode i)).symm
 
