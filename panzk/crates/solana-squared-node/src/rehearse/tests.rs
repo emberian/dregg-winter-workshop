@@ -58,6 +58,7 @@ fn a_plan_says_where_everything_is() {
         ("\"prover-0\", ", "", "nobody proves"),
         ("hours = 1", "hours = 1\nproducers = [3, 2]", "of kind samasika"),
         ("hours = 1", "hours = 0", "hours"),
+        ("hours = 1", "hours = 1\nsettled_by = \"committee\"", "unknown variant"),
         ("hours = 1", "hours = 1\nfront_limits = { actions_of_all = 6 }", "front_limits"),
         ("tools = \"/opt/agave/bin\"\n", "", "runs on this machine"),
     ] {
@@ -71,7 +72,7 @@ fn a_plan_says_where_everything_is() {
 #[test]
 fn a_network_is_spread_over_the_machines_of_its_plan() {
     let dir = tempfile::tempdir().unwrap();
-    let p = plan(dir.path(), &PLAN.replace("hours = 1", "hours = 3\nsettled_by = \"committee\"\ngather_ms = 700")).unwrap();
+    let p = plan(dir.path(), &PLAN.replace("hours = 1", "hours = 3\nsettled_by = \"proof\"\ngather_ms = 700")).unwrap();
     let o = KeygenOptions { max_seqs: 2, first_epoch: None, max_rounds: 1, tickets: 0, ..p.keygen(&p.out().join("net"), &Programs { vault: [1; 32], verifier: [2; 32] }).unwrap() };
     let made = generate_cluster_configs(&o).unwrap();
     let c = cluster(&p, &made.cluster).unwrap();
@@ -583,7 +584,6 @@ fn custody_programs_use_the_manifest_keys() {
     let dir = tempfile::tempdir().unwrap();
     let text = PLAN.replace("[solana]", "[solana]\ncustody = true");
     let p = plan(dir.path(), &text).unwrap();
-    assert!(plan(dir.path(), &text.replace("hours = 1", "hours = 1\nsettled_by = \"committee\"")).unwrap_err().contains("settlement by proof"));
     let net = p.out().join("net");
     let keys = p.out().join("solana-keys");
     let o = p.keygen(&net, &Programs { vault: [1; 32], verifier: [2; 32] }).unwrap();

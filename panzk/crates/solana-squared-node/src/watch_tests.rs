@@ -8,7 +8,7 @@ const PATIENCE: u64 = 10_000;
 
 pub(super) fn plan() -> Plan {
     let names = ["sequencer", "committee-0", "committee-1", "committee-2", "committee-3", "light-client", "watchtower", "prover-0", "prover-1"];
-    Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::CommitteeFastPath }
+    Plan { nodes: names.iter().map(|n| (n.to_string(), String::new())).collect(), quorum: 3, members: 4, stakes: vec![], execution: L1ExecutionKind::in_room(crate::cli::ROOM) }
 }
 
 pub(super) fn digest(seq: u64) -> [u8; 32] {
@@ -339,9 +339,7 @@ fn enough_is_what_the_network_needs() {
     let p = plan();
     assert_eq!((works(&p, &[]), works(&p, &["committee-1", "prover-0", "light-client"])), ((true, true), (true, true)));
     assert_eq!((works(&p, &["committee-1", "committee-3"]), works(&p, &["sequencer"])), ((false, true), (false, true)));
-    assert_eq!((works(&p, &["prover-0", "prover-1"]), works(&p, &["prover-0", "prover-1", "sequencer"])), ((false, true), (false, false)));
-    let by_proof = Plan { execution: L1ExecutionKind::in_room("open"), ..plan() };
-    assert_eq!((works(&by_proof, &["prover-0", "prover-1"]), works(&by_proof, &["sequencer", "prover-0"])), ((false, false), (false, true)));
+    assert_eq!((works(&p, &["prover-0", "prover-1"]), works(&p, &["sequencer", "prover-0"])), ((false, false), (false, true)));
     let by_run = Plan { execution: L1ExecutionKind::StepLedgerRun, ..plan() };
     assert_eq!(works(&by_run, &["sequencer"]), (false, false));
     // Of 40, 30, 20 and 10 more than two thirds have to be there.

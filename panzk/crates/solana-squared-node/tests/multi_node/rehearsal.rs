@@ -65,19 +65,19 @@ fn a_network_is_used_broken_and_ended() {
 /// The two machines and every address are local. Only this test uses a
 /// synthetic equity oracle address. There is no observation or settlement of
 /// its outcome. The vault must actually consume the funding deposits.
-fn rich_network(proof: bool) {
+#[test]
+fn rich_cohort_settles_by_proof() {
     let dir = tempfile::Builder::new().prefix("ssq-cohort-").tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let verifier = std::fs::canonicalize(std::env::var("DSIG_SOLANA_SBF_SO").unwrap()).unwrap();
     let vault = std::fs::canonicalize(vault_program()).unwrap();
     for m in ["one", "two"] { std::fs::create_dir(root.join(m)).unwrap(); }
-    let mode = if proof { "proof" } else { "committee" };
     let text = include_str!("rehearsal.toml")
         .replace("first_epoch = 1024", "max_seqs = 64\nfirst_epoch = 64")
         .replace("BASE_PORT", &ports().to_string()).replace("DIR", root.to_str().unwrap())
         .replace("VAULT", vault.to_str().unwrap()).replace("VERIFIER", verifier.to_str().unwrap());
     let plan = root.join("cohort.toml");
-    std::fs::write(&plan, format!("rich = true\nsettled_by = \"{mode}\"\n{text}")).unwrap();
+    std::fs::write(&plan, format!("rich = true\n{text}")).unwrap();
     let out = root.join("gate");
     let binary = env!("CARGO_BIN_EXE_solana-squared");
     let run = |what| Command::new(binary).args(["rehearse", what, "--plan"]).arg(&plan)
@@ -94,7 +94,7 @@ fn rich_network(proof: bool) {
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
         let report: Value = serde_json::from_slice(&r.stdout).unwrap();
         println!("{report}");
-        assert_eq!(report["proof_settled"], proof);
+        assert_eq!(report["proof_settled"], true);
         assert!(num(&report["batches"]) > 0 && num(&report["inbox"]) > 0);
         // Two on Ethereum's price, one on Base's, and the equity's. No anchors of Solana's slots are named, so no market on SOL is opened.
         assert_eq!(report["dealers"].as_array().unwrap().len(), 4);
@@ -105,16 +105,6 @@ fn rich_network(proof: bool) {
     for k in ["directory", "venue", "kernel", "locked_dregg", "inbox"] {
         assert!(!a[k].is_null() && a[k] == b[k], "{k}");
     }
-}
-
-#[test]
-fn rich_cohort_settles_by_proof() {
-    rich_network(true);
-}
-
-#[test]
-fn rich_cohort_with_committee_settlement() {
-    rich_network(false);
 }
 
 /// Test deployment and circuit selection alone. This fixture is an executable

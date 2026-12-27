@@ -129,7 +129,6 @@ pub enum SettledBy {
     /// L1 checks a proof of each batch.
     #[default]
     Proof,
-    Committee,
 }
 
 /// `rehearsal.toml`.
@@ -361,9 +360,6 @@ impl Plan {
         if self.rich && self.on("front").is_none() {
             return Err("a rich rehearsal needs a front for its gateway checks".into());
         }
-        if self.solana.custody && self.settled_by != SettledBy::Proof {
-            return Err("solana.custody requires settlement by proof".into());
-        }
         match &self.solana.tools {
             Some(t) => plain("solana.tools", &t.to_string_lossy(), "/._-")?,
             None if !chain.is_here() || (!self.solana.custody && self.solana.vault.is_none()) || self.solana.features_off.is_some() => {
@@ -398,7 +394,7 @@ impl Plan {
         if (self.kind == Kind::Samasika) == self.producers.is_empty() {
             return Err("producers has the stakes of a network of kind samasika, and of no other".into());
         }
-        if self.of("prover-") == 0 && self.settled_by == SettledBy::Proof {
+        if self.of("prover-") == 0 {
             return Err("nobody proves, and L1 takes nothing but proofs".into());
         }
         Ok(())
@@ -460,10 +456,7 @@ impl Plan {
             tickets: self.tickets.unwrap_or(made.tickets),
             base_port: self.base_port,
             l1_rpc_url: Some(self.solana_url()?),
-            execution: match self.settled_by {
-                SettledBy::Proof => L1ExecutionKind::in_room(crate::cli::ROOM),
-                SettledBy::Committee => L1ExecutionKind::CommitteeFastPath,
-            },
+            execution: L1ExecutionKind::in_room(crate::cli::ROOM),
             max_seqs: self.max_seqs,
             first_epoch: self.producers.is_empty().then_some(self.first_epoch.min(self.max_seqs)),
             custody: self.solana.custody,

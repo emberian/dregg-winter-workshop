@@ -57,7 +57,7 @@ runs = ["committee-2..3", "prover-0", "watchtower", "follower-0", "outside-prove
 | `ssh` of a machine | this machine | `<user>@<host>` |
 | `kind` | `one-sequencer` | Or `samasika`, with `producers = [30, 25, 25, 20]`: their stakes. They run as `sequencer`, `producer-1` and so on, each beside its `committee-<i>` |
 | `rich` | false | Fund the demo cohort and verify the public gateway against L1 before returning from `up` |
-| `settled_by` | `proof` | Or `committee` |
+| `settled_by` | `proof` | The only supported value. Assign at least one prover to a machine |
 | `lease_slots`, `wind_slots` | 9,000 | As `keygen` has them. 9,000 is the least that it takes where Solana is not on the node's own machine |
 | `first_epoch`, `max_seqs` | 64, 1,024 | Batches until the committee hands over |
 | `slot_len` | 1 with many producers, else as `keygen` has it | Slots of Solana in one of the ledger's. One in forty of those has a block where producers are many: with 1 that is one every 16 seconds, with the 5 of a public network one every 80 |
@@ -99,7 +99,7 @@ This command reads the existing manifest and keys. It cannot add genesis account
 
 The default vault checks batch proofs itself. A successful proof run reports `proof_settled` as true and nonzero `batches` and `inbox`. The `directory` field identifies the TOPRF committee. A retry on an idle network preserves the inbox count, directory, venue and kernel address.
 
-With `settled_by = "committee"` the report says `proof_settled: false`. The proof path admits deposits and directory updates. Moving market positions or paying the kernel prize needs committee execution. Agent episodes also need Samasika producers. Custody requires the separate verifier and circuit receipts below.
+The rehearsal admits deposits and directory updates. You can inspect the opening market positions and kernel prize. The rehearsal does not move those positions or pay the prize. Custody requires the separate verifier and circuit receipts below.
 
 ## A vault beside a verifier
 
