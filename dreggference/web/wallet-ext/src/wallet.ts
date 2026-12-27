@@ -193,6 +193,16 @@ const DECLINED = "The request was declined.";
 
 type SubmittedFlow = { keeper: string; delegated?: boolean; clearingFee?: string; until: string; spend: string; nullifier: string; secondNullifier?: string; body: Record<string, unknown> };
 
+/** A metered exchange with a separately pinned committee. Independent
+ * seats receive only the blinded request. Return concatenated seat shares. */
+export type BlindEvaluation = {
+  committee: string;
+  params: Uint8Array;
+  ticket: string;
+  origin?: string;
+  evaluate(request: Uint8Array): Promise<Uint8Array>;
+};
+
 export class Wallet {
   readonly core: Core;
   readonly #noteReader: (() => Promise<Desk>) | undefined;
@@ -498,6 +508,34 @@ export class Wallet {
     return this.#approved(OWN, await this.#gated(JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>));
   }
 
+  /** An embedded wallet keeps its blind and the approved owner job in
+   * the same names reader. No caller-supplied function sees the job. */
+  async approveEvaluatedName(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>> {
+    await this.#unlocked(OWN);
+    if (!this.#noteReader || Object.keys(request).length !== 1 || !request.name) throw new Error("No local directory reader.");
+    const req = JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>;
+    const { name: handle, v2 } = req.name as { name: string; v2: Record<string, unknown> };
+    if (!v2 || !["web_attested", "global_handle"].includes(String(v2.mode)) ||
+        v2.toprfKeyCommit !== exchange.committee || (v2.mode === "web_attested") !== !!exchange.origin)
+      throw new Error("Wrong committee or origin for this name.");
+    const net = await this.network();
+    if (!net) throw new Error("No network is pinned.");
+    const reader = await this.#noteReader();
+    const locator = exchange.origin ? { kind: "WebAttested", handle, origin: exchange.origin } : { kind: "GlobalHandle", handle };
+    try {
+      const blind = reader.call<{ step: string }>({ v2: { begin: {
+        instance: net.instance, locator, random: hex(random()), committee: exchange.committee, token: exchange.ticket,
+      } } }, exchange.params);
+      if (blind.ok.step !== "blind") throw new Error("No blind request.");
+      const shares = await exchange.evaluate(blind.blob);
+      if (reader.call<{ step: string }>({ v2: "unblind" }, shares).ok.step !== "ready")
+        throw new Error("Incomplete directory evaluation.");
+      const current = await this.network();
+      if (current?.instance !== net.instance || current.vault !== net.vault) throw new Error("The pinned directory changed.");
+      return await this.#approved(OWN, await this.#gated(req), undefined, reader);
+    } finally { reader.call({ v2: "cancel" }); }
+  }
+
   // The page and the signing wallet have separate encrypted stores. Before
   // sending an order, leave just its identifiers here until the page has
   // durably recorded them beside the terms. This never submits a request.
@@ -517,7 +555,7 @@ export class Wallet {
     });
   }
 
-  async #approved(origin: string, request: Record<string, unknown>, chain?: string): Promise<Record<string, unknown>> {
+  async #approved(origin: string, request: Record<string, unknown>, chain?: string, reader?: Desk): Promise<Record<string, unknown>> {
     // The page can check evidence but has no keys. Obtain a lease here,
     // on the pinned node, before reviewing and signing the complete request.
     if ("submitSealedEnvelope" in request) {
@@ -568,7 +606,7 @@ export class Wallet {
       };
       return navigator.locks.request(key, submit);
     }
-    return this.#authorize(origin, request, chain);
+    return this.#authorize(origin, request, chain, undefined, reader);
   }
 
   async #submitFlow(store: Store, key: string, order: SubmittedFlow, recovering: boolean, remember: (order: SubmittedFlow) => Promise<void>): Promise<Record<string, unknown>> {
@@ -616,7 +654,7 @@ export class Wallet {
     }
   }
 
-  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string; remember: (order: SubmittedFlow) => Promise<void> }): Promise<Record<string, unknown>> {
+  async #authorize(origin: string, request: Record<string, unknown>, chain?: string, journal?: { store: Store; key: string; remember: (order: SubmittedFlow) => Promise<void> }, reader?: Desk): Promise<Record<string, unknown>> {
     const pins = await this.pins(), name = (await this.network())?.name ?? null;
     if (request.settleFlowOrder) {
       // Ask for the public list, never an individual escrow. The wallet verifies the
@@ -703,7 +741,9 @@ export class Wallet {
         wrapped.set(metaBytes, 12);
         wrapped.set(job, 12 + metaBytes.length);
         job.fill(0);
-        proved = await this.prove(wrapped);
+        try {
+          proved = reader ? reader.call({ v2: "register" }, wrapped).blob : await this.prove(wrapped);
+        } finally { wrapped.fill(0); }
         return { ...signed, v2: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown> };
       }
       proved = await this.prove(job);

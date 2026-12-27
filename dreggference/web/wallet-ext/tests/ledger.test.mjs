@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
-import { Node } from "../src/node.ts";
+import { Node, Solana } from "../src/node.ts";
+import { turboshake256 } from "@noble/hashes/sha3-addons.js";
+import { base58 as address58 } from "../src/wire.ts";
 
 const h = n => "11".repeat(n), ME = "22".repeat(32), HERE = "33".repeat(32), PAID = "05".repeat(32);
 const network = { name: "Test", rpc: "http://127.0.0.1:1", sequencer: "http://127.0.0.1:2", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), solana: h(50), programs: [], oneTime: false, notes: false };
@@ -819,7 +821,8 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
       return Response.json({
         ok: {
           account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
-          v2: { scope: "44".repeat(32), nextSlot: "7", toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
+          v2: { scope: "44".repeat(32), nextSlot: "7",
+            lease: { treasury: Array(32).fill(71), lamports: "101", slots: "1000" }, toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
         },
       });
     }
@@ -856,4 +859,64 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
   } });
   assert.equal(submitted.attestation, "profile proof");
   assert.equal(approvedReq.name.v2.toprfKeyCommit, "55".repeat(50));
+
+  // Global registration never POSTs the signed record to the sequencer.
+  // Play the WASM boundary, wallet review and Solana RPC. The Rust vault
+  // test consumes a real blind evaluation and independently reads each PDA.
+  submitted = null;
+  const hash = (tag, ...data) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(tag), ...data]), { D: 31, dkLen: 32 }));
+  const body = Buffer.from("DRGNAM02proof"), idx = Buffer.of(0, 0);
+  const manifest = Buffer.concat([Buffer.from("DRGNFRM2"), hash("DRGNAME/UPLOAD-PART/v1", idx, body)]);
+  const id = hash("DRGNAME/UPLOAD/v1", manifest);
+  const part = Buffer.concat([Buffer.from("DRGNFRP1"), id, idx, body]);
+  const packet = { id: id.toString("hex"), parts: [manifest.toString("hex"), part.toString("hex")] };
+  const evaluation = { committee: "55".repeat(50) };
+  const paid = [], vault = "77".repeat(32), treasury = "47".repeat(32);
+  let saved, reviews = 0;
+  wallet.network = async () => ({ ...network, vault, proved: true });
+  wallet.approveEvaluatedName = async (request, ev) => {
+    ++reviews;
+    assert.equal(ev, evaluation);
+    assert.equal(request.name.v2.expiry, "1009");
+    assert.equal(request.name.v2.toprfKeyCommit, ev.committee);
+    return { v2: { record: "01", signature: "02", leaseUpload: packet } };
+  };
+  const read = wallet.core.call;
+  wallet.core.call = r => r.vaultV3 ? { inboxSeq: String(paid.length), inbox: paid.length ? "88".repeat(32) : "99".repeat(32) } : read(r);
+  const payer = { publicKey: ME, sign: async tx => {
+    assert.deepEqual(saved, packet);
+    return tx.slice(0, -128) + "ab".repeat(64);
+  } };
+  const lease = { payer, treasury, lamports: 101n, slots: 1000n, save: async value => { saved = value; } };
+  const opts = { mode: "global_handle", evaluation, lease };
+  await assert.rejects(ledger.takeName("alice", { ...opts, lease: { ...lease, lamports: 100n } }), /approved lease/);
+  assert.equal(reviews, 0);
+  const original = { account: Solana.prototype.account, blockhash: Solana.prototype.blockhash, send: Solana.prototype.send };
+  try {
+    Solana.prototype.account = async () => ({ owner: address58(network.bridge), data: new Uint8Array(1) });
+    Solana.prototype.blockhash = async () => base58;
+    Solana.prototype.send = async tx => {
+      const b = Buffer.from(tx);
+      assert.deepEqual([...b.subarray(0, 4)], [129, 1, 0, 2]);
+      assert.equal(b[210], 4);
+      assert.deepEqual([...b.subarray(214, 218)], [0, 1, 2, 3]);
+      const data = b.subarray(218, -64);
+      assert.equal(data.length, b.readUInt16LE(212));
+      assert.equal(data[0], 2);
+      assert.equal(data.readUInt32LE(105), 3);
+      assert.equal(data.subarray(41, 73).toString("hex"), ME);
+      assert.equal(data.subarray(73, 105).toString("hex"), treasury);
+      assert.equal(data.subarray(113).toString("hex"), packet.parts[paid.length]);
+      paid.push(data.readBigUInt64LE(33));
+      return "confirmed";
+    };
+    const global = await ledger.takeName("alice", opts);
+    assert.equal(global.status, "unconfirmed");
+    assert.equal(global.inboxSeq, "1");
+    assert.deepEqual(paid, [101n, 0n]);
+    assert.equal(submitted, null);
+    packet.parts[1] += "00";
+    await assert.rejects(ledger.takeName("alice", opts), /Invalid directory lease upload/);
+    assert.equal(paid.length, 2);
+  } finally { Object.assign(Solana.prototype, original); }
 });

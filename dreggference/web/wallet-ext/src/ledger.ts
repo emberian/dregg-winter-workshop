@@ -6,12 +6,12 @@
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NodeState, NotTaken, type ProofMode, RetryTicket, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, behindRelays, words } from "./node.ts";
-import { CleanVault, verifiedWindow, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
+import { CleanVault, verifiedWindow, type LeaseTerms, type LeaseUpload, type Enqueued, nativeExitProof, submitOrEnqueue } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
-import type { Claim, Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
+import type { BlindEvaluation, Claim, Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
 import { evidence, transactions } from "./tape.ts";
 import { address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
@@ -179,6 +179,7 @@ export interface Party {
   pins(): Promise<Record<string, unknown>>;
   /** Have the user approve a request, and get what it was signed or proved to. */
   approve(request: Record<string, unknown>): Promise<Record<string, unknown>>;
+  approveEvaluatedName?(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>>;
   holdings(of: ShieldedAccount): Promise<Holding[]>;
   /** The wallet's own claims in a market whose claims add up. */
   claims(of: Record<string, unknown>): Promise<Claim[]>;
@@ -1821,31 +1822,51 @@ export class Ledger {
       this.#requireProofVenue(n, "directoryV2", venueMode(undefined, s0.venueProofs, info.key_hex, "directoryV2"));
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
-      if (mode === "global_handle" && recordSeq === 1n) {
-        throw new Error("Global leases require a paid L1 directory upload.");
-      }
+      const global = mode === "global_handle" && recordSeq === 1n;
+      const lease = opts.lease && { ...opts.lease }, evaluation = opts.evaluation;
+      if (global && (!lease || !evaluation)) throw new Error("Global leases require a paid L1 directory upload.");
+      if (lease && !global) throw new Error("Only a new global lease requires a payment.");
+      if (evaluation && (opts.nameKey || opts.encKey || !["global_handle", "web_attested"].includes(mode) ||
+          evaluation.committee !== info.v2.toprfKeyCommit || !this.wallet.approveEvaluatedName))
+        throw new Error("This wallet or committee cannot perform the requested evaluation.");
       if (mode !== "web_attested" && opts.proveWeb) throw new Error("Only web profiles require a transcript.");
-      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : BigInt(s0.slot) + 10_000n;
+      const now = BigInt(s0.slot);
+      const expiry = opts.expiry !== undefined ? BigInt(opts.expiry) : now + (lease?.slots ?? 10_000n);
+      if (lease) {
+        const terms = info.v2.lease;
+        if (!terms || !Array.isArray(terms.treasury) || terms.treasury.length !== 32 ||
+            terms.treasury.some(x => !Number.isInteger(Number(x)) || Number(x) < 0 || Number(x) > 255) ||
+            hex(Uint8Array.from(terms.treasury.map(Number))) !== lease.treasury ||
+            String(terms.lamports) !== String(lease.lamports) || String(terms.slots) !== String(lease.slots) ||
+            lease.lamports <= 0n || expiry <= now || expiry - now > lease.slots)
+          throw new Error("Directory fee, treasury or duration differs from the approved lease.");
+      }
       const meta: Record<string, unknown> = {
-        slot: opts.slot !== undefined ? String(opts.slot) : info.v2.nextSlot,
+        slot: String(opts.slot ?? info.v2.nextSlot),
         expiry: String(expiry),
         recordSeq: String(recordSeq),
-        ...(mode === "web_attested" ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
+        ...(mode === "web_attested" || evaluation ? { toprfKeyCommit: info.v2.toprfKeyCommit } : {}),
         ...(opts.poolHome ? { poolHome: opts.poolHome } : s0.of ? { poolHome: s0.of.account } : {}),
         ...(opts.mode ? { mode: opts.mode } : {}),
         ...(opts.salt ? { salt: opts.salt } : {}),
         ...(opts.nameKey ? { nameKey: opts.nameKey } : {}),
         ...(opts.encKey ? { encKey: opts.encKey } : {}),
       };
-      const approved = await this.wallet.approve({
-        name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null, v2: meta },
-      });
-      const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string; webChallenge?: string | null } | undefined;
+      const request = { name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null, v2: meta } };
+      const approved = evaluation ? await this.wallet.approveEvaluatedName!(request, evaluation) : await this.wallet.approve(request);
+      const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string;
+        webChallenge?: string | null; webTag?: string | null; leaseUpload?: LeaseUpload | null } | undefined;
       if (!signed?.record || !signed?.signature) throw new Error("Directory v2 owner signing produced no record.");
+      if (lease) {
+        if (!signed.leaseUpload) throw new Error("The signed lease upload is missing.");
+        await lease.save(structuredClone(signed.leaseUpload));
+        const receipt = await new CleanVault(this.wallet, n).enqueueLease(signed.leaseUpload, lease, lease.payer);
+        return queued(receipt);
+      }
       let attestation = opts.proof ?? null;
       if (mode === "web_attested" && opts.proveWeb) {
         if (!signed.webChallenge) throw new Error("The sealed profile has no challenge.");
-        attestation = await opts.proveWeb(signed.webChallenge, signed.record);
+        attestation = await opts.proveWeb(signed.webChallenge, signed.record, signed.webTag ?? undefined);
       }
       if (mode === "web_attested" && !attestation) throw new Error("A verified web transcript is required.");
       if (mode === "scoped_public" || mode === "scoped_secret") {
@@ -2040,10 +2061,15 @@ export class Ledger {
 
 /** Options for registering or updating a directory v2 living record via `POST /names/v2/submit`. */
 export type TakeNameV2Options = {
+  /** Use independently pinned parameters, a rate ticket and the blind seat transport. */
+  evaluation?: BlindEvaluation;
+  /** Explicit fee approval for initial global registration. Save the public
+   * packets before posting so an interrupted upload can be reconciled. */
+  lease?: LeaseTerms & { payer: Payer; save(upload: LeaseUpload): Promise<void> };
   /** Evidence for a non-scoped registration. Scoped records carry their own opening. */
   proof?: string;
   /** Publish this challenge on the profile and prove the resulting HTTPS GET. */
-  proveWeb?: (challenge: string, record: string) => Promise<string>;
+  proveWeb?: (challenge: string, record: string, webTag?: string) => Promise<string>;
   /** Override target slot index (defaults to `GET /names/v2`'s `v2.nextSlot`). */
   slot?: bigint | string;
   /** Lease expiry slot (defaults to current slot + 10,000). */

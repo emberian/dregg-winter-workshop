@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Direct Solana custody, including when the sequencer cannot serve a request.
 // All keys are 32-byte lower-case hex. All amounts are in the smallest unit.
+import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import type { Party, Payer } from "./ledger.ts";
 import type { Network } from "./wallet.ts";
-import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, actionJson, type Receipt } from "./node.ts";
+import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered, Unconfirmed, actionJson, type Receipt } from "./node.ts";
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
 export type VaultHead = {
@@ -12,6 +13,55 @@ export type VaultHead = {
   frozen: boolean; stateRoot: string; decider: string; inbox: string; outbox: string;
 };
 export type Enqueued = { inboxSeq: string; inbox: string; signature: string };
+export type LeaseUpload = { id: string; parts: string[] };
+export type LeaseTerms = { treasury: string; lamports: bigint; slots: bigint };
+
+/** Validate the complete paid upload before requesting any L1 signature. */
+function leaseParts(upload: LeaseUpload): Uint8Array[] {
+  const bad = new Error("Invalid directory lease upload.");
+  if (!upload || !Array.isArray(upload.parts) || upload.parts.length < 2 || upload.parts.length > 65) throw bad;
+  const text = (s: string) => new TextEncoder().encode(s);
+  const hash = (tag: string, ...data: Uint8Array[]) => turboshake256(concat([text(tag), ...data]), { D: 0x1f, dkLen: 32 });
+  const all = upload.parts.map(p => {
+    if (!p || p.length > 5120) throw bad;
+    return unhex(p);
+  });
+  const [manifest, ...parts] = all;
+  if (!manifest || manifest.length !== 8 + 32 * parts.length || hex(manifest.subarray(0, 8)) !== hex(text("DRGNFRM2")) ||
+      hex(hash("DRGNAME/UPLOAD/v1", manifest)) !== upload.id) throw bad;
+  const prefix = hex(text("DRGNFRP1")) + upload.id;
+  parts.forEach((part, i) => {
+    const body = part.subarray(42), index = Uint8Array.of(i, 0);
+    if (!body.length || (i + 1 < parts.length && part.length !== 2560) ||
+        hex(part.subarray(0, 42)) !== prefix + hex(index) ||
+        hex(hash("DRGNAME/UPLOAD-PART/v1", index, body)) !== hex(manifest.subarray(8 + 32 * i, 40 + 32 * i))) throw bad;
+  });
+  if (hex(parts[0]!.subarray(42, 50)) !== hex(text("DRGNAM02"))) throw bad;
+  return all;
+}
+
+/** Single-signer Solana v1 ENQUEUE. Same header and account order as
+ * bridge_vault::encode_enqueue_v3_header and enqueue_sol_v3_accounts.
+ * Only an explicit external payer signs these raw directory packets. */
+function leaseTransaction(keys: string[], blockhash: string, treasury: string, amount: bigint, payload: Uint8Array) {
+  if (keys.length !== 5 || new Set(keys).size !== 5 ||
+      [...keys, blockhash, treasury].some(k => !/^[0-9a-f]{64}$/.test(k))) throw new Error("Invalid lease account.");
+  const data = new Uint8Array(113 + payload.length);
+  data[0] = 2; // OP_ENQUEUE, native mint, zero decimals
+  new DataView(data.buffer).setBigUint64(33, amount, true);
+  data.set(unhex(keys[0]!), 41); // refundable rent
+  data.set(unhex(treasury), 73);
+  data[105] = 3; // KIND_SEAL
+  data.set(payload, 113);
+  const limits = new Uint8Array(8), v = new DataView(limits.buffer);
+  v.setUint32(0, 1_400_000, true);
+  v.setUint32(4, 64 << 20, true);
+  return hex(concat([
+    Uint8Array.of(0x81, 1, 0, 2, 12, 0, 0, 0), unhex(blockhash), Uint8Array.of(1, 5), ...keys.map(unhex),
+    limits, Uint8Array.of(4, 4, data.length & 255, data.length >> 8, 0, 1, 2, 3), data, new Uint8Array(64),
+  ]));
+}
+
 export type ExitProof = {
   batch: bigint; index: bigint; amount: bigint; recipient: string; mint?: string;
   /** From leaf to root, exactly eleven 32-byte hashes. */
@@ -163,6 +213,38 @@ export class CleanVault {
   async deposit(to: string, amount: bigint, mint = SOL, source?: string, by?: Payer): Promise<Enqueued> {
     const { decimals, token2022 } = await this.#asset(mint);
     return this.#enqueue(await this.#read(), { deposit: { to, amount, mint, decimals } }, token2022, source, by);
+  }
+
+  /** Pay only on the manifest. A lost answer must not trigger another
+   * payment. The owner keeps the signed parts to reconcile the inbox. */
+  async enqueueLease(upload: LeaseUpload, terms: LeaseTerms, payer: Payer): Promise<Enqueued> {
+    const parts = leaseParts(upload);
+    const { treasury, lamports } = terms, from = payer.publicKey;
+    if (lamports <= 0n || lamports > 0xffffffffffffffffn || treasury === SOL) throw new Error("Invalid lease terms.");
+    let last: Enqueued | undefined;
+    for (const [i, part] of parts.entries()) {
+      try {
+        const { head } = await this.#read();
+        const blockhash = address32(await this.#rpc.blockhash());
+        const n = await this.#wallet.network();
+        if (n?.vault !== this.#pins.vault || n.bridge !== this.#pins.bridge || n.rpc !== this.#network.rpc ||
+            n.instance !== this.#network.instance || head.frozen || from !== payer.publicKey)
+          throw new Error("Changed or frozen vault or payer.");
+        const message = leaseTransaction([from, n.vault, head.inbox, SOL, n.bridge], blockhash, treasury, i ? 0n : lamports, part);
+        const signed = await payer.sign(message);
+        if (signed.length !== message.length || signed.slice(0, -128) !== message.slice(0, -128))
+          throw new Error("The signed lease transaction changed.");
+        const tx = unhex(signed);
+        let signature;
+        try { signature = await this.#rpc.send(tx); }
+        catch { throw new Unconfirmed("Check the directory upload " + upload.id + " at inbox entry " + head.inboxSeq + "."); }
+        last = { inbox: head.inbox, inboxSeq: head.inboxSeq, signature };
+      } catch (e) {
+        if (last && !(e instanceof Unconfirmed)) throw new Unconfirmed("The lease manifest landed. Reconcile upload " + upload.id + " before sending part " + i + ".");
+        throw e;
+      }
+    }
+    return last!;
   }
 
   /** Already signed MempoolAction JSON or a serialized SealedPayload. */

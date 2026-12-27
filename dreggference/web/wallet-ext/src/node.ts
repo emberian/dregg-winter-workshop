@@ -254,7 +254,9 @@ export type NodeBatch = Published & { seq: string; settled: boolean; exits: { re
 export type NodeAccount = { seq?: string; lamports?: string; nonce?: string | null; account_hex?: string; opening_hex?: string; package_hex: string; owner_hex: string | null; data_hex: string | null; number: string | null; escape: Record<string, string | null> };
 
 /** Public directory v2 metadata exposed on `GET /names` and `GET /names/v2` when configured. */
-export type NodeNamesV2 = { scope: string; nextSlot: string; toprfKeyCommit: string; dirStateCommit: string; snapshot: string; count?: number };
+export type NodeNamesV2 = {
+  lease?: { treasury: (number | string)[]; lamports: string | number; slots: string | number } | null;
+  scope: string; nextSlot: string; toprfKeyCommit: string; dirStateCommit: string; snapshot: string; count?: number };
 /** The directory of names after the last certified batch: its root, and the account whose state that is (`solana_squared_node::names`). */
 export type NodeNames = { account: NodeAccount | null; key_hex: string; root_hex: string; letters_chain_hex: string; letters: string; names: number; private: boolean; studio_hex: string; doors_hex: string; v2?: NodeNamesV2 | null };
 export type NameV2Op = { op: "register"; record: string; signature: string; attestation: string | null };
