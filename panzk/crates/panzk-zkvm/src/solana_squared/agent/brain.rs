@@ -9,7 +9,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use dsig_binfield::Destination;
+use dsig_binfield::{BinZkProfile, Destination};
+use dsig_slab::rv_cfg::{RvCfgShape, RvCfgVerifyingKey};
 use dsig_binfield::pcs::BinTarget;
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitTransparentProof, prove_slab_circuit_transparent, verify_slab_circuit_transparent};
@@ -39,9 +40,15 @@ pub struct Shown {
     pub proof: Vec<u8>,
 }
 
-/// A brain, by its circuit (`SLBC`) and the order in which a keeper computes the circuit's words (`SLRN`).
+enum Engine {
+    Words(LoadedSlabCircuit),
+    Rv64 { vk: RvCfgVerifyingKey, shape: RvCfgShape, outputs: usize },
+}
+
+/// The two registered parts are SLBC/SLRN or RVCFGK01/SSQBRV01. Both
+/// use the same prompt, thought decoder, and the same external spend rules.
 pub struct Brain {
-    circuit: LoadedSlabCircuit,
+    engine: Engine,
     slbc: Vec<u8>,
     slrn: Vec<u8>,
     key: Digest,
@@ -190,12 +197,15 @@ impl Brain {
         if slbc.len() > MOST_BRAIN || slrn.len() > MOST_BRAIN {
             return Err("a brain larger than a receiver takes".into());
         }
+        if slbc.starts_with(b"RVCFGK01") {
+            return Self::load_rv64(slbc, slrn);
+        }
         let circuit = LoadedSlabCircuit::from_slbc_bytes(&slbc).map_err(|e| format!("a brain's circuit: {e:?}"))?;
         if circuit.pub_io_len() != GIVEN + GIVES {
             return Err("a circuit that is no brain: its public words are not a prompt's and a thought's".into());
         }
         let key = digest50(b"solana-squared.agent-brain/v2", &[circuit.digest50(), &slrn]);
-        Ok(Brain { circuit, slbc, slrn, key })
+        Ok(Brain { engine: Engine::Words(circuit), slbc, slrn, key })
     }
 
     /// The network that reads letters. A letter for it is a `1`, the lamports that it asks for, and its text ([`letter`]).
@@ -217,8 +227,9 @@ impl Brain {
     }
 
     fn run(&self, given: &[u64]) -> Result<(Vec<u64>, Vec<u64>), String> {
-        let w = self.circuit.run(&self.slrn, given).map_err(|e| format!("a brain's run: {e:?}"))?;
-        let public = self.circuit.pub_io_words().iter().map(|i| w[*i]).collect();
+        let Engine::Words(circuit) = &self.engine else { return Err("an RV64 keeper must supply rv-cfg-wit via prove_rv64".into()) };
+        let w = circuit.run(&self.slrn, given).map_err(|e| format!("a brain's run: {e:?}"))?;
+        let public = circuit.pub_io_words().iter().map(|i| w[*i]).collect();
         Ok((w, public))
     }
 
@@ -231,7 +242,8 @@ impl Brain {
         let (w, public) = self.run(given)?;
         // Nothing here is hidden, and the proof is the same whoever makes it.
         let mut rng = XofRng::from_seed(*blake3::hash(&public.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()).as_bytes());
-        let proof = prove_slab_circuit_transparent(&self.circuit, &public, &w, CONTEXT, TARGET, Destination::Offchain, &mut rng).map_err(|e| format!("a brain's proof: {e:?}"))?;
+        let Engine::Words(circuit) = &self.engine else { return Err("expected a word brain".into()) };
+        let proof = prove_slab_circuit_transparent(circuit, &public, &w, CONTEXT, TARGET, Destination::Offchain, &mut rng).map_err(|e| format!("a brain's proof: {e:?}"))?;
         Ok(Shown { words: public[GIVEN..].to_vec(), proof: proof.to_bytes() })
     }
 
@@ -239,9 +251,20 @@ impl Brain {
         if given.len() != GIVEN || shown.words.len() != GIVES {
             return Err("not the words of a prompt and a thought".into());
         }
+        let circuit = match &self.engine {
+            Engine::Words(circuit) => circuit,
+            Engine::Rv64 { vk, shape, outputs } => {
+                if shown.words[*outputs..].iter().any(|&w| w != 0) {
+                    return Err("nonzero thought padding".into());
+                }
+                let prompt = rv_bytes(given);
+                return vk.verify_bound(&rv_bytes(&shown.words[..*outputs]), shape, BinZkProfile::Standard128,
+                    (&prompt, prompt.len()), &shown.proof).map_err(|e| format!("RV64 thought: {e:?}"));
+            }
+        };
         let proof = SlabCircuitTransparentProof::from_bytes(&shown.proof).ok_or("not a proof")?;
         let public = [given, &shown.words].concat();
-        verify_slab_circuit_transparent(&self.circuit, &public, CONTEXT, TARGET, Destination::Offchain, &proof).map_err(|e| format!("not what the brain gives: {e:?}"))
+        verify_slab_circuit_transparent(circuit, &public, CONTEXT, TARGET, Destination::Offchain, &proof).map_err(|e| format!("not what the brain gives: {e:?}"))
     }
 }
 
@@ -255,4 +278,88 @@ pub fn letter(lamports: u64, text: &str) -> Vec<u64> {
     }));
     w.truncate(WORDS);
     w
+}
+
+fn rv_bytes(words: &[u64]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+impl Brain {
+    /// Register the key and Mosaic metadata produced by rv-cfg-key on a reviewed ELF.
+    /// The public room is a power of two per region, one for RAM, and a 4 KiB
+    /// stack. The guest emits exactly `outputs` little-endian words of the thought.
+    pub fn rv64(key: Vec<u8>, mosaic: &[u8], lanes: &[usize], memory: usize, outputs: usize) -> Result<Self, String> {
+        if !(1..=GIVES).contains(&outputs) || lanes.len() > 4096 || mosaic.len() > MOST_BRAIN {
+            return Err("invalid RV64 brain dimensions".into());
+        }
+        let mut policy = b"SSQBRV01".to_vec();
+        policy.push(outputs as u8);
+        policy.extend((lanes.len() as u32).to_le_bytes());
+        for &n in std::iter::once(&memory).chain(lanes) {
+            if !n.is_power_of_two() || n > 4096 {
+                return Err("invalid RV64 room".into());
+            }
+            policy.push(n.trailing_zeros() as u8);
+        }
+        policy.extend(mosaic);
+        Self::load(key, policy)
+    }
+
+    fn load_rv64(slbc: Vec<u8>, slrn: Vec<u8>) -> Result<Self, String> {
+        let bad = "invalid RV64 brain policy";
+        let b = slrn.strip_prefix(b"SSQBRV01").ok_or(bad)?;
+        let outputs = usize::from(*b.first().ok_or(bad)?);
+        let count = u32::from_le_bytes(b.get(1..5).ok_or(bad)?.try_into().unwrap()) as usize;
+        if !(1..=GIVES).contains(&outputs) || !(1..=4096).contains(&count) {
+            return Err(bad.into());
+        }
+        let logs = b.get(5..6 + count).ok_or(bad)?;
+        if logs.iter().any(|&x| x > 12) {
+            return Err(bad.into());
+        }
+        let vk = RvCfgVerifyingKey::from_bytes(&slbc, &b[6 + count..]).map_err(|e| format!("RV64 brain key: {e:?}"))?;
+        let lanes: Vec<usize> = logs[1..].iter().map(|x| 1usize << x).collect();
+        if vk.region_count() != count || lanes.iter().sum::<usize>() > 4096 {
+            return Err(bad.into());
+        }
+        let shape = RvCfgShape {
+            lanes,
+            memory: 1 << logs[0],
+            input: (GIVEN * 8).next_power_of_two(),
+            pages: vk.pages((0x7ff00000 - 4096..0x7ff00000).step_by(8)).map_err(|e| format!("RV64 stack: {e:?}"))?,
+        };
+        let key = digest50(b"solana-squared.agent-rvcfg/v1", &[&vk.vk_digest(), &slrn]);
+        Ok(Self { engine: Engine::Rv64 { vk, shape, outputs }, slbc, slrn, key })
+    }
+
+    /// Run rv-cfg-wit locally on the exact little-endian prompt returned by
+    /// `Agent::rv64_prompt`. Only the returned `Shown` goes on the wire.
+    pub fn prove_rv64(&self, prompt: &[u8], witness: &[u8]) -> Result<Shown, String> {
+        let Engine::Rv64 { vk, shape, outputs } = &self.engine else { return Err("not an RV64 brain".into()) };
+        if prompt.len() != 8 * GIVEN {
+            return Err("wrong prompt length".into());
+        }
+        let mut rng = XofRng::from_os().map_err(|e| format!("RV64 entropy: {e:?}"))?;
+        let (out, proof) = vk.prove_bound(witness, shape, BinZkProfile::Standard128, (prompt, prompt.len()), &mut rng)
+            .map_err(|e| format!("RV64 brain proof: {e:?}"))?;
+        if out.len() != 8 * outputs {
+            return Err("wrong RV64 thought length".into());
+        }
+        let mut words: Vec<_> = out.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        words.resize(GIVES, 0);
+        Ok(Shown { words, proof })
+    }
+}
+
+impl Agent {
+    /// The input of a keeper's guest, derived again by every receiver in `Agent::episode`.
+    pub fn rv64_prompt(&self, terms: &super::Terms, me: &super::Key, slot: u64, host: &super::Host) -> Result<Vec<u8>, String> {
+        let super::Mind::Vk(key) = &self.mind else { return Err("a reflex".into()) };
+        let brain = host.brain(key).ok_or("unknown brain")?;
+        if !matches!(brain.engine, Engine::Rv64 { .. }) {
+            return Err("not an RV64 brain".into());
+        }
+        let (cut, seed) = self.ready(terms, me, slot, host)?;
+        Ok(rv_bytes(&given(self, cut, &seed)?))
+    }
 }
