@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 mod request;
 pub(crate) mod issuance;
 mod share;
+pub mod quorum_sig;
 #[cfg(test)]
 mod tests;
 
