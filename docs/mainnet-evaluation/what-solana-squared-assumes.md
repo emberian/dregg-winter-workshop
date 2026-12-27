@@ -200,7 +200,6 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.signs` | the others sign headers by the rules |
 | `SolanaLift.SolanaSquared.Whole.Grants.votes` | the others vote by the rules |
 | `SolanaLift.SolanaSquared.Whole.Producers.drawn` | the producers' blocks are chained and drawn as the rule says |
-| `SolanaLift.Vault.Settle.HeaderSays` | who certified a header without a step ledger (seven accounts and a zero execution identity), that it is of some exits; headerSays_of_checked gives the other cases |
 
 ### HONEST-WATCHER
 

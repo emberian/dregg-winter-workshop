@@ -50,7 +50,6 @@ premise never established	SolanaLift.Surface.Labels	meant: the invariant of T.al
 premise never established	SolanaLift.Surface.MemRel	meant: the relation of the machine's memory to the program's; store_input keeps it, and without spilled variables it is equality
 premise never established	SolanaLift.Transfer.Input	run: the loader serializes state and instruction into the buffer
 premise never established	SolanaLift.Vault.Affords	run: the transaction has compute units enough for the run to end
-premise never established	SolanaLift.Vault.Settle.HeaderSays	trust [HONEST-SIGNER]: who certified a header without a step ledger (seven accounts and a zero execution identity), that it is of some exits; headerSays_of_checked gives the other cases
 premise never established	SolanaLift.WalletSigns.Derives	run: a program of the record derives the key from seeds, one of the ways to have a signature (Keep.passed)
 premise never established	SolanaLift.WalletSigns.Held	meant: the invariant of an instruction on the wallet's account; Held.frame keeps it
 premise never established	SolanaLift.WalletSigns.Loader.KeepN	meant: Keep in the loader's state; the lemmas *_keeps carry it through each of the loader's instructions
