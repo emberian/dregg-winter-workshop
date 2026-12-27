@@ -78,39 +78,44 @@ theorem checkResult_ok
     cases hy
     exact ⟨ht, .inr ⟨by rw [hx]; exact fun h => hne (Option.some.inj h), reads⟩⟩
 
-/-- The deposit statement ends in one successful invoke with the two
-different account counts of the native and token forms of OP_ENQUEUE. -/
+/-- Split the final call from the work preparing its accounts and data.
+This keeps the pre-state of each invocation attached to this execution. -/
+def preparing : Stm → Stm
+  | .seq a b => .seq a (preparing b)
+  | _ => .skip
+
+def terminal : Stm → Stm
+  | .seq _ b => terminal b
+  | s => s
+
+theorem split_terminal {s : Stm} (e : s.eval S statements (n+1) d g = .ok m) :
+    ∃ pre, (preparing s).eval S statements (n+1) d g = .ok pre ∧
+      (terminal s).eval S statements (n+1) d pre = .ok m := by
+  induction s generalizing g with
+  | seq a b _ ih =>
+    change (a.eval S statements (n+1) d g).bind (b.eval S statements (n+1) d) = .ok m at e
+    obtain ⟨v, x, y⟩ := Res.bind_ok e
+    obtain ⟨pre, before, last⟩ := ih y
+    refine ⟨pre, ?_, last⟩
+    change (a.eval S statements (n+1) d g).bind ((preparing b).eval S statements (n+1) d) = .ok pre
+    rw [x]
+    exact before
+  | _ => exact ⟨g, rfl, e⟩
+
+/-- The token and native branches end in the eight and four account
+invocations respectively. Include all preparation, even the rent transfer. -/
+def Enqueued (S : Runtime) (fuel depth : Nat) (spl : Bool) (g m : GuestMem)
+    (check : Bool → GuestMem → Prop := fun _ _ => True) : Prop :=
+  ∃ pre, (preparing (deposit spl)).eval S statements fuel depth g = .ok pre ∧
+    S sysInvoke [.ofNat ixAt, .ofNat vInfos, .ofNat (if spl then 8 else 4), .ofNat signersAt, 1] pre = some (0, m) ∧ check spl pre
+
 theorem deposit_invoked (spl : Bool)
     (e : (deposit spl).eval S statements (n+1) d g = .ok m) :
-    ∃ pre, S sysInvoke [.ofNat ixAt, .ofNat vInfos, .ofNat (if spl then 8 else 4),
-      .ofNat signersAt, 1] pre = some (0, m) := by
-  unfold deposit at e
-  obtain ⟨_, -, e1⟩ := all_ok e
-  obtain ⟨_, -, e2⟩ := all_ok e1
-  obtain ⟨_, -, e3⟩ := all_ok e2
-  obtain ⟨_, -, e4⟩ := all_ok e3
-  obtain ⟨_, -, e5⟩ := all_ok e4
-  obtain ⟨_, -, e6⟩ := all_ok e5
-  obtain ⟨_, -, e7⟩ := all_ok e6
-  obtain ⟨_, -, e8⟩ := all_ok e7
-  obtain ⟨_, -, e9⟩ := all_ok e8
-  obtain ⟨_, -, e10⟩ := all_ok e9
-  obtain ⟨_, -, e11⟩ := all_ok e10
-  obtain ⟨_, -, e12⟩ := all_ok e11
-  obtain ⟨_, -, e13⟩ := all_ok e12
-  obtain ⟨u, -, e14⟩ := all_ok e13
-  change (calls (acct 5 + lit aKey) (lit (if spl then 8 else 4)) (lit vClaimBuf)
-    (lit enqueueHeaderIxLen) 3).eval S statements (n+1) d u = .ok m at e14
-  unfold calls at e14
-  obtain ⟨_, -, c1⟩ := all_ok e14
-  obtain ⟨_, -, c2⟩ := all_ok c1
-  obtain ⟨_, -, c3⟩ := all_ok c2
-  obtain ⟨_, -, c4⟩ := all_ok c3
-  obtain ⟨_, -, c5⟩ := all_ok c4
-  obtain ⟨_, -, c6⟩ := all_ok c5
-  obtain ⟨_, -, c7⟩ := all_ok c6
-  obtain ⟨pre, -, c8⟩ := all_ok c7
-  have h := Res.of_ok c8
+    Enqueued S (n+1) d spl g m := by
+  obtain ⟨pre, before, invoke⟩ := split_terminal e
+  change (Stm.sys sysInvoke [lit ixAt, lit vInfos, lit (if spl then 8 else 4), lit signersAt, 1]).eval
+    S statements (n+1) d pre = .ok m at invoke
+  have h := Res.of_ok invoke
   simp only [Option.bind_eq_some_iff] at h
   obtain ⟨vs, hv, ⟨x, v⟩, h1, h2⟩ := h
   split at h2
@@ -121,15 +126,23 @@ theorem deposit_invoked (spl : Bool)
     change some [UInt64.ofNat ixAt, .ofNat vInfos, .ofNat (if spl then 8 else 4),
       .ofNat signersAt, 1] = some vs at hv
     cases hv
-    exact ⟨pre, h1⟩
+    exact ⟨pre, before, h1, trivial⟩
   · cases h2
 
-def Deposited (S : Runtime) (m : GuestMem) : Prop :=
-  ∃ pre mid,
-    S sysInvoke [.ofNat ixAt, .ofNat vInfos, 8, .ofNat signersAt, 1] pre = some (0, mid) ∧
+/-- One contiguous execution from the venue's return to the last record.
+For a partial fill preparation of the second record starts in exactly the
+memory returned by the first enqueue. -/
+def Deposited (S : Runtime) (g m : GuestMem)
+    (check : Bool → GuestMem → Prop := fun _ _ => True) : Prop :=
+  ∃ n d saved measured seen sized ready mid,
+    (put sChange unspent).eval S statements (n+1) d g = .ok saved ∧
+    (put sActual actual).eval S statements (n+1) d saved = .ok measured ∧
+    checkAccounts.eval S statements (n+1) d measured = .ok seen ∧
+    (must 887 (le (lit tokenMinLen) (w8 reserve aLen))).eval S statements (n+1) d seen = .ok sized ∧
+    rent.eval S statements (n+1) d sized = .ok ready ∧
+    Enqueued S (n+1) d true ready mid check ∧
     (((at_ sChange).val mid = some 0 ∧ mid = m) ∨
-     ((at_ sChange).val mid ≠ some 0 ∧ ∃ changePre,
-       S sysInvoke [.ofNat ixAt, .ofNat vInfos, 4, .ofNat signersAt, 1] changePre = some (0, m)))
+     ((at_ sChange).val mid ≠ some 0 ∧ Enqueued S (n+1) d false mid m check))
 
 /-- Both subtractions were guarded, the change is bounded by the exit,
 the venue cleared the signed floor, and the returned records were checked. -/
@@ -140,7 +153,7 @@ def Swept (S : Runtime) (g m : GuestMem) : Prop :=
     unspent.val g = some change ∧ (w8 ixd cxAmount).val g = some paid ∧
     minimum.val g = some floor ∧ actual.val g = some proceeds ∧
     change.toNat ≤ paid.toNat ∧ floor.toNat ≤ proceeds.toNat ∧ 0 < proceeds.toNat) ∧
-  Recorded m ∧ Deposited S m
+  Recorded m ∧ Deposited S g m
 
 theorem sweep_ok (e : sweep.eval S statements (n+1) d g = .ok m) : Swept S g m := by
   unfold sweep at e
@@ -165,18 +178,18 @@ theorem sweep_ok (e : sweep.eval S statements (n+1) d g = .ok m) : Swept S g m :
   cases z
   rw [ha] at h
   cases h
-  obtain ⟨_, -, e6⟩ := all_ok e5
-  obtain ⟨u, -, e7⟩ := all_ok e6
+  obtain ⟨saved, save, e6⟩ := all_ok e5
+  obtain ⟨u, measure, e7⟩ := all_ok e6
   change returnFunds.eval S statements (n+1) d u = .ok m at e7
   unfold returnFunds at e7
-  obtain ⟨_, -, e8⟩ := all_ok e7
-  obtain ⟨_, -, e9⟩ := all_ok e8
-  obtain ⟨_, -, e10⟩ := all_ok e9
+  obtain ⟨seen, protection, e8⟩ := all_ok e7
+  obtain ⟨sized, sizeOk, e9⟩ := all_ok e8
+  obtain ⟨ready, rentOk, e10⟩ := all_ok e9
   obtain ⟨mid, out, e11⟩ := all_ok e10
   obtain ⟨last, back, e12⟩ := all_ok e11
-  obtain ⟨pre, invoke⟩ := deposit_invoked true out
   refine ⟨preIn, preOut, ⟨change, paid, floor, proceeds, hc, hp, hf, ha, lim, enough, positive⟩,
-    checkResult_ok e12, pre, mid, invoke, ?_⟩
+    checkResult_ok e12, n, d, saved, u, seen, sized, ready, mid, save, measure, protection, sizeOk,
+    rentOk, deposit_invoked true out, ?_⟩
   have finish := checkResult_still e12
   subst last
   rcases unless_ok back with ⟨zero, same⟩ | ⟨nonzero, ran⟩
@@ -212,7 +225,7 @@ theorem trampoline_binary_sweep {out : Assembled} (b : build = .ok out)
     · exact .inl plain
     · exact .inr ⟨mode2, sweep_ok run⟩
 
-#assert_std_axioms verifyAll_ok checkResult_still checkResult_ok deposit_invoked sweep_ok trampoline_binary_sweep
+#assert_std_axioms verifyAll_ok checkResult_still checkResult_ok split_terminal deposit_invoked sweep_ok trampoline_binary_sweep
 
 /-- The runtime publishes CPI results only into accounts and the account
 info arrays. In particular it cannot change the trampoline's five saved

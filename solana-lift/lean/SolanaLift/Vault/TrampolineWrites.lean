@@ -467,14 +467,13 @@ theorem trailer_frame (T : Tidy S) (F : Flat g) (L : Short g)
     T K.flat (by decide)).keeps last
   exact (K.widen (W' := scratch input) (by decide)).trans tail
 
-theorem between_frame (T : Tidy' S) (F : Flat g) (C : CountOK g D) (H : Short g) :
-    DynamicWrites S betweenCalls g := by
+theorem between_framed (T : Tidy' S) (F : Flat g) (C : CountOK g D) (H : Short g) :
+    Framed S (scratch input) betweenCalls g := by
   have shape : betweenCalls = setup ++ put vI 0 :: Stm.unless (eq Trampoline.count 0) rows ::
       copyN (lit vSay) (at_ vData) (at_ vLen) ::
       Stm.unless (ne (w1 ixd iTold) 1) trailer :: finalWords := by decide +kernel
   have pre := fixed_steps (a := setup) (W := side) T.tidy F (by decide +kernel)
   rw [shape]
-  apply Framed.dynamic
   refine (pre.widen (U := scratch input) (by decide)).append fun r => ?_
   have K := pre.keeps r
   refine .cons (fun e => fixed_step T.tidy K.flat (by decide) e) fun {_ _ u1} e => ?_
@@ -508,6 +507,9 @@ theorem between_frame (T : Tidy' S) (F : Flat g) (C : CountOK g D) (H : Short g)
     · exact .refl K3.flat
     · exact trailer_frame T.tidy K3.flat (H.keeps F K3) go
   exact .cons (fun h => extra h) (fun h => fixed_steps T.tidy (extra h).flat (by decide +kernel))
+
+theorem between_frame (T : Tidy' S) (F : Flat g) (C : CountOK g D) (H : Short g) :
+    DynamicWrites S betweenCalls g := (between_framed T F C H).dynamic
 
 /-! ## Returning CPI accounts
 
@@ -543,8 +545,9 @@ def publish (initial : GuestMem) (u : Update) (current : GuestMem) : Option Gues
     if u.slot < n.toNat then
       (wd initial (table + 8 * u.slot)).bind fun p =>
         (wd initial (p.toNat + aLen)).bind fun old =>
-          -- Do not let an unwalked pointer select the heap or wrap around.
+          -- Do not let an unwalked pointer select the heap, wrap around or overwrite the instruction on a later resize.
           if u.image.data.size ≤ old.toNat + growth ∧ input ≤ p.toNat ∧ p.toNat + aOwner < 2^64 ∧
+              p.toNat + aOwner + (u.payload old.toNat).length ≤ ((wd initial dataAt).getD 0).toNat ∧
               wd initial (vInfos + 56 * u.info.val) = some (p + .ofNat aKey) ∧
               initial.load .b1 (.ofNat (vMetas + 16 * u.info.val + 8)) = some 1 then
             (Vault.write (u.payload old.toNat) (.ofNat (p.toNat + aOwner)) current).bind fun next =>
@@ -867,6 +870,378 @@ theorem restore (K : LaysOut S) (q : quietSlice a = true) (F : Flat g)
     rw [same] at e
     exact ⟨n + 1, d, v, e, ih q.2 (flat v e).1 r⟩
 
+/-- Account data, even after repeated growth, ends before the instruction.
+The table of walked pointers is below the first possible write. -/
+theorem account_span (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update)) (F : Flat g)
+    (low : input ≤ D) (hi : D < 2^40) (data : wd g dataAt = some (.ofNat D))
+    {vs : List UInt64}
+    (call : Ran.runtimeOf clock rent (accountInvoke answer) sysInvoke vs g = some (0, v)) :
+    Keeps (scratch D) g v := by
+  rw [Ran.runtime_invoke] at call
+  obtain ⟨us, -, writes⟩ := Option.bind_eq_some_iff.mp call
+  obtain ⟨_, out, same⟩ := Option.map_eq_some_iff.mp writes
+  cases same
+  suffices all : ∀ {m z : GuestMem} {xs : List Update}, Flat m →
+      publishAll g xs m = some z → Keeps (scratch D) m z from all F out
+  intro m z xs
+  induction xs generalizing m with
+  | nil => intro f e; cases e; exact .refl f
+  | cons u xs ih =>
+    intro f e
+    obtain ⟨next, put, rest⟩ := Option.bind_eq_some_iff.mp e
+    unfold publish at put
+    obtain ⟨cnt, -, ok⟩ := Option.bind_eq_some_iff.mp put
+    split at ok
+    · obtain ⟨p, -, ok⟩ := Option.bind_eq_some_iff.mp ok
+      obtain ⟨old, -, ok⟩ := Option.bind_eq_some_iff.mp ok
+      split at ok
+      · rename_i fits
+        obtain ⟨mid, body, len⟩ := Option.bind_eq_some_iff.mp ok
+        have K := (write_ok f body).1
+        have H := store_keeps K.flat len
+        have left := fits.2.1
+        have right := fits.2.2.2.1
+        rw [data, Option.getD_some, lit_toNat (by omega)] at right
+        have below : walkP ≤ input := by decide
+        have info := u.info.isLt
+        have top : vInfos + 56 * maxCallAccounts ≤ input := by decide
+        have start : walkP ≤ vInfos := by decide
+        rw [lit_toNat fits.2.2.1] at K
+        rw [lit_toNat (by omega)] at H
+        refine Keeps.trans (W := scratch D) ?_ (ih H.flat rest)
+        refine (K.widen ?_).trans (H.widen ?_)
+        · intro x hx
+          cases List.mem_singleton.mp hx
+          refine ⟨(walkP, D - walkP), List.mem_singleton_self _, ?_⟩
+          simp only
+          omega
+        · intro x hx
+          cases List.mem_singleton.mp hx
+          refine ⟨(walkP, D - walkP), List.mem_singleton_self _, ?_⟩
+          simp only [size]
+          omega
+      · cases ok
+    · cases ok
+
+theorem mode_at {g₀ : GuestMem} (F : Flat g₀) (start : Began g₀ g c A L D l)
+    (K : Keeps (scratch D) g m) :
+    Trampoline.mode.val m = g₀.load .b1 (.ofNat (D + iTold)) := by
+  have hi := start.walked.high
+  have lo := start.walked.low
+  have data := (K.wd start.flat (p := dataAt) (by decide)
+    (fun w hw => by cases List.mem_singleton.mp hw; exact .inl (by decide : dataAt + 8 ≤ walkP))).trans start.walked.data
+  rw [Trampoline.mode, w1, ixd, ld_at data, ofNat_off _ (by decide), K.load start.flat, start.kept.load F]
+  · rw [lit_toNat (by have : iTold = 545 := rfl; omega)]
+    intro a ha
+    cases List.mem_singleton.mp ha
+    exact .inr (Nat.le_trans (by decide : heap + 1200 ≤ input) (by omega))
+  · rw [lit_toNat (by have : iTold = 545 := rfl; omega)]
+    intro a ha
+    cases List.mem_singleton.mp ha
+    have below : walkP ≤ input := by decide
+    exact .inr (show walkP + (D - walkP) ≤ D + iTold by omega)
+
+theorem extend_scratch (lo : input ≤ D) (K : Keeps (scratch input) g m) : Keeps (scratch D) g m := by
+  apply K.widen
+  intro x hx
+  cases List.mem_singleton.mp hx
+  exact ⟨_, List.mem_singleton_self _, Nat.le_refl _, Nat.add_le_add_left (Nat.sub_le_sub_right lo _) _⟩
+
+/-- Count the output account from the actual mode byte and the checked
+account equation. Even an empty venue list would have seven extra slots. -/
+theorem sweep_slots {g₀ : GuestMem} (F : Flat g₀) (start : Began g₀ g c A L D l)
+    (T : Tidy' S) (r : Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m)
+    (mode2 : g₀.load .b1 (.ofNat (D + iTold)) = some 2) :
+    Trampoline.before + 1 < c := by
+  rw [claim_text.1, show beforeClaim = checks ++ auth from (List.take_append_drop _ _).symm,
+    List.append_assoc] at r
+  obtain ⟨u, pre, rest⟩ := Runs.cut r
+  have K := (fixed_steps (a := checks) (W := scratch input) T.tidy start.flat (by decide +kernel)).keeps pre
+  obtain ⟨-, -, ct, -, -⟩ := checked T.tidy start.flat start.walked pre
+  have modeRead := (mode_at F start (extend_scratch ct.lo K)).trans mode2
+  obtain ⟨x, hx, small⟩ := ct.count
+  have shape : auth = must 876 (eq (at_ countAt)
+      (Trampoline.count + lit Trampoline.before + sweeping * 7)) :: auth.drop 1 := by decide +kernel
+  rw [shape, List.cons_append] at rest
+  obtain ⟨_, _, _, one, -⟩ := rest.cons
+  obtain ⟨_, hcount, rhs⟩ := eq_held (must_ok one).1
+  rw [at_val, K.wd start.flat (by decide) (by decide), start.walked.count] at hcount
+  cases hcount
+  have size : UInt64.ofNat c = x + 7 + 7 := by
+    have val : (Trampoline.count + lit Trampoline.before + sweeping * 7).val u = some (x + 7 + 7) := by
+      change (E.bin .add (.bin .add Trampoline.count (lit Trampoline.before)) (.bin .mul (.bin .rsh Trampoline.mode 1) 7)).val u = _
+      rw [E.bin_val (by decide), E.bin_val (by decide), E.bin_val (by decide), E.bin_val (by decide), modeRead, hx]
+      rfl
+    exact Option.some.inj (rhs.symm.trans val)
+  have countEq := congrArg UInt64.toNat size
+  have few := start.walked.few
+  rw [lit_toNat (by omega), UInt64.toNat_add, UInt64.toNat_add, show (7 : UInt64).toNat = 7 from rfl] at countEq
+  change 7 + 1 < c
+  omega
+
+theorem account_copy (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update))
+    (a b n : UInt64) (u : GuestMem) (z : UInt64) (v : GuestMem) (F : Flat u)
+    (h : Ran.runtimeOf clock rent (accountInvoke answer) sysMemcpy [a, b, n] u = some (z, v)) :
+    bytesAt v a n.toNat = bytesAt u b n.toNat := by
+  replace h := (Ran.runtime_some (by decide) h).2
+  rw [Ran.plain_copy, Ran.doCopy] at h
+  split at h
+  · have e := (write_ok F (Ran.wrote h).2).2
+    rwa [bytesAt_length] at e
+  · cases h
+
+theorem account_layout (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update)) :
+    LaysOut (Ran.runtimeOf clock rent (accountInvoke answer)) := by
+  intro name vs g r g' F h
+  by_cases inv : name = sysInvoke
+  · subst name
+    rw [Ran.runtime_invoke] at h
+    obtain ⟨_, -, writes⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨_, out, same⟩ := Option.map_eq_some_iff.mp writes
+    cases same
+    exact (publish_all_stable F out).1
+  have run := (Ran.runtime_some inv h).2
+  have T : Tidy' (Ran.runtimeOf clock rent (accountInvoke answer)) := Ran.runtime_tidy
+  cases ho : outArgs name with
+  | some l => exact (T.tidy _ _ _ _ _ _ F ho h).flat
+  | none =>
+    unfold Ran.plain at run
+    split at run <;> first | subst name; cases ho | skip
+    split at run <;> first | subst name; cases ho | skip
+    split at run <;> first | subst name; cases ho | skip
+    split at run <;> first | subst name; cases ho | skip
+    split at run <;> first | subst name; cases ho | skip
+    split at run
+    · subst name
+      match vs, run with
+      | [a, b, n], _ => exact (T.moves _ _ _ _ _ _ _ (.inr rfl) F h).flat
+      | [], q | [_], q | [_, _], q | _ :: _ :: _ :: _ :: _, q => cases q
+    split at run
+    · subst name
+      match vs, run with
+      | [a, b, n], _ => exact (T.slides _ _ _ _ _ _ F h).flat
+      | [], q | [_], q | [_, _], q | _ :: _ :: _ :: _ :: _, q => cases q
+    split at run
+    · subst name
+      match vs, run with
+      | [a, b, n], _ => exact (T.moves _ _ _ _ _ _ _ (.inl rfl) F h).flat
+      | [], q | [_], q | [_, _], q | _ :: _ :: _ :: _ :: _, q => cases q
+    split at run <;> first | subst name; cases ho | skip
+    split at run
+    · subst name
+      match vs, run with
+      | [a, b, n], _ => exact (T.points _ _ _ _ _ _ F h).flat
+      | [], q | [_], q | [_, _], q | _ :: _ :: _ :: _ :: _, q => cases q
+    split at run
+    · subst name; cases ho
+    · cases run
+
+#assert_std_axioms account_copy account_layout
+
+/-- Preserve all instruction bytes, including the order's suffix, together
+with the words selecting those bytes. This covers both enqueue returns. -/
+def OriginalInstruction (g₀ m : GuestMem) (D l : Nat) : Prop :=
+  wd m dataAt = some (.ofNat D) ∧ wd m lenAt = some (.ofNat l) ∧
+  ∀ (a : UInt64) (w : MemWidth), D ≤ a.toNat → m.load w a = g₀.load w a
+
+theorem original_instruction {g₀ : GuestMem} (F : Flat g₀) (start : Began g₀ g c A L D l)
+    (K : Keeps (scratch D) g m) : OriginalInstruction g₀ m D l := by
+  have lo := start.walked.low
+  have below : walkP ≤ input := by decide
+  refine ⟨(K.wd start.flat (by decide) (fun a ha => by cases List.mem_singleton.mp ha; exact .inl (by decide : dataAt + 8 ≤ walkP))).trans start.walked.data,
+    (K.wd start.flat (by decide) (fun a ha => by cases List.mem_singleton.mp ha; exact .inl (by decide : lenAt + 8 ≤ walkP))).trans start.walked.long, ?_⟩
+  intro a w high
+  refine (K.load start.flat (a := a) (w := w) ?_).trans (start.kept.load F ?_)
+  · intro x hx
+    cases List.mem_singleton.mp hx
+    exact .inr (show walkP + (D - walkP) ≤ a.toNat by omega)
+  · intro x hx
+    cases List.mem_singleton.mp hx
+    exact .inr (Nat.le_trans (by decide : heap + 1200 ≤ input) (by omega))
+
+def withinInput : Stm → Bool
+  | .seq a b => withinInput a && withinInput b
+  | .unless _ b => withinInput b
+  | .sys name args => name == sysInvoke || fixed (scratch input) (.sys name args)
+  | s => fixed (scratch input) s
+
+theorem sweep_frame (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update)) (F : Flat g)
+    (lo : input ≤ D) (hi : D < 2^40) (data : wd g dataAt = some (.ofNat D))
+    (h : withinInput s = true)
+    (e : s.eval (Ran.runtimeOf clock rent (accountInvoke answer)) Trampoline.statements (n+1) d g = .ok m) :
+    Keeps (scratch D) g m := by
+  induction s generalizing g m with
+  | seq a b ha hb =>
+    obtain ⟨u, x, y⟩ := Res.bind_ok (show (a.eval (Ran.runtimeOf clock rent (accountInvoke answer))
+        Trampoline.statements (n+1) d g).bind (b.eval (Ran.runtimeOf clock rent (accountInvoke answer))
+        Trampoline.statements (n+1) d) = .ok m from e)
+    simp only [withinInput, Bool.and_eq_true] at h
+    have K := ha F data h.1 x
+    have same := (K.wd F (p := dataAt) (by decide)
+      (fun w hw => by cases List.mem_singleton.mp hw; exact .inl (by decide : dataAt + 8 ≤ walkP))).trans data
+    exact K.trans (hb K.flat same h.2 y)
+  | «unless» t b ih =>
+    rcases unless_ok e with ⟨-, rfl⟩ | ⟨-, run⟩
+    · exact .refl F
+    exact ih F data h run
+  | sys name args =>
+    simp only [withinInput, Bool.or_eq_true, beq_iff_eq] at h
+    rcases h with rfl | small
+    · have a := Res.of_ok e
+      simp only [Option.bind_eq_some_iff] at a
+      obtain ⟨vs, _, ⟨x, v⟩, hv, z⟩ := a
+      split at z
+      · cases z
+        rename_i zero
+        dsimp only at zero
+        subst x
+        exact account_span clock rent answer F lo hi data hv
+      · cases z
+    exact extend_scratch lo (fixed_step Ran.runtime_tidy.tidy F small e)
+  | _ => exact extend_scratch lo (fixed_step Ran.runtime_tidy.tidy F h e)
+
+#assert_std_axioms original_instruction sweep_frame
+
+/-- What the runtime actually sees at the enqueue call. The amount word
+is compared with the measurement surviving in the final memory. -/
+def EnqueueHeader (final : GuestMem) (spl : Bool) (pre : GuestMem) : Prop :=
+  pre.load .b1 (.ofNat vClaimBuf) = some 2 ∧
+  wd pre (vClaimBuf + 33) = wd final (if spl then sActual else sChange) ∧
+  TargetsAccount (table + 40) pre ∧
+  wd pre (ixAt + 24) = some (.ofNat vClaimBuf) ∧
+  wd pre (ixAt + 32) = some (.ofNat Clean.enqueueHeaderIxLen)
+
+theorem prepare_next {a b : Stm}
+    (e : (preparing (.seq a b)).eval S Trampoline.statements (n+1) d g = .ok m) :
+    ∃ v, a.eval S Trampoline.statements (n+1) d g = .ok v ∧
+      (preparing b).eval S Trampoline.statements (n+1) d v = .ok m := Res.bind_ok e
+
+/-- The remainder of the header and the CPI buffers leave the tag and
+eight amount bytes alone. -/
+def headerSpace := [(0, vClaimBuf), (vClaimBuf + 1, 32), (vClaimBuf + 41, sInput - (vClaimBuf + 41))]
+
+theorem amount_at_invoke (T : Tidy S) (I : InvocationFrame S) (F : Flat g)
+    {spl : Bool} (e : (preparing (deposit spl)).eval S Trampoline.statements (n+1) d g = .ok m) :
+    m.load .b1 (.ofNat vClaimBuf) = some 2 ∧
+    wd m (vClaimBuf + 33) = wd m (if spl then sActual else sChange) := by
+  obtain ⟨u, fund, rest⟩ := prepare_next e
+  obtain ⟨v, clear, rest⟩ := prepare_next rest
+  obtain ⟨w, tag, rest⟩ := prepare_next rest
+  obtain ⟨y, amount, rest⟩ := prepare_next rest
+  have Fu := (stable_words T I F (by cases spl <;> decide +kernel) fund).1
+  have Fv := (below_stable T Fu (by decide +kernel) clear).1
+  have store : v.store .b1 (.ofNat vClaimBuf) 2 = some w := Res.of_ok tag
+  have Fw := (store_keeps Fv store).flat
+  obtain ⟨p, read, written, K⟩ := put_ok Fw amount
+  have H := fixed_step (W := headerSpace) T K.flat (by cases spl <;> decide +kernel) rest
+  constructor
+  · rw [H.load K.flat (by decide), K.load Fw (by decide), store_load_low Fv store]
+    decide +kernel
+  · rw [at_val] at read
+    rw [H.wd K.flat (by decide) (by decide), H.wd K.flat (by cases spl <;> decide) (by cases spl <;> decide),
+      K.wd Fw (p := if spl then sActual else sChange) (by cases spl <;> decide) (by cases spl <;> decide), read]
+    exact written
+
+/-- The pointer and length are read from the populated SolInstruction. -/
+theorem enqueue_data (T : Tidy S) (I : InvocationFrame S) (F : Flat g)
+    {spl : Bool} (e : (preparing (deposit spl)).eval S Trampoline.statements (n+1) d g = .ok m) :
+    TargetsAccount (table + 40) m ∧
+    wd m (ixAt + 24) = some (.ofNat vClaimBuf) ∧
+    wd m (ixAt + 32) = some (.ofNat Clean.enqueueHeaderIxLen) := by
+  let row := (preparing (deposit spl)).flat
+  have r : Runs S Trampoline.statements row g m := run_flat e
+  have shape : row = row.take (row.length - 8) ++ [
+      put ixAt (acct 5 + lit aKey), put (ixAt + 8) (lit vMetas), put (ixAt + 16) (lit (if spl then 8 else 4)),
+      put (ixAt + 24) (lit vClaimBuf), put (ixAt + 32) (lit Clean.enqueueHeaderIxLen),
+      put signersAt (lit slices), put (signersAt + 8) (lit 4), .skip] := by
+    unfold row
+    cases spl <;> decide +kernel
+  rw [shape] at r
+  obtain ⟨u, front, r⟩ := Runs.cut r
+  have flatFront : ∀ {a : List Stm} {g m : GuestMem},
+      a.all protectedWords = true → Flat g → Runs S Trampoline.statements a g m → Flat m := by
+    intro a b z h f go
+    induction a generalizing b with
+    | nil => cases go; exact f
+    | cons s t ih =>
+      obtain ⟨_, _, _, step, rest⟩ := go.cons
+      rw [List.all_cons, Bool.and_eq_true] at h
+      exact ih h.2 (stable_words T I f h.1 step).1 rest
+  have Fu := flatFront (by unfold row; cases spl <;> decide +kernel) F front
+  obtain ⟨_, _, _, main, r⟩ := r.cons
+  obtain ⟨_, _, _, metas, r⟩ := r.cons
+  obtain ⟨_, _, _, width, r⟩ := r.cons
+  obtain ⟨_, _, _, e1, r⟩ := r.cons
+  obtain ⟨_, _, _, e2, r⟩ := r.cons
+  obtain ⟨_, _, _, e3, r⟩ := r.cons
+  obtain ⟨_, _, _, e4, r⟩ := r.cons
+  obtain ⟨_, _, _, e5, r⟩ := r.cons
+  cases r
+  obtain ⟨_, addr, dest, K0⟩ := put_word (by decide) Fu main
+  obtain ⟨a, _, slot, key, rfl⟩ := E.bin_some addr
+  cases key
+  change (at_ (table + 40)).val u = some a at slot
+  rw [at_val] at slot
+  obtain ⟨_, -, -, Ka⟩ := put_word (by decide) K0.flat metas
+  obtain ⟨_, -, -, Kb⟩ := put_word (by decide) Ka.flat width
+  obtain ⟨_, h1, w1, K1⟩ := put_word (by decide) Kb.flat e1
+  obtain ⟨_, h2, w2, K2⟩ := put_word (by decide) K1.flat e2
+  obtain ⟨_, -, -, K3⟩ := put_word (by decide) K2.flat e3
+  obtain ⟨_, -, -, K4⟩ := put_word (by decide) K3.flat e4
+  cases e5
+  refine ⟨⟨a, ?_, ?_⟩, ?_, ?_⟩
+  · rw [K4.wd K3.flat (by decide) (by decide), K3.wd K2.flat (by decide) (by decide),
+      K2.wd K1.flat (by decide) (by decide), K1.wd Kb.flat (by decide) (by decide),
+      Kb.wd Ka.flat (by decide) (by decide), Ka.wd K0.flat (by decide) (by decide),
+      K0.wd Fu (by decide) (by decide), slot]
+  · rw [K4.wd K3.flat (by decide) (by decide), K3.wd K2.flat (by decide) (by decide),
+      K2.wd K1.flat (by decide) (by decide), K1.wd Kb.flat (by decide) (by decide),
+      Kb.wd Ka.flat (by decide) (by decide), Ka.wd K0.flat (by decide) (by decide)]
+    exact dest
+  · rw [K4.wd K3.flat (by decide) (by decide), K3.wd K2.flat (by decide) (by decide),
+      K2.wd K1.flat (by decide) (by decide), w1]
+    exact h1.symm
+  · rw [K4.wd K3.flat (by decide) (by decide), K3.wd K2.flat (by decide) (by decide), w2]
+    exact h2.symm
+
+theorem sent_header (T : Tidy S) (I : InvocationFrame S) (F : Flat g)
+    {spl : Bool} (h : Enqueued S (n+1) d spl g m) :
+    Stable g m ∧ Enqueued S (n+1) d spl g m (EnqueueHeader m) := by
+  obtain ⟨pre, prep, invoke, -⟩ := h
+  obtain ⟨Fu, a1, a2, a3, a4, a5⟩ := stable_words T I F (by cases spl <;> decide +kernel) prep
+  obtain ⟨Fm, b1, b2, b3, b4, b5⟩ := I _ _ _ Fu invoke
+  obtain ⟨tag, amount⟩ := amount_at_invoke T I F prep
+  refine ⟨⟨Fm, b1.trans a1, b2.trans a2, b3.trans a3, b4.trans a4, b5.trans a5⟩,
+    pre, prep, invoke, tag, amount.trans ?_, enqueue_data T I F prep⟩
+  cases spl
+  · exact b3.symm
+  · exact b4.symm
+
+/-- The first operation sends the proceeds. A nonzero remainder sends the
+change in the same execution. Both amounts match the final measurements. -/
+theorem sent_amounts (T : Tidy S) (I : InvocationFrame S) (F : Flat g)
+    (h : Deposited S g m) : Deposited S g m (EnqueueHeader m) := by
+  obtain ⟨k, depth, saved, measured, seen, sized, ready, mid, save, measure, protection, sizeOk,
+    rentOk, first, second⟩ := h
+  have Fs := (put_word (by decide) F save).choose_spec.2.2.flat
+  have Fa := (put_word (by decide) Fs measure).choose_spec.2.2.flat
+  have Fc := (stable_words T I Fa (by decide +kernel) protection).1
+  have Fz := (stable_words T I Fc (by decide +kernel) sizeOk).1
+  have Fr := (stable_words T I Fz (by decide +kernel) rentOk).1
+  obtain ⟨stable, paid⟩ := sent_header T I Fr first
+  refine ⟨k, depth, saved, measured, seen, sized, ready, mid, save, measure, protection, sizeOk, rentOk, ?_⟩
+  rcases second with ⟨hz, rfl⟩ | ⟨hn, back⟩
+  · exact ⟨paid, .inl ⟨hz, rfl⟩⟩
+  obtain ⟨⟨-, -, -, -, same, -⟩, done⟩ := sent_header T I stable.1 back
+  obtain ⟨pre, prep, invoke, tag, amount, data⟩ := paid
+  exact ⟨⟨pre, prep, invoke, tag, amount.trans same.symm, data⟩, .inr ⟨hn, done⟩⟩
+
+#assert_std_axioms prepare_next amount_at_invoke enqueue_data sent_header sent_amounts
+
 end Writes
 
 open Writes
@@ -942,6 +1317,77 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
     ⟨Kg.flat, w, Kg⟩, many, len, before_claim T.tidy Kg.flat, r1, t1, key1,
     read1, bytes1, input_claim Kg w len claim, i1, between_frame T frame2.flat ct2 len2,
     len2, r2, t2, key2, read2, bytes2, i2⟩
+
+/-- From the mode byte in the *original instruction* to both final records.
+There is no premise about the output account address, the mode remaining
+unchanged at the venue, or agreement between the callee and a quote.
+The runtime returns account images and cannot write instruction bytes. -/
+theorem trampoline_partial_fill_conserves_and_reenqueues
+    (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update))
+    {out : Assembled} (b : Trampoline.build = .ok out)
+    {h : SyscallHandler} (hS : Answers h (Ran.runtimeOf clock rent (accountInvoke answer)))
+    {vm v : VmState} (V : Entry vm) (F : Flat vm.mem)
+    {k : Nat} (e : Accepts out.prog h k vm v) :
+    let S := Ran.runtimeOf clock rent (accountInvoke answer)
+    Clean.statements.all Clean.outsideOnly = true ∧
+    ∃ n g c A L D l pre paid target args returned,
+      Began vm.mem g c A L D l ∧
+      ClaimInput vm.mem pre D ∧ OriginalTarget g pre 5 (A 5) ∧
+      S sysInvoke [.ofNat ixAt, .ofNat vInfos, 5, .ofNat signersAt, 1] pre = some (0, paid) ∧
+      Runs (S.only fun _ => false) Trampoline.statements betweenCalls paid target ∧
+      OriginalTarget g target 6 (A 6) ∧ S sysInvoke (.ofNat ixAt :: args) target = some (0, returned) ∧
+      Trampoline.afterTarget.eval S Trampoline.statements (n+1) 0 returned = .ok v.mem ∧
+      (vm.mem.load .b1 (.ofNat (D + iTold)) = some 2 →
+        OriginalInstruction vm.mem returned D l ∧ OriginalInstruction vm.mem v.mem D l ∧
+        Trampoline.Swept S returned v.mem ∧ Deposited S returned v.mem (EnqueueHeader v.mem) ∧
+        wd v.mem sActual = Trampoline.actual.val returned ∧
+        wd v.mem sChange = Trampoline.unspent.val returned ∧
+        wd v.mem sSeq = wd returned sSeq ∧ wd v.mem sInput = wd returned sInput ∧
+        wd v.mem sOutput = wd returned sOutput) := by
+  let S := Ran.runtimeOf clock rent (accountInvoke answer)
+  have K : LaysOut S := account_layout clock rent answer
+  have cp := account_copy clock rent answer
+  have T : Tidy' S := Ran.runtime_tidy
+  have frame : AccountReturn S := account_return clock rent answer
+  obtain ⟨n, _, g, c, A, L, D, l, pre, paid, target, args, returned, -, -, -, tailRun, swept,
+    start, -, -, -, r1, -, key1, -, -, claim, i1, -, -, r2, -, key2, -, -, i2⟩ :=
+    trampoline_accepted_claims_first b hS V F K T cp frame e
+  refine ⟨Clean.clean_only_system_or_token_cpi, n, g, c, A, L, D, l, pre, paid, target,
+    args, returned, start, claim, key1, i1, r2, key2, i2, tailRun, ?_⟩
+  intro mode2
+  have real1 := restore K (by decide +kernel) start.flat r1
+  have slots := sweep_slots F start T real1 mode2
+  obtain ⟨-, -, ct, -, f, k1⟩ := first_bounds T start.flat start.walked real1
+  obtain ⟨k2, ct2, len2⟩ := first_return T start.flat start.walked frame real1 i1
+  have real2 := restore K (by decide +kernel) k2.flat r2
+  have k3 := (between_framed T k2.flat ct2 len2).keeps real2
+  have ct3 := ct2.scratch k2.flat k3
+  have k12 := (extend_scratch ct.lo k1).trans (account_span clock rent answer f ct.lo ct.hi ct.data i1)
+  have k34 := (extend_scratch ct.lo k3).trans (account_span clock rent answer k3.flat ct3.lo ct3.hi ct3.data i2)
+  have kept := k12.trans k34
+  have eq2 := (mode_at F start kept).trans mode2
+  rcases unless_ok (t := ne Trampoline.mode 2) (s := Trampoline.sweep) tailRun with ⟨skip, -⟩ | ⟨go, run⟩
+  · obtain ⟨_, _, h1, h2, diff⟩ := ne_held skip
+    rw [eq2] at h1
+    cases h1
+    cases h2
+    exact (diff rfl).elim
+  · have w := start.walked
+    have whereOut := (kept.wd start.flat (p := table + 8 * (Trampoline.before + 1)) (by decide)
+      (fun x hx => by cases List.mem_singleton.mp hx; exact .inl (by decide : table + 8 * (Trampoline.before + 1) + 8 ≤ walkP))).trans (w.walk.table _ slots)
+    have lo := w.walk.low _ slots
+    have hi := w.walk.top _ slots
+    have high := w.high
+    have src := original_instruction F start kept
+    have final := sweep_frame clock rent answer kept.flat ct.lo ct.hi src.1 (by decide +kernel) run
+    exact ⟨src, original_instruction F start (kept.trans final), swept go,
+      sent_amounts T.tidy (account_invocation_frame clock rent answer) kept.flat (swept go).2.2.2.2,
+      (account_measured_records clock rent answer kept.flat whereOut (by omega) (by omega) run).2⟩
+
+#assert_std_axioms trampoline_partial_fill_conserves_and_reenqueues
+
+#assert_std_axioms account_span mode_at extend_scratch sweep_slots between_framed
 
 #assert_std_axioms before_claim checked first_bounds one_row row_loop trailer_frame between_frame
   publish_keeps publish_all_keeps account_return publish_stable publish_all_stable
