@@ -119,7 +119,7 @@ theorem restrict_reads (r : Row) (t : OpTx) : readsSame r (restrictTx r t) t := 
   · simp [mergedProof, msg, proofAt]
   · simp [mergedProof, msg, proofAt]
 
-private theorem replay_accept (r : Row) (x0 : Nat → GF2_64) (claims : List (Claim E))
+theorem replay_accept (r : Row) (x0 : Nat → GF2_64) (claims : List (Claim E))
     (a b : OpTx) (h : readsSame r a b) :
     iopAccepts r x0 claims a = iopAccepts r x0 claims b := by
   obtain ⟨_, coins, objs, lanes, sc, terms, fin, nonce⟩ := h
@@ -166,7 +166,7 @@ def residual (St : StateFn) : Prop :=
     ((¬ ∃ t e, Replay r route A p pinv t e) ∨
       ∃ t e, Replay r route A p pinv t e ∧ state t = false ∧ state (t ++ [e]) = true)
 
-private theorem flip_split (f : OpTx → Bool) (t : OpTx) (h₀ : f [] = false) (h : f t = true) :
+theorem flip_split (f : OpTx → Bool) (t : OpTx) (h₀ : f [] = false) (h : f t = true) :
     ∃ u m c v, t = u ++ (m,c) :: v ∧ f u = false ∧ f (u ++ [(m,c)]) = true := by
   induction t generalizing f with
   | nil => simp [h₀] at h
@@ -201,7 +201,7 @@ theorem fsEvent_cases (St : StateFn) (err : Nat → Frac) (hr : RbrPremises r St
         (hrep.2 u m c v hu))
   · exact .inr ⟨h, .inl rep⟩
 
-private theorem fraction_union {β : Type} (ws : List β) (hw : 0 < ws.length)
+theorem fraction_union {β : Type} (ws : List β) (hw : 0 < ws.length)
     (a b c : β → Bool) (h : ∀ w, a w → b w || c w) :
     Frac.ofDiv (ws.countP a) ws.length ≤
       Frac.ofDiv (ws.countP b) ws.length + Frac.ofDiv (ws.countP c) ws.length := by
