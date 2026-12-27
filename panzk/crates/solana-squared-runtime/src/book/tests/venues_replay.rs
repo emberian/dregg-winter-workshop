@@ -38,7 +38,7 @@ fn trade(t: &Two, v: &Transition, payer: &SigningKey, first: bool) -> MempoolAct
 /// `a` with its proof for L1, and with what is shown L1 beside it. When `check_da` is set,
 /// also proves the batch through `ProverJob::PermissionlessDaFallback` from `a.data`.
 fn proved(m: &NetworkManifest, member: &Env, a: Assembled, check_da: bool) -> (Assembled, Vec<u64>, Option<Shown>) {
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { panic!("a vault that checks proofs") };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let shown = Shown::of(member, &a.tape.claims, &a.proofs).unwrap();
     assert_eq!(shown.is_some(), a.proofs.iter().any(|p| !matches!(p, Proof::Mosaic(_))));
     let [key, book] = crate::core::vault_key(m).unwrap();

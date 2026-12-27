@@ -40,7 +40,9 @@ use solana_signer::Signer as _;
 use solana_transaction::versioned::VersionedTransaction;
 
 use crate::book::Entry;
-use crate::config::{L1ExecutionKind, NetworkManifest, load_solana_keypair};
+#[cfg(test)]
+use crate::config::L1ExecutionKind;
+use crate::config::{NetworkManifest, load_solana_keypair};
 use crate::l1_shown::{self, Shown};
 
 /// Live L1 vault state & clock observed from Solana RPC or `LiteSVM`.
@@ -392,7 +394,7 @@ impl CertifiedWire {
     }
 }
 
-/// By what a batch settles: its committee's signatures, or, in a vault of the stakers, that they certified it on L1 before ([`L1Action::Certify`]).
+/// What certifies the batch beside its proof. The committee signs, or the stakers certify on L1 beforehand ([`L1Action::Certify`]).
 #[derive(Clone, Debug)]
 pub enum Warrant {
     Committee(Certificate),
@@ -448,6 +450,9 @@ impl Evidence {
 /// Outbound L1 transaction intent emitted by `NodeCore` and executed by `L1Adapter`.
 #[derive(Clone, Debug)]
 pub enum L1Action {
+    /// Only the in-process consensus simulator can supply this fixture.
+    #[cfg(feature = "node-tests")]
+    SimulatedCheck { header: Header, cert: Warrant },
     /// Look for a checked permissionless inbox advance after the force window.
     SettlePending,
     /// An external proof already includes its public frame, including any
@@ -468,11 +473,6 @@ pub enum L1Action {
     },
     /// Have the next block certified by the stakes of these days, when L1 takes no certificate by those of the last block any more (`CERTIFY` with no data).
     Remeasure,
-    /// Settle a batch of a vault that takes its committee's or its stakers' word (`SETTLE`).
-    SettleBatch {
-        header: Header,
-        cert: Warrant,
-    },
     /// Trustless L1 proof check (`seal_vk` if needed + `CHECK_OPEN`/`WRITE`/`CRANK`/`FLOWS`/`SETTLE`) + `SETTLE`.
     SettleTrustlessProof {
         /// Of the last batch that it settles.
@@ -701,27 +701,27 @@ pub fn room_name(room: &str) -> &str {
     room.split_once(':').map_or(room, |(name, _)| name)
 }
 
-/// What the vault is opened with as `V_EXECUTION`: zero for one that takes its committee's word, or the name of the ledger and of the sealed keys that it takes proofs under for one that checks proofs ([`L1ExecutionKind::keys`]). A proving vault is named by its keys, so
-/// its manifest has their digests ([`sealed_key_digest`]).
+/// The ledger and its sealed proof keys determine the nonzero execution name in the vault.
 pub fn execution_name(manifest: &NetworkManifest) -> Result<[u8; 32], String> {
     let instance = manifest.step_chain()?.instance();
-    match &manifest.execution {
-        L1ExecutionKind::CommitteeFastPath => Ok([0; 32]),
-        of @ L1ExecutionKind::L1ZkProof { .. } => Ok(settle::name(&HostKeccak256, &instance, of.keys()?.as_flattened())),
+    let name = settle::name(&HostKeccak256, &instance, manifest.execution.keys()?.as_flattened());
+    if name == [0; 32] {
+        return Err("a vault needs a nonzero execution name".into());
     }
+    Ok(name)
 }
 
-/// That the vault `on_l1` was opened under the [`execution_name`] `name`: for this ledger, and for proofs under this key, where it goes by more than its committee's word.
+/// That the vault `on_l1` was opened under the [`execution_name`] `name`: for this ledger, and for proofs under this key.
 pub fn is_opened_for(name: &[u8; 32], on_l1: &L1VaultSnapshot) -> Result<(), String> {
     check_execution(name, &on_l1.execution)
 }
 
 fn check_execution(name: &[u8; 32], execution: &[u8; 32]) -> Result<(), String> {
-    if execution == name {
+    if execution == name && *execution != [0; 32] {
         return Ok(());
     }
     Err(format!(
-        "the vault on L1 is another ledger's: it was opened for {}, and this network's ledger, with the key of its proofs, is {} (zeros: a vault that takes its committee's word)",
+        "the vault on L1 is another ledger's: it was opened for {}, and this network's ledger, with the key of its proofs, is {}",
         hex::encode(execution),
         hex::encode(name)
     ))
@@ -1029,7 +1029,7 @@ impl<R: L1Rpc> VaultClient<R> {
             payer,
             operator,
             sealer: manifest.sealer()?.map(Pubkey::new_from_array),
-            proven_by: manifest.execution.keys().unwrap_or_default().concat(),
+            proven_by: manifest.execution.keys()?.concat(),
             keys: Mutex::new(BTreeMap::new()),
         })
     }
@@ -1505,12 +1505,6 @@ impl<R: L1Rpc> VaultClient<R> {
             let bond = manifest.producers.as_ref().and_then(|p| p.list.first()).map_or(manifest.min_bond, |p| p.stake);
             units += self.stake(bond, &manifest.operator_vrf()?).map_err(|e| format!("bonding the operator: {e}"))?;
         }
-        if execution == [0; 32] {
-            for p in &manifest.programs {
-                let address = crate::config::decode_hex_exact("programs.address_hex", &p.address_hex)?;
-                units += self.let_cross(&address, authority).map_err(|e| format!("the accounts of {}: {e}", p.address_hex))?;
-            }
-        }
         Ok(units)
     }
 
@@ -1531,8 +1525,8 @@ impl<R: L1Rpc> VaultClient<R> {
     }
 
     /// What whoever settles a batch has to have, whatever is in it: fees, and in a vault that checks proofs the rent of all that is there at one time, which it has back afterwards.
-    pub fn needs_to_settle(&self, execution: &crate::config::L1ExecutionKind) -> Result<u64, String> {
-        let lent = if matches!(execution, crate::config::L1ExecutionKind::L1ZkProof { .. }) { self.rpc.rent_exempt_minimum(MOST_LENT)? } else { 0 };
+    pub fn needs_to_settle(&self, _execution: &crate::config::L1ExecutionKind) -> Result<u64, String> {
+        let lent = self.rpc.rent_exempt_minimum(MOST_LENT)?;
         Ok(lent + SETTLING_FEES)
     }
 
@@ -1938,16 +1932,6 @@ impl<R: L1Rpc> VaultClient<R> {
         self.send(&[self.ix(vec![signer(payer), rw(account)], vec![wire::OP_CLOSE_VK])], &[payer], CALL_UNITS)
     }
 
-    /// Let the accounts of `program` cross to the vault (`crossing::MOVER`): that its ledger has the program is the word of whoever opened it.
-    fn let_cross(&self, program: &Address, authority: &Keypair) -> Result<u64, String> {
-        let program = Pubkey::new_from_array(*program);
-        let loader = self.account(&program)?.ok_or_else(|| format!("no program at {program} on this L1"))?.owner;
-        let code = Pubkey::find_program_address(&[program.as_ref()], &Pubkey::new_from_array(loader)).0;
-        let record = self.pda(&[crossing::MOVER_SEED, &self.vault_address, program.as_ref()]);
-        let accounts = vec![signer(authority), ro(self.vault()), ro(SYSTEM), ro(SYSTEM), ro(program), ro(code), rw(record), ro(SYSTEM)];
-        self.send(&[self.ix(accounts, vec![crossing::MOVER])], &[authority], CALL_UNITS)
-    }
-
     fn run_address(&self, salt: u64) -> Result<Pubkey, String> {
         Ok(self.pda(&[RUN_SEED, &self.vault_address, self.payer()?.pubkey().as_ref(), &salt.to_le_bytes()]))
     }
@@ -2277,6 +2261,8 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             }
         }
         match action {
+            #[cfg(feature = "node-tests")]
+            L1Action::SimulatedCheck { .. } => Err("a simulated check cannot be submitted to L1".into()),
             L1Action::SettlePending => Ok(0),
             L1Action::SettleExternal { frame, proof, state_size, pair } => self.verify_and_settle_at(frame, proof, *state_size, None, *pair),
             L1Action::SettleReceipt { frame, receipt } => self.settle_receipt(*receipt, frame),
@@ -2307,7 +2293,6 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
                 self.send(&[by, self.ix(accounts, [&[vault::CERTIFY, 0][..], &signed].concat())], &[self.payer()?], CALL_UNITS)
             }
             L1Action::Remeasure => self.send(&[self.ix(vec![rw(self.vault())], vec![vault::CERTIFY])], &[self.payer()?], CALL_UNITS),
-            L1Action::SettleBatch { header, cert } => self.settle(header, cert, Work::Vouched, false),
             L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep } => {
                 self.settle(header, cert, Work::Check(Check { between, vk_words, book_words, proof_words, flows: [deposits, exits], shown: shown.as_ref() }), *keep)
             }

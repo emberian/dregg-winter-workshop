@@ -65,11 +65,11 @@ fn a_vault_that_could_not_settle_is_not_made() {
     let of = |n: u32| KeygenOptions { committee_size: n, fault_bound: (n - 1) / 3, ..small(tmp.path().join("large")) };
     assert!(generate_cluster_configs(&of(largest + 1)).unwrap_err().contains("could settle no batch"));
     let on = |lease_slots, url: &str| KeygenOptions { lease_slots, l1_rpc_url: Some(url.into()), ..small(tmp.path().join(lease_slots.to_string())) };
-    assert!(generate_cluster_configs(&on(LEASE_SLOTS, "https://api.devnet.solana.com")).unwrap_err().contains("a lease of 100 slots on a cluster"));
+    assert!(generate_cluster_configs(&on(100, "https://api.devnet.solana.com")).unwrap_err().contains("a lease of 100 slots on a cluster"));
     // Nothing was made of either.
     assert!(!tmp.path().join("large").exists() && !tmp.path().join("100").exists());
     generate_cluster_configs(&on(ON_A_CLUSTER[0], "https://api.devnet.solana.com")).unwrap();
-    generate_cluster_configs(&on(LEASE_SLOTS, "http://127.0.0.1:18899")).unwrap();
+    generate_cluster_configs(&on(100, "http://127.0.0.1:18899")).unwrap();
 }
 
 #[test]
@@ -143,14 +143,29 @@ fn a_program_with_another_book_does_not_begin_on_a_network() {
     crate::core::NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), &mine).unwrap();
 }
 
+#[test]
+fn keygen_refuses_a_window_the_vault_cannot_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    for wind_slots in [0, MAX_WIND_SLOTS, u64::MAX] {
+        let dir = tmp.path().join(wind_slots.to_string());
+        let options = KeygenOptions { wind_slots, lease_slots: 1, ..small(dir.clone()) };
+        assert!(generate_cluster_configs(&options).unwrap_err().contains("wind slots"));
+        assert!(!dir.exists());
+    }
+}
+
 /// The operator can choose a proof vault without a genesis pool.
 #[test]
 fn a_proof_vault_can_begin_without_a_pool() {
     let tmp = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { pool: false, execution: L1ExecutionKind::in_room(ROOM), ..small(tmp.path().join("net")) }).unwrap();
-    assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "net", "--execution", "step-ledger-run"]).is_err());
-    assert!(serde_json::from_str::<L1ExecutionKind>(r#"{"mode":"step-ledger-run"}"#).is_err());
-    assert_eq!(made.manifest.cipherclerk_network_json().unwrap()["settledBy"], "proof");
+    for mode in ["committee-fast-path", "step-ledger-run"] {
+        assert!(serde_json::from_value::<L1ExecutionKind>(serde_json::json!({ "mode": mode })).is_err());
+    }
+    let network = made.manifest.cipherclerk_network_json().unwrap();
+    assert_eq!(network["settledBy"], "proof");
+    assert_eq!(network["l1Proved"], true);
+    assert_eq!(network["l1Proofs"]["room"], ROOM);
     assert!(made.manifest.genesis_pool.is_none());
     assert!([POOL, NOTES].iter().all(|k| made.manifest.genesis_ledger().unwrap().get(&key_of(k)).is_none()));
 }
@@ -210,7 +225,7 @@ fn a_batch_has_room_in_its_proof() {
     let dir = tempfile::tempdir().unwrap();
     let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 1, ..KeygenOptions::new(dir.path().join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { panic!("{:?}", m.execution) };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let digest = room.strip_prefix(&format!("{ROOM}:")).unwrap();
     let words: Vec<u64> = fs::read(dir.path().join("net").join(KEY_FILES[0])).unwrap().chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(hex::encode(sealed_key_digest(&words)), digest);

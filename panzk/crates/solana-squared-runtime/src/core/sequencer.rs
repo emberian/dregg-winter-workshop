@@ -1230,7 +1230,7 @@ impl Sequencer {
             joint: None,
             #[cfg(feature = "last-proof")]
             span_limit: None,
-            roots: (matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }) && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
+            roots: (c.env.proved && !c.manifest.execution.custody_room()).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
             wanted: vec![],
@@ -1736,12 +1736,8 @@ impl Sequencer {
 
     fn sealed(&mut self, c: &mut Common, req_id: Option<u64>, action: MempoolAction) -> Result<(), String> {
         let MempoolAction::SubmitBlindOrder { lane_hex: lane, order_wire_hex: order } = &action else { return Err("not a sealed order".into()) };
-        // The payer's signature is one of the claims, and a vault that L1 runs the batches of is shown none.
         if c.manifest.execution.custody_room() {
             return Err(crate::book::CUSTODY_CLAIM.into());
-        }
-        if c.env.claimless && !c.env.proved {
-            return Err("L1 runs this vault's batches itself, and nobody would show it a sealed order's fee".into());
         }
         let (want, (prev, pair)) = (c.com.lane(self.head.seq, self.round(c)), self.before(c));
         if lane_of_hex(lane)? != want {
@@ -4227,7 +4223,7 @@ impl Sequencer {
 
     /// The job that `t` is for a prover.
     fn job_of(&self, c: &Common, t: &Task) -> Option<ProverJob> {
-        let (L1ExecutionKind::L1ZkProof { room, root, .. }, q) = (&c.manifest.execution, self.behind.get(&t.first())?) else { return Some(self.behind.get(&t.first())?.job.clone()) };
+        let (L1ExecutionKind::L1ZkProof { room, root, .. }, q) = (&c.manifest.execution, self.behind.get(&t.first())?);
         let ProverJob::OffchainStepBatch { job_id, tape_wire_hex, .. } = &q.job else { return None };
         let seq = t.first();
         // Of a batch no two jobs have one number, and a fold is of its first batch and of how far it goes.
@@ -4743,17 +4739,15 @@ impl Sequencer {
             return Ok(None);
         }
         let (header, Some(cert)) = (q.a.header, warrant(first)) else { return Ok(None) };
-        let action = match &c.manifest.execution {
-            L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert },
-            L1ExecutionKind::L1ZkProof { .. } => {
-                let Some(proof_words) = q.l1_proof.clone() else { return Ok(None) };
-                let [vk_words, book_words] = super::vault_key(&c.manifest)?;
-                let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
-                L1Action::SettleTrustlessProof { header, cert, between: vec![], vk_words, book_words, proof_words, deposits, exits, shown: self.shown(c, first, first)?, keep: true }
-            }
-        };
-        let proof = matches!(action, L1Action::SettleTrustlessProof { .. }).then_some(Task::Alone(first));
-        Ok(Some((action, first, proof)))
+        #[cfg(feature = "node-tests")]
+        if !c.env.proved {
+            return Ok(Some((L1Action::SimulatedCheck { header, cert }, first, None)));
+        }
+        let Some(proof_words) = q.l1_proof.clone() else { return Ok(None) };
+        let [vk_words, book_words] = super::vault_key(&c.manifest)?;
+        let (deposits, exits) = (q.a.tape.deposits.clone(), q.a.tape.exits.clone());
+        let action = L1Action::SettleTrustlessProof { header, cert, between: vec![], vk_words, book_words, proof_words, deposits, exits, shown: self.shown(c, first, first)?, keep: true };
+        Ok(Some((action, first, Some(Task::Alone(first)))))
     }
 
     // --- L1 ---
@@ -5941,7 +5935,7 @@ mod tests {
             max_seqs: 2,
             max_rounds: 1,
             ticket_bits: 0,
-            execution: L1ExecutionKind::CommitteeFastPath,
+            execution: L1ExecutionKind::in_room(crate::cli::ROOM),
             zero_leak_clearing: true,
             zero_leak_slots: 2,
             ..KeygenOptions::new(dir.path().join("net"))

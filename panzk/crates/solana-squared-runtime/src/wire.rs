@@ -1005,7 +1005,7 @@ fn hiding_account_wire_keeps_the_clear_tag() {
 }
 
 #[test]
-fn shielded_wire_rejects_retired_tag_and_keeps_bought() {
+fn shielded_wire_rejects_retired_tags_and_keeps_shield() {
     use panzk_zkvm::solana_squared::shielded_amm::{Proven, ShieldedKey};
     let key = ShieldedKey { asset: 7, pool: [3; 50], slack: [0; 2], floor: 1, epoch_slots: 10, out: None };
     let mut w = BinWriter::new();
@@ -1014,8 +1014,14 @@ fn shielded_wire_rejects_retired_tag_and_keeps_bought() {
     w.bytes(&ShieldedView::new(0).to_bytes());
     w.u32(0);
     let prefix = w.finish();
-    let bought = [&prefix[..], &[2, 0, 0, 0, 0]].concat();
-    assert_eq!(encode_claim_proof(&decode_claim_proof(&bought).unwrap()).unwrap(), bought);
+    let mut shield = BinWriter::new();
+    shield.u8(0);
+    shield.u32(0);
+    shield.u64(7);
+    write_tx_opening(&mut shield, &TxOpening { exits: vec![], keys: vec![] });
+    let frame = [prefix.clone(), shield.finish()].concat();
+    assert_eq!(encode_claim_proof(&decode_claim_proof(&frame).unwrap()).unwrap(), frame);
+    assert!(decode_claim_proof(&[&prefix[..], &[2, 0, 0, 0, 0]].concat()).is_none());
 
     // A complete old frame with no intents, so a short read cannot explain rejection.
     let mut w = BinWriter::new();
@@ -1149,7 +1155,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
                         opening: read_tx_opening(r)?,
                     }
                 }
-                // Tag 1 is retired. Keep the remaining operation numbers stable.
+                // Tags 1 and 2 are retired. Keep the remaining operation numbers stable.
                 3 => ShieldedOp::Exit {
                     spend: Box::new(Spend::from_bytes(r.slice(8 << 20)?)?),
                     to: r.root()?,

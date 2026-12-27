@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::book::{Assembled, DeskState, Draft, Entry, PublicItem, PublicPart, Unsealed, assemble, blind_fee, blind_fee_message, blind_payload};
-use crate::cli::{KeygenOptions, generate_cluster_configs};
+use crate::cli::KeygenOptions;
 use crate::config::load_ed25519_signing_key;
 use crate::wire::{MempoolAction, read_claim_proof, write_claim_proof};
 use panzk_zkvm::solana_squared::blind_seq::{Payload, SealedOrder};
@@ -62,13 +62,13 @@ impl Net {
     pub(crate) fn with(edit: impl FnOnce(&mut MarketsConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // These tests spend the demo house and gift balances. Proof genesis leaves both purses empty.
-        let mut made = generate_cluster_configs(&KeygenOptions {
+        let mut made = crate::cli::local_market_steps(&KeygenOptions {
             max_seqs: 1, max_rounds: 1, ticket_bits: 0,
-            execution: crate::config::L1ExecutionKind::CommitteeFastPath,
+            execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
             ..KeygenOptions::new(dir.path().join("net"))
-        }).unwrap();
+        }, false);
         edit(made.manifest.genesis_markets.as_mut().unwrap());
-        let env = |n: u8| Env::new(&made.manifest, None, &dir.path().join(n.to_string())).unwrap();
+        let env = |n: u8| Env::local_steps(&made.manifest, &dir.path().join(n.to_string()));
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         sequencer.house = Some(load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap());
@@ -831,7 +831,7 @@ fn without_producers_nobody_cuts_off_an_agents_letters() {
 /// generous gift & faucet reserves, credentials issuer, and `[relayer]` attached to `light-client.toml`.
 #[test]
 fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
-    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use crate::cli::KeygenOptions;
     use crate::cohort_feeds::{Chain, demo_relayer_config};
     use crate::config::RoleConfig;
 
@@ -873,18 +873,18 @@ fn demo_cohort_cluster_seeds_live_markets_checkpoints_gifts_and_relayer() {
         ticket_bits: 0,
         demo_cohort: true,
         // The relayer needs the demo cohort's live markets.
-        execution: crate::config::L1ExecutionKind::CommitteeFastPath,
+        execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
         relayer: relayer.clone(),
         ..KeygenOptions::new(dir.path().join("demo-net"))
     };
     // Where the anchors are named and not there, or too few, nothing is made.
     for (slots, why) in [(None, "no slots.anchors there"), (Some(63), "fewer anchors")] {
         let o = options(&relayer(Some(serve(slots))));
-        assert!(generate_cluster_configs(&o).unwrap_err().contains(why));
+        assert!(crate::cli::generate_network(&o, true).unwrap_err().contains(why));
         assert!(!o.out_dir.exists());
     }
     let relayer = relayer(Some(serve(Some(64))));
-    let made = generate_cluster_configs(&options(&relayer)).unwrap();
+    let made = crate::cli::generate_network(&options(&relayer), true).unwrap();
 
     let m = &made.manifest;
     assert!(m.genesis_credentials.is_some(), "demo cohort enables credentials faucet");

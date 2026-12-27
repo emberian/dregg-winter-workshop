@@ -140,44 +140,44 @@ impl Worker {
             return Ok(vec![to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true })]);
         };
         let (header, cert) = (s.header, s.cert.clone());
-        let Some(warrant) = c.warrant(seq, &cert) else { return Ok(vec![]) };
-        match &c.manifest.execution {
-            L1ExecutionKind::CommitteeFastPath => {
-                Ok(vec![NodeEffect::SubmitL1(L1Action::SettleBatch { header, cert: warrant })])
-            }
-            L1ExecutionKind::L1ZkProof { room, .. } => {
-                // An ordinary step with recursive claims needs the child
-                // proofs. Its published step data alone cannot settle it.
-                if c.env.venues && !super::mosaic::has_walk(&s.data) {
-                    return Ok(vec![]);
-                }
-                let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
-                let at = l1.place(c.env.instance, header.tip)?;
-                let made = header_of(&at, l1.inbox, &header.prev_state, &header.post_state, &deposits, &exits, header.zoda).map_err(why)?;
-                if made != header {
-                    return Err("the published batch does not take L1's deposits".into());
-                }
-                let root = |d: &[u8; 50]| narrow(d).ok_or("a digest of more than 32 bytes");
-                let job = ProverJob::PermissionlessDaFallback {
-                    job_id: OWN_JOB | seq,
-                    seq,
-                    room_name: room.clone(),
-                    inst: c.env.inst,
-                    pre_root: root(&header.prev_state)?,
-                    header_bytes_hex: hex::encode(header.to_bytes()),
-                    cert_wire_hex: super::cert_to_hex(&cert),
-                    published_da_hex: hex::encode(&s.data),
-                    deposits,
-                    exits: exits.iter().map(|e| e.crossing()).collect(),
-                };
-                // It may be the sequencer's job for this very batch.
-                if self.busy.is_some() {
-                    return Ok(vec![]);
-                }
-                self.busy = Some((OWN_JOB | seq, c.now_ms));
-                Ok(vec![NodeEffect::RunProverJob(job)])
-            }
+        #[cfg(feature = "node-tests")]
+        if !c.env.proved {
+            return Ok(c.warrant(seq, &cert).map(|cert| NodeEffect::SubmitL1(L1Action::SimulatedCheck { header, cert })).into_iter().collect());
         }
+        if c.warrant(seq, &cert).is_none() {
+            return Ok(vec![]);
+        }
+        let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution;
+        // An ordinary step with recursive claims needs the child
+        // proofs. Its published step data alone cannot settle it.
+        if c.env.venues && !super::mosaic::has_walk(&s.data) {
+            return Ok(vec![]);
+        }
+        let (deposits, exits) = flows_of(&s.data).ok_or("published data that is no batch's")?;
+        let at = l1.place(c.env.instance, header.tip)?;
+        let made = header_of(&at, l1.inbox, &header.prev_state, &header.post_state, &deposits, &exits, header.zoda).map_err(why)?;
+        if made != header {
+            return Err("the published batch does not take L1's deposits".into());
+        }
+        let root = |d: &[u8; 50]| narrow(d).ok_or("a digest of more than 32 bytes");
+        let job = ProverJob::PermissionlessDaFallback {
+            job_id: OWN_JOB | seq,
+            seq,
+            room_name: room.clone(),
+            inst: c.env.inst,
+            pre_root: root(&header.prev_state)?,
+            header_bytes_hex: hex::encode(header.to_bytes()),
+            cert_wire_hex: super::cert_to_hex(&cert),
+            published_da_hex: hex::encode(&s.data),
+            deposits,
+            exits: exits.iter().map(|e| e.crossing()).collect(),
+        };
+        // It may be the sequencer's job for this very batch.
+        if self.busy.is_some() {
+            return Ok(vec![]);
+        }
+        self.busy = Some((OWN_JOB | seq, c.now_ms));
+        Ok(vec![NodeEffect::RunProverJob(job)])
     }
 
     pub(super) fn on_output(&mut self, c: &mut Common, o: ProverOutput) -> Result<Effects, String> {

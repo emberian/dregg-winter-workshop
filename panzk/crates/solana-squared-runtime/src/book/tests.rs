@@ -1218,13 +1218,24 @@ fn an_account_comes_down_is_changed_by_messages_and_leaves() {
     let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so");
     let elf = std::fs::read(built).expect("scripts/emit-all panzk/crossing-counter-sbf");
     let programs = vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }];
-    // This fixture loads guest programs. The proof vault does not accept them yet.
     let options = KeygenOptions {
-        max_seqs: 1, max_rounds: 1, ticket_bits: 0, programs,
-        execution: L1ExecutionKind::CommitteeFastPath, ..KeygenOptions::new(dir.path().join("net"))
+        max_seqs: 1, max_rounds: 1, ticket_bits: 0, pool: false,
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net"))
     };
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    // Exercise message semantics locally. The network rejects guest code
+    // until the proof can discharge its execution evidence.
+    assert!(crate::config::ledger_code(&m.execution, &m.profile, &programs).is_err());
+    let env = |n: u8| {
+        let mut e = Env::local_steps(&m, &dir.path().join(n.to_string()));
+        let chain = crate::config::deployed_chain(e.of.id, e.of.profile, &programs).unwrap().unwrap();
+        e.of.solana = Some(chain.digest());
+        e.inst = e.of.instance();
+        e.world.chains.insert(chain.digest(), chain.clone());
+        e.world.add_step(e.of);
+        e.solana = Some(chain);
+        e
+    };
     let (sequencer, member) = (env(1), env(2));
     let state = DeskState::genesis(&member, &m).unwrap();
     let chain = member.solana.clone().unwrap();
@@ -1497,9 +1508,11 @@ fn a_batchs_residual_crosses_with_a_self_funding_venue_and_its_fee_is_the_venues
     use crate::markets::holding;
     use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticVenue, Route};
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let made = crate::cli::local_market_steps(&KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    }, false);
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let signer = load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap();
@@ -1637,23 +1650,11 @@ fn dark_ladder_flow_is_paid_once_and_l1_uses_the_pool() {
     use panzk_zkvm::solana_squared::flow_curve::FlowSide;
     for on_l1 in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let mut made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
-        let m = &mut made.manifest;
-        // Give the same market an account whose legs L1 follows, including its ledger key.
-        if on_l1 {
-            m.genesis_pool.as_mut().unwrap().shown_to_l1 = true;
-            let p = PoolEnv::of(m).unwrap().unwrap();
-            let accounts = m.genesis_ledger().unwrap().accounts().map(|(&k, a)| {
-                let mut a = a.clone();
-                if k == p.notes && let Account::Vk(v) = &mut a {
-                    v.vk = wide(&vk_of(&VkDesc::Shielded(p.shielded)));
-                }
-                (k, a)
-            }).collect();
-            let ledger = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap();
-            m.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
-        }
-        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let made = crate::cli::local_market_steps(&KeygenOptions {
+            execution: L1ExecutionKind::in_room(crate::cli::ROOM), max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+        }, on_l1);
+        let m = &made.manifest;
+        let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
         let (mut sequencer, member) = (env(1), env(2));
         sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         let state = DeskState::genesis(&member, m).unwrap();
@@ -1788,9 +1789,11 @@ fn settlements(t: &Two, orders: &[(MempoolAction, Spend)], clear: &FlowClear) ->
 fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
     use panzk_zkvm::solana_squared::flow_curve::FlowSide;
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+    let made = crate::cli::local_market_steps(&KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    }, false);
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();
@@ -1912,16 +1915,12 @@ fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
     assert_eq!(before.pool, t.state.pool);
 }
 
-/// These tests require deferred collection by each owner. The proof vault
-/// currently pays out in the clearing batch, so opt in to the old fixture
-/// here until it can carry outstanding escrows across batches.
+/// The proof network pays out in the clearing batch. Exercise deferred collection locally.
 fn owner_collection_network(dir: &std::path::Path) -> crate::cli::GeneratedCluster {
-    let made = generate_cluster_configs(&KeygenOptions {
+    crate::cli::local_market_steps(&KeygenOptions {
         max_seqs: 1, max_rounds: 1, ticket_bits: 0,
-        execution: L1ExecutionKind::CommitteeFastPath, ..KeygenOptions::new(dir.join("net"))
-    }).unwrap();
-    assert!(!made.manifest.genesis_pool.as_ref().unwrap().shown_to_l1);
-    made
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.join("net"))
+    }, false)
 }
 
 /// The last of the public network's members is dropped from a slab by the signed words of members with more than two thirds of the stake that it did not answer them, and by nothing less: not by its own
@@ -1960,7 +1959,7 @@ fn an_order_offered_again_unchanged_reads_nobody_elses() {
     let dir = tempfile::tempdir().unwrap();
     let made = owner_collection_network(dir.path());
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();
@@ -2113,7 +2112,7 @@ fn private_offers_cross_and_only_the_rest_meets_the_pool() {
     let dir = tempfile::tempdir().unwrap();
     let made = owner_collection_network(dir.path());
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();
@@ -2259,7 +2258,7 @@ fn tampered_flow_payout_or_cap_is_rejected_at_ingress_without_harming_honest_ord
     let dir = tempfile::tempdir().unwrap();
     let made = owner_collection_network(dir.path());
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();
@@ -2363,7 +2362,7 @@ fn keeperless_flow_orders_require_admission_proof_and_self_settle_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let made = owner_collection_network(dir.path());
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();
@@ -2547,7 +2546,7 @@ fn orders_that_meet_nobody_have_all_of_it_back_and_an_escrow_waits_once() {
     let dir = tempfile::tempdir().unwrap();
     let made = owner_collection_network(dir.path());
     let m = &made.manifest;
-    let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     let state = DeskState::genesis(&member, m).unwrap();

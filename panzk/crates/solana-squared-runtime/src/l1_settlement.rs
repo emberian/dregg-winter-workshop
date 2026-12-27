@@ -144,29 +144,6 @@ pub fn kept<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<b
     k16(&mut ask)
 }
 
-pub fn vouched<E>(mut ask: impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-    fn k2<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        ask(SettlementOp::Tidy)?;
-        Ok(true)
-    }
-    fn k3<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Ours)? { k2(ask) } else { Ok(false) }
-    }
-    fn k4<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Settle)? { k2(ask) } else { k3(ask) }
-    }
-    fn k5<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Due)? { k4(ask) } else { Ok(false) }
-    }
-    fn k6<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Certified)? { k5(ask) } else { Ok(false) }
-    }
-    fn k7<E>(ask: &mut impl FnMut(SettlementOp) -> Result<bool, E>) -> Result<bool, E> {
-        if ask(SettlementOp::Next)? { k6(ask) } else { k3(ask) }
-    }
-    k7(&mut ask)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanOp {
     Refund,

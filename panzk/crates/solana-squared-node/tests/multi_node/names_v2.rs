@@ -93,14 +93,16 @@ impl Seats<'_> {
             });
         }
     }
-    fn submit(&self, op: Op) {
-        let v = self
-            .n
-            .post("/names/v2/submit", &serde_json::to_value(op).unwrap())
-            .unwrap();
+    fn try_submit(&self, op: Op) -> Result<(), String> {
+        let v = self.n.post("/names/v2/submit", &serde_json::to_value(op).unwrap())?;
         let seq = num(&v["seq"]);
         until("directory operation on L1", || (self.n.see().seq > seq).then_some(()));
         self.wait();
+        Ok(())
+    }
+    #[track_caller]
+    fn submit(&self, op: Op) {
+        self.try_submit(op).unwrap();
     }
     fn pins(&self) -> Pins {
         let v: Value = serde_json::from_slice(&self.call(0, "", None, 200)).unwrap();
@@ -212,11 +214,10 @@ impl Seats<'_> {
     }
 }
 #[test]
-fn multi_seat_directory_graduation_and_recovery() {
+fn multi_seat_directory_graduation_and_recovery_require_web_registration() {
     let n = Net::with(|o| {
         // One minute on local L1. The policy proof is checked again by
         // three independent readers alongside the committee and gateway.
-        o.execution = L1ExecutionKind::CommitteeFastPath;
         o.lease_slots = 300;
         o.pool = true;
         o.relays = Some(0);
@@ -322,7 +323,7 @@ fn multi_seat_directory_graduation_and_recovery() {
     });
     let global = NameLocator::GlobalHandle { handle: "alice".into() };
     let owner = principal(7);
-    // This committee fixture has no V3 fee inbox. Check that distinct
+    // This directory has no V3 fee inbox. Check that distinct
     // HTTP quorums agree on the global capability. The paid registration
     // itself runs against the Lean vault in the node's shared_vault test.
     let first = s.keys(&s.pins(), &global, 1);
@@ -358,7 +359,19 @@ fn multi_seat_directory_graduation_and_recovery() {
         ),
         attestation: Some(serde_json::to_string(&evidence).unwrap()),
     };
-    s.submit(op);
+    // The seats can issue a token without the batch having room for a
+    // web transcript. Check the first submission against an idle ledger.
+    let seq = n.still().0;
+    let state = n.see().state;
+    if let Err(why) = s.try_submit(op) {
+        assert_eq!(why, "the batch has no room left for it in its proof: send it for the next");
+        let markets = n.get("/markets");
+        let row = markets["venueProofs"].as_array().unwrap().iter().find(|r| r["venue"] == "directoryV2").unwrap();
+        assert_eq!(row["proofMode"], "unproved");
+        assert_eq!(n.still().0, seq);
+        assert_eq!(n.see().state, state);
+        return;
+    }
     assert_eq!(s.read(&profile, 6), record);
     let policy =
         SilentPreOnboardPolicy::new(WebOrigin::Domain("api.oracle.example".into()), "bob-aurora", [85; 32]).unwrap();

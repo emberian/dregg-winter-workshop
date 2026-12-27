@@ -114,21 +114,23 @@ fn shares(kind: Kind) -> u32 {
 
 thread_local! {
     /// The network that the next [`Sim`] here has a copy of, if it is not to have new keys.
-    static NEXT: RefCell<Option<GeneratedCluster>> = const { RefCell::new(None) };
+    static NEXT: RefCell<Option<(GeneratedCluster, bool)>> = const { RefCell::new(None) };
 }
 
 /// The keys and configurations by `o`, or those that a scenario has for its simulation.
-pub(super) fn made(o: &KeygenOptions) -> GeneratedCluster {
-    let Some(of) = NEXT.take() else { return generate_cluster_configs(o).unwrap() };
+pub(super) fn made(o: &KeygenOptions, prove: bool) -> (GeneratedCluster, bool) {
+    let Some((of, proof)) = NEXT.take() else {
+        return (solana_squared_node::cli::generate_network(o, o.agent_lamports > 0).unwrap(), prove);
+    };
     let (from, to) = (of.network.parent().unwrap(), o.out_dir.clone());
     std::fs::create_dir_all(&to).unwrap();
     copied(from, &to.canonicalize().unwrap(), from, &to.canonicalize().unwrap());
     let there = |p: &PathBuf| to.canonicalize().unwrap().join(p.strip_prefix(from).unwrap());
     let all = |l: &[PathBuf]| l.iter().map(there).collect();
-    GeneratedCluster {
+    (GeneratedCluster {
         manifest: of.manifest.clone(), keys_dir: there(&of.keys_dir), network: there(&of.network), sequencer: there(&of.sequencer), producers: all(&of.producers), committee: all(&of.committee),
         provers: all(&of.provers), watchtower: there(&of.watchtower), light_client: there(&of.light_client), cluster: there(&of.cluster),
-    }
+    }, proof)
 }
 
 /// Copy the files of `dir` to `to`. A configuration that names a file below `was` names the one below `is`.
@@ -729,7 +731,7 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
     type Made = Made;
 
     fn begin(of: &Scenario, made: &Made) -> Self {
-        NEXT.set(Some(made.of((of.kind, of.seed, of.proved, is_long(of)), TWO_GEAR)));
+        NEXT.set(Some((made.of((of.kind, of.seed, of.proved, is_long(of)), TWO_GEAR), of.proved)));
         let mut s = Sim::staked(of.kind.stakes(), seqs(is_long(of)), None, shares(of.kind));
         s.rng = of.seed.wrapping_mul(7_919).wrapping_add(3);
         s.weather.drift = Some(of.drift.iter().copied().collect());

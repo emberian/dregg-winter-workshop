@@ -1181,9 +1181,13 @@ impl Common {
         if self.finals.is_some() { crate::l1::most_at_once(1, 1) } else { crate::l1::most_at_once(self.com.roster.committee_size, self.com.roster.quorum) }
     }
 
-    /// What shows L1 the claims of a batch, in a vault that settles by proofs. In the others the committee checks them, and L1 is shown none.
+    /// The evidence that shows L1 the claims of a batch.
     fn shown(&self, claims: &[Claim], proofs: &[panzk_zkvm::solana_squared::evidence::Proof]) -> Result<Option<Shown>, String> {
-        if matches!(self.manifest.execution, L1ExecutionKind::L1ZkProof { .. }) { Shown::of(&self.env, claims, proofs) } else { Ok(None) }
+        #[cfg(feature = "node-tests")]
+        if !self.env.proved {
+            return Ok(None);
+        }
+        Shown::of(&self.env, claims, proofs)
     }
 
     /// By what batch `seq` settles on L1: `None` where its stakers have to certify it first.
@@ -2286,6 +2290,22 @@ impl NodeCore {
 
     /// The same where the network begins with another state than the manifest's: every node of it has to begin with that one.
     pub fn open_from(cfg: &RoleConfig, manifest: &NetworkManifest, genesis: impl FnOnce(&Env) -> Result<DeskState, String>) -> Result<Self, String> {
+        Self::open_with(cfg, manifest, genesis, |_| {})
+    }
+
+    /// Consensus simulations supply the result of the L1 verifier in memory.
+    /// No flag in a manifest or on a running node selects this fixture.
+    #[cfg(feature = "node-tests")]
+    pub fn open_simulation(cfg: &RoleConfig, manifest: &NetworkManifest, genesis: impl FnOnce(&Env) -> Result<DeskState, String>) -> Result<Self, String> {
+        Self::open_with(cfg, manifest, genesis, |env| {
+            env.claimless = false;
+            env.proved = false;
+            env.venues = false;
+            env.room = None;
+        })
+    }
+
+    fn open_with(cfg: &RoleConfig, manifest: &NetworkManifest, genesis: impl FnOnce(&Env) -> Result<DeskState, String>, prepare: impl FnOnce(&mut Env)) -> Result<Self, String> {
         // Before the log is touched: what is in it is of the network's ledger.
         manifest.step_chain()?;
         if manifest.execution.custody_room() {
@@ -2318,6 +2338,7 @@ impl NodeCore {
         }
         let mut env = Env::new(manifest, cfg.certs_dir.as_deref(), &cfg.wal_dir)?;
         env.key_set = slots.as_ref().map(|s| s.key_set() as u64).or_else(|| tibe.as_ref().map(|t| t.key_set() as u64)).unwrap_or(0);
+        prepare(&mut env);
         let genesis = genesis(&env)?;
         let terms = match &manifest.producers {
             None => Some(Terms::open(&cfg.wal_dir.join(crate::terms::DIR), handoff)?),
@@ -2866,7 +2887,7 @@ impl NodeCore {
                 json!({ "length": s.chain_length, "locked": k.locked(), "slot": s.global_slot, "slot_now": slot, "epoch": s.epoch, "min_window_density": s.min_window_density,
                         "tip_hex": hex::encode(&wide(&k.tip().root())[..32]) })
             }),
-            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": if c.env.claimless { "proof" } else { "committee" }, "l1Proved": c.env.proved, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
+            "final_blocks": c.finals.as_ref().map(Finals::done), "producers": c.producers_json(), "sealed": c.sealed_json(), "vault": c.vault(), "settled_by": "proof", "l1Proved": true, "notes_whole": c.notes.as_ref().map(|n| n.whole(c.state().seq)), "shows_settled": c.last_settled().is_none_or(|s| c.views.contains_key(&s)),
         });
         if let Some(a) = &c.audits {
             v["seat_audits"] = a.status();
@@ -2878,7 +2899,8 @@ impl NodeCore {
         if c.tickets.is_some() {
             v["ticket_slabs"] = c.seats.1.slabs_json(&c.env, c.seats.0);
         }
-        if let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution {
+        {
+            let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution;
             let name = crate::l1::room_name(room);
             let o = l1_opening(c.manifest.bin_profile(), name);
             v["l1_proofs"] = json!({ "room": name, "target": format!("{:?}", o.target), "log_inv_rate": o.shape.log_inv_rate });
@@ -3344,7 +3366,7 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
 
 /// [`l1_key`] in the room that the vault takes proofs in.
 pub(crate) fn vault_key(manifest: &NetworkManifest) -> Result<[Vec<u64>; 2], String> {
-    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Err("this vault settles by no proof".into()) };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
     l1_key(manifest, crate::l1::room_name(room))
 }
 
@@ -3370,7 +3392,7 @@ pub fn folds_slowly() -> Option<String> {
 /// That proofs made here are of the key that the vault takes them under, where it takes proofs, and that this machine has what folds are made with and checked by, where it takes roots: they are asked for
 /// only when batches wait for L1, which may be weeks after a node was started. It makes a proof to know.
 pub fn proves_for(manifest: &NetworkManifest) -> Result<(), String> {
-    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else { return Ok(()) };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
     manifest.step_chain()?;
     #[cfg(feature = "last-proof")]
     if manifest.execution.custody_room() {

@@ -4,7 +4,7 @@
 
 use super::{Common, L1ExecutionKind, LEAST_L1_SLOT_MS, Roots, Sequenced, Task, lease_ms, standby_ms, wire};
 use crate::core::{ROOMS, mosaic, observer::RESCUE};
-use dsig_solana_wire::samasika::EPOCH_SLOTS;
+use dsig_solana_wire::samasika::{EPOCH_SLOTS, Tip};
 use panzk_zkvm::sem_vm::SemTileCounts;
 use std::collections::BTreeMap;
 
@@ -73,8 +73,22 @@ fn close(first: u64, most: u64, due: bool, batches: impl Iterator<Item = (u64, u
     due.then(|| end - 1)
 }
 
+// An outage can separate two blocks of the same committee by more sub-windows
+// than the later tip records. L1 must see the earlier block settle first.
+fn visible_end(before: Tip, density: u32, first: u64, tips: impl Iterator<Item = (u64, Tip)>) -> u64 {
+    tips.take_while(|(_, tip)| before.span(density, tip).is_some()).last().map_or(first, |(n, _)| n)
+}
+
+fn limit(l: &crate::l1::L1VaultSnapshot, b: &Batches, last: u64) -> u64 {
+    if last <= l.seq {
+        return last;
+    }
+    let Ok(before) = l.tip() else { return l.seq };
+    visible_end(before, l.density, l.seq, b.range(l.seq..=last).map(|(&n, q)| (n, q.a.header.tip)))
+}
+
 fn capacity(c: &Common, r: &Roots) -> u64 {
-    let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution else { return 1 };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution;
     let name = if c.env.venues { "open" } else { crate::l1::room_name(room) };
     ROOMS.iter().find(|row| row.0 == name).map_or(1, |row| r.most().min(row.1.ticks as u64))
 }
@@ -111,8 +125,9 @@ impl Idle {
         if c.finals.is_none() || capacity(c, r) <= 1 {
             return u64::MAX;
         }
-        let first = c.l1.as_ref().map_or(0, |l| l.seq);
-        b.range(first..).rev().find(|(_, q)| !quiet(q)).map_or(first, |(&n, _)| n)
+        let Some(l) = &c.l1 else { return 0 };
+        let last = b.range(l.seq..).rev().find(|(_, q)| !quiet(q)).map_or(l.seq, |(&n, _)| n);
+        limit(l, b, last)
     }
 
     pub fn get(&self, first: u64, last: u64) -> Option<&Span> {
@@ -156,6 +171,7 @@ impl Idle {
             let stop = deadline(at(slot), l.last_settled_slot, l.lease_slots, l.window, epoch_end, queued, reserve);
             let batches = b.range(first..).map(|(&n, x)| (n, x.a.header.epoch, quiet(x)));
             let Some(last) = close(first, most, c.l1_slot >= stop || asks > l.inbox, batches) else { return true };
+            let last = limit(l, b, last);
             // A full batch, recursive claim or expired queue can need the
             // regular planner. Never wait for more work in that case.
             if last == first || b[&last].a.header.inbox < asks {
@@ -204,6 +220,19 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_proofs_end_before_a_block_drops_out_of_the_tip() {
+        let start = Tip::GENESIS;
+        let a = start.block(1).unwrap();
+        let b = a.block(2).unwrap();
+        let c = b.block(EPOCH_SLOTS + 3).unwrap();
+        let d = c.block(EPOCH_SLOTS + 4).unwrap();
+        let tips = [(7, a), (8, b), (9, c), (10, d)];
+        assert!(start.span(0, &d).is_none());
+        assert_eq!(visible_end(start, 0, 7, tips.into_iter()), 8);
+        assert_eq!(visible_end(b, 0, 9, tips.into_iter().skip(2)), 10);
+    }
 
     #[test]
     fn idle_standbys_take_distinct_turns_after_the_maker() {

@@ -50,8 +50,6 @@ impl RoleKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case")]
 pub enum L1ExecutionKind {
-    /// Vault trusts a `(t, N)` committee quorum (`V_EXECUTION == [0; 32]`).
-    CommitteeFastPath,
     /// L1 verifies transparent `SemVm` proofs over `GF(2^192)` (`CHECK_*`) and establishes claims (`CLAIMS_*`).
     L1ZkProof {
         /// The room of a batch that settles alone, and the digest of its sealed key in hex: `<room>:<digest>`.
@@ -77,9 +75,9 @@ impl L1ExecutionKind {
         Self::L1ZkProof { room: room.into(), root: None, tree: None }
     }
 
-    /// The digests of the sealed keys that the vault takes proofs under, in the order of its name; none for one that takes no proofs.
+    /// The digests of the sealed keys that the vault takes proofs under, in the order of its name.
     pub fn keys(&self) -> Result<Vec<[u8; 32]>, String> {
-        let Self::L1ZkProof { room, root, .. } = self else { return Ok(vec![]) };
+        let Self::L1ZkProof { room, root, .. } = self;
         let (_, digest) = room.split_once(':').ok_or_else(|| {
             format!("execution.room {room:?} does not name its sealed key: write `<room>:<64 hex digits of the key's Keccak-256 digest>`")
         })?;
@@ -280,7 +278,7 @@ pub struct NetworkManifest {
     pub min_bond: u64,
     /// Slots of L1 that one of the ledger's has.
     pub slot_len: u64,
-    /// Slots past the lease without a settled batch after which anybody may freeze the vault for good. Zero: never, in a vault of the committee's.
+    /// Slots past the lease without a settled batch after which anybody may freeze the vault for good.
     pub wind_slots: u64,
     pub ticket_bits: u8,
     pub max_rounds: u8,
@@ -405,18 +403,13 @@ pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZk
         // Even a program-free custody book opens the Solana configuration.
         return if execution.custody_room() { deployed_chain(id, profile, programs) } else { Ok(None) };
     }
-    match execution {
-        L1ExecutionKind::L1ZkProof { root, .. } => {
-            let expected = execution.tree()?.ok_or("deployed programs require a pinned execution tree")?;
-            let keys = crate::core::tree_keys()?;
-            if root.is_none() || keys.digest() != expected {
-                return Err("the proof vault needs its pinned execution tree".into());
-            }
-            return Err("the proof vault needs its registered sBPF evidence key".into());
-        }
-        L1ExecutionKind::CommitteeFastPath => {}
+    let L1ExecutionKind::L1ZkProof { root, .. } = execution;
+    let expected = execution.tree()?.ok_or("deployed programs require a pinned execution tree")?;
+    let keys = crate::core::tree_keys()?;
+    if root.is_none() || keys.digest() != expected {
+        return Err("the proof vault needs its pinned execution tree".into());
     }
-    deployed_chain(id, profile, programs)
+    Err("the proof vault needs its registered sBPF evidence key".into())
 }
 
 pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
@@ -443,7 +436,7 @@ impl NetworkManifest {
     /// The programs of a network whose batches L1 settles by a proof: custody, the stake and the calls out are a program each there. The client and the nodes go by this one answer, so that what a
     /// watchtower finds is what the client can show the stake's program.
     pub fn proof_programs(&self) -> Option<&crate::l1::clean::Programs> {
-        self.custody.as_ref().filter(|_| matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }))
+        self.custody.as_ref()
     }
 
     /// The manifest in the file `path`, or, where that is a URL, the one that a network shows strangers there ([`Self::for_strangers`]).
@@ -652,13 +645,7 @@ impl NetworkManifest {
     pub fn is_with(&self, held: &Handoff) -> bool {
         let first = self.handoff();
         match &self.producers {
-            Some(_) => {
-                if matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }) {
-                    held.epoch == 0 && held.committee_size == 0 && held.fault_bound == 0 && held.quorum == 0
-                } else {
-                    held.body() == [0; HANDOFF_BODY]
-                }
-            }
+            Some(_) => held.epoch == 0 && held.committee_size == 0 && held.fault_bound == 0 && held.quorum == 0,
             None => first.is_ok_and(|f| {
                 if held.epoch == f.epoch {
                     *held == f
@@ -682,7 +669,7 @@ impl NetworkManifest {
     pub fn vault_committee(&self) -> Result<[u8; HANDOFF_BODY], String> {
         if self.producers.is_some() {
             let mut body = [0u8; HANDOFF_BODY];
-            if matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }) && crate::vault_program::lacks(self).is_empty() {
+            if crate::vault_program::lacks(self).is_empty() {
                 if let Some(tramp) = self.trampoline_program_id()? {
                     body[8..40].copy_from_slice(&tramp);
                 }
@@ -831,6 +818,7 @@ impl NetworkManifest {
             "keySetBytes": v["keySetBytes"],
             "unbounded": true,
         }));
+        let L1ExecutionKind::L1ZkProof { room, .. } = &self.execution;
         Ok(serde_json::json!({
             "flow": flow,
             "name": self.name,
@@ -855,8 +843,7 @@ impl NetworkManifest {
             "tibeMasterPk": tibe_master_pk,
             // The same of envelopes under tickets that are used once.
             "tickets": self.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| hex::encode(s.digest())),
-            // What it has beside accounts that pay. A node that does not say has it not. Agents and contracts are not named: only a committee's word settles
-            // what they do, so no network that settles by proof has them. A word for one is added here when a proof settles it.
+            // Advertise only the features covered by the network's proofs. Native agents and contracts are omitted.
             "names": true,
             "studio": true,
             // Whether a stranger's prover is given batches.
@@ -867,16 +854,12 @@ impl NetworkManifest {
             // fixed Mosaic venues (dealer, dark ladder, polytope margin, kernel bounty) in the `venues` L1 proof room (`mosaicVenues`).
             "programLegs": self.execution.program_calls(),
             "programCalls": self.execution.program_calls(),
-            "mosaicVenues": matches!(&self.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM),
+            "mosaicVenues": crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM,
             "layers": self.layers_url.is_some(),
-            "settledBy": if self.execution == L1ExecutionKind::CommitteeFastPath { "committee" } else { "proof" },
-            "l1Proved": matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
-            "l1Proofs": match &self.execution {
-                L1ExecutionKind::L1ZkProof { room, .. } => Some(serde_json::json!({ "room": crate::l1::room_name(room) })),
-                _ => None,
-            },
-            // Accounts under one-time keys, whose signatures a batch's proof checks itself: where L1 checks such proofs, and where there are no notes to hold instead.
-            "oneTime": self.genesis_pool.is_none() || matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }),
+            "settledBy": "proof",
+            "l1Proved": true,
+            "l1Proofs": { "room": crate::l1::room_name(room) },
+            "oneTime": true,
             // Whether the network has the account of private notes and the pool that they trade with.
             "notes": self.genesis_pool.is_some(),
         }))

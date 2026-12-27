@@ -14,14 +14,13 @@ fn desk() -> (Net, Root) {
     let dir = tempfile::tempdir().unwrap();
     let o = KeygenOptions {
         max_seqs: 1, max_rounds: 1, ticket_bits: 0, producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
-        // Until an agent's moves are in a batch's proof.
-        execution: crate::config::L1ExecutionKind::CommitteeFastPath,
+        execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
         ..KeygenOptions::new(dir.path().join("net"))
     };
-    let made = generate_cluster_configs(&o).unwrap();
+    let made = crate::cli::generate_network(&o, true).unwrap();
     // As a node reads it.
     let m = crate::config::NetworkManifest::load(&made.network).unwrap();
-    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let env = |n: u8| Env::local_steps(&m, &dir.path().join(n.to_string()));
     let (mut sequencer, member) = (env(1), env(2));
     sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
     sequencer.house = Some(load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap());

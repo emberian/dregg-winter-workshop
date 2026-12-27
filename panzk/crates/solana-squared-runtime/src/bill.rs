@@ -40,7 +40,7 @@ fn share_per_day(stakes: &[u64], i: usize, slot_len: u64) -> Option<u64> {
 }
 
 pub(crate) fn fees_per_day(m: &NetworkManifest, i: usize) -> Option<u64> {
-    if m.custody.is_some() || !matches!(m.execution, crate::config::L1ExecutionKind::L1ZkProof { .. }) {
+    if m.custody.is_some() {
         return None;
     }
     share_per_day(&m.stakes(), i, m.slot_len)

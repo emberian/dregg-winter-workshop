@@ -49,9 +49,10 @@ fn attest(seed: u8, ctx: &[u8], value: &[u8]) -> Vec<u8> {
 }
 
 fn cluster(dir: &Path, committee: Option<&ToprfPublicParams>, schedules: Vec<Schedule>) -> (Two, Hash) {
-    let options = KeygenOptions { execution: crate::config::L1ExecutionKind::CommitteeFastPath, max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.join("net")) };
+    let options = KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.join("net")) };
     let m = generate_cluster_configs(&options).unwrap().manifest;
-    let env = |i: u8| Env::new(&m, None, &dir.join(i.to_string())).unwrap();
+    // Exercise directory transitions locally, including claims outside the batch proof.
+    let env = |i: u8| Env::local_steps(&m, &dir.join(i.to_string()));
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
     let deposits: Vec<_> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
     let scope = t.state.names.dir.directory_scope();

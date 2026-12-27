@@ -5,12 +5,10 @@ import Native
 Settling one batch of a SolanaSquared vault on L1, by a payer who may stop anywhere.
 
 Clean custody uses the separate `Clean.driver` at the end of this module. Its upload and verifier
-accounts have independent refunds. The legacy activities below use one work account.
+accounts have independent refunds. Direct proof checks use one work account.
 
-A legacy vault that asks for a proof, or for the batch's items to be run, takes some two hundred transactions: an account is
-made and paid rent for, the work is done in it by calls, and one transaction settles by it and closes it. The payer has one
-address for such an account per vault. So a restart finds what was left there: this batch's work, which goes on, or another's,
-which is closed for its rent.
+A payer uses one address per vault for checking proofs. After a restart the
+payer can resume an interrupted check or close a stale account to recover its rent.
 
 A payer who settles batch after batch keeps the account (`kept`): the next batch's proof is written over the last one's, by the transactions that
 bring it, and no block is waited for that has an account made. One who settles a single batch, for somebody who is gone, has the rent back with it (`worked`).
@@ -24,7 +22,7 @@ no way to make either. A node that takes over from an operator whose lease lapse
 
 `World` is what the program's questions are about, for one payer and one batch: the payer's account, and the vault. Other
 payers and later batches move the vault between any two operations. An operation that is not answered may have been carried
-out. That the driver's answers are L1's is the driver's to see to (`l1.rs` in solana-squared-node); L1's own rules, that an
+out. That the driver's answers are L1's is the driver's to see to (`l1.rs` in solana-squared-runtime); L1's own rules, that an
 address holds one account and that a vault settles a batch only while it is the next, are in `answers`.
 -/
 namespace Settlement
@@ -95,11 +93,6 @@ def worked : Process := byWork (dropped tidied)
 /-- By one who settles the next one as well, in the same account. -/
 def kept : Process := byWork tidied
 
-/-- For a vault that takes its committee's word. -/
-def vouched : Process :=
-  let passed : Process := .step .ours tidied .refuse
-  .step .next (.step .certified (.step .due (.step .settle tidied passed) .refuse) .refuse) passed
-
 /-! ## What the operations do -/
 
 inductive Slot where
@@ -124,11 +117,10 @@ structure World where
   deriving DecidableEq, Repr
 
 inductive Kind where
-  | vouched | worked | kept
+  | worked | kept
   deriving DecidableEq, Repr
 
 def activity : Kind → Process
-  | .vouched => vouched
   | .worked => worked
   | .kept => kept
 
@@ -158,7 +150,7 @@ def answers (k : Kind) (w : World) : Op → List (Bool × World)
   | .work => (landing k w.slot).flatMap fun s =>
       (false, ⟨s, w.vault⟩) :: if s = .whole then [(true, ⟨s, w.vault⟩)] else []
   | .settle => (false, w) ::
-      if w.vault = .next ∧ (k = .vouched ∨ w.slot = .whole) then [(true, ⟨if k = .worked then .empty else w.slot, .ours⟩)] else []
+      if w.vault = .next ∧ w.slot = .whole then [(true, ⟨if k = .worked then .empty else w.slot, .ours⟩)] else []
   | .ours => [(w.vault == .ours, w)]
 
 /-- What this attempt was told so far. A restart begins with nothing. -/
@@ -206,7 +198,7 @@ def host (k : Kind) (s : State) (op : Op) : Option Bool → State → Prop
 
 /-- When an operation may be sent. This is of the sending: a refused one counts too. -/
 def allowed (k : Kind) (told : Told) (w : World) : Op → Bool
-  | .settle => told.certified && told.due && (k == .vouched || w.slot == .part || w.slot == .whole)
+  | .settle => told.certified && told.due && (w.slot == .part || w.slot == .whole)
   | .make => told.certified && told.due && w.slot == .empty
   | .rush | .work => told.certified && told.due && (w.slot == .part || w.slot == .whole || (k == .kept && w.slot == .stale))
   | .clear => w.slot != .empty
@@ -214,7 +206,7 @@ def allowed (k : Kind) (told : Told) (w : World) : Op → Bool
 
 /-- How an attempt may end, once it ends: no account is left unless L1 kept it, or the next batch is to have it; and `done` is of a settled batch. -/
 def ended (k : Kind) (accepted : Bool) (told : Told) (w : World) : Bool :=
-  (k == .vouched || w.slot == .empty || (told.stuck && !accepted) || (k == .kept && accepted)) &&
+  (w.slot == .empty || (told.stuck && !accepted) || (k == .kept && accepted)) &&
     (!accepted || (told.landed && w.vault != .next))
 
 /-- Follow a program through every answer and everything others may do. -/
@@ -430,7 +422,7 @@ theorem willing_answers (k : Kind) (w : World) (op : Op) : willing k w op ∈ an
 
 theorem restart_settles (k : Kind) (s : Slot) :
     ∃ trace, exec (willing k) (compile (activity k)) ⟨s, .next⟩ =
-      some (trace, true, ⟨match k with | .vouched => s | .worked => .empty | .kept => .whole, .ours⟩) := by
+      some (trace, true, ⟨match k with | .worked => .empty | .kept => .whole, .ours⟩) := by
   rw [compile_correct]
   cases k <;> cases s <;> exact ⟨_, rfl⟩
 
@@ -474,11 +466,11 @@ private theorem lift_exec {A S W : Type} [DecidableEq A] (view : S → W)
     obtain ⟨z, next, fin⟩ := ih v t rest
     exact ⟨z, .answer (b := b) act next, fin⟩
 
-/-- In all three legacy modes, the successful restart is a real native
+/-- For either proof account policy, the successful restart is a native
 attempt to which the authorization and rent theorems apply. -/
 theorem native_restart (k : Kind) (s : Slot) :
     ∃ t, Attempt k ⟨s, .next⟩ (.completed true) t ∧
-      t.world = ⟨match k with | .vouched => s | .worked => .empty | .kept => .whole, .ours⟩ := by
+      t.world = ⟨match k with | .worked => .empty | .kept => .whole, .ours⟩ := by
   obtain ⟨trace, h⟩ := restart_settles k s
   obtain ⟨t, run, endAt⟩ := lift_exec State.world (willing k) (host k) (by
     intro v o

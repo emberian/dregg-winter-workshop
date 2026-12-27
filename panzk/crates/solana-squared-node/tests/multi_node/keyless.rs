@@ -37,17 +37,38 @@ impl Pair {
 }
 
 #[test]
+fn proof_keygen_refuses_an_agent_without_a_verified_transition() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = KeygenOptions {
+        producers: vec![30, 25, 25, 20], seats: 5, agent_lamports: DESK_LAMPORTS,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let why = generate_cluster_configs(&options).unwrap_err();
+    assert_eq!(why, "the batch proof cannot verify a native agent's moves");
+    assert!(!options.out_dir.join("network.toml").exists());
+}
+
+/// Exercise native agent semantics, admission of its evidence by the member, and script replay in memory.
+#[test]
 fn two_assets_and_a_soonvar_in_one_episode() {
     let dir = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions {
+    let made = solana_squared_node::cli::generate_network(&KeygenOptions {
         producers: vec![30,25,25,20], seats: 5, agent_lamports: DESK_LAMPORTS,
         max_seqs: 1, max_rounds: 1, ticket_bits: 0,
-        // Until an agent's moves are in a batch's proof.
-        execution: L1ExecutionKind::CommitteeFastPath,
+        execution: L1ExecutionKind::in_room(step::closed::mosaic::ROOM),
         ..KeygenOptions::new(dir.path().join("net"))
-    }).unwrap();
+    }, true).unwrap();
     let m = &made.manifest;
     let mut n = Pair::new(m, dir.path());
+    // Both replicas verify native claims locally. No L1 settlement is attempted in this exercise.
+    // The network must not offer this capability to wallets.
+    let network = m.cipherclerk_network_json().unwrap();
+    assert_eq!(network["settledBy"], "proof");
+    assert!(network.get("agents").is_none());
+    for replica in [&mut n.maker, &mut n.member] {
+        assert!(replica.proved && replica.claimless);
+        replica.claimless = false;
+    }
     let cfg = m.genesis_markets.as_ref().unwrap();
     let (a, b) = (cfg.goods[0].asset, cfg.goods[1].asset);
     let house = load_ed25519_signing_key(made.keys_dir.join("house.key")).unwrap();

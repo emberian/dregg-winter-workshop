@@ -13,7 +13,7 @@ use panzk_zkvm::solana_squared::step::{self, Auth, Batch, Ledger, Moves, StepLeg
 
 use super::*;
 use crate::cli::{KeygenOptions, bootstrap_l1, generate_cluster_configs};
-use crate::config::load_ed25519_signing_key;
+use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::explorer::solana::{Act, By, News, Part, Reader};
 use crate::ops;
 
@@ -67,7 +67,17 @@ pub(crate) fn settle_batches(
         let before = l.observe_vault().unwrap();
         assert_eq!(before.state, a.header.prev_state);
         // The identical certificate without the proof cannot advance the vault.
-        refused(l.execute_action(&settle(&a.header, n.certify(&a.header, &[0, 1, 2]))), "InvalidInstructionData");
+        let h = &a.header;
+        let cert = n.certify(h, &[0, 1, 2]);
+        let signed = signatures_of(&cert, &cert_message(&h.digest(&HostKeccak256)), 3).unwrap();
+        let payer = l.payer().unwrap();
+        let last = if h.inbox == 0 { SYSTEM } else { l.record(vault::DEPOSIT_SEED, h.inbox - 1) };
+        let accounts = vec![
+            signer(payer), rw(l.vault()), rw(l.record(vault::BATCH_SEED, h.seq)), ro(last),
+            ro(l.record(vault::DEPOSIT_SEED, h.inbox)), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM),
+        ];
+        let data = [&[vault::SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat();
+        refused(l.send(&[signed, l.ix(accounts, data)], &[payer], CALL_UNITS), "InvalidInstructionData");
         assert_eq!(l.observe_vault().unwrap().state, before.state);
         if check_corrupt {
             // Corrupted proof words (identical action + `keep: true`, differing in one word alone)
@@ -154,10 +164,6 @@ fn next(l: &impl L1Adapter, vault: Address, post: Digest, exits: &[Exit]) -> Hea
     }
 }
 
-fn settle(h: &Header, cert: Certificate) -> L1Action {
-    L1Action::SettleBatch { header: *h, cert: cert.into() }
-}
-
 /// Why something is refused: by a check of this client's, or by the program's, whose error it is.
 #[derive(Clone, Copy)]
 struct Why<'a> {
@@ -231,7 +237,7 @@ fn prove_payments<L: L1Adapter>(
     }
     *ledger = b.ledger().clone();
     let h = next(l, n.manifest.vault_address().unwrap(), ledger.commitment(), exits);
-    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { panic!("a proof vault") };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
     let tape = b.proving_tape();
     let job = ProverJob::L1TransparentSpan {
         job_id: 0, first_seq: h.seq, last_seq: h.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&tape)),
@@ -754,7 +760,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     assert!(execution_name(&n.manifest).unwrap_err().contains("does not name its sealed key"));
     n.manifest.execution = L1ExecutionKind::in_room(format!("small:{}", hex::encode(sealed_key_digest(&vk_words))));
 
-    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
     assert_eq!(room_name(room), ROOMS[0].0);
 
     let l = n.open();
@@ -956,7 +962,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
         let public = PublicPart { slot: s.slot_at(s.slot).unwrap(), inbox: s.inbox, deposits, items: vec![], prices: [1, 1, 1_000], ..PublicPart::default() };
         let a = assemble(env, state, &public, &[], false).unwrap();
         assert_eq!(a.deposits.len(), s.pending_deposits.len());
-        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
         let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: s.seq, last_seq: s.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)) };
         let made = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
         let ProverOutput::L1TransparentSpan { proof_words, .. } = made else { unreachable!() };
@@ -1105,7 +1111,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
         };
         let a = assemble(env, state, &public, &[], true).unwrap();
         assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
-        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
         let job = ProverJob::L1TransparentSpan { job_id: 0, first_seq: s.seq, last_seq: s.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)) };
         let made = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
         let ProverOutput::L1TransparentSpan { proof_words, .. } = made else { unreachable!() };
@@ -1363,8 +1369,8 @@ fn an_account_that_lands_while_it_is_observed_is_no_error() {
         if i == 2 {
             assert_eq!(keys[1..], [c.shell(&k)]);
             let exits = vec![Exit { recipient: k.pubkey().to_bytes(), amount: HELD, kind: dsig_solana_wire::ledger_run::ACCOUNT, data: crossing::marked(0, COUNTERS.as_array(), &c.at_count(9)) }];
-            let h = next(l, l.vault_address, [5; 50], &exits);
-            l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+            let h = next(l, l.vault_address, solana_key(&[5; 32]), &exits);
+            c.after_first_batch(&h);
             l.execute_action(&L1Action::LandAccount { first: h.seq, exits, index: 0, owner: COUNTERS.to_bytes(), data: c.at_count(9) }).unwrap();
             c.is_home(&k, &c.at_count(9));
         }
@@ -1906,7 +1912,7 @@ fn a_lost_proof_is_made_again() {
     assert!(made[0] == made[1]);
 }
 
-/// A committee's vault whose ledger runs the counter, on its L1.
+/// Account landing and reclamation, starting from snapshots of a proof vault on LiteSVM.
 struct Counting {
     n: Net,
     l: InMemoryLiteSvmL1,
@@ -1925,9 +1931,7 @@ impl Counting {
             max_seqs: 1,
             max_rounds: 1,
             ticket_bits: 1,
-            // Guest program accounts still require the legacy vault.
-            execution: L1ExecutionKind::CommitteeFastPath,
-            programs: vec![crate::config::ProgramEntry { address_hex: hex::encode(COUNTERS), elf_hex: hex::encode(elf) }],
+            execution: L1ExecutionKind::in_room("open"),
             program_id: Some([97; 32]),
             pool: false,
             ..KeygenOptions::new(dir.path().join("net"))
@@ -1935,7 +1939,47 @@ impl Counting {
         let made = generate_cluster_configs(&options).unwrap();
         let committee = (0..4).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
         let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
-        Counting { l: n.open(), n, holder: Keypair::new_from_array([0x61; 32]) }
+        let l = n.open();
+        l.rpc.add_program(COUNTERS.as_array(), &elf).unwrap();
+        // The crossing tests start after registration of the counter program.
+        let mover = l.pda(&[crossing::MOVER_SEED, &l.vault_address, COUNTERS.as_ref()]);
+        l.rpc.put(mover.as_array(), &l.program_id, crossing::MOVER_SEED.to_vec()).unwrap();
+        Counting { l, n, holder: Keypair::new_from_array([0x61; 32]) }
+    }
+
+    /// The exits under test include arbitrary changes to program data. Start
+    /// after the batch, without exercising settlement or manufacturing a proof.
+    fn after_first_batch(&self, h: &Header) {
+        use dsig_solana_wire::samasika::{V_DENSITY, V_TIP};
+        let l = &self.l;
+        let before = l.observe_vault().unwrap();
+        assert_eq!((before.seq, h.seq, before.inbox), (0, 0, 0));
+        assert_eq!(h.inbox, before.pending_deposits.len() as u64);
+        let taken: u64 = before.pending_deposits.iter().map(|d| d.amount).sum();
+        assert!(h.exits_total <= taken);
+        let digest = h.digest(&HostKeccak256);
+        let mut v = l.vault_data().unwrap();
+        v[vault::V_STATE..vault::V_LAST_BATCH].copy_from_slice(&h.post_state);
+        v[vault::V_LAST_BATCH..vault::V_SEQ].copy_from_slice(&h.leaves(&HostKeccak256));
+        let at = vault::settled_at(0);
+        v[at..at + 32].copy_from_slice(&digest);
+        v[vault::V_INBOX_CHAIN..vault::V_TAKEN].copy_from_slice(&h.inbox_chain);
+        v[V_TIP..V_DENSITY].copy_from_slice(&h.tip.to_bytes());
+        for (pos, value) in [(vault::V_SEQ, 1), (vault::V_INBOX, h.inbox), (vault::V_TAKEN, taken), (vault::V_EXITED, h.exits_total), (vault::V_SETTLED, before.slot)] {
+            v[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        l.rpc.snapshot_data(l.vault(), v);
+        if h.exits_total > 0 {
+            let payer = l.payer().unwrap().pubkey();
+            let mut b = vec![0; vault::BATCH_LEN];
+            b[..8].copy_from_slice(vault::BATCH_SEED);
+            b[vault::B_DIGEST..vault::B_EXITS].copy_from_slice(&digest);
+            b[vault::B_EXITS..vault::B_SETTLER].copy_from_slice(&h.exits_root);
+            b[vault::B_SETTLER..vault::B_PAYER].copy_from_slice(payer.as_ref());
+            b[vault::B_PAYER..vault::B_LEFT].copy_from_slice(payer.as_ref());
+            b[vault::B_LEFT..vault::B_LEFT + 8].copy_from_slice(&h.exits_total.to_le_bytes());
+            l.rpc.put(l.record(vault::BATCH_SEED, 0).as_array(), &l.program_id, b).unwrap();
+        }
     }
 
     fn at_count(&self, n: u64) -> Vec<u8> {
@@ -1976,7 +2020,7 @@ impl Counting {
 fn accounts_leave_and_land() {
     use dsig_solana_wire::ledger_run::ACCOUNT;
     let c = Counting::new();
-    let (n, l) = (&c.n, &c.l);
+    let l = &c.l;
     let keys: Vec<Keypair> = (0xC1..0xC4).map(|n| Keypair::new_from_array([n; 32])).collect();
     keys.iter().for_each(|k| c.sent(k));
     let s = l.observe_vault().unwrap();
@@ -1985,15 +2029,14 @@ fn accounts_leave_and_land() {
         assert_eq!((e.of.kind, &e.brings), (ACCOUNT, &[COUNTERS.as_ref(), &c.at_count(3)].concat()), "entry {i}");
     }
 
-    // What the ledger made of them is the committee's word here.
     let became = [c.at_count(9), vec![7; 6_000], vec![]];
     let exits: Vec<Exit> = vec![
         Exit { recipient: keys[0].pubkey().to_bytes(), amount: HELD, kind: ACCOUNT, data: crossing::marked(0, COUNTERS.as_array(), &became[0]) },
         Exit { recipient: keys[1].pubkey().to_bytes(), amount: HELD, kind: ACCOUNT, data: crossing::marked(1, COUNTERS.as_array(), &became[1]) },
         Exit::of(&Crossing::given_back(panzk_zkvm::solana_squared::step::claims::key_of(&s.pending_deposits[2].back_pubkey), HELD, 2)),
     ];
-    let h = next(l, l.vault_address, [5; 50], &exits);
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+    let h = next(l, l.vault_address, solana_key(&[5; 32]), &exits);
+    c.after_first_batch(&h);
     let land = |index: usize, data: &[u8]| l.execute_action(&L1Action::LandAccount { first: h.seq, exits: exits.clone(), index, owner: COUNTERS.to_bytes(), data: data.to_vec() });
     assert!(land(0, &c.at_count(8)).is_err(), "other bytes than it went home with");
     for (i, k) in keys.iter().enumerate() {
@@ -2023,8 +2066,8 @@ fn a_token_account_leaves_and_is_fetched() {
     let mut now = was.data.clone();
     now[64..72].copy_from_slice(&(has.amount - 7).to_le_bytes());
     let exits = vec![Exit { recipient: k, amount: e.of.amount, kind: ACCOUNT, data: crossing::marked(0, &was.owner, &now) }];
-    let h = next(l, l.vault_address, [5; 50], &exits);
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+    let h = next(l, l.vault_address, solana_key(&[5; 32]), &exits);
+    c.after_first_batch(&h);
     let fetch = L1Action::FetchToken { account: k };
     refused(l.execute_action(&fetch), STATE);
     let landed = l.execute_action(&L1Action::LandAccount { first: h.seq, exits, index: 0, owner: was.owner, data: now.clone() }).unwrap();
@@ -2033,16 +2076,16 @@ fn a_token_account_leaves_and_is_fetched() {
     println!("a token account leaves for {sent} units, lands for {landed}, is fetched for {fetched}");
 }
 
-/// A committee's vault that names a time ends like one that names its ledger. Nobody freezes it early. Then each account comes home out of the last
+/// Nobody freezes the vault early. Then each account comes home out of the last
 /// settled state as it was there, once, by what the light client has of it, and one that no batch took in as it left; and the vault has its rent.
 #[test]
-fn a_committee_vault_ends_and_accounts_come_home() {
+fn a_proof_vault_ends_and_accounts_come_home() {
     let c = Counting::new();
     let (n, l) = (&c.n, &c.l);
     let rent = l.observe_vault().unwrap().rent_exempt_minimum;
     let keys: Vec<Keypair> = (0xC1..0xC5).map(|n| Keypair::new_from_array([n; 32])).collect();
     keys[..3].iter().for_each(|k| c.sent(k));
-    // The last state, on the committee's word: one counted on, one grown, and one that its program had given up to go home.
+    // The last state: one counted on, one grown, and one that its program had given up to go home.
     let sealed = crossing::sealed_data(&BRIDGE, COUNTERS.as_array(), &c.at_count(12));
     let is = [(COUNTERS.to_bytes(), c.at_count(9)), (COUNTERS.to_bytes(), vec![7; 6_000]), (BRIDGE, sealed)];
     let mut b = Batch::new(n.manifest.step_chain().unwrap().instance(), &n.manifest.genesis_ledger().unwrap());
@@ -2051,7 +2094,7 @@ fn a_committee_vault_ends_and_accounts_come_home() {
     }
     let last = b.ledger();
     let h = next(l, l.vault_address, last.commitment(), &[]);
-    l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+    c.after_first_batch(&h);
     c.sent(&keys[3]);
 
     let land = |i: usize, data: &[u8]| {
@@ -2085,20 +2128,17 @@ fn a_committee_vault_ends_and_accounts_come_home() {
 fn what_waits_for_a_key_leaves_a_dead_vault() {
     use panzk_zkvm::solana_squared::evidence::VkDesc;
     use panzk_zkvm::solana_squared::step::l1_claims::escape_message;
-    let c = Counting::new();
-    let (n, l) = (&c.n, &c.l);
+    let (n, mut last, owners) = step_net();
+    let l = &n.open();
     let rent = l.observe_vault().unwrap().rent_exempt_minimum;
     let (holder, keys) = (SigningKey::from_bytes(&[0x51; 32]), Keys::new([24; 32]));
     let pk = holder.verifying_key().to_bytes();
     let unmade = |vk, number| wind_out::Unmade { vk, floor: None, commitment: crate::book::PLAIN, number };
     let [hers, his] = [unmade(step::claims::vk_of(&VkDesc::Signer(pk)), 0), unmade(keys.vk(), 3)];
-    let mut b = Batch::new(n.manifest.step_chain().unwrap().instance(), &n.manifest.genesis_ledger().unwrap());
     for of in [hers, his] {
         l.deposit(HELD, &solana_key(&ledger_run::bytes(&of.address())), None).unwrap();
-        b.deposit(of.address(), HELD).unwrap();
     }
-    let last = b.ledger();
-    let h = next(l, l.vault_address, last.commitment(), &[]);
+    let (h, settle) = prove_payments(&n, l, &mut last, &owners[0], &[]);
     l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
 
     let homes: [Address; 2] = [[0xF4; 32], [0xF5; 32]];
@@ -2128,17 +2168,16 @@ fn what_waits_for_a_key_leaves_a_dead_vault() {
     assert_eq!(l.observe_vault().unwrap().vault_lamports, rent);
 }
 
-/// Who opens a vault says when it may end. One that names its ledger has to say so; one of the committee's that names no time never ends.
 /// A step ledger has keys of 32 bytes. An entry for a longer one would keep every batch after it from settling, and then the vault could be ended.
 #[test]
 fn a_deposit_that_no_batch_can_take_in_is_refused() {
-    let c = Counting::new();
+    let l = net().open();
     let mut to = [0; 50];
     to[..32].copy_from_slice(&A);
     to[49] = 1;
-    refused(c.l.deposit(1_000_000, &to, None), "InvalidInstructionData");
+    refused(l.deposit(1_000_000, &to, None), "InvalidInstructionData");
     to[49] = 0;
-    c.l.deposit(1_000_000, &to, None).unwrap();
+    l.deposit(1_000_000, &to, None).unwrap();
 }
 
 /// The same producers can bootstrap either proof vault with their roster.
@@ -2225,7 +2264,7 @@ fn a_vault_ends_only_at_a_time_it_named() {
 }
 
 /// End-to-end 4-way fee & void-reserve conservation on a real proof-settled LiteSVM vault:
-/// explicit `L1ExecutionKind::in_room("open")` network (no `CommitteeFastPath` or `net()`),
+/// explicit `L1ExecutionKind::in_room("open")` network,
 /// real 2D `(bytes, trace_bits)` metering + valid vs void blind orders settled by
 /// `L1Action::SettleTrustlessProof` (failing when proofs/claims are skipped or corrupted),
 /// vault pays `SETTLER` strictly to the proof carrier (refusing passive & committee signers
@@ -2254,7 +2293,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
 
     const ONE_SOL: u64 = 1_000_000_000;
 
-    // Explicit proof-settled network in the `open` room (zero dependency on `net()` or CommitteeFastPath).
+    // Explicit proof-settled network in the `open` room.
     let dir = tempfile::tempdir().unwrap();
     let execution = L1ExecutionKind::in_room("open");
     let options = KeygenOptions {
@@ -2302,7 +2341,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         };
         let a = assemble(env, state, &public, blind, true).unwrap();
         assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
-        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution;
         let job = ProverJob::L1TransparentSpan {
             job_id: 0,
             first_seq: s.seq,

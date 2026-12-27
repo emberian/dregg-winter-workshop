@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::{fs, path::Path, process::Command};
 
-// The settlement of a SolanaSquared batch, which solana-squared-node compiles as it is here.
+// The settlement of a SolanaSquared batch, which solana-squared-runtime compiles as it is here.
 mod settlement {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -260,9 +260,6 @@ fn native_calls_match_lean() {
     });
     audit.compare("kept", "Settlement", "Settlement.kept", |f| {
         settlement::kept(|op| f(label(op, op.name())))
-    });
-    audit.compare("vouched", "Settlement", "Settlement.vouched", |f| {
-        settlement::vouched(|op| f(label(op, op.name())))
     });
     audit.compare("clean", "Settlement.Clean", "Settlement.Clean.driver", |f| {
         settlement::clean(|op| f(label(op, op.name())))

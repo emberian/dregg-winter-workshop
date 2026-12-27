@@ -26,7 +26,7 @@ use crate::rehearse_config::Part;
 #[rustfmt::skip]
 #[path = "l1_settlement.rs"]
 pub(super) mod program;
-use program::{SettlementOp, kept, vouched, worked};
+use program::{SettlementOp, kept, worked};
 
 /// Deposits or exits told in one `CHECK_FLOWS`.
 const FLOWS: usize = 20;
@@ -54,11 +54,19 @@ pub(super) const CLOSED_AT_ONCE: usize = 16;
 
 /// What L1 does before the vault settles.
 pub(super) enum Work<'a> {
-    /// The vault takes its committee's word.
-    Vouched,
     Check(Check<'a>),
     #[cfg(feature = "last-proof")]
     Last(LastCheck<'a>),
+}
+
+impl<'a> Work<'a> {
+    fn check(&self) -> Option<Check<'a>> {
+        match self {
+            Self::Check(c) => Some(*c),
+            #[cfg(feature = "last-proof")]
+            Self::Last(_) => None,
+        }
+    }
 }
 
 /// A last proof, and what its batch took in and paid.
@@ -304,13 +312,12 @@ impl<R: L1Rpc> VaultClient<R> {
         }
         let by = self.payer()?;
         let keep = keep && matches!(work, Work::Check(_));
-        let (shown, lends) = if let Work::Check(c) = &work { (c.shown, true) } else { (None, false) };
+        let (shown, lends) = work.check().map_or((None, false), |c| (c.shown, true));
         if let Err(e) = self.begins_with(shown.map_or(&[], |s| &s.checks)) {
             eprintln!("the accounts of proofs that this settler has left stay for now: {e}");
         }
         let mut s = Settling { l1: self, h, cert, by, work, keep, calls: 0, told: 0, sent: (0, 0), flying: vec![], units: 0, slot: 0, seen: None, hash: None, claimed: false, refused: vec![] };
         let (begun, mut times) = (Instant::now(), String::new());
-        let by_word = matches!(s.work, Work::Vouched);
         let ask = |op: SettlementOp| {
             if op == SettlementOp::Settle && s.sent.0 > 0 {
                 eprintln!("{}", Part::Settlement.line(h.seq, &format!(": {} transactions are with L1, and the one that settles is not", s.sent.0)));
@@ -320,7 +327,7 @@ impl<R: L1Rpc> VaultClient<R> {
             times += &format!(" {} {}", op.name(), asked.elapsed().as_millis());
             r
         };
-        let settled = if by_word { vouched(ask) } else if keep { kept(ask) } else { worked(ask) };
+        let settled = if keep { kept(ask) } else { worked(ask) };
         // Solana says of a purse that is empty no more than the number 1.
         let settled = settled.map_err(|e| e + &self.lacks_for(shown, lends))?;
         if settled {
@@ -522,17 +529,7 @@ impl<R: L1Rpc> Settling<'_, R> {
 
     /// Where the work's account is.
     fn address(&self) -> Result<Pubkey, String> {
-        match self.work {
-            Work::Vouched => Err("a vault that takes its committee's word has no work done".into()),
-            Work::Check(_) => Ok(self.l1.check_address()?.0),
-            #[cfg(feature = "last-proof")]
-            Work::Last(_) => Ok(self.l1.check_address()?.0),
-        }
-    }
-
-    /// The work's account. Lamports that somebody sent to an address nobody has made an account at are none.
-    fn account(&self) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.l1.account(&self.address()?)?.filter(|a| a.owner == self.l1.program_id).map(|a| a.data))
+        Ok(self.l1.check_address()?.0)
     }
 
     fn ask(&mut self, op: SettlementOp) -> Result<bool, String> {
@@ -593,13 +590,9 @@ impl<R: L1Rpc> Settling<'_, R> {
                 }
                 self.no(format!("batch {} is of slot {}, which has not begun: L1 is in {now:?}", h.seq, h.tip.slot))
             }
-            SettlementOp::Held => match self.work {
-                // The rest of a check is long, and says nothing more.
-                Work::Check(_) => Ok(self.now(&self.address()?, HEAD)?.is_some()),
-                _ => Ok(self.account()?.is_some()),
-            },
+            SettlementOp::Held => Ok(self.now(&self.address()?, HEAD)?.is_some()),
             SettlementOp::Fits => {
-                if let Work::Check(c) = &self.work {
+                if let Some(c) = self.work.check() {
                     let Some(held) = l1.rpc.latest_head(&self.address()?, HEAD, self.slot)? else { return Ok(false) };
                     // The account of a check can hold the rent that the next proof about private notes needs: then it is closed, and made again when all of them are read.
                     let space = c.shown.map_or(0, |s| s.space);
@@ -619,10 +612,7 @@ impl<R: L1Rpc> Settling<'_, R> {
                 Ok(self.claimed && self.make()?)
             }
             SettlementOp::Rush => self.rush(),
-            SettlementOp::Work => match &self.work {
-                Work::Check(_) => Ok(self.claims()? && self.check()?),
-                _ => Ok(false),
-            },
+            SettlementOp::Work => Ok(self.claims()? && self.check()?),
             SettlementOp::Settle => self.finish(),
             SettlementOp::Ours => {
                 let v = l1.vault_data()?;
@@ -650,19 +640,15 @@ impl<R: L1Rpc> Settling<'_, R> {
     }
 
     fn between(&self) -> &[[u8; 32]] {
-        if let Work::Check(c) = &self.work { c.between } else { &[] }
+        if let Some(c) = self.work.check() { c.between } else { &[] }
     }
 
     /// Make the work's account and begin it, in one transaction.
     fn make(&mut self) -> Result<bool, String> {
         let l1 = self.l1;
-        let all = match &self.work {
-            Work::Check(c) => {
-                let (at, seed) = l1.check_address()?;
-                l1.check_opened(c, at, &seed, self.keep)?
-            }
-            _ => return Ok(false),
-        };
+        let Some(c) = self.work.check() else { return Ok(false) };
+        let (at, seed) = l1.check_address()?;
+        let all = l1.check_opened(&c, at, &seed, self.keep)?;
         // Whatever is made after this goes on from it, so a block that has it is enough. But one that is refused is refused for good.
         self.sent_all(&[Call::new(all, CALL_UNITS)], false)
     }
@@ -801,7 +787,7 @@ impl<R: L1Rpc> Settling<'_, R> {
     /// Send what the check lacks, and come back when a block has so much of it that the settlement can go out: the rest lands before that one does. Whether it did is seen by L1's
     /// answer to the settlement.
     fn rush(&mut self) -> Result<bool, String> {
-        let Work::Check(c) = self.work else { return Ok(false) };
+        let Some(c) = self.work.check() else { return Ok(false) };
         // A batch that is told in several transactions is told when its check is seen to be done.
         if !(std::mem::take(&mut self.claimed) || self.claims()?) || self.settlement(true)?.0.len() > 0 {
             return Ok(false);
@@ -815,7 +801,7 @@ impl<R: L1Rpc> Settling<'_, R> {
 
     /// Write what the check does not have of the proof, and check it.
     fn check(&mut self) -> Result<bool, String> {
-        let Work::Check(c) = self.work else { return Ok(false) };
+        let Some(c) = self.work.check() else { return Ok(false) };
         self.check_at(c, self.address()?, self.keep)
     }
 
@@ -886,27 +872,22 @@ impl<R: L1Rpc> Settling<'_, R> {
         data.extend(self.between().as_flattened());
         let last = if h.inbox == 0 { SYSTEM } else { l1.record(vault::DEPOSIT_SEED, h.inbox - 1) };
         let (batch, next) = (l1.record(vault::BATCH_SEED, h.seq - self.between().len() as u64), l1.record(vault::DEPOSIT_SEED, h.inbox));
-        let mut accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM)];
-        let (mut tells, mut close, mut checks) = (Vec::new(), Vec::new(), Vec::new());
-        if !matches!(self.work, Work::Vouched) {
-            let at = self.address()?;
-            accounts.push(ro(at));
-            let op = vault::CHECK_CLOSE;
-            if !self.keep {
-                close.push(l1.ix(vec![signer(self.by), rw(at)], vec![op]));
-            }
-            tells = match &self.work {
-                Work::Check(c) => {
-                    let claims = c.shown.map(|_| l1.claims_address()).transpose()?.map(|a| a.0);
-                    close.extend(claims.map(|a| l1.ix(vec![signer(self.by), rw(a)], vec![vault::CLAIMS_CLOSE])));
-                    checks = c.shown.map(|s| self.unchecked(&s.checks)).transpose()?.unwrap_or_default();
-                    self.tells(at, c.flows, &sealed_key_digest(c.vk_words), claims, fresh)?
-                }
-                #[cfg(feature = "last-proof")]
-                Work::Last(c) => self.tells(at, c.flows, &c.proof.key()?, None, fresh)?,
-                _ => vec![],
-            };
+        let at = self.address()?;
+        let accounts = vec![signer(self.by), rw(l1.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM), ro(at)];
+        let mut close = Vec::new();
+        if !self.keep {
+            close.push(l1.ix(vec![signer(self.by), rw(at)], vec![vault::CHECK_CLOSE]));
         }
+        let (mut tells, checks) = match &self.work {
+            Work::Check(c) => {
+                let claims = c.shown.map(|_| l1.claims_address()).transpose()?.map(|a| a.0);
+                close.extend(claims.map(|a| l1.ix(vec![signer(self.by), rw(a)], vec![vault::CLAIMS_CLOSE])));
+                let checks = c.shown.map(|s| self.unchecked(&s.checks)).transpose()?.unwrap_or_default();
+                (self.tells(at, c.flows, &sealed_key_digest(c.vk_words), claims, fresh)?, checks)
+            }
+            #[cfg(feature = "last-proof")]
+            Work::Last(c) => (self.tells(at, c.flows, &c.proof.key()?, None, fresh)?, Vec::new()),
+        };
         let whole = |tells: &[Instruction]| -> Vec<Instruction> {
             let settle = l1.ix(accounts.clone(), data.clone());
             signatures.clone().into_iter().chain(tells.iter().cloned()).chain([settle]).chain(close.clone()).collect()
@@ -944,7 +925,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             return Ok(true);
         }
         // It was sent as soon as a block had the end of the check. If that block is gone it was refused for that, and the work is still to be gone on with.
-        if flying.is_empty() && !matches!(self.work, Work::Vouched) {
+        if flying.is_empty() {
             let there = self.l1.rpc.data_prefix(&self.address()?, HEAD)?.map(|d| words(&d));
             if !there.is_some_and(|w| w.len() * 8 == HEAD && w[machine::c::PHASE] >= machine::DONE) {
                 return Err(format!("the block with the end of batch {}'s check was lost: {}", self.h.seq, self.refused.join("; ")));

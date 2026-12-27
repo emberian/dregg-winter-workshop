@@ -639,14 +639,12 @@ pub fn asked(path: &str) -> bool {
 }
 
 fn named(m: &NetworkManifest) -> Result<Named, String> {
-    let (by, room) = match &m.execution {
-        L1ExecutionKind::L1ZkProof { room, .. } => ("proof", room_name(room)),
-        L1ExecutionKind::CommitteeFastPath => ("committee", ""),
-    };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
+    let room = room_name(room);
     // What a batch of the room has place for.
     let room = ROOMS.iter().find(|r| r.0 == room).map_or(Value::Null, |(name, r)| json!({ "name": name, "deposits": r.deposits + r.credits, "transactions": r.transactions, "exits": r.exits, "accounts": r.creates }));
     let text = |a: [u8; 32]| bs58::encode(a).into_string();
-    Ok(Named { vault: text(m.vault_address()?), program: text(m.program_id()?), by, room, slot_len: m.slot_len })
+    Ok(Named { vault: text(m.vault_address()?), program: text(m.program_id()?), by: "proof", room, slot_len: m.slot_len })
 }
 
 pub struct ExplorerOptions {

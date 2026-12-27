@@ -13,6 +13,17 @@ use solana_squared_node::markets::{MarketAct, Markets, MarketsEnv, holding};
 use solana_squared_node::outcomes::{Asks, Reads, Watch};
 
 const FEE: u64 = 5_000;
+const NO_MARKET_PROOF: &str = "the batch proof cannot settle this action";
+
+/// Proof genesis has no spendable demo purse. Exercise refusal on the
+/// live network and check that no batch moved the ledger.
+fn takers_only(n: &Net) -> bool {
+    let network = n.m().cipherclerk_network_json().unwrap();
+    assert_eq!(network["settledBy"], "proof");
+    assert_eq!(network["mosaicVenues"], true);
+    let cfg = n.m().genesis_markets.as_ref().unwrap();
+    cfg.proof_shapes.is_some() && cfg.house_lamports == 0
+}
 
 fn signature(sk: &SigningKey, message: &[u8]) -> String {
     hex::encode(sk.sign(message).to_bytes())
@@ -68,11 +79,20 @@ fn account(sk: &SigningKey) -> Payer {
 }
 
 #[test]
-fn spline_dealer_quote_and_bearer_inventory() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+fn spline_dealer_quote_and_bearer_inventory_only_with_proved_writes() {
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
     n.still();
     let house = n.key("house.key");
     let claims = n.get("/claims");
+    if takers_only(&n) {
+        let markets = claims["claims"].as_array().unwrap();
+        assert!(markets.iter().all(|c| c["dealer"].is_null()));
+        let p = n.m().genesis_pool.as_ref().unwrap();
+        let mut of = ClaimsConfig::standard([p.pool_lamports, p.pool_tokens]).into_iter().find(|c| c.dealer.is_some()).unwrap();
+        of.name = "A new dealer".into();
+        n.reject(MarketAct::Claims { of: Act::Open { of } }, NO_MARKET_PROOF);
+        return;
+    }
     let c = claims["claims"].as_array().unwrap().iter()
         .find(|c| c["dealer"]["nurbsDensity"].as_array().is_some_and(|v| !v.is_empty())).unwrap();
     let market = root(&c["of"]["address"]);
@@ -103,10 +123,16 @@ fn spline_dealer_quote_and_bearer_inventory() {
 }
 
 #[test]
-fn ladder_post_sweep_and_signed_tap() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+fn ladder_post_sweep_and_signed_tap_only_with_proved_writes() {
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
     n.still();
-    let sk = n.key("house.key");
+    let sk = if takers_only(&n) {
+        let signer = user(94);
+        n.open_account(&signer);
+        signer
+    } else {
+        n.key("house.key")
+    };
     let owner = addr(&sk);
     let key = holding(&owner, 0);
     let cfg = n.m().genesis_markets.as_ref().unwrap();
@@ -141,8 +167,13 @@ fn ladder_post_sweep_and_signed_tap() {
         match leg.action {
             DarkLadderMove::ClearFlow { .. } => unreachable!(),
             DarkLadderMove::PostBin { .. } => {
-                let r = n.market(MarketAct::DarkLadderPost { owner_key: key, signer_pubkey_hex: pk, price, lots: 2,
-                    salt, fee: FEE, signature_hex: sig });
+                let post = MarketAct::DarkLadderPost { owner_key: key, signer_pubkey_hex: pk, price, lots: 2,
+                    salt, fee: FEE, signature_hex: sig };
+                if takers_only(&n) {
+                    n.reject(post, "the dark ladder proof covers sweeps only");
+                    return;
+                }
+                let r = n.market(post);
                 assert_eq!(num(&r["tokensDeposited"]), 2 * lot);
                 assert_eq!(after.book[0].owner, owner);
             }
@@ -181,9 +212,9 @@ fn ladder_post_sweep_and_signed_tap() {
 }
 
 #[test]
-fn lp_gauge_burn_after_a_fee_paying_trade() {
+fn lp_gauge_burn_after_a_fee_paying_trade_only_with_proved_writes() {
     use solana_squared_node::demo_seed::{SeedDemoArgs, seed_demo};
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
     n.still();
     assert_eq!(n.get("/markets")["autopoieticVenues"], json!([]));
     // The seeder submits LockShieldedLp, Endow and TradeWithFeeSplit in
@@ -191,7 +222,28 @@ fn lp_gauge_burn_after_a_fee_paying_trade() {
     let mut args = SeedDemoArgs::for_localnet(&n.of.dir);
     args.no_agent = true;
     args.seed_flow_maker = false;
-    assert_eq!(seed_demo(&args).unwrap().markets.autopoietic_venues, 1);
+    let seeded = seed_demo(&args).unwrap().markets;
+    if takers_only(&n) {
+        assert_eq!(seeded.autopoietic_venues, 0);
+        assert_eq!(n.get("/markets")["autopoieticVenues"], json!([]));
+        // The taker pool exists, but it cannot debit a native signing key to fund a gauge.
+        use panzk_zkvm::solana_squared::fission::{Ask, Order};
+        let e = MarketsEnv::of(n.m().genesis_markets.as_ref().unwrap()).unwrap();
+        let signer = user(95);
+        n.open_account(&signer);
+        let owner_key = holding(&addr(&signer), 0);
+        n.deposit(&address_of(&owner_key), 1_000_000);
+        let account = n.shown(&owner_key);
+        let until = n.still().1;
+        let order = Order { pool: wide(&e.clmm), asset: e.asset, ask: Ask { sell: false, amount: 100_000, least: 1 }, fee: FEE, until };
+        let digest = order.signed_digest(&n.inst, &owner_key, account.nonce);
+        n.reject(MarketAct::Order {
+            venue: e.clmm, owner_key, signer_pubkey_hex: hex::encode(addr(&signer)), sell: false,
+            amount: 100_000, least: 1, limit: None, fee: FEE, until, signature_hex: signature(&signer, &digest),
+        }, "sign the order with the one-time key");
+        return;
+    }
+    assert_eq!(seeded.autopoietic_venues, 1);
     n.still();
     let sk = n.key("house.key");
     let holder = holding(&addr(&sk), 0);
@@ -231,22 +283,24 @@ fn lp_gauge_burn_after_a_fee_paying_trade() {
 }
 
 #[test]
-fn two_market_margin_pays_claimant_and_refunds_owner() {
-    let n = Net::up(L1ExecutionKind::CommitteeFastPath);
+fn two_market_margin_pays_claimant_and_refunds_owner_only_with_proved_writes() {
+    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
     let owner = n.key("house.key");
     let claimant = user(92);
     n.open_account(&claimant);
     let from = n.still().1 + 4;
     let q = 1_000_000u64;
-    let markets: Vec<_> = [1, 2].into_iter().map(|cut| {
-        let of = ClaimsConfig {
+    let opening = |cut| Act::Open { of: ClaimsConfig {
             name: format!("Pool price above {cut}"), reads: Reads::TokensForSol,
             shape: Shape::Ranges { cuts: vec![cut] }, legs: vec!["Below".into(), "Above".into()],
             q, watch: Watch { from, every: 1, count: 1, asks: Asks::Last },
             given: None, rule_hex: None, dealer: None, deadline: from + 8,
-        };
-        root(&n.claim(Act::Open { of })["address_hex"])
-    }).collect();
+    } };
+    if takers_only(&n) {
+        n.reject(MarketAct::Claims { of: opening(1) }, NO_MARKET_PROOF);
+        return;
+    }
+    let markets: Vec<_> = [1, 2].into_iter().map(|cut| root(&n.claim(opening(cut))["address_hex"])).collect();
     let receiver = |k: &SigningKey| Receiver::Account { signer_pubkey_hex: hex::encode(addr(k)) };
     let destinations = Destinations { claimant: receiver(&claimant), refund: receiver(&owner) };
     let coef = vec![vec![-2i64, -1], vec![-1, -1]];

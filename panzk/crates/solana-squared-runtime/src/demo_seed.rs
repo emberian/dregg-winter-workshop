@@ -675,14 +675,14 @@ impl Seeder {
                 reason: Some("--no-agent passed".into()),
             });
         }
-        if network["settledBy"] != "committee" || self.m.producers.is_none() {
+        if network["agents"] != true || self.m.producers.is_none() {
             return Ok(AgentSeedReport {
                 status: "skipped_unsupported".into(),
                 address: None,
                 treasury: 0,
                 reserve: 0,
                 epoch_cap: 0,
-                reason: Some("network advertises agents=false (requires multi-producer block draws and agent support)".into()),
+                reason: Some("network does not advertise agents (requires multi-producer block draws and agent support)".into()),
             });
         }
 
@@ -1369,7 +1369,7 @@ impl Seeder {
         Ok(hex::encode(admission.to_bytes().map_err(|e| format!("{e:?}"))?))
     }
 
-    /// Idempotently seed a funded Pareto bounty contract where a committee settles and offers exist.
+    /// Idempotently seed a funded Pareto bounty contract where the network supports contracts and offers exist.
     fn seed_bounty(
         &self,
         args: &SeedDemoArgs,
@@ -1389,13 +1389,13 @@ impl Seeder {
                 reason: None,
             });
         }
-        if network["settledBy"] != "committee" {
+        if network["contracts"] != true {
             return Ok(BountySeedReport {
                 status: "skipped_unsupported".into(),
                 contracts_total: contracts.len(),
                 contract_address: None,
                 bounty_lamports: 0,
-                reason: Some("network advertises contracts=false".into()),
+                reason: Some("network does not advertise contracts".into()),
             });
         }
 

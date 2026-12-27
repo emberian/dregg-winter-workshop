@@ -143,20 +143,14 @@ fn check_l1(m: &NetworkManifest, out: &mut Findings) {
         crate::vault_program::circuits_named(m)?;
         let l1 = VaultClient::new(rpc, m, None, None)?;
         l1.check_vault(m)?;
-        let what = match &m.execution {
-            L1ExecutionKind::L1ZkProof { .. } if m.proof_programs().is_some() => "batch and escape VK digests match",
-            L1ExecutionKind::L1ZkProof { .. } => "execution and VK digests match",
-            _ => "execution matches, no proof VK required",
-        };
+        let what = if m.proof_programs().is_some() { "batch and escape VK digests match" } else { "execution and VK digests match" };
         Ok(format!("{}  {what}", l1.vault()))
     };
     finding(out, "L1 vault / VK", check());
 }
 
 fn artifacts(m: &NetworkManifest) -> Result<String, String> {
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else {
-        return Ok("this execution mode requires no external proof room".into());
-    };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let name = room_name(room);
     crate::core::room(name)?;
     let files = deploy::read_at_run_time(Some(name), m.execution.takes_roots())?;

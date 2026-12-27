@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+//! `a_member_takes_the_state_after_a_batch_that_it_has` settles through the L1 prover. Other consensus tests supply an in-memory check.
 //! A cluster on a network that delays, drops, doubles, reorders and partitions, with nodes that crash and members that cheat.
 //!
-//! The nodes are [`NodeCore`]s with their logs on disk, the proofs are proofs, and L1 is the vault's program in LiteSVM. Only time and the
-//! network are made here: one queue of events, ordered by a clock that nothing waits for, from one seed. An auditor reads every message
+//! The nodes run [`NodeCore`] with their logs on disk. The vault runs in LiteSVM.
+//! One seed drives the clock and network. An auditor reads every message
 //! when it is sent, whether it arrives or not, so what an honest node ever signed is what is judged at the end.
 //!
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so cargo test --profile measure -p solana-squared-node --test chaos_netsim -- --nocapture
@@ -95,6 +96,7 @@ fn address(k: &SigningKey) -> [u8; 32] {
 struct Cluster {
     made: GeneratedCluster,
     manifest: NetworkManifest,
+    prove: bool,
     so: Vec<u8>,
     _dir: tempfile::TempDir,
 }
@@ -103,11 +105,16 @@ fn cluster(of: (u32, u32), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Clu
     cluster_with(of, |_| (), change)
 }
 
+fn proof_cluster(change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
+    let mut c = cluster((4, 1), change);
+    Arc::get_mut(&mut c).unwrap().prove = true;
+    c
+}
+
 fn cluster_with((n, f): (u32, u32), options: impl FnOnce(&mut KeygenOptions), change: impl FnOnce(&mut NetworkManifest)) -> Arc<Cluster> {
     let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
     let dir = tempfile::tempdir().unwrap();
-    // L1 goes by the members' signatures: a test that wants proofs says so.
-    let mut o = KeygenOptions { execution: solana_squared_node::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
+    let mut o = KeygenOptions { no_lattice_tibe: true, committee_size: n, fault_bound: f, ticket_bits: 2, max_seqs: 24, max_rounds: 6, ..KeygenOptions::new(dir.path().join("net")) };
     options(&mut o);
     let made = generate_cluster_configs(&o).unwrap();
     let mut manifest = made.manifest.clone();
@@ -122,7 +129,7 @@ fn cluster_with((n, f): (u32, u32), options: impl FnOnce(&mut KeygenOptions), ch
     }
     manifest.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
     change(&mut manifest);
-    Arc::new(Cluster { made, manifest, so: std::fs::read(&so).unwrap(), _dir: dir })
+    Arc::new(Cluster { made, manifest, prove: false, so: std::fs::read(&so).unwrap(), _dir: dir })
 }
 
 impl Cluster {
@@ -384,8 +391,8 @@ struct Sim {
 
 fn name(by: PeerId, a: &L1Action) -> &'static str {
     match a {
-        L1Action::SettleBatch { .. } if by == PeerId::Sequencer => "settle",
-        L1Action::SettleBatch { .. } => "rescue",
+        L1Action::SettleTrustlessProof { .. } | L1Action::SimulatedCheck { .. } if by == PeerId::Sequencer => "settle",
+        L1Action::SettleTrustlessProof { .. } | L1Action::SimulatedCheck { .. } => "rescue",
         L1Action::Slash { evidence: Evidence::Broken(_), .. } => "slash broken promise",
         L1Action::Slash { .. } => "slash equivocation",
         L1Action::WindOut => "wind out",
@@ -400,12 +407,12 @@ impl Sim {
     }
 
     fn with_purse(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>, allowance: Option<PurseToml>) -> Self {
-        Self::from_state(c, seed, corrupt, risk, allowance, None)
+        Self::from_state(c, seed, corrupt, risk, allowance, None, USERS)
     }
 
-    fn from_state(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>, allowance: Option<PurseToml>, genesis: Option<DeskState>) -> Self {
+    fn from_state(c: &Arc<Cluster>, seed: u64, corrupt: u32, risk: Option<RiskToml>, allowance: Option<PurseToml>, genesis: Option<DeskState>, funded: usize) -> Self {
         let l1 = bootstrap_l1(&c.manifest, &c.so, &c.made.keys_dir).unwrap();
-        for u in (0..USERS).map(user) {
+        for u in (0..funded).map(user) {
             l1.deposit(100 * SOL, &solana_key(&address(&u)), None).unwrap();
         }
         let purse = Arc::new(load_solana_keypair(c.key("finder.key")).unwrap());
@@ -484,7 +491,12 @@ impl Sim {
             cfg.flow_secret_file = cfg.flow_secret_file.map(|_| self.dir.path().join(format!("committee-{i}.flow.key")));
         }
         let genesis = self.genesis.clone();
-        let mut node = NodeCore::open_from(&cfg, &self.c.manifest, |env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok)).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
+        let initial = |env: &solana_squared_node::book::Env| genesis.map_or_else(|| DeskState::genesis(env, &self.c.manifest), Ok);
+        let mut node = if self.c.prove {
+            NodeCore::open_from(&cfg, &self.c.manifest, initial)
+        } else {
+            NodeCore::open_simulation(&cfg, &self.c.manifest, initial)
+        }.unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         node.check_beside();
         self.nodes.insert(p, Some(node));
@@ -615,7 +627,7 @@ impl Sim {
         let hit = self.crashes.iter().position(|c| c.who == p && effects.iter().any(|e| Self::moment(e) == Some(c.at)));
         let crash = hit.map(|i| self.crashes.remove(i));
         for e in effects {
-            if self.dies_settling && matches!(&e, NodeEffect::SubmitL1(L1Action::SettleBatch { .. })) && p == SEQ {
+            if self.dies_settling && matches!(&e, NodeEffect::SubmitL1(L1Action::SettleTrustlessProof { .. } | L1Action::SimulatedCheck { .. })) && p == SEQ {
                 self.down(SEQ, false);
                 return;
             }
@@ -696,9 +708,13 @@ impl Sim {
     /// L1 carries out `a` of node `p`.
     fn lands(&mut self, p: PeerId, a: &L1Action, answered: bool) {
         let by = if p == SEQ || matches!(p, PeerId::Prover(_)) { &self.l1 } else { &self.finder };
-        let r = by.execute_action(a);
+        if matches!(a, L1Action::SimulatedCheck { .. }) {
+            assert_eq!(by.execute_action(a).unwrap_err(), "a simulated check cannot be submitted to L1");
+        }
+        let r = if self.c.prove { by.execute_action(a) } else { by.simulate_action(a) };
         if std::env::var_os("CHAOS_LOG").is_some() {
-            println!("{:>7} {p:?} {}: {r:?}", self.now, name(p, a));
+            let source = if matches!(a, L1Action::SimulatedCheck { .. }) { " (simulated check)" } else { "" };
+            println!("{:>7} {p:?} {}{source}: {r:?}", self.now, name(p, a));
         }
         self.acts.push((p, name(p, a), r));
         if answered {
@@ -1250,6 +1266,15 @@ fn an_empty_purse_does_not_stop_the_vault() {
 
 // --- A ledger that is longer than any message ---
 
+// Start with one deposit so the first state predates the first snapshot. Each subsequent
+// deposit advances the proof ledger by one batch, independently of any wallet signature.
+fn deposit_batch(s: &mut Sim, n: usize) {
+    let seq = s.vault().seq;
+    s.l1.deposit(1_000, &solana_key(&address(&user(n))), None).unwrap();
+    s.until("a deposit batch", 60_000, |s| s.vault().seq > seq && s.vault().pending_deposits.is_empty());
+    assert_eq!(s.vault().seq, seq + 1);
+}
+
 /// The state is longer than the 64 MiB that a peer takes in one message, and no message is longer than two of its parts: batches settle, a member that was away goes on where it left off and signs, and a
 /// light client that begins with nothing has the ledger. The member goes down while it takes the state, and is sent what it has not got and no more.
 #[test]
@@ -1266,24 +1291,17 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
     assert!(bytes > 64 << 20, "{bytes} bytes");
     let parts = bytes.div_ceil(PART);
 
-    let mut s = Sim::from_state(&c, 11, 0, None, None, Some(genesis));
+    let mut s = Sim::from_state(&c, 11, 0, None, None, Some(genesis), 1);
     s.limit = Some(2 * PART + (1 << 18));
     let (member, light) = (PeerId::Committee(3), PeerId::LightClient(0));
     s.down(member, false);
     s.down(light, false);
     std::fs::remove_dir_all(s.wal(light)).unwrap();
-    let batch = |s: &mut Sim, n: usize| {
-        let seq = s.vault().seq;
-        s.until("an open batch", 60_000, |s| s.open().is_some_and(|o| o >= seq));
-        let a = s.pay(&user(n), recipient(n as u8), 1_000, 0);
-        let id = s.submit(a);
-        s.until("a batch", 60_000, |s| s.replies.contains_key(&id) && s.vault().seq > seq);
-    };
     s.until("the deposits", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty());
     // So many that nobody has the scripts of the first ones any more.
     let mut n = 0;
     while s.vault().seq < 3 * EVERY + 1 {
-        batch(&mut s, n);
+        deposit_batch(&mut s, n);
         n += 1;
     }
 
@@ -1313,7 +1331,7 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
     // Without another one's signature there is no quorum but with the member that was away.
     s.down(PeerId::Committee(0), false);
     let before = s.vault().seq;
-    batch(&mut s, n);
+    deposit_batch(&mut s, n);
     assert!(s.vault().seq > before);
     s.until("the light client", 60_000, |s| at(s, light) == there(s));
     println!("a state of {bytes} bytes in {parts} parts; {} and {} parts sent", came(&s, light), came(&s, member));
@@ -1324,16 +1342,9 @@ fn a_state_longer_than_any_message_is_followed_and_joined() {
 #[test]
 fn a_member_takes_the_state_after_a_batch_that_it_has() {
     const EVERY: u64 = 4;
-    let c = cluster((4, 1), |m| m.whole_every = EVERY.try_into().unwrap());
-    let mut s = Sim::new(&c, 12, 0, None);
+    let c = proof_cluster(|m| m.whole_every = EVERY.try_into().unwrap());
+    let mut s = Sim::from_state(&c, 12, 0, None, None, None, 1);
     let member = PeerId::Committee(3);
-    let batch = |s: &mut Sim, n: usize| {
-        let seq = s.vault().seq;
-        s.until("an open batch", 60_000, |s| s.open().is_some_and(|o| o >= seq));
-        let a = s.pay(&user(n), recipient(n as u8), 1_000, 0);
-        let id = s.submit(a);
-        s.until("a batch", 60_000, |s| s.replies.contains_key(&id) && s.vault().seq > seq);
-    };
     let at = |s: &Sim, p: PeerId| s.nodes[&p].as_ref().and_then(|n| n.view().map(|v| (v.state.seq, v.state.ledger.commitment())));
     s.until("the deposits", 60_000, |s| s.vault().seq >= 1 && s.vault().pending_deposits.is_empty() && at(s, member).is_some_and(|v| v.0 == s.vault().seq));
     let lacks = s.vault().seq;
@@ -1341,14 +1352,14 @@ fn a_member_takes_the_state_after_a_batch_that_it_has() {
     s.down(member, false);
     let mut n = 0;
     while s.vault().seq < EVERY + 1 {
-        batch(&mut s, n);
+        deposit_batch(&mut s, n);
         n += 1;
     }
     // Published batches reach it, and nothing that it asks for.
     s.up(member);
     s.cuts.push(Box::new(move |from, _, m| from == member && matches!(m, WireMsg::SampleDa { .. } | WireMsg::FetchWhole { .. })));
     while s.vault().seq < 2 * EVERY + 1 {
-        batch(&mut s, n);
+        deposit_batch(&mut s, n);
         n += 1;
     }
     s.run(1_000);
@@ -1847,8 +1858,8 @@ fn strangers_have_few_proofs_checked_at_once() {
 /// Where the vault takes proofs, a batch has two to be made, and two provers have them at once: the one for L1 waits for no certificate, and not for the committee's proof.
 #[test]
 fn a_batch_s_two_proofs_are_lent_at_once() {
-    let room = format!("open:{}", hex::encode([7; 32]));
-    let c = cluster((4, 1), |m| m.execution = L1ExecutionKind::in_room(room.clone()));
+    let c = proof_cluster(|_| ());
+    let L1ExecutionKind::L1ZkProof { room, .. } = &c.manifest.execution;
     let mut s = Sim::new(&c, 5, 0, None);
     for p in [0, 1] {
         s.nodes.insert(PeerId::Prover(p), None);
@@ -1864,7 +1875,7 @@ fn a_batch_s_two_proofs_are_lent_at_once() {
     let Some(ProverJob::OffchainStepBatch { seq, tape_wire_hex, .. }) = first else { panic!("{first:?} is not the committee's proof") };
     let other = poll(&mut s, 9);
     let Some(ProverJob::L1TransparentSpan { first_seq, tape_wire_hex: same, room_name, .. }) = &other else { panic!("{other:?} is not L1's proof") };
-    assert!((*first_seq, same, room_name) == (seq, &tape_wire_hex, &room));
+    assert!((*first_seq, same, room_name) == (seq, &tape_wire_hex, room));
     // Each has the one it was given, however often it asks, and nobody else has either.
     assert!(matches!(poll(&mut s, 8), Some(ProverJob::OffchainStepBatch { seq: n, .. }) if n == seq));
     assert!(matches!(poll(&mut s, 9), Some(ProverJob::L1TransparentSpan { first_seq: n, .. }) if n == seq));

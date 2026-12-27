@@ -402,7 +402,7 @@ fn command_pays_the_spl_owner_below_once() {
     use crate::ops::leaving::{By, Inside, leave};
     let (dir, mut m, l) = vault_with_a_counter([0x6F; 32], [0xC0; 32]);
     let code = Code { tree: [52, 5, 5, 5] };
-    let L1ExecutionKind::L1ZkProof { tree, .. } = &mut m.execution else { unreachable!() };
+    let L1ExecutionKind::L1ZkProof { tree, .. } = &mut m.execution;
     *tree = Some(hex::encode(bytes(&code.tree)));
     let owner = Keypair::new_from_array([61; 32]);
     let address = Pubkey::new_from_array([0x46; 32]);

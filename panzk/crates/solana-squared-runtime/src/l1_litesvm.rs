@@ -313,6 +313,16 @@ impl LiteSvmRpc {
         l.svm.set_account(Pubkey::new_from_array(associated_token_address(owner, &mint)), account).map_err(|e| format!("a $DREGG account: {e:?}"))
     }
 
+    /// Install a test snapshot without changing the account's owner or balance.
+    #[cfg(test)]
+    pub(super) fn snapshot_data(&self, at: Pubkey, data: Vec<u8>) {
+        let mut l = self.lock().unwrap();
+        let mut account = l.svm.get_account(&at).unwrap();
+        assert_eq!(account.data.len(), data.len());
+        account.data = data;
+        l.svm.set_account(at, account).unwrap();
+    }
+
     /// Have the account at `key` be `data` of the program `owner`, as nobody can on a cluster.
     pub fn put(&self, key: &Address, owner: &Address, data: Vec<u8>) -> Result<(), String> {
         let mut l = self.lock()?;
@@ -404,6 +414,51 @@ impl L1Rpc for LiteSvmRpc {
 
 /// L1 for one process.
 pub type InMemoryLiteSvmL1 = VaultClient<LiteSvmRpc>;
+
+#[cfg(feature = "node-tests")]
+impl InMemoryLiteSvmL1 {
+    /// Exercise the vault and the certificate with a completed check supplied
+    /// directly to the simulator. The RPC adapter cannot install a check.
+    pub fn simulate_action(&self, action: &L1Action) -> Result<u64, String> {
+        use super::settling::words;
+        let L1Action::SimulatedCheck { header: h, cert } = action else { return self.execute_action(action) };
+        let payer = self.payer()?;
+        let by = payer.pubkey();
+        let four = |b: &[u8]| -> [u64; 4] { words(&b[..32]).try_into().expect("32 bytes") };
+        let mut w = vec![0; machine::c::LEN + machine::STATEMENT_WORDS + settle::WORDS];
+        (w[machine::c::MAGIC], w[machine::c::PHASE]) = (machine::CHECK_MAGIC, machine::SETTLED);
+        w[machine::c::PAYER..machine::c::KEY].copy_from_slice(&words(by.as_ref()));
+        // With a full frontier the last digest is the root.
+        let told = machine::c::LEN + machine::STATEMENT_WORDS;
+        w[told + 18] = vault::MAX_EXITS as u64;
+        w[told + 20 + 4 * vault::EXIT_DEPTH..][..4].copy_from_slice(&words(&h.exits_root));
+        let b = settle::batch(&mut w).ok_or("the words of a check")?;
+        b.begin(&h.instance, h.seq, h.inbox, &h.inbox_chain);
+        (b.pre, b.post, b.exits_total) = (four(&h.prev_state), four(&h.post_state), h.exits_total);
+        if b.exits_root(&HostKeccak256) != h.exits_root {
+            return Err("the words of a check are in other places than they were".into());
+        }
+        let at = Pubkey::new_from_array(HostKeccak256.keccak256(&[&b"laid"[..], by.as_ref(), &h.digest(&HostKeccak256)].concat()));
+        self.rpc.put(at.as_array(), &self.program_id, machine::bytes(&w).to_vec())?;
+        let mut instructions = vec![];
+        let mut data = [&[vault::SETTLE][..], &h.to_bytes()].concat();
+        match cert {
+            Warrant::Committee(c) => {
+                let quorum = self.observe_vault()?.roster.to_handoff()?.quorum;
+                instructions.push(signatures_of(c, &cert_message(&h.digest(&HostKeccak256)), quorum as usize)?);
+                data.push(0);
+                data.extend(c.members.as_flattened());
+            }
+            Warrant::Stake { block } => data.extend(block),
+        }
+        let last = if h.inbox == 0 { SYSTEM } else { self.record(vault::DEPOSIT_SEED, h.inbox - 1) };
+        let batch = self.record(vault::BATCH_SEED, h.seq);
+        let next = self.record(vault::DEPOSIT_SEED, h.inbox);
+        let accounts = vec![signer(payer), rw(self.vault()), rw(batch), ro(last), ro(next), ro(SYSVAR_INSTRUCTIONS), ro(SYSTEM), ro(at)];
+        instructions.push(self.ix(accounts, data));
+        self.send(&instructions, &[payer], CALL_UNITS)
+    }
+}
 
 impl VaultClient<LiteSvmRpc> {
     /// A new L1 with the program `so_bytes`, the manifest's `$DREGG` and its vault, opened in the genesis state, the operator bonded.

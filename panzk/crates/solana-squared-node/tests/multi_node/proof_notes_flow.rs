@@ -628,7 +628,7 @@ fn venues_room_multi_producer_private_notes_unbalanced_flow_and_wallet_reader() 
 }
 
 /// Negative & positive control test on a real LiteSVM `venues`-room proof-settled vault:
-/// 1. Skipping the ZK proof (`L1Action::SettleBatch` with valid 3-of-4 committee cert) MUST fail on L1.
+/// 1. Skipping the ZK proof (a valid 3-of-4 certificate and seven accounts) MUST fail on L1.
 /// 2. Corrupting the real `venues` ZK proof (1-bit flip) or passing an empty proof MUST fail on L1.
 /// 3. Submitting the exact same batch with the intact `venues` ZK proof MUST succeed and advance L1.
 #[test]
@@ -677,9 +677,7 @@ fn venues_room_l1_refuses_skipped_or_corrupted_proof() {
         signatures: [0usize, 1, 2].into_iter().map(|i| (i as u32, committee[i].sign(&msg).to_bytes())).collect(),
     };
 
-    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution else {
-        panic!("expected L1ZkProof execution");
-    };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &manifest.execution;
     let ProverOutput::L1TransparentSpan { proof_words, .. } = execute_prover_job(
         &ProverJob::L1TransparentSpan {
             job_id: 1,
@@ -704,11 +702,42 @@ fn venues_room_l1_refuses_skipped_or_corrupted_proof() {
     assert_eq!(before.state, assembled.header.prev_state);
 
     // Negative #1: skipping the proof (valid 3-of-4 committee cert alone) MUST be refused by L1.
-    let skipped = l1.execute_action(&L1Action::SettleBatch {
-        header: assembled.header,
-        cert: cert.clone().into(),
-    });
-    assert!(skipped.is_err(), "proof-settled venues vault MUST refuse SettleBatch without a proof");
+    // Send the former seven-account instruction directly. The node has no such action.
+    {
+        use dsig_solana_wire::bridge_vault::{BATCH_SEED, DEPOSIT_SEED, SETTLE};
+        use solana_address::Address as Pubkey;
+        use solana_instruction::{AccountMeta, Instruction as L1Instruction};
+        use solana_keypair::Keypair;
+        use solana_signer::Signer as _;
+        use solana_squared_node::config::load_secret_32;
+        use solana_squared_node::l1::{L1Rpc as _, Unlanded};
+        let reads = |address| AccountMeta::new_readonly(address, false);
+        let h = &assembled.header;
+        let payer = Keypair::new_from_array(load_secret_32(made.keys_dir.join("payer.key")).unwrap());
+        let vault = Pubkey::new_from_array(h.instance);
+        let program_id = Pubkey::new_from_array(l1.program_id);
+        let record = |seed: &[u8], i: u64| Pubkey::find_program_address(&[seed, vault.as_ref(), &i.to_le_bytes()], &program_id).0;
+        let system = Pubkey::default();
+        let last = if h.inbox == 0 { system } else { record(DEPOSIT_SEED, h.inbox - 1) };
+        let signed = cert.signatures.iter().map(|(i, sig)| (cert.members[*i as usize], *sig, msg.to_vec())).collect::<Vec<_>>();
+        let signature = solana_squared_node::l1::ed25519_ix(&signed).unwrap();
+        let ix = L1Instruction {
+            program_id,
+            accounts: vec![
+                AccountMeta::new(payer.pubkey(), true), AccountMeta::new(vault, false), AccountMeta::new(record(BATCH_SEED, h.seq), false),
+                reads(last), reads(record(DEPOSIT_SEED, h.inbox)), reads(Pubkey::from_str_const("Sysvar1nstructions1111111111111111111111111")), reads(system),
+            ],
+            data: [&[SETTLE][..], &h.to_bytes(), &[0], cert.members.as_flattened()].concat(),
+        };
+        // The full roster and three signatures exceed the legacy packet limit.
+        // Use the same transaction version as a proof settlement of this size.
+        use solana_message::{VersionedMessage, v1};
+        let config = v1::TransactionConfig::empty().with_compute_unit_limit(1_400_000).with_loaded_accounts_data_size_limit(64 << 20);
+        let m = v1::Message::try_compile_with_config(&payer.pubkey(), &[signature, ix], l1.rpc.latest_blockhash().unwrap(), config).unwrap();
+        let tx = solana_transaction::versioned::VersionedTransaction::try_new(VersionedMessage::V1(m), &[&payer]).unwrap();
+        let answer = l1.rpc.submit(&tx);
+        assert!(matches!(&answer, Err(Unlanded::Refused(e)) if e.contains("InvalidInstructionData")), "{answer:?}");
+    }
     assert_eq!(l1.observe_vault().unwrap().seq, 0);
     assert_eq!(l1.observe_vault().unwrap().state, assembled.header.prev_state);
 

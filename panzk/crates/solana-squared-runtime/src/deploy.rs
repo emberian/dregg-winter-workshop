@@ -473,10 +473,8 @@ pub fn write_artifacts(room: &str, out: &Path) -> Result<Vec<PathBuf>, String> {
 /// Copy into `out` what a node reads at run time out of the checkout it was built in: the statements about floors, verifiers and contracts, and the verifier of the
 /// vault's room where L1 checks proofs.
 fn artifacts(network: &NetworkManifest, out: &Path, written: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut files = match &network.execution {
-        L1ExecutionKind::L1ZkProof { room, root, .. } => read_at_run_time(Some(crate::l1::room_name(room)), root.is_some())?,
-        _ => read_at_run_time(None, false)?,
-    };
+    let L1ExecutionKind::L1ZkProof { room, root, .. } = &network.execution;
+    let mut files = read_at_run_time(Some(crate::l1::room_name(room)), root.is_some())?;
     if network.custody.is_some() {
         let mut programs = vec![("vault_node.so", crate::vault_program::of(network, None)?.into_owned())];
         for b in crate::vault_program::beside(network)? {

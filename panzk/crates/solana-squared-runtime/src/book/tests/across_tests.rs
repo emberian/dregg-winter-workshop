@@ -136,7 +136,7 @@ fn mosaic_venues_settle_in_one_node_proof() {
     let options = KeygenOptions { execution, pool: false, max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
     let generated = generate_cluster_configs(&options).unwrap();
     let mut m = generated.manifest;
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { unreachable!() };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let room = room.clone();
     assert_eq!(crate::l1::room_name(&room), mosaic::ROOM);
     let signers = [11, 12, 13].map(|n| SigningKey::from_bytes(&[n; 32]));
@@ -357,7 +357,7 @@ fn sealed_kernel_bounty_upgrades_and_settles_by_l1_proof() {
     let info = m.as_named().unwrap();
     assert_eq!(info["mosaicVenues"], json!(true));
     assert_eq!(info["programLegs"], json!(m.execution.takes_roots()));
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { unreachable!() };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let room = room.clone();
 
     let mut accounts = crate::names::genesis();

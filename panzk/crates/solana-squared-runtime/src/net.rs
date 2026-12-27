@@ -558,7 +558,6 @@ const SEALS_AT_ONCE: u64 = 64;
 /// The first and the last batch that `a` settles.
 fn settles(a: &L1Action) -> Option<(u64, u64)> {
     match a {
-        L1Action::SettleBatch { header, .. } => Some((header.seq, header.seq)),
         L1Action::SettleExternal { frame, .. } => Some((frame.batch, frame.batch)),
         L1Action::SettleTrustlessProof { header, between, .. } => Some((header.seq - between.len() as u64, header.seq)),
         #[cfg(feature = "last-proof")]
@@ -700,6 +699,8 @@ fn part_of(msg: &WireMsg) -> Option<String> {
 
 fn name_of(a: &L1Action) -> &'static str {
     match a {
+        #[cfg(feature = "node-tests")]
+        L1Action::SimulatedCheck { .. } => "SimulatedCheck",
         L1Action::SettlePending => "SettlePending",
         L1Action::SettleExternal { .. } => "SettleExternal",
         L1Action::SettleReceipt { .. } => "SettleReceipt",
@@ -707,7 +708,6 @@ fn name_of(a: &L1Action) -> &'static str {
         L1Action::AnchorMicroBatch { .. } => "AnchorMicroBatch",
         L1Action::Certify { .. } => "Certify",
         L1Action::Remeasure => "Remeasure",
-        L1Action::SettleBatch { .. } => "SettleBatch",
         L1Action::SettleTrustlessProof { .. } => "SettleTrustlessProof",
         #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { .. } => "SettleLastProof",
@@ -2497,9 +2497,7 @@ pub async fn start_daemon(
     if matches!(role, RoleKind::Prover | RoleKind::Sequencer) {
         let m = manifest.clone();
         tokio::task::spawn_blocking(move || crate::core::proves_for(&m)).await.map_err(|e| e.to_string())??;
-    } else if matches!(manifest.execution, crate::config::L1ExecutionKind::L1ZkProof { .. })
-        && let Err(e) = crate::core::tree_keys()
-    {
+    } else if let Err(e) = crate::core::tree_keys() {
         // Every node checks the proofs of ledgers inside this one, and makes none.
         eprintln!("ledgers inside this one cannot be checked here: {e}");
     }
@@ -2898,7 +2896,6 @@ mod tests {
             AnchorMicroBatch { seal, signers: vec![] },
             Certify { statement: Final::genesis(key, key), signatures: vec![] },
             Remeasure,
-            SettleBatch { header, cert: cert() },
             SettleTrustlessProof {
                 header, cert: cert(), between: vec![], vk_words: vec![], book_words: vec![], proof_words: vec![],
                 deposits: vec![], exits: vec![], shown: None, keep: false,

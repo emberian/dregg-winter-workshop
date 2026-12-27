@@ -2473,7 +2473,7 @@ mod tests {
         let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
         let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
         let dir = tempfile::tempdir().unwrap();
-        let options = KeygenOptions { execution: crate::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, max_seqs: 8, producers: vec![400, 250, 200, 100, 50], seats: 5, slot_len: 1, wind_slots: 0, ..KeygenOptions::new(dir.path().join("net")) };
+        let options = KeygenOptions { max_seqs: 8, producers: vec![400, 250, 200, 100, 50], seats: 5, slot_len: 1, ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
         let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };

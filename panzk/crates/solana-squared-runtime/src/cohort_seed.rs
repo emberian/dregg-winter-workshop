@@ -3,7 +3,7 @@
 //! Persist all three before publishing their commitment. After an interruption
 //! the same operator can resume without another funding or setup transaction.
 use super::*;
-use crate::config::{L1ExecutionKind, load_ed25519_signing_key, write_private};
+use crate::config::{load_ed25519_signing_key, write_private};
 use crate::names::{Names, v2::{Op, Pins, Setup, bytes}};
 use ed25519_dalek::Signer;
 use oblivious_naming::{DirectoryRoot, ledger, toprf::{RateIssuer, ToprfCommitteeSetup, ToprfSeat}};
@@ -213,7 +213,6 @@ pub fn seed(dir: &Path, seconds: u64) -> Result<Value, String> {
     let home = short(&g.venue.key.home());
     let venue = hex::encode(address_of(&home));
     let contract = hex::encode(address_of(&g.contract.0));
-    let proof = matches!(s.m.execution, L1ExecutionKind::L1ZkProof { .. });
     s.until("cohort settlement and public gateway", || {
         let l1 = s.l1.observe_vault()?;
         if l1.seq == 0 || l1.inbox < expected as u64 { return Ok(None); }
@@ -267,7 +266,7 @@ pub fn seed(dir: &Path, seconds: u64) -> Result<Value, String> {
         }
         directory(&s.ask("/names", None)?, &scope, &pin, &root)?;
         Ok(Some(json!({
-            "vault":s.m.vault_address_hex, "batches":l1.seq, "inbox":l1.inbox, "proof_settled":proof,
+            "vault":s.m.vault_address_hex, "batches":l1.seq, "inbox":l1.inbox, "proof_settled":true,
             "commitment":hex::encode(root), "dealers":names, "venue":venue, "locked_dregg":locked,
             "ladder_lots":ladder["totalLots"], "root_channels":channels, "kernel":contract,
             "directory":hex::encode(pin), "pqtr16_proof_bytes":proof_bytes, "agent":a["address"], "densities":densities,

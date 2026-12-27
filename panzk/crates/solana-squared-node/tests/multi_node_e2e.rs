@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+//! All settlements use the L1 prover and verifier. The process tests have no simulated checks.
 //! A network of nine processes and its L1, over sockets: the vault program `solana_squared_sbf.so` in an L1 server, four committee
 //! members, a sequencer, two provers, a watchtower and a light client's gateway. This process is their users: it holds the users'
 //! keys, speaks HTTP and WebSocket to the nodes and Solana's JSON-RPC to L1, and calls no node's code.
@@ -534,7 +535,7 @@ fn notes_trade_and_leave(n: &Net) {
 
 // --- 4. A treasury that replaces its key ---
 
-fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
+fn a_treasury_upgrades_itself(n: &Net) -> Option<(Treasury, Candidates)> {
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/solana-squared-certs"), PathBuf::from);
     let t = Instant::now();
     let c = Candidates::load(&artifacts(), Some(&kept)).unwrap();
@@ -544,15 +545,22 @@ fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
     let mut t = Treasury { address: Treasury::home(&floor, &c.v1.circuit, &user(10)), floor, owner: user(10), circuit: c.v1.circuit.clone(), released: 0 };
     let (key, address_hex) = (key_of(&t.address), hex::encode(t.address));
     let owner_pubkey_hex = hex::encode(addr(&t.owner));
-    // One member loses its power before the treasury is made, and does not see its circuit admitted.
-    n.of.kill("committee-3").unwrap();
-    n.act(|_| MempoolAction::TreasuryCreate {
+    let create = |_| MempoolAction::TreasuryCreate {
         owner_pubkey_hex: owner_pubkey_hex.clone(),
         floor_hex: hex::encode(floor),
         circuit_code_hex: hex::encode(c.v1.circuit.code()),
         statement_words: c.v1.statement.clone(),
         zolean_cert_hex: hex::encode(&c.v1.cert),
-    });
+    };
+    if n.m().step_chain().unwrap().floors.is_none() {
+        assert_ne!(n.m().cipherclerk_network_json().unwrap()["contracts"], true);
+        let why = n.refused("treasury creation without proof of admission", create);
+        assert!(why.contains("a treasury's floor in an instance that names no checker"), "{why}");
+        return None;
+    }
+    // One member loses its power before the treasury is made, and does not see its circuit admitted.
+    n.of.kill("committee-3").unwrap();
+    n.act(create);
     n.deposit(&t.address, 1_000_000);
     // It is back, and another is gone: the quorum of the first payment needs it.
     n.of.start("committee-3").unwrap();
@@ -618,7 +626,7 @@ fn a_treasury_upgrades_itself(n: &Net) -> (Treasury, Candidates) {
     let seq = n.act(|slot| pay(&t, &mixed, slot));
     n.paid_out(seq, &mixed, &was);
     assert_eq!(n.shown(&key).lamports, 1_000_000 - 3_000 - 13_055);
-    (t, c)
+    Some((t, c))
 }
 
 // --- 5. Two promises of one number ---

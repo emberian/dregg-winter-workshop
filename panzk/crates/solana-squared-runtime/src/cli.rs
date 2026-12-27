@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use dregg_onion::hornet::WorkerKeypair;
-use dsig_solana_wire::bridge_vault::{Handoff, MAX_MEMBERS, members_root, two_thirds_rule};
+use dsig_solana_wire::bridge_vault::{Handoff, MAX_MEMBERS, MAX_WIND_SLOTS, members_root, two_thirds_rule};
 use dsig_solana_wire::keccak::HostKeccak256;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::solana_squared::blind_seq::Committee;
@@ -118,13 +118,12 @@ pub enum Commands {
         #[arg(long, value_parser = l1_address)]
         sealer: Option<Pubkey>,
         /// Slots past the operator's lease without a settled batch after which anybody may freeze the vault, for good, and everybody leaves by what the
-        /// last settled state has of them. Longer than any outage the network is to survive. With 0 nobody can ever freeze it: once the committee is gone,
-        /// what is in the vault stays there.
+        /// last settled state has of them. Choose a positive window longer than any outage the network is to survive.
         /// [default: 216000, and 6480000 with `--l1-rpc-url`]
         #[arg(long)]
         wind_slots: Option<u64>,
         /// Slots the operator has to settle the next batch, and an idle one's longest time between two. An entry of L1's queue may wait for no longer, or no batch settles any
-        /// more, so on a cluster it is at least 9000. [default: 100, 3000 for a vault that checks proofs, 3000 for each slot of L1 in one of the ledger's where there are many producers, and 216000 with `--l1-rpc-url`]
+        /// more, so on a cluster it is at least 9000. [default: 3000, 3000 for each slot of L1 in one of the ledger's where there are many producers, and 216000 with `--l1-rpc-url`]
         #[arg(long)]
         lease_slots: Option<u64>,
         /// Slots a bond waits before its operator has it back. [default: 50, and 216000 with `--l1-rpc-url`]
@@ -190,7 +189,7 @@ pub enum Commands {
         #[arg(long, requires = "credentials")]
         gated_pool: bool,
         /// Begin with an agent that nobody has the key of, which gives grants of SOL and of test tokens to whoever writes to it, with so many lamports of its own. Whoever starts the
-        /// network deposits them. It takes producers and a committee that checks what is claimed.
+        /// network deposits them. This requires the demo cohort.
         #[arg(long, default_value_t = 0)]
         agent_lamports: u64,
         /// Single-use GGM envelope tickets per slab (a power of two up to 65536, or `0` to disable).
@@ -545,7 +544,7 @@ pub enum LocalnetAction {
         /// command starts again what has ended.
         #[arg(long)]
         on_cluster: bool,
-        /// Leave out the agent that nobody has the key of, which a new network with producers begins with where its committee checks what is claimed.
+        /// Skip the agent when seeding the local demo.
         #[arg(long)]
         no_agent: bool,
         /// As `keygen`'s: an issuer of credentials for tests, with the faucet that pays claims.
@@ -769,7 +768,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             // A network that names none has the vault that checks each proof itself.
             let named = |var: &str| std::env::var(var).is_ok_and(|s| !s.is_empty());
             let custody = match ["SOLANA_SQUARED_BATCH_CIRCUIT", "SOLANA_SQUARED_ESCAPE_CIRCUIT"].map(named) {
-                [true, _] => matches!(execution, L1ExecutionKind::L1ZkProof { .. }),
+                [true, _] => true,
                 [false, false] => false,
                 _ => return Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into()),
             };
@@ -824,9 +823,6 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 ..KeygenOptions::new(out_dir)
             }, false, defer_flow)?;
             println!("vault     {}", made.manifest.vault_address_hex);
-            if made.manifest.wind_slots == 0 {
-                eprintln!("warning: --wind-slots 0: nobody can ever freeze this vault. If its committee stops, what is in it stays there.");
-            }
             if let Some(note) = crate::vault_program::note(&made.manifest) {
                 eprintln!("warning: {note}.");
             }
@@ -926,12 +922,6 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 let LocalnetAction::Up { no_agent, on_cluster, demo, .. } = &up else { unreachable!() };
                 let (no_agent, on_cluster, demo) = (*no_agent, *on_cluster, *demo);
                 let options = up.options().ok_or("no network to start")?;
-                let seeds = !no_agent && !on_cluster && !demo && options.execution == L1ExecutionKind::CommitteeFastPath;
-                // An agent waits for the draws of blocks, which producers make.
-                if seeds && options.producers.is_empty() {
-                    println!("this network has no agent: one waits for the draws of blocks, which producers make (--profile samasika)");
-                }
-                let seeds = seeds && !options.producers.is_empty();
                 let net = localnet_up(&options)?;
                 for p in &net.processes {
                     println!("{:<14} {}", p.name, p.url);
@@ -951,12 +941,6 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                     match crate::demo_seed::seed_demo(&seed_args) {
                         Ok(report) => println!("demo-seed      {}", serde_json::to_string(&report).unwrap_or_default()),
                         Err(e) => eprintln!("demo-seed: {e}"),
-                    }
-                } else if seeds {
-                    // The network is good without it.
-                    match crate::journey::seed_agent(&net.dir, &net.dir.join("keys/payer.key"), 2_000_000_000, Duration::from_secs(300)) {
-                        Ok(address) => println!("agent          {address}"),
-                        Err(e) => eprintln!("no agent: {e}"),
                     }
                 }
                 Ok(())
@@ -1050,9 +1034,6 @@ pub(crate) const KEY_FILES: [&str; 2] = ["l1-key.words", "l1-circuits.words"];
 /// The same of the key of roots.
 pub(crate) const ROOT_FILES: [&str; 2] = ["l1-root-key.words", "l1-root-circuits.words"];
 
-/// Slots of L1 within which a batch is expected after the last, the window a stake waits out that nothing is drawn with any more, and the slots past the lease after which a vault
-/// that no batch settles in may be frozen for good, by anybody.
-const LEASE_SLOTS: u64 = 100;
 /// The lease of a vault that checks proofs, on a Solana of one's own: it is the vault's window as well, and what waits for that long has to be proved and folded within it. Ten minutes where a slot takes 200 ms.
 const PROVING_LEASE_SLOTS: u64 = 3_000;
 /// Slots of the ledger from one block to the next, in the mean, where producers draw for them.
@@ -1259,13 +1240,13 @@ impl KeygenOptions {
     /// Whether this keygen configuration enables compact lattice TIBE (`tibe_master_pk`, 0 `.reg` files).
     /// Proof-settled multi-member networks default to `true` unless `no_lattice_tibe` (`--no-lattice-tibe`) is set.
     pub fn effective_lattice_tibe(&self) -> bool {
-        !self.no_lattice_tibe && (self.lattice_tibe || matches!(self.execution, L1ExecutionKind::L1ZkProof { .. }))
+        !self.no_lattice_tibe
     }
 }
 
 /// The lease on a Solana of one's own.
-pub fn own_lease(execution: &L1ExecutionKind, producers: &[u64], slot_len: u64) -> u64 {
-    let least = if matches!(execution, L1ExecutionKind::L1ZkProof { .. }) { PROVING_LEASE_SLOTS } else { LEASE_SLOTS };
+pub fn own_lease(_execution: &L1ExecutionKind, producers: &[u64], slot_len: u64) -> u64 {
+    let least = PROVING_LEASE_SLOTS;
     if producers.is_empty() { least } else { least.max(GAPS_OF_A_LEASE * MEAN_GAP * slot_len) }
 }
 
@@ -1392,6 +1373,29 @@ fn genesis_pool(pool: &GenesisPoolConfig, markets: Option<&MarketsConfig>, fauce
     Ok(accounts)
 }
 
+/// Native market and owner-collection tests run individual ledger steps in memory.
+/// Keep their funded accounts out of the proof network written to disk.
+#[cfg(test)]
+pub(crate) fn local_market_steps(o: &KeygenOptions, shown: bool) -> GeneratedCluster {
+    let mut made = generate_cluster_configs(o).unwrap();
+    let m = &mut made.manifest;
+    let instance = m.step_chain().unwrap().instance();
+    let mut pool = m.genesis_pool.clone().unwrap();
+    assert!(pool.shown_to_l1);
+    pool.proved = None;
+    pool.shown_to_l1 = shown;
+    pool.epoch_slots = 16;
+    let pubkey = |name| crate::config::load_ed25519_signing_key(made.keys_dir.join(name)).unwrap().verifying_key().to_bytes();
+    let markets = MarketsConfig::standard(pool.usd_asset, [pool.pool_lamports, pool.pool_tokens], pubkey("house.key"));
+    let mut accounts = crate::names::genesis();
+    accounts.extend(genesis_pool(&pool, Some(&markets), pubkey("faucet.key"), instance).unwrap());
+    let ledger = Ledger::genesis(accounts, &[panzk_zkvm::solana_squared::note_box::note_box_vk()]).unwrap();
+    m.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
+    m.genesis_markets = Some(markets);
+    m.genesis_pool = Some(pool);
+    made
+}
+
 /// Make a cluster's secrets, its genesis and the configuration of each of its nodes. A directory that has a network keeps it: this never
 /// writes over keys.
 pub fn generate_cluster_configs(o: &KeygenOptions) -> Result<GeneratedCluster, String> {
@@ -1432,6 +1436,9 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             o.lease_slots
         ));
     }
+    if o.wind_slots == 0 || o.lease_slots.checked_add(o.wind_slots).is_none_or(|n| n > MAX_WIND_SLOTS) {
+        return Err(format!("wind slots must be positive and together with the lease at most {MAX_WIND_SLOTS} slots"));
+    }
     if o.unbond_slots > most_unbond(o.slot_len) {
         return Err(format!("a stake that stays bound for {} slots: the vault opens with less than an epoch alone, which is at most {} where a slot of the ledger has {}", o.unbond_slots, most_unbond(o.slot_len), o.slot_len));
     }
@@ -1461,7 +1468,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     }
     let ports = Ports::new(o.base_port, n, o.provers)?;
     // What the relayer will bring of Solana is what the network is made to follow.
-    let demo = has_pool && (rich || (o.demo_cohort && !matches!(o.execution, L1ExecutionKind::L1ZkProof { .. })));
+    let demo = has_pool && rich;
     let anchors = o.relayer.as_ref().filter(|_| demo).and_then(|r| r.solana.first()).map(|s| crate::chain_relayer::anchors(&s.anchors_url)).transpose()?;
     anchors.as_ref().map(crate::cohort_feeds::demo_window).transpose()?;
     if demo && anchors.is_none() {
@@ -1582,7 +1589,6 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     };
     let list = (0..).zip(&stakes).map(entry).collect::<Result<Vec<_>, _>>()?;
     let producers = (!list.is_empty()).then_some(ProducersConfig { seed_hex: hex::encode(fresh("the first epoch's seed")?), list });
-    let proved = matches!(o.execution, L1ExecutionKind::L1ZkProof { .. });
     let flow = if has_pool && !defer_flow {
         flow_ceremony::local(vault, &stakes, &members, &keys_dir, o.first_epoch.unwrap_or(o.max_seqs), fresh)?
     } else {
@@ -1598,7 +1604,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             let epoch_key = FlowEpochKey::from_bytes(&key_bytes).map_err(|e| format!("flow epoch key: {e:?}"))?;
             let num_seats = u16::try_from(epoch_key.num_seats()).map_err(|_| "flow seats out of range")?;
             let threshold = epoch_key.sharing_degree() + 1;
-            let reserve = !(proved && !o.custody);
+            let reserve = o.custody;
             let rosters = ZeroLeakSeatStock::all_rosters(num_seats, threshold);
             let dealer_seed = zeroize::Zeroizing::new(fresh("zero-leak clearing preprocessing")?);
             let stocks = deal_zero_leak_stock(
@@ -1637,12 +1643,12 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         shielded_slack: [1 << 12; 2],
         shielded_floor: 200_000,
         // L1 ends each epoch itself in a vault that settles by proofs, however long nobody spent: so they are longer there.
-        epoch_slots: if proved { PROVED_EPOCH } else { 16 },
+        epoch_slots: PROVED_EPOCH,
         exit_verifier_hex: hex::encode(exit_verifier),
         exit_tier: 1,
         // A vault beside its verifier takes one receipt for a batch and follows no leg: only the vault that checks proofs itself is shown each.
         // Its proof leaves no claim and has no lane for a spend of private notes, so the node refuses them (`Env::shows`).
-        shown_to_l1: proved && !o.custody,
+        shown_to_l1: !o.custody,
         proved: None,
     };
     let issuer = (o.credentials || o.demo_cohort).then(|| crate::credentials::issuer_key(&keys_dir.join("issuer.key"))).transpose()?;
@@ -1727,7 +1733,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     // The concentrated pool and house book close their own taker proofs
     // alongside one-time orders on networks whose vault accepts roots.
     let shapes = pool.as_ref().is_some_and(|p| p.proved.is_some() && p.pool_tokens != 0).then(crate::core::proved_venue_shapes).transpose()?;
-    let markets = match pool.as_ref().filter(|p| rich || p.proved.is_some() || !proved) {
+    let markets = match pool.as_ref().filter(|p| rich || p.proved.is_some()) {
         // A bridged pool starts without inventory. There is no opening
         // price for a house book, and no token reserves to seed it with.
         Some(p) if p.pool_tokens == 0 && (rich || o.demo_cohort) => return Err("demo markets need an opening token reserve".into()),
@@ -1784,8 +1790,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         accounts.extend(genesis_pool(p, markets.as_ref(), faucet, chain.instance())?);
     }
     let agent = (o.agent_lamports > 0).then(|| {
-        if !rich && (o.execution != L1ExecutionKind::CommitteeFastPath || o.producers.is_empty()) {
-            return Err("an agent needs a committee that checks its moves, and producers whose blocks draw for its episodes".to_string());
+        if !rich {
+            return Err("the batch proof cannot verify a native agent's moves".to_string());
         }
         // As many tokens as its lamports are worth at the pool's first price.
         Ok(crate::agent::GenesisAgentConfig::desk(o.agent_lamports, (USD, (u128::from(o.agent_lamports) * u128::from(POOL_TOKENS) / u128::from(POOL_LAMPORTS)) as u64)))
@@ -1803,9 +1809,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
     manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
     manifest.genesis_pool = pool;
     manifest.genesis_markets = markets;
-    if let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution
-        && !room.contains(':')
-    {
+    let L1ExecutionKind::L1ZkProof { room, .. } = &o.execution;
+    if !room.contains(':') {
         let write = |files: [&str; 2], words: &[Vec<u64>; 2]| -> Result<String, String> {
             for (name, w) in files.iter().zip(words) {
                 fs::write(dir.join(name), w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{name}: {e}"))?;
@@ -1822,9 +1827,6 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root, tree };
     }
     if o.custody {
-        if !matches!(manifest.execution, L1ExecutionKind::L1ZkProof { .. }) {
-            return Err("a vault beside a verifier is of a network whose batches proofs settle".into());
-        }
         // The verifier names a compiled circuit. Its name is distinct from the
         // step ledger key, even when that circuit verifies the step ledger.
         let pin = |var: &str| -> Result<[u8; 32], String> {
@@ -2489,8 +2491,8 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             layers: o.layers.is_some(),
             credentials: o.credentials || o.demo_cohort,
             gated_pool: o.gated_pool,
-            // An agent waits for the draws of blocks, which producers make, and its moves are claims that a committee checks.
-            agent_lamports: if o.execution == L1ExecutionKind::CommitteeFastPath && !o.producers.is_empty() { o.agent_lamports } else { 0 },
+            // A localnet does not fund native agent moves outside its proof.
+            agent_lamports: 0,
             explorer: o.producers.len() <= WITH_EXPLORER,
             producers: o.producers.clone(),
             two_gear: true,

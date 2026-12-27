@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use dsig_solana_wire::{bridge_vault as v, crossing as x, note_out, wire as w};
 
-use crate::config::{L1ExecutionKind, NetworkManifest};
+use crate::config::NetworkManifest;
+#[cfg(test)]
+use crate::config::L1ExecutionKind;
 
 /// `scripts/emit-all solift/vault-node`.
 pub static LEAN: &[u8] = include_bytes!("../../../../dsig-v2/crates/crossing-counter-sbf/artifacts/vault_node.so");
@@ -81,7 +83,7 @@ pub fn crosses(m: &NetworkManifest) -> bool {
 /// The address of the crossing program of a proof network whose programs' accounts cross, and `None` where none do. A network that has such
 /// programs and names no crossing program is refused: its vault has seven instructions and none of them moves an account.
 pub fn crossing_id(m: &NetworkManifest) -> Result<Option<[u8; 32]>, String> {
-    // A vault that checks proofs itself has the instructions for them, as a committee's has.
+    // A vault that checks proofs itself includes the crossing instructions.
     let Some(p) = m.proof_programs().filter(|_| crosses(m)) else { return Ok(None) };
     p.crossing.map(Some).ok_or_else(|| NO_CROSSING.to_string())
 }
@@ -269,18 +271,13 @@ pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
             l.push(("private notes that L1 follows itself", vec![v::CLAIMS_NOTES, v::CLAIMS_NOTES_GO, v::CLAIMS_SPENT, v::CLAIMS_POOL]));
         }
     }
-    match m.execution {
-        L1ExecutionKind::CommitteeFastPath => {}
-        L1ExecutionKind::L1ZkProof { .. } => {
-            l.push(("the key that proofs are checked with", vec![w::OP_FREEZE_VK]));
-            if cfg!(feature = "last-proof") {
-                l.push(("the check of a last proof", vec![v::TAKE_DECIDER, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
-            } else {
-                l.push(("the check of a proof", vec![v::CHECK_OPEN, v::CHECK_AGAIN, v::CHECK_WRITE, v::CHECK_CRANK, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
-            }
-            l.push(("what a proof leaves to L1", [&(v::CLAIMS_OPEN..=v::CLAIMS_PROGRAM).collect::<Vec<_>>()[..], &[v::CLAIMS_ADMITTED, v::CLAIMS_NUMBER, v::CLAIMS_STUCK, v::CLAIMS_OPENED, v::CLAIMS_PROVED]].concat()));
-        }
+    l.push(("the key that proofs are checked with", vec![w::OP_FREEZE_VK]));
+    if cfg!(feature = "last-proof") {
+        l.push(("the check of a last proof", vec![v::TAKE_DECIDER, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
+    } else {
+        l.push(("the check of a proof", vec![v::CHECK_OPEN, v::CHECK_AGAIN, v::CHECK_WRITE, v::CHECK_CRANK, v::CHECK_CLOSE, v::CHECK_FLOWS, v::CHECK_SETTLE]));
     }
+    l.push(("what a proof leaves to L1", [&(v::CLAIMS_OPEN..=v::CLAIMS_PROGRAM).collect::<Vec<_>>()[..], &[v::CLAIMS_ADMITTED, v::CLAIMS_NUMBER, v::CLAIMS_STUCK, v::CLAIMS_OPENED, v::CLAIMS_PROVED]].concat()));
     l
 }
 
@@ -494,12 +491,11 @@ mod tests {
         let has: Vec<u8> = has().collect();
         assert_eq!(has, VAULT_OPS);
         assert!(has.is_sorted_by(|a, b| a < b) && LEAN.starts_with(b"\x7fELF"));
-        let legacy_committee = manifest(|_| {});
-        let proofs_open = NetworkManifest { execution: L1ExecutionKind::in_room("open"), ..legacy_committee.clone() };
+        let proofs_open = manifest(|o| o.execution = L1ExecutionKind::in_room("open"));
         let proofs_small_with_spl = NetworkManifest {
             execution: L1ExecutionKind::in_room("small"),
             programs: vec![crate::config::ProgramEntry { address_hex: "11".repeat(32), elf_hex: String::new() }],
-            ..legacy_committee.clone()
+            ..proofs_open.clone()
         };
         // The same networks, where stakes are the committee and nobody hands over.
         let staked = |m: &NetworkManifest| NetworkManifest { producers: Some(crate::core::ProducersConfig { seed_hex: String::new(), list: vec![] }), ..m.clone() };
@@ -550,9 +546,7 @@ mod tests {
             assert!(matches!(of(&beside, None), Ok(Cow::Borrowed(bytes)) if bytes == LEAN));
             assert_eq!(crossing_id(&beside), Ok(Some([6; 32])));
         }
-        // A committee's network asks its own vault program for them, as before.
-        assert_eq!(crossing_id(&NetworkManifest { programs: proofs_small_with_spl.programs.clone(), ..legacy_committee.clone() }), Ok(None));
-        assert!(note(&legacy_committee).unwrap().contains("(36)"));
+        assert_eq!(crossing_id(&proofs_small_with_spl), Ok(None));
         // What is named is taken, whatever it has.
         let m = proofs_open;
         let file = tempfile::NamedTempFile::new().unwrap();

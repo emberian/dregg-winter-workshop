@@ -392,7 +392,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         assert_eq!(unready(RoleKind::Prover, &strict, &good).len(), 1, "it was heard, and no more");
         l1.answered();
-        l1.begins("SettleBatch");
+        l1.begins("SettleTrustlessProof");
         assert!(unready(RoleKind::Sequencer, &l1, &good).is_empty());
         assert_eq!(unready(RoleKind::Sequencer, &l1, &status(true, true, true)).len(), 1);
         let mut full = good.clone();
@@ -457,10 +457,10 @@ mod tests {
         l1.begins("SettleTrustlessProof");
         assert!(l1.ends(&Ok::<_, String>(1)).is_none() && l1.to_json()["short_of_lamports"].is_null());
         l1.payer_has(u64::MAX);
-        l1.begins("SettleBatch");
+        l1.begins("SettleTrustlessProof");
         assert!(l1.ends(&Err::<u64, _>("no".to_string())).is_none());
-        assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleBatch: no"));
-        assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(4), &json!("SettleBatch: no")));
+        assert!(standing(STANDS_MS + 1, false)[0].contains("L1 last refused SettleTrustlessProof: no"));
+        assert_eq!((&l1.to_json()["actions_refused"], &l1.to_json()["last_refusal"]), (&json!(4), &json!("SettleTrustlessProof: no")));
     }
 
     #[test]

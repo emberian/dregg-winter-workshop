@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+//! The two-epoch outage, inclusion-list recovery and proof storms use the L1 prover. Other simulations can supply finished checks in memory.
 //! A network of five producers with unequal stakes: who wins a slot makes the batch, whoever is away owes nothing, two winners end in one chain,
 //! and orders are sealed to a round of the whole committee with nothing asked for first.
 //!
-//! The nodes are [`NodeCore`]s with their logs on disk, the proofs of slots and of batches are proofs, and L1 is the vault's program in LiteSVM. Time and
-//! the network are made here, as in `chaos_netsim`.
+//! The nodes run [`NodeCore`] with their logs on disk and the vault runs in LiteSVM.
 //!
 //!     SOLANA_SQUARED_SBF_SO=solana_squared_sbf.so cargo test --profile measure -p solana-squared-node --test samasika_consensus -- --nocapture
 
@@ -94,9 +94,11 @@ fn locked(n: &NodeCore) -> &[Block] {
 }
 
 /// Producers with these stakes, in a directory of `dir`.
-/// L1 goes by the members' signatures: a test that wants proofs says so.
 fn options(stakes: &[u64], max_seqs: u64, seats: u32, dir: &std::path::Path) -> KeygenOptions {
-    KeygenOptions { execution: solana_squared_node::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT, wind_slots: 0, ..KeygenOptions::new(dir.join("net")) }
+    // The partition and recovery cases advance L1 by two whole epochs.
+    // A vault must still be live when the quorum returns.
+    KeygenOptions { lease_slots: 100, no_lattice_tibe: true, max_seqs, provers: 1, producers: stakes.to_vec(), seats, slot_len: SLOT,
+        wind_slots: 3 * SSQ.slots_per_epoch * SLOT, ..KeygenOptions::new(dir.join("net")) }
 }
 
 /// A prevote of a member that knew no quorum's prevotes for its number: the block, and the blocks that had reached the member by then.
@@ -132,6 +134,8 @@ struct Sim {
     asked: u64,
     alerts: Vec<(PeerId, String)>,
     acts: Vec<(PeerId, String, Result<u64, String>)>,
+    prove: bool,
+    proved: BTreeSet<u64>,
     /// By slot: who made what block, as it was first sent.
     proposed: BTreeMap<u64, BTreeMap<[u8; 32], Block>>,
     rng: u64,
@@ -208,6 +212,14 @@ impl Sim {
         Self::of(96)
     }
 
+    fn proving(max_seqs: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut o = options(&STAKES, max_seqs, 5, dir.path());
+        o.lease_slots = KeygenOptions::new(dir.path()).lease_slots;
+        o.no_lattice_tibe = false;
+        Self::with_prover(dir, o, None, true)
+    }
+
     fn of(max_seqs: u64) -> Self {
         Self::with(max_seqs, None)
     }
@@ -234,11 +246,15 @@ impl Sim {
     }
 
     fn configured(dir: tempfile::TempDir, o: KeygenOptions, behind: Option<(u64, usize)>) -> Self {
+        Self::with_prover(dir, o, behind, false)
+    }
+
+    fn with_prover(dir: tempfile::TempDir, o: KeygenOptions, behind: Option<(u64, usize)>, prove: bool) -> Self {
         let so = std::env::var_os("SOLANA_SQUARED_SBF_SO").expect("SOLANA_SQUARED_SBF_SO names solana_squared_sbf.so");
         let stakes = &o.producers;
         let t = Instant::now();
-        let made = storm::made(&o);
-        println!("keys and configurations: {:.2?}", t.elapsed());
+        let (made, prove) = storm::made(&o, prove);
+        println!("keys and configurations: {:.2?}, L1 proof verification: {prove}", t.elapsed());
         let mut manifest = made.manifest.clone();
         let mut accounts: Vec<(Root, Account)> = manifest.genesis_ledger().unwrap().accounts().map(|(k, a)| (*k, a.clone())).collect();
         for pk in (0..USERS).map(user).map(|u| address(&u)) {
@@ -260,7 +276,7 @@ impl Sim {
         }
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
-            alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
+            alerts: vec![], acts: vec![], prove, proved: BTreeSet::new(), proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
             keep: false, beside: None, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
             delay: None, ballots: BTreeMap::new(), fixed_link_ms: None, l1_slot_ms: L1_SLOT, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(), no_strips: None, votes_fly: 0, bends: None, purse: None,
         };
@@ -292,7 +308,11 @@ impl Sim {
             std::fs::copy(&own, &there).unwrap();
             *own = there;
         }
-        let mut node = NodeCore::open(&cfg, &self.manifest).unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
+        let mut node = if self.prove {
+            NodeCore::open(&cfg, &self.manifest)
+        } else {
+            NodeCore::open_simulation(&cfg, &self.manifest, |env| solana_squared_node::book::DeskState::genesis(env, &self.manifest))
+        }.unwrap_or_else(|e| panic!("{p:?} does not come up: {e}"));
         assert_eq!(node.peer_id, p);
         if let Some((_, how)) = self.bends.filter(|b| b.0 == p) {
             node.bends_its_batches(how);
@@ -571,7 +591,10 @@ impl Sim {
 
     /// L1 carries out `a` of node `p`.
     fn lands(&mut self, p: PeerId, a: &L1Action, answered: bool) {
-        let r = self.l1.execute_action(a);
+        let r = if self.prove { self.l1.execute_action(a) } else { self.l1.simulate_action(a) };
+        if let (Ok(_), L1Action::SettleTrustlessProof { header, between, .. }) = (&r, a) {
+            self.proved.extend(header.seq - between.len() as u64..=header.seq);
+        }
         let name = format!("{a:?}").split([' ', '{', '(']).next().unwrap().to_string();
         if std::env::var_os("CHAOS_LOG").is_some() {
             println!("{:>7} {p:?} {name}: {r:?}", self.now);
@@ -1717,7 +1740,7 @@ fn twenty_five_seats_recover_across_epochs() {
 /// by the tables of three epochs, and L1 takes them one after another.
 #[test]
 fn the_chain_grows_for_an_epoch_without_a_quorum() {
-    let mut s = Sim::new();
+    let mut s = Sim::proving(96);
     // At a time when nothing is voted on: a block that the quorum prevoted before it went away is locked first, by itself. And when all that is locked has settled: a batch whose header the quorum has
     // not signed by then waits for it.
     s.until("batches", 120_000, |s| s.settled() >= 3 && (0..5).all(|i| unlocked(s, i).is_empty()) && s.settled() == s.producer(1).chain().unwrap().locked());
@@ -1770,9 +1793,10 @@ fn the_chain_grows_for_an_epoch_without_a_quorum() {
     println!("all {} certified {} ms after the return", to + 1 - from, s.now - back);
     s.until("them on L1", 300_000, |s| s.settled() > to && s.agree() && one_statement(s));
     println!("all {} on L1 {} ms after the return", to + 1 - from, s.now - back);
-    // Each by a certificate and a settlement of its own.
-    let ok = |what: &str| s.acts.iter().filter(|a| a.1.starts_with(what) && a.2.is_ok()).count() as u64;
-    assert!(ok("Certify") > to && ok("SettleBatch") > to, "{} {}", ok("Certify"), ok("SettleBatch"));
+    // Each block has a certificate. A single proof can settle several consecutive batches.
+    let certified = s.acts.iter().filter(|a| a.1 == "Certify" && a.2.is_ok()).count() as u64;
+    assert!(certified > to, "{certified} certificates through batch {to}");
+    assert!((0..=to).all(|i| s.proved.contains(&i)), "proofs through batch {to}: {:?}", s.proved);
     let k = s.producer(1).chain().unwrap();
     assert!((from + 1..=to).all(|n| k.empty_at(n).is_some()), "all but the first are empty");
     assert_eq!(bond(&s), was);
@@ -2041,7 +2065,7 @@ fn whoever_was_away_asks_for_each_batch_a_few_times() {
 /// the vote, when it was in everybody's chain: four batches were locked, and none after them.
 #[test]
 fn a_list_that_no_producer_has_stops_nothing() {
-    let mut s = Sim::of(1_024);
+    let mut s = Sim::proving(1_024);
     s.until("two batches", 60_000, |s| s.settled() >= 2);
     let makers: Vec<PeerId> = (0..STAKES.len() as u32).map(PeerId::Producer).collect();
     let pays = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 30, &user(0), [0x77; 32], SOL, 0);
@@ -2059,6 +2083,7 @@ fn a_list_that_no_producer_has_stops_nothing() {
     s.l1.deposit(SOL, &solana_key(&address(&user(1))), None).unwrap();
     s.run(120_000);
     assert!(locked(&s) > was + 3, "nothing is locked any more");
+    assert!(s.proved.contains(&0), "no proof settled the first batch");
 }
 
 /// A producer whose disk is full signs no block, says why, and answers who waits for its block with the next: it makes blocks again when there is room.

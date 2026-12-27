@@ -23,7 +23,7 @@ fn a_shared_account_batch_requires_its_venues_proof() {
     };
     let generated = generate_cluster_configs(&options).unwrap();
     let m = generated.manifest;
-    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { unreachable!() };
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution;
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
     assert!(t.member.proved && t.member.venues);

@@ -19,7 +19,7 @@ fn network(proof: bool) -> Sim {
         o.execution = L1ExecutionKind::in_room("open");
         o.wind_slots = KeygenOptions::new(dir.path()).wind_slots;
     }
-    let mut s = Sim::configured(dir, o, None);
+    let mut s = Sim::with_prover(dir, o, None, proof);
     s.fixed_link_ms = Some(50);
     s.l1_slot_ms = 400;
     s

@@ -131,7 +131,7 @@ fn prepare(nodes: &mut [NodeCore], producer: &mut NodeCore, pair: u32) {
 fn continuous_orders_across_three_slot_window_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
-        drawn: Some([53; 32]), max_seqs: 800, max_rounds: 2, execution: crate::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, slot_orders: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
+        drawn: Some([53; 32]), max_seqs: 800, max_rounds: 2, slot_orders: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let open = |file: &Path| NodeCore::open(&RoleConfig::load(file).unwrap(), &made.manifest).unwrap();
@@ -234,7 +234,7 @@ fn continuous_orders_across_three_slot_window_boundaries() {
 fn slot_window_recovery_and_retention_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
-        drawn: Some([57; 32]), max_seqs: 32, max_rounds: 2, execution: crate::config::L1ExecutionKind::CommitteeFastPath, lease_slots: 100, slot_orders: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
+        drawn: Some([57; 32]), max_seqs: 32, max_rounds: 2, slot_orders: true, tickets: 0, ticket_bits: 1, relays: Some(0), pool: false,
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap();
     let open = |file: &Path| NodeCore::open(&RoleConfig::load(file).unwrap(), &made.manifest).unwrap();

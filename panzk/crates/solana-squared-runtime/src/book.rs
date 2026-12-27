@@ -148,8 +148,8 @@ const NO_PROVED_POOL: &str = "this network settles by proofs and has no pool who
 /// Said of a private order on a custody vault: the proof of its batches leaves no claim, and its book has no lane that checks a spend of private notes.
 const NOTES_UNSHOWN: &str = "this network settles by a proof that does not read private notes, so an order of one could never settle: nothing of it was taken";
 pub(crate) const CUSTODY_CLAIM: &str = "the custody prover has no closed witness for this claim";
-/// Why a vault that L1 runs the batches of refuses an action that leaves a claim.
-pub const CLAIMLESS: &str = "L1 runs this vault's batches itself, and nobody would show it what this action leaves to be shown";
+/// A claim needs an accompanying proof.
+pub const CLAIMLESS: &str = "no proof can discharge this action's claims";
 /// The salts of the transactions the proposer makes itself.
 const NET_SALT: u64 = u64::from_le_bytes(*b"ssq-net\0");
 const EXIT_SALT: u64 = u64::from_le_bytes(*b"ssq-exit");
@@ -214,8 +214,7 @@ pub struct Env {
     /// Step asset id of the network’s bond mint.
     pub dregg_asset: u64,
     pub house: Option<SigningKey>,
-    /// L1 runs this vault's batches or checks their proofs, and takes nobody's word for what they leave to be shown: an action leaves nothing, or what L1 can be shown
-    /// ([`Self::shows`]).
+    /// Require the remaining claims to be verifiable on L1 ([`Self::shows`]).
     pub claimless: bool,
     /// L1 checks proofs of the batches, and then what they leave as well ([`crate::l1_shown`]).
     pub proved: bool,
@@ -312,6 +311,19 @@ impl Env {
         self.epoch_openings.retain(|(index, _), _| *index >= consumed_seq);
     }
 
+    /// Local transition tests can check native evidence without submitting a batch.
+    /// This environment is never loaded by a node or attached to a vault.
+    #[cfg(test)]
+    pub(crate) fn local_steps(m: &NetworkManifest, dir: &Path) -> Self {
+        let mut env = Self::new(m, None, dir).unwrap();
+        assert!(env.claimless && env.proved);
+        env.claimless = false;
+        env.proved = false;
+        env.venues = false;
+        env.room = None;
+        env
+    }
+
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
         let mut world = World::default();
@@ -373,8 +385,8 @@ impl Env {
             dregg_asset: panzk_zkvm::solana_squared::step::asset_of(&short(&solana_key(&m.dregg_mint()?))),
             markets: m.genesis_markets.as_ref().map(|c| MarketsEnv::of(c).map(|e| MarketsEnv { inst: of.instance(), ..e })).transpose()?,
             house: None,
-            claimless: m.execution != L1ExecutionKind::CommitteeFastPath,
-            proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
+            claimless: true,
+            proved: true,
             custody_room: m.execution.custody_room(),
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
@@ -384,7 +396,6 @@ impl Env {
             room: match &m.execution {
                 L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM => Some(mosaic::step_room().map_err(why)?),
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
-                _ => None,
             },
             faucet: None,
             flow_caps: flow_orders::Caps::default(),

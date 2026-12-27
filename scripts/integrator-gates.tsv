@@ -566,9 +566,10 @@ ssq-node	solana-squared-runtime	lib	-	net::tests::success_envelopes_preserve_the
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes legacy_claims::treasury_upgrade a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
 ssq-node	solana-squared-runtime	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
 ssq-node	solana-squared-node	test:chaos_netsim	-	lock_across crash_and_wal prover_backlog a_member_that_missed one_broken_promise a_prover_holds no_claim_keeps the_provers_part a_proof_that_takes a_batch_s_two a_lamport_at_a_time an_empty_purse committees_hand_over	light	-	--nocapture
-ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_second_block_on a_longer_chain two_blocks producers_that_crash whoever_was_away the_stake_certifies two_statements a_better_chain a_long_time the_chain_grows before_an_outage a_fork_without a_block_with_orders what_a_node_holds calls_for_blocks_that	light	-	--nocapture
+ssq-node	solana-squared-node	test:samasika_consensus	-	five_producers a_second_block_on a_longer_chain two_blocks producers_that_crash whoever_was_away the_stake_certifies two_statements a_better_chain a_long_time before_an_outage a_fork_without a_block_with_orders what_a_node_holds calls_for_blocks_that	light	-	--nocapture
 bounded-state	solana-squared-runtime	lib	-	again::tests core::states::tests	light	-	-
-bounded-state	solana-squared-node	test:chaos_netsim	-	a_state_longer_than_any_message a_member_takes_the_state	light	-	--nocapture
+bounded-state	solana-squared-node	test:chaos_netsim	-	a_state_longer_than_any_message	light	-	--nocapture
+bounded-state-proof	solana-squared-node	test:chaos_netsim	-	a_member_takes_the_state_after_a_batch_that_it_has	heavy	-	--exact --nocapture
 bounded-state	panzk-vm	lib	-	checked::tests	light	-	-
 bounded-state	panzk-ledger	lib	-	solana_squared::atomic::book::atomic_trie_matches_partitioned_book	light	-	--exact
 bounded-state	panzk-vm	lib	-	checked::tests::deferred_jobs_run_once_in_first_seen_order	light	-	--exact
@@ -777,7 +778,7 @@ fable-pool5-notes-out	panzk-notes	lib	-	the_blocks_of_level_zero_hold_what_the_a
 fable-pool5-notes-out	panzk-ledger	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
 astra-q3-frozen-rights	panzk-zkvm	test:solana_squared_e2e	-	frozen_step_bearer_redemption	heavy	-	--nocapture
-hiding-shielded	solana-squared-runtime	lib	-	wire::hiding_account_wire_keeps_the_clear_tag wire::shielded_wire_rejects_retired_tag_and_keeps_bought	light	-	--exact
+hiding-shielded	solana-squared-runtime	lib	-	wire::hiding_account_wire_keeps_the_clear_tag wire::shielded_wire_rejects_retired_tags_and_keeps_shield	light	-	--exact
 hiding-shielded	panzk-ledger	lib	-	solana_squared::shielded_amm::hiding::tests::	light	-	--nocapture
 tachyon-routed	panzk-notes	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
 partition-exit	dsig-solana-wire	lib	std	frozen_prices_cover_the_last_of_sixty_four_legs	light	-	-
@@ -1138,7 +1139,7 @@ bounty-contract	panzk-contracts	lib	-	bounty_hunter_flat_upgrade_orders	light	-	
 bounty-contract	panzk-contracts	lib	-	bounty_hunter_shift_batch bounty_hunter_compaction bounty_hunter_multiport bounty_hunter_respects bounty_hunter_factors bounty_hunter_leaves bounty_hunter_folds bounty_hunter_makes	light	-	--nocapture
 bounty-contract	solana-squared-node	test:all_protocol_journeys	-	hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1	heavy	-	--nocapture --test-threads=1
 ssq-journeys-directory	solana-squared-node	test:all_protocol_journeys	-	directory::multi_seat_directory_graduation_and_recovery directory::vault_node_multipart_registration_and_duplicate_receipt	heavy	GATE_GB=36	--nocapture --test-threads=1
-ssq-journeys-agent	solana-squared-node	test:all_protocol_journeys	-	keyless::two_assets_and_a_soonvar_in_one_episode	light	-	--nocapture
+ssq-journeys-agent	solana-squared-node	test:all_protocol_journeys	-	keyless::two_assets_and_a_soonvar_in_one_episode keyless::proof_keygen_refuses_an_agent_without_a_verified_transition	light	-	--nocapture
 ssq-note-sync	solana-squared-node	test:all_protocol_journeys	-	private_sync::certified_read_and_renew_over_three_relays	heavy	GATE_GB=36	--nocapture --test-threads=1 --exact
 ssq-note-sync	solana-squared-runtime	lib	-	onion::compact::tests::pages_cover_an_archive_but_never_repeat_a_spend	light	-	--exact
 ssq-note-sync	solana-squared-runtime	lib	-	onion::compact::tests::fresh_phone_recovers_and_sends_a_proved_renewal	heavy	GATE_GB=36	--nocapture --exact
@@ -1245,6 +1246,8 @@ round-layer	solana-squared-node	test:chaos_netsim	-	round_one_precommits_open a_
 round-layer	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	three_epochs_follow	light	-	-
 round-layer	solana-squared-node	test:chaos_netsim	-	a_committee_past_27_seats	light	-	--nocapture
 double-seal	solana-squared-node	test:watchtower_doubleseal_slash	-	-	light	-	--nocapture
+ssq-recovery-proof	solana-squared-node	test:samasika_consensus	-	the_chain_grows_for_an_epoch_without_a_quorum	heavy	-	--nocapture --exact
+focil-proof	solana-squared-node	test:samasika_consensus	-	a_list_that_no_producer_has_stops_nothing	heavy	-	--nocapture --exact
 focil	solana-squared-runtime	lib	-	inclusion::tests	light	-	-
 focil	solana-squared-node	test:chaos_netsim	-	what_a_member_lists_is_in_the_batch_that_it_names	light	-	--nocapture
 fee-market	solana-squared-runtime	lib	-	book::tests::binary_blind_payload_pays_for_trace_and_only_void_pays_for_keys	light	-	--exact
@@ -1308,7 +1311,7 @@ ssq-sweep	solana-squared-runtime	lib	-	sweep::tests::	light	-	--nocapture
 ssq-refill	solana-squared-runtime	lib	-	refill::tests::	light	-	--nocapture
 ssq-follow-waiting	solana-squared-runtime	lib	-	note_history::tests::waiting_orders_survive_follower_restart_and_disappear_on_collection	light	-	--exact
 ssq-frozen-flow-owner	solana-squared-runtime	lib	-	l1::notes::frozen_flow_opening_is_bound_to_the_account_owner_and_recipient	light	-	--exact
-ssq-idle	solana-squared-runtime	lib	-	bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
+ssq-idle	solana-squared-runtime	lib	-	core::sequencer::idle::tests:: bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
 ssq-owner-slab	panzk-notes	lib	-	solana_squared::flow_settle::tests::an_owner_proves_the_two_notes_under_the_solana_key	light	-	--exact
 ssq-flow-fee	panzk-ledger	lib	-	solana_squared::shielded_amm::tests::l1_follows_a_flow_leg_as_the_engine_does	light	-	--exact --nocapture
 ssq-owner-claim-leg	panzk-ledger	lib	-	solana_squared::shielded_amm::tests::l1_collects_one_waiting_escrow_and_preserves_the_rest	light	-	--exact
@@ -1339,6 +1342,7 @@ lattice-tibe	panzk-zkvm	test:lattice_tibe	-	key_committing_body pure_core_math d
 lattice-tibe	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	offline_lattice_tibe_sealer_job_matches_master_pk_and_rejects_wrong_pin	light	-	--exact --nocapture
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	continuous_1024_tibe_sealed_batches_one_seat_offline stake_weighted_seating_tibe_by_stake_zero_reg_files	light	-	--nocapture
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	proof_settled_multi_seat_tibe_on_l1	heavy	-	--exact --nocapture
+ssq-node	solana-squared-runtime	lib	-	cli::tests::keygen_refuses_a_window_the_vault_cannot_open cli::tests::a_proof_vault_can_begin_without_a_pool cli::tests::a_localnet_has_the_producers_it_is_asked_for	light	-	--exact
 flow-over10-seats	solana-squared-runtime	lib	-	cli::tests::flow_ceremony_scales_over_10_seats_and_unequal_stake_seating	light	-	--exact --nocapture
 flow-subset-board	panzk-sequencing	lib	-	solana_squared::flow_handover::ceremony::	light	-	--nocapture
 flow-subset-board-node	solana-squared-runtime	lib	-	cli::tests::flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_seats	light	-	--exact --nocapture
