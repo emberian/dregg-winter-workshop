@@ -11,6 +11,7 @@ import shutil
 from statistics import median
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
@@ -40,17 +41,108 @@ def csv_rows(name):
         return list(csv.reader(f))[1:]
 
 
+FAMILIES = ("chain", "cycle", "singleSccChain", "mixed")
+METHODS = ("one", "two", "three", "whole", "scc", "certify", "buckets")
+
+
+def dimensions(family, n):
+    """Return m, positive and negative occurrences, whole rounds, SCCs, local rounds."""
+    k = n // 4
+    return {
+        "chain": (n, 0, n - 1, n // 2 + 1, n, n),
+        "cycle": (n, n, 0, 1, 1, 1),
+        "singleSccChain": (2 * n, n + 2, n - 1, n // 2 + 1, 1, n // 2 + 1),
+        "mixed": (6 * k, 5 * k, 4 * k - 1, k // 2 + 1, 2 * k + 1, 2 * k + 2),
+    }[family]
+
+
+def sizes(family, n, method):
+    m, pos, neg, *_ = dimensions(family, n)
+    bits = max(1, (m - 1).bit_length())
+    if method == "three":
+        arena = 1 << (bits + bits % 2)
+        lits = 20 * pos + 10 * neg
+        return 13*n + arena + 2 + lits, 9*n + 2 + lits + 3*m + arena - m
+    arena = 1 << bits
+    return (10*n + arena + 2*m + 7*pos + 5*neg,
+            (11 if method == "one" else 9)*n + 6*m + 11*pos + 8*neg + arena - m)
+
+
 def validate_data():
+    cases = {(f, n) for f in FAMILIES for n in (64, 256, 1024, 4096)}
+    samples = {}
+    bucket_rows = []
+    for *case, method, sample, reps, ns in csv_rows("time"):
+        key = (*case, method)
+        series = samples.setdefault(key, {})
+        require(sample not in series and 1 <= int(reps) <= 5000 and int(ns) > 0, f"bad sample {key}")
+        series[sample] = int(ns) / int(reps) / 1000
+        if method == "buckets":
+            bucket_rows.append(case[:2] + [sample, reps, ns])
+    require(bucket_rows == csv_rows("generation"), "generation differs from the solver bucket samples")
+    for row in csv_rows("median"):
+        family, n, *dims = row[:7]
+        n = int(n)
+        require((family, n) in cases and len(row) == 7 + len(METHODS), f"unexpected row {row}")
+        cases.remove((family, n))
+        m, pos, neg, *counts = dimensions(family, n)
+        require(list(map(int, dims)) == [m, pos + neg, *counts], f"incorrect dimensions {row}")
+        for method, value in zip(METHODS, row[7:]):
+            series = samples.pop((*row[:7], method), {})
+            require(set(series) == set("1234567") and f"{median(series.values()):.3f}" == value,
+                    f"wrong samples or median {family}/{n}/{method}")
+    require(not cases and not samples, "missing or extra timing cases")
+    expected = {(f, n, method) for f in FAMILIES for n in (64, 256) for method in METHODS[:3]}
+    for f, n, m, literals, method, words, public, gates, reads in csv_rows("size"):
+        n = int(n)
+        expected.remove((f, n, method))
+        rules, pos, neg, *_ = dimensions(f, n)
+        require((int(m), int(literals)) == (rules, pos + neg), f"circuit shape {f}/{n}")
+        require(int(public) == int(reads) == 2 * n and (int(words), int(gates)) == sizes(f, n, method),
+                f"wrong emitted dimensions {f}/{n}/{method}")
+    require(not expected, "missing circuit sizes")
+    expected = {(f, "4096", method) for f in FAMILIES for method in METHODS}
+    for f, n, method, reps, ns, inst, cycles in csv_rows("perf"):
+        expected.remove((f, n, method))
+        require(min(map(int, (reps, ns, inst, cycles))) > 0, "empty perf batch")
+    require(not expected, "missing hardware counters")
+    expected = {(f, n) for f in ("singleSccChain", "mixed") for n in (1024, 4096)}
+    for f, n, words, prove, verify, length in csv_rows("slab"):
+        n = int(n)
+        expected.remove((f, n))
+        require(int(words) == sizes(f, n, "one")[0] and 0 < float(prove) < float("inf")
+                and 0 < float(verify) < float("inf") and int(length) > 0, "bad proof row")
+    require(not expected, "missing proof cases")
+    print("Recomputed 112 medians from 784 batches. Checked 24 circuits, 28 perf batches and 4 proof rows.")
+    validate_legacy()
+
+
+def check_exports(exe):
+    """Bind the proof measurements to this build's descriptors, public words and assignments."""
+    expected = {name: digest for digest, name in re.findall(
+        r"^([a-f0-9]{64})  (\S+)$", (BENCH / "slab.txt").read_text(), re.MULTILINE)}
+    names = {f"{f}-{n}.{ext}" for f in ("singleSccChain", "mixed") for n in (1024, 4096)
+             for ext in ("pub", "wit", "slbc")}
+    require(set(expected) == names, "wrong Slab export inventory")
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as out:
+        run([exe, "--export", out])
+        actual = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(out).iterdir()}
+        require(actual == expected, "Slab proof inputs have changed")
+    print("All twelve Lean exports match the measured Slab inputs.")
+
+
+def validate_legacy():
+    """The historical article tables refer to the archived list-based run."""
     require(csv_rows("census") == [["41449", "373041", "41449"]], "wrong census")
     samples = {}
-    for *case, method, sample, reps, ns in csv_rows("time"):
+    for *case, method, sample, reps, ns in csv_rows("legacy/time"):
         key = (*case, method)
         series = samples.setdefault(key, {})
         require(sample not in series and int(reps) > 0 and int(ns) > 0, f"bad sample {key}")
         series[sample] = int(ns) / int(reps) / 1000
     cases = {(family, str(n)) for family in ["chain", "cycle", "mixed"]
              for n in (64, 256, 1024, 4096)} | {("cycle", "16384"), ("cycle", "65536")}
-    for row in csv_rows("median"):
+    for row in csv_rows("legacy/median"):
         case, times = row[:5], row[5:]
         require(tuple(case[:2]) in cases and len(times) == 4, f"bad case {case}")
         cases.remove(tuple(case[:2]))
@@ -60,9 +152,9 @@ def validate_data():
             require(set(series) == set("1234567") and f"{median(series.values()):.3f}" == t,
                     f"wrong samples or median {key}")
     require(not cases and not samples, "missing or unreported cases")
-    print("Recomputed 56 medians from 392 samples.")
+    print("Legacy tables: recomputed 56 medians from 392 samples.")
     by_input = {}
-    for family, n, sample, reps, ns in csv_rows("generation"):
+    for family, n, sample, reps, ns in csv_rows("legacy/generation"):
         values = by_input.setdefault((family, n), {})
         require(sample not in values and int(reps) > 0 and int(ns) > 0, "bad conversion sample")
         values[sample] = int(ns) / int(reps) / 1000
@@ -71,7 +163,7 @@ def validate_data():
     for case, series in by_input.items():
         require(set(series) == set("1234567"), f"bad conversion samples for {case}")
         if case[1] == "4096":
-            print(f"Conversion, {case[0]}, {case[1]} atoms: {median(series.values()):.3f} us")
+            print(f"Legacy conversion, {case[0]}, {case[1]} atoms: {median(series.values()):.3f} us")
     check_tables(by_input)
 
 
@@ -86,7 +178,7 @@ def check_tables(by_input):
         require(not (ROOT / "main.tex").exists(), "missing timing table")
         return
     times = list(table("tab-time.tex"))
-    data = csv_rows("median")
+    data = csv_rows("legacy/median")
     require(len(times) == len(data), "timing row count")
     for cells, row in zip(times, data):
         family, n, m, literals, rounds, *us = row
@@ -102,7 +194,7 @@ def check_tables(by_input):
     counts = {}
     example = (BENCH / "example.txt").read_text(encoding="utf-8").splitlines()
     rows = [line.split(",")[1:] for line in example if line.startswith("size,")]
-    for family, n, _, _, method, words, public, gates, reads in rows + csv_rows("size"):
+    for family, n, _, _, method, words, public, gates, reads in rows + csv_rows("legacy/size"):
         require(int(reads) == int(public) == 2 * int(n), "public words or reads")
         counts.setdefault((family, n), {})[method] = [words, gates]
     sizes = list(table("tab-size.tex"))
@@ -130,7 +222,8 @@ def proof_files():
         yield LEAN / "Dsig" / (name + ".lean")
     for name in ["Complete", "CompleteBlock", "CompleteDefs", "CompleteRules", "Compress",
                  "DualRank", "Rounds", "SingleCheck", "SingleCircuit", "SingleExamples", "SingleProof",
-                 "SingleRank", "SingleSize", "SingleSpec", "Worked"]:
+                 "SingleRank", "SingleSize", "SingleSpec", "Worked",
+                 "Chunks", "Flat", "Levels", "SccChain", "Solver", "Unroll", "Witness"]:
         yield LEAN / "Dsig" / "Logic" / ("Wfs" + name + ".lean")
 
 
@@ -144,7 +237,7 @@ def digest():
 
 def rebuild():
     print("Building the proofs and the native benchmark.", flush=True)
-    log = run(["lake", "build", "Dsig.Logic.WfsWorked", "wfs-bench"])
+    log = run(["lake", "build", "ExtractTheorems", "wfs-bench"])
     require("declaration uses 'sorry'" not in log, "incomplete proof")
     output = run(["lake", "env", "lean", "ExtractTheorems.lean"])
     records = [l[len("WFS_THEOREMS "):] for l in output.splitlines() if l.startswith("WFS_THEOREMS ")]
@@ -157,11 +250,13 @@ def rebuild():
     require([r[1:] for r in lines if r[0] == "census"] == csv_rows("census"), "census mismatch")
     require([r[1:] for r in lines if r[0] == "size"] == [r for r in csv_rows("size") if r[1] == "64"],
             "circuit dimensions changed")
+    check_exports(exe)
     print("Worked example and 373,041 existential decisions reproduced.")
     return {"sha256": digest(), "theorems": rows}
 
 
 MATH = dict(zip("¬∧≤∃↔→∀", ["neg", "land", "leq", "exists", "leftrightarrow", "to", "forall"]))
+MATH["✝"] = "dagger"
 LIGATING = {"<": r"\textless{}", ">": r"\textgreater{}", "-": "-{}", ",": ",{}", "'": "'{}", "`": "`{}"}
 
 
@@ -194,7 +289,7 @@ def appendix(record):
     if provenance.is_file():
         require(record["sha256"] in provenance.read_text(encoding="utf-8"), "article digest mismatch")
     rows = record["theorems"]
-    require(len({r["name"] for r in rows}) == len(rows) == 46, "wrong theorem inventory")
+    require(len({r["name"] for r in rows}) == len(rows) == 77, "wrong theorem inventory")
     chunks = [r"% Extracted from the compiled Lean environment",
               r"\begingroup\raggedright\setlength{\parindent}{0pt}"]
     last = None
@@ -250,7 +345,7 @@ def paper_sources():
 def bundle(out, path):
     files = {p.relative_to(ROOT).as_posix(): p.read_bytes() for p in (
         *paper_sources(), ROOT / "ExtractTheorems.lean", ROOT / "check.py", ROOT / "README.md",
-        ROOT / "lean-toolchain", *(p for p in sorted(BENCH.iterdir()) if p.is_file()
+        ROOT / "lean-toolchain", *(p for p in sorted(BENCH.rglob("*")) if p.is_file()
             and p.suffix in {".txt", ".csv", ".md", ".lean", ".py", ".in"}))}
     files.update({p.relative_to(LEAN).as_posix(): p.read_bytes() for p in proof_files()})
     files["LICENSE"] = ((ROOT if STANDALONE else ROOT.parents[2]) / "LICENSE").read_bytes()

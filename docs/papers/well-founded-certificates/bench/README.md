@@ -1,56 +1,69 @@
-# Reproducing the measurements
+# Well-founded certificates on flat programs
 
-From this directory run `python3 run.py --output results`. Use a fresh output
-directory. `--quick` selects one batch per method at 64 atoms and the complete
-finite census. The runner uses Python 3's standard library, the pinned Lean
-toolchain, Lake, a native linker and a filesystem supporting symlinks. It builds
-the executable in a temporary directory. If the sources are elsewhere, pass
-`--lean-root DIR` with `DIR/lean-toolchain` and `DIR/Dsig/` present.
+From this directory run `python3 run.py --output results --cpu 43 --perf`
+on Linux with the pinned Lean 4.37.1 toolchain, Lake and Python 3. Choose a
+CPU in your affinity mask and a fresh output directory. Omit `--perf` if user
+hardware events are unavailable. The quick smoke test is `python3 run.py
+--quick --output smoke`. To reuse a native binary built in the paper directory,
+pass `--binary ../.lake/build/bin/wfs-bench`.
 
-The archived run was made on a shared x86-64 KVM guest with an AMD EPYC-Milan
-processor and 48 logical CPUs. The executable was pinned with `--cpu 11` on Linux.
-The CPU was shared. Wall times can vary with scheduling and host load. See
-`environment.txt` for the toolchain and the load at the start of the run.
+The archived timing and counter runs used logical CPU 43 of dregg-burst-3.
+Its idle fraction in a two-second /proc/stat sample immediately before selection
+was 0.949. It was a shared host. The one-minute load average at timing start
+was 45.52 on 48 logical CPUs. See environment.txt for all three readings.
+The run does not meet a load-average cutoff of 2.
 
-## Comparisons
+## What each measurement includes
 
-The input has `n` atoms, `m` rules and `L` literal occurrences. The three
-certificate methods scan the same list of rules and arrays of statuses and
-natural-number ranks. Each tests program bounds, rank ranges and the local
-comparisons. The ranks and all inputs, including the reverse index for direct
-evaluation, are prepared before timing.
+Every family is converted to CSR and round-tripped before timing. The encoded
+truth values are 0 for undefined, 1 for true and 2 for false. All three checkers
+run the same verified scan with different predicates and column counts.
+They validate offsets, lengths, atom references, status codes and support.
+At each size a fresh SCC trace supplies the columns. No timing uses prepared
+levels. The one-rank, dual and triple scans and the independent whole-program
+solver must agree before sampling. Changing the first status must fail.
 
-* **one** calls `checkSingle`. Lean's `@[csimp]` theorem selects
-  `checkSingleFast` in the native executable.
-* **two** implements the predicates of `WfsDualRank.DualRankCert`. Every
-  nonfalse head needs descending positive support in the reduct. This scan
-  also checks upper closure. The columns are `sigma = r`, `ellS = r + 1`.
-* **three** implements the predicates of `RankedReasonsSlabEmit.emitWfsRules`
-  and its atom support tests. True positive premises descend lexicographically
-  in `(stage, rankT)`. Negative blockers for false heads can have equal stage.
-  Nonfalse heads need positive descent in `rankU`. The columns here are
-  `stage = r`, `rankT = r + 2`, `rankU = r + 1`.
-* **direct** computes the least fixed point of Γ² from the empty set. Each Γ
-  uses counters for unmet positive occurrences, a queue and lists of dependent
-  rules. A rule removed by the reduct has one extra unmet premise. The final
-  equality round supplies the upper set. Comparing the resulting classification
-  to the supplied vector is included. There are two calls to Γ per round.
+| Column | Native Lean computation |
+| --- | --- |
+| one | checkSingleFlat with the bounded bucket ranks |
+| two | checkDualFlat with decision stage and upper queue order |
+| three | checkTripleFlat with decision stage, lower derivation step and upper queue order |
+| whole | solveWhole, including index construction and comparison with the supplied values |
+| scc | solveTarjanScc, including indexing, decomposition, local evaluation and comparison |
+| certify | solveAndCertify, including CSR preflight, SCC solving, rank generation, certification and comparison |
+| buckets | Solver.buckets from the actual trace, including allocation and a length check |
 
-The older predicates are propositions. The two comparison scans are benchmark
-implementations that use unsigned comparisons in place of borrow gadgets and
-mark both kinds of support. Their timings exclude circuit construction and
-evaluation. `size.csv` records the actual three emitters at 64 and 256 atoms,
-including public words in total words and all block instances in AND rows and
-lookup reads. The single-rank emitter reuses the second column for a range
-check, retaining the dual circuit's word count and adding two rows per atom.
+The lower reduct assigns one decision stage per newly derived true head in
+queue order. A nonempty newly unfounded set shares one stage. The upper
+column comes from the final upper closure, with an offset for earlier
+components. Undefined atoms are ordered after decided atoms. The bucket
+pass marks occupied keys, sums those bits exclusively, then looks up one
+rank per atom. The certifying wrapper has a proved reference computation
+for a rejected proposal. All measurements and census cases separately
+require the raw proposal to pass, so none used that branch. The totality
+theorem is for the wrapper.
 
-## Inputs
+Each method warms up once. The batch targets 5 ms with 1 to 5,000
+invocations. Seven samples rotate the order. time.csv records elapsed
+nanoseconds for each batch. median.csv gives per-invocation medians in
+microseconds. generation.csv is the projection of the bucket samples.
+At 4,096 atoms perf.csv records a separate batch per method. The native
+driver acknowledges perf's enable and disable commands around that
+batch only. Setup, the warmup and census are excluded. Tiny control and
+clock costs remain. Divide each hardware count by repetitions to obtain
+the per-call count. Wall-time samples and counter samples are distinct.
 
-* **chain** starts with fact 0. Every later atom follows from negating its
-  predecessor. Even atoms are true and odd atoms false. Rank is the atom index.
-* **cycle** is a ring of positive implications, all false at rank zero.
-* **mixed** has `n = 4k`. The first group `c` is a chain of length `k`.
-  For each `i`, with `j = (i + 1) mod k`, add the following rules.
+## Fixtures and checks
+
+* **chain** starts with a fact and negates the previous atom at each step.
+* **cycle** is a positive ring. All atoms are false at one shared rank.
+* **singleSccChain** has guard 0 with rules 0 ← 0 and 0 ← n−1,0. Each
+  i from 1 to n−1 has rules i ← not(i−1) and i ← 0. The benchmark checks
+  that Tarjan found one component, that both solvers took n/2+1 rounds
+  at the even measured sizes and that rank i equals i.
+* **mixed** has n=4k. Start with chain(k). For each i below k, put
+  j=(i+1) mod k and add the five rules below. The four blocks of atoms
+  are c, d, w and u in that order.
 
       c_i ← d_i, w_i
       d_i ← d_j
@@ -58,39 +71,40 @@ check, retaining the dual circuit's word count and adding two rows per atom.
       w_i ← not w_j
       u_i ← w_i, c_0, not d_i
 
-  The false ring `d` has rank 1. The undefined rings and dependents `w` and
-  `u` have ranks `k + 1` and `k + 2`. The four groups have `6k` rules and
-  `9k − 1` literal occurrences in total.
+The rounds column counts whole-program rounds including the equality
+test. local_rounds sums local rounds across components, counting an
+acyclic singleton as one evaluation. Components are counted separately.
+size.csv includes the unrolled AND rows and reads of the three actual
+emitters. The older emitter uses an even lookup address width.
 
-## Samples and finite census
+For the census, independently choose a head and two body subsets on
+two atoms. All 41,449 sets of up to four distinct rules from these 32
+rules are checked against a separate list-based Horn implementation.
+For all nine interpretations, existentially quantify binary levels in
+each of the one, two or three columns. Every scan must agree with the
+reference and both proposed models. The three formats share a count
+of 373,041 decisions each.
 
-Each method rejects a changed status at atom 0 before timing. One positive
-warm-up invocation determines the batch size, targeting 5 ms with between
-one and 5,000 invocations. The order rotates by one place across seven
-samples. `time.csv` gives total elapsed nanoseconds per batch from
-`IO.monoNanosNow`. `median.csv` reports the median of the seven per-invocation
-times in microseconds. Each method must accept on every invocation.
+## Native Slab proofs
 
-The untimed census enumerates 32 rules by choosing a head and independently
-choosing the positive and negative subsets of two atoms. It visits all 41,449
-sets of at most four distinct rules. For each of nine status vectors it
-compares the direct answer with acceptance for some rank vector in
-`{0,1}²`. Any disagreement aborts the run. `census.csv` records the counts.
+From the repository root run the following commands. The exported files
+are temporary. Only measurements and their input hashes are tracked.
 
-## Worked example and generation
+```sh
+(cd docs/papers/well-founded-certificates && lake build wfs-bench)
+docs/papers/well-founded-certificates/.lake/build/bin/wfs-bench --export wfs-cases
+DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo run --locked --profile measure -p dsig-slab --example wfs_single_rank -- wfs-cases
+```
 
-After `lake build wfs-bench` in the article directory, use
-`.lake/build/bin/wfs-bench --example` for `example.txt`. Its size rows have
-the same columns as `size.csv` after the initial row tag.
+slab.csv holds one prove and verify call per fixture. slab.txt names the
+profile, timing boundaries, check desk ticket and SHA-256 hashes for
+the emitted SLBC descriptor, public words and complete assignment.
+The example checks the assignment, verifies rejection of an out-of-range
+rank, serializes the proof and verifies a fresh decoding of those bytes.
+The paper checker rebuilds the exports and compares all twelve hashes.
+The standalone Lean archive can reproduce the exports. The native Rust
+benchmark needs the repository workspace.
 
-For `generation.csv`, the separate command was
-`taskset -c 11 .lake/build/bin/wfs-bench --generation` on the same guest
-(load averages 79.95, 81.85 and 74.35 at the end). Omit `taskset -c 11` on
-other systems. Each invocation converts materialized 64-bit columns
-`sigma = r` and `ellS = r + 1` via `generateFromArrays`. The driver checks
-the generated certificate outside timing. A separate non-inlined callback
-performs a fresh conversion and checks the output length in each timed
-invocation. Input construction, evaluation of the model and checking the
-resulting certificate are excluded. The allocation cost of the radix tree
-is included. These seven-sample runs use the same warm-up and batch-size
-rule as the scans. They were collected separately under shared load.
+The earlier list-based data is preserved under legacy/ so the historical
+article tables can be checked independently. The current CSVs at the
+top of this directory are the CSR and solver measurements.

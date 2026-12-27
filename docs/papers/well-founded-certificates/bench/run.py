@@ -14,7 +14,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 HEADERS = {
-    "time": "family,n,m,L,rounds,method,sample,repetitions,elapsed_ns",
+    "time": "family,n,m,L,rounds,components,local_rounds,method,sample,repetitions,elapsed_ns",
     "size": "family,n,m,L,method,words,public_words,and_rows,reads",
     "census": "programs,decisions,accepts",
 }
@@ -51,9 +51,11 @@ def save_results(lines, dest):
         timings.setdefault(key, {}).setdefault(method, []).append(int(ns) / int(reps) / 1000)
     rows = []
     for case, times in timings.items():
-        values = [format(median(times[m]), ".3f") for m in ("one", "two", "three", "direct")]
+        values = [format(median(times[m]), ".3f") for m in ("one", "two", "three", "whole", "scc", "certify", "buckets")]
         rows.append([*case, *values])
-    write_csv(dest / "median.csv", "family,n,m,L,rounds,one_us,two_us,three_us,direct_us", rows)
+    write_csv(dest / "median.csv", "family,n,m,L,rounds,components,local_rounds,one_us,two_us,three_us,whole_us,scc_us,certify_us,buckets_us", rows)
+    write_csv(dest / "generation.csv", "family,n,sample,repetitions,elapsed_ns",
+              [[r[0], r[1], *r[-3:]] for r in data["time"] if r[-4] == "buckets"])
     print((dest / "median.csv").read_text(encoding="utf-8"), end="")
 
 
@@ -70,6 +72,51 @@ def environment(build, cpu):
                       f"load averages before run: {os.getloadavg()}" if hasattr(os, "getloadavg") else "", ""])
 
 
+def count_batches(build, binary, output, n):
+    """A separate, bracketed perf run. Keep setup, warmup and the census out."""
+    rows = []
+    with tempfile.TemporaryDirectory(prefix="wfs-perf-") as temp:
+        ctl, ack, counts = (Path(temp) / name for name in ("ctl", "ack", "counts"))
+        os.mkfifo(ctl)
+        os.mkfifo(ack)
+        with (output / "median.csv").open() as f:
+            timings = list(csv.DictReader(f))
+        for row in timings:
+            if int(row["n"]) != n:
+                continue
+            for col, value in row.items():
+                if not col.endswith("_us"):
+                    continue
+                name = col[:-3]
+                reps = max(1, min(10000, int(50000 / float(value))))
+                cmd = ["perf", "stat", "-D", "-1", "--control", f"fifo:{ctl},{ack}",
+                       "-x,", "-o", str(counts), "-e", "instructions:u,cycles:u", "--",
+                       binary, "--counter", row["family"], name, str(n), str(reps), str(ctl), str(ack)]
+                ns = subprocess.check_output(cmd, cwd=build, text=True, timeout=120).strip()
+                events = {}
+                for line in csv.reader(counts.read_text().splitlines()):
+                    if len(line) > 4 and line[2] in ("instructions:u", "cycles:u"):
+                        if float(line[4]) < 99.9:
+                            raise ValueError("multiplexed counters")
+                        events[line[2]] = int(line[0])
+                rows.append([row["family"], n, name, reps, int(ns), events["instructions:u"], events["cycles:u"]])
+    write_csv(output / "perf.csv", "family,n,method,repetitions,elapsed_ns,instructions_u,cycles_u", rows)
+
+
+def collect(build, command, output, cpu, perf):
+    if cpu is not None:
+        os.sched_setaffinity(0, {cpu})
+    setup = environment(build, cpu)
+    lines = subprocess.check_output(command, cwd=build, text=True).splitlines()
+    setup += f"load averages after timing: {os.getloadavg()}\n" if hasattr(os, "getloadavg") else ""
+    output.mkdir(parents=True)
+    save_results(lines, output)
+    if perf:
+        count_batches(build, command[0], output, 64 if "--quick" in command else 4096)
+        setup += f"load averages after counters: {os.getloadavg()}\n"
+    (output / "environment.txt").write_text(setup, encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lean-root", type=Path, default=lean_root(),
@@ -78,6 +125,8 @@ def main():
                         help="new directory for raw data and medians")
     parser.add_argument("--cpu", type=int, help="pin the executable to a logical CPU (Linux)")
     parser.add_argument("--quick", action="store_true", help="run only n=64 and the census")
+    parser.add_argument("--perf", action="store_true", help="count user instructions and cycles per method at the largest size")
+    parser.add_argument("--binary", type=Path, help="reuse an already built wfs-bench")
     args = parser.parse_args()
     if not args.lean_root:
         parser.error("supply --lean-root")
@@ -87,6 +136,9 @@ def main():
                                  or args.cpu not in os.sched_getaffinity(0)):
         parser.error("CPU pinning unavailable for selected CPU")
     root = args.lean_root.resolve()
+    if args.binary:
+        command = [str(args.binary.resolve())] + (["--quick"] if args.quick else [])
+        return collect(root, command, args.output, args.cpu, args.perf)
     with tempfile.TemporaryDirectory(prefix="wfs-bench-") as temp:
         build = Path(temp)
         for source in (root / "lean-toolchain", HERE / "WfsBench.lean"):
@@ -97,13 +149,7 @@ def main():
         command = [str(build / ".lake" / "build" / "bin" / "wfs-bench")]
         if args.quick:
             command.append("--quick")
-        setup = environment(build, args.cpu)
-        if args.cpu is not None:
-            os.sched_setaffinity(0, {args.cpu})
-        lines = subprocess.check_output(command, cwd=build, text=True).splitlines()
-        args.output.mkdir(parents=True)
-        save_results(lines, args.output)
-        (args.output / "environment.txt").write_text(setup, encoding="utf-8")
+        collect(build, command, args.output, args.cpu, args.perf)
 
 
 if __name__ == "__main__":

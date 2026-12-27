@@ -1,5 +1,9 @@
 import Lean
 import Dsig.Logic.WfsWorked
+import Dsig.Logic.WfsLevels
+import Dsig.Logic.WfsUnroll
+import Dsig.Logic.WfsWitness
+import Dsig.Certs.RankedReasonsSlabEmit
 
 /-!
 # Appendix A
@@ -28,7 +32,21 @@ def groups : List (Name × List Name) := [
   (`Dsig.Logic.WfsSingleCircuit, [``emitWfsSingleRankCircuit_wf, ``emitWfsSingleRankCircuit_decode,
      ``emitWfsSingleRankCircuit_complete]),
   (`Dsig.Logic.WfsSingleRank, [``emitWfsSingleRankCircuit_sat_iff, ``emitWfsSingleRankCircuit_rank_iff]),
-  (`Dsig.Logic.WfsSingleSize, [``emitWfsSingleRankCircuit_size, ``ruleArenaLen_least]),
+  (`Dsig.Logic.WfsSingleSize, [``emitWfsSingleRankCircuit_size, ``emitWfsDualRankCircuit_size, ``ruleArenaLen_least]),
+  (`Dsig.Certs.RankedReasonsSlabEmit,
+    [``Dsig.Certs.RankedReasonsSlabEmit.emitWfsTripleRankCircuit_size]),
+  (`Dsig.Logic.WfsChunks, [``Chunks.chunked_eq]),
+  (`Dsig.Logic.WfsFlat, [``checkSingleFlat_iff_wf, ``checkDualFlat_iff_wf, ``checkTripleFlat_iff_wf,
+    ``flat_examples]),
+  (`Dsig.Logic.WfsLevels, [``checkSingleFlat_exact, ``checkDualFlat_exact, ``triple_single,
+    ``checkTripleFlat_exact, ``blocker_example]),
+  (`Dsig.Logic.WfsSolver, [``FlatProgram.ready_iff, ``reference_ok, ``solveAndCertify_complete,
+    ``solveAndCertify_sound, ``solver_example]),
+  (`Dsig.Logic.WfsSccChain, [``singleSccChain_stronglyConnected, ``singleSccChain_guard,
+    ``singleSccChain_iterate, ``singleSccChain_rounds, ``singleSccChain_tight, ``singleSccChain_example]),
+  (`Dsig.Logic.WfsUnroll, [``Unroll.layer_eval, ``Unroll.reduct_unroll_size, ``Unroll.unroll_eval,
+    ``Unroll.chain_dimensions, ``Unroll.singleSccChain_cost, ``Unroll.cost_example]),
+  (`Dsig.Logic.WfsWitness, [``emitWfsSingleRankCircuit_eval_witness, ``witness_example]),
   (`Dsig.Logic.WfsRounds, [``rounds_le, ``rounds_model, ``negChain_rounds, ``negChain_tight]),
   (`Dsig.Logic.WfsSingleExamples, [``selfLoop_needs_u_rank, ``positiveCycle_forces_false,
      ``negativeCycle_forces_undefined, ``factChain_tight]),
