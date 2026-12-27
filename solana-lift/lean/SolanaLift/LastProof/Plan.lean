@@ -161,20 +161,27 @@ def Plan.roundOk (p : Plan) (i : Nat) : Bool :=
 
 def Plan.sound (p : Plan) : Bool := p.ok && (List.range p.rounds.length).all p.roundOk
 
-/-- The plans, of circuits of `2^6` to `2^10`, `2^17` and `2^18` rows. The first table of the two large ones is encoded at rate `2^-4` and the second at
+/-- The plans, of circuits of `2^6` to `2^10`, `2^16`, `2^17` and `2^18` rows. The first table of the three large ones is encoded at rate `2^-4` and the second at
 `2^-6`: the prover's time is the size of those two codes. The last table has six variables, or seven: sending its coefficients is cheaper to check
-than one more round of rows. Their checks are more than one transaction may take. That of `2^17` rows is cut where its halves are nearest
-each other; that of `2^18` rows after the rows of the first round, before which the sum-checks are, and before the weights, so that the first and the last call
-have room for a check more and its values. `plan9` and `plan10` are cut to test the same. -/
+than one more round of rows. The three large checks are cut after the second round’s rows. `plan9` and `plan10` exercise two and three calls on small tables. -/
 def plan6 : Plan := ⟨6, [⟨6, 17, 37, 6, 5⟩, ⟨3, 18, 22, 5, 5⟩, ⟨2, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
 def plan7 : Plan := ⟨7, [⟨6, 18, 37, 6, 5⟩, ⟨3, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
 def plan8 : Plan := ⟨8, [⟨6, 19, 37, 6, 5⟩, ⟨4, 19, 22, 5, 5⟩, ⟨3, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [], none⟩
 def plan9 : Plan := ⟨9, [⟨6, 20, 37, 6, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 17, 20, 5, 5⟩], 6, 20, ⟨6, 5⟩, [.rows 1], none⟩
 def plan10 : Plan := ⟨10, [⟨6, 21, 37, 6, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 18, 20, 5, 5⟩], 7, 20, ⟨6, 5⟩, [.rows 0, .opened], none⟩
+/-- With 55 draws the top dozen levels usually include the shared siblings.
+Transmit only the prover tree's root. The fixed cap is in the program, so it
+can keep 256 nodes without adding a single digest to the proof. -/
+def plan16 : Plan :=
+  ⟨16, [⟨6, 25, 55, 0, 12⟩, ⟨4, 23, 37, 0, 11⟩, ⟨4, 21, 28, 0, 11⟩, ⟨4, 19, 22, 0, 11⟩, ⟨3, 17, 20, 0, 11⟩], 6, 20, ⟨8, 5⟩, [.rows 1], none⟩
 def plan17 : Plan :=
-  ⟨17, [⟨6, 26, 55, 6, 5⟩, ⟨4, 24, 37, 5, 5⟩, ⟨4, 22, 28, 5, 5⟩, ⟨4, 20, 22, 5, 5⟩, ⟨4, 18, 19, 5, 5⟩], 6, 20, ⟨8, 4⟩, [.rows 1], none⟩
+  ⟨17, [⟨6, 26, 55, 0, 12⟩, ⟨4, 24, 37, 0, 11⟩, ⟨4, 22, 28, 0, 11⟩, ⟨4, 20, 22, 0, 11⟩, ⟨4, 18, 19, 0, 11⟩], 6, 20, ⟨8, 5⟩, [.rows 1], none⟩
 def plan18 : Plan :=
-  ⟨18, [⟨6, 27, 55, 6, 5⟩, ⟨4, 25, 37, 5, 5⟩, ⟨4, 23, 28, 5, 5⟩, ⟨4, 21, 22, 5, 5⟩, ⟨4, 19, 19, 5, 5⟩], 7, 20, ⟨8, 4⟩, [.rows 0, .opened], none⟩
+  ⟨18, [⟨6, 27, 55, 0, 12⟩, ⟨4, 25, 37, 0, 11⟩, ⟨4, 23, 28, 0, 11⟩, ⟨4, 21, 22, 0, 11⟩, ⟨4, 19, 19, 0, 11⟩], 7, 20, ⟨8, 5⟩, [.rows 1], none⟩
+
+/-- Sound parameters for a 65,536-row table. The shipped program list below
+is also the domain of the cut and dispatcher proofs. -/
+theorem plan16_sound : plan16.sound = true := by decide +kernel
 
 def plans : List Plan := [plan6, plan7, plan8, plan9, plan10, plan17, plan18]
 
