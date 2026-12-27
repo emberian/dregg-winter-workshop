@@ -166,24 +166,28 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    #[test]
-    fn step_payword_tick() {
-        let nonce = 25;
-        let message = [3, 4, 5, 6];
+    fn make_sig(nonce: u64, message: Dg, seed: u64) -> (Claim, u64, [Dg; SIG_CHAINS], [Dg; KEY_DEPTH]) {
         let salt = (0..).find(|&n| wire::digit_sum(&wire::salted(&message, n)) == SIG_SUM).unwrap();
-        let shown: [Dg; SIG_CHAINS] = std::array::from_fn(|i| [i as u64; 4]);
-        let path: [Dg; KEY_DEPTH] = std::array::from_fn(|i| [i as u64 + 123; 4]);
+        let shown: [Dg; SIG_CHAINS] = std::array::from_fn(|i| [i as u64 + seed, seed, 0, 0]);
+        let path: [Dg; KEY_DEPTH] = std::array::from_fn(|i| [i as u64 + 123 + seed, 0, 0, 0]);
         let mut key = wire::start_of(nonce);
         let mut m = wire::salted(&message, salt);
         for w in &shown { wire::open_chain(&mut m, &mut key, w); }
         for (i, sib) in path.iter().enumerate() {
             key = if nonce >> i & 1 == 0 { wire::compress(&key, sib) } else { wire::compress(sib, &key) };
         }
-        let claim = Claim { key, nonce, message };
-        let word = [15; 4];
-        let tag = [16; 4];
-        let previous = (0..7).fold(word, |x, _| wire::compress(&x, &tag));
-        let advance = Advance { tag, previous, word, steps: 7 };
+        (Claim { key, nonce, message }, salt, shown, path)
+    }
+
+    fn make_advance(word: Dg, tag: Dg, steps: usize) -> Advance {
+        let previous = (0..steps).fold(word, |x, _| wire::compress(&x, &tag));
+        Advance { tag, previous, word, steps }
+    }
+
+    #[test]
+    fn step_payword_tick() {
+        let (claim, salt, shown, path) = make_sig(25, [3, 4, 5, 6], 0);
+        let advance = make_advance([15; 4], [16; 4], 7);
         let mut tick = Tick { anchor: [11; 4], signatures: vec![claim], advances: vec![advance] };
         let cells = tick.cells().unwrap();
         assert_eq!(cells.active_permutations, 296);
@@ -194,13 +198,110 @@ mod tests {
         tick.verify(&proof).unwrap();
         println!("{cells:?} prove={time:?} verify={:?} batch_bytes={} wiring_bytes={} salt_bytes=8",
             start.elapsed(), proof.batch.to_bytes().len(), proof.wiring.byte_len());
+
+        // Tampering any public statement field (advance, signature, or transcript anchor) must fail.
         tick.advances[0].tag[1] ^= 1;
         assert!(tick.verify(&proof).is_err());
         tick.advances[0].tag[1] ^= 1;
+        tick.advances[0].word[0] ^= 1;
+        assert!(tick.verify(&proof).is_err());
+        tick.advances[0].word[0] ^= 1;
+        tick.advances[0].previous[0] ^= 1;
+        assert!(tick.verify(&proof).is_err());
+        tick.advances[0].previous[0] ^= 1;
+        for bad_steps in [6, 8] {
+            tick.advances[0].steps = bad_steps;
+            assert!(tick.verify(&proof).is_err());
+        }
+        tick.advances[0].steps = 7;
+
         tick.signatures[0].nonce ^= 1;
         assert!(tick.verify(&proof).is_err());
         tick.signatures[0].nonce ^= 1;
+        tick.signatures[0].key[0] ^= 1;
+        assert!(tick.verify(&proof).is_err());
+        tick.signatures[0].key[0] ^= 1;
+        tick.signatures[0].message[0] ^= 1;
+        assert!(tick.verify(&proof).is_err());
+        tick.signatures[0].message[0] ^= 1;
+        tick.anchor[0] ^= 1;
+        assert!(tick.verify(&proof).is_err());
+        tick.anchor[0] ^= 1;
+
+        // Tampering proof salts: bad digit sum, alternate valid-sum salt, and wrong salt count.
+        let bad_sum_salt = (0..).find(|&n| wire::digit_sum(&wire::salted(&tick.signatures[0].message, n)) != SIG_SUM).unwrap();
+        let alt_valid_salt = (salt + 1..).find(|&n| wire::digit_sum(&wire::salted(&tick.signatures[0].message, n)) == SIG_SUM).unwrap();
+        let mut bad_proof = proof.clone();
+        bad_proof.salts[0] = bad_sum_salt;
+        assert!(matches!(tick.verify(&bad_proof), Err(TickError::Hint { entry: 0 })));
+        bad_proof.salts[0] = alt_valid_salt;
+        assert!(tick.verify(&bad_proof).is_err());
+        bad_proof.salts.clear();
+        assert!(matches!(tick.verify(&bad_proof), Err(TickError::WitnessShape(0))));
+        bad_proof.salts = vec![salt, salt];
+        assert!(matches!(tick.verify(&bad_proof), Err(TickError::WitnessShape(0))));
+
+        // Tampering private witness openings must be refused during prove.
+        let mut bad_shown = shown;
+        bad_shown[0][0] ^= 1;
+        assert!(matches!(tick.prove(&[Opening { salt, shown: &bad_shown, path: &path }]), Err(TickError::Rejected)));
+        let mut bad_path = path;
+        bad_path[0][0] ^= 1;
+        assert!(matches!(tick.prove(&[Opening { salt, shown: &shown, path: &bad_path }]), Err(TickError::Rejected)));
+        assert!(matches!(tick.prove(&[Opening { salt, shown: &shown[..SIG_CHAINS - 1], path: &path }]), Err(TickError::WitnessShape(0))));
+        assert!(matches!(tick.prove(&[Opening { salt, shown: &shown, path: &path[..KEY_DEPTH - 1] }]), Err(TickError::WitnessShape(0))));
+
+        // Duplicate (key, nonce) in one tick is refused.
         tick.signatures.push(tick.signatures[0].clone());
-        assert!(tick.calls(&[salt, salt]).is_err());
+        assert!(matches!(tick.calls(&[salt, salt]), Err(TickError::Hint { entry: 1 })));
+    }
+
+    #[test]
+    fn step_payword_tick_rejects_invalid_shapes_and_proves_multi_entry() {
+        let empty = Tick { anchor: [0; 4], signatures: vec![], advances: vec![] };
+        assert!(matches!(empty.cells(), Err(TickError::Empty)));
+
+        let zero_step = Tick { anchor: [0; 4], signatures: vec![], advances: vec![make_advance([1; 4], [2; 4], 0)] };
+        assert!(matches!(zero_step.cells(), Err(TickError::Rejected)));
+
+        let huge = Tick { anchor: [0; 4], signatures: vec![], advances: vec![Advance { tag: [1; 4], word: [2; 4], previous: [3; 4], steps: (1 << 16) + 1 }] };
+        assert!(matches!(huge.cells(), Err(TickError::Rejected)));
+
+        // Generation-end handover nonces (>= LEG_KEYS) cannot be signed in a leg tick.
+        for reserved in [LEG_KEYS, LEG_KEYS + 1, 1024 + LEG_KEYS] {
+            let (c, salt, _, _) = make_sig(reserved, [9, 8, 7, 6], 1);
+            let t = Tick { anchor: [1; 4], signatures: vec![c], advances: vec![] };
+            assert!(matches!(t.calls(&[salt]), Err(TickError::Hint { entry: 0 })));
+        }
+
+        // Same (key, nonce) across two different messages must be refused to block one-time reuse.
+        let (c0, s0, sh0, p0) = make_sig(17, [1, 2, 3, 4], 10);
+        let msg_other = [5, 6, 7, 8];
+        let s_other = (0..).find(|&n| wire::digit_sum(&wire::salted(&msg_other, n)) == SIG_SUM).unwrap();
+        let reuse = Tick {
+            anchor: [2; 4],
+            signatures: vec![c0.clone(), Claim { key: c0.key, nonce: c0.nonce, message: msg_other }],
+            advances: vec![],
+        };
+        assert!(matches!(reuse.calls(&[s0, s_other]), Err(TickError::Hint { entry: 1 })));
+
+        // Multi-signature + multi-advance batch proves, verifies, and binds trailing entries.
+        let (c1, s1, sh1, p1) = make_sig(1042, [9, 10, 11, 12], 20);
+        let mut batch_tick = Tick {
+            anchor: [77; 4],
+            signatures: vec![c0, c1],
+            advances: vec![make_advance([31; 4], [32; 4], 5), make_advance([41; 4], [42; 4], 9)],
+        };
+        assert_eq!(batch_tick.cells().unwrap().active_permutations, 2 * HASHES + 14);
+        let proof = batch_tick.prove(&[
+            Opening { salt: s0, shown: &sh0, path: &p0 },
+            Opening { salt: s1, shown: &sh1, path: &p1 },
+        ]).unwrap();
+        batch_tick.verify(&proof).unwrap();
+        batch_tick.signatures[1].key[0] ^= 1;
+        assert!(batch_tick.verify(&proof).is_err());
+        batch_tick.signatures[1].key[0] ^= 1;
+        batch_tick.advances[1].previous[0] ^= 1;
+        assert!(batch_tick.verify(&proof).is_err());
     }
 }
