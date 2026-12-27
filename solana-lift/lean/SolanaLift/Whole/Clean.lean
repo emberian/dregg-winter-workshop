@@ -54,9 +54,9 @@ theorem clean_frames {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg →
       intro tidy
       refine ⟨tidy, ?_, ?_⟩
       · intro g m n b k F few call
-        exact recorded_frame w.older fc.clean fc.careful.hashed F few call
+        exact recorded_frame w.older fc.clean fc.hashed F few call
       · intro g m r _ call
-        exact returned_frame w.older fc.clean fc.careful.hashed call
+        exact returned_frame w.older fc.clean fc.hashed call
     · exact ih x hx
 
 #assert_std_axioms clean_life_of_history clean_frames

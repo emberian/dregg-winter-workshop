@@ -203,7 +203,7 @@ theorem execution :
     let view : OracleView.View p (cap R p) I :=
       ⟨Opening.alphabet, Opening.msOf p, oracle p I, False, r.sound, fun _ => accepted⟩
     let e : MultiExecution R c p I state base :=
-      ⟨r.size, r.cols, bounds, r.runs.receipt, r.known,
+      ⟨r.size, r.cols, bounds, r.image, r.calls, r.runs, r.load,
         r.statement.trans (congrArg (List.take 32) r.runs.receipt.statement.symm),
         fun j lo hi => (r.runs.checked.2 j hi).trans (r.padding j lo hi),
         r.challenges, r.messages, view⟩

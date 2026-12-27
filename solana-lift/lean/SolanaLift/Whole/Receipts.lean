@@ -78,8 +78,8 @@ open PanZk.Zkvm.LastProofSteps (colsOf)
 set_option linter.constructorNameAsVariable false
 
 /-- Starting at successful machine runs, use the exact cap, proof input
-and final account for this check. The verifier supplies its query contracts. Memory
-definedness, interpretation of the opening and the identification of
+and final account for this check. The verifier supplies its query contracts. The loaded image gives memory
+definedness. Interpretation of the opening and the identification of
 the committed table remain explicit. Nothing is asked of the coins: the
 check was taken, or its opening failed. -/
 theorem taken_of_calls {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan}
@@ -89,7 +89,7 @@ theorem taken_of_calls {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan}
     (runs : MachineCalls.Recorded image calls I state base)
     (size : p.k = R.circuit.k) (cols : p.cols = colsOf R.circuit)
     (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
-    (known : KnownInputs p (Cap.capBytes p R.circuit R.hashing) I)
+    (load : ∀ x ∈ calls, x.vm.mem.rodata.data = image.out.image.rodata)
     (statement : c.stmt = (copiedStatement state base).take 32)
     (padding : ∀ j, 32 ≤ j → j < statementWords → SolanaLift.Asm.get64 state (base + adr (saidAt + 8 * j)) = 0)
     (challenges : c.coins = Front.coins p (circuitName p (Cap.capBytes p R.circuit R.hashing)) I)
@@ -102,7 +102,7 @@ theorem taken_of_calls {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan}
     calls.length = p.cuts.length + 1 ∧ SolanaLift.Asm.get64 state base = 2 ∧
       (c.Taken R ∨ view.Broke) := by
   let e : MultiEvidence R c p I state base :=
-    ⟨⟨size, cols, bounds, runs.receipt, known, statement, padding, challenges, messages, view⟩,
+    ⟨⟨size, cols, bounds, image, calls, runs, load, statement, padding, challenges, messages, view⟩,
       binding, cells⟩
   exact ⟨runs.count, runs.checked.1, e.result⟩
 

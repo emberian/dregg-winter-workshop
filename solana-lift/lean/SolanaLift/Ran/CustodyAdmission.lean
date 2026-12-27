@@ -157,30 +157,14 @@ structure CustodyInputs (out : Assembled) (Q : Asked) (I : Svm.Pubkey)
 
 variable {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
 
-/-- Derive the layout before constructing Fair. In particular the
-construction of Older cannot depend on Fair.careful. -/
+/-- The emitted image itself suffices for the invocation field of Fair.
+The history supplies success and layout when the course is used. -/
 theorem CustodyInputs.fair {x : Event} (inputs : CustodyInputs out Q I Vs x)
-    (image : Clean.build = .ok out) (set : x.course.Set) (ok : x.course.done.result = .ok ()) :
-    Fair out Q I Vs x := by
-  obtain ⟨_, _, _, _, _, big, _⟩ := bpf_back set.laid
-    (show (Svm.bpfExecute (Svm.executeInstrN x.course.n x.course.env) x.course.env
-      x.course.table x.course.instr x.course.cu x.course.rp false).result = .ok () from ok)
-  obtain ⟨P, _, _, ro, _⟩ := alike_reads inputs.alike inputs.file
-  rw [← set.program] at P
-  have v : x.course.rp.program.version = .v3 := by
-    rw [P.version, (Clean.clean_loaded image).version]; rfl
-  have va : x.course.rp.program.vasAdjust = false := by rw [set.program]; exact inputs.vas
-  have layout : x.course.Older := by
-    refine ⟨inputs.vas, ⟨?_, ?_, va⟩, set.program, ro, set.laid, inputs.short, inputs.heap, big⟩
-    · show x.course.rp.program.version.lowerRodataVaddr = true; rw [v]; rfl
-    · show (x.course.rp.program.version.stackFrameGaps && !x.course.rp.program.vasAdjust) = false
-      rw [v]; rfl
+    (image : Clean.build = .ok out) : Fair out Q I Vs x := by
   obtain ⟨tags, pass⟩ := inputs.replay
   obtain ⟨pre, steady, returns, tokens, _⟩ := Custody.checked pass
-  have fc : VaultCourse x.course out := ⟨image, layout, inputs.clean, inputs.file, inputs.alike,
-    decoded_hash inputs.decoded, steady, pre, returns, inputs.clock.1, inputs.rent.1⟩
   exact ⟨inputs.vas, inputs.file, inputs.alike, inputs.clean, inputs.heap, inputs.short,
-    inputs.clock, inputs.rent, tokens, steady, pre, returns, clean_careful fc tokens ok,
+    inputs.clock, inputs.rent, tokens, steady, pre, returns, decoded_hash inputs.decoded, .inl image,
     inputs.signs, inputs.told, inputs.words⟩
 
 /-- Admit one complete transaction executed on the mapped layout. The
@@ -188,7 +172,6 @@ history logs the corresponding copied-buffer courses. Only the transaction
 result is transported between layouts, under the explicit SkipsAny exclusion. -/
 theorem History.custody_today {xs : List Event} {clock : Nat} {B : Svm.Pubkey → Svm.Account}
     (was : History out Q I Vs xs clock B) (image : Clean.build = .ok out)
-    (own : I ≠ Svm.Pubkey.systemProgram) (apart : ¬ Ours Q I Vs Svm.Pubkey.sysvarInstructions)
     {env : Svm.ExecEnv} {f' : Svm.FeatureSet} (F : Layouts env.features f')
     {tx : Svm.Txn} {writable : Array Bool} {t : Svm.TxnCtx} {cu now : Nat} {l : List Course}
     (went : (Svm.runInstructions {env with features := f'} tx writable t cu 0 tx.instrs.size).status = .ok ())
@@ -205,13 +188,7 @@ theorem History.custody_today {xs : List Event} {clock : Nat} {B : Svm.Pubkey �
     History out Q I Vs (l.reverse.map (⟨B, ·⟩) ++ xs) now
       (look (Svm.runInstructions {env with features := f'} tx writable t cu 0 tx.instrs.size).txn B) := by
   refine was.today F (Nat.le_refl _) went table first named all on slot listed native loader log ?_ fit told
-  have eq := ((Layout.instructions_today_are_the_older_ones F tx writable tx.instrs.size 0 t cu
-    table first named went).resolve_left all).1
-  rw [← eq] at went
-  have story := (told_all loader own apart tx writable tx.instrs.size 0 t cu l ⟨rfl, native⟩ log went).1
-  intro c mem
-  obtain ⟨_, set, ok⟩ := story_mem story c mem
-  exact (inputs c mem).fair image set ok
+  exact fun c mem => (inputs c mem).fair image
 
 #assert_std_axioms Custody.stable Custody.checked CustodyInputs.fair History.custody_today
 end SolanaLift.Ran

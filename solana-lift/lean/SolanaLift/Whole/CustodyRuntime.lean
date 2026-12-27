@@ -36,7 +36,7 @@ theorem custody_calls {c : Course} {out : Assembled} (fc : VaultCourse c out)
     exact (returned_keeps fc.older fc.clean fc.hashed ran).2
 
 /-- Recover the successful course from the transaction that contributed
-this event. Only the epoch rewards hash length is used from Fair.careful. -/
+this event. The layout and success come from the instruction log. -/
 theorem History.custody_course {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {Vs : Dg → Prop}
     {xs : List Event} {now : Nat} {B : Svm.Pubkey → Svm.Account}
     (h : History out Q I Vs xs now B) (built : Clean.build = .ok out)
@@ -55,7 +55,7 @@ theorem History.custody_course {out : Assembled} {Q : Asked} {I : Svm.Pubkey} {V
       have fc := fair c mem
       obtain ⟨_, _, _, _, _, big, _⟩ := bpf_back set.laid done
       have layout := older fc set big (Clean.clean_loaded built).version
-      exact ⟨⟨built, layout, fc.clean, fc.file, fc.alike, fc.careful.hashed, fc.tokenSteady,
+      exact ⟨⟨built, layout, fc.clean, fc.file, fc.alike, fc.hashed, fc.tokenSteady,
         fc.preflight, fc.returns, fc.clock.1, fc.rent.1⟩, fc.tokens, done⟩
     · exact ih x hx
 

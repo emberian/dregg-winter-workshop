@@ -3,7 +3,8 @@ import SolanaLift.Ran.ReturnData
 import SolanaLift.Ran.Run
 import SolanaLift.Ran.Told
 import SolanaLift.Ran.World
-import SolanaLift.Ran.SystemRequests
+import SolanaLift.Ran.InvocationAudit
+import SolanaLift.Vault.Clean
 
 /-!
 # What happened on Solana, and what of it is taken for granted
@@ -118,8 +119,11 @@ structure Fair (x : Event) : Prop where
   /-- When a course reads the transaction's return data twice with identical
   arguments and guest memory, it sees the same length and bytes. -/
   returns : x.course.ReturnsStable
-  /-- How it invokes them: no address in its input was written over, no instruction is empty, and what it gives to be written is no program. -/
-  careful : x.course.Careful
+  /-- The parent block hash in the epoch rewards sysvar has its decoded size. -/
+  hashed : x.course.Hashed
+  /-- The custody image has a static proof. For another image check the
+  inputs to the invocations of this particular course. -/
+  invocations : Clean.build = .ok out ∨ x.course.inspect = true
   /-- **Nobody signs for the address of a vault or a record.** -/
   signs : ∀ (j : Nat) (a : Svm.InstrAccount) (k : Svm.Pubkey), x.course.instr.accounts[j]? = some a → a.isSigner = true → x.course.table.keys[a.indexInTxn]? = some k → ¬ Ours Q I Vs k
   /-- The account of the instructions is the runtime's afterwards too. -/

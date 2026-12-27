@@ -862,7 +862,7 @@ theorem Active.vault_course {out : Assembled} {I : Svm.Pubkey}
   obtain ⟨_, _, _, _, _, big, -⟩ := bpf_back sel.input ok
   have set : (p.course env rp sr).Set := ⟨sel.input, (target_key sel.program).choose_spec.choose_spec.2.2.2⟩
   exact ⟨image, older fc set big (Clean.clean_loaded image).version, fc.clean, fc.file, fc.alike,
-    fc.careful.hashed, fc.tokenSteady, fc.preflight, fc.returns, fc.clock.1, fc.rent.1⟩
+    fc.hashed, fc.tokenSteady, fc.preflight, fc.returns, fc.clock.1, fc.rent.1⟩
 
 /-- A site identified in the logged course belongs to this particular
 frame and uses the same machine state and invocation context. -/

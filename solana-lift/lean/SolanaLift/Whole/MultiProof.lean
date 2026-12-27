@@ -2,7 +2,7 @@
 import SolanaLift.LastProof.OracleView
 import SolanaLift.LastProof.FrontPlans
 import SolanaLift.LastProof.Contracts
-import SolanaLift.LastProof.MultiCall
+import SolanaLift.Whole.KnownRead
 import SolanaLift.LastProof.Cap
 import SolanaLift.LastProof.Machine
 import SolanaLift.Whole.Proof
@@ -53,18 +53,16 @@ set_option linter.constructorNameAsVariable false
 
 variable {P : Type}
 
-/-- All reads of the value-level simulation have defined entries. -/
-def KnownInputs (p : Plan) (cap : ByteArray) (I : Bytes) : Prop :=
-  ∀ final : VSt, runV (envOf p cap false) I (mainSteps p cap false) (initV I) = final → final.ok
-
 /-- A completed execution with its statement and transcript. No identification
 of the table or its fixed cells is needed to obtain `AcceptsH`. -/
 structure MultiExecution (R : Room Ext) (c : Check Ext P) (p : Plan) (I state : Bytes) (base : UInt64) where
   size : p.k = R.circuit.k
   cols : p.cols = colsOf R.circuit
   bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k
-  receipt : Receipt p (Cap.capBytes p R.circuit R.hashing) I state base
-  known : KnownInputs p (Cap.capBytes p R.circuit R.hashing) I
+  image : MachineCalls.Image p (Cap.capBytes p R.circuit R.hashing)
+  calls : List (MachineCalls.Call image.out)
+  runs : MachineCalls.Recorded image calls I state base
+  load : ∀ x ∈ calls, x.vm.mem.rodata.data = image.out.image.rodata
   statement : c.stmt = (copiedStatement state base).take 32
   padding : ∀ j, 32 ≤ j → j < statementWords → SolanaLift.Asm.get64 state (base + adr (saidAt + 8 * j)) = 0
   challenges : c.coins = Front.coins p (circuitName p (Cap.capBytes p R.circuit R.hashing)) I
@@ -81,6 +79,27 @@ structure MultiEvidence (R : Room Ext) (c : Check Ext P) (p : Plan) (I state : B
     c.table (cellAt r (27 + b) u) = bitE (Cap.fixedCell R.circuit R.hashing r b u)
 
 variable {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
+
+/-- The recorded machine executions supply the selected bodies and the final copy. -/
+theorem MultiExecution.receipt (e : MultiExecution R c p I state base) :
+    Receipt p (Cap.capBytes p R.circuit R.hashing) I state base :=
+  e.runs.receipt
+
+/-- For this very execution the first body has the assembled root words.
+The static read audit covers the entire generated body, across cuts. -/
+theorem MultiExecution.known (e : MultiExecution R c p I state base) :
+    KnownInputs p (Cap.capBytes p R.circuit R.hashing) I :=
+  KnownInputs.of_recorded e.runs e.load
+
+/-- A partial store that destroys a copy source cannot occur anywhere in
+these emitted steps, including a separately generated function. -/
+#tooth no_clobbered_source : ∀ (e : MultiExecution R c p I state base)
+    (before rest : List Step) (d src : Nat),
+    let cap := Cap.capBytes p R.circuit R.hashing
+    primitiveSteps (mainSteps p cap false) = before ++ .copy d src :: rest →
+    ¬ (afterSteps (envOf p cap false) I (initV I) before).has src → False := by
+  intro e before rest d src cap split lost
+  exact missing_copy_source split lost e.known
 
 /-- A completed receipt supplies every sum-check and the combined opening on
 some close table, or its opening failed: a collision, or a coin in a bounded
@@ -194,7 +213,9 @@ theorem MultiReceipt.proved (h : MultiReceipt R c) (s : Presented H Q cfg be ins
 
 end SolanaLift.SolanaSquared.Whole
 
-#assert_std_axioms SolanaLift.LastProof.Receipt.statement SolanaLift.SolanaSquared.Whole.MultiExecution.accepted
+#assert_std_axioms SolanaLift.LastProof.Receipt.statement SolanaLift.SolanaSquared.Whole.MultiExecution.receipt
+  SolanaLift.SolanaSquared.Whole.MultiExecution.known SolanaLift.SolanaSquared.Whole.no_clobbered_source
+  SolanaLift.SolanaSquared.Whole.MultiExecution.accepted
   SolanaLift.SolanaSquared.Whole.MultiEvidence.result
   SolanaLift.SolanaSquared.Whole.MultiReceipt.taken SolanaLift.SolanaSquared.Whole.OpeningBroke.not_of_clean
   SolanaLift.SolanaSquared.Whole.Presented.shown SolanaLift.SolanaSquared.Whole.MultiReceipt.shown

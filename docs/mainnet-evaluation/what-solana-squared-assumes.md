@@ -240,6 +240,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.Ran.Course.Tokens` | the token programs, files on the chain, change no account owner or length when the run invokes them, make no account executable and leave the owner of those that are; Token.tokens_of_replay checks it for a recorded course |
 | `SolanaLift.Ran.Fair.clean` | what the runtime keeps of every table of accounts |
 | `SolanaLift.Ran.Fair.clock` | there is a clock, with a slot below 2^64 |
+| `SolanaLift.Ran.Fair.hashed` | the parent block hash in the epoch rewards sysvar has its decoded size |
 | `SolanaLift.Ran.Fair.heap` | the heap has at least 32 KB |
 | `SolanaLift.Ran.Fair.rent` | a byte costs something, and no more than 2^32 lamports a year |
 | `SolanaLift.Ran.Fair.returns` | return data read twice the same way is the same |
@@ -256,7 +257,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.one` | one address is derived for one record |
 | `SolanaLift.SolanaSquared.Whole.Grants.soon` | the slot is below 2^62 |
 | `SolanaLift.SolanaSquared.Whole.Grants.up` | Solana goes on, and its system calls do what they are for |
-| `SolanaLift.SolanaSquared.Whole.MultiExecution.receipt` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
+| `SolanaLift.SolanaSquared.Whole.MultiExecution.runs` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
 | `SolanaLift.Vault.AccountScan.Calls` | a token program's TransferChecked and GetAccountDataSize, and return data, write only where they are told; the audit counts it as concluded, by run_calls, which is about a model of a runtime |
 | `SolanaLift.Vault.Meter.Rates` | a call of the runtime costs no more than a tariff (Meter.tariff for the vault's four witness instructions, Clean.Budget.prices for the custody program), and nothing is paid back; the audit counts it as concluded, by charge_rates and Clean.Budget.rates, which are about machines that charge the tariff itself |
 
@@ -291,7 +292,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `SolanaLift.SolanaSquared.Whole.Grants.emitted` | the deployed program is the one that Lean writes, with all handlers |
 | `SolanaLift.SolanaSquared.Whole.Grants.genesis` | the vault was opened over the root of a ledger in which nobody has anything |
 | `SolanaLift.SolanaSquared.Whole.Grants.program_` | the program has an address of its own |
-| `SolanaLift.SolanaSquared.Whole.MultiExecution.receipt` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
+| `SolanaLift.SolanaSquared.Whole.MultiExecution.load` | each call loaded the read-only data of the assembled image, including the root table and circuit commitment |
+| `SolanaLift.SolanaSquared.Whole.MultiExecution.runs` | the calls that left the account ran the emitted verifier, and Solana kept the account's bytes from each to the next |
 
 ### COMPUTE-UNITS
 
@@ -353,11 +355,9 @@ These are no assumptions that are meant to stay. Until a theorem gives them, who
 | `PanZk.Zkvm.BlindSequencing.Recombines` | Kem.Roster.recombines requires inside for every key and seat. The product and norm criteria are conditional. Establish them for deployed draws or state recombination on good draws and bound the probability of failure. |
 | `PanZk.Zkvm.SlotEncryption.Recovers` | Wraps.Block.recovers requires Shipped and ShortCoins for every tape and seat. Show that the deployed sampler meets these bounds or restrict recovery to good draws and bound the probability of failure. |
 | `SolanaLift.LastProof.OracleView.View.agrees` | that what the opening's emitted checks found is what the oracle protocol's verifier asks |
-| `SolanaLift.Ran.Fair.careful` | of the vault program, that it writes over no address in its input and gives no program to be written in an invocation |
 | `SolanaLift.SolanaSquared.Whole.Grants.certified` | that the vault settles only the state of a certified block |
 | `SolanaLift.SolanaSquared.Whole.Grants.indexed` | that the digest of deposits in a settled proof was computed from the queue's accounts |
 | `SolanaLift.SolanaSquared.Whole.Grants.shown` | that the vault changes the root, the inbox or the exits only when it was shown a proof of just that |
-| `SolanaLift.SolanaSquared.Whole.MultiExecution.known` | that an accepted run of the last proof's verifier reads only words that it has |
 
 ## What this list does not see
 

@@ -22,68 +22,43 @@ open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg Discharge NextDeposits chain
 set_option autoImplicit false
 set_option linter.constructorNameAsVariable false
 
-/-- Each separately generated function runs its body with the primitive
-interpreter, exactly one level deep. A nested part fails that interpreter. -/
-def primitiveSteps (steps : List Step) : List Step :=
-  steps.flatMap fun st => match st with
-    | .part _ body => body
-    | _ => [st]
-
-noncomputable def afterSteps (E : Env) (I : Bytes) (σ : VSt) (xs : List Step) : VSt :=
-  xs.foldl (fun s op => Step.val1 E I op s) σ
-
-private theorem primitive_run (E : Env) (I : Bytes) (σ : VSt) (xs : List Step) :
-    runV E I xs σ = afterSteps E I σ (primitiveSteps xs) := by
-  induction xs generalizing σ with
-  | nil => rfl
-  | cons st tail ih =>
-    change runV E I tail (Step.val E I st σ) = _
-    rw [ih]
-    unfold afterSteps primitiveSteps
-    rw [List.flatMap_cons, List.foldl_append]
-    cases st <;> rfl
-
-private theorem primitive_ok (E : Env) (I : Bytes) (σ : VSt) (xs : List Step) (initial : σ.ok)
-    (each : ∀ before st rest, xs = before ++ st :: rest →
-      (Step.val1 E I st { afterSteps E I σ before with ok := True }).ok) :
-    (afterSteps E I σ xs).ok := by
-  induction xs generalizing σ with
-  | nil => exact initial
-  | cons st rest ih =>
-    have one := each [] st rest rfl
-    have reset : { afterSteps E I σ [] with ok := True } = σ := by
-      change { σ with ok := True } = σ
-      rw [← propext (iff_true_intro initial)]
-    rw [reset] at one
-    refine ih (Step.val1 E I st σ) one ?_
-    intro before next suffix split
-    exact each (st :: before) next suffix (by rw [split]; rfl)
-
 attribute [local irreducible] mainSteps runV
 
-/-- The local check resets the accumulated flag and tests just this
-opcode's operands, layout and bounds at its actual incoming state. -/
-theorem KnownInputs.of_instructions {p : Plan} {cap : ByteArray} {I : Bytes}
-    (each : ∀ before st rest, primitiveSteps (mainSteps p cap false) = before ++ st :: rest →
-      (Step.val1 (envOf p cap false) I st
-        { afterSteps (envOf p cap false) I (initV I) before with ok := True }).ok) :
-    KnownInputs p cap I := by
-  rintro _ rfl
-  rw [primitive_run]
-  exact primitive_ok (envOf p cap false) I (initV I) _ True.intro each
+section
+open Dsig.LastProof (cellAt bitE)
+open PanZk.Zkvm.LastProofSteps (colsOf)
+variable {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
 
-/-- Losing the source of a copy anywhere in the flattened code prevents
-definedness of the entire run. -/
-#tooth missing_copy_source : ∀ {p : Plan} {cap : ByteArray} {I : Bytes}
-    {before rest : List Step} {d src : Nat},
-    primitiveSteps (mainSteps p cap false) = before ++ .copy d src :: rest →
-    ¬ (afterSteps (envOf p cap false) I (initV I) before).has src →
-    ¬ KnownInputs p cap I := by
-  intro p cap I before rest d src split missing known
-  have all := known (runV (envOf p cap false) I (mainSteps p cap false) (initV I)) rfl
-  rw [primitive_run, split, afterSteps, List.foldl_append, List.foldl_cons] at all
-  have ok := foldl1_ok (envOf p cap false) I rest _ all
-  exact missing ok.2.2.1
+/-- Construct the evidence with the very view supplied by the caller.
+The statement and padding can be identified on the input side. The
+machine trace supplies the checked copy, the receipt and all defined reads. -/
+theorem MultiEvidence.of_recorded
+    {a : MachineCalls.Image p (Cap.capBytes p R.circuit R.hashing)}
+    {calls : List (MachineCalls.Call a.out)}
+    (runs : MachineCalls.Recorded a calls I state base)
+    (load : ∀ x ∈ calls, x.vm.mem.rodata.data = a.out.image.rodata)
+    (size : p.k = R.circuit.k) (cols : p.cols = colsOf R.circuit)
+    (bounds : ∀ D U, p.cols = some (D, U) → D + 64 ≤ 2 ^ p.k ∧ U + 64 ≤ 2 ^ p.k)
+    (statement : c.stmt = (stmtOf I).take 32)
+    (padding : ∀ j, 32 ≤ j → j < statementWords → get64 I (adr (statementAt + 8 * j)) = 0)
+    (challenges : c.coins = Front.coins p (circuitName p (Cap.capBytes p R.circuit R.hashing)) I)
+    (messages : c.sent = Front.sent p (circuitName p (Cap.capBytes p R.circuit R.hashing)) I)
+    (view : OracleView.View p (Cap.capBytes p R.circuit R.hashing) I)
+    (binding : ∀ T, Opening.Close p OracleView.roots (view.ms 0) (view.words 0) T →
+      ∀ i, i < 2 ^ p.n → T i = c.table i)
+    (cells : ∀ r b u, r < 2 ^ R.circuit.k → b < 5 → u < 64 →
+      c.table (cellAt r (27 + b) u) = bitE (Cap.fixedCell R.circuit R.hashing r b u)) :
+    ∃ e : MultiEvidence R c p I state base, e.view = view ∧ (c.Taken R ∨ view.Broke) := by
+  have stmt : c.stmt = (copiedStatement state base).take 32 := by
+    rw [runs.receipt.statement, statement]
+  let e : MultiEvidence R c p I state base :=
+    ⟨⟨size, cols, bounds, a, calls, runs, load, stmt,
+      fun j lo hi => (runs.checked.2 j hi).trans (padding j lo hi), challenges, messages, view⟩,
+      binding, cells⟩
+  exact ⟨e, rfl, e.result⟩
+
+#assert_std_axioms MultiEvidence.of_recorded
+end
 
 section
 variable {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
@@ -269,7 +244,7 @@ theorem ReceiptAt.of_bytes {a : Acc} {state : Bytes} {base : UInt64}
   apply different
   simpa only [byte_of_get64 _ _ (by decide : 7 < 8), eq] using last
 
-#assert_std_axioms KnownInputs.of_instructions missing_copy_source MultiEvidence.receipted
+#assert_std_axioms MultiEvidence.receipted
   MultiExecution.digest entry_of_native next_of_queue missing_deposit Presented.of_receipt wrong_book_post ReceiptAt.of_bytes wrong_last_byte
 
 end SolanaLift.SolanaSquared.Whole

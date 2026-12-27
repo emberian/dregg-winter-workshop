@@ -131,14 +131,14 @@ theorem course_run {x : Event} (fc : Fair out Q I Vs x) (o : x.course.Older) (fl
     refine ⟨one, buf, one', by rw [size, buf], j, k, v, En, same.mem, ⟨h1, ?_⟩, h2.mem⟩
     have := h2.reg 0 (by decide)
     exact this.trans zero
-  · obtain ⟨o1, s1, -, -, z1⟩ := handler_one x.course o fc.careful.hashed flat one sees back
+  · obtain ⟨o1, s1, -, -, z1⟩ := handler_one x.course o fc.hashed flat one sees back
     refine ⟨o1, z1, s1, fun j sj => ?_⟩
     rcases used pc key here with (rfl | rfl) | hu
     · obtain ⟨r0, r1, r2, r3⟩ := invoke_registers (invoke_form rfl back) back
       refine handler_goes (n := 5) rfl sj ?_ r0 r1 r2 r3
       show runtimeOf x.course.clock x.course.rent x.course.recorded sysInvoke _ _ = _
       rw [runtime_invoke]
-      exact x.course.recorded_is (Course.steady_of_inputs o fc.clean fc.careful.hashed fc.preflight fc.tokenSteady) ⟨s, e, s₁, e₁, comes, rfl, rfl, back, rfl⟩
+      exact x.course.recorded_is (Course.steady_of_inputs o fc.clean fc.hashed fc.preflight fc.tokenSteady) ⟨s, e, s₁, e₁, comes, rfl, rfl, back, rfl⟩
     · obtain ⟨pc', fr, regs⟩ := return_registers (c := x.course) back
       refine handler_goes (n := 3) rfl sj ?_ rfl pc' fr regs
       show x.course.returned _ _ = _

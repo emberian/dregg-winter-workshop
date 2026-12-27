@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Ran.CourseRun
+import SolanaLift.Ran.CleanCareful
 import SolanaLift.Ran.Input
 import SolanaLift.Ran.Output
 
@@ -73,6 +74,19 @@ theorem leaves_not {c : Course} {W : World} {g : Sbpf.GuestMem} {d : Dg} (h : �
   rintro ⟨i, hi, hk⟩
   exact h i _ hi hk (dgK_keyOf d).symm
 
+/-- On the emitted custody image the static proof supplies the invocation
+invariants for the successful SVM run. Other images can supply a replay
+of their own invocation inputs. Neither argument assumes a callee result
+different from the one recorded by the SVM. -/
+theorem Fair.careful {x : Event} (fc : Fair out Q I Vs x) (o : x.course.Older)
+    (ok : x.course.done.result = .ok ()) : x.course.Careful := by
+  rcases fc.invocations with image | checked
+  · exact clean_careful (out := out) ⟨image, o, fc.clean, fc.file, fc.alike, fc.hashed,
+      fc.tokenSteady, fc.preflight, fc.returns, fc.clock.1, fc.rent.1⟩ fc.tokens ok
+  · exact (Course.inspect_iff o fc.clean fc.hashed).mp checked
+
+#assert_std_axioms Fair.careful
+
 /-- **One more run.** -/
 theorem course_life_v3 (x : Event) (v3 : out.prog.version = .v3) (fitB : Fit x.bank) (fc : Fair out Q I Vs x) (set : x.course.Set) (own : x.course.table.programKey? x.course.instr = some I) (ok : x.course.done.result = .ok ()) {rs : List Past_} {clock : Nat}
     (was : Life anyDay keccak Q (dgK I) Vs out rs clock (worldOf (look x.course.table x.bank))) (on : clock ≤ x.course.clock.slot) :
@@ -134,7 +148,7 @@ theorem course_life_v3 (x : Event) (v3 : out.prog.version = .v3) (fitB : Fit x.b
   have F : Flat vm.mem := by rw [hm]; exact guest_flat one
   have hin : x.past.input = vm.mem := hm.symm
   have ran := Life.ran (S := x.course.runtime) (h := handlerOf x.course.runtime fun _ _ => 0) (k := k) (vm := vm) (v := v) (W' := x.past.after) was on
-    ⟨T, system_does x.course o l fc.tokens fc.careful fun _ _ => runtime_invoke (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded), runtime_hashes (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded),
+    ⟨T, system_does x.course o l fc.tokens (fc.careful o ok) fun _ _ => runtime_invoke (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded), runtime_hashes (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded),
       answers_handlerOf _ _, runtime_tells (rent := x.course.rent) (inv := x.course.recorded) fc.clock.2,
       runtime_priced (clock := x.course.clock) (inv := x.course.recorded) fc.rent.2,
       fun seeds addr => runtime_derived (clock := x.course.clock) (rent := x.course.rent) (inv := x.course.recorded) _ seeds addr⟩
