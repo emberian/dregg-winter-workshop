@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|general-ladder|general-dealer|general-gauge|orders|fold|keys|root|root-key|l1|last|custody|micro|small]..`: what Lean's emitters of verifiers read of the proofs those verify.
+//! `record_shapes ARTIFACTS [q22|fp|static-reads|verifier|legs|general-ladder|general-dealer|general-gauge|orders|rights|fold|keys|root|root-key|l1|last|custody|micro|small]..`: what Lean's emitters of verifiers read of the proofs those verify.
 //!
 //! A verifier inside a book, or on L1, is emitted for proofs of one shape: where each run's words are in the transcript, the
 //! sponge's calls, the opening's numbers. This proves one statement of each shape with fixed seeds, records the native verifier,
@@ -18,13 +18,14 @@
 //! * `keys`: `verifier/keys.txt`, the hash of the names of the descriptors of a tree of proofs, which the root has as a constant;
 //! * `root-clearing`: the public allocation of the three-good account book, before authorizing the transfers;
 //! * `orders`: `verifier/orders`, the orders of a transaction on a market;
+//! * `rights`: `verifier/rights`, the claims of a transaction that moves bearer rights;
 //! * `root`: `solana_squared_l1/root`, a root as L1 checks it: a fold of one proof with its keys in its program. It reads `solana_squared_root.semstate`;
 //! * `root-key`: `solana_squared_l1/root/key.words`, the key under which a vault takes such a root. It reads the room's verifier, which is emitted from what `root` writes.
 //!
 //! * `micro`, `small`: the two smaller custody rooms under `last_proof/<room>`, with the same custody output layout.
 //! * `custody`: `last_proof/custody`, the room of the custody vault's batches on the last proof's wire, which `ssq-lastproof-emit <dir> custody` reads.
 //!
-//! These but `orders`, `fold`, `keys`, `root`, `root-key`, `micro`, `small` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
+//! These but `orders`, `rights`, `fold`, `keys`, `root`, `root-key`, `micro`, `small` and `custody` are the default, and the jobs `panzk/recorded-shapes` (`fp`, `verifier`, `legs`), `-children` (`q22`, `static-reads`) and `-rooms` (`l1`) of `scripts/artifacts.tsv`: a change of the proof format or of a
 //! book is followed by the shapes and the programs without anybody recording them. `last` writes the rooms on the last proof's
 //! wire (`solana_squared_l1/<room>-last`), which no job emits.
 
@@ -34,7 +35,7 @@ use std::time::Instant;
 
 use panzk_zkvm::solana_squared::fission_child;
 use panzk_zkvm::solana_squared::self_upgrade::interface;
-use panzk_zkvm::solana_squared::step::{closed, closing, fold, l1, l1_floor, last_wire::LastOpening, orders};
+use panzk_zkvm::solana_squared::step::{closed, closing, fold, l1, l1_floor, last_wire::LastOpening, orders, rights_proof};
 use panzk_zkvm::transparent_child::{TransparentChild, q22_leaf_child, static_reads_child};
 use panzk_zkvm::verifier_machine::Descriptor;
 use panzk_zkvm::zklean::ZkLeanTables;
@@ -103,6 +104,7 @@ fn run() -> Result<(), Failed> {
             "wallet-authority" => write("verifier/wallet-authority", &mut || Ok(panzk_zkvm::solana_squared::wallet_authority_account::shape_files()?))?,
             "lob-personal" => write("verifier/lob-personal", &mut || Ok(panzk_zkvm::solana_squared::fission_lob::personal::shape_files()?))?,
             "orders" => write("verifier/orders", &mut || Ok(orders::shape_files()?))?,
+            "rights" => write("verifier/rights", &mut || Ok(rights_proof::shape_files()?))?,
             "root" => {
                 let sem_vm = artifacts.join("sem_vm");
                 let keys = fold::Keys::read(&sem_vm.join("verifier"))?;

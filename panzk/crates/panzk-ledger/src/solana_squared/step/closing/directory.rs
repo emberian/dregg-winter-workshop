@@ -691,7 +691,7 @@ mod tests {
     // Exercise the same relative verifier block that the remote prover
     // receives. Slot one must survive transport, not default to zero.
     fn checked_wire(batch: &Batch, leg: &ProvenLeg, which: u64) {
-        use super::super::{Keys, ORDERS, ProgramCall, SHAPE, Shown, closing_book};
+        use super::super::{Keys, ORDERS, ProgramCall, RIGHTS, SHAPE, Shown, closing_book};
         use crate::solana_squared::step::{fold::ROOMS, last_wire::tests::descriptor};
         let claim = &batch.claims()[0];
         let bytes = leg.node_bytes().unwrap();
@@ -714,7 +714,7 @@ mod tests {
         assert!(ProgramCall::from_node_bytes(&bytes[80..]).unwrap().check_node(batch.instance(), claim).is_err());
         assert!(ProgramCall::from_node_bytes(&bytes[..80]).is_err());
         // Close the multi-shape bound leg in ClosingBook lane 18 and reject the reversed registry.
-        let keys = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), ROOMS.map(descriptor));
+        let keys = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), descriptor(RIGHTS), ROOMS.map(descriptor));
         let child = batch.proving_tape().prove_child("small", [5; 32]).unwrap();
         let closed = closing_book().run(batch.instance(), &keys, &child, &[Shown::Transmitted(claim, &call)]).unwrap();
         assert_eq!(closed.statement.outs[1..5], ZERO);

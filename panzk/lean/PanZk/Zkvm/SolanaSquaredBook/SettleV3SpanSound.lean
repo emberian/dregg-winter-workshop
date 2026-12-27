@@ -13,7 +13,7 @@ import Dsig.Tooth
   with `status = 0` establishes `SpanRun`:
   - `InstOf P vault inst here` and `Sv3dOpens H Q pre i0`,
   - `chain H (spanKeysList mem) = fixed` (`ChainIn H Q Dg.zero (spanKeysList mem)`),
-  - one verified child (`SpanChildChecked`) whose key is in `spanKeysList mem` and not `ordersKey`,
+  - one verified child (`SpanChildChecked`) whose key is in `spanKeysList mem` and neither `ordersKey` nor `rightsKey`,
     whose own keys equal `fixed` when `key < 2` (`FoldBook` or `ClosingBook`), whose `inst = inst`,
     `pre = pre`, `claims = Dg.zero`, `acts < actsBound`, `post = s.post`,
     `deposits = chain H (inBlocks ds)`, `exits = chain H (outBlocks es)`,
@@ -70,7 +70,7 @@ structure SpanChildChecked (CallOk : SRec → Prop) (mem : Heap) (inst fixed : D
   call : ∃ f f', CallOk ⟨0#64, 0#64, base, f, (mem (base + 4#64)).2, f', 0#64, []⟩
   number : key.toNat < cnt.toNat
   name : Fold.dgS (heapStream mem (base + (mem (base + 4#64)).2)) 0 = recAt mem (first + (key + key))
-  batch : key ≠ BitVec.ofNat 64 Fold.ordersKey
+  batch : key ≠ BitVec.ofNat 64 Fold.ordersKey ∧ key ≠ BitVec.ofNat 64 Fold.rightsKey
   same : key.toNat < Fold.ordersKey → Fold.dgS (heapStream mem (base + (mem (base + 4#64)).2)) (Fold.nameWords + Fold.keysAt) = fixed
   inst : Fold.dgS (heapStream mem (base + (mem (base + 4#64)).2)) (Fold.nameWords + Fold.instAt) = inst
   acts_lt : (heapStream mem (base + (mem (base + 4#64)).2 + if key.toNat < Fold.ordersKey then 2#64 else 0#64)
@@ -1076,6 +1076,7 @@ theorem custodySpanBook_settles {Says : Dg → (Nat → Word) → Prop}
     (hder : BookSem (custodySpanBook fixed) mem sponge r)
     (hreg : r.region = BitVec.ofNat 64 rSpanSettle) (hst : r.status = 0#64)
     (signed : ∀ name, (spanKeysList mem)[Fold.ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
+    (righted : ∀ name, (spanKeysList mem)[Fold.rightsKey]? = some name → ∀ S, Says name S → Closing.RightsSay H Q S)
     (hproof : Closing.Proofs H Q Says sponge (spanKeysList mem)
       (Fold.dgS (SpanChildChecked.stream mem (spanKidBase mem)) (Fold.nameWords + Fold.instAt))
       (dgAt r.carry 0) (recAt mem (mem r.ret).1) (spanChildOuts mem (spanKidBase mem) (spanKidKey mem)))
@@ -1115,7 +1116,7 @@ theorem custodySpanBook_settles {Says : Dg → (Nat → Word) → Prop}
     rw [run.child.inst, run.retPost] at hproof
     exact hproof
   have hchild : Closing.Runs H Q Says run.inst (dgAt r.carry 0) run.s.post (spanChildOuts mem run.base run.key) :=
-    Closing.tree_runs hs nb hnamed_list.2 signed hproof'
+    Closing.tree_runs hs nb hnamed_list.2 signed righted hproof'
   rcases custodySpan_settles bc run hchild g w ri e with b | ⟨htak, hcons, hset⟩
   · exact absurd b nb
   exact .inr ⟨run, hnamed_list.1, run.words, htak, hcons, hset⟩
@@ -1127,7 +1128,7 @@ theorem custodySpanBook_settles {Says : Dg → (Nat → Word) → Prop}
     ∀ {C : SRec → Prop} {mem : Heap} {inst fixed : Dg} {first cnt base : Word},
       ¬ SpanChildChecked C mem inst fixed first cnt base (BitVec.ofNat 64 Fold.ordersKey) := by
   intro _ _ _ _ _ _ _ h
-  exact h.batch rfl
+  exact h.batch.1 rfl
 
 /-- A span whose child leaves a nonzero claim digest cannot satisfy `SpanRun`. -/
 #tooth tooth_span_claims_must_be_zero :

@@ -54,6 +54,7 @@ pub(crate) use panzk_orders::solana_squared::step::{ZERO, h};
 mod replay;
 mod room;
 pub mod rights;
+pub mod rights_proof;
 pub use rights::{OwingPort, StepRightsBook};
 pub mod settle;
 pub mod span;

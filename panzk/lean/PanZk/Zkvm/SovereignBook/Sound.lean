@@ -233,13 +233,13 @@ theorem Knows.genesis {T : Terms} (r : Reflex) (ask : AgentIn H Q { mind := .ref
 /-! ## A leg in the ledger -/
 
 /-- **A leg of an agent's account is a move of the agent**, where the proofs under the names `l` are of this book: `Says` gives what such a proof states, by the words of its statement (`Closing.Gains`,
-`Closing.Where`). The move is in the leg's own transaction, count, slot, account and ledger; or one of the three blocks was hit that no key of an owner is the digest of. -/
+`Closing.Where`). The move is in the leg's own transaction, count, slot, account and ledger; or one of some blocks was hit that no key of an owner is the digest of. -/
 theorem agent_leg (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {inst tx key com before : Dg} {T : Terms} {s : Agent Reflex} {l : List Dg} {d0 a d1 nonce slot : Word}
     (book : ∀ name ∈ l, ∀ S com' before' terms' g g1 tx' key' nonce' slot', Says name S → Closing.Gains S before' com' terms' g g1 → Closing.Where S tx' key' inst nonce' slot' →
       Accepted H Q terms' before' com' g ⟨tx', nonce', slot', key', inst⟩)
     (hl : ChainIn H Q Dg.zero l) (hk : ChainIn H Q (Closing.boundHead 0#64) (Closing.provenBlocks (chain H l) (T.dg H))) (kt : KnownTerms H Q T) (ks : Knows H Q T s) (hs : s.dg H = before)
     (h : (Closing.provenBackend H Q Says inst).leg (wide (Closing.boundKey H (chain H l) (T.dg H) 0#64)) (legSt tx key com d0 a d1 before nonce slot) () = true) :
-    (∃ x y, Q x y ∧ (H x y = Closing.provenTail ∨ H x y = Closing.boundHead 0#64 ∨ ∃ j, H x y = genOf j)) ∨
+    (∃ x y, Q x y ∧ (H x y = Closing.provenTail ∨ H x y = Closing.boundHead 0#64 ∨ (∃ j, H x y = genOf j) ∨ H x y = rightsKeyOf ∨ ∃ home kind, H x y = rightVk Closing.rightsPerm home kind)) ∨
       ∃ m t, Shows H Q T ⟨tx, nonce, slot, key, inst⟩ d0 s m t ∧ t.dg H = com := by
   rcases Closing.bound_leg nb hl hk h with hit | ⟨name, m, S, d1', says, g, _, w⟩
   · exact .inl hit

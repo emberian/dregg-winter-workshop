@@ -25,6 +25,9 @@ of that book shows the legs of all orders of one transaction on one market, and 
 market's leg after them, when the market's proof has the same orders with the same payments as its first and last output, in the same transaction and of the
 same asset. The shape of the proofs of that book is the third of the keys: a batch's owners are safe only if whoever checks this knows them.
 
+**Rights.** What makes a cell of a bearer right (`SolanaSquaredBook/SignedRights`) move rightly is the whole of its transaction, so one proof shows the legs of the owners who sign and all the cells, and the lane
+takes it. Its shape is the fourth of the keys.
+
 **A ledger inside a ledger** is an account whose commitment is the ledger's root (`SolanaSquaredBook/ChildSettles`). Its key (`ledgerKey`) names these keys, so a leg of it is shown by any proof
 of the same tree that leaves nothing to be claimed: a batch of that ledger, a fold of its batches, or a closing over the legs of the ledgers inside it. The lane compares what L1 compares when it is
 shown such a proof itself (`LegFits`).
@@ -55,6 +58,7 @@ def doneId : Nat := 15
 def tradedId : Nat := 16
 def belowId : Nat := 17
 def boundId : Nat := 18
+def rightsId : Nat := 19
 
 /-! ## The lanes of claims -/
 
@@ -232,6 +236,23 @@ def tradedProg : SemM (W .u64) := do
   sameD slips' slips
   let acc ← hashD mid l.y
   let q ← addKW p 20#64
+  nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
+
+/-- `19`: the claims of a transaction that moves bearer rights: of its owners that sign, of the cells, and of the account it ends with. At `p`: a proof of them (`takenM`), whose shape is the one that the keys have for such proofs. It goes from
+the chain of claims so far to the one with these, for this instance. The legs of the owners that are programs are the claims before, and have lanes of their own; the proof says which they are. -/
+def rightsProg : SemM (W .u64) := do
+  let p ← arg0W
+  let zero ← constW 0#64
+  let which ← consReadW p.toConsPtr
+  let rights ← constW (BitVec.ofNat 64 rightsKey)
+  requireEqW which.2 rights
+  let o ← takenM p (dwAt 18) ⟨zero, zero, zero, zero⟩
+  let pre ← fourM (fun i => wordM o (nameWords + i)) preAt
+  sameD pre (dwAt 2)
+  let args ← fourM (fun i => wordM o (nameWords + i)) instAt
+  sameD args (dwAt 14)
+  let acc ← fourM (fun i => wordM o (nameWords + i)) settledAt
+  let q ← addKW p 2#64
   nextM q acc (dwAt 6) (dwAt 10) (dwAt 14) (dwAt 18)
 
 /-! ## A ledger inside this one -/
@@ -476,17 +497,18 @@ def doneSrc : SemSrc := SemM.regionC doneId "ssq_claims_done" 1 20 doneProg
 def tradedSrc : SemSrc := SemM.regionC tradedId "ssq_claims_traded" 1 20 tradedProg
 def belowSrc : SemSrc := SemM.regionC belowId "ssq_claim_below" 1 20 belowProg
 def boundSrc : SemSrc := SemM.regionC boundId "ssq_claim_bound" 1 20 boundProg
+def rightsSrc : SemSrc := SemM.regionC rightsId "ssq_claims_rights" 1 20 rightsProg
 
 /-- The book. The hash of its keys is in its statement, as in a fold's. -/
 def closingBook : SemBook :=
   { name := "solana_squared_closing", hashKind := .turboShake12, rootMode := .arenaHashPtr,
-    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc] }
+    srcs := TransparentMachine.machineBook.srcs ++ [entrySrc, chainSrc, enteredSrc, exitedSrc, leftSrc, provedSrc, doneSrc, tradedSrc, belowSrc, boundSrc, rightsSrc] }
 
 /-- `ssq-closing-emit <dir>`: `solana_squared_closing`. -/
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "usage: ssq-closing-emit <dir>")
   writeBook dir "solana_squared_closing" closingBook (foldAbi none)
 
-#assert_std_axioms leftProg provedProg boundProg tradedProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
+#assert_std_axioms leftProg provedProg boundProg tradedProg rightsProg doneProg enteredProg exitedProg belowProg closingProg closingBook main
 
 end PanZk.Zkvm.SolanaSquared.Closing

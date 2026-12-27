@@ -250,6 +250,7 @@ theorem closed_span_settles
     (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sponge)
     (hns : ChainIn H Q Dg.zero ns)
     (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
+    (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → Closing.RightsSay H Q S)
     (extracted : ∀ key u v w, registered key u v w → Closing.Proofs H Q Says sponge ns inst u v w)
     {cfg : Config} (bc : BookCfg H Q cfg) {n : Word} {ds es : List Crossing}
     (hd : ChainIn H Q Dg.zero (inBlocks ds)) (he : ChainIn H Q Dg.zero (outBlocks es))
@@ -266,7 +267,7 @@ theorem closed_span_settles
       acts.length < 2 ^ 64 ∧ acts.length = n.toNat ∧ w64 acts.length = n ∧
       acts.flatMap exitsOf = es.map fun x => x.pays H := by
   obtain ⟨runs, count⟩ := spanTree_runs nb
-    (fun k u v o h => Closing.tree_runs hs nb hns signed (extracted k u v o h)) tree
+    (fun k u v o h => Closing.tree_runs hs nb hns signed righted (extracted k u v o h)) tree
   have applied := (Closing.runs_settle bc hd he runs g w ri e nd).resolve_left nb
   unfold settle at ok
   split at ok

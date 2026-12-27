@@ -64,6 +64,13 @@ theorem ledgerKey_is_not_one (nb : ¬ Book.Broken H Q) {program keys : Dg} (hq :
     ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ H a b = genOf j) :=
   tailed_is_not_one nb (by decide) hq h
 
+/-- The digest of a chain of one block or more is that of a block which was asked. -/
+theorem tailed_last {x : Dg} {l : List Dg} (ne : l ≠ []) (h : ChainIn H Q x l) : ∃ a b, Q a b ∧ chainFrom H x l = H a b := by
+  rcases List.eq_nil_or_concat l with rfl | ⟨l', y, rfl⟩
+  · exact absurd rfl ne
+  · rw [List.concat_eq_append] at h ⊢
+    exact ⟨_, y, (ChainIn.append.1 h).2.1, by rw [chainFrom_append]; rfl⟩
+
 /-- Two chains of one length with one digest have one start and the same blocks. -/
 theorem chainFrom_inj (nb : ¬ Book.Broken H Q) : ∀ {l m : List Dg} {x y : Dg}, l.length = m.length → ChainIn H Q x l → ChainIn H Q y m →
     chainFrom H x l = chainFrom H y m → x = y ∧ l = m
@@ -133,18 +140,18 @@ theorem ledgerKey_is_not_bound (nb : ¬ Book.Broken H Q) {p k names terms : Dg} 
 was at to the one it is at, with what it took in less what it paid. No one-time key signs such a leg and no program's proof shows it, but by a digest that is one of three blocks. -/
 theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat → Word) → Prop} {inst p k : Dg} (hk : ChainIn H Q ledgerHead (ledgerBlocks p k)) {st : LegStatement}
     (h : (insideBackend H Q Says inst).leg (wide (ledgerKey H p k)) st () = true) :
-    (∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ ∃ j, H a b = genOf j)) ∨
+    (∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ (∃ j, H a b = genOf j) ∨ H a b = rightsKeyOf ∨ ∃ home kind, H a b = rightVk rightsPerm home kind)) ∨
       ∃ g program b, wide (ledgerKey H p k) = wide (ledgerVk H program g.code) ∧ st = g.states H b ∧ LegFits H id inst g b ∧ g.gain.toInt = total' b.ds - total' b.es ∧ b.inst = chain H (childOf inst g.key) ∧
         Runs H Q Says b.inst b.pre b.post (b.n :: (Dg.zero.words ++ ((chain H (inBlocks b.ds)).words ++ (chain H (outBlocks b.es)).words))) := by
-  have one : ∀ {j : Nat} {m : Dg} {s : Sig} {path : List Dg}, SigOk H Q (ledgerKey H p k) j m s path → ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ ∃ j, H a b = genOf j) := fun o => by
+  have one : ∀ {j : Nat} {m : Dg} {s : Sig} {path : List Dg}, SigOk H Q (ledgerKey H p k) j m s path → ∃ a b, Q a b ∧ (H a b = provenTail ∨ H a b = ledgerHead ∨ (∃ j, H a b = genOf j) ∨ H a b = rightsKeyOf ∨ ∃ home kind, H a b = rightVk rightsPerm home kind) := fun o => by
     obtain ⟨a, b, q, e | e | e⟩ := ledgerKey_is_not_one nb hk o
     · exact ⟨a, b, q, .inl e⟩
     · exact ⟨a, b, q, .inr (.inl e)⟩
-    · exact ⟨a, b, q, .inr (.inr ⟨_, e⟩)⟩
+    · exact ⟨a, b, q, .inr (.inr (.inl ⟨_, e⟩))⟩
   rcases inside_covered h with h | h
   · left
     classical
-    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩⟩ := of_decide_eq_true h
+    obtain ⟨tx, key, com, d0, a, d1, before, v, nonce, slot, ev, _, ⟨ps, path, _, _, o⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | ⟨S, l, terms, name, e, hc, _⟩ | ⟨o, _, _, _, _, _, _, _, _, _, _, _, good, ⟨e, _⟩, _⟩ | leg⟩ := of_decide_eq_true h
     · exact one (wide_inj ev ▸ o)
     · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_no_program nb hk hc)
     · obtain ⟨s, path, o'⟩ := good.signed
@@ -152,6 +159,14 @@ theorem a_ledgers_leg_is_its_own (nb : ¬ Book.Broken H Q) {Says : Dg → (Nat �
     · exact absurd ((wide_inj ev).trans e) (ledgerKey_is_not_bound nb hk hc)
     · obtain ⟨s, path, paid⟩ := good.signed
       exact one ((wide_inj ev).trans e ▸ paid)
+    · obtain ⟨os, rs, all, ⟨o, ho, sg, e, _⟩ | ⟨r, _, e, _⟩ | ⟨e, _⟩⟩ := leg
+      · obtain ⟨i, good⟩ := all.owners.of_mem ho
+        obtain ⟨_, _, s, path, o'⟩ := good.signed sg
+        exact one ((wide_inj ev).trans e ▸ o')
+      · obtain ⟨a, b, q, d⟩ := tailed_last (by simp [ledgerBlocks]) hk
+        exact ⟨a, b, q, .inr (.inr (.inr (.inr ⟨r.home, r.kind, d.symm.trans ((wide_inj ev).trans e)⟩)))⟩
+      · obtain ⟨a, b, q, d⟩ := tailed_last (by simp [ledgerBlocks]) hk
+        exact ⟨a, b, q, .inr (.inr (.inr (.inl (d.symm.trans ((wide_inj ev).trans e)))))⟩
   · exact .inr h
 
 /-- What a proof of the constant-product pool's book states, by the words of its out record: the book took the orders its outputs name (`cpmmFissionBook_sound`). -/

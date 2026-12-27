@@ -26,7 +26,7 @@ fn descriptor(name: &str) -> Descriptor {
 }
 
 fn keys() -> Keys {
-    Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), ROOMS.map(descriptor))
+    Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), descriptor(RIGHTS), ROOMS.map(descriptor))
 }
 
 fn market() -> ProvenKey {
@@ -261,8 +261,60 @@ fn an_order_closes_with_the_market_that_filled_it() {
         assert!(matches!(taken(&o), Err(StepError::Refused)), "{what}");
     }
     // The keys are the receiver's: a program that says orders were signed is one of its choice.
-    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor("cpmm"), ROOMS.map(descriptor));
+    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor("cpmm"), descriptor(RIGHTS), ROOMS.map(descriptor));
     assert!(matches!(book.run(&INST, &others, &s.batch, &[Shown::Traded(of, &s.claim, &s.leg)]), Err(StepError::Refused)));
+}
+
+/// The market's account issues a right to the buyer, who pays for it, and both sign. The proof of the transaction's rights shows its five claims, and nothing is left. Left, they stay claims. A proof for another place among the
+/// claims, of another transaction, for another instance or of a shape that the keys do not have is refused, and so is a word for more or fewer claims than it shows.
+#[test]
+fn a_transaction_of_rights_closes_with_its_proof() {
+    use super::super::rights_proof::{self, RightsTx, Signed, said};
+    use super::super::StepRightsBook;
+    let (book, keys) = (closing_book(), keys());
+    let (issuer, buyer) = (Signers::new([4; 32]), Signers::new([1; 32]));
+    let from = Ledger::genesis(vec![(POOL, account(&issuer.vk(), &ZERO)), (BUYER, account(&buyer.vk(), &ZERO))], &[]).unwrap();
+    let made = |inst: Root, units: i64| {
+        let mut b = Batch::new(inst, &from);
+        b.deposit(BUYER, 50_000).unwrap();
+        let leg = |key, n| StepLeg { key, commitment: ZERO, moves: Moves::lamports(n), auth: Auth::Claimed };
+        let mut rights = StepRightsBook::default();
+        rights.issue(POOL, 3, BUYER, units).unwrap();
+        let t = RightsTx::new(1, vec![], vec![leg(BUYER, -700), leg(POOL, 700)], rights, 0).unwrap();
+        t.append(&mut b).unwrap();
+        let claims = b.claims().to_vec();
+        assert_eq!(claims.len(), 5);
+        let signed: Vec<_> = [&issuer, &buyer].iter().zip(&claims).map(|(k, c)| Signed { by: k.sign(0, &said(&inst, c, 9).unwrap()).unwrap(), until: 9 }).collect();
+        let proof = |prior: Root| rights_proof::prove(&inst, &prior, &t, &claims, &[], &signed, [8; 32]).unwrap();
+        let (here, there) = (proof(ZERO), proof([1; 4]));
+        let shape = descriptor(RIGHTS);
+        (b, RightsLegs { claims: 5, shape: shape.clone(), proof: here }, RightsLegs { claims: 5, shape, proof: there })
+    };
+    let (b, legs, elsewhere) = made(INST, 6);
+    let batch = b.prove_child("open", [9; 32]).unwrap().0;
+    let mut whole = stated(batch.statement());
+    let left = book.run(&INST, &keys, &batch, &[Shown::Left; 5]).unwrap();
+    assert_eq!(stated(&left.statement), whole);
+    whole.3[1..5].copy_from_slice(&ZERO);
+    let exec = book.run(&INST, &keys, &batch, &[Shown::Rights(&legs)]).unwrap();
+    assert_eq!(stated(&exec.statement), whole);
+    for (r, lanes) in book.program.regions().iter().zip(&exec.activation_counts) {
+        println!("closing rights {:<20} {lanes:>6} lanes of {:>4} words", r.name, r.system.word_count);
+    }
+    assert!(SemTileCounts::of(&exec).fits(&room()));
+    let refused = |what: &str, keys: &Keys, shown: &[Shown<'_>]| assert!(matches!(book.run(&INST, keys, &batch, shown), Err(StepError::Refused | StepError::Shape(_))), "{what}");
+    refused("another place among the claims", &keys, &[Shown::Rights(&elsewhere)]);
+    refused("another transaction", &keys, &[Shown::Rights(&made(INST, 7).1)]);
+    refused("another instance", &keys, &[Shown::Rights(&made([11, 22, 33, 45], 6).1)]);
+    refused("fewer claims than it shows", &keys, &[Shown::Rights(&RightsLegs { claims: 4, ..legs.clone() }), Shown::Left]);
+    // The keys are the receiver's: a proof of orders is none of rights, and the other way.
+    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(RIGHTS), descriptor(ORDERS), ROOMS.map(descriptor));
+    refused("keys that have it for something else", &others, &[Shown::Rights(&legs)]);
+    // It is no batch: nobody passes it off as one, under its own number or a room's.
+    for key in [RIGHTS_KEY, RIGHTS_KEY + 1] {
+        let child = Child { proof: legs.proof.clone(), key, claims: vec![], deposits: vec![], exits: vec![] };
+        assert!(book.run(&INST, &keys, &child, &[]).is_err(), "a proof of rights for a batch, as key {key}");
+    }
 }
 
 /// What a receiver holds: one hiding proof, the roots, the keys and the entries. It is of no other roots, and of no claims.
@@ -531,7 +583,7 @@ fn a_root_is_checked_as_l1_checks() {
         words[at] ^= 1;
         assert!(check_in(&key, &programs.book, &words, 1_300_000, None).is_err(), "word {at}");
     }
-    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), [descriptor("open"), descriptor("small")]);
+    let others = Keys::new(descriptor("fold"), descriptor(SHAPE), descriptor(ORDERS), descriptor(RIGHTS), [descriptor("open"), descriptor("small")]);
     assert!(root.prove_l1(&INST, &others, &both, Opening1::EVERYDAY, [33; 32]).is_err());
     assert!(fold_book().prove_l1(&INST, &keys, &both, Opening1::EVERYDAY, [33; 32]).is_err());
 }

@@ -439,7 +439,7 @@ fn vault_closes_with_two_token_legs() {
     let open = record("batch", &child.proof);
     let verifier = repo.join("panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier");
     let desc = |s: &str| descriptor(&verifier, s).unwrap();
-    let keys = fold::Keys::new(desc("fold"), desc("closing"), desc("orders"), [desc("small"), open]);
+    let keys = fold::Keys::new(desc("fold"), desc("closing"), desc("orders"), desc("rights"), [desc("small"), open]);
     let book = closing_book();
     let shown = [
         Shown::Bound(&claims[0], &signed77[0].1),

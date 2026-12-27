@@ -349,14 +349,14 @@ theorem childM_bwp {n : Nat} {es : ESt} {base : W .u64} (hb : base.id < n) :
   · rw [h1, hr] at h9; exact ⟨_, _, h9⟩
   · rw [h11, hr]
 
-/-- What `keyM` establishes: the key's number is one of the list and not the orders', the record's name is that key, a child of the first two keys has the
+/-- What `keyM` establishes: the key's number is one of the list and neither the orders' nor the rights', the record's name is that key, a child of the first two keys has the
 keys that this proof has, and the result is the record's cell, two on for such a child. -/
 theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp : p.id < n) (hj : j.id < n) (hf : first.id < n)
     (hn : cnt.id < n) (hk : keys.Lt n) :
     SemBWP mem sponge CallOk V g true n es (keyM p j first cnt keys) (fun o n' _ => n ≤ n' ∧ o.id < n' ∧
       (V j.id).toNat < (V cnt.id).toNat ∧
       dgS (heapStream mem (V p.id)) 0 = recAt mem (V first.id + (V j.id + V j.id)) ∧
-      V j.id ≠ BitVec.ofNat 64 ordersKey ∧
+      (V j.id ≠ BitVec.ofNat 64 ordersKey ∧ V j.id ≠ BitVec.ofNat 64 rightsKey) ∧
       ((V j.id).toNat < ordersKey → dgS (heapStream mem (V p.id)) (nameWords + keysAt) = keys.v V) ∧
       V o.id = V p.id + (if (V j.id).toNat < ordersKey then 2#64 else 0#64)) := by
   unfold keyM
@@ -369,6 +369,8 @@ theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp :
   intro _ _ _ _ ⟨_, h6⟩
   have h6 := h6 rfl
   bstep two h10
+  bstep half e8
+  bstep one e10
   bstep o e5
   bstep bt e6
   bstep u2 e7
@@ -388,9 +390,10 @@ theorem keyM_bwp {n : Nat} {es : ESt} {p j first cnt : W .u64} {keys : DW} (hp :
   refine (SemBWP.of_semWP (wp_addW (by omega) (by omega))).weaken ?_
   intro o _ _ _ ⟨_, _, _, h13⟩
   have hbit : (V f.id).getLsbD 0 = decide ((V j.id).toNat < ordersKey) := by rw [h7, maskOf_getLsbD_zero, h10]; rfl
-  have batch : V j.id ≠ BitVec.ofNat 64 ordersKey := by
-    rw [e6, e5, maskOf_not_eq, maskOf_getLsbD_zero, h10] at e7
-    simpa using e7
+  have batch : V j.id ≠ BitVec.ofNat 64 ordersKey ∧ V j.id ≠ BitVec.ofNat 64 rightsKey := by
+    rw [e6, e5, maskOf_not_eq, maskOf_getLsbD_zero, e8, e10] at e7
+    have e7 : ¬ (V j.id >>> (1 : UInt8).toNat = 1#64) := by simpa using e7
+    exact ⟨fun e => e7 (by rw [e]; decide), fun e => e7 (by rw [e]; decide)⟩
   refine ⟨by omega, by omega, h1, ?_, batch, fun hz => ?_, ?_⟩
   · rw [← Nat.zero_add 0, ← h5, h6, h4, h3, h2]
   · rw [← h8, ← h9]
@@ -502,7 +505,7 @@ def kidAt (mem : Heap) (i : Nat) : Kid :=
 
 /-- What the fold's run did with child `i` besides `Kids`: it called the verifier on the child's part of the heap, from an even
 base below `2^32`, and the call returned; the name in its out record is that of the key whose number the heap has, of the
-`cnt` keys whose blocks start at `first`, and is not the orders'; if that is one of the first two, the keys in its statement are `keys`; the statement is of the
+`cnt` keys whose blocks start at `first`, and is neither the orders' nor the rights'; if that is one of the first two, the keys in its statement are `keys`; the statement is of the
 instance; and its actions are fewer than `actsBound`. -/
 structure KidChecked (CallOk : SRec → Prop) (mem : Heap) (inst keys : Dg) (first cnt : Word) (i : Nat) : Prop where
   even : (kidBase mem i).getLsbD 0 = false
@@ -510,7 +513,7 @@ structure KidChecked (CallOk : SRec → Prop) (mem : Heap) (inst keys : Dg) (fir
   call : ∃ f f', CallOk ⟨0#64, 0#64, kidBase mem i, f, kidOut mem i, f', 0#64, []⟩
   number : (kidKey mem i).toNat < cnt.toNat
   name : dgS (kidStream mem i) 0 = recAt mem (first + (kidKey mem i + kidKey mem i))
-  batch : kidKey mem i ≠ BitVec.ofNat 64 ordersKey
+  batch : kidKey mem i ≠ BitVec.ofNat 64 ordersKey ∧ kidKey mem i ≠ BitVec.ofNat 64 rightsKey
   same : (kidKey mem i).toNat < ordersKey → dgS (kidStream mem i) (nameWords + keysAt) = keys
   inst : dgS (kidStream mem i) (nameWords + instAt) = inst
   acts : (kidTail mem i (nameWords + outsAt)).toNat < actsBound

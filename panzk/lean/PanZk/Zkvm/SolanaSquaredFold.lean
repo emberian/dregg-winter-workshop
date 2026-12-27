@@ -113,7 +113,10 @@ def childM (base : W .u64) : SemM (W .u64) := do
 /-- The number of the key that names the proofs of orders. A proof of it says nothing of a batch. -/
 def ordersKey : Nat := 2
 
-/-- The child with the out record at `p` is of the shape that key `j` names, of the `n` keys whose blocks start at `first`, and that is not the orders'; and if
+/-- And of the key that names the proofs of a transaction's rights (`SignedRights`), which say nothing of a batch either. -/
+def rightsKey : Nat := 3
+
+/-- The child with the out record at `p` is of the shape that key `j` names, of the `n` keys whose blocks start at `first`, and that is neither the orders' nor the rights'; and if
 it is one of the first two, a fold's or a closing's, its keys are `keys`. The result is `p`, or for such a child `p` with the cells of the keys added, so that the
 outputs are at one place from it. -/
 def keyM (p j first n : W .u64) (keys : DW) : SemM (W .u64) := do
@@ -124,7 +127,10 @@ def keyM (p j first n : W .u64) (keys : DW) : SemM (W .u64) := do
   let name ← fourM (fun i => wordM p (0 + i)) 0
   sameD name want
   let two ← constW (BitVec.ofNat 64 ordersKey)
-  let o ← eqW j two
+  -- The numbers `2` and `3`: the orders' and the rights'.
+  let half ← shrW j 1
+  let one ← constW 1#64
+  let o ← eqW half one
   let batch ← ~w o
   requireW batch
   let f ← ltW j two

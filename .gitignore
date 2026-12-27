@@ -881,6 +881,12 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/wallet-authority/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/lob-personal/runs.txt
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/orders/verifier.desc
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/rights/header.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/rights/cursors.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/rights/calls.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/rights/shape.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/rights/runs.txt
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/rights/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/wallet-authority/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/lob-personal/verifier.desc
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier/closing/header.txt
@@ -928,6 +934,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_orders.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/wallet_authority_port.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_orders.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_rights.digest
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_rights.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/wallet_authority_port.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_agent.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_agent.semstate

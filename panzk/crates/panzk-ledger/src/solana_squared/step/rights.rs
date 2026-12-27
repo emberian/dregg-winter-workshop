@@ -154,7 +154,7 @@ impl StepRightsBook {
         })
     }
 
-    fn conserved(&self) -> Result<(), StepError> {
+    pub(super) fn conserved(&self) -> Result<(), StepError> {
         let mut seen = BTreeSet::new();
         let mut sums = BTreeMap::new();
         for (c, delta) in &self.0 {

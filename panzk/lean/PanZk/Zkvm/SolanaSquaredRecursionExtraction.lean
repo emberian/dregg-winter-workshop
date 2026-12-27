@@ -690,6 +690,7 @@ theorem root_settles_on_l1_of_straightline {H : Comp} {Q : Asked} {M : Type} {cf
     (nb : ¬ Book.Broken H Q) (hs : IsComp H Q sponge) (bc : BookCfg H Q cfg) (N : Native M)
     (hns : ChainIn H Q Dg.zero ns)
     (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → Closing.OrdersSay H Q S)
+    (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → Closing.RightsSay H Q S)
     (log : List (Query × D)) (hcf : CollisionFree log)
     (decode : Query → NodeWit NodeStmt D) (nodeOk : NodeStmt → List NodeStmt → Bool)
     (Accepts : NodeStmt → Nat → D → Prop) (RbrBad : Nat → NodeStmt → D → Prop) (vk : D)
@@ -718,7 +719,7 @@ theorem root_settles_on_l1_of_straightline {H : Comp} {Q : Asked} {M : Type} {cf
   rcases proofs_of_straightline log hcf decode nodeOk Accepts RbrBad vk hnode hNode depth
       ⟨inst, pre, post, outs⟩ root hacc with hp | bad
   · left
-    have hruns := Closing.tree_runs hs nb hns signed hp
+    have hruns := Closing.tree_runs hs nb hns signed righted hp
     exact (root_settles_on_l1 bc N hruns hd he hq moved g w ri e nd).resolve_left nb
   · exact .inr bad
 

@@ -39,7 +39,7 @@ use dsig_solana_wire::ledger_run::Crossing;
 use dsig_solana_wire::ledger_run::owe;
 
 use super::child::Settles;
-use super::fold::{CLOSING_KEY, Child, FOLD_OPENING, Flows, Keys, ORDERS_KEY, ROOMS, any_batch, fold_room};
+use super::fold::{CLOSING_KEY, Child, FOLD_OPENING, Flows, Keys, ORDERS_KEY, RIGHTS_KEY, ROOMS, any_batch, fold_room};
 use super::last_wire::LastWireProof;
 use super::{FUEL, LIMIT, Root, StepError, ZERO, batch_statement, chain, h};
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemTileCounts, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
@@ -50,7 +50,7 @@ mod program_call;
 pub use program_call::ProgramCall;
 pub(crate) use program_call::VERIFIER_BOOK;
 
-/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`).
+/// The regions of the program that the heap names (Lean `entryId`, `leftId`, `provedId`, `doneId`, `tradedId`, `belowId`, `boundId`, `rightsId`).
 const ENTRY: u64 = 9;
 const LEFT: u64 = 13;
 const PROVED: u64 = 14;
@@ -58,10 +58,13 @@ const DONE: u64 = 15;
 const TRADED: u64 = 16;
 const BELOW: u64 = 17;
 const BOUND: u64 = 18;
+const RIGHTS_LANE: u64 = 19;
 
 /// The market whose proofs' shape Lean emits ([`crate::solana_squared::fission_child`]), and the proofs of orders: directories beside those of the rooms.
 pub const MARKET: &str = "cpmm";
 pub const ORDERS: &str = "orders";
+/// The proofs of a transaction's rights ([`super::rights_proof`]): a directory beside those.
+pub const RIGHTS: &str = "rights";
 /// The proofs of closings, as another proof takes them in: a directory beside those.
 pub const SHAPE: &str = "closing";
 
@@ -80,7 +83,7 @@ pub fn room() -> SemTileCounts {
     most(&mut room.activations[7], 4_608);
     most(&mut room.activations[8], 12);
     room.activations.truncate(9);
-    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3]);
+    room.activations.extend([1, 1_024, 64, 64, 96, 3, 1, 1, MAX_BELOW, 3, 1]);
     room
 }
 
@@ -159,6 +162,14 @@ pub struct OrdersLegs {
     pub proof: LastWireProof,
 }
 
+/// The proof that shows the claims of a transaction that moves bearer rights ([`super::rights_proof::prove`]), and how many they are.
+#[derive(Clone, Debug)]
+pub struct RightsLegs {
+    pub claims: usize,
+    pub shape: Descriptor,
+    pub proof: LastWireProof,
+}
+
 /// What shows the leg of a ledger inside: what the transaction that settles it is made of, the program that its account's key names ([`super::child::Code::program`]), and the proof of what it did.
 #[derive(Clone, Debug)]
 pub struct BelowLeg {
@@ -180,6 +191,8 @@ pub enum Shown<'a> {
     Bound(&'a Claim, &'a ProvenLeg),
     /// The first proof shows as many claims as it has orders, and the second the market's leg, which is the claim after them.
     Traded(&'a OrdersLegs, &'a Claim, &'a ProvenLeg),
+    /// The proof shows the claims of a transaction of rights but for its programs' legs, which are the claims before.
+    Rights(&'a RightsLegs),
     /// The proof of what a ledger inside did shows its account's leg.
     Below(&'a Claim, &'a BelowLeg),
 }
@@ -342,6 +355,11 @@ impl ClosingBook {
                     records.extend([base, ORDERS_KEY as u64, names[0], names[1]]);
                     records.extend_from_slice(leg(&mut heap, claim, by)?.as_flattened());
                 }
+                Shown::Rights(r) => {
+                    next(r.claims as u64)?;
+                    let base = r.shape.append_main_block(&mut heap, &r.proof.streams()?)?;
+                    records.extend([RIGHTS_LANE, 0, 0, 0, base, RIGHTS_KEY as u64, names[0], names[1]]);
+                }
                 Shown::Below(claim, by) => {
                     next(1)?;
                     records.extend([BELOW, 0, 0, 0]);
@@ -413,6 +431,10 @@ impl ClosingBook {
             match s {
                 Shown::Left => claims.push(batch.claims[at]),
                 Shown::Traded(orders, ..) => at += orders.proof.statement.outs[0] as usize,
+                Shown::Rights(r) => {
+                    at += r.claims;
+                    continue;
+                }
                 Shown::Transmitted(..) | Shown::Proven(..) | Shown::Bound(..) | Shown::Below(..) => {}
             }
             at += 1;

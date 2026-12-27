@@ -11,7 +11,7 @@ pub mod mosaic;
 use super::super::{
     FUEL, ProvingTape, Root, StepError, chain, flows,
     claims::Claim,
-    closing::{BelowLeg, OrdersLegs, ProvenLeg, Shown, closing_book},
+    closing::{BelowLeg, OrdersLegs, ProvenLeg, RightsLegs, Shown, closing_book},
     fold::{Child, FoldBook, Keys, Told, fold_book},
     l1::{L1Proof, Opening1},
 };
@@ -408,11 +408,27 @@ pub enum Discharge<'a> {
     /// The same of an account whose proofs say where the leg is (`ProvenKey::bound_vk`).
     Bound(&'a ProvenLeg),
     Orders(&'a OrdersLegs, &'a ProvenLeg),
+    /// A transaction of bearer rights: the legs of its programs, which know of rights, and the proof of its other claims. One closing takes them together.
+    Rights(&'a [ProvenLeg], &'a RightsLegs),
     Ledger(&'a BelowLeg),
 }
 
 impl<'a> Discharge<'a> {
-    fn take(self, claims: &mut &'a [Claim]) -> Result<Shown<'a>> {
+    /// What shows the next claims, in their order, and leave the claims after them.
+    fn take(self, claims: &mut &'a [Claim]) -> Result<Vec<Shown<'a>>> {
+        if let Self::Rights(programs, rights) = self {
+            let mut shown = Vec::new();
+            for p in programs {
+                shown.push(Self::Bound(p).one(claims)?);
+            }
+            *claims = claims.get(rights.claims..).ok_or(StepError::Shape("missing claims of a transaction of rights"))?;
+            shown.push(Shown::Rights(rights));
+            return Ok(shown);
+        }
+        Ok(vec![self.one(claims)?])
+    }
+
+    fn one(self, claims: &mut &'a [Claim]) -> Result<Shown<'a>> {
         let missing = StepError::Shape("missing leg for a closing");
         let n = match self {
             Self::Orders(orders, _) => orders.proof.statement.outs.first().copied()
@@ -434,6 +450,7 @@ impl<'a> Discharge<'a> {
             Self::Program(p) => Ok(Shown::Proven(claim, p)),
             Self::Bound(p) => Ok(Shown::Bound(claim, p)),
             Self::Orders(orders, p) => Ok(Shown::Traded(orders, claim, p)),
+            Self::Rights(..) => Err(StepError::Shape("a transaction of rights is not one claim")),
             Self::Ledger(p) => Ok(Shown::Below(claim, p)),
         }
     }
@@ -462,8 +479,8 @@ impl ProvingTape {
         }
         let mut child = self.prove_child(name, entropy())?;
         for (head, rest) in steps {
-            let mut shown = vec![Shown::Left; rest + 1];
-            shown[0] = head;
+            let mut shown = head;
+            shown.resize(shown.len() + rest, Shown::Left);
             child = closing_book().prove_child(&self.inst, keys, &child, &shown, entropy())?;
         }
         if !child.claims.is_empty() {

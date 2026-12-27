@@ -266,7 +266,7 @@ structure ProgramStep {M : Type} (H : Comp) (Q : Asked) (N : Native M)
 
 /-- **Connection to `Closing.bound_leg`**: any leg accepted by `provenBackend` under `boundKey`
 with non-positive gains `(-paySol, -payTok)`, positive drain, and a valid `BoundTx` yields a
-`ProgramStep` (or hits one of the three negligible hash targets). -/
+`ProgramStep` (or hits one of the negligible hash targets). -/
 theorem programStep_of_bound_leg {M : Type} {H : Comp} {Q : Asked} {N : Native M}
     (nb : ¬ Book.Broken H Q)
     {Says : Dg → (Nat → Word) → Prop} {signed : Dg → Prop}
@@ -282,7 +282,7 @@ theorem programStep_of_bound_leg {M : Type} {H : Comp} {Q : Asked} {N : Native M
       (wide (boundKey H (chain H l) terms asset))
       (legSt step.tx k step.after (0#64 - w64 step.paySol) asset (0#64 - w64 step.payTok)
         step.before step.nonce step.slot) () = true) :
-    (∃ x y, Q x y ∧ (H x y = provenTail ∨ H x y = boundHead asset ∨ ∃ j, H x y = genOf j)) ∨
+    (∃ x y, Q x y ∧ (H x y = provenTail ∨ H x y = boundHead asset ∨ (∃ j, H x y = genOf j) ∨ H x y = rightsKeyOf ∨ ∃ home kind, H x y = rightVk rightsPerm home kind)) ∨
       ProgramStep H Q N Says signed vault root k terms mint dec l asset step := by
   rcases bound_leg nb hl hk hleg with hit | ⟨name, hmem, S, d1', hSays, hGains, hDeltas, hWhere⟩
   · exact .inl hit
