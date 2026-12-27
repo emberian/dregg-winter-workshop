@@ -8,7 +8,7 @@ import PanZk.Zkvm.TransparentOpeningPlan
 what `TransparentOpeningFoldTrue`, `TransparentOpeningFinalTrue` and `TransparentOpeningQueryTrue` ask of the code's table. It is a
 property of the table alone, decided here by the kernel at the shape of 28 variables (`wordVars = 22`), folds `5 4 4 3`, six last
 variables and rate `1/4`, and at the room's (`roomShape`: folds `6 5 5`, rate `2^-8`), with the room's other side conditions: 23 steps
-each, each an inverse in `GF(2^64)`.
+each, each an inverse in `GF(2^64)`. The recorded rooms below also cover shorter fold schedules.
 -/
 
 namespace PanZk.Zkvm.TransparentOpeningTwRegShape
@@ -17,7 +17,7 @@ open PanZk.Zkvm.TransparentOpeningPoints PanZk.Zkvm.TransparentOpeningPlan
 
 theorem twReg_large : TwReg (Shape.tws ⟨[5, 4, 4, 3], 6, 2, 38, 20, 6, 2⟩) (16 + 6) := by decide +kernel
 
-/-- **The room's opening** (`LastOpening::ROOM` of `panzk-zkvm`'s `last_wire.rs`, the `shape.txt` it writes for the room `large`): 28
+/-- **The earlier room opening** (`LastOpening::ROOM` of `panzk-zkvm`'s `last_wire.rs`, the `shape.txt` it writes for the room `large`): 28
 variables (`wordVars = 22`), folds `6 5 5`, six last variables, rate `2^-8`, 29 queries, 20 bits of grinding, canopies of depth 5 (32
 digests), a digest two values. `TransparentOpeningPlan.Shape` is the value `LastProofHashing.openingShape` reads from those lines. -/
 def roomShape : Shape := ⟨[6, 5, 5], 6, 8, 29, 20, 5, 2⟩
@@ -50,6 +50,21 @@ theorem custody_conditions :
 example : custodyShape.d0 = 28 ∧ custodyShape.placeBits = 22 ∧ custodyShape.height 1 = 18 ∧
     custodyShape.height 2 = 14 := by decide +kernel
 
+/-- The two other schedules recorded with the native opening on 2026-12-26.
+The small room has 23 committed variables, and large and open have 27. -/
+def smallShape : Shape := ⟨[6, 5], 6, 8, 29, 20, 5, 2⟩
+def largeOpenShape : Shape := ⟨[6, 5, 4], 6, 8, 29, 20, 5, 2⟩
+
+theorem twReg_small : TwReg smallShape.tws (smallShape.folds.sum + smallShape.final) := by decide +kernel
+theorem twReg_largeOpen : TwReg largeOpenShape.tws (largeOpenShape.folds.sum + largeOpenShape.final) := by decide +kernel
+
+theorem other_room_conditions (sh : Shape) (h : sh = smallShape ∨ sh = largeOpenShape) :
+    (∀ k ∈ sh.folds, 1 ≤ k) ∧ sh.folds ≠ [] ∧ sh.d0 < 64 ∧ sh.placeBits ≤ 56 ∧
+      sh.folds.length < 256 ∧ sh.dig = 2 ∧ 1 ≤ sh.canopy ∧
+      (∀ s, s < sh.folds.length → sh.canopy ≤ sh.height s) := by
+  rcases h with rfl | rfl <;> decide +kernel
+
 #assert_std_axioms twReg_large twReg_room room_conditions twReg_custody custody_conditions
+  twReg_small twReg_largeOpen other_room_conditions
 
 end PanZk.Zkvm.TransparentOpeningTwRegShape

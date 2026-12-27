@@ -144,8 +144,8 @@ is a row that copies three. Sixteen rows are public: `1`,
   folds and last code word (`Dsig.Spine.BinPcsQueryGeneric`, equal to `BinPcsVerify`'s at `GF(2^320)`) and its canopy-path query phase over
   `TurboSHAKE256`; or the coins fell in a counted case. That verifier's soundness is `binPcs_opening_sound`, which takes
   `CWYZ26_AffineBaseFoldSound` as `verify_opening_sound` does for `GF(2^320)`. One side condition depends on the shape: `TwReg` of the code's
-  table, decided by the kernel for folds 5, 4, 4, 3, for `large` with folds 6, 5, 5 and for custody with folds 6, 4, 4
-  (`TransparentOpeningTwRegShape`).
+  table, decided by the kernel for folds 5, 4, 4, 3, for the earlier `large` with folds 6, 5, 5, and for the
+  recorded rooms in the table below (`TransparentOpeningTwRegShape`).
 * **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment, which `SolanaLift.LastProof.Cap` makes from the rows (`circuitCap`: the fixed words' code on the first round's points and its tree; `capBytes_eq`: the transform and tasks that compute it give those bytes; `fixed_of_cells`: a table with the cells it commits to has `Fixed`).
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
@@ -439,6 +439,40 @@ factors needs higher degrees. The checker expands the specified saved rows
 and compares the resulting polynomials exactly. The hints do not enter
 `LPROWS04`. Changing the gates does change the commitment, so regenerate the
 rows, verifier and name together.
+
+The same checks on the other native openings give these counts. The small
+and open fixtures are from `6f8ea4493`. The large fixture was recorded with
+`record_shapes last` at `3189e613a`. The kernel checks the domain-halving
+condition at each of these shapes in `TransparentOpeningTwRegShape`.
+
+| Room | Folds | Program rows | Hashing rows | Rows in use | k |
+|---|---|---:|---:|---:|---:|
+| small | 6, 5 | 74,094 | 51,818 | 126,735 | 17 |
+| large | 6, 5, 4 | 84,149 | 72,163 | 157,186 | 18 |
+| open | 6, 5, 4 | 103,361 | 79,642 | 184,339 | 18 |
+| custody | 6, 4, 4 | 149,005 | 95,817 | 246,467 | 18 |
+
+A separate count isolates the Rust graph passes from the machine operations
+that `semvm/key.rs` recognizes. Before `ownRows`, take the 216,290 keys
+in order, giving every distinct stream and offset one input, stream 1 a
+`Drawn` input. Use `Graph::sum` and `Graph::mul` for the linear and
+multiplication keys. The roots are the 14,539 distinct values to be checked
+for zero. The custody opening program is included.
+
+| Stage in `semvm/graph.rs` | Nonconstant products reachable from the roots |
+|---|---:|
+| Before shrinking | 100,689 |
+| Flatten | 100,448 |
+| Interpolate, flatten | 96,200 |
+| Factor, flatten | 89,207 |
+| Factor, flatten again | 88,479 |
+| Pair | 83,681 |
+
+That last graph still has 8,937 terms with nonunit coefficients in 68,310
+sums. The product count excludes those weights and the costs of sums,
+copies, comparisons and hashing. The older 34,297 figure for `large`
+counts a machine with its own operations for loops, tables and runs.
+It does not predict the number of gate rows of a custody opening.
 
 The custody opening has folds 6, 4, 4, six final variables and 29 queries.
 Its three tree heights are 22, 18 and 14. The 2,081 transcript permutations
