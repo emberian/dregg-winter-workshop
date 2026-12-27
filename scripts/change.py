@@ -19,6 +19,28 @@ import tomllib
 from change_plan import ARTS, GATES, Job, Tree, git, plan, retry_jobs, cargo_package, cargo_roots, pool_cargo, INCREMENTAL, target_args
 
 
+def pool_env(env):
+    """A gate row's variables, as shell text for a pool box.
+
+    Rows name Solana programs at the integrator's path. On the pool lbd has
+    already set the variable of each, or left it unset where the lane changed
+    that program: a path written here would hide that.
+    """
+    import integrator
+    owner = {file or built: var for var, _, built, file, _ in integrator.SBF_IMAGES}
+    out = []
+    for item in env:
+        var, _, value = item.partition('=')
+        at = re.fullmatch(r'/\S+/dww-integ/sbf/current/([\w.-]+)', value)
+        if not at:
+            out.append(shlex.quote(item))
+        elif at[1] not in owner:
+            raise ValueError(f'{var} names {at[1]}, which the pool does not have')
+        elif owner[at[1]] != var:
+            out.append(f'{var}="${owner[at[1]]}"')
+    return ' '.join(['env', *out, '']) if out else ''
+
+
 def say(line):
     print(line, flush=True)
 
@@ -399,7 +421,7 @@ def pool(tmp, parent, rev, jobs, lane, log):
             if d not in npm:
                 cmd.append(f'(cd {d} && if test -f package-lock.json; then npm ci --ignore-scripts --no-fund --no-audit; fi)')
                 npm.add(d)
-        command = shlex.join((('env', *job.env) if job.env else ()) + job.args)
+        command = pool_env(job.env) + shlex.join(job.args)
         if job.args[0] == 'cargo':
             command = 'scripts/emit-all --guard -- ' + command
         if gate_only:

@@ -318,6 +318,16 @@ class Candidate(unittest.TestCase):
         with patch.object(c, 'published', return_value=base.commit), patch.object(c, 'desk_errors', return_value=''):
             self.assertEqual(c.rust_base(self.scratch, parent.commit, tree, jobs), (None, 'job'))
 
+    def test_programs_of_a_gate_are_the_pools(self):
+        at = '/home/ember/mdpool/dww-integ/sbf/current/'
+        self.assertEqual(c.pool_env(()), '')
+        self.assertEqual(c.pool_env((f'SOLANA_SQUARED_SBF_SO={at}solana_squared_sbf.so',)), '')
+        self.assertEqual(c.pool_env(('A=b c', f'DSIG_SOLANA_SBF_SO={at}dsig_solana_sbf.so')), "env 'A=b c' ")
+        self.assertEqual(c.pool_env((f'SOLANA_SQUARED_SBF_SO={at}solana_squared_sbf_last_proof.so',)),
+                         'env SOLANA_SQUARED_SBF_SO="$SOLANA_SQUARED_SBF_LAST_PROOF_SO" ')
+        with self.assertRaises(ValueError):
+            c.pool_env((f'X={at}unknown.so',))
+
     def test_quick_limit_and_stable_workspace(self):
         self.assertTrue(c.quick_limit('lb: exit 124 in 180s\nlb: END 124\n'))
         self.assertFalse(c.quick_limit('lb: exit 124 in 180s\n'))
