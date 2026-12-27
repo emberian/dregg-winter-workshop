@@ -797,8 +797,8 @@ def wordProg : SemM (W .u64) := do
   let _ ← withGuard last (sameD acc goal)
   muxW more r v
 
-/-- `14`: the digests of `arg1` payments are left at `arg0`. Carried: how many come before the one that goes, the digests so far of all and of all but that one, and its own. -/
-def withoutProg : SemM (W .u64) := do
+/-- The digests of `arg1` payments are left at `arg0`. Carried: how many come before the one that goes, the digests so far of all and of all but that one, and its own. -/
+def withoutProgAt (rid : Nat) : SemM (W .u64) := do
   let p ← arg0W
   let n ← arg1W
   let i ← carryInW 0
@@ -815,7 +815,7 @@ def withoutProg : SemM (W .u64) := do
     withGuard here (sameD x it)
     let kept ← hashD rest x
     let rest' ← muxD here rest kept
-    let self ← constW 14#64
+    let self ← constW (BitVec.ofNat 64 rid)
     let p' ← addKW p 2#64
     let n' ← n -w one
     let i' ← i -w one
@@ -827,6 +827,8 @@ def withoutProg : SemM (W .u64) := do
     let n7 ← cellM (cNew 7)
     sameD rest n7)
   pure zero
+
+def withoutProg := withoutProgAt 14
 
 /-! ## The book -/
 

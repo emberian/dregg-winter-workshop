@@ -96,15 +96,17 @@ theorem word_region (hs : IsComp H Q sponge) (K : BookContracts book) (h13 : K 1
       simp only [y, decide_false, Bool.false_eq_true, ite_false, List.getElem?_cons_succ, Nat.add_lt_add_iff_right]
 
 set_option maxHeartbeats 1600000 in
-theorem without_region (hs : IsComp H Q sponge) (K : BookContracts book) (h14 : K 14 = withoutC H Q) : RegionSatisfiesContract book sponge K withoutSrc := by
+theorem without_region_at (rid : Nat) (name : String) (fit : rid < 2 ^ 64)
+    (hs : IsComp H Q sponge) (K : BookContracts book) (hselfC : K rid = withoutC H Q) :
+    RegionSatisfiesContract book sponge K (SemM.regionC rid name 1 13 (withoutProgAt rid)) := by
   apply regionSatisfiesContract_of_bwp
   intro mem a0 a1 cs hcs V es₁ e0 e1 hvc
-  rw [h14]
+  rw [hselfC]
   have ci := hvc 0 (by decide)
   have ca := carried4 hvc 1 (by decide)
   have cr := carried4 hvc 5 (by decide)
   have cd := carried4 hvc 9 (by decide)
-  unfold withoutProg
+  unfold withoutProgAt
   dsimp only
   mstep p hp
   mstep n hn
@@ -149,7 +151,7 @@ theorem without_region (hs : IsComp H Q sponge) (K : BookContracts book) (h14 : 
   · have t : (true && (V more.id).getLsbD 0) = true := by rw [on]; simp [z]
     obtain ⟨ea, qa⟩ := ha t
     obtain ⟨ek, qk⟩ := hkept t
-    obtain ⟨xs, len, q₁, h₁, q₂, h₂, at_⟩ := called h14 hself (by decide) (hcall t rfl)
+    obtain ⟨xs, len, q₁, h₁, q₂, h₂, at_⟩ := called hselfC hself fit (hcall t rfl)
     change ChainIn H Q (all.v V) _ at q₁
     change chainFrom H (all.v V) _ = _ at h₁
     change ChainIn H Q (rest.v V) (xs.eraseIdx (V i'.id).toNat) at q₂
@@ -183,6 +185,9 @@ theorem without_region (hs : IsComp H Q sponge) (K : BookContracts book) (h14 : 
       refine ⟨⟨qk, q₂⟩, h₂, fun l => ?_⟩
       rw [← hn, hj] at l
       exact at_ (by omega)
+
+theorem without_region (hs : IsComp H Q sponge) (K : BookContracts book) (h14 : K 14 = withoutC H Q) : RegionSatisfiesContract book sponge K withoutSrc :=
+  without_region_at 14 "agent_without" (by decide) hs K h14
 
 set_option maxHeartbeats 2000000 in
 theorem beacon_region (hs : IsComp H Q sponge) (K : BookContracts book) (h1' : K 1 = pathC H Q) (h9 : K 9 = beaconC H Q) : RegionSatisfiesContract book sponge K beaconSrc := by
