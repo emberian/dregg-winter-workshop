@@ -1932,6 +1932,11 @@ impl Server {
         if path.starts_with("/sync/") {
             return self.sync_request(method, path, q, body).await;
         }
+        // /names already includes the public v2 metadata and its account
+        // proof. A provisioned seat additionally checks the pinned view.
+        if method == Method::GET && path == "/names/v2" && self.local_names.is_none() {
+            return self.names("").await.unwrap_or_else(|r| r);
+        }
         if path == "/names/v2" || path.starts_with("/names/v2/") {
             let sub = path.strip_prefix("/names/v2/").unwrap_or("");
             if method == Method::POST && sub == "submit" {
@@ -2181,7 +2186,9 @@ impl Server {
         if req.method() == Method::OPTIONS {
             return reply(StatusCode::NO_CONTENT, Vec::new(), path != "/peer");
         }
-        if path.starts_with("/names/v2") && path != "/names/v2/submit"
+        let public_directory = (req.method() == Method::GET && path == "/names/v2")
+            || (req.method() == Method::POST && path == "/names/v2/submit");
+        if path.starts_with("/names/v2") && !public_directory
             && (self.local_names.is_none() || !self.authorized(req.headers())) {
             return refuse(StatusCode::NOT_FOUND, "no such endpoint");
         }

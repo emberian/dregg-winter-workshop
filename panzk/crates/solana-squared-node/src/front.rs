@@ -236,7 +236,7 @@ fn looks(path: &str) -> bool {
     if crate::net::note_sync::public(path, false) { return true; }
     let tail = |head: &str| path.strip_prefix(head);
     let named = |s: &str| matches!(s.len(), 1..=16) && s.bytes().all(|c| c.is_ascii_hexdigit());
-    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
+    matches!(path, "/layers" | "/fees/quote" | "/network" | "/manifest" | "/light/notes" | "/state" | "/pool/buckets" | "/v1/oblivious/l1-snapshot" | "/markets" | "/claims" | "/evm" | "/chains" | "/bounties" | "/agents" | "/status" | "/next" | "/slot-keys" | "/ggm/ticket" | "/health" | "/faucet" | "/names" | "/names/v2" | "/names/whole" | "/names/tables" | "/studio" | "/studio/whole" | "/credentials" | "/credentials/tree" | "/credentials/sets")
         || crate::faucet::asked_for(path).is_some()
         || crate::explorer::asked(path)
         || tail("/studio/proof/").is_some_and(crate::studio_desk::is_process)
@@ -277,7 +277,7 @@ fn asked_for(path: &str, query: Option<&str>) -> Option<String> {
 /// Whether `POST /node<path>` is passed on, when its body is in order ([`acts`]).
 fn takes(path: &str) -> bool {
     if crate::net::note_sync::public(path, true) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/evm/create" | "/evm/step" | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -322,6 +322,16 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
     match path {
         "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
+        // Signed records and on-boarding actions only. No seat RPC or
+        // network setup through the browser's directory route.
+        "/names/v2/submit" => {
+            use crate::names::v2::Op;
+            match serde_json::from_slice::<Op>(body) {
+                Ok(op @ (Op::Register { .. } | Op::Lock { .. } | Op::Approve { .. } | Op::Graduate { .. }))
+                    if op.encode().len() <= oblivious_naming::MAX_TX_BYTES => Ok(()),
+                _ => Err("expected a directory action"),
+            }
+        }
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
             Ok(k) if k.kind == "across_instances" && k.then.is_none() => {
@@ -392,6 +402,7 @@ fn post_limit(path: &str) -> usize {
         KEY => crate::names_desk::MOST_KEY,
         p if crate::net::note_sync::public(p, true) => crate::names_desk::MOST_ASK,
         "/names/ask" => crate::names_desk::MOST_ASK,
+        "/names/v2/submit" => oblivious_naming::MAX_TX_BYTES,
         _ => MOST,
     }
 }
@@ -1481,6 +1492,17 @@ mod tests {
     #[test]
     fn strangers_get_what_is_named_and_nothing_else() {
         let k = "ab".repeat(32);
+        let submit = "/names/v2/submit";
+        assert!(looks("/names/v2") && !takes("/names/v2"));
+        assert!(takes(submit) && !looks(submit));
+        assert_eq!(post_limit(submit), oblivious_naming::MAX_TX_BYTES);
+        assert!(acts(submit, br#"{"op":"register","record":"aa","signature":"bb","attestation":"cc"}"#).is_ok());
+        assert!(acts(submit, br#"{"op":"register","record":"aa","signature":"bb","extra":true}"#).is_err());
+        assert!(acts(submit, br#"{"op":"configure"}"#).is_err());
+        for p in ["/names/v2/", "/names/v2/submit/", "/names/v2/toprf", "/names/v2/release/00",
+                  "/names/v2/blame/00", "/names/v2/approval/00", "/names/v2/escrow/00"] {
+            assert!(!looks(p) && !takes(p), "{p}");
+        }
         for p in ["/network", "/manifest", "/state", "/bounties", "/pool/buckets", "/status", "/next", "/faucet", "/names", "/names/whole", "/names/tables", "/names/letters/0", "/studio", "/studio/whole", &format!("/studio/proof/{}", "ab".repeat(50)), "/child/0", "/layers", "/layers/trips/0123456789abcdef", "/light/batch/0", &format!("/light/account/{k}")] {
             assert!(looks(p), "{p}");
         }
