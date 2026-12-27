@@ -8,6 +8,8 @@
 mod rights;
 #[path = "escape_accounts/public_shares.rs"]
 mod public_shares;
+#[path = "escape_accounts/program.rs"]
+mod program;
 
 use dsig_field::keccak::digest50_framed;
 use dsig_solana_wire::bridge_vault as v;

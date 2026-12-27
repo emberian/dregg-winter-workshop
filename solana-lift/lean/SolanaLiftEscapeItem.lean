@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Shown.EscapeItem
 
-/-! The program whose receipts a frozen vault pays (`SolanaLift.Shown.EscapeItem`) as sBPF: `solana-lift-escape-item OUT.so`. -/
+/-! The program whose receipts a frozen vault pays (`SolanaLift.Shown.EscapeItem`, including universal `boundKey` program legs `EscapeProgram` opcodes 35..38) as sBPF: `solana-lift-escape-item OUT.so`. -/
 
 open SolanaLift.Shown.EscapeItem in
 def main (args : List String) : IO UInt32 := do

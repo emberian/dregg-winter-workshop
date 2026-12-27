@@ -9,6 +9,7 @@ import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapePartition
 import SolanaLift.Shown.EscapeBelow
 import SolanaLift.Shown.EscapeToken
+import SolanaLift.Shown.EscapeProgram
 
 /-!
 # What leaves a frozen vault beside its verifier
@@ -71,7 +72,11 @@ def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems,
   (opBelowSteps, belowSteps), (opBelowHome, home), (opBelowStep, belowStep), (opBelowCertify, belowCertify),
   (opPartition, partition),
   (Rights.op, Rights.handler),
-  (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]
+  (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut),
+  (ProgramOut.opInit, ProgramOut.init_),
+  (ProgramOut.opLeg, ProgramOut.leg_),
+  (ProgramOut.opLock, ProgramOut.lock_),
+  (ProgramOut.opReceipt, ProgramOut.receipt_)]
 
 /-- Those that are not the vault's: the entry and these. They call functions of the vault's by the numbers these have there. -/
 def dispatch : Stm := .all <| [accounts, must 7 (ne ixl 0), put tagAt (w1 ixd)] ++

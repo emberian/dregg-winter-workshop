@@ -26,6 +26,7 @@ use crate::wind_out::SELF;
 use alloc::vec::Vec;
 
 pub mod public_share;
+pub mod program;
 
 /// The instructions beside those of a note's or an order's run (10, 11, 12).
 pub const CLOSE: u8 = 2;
