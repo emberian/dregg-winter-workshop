@@ -56,10 +56,16 @@ const text = (page, sel) => page.locator(sel).first().innerText();
 
 // The live-route tests use a recording node. No action can reach a network.
 const word = n => n.toString(16).padStart(2, "0").repeat(32);
+/** What `GET /network` says on a network of the kind that is opened. The node's own test makes it again (`the_page_is_tested_on_a_network_that_a_node_tells_of`). */
+const NETWORK = JSON.parse(readFileSync(new URL("network.json", import.meta.url), "utf8"));
+/** Pages that wait for a word which no such network says: no proof settles what they send. Their forms are tried below with the word added. A word that a node begins to say
+ * is taken out here, and the check that they are not offered says so. */
+const TO_COME = { contracts: true, agents: true };
+/** A network that runs programs of Solana, and has public accounts in place of private notes. */
+const OTHER_KIND = { solana: "00".repeat(50), notes: false };
 function fixture() {
   return {
-    "/network": { name: "Shell fixture", rpc: "http://127.0.0.1", anchor: "00".repeat(156), chain: "00".repeat(50),
-      bridge: word(1), instance: word(2), vault: word(3), programCalls: true, settledBy: "proof", l1Proved: true, oneTime: true, notes: false, markets: true, contracts: true, agents: true, solana: "00".repeat(50) },
+    "/network": { ...NETWORK, name: "Shell fixture", rpc: "http://127.0.0.1", bridge: word(1), instance: word(2), vault: word(3), ...OTHER_KIND, ...TO_COME },
     "/status": { certified_seq: null, settled_by: "proof", vault: null }, "/relays": { relays: 2 },
     "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
     "/evm": { accounts: [], admittedCircuits: [] },
@@ -325,6 +331,19 @@ try {
   check("a piece by its digest boots too", (await page.evaluate(() => location.hash)) === "#/apps/studio/0123456789abcdef0123");
   await page.context().close();
 
+  {
+    const said = { ...fixture(), "/network": NETWORK };
+    check("the opened network says no word of what is to come", !Object.keys(TO_COME).some(k => k in NETWORK) && NETWORK.settledBy === "proof");
+    const app = await open("/#/apps", "light", { width: 390, height: 820 }, path => path.startsWith("/explore/account/") ? { history: [], crossed: [] } : said[path] ?? null);
+    await app.getByRole("link", { name: "Child ledgers" }).waitFor();
+    check("no page of what is to come is offered", !await app.locator('a[href="#/apps/new"],a[href="#/apps/treasury/open"],a[href="#/apps/across/new"],a[href="#/apps/kernel/new"]').count());
+    for (const kind of ["agent", "identity", "contract", "treasury", "across"]) {
+      await app.evaluate(h => { location.hash = h; }, "#/apps/" + kind + "/new");
+      await app.getByRole("heading", { name: "App accounts are unavailable on this network" }).waitFor();
+      check("no form for " + kind, !await app.locator("[data-action]").count());
+    }
+    await app.context().close();
+  }
   await clearingChecks();
   // An unsigned draft never sends on review. Only the recording node receives
   // these requests, including the two creation paths allowed by the front.

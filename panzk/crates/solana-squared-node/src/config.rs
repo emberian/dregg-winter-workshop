@@ -849,18 +849,16 @@ impl NetworkManifest {
             "tibeMasterPk": tibe_master_pk,
             // The same of envelopes under tickets that are used once.
             "tickets": self.ticket_slab.as_ref().map(|t| t.slab()).transpose()?.map(|s| hex::encode(s.digest())),
-            // What it has beside accounts that pay. A node that does not say has it not.
+            // What it has beside accounts that pay. A node that does not say has it not. Agents and contracts are not named: only a committee's word settles
+            // what they do, so no network that settles by proof has them. A word for one is added here when a proof settles it.
             "names": true,
             "studio": true,
             // Whether a stranger's prover is given batches.
             "provers": self.any_prover,
             "markets": self.genesis_markets.is_some(),
             "credentials": self.genesis_credentials.is_some(),
-            // Native agent and bounty actions leave committee-checked claims. An agent waits for the draws of blocks too, which producers make.
             // Proof-settled networks discharge registered SSQMOSVK1 SLBC program calls via closed recursive child spans (`programLegs`) and the four
             // fixed Mosaic venues (dealer, dark ladder, polytope margin, kernel bounty) in the `venues` L1 proof room (`mosaicVenues`).
-            "agents": self.execution == L1ExecutionKind::CommitteeFastPath && self.producers.is_some(),
-            "contracts": self.execution == L1ExecutionKind::CommitteeFastPath,
             "programLegs": self.execution.program_calls(),
             "programCalls": self.execution.program_calls(),
             "mosaicVenues": matches!(&self.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM),

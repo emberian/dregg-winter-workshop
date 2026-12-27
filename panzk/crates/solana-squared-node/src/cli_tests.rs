@@ -1319,3 +1319,44 @@ fn flow_public_board_subset_activation_over_gossip_and_zoda_tolerates_offline_se
         relay_h.join().unwrap().unwrap();
     }).unwrap().join().unwrap();
 }
+
+/// The page's tests (`dreggference/web/scripts/shell-check.mjs`) show the site a network of the kind that is opened: producers, private notes, sealed orders, tickets, and
+/// proofs with roots. What `GET /network` says of one is in `network.json`, and this holds it to what a node says: the same words, each of the same form, and the same yes and
+/// no. With `SSQ_RECORD_NETWORK` set it is written anew.
+#[test]
+fn the_page_is_tested_on_a_network_that_a_node_tells_of() {
+    use serde_json::Value;
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("net");
+    let args = [
+        "solana-squared", "keygen", "--out-dir", out.to_str().unwrap(), "--producers", "30,25,25,20", "--seats", "5", "--slot-orders", "--ticket-bits", "12", "--tickets", "4096",
+        "--trampoline-program-id", &Pubkey::new_from_array([0x7a; 32]).to_string(), "--execution", "committee-fast-path", "--max-seqs", "1",
+    ];
+    run_cli(Cli::try_parse_from(args).unwrap()).unwrap();
+    // Sealing the keys of proofs takes minutes, and nothing here is of what they are.
+    let sealed = hex::encode([7; 32]);
+    let execution = L1ExecutionKind::L1ZkProof { room: format!("{ROOM}:{sealed}"), root: Some(sealed.clone()), tree: Some(sealed) };
+    let told = NetworkManifest { execution, ..NetworkManifest::load(out.join("network.toml")).unwrap() }.as_named().unwrap();
+
+    fn alike(at: &str, kept: &Value, told: &Value) {
+        let hex = |s: &str| s.len() >= 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+        match (kept, told) {
+            (Value::Object(a), Value::Object(b)) => {
+                assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "{at}: with other words than network.json, which SSQ_RECORD_NETWORK=1 writes anew");
+                a.iter().for_each(|(k, v)| alike(&format!("{at}.{k}"), v, &b[k]));
+            }
+            (Value::String(a), Value::String(b)) if hex(a) && hex(b) => assert_eq!(a.len(), b.len(), "{at}"),
+            (Value::String(a), Value::String(b)) if [".settledBy", ".room", ".keeper"].iter().any(|k| at.ends_with(k)) => assert_eq!(a, b, "{at}"),
+            (Value::String(_), Value::String(_)) | (Value::Array(_), Value::Array(_)) => {}
+            _ => assert_eq!(kept, told, "{at}"),
+        }
+    }
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dreggference/web/scripts/network.json");
+    if std::env::var_os("SSQ_RECORD_NETWORK").is_some() {
+        fs::write(&file, format!("{told:#}\n")).unwrap();
+    }
+    let kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    alike("network", &kept, &told);
+    // What no proof settles has no word, or the page would offer it.
+    assert_eq!((&told["settledBy"], told.get("agents"), told.get("contracts")), (&Value::from("proof"), None, None));
+}
