@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.ShieldedFlowFrozenExit
+import PanZk.Zkvm.FrozenPartition
 import PanZk.Zkvm.FrozenVenueRights
 
 /-!
@@ -17,6 +18,8 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
   the shares of one account with its lamports; the program that writes the receipts counts them (`EscapeItem.counted`), and `Left.cons`'s `room` is that count: the receipts written are at least those paid;
 * a registered DRGRIGHT cell leaves as a share of its issuer (Pays.right). The signer claims the whole balance or the pool spends a note. Covers pay what was posted, ladder bins their sales, venue cohorts their native share and dealer legs
   their market payout. The issuer must cover the book. The two cell counts bound units and the issuer count bounds lamports (FrozenVenueRights.bounded, FrozenVenueRights.all_fit);
+* a note of a leg in a partition market leaves under its scoped nullifier for the number of units times its price at the recorded outcome. Failure or no outcome pays the even split. The account count bounds receipts, and the
+  market's hoard covers all its live notes (`Pays.partition`, `FrozenPartition.shares_fit`). A deposit in the hall is a separate holding and cannot leave as a note.
 * an account of private notes is a pot: a note and the money of a cleared order leave each under its own id (`Pays.pot`), and the account itself never does (`a_pot_is_no_item`).
 
 **What the vault holds covers all of them together** (`frozen_vault_covers_every_item`): after any payments, what every account still has and every entry that no batch took are at most the reserve, from which the lamports of settled
@@ -26,7 +29,7 @@ exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_pai
 **A part, and the rest.** An id is used once, so what the last step leaves in an account stays in the vault. It is the holder that says so: `a_step_is_not_the_last` has that the word signed for a step on the way is not that of a last one, so
 nobody can end the account of another with less than its holder asked for. Each step is an update that the treasury's circuit admits, or a leg that the account's floor allows (`every_leg_keeps_the_floor`).
 
-**Not everybody is paid.** There is no receipt out of a market, a venue without a priced native right, an order book, a pool, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
+**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, an order book, a pool, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
 account "still has" in the theorem, and stay in the vault. A share needs `room`: whoever is in a ledger whose accounts have more than is held for it may come too late.
 
 What an accepted run of the program says is taken here as `Pays`; that the emitted program asks for all of it is read off its text and not proved.
@@ -215,6 +218,10 @@ inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg �
       (price : FrozenVenueRights.Price)
       (quoted : c.pay = price.worth c.units) (rich : price.worth debt ≤ lamportsOf [i, x, m, fl, cm, pt]) :
       Pays H Q N vault signed onTime holds Q' d pots root (.share nm k) place c.to c.pay
+  | partition (i m fl pt nf to : Dg) (p : FrozenPartition.Snapshot) (place n : Nat) (here : place = slotOf i)
+      (inst : Opens H Q root (slotOf i) [i, p.vk, m, fl, p.commitment, pt]) (keyed : Keyed m) (holder : holds p.vk)
+      (proof : p.Proved i vault root to nf n) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share Dg.zero nf) place to n
   | pot (P : Pot) (mem : P ∈ pots) (i : Within) (place : Nat) (here : place = slotOf P.key) (to : Dg) (n : Nat) (pays : P.Pays Q' d i n) (some_ : 0 < n) : Pays H Q N vault signed onTime holds Q' d pots root (.pot P.key i) place to n
 
 namespace PublicRight
@@ -402,6 +409,8 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
     | share i x m fl cm pt nm st k _ us q R _ here _ inst keyed holder nested opens shows_ some_ fits =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | right i x m fl cm pt nm k _ here inst keyed holder c used retired debt counts owner price quoted rich =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
+    | partition i m fl pt nf _ p _ _ here inst keyed holder proof =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | pot P mP i _ here _ _ pays some_ =>
       replace here : place = slotOf P.key := here
