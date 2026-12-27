@@ -1402,3 +1402,35 @@ fn a_holder_has_a_next() {
     assert!(now > 4 * 1_024);
     assert_eq!((plan_shared(1, &[], 5), plan_shared(1, &[70], 5), plan_shared(1, &[0], 5)), (70, 71, 70));
 }
+
+/// A transaction's digest is of its accounts and exits. What the other accounts gain and the fee are in no leg's claim: only that all of it sums to nothing. So a proof of a payout that names its
+/// transaction ([`closing::Place`]) says who is in it, and not that they are paid, unless they sign for their own gain, or it is an exit.
+#[test]
+fn a_leg_names_who_is_beside_it_and_not_what_they_gain() {
+    let mut from = Batch::new(INST, &ledger());
+    from.deposit(r(1), 1_000).unwrap();
+    let from = from.ledger().clone();
+    let leg = |key, commitment, n, auth| StepLeg { key, commitment, moves: Moves::lamports(n), auth };
+    let after = |gets, fee| {
+        let mut b = Batch::new(INST, &from);
+        let legs = vec![leg(r(1), r(101), -100, Auth::Claimed), leg(r(2), r(102), gets, Auth::Claimed)];
+        b.transaction(&Transaction { salt: r(70), legs, fee, ..Transaction::default() }).unwrap();
+        (program_takes(&b), b.claims()[0].digest(&INST), b.ledger().fees - from.fees)
+    };
+    let paid = after(100, 0);
+    assert!(paid.0 && paid.1.is_some());
+    assert_eq!(after(0, 100), (true, paid.1, 100));
+    assert!(!after(0, 0).0);
+    // Nor does who pays sign what state the other goes to. Where that matters it has to be in the salt, and whoever takes the other's leg has to open it.
+    let signature = {
+        let b = Batch::new(INST, &from);
+        let tx = tx_of(&r(71), &[], [r(1), r(2)].into_iter());
+        keys(0).sign(0, &b.leg_digest(&tx, &r(1), &r(101), &Moves::lamports(-100)).unwrap()).unwrap()
+    };
+    for state in [r(102), r(103)] {
+        let mut b = Batch::new(INST, &from);
+        let legs = vec![leg(r(1), r(101), -100, Auth::Signed(signature.clone())), leg(r(2), state, 100, Auth::Claimed)];
+        b.transaction(&Transaction { salt: r(71), legs, ..Transaction::default() }).unwrap();
+        assert!(program_takes(&b));
+    }
+}
