@@ -5,6 +5,9 @@
 //! Π_GBF2 decider. Neither a bare table nor a bare SSQBDEC1 receipt proves
 //! that a ledger ran.
 
+#[path = "mosaic.rs"]
+pub mod mosaic;
+
 use super::super::{
     FUEL, ProvingTape, Root, StepError, chain, flows,
     claims::Claim,
