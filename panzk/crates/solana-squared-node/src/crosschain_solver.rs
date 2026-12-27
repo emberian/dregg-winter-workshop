@@ -3,6 +3,7 @@
 //! publisher, the solver and the owner of the note have separate keys.
 
 pub mod admission;
+pub mod sweep;
 
 type Word = [u8; 32];
 type Address = [u8; 20];

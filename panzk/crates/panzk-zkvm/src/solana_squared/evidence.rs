@@ -839,7 +839,9 @@ fn move_of(msg: &ParsedSolanaMessage<'_>, ix: usize) -> Result<Option<Move>, Str
             Some(Move::Exit { src: at(0)?, exit: Exit::pay(rest[8..].try_into().expect("32 bytes"), le_u64(&rest[..8])) })
         }
         // A call above, by the account that pays its lamports.
-        (BRIDGE_PROGRAM, [2, rest @ ..]) if rest.len() > 40 && le_u64(&rest[..8]) != 0 && Call::read(&rest[40..]).is_some() => {
+        (BRIDGE_PROGRAM, [2, rest @ ..]) if rest.len() > 40 && le_u64(&rest[..8]) != 0 && Call::read_trampoline(&rest[40..]).is_some_and(|c| {
+            c.sweep.is_none() || c.accounts().next().is_some_and(|(k, _)| k[..] == rest[8..40])
+        }) => {
             let (src, recipient) = (at(0)?, rest[8..40].try_into().expect("32 bytes"));
             Some(Move::Exit { src, exit: Exit { recipient, amount: le_u64(&rest[..8]), kind: CALL, data: call_digest(&src, &rest[40..]) } })
         }
@@ -929,7 +931,7 @@ pub fn deposit_data(amount: u64, to: &Key) -> Vec<u8> {
     [&[0][..], &amount.to_le_bytes(), to].concat()
 }
 
-/// Data of the bridge's call above: `amount` lamports for `recipient`, then the instruction `call` ([`Call::read`]) made for the account that asks.
+/// Data of the bridge's call above: `amount` lamports for `recipient`, then the instruction `call` ([`Call::read_trampoline`]) made for the account that asks.
 pub fn call_data(amount: u64, recipient: &Address, call: &[u8]) -> Vec<u8> {
     [&[2][..], &amount.to_le_bytes(), recipient, call].concat()
 }
