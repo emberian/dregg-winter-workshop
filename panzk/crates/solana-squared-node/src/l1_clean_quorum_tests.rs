@@ -49,7 +49,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         .zip(&made.committee)
         .map(|(i, c)| NextKey::sign(&load_ed25519_signing_key(RoleConfig::load(c).unwrap().secret_key_file.unwrap()).unwrap(), &env.instance, 1, i, &committees[1].members[i as usize].0))
         .collect();
-    let hexed = |k: &NextKey| hex::encode(k.to_bytes());
+    let hexed = |k: &NextKey| k.to_bytes().into();
 
     let circuit = handover_circuit(rotation.commitment());
     let p = m.custody.as_mut().unwrap();
@@ -63,7 +63,7 @@ fn the_seats_hand_the_vault_to_their_next_keys() {
         assert_eq!((before.batch, before.epoch, before.committee), (seq, epoch as u64, [root, next][epoch]));
         l.enqueue(Kind::Deposit, [0x71; 32], 1_500_000, None, &[], None).unwrap();
         let entry = l.inbox_record(seq).unwrap().wire().to_entry().unwrap();
-        let public = PublicPart { slot: seq + 1, inbox: seq, deposits: vec![hex::encode(entry.to_bytes())], prices: [1, 1, 1000], rotation: (seq == 1).then_some(rotation), step_keys: if seq == 0 { words.iter().map(hexed).collect() } else { vec![] }, ..PublicPart::default() };
+        let public = PublicPart { slot: seq + 1, inbox: seq, deposits: vec![entry.to_bytes().into()], prices: [1, 1, 1000], rotation: (seq == 1).then_some(rotation), step_keys: if seq == 0 { words.iter().map(hexed).collect() } else { vec![] }, ..PublicPart::default() };
         // Whom it hands over to is what the state says, and a batch that names somebody else, or nobody, is none.
         assert_eq!(state.seats.rotation(&env, seq).unwrap(), public.rotation);
         for other in [None, Some(Rotation { committee: root, ..rotation }), Some(Rotation { epoch_key_hash: [1; 32], ..rotation })] {

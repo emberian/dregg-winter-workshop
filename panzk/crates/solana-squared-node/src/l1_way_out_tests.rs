@@ -53,7 +53,7 @@ fn each_owner_has_theirs_out_of_a_frozen_proof_vault() {
     let mut env = Env::new(m, None, &made.keys_dir).unwrap();
     let genesis = DeskState::genesis(&env, m).unwrap();
     let s = l.observe_vault().unwrap();
-    let entries = s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect();
+    let entries = s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect();
     let public = PublicPart { slot: 1, inbox: s.inbox, deposits: entries, prices: [1, 1, 1_000], ..PublicPart::default() };
     let a = assemble(&mut env, &genesis, &public, &[], false).unwrap();
     let frame = a.root_public_frame(&l, None).unwrap();

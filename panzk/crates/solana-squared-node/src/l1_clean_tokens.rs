@@ -30,7 +30,7 @@ fn next(env: &mut Env, l: &InMemoryLiteSvmL1, pre: &DeskState, slot: u64, bend: 
     let s = l.observe_vault().unwrap();
     let mut entries: Vec<_> = s.pending_deposits.iter().map(|d| d.to_entry().unwrap()).collect();
     entries.iter_mut().for_each(bend);
-    let public = PublicPart { slot, inbox: s.inbox, deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(), prices: [1, 1, 1_000], ..PublicPart::default() };
+    let public = PublicPart { slot, inbox: s.inbox, deposits: entries.iter().map(|e| e.to_bytes().into()).collect(), prices: [1, 1, 1_000], ..PublicPart::default() };
     assemble(env, pre, &public, &[], false).unwrap()
 }
 

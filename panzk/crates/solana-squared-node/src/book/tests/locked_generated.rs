@@ -96,7 +96,7 @@ impl Street {
 
     fn public(&self, entries: Vec<Entry>, items: Vec<PublicItem>) -> PublicPart {
         PublicPart {
-            slot: self.state.tip.slot + 1, inbox: self.state.ledger.inbox, deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
+            slot: self.state.tip.slot + 1, inbox: self.state.ledger.inbox, deposits: entries.iter().map(|e| e.to_bytes().into()).collect(),
             items, prices: [1, 1, 1_000], ..PublicPart::default()
         }
     }
@@ -439,7 +439,7 @@ impl Locked {
         let mut p = s.public(self.entries.clone(), open.chain((0..shut.len() as u32).map(|j| envelope(j).into())).collect());
         p.prices = [1, 0, 1_000];
         p.open_tickets = (0..shut.len() as u32).map(|j| tickets::number((0, j))).collect();
-        p.opened_ggm_hex = shut.iter().map(|i| hex::encode(serde_json::to_vec(&i.action).unwrap())).collect();
+        p.opened_ggm_hex = shut.iter().map(|i| serde_json::to_vec(&i.action).unwrap().into()).collect();
         p
     }
 

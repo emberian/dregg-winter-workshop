@@ -98,7 +98,7 @@ fn frozen_note_from_surviving_zoda_stripes() {
             let deposits = before
                 .pending_deposits
                 .iter()
-                .map(|d| hex::encode(d.to_entry().unwrap().to_bytes()))
+                .map(|d| d.to_entry().unwrap().to_bytes().into())
                 .collect();
             let items = if seq == 0 {
                 vec![]

@@ -221,9 +221,10 @@ const _: () = assert!(crate::book::MOST_ITEMS < MOST_PUBLIC);
 
 #[test]
 fn a_batch_that_opens_something_is_no_larger_than_its_members_read() {
-    let of = |bytes: usize| PublicPart { keys: vec!["a".repeat(bytes)], flow_items: vec![0, 1], open_tickets: vec![7], ..PublicPart::default() };
+    let of = |bytes: usize| PublicPart { keys: vec![vec![0xaa; bytes].into()], flow_items: vec![0, 1], open_tickets: vec![7], ..PublicPart::default() };
     let beside = of(0).to_bytes().len();
-    for (bytes, opens) in [(0, true), (MOST_PUBLIC - beside, true), (MOST_PUBLIC - beside + 1, false), (MOST_PUBLIC + 1, false)] {
+    let limit = (MOST_PUBLIC - beside) / 2;
+    for (bytes, opens) in [(0, true), (limit, true), (limit + 1, false), (MOST_PUBLIC / 2 + 1, false)] {
         let mut p = of(bytes);
         shut_if_too_large(&mut p);
         assert_eq!((p.sealed(), p.keys[0].len()), (opens, bytes));
@@ -290,7 +291,7 @@ pub(crate) fn check_opened_part(
     let t = tickets.filter(|_| !of.envelopes.is_empty());
     for ((e, by), says) in of.envelopes.iter().zip(openings).zip(&p.opened_ggm_hex) {
         let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not what opens an envelope")?;
-        if hex::encode(t.ok_or("envelopes in a network without tickets")?.open(e, &by)?.unwrap_or_default()) != says.to_ascii_lowercase() {
+        if t.ok_or("envelopes in a network without tickets")?.open(e, &by)?.as_deref().unwrap_or_default() != says.strict().ok_or("invalid opened envelope hex")? {
             return Err(format!("the envelope of ticket {} holds something else", e.ticket_j));
         }
     }

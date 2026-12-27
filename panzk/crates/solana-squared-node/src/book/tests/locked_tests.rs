@@ -86,7 +86,7 @@ fn a_sealed_trade_that_l1_cannot_be_shown_is_void() {
     let a = s.locked(&public, &[blind]);
     assert_eq!(shown(&s, &a), Ok(()), "under slot encryption");
     assert_eq!((a.ran, a.batch.claims().len()), (vec![false], 1), "it pays its fee and does nothing");
-    let ticketed = PublicPart { open_tickets: vec![0], opened_ggm_hex: vec![hex::encode(serde_json::to_vec(&trade).unwrap())], ..public };
+    let ticketed = PublicPart { open_tickets: vec![0], opened_ggm_hex: vec![serde_json::to_vec(&trade).unwrap().into()], ..public };
     let a = s.locked(&ticketed, &[]);
     assert_eq!(shown(&s, &a), Ok(()), "under a ticket");
     assert!(a.batch.claims().is_empty());
@@ -115,7 +115,7 @@ fn a_sealed_payment_that_a_node_cannot_judge_makes_no_other_batch() {
     let opened = |a: &MempoolAction| {
         let envelope = SingleUseTicketEnvelope { epoch: 1, slab_id: 0, ticket_j: 0, blind_token: None, ciphertext: vec![42; 32], owned: None }.to_bytes();
         let item = MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(envelope), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None };
-        PublicPart { open_tickets: vec![0], opened_ggm_hex: vec![hex::encode(serde_json::to_vec(a).unwrap())], ..s.public(vec![item]) }
+        PublicPart { open_tickets: vec![0], opened_ggm_hex: vec![serde_json::to_vec(a).unwrap().into()], ..s.public(vec![item]) }
     };
     let (pays, other) = (opened(&pays), opened(&s.buys(s.account(1))));
     // Nobody lacks anything: it pays nobody, for every node alike.
@@ -209,7 +209,7 @@ fn turn_sys_runs_a_public_ticket_trade_before_clearing() {
     };
     let mut public = s.public(vec![duplicate, item]);
     public.open_tickets.push(tickets::number((2, 5)));
-    public.opened_ggm_hex.push(hex::encode(opened));
+    public.opened_ggm_hex.push(opened.into());
     let public = PublicPart::from_bytes(&public.to_bytes()).unwrap();
     let a = s.locked(&public, &[]);
     let [Err(_), Ok(receipt)] = a.results.as_slice() else { panic!("{:?}", a.results) };

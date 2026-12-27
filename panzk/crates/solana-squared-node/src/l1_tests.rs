@@ -1010,7 +1010,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
     let batch = |env: &mut Env, l: &InMemoryLiteSvmL1, state: &DeskState| {
         let s = l.observe_vault().unwrap();
-        let deposits = s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect();
+        let deposits = s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect();
         let public = PublicPart { slot: s.slot_at(s.slot).unwrap(), inbox: s.inbox, deposits, items: vec![], prices: [1, 1, 1_000], ..PublicPart::default() };
         let a = assemble(env, state, &public, &[], false).unwrap();
         assert_eq!(a.deposits.len(), s.pending_deposits.len());
@@ -1156,7 +1156,7 @@ fn accounts_and_private_notes_settle_by_proofs() {
         let public = PublicPart {
             slot: s.slot_at(s.slot).unwrap(),
             inbox: s.inbox,
-            deposits: s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect(),
+            deposits: s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect(),
             items: actions.into_iter().map(Into::into).collect(),
             prices: [1, 1, 1_000],
             ..PublicPart::default()
@@ -2300,7 +2300,7 @@ fn many_producers_open_both_proof_vaults() {
             let record = l.inbox_record(0).unwrap();
             let chain = record.chain;
             let deposit = record.wire().to_entry().unwrap();
-            let public = PublicPart { slot: 1, inbox: 0, deposits: vec![hex::encode(deposit.to_bytes())], prices: [1, 1, 1_000], ..PublicPart::default() };
+            let public = PublicPart { slot: 1, inbox: 0, deposits: vec![deposit.to_bytes().into()], prices: [1, 1, 1_000], ..PublicPart::default() };
             let mut env = Env::new(&made.manifest, None, &made.keys_dir).unwrap();
             let pre = DeskState::genesis(&env, &made.manifest).unwrap();
             let mut batch = assemble(&mut env, &pre, &public, &[], false).unwrap();
@@ -2425,7 +2425,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         let public = PublicPart {
             slot: s.slot_at(s.slot).unwrap(),
             inbox: s.inbox,
-            deposits: s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect(),
+            deposits: s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect(),
             items: actions.into_iter().map(Into::into).collect(),
             prices,
             ..PublicPart::default()

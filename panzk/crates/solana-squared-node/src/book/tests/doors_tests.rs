@@ -241,7 +241,7 @@ fn a_step_through_a_door_stays_good_when_the_issuer_speaks_after_it() {
     let s = n.t.state.clone();
     let public = |items: Vec<&MempoolAction>, sealed: &[&MempoolAction]| PublicPart {
         slot: s.tip.slot + 1, inbox: s.ledger.inbox, prices: [1, 1, 1_000], items: items.into_iter().cloned().map(Into::into).collect(),
-        open_tickets: sealed.iter().map(|_| 0).collect(), opened_ggm_hex: sealed.iter().map(|a| hex::encode(serde_json::to_vec(a).unwrap())).collect(), ..PublicPart::default()
+        open_tickets: sealed.iter().map(|_| 0).collect(), opened_ggm_hex: sealed.iter().map(|a| serde_json::to_vec(a).unwrap().into()).collect(), ..PublicPart::default()
     };
     // By itself; with the word under a ticket after it; and with the word in the open between it and something else.
     let other = MempoolAction::CreateAccount { vk: vk_of(&VkDesc::Signer(g.payer.verifying_key().to_bytes())), commitment: PLAIN, number: 1, signer_pubkey_hex: None };

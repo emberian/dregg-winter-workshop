@@ -87,11 +87,11 @@ fn a_table_of_stakes_is_what_the_public_part_says() {
     let action = writes(&mut book.clone(), 2, table(2));
     let items = vec![PublicItem::from(action)];
     let said = t.sequencer.tables_in(&items);
-    assert_eq!(said, [(2, hex::encode(table(2).to_bytes()))]);
+    assert_eq!(said, [(2, table(2).to_bytes().into())]);
     let slot = t.state.tip.slot + 1;
     let public = |tables| PublicPart { slot, inbox: t.state.ledger.inbox, items: items.clone(), prices: [1, 1, 1_000], tables, ..PublicPart::default() };
-    let other = vec![(2, hex::encode(table(3).to_bytes()))];
-    let bad = vec![(2, "00".into())];
+    let other = vec![(2, table(3).to_bytes().into())];
+    let bad = vec![(2, vec![0].into())];
     let mut headers = vec![];
     for (tables, stakers, taken) in [(said.clone(), true, true), (vec![], true, false), (other, true, false), (bad, true, false), (said, false, false)] {
         for env in [&mut t.sequencer, &mut t.member] {

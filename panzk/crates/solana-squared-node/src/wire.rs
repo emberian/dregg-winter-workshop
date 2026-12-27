@@ -3057,8 +3057,181 @@ pub struct PreconfReceipt {
     pub operator_signature_hex: Option<String>,
 }
 
-/// A shared binary field. The JSON API keeps its original hex string,
-/// including for old peers. The framed peer path reads the bytes directly.
+/// Binary fields in a public part or proof. Clones share the allocation.
+/// Fresh JSON is lowercase hex. Equality retains legacy JSON spelling,
+/// just as it did when these fields were strings. Binary serde carries
+/// only the bytes. Forward signed JSON through the lossless frame codec.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct HexBytes(Arc<[u8]>, Option<Arc<str>>);
+
+impl HexBytes {
+    // Some historical consumers used hex::decode without trimming.
+    pub(crate) fn strict(&self) -> Option<&[u8]> {
+        if self.1.as_ref().is_some_and(|s| s.len() != 2 * self.len()) {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    // Other public fields were read through unhex, which trims first.
+    pub(crate) fn trimmed(&self) -> Result<&[u8], String> {
+        if self.1.as_ref().is_some_and(|s| s.trim().len() != 2 * self.len()) {
+            Err("invalid hexadecimal public field".into())
+        } else {
+            Ok(self)
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Arc<[u8]> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl std::ops::Deref for HexBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for HexBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into(), None)
+    }
+}
+
+impl From<&[u8]> for HexBytes {
+    fn from(bytes: &[u8]) -> Self {
+        Self(bytes.into(), None)
+    }
+}
+
+// serde_json's collect_str forwards fragments to its writer, including
+// when the writer counts bytes or absorbs them into a transcript.
+struct LowerHex<'a>(&'a [u8]);
+
+impl std::fmt::Display for LowerHex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut buf = [0; 4096];
+        for chunk in self.0.chunks(buf.len() / 2) {
+            let out = &mut buf[..2 * chunk.len()];
+            hex::encode_to_slice(chunk, out).expect("two digits per byte");
+            f.write_str(std::str::from_utf8(out).expect("ASCII hex"))?;
+        }
+        Ok(())
+    }
+}
+
+fn serialize_bytes<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    if s.is_human_readable() {
+        s.collect_str(&LowerHex(bytes))
+    } else {
+        s.serialize_bytes(bytes)
+    }
+}
+
+impl Serialize for HexBytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Legacy JSON accepted mixed case. Its spelling participates in a
+        // lock even after openings are removed. Only noncanonical inputs
+        // keep a spelling, and clones share that allocation too.
+        if s.is_human_readable() && let Some(original) = &self.1 {
+            return s.serialize_str(original);
+        }
+        serialize_bytes(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for HexBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::read(d, false)
+    }
+}
+
+impl HexBytes {
+    fn read<'de, D: serde::Deserializer<'de>>(d: D, word: bool) -> Result<Self, D::Error> {
+        struct Read(bool);
+        impl serde::de::Visitor<'_> for Read {
+            type Value = HexBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a hex string")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<HexBytes, E> {
+                let digits = s.trim();
+                if digits.len() % 2 != 0 {
+                    if self.0 {
+                        return Ok(HexBytes(Arc::default(), Some(s.into())));
+                    }
+                    return Err(E::custom(hex::FromHexError::OddLength));
+                }
+                let mut bytes = Arc::<[u8]>::from_iter(std::iter::repeat_n(0, digits.len() / 2));
+                let out = Arc::get_mut(&mut bytes).expect("fresh bytes");
+                // The common case is canonical lowercase. Decode and
+                // check that spelling together. Keep the original spelling
+                // on the slow path only, after validating every digit.
+                const DIGIT: [u8; 256] = {
+                    let mut table = [0xff; 256];
+                    let mut n = 0;
+                    while n < 16 {
+                        table[b"0123456789abcdef"[n] as usize] = n as u8;
+                        n += 1;
+                    }
+                    table
+                };
+                let mut seen = 0;
+                for (byte, &[a, b]) in out.iter_mut().zip(digits.as_bytes().as_chunks::<2>().0) {
+                    let (hi, lo) = (DIGIT[a as usize], DIGIT[b as usize]);
+                    seen |= hi | lo;
+                    *byte = (hi << 4) | lo;
+                }
+                let original = if seen == 0xff || digits.len() != s.len() {
+                    if let Err(err) = hex::decode_to_slice(digits, out) {
+                        if self.0 {
+                            return Ok(HexBytes(Arc::default(), Some(s.into())));
+                        }
+                        return Err(E::custom(err));
+                    }
+                    Some(Arc::from(s))
+                } else {
+                    None
+                };
+                Ok(HexBytes(bytes, original))
+            }
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<HexBytes, E> {
+                Ok(bytes.into())
+            }
+        }
+        if d.is_human_readable() { d.deserialize_str(Read(word)) } else { d.deserialize_bytes(Read(word)) }
+    }
+}
+
+// Public parts used to parse strings before validating them in each
+// consumer. Keep even invalid spellings for the lock and replay. In
+// particular, ignored seat updates still occupy their place in the cap.
+struct Word(HexBytes);
+
+impl<'de> Deserialize<'de> for Word {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        HexBytes::read(d, true).map(Self)
+    }
+}
+
+pub(crate) fn legacy_words<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<HexBytes>, D::Error> {
+    Ok(Vec::<Word>::deserialize(d)?.into_iter().map(|w| w.0).collect())
+}
+
+pub(crate) fn legacy_tables<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(u64, HexBytes)>, D::Error> {
+    Ok(Vec::<(u64, Word)>::deserialize(d)?.into_iter().map(|(e, w)| (e, w.0)).collect())
+}
+
+pub(crate) fn legacy_payment<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<HexBytes>, D::Error> {
+    Ok(Option::<Word>::deserialize(d)?.map(|w| w.0))
+}
+
+/// A shared binary field. The HTTP and old peer APIs encode its bytes
+/// as lowercase hex. The framed peer path reads the bytes directly.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PayloadBytes(Arc<Vec<u8>>);
 
@@ -3080,14 +3253,26 @@ impl From<Vec<u8>> for PayloadBytes {
 
 impl Serialize for PayloadBytes {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&hex::encode(self.as_slice()))
+        serialize_bytes(self.as_slice(), s)
     }
 }
 
 impl<'de> Deserialize<'de> for PayloadBytes {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let value = std::borrow::Cow::<'de, str>::deserialize(d)?;
-        hex::decode(value.as_bytes()).map(Self::from).map_err(serde::de::Error::custom)
+        struct Read;
+        impl serde::de::Visitor<'_> for Read {
+            type Value = PayloadBytes;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a hex string")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<PayloadBytes, E> {
+                hex::decode(s).map(Into::into).map_err(E::custom)
+            }
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<PayloadBytes, E> {
+                Ok(bytes.to_vec().into())
+            }
+        }
+        if d.is_human_readable() { d.deserialize_str(Read) } else { d.deserialize_bytes(Read) }
     }
 }
 
@@ -3238,7 +3423,7 @@ pub enum WireMsg {
     FlowPaidIs {
         seq: u64,
         batch_root_hex: String,
-        paid_hex: String,
+        paid_hex: HexBytes,
     },
     BatchBody {
         body: BodyWire,

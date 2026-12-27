@@ -11,7 +11,8 @@ pub struct PublicPart {
     #[serde(default)]
     pub inbox: u64,
     /// L1's next entries, each [`Entry::to_bytes`] in hex.
-    pub deposits: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub deposits: Vec<HexBytes>,
     pub items: Vec<PublicItem>,
     /// Prices of a byte, a bit and the margin, by which blind orders pay.
     pub prices: [u64; 3],
@@ -21,18 +22,22 @@ pub struct PublicPart {
     pub rotation: Option<crate::l1::clean::Rotation>,
     /// Members' keys of the epoch that comes, and of this one from who was late: [`encode_registration`](crate::wire::encode_registration) in hex.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub keys: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub keys: Vec<HexBytes>,
     /// Seats that go to somebody else: [`Gift`] in hex.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub seats: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub seats: Vec<HexBytes>,
     /// Members' words of their keys of the slabs of tickets that are to be next ([`SlabKeys`] in hex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slabs: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub slabs: Vec<HexBytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_window: Option<crate::slots::windows::Plan>,
     /// Members' words of their one-time keys for the vault's next epoch ([`NextKey`] in hex).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub step_keys: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub step_keys: Vec<HexBytes>,
     /// The slab that the maker of this batch gives tickets of, and how far it has come in it: by this the members make the next one in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tickets_given: Option<(u32, u32)>,
@@ -46,7 +51,8 @@ pub struct PublicPart {
     /// The tables of stakes that its actions write in the instance's book, each with its epoch (`Weights` in hex). Who votes for the batch compares them with L1 first: once
     /// it is locked everybody takes them from here, or two nodes that see L1 at two moments would make two batches of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tables: Vec<(u64, String)>,
+    #[serde(deserialize_with = "crate::wire::legacy_tables")]
+    pub tables: Vec<(u64, HexBytes)>,
     /// The items that are orders of the flow curve and are summed, ascending: two or more, or none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flow_items: Vec<u32>,
@@ -55,17 +61,20 @@ pub struct PublicPart {
     pub open_tickets: Vec<u64>,
     /// The members' shares of the sum of those orders (`FlowBatchShare::to_bytes` in hex), given once the batch with all that is above was locked ([`Self::inputs`], [`Self::locked`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub flow_shares_hex: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub flow_shares_hex: Vec<HexBytes>,
     /// Quorum-certified zero-depth-leak clamped price-only clearing (`ZeroLeakClearingCert::to_bytes` in hex), replacing `flow_shares_hex` in dark clearing mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_clearing_hex: Option<String>,
     /// How the orders of the flow curve that clear in this batch are paid ([`FlowPaid::to_bytes`] in hex): two notes each, and the proof. Who makes the batch makes it, from the orders'
     /// capabilities; everybody else checks it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flow_paid_hex: Option<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_payment")]
+    pub flow_paid_hex: Option<HexBytes>,
     /// What the envelopes of those tickets hold (`SealedPayload::to_bytes` in hex), in their order; nothing for one that holds nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub opened_ggm_hex: Vec<String>,
+    #[serde(deserialize_with = "crate::wire::legacy_words")]
+    pub opened_ggm_hex: Vec<HexBytes>,
 }
 
 #[cfg(test)]
@@ -79,21 +88,21 @@ thread_local! {
 pub(crate) struct PublicView<'a, Items> {
     slot: u64,
     inbox: u64,
-    deposits: &'a [String],
+    deposits: &'a [HexBytes],
     items: Items,
     prices: [u64; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
     rotation: Option<crate::l1::clean::Rotation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    keys: &'a Vec<String>,
+    keys: &'a Vec<HexBytes>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    seats: &'a Vec<String>,
+    seats: &'a Vec<HexBytes>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    slabs: &'a Vec<String>,
+    slabs: &'a Vec<HexBytes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slot_window: &'a Option<crate::slots::windows::Plan>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    step_keys: &'a Vec<String>,
+    step_keys: &'a Vec<HexBytes>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tickets_given: Option<(u32, u32)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,19 +110,19 @@ pub(crate) struct PublicView<'a, Items> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     silent_words: &'a Vec<(u32, String)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    tables: &'a Vec<(u64, String)>,
+    tables: &'a Vec<(u64, HexBytes)>,
     #[serde(skip_serializing_if = "<[u32]>::is_empty")]
     pub(super) flow_items: &'a [u32],
     #[serde(skip_serializing_if = "Vec::is_empty")]
     open_tickets: &'a Vec<u64>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    pub(crate) flow_shares_hex: &'a [String],
+    #[serde(skip_serializing_if = "<[HexBytes]>::is_empty")]
+    pub(crate) flow_shares_hex: &'a [HexBytes],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) flow_clearing_hex: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) flow_paid_hex: Option<&'a str>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    opened_ggm_hex: &'a [String],
+    pub(crate) flow_paid_hex: Option<&'a HexBytes>,
+    #[serde(skip_serializing_if = "<[HexBytes]>::is_empty")]
+    opened_ggm_hex: &'a [HexBytes],
 }
 
 impl<Items: Serialize> PublicView<'_, Items> {
@@ -193,7 +202,7 @@ impl PublicPart {
         } = self;
         PublicView {
             slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, slot_window, step_keys,
-            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, silent_words, tables, flow_items, open_tickets, flow_shares_hex, flow_clearing_hex: flow_clearing_hex.as_deref(), flow_paid_hex: flow_paid_hex.as_ref(), opened_ggm_hex,
         }
     }
 
@@ -203,11 +212,11 @@ impl PublicPart {
     }
 
     pub fn entries(&self) -> Result<Vec<Entry>, String> {
-        self.deposits.iter().map(|d| Entry::from_bytes(&unhex("an entry", d)?).ok_or("an entry cut short".into())).collect()
+        self.deposits.iter().map(|d| Entry::from_bytes(d.trimmed()?).ok_or("an entry cut short".into())).collect()
     }
 
     pub fn tables(&self) -> Result<BTreeMap<u64, Weights>, String> {
-        self.tables.iter().map(|(e, t)| Ok((*e, Weights::from_bytes(&unhex("a table of stakes", t)?).ok_or("not a table of stakes")?))).collect()
+        self.tables.iter().map(|(e, t)| Ok((*e, Weights::from_bytes(t.trimmed()?).ok_or("not a table of stakes")?))).collect()
     }
 
     pub(super) fn prices(&self) -> Prices {

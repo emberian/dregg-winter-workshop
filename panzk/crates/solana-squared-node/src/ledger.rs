@@ -557,7 +557,7 @@ impl Operator {
         // What this proof has taken in goes no further.
         let count = all.len();
         let handed: Vec<Act> = all.into_iter().map(Act::taken_in).collect();
-        let proof_hex = hex::encode(span.to_bytes());
+        let proof_hex = crate::wire::HexBytes::from(span.to_bytes());
         let proved = begun.elapsed();
 
         // Who is in the transaction above: whoever joins first, then the ledger, then this key's account for the fee. What lands leaves room for nobody else.

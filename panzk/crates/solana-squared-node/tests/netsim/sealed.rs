@@ -599,8 +599,8 @@ fn the_lock_opens_a_batch_for_whoever_shows_it_and_nothing_does_before() {
     for (bad, why) in [
         (part(slot, vec![bare(&buy)], 1, vec![]), "a sum of one order"),
         (part(slot, vec![bare(&buy), bare(&buy)], 2, vec![]), "one order twice"),
-        (PublicPart { flow_shares_hex: vec!["00".into()], ..public.clone() }, "a sum that is open before the lock"),
-        (PublicPart { opened_ggm_hex: vec!["00".into()], ..public.clone() }, "an envelope that is open before the lock"),
+        (PublicPart { flow_shares_hex: vec![vec![0x00].into()], ..public.clone() }, "a sum that is open before the lock"),
+        (PublicPart { opened_ggm_hex: vec![vec![0x00].into()], ..public.clone() }, "an envelope that is open before the lock"),
         (part(slot, vec![bare(&buy), bare(&sell)], 2, vec![ticket.into()]), "a ticket without its envelope"),
     ] {
         assert_eq!(s.prevotes(&before, seq, &bad, true), 0, "{why} was voted for");

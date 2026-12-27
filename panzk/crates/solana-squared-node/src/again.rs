@@ -113,7 +113,7 @@ impl Script {
         // How the orders are paid stays as it came where it does not read: it pays nobody then.
         p.flow_shares_hex = &[];
         p.flow_clearing_hex = None;
-        if let Some(f) = p.flow_paid_hex.and_then(|x| FlowPaid::from_bytes(&hex::decode(x).ok()?)) {
+        if let Some(f) = p.flow_paid_hex.and_then(|x| FlowPaid::from_bytes(x.strict()?)) {
             p.flow_paid_hex = None;
             w.bytes(&f.clear.to_bytes());
             w.opt(f.pool_paid.as_ref(), |w, n| w.u64(*n));

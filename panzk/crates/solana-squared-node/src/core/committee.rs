@@ -2508,7 +2508,7 @@ mod tests {
         let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.committee[0]).unwrap() };
         let mut node = NodeCore::open(&cfg, &m).unwrap();
         let takes = |node: &NodeCore, seq: u64, inbox: u64, amounts: &[u64]| {
-            let entry = |n: &u64| hex::encode(Entry { of: Deposit::value(*n, solana_key(&[7; 32])), brings: vec![] }.to_bytes());
+            let entry = |n: &u64| Entry { of: Deposit::value(*n, solana_key(&[7; 32])), brings: vec![] }.to_bytes().into();
             node.common.queued(seq, inbox, &PublicPart { deposits: amounts.iter().map(entry).collect(), ..PublicPart::default() })
         };
         l1.deposit(5_000_000, &solana_key(&[7; 32]), None).unwrap();

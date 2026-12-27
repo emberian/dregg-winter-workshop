@@ -200,7 +200,7 @@ fn qax_128_unequal_stake_clean_settle_atomic_rotation() {
         let public = PublicPart {
             slot: seq + 1,
             inbox: seq,
-            deposits: vec![hex::encode(entry.to_bytes())],
+            deposits: vec![entry.to_bytes().into()],
             prices: [1, 1, 1000],
             rotation: (seq == 1).then_some(rotation),
             ..PublicPart::default()
@@ -257,7 +257,7 @@ fn qax_128_unequal_stake_clean_settle_atomic_rotation() {
         assert!(batch.certified(committee, &claimed).is_err());
         let mut cut = wire.clone();
         if let SealWire::QAx { qax_cert_hex, .. } = &mut cut {
-            qax_cert_hex.truncate(qax_cert_hex.len() - 2);
+            *qax_cert_hex = qax_cert_hex[..qax_cert_hex.len() - 1].into();
         }
         assert!(batch.certified(committee, &cut).is_err());
         if seq == 0 {

@@ -326,7 +326,7 @@ impl Pair {
         let items: Vec<_> = actions.into_iter().map(Into::into).collect();
         let public = PublicPart {
             slot: self.state.tip.slot + 1, inbox: self.state.ledger.inbox,
-            deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
+            deposits: entries.iter().map(|e| e.to_bytes().into()).collect(),
             prices: [1, 1, 1_000], tables: self.maker.tables_in(&items), items, ..Default::default()
         };
         let a = assemble(&mut self.maker, &self.state, &public, &[], true).unwrap();

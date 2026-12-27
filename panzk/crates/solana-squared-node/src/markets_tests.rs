@@ -127,7 +127,7 @@ impl Net {
         let public = PublicPart {
             slot: self.state.tip.slot + 1,
             inbox: self.state.ledger.inbox,
-            deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
+            deposits: entries.iter().map(|e| e.to_bytes().into()).collect(),
             items: d.items().to_vec(),
             prices: [1, 1, 1_000],
             ..PublicPart::default()

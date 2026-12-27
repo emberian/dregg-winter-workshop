@@ -121,6 +121,7 @@ use crate::slots::slot_fees;
 use crate::below;
 use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
+use crate::wire::HexBytes;
 use crate::wire::{
     AcrossProof, AgentAct, AgentParty, BrainWire, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
     write_bounty_terms, write_contract, read_kernel_bounty_terms, read_kernel_contract, write_kernel_bounty_terms, write_kernel_contract,
@@ -559,7 +560,7 @@ impl Env {
         let shares = public
             .flow_shares_hex
             .iter()
-            .map(|h| FlowBatchShare::from_bytes(&hex::decode(h).ok()?).ok())
+            .map(|h| FlowBatchShare::from_bytes(h.strict()?).ok())
             .collect::<Option<Vec<_>>>()?;
         let seq = shares.first()?.log_seq;
         admitted_flow(self, public).ok()??.open(scope, seq, &shares).ok().map(Arc::new)
@@ -607,7 +608,7 @@ impl Env {
     }
 
     /// The tables of this node's that `items` write in the book, for the public part.
-    pub fn tables_in(&self, items: &[PublicItem]) -> Vec<(u64, String)> {
+    pub fn tables_in(&self, items: &[PublicItem]) -> Vec<(u64, HexBytes)> {
         let legs = items.iter().flat_map(|i| if let MempoolAction::AcrossInstances { legs, .. } = &i.action { &legs[..] } else { &[] });
         let epochs: BTreeSet<u64> = legs
             .filter_map(|l| match l.proof().ok()? {
@@ -615,7 +616,7 @@ impl Env {
                 _ => None,
             })
             .collect();
-        epochs.into_iter().filter_map(|e| Some((e, hex::encode(self.world.tables.get(&e)?.to_bytes())))).collect()
+        epochs.into_iter().filter_map(|e| Some((e, self.world.tables.get(&e)?.to_bytes().into()))).collect()
     }
 
     /// The extra blocks are unreferenced advice. Each adds four arena words.
@@ -1191,10 +1192,10 @@ impl Seats {
     }
 
     /// Take the gifts that batch `seq` brings. One that does not hold is passed over.
-    pub(crate) fn give(&mut self, env: &Env, seq: u64, gifts: &[String]) {
+    pub(crate) fn give(&mut self, env: &Env, seq: u64, gifts: &[HexBytes]) {
         let now = env.shares.epoch_of(seq);
         let cap = self.holders(env, now + 1).len().max(env.members.len()).min(MAX_MEMBERS);
-        for g in gifts.iter().take(cap).filter_map(|g| Gift::from_bytes(&hex::decode(g).ok()?)) {
+        for g in gifts.iter().take(cap).filter_map(|g| Gift::from_bytes(g.strict()?)) {
             if self.gives(env, now, &g) {
                 let mut then = self.holders(env, now + 2);
                 then[g.member as usize] = g.offer.to;
@@ -1205,15 +1206,15 @@ impl Seats {
 
     /// Take what batch `seq` brings: a registration for its own epoch or the next, by a member that has none there. Anything else is passed over, or no batch would follow one that a proposer
     /// put it in.
-    pub(crate) fn take(&mut self, env: &Env, seq: u64, keys: &[String]) {
+    pub(crate) fn take(&mut self, env: &Env, seq: u64, keys: &[HexBytes]) {
         let now = env.shares.epoch_of(seq);
         for k in keys.iter().take(2 * MAX_MEMBERS) {
-            let Some((b, r)) = hex::decode(k).ok().and_then(|b| decode_registration(&b).map(|r| (b, r))) else { continue };
+            let Some(r) = k.strict().and_then(decode_registration) else { continue };
             let (epoch, member) = (r.schedule.epoch, r.schedule.member);
             if epoch == 0 || !(now..=now + 1).contains(&epoch) || self.has(epoch, member) || !env.registers(self, &r) {
                 continue;
             }
-            Arc::make_mut(&mut self.keys).insert((epoch, member), (b.into(), epoch > now));
+            Arc::make_mut(&mut self.keys).insert((epoch, member), (k.shared(), epoch > now));
         }
         // Those of the epoch before stay: a member that was away is shown its last batch.
         let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
@@ -1380,11 +1381,11 @@ impl Seats {
             && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&env.instance, holder))
     }
 
-    pub(crate) fn take_steps(&mut self, env: &Env, seq: u64, words: &[String]) {
+    pub(crate) fn take_steps(&mut self, env: &Env, seq: u64, words: &[HexBytes]) {
         let Some(s) = &env.seated else { return };
         let next = s.shares.epoch_of(seq) + 1;
         let cap = self.members(env, next).len().max(env.members.len()).min(MAX_MEMBERS);
-        for k in words.iter().take(cap).filter_map(|w| NextKey::from_bytes(&hex::decode(w).ok()?)) {
+        for k in words.iter().take(cap).filter_map(|w| NextKey::from_bytes(w.strict()?)) {
             if self.takes_step(env, seq, &k) {
                 self.steps.insert((k.epoch, k.member), k.key);
             }
@@ -1553,12 +1554,12 @@ impl Seats {
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
     /// registered it. One that as many have as open an envelope is made without the others when its epoch runs or begins with the next batch, [`GRACE`] batches after the last of those words at
     /// the earliest: nobody who is away keeps the others from sealing, and whoever is up has had the time.
-    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, String)])>, used: &[u64]) {
+    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[HexBytes], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, String)])>, used: &[u64]) {
         for w in words.iter().take(2 * MAX_MEMBERS) {
-            let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
+            let Some(k) = w.strict().and_then(SlabKeys::from_bytes) else { continue };
             if self.takes_slab(env, seq, &k) {
                 let slab = Arc::make_mut(&mut self.slabs).entry(k.slab).or_insert_with(|| Arc::new(Slab { epoch: k.epoch, ..Slab::default() }));
-                Arc::make_mut(slab).words.insert(k.member, b);
+                Arc::make_mut(slab).words.insert(k.member, w.to_vec());
                 self.made = self.made.max(k.slab + 1);
             }
         }
@@ -5062,13 +5063,13 @@ impl Draft {
             .transpose()?;
         let paid = match &public.flow_paid_hex {
             _ if !notes.key.on_l1() => match (by_rule, &public.flow_paid_hex) {
-                (Some(paid), Some(h)) if unhex("flow_paid_hex", h)? == paid.to_bytes() => paid,
+                (Some(paid), Some(h)) if h.trimmed()? == paid.to_bytes() => paid,
                 (Some(paid), None) if prove => paid,
                 (None, None) => return Ok(None),
                 (Some(_), None) => return Err("a batch that opens a sum and does not say what it cleared at".into()),
                 (_, Some(_)) => return Err("a clearing that is not what the sums and the venue make it".into()),
             },
-            Some(h) => FlowPaid::from_bytes(&unhex("flow_paid_hex", h)?).ok_or("not how orders are paid")?,
+            Some(h) => FlowPaid::from_bytes(h.trimmed()?).ok_or("not how orders are paid")?,
             None if prove => {
                 let mut kept_caps = Vec::new();
                 for &i in of {
@@ -6188,9 +6189,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         // A refused fee must also refuse the payload. Consume the receipt
         // once, even on local replay of a malformed public part.
         let Some(Some(i)) = receipt_at.remove(j) else { continue };
-        let r = match unhex("opened_ggm_hex", holds)? {
+        let r = match holds.trimmed()? {
             b if b.is_empty() => Err("the envelope holds nothing".to_string()),
-            b => d.run_opened_ggm_bytes(env, &b, None),
+            b => d.run_opened_ggm_bytes(env, b, None),
         };
         // Whoever sent it is told, where it came with the batch's items.
         if let Some(told) = d.results.get_mut(i) {

@@ -241,11 +241,11 @@ fn continuous_1024_tibe_sealed_batches_one_seat_offline() {
     let mut env = Env::new(&manifest, None, dir.path()).unwrap();
     env.key_set = tibe.key_set() as u64;
     let mut state = DeskState::genesis(&env, &manifest).unwrap();
-    let fund_deposits: Vec<String> = [&alice, &bob, &charlie]
+    let fund_deposits: Vec<_> = [&alice, &bob, &charlie]
         .iter()
         .map(|sk| {
             let k = key_of(&sk.verifying_key().to_bytes());
-            hex::encode(Entry { of: Deposit::value(200 * SOL, wide(&k)), brings: vec![] }.to_bytes())
+            Entry { of: Deposit::value(200 * SOL, wide(&k)), brings: vec![] }.to_bytes().into()
         })
         .collect();
     let fund_pub = PublicPart { slot: state.tip.slot + 1, deposits: fund_deposits, ..PublicPart::default() };

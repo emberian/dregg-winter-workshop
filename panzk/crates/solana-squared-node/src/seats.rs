@@ -319,7 +319,7 @@ mod tests {
         let own = |i: u32| load_ed25519_signing_key(dir.path().join(format!("keys/committee-{i}.ed25519.key"))).unwrap();
         let new = |n: u8| SigningKey::from_bytes(&[n; 32]);
         let offer = |k: &SigningKey, at: &str| Offer::sign(k, &vault, at).unwrap();
-        let hex = |g: &Gift| hex::encode(g.to_bytes());
+        let hex = |g: &Gift| g.to_bytes().into();
         let mut s = Seats::default();
         let good = Gift::sign(&own(2), &vault, 2, 2, offer(&new(9), "https://nine.example"));
         for bad in [

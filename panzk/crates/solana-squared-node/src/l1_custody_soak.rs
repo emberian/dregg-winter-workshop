@@ -338,7 +338,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
             // Publish the actual prefix, including the envelope and both successor names.
             let deposits = (before.consumed..to).map(|i| {
                 let entry = l.inbox_record(i).unwrap().wire().to_entry().unwrap();
-                hex::encode(entry.to_bytes())
+                entry.to_bytes().into()
             }).collect();
             let public = PublicPart {
                 slot: before.batch + 1, inbox: before.consumed, deposits, prices: [1, 1, 1_000],

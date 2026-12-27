@@ -89,7 +89,7 @@ struct Plan {
     owners: Vec<SigningKey>,
     locals: Vec<Local>,
     files: Vec<PathBuf>,
-    registrations: Vec<String>,
+    registrations: Vec<crate::wire::HexBytes>,
 }
 
 impl Plan {
@@ -129,7 +129,7 @@ impl Plan {
             keys.enter(&roster, &secret);
             let tree = SlabJob::new(first, e.into()).run(&roster, i as u32, &secret).unwrap();
             roots.push(tree.root());
-            registrations.push(hex::encode(SlabKeys::sign(&owners[i], &roster, e.into(), i as u32, first.slab.tickets, tree.root()).to_bytes()));
+            registrations.push(SlabKeys::sign(&owners[i], &roster, e.into(), i as u32, first.slab.tickets, tree.root()).to_bytes().into());
             keys.put(tree);
             seeds.push(RoundSeeds::generate(setup.clone(), i as u32, &secret));
             checks.keys.push(s.share_prover(start, count).unwrap().key());
@@ -316,7 +316,7 @@ fn open_account(l: &InMemoryLiteSvmL1, t: &mut Two, seats: &mut [Env], plan: &Pl
     let plaintext = tickets.open(&env, &opening).unwrap().unwrap();
     assert_eq!(plaintext, message);
     let shows = Shows { seal: Some(seal), tickets_hex: vec![hex::encode(opening.to_bytes())] };
-    p.opened_ggm_hex = vec![hex::encode(plaintext)];
+    p.opened_ggm_hex = vec![plaintext.into()];
     inputs::check_opened(&t.member, Some(tickets), &sealers, seq, p, &shows).unwrap();
     let mut short = p.clone();
     short.opened_ggm_hex.clear();
@@ -404,13 +404,13 @@ fn run_network() {
             forced = Some(post_window(&l, &mut seats, 150 + seq as u8));
         }
         let mut p = PublicPart { slot: seq+1, inbox: h.consumed, prices: [1,1,1000], ..PublicPart::default() };
-        if seq == 0 { p.seats.push(hex::encode(gift.to_bytes())); }
+        if seq == 0 { p.seats.push(gift.to_bytes().into()); }
         if funding && e < 2 {
             let next = &plans[e+1];
             p.slabs = next.registrations.clone();
             p.step_keys = next.owners.iter().enumerate().map(|(i, k)| {
                 let word = crate::quorum_seat::NextKey::sign(k, &t.member.instance, next.windows.epoch, i as u32, &next.keys.committee.members[i].0);
-                hex::encode(word.to_bytes())
+                word.to_bytes().into()
             }).collect();
         }
         if closing {
@@ -434,7 +434,7 @@ fn run_network() {
             l.enqueue(Kind::Deposit, [0x72; 32], 100_000, None, &[], None).unwrap();
         }
         let entries: Vec<_> = (h.consumed..l.head().unwrap().total).map(|i| l.inbox_record(i).unwrap().wire().to_entry().unwrap()).collect();
-        p.deposits = entries.iter().map(|r| hex::encode(r.to_bytes())).collect();
+        p.deposits = entries.iter().map(|r| r.to_bytes().into()).collect();
         if forced.is_some() {
             assert!(assemble(&mut t.member, &t.state, &p, &[], false).err().unwrap().contains("waiting for a finalized inbox opening"));
         }

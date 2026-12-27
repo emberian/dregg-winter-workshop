@@ -115,7 +115,7 @@ fn decode_qax_cert(bytes: &[u8]) -> Option<(CertStatement, CertificateProof)> {
 #[serde(untagged)]
 pub enum SealWire {
     QAx {
-        qax_cert_hex: String,
+        qax_cert_hex: crate::wire::HexBytes,
         roster_or_qax_root_hex: String,
         signed_stake: u64,
         active_stake: u64,
@@ -133,7 +133,7 @@ impl SealWire {
                 signers: signers.iter().map(|(s, k, sig)| (*s, hex::encode(k), hex::encode(sig))).collect(),
             }),
             WitnessSeal::QAx { stmt, proof, signed_stake, active_stake } => Some(SealWire::QAx {
-                qax_cert_hex: hex::encode(encode_qax_cert(stmt, proof)),
+                qax_cert_hex: encode_qax_cert(stmt, proof).into(),
                 roster_or_qax_root_hex: hex::encode(stmt.roster),
                 signed_stake: *signed_stake,
                 active_stake: *active_stake,
@@ -191,8 +191,7 @@ impl SealWire {
                 if pinned != roster.roster_or_qax_root() {
                     return Err("QAx seal roster_or_qax_root does not match active roster".into());
                 }
-                let raw = hex::decode(qax_cert_hex.trim()).map_err(|e| format!("qax_cert_hex: {e}"))?;
-                let (stmt, proof) = decode_qax_cert(&raw).ok_or("malformed QAx certificate wire bytes")?;
+                let (stmt, proof) = decode_qax_cert(qax_cert_hex).ok_or("malformed QAx certificate wire bytes")?;
                 if stmt.roster != pinned {
                     return Err("QAx statement roster root disagrees with roster_or_qax_root_hex".into());
                 }

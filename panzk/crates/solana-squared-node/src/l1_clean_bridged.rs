@@ -67,7 +67,7 @@ fn a_bridged_token_goes_through_an_account_and_notes_and_out_of_the_reserve() {
     // A batch of all that waits on L1 and these actions, every one of which is done; L1 settles it.
     let mut batch = |env: &mut Env, state: &mut DeskState, items: Vec<MempoolAction>| -> Assembled {
         let s = l.observe_vault().unwrap();
-        let entries = s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect();
+        let entries = s.pending_deposits.iter().map(|d| d.to_entry().unwrap().to_bytes().into()).collect();
         let items = items.into_iter().map(|action| PublicItem { action, seed_hex: None, paid_hex: None }).collect();
         let public = PublicPart { slot: state.ledger.slot + 1, inbox: s.inbox, deposits: entries, items, prices: [1, 1, 1_000], ..PublicPart::default() };
         let a = assemble(env, state, &public, &[], false).unwrap();

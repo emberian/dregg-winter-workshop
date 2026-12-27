@@ -159,7 +159,7 @@ impl Act {
     /// The act without the proof that it brought, which the proof of the ledger's batch has taken in.
     pub fn taken_in(self) -> Self {
         match self {
-            Act::Settle(s) => Act::Settle(Box::new(Settle { proof_hex: String::new(), ..*s })),
+            Act::Settle(s) => Act::Settle(Box::new(Settle { proof_hex: Default::default(), ..*s })),
             a => a,
         }
     }
@@ -180,7 +180,7 @@ pub struct Settle {
     pub at: usize,
     pub fee: u64,
     /// The proof of what the ledger did ([`panzk_zkvm::solana_squared::step::fold::Child::to_bytes`]). Of a ledger inside another it is empty once the other's proof has taken it in.
-    pub proof_hex: String,
+    pub proof_hex: crate::wire::HexBytes,
 }
 
 /// All that a ledger below is after its last batch.
@@ -338,7 +338,7 @@ impl Settle {
         }).collect::<Vec<_>>();
         let span = next.batch.proving_tape().prove_closed_child(crate::core::SPAN_ROOM, &keys, &evidence, entropy).map_err(why)?;
         span.holds()?;
-        self.proof_hex = hex::encode(span.to_bytes());
+        self.proof_hex = span.to_bytes().into();
         Ok(())
     }
 
@@ -370,7 +370,7 @@ impl Settle {
         let t = settles.transaction(next.after.ledger.root(), legs, self.fee)?;
         batch.transaction(&t).map_err(why)?;
         let acts = next.batch.proving_tape().told().map_err(why)?.acts;
-        let leg = ChildLeg { code: *code, settles, acts, span: Arc::new(unhex("proof_hex", &self.proof_hex)?) };
+        let leg = ChildLeg { code: *code, settles, acts, span: Arc::new(self.proof_hex.to_vec()) };
         // As the transaction's claims are: a leg that the program does not read has one, in the legs' order.
         let mut words = words.into_iter();
         shown.extend(words.by_ref().take(self.at).flatten());
@@ -620,7 +620,7 @@ mod tests {
             Act::Open { vk, commitment, number: 0 },
             Act::Program { account: home_of(&vk, None, &commitment, 0), descriptor, terms, commitment, salt: [7; 4], ports: None },
         ];
-        let mut s = Settle { account, number: 0, entries: vec![], acts, with: vec![], at: 0, fee: 0, proof_hex: String::new() };
+        let mut s = Settle { account, number: 0, entries: vec![], acts, with: vec![], at: 0, fee: 0, proof_hex: Default::default() };
         assert!(s.prove_programs(&of, &code, &kept, &[], || panic!("missing evidence")).is_err());
         // The key, terms and proof are still correct. Only the post-state named
         // by the ledger changes, so the in-book comparison must reject it.

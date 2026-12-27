@@ -484,7 +484,7 @@ struct Flight {
     /// What it has sealed that its lock opens, and what the members gave for that.
     sealed: Option<Sealed>,
     /// How the orders of its sum are paid, as another producer has said it, where this one was not given what pays them; and when it asked for that last.
-    paid: Option<String>,
+    paid: Option<wire::HexBytes>,
     paid_ms: Option<u64>,
     waiting: Vec<Waiting>,
 }
@@ -606,7 +606,7 @@ impl TicketOpenings {
         }
     }
 
-    fn open(&mut self, holds: &mut Vec<String>, mut one: impl FnMut(usize) -> Option<String>) -> bool {
+    fn open<T>(&mut self, holds: &mut Vec<T>, mut one: impl FnMut(usize) -> Option<T>) -> bool {
         if !self.missing.is_empty() || self.waiting.is_some() {
             return false;
         }
@@ -2237,12 +2237,12 @@ impl Sequencer {
     }
 
     /// The members' shares that open the sum of the orders of batch `seq`, if enough are here.
-    fn opens_sum(c: &Common, s: &Sealed, seq: u64) -> Result<Option<Vec<String>>, String> {
+    fn opens_sum(c: &Common, s: &Sealed, seq: u64) -> Result<Option<Vec<wire::HexBytes>>, String> {
         let Some(sum) = &s.of.sum else { return Ok(None) };
         let key = c.env.pool.as_ref().and_then(|p| p.flow_key.as_ref()).ok_or("no flow key")?;
         // One member may have signed a share that is none. The others' open the sum without it.
         let shares = opening_shares(s.shares.values(), key.sharing_degree(), |l| reconstruct_excess_demand(key, sum, seq, l).is_ok());
-        Ok(shares.map(|l| l.iter().map(|x| hex::encode(x.to_bytes())).collect()))
+        Ok(shares.map(|l| l.iter().map(|x| x.to_bytes().into()).collect()))
     }
 
     /// Process one committee member's signed masked reply for a zero-depth-leak clearing MPC round.
@@ -2385,7 +2385,7 @@ impl Sequencer {
     }
 
     /// Another producer's word of how the batch in flight pays its orders: this node opens the batch with it, and checks it as every node does.
-    fn hear_paid(&mut self, c: &mut Common, wal: &mut Wal, seq: u64, root: &str, paid: String) -> Result<Effects, String> {
+    fn hear_paid(&mut self, c: &mut Common, wal: &mut Wal, seq: u64, root: &str, paid: wire::HexBytes) -> Result<Effects, String> {
         let asked = |f: &&mut Flight| f.p.blind.lane.seq == seq && f.paid_ms.is_some() && f.paid.is_none() && hex::encode(f.root) == root.to_ascii_lowercase();
         let Some(f) = self.flight.as_mut().filter(asked) else { return Ok(vec![]) };
         f.paid = Some(paid);
@@ -2764,16 +2764,16 @@ impl Sequencer {
         Ok(PublicPart {
             slot: by.or_else(|| Self::slot(c)).ok_or("the ledger has not begun")?,
             inbox: self.head.ledger.inbox,
-            deposits: deposits.map(|x| Ok(hex::encode(x.to_entry()?.to_bytes()))).collect::<Result<_, String>>()?,
+            deposits: deposits.map(|x| Ok(x.to_entry()?.to_bytes().into())).collect::<Result<_, String>>()?,
             tables: c.env.tables_in(&items),
             items,
             prices: [self.prices.byte, self.prices.bit, self.prices.margin],
-            keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| hex::encode(wire::encode_registration(r))).collect(),
-            seats: c.gifts_for(&self.head).map(|g| hex::encode(g.to_bytes())).collect(),
-            step_keys: c.told_steps.values().filter(|k| self.head.seats.takes_step(&c.env, self.head.seq, k)).map(|k| hex::encode(k.to_bytes())).collect(),
+            keys: c.told.iter().filter(|(k, _)| !self.head.seats.has(k.0, k.1)).map(|(_, r)| wire::encode_registration(r).into()).collect(),
+            seats: c.gifts_for(&self.head).map(|g| g.to_bytes().into()).collect(),
+            step_keys: c.told_steps.values().filter(|k| self.head.seats.takes_step(&c.env, self.head.seq, k)).map(|k| k.to_bytes().into()).collect(),
             rotation: self.head.seats.rotation(&c.env, self.head.seq)?,
             slot_window: self.slot_plan(c),
-            slabs: c.slabs_for(&self.head).map(|k| hex::encode(k.to_bytes())).collect(),
+            slabs: c.slabs_for(&self.head).map(|k| k.to_bytes().into()).collect(),
             tickets_given: c.tickets.as_ref().and_then(|t| self.stock.given(t, c.env.shares.epoch_of(self.head.seq))).filter(|g| g.1 > self.head.seats.given_of(g.0)),
             tickets_without,
             silent_words: silent_words.unwrap_or_default(),
@@ -3810,7 +3810,7 @@ impl Sequencer {
                         return None;
                     }
                     let holds = t.open_from(e, columns.values(), given()).ok()?;
-                    Some(hex::encode(holds.unwrap_or_default()))
+                    Some(holds.unwrap_or_default().into())
                 };
                 if !s.opening.open(&mut public.opened_ggm_hex, one) {
                     return Ok(vec![]);
@@ -3844,7 +3844,7 @@ impl Sequencer {
                 let mut a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
                 // How the orders of the flow curve are paid is of the batch, and everybody checks it there. Whoever has what pays them makes the same notes.
                 if let Some(paid) = a.flow_paid.take() {
-                    public.flow_paid_hex = Some(hex::encode(paid));
+                    public.flow_paid_hex = Some(paid.into());
                     a = assemble(&mut c.env, &self.head, &public, &blind, true)?;
                 }
                 // The others opened it as well, and one that has what pays them says how. What was said and does not pay them is nobody's word any more.
@@ -5192,11 +5192,11 @@ mod apart {
     #[test]
     fn unopened_inputs_match_the_original_serialization() {
         for mask in 0..8 {
-            let mut p = super::PublicPart { slot: 17, deposits: vec!["ab".repeat(64)], ..Default::default() };
+            let mut p = super::PublicPart { slot: 17, deposits: vec![vec![0xab; 64].into()], ..Default::default() };
             let expected = p.to_bytes();
-            if mask & 1 != 0 { p.flow_shares_hex.push("aa".into()); }
-            if mask & 2 != 0 { p.flow_paid_hex = Some("bb".into()); }
-            if mask & 4 != 0 { p.opened_ggm_hex.push("cc".into()); }
+            if mask & 1 != 0 { p.flow_shares_hex.push(vec![0xaa].into()); }
+            if mask & 2 != 0 { p.flow_paid_hex = Some(vec![0xbb].into()); }
+            if mask & 4 != 0 { p.opened_ggm_hex.push(vec![0xcc].into()); }
             assert_eq!(p.inputs(), expected);
             let mut original = p.clone();
             original.flow_shares_hex.clear();
@@ -5573,7 +5573,7 @@ mod tests {
             let node = NodeCore::open(&cfg, manifest).unwrap();
             let c = &node.common;
             let seq = 1;
-            let signed = batch_seal(&c.env.instance, seq, &PublicPart { slot: 1, deposits: vec!["ab".repeat(64)], ..Default::default() }.to_bytes()).unwrap();
+            let signed = batch_seal(&c.env.instance, seq, &PublicPart { slot: 1, deposits: vec![vec![0xab; 64].into()], ..Default::default() }.to_bytes()).unwrap();
             assert_eq!(signed.vault, crate::anchor::batch_domain(&c.env.instance));
             let of = Inputs { sum: None, orders: vec![], notes: vec![], envelopes: vec![] };
             let mut s = Sealed { opening: TicketOpenings::default(), of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new(), zero_leak_mode: false, sealed_voters: BTreeSet::new(), zero_leak: None, zero_leak_last_msg: None, zero_leak_cert: None, zero_leak_faulted: BTreeSet::new(), zero_leak_retries: 0 };

@@ -175,7 +175,7 @@ fn envelope_fee_is_signed_debited_once_and_required_before_execution() {
     let inner = MempoolAction::CreateAccount { vk: new_vk, commitment: PLAIN, number: 0, signer_pubkey_hex: Some(hex::encode(recipient)) };
     let public = PublicPart {
         slot: pre.tip.slot + 1, inbox: pre.ledger.inbox, items: vec![item.clone()], open_tickets: vec![4],
-        opened_ggm_hex: vec![hex::encode(serde_json::to_vec(&inner).unwrap())], ..PublicPart::default()
+        opened_ggm_hex: vec![serde_json::to_vec(&inner).unwrap().into()], ..PublicPart::default()
     };
     let balance = |state: &DeskState| {
         let a = vk_account(&state.ledger, &key).unwrap();
@@ -209,7 +209,7 @@ fn envelope_fee_is_signed_debited_once_and_required_before_execution() {
     assert_eq!(balance(&free.after), balance(pre));
     let absent = PublicPart { opened_ggm_hex: vec![], ..public.clone() };
     assert_eq!(balance(&assemble(&mut t.sequencer, pre, &absent, &[], true).unwrap().after), balance(pre));
-    let empty = PublicPart { opened_ggm_hex: vec![String::new()], ..public.clone() };
+    let empty = PublicPart { opened_ggm_hex: vec![HexBytes::default()], ..public.clone() };
     let void = assemble(&mut t.sequencer, pre, &empty, &[], true).unwrap();
     assert!(void.results[0].is_err());
     assert_eq!(fees_collected(pre, &void.after), fee, "opening consumes the fee even for an empty payload");
@@ -278,6 +278,53 @@ fn offered_tickets_track_the_current_draft() {
 }
 
 #[test]
+fn shared_public_bytes_keep_the_original_json_and_lock() {
+    let sealed = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11]}"#;
+    let opened = br#"{"slot":17,"inbox":3,"deposits":["00ff"],"items":[],"prices":[1,2,3],"keys":["ab"],"seats":["cd"],"slabs":["ef"],"step_keys":["10"],"tables":[[8,"20"]],"flow_items":[2],"open_tickets":[11],"flow_shares_hex":["01"],"flow_paid_hex":"02","opened_ggm_hex":["","03"]}"#;
+    let p = PublicPart::from_bytes(opened).unwrap();
+    assert_eq!(p.to_bytes(), opened);
+    assert_eq!(p.with_items(&p.items).to_bytes(), opened);
+    assert_eq!(p.inputs(), sealed);
+    assert_eq!(PublicPart::locked(opened).unwrap(), digest50_framed(b"solana-squared.public-part/v1", &[sealed]));
+    let mixed = |bytes: &[u8]| std::str::from_utf8(bytes).unwrap().replace("00ff", " 00fF ").replace("\"ab\"", "\"Ab\"");
+    let legacy = mixed(opened);
+    let inputs = mixed(sealed);
+    let read = PublicPart::from_bytes(legacy.as_bytes()).unwrap();
+    assert_eq!(read.to_bytes(), legacy.as_bytes());
+    assert_eq!(PublicPart::locked(legacy.as_bytes()).unwrap(), PublicPart::digest(inputs.as_bytes()));
+    // Invalid hex used to be rejected only by the relevant consumer.
+    // The spelling still participates in hashes and omitted updates.
+    let words = br#"{"slot":1,"inbox":0,"deposits":["zz"],"items":[],"prices":[0,0,0],"keys":["123","z0"," 00 ","AB"],"tables":[[1,"!"]],"flow_paid_hex":"x","opened_ggm_hex":[" 00 "]}"#;
+    let legacy = PublicPart::from_bytes(words).unwrap();
+    assert_eq!(legacy.to_bytes(), words);
+    assert!(legacy.entries().is_err() && legacy.tables().is_err());
+    assert!(legacy.keys[..3].iter().all(|k| k.strict().is_none()));
+    assert_eq!(legacy.keys[3].strict(), Some([0xab].as_slice()));
+    assert!(legacy.flow_paid_hex.unwrap().trimmed().is_err());
+    assert!(legacy.opened_ggm_hex[0].strict().is_none());
+    let copy = p.clone();
+    let fields = |p: PublicPart| [
+        p.deposits[0].clone(), p.keys[0].clone(), p.seats[0].clone(), p.slabs[0].clone(),
+        p.step_keys[0].clone(), p.tables[0].1.clone(), p.flow_shares_hex[0].clone(),
+        p.flow_paid_hex.unwrap(), p.opened_ggm_hex[1].clone(),
+    ];
+    for (a, b) in fields(p).iter().zip(fields(copy)) {
+        assert!(Arc::ptr_eq(&a.shared(), &b.shared()));
+    }
+    let bytes = (0..=255).cycle().take(16_385).collect::<Vec<u8>>();
+    let blob = HexBytes::from(bytes.clone());
+    let json = serde_json::to_vec(&blob).unwrap();
+    assert_eq!(json, serde_json::to_vec(&hex::encode(&bytes)).unwrap());
+    assert_eq!(serde_json::from_slice::<HexBytes>(&json).unwrap(), blob);
+    let raw = bincode::serialize(&blob).unwrap();
+    assert_eq!(&raw[8..], bytes);
+    assert_eq!(bincode::deserialize::<HexBytes>(&raw).unwrap(), blob);
+    for invalid in [r#""0""#, r#""zz""#, r#"[1,2]"#] {
+        assert!(serde_json::from_str::<HexBytes>(invalid).is_err());
+    }
+}
+
+#[test]
 fn ticket_receipts_and_json_lengths_match_the_wire_oracles() {
     let envelope = |slab_id, ticket_j| {
         let e = SingleUseTicketEnvelope { epoch: 1, slab_id, ticket_j, blind_token: None, ciphertext: vec![42; 32], owned: None };
@@ -300,19 +347,19 @@ fn ticket_receipts_and_json_lengths_match_the_wire_oracles() {
         assert_eq!(item_size(item).unwrap(), serde_json::to_vec(item).unwrap().len());
     }
     let all = PublicPart {
-        slot: 1, inbox: 2, deposits: vec!["ab".into()], items, prices: [3, 4, 5],
+        slot: 1, inbox: 2, deposits: vec![vec![0xab].into()], items, prices: [3, 4, 5],
         rotation: Some(crate::l1::clean::Rotation { committee: [6; 32], epoch_key_hash: [7; 32] }),
-        keys: vec!["cd".into()], seats: vec!["ef".into()], slabs: vec!["01".into()], tickets_given: Some((8, 9)),
-        tables: vec![(10, "23".into())], flow_items: vec![1, 2], open_tickets: vec![4, 5],
+        keys: vec![vec![0xcd].into()], seats: vec![vec![0xef].into()], slabs: vec![vec![0x01].into()], tickets_given: Some((8, 9)),
+        tables: vec![(10, vec![0x23].into())], flow_items: vec![1, 2], open_tickets: vec![4, 5],
         ..PublicPart::default()
     };
     for mut p in [PublicPart::default(), all] {
         let sealed = p.to_bytes();
         assert_eq!(p.inputs(), sealed);
-        p.flow_paid_hex = Some("45".into());
+        p.flow_paid_hex = Some(vec![0x45].into());
         assert_eq!(p.inputs(), sealed);
-        p.flow_shares_hex.push("67".into());
-        p.opened_ggm_hex.push("89".into());
+        p.flow_shares_hex.push(vec![0x67].into());
+        p.opened_ggm_hex.push(vec![0x89].into());
         assert_eq!(p.inputs(), sealed);
     }
 }
@@ -365,7 +412,7 @@ impl Two {
         let mut public = PublicPart {
             slot,
             inbox: self.state.ledger.inbox,
-            deposits: entries.iter().map(|e| hex::encode(e.to_bytes())).collect(),
+            deposits: entries.iter().map(|e| e.to_bytes().into()).collect(),
             prices: [1, 1, 1_000],
             keys: vec![],
             seats: vec![],
@@ -392,13 +439,13 @@ impl Two {
                 .unwrap();
                 assert!(public.flow_shares_hex.is_empty());
                 public.flow_clearing_hex = Some(hex::encode(cert.to_bytes()));
-                public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(hex::encode);
+                public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(Into::into);
             } else {
-                public.flow_shares_hex = self.seats[1..].iter().map(|s| hex::encode(s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes())).collect();
+                public.flow_shares_hex = self.seats[1..].iter().map(|s| s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes().into()).collect();
                 let shares: Vec<_> = self.seats[1..].iter().map(|s| s.partial_decrypt(&sum, self.state.seq).unwrap()).collect();
                 let demand = reconstruct_excess_demand(pool_env.flow_key.as_ref().unwrap(), &sum, self.state.seq, &shares).unwrap();
                 println!("{} orders, lots at the clearing tick: {}", public.flow_items.len(), FlowClearedSummary::from_excess_demand(&demand, 0).matched_lots);
-                public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(hex::encode);
+                public.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap().flow_paid.map(Into::into);
             }
         }
         // The member has its proofs checked beside it: it comes to all of them in one pass, and makes the batch in the next.
@@ -425,9 +472,9 @@ impl Two {
         if !public.flow_shares_hex.is_empty() {
             let (sum, _) = sum_of(&self.member, &public).unwrap().unwrap();
             let mut other = PublicPart { flow_paid_hex: None, ..public.clone() };
-            other.flow_shares_hex = self.seats[..3].iter().map(|s| hex::encode(s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes())).collect();
+            other.flow_shares_hex = self.seats[..3].iter().map(|s| s.partial_decrypt(&sum, self.state.seq).unwrap().to_bytes().into()).collect();
             let own = std::mem::replace(&mut self.sequencer.entropy, [0x5A; 32]);
-            other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(hex::encode);
+            other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(Into::into);
             let o = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap();
             self.sequencer.entropy = own;
             assert!(other.flow_shares_hex != public.flow_shares_hex && (public.flow_paid_hex.is_none() || (other.flow_paid_hex != public.flow_paid_hex) == self.member.keeps_caps()));
@@ -454,7 +501,7 @@ impl Two {
             .unwrap();
             let mut other = PublicPart { flow_paid_hex: None, flow_clearing_hex: Some(hex::encode(other_cert.to_bytes())), ..public.clone() };
             let own = std::mem::replace(&mut self.sequencer.entropy, [0x5A; 32]);
-            other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(hex::encode);
+            other.flow_paid_hex = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap().flow_paid.map(Into::into);
             let o = assemble(&mut self.sequencer, &self.state, &other, blind, true).unwrap();
             self.sequencer.entropy = own;
             assert_ne!(other.flow_clearing_hex, public.flow_clearing_hex);
@@ -1494,7 +1541,7 @@ fn a_batchs_residual_crosses_with_a_self_funding_venue_and_its_fee_is_the_venues
     let a = t.batch(&[], orders.iter().map(|o| o.0.clone()).collect(), &[]);
     assert!(a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true))), "{:?}", a.results);
     a.tape.run().unwrap();
-    let clear = FlowPaid::from_bytes(&hex::decode(PublicPart::from_bytes(&a.script.public).unwrap().flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear;
+    let clear = FlowPaid::from_bytes(PublicPart::from_bytes(&a.script.public).unwrap().flow_paid_hex.as_ref().unwrap()).unwrap().clear;
     let x = flow_audit(&pool, &before, &t.state, &clear, &caps_of(&orders));
     assert_eq!((x.crossed, x.ladder, x.gave, x.owed, x.paid), ([80, 0], false, ask.amount, ask.least, fill.paid));
     assert_eq!((x.venue.as_deref(), x.venue_fee, x.venue_back, x.pool_fee), (Some(&hex::encode(address_of(&home))[..]), fill.fee, fill.back, 0));
@@ -1522,10 +1569,10 @@ fn a_batchs_residual_crosses_with_a_self_funding_venue_and_its_fee_is_the_venues
     let followed = assemble(&mut another, &before, &public, &[], false).unwrap();
     assert_eq!((open(&followed.after), &followed.after.cleared), (fill.after.clone(), &t.state.cleared));
     // Whoever says that the venue gave a token more makes no batch.
-    let mut paid = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap();
+    let mut paid = FlowPaid::from_bytes(public.flow_paid_hex.as_ref().unwrap()).unwrap();
     assert_eq!(paid.pool_paid, Some(fill.paid));
     paid.pool_paid = Some(fill.paid + 1);
-    let other = PublicPart { flow_paid_hex: Some(hex::encode(paid.to_bytes())), ..public.clone() };
+    let other = PublicPart { flow_paid_hex: Some(paid.to_bytes().into()), ..public.clone() };
     let b = assemble(&mut another, &before, &other, &[], false).unwrap();
     assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
 }
@@ -1642,7 +1689,7 @@ fn dark_ladder_flow_is_paid_once_and_l1_uses_the_pool() {
             continue;
         }
         let public = PublicPart::from_bytes(&a.script.public).unwrap();
-        let clear = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear;
+        let clear = FlowPaid::from_bytes(public.flow_paid_hex.as_ref().unwrap()).unwrap().clear;
         let x = flow_audit(&pool, &before, &t.state, &clear, &caps_of(&orders));
         assert_eq!((x.paid, x.reserve_gain, x.pool_fee), (paid, [0, (paid - ask.least) as i64], 0));
         assert_eq!((x.clearing_fee, x.settler_fee), (456 * 5_000, 456 * 5_000 + surplus));
@@ -1745,7 +1792,7 @@ fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
     assert_eq!((pool.ladder.price(63), pool.amm.terms.fee.parts, lot_money, lot_goods), (Some(18_176), 30, 4_653_056, 1_048_576));
     let clear_of = |a: &Assembled| {
         let public = PublicPart::from_bytes(&a.script.public).unwrap();
-        FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap().clear
+        FlowPaid::from_bytes(public.flow_paid_hex.as_ref().unwrap()).unwrap().clear
     };
     let paid_all = |a: &Assembled| a.results.iter().all(|r| r.as_ref().is_ok_and(|r| r["pendingSelfSettle"] == json!(true)));
     let held = |s: &DeskState| s.ledger.get(&pool.notes).unwrap().as_vk().unwrap().port.clone();
@@ -1832,10 +1879,10 @@ fn a_batch_at_the_pools_own_price_is_paid_from_the_venues_reserve() {
     assert_eq!(followed.after.notes.as_ref().unwrap().commitment(), t.state.notes.as_ref().unwrap().commitment());
     assert_eq!(followed.after.cleared, t.state.cleared);
     // Whoever says that the pool paid the batch's price, and so that the reserve gave nothing, makes no batch.
-    let mut paid = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap();
+    let mut paid = FlowPaid::from_bytes(public.flow_paid_hex.as_ref().unwrap()).unwrap();
     assert_eq!(paid.pool_paid, Some(4_077));
     paid.pool_paid = Some(4_096);
-    let other = PublicPart { flow_paid_hex: Some(hex::encode(paid.to_bytes())), ..public.clone() };
+    let other = PublicPart { flow_paid_hex: Some(paid.to_bytes().into()), ..public.clone() };
     let b = assemble(&mut another, &before, &other, &[], false).unwrap();
     assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
 
@@ -1918,7 +1965,7 @@ fn an_order_offered_again_unchanged_reads_nobody_elses() {
     let shows = |t: &Two, seq: u64, orders: &[MempoolAction]| {
         let mut p = PublicPart { items: orders.iter().cloned().map(Into::into).collect(), flow_items: (0..orders.len() as u32).collect(), ..PublicPart::default() };
         let sum = sum_of(&t.member, &p).unwrap().unwrap().0;
-        p.flow_shares_hex = t.seats[1..].iter().map(|s| hex::encode(s.partial_decrypt(&sum, seq).unwrap().to_bytes())).collect();
+        p.flow_shares_hex = t.seats[1..].iter().map(|s| s.partial_decrypt(&sum, seq).unwrap().to_bytes().into()).collect();
         let opened = t.member.opened_flow(&p).expect("a quorum's shares open it");
         let demand = opened.demand_opt().expect("legacy full-curve mode carries demand curve");
         assert_eq!(
@@ -1992,7 +2039,7 @@ fn compact_commitment_uses_recorded_actions_without_reparsing() {
     for summed in [vec![], vec![1]] {
         let p = PublicPart {
             items: vec![item("01"), item("02"), item("03")], flow_items: summed, tickets_without: Some((2, 13, 4)),
-            flow_shares_hex: vec!["04".into()], flow_paid_hex: Some("05".into()), opened_ggm_hex: vec!["06".into()],
+            flow_shares_hex: vec![vec![0x04].into()], flow_paid_hex: Some(vec![0x05].into()), opened_ggm_hex: vec![vec![0x06].into()],
             ..Default::default()
         };
         let flow = [7; 50];
@@ -2028,8 +2075,8 @@ fn compact_flow_script_keeps_epoch_opening_positions_and_original_seal() {
     };
     let kept = MempoolAction::CreateAccount { vk: [1; 4], commitment: [2; 4], number: 3, signer_pubkey_hex: None };
     let mut part = PublicPart {
-        items: vec![action.into(), kept.into()], deposits: vec!["01".into()], step_keys: vec!["02".into()],
-        tickets_without: Some((2, 5, 1)), open_tickets: vec![3], opened_ggm_hex: vec!["04".into()], ..Default::default()
+        items: vec![action.into(), kept.into()], deposits: vec![vec![1].into()], step_keys: vec![vec![2].into()],
+        tickets_without: Some((2, 5, 1)), open_tickets: vec![3], opened_ggm_hex: vec![vec![0x04].into()], ..Default::default()
     };
     let mut idle = Idle::default();
     idle.orders.insert(0, IdleOrder { at: None, charge: 0, checks: 0, named: None, intent: None, opened: false });
@@ -2087,7 +2134,7 @@ fn private_offers_cross_and_only_the_rest_meets_the_pool() {
     // Nothing public has an order, or the salt by which an owner knows its notes.
     let text = serde_json::to_string(&public).unwrap();
     assert!(caps.iter().all(|c| !text.contains(&hex::encode(c.to_bytes())) && !text.contains(&hex::encode(c.to.salt))));
-    let paid = FlowPaid::from_bytes(&hex::decode(public.flow_paid_hex.as_ref().unwrap()).unwrap()).unwrap();
+    let paid = FlowPaid::from_bytes(public.flow_paid_hex.as_ref().unwrap()).unwrap();
     let fc = t.state.cleared.clone().unwrap().flow_curve.expect("the sums of the batch");
     assert_eq!((fc.order_count, fc.clearing_tick), (5, paid.clear.tick));
     assert!(fc.matched_lots > 0);
@@ -2159,7 +2206,7 @@ fn private_offers_cross_and_only_the_rest_meets_the_pool() {
         let mut p = paid.clone();
         bend(&mut p);
         let mut other = public.clone();
-        other.flow_paid_hex = Some(hex::encode(p.to_bytes()));
+        other.flow_paid_hex = Some(p.to_bytes().into());
         let b = assemble(&mut another, &pre_flow, &other, &[], false).unwrap();
         assert!(b.results.iter().all(Result::is_err), "{:?}", b.results);
     }
@@ -2555,7 +2602,7 @@ fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
     let good = entry(env.to_bytes());
     let bad = entry(vec![2; 16]);
     let public = PublicPart { slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000],
-        deposits: vec![hex::encode(bad.to_bytes()), hex::encode(good.to_bytes())], ..PublicPart::default() };
+        deposits: vec![bad.to_bytes().into(), good.to_bytes().into()], ..PublicPart::default() };
     assert!(public.envelopes().unwrap().is_empty());
     let seq = first + 1;
     assert!(assemble(&mut member, &state, &public, &[], false).is_err());
@@ -2733,7 +2780,7 @@ fn turn_sys_runs_a_blind_order_after_its_fee_and_before_clearing() {
     assert_ne!(frame.inputs_chain, [0; 4]);
     // It has the roots that the seats seal, whatever is opened later.
     let public = PublicPart::from_bytes(&assembled.script.public).unwrap();
-    let opened = PublicPart { flow_shares_hex: vec!["00".into()], opened_ggm_hex: vec!["01".into()], ..public.clone() };
+    let opened = PublicPart { flow_shares_hex: vec![vec![0x00].into()], opened_ggm_hex: vec![vec![0x01].into()], ..public.clone() };
     assert_eq!(opened.inputs(), public.to_bytes());
     let seal = batch_seal(&t.member.instance, assembled.header.seq, &opened.inputs()).unwrap();
     let mut chain = UnifiedInputsChain::from_cursor(assembled.place.inbox_chain, assembled.inbox);
@@ -3035,7 +3082,7 @@ fn sealed_kernel_bounty_upgrades_circuit_and_credits_finder_in_node_batch() {
             fee_signature_hex: None,
         }.into()],
         open_tickets: vec![0],
-        opened_ggm_hex: vec![hex::encode(&opened_bytes)],
+        opened_ggm_hex: vec![opened_bytes.as_slice().into()],
         ..PublicPart::default()
     };
     let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
@@ -3176,7 +3223,7 @@ fn a_sealed_offer_puts_a_cheaper_brain_in_an_agent_and_pays_its_finder() {
         let public = PublicPart {
             slot: t.state.tip.slot + 1, inbox: t.state.ledger.inbox, prices: [1, 1, 1_000],
             items: vec![MempoolAction::SealedGgEnvelope { envelope_wire_hex: hex::encode(envelope.to_bytes()), payer_pubkey_hex: None, fee: 0, fee_signature_hex: None }.into()],
-            open_tickets: vec![index.into()], opened_ggm_hex: vec![hex::encode(open)], ..PublicPart::default()
+            open_tickets: vec![index.into()], opened_ggm_hex: vec![open.into()], ..PublicPart::default()
         };
         let a = assemble(&mut t.sequencer, &t.state, &public, &[], true).unwrap();
         let b = assemble(&mut t.member, &t.state, &PublicPart::from_bytes(&public.to_bytes()).unwrap(), &[], false).unwrap();
@@ -3808,9 +3855,9 @@ fn zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end() {
     // 1. Zero-leak network MUST refuse legacy 256-tick `flow_shares_hex`.
     let (sum, _) = sum_of(&t.member, &pub_part).unwrap().unwrap();
     let legacy_deal = FlowKeyDeal::deal_seeded([0x42; 32], 4, 3, 0, 0).unwrap();
-    let legacy_shares: Vec<String> = legacy_deal.seat_secrets[1..]
+    let legacy_shares: Vec<HexBytes> = legacy_deal.seat_secrets[1..]
         .iter()
-        .map(|s| hex::encode(s.partial_decrypt(&sum, cleared_batch.header.seq).unwrap().to_bytes()))
+        .map(|s| s.partial_decrypt(&sum, cleared_batch.header.seq).unwrap().to_bytes().into())
         .collect();
     let downgrade = PublicPart { flow_clearing_hex: None, flow_shares_hex: legacy_shares.clone(), ..pub_part.clone() };
     assert!(t.member.opened_flow(&downgrade).is_none(), "zero-leak network must refuse legacy 256-tick flow_shares_hex");
@@ -3999,10 +4046,10 @@ fn dynamic_seats_grow_4_to_28_qax_shrink_7_to_5_and_refuse_sub_two_thirds_ready(
     // 4) Key-ready rotation gate at epoch 1 -> epoch 2 (closing batch seq = 5):
     //    Epoch 2 has active stakes [20, 15, 15, 10, 10, 5, 5] (sum 80) + passive keyless stake 20 (total 100).
     //    - Seats 0,1,2,3 register step keys -> ready = 20+15+15+10 = 60 <= 66.67 -> REFUSE rotation!
-    let step_words = |indices: &[usize]| -> Vec<String> {
+    let step_words = |indices: &[usize]| -> Vec<HexBytes> {
         indices.iter().map(|&i| {
             let k = [i as u64 + 100, 0, 0, 0];
-            hex::encode(NextKey::sign(&ks7[i], &env.instance, 2, i as u32, &k).to_bytes())
+            NextKey::sign(&ks7[i], &env.instance, 2, i as u32, &k).to_bytes().into()
         }).collect()
     };
     // Batch seq=2 is in epoch 1 (first=2, each=4 -> epoch 1 is 2..6, closing batch is seq=5).
@@ -4059,10 +4106,10 @@ fn same_size_fault_bound_change_preserves_the_new_quorum() {
     assert_eq!(state.seats.roster(&env, 2).quorum, 5);
 
     // Only 4 of 7 keys ready (== s.first.threshold): must refuse rotation!
-    let step_words = |indices: &[usize]| -> Vec<String> {
+    let step_words = |indices: &[usize]| -> Vec<HexBytes> {
         indices.iter().map(|&i| {
             let k = [i as u64 + 200, 0, 0, 0];
-            hex::encode(NextKey::sign(&ks7[i], &env.instance, 2, i as u32, &k).to_bytes())
+            NextKey::sign(&ks7[i], &env.instance, 2, i as u32, &k).to_bytes().into()
         }).collect()
     };
     state.seats.take_steps(&env, 2, &step_words(&[0, 1, 2, 3]));
@@ -4109,10 +4156,10 @@ fn resized_equal_weight_committee_does_not_lower_the_roster_quorum() {
     let r2 = state.seats.schedule_roster(&env, 0, hs8, 2, vec![], 0).unwrap();
     assert_eq!((r2.committee_size, r2.fault_bound, r2.quorum), (8, 2, 6));
 
-    let step_words = |epoch: u64, ks: &[SigningKey], base: u64, indices: &[usize]| -> Vec<String> {
+    let step_words = |epoch: u64, ks: &[SigningKey], base: u64, indices: &[usize]| -> Vec<HexBytes> {
         indices.iter().map(|&i| {
             let k = [i as u64 + base, 0, 0, 0];
-            hex::encode(NextKey::sign(&ks[i], &env.instance, epoch, i as u32, &k).to_bytes())
+            NextKey::sign(&ks[i], &env.instance, epoch, i as u32, &k).to_bytes().into()
         }).collect()
     };
     // 5 of 8 ready (< 6): must refuse!
