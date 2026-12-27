@@ -6,7 +6,7 @@ import SolanaLift.Vault.CleanEnqueueChain
 
 Split the handler at its second Keccak call. Check the input of that call
 on the actual memory of the run and track its result through the remaining
-copies and custody transfers.
+copies. Token-2022 can change the recorded amount before this call.
 -/
 
 namespace SolanaLift.Vault.Clean.Inbox
@@ -44,8 +44,8 @@ def roots := (List.range 4).map fun j => aData + v3InboxChain + 8 * j
 private def args := [(lit (nameAt 0), (8 : E)), (acct 1 + lit (aData + v3InboxChain), 32),
   (acct 2 + lit (aData + 8), 160)]
 private def linkCall := hash (lit cDigest2) args
-private def prepare := enqueue.list.take 31
-private def finish := enqueue.list.drop 33
+private def prepare := enqueue.list.takeWhile (fun s => s != putName 0 "SSQILNK1")
+private def finish := enqueue.list.drop (prepare.length + 2)
 
 private theorem text : enqueue = Stm.all (prepare ++ putName 0 "SSQILNK1" :: linkCall :: finish) := by decide +kernel
 
@@ -160,7 +160,7 @@ private theorem split_run (run : enqueue.eval S statements (n + 1) d g = .ok m) 
   exact ⟨a, b, u, prep, tag, hash, pre, last⟩
 
 /-- The arguments of the syscall are the actual record and the vault from
-the walk, after the record has been created, before the transfer. -/
+the walk, after the transfer and any adjustment for a withheld fee. -/
 theorem enqueue_hash {g₀ : GuestMem} (T : Calls S) (H : Hashes S K) (C : Compatible K)
     (B : Began g₀ g c A L D l) (v : IsVault g (D + l) (A 1))
     (run : enqueue.eval S statements (n + 1) 1 g = .ok m) :
@@ -220,7 +220,7 @@ private theorem of_copies {start : Nat} {before : Dg} {rs : List Record} {saved 
   · exact tip.trans (congrArg some (ofNat_add _ 1))
   · rw [copy.vault, hash, copy.old, copy.record]
 
-/-! ## Remembering a hash across the remaining custody calls -/
+/-! ## Remembering a hash across the final copies -/
 
 private def remember (s : AccountScan.St) : AccountScan.St :=
   { s with
