@@ -479,6 +479,7 @@ order-fill	panzk-zkvm	lib	-	reverse_order::	light	-	-
 order-fill	solana-squared-node	lib	-	a_reverse_order_pays_by_its_receipt_or_goes_back	light	-	-
 order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver a_vaults the_program	light	-	-
 order-fill	panzk-zkvm	test:evm_crosschain	-	evm_crosschain	light	-	-
+order-fill	panzk-zkvm	test:evm_crosschain	-	a_mainnet_certificate_marks_its_bank_on_the_evm	light	ALPENGLOW_CERT=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/alpenglow-cert	--ignored --exact --nocapture
 ssq-messages	panzk-zkvm	test:solana_squared_e2e	-	calls::	light	-	--nocapture
 settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_run_pays_who_carried_it a_check_pays_who_carried_it	light	-	--nocapture
 ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_child l1_runs l1_takes	light	-	--nocapture
