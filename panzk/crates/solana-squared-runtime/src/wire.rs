@@ -446,9 +446,6 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
                 }
                 // Standalone clearing proofs have no network encoding. Nodes exchange sealed flow orders.
                 ShieldedOp::Swap(_) | ShieldedOp::MaspSwap(_) => return Err("standalone swaps cannot be sent to a node".into()),
-                // Neither has an encoding here, and no node makes one.
-                ShieldedOp::MaspSwap(_) => return Err("a swap of several assets cannot be sent to a node".into()),
-                ShieldedOp::PayWordSettle { .. } => return Err("a settlement of a PayWord tab cannot be sent to a node".into()),
                 ShieldedOp::Flow(f) => {
                     w.u8(6);
                     w.bytes(&f.to_bytes());
