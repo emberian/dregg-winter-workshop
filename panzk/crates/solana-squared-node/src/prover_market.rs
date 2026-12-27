@@ -318,13 +318,6 @@ pub struct Attribution {
     pending: VecDeque<(u64, u64)>,
 }
 
-// What a node kept before it kept a journal of events ([`Attribution::changes`]) was the whole of this at once, and such a
-// snapshot is still read. The oldest start with a task kind (0..=4) and carry an arrival ordinal. Later ones start with
-// this tag and the frontier, and record the chosen proof.
-const FRONTIER: u8 = 5;
-const ENTRY: usize = 1 + 3 * 8 + 1 + 1 + 32;
-const LEGACY_ENTRY: usize = ENTRY + 7;
-
 impl Attribution {
     fn observed(&self) -> u64 {
         self.pending.back().map_or(self.next, |p| p.0)
@@ -499,78 +492,6 @@ impl Attribution {
         let pending = self.pending.iter().map(|&(next, price)| Event::Observed { next, price });
         settled.into_iter().chain(fees).chain(credits).chain(proved).chain(self.selected.map(|task| Event::Selected { task })).chain(pending)
     }
-
-    /// The snapshot that a node wrote which kept no journal.
-    #[cfg(test)]
-    pub(crate) fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(9 + self.of.len() * ENTRY);
-        b.push(FRONTIER);
-        b.extend(self.next.to_le_bytes());
-        for (&t, by) in &self.of {
-            let (kind, mid) = match t {
-                Task::Committee(_) => (0, 0),
-                Task::Alone(_) => (1, 0),
-                Task::Child(_) => (2, 0),
-                Task::Fold { mid, .. } => (3, mid),
-                Task::Root { .. } => (4, 0),
-                Task::Span { .. } => (5, 0),
-            };
-            b.push(kind);
-            for n in [t.first(), mid, t.last()] {
-                b.extend(n.to_le_bytes());
-            }
-            b.push(u8::from(self.selected == Some(t)));
-            b.push(u8::from(by.is_some()));
-            b.extend(by.unwrap_or_default());
-        }
-        b
-    }
-
-    /// From such a snapshot.
-    pub fn from_bytes(b: &[u8]) -> Option<Self> {
-        let mut made = Self::default();
-        let (size, entries) = if let Some(rest) = b.strip_prefix(&[FRONTIER]) {
-            let (next, entries) = rest.split_first_chunk::<8>()?;
-            made.next = u64::from_le_bytes(*next);
-            (ENTRY, entries)
-        } else {
-            (LEGACY_ENTRY, b)
-        };
-        let chunks = entries.chunks_exact(size);
-        if !chunks.remainder().is_empty() {
-            return None;
-        }
-        for b in chunks {
-            let n = |i: usize| u64::from_le_bytes(b[1 + 8 * i..9 + 8 * i].try_into().expect("8 bytes"));
-            let (first, mid, last) = (n(0), n(1), n(2));
-            let task = match b[0] {
-                0 => Task::Committee(first),
-                1 => Task::Alone(first),
-                2 => Task::Child(first),
-                3 if first < mid && mid <= last => Task::Fold { first, mid, last },
-                4 if first <= last => Task::Root { first, last },
-                5 if first < last => Task::Span { first, last },
-                _ => return None,
-            };
-            let by = match b[size - 33] {
-                0 => None,
-                1 => Some(b[size - 32..].try_into().ok()?),
-                _ => return None,
-            };
-            if made.has(task) {
-                return None;
-            }
-            made.proved(task, by);
-            if size == ENTRY && b[25] != 0 {
-                if b[25] != 1 || made.selected.is_some() {
-                    return None;
-                }
-                made.selected(task);
-                made.selected?;
-            }
-        }
-        Some(made)
-    }
 }
 
 #[cfg(test)]
@@ -718,9 +639,7 @@ mod tests {
         a.proved(Task::Committee(6), who(4));
         a.proved(Task::Alone(6), None);
         a.proved(Task::Alone(7), who(5));
-        let b = a.to_bytes();
-        assert_eq!(Attribution::from_bytes(&b).as_ref(), Some(&a));
-        assert!(Attribution::from_bytes(&b[1..]).is_none());
+        assert_eq!(journaled(&a), a);
         assert_eq!(work(a.settled(7)), [(who(3).unwrap(), 2)]);
         assert_eq!(work(a.settled(8)), [(who(5).unwrap(), 1)]);
     }
@@ -729,11 +648,11 @@ mod tests {
     fn the_first_prover_keeps_the_entire_range_after_reconstruction() {
         let mut a = Attribution::default();
         prove(&mut a, 3, 6, |_| who(1));
-        let before = a.to_bytes();
-        let mut a = Attribution::from_bytes(&before).unwrap();
+        let before = a.clone();
+        let mut a = journaled(&before);
         prove(&mut a, 3, 6, |_| who(2));
         prove(&mut a, 3, 6, |_| None);
-        assert_eq!(a.to_bytes(), before);
+        assert_eq!(a, before);
         assert_eq!(work(a.settled(7)), [(who(1).unwrap(), pool(4))]);
     }
 
@@ -793,7 +712,7 @@ mod tests {
             prove(&mut a, 0, 0, |_| who(0));
             a.proved(Task::Alone(0), who(1));
             a.selected(choice);
-            let mut a = Attribution::from_bytes(&a.to_bytes()).unwrap();
+            let mut a = journaled(&a);
             let want = if choice == root { (who(0).unwrap(), pool(1)) } else { (who(1).unwrap(), 1) };
             assert_eq!(work(a.settled(1)), [want]);
         }
@@ -806,7 +725,7 @@ mod tests {
         a.selected(Task::Root { first: 0, last: 1 });
         a.proved(Task::Alone(0), who(1));
         assert_eq!(work(a.settled(1)), [(who(1).unwrap(), 1)]);
-        let mut a = Attribution::from_bytes(&a.to_bytes()).unwrap();
+        let mut a = journaled(&a);
         a.proved(Task::Alone(0), who(2));
         a.proved(Task::Root { first: 0, last: 1 }, who(2));
         assert!(work(a.settled(0)).is_empty());
@@ -838,7 +757,7 @@ mod tests {
         a.proved(Task::Alone(0), who(1));
         prove(&mut a, 0, 3, |_| who(2));
         a.selected(span);
-        assert_eq!(Attribution::from_bytes(&a.to_bytes()).as_ref(), Some(&a));
+        assert_eq!(journaled(&a), a);
         a.apply(Event::Observed { next: 4, price: 10 });
         let mut b = journaled(&a);
         assert_eq!(work(b.settled(4)), [(who(0).unwrap(), 1)]);
@@ -867,18 +786,6 @@ mod tests {
             assert_eq!(Event::take(&mut &b[..]), None, "{b:?}");
         }
         assert!(Event::take(&mut &numbers(3, &[4, 5, 5])[..]).is_some() && Event::take(&mut &numbers(4, &[5, 5])[..]).is_some());
-    }
-
-    #[test]
-    fn legacy_arrival_numbers_do_not_select_the_settlement() {
-        let mut b = vec![0; LEGACY_ENTRY];
-        b[0] = 1;
-        b[25..33].copy_from_slice(&u64::MAX.to_le_bytes());
-        b[33] = 1;
-        b[34..].fill(7);
-        let mut a = Attribution::from_bytes(&b).unwrap();
-        a.proved(Task::Alone(0), who(2));
-        assert_eq!(work(a.settled(1)), [([7; 32], 1)]);
     }
 
     /// Every task is drawn, and the most urgent at least once in as many times as there are magnitudes.

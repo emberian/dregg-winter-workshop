@@ -17,8 +17,7 @@
 //!
 //! Which of the two it is, the reader tells by whether a whole frame comes after. A frame is whole by its checksum, and the checksum has a key that is the file's own
 //! ([`HEAD`]): drawn when the file is made, at its beginning, and in no record. So bytes that a stranger had written down, in an order or a proof's address, are never a
-//! frame to the reader, whatever they are and wherever the machine stops; without a key they were, and a power cut in that record left a log that did not open. A file
-//! from before the key is read by the old checksum, as it always was, and written anew under a key the first time it is opened.
+//! frame to the reader, whatever they are and wherever the machine stops. A file that does not begin with its key is not read.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -191,34 +190,22 @@ impl Frames {
         head
     }
 
-    /// The key of the file `raw`. `None`: it has none, and is a log from before there were keys, or no log yet. A beginning that says it has a key and is not one that
-    /// [`Frames::head`] made, for this kind of log, is [`Damage`]: nothing after it can be told from a stranger's bytes.
+    /// The key of the file `raw`, or `None` where nothing is there yet. A beginning that is not one that [`Frames::head`] made, for this kind of log, is [`Damage`]: nothing
+    /// after it can be told from a stranger's bytes.
     pub(crate) fn key_of(&self, raw: &[u8]) -> Result<Option<Key>, Damage> {
-        if !raw.starts_with(HEAD_MARK) {
+        if raw.is_empty() {
             return Ok(None);
         }
-        let key: Option<Key> = raw.get(8..40).map(|k| k.try_into().expect("32 bytes"));
+        let key: Option<Key> = raw.strip_prefix(HEAD_MARK).and_then(|r| r.get(..32)).map(|k| k.try_into().expect("32 bytes"));
         match key {
             Some(key) if raw.get(40..HEAD) == Some(&self.head_sum(&key)[..]) => Ok(Some(key)),
             _ => Err(Damage { offset: 0, reason: "the beginning of the file is not that of a log of this kind".into() }),
         }
     }
 
-    /// Whether `raw` is a log from before there were keys: nothing but zeros, which is what a first append leaves that did not arrive, or a whole first frame by the old
-    /// checksum. A file that begins with neither that nor a key is a log whose beginning is damaged, and its frames cannot be read without the key that was there.
-    fn is_without_key(&self, raw: &[u8]) -> bool {
-        let first = || {
-            let h = raw.get(..FRAME_HEADER)?;
-            let len = u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize;
-            let payload = raw.get(FRAME_HEADER..FRAME_HEADER.checked_add(len)?)?;
-            Some(h[..4] == self.magic && h[8..16] == [0; 8] && self.sum(None, 0, payload) == h[16..24])
-        };
-        raw.iter().all(|b| *b == 0) || first() == Some(true)
-    }
-
-    /// The checksum of frame `seq` around `payload`: under the file's key, or as it was before files had one.
-    pub(crate) fn sum(&self, key: Option<&Key>, seq: u64, payload: &[u8]) -> [u8; 8] {
-        let mut h = key.map_or_else(blake3::Hasher::new, blake3::Hasher::new_keyed);
+    /// The checksum of frame `seq` around `payload`, under the file's key.
+    pub(crate) fn sum(&self, key: &Key, seq: u64, payload: &[u8]) -> [u8; 8] {
+        let mut h = blake3::Hasher::new_keyed(key);
         h.update(self.domain);
         h.update(&seq.to_le_bytes());
         h.update(&(payload.len() as u32).to_le_bytes());
@@ -228,10 +215,6 @@ impl Frames {
 
     /// The frame number `seq` of the file whose key is `key`, around `payload`.
     pub(crate) fn frame(&self, key: &Key, seq: u64, payload: &[u8]) -> Vec<u8> {
-        self.framed(Some(key), seq, payload)
-    }
-
-    fn framed(&self, key: Option<&Key>, seq: u64, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(FRAME_HEADER + payload.len());
         frame.extend_from_slice(&self.magic);
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -241,10 +224,14 @@ impl Frames {
         frame
     }
 
-    /// A frame as a node wrote it before files had a key. Nothing writes one any more.
+    /// A frame as nodes once wrote it, whose checksum has no key: what a log is refused for.
     #[cfg(test)]
     pub(crate) fn frame_without_key(&self, seq: u64, payload: &[u8]) -> Vec<u8> {
-        self.framed(None, seq, payload)
+        let mut frame = self.frame(&[0; 32], seq, payload);
+        let len = (payload.len() as u32).to_le_bytes();
+        let sum = blake3::hash(&[self.domain, &seq.to_le_bytes(), &len, payload].concat());
+        frame[16..FRAME_HEADER].copy_from_slice(&sum.as_bytes()[..8]);
+        frame
     }
 
     /// A file `new` that begins with `key` and has these payloads as its frames, from number 0 on: written and made durable. It is a log once it has a log's name, so a log
@@ -272,10 +259,9 @@ impl Frames {
     }
 
     /// A complete later frame rules out discarding the suffix as a torn append, even
-    /// if the damaged length reaches or passes EOF. Under a key (`Some`) a frame is one that this file's writer made, so this is true of a log that has records after
-    /// the damage and of no other. Without one (`None`, a log from before the key) a frame that a stranger put into a payload counts too, and a power cut in that
-    /// record is refused as damage (Lean's `Unforged`): such a log cannot be told from one whose length was damaged.
-    fn goes_on(&self, key: Option<&Key>, rem: &[u8], seq: u64) -> bool {
+    /// if the damaged length reaches or passes EOF. A whole frame is one that this file's writer made, so this is true of a log that has records after
+    /// the damage and of no other (Lean's `Unforged`).
+    fn goes_on(&self, key: &Key, rem: &[u8], seq: u64) -> bool {
         let whole = |b: &[u8]| {
             let Some(h) = b.get(..FRAME_HEADER) else { return false };
             let (len, n) = (u32::from_le_bytes(h[4..8].try_into().expect("4 bytes")) as usize, u64::from_le_bytes(h[8..16].try_into().expect("8 bytes")));
@@ -286,16 +272,11 @@ impl Frames {
 
     /// What `read` makes of the payloads of a log, in their order from number 0 on, and where in `raw` the last whole frame ends. What a stop left of the last append is
     /// after that end: a header or a payload that is short, one with zeros for what did not arrive, a last frame whose checksum is not its own. Anything else that is
-    /// not a frame, or any of those with a whole frame after it, is [`Damage`]. The frames are read under the file's key ([`Frames::key_of`]), and those of a file
-    /// without one as they were written.
+    /// not a frame, or any of those with a whole frame after it, is [`Damage`]. The frames are read under the file's key ([`Frames::key_of`]).
     pub(crate) fn scan<T, E: From<Damage>>(&self, raw: &[u8], mut read: impl FnMut(u64, &[u8]) -> Result<T, E>) -> Result<(Vec<T>, usize), E> {
-        let key = self.key_of(raw)?;
-        if key.is_none() && !self.is_without_key(raw) {
-            return Err(Damage { offset: 0, reason: "the file begins with neither the key of a log nor a frame from before logs had one".into() }.into());
-        }
-        let key = key.as_ref();
         let mut all = Vec::new();
-        let mut offset = if key.is_some() { HEAD } else { 0 };
+        let Some(key) = &self.key_of(raw)? else { return Ok((all, 0)) };
+        let mut offset = HEAD;
         let mut expected_seq = 0u64;
         let damage = |offset: usize, reason: String| Damage { offset: offset as u64, reason };
 
@@ -320,8 +301,7 @@ impl Frames {
 
             if rem.len() < FRAME_HEADER + len {
                 if self.goes_on(key, rem, expected_seq) {
-                    let old = if key.is_none() { ", or bytes that pass for one in a log from before its checksums had a key" } else { "" };
-                    return Err(damage(offset, format!("incomplete frame precedes intact records{old}")).into());
+                    return Err(damage(offset, "incomplete frame precedes intact records".into()).into());
                 }
                 break;
             }
@@ -382,10 +362,10 @@ impl Log {
         let (key, written) = match had {
             Some(key) => (key, 0),
             None => {
-                // No log yet, or one from before the checksums had a key: the frames it has, under a key of its own. Whenever the machine stops it is that log or this one.
+                // No log yet. It has its name once it is whole.
                 let key = Frames::fresh_key()?;
                 let new = path.with_added_extension("new");
-                let written = kind.beside(&new, &key, &payloads)?.1;
+                let written = kind.beside(&new, &key, None::<&[u8]>)?.1;
                 fs::rename(&new, &path)?;
                 (key, written)
             }
@@ -686,50 +666,46 @@ mod tests {
         assert!(r.log("one", &OTHER).is_err() && r.log("../x", &KIND).is_err() && r.log("", &KIND).is_err());
     }
 
-    /// A log that a node wrote before files had a key is read as it was written, with what a stop left at its end cut off, and is under a key from then on. One whose
-    /// beginning is neither is damaged and is left as it is.
+    /// A log begins with its key. A file that begins otherwise, with frames in it or none, is damaged and is left as it is; and a log that is written anew has another key.
     #[test]
-    fn a_log_from_before_the_key_is_written_anew_under_one() {
+    fn a_log_that_does_not_begin_with_its_key_is_refused_and_kept() {
         const KIND: Frames = Frames { magic: *b"TEST", domain: b"durable.tests" };
         let dir = tempfile::tempdir().unwrap();
         let r = Records::open(dir.path()).unwrap();
-        let at = dir.path().join("old.log");
-        let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 5 + i as usize]).collect();
-        let old: Vec<u8> = payloads.iter().enumerate().flat_map(|(n, p)| KIND.frame_without_key(n as u64, p)).collect();
-        // Half of a fifth frame.
-        fs::write(&at, [&old[..], &KIND.frame_without_key(4, &[9; 40])[..30]].concat()).unwrap();
-        let (mut log, had) = r.log("old", &KIND).unwrap();
-        assert_eq!((had, log.frames()), (payloads.clone(), 4));
-        let now = fs::read(&at).unwrap();
-        let key = KIND.key_of(&now).unwrap().expect("a key");
-        assert_eq!(now, [&KIND.head(&key)[..], &payloads.iter().enumerate().flat_map(|(n, p)| KIND.frame(&key, n as u64, p)).collect::<Vec<u8>>()].concat());
-        assert_eq!(log.written(), now.len() as u64);
-        log.append(&[7]).unwrap();
-        log.rewrite(payloads[..2].to_vec()).unwrap();
-        drop(log);
-        let other = KIND.key_of(&fs::read(&at).unwrap()).unwrap().expect("a key");
-        assert_ne!(key, other, "a log that is written anew has another key");
-        assert_eq!(r.log("old", &KIND).unwrap().1, payloads[..2]);
-        // No log, and a file of zeros, are logs with nothing in them.
-        let at = dir.path().join("none.log");
-        for empty in [None, Some(vec![]), Some(vec![0; 100])] {
-            match empty {
-                None => drop(fs::remove_file(&at)),
-                Some(b) => fs::write(&at, b).unwrap(),
+        let at = dir.path().join("one.log");
+        // No log yet, and a file of no bytes.
+        for empty in [false, true] {
+            if empty {
+                fs::write(&at, []).unwrap();
             }
-            let (log, had) = r.log("none", &KIND).unwrap();
+            let (log, had) = r.log("one", &KIND).unwrap();
             assert!(had.is_empty() && log.frames() == 0 && fs::read(&at).unwrap().len() == HEAD);
         }
-        // The beginning is not there, of a log with a key and of one without: what comes after it is not read, and not written over.
+        let bare = fs::read(&at).unwrap();
+        let (mut log, _) = r.log("one", &KIND).unwrap();
+        (0..4u8).for_each(|i| log.append(&[i; 5]).unwrap());
         let whole = fs::read(&at).unwrap();
-        for (bytes, lost) in [(&now, 0..4), (&now, 0..HEAD), (&now, 8..9), (&now, 40..41), (&whole, 0..1), (&whole, HEAD - 1..HEAD), (&old, 0..1), (&old, 20..21), (&old, FRAME_HEADER..FRAME_HEADER + 1)] {
-            let mut b = bytes.clone();
-            b[lost.clone()].iter_mut().for_each(|x| *x ^= 0x40);
+        log.rewrite([vec![7]]).unwrap();
+        drop(log);
+        assert_ne!(KIND.key_of(&whole).unwrap(), KIND.key_of(&fs::read(&at).unwrap()).unwrap());
+        let changed = |b: &[u8], lost: std::ops::Range<usize>| {
+            let mut b = b.to_vec();
+            b[lost].iter_mut().for_each(|x| *x ^= 0x40);
+            b
+        };
+        let old: Vec<u8> = (0..3u64).flat_map(|n| KIND.frame_without_key(n, &[7; 5])).collect();
+        let torn = [&old[..], &KIND.frame_without_key(3, &[9; 40])[..30]].concat();
+        let bad = [
+            old, torn,
+            changed(&whole, 0..4), changed(&whole, 0..HEAD), changed(&whole, 8..9), changed(&whole, 40..41), changed(&bare, 0..1), changed(&bare, HEAD - 1..HEAD),
+            bare[..HEAD - 1].to_vec(), whole[..7].to_vec(), whole[HEAD..].to_vec(), vec![0; 100],
+        ];
+        for b in bad {
             fs::write(&at, &b).unwrap();
-            assert!(r.log("none", &KIND).is_err(), "{lost:?}");
-            assert_eq!(fs::read(&at).unwrap(), b, "{lost:?}");
+            assert!(r.log("one", &KIND).is_err(), "{b:?}");
+            assert_eq!(fs::read(&at).unwrap(), b);
         }
-        assert!(!dir.path().join("none.log.new").exists());
+        assert!(!dir.path().join("one.log.new").exists());
     }
 
     #[test]

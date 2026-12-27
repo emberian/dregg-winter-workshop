@@ -194,7 +194,7 @@ impl Names {
         w.bytes(&self.dir.to_bytes().expect("a directory of handles alone"));
         w.u64(self.sent);
         w.fixed(&self.mail);
-        w.u32(0); // Empty legacy envelope suffix. The next bytes belong to v2.
+        w.u32(0);
         self.v2.write(&mut w);
         w.finish()
     }
@@ -202,11 +202,9 @@ impl Names {
     pub fn from_bytes(inst: &Root, b: &[u8]) -> Option<Self> {
         let mut r = BinReader::new(b);
         let dir = ObliviousDirectory::from_bytes(r.slice(b.len())?).filter(|d| d.directory_scope() == Self::scope(inst) && d.depth() == DEPTH)?;
-        let (sent, mail, n) = (r.u64()?, r.fixed()?, u64::from(r.u32()?));
-        // Old snapshots may have a suffix of at most 256 envelopes. It
-        // was never part of the opening. Consume it without retaining it.
-        if n > 256 || n > sent { return None; }
-        for _ in 0..n { r.fixed::<ENVELOPE_BYTES>()?; }
+        let (sent, mail) = (r.u64()?, r.fixed()?);
+        // The envelopes are in the archive of batches, and none is here.
+        if r.u32()? != 0 { return None; }
         let v2 = Arc::new(v2::State::read(&Self::scope(inst), &mut r)?);
         r.is_empty().then_some(Names { v2, dir: Arc::new(dir), sent, mail })
     }
@@ -766,13 +764,13 @@ mod tests {
             let bytes: Vec<_> = book.published().iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
             batches.push(published_in(&bytes, 0).unwrap().letters);
         }
-        let mut b = names.to_bytes();
+        let b = names.to_bytes();
         assert_eq!(b.len(), size);
-        b.truncate(size - 4);
-        b.extend(1u32.to_le_bytes());
-        b.extend([42; ENVELOPE_BYTES]);
         let restored = Names::from_bytes(&inst, &b).unwrap();
         assert_eq!(restored.to_bytes(), names.to_bytes());
+        // One that has an envelope is no snapshot.
+        assert_eq!(b[size - 4..], [0; 4]);
+        assert!(Names::from_bytes(&inst, &[&b[..size - 4], &1u32.to_le_bytes()[..], &[42; ENVELOPE_BYTES]].concat()).is_none());
         let read = |i: u64| Ok(batches[i as usize].clone());
         let sent = restored.mail().1;
         let tail = index.page(17, sent, 269, read).unwrap();

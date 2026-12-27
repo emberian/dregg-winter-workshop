@@ -46,10 +46,9 @@ const EVERY: Duration = Duration::from_secs(30);
 /// The record of a payment that is on its way.
 const SENT: &str = "sent";
 /// The log of who made the proofs of batches that are not settled, and of what each settlement made of the accounts. The record of this name says that there is such a
-/// log ([`LOGGED`]), or, on a disk from before there was one, is all of that at once.
+/// log ([`LOGGED`]).
 const MADE: &str = "made";
-/// The record [`MADE`] of a node that keeps the log. A program from before reads it as no snapshot and does not start, where going on without the log would forget who
-/// made the proofs that wait and which batches are settled.
+/// What the record [`MADE`] says. With anything else in it the node does not start: going on would forget who made the proofs that wait and which batches are settled.
 const LOGGED: &[u8] = &[0, 0, 0, 0, 6];
 const FRAMES: Frames = Frames { magic: *b"SSQM", domain: b"solana-squared.provers.made/v1" };
 /// The frames that the log may have beyond twice the proofs that wait, before it is written anew.
@@ -182,13 +181,6 @@ fn read_frame(mut b: &[u8]) -> Option<(Event<Option<Address>>, Vec<(Address, u64
     (earned.len() as u64 == 40 * u64::from(u32::from_le_bytes(*n))).then(|| (e, accounts(earned)))
 }
 
-/// The record [`MADE`] from before there was a log: what each has earned since the beginning whom the last settlement paid, and all the proofs that wait.
-fn read_made(b: &[u8]) -> Option<(Attribution, Vec<(Address, u64)>)> {
-    let (n, b) = b.split_first_chunk::<4>()?;
-    let (earned, made) = b.split_at_checked(40 * u32::from_le_bytes(*n) as usize)?;
-    Some((Attribution::from_bytes(made)?, accounts(earned)))
-}
-
 fn accounts(b: &[u8]) -> Vec<(Address, u64)> {
     b.as_chunks::<40>().0.iter().map(|x| (x[..32].try_into().expect("32 bytes"), u64::from_le_bytes(x[32..].try_into().expect("8 bytes")))).collect()
 }
@@ -221,29 +213,21 @@ impl Till {
             let (who, a) = read().ok_or_else(|| format!("{name}: not what a prover has earned"))?;
             of.insert(who, a);
         }
+        // Before the log is opened, which makes one or cuts off what a stop left of it.
+        if made.as_deref().is_some_and(|b| b != LOGGED) {
+            return Err(UNREAD.into());
+        }
         let (log, frames) = records.log(MADE, &FRAMES).map_err(disk)?;
         let mut journal = Journal { records, log, of, made: Attribution::default(), failed: false, standing: Arc::default() };
-        match made.as_deref() {
-            Some(before) if before != LOGGED => {
-                // This disk is from before there was a log. A stop may have come between that record and the accounts; one in here leaves the record, and this is done again.
-                let (made, earned) = read_made(before).ok_or(UNREAD)?;
-                journal.credit(&earned)?;
-                journal.made = made;
-                journal.anew()?;
-                journal.records.put(MADE, LOGGED).map_err(disk)?;
-            }
-            logged => {
-                for f in &frames {
-                    let (e, earned) = read_frame(f).ok_or(UNREAD)?;
-                    // Whatever was written was news when it was.
-                    journal.made.apply(e).ok_or(UNREAD)?;
-                    // A stop may have come between that frame and the accounts.
-                    journal.credit(&earned)?;
-                }
-                if logged.is_none() {
-                    journal.records.put(MADE, LOGGED).map_err(disk)?;
-                }
-            }
+        for f in &frames {
+            let (e, earned) = read_frame(f).ok_or(UNREAD)?;
+            // Whatever was written was news when it was.
+            journal.made.apply(e).ok_or(UNREAD)?;
+            // A stop may have come between that frame and the accounts.
+            journal.credit(&earned)?;
+        }
+        if made.is_none() {
+            journal.records.put(MADE, LOGGED).map_err(disk)?;
         }
         journal.stands();
         Ok(Till { journal: Arc::new(Mutex::new(journal)), sent, looked: None, most: AT_ONCE, after: None })
@@ -540,14 +524,6 @@ mod tests {
         t.journal.lock().unwrap().made.clone()
     }
 
-    /// The record [`MADE`] that a node wrote which kept no log.
-    fn snapshot(made: &Attribution, earned: &[(Address, u64)]) -> Vec<u8> {
-        let mut b = vec![];
-        write_accounts(&mut b, earned);
-        b.extend(made.to_bytes());
-        b
-    }
-
     /// A thousand proofs that wait cost the disk a thousand frames, where a snapshot at each had cost it half a million entries. Whoever brings one of them again
     /// costs it nothing and gets nothing.
     #[test]
@@ -719,48 +695,19 @@ mod tests {
         }
     }
 
-    /// A disk from before there was a log is read, in both forms that the record had, and from then on the log is what the node goes by. A program from before does
-    /// not take the new record for one of its own.
+    /// A record that says something else than that there is a log stops the node, and stays as it was.
     #[test]
-    fn a_disk_from_before_the_log_is_read_once() {
-        let (ann, ben) = ([0xA7; 32], [0xB7; 32]);
-        let mut was = Attribution::default();
-        was.proved(Task::Alone(4), Some(ann));
-        assert_eq!(was.settled(4), []);
-        (4..=7).map(Task::Child).chain(prover_market::folds(4, 7)).chain([Task::Root { first: 4, last: 7 }]).for_each(|t| was.proved(t, Some(ben)));
-        was.proved(Task::Committee(9), None);
-        was.selected(Task::Root { first: 4, last: 7 });
-        let old = snapshot(&was, &[(ann, 50)]);
-        // The older form: an entry of 66 bytes for each proof, with the number of its arrival, and no frontier.
-        let mut oldest = vec![0; 4 + 66];
-        oldest[4] = 1;
-        oldest[4 + 25..4 + 33].copy_from_slice(&u64::MAX.to_le_bytes());
-        oldest[4 + 33] = 1;
-        oldest[4 + 34..].fill(0xA7);
-        let mut first = Attribution::default();
-        first.proved(Task::Alone(0), Some(ann));
-        for (record, want, credit) in [(old, was, 50), (oldest, first, 0)] {
-            let dir = tempfile::tempdir().unwrap();
-            let put = |b: &[u8]| Records::open(dir.path()).unwrap().put(MADE, b).unwrap();
-            put(&record);
-            let t = Till::open(dir.path()).unwrap();
-            assert_eq!((made(&t), t.owes(&ann)), (want.clone(), credit), "a stop came between the record and the account");
-            assert_eq!(t.journal.lock().unwrap().records.get(MADE).unwrap().unwrap(), LOGGED);
-            assert_eq!(on_disk(dir.path()).len(), want.changes().count());
-            drop(t);
-            // It stopped before the record said that there is a log.
-            put(&record);
-            let mut t = Till::open(dir.path()).unwrap();
-            assert_eq!((made(&t), t.owes(&ann)), (want.clone(), credit));
-            let next = want.changes().filter_map(|e| if let Event::Proved { task, .. } = e { Some(task.last() + 1) } else { None }).min().unwrap();
-            t.hears(Event::Proved { by: Some(ben), task: Task::Alone(next - 1) }, 2).unwrap();
-            t.hears(Event::Settled { next: 8 }, 2).unwrap();
-            drop(t);
-            let t = Till::open(dir.path()).unwrap();
-            let pool = 2 * prover_market::pool(4);
-            assert_eq!([ann, ben].map(|k| t.owes(&k)), if credit > 0 { [credit, pool] } else { [2, 0] });
+    fn a_disk_with_another_record_of_the_provers_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |b: &[u8]| Records::open(dir.path()).unwrap().put(MADE, b).unwrap();
+        for other in [&[][..], &[0, 0, 0, 0], &[0, 0, 0, 0, 5], &[0; 4 + 66]] {
+            put(other);
+            assert_eq!(Till::open(dir.path()).err().as_deref(), Some(UNREAD), "{other:?}");
+            assert_eq!(Records::open(dir.path()).unwrap().get(MADE).unwrap().unwrap(), other);
+            assert!(!dir.path().join("made.log").exists());
         }
-        assert!(read_made(LOGGED).is_none() && Attribution::from_bytes(&LOGGED[4..]).is_none());
+        put(LOGGED);
+        assert!(Till::open(dir.path()).is_ok());
     }
 
     #[test]

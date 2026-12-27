@@ -8,7 +8,7 @@
 //!
 //! The first of these takes that nothing in a record passes for a frame (`Unforged`). Records have what strangers sent: a batch's orders, an order of a flow curve, a
 //! header that a sequencer made. So a frame's checksum is under a key that the file begins with and that no record has ([`crate::durable`]): a stranger who knows the
-//! format and every number makes no frame. A log from before the key is read as it was written, once, and written anew under one ([`Wal::open`]).
+//! format and every number makes no frame.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -888,8 +888,7 @@ pub struct Wal {
 
 impl Wal {
     /// Open or create the WAL in `dir`, replaying all intact frames and truncating any torn trailing write
-    /// left by an unclean shutdown or power failure. A log whose frames have no key, as nodes wrote them before, is read by the old rule and written anew under a key
-    /// before anything is appended: whenever the machine stops it is that log or the new one, whole.
+    /// left by an unclean shutdown or power failure.
     pub fn open(dir: impl AsRef<Path>) -> Result<(Self, Vec<WalRecord>), WalError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|source| WalError::Io { path: dir.clone(), source })?;
@@ -915,8 +914,8 @@ impl Wal {
         let key = match had {
             Some(key) => key,
             None => {
-                // No log yet, or one from before the checksums had a key.
-                let (tmp, key) = beside(&dir, &records)?;
+                // No log yet.
+                let (tmp, key) = beside(&dir, &[])?;
                 fs::rename(&tmp, &path).map_err(|source| WalError::Io { path: path.clone(), source })?;
                 key
             }
@@ -1581,7 +1580,7 @@ mod tests {
         let payload = [&sample_records()[1].to_bytes()[..], &[7; 32]].concat();
         let mut b = fs::read(&path).unwrap();
         let key = FRAMES.key_of(&b).unwrap().expect("a key");
-        b.extend([&FRAMES.magic[..], &(payload.len() as u32).to_le_bytes(), &1u64.to_le_bytes(), &FRAMES.sum(Some(&key), 1, &payload), &payload].concat());
+        b.extend([&FRAMES.magic[..], &(payload.len() as u32).to_le_bytes(), &1u64.to_le_bytes(), &FRAMES.sum(&key, 1, &payload), &payload].concat());
         fs::write(&path, &b).unwrap();
         assert!(matches!(Wal::open(dir.path()), Err(WalError::Foreign { seq: 1 })));
         assert_eq!(fs::read(&path).unwrap(), b);
@@ -1796,8 +1795,7 @@ mod tests {
 
     /// What a stranger can have a node write down: frames of this log for the numbers to come, whole by everything that is known outside the node, which is all but the
     /// file's key. They are in an order of a flow curve, the power goes while that record is written, and any part of it is on the disk. The log opens, with what was
-    /// said before; and the record itself when all of it arrived. The same bytes in a log from before the key keep it shut, which is what the key is for: a node whose
-    /// log a stranger could close for good at the next power cut.
+    /// said before; and the record itself when all of it arrived. Without a key such an order would close the log for good at the next power cut.
     #[test]
     fn a_strangers_frames_in_a_record_never_keep_the_log_shut() {
         let before = sample_records();
@@ -1806,7 +1804,6 @@ mod tests {
             let mut order = vec![0x7Bu8; 9];
             for n in [next, next + 1, next + 2, u64::MAX] {
                 for p in [&inner[..], &[][..]] {
-                    order.extend(FRAMES.frame_without_key(n, p));
                     // A key that is not the file's: one that is guessed, and what another file's frames are.
                     order.extend(FRAMES.frame(&[0; 32], n, p));
                     order.extend([0x7D; 3]);
@@ -1841,77 +1838,26 @@ mod tests {
                 assert_eq!(Wal::open(dir.path()).unwrap().1.len(), read.len() + 1);
             }
         }
-
-        // The same records and the same cuts in a log from before the key. Where one of the stranger's frames for a later number arrived whole and the record did not, the
-        // log is called damaged and is not opened, as a log whose length was damaged before records that are there has to be; and it is left as it is.
-        let old: Vec<u8> = all.iter().enumerate().flat_map(|(n, r)| FRAMES.frame_without_key(n as u64, &r.to_bytes())).collect();
-        let start = old.len() - (FRAME_HEADER + last.to_bytes().len());
-        let (mut shut, mut open) = (0, 0);
-        for (i, b) in cuts(&old, start).iter().enumerate() {
-            match scan(b) {
-                Ok((read, _)) => {
-                    assert_eq!(read.len(), before.len() + usize::from(b.starts_with(&old)), "cut {i}");
-                    open += 1;
-                }
-                Err(WalError::Corrupt { offset, .. }) => {
-                    assert_eq!(offset, start as u64, "cut {i}");
-                    if shut % 97 == 0 {
-                        let dir = tempfile::tempdir().unwrap();
-                        let path = dir.path().join(WAL_FILENAME);
-                        fs::write(&path, b).unwrap();
-                        assert!(matches!(Wal::open(dir.path()), Err(WalError::Corrupt { .. })));
-                        assert_eq!(fs::read(&path).unwrap(), *b);
-                    }
-                    shut += 1;
-                }
-                Err(e) => panic!("cut {i}: {e}"),
-            }
-        }
-        assert!(shut > 500 && open > 100, "{shut} shut, {open} open");
     }
 
-    /// A node that goes on from a log without a key reads every record of it, cuts off what a stop left, and has the log under a key before it appends: the old log or the
-    /// new one, whole, wherever that stops. A log that is written anew has another key. What a member said is said again from either.
+    /// A log that does not begin with its key is damaged, and is kept: nothing in it can be told from what a stranger sent.
     #[test]
-    fn a_log_from_before_the_key_is_read_and_written_anew_under_one() {
-        let all = sample_records();
-        let old: Vec<u8> = all.iter().enumerate().flat_map(|(n, r)| FRAMES.frame_without_key(n as u64, &r.to_bytes())).collect();
-        let torn = FRAMES.frame_without_key(all.len() as u64, &all[0].to_bytes())[..FRAME_HEADER + 9].to_vec();
+    fn a_log_that_does_not_begin_with_its_key_is_kept_shut() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(WAL_FILENAME);
-        fs::write(&path, [&old[..], &torn[..]].concat()).unwrap();
-        // A reader changes nothing.
-        assert_eq!(Wal::read(dir.path()).unwrap(), (all.clone(), torn.len() as u64));
-        assert_eq!(fs::read(&path).unwrap().len(), old.len() + torn.len());
-        let (mut wal, read) = Wal::open(dir.path()).unwrap();
-        assert_eq!((read, wal.next_seq(), wal.truncated_torn_bytes()), (all.clone(), all.len() as u64, torn.len() as u64));
-        let now = fs::read(&path).unwrap();
-        let key = FRAMES.key_of(&now).unwrap().expect("a key");
-        assert_eq!(now, [&FRAMES.head(&key)[..], &all.iter().enumerate().flat_map(|(n, r)| FRAMES.frame(&key, n as u64, &r.to_bytes())).collect::<Vec<u8>>()].concat());
-        assert!(!dir.path().join("node.wal.tmp").exists());
-        assert_eq!(wal.append(&all[0]).unwrap(), all.len() as u64);
-        wal.compact(&all[..2]).unwrap();
-        assert_ne!(FRAMES.key_of(&fs::read(&path).unwrap()).unwrap(), Some(key));
-        wal.append(&all[2]).unwrap();
+        let (mut wal, _) = Wal::open(dir.path()).unwrap();
+        sample_records().iter().for_each(|r| drop(wal.append(r).unwrap()));
+        let path = wal.path().to_path_buf();
         drop(wal);
-        assert_eq!((Wal::read(dir.path()).unwrap(), Wal::open(dir.path()).unwrap().1), ((all[..3].to_vec(), 0), all[..3].to_vec()));
-
-        // Damage in a log without a key is damage as it was, and that log is kept: at its beginning, where it is no log of either kind, and in its middle.
-        for at in [2, FRAME_HEADER + 1, old.len() / 2] {
-            let mut b = old.clone();
-            b[at] ^= 1;
-            fs::write(&path, &b).unwrap();
-            assert!(matches!(Wal::open(dir.path()), Err(WalError::Corrupt { .. })), "{at}");
+        let whole = fs::read(&path).unwrap();
+        let old: Vec<u8> = sample_records().iter().enumerate().flat_map(|(n, r)| FRAMES.frame_without_key(n as u64, &r.to_bytes())).collect();
+        let torn = [&old[..], &FRAMES.frame_without_key(99, &[1; 40])[..FRAME_HEADER + 9]].concat();
+        for b in [&old[..], &torn, &whole[HEAD..], &whole[..HEAD - 1], &whole[1..]] {
+            fs::write(&path, b).unwrap();
+            assert!(matches!(Wal::open(dir.path()), Err(WalError::Corrupt { offset: 0, .. })));
             assert_eq!(fs::read(&path).unwrap(), b);
         }
-        // What was signed under a number in the old log is refused another way in the new one.
-        let dir = tempfile::tempdir().unwrap();
-        let seal = WalRecord::WitnessAnchorSeal { log_seq: 7, inputs_root: [0xAA; 32], zoda_da_root: [0xBB; 32], vote_wire: vec![1, 2, 3, 4] };
-        fs::write(dir.path().join(WAL_FILENAME), FRAMES.frame_without_key(0, &seal.to_bytes())).unwrap();
-        let (mut wal, read) = Wal::open(dir.path()).unwrap();
-        let mut replay = ReplayState::from_records(&read);
-        assert!(wal.record_witness_seal_once(&mut replay, 7, [0xCC; 32], [0xBB; 32], || Ok(vec![9])).unwrap_err().contains("SignsOnce"));
-        assert_eq!(wal.record_witness_seal_once(&mut replay, 7, [0xAA; 32], [0xBB; 32], || Err("again".into())).unwrap(), vec![1, 2, 3, 4]);
+        fs::write(&path, &whole).unwrap();
+        assert_eq!(Wal::open(dir.path()).unwrap().1, sample_records());
     }
 
     /// A ticket is used once, whatever becomes of the record of its release: below a floor, in a log that is written anew and in the next life, whose keys are made from the secret again.
