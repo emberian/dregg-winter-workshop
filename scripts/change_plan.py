@@ -574,6 +574,8 @@ def plan(tree, base, paths):
             crates[d].add(f)
         elif f.endswith('.sh') or f in ('scripts/check-consensus-wave', 'scripts/release-node'):
             jobs.append(Job('lb', ('bash', '-n', f)))
+        elif f == 'scripts/check-cohort-cutover':
+            jobs.append(Job('lb', (f, '--self-test')))
         elif Path(f).name == '.gitignore':
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
         elif f.startswith('dreggference/web/') and f.endswith('.txt') and (readers := tree.includers(f)):
