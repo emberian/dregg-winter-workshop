@@ -1753,6 +1753,9 @@ impl Drop for PrssTerm {
     }
 }
 
+/// Maximum number of per-epoch Shamir slot-pad entries stored in a `FlowHintSlabShare`.
+pub const FLOW_MAX_HINT_SLOTS: u32 = 1 << 20;
+
 /// Pre-dealt rolling slab of degree-`2f` Hint-MLWE flood shares for large committees (`N > 10`).
 #[derive(Clone)]
 pub struct FlowHintSlabShare {
@@ -2420,20 +2423,29 @@ impl FlowKeyDeal {
 }
 
 impl FlowSeatSecret {
-    /// The secret as its holder keeps it on disk. Only a deal whose shares need no pre-dealt pads has this form: a pad is good for one batch, and a file would give it out again.
+    /// The secret as its holder keeps it on disk. Legacy `FLOWSEC1` deals with pre-dealt pads return `None`.
+    /// `FLOWSEC3` wire-ceremony shares serialize either PRSS terms (`N <= 10`) or Shamir slot-pad slabs (`11 <= N <= 128`).
     pub fn to_bytes(&self) -> Option<zeroize::Zeroizing<Vec<u8>>> {
-        if self.hint_slab.is_some() {
-            return None;
-        }
         // FLOWSEC3 has only the aggregate Shamir evaluation. It can move to an unrelated roster.
         let shamir_only = self.backup_from_dealer_ntt.is_empty();
+        if !shamir_only && self.hint_slab.is_some() {
+            return None;
+        }
+        if shamir_only && self.hint_slab.is_some() && !self.prss_terms.is_empty() {
+            return None;
+        }
         let additive = if shamir_only { &[][..] } else { &self.s_additive_ntt[..] };
         let polys = FLOW_RANK + additive.len() + self.backup_from_dealer_ntt.len() * FLOW_RANK;
+        let slab_extra = if shamir_only {
+            self.hint_slab.as_ref().map_or(0, |s| 12 + s.hint_evals.len() * FLOW_DEGREE * 16)
+        } else {
+            0
+        };
         let escrow_extra = self.escrow.as_ref().map_or(0, |e| {
             4 + 32 + e.subset_z_at_seat.len() * 16 + usize::from(self.num_seats) * e.subset_z_at_seat.len() * 32
         });
         let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
-            18 + polys * FLOW_DEGREE * 16 + 64 + self.prss_terms.len() * 48 + escrow_extra,
+            18 + polys * FLOW_DEGREE * 16 + 64 + self.prss_terms.len() * 48 + slab_extra + escrow_extra,
         ));
         out.extend_from_slice(if shamir_only { b"FLOWSEC3" } else if self.escrow.is_some() { b"FLOWSEC2" } else { b"FLOWSEC1" });
         for n in [self.seat, self.num_seats, self.threshold, self.backup_from_dealer_ntt.len() as u16, self.prss_terms.len() as u16] {
@@ -2447,6 +2459,15 @@ impl FlowSeatSecret {
         for t in &self.prss_terms {
             out.extend_from_slice(&t.seed);
             t.z_at_seat.iter().for_each(|z| out.extend_from_slice(&z.to_le_bytes()));
+        }
+        if shamir_only
+            && let Some(slab) = &self.hint_slab
+        {
+            out.extend_from_slice(&slab.first_log_seq.to_le_bytes());
+            out.extend_from_slice(&(slab.hint_evals.len() as u32).to_le_bytes());
+            for c in slab.hint_evals.iter().flatten().flatten() {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
         }
         if let Some(esc) = &self.escrow {
             out.extend_from_slice(&esc.outer_threshold.to_le_bytes());
@@ -2512,9 +2533,12 @@ impl FlowSeatSecret {
         if num_seats == 0 || num_seats > 2048 || seat >= num_seats || !(1..=num_seats).contains(&threshold) || dealers != (if shamir_only { 0 } else { num_seats }) {
             return Err(FlowError::InvalidParameters);
         }
-        // In a wire ceremony an operator has a seed for every (t-1)-set excluding itself.
-        if shamir_only && (num_seats > 10
-            || binom_bounded(usize::from(num_seats - 1), usize::from(threshold - 1), 252) != Some(usize::from(terms)))
+        // In a wire ceremony:
+        // - With PRSS (`terms > 0`), an operator has a seed for every (t-1)-set excluding itself (binomial <= 252).
+        // - With Shamir slot-pad slabs (`terms == 0`, used for N > 10 up to 128), `hint_slab` follows `signing_secret`.
+        if shamir_only
+            && terms > 0
+            && binom_bounded(usize::from(num_seats - 1), usize::from(threshold - 1), 252) != Some(usize::from(terms))
         {
             return Err(FlowError::InvalidParameters);
         }
@@ -2524,6 +2548,33 @@ impl FlowSeatSecret {
         let local_flood_seed = take(&mut b)?;
         let signing_secret = take(&mut b)?;
         let prss_terms = (0..terms).map(|_| Ok(PrssTerm { seed: take(&mut b)?, z_at_seat: residues(&mut b)? })).collect::<Result<_, FlowError>>()?;
+        let hint_slab = if shamir_only && terms == 0 {
+            if b.len() < 12 {
+                return Err(FlowError::InvalidParameters);
+            }
+            let first_log_seq = u64::from_le_bytes(take(&mut b)?);
+            let slots = u32::from_le_bytes(take(&mut b)?);
+            if !(1..=FLOW_MAX_HINT_SLOTS).contains(&slots)
+                || first_log_seq.checked_add(u64::from(slots)).is_none()
+            {
+                return Err(FlowError::InvalidParameters);
+            }
+            let expected_bytes = (slots as usize)
+                .checked_mul(FLOW_DEGREE * 16)
+                .ok_or(FlowError::MalformedWireBytes)?;
+            if b.len() != expected_bytes {
+                return Err(FlowError::MalformedWireBytes);
+            }
+            let mut hint_evals = vec![[[0u64; 2]; FLOW_DEGREE]; slots as usize];
+            for poly in &mut hint_evals {
+                for c in poly.iter_mut() {
+                    *c = residues(&mut b)?;
+                }
+            }
+            Some(FlowHintSlabShare { first_log_seq, hint_evals })
+        } else {
+            None
+        };
         let escrow = if has_escrow {
             let outer_threshold = u16::from_le_bytes(take(&mut b)?);
             let sub_count = usize::from(u16::from_le_bytes(take(&mut b)?));
@@ -2559,7 +2610,7 @@ impl FlowSeatSecret {
             backup_from_dealer_ntt,
             local_flood_seed,
             prss_terms,
-            hint_slab: None,
+            hint_slab,
             signing_secret,
             escrow,
         };

@@ -108,6 +108,92 @@ impl Quorum {
         Self::checked(Quorum { threshold: 2 * all as u64 / 3 + 1, members: keys.into_iter().zip(stakes.iter().map(|s| s / one)).collect() })
     }
 
+    /// Stake-weighted active quorum where passive keyless stake (and any member with `0` active
+    /// stake) receives `0` active voting weight while still counting in the total-stake denominator.
+    /// Strictly refuses rotation when key-ready stake is `<= 2/3` of total stake rather than
+    /// installing a broken quorum.
+    pub fn by_active_stake(ready: &[(Root, u64)], passive_stake: u64) -> Result<Self, String> {
+        let active: Vec<(Root, u64)> = ready.iter().copied().filter(|&(_, s)| s > 0).collect();
+        let ready_stake = active.iter().try_fold(0u64, |acc, &(_, s)| acc.checked_add(s)).ok_or("active stake overflow")?;
+        let total_stake = ready_stake.checked_add(passive_stake).ok_or("total stake overflow")?;
+        if total_stake == 0 || !dsig_solana_wire::finality::quorum(ready_stake, total_stake) {
+            return Err(format!(
+                "key-ready stake {ready_stake} is at most two thirds of total stake {total_stake}: refusing rotation rather than installing a broken quorum"
+            ));
+        }
+        let g = active.iter().map(|&(_, s)| s).fold(passive_stake, gcd).max(1);
+        let all = u128::from(total_stake / g);
+        if all <= u128::from(MOST_PLACES) {
+            let threshold = 2 * (all as u64) / 3 + 1;
+            let members: Vec<(Root, u64)> = active.into_iter().map(|(k, s)| (k, s / g)).collect();
+            let active_places: u64 = members.iter().map(|m| m.1).sum();
+            if active_places < threshold {
+                return Err("key-ready active places fall below the supermajority threshold".into());
+            }
+            return Self::checked(Quorum { threshold, members });
+        }
+        // Quantize onto <= MOST_PLACES proportional to total_stake while keeping passive keyless stake at 0 weight.
+        // Every quantized quorum MUST guarantee strict `> 2/3` total-stake safety via exact minimum-stake DP
+        // (`least[threshold] > 2/3 * total_stake`), preferring a seating that also satisfies `Seating::opens`.
+        let stakes: Vec<u64> = active.iter().map(|&(_, s)| s).collect();
+        let min_stake_for_places = |seats: &[u32]| -> Vec<Option<u64>> {
+            let n = seats.iter().sum::<u32>() as usize;
+            let mut least = vec![None; n + 1];
+            least[0] = Some(0u64);
+            for (&w, &st) in seats.iter().zip(&stakes) {
+                let w = w as usize;
+                for k in (0..=n).rev() {
+                    let with = least[k.saturating_sub(w)].and_then(|s: u64| s.checked_add(st));
+                    least[k] = [least[k], with].into_iter().flatten().min();
+                }
+            }
+            least
+        };
+        let mut fallback: Option<(u32, Quorum)> = None;
+        for cap in (active.len() as u64).max(4)..=(2 * MOST_PLACES) {
+            let seats: Vec<u32> = stakes
+                .iter()
+                .map(|&s| dsig_solana_wire::finality::seats(cap, total_stake, s) as u32)
+                .collect();
+            let active_sum: u32 = seats.iter().sum();
+            if active_sum == 0 || u64::from(active_sum) > MOST_PLACES {
+                continue;
+            }
+            let least = min_stake_for_places(&seats);
+            // Smallest threshold guaranteeing that EVERY signing subset holds strictly > 2/3 of total_stake.
+            let Some(min_safe) = (1..=active_sum as usize)
+                .find(|&t| least[t].is_some_and(|s| dsig_solana_wire::finality::quorum(s, total_stake)))
+                .map(|t| t as u32)
+            else {
+                continue;
+            };
+            let members: Vec<(Root, u64)> = active
+                .iter()
+                .zip(&seats)
+                .filter_map(|(&(k, _), &w)| (w > 0).then_some((k, u64::from(w))))
+                .collect();
+            // First prefer the highest threshold in `min_safe..=active_sum` that also satisfies `Seating::opens`.
+            if let Some(t) = (min_safe..=active_sum).rev().find(|&t| {
+                let seating = crate::slots::Seating { seats: seats.clone(), threshold: t };
+                seating.opens(&stakes, total_stake) && seating.shut(&stakes, total_stake)
+            }) {
+                if let Ok(q) = Self::checked(Quorum { threshold: u64::from(t), members: members.clone() }) {
+                    return Ok(q);
+                }
+            }
+            // Otherwise track the highest-resolution strictly-safe quorum (`active_sum <= MOST_PLACES`, `3 * least[min_safe] > 2 * total_stake`).
+            if fallback.as_ref().is_none_or(|(best_sum, _)| active_sum > *best_sum) {
+                if let Ok(q) = Self::checked(Quorum { threshold: u64::from(min_safe), members }) {
+                    fallback = Some((active_sum, q));
+                }
+            }
+        }
+        if let Some((_, q)) = fallback {
+            return Ok(q);
+        }
+        Err(format!("cannot represent key-ready stake {ready_stake} of {total_stake} in at most {MOST_PLACES} active places"))
+    }
+
     fn checked(self) -> Result<Self, String> {
         let mut keys: Vec<_> = self.members.iter().map(|m| m.0).collect();
         keys.sort_unstable();
@@ -597,5 +683,33 @@ mod tests {
         assert!(Quorum::by_stake(keys.clone(), &[101, 25, 20, 10, 5]).is_err());
         assert!(Quorum::by_stake(keys.clone(), &[40, 25, 20, 10, 0]).is_err());
         assert!(Quorum::each(vec![keys[0]; 2], 1).is_err() && Quorum::each(keys.clone(), 6).is_err() && Quorum::each(keys, 0).is_err());
+    }
+
+    /// Passive keyless stake receives `0` active voting weight while still counting in the total-stake
+    /// denominator; exact `2/3` and `< 2/3` key-ready stake strictly refuse rotation rather than
+    /// installing a broken quorum.
+    #[test]
+    fn active_stake_quorum_zeros_passive_keyless_stake_and_refuses_two_thirds() {
+        let keys: Vec<Root> = (1..=6).map(|i| [i; 4]).collect();
+        // Exact 2/3 ready (60 active, 30 passive -> 60/90 = 2/3) and < 2/3 ready (59/90) MUST be refused!
+        let active_60 = vec![(keys[0], 25), (keys[1], 20), (keys[2], 15)];
+        assert!(Quorum::by_active_stake(&active_60, 30).unwrap_err().contains("refusing rotation"));
+        assert!(Quorum::by_active_stake(&active_60, 31).is_err());
+        // Strictly > 2/3 ready (65 active, 25 passive -> 65/90 > 2/3): passive gets 0 active voting weight!
+        let active_65 = vec![(keys[0], 25), (keys[1], 20), (keys[2], 20), (keys[3], 0)];
+        let q = Quorum::by_active_stake(&active_65, 25).unwrap();
+        // Zero-stake seat excluded (0 active voting weight), passive excluded (0 active voting weight),
+        // total places = 90/5 = 18, threshold = 2*18/3 + 1 = 13 (65/5 = 13 active places >= 13!).
+        assert_eq!(q.members.len(), 3);
+        assert_eq!((q.threshold, q.members.iter().map(|m| m.1).collect::<Vec<_>>()), (13, vec![5, 4, 4]));
+        // Large unequal-stake committee (> MOST_PLACES raw sum, 28 active + passive) quantizes cleanly!
+        let keys_28: Vec<Root> = (1..=28u64).map(|i| [i, 0, 0, 0]).collect();
+        let active_28: Vec<(Root, u64)> = keys_28.iter().enumerate().map(|(i, &k)| (k, if i < 4 { 100 } else { 30 })).collect();
+        // Active total = 400 + 24*30 = 1120. Passive = 200 (1120/1320 = 84.8% > 2/3).
+        let q28 = Quorum::by_active_stake(&active_28, 200).unwrap();
+        assert!(q28.members.iter().map(|m| m.1).sum::<u64>() <= MOST_PLACES);
+        assert!(q28.members.iter().map(|m| m.1).sum::<u64>() >= q28.threshold);
+        // Passive = 560 -> active 1120 of 1680 = exact 2/3 -> refused!
+        assert!(Quorum::by_active_stake(&active_28, 560).is_err());
     }
 }

@@ -28,6 +28,7 @@ use super::flow_curve::{
     ShoupFactor, csub64, make_factor, mul_shoup_lazy, mul_shoup,
     derive_seat_pubkey_and_sign, flow_share_signing_message, i128_to_crt, inv_mod_prime, mul_mod, neg_mod, pow_mod, sample_hint_flood_poly, shake256_xof, sub_mod,
 };
+use super::flow_handover::{galois_automorphism_ntt, galois_automorphism_rq, galois_inv_512, venue_galois_exp};
 
 pub type Hash = [u8; 32];
 
@@ -47,7 +48,7 @@ pub const SHOWN: usize = 2 * ROW + OPENED;
 pub const PLACES: usize = 2048;
 const DEPTH: usize = PLACES.trailing_zeros() as usize;
 /// Slots of a window, at the most.
-pub const MOST_SLOTS: u32 = 1 << 20;
+pub const MOST_SLOTS: u32 = super::flow_curve::FLOW_MAX_HINT_SLOTS;
 /// What the noise of a slot is drawn with, apart from what a batch's own noise is.
 const PAD_TAG: u32 = 0x5348_4B31;
 
@@ -502,9 +503,22 @@ fn turned(digest: &[u8; 32], i: usize) -> (usize, bool) {
 
 /// What a proof is of: whose share, of which batch, under which roots. Of the sum it names what a share is made of, its venue and its `U`, and no more: two sums with the same share have
 /// the same proof, and a slot's rows are opened at the same places for both.
-fn statement(key: &Hash, slot: &Hash, digest: &Hash, share: &FlowBatchShare) -> Hash {
+fn statement_for_venue(key: &Hash, slot: &Hash, digest: &Hash, share: &FlowBatchShare, galois_exp: u16) -> Hash {
     let numbers = share.d_share.as_flattened().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
-    hash(&[b"ssq/flow-share/statement/v1", key, slot, &share.seat.to_le_bytes(), &share.log_seq.to_le_bytes(), digest, &numbers])
+    if galois_exp == 1 {
+        hash(&[b"ssq/flow-share/statement/v1", key, slot, &share.seat.to_le_bytes(), &share.log_seq.to_le_bytes(), digest, &numbers])
+    } else {
+        hash(&[
+            b"ssq/flow-share/statement-venue/v1",
+            key,
+            slot,
+            &share.seat.to_le_bytes(),
+            &share.log_seq.to_le_bytes(),
+            &galois_exp.to_le_bytes(),
+            digest,
+            &numbers,
+        ])
+    }
 }
 
 /// For each combination and prime: the line that each row is multiplied by, as a polynomial, and what the products sum to at the roots if the share is the rows'.
@@ -514,11 +528,21 @@ struct Lines {
 }
 
 impl Lines {
-    fn of(statement: &Hash, digest: &Hash, u_hat: &[CrtPoly], share: &FlowBatchShare) -> Self {
+    /// Same linear combination for a Galois-derived venue `σ_k`: since `σ_k` is an isometric ring
+    /// automorphism (`σ_k^T = σ_{k^{-1}}`), `w^T (σ_k(<s_i, σ_{k^{-1}}(U)>) + turned(pad))` equals
+    /// `(σ_{k^{-1}}(w))^T <s_i, σ_{k^{-1}}(U)> + w^T turned(pad)`, proving all 128 Galois venues
+    /// directly against the single base `FlowShareKeys` commitment (`galois_exp == 1` is identical).
+    fn of_venue(statement: &Hash, digest: &Hash, u_hat: &[CrtPoly], share: &FlowBatchShare, galois_exp: u16) -> Self {
         // The points that the transform evaluates at, in its order: those of the polynomial `x`.
         let mut x = [[0u64; 2]; ROW];
         x[1] = [1, 1];
         let points = crt_ntt256(&x);
+        let k_inv = if galois_exp == 1 { 1 } else { galois_inv_512(galois_exp) };
+        let u_eff: Vec<CrtPoly> = if galois_exp == 1 {
+            u_hat.to_vec()
+        } else {
+            u_hat.iter().map(|u| galois_automorphism_ntt(u, k_inv).expect("odd galois_exp")).collect()
+        };
         let mut draw = Draw::of(&[b"ssq/flow-share/combination/v1", statement]);
         let mut lines: [[Vec<[u64; ROW]>; 2]; CHALLENGES] = Default::default();
         let mut sums = [[0u64; 2]; CHALLENGES];
@@ -528,15 +552,20 @@ impl Lines {
             for w in weights.iter_mut() {
                 *w = [draw.below(Q0), draw.below(Q1)];
             }
+            let dot_weights = if galois_exp == 1 {
+                weights
+            } else {
+                galois_automorphism_rq(&weights, k_inv).expect("odd galois_exp")
+            };
             // The same combination of the transform's 256 outputs: `sum_i w_i x_i = sum_c g_c X_c` with `g_c = -t_c / 256 * W(t_c)`, `W` the weights read backwards and `t_c` the points.
-            let mut backwards = weights;
+            let mut backwards = dot_weights;
             backwards.reverse();
             let back = crt_ntt256(&backwards);
             for (p, &q) in PRIMES.iter().enumerate() {
                 let scale = tables(p).scale[ROW.trailing_zeros() as usize];
                 let g: [u64; ROW] = std::array::from_fn(|c| mul(mul_shoup(scale, neg_mod(points[c][p], q), q), back[c][p], p));
                 of[p].reserve_exact(SECRET_ROWS);
-                for u in u_hat {
+                for u in &u_eff {
                     let mut line: [u64; ROW] = std::array::from_fn(|c| mul(g[c], u[c][p], p));
                     transform(&mut line, p, true);
                     of[p].push(line);
@@ -623,11 +652,36 @@ impl FlowSeatSecret {
 
     /// This seat's share of `sum`, the batch `log_seq`, with that slot's pad: the share that [`Self::prove_share`] proves. The slot is good for this one batch, whatever its venue.
     pub fn partial_decrypt_in_slot(&self, prover: &FlowShareProver, sum: &FlowBatchAggregate, log_seq: u64) -> Result<FlowBatchShare, FlowError> {
+        self.partial_decrypt_in_slot_for_venue(prover, sum, log_seq, 1)
+    }
+
+    /// Slot-proved partial decryption for the Galois-derived venue key `σ_{venue_galois_exp(sum.venue_id)}`
+    /// using the seat's single base `FlowShareProver` (zero extra `FlowShareKeys` per venue).
+    pub fn partial_decrypt_in_slot_venue(&self, prover: &FlowShareProver, sum: &FlowBatchAggregate, log_seq: u64) -> Result<FlowBatchShare, FlowError> {
+        self.partial_decrypt_in_slot_for_venue(prover, sum, log_seq, venue_galois_exp(&sum.venue_id))
+    }
+
+    /// Slot-proved partial decryption for an explicit odd cyclotomic exponent `galois_exp`.
+    pub fn partial_decrypt_in_slot_for_venue(
+        &self, prover: &FlowShareProver, sum: &FlowBatchAggregate, log_seq: u64, galois_exp: u16,
+    ) -> Result<FlowBatchShare, FlowError> {
+        if (galois_exp & 1) == 0 {
+            return Err(FlowError::InvalidParameters);
+        }
         if prover.seat != self.seat || !prover.covers(log_seq) {
             return Err(FlowError::HintUnavailable);
         }
         let digest = self.reserve(sum, log_seq, &[], true)?;
-        let dot = crt_ntt_dot(|r| crt_ntt256(&sum.u_sum[r]), &self.s_shamir_ntt);
+        let dot = if galois_exp == 1 {
+            crt_ntt_dot(|r| crt_ntt256(&sum.u_sum[r]), &self.s_shamir_ntt)
+        } else {
+            let k_inv = galois_inv_512(galois_exp);
+            let inner = crt_ntt_dot(
+                |r| galois_automorphism_ntt(&crt_ntt256(&sum.u_sum[r]), k_inv).expect("odd galois_exp"),
+                &self.s_shamir_ntt,
+            );
+            galois_automorphism_ntt(&inner, galois_exp)?
+        };
         let mut pad = self.slot_pad(log_seq)?;
         let d_share = self.slot_share(dot, &digest, &pad);
         pad.as_flattened_mut().zeroize();
@@ -637,14 +691,37 @@ impl FlowSeatSecret {
 
     /// The proof that `share` is this seat's of `sum`, by its key. It is made of `share` and the slot alone, so a seat that asks again has the same one.
     pub fn prove_share(&self, prover: &FlowShareProver, sum: &FlowBatchAggregate, share: &FlowBatchShare) -> Result<FlowShareProof, FlowError> {
-        if prover.seat != self.seat || share.seat != self.seat || share.venue_id != sum.venue_id || !canonical(&share.d_share) || sum.u_sum.iter().any(|u| !canonical(u)) {
+        self.prove_share_for_venue(prover, sum, share, 1)
+    }
+
+    /// Prove a share decrypted under `σ_{venue_galois_exp(sum.venue_id)}` against the single base `FlowShareProver`.
+    pub fn prove_share_venue(&self, prover: &FlowShareProver, sum: &FlowBatchAggregate, share: &FlowBatchShare) -> Result<FlowShareProof, FlowError> {
+        self.prove_share_for_venue(prover, sum, share, venue_galois_exp(&sum.venue_id))
+    }
+
+    /// Prove a share decrypted under an explicit odd Galois exponent `galois_exp` against the single base `FlowShareProver`.
+    pub fn prove_share_for_venue(
+        &self, prover: &FlowShareProver, sum: &FlowBatchAggregate, share: &FlowBatchShare, galois_exp: u16,
+    ) -> Result<FlowShareProof, FlowError> {
+        if (galois_exp & 1) == 0
+            || prover.seat != self.seat || share.seat != self.seat || share.venue_id != sum.venue_id || !canonical(&share.d_share) || sum.u_sum.iter().any(|u| !canonical(u))
+        {
             return Err(FlowError::InvalidParameters);
         }
         let at = share.log_seq.checked_sub(prover.first).filter(|k| *k < u64::from(prover.slots)).ok_or(FlowError::HintUnavailable)? as usize;
         // A proof of anything else than the slot's one share would open its rows a second time: of another sum, which the seat's book of what it gave refuses, or of other numbers.
         let digest = self.reserve(sum, share.log_seq, &[], true)?;
         let u_hat: Vec<_> = sum.u_sum.iter().map(crt_ntt256).collect();
-        let dot = crt_ntt_dot(|r| &u_hat[r], &self.s_shamir_ntt);
+        let dot = if galois_exp == 1 {
+            crt_ntt_dot(|r| &u_hat[r], &self.s_shamir_ntt)
+        } else {
+            let k_inv = galois_inv_512(galois_exp);
+            let inner = crt_ntt_dot(
+                |r| galois_automorphism_ntt(&u_hat[r], k_inv).expect("odd galois_exp"),
+                &self.s_shamir_ntt,
+            );
+            galois_automorphism_ntt(&inner, galois_exp)?
+        };
         let mut rows = self.slot_rows(share.log_seq)?;
         if self.slot_share(dot, &digest, &rows[FLOW_RANK]) != share.d_share {
             rows.as_flattened_mut().as_flattened_mut().zeroize();
@@ -656,8 +733,8 @@ impl FlowSeatSecret {
         if prover.nodes[prover.nodes.len() / 2 + at] != root {
             return Err(FlowError::InvalidParameters);
         }
-        let statement = statement(&prover.key(), &root, &digest, share);
-        let lines = Lines::of(&statement, &digest, &u_hat, share);
+        let statement = statement_for_venue(&prover.key(), &root, &digest, share, galois_exp);
+        let lines = Lines::of_venue(&statement, &digest, &u_hat, share, galois_exp);
         let mut shown: [[Vec<u64>; 2]; CHALLENGES] = Default::default();
         // Only the interpolation uses the even places. A product has at most
         // (ROW + OPENED) + ROW - 1 coefficients and the blind has SHOWN.
@@ -689,6 +766,21 @@ impl FlowSeatSecret {
 
 /// Whether `proof` shows that `share` is its seat's share of `sum`, by that seat's key in `keys`. The share's signature is not looked at here.
 pub fn verify_flow_share(keys: &FlowShareKeys, sum: &FlowBatchAggregate, share: &FlowBatchShare, proof: &FlowShareProof) -> bool {
+    verify_flow_share_for_venue(keys, sum, share, 1, proof)
+}
+
+/// Verify a Galois-derived venue share proof for `σ_{venue_galois_exp(sum.venue_id)}` against the single base `FlowShareKeys`.
+pub fn verify_flow_share_venue(keys: &FlowShareKeys, sum: &FlowBatchAggregate, share: &FlowBatchShare, proof: &FlowShareProof) -> bool {
+    verify_flow_share_for_venue(keys, sum, share, venue_galois_exp(&sum.venue_id), proof)
+}
+
+/// Verify a Galois-derived venue share proof at an explicit odd exponent `galois_exp` against the single base `FlowShareKeys`.
+pub fn verify_flow_share_for_venue(
+    keys: &FlowShareKeys, sum: &FlowBatchAggregate, share: &FlowBatchShare, galois_exp: u16, proof: &FlowShareProof,
+) -> bool {
+    if (galois_exp & 1) == 0 {
+        return false;
+    }
     let (Some(key), Some(at)) = (keys.keys.get(usize::from(share.seat)), keys.slot(share.log_seq)) else { return false };
     let steps = (keys.slots as usize).next_power_of_two().trailing_zeros() as usize;
     let shaped = proof.way.len() == steps && proof.opened.len() == OPENED && proof.shown.as_flattened().iter().zip(PRIMES.iter().cycle()).all(|(s, q)| s.len() == SHOWN && s.iter().all(|x| x < q));
@@ -697,8 +789,8 @@ pub fn verify_flow_share(keys: &FlowShareKeys, sum: &FlowBatchAggregate, share: 
     }
     let digest = sum.batch_u_digest();
     let u_hat: Vec<_> = sum.u_sum.iter().map(crt_ntt256).collect();
-    let statement = statement(key, &proof.slot, &digest, share);
-    let lines = Lines::of(&statement, &digest, &u_hat, share);
+    let statement = statement_for_venue(key, &proof.slot, &digest, share, galois_exp);
+    let lines = Lines::of_venue(&statement, &digest, &u_hat, share, galois_exp);
     for (c, shown) in proof.shown.iter().enumerate() {
         for (p, &q) in PRIMES.iter().enumerate() {
             let at_roots = mul_mod(ROW as u64, add_mod(add_mod(shown[p][0], shown[p][ROW], q), shown[p][2 * ROW], q), q);
@@ -809,7 +901,7 @@ mod tests {
         let prover = seat.share_prover(6, 2).unwrap();
         let share = seat.partial_decrypt_in_slot(&prover, &sum, 7).unwrap();
         let u_hat: Vec<_> = sum.u_sum.iter().map(crt_ntt256).collect();
-        let lines = Lines::of(&[9; 32], &sum.batch_u_digest(), &u_hat, &share);
+        let lines = Lines::of_venue(&[9; 32], &sum.batch_u_digest(), &u_hat, &share, 1);
         let rows = seat.slot_rows(7).unwrap();
         for (c, of) in lines.lines.iter().enumerate() {
             for (p, &q) in PRIMES.iter().enumerate() {
@@ -825,7 +917,7 @@ mod tests {
         // And of another share they say something else.
         let mut other = share.clone();
         other.d_share[200][1] ^= 1;
-        assert_ne!(Lines::of(&[9; 32], &sum.batch_u_digest(), &u_hat, &other).sums, lines.sums);
+        assert_ne!(Lines::of_venue(&[9; 32], &sum.batch_u_digest(), &u_hat, &other, 1).sums, lines.sums);
     }
 
     #[test]

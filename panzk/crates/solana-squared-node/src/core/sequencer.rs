@@ -2533,9 +2533,9 @@ impl Sequencer {
         if let Some(s) = c.env.seated.as_ref().filter(|s| s.closes(self.head.seq + 1) || s.closes(self.head.seq)) {
             let next = s.shares.epoch_of(self.head.seq) + 1;
             let told = |i: u32| s.closes(self.head.seq + 1) && c.told_steps.contains_key(&(next, i));
-            let (there, all) = (self.head.seats.stands(&c.env, next, told), s.first.members.iter().map(|m| m.1).sum::<u64>());
+            let (ready_ok, there, all) = self.head.seats.key_ready_ok(&c.env, next, told);
             let since = *self.steps_ms.get_or_insert(c.now_ms);
-            if there < s.first.threshold || s.closes(self.head.seq + 1) && there < all && c.now_ms < since + HEIRS_ROUNDS * c.round_ms {
+            if !ready_ok || s.closes(self.head.seq + 1) && there < all && c.now_ms < since + HEIRS_ROUNDS * c.round_ms {
                 return true;
             }
         } else {
@@ -2547,10 +2547,23 @@ impl Sequencer {
             return false;
         }
         let since = *self.heirs_ms.get_or_insert(c.now_ms);
-        let there = (0..c.roster.len() as u32).filter(|i| self.head.seats.has(next, *i) || c.told.contains_key(&(next, *i))).count();
+        let next_roster = self.head.seats.roster(&c.env, next);
+        let next_n = next_roster.committee_size as usize;
+        let there = (0..next_roster.committee_size).filter(|i| self.head.seats.has(next, *i) || c.told.contains_key(&(next, *i))).count();
+        let (next_stakes, next_passive) = self.head.seats.stakes_of(&c.env, next);
+        let stake_ok = if next_stakes.is_empty() && next_passive == 0 {
+            there >= next_roster.quorum as usize
+        } else {
+            let ready_stake: u64 = (0..next_roster.committee_size)
+                .filter(|i| self.head.seats.has(next, *i) || c.told.contains_key(&(next, *i)))
+                .map(|i| if next_stakes.is_empty() { 1 } else { next_stakes[i as usize] })
+                .fold(0u64, |acc, w| acc.saturating_add(w));
+            let active_total: u64 = if next_stakes.is_empty() { next_n as u64 } else { next_stakes.iter().fold(0u64, |acc, &w| acc.saturating_add(w)) };
+            active_total.checked_add(next_passive).is_some_and(|total| dsig_solana_wire::finality::quorum(ready_stake, total))
+        };
         // The first tickets of that epoch are theirs too, and whoever is not here by then has no keys of them.
-        let slabs = c.tickets.is_none() || (0..c.roster.len() as u32).all(|i| self.head.seats.has_slab_of(next, i) || c.told_slabs.values().any(|k| (k.epoch, k.member) == (next, i)));
-        there < c.com.roster.quorum as usize || ((there < c.roster.len() || !slabs) && c.now_ms < since + HEIRS_ROUNDS * c.round_ms)
+        let slabs = c.tickets.is_none() || (0..next_roster.committee_size).all(|i| self.head.seats.has_slab_of(next, i) || c.told_slabs.values().any(|k| (k.epoch, k.member) == (next, i)));
+        !stake_ok || ((there < next_n || !slabs) && c.now_ms < since + HEIRS_ROUNDS * c.round_ms)
     }
 
     /// The ledger's slot, by L1's clock.

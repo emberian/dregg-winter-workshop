@@ -22,10 +22,11 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use dsig_solana_wire::bridge_vault::{Handoff, MAX_L1_ANCHOR_SEATS, members_root, two_thirds_rule};
+use dsig_solana_wire::bridge_vault::{Handoff, MAX_L1_ANCHOR_SEATS, MAX_MEMBERS, members_root, two_thirds_rule};
+use dsig_solana_wire::finality::quorum as stake_quorum;
 use dsig_solana_wire::keccak::HostKeccak256;
 use panzk_zkvm::solana_squared::blind_seq::Member;
-use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, signed_by};
+use panzk_zkvm::solana_squared::operator::{Certificate, Step, follow, roster_root, signed_by};
 use panzk_zkvm::solana_squared::slot_encrypt::TicketSlabTree;
 
 use crate::anchor::{QAxEpochConfig, SeatQAxSigner};
@@ -71,15 +72,32 @@ pub fn next_entry(now: &Handoff, closing: [u8; 32], members_root: [u8; 32]) -> H
 /// The entry after `now` for a committee of other members and other numbers: `members` in their order, of whom `fault_bound` may be corrupt, and the least quorum for that. L1 takes it as it
 /// takes any next entry, with a quorum's signatures of the roster that leaves (`Handoff::followed_by`; Lean `CommitteeHandover.a_quorum_hands_over`, whose numbers are any that are sound).
 /// More members than the corrupt ones open a sealed order, and a quorum has as many that are honest.
-///
-/// A node of this network does not go by such an entry yet ([`Terms::learn`]): its state has as many seats in every epoch as the manifest names.
 pub fn next_entry_of(now: &Handoff, closing: [u8; 32], members: &[[u8; 32]], fault_bound: u32) -> Result<Handoff, String> {
+    next_entry_of_staked(now, closing, members, &[], fault_bound)
+}
+
+/// Same as [`next_entry_of`], binding optional per-member raw `stakes` into `members_root` via [`roster_root`].
+/// Passive keyless stake must be excluded from active voting seats (or given `0` stake weight among signers).
+pub fn next_entry_of_staked(
+    now: &Handoff, closing: [u8; 32], members: &[[u8; 32]], stakes: &[u64], fault_bound: u32,
+) -> Result<Handoff, String> {
     let n = u32::try_from(members.len()).map_err(|_| "more members than a roster has")?;
+    if n == 0 || members.len() > MAX_MEMBERS {
+        return Err(format!("a committee has 1 to {MAX_MEMBERS} members, not {n}"));
+    }
+    if !(stakes.is_empty() || stakes.len() == members.len()) {
+        return Err("as many stakes as members".into());
+    }
     if members.iter().collect::<BTreeSet<_>>().len() != members.len() {
         return Err("a key named twice".into());
     }
     let quorum = two_thirds_rule(n, fault_bound);
-    let next = Handoff { committee_size: n, fault_bound, quorum, ..next_entry(now, closing, members_root(&HostKeccak256, members.as_flattened())) };
+    let root = if stakes.is_empty() {
+        members_root(&HostKeccak256, members.as_flattened())
+    } else {
+        roster_root(members, stakes)
+    };
+    let next = Handoff { committee_size: n, fault_bound, quorum, ..next_entry(now, closing, root) };
     if !next.numbers_sound() || quorum <= 2 * fault_bound {
         return Err(format!("{n} members of whom {fault_bound} may be corrupt have no quorum that a quorum's honest members open orders for"));
     }
@@ -89,9 +107,37 @@ pub fn next_entry_of(now: &Handoff, closing: [u8; 32], members: &[[u8; 32]], fau
 /// The step from `now` to `next`: the signatures of `next` by the members `leaving` of `now`, each with its signer's place. Those that are not such a member's are left out, and
 /// fewer than a quorum of `now` are no step.
 pub fn step_of(now: &Handoff, next: &Handoff, leaving: &[[u8; 32]], signed: impl IntoIterator<Item = (u32, [u8; 64])>) -> Result<Step, String> {
+    step_of_staked(now, next, leaving, &[], signed)
+}
+
+/// Same as [`step_of`] for an outgoing stake-weighted roster (`stakes` non-empty) or equal-weight roster (`stakes` empty).
+pub fn step_of_staked(
+    now: &Handoff, next: &Handoff, leaving: &[[u8; 32]], stakes: &[u64], signed: impl IntoIterator<Item = (u32, [u8; 64])>,
+) -> Result<Step, String> {
+    step_of_staked_with_passive(now, next, leaving, stakes, 0, signed)
+}
+
+/// Same as [`step_of_staked`], additionally enforcing `3 * signed_stake > 2 * (active_stake + passive_stake)`
+/// so passive keyless stake receives `0` active voting weight while still counting in the total-stake denominator.
+pub fn step_of_staked_with_passive(
+    now: &Handoff, next: &Handoff, leaving: &[[u8; 32]], stakes: &[u64], passive_stake: u64, signed: impl IntoIterator<Item = (u32, [u8; 64])>,
+) -> Result<Step, String> {
     let bytes = next.to_bytes();
     let good: BTreeMap<u32, [u8; 64]> = signed.into_iter().filter(|(i, s)| leaving.get(*i as usize).is_some_and(|k| signed_by(k, &bytes, s))).collect();
-    let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: leaving.to_vec(), stakes: vec![], signatures: good.into_iter().take(now.quorum as usize).collect() } };
+    if !stakes.is_empty() && passive_stake > 0 {
+        let active_total = stakes.iter().try_fold(0u64, |acc, &s| acc.checked_add(s)).ok_or("active stake overflow")?;
+        let total = active_total.checked_add(passive_stake).ok_or("total stake overflow")?;
+        let signed_stake = good.keys().try_fold(0u64, |acc, &i| acc.checked_add(*stakes.get(i as usize)?)).ok_or("signed stake overflow")?;
+        if !stake_quorum(signed_stake, total) {
+            return Err(format!("signed stake {signed_stake} is at most two thirds of total stake {total} (passive keyless stake {passive_stake})"));
+        }
+    }
+    let signatures = if stakes.is_empty() {
+        good.into_iter().take(now.quorum as usize).collect()
+    } else {
+        good.into_iter().collect()
+    };
+    let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: leaving.to_vec(), stakes: stakes.to_vec(), signatures } };
     follow(now, std::slice::from_ref(&step)).map(|_| step).ok_or_else(|| "not the entry after this one, or fewer than a quorum of the members that leave signed it".into())
 }
 
@@ -158,14 +204,15 @@ impl Terms {
     }
 
     /// Take the steps that follow the last entry here; the others say nothing new. Whether there was one.
+    /// Supports dynamic committee sizes `(N_e, f_e, q_e) -> (N_{e+1}, f_{e+1}, q_{e+1})` up to [`MAX_MEMBERS`].
     pub fn learn(&mut self, steps: &[Step]) -> Result<bool, String> {
         let new: Vec<Step> = steps.iter().filter(|s| s.next.epoch > self.last().epoch).cloned().collect();
         if new.is_empty() {
             return Ok(false);
         }
         follow(self.last(), &new).ok_or("entries that do not follow the last one here, or without its quorum")?;
-        if new.iter().any(|s| (s.next.committee_size, s.next.fault_bound, s.next.quorum) != (self.anchor.committee_size, self.anchor.fault_bound, self.anchor.quorum)) {
-            return Err("the vault went to a committee of other numbers than this network's manifest has".into());
+        if new.iter().any(|s| s.next.committee_size == 0 || s.next.committee_size as usize > MAX_MEMBERS || !s.next.numbers_sound()) {
+            return Err("the vault went to a committee with unsound numbers".into());
         }
         let all = [&self.steps[..], &new].concat();
         self.kept.put(STEPS, &write_steps(&all)).map_err(|e| format!("the committees' entries: {e}"))?;
@@ -177,6 +224,25 @@ impl Terms {
     pub fn due(&self, shares: &Shares, l1: &L1VaultSnapshot, members_root: [u8; 32]) -> Option<Handoff> {
         let now = self.last();
         (l1.seq == shares.start(now.epoch + 1) && l1.roster.to_handoff().ok()? == *now).then(|| next_entry(now, l1.trail, members_root))
+    }
+
+    /// The entry that comes next for a potentially resized roster `next_roster` (`(N_{e+1}, f_{e+1}, q_{e+1}, members_root)`),
+    /// when L1 has settled the last batch of the last entry's epoch under `self.last()`.
+    pub fn due_of(&self, shares: &Shares, l1: &L1VaultSnapshot, next_roster: &Handoff) -> Option<Handoff> {
+        let now = self.last();
+        let ready = l1.seq == shares.start(now.epoch + 1)
+            && l1.roster.to_handoff().ok()? == *now
+            && next_roster.instance == now.instance
+            && next_roster.epoch == now.epoch + 1
+            && next_roster.committee_size >= 1
+            && next_roster.committee_size as usize <= MAX_MEMBERS
+            && next_roster.numbers_sound();
+        ready.then(|| Handoff {
+            epoch: now.epoch + 1,
+            prev_entry: now.digest(&HostKeccak256),
+            prev_closing_batch: l1.trail,
+            ..*next_roster
+        })
     }
 
     /// The members whose signatures of the next entry are here. Whether they are good is seen when a quorum's are.
@@ -193,15 +259,39 @@ impl Terms {
 
     /// Take the entry `next` when a quorum's signatures of it are here, of the `members` of the last entry. Whether it was taken.
     pub fn gather(&mut self, next: &Handoff, members: &[[u8; 32]]) -> Result<bool, String> {
+        self.gather_staked(next, members, &[])
+    }
+
+    /// Same as [`Self::gather`] for a stake-weighted outgoing roster (`stakes` non-empty) or equal-weight roster (`stakes` empty).
+    pub fn gather_staked(&mut self, next: &Handoff, members: &[[u8; 32]], stakes: &[u64]) -> Result<bool, String> {
+        self.gather_staked_with_passive(next, members, stakes, 0)
+    }
+
+    /// Same as [`Self::gather_staked`], counting `passive_stake` in the total-stake denominator while
+    /// passive keyless stakers hold `0` active voting weight.
+    pub fn gather_staked_with_passive(&mut self, next: &Handoff, members: &[[u8; 32]], stakes: &[u64], passive_stake: u64) -> Result<bool, String> {
         let bytes = next.to_bytes();
         // One that is of something else is dropped, and its member may send another.
         self.signed.retain(|i, s| members.get(*i as usize).is_some_and(|k| signed_by(k, &bytes, s)));
-        let quorum = self.last().quorum as usize;
-        if self.signed.len() < quorum {
-            return Ok(false);
-        }
-        let signatures = self.signed.iter().take(quorum).map(|(i, s)| (*i, *s)).collect();
-        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: members.to_vec(), stakes: vec![], signatures } };
+        let signatures = if stakes.is_empty() {
+            let quorum = self.last().quorum as usize;
+            if self.signed.len() < quorum {
+                return Ok(false);
+            }
+            self.signed.iter().take(quorum).map(|(i, s)| (*i, *s)).collect()
+        } else {
+            if stakes.len() != members.len() {
+                return Err("as many stakes as members".into());
+            }
+            let active_total = stakes.iter().try_fold(0u64, |n, s| n.checked_add(*s)).ok_or("stake sum overflow")?;
+            let total = active_total.checked_add(passive_stake).ok_or("total stake overflow")?;
+            let signed_stake = self.signed.keys().try_fold(0u64, |n, i| n.checked_add(*stakes.get(*i as usize)?)).ok_or("signed stake overflow")?;
+            if !stake_quorum(signed_stake, total) {
+                return Ok(false);
+            }
+            self.signed.iter().map(|(i, s)| (*i, *s)).collect()
+        };
+        let step = Step { next: *next, closing: next.prev_closing_batch, cert: Certificate { members: members.to_vec(), stakes: stakes.to_vec(), signatures } };
         self.learn(&[step])
     }
 }
@@ -411,8 +501,96 @@ mod tests {
         // Numbers that are not sound make no entry: a key twice, and more corrupt members than leave a quorum that opens orders.
         assert!(next_entry_of(&anchor, [1; 32], &[first[0], first[0], first[1], first[2]], 1).is_err());
         assert!(next_entry_of(&anchor, [1; 32], &first, 2).is_err() && next_entry_of(&anchor, [1; 32], &first, 1).is_ok());
-        // A node of this network does not go by a committee of other numbers yet.
+        // A node learns and persists committees of changing sizes across restarts.
         let dir = tempfile::tempdir().unwrap();
-        assert!(Terms::open(dir.path(), anchor).unwrap().learn(&steps).is_err());
+        let mut terms = Terms::open(dir.path(), anchor).unwrap();
+        assert!(terms.learn(&steps).unwrap());
+        assert_eq!(*terms.last(), now);
+        assert_eq!(terms.entry(1).unwrap().committee_size, 7);
+        assert_eq!(terms.entry(2).unwrap().committee_size, 5);
+        drop(terms);
+        let reopened = Terms::open(dir.path(), anchor).unwrap();
+        assert_eq!(*reopened.last(), now);
+    }
+
+    /// Grow `4 -> 7 -> 16 -> 28` (crossing the 27-seat QAx boundary where `member_keys` automatically
+    /// switches from Ed25519 to `SeatQAxSigner`) and shrink `7 -> 5` with unequal stakes.
+    #[test]
+    fn dynamic_growth_4_to_7_to_16_to_28_qax_and_shrink_7_to_5() {
+        let make = |from: u8, n: usize| -> Vec<SigningKey> {
+            (0..n).map(|i| SigningKey::from_bytes(&[from.wrapping_add(i as u8); 32])).collect()
+        };
+        let names = |keys: &[SigningKey]| -> Vec<[u8; 32]> { keys.iter().map(|k| k.verifying_key().to_bytes()).collect() };
+        let stages: Vec<(Vec<SigningKey>, u32, Vec<u64>)> = vec![
+            (make(1, 4), 1, vec![40, 25, 20, 15]),
+            (make(10, 7), 2, vec![30, 20, 15, 10, 10, 8, 7]),
+            (make(30, 16), 5, (0..16u64).map(|i| 20 + (i % 4) * 5).collect()),
+            (make(60, 28), 9, (0..28u64).map(|i| 10 + (i % 5) * 3).collect()),
+            (make(110, 7), 2, vec![25, 20, 15, 15, 10, 10, 5]),
+            (make(130, 5), 1, vec![35, 25, 20, 12, 8]),
+        ];
+        let anchor = Handoff {
+            instance: [0x77; 32],
+            epoch: 0,
+            prev_entry: [0; 32],
+            prev_closing_batch: [0; 32],
+            members_root: roster_root(&names(&stages[0].0), &stages[0].2),
+            committee_size: 4,
+            fault_bound: 1,
+            quorum: 3,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut terms = Terms::open(dir.path(), anchor).unwrap();
+        for (idx, pair) in stages.windows(2).enumerate() {
+            let (leaving, _, leaving_stakes) = &pair[0];
+            let (coming, f_next, coming_stakes) = &pair[1];
+            let closing = [idx as u8 + 1; 32];
+            let next = next_entry_of_staked(terms.last(), closing, &names(coming), coming_stakes, *f_next).unwrap();
+            assert_eq!(next.committee_size as usize, coming.len());
+            // Check QAx automatic regime switch at 27 -> 28!
+            let (_, qax) = member_keys(&next, 0, &[0x33; 32], 0..4, 1, 0, true).unwrap();
+            assert_eq!(qax.is_some(), coming.len() > MAX_L1_ANCHOR_SEATS, "n={}", coming.len());
+            // Collect > 2/3 stake signatures from the outgoing roster via Terms::gather_staked.
+            let total_out: u64 = leaving_stakes.iter().sum();
+            let mut acc = 0u64;
+            let mut learned = false;
+            for (i, k) in leaving.iter().enumerate() {
+                let sig = k.sign(&next.to_bytes()).to_bytes();
+                terms.hear(next.epoch, i as u32, sig);
+                acc += leaving_stakes[i];
+                let took = terms.gather_staked(&next, &names(leaving), leaving_stakes).unwrap();
+                assert_eq!(took, 3 * u128::from(acc) > 2 * u128::from(total_out));
+                if took {
+                    learned = true;
+                    break;
+                }
+            }
+            assert!(learned);
+            assert_eq!(terms.last(), &next);
+        }
+        assert_eq!(terms.walk(5).len(), 5);
+        assert_eq!(
+            (0..=5).map(|e| terms.entry(e).unwrap().committee_size).collect::<Vec<_>>(),
+            vec![4, 7, 16, 28, 7, 5]
+        );
+        // Reopen from disk and confirm full multi-size walk verifies cleanly.
+        drop(terms);
+        let reopened = Terms::open(dir.path(), anchor).unwrap();
+        assert_eq!(reopened.last().committee_size, 5);
+        assert_eq!(reopened.entry(3).unwrap().committee_size, 28);
+
+        // Passive keyless stake is enforced in step_of_staked_with_passive: active=[1,1,1,1], passive=1 -> 3/5 <= 2/3 refused, 4/5 > 2/3 accepted!
+        let four_k = make(200, 4);
+        let four_n = names(&four_k);
+        let four_s = vec![1, 1, 1, 1];
+        let a4 = Handoff {
+            instance: [0x88; 32], epoch: 0, prev_entry: [0; 32], prev_closing_batch: [0; 32],
+            members_root: roster_root(&four_n, &four_s), committee_size: 4, fault_bound: 1, quorum: 3,
+        };
+        let n5 = next_entry_of_staked(&a4, [1; 32], &names(&stages[5].0), &stages[5].2, 1).unwrap();
+        let sigs3 = (0..3).map(|i| (i as u32, four_k[i].sign(&n5.to_bytes()).to_bytes()));
+        assert!(step_of_staked_with_passive(&a4, &n5, &four_n, &four_s, 1, sigs3).is_err());
+        let sigs4 = (0..4).map(|i| (i as u32, four_k[i].sign(&n5.to_bytes()).to_bytes()));
+        assert!(step_of_staked_with_passive(&a4, &n5, &four_n, &four_s, 1, sigs4).is_ok());
     }
 }

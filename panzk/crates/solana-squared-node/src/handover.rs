@@ -235,4 +235,45 @@ mod tests {
         // The epoch after is another one.
         assert!(c.next(&next, None).unwrap().is_none());
     }
+
+    /// Handover closes cleanly across committee growth (`4 -> 7 -> 28`, crossing the 27-seat QAx
+    /// boundary) and shrink (`7 -> 5`), erasing the outgoing seed before any signature leaves the node.
+    #[test]
+    fn handover_grows_across_qax_boundary_and_shrinks_safely() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let transitions = [
+            ((4u32, 1u32, 3u32), (7u32, 2u32, 5u32)),
+            ((7, 2, 5), (28, 9, 19)),
+            ((7, 2, 5), (5, 1, 4)),
+        ];
+        for (idx, ((n0, f0, q0), (n1, f1, q1))) in transitions.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let seed = dir.path().join("master.key");
+            std::fs::write(&seed, [0x44; 65]).unwrap();
+            let mut c = Closed::open(dir.path()).unwrap();
+            let cur = Handoff {
+                instance: [7; 32], epoch: idx as u64, prev_entry: [1; 32], prev_closing_batch: [2; 32],
+                members_root: [3; 32], committee_size: n0, fault_bound: f0, quorum: q0,
+            };
+            let closing = [0xA0 + idx as u8; 32];
+            let next = Handoff {
+                epoch: cur.epoch + 1,
+                prev_entry: cur.digest(&HostKeccak256),
+                prev_closing_batch: closing,
+                members_root: [0x55 + idx as u8; 32],
+                committee_size: n1,
+                fault_bound: f1,
+                quorum: q1,
+                ..cur
+            };
+            // Unsound resized entry is refused without erasing the seed.
+            let bad = Handoff { quorum: f1, ..next };
+            assert!(sign(&mut c, &cur, &bad, &vault(&cur, 6, closing), &signed(6), &seed, &key).is_err());
+            assert!(seed.exists());
+            let sig = sign(&mut c, &cur, &next, &vault(&cur, 6, closing), &signed(6), &seed, &key).unwrap();
+            assert!(!seed.exists());
+            assert!(panzk_zkvm::solana_squared::operator::signed_by(&key.verifying_key().to_bytes(), &next.to_bytes(), &sig));
+            assert_eq!(c.next(&cur, None).unwrap(), Some(next));
+        }
+    }
 }

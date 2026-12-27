@@ -250,6 +250,11 @@ impl Committee {
         Self::bare(roster, members, &[], bits)
     }
 
+    /// A stake-weighted roster none of whose members has registered yet.
+    pub fn without_keys_staked(roster: Handoff, members: &[Address], stakes: &[u64], bits: u8) -> Result<Self, BlindError> {
+        Self::bare(roster, members, stakes, bits)
+    }
+
     fn bare(roster: Handoff, members: &[Address], stakes: &[u64], bits: u8) -> Result<Self, BlindError> {
         let no = |why| Err(BlindError::Committee(why));
         let (n, f, q) = (roster.committee_size as usize, roster.fault_bound as usize, roster.quorum as usize);

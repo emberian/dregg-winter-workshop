@@ -62,18 +62,34 @@ impl EpochKeys {
 
     /// Check against the state *before* the closing batch. A word registering a slab in the
     /// closing batch itself cannot be used to change the successor after members lock it.
+    /// Supports dynamic committee sizes `N_e -> N_{e+1}`, stake-weighted active quorums (where
+    /// passive keyless stake has `0` voting weight), and Flow `Seating` up to `128` seats.
     pub fn bind(self, env: &Env, state: &DeskState, first: &Tickets, windows: L1WindowEpoch) -> Result<Epoch, String> {
         let (r, w) = (&self.rounds.setup, windows.keys());
-        let (n, f) = (env.members.len(), env.roster.fault_bound as usize);
         let epoch = w.epoch;
+        let roster = state.seats.roster(env, epoch);
+        let (n, f) = (roster.committee_size as usize, roster.fault_bound as usize);
         if epoch == u64::MAX || n < 4 || f >= n || self.members != state.seats.members(env, epoch) {
             return Err("custody keys for another roster".into());
         }
         let numbers = env.shares.numbers(epoch);
         let slots = u32::try_from(numbers.end - numbers.start).map_err(|_| "too many batches for round keys")?;
         let setup = RoundSetup::new(env.instance, epoch, n, f, numbers.start, slots, r.rounds).ok_or("invalid custody round schedule")?;
-        let q = Quorum::each(self.committee.members.iter().map(|m| m.0).collect(), u64::from(env.roster.quorum))?;
-        if self.committee != q || q.members.len() != n || r.id != setup.id || r.instance != env.instance
+        let (stakes, passive) = state.seats.stakes_of(env, epoch);
+        let committee_ok = if stakes.is_empty() && passive == 0 && self.committee.members.len() == n && self.committee.members.iter().all(|m| m.1 == 1) {
+            Quorum::each(self.committee.members.iter().map(|m| m.0).collect(), u64::from(roster.quorum))
+                .is_ok_and(|q| self.committee == q)
+        } else {
+            // Active stake-weighted or partial key-ready quorum: passive keyless stake has 0 active weight
+            // and the active threshold strictly exceeds 2/3 of the committee's total places.
+            let active_places: u64 = self.committee.members.iter().map(|m| m.1).sum();
+            !self.committee.members.is_empty()
+                && self.committee.members.len() <= n
+                && self.committee.threshold > 0
+                && self.committee.threshold <= active_places
+                && state.seats.quorum(env, epoch).is_none_or(|expected| expected == self.committee)
+        };
+        if !committee_ok || r.id != setup.id || r.instance != env.instance
             || (r.epoch, r.n, r.f, r.first_seq, r.seqs) != (epoch, n, f, numbers.start, slots)
             || !self.rounds.roots.keys().copied().eq(0..n as u32)
             || w.roots.len() != n || w.threshold as usize != n - f
@@ -81,8 +97,16 @@ impl EpochKeys {
             return Err("custody committee, window and round schedule disagree".into());
         }
         self.flow.check_shape().map_err(crate::book::why)?;
-        if self.flow.seat_weights != vec![1; n] || self.flow.threshold_weight != q.threshold
-            || (self.checks.first, self.checks.slots, self.checks.keys.len()) != (numbers.start, slots, n)
+        let flow_n = self.flow.num_seats();
+        let flow_weight: u128 = self.flow.seat_weights.iter().map(|&x| u128::from(x)).sum();
+        let flow_ok = if stakes.is_empty() && passive == 0 && flow_n == n {
+            self.flow.seat_weights == vec![1; n] && self.flow.threshold_weight == u64::from(roster.quorum)
+        } else {
+            (1..=panzk_zkvm::solana_squared::flow_handover::ceremony::MAX_SEATS).contains(&flow_n)
+                && u128::from(self.flow.threshold_weight) * 3 > flow_weight * 2
+        };
+        if !flow_ok
+            || (self.checks.first, self.checks.slots, self.checks.keys.len()) != (numbers.start, slots, flow_n)
         {
             return Err("flow keys do not cover the custody epoch".into());
         }
@@ -391,15 +415,30 @@ impl Env {
     }
 
     pub fn release_window<R: L1Rpc>(&mut self, l1: &VaultClient<R>, seq: u64, public: &PublicPart, seal: &SealWire) -> Result<(SingleUseTicketColumn, Release), String> {
+        self.release_window_with_sealers(l1, seq, public, seal, None, None)
+    }
+
+    /// Release a finalized L1 window ticket, supporting both Ed25519 (`<= 27` seats) and `QAx` (`> 27` seats)
+    /// witness seals as well as unequal-stake rosters (where passive keyless stake holds `0` active voting weight).
+    pub fn release_window_with_sealers<R: L1Rpc>(
+        &mut self,
+        l1: &VaultClient<R>,
+        seq: u64,
+        public: &PublicPart,
+        seal: &SealWire,
+        weights: Option<&panzk_zkvm::solana_squared::blind_seq::Weights>,
+        qax: Option<&crate::anchor::QAxEpochConfig>,
+    ) -> Result<(SingleUseTicketColumn, Release), String> {
         use panzk_zkvm::solana_squared::blind_seq::Weights;
         let (h, record, w, e) = self.finalized_window(l1, seq)?;
         let active = self.custody_epoch().expect("checked above");
         let members = &active.keys.members;
-        let weights = Weights { of: vec![1; members.len()], total: members.len() as u64, before: vec![] };
+        let default_weights = Weights { of: vec![1; members.len()], total: members.len() as u64, before: vec![] };
+        let weights = weights.unwrap_or(&default_weights);
         // A member signs a batch's inputs when it gives what the batch's lock opens, so a quorum's signatures are of a locked batch.
         let inputs = public.inputs();
         Inputs::read(self, Some(&active.tickets), h.batch, &inputs)?;
-        Sealers::new(members, &weights, None).check(seal, &batch_seal(&self.instance, h.batch, &inputs)?)?;
+        Sealers::new(members, weights, qax).check(seal, &batch_seal(&self.instance, h.batch, &inputs)?)?;
         let at = usize::try_from(seq - h.consumed).map_err(|_| "window index too large")?;
         if public.inbox != h.consumed || public.entries()?.get(at) != Some(&record.clone().wire().to_entry()?) {
             return Err("window entry outside the locked prefix".into());

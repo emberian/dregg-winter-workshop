@@ -42,7 +42,8 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::keccak::digest50_framed;
 use dsig_realcrypto::mlkem_diversified::{ADDRESS_BYTES, Address as Payee};
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use dsig_solana_wire::bridge_vault::{Handoff, Header, KIND_SEAL, RootPublicFrame, message_salt, members_root};
+use dsig_solana_wire::bridge_vault::{Handoff, Header, KIND_SEAL, MAX_MEMBERS, RootPublicFrame, message_salt, members_root, two_thirds_rule};
+use dsig_solana_wire::finality::quorum as stake_quorum;
 use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::sem_vm::SemTileCounts;
@@ -627,7 +628,9 @@ impl Env {
     /// Whether `r` is the own of who has that seat in the epoch it names, by `seats`.
     pub fn registers(&self, seats: &Seats, r: &Registration) -> bool {
         let epoch = r.schedule.epoch;
-        Committee::without_keys(seats.roster(self, epoch), &seats.members(self, epoch), self.ticket_bits).is_ok_and(|mut c| c.register(r.schedule.member, r, true).is_ok())
+        let (stakes, _) = seats.stakes_of(self, epoch);
+        Committee::without_keys_staked(seats.roster(self, epoch), &seats.members(self, epoch), &stakes, self.ticket_bits)
+            .is_ok_and(|mut c| c.register(r.schedule.member, r, true).is_ok())
     }
 
     /// Verify and open the batch's admitted flow sum (`OpenedFlow`) from `public` when `flow_shares_hex` is present.
@@ -1100,6 +1103,10 @@ pub struct Seats {
     without: BTreeMap<u32, BTreeSet<u32>>,
     /// The members' one-time keys for the settlements of a custody vault ([`NextKey`]), by the vault's epoch and the member's place. Those of the first epoch are in the manifest.
     steps: BTreeMap<(u64, u32), [u8; 32]>,
+    /// Optional explicit fault bound per epoch when committee size or fault tolerance changes (`N_e -> N_{e+1}`).
+    fault_bounds: BTreeMap<u64, u32>,
+    /// Optional per-epoch `(active_seat_stakes, passive_keyless_stake)`: passive keyless stake has `0` active voting weight while still counting in the total-stake supermajority gate.
+    stakes: BTreeMap<u64, Arc<(Vec<u64>, u64)>>,
 }
 
 /// A slab of tickets after the manifest's, as the state has it.
@@ -1150,11 +1157,110 @@ impl Seats {
         self.holders(env, epoch).iter().map(|h| h.key).collect()
     }
 
+    /// The `(active_seat_stakes, passive_keyless_stake)` scheduled for `epoch`.
+    /// For epoch 0, returns `(env.stakes, 0)`. Empty `active_seat_stakes` and `0` passive stake denote an equal-weight roster.
+    /// Note: `Handoff.members_root` commits to the active seats and their active stakes for L1/light-client wire compatibility,
+    /// while `passive_keyless_stake` is tracked in state and enforced by `schedule_roster`, `key_ready_ok`, `quorum`, `rotation`,
+    /// and `Terms::gather_staked_with_passive`.
+    pub fn stakes_of(&self, env: &Env, epoch: u64) -> (Vec<u64>, u64) {
+        if epoch == env.roster.epoch {
+            return (env.stakes.clone(), 0);
+        }
+        self.stakes.range(..=epoch).next_back().map_or_else(|| (Vec::new(), 0), |(_, s)| s.as_ref().clone())
+    }
+
+    /// The fault bound of `epoch` (`(N_e - 1) / 3` by default when resized, or `env.roster.fault_bound` when unchanged).
+    pub fn fault_bound_of(&self, env: &Env, epoch: u64) -> u32 {
+        if epoch == env.roster.epoch {
+            return env.roster.fault_bound;
+        }
+        let n = self.holders(env, epoch).len() as u32;
+        if let Some((_, &f)) = self.fault_bounds.range(..=epoch).next_back()
+            && f < n
+        {
+            return f;
+        }
+        if n == env.roster.committee_size { env.roster.fault_bound } else { n.saturating_sub(1) / 3 }
+    }
+
+    /// Schedule a resized/reweighted committee roster for epoch `now + 2` (2-epoch lead preserving
+    /// `CommitteeSeats.the_next_roster_stands`: neither `now` nor `now + 1` moves).
+    ///
+    /// Supports both growing (e.g. `4 -> 7 -> 16 -> 28`, crossing the 27-seat `QAx` boundary) and
+    /// shrinking (`7 -> 5`). Passive keyless stake receives `0` active voting weight, and any
+    /// schedule whose active stake is `<= 2/3` of total stake is refused immediately.
+    pub fn schedule_roster(
+        &mut self,
+        env: &Env,
+        now: u64,
+        holders: Vec<Holder>,
+        fault_bound: u32,
+        stakes: Vec<u64>,
+        passive_stake: u64,
+    ) -> Result<Handoff, String> {
+        let n = u32::try_from(holders.len()).map_err(|_| "too many seats")?;
+        if n == 0 || holders.len() > MAX_MEMBERS {
+            return Err(format!("committee size {n} outside 1..={MAX_MEMBERS}"));
+        }
+        if env.slab_tickets != 0 && n < 4 {
+            return Err("a committee with single-use tickets needs at least 4 seats".into());
+        }
+        if holders.iter().map(|h| h.key).collect::<BTreeSet<_>>().len() != holders.len() {
+            return Err("a key named twice in scheduled roster".into());
+        }
+        if !(stakes.is_empty() || stakes.len() == holders.len()) {
+            return Err("as many stakes as scheduled members".into());
+        }
+        let quorum = two_thirds_rule(n, fault_bound);
+        if !(quorum <= n && u64::from(n) + u64::from(fault_bound) < 2 * u64::from(quorum))
+            || (n >= 4 && quorum <= 2 * fault_bound)
+        {
+            return Err(format!("unsound committee numbers ({n}, {fault_bound}, {quorum})"));
+        }
+        if !stakes.is_empty() || passive_stake > 0 {
+            let active_stake: u64 = if stakes.is_empty() {
+                u64::from(n)
+            } else {
+                stakes.iter().try_fold(0u64, |acc, &s| acc.checked_add(s)).ok_or("active stake overflow")?
+            };
+            let total_stake = active_stake.checked_add(passive_stake).ok_or("total stake overflow")?;
+            if total_stake == 0 || !stake_quorum(active_stake, total_stake) {
+                return Err(format!(
+                    "active stake {active_stake} is at most two thirds of total stake {total_stake} (passive keyless stake {passive_stake}): refusing broken roster"
+                ));
+            }
+        }
+        let target = now.checked_add(2).ok_or("epoch overflow")?;
+        Arc::make_mut(&mut self.held).insert(target, Arc::new(holders));
+        self.fault_bounds.insert(target, fault_bound);
+        if !stakes.is_empty() || passive_stake > 0 {
+            self.stakes.insert(target, Arc::new((stakes, passive_stake)));
+        } else {
+            self.stakes.insert(target, Arc::new((Vec::new(), 0)));
+        }
+        Ok(self.roster(env, target))
+    }
+
     /// The roster of `epoch`, without what comes of the epochs before: what its members register under.
     pub fn roster(&self, env: &Env, epoch: u64) -> Handoff {
-        // The first entry's members are as `keygen` made them, and where they vote for stake its root names that beside them.
-        let members_root = if epoch == env.roster.epoch { env.roster.members_root } else { members_root(&HostKeccak256, self.members(env, epoch).as_flattened()) };
-        Handoff { epoch, members_root, ..env.roster }
+        if epoch == env.roster.epoch {
+            return env.roster;
+        }
+        let members = self.members(env, epoch);
+        let n = members.len() as u32;
+        let (stakes, _) = self.stakes_of(env, epoch);
+        let fault_bound = self.fault_bound_of(env, epoch);
+        let quorum = if n == env.roster.committee_size && fault_bound == env.roster.fault_bound {
+            env.roster.quorum
+        } else {
+            two_thirds_rule(n, fault_bound)
+        };
+        let members_root = if stakes.is_empty() {
+            members_root(&HostKeccak256, members.as_flattened())
+        } else {
+            panzk_zkvm::solana_squared::operator::roster_root(&members, &stakes)
+        };
+        Handoff { epoch, members_root, committee_size: n, fault_bound, quorum, ..env.roster }
     }
 
     /// Whether a batch of the epoch `now` takes the gift `g` (Lean `CommitteeSeats.gives`): for the epoch after next, from who has the seat in the one before that, once, and to a key that has no other.
@@ -1168,7 +1274,8 @@ impl Seats {
     /// Take the gifts that batch `seq` brings. One that does not hold is passed over.
     pub(crate) fn give(&mut self, env: &Env, seq: u64, gifts: &[String]) {
         let now = env.shares.epoch_of(seq);
-        for g in gifts.iter().take(env.members.len()).filter_map(|g| Gift::from_bytes(&hex::decode(g).ok()?)) {
+        let cap = self.holders(env, now + 1).len().max(env.members.len()).min(MAX_MEMBERS);
+        for g in gifts.iter().take(cap).filter_map(|g| Gift::from_bytes(&hex::decode(g).ok()?)) {
             if self.gives(env, now, &g) {
                 let mut then = self.holders(env, now + 2);
                 then[g.member as usize] = g.offer.to;
@@ -1181,7 +1288,7 @@ impl Seats {
     /// put it in.
     pub(crate) fn take(&mut self, env: &Env, seq: u64, keys: &[String]) {
         let now = env.shares.epoch_of(seq);
-        for k in keys.iter().take(2 * env.members.len()) {
+        for k in keys.iter().take(2 * MAX_MEMBERS) {
             let Some((b, r)) = hex::decode(k).ok().and_then(|b| decode_registration(&b).map(|r| (b, r))) else { continue };
             let (epoch, member) = (r.schedule.epoch, r.schedule.member);
             if epoch == 0 || !(now..=now + 1).contains(&epoch) || self.has(epoch, member) || !env.registers(self, &r) {
@@ -1200,6 +1307,12 @@ impl Seats {
         {
             Arc::make_mut(&mut self.held).retain(|e, _| *e >= from);
         }
+        if let Some((&from, _)) = self.fault_bounds.range(..=kept).next_back() {
+            self.fault_bounds.retain(|e, _| *e >= from);
+        }
+        if let Some((&from, _)) = self.stakes.range(..=kept).next_back() {
+            self.stakes.retain(|e, _| *e >= from);
+        }
     }
 
     // --- The keys of the vault's committee ---
@@ -1208,32 +1321,125 @@ impl Seats {
         self.steps.contains_key(&(epoch, member))
     }
 
-    /// The committee of the vault's epoch `epoch`, by the last key that each member has said for it or before: one that said none for this epoch keeps its place, and its old key signs nothing here.
-    pub fn quorum(&self, env: &Env, epoch: u64) -> Option<Quorum> {
-        let mut q = env.seated.as_ref()?.first.clone();
-        for (i, m) in (0..).zip(&mut q.members) {
-            if let Some((_, k)) = self.steps.iter().filter(|(at, _)| at.1 == i && at.0 <= epoch).next_back() {
-                m.0 = dsig_solana_wire::claim_run::dg(k);
-            }
+    /// Whether `epoch` inherits `env.seated.first` unchanged in size, fault bound, quorum, and weights.
+    fn uses_first_quorum(&self, env: &Env, epoch: u64, s: &Seated) -> bool {
+        if epoch == 0 {
+            return true;
         }
-        Some(q)
+        let n = self.members(env, epoch).len();
+        let (stakes, passive) = self.stakes_of(env, epoch);
+        let roster = self.roster(env, epoch);
+        n == s.first.members.len()
+            && env.stakes.is_empty()
+            && stakes.is_empty()
+            && passive == 0
+            && roster.fault_bound == env.roster.fault_bound
+            && roster.quorum == env.roster.quorum
     }
 
-    /// How many places of the committee of `epoch` have a key of that epoch, with those members that `more` says will.
+    /// The committee of the vault's epoch `epoch`:
+    /// - When unchanged in size, fault bound, quorum, and equal-weight, preserves `env.seated.first`
+    ///   with each member's newest registered step key (`<= epoch`).
+    /// - Otherwise, builds an active quorum from exact epoch step keys where passive keyless stake
+    ///   and unready seats receive `0` active voting weight, the threshold never drops below
+    ///   `roster.quorum`, and `<= 2/3` key-ready stake returns `None`.
+    pub fn quorum(&self, env: &Env, epoch: u64) -> Option<Quorum> {
+        let s = env.seated.as_ref()?;
+        if epoch == 0 {
+            return Some(s.first.clone());
+        }
+        if self.uses_first_quorum(env, epoch, s) {
+            let mut q = s.first.clone();
+            for (i, m) in (0..).zip(&mut q.members) {
+                if let Some((_, k)) = self.steps.iter().filter(|(at, _)| at.1 == i && at.0 <= epoch).next_back() {
+                    m.0 = dsig_solana_wire::claim_run::dg(k);
+                }
+            }
+            return Some(q);
+        }
+        let members = self.members(env, epoch);
+        let n = members.len();
+        let (stakes, passive) = self.stakes_of(env, epoch);
+        let roster = self.roster(env, epoch);
+        let mut ready: Vec<(Root, u64)> = Vec::with_capacity(n);
+        let mut unready_stake = passive;
+        for i in 0..n {
+            let w = if stakes.is_empty() { 1 } else { stakes[i] };
+            if let Some(k) = self.steps.get(&(epoch, i as u32)) {
+                if w > 0 {
+                    ready.push((dsig_solana_wire::claim_run::dg(k), w));
+                }
+            } else {
+                unready_stake = unready_stake.checked_add(w)?;
+            }
+        }
+        if stakes.is_empty() {
+            let total = (n as u64).checked_add(passive)?;
+            let ready_n = ready.len() as u64;
+            let supermajority = (2 * total) / 3 + 1;
+            let threshold = u64::from(roster.quorum).max(supermajority);
+            if ready_n < threshold || !stake_quorum(ready_n, total) {
+                return None;
+            }
+            return Quorum::each(ready.into_iter().map(|(k, _)| k).collect(), threshold).ok();
+        }
+        Quorum::by_active_stake(&ready, unready_stake).ok()
+    }
+
+    /// How much weight (places or stake) of epoch `epoch` is key-ready, counting members for which `more` holds.
     pub fn stands(&self, env: &Env, epoch: u64, more: impl Fn(u32) -> bool) -> u64 {
-        let of = |q: &Quorum| (0..).zip(&q.members).filter(|(i, _)| epoch == 0 || self.has_step(epoch, *i) || more(*i)).map(|(_, m)| m.1).sum();
-        env.seated.as_ref().map_or(0, |s| of(&s.first))
+        let Some(s) = env.seated.as_ref() else { return 0 };
+        if self.uses_first_quorum(env, epoch, s) {
+            return (0..).zip(&s.first.members).filter(|(i, _)| epoch == 0 || self.has_step(epoch, *i) || more(*i)).map(|(_, m)| m.1).sum();
+        }
+        let n = self.members(env, epoch).len();
+        let (stakes, _) = self.stakes_of(env, epoch);
+        (0..n as u32)
+            .filter(|i| self.has_step(epoch, *i) || more(*i))
+            .map(|i| if stakes.is_empty() { 1 } else { stakes[i as usize] })
+            .fold(0u64, |acc, w| acc.saturating_add(w))
+    }
+
+    /// Total voting denominator (places or active+passive stake) for epoch `epoch`, and whether
+    /// `ready` weight satisfies the epoch's strict supermajority gate (`> 2/3` key-ready stake and
+    /// `>= roster.quorum` for equal-weight committees, refusing rotation on `<= 2/3`).
+    pub fn key_ready_ok(&self, env: &Env, epoch: u64, more: impl Fn(u32) -> bool) -> (bool, u64, u64) {
+        let Some(s) = env.seated.as_ref() else { return (false, 0, 0) };
+        if self.uses_first_quorum(env, epoch, s) {
+            let ready = self.stands(env, epoch, more);
+            let all: u64 = s.first.members.iter().map(|m| m.1).sum();
+            return (ready >= s.first.threshold, ready, all);
+        }
+        let n = self.members(env, epoch).len();
+        let (stakes, passive) = self.stakes_of(env, epoch);
+        let active_total: u64 = if stakes.is_empty() {
+            n as u64
+        } else {
+            stakes.iter().fold(0u64, |acc, &w| acc.saturating_add(w))
+        };
+        let Some(total) = active_total.checked_add(passive) else { return (false, 0, u64::MAX) };
+        let ready = self.stands(env, epoch, more);
+        let roster = self.roster(env, epoch);
+        let ok = if stakes.is_empty() {
+            ready >= u64::from(roster.quorum) && stake_quorum(ready, total)
+        } else {
+            stake_quorum(ready, total)
+        };
+        (ok, ready, total)
     }
 
     /// Whom the batch `seq` after this state hands the vault to (Lean `SettleV3`, `rotation`): the next epoch's committee, where it is the last of an epoch. Everybody makes it of the state, so nobody
-    /// proposes it. A committee that could not sign is none.
+    /// proposes it. Refuses rotation when `<= 2/3` of total stake (including passive keyless stake) is key-ready.
     pub fn rotation(&self, env: &Env, seq: u64) -> Result<Option<crate::l1::clean::Rotation>, String> {
         let Some(s) = env.seated.as_ref().filter(|s| s.closes(seq)) else { return Ok(None) };
         let next = s.shares.epoch_of(seq + 1);
-        if self.stands(env, next, |_| false) < s.first.threshold {
-            return Err(format!("the vault cannot go over to its epoch {next}: too few members have said their keys of it"));
+        let (ready_ok, ready, total) = self.key_ready_ok(env, next, |_| false);
+        if !ready_ok {
+            return Err(format!(
+                "the vault cannot go over to its epoch {next}: key-ready stake {ready} of {total} is at most two thirds"
+            ));
         }
-        let committee = self.quorum(env, next).ok_or("no committee")?.root();
+        let committee = self.quorum(env, next).ok_or("no committee for next epoch (insufficient key-ready stake)")?.root();
         // Seats fix the committee. A network that stages window keys also fixes their hash before the input lock.
         // After finality, replay of the closing batch sees that same successor as the active epoch.
         let epoch_key_hash = match env.custody_epoch() {
@@ -1257,7 +1463,9 @@ impl Seats {
 
     pub(crate) fn take_steps(&mut self, env: &Env, seq: u64, words: &[String]) {
         let Some(s) = &env.seated else { return };
-        for k in words.iter().take(env.members.len()).filter_map(|w| NextKey::from_bytes(&hex::decode(w).ok()?)) {
+        let next = s.shares.epoch_of(seq) + 1;
+        let cap = self.members(env, next).len().max(env.members.len()).min(MAX_MEMBERS);
+        for k in words.iter().take(cap).filter_map(|w| NextKey::from_bytes(&hex::decode(w).ok()?)) {
             if self.takes_step(env, seq, &k) {
                 self.steps.insert((k.epoch, k.member), k.key);
             }
@@ -1286,7 +1494,10 @@ impl Seats {
 
     /// The slabs after the manifest's that are made, each of the members that registered it and without those that batches dropped since. `first`: the manifest's.
     pub fn later(&self, env: &Env, first: &TicketSlab) -> Vec<Later> {
-        let one = |(id, s): (&u32, &Arc<Slab>)| Later::of(first, &self.roster(env, s.epoch), Self::stakes(env, s.epoch), self.members(env, s.epoch), *id, &s.words).without(self.without_of(*id));
+        let one = |(id, s): (&u32, &Arc<Slab>)| {
+            let (stakes, _) = self.stakes_of(env, s.epoch);
+            Later::of(first, &self.roster(env, s.epoch), &stakes, self.members(env, s.epoch), *id, &s.words).without(self.without_of(*id))
+        };
         self.slabs.iter().filter(|s| s.1.made).map(one).collect()
     }
 
@@ -1299,7 +1510,7 @@ impl Seats {
     /// ticket of it is given.
     pub fn seats_of(&self, env: &Env, slab: u32) -> Vec<u32> {
         let all: Vec<u32> = match self.slabs.get(&slab) {
-            _ if slab == tickets::SLAB => (0..env.members.len() as u32).collect(),
+            _ if slab == tickets::SLAB => (0..env.roster.committee_size).collect(),
             Some(s) if s.made => s.words.keys().copied().collect(),
             _ => vec![],
         };
@@ -1313,24 +1524,20 @@ impl Seats {
         let now = env.shares.epoch_of(seq);
         let of_now = if slab == tickets::SLAB { env.roster.epoch == now } else { self.slabs.get(&slab).is_some_and(|s| s.epoch == now) };
         let seats = self.seats_of(env, slab);
-        env.slab_tickets != 0 && of_now && self.is_made(slab) && ticket < env.slab_tickets && seats.contains(&seat) && Self::suffice(env, now, seats.into_iter().filter(|i| *i != seat))
-    }
-
-    /// The stakes that the entry of `epoch` names: the first entry's alone does.
-    fn stakes(env: &Env, epoch: u64) -> &[u64] {
-        if epoch == env.roster.epoch { &env.stakes } else { &[] }
+        env.slab_tickets != 0 && of_now && self.is_made(slab) && ticket < env.slab_tickets && seats.contains(&seat) && self.suffice_for(env, now, seats.into_iter().filter(|i| *i != seat))
     }
 
     /// Whether the seats `seats` open an envelope of a slab of `epoch`: no slab is made of fewer, and none goes on with fewer.
-    fn suffice(env: &Env, epoch: u64, seats: impl Iterator<Item = u32>) -> bool {
-        let stakes = Self::stakes(env, epoch);
-        tickets::opens(&env.roster, stakes).is_some_and(|n| tickets::suffice(n, stakes, seats))
+    fn suffice_for(&self, env: &Env, epoch: u64, seats: impl Iterator<Item = u32>) -> bool {
+        let roster = self.roster(env, epoch);
+        let (stakes, _) = self.stakes_of(env, epoch);
+        tickets::opens(&roster, &stakes).is_some_and(|n| tickets::suffice(n, &stakes, seats))
     }
 
     /// Whether the newest slab of `epoch` was made without `member`, who may begin another: its own key is in none of that slab's envelopes, and every member of that slab may be needed to open
     /// one (Lean `tooth_another_quorum_does_not_open_a_quorum_slab`). No more than a slab a seat is begun so in an epoch, whoever comes and goes.
     fn is_left_out(&self, env: &Env, epoch: u64, member: u32) -> bool {
-        let all = env.members.len();
+        let all = self.members(env, epoch).len();
         let dropped = |id: &u32| self.without.get(id).is_some_and(|d| !d.is_empty());
         let short = self.slabs.iter().filter(|(id, s)| s.epoch == epoch && s.made && (s.words.len() < all || dropped(id))).count();
         let out = match self.slabs.iter().filter(|s| s.1.epoch == epoch).next_back() {
@@ -1357,7 +1564,7 @@ impl Seats {
             (epoch, next - 1)
         };
         // Of a slab that was made without a member no ticket is given once the epoch has a later one ([`tickets::Tickets::gives`]): what is given of it says nothing of what is left.
-        let (all, newest) = (env.members.len(), of(now).last());
+        let (all, newest) = (self.members(env, now).len(), of(now).last());
         let gives = |id: &u32| Some(*id) == newest || (self.slabs.get(id).is_none_or(|s| s.words.len() == all) && self.without.get(id).is_none_or(|d| d.is_empty()));
         let more = of(now).filter(gives).all(|id| tickets::is_due(self.given.get(&id).copied().unwrap_or(0), each));
         let back = || member.is_some_and(|m| self.is_left_out(env, now, m));
@@ -1385,19 +1592,20 @@ impl Seats {
             return false;
         }
         let roster = self.roster(env, k.epoch);
-        tickets::takes(&roster, Self::stakes(env, k.epoch)) && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&roster, holder))
+        let (stakes, _) = self.stakes_of(env, k.epoch);
+        tickets::takes(&roster, &stakes) && self.members(env, k.epoch).get(k.member as usize).is_some_and(|holder| k.is_of(&roster, holder))
     }
 
     /// Whether a slab of `epoch` has the words of as many members as open an envelope and is not made: batches make it, with or without the others (Lean `quorum_slab_activation_survives_f_absent_seats`).
     pub fn waits(&self, env: &Env, epoch: u64) -> bool {
-        self.slabs.values().any(|s| s.epoch == epoch && !s.made && Self::suffice(env, epoch, s.words.keys().copied()))
+        self.slabs.values().any(|s| s.epoch == epoch && !s.made && self.suffice_for(env, epoch, s.words.keys().copied()))
     }
 
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
     /// registered it. One that as many have as open an envelope is made without the others when its epoch runs or begins with the next batch, [`GRACE`] batches after the last of those words at
     /// the earliest: nobody who is away keeps the others from sealing, and whoever is up has had the time.
     pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>, without: Option<(u32, u32, u32)>) {
-        for w in words.iter().take(2 * env.members.len()) {
+        for w in words.iter().take(2 * MAX_MEMBERS) {
             let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
             if self.takes_slab(env, seq, &k) {
                 let slab = Arc::make_mut(&mut self.slabs).entry(k.slab).or_insert_with(|| Arc::new(Slab { epoch: k.epoch, ..Slab::default() }));
@@ -1405,17 +1613,23 @@ impl Seats {
                 self.made = self.made.max(k.slab + 1);
             }
         }
-        let (all, begins) = (env.members.len(), env.shares.epoch_of(seq + 1));
-        let changes = |s: &Slab| {
-            let enough = s.enough.or_else(|| Self::suffice(env, s.epoch, s.words.keys().copied()).then_some(seq));
-            let made = s.words.len() == all || enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
-            (!s.made && (made || enough != s.enough)).then_some((enough, made))
-        };
-        if self.slabs.values().any(|s| changes(s).is_some()) {
-            for slab in Arc::make_mut(&mut self.slabs).values_mut() {
-                if let Some(update) = changes(slab) {
+        let begins = env.shares.epoch_of(seq + 1);
+        let updates: Vec<(u32, Option<u64>, bool)> = self
+            .slabs
+            .iter()
+            .filter_map(|(&id, s)| {
+                let all = self.members(env, s.epoch).len();
+                let enough = s.enough.or_else(|| self.suffice_for(env, s.epoch, s.words.keys().copied()).then_some(seq));
+                let made = s.words.len() == all || enough.is_some_and(|at| s.epoch <= begins && seq >= at.saturating_add(GRACE));
+                (!s.made && (made || enough != s.enough)).then_some((id, enough, made))
+            })
+            .collect();
+        if !updates.is_empty() {
+            let slabs = Arc::make_mut(&mut self.slabs);
+            for (id, enough, made) in updates {
+                if let Some(slab) = slabs.get_mut(&id) {
                     let s = Arc::make_mut(slab);
-                    (s.enough, s.made) = update;
+                    (s.enough, s.made) = (enough, made);
                 }
             }
         }
@@ -1868,6 +2082,7 @@ impl DeskState {
         w.u32(self.seats.held.len() as u32);
         for (epoch, holders) in self.seats.held.iter() {
             w.u64(*epoch);
+            w.u32(holders.len() as u32);
             for h in holders.iter() {
                 w.fixed(&h.key);
                 w.bytes(h.endpoint.as_bytes());
@@ -1900,10 +2115,27 @@ impl DeskState {
             w.u32(*member);
             w.fixed(key);
         }
-        // The old next field is a bounded byte string, never this marker.
+        // The old next field is a bounded byte string, never these markers.
         if !self.seats.slot_windows.is_empty() {
             w.u32(u32::MAX);
             w.bytes(&serde_json::to_vec(self.seats.slot_windows.as_ref()).expect("slot windows"));
+        }
+        if !self.seats.fault_bounds.is_empty() || !self.seats.stakes.is_empty() {
+            w.u32(u32::MAX - 1);
+            w.u32(self.seats.fault_bounds.len() as u32);
+            for (&epoch, &f) in &self.seats.fault_bounds {
+                w.u64(epoch);
+                w.u32(f);
+            }
+            w.u32(self.seats.stakes.len() as u32);
+            for (&epoch, s) in &self.seats.stakes {
+                w.u64(epoch);
+                w.u32(s.0.len() as u32);
+                for &w_stake in &s.0 {
+                    w.u64(w_stake);
+                }
+                w.u64(s.1);
+            }
         }
         w.bytes(&self.names.to_bytes());
         w.bytes(&self.studio.to_bytes());
@@ -1988,7 +2220,16 @@ impl DeskState {
             };
             let keys = (0..r.u32()?).map(|_| seat(&mut r)).collect::<Option<_>>()?;
             let holder = |r: &mut BinReader<'_>| Some(Holder { key: r.fixed()?, endpoint: String::from_utf8(r.vec(MOST_ENDPOINT)?).ok()? });
-            let held = (0..r.u32()?).map(|_| Some((r.u64()?, Arc::new(env.members.iter().map(|_| holder(&mut r)).collect::<Option<_>>()?)))).collect::<Option<_>>()?;
+            let held = (0..r.u32()?)
+                .map(|_| {
+                    let epoch = r.u64()?;
+                    let n = r.u32()? as usize;
+                    if n == 0 || n > MAX_MEMBERS {
+                        return None;
+                    }
+                    Some((epoch, Arc::new((0..n).map(|_| holder(&mut r)).collect::<Option<_>>()?)))
+                })
+                .collect::<Option<_>>()?;
             let made_slabs = r.u32()?;
             let slab = |r: &mut BinReader<'_>| {
                 let (id, epoch, enough, made) = (r.u32()?, r.u64()?, r.opt(BinReader::u64)?, r.u8()?);
@@ -1998,7 +2239,7 @@ impl DeskState {
             };
             let slabs = (0..r.u32()?).map(|_| slab(&mut r)).collect::<Option<_>>()?;
             let given = (0..r.u32()?).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;
-            let dropped = |r: &mut BinReader<'_>| Some((r.u32()?, (0..r.u32()?.min(env.members.len() as u32 + 1)).map(|_| r.u32()).collect::<Option<BTreeSet<u32>>>()?));
+            let dropped = |r: &mut BinReader<'_>| Some((r.u32()?, (0..r.u32()?.min(MAX_MEMBERS as u32 + 1)).map(|_| r.u32()).collect::<Option<BTreeSet<u32>>>()?));
             let without = (0..r.u32()?).map(|_| dropped(&mut r)).collect::<Option<_>>()?;
             let steps = (0..r.u32()?).map(|_| Some(((r.u64()?, r.u32()?), r.fixed()?))).collect::<Option<_>>()?;
             let slot_windows = if r.0.starts_with(&u32::MAX.to_le_bytes()) {
@@ -2007,7 +2248,26 @@ impl DeskState {
                 if plans.len() > 3 || !plans.windows(2).all(|p| p[0].id.checked_add(1) == Some(p[1].id)) { return None; }
                 Arc::new(plans)
             } else { Arc::default() };
-            let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, steps };
+            let (fault_bounds, stakes) = if r.0.starts_with(&(u32::MAX - 1).to_le_bytes()) {
+                r.u32()?;
+                let fault_bounds = (0..r.u32()?).map(|_| Some((r.u64()?, r.u32()?))).collect::<Option<_>>()?;
+                let stakes = (0..r.u32()?)
+                    .map(|_| {
+                        let epoch = r.u64()?;
+                        let n = r.u32()? as usize;
+                        if n > MAX_MEMBERS {
+                            return None;
+                        }
+                        let active = (0..n).map(|_| r.u64()).collect::<Option<Vec<u64>>>()?;
+                        let passive = r.u64()?;
+                        Some((epoch, Arc::new((active, passive))))
+                    })
+                    .collect::<Option<_>>()?;
+                (fault_bounds, stakes)
+            } else {
+                (BTreeMap::new(), BTreeMap::new())
+            };
+            let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, steps, fault_bounds, stakes };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -10025,5 +10285,221 @@ mod tests {
         assert_eq!(after_notes[0].note.amount, total);
         let replay = t.batch(&[], vec![action], &[]);
         assert!(replay.results[0].as_ref().is_err_and(|e| e.contains("spent before")), "{:?}", replay.results[0]);
+    }
+
+    /// Dynamic committee sizing in `Seats` (`4 -> 7 -> 16 -> 28` crossing the 27-seat QAx boundary,
+    /// and shrinking `7 -> 5`), preserving the 2-epoch lead (`the_next_roster_stands`), round-tripping
+    /// through `DeskState::to_bytes`/`from_bytes`, giving passive keyless stake `0` active voting weight,
+    /// and strictly refusing `Seats::rotation` whenever `<= 2/3` of total stake is key-ready.
+    #[test]
+    fn dynamic_seats_grow_4_to_28_qax_shrink_7_to_5_and_refuse_sub_two_thirds_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            pool: false,
+            custody: true,
+            max_seqs: 4,
+            first_epoch: Some(2),
+            max_rounds: 1,
+            ticket_bits: 0,
+            tickets: 8,
+            relays: Some(0),
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let m = &made.manifest;
+        let env = Env::new(m, None, &made.keys_dir).unwrap();
+        let mut state = DeskState::genesis(&env, m).unwrap();
+
+        let mk_holders = |from: u8, n: usize| -> (Vec<SigningKey>, Vec<crate::seats::Holder>) {
+            let ks: Vec<_> = (0..n).map(|i| SigningKey::from_bytes(&[from.wrapping_add(i as u8); 32])).collect();
+            let hs = ks.iter().enumerate().map(|(i, k)| crate::seats::Holder {
+                key: k.verifying_key().to_bytes(),
+                endpoint: format!("https://seat-{from}-{i}.example"),
+            }).collect();
+            (ks, hs)
+        };
+
+        // 1) Schedule epoch 2 (now=0 -> target=2): grow 4 -> 7 with unequal stakes + passive keyless stake.
+        //    First verify a schedule whose active stake is <= 2/3 of total stake is refused immediately.
+        let (ks7, hs7) = mk_holders(10, 7);
+        let stakes7 = vec![20, 15, 15, 10, 10, 5, 5]; // sum = 80
+        assert!(state.seats.schedule_roster(&env, 0, hs7.clone(), 2, stakes7.clone(), 40).is_err(), "80/120 = 2/3 must refuse");
+        let r_e2 = state.seats.schedule_roster(&env, 0, hs7.clone(), 2, stakes7.clone(), 20).unwrap(); // 80/100 = 80% > 2/3
+        assert_eq!((r_e2.epoch, r_e2.committee_size, r_e2.fault_bound, r_e2.quorum), (2, 7, 2, 5));
+        // 2-epoch lead (`the_next_roster_stands`): epochs 0 and 1 stay 4 seats!
+        assert_eq!((state.seats.roster(&env, 0).committee_size, state.seats.roster(&env, 1).committee_size), (4, 4));
+        assert_eq!(state.seats.roster(&env, 2), r_e2);
+
+        // 2) Schedule epoch 3 (now=1 -> target=3): grow 7 -> 16; epoch 4 (now=2 -> target=4): grow 16 -> 28 (> 27 QAx!).
+        let (_ks16, hs16) = mk_holders(30, 16);
+        let r_e3 = state.seats.schedule_roster(&env, 1, hs16, 5, vec![], 0).unwrap();
+        assert_eq!((r_e3.epoch, r_e3.committee_size, r_e3.fault_bound, r_e3.quorum), (3, 16, 5, 11));
+        assert!(r_e3.committee_size as usize <= dsig_solana_wire::bridge_vault::MAX_L1_ANCHOR_SEATS);
+
+        let (_ks28, hs28) = mk_holders(60, 28);
+        let r_e4 = state.seats.schedule_roster(&env, 2, hs28, 9, vec![], 0).unwrap();
+        assert_eq!((r_e4.epoch, r_e4.committee_size, r_e4.fault_bound, r_e4.quorum), (4, 28, 9, 19));
+        assert!(r_e4.committee_size as usize > dsig_solana_wire::bridge_vault::MAX_L1_ANCHOR_SEATS);
+
+        // 3) Schedule epoch 5 (now=3 -> target=5): shrink 28 -> 7 -> 5!
+        let (_ks5, hs5) = mk_holders(120, 5);
+        let r_e5 = state.seats.schedule_roster(&env, 3, hs5, 1, vec![], 0).unwrap();
+        assert_eq!((r_e5.epoch, r_e5.committee_size, r_e5.fault_bound, r_e5.quorum), (5, 5, 1, 4));
+
+        // DeskState binary serialization preserves resized rosters, fault_bounds, and stakes verbatim!
+        let restored = DeskState::from_bytes(&env, &state.to_bytes()).unwrap();
+        assert_eq!(restored.seats, state.seats);
+        assert_eq!(restored.seats.roster(&env, 4), r_e4);
+        assert_eq!(restored.seats.roster(&env, 5), r_e5);
+
+        // 4) Key-ready rotation gate at epoch 1 -> epoch 2 (closing batch seq = 5):
+        //    Epoch 2 has active stakes [20, 15, 15, 10, 10, 5, 5] (sum 80) + passive keyless stake 20 (total 100).
+        //    - Seats 0,1,2,3 register step keys -> ready = 20+15+15+10 = 60 <= 66.67 -> REFUSE rotation!
+        let step_words = |indices: &[usize]| -> Vec<String> {
+            indices.iter().map(|&i| {
+                let k = [i as u64 + 100, 0, 0, 0];
+                hex::encode(NextKey::sign(&ks7[i], &env.instance, 2, i as u32, &k).to_bytes())
+            }).collect()
+        };
+        // Batch seq=2 is in epoch 1 (first=2, each=4 -> epoch 1 is 2..6, closing batch is seq=5).
+        state.seats.take_steps(&env, 2, &step_words(&[0, 1, 2, 3]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (false, 60, 100));
+        assert!(state.seats.rotation(&env, 5).unwrap_err().contains("at most two thirds"));
+        assert!(state.seats.quorum(&env, 2).is_none());
+
+        //    - Seat 5 (stake 5) registers -> ready = 65 <= 66.67 -> STILL REFUSE!
+        state.seats.take_steps(&env, 3, &step_words(&[5]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (false, 65, 100));
+        assert!(state.seats.rotation(&env, 5).is_err());
+
+        //    - Seat 4 (stake 10) registers -> ready = 75 > 66.67 -> ROTATION SUCCEEDS!
+        //      Passive keyless stake (20) + unready seat 6 (5) have 0 active voting weight!
+        state.seats.take_steps(&env, 4, &step_words(&[4]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (true, 75, 100));
+        let q2 = state.seats.quorum(&env, 2).expect("valid active quorum for epoch 2");
+        assert_eq!(q2.members.len(), 6, "unready seat 6 and passive stake get 0 active weight");
+        let rot = state.seats.rotation(&env, 5).unwrap().expect("rotation at closing batch");
+        assert_eq!(rot.committee, q2.root());
+    }
+
+    /// Independent review Finding #1: changing `f/q` without changing `N` (e.g. `(7,0,4) -> (7,2,5)`)
+    /// must NOT take the `s.first` shortcut and install the old threshold `4`.
+    #[test]
+    fn same_size_fault_bound_change_preserves_the_new_quorum() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            committee_size: 7,
+            fault_bound: 0,
+            pool: false,
+            custody: true,
+            max_seqs: 4,
+            first_epoch: Some(2),
+            max_rounds: 1,
+            ticket_bits: 0,
+            tickets: 8,
+            relays: Some(0),
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let m = &made.manifest;
+        let env = Env::new(m, None, &made.keys_dir).unwrap();
+        let mut state = DeskState::genesis(&env, m).unwrap();
+        assert_eq!((env.roster.committee_size, env.roster.fault_bound, env.roster.quorum), (7, 0, 4));
+        assert_eq!(env.seated.as_ref().unwrap().first.threshold, 4);
+        let ks7: Vec<_> = (0..7).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+        let hs7 = state.seats.holders(&env, 0);
+
+        // Same 7 holders, raise fault bound 0 -> 2 so two_thirds_rule(7, 2) = 5 > s.first.threshold (4).
+        let r2 = state.seats.schedule_roster(&env, 0, hs7, 2, vec![], 0).unwrap();
+        assert_eq!((r2.committee_size, r2.fault_bound, r2.quorum), (7, 2, 5));
+        assert_eq!(state.seats.roster(&env, 2).quorum, 5);
+
+        // Only 4 of 7 keys ready (== s.first.threshold): must refuse rotation!
+        let step_words = |indices: &[usize]| -> Vec<String> {
+            indices.iter().map(|&i| {
+                let k = [i as u64 + 200, 0, 0, 0];
+                hex::encode(NextKey::sign(&ks7[i], &env.instance, 2, i as u32, &k).to_bytes())
+            }).collect()
+        };
+        state.seats.take_steps(&env, 2, &step_words(&[0, 1, 2, 3]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (false, 4, 7));
+        assert!(state.seats.quorum(&env, 2).is_none());
+        assert!(state.seats.rotation(&env, 5).is_err());
+
+        // 5 of 7 ready: quorum threshold MUST be 5 (not 4 from s.first)!
+        state.seats.take_steps(&env, 3, &step_words(&[4]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (true, 5, 7));
+        let q = state.seats.quorum(&env, 2).unwrap();
+        assert_eq!((q.members.len(), q.threshold), (5, 5));
+        assert_eq!(state.seats.rotation(&env, 5).unwrap().unwrap().committee, q.root());
+    }
+
+    /// Independent review Finding #2: a resized, partially key-ready equal-weight committee
+    /// honors `max(roster.quorum, 2*N/3 + 1)` and never lowers the threshold below `roster.quorum`
+    /// or installs a `<= 2/3` threshold.
+    #[test]
+    fn resized_equal_weight_committee_does_not_lower_the_roster_quorum() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            pool: false,
+            custody: true,
+            max_seqs: 4,
+            first_epoch: Some(2),
+            max_rounds: 1,
+            ticket_bits: 0,
+            tickets: 8,
+            relays: Some(0),
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let m = &made.manifest;
+        let env = Env::new(m, None, &made.keys_dir).unwrap();
+        let mut state = DeskState::genesis(&env, m).unwrap();
+
+        // 1) Grow 4 -> 8 with f=2 (two_thirds_rule(8, 2) = 6):
+        let ks8: Vec<_> = (0..8).map(|i| SigningKey::from_bytes(&[40 + i as u8; 32])).collect();
+        let hs8: Vec<_> = ks8.iter().enumerate().map(|(i, k)| crate::seats::Holder {
+            key: k.verifying_key().to_bytes(),
+            endpoint: format!("https://seat8-{i}.example"),
+        }).collect();
+        let r2 = state.seats.schedule_roster(&env, 0, hs8, 2, vec![], 0).unwrap();
+        assert_eq!((r2.committee_size, r2.fault_bound, r2.quorum), (8, 2, 6));
+
+        let step_words = |epoch: u64, ks: &[SigningKey], base: u64, indices: &[usize]| -> Vec<String> {
+            indices.iter().map(|&i| {
+                let k = [i as u64 + base, 0, 0, 0];
+                hex::encode(NextKey::sign(&ks[i], &env.instance, epoch, i as u32, &k).to_bytes())
+            }).collect()
+        };
+        // 5 of 8 ready (< 6): must refuse!
+        state.seats.take_steps(&env, 2, &step_words(2, &ks8, 300, &[0, 1, 2, 3, 4]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (false, 5, 8));
+        assert!(state.seats.quorum(&env, 2).is_none());
+        assert!(state.seats.rotation(&env, 5).is_err());
+
+        // 6 of 8 ready (partial: seats 6 & 7 unready -> 0 active weight): installs 6 active seats with threshold 6 == r2.quorum!
+        state.seats.take_steps(&env, 3, &step_words(2, &ks8, 300, &[5]));
+        assert_eq!(state.seats.key_ready_ok(&env, 2, |_| false), (true, 6, 8));
+        let q2 = state.seats.quorum(&env, 2).unwrap();
+        assert_eq!((q2.members.len(), q2.threshold), (6, 6));
+        assert_eq!(state.seats.rotation(&env, 5).unwrap().unwrap().committee, q2.root());
+
+        // 2) Also verify (7, 0, 4) where two_thirds_rule(7,0)=4 < 2*7/3+1=5:
+        //    4 ready is <= 2/3 so refused; 5 ready installs threshold 5 = max(roster.quorum, 2*7/3+1)!
+        let ks7: Vec<_> = (0..7).map(|i| SigningKey::from_bytes(&[70 + i as u8; 32])).collect();
+        let hs7: Vec<_> = ks7.iter().enumerate().map(|(i, k)| crate::seats::Holder {
+            key: k.verifying_key().to_bytes(),
+            endpoint: format!("https://seat7-{i}.example"),
+        }).collect();
+        let r3 = state.seats.schedule_roster(&env, 1, hs7, 0, vec![], 0).unwrap();
+        assert_eq!((r3.committee_size, r3.fault_bound, r3.quorum), (7, 0, 4));
+        state.seats.take_steps(&env, 6, &step_words(3, &ks7, 400, &[0, 1, 2, 3]));
+        assert_eq!(state.seats.key_ready_ok(&env, 3, |_| false), (false, 4, 7));
+        assert!(state.seats.quorum(&env, 3).is_none());
+        state.seats.take_steps(&env, 7, &step_words(3, &ks7, 400, &[4]));
+        assert_eq!(state.seats.key_ready_ok(&env, 3, |_| false), (true, 5, 7));
+        let q3 = state.seats.quorum(&env, 3).unwrap();
+        assert_eq!((q3.members.len(), q3.threshold), (5, 5));
+        assert_eq!(state.seats.rotation(&env, 9).unwrap().unwrap().committee, q3.root());
     }
 }

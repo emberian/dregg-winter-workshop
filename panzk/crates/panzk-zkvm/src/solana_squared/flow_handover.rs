@@ -43,17 +43,19 @@ use dsig_field::keccak::TurboShake256;
 use zeroize::Zeroize;
 
 use super::flow_curve::{
-    CrtPoly, FLOW_DEGREE, FLOW_EFF_U_ERR_BOUND, FLOW_EFF_W_ERR_BOUND, FLOW_MODULUS_Q, FLOW_NU_U,
-    FLOW_NU_W, FLOW_RANK, FLOW_SHORT_BOUND, FlowEpochKey, FlowError, FlowOrderCiphertext,
-    FlowOrderSpec, FlowOrderWitness, FlowSeatSecret, FlowStepSchedule, FlowV3sShortnessCert,
-    PrssTerm, Q0, Q1, add_mod, binom_bounded, bitrev8, compress_crt_coeff, crt_intt256,
-    crt_ntt256, crt_ntt_pointwise_mul_acc, crt_poly_add, crt_poly_sub, crt_reconstruct_centered,
-    derive_seat_pubkey_and_sign, enumerate_combinations, eval_shamir_crt, expand_flow_matrix_ntt,
-    flow_escrow_app_tag, inv_mod_prime, lagrange_at_point_crt, lagrange_at_zero_crt, mul_mod,
-    neg_mod, pack_u_compressed, pack_w_compressed, sample_short_poly, shake256_xof,
-    signed_poly_to_crt, sub_mod, zero_crt_vec, zero_i64_vec, zero_u128_vec,
+    CrtPoly, FLOW_DEGREE, FLOW_EFF_U_ERR_BOUND, FLOW_EFF_W_ERR_BOUND,
+    FLOW_MODULUS_Q, FLOW_NU_U, FLOW_NU_W, FLOW_RANK, FLOW_SHORT_BOUND, FlowEpochKey, FlowError,
+    FlowHintSlabShare, FlowOrderCiphertext, FlowOrderSpec, FlowOrderWitness, FlowSeatSecret,
+    FlowStepSchedule, FlowV3sShortnessCert, PrssTerm, Q0, Q1, add_mod, binom_bounded, bitrev8,
+    compress_crt_coeff, crt_intt256, crt_ntt256, crt_ntt_pointwise_mul_acc, crt_poly_add,
+    crt_poly_sub, crt_reconstruct_centered, derive_seat_pubkey_and_sign, enumerate_combinations,
+    eval_shamir_crt, expand_flow_matrix_ntt, flow_escrow_app_tag, i128_to_crt, inv_mod_prime,
+    lagrange_at_point_crt, lagrange_at_zero_crt, mul_mod, neg_mod, pack_u_compressed,
+    pack_w_compressed, sample_hint_flood_poly, sample_short_poly, shake256_xof, signed_poly_to_crt,
+    sub_mod, zero_crt_vec, zero_i64_vec, zero_u128_vec,
 };
 use super::flow_keeper::{FlowPayee, flow_terms};
+use super::flow_share_proof::MOST_SLOTS;
 
 // ============================================================================
 // 1. Cyclotomic Galois Automorphisms Over `R_{Q0} x R_{Q1}` (Coeff & NTT Form)
@@ -647,6 +649,10 @@ pub struct ContinuingSeatResharePacket {
     pub zero_sum_refresh_evals_ntt: Vec<[CrtPoly; FLOW_RANK]>,
     /// Per-subset PRSS entropy contribution when `\binom{N_{e+1}}{t_{e+1} - 1} <= 252`.
     pub prss_contributions: Vec<[u8; 32]>,
+    /// Per-new-seat degree-`(t_{e+1} - 1)` Shamir slot-pad evaluations `[new_seat][slot]` when
+    /// `N_{e+1} > 10` (`\binom{N_{e+1}}{t_{e+1} - 1} > 252`) and a finite slot window is supplied,
+    /// eliminating exponential CNF PRSS subsets (`DsigReal.RoundKeySharing` interpolation).
+    pub slot_pad_evals: Vec<Vec<CrtPoly>>,
 }
 
 /// Standalone degree-`d` zero-sum refresh evaluations (`Z(0) = 0`) for in-epoch proactive refresh.
@@ -700,6 +706,135 @@ impl XofModSampler {
             }
         }
     }
+}
+
+/// Lagrange basis coefficients `L_m(alpha)` at `alpha = target_seat + 1` for the `threshold`
+/// interpolation nodes `x_0 = 0, x_1 = 1, ..., x_{threshold - 1} = threshold - 1` (`DsigReal.RoundKeySharing`).
+pub(super) fn lagrange_zero_and_base_crt(threshold: usize, target_seat: usize) -> Vec<[u64; 2]> {
+    let a = (target_seat as u64) + 1;
+    (0..threshold)
+        .map(|m| {
+            let xm = m as u64;
+            let (mut num0, mut den0) = (1u64, 1u64);
+            let (mut num1, mut den1) = (1u64, 1u64);
+            for r in 0..threshold {
+                if r == m {
+                    continue;
+                }
+                let xr = r as u64;
+                num0 = mul_mod(num0, sub_mod(a, xr, Q0), Q0);
+                den0 = mul_mod(den0, sub_mod(xm, xr, Q0), Q0);
+                num1 = mul_mod(num1, sub_mod(a, xr, Q1), Q1);
+                den1 = mul_mod(den1, sub_mod(xm, xr, Q1), Q1);
+            }
+            [
+                mul_mod(num0, inv_mod_prime(den0, Q0), Q0),
+                mul_mod(num1, inv_mod_prime(den1, Q1), Q1),
+            ]
+        })
+        .collect()
+}
+
+/// Expand one base seat's uniform CRT slot pad for `log_seq` from its 32-byte pairwise dealer seed.
+pub(super) fn expand_base_slot_pad(seed: &[u8; 32], log_seq: u64) -> CrtPoly {
+    let mut sampler = XofModSampler::new(
+        b"ssq/flow-handover/shamir-pad-base/v1",
+        &[seed, &log_seq.to_le_bytes()],
+    );
+    let mut out = [[0u64; 2]; FLOW_DEGREE];
+    for c in &mut out {
+        *c = [sampler.next_mod(Q0), sampler.next_mod(Q1)];
+    }
+    out
+}
+
+/// Deal `slots` independent degree-`(threshold - 1)` Shamir Hint-MLWE slot-pad polynomials with
+/// short constant term `P_k(0) = e_flood(first_log_seq + k)` in `(-2^64, 2^64)^{256}`:
+/// - Base seats `0..threshold - 1` each receive only ONE 32-byte seed (`0 B/slot` on the wire).
+/// - Non-base seats `(threshold - 1)..num_seats` receive exact Lagrange evaluations `[j_off][slot]`.
+pub(super) fn deal_dealer_slot_pads(
+    dealer_pad_seed: &[u8; 32],
+    first_log_seq: u64,
+    slots: u32,
+    num_seats: usize,
+    threshold: usize,
+) -> (Vec<[u8; 32]>, Vec<Vec<CrtPoly>>) {
+    deal_dealer_slot_pads_ext(dealer_pad_seed, first_log_seq, slots, 0, num_seats, threshold)
+}
+
+/// Same as [`deal_dealer_slot_pads`], additionally appending `extra_check_slots` (`0` or `2`):
+/// - extra slot `0` (index `slots`): short-bounded smudging mask (`|e_test| < 2^{88}`, `24` bits wider
+///   than real slots) used to mask the boundedness check across ALL `slots` real slots;
+/// - extra slot `1` (index `slots + 1`): full-field uniform CRT mask used to mask the Schwartz–Zippel
+///   degree-`(threshold - 1)` RS consistency check across ALL `slots` real slots.
+pub(super) fn deal_dealer_slot_pads_ext(
+    dealer_pad_seed: &[u8; 32],
+    first_log_seq: u64,
+    slots: u32,
+    extra_check_slots: usize,
+    num_seats: usize,
+    threshold: usize,
+) -> (Vec<[u8; 32]>, Vec<Vec<CrtPoly>>) {
+    let total_slots = (slots as usize) + extra_check_slots;
+    let base_len = threshold - 1;
+    let ext_len = num_seats - base_len;
+    let base_seeds: Vec<[u8; 32]> = (0..base_len)
+        .map(|b| {
+            let mut s = [0u8; 32];
+            shake256_xof(
+                &[b"ssq/flow-handover/shamir-pad-seed/v1", dealer_pad_seed, &(b as u16).to_le_bytes()],
+                &mut s,
+            );
+            s
+        })
+        .collect();
+    let weights: Vec<Vec<[u64; 2]>> = (0..ext_len)
+        .map(|j_off| lagrange_zero_and_base_crt(threshold, base_len + j_off))
+        .collect();
+    let mut ext_evals = vec![vec![[[0u64; 2]; FLOW_DEGREE]; total_slots]; ext_len];
+    let mut base_polys = vec![[[0u64; 2]; FLOW_DEGREE]; base_len];
+    for k in 0..total_slots {
+        let log_seq = first_log_seq.wrapping_add(k as u64);
+        let e0: CrtPoly = if k < slots as usize {
+            let flood = sample_hint_flood_poly(dealer_pad_seed, &[0; 32], log_seq, &[0; 32], 0x5348_5044);
+            core::array::from_fn(|c| i128_to_crt(flood[c]))
+        } else if k == slots as usize {
+            // Smudging verification mask in (-2^88, 2^88) (24 bits wider than 2^64 real slot flood).
+            let flood = sample_hint_flood_poly(dealer_pad_seed, &[0; 32], log_seq, &[0; 32], 0x5348_564D);
+            core::array::from_fn(|c| i128_to_crt(flood[c] << 24))
+        } else {
+            // Full-field uniform constant term for zero-leakage Schwartz-Zippel RS verification.
+            let mut sampler = XofModSampler::new(
+                b"ssq/flow-handover/shamir-pad-rs-mask/v1",
+                &[dealer_pad_seed, &log_seq.to_le_bytes()],
+            );
+            core::array::from_fn(|_| [sampler.next_mod(Q0), sampler.next_mod(Q1)])
+        };
+        for (b, seed) in base_seeds.iter().enumerate() {
+            base_polys[b] = expand_base_slot_pad(seed, log_seq);
+        }
+        for (j_off, w) in weights.iter().enumerate() {
+            let out = &mut ext_evals[j_off][k];
+            for c in 0..FLOW_DEGREE {
+                // Chunk in groups of <= 32 products (< 2^127 < u128::MAX) to avoid u128 overflow at t <= 128.
+                let mut acc0 = u128::from(w[0][0]) * u128::from(e0[c][0]);
+                let mut acc1 = u128::from(w[0][1]) * u128::from(e0[c][1]);
+                let mut count = 1usize;
+                for (b, bp) in base_polys.iter().enumerate() {
+                    acc0 += u128::from(w[b + 1][0]) * u128::from(bp[c][0]);
+                    acc1 += u128::from(w[b + 1][1]) * u128::from(bp[c][1]);
+                    count += 1;
+                    if count == 32 {
+                        acc0 %= u128::from(Q0);
+                        acc1 %= u128::from(Q1);
+                        count = 0;
+                    }
+                }
+                out[c] = [(acc0 % u128::from(Q0)) as u64, (acc1 % u128::from(Q1)) as u64];
+            }
+        }
+    }
+    (base_seeds, ext_evals)
 }
 
 fn deal_degree_d_poly_evals(
@@ -1542,6 +1677,55 @@ impl ContinuingSeatResharePacket {
         new_threshold: usize,
         refresh_seed: [u8; 32],
     ) -> Result<Self, FlowError> {
+        Self::build_inner(
+            old_secret,
+            online_old_quorum,
+            continuing_old_seats,
+            new_num_seats,
+            new_threshold,
+            refresh_seed,
+            None,
+        )
+    }
+
+    /// Same as [`Self::build`], additionally dealing degree-`(new_threshold - 1)` Shamir slot pads
+    /// over `first_log_seq..first_log_seq + slots` when `new_num_seats > 10` (`\binom{N}{t-1} > 252`),
+    /// enabling non-interactive `partial_decrypt` and `FlowShareKeys` proofs at `N` up to `128`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_slot_window(
+        old_secret: &FlowSeatSecret,
+        online_old_quorum: &[u16],
+        continuing_old_seats: &[u16],
+        new_num_seats: usize,
+        new_threshold: usize,
+        refresh_seed: [u8; 32],
+        first_log_seq: u64,
+        slots: u32,
+    ) -> Result<Self, FlowError> {
+        if !(1..=MOST_SLOTS).contains(&slots) || first_log_seq.checked_add(u64::from(slots)).is_none() {
+            return Err(FlowError::InvalidParameters);
+        }
+        Self::build_inner(
+            old_secret,
+            online_old_quorum,
+            continuing_old_seats,
+            new_num_seats,
+            new_threshold,
+            refresh_seed,
+            Some((first_log_seq, slots)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        old_secret: &FlowSeatSecret,
+        online_old_quorum: &[u16],
+        continuing_old_seats: &[u16],
+        new_num_seats: usize,
+        new_threshold: usize,
+        refresh_seed: [u8; 32],
+        slot_window: Option<(u64, u32)>,
+    ) -> Result<Self, FlowError> {
         if online_old_quorum.len() != usize::from(old_secret.threshold)
             || new_num_seats == 0
             || new_num_seats > 2048
@@ -1627,11 +1811,36 @@ impl ContinuingSeatResharePacket {
             Vec::new()
         };
 
+        let slot_pad_evals = if prss_contributions.is_empty()
+            && let Some((first_log_seq, slots)) = slot_window
+        {
+            let mut pad_seed = [0u8; 32];
+            shake256_xof(
+                &[b"ssq/flow-handover/reshare-pad/v1", &refresh_seed, &old_secret.seat.to_le_bytes()],
+                &mut pad_seed,
+            );
+            let (base_seeds, ext_evals) =
+                deal_dealer_slot_pads(&pad_seed, first_log_seq, slots, new_num_seats, new_threshold);
+            let mut per_seat = Vec::with_capacity(new_num_seats);
+            for seed in &base_seeds {
+                per_seat.push(
+                    (0..slots as usize)
+                        .map(|k| expand_base_slot_pad(seed, first_log_seq + k as u64))
+                        .collect(),
+                );
+            }
+            per_seat.extend(ext_evals);
+            per_seat
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             from_old_seat: old_secret.seat,
             reshare_evals_ntt,
             zero_sum_refresh_evals_ntt,
             prss_contributions,
+            slot_pad_evals,
         })
     }
 }
@@ -1758,6 +1967,33 @@ pub fn apply_epoch_handover(
     new_threshold: usize,
     continuing_online_secrets: &[Option<&FlowSeatSecret>],
 ) -> Result<HandoverOutcome, FlowError> {
+    apply_epoch_handover_with_window(
+        prev_key,
+        prev_dealer_b,
+        continuing_old_seats,
+        exiting_old_seats,
+        entering_deals,
+        online_quorum_packets,
+        new_threshold,
+        continuing_online_secrets,
+        None,
+    )
+}
+
+/// Same as [`apply_epoch_handover`], assembling degree-`(new_threshold - 1)` Shamir `FlowHintSlabShare`
+/// slot pads for `slot_window = Some((first_log_seq, slots))` whenever `new_n > 10` (`\binom{N}{t-1} > 252`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_epoch_handover_with_window(
+    prev_key: &FlowEpochKey,
+    prev_dealer_b: &[[CrtPoly; FLOW_RANK]],
+    continuing_old_seats: &[u16],
+    exiting_old_seats: &[u16],
+    entering_deals: &[EnteringSeatDeal],
+    online_quorum_packets: &[ContinuingSeatResharePacket],
+    new_threshold: usize,
+    continuing_online_secrets: &[Option<&FlowSeatSecret>],
+    slot_window: Option<(u64, u32)>,
+) -> Result<HandoverOutcome, FlowError> {
     prev_key.check_shape()?;
     let old_n = prev_key.num_seats();
     if prev_dealer_b.len() != old_n
@@ -1867,6 +2103,42 @@ pub fn apply_epoch_handover(
     // 3. Reconstruct per-new-seat degree-(new_threshold - 1) backup shares + refreshed Shamir share.
     let mut prss_per_seat =
         build_prss_for_epoch(new_n, new_threshold - 1, online_quorum_packets);
+    let mut hint_slab_per_seat: Vec<Option<FlowHintSlabShare>> = vec![None; new_n];
+    if let Some((first_log_seq, slots)) = slot_window
+        && binom_bounded(new_n, new_threshold - 1, 252).is_none()
+    {
+        if !(1..=MOST_SLOTS).contains(&slots) || first_log_seq.checked_add(u64::from(slots)).is_none() {
+            return Err(FlowError::InvalidParameters);
+        }
+        for pkt in online_quorum_packets {
+            if pkt.slot_pad_evals.len() != new_n
+                || pkt.slot_pad_evals.iter().any(|v| v.len() != slots as usize)
+            {
+                return Err(FlowError::InvalidParameters);
+            }
+            if pkt
+                .slot_pad_evals
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|c| c[0] >= Q0 || c[1] >= Q1)
+            {
+                return Err(FlowError::NonCanonicalResidue);
+            }
+        }
+        for (new_seat, slot_out) in hint_slab_per_seat.iter_mut().enumerate() {
+            let mut evals = vec![[[0u64; 2]; FLOW_DEGREE]; slots as usize];
+            for pkt in online_quorum_packets {
+                for (acc, pad) in evals.iter_mut().zip(&pkt.slot_pad_evals[new_seat]) {
+                    *acc = crt_poly_add(acc, pad);
+                }
+            }
+            *slot_out = Some(FlowHintSlabShare {
+                first_log_seq,
+                hint_evals: evals,
+            });
+        }
+    }
     let mut new_seat_secrets = Vec::with_capacity(new_n);
 
     for new_seat in 0..new_n {
@@ -1918,7 +2190,7 @@ pub fn apply_epoch_handover(
                 backup_from_dealer_ntt,
                 local_flood_seed: old_sk.local_flood_seed,
                 prss_terms: core::mem::take(&mut prss_per_seat[new_seat]),
-                hint_slab: None,
+                hint_slab: hint_slab_per_seat[new_seat].take(),
                 signing_secret: old_sk.signing_secret,
                 escrow: None,
             })
@@ -1934,7 +2206,7 @@ pub fn apply_epoch_handover(
                 backup_from_dealer_ntt,
                 local_flood_seed: deal.local_flood_seed,
                 prss_terms: core::mem::take(&mut prss_per_seat[new_seat]),
-                hint_slab: None,
+                hint_slab: hint_slab_per_seat[new_seat].take(),
                 signing_secret: deal.signing_secret,
                 escrow: None,
             })
@@ -1959,6 +2231,7 @@ pub struct AsyncFlowHandover {
     new_threshold: usize,
     entering_deals: Vec<EnteringSeatDeal>,
     quorum_packets: Vec<ContinuingSeatResharePacket>,
+    slot_window: Option<(u64, u32)>,
 }
 
 impl AsyncFlowHandover {
@@ -1983,7 +2256,14 @@ impl AsyncFlowHandover {
             new_threshold,
             entering_deals: Vec::new(),
             quorum_packets: Vec::new(),
+            slot_window: None,
         })
+    }
+
+    /// Attach a finite `(first_log_seq, slots)` Shamir slot-pad window for `N_{e+1} > 10`.
+    pub fn with_slot_window(mut self, first_log_seq: u64, slots: u32) -> Self {
+        self.slot_window = Some((first_log_seq, slots));
+        self
     }
 
     /// Post an entering seat's asynchronous V3S deal before `ROLL`.
@@ -2024,7 +2304,7 @@ impl AsyncFlowHandover {
         self,
         continuing_online_secrets: &[Option<&FlowSeatSecret>],
     ) -> Result<HandoverOutcome, FlowError> {
-        apply_epoch_handover(
+        apply_epoch_handover_with_window(
             &self.prev_key,
             &self.prev_dealer_b,
             &self.continuing_old_seats,
@@ -2033,6 +2313,7 @@ impl AsyncFlowHandover {
             &self.quorum_packets,
             self.new_threshold,
             continuing_online_secrets,
+            self.slot_window,
         )
     }
 }

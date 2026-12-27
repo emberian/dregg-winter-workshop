@@ -836,7 +836,8 @@ impl Common {
             return Committee::staked(entry, &self.env.members, &self.manifest.stakes(), self.manifest.ticket_bits, &self.manifest.member_registrations()?).map_err(why);
         }
         // An entry with another roster than the ledger has for its epoch is not this network's, whoever signed it.
-        let mut com = Committee::without_keys(entry, &state.seats.members(&self.env, epoch), self.manifest.ticket_bits).map_err(why)?;
+        let (stakes, _) = state.seats.stakes_of(&self.env, epoch);
+        let mut com = Committee::without_keys_staked(entry, &state.seats.members(&self.env, epoch), &stakes, self.manifest.ticket_bits).map_err(why)?;
         // What nobody could register the state does not have.
         state.seats.of(epoch).for_each(|(i, r, in_time)| com.register(i, &r, in_time).unwrap_or_default());
         Ok(com)
@@ -932,12 +933,16 @@ impl Common {
     /// The entry that comes next, when it is time for it and this node knows its roster (Lean `CommitteeSeats.SignsTheRoster`).
     fn next_entry(&self) -> Option<Handoff> {
         let (t, l1) = (self.terms.as_ref()?, self.l1.as_ref()?);
-        t.due(&self.env.shares, l1, self.roster_of(t.last().epoch + 1)?.0.members_root)
+        t.due_of(&self.env.shares, l1, &self.roster_of(t.last().epoch + 1)?.0)
     }
 
     /// Whether the entry `next`, which L1 has, is of this network's committee, as far as this node knows who has the seats.
     fn is_ours(&self, next: &Handoff) -> bool {
-        self.manifest.is_with(next) && self.roster_of(next.epoch).is_none_or(|r| r.0.members_root == next.members_root)
+        self.manifest.is_with(next)
+            && self.roster_of(next.epoch).is_none_or(|r| {
+                r.0.members_root == next.members_root
+                    && (r.0.committee_size, r.0.fault_bound, r.0.quorum) == (next.committee_size, next.fault_bound, next.quorum)
+            })
     }
 
     /// The seats of the epoch of the next batch, and of the two after it.
@@ -995,10 +1000,19 @@ impl Common {
     /// See to it that this node knows the vault's entry: by the members' signatures when an epoch is over, and by asking when L1 is further than this node.
     fn follow_terms(&mut self) -> Result<Effects, String> {
         let retry = self.retry_ms();
-        let next = self.next_entry().and_then(|n| Some((n, self.roster_of(n.epoch - 1)?.1)));
+        let next = self.next_entry().and_then(|n| {
+            let prev_epoch = n.epoch - 1;
+            let members = self.roster_of(prev_epoch)?.1;
+            let (stakes, passive) = if prev_epoch == 0 {
+                (self.manifest.stakes(), 0)
+            } else {
+                self.seats.1.stakes_of(&self.env, prev_epoch)
+            };
+            Some((n, members, stakes, passive))
+        });
         let (Some(t), Some(l1)) = (&mut self.terms, &self.l1) else { return Ok(vec![]) };
-        if let Some((next, members)) = next {
-            t.gather(&next, &members)?;
+        if let Some((next, members, stakes, passive)) = next {
+            t.gather_staked_with_passive(&next, &members, &stakes, passive)?;
         }
         let (has, l1_has) = (t.last().epoch, l1.roster.to_handoff()?.epoch);
         if l1_has <= has || self.now_ms.saturating_sub(self.terms_ms) < 2 * retry {

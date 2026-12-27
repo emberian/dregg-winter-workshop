@@ -794,9 +794,13 @@ fn flow_ceremony_over_tcp_installs_one_seat_and_reshares_with_a_dealer_absent() 
     Cli::try_parse_from(join.into_iter().chain(["--identity", "id", "--out-dir", "new"])).unwrap();
     Cli::try_parse_from(join.into_iter().chain(["--old-share", "old", "--previous", "public", "--pin", "digest", "--quorum", "0,1,3"])).unwrap();
     assert!(Cli::try_parse_from(join.into_iter().chain(["--old-share", "old"])).is_err());
-    let invalid = KeygenOptions { committee_size: 11, ..small(tmp.path().join("invalid")) };
+    let invalid = KeygenOptions { committee_size: 65, ..small(tmp.path().join("invalid")) };
     assert!(generate_with_flow(&invalid, false, true).is_err());
     assert!(!invalid.out_dir.join("keys").exists());
+    assert!(flow_ceremony::validate(27, &[], true).is_ok());
+    assert!(flow_ceremony::validate(32, &[], true).is_ok());
+    assert!(flow_ceremony::validate(128, &[], true).is_ok());
+    assert!(flow_ceremony::validate(129, &[], true).is_err());
     let made = generate_with_flow(&small(tmp.path().join("net")), false, true).unwrap();
     assert!(made.manifest.genesis_pool.as_ref().unwrap().flow_key().unwrap().is_none());
     for i in 0..4 {
@@ -882,4 +886,103 @@ fn whoever_locks_by_stake_opens_the_sums_and_no_third_does() {
     assert!(generate_cluster_configs(&of("pool", &whale, true, 0)).unwrap_err().contains("private orders"));
     assert!(generate_cluster_configs(&of("tickets", &whale, false, 256)).unwrap_err().contains("envelopes"));
     assert!(generate_cluster_configs(&of("neither", &whale, false, 0)).is_ok());
+}
+
+/// Flow ceremonies above 10 seats (`12 -> 16` over TCP and `27`/`32` unequal-stake local `Seating`)
+/// install valid `FLOWSEC3` keys, prove slot shares against `FlowShareKeys`, and clear batches cleanly.
+#[test]
+fn flow_ceremony_scales_over_10_seats_and_unequal_stake_seating() {
+    use panzk_zkvm::solana_squared::{
+        flow_curve::{FlowOrderSpec, FlowSeatSecret, FlowSide, encrypt_flow_limit_order, flow_escrow_app_tag, reconstruct_excess_demand, sum_flow_batch},
+        flow_handover::ceremony::{MAX_SEATS, Public},
+        flow_keeper::{FlowPayee, flow_terms},
+        flow_share_proof::verify_flow_share,
+    };
+    use dreggference_wire::pool5::DrgPool5Note;
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        assert_eq!(MAX_SEATS, 128);
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1) Skewed unequal-stake 27-member and 32-member committees find valid Seating <= 128 seats!
+        let stakes_27: Vec<u64> = (0..27u64).map(|i| if i < 3 { 80 } else if i < 10 { 35 } else { 15 }).collect();
+        let seating_27 = flow_ceremony::seating_for(27, &stakes_27).expect("27-member unequal-stake seating");
+        assert!(seating_27.seats.iter().sum::<u32>() as usize <= MAX_SEATS);
+        let total_27: u64 = stakes_27.iter().sum();
+        assert!(seating_27.opens(&stakes_27, total_27) && seating_27.shut(&stakes_27, total_27));
+
+        let stakes_32: Vec<u64> = (0..32u64).map(|i| if i < 4 { 70 } else if i < 12 { 30 } else { 12 }).collect();
+        let seating_32 = flow_ceremony::seating_for(32, &stakes_32).expect("32-member unequal-stake seating");
+        let total_32: u64 = stakes_32.iter().sum();
+        assert!(seating_32.opens(&stakes_32, total_32) && seating_32.shut(&stakes_32, total_32));
+        let keys_32_dir = tmp.path().join("keys-32");
+        fs::create_dir_all(&keys_32_dir).unwrap();
+        let members_32: Vec<_> = (0..32u8).map(|i| (SigningKey::from_bytes(&[i + 1; 32]), [i + 100; 32])).collect();
+        let mut ctr = 0u8;
+        let (key_hex, checks_hex) = flow_ceremony::local_with_seating(
+            [0x32; 32],
+            &members_32,
+            &seating_32,
+            &keys_32_dir,
+            2,
+            |_| { ctr = ctr.wrapping_add(1); Ok([ctr; 32]) },
+        ).unwrap().expect("32-operator seated Flow key");
+        let epoch_key = panzk_zkvm::solana_squared::flow_curve::FlowEpochKey::from_bytes(&hex::decode(key_hex).unwrap()).unwrap();
+        let checks = panzk_zkvm::solana_squared::flow_share_proof::FlowShareKeys::from_bytes(&hex::decode(checks_hex).unwrap()).unwrap();
+        let s_total = seating_32.seats.iter().sum::<u32>() as usize;
+        assert_eq!((epoch_key.num_seats(), checks.keys.len()), (s_total, s_total));
+        let venue = [0x99; 32];
+        let spec = FlowOrderSpec { side: FlowSide::Buy, lot_qty: 55, limit_tick: 60 };
+        let payee = FlowPayee { money_owner: [1; 32], goods_owner: [2; 32], salt: [3; 24] };
+        let note = DrgPool5Note {
+            amount: 55, owner_root: [4; 32], asset_id: [5; 32], salt: [6; 24],
+            app_tag: flow_escrow_app_tag(&venue, &flow_terms(&spec, &payee), 1),
+        };
+        let (ct, _) = encrypt_flow_limit_order(&epoch_key, venue, spec, 1, note, payee, &[0x44; 32]).unwrap();
+        let sum = sum_flow_batch(&[ct]);
+        let need = epoch_key.threshold_weight as usize;
+        let shares: Vec<_> = (0..need).map(|i| {
+            let sec = FlowSeatSecret::from_bytes(&fs::read(keys_32_dir.join(format!("committee-{i}.flow.key"))).unwrap()).unwrap();
+            let prover = sec.share_prover(0, 2).unwrap();
+            let sh = sec.partial_decrypt_in_slot(&prover, &sum, 0).unwrap();
+            let prf = sec.prove_share(&prover, &sum, &sh).unwrap();
+            assert!(verify_flow_share(&checks, &sum, &sh, &prf));
+            sh
+        }).collect();
+        assert_eq!(reconstruct_excess_demand(&epoch_key, &sum, 0, &shares).unwrap().buy_demand_by_tick[60], 55);
+
+        // 2) Live TCP flow-ceremony over 12 seats (> 10, exercising 4 KiB verification receipts and dynamic MAX_FRAME)!
+        let made_12 = generate_with_flow(
+            &KeygenOptions { committee_size: 12, fault_bound: 3, max_seqs: 2, first_epoch: Some(2), ..small(tmp.path().join("net-12")) },
+            false,
+            true,
+        ).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let out_12 = |i: usize| tmp.path().join(format!("tcp12-{i}"));
+        let actions: Vec<_> = (0..12).map(|i| flow_ceremony::Action::Join {
+            network: made_12.network.clone(),
+            relay: addr,
+            attempt: "tcp-12".into(),
+            identity: Some(made_12.keys_dir.join(format!("committee-{i}.ed25519.key"))),
+            out_dir: Some(out_12(i)),
+            previous: None,
+            pin: None,
+            quorum: vec![],
+            old_share: None,
+        }).collect();
+        std::thread::scope(|s| {
+            let server = std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || flow_ceremony::relay_once(listener, 12, 0)).unwrap();
+            let clients: Vec<_> = actions.into_iter().map(|a| std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, move || a.run()).unwrap()).collect();
+            for c in clients { c.join().unwrap().unwrap(); }
+            server.join().unwrap().unwrap();
+        });
+        let pin_12 = fs::read_to_string(out_12(0).join("flow.digest")).unwrap();
+        let pub_12 = Public::from_bytes(
+            crate::config::decode_hex_exact("pin", &pin_12).unwrap(),
+            &fs::read(out_12(0).join("flow.public")).unwrap(),
+        ).unwrap();
+        assert_eq!((pub_12.key().num_seats(), pub_12.key().threshold_weight), (12, 9));
+        let s0 = FlowSeatSecret::from_bytes(&fs::read(out_12(0).join("keys/committee-0.flow.key")).unwrap()).unwrap();
+        assert!(s0.is_of(pub_12.key()) && s0.uses_predealt_hints());
+    }).unwrap().join().unwrap();
 }

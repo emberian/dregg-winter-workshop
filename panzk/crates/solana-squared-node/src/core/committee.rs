@@ -250,7 +250,8 @@ impl Seat {
     pub(super) fn open(c: &mut Common, cfg: &RoleConfig, index: u32, key: SigningKey, said: ReplayState) -> Result<Self, String> {
         // Who was given its seat later may not have the state yet that says so. It is the state's to say in which epochs it is a member, and it says nothing in the others.
         let first = c.env.members.get(index as usize) == Some(&key.verifying_key().to_bytes());
-        if index as usize >= c.env.members.len() || !(first || cfg.outside && c.terms.is_some()) {
+        let dynamic_outside = cfg.outside && c.terms.is_some() && (index as usize) < dsig_solana_wire::bridge_vault::MAX_MEMBERS;
+        if !(first || dynamic_outside) {
             return Err("the key is not the member's in the roster".into());
         }
         let first_secret = match &cfg.member_master_seed_file {
@@ -507,7 +508,8 @@ impl Seat {
         }
         out.extend(keys.differs(t).map(|e| super::alert("tickets", e)));
         if let Some((epoch, slab)) = lacks.filter(|_| !self.making_slab) {
-            out.push(NodeEffect::MakeKeys(Box::new(KeyJob { slab: Some(SlabJob::new(t, slab)), ..self.job(c, epoch) })));
+            let job = SlabJob::new_for(t, slab, c.seats.1.members(&c.env, epoch).len())?;
+            out.push(NodeEffect::MakeKeys(Box::new(KeyJob { slab: Some(job), ..self.job(c, epoch) })));
             self.making_slab = true;
         }
         Ok(out)

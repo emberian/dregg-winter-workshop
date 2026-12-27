@@ -1280,3 +1280,5 @@ lattice-tibe	panzk-zkvm	test:lattice_tibe	-	key_committing_body pure_core_math d
 lattice-tibe	path:dreggference/web/wallet-ext/prover-wasm	test:prover	spends	offline_lattice_tibe_sealer_job_matches_master_pk_and_rejects_wrong_pin	light	-	--exact --nocapture
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	continuous_1024_tibe_sealed_batches_one_seat_offline stake_weighted_seating_tibe_by_stake_zero_reg_files	light	-	--nocapture
 lattice-tibe	solana-squared-node	test:lattice_tibe_e2e	-	proof_settled_multi_seat_tibe_on_l1	heavy	-	--exact --nocapture
+flow-over10-seats	solana-squared-node	lib	-	cli::tests::flow_ceremony_scales_over_10_seats_and_unequal_stake_seating	light	-	--exact --nocapture
+dynamic-seats	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	stake_weighted_walk_grows_4_to_7_to_16_to_28_and_shrinks_7_to_5_with_passive_stake	light	-	--exact

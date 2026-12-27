@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::solana_squared::{
     flow_curve::{FlowKeyDeal, FlowSeatSecret},
-    flow_handover::ceremony::{Fault, MAX_FRAME, MAX_SEATS, Member, Operator, Plan, Public},
+    flow_handover::ceremony::{Fault, MAX_FRAME, MAX_RECEIPT, MAX_SEATS, Member, Operator, Plan, Public},
     operator::roster_root,
     slot_encrypt::opens,
 };
 
 use crate::config::{NetworkManifest, decode_hex_exact, load_ed25519_signing_key, write_private};
+use crate::slots::Seating;
 
 type Hash = [u8; 32];
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -54,11 +55,60 @@ fn public_keys(p: &Public) -> (String, String) {
     (hex::encode(p.key().to_bytes()), hex::encode(p.checks().to_bytes()))
 }
 
+/// Derive a sound Flow `Seating` (`1..=MAX_SEATS` virtual seats) for `n` operators with optional
+/// unequal stakes: unit seats when `threshold(n, stakes)` exists, or `Seating::by_stake` (up to
+/// [`MAX_SEATS`]) so every `> 2/3` stake quorum opens and no `<= 1/3` stake coalition opens.
+#[allow(dead_code)]
+pub(super) fn seating_for(n: usize, stakes: &[u64]) -> Option<Seating> {
+    if !(1..=MAX_SEATS).contains(&n) {
+        return None;
+    }
+    if let Some(t) = threshold(n, stakes) {
+        return Some(Seating {
+            seats: vec![1; n],
+            threshold: t as u32,
+        });
+    }
+    if stakes.len() != n {
+        return None;
+    }
+    let total = stakes.iter().try_fold(0u64, |acc, s| acc.checked_add(*s))?;
+    for cap in (n as u32).max(16)..=(MAX_SEATS as u32) {
+        if let Some(s) = Seating::by_stake(cap, stakes) {
+            let sum = s.seats.iter().try_fold(0usize, |acc, &k| acc.checked_add(k as usize))?;
+            if (1..=MAX_SEATS).contains(&sum)
+                && u64::from(s.threshold) * 2 > sum as u64
+                && s.opens(stakes, total)
+                && s.shut(stakes, total)
+            {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 /// Convenience for localnet, whose founder already makes and keeps every committee identity.
 pub(super) fn local(instance: Hash, stakes: &[u64], members: &[(SigningKey, Hash)], keys: &Path, batches: u64,
     fresh: impl Fn(&str) -> Result<Hash, String>) -> Result<Option<(String, String)>, String> {
     let n = members.len();
     if n > MAX_SEATS { return Ok(None); }
+    let t = threshold(n, stakes).ok_or("no threshold for these stakes")?;
+    let seating = Seating { seats: vec![1; n], threshold: t as u32 };
+    local_with_seating(instance, members, &seating, keys, batches, fresh)
+}
+
+/// Localnet Flow ceremony over an explicit stake-weighted [`Seating`] (up to [`MAX_SEATS`] virtual seats).
+pub(super) fn local_with_seating(
+    instance: Hash, members: &[(SigningKey, Hash)], seating: &Seating, keys: &Path, batches: u64,
+    mut fresh: impl FnMut(&str) -> Result<Hash, String>,
+) -> Result<Option<(String, String)>, String> {
+    let Some(total_seats) = seating.seats.iter().try_fold(0usize, |acc, &k| acc.checked_add(k as usize)) else {
+        return Ok(None);
+    };
+    if seating.seats.len() != members.len() || !(1..=MAX_SEATS).contains(&total_seats) {
+        return Ok(None);
+    }
     let ops = members.iter().enumerate().map(|(i, (key, _))| {
         Ok(Operator::new(key.clone(), fresh(&format!("flow operator {i}"))?))
     }).collect::<Result<Vec<_>, String>>()?;
@@ -66,18 +116,33 @@ pub(super) fn local(instance: Hash, stakes: &[u64], members: &[(SigningKey, Hash
         Member::verify(key.verifying_key().to_bytes(), &op.registration()).map_err(fault)
     }).collect::<Result<Vec<_>, _>>()?;
     let slots = window(batches)?;
-    let plan = Plan::new(instance, fresh("flow attempt")?, 0, slots,
-        threshold(n, stakes).ok_or("no threshold for these stakes")?, roster, None).map_err(fault)?;
+    let plan = Plan::new_seated(
+        instance,
+        fresh("flow attempt")?,
+        0,
+        slots,
+        seating.threshold as usize,
+        &seating.seats,
+        roster,
+        None,
+    ).map_err(fault)?;
+    let owners: Vec<usize> = seating
+        .seats
+        .iter()
+        .enumerate()
+        .flat_map(|(op_idx, &count)| std::iter::repeat_n(op_idx, count as usize))
+        .collect();
     let (public, pending) = std::thread::scope(|scope| {
         let plan = &plan;
-        let work = ops.iter().enumerate().map(|(i, op)| {
-            scope.spawn(move || plan.deal(i as u16, op))
+        let ops = &ops;
+        let work = owners.iter().enumerate().map(|(seat_idx, &op_idx)| {
+            scope.spawn(move || plan.deal(seat_idx as u16, &ops[op_idx]))
         }).collect::<Vec<_>>();
         let messages = work.into_iter().map(|w| w.join().unwrap_or(Err(Fault::LocalKey))).collect::<Result<Vec<_>, _>>()?;
         let transcript = &plan.collect(&messages)?;
         let pending = std::thread::scope(|s| {
-            let work = ops.iter().enumerate().map(|(i, op)| {
-                s.spawn(move || transcript.receive(i as u16, op))
+            let work = owners.iter().enumerate().map(|(seat_idx, &op_idx)| {
+                s.spawn(move || transcript.receive(seat_idx as u16, &ops[op_idx]))
             }).collect::<Vec<_>>();
             work.into_iter().map(|w| w.join().unwrap_or(Err(Fault::LocalKey))).collect::<Result<Vec<_>, _>>()
         })?;
@@ -244,11 +309,11 @@ impl Session<'_> {
             }
             Role::New(seat, op) => {
                 if self.previous.is_none() { send(&mut stream, &plan.deal(seat, &op).map_err(fault)?)?; }
-                let deals = receive(&mut stream, plan.dealers().len(), MAX_FRAME)?;
+                let deals = receive(&mut stream, plan.dealers().len(), plan.frame_limit())?;
                 let transcript = plan.collect(&deals).map_err(fault)?;
                 let pending = transcript.receive(seat, &op).map_err(fault)?;
                 send(&mut stream, pending.receipt())?;
-                let receipts = receive(&mut stream, n, 256)?;
+                let receipts = receive(&mut stream, n, MAX_RECEIPT)?;
                 let public = transcript.finish(&receipts).map_err(fault)?;
                 let secret = pending.activate(&public).map_err(fault)?;
                 Ok(Some((public, secret)))
@@ -335,6 +400,6 @@ pub(super) fn relay_once(listener: TcpListener, n: usize, old_dealers: usize) ->
     let dealers = if old.is_empty() { &mut seats } else { &mut old };
     let packets = inputs(dealers, "deal", &old_routes, MAX_FRAME)?;
     broadcast(&mut seats, &packets)?;
-    let receipts = inputs(&mut seats, "receipt", &[], 256)?;
+    let receipts = inputs(&mut seats, "receipt", &[], MAX_RECEIPT)?;
     broadcast(&mut seats, &receipts)
 }

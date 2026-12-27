@@ -649,8 +649,15 @@ impl NetworkManifest {
                 }
             }
             None => first.is_ok_and(|f| {
-                let members_root = if held.epoch > f.epoch { f.members_root } else { held.members_root };
-                Handoff { epoch: f.epoch, prev_entry: f.prev_entry, prev_closing_batch: f.prev_closing_batch, members_root, ..*held } == f
+                if held.epoch == f.epoch {
+                    *held == f
+                } else {
+                    held.epoch > f.epoch
+                        && held.instance == f.instance
+                        && held.committee_size >= 1
+                        && held.committee_size as usize <= dsig_solana_wire::bridge_vault::MAX_MEMBERS
+                        && held.numbers_sound()
+                }
             }),
         }
     }
