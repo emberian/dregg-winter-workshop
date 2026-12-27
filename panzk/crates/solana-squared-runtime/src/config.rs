@@ -354,6 +354,12 @@ pub struct NetworkManifest {
     /// The members' keys of slot encryption, whose registrations are in `slot-keys` beside this file. `None`: orders are sealed to reserved tickets.
     #[serde(default)]
     pub slot_keys: Option<crate::slots::SlotKeysConfig>,
+    /// Digests of the two bound contract verifier descriptors (`[contract, contract-improve]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_shapes_hex: Option<[String; 2]>,
+    /// Canonical `.zolean` Ratchet environment (`root[6]` + `depth`, 56 bytes hex) pinned by `provenContracts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_ratchet_hex: Option<String>,
     /// Compact erasure-free adaptive lattice threshold IBE master public key (`pqtr-c1`, `0` `.reg` files, unbounded batches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tibe_master_pk: Option<crate::tibe::TibeMasterPkConfig>,
@@ -900,6 +906,8 @@ impl NetworkManifest {
             "credentials": self.genesis_credentials.is_some(),
             // Proof-settled networks discharge registered SSQMOSVK1 SLBC program calls via closed recursive child spans (`programLegs`) and the four
             // fixed Mosaic venues (dealer, dark ladder, polytope margin, kernel bounty) in the `venues` L1 proof room (`mosaicVenues`).
+            "provenContracts": self.execution.program_calls() && self.contract_shapes_hex.is_some() && self.contract_ratchet_hex.is_some(),
+            "provenTreasuries": self.execution.program_calls() && self.contract_shapes_hex.is_some() && self.contract_ratchet_hex.is_some(),
             "programLegs": self.execution.program_calls(),
             "programCalls": self.execution.program_calls(),
             "mosaicVenues": crate::l1::room_name(room) == panzk_zkvm::solana_squared::step::closed::mosaic::ROOM,

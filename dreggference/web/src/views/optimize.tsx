@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { BoundContract } from "./treasury";
+import { checkFunding, type Floor, type Funding as FloorFunding } from "../../wallet-ext/src/praod";
+import type { ProvenContract } from "../../wallet-ext/src/node";
 // Read the selected account's actual terms. The node judges the circuit before the wallet can offer it.
 import { For, Match, Show, Switch, createMemo, createResource, createSignal } from "solid-js";
 import type { Contract, Evolving, Judged } from "../../wallet-ext/src/node";
@@ -491,10 +493,11 @@ export function Optimize(p: Page & { at: string; embedded?: boolean }) {
     <Show when={p.chain.state()} fallback={
       <p class="empty" role="status">{p.chain.link().is === "down" ? "Could not load bounties." : "Looking up bounties…"} <a href="#/network/node">Check node</a></p>
     }>
-      <Show when={p.at} keyed fallback={<a href="#/apps">View apps</a>}>
+      <Show when={p.at} keyed fallback={<PaymentDesk {...p} />}>
         {address => <Switch fallback={<p class="empty" role="status">No bounty account at this address. <a href="#/apps">View apps</a></p>}>
           <Match when={p.chain.state()?.provenContracts?.find(c => c.address === address)}>{c =>
-            <BoundContract account={c()} />}</Match>
+            <><BoundContract account={c()} />
+            <Show when={supported(p) && eligible(c())}><PaymentActions {...p} account={c()} /></Show></>}</Match>
           <Match when={p.chain.state()?.contracts?.find(c => c.address === address)}>{c =>
             <ContractView chain={p.chain} session={p.session} contract={c()} floor={p.floor} />}</Match>
           <Match when={p.chain.state()?.cells?.find(c => c.address === address)}>{c =>
@@ -660,5 +663,124 @@ export function KernelDesk(p: { contract: KernelContract; floor?: string | null 
         </Show>
       </>}</Show>
     </Lenses>
+  </Panel>;
+}
+
+function supported(p: Page) {
+  return p.chain.runs().provenTreasuries && p.chain.runs().proved && p.chain.status()?.settled_by === "proof" && !p.chain.status()?.vault?.frozen;
+}
+
+function eligible(c: ProvenContract) {
+  return c.proofMode === "l1_proof" && c.treasury && !c.treasury.flexible && ["2", "4", "8"].includes(c.treasury.rows);
+}
+
+function PaymentDesk(p: Page) {
+  const [unit, setUnit] = createSignal("123457"), [share, setShare] = createSignal("7"), [passes, setPasses] = createSignal("4");
+  const [rate, setRate] = createSignal("1000"), [pot, setPot] = createSignal("0.000009"), [times, setTimes] = createSignal("2");
+  const [pending, setPending] = createSignal<{ address: string; policy: Floor; funding: FloorFunding }>();
+  const preview = createMemo(() => {
+    try {
+      if (![unit(), share(), rate(), times()].every(s => /^[1-9][0-9]{0,18}$/.test(s))) return;
+      const policy = { unit: BigInt(unit()), share: BigInt(share()), rows: BigInt(passes()), reward: BigInt(rate()), number: 0n };
+      const payment = policy.unit * policy.share * policy.rows;
+      const funding = { principal: payment * BigInt(times()), bounty: units(pot(), 9) ?? 0n };
+      checkFunding(policy, funding);
+      return { policy, funding, payment, old: 3n * policy.rows };
+    } catch { return; }
+  });
+  const deploy = doing(async () => {
+    if (!supported(p)) throw new Error("Choose a proof network with payment floors.");
+    if (!p.session.me()) await p.session.start("new");
+    let job = pending();
+    if (!job) {
+      const q = preview();
+      if (!q) throw new Error("Check the expression and bounty.");
+      const policy = { ...q.policy, number: crypto.getRandomValues(new BigUint64Array(1))[0]! };
+      const opened = await p.session.actEntry(l => l.openFloor(policy, q.funding));
+      job = { address: opened.detail, policy, funding: q.funding };
+      setPending(job);
+    }
+    const { address, policy, funding } = job;
+    await p.session.actEntry(l => l.paymentFloor(address, policy, funding), true);
+    setPending();
+    location.hash = "#/apps/optimize/" + address;
+    return "Funded. Waiting for a cheaper circuit.";
+  });
+  const accounts = () => p.chain.state()?.provenContracts?.filter(eligible) ?? [];
+  return <Show when={supported(p)} fallback={<p class="empty" role="status">Payment floors require a live proof network with proven treasuries. <a href="#/network/node">Check network</a></p>}>
+    <Panel title="Open an optimization bounty" side={<Badge kind="local">Lane 18</Badge>}>
+      <p>Choose an exact payment. The circuit adds equal amounts in 2, 4 or 8 passes. Anyone who proves a cheaper way to make exactly those payments earns the bounty.</p>
+      <fieldset disabled={!!pending() || deploy.state().is === "busy"}>
+        <div class="columns">
+          <div>
+            <Field name="Lamports per unit" value={unit()} set={setUnit} numeric />
+            <Field name="Units per pass" value={share()} set={setShare} numeric />
+            <label class="field"><span>Passes</span><select value={passes()} onChange={e => setPasses(e.currentTarget.value)}>
+              <For each={["2", "4", "8"]}>{n => <option value={n}>{n}</option>}</For>
+            </select></label>
+          </div>
+          <div>
+            <Field name="Payments to fund" value={times()} set={setTimes} numeric />
+            <Field name="Reward per row saved" unit="lamports" value={rate()} set={setRate} numeric />
+            <Field name="Bounty escrow" unit="SOL" value={pot()} set={setPot} numeric />
+          </div>
+        </div>
+      </fieldset>
+      <Show when={preview()} fallback={<p role="status">Use positive whole numbers and a SOL bounty up to the reward for saving {3 * (Number(passes()) - 1)} rows.</p>}>{q => <>
+        <p class="quote">after = before + {unit()} × {share()} × {passes()}</p>
+        <Facts of={[
+          ["Each release", sol(q().payment)], ["Principal", sol(q().funding.principal)],
+          ["Constraint rows", q().old + " → 3 if folded"], ["Total from wallet", sol(q().funding.principal + q().funding.bounty)],
+        ]} />
+      </>}</Show>
+      <p class="fine">The owner and rule are permanent. The wallet approves funding after the empty account opens. Only a successful upgrade can spend the bounty. Any unclaimed bounty stays locked permanently.</p>
+      <Show when={pending()}>{j => <p>Floor opened. <a href={"#/apps/optimize/" + j().address}>Inspect account</a></p>}</Show>
+      <Go of={deploy} disabled={!preview()} name={pending() ? "Resume funding" : "Deploy and fund"} busy={pending() ? "Proving funding…" : "Opening floor…"} />
+    </Panel>
+    <Panel title="Payment floors">
+      <For each={accounts()} fallback={<p class="empty">No multi-pass floors yet.</p>}>{c =>
+        <p><a href={"#/apps/optimize/" + c.address}>{c.address.slice(0, 12)}…</a> · {sol(c.treasury!.cap)} per payment · {c.cost} rows · {sol(c.bounty)} left</p>
+      }</For>
+    </Panel>
+  </Show>;
+}
+
+function PaymentActions(p: Page & { account: ProvenContract }) {
+  const c = () => p.account;
+  const [here] = createResource(() => p.session.me()?.publicKey, async () => p.session.ledger().here());
+  const [first, setFirst] = createSignal(false);
+  const [payments, setPayments] = createSignal("2"), [bounty, setBounty] = createSignal("");
+  const fresh = () => c().nonce === "0";
+  const run = doing(async () => {
+    const a = c(), rule = a.treasury!;
+    const policy = { unit: BigInt(rule.unit), share: BigInt(rule.share), rows: BigInt(rule.rows), reward: BigInt(a.reward), number: BigInt(a.number) };
+    const fund = fresh() ? { principal: BigInt(rule.cap) * BigInt(payments()), bounty: units(bounty(), 9) ?? 0n } : undefined;
+    const entry = await p.session.actEntry(l => l.paymentFloor(a.address, policy, fund, !fund && first()), true);
+    return fund ? "Floor funded." : `Released ${sol(rule.cap)} in batch ${entry.seq}.`;
+  });
+  return <Panel title="Payment history and execution">
+    <Show when={c().lastUpgrade} fallback={<p role="status">{fresh() ? "Waiting for funding." : "Waiting for a finder to prove a cheaper circuit."}</p>}>{r => <>
+      <p class="quote" role="status">{r().oldCost} → {r().newCost} rows · {sol(r().paid)} paid</p>
+      <Facts of={[
+        ["Finder", <Copy text={r().finder} what="finder" />],
+        ["Proof bytes · BLAKE3 (node report)", <Copy text={r().proofHash} what="ratchet proof hash" />],
+        ["Upgrade batch", r().batch],
+        ["L1 settlement", BigInt(p.chain.status()?.vault?.seq ?? 0) > BigInt(r().batch) ? "Settled" : "Pending"],
+      ]} />
+      <p class="fine">The node reports a proof of the finder’s .zolean derivation. <a href="#/network">Track batch settlement</a></p>
+    </>}</Show>
+    <Show when={here() === c().owner} fallback={<p class="fine">Connect the owner’s wallet to release principal.</p>}>
+      <Show when={fresh()} fallback={<>
+        <p>Release {sol(c().treasury!.cap)} to your account using {first() ? String(BigInt(c().treasury!.rows) * 3n) : c().cost} constraint rows.</p>
+        <label><input type="checkbox" checked={first()} onChange={e => setFirst(e.currentTarget.checked)} /> Use the original circuit</label>
+        <p class="fine">Returning after an upgrade? Both circuits use the same balance and release count. The original witness still works.</p>
+      </>}>
+        <Field name="Payments to fund" numeric value={payments()} set={setPayments} />
+        <Field name="Bounty escrow" unit="SOL" numeric value={bounty()} set={setBounty} />
+      </Show>
+      <Go of={run} disabled={!fresh() && BigInt(c().principal) < BigInt(c().treasury!.cap)}
+        name={fresh() ? "Fund floor" : first() ? "Release with original circuit" : "Release with active circuit"} busy="Proving payment…" />
+    </Show>
+    <a href="#/apps/optimize">All payment floors</a>
   </Panel>;
 }

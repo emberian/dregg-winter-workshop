@@ -40,6 +40,10 @@ cp "$WORK/target/release/solana-squared" "$WORK/src/LICENSE" "$WORK/$name/"
 cp -r "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1/"* "$WORK/$name/rooms/"
 # What folds are made with is beside the rooms (`fold::files`).
 ( cd "$WORK/src/panzk/crates/panzk-zkvm/artifacts/sem_vm" && cp --parents verifier/*/verifier.desc solana_squared_root.semstate "$WORK/$name/" )
+# The statements that certificates and contracts are checked against (`book::STATEMENTS`).
+cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/"zklean_{vaultfloor,agile,ratchet}.{zlface,zlnames} "$WORK/src/panzk/crates/panzk-zkvm/artifacts/"zklean_agile_{migrates,pareto}.zlface "$WORK/$name/"
+# Finder-named payment folds specialize a lemma in the existing export.
+cp "$WORK/src/panzk/crates/panzk-zkvm/artifacts/zklean_ratchet_proofs.export" "$WORK/$name/"
 cp "$WORK/src/dreggference/web/ops/network/devnet.toml" "$WORK/$name/"
 cat > "$WORK/$name/README" <<E
 solana-squared, of commit $rev of https://github.com/emberian/dregg-winter-workshop

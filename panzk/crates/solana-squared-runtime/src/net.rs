@@ -2141,6 +2141,7 @@ impl Server {
             "/rpc" => self.rpc(body).await,
             "/custody" => self.act(path, body, |b| Ok(MempoolAction::WalletAuthority { turn_hex: hex::encode(b) })).await,
             "/custody/port" | "/custody/port/prove" if !self.program_calls => bad("a wallet's port requires an L1 proof network with recursive roots".into()),
+            "/praod/prepare" if !self.program_calls => bad("a payment floor requires an L1 proof network with recursive roots".into()),
             // Whether the proof is of this turn is asked where a batch takes it.
             "/custody/port" => self.act(path, body, |b| parse::<crate::book::port::Call>(b).and_then(|c| c.action())).await,
             // Nothing of the node's is in the proof, and nothing of the wallet's but what its devices signed.
@@ -2190,6 +2191,19 @@ impl Server {
             "/exit" => self.act(path, body, |b| admitted(b, |b| parse(b).map(exit_action))).await,
             "/renew" => self.act(path, body, |b| admitted(b, |b| parse(b).map(renew_action))).await,
             "/consolidate" => self.act(path, body, |b| admitted(b, |b| parse(b).map(consolidate_action))).await,
+            "/praod/prepare" => {
+                if body.len() > 8192 { return bad("payment request exceeds 8 KiB".into()) }
+                let job = match parse::<crate::treasury::praod::Prepare>(&body) {
+                    Ok(r) => r,
+                    Err(e) => return bad(e),
+                };
+                let inst = self.inst;
+                match aside(move || job.prove(inst)).await {
+                    Ok(Ok(v)) => success(v, true),
+                    Ok(Err(e)) => bad(e),
+                    Err(reply) => reply,
+                }
+            }
             "/verifier/check" => match parse::<VerifierRequest>(&body) {
                 Ok(r) => self.asked(RpcRequest::JudgeVerifier { address_hex: r.address, verifier_hex: r.verifier, zolean_cert_hex: r.certificate, over: r.programs.map(|p| [p, r.finder, r.same]) }).await,
                 Err(e) => bad(e),

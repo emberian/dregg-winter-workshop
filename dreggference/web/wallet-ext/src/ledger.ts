@@ -12,6 +12,7 @@ import { type Policy, policyOf } from "./credentials.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
+import { checkFunding, matches, prepare, schedulePayment, type Floor, type Funding } from "./praod.ts";
 import { evidence, transactions } from "./tape.ts";
 import { Reader, address32, base58, concat, hex, unhex } from "./wire.ts";
 import { type WayOut, withPage } from "./wayout.ts";
@@ -1261,9 +1262,9 @@ export class Ledger {
    *  It is signed once, with one one-time key, and good in every batch up to its last slot: until then it is sent again as it is, whether the door was busy or a batch went without it. It is signed
    *  anew when that slot is over, or when the account went on by something else, which makes the signature void: then with a one-time key that signed nothing. The ledger takes any later than the last
    *  it saw, and those between are void. The salt is of the payment and of the account as it was at the start, so all the tries are one transaction, and it is done once. */
-  async #update(at: { nonce: string; commitment: string; under: string | null }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }): Promise<bigint> {
+  async #update(at: { nonce: string; commitment: string; under: string | null }, lamports: bigint, fee: bigint, what: Record<string, Record<string, unknown>>, under?: string, of?: Record<string, unknown>, to?: { address: string; what: Record<string, unknown> }, bound?: { salt: string; at(slot: string): ReturnType<typeof prepare> }): Promise<bigint> {
     const { node, n } = await this.#pinned();
-    const salt = hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
+    const salt = bound?.salt ?? hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([n.vault, at.nonce, String(lamports), String(fee), what])))));
     let choice = 0, now = at;
     type Payment = { amount: string; owner: string; salt: string; record: { commitment: string; ciphertext: string; body: string } };
     const sign = async () => await this.wallet.approve({ update: { nonce: now.nonce, commitment: now.commitment, key: now.under, choice: String(choice), lamports, fee, maxFee: fee, what, until: 0n, salt } }) as { auth: string[]; change: Change | null; from: string; to: string | null; until: string; tx: string; paid?: Payment | null; returned?: [string, Payment][] | null };
@@ -1315,7 +1316,10 @@ export class Ledger {
       let slot: string | undefined;
       try {
         slot = (await node.next()).slot;
-        const { seq } = await node.submit(changed(signed.change, action(signed)));
+        const proof = await bound?.at(slot);
+        const { seq } = proof
+          ? await node.reviewed("/improve", actionJson(changed(signed.change, proof.pair(signed.from, signed.auth.join(",")))))
+          : await node.submit(changed(signed.change, action(signed)));
         asked = true;
         await this.#until(node, n, BigInt(seq));
         const at = await look();
@@ -1374,6 +1378,46 @@ export class Ledger {
         if (!asked && !full(e) || tries > 15) throw asked && !(e instanceof Unanswered) ? new Unconfirmed(text) : e;
       }
     }
+  }
+
+  /** Open only an empty floor. Consent to its funding is separate and
+   * binds the exact amount, address and movement of this contract. */
+  openFloor(p: Floor, funding: Funding): Promise<Entry> {
+    return this.#do("Opened a payment floor", async () => {
+      checkFunding(p, funding);
+      const { n, node, here } = await this.#pinned();
+      if (!n.proved || !n.oneTime || (await node.network()).provenTreasuries !== true)
+        throw new Error("Choose a proof network with payment floors and a one-time account.");
+      const account = await this.#mine();
+      if (BigInt(account.lamports) < funding.principal + funding.bounty) throw new Error("Fund the account before opening this floor.");
+      const { seq } = await node.reviewed("/submit", actionJson({ kind: "treasury_open", owner: here, flexible: false,
+        unit: new U64(p.unit), share: new U64(p.share), rows: new U64(p.rows), number: new U64(p.number), reward: new U64(p.reward) }));
+      const state = await this.#until(node, n, BigInt(seq));
+      const c = state.provenContracts?.find(row => matches(row, here, p));
+      if (!c || c.nonce !== "0" || c.first !== c.circuit) throw new Unconfirmed("The new floor has not appeared. Check the account before retrying.");
+      return { seq: String(seq), detail: c.address };
+    });
+  }
+
+  paymentFloor(address: string, p: Floor, fund?: Funding, first = false): Promise<Entry> {
+    return this.#do(fund ? "Funded a payment floor" : "Released a payment", async () => {
+      const { n, node, here } = await this.#pinned(), state = await node.state();
+      this.#checked(n, state);
+      const c = state.provenContracts?.find(row => row.address === address);
+      if (!n.proved || !n.oneTime || !c || !matches(c, here, p)) throw new Error("The payment floor or owner changed.");
+      // matches requires the direct l1_proof mode even on test networks.
+      const amount = fund ? fund.principal + fund.bounty : BigInt(c.treasury!.cap);
+      const account = await this.#mine();
+      if (fund) {
+        checkFunding(p, fund);
+        if (first || c.nonce !== "0" || c.circuit !== c.first || c.released !== "0" || c.principal !== "0" || c.bounty !== "0" || amount > BigInt(account.lamports)) throw new Error("Check the empty floor and available balance.");
+      } else if (amount > BigInt(c.principal)) throw new Error("There is no whole payment left.");
+      const proof = await schedulePayment(async () => BigInt((await node.next()).slot),
+        slot => prepare(node, c, fund, first, slot));
+      const what = { [fund ? "fund" : "earn"]: { contract: address } };
+      const seq = await this.#update(account, amount, 0n, what, undefined, undefined, undefined, proof);
+      return { seq: String(seq), moved: String(fund ? -amount : amount), detail: address };
+    });
   }
 
   // --- Contracts with a bounty ---

@@ -434,6 +434,13 @@ pub enum Commands {
         #[command(subcommand)]
         what: crate::agile::AgileCmd,
     },
+    /// Fold equal payments in 2, 4 or 8 passes and claim their proof bounties.
+    PraodHunt(crate::treasury::praod::Hunt),
+    /// Open, fund, pay or improve a treasury settled by the recursive proof.
+    Treasury {
+        #[command(subcommand)]
+        what: crate::treasury::TreasuryCmd,
+    },
     /// Contracts that pay whoever makes their circuit cheaper.
     Bounty {
         #[command(subcommand)]
@@ -1098,6 +1105,8 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
         Commands::Seat { what } => crate::seats::run(what),
         Commands::Ops(ops) => crate::ops::run(ops),
         Commands::Agile { what } => crate::agile::run(what),
+        Commands::PraodHunt(a) => crate::treasury::praod::hunt(a),
+        Commands::Treasury { what } => crate::treasury::run(what),
         Commands::Bounty { what } => crate::bounty::run(what),
         Commands::HuntBounties(a) => crate::bounty_hunter_service::run(a),
         Commands::Ledger { what } => crate::ledger::ledger(what),
@@ -1868,6 +1877,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         program_id_hex: hex::encode(program_id),
         trampoline_program_id_hex: hex::encode(trampoline_program_id),
         custody: None,
+        contract_shapes_hex: None,
+        contract_ratchet_hex: None,
         qax_roster_root_hex: hex::encode(members_root(&HostKeccak256, addresses.as_flattened())),
         vault_address_hex: hex::encode(vault),
         authority_pubkey_hex: hex::encode(authority),
@@ -2075,6 +2086,12 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             write(ROOT_FILES, rw)?;
         }
         manifest.execution = L1ExecutionKind::L1ZkProof { room: named, root: pinned_root, tree: pinned_tree };
+        if manifest.execution.program_calls() {
+            let pc = crate::book::ProvenContractEnv::load(&crate::book::statements_dir())
+                .map_err(|e| format!("provenContracts/provenTreasuries pins: {e}"))?;
+            manifest.contract_shapes_hex = Some(crate::book::ProvenContractEnv::encode_shapes(&pc.shapes));
+            manifest.contract_ratchet_hex = Some(crate::book::ProvenContractEnv::encode_statement(&pc.statement));
+        }
     }
     if o.custody {
         // The verifier names a compiled circuit. Its name is distinct from the

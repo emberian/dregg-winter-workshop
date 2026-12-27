@@ -769,3 +769,427 @@ fn across_instances_shielded_pay_settles_on_l1_for_lamports_and_tokens() {
     let raw = t.state.to_bytes();
     assert_eq!(DeskState::from_bytes(&t.member, &raw).unwrap().to_bytes(), raw);
 }
+
+
+/// Proof-settled vaults (`L1ZkProof` with recursive roots) advertise `provenContracts: true` and
+/// `provenTreasuries: true` (while omitting legacy committee `contracts`), pin contract shapes and
+/// the canonical Ratchet environment in the manifest (verified once in `Env::new`), and reject
+/// legacy committee-checked `Proof::Floor` / `AgileFirst` creates and moves.
+#[test]
+fn l1_zk_proof_unlocks_contracts_and_refuses_proof_floor_shortcut() {
+    use panzk_zkvm::solana_squared::evidence::Proof;
+    use panzk_zkvm::solana_squared::step::claims::Claim;
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), pool: false,
+        max_seqs: 4, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&o).unwrap();
+    let m = generated.manifest;
+    let named = m.as_named().unwrap();
+    assert_eq!(named["settledBy"], json!("proof"));
+    assert_eq!(named["l1Proved"], json!(true));
+    assert_eq!(named["programCalls"], json!(true));
+    assert!(named.get("contracts").is_none() || named["contracts"] == json!(false), "legacy committee contracts flag must not be enabled on L1ZkProof");
+    assert_eq!(named["provenContracts"], json!(true));
+    assert_eq!(named["provenTreasuries"], json!(true));
+    assert!(m.contract_shapes_hex.is_some() && m.contract_ratchet_hex.is_some());
+
+    // A manifest whose pinned contract shape disagrees with installed verifiers is refused at startup.
+    let mut bad_m = m.clone();
+    bad_m.contract_shapes_hex = Some(["ff".repeat(32), "ee".repeat(32)]);
+    let err = match Env::new(&bad_m, None, &dir.path().join("bad-pin")) {
+        Err(e) => e,
+        Ok(_) => panic!("expected mismatched contract pin refusal"),
+    };
+    assert!(err.contains("do not match network manifest"), "unexpected startup error: {err}");
+
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut e = env(1);
+    let dummy_floor = Claim::Floor { floor: [1; 4], vk: [2; 4] };
+    let shortcut = Proof::Floor { desc: VkDesc::Signer([3; 32]), admission: None };
+    let prep_err = e.prepare([(&dummy_floor, &shortcut)]).unwrap_err();
+    assert!(prep_err.contains("Proof::Floor / Proof::AgileFirst is not allowed on a proof-settled vault"), "unexpected prepare error: {prep_err}");
+    // `Proof::AgileFirst` must also be refused by `Env::prepare` on `L1ZkProof`.
+    let agile_shortcut = Proof::AgileFirst(Box::new(panzk_zkvm::solana_squared::agile::First {
+        terms: panzk_zkvm::solana_squared::agile::Terms {
+            identity: panzk_zkvm::agile_verifier::Identity { ports: vec![], exit: 0, permitted: vec![] },
+            assets: vec![], store: panzk_zkvm::solana_squared::agile::Store::Opened, reward: 0,
+            statements: [0; 50], first: [0; 50], number: 0,
+        },
+        by: panzk_zkvm::agile_verifier::Impl {
+            code: panzk_zkvm::agile_verifier::Code::Assert(panzk_zkvm::agile_verifier::Fm::Tt),
+            vk: vec![], rounds: 0, bound: panzk_zkvm::agile_verifier::Bits(vec![]),
+            com: panzk_zkvm::agile_verifier::Tm::Lit(panzk_zkvm::agile_verifier::Bits(vec![])),
+            view: vec![], inv: panzk_zkvm::agile_verifier::Fm::Tt, labels: vec![],
+        },
+        state: vec![], admits: vec![],
+    }));
+    let agile_err = e.prepare([(&dummy_floor, &agile_shortcut)]).unwrap_err();
+    assert!(agile_err.contains("Proof::Floor / Proof::AgileFirst is not allowed on a proof-settled vault"), "unexpected agile prepare error: {agile_err}");
+
+    let mut t = Two::new(env(2), env(3), DeskState::genesis(&env(4), &m).unwrap());
+    let bad_creates = vec![
+        MempoolAction::BountyCreate { terms_hex: "00".into(), circuit_code_hex: "00".into(), statement_words: vec![], zolean_cert_hex: "00".into() },
+        MempoolAction::KernelBountyCreate { terms_hex: "00".into(), slbc_hex: "00".into(), slrn_hex: "00".into() },
+        MempoolAction::TreasuryCreate { owner_pubkey_hex: "00".repeat(32), floor_hex: "00".repeat(50), circuit_code_hex: "00".into(), statement_words: vec![], zolean_cert_hex: "00".into() },
+        MempoolAction::AgileCreate { first_hex: "00".into() },
+    ];
+    let a = t.batch(&[], bad_creates, &[]);
+    assert_eq!(ok(&a), [false, false, false, false], "legacy Proof::Floor creates must fail closed on L1ZkProof: {:?}", a.results);
+    for res in &a.results {
+        assert!(res.as_ref().unwrap_err().contains("Proof::Floor contract creation is disabled on L1ZkProof"), "{res:?}");
+    }
+
+    let bad_moves = vec![
+        MempoolAction::TreasuryPay { address_hex: "00".repeat(32), payouts: vec![], wires: vec![], vault_proof_wire_hex: "00".into() },
+        MempoolAction::TreasuryUpgrade {
+            address_hex: "00".repeat(32), current_desc_wire_hex: "00".into(), next_circuit_code_hex: "00".into(),
+            next_floor_hex: "00".repeat(50), owner_pubkey_hex: "00".repeat(32), consent_signature_hex: "00".repeat(64),
+            statement_words: None, zolean_cert_hex: None,
+        },
+        MempoolAction::AgileMove {
+            address_hex: "00".repeat(32), salt: [0; 4], move_hex: "00".into(), shown_hex: String::new(), exits: vec![],
+            fee: 0, other: None, other_new_commitment: [0; 4], auth_hex: String::new(), signer_pubkey_hex: None,
+        },
+    ];
+    let b = t.batch(&[], bad_moves, &[]);
+    assert_eq!(ok(&b), [false, false, false], "legacy committee treasury/agile moves must fail closed on L1ZkProof: {:?}", b.results);
+    for res in &b.results {
+        assert!(res.as_ref().unwrap_err().contains("use a bound contract proof and a signed payment leg"), "{res:?}");
+    }
+
+    // Invalid treasury policies fail closed on TreasuryOpen.
+    let invalid_policies = vec![
+        MempoolAction::TreasuryOpen(crate::treasury::Policy {
+            owner: "01".repeat(32), unit: 1_000_000, share: 5, rows: 0, flexible: false, reward: 100, number: 0,
+        }),
+        MempoolAction::TreasuryOpen(crate::treasury::Policy {
+            owner: "01".repeat(32), unit: 1_000_000, share: 5, rows: 4, flexible: true, reward: 100, number: 1,
+        }),
+    ];
+    let c = t.batch(&[], invalid_policies, &[]);
+    assert_eq!(ok(&c), [false, false], "invalid treasury policies must be rejected: {:?}", c.results);
+}
+
+/// A treasury/contract's whole life in one batch of a network that settles by proof: opened via
+/// `TreasuryOpen`, funded, improved by a stranger with a finder-named `.zolean` derivation (4->2 rows),
+/// and paid out to the owner — plus key-rotation wrapping (`ChangeKey { then: Some(AcrossInstances) }`),
+/// admission and settlement negative controls, and on-chain LiteSVM settlement (`settle_batches(..., true)`
+/// verifying both omitted and mutated proofs are rejected and the honest proof settles green).
+#[test]
+#[ignore = "three program proofs, one of them of a derivation, recursive closings and the proof-checking vault"]
+fn a_contract_is_paid_improved_and_drawn_on_under_the_vault_proof() {
+    use panzk_zkvm::solana_squared::step::account;
+    use panzk_zkvm::solana_squared::step::closing::{ProgramCall, descriptor};
+    use panzk_zkvm::solana_squared::step::contract::{self, Contract, FIRST_FOLD, Finding, Leg, Move, Opening, Statement, Terms, With};
+    use panzk_zkvm::vk_refine::{CircuitDesc, Gate, Wire};
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), pool: false,
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&o).unwrap();
+    let mut m = generated.manifest;
+    let named = m.as_named().unwrap();
+    assert!(named.get("contracts").is_none() || named["contracts"] == json!(false));
+    assert_eq!(named["provenContracts"], json!(true));
+    assert_eq!(named["provenTreasuries"], json!(true));
+    let (owner, finder) = (Keys::new([77; 32]), Keys::new([78; 32]));
+    let [mine, theirs] = [&owner, &finder].map(|k| home_of(&k.vk(), None, &PLAIN, 0));
+    let mut accounts = crate::names::genesis();
+    accounts.extend([(mine, account(&owner.vk(), &PLAIN)), (theirs, account(&finder.vk(), &PLAIN))]);
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    let inst = t.member.inst;
+    let slot0 = t.state.ledger.slot + 1;
+
+    // The same payment of 20 million lamports in four rows, and in two.
+    let pays = |share: u64, rows: u64| {
+        let w = Wire::Wit(0);
+        CircuitDesc { rows, gates: vec![Gate::Mul(Wire::Lit(1_000_000), Wire::Lit(share), w), Gate::Add(Wire::Inp, w, Wire::Out)] }
+    };
+    let artifacts = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts"));
+    let finding = Finding::read(artifacts, FIRST_FOLD, &theirs).unwrap();
+    let terms = Terms { owner: mine, first: pays(5, 4), reward: 100, number: 1, statement: Statement::of(finding.env()) };
+    let shapes = [contract::PLAIN, contract::BETTER].map(|s| descriptor(&artifacts.join("sem_vm/verifier"), s).unwrap());
+    let vk = terms.key([shapes[0].digest(), shapes[1].digest()]).bound_vk();
+    let at = home_of(&vk, None, &terms.fresh().commitment(), 0);
+    let policy = crate::treasury::Policy {
+        owner: hex::encode(address_of(&mine)), unit: 1_000_000, share: 5, rows: 4,
+        flexible: false, reward: 100, number: 1,
+    };
+    let treasury = policy.open(t.member.proven_contract.as_ref().unwrap()).unwrap();
+    assert_eq!((treasury.vk(), crate::treasury::address(&treasury)), (vk, at));
+    assert_eq!(crate::treasury::describe(&at, &treasury).unwrap()["cap"], "20000000");
+    let create = MempoolAction::TreasuryOpen(policy);
+
+    // A move of the contract with `keys`' account `other`, whose holder signs for the whole of it with its key number `key` at batch slot `slot`.
+    let act = |before: &Contract, action: Move, nonce: u64, keys: &Keys, other: Root, key: u64, slot: u64| {
+        let with = With { other, first: false };
+        let (salt, place) = contract::place(&terms, before, &action, vk, [at, inst], [nonce, slot], with).unwrap();
+        let finding = matches!(action, Move::Improve { .. }).then_some(&finding);
+        let (after, gain, leg) = Leg { terms: &terms, before, action: &action, finding, place: &place, vk, with: Some(with) }.show(&shapes, [nonce as u8 + 1; 32]).unwrap();
+        let opening = Opening { terms: terms.clone(), before: before.clone(), action };
+        let pay = Claim::Leg { tx: place.tx, key: other, commitment: PLAIN, moves: Moves::lamports(-gain), before: PLAIN, vk: keys.vk(), nonce: key, slot };
+        let signed = AcrossProof::OneTime(hex::encode(keys.sign(key, &pay.digest(&inst).unwrap()).unwrap().to_bytes()));
+        let shown = AcrossProof::Contract { opening_hex: hex::encode(opening.to_bytes()), proof_hex: hex::encode(leg.node_bytes().unwrap()) };
+        let leg = |account, commitment, lamports, shown| AcrossLeg { account, commitment, lamports, asset: NATIVE, amount: 0, shown };
+        (after.clone(), MempoolAction::AcrossInstances { salt, legs: vec![leg(at, after.commitment(), gain, shown), leg(other, PLAIN, -gain, signed)], fee: 0 })
+    };
+    // Each contract move fits within `MOST_ITEMS` (16 MiB) and `/improve` (16 MiB) on its own batch:
+    // batch 1 (`slot0`): open + fund; batch 2 (`slot0 + 1`): improve (4->2 rows); batch 3 (`slot0 + 2`): owner pay.
+    let (funded, fund) = act(&terms.fresh(), Move::Fund { principal: 30_000_000, bounty: 1_000 }, 0, &owner, mine, 0, slot0);
+    let (better, improve) = act(&funded, Move::Improve { next: pays(10, 2) }, 1, &finder, theirs, 0, slot0 + 1);
+    let (last, pay) = act(&better, Move::Pay { lamports: 20_000_000, first: false }, 2, &owner, mine, 1, slot0 + 2);
+    assert_eq!((better.bounty, last.principal, last.released), (400, 10_000_000, 20_000_000));
+
+    // Negative controls on node admission: bad commitment, bad lamports, swapped proof, mutated proof
+    // transcript byte, out-of-order improve, and bare `AcrossProof::Proven` on a contract account.
+    let without = |action: &MempoolAction, change: &dyn Fn(&mut Vec<AcrossLeg>)| {
+        let MempoolAction::AcrossInstances { salt, legs, fee } = action else { unreachable!() };
+        let mut legs = legs.clone();
+        change(&mut legs);
+        MempoolAction::AcrossInstances { salt: *salt, legs, fee: *fee }
+    };
+    let swapped = |of: &MempoolAction| {
+        let MempoolAction::AcrossInstances { legs, .. } = of else { unreachable!() };
+        legs[0].shown.clone()
+    };
+    let mutated_proof = without(&fund, &|l| {
+        if let AcrossProof::Contract { proof_hex, .. } = &mut l[0].shown {
+            let mut raw = hex::decode(&*proof_hex).unwrap();
+            let pos = raw.len() - 64; // inside transcript/register payload; wire frame stays valid
+            raw[pos] ^= 0x01;
+            ProgramCall::from_node_bytes(&raw).expect("mutated proof still parses as SSQREG01");
+            *proof_hex = hex::encode(raw);
+        }
+    });
+    let bare_proven_fund = without(&fund, &|l| {
+        if let AcrossProof::Contract { proof_hex, .. } = &l[0].shown {
+            l[0].shown = AcrossProof::Proven(proof_hex.clone());
+        }
+    });
+    let deposit = [(address_of(&mine), 30_001_000)];
+    for (label, bad, want_err) in [
+        ("bad commitment", without(&fund, &|l| l[0].commitment[0] ^= 1), "does not move what the contract does"),
+        ("bad lamports", without(&fund, &|l| (l[0].lamports, l[1].lamports) = (l[0].lamports - 1, l[1].lamports + 1)), "does not move what the contract does"),
+        ("swapped proof", without(&fund, &|l| l[0].shown = swapped(&pay)), "not the contract as it is now"),
+        ("mutated proof", mutated_proof, "program proof refused"),
+        ("bare Proven", bare_proven_fund.clone(), "AcrossProof::Contract"),
+        ("out-of-order improve", improve.clone(), "not the contract as it is now"),
+    ] {
+        let mut probe = Two::new(env(4), env(5), DeskState::genesis(&env(6), &m).unwrap());
+        let a = probe.batch(&deposit, vec![create.clone(), bad], &[]);
+        assert_eq!(ok(&a), [true, false], "{label}: {:?}", a.results);
+        let msg = a.results[1].as_ref().unwrap_err();
+        assert!(msg.contains(want_err), "{label}: expected {want_err:?}, got {msg:?}");
+    }
+
+    // Key-rotation control: `ChangeKey { then: Some(AcrossInstances { Contract, OneTime }) }` executes
+    // atomically inside a batch, while wrapping a non-paired `AcrossProof::Proven` is refused.
+    {
+        let next_owner = owner.next(0, 0).unwrap();
+        let change = owner.changes(&mine, &next_owner.vk(), 0, &inst).unwrap();
+        let (_, fund_rotated) = act(&terms.fresh(), Move::Fund { principal: 30_000_000, bounty: 1_000 }, 0, &next_owner, mine, next_owner.first_nonce(), slot0);
+        let wrapped_ok = MempoolAction::ChangeKey {
+            account: mine, next: next_owner.vk(), auth_hex: hex::encode(change.to_bytes()), then: Some(Box::new(fund_rotated)),
+        };
+        let mut probe = Two::new(env(10), env(11), DeskState::genesis(&env(12), &m).unwrap());
+        let a = probe.batch(&deposit, vec![create.clone(), wrapped_ok], &[]);
+        assert_eq!(ok(&a), [true, true], "ChangeKey wrapping paired Contract+OneTime must succeed: {:?}", a.results);
+        assert_eq!(probe.state.proven_contracts[&at].held, funded);
+
+        let wrapped_bad = MempoolAction::ChangeKey {
+            account: mine, next: next_owner.vk(), auth_hex: hex::encode(change.to_bytes()), then: Some(Box::new(bare_proven_fund)),
+        };
+        let mut probe2 = Two::new(env(13), env(14), DeskState::genesis(&env(15), &m).unwrap());
+        let b = probe2.batch(&deposit, vec![create.clone(), wrapped_bad], &[]);
+        assert_eq!(ok(&b), [true, false], "ChangeKey wrapping bare Proven must fail: {:?}", b.results);
+        assert!(b.results[1].as_ref().unwrap_err().contains("send the change first"));
+    }
+
+    // Second-move control: fund by Contract in batch 1, then attempt to fund again by bare Proven in batch 2 -> refused with AcrossProof::Contract, and snapshot reads back cleanly.
+    {
+        let (_, fund2) = act(&funded, Move::Fund { principal: 1, bounty: 0 }, 1, &owner, mine, 1, slot0 + 1);
+        let bare_proven_fund2 = without(&fund2, &|l| {
+            if let AcrossProof::Contract { proof_hex, .. } = &l[0].shown {
+                l[0].shown = AcrossProof::Proven(proof_hex.clone());
+            }
+        });
+        let mut probe = Two::new(env(7), env(8), DeskState::genesis(&env(9), &m).unwrap());
+        let a1 = probe.batch(&[(address_of(&mine), 30_001_001)], vec![create.clone(), fund.clone()], &[]);
+        assert_eq!(ok(&a1), [true, true], "first fund must succeed: {:?}", a1.results);
+        let a2 = probe.batch(&[], vec![bare_proven_fund2], &[]);
+        assert_eq!(ok(&a2), [false], "second fund as bare Proven must fail: {:?}", a2.results);
+        assert!(a2.results[0].as_ref().unwrap_err().contains("AcrossProof::Contract"), "{:?}", a2.results[0]);
+        let snap = probe.state.to_bytes();
+        let restored = DeskState::from_bytes(&probe.member, &snap).expect("snapshot remains valid");
+        assert_eq!(restored.proven_contracts[&at].held, funded);
+    }
+
+    // Three consecutive batches within the 16 MiB batch/front budget: open+fund, improve (4->2 rows), pay.
+    let a1 = t.batch(&deposit, vec![create, fund], &[]);
+    assert_eq!(ok(&a1), [true, true], "open+fund: {:?}", a1.results);
+    let a2 = t.batch(&[], vec![improve], &[]);
+    assert_eq!(ok(&a2), [true], "improve: {:?}", a2.results);
+    let a3 = t.batch(&[], vec![pay], &[]);
+    assert_eq!(ok(&a3), [true], "pay: {:?}", a3.results);
+    assert_eq!(t.commitment(&at), wide(&last.commitment()));
+    assert_eq!(t.state.proven_contracts[&at].held, last);
+    assert_eq!(t.state.proven_contracts.len(), 1);
+    for a in [&a1, &a2, &a3] {
+        assert!(a.tape.claims.iter().all(|c| matches!(c, Claim::Leg { vk: k, .. } if *k == vk)));
+    }
+    let holds = |k| net(&a3.after.ledger.get(&k).unwrap().holds(), NATIVE);
+    assert_eq!((holds(at), holds(theirs), holds(mine)), (10_000_400, 600, 20_000_000));
+    // Venue proofs truthfully report the proven contract as L1Proof.
+    let vps = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
+    assert!(vps.iter().any(|r| r["venue"] == "provenContract" && r["address"] == hex::encode(address_of(&at)) && r["proofMode"] == "l1_proof"), "{vps:?}");
+    // Snapshot round-trips cleanly and refuses tampered proven_contracts state.
+    let round = DeskState::from_bytes(&t.member, &t.state.to_bytes()).expect("DeskState snapshot round-trips");
+    assert_eq!(round.proven_contracts[&at].held, last);
+    let mut other = t.state.clone();
+    other.proven_contracts.get_mut(&at).unwrap().held.bounty += 1;
+    assert!(other.holds(&t.member).unwrap_err().contains("not the ledger's"));
+    settle_contract(dir, generated.keys_dir, m, &t, &[&a1, &a2, &a3]);
+}
+
+/// As [`settle_program`], across the open+fund, `.zolean` improve, and pay batches — plus exact
+/// negative controls: omitting a contract proof leaves an undischarged claim refused by L1/Shown,
+/// mutating a parsed contract proof fails with `"program proof refused"`, and honest proofs settle
+/// all three batches green on LiteSVM while omitted and mutated proof words are rejected on-chain
+/// (`settle_batches(..., true)`).
+fn settle_contract(dir: tempfile::TempDir, keys_dir: std::path::PathBuf, m: crate::config::NetworkManifest, t: &Two, batches: &[&Assembled]) {
+    use panzk_zkvm::solana_squared::evidence::Proof;
+    use panzk_zkvm::solana_squared::step::closing::ProgramCall;
+    use panzk_zkvm::solana_squared::step::{fold::FoldBook, l1::Opening1};
+    let keys = crate::core::tree_keys().unwrap();
+    let vm = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm"));
+    let root = FoldBook::read_root(vm, &keys).unwrap();
+    let root_key = crate::core::root_key().unwrap();
+    let mut settled = Vec::with_capacity(batches.len());
+    for (idx, a) in batches.iter().enumerate() {
+        // 1. Omitting the contract proof fails Shown::of with explicit count mismatch.
+        let empty_err = crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &[]).unwrap_err();
+        assert!(empty_err.contains("0 proofs"), "batch {idx} unexpected empty-proof error: {empty_err}");
+
+        // 2. Omitting the contract proof from prove_span leaves 1 undischarged claim.
+        let inside = crate::core::taken_in(&a.proofs).collect::<Vec<_>>();
+        assert_eq!(inside.len(), 1, "batch {idx} expected 1 contract proof");
+        let partial_span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
+        partial_span.holds().unwrap();
+        assert_eq!(partial_span.claims.len(), 1, "batch {idx}: omitting contract proof must leave 1 undischarged claim");
+
+        // 3. Mutating a byte inside a valid parsed SSQREG01 contract proof fails verification explicitly (no silent skip).
+        let first_call = match inside.first().map(|(_, p)| *p) {
+            Some(Proof::Proven(p)) => p,
+            _ => panic!("expected Proof::Proven in taken_in"),
+        };
+        let mut raw = first_call.node_bytes();
+        let pos = raw.len() - 64;
+        raw[pos] ^= 0x01;
+        let bad_call = ProgramCall::from_node_bytes(&raw).expect("mutated transcript still parses as SSQREG01");
+        let mut bad_proofs = a.proofs.clone();
+        let slot = bad_proofs.iter_mut().find(|p| matches!(p, Proof::Proven(_))).expect("a proven leg");
+        *slot = Proof::Proven(Box::new(bad_call));
+        let mut_err = crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &bad_proofs).unwrap_err();
+        assert!(mut_err.contains("program proof refused"), "batch {idx} unexpected mutated-proof error: {mut_err}");
+
+        // 4. Honest proof closes into a zero-claim L1 root proof.
+        let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &inside, false).unwrap();
+        span.holds().unwrap();
+        assert!(span.claims.is_empty());
+        let receipt = root.prove_l1(&a.tape.inst, &keys, &span, Opening1::EVERYDAY, [44 + idx as u8; 32]).unwrap();
+        assert_eq!((&receipt.statement.outs[1..5], receipt.statement.settled_root), (&[0; 4][..], a.tape.post));
+        settled.push((root_key.clone(), *a, receipt.words().unwrap(), None));
+    }
+    // Settle all three consecutive batches on LiteSVM with on-chain omitted + mutated proof refusal.
+    crate::l1::tests::settle_batches(dir, keys_dir, m, settled, true);
+}
+
+/// No contract in genesis. A new multi-pass floor, a paid independent
+/// optimizer and two uses of the same account across a holder restart.
+#[test]
+#[ignore = "four bound programs, recursive roots and LiteSVM"]
+fn praod_live_floor() {
+    use crate::treasury::{Policy, address, praod::{Context, PaymentFold}};
+    use panzk_zkvm::solana_squared::step::{account, contract::{Move, With}, tx_of};
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions {
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM), pool: false,
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let generated = generate_cluster_configs(&o).unwrap();
+    let mut m = generated.manifest;
+    let (owner, hunter) = (Keys::new([31; 32]), Keys::new([34; 32]));
+    let [mine, finder] = [&owner, &hunter].map(|k| home_of(&k.vk(), None, &PLAIN, 0));
+    let mut accounts = crate::names::genesis();
+    accounts.extend([(mine, account(&owner.vk(), &PLAIN)), (finder, account(&hunter.vk(), &PLAIN))]);
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    let inst = t.member.inst;
+    let first_slot = t.state.ledger.slot + 1;
+    let artifacts = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts"));
+    let policy = Policy { owner: hex::encode(address_of(&mine)), unit: 123_457, share: 7, rows: 4, reward: 101, flexible: false, number: 47 };
+    let empty = policy.open(t.member.proven_contract.as_ref().unwrap()).unwrap();
+    let key = address(&empty);
+    assert!(!t.state.proven_contracts.contains_key(&key));
+    let amount = 123_457 * 7 * 4u64;
+    let prize = 9 * 101u64;
+    let act = |contract: &crate::book::ProvenContract, nonce, action: Move, finding: Option<&panzk_zkvm::solana_squared::step::contract::Finding>, signer: &Keys, other, index| {
+        let slot = first_slot + nonce;
+        let with = With { other, first: matches!(action, Move::Fund { .. }) };
+        let ctx = Context { contract, inst, key, nonce, other };
+        let start = std::time::Instant::now();
+        let (salt, leg) = ctx.prove(&action, finding, slot, with, &artifacts.join("sem_vm/verifier")).unwrap();
+        let AcrossProof::Contract { proof_hex, .. } = &leg.shown else { unreachable!() };
+        // `SSQREG01`, the count and two names, then how the block is packed.
+        let packed = String::from_utf8(hex::decode(&proof_hex[160..176]).unwrap()).unwrap();
+        eprintln!("contract nonce {nonce}: proof and opening in {:?}, {} bytes, {packed} of {} of at most {} bytes", start.elapsed(),
+            serde_json::to_vec(&leg).unwrap().len(), proof_hex.len() / 2, panzk_zkvm::solana_squared::step::closing::ProgramCall::MAX_BYTES);
+        let keys = if with.first { [other, key] } else { [key, other] };
+        let tx = tx_of(&salt, &[], keys.into_iter());
+        let until = slot + 64;
+        let pay = Claim::Leg { tx, key: other, commitment: PLAIN, moves: Moves::lamports(-leg.lamports), before: PLAIN, vk: signer.vk(), nonce: index, slot: until };
+        let signed = AcrossProof::OneTime(hex::encode(signer.sign(index, &pay.digest(&inst).unwrap()).unwrap().to_bytes_until(until)));
+        let wallet = AcrossLeg { account: other, commitment: PLAIN, lamports: -leg.lamports, asset: NATIVE, amount: 0, shown: signed };
+        let legs = if with.first { vec![wallet, leg] } else { vec![leg, wallet] };
+        let action = MempoolAction::AcrossInstances { salt, legs, fee: 0 };
+        assert!(crate::treasury::paired(&action));
+        let size = serde_json::to_vec(&action).unwrap().len();
+        eprintln!("contract nonce {nonce}: request of {size} of at most {} bytes", crate::net::MAX_BODY);
+        assert!(size <= crate::net::MAX_BODY);
+        action
+    };
+    let fund = act(&empty, 0, Move::Fund { principal: amount * 2, bounty: prize }, None, &owner, mine, 0);
+    let a = t.batch(&[(address_of(&mine), amount * 2 + prize)], vec![MempoolAction::TreasuryOpen(policy), fund], &[]);
+    assert_eq!(ok(&a), [true, true], "{:?}", a.results);
+    let funded = &t.state.proven_contracts[&key];
+    let fold = PaymentFold::search(&funded.held.circuit, &finder).unwrap().unwrap();
+    let finding = fold.finding(artifacts, &finder).unwrap();
+    let improve = act(funded, 1, Move::Improve { next: fold.next() }, Some(&finding), &hunter, finder, 0);
+    let b = t.batch(&[], vec![improve], &[]);
+    assert_eq!(ok(&b), [true], "{:?}", b.results);
+    let better = &t.state.proven_contracts[&key];
+    assert_eq!((better.held.circuit.rows, better.held.bounty), (1, 0));
+    let invoke = act(better, 2, Move::Pay { lamports: amount, first: false }, None, &owner, mine, 1);
+    let c = t.batch(&[], vec![invoke], &[]);
+    assert_eq!(ok(&c), [true], "{:?}", c.results);
+    let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
+    let active = &restored.proven_contracts[&key];
+    assert_eq!(active.terms, empty.terms);
+    let receipt = active.last_upgrade.as_ref().unwrap();
+    assert_eq!((&receipt.old_cost[..], &receipt.new_cost[..], &receipt.paid[..]), ("12", "3", "909"));
+    assert_eq!(receipt.finder, hex::encode(address_of(&finder)));
+    assert_eq!(receipt.proof_hash.len(), 64);
+    let exit = act(active, 3, Move::Pay { lamports: amount, first: true }, None, &owner, mine, 2);
+    let d = t.batch(&[], vec![exit], &[]);
+    assert_eq!(ok(&d), [true], "{:?}", d.results);
+    let holds = |k| net(&d.after.ledger.get(&k).unwrap().holds(), NATIVE);
+    assert_eq!((holds(key), holds(finder), holds(mine)), (0, i128::from(prize), i128::from(2 * amount)));
+    assert_eq!(t.state.proven_contracts[&key].held.released, amount * 2);
+    settle_contract(dir, generated.keys_dir, m, &t, &[&a, &b, &c, &d]);
+}

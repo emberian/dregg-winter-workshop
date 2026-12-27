@@ -1,0 +1,3 @@
+proof-contracts	solana-squared-node	bin:solana-squared-node	-	praod_hunt_and_node_have_separate_arguments	light	-	--exact
+proof-contracts	solana-squared-runtime	lib	-	treasury::praod::fold::tests::praod_payment_orders_and_finder_binding treasury::praod::praod_slot_selection treasury::praod::praod_failed_floors_wait_behind_the_others	light	-	--exact --nocapture
+proof-contracts	solana-squared-runtime	lib	-	book::tests::across_tests::praod_live_floor	heavy	GATE_GB=30	--ignored --exact --nocapture

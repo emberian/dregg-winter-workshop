@@ -248,6 +248,7 @@ export type Contract = VenueStatus & { address: string; owner: string; unit: str
   rows: string; cost: string; steps: string; reads: string; released: string; principal: string; bounty: string };
 /** A contract with a bounty whose every move discharges on ClosingBook lane 18 (`step::contract`). */
 export type ProvenContract = VenueStatus & {
+  lastUpgrade?: { batch: string; oldCost: string; newCost: string; paid: string; finder: string; proofHash: string; nonce: string } | null;
   treasury?: { cap: string; flexible: boolean; unit: string; share: string; rows: string } | null;
   address: string; owner: string; shapes: string[]; reward: string; number: string;
   statement: { root: string[]; depth: string }; first: string; circuit: string;
@@ -438,7 +439,7 @@ export class Node {
         await new Promise(r => setTimeout(r, left[0])); return again(left.slice(1));
       }
     };
-    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check"].includes(path);
+    const writes = body !== undefined && !["/markets/quote", "/quote", "/improve/check", "/verifier/check", "/praod/prepare"].includes(path);
     try {
       const v = await again([300, 1_000, 2_000]);
       if (typeof v.error === "string") throw refusal(v.error);
@@ -476,6 +477,10 @@ export class Node {
   async state(): Promise<NodeState> {
     if (knownBehindRelays(this.url)) return this.#ask("/state");
     return readState(this.url, path => this.#ask(path));
+  }
+  /** Ask for a slot-bound program proof. The wallet supplies the signature separately. */
+  preparePayment(request: Record<string, unknown>): Promise<import("./praod.ts").Prepared> {
+    return this.#ask("/praod/prepare", actionJson(request), 180_000);
   }
   /** The batch that an action sent now goes into, and its slot. */
   /** A sequencer that is making a batch does not say for some seconds which is next, and longer on a busy machine. Nothing is sent before it does, so it is asked for half a minute. */

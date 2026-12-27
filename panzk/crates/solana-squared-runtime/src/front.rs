@@ -178,7 +178,8 @@ impl Default for Limits {
 }
 
 /// The kinds of action that strangers may hand in ([`crate::wire::MempoolAction`]).
-const KINDS: [&str; 18] = [
+const KINDS: [&str; 19] = [
+    "treasury_open",
     "agile_move", "change_key", "create_account", "transfer_or_exit", "tokens_out", "shield", "fission_order", "message", "bounty_fund", "agent_create", "agent_move", "name", "name_letter", "name_v2", "piece",
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
@@ -326,7 +327,7 @@ pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | KEY | "/names/ask" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -406,7 +407,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         // Signed records and on-boarding actions only. No seat RPC or
         // network setup through the browser's directory route.
@@ -424,6 +425,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
                 use crate::wire::{AcrossProof, MempoolAction};
                 let Ok(MempoolAction::AcrossInstances { legs, .. }) = serde_json::from_slice(body) else { return Err("not a venue order") };
                 let mut seen = [false; 4];
+                let mut contract = false;
                 for leg in legs {
                     match leg.shown {
                         AcrossProof::Mosaic(order) => {
@@ -433,17 +435,27 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
                                 return Err("one fixed order per venue");
                             }
                         }
+                        AcrossProof::Contract { .. } if !std::mem::replace(&mut contract, true) => {}
                         AcrossProof::OneTime(_) | AcrossProof::Signed { .. } => {}
-                        _ => return Err("only signed payments beside a venue order"),
+                        _ => return Err("only signed payments beside a venue order or a contract's move"),
                     }
                 }
-                if seen.contains(&true) { Ok(()) } else { Err("no venue order") }
+                if contract != seen.contains(&true) { Ok(()) } else { Err("neither a venue order nor a contract's move, or both") }
             }
             Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none() && k.what.as_ref().is_none_or(|w| !w.0)) => Ok(()),
             Ok(k) => Err(NOT_HERE.iter().find(|(n, _)| *n == k.kind).map_or("not an action that this network takes from outside", |(_, why)| *why)),
             Err(_) => Err("not an action"),
         },
         "/improve" => match serde_json::from_slice::<Kind>(body) {
+            Ok(k) if all(&k, |k| k.kind == "across_instances") => {
+                use crate::wire::MempoolAction;
+                let action = serde_json::from_slice::<MempoolAction>(body).map_err(|_| "invalid contract transaction")?;
+                let tx = match &action {
+                    MempoolAction::ChangeKey { then: Some(inner), .. } => inner.as_ref(),
+                    _ => &action,
+                };
+                if crate::treasury::paired(tx) { Ok(()) } else { Err("expected a contract proof and its signed payment") }
+            }
             Ok(k) if all(&k, |k| matches!(k.kind.as_str(), "bounty_improve" | "agile_create" | "agile_move" | "settle_child" | "settle_below")) => Ok(()),
             _ => Err("nothing here that has a certificate or a proof"),
         },
@@ -455,7 +467,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
 /// action tells everybody (a quote's side and amount, an order's opening for a keeper), nor what the issuer or the faucet of one node does.
 pub fn elsewhere(path: &str, body: &[u8]) -> bool {
     match path {
-        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
+        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
         "/swap" => !opened(body),
         _ => false,
     }
@@ -510,7 +522,7 @@ pub fn runs_once(path: &str, body: &[u8]) -> bool {
         "/submit" => serde_json::from_slice(body).is_ok_and(|a| once(&a)),
         "/swap" => !opened(body),
         // They spend a note or an escrow, or move nothing.
-        "/renew" | "/consolidate" | "/exit" | "/flow-settle" | "/improve/check" | "/verifier/check" => true,
+        "/renew" | "/consolidate" | "/exit" | "/flow-settle" | "/improve/check" | "/verifier/check" | "/praod/prepare" => true,
         // Its proof is for one count of the account, and a proof that is asked for twice is made twice and moves nothing.
         PORT | PROVE => true,
         _ => false,
@@ -518,7 +530,7 @@ pub fn runs_once(path: &str, body: &[u8]) -> bool {
 }
 
 fn improves(path: &str) -> bool {
-    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT)
+    path.starts_with("/improve") || path == "/verifier/check" || matches!(path, "/praod/prepare" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT)
 }
 
 pub fn post_limit(path: &str) -> usize {
@@ -1068,6 +1080,27 @@ follower = "http://127.0.0.1:18994"
     }
 
     #[test]
+    fn the_public_treasury_uses_the_small_open_and_bounded_proof_routes() {
+        use crate::wire::{AcrossLeg, AcrossProof, MempoolAction};
+        let owner = hex::encode([1; 32]);
+        let open = serde_json::json!({"kind":"treasury_open", "owner":owner, "unit":1, "share":5,
+            "rows":4, "number":1, "reward":2, "flexible":false});
+        let open = serde_json::to_vec(&open).unwrap();
+        assert!(acts("/submit", &open).is_ok() && acts("/improve", &open).is_err());
+        assert_eq!((post_limit("/submit"), post_limit("/improve")), (2 << 20, 16 << 20));
+        let leg = |id, n, shown| AcrossLeg { account: [id; 4], commitment: [2; 4], lamports: n, asset: 0, amount: 0, shown };
+        let paid = leg(1, 1, AcrossProof::OneTime("00".into()));
+        let with = |p| MempoolAction::AcrossInstances { salt: [0; 4], legs: vec![paid.clone(), leg(2, -1, p)], fee: 0 };
+        let payment = with(AcrossProof::Contract { opening_hex: "01".into(), proof_hex: "02".into() });
+        let wrapped = |a| MempoolAction::ChangeKey { account: [1; 4], next: [3; 4], auth_hex: "00".into(), then: Some(Box::new(a)) };
+        let takes = |a| acts("/improve", &serde_json::to_vec(&a).unwrap()).is_ok();
+        assert!(takes(payment.clone()) && takes(wrapped(payment.clone())));
+        assert!(!takes(wrapped(wrapped(payment))));
+        let raw = with(AcrossProof::Proven("00".into()));
+        assert!(!takes(raw.clone()) && !takes(wrapped(raw)));
+    }
+
+    #[test]
     fn mosaic_venues_allow_only_the_fixed_orders_and_payments() {
         use crate::wire::{AcrossLeg, AcrossProof, MempoolAction};
         let accepts = |shown: Vec<AcrossProof>| {
@@ -1080,9 +1113,13 @@ follower = "http://127.0.0.1:18994"
         let order = AcrossProof::Mosaic("01".into());
         let pay = AcrossProof::OneTime("00".into());
         assert!(accepts(vec![order.clone(), pay.clone()]));
-        assert!(!accepts(vec![pay]));
+        assert!(!accepts(vec![pay.clone()]));
         assert!(!accepts(vec![order.clone(), order.clone()]));
-        assert!(!accepts(vec![order, AcrossProof::Book("00".into())]));
+        assert!(!accepts(vec![order.clone(), AcrossProof::Book("00".into())]));
+        let contract = AcrossProof::Contract { opening_hex: "00".into(), proof_hex: "00".into() };
+        assert!(accepts(vec![contract.clone(), pay]));
+        assert!(!accepts(vec![contract.clone(), contract.clone()]));
+        assert!(!accepts(vec![order, contract]));
         assert!(!accepts(vec![AcrossProof::Mosaic("04".into())]));
     }
 

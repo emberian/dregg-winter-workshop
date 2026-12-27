@@ -129,6 +129,7 @@ One JSON object a message, by its `event`:
 | `POST /renew` | yes | All of a shielded note into a new one of its owner: `{spend, kept}`, where `kept` is the new note's record. Takes back an offer of the note |
 | `POST /consolidate` | yes | Refused where the vault checks proofs itself. Two to eight shielded notes of one key and one asset into one new note of their owner: `{consolidation, kept}`, where `kept` is the new note's record. Before a pool that asks for credentials, `admission` shows every merged note clean, and the new note is clean then; without it the notes are merged and the new one is not |
 | `POST /improve` | yes | Submit a contract improvement or an Agile verifier change with its certificates |
+| `POST /praod/prepare` | yes | Prepare an unsigned proof of funding or release for an exact payment floor. Send `opening`, `address`, `owner`, `nonce`, `slot`, `principal`, `bounty`, `pay`, `first`. Use integer lamports and zero the unused amounts. Limit 8 KiB. Returns the salt, movement, new commitment, opening and program proof for the wallet to pair with its own one-time leg at `/improve`. |
 | `POST /improve/check` | yes | What a contract would say to `{address, circuit, certificate}`, with nothing changed |
 | `POST /verifier/check` | yes | What an identity would say to `{address, verifier, certificate}`, with nothing changed |
 | `POST /programs/deploy`, `/programs/call` | yes | Signed [program registration and execution](#registered-programs) |
@@ -177,13 +178,14 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `agile_create`, `agile_move` | at `/improve`; `agile_move` also here | See [Who may replace a verifier](replaceable-verifiers.md) |
 | `kernel_bounty_create`, `kernel_bounty_fund`, `kernel_bounty_pay`, `kernel_bounty_refund`, `kernel_bounty_improve` | no | [Kernel bounties](#kernel-bounties) |
 | `bounty_create`, `bounty_pay` | no | |
-| `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | A treasury under a floor. No command sends these: they are for a client that you write |
+| `treasury_open` | yes | Open a [treasury](treasury.md) on a recursive proof network. Fund, pay and upgrade with `across_instances` and the contract proof. The two-leg contract and its signed payment also fit at `/improve` up to 16 MiB |
+| `treasury_create`, `treasury_pay`, `treasury_upgrade` | no | Legacy committee actions. Proof networks refuse them |
 | `submit_blind_order` | yes | `lane_hex`, `order_wire_hex`: a sealed order, made with what `/slot-keys` says. It holds a `transfer_or_exit`, or an order of the hall |
 | `sealed_gg_envelope` | yes | `envelope_wire_hex`: something that nobody reads before more than two thirds of the committee, or of the stake where there are many producers, have signed the inputs of the batch it is in, sealed with a ticket from `/ggm/ticket`. The envelope ends with the ticket's lease and the signature of the lease's owner on the envelope; one without them is refused, and no member gives a key or a vote for a batch that has one. A public payer may offer an [opening fee](trading.md#an-order-under-a-ticket) with `payer_pubkey_hex`, `fee` and `fee_signature_hex` together. Certification returns `{opened, ticket_j}` or the reason the contents failed |
 | `reserve_blind_ticket` | no | A ticket for an order that is sealed to one |
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
 | `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-runtime/src/below.rs` says what each is |
-| `across_instances` | Mosaic with signed payments | A [public venue transaction](#public-venue-transactions) or, directly at a node, an exchange between ledgers |
+| `across_instances` | Mosaic or a contract with signed payments | A [public venue transaction](#public-venue-transactions), a [treasury move](treasury.md), or an exchange between ledgers at a direct node |
 | `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
 | `bridge_mint` | no | `mint_hex`, `decimals`: register a mint of Solana, so that its tokens stay with accounts here ([Tokens of Solana](operating.md#tokens-of-solana)) |
 | `tokens_out` | yes | `mint_hex`, `decimals`, `amount`, `to_hex`: tokens of a registered mint leave an account for an address on Solana |

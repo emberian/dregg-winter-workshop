@@ -254,7 +254,7 @@ function AppDeck(p: { chain: Chain }) {
     <header><h2>Apps and infrastructure</h2><a href="#/apps">All apps →</a></header>
     <div class="app-grid">
       <Show when={appEnabled(chain, "contracts")}>
-        <Destination mark="bounty" title="PrAOD bounties" href={bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : chain.runs().provenTreasuries ? "#/apps/treasury/new" : "#/apps/contract/new"}
+        <Destination mark="bounty" title="PrAOD bounties" href={chain.runs().provenTreasuries ? "#/apps/optimize" : bounties().length === 1 ? objectHref(bounties()[0]!) : bounties().length ? "#/apps" : "#/apps/contract/new"}
         value={bounties().length ? sol(bounties().reduce((n, t) => n + BigInt(t.of.bounty), 0n)) + " left" : dir.read() ? "No open bounties" : "Loading…"}
         note={costs() ? "Supercompiler, " + costs() : "Reduce circuit rows or kernel weight"} />
       </Show>
@@ -483,6 +483,7 @@ function App() {
         <Match when={place() === "docs"}><Suspense fallback={<div role="status"><h1>Documentation</h1><p>Loading the guide…</p></div>}>
           <Docs at={at()} chain={chain} session={session} />
         </Suspense></Match>
+        <Match when={place() === "apps" && kind() === "optimize"}><Optimize chain={chain} session={session} at={address()} /></Match>
         <Match when={place() === "apps" && kind() === "gate"}><Gate /></Match>
         <Match when={place() === "markets" && kind() === "interchain"}><Interchain at={address()} chain={chain} session={session} /></Match>
         <Match when={place() === "apps" && kind() === "credentials"}><Credentials chain={chain} session={session} at={at().slice("credentials/".length)} /></Match>
@@ -565,6 +566,7 @@ function App() {
             <a href="#/apps/ledgers">Child ledgers</a>
             <Show when={appEnabled(chain, "contracts")}>
               <Show when={chain.runs().provenTreasuries} fallback={<a href="#/apps/treasury/open">Open treasury</a>}>
+                <a href="#/apps/optimize">Optimization bounties</a>
                 <a href="#/apps/treasury/new">Create a treasury</a>
               </Show>
               <a href="#/apps/across/new">Transfer across instances</a>

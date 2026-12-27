@@ -65,7 +65,7 @@ const TO_COME = { contracts: true, agents: true };
 const OTHER_KIND = { solana: "00".repeat(50), notes: false };
 function fixture() {
   return {
-    "/network": { ...NETWORK, name: "Shell fixture", rpc: "http://127.0.0.1", bridge: word(1), instance: word(2), vault: word(3), ...OTHER_KIND, ...TO_COME },
+    "/network": { ...NETWORK, name: "Shell fixture", rpc: "http://127.0.0.1", bridge: word(1), instance: word(2), vault: word(3), provenContracts: false, provenTreasuries: false, ...OTHER_KIND, ...TO_COME },
     "/status": { certified_seq: null, settled_by: "proof", vault: null }, "/relays": { relays: 2 },
     "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
     "/evm": { accounts: [], admittedCircuits: [] },
@@ -324,12 +324,19 @@ try {
     check("the opened network says no word of what is to come", !Object.keys(TO_COME).some(k => k in NETWORK) && NETWORK.settledBy === "proof");
     const app = await open("/#/apps", "light", { width: 390, height: 820 }, path => path.startsWith("/explore/account/") ? { history: [], crossed: [] } : said[path] ?? null);
     await app.getByRole("link", { name: "Child ledgers" }).waitFor();
-    check("no page of what is to come is offered", !await app.locator('a[href="#/apps/new"],a[href="#/apps/treasury/open"],a[href="#/apps/across/new"],a[href="#/apps/kernel/new"]').count());
-    for (const kind of ["agent", "identity", "contract", "treasury", "across"]) {
+    check("no page of what is to come is offered", !await app.locator('a[href="#/apps/treasury/open"],a[href="#/apps/kernel/new"]').count() &&
+      await app.locator('a[href="#/apps/treasury/new"]').count() > 0);
+    await app.evaluate(() => { location.hash = "#/apps/agent/new"; });
+    await app.getByRole("heading", { name: "App accounts are unavailable on this network" }).waitFor();
+    check("no form for agent", !await app.locator("[data-action]").count());
+    for (const kind of ["identity", "contract"]) {
       await app.evaluate(h => { location.hash = h; }, "#/apps/" + kind + "/new");
-      await app.getByRole("heading", { name: "App accounts are unavailable on this network" }).waitFor();
+      await app.getByText("This action is unavailable on this network.").waitFor();
       check("no form for " + kind, !await app.locator("[data-action]").count());
     }
+    await app.evaluate(() => { location.hash = "#/apps/treasury/new"; });
+    await app.locator('[data-action="treasury_open"]').waitFor();
+    check("opened network offers proven treasury creation", await app.locator('[data-action="treasury_open"]').count() === 1);
     await app.context().close();
   }
   await clearingChecks();
