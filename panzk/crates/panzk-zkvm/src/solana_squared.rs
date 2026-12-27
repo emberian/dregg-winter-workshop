@@ -187,7 +187,8 @@ pub fn solana_key(address: &[u8; 32]) -> Key {
 /// Amounts of assets. Entries of one asset add up.
 pub type Balances = Vec<(Asset, i128)>;
 
-include!("solana_squared/accounts.rs");
+mod accounts;
+pub use accounts::{Account, VkAccount, bump, net};
 
 /// Every asset adds up to nothing.
 pub fn balanced(x: &[(Asset, i128)]) -> bool {

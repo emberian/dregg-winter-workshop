@@ -10,9 +10,6 @@ fn chain(l: &[Root]) -> Root {
     chain_from(ZERO, l)
 }
 use dsig_solana_wire::ledger_run::{ZERO, compress, home_of};
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
-use tree::{Map, Record, Way};
 
 type Asset = u64;
 type Balances = Vec<(Asset, i128)>;
@@ -30,8 +27,13 @@ pub enum StepError {
     NoAccount,
 }
 
-include!("../../../../../panzk/crates/panzk-zkvm/src/solana_squared/accounts.rs");
-include!("../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/state.rs");
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/accounts.rs"]
+mod accounts;
+pub use accounts::{Account, VkAccount, bump, net};
+#[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/state.rs"]
+mod state;
+pub use state::Ledger;
+use state::narrow;
 
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/step/replay.rs"]
 mod replay;

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Ledger storage, snapshots and escape pages shared by both replay clients.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+
+use super::tree::{Map, Record, Way};
+use super::{Account, Balances, Digest, LIMIT, NATIVE, Root, StepError, ZERO, chain, wide};
+
 /// Back, for a digest whose last 18 bytes are zero.
 pub fn narrow(d: &Digest) -> Option<Root> {
     let x = std::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().expect("8 bytes")));
@@ -31,7 +37,7 @@ pub fn mint_digest(mint: &Root) -> Digest {
 
 /// What an element of a set is kept with: zero, or a mint's digest (Lean `elemL`, `mintL`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Kept(Root);
+pub(super) struct Kept(pub(super) Root);
 
 impl Record for Kept {
     fn blocks(&self, key: &Root) -> Vec<Root> {
@@ -46,7 +52,7 @@ impl Record for Account {
 }
 
 /// By what the mint whose digest is `m` is kept in the registry: the id of its asset (Lean `idKey`), so that one id is one mint's.
-fn id_key(m: &Root) -> Root {
+pub(super) fn id_key(m: &Root) -> Root {
     [0, m[0], 0, 0]
 }
 
@@ -65,7 +71,7 @@ fn port_words(p: &Balances) -> Option<Root> {
 }
 
 /// Lean `enc`: the six blocks of an account, or `None` for one the program does not keep.
-fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
+pub(super) fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
     let sol = |tag, l: u64, a: u64, n: u64, data: &Digest| {
         (l < LIMIT && n < LIMIT && (tag == 1) == (a == NATIVE)).then_some([*k, narrow(data)?, [tag, l, a, n], ZERO, ZERO, ZERO])
     };
@@ -85,12 +91,12 @@ fn record(k: &Root, a: &Account) -> Option<[Root; 6]> {
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
     /// The accounts by their addresses, the transactions done, and the registry: keys by themselves, mints by the ids of their assets.
-    acc: Map<Account>,
-    done: Map<Kept>,
-    registry: Map<Kept>,
+    pub(super) acc: Map<Account>,
+    pub(super) done: Map<Kept>,
+    pub(super) registry: Map<Kept>,
     /// Derived, never committed. None at an asset means more than one VK names it.
     /// Snapshots start cold and ledger clones share the index until a registration.
-    issuers: OnceLock<Arc<BTreeMap<u64, Option<Root>>>>,
+    pub(super) issuers: OnceLock<Arc<BTreeMap<u64, Option<Root>>>>,
     /// Lamports the parent holds for this ledger.
     pub vault: u64,
     pub fees: u64,
@@ -101,7 +107,7 @@ pub struct Ledger {
 
 impl Ledger {
     /// All entries advance the inbox once, including ones given back (Lean `takeM`).
-    fn next_inbox(&self) -> Result<u64, StepError> {
+    pub(super) fn next_inbox(&self) -> Result<u64, StepError> {
         self.inbox.checked_add(1).ok_or(StepError::Shape("a full inbox"))
     }
 
@@ -127,19 +133,19 @@ impl Ledger {
     }
 
     /// Set the account at `k`; what showed what was there.
-    fn put(&mut self, k: Root, a: Account) -> Result<Way, StepError> {
+    pub(super) fn put(&mut self, k: Root, a: Account) -> Result<Way, StepError> {
         record(&k, &a).ok_or(StepError::Shape("an account"))?;
         Ok(self.acc.put(k, a))
     }
 
-    fn mark(set: &mut Map<Kept>, key: Root, kept: Root) -> Result<Way, StepError> {
+    pub(super) fn mark(set: &mut Map<Kept>, key: Root, kept: Root) -> Result<Way, StepError> {
         if set.get(&key).is_some() || key == ZERO {
             return Err(StepError::Place);
         }
         Ok(set.put(key, Kept(kept)))
     }
 
-    fn mark_vk(&mut self, vk: Root) -> Result<Way, StepError> {
+    pub(super) fn mark_vk(&mut self, vk: Root) -> Result<Way, StepError> {
         let way = Self::mark(&mut self.registry, vk, ZERO)?;
         // A private warm index can absorb the registration in logarithmic time.
         // When a draft shares it with another ledger, leave that copy intact.
@@ -152,7 +158,7 @@ impl Ledger {
     }
 
     /// Register the mint at `mint`, whose asset nobody else's may be.
-    fn mark_mint(&mut self, mint: &Root) -> Result<Way, StepError> {
+    pub(super) fn mark_mint(&mut self, mint: &Root) -> Result<Way, StepError> {
         let m = mint_entry(mint);
         if m[0] == NATIVE {
             return Err(StepError::Shape("an entry of lamports"));
@@ -160,7 +166,7 @@ impl Ledger {
         Self::mark(&mut self.registry, id_key(&m), m)
     }
 
-    fn is_minted(&self, mint: &Root) -> bool {
+    pub(super) fn is_minted(&self, mint: &Root) -> bool {
         let m = mint_entry(mint);
         self.registry.get(&id_key(&m)) == Some(&Kept(m))
     }
@@ -175,7 +181,7 @@ impl Ledger {
         let mut l = Ledger::default();
         mints.iter().try_for_each(|m| l.mark_mint(m).map(drop))?;
         for (k, a) in accounts {
-            if super::net(&a.holds(), NATIVE) != 0 {
+            if super::super::net(&a.holds(), NATIVE) != 0 {
                 return Err(StepError::Shape("an account that holds what no deposit brought"));
             }
             if l.get(&k).is_some() {
@@ -210,7 +216,7 @@ impl Ledger {
     }
 
     /// What opens the record of the account at `k` under the ledger's state ([`dsig_solana_wire::wind_out::account`]).
-    pub(super) fn opening(&self, k: &Root) -> Option<Vec<u8>> {
+    pub(in super::super) fn opening(&self, k: &Root) -> Option<Vec<u8>> {
         let rec = record(k, self.get(k)?)?;
         let state = [self.done.root(), self.registry.root(), [self.vault, self.fees, self.slot, self.bond_pool]];
         let words = [[&state[..], &rec].concat().as_flattened(), &self.acc.way(k).words()].concat();

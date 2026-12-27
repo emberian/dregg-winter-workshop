@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Account encoding shared by the native engine and the browser ledger reader.
 
+use super::{Asset, Balances, Digest, NATIVE};
+
 /// How much of `a`.
 pub fn net(x: &[(Asset, i128)], a: Asset) -> i128 {
     x.iter().filter(|e| e.0 == a).map(|e| e.1).sum()
