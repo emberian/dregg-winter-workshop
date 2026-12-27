@@ -362,6 +362,7 @@ import PanZk.Bushel.VatProofs.CarrierInstances
 import PanZk.Authmesh.OnionStampSlabEmit
 import PanZk.Pool.PoolSpendSlabEmit
 import PanZk.Pool.Pool5SpendSlabEmit
+import PanZk.Pool.MultiAssetPoolConservation
 import PanZk.Bushel.HolDerivExport
 import PanZk.ZkTls.ChaChaPolyEmit
 import PanZk.ZkTls.HkdfSha256Emit
@@ -624,6 +625,8 @@ import PanZk.Zkvm.TransparentHidingOpeningSpec
 import PanZk.Zkvm.TransparentHidingSound
 import PanZk.Zkvm.SolanaSquaredPool5Leg
 import PanZk.Zkvm.SolanaSquaredPool5LegSound
+import PanZk.Zkvm.SolanaSquaredMaspLeg
+import PanZk.Zkvm.SolanaSquaredMaspLegSound
 import PanZk.Zkvm.SolanaSquaredCredentialLeg
 
 import PanZk.Zkvm.WalletAuthorityBookSound

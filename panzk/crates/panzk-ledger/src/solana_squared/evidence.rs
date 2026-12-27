@@ -2074,7 +2074,11 @@ impl Backend<Proof> for Verifier<'_> {
                 self.hiding.borrow_mut().verify(of, vk, st, p)
             }),
             Proof::Shielded(p) if self.name(&p.key.digest()) == *vk => {
-                self.step_ledger().and_then(|of| super::note_box::verify_shield(p, &of.instance(), st, &self.orders, of.profile))
+                let (inst, profile) = match self.form {
+                    Form::Step(of) => (of.instance(), of.profile),
+                    Form::Kernel(chain) => (step::short(&chain.digest()), chain.profile),
+                };
+                super::note_box::verify_shield(p, &inst, st, &self.orders, profile)
             }
             Proof::NoteBox(b) if self.name(&super::note_box::note_box_digest()) == *vk => self.step_ledger().and_then(|_| b.verify(st, &self.orders)),
             Proof::ReverseOrder(p) if self.name(&super::reverse_order::reverse_order_digest()) == *vk => {

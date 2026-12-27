@@ -38,6 +38,48 @@ pub fn note_asset(a: Asset) -> Hash {
     bytes(&[a, 0, 0, 0])
 }
 
+/// Decode a canonical `DRGPOOL5` note `asset_id` back into its ledger [`Asset`].
+/// Returns `None` if any trailing byte (`8..32`) is non-zero.
+pub fn asset_of_note(id: &Hash) -> Option<Asset> {
+    (id[8..] == [0u8; 24]).then(|| u64::from_le_bytes(id[..8].try_into().expect("8 bytes")))
+}
+
+/// Sentinel [`ShieldedKey::asset`] value for a **Unified Multi-Asset Shielded Pool (MASP)**
+/// holding SOL (`NATIVE`) + arbitrary bridged SPL / Token-2022 / ERC-20 assets + `DRGRIGHT/v1`
+/// sub-assets inside one shared commitment tree and `GlobalNullifiers` anonymity set.
+///
+/// Cryptographic domain separation (`MASP-4`):
+/// - Legacy two-asset accounts (`asset != 0`) commit under [`VK_LEGACY_TAG`]
+///   (`b"solana-squared.vk.shielded/v5"`), preserving 100% wire compatibility with existing L1 SBF vaults.
+/// - Unified MASP accounts (`asset == 0`) commit under the explicit, disjoint version tag
+///   [`VK_MASP_TAG`] (`b"solana-squared.vk.shielded-masp/v1"`), so a legacy native-only
+///   `vk.shielded/v5` account can NEVER be reinterpreted as a MASP account and vice versa.
+pub const MASP_ASSET: Asset = NATIVE;
+
+/// Domain tag for legacy 2-asset shielded accounts (`asset != 0`).
+pub const VK_LEGACY_TAG: &[u8] = b"solana-squared.vk.shielded/v5";
+
+/// Explicit domain-separated version tag for Unified MASP accounts (`asset == MASP_ASSET`).
+pub const VK_MASP_TAG: &[u8] = b"solana-squared.vk.shielded-masp/v1";
+
+/// Top-16-bit asset class tag for bridged EVM / ERC-20 tokens (`0x4552`, `"ER"`), unconditionally
+/// disjoint from native SOL (`0x0000`), bridged Solana SPL/Token-2022 (`L1_CLASS = 0x351D`), and
+/// `DRGRIGHT/v1` sub-assets (bit 63 = `1`).
+pub const ERC20_CLASS: u64 = 0x4552;
+
+/// Derive a domain-separated [`Asset`] ID for a bridged ERC-20 contract on `chain_id`, hashing the
+/// full `(chain_id, 20-byte contract)` so two distinct contracts with identical low 64 bits never alias.
+pub fn erc20_asset(chain_id: u64, contract: &[u8; 20]) -> Asset {
+    let h = hash32(b"DRG-ERC20/v1", &[&chain_id.to_le_bytes(), contract]);
+    let lo = u64::from_le_bytes(h[..8].try_into().expect("8 bytes"));
+    (lo & 0xffff_ffff_ffff) | (ERC20_CLASS << 48)
+}
+
+/// Whether `a` belongs to the bridged ERC-20 asset class (`ERC20_CLASS = 0x4552`).
+pub fn is_erc20_asset(a: Asset) -> bool {
+    (a >> 48) == ERC20_CLASS
+}
+
 // --- The account ---
 
 /// What a shielded account is under.
@@ -164,6 +206,25 @@ pub fn wide_circuit(d: &Hash) -> Digest {
 }
 
 impl ShieldedKey {
+    /// Construct a Unified Multi-Asset Shielded Pool (MASP) key holding SOL + arbitrary
+    /// bridged SPL / Token-2022 / ERC-20 assets + `DRGRIGHT/v1` sub-assets in one shared
+    /// commitment & `GlobalNullifiers` anonymity set.
+    pub fn masp(pool: Key, slack: [u64; 2], floor: u64, epoch_slots: u64, out: Option<WayOut>) -> Self {
+        ShieldedKey { asset: MASP_ASSET, pool, slack, floor, epoch_slots, out }
+    }
+
+    /// Whether this account is a Unified Multi-Asset Shielded Pool (MASP).
+    pub fn is_masp(&self) -> bool {
+        self.asset == MASP_ASSET
+    }
+
+    /// Whether this shielded account accepts notes of `asset`.
+    /// Unified MASP accounts accept every canonical ledger asset; legacy accounts accept
+    /// `[NATIVE, self.asset]`.
+    pub fn allows_asset(&self, asset: Asset) -> bool {
+        self.is_masp() || asset == NATIVE || asset == self.asset
+    }
+
     /// What the key's digest is of, in order, for the digests of the spend circuit and the clearing circuit: those two, the pool, nine words,
     /// and the way out. A frozen vault is shown these (`dsig_solana_wire::note_out::KEY`). Where every leg is shown it, the two circuits are those that the verifier program
     /// has ([`WayOut::legs`]).
@@ -179,8 +240,11 @@ impl ShieldedKey {
     }
 
     /// The key's digest, for the digests of the spend circuit and the clearing circuit.
+    /// Uses [`VK_MASP_TAG`] (`solana-squared.vk.shielded-masp/v1`) when `self.is_masp()`, and
+    /// [`VK_LEGACY_TAG`] (`solana-squared.vk.shielded/v5`) for legacy 2-asset accounts.
     pub fn digest_of(&self, circuits: [&Digest; 2]) -> Digest {
-        digest50(b"solana-squared.vk.shielded/v5", &self.parts(circuits).each_ref().map(|p| &p[..]))
+        let tag = if self.is_masp() { VK_MASP_TAG } else { VK_LEGACY_TAG };
+        digest50(tag, &self.parts(circuits).each_ref().map(|p| &p[..]))
     }
 
     /// Whether every leg of the account is shown the vault ([`WayOut::legs`]).
@@ -241,6 +305,11 @@ pub fn consolidate_binding(scope: &Hash) -> Hash {
 
 pub fn exit_binding(scope: &Hash, to: &Root, lamports: u64, fee: u64) -> Hash {
     hash32(b"solana-squared.shielded-exit/v1", &[scope, &bytes(to), &lamports.to_le_bytes(), &fee.to_le_bytes()])
+}
+
+/// Domain-separated binding for a non-native asset leaving a frozen MASP vault (`note_out::masp_exit_binding`).
+pub fn masp_exit_binding(vault: &Hash, scope: &Hash, to: &Hash, asset: Asset, out: u64) -> Hash {
+    hash32(b"solana-squared.masp-frozen-exit/v1", &[vault, scope, to, &asset.to_le_bytes(), &out.to_le_bytes()])
 }
 
 /// The salt of a transaction that makes `notes`: whoever pays for them signs its digest.
@@ -381,6 +450,11 @@ pub fn pending_growing(base: &Digest, leaves: &[Digest]) -> Digest {
     if leaves.is_empty() { *base } else { digest50(b"solana-squared.flow-pending/v2", &[base, &pending_climb(leaves, 0).0]) }
 }
 
+/// The root of the pending keeperless flow-order tree, or `None` when no escrows wait.
+pub fn pending_root(leaves: &[Digest]) -> Option<Digest> {
+    (!leaves.is_empty()).then(|| pending_climb(leaves, 0).0)
+}
+
 /// The siblings of the leaf `at`, from the lowest.
 pub fn pending_path(leaves: &[Digest], at: usize) -> Option<Vec<Digest>> {
     (at < leaves.len()).then(|| pending_climb(leaves, at).1)
@@ -453,30 +527,46 @@ pub struct Offer {
 }
 
 impl Offer {
-    fn assets(&self, asset: Asset) -> [Hash; 2] {
-        let mut a = [NATIVE, asset].map(note_asset);
+    /// `[give, want]` note asset IDs for an arbitrary distinct asset pair `pair = [a, b]`.
+    pub fn assets_pair(&self, pair: [Asset; 2]) -> [Hash; 2] {
+        let mut a = pair.map(note_asset);
         if self.sell {
             a.reverse();
         }
         a
     }
 
-    /// The intent note (Lean `Intent.note`).
-    pub fn note(&self, asset: Asset) -> DrgPool5Note {
-        let [give, want] = self.assets(asset);
+    /// The intent note for an arbitrary distinct pair `pair = [a, b]` (Lean `Intent.note`).
+    pub fn note_for(&self, pair: [Asset; 2]) -> DrgPool5Note {
+        let [give, want] = self.assets_pair(pair);
         let mut app_tag = [0; 32];
         turboshake256(&[TERMS_TAG, &self.owner, &self.least.to_le_bytes(), &self.salt_out, &want].concat(), 0x1f, &mut app_tag);
         DrgPool5Note { asset_id: give, amount: self.amount, owner_root: self.owner, app_tag, salt: self.salt_in }
     }
 
+    /// The intent note (Lean `Intent.note`).
+    pub fn note(&self, asset: Asset) -> DrgPool5Note {
+        self.note_for([NATIVE, asset])
+    }
+
+    /// The payout note for an arbitrary pair `pair = [a, b]` (Lean `Intent.payout`).
+    pub fn payout_for(&self, pair: [Asset; 2], paid: u64) -> DrgPool5Note {
+        DrgPool5Note::standard(self.assets_pair(pair)[1], paid, self.owner, self.salt_out)
+    }
+
     /// The note `paid` is paid by (Lean `Intent.payout`).
     pub fn payout(&self, asset: Asset, paid: u64) -> DrgPool5Note {
-        DrgPool5Note::standard(self.assets(asset)[1], paid, self.owner, self.salt_out)
+        self.payout_for([NATIVE, asset], paid)
+    }
+
+    /// The remainder note for an arbitrary pair `pair = [a, b]` when partially filled (Lean `Intent.back`).
+    pub fn back_for(&self, pair: [Asset; 2], left: u64) -> DrgPool5Note {
+        DrgPool5Note::standard(self.assets_pair(pair)[0], left, self.owner, self.salt_in)
     }
 
     /// The note of what is left of the offer when it is filled in part (Lean `Intent.back`).
     pub fn back(&self, asset: Asset, left: u64) -> DrgPool5Note {
-        DrgPool5Note::standard(self.assets(asset)[0], left, self.owner, self.salt_in)
+        self.back_for([NATIVE, asset], left)
     }
 
     /// What `take` of it is paid (Lean `Rate.pays`).
@@ -675,13 +765,23 @@ impl Spending {
     }
 }
 
-/// The notes an intent makes from a total input amount `total_in` of `asset_id`.
-pub fn intent_notes_from_total(asset: Asset, asset_id: Hash, total_in: u64, offer: &Offer, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
-    let intent = offer.note(asset);
+/// The notes an intent for arbitrary pair `pair` makes from a total input amount `total_in` of `asset_id`.
+pub fn intent_notes_for_from_total(pair: [Asset; 2], asset_id: Hash, total_in: u64, offer: &Offer, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    let intent = offer.note_for(pair);
     let left = total_in.checked_sub(offer.amount).filter(|_| intent.asset_id == asset_id)?;
     let mut none = salt;
     none[0] ^= 1;
     Some([intent, DrgPool5Note::standard(intent.asset_id, left, owner, salt), DrgPool5Note::standard(intent.asset_id, 0, owner, none)])
+}
+
+/// The notes an intent for arbitrary pair `pair` makes from one owned note.
+pub fn intent_notes_for(pair: [Asset; 2], owned: &Owned, offer: &Offer, change: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    intent_notes_for_from_total(pair, owned.note.asset_id, owned.note.amount, offer, change)
+}
+
+/// The notes an intent makes from a total input amount `total_in` of `asset_id`.
+pub fn intent_notes_from_total(asset: Asset, asset_id: Hash, total_in: u64, offer: &Offer, change: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    intent_notes_for_from_total([NATIVE, asset], asset_id, total_in, offer, change)
 }
 
 /// The notes an intent makes: the intent note, the change under `change` (its owner and salt), and an empty one. `None` when the note
@@ -690,14 +790,24 @@ pub fn intent_notes(asset: Asset, owned: &Owned, offer: &Offer, change: (Hash, [
     intent_notes_from_total(asset, owned.note.asset_id, owned.note.amount, offer, change)
 }
 
-/// The notes an exit of `out` lamports makes from a total input amount `total_in` of `asset_id`.
-pub fn exit_notes_from_total(asset_id: Hash, total_in: u64, out: u64, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
-    let left = total_in.checked_sub(out).filter(|_| asset_id == note_asset(NATIVE))?;
+/// The notes an exit/payment of `out` units of ANY `asset_id` makes from a total input amount `total_in`.
+pub fn exit_notes_of_from_total(asset_id: Hash, total_in: u64, out: u64, (owner, salt): (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    let left = total_in.checked_sub(out)?;
     Some(std::array::from_fn(|i| {
         let mut s = salt;
         s[0] ^= i as u8;
-        DrgPool5Note::standard(note_asset(NATIVE), if i == 0 { left } else { 0 }, owner, s)
+        DrgPool5Note::standard(asset_id, if i == 0 { left } else { 0 }, owner, s)
     }))
+}
+
+/// The notes an exit/payment of `out` units of `owned`'s asset makes: the change under `change`, and two empty ones.
+pub fn exit_notes_of(owned: &Owned, out: u64, change: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    exit_notes_of_from_total(owned.note.asset_id, owned.note.amount, out, change)
+}
+
+/// The notes an exit of `out` lamports makes from a total input amount `total_in` of `asset_id`.
+pub fn exit_notes_from_total(asset_id: Hash, total_in: u64, out: u64, change: (Hash, [u8; 24])) -> Option<[DrgPool5Note; 3]> {
+    (asset_id == note_asset(NATIVE)).then(|| exit_notes_of_from_total(asset_id, total_in, out, change)).flatten()
 }
 
 /// The notes an exit of `out` lamports makes: the change under `change`, and two empty ones.

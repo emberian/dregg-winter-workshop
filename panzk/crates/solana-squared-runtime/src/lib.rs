@@ -102,6 +102,7 @@ mod rehearse;
 pub mod sbpf_proved;
 pub mod seats;
 pub mod slots;
+pub mod stateless_validator;
 pub mod studio_desk;
 pub mod sweep;
 pub mod terms;

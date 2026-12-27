@@ -3293,6 +3293,8 @@ impl Work {
         let (made, nfs) = (s.made, s.nullifiers);
         let paid = if asset == NATIVE {
             there.paid(s, out, salt, opening, self.slot())?
+        } else if pool.shielded.is_masp() {
+            there.paid_asset(asset, s, out, salt, opening, self.slot())?
         } else if asset == pool.shielded.asset {
             there.paid_right(s, out, salt, opening, self.slot())?
         } else {
@@ -3686,7 +3688,7 @@ impl Work {
             MempoolAction::ShieldedTokensOut { salt, mint_hex, decimals, amount, to_hex, change, admission_hex, .. } => {
                 let p = env.pool.as_ref().ok_or("no shielded account")?;
                 let (exit, asset) = tokens_up(mint_hex, *decimals, *amount, to_hex)?;
-                if asset != p.shielded.asset {
+                if !p.shielded.allows_asset(asset) || asset == NATIVE {
                     return Err("the shielded account has no notes of this mint".into());
                 }
                 let spend = *beside.spend.ok_or("not a spend")?;
@@ -3696,8 +3698,13 @@ impl Work {
                 fresh_of(env, self, notes, &spend, (asset, *amount), &panzk_zkvm::solana_squared::shielded_note::pay_binding(&notes.scope(), &tx, *amount))?;
                 let clean = self.passes(env, &spend, admission_hex.as_deref(), false)?;
                 let (made, nfs) = (spend.made, spend.nullifiers);
-                let m = notes.paid_right(spend, *amount, *salt, Opening { exits: vec![exit], keys: vec![p.notes] }, self.slot())?;
-                let legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed)];
+                let m = if p.shielded.is_masp() {
+                    notes.paid_asset(asset, spend, *amount, *salt, Opening { exits: vec![exit], keys: vec![p.notes] }, self.slot())?
+                } else {
+                    notes.paid_right(spend, *amount, *salt, Opening { exits: vec![exit], keys: vec![p.notes] }, self.slot())?
+                };
+                let delta_asset = m.deltas.iter().find(|d| d.asset == asset).map_or(m.moved[1], |d| d.delta);
+                let legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, delta_asset), Auth::Claimed)];
                 self.notes_made(env, m.after, made, change.iter().cloned().collect(), clean);
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt: *salt, legs, exits: vec![exit], ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
