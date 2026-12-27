@@ -14,6 +14,28 @@ else:
 I = check.I
 
 
+class GateResults(unittest.TestCase):
+    def test_nested_rust_fixture_is_not_the_outer_test(self):
+        rust = "running 1 test\ntest standard128_spend_budget ... ok\n"
+        with tempfile.TemporaryDirectory() as d, patch.object(I, "step", return_value=(0, 1, 0, False)):
+            root = Path(d)
+            log = root / "gate.log"
+
+            def result(target, text):
+                g = dict(dir=".", name=target, target=target, args="", env="", commit="a" * 40,
+                         filters="scripts/check-build.mjs" if target != "lib" else "another_test")
+                if target != "lib":
+                    g["cmd"] = "node --test " + g["filters"]
+                log.write_text(text)
+                return I.run_gate(root, g, [], "1G", 10, log, "tests", 1, tree=root if target == "browser" else None)["status"]
+
+            for target in ("node", "browser"):
+                self.assertEqual(result(target, rust + "ℹ pass 1\n"), "green")
+                self.assertEqual(result(target, rust + "ℹ pass 0\n"), "no-test-matched")
+                self.assertEqual(result(target, rust), "no-test-matched")
+            self.assertEqual(result("lib", rust + "ℹ pass 1\n"), "no-test-matched")
+
+
 class ProgramRelay(unittest.TestCase):
     @staticmethod
     def state(commit):

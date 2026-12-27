@@ -1671,7 +1671,9 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
         rc, s, pk, oom = step(who, "gate", cmd, lg, mem, limit, src / g["dir"], env, takes=takes)
     text = lg.read_text(errors="replace")
     st = "oom" if oom else "timeout" if rc == 124 else "red" if rc else "green"
-    ran = ran_of(text)
+    # A command can run a Rust fixture (the web build does). Its filters
+    # name scripts and must be judged by its own runner, not by libtest.
+    ran = None if g.get("cmd") else ran_of(text)
     if g.get("cmd") and st == "green" and not sum(map(int, re.findall(RUNNERS[g["target"]][1], text, re.M))):
         st = "no-test-matched"
     miss = unmet(g["filters"], g["args"], ran) if st == "green" and ran is not None else ""
