@@ -575,6 +575,8 @@ ssq-node-on-lean	solana-squared-runtime	lib	-	vault_program:: l1::clean:: l1::ex
 ssq-matrix	solana-squared-runtime	lib	-	l1::clean::quorum_tests::custody_soak::exchange_conviction_handover_halt_and_wind_out	heavy	GATE_GB=24	--ignored --exact --nocapture --test-threads=1
 frozen-venue-rights	panzk-ledger	lib	-	solana_squared::frozen_escape::tests::rights::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
 frozen-venue-rights-cli	solana-squared-runtime	lib	-	l1::way_out::right::tests::	heavy	DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so	--nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::the_sequencer_gathers_two_batches_and_advances_one_vault_record	light	-	--exact --nocapture
+ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::joint::tests::the_word_for_two_batches_is_gathered	light	-	--exact --nocapture
 ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::custody::worker_uses_only_installed_approved_rooms_that_fit	light	-	--exact --nocapture
 ssq-custody-prover	solana-squared-runtime	lib	last-proof	book::tests::custody_refuses_a_leg_that_only_the_separate_claim_checker_takes	light	-	--exact --nocapture
 ssq-custody-prover	solana-squared-runtime	lib	last-proof	core::settlement_tests::custody::only_the_signed_batch_reaches_the_custody_book	heavy	-	--exact --nocapture
@@ -1298,6 +1300,7 @@ ssq-follow-waiting	solana-squared-runtime	lib	-	note_history::tests::waiting_ord
 ssq-frozen-flow-owner	solana-squared-runtime	lib	-	l1::notes::frozen_flow_opening_is_bound_to_the_account_owner_and_recipient	light	-	--exact
 ssq-idle	solana-squared-runtime	lib	-	bill::idle_purses_cover_a_busy_day_by_stake health::idle_purse_rate_tracks_recent_spending_and_resets_on_funding	light	-	--nocapture
 ssq-owner-slab	panzk-notes	lib	-	solana_squared::flow_settle::tests::an_owner_proves_the_two_notes_under_the_solana_key	light	-	--exact
+ssq-flow-fee	panzk-ledger	lib	-	solana_squared::shielded_amm::tests::l1_follows_a_flow_leg_as_the_engine_does	light	-	--exact --nocapture
 ssq-owner-claim-leg	panzk-ledger	lib	-	solana_squared::shielded_amm::tests::l1_collects_one_waiting_escrow_and_preserves_the_rest	light	-	--exact
 ssq-owner-frozen-leg	panzk-zkvm	test:solana_squared_e2e	-	note_out_l1::waiting_order_leaves_a_frozen_proof_vault_once	heavy	-	--exact --nocapture
 rolling-slot-keys	solana-squared-runtime	lib	-	core::committee::slot_windows_test::slot_window_recovery_and_retention_boundaries	heavy	GATE_GB=16	--nocapture --test-threads=1
