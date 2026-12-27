@@ -36,10 +36,10 @@ the printed pool base. A changed Cargo graph, build script, module declaration, 
 attribute, include directive, new file or deletion gets a named refusal. Limits are
 12 changed files and 12 MiB of JSON.
 
-The blocking list is syntax errors, missing match arms (E0004), unknown fields (E0609)
+The blocking list is syntax errors, unknown fields (E0609)
 and type mismatches (E0308) between primitive types including string references.
-General type mismatches, unknown names and methods, trait failures, argument counts
-and struct initializer errors are off. Different API versions produced false alarms
+General type mismatches, missing match arms, unknown names and methods, trait failures,
+argument counts and struct initializer errors are off. Different API versions produced false alarms
 in those categories. Never promote all experimental diagnostics to blockers.
 
 ## Pool operation
@@ -91,12 +91,21 @@ timed out and none of the 130 answers was red. The sample was used to choose the
 filter. It is not a holdout. The raw log IDs, file versions, outcomes and timings
 are in the lane's `~/claude-tmp/astra-rust-look/replay.tsv` on the Mac.
 
-Separately, an inserted missing match arm in `till.rs` stopped `check.py change`
-on burst-1 in 3.5 seconds including planning. A signature change in `clearing_fee`
+A second set used 126 different compiled file versions on `82c9bdf59` on bursts 2
+and 3. There were 110 answers (4.42 seconds median), ten busy replies and six timeouts.
+The only false red came from `markets.rs` in successful build `1227-044237r-6c6fcc1f1`.
+It lacked an arm for the `KernelFloor` variant present on the newer base. E0004 was
+switched off during this run on every host and added to the exclusion test. A warm
+repeat of that file on burst-5 returned no finding in 1.26 seconds. None of the seven
+failure hits above depended on E0004.
+
+Separately, returning a string from a function declared to return `u8` in `till.rs`
+stopped `check.py change` on burst-5 in 6.8 seconds including planning, 1.60 seconds
+in the warm service on `82c9bdf59`. A signature change in `clearing_fee`
 on burst-5 reported three errors across two unedited callers. A warm `FlowLadder`
-query returned 59 references in 0.15 seconds on that server and a rename preview
-touched 20 files across crates in 0.96 seconds. Cold reference indexing can take
-longer than the request budget.
+query on `82c9bdf59` returned 63 references in 0.18 seconds on that server. A rename
+preview touched 21 files across crates in 0.12 seconds and passed `git apply --check`
+on the matching pool generation. Cold reference indexing can exceed the request budget.
 
 During the next pool update, burst-2 answered a references query on `32c6dc04e`
 in 0.18 seconds while `82c9bdf59` loaded. The journal recorded the replacement

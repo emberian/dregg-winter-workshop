@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlsplit
 
 MOUNT = Path('/w/dww')
 # Opt in to individual diagnostics. Never block on an arbitrary RA diagnostic.
-CODES = frozenset(('E0004', 'E0609', 'syntax-error'))
+CODES = frozenset(('E0609', 'syntax-error'))
 # A mismatch between primitive values is distinct from tuple/nominal/unknown
 # types inferred across versions of an API. The latter failed historical replay.
 PRIMITIVE = r"(?:[ui](?:8|16|32|64|128|size)|f(?:32|64)|bool|char|&(?:'static )?str)"

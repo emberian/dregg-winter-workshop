@@ -49,7 +49,7 @@ class Fake:
                 if self.cancel:
                     raise TimeoutError()
                 if f == 'user.rs':
-                    items.append(dict(old, code='E0004', message='new'))
+                    items.append(dict(old, code='syntax-error', message='new'))
             return {'items': items}
         raise AssertionError(method)
 
@@ -66,7 +66,7 @@ class QuickLook(unittest.TestCase):
     def test_users_are_found_before_edit_and_only_new_errors_survive(self):
         result = look.query(self.ra, {'changes': {'lib.rs': 'fn b() {}'}})
         self.assertEqual(result['users'], ['user.rs'])
-        self.assertEqual(result['errors'], [('user.rs', 'E0004', 'new', 1, 4)])
+        self.assertEqual(result['errors'], [('user.rs', 'syntax-error', 'new', 1, 4)])
         self.assertEqual(self.ra.open, {})
         self.assertEqual((self.root / 'lib.rs').read_text(), 'fn a() {}')
 
@@ -99,13 +99,13 @@ class QuickLook(unittest.TestCase):
         self.assertEqual((self.root / 'lib.rs').read_text(), 'fn a() {}')
 
     def test_filter_and_offsets(self):
-        known = ('E0004', 'old', 12, 1)
+        known = ('syntax-error', 'old', 12, 1)
         bad = ('E0308', "expected u8, found &'static str", 3, 8)
-        noise = [('E0599', 'no method', 1, 2), ('E0308', 'expected &Path, found Option<&Path>', 4, 4)]
+        noise = [('E0004', 'missing match arm', 1, 2), ('E0599', 'no method', 1, 2), ('E0308', 'expected &Path, found Option<&Path>', 4, 4)]
         self.assertEqual(list(look.delta([known], [(*known[:2], 30, 1), bad, *noise])), [bad])
 
     def test_only_complete_red_blocks(self):
-        for rc, stdout, stop in [(1, 'file.rs:1:2: E0004 missing arm\nlook: this cannot compile\n', True),
+        for rc, stdout, stop in [(1, 'file.rs:1:2: syntax-error missing semicolon\nlook: this cannot compile\n', True),
                                  (1, 'interrupted', False), (0, 'nothing found', False), (2, 'skipped', False)]:
             with patch.object(change.subprocess, 'run', return_value=subprocess.CompletedProcess([], rc, stdout, '')) as run:
                 self.assertEqual(change.quick_look('rev', {'lib.rs'}, self.root), stop)
