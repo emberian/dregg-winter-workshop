@@ -355,8 +355,8 @@ export class Wallet {
     this.#take(await open(sealed, passphrase, typeof prf === "string" ? unhex(prf) : prf));
   }
 
-  /** Wipe the keys. */
-  lock(): void { this.#account = undefined; this.#passed = undefined; this.core.lock(); }
+  /** Wipe the keys and close any warm prover session/worker. */
+  lock(): Promise<void> { this.#account = undefined; this.#passed = undefined; this.core.lock(); return Promise.resolve(this.prove.close?.()); }
 
   // --- Permissions and the network ---
 

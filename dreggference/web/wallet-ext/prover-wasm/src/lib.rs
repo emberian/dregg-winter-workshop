@@ -557,6 +557,7 @@ pub fn check(_asked: &[u8]) -> Result<(), String> {
 
 /// Warm static circuit descriptors, Solana verification keys, and worker threads before user interaction.
 pub fn prewarm() {
+    dsig_binfield::gf256_rank::prewarm();
     #[cfg(feature = "spends")]
     {
         let c = spend_circuit();
@@ -576,6 +577,45 @@ pub fn prewarm() {
     }
     let workers = dsig_field::par::threads().max(1);
     dsig_field::par::for_each_worker(workers, |_| {});
+}
+
+#[cfg(target_arch = "wasm32")]
+mod zeroize_alloc {
+    use core::mem::MaybeUninit;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    /// Zeroizing global allocator for warm `prover.wasm` instances: every freed or reallocated heap
+    /// buffer (witness tables, Merkle paths, FFT scratch, traces) is wiped via `zeroize` over
+    /// `[MaybeUninit<u8>]` (sound for uninitialized capacity and struct padding) before returning to
+    /// `System`, while static `OnceLock` circuit/key caches stay warm in memory.
+    ///
+    /// Note: uses the default `GlobalAlloc::realloc`, which allocates, copies, and calls `self.dealloc`
+    /// so moved/shrunk blocks are always wiped too.
+    struct ZeroizingSystem;
+
+    // SAFETY: delegates allocation to `System` while wiping freed memory via `MaybeUninit<u8>`.
+    unsafe impl GlobalAlloc for ZeroizingSystem {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if !ptr.is_null() && layout.size() > 0 {
+                // SAFETY: caller exclusively owns `ptr..ptr+layout.size()`; `MaybeUninit<u8>`
+                // permits uninitialized spare capacity and padding bytes.
+                let slice = unsafe { core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), layout.size()) };
+                zeroize::Zeroize::zeroize(slice);
+            }
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: ZeroizingSystem = ZeroizingSystem;
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -59,7 +59,7 @@ export interface WarmProverSession {
   readonly threads: number;
   readonly gpu: Gpu | undefined;
   readonly exports: WebAssembly.Exports;
-  run<T>(stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T): Promise<T>;
+  run<T>(stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T | Promise<T>): Promise<T>;
   close(): void;
 }
 
@@ -68,9 +68,25 @@ const single = async (module: WebAssembly.Module, calls: (memory: () => WebAssem
   return x = (await WebAssembly.instantiate(module, { dregg_gpu: calls(() => x!["memory"] as WebAssembly.Memory) } as WebAssembly.Imports)).exports;
 };
 
+/** Zero a WebAssembly instance's linear memory after all threads sharing it have terminated. */
+function wipeExportsMemory(exports: WebAssembly.Exports): void {
+  const mem = exports["memory"];
+  if (mem instanceof WebAssembly.Memory) {
+    try { new Uint8Array(mem.buffer).fill(0); } catch {}
+  }
+}
+
 /** An instance on this thread alone, without the GPU. */
 export const alone = async ({ module, shared }: Compiled): Promise<WebAssembly.Exports> =>
   shared ? (await withThreads(module, 1, () => NO_GPU, "")).exports : single(module, () => NO_GPU);
+
+class SessionNotStartedError extends Error {
+  constructor() { super("The warm prover session closed before starting."); }
+}
+
+class SessionClosedError extends Error {
+  constructor() { super("The warm prover session is closed."); }
+}
 
 class ManagedSession implements WarmProverSession {
   readonly compiled: Compiled;
@@ -111,23 +127,26 @@ class ManagedSession implements WarmProverSession {
     }
   }
 
-  run<T>(stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T): Promise<T> {
+  run<T>(stopped: string, f: (exports: WebAssembly.Exports, used: Used) => T | Promise<T>): Promise<T> {
     const prev = this.#tail;
     let release!: () => void;
     this.#tail = new Promise<void>(r => { release = r; });
-    return prev.then(() => {
-      if (this.dead) { release(); throw new Error("The warm prover session is closed."); }
+    return prev.then(async () => {
+      if (this.dead) { release(); throw new SessionNotStartedError(); }
       this.busy = true;
       this.#callerStopped = stopped;
       try {
         const used: Used = { gpu: this.gpu, threads: this.threads };
-        return this.gpu ? this.gpu.proving(() => f(this.exports, used)) : f(this.exports, used);
+        const result = await (this.gpu ? this.gpu.proving(() => f(this.exports, used)) : f(this.exports, used));
+        if (this.dead) throw new SessionClosedError();
+        return result;
       } catch (e) {
         if (e instanceof GpuError || e instanceof WebAssembly.RuntimeError) this.close();
         throw e;
       } finally {
         this.#callerStopped = "";
         this.busy = false;
+        if (this.dead) wipeExportsMemory(this.exports);
         release();
       }
     });
@@ -137,13 +156,16 @@ class ManagedSession implements WarmProverSession {
     if (this.dead) return;
     this.dead = true;
     this.#channel?.close();
+    // Terminate worker threads before wiping shared linear memory.
     this.#closeWorkers();
+    wipeExportsMemory(this.exports);
     this.gpu?.close();
   }
 }
 
 const warmSessions = new Map<WebAssembly.Module, Map<string, ManagedSession[]>>();
 const inflightPrewarm = new Map<WebAssembly.Module, Map<string, Promise<ManagedSession>>>();
+let poolGeneration = 0;
 
 function poolBucket<V>(map: Map<WebAssembly.Module, Map<string, V>>, m: WebAssembly.Module): Map<string, V> {
   let b = map.get(m);
@@ -176,17 +198,28 @@ async function makeSession(c: Compiled, useGpu: boolean, externalStopped?: strin
     gpu = adapter.value;
     if (instance.status === "rejected") throw instance.reason;
     const { exports, close } = instance.value;
-    (exports["ssq_prewarm"] as (() => void) | undefined)?.();
-    return new ManagedSession(c, threads, gpu, exports, close, internalChannel);
+    const session = new ManagedSession(c, threads, gpu, exports, close, internalChannel);
+    try {
+      (exports["ssq_prewarm"] as (() => void) | undefined)?.();
+    } catch (e) {
+      session.close();
+      throw e;
+    }
+    return session;
   } catch (e) {
     internalChannel?.close();
-    if (instance.status === "fulfilled") instance.value.close();
+    if (instance.status === "fulfilled") {
+      instance.value.close();
+      wipeExportsMemory(instance.value.exports);
+    }
     gpu?.close();
     throw e;
   }
 }
 
-async function acquireWarm(c: Compiled, useGpu: boolean, stopped?: string, requireGpu = false): Promise<ManagedSession> {
+async function acquireWarm(c: Compiled, useGpu: boolean, stopped?: string, requireGpu = false, expectedGen = poolGeneration): Promise<ManagedSession> {
+  const gen = expectedGen;
+  if (gen !== poolGeneration) throw new SessionClosedError();
   const threads = c.shared ? cores() : 1;
   const key = `${threads}:${requireGpu ? "required" : useGpu ? "auto" : "cpu"}:${stopped ?? ""}`;
   const bucket = poolBucket(warmSessions, c.module);
@@ -200,14 +233,19 @@ async function acquireWarm(c: Compiled, useGpu: boolean, stopped?: string, requi
   const inflight = pendingBucket.get(key);
   if (inflight) {
     const s = await inflight;
+    if (gen !== poolGeneration) throw new SessionClosedError();
     if (!s.dead && !s.busy) return s;
   }
 
   const creating = makeSession(c, useGpu, stopped, requireGpu).then(s => {
+    if (pendingBucket.get(key) === creating) pendingBucket.delete(key);
+    if (gen !== poolGeneration) {
+      s.close();
+      throw new SessionClosedError();
+    }
     const cur = (bucket.get(key) ?? []).filter(x => !x.dead);
     cur.push(s);
     bucket.set(key, cur);
-    if (pendingBucket.get(key) === creating) pendingBucket.delete(key);
     return s;
   }, err => {
     if (pendingBucket.get(key) === creating) pendingBucket.delete(key);
@@ -217,11 +255,25 @@ async function acquireWarm(c: Compiled, useGpu: boolean, stopped?: string, requi
   return creating;
 }
 
+/** Close and wipe every warm prover session (e.g. when the wallet locks). */
+export function closeWarmSessions(): void {
+  poolGeneration++;
+  for (const bucket of warmSessions.values()) {
+    for (const list of bucket.values()) {
+      for (const s of list) s.close();
+    }
+  }
+  warmSessions.clear();
+  inflightPrewarm.clear();
+}
+
 /** Pre-compile, pre-instantiate, spawn worker threads, and warm circuit/opening caches ahead of user interaction. */
 export async function prewarm(source: Built | Compiled, options?: RunOptions): Promise<WarmProverSession> {
+  const gen = poolGeneration;
   const c = isBuilt(source) ? await compiled(source) : source;
+  if (gen !== poolGeneration) throw new SessionClosedError();
   const threads = c.shared ? cores() : 1;
-  return acquireWarm(c, wantsGpuFor(threads, options?.gpu), options?.stopped, options?.gpu === true);
+  return acquireWarm(c, wantsGpuFor(threads, options?.gpu), options?.stopped, options?.gpu === true, gen);
 }
 
 /** Call `f` with a warm prover session (or a single-use instance when `proves` is `false` or `options.warm === false`).
@@ -229,7 +281,7 @@ export async function prewarm(source: Built | Compiled, options?: RunOptions): P
 export async function run<T>(
   c: Compiled,
   stopped: string,
-  f: (exports: WebAssembly.Exports, used: Used) => T,
+  f: (exports: WebAssembly.Exports, used: Used) => T | Promise<T>,
   proves = true,
   options?: RunOptions,
 ): Promise<T> {
@@ -238,8 +290,19 @@ export async function run<T>(
   const useWarm = proves && (options?.warm ?? true);
 
   if (useWarm) {
-    const session = await acquireWarm(c, useGpu, options?.stopped, options?.gpu === true);
-    return session.run(stopped, f);
+    const gen = poolGeneration;
+    const session = await acquireWarm(c, useGpu, options?.stopped, options?.gpu === true, gen);
+    try {
+      return await session.run(stopped, f);
+    } catch (e) {
+      // Only auto-retry if a prior queued job trapped and closed `session` BEFORE `f` started
+      // (and the pool itself was not locked). Never auto-retry an already-started callback.
+      if (e instanceof SessionNotStartedError && gen === poolGeneration) {
+        const fresh = await acquireWarm(c, useGpu, options?.stopped, options?.gpu === true, gen);
+        return await fresh.run(stopped, f);
+      }
+      throw e;
+    }
   }
   const session = await makeSession(c, useGpu, stopped, options?.gpu === true);
   try {

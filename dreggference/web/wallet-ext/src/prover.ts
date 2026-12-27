@@ -12,8 +12,19 @@ export type Exports = {
   ssq_prewarm?(): void;
 };
 
+export type ProverKind = "spends" | "credentials" | "names" | "pieces";
+
 /** Prove `job` and wipe it: what a receiver takes. For something to check, of which nothing is secret, no bytes when it holds. */
-export type Prove = (job: Uint8Array) => Promise<Uint8Array>;
+export type Prove = ((job: Uint8Array) => Promise<Uint8Array>) & {
+  prewarm?(kind?: ProverKind): Promise<void>;
+  close?(): void | Promise<void>;
+};
+
+/** A persistent warm prover with idle prewarming and explicit teardown (e.g. on wallet lock). */
+export type WarmProve = ((job: Uint8Array) => Promise<Uint8Array>) & {
+  prewarm(kind?: ProverKind): Promise<void>;
+  close(): Promise<void>;
+};
 
 /** Unsigned orders and authenticated return records use the on-demand spends module.
  * The supplied request uses the wallet JSON format, with decimal strings for amounts. */
@@ -52,6 +63,12 @@ export const moduleOf = <T>(job: Uint8Array, of: { spends: T; credentials?: T; n
   return of.spends;
 };
 
+/** Zero a WebAssembly instance's linear memory before dropping it (e.g. after a `panic = "abort"` trap or wallet lock). */
+export function wipeMemory(memory: WebAssembly.Memory | undefined): void {
+  if (!memory) return;
+  try { new Uint8Array(memory.buffer).fill(0); } catch {}
+}
+
 /** The answer of an instance to `job`, which the caller wipes. */
 export function answered(x: Exports, job: Uint8Array): Uint8Array {
   const p = x.ssq_alloc(job.length), n = job.length;
@@ -68,38 +85,140 @@ export function answered(x: Exports, job: Uint8Array): Uint8Array {
 
 export const STOPPED = "The prover stopped. Nothing was proved.";
 
-/** A prover that runs where it is called and holds the thread until it is done. Each module is compiled once. */
+/** A cancelable FIFO promise queue with generation fencing: `close()` invalidates the queue synchronously,
+ *  running every queued item's `onAbort` callback (e.g. wiping pending witness buffers) and resetting the chain
+ *  so the next generation never stalls behind a hung pre-lock operation. */
+function makeQueue() {
+  let generation = 0;
+  let tail: Promise<void> = Promise.resolve();
+  const waiters = new Set<() => void>();
+  return {
+    get generation() { return generation; },
+    enqueue<T>(gen: number, f: () => Promise<T>, onAbort?: () => void): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const abort = () => {
+          if (settled) return;
+          settled = true;
+          waiters.delete(abort);
+          onAbort?.();
+          reject(new Error(STOPPED));
+        };
+        if (gen !== generation) { abort(); return; }
+        waiters.add(abort);
+        const prev = tail;
+        let release!: () => void;
+        tail = new Promise<void>(r => { release = r; });
+        void prev.then(async () => {
+          try {
+            if (settled || gen !== generation) { abort(); return; }
+            const v = await f();
+            if (!settled) { settled = true; waiters.delete(abort); resolve(v); }
+          } catch (e) {
+            if (!settled) { settled = true; waiters.delete(abort); reject(e); }
+          } finally { release(); }
+        });
+      });
+    },
+    invalidate(beforeAbort?: () => void): void {
+      generation++;
+      tail = Promise.resolve();
+      beforeAbort?.();
+      for (const abort of [...waiters]) abort();
+    },
+  };
+}
+
+/** A prover that runs where it is called and holds the thread until it is done. Each module is compiled once; when `warm` is true (default), instances stay warm across jobs, calls are serialized, and linear memory is zeroed on trap or `close()`. */
 export function prover(
   spends: () => Promise<BufferSource>,
   names: () => Promise<BufferSource>,
   pieces: () => Promise<BufferSource>,
-  warm = false,
+  warm = true,
   credentials?: () => Promise<BufferSource>,
-): Prove {
-  const modules = new Map<typeof spends, Promise<WebAssembly.Module>>();
-  const instances = new Map<typeof spends, Promise<Exports>>();
-  return async job => {
-    try {
-      const load = moduleOf(job, { spends, credentials: credentials ?? spends, names, pieces });
-      const module = modules.get(load) ?? load().then(b => WebAssembly.compile(b));
-      modules.set(load, module);
-      let instance = instances.get(load);
-      if (!instance) {
-        instance = module.then(m => WebAssembly.instantiate(m, NO_GPU)).then(i => {
-          const exports = i.exports as unknown as Exports;
-          if (warm) exports.ssq_prewarm?.();
-          return exports;
-        }).catch(e => { modules.delete(load); instances.delete(load); throw e; });
-        if (warm) instances.set(load, instance);
+): WarmProve {
+  type Loader = () => Promise<BufferSource>;
+  const loaders: Record<ProverKind, Loader> = { spends, credentials: credentials ?? spends, names, pieces };
+  const modules = new Map<Loader, Promise<WebAssembly.Module>>();
+  const instances = new Map<Loader, Exports>();
+  const queue = makeQueue();
+
+  const acquire = async (load: Loader, gen: number): Promise<Exports> => {
+    const cached = warm ? instances.get(load) : undefined;
+    if (cached) return cached;
+    let mod = modules.get(load);
+    if (!mod) {
+      const pending = load().then(b => WebAssembly.compile(b));
+      mod = pending.catch(e => {
+        if (modules.get(load) === mod) modules.delete(load);
+        throw e;
+      });
+      modules.set(load, mod);
+    }
+    const inst = await mod.then(m => WebAssembly.instantiate(m, NO_GPU));
+    const exports = inst.exports as unknown as Exports;
+    if (gen !== queue.generation) {
+      wipeMemory(exports.memory);
+      throw new Error(STOPPED);
+    }
+    if (warm) {
+      try { exports.ssq_prewarm?.(); }
+      catch (e) {
+        wipeMemory(exports.memory);
+        throw e instanceof WebAssembly.RuntimeError ? new Error(STOPPED) : e;
       }
-      const x = await instance;
+      if (gen !== queue.generation) {
+        wipeMemory(exports.memory);
+        throw new Error(STOPPED);
+      }
+      instances.set(load, exports);
+    }
+    return exports;
+  };
+
+  const run = ((job: Uint8Array): Promise<Uint8Array> => {
+    const gen = queue.generation;
+    const wipeJob = () => { if (job.byteLength) job.fill(0); };
+    return queue.enqueue(gen, async () => {
+      const load = moduleOf(job, loaders);
+      const x = await acquire(load, gen);
+      // Re-check after awaiting `acquire` (even a cached hit yields a microtask) so `answered` never runs on wiped memory.
+      if (gen !== queue.generation || (warm && instances.get(load) !== x)) {
+        if (!warm) wipeMemory(x.memory);
+        throw new Error(STOPPED);
+      }
       try { return answered(x, job); }
       catch (e) {
-        if (e instanceof WebAssembly.RuntimeError) { instances.delete(load); throw new Error(STOPPED); }
+        if (e instanceof WebAssembly.RuntimeError) {
+          if (instances.get(load) === x) instances.delete(load);
+          wipeMemory(x.memory);
+          throw new Error(STOPPED);
+        }
         throw e;
+      } finally {
+        if (!warm) wipeMemory(x.memory);
       }
-    } finally { job.fill(0); }
+    }, wipeJob).finally(wipeJob);
+  }) as WarmProve;
+
+  run.prewarm = (kind: ProverKind = "spends"): Promise<void> => {
+    const gen = queue.generation;
+    return queue.enqueue(gen, async () => {
+      await acquire(loaders[kind], gen);
+    });
   };
+
+  run.close = async (): Promise<void> => {
+    queue.invalidate(() => {
+      modules.clear();
+      for (const [k, x] of instances) {
+        instances.delete(k);
+        wipeMemory(x.memory);
+      }
+    });
+  };
+
+  return run;
 }
 
 /** Bytes from one of our own addresses. */
@@ -109,22 +228,149 @@ export async function fetched(url: string | URL): Promise<ArrayBuffer> {
   return r.arrayBuffer();
 }
 
+/** Transfer only the approved bytes. Transferring a view's whole buffer would
+ *  also send and detach adjacent data. A failed post still owns its copy and wipes it. */
+export function postJob(job: Uint8Array, send: (payload: Uint8Array<ArrayBuffer>) => void): void {
+  const whole = job.buffer instanceof ArrayBuffer && job.byteOffset === 0 && job.byteLength === job.buffer.byteLength;
+  const payload = whole ? job as Uint8Array<ArrayBuffer> : new Uint8Array(job);
+  if (!whole) job.fill(0);
+  try { send(payload); }
+  catch (e) {
+    if (payload.byteLength) payload.fill(0);
+    throw e;
+  }
+}
+
 /** What a worker of `inWorker` is sent. `stopped` names a channel: a thread of the prover that stops says so there, for whoever waits for it can say nothing. */
-export type ToProver = { job: Uint8Array; stopped: string };
+export type ToProver =
+  | { id?: number; job: Uint8Array; stopped: string }
+  | { id?: number; prewarm: ProverKind; stopped: string };
 
-/** A prover in a worker, so that a page stays alive. `make` starts one whose script is `serveProver(…)`. */
-export const inWorker = (make: () => Worker): Prove => job => new Promise((resolve, reject) => {
-  const worker = make(), stopped = crypto.randomUUID(), told = new BroadcastChannel(stopped), done = () => { worker.terminate(); told.close(); };
-  worker.onmessage = ({ data }: MessageEvent<{ proof?: Uint8Array; error?: string }>) => { done(); if (data.proof) resolve(data.proof); else reject(new Error(data.error)); };
-  worker.onerror = () => { done(); reject(new Error("The prover did not start.")); };
-  told.onmessage = () => { done(); reject(new Error(STOPPED)); };
-  // The buffer moves: none is left here.
-  worker.postMessage({ job, stopped } satisfies ToProver, [job.buffer as ArrayBuffer]);
-});
+/** What a worker of `serveProver` sends back. */
+export type FromProver = { id?: number; proof?: Uint8Array; ready?: true; error?: string; fatal?: boolean };
 
-/** What the worker of `inWorker` does. */
-export function serveProver(prove: (job: Uint8Array, stopped: string) => Promise<Uint8Array>): void {
+/** A persistent warm prover in a dedicated worker, so that a page stays alive and avoids cold WASM/thread startup on every click.
+ *  Serializes jobs, supports idle `prewarm()`, respawns only on fatal crash/`RuntimeError`, and terminates cleanly on `close()` (e.g. wallet lock). */
+export function inWorker(make: () => Worker): WarmProve {
+  let worker: Worker | undefined;
+  let told: BroadcastChannel | undefined;
+  let stoppedName = "";
+  let nextId = 0;
+  let active: { id: number; worker: Worker; resolve: (msg: FromProver) => void; reject: (e: Error) => void } | undefined;
+  const queue = makeQueue();
+
+  const resetWorker = (reason: string, expected?: Worker) => {
+    if (expected !== undefined && worker !== expected) return;
+    const w = worker, t = told, cur = active;
+    worker = undefined;
+    told = undefined;
+    stoppedName = "";
+    active = undefined;
+    w?.terminate();
+    t?.close();
+    cur?.reject(new Error(reason));
+  };
+
+  const ensureWorker = (): Worker => {
+    if (worker) return worker;
+    const w = make(), stopped = crypto.randomUUID(), channel = new BroadcastChannel(stopped);
+    worker = w;
+    stoppedName = stopped;
+    told = channel;
+    w.onmessage = ({ data }: MessageEvent<FromProver>) => {
+      if (worker !== w || !active || active.worker !== w || (data.id !== undefined && data.id !== active.id)) return;
+      const cur = active;
+      active = undefined;
+      cur.resolve(data);
+    };
+    w.onerror = () => resetWorker("The prover did not start.", w);
+    w.onmessageerror = () => resetWorker(STOPPED, w);
+    channel.onmessage = () => resetWorker(STOPPED, w);
+    return w;
+  };
+
+  const exchange = (gen: number, post: (w: Worker, id: number, stopped: string) => void, onAbort?: () => void): Promise<FromProver> =>
+    queue.enqueue(gen, async () => {
+      let w!: Worker;
+      const data = await new Promise<FromProver>((resolve, reject) => {
+        if (gen !== queue.generation) { reject(new Error(STOPPED)); return; }
+        w = ensureWorker();
+        const id = ++nextId;
+        active = { id, worker: w, resolve, reject };
+        try { post(w, id, stoppedName); }
+        catch (e) {
+          // Leave `active` intact until `resetWorker` rejects it so a synchronous `postMessage` failure never hangs.
+          resetWorker(e instanceof Error ? e.message : String(e), w);
+        }
+      });
+      // Handle fatal worker replies BEFORE `enqueue` releases `tail` so no queued job can post to the dead worker.
+      if (data.error !== undefined && (data.fatal || data.error === STOPPED)) {
+        resetWorker(data.error, w);
+      }
+      return data;
+    }, onAbort);
+
+  const run = ((job: Uint8Array): Promise<Uint8Array> => {
+    const gen = queue.generation;
+    const wipeJob = () => { if (job.byteLength) job.fill(0); };
+    return exchange(gen, (w, id, stopped) => {
+      postJob(job, payload => w.postMessage({ id, job: payload, stopped } satisfies ToProver, [payload.buffer]));
+    }, wipeJob).then(data => {
+      if (data.proof) return data.proof;
+      throw new Error(data.error ?? STOPPED);
+    }).finally(wipeJob);
+  }) as WarmProve;
+
+  run.prewarm = (kind: ProverKind = "spends"): Promise<void> => {
+    const gen = queue.generation;
+    return exchange(gen, (w, id, stopped) => {
+      w.postMessage({ id, prewarm: kind, stopped } satisfies ToProver);
+    }).then(data => {
+      if (data.error !== undefined) throw new Error(data.error);
+    });
+  };
+
+  run.close = async (): Promise<void> => {
+    queue.invalidate(() => resetWorker(STOPPED));
+  };
+
+  return run;
+}
+
+/** What the worker of `inWorker` does. Handles serialized proving and idle `prewarm` requests while remaining compatible with direct legacy `{ job, stopped }` callers. */
+export function serveProver(
+  prove: (job: Uint8Array, stopped: string) => Promise<Uint8Array>,
+  prewarm?: (kind: ProverKind, stopped: string) => Promise<void>,
+): void {
+  const post = (msg: FromProver, transfer?: Transferable[]) => {
+    const scope = self as unknown as { postMessage(value: unknown, transfer?: Transferable[]): void };
+    if (transfer && transfer.length) scope.postMessage(msg, transfer);
+    else scope.postMessage(msg);
+  };
+  let tail: Promise<void> = Promise.resolve();
   self.onmessage = ({ data }: MessageEvent<ToProver>) => {
-    prove(data.job, data.stopped).then(proof => self.postMessage({ proof }), e => self.postMessage({ error: e instanceof Error ? e.message : String(e) }));
+    const prev = tail;
+    let release!: () => void;
+    tail = new Promise<void>(r => { release = r; });
+    const tag = data.id !== undefined ? { id: data.id } : {};
+    void prev.then(async () => {
+      try {
+        if ("prewarm" in data) {
+          await prewarm?.(data.prewarm, data.stopped);
+          post({ ...tag, ready: true });
+          return;
+        }
+        const proof = await prove(data.job, data.stopped);
+        const own = proof.buffer instanceof ArrayBuffer && proof.byteOffset === 0 && proof.byteLength === proof.buffer.byteLength;
+        post({ ...tag, proof }, own ? [proof.buffer] : undefined);
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        const fatal = e instanceof WebAssembly.RuntimeError || error === STOPPED;
+        post({ ...tag, error, fatal });
+      } finally {
+        if ("job" in data && data.job.byteLength) data.job.fill(0);
+        release();
+      }
+    });
   };
 }

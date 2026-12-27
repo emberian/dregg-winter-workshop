@@ -3,10 +3,10 @@
 // spends and credentials from when the page is idle. After a proof it tells the page what the proof ran on, and nothing of what it was.
 import { openDirectory, proveRegistration, type WalletRequest } from "./lib/naming_client";
 import { serveClerk, type StartClerk } from "../wallet-ext/src/clerk-host";
-import { answered, type Exports, moduleOf } from "../wallet-ext/src/prover";
+import { answered, type Exports, moduleOf, type Prove } from "../wallet-ext/src/prover";
 import type { Proving, Ran } from "../webgpu-prover/plan";
 import { Desk } from "../wallet-ext/src/module";
-import { alone, compiled, prewarm, run, timed } from "../webgpu-prover/run";
+import { alone, closeWarmSessions, compiled, prewarm, run, timed } from "../webgpu-prover/run";
 import passkeyModule from "../../../panzk/docs/panzk_passkey.wasm?url";
 import { provers } from "./provers";
 
@@ -16,7 +16,7 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
   // The last contact witness of each scope. The page can stop a naming worker, and with it that worker's own floor, but not this map.
   const seen = new Map<string, string>();
   const tell = (m: Proving) => self.postMessage(m);
-  serveClerk(data, async job => {
+  const warmProve: Prove = Object.assign(async (job: Uint8Array) => {
     let ran: Ran | null = null;
     tell({ proving: true });
     try {
@@ -29,7 +29,12 @@ self.onmessage = ({ data }: MessageEvent<StartClerk>) => {
       ran = all.ran;
       return all.made;
     } finally { if (job.byteLength) job.fill(0); tell({ proving: false, ran }); }
-  }, passkeyModule, () => prewarm(provers.spends, { stopped: data.stopped }), async (wallet, value) => {
+  }, {
+    prewarm: (kind: "spends" | "credentials" | "names" | "pieces" = "spends") =>
+      prewarm(provers[kind], { stopped: data.stopped }).then(() => {}),
+    close: () => { closeWarmSessions(); },
+  });
+  serveClerk(data, warmProve, passkeyModule, () => prewarm(provers.spends, { stopped: data.stopped }), async (wallet, value) => {
     const { request, scope } = value as WalletRequest;
     if (request === null) {
       if (directory?.scope === scope) { directory.close(); directory = undefined; }

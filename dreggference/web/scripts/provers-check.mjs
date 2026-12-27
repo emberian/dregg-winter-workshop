@@ -40,7 +40,9 @@ const within = (p, jobs) => p.evaluate(async ([rounds, jobs]) => {
     ms: runs.map(r => Math.round(r.ms)), held: Math.round(Math.max(...runs.map(r => r.held))), digest: await digest(runs.at(-1).answer.blob), bytes: runs.at(-1).answer.blob.length, how: runs.at(-1).answer.how }; };
   const bytes = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16));
   const prove = inWorker(() => new Worker("/src/prover.worker.ts?worker_file&type=module", { type: "module" }));
-  for (const [name, job] of Object.entries(jobs)) await several(name, async () => ({ blob: await prove(bytes(job)) }));
+  try {
+    for (const [name, job] of Object.entries(jobs)) await several(name, async () => ({ blob: await prove(bytes(job)) }));
+  } finally { await prove.close(); }
   const hex = n => n.toString(16).padStart(2, "0").repeat(32), to = "00".repeat(16 + 1_568);
   for (const [kind, name] of ["agate", "bloom", "weave"].entries()) await several(`a piece, ${name}`, async () => {
     const a = await studio.run.prove({ prove: { request: { mint: { kind, secret: { seed: hex(9), palette: 3, detail: 5 }, shown: true, to, at: { instance: hex(5), level: 0 }, random: hex(1) } } } });

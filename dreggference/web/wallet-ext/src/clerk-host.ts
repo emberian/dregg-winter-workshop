@@ -47,8 +47,9 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
     switch (method) {
       case "ready": return;
       case "warmSpend":
-        if (!prepare) throw new Error("This prover has no warm session.");
-        await prepare(); return;
+        if (prepare) { await prepare(); return; }
+        if (prove.prewarm) { await prove.prewarm("spends"); return; }
+        throw new Error("This prover has no warm session.");
       case "enrollAuthority": return authority.enroll(arg as AuthorityRegistration);
       case "approveAuthority": return authority.approve(arg as Uint8Array, second as Uint8Array | Delegation);
       case "dcapiBegin": {
