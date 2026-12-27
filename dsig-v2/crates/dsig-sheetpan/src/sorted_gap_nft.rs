@@ -332,7 +332,7 @@ impl SortedGapTree {
     /// height `depth` on the right (`root' = hash_merkle_node(root, empty[depth])`).
     ///
     /// Preserves all live leaves `0..next_free_idx` and `TailEmpty` on `[next_free_idx, 2^(depth+1))`
-    /// (Lean `PanZk.Pool.GlobalNullifiers.growTree_preserves_honest`).
+    /// (Lean `PanZk.Pool.GlobalNullifiers.inv_grow`).
     pub fn grow(&mut self) -> Result<(), GapNftError> {
         if self.depth >= MAX_TREE_DEPTH {
             return Err(GapNftError::TreeFull);

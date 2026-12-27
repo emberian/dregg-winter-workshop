@@ -56,7 +56,7 @@ theorem Dispatched.enqueue_vault (r : Dispatched S g m opEnqueue)
   have hi : 1 < c := by have := (r.count b).1; omega
   cases r with
   | enqueue run =>
-    have text : Clean.enqueue = Stm.all (Clean.enqueue.list.take 6 ++ Clean.enqueue.list.drop 6) := by decide +kernel
+    have text : Clean.enqueue = Stm.all (Clean.enqueue.list.take 7 ++ Clean.enqueue.list.drop 7) := by decide +kernel
     rw [text] at run
     obtain ⟨u, front, -⟩ := Tail.cut _ _ run
     obtain ⟨v, w, kept, _, check⟩ := atoms_held t (by decide +kernel) b.flat front
