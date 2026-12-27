@@ -220,5 +220,122 @@ class TestInputs(unittest.TestCase):
             self.assertNotEqual(check.test_inputs(), new)
 
 
+
+class TestMutantsVerdict(unittest.TestCase):
+    def _minimal_state(self, head="abcdef123456"):
+        return ({
+            "head": head, "gates": {}, "lean": {}, "emit": {}, "sbf": {},
+            "locks": {}, "batches": [], "runs": {},
+        }, {}, 0.0, 100)
+
+    def test_missing_corrupt_and_permission_error_cost_one_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            missing = Path(d) / "mutants.json"
+            lines = I.mutants_lines(I.read_mutants(missing), tip="abcdef123456")
+            self.assertEqual(len(lines), 1)
+            self.assertIn("no run yet", lines[0])
+            missing.write_text("{not json")
+            bad = I.mutants_lines(I.read_mutants(missing), tip="abcdef123456")
+            self.assertEqual(len(bad), 1)
+            self.assertIn("could not read", bad[0])
+            # Unreadable / PermissionError (simulated via read_text raising PermissionError)
+            with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                perm = I.mutants_lines(I.read_mutants(missing), tip="abcdef123456")
+            self.assertEqual(len(perm), 1)
+            self.assertIn("could not read", perm[0])
+
+    def test_malformed_inner_fields_never_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "mutants.json"
+            p.write_text(json.dumps([
+                {
+                    "area": "wire", "commit": "111111111222", "at": True,
+                    "total_mutants": "3", "killed": None, "timeouts": "bad",
+                    "results": None,
+                },
+                {
+                    "area": "sbf", "commit": "222222222333", "at": 10_000,
+                    "total_mutants": 2, "killed": 0,
+                    "results": [
+                        "not-a-dict",
+                        {"id": 7, "sev": ["S0"], "status": "ALIVE", "path": "a\nb.rs", "line": 10, "fn": "f", "impact": "bad\nline"},
+                        {"id": "M2", "sev": ["S0"], "status": "ALIVE", "path": "c.rs", "line": 20, "fn": "g", "impact": "ok"},
+                    ],
+                },
+            ]))
+            lines = I.mutants_lines(I.read_mutants(p), tip="222222222333", now=10_600)
+            self.assertGreaterEqual(len(lines), 1)
+            for ln in lines:
+                self.assertNotIn("\n", ln)
+            # Even raw unnormalized malformed dict passed directly to mutants_lines cannot raise
+            direct = I.mutants_lines({
+                "summaries": [{"area": "x", "total_mutants": "bad", "results": [{"id": 1, "sev": ["S0"], "status": "ALIVE"}, {"id": "2", "sev": ["S0"], "status": "ALIVE"}]}],
+                "at": 10_000, "commit": "abc", "label": "x",
+            }, now=10_100)
+            self.assertGreaterEqual(len(direct), 1)
+
+    def test_infinity_count_and_huge_timestamp_never_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            p_inf = Path(d) / "inf.json"
+            p_inf.write_text('[{"area": "wire", "commit": "111111111", "at": 10000, "total_mutants": Infinity, "killed": Infinity, "results": []}]')
+            lines_inf = I.mutants_lines(I.read_mutants(p_inf), tip="111111111", now=10_100)
+            self.assertEqual(len(lines_inf), 1)
+            self.assertIn("0 of 0 killed", lines_inf[0])
+
+            p_huge = Path(d) / "huge.json"
+            p_huge.write_text('[{"area": "wire", "commit": "111111111", "at": ' + ("9" * 400) + ', "total_mutants": 1, "killed": 1, "results": []}]')
+            lines_huge = I.mutants_lines(I.read_mutants(p_huge), tip="111111111")
+            self.assertEqual(len(lines_huge), 1)
+            self.assertIn("1 of 1 killed", lines_huge[0])
+
+            p_fut = Path(d) / "future.json"
+            p_fut.write_text(json.dumps([{"area": "wire", "commit": "111111111", "at": 20_000, "total_mutants": 1, "killed": 1, "results": []}]))
+            lines_fut = I.mutants_lines(I.read_mutants(p_fut), tip="111111111", now=10_000)
+            self.assertEqual(len(lines_fut), 1)
+            self.assertIn("clock ahead", lines_fut[0])
+
+    def test_older_and_ms_timestamp_and_commit_from_newest_area(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "mutants.json"
+            # Milliseconds timestamp (> 1e11) from 72h ago must be treated as old, not "0m ago"
+            ms_ts = 1_700_000_000_000
+            p.write_text(json.dumps([
+                {"area": "newest", "commit": "aaaaaaaaa111", "at": ms_ts, "total_mutants": 2, "killed": 1, "results": [
+                    {"id": "M99", "sev": "S0", "status": "ALIVE", "path": "a.rs", "line": 10, "fn": "f", "impact": "bad"},
+                ]},
+                {"area": "older_listed_last", "commit": "bbbbbbbbb222", "at": ms_ts - 3_600_000, "total_mutants": 1, "killed": 1, "results": []},
+            ]))
+            info = I.read_mutants(p)
+            self.assertEqual(info["commit"], "aaaaaaaaa111")
+            lines = I.mutants_lines(info, tip="999999999000", now=1_700_000_000 + 72 * 3600)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("72h old", lines[0])
+            self.assertIn("aaaaaaaaa", lines[0])
+
+    def test_fresh_file_caps_living_list_and_render_default_omits_mutants(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "mutants.json"
+            results = [
+                {"id": f"M{i:02d}", "sev": "S2" if i < 12 else "S0", "status": "ALIVE", "path": "b.rs", "line": i, "fn": "g", "impact": f"imp {i}"}
+                for i in range(13)
+            ]
+            p.write_text(json.dumps([{
+                "area": "sbf", "commit": "123456789abc", "at": int(I.time.time()) - 600,
+                "total_mutants": 14, "killed": 1, "results": results,
+            }]))
+            info = I.read_mutants(p)
+            lines = I.mutants_lines(info, tip="abcdef123456", now=info["at"] + 600)
+            self.assertEqual(len(lines), 1 + I.MUTANTS_MAX_LINES + 1)
+            self.assertIn("(not main's tip)", lines[0])
+            self.assertIn("ALIVE [S0] M12", lines[1])
+            self.assertIn("and 3 more living mutants", lines[-1])
+            # Verify render(states) omits mutants by default (build boxes), while render(states, mutants=info) includes them (Mac)
+            states = {"hbox": self._minimal_state("abcdef123456")}
+            with patch.object(I, "cannot_run", return_value=[]):
+                v_box, _ = I.render(states)
+                v_mac, _ = I.render(states, mutants=info)
+            self.assertNotIn("Mutants (", v_box)
+            self.assertIn("Mutants (123456789", v_mac)
+
 if __name__ == "__main__":
     unittest.main()

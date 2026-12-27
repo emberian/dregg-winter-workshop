@@ -3017,7 +3017,176 @@ def findings_line(got):
     return [f"Findings of the statement audit that are listed and not repaired: {', '.join(f'{got[w]} {what}' for w, what in said if got.get(w))} (scripts/lean_known_findings)."] if got else []
 
 
-def render(states):
+MUTANTS_STALE_S = 48 * 3600
+MUTANTS_MAX_LINES = 10
+
+
+def _mut_int(val):
+    if isinstance(val, bool):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _mut_ts(val):
+    """Parse a Unix timestamp in seconds (accepting milliseconds > 1e11); return None if invalid."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        v = float(val)
+    except OverflowError:
+        return None
+    if v != v or v in (float("inf"), float("-inf")) or v <= 0:
+        return None
+    return v / 1000.0 if v > 1e11 else v
+
+
+def _mut_clean(val, limit=160):
+    s = " ".join(str(val if val is not None else "").split())
+    return s[:limit]
+
+
+def read_mutants(path=None):
+    """Read the Mac-side mutant sweep summary if present. Never raises or shells out."""
+    p = Path(path) if path is not None else (ST / "mutants.json")
+    label = "~/.dww-xbus/integrator/mutants.json" if path is None else str(p)
+    try:
+        text = p.read_text()
+        mtime = p.stat().st_mtime
+    except FileNotFoundError:
+        return {"missing": True, "label": label}
+    except Exception:
+        return {"error": True, "label": label}
+    try:
+        return _parse_mutants(json.loads(text), mtime, label)
+    except Exception:
+        return {"error": True, "label": label}
+
+
+def _parse_mutants(raw, mtime, label):
+    if isinstance(raw, list):
+        raw_areas = raw
+    elif isinstance(raw, dict):
+        raw_areas = raw.get("areas", [raw])
+    else:
+        return {"error": True, "label": label}
+    if not isinstance(raw_areas, list) or not all(isinstance(s, dict) for s in raw_areas):
+        return {"error": True, "label": label}
+    top_at = _mut_ts(raw.get("at")) if isinstance(raw, dict) else None
+    top_commit = _mut_clean(raw.get("commit", ""), 64) if isinstance(raw, dict) else ""
+    best_at, best_commit = None, ""
+    summaries = []
+    for s in raw_areas:
+        s_at = _mut_ts(s.get("at"))
+        s_commit = _mut_clean(s.get("commit", ""), 64)
+        if s_at is not None and (best_at is None or s_at >= best_at):
+            best_at = s_at
+            best_commit = s_commit
+        raw_res = s.get("results")
+        res = []
+        if isinstance(raw_res, list):
+            for r in raw_res:
+                if not isinstance(r, dict):
+                    continue
+                res.append({
+                    "id": _mut_clean(r.get("id", "?"), 32) or "?",
+                    "sev": _mut_clean(r.get("sev", "?"), 16) or "?",
+                    "status": _mut_clean(r.get("status", ""), 32),
+                    "path": _mut_clean(r.get("path", "?"), 120) or "?",
+                    "line": _mut_clean(r.get("line", "?"), 16) or "?",
+                    "fn": _mut_clean(r.get("fn", "?"), 64) or "?",
+                    "impact": _mut_clean(r.get("impact", ""), 160),
+                })
+        entry = {
+            "area": _mut_clean(s.get("area", "?"), 32) or "?",
+            "total_mutants": _mut_int(s.get("total_mutants", 0)),
+            "killed": _mut_int(s.get("killed", 0)),
+            "timeouts": _mut_int(s.get("timeouts", 0)),
+            "crashed": _mut_int(s.get("crashed", 0)),
+            "stale": _mut_int(s.get("stale", 0)),
+            "compile_errors": _mut_int(s.get("compile_errors", 0)),
+            "no_gate": _mut_int(s.get("no_gate", 0)),
+            "results": res,
+        }
+        if "error" in s and s["error"]:
+            entry["error"] = _mut_clean(s["error"], 160)
+        summaries.append(entry)
+    at = best_at if best_at is not None else (top_at if top_at is not None else mtime)
+    commit = best_commit or top_commit
+    return {"summaries": summaries, "at": at, "commit": commit, "label": label}
+
+
+def mutants_lines(info, tip="", now=None):
+    """Render concise mutant-sweep verdict lines for the Mac side only.
+
+    A missing, unreadable, malformed, or stale (>48h) file costs the verdict exactly one line.
+    Never raises, so it cannot interfere with verdict.txt writes.
+    """
+    if info is None:
+        return []
+    label = _mut_clean(info.get("label") or "~/.dww-xbus/integrator/mutants.json", 160) if isinstance(info, dict) else "~/.dww-xbus/integrator/mutants.json"
+    try:
+        if not isinstance(info, dict):
+            return [f"Mutants: malformed report ({label})."]
+        if info.get("missing"):
+            return [f"Mutants: no run yet ({label})."]
+        if info.get("error"):
+            return [f"Mutants: could not read {label}."]
+        summaries = info.get("summaries") or []
+        if not isinstance(summaries, list) or not summaries:
+            return [f"Mutants: empty report ({label})."]
+        now_t = time.time() if now is None else float(now)
+        at_v = _mut_ts(info.get("at"))
+        age_s = max(0.0, now_t - (at_v if at_v is not None else now_t))
+        total = sum(_mut_int(s.get("total_mutants", 0)) for s in summaries if isinstance(s, dict))
+        killed = sum(_mut_int(s.get("killed", 0)) for s in summaries if isinstance(s, dict))
+        alive_items = [
+            r for s in summaries if isinstance(s, dict)
+            for r in (s.get("results") if isinstance(s.get("results"), list) else ())
+            if isinstance(r, dict) and r.get("status") == "ALIVE"
+        ]
+        commit = _mut_clean(info.get("commit", ""), 64)
+        at_s = f" at {commit[:9]}" if commit else ""
+        if age_s > MUTANTS_STALE_S:
+            hours = round(age_s / 3600)
+            return [f"Mutants: last run{at_s} is {hours}h old ({killed} of {total} killed, {len(alive_items)} alive; {label})."]
+        if at_v is not None and at_v > now_t + 300:
+            age_tag = "clock ahead"
+        else:
+            age_tag = f"{round(age_s / 60)}m ago" if age_s < 3600 else f"{round(age_s / 3600)}h ago"
+        drift = " (not main's tip)" if commit and tip and commit[:9] != tip[:9] else ""
+        areas_s = ", ".join(f"{_mut_clean(s.get('area', '?'), 32)} {_mut_int(s.get('killed', 0))}/{_mut_int(s.get('total_mutants', 0))}" for s in summaries if isinstance(s, dict))
+        extras = []
+        for key, name in (("timeouts", "timed out"), ("crashed", "crashed"), ("stale", "stale"), ("compile_errors", "compile errors"), ("no_gate", "no-gate")):
+            n = sum(_mut_int(s.get(key, 0)) for s in summaries if isinstance(s, dict))
+            if n:
+                extras.append(f"{n} {name}")
+        errs = [s for s in summaries if isinstance(s, dict) and s.get("error")]
+        if errs:
+            extras.append(f"{len(errs)} area errors")
+        extra_s = (", " + ", ".join(extras)) if extras else ""
+        lines = [f"Mutants ({commit[:9] + ', ' if commit else ''}{age_tag}{drift}): {killed} of {total} killed, {len(alive_items)} alive{extra_s} ({areas_s})."]
+        sev_rank = {"S0": 0, "S1": 1, "S2": 2, "S3": 3, "S4": 4}
+        ordered = sorted(
+            alive_items,
+            key=lambda x: (sev_rank.get(_mut_clean(x.get("sev", "S9"), 16), 9), _mut_clean(x.get("id", ""), 32)),
+        )
+        for r in ordered[:MUTANTS_MAX_LINES]:
+            lines.append(
+                f"  ALIVE [{_mut_clean(r.get('sev', '?'), 16)}] {_mut_clean(r.get('id', '?'), 32)} "
+                f"{_mut_clean(r.get('path', '?'), 120)}:{_mut_clean(r.get('line', '?'), 16)} "
+                f"({_mut_clean(r.get('fn', '?'), 64)}): {_mut_clean(r.get('impact', ''), 160)}"
+            )
+        if len(ordered) > MUTANTS_MAX_LINES:
+            lines.append(f"  ... and {len(ordered) - MUTANTS_MAX_LINES} more living mutants in {label}")
+        return lines
+    except Exception:
+        return [f"Mutants: malformed report ({label})."]
+
+
+def render(states, mutants=None):
     """The verdict of one machine's state or of both: {machine: (state, what its threads do, load, free GB)}."""
     o, g, lean, emit_, sbf_, locks, emits = [], {}, {}, {}, {}, {}, "hbox"
     heads = [st["head"] for st, *_ in states.values() if st.get("head")]
@@ -3056,6 +3225,7 @@ def render(states):
              + f"; {cnt.get('green', 0) - len(ages)} are green so far in part on older ones, until the emission of a commit they ran at is here.")
     o += census_lines(next((st["census"] for st, *_ in states.values() if st.get("census")), None))
     o += findings_line(next((st["findings"] for st, *_ in states.values() if st.get("findings")), None))
+    o += mutants_lines(mutants, tip)
     o += [f"Cannot run anywhere of ours, so unproved: {' '.join(x[1:-1])} ({x[0]}): {x[-1]}" for x in (cannot_run(tip) if tip else [])]
     unbuilt = sorted({p for st, *_ in states.values() for p in st.get("unbuilt", [])})
     if unbuilt:
@@ -3524,7 +3694,7 @@ def mac():
             if THE_LIGHT in states:                     # gates that needed more memory than a light run may have
                 for h in set(ROOTS) - {THE_LIGHT}:
                     ssh(h, f"cat > {ROOTS[h]}/loop/extra.json", json.dumps(states[THE_LIGHT][0]["elsewhere"]))
-            for name, text in zip(("verdict.txt", "verdict-detail.txt"), render(states)):
+            for name, text in zip(("verdict.txt", "verdict-detail.txt"), render(states, mutants=read_mutants())):
                 (ST / f"{name}.new").write_text(text)
                 (ST / f"{name}.new").replace(ST / name)
             b = next((b for b in reversed(states.get(THE_LIGHT, ({"batches": []},))[0]["batches"]) if not b.get("wide")), None)
