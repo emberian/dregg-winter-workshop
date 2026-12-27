@@ -33,7 +33,7 @@ pub(crate) struct RoleKeys {
     pub master: Option<String>,
     /// Its secret of the one-time keys that sign settlements for a custody vault. What they signed is beside it.
     pub step: Option<String>,
-    /// Beside the secret key: the sequencer's faucet, on a network that has one, and a member's share of the flow key.
+    /// Beside the secret key: the faucet's, which every producer has on a network that has one, and a member's share of the flow key.
     pub beside: Option<String>,
 }
 
@@ -42,9 +42,9 @@ impl RoleKeys {
         let named = |s: String| Some(s);
         let none = RoleKeys { secret: None, payer: None, master: None, step: None, beside: None };
         match role {
-            // A producer beside the first pays for its transactions itself.
+            // A producer beside the first pays for its transactions itself. It has the faucet's key too, so that newcomers have private notes while the first is away.
             RoleKind::Sequencer if index > 0 => {
-                RoleKeys { secret: named(format!("producer-{index}.key")), payer: named(format!("producer-{index}.key")), ..none }
+                RoleKeys { secret: named(format!("producer-{index}.key")), payer: named(format!("producer-{index}.key")), beside: named("faucet.key".into()), ..none }
             }
             RoleKind::Sequencer => {
                 RoleKeys { secret: named("operator.key".into()), payer: named("payer.key".into()), beside: named("faucet.key,house.key".into()), ..none }
@@ -1137,6 +1137,10 @@ mod tests {
             let c = h.config(name);
             assert!(c.secret_key_file.as_ref().unwrap().starts_with(h.at(name).join(OWN)) && c.secret_key_file.as_ref().unwrap().exists() && c.payer_key_file.as_ref().unwrap().exists());
             assert!(crate::slots::load(&network, &c.network_manifest.with_file_name("slot-keys")).unwrap().is_some() == network.slot_keys.is_some());
+            // Whichever of them is up hands out private notes. What the house trades with stays with the first.
+            let faucet = crate::config::load_ed25519_signing_key(h.at(name).join(OWN).join("faucet.key")).unwrap();
+            assert_eq!(hex::encode(faucet.verifying_key().to_bytes()), network.faucet_pubkey_hex);
+            assert_eq!(h.at(name).join(OWN).join("house.key").exists(), name == "sequencer");
         }
         let tickets = crate::tickets::Tickets::of(&network).unwrap().expect("tickets");
         let handoff = network.handoff().unwrap();
