@@ -31,7 +31,7 @@ Nothing in the certificate mentions $N$, so one table serves all sufficiently la
 For ground programs every premise is a number, and the checker reads its rank in one step. Here premises are facts that have to be found, and the instances of condition~(a) are
 the results of joins. A hash table finds a fact in constant expected time but gives no such bound in the worst case. The table is sorted, so binary search does. In the lexicographic order, moreover, the facts of one relation that agree in their first arguments are adjacent.
 
-To join the premises of a clause with $A$, take the first premise, find by two binary searches the contiguous range of rows that match its relation and those leading arguments that are already known. Test the other arguments on each row of the range, and continue from each match with the next premise. This handles any number of premises, cyclic
+To join the positive premises of a clause with $A$, take the first one, find by two binary searches the contiguous range of rows that match its relation and those leading arguments that are already known. Test the other arguments on each row of the range, and continue from each match with the next positive premise. This handles any number of them, cyclic
 joins included. Each resulting instance is translated to row numbers by one search for its head and one for each premise. A negated premise that is not found is then left out, as condition~(b) says, and the ground scan of Section~\ref{sec:wfs} finishes the check.
 
 \begin{thm}[loglinear bound]\label{thm:loglinear}
@@ -41,7 +41,7 @@ negated, where every occurrence counts, also of a negated premise outside $A$. N
 comparisons and visits, for every input, accepted or not.
 \end{thm}
 
-A negated premise outside $A$ counts because only a search shows that it is absent. In the example $c = 1$, $J = 8$ and $m = L = 16$, and two of the 16 premises are the absent $\neg\rel{win}(f)$. An input that fails those tests, or whose table is not sorted, is refused before any join.
+A negated premise outside $A$ counts because only a search shows that it is absent. In the example $c = 1$, $J = 8$ and $m = L = 16$, and two of the 16 premises are the absent $\neg\rel{win}(f)$. An input that fails those tests, or whose table is not sorted, is refused before any join, and the bound then holds with $J = m = L = 0$.
 
 Variables thus add a logarithmic factor to the linear check of ground rules, and the inspected rows to its size. The number $J$ depends on the order of the premises, and it can exceed the number of results when a partial match has no continuation.
 
