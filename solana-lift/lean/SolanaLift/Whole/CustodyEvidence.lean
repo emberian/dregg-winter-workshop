@@ -69,6 +69,30 @@ theorem reads_of_runs {w : Wiring} {e r : Nat} {decode : (Nat → Nat) → Trace
   exact ⟨runs_holds w _ (runs m hm ok), loc m hm ok, (rows m hm ok).toGates,
     covered_of_member (List.mem_map.mpr ⟨m, hm, rfl⟩), links m hm ok⟩
 
+/-- Reduce the accepted custody statement on the actual candidate tables.
+The two counted alternatives remain separate. In the settlement case the
+same query set covers the ledger and every candidate trace. -/
+theorem reduce_of_runs {stmt : List Nat} {w : Wiring} {e r : Nat} {decode : (Nat → Nat) → Trace}
+    (room : CustodyRoom R custodyBookWords)
+    (h : LastProofSteps.Whole R.progs R.circuit R.hashing stmt S)
+    (site : CustodyOpening.Installed x R)
+    (bound : ms.length ≤ CustodyOpening.row.shape.listBound)
+    (honest : ∀ m ∈ ms, m.Honest CustodyOpening.row.shape [x.reduced S] none
+      (TransparentOpeningVerifier.finalEvalM TransparentOpeningTwRegShape.custodyShape.final) (x.weight S))
+    (cover : ∀ η α, ∃ fs, (∀ f ∈ fs, f ∈ ms.map Dsig.Spine.BinPcsMember.trueFinal) ∧
+      Dsig.Spine.CWYZ26_AffineBaseFoldSound bin192 CustodyOpening.row.shape (x.paths S η α) fs False)
+    (place : Placed R S w e r)
+    (runs : ∀ m ∈ ms, x.AllTrue S m → ∀ it ∈ w.plan, ∀ u ∈ w.runs it.kind,
+      u.HoldsB (HiddenStatement.tableBits (packed x m)))
+    (loc : ∀ m ∈ ms, x.AllTrue S m → AtWords (decode (packed x m)) (packed x m) e r)
+    (rows : ∀ m ∈ ms, x.AllTrue S m → Rows R S (decode (packed x m)))
+    (links : ∀ m ∈ ms, x.AllTrue S m → (decode (packed x m)).LinksOk custodyBook) :
+    SettledBy HiddenSponge.turbo (withTraces Q (ms.map fun m => decode (packed x m)))
+      (keccakPerm 12) (dgIn stmt 4) (dgIn stmt 0) (frameOf stmt) ∨
+    x.OpeningSmall S ms ∨ ∃ m ∈ ms, x.BatchSmall S m :=
+  reduce room h site (x.listEvidence_of_cover bound honest cover)
+    (reads_of_runs place runs loc rows links)
+
 end CustodyExtraction
 
 variable {H : Comp} {π : Permutation} {p : Plan} {I state : Bytes} {base : UInt64}
@@ -120,6 +144,7 @@ theorem settled_actions (a : CleanAssumes d) (hr : r ∈ d.setup.runs) (req : Se
   exact ((((batch.resolve_left luck).resolve_left intact).resolve_left realized).resolve_left binding).resolve_left prefixOk
 
 #assert_std_axioms CustodyOpening.Site.listEvidence_of_cover CustodyExtraction.covered_of_member
-  CustodyExtraction.reads_of_runs MultiEvidence.groundless_of_unrealized paidAt_of_verified settled_actions
+  CustodyExtraction.reads_of_runs CustodyExtraction.reduce_of_runs
+  MultiEvidence.groundless_of_unrealized paidAt_of_verified settled_actions
 
 end SolanaLift.SolanaSquared.Whole
