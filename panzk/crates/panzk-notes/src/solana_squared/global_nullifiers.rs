@@ -1622,4 +1622,66 @@ mod tests {
         // 4. Forged pre-state witness (stale root) is deterministically refused.
         assert_eq!(GlobalBatchRebaser::rebase_batch(&v_stateless, &pre_spends[..1]), Err(Refusal::Insert));
     }
+
+    const WHOLE: GapLeaf = GapLeaf { lo: KEY_MIN, hi: KEY_MAX };
+
+    /// The root of a tree with these leaves, and the witness that splits the gap at `slot` for `x` and appends at `next`, which says of every root
+    /// what its own paths come to. `beside` is xored into the first sibling of the appended leaf.
+    fn split(leaves: &[(u64, GapLeaf)], slot: u64, next: u64, x: Digest50, beside: u8) -> (Digest50, BatchInsertWitness) {
+        let (depth, zeros) = (START_DEPTH, zero_table());
+        let with = |t: Option<Arc<MerkleNode>>, at: u64, l: GapLeaf| Some(merkle_set(t.as_ref(), depth, at, l.hash(), &*zeros));
+        let tree = leaves.iter().fold(None, |t, (at, l)| with(t, *at, *l));
+        let root = merkle_hash_opt(tree.as_ref(), depth, &*zeros);
+        let pre = leaves.iter().find(|l| l.0 == slot).unwrap().1;
+        let (head, tail) = (GapLeaf { lo: pre.lo, hi: x }, GapLeaf { lo: x, hi: pre.hi });
+        let cut_tree = with(tree.clone(), slot, head);
+        let cut = merkle_hash_opt(cut_tree.as_ref(), depth, &*zeros);
+        let mut siblings = merkle_path(cut_tree.as_ref(), depth, next, &*zeros);
+        siblings[0][0] ^= beside;
+        let post_root = merkle_root_from_path(tail.hash(), next, &siblings);
+        let updates = vec![
+            SlotUpdateWitness { idx: slot, old_leaf: pre, new_leaf: head, siblings: merkle_path(tree.as_ref(), depth, slot, &*zeros), old_root: root, new_root: cut },
+            SlotUpdateWitness { idx: next, old_leaf: GapLeaf::EMPTY, new_leaf: tail, siblings, old_root: cut, new_root: post_root },
+        ];
+        let statement = BatchInsertStatement {
+            depth,
+            pre_state_digest: nft_state_digest(&root, next),
+            post_state_digest: nft_state_digest(&post_root, next + 1),
+            nullifiers: vec![x],
+        };
+        let runs = vec![GapRun { slot, pre_leaf: pre, nullifiers: vec![x] }];
+        (root, BatchInsertWitness { statement, pre_root: root, post_root, pre_next_free_idx: next, post_next_free_idx: next + 1, runs, updates })
+    }
+
+    #[test]
+    fn an_insertion_splits_a_live_gap_and_appends_at_an_empty_leaf() {
+        let x = global_nullifier(&nk(9_999));
+        let takes = |leaves: &[(u64, GapLeaf)], slot, next, beside| {
+            let (root, w) = split(leaves, slot, next, x, beside);
+            verify_single_insert(START_DEPTH, &root, next, &x, &w)
+        };
+        // What the archive makes is this witness.
+        let mut a = GlobalArchive::new();
+        assert_eq!(a.insert(&nk(9_999)).unwrap().insert, split(&[(0, WHOLE)], 0, 1, x, 0).1);
+        assert_eq!(takes(&[(0, WHOLE)], 0, 1, 0), Some((a.root(), 2)));
+        // A gap at a slot that was not given out yet.
+        assert!(takes(&[(2, WHOLE)], 2, 3, 0).is_some());
+        assert_eq!(takes(&[(2, WHOLE)], 2, 1, 0), None);
+        // The leaf after the last is taken, or the path to it is another tree's: the new root would be whatever the witness says.
+        assert_eq!(takes(&[(0, WHOLE), (1, WHOLE)], 0, 1, 0), None);
+        assert_eq!(takes(&[(0, WHOLE)], 0, 1, 1), None);
+    }
+
+    #[test]
+    fn a_frozen_opening_is_of_a_slot_that_was_given_out() {
+        let zeros = zero_table();
+        let tree = merkle_set(None, START_DEPTH, 1, WHOLE.hash(), &*zeros);
+        let o = Opening { idx: 1, leaf: WHOLE, siblings: merkle_path(Some(&tree), START_DEPTH, 1, &*zeros) };
+        let root = merkle_hash_opt(Some(&tree), START_DEPTH, &*zeros);
+        let under = |next: u64| {
+            let v = GlobalVerifier::from_bytes(&[&(START_DEPTH as u64).to_le_bytes()[..], &root, &next.to_le_bytes()].concat()).unwrap();
+            v.accept_opened(&nk(9_999), &o)
+        };
+        assert_eq!((under(2), under(1)), (Ok(()), Err(Refusal::Opening)));
+    }
 }
