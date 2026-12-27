@@ -1328,7 +1328,9 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     let l1_cons = json!({ "shieldedConsolidate": { "of": l1_of, "asset": "0" } });
     assert!(review(&l1_cons)["refused"].as_str().unwrap().contains("does not support 8-to-1 consolidation"));
     let l1_frag = json!({ "shieldedExit": { "of": l1_of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
-    assert!(review(&l1_frag)["refused"].as_str().unwrap().contains("merge notes two at a time first, or send it in parts, two notes at a time"));
+    let l1_frag_refused = review(&l1_frag)["refused"].as_str().unwrap().to_string();
+    assert!(l1_frag_refused.contains("merge notes first"), "{l1_frag_refused}");
+    assert!(!l1_frag_refused.contains("in parts") && !l1_frag_refused.contains("two at a time"), "{l1_frag_refused}");
     assert!(review(&json!({ "shieldedRenew": { "of": l1_of } }))["refused"].as_str().unwrap().contains("nullifier or an asset"));
     assert!(review(&json!({ "shieldedRenew": { "of": l1_of, "secondNullifier": hex(&[1; 32]) } }))["refused"].as_str().unwrap().contains("requires nullifier"));
 
@@ -1369,6 +1371,44 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     let full_exit = json!({ "shieldedExit": { "of": cur, "to": hex(&[0xab; 32]), "lamports": "399995000", "fee": "5000" } });
     let er = review(&full_exit);
     assert_eq!(er["refused"], Value::Null, "{er}");
+
+    // 4. Open-order avoidance + free-note fragmentation: notes [5 (in avoid), 3, 1, 1] SOL with a 4.5 SOL
+    //    spend must NOT steal the 5 SOL avoided note; it reports "merge notes first" so the wallet merges
+    //    free 1 + 1 -> 2 SOL, then spends (3, 2) SOL leaving the 5 SOL open-order note untouched!
+    let mut av_records = Vec::new();
+    let mut av_leaves = vec![json!(hex(&[3; 32]))];
+    for (i, amt) in [5_000_000_000u64, 3_000_000_000, 1_000_000_000, 1_000_000_000].into_iter().enumerate() {
+        let addr = ask1("address", json!({ "nonce": (40 + i).to_string() })).unwrap()["address"].clone();
+        let rec = ask1("pay", json!({ "address": addr, "note": { "asset": "0", "amount": amt.to_string() }, "random": hex(&[90 + i as u8; 32]) })).unwrap();
+        av_leaves.push(rec["commitment"].clone());
+        av_records.push(rec);
+    }
+    let mut av_of = shielded();
+    av_of["exit"]["legs"] = json!(true);
+    av_of["leaves"] = Value::Array(av_leaves);
+    av_of["records"] = Value::Array(av_records);
+    // Obtain the 5 SOL note's nullifier by reviewing/signing a 4.8 SOL exit (which uniquely picks the 5 SOL note).
+    let probe_req = json!({ "shieldedExit": { "of": av_of, "to": hex(&[0xcd; 32]), "lamports": "4799995000", "fee": "5000" } });
+    let nf_5 = sign(&probe_req, &review(&probe_req)["shown"]).unwrap()["nullifier"].as_str().unwrap().to_string();
+    drop(take_job());
+    let avoid_exit = json!({ "shieldedExit": { "of": av_of, "to": hex(&[0xcd; 32]), "lamports": "4499995000", "fee": "5000", "avoid": [nf_5] } });
+    let avoid_refused = review(&avoid_exit)["refused"].as_str().unwrap().to_string();
+    assert!(avoid_refused.contains("merge notes first"), "expected free-note fragmentation instead of stealing avoided 5 SOL note: {avoid_refused}");
+    // Merging 2 smallest free notes (avoiding nf_5) combines 1 + 1 -> 2 SOL, then 4.5 SOL succeeds using 3 + 2!
+    let av_merge_req = json!({ "shieldedRenew": { "of": av_of, "asset": "0", "avoid": [nf_5] } });
+    let av_mr = review(&av_merge_req);
+    assert_eq!(av_mr["refused"], Value::Null, "{av_mr}");
+    assert!(text_of(&av_mr).contains("2 notes into 2 SOL"), "{}", text_of(&av_mr));
+    let av_ms = sign(&av_merge_req, &av_mr["shown"]).unwrap();
+    let av_job = take_job().expect("avoid 2-in renew job");
+    let av_proved = Spend::from_bytes(&solana2_prover::prove(&av_job).unwrap()).unwrap();
+    av_of["leaves"].as_array_mut().unwrap().extend(av_proved.made.iter().map(|cm| json!(hex(cm))));
+    av_of["records"].as_array_mut().unwrap().push(av_ms["change"].clone());
+    av_of["spent"].as_array_mut().unwrap().extend([av_ms["nullifier"].clone(), av_ms["secondNullifier"].clone()]);
+    let avoid_exit_after = json!({ "shieldedExit": { "of": av_of, "to": hex(&[0xcd; 32]), "lamports": "4499995000", "fee": "5000", "avoid": [nf_5] } });
+    let after_r = review(&avoid_exit_after);
+    assert_eq!(after_r["refused"], Value::Null, "{after_r}");
+    assert!(text_of(&after_r).contains("two notes of"), "expected (3, 2) pair without touching avoided 5 SOL note: {}", text_of(&after_r));
 }
 
 #[test]

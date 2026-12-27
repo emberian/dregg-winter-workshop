@@ -260,6 +260,8 @@ record! {
         to: Hex<32>,
         lamports: Num,
         fee: Num,
+        /// Nullifiers of notes tied to pending offers; avoided when free notes cover the exit.
+        avoid: Option<Vec<Hex<32>>>,
         /// With it what is left of the note stays clean at the venue.
         gate: Option<Gate>,
     }
@@ -655,8 +657,57 @@ impl Shielded {
             .cloned()
             .collect();
         let is_avoid = |m: &Mine| avoid.iter().any(|n| n.0 == m.nullifier);
+        let free: Vec<Mine> = eligible.iter().filter(|m| !is_avoid(m)).cloned().collect();
+        let find_pair = |pool: &[Mine]| -> Option<Pick> {
+            let mut best: Option<((usize, u64, u32, u32), usize, usize)> = None;
+            for i in 0..pool.len() {
+                for j in (i + 1)..pool.len() {
+                    if pool[i].at == pool[j].at {
+                        continue;
+                    }
+                    let Some(sum) = pool[i].owned.note.amount.checked_add(pool[j].owned.note.amount) else { continue };
+                    if sum < amount {
+                        continue;
+                    }
+                    let avoid_cnt = usize::from(is_avoid(&pool[i])) + usize::from(is_avoid(&pool[j]));
+                    let key = (avoid_cnt, sum, pool[i].at.min(pool[j].at), pool[i].at.max(pool[j].at));
+                    if best.as_ref().is_none_or(|b| key < b.0) {
+                        best = Some((key, i, j));
+                    }
+                }
+            }
+            best.map(|(_, i, j)| Pick { first: pool[i].clone(), second: Some(pool[j].clone()) })
+        };
+        let fragmented = |count: usize, sum: u128| -> String {
+            let held = u64::try_from(sum).unwrap_or(u64::MAX);
+            format!(
+                "your wallet holds {} across {} unspent notes, but no 1 or 2 notes cover {}; {}",
+                of_asset(asset, held),
+                count,
+                of_asset(asset, amount),
+                if self.key().on_l1() {
+                    "merge notes first"
+                } else {
+                    "consolidate up to 8 notes first"
+                },
+            )
+        };
 
-        // 1. Prefer the least single note that covers `amount` (100% identical to 1-input selection).
+        // 1. Prefer 1 or 2 free notes (not tied to an open order). If 3+ free notes cover `amount`
+        //    but no 1 or 2 do, report fragmentation so the wallet merges free notes rather than
+        //    reusing an open-order note.
+        if let Some(single) = free.iter().filter(|m| m.owned.note.amount >= amount).min_by_key(|m| (m.owned.note.amount, m.at)).cloned() {
+            return Ok(Pick { first: single, second: None });
+        }
+        if let Some(pair) = find_pair(&free) {
+            return Ok(pair);
+        }
+        let free_sum: u128 = free.iter().map(|m| u128::from(m.owned.note.amount)).sum();
+        if free_sum >= u128::from(amount) {
+            return Err(fragmented(free.len(), free_sum));
+        }
+
+        // 2. Only when free notes cannot cover `amount`, consider all eligible notes (including `avoid`).
         if let Some(single) = eligible
             .iter()
             .filter(|m| m.owned.note.amount >= amount)
@@ -665,44 +716,14 @@ impl Shielded {
         {
             return Ok(Pick { first: single, second: None });
         }
-
-        // 2. Otherwise select the minimal-sum pair of distinct notes covering `amount` (`in_notes[0]` + `in_notes[1]`).
-        let mut best_pair: Option<((usize, u64, u32, u32), usize, usize)> = None;
-        for i in 0..eligible.len() {
-            for j in (i + 1)..eligible.len() {
-                if eligible[i].at == eligible[j].at {
-                    continue;
-                }
-                let Some(sum) = eligible[i].owned.note.amount.checked_add(eligible[j].owned.note.amount) else { continue };
-                if sum < amount {
-                    continue;
-                }
-                let avoid_cnt = usize::from(is_avoid(&eligible[i])) + usize::from(is_avoid(&eligible[j]));
-                let key = (avoid_cnt, sum, eligible[i].at.min(eligible[j].at), eligible[i].at.max(eligible[j].at));
-                if best_pair.as_ref().is_none_or(|b| key < b.0) {
-                    best_pair = Some((key, i, j));
-                }
-            }
-        }
-        if let Some((_, i, j)) = best_pair {
-            return Ok(Pick { first: eligible[i].clone(), second: Some(eligible[j].clone()) });
+        if let Some(pair) = find_pair(&eligible) {
+            return Ok(pair);
         }
 
-        // 3. Diagnose fragmentation (3+ notes sum to >= amount) vs clean-set filtering vs insufficient balance.
+        // 3. Diagnose fragmentation (3+ eligible notes sum to >= amount) vs clean-set filtering vs insufficient balance.
         let eligible_sum: u128 = eligible.iter().map(|m| u128::from(m.owned.note.amount)).sum();
         if eligible_sum >= u128::from(amount) {
-            let held = u64::try_from(eligible_sum).unwrap_or(u64::MAX);
-            return Err(format!(
-                "your wallet holds {} across {} unspent notes, but no 1 or 2 notes cover {}; {}",
-                of_asset(asset, held),
-                eligible.len(),
-                of_asset(asset, amount),
-                if self.key().on_l1() {
-                    "merge notes two at a time first, or send it in parts, two notes at a time"
-                } else {
-                    "consolidate up to 8 notes first"
-                },
-            ));
+            return Err(fragmented(eligible.len(), eligible_sum));
         }
         let all_has_1_or_2 = all.iter().any(|m| m.owned.note.amount >= amount)
             || all.iter().enumerate().any(|(i, a)| {
@@ -1262,7 +1283,7 @@ impl Exit {
         let out = self.lamports.0.checked_add(self.fee.0).filter(|n| self.lamports.0 != 0 && *n < LIMIT).ok_or("an exit of nothing, or of more than a ledger holds")?;
         let at = self.of.scope(pins)?;
         let binding = exit_binding(&at, &short(&self.to.0), self.lamports.0, self.fee.0);
-        let picked = self.of.pick(keys, &at, 0, out, &[], sets_of(&self.gate)?)?;
+        let picked = self.of.pick(keys, &at, 0, out, self.avoid.as_deref().unwrap_or(&[]), sets_of(&self.gate)?)?;
         let total = picked.total()?;
         let fresh = Fresh::for_pick(keys, &picked, &binding, &[]);
         let (change, change_record) = fresh.change(0, total - out)?;
