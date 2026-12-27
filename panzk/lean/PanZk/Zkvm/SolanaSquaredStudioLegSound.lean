@@ -2,6 +2,7 @@
 import PanZk.Zkvm.SolanaSquaredStudioLeg
 import PanZk.Zkvm.SolanaSquaredClosingSound
 import PanZk.Zkvm.TransparentHidingSound
+import PanZk.Zkvm.TransparentMachineIs
 import PanZk.Zkvm.MlDsaBook.Rules
 
 /-! The child of a bound Studio leg. The proof below concerns the
@@ -204,5 +205,729 @@ theorem pairedCallsM_write {a b pre post : List (W .u64)} {i : W .u64} (p : Word
   exact ⟨r, (Paired.same_write up 10 _ _ _ _ _ _).mp ⟨climb _ _ c1, climb _ _ c2⟩⟩
 
 #assert_std_axioms root_eq_bwp pairedCallsM_bwp pairedCallsM_write
+
+open PanZk.Zkvm.TransparentMachine (ids machineBook has_of)
+open PanZk.Zkvm.SolanaSquared.Closing (meets_of_bwp regionC_id)
+open PanZk.Zkvm.MlDsaBook (carried wd bwp_cellsW getD_vs)
+set_option maxHeartbeats 450000
+set_option Elab.async false
+attribute [local irreducible] SP.regionC SemM.regionC boundEntry
+
+theorem bound_ids (mint : Bool) :
+    (boundBook mint).srcs.map (·.regionId) = List.range (if mint then 11 else 10) := by
+  cases mint
+  · change (machineBook.srcs ++ [SemM.regionC 9 "studio_bound" 1 8 (boundEntry false)]).map (·.regionId) = List.range 10
+    rw [List.map_append, ids]
+    simp only [List.map_cons, List.map_nil, regionC_id]
+    rfl
+  · change (machineBook.srcs ++ [SemM.regionC 9 "studio_bound" 1 8 (boundEntry true)] ++ [SemM.regionC 10 "studio_climb" 1 15 climbM]).map (·.regionId) = List.range 11
+    rw [List.map_append, List.map_append, ids]
+    simp only [List.map_cons, List.map_nil, regionC_id]
+    rfl
+
+private theorem machine_length : machineBook.srcs.length = 9 := by
+  have h := congrArg List.length ids
+  simpa using h
+
+private theorem bound_dispatch (mint : Bool) (k : Nat) (h : k < 9) :
+    (boundBook mint).srcs[k]? = machineBook.srcs[k]? := by
+  have lt : k < machineBook.srcs.length := by rw [machine_length]; exact h
+  unfold boundBook
+  dsimp only
+  rw [List.append_assoc, List.getElem?_append_left lt]
+
+theorem bound_machine (mint : Bool) : IsMachine (boundBook mint) := by
+  have key := has_of (boundBook mint) (if mint then 11 else 10) (by cases mint <;> decide) (bound_ids mint)
+  exact ⟨key 0 _ (bound_dispatch mint 0 (by decide)), key 1 _ (bound_dispatch mint 1 (by decide)), key 2 _ (bound_dispatch mint 2 (by decide)), key 3 _ (bound_dispatch mint 3 (by decide)), key 4 _ (bound_dispatch mint 4 (by decide)),
+    key 5 _ (bound_dispatch mint 5 (by decide)), key 6 _ (bound_dispatch mint 6 (by decide)), key 7 _ (bound_dispatch mint 7 (by decide)), key 8 _ (bound_dispatch mint 8 (by decide))⟩
+
+#assert_std_axioms bound_ids bound_machine
+
+private theorem liftBelow {a : List (W .u64)} {m : Nat} (ha : Below a n) (hn : n ≤ m) :
+    Below a m := fun w h => Nat.lt_of_lt_of_le (ha w h) hn
+
+private theorem chooseM_bwp {r : W .mask} (hr : r.id < n) (flip : Bool)
+    {s x : List (W .u64)} (hs : Below s n) (hx : Below x n) (len : s.length = x.length) :
+    SemBWP mem sponge C V g true n es (chooseM r flip s x)
+      (fun o m _ => n ≤ m ∧ Below o m ∧ o.length = x.length ∧
+        vs V o = if (V r.id).getLsbD 0 = flip then vs V x else vs V s) := by
+  induction s generalizing x n es with
+  | nil =>
+    cases x with
+    | nil => exact .pure fun _ _ _ => ⟨(Nat.le_refl _), hs, rfl, by simp⟩
+    | cons => simp at len
+  | cons s ss ih =>
+    cases x with
+    | nil => simp at len
+    | cons x xs =>
+      have hs' := hs s List.mem_cons_self
+      have hx' := hx x List.mem_cons_self
+      have hsel : SemBWP mem sponge C V g true n es
+          (if flip then muxW r x s else muxW r s x)
+          (fun y m _ => n < m ∧ y.id < m ∧
+            V y.id = if (V r.id).getLsbD 0 = flip then V x.id else V s.id) := by
+        cases flip
+        · refine (SemBWP.of_semWP (wp_muxW hr hs' hx')).weaken ?_
+          intro y _ _ _ ⟨h,hy,_,ey⟩
+          exact ⟨h,hy, by rw [ey]; cases (V r.id).getLsbD 0 <;> rfl⟩
+        · refine (SemBWP.of_semWP (wp_muxW hr hx' hs')).weaken ?_
+          intro y _ _ _ ⟨h,hy,_,ey⟩
+          exact ⟨h,hy,ey⟩
+      unfold chooseM
+      refine hsel.step ?_
+      intro y m _ _ ⟨h,hy,ey⟩
+      refine (ih (x := xs) (by omega)
+        (fun w hw => Nat.lt_trans (hs w (List.mem_cons_of_mem _ hw)) h)
+        (fun w hw => Nat.lt_trans (hx w (List.mem_cons_of_mem _ hw)) h)
+        (by simpa using len)).step ?_
+      intro ys _ _ _ ⟨l,b,sz,e⟩
+      refine .pure fun _ _ _ => ⟨by omega, ?_, by simp [sz], ?_⟩
+      · intro w hw
+        rcases List.mem_cons.mp hw with t | t
+        · subst w; omega
+        · exact b w t
+      · simp only [vs, List.map_cons] at e ⊢
+        rw [ey,e]
+        split <;> rfl
+
+abbrev NodeHash := List Word → List Word → List Word
+
+/-- The remaining compression premise concerns a single fixed two-input
+digest, independent of the path, program counter and tree depth. -/
+def Compresses (sponge : SpongeRel) (hash : NodeHash) : Prop :=
+  ∀ {mem : Heap} {C : SRec → Prop} {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
+    {a b : List (W .u64)}, Below a n → Below b n → a.length = 7 → b.length = 7 →
+    SemBWP mem sponge C V g true n es (branchM a b) (fun o m _ =>
+      n ≤ m ∧ Below o m ∧ o.length = 7 ∧ vs V o = hash (vs V a) (vs V b))
+
+def ascend (hash : NodeHash) (i : Nat) (x s : List Word) :=
+  if (BitVec.ofNat 64 i).getLsbD 0 then hash s x else hash x s
+
+private theorem riseM_bwp {hash : NodeHash} (hc : Compresses sponge hash)
+    {z i : W .u64} {x s : List (W .u64)} (hz : z.id < n) (hi : i.id < n)
+    (ez : V z.id = 0#64) (hx : Below x n) (hs : Below s n) (lx : x.length = 7)
+    (ls : s.length = 7) :
+    SemBWP mem sponge C V g true n es (riseM z i x s) (fun out m _ =>
+      n ≤ m ∧ Below out.1 m ∧ out.1.length = 7 ∧ out.2.id < m ∧
+      ((vs V s).getD 6 0#64 >>> 16) = 0#64 ∧
+      vs V out.1 = ascend hash (V i.id).toNat (vs V x) (vs V s) ∧
+      V out.2.id = V i.id >>> 1) := by
+  have hs6 := hs (s.getD 6 z) (by
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show 6 < s.length by omega),
+      Option.getD_some]
+    exact List.getElem_mem _)
+  unfold riseM
+  mstep high eh
+  mstep _guard eg
+  mstep r er
+  refine (chooseM_bwp (r := r) (by omega) false (liftBelow hs (by omega))
+    (liftBelow hx (by omega)) (by omega)).step ?_
+  intro a _ _ _ ⟨_,ha,la,ea⟩
+  refine (chooseM_bwp (r := r) (by omega) true (liftBelow hs (by omega))
+    (liftBelow hx (by omega)) (by omega)).step ?_
+  intro b _ _ _ ⟨_,hb,lb,eb⟩
+  refine (hc (liftBelow ha (by omega)) hb (by omega) (by omega)).step ?_
+  intro out _ _ _ ⟨_,ho,lo,eo⟩
+  mstep j ej
+  refine .pure fun _ _ _ => ⟨by omega, liftBelow ho (by omega), lo, by omega, ?_, ?_, ej⟩
+  · rw [getD_vs s z (by omega)]
+    exact eh.symm.trans (eg.trans ez)
+  · dsimp only
+    rw [eo, ea, eb, er]
+    simp only [ascend, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    cases (V i.id).getLsbD 0 <;> rfl
+
+#assert_std_axioms riseM_bwp
+
+private theorem guardedSame_bwp {guard : Bool} {a b : List (W .u64)}
+    (ha : Below a n) (hb : Below b n) (len : a.length = b.length) :
+    SemBWP mem sponge C V g guard n es (MlDsaBook.sameL a b)
+      (fun _ m _ => n ≤ m ∧ (guard = true → vs V a = vs V b)) := by
+  induction a generalizing b n es with
+  | nil =>
+    cases b with
+    | nil => exact .pure fun _ _ _ => ⟨(Nat.le_refl _), fun _ => rfl⟩
+    | cons => simp at len
+  | cons x xs ih =>
+    cases b with
+    | nil => simp at len
+    | cons y ys =>
+      unfold MlDsaBook.sameL
+      refine (SemBWP.of_semWP (wp_requireEqW (ha x List.mem_cons_self)
+        (hb y List.mem_cons_self))).step ?_
+      intro _ _ _ _ ⟨l,_,h⟩
+      refine (ih (b := ys) (fun w t => Nat.lt_trans (ha w (List.mem_cons_of_mem _ t)) l)
+        (fun w t => Nat.lt_trans (hb w (List.mem_cons_of_mem _ t)) l)
+        (by simpa using len)).weaken ?_
+      intro _ _ _ _ ⟨_,ht⟩
+      exact ⟨by omega, fun ok => by simp only [vs, List.map_cons] at *; rw [h ok,ht ok]⟩
+
+def sibling (mem : Heap) (p : Word) (off : Nat) : List Word :=
+  (((List.range 16).map (wd mem p)).drop off).take 7
+
+def pathAt (mem : Heap) (p : Word) : Nat → List (List Word)
+  | 0 => []
+  | d+1 => sibling mem p 1 :: sibling mem p 8 :: pathAt mem (p + 7#64) d
+
+def padded (s : List Word) := (s.getD 6 0#64 >>> 16) = 0#64
+
+def advanced (hash : NodeHash) (mem : Heap) (p i : Word) (x : List Word) :=
+  ascend hash (i >>> 1).toNat (ascend hash i.toNat x (sibling mem p 1)) (sibling mem p 8)
+
+def ClimbStep (C : SRec → Prop) (hash : NodeHash) (mem : Heap)
+    (p d i : Word) (x root : List Word) : Prop :=
+  let next := advanced hash mem p i x
+  padded (sibling mem p 1) ∧ padded (sibling mem p 8) ∧ next.length = 7 ∧
+  (d = 1#64 → next = root) ∧
+  (d ≠ 1#64 → ∃ f r f', C ⟨10#64,p + 7#64,d - 1#64,f,r,f',0#64,
+    next ++ [i >>> 1 >>> 1] ++ root⟩)
+
+private theorem dropTakeBelow {ws : List (W .u64)} (hw : Below ws n) (off : Nat) :
+    Below ((ws.drop off).take 7) n :=
+  fun w h => hw w (List.mem_of_mem_drop (List.mem_of_mem_take h))
+
+private theorem carryBelow (i : Nat) (h : i ≤ 8) : Below (carried i 7) 18 := by
+  intro w hw
+  obtain ⟨j,hj,rfl⟩ := List.mem_map.mp hw
+  have := List.mem_range.mp hj
+  dsimp; omega
+
+private theorem climbBody_bwp {hash : NodeHash} (hc : Compresses sponge hash) :
+    SemBWP mem sponge C V ⟨17⟩ true 18 es climbM (fun _ _ _ =>
+      ClimbStep C hash mem (V 0) (V 1) (V 9) (vs V (carried 0 7)) (vs V (carried 8 7))) := by
+  unfold climbM
+  mstep p ep
+  mstep left el
+  mstep i ei
+  refine (bwp_cellsW (p := p) (n := 18) (by omega) 8 0 (by omega)).step ?_
+  intro ws _ _ _ ⟨_,hw,lw,ew⟩
+  have wE : vs V ws = (List.range 16).map (wd mem (V 0)) := by
+    apply List.ext_getElem (by simp [vs,lw])
+    intro j hj _
+    have hj' : j < 16 := by simpa [vs,lw] using hj
+    have h := ew j hj'
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hj, Option.getD_some, ep] at h
+    simpa [hj'] using h
+  have sibE (off : Nat) : vs V ((ws.drop off).take 7) = sibling mem (V 0) off := by
+    unfold sibling
+    rw [← wE]
+    simp only [vs, List.map_take, List.map_drop]
+  mstep z ez
+  refine (riseM_bwp hc (z := z) (i := i) (by omega) (by omega) ez
+    (liftBelow (carryBelow 0 (by decide)) (by omega)) (liftBelow (dropTakeBelow hw 1) (by omega))
+    rfl (by simp [lw])).step ?_
+  intro a _ _ _ ⟨_,ha,la,ia,padA,ea,idxA⟩
+  refine (riseM_bwp hc (z := z) (i := a.2) (by omega) ia ez
+    ha (liftBelow (dropTakeBelow hw 8) (by omega)) la (by simp [lw])).step ?_
+  intro b _ _ _ ⟨_,hb,lb,ib,padB,eb,idxB⟩
+  have eb' : vs V b.1 = advanced hash mem (V 0) (V 9) (vs V (carried 0 7)) := by
+    rw [eb, ea, idxA, ei, sibE, sibE]; rfl
+  rw [sibE] at padA padB
+  mstep one eone
+  mstep last elast
+  have hr : (carried 8 7).length = 7 := rfl
+  simp only [lb, hr, bne_self_eq_false, Bool.false_or, Bool.false_eq_true, if_false]
+  refine bwp_whenW_bind (cond := last) (body := MlDsaBook.sameL b.1 (carried 8 7)) (by omega) (fun _ _ _ _ _ => ?_)
+  refine (guardedSame_bwp (liftBelow hb (by omega))
+    (liftBelow (carryBelow 8 (by decide)) (by omega)) (by omega)).weaken ?_
+  intro _ _ _ _ ⟨_,hsame⟩
+  mstep more emore
+  refine bwp_withGuard_bind (cond := more) (by omega) (fun _ _ _ _ _ => ?_)
+  mstep ten eten
+  mstep nextP eP
+  mstep nextD eD
+  refine (bwp_callNextW (callee := ten) (a0 := nextP) (a1 := nextD)
+    (carry := b.1 ++ [b.2] ++ carried 8 7) (by omega) (by omega) (by omega) ?_).weaken ?_
+  · intro w hw'
+    rcases List.mem_append.mp hw' with t | t
+    · rcases List.mem_append.mp t with u | u
+      · exact Nat.lt_of_lt_of_le (hb w u) (by omega)
+      · have : w = b.2 := by simpa using u
+        subst w; omega
+    · exact Nat.lt_of_lt_of_le (carryBelow 8 (by decide) w t) (by omega)
+  intro _ _ _ _ ⟨_,_,call,_⟩
+  refine .pure fun _ _ _ => ?_
+  have lastB : (V last.id).getLsbD 0 = decide (V 1 = 1#64) := by
+    rw [elast, el, eone]; simp
+  refine ⟨padA,padB,?_,?_,?_⟩
+  · rw [← eb']; simp [vs,lb]
+  · intro h
+    exact eb'.symm.trans (hsame (by simp [lastB,h]))
+  · intro h
+    have c := call (by rw [emore, BitVec.getLsbD_not, lastB]; simp [h])
+    have ei' : V b.2.id = V 9 >>> 1 >>> 1 := by rw [idxB,idxA,ei]
+    rw [eten, eP, ep, eD, el, eone, List.map_append, List.map_append, List.map_cons,
+      List.map_nil, ei'] at c
+    rw [← eb']
+    exact ⟨_,_,_,c⟩
+
+#assert_std_axioms climbBody_bwp
+
+private theorem getCarry (cs : List Word) (hv : ∀ j < 15, V (2+j) = cs.getD j 0#64)
+    {x root : List Word} {i : Word} (lx : x.length = 7) (lr : root.length = 7)
+    (eq : cs = x ++ [i] ++ root) :
+    vs V (carried 0 7) = x ∧ V 9 = i ∧ vs V (carried 8 7) = root := by
+  subst cs
+  have len : (x ++ [i]).length = 8 := by simp [lx]
+  refine ⟨?_,?_,?_⟩
+  · apply List.ext_getElem (by simp [vs,MlDsaBook.carried,lx])
+    intro j _ hj
+    have hj' : j < 7 := by omega
+    have ej := hv j (by omega)
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega),
+      List.getElem?_append_left hj, List.getElem?_eq_getElem hj, Option.getD_some] at ej
+    simpa [vs,MlDsaBook.carried,hj'] using ej
+  · have e := hv 7 (by decide)
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega),
+      List.getElem?_append_right (by omega), lx] at e
+    exact e
+  · apply List.ext_getElem (by simp [vs,MlDsaBook.carried,lr])
+    intro j _ hj
+    have hj' : j < 7 := by omega
+    have ej := hv (8+j) (by omega)
+    rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega), len,
+      Nat.add_sub_cancel_left, List.getElem?_eq_getElem hj, Option.getD_some] at ej
+    rw [← Nat.add_assoc 2 8 j] at ej
+    simpa [vs,MlDsaBook.carried,hj'] using ej
+
+private theorem dispatch_climb :
+    (boundBook true).srcs[10]? = some (SemM.regionC 10 "studio_climb" 1 15 climbM) := by
+  change (machineBook.srcs ++ [SemM.regionC 9 "studio_bound" 1 8 (boundEntry true)] ++
+    [SemM.regionC 10 "studio_climb" 1 15 climbM])[10]? = _
+  rw [List.append_assoc, List.getElem?_append_right (by rw [machine_length]; decide), machine_length]
+  rfl
+
+attribute [local irreducible] boundBook climbM
+
+theorem climb_step {hash : NodeHash} (hc : Compresses sponge hash)
+    {x root : List Word} {p d i f r f' : Word} (lx : x.length = 7) (lr : root.length = 7)
+    (run : BookSem (boundBook true) mem sponge
+      ⟨10#64,p,d,f,r,f',0#64,x ++ [i] ++ root⟩) :
+    ClimbStep (BookSem (boundBook true) mem sponge) hash mem p d i x root := by
+  cases run with
+  | mk _ calls runs sub =>
+    obtain ⟨src,hs,hid,len,rs,_,_,status,fil,log⟩ := runs
+    have key := has_of (boundBook true) 11 (by decide) (bound_ids true) 10 _ dispatch_climb
+    have eq := key.unique src hs hid
+    subst src
+    refine meets_of_bwp (mem := mem) (sponge := sponge)
+      (K := BookSem (boundBook true) mem sponge)
+      (P := fun a b cs _ => cs = x ++ [i] ++ root →
+        ClimbStep (BookSem (boundBook true) mem sponge) hash mem a b i x root)
+      10 "studio_climb" 1 15 climbM ?_ p d f _ rs len status ?_ rfl
+    · intro a b cs _ V' es' h0 h1 hv
+      refine (climbBody_bwp hc).weaken ?_
+      intro _ _ _ _ step eq
+      obtain ⟨hX,hI,hR⟩ := getCarry cs hv lx lr eq
+      rw [h0,h1,hX,hI,hR] at step
+      exact step
+    · intro qr hqr
+      exact ⟨log qr hqr, fun c h => sub c (by
+        rw [← fil]; exact List.mem_filterMap.mpr ⟨qr,hqr,h⟩)⟩
+
+/-- Each successful call must account for precisely two padded siblings,
+including the final call. The continuation carries the computed digest,
+the index shifted twice, and the original seven-word target. -/
+theorem climb_sound {hash : NodeHash} (hc : Compresses sponge hash) (d : Nat)
+    {x root : List Word} {p count i f r f' : Word} (lx : x.length = 7) (lr : root.length = 7)
+    (depth : count.toNat = d+1)
+    (run : BookSem (boundBook true) mem sponge
+      ⟨10#64,p,count,f,r,f',0#64,x ++ [i] ++ root⟩) :
+    (∀ s ∈ pathAt mem p (d+1), padded s) ∧
+      Paired.accepts (ascend hash) (d+1) i.toNat x (pathAt mem p (d+1)) root := by
+  induction d generalizing p count i f r f' x with
+  | zero =>
+    obtain ⟨sa,sb,_,last,_⟩ := climb_step hc lx lr run
+    have he : count = 1#64 := BitVec.eq_of_toNat_eq depth
+    constructor
+    · simpa [pathAt] using And.intro sa sb
+    · simpa only [pathAt,Paired.accepts,advanced, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+        Nat.pow_one] using last he
+  | succ d ih =>
+    obtain ⟨sa,sb,ln,_,more⟩ := climb_step hc lx lr run
+    obtain ⟨_,_,_,sub⟩ := more (by intro h; rw [h] at depth; simp at depth)
+    have hd : (count - 1#64).toNat = d+1 := by
+      have one : 1#64 ≤ count := by rw [BitVec.le_def,depth]; simp
+      rw [BitVec.toNat_sub_of_le one,depth]
+      simp
+    obtain ⟨pads,ok⟩ := ih ln hd sub
+    constructor
+    · rw [pathAt, List.forall_mem_cons, List.forall_mem_cons]
+      exact ⟨sa,sb,pads⟩
+    · rw [pathAt, Paired.accepts]
+      simpa only [advanced,BitVec.toNat_ushiftRight,Nat.shiftRight_eq_div_pow,Nat.pow_one] using ok
+
+theorem climb_call {hash : NodeHash} (hc : Compresses sponge hash)
+    {x root : List Word} {p i : Word} (lx : x.length = 7) (lr : root.length = 7)
+    (call : ClimbCall (BookSem (boundBook true) mem sponge) p i x root) :
+    (∀ s ∈ pathAt mem p 10, padded s) ∧
+      Paired.accepts (ascend hash) 10 i.toNat x (pathAt mem p 10) root := by
+  obtain ⟨_,_,_,run⟩ := call
+  exact climb_sound hc 9 lx lr rfl run
+
+theorem paired_write {hash : NodeHash} (hc : Compresses sponge hash)
+    {a b pre post : List (W .u64)} {i : W .u64} (p : Word)
+    (ha : Below (a ++ [i] ++ pre) n) (hb : Below (b ++ [i] ++ post) n)
+    (la : a.length = 7) (lb : b.length = 7) (ll : pre.length = 7) (lr : post.length = 7) :
+    SemBWP mem sponge (BookSem (boundBook true) mem sponge) V g true n es
+      (pairedCallsM p i a b pre post)
+      (fun result _ _ => result = post ∧ (pathAt mem p 10).length = 20 ∧
+        (∀ s ∈ pathAt mem p 10, padded s) ∧
+        Paired.both (ascend hash) (V i.id).toNat (vs V a) (vs V b) (pathAt mem p 10) =
+          (vs V pre, vs V post)) := by
+  refine (pairedCallsM_bwp p ha hb).weaken ?_
+  intro _ _ _ _ ⟨e,c,d⟩
+  obtain ⟨pads,x⟩ := climb_call hc (by simp [vs,la]) (by simp [vs,ll]) c
+  obtain ⟨_,y⟩ := climb_call hc (by simp [vs,lb]) (by simp [vs,lr]) d
+  obtain ⟨len,both⟩ := (Paired.same_write _ 10 _ _ _ _ _ _).mp ⟨x,y⟩
+  exact ⟨e,len,pads,both⟩
+
+#assert_std_axioms climb_step climb_sound climb_call paired_write
+
+
+open Dsig.Compiler.SlabKeccak (keccakP12)
+open PanZk.Zkvm.MlDsaBook (bwp_xorL bwp_permW IsPerm)
+
+def splice (carry : Word) : List Word → List Word
+  | [] => []
+  | x :: xs => (carry ^^^ (x <<< 16)) :: splice (x >>> 48) xs
+
+def branchBlock (a b : List Word) : List Word :=
+  let y := splice (a.getD 6 0#64) b
+  a.take 6 ++ y.take 6 ++ [(y.getD 6 0#64) ^^^ (27#64 <<< 32),
+    0#64, 0#64, 0#64, 0x8000000000000000#64]
+
+def branchHash (a b : List Word) : List Word :=
+  let result := keccakP12 (fun i => (branchBlock a b).getD i 0#64)
+  (List.range 6).map result ++ [result 6 &&& 65535#64]
+
+private theorem spliceM_bwp {carry : W .u64} {xs : List (W .u64)}
+    (hc : carry.id < n) (hx : Below xs n) :
+    SemBWP mem sponge C V g true n es (spliceM carry xs) (fun ys m _ =>
+      n ≤ m ∧ Below ys m ∧ ys.length = xs.length ∧ vs V ys = splice (V carry.id) (vs V xs)) := by
+  induction xs generalizing carry n es with
+  | nil => exact .pure fun _ _ _ => ⟨(Nat.le_refl _),hx,rfl,rfl⟩
+  | cons x xs ih =>
+    have h := hx x List.mem_cons_self
+    unfold spliceM
+    mstep lo elo
+    mstep hi ehi
+    mstep w ew
+    refine (ih (carry := hi) (by omega) (fun a ha =>
+      Nat.lt_of_lt_of_le (hx a (List.mem_cons_of_mem _ ha)) (by omega))).step ?_
+    intro ys _ _ _ ⟨_,b,l,e⟩
+    refine .pure fun _ _ _ => ⟨by omega,?_,by simp [l],?_⟩
+    · intro a ha
+      rcases List.mem_cons.mp ha with t | t
+      · subst a; omega
+      · exact b a t
+    · change V w.id :: vs V ys = splice (V carry.id) (V x.id :: vs V xs)
+      rw [e,ew,elo,ehi]; rfl
+
+private theorem repBelow {x : W .u64} (h : x.id < n) (k : Nat) :
+    Below (List.replicate k x) n := by
+  intro w hw
+  rw [(List.mem_replicate.mp hw).2]
+  exact h
+
+private theorem zeroRep {x : W .u64} (h : V x.id = 0#64) (k i : Nat) :
+    (vs V (List.replicate k x)).getD i 0#64 = 0#64 := by
+  simp only [vs, List.map_replicate, h, List.getD_eq_getElem?_getD, List.getElem?_replicate]
+  split <;> rfl
+
+private theorem d6_lt {a : List (W .u64)} {z : W .u64} (h : Below a n) (l : a.length ≥ 7) :
+    (a.getD 6 z).id < n := by
+  apply h
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show 6 < a.length by omega),
+    Option.getD_some]
+  exact List.getElem_mem _
+
+private theorem take_hash (xs : List (W .u64)) (f : Nat → Word) (l : xs.length = 25)
+    (h : ∀ j, j < 25 → (vs V xs).getD j 0#64 = f j) :
+    vs V (xs.take 6) = (List.range 6).map f := by
+  unfold vs
+  rw [List.map_take]
+  apply List.ext_getElem (by simp [l])
+  intro j hj hk
+  have hj' : j < 6 := by simpa using hk
+  have e := h j (by omega)
+  rw [List.getD_eq_getElem?_getD,
+    List.getElem?_eq_getElem (show j < (vs V xs).length by simp [vs,l]; omega),
+    Option.getD_some] at e
+  simpa only [vs,List.getElem_take,List.getElem_map,List.getElem_range] using e
+
+theorem branchM_bwp (hp : IsPerm sponge) : Compresses sponge branchHash := by
+  intro mem' C' V' g' n' es' a b ha hb la lb
+  unfold branchM
+  mstep dom edom
+  mstep z ez
+  refine (bwp_xorL _ _ (repBelow (x := z) (by omega) 7) (liftBelow ha (by omega))
+    (by simp [la])).step ?_
+  intro x _ _ _ ⟨_,hx,lx,ex⟩
+  have ex' : vs V' x = vs V' a := by
+    apply List.ext_getElem (by simp [vs,lx])
+    intro i hi hj
+    have e := ex i
+    rw [zeroRep ez, BitVec.zero_xor, List.getD_eq_getElem?_getD,
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, List.getElem?_eq_getElem hj] at e
+    exact e
+  refine (spliceM_bwp (carry := x.getD 6 z) (d6_lt hx (by omega)) (liftBelow hb (by omega))).step ?_
+  intro y _ _ _ ⟨_,hy,ly,ey⟩
+  rw [← getD_vs (V := V') x z (i := 6) (by omega), ex'] at ey
+  have hy6 := d6_lt (z := z) hy (by omega)
+  mstep tag etag
+  mstep ignored eig
+  mstep endWord eend
+  mstep pad epad
+  mstep high ehigh
+  mstep last elast
+  let block := x.take 6 ++ y.take 6 ++ [endWord,pad,pad,pad,last]
+  have blockE : vs V' block = branchBlock (vs V' a) (vs V' b) := by
+    have e6 := getD_vs (V := V') y z (i := 6) (by omega)
+    rw [ey] at e6
+    have endE := eend
+    rw [← e6,etag,edom] at endE
+    have lastE := elast
+    rw [epad,ehigh] at lastE
+    have tx : vs V' (x.take 6) = (vs V' a).take 6 := by rw [← ex']; exact List.map_take
+    have ty : vs V' (y.take 6) = (splice ((vs V' a).getD 6 0#64) (vs V' b)).take 6 := by
+      rw [← ey]; exact List.map_take
+    simp only [vs] at tx ty ⊢
+    simp only [block,List.map_append,tx,ty,List.map_cons,List.map_nil,endE,epad,lastE]
+    rfl
+  have bl : block.length = 17 := by simp [block,lx,la,ly,lb]
+  refine (bwp_xorL block _ ?_ (repBelow (x := pad) (by omega) 25)
+    (by simp [bl])).step ?_
+  · intro w h
+    rcases List.mem_append.mp h with t | t
+    · rcases List.mem_append.mp t with u | u
+      · exact Nat.lt_of_lt_of_le (hx w (List.mem_of_mem_take u)) (by omega)
+      · exact Nat.lt_of_lt_of_le (hy w (List.mem_of_mem_take u)) (by omega)
+    · simp only [List.mem_cons,List.not_mem_nil,or_false] at t
+      rcases t with rfl | rfl | rfl | rfl | rfl <;> omega
+  intro input _ _ _ ⟨_,hin,lin,ein⟩
+  have inputE : (fun j => (vs V' input).getD j 0#64) =
+      (fun j => (branchBlock (vs V' a) (vs V' b)).getD j 0#64) := by
+    funext j; rw [ein,zeroRep epad,BitVec.xor_zero,blockE]
+  refine (bwp_permW hp hin (by simpa using lin)).step ?_
+  intro st _ _ _ ⟨_,hs,ls,est⟩
+  rw [inputE] at est
+  have hs6 := d6_lt (z := pad) hs (by omega)
+  mstep mask emask
+  mstep low elow
+  refine .pure fun _ _ _ => ⟨by omega,?_,by simp [ls],?_⟩
+  · intro w hw
+    rcases List.mem_append.mp hw with h | h
+    · exact Nat.lt_of_lt_of_le (hs w (List.mem_of_mem_take h)) (by omega)
+    · have : w = low := by simpa using h
+      subst w; omega
+  · have e6 := est 6 (by decide)
+    rw [getD_vs st pad (by omega)] at e6
+    have first := take_hash st _ ls est
+    unfold vs at first ⊢
+    rw [List.map_append,first,List.map_cons,List.map_nil,elow,emask,e6]
+    rfl
+
+attribute [local irreducible] branchHash
+
+theorem studio_paths {p i : Word} {a b pre post : List Word}
+    (hp : IsPerm sponge) (la : a.length = 7) (lb : b.length = 7)
+    (ll : pre.length = 7) (lr : post.length = 7)
+    (old : ClimbCall (BookSem (boundBook true) mem sponge) p i a pre)
+    (new : ClimbCall (BookSem (boundBook true) mem sponge) p i b post) :
+    (pathAt mem p 10).length = 20 ∧ (∀ s ∈ pathAt mem p 10, padded s) ∧
+    Paired.both (ascend branchHash) i.toNat a b (pathAt mem p 10) = (pre,post) := by
+  have hc : Compresses sponge branchHash := branchM_bwp hp
+  obtain ⟨pads,h1⟩ := climb_call hc la ll old
+  obtain ⟨_,h2⟩ := climb_call hc lb lr new
+  obtain ⟨len,both⟩ := (Paired.same_write _ 10 _ _ _ _ _ _).mp ⟨h1,h2⟩
+  exact ⟨len,pads,both⟩
+
+#assert_std_axioms branchM_bwp studio_paths
+
+private theorem rounds_eq :
+    keccakPRounds 12 12 = keccakP12 := by
+  unfold keccakPRounds keccakP12 Dsig.Compiler.SlabKeccak.keccakRounds
+  rfl
+
+theorem real_perm (dom : UInt8) : IsPerm (realSponge 12 dom) := by
+  intro xs ys lx _ ok i hi
+  rcases ok with h | ⟨_,h⟩
+  · have len := h.1
+    rw [List.length_append,lx] at len
+    omega
+  · have e := h i hi
+    rw [TransparentDuplex.getD_append_25 xs ys lx, TransparentDuplex.lanes_eq xs ys lx, rounds_eq] at e
+    exact e
+
+/-- In the actual mint book, old and new agree on the index, all 20
+padded heap siblings and the domain-27 Keccak-p[1600,12] compression. -/
+theorem studio_write {dom : UInt8}
+    {a b pre post : List (W .u64)} {i : W .u64} (p : Word)
+    (ha : Below (a ++ [i] ++ pre) n) (hb : Below (b ++ [i] ++ post) n)
+    (la : a.length = 7) (lb : b.length = 7) (ll : pre.length = 7) (lr : post.length = 7) :
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom))
+      V g true n es (pairedCallsM p i a b pre post)
+      (fun result _ _ => result = post ∧ (pathAt mem p 10).length = 20 ∧
+        (∀ s ∈ pathAt mem p 10, padded s) ∧
+        Paired.both (ascend branchHash) (V i.id).toNat (vs V a) (vs V b) (pathAt mem p 10) =
+          (vs V pre,vs V post)) :=
+  paired_write (branchM_bwp (real_perm dom)) p ha hb la lb ll lr
+
+#assert_std_axioms real_perm studio_write
+
+/-- The branch used by every mint write, including the 20-bit check.
+The address parameter is a word offset, while the VM reads pairs of words. -/
+theorem replaceM_bwp {dom : UInt8} {a b pre post : List (W .u64)} {i : W .u64}
+    (off : Nat) (odd : off % 2 = 1)
+    (ha : Below (a ++ [i] ++ pre) n) (hb : Below (b ++ [i] ++ post) n)
+    (la : a.length = 7) (lb : b.length = 7) (ll : pre.length = 7) (lr : post.length = 7) :
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom))
+      V g true n es (replaceM pre i off a b post)
+      (fun result _ _ => result = post ∧ (V i.id).toNat < 2^20 ∧
+        let ss := pathAt mem (BitVec.ofNat 64 (off / 2)) 10
+        ss.length = 20 ∧ (∀ s ∈ ss, padded s) ∧
+          Paired.both (ascend branchHash) (V i.id).toNat (vs V a) (vs V b) ss =
+            (vs V pre,vs V post)) := by
+  have hi := ha i (by simp)
+  unfold replaceM
+  mstep cap ec
+  mstep ok e
+  mstep guard eg
+  have h : (V i.id).toNat < 1048576 := by
+    rw [e,ec] at eg
+    simpa using eg
+  rw [if_pos odd]
+  refine (studio_write (i := i) _ (liftBelow ha (by omega)) (liftBelow hb (by omega))
+    la lb ll lr).weaken ?_
+  intro out _ _ _ ⟨r,rest⟩
+  exact ⟨r,h,rest⟩
+
+#assert_std_axioms replaceM_bwp
+
+/-- A digest contains exactly seven words already in scope. -/
+structure DigestAt (d : List (W .u64)) (n : Nat) : Prop where
+  below : Below d n
+  len : d.length = 7
+
+theorem DigestAt.later {d : List (W .u64)} {m : Nat} (h : DigestAt d n)
+    (le : n ≤ m) : DigestAt d m :=
+  ⟨liftBelow h.below le,h.len⟩
+
+private theorem DigestAt.withIndex {d root : List (W .u64)} {i : W .u64}
+    (hd : DigestAt d n) (hi : i.id < n) (hr : DigestAt root n) :
+    Below (d ++ [i] ++ root) n := by
+  intro w hw
+  rcases List.mem_append.mp hw with h | h
+  · rcases List.mem_append.mp h with t | t
+    · exact hd.below w t
+    · have : w = i := by simpa using t
+      exact this.symm ▸ hi
+  · exact hr.below w h
+
+structure WriteData.Ready (d : WriteData) (n : Nat) : Prop where
+  old : DigestAt d.old n
+  fresh : DigestAt d.fresh n
+  post : DigestAt d.post n
+
+/-- A contract for the computation of the leaves. The relation P may
+add the identities of the two computed leaves. It says nothing about
+opening either tree or the link between the writes. -/
+def Produces (mem : Heap) (dom : UInt8) (V : Nat → Word) (g : W .mask)
+    (n : Nat) (program : SemM WriteData) (P : WriteData → Prop) :=
+  ∀ {m : Nat} {es : ESt}, n ≤ m →
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom))
+      V g true m es program (fun d k _ => d.Ready k ∧ P d)
+
+def OpenedWrite (mem : Heap) (V : Nat → Word) (off : Nat) (i : W .u64)
+    (pre : List (W .u64)) (d : WriteData) :=
+  (V i.id).toNat < 2^20 ∧
+    let ss := pathAt mem (BitVec.ofNat 64 (off / 2)) 10
+    ss.length = 20 ∧ (∀ s ∈ ss, padded s) ∧
+      Paired.both (ascend branchHash) (V i.id).toNat (vs V d.old) (vs V d.fresh) ss =
+        (vs V pre, vs V d.post)
+
+private theorem replace_data {dom : UInt8} {i : W .u64} {d : WriteData}
+    {pre : List (W .u64)} (off : Nat) (odd : off % 2 = 1)
+    (read : d.Ready n) (h : DigestAt pre n) (hi : i.id < n) :
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom))
+      V g true n es (replaceM pre i off d.old d.fresh d.post)
+      (fun result _ _ => result = d.post ∧ OpenedWrite mem V off i pre d) :=
+  replaceM_bwp off odd (read.old.withIndex hi h) (read.fresh.withIndex hi read.post)
+    read.old.len read.fresh.len h.len read.post.len
+
+/-- All three writes of the actual bound program, at its word offset 68.
+In particular the two openings at 515 use the same path, the openings
+at 655 use their own path starting at a.post, and the final write at
+353 starts at the original piece root. The returned record is the
+fresh leaf checked against that piece tree. -/
+theorem mintWritesM_bwp {dom : UInt8} {processes pieces : List (W .u64)}
+    {slot free count : W .u64} {head tail append : SemM WriteData}
+    {A B R : WriteData → Prop}
+    (hp : DigestAt processes n) (hq : DigestAt pieces n)
+    (hs : slot.id < n) (hf : free.id < n) (hc : count.id < n)
+    (ha : Produces mem dom V g n head A)
+    (hb : Produces mem dom V g n tail B)
+    (hr : Produces mem dom V g n append R) :
+    SemBWP mem (realSponge 12 dom) (BookSem (boundBook true) mem (realSponge 12 dom))
+      V g true n es (mintWritesM 68 processes pieces slot free count head tail append)
+      (fun result m _ => ∃ a b c : WriteData, A a ∧ B b ∧ R c ∧
+        OpenedWrite mem V 515 slot processes a ∧
+        OpenedWrite mem V 655 free a.post b ∧ OpenedWrite mem V 353 count pieces c ∧
+        result = (b.post,c.post,c.fresh) ∧ DigestAt b.post m ∧
+          DigestAt c.post m ∧ DigestAt c.fresh m) := by
+  unfold mintWritesM
+  refine (ha (Nat.le_refl _)).step ?_
+  intro a _ _ l₁ ⟨ra,pa⟩
+  refine (replace_data (i := slot) 515 (by decide) ra (hp.later l₁) (by omega)).step ?_
+  intro mid _ _ l₂ ⟨rfl',oa⟩
+  subst mid
+  refine (hb (by omega)).step ?_
+  intro b _ _ l₃ ⟨rb,pb⟩
+  refine (replace_data (i := free) 655 (by decide) rb (ra.post.later (by omega)) (by omega)).step ?_
+  intro inserted _ _ l₄ ⟨ins,ob⟩
+  subst inserted
+  refine (hr (by omega)).step ?_
+  intro c _ _ l₅ ⟨rc,pc⟩
+  refine (replace_data (i := count) 353 (by decide) rc (hq.later (by omega)) (by omega)).step ?_
+  intro appended _ _ l₆ ⟨app,oc⟩
+  subst appended
+  exact .pure fun _ _ _ => ⟨a,b,c,pa,pb,pc,oa,ob,oc,rfl,rb.post.later (by omega),
+    rc.post.later l₆,rc.fresh.later l₆⟩
+
+#assert_std_axioms mintWritesM_bwp
+
+/-- One 50-byte digest per public guest result, and the 50-byte
+binding as seven words. This distinguishes 257-word mint statements
+from 57-word handover statements even if the totals are padded. -/
+theorem fields_length (r : Request) :
+    r.fields.length = 50 * r.publicIO.length + r.binding.length := by
+  unfold Request.fields
+  rw [List.length_append,List.length_map]
+  congr 1
+  induction r.publicIO with
+  | nil => rfl
+  | cons d ds ih =>
+    rw [List.flatMap_cons,List.length_append,List.length_map,List.length_range,ih,
+      List.length_cons,Nat.mul_succ,Nat.add_comm]
+
+theorem studio_receiver {mint : Bool} {dom : UInt8} {base : Word} {shape : Dg} {r : Request}
+    (received : Received (BookSem (boundBook mint) mem (realSponge 12 dom)) mem base shape V r)
+    (D : List Word) (child : Child) (desc : describes D child = true)
+    (pin : shape = dgS (fun j => (nameOf 12 D).getD j 0#64) 0)
+    (c : PanZk.Zkvm.TransparentHiding.Circuit) (p : Dsig.Spine.BinPcsShape)
+    (hc : HidingChildOf c child) (hwf : CircuitWf c) (hsh : OpeningShapeOk c.sh p)
+    (pub : c.publicWords = if mint then 250 else 50) (context : c.contextBytes = 50)
+    (io : r.publicIO.length = if mint then 5 else 1) (binding : r.binding.length = 7) :
+    (readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
+      ∃ S : Streams, IsProof child S ∧ HidingVerified c p
+        (r.fields.map fun f => (f.value V).toNat) S := by
+  refine received_hiding (bound_machine mint) received D child desc pin c p hc hwf hsh ?_
+  rw [hc.stated,fields_length,io,binding]
+  simp only [PanZk.Zkvm.TransparentHiding.Circuit.stated,List.length_append,List.length_range',
+    PanZk.Zkvm.TransparentHiding.Circuit.contextWords,context,pub]
+  cases mint <;> rfl
+
+#assert_std_axioms fields_length studio_receiver
 
 end PanZk.Zkvm.SolanaSquared.Studio

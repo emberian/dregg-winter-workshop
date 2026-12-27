@@ -137,34 +137,69 @@ theorem same_write (n i : Nat) (a b : α) (ss : List α) (pre post : α) :
 #assert_std_axioms same_write
 end Paired
 
+/-- In one arm we put the left child first, in the other the right.
+The order of all seven words is unchanged within a child. -/
+def chooseM (right : W .mask) (flip : Bool) : Words → Words → SemM Words
+  | s :: ss, x :: xs =>
+    (if flip then muxW right x s else muxW right s x) >>= fun h => do
+    return h :: (← chooseM right flip ss xs)
+  | _, _ => pure []
+
+/-- Domain 27 always fits in one rate block. The second 50-byte
+digest starts at bit 16 of word six. Keep the two shifts even on
+the final word so this emits the same operations as pack. -/
+def spliceM (carry : Wire) : Words → SemM Words
+  | [] => pure []
+  | x :: xs => do
+    let low ← shlW x 16
+    let high ← shrW x 48
+    let w ← xorW carry low
+    return w :: (← spliceM high xs)
+
+def branchM (a b : Words) : SemM Words := do
+  let dom ← constW 27#64
+  let z ← constW 0#64
+  let x ← xorL (List.replicate 7 z) a
+  let y ← spliceM (x.getD 6 z) b
+  let tag ← shlW dom 32
+  let _ ← shrW dom 32
+  let endWord ← xorW (y.getD 6 z) tag
+  let pad ← constW 0#64
+  let last ← xorW pad (← constW 0x8000000000000000#64)
+  let block := x.take 6 ++ y.take 6 ++ [endWord,pad,pad,pad,last]
+  let st ← permW (← xorL block (List.replicate 25 pad))
+  return st.take 6 ++ [← andW (st.getD 6 pad) (← constW 65535#64)]
+
+def riseM (zero i : Wire) (cur sib : Words) : SemM (Words × Wire) := do
+  requireEqW (← shrW (sib.getD 6 zero) 16) zero
+  let right ← bit0W i
+  let a ← chooseM right false sib cur
+  let b ← chooseM right true sib cur
+  let next ← branchM a b
+  return (next, ← shrW i 1)
+
 /-- Two consecutive 50-byte siblings occupy fourteen words. The tape
 stores each path at an odd word. Advancing seven cells leaves that
 offset unchanged. The same region checks all six climbs. -/
 def climbM : SemM Wire := do
   let p ← arg0W
   let left ← arg1W
-  let mut cur ← (List.range 7).mapM fun j => carryInW j
-  let mut i ← carryInW 7
-  let root ← (List.range 7).mapM fun j => carryInW (8+j)
+  let cur := MlDsaBook.carried 0 7
+  let i ← carryInW 7
+  let root := MlDsaBook.carried 8 7
   let ws ← MlDsaBook.cellsW p 0 8
-  let zero ← k 0
-  for offset in [1,8] do
-    let sib := (ws.drop offset).take 7
-    requireEqW (← shrW (sib.getD 6 zero) 16) zero
-    let right ← bit0W i
-    let a ← (sib.zip cur).mapM fun (s,t) => muxW right s t
-    let b ← (sib.zip cur).mapM fun (s,t) => muxW right t s
-    cur ← pair 27 a b
-    i ← shrW i 1
-  let one ← k 1
+  let zero ← constW 0#64
+  let first ← riseM zero i cur ((ws.drop 1).take 7)
+  let second ← riseM zero first.2 first.1 ((ws.drop 8).take 7)
+  let cur := second.1
+  let i := second.2
+  let one ← constW 1#64
   let last ← eqW left one
-  -- sameL compares a common prefix. Never emit a comparison that
-  -- accepts a truncated digest, even after a change to the hash code.
   if cur.length != 7 || root.length != 7 then
     requireEqW zero one
   whenW last (sameL cur root)
   let _ ← withGuard (← ~w last) (do
-    callNextW (← k 10) (← addKW p 7#64) (← left -w one) (cur ++ [i] ++ root))
+    callNextW (← constW 10#64) (← addKW p 7#64) (← left -w one) (cur ++ [i] ++ root))
   return one
 
 /-- The two calls for a single update. -/
@@ -177,10 +212,13 @@ def pairedCallsM (cell : Word) (index : Wire) (old new root next : Words) : SemM
 
 /-- Both traversals use exactly the same address and index. The caller
 passes the checked new root to the next write or to the post-state. -/
-private def replaceM (root : Words) (index : Wire) (path : Nat) (old new next : Words) : SemM Words := do
-  requireW (← ltW index (← k (2^20)))
-  if path % 2 != 1 then requireEqW (← k 0) (← k 1)
-  pairedCallsM (BitVec.ofNat 64 (path / 2)) index old new root next
+def replaceM (root : Words) (index : Wire) (path : Nat) (old new next : Words) : SemM Words := do
+  requireW (← ltW index (← constW 1048576#64))
+  if path % 2 = 1 then
+    pairedCallsM (BitVec.ofNat 64 (path / 2)) index old new root next
+  else
+    requireEqW (← k 0) (← k 1)
+    return next
 
 private def replace (root : Words) (index : Wire) (path old new : Words) : SemM Words := do
   requireW (← ltW index (← k (2^20)))
@@ -193,7 +231,7 @@ private def replace (root : Words) (index : Wire) (path old new : Words) : SemM 
     let up := fun (x : Words) => do
       let l ← (sibling.zip x).mapM fun (s, t) => muxW right s t
       let r ← (sibling.zip x).mapM fun (s, t) => muxW right t s
-      pair 27 l r
+      branchM l r
     a ← up a
     b ← up b
     i ← shrW i 1
@@ -245,6 +283,25 @@ def Request.commit (r : Request) : SemM DW := do
 def Request.checkAccount (r : Request) (inst : DW) : SemM Unit := do
   sameL r.account (← framed "solana-squared.studio/v1" [(32, inst.wires)])
 
+/-- Seven-word leaves, and the claimed result of one tree replacement. -/
+structure WriteData where
+  old : List (W .u64)
+  fresh : List (W .u64)
+  post : List (W .u64)
+
+/-- In a bound mint, consume these three paths in order. Keep leaf and
+digest reads immediately before their own write to share no advice across
+updates. The second opening starts at the root verified by the first. -/
+def mintWritesM (start : Nat) (processes pieces : Words) (slot free count : Wire)
+    (head tail append : SemM WriteData) : SemM (Words × Words × Words) := do
+  let a ← head
+  let mid ← replaceM processes slot (start+447) a.old a.fresh a.post
+  let b ← tail
+  let inserted ← replaceM mid free (start+587) b.old b.fresh b.post
+  let c ← append
+  let appended ← replaceM pieces count (start+285) c.old c.fresh c.post
+  return (inserted, appended, c.fresh)
+
 /-- Check the pre-state and compute the post-state and the corresponding
 guest statement. The frame opens both states with identical other roots. -/
 def transitionM (mint : Bool) (start : Nat := 0) (sharedPaths : Bool := false) : SemM (DW × Request) := do
@@ -291,15 +348,17 @@ def transitionM (mint : Bool) (start : Nat := 0) (sharedPaths : Bool := false) :
     less process hi
     let free ← addKW count 1#64
     requireW (← ltW slot free)
-    let update := fun (root : Words) (i : Wire) (offset : Nat) (path old new : Words) (result : Nat) => do
-      if sharedPaths then
-        replaceM root i (start + offset) old new (← digest result)
-      else
-        replace root i path old new
-    let mid ← update processes slot 447 head (← pair 26 lo hi) (← pair 26 lo process) 1064
-    let inserted ← update mid free 587 tail (← pair 26 zero zero) (← pair 26 process hi) 1071
-    let record ← leaf fields kind shown holder z
-    let appended ← update pieces count 285 path zero record 1078
+    let (inserted, appended, record) ← if sharedPaths then
+        mintWritesM start processes pieces slot free count
+          (do return ⟨← pair 26 lo hi, ← pair 26 lo process, ← digest 1064⟩)
+          (do return ⟨← pair 26 zero zero, ← pair 26 process hi, ← digest 1071⟩)
+          (do return ⟨zero, ← leaf fields kind shown holder z, ← digest 1078⟩)
+      else do
+        let mid ← replace processes slot head (← pair 26 lo hi) (← pair 26 lo process)
+        let inserted ← replace mid free tail (← pair 26 zero zero) (← pair 26 process hi)
+        let record ← leaf fields kind shown holder z
+        let appended ← replace pieces count path zero record
+        pure (inserted, appended, record)
     let binding ← framed "solana-squared.collection.mint/v1" [dg collection, dg account, dg record, dg envelope]
     let io := art :: process :: fields.drop 1
     return (← frame (← state inserted appended free), ⟨kind, collection, account, io, binding⟩)
