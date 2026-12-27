@@ -30,7 +30,7 @@ Where does the proof start? For sBPF it starts with a linked plan whose instance
 
 This is how an account can live on a ledger below Solana and still be the same program's. A transfer by the deployed Token program is a run of deployed bytecode. For a certified SPL Token transfer with the deployed ELF, matching accounts, transfer rules and runtime conditions, `paid_is_execution` says that `Svm.executeInstrN` succeeds, the two token accounts match the batch's output words and the authority account stays unchanged.
 
-The segment census of 18 December 2026 mainnet slot 482,658,242 reported that 99.49% of the 7.2 million instructions it counted lay in segments that lifted and lowered. Only 934 of its 1,296 runs made whole plans, covering 22% of those instructions (`docs/map/map.html`). The full recording is external. This counts coverage, with no proof of the whole slot or automatic fallback for a refused segment. For one 508-instruction run the four circuits in `SolanaLift/Path/Runs/Tx14Run0.lean` use 20, 9, 14 and 59 words, 102 in all.
+On 18 December 2026 the segment census of mainnet slot 482,658,242 reported that 99.49% of the 7.2 million instructions it counted lay in segments that lifted and lowered. Only 934 of its 1,296 runs made whole plans, covering 22% of those instructions (`docs/map/map.html`). The full recording is external. This counts coverage, with no proof of the whole slot or automatic fallback for a refused segment. For one 508-instruction run the four circuits in `SolanaLift/Path/Runs/Tx14Run0.lean` use 20, 9, 14 and 59 words, 102 in all.
 
 === Ethereum: a contract as a tree
 
