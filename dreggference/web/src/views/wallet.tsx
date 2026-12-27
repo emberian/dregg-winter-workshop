@@ -294,16 +294,21 @@ function Positions(p: Personal & { objects: Directory; here: string | undefined;
         name: g.name, href: objectHref(things.find(t => t.kind === "store" && t.good.asset === g.asset) ?? hall),
         holding: count(BigInt(g.amount)), status: "Available",
       })));
-    for (const t of things) if (t.kind === "claims" && t.of.notes) {
-      if (session.hasExtension() && !session.showing()) break;
-      await read(t.of.name, async () => {
-        const held = await ledger.claimsIn(t.address);
+    const markets = things.filter(t => t.kind === "claims").filter(t => t.of.notes);
+    if (markets.length && (!session.hasExtension() || session.showing())) await read("Claims", async () => {
+      const results = await ledger.claimsInMany(markets.map(t => t.of.of));
+      return markets.flatMap((t, index) => {
+        const result = results[index]!;
+        if (result.status === "rejected") {
+          if (active) setErrors(old => [...old, t.of.name + " unavailable. " + said(result.reason)]);
+          return [];
+        }
         return t.of.of.legs.flatMap((name, i) => {
-          const n = held.reduce((total, c) => c.leg === i ? total + BigInt(c.amount) : total, 0n);
+          const n = result.value.reduce((total, c) => c.leg === i ? total + BigInt(c.amount) : total, 0n);
           return n ? [{ name: t.of.name, href: objectHref(t), holding: count(n) + " " + name, status: t.of.outcome ? "Ended" : "Open" }] : [];
         });
       });
-    }
+    });
     if (chain.runs().studio) await read("Studio", async () => {
       const { studio } = await import("../studio");
       if (!active) return [];

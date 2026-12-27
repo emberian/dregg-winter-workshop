@@ -245,7 +245,12 @@ export class Ledger {
   /** What the wallet said of later keys. */
   readonly #later = new Map<string, Promise<boolean>>();
   async #account(address: string, keeps = false): Promise<Shown | null> {
-    const { n, node } = await this.#sides(), a = await node.account(address), me = this.wallet.account?.publicKey;
+    const { n, node } = await this.#sides();
+    return this.#shown(n, address, await node.account(address), keeps);
+  }
+
+  async #shown(n: Network, address: string, a: NodeAccount | null, keeps = false): Promise<Shown | null> {
+    const me = this.wallet.account?.publicKey;
     if (a === null) return null;
     const oneTime = me !== undefined && (n.oneTime || a.escape.one_time) ? await this.wallet.oneTimeKey() : undefined;
     const opening = a.escape.self ?? a.escape.signer ?? a.escape.one_time ?? a.escape.owner;
@@ -1390,8 +1395,27 @@ export class Ledger {
     const m = (await this.#markets(node)).claims.find(c => c.of.address === address);
     if (!m) throw new Error("The node has no such market.");
     const of = { ...m.of, ...await node.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address }) }, there = await this.#account(address);
-    if (there?.under !== this.wallet.core.call<string>({ claimsKey: { of } })) throw new Error("The node tells of another market than the ledger has.");
+    this.#checkMarket(of, there);
     return of;
+  }
+  #checkMarket(terms: Markets["claims"][number]["of"], there: Shown | null) {
+    // The account key depends on the terms alone. Leave the history for the wallet that reads it.
+    const of = { ...terms, leaves: [], spent: [], records: [] };
+    if (there?.under !== this.wallet.core.call<string>({ claimsKey: { of } })) throw new Error("The node tells of another market than the ledger has.");
+  }
+
+  /** Reuse the terms already on the page, verifying every account separately.
+   * A market that has disappeared does not hide the other balances. */
+  async claimsInMany(terms: Markets["claims"][number]["of"][]): Promise<PromiseSettledResult<Claim[]>[]> {
+    const { node, n } = await this.#pinned();
+    const rows = await node.standings(terms.map(t => t.address));
+    return Promise.allSettled(terms.map(async (market, i) => {
+      const row = rows[i];
+      if (!row || row.address !== market.address) throw new Error("The node did not return this market.");
+      this.#checkMarket(market, await this.#shown(n, market.address, row.account));
+      const { leaves, spent, records, recordsWhole } = row.notes;
+      return this.wallet.claims({ ...market, leaves, spent, records, recordsWhole });
+    }));
   }
   /** What this wallet has in the market at `address`: its notes, each of one leg. */
   async claimsIn(address: string): Promise<Claim[]> {

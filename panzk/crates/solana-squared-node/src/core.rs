@@ -1774,6 +1774,24 @@ impl Common {
         crate::claims::notes(m, &at, self.notes.iter().flat_map(|n| n.of_market(s.seq, at)), self.notes.as_ref().is_some_and(|n| n.whole(s.seq)))
     }
 
+    /// Only public notes and the same account proofs as the single lookups.
+    /// The wallet checks each opening and computes holdings on the device.
+    fn standings(&self, addresses: &[String]) -> Result<Value, String> {
+        let s = self.state();
+        let m = s.markets.as_ref().ok_or("this network has no such markets")?;
+        let keys = states::standing_keys(addresses)?;
+        let mut rows: BTreeMap<_, Vec<_>> = keys.iter().map(|at| (*at, vec![])).collect();
+        if let Some(n) = &self.notes { n.markets_before(s.seq, &mut rows); }
+        let whole = self.notes.as_ref().is_some_and(|n| n.whole(s.seq));
+        let one = |(address, at): (&String, &Root)| {
+            if !m.claims.contains_key(at) { return Ok(Value::Null) }
+            let notes = crate::claims::notes(m, at, rows[at].iter().copied(), whole)?;
+            let account = self.account_proof(at)?;
+            Ok(json!({ "address": address, "notes": notes, "account": account }))
+        };
+        addresses.iter().zip(&keys).map(one).collect::<Result<Vec<_>, String>>().map(Value::Array)
+    }
+
     /// What makes the account of private notes again as the ledger here has it, without the first `had` of each list.
     fn note_history(&self, had: [usize; 3]) -> Result<Value, String> {
         let s = self.state();
@@ -1792,8 +1810,7 @@ impl Common {
             let records: Vec<Value> = self
                 .notes
                 .iter()
-                .flat_map(|n| n.before(s.seq))
-                .skip(records)
+                .flat_map(|n| n.since(s.seq, records))
                 .map(|r| {
                     json!({ "commitment": r.commitment_hex, "leafIndex": dec(r.leaf_index), "ciphertext": r.ciphertext_hex, "body": r.body_hex, "sealed": r.sealed_hex })
                 })
@@ -1844,6 +1861,7 @@ impl Common {
         let flow_pending_base = s.notes.as_ref().map(|n| hex::encode(n.flow_pending_base()));
         json!({
             "venueProofs": venue_modes::venue_proofs(&self.env, s),
+            "recordPrefix": self.notes.as_ref().and_then(|n| n.record_prefix(s.seq, records)),
             "window": window, "cleared": cleared, "pendingFlowSettles": pending_flow_settles, "flowPendingBase": flow_pending_base,
             // What the flow venue's reserve holds (crossings fill it and draw on it), and the lamports of fees that the ledger has collected, which no action pays out yet.
             "flowBuyLotFee": s.notes.as_ref().map(|n| dec(if n.key.on_l1() { 0 } else { crate::book::CLEARING_FEE })),
@@ -2484,6 +2502,7 @@ impl NodeCore {
             RpcRequest::GetMarkets => Ok(crate::markets::view(&c.env, c.state())),
             // A market's records are in no state.
             RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::ClaimNotes { address } } => c.claim_notes(&address),
+            RpcRequest::QuoteMarket { of: crate::markets::MarketQuote::Standings { addresses } } => c.standings(&addresses),
             RpcRequest::QuoteMarket { of } => crate::markets::quote(&c.env, c.state(), &of),
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
             RpcRequest::GetChild { child } => c.child(child),

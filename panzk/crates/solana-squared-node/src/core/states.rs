@@ -294,6 +294,8 @@ impl Common {
 pub(super) struct Notes {
     file: File,
     of: BTreeMap<u64, BatchNotes>,
+    /// For each contiguous pool record, its batch, offset and digest through it.
+    pool: Vec<(u64, usize, [u8; 32])>,
     /// The batches before this number are all here, and these after it.
     next: u64,
     ahead: BTreeSet<u64>,
@@ -305,7 +307,7 @@ impl Notes {
         let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path).map_err(bad)?;
         let mut b = Vec::new();
         file.read_to_end(&mut b).map_err(bad)?;
-        let mut n = Notes { file, of: BTreeMap::new(), next: 0, ahead: BTreeSet::new() };
+        let mut n = Notes { file, of: BTreeMap::new(), pool: Vec::new(), next: 0, ahead: BTreeSet::new() };
         let mut at = 0;
         // What follows the last whole one was being written when the machine stopped, and comes again with its batch.
         while let Some((seq, l, len)) = Self::one(&b[at..]) {
@@ -329,6 +331,14 @@ impl Notes {
         }
         self.ahead.insert(seq);
         while self.ahead.remove(&self.next) {
+            if let Some(batch) = self.of.get(&self.next) {
+                for (i, record) in batch.pool.iter().enumerate() {
+                    let mut h = blake3::Hasher::new();
+                    h.update(&self.pool.last().map_or([0; 32], |e| e.2));
+                    serde_json::to_writer(&mut h, record).expect("a public record");
+                    self.pool.push((self.next, i, *h.finalize().as_bytes()));
+                }
+            }
             self.next += 1;
         }
     }
@@ -363,15 +373,93 @@ impl Notes {
         self.of.range(..seq).flat_map(|b| &b.1.pool)
     }
 
+    /// Seek directly to a payment in the contiguous part of the archive.
+    /// A partial archive may still receive an earlier batch, so it has no
+    /// resumable prefix and uses the ordinary ordered iterator.
+    pub(super) fn since(&self, seq: u64, skip: usize) -> impl Iterator<Item = &ShieldedRecordWire> {
+        let (start, offset) = if self.whole(seq) {
+            self.pool.get(skip).map_or((seq, 0), |&(batch, i, _)| (batch.min(seq), i))
+        } else {
+            (0, skip)
+        };
+        self.of.range(start..seq).flat_map(|b| &b.1.pool).skip(offset)
+    }
+
+    /// Independent of ledger commitments, this just detects a changed
+    /// archive before the two records repeated by a resuming wallet.
+    pub(super) fn record_prefix(&self, seq: u64, skip: usize) -> Option<serde_json::Value> {
+        if !self.whole(seq) { return None }
+        let count = self.pool.partition_point(|&(batch, _, _)| batch < seq);
+        let digest = |n: usize| hex::encode(if n == 0 { [0; 32] } else { self.pool[n - 1].2 });
+        Some(serde_json::json!({
+            "count": count, "skipped": digest(skip.min(count)), "next": digest(count.saturating_sub(2)),
+        }))
+    }
+
+    /// One pass over the archive for a public batch of markets, preserving
+    /// publication order inside each market.
+    pub(super) fn markets_before<'a>(&'a self, seq: u64, rows: &mut BTreeMap<Root, Vec<&'a ShieldedRecordWire>>) {
+        for (at, record) in self.of.range(..seq).flat_map(|b| &b.1.markets) {
+            if let Some(market) = rows.get_mut(at) { market.push(record); }
+        }
+    }
+
     /// The same of the market of claims at `at`.
     pub(super) fn of_market(&self, seq: u64, at: Root) -> impl Iterator<Item = &ShieldedRecordWire> {
         self.of.range(..seq).flat_map(|b| &b.1.markets).filter(move |r| r.0 == at).map(|r| &r.1)
     }
 }
 
+/// A market at most once, and at most the number that can be live.
+pub(super) fn standing_keys(addresses: &[String]) -> Result<Vec<Root>, String> {
+    if addresses.len() > 64 { return Err("too many markets".into()) }
+    let mut seen = BTreeSet::new();
+    addresses.iter().map(|address| {
+        let key = panzk_zkvm::solana_squared::step::claims::key_of(&decode_hex_exact("a market", address)?);
+        if !seen.insert(key) { return Err("repeated market".into()) }
+        Ok(key)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_prefix_and_market_batch_follow_the_publication_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes");
+        let mut n = Notes::open(&path).unwrap();
+        let a = [1; 4];
+        let b = [2; 4];
+        let one = |i: u64| ShieldedRecordWire {
+            commitment_hex: format!("{i:064x}"), leaf_index: i, ciphertext_hex: "aa".into(), body_hex: "bb".into(), sealed_hex: None,
+        };
+        for i in [1, 0, 2] {
+            n.put(i, &BatchNotes { pool: vec![one(2*i), one(2*i+1)], markets: vec![(a, one(i)), (b, one(i+3))] }).unwrap();
+            if i == 1 { assert!(n.record_prefix(2, 0).is_none()); }
+        }
+        let before = n.record_prefix(2, 0).unwrap();
+        let now = n.record_prefix(3, 2).unwrap();
+        assert_eq!(before["next"], now["skipped"]);
+        assert_eq!(now["count"], 6);
+        assert_ne!(now["next"], now["skipped"]);
+        for end in 0..=3 {
+            for skip in 0..=7 {
+                assert!(n.since(end, skip).eq(n.before(end).skip(skip)));
+            }
+        }
+        let mut rows = BTreeMap::from([(a, vec![]), (b, vec![])]);
+        n.markets_before(2, &mut rows);
+        for (at, group) in rows { assert!(group.into_iter().eq(n.of_market(2, at))); }
+        assert_eq!(Notes::open(&path).unwrap().record_prefix(3, 2), Some(now));
+        let address = "11".repeat(32);
+        let request = serde_json::json!({"venue":"standings","addresses":[address, "22".repeat(32)]});
+        let crate::markets::MarketQuote::Standings { addresses } = serde_json::from_value(request).unwrap() else { panic!() };
+        assert_eq!(standing_keys(&addresses).unwrap().len(), 2);
+        assert!(standing_keys(&[address.clone(), address.clone()]).is_err());
+        assert!(standing_keys(&vec![address; 65]).is_err());
+    }
 
     /// A node that asks for a whole state takes none that is no further than what it has, and none that the others let go of long ago: whoever sent one of those first each time would keep it from the good ones.
     #[test]

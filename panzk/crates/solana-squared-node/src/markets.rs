@@ -2223,6 +2223,8 @@ pub enum MarketQuote {
     ClaimHall { address: String, basket: [u8; 2], sell: bool, limit: u64, lots: u64 },
     /// The notes of a market of claims as everybody sees them.
     ClaimNotes { address: String },
+    /// Public notes and account openings in request order. No wallet identifiers.
+    Standings { addresses: Vec<String> },
     /// Live quote from a claims market's keyless Q62 hull `ScoringDealer`.
     ScoringDealer { address: String, receive: Vec<u64>, deliver: Vec<u64> },
     /// Full next-slot signing payload for a dealer or LP move.
@@ -2297,7 +2299,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         }
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
         MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),
-        MarketQuote::ClaimNotes { .. } => Err("whoever keeps the batches has a market's notes".into()),
+        MarketQuote::ClaimNotes { .. } | MarketQuote::Standings { .. } => Err("whoever keeps the batches has a market's notes".into()),
         MarketQuote::BearerTrade { of } => claims::quote_bearer(env, m, &state.ledger, of),
         MarketQuote::ScoringDealer { address, receive, deliver } => claims::quote_dealer(m, address, receive, deliver),
         MarketQuote::AutopoieticVenue { address, position, tip, opening } =>
