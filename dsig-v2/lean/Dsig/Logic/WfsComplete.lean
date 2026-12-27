@@ -17,12 +17,15 @@ set_option autoImplicit false
 
 /-- Satisfy every emitted row while keeping the entire canonical prefix
 constructed by `initial`, including support addresses and rule summaries. -/
-theorem emitWfsDualRankCircuit_preserving {P : GroundProgram} (hWf : P.WF)
+def fillDual {P : GroundProgram} (hWf : P.WF)
     (hRLt : P.rules.length < 2 ^ 32) {t f : AtomSet} {sigma ellS : Nat → BitVec 64}
     (hc : DualRankCert P t f sigma ellS) :
-    ∃ w, (emitWfsDualRankCircuit P).Sat (wfsPubIo P) w ∧
-      Preserves P t f sigma ellS w := by
-  obtain ⟨w, hp, hrows⟩ := rules_complete hWf hRLt hc (initial_spec P t f sigma ellS)
+    { w : Nat → BitVec 64 // (emitWfsDualRankCircuit P).Sat (wfsPubIo P) w ∧
+      Preserves P t f sigma ellS w } := by
+  let filled := fillRules hWf hRLt hc (initial_spec P t f sigma ellS)
+  let w := filled.val
+  have hp := filled.property.1
+  have hrows := filled.property.2
   change Preserves P t f sigma ellS w at hp
   refine ⟨w, (sat_iff_blocks _ _ _).2 ⟨hp.public hWf hc, ?_, hp.pad hrows, ?_, ?_⟩, hp⟩
   · intro b hb
@@ -30,6 +33,15 @@ theorem emitWfsDualRankCircuit_preserving {P : GroundProgram} (hWf : P.WF)
     exact he.symm ▸ hp.block hWf hRLt hc
   · intro _ h; exact absurd h (List.not_mem_nil)
   · intro _ h; exact absurd h (List.not_mem_nil)
+
+/-- Satisfy every emitted row while keeping the entire canonical prefix
+constructed by `initial`, including support addresses and rule summaries. -/
+theorem emitWfsDualRankCircuit_preserving {P : GroundProgram} (hWf : P.WF)
+    (hRLt : P.rules.length < 2 ^ 32) {t f : AtomSet} {sigma ellS : Nat → BitVec 64}
+    (hc : DualRankCert P t f sigma ellS) :
+    ∃ w, (emitWfsDualRankCircuit P).Sat (wfsPubIo P) w ∧
+      Preserves P t f sigma ellS w := by
+  exact ⟨_, (fillDual hWf hRLt hc).property⟩
 
 /-- A write into a supplied rank cell cannot count as a temporary word. -/
 #tooth overwrite_sigma_breaks_preservation :

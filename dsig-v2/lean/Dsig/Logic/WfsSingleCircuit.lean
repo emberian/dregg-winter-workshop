@@ -199,14 +199,18 @@ private theorem fill_redirect (v : Nat → BitVec 64)
   · simp only [Function.comp_apply, redirect, hi, ↓reduceIte, fillBounds]
 
 /-- Every accepted rank extends to an assignment of all auxiliary words. -/
-theorem emitWfsSingleRankCircuit_complete (wf : P.WF) (hm : P.rules.length < 2^32)
+def fillSingle (wf : P.WF) (hm : P.rules.length < 2^32)
     {t f : AtomSet} {rank : Nat → Nat} (hc : SingleRankCert P t f rank) :
-    ∃ w, (emitWfsSingleRankCircuit P).Sat (wfsPubIo P) w ∧
-      ∀ a, a < P.numAtoms → (w (atomSigma a)).toNat = rank a := by
-  obtain ⟨v, hs, hv⟩ := emitWfsDualRankCircuit_complete wf hm (hc.toDual wf)
+    { w : Nat → BitVec 64 // (emitWfsSingleRankCircuit P).Sat (wfsPubIo P) w ∧
+      ∀ a, a < P.numAtoms → (w (atomSigma a)).toNat = rank a } := by
+  let d := fillDual wf hm (hc.toDual wf)
+  let v := d.val
+  have hs := d.property.1
+  have hv := d.property.2.ranks
   have hread (a : Nat) (ha : a < P.numAtoms) : (v (atomSigma a)).toNat = rank a := by
     have := hc.bounded_rank a ha
     have := wf.2.1
+    unfold v
     rw [(hv a ha).1, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]
   refine ⟨fillBounds P v, (sat_redirect _ _ _).mpr ⟨?_, ?_⟩, ?_⟩
   · rw [fill_redirect v (fun a ha => (hv a ha).2.trans (hv a ha).1.symm)]
@@ -224,6 +228,14 @@ theorem emitWfsSingleRankCircuit_complete (wf : P.WF) (hm : P.rules.length < 2^3
   · intro a ha
     rw [fill_sigma, hread a ha]
 
+/-- Every accepted rank extends to an assignment of all auxiliary words. -/
+theorem emitWfsSingleRankCircuit_complete (wf : P.WF) (hm : P.rules.length < 2^32)
+    {t f : AtomSet} {rank : Nat → Nat} (hc : SingleRankCert P t f rank) :
+    ∃ w, (emitWfsSingleRankCircuit P).Sat (wfsPubIo P) w ∧
+      ∀ a, a < P.numAtoms → (w (atomSigma a)).toNat = rank a := by
+  exact ⟨_, (fillSingle wf hm hc).property⟩
+
+#assert_std_axioms fillSingle
 #assert_std_axioms emitWfsSingleRankCircuit_wf emitWfsSingleRankCircuit_decode
   emitWfsSingleRankCircuit_complete
 

@@ -17,37 +17,44 @@ namespace FlatWitness
 private abbrev Word := BitVec 64
 private abbrev Witness := Nat → Word
 
-private def Filled (s : RuleEmitState) (A : Witness → Prop) : Prop :=
-  ∃ u : Witness, ∀ w : Witness, (∀ i < s.nextWord, w i = u i) →
+/-- The array is computational. Its invariant quantifies over all
+extensions so that allocating the next word preserves every older row. -/
+private structure Filled (s : RuleEmitState) (A : Witness → Prop) where
+  data : Array Word
+  size : data.size = s.nextWord
+  ok : ∀ w : Witness, (∀ i < s.nextWord, w i = data.getD i 0) →
     A w ∧ ∀ row ∈ s.rows, row.Sat w
 
 variable {s : RuleEmitState} {A B : Witness → Prop}
 
-private theorem Filled.weaken (h : Filled s A) (f : ∀ w, A w → B w) : Filled s B := by
-  obtain ⟨u, hu⟩ := h
-  exact ⟨u, fun w hw => ⟨f w (hu w hw).1, (hu w hw).2⟩⟩
+private def Filled.weaken (h : Filled s A) (f : ∀ w, A w → B w) : Filled s B :=
+  ⟨h.data, h.size, fun w hw => ⟨f w (h.ok w hw).1, (h.ok w hw).2⟩⟩
 
-private theorem Filled.fresh (h : Filled s A) (v : Word) :
+private def Filled.fresh (h : Filled s A) (v : Word) :
     Filled s.alloc.2 (fun w => A w ∧ w s.nextWord = v) := by
-  obtain ⟨u, hu⟩ := h
-  refine ⟨fun j => if j = s.nextWord then v else u j, fun w hw => ?_⟩
-  have hold := hu w (fun i hi => (hw i (Nat.lt_succ_of_lt hi)).trans (ite_eq_right (Nat.ne_of_lt hi)))
-  exact ⟨⟨hold.1, (hw _ (Nat.lt_succ_self _)).trans (ite_eq_left rfl)⟩, hold.2⟩
+  refine ⟨h.data.push v, by simp [RuleEmitState.alloc,h.size], fun w hw => ?_⟩
+  have hold := h.ok w (by
+    intro i hi
+    rw [hw i (Nat.lt_succ_of_lt hi)]
+    have lt : i < h.data.size := by rwa [h.size]
+    simp [Array.getD_eq_getD_getElem?,Array.getElem?_push,lt,Nat.ne_of_lt lt])
+  refine ⟨⟨hold.1, ?_⟩, hold.2⟩
+  rw [hw _ (Nat.lt_succ_self _), ← h.size]
+  simp [Array.getD_eq_getD_getElem?]
 
-private theorem Filled.rows (h : Filled s A) (s' : RuleEmitState)
+private def Filled.rows (h : Filled s A) (s' : RuleEmitState)
     (hne : s'.nextWord = s.nextWord)
     (hs : ∀ w, A w → ∀ row ∈ s'.rows, row ∉ s.rows → row.Sat w) :
     Filled s' A := by
-  obtain ⟨u, hu⟩ := h
-  refine ⟨u, fun w hw => ?_⟩
+  refine ⟨h.data, h.size.trans hne.symm, fun w hw => ?_⟩
   rw [hne] at hw
-  have hold := hu w hw
+  have hold := h.ok w hw
   refine ⟨hold.1, fun row hr => ?_⟩
   by_cases hm : row ∈ s.rows
   · exact hold.2 _ hm
   · exact hs w hold.1 row hr hm
 
-private theorem Filled.push (h : Filled s A) (row : SlabAndRow)
+private def Filled.push (h : Filled s A) (row : SlabAndRow)
     (hs : ∀ w, A w → row.Sat w) : Filled (s.push row) A := by
   apply h.rows (s.push row) rfl
   intro w hw r hr hn
@@ -74,24 +81,24 @@ private theorem borrow_top (x y : Word) :
   simp only [bitW, decide_eq_true_eq]
 
 /-- A wire for the conjunction, including the case of the empty list. -/
-private theorem Filled.conj (h : Filled s A) (xs : List SlabLin) (init : SlabLin)
+private def Filled.conj {s : RuleEmitState} {A : Witness → Prop} (h : Filled s A) (xs : List SlabLin) (init : SlabLin)
     (ys : List Bool) (b : Bool)
     (hi : ∀ w, A w → init.eval w = bitW b)
     (hx : ∀ w, A w → xs.map (fun x => x.eval w) = ys.map bitW) :
     Filled (emitAndFold xs init s).2 (fun w => A w ∧
       (emitAndFold xs init s).1.eval w = bitW (b && ys.all id)) := by
-  induction xs generalizing s A init ys b with
+  cases xs with
   | nil =>
-    obtain ⟨u, hu⟩ := h
-    have hlen := hx u (hu u (fun _ _ => rfl)).1
+    let u := fun i => h.data.getD i 0
+    have hlen := hx u (h.ok u (fun _ _ => rfl)).1
     cases ys with
-    | nil => exact Filled.weaken ⟨u, hu⟩ (fun w hw => ⟨hw, by simpa [emitAndFold] using hi w hw⟩)
+    | nil => exact h.weaken (fun w hw => ⟨hw, by simpa [emitAndFold] using hi w hw⟩)
     | cons => simp at hlen
-  | cons x xs ih =>
+  | cons x xs =>
     cases ys with
     | nil =>
-      obtain ⟨u, hu⟩ := h
-      have hlen := hx u (hu u (fun _ _ => rfl)).1
+      let u := fun i => h.data.getD i 0
+      have hlen := hx u (h.ok u (fun _ _ => rfl)).1
       simp at hlen
     | cons y ys =>
       have hxy (w : Witness) (hw : A w) := List.cons.inj (hx w hw)
@@ -99,10 +106,12 @@ private theorem Filled.conj (h : Filled s A) (xs : List SlabLin) (init : SlabLin
         intro w hw
         simp only [SlabAndRow.Sat, hi w hw.1, (hxy w hw.1).1, eval_word, hw.2,
           bit_and, BitVec.xor_self])
-      have h2 := ih h1 (SlabLin.word s.nextWord) ys (b && y)
+      have h2 := Filled.conj h1 xs (SlabLin.word s.nextWord) ys (b && y)
         (fun w hw => (eval_word _ _).trans hw.2) (fun w hw => (hxy w hw.1).2)
       exact h2.weaken (fun w hw => ⟨hw.1.1, by
         rw [List.all_cons, ← Bool.and_assoc]; exact hw.2⟩)
+
+termination_by structural xs
 
 private def posBlock (f : AtomSet) (sigma : Nat → Word) (head b : Nat) : Bool :=
   f b && !decide ((sigma head).toNat < (sigma b).toNat)
@@ -124,28 +133,30 @@ private abbrev Acc := List Nat × RuleEmitState
 
 /-- The newly appended wire carries precisely the literal's blocking bit. -/
 private def Writes (emit : Acc → Nat → Acc) (block : Nat → Bool)
-    (Q : Witness → Prop) (x : Nat) : Prop :=
+    (Q : Witness → Prop) (x : Nat) : Type :=
   ∀ {s : RuleEmitState} {A : Witness → Prop} (blks : List Nat), Filled s A →
     (∀ w, A w → Q w) →
     Filled (emit (blks,s) x).2 (fun w =>
       A w ∧ (emit (blks,s) x).1.map w = blks.map w ++ [bitW (block x)])
 
-private theorem Filled.literals (h : Filled s A) (emit : Acc → Nat → Acc) (block : Nat → Bool)
+private def Filled.literals {s : RuleEmitState} {A : Witness → Prop} (h : Filled s A) (emit : Acc → Nat → Acc) (block : Nat → Bool)
     (Q : Witness → Prop) (hq : ∀ w, A w → Q w)
     (xs : List Nat) (hxs : ∀ x ∈ xs, Writes emit block Q x) (blks : List Nat) :
     Filled (xs.foldl emit (blks,s)).2 (fun w =>
       A w ∧ (xs.foldl emit (blks,s)).1.map w = blks.map w ++ (xs.map block).map bitW) := by
-  induction xs generalizing s A blks with
+  cases xs with
   | nil => exact h.weaken (fun w hw => ⟨hw, by simp⟩)
-  | cons x xs ih =>
+  | cons x xs =>
     have h1 := hxs x List.mem_cons_self blks h hq
-    have h2 := ih h1 (fun w hw => hq w hw.1) (fun y hy => hxs y (List.mem_cons_of_mem x hy))
+    have h2 := Filled.literals h1 emit block Q (fun w hw => hq w hw.1) xs (fun y hy => hxs y (List.mem_cons_of_mem x hy))
       (emit (blks,s) x).1
     refine h2.weaken (fun w hw => ⟨hw.1.1, ?_⟩)
     rw [List.foldl_cons]
     exact hw.2.trans (by rw [hw.1.2]; simp)
 
-private theorem pos_writes (hh : r.head < P.numAtoms) (b : Nat) (hb : b ∈ r.pos)
+termination_by structural xs
+
+private def pos_writes (hh : r.head < P.numAtoms) (b : Nat) (hb : b ∈ r.pos)
     (hbound : b < P.numAtoms) :
     Writes (emitPosLit r.head vT vS) (posBlock f sigma r.head)
       (Flags P t f sigma ellS r vT vS) b := by
@@ -193,7 +204,7 @@ private theorem pos_writes (hh : r.head < P.numAtoms) (b : Nat) (hb : b ∈ r.po
     simp only [emitPosLit, List.map_append, List.map_cons, List.map_nil]
     exact congrArg (fun x => blks.map w ++ [x]) hw.2⟩)
 
-private theorem neg_writes (hh : r.head < P.numAtoms) (c : Nat) (hc : c ∈ r.neg)
+private def neg_writes (hh : r.head < P.numAtoms) (c : Nat) (hc : c ∈ r.neg)
     (hbound : c < P.numAtoms) :
     Writes (emitNegLit r.head vT vS) (negBlock t sigma r.head)
       (Flags P t f sigma ellS r vT vS) c := by
@@ -254,7 +265,7 @@ private theorem blocked (cert : DualRankCert P t f sigma ellS) (hr : r ∈ P.rul
     have hlt := (borrow64Eq_lt_iff hbo).mp he'
     simp [negBlock, ht, hlt] at h
 
-private theorem Filled.check (h : Filled s A) (xs : List SlabLin) (init : SlabLin)
+private def Filled.check (h : Filled s A) (xs : List SlabLin) (init : SlabLin)
     (ys : List Bool) (b : Bool) (out : SlabLin → SlabAndRow)
     (hi : ∀ w, A w → init.eval w = bitW b)
     (hx : ∀ w, A w → xs.map (fun x => x.eval w) = ys.map bitW)
@@ -291,7 +302,7 @@ private def start (off i : Nat) (r : GroundRule) (s : RuleEmitState) : RuleEmitS
       [⟨SlabLin.word vS, SlabLin.const (~~~1#64), SlabLin.zero⟩] ++
       [SlabAndRow.eqLin (SlabLin.word (off + i)) packed] }
 
-private theorem Filled.start_rule (h : Filled s A)
+private def Filled.start_rule (h : Filled s A)
     (hd : ∀ w, A w → PrefixData P t f sigma ellS w)
     (i : Nat) (hi : (r,i) ∈ P.rules.zipIdx) :
     Filled (start (ruleArenaOff P) i r s) (fun w =>
@@ -312,11 +323,13 @@ private theorem Filled.start_rule (h : Filled s A)
   exact hs.weaken (fun w hw => ⟨hw.1.1, hd w hw.1.1, hw.1.2, hw.2⟩)
 
 
-private theorem Filled.rule (h : Filled s A) (hd : ∀ w, A w → PrefixData P t f sigma ellS w)
+private def Filled.rule (h : Filled s A) (hd : ∀ w, A w → PrefixData P t f sigma ellS w)
     (hwf : P.WF) (cert : DualRankCert P t f sigma ellS)
     (i : Nat) (hi : (r,i) ∈ P.rules.zipIdx) (hr : r ∈ P.rules) :
     Filled (emitOneRule (ruleArenaOff P) i r s) A := by
-  obtain ⟨hh, hp, hn⟩ := hwf.2.2 r hr
+  have hh := (hwf.2.2 r hr).1
+  have hp := (hwf.2.2 r hr).2.1
+  have hn := (hwf.2.2 r hr).2.2
   let vt := s.nextWord
   let vs := s.nextWord + 1
   let q := Flags P t f sigma ellS r vt vs
@@ -398,15 +411,17 @@ private theorem in_zip {p : GroundRule × Nat} (h : p ∈ P.rules.zipIdx) :
   subst hi
   exact ⟨List.getElem_mem hl, by simpa using hl⟩
 
-private theorem Filled.rules (h : Filled s A) (hd : ∀ w, A w → PrefixData P t f sigma ellS w)
+private def Filled.rules {s : RuleEmitState} {A : Witness → Prop} (h : Filled s A) (hd : ∀ w, A w → PrefixData P t f sigma ellS w)
     (hwf : P.WF) (cert : DualRankCert P t f sigma ellS)
     (rs : List (GroundRule × Nat)) (hm : ∀ p ∈ rs, p ∈ P.rules.zipIdx) :
     Filled (rs.foldl (fun st p => emitOneRule (ruleArenaOff P) p.2 p.1 st) s) A := by
-  induction rs generalizing s with
+  cases rs with
   | nil => exact h
-  | cons p rs ih =>
+  | cons p rs =>
     have hp := hm p List.mem_cons_self
-    exact ih (h.rule hd hwf cert p.2 hp (in_zip hp).1) (fun q hq => hm q (List.mem_cons_of_mem p hq))
+    exact Filled.rules (h.rule hd hwf cert p.2 hp (in_zip hp).1) hd hwf cert rs (fun q hq => hm q (List.mem_cons_of_mem p hq))
+
+termination_by structural rs
 
 private theorem extend_prefix {w₀ w : Witness} (hm : P.rules.length < 2^32)
     (hd : PrefixData P t f sigma ellS w₀)
@@ -431,19 +446,33 @@ end FlatWitness
 open FlatWitness in
 /-- Extend the given atom and summary words to every flat rule row, preserving
 the entire prefix, including any table padding and the block's lookup data. -/
+def fillRules {P : GroundProgram} {t f : AtomSet} {sigma ellS : Nat → BitVec 64}
+    (hwf : P.WF) (hm : P.rules.length < 2^32) (cert : DualRankCert P t f sigma ellS)
+    {w₀ : Nat → BitVec 64} (hd : PrefixData P t f sigma ellS w₀) :
+    { w : Nat → BitVec 64 // (∀ i < ruleArenaOff P + ruleArenaLen P, w i = w₀ i) ∧
+      ∀ row ∈ (P.rules.zipIdx.foldl (fun s p => emitOneRule (ruleArenaOff P) p.2 p.1 s)
+        ⟨ruleArenaOff P + ruleArenaLen P, []⟩).rows, row.Sat w } := by
+  let st : RuleEmitState := ⟨ruleArenaOff P + ruleArenaLen P, []⟩
+  let init := Array.ofFn fun i : Fin st.nextWord => w₀ i
+  let h : Filled st (fun w => ∀ i < ruleArenaOff P + ruleArenaLen P, w i = w₀ i) :=
+    ⟨init, by simp [init], fun w hw => ⟨fun i hi => by
+      rw [hw i hi]
+      have lt : i < st.nextWord := hi
+      simp [init,Array.getD_eq_getD_getElem?,lt], fun _ hr => by cases hr⟩⟩
+  let out := h.rules (fun _ hw => extend_prefix hm hd hw) hwf cert P.rules.zipIdx (fun _ hp => hp)
+  exact ⟨fun i => out.data.getD i 0, out.ok _ (fun _ _ => rfl)⟩
+
+open FlatWitness in
+/-- Extend the given atom and summary words to every flat rule row, preserving
+the entire prefix, including any table padding and the block's lookup data. -/
 theorem rules_complete {P : GroundProgram} {t f : AtomSet} {sigma ellS : Nat → BitVec 64}
     (hwf : P.WF) (hm : P.rules.length < 2^32) (cert : DualRankCert P t f sigma ellS)
     {w₀ : Nat → BitVec 64} (hd : PrefixData P t f sigma ellS w₀) :
     ∃ w, (∀ i < ruleArenaOff P + ruleArenaLen P, w i = w₀ i) ∧
       ∀ row ∈ (P.rules.zipIdx.foldl (fun s p => emitOneRule (ruleArenaOff P) p.2 p.1 s)
         ⟨ruleArenaOff P + ruleArenaLen P, []⟩).rows, row.Sat w := by
-  let st : RuleEmitState := ⟨ruleArenaOff P + ruleArenaLen P, []⟩
-  have h : Filled st (fun w => ∀ i < ruleArenaOff P + ruleArenaLen P, w i = w₀ i) :=
-    ⟨w₀, fun _ hw => ⟨hw, fun _ hr => by cases hr⟩⟩
-  obtain ⟨u, hu⟩ := h.rules (fun _ hw => extend_prefix hm hd hw) hwf cert P.rules.zipIdx
-    (fun _ hp => hp)
-  exact ⟨u, hu u (fun _ _ => rfl)⟩
+  exact ⟨_, (fillRules hwf hm cert hd).property⟩
 
-#assert_std_axioms rules_complete
+#assert_std_axioms fillRules rules_complete
 
 end Dsig.Logic.WfsDualRank
