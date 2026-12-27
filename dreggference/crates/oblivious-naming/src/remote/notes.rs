@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One fresh Standard128 session per batch of private envelope reads.
-//! Both parties compile the same ordered encrypted rows. Only the reader
-//! has the private projections. A server-supplied sketch is never accepted.
+//! The local profile computes private projections from the whole archive.
+//! The compact profile challenges a fixed answer through the read quorum.
+mod compact;
+pub use compact::{CompactRead, CompactTable, FixedRead, NoteSketch, NoteTarget};
 use super::*;
 use crate::vpir::VPIR_ACTIVE_PROBES;
 use dark_pouw::stream_reinspire::BsgsSubringSketch;

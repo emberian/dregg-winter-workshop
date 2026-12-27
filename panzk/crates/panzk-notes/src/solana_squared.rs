@@ -12,3 +12,4 @@ pub mod note_keys;
 pub mod shielded_note;
 pub mod shielded_spend;
 pub mod tree;
+pub mod oblivious_frontier;

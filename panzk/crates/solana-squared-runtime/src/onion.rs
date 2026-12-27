@@ -60,6 +60,9 @@ use crate::net::{ANSWER_TIMEOUT, MAX_BODY, Server, refuse, reply, set};
 #[path = "onion_compact.rs"]
 pub(crate) mod compact;
 
+#[path = "onion_discovery.rs"]
+pub mod discovery;
+
 #[path = "onion_slots.rs"]
 mod slots;
 
@@ -521,7 +524,8 @@ impl OnionClient {
 
     fn stream(&self, req: &OnionRequest) -> Result<(u16, Vec<u8>), String> {
         let (capsule, key) = encapsulate_worker_session_key(&self.node, 0).map_err(|e| format!("the node's key: {e}"))?;
-        let sealed = seal_worker_payload(&key, ASKED, 0, &req.encode(now(), self.request_min)?).map_err(|e| e.to_string())?;
+        let (least, _) = compact::geometry(req, self.request_min);
+        let sealed = seal_worker_payload(&key, ASKED, 0, &req.encode(now(), least)?).map_err(|e| e.to_string())?;
         let mut wire = Vec::with_capacity(MAGIC.len() + SETUP_CAPSULE_LEN + 4 + sealed.len());
         wire.extend_from_slice(MAGIC);
         wire.extend_from_slice(&capsule.mlkem_ct);

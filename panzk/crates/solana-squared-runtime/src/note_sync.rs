@@ -6,7 +6,7 @@ use super::*;
 use dsig_realcrypto::mlkem_diversified::CT_BYTES;
 use dsig_realcrypto::pq_multikey_fmd::{MAX_SERVERS, ServerDetectionKey, payment_digest};
 use oblivious_naming::remote::notes::{
-    BUCKET_ROW_BYTES, NoteServer, TagStream, TagStreamEntry, bucket_snapshot, encode_bucket_rows, encode_tag_stream,
+    BUCKET_ROW_BYTES, CompactTable, NoteSketch, NoteServer, TagStream, TagStreamEntry, bucket_snapshot, encode_bucket_rows, encode_tag_stream,
 };
 use panzk_zkvm::solana_squared::shielded_note::sync;
 use zeroize::Zeroizing;
@@ -16,6 +16,10 @@ enum Request {
     Filter(usize, u64),
     Tags(u64),
     Read(u64),
+    Packed(u64, bool),
+    Probe(u64),
+    Attest,
+    Geometry,
     BucketsRoot,
     BucketsTable(u64),
     BucketsRead(u64),
@@ -33,7 +37,11 @@ fn parse_path(path: &str, post: bool) -> Option<Request> {
             Some(Request::Filter(i, num(e)?))
         }
         (false, ["tags", e]) => Some(Request::Tags(num(e)?)),
-        (false, ["root"]) => Some(Request::Root),
+        (false, ["root"] | ["v2", "root"]) => Some(Request::Root),
+        (true, ["vpir", "v2", e]) => Some(Request::Packed(num(e)?, false)),
+        (true, ["vpir", "v2-wide", e]) => Some(Request::Packed(num(e)?, true)),
+        (true, ["probe", e]) => Some(Request::Probe(num(e)?)),
+        (true, ["witness"]) => Some(Request::Attest),
         (true, ["vpir", e]) => Some(Request::Read(num(e)?)),
         (false, ["buckets", "root"]) => Some(Request::BucketsRoot),
         (false, ["buckets", "table", e]) => Some(Request::BucketsTable(num(e)?)),
@@ -47,7 +55,7 @@ pub(crate) fn public(path: &str, post: bool) -> bool {
     path != WITNESS && parse_path(path, post).is_some()
 }
 
-fn archive(vault: [u8; 32], v: Value) -> Result<(u64, u64, [u8; 32], Vec<sync::Entry>, Vec<TagStreamEntry>), String> {
+fn archive(vault: [u8; 32], v: Value, paths: bool) -> Result<(u64, u64, [u8; 32], Vec<sync::Entry>, Vec<TagStreamEntry>), String> {
     if v["whole"] != true { return Err("incomplete payment archive".into()); }
     let t: crate::note_history::Told = serde_json::from_value(v).map_err(|e| e.to_string())?;
     let hash = |s: &String| crate::config::decode_hex_exact::<32>("note archive", s);
@@ -73,7 +81,9 @@ fn archive(vault: [u8; 32], v: Value) -> Result<(u64, u64, [u8; 32], Vec<sync::E
         entries.push(sync::Entry::new(&cm, r.leaf_index, &bytes, &body, sealed.as_deref()).ok_or("invalid payment")?);
         tags.push(TagStreamEntry { leaf_index: r.leaf_index, cm, payment, sidecar });
     }
-    Ok((t.epoch, t.seq, sync::snapshot(&vault, t.epoch, t.seq, &leaves, &spent, &entries), entries, tags))
+    let pin = sync::snapshot(&vault, t.epoch, t.seq, &leaves, &spent, &entries);
+    if paths { sync::with_paths(&mut entries, &leaves).ok_or("missing note path")?; }
+    Ok((t.epoch, t.seq, pin, entries, tags))
 }
 
 struct BucketArchive {
@@ -120,6 +130,38 @@ fn filter(m: usize, epoch: u64, root: [u8; 32], entries: &[sync::Entry]) -> Resu
     Ok(sync::pack(&key, &sync::filter(&key, root, entries)))
 }
 
+// Bounded, per-vault relay of public ciphertexts between the two paid
+// requests. Eviction can only fail a read. No client key or challenge here.
+struct PendingRead {
+    at: Instant,
+    pin: [u8; 32],
+    id: [u8; 32],
+    query: Vec<u8>,
+    reply: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingReads(Mutex<VecDeque<PendingRead>>);
+
+impl PendingReads {
+    fn remember(&self, entry: PendingRead) {
+        let mut q = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if q.len() >= 16 { q.pop_front(); }
+        q.push_back(entry);
+    }
+
+    fn take(&self, pin: &[u8; 32], id: &[u8; 32]) -> Option<PendingRead> {
+        let mut q = self.0.lock().ok()?;
+        q.retain(|p| p.at.elapsed() < Duration::from_secs(120));
+        let pos = q.iter().position(|p| &p.pin == pin && &p.id == id)?;
+        q.remove(pos)
+    }
+}
+
+// This is a separate opt-in profile. Bound CPU and working memory even on
+// the committee listener, which has no access to the wallet's relay pass.
+static PACKED_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 impl Server {
     pub(super) async fn sync_request(&self, method: &Method, path: &str, query: Option<&str>, body: Vec<u8>) -> Reply {
         let post = method == Method::POST;
@@ -128,6 +170,14 @@ impl Server {
         };
         let bad = |e: String| refuse(StatusCode::BAD_REQUEST, &e);
         let vault = self.vault;
+        let request = match request {
+            Request::Attest if body.len() == 16 && body.starts_with(b"SSQPIRS2") => Request::Geometry,
+            r => r,
+        };
+        let compact = matches!(request, Request::Packed(_, _) | Request::Probe(_) | Request::Attest | Request::Geometry);
+        if matches!(request, Request::Attest | Request::Geometry) && !matches!(self.role, RoleKind::Committee) {
+            return refuse(StatusCode::NOT_FOUND, "not a read witness");
+        }
         if matches!(request, Request::BucketsRoot | Request::BucketsTable(_) | Request::BucketsRead(_)) {
             let raw = match self.asks(RpcRequest::GetPoolBuckets { from: 0, to: u64::MAX }).await {
                 Ok(v) => v,
@@ -161,14 +211,97 @@ impl Server {
                 _ => refuse(StatusCode::CONFLICT, "no such bucket snapshot"),
             };
         }
+        let paths = matches!(request, Request::Packed(_, _) | Request::Attest);
+        let permit = if paths {
+            let Ok(p) = PACKED_SLOT.try_acquire() else {
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "packed reader busy");
+            };
+            Some(p)
+        } else { None };
+        if matches!(request, Request::Probe(_)) && body.len() != 64 {
+            return bad("invalid challenge".into());
+        }
         let raw = match self.asks(RpcRequest::GetNoteHistory { had: [0; 3] }).await { Ok(v) => v, Err(e) => return bad(e) };
-        let (epoch, seq, root, entries, tags) = match aside(move || archive(vault, raw)).await {
+        let (epoch, seq, root, entries, tags) = match aside(move || archive(vault, raw, paths)).await {
             Ok(Ok(x)) => x, Ok(Err(e)) => return bad(e), Err(r) => return r,
         };
+        let descriptor = NoteSketch::descriptor(&vault,epoch,seq,&root,entries.len(),sync::PATH_WIDTH);
+        if matches!(request, Request::Geometry) {
+            let minute = u64::from_le_bytes(*body.last_chunk::<8>().expect("geometry length"));
+            return self.solana.sign_projection(&descriptor,minute).map_or_else(bad,octets);
+        }
+        if compact {
+            let Ok(sketch) = NoteSketch::new(&root, entries.len(), sync::PATH_WIDTH) else {
+                return bad("invalid archive geometry".into());
+            };
+            if let Request::Probe(e) = request {
+                if e != epoch || body.len() != 64 { return bad("invalid challenge".into()); }
+                let (id, coins) = body.split_first_chunk::<32>().unwrap();
+                let coins = coins.first_chunk::<32>().unwrap();
+                let Some(saved) = self.solana.pending_reads.take(&root, id) else {
+                    return bad("stale or unknown encrypted query".into());
+                };
+                let Ok(statement) = sketch.project(id, coins, &saved.reply) else {
+                    return bad("invalid saved answer".into());
+                };
+                let mut forward = saved.query;
+                forward.extend(coins);
+                return match self.solana.projection_witnesses(&statement, forward).await {
+                    Ok(hex) => octets(hex::decode(hex).expect("locally encoded certificate")),
+                    Err(e) => bad(e),
+                };
+            }
+            if matches!(request, Request::Attest) && body.len() == sketch.query_len() + 40 {
+                let signed = aside(move || {
+                    let _permit = permit;
+                    let (query, tail) = body.split_at(sketch.query_len());
+                    let minute = u64::from_le_bytes(*tail.last_chunk::<8>()?);
+                    if minute.abs_diff(crate::l1_snapshot::now()/60) > 1 { return None; }
+                    let rows = entries.into_iter().map(|e| e.row).collect::<Vec<_>>();
+                    let statement = CompactTable::new(&root, &rows).ok()?.attest(query, tail.first_chunk::<32>()?).ok()?;
+                    Some((statement, minute))
+                }).await;
+                return match signed {
+                    Ok(Some((statement, minute))) => self.solana.sign_projection(&statement, minute).map_or_else(bad, octets),
+                    Ok(None) => bad("invalid projection request".into()),
+                    Err(r) => r,
+                };
+            }
+            if !matches!(request, Request::Packed(e, wide) if e == epoch && wide == sketch.wide()) || body.len() != sketch.query_len() {
+                return bad("invalid packed read".into());
+            }
+            let desk = self.solana.clone();
+            return aside(move || {
+                let _permit = permit;
+                let rows = entries.into_iter().map(|e| e.row).collect::<Vec<_>>();
+                let (id, reply) = CompactTable::new(&root, &rows).and_then(|t| t.answer(&body))
+                    .map_err(|_| "invalid packed query".to_string())?;
+                desk.pending_reads.remember(PendingRead { at: Instant::now(), pin: root, id, query: body, reply: reply.clone() });
+                Ok(reply)
+            }).await.map_or_else(|r| r, |r: Result<Vec<u8>, String>| r.map_or_else(bad, octets));
+        }
         match request {
             Request::Sign if self.role == RoleKind::Committee => self.solana.sign_notes(&root).map_or_else(bad, octets),
             Request::Root => match self.solana.note_witnesses(&root).await {
-                Ok(w) => answer(RpcResponse::Ok(json!({"epoch": epoch.to_string(), "seq": seq.to_string(), "pin": hex::encode(root), "certificate": w}))),
+                Ok(w) => {
+                    let mut result = json!({"epoch": epoch.to_string(), "seq": seq.to_string(), "pin": hex::encode(root), "certificate": w});
+                    if let Ok(cert) = self.solana.projection_witnesses(&descriptor, b"SSQPIRS2".to_vec()).await {
+                        result["packed_certificate"] = json!(cert);
+                        result["row_count"] = json!(entries.len());
+                        result["path_width"] = json!(sync::PATH_WIDTH);
+                        // Only the shared account opening and its preimage
+                        // cross the wire. Do not send the bucket list or
+                        // the per-epoch offsets to a position reader.
+                        if let Ok(b) = self.asks(RpcRequest::GetPoolBuckets { from: epoch, to: epoch }).await {
+                            result["packed_opening"] = json!({
+                                "account_hex": b["account"]["account_hex"],
+                                "opening_hex": b["account"]["opening_hex"],
+                                "notes_hex": b["notes_hex"],
+                            });
+                        }
+                    }
+                    answer(RpcResponse::Ok(result))
+                }
                 Err(e) => bad(e),
             },
             Request::Tags(e) if e == epoch => aside(move || {

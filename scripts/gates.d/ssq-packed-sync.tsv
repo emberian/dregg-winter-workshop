@@ -1,0 +1,5 @@
+ssq-packed-sync	oblivious-naming	lib	-	remote::notes::compact::	heavy	GATE_GB=10	--nocapture --test-threads=1
+ssq-packed-sync	panzk-notes	lib	-	oblivious_frontier::	light	-	--nocapture
+ssq-packed-sync	solana-squared-runtime	lib	-	packed_sync_wire_budget	light	-	--nocapture
+ssq-packed-sync	solana-squared-node	test:all_protocol_journeys	-	private_sync::	heavy	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so DSIG_SOLANA_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/dsig_solana_sbf.so GATE_GB=24	--nocapture --test-threads=1
+ssq-packed-sync	solana-squared-runtime	lib	-	discovery_cover_preserves_row_and_leaf	light	-	--nocapture

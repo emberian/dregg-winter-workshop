@@ -29,7 +29,7 @@ private abbrev Part := Nat × Words
 
 private def k (n : Nat) := constW (BitVec.ofNat 64 n)
 
-private def literal (s : String) : SemM Part := do
+def literal (s : String) : SemM Part := do
   let bytes := s.toUTF8.data
   let mut ws := #[]
   for i in [0:(bytes.size + 7) / 8] do
@@ -60,7 +60,9 @@ private def pack (parts : List Part) : SemM Part := do
     len := len + n
   return (len, words.toList.take ((len+7)/8))
 
-private def sponge (domain : Nat) (parts : List Part) : SemM Words := do
+/-- Return the full sponge for multi-block squeezing and reuse the original
+zero wire so the Studio programs keep exactly their original operations. -/
+def spongeState (domain : Nat) (parts : List Part) : SemM (Words × Wire) := do
   let (len, packed) ← pack (parts ++ [(1, [← k domain])])
   let words := packed.toArray
   let z ← k 0
@@ -72,9 +74,13 @@ private def sponge (domain : Nat) (parts : List Part) : SemM Words := do
       let w ← if j == 16 && (i+1)*136 ≥ len then xorW x (← constW 0x8000000000000000#64) else pure x
       block := block.push w
     st ← permW (← xorL block.toList st)
+  return (st, z)
+
+def sponge (domain : Nat) (parts : List Part) : SemM Words := do
+  let (st,z) ← spongeState domain parts
   return st.take 6 ++ [← andW (st.getD 6 z) (← k 65535)]
 
-private def framed (label : String) (parts : List Part) : SemM Words := do
+def framed (label : String) (parts : List Part) : SemM Words := do
   let mut msg := #[]
   for p in (← literal label) :: parts do
     msg := (msg.push (8, [← k p.1])).push p
@@ -87,13 +93,13 @@ private def short (xs : Words) : SemM DW := do
   let z ← k 0
   return ⟨xs.getD 0 z, xs.getD 1 z, xs.getD 2 z, xs.getD 3 z⟩
 
-private def less (a b : Words) : SemM Unit := do
+def less (a b : Words) : SemM Unit := do
   let mut lt ← neZeroW (← k 0)
   for x in a, y in b do
     lt ← orW (← ltW x y) (← andW lt (← eqW x y))
   requireW lt
 
-private def pair (dom : Nat) (a b : Words) := sponge dom [dg a, dg b]
+def pair (dom : Nat) (a b : Words) := sponge dom [dg a, dg b]
 
 private def replace (root : Words) (index : Wire) (path old new : Words) : SemM Words := do
   requireW (← ltW index (← k (2^20)))
@@ -122,7 +128,7 @@ private def leaf (fields : List Words) (kind shown : Wire) (holder : Words) (mov
 
 /-- Input layout shared with collection/studio.rs. Digest reads enforce
 the high padding constraint before any concatenation or comparison. -/
-private def readWords (start n : Nat) : SemM Words := do
+def readWords (start n : Nat) : SemM Words := do
   let mut xs := #[]
   for i in [start / 2:(start+n+1) / 2] do
     let (a,b) ← consReadW (← k i).toConsPtr
@@ -140,7 +146,7 @@ private def digests (offset n : Nat) : SemM Words := do
     requireEqW (← shrW (xs.getD (i*7+6) z) 16) z
   return xs
 
-private def digest (offset : Nat) := digests offset 1
+def digest (offset : Nat) := digests offset 1
 
 /-- The public statement of a pinned guest. No seed, spending key or
 private execution trace is read by this book. -/

@@ -12,6 +12,49 @@ use dsig_realcrypto::pq_multikey_fmd::{
 use zeroize::Zeroizing;
 
 pub const WIDTH: usize = 32 + 8 + CT_BYTES + 40 + 1 + 24;
+/// The reader derives all twelve child positions from the leaf index.
+pub const PATH_WIDTH: usize = WIDTH + 96 * super::POOL5_QUAD_DEPTH;
+
+/// Attach current openings to the entire table before evaluating a private
+/// query. The signed v1 pin is over the original entries and ordered leaves.
+pub fn with_paths(entries: &mut [Entry], leaves: &[Hash]) -> Option<()> {
+    let mut tree = super::SparsePool5Tree::new(super::POOL5_QUAD_DEPTH)?;
+    for leaf in leaves { tree.insert(*leaf)?; }
+    for e in entries {
+        if e.row.len() != WIDTH { return None; }
+        let pos = usize::try_from(u64::from_le_bytes(e.row[32..40].try_into().ok()?)).ok()?;
+        if leaves.get(pos)?.as_slice() != &e.row[..32] { return None; }
+        let (path, _) = tree.opening(u32::try_from(pos).ok()?)?;
+        for step in path { e.row.extend_from_slice(step.siblings.as_flattened()); }
+    }
+    Some(())
+}
+
+/// Check locally against the wallet's independently pinned pool root.
+/// Never report an opening result to the mirror or retry an individual row.
+pub fn anchored(row: &[u8], root: &Hash) -> Option<Vec<super::QuadStep>> {
+    if row.len() != PATH_WIDTH { return None; }
+    let cm = row.first_chunk::<32>()?;
+    let mut index = u64::from_le_bytes(row[32..40].try_into().ok()?);
+    if cm == &[0; 32] { return None; }
+    let mut path = Vec::with_capacity(super::POOL5_QUAD_DEPTH);
+    for block in row[WIDTH..].chunks_exact(96) {
+        let mut step = super::QuadStep { position: (index & 3) as u8, siblings: [[0; 32]; 3] };
+        index >>= 2;
+        step.siblings.as_flattened_mut().copy_from_slice(block);
+        path.push(step);
+    }
+    (index == 0 && super::quad_path_root(cm, &path) == *root).then_some(path)
+}
+
+/// The last anchor and the current nullifier commitment are authenticated
+/// together by the shielded account opening. The caller pins the account.
+pub fn anchored_roots(shown: &[u8], account: &super::Root) -> Option<(Hash, super::Digest)> {
+    let nullifiers = super::nullifiers_commitment_of_shown(shown, account)?;
+    let anchors = shown.get(52..shown.len().checked_sub(66)?)?;
+    Some((*anchors.last_chunk::<32>()?, nullifiers))
+}
+
 const MAGIC: &[u8; 8] = b"SSQFMD01";
 const CONTEXT: usize = 8 + 32 + 8;
 
@@ -116,6 +159,9 @@ impl Entry {
         Some(Self { row, sidecar, payment })
     }
 
+    /// The original public sidecar, excluding the KEM ciphertext.
+    pub fn sidecar(&self) -> &[u8] { &self.sidecar }
+
     fn tag(&self) -> &[u8] { self.sidecar.get(CONTEXT..).unwrap_or_default() }
 
     fn current(&self, vault: &Hash, epoch: u64, count: usize) -> bool {
@@ -127,10 +173,19 @@ impl Entry {
 /// A read quorum signs exactly these inputs at a certified tip, including
 /// the archive that the shielded account commitment alone does not cover.
 pub fn snapshot(vault: &Hash, epoch: u64, seq: u64, leaves: &[Hash], spent: &[Hash], entries: &[Entry]) -> Hash {
+    snapshot_prefix(vault,epoch,seq,leaves,spent,entries,entries.len()).expect("complete archive")
+}
+
+/// A mirror can send this 32-byte starting value with a proved suffix.
+/// The receiver checks the exact number of SSQNOTE2 steps and the signed
+/// final pin. The header includes the *full* count even for an empty prefix.
+pub fn snapshot_prefix(vault: &Hash, epoch: u64, seq: u64, leaves: &[Hash], spent: &[Hash],
+                       entries: &[Entry], through: usize) -> Option<Hash> {
+    let first = entries.get(..through)?;
     let mut root = hash32(b"SSQNOTE1", &[vault, &epoch.to_le_bytes(), &seq.to_le_bytes(),
         leaves.as_flattened(), spent.as_flattened(), &(entries.len() as u64).to_le_bytes()]);
-    for e in entries { root = hash32(b"SSQNOTE2", &[&root, &e.row, &e.sidecar]); }
-    root
+    for e in first { root = hash32(b"SSQNOTE2", &[&root, &e.row, &e.sidecar]); }
+    Some(root)
 }
 
 pub fn witness(root: &Hash, minute: u64) -> Vec<u8> {

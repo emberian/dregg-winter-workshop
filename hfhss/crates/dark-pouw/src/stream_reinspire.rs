@@ -87,6 +87,7 @@ mod phase32;
 mod window_client;
 pub use window_client::{BsgsWindowClient, BsgsWindowPlan};
 pub mod sketch_io;
+pub mod verified_pir;
 pub mod cpp_header;
 pub mod ntt_q_simd;
 

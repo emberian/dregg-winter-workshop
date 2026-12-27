@@ -101,6 +101,19 @@ impl OnionClient {
     }
 }
 
+// Only public RPC types and archive geometry affect ticket counts.
+pub(super) fn geometry(req: &OnionRequest, ordinary: usize) -> (usize, u32) {
+    let wide = req.target.starts_with("/sync/vpir/v2-wide/");
+    let packed = wide || req.target.starts_with("/sync/vpir/v2/");
+    let probe = req.target.starts_with("/sync/probe/");
+    let count = if wide { 4096 }
+        else if req.target.starts_with("/sync/vpir/") || req.target.starts_with("/sync/buckets/vpir/") { 256 }
+        else if req.target.starts_with("/sync/buckets/table/") || req.target.starts_with("/sync/tags/") { 4096 }
+        else if req.target.starts_with("/sync/") || req.post { 64 } else { 4096 };
+    let least = if packed { 256 << 10 } else if probe || req.target == "/sync/v2/root" { 1024 } else { ordinary };
+    (least, count)
+}
+
 impl Route {
     pub(super) fn load() -> ResultOf<Option<Self>> {
         std::env::var_os("SSQ_COMPACT_ROUTE").map(|p| config(Path::new(&p))).transpose()
@@ -140,9 +153,7 @@ impl Route {
         let dir = reserve(&self.credentials)?;
         let pass = |i| EpochPass::from_bytes(&fs::read(dir.join(format!("{i}.pass"))).map_err(reason)?).map_err(reason);
         let passes = [pass(1)?, pass(2)?, pass(3)?];
-        let count = if req.target.starts_with("/sync/vpir/") || req.target.starts_with("/sync/buckets/vpir/") { 256 }
-            else if req.target.starts_with("/sync/buckets/table/") || req.target.starts_with("/sync/tags/") { 4096 }
-            else if req.target.starts_with("/sync/") || req.post { 64 } else { 4096 };
+        let (least, count) = geometry(req, client.request_min);
         let pending = ClientCircuit::build_pq_setup([1,2,3], &keys, 4, self.cohort, 0, count, Some(&passes)).map_err(reason)?;
         let sessions = pending.pay_sessions();
         let payer = |i: usize| allowance(&Zeroizing::new(fs::read(dir.join(format!("{}.pay", i+1))).map_err(reason)?), sessions[i]);
@@ -152,7 +163,7 @@ impl Route {
         timeout(&s)?;
         send(&mut s, &pending.paid_cell(&ticks).map_err(reason)?)?;
         let circuit = pending.finalize_nested_with_worker_key(&recv(&mut s, 4096)?, crate::cli::fresh_secret()?).map_err(reason)?;
-        let mut body = req.encode(now(), client.request_min)?;
+        let mut body = req.encode(now(), least)?;
         body.extend((offset as u32).to_le_bytes());
         let (packet, waiting) = wallet::request(&circuit, &client.node, &body).map_err(reason)?;
         send(&mut s, &packet.to_wire())?;
@@ -334,6 +345,35 @@ mod tests {
     use panzk_zkvm::solana_squared::shielded_note::{self as notes, sync};
     use panzk_zkvm::solana_squared::shielded_amm::Spend;
     use std::net::TcpListener as Bind;
+
+    #[test]
+    fn packed_sync_wire_budget() {
+        use oblivious_naming::remote::{KEY_BYTES, notes::NoteSketch};
+        let worker = WorkerKeypair::from_seed(&[19;32]);
+        let sketch = NoteSketch::new(&[1;32], 1000, sync::PATH_WIDTH).unwrap();
+        let packet = |path: &str, n: usize, reply: usize| {
+            let req = OnionRequest { post: true, target: path.into(), body: vec![0;n] };
+            let (least, count) = geometry(&req, LEAST_REQUEST);
+            let mut frame = req.encode(1, least).unwrap();
+            frame.extend(0u32.to_le_bytes());
+            let relays = [RelayNode::new(1),RelayNode::new(2),RelayNode::new(3)];
+            let circuit = ClientCircuit::setup(&relays, 4, 7, 0, count).unwrap();
+            let wire = wallet::request(&circuit, &worker.public, &frame).unwrap().0.to_wire();
+            assert!(reply + 6 <= count as usize * wallet::CAPACITY);
+            eprintln!("{path} payload={n} padded={} forward={} return_cells={count} reverse={}",
+                frame.len()-4, wire.len(), count as usize * wallet::WIRE);
+            wire.len()
+        };
+        let old = packet("/sync/vpir/1", KEY_BYTES + 116000, READS * (sync::WIDTH*8).div_ceil(7)*58/8);
+        let query = packet("/sync/vpir/v2/1", sketch.query_len(), sketch.reply_len());
+        let probe = packet("/sync/probe/1", 64, 4096);
+        let wide = NoteSketch::new(&[1;32], 1025, sync::PATH_WIDTH).unwrap();
+        let req = OnionRequest { post: true, target: wide.read_path(1), body: vec![] };
+        assert_eq!(geometry(&req, LEAST_REQUEST), (256 << 10, 4096));
+        assert!(wide.reply_len()+6 <= 4096*wallet::CAPACITY);
+        assert_eq!((old,query,probe), (4266268,334108,19996));
+        assert!((query + probe)*12 < old);
+    }
 
     #[test]
     fn pages_cover_an_archive_but_never_repeat_a_spend() {

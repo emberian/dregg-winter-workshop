@@ -90,21 +90,24 @@ impl Snapshot {
     /// One fan-out per cached window, including on failure. A member returns
     /// exactly one signature. Its address, key and index come from the manifest.
     async fn collect(&self, m: &NetworkManifest) -> Result<String, String> {
-        collect_read(m, WITNESS, self.minute, &self.message).await
+        collect_read(m, WITNESS, self.minute, &self.message, None).await
     }
 }
 
-async fn collect_read(m: &NetworkManifest, path: &str, minute: u64, message: &[u8]) -> Result<String, String> {
+async fn collect_read(m: &NetworkManifest, path: &str, minute: u64, message: &[u8], probe: Option<bytes::Bytes>) -> Result<String, String> {
     let anchor = m.handoff()?;
     let members = m.member_pubkeys()?;
     if members.len() != anchor.committee_size as usize || members.len() > dsig_solana_wire::bridge_vault::MAX_MEMBERS {
         return Err("wrong size of the read committee".into());
     }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(if probe.is_some() { 90 } else { 8 })).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
     let mut pending = FuturesUnordered::new();
     for (i, member) in m.members.iter().enumerate() {
         let url = format!("{}{path}", crate::net::base_url(&member.endpoint));
-        let request = client.get(url);
+        let request = match &probe {
+            Some(body) => client.post(url).body(body.clone()),
+            None => client.get(url),
+        };
         pending.push(async move {
             let r = request.send().await.ok()?.error_for_status().ok()?;
             if r.content_length() != Some(64) { return None }
@@ -141,6 +144,7 @@ async fn collect_read(m: &NetworkManifest, path: &str, minute: u64, message: &[u
 pub(crate) struct L1Desk {
     manifest: NetworkManifest,
     signer: Option<Arc<SigningKey>>,
+    pub(crate) pending_reads: crate::net::note_sync::PendingReads,
     l1: OnceLock<SolanaRpcL1Client>,
     calls: Calls,
     kept: Mutex<Option<(Instant, Result<Arc<Snapshot>, String>)>>,
@@ -148,7 +152,7 @@ pub(crate) struct L1Desk {
 
 impl L1Desk {
     pub(crate) fn new(manifest: NetworkManifest, signer: Option<Arc<SigningKey>>) -> Self {
-        Self { manifest, signer, l1: OnceLock::new(), calls: Calls::default(), kept: Mutex::default() }
+        Self { manifest, signer, pending_reads: Default::default(), l1: OnceLock::new(), calls: Calls::default(), kept: Mutex::default() }
     }
 
     fn l1(&self) -> Result<&SolanaRpcL1Client, String> {
@@ -177,7 +181,21 @@ impl L1Desk {
     pub(crate) async fn note_witnesses(&self, root: &[u8; 32]) -> Result<String, String> {
         let minute = now() / 60;
         let msg = panzk_zkvm::solana_squared::shielded_note::sync::witness(root, minute);
-        collect_read(&self.manifest, crate::net::note_sync::WITNESS, minute, &msg).await
+        collect_read(&self.manifest, crate::net::note_sync::WITNESS, minute, &msg, None).await
+    }
+
+    pub(crate) fn sign_projection(&self, statement: &[u8; 32], minute: u64) -> Result<Vec<u8>, String> {
+        if minute.abs_diff(now() / 60) > 1 { return Err("stale challenge".into()); }
+        let key = self.signer.as_ref().ok_or("not a member")?;
+        let msg = oblivious_naming::remote::notes::NoteSketch::witness(statement, minute);
+        Ok(key.sign(&msg).to_bytes().to_vec())
+    }
+
+    pub(crate) async fn projection_witnesses(&self, statement: &[u8; 32], mut body: Vec<u8>) -> Result<String, String> {
+        let minute = now() / 60;
+        body.extend(minute.to_le_bytes());
+        let msg = oblivious_naming::remote::notes::NoteSketch::witness(statement, minute);
+        collect_read(&self.manifest, crate::net::note_sync::WITNESS, minute, &msg, Some(body.into())).await
     }
 
     pub(crate) fn sign(&self) -> Result<Vec<u8>, String> {

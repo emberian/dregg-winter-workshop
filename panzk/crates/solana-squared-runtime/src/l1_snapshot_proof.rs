@@ -84,6 +84,14 @@ pub fn message(anchor: &v::Handoff, minute: u64, data: &[u8], inbox: &Records, o
 
 /// Wire: minute, roster length, signer count, public keys, whether the members vote for stake and then eight bytes of it each, and ordered (index, signature) pairs.
 pub fn verify(anchor: &v::Handoff, now: u64, data: &[u8], inbox: &Records, outbox: &Records, proof: &[u8]) -> Result<Window, String> {
+    verify_read(anchor, now, proof, |minute| Ok(message(anchor, minute, data, inbox, outbox)?.to_vec()))?;
+    window(data)
+}
+
+/// Every read certificate uses the same roster and canonical encoding.
+/// The verifier constructs a domain-specific message at the signed minute.
+pub(crate) fn verify_read(anchor: &v::Handoff, now: u64, proof: &[u8],
+                         statement: impl FnOnce(u64) -> Result<Vec<u8>, String>) -> Result<(), String> {
     let prefix = proof.first_chunk::<10>().ok_or("missing L1 read certificate")?;
     let minute = u64::from_le_bytes(prefix[..8].try_into().unwrap());
     if minute.abs_diff(now / 60) > 1 {
@@ -103,11 +111,11 @@ pub fn verify(anchor: &v::Handoff, now: u64, data: &[u8], inbox: &Records, outbo
     let stakes = stakes.chunks_exact(8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).collect();
     let members = keys.chunks_exact(32).map(|k| k.try_into().unwrap()).collect();
     let signatures: Vec<_> = sigs.chunks_exact(65).map(|s| (u32::from(s[0]), s[1..].try_into().unwrap())).collect();
-    let msg = message(anchor, minute, data, inbox, outbox)?;
+    let msg = statement(minute)?;
     if signatures.windows(2).any(|p| p[0].0 >= p[1].0) || !certified(anchor, &msg, &Certificate { members, stakes, signatures }) {
         return Err("no pinned quorum for the L1 snapshot".into());
     }
-    window(data)
+    Ok(())
 }
 
 /// The last certified legacy header fixes the consumed prefix too.
