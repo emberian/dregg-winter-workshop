@@ -808,6 +808,8 @@ pub(super) struct Sequencer {
     window: Vec<MempoolAction>,
     tried: Option<[u64; 2]>,
     flow_limit: FlowLimit,
+    /// When it last asked for the certificate of the batch before its head ([`Self::unseen`]).
+    unseen_ms: u64,
     thoughts: crate::agent::Thoughts,
     reservations: Vec<Reservation>,
     /// Who was given one and is not told yet, for the log has it first; and those that the log had when this started, until the batch that is to name them is the next.
@@ -1091,6 +1093,7 @@ impl Sequencer {
             window,
             tried: None,
             flow_limit: FlowLimit::FULL,
+            unseen_ms: 0,
             thoughts: crate::agent::Thoughts::default(),
             reservations: vec![],
             granted: vec![],
@@ -1763,6 +1766,10 @@ impl Sequencer {
             for at in self.ahead(c) {
                 out.extend(self.ask_columns(c, at));
             }
+        }
+        if let Some(seq) = self.unseen(c).filter(|_| c.now_ms >= self.unseen_ms + c.retry_ms()) {
+            self.unseen_ms = c.now_ms;
+            out.push(to_all(BroadcastTarget::AllCommittee, WireMsg::SampleDa { seq, include_full_data: true }));
         }
         if c.l1.as_ref().is_some_and(|l| l.frozen) {
             return Ok(out);
@@ -2811,6 +2818,13 @@ impl Sequencer {
             out.extend(self.try_open(c, wal)?);
         }
         Ok(out)
+    }
+
+    /// The batch before this node's head, where L1 has settled it and its certificate never came here: this node was down when the members signed, or L1 was faster. Nothing waits for that certificate any
+    /// more, but whoever reads the ledger from this node does: it answers out of certified states alone.
+    fn unseen(&self, c: &Common) -> Option<u64> {
+        let seq = self.head.seq.checked_sub(1)?;
+        (self.behind.is_empty() && c.wants() <= seq && c.last_settled().is_some_and(|l| l >= seq)).then_some(seq)
     }
 
     /// Ask the members for the next batch as it was published, or for a whole state, where this node cannot open that batch and L1 has settled it.
@@ -4082,6 +4096,16 @@ impl Sequencer {
             WireMsg::FetchTicketColumn { slab, ticket, .. } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
             WireMsg::TicketColumn { slab, ticket, column_hex } => self.on_column(c, wal, from, (slab, ticket), &unhex("a ticket's key", &column_hex)?),
             WireMsg::TicketLeased { slab, ticket, member, owner_hex, signature_hex } => self.on_leased(c, from, (slab, ticket), member, &owner_hex, &signature_hex),
+            WireMsg::PublishDaStrip { seq, .. } if self.unseen(c) == Some(seq) => {
+                let s = Strip::read(&msg)?;
+                if s.header.post_state != self.head.ledger.commitment() {
+                    return Err("another batch than the one that this node made".into());
+                }
+                c.check_strip(&s)?;
+                self.published.put(&s, true)?;
+                c.show(View { header: s.header, cert: s.cert, availability: s.availability, state: Arc::new(self.head.clone()) });
+                Ok(vec![])
+            }
             WireMsg::PublishDaStrip { .. } if self.turn.is_some() => {
                 let s = Strip::read(&msg)?;
                 let seq = s.header.seq;
