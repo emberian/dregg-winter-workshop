@@ -227,6 +227,11 @@ class Candidate(unittest.TestCase):
         self.assertEqual(jobs[0].args, ('scripts/emit-all', 'job'))
         self.assertIn(Job('lb', ('cargo', 'check', '--locked', '-p', 'pkg', '--lib')), jobs)
 
+    def test_web_build_script(self):
+        script = 'dreggference/web/wallet-ext/module.sh'
+        tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
+        self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
+
     def test_web_import(self):
         tree, _ = self.make({'web/a.ts': 'export const x = 1',
                              'web/run.test.mjs': 'import {x} from "./a.ts"',

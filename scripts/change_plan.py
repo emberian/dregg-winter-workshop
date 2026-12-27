@@ -329,6 +329,8 @@ def plan(tree, base, paths):
             if not d or d == '.':
                 raise ValueError('no crate for ' + f)
             crates[d].add(f)
+        elif f.endswith('.sh'):
+            jobs.append(Job('lb', ('bash', '-n', f)))
         elif f.endswith(('.js', '.mjs', '.ts', '.tsx')) or f.startswith('dreggference/web/') and not f.endswith('.md'):
             scripts.add(f)
         elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
@@ -342,8 +344,6 @@ def plan(tree, base, paths):
                 jobs.append(Job('lb', ('python3', '-B', 'scripts/test_integrator.py', '-v')))
             else:
                 jobs.append(Job('lb', ('python3', '-m', 'py_compile', f)))
-        elif f.endswith('.sh'):
-            jobs.append(Job('lb', ('bash', '-n', f)))
         else:
             raise ValueError('no narrow check known for ' + f)
     if leans:
