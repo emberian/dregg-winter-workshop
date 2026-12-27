@@ -13,6 +13,7 @@ vulkan = ["dsig-slab/vulkan"]
 
 [dependencies]
 dregg-belt.workspace = true
+dsig-solana-wire = { path = "../dsig-solana-wire" }
 dsig-field = { path = "../dsig-field" }
 dsig-binfield = { path = "../dsig-binfield" }
 dsig-piop = { path = "../dsig-piop" }

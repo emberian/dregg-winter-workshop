@@ -2344,6 +2344,7 @@ dependencies = [
  "dsig-ring-switch",
  "dsig-sidecar",
  "dsig-slab",
+ "dsig-solana-wire",
  "dsig-whir",
 ]
 
