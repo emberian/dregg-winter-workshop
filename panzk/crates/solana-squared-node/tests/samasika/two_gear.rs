@@ -307,3 +307,50 @@ fn fast_gear_equivocator_slashed_and_honest_safe() {
         }
     }
 }
+
+/// Lose the collector immediately after it assembled a fast lock and
+/// before anyone else receives it. Its prevotes and the members' stands
+/// must survive a restart. A whole lottery suffix may have to be set aside.
+#[test]
+fn withheld_fast_lock_is_recovered_before_the_lottery_tail() {
+    let mut s = two_gear_sim(55, 100);
+    s.until("primary assembled a lock", 5_000, |s| s.locks.contains_key(&0));
+    let original = s.producer(0).chain().unwrap().block(0).unwrap().clone();
+    assert_eq!(original.fast_view, Some(0));
+    let collector = PeerId::Producer(0);
+    // The locked block, release requests, and every subsequent reply
+    // from the collector are lost. Nobody can fetch its local lock.
+    s.queue.retain(|_, e| !matches!(e,
+        Event::Packet { from, .. } | Event::Give(from, _) | Event::Lands(from, ..) if *from == collector
+    ));
+    s.nodes.insert(collector, None);
+    s.apart.extend([PeerId::Committee(0), PeerId::Committee(1)]);
+    let maker = PeerId::Producer(2);
+    let voter = PeerId::Committee(2);
+    assert!(s.votes(0).iter().any(|v| v.1 == 2 && v.3), "seat 2 precommitted");
+    assert!(s.live().all(|(_, n)| n.chain().is_none_or(|k| k.locked() == 0)));
+    s.falls(maker, false, 100);
+    s.falls(voter, false, 150);
+    s.run(400);
+    s.until("a provisional lottery suffix", 120_000, |s| s.producer(2).chain().unwrap().next_seq() >= 2);
+    let k = s.producer(2).chain().unwrap();
+    assert_eq!(k.locked(), 0);
+    assert!(k.blocks().iter().all(|b| b.fast_view.is_none()));
+    // The deposits are still visible on L1. Without the polka guard in
+    // block_of the first lottery winner puts them into a competing batch.
+    assert!(k.blocks().iter().all(|b| k.empty_at(b.seq).is_some()),
+        "the lottery repackaged the already prevoted work");
+    assert_eq!(k.polka().unwrap().1.header.root(), original.header.root());
+    s.apart.clear();
+    s.until("the remaining producers recover the withheld lock", 120_000, |s| {
+        s.settled() > 0 && s.agree() && s.producer(2).chain().unwrap().locked() > 0
+    });
+    for (_, n) in s.live() {
+        let k = n.chain().unwrap();
+        assert_eq!(k.block(0).unwrap().header.root(), original.header.root());
+        assert_eq!(k.lock_of(0).unwrap().0.ballot.batch, original.batch);
+    }
+    s.up(collector);
+    s.until("the original collector rejoins", 30_000, Sim::agree);
+    check_chain(&s);
+}

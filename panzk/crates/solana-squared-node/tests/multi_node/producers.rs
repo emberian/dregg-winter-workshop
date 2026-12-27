@@ -44,26 +44,49 @@ fn five_producers_lock_flow_over_tcp() {
         let input = notes.iter().find(|m| m.1.note.asset_id == amm::note_asset(asset)).unwrap();
         let (body, _, _) = order(&n, &network, &wallet, &state, input, &tree, side, give, limit, [2, 3]);
         let url = format!("{}/swap", n.gateway);
+        let ciphertext = text(&body["flowCiphertext"]).to_owned();
         let start = Instant::now();
-        let elapsed = std::thread::scope(|scope| {
+        let (elapsed, root) = std::thread::scope(|scope| {
             let http = scope.spawn(move || ask("POST", &url, Some(&body)));
-            let lock = || events.iter().any(|e| e.seen.lock().unwrap().iter().any(|v| matches!(v, WsEvent::BlindBatchLocked { seq: s, .. } if *s == seq)));
-            while !lock() && !http.is_finished() && start.elapsed() < PATIENCE {
+            let lock = || events.iter().find_map(|e| e.seen.lock().unwrap().iter().find_map(|v| match v {
+                WsEvent::BlindBatchLocked { seq: s, blind_root_hex, .. } if *s == seq => Some(blind_root_hex.clone()),
+                _ => None,
+            }));
+            while lock().is_none() && !http.is_finished() && start.elapsed() < PATIENCE {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let elapsed = start.elapsed();
             http.join().unwrap().unwrap();
-            assert!(lock(), "no WebSocket lock for trade {i} at {seq}");
-            elapsed
+            (elapsed, lock().expect("no WebSocket lock for the order"))
         });
-        println!("TCP /swap to lock, seq {seq}: {elapsed:?}");
+        // A crossing can take a second batch to clear the sum. Identify
+        // inclusion by the ciphertext in the exact batch that locked.
+        let msg = json!({ "from": PeerId::Client(1), "msg": WireMsg::FetchBody { batch_root_hex: root.clone() } });
+        let headers = [("Content-Type", "application/json"), ("Authorization", &n.bearer[..])];
+        let body = until("a producer to show the locked order", || {
+            let (status, reply) = http("POST", &format!("{}/peer", n.sequencer), &headers, Some(msg.to_string().as_bytes()));
+            let response: Value = serde_json::from_reader(reply.into_reader()).unwrap();
+            assert_eq!(status, 200, "{response}");
+            let answers: Vec<WireMsg> = serde_json::from_value(response["ok"].clone()).unwrap();
+            answers.into_iter().find_map(|a| match a {
+                WireMsg::BatchBody { body } => Some(solana_squared_node::core::Body::from_wire(&body).unwrap()),
+                _ => None,
+            })
+        });
+        assert_eq!(hex::encode(body.blind.root()), root);
+        assert_eq!(body.blind.lane.seq, seq);
+        let inputs = PublicPart::from_bytes(&body.public).unwrap();
+        assert!(inputs.items.iter().any(|x| matches!(&x.action, MempoolAction::FlowCurveOrder { flow_ciphertext_wire_hex, .. } if flow_ciphertext_wire_hex == &ciphertext)));
+        let status = n.status();
+        let block = status["producers"]["blocks"].as_array().unwrap().iter().find(|b| b["seq"] == seq).unwrap();
+        println!("TCP /swap to lock, seq {seq}, proposer {}, view {}: {elapsed:?}", block["producer"], block["fast_view"]);
         samples.push(elapsed);
-        assert_eq!(n.still().0, seq + 1);
-        assert_eq!(n.status()["producers"]["blocks"][0]["gear"], "scheduled");
+        assert_eq!(block["gear"], "scheduled");
     }
     samples.sort();
     println!("TCP Flow lock samples {samples:?}, median {:?}", (samples[1] + samples[2]) / 2);
     let (before, _) = n.still();
+    assert!(before >= 9, "the initial deposits, four faucet payments and four orders must settle");
     let (slot, length) = (n.see().slot, num(&n.status()["chain"]["length"]));
     std::thread::sleep(Duration::from_secs(60));
     let after = n.see();

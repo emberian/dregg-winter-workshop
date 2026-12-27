@@ -51,7 +51,7 @@ impl Chain {
         let summary = fast_summary(&self.instance, parent, seq, slot, view, stakes).ok_or("not a new slot")?;
         let (parent, batch, pair) = (parent.root(), batch.root(), batch.next_pair());
         let header = Header { summary, ledger: body(&self.instance, seq, &batch, &producer, &parent, pair) };
-        self.signs(slot)?;
+        self.reserve_proposal(slot, Some((seq, view)))?;
         let signature = key.sign(&signed_block(&self.instance, &header).to_bytes()).to_bytes();
         Ok(Block { seq, batch, public, producer, parent, pair, header, proof: None, fast_view: Some(view), signature })
     }
@@ -71,6 +71,11 @@ impl Chain {
     }
 
     pub(in crate::core) fn pending_fast(&self) -> Option<&Block> {
+        // A quorum can still lock its proposal after the lottery grew on
+        // a sibling. Its maker must not recycle the orders in the meantime.
+        if let Some((_, b)) = self.polka() {
+            return b.fast_view.map(|_| b);
+        }
         if !self.two_gear || self.voting() != Some(self.next_seq()) {
             return None;
         }

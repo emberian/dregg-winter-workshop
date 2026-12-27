@@ -1034,8 +1034,9 @@ impl Sequencer {
             (Some(k), i) => {
                 i.filter(|i| k.producer_keys().get(*i as usize) == Some(&me)).ok_or("the key is not the producer's in the manifest")?;
                 let mut draws = Draws::new(&key);
-                k.signed()?.into_iter().for_each(|slot| draws.after(slot));
-                turn = Some(Turn { draws, demand: None, proposed: None, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, lacks_ms: 0 });
+                let (signed, proposed) = k.signed_position()?;
+                signed.into_iter().for_each(|slot| draws.after(slot));
+                turn = Some(Turn { draws, demand: None, proposed, making: None, asked: None, mine: None, tip: k.tip().root(), stirred_ms: 0, again: 0, trouble: None, asked_ms: 0, lacks_ms: 0 });
             }
         }
         // Which of the makers of batches this is, and of how many.
@@ -2730,7 +2731,7 @@ impl Sequencer {
                 if !work || self.head.seq != number || self.flight.is_some() || self.behind.len() >= MOST_UNSETTLED
                     || k.polka().is_some() || t.draws.past(slot) || slot <= k.tip().summary.global_slot
                     || pending.is_some_and(|(s, v)| s >= slot || v >= view)
-                    || t.proposed.is_some_and(|(n, v)| n == number && v >= view)
+                    || t.proposed.is_some_and(|was| was >= (number, view))
                     || k.scheduled(number, view) != Some(self.key.verifying_key().to_bytes())
                     || t.mine.is_some()
                     || k.of_number(number) >= usize::from(c.manifest.max_rounds)
@@ -2775,6 +2776,11 @@ impl Sequencer {
     /// Make the block of a slot that was won, with what was sent if the block before is locked and this node has opened it. What the batch has sealed is in it shut: the lock opens it.
     fn block_of(&mut self, c: &mut Common, wal: &mut Wal, win: Win) -> Result<Effects, String> {
         let mut out = vec![];
+        if c.chain.as_ref().and_then(|k| k.polka()).is_some_and(|(_, b)| b.fast_view.is_some()) {
+            // The lock may still be for the scheduled batch. Neither put
+            // its sealed orders in a second batch nor discard its waiters.
+            return self.forge(c, win, None);
+        }
         if self.level(c) && self.turn.as_ref().is_some_and(|t| t.mine.is_some()) {
             let again = self.unmade(&mut out);
             self.queue.extend(again);

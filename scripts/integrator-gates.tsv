@@ -1174,7 +1174,7 @@ census	panzk-unimodular-clearing	test:adversarial_cohort_sim	-	-	light	-	-
 scenarios	solana-squared-node	test:chaos_netsim	-	storm:: scenario::	light	-	--nocapture
 two-gear	solana-squared-node	test:multi_node_e2e	-	producers::five_producers_lock_flow_over_tcp	heavy	GATE_GB=32 DSIG_THREADS=2	--nocapture --exact --test-threads=1
 two-gear	solana-squared-node	lib	-	fast_candidate_needs_its_schedule_body_and_lock	light	-	-
-two-gear	solana-squared-node	test:samasika_consensus	-	fast_clock:: two_gear:: two_gear_retained_producers	heavy	GATE_GB=30 DSIG_THREADS=2	--nocapture --test-threads=1
+two-gear	solana-squared-node	test:samasika_consensus	-	fast_clock:: two_gear::	heavy	GATE_GB=30 DSIG_THREADS=2	--nocapture --test-threads=1
 scenarios	solana-squared-node	test:samasika_consensus	-	storm:: scenario::	heavy	CHAOS_THREADS=2 GATE_GB=6	--nocapture --test-threads=1
 scenarios	solana-squared-node	lib	-	core::shelf::tests	light	-	-
 flow-share-proof	panzk-zkvm	lib	-	flow_share_proof::tests accountable_liveness::tests	light	-	-

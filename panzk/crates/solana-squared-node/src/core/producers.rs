@@ -1745,22 +1745,55 @@ impl Chain {
     /// This producer is about to sign a block of `slot`. It is on the disk by itself, whatever the log lets go of: also with an L1 that is behind after a
     /// restart, it draws in no slot up to this one again.
     pub fn signs(&mut self, slot: u64) -> Result<(), String> {
-        if self.signed()?.is_some_and(|was| slot <= was) {
+        self.reserve_proposal(slot, None)
+    }
+
+    // Keep the last fast turn through intervening lottery signatures. The
+    // proposal and the slot share a single durable replace, before signing.
+    fn reserve_proposal(&mut self, slot: u64, turn: Option<(u64, u32)>) -> Result<(), String> {
+        let (last, prior) = self.signed_position()?;
+        if last.is_some_and(|was| slot <= was) {
             return Err("already signed this or a later slot".into());
         }
+        if turn.is_some_and(|at| prior.is_some_and(|was| at <= was)) {
+            return Err("already proposed in this or a later view".into());
+        }
+        let mut w = BinWriter::new();
+        w.u64(slot);
+        if let Some((seq, view)) = turn.or(prior) {
+            w.fixed(b"BFT1");
+            w.u64(seq);
+            w.u32(view);
+        }
         let (new, to) = (self.dir.join("new-signed"), self.signed_file());
-        let r = replace(&to, &new, &slot.to_le_bytes()).map_err(|e| format!("{}: {e}", to.display()));
+        let r = replace(&to, &new, &w.finish()).map_err(|e| format!("{}: {e}", to.display()));
         self.trouble = r.as_ref().err().cloned();
         r
     }
 
     /// The last slot this producer signed a block of.
     pub fn signed(&self) -> Result<Option<u64>, String> {
-        match std::fs::read(self.signed_file()) {
-            Ok(b) => Ok(Some(u64::from_le_bytes(b.try_into().map_err(|_| format!("{}: not a slot", self.signed_file().display()))?))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", self.signed_file().display())),
-        }
+        Ok(self.signed_position()?.0)
+    }
+
+    pub(super) fn signed_position(&self) -> Result<(Option<u64>, Option<(u64, u32)>), String> {
+        let bytes = match std::fs::read(self.signed_file()) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+            Err(e) => return Err(format!("{}: {e}", self.signed_file().display())),
+        };
+        let mut r = BinReader::new(&bytes);
+        (|| {
+            let slot = r.u64()?;
+            // A lottery-only producer has always stored just the slot.
+            let turn = if r.is_empty() {
+                None
+            } else {
+                if r.fixed::<4>()? != *b"BFT1" { return None; }
+                Some((r.u64()?, r.u32()?))
+            };
+            r.is_empty().then_some((Some(slot), turn))
+        })().ok_or_else(|| format!("{}: invalid signed slot record", self.signed_file().display()))
     }
 
     /// Draw in the slots since the last draw, up to the one that L1's clock is in: the first that is won. Each is drawn once.
@@ -2062,6 +2095,10 @@ mod tests {
 
     /// Four members with a vote each, of whom three precommit `batch` for number `seq` in `round`: the lock, the committee and its roster. `c` is told what L1 says of their stake.
     fn lock_of(c: &mut Chain, seq: u64, round: u64, batch: Digest) -> (BlindCert, Committee, Vec<[u8; 32]>) {
+        cert_of(c, seq, round, batch, Phase::Precommit)
+    }
+
+    fn cert_of(c: &mut Chain, seq: u64, round: u64, batch: Digest, phase: Phase) -> (BlindCert, Committee, Vec<[u8; 32]>) {
         let keys: Vec<SigningKey> = (11..15).map(key).collect();
         let roster: Vec<[u8; 32]> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
         let entry = Handoff {
@@ -2077,7 +2114,7 @@ mod tests {
         let members: Vec<Member> = (0..4u32).map(|i| Member::new(&entry, i, &[i as u8 + 9; 32], 0..1, 1, 0).unwrap()).collect();
         let registrations: Vec<_> = members.iter().zip(&keys).map(|(m, k)| m.register(&entry, |b| k.sign(b).to_bytes())).collect();
         let com = Committee::new(entry, &roster, 0, &registrations).unwrap();
-        let ballot = Ballot { lane: Round { instance: HERE, epoch: 0, seq, round }, phase: Phase::Precommit, batch };
+        let ballot = Ballot { lane: Round { instance: HERE, epoch: 0, seq, round }, phase, batch };
         let votes: Vec<_> = members[..3].iter().map(|m| m.sign(&[ballot]).pop().unwrap()).collect();
         c.voters.insert(0, Weights { total: 4, of: roster.iter().map(|k| (*k, 1)).collect() });
         (BlindCert::gather(&com, ballot, &votes).unwrap(), com, roster)
@@ -2128,7 +2165,19 @@ mod tests {
         assert_eq!(again.next_seq(), 0);
         assert!(again.has(&root));
         assert!(again.signs(slot).is_err());
+        assert!(again.fast_block(&key(1), slot + 1, 0, &blind, public).is_err());
+        again.signs(slot + 1).unwrap();
+        assert_eq!(again.signed_position().unwrap(), (Some(slot + 1), Some((0, 0))));
         assert_eq!(again.shown(&blind), Some(root));
+
+        // A quorum's prevotes still protect this proposal and the
+        // maker's waiting orders while the lottery has another tip.
+        let (polka, _, _) = cert_of(&mut again, 0, slot, blind.root(), Phase::Prevote);
+        assert!(again.prefer(&polka).unwrap());
+        let other = again.unproved(&key(2), slot + 2, [42; 4], None).unwrap();
+        assert_eq!(again.told(&other, slot + 2), Ok(Verdict::Taken));
+        assert_eq!(again.pending_fast().unwrap().batch, blind.root());
+        assert_eq!(again.locked(), 0);
         let (lock, com, roster) = lock_of(&mut again, 0, slot, blind.root());
         assert_eq!(again.lock_by(&lock, &com, &roster), Ok(Verdict::Taken));
         assert_eq!((again.next_seq(), again.locked()), (1, 1));
