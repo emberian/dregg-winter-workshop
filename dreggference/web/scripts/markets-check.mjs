@@ -231,7 +231,7 @@ const VISITS = {
   // A batch of the hall closes when the ledger's slots have passed, and those pass when somebody does something.
   const back = async () => {
     const before = BigInt((await claim()).sets), give = own.getByRole("button", { name: /^Give back for/ });
-    await press("a set comes back", give, async () => { const c = await claim(); return BigInt(c.sets) < before || c.outcome !== null; });
+    await press("a set comes back", give, async () => { const c = await claim(); return BigInt(c.sets) < before; });
   };
   // A leg changes hands in the market's own hall: sold from 30 hundredths of a set and bought up to 60, so both are filled at one price between. A batch of the hall takes orders for three slots:
   // where the others' batches part the two orders, both come back whole, and they are sent again, four times at most.
@@ -258,11 +258,24 @@ const VISITS = {
   while ((await claim()).outcome === null && sets < 30) { await back(); sets++; }
   const over = await until("the ledger ends the market", async () => { const c = await claim(); return c.outcome && c; });
   assert.deepEqual([over.outcome.number, over.outcome.pays], ["0", ["10000000", "0"]]);
-  // One press for each note that has some of the leg.
-  while (await own.getByText(/of It is not/).count()) {
-    const press = own.getByRole("button", { name: /^Redeem [1-9]\d*$/ }).first();
-    await until("a leg to redeem, or none left", async () => await own.getByText(/of It is not/).count() === 0 || await press.isEnabled().catch(() => false));
-    if (await press.count()) { const was = await press.innerText(); await press.click(); await until("it is paid", async () => await press.count() === 0 || await press.innerText() !== was || await press.isEnabled().catch(() => false)); }
+  // A busy button changes its name. Only the decrease in the winning
+  // balance after a fresh read is evidence that a note was redeemed.
+  const winning = own.locator("li > strong").filter({ hasText: / of It is not$/ });
+  const balance = async () => {
+    const bad = own.locator('[data-is="failed"], [data-is="unconfirmed"]');
+    if (await bad.count()) throw new Error(await bad.first().innerText());
+    if (await own.getByText("Looking through the notes…").count()) return;
+    const [line] = await winning.allInnerTexts();
+    return line ? Number(line.split(" ")[0].replaceAll(",", "")) : 0;
+  };
+  const redeem = own.getByRole("button", { name: /^Redeem [1-9]\d*$/ }).first();
+  await until("a winning claim after give-backs", async () => await balance() > 0 && await redeem.isEnabled().catch(() => false));
+  for (let left = await balance(); left; ) {
+    const amount = Number((await redeem.innerText()).split(" ")[1]);
+    await redeem.click();
+    const next = left - amount;
+    await until("winning balance falls from " + left + " to " + next, async () => await balance() === next);
+    left = next;
   }
   await shot("claims-over");
   step(`${sets} sets came back, the ledger ended the market with nobody's word, and the leg was paid`);

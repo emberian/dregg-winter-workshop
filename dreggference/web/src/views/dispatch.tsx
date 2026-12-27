@@ -19,9 +19,9 @@ export const SaltFee = () => <>
   <Input name="fee" label="Fee in lamports" initial="0" />
 </>;
 
-type Wire = { kind: string } | { act: string };
+type Wire = { kind: string };
 type Draft = { request: Wire; facts: Fact[] };
-type Reply = { indicative?: boolean; queued?: number; orders?: number; promised?: boolean; seq?: number | string; preconf_digest_hex?: string; root_hex?: string;
+type Reply = { promised?: boolean; seq?: number | string; preconf_digest_hex?: string; root_hex?: string;
   moved?: string; zk?: boolean; address_hex?: string; gasUsed?: string; gas_used?: string };
 type Review = Draft & { scope: string; network: ReturnType<Chain["network"]>; url: string };
 function isReceipt(req: Wire, value: unknown): value is Reply {
@@ -29,8 +29,6 @@ function isReceipt(req: Wire, value: unknown): value is Reply {
   if (!v || typeof v !== "object" || "error" in v) return false;
   const seq = typeof v.seq === "number" ? Number.isSafeInteger(v.seq) && v.seq >= 0 :
     typeof v.seq === "string" && /^\d+$/.test(v.seq);
-  if ("act" in req) return v.indicative === true && (req.act === "root_book_order" ?
-    Number.isSafeInteger(v.queued) && v.queued! > 0 : seq && Number.isSafeInteger(v.orders) && v.orders! > 0);
   if ("promised" in v) return seq && typeof v.promised === "boolean";
   // Some desks return the executed EVM result instead of a preconfirmation.
   if (!v.root_hex || !/^[a-f0-9]{64}$/.test(v.root_hex)) return false;
@@ -72,10 +70,7 @@ export function Dispatch(p: { chain: Chain; name: string; scope: string; prepare
       if (!isReceipt(req, reply)) throw new Unanswered("The node returned an incomplete receipt.");
       if (chain.network() !== r.network || chain.url() !== r.url) return;
       setReceipt(reply);
-      // A preconfirmation precedes state publication. The directory will
-      // refresh at the certified batch. Market actions wait for that batch.
-      if ("act" in req) directory(chain).retry();
-      else if (reply.root_hex) void directory(chain).refreshEvm();
+      if (reply.root_hex) void directory(chain).refreshEvm();
     } catch (e) {
       setReview();
       setPending(e instanceof Unanswered);
@@ -102,7 +97,7 @@ export function Dispatch(p: { chain: Chain; name: string; scope: string; prepare
       </>}>{result => <>
         <p role="status">{typeof result().promised === "boolean" ?
           <>Submission receipt for <a href={"#/network/batch/" + result().seq}>batch {result().seq}</a>. {result().promised ? "Operator promise received." : "No operator promise."} Check inclusion and settlement in the batch.</> :
-          result().indicative ? (result().queued ? `Indicative queue now holds ${result().queued} orders. No assets moved.` : `Indicative clear of ${result().orders} orders. No assets moved.`) : "The node returned a result."}</p>
+          "The node returned a result."}</p>
         <Show when={result().root_hex}><Lines of={[["Resulting root", result().root_hex], ["Step", result().seq],
           ["Movement", result().moved], ["Gas used", result().gasUsed ?? result().gas_used ?? "Not reported"]]} /></Show>
         <details class="chapter"><summary>Node receipt</summary>

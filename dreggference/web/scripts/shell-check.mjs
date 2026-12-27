@@ -71,14 +71,12 @@ async function clearingChecks() {
   const node = (path, raw) => {
     if (path === "/markets/quote") {
       const req = JSON.parse(raw);
-      if (req.venue === "root_book") return { venue: word(5), indicative: true, requiredCash: "80", requiredGoods: ["0"] };
       if (req.venue === "dark_ladder") return { current: data["/markets"].darkLadder, cursorBefore: 1, cursorAfter: 0,
         netQuoteIntoVault: "-80", netBaseOut: "-1", certValid: true };
     }
     if (["/market", "/submit", "/evm/create", "/evm/step"].includes(path)) {
       sent.push({ path, raw, body: JSON.parse(raw) });
-      if (path !== "/market") return receipt;
-      return sent.at(-1).body.act === "root_book_order" ? { indicative: true, queued: 1 } : { indicative: true, orders: 1, seq: "3" };
+      return receipt;
     }
     if (path.startsWith("/explore/account/")) return { history: [], crossed: [] };
     return data[path] ?? null;
@@ -132,18 +130,9 @@ async function clearingChecks() {
     await page.getByText("Originally posted", { exact: true }).waitFor();
     check("margin links its covered market", (await text(page, "main")).includes("Weather") && await fit());
     await go("markets/blind-combinatorial", "RootBook");
-    const tier = page.getByRole("textbox", { name: "Tier 1 lots", exact: true });
-    await tier.fill("1.5");
-    await page.getByText(/needs whole lots/).waitFor();
-    check("invalid tier vector cannot send", sent.length === 0 && await button("Review practice order").isDisabled() && !await button("Send practice order").count());
-    await tier.fill("1");
-    const order = await dispatch("practice order");
-    check("RootBook submits quoted amounts and distinct salts", order.path === "/market" && order.body.act === "root_book_order" &&
-      order.body.cash_amount === 80 && order.body.good_amounts[0] === 0 && order.body.cash_salt_hex.length === 48 &&
-      order.body.good_salts_hex[0] !== order.body.cash_salt_hex && await fit());
-    await button("New request").click();
-    const clear = await dispatch("practice clear");
-    check("clear uses the bounded search", clear.body.act === "root_book_clear" && clear.body.search_budget === 4096);
+    await page.getByText("Inactive on this network.", { exact: true }).waitFor();
+    check("an indicative queue offers no orders or clears", sent.length === 0 &&
+      !await page.locator("main form, main input, main .go").count() && await fit());
     await go("markets/dark-ladder", "DarkLadder");
     const sign = async (act, index = 0) => {
       const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Shielded Price Ladder" })});
@@ -276,10 +265,9 @@ try {
   await page.goto(origin + "/#/nonesuch");
   check("unknown routes recover", /page not found/i.test(await text(page,"main h1")));
   await page.goto(origin + "/#/markets/interchain");
-  check("preview starts closed", !await page.locator('[data-testid="evm-onboarding-card"]').count());
-  await page.locator("summary", {hasText:"Ethereum escrow preview"}).click();
-  await page.locator('[data-testid="evm-onboarding-card"]').waitFor();
-  check("Ethereum preview requires deliberate expansion", await page.locator('[data-testid="evm-onboarding-card"]').isVisible());
+  await page.getByRole("region", { name: "Recorded prices" }).waitFor();
+  check("recorded prices offer no sample trades", !await page.locator('[data-testid="evm-onboarding-card"], [data-testid="ia-flow"]').count()
+    && !/sample liquidity|sample dealer|escrow preview|simulation/i.test(await text(page, "main")));
   await page.context().close();
 
   page = await open("/#/docs", "dark", { width: 390, height: 820 });

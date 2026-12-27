@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// `#/markets/interchain` in a browser, with no node behind it: both chains, local proof and API disclosures, both themes and a phone's width.
+// `#/markets/interchain` in a browser, with no node behind it: both chains, recorded proof and price disclosures, both themes and a phone's width.
 //   npm run build && node scripts/interchain-page-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed. $DIST is another build than dist/.
 import { createServer } from "node:http";
@@ -29,67 +29,34 @@ async function chain(id) {
   await page.goto(`${origin}/#/markets/interchain/${id}`);
   await page.waitForSelector('[data-testid="ia-hops"]');
   const snapshot = page.getByRole("region", { name: id === "base" ? "ETH on Uniswap" : "NVDA on Chainlink" });
-  const pending = /Pending/.test(await snapshot.innerText());
   check(`${id}: the first view shows a dated price without a simulated trade`,
     /\$[1-9][\d,.]+/.test(await snapshot.innerText()) && /UTC/.test(await snapshot.innerText()) &&
     !(await page.locator('[data-testid="ia-flow"], [data-testid="evm-onboarding-card"]').count()));
-  await page.getByRole("button", { name: "Run simulation" }).click();
-  await page.waitForSelector('[data-testid="ia-flow"]');
-  const verdict = page.locator('[data-testid="ia-verdict"]:visible').first(), code = () => verdict.getAttribute("data-code");
-  const disclose = name => page.locator("main summary", { hasText: name }).click();
-  const sums = async () => page.locator('[data-testid="ia-flow"] tfoot td.n').allInnerTexts(), shot = n => SHOTS && page.screenshot({ path: `${SHOTS}${id}-${n}.png`, fullPage: true });
+  check(`${id}: no sample trades or agent orders`, !await page.locator('main [data-intent], main input, main button:has-text("simulation")').count() &&
+    !/sample (dealer|liquidity)/i.test(await page.locator("main").innerText()));
   const wide = () => page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 
   check(`${id}: canonical chain page under Markets`,
     (await page.locator("main h1").innerText()) === (id === "base" ? "Base" : "Robinhood Chain") &&
     await page.locator('main a[href="#/markets/interchain"]').isVisible() &&
     await page.locator(`main a[href="#/markets/interchain/${id}"][aria-current=page]`).isVisible());
-  check(`${id}: the transaction holds, and every sum is nothing`, (await code()) === "ok" && (await sums()).length > 1 && (await sums()).every(s => s === "0"), `${await code()} ${await sums()}`);
   const hops = page.locator('[data-testid="ia-hops"] > li');
   check(`${id}: every step from the beacon block holds`, (await hops.count()) >= 7 && (await page.locator('[data-testid="ia-hops"] > li[data-is=holds]').count()) === (await hops.count()));
-  await page.locator(`input[aria-label="${id === "base" ? "Lots" : "NVDA"}"]`).focus();
-  const flow = () => page.locator('[data-testid="ia-flow"]').innerText(), was = await flow();
-  for (let k = 0; k < 6; k++) await page.keyboard.press("ArrowRight");
-  check(`${id}: another size is another transaction, which holds`, (await flow()) !== was && (await code()) === "ok" && (await sums()).every(s => s === "0"));
-  const amount = await flow();
+  await page.locator("main summary", { hasText: "Proof rules for this block" }).click();
   for (const t of ["light", "dark"]) {
     await page.emulateMedia({ colorScheme: t });
-    for (const [name, short] of [["Proof rules for this block", "rules"], ["Proofs and limits of the simulation", "verify"], ["Transaction data and local API", "api"]]) {
-      await disclose(name);
-      const inside = page.locator("main details[open]").filter({ has: page.locator("summary", { hasText: name }) });
-      const source = short === "api" ? inside.locator("[data-intent]") : inside.locator('a[href*=".lean"]').first();
-      check(`${id}, ${t}, ${name}: controls remain local to the simulation`,
-        await source.isVisible() && (await flow()) === amount && (await code()) === "ok" && (await wide()) <= 0);
-      await shot(`${short}-${t}`);
-      await disclose(name);
+    for (const width of [1320, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      check(`${id} ${t} ${width}: proof rules and dated price fit`, await snapshot.isVisible() &&
+        await page.locator('main details[open] a[href*=".lean"]').first().isVisible() && await wide() <= 0);
+      if (SHOTS) await page.screenshot({ path: `${SHOTS}${id}-${t}-${width}.png`, fullPage: true });
     }
   }
-  const hook = page.locator("[data-intent]"), schema = JSON.parse(await hook.getAttribute("data-intent-schema"));
-  check(`${id}: an intent with its schema`, schema.required.includes("chain") && schema.properties.chain.const === id);
-
-  if (id === "base") {
-    const back = page.locator('section[aria-label="Settlement back on Base"]');
-    check("base: the escrow would pay the solver", /pay [\d.]+ ETH/.test(await back.innerText()) && /not deployed/i.test(await back.innerText()));
-  } else {
-    const only = page.getByRole("checkbox", { name: "Require a confirmed assertion" });
-    await only.check(); check(`robinhood: only a confirmed assertion, and this one is ${pending ? "pending" : "confirmed"}`, (await code()) === (pending ? "OrbitAssertionUnconfirmed" : "ok"), await code());
-  }
-  await page.setViewportSize({ width: 390, height: 844 });
-  check(`${id}: a phone's width`, (await wide()) <= 0, `${await wide()} px too wide`); await shot("phone");
-  const readable = await page.locator('[data-testid="ia-flow"]').evaluate(table =>
-    [...table.tBodies[0].rows].every(row => row.cells[0].clientHeight < 3 * parseFloat(getComputedStyle(row.cells[0]).lineHeight) &&
-      [...row.cells].slice(1).every((cell, i) => !cell.clientWidth || getComputedStyle(cell, "::before").content.includes(table.tHead.rows[0].cells[i + 1].innerText))));
-  check(`${id}: each phone transfer keeps its leg readable and names each visible asset`, readable);
-  await page.getByRole("button", { name: "Close simulation" }).click();
-  check(`${id}: closing the simulation restores the price`, await snapshot.isVisible() && !await page.locator('[data-testid="ia-flow"]').count());
   await context.close();
 }
 try {
   await Promise.all([chain("base"), chain("robinhood")]);
   const page = await browser.newPage(); await page.route(u => u.origin !== origin, r => r.fulfill({ status: 200, contentType: "application/json", body: '{"error":"no node"}' }));
-  const asked = [];
-  await page.exposeFunction("asked", method => { asked.push(method); });
-  await page.addInitScript(() => { window.ethereum = { request: async ({ method }) => { window.asked(method); return /ccounts$/.test(method) ? ["0x" + "11".repeat(20)] : method === "eth_chainId" ? "0x2105" : null; } }; });
   await page.goto(origin + "/#/markets/interchain");
   const prices = page.getByRole("region", { name: "Recorded prices" });
   await prices.waitFor();
@@ -103,16 +70,7 @@ try {
   check("The chain switch updates the URL", page.url().endsWith("#/markets/interchain/robinhood"));
   await page.locator('main a[href="#/markets/interchain"]').click();
   await prices.waitFor();
-  await page.locator("summary", { hasText: "Ethereum escrow preview" }).click();
-  await page.locator('[data-testid="evm-onboarding-card"]').waitFor();
-  check("Escrow preview opens only on request", await prices.isVisible());
-  // Its note and its vault are placeholders, so whatever address is entered and whatever wallet is there, nothing can be signed or paid.
-  const card = page.locator('[data-testid="evm-onboarding-card"]');
-  await card.getByRole("button", { name: /^Connect/ }).click();
-  await card.getByText(/Connected Ethereum maker/).waitFor();
-  await card.getByLabel(/escrow/i).fill("0x" + "ab".repeat(20));
-  const acts = card.locator(".go button").filter({ hasText: /sign|fund|draft/i }), before = asked.length;
-  check("The escrow preview never signs or pays", await acts.count() > 0 && (await acts.evaluateAll(l => l.every(b => b.disabled))) && !asked.some(m => /send|sign/i.test(m)) && asked.length === before);
+  check("The index offers no sample transaction", !await page.getByText(/Ethereum escrow preview|Private swap|Price collar/).count());
   await page.setViewportSize({ width: 390, height: 820 });
   await page.evaluate(() => document.querySelectorAll("main details").forEach(d => { d.open = true; }));
   check("Opened to the last detail it fits a phone", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

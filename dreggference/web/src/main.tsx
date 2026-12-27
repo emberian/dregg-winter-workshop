@@ -211,7 +211,6 @@ function MarketDeck(p: { chain: Chain }) {
       <For each={["pool", "proved", "clmm", "book", "hall"] as const}>{kind =>
         <Show when={dir.all().some(t => t.kind === kind)}><a href={route(kind)}>{KINDS[kind].many}</a></Show>
       }</For>
-      <a href="#/markets/root-book">RootBook</a>
     </nav>
   </section>;
 }
@@ -516,7 +515,6 @@ function App() {
               <Show when={chain.runs().markets}><a href="#/markets/new">Open a claim market</a></Show>
               <a href="#/network/chains">Followed chains</a>
               <a href="#/network/sealed">Sealed orders</a>
-              <a href="#/markets/root-book">RootBook</a>
               <a href="#/markets/interchain">Interchain</a>
             </nav></Show>
           </div>

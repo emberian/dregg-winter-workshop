@@ -14,7 +14,7 @@ import { actionFee, bearerAction, type BearerOrder, type BearerQuote, checkBeare
 import { Choice, Copy, CopyButton, Facts, Field, Go, Panel, Rows, bad, doing, good } from "../ui";
 
 type Desk = {
-  chain: Chain; all: Markets & { rootBook?: unknown };
+  chain: Chain; all: Markets;
   claim: string | undefined; refresh: () => void;
   /** The visitor's wallet, which signs what the ledger's plain legs can say. */
   session: Session;
@@ -39,7 +39,6 @@ export function MarketInstruments(p: Desk & { enabled: boolean; children: JSX.El
       <button type="button" aria-pressed={tab() === "depth"} onClick={() => setTab("depth")}>Price ladder</button>
       <button type="button" aria-pressed={tab() === "liquidity"} onClick={() => setTab("liquidity")}>Liquidity &amp; rewards</button>
       <button type="button" aria-pressed={tab() === "margin"} onClick={() => setTab("margin")}>Portfolio margin</button>
-      <Show when={p.all.rootBook}><a href="#/markets/root-book">Build a bundle</a></Show>
     </nav></Show>
     <div hidden={tab() !== "trade"}>{p.children}</div>
     <ErrorBoundary fallback={<p class="notice">The node’s market data could not be read.</p>}>

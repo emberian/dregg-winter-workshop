@@ -136,11 +136,23 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
   /** Batches until the last one that it looks at. One is made when somebody sends something, and not by the clock. */
   const left = () => { const last = [m().watch, ...(m().watch.given ? [m().watch.given!.watch] : [])].reduce((a, w) => BigInt(w.until) > a ? BigInt(w.until) : a, 0n) - p.slot; return last > 0n ? last : 0n; };
   const early = () => m().watch.asks.of === "touches" && !m().watch.given;
-  const [mine, { refetch }] = createResource(() => p.session.me() ? [address(), m().notes, m().sets, p.session.me()!.publicKey] as const : undefined, async ([market, , , owner]) => {
-    try { return { market, owner, claims: await p.session.ledger().claimsIn(market) }; } catch (e) { return { market, owner, error: said(e) }; }
+  // Each batch replaces the market object, even when none of its notes changed.
+  // Avoid restarting a long scan for every unrelated batch. A new wallet, vault
+  // or market must never inherit the previous scan, including during a refresh.
+  const source = createMemo(() => {
+    const owner = p.session.me()?.publicKey, network = p.chain.network();
+    if (!owner || !network) return;
+    return { owner, network, market: address(), notes: m().notes, sets: m().sets, over: over() };
+  }, undefined, { equals: (a, b) => a?.owner === b?.owner && a?.network === b?.network &&
+    a?.market === b?.market && a?.notes === b?.notes && a?.sets === b?.sets && a?.over === b?.over });
+  const [mine, { refetch }] = createResource(source, async key => {
+    try { return { key, claims: await p.session.ledger().claimsIn(key.market) }; }
+    catch (e) { return { key, error: said(e) }; }
   });
-  /** Of this wallet in this market: the answer for another one is nobody's here. */
-  const held = () => { const l = mine.latest; return l && l.owner === p.session.me()?.publicKey && l.market === address() ? l : undefined; };
+  const held = () => {
+    const l = mine.latest, now = source();
+    return l && now && l.key.owner === now.owner && l.key.network === now.network && l.key.market === now.market ? l : undefined;
+  };
   const legs = createMemo(() => { const l = good(held())?.claims ?? []; return m().of.legs.map((name, leg) => ({ name, leg, notes: l.filter((c: Claim) => c.leg === leg).map((c: Claim) => BigInt(c.amount)) })); });
   const most = (l: readonly bigint[]) => l.reduce((a, b) => b > a ? b : a, 0n), sum = (l: readonly bigint[]) => l.reduce((a, b) => a + b, 0n);
   // A whole set comes of one note of each leg.
@@ -161,8 +173,8 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
   const giveBack = doing(async () => {
     const n = units(back(), 0);
     if (!n || n > whole()) throw new Error(`You can give back up to ${some(Number(whole()), "set")}.`);
-    const said = await p.session.act(l => l.claimBack(address(), n));
-    await refetch(); return said;
+    try { return await p.session.act(l => l.claimBack(address(), n)); }
+    finally { await refetch(); }
   });
 
   return <div class="columns">
@@ -222,7 +234,7 @@ function One(p: { chain: Chain; session: Session; of: ClaimMarket; ready: boolea
             <Show when={legs().some(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} fallback={<p class="empty">{mine.loading ? "Looking through the notes…" : "No matching claims in this wallet."}</p>}>
               <ul class="log"><Rows each={legs().filter(l => l.notes.length && (p.leg === undefined || p.leg === l.leg))} by={l => String(l.leg)}>{l => <Leg session={p.session} of={m()} leg={l.leg} name={l.name} has={sum(l.notes)} most={most(l.notes)} reading={mine.loading || giveBack.state().is === "busy"} done={() => void refetch()} />}</Rows></ul>
               <Show when={!over()}><p class="fine">The ledger ends the market {left() === 0n ? "with one of the next batches" : `after ${some(Number(left()), "more batch", "more batches")}`}. Then you can redeem them here.</p></Show>
-              <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" quiet /></div></Show>
+              <Show when={whole() > 0n}><div class="form"><Field name={`Give sets back, up to ${count(whole())}`} value={back()} set={setBack} numeric /><Go of={giveBack} name={`Give back for ${sol(m().of.q)} each`} busy="Proving on this device…" disabled={mine.loading} quiet /></div></Show>
             </Show>
           </Show>
         </Show>
@@ -336,5 +348,5 @@ function Leg(p: { session: Session; of: ClaimMarket; leg: number; name: string; 
     <Show when={each() !== undefined}><span>{each() ? `worth ${sol(p.has * each()!)}` : "paid nothing"}</span>
       <Show when={each()}><Go of={redeem} name={`Redeem ${count(p.most)}`} busy="Proving on this device…" disabled={p.reading} /><p class="fine">Redeeming pays your account, so everybody sees that it held {count(p.most)} of {p.name}.</p></Show></Show>
     <details><summary>Send claims</summary><div class="form"><Field name="How many" value={amount()} set={setAmount} numeric /><Field name="Payment address" value={to()} set={setTo} area />
-      <Go of={pay} name="Send claims" busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></li>;
+      <Go of={pay} name="Send claims" disabled={p.reading} busy="Proving on this device…" quiet /><p class="fine">The ledger shows neither which leg it was, how many, nor to whom.</p></div></details></li>;
 }
