@@ -1503,7 +1503,9 @@ dependencies = [
  "dsig-slab",
  "dsig-solana-wire",
  "getrandom 0.2.17",
+ "libm",
  "panzk-unimodular-clearing",
+ "sha3",
  "zeroize",
 ]
 

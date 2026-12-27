@@ -373,6 +373,63 @@ fn two_input_job_and_consolidate_job_prove_and_verify() {
 }
 
 #[test]
+fn l1_window_ticket_sealing_job_matches_committee_opener() {
+    use solana2_prover::encode_l1_window_ticket_job;
+    use solana2_prover::slot_encrypt::{
+        GgmTicketMaster, GgmTicketVerdict, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup,
+        l1_entry_header, l1_window_of_slot, l1_window_slab_ticket, open_l1_window_ticket,
+    };
+
+    let vault = [0x42; 32];
+    let epoch_num = 3u64;
+    let k: u8 = 8; // 256-slot windows (distinct from K = 6 default)
+    let slot = 512_042u64;
+    let window = l1_window_of_slot(slot, k);
+    let tickets_log2 = 2u8;
+    let first_slab = (window >> tickets_log2) as u32;
+    let seed = [0x51; 32];
+    let setup = Setup::new_single_use(seed, 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, epoch_num, [0x10 + i as u8; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, tickets_log2, first_slab, 1).unwrap()).collect();
+    let keys = L1WindowKeys {
+        seed,
+        epoch: epoch_num,
+        threshold: 3,
+        tickets_log2,
+        slabs_log2: 1,
+        first_slab,
+        roots: trees.iter().map(|t| t.root()).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(keys.clone()).unwrap();
+    let cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], window).unwrap()).collect();
+    let header = l1_entry_header(&[0; 32], 0, &[0xA1; 32], &[0xB2; 32], 3, 0);
+    let plaintext = br#"{"kind":"create_account","note":"timed-forced-k8"}"#;
+
+    let job = encode_l1_window_ticket_job(&vault, &header, window, &[0x77; 32], &keys, &cols, plaintext);
+    let payload = prove(&job).unwrap();
+    assert_eq!(&payload[..8], &window.to_le_bytes());
+    assert_eq!(&payload[8..16], &epoch_num.to_le_bytes());
+
+    // Zero seed must be rejected.
+    let bad_seed = encode_l1_window_ticket_job(&vault, &header, window, &[0; 32], &keys, &cols, plaintext);
+    assert!(prove(&bad_seed).is_err());
+
+    // Committee opens with 3-of-4 releases and recovers exact plaintext.
+    let (slab_id, ticket_j) = l1_window_slab_ticket(window, tickets_log2).unwrap();
+    let mut ticket = w_epoch.ticket(window, &cols).unwrap();
+    for m in &mut masters[..3] {
+        ticket.admit_release(&m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).unwrap();
+    }
+    match open_l1_window_ticket(&ticket, &vault, &header, &payload).unwrap() {
+        GgmTicketVerdict::Valid { plaintext: opened, .. } => assert_eq!(opened, plaintext),
+        GgmTicketVerdict::Void => panic!("expected Valid opening"),
+    }
+    // Wrong entry header yields Void.
+    let wrong_header = l1_entry_header(&[0; 32], 1, &[0xA1; 32], &[0xB2; 32], 3, 0);
+    assert_eq!(open_l1_window_ticket(&ticket, &vault, &wrong_header, &payload).unwrap(), GgmTicketVerdict::Void);
+}
+
+#[test]
 fn offline_lattice_tibe_sealer_job_matches_master_pk_and_rejects_wrong_pin() {
     use solana2_prover::lattice_tibe::{
         C1Params, Ciphertext, Mpk, PoolSampler, RingCtx, ShamirCtx, TibeBatchId, TibeSealJob,

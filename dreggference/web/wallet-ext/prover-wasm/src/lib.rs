@@ -63,6 +63,10 @@ pub mod flow_admit;
 #[path = "../../../../../panzk/crates/panzk-tibe/src/solana_squared/lattice_tibe.rs"]
 #[allow(dead_code)]
 pub mod lattice_tibe;
+#[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-sequencing/src/solana_squared/slot_encrypt.rs"]
+#[allow(dead_code, unused_imports)]
+pub mod slot_encrypt;
 
 /// What a market of claims comes to, as a function of the states of ledgers and chains.
 #[cfg(feature = "spends")]
@@ -213,6 +217,8 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(feature = "spends")]
         Some(lattice_tibe::PROVER_SEAL_JOB_TAG) => lattice_tibe::TibeSealJob::from_payload(&job[8..])?.execute(),
         #[cfg(feature = "spends")]
+        Some(L1_WINDOW_TICKET_JOB) => seal_l1_window_ticket_job(&job[8..]),
+        #[cfg(feature = "spends")]
         Some(b"SSQZODA1") => frozen_reader::replay_job(job),
         #[cfg(feature = "credentials")]
         Some(vc_job::TAG) => vc_job::answer(&job[8..], true),
@@ -317,6 +323,112 @@ fn prove_flow_admit(bytes: &[u8]) -> Result<Vec<u8>, String> {
         wipe(&mut job);
         res
     }
+}
+
+/// Job tag for sealing a timed forced L1 kind-3 entry (`seal_window_log2 in 1..=8`) using
+/// [`slot_encrypt::seal_l1_window_ticket`] without adding any lattice sealing bloat to `wallet.wasm`.
+#[cfg(feature = "spends")]
+pub const L1_WINDOW_TICKET_JOB: &[u8; 8] = b"SSQL1WT1";
+
+/// Encode a canonical `SSQL1WT1` window-ticket sealing job for [`prove`].
+#[cfg(feature = "spends")]
+pub fn encode_l1_window_ticket_job(
+    vault: &Hash,
+    entry_header: &[u8; slot_encrypt::L1_ENTRY_HEADER_BYTES],
+    window: u64,
+    raw_seed: &[u8; slot_encrypt::GGM_TAPE_BYTES],
+    keys: &slot_encrypt::L1WindowKeys,
+    columns: &[slot_encrypt::SingleUseTicketColumn],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut w = wire::WireWriter::new();
+    w.raw(L1_WINDOW_TICKET_JOB);
+    w.raw(vault);
+    w.raw(entry_header);
+    w.u64(window);
+    w.raw(raw_seed);
+    w.raw(&keys.seed);
+    w.u64(keys.epoch);
+    w.u32(keys.threshold);
+    w.raw(&[keys.tickets_log2, keys.slabs_log2]);
+    w.u32(keys.first_slab);
+    w.u32(keys.roots.len() as u32);
+    for root in &keys.roots {
+        w.raw(root);
+    }
+    w.u32(columns.len() as u32);
+    for c in columns {
+        w.u32(c.member as u32);
+        w.u32(c.slab_id);
+        w.u32(c.ticket_j);
+        w.blob(&c.u_bytes);
+        w.u32(c.path.len() as u32);
+        for h in &c.path {
+            w.raw(h);
+        }
+    }
+    w.blob(plaintext);
+    w.finish()
+}
+
+#[cfg(feature = "spends")]
+fn seal_l1_window_ticket_job(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use slot_encrypt::{L1_ENTRY_HEADER_BYTES, L1WindowEpoch, L1WindowKeys, SingleUseTicketColumn, seal_l1_window_ticket};
+    let mut r = wire::WireReader::new(bytes).map_err(|e| e.to_string())?;
+    let vault: Hash = r.arr().map_err(|e| e.to_string())?;
+    let entry_header: [u8; L1_ENTRY_HEADER_BYTES] = r.arr().map_err(|e| e.to_string())?;
+    let window = r.u64().map_err(|e| e.to_string())?;
+    let mut raw_seed = zeroize::Zeroizing::new(r.arr::<32>().map_err(|e| e.to_string())?);
+    if *raw_seed == [0; 32] {
+        return Err("Missing window ticket sealing randomness.".into());
+    }
+    let seed: Hash = r.arr().map_err(|e| e.to_string())?;
+    let epoch = r.u64().map_err(|e| e.to_string())?;
+    let threshold = r.u32().map_err(|e| e.to_string())?;
+    let [tickets_log2, slabs_log2] = r.arr::<2>().map_err(|e| e.to_string())?;
+    let first_slab = r.u32().map_err(|e| e.to_string())?;
+    let n_roots = r.u32().map_err(|e| e.to_string())? as usize;
+    if !(4..=2048).contains(&n_roots) {
+        return Err("Invalid window key root count.".into());
+    }
+    let mut roots = Vec::with_capacity(n_roots);
+    for _ in 0..n_roots {
+        roots.push(r.arr::<32>().map_err(|e| e.to_string())?);
+    }
+    let n_cols = r.u32().map_err(|e| e.to_string())? as usize;
+    if n_cols > n_roots {
+        return Err("Too many window ticket columns.".into());
+    }
+    let mut columns = Vec::with_capacity(n_cols);
+    for _ in 0..n_cols {
+        let member = r.u32().map_err(|e| e.to_string())? as usize;
+        let slab_id = r.u32().map_err(|e| e.to_string())?;
+        let ticket_j = r.u32().map_err(|e| e.to_string())?;
+        let u_bytes = r.blob(65_536).map_err(|e| e.to_string())?.to_vec();
+        let n_path = r.u32().map_err(|e| e.to_string())? as usize;
+        if n_path > 32 {
+            return Err("Invalid window column Merkle path length.".into());
+        }
+        let mut path = Vec::with_capacity(n_path);
+        for _ in 0..n_path {
+            path.push(r.arr::<32>().map_err(|e| e.to_string())?);
+        }
+        columns.push(SingleUseTicketColumn { member, slab_id, ticket_j, u_bytes, path });
+    }
+    let plaintext = r.blob(dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD).map_err(|e| e.to_string())?;
+    r.end().map_err(|e| e.to_string())?;
+
+    let keys = L1WindowKeys { seed, epoch, threshold, tickets_log2, slabs_log2, first_slab, roots };
+    let w_epoch = L1WindowEpoch::new(keys).map_err(|e| format!("Invalid window epoch keys: {e:?}"))?;
+    let ticket = w_epoch.ticket(window, &columns).map_err(|e| format!("Invalid window ticket columns: {e:?}"))?;
+    let (payload, mut tape) = seal_l1_window_ticket(&ticket, &vault, &entry_header, plaintext, &raw_seed)
+        .map_err(|e| format!("seal_l1_window_ticket failed: {e:?}"))?;
+    tape.zeroize();
+    raw_seed.zeroize();
+    if payload.len() > dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD {
+        return Err("Sealed window ticket exceeds max L1 inbox payload.".into());
+    }
+    Ok(payload)
 }
 
 #[cfg(feature = "spends")]

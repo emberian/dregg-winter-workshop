@@ -16,9 +16,11 @@ doctest = false
 default = ["spends", "credentials"]
 spends = [
     "dep:chacha20poly1305",
+    "dep:libm",
     "dep:panzk-unimodular-clearing",
     "dep:dsig-solana-wire",
     "dep:dreggference-wire",
+    "dep:sha3",
 ]
 credentials = ["dep:dsig-sidecar"]
 # For shared memory (`wasm32-wasip1-threads`): the engine runs on the threads that `webgpu-prover/threads.ts` gives it.
@@ -38,6 +40,8 @@ required-features = ["spends", "credentials"]
 
 [dependencies]
 chacha20poly1305 = { version = "0.10", optional = true }
+libm = { version = "0.2", optional = true }
+sha3 = { version = "0.10", optional = true }
 panzk-unimodular-clearing = { path = "../../../../panzk/crates/panzk-unimodular-clearing", optional = true }
 dregg-authmesh = { path = "../../../../identity/crates/dregg-authmesh" }
 dregg-tab = { path = "../../../../identity/crates/dregg-tab", default-features = false, features = ["alloc"] }
