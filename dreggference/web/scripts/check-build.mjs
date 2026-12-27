@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { brotliDecompressSync } from "node:zlib";
+import { Core } from "../wallet-ext/src/core.ts";
+import { prover } from "../wallet-ext/src/prover.ts";
 
 const web = resolve(import.meta.dirname, "..");
 const root = resolve(web, "../..");
@@ -47,7 +49,64 @@ function tools(stage) {
   }
 }
 
-test("a clean production build ships all wallet and prover modules", () => {
+// Measure the shipped bytes, including the threaded alternatives that Vite selects on isolated pages.
+const packedBudget = {
+  wallet: 340_000,
+  prover: 1_600_000, "prover.threads": 1_600_000,
+  "prover.credentials": 1_500_000, "prover.credentials.threads": 1_500_000,
+  names: 1_600_000, "names.threads": 1_600_000,
+  art: 1_400_000, "art.threads": 1_400_000,
+};
+
+async function keygen(bytes) {
+  // A fresh instance per sample prevents reuse of the previous vault's one-time tree.
+  const times = [];
+  let expected;
+  for (let i = 0; i < 3; i++) {
+    const core = await Core.load(bytes);
+    const start = performance.now();
+    core.open(new Uint8Array(32).fill(7));
+    const { publicKey } = core.call("account");
+    const { address } = core.call({ address: { nonce: "1" } });
+    const opened = performance.now();
+    const root = core.call({ oneTimeKeyIn: { vault: "08".repeat(32) } });
+    const end = performance.now();
+    core.lock();
+    assert.match(publicKey, /^[0-9a-f]{64}$/);
+    assert.match(address, /^[0-9a-f]{2048,}$/);
+    assert.match(root, /^[0-9a-f]{64}$/);
+    expected ??= { publicKey, address, root };
+    assert.deepEqual({ publicKey, address, root }, expected);
+    times.push(end - start);
+    console.log(`wallet keys and receive address ${(opened - start).toFixed(1)} ms, one-time tree ${(end - opened).toFixed(1)} ms`);
+  }
+  const median = times.sort((a, b) => a - b)[1];
+  assert.ok(median <= 1_500, `wallet key generation took ${median.toFixed(1)} ms, budget 1500 ms`);
+}
+
+async function spendBudget(stage, bytes) {
+  // Generate the fixture in the scratch tree. Its reference proof has passed
+  // Spend::check with the expected scope, profile, nullifier and commitments.
+  execFileSync("cargo", ["test", "--locked", "--no-default-features", "--features", "spends",
+    "--test", "prover", "standard128_spend_budget", "--", "--ignored", "--exact", "--nocapture", "--test-threads=1"], {
+    cwd: join(web, "wallet-ext/prover-wasm"), stdio: "inherit",
+    env: { ...env, DSIG_THREADS: "4", RAYON_NUM_THREADS: "4", CARGO_PROFILE_TEST_DEBUG: "0", SSQ_WASM_BENCH_DIR: stage },
+  });
+  const job = readFileSync(join(stage, "standard128.job"));
+  const reference = readFileSync(join(stage, "standard128.spend"));
+  const load = async () => bytes;
+  const prove = prover(load, load, load, true);
+  for (const phase of ["cold", "warm"]) {
+    const start = performance.now();
+    const proof = await prove(Uint8Array.from(job));
+    const elapsed = performance.now() - start;
+    assert.ok(reference.equals(proof), "Standard128 WASM spend differs from the verified native proof");
+    console.log(`Standard128 spend, one WASM thread (${phase}) ${elapsed.toFixed(1)} ms`);
+    assert.ok(elapsed <= 6_000, `${phase} Standard128 WASM proof took ${elapsed.toFixed(1)} ms, budget 6000 ms`);
+  }
+}
+
+test("a clean production build ships the wallet and provers within size, key generation and spend budgets", async () => {
   const stage = mkdtempSync(join(tmpdir(), "web-build-"));
   const page = join(stage, "dreggference/web");
   try {
@@ -75,10 +134,18 @@ test("a clean production build ships all wallet and prover modules", () => {
       const file = modules.find(f => f.startsWith(stem + "-"));
       assert.ok(file, "missing from dist: " + stem);
       const bytes = readFileSync(join(assets, file));
-      assert.ok(bytes.equals(brotliDecompressSync(readFileSync(join(assets, file + ".br")))), "bad Brotli asset: " + file);
+      const packed = readFileSync(join(assets, file + ".br"));
+      assert.ok(bytes.equals(brotliDecompressSync(packed)), "bad Brotli asset: " + file);
+      if (stem in packedBudget) {
+        const limit = packedBudget[stem];
+        console.log(`${file}: ${packed.length} bytes under Brotli (limit ${limit})`);
+        assert.ok(packed.length <= limit, `${file}: ${packed.length} packed bytes exceeds ${limit}`);
+      }
       const module = new WebAssembly.Module(bytes);
       const exports = new Set(WebAssembly.Module.exports(module).map(e => e.name));
+      if (stem === "prover") await spendBudget(stage, bytes);
       if (stem === "wallet") {
+        await keygen(bytes);
         assert.deepEqual(WebAssembly.Module.imports(module), [], "wallet must have no imports");
         for (const name of ["ssq_alloc", "ssq_free", "ssq_open", "ssq_open_prf", "ssq_lock", "ssq_job", "ssq_call"]) {
           assert.ok(exports.has(name), "missing wallet export: " + name);

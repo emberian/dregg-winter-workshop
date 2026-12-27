@@ -18,7 +18,7 @@ fi
 export RUSTFLAGS="-Zlocation-detail=none -C target-feature=+simd128,+bulk-memory --cfg getrandom_backend=\"custom\" --remap-path-prefix=$ROOT=workshop --remap-path-prefix=$REGISTRY=cargo --remap-path-prefix=$SYSROOT=rust"
 # An import-free wallet can only trap on panic. Compile std with the same
 # abort strategy as the wallet so it does not link a second reporting path.
-CARGO_PROFILE_RELEASE_PANIC=immediate-abort cargo "+$TOOLCHAIN" build -Zpanic-immediate-abort -Zbuild-std=std,panic_abort --release --locked --target wasm32-unknown-unknown -j"${CARGO_BUILD_JOBS:-4}"
+CARGO_PROFILE_RELEASE_PANIC=immediate-abort cargo "+$TOOLCHAIN" build -Zpanic-immediate-abort -Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size --release --locked --target wasm32-unknown-unknown -j"${CARGO_BUILD_JOBS:-4}"
 FEATURES="--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals"
 LINKED="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/solana2_wallet.wasm"
 WORK="$(mktemp -d)"
@@ -31,10 +31,10 @@ wasm-metadce $FEATURES -f "$WORK/interface.json" "$LINKED" -o "$WORK/wallet.wasm
 # shellcheck disable=SC2086
 wasm-opt $FEATURES --zero-filled-memory --memory-packing -O1 --simplify-globals-optimizing --dae-optimizing "$WORK/wallet.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
-# Every visitor fetches it, packed (`scripts/pack.mjs`), before the page can sign anything. The limit is no requirement of a browser:
-# it is there to notice a prover that somebody links in by mistake. Raise it when the wallet does more.
-PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z; console.log(z.brotliCompressSync(require("node:fs").readFileSync(process.argv[1]), { params: { [c.BROTLI_PARAM_LGWIN]: 24 } }).length)' "$OUT/wallet.wasm")"
-[ "$PACKED" -lt 400000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 400,000" >&2; exit 1; }
+# Use the same window and length hint as scripts/pack.mjs. The production
+# build also checks the actual .br payload and its decompressed contents.
+PACKED="$(node -e 'const z = require("node:zlib"), { constants: c } = z, b = require("node:fs").readFileSync(process.argv[1]); console.log(z.brotliCompressSync(b, { params: { [c.BROTLI_PARAM_LGWIN]: c.BROTLI_MAX_WINDOW_BITS, [c.BROTLI_PARAM_SIZE_HINT]: b.length } }).length)' "$OUT/wallet.wasm")"
+[ "$PACKED" -le 340000 ] || { echo "wallet.wasm is $PACKED bytes under Brotli, over 340,000" >&2; exit 1; }
 # A bare /root also matches the protocol label whir/root on a root build.
 ! LC_ALL=C grep -aFq -- "${HOME%/}/" "$OUT/wallet.wasm" || { echo "wallet.wasm names $HOME" >&2; exit 1; }
 echo "$OUT/wallet.wasm $SIZE bytes, $PACKED under Brotli"
