@@ -194,9 +194,6 @@ local notation "eqS" => PanZk.ZkLean.VkRefinement.Proofs.symm
 
 noncomputable section
 
-theorem left {a b : Prop} (h : And a b) : a := And.rec (motive := fun _ => a) (fun x _ => x) h
-theorem right {a b : Prop} (h : And a b) : b := And.rec (motive := fun _ => b) (fun _ y => y) h
-
 /-- No fee is at most any share of any amount. -/
 theorem no_fee (c x fee : Nat) (h : fee = Z) : Le (mul c fee) x :=
   Exists.intro x (eqT (congrArg (fun t => add (mul c t) x) h) (zero_add x))
@@ -207,12 +204,17 @@ theorem feeless_keeps (cap : Bits) (m : Nat) :
         (Rel.and (Rel.le (Poly.at n1) (Poly.num cap)) (Rel.le (Poly.mul (Poly.num hundred) (Poly.at n3)) (Poly.at n1)))))
       (Pins.cons Z (Pins.cons n1 Pins.nil)) (Pins.cons n2 (Pins.cons n3 (Pins.cons n4 Pins.nil))) feelessGates(cap) :=
   fun w _ h =>
-    have g₁ : w n5 = num cap := left h
-    have g₂ : add (w n1) (w n6) = w n5 := left (right h)
-    have g₃ : w n3 = Z := left (right (right h))
-    have g₄ : add (w n3) (w n2) = w n1 := left (right (right (right h)))
-    have g₅ : add (w n1) (w n4) = w Z := left (right (right (right (right h))))
-    And.intro g₄ (And.intro g₅ (And.intro (Exists.intro (w n6) (eqT g₂ g₁)) (no_fee (num hundred) (w n1) (w n3) g₃)))
+    And.rec (fun (g₁ : w n5 = num cap) r₁ =>
+      And.rec (fun (g₂ : add (w n1) (w n6) = w n5) r₂ =>
+        And.rec (fun (g₃ : w n3 = Z) r₃ =>
+          And.rec (fun (g₄ : add (w n3) (w n2) = w n1) r₄ =>
+            And.rec (fun (g₅ : add (w n1) (w n4) = w Z) _ =>
+              And.intro g₄ (And.intro g₅ (And.intro (Exists.intro (w n6) (eqT g₂ g₁)) (no_fee (num hundred) (w n1) (w n3) g₃))))
+              r₄)
+            r₃)
+          r₂)
+        r₁)
+      h
 
 /-- The seven words for the balance `b` and the amount `a`, with `d` left and `r` under the cap `c`. -/
 def seven (b a d c r : Nat) : Nat → Nat := cons b (cons a (cons a (cons Z (cons d (cons c (cons r zeros))))))
@@ -220,13 +222,16 @@ def seven (b a d c r : Nat) : Nat → Nat := cons b (cons a (cons a (cons Z (con
 theorem feeless_serves (cap : Bits) (m : Nat) :
     Serves m (Rel.and (Rel.le (Poly.at n1) (Poly.at Z)) (Rel.le (Poly.at n1) (Poly.num cap))) (Pins.cons Z (Pins.cons n1 Pins.nil)) feelessGates(cap) :=
   fun p _ q =>
-    Exists.rec (motive := fun _ => Exists (fun w : Nat → Nat => And (sat m w feelessGates(cap)) (reads w (Pins.cons Z (Pins.cons n1 Pins.nil)) p)))
-      (fun d hd => Exists.rec (motive := fun _ => Exists (fun w : Nat → Nat => And (sat m w feelessGates(cap)) (reads w (Pins.cons Z (Pins.cons n1 Pins.nil)) p)))
-        (fun r hr => Exists.intro (seven (p Z) (p n1) d (num cap) r)
-          (And.intro (And.intro rfl (And.intro hr (And.intro rfl (And.intro (zero_add (p n1)) (And.intro hd True.intro)))))
-            (And.intro rfl (And.intro rfl True.intro))))
-        (right q))
-      (left q)
+    And.rec (motive := fun _ => Exists (fun w : Nat → Nat => And (sat m w feelessGates(cap)) (reads w (Pins.cons Z (Pins.cons n1 Pins.nil)) p)))
+      (fun q₁ q₂ =>
+        Exists.rec (motive := fun _ => Exists (fun w : Nat → Nat => And (sat m w feelessGates(cap)) (reads w (Pins.cons Z (Pins.cons n1 Pins.nil)) p)))
+          (fun d hd => Exists.rec (motive := fun _ => Exists (fun w : Nat → Nat => And (sat m w feelessGates(cap)) (reads w (Pins.cons Z (Pins.cons n1 Pins.nil)) p)))
+            (fun r hr => Exists.intro (seven (p Z) (p n1) d (num cap) r)
+              (And.intro (And.intro rfl (And.intro hr (And.intro rfl (And.intro (zero_add (p n1)) (And.intro hd True.intro)))))
+                (And.intro rfl (And.intro rfl True.intro))))
+            q₂)
+          q₁)
+      q
 
 theorem feeless_runs (cap : Bits) :
     runs (Pins.cons n2 (Pins.cons n3 (Pins.cons n4 Pins.nil))) n7 feelessGates(cap) (known (Pins.cons Z (Pins.cons n1 Pins.nil))) :=

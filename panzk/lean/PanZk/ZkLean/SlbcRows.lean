@@ -266,6 +266,15 @@ theorem wordOf_has (f : Nat → Bit) : Has f (wordOf f) := by
 theorem has_unique {f : Nat → Bit} {x y : BitVec 64} (hx : Has f x) (hy : Has f y) : x = y :=
   BitVec.eq_of_getLsbD_eq fun i hi => toBit_inj.1 ((hx i hi).symm.trans (hy i hi))
 
+/-- Words matching `pubBits xs` at `pinsOf l` satisfy `SlbcRowFloor.reads`. -/
+theorem reads_of_eq {v : Nat → Nat → Bit} : ∀ {l : List Nat} {xs : List (BitVec 64)},
+    (∀ (k : Nat) (i : Nat) (x : BitVec 64), l[k]? = some i → xs[k]? = some x → ∀ j, v i j = bits x j) →
+    l.length = xs.length → reads v (pinsOf l) (pubBits xs)
+  | [], [], _, _ => trivial
+  | i :: l, x :: xs, h, hl => by
+    refine ⟨h 0 i x rfl rfl, ?_⟩
+    exact reads_of_eq (fun k i' x' hi hx => h (k + 1) i' x' hi hx) (Nat.succ.inj hl)
+
 theorem reads_bits {v : Nat → Nat → Bit} : ∀ {l : List Nat} {xs : List (BitVec 64)}, xs.length = l.length → reads v (pinsOf l) (pubBits xs) → l.map (fun i => wordOf (v i)) = xs
   | [], [], _, _ => rfl
   | i :: l, x :: xs, len, h => by
@@ -363,6 +372,6 @@ theorem generous_refused (budget : Nat) :
 
 #guard whole.direct SkewRatchetBounty.noFns && withheld.direct SkewRatchetBounty.noFns
 
-#assert_std_axioms whole_admitted whole_for_withheld not_same generous_refused
+#assert_std_axioms reads_of_eq whole_admitted whole_for_withheld not_same generous_refused
 
 end PanZk.ZkLean.SlbcRows

@@ -75,6 +75,42 @@ def circuit : Offer → SlabCircuit
 /-- Its constants are words. A receiver reads them off rows, so they are. -/
 def litsSmall (gs : List Gate) : Prop := ∀ i n, .lit i n ∈ gs → num n < 2 ^ 64
 
+/-- Executable check that every literal gate in `gs` fits in 64 bits. -/
+def litsSmallB : List Gate → Bool
+  | [] => true
+  | .lit _ n :: rest => decide (value n < 2 ^ 64) && litsSmallB rest
+  | _ :: rest => litsSmallB rest
+
+/-- A list of gates passing `litsSmallB` satisfies `litsSmall`. -/
+theorem litsSmall_of_check : ∀ {gs : List Gate}, litsSmallB gs = true → litsSmall gs
+  | [], _, _, _, h => nomatch h
+  | .add _ _ _ :: rest, h, i, n, hm => by
+    rcases List.mem_cons.1 hm with h' | hm
+    · cases h'
+    · exact litsSmall_of_check (gs := rest) h i n hm
+  | .mul _ _ _ _ :: rest, h, i, n, hm => by
+    rcases List.mem_cons.1 hm with h' | hm
+    · cases h'
+    · exact litsSmall_of_check (gs := rest) h i n hm
+  | .tot _ _ _ :: rest, h, i, n, hm => by
+    rcases List.mem_cons.1 hm with h' | hm
+    · cases h'
+    · exact litsSmall_of_check (gs := rest) h i n hm
+  | .diff _ _ _ :: rest, h, i, n, hm => by
+    rcases List.mem_cons.1 hm with h' | hm
+    · cases h'
+    · exact litsSmall_of_check (gs := rest) h i n hm
+  | .lit j m :: rest, h, i, n, hm => by
+    simp only [litsSmallB, Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases List.mem_cons.1 hm with h' | hm
+    · cases h'; exact value_eq m ▸ h.1
+    · exact litsSmall_of_check (gs := rest) h.2 i n hm
+
+/-- Every witness prefix containing all indices below `n` satisfies `WordRatchetFloor.allIn`. -/
+theorem allIn_of_forall {k : Nat → Nat} : ∀ {n : Nat}, (∀ i, i < n → isIn k i) → allIn k n
+  | 0, _ => trivial
+  | n + 1, h => ⟨h n (Nat.lt_succ_self n), allIn_of_forall fun i hi => h i (Nat.lt_succ_of_lt hi)⟩
+
 /-! ## What the rows say -/
 
 theorem carry_iff {x y s : BitVec 64} : carryEq x y s ↔ s = x + y := by
@@ -377,21 +413,17 @@ theorem serves (h : SlbcAdmits (.mk (.mk request floor) budget (.mk ins outs n g
     (fun i hi => by rw [← same]; exact place_map (fun i => BitVec.ofNat 64 (v i)) _ i (isIn_known.1 hi)) s' h.2.2.1
   refine ⟨_, _, hs, fun i hi => agree i ?_, (one_way h small len hs ⟨_, hs⟩).2, keeps h small ⟨_, hs⟩⟩
   clear agree
-  induction n with
-  | zero => exact absurd hi (Nat.not_lt_zero i)
-  | succ n ih =>
-    obtain ⟨last, all⟩ : isIn k n ∧ allIn k n := all
-    rcases Nat.lt_succ_iff_lt_or_eq.1 hi with hi | rfl
-    · exact go k n all i hi
-    · exact last
-where
-  go (k : Nat → Nat) : ∀ n, allIn k n → ∀ i, i < n → isIn k i
-    | 0, _, i, hi => absurd hi (Nat.not_lt_zero i)
-    | n + 1, all, i, hi => by
-      obtain ⟨last, all⟩ : isIn k n ∧ allIn k n := all
-      rcases Nat.lt_succ_iff_lt_or_eq.1 hi with hi | rfl
-      · exact go k n all i hi
+  have go : ∀ m, allIn k m → ∀ j, j < m → isIn k j := by
+    intro m
+    induction m with
+    | zero => intro _ j hj; exact absurd hj (Nat.not_lt_zero j)
+    | succ m ih =>
+      intro hAll j hj
+      obtain ⟨last, rest⟩ : isIn k m ∧ allIn k m := hAll
+      rcases Nat.lt_succ_iff_lt_or_eq.1 hj with hj | rfl
+      · exact ih rest j hj
       · exact last
+  exact go n all i hi
 
 end Meaning
 
@@ -583,6 +615,6 @@ theorem dead_refused {cap : VaultFloor.Bits} {budget n : Nat} {gs : Gates} (neve
   let ⟨_, _, _, w, s, _⟩ := way_out h 0#64 0#64 (Nat.zero_min _).symm
   never _ w s
 
-#assert_std_axioms feeless_admitted nine_rows way_out charged_admitted charged_to_feeless locked_refused thief_refused dead_refused
+#assert_std_axioms litsSmall_of_check allIn_of_forall feeless_admitted nine_rows way_out charged_admitted charged_to_feeless locked_refused thief_refused dead_refused
 
 end PanZk.ZkLean.SlbcUpgrade
