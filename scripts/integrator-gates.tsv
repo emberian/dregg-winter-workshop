@@ -1205,3 +1205,4 @@ proof-contracts	solana-squared-node	lib	-	below::tests::a_program_proof_settles_
 proof-contracts	solana-squared-node	lib	-	book::tests::across_tests::sealed_kernel_bounty_upgrades_and_settles_by_l1_proof	light	-	--exact --nocapture
 ssq-front	solana-squared-node	lib	-	upstream::tests	light	-	-
 ssq-front	solana-squared-node	test:multi_node_e2e	-	front::	heavy	-	--nocapture --test-threads=2
+ssq-sweep	solana-squared-node	lib	-	sweep::tests::	light	-	--nocapture
