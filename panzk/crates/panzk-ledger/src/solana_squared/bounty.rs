@@ -48,6 +48,9 @@ use crate::vk_refine::{CircuitDesc, Gate, VkError, Wire};
 use crate::vk_registry::{VkAdmitError, check_certificate};
 use crate::zklean::parse_zlpub;
 
+#[path = "kernel_bounty_port.rs"]
+pub mod port;
+
 /// What an account of this kind is, for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Terms {

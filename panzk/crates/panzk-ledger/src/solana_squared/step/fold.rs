@@ -105,6 +105,10 @@ pub fn files() -> Vec<std::path::PathBuf> {
         super::contract::PLAIN, super::contract::BETTER,
     ])
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
+        .chain(super::super::bounty::port::BOOKS.iter().flat_map(|name| {
+            let dir = std::path::Path::new("kernel_bounty");
+            [dir.join(format!("{name}.semstate")), dir.join(name).join("verifier.desc")]
+        }))
         .chain([ROOT_BOOK.into(), super::closing::VERIFIER_BOOK.into()]).collect()
 }
 

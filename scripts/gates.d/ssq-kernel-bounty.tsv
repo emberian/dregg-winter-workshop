@@ -1,0 +1,3 @@
+bounty-contract	panzk-ledger	lib	-	solana_squared::bounty::port::tests::compact_executions_and_tamper_controls	light	-	--exact --ignored --nocapture --test-threads=1
+bounty-contract	panzk-ledger	lib	-	solana_squared::bounty::port::tests::compact_proofs	heavy	GATE_GB=32	--exact --ignored --nocapture --test-threads=1
+bounty-contract	solana-squared-runtime	lib	-	kernel_bounty_proved::tests::	light	-	-

@@ -70,6 +70,7 @@ pub mod quorum_seat;
 pub mod inclusion;
 pub mod inputs;
 pub mod journey;
+pub(crate) mod kernel_bounty_proved;
 pub mod keys;
 pub mod keystore;
 pub mod l1;

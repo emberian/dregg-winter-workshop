@@ -81,7 +81,6 @@ fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
     let create = MempoolAction::KernelBountyCreate {
         terms_hex: hex::encode(w.finish()), slbc_hex: hex::encode(&kernel.slbc), slrn_hex: hex::encode(&kernel.slrn),
     };
-    let key = home_of(&vk_of(&VkDesc::KernelBounty(terms)), Some(&step::short(&terms.floor_digest())), &step::short(&kernel.commitment(&terms).unwrap()), 0);
     let n = Net::with(|o| o.pool = false);
     // Still a decodable SLRN, but no way to construct its output.
     let mut incomplete = order.clone();
@@ -93,6 +92,8 @@ fn hunt_bounties_discovers_a_kernel_and_pays_the_finder_on_l1() {
     let why = n.refused("incomplete kernel order", |_| invalid.clone());
     assert!(why.contains("the kernel order does not reach every word"), "{why}");
     n.act(|_| create.clone());
+    let created = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
+    let key = root(&created["contracts"].as_array().unwrap().iter().find(|v| v["kind"] == "kernel").unwrap()["address"]);
     let from = account_of(&sponsor);
     n.open_account(&sponsor);
     n.deposit(&address_of(&from), 1_000_000_000);

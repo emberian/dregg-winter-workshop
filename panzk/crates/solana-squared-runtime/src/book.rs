@@ -1999,7 +1999,10 @@ impl DeskState {
         }
         let is_kernel = |(k, (t, c)): (&Root, &(KernelTerms, KernelContract))| {
             c.commitment(t).ok().is_some_and(|com| {
-                self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk_of(&VkDesc::KernelBounty(*t))) && v.commitment == wide(&short(&com)))
+                self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| {
+                    (v.vk == wide(&vk_of(&VkDesc::KernelBounty(*t))) && v.commitment == wide(&short(&com)))
+                        || crate::kernel_bounty_proved::holds(t, c, v)
+                })
             })
         };
         if !self.kernel_contracts.iter().all(is_kernel) {
@@ -2863,6 +2866,7 @@ pub(crate) struct Work {
     /// What shows each claim of `batch`, in their order. A place is empty where the proof is its maker's alone and this node makes the batch again without it: a pool's or a book's of the orders it took.
     /// So the maker and the members have as many places, and whatever is a function of them is the same at both.
     proofs: Vec<Option<Proof>>,
+    pub(crate) kernel_bounty: Vec<crate::kernel_bounty_proved::Pending>,
     pub(crate) state: DeskState,
     /// The accounts that went home, as they left.
     gone: Vec<([u8; 32], Held)>,
@@ -3122,7 +3126,7 @@ impl Work {
         let (pool, markets) = (records.pool.len(), records.markets.len());
         (self.state.svm, self.state.records) = (svm, records);
         let (history, book, unsigned) = (self.history.clone(), self.book.clone(), self.unsigned.clone());
-        let (proofs, gone, recursive, first_programs, pending) = (self.proofs.len(), self.gone.len(), self.recursive, self.first_programs, self.pending_doors.len());
+        let (proofs, kernel_bounty, gone, recursive, first_programs, pending) = (self.proofs.len(), self.kernel_bounty.len(), self.gone.len(), self.recursive, self.first_programs, self.pending_doors.len());
         let result = f(self);
         if result.is_err() {
             for (key, old) in self.svm_undo.drain(..).rev() {
@@ -3137,6 +3141,7 @@ impl Work {
             (self.state, self.history, self.book, self.unsigned, self.recursive, self.first_programs) = (state, history, book, unsigned, recursive, first_programs);
             self.pending_doors.truncate(pending);
             self.proofs.truncate(proofs);
+            self.kernel_bounty.truncate(kernel_bounty);
             self.gone.truncate(gone);
         } else {
             self.svm_undo.clear();
@@ -3164,8 +3169,9 @@ impl Work {
     pub(crate) fn isolated<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let alone = Batch::new(*self.batch.instance(), self.batch.ledger());
         let batch = std::mem::replace(&mut self.batch, alone);
-        let (proofs, gone, unsigned, recursive, first_programs, pending_doors) = (
+        let (proofs, kernel_bounty, gone, unsigned, recursive, first_programs, pending_doors) = (
             std::mem::take(&mut self.proofs),
+            std::mem::take(&mut self.kernel_bounty),
             std::mem::take(&mut self.gone),
             self.unsigned.take(),
             std::mem::replace(&mut self.recursive, false),
@@ -3173,7 +3179,7 @@ impl Work {
             std::mem::take(&mut self.pending_doors),
         );
         let result = self.with_state(|w| Err::<(), _>(f(w))).unwrap_err();
-        (self.batch, self.proofs, self.gone, self.unsigned, self.recursive, self.first_programs, self.pending_doors) = (batch, proofs, gone, unsigned, recursive, first_programs, pending_doors);
+        (self.batch, self.proofs, self.kernel_bounty, self.gone, self.unsigned, self.recursive, self.first_programs, self.pending_doors) = (batch, proofs, kernel_bounty, gone, unsigned, recursive, first_programs, pending_doors);
         result
     }
 
@@ -4049,24 +4055,61 @@ impl Work {
                 }
                 let first = KernelContract::new(unhex("slbc_hex", slbc_hex)?, unhex("slrn_hex", slrn_hex)?);
                 first.direct(&terms)?;
-                let (desc, floor) = (VkDesc::KernelBounty(terms), short(&terms.floor_digest()));
-                let vk = vk_of(&desc);
-                self.register(vk);
-                let key = self.batch.create(vk, Some(floor), short(&first.commitment(&terms)?), 0).map_err(why)?;
-                self.proofs.push(Some(Proof::Floor { desc, admission: None }));
+                let key = if env.proved && !env.custody_room {
+                    panzk_zkvm::solana_squared::bounty::port::lane18_compatible(&first.slbc, &first.slrn)?;
+                    let vk = crate::kernel_bounty_proved::vk(&terms)?;
+                    self.register(vk);
+                    self.batch.create(vk, None, short(&first.commitment(&terms)?), 0).map_err(why)?
+                } else {
+                    let (desc, floor) = (VkDesc::KernelBounty(terms), short(&terms.floor_digest()));
+                    let vk = vk_of(&desc);
+                    self.register(vk);
+                    let key = self.batch.create(vk, Some(floor), short(&first.commitment(&terms)?), 0).map_err(why)?;
+                    self.proofs.push(Some(Proof::Floor { desc, admission: None }));
+                    key
+                };
                 self.state.kernel_contracts.insert(key, (terms, first));
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
             MempoolAction::KernelBountyFund { address_hex, salt, principal, bounty, fee, from, from_new_commitment, auth_hex, signer_pubkey_hex } => {
                 let gone = principal.checked_add(*bounty).and_then(|n| n.checked_add(*fee)).ok_or("an amount")?;
                 let (auth, shown) = authority(auth_hex, signer_pubkey_hex.as_deref())?;
-                let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Fund { principal: *principal, bounty: *bounty }, *salt, KernelPayout::Above, None)?;
-                let legs = vec![leg(*from, *from_new_commitment, -signed(gone)?, (NATIVE, 0), auth), theirs];
-                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([proof]).collect())?;
-                none
+                let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
+                let bound = self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t));
+                if bound {
+                    if !env.proved || env.custody_room {
+                        return Err("a proved kernel bounty requires a recursive proof vault".into());
+                    }
+                    let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
+                    let tx = tx_of(salt, &[], [*from, key].into_iter());
+                    let transition = crate::kernel_bounty_proved::check_fund(self, env, key, terms, &before, *principal, *bounty, tx)?;
+                    let after = transition.after().clone();
+                    let gain = transition.gain();
+                    let theirs = leg(key, short(&after.commitment(&terms)?), gain, (NATIVE, 0), Auth::Claimed);
+                    let legs = vec![leg(*from, *from_new_commitment, -signed(gone)?, (NATIVE, 0), auth), theirs];
+                    let start = self.batch.claims().len();
+                    let mut proofs: Vec<Option<Proof>> = shown.into_iter().map(Some).collect();
+                    let pending_idx = start + proofs.len();
+                    proofs.push(None);
+                    self.run_shown(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
+                    if self.batch.claims().get(pending_idx) != Some(&transition.claim()) {
+                        return Err("mismatched kernel bounty fund claim".into());
+                    }
+                    self.state.kernel_contracts.insert(key, (terms, after));
+                    crate::kernel_bounty_proved::stage(self, pending_idx, terms, transition);
+                    none
+                } else {
+                    let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Fund { principal: *principal, bounty: *bounty }, *salt, KernelPayout::Above, None)?;
+                    let legs = vec![leg(*from, *from_new_commitment, -signed(gone)?, (NATIVE, 0), auth), theirs];
+                    self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, shown.into_iter().chain([proof]).collect())?;
+                    none
+                }
             }
             MempoolAction::KernelBountyPay { address_hex, to_hex, lamports, signature_hex } => {
                 let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
+                if self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t)) {
+                    return Err("kernel bounty pay is not yet proved for bound lane-18 accounts".into());
+                }
                 let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
                 let sig = decode_hex_exact("signature_hex", signature_hex)?;
                 let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Pay { lamports: *lamports }, salt, KernelPayout::Above, Some(sig))?;
@@ -4076,6 +4119,9 @@ impl Work {
             }
             MempoolAction::KernelBountyRefund { address_hex, to_hex, lamports, signature_hex } => {
                 let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
+                if self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t)) {
+                    return Err("kernel bounty refund is not yet proved for bound lane-18 accounts".into());
+                }
                 let salt = [vk_account(self.batch.ledger(), &key)?.nonce, 0, 0, 0];
                 let sig = decode_hex_exact("signature_hex", signature_hex)?;
                 let (theirs, proof, _) = self.kernel_contract(address_hex, KernelMove::Refund { lamports: *lamports }, salt, KernelPayout::Above, Some(sig))?;
@@ -4085,27 +4131,79 @@ impl Work {
             }
             MempoolAction::KernelBountyImprove { address_hex, salt, slbc_hex, slrn_hex, certificate_hex, finder_hex, to, to_new_commitment, auth_hex, signer_pubkey_hex } => {
                 let finder = decode_hex_exact("finder_hex", finder_hex)?;
-                let action = KernelMove::Improve {
-                    slbc: unhex("slbc_hex", slbc_hex)?,
-                    slrn: unhex("slrn_hex", slrn_hex)?,
-                    certificate: unhex("certificate_hex", certificate_hex)?,
-                    finder,
-                };
-                match *to {
-                    Some(to_key) => {
-                        let auth_s = auth_hex.as_deref().ok_or("missing auth_hex for L2 finder payout")?;
-                        let (auth, shown) = authority(auth_s, signer_pubkey_hex.as_deref())?;
-                        let (theirs, proof, gain) = self.kernel_contract(address_hex, action, *salt, KernelPayout::Here(to_key), None)?;
-                        let legs = vec![theirs, leg(to_key, to_new_commitment.unwrap_or(PLAIN), -gain, (NATIVE, 0), auth)];
-                        self.run(&Transaction { salt: *salt, legs, ..Transaction::default() }, [proof].into_iter().chain(shown).collect())?;
-                        Ok(json!({ "prize": dec(gain.unsigned_abs()), "finder": hex::encode(finder) }))
+                let key = key_of(&decode_hex_exact("address_hex", address_hex)?);
+                let bound = self.state.kernel_contracts.get(&key).is_some_and(|(t, _)| crate::kernel_bounty_proved::is_bound(self.batch.ledger(), &key, t));
+                if bound {
+                    if !env.proved || env.custody_room {
+                        return Err("a proved kernel bounty requires a recursive proof vault".into());
                     }
-                    None => {
-                        let (theirs, proof, gain) = self.kernel_contract(address_hex, action, *salt, KernelPayout::Above, None)?;
-                        let prize = gain.unsigned_abs();
-                        let exits = if prize > 0 { vec![Crossing::value(key_of(&finder), prize)] } else { vec![] };
-                        self.run(&Transaction { salt: *salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
-                        Ok(json!({ "prize": dec(prize), "finder": hex::encode(finder) }))
+                    let (terms, before) = self.state.kernel_contracts.get(&key).cloned().ok_or("no kernel contract there")?;
+                    let slbc = unhex("slbc_hex", slbc_hex)?;
+                    let slrn = unhex("slrn_hex", slrn_hex)?;
+                    let certificate = unhex("certificate_hex", certificate_hex)?;
+                    match *to {
+                        Some(to_key) => {
+                            let auth_s = auth_hex.as_deref().ok_or("missing auth_hex for L2 finder payout")?;
+                            let (auth, shown) = authority(auth_s, signer_pubkey_hex.as_deref())?;
+                            let transition = crate::kernel_bounty_proved::check_improve(
+                                self, env, key, terms, &before, slbc, slrn, &certificate, finder, *salt, KernelPayout::Here(to_key),
+                            )?;
+                            let after = transition.after().clone();
+                            let gain = transition.gain();
+                            let theirs = leg(key, short(&after.commitment(&terms)?), gain, (NATIVE, 0), Auth::Claimed);
+                            let legs = vec![theirs, leg(to_key, to_new_commitment.unwrap_or(PLAIN), -gain, (NATIVE, 0), auth)];
+                            let pending_idx = self.batch.claims().len();
+                            let proofs: Vec<Option<Proof>> = std::iter::once(None).chain(shown.into_iter().map(Some)).collect();
+                            self.run_shown(&Transaction { salt: *salt, legs, ..Transaction::default() }, proofs)?;
+                            if self.batch.claims().get(pending_idx) != Some(&transition.claim()) {
+                                return Err("mismatched kernel bounty improve claim".into());
+                            }
+                            self.state.kernel_contracts.insert(key, (terms, after));
+                            crate::kernel_bounty_proved::stage(self, pending_idx, terms, transition);
+                            Ok(json!({ "prize": dec(gain.unsigned_abs()), "finder": hex::encode(finder) }))
+                        }
+                        None => {
+                            let transition = crate::kernel_bounty_proved::check_improve(
+                                self, env, key, terms, &before, slbc, slrn, &certificate, finder, *salt, KernelPayout::Above,
+                            )?;
+                            let after = transition.after().clone();
+                            let gain = transition.gain();
+                            let prize = gain.unsigned_abs();
+                            let theirs = leg(key, short(&after.commitment(&terms)?), gain, (NATIVE, 0), Auth::Claimed);
+                            let exits = if prize > 0 { vec![Crossing::value(key_of(&finder), prize)] } else { vec![] };
+                            let pending_idx = self.batch.claims().len();
+                            self.run_shown(&Transaction { salt: *salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![None])?;
+                            if self.batch.claims().get(pending_idx) != Some(&transition.claim()) {
+                                return Err("mismatched kernel bounty improve claim".into());
+                            }
+                            self.state.kernel_contracts.insert(key, (terms, after));
+                            crate::kernel_bounty_proved::stage(self, pending_idx, terms, transition);
+                            Ok(json!({ "prize": dec(prize), "finder": hex::encode(finder) }))
+                        }
+                    }
+                } else {
+                    let action = KernelMove::Improve {
+                        slbc: unhex("slbc_hex", slbc_hex)?,
+                        slrn: unhex("slrn_hex", slrn_hex)?,
+                        certificate: unhex("certificate_hex", certificate_hex)?,
+                        finder,
+                    };
+                    match *to {
+                        Some(to_key) => {
+                            let auth_s = auth_hex.as_deref().ok_or("missing auth_hex for L2 finder payout")?;
+                            let (auth, shown) = authority(auth_s, signer_pubkey_hex.as_deref())?;
+                            let (theirs, proof, gain) = self.kernel_contract(address_hex, action, *salt, KernelPayout::Here(to_key), None)?;
+                            let legs = vec![theirs, leg(to_key, to_new_commitment.unwrap_or(PLAIN), -gain, (NATIVE, 0), auth)];
+                            self.run(&Transaction { salt: *salt, legs, ..Transaction::default() }, [proof].into_iter().chain(shown).collect())?;
+                            Ok(json!({ "prize": dec(gain.unsigned_abs()), "finder": hex::encode(finder) }))
+                        }
+                        None => {
+                            let (theirs, proof, gain) = self.kernel_contract(address_hex, action, *salt, KernelPayout::Above, None)?;
+                            let prize = gain.unsigned_abs();
+                            let exits = if prize > 0 { vec![Crossing::value(key_of(&finder), prize)] } else { vec![] };
+                            self.run(&Transaction { salt: *salt, legs: vec![theirs], exits, ..Transaction::default() }, vec![proof])?;
+                            Ok(json!({ "prize": dec(prize), "finder": hex::encode(finder) }))
+                        }
                     }
                 }
             }
@@ -4995,7 +5093,7 @@ impl Draft {
         }
         let opening_fees = batch.ledger().fees;
         let inbox = state.ledger.inbox;
-        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, pending_doors: vec![] };
+        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], kernel_bounty: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false, first_programs: 0, pending_doors: vec![] };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -6186,6 +6284,46 @@ fn tried_with<R, T: Clone>(
         if alone.batch.exits().iter().any(|x| x.to == key_of(&env.instance)) {
             return Err("that is the vault's own address, and nobody could ever have Solana pay it: name an address of yours".into());
         }
+        // Bound lane-18 kernel bounty legs have executed their SemVM book and
+        // checked their room bounds; any companion leg (e.g. sponsor's Signed
+        // leg in KernelBountyFund) is checked by env.shows + all_shown here.
+        if !alone.kernel_bounty.is_empty() {
+            env.custody_claims(alone.batch.claims())?;
+            env.code_below()?;
+            if !env.proved || !alone.recursive {
+                return Err("a kernel bounty proof for another action".into());
+            }
+            let claims = alone.batch.claims();
+            let mut deferred = vec![false; claims.len()];
+            for pending in &alone.kernel_bounty {
+                let idx = pending.index();
+                let Some(claim) = claims.get(idx) else {
+                    return Err("a kernel bounty proof for a missing claim".into());
+                };
+                if deferred[idx] || alone.proofs.get(idx).and_then(|p| p.as_ref()).is_some() || !pending.matches(idx, claim) {
+                    return Err("a kernel bounty proof for another claim".into());
+                }
+                deferred[idx] = true;
+            }
+            let mut other_claims = Vec::new();
+            let mut other_proofs = Vec::new();
+            for (idx, (claim, proof)) in claims.iter().zip(std::mem::take(&mut alone.proofs)).enumerate() {
+                if deferred[idx] {
+                    continue;
+                }
+                other_claims.push(claim.clone());
+                other_proofs.push(proof.ok_or("an action that leaves a claim to its maker")?);
+            }
+            if !other_claims.is_empty() {
+                env.shows(&other_claims, &other_proofs)?;
+            }
+            alone.state.shown_to(env);
+            alone.batch.run().map_err(|e| alone.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))?;
+            if !other_claims.is_empty() {
+                all_shown(env, &other_claims, &other_proofs, Some(&alone.batches))?;
+            }
+            return Ok(());
+        }
         // An action by itself brings all of its proofs: what a maker's alone can show is made where the batch is.
         let shown = std::mem::take(&mut alone.proofs).into_iter().collect::<Option<Vec<_>>>().ok_or("an action that leaves a claim to its maker")?;
         env.shows(alone.batch.claims(), &shown)?;
@@ -6910,6 +7048,11 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .for_each(|((r, _), t)| *r = t);
 
     let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
+    if prove {
+        for pending in std::mem::take(&mut d.w.kernel_bounty) {
+            pending.prove(env, &mut d.w)?;
+        }
+    }
     let Work { history, mut batch, proofs, mut state, gone, book, recursive, first_programs, .. } = d.w;
     let doors = state.doors_digest(env);
     book.seal(&mut state.names, &state.studio, &doors, &mut batch, pre.seq)?;
