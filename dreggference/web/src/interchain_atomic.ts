@@ -311,6 +311,7 @@ function followBase(p: Parts, t: Trust, l1Root: Bytes, step: Say): { head: Heade
   step("AnchorStateRegistry.anchorGame", "Ethereum's state trie, slot 2", registry.storageRoot, `game 0x${hex(address)}`, "l1.registry", "l1.anchor");
   const game = openAccount(l1Root, address, list(p, "l1.game"), "l1.game"), code = one(p, "code"), codeHash = keccak(code);
   if (!same(codeHash, game.codeHash)) refuse("EvmCodeHashMismatch", "code", "The anchor game has another code.", game.codeHash, codeHash);
+  if (code.length < GAME_ARGS + 116) refuse("EvmCodeHashMismatch", "code", "The anchor game code is truncated.");
   const claim = code.subarray(GAME_ARGS + 20, GAME_ARGS + 52), number = big(code.subarray(GAME_ARGS + 84, GAME_ARGS + 116));
   step("Root claim", "in the game's code, under its code hash", claim, `block ${number}`, "l1.game", "code");
   const output = one(p, "output", 128), got = keccak(output);
@@ -596,7 +597,7 @@ export function exec(s: State, p: Parts, t: Trust, f: Followed): Executed {
   // And it is what the maker signed.
   if (s.venue.terms.kind === "ladder") {
     const o = one(p, "terms", TERMS);
-    if (big(o.subarray(128, 144)) !== amount || big(o.subarray(176, 192)) !== net(pool.deltas, SOL) || !same(o.subarray(296, 328), pool.b("note")) || !same(o.subarray(236, 256), s.maker)) refuse("IntentTermsMismatch", "terms", "The order asks for something else than the transaction does.");
+    if (big(o.subarray(128, 144)) !== amount || big(o.subarray(176, 192)) !== net(pool.deltas, SOL) || !same(o.subarray(296, 328), pool.b("note")) || !zero(o.subarray(224, 236)) || !same(o.subarray(236, 256), s.maker)) refuse("IntentTermsMismatch", "terms", "The order asks for something else than the transaction does.");
   }
   const tx = txDigest(p), order = orderOf(p), digest = execDigest(t.chainId, order, tx, f.stateRoot), by = signer(digest, one(p, "signature", 65));
   if (!by || !same(by, s.maker)) refuse("IntentSignatureMismatch", "signature", "The maker did not sign this transaction.", s.maker, by ?? "no address");

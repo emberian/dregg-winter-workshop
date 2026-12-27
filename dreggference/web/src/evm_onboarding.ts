@@ -161,19 +161,27 @@ export function record(p: Plan, program: Uint8Array, found: { owner: Uint8Array;
 /** What a page is given by an Ethereum wallet (EIP-1193). */
 export interface Eip1193 { request(call: { method: string; params?: unknown[] }): Promise<unknown> }
 const address = (v: unknown): Uint8Array => { need(typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v), "The Ethereum wallet gave no address."); return unhex(v.slice(2).toLowerCase()); };
+const sameChain = (got: unknown, want: bigint): boolean => typeof got === "string" && /^0x[0-9a-fA-F]+$/.test(got) && BigInt(got) === want;
+function checkEscrow(e: Escrow, p: Plan): void {
+  need(e.chainId > 0n, "The escrow chain is zero.");
+  need(some(sized(e.address, 20, "The escrow's address")), "The escrow's address is zero.");
+  need(same(p.origin, e.origin), "The order is another escrow's.");
+}
 
 /** Ask for the maker's address, on the escrow's chain. */
 export async function maker(wallet: Eip1193, e: Escrow): Promise<Uint8Array> {
-  const [first] = await wallet.request({ method: "eth_requestAccounts" }) as unknown[], chainId = "0x" + e.chainId.toString(16);
-  if (await wallet.request({ method: "eth_chainId" }) !== chainId) {
+  need(e.chainId > 0n, "The escrow chain is zero.");
+  const accounts = await wallet.request({ method: "eth_requestAccounts" }), chainId = "0x" + e.chainId.toString(16);
+  need(Array.isArray(accounts), "The Ethereum wallet gave no address.");
+  if (!sameChain(await wallet.request({ method: "eth_chainId" }), e.chainId)) {
     await wallet.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
-    need(await wallet.request({ method: "eth_chainId" }) === chainId, "The Ethereum wallet is on another chain.");
+    need(sameChain(await wallet.request({ method: "eth_chainId" }), e.chainId), "The Ethereum wallet is on another chain.");
   }
-  return address(first);
+  return address(accounts[0]);
 }
 /** Have the maker's wallet send the order with its ether: the one thing it approves. The transaction's hash. */
 export async function fund(wallet: Eip1193, e: Escrow, p: Plan): Promise<string> {
-  need(same(p.origin, e.origin), "The order is another escrow's.");
+  checkEscrow(e, p);
   need(same(await maker(wallet, e), p.maker), "The Ethereum wallet is at another address than the order's maker. The escrow would refuse it.");
   const hash = await wallet.request({ method: "eth_sendTransaction", params: [{ from: x(p.maker), to: x(e.address), value: "0x" + p.wei.toString(16), data: x(fundCall(p)) }] });
   need(typeof hash === "string" && /^0x[0-9a-fA-F]{64}$/.test(hash), "The Ethereum wallet gave no transaction.");
@@ -181,6 +189,8 @@ export async function fund(wallet: Eip1193, e: Escrow, p: Plan): Promise<string>
 }
 /** Have the maker's wallet sign the order for solvers to see before it is funded. It moves nothing. */
 export async function offer(wallet: Eip1193, e: Escrow, p: Plan): Promise<{ order: Uint8Array; signature: Uint8Array }> {
+  checkEscrow(e, p);
+  need(same(await maker(wallet, e), p.maker), "The Ethereum wallet is at another address than the order's maker. The escrow would refuse it.");
   const signature = await wallet.request({ method: "eth_signTypedData_v4", params: [x(p.maker), JSON.stringify(typedData(p, e))] });
   need(typeof signature === "string" && /^0x[0-9a-fA-F]{130}$/.test(signature), "The Ethereum wallet gave no signature.");
   return { order: gaslessOrder(p, e), signature: unhex(signature.slice(2).toLowerCase()) };
@@ -209,6 +219,8 @@ export const SHIELD_FEE = 5_000n;
 
 /** An order of `wei` for a private note of `lamports`, good for `seconds`. */
 export async function draft(m: Maker, e: Escrow, vault: { scope: Uint8Array }, of: { maker: Uint8Array; wei: bigint; lamports: bigint; now: bigint; seconds: bigint }): Promise<Plan> {
+  need(of.lamports > 0n && of.seconds > 0n && of.now >= 0n, "An order for nothing, or without an end.");
+  need(some(sized(e.address, 20, "The escrow's address")) && e.chainId > 0n, "The escrow is incomplete.");
   const nullifier = crypto.getRandomValues(new Uint8Array(32)), made = m.note(nullifier, of.lamports);
   const p: Plan = { origin: e.origin, maker: of.maker, wei: of.wei, scope: vault.scope, lamports: of.lamports + SHIELD_FEE, account: await m.account(), back: m.address(), expiry: of.now + of.seconds, nullifier,
     note: made.commitment, memo: memoDigest(made.ciphertext, made.body) };
@@ -218,6 +230,8 @@ export async function draft(m: Maker, e: Escrow, vault: { scope: Uint8Array }, o
 /** After a fill: pay what arrived into the note that the order names, and into no other. */
 export async function finish(m: Maker, p: Plan, o: Outcome): Promise<void> {
   need(o.kind === "filled", "Nobody filled the order. The escrow gives the ether back to its maker.");
+  terms(p);
+  need(p.lamports > SHIELD_FEE, "The order does not cover the shield fee.");
   const lamports = p.lamports - SHIELD_FEE, made = m.note(p.nullifier, lamports);
   need(same(made.commitment, p.note) && same(memoDigest(made.ciphertext, made.body), p.memo), "This wallet does not make the note that the order names. Open the wallet that the order was made with.");
   await m.shield(p.nullifier, lamports);

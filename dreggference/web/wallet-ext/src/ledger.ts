@@ -1637,7 +1637,8 @@ export class Ledger {
           const now = await failing(this.find(name));
           if (now && "account" in now && now.account === address) break;
           // Another name went into the ledger while this one was proved, and the proof was of the names before it.
-          if (now || tries === 3 || e instanceof Unanswered || (!(e instanceof RetryTicket) && !/Refused/.test(said(e)))) throw e;
+          // Preserve uncertainty across worker/extension boundaries where Unconfirmed arrives as plain Error text.
+          if (now || tries === 3 || e instanceof Unanswered || unconfirmed(e) || (!(e instanceof RetryTicket) && !/Refused/.test(said(e)))) throw e;
         }
       }
       const now = await this.#appears(() => this.find(name)).catch(e => { throw new Unconfirmed(said(e)); });

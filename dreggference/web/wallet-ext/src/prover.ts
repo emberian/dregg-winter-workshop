@@ -18,7 +18,9 @@ export type Prove = (job: Uint8Array) => Promise<Uint8Array>;
 /** Unsigned orders and authenticated return records use the on-demand spends module.
  * The supplied request uses the wallet JSON format, with decimal strings for amounts. */
 export async function interchain<T>(run: Prove, request: Record<string, unknown>, blob: Uint8Array): Promise<T> {
+  if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("Invalid interchain request.");
   const encoder = new TextEncoder(), json = encoder.encode(JSON.stringify(request));
+  if (json.length > 0xffffffff) throw new Error("Interchain request too large.");
   const job = new Uint8Array(12 + json.length + blob.length);
   job.set(encoder.encode("SSQXC001"));
   new DataView(job.buffer).setUint32(8, json.length, true);

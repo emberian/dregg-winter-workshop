@@ -183,8 +183,12 @@ test("the unlocked wallet leases each ticket to its own fresh key before review"
   assert.equal((await ask()).envelope, "abcd");
   leased = false;
   await assert.rejects(ask(), /did not lease/);
+  // Replaying an already-used ticket from the node or passing caller-supplied lease/nonce is refused.
+  leased = true;
+  await assert.rejects(ask(), /already used/);
+  await assert.rejects(wallet.approve({ submitSealedEnvelope: { holds, ticket: 8, nonce: "00".repeat(32), lease: { owner: "ab".repeat(32) } } }), /must not supply a ticket lease or nonce/);
   assert.equal(approved, 1);
-  assert.equal(new Set(nonces).size, 2);
+  assert.equal(new Set(nonces).size, 3);
 });
 
 test("what the front turns away for now has not run, and what the node may have run is unconfirmed", async t => {

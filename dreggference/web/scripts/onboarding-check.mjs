@@ -38,14 +38,26 @@ assert.deepEqual(asked.at(-1), { method: "eth_sendTransaction", params: [{ from:
 assert.equal(asked.filter(c => c.method.startsWith("eth_send") || c.method.startsWith("eth_sign")).length, 1);
 await assert.rejects(o.fund({ request: async c => c.method === "eth_requestAccounts" ? ["0x" + "bb".repeat(20)] : answers[c.method] }, escrow, p));
 await assert.rejects(o.fund({ request: async c => c.method === "eth_chainId" ? "0x5" : answers[c.method] }, escrow, p));
+await assert.rejects(o.fund(wallet, { ...escrow, address: of(20, 0) }, p), /escrow's address is zero/);
+// offer() enforces the same escrow origin, non-zero address, chain and maker checks before requesting eth_signTypedData_v4.
+const sigAnswers = { ...answers, eth_signTypedData_v4: "0x" + "12".repeat(65) };
+const sigWallet = { request: async c => sigAnswers[c.method] };
+assert.equal((await o.offer(sigWallet, escrow, p)).signature.length, 65);
+await assert.rejects(o.offer(sigWallet, { ...escrow, origin: of(32, 0x88) }, p), /another escrow/);
+await assert.rejects(o.offer(sigWallet, { ...escrow, address: of(20, 0) }, p), /escrow's address is zero/);
+await assert.rejects(o.offer({ request: async c => c.method === "eth_requestAccounts" ? ["0x" + "bb".repeat(20)] : sigAnswers[c.method] }, escrow, p), /another address/);
+await assert.rejects(o.offer({ request: async c => c.method === "eth_chainId" ? "0x5" : sigAnswers[c.method] }, escrow, p), /another chain/);
 
 // From the draft to the note: the wallet pays into the note that the order names, and into no other.
 const notes = (nullifier, lamports) => { const c = o.memoDigest(nullifier, new Uint8Array(40)); c[0] ^= Number(lamports & 0xffn); return { commitment: c, ...record }; };
 const me = { account: async () => p.account, address: () => p.back, note: notes, shield: async (n, l) => { me.paid = l; me.of = n; } };
 const plan = await o.draft(me, escrow, p, { maker: p.maker, wei: 1n, lamports: 7n, now: 100n, seconds: 60n });
 assert.deepEqual([plan.lamports, plan.expiry], [7n + o.SHIELD_FEE, 160n]);
+await assert.rejects(o.draft(me, escrow, p, { maker: p.maker, wei: 1n, lamports: 0n, now: 100n, seconds: 60n }), /nothing/);
+await assert.rejects(o.draft(me, escrow, p, { maker: p.maker, wei: 1n, lamports: -100n, now: 100n, seconds: 60n }), /nothing/);
 await o.finish(me, plan, o.record(plan, program, outcome(1, 160n, 4, o.orderId(plan))));
 assert.deepEqual([me.paid, me.of], [7n, plan.nullifier]);
+await assert.rejects(o.finish(me, { ...plan, lamports: o.SHIELD_FEE }, { kind: "filled" }), /shield fee/);
 await assert.rejects(o.finish(me, plan, o.record(plan, program, outcome(2, 161n, 0, o.orderId(plan)))));
 await assert.rejects(o.finish({ ...me, note: () => notes(p.nullifier, 9n) }, plan, { kind: "filled" }));
 console.log("ok: orders for private notes");

@@ -546,6 +546,21 @@ test("name tickets are reapproved only after definite nonexecution and a fresh l
       assert.equal(requests, 2);
     }
   }
+  // A serialized Unconfirmed error across an extension/worker boundary must never trigger a silent ticket retry even if it contains "Refused".
+  {
+    const { wallet } = played({ batches: 2 });
+    wallet.network = async () => ({ ...network, oneTime: true, tickets: h(32) });
+    let approves = 0;
+    wallet.approve = async r => {
+      if (r.name) return { spend: "ab" };
+      approves++;
+      throw new Error("Submission unconfirmed. Check the account or batch history before trying again. Refused");
+    };
+    const ledger = new Ledger(wallet, { find: async () => null });
+    await assert.rejects(ledger.takeName("alice"), /Submission unconfirmed/);
+    assert.equal(approves, 1);
+    assert.equal((await ledger.activity())[0].status, "unconfirmed");
+  }
 });
 
 // What a front or a light client says of an action that a node had before it went away (`lost` in solana-squared-node/src/upstream.rs), and where the next node was given the same bytes and refuses them.

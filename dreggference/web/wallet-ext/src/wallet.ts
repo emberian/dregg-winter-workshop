@@ -164,6 +164,8 @@ export class Wallet {
   readonly #assert: ((id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>) | undefined;
   /** The ciphertext of the gated wallet that is open. */
   #passed: string | undefined;
+  /** Tickets already leased by this wallet instance, blocking node-driven ticket replay. */
+  readonly #usedTickets = new Set<string>();
   /** One change of what is stored at a time. */
   #writes: Promise<unknown> = Promise.resolve();
   constructor(core: Core, store: Store, ask: Ask, prove: Prove, used: () => void = () => {}, own = false, sign?: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>, noteReader?: () => Promise<Desk>) {
@@ -471,16 +473,24 @@ export class Wallet {
   async #approved(origin: string, request: Record<string, unknown>, chain?: string): Promise<Record<string, unknown>> {
     // The page can check evidence but has no keys. Obtain a lease here,
     // on the pinned node, before reviewing and signing the complete request.
-    if (request.submitSealedEnvelope && Object.keys(request).length === 1) {
-      const envelope = request.submitSealedEnvelope as Record<string, unknown>;
-      if (envelope.holds && Object.keys(envelope).length === 1) {
-        const network = await this.network();
-        if (!network?.tickets) throw new Error("This network does not issue sealed tickets.");
-        const nonce = hex(random()), owner = this.core.call<string>({ ticketOwner: { nonce } });
-        const { slab, ticket, columns, by, lease } = await new Node(network.sequencer).ticket(owner);
-        if (lease?.owner !== owner) throw new Error("The node did not lease this ticket to the wallet.");
-        request = { submitSealedEnvelope: { holds: envelope.holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } };
+    if ("submitSealedEnvelope" in request) {
+      if (Object.keys(request).length !== 1) throw new Error("Not a request this wallet knows.");
+      const envelope = request.submitSealedEnvelope as Record<string, unknown> | null;
+      if (!envelope || typeof envelope !== "object" || Array.isArray(envelope) || !envelope.holds || Object.keys(envelope).length !== 1) {
+        throw new Error("A sealed envelope request must provide only holds and must not supply a ticket lease or nonce.");
       }
+      const network = await this.network();
+      if (!network?.tickets) throw new Error("This network does not issue sealed tickets.");
+      const nonce = hex(random()), owner = this.core.call<string>({ ticketOwner: { nonce } });
+      const { slab, ticket, columns, by, lease } = await new Node(network.sequencer).ticket(owner);
+      if (lease?.owner !== owner) throw new Error("The node did not lease this ticket to the wallet.");
+      if (!Number.isSafeInteger(ticket) || ticket < 0 || !slab || typeof slab !== "object") {
+        throw new Error("The node returned a malformed sealed ticket.");
+      }
+      const ticketKey = `${network.vault}/${String(slab.epoch ?? "")}/${String(slab.slab ?? "")}/${ticket}`;
+      if (this.#usedTickets.has(ticketKey)) throw new Error("The node offered a sealed ticket that this wallet already used.");
+      this.#usedTickets.add(ticketKey);
+      request = { submitSealedEnvelope: { holds: envelope.holds, slab, by: by ?? null, ticket, columns, token: null, lease, nonce } };
     }
     if (request.flowReceipt && Object.keys(request).length === 1) {
       const { id, recorded } = request.flowReceipt as { id: unknown; recorded?: boolean };
