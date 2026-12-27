@@ -1,0 +1,2 @@
+dark-portfolio-rotation	panzk-ledger	lib	-	dark_portfolio_rotation::tests::	light	-	--nocapture
+dark-portfolio-rotation-runtime	solana-squared-runtime	lib	-	dark_portfolio_rotation::tests::	light	-	-

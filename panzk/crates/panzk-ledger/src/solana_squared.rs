@@ -102,6 +102,7 @@ pub mod collection;
 pub mod compact_dark_order;
 pub use panzk_notes::solana_squared::credentials;
 pub mod dark_ladder;
+pub mod dark_portfolio_rotation;
 #[cfg(feature = "devnet")]
 pub mod devnet;
 pub mod economics;

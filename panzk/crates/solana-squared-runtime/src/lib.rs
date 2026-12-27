@@ -53,6 +53,7 @@ pub mod flow_claim;
 pub mod deploy;
 pub mod doors;
 pub mod durable;
+pub mod dark_portfolio_rotation;
 pub mod da;
 /// The last state of a frozen network, for whoever leaves it without a node.
 pub mod exit_file;
