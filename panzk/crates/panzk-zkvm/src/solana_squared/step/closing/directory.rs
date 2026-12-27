@@ -13,6 +13,9 @@ pub use tags::{Scoped, TagSet};
 
 use std::sync::OnceLock;
 
+use super::{Claim, Place, ProvenKey, ProvenLeg};
+use crate::solana_squared::step::{Auth, Batch, Moves, StepLeg, Transaction, narrow, tx_of};
+
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::solana_squared::step::{
     FUEL, Root, StepError, ZERO, chain, chain_from,
@@ -65,13 +68,26 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// Build from the ledger before proving. No part of the place is
+    /// taken from a receipt supplied by a client.
+    pub fn for_batch(batch: &Batch, account: Root, salt: Root) -> Result<Self, StepError> {
+        let held = batch.ledger().get(&account).and_then(|a| a.as_vk()).ok_or(StepError::Refused)?;
+        Ok(Self {
+            instance: *batch.instance(),
+            account,
+            tx: tx_of(&salt, &[], std::iter::once(account)),
+            nonce: held.nonce,
+            slot: batch.ledger().slot,
+        })
+    }
+
+    fn place(self) -> Place {
+        Place { tx: self.tx, key: self.account, nonce: self.nonce, slot: self.slot, inst: self.instance }
+    }
+
     fn outputs(self) -> [u64; 17] {
         let mut out = [0; 17];
-        out[3..7].copy_from_slice(&self.tx);
-        out[7] = self.nonce;
-        out[8] = self.slot;
-        out[9..13].copy_from_slice(&self.account);
-        out[13..].copy_from_slice(&self.instance);
+        out[3..].copy_from_slice(&self.place().outs());
         out
     }
 }
@@ -379,6 +395,49 @@ impl Candidate {
         self.prove_arena(arena, seed)
     }
 
+    /// Append one no-port leg under the deployment's bound key. The
+    /// resulting claim must be consumed with Discharge::Bound. Full
+    /// descriptor verification happens in the closing book.
+    pub fn append_bound(&self, batch: &mut Batch, salt: Root, key: &ProvenKey,
+        shape: &Descriptor, proof: LastWireProof) -> Result<ProvenLeg, StepError>
+    {
+        if !key.shapes.contains(&shape.digest()) || !std::ptr::eq(proof.program, self.kind.program())
+            || proof.statement.outcome != SemOutcome::Ok
+            || proof.statement.args != key.terms || proof.statement.pre_root != self.before.commitment()
+            || proof.statement.settled_root != self.after.commitment() || proof.statement.outs != self.binding.outputs()
+        {
+            return Err(StepError::Refused);
+        }
+        proof.verify()?;
+        // Make sure this descriptor can actually consume the wire streams.
+        shape.append_main_block(&mut Vec::new(), &proof.streams()?)?;
+        *batch = self.claimed(batch, salt, key)?;
+        Ok(ProvenLeg { key: key.clone(), shape: shape.clone(), proof })
+    }
+
+    fn claimed(&self, batch: &Batch, salt: Root, key: &ProvenKey) -> Result<Batch, StepError> {
+        let account = self.binding.account;
+        let held = batch.ledger().get(&account).and_then(|a| a.as_vk()).ok_or(StepError::Refused)?;
+        if key.asset != 0 || key.shapes.is_empty() || key.terms != self.before.config
+            || narrow(&held.vk) != Some(key.bound_vk()) || narrow(&held.commitment) != Some(self.before.commitment())
+            || self.binding.place() != Binding::for_batch(batch, account, salt)?.place()
+        {
+            return Err(StepError::Refused);
+        }
+        let mut next = batch.clone();
+        let moves = Moves::lamports(0);
+        let commitment = self.after.commitment();
+        let leg = StepLeg { key: account, commitment, moves, auth: Auth::Claimed };
+        next.transaction(&Transaction { salt, legs: vec![leg], ..Transaction::default() })?;
+        let [claim @ Claim::Leg { vk, before, commitment: post, moves: change, .. }] = &next.claims()[batch.claims().len()..]
+            else { return Err(StepError::Refused) };
+        if Place::of(batch.instance(), claim) != Some(self.binding.place()) || *vk != key.bound_vk()
+            || *before != self.before.commitment() || *post != commitment || *change != moves {
+            return Err(StepError::Refused);
+        }
+        Ok(next)
+    }
+
     fn prove_arena(&self, arena: Vec<u64>, seed: [u8; 32]) -> Result<LastWireProof, StepError> {
         let exec = self.execute(arena)?;
         let room = self.room();
@@ -512,6 +571,38 @@ mod tests {
         assert_eq!(close.statement.outs, binding.outputs());
         studio.take(&account, &[0; 50], &moved, profile).unwrap();
         assert_eq!(transfer.after(), Frame { studio: short(&studio.state().commitment()), ..before });
+    }
+
+    #[test]
+    fn directory_claim_takes_its_place_from_the_batch() {
+        use crate::solana_squared::step::{Ledger, account};
+        let d = Directory::genesis([42; 50], 16);
+        let pre = frame(&d);
+        let key = ProvenKey { terms: pre.config, shapes: vec![[88; 4]], asset: 0 };
+        let make = |vk| {
+            let l = Ledger::genesis(vec![(AT.account, account(&vk, &pre.commitment()))], &[]).unwrap();
+            let mut b = Batch::new(AT.instance, &l);
+            b.tick();
+            b
+        };
+        let batch = make(key.bound_vk());
+        let salt = [17; 4];
+        let at = Binding::for_batch(&batch, AT.account, salt).unwrap();
+        let r = Replay::new(&d, &Clock, &Action::SealBatch(at.slot)).unwrap();
+        let mut c = Candidate::directory(PINS, at, pre, [META; 2], &r).unwrap();
+        let next = c.claimed(&batch, salt, &key).unwrap();
+        assert_eq!(next.claims().len(), 1);
+        let place = Place::of(batch.instance(), &next.claims()[0]).unwrap();
+        assert_eq!(place.outs(), c.binding.outputs()[3..]);
+        assert!(c.claimed(&next, salt, &key).is_err());
+        assert!(c.claimed(&batch, [18; 4], &key).is_err());
+        assert!(c.claimed(&make(key.vk()), salt, &key).is_err());
+        for bad in [Binding { slot: at.slot + 1, ..at }, Binding { nonce: at.nonce + 1, ..at },
+            Binding { instance: ZERO, ..at }, Binding { account: ZERO, ..at }, Binding { tx: ZERO, ..at }] {
+            c.binding = bad;
+            assert!(c.claimed(&batch, salt, &key).is_err());
+        }
+        assert!(batch.claims().is_empty());
     }
 
     #[test]
