@@ -224,7 +224,7 @@ struct Proposal {
     pub availability: Availability,
     /// Its public part, as the batch names it, with what it has sealed shut. A log that was written anew after the batch was opened has it with what the lock opened ([`PublicPart::locked`] is the
     /// same of both). Whoever opens it once more may do so with other members' shares: the state after it is the same ([`crate::again::Script::follows`]).
-    pub public: Vec<u8>,
+    pub public: wire::PayloadBytes,
     /// The members' keys of the tickets of its envelopes, and once it is opened what shows who gave and what opens each.
     pub shows: Shows,
     /// The prevotes by which a batch of an earlier round may be voted on.
@@ -241,7 +241,7 @@ impl Proposal {
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut w = BinWriter::new();
         w.u8(self.round);
-        for part in [&encode_blind_batch(&self.blind), &wire::encode_availability(&self.availability), &self.public] {
+        for part in [encode_blind_batch(&self.blind).as_slice(), wire::encode_availability(&self.availability).as_slice(), self.public.as_slice()] {
             // What is in the log has to read when the sequencer starts again.
             if part.len() > Self::MOST {
                 return Err(format!("a proposal with a part of {} bytes", part.len()));
@@ -263,7 +263,7 @@ impl Proposal {
             round: r.u8()?,
             blind: wire::decode_blind_batch(r.slice(MOST)?)?,
             availability: wire::decode_availability(r.slice(MOST)?)?,
-            public: r.vec(MOST)?,
+            public: r.vec(MOST)?.into(),
             shows: Shows::default(),
             polka: r.opt(|r| wire::decode_blind_cert(r.slice(MOST)?))?,
             lock: r.opt(|r| wire::decode_blind_cert(r.slice(MOST)?))?,
@@ -278,15 +278,13 @@ impl Proposal {
             batch_wire_hex: hex::encode(encode_blind_batch(&self.blind)),
             availability_wire_hex: hex::encode(wire::encode_availability(&self.availability)),
             valid_polka_hex: self.polka.as_ref().map(encode_blind_cert).transpose()?.map(hex::encode),
-            public_hex: Some(self.public.clone().into()),
+            public_hex: Some(self.public.clone()),
         })
     }
 
     /// What asks the members for their keys, and for what opens the batch's orders and envelopes where it has any that are not open. `lock` is of this batch.
-    fn locked(&self) -> Result<WireMsg, String> {
-        let p = PublicPart::from_bytes(&self.public)?;
-        let shut = p.sealed() && !p.opens() && p.flow_paid_hex.is_none();
-        Sequencer::release_msg(&self.blind, self.lock.as_ref().ok_or("no lock")?, shut.then_some(&self.public[..]))
+    fn locked(&self, shut: bool) -> Result<WireMsg, String> {
+        Sequencer::release_msg(&self.blind, self.lock.as_ref().ok_or("no lock")?, shut.then(|| self.public.clone()))
     }
 }
 
@@ -412,6 +410,9 @@ struct Turn {
 /// The batch that is with the committee.
 struct Flight {
     p: Proposal,
+    /// Decode once, then fill the openings here. The proposal's bytes stay
+    /// unchanged for the log and for members still answering the lock.
+    public: PublicPart,
     root: Digest,
     round_ms: u64,
     sent_ms: u64,
@@ -444,12 +445,11 @@ struct Sealed {
 
 impl Sealed {
     /// What the batch `seq` with the public part `public` has sealed and not opened, if anything. A batch from the log that was opened before has its openings with it.
-    fn of(c: &Common, seq: u64, public: &[u8]) -> Result<Option<Self>, String> {
-        let p = PublicPart::from_bytes(public)?;
+    fn of(c: &Common, seq: u64, public: &[u8], p: &PublicPart) -> Result<Option<Self>, String> {
         if !p.sealed() || p.opens() || p.flow_paid_hex.is_some() {
             return Ok(None);
         }
-        let of = Inputs::read(&c.env, c.tickets.as_deref(), seq, public)?;
+        let of = Inputs::from_parsed(&c.env, c.tickets.as_deref(), seq, p, public)?;
         let signed = batch_seal(&c.env.instance, seq, public)?;
         Ok(Some(Sealed { of, signed, votes: SealVotes::default(), seal: None, told: BTreeSet::new(), shares: BTreeMap::new(), proofs: BTreeMap::new(), given: BTreeMap::new() }))
     }
@@ -930,7 +930,7 @@ impl Sequencer {
         // what pays them is kept until then.
         let mut resumed = BTreeSet::new();
         for p in resume.values() {
-            resumed.extend(PublicPart::from_bytes(&p.public)?.summed());
+            resumed.extend(PublicPart::from_bytes(p.public.as_slice())?.summed());
         }
         for seq in c.chain.as_ref().map_or(0..0, |k| head.seq..k.next_seq()) {
             if let Some(b) = c.body_at(seq) {
@@ -1878,10 +1878,10 @@ impl Sequencer {
     }
 
     /// What each envelope holds, and what shows that, if all of them open: every member's key of each ticket is here, and enough members gave theirs.
-    fn opens_envelopes(&self, c: &Common, s: &Sealed) -> Option<Vec<(String, String)>> {
+    fn opens_envelopes(columns: &BTreeMap<Ticket, BTreeMap<usize, SingleUseTicketColumn>>, c: &Common, s: &Sealed) -> Option<Vec<(String, String)>> {
         let t = c.tickets.as_ref().filter(|_| !s.of.envelopes.is_empty())?;
         let one = |(i, e): (usize, &SingleUseTicketEnvelope)| {
-            let by = tickets::Opening { columns: self.columns.get(&ticket_of(e))?.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
+            let by = tickets::Opening { columns: columns.get(&ticket_of(e))?.values().cloned().collect(), releases: s.given.values().map(|r| r[i].clone()).collect() };
             let holds = t.open(e, &by).ok()?;
             Some((hex::encode(holds.unwrap_or_default()), hex::encode(by.to_bytes())))
         };
@@ -2249,7 +2249,7 @@ impl Sequencer {
         let lane = c.com.lane(self.head.seq, round);
         let (blind, availability) =
             BlindBatch::new(lane, prev, pair, self.blind.values().cloned().collect(), self.reservations.clone(), named).map_err(why)?;
-        let p = Proposal { round, blind, availability, public, shows, polka: None, lock: None };
+        let p = Proposal { round, blind, availability, public: public.into(), shows, polka: None, lock: None };
         (self.draft, self.since) = (None, None);
         self.blind.clear();
         self.reservations.clear();
@@ -2316,7 +2316,10 @@ impl Sequencer {
 
     /// Send a proposal that is in the log.
     fn launch(&mut self, c: &Common, wal: &mut Wal, p: Proposal, waiting: Vec<Waiting>) -> Result<Effects, String> {
-        let first = if p.lock.is_some() { p.locked()? } else { p.msg(&c.com.lane(p.blind.lane.seq, p.round))? };
+        let public = PublicPart::from_bytes(p.public.as_slice())?;
+        let f = Self::flight(c, p, public, None, waiting)?;
+        let p = &f.p;
+        let first = if p.lock.is_some() { p.locked(f.sealed.is_some())? } else { p.msg(&c.com.lane(p.blind.lane.seq, p.round))? };
         // A member that was away needs the lock before, or it cannot check this batch.
         let before = self.last.as_ref().filter(|_| p.lock.is_none()).map(|(b, l)| Self::release_msg(b, l, None)).transpose()?;
         let mut out: Effects = before.into_iter().chain([first]).map(|m| to_all(BroadcastTarget::AllCommittee, m)).collect();
@@ -2324,26 +2327,27 @@ impl Sequencer {
             out.extend(self.fetch(c, p.blind.lane.seq, p.blind.lane.round, o.ticket));
         }
         self.keep_keys(c, &p.shows);
-        let f = Self::flight(c, p, None, waiting)?;
         // One from the log that was locked before this node stopped: what it has sealed is in no other batch, whether or not the log had that as well.
-        let sealed = Some(PublicPart::from_bytes(&f.p.public)?).filter(|p| f.p.lock.is_some() && p.sealed());
+        let sealed = (f.p.lock.is_some() && f.public.sealed()).then(|| {
+            (f.public.summed(), f.public.open_tickets.iter().map(|n| tickets::place(*n)).collect())
+        });
         let seq = f.p.blind.lane.seq;
         self.flight = Some(f);
-        if let Some(p) = sealed {
-            self.are_spent(wal, seq, p.summed(), p.open_tickets.iter().map(|n| tickets::place(*n)).collect())?;
+        if let Some((orders, tickets)) = sealed {
+            self.are_spent(wal, seq, orders, tickets)?;
         }
         Ok(out)
     }
 
-    fn flight(c: &Common, p: Proposal, block: Option<Block>, waiting: Vec<Waiting>) -> Result<Flight, String> {
+    fn flight(c: &Common, p: Proposal, public: PublicPart, block: Option<Block>, waiting: Vec<Waiting>) -> Result<Flight, String> {
         let polkas = p.polka.iter().map(|q| (q.ballot.lane.round, q.clone())).collect();
-        let sealed = Sealed::of(c, p.blind.lane.seq, &p.public)?;
-        Ok(Flight { root: p.blind.root(), p, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), sealed, paid: None, paid_ms: None, waiting })
+        let sealed = Sealed::of(c, p.blind.lane.seq, p.public.as_slice(), &public)?;
+        Ok(Flight { root: p.blind.root(), p, public, round_ms: c.now_ms, sent_ms: c.now_ms, tally: Tally { polkas, ..Tally::default() }, block, releases: BTreeMap::new(), slot_keys: BTreeMap::new(), sealed, paid: None, paid_ms: None, waiting })
     }
 
     /// What shows the members the lock of `b`. With the batch's public part where it has something sealed: by it they give what opens that.
-    fn release_msg(b: &BlindBatch, lock: &BlindCert, public: Option<&[u8]>) -> Result<WireMsg, String> {
-        Ok(WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(lock)?), public_hex: public.map(|p| p.to_vec().into()) })
+    fn release_msg(b: &BlindBatch, lock: &BlindCert, public: Option<wire::PayloadBytes>) -> Result<WireMsg, String> {
+        Ok(WireMsg::RequestTicketRelease { batch_wire_hex: hex::encode(encode_blind_batch(b)), lock_cert_hex: hex::encode(encode_blind_cert(lock)?), public_hex: public })
     }
 
     /// Send again what was not answered, and begin another round when this one had its time.
@@ -2369,7 +2373,7 @@ impl Sequencer {
         let all = |m| to_all(BroadcastTarget::AllCommittee, m);
         if f.p.lock.is_some() {
             // A public part with orders in it is megabytes: whoever gave all that it has to give is not sent it again.
-            let (msg, asked) = (f.p.locked()?, f.sealed.as_ref().map(|s| (0..c.roster.len() as u32).filter(|i| !s.has(*i)).collect::<Vec<_>>()));
+            let (msg, asked) = (f.p.locked(f.sealed.is_some())?, f.sealed.as_ref().map(|s| (0..c.roster.len() as u32).filter(|i| !s.has(*i)).collect::<Vec<_>>()));
             match asked {
                 Some(l) => out.extend(l.into_iter().map(|i| send(PeerId::Committee(i), msg.clone()))),
                 None => out.push(all(msg)),
@@ -2445,7 +2449,7 @@ impl Sequencer {
     /// Begin the block of the slot `win`, with the batch `p` or with nothing in it.
     fn forge(&mut self, c: &mut Common, win: Win, p: Option<Proposal>) -> Result<Effects, String> {
         let (k, me) = (c.chain.as_ref().ok_or("no chain")?, self.me());
-        let body = p.map(|p| Body { blind: p.blind, availability: p.availability, public: p.public, shows: p.shows });
+        let body = p.map(|p| Body { blind: p.blind, availability: p.availability, public: p.public.into_vec(), shows: p.shows });
         let what = match &body {
             Some(b) => (b.blind.root(), PublicPart::digest(&b.public), b.blind.next_pair()),
             None => {
@@ -2650,13 +2654,15 @@ impl Sequencer {
             };
             let empty = matches!(body, std::borrow::Cow::Owned(_));
             let Body { blind, availability, public, shows } = body.into_owned();
-            let waiting = self.answered(c, wal, &mut out, &blind, &public)?;
-            let p = Proposal { round: blind.lane.round, blind, availability, public, shows, polka: None, lock: Some(lock) };
+            let parsed = PublicPart::from_bytes(&public)?;
+            let waiting = self.answered(c, wal, &mut out, &blind, &parsed)?;
+            let p = Proposal { round: blind.lane.round, blind, availability, public: public.into(), shows, polka: None, lock: Some(lock) };
             self.keep_keys(c, &p.shows);
+            let f = Self::flight(c, p, parsed, Some(block), waiting)?;
             if !empty {
-                out.push(to_all(BroadcastTarget::AllCommittee, p.locked()?));
+                out.push(to_all(BroadcastTarget::AllCommittee, f.p.locked(f.sealed.is_some())?));
             }
-            self.flight = Some(Self::flight(c, p, Some(block), waiting)?);
+            self.flight = Some(f);
             out.extend(self.try_open(c, wal)?);
         }
         Ok(out)
@@ -2678,8 +2684,8 @@ impl Sequencer {
     }
 
     /// Who waits here for something in the batch that is locked next: it is answered by that. The rest goes into a later one.
-    fn answered(&mut self, c: &mut Common, wal: &mut Wal, out: &mut Effects, blind: &BlindBatch, public: &[u8]) -> Result<Vec<Waiting>, String> {
-        let (seq, root, public) = (blind.lane.seq, blind.root(), PublicPart::from_bytes(public)?);
+    fn answered(&mut self, c: &mut Common, wal: &mut Wal, out: &mut Effects, blind: &BlindBatch, public: &PublicPart) -> Result<Vec<Waiting>, String> {
+        let (seq, root) = (blind.lane.seq, blind.root());
         // What this batch has sealed its lock opens, whoever made it, and no other batch does.
         let orders = public.summed();
         let tickets = public.open_tickets.iter().map(|n| tickets::place(*n)).collect();
@@ -2688,7 +2694,7 @@ impl Sequencer {
             self.flow_limit.locked(public.flow_items.len());
             return Ok(w);
         }
-        let items = public.items;
+        let items = &public.items;
         // What pays an order is in no batch.
         let of = |a: &MempoolAction| {
             let mut a = a.clone();
@@ -2876,10 +2882,13 @@ impl Sequencer {
             out.push(to_all(BroadcastTarget::AllCommittee, WireMsg::PolkaReached { polka_cert_hex: hex::encode(encode_blind_cert(&cert)?) }));
             return Ok(out);
         }
-        let p = Proposal { lock: Some(cert), ..f.p.clone() };
-        let msg = p.locked()?;
-        wal.append(&Self::record(c, &p)?).map_err(|e| e.to_string())?;
-        f.p = p;
+        f.p.lock = Some(cert);
+        let mut persist = || {
+            let msg = f.p.locked(f.sealed.is_some())?;
+            wal.append(&Self::record(c, &f.p)?).map_err(|e| e.to_string())?;
+            Ok::<_, String>(msg)
+        };
+        let msg = persist().inspect_err(|_| f.p.lock = None)?;
         // It is locked, so what it has sealed is opened, and is in no other batch. The time of its opening begins.
         f.round_ms = c.now_ms;
         let sealed = f.sealed.as_ref().map(|s| (s.of.orders.clone(), s.of.envelopes.iter().map(ticket_of).collect::<BTreeSet<_>>()));
@@ -2943,6 +2952,9 @@ impl Sequencer {
         if self.stuck.is_some() || f.p.lock.is_none() || (f.p.blind.ticketed().next().is_some() && f.releases.len() < c.com.threshold) {
             return Ok(vec![]);
         }
+        if f.sealed.as_ref().is_some_and(|s| s.seal.is_none()) {
+            return Ok(vec![]);
+        }
         let mut keys = BTreeMap::new();
         for o in f.p.blind.ticketed() {
             let Some(k) = self.all_keys(c, (lane.seq, lane.round, o.ticket)) else { return Ok(vec![]) };
@@ -2957,33 +2969,33 @@ impl Sequencer {
             slotted = s.read(&f.p.blind, &p)?;
             part = Some(hex::encode(slots::encode_part(&p)));
         }
-        let (mut public, digest) = (PublicPart::from_bytes(&f.p.public)?, PublicPart::locked(&f.p.public)?);
+        let f = self.flight.as_mut().expect("a flight");
+        let public = &mut f.public;
         // One from the log that was opened before has what opened it; of any other, what goes with it shows the members' keys of its tickets, and what opens them is gathered now.
         let mut shows = if f.sealed.is_some() { Shows::default() } else { f.p.shows.clone() };
         // What the lock opens: all of it, or the batch waits. With at most `f` members away the others' shares and keys are enough (Lean `LockOpens.shown_lock_opens`).
         if let Some(s) = &f.sealed {
-            let Some(seal) = s.seal.clone() else { return Ok(vec![]) };
             if s.of.sum.is_some() {
                 let Some(shares) = Self::opens_sum(c, s, lane.seq)? else { return Ok(vec![]) };
                 public.flow_shares_hex = shares;
             }
             if !s.of.envelopes.is_empty() {
-                let Some(all) = self.opens_envelopes(c, s) else { return Ok(vec![]) };
+                let Some(all) = Self::opens_envelopes(&self.columns, c, s) else { return Ok(vec![]) };
                 (public.opened_ggm_hex, shows.tickets_hex) = all.into_iter().unzip();
             }
-            shows.seal = Some(seal);
-            // Where the clearing is a function of the sum it is nobody's word.
-            public.flow_paid_hex = f.paid.clone().filter(|_| c.env.keeps_caps());
-            // It asked for how they are paid, and nothing came since: not from the others, nor what pays them.
+            // Ask again only once the batch has opened, as on the first attempt.
             if f.paid_ms.is_some() && f.paid.is_none() && !Self::pays(c, s) {
                 return Ok(self.ask_paid(c));
             }
+            shows.seal = s.seal.clone();
+            // Where the clearing is a function of the sum it is nobody's word.
+            public.flow_paid_hex = f.paid.clone().filter(|_| c.env.keeps_caps());
         }
         let (sealed, took) = (f.sealed.is_some(), c.now_ms.saturating_sub(f.round_ms));
         let blind = slots::unsealed(&f.p.blind, opened, slotted);
         c.keep_course(lane.seq, super::standing::Course::of(&f.root, &blind));
         // With nothing sealed in it, it is what was made when it was proposed.
-        let a = match self.made.take().filter(|m| blind.is_empty() && !sealed && m.0 == digest && m.1.header.seq == lane.seq) {
+        let a = match self.made.take().filter(|m| blind.is_empty() && !sealed && m.0 == PublicPart::digest(&public.locked_bytes(f.p.public.as_slice())) && m.1.header.seq == lane.seq) {
             Some((_, a)) => a,
             None => {
                 c.know_draw(self.head.seq);
@@ -3014,7 +3026,7 @@ impl Sequencer {
         if sealed {
             self.opens = (self.opens.0 + 1, took);
         }
-        self.sequence(c, wal, a, public, Opened { keys, releases, slot_part_hex: part, shows })
+        self.sequence(c, wal, a, Opened { keys, releases, slot_part_hex: part, shows })
     }
 
     // --- The promise ---
@@ -3031,7 +3043,7 @@ impl Sequencer {
         Ok(signature)
     }
 
-    fn sequence(&mut self, c: &mut Common, wal: &mut Wal, a: Assembled, public: PublicPart, by: Opened) -> Result<Effects, String> {
+    fn sequence(&mut self, c: &mut Common, wal: &mut Wal, a: Assembled, by: Opened) -> Result<Effects, String> {
         let (seq, digest) = (a.header.seq, digest_of(&a.header));
         let f = self.flight.as_ref().ok_or("no flight")?;
         let var = f.waiting.iter().filter(|w| w.promised).map(|w| w.at_risk).sum();
@@ -3044,7 +3056,8 @@ impl Sequencer {
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
         let f = self.flight.take().expect("a flight");
         // The batch names its public part as it was locked. What the lock opened of it is beside, in the same bytes that the script has.
-        let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes() } else { f.p.public.clone() }.into();
+        let public = f.public;
+        let public_hex = if public.opens() || public.flow_paid_hex.is_some() { public.to_bytes().into() } else { f.p.public };
         let sums = public.summed();
         // What waits after this batch, of what waited before and what came in it.
         self.window = resting_orders(
@@ -3802,7 +3815,7 @@ impl Sequencer {
             return Ok(());
         }
         for q in self.behind.range(from..).map(|b| b.1) {
-            let ((blind, lock), public) = (q.how.locked()?, q.how.public_hex.as_slice().to_vec());
+            let ((blind, lock), public) = (q.how.locked()?, q.how.public_hex.clone());
             let availability = opening_of(&blind)?;
             let shows = Shows { seal: q.how.seal.clone(), tickets_hex: q.how.tickets_hex.clone() };
             let p = Proposal { round: lock.ballot.lane.round as u8, blind, availability, public, shows, polka: None, lock: Some(lock) };
@@ -4006,6 +4019,16 @@ mod apart {
             if mask & 2 != 0 { p.flow_paid_hex = Some("bb".into()); }
             if mask & 4 != 0 { p.opened_ggm_hex.push("cc".into()); }
             assert_eq!(p.inputs(), expected);
+            let mut original = p.clone();
+            original.flow_shares_hex.clear();
+            let mut view = p.with_items(&p.items);
+            assert_eq!(view.to_bytes(), p.to_bytes());
+            view.flow_shares_hex = &[];
+            assert_eq!(view.to_bytes(), original.to_bytes());
+            let mut received = p.to_bytes();
+            received.push(b' ');
+            let locked = p.locked_bytes(&received);
+            assert_eq!(locked.as_ref(), if mask == 0 { &received[..] } else { &expected[..] });
             // What a batch names is its public part as it was locked, whatever was opened of it since.
             assert_eq!(super::PublicPart::locked(&p.to_bytes()).unwrap(), super::PublicPart::digest(&expected));
         }
@@ -4166,6 +4189,39 @@ mod tests {
     use crate::wire::RpcRequest;
     use panzk_zkvm::solana_squared::solana_key;
     use panzk_zkvm::solana_squared::step::Keys;
+
+    #[test]
+    fn a_flight_reads_the_public_part_once() {
+        use crate::book::{MOST_ITEMS, PUBLIC_READS, PublicItem};
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions {
+            committee_size: 35, fault_bound: 0, max_seqs: 2, max_rounds: 1, tickets: 0, ticket_bits: 0, pool: false,
+            ..KeygenOptions::new(dir.path().join("net"))
+        }).unwrap();
+        let mut node = NodeCore::open(&RoleConfig::load(&made.sequencer).unwrap(), &made.manifest).unwrap();
+        let (c, Role::Sequencer(s)) = (&mut node.common, &mut node.of) else { unreachable!() };
+        // Fill the item byte budget. This exercises delivery and WAL framing, not action execution.
+        let item = |size| PublicItem::from(MempoolAction::Name { tx_hex: "a".repeat(size) });
+        let size = MOST_ITEMS - serde_json::to_vec(&item(0)).unwrap().len();
+        let public = PublicPart { slot: 1, items: vec![item(size)], ..Default::default() }.to_bytes();
+        let lane = c.com.lane(0, 0);
+        let (blind, availability) = BlindBatch::new(lane, [0; 50], 0, vec![], vec![], PublicPart::digest(&public)).unwrap();
+        let p = Proposal { round: 0, blind, availability, public: public.into(), shows: Shows::default(), polka: None, lock: None };
+        let ptr = p.public.as_slice().as_ptr();
+        let logged = p.to_bytes().unwrap();
+        let before = PUBLIC_READS.get();
+        let out = s.launch(c, &mut node.wal, p, vec![]).unwrap();
+        let Some(NodeEffect::Broadcast { msg: WireMsg::ProposeBlind { public_hex: Some(sent), .. }, .. }) = out.first() else { panic!("a proposal") };
+        assert_eq!(sent.as_slice().as_ptr(), ptr);
+        let f = s.flight.as_ref().unwrap();
+        assert_eq!(f.public.to_bytes(), sent.as_slice());
+        assert_eq!(Proposal::from_bytes(&logged).unwrap().to_bytes().unwrap(), logged);
+        for _ in 0..c.roster.len() {
+            let WireMsg::ProposeBlind { public_hex: Some(again), .. } = f.p.msg(&lane).unwrap() else { unreachable!() };
+            assert_eq!(again.as_slice().as_ptr(), ptr);
+        }
+        assert_eq!(PUBLIC_READS.get() - before, 1);
+    }
 
     #[test]
     fn a_certified_view_and_the_next_batch_share_one_snapshot() {
@@ -4349,7 +4405,7 @@ mod tests {
         let status = node.status();
         assert_eq!((&status["unprovable"]["count"], &status["unprovable"]["held_back"]["entry"]), (&json!(2), &json!(first + 2)));
         let Role::Sequencer(s) = &node.of else { panic!("a sequencer") };
-        let public = PublicPart::from_bytes(&s.flight.as_ref().unwrap().p.public).unwrap();
+        let public = &s.flight.as_ref().unwrap().public;
         assert_eq!((public.deposits.len(), public.items.len()), (2, 2));
     }
 

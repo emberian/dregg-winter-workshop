@@ -133,12 +133,25 @@ impl Inputs {
 
     pub(crate) fn read_public(env: &Env, tickets: Option<&Tickets>, seq: u64, bytes: &[u8]) -> Result<(Self, PublicPart), String> {
         let p = PublicPart::from_bytes(bytes)?;
+        let of = Self::from_parsed(env, tickets, seq, &p, bytes)?;
+        Ok((of, p))
+    }
+
+    /// Use the very part decoded from `bytes`. The canonical check still applies
+    /// to every incoming proposal, including one already named by a lock.
+    pub(crate) fn from_parsed(env: &Env, tickets: Option<&Tickets>, seq: u64, p: &PublicPart, bytes: &[u8]) -> Result<Self, String> {
+        Self::extract(env, tickets, seq, p, Some(bytes))
+    }
+
+    /// Only the input fields enter these checks. For a batch already opened
+    /// we construct the signed bytes ourselves from exactly these fields.
+    fn extract(env: &Env, tickets: Option<&Tickets>, seq: u64, p: &PublicPart, received: Option<&[u8]>) -> Result<Self, String> {
         p.check_rotation(env, seq)?;
-        env.check_custody_inputs(seq, &p)?;
-        if p.inputs() != bytes {
+        env.check_custody_inputs(seq, p)?;
+        if received.is_some_and(|bytes| p.inputs() != bytes) {
             return Err("not a batch's inputs, or something of them is opened already".into());
         }
-        let (sum, orders) = sum_of(env, &p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
+        let (sum, orders) = sum_of(env, p)?.map_or((None, vec![]), |(s, o)| (Some(Box::new(s)), o));
         let (epoch, mut under) = (env.shares.epoch_of(seq), BTreeMap::<u64, SingleUseTicketEnvelope>::new());
         if let Some(t) = tickets {
             // The keys that open one envelope under a ticket open every other. So an envelope counts only as its ticket's owner's ([`Tickets::owned`]), and inputs that have another one under a
@@ -151,7 +164,7 @@ impl Inputs {
             }
         }
         let envelopes = p.open_tickets.iter().map(|j| under.remove(j).ok_or_else(|| format!("no envelope under ticket {j}, or one that is opened twice"))).collect::<Result<_, _>>()?;
-        Ok((Inputs { sum, orders, envelopes }, p))
+        Ok(Inputs { sum, orders, envelopes })
     }
 
     /// Whether there is something to open.
@@ -163,14 +176,20 @@ impl Inputs {
 /// What batch `seq` has sealed, by its public part `public`, as a member reads it before it votes: nothing of it is open, each summed order has the proof that it is the order it encrypts, there are two of
 /// them or more and none twice, each envelope is under a ticket of this network, and the set is no larger than a member can read in a round.
 pub fn sealed_of(env: &Env, tickets: Option<&Tickets>, seq: u64, public: &[u8]) -> Result<(Inputs, PublicPart), String> {
-    let (of, p) = Inputs::read_public(env, tickets, seq, public)?;
+    let p = PublicPart::from_bytes(public)?;
+    let of = sealed_part(env, tickets, seq, &p, public)?;
+    Ok((of, p))
+}
+
+pub(crate) fn sealed_part(env: &Env, tickets: Option<&Tickets>, seq: u64, p: &PublicPart, public: &[u8]) -> Result<Inputs, String> {
+    let of = Inputs::from_parsed(env, tickets, seq, p, public)?;
     if of.orders.len() > MOST_ORDERS {
         return Err(format!("a sum of {} orders: a batch has {MOST_ORDERS} at the most", of.orders.len()));
     }
     if of.opens() && public.len() > MOST_PUBLIC {
         return Err(format!("a batch with something sealed in it and {} bytes of public part: the members read {MOST_PUBLIC} at the most", public.len()));
     }
-    Ok((of, p))
+    Ok(of)
 }
 
 /// Have `p` open nothing where it would be larger than the members read ([`sealed_of`]): no member votes for such a batch, and the one that makes it proposes nothing else at its number. What is sealed
@@ -231,22 +250,28 @@ pub fn check_columns(tickets: Option<&Tickets>, of: &Inputs, how: &Shows) -> Res
 /// Whoever signs the header of batch `seq`, which is locked, sees first that the batch opened all that it holds, that what it says it opened is what the members' shares and keys open, and that a quorum
 /// `by` signed its inputs when they gave. `p` is its public part with the openings, whose inputs the locked batch names. What the quorum signed, where the batch holds something.
 pub fn check_opened(env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64, p: &PublicPart, how: &Shows) -> Result<Option<AnchorSeal>, String> {
-    if p.flow_items.is_empty() && p.open_tickets.is_empty() {
-        return if p.opens() || p.flow_paid_hex.is_some() || !how.tickets_hex.is_empty() { Err("a batch that opened what it does not hold".into()) } else { Ok(None) };
+    check_opened_part(env, tickets, by, seq, p, &p.inputs(), (how.seal.as_ref(), &how.tickets_hex))
+}
+
+pub(crate) fn check_opened_part(
+    env: &Env, tickets: Option<&Tickets>, by: &Sealers, seq: u64, p: &PublicPart,
+    inputs: &[u8], (seal, openings): (Option<&SealWire>, &[String]),
+) -> Result<Option<AnchorSeal>, String> {
+    if !p.sealed() {
+        return if p.opens() || p.flow_paid_hex.is_some() || !openings.is_empty() { Err("a batch that opened what it does not hold".into()) } else { Ok(None) };
     }
-    let inputs = p.inputs();
-    let of = Inputs::read(env, tickets, seq, &inputs)?;
-    let signed = batch_seal(&env.instance, seq, &inputs)?;
-    by.check(how.seal.as_ref().ok_or("a batch that was opened, without the signatures of those who gave")?, &signed)?;
+    let of = Inputs::extract(env, tickets, seq, p, None)?;
+    let signed = batch_seal(&env.instance, seq, inputs)?;
+    by.check(seal.ok_or("a batch that was opened, without the signatures of those who gave")?, &signed)?;
     // The lock opens everything that the batch holds: with at most `f` members away the others' shares are enough (Lean `LockOpens.shown_lock_opens`), so nobody has a reason to go on without.
     if of.sum.is_some() != env.opened_flow(p).is_some() {
         return Err("a locked batch whose orders' sum is not opened, or not by the members' shares".into());
     }
-    if [p.opened_ggm_hex.len(), how.tickets_hex.len()] != [of.envelopes.len(); 2] {
+    if [p.opened_ggm_hex.len(), openings.len()] != [of.envelopes.len(); 2] {
         return Err("not an opening for each envelope".into());
     }
     let t = tickets.filter(|_| !of.envelopes.is_empty());
-    for ((e, by), says) in of.envelopes.iter().zip(&how.tickets_hex).zip(&p.opened_ggm_hex) {
+    for ((e, by), says) in of.envelopes.iter().zip(openings).zip(&p.opened_ggm_hex) {
         let by = hex::decode(by).ok().and_then(|b| Opening::from_bytes(&b)).ok_or("not what opens an envelope")?;
         if hex::encode(t.ok_or("envelopes in a network without tickets")?.open(e, &by)?.unwrap_or_default()) != says.to_ascii_lowercase() {
             return Err(format!("the envelope of ticket {} holds something else", e.ticket_j));

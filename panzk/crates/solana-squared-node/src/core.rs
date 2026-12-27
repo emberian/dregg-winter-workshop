@@ -89,7 +89,7 @@ use panzk_zkvm::ratchet_floor::Measure;
 use panzk_zkvm::solana_squared::{agile, bounty};
 
 use crate::config::{L1ExecutionKind, NetworkManifest, RoleConfig, RoleKind, decode_hex_exact, load_ed25519_signing_key};
-use crate::inputs::{Shows, check_columns, sealed_of};
+use crate::inputs::{Shows, check_columns, sealed_part};
 use crate::l1::{L1Action, L1VaultSnapshot, Warrant};
 use crate::l1_shown::Shown;
 use crate::prover_market::Event;
@@ -1309,7 +1309,7 @@ impl Common {
         // Tickets are not given where nobody knows who makes the next batch, so nobody holds one.
         body.blind.check(&self.com, &prev, pair, &[], &body.availability).map_err(why)?;
         // Nothing in it is open, and what it has sealed is a set that the members would open ([`crate::inputs`]). A member looks at it once more with its own log and state before it votes.
-        let (of, _) = sealed_of(&self.env, self.tickets.as_deref(), b.seq, &body.public)?;
+        let of = sealed_part(&self.env, self.tickets.as_deref(), b.seq, &said, &body.public)?;
         check_columns(self.tickets.as_deref(), &of, &body.shows)?;
         Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()? })
     }

@@ -2060,6 +2060,54 @@ pub struct PublicPart {
     pub opened_ggm_hex: Vec<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PUBLIC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Same field order and omissions as PublicPart, borrowing the actions
+/// kept by a lock, the replay script, or the commitment to that script.
+#[derive(Serialize)]
+pub(crate) struct PublicView<'a, Items> {
+    slot: u64,
+    inbox: u64,
+    deposits: &'a [String],
+    items: Items,
+    prices: [u64; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation: Option<crate::l1::clean::Rotation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    keys: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    seats: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    slabs: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    step_keys: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tickets_given: Option<(u32, u32)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tickets_without: Option<(u32, u32, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tables: &'a Vec<(u64, String)>,
+    #[serde(skip_serializing_if = "<[u32]>::is_empty")]
+    flow_items: &'a [u32],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    open_tickets: &'a Vec<u64>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub(crate) flow_shares_hex: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) flow_paid_hex: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    opened_ggm_hex: &'a [String],
+}
+
+impl<Items: Serialize> PublicView<'_, Items> {
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a public part is JSON")
+    }
+}
+
 impl PublicPart {
     /// A successor is named only in the last batch of an epoch. Asked before a seat seals inputs, when a batch is made of them and when its script runs again.
     pub(crate) fn check_rotation(&self, env: &Env, seq: u64) -> Result<(), String> {
@@ -2078,6 +2126,8 @@ impl PublicPart {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, String> {
+        #[cfg(test)]
+        PUBLIC_READS.set(PUBLIC_READS.get() + 1);
         serde_json::from_slice(b).map_err(|e| format!("a public part: {e}"))
     }
 
@@ -2088,7 +2138,13 @@ impl PublicPart {
     /// The digest that a batch names of the public part `bytes`: of its inputs, which the committee locks. What the lock opens of them comes after, and is beside them ([`crate::inputs`]).
     pub fn locked(bytes: &[u8]) -> Result<Digest, String> {
         let p = Self::from_bytes(bytes)?;
-        Ok(if p.opens() || p.flow_paid_hex.is_some() { Self::digest(&p.inputs()) } else { Self::digest(bytes) })
+        Ok(Self::digest(&p.locked_bytes(bytes)))
+    }
+
+    /// Preserve the original bytes until something opens. Afterwards the lock
+    /// names the canonical projection without the openings.
+    pub(crate) fn locked_bytes<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if self.opens() || self.flow_paid_hex.is_some() { self.inputs().into() } else { bytes.into() }
     }
 
     /// The orders that it sums, by their escrow notes.
@@ -2108,42 +2164,22 @@ impl PublicPart {
 
     /// All that the batch takes in, without what was opened of it and what follows from that: the bytes that the committee locks ([`crate::inputs`]).
     pub fn inputs(&self) -> Vec<u8> {
-        // Keep the wire order and omissions of PublicPart. Match every field
-        // so a new one requires an explicit decision about what gets sealed.
-        #[derive(Serialize)]
-        struct Sealed<'a> {
-            slot: u64,
-            inbox: u64,
-            deposits: &'a [String],
-            items: &'a [PublicItem],
-            prices: [u64; 3],
-            #[serde(skip_serializing_if = "Option::is_none")]
-            rotation: Option<crate::l1::clean::Rotation>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            keys: &'a Vec<String>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            seats: &'a Vec<String>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            slabs: &'a Vec<String>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            step_keys: &'a Vec<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tickets_given: Option<(u32, u32)>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tickets_without: Option<(u32, u32, u32)>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            tables: &'a Vec<(u64, String)>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            flow_items: &'a Vec<u32>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            open_tickets: &'a Vec<u64>,
-        }
-        let &Self {
-            slot, inbox, ref deposits, ref items, prices, rotation, ref keys, ref seats, ref slabs, ref step_keys, tickets_given, tickets_without, ref tables, ref flow_items, ref open_tickets,
-            flow_shares_hex: _, flow_paid_hex: _, opened_ggm_hex: _,
+        let mut view = self.with_items(&self.items);
+        view.flow_shares_hex = &[];
+        view.flow_paid_hex = None;
+        view.opened_ggm_hex = &[];
+        view.to_bytes()
+    }
+
+    pub(crate) fn with_items<Items>(&self, items: Items) -> PublicView<'_, Items> {
+        let Self {
+            slot, inbox, deposits, items: _, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets,
+            flow_shares_hex, flow_paid_hex, opened_ggm_hex,
         } = self;
-        serde_json::to_vec(&Sealed { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets })
-            .expect("a batch's inputs are JSON")
+        PublicView {
+            slot: *slot, inbox: *inbox, deposits, items, prices: *prices, rotation: *rotation, keys, seats, slabs, step_keys,
+            tickets_given: *tickets_given, tickets_without: *tickets_without, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex: flow_paid_hex.as_deref(), opened_ggm_hex,
+        }
     }
 
     /// Only off-chain items can spend the roster's single-use tickets.
@@ -5327,9 +5363,9 @@ pub fn assemble(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Un
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let (public_bytes, original_inputs) = made.idle.script(public, made.flow.as_ref())?;
-    let Run { idle: _, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
+    let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
-    let after = after(env, pre, public, state, &header, &script, flow.as_ref());
+    let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
     Ok(Assembled { original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed })
 }
 
@@ -5346,17 +5382,21 @@ pub fn again(env: &mut Env, pre: &DeskState, script: &Script, h: &Header) -> Res
     if !matches!(told, Checks::Told(l) if l.is_empty()) || made.header(pre, h.zoda)? != *h {
         return Err("a script that does not make the batch".into());
     }
-    Ok(after(env, pre, &public, made.state, h, script, made.flow.as_ref()))
+    Ok(after(env, pre, &public, made.state, h, script, made.flow.as_ref(), &idle))
 }
 
 /// The state that a batch leaves, when its header is known.
-fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, h: &Header, script: &Script, flow: Option<&Digest>) -> DeskState {
+fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, h: &Header, script: &Script, flow: Option<&Digest>, idle: &Idle) -> DeskState {
     (state.seq, state.inbox_chain, state.tip, state.trail) = (pre.seq + 1, h.inbox_chain, h.tip, h.leaves(&HostKeccak256));
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.seats.take_steps(env, pre.seq, &public.step_keys);
     state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without);
-    state.made = script.follows(&pre.made, h, flow);
+    state.made = if idle.orders.is_empty() {
+        script.follows_public(&pre.made, h, flow, Some(public.with_items(&public.items)))
+    } else {
+        script.follows_public(&pre.made, h, flow, Some(idle.replay(public)))
+    };
     state
 }
 
@@ -5443,29 +5483,25 @@ pub(crate) fn script_deposits(bytes: &[u8]) -> Option<usize> {
 }
 
 impl Idle {
+    /// The same action projection is committed at assembly and replay. During
+    /// replay the positions occupied by receipts hold placeholder actions.
+    fn replay<'a>(&self, public: &'a PublicPart) -> PublicView<'a, Vec<&'a PublicItem>> {
+        let kept: Vec<_> = public.items.iter().enumerate().filter_map(|(i, item)| (!self.orders.contains_key(&i)).then_some(item)).collect();
+        let mut view = public.with_items(kept);
+        if public.flow_items.iter().any(|i| self.orders.contains_key(&(*i as usize))) {
+            view.flow_items = &[];
+            view.flow_shares_hex = &[];
+            view.flow_paid_hex = None;
+        }
+        view
+    }
+
     fn script(&self, public: &PublicPart, flow: Option<&Digest>) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
         if self.orders.is_empty() {
             return Ok((public.to_bytes(), None));
         }
-        // Clone only the surviving actions. The largest fields of the
-        // omitted items never enter the script serializer.
-        let PublicPart { slot, inbox, deposits, items, prices, rotation, keys, seats, slabs, step_keys, tickets_given, tickets_without, tables, flow_items, open_tickets, flow_shares_hex, flow_paid_hex, opened_ggm_hex } = public;
-        let mut replay = PublicPart {
-            slot: *slot, inbox: *inbox, deposits: deposits.clone(), prices: *prices, rotation: *rotation,
-            keys: keys.clone(), seats: seats.clone(), slabs: slabs.clone(), step_keys: step_keys.clone(), tickets_given: *tickets_given, tickets_without: *tickets_without,
-            tables: tables.clone(), flow_items: flow_items.clone(), open_tickets: open_tickets.clone(),
-            flow_shares_hex: flow_shares_hex.clone(), flow_paid_hex: flow_paid_hex.clone(), opened_ggm_hex: opened_ggm_hex.clone(),
-            items: items.iter().enumerate().filter(|(i, _)| !self.orders.contains_key(i)).map(|(_, item)| item.clone()).collect(),
-        };
-        let mut opened_hex = None;
-        // Only a paid sum needs its admissions during replay. An opened
-        // but unmatched order must not return to the waiting window.
-        if replay.flow_items.iter().any(|i| self.orders.contains_key(&(*i as usize))) {
-            replay.flow_items.clear();
-            replay.flow_shares_hex.clear();
-            replay.flow_paid_hex = None;
-            opened_hex = flow.map(hex::encode);
-        }
+        let replay = self.replay(public);
+        let opened_hex = if replay.flow_items.is_empty() && !public.flow_items.is_empty() { flow.map(hex::encode) } else { None };
         let inputs = public.inputs();
         let mut w = BinWriter::new();
         w.raw(b"SSQIDLE1");
@@ -7416,6 +7452,42 @@ mod tests {
     /// opening ONLY to [`AggregateExcessDemand`] via `> 2/3` `4 kB` [`FlowBatchShare`]s (`0` individual
     /// orders ever decrypted and `0` plaintext `(sell, amount, least)` on the wire!), while unsealed
     /// resting orders stay unspent in the window and can be cancelled by owner renewal.
+    #[test]
+    fn compact_commitment_uses_recorded_actions_without_reparsing() {
+        use dsig_solana_wire::bridge_vault::{Header, HEADER_BYTES};
+        let header = Header::from_bytes(&[0; HEADER_BYTES]);
+        let mut idle = Idle::default();
+        idle.orders.insert(1, IdleOrder { at: None, charge: 0, checks: 0, named: None, intent: None, opened: false });
+        let item = |s: &str| MempoolAction::Name { tx_hex: s.into() }.into();
+        for summed in [vec![], vec![1]] {
+            let p = PublicPart {
+                items: vec![item("01"), item("02"), item("03")], flow_items: summed, tickets_without: Some((2, 13, 4)),
+                flow_shares_hex: vec!["04".into()], flow_paid_hex: Some("05".into()), opened_ggm_hex: vec!["06".into()],
+                ..Default::default()
+            };
+            let flow = [7; 50];
+            let (public, _) = idle.script(&p, Some(&flow)).unwrap();
+            let (receipts, actions) = script_parts(&public);
+            assert!(!receipts.is_empty());
+            let mut expected = p.clone();
+            expected.items.remove(1);
+            if !p.flow_items.is_empty() {
+                expected.flow_items.clear();
+                expected.flow_shares_hex.clear();
+                expected.flow_paid_hex = None;
+            }
+            assert_eq!(actions, expected.to_bytes());
+            let (rebuilt, positions) = Idle::read(&public).unwrap();
+            let script = Script { public, opened: vec![], drawn: None, checks: vec![], epoch_openings: vec![] };
+            let digest = script.follows(&[0; 50], &header, Some(&flow));
+            let reads = PUBLIC_READS.get();
+            for view in [idle.replay(&p), positions.replay(&rebuilt)] {
+                assert_eq!(script.follows_public(&[0; 50], &header, Some(&flow), Some(view)), digest);
+            }
+            assert_eq!(PUBLIC_READS.get(), reads);
+        }
+    }
+
     #[test]
     fn compact_flow_script_keeps_epoch_opening_positions_and_original_seal() {
         let action = MempoolAction::FlowCurveOrder {

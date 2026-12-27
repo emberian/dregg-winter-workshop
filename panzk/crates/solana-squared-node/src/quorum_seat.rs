@@ -28,7 +28,7 @@ use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::step::closed::key_of_several;
 use panzk_zkvm::solana_squared::step::{CHANGE_FROM, Keys, Root, Signature};
 
-use crate::book::Assembled;
+use crate::book::{Assembled, PublicPart};
 use crate::config::{NetworkManifest, load_secret_32, write_private, write_secret_0600};
 use crate::holder::seed_of;
 use crate::honest_cores::{HonestDecision, holder_record_decide};
@@ -204,7 +204,14 @@ pub fn settlement(quorum: &Quorum, shares: &Shares, inst: &Root, a: &Assembled, 
     if l1.seq > h.seq {
         return Ok(None);
     }
-    let public = a.settlement_public()?;
+    settlement_for(quorum, shares, inst, a, l1, &a.settlement_public()?)
+}
+
+pub(crate) fn settlement_for(quorum: &Quorum, shares: &Shares, inst: &Root, a: &Assembled, l1: &L1VaultSnapshot, public: &PublicPart) -> Result<Option<Settlement>, String> {
+    let h = &a.header;
+    if l1.seq > h.seq {
+        return Ok(None);
+    }
     if public.rotation.is_some() != (shares.epoch_of(h.seq) != shares.epoch_of(h.seq + 1)) {
         return Err(format!("batch {} is not signed for the vault: the last batch of an epoch hands it over to the next keys, and no other does", h.seq));
     }

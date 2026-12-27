@@ -638,6 +638,8 @@ samasika-fork	solana-squared-node	test:samasika_consensus	-	an_old_outage	light	
 ssq-matrix	solana-squared-node	test:samasika_consensus	-	twenty_five_seats_recover_across_epochs	heavy	GATE_GB=16	--exact --nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	finals:: slots::	light	-	-
 ssq-node	solana-squared-node	lib	-	book::tests::locked_tests::turn_sys_runs_a_public_ticket_trade_before_clearing	light	-	-
+ssq-node	solana-squared-node	lib	-	core::sequencer::tests::a_flight_reads_the_public_part_once	light	-	--exact
+ssq-node	solana-squared-node	lib	-	book::tests::compact_commitment_uses_recorded_actions_without_reparsing	light	-	--exact
 ssq-node	solana-squared-node	lib	-	book::tests::account_blocks_are_read_before_the_tape_is_published	light	-	-
 ssq-ports	solana-squared-node	test:layers	-	concurrent_localnets_reserve_disjoint_ports	light	-	--nocapture
 ssq-ports	solana-squared-node	test:multi_node_e2e	-	the_ports_of_a_network	light	-	--nocapture

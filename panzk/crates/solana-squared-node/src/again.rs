@@ -49,8 +49,12 @@ pub struct Script {
 
 impl Script {
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.bytes_with(&self.public)
+    }
+
+    fn bytes_with(&self, public: &[u8]) -> Vec<u8> {
         let mut w = BinWriter::new();
-        w.bytes(&self.public);
+        w.bytes(public);
         w.u32(self.opened.len() as u32);
         for o in &self.opened {
             write_sealed_order(&mut w, &o.order);
@@ -96,14 +100,19 @@ impl Script {
     /// A locked batch is opened by whoever holds its lock, each with the shares of the members that answered it first, and each proves with its own randomness how the orders are paid. So it is of what
     /// was opened and paid, and not of whose shares opened it nor of the proof's bytes: nodes that used others sign the same state. Everything that the state after the batch depends on is in it.
     pub fn follows(&self, before: &Digest, h: &Header, flow: Option<&Digest>) -> Digest {
-        let paid = |x: &str| FlowPaid::from_bytes(&hex::decode(x).ok()?);
-        let (receipts, public) = crate::book::script_parts(&self.public);
-        let part = PublicPart::from_bytes(public).ok().filter(|p| !p.flow_shares_hex.is_empty() || p.flow_paid_hex.is_some());
-        let Some(mut p) = part else { return digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()]) };
-        p.flow_shares_hex.clear();
+        let (_, bytes) = crate::book::script_parts(&self.public);
+        let part = PublicPart::from_bytes(bytes).ok();
+        self.follows_public(before, h, flow, part.as_ref().map(|p| p.with_items(&p.items)))
+    }
+
+    pub(crate) fn follows_public<T: serde::Serialize>(&self, before: &Digest, h: &Header, flow: Option<&Digest>, part: Option<crate::book::PublicView<'_, T>>) -> Digest {
+        let Some(mut p) = part.filter(|p| !p.flow_shares_hex.is_empty() || p.flow_paid_hex.is_some()) else {
+            return digest50_framed(b"solana-squared.made/v1", &[before, &h.to_bytes(), &self.to_bytes()]);
+        };
         let mut w = BinWriter::new();
         // How the orders are paid stays as it came where it does not read: it pays nobody then.
-        if let Some(f) = p.flow_paid_hex.as_deref().and_then(paid) {
+        p.flow_shares_hex = &[];
+        if let Some(f) = p.flow_paid_hex.and_then(|x| FlowPaid::from_bytes(&hex::decode(x).ok()?)) {
             p.flow_paid_hex = None;
             w.bytes(&f.clear.to_bytes());
             w.opt(f.pool_paid.as_ref(), |w, n| w.u64(*n));
@@ -113,9 +122,14 @@ impl Script {
             f.runs.iter().map(|r| &r.0).chain([&f.waiting_crossed]).flatten().for_each(|n| w.u64(*n));
             w.bytes(f.waiting_escrows.as_flattened());
         }
-        let of = Script { public: [receipts, &p.to_bytes()].concat(), ..self.clone() };
+        let (receipts, _) = crate::book::script_parts(&self.public);
+        let mut bytes = p.to_bytes();
+        if !receipts.is_empty() {
+            bytes = [receipts, &bytes].concat();
+        }
+        let of = self.bytes_with(&bytes);
         let flow: &[u8] = flow.map_or(&[], |d| d);
-        digest50_framed(b"solana-squared.made/v2", &[before, &h.to_bytes(), &of.to_bytes(), &w.finish(), flow])
+        digest50_framed(b"solana-squared.made/v2", &[before, &h.to_bytes(), &of, &w.finish(), flow])
     }
 }
 
