@@ -440,26 +440,30 @@ mod tests {
             self.assertTrue(any(source in j["outputs"] for j in vm.values()))
 
     def test_every_command_of_the_manifest_is_reviewed(self):
-        """A row whose command changed is made again by every emission and every lane, until its fingerprint in COMMANDS is renewed.
+        """A row whose command changed is made again by every emission and every lane, until its review is renewed.
         See first that it opens nothing but its sources and files of the jobs before it."""
-        import hashlib
-        from emit_cache import jobs_of, reviewed_command
+        from emit_cache import jobs_of, review_fingerprint, reviewed_command
         from registries import ARTIFACTS, workspace
         jobs = jobs_of(workspace(HERE.parent, ARTIFACTS))
-        self.assertEqual({n: hashlib.sha256("\t".join(j["row"][2:5]).encode()).hexdigest()[:24]
+        self.assertEqual({n: review_fingerprint(j)
                           for n, j in jobs.items() if j["kind"] == "cmd" and not reviewed_command(j)}, {})
 
     def test_local_command_review_is_bound_to_the_row(self):
         import hashlib
         from emit_cache import jobs_of, reviewed_command
         command = ".\tprintf example >\t@OUT@/reader/value"
-        fingerprint = hashlib.sha256(command.encode()).hexdigest()[:24]
-        def reviewed(name, cmd):
-            row = f"{name}\tcmd\t{cmd}\treader/value\t1\t-\n"
+        original = f"new/job\tcmd\t{command}\treader/value\t1\tupstream"
+        fingerprint = hashlib.sha256(original.encode()).hexdigest()[:24]
+        def reviewed(name, cmd, after="upstream", output="reader/value", cap=1):
+            row = f"{name}\tcmd\t{cmd}\t{output}\t{cap}\t{after}\n"
             return reviewed_command(jobs_of(row + f"# reviewed-command\t{name}\t{fingerprint}\n")[name])
         with self.assertRaisesRegex(ValueError, "invalid job"):
             jobs_of("x\tcmd\t.\tmake\t-\tfirst\t1\t-\nx\tcmd\t.\tmake\t-\tsecond\t1\t-\n")
         self.assertTrue(reviewed("new/job", command))
+        self.assertFalse(reviewed("new/job", command, "-"))
+        self.assertFalse(reviewed("other/job", command))
+        self.assertFalse(reviewed("new/job", command, output="reader/other"))
+        self.assertFalse(reviewed("new/job", command, cap=2))
         self.assertFalse(reviewed("new/job", command.replace("example", "changed")))
         self.assertFalse(reviewed("panzk/recorded-shapes", command))
         self.assertFalse(reviewed("panzk/verifier", command))

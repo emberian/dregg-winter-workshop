@@ -321,6 +321,13 @@ def rust_versions():
     return [subprocess.check_output([tool, "-vV"], timeout=10, text=True) for tool in ("rustc", "cargo")]
 
 
+def review_fingerprint(job):
+    """Existing command pins retain their format. A fragment's annotation
+    binds the whole row, including the input jobs and declared outputs."""
+    fields = job["row"][2:5] if job["name"] in COMMANDS else job["row"]
+    return hashlib.sha256("\t".join(fields).encode()).hexdigest()[:24]
+
+
 def reviewed_command(job):
     """Allow only the reviewed shell and its declared input families.
     The complete row, including every selector, still enters the job key."""
@@ -341,10 +348,9 @@ def reviewed_command(job):
         return bool(d == "panzk/lean" and args == "@OUT@/panzk/crates/panzk-zkvm/artifacts/sem_vm/verifier"
                     and "panzk/recorded-shapes" in job["deps"] and target.startswith(prefix)
                     and re.fullmatch(r'''"\$1/[A-Za-z0-9_-]+"(?: "\$1/[A-Za-z0-9_-]+")*' emit''', target[len(prefix):]))
-    command = "\t".join((d, target, args))
     # A new job can carry its reviewed fingerprint with its declaration.
     # No annotation may override the established checks above or COMMANDS.
-    return COMMANDS.get(name, job.get("reviewed")) == hashlib.sha256(command.encode()).hexdigest()[:24]
+    return COMMANDS.get(name, job.get("reviewed")) == review_fingerprint(job)
 
 
 def key(job, records, results, graph):
