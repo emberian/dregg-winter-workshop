@@ -77,6 +77,19 @@ pub fn send_lean(
     data: Vec<u8>,
     extra: &[&Keypair],
 ) -> Result<u64, Option<u64>> {
+    send_lean_traced(b, program, before, accounts, data, extra, |_| {})
+}
+
+/// Observe the runtime log on each layout, including aborted transactions.
+pub fn send_lean_traced(
+    b: &mut Both,
+    program: Address,
+    before: &[Instruction],
+    accounts: Vec<AccountMeta>,
+    data: Vec<u8>,
+    extra: &[&Keypair],
+    observe: impl Fn(&[String]),
+) -> Result<u64, Option<u64>> {
     let limit = Instruction {
         program_id: COMPUTE_BUDGET,
         accounts: vec![],
@@ -109,6 +122,9 @@ pub fn send_lean(
     };
     let (now, older) = (run(&mut b.lean), run(&mut b.older[1]));
     both_layouts("lean", &ixs[main_idx].data, &now, &older);
+    for result in [&now, &older] {
+        observe(match result { Ok(m) => &m.logs, Err(e) => &e.meta.logs });
+    }
     for k in accounts.iter().map(|a| a.pubkey).chain([payer.pubkey(), b.vault]) {
         let [x, y] = [&b.lean, &b.older[1]].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
         assert!(x == y, "{k}: now {x:?}\nin the older layout {y:?}");

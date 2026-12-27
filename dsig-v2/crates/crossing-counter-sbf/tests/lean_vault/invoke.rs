@@ -346,7 +346,22 @@ fn swept_call_fills_or_rolls_back() {
             let mut wrong = accounts.clone();
             let index = wrong.len() - 2;
             wrong[index] = rw(inbox(3));
-            assert!(node::send_lean(&mut b, TRAMPOLINE, &[], wrong, data.clone(), &[]).is_err());
+            let trace = |logs: &[String]| {
+                let mut rows = logs.iter();
+                // Ensure the error was late, after the venue and the SPL
+                // deposit, and occurred in the third call into the vault.
+                for prefix in [
+                    format!("Program {PROGRAM} invoke [2]"), format!("Program {PROGRAM} success"),
+                    format!("Program {venue} invoke [2]"), format!("Program {venue} success"),
+                    format!("Program {PROGRAM} invoke [2]"), format!("Program {token} invoke [3]"),
+                    format!("Program {token} success"), format!("Program {PROGRAM} success"),
+                    format!("Program {PROGRAM} invoke [2]"), format!("Program {PROGRAM} failed:"),
+                ] {
+                    assert!(rows.any(|line| line.starts_with(&prefix)), "missing {prefix} in {logs:#?}");
+                }
+            };
+            assert!(node::send_lean_traced(&mut b, TRAMPOLINE, &[], wrong, data.clone(), &[], trace).is_err());
+            assert!(!BatchOutboxV3::from_bytes(&b.get(&ob).data).unwrap().is_claimed(1));
             assert_eq!(old, snapshot(&b));
             assert!(b.get(&inbox(3)).data.is_empty());
         }
