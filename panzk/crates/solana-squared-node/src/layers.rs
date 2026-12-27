@@ -12,6 +12,7 @@
 
 mod orders;
 mod swaps;
+pub(crate) use swaps::proof_vaults;
 mod trips;
 
 use std::collections::BTreeMap;

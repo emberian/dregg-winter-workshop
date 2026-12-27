@@ -727,7 +727,8 @@ shielded-dispatch	dsig-dark-coord	lib	-	dark_dispatch::	light	-	-
 whir-receiver	dsig-whir	lib	-	lean_arena::tests	light	-	-
 child-ledgers	solana-squared-node	lib	-	below::tests:: ledger::tests::	light	-	-
 credentials	solana-squared-node	lib	-	doors::tests::	light	-	-
-child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::	light	-	--nocapture
+child-ledgers	solana-squared-node	lib	-	child_tests:: layers::swaps::tests::	light	-	--nocapture
+atomic-vaults	solana-squared-node	lib	-	layers::swaps::proof_vaults::two_proof_vaults_one_arbiter	light	-	--exact
 child-ledgers	solana-squared-node	lib	-	core::child_seeds_match_the_framed_tape_at_chunk_boundaries	light	-	-
 child-ledgers	solana-squared-node	test:layers	-	an_account_goes_down	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow	--nocapture
 ssq-credential-wallet	panzk-zkvm	lib	-	uniform_blind_vc:: pool5_joinsplit_poi::	light	-	-

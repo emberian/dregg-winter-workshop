@@ -33,6 +33,8 @@ mod run;
 
 #[derive(Debug, Subcommand)]
 pub enum RehearseCmd {
+    /// Run two independent custody books and one certified arbiter in this process.
+    AtomicVaults,
     /// Make the network of a plan and wait until each of its nodes can do its work and every machine reaches it.
     Up {
         #[arg(long)]
@@ -89,6 +91,10 @@ pub enum RehearseCmd {
 
 pub fn run(cmd: RehearseCmd) -> Result<(), String> {
     match cmd {
+        RehearseCmd::AtomicVaults => {
+            println!("{}", crate::layers::proof_vaults::run()?);
+            Ok(())
+        }
         RehearseCmd::Up { plan } => {
             let p = Plan::load(&plan)?;
             up(&p).map(|_| ()).map_err(|e| format!("{e}\n`solana-squared rehearse down --plan {}` stops what was started, keeps the logs and removes the rest", plan.display()))

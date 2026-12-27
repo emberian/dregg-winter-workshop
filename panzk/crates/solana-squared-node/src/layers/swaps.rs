@@ -5,6 +5,9 @@
 //! other. What runs is what a node runs: the ledger's program on every batch, the check of every leg by the rules of the step, a certificate of the stakers by their signatures, and what one network is
 //! shown of the other is its certified statements and nothing else. The two are the arbiters, and both have to answer: each writes what it is for, and then that it accepts what both are for.
 
+#[path = "proof_vaults.rs"]
+pub(crate) mod proof_vaults;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
@@ -123,9 +126,13 @@ impl Net {
         if checked {
             discharge(&World::default(), &self.chain, b.claims(), &ClaimBundle { proofs, pq: None })?;
         }
+        self.certify(next, b.ledger(), &[])
+    }
+
+    fn certify(&mut self, mut next: Net, ledger: &Ledger, deposits: &[dsig_solana_wire::ledger_run::Crossing]) -> Result<(), String> {
         let place = Place { instance: self.vault, epoch: 0, seq: self.line.len() as u64, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32] };
-        let header = header_of(&place, 0, &self.ledger.commitment(), &b.ledger().commitment(), &[], &[], [0; 144]).map_err(why)?;
-        next.ledger = b.ledger().clone();
+        let header = header_of(&place, self.ledger.inbox, &self.ledger.commitment(), &ledger.commitment(), deposits, &[], [0; 144]).map_err(why)?;
+        next.ledger = ledger.clone();
         let slot = self.last().slot + 5;
         let block = wide(&next.ledger.root())[..32].try_into().expect("32 bytes");
         let named = Named::after(&self.last(), slot, block, header.digest(&HostKeccak256)).ok_or("a statement after the last")?;
