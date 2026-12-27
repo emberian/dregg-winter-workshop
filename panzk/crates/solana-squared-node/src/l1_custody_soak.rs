@@ -284,7 +284,20 @@ fn exchange_conviction_handover_halt_and_wind_out() {
         u.enqueue(Kind::Deposit, who, 22_000_000, None, &[], None).unwrap();
         u.enqueue(Kind::Deposit, who, 22_000, None, &[], Some((mint, source))).unwrap();
     };
+    // Reconcile the three owners from actual bank balances, including any
+    // fees on refusals. The trader also funds the permanent SPL reserve
+    // account on the first token deposit. Count its lamports, not its tokens.
+    assert!(l.account(&reserve).unwrap().is_none());
+    let accounted = || [who, ANN, BOB, reserve.to_bytes()].map(|a| {
+        u128::from(l.balance(&a).unwrap()) + u128::from(l.rpc.fees_paid(&a.into()))
+    }).into_iter().sum::<u128>();
+    let initial = accounted();
     fund(&user);
+    let reserve_rent = l.rpc.rent_exempt_minimum(165).unwrap();
+    assert_eq!(l.balance(reserve.as_array()).unwrap(), reserve_rent);
+    let lent = |i| u128::from(l.account(&l.record(INBOX, i)).unwrap().unwrap().lamports);
+    assert_eq!(accounted() + 22_000_000 + lent(0) + lent(1), initial);
+    assert_eq!(tokens(&l, source.into()) + 22_000, stock);
     check(22_000_000, 22_000);
     // A confirmed branch disappears before its third record finalizes.
     let fork = boot();
@@ -371,6 +384,8 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     l.claim_exit(0, &exits, 1, Some(source)).unwrap();
     assert_eq!(l.balance(&who).unwrap() - had, payment.amount);
     assert_eq!(tokens(&l, source.into()), stock - spl);
+    assert_eq!(accounted() + u128::from(sol), initial);
+    assert!(l.outbox(0).unwrap().is_none());
     check(sol, spl);
     convict(&l, m, &RoleConfig::load(&made.watchtower).unwrap(), keys);
     check(sol, spl);
@@ -397,6 +412,8 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     assert_eq!(l.balance(caller.as_array()).unwrap(), 2_000_000);
     assert_eq!(tokens(&l, source.into()), stock);
     assert!(l.unclaimed(1, 2).unwrap().is_empty());
+    assert!(l.outbox(1).unwrap().is_none());
+    assert_eq!(accounted() + u128::from(PORT), initial);
     check(PORT, 0);
 
     let f = last_batch(&pins);
@@ -413,6 +430,8 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     user.enqueue(Kind::Deposit, who, 4_000_000, Some(who), &[], None).unwrap();
     user.enqueue(Kind::Deposit, who, 500, Some(who), &[], Some((mint, source))).unwrap();
     check(PORT + 4_000_000, 500);
+    assert_eq!(tokens(&l, source.into()) + 500, stock);
+    assert_eq!(accounted() + u128::from(PORT) + 4_000_000 + lent(5) + lent(6), initial);
     let rents = [5, 6].map(|seq| l.account(&l.record(INBOX, seq)).unwrap().unwrap().lamports);
     l.warp_slots(forced.wind).unwrap();
     assert!(l.reclaim(5, None).is_err());
@@ -441,6 +460,9 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     take(&l, &f, &pins, leg, 2);
     assert_eq!((l.balance(&ANN).unwrap(), l.balance(&BOB).unwrap()), (2_000_000 + NOTE, 2_000_000 + LEG));
     check(0, 0);
+    assert_eq!(accounted(), initial);
+    assert_eq!(l.balance(reserve.as_array()).unwrap(), reserve_rent);
+    assert_eq!(tokens(&l, source.into()), stock);
     // Count completed instructions on every emitted program, including the two
     // owner proofs and the single conviction recovered from the watchtower WAL.
     let count = |program: &Address, op| l.rpc.spent(program).iter().flat_map(|t| &t.ops).filter(|(code, _)| *code == op).count();
@@ -456,5 +478,5 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     assert_eq!(calls(vault::OP_ESCAPE_FROZEN), 2);
     let units = spent.iter().map(|t| t.units).sum::<u64>();
     let fees = spent.iter().map(|t| t.fee).sum::<u64>();
-    println!("{} successful bank transactions, {units} CU, {fees} lamports in fees, vault rent {rent}, zero reserves", spent.len());
+    println!("{} successful bank transactions, {units} CU, {fees} lamports in fees, vault rent {rent}, SPL account rent {reserve_rent}, zero reserves", spent.len());
 }
