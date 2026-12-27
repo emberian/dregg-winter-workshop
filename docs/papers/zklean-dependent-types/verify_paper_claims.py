@@ -33,13 +33,21 @@ if "--offline" not in sys.argv:
         boxes = new
     need(new == boxes, "generated_theorems.tex differs from the compiled modules; --write replaces it")
 listed = re.findall(r"^% theorem (\w+) (\S+) (\S+) \[(.*)\]$", boxes, re.M)
-need(len(listed) == 28, f"{len(listed)} statements, not 28")
+need(len(listed) == 34, f"{len(listed)} statements, expected 34")
 need(len({label for label, *_ in listed}) == len({name for _, _, name, _ in listed}) == len(listed),
      "duplicate theorem or box label")
 for _, _, name, axioms in listed:
     need(set(axioms.split(",")) <= {"", "propext", "Classical.choice", "Quot.sound"}, f"{name} uses {axioms}")
 appendix, main = (HERE / "appendix.tex").read_text(), (HERE / "main.tex").read_text()
-need([l for l, *_ in listed] == re.findall(r"\\Lean(\w+)", re.sub(r"%.*", "", appendix)), "the appendix does not print every statement once, in order")
+calls = re.findall(r"\\Lean(\w+)", re.sub(r"%.*", "", appendix))
+commands = re.findall(r"^\\newcommand\{\\Lean(\w+)\}\{\\begin\{leanbox\}\n.*?^\\end\{leanbox\}((?:\\Lean\w+)*)\}$",
+                      boxes, re.M | re.S)
+labels = [label for label, *_ in listed]
+need([label for label, _ in commands] == labels, "box definitions differ from the theorem inventory")
+more = {label: re.findall(r"\\Lean(\w+)", tail) for label, tail in commands}
+need(all(k in more and not more[k] for tail in more.values() for k in tail), "invalid nested appendix box")
+need([k for label in calls for k in [label, *more.get(label, [])]] == labels,
+     "the appendix does not print every statement once, in order")
 last = {n.split(".")[-1] for _, _, n, _ in listed}
 table = main[main.index("\\label{tab:results}"):main.index("\\end{table*}", main.index("\\label{tab:results}"))]
 for n in re.findall(r"\\lean\{([^}]*)\}", table):

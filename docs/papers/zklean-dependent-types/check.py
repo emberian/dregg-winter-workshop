@@ -18,11 +18,14 @@ README.md PLAN.md TERMS.md check.py verify_paper_claims.py summarise.py
 main.tex appendix.tex numbers.tex generated_theorems.tex refs.bib abbrvunsrt.bst
 figures/preamble.tex figures/collapse.tex figures/pipeline.tex
 data/before.tsv data/declarations.tsv.gz data/init_total.txt data/proofs.tsv
-data/reference.tsv data/riscv.tsv data/samples.tsv data/zkpi.tsv
+data/reference.tsv data/riscv.tsv data/rvlift.tsv data/samples.tsv data/zkpi.tsv
 ExtractTheorems.lean PaperImports.lean lakefile.lean lean-toolchain
 """.split()
 CONTEXT = """
 LICENSE
+panzk/benchmarks/zklean_reproducible/measure_paper.py
+rvlift/guests/src/bin/lean_prop.rs
+dsig-v2/crates/dsig-slab/tests/rv_key.rs
 panzk/benchmarks/zklean_reproducible/CensusImports.lean
 panzk/benchmarks/zklean_reproducible/ExportLean4.lean
 panzk/crates/panzk-zkvm/examples/zklean_reproducible_bench.rs

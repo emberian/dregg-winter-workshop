@@ -12,6 +12,7 @@ data/proofs.tsv        one row for each attempted argument
 data/before.tsv        the same check with projections rewritten in values only
 data/reference.tsv     the two reference theorems, three arguments each in one process
 data/riscv.tsv         instructions executed by the RV64 build of nanoda
+data/rvlift.tsv        measured lean_prop guest, fresh hiding proofs under one checked RvLift key
 data/zkpi.tsv          zkPi's published Lean 4 library results (name, success, times in seconds)
 """
 import csv, gzip, re, statistics as st, sys
@@ -168,6 +169,30 @@ def main():
     short = lambda n: "\\texttt{" + ".".join(n.replace("ZkLeanBench.", "").split(".")[-2:]).replace("_", "\\_") + "}"
     out["RvRows"] = " \\\\\n".join((("\\midrule\n" if i == len(pick) else "") + f"{short(n)} & {sig(tot(n) / 1e6)} & {sig(chk(n) / 1e6)} & "
                                    f"{sig(projected(tot(n)))} & {sig(direct[n])}") for i, n in enumerate(shown)) + " \\\\"
+    # The small implication guest has its own checker, workload and host load.
+    # Never use its time as a rate for nanoda or add it to the paired ratios.
+    runs = rows("rvlift.tsv")
+    if len(runs) < 3 or [int(r["iter"]) for r in runs] != list(range(1, len(runs) + 1)):
+        sys.exit("expected at least three consecutive RvLift trials")
+    for k in ("elf_sha256", "instructions", "key_bytes", "words", "threads"):
+        if len({r[k] for r in runs}) != 1:
+            sys.exit(f"inconsistent RvLift {k}")
+    if len({r["proof_sha256"] for r in runs}) != len(runs):
+        sys.exit("repeated RvLift proof")
+    for r in runs:
+        if not all(re.fullmatch("[a-f0-9]{64}", r[k]) for k in ("proof_sha256", "elf_sha256")):
+            sys.exit("invalid RvLift digest")
+        if not 0 <= float(r["load1"]) < float("inf") or not all(
+                0 < float(r[k]) < float("inf") for k in ("prove_ms", "verify_ms", "warm_verify_ms",
+                    "witness_ms", "instructions", "key_bytes", "words", "threads", "proof_bytes")):
+            sys.exit("invalid RvLift measurement")
+    out["RvLiftTrials"] = num(len(runs))
+    out["RvLiftInstructions"] = num(int(runs[0]["instructions"]))
+    out["RvLiftThreads"] = num(int(runs[0]["threads"]))
+    for k, label in (("prove_ms", "ProveMs"), ("verify_ms", "VerifyMs"),
+                     ("warm_verify_ms", "WarmVerifyMs"), ("witness_ms", "WitnessMs"),
+                     ("load1", "Load"), ("proof_bytes", "Bytes")):
+        out["RvLift" + label] = num(st.median(float(r[k]) for r in runs), 0 if k == "proof_bytes" else 3)
     out["Machine"] = "48 threads of an AMD EPYC ``Milan''"
     tex = "% Written by summarise.py from data/. Do not edit.\n" + "".join(f"\\newcommand{{\\{k}}}{{{v}}}\n" for k, v in out.items())
     path = HERE / "numbers.tex"
