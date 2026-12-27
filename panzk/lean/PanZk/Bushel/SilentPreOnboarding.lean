@@ -1225,19 +1225,22 @@ theorem graduationNameKey_eq {name : Bytes} (valid : canonicalGraduationName nam
 
 /-- The policy, directory entry and authenticated destination must describe
 one canonical name, one escrow note and fixed-width recipient fields. -/
-def GraduationOpening (e : LockedPreOnboardEscrow) (len : Nat)
+def GraduationOpeningWith (deriveKey : Bytes → Bytes) (e : LockedPreOnboardEscrow) (len : Nat)
     (handle salt ek nameKey pin note : Bytes) : Prop :=
   canonicalGraduationName (handle.take len) = true ∧
   (handle.take len).length = len ∧
   paddedGraduationName (handle.take len) = handle ∧
-  graduationNameKey (handle.take len) = nameKey ∧
+  deriveKey (handle.take len) = nameKey ∧
   salt.length = 32 ∧ ek.length = 32 ∧ pin.length = 32 ∧ note = e.noteCm ∧
   nameKey ≠ List.replicate 50 0 ∧ nameKey ≠ List.replicate 50 255
 
-instance (e : LockedPreOnboardEscrow) (len : Nat) (h s ek nk p cm : Bytes) :
-    Decidable (GraduationOpening e len h s ek nk p cm) := by
-  unfold GraduationOpening
+instance (deriveKey : Bytes → Bytes) (e : LockedPreOnboardEscrow) (len : Nat) (h s ek nk p cm : Bytes) :
+    Decidable (GraduationOpeningWith deriveKey e len h s ek nk p cm) := by
+  unfold GraduationOpeningWith
   exact inferInstance
+
+/-- Original public-key specialization. -/
+abbrev GraduationOpening := GraduationOpeningWith graduationNameKey
 
 #tooth tooth_graduation_padding_and_alphabet :
     canonicalGraduationName [97, 45, 98] = true ∧
@@ -1314,7 +1317,7 @@ def countValidSeatReleases (mc : ModeECrypto) (seats : List ScheduleCommit56) (s
 3. Checks the escrow is unswept, its nullifier `nf` is unspent, and `nameKey` is not yet registered;
 4. Atomically marks the escrow swept, records `nf`, mints a `DRGPOOL5` note of exact value `e.value`
    to `claimantPrincipalPin`, and registers `GraduatedDirectoryEntry` at `recordSeq = 1`! -/
-def atomicClaimAndGraduate (mc : ModeECrypto) (st : PreOnboardGraduationLedger)
+def atomicClaimAndGraduateWith (deriveKey : Bytes → Bytes) (mc : ModeECrypto) (st : PreOnboardGraduationLedger)
     (escrowId : Nat) (slotTag : Tag) (rels : List (Nat × Release))
     (origin : WebOrigin) (nameLen : Nat) (canonHandle64 senderSalt32 : Bytes)
     (ekRDigest32 nameKey claimantPrincipalPin freshNoteCm : Bytes)
@@ -1334,7 +1337,7 @@ def atomicClaimAndGraduate (mc : ModeECrypto) (st : PreOnboardGraduationLedger)
        !st.spentEscrowNullifiers.contains nf &&
        !st.spentEscrowNullifiers.contains sweepNf &&
        !(st.directory.any fun d => d.nameKey == nameKey) &&
-       decide (GraduationOpening e nameLen canonHandle64 senderSalt32 ekRDigest32
+       decide (GraduationOpeningWith deriveKey e nameLen canonHandle64 senderSalt32 ekRDigest32
          nameKey claimantPrincipalPin freshNoteCm) then
       some { st with
         escrows := markEscrowSwept st.escrows escrowId
@@ -1342,6 +1345,9 @@ def atomicClaimAndGraduate (mc : ModeECrypto) (st : PreOnboardGraduationLedger)
         pool5Notes := ⟨freshNoteCm, e.value, claimantPrincipalPin⟩ :: st.pool5Notes
         directory := ⟨nameKey, 1, claimantPrincipalPin, origin, true⟩ :: st.directory }
     else none
+
+/-- The original transition is the specialization for public names. -/
+abbrev atomicClaimAndGraduate := atomicClaimAndGraduateWith graduationNameKey
 
 /-- Subsequent directory update after graduation: checked **solely** against the self-custodied
 `principalPin` (`Authmesh` / `wallet-authority`) with zero committee seats! -/
@@ -1397,6 +1403,72 @@ Whenever `atomicClaimAndGraduate` succeeds on an escrow `e` (with distinct `escr
    `claimantPrincipalPin` (`selfCustodied = true`), and subsequent `updateGraduatedDirectoryEntry`
    succeeds iff authorized by `claimantPrincipalPin` (independent of all committee seats);
 3. **Replay / double-sweep refusal**: any second `atomicClaimAndGraduate` for `escrowId` returns `none`. -/
+theorem graduation_with_key (deriveKey : Bytes → Bytes)
+    (mc : ModeECrypto) {st st' : PreOnboardGraduationLedger}
+    {escrowId : Nat} {slotTag : Tag} {rels : List (Nat × Release)}
+    {origin : WebOrigin} {nameLen : Nat} {canon64 ss ekDig nameKey claimantPin noteCm evidence : Bytes}
+    {e : LockedPreOnboardEscrow}
+    (hNd : (st.escrows.map (·.escrowId)).Nodup)
+    (hFind : findEscrow st.escrows escrowId = some e)
+    (hStep : atomicClaimAndGraduateWith deriveKey mc st escrowId slotTag rels origin nameLen canon64 ss
+      ekDig nameKey claimantPin noteCm evidence = some st') :
+    st.verifyGraduation evidence = some ⟨nameKey, claimantPin,
+      claimFact32 origin nameLen canon64 ss e.nullifier claimantPin ekDig⟩ ∧
+    GraduationOpeningWith deriveKey e nameLen canon64 ss ekDig nameKey claimantPin noteCm ∧
+    nameKey = deriveKey (canon64.take nameLen) ∧
+    claimPolicyCommit50 origin nameLen canon64 ss = e.claimPolicyCommit ∧
+    slotTag = e.slotTau ∧
+    1 ≤ st.threshold ∧ st.threshold ≤ countValidSeatReleases mc st.seats slotTag rels ∧
+    (∀ other, other ≠ claimantPin →
+      atomicClaimAndGraduateWith deriveKey mc st escrowId slotTag rels origin nameLen canon64 ss
+        ekDig nameKey other noteCm evidence = none) ∧
+    unsweptEscrowSum st'.escrows + pool5NoteSum st'.pool5Notes =
+      unsweptEscrowSum st.escrows + pool5NoteSum st.pool5Notes ∧
+    st'.pool5Notes = ⟨noteCm, e.value, claimantPin⟩ :: st.pool5Notes ∧
+    ⟨noteCm, e.value, claimantPin⟩ ∈ st'.pool5Notes ∧
+    st'.directory.find? (fun d => d.nameKey == nameKey) =
+      some ⟨nameKey, 1, claimantPin, origin, true⟩ ∧
+    (∀ nextPin seq auth,
+      (updateGraduatedDirectoryEntry st' nameKey nextPin seq auth).isSome = true ↔
+      1 = seq ∧ st.verifyUpdate claimantPin nameKey seq nextPin auth = true) ∧
+    (∀ tag2 rels2 o2 len2 h64_2 ss2 ek2 nk2 pin2 cm2 zk2,
+      atomicClaimAndGraduateWith deriveKey mc st' escrowId tag2 rels2 o2 len2 h64_2 ss2 ek2 nk2 pin2 cm2 zk2 = none) := by
+  unfold atomicClaimAndGraduateWith at hStep
+  rw [hFind] at hStep
+  dsimp only at hStep
+  split at hStep
+  · rename_i hCond
+    cases hStep
+    simp only [Bool.and_eq_true, Bool.not_eq_true', GraduationAttestation.accepts_iff,
+      beq_iff_eq, decide_eq_true_eq] at hCond
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hUnswept, hFact⟩, hSlot⟩, hPolicy⟩, hPos⟩, hQuorum⟩, _⟩, _⟩, _⟩, hOpening⟩ := hCond
+    have hSum := unsweptEscrowSum_markSwept st.escrows escrowId e hNd hFind hUnswept
+    refine ⟨hFact, hOpening, hOpening.2.2.2.1.symm,
+      hPolicy, hSlot, hPos, hQuorum, ?_, ?_, rfl, List.mem_cons_self, ?_, ?_, ?_⟩
+    · intro other hne
+      simp [atomicClaimAndGraduateWith, hFind, GraduationAttestation.accepts, hFact, Ne.symm hne]
+    · simp only [pool5NoteSum]
+      omega
+    · simp
+    · intro nextPin seq auth
+      simp [updateGraduatedDirectoryEntry]
+    · intro tag2 rels2 o2 len2 h64_2 ss2 ek2 nk2 pin2 cm2 zk2
+      unfold atomicClaimAndGraduateWith
+      cases hF2 : findEscrow (markEscrowSwept st.escrows escrowId) escrowId with
+      | none => rfl
+      | some e2 =>
+        have hSwept2 : e2.swept = true := by
+          have hMem := List.mem_of_find?_eq_some hF2
+          have hKey := List.find?_some hF2
+          obtain ⟨x, _, hx⟩ := List.mem_map.mp hMem
+          subst e2
+          by_cases h : x.escrowId == escrowId
+          · simp [h]
+          · simp [h] at hKey
+        simp [hSwept2]
+  · cases hStep
+
+/-- Compatibility theorem for the original public directory. -/
 theorem graduation_conserves_value_and_pins_self_custody
     (mc : ModeECrypto) {st st' : PreOnboardGraduationLedger}
     {escrowId : Nat} {slotTag : Tag} {rels : List (Nat × Release)}
@@ -1427,40 +1499,9 @@ theorem graduation_conserves_value_and_pins_self_custody
       1 = seq ∧ st.verifyUpdate claimantPin nameKey seq nextPin auth = true) ∧
     (∀ tag2 rels2 o2 len2 h64_2 ss2 ek2 nk2 pin2 cm2 zk2,
       atomicClaimAndGraduate mc st' escrowId tag2 rels2 o2 len2 h64_2 ss2 ek2 nk2 pin2 cm2 zk2 = none) := by
-  unfold atomicClaimAndGraduate at hStep
-  rw [hFind] at hStep
-  dsimp only at hStep
-  split at hStep
-  · rename_i hCond
-    cases hStep
-    simp only [Bool.and_eq_true, Bool.not_eq_true', GraduationAttestation.accepts_iff,
-      beq_iff_eq, decide_eq_true_eq] at hCond
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hUnswept, hFact⟩, hSlot⟩, hPolicy⟩, hPos⟩, hQuorum⟩, _⟩, _⟩, _⟩, hOpening⟩ := hCond
-    have hSum := unsweptEscrowSum_markSwept st.escrows escrowId e hNd hFind hUnswept
-    refine ⟨hFact, hOpening, hOpening.2.2.2.1.symm.trans (graduationNameKey_eq hOpening.1),
-      hPolicy, hSlot, hPos, hQuorum, ?_, ?_, rfl, List.mem_cons_self, ?_, ?_, ?_⟩
-    · intro other hne
-      simp [atomicClaimAndGraduate, hFind, GraduationAttestation.accepts, hFact, Ne.symm hne]
-    · simp only [pool5NoteSum]
-      omega
-    · simp
-    · intro nextPin seq auth
-      simp [updateGraduatedDirectoryEntry]
-    · intro tag2 rels2 o2 len2 h64_2 ss2 ek2 nk2 pin2 cm2 zk2
-      unfold atomicClaimAndGraduate
-      cases hF2 : findEscrow (markEscrowSwept st.escrows escrowId) escrowId with
-      | none => rfl
-      | some e2 =>
-        have hSwept2 : e2.swept = true := by
-          have hMem := List.mem_of_find?_eq_some hF2
-          have hKey := List.find?_some hF2
-          obtain ⟨x, _, hx⟩ := List.mem_map.mp hMem
-          subst e2
-          by_cases h : x.escrowId == escrowId
-          · simp [h]
-          · simp [h] at hKey
-        simp [hSwept2]
-  · cases hStep
+  obtain ⟨fact, opening, key, rest⟩ :=
+    graduation_with_key graduationNameKey mc hNd hFind hStep
+  exact ⟨fact, opening, key.trans (graduationNameKey_eq opening.1), rest⟩
 
 def SendTarget.forName (origin : WebOrigin) (name : Bytes) : SendTarget :=
   ⟨origin, name.length, paddedGraduationName name⟩
