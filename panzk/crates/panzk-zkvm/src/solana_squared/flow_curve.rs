@@ -3730,6 +3730,7 @@ pub mod clearing_search {
 
     type Pair = [u64; 2];
     const LIMIT: i128 = 48 << 30;
+    const _: () = assert!(FLOW_TICKS == 128 && FLOW_DEGREE == 2 * FLOW_TICKS);
 
     #[derive(Debug, PartialEq, Eq)]
     pub struct Opening {
@@ -3851,6 +3852,7 @@ pub mod clearing_search {
         }
     }
 
+    /// Set reserve for the fee-bearing, owner-settled path including refunds.
     /// Compare with full opening on separate test deals. Batch membership,
     /// single-limit admission, quantity bounds and fresh key provenance are
     /// preconditions. An aggregate alone cannot certify any of them.
@@ -3920,6 +3922,13 @@ pub mod clearing_search {
                     let sold = GRAINS * past_supply + ks * (supply - past_supply);
                     candidates.push((c, u128::from(bought), u128::from(sold)));
                 }
+            }
+        }
+        // FlowClear::clearings lets owners collect an unmatched escrow.
+        // Strictly better orders would still fill at zero marginal rations.
+        if reserve && candidates.is_empty() && past_demand == 0 && past_supply == 0 {
+            if let Some(c) = FlowClear::new(ladder, tick, 0, 0) {
+                candidates.push((c, 0, 0));
             }
         }
         Ok(Opening { probes, tick, demand, supply, past_demand, past_supply, fee_lots: fee.map(|n| n as u64), candidates })
@@ -4003,15 +4012,17 @@ mod tests {
     #[cfg(feature = "full")]
     #[test]
     fn projected_openings_match_full_clearing() {
-        use super::super::flow_keeper::{FlowClear, FlowLadder, clearing_tick};
+        use super::super::flow_keeper::{FlowClear, FlowLadder, clearing_fee, clearing_tick};
         use std::time::Instant;
         use FlowSide::{Buy, Sell};
 
         // Identical test keys with independent reservation books. A real seat
         // must refuse the second mode, even on the very same aggregate.
         let fresh = || FlowKeyDeal::deal_seeded([98; 32], 4, 3, 0, 0).unwrap();
-        let (baseline, trial) = (fresh(), fresh());
-        let ids = [0, 2, 3];
+        let prss = (fresh(), fresh());
+        let predealt = || FlowKeyDeal::deal_seeded([99; 32], 12, 9, 200, 2).unwrap();
+        let slab = (predealt(), predealt());
+        assert!(slab.1.seat_secrets[0].uses_predealt_hints());
         let venue = [81; 32];
         let ladder = FlowLadder { base: 2, step: 1, size: 4 };
         let order = |side, limit_tick, lot_qty| FlowOrderSpec { side, limit_tick, lot_qty };
@@ -4022,11 +4033,16 @@ mod tests {
             random ^= random << 17;
             random
         };
-        let mut full_ns = Vec::new();
-        let mut search_ns = Vec::new();
+        let mut timings = [Vec::new(), Vec::new()];
         let mut counts = [0usize; 3];
         let mut seen = [false; FLOW_TICKS];
-        for seq in 0..196u64 {
+        for seq in 0..202u64 {
+            let (baseline, trial) = if seq < 200 { &prss } else { &slab };
+            let ids: Vec<u16> = match seq {
+                200 => (0..9).collect(),
+                201 => (3..12).collect(),
+                _ => (0u16..4).filter(|&i| u64::from(i) != seq % 4).collect(),
+            };
             let specs = match seq {
                 // Every leaf, including both endpoints. Nonintegral seller ration.
                 0..=127 => vec![order(Buy, 127, 2), order(Sell, seq as u8, 3)],
@@ -4034,6 +4050,11 @@ mod tests {
                 129 => vec![order(Sell, 1, 1), order(Sell, 1, 1)],
                 130 => vec![order(Buy, 1, 2), order(Sell, 0, 2)],
                 131 => (0..48).map(|j| order(if j == 0 { Sell } else { Buy }, 63, 1 << 30)).collect(),
+                132 => vec![order(Buy, 127, 1 << 30); 48],
+                133 => vec![order(Buy, 127, 2), order(Buy, 64, 5), order(Sell, 64, 2)],
+                134 => vec![order(Buy, 63, 3), order(Sell, 63, 6)],
+                135 => vec![order(Sell, 0, 1 << 30); 48],
+                200 | 201 => vec![order(Buy, 91, 7), order(Sell, 13, 4)],
                 _ => (0..2 + draw() % 47).map(|_| {
                     order(if draw() & 1 == 0 { Buy } else { Sell }, (draw() % 128) as u8, 1 + draw() % 100_000)
                 }).collect(),
@@ -4055,14 +4076,15 @@ mod tests {
                 let start = Instant::now();
                 let shares: Vec<_> = ids.iter().map(|&i| baseline.seat_secrets[i as usize].partial_decrypt(&agg, seq).unwrap()).collect();
                 let curve = reconstruct_excess_demand(&baseline.epoch_key, &agg, seq, &shares).unwrap();
-                let candidates = FlowClear::candidates(&ladder, &curve).into_iter().map(|c| {
+                let clears = if reserve { FlowClear::clearings(&ladder, &curve) } else { FlowClear::candidates(&ladder, &curve) };
+                let candidates = clears.into_iter().map(|c| {
                     (c, c.bought(&curve), c.sold(&curve))
                 }).collect::<Vec<_>>();
                 (curve, candidates, start.elapsed().as_nanos())
             };
             let projected = || {
                 let start = Instant::now();
-                let got = clearing_search::clear(&trial, &ids, &agg, seq, &ladder, reserve).unwrap();
+                let got = clearing_search::clear(trial, &ids, &agg, seq, &ladder, reserve).unwrap();
                 (got, start.elapsed().as_nanos())
             };
             let ((curve, candidates, ns), (got, ns2)) = if seq % 4 < 2 {
@@ -4071,9 +4093,8 @@ mod tests {
                 let result = projected();
                 (full(), result)
             };
-            if seq >= 132 {
-                full_ns.push(ns);
-                search_ns.push(ns2);
+            if (136..200).contains(&seq) {
+                timings[usize::from(reserve)].push((ns as i128, ns2 as i128));
             }
             let t = usize::from(clearing_tick(&curve));
             let d = curve.buy_demand_by_tick;
@@ -4085,6 +4106,7 @@ mod tests {
             assert_eq!(got.past_demand, d.get(t + 1).copied().unwrap_or(0));
             assert_eq!(got.past_supply, t.checked_sub(1).map_or(0, |i| s[i]));
             assert_eq!(got.fee_lots, reserve.then_some(d[0]));
+            assert_eq!(clearing_fee(got.fee_lots.unwrap_or(0), !reserve), clearing_fee(d[0], !reserve));
             for (m, g) in got.probes {
                 let i = usize::from(m);
                 assert_eq!(g, d[i + 1] as i64 - s[i] as i64);
@@ -4098,21 +4120,41 @@ mod tests {
             if seq == 1 {
                 assert_eq!(got.candidates.iter().map(|(c, b, s)| (c.k_sell, *b, *s)).collect::<Vec<_>>(),
                     [(170, 512, 510), (171, 512, 513)]);
+            }
+            if seq == 129 {
+                assert!(got.candidates.is_empty());
+            }
+            if seq == 132 {
+                let refund = FlowClear::new(&ladder, 127, 0, 0).unwrap();
+                assert_eq!(got.candidates, [(refund, 0, 0)]);
+            }
+            if seq == 133 {
+                assert_eq!(got.candidates[0].0.k_buy, 0);
+            }
+            if matches!(seq, 1 | 2 | 200 | 201) {
                 assert_eq!(projected().0, got);
-                assert_eq!(trial.seat_secrets[0].partial_decrypt(&agg, seq), Err(FlowError::ConflictingRelease));
-                assert_eq!(clearing_search::clear(&trial, &ids, &agg, seq, &ladder, !reserve), Err(FlowError::ConflictingRelease));
-                assert_eq!(clearing_search::clear(&baseline, &ids, &agg, seq, &ladder, reserve), Err(FlowError::ConflictingRelease));
+                assert_eq!(trial.seat_secrets[usize::from(ids[0])].partial_decrypt(&agg, seq), Err(FlowError::ConflictingRelease));
+                assert_eq!(clearing_search::clear(trial, &ids, &agg, seq, &ladder, !reserve), Err(FlowError::ConflictingRelease));
+                assert_eq!(clearing_search::clear(baseline, &ids, &agg, seq, &ladder, reserve), Err(FlowError::ConflictingRelease));
+            }
+            if seq == 1 {
                 for bad in [&ids[..2], &[0, 0, 3], &[0, 2, 4]] {
-                    assert_eq!(clearing_search::clear(&trial, bad, &agg, seq, &ladder, reserve), Err(FlowError::InvalidParameters));
+                    assert_eq!(clearing_search::clear(trial, bad, &agg, seq, &ladder, reserve), Err(FlowError::InvalidParameters));
                 }
             }
         }
         assert!(seen.into_iter().all(|v| v) && counts.into_iter().all(|n| n > 0));
-        eprintln!("196 batches, 128 ticks, candidate counts (0,1,2) {counts:?}");
-        for (label, mut times) in [("full", full_ns), ("projected", search_ns)] {
-            times.sort_unstable();
-            eprintln!("{label}: {} randomized batches, serial 3/4 seats, median {} ns, p95 {} ns",
-                times.len(), (times[31] + times[32]) / 2, times[60]);
+        eprintln!("202 batches, 128 ticks, candidate counts (0,1,2) {counts:?}");
+        for (reserve, samples) in timings.iter().enumerate() {
+            assert_eq!(samples.len(), 32);
+            let stats = |f: fn(&(i128, i128)) -> i128| {
+                let mut times: Vec<_> = samples.iter().map(f).collect();
+                times.sort_unstable();
+                let n = times.len();
+                ((times[(n - 1) / 2] + times[n / 2]) / 2, times[(95 * n).div_ceil(100) - 1])
+            };
+            eprintln!("reserve={reserve}, 32 random batches, serial 3/4 seats, (median,p95) ns: full {:?}, projected {:?}, paired delta {:?}",
+                stats(|p| p.0), stats(|p| p.1), stats(|p| p.1 - p.0));
         }
     }
 
