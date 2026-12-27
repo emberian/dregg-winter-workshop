@@ -2,7 +2,7 @@
 // What the wallet can still name after an answer was lost or a page was closed. A node and Solana are played. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Ledger, kept, stillIn, inItsBatch, atItsNonce } from "../src/ledger.ts";
+import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
 import { Node } from "../src/node.ts";
 
@@ -635,4 +635,66 @@ test("an act on a venue with rights is sent only where the wallet signed what th
   quote.lamports = "-9000001"; await assert.rejects(act(), /not enough SOL/); quote.lamports = "-108750";
   quote.holder = PAID; await assert.rejects(act(), /another account/);
   assert.equal(sent.length, 1);
+
+});
+
+test("on a proof-settled network, Ledger refuses value-moving acts to committee_checked or legacy indicative_only venues before signing", async () => {
+  // Pure policy checks
+  assertVenueProofMode({ proved: true }, "cpmm", "l1_proof");
+  assertVenueProofMode({ proved: true }, "clmm", "circuit_checked");
+  assertVenueProofMode({ proved: false }, "hall", "committee_checked");
+  assertVenueProofMode({ proved: undefined }, "hall", "committee_checked");
+  assertVenueProofMode({ proved: true }, "hall", "committee_checked", { allowUnprovedVenues: true });
+  assert.throws(() => assertVenueProofMode({ proved: true }, "hall", "committee_checked"), /Refusing to submit to hall/);
+  assert.throws(() => assertVenueProofMode({ proved: true }, "rootBook", "indicative_only"), /Refusing to submit to rootBook/);
+
+  const hallAddr = h(32), clmmAddr = "44".repeat(32), bookAddr = "55".repeat(32), ladderAddr = "66".repeat(32), contractAddr = "77".repeat(32), poolAddr = "88".repeat(32);
+  const baseMarkets = (modes) => ({
+    slot: "9", asset: "1", house: h(32), feeParts: "30", gives: { lamports: "0", tokens: "0", to: [] },
+    clmm: { proofMode: modes.clmm, address: clmmAddr, reserves: { lamports: "100", tokens: "100" }, sqrtPrice: "1", liquidity: "1", tick: 0, ticks: [], ranges: [] },
+    books: [{ proofMode: modes.book, address: bookAddr, house: true, makers: [], slots: [] }],
+    claims: [],
+    darkLadder: { proofMode: modes.ladder, address: ladderAddr, asset: "1", lotSize: "1", cursor: 0, totalLots: 4, baseLots: "4", quoteLamports: "0", backed: true, boundaryPrice: "1", bins: [], lastClear: null },
+    hall: { proofMode: modes.hall, address: hallAddr, stores: [], market: { goods: [{ asset: "1", name: "A" }], level: "1", levels: 2, most: "10", start: "0", open: "10", clear: "2" }, batch: "0", closes: "10", quotes: [], waiting: [], ended: [], resolved: [] },
+  });
+
+  const setup = (proved, modes, opts) => {
+    const { wallet, store } = played({
+      batches: 2,
+      state: {
+        of: { proofMode: modes.pool, account: h(32), asset: "1", pool: poolAddr + "00".repeat(18), leaves: [], records: [], spent: [] },
+        pool: { proofMode: modes.pool, lamports: "100", tokens: "100" },
+        contracts: [{ proofMode: modes.contract, address: contractAddr, owner: h(32), unit: "1", count: "1", reward: "1", genesis: h(32), circuit: "", rows: "1", cost: "10", steps: "1", reads: "1", released: "0", principal: "0", bounty: "100" }],
+      },
+    });
+    wallet.network = async () => ({ ...network, proved });
+    let approvals = 0;
+    wallet.approve = async () => { approvals++; throw new Error("STOP_AFTER_APPROVE"); };
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (new URL(url).pathname === "/markets") return Response.json({ ok: baseMarkets(modes) });
+      return prevFetch(url, init);
+    };
+    const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }), opts);
+    return { ledger, approvals: () => approvals, store };
+  };
+
+  // Every committee_checked venue is rejected BEFORE wallet.approve is ever called on proved: true.
+  const blocked = setup(true, { pool: "committee_checked", clmm: "committee_checked", book: "committee_checked", ladder: "committee_checked", hall: "committee_checked", contract: "committee_checked" });
+  await assert.rejects(blocked.ledger.order(false, 100n, 1n), /Refusing to submit to cpmm/);
+  await assert.rejects(blocked.ledger.trade(null, false, 100n, 1n), /Refusing to submit to clmm/);
+  await assert.rejects(blocked.ledger.trade(bookAddr, false, 100n, 1n), /Refusing to submit to orderbook/);
+  await assert.rejects(blocked.ledger.sweep(1n, 10n), /Refusing to submit to darkLadder/);
+  await assert.rejects(blocked.ledger.basket(false, [0, 0], 1n, 1n), /Refusing to submit to hall/);
+  await assert.rejects(blocked.ledger.fund(contractAddr, 100n, 50n), /Refusing to submit to bounty/);
+  assert.equal(blocked.approvals(), 0, "refused venues must never reach wallet.approve");
+
+  // An l1_proof venue proceeds to wallet.approve on proved: true (and committee_checked proceeds when dev override is set).
+  const allowed = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "circuit_checked", ladder: "l1_proof", hall: "committee_checked", contract: "committee_checked" });
+  await allowed.ledger.trade(null, false, 100n, 1n).catch(() => {});
+  assert.ok(allowed.approvals() >= 1, "l1_proof clmm should reach wallet.approve");
+
+  const overridden = setup(true, { pool: "committee_checked", clmm: "committee_checked", book: "committee_checked", ladder: "committee_checked", hall: "committee_checked", contract: "committee_checked" }, { allowUnprovedVenues: true });
+  await overridden.ledger.trade(null, false, 100n, 1n).catch(() => {});
+  assert.ok(overridden.approvals() >= 1, "dev override should allow unproved venue in tests");
 });

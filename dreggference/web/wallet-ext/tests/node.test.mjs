@@ -49,6 +49,41 @@ test("a node may say more of its network than the wallet knows, and may not leav
   for (const k of ["oneTime", "notes"]) { const { [k]: _, ...rest } = said; assert.throws(() => networkOf(rest), new RegExp(`does not say ${k}`)); }
 });
 
+test("readNetwork and Wallet.connect preserve L1 proof settlement status and reject contradictions", async t => {
+  const h = n => "11".repeat(n), base = { name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h(32), vault: h(32), chain: h(50), instance: h(32), anchor: h(156), solana: null, programs: [], sealers: null, tickets: null, oneTime: true, notes: true };
+  const provedNet = networkOf({ ...base, settledBy: "proof", l1Proved: true, l1_proofs: { room: "venues", target: "Standard128", log_inv_rate: 2, venues: [{ venue: "DarkLadder", vk: h(32) }] } });
+  assert.equal(provedNet.proved, true);
+  assert.deepEqual(provedNet.l1Proofs, { room: "venues", target: "Standard128", log_inv_rate: 2, venues: [{ venue: "DarkLadder", vk: h(32) }] });
+  const committeeNet = networkOf({ ...base, settledBy: "committee", l1Proved: false });
+  assert.equal(committeeNet.proved, false);
+  assert.equal(committeeNet.l1Proofs, undefined);
+  for (const bad of [
+    { proved: "yes" },
+    { l1Proved: 1 },
+    { settledBy: "magic" },
+    { proved: true, settledBy: "committee" },
+    { proved: false, l1_proofs: { room: "venues" } },
+    { l1Proofs: { room: "" } },
+    { l1Proofs: { room: "venues", venues: [{ venue: "DarkLadder", vk: "deadbeef" }] } },
+  ]) {
+    assert.throws(() => readNetwork({ ...base, ...bad }), JSON.stringify(bad));
+  }
+
+  // Wallet.connect merges /status l1_proofs and l1Proved when /network omits l1Proofs.
+  const kept = new Map();
+  const core = { open() {}, takeJob: () => undefined, call: r => r.anchor ? { instance: base.vault } : { address: "me" } };
+  const wallet = new Wallet(core, { get: async k => structuredClone(kept.get(k)), set: async (k, v) => { kept.set(k, structuredClone(v)); } }, async () => true, async () => new Uint8Array());
+  t.mock.method(globalThis, "fetch", async url => {
+    if (String(url).endsWith("/network")) return Response.json({ ok: { ...base, settledBy: "proof" } });
+    if (String(url).endsWith("/status")) return Response.json({ ok: { settled_by: "proof", l1Proved: true, l1_proofs: { room: "venues", venues: [{ venue: "ScoringDealer", vk: h(32) }] } } });
+    return new Response("not found", { status: 404 });
+  });
+  assert.equal(await wallet.connect("https://node.example"), true);
+  const pinned = await wallet.network();
+  assert.equal(pinned.proved, true);
+  assert.deepEqual(pinned.l1Proofs, { room: "venues", venues: [{ venue: "ScoringDealer", vk: h(32) }] });
+});
+
 test("the wallet keeps which one-time keys signed, in each vault, before it gives a signature", async () => {
   const h = (x, n) => x.repeat(n), net = vault => ({ name: "n", rpc: "https://rpc.example", sequencer: "https://node.example", bridge: h("11", 32), vault, chain: h("11", 50), instance: h("11", 32), anchor: h("11", 156), oneTime: true });
   const kept = new Map([["network", net(h("aa", 32))]]), told = [], signed = [];

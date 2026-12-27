@@ -109,11 +109,13 @@ export const words = (hex: string): U64[] => [0, 1, 2, 3].map(i => new U64("0x" 
 
 export type PendingFlow = { escrowCm: string; tick: number; price: string; size: string; kBuy: string; kSell: string };
 /** Present on newer nodes. An omitted mode makes no claim about settlement. */
-export type ProofMode = "l1_proof" | "circuit_checked" | "committee_checked" | "indicative_only";
-export type VenueStatus = { proofMode?: ProofMode };
+export type ProofMode = "l1_proof" | "circuit_checked" | "committee_checked";
+export type VenueStatus = { proofMode?: ProofMode; l1Proved?: boolean };
 export type VenueSettlement = VenueStatus & { venue: string; address: string };
+export type L1ProofsStatus = { room: string; target?: string; log_inv_rate?: number; venues?: { venue: string; vk: string }[] };
+export type NodeStatus = { role?: string; build?: string; settled_by?: "proof" | "committee"; l1Proved?: boolean; l1_proofs?: L1ProofsStatus };
 
-export type NodeState = { flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
+export type NodeState = { l1Proved?: boolean; flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 /** What a flow curve's clearing took beside the orders' own trades, each where the ledger has it (the node's `FlowFees`). The buy lots fund
  * `clearingFee`, included in the ledger credit `settlerFee`. The pool keeps `poolFee` on the residual. What it pays beyond the batch's
@@ -142,11 +144,12 @@ export type PoolRange = { id: string; owner: string; house: boolean; lower: stri
   is: { lamports: string; tokens: string }; due: { lamports: string; tokens: string }; owed: { lamports: string; tokens: string } };
 /** What there is to trade on beside the constant-product pool. */
 export type Markets = {
+  l1Proved?: boolean;
   venueProofs?: VenueSettlement[];
   flowCurve?: VenueStatus & { cleared: ClearedFlow | null };
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
-  clmm: VenueStatus & { address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[]; ranges: PoolRange[] };
-  books: (VenueStatus & { address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
+  clmm: VenueStatus & { takersOnly?: boolean; address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[]; ranges: PoolRange[] };
+  books: (VenueStatus & { takersOnly?: boolean; address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
   claims: ClaimMarket[];
   darkLadder?: DarkLadder;
   autopoieticVenues?: VenueSummary[];
@@ -197,7 +200,7 @@ export type PolytopeCover = VenueStatus & {
   paidAlone?: "claim" | "refund" | null;
   liabilityOwed?: string | null; excessCollateralRefund?: string | null; extraLamportsReturned?: string;
 };
-export type ClaimsSnapshot = { slot: string; claims: ClaimMarket[]; polytopeCovers: PolytopeCover[] };
+export type ClaimsSnapshot = { l1Proved?: boolean; slot: string; claims: ClaimMarket[]; polytopeCovers: PolytopeCover[] };
 
 /** What each leg of a market of claims is paid, by the number it comes to (`solana_squared::partition_key::Basis`). */
 export type ClaimShape = { ranges: { cuts: string[] } } | { tranches: { attach: string[] } } | { loan: { unit: string; owed: string[] } } | { forecast: { cells: number; width: string; degree: number } }
@@ -286,6 +289,7 @@ export class Node {
     return this.#ask("/pool/buckets?from=" + encodeURIComponent(from) + "&to=18446744073709551615");
   }
   network(): Promise<Record<string, unknown>> { return this.#ask("/network"); }
+  status(): Promise<NodeStatus> { return this.#ask("/status"); }
   /** The last batch, and the shielded account whole. Of its lists a node is asked for what came since the last look, whatever is this wallet's in them. */
   async state(): Promise<NodeState> {
     return readState(this.url, path => this.#ask(path));

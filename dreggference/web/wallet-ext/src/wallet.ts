@@ -12,7 +12,7 @@ import type { Prove } from "./prover.ts";
 import type { Resume } from "./record-history.ts";
 import { rememberBuckets, resumeBuckets, verificationBuckets } from "./bucket-history.ts";
 import { type Closed, type Gated, type Kept, type OfPasskey, type Passkey, type Sealed, backupOf, idOf, ofPasskey, open, openHere, openText, seal, sealGated, sealHere, sealText, sealedIn, seedOf, signerOf, storeKey } from "./vault.ts";
-import { SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
+import { type L1ProofsStatus, SIGNED_FOR, Node, Solana, Unanswered, baseUrl, clusterOf } from "./node.ts";
 import { base58, encode, framed, hex, unhex } from "./wire.ts";
 
 /** Test networks only: the wallet signs for no other chain. */
@@ -43,15 +43,19 @@ export type Network = {
   tickets: string | null;
   /** Full SSQEKEY1 public key, available even if the node is offline. Its digest must match the vault at submission. */
   l1EpochKey?: string;
+  /** Whether L1 settles batches by checking proofs (as opposed to committee signatures). */
+  proved?: boolean;
+  /** L1 proof room metadata, when reported by the node (`/network` or `/status`). */
+  l1Proofs?: L1ProofsStatus;
   /** The pinned sequencer may act as settlement keeper and read submitted order terms. */
   flow?: { epochKey: string; base: string; step: string; size: string; keeper: string };
 };
-const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow" | "l1EpochKey">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
+const SHAPE: Record<Exclude<keyof Network, "syncMirrors" | "name" | "rpc" | "sequencer" | "solana" | "programs" | "oneTime" | "notes" | "sealers" | "tickets" | "flow" | "l1EpochKey" | "proved" | "l1Proofs">, number> = { bridge: 32, vault: 32, chain: 50, instance: 32, anchor: 156 };
 
 export function readNetwork(v: unknown): Network {
   const n = v as Record<string, unknown> | null;
   if (!n || typeof n !== "object" || typeof n.name !== "string" || !n.name.trim() || n.name.length > 64) throw new Error("A network has a name.");
-  const of = (x: unknown, bytes: number) => typeof x === "string" && x.length === 2 * bytes && /^[0-9a-f]+$/.test(x);
+  const of = (x: unknown, bytes: number): x is string => typeof x === "string" && x.length === 2 * bytes && /^[0-9a-f]+$/.test(x);
   for (const [k, bytes] of Object.entries(SHAPE)) if (!of(n[k], bytes)) throw new Error(k + " is not " + bytes + " bytes in hex.");
   const solana = n.solana ?? null, programs = n.programs ?? [], oneTime = n.oneTime ?? false, notes = n.notes ?? !oneTime, sealers = n.sealers ?? null, tickets = n.tickets ?? null;
   if (typeof oneTime !== "boolean" || typeof notes !== "boolean") throw new Error("oneTime or notes is not true or false.");
@@ -72,6 +76,46 @@ export function readNetwork(v: unknown): Network {
   const l1EpochKey = n.l1EpochKey;
   if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length > 43136 ||
       !/^535351454b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 epoch key.");
+  let proved: boolean | undefined;
+  const checkBool = (k: string, val: unknown) => {
+    if (typeof val !== "boolean") throw new Error(k + " is not true or false.");
+    if (proved !== undefined && proved !== val) throw new Error("Conflicting L1 proof settlement mode.");
+    proved = val;
+  };
+  if (n.proved !== undefined) checkBool("proved", n.proved);
+  if (n.l1Proved !== undefined) checkBool("l1Proved", n.l1Proved);
+  for (const k of ["settledBy", "settled_by"] as const) {
+    const s = n[k];
+    if (s !== undefined) {
+      if (s !== "proof" && s !== "committee") throw new Error(k + " is not proof or committee.");
+      const isProof = s === "proof";
+      // `l1Proved: false` with `settledBy: "proof"` can occur on StepLedgerRun (claimless without ZK proof);
+      // reject only an explicit claim that `proved` is true on a committee vault.
+      if (proved === true && !isProof) throw new Error("Conflicting L1 proof settlement mode.");
+      if (proved === undefined) proved = isProof;
+    }
+  }
+  let l1Proofs: L1ProofsStatus | undefined;
+  const rawProofs = n.l1Proofs ?? n.l1_proofs;
+  if (rawProofs != null) {
+    if (typeof rawProofs !== "object" || Array.isArray(rawProofs)) throw new Error("Invalid L1 proofs descriptor.");
+    const p = rawProofs as Record<string, unknown>;
+    if (typeof p.room !== "string" || !p.room.trim() || p.room.length > 64) throw new Error("Invalid L1 proofs room.");
+    if (p.target !== undefined && typeof p.target !== "string") throw new Error("Invalid L1 proofs target.");
+    if (p.log_inv_rate !== undefined && (typeof p.log_inv_rate !== "number" || !Number.isInteger(p.log_inv_rate) || p.log_inv_rate < 0)) throw new Error("Invalid L1 proofs rate.");
+    let venues: { venue: string; vk: string }[] | undefined;
+    if (p.venues !== undefined) {
+      if (!Array.isArray(p.venues) || p.venues.length > 64) throw new Error("Invalid L1 proofs venues.");
+      venues = p.venues.map(item => {
+        const v = item as Record<string, unknown> | null;
+        if (!v || typeof v !== "object" || typeof v.venue !== "string" || !v.venue.trim() || !of(v.vk, 32)) throw new Error("Invalid L1 proof venue entry.");
+        return { venue: v.venue, vk: v.vk };
+      });
+    }
+    if (proved === false) throw new Error("An unproved network cannot advertise L1 proof rooms.");
+    if (proved === undefined) proved = true;
+    l1Proofs = { room: p.room, ...(p.target !== undefined ? { target: p.target } : {}), ...(p.log_inv_rate !== undefined ? { log_inv_rate: p.log_inv_rate } : {}), ...(venues ? { venues } : {}) };
+  }
   let flow: Network["flow"];
   if (n.flow != null) {
     const f = n.flow as Record<string, unknown>;
@@ -84,7 +128,7 @@ export function readNetwork(v: unknown): Network {
     if (f.keeper !== "sequencer" && f.keeper !== sequencer) throw new Error("The flow market must name the pinned sequencer as its keeper.");
     flow = { epochKey: f.epochKey, base: quantity("base"), step: quantity("step"), size: quantity("size"), keeper: sequencer };
   }
-  return { ...(syncMirrors ? { syncMirrors } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
+  return { ...(syncMirrors ? { syncMirrors } : {}), ...(l1EpochKey ? { l1EpochKey } : {}), ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), ...(flow ? { flow } : {}), name: n.name, rpc: baseUrl(n.rpc, "rpc"), sequencer, ...Object.fromEntries(Object.keys(SHAPE).map(k => [k, n[k]])), solana, programs, oneTime, notes, sealers, tickets } as Network;
 }
 
 /** A network as its node says it. Somebody who writes one down may leave out how its accounts sign and whether it has private notes, and a node may not: the wallet would guess. */
@@ -336,7 +380,10 @@ export class Wallet {
   /** Pin the network that the node at `url` is of, when the user has seen it. The wallet goes on asking that very URL, whatever the node calls itself. */
   async connect(url: string): Promise<boolean> {
     const node = new Node(url);
-    return this.setNetwork(networkOf({ ...await node.network(), sequencer: node.url }));
+    const [net, status] = await Promise.all([node.network(), node.status().catch(() => undefined)]);
+    const l1Proofs = net.l1Proofs ?? net.l1_proofs ?? status?.l1_proofs;
+    const proved = net.proved ?? net.l1Proved ?? status?.l1Proved ?? (net.settledBy !== undefined ? net.settledBy === "proof" : status?.settled_by !== undefined ? status.settled_by === "proof" : undefined);
+    return this.setNetwork(networkOf({ ...net, ...(proved !== undefined ? { proved } : {}), ...(l1Proofs ? { l1Proofs } : {}), sequencer: node.url }));
   }
 
   async #allow(origin: string, method: Method): Promise<void> {
