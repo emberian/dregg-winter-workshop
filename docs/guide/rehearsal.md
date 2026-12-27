@@ -169,7 +169,7 @@ nodes = { committee-4 = "silent", producer-4 = "two-statements" }
 | Lie | Whose | |
 |---|---|---|
 | `silent` | a member's | It votes, and gives nothing after that: no share, no key of anything sealed, no signature of a header |
-| `bends` | a member's | It signs shares and keys that are wrong |
+| `bends` | a member's | It signs shares and keys that are wrong. Somebody who makes batches has to name it for that (`committee_bad_release`, `committee_bad_opening`), and nobody else |
 | `two-votes` | a member's | It signs a vote for another batch beside each of its own, and says that one first. Somebody who makes batches has to name it for that (`committee_double_vote`), and nobody else |
 | `two-statements` | a producer's | It signs another statement for each number, and sends that one to half of the others. In the end its stake has to be gone from L1, and nobody else's |
 

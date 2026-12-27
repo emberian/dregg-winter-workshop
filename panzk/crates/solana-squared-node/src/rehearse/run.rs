@@ -278,16 +278,20 @@ impl Running<'_> {
         lost(began, &now, &twice).map(|had| json!({ "signed_twice": twice.len(), "lost": had }))
     }
 
-    /// Whoever voted for two batches in a round was named for it by one that makes batches, and nobody else was.
-    fn votes_named(&self) -> Result<(), String> {
-        let member = |n: &String| n.strip_prefix("committee-").and_then(|i| i.parse().ok());
-        let liars: BTreeSet<u32> = self.p.liars.iter().flat_map(|l| &l.nodes).filter(|(_, lie)| *lie == VOTES).filter_map(|(n, _)| member(n)).collect();
+    /// Whoever voted for two batches in a round, or gave what does not open one, was named for that by one that makes batches, and nobody else was. A member that is said to lie so and is not named
+    /// may never have done it.
+    fn members_named(&self) -> Result<(), String> {
         let mut said = String::new();
         for m in &self.p.machines {
-            said += &m.sh(&format!("cd '{}' && cat sequencer/log producer-*/log 2> /dev/null | grep -a 'ALARM committee_double_vote' | sort -u; true", self.p.root(m)))?;
+            said += &m.sh(&format!("cd '{}' && cat sequencer/log producer-*/log 2> /dev/null | grep -a 'ALARM committee_' | cut -c1-200 | sort -u; true", self.p.root(m)))?;
         }
-        let named = named(&said);
-        if named == liars { Ok(()) } else { Err(format!("voted for two batches in a round: {liars:?}; named for it: {named:?}")) }
+        let wrong: Vec<String> = [(VOTES, &["committee_double_vote"][..]), ("bends", &["committee_bad_release", "committee_bad_opening"])].into_iter().filter_map(|(lie, kinds)| {
+            let who = self.p.liars.iter().flat_map(|l| &l.nodes).filter(|(_, of)| *of == lie);
+            let liars: BTreeSet<u32> = who.filter_map(|(n, _)| n.strip_prefix("committee-")?.parse().ok()).collect();
+            let named = named(&said, kinds);
+            (named != liars).then(|| format!("members with the lie `{lie}`: {liars:?}; named for it by {}: {named:?}", kinds.join(" or ")))
+        }).collect();
+        if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
     }
 
     /// Do it, and undo it: what there is to say of it.
@@ -444,9 +448,13 @@ impl Drop for OnTheWay<'_> {
     }
 }
 
-/// The members that these lines of logs name for two votes in a round.
-pub(super) fn named(said: &str) -> BTreeSet<u32> {
-    said.lines().filter_map(|l| l.split_once("ALARM committee_double_vote: member ")?.1.split(' ').next()?.parse().ok()).collect()
+/// The members that these lines of logs name in an alarm of one of `kinds`.
+pub(super) fn named(said: &str, kinds: &[&str]) -> BTreeSet<u32> {
+    let of = |l: &str| {
+        let (kind, detail) = l.split_once("ALARM ")?.1.split_once(": ")?;
+        kinds.contains(&kind).then(|| detail.split_once("member ")?.1.split(' ').next()?.parse().ok())?
+    };
+    said.lines().filter_map(of).collect()
 }
 
 /// What a journey said last, which is what it did. A step that it left out without being told to is one that this network does not give people, and nobody else would say so.
@@ -669,7 +677,7 @@ fn used(p: &Plan, a: &RunArgs, seed: u64, net: Net) -> Result<(), String> {
     went?;
     let last = r.settled();
     let liars = r.liars_lost().map_err(|e| r.fails(e)).ok();
-    if let Err(e) = r.votes_named() {
+    if let Err(e) = r.members_named() {
         r.fails(e);
     }
     let end = if a.to_the_end { steps.step("the end of the network", || r.ends(&people)).map_err(|e| r.fails(e)).ok() } else { None };
