@@ -38,6 +38,128 @@ structure Partition (c : Committee m) (n : Nat) where
   capacity : ∀ i ∈ List.range n, totalStake (width i) ≤ totalStake c.stake
   quota : ∀ v, ((List.range n).map fun i => width i v).sum = n * c.stake v
 
+/-- Cumulative stake strictly before seat `v` in roster order. -/
+def prefixStake (stake : Fin m → Nat) (v : Fin m) : Nat :=
+  (((List.finRange m).take v.val).map stake).sum
+
+private theorem overlap_split {A B lo mid hi : Nat} (h1 : lo ≤ mid) (h2 : mid ≤ hi) :
+    (min B mid - max A lo) + (min B hi - max A mid) = min B hi - max A lo := by
+  omega
+
+private theorem overlap_split_left {A B lo mid hi : Nat} (h1 : lo ≤ mid) (h2 : mid ≤ hi) :
+    (min mid B - max lo A) + (min hi B - max mid A) = min hi B - max lo A := by
+  omega
+
+private theorem range_overlap_sum (A B W : Nat) :
+    ∀ k : Nat, ((List.range k).map fun i => min ((i + 1) * W) B - max (i * W) A).sum =
+      min (k * W) B - max 0 A
+  | 0 => by simp
+  | k + 1 => by
+    rw [List.range_succ, List.map_append, List.sum_append, List.map_singleton, List.sum_singleton,
+      range_overlap_sum A B W k]
+    have h1 : 0 ≤ k * W := Nat.zero_le _
+    have h2 : k * W ≤ (k + 1) * W := by rw [Nat.succ_mul]; omega
+    exact overlap_split_left h1 h2
+
+private theorem take_prefix_sum (stake : Fin m → Nat) :
+    ∀ k : Nat, k ≤ m →
+      let pre (j : Nat) := (((List.finRange m).take j).map stake).sum
+      ∀ A B n : Nat,
+        (((List.finRange m).take k).map fun v =>
+          min B (n * (pre v.val + stake v)) - max A (n * pre v.val)).sum =
+        min B (n * pre k) - max A 0
+  | 0, _, _, _, _ => by simp
+  | k + 1, hk, A, B, n => by
+    have hlt : k < (List.finRange m).length := by simp; omega
+    have htake : (List.finRange m).take (k + 1) = (List.finRange m).take k ++ [⟨k, hk⟩] := by
+      rw [List.take_succ_eq_append_getElem hlt]
+      simp
+    have ih := take_prefix_sum stake k (Nat.le_of_lt hk) A B n
+    dsimp only at ih ⊢
+    rw [htake]
+    simp only [List.map_append, List.sum_append, List.map_singleton, List.sum_singleton]
+    rw [ih]
+    have h1 : 0 ≤ n * (((List.finRange m).take k).map stake).sum := Nat.zero_le _
+    have h2 : n * (((List.finRange m).take k).map stake).sum ≤
+        n * ((((List.finRange m).take k).map stake).sum + stake ⟨k, hk⟩) :=
+      Nat.mul_le_mul_left n (Nat.le_add_right _ _)
+    exact overlap_split h1 h2
+
+private theorem weigh_all_eq_map_sum (f : Fin m → Nat) :
+    ∀ l : List (Fin m), weigh f (fun _ => true) l = (l.map f).sum
+  | [] => rfl
+  | v :: l => by simp [weigh, weigh_all_eq_map_sum f l]
+
+private theorem prefix_le_total (stake : Fin m → Nat) (v : Fin m) :
+    prefixStake stake v + stake v ≤ totalStake stake := by
+  have hlt : v.val < (List.finRange m).length := by simp [v.isLt]
+  have htake : (List.finRange m).take (v.val + 1) = (List.finRange m).take v.val ++ [v] := by
+    rw [List.take_succ_eq_append_getElem hlt]
+    simp
+  have hsplit : (List.finRange m).take (v.val + 1) ++ (List.finRange m).drop (v.val + 1) = List.finRange m :=
+    List.take_append_drop _ _
+  have htot : totalStake stake = ((List.finRange m).map stake).sum := by
+    unfold totalStake quorumStake
+    exact weigh_all_eq_map_sum stake (List.finRange m)
+  rw [htot, ← hsplit, List.map_append, List.sum_append, htake, List.map_append, List.sum_append,
+    List.map_singleton, List.sum_singleton]
+  unfold prefixStake
+  omega
+
+/-- Constructive interval-cut partition of `[0, n * totalStake)` matching
+`panzk_zkvm::solana_squared::batch::stripes::assigned`. -/
+def intervalPartition (c : Committee m) (n : Nat) : Partition c n where
+  width i v :=
+    min ((i + 1) * totalStake c.stake) (n * (prefixStake c.stake v + c.stake v)) -
+      max (i * totalStake c.stake) (n * prefixStake c.stake v)
+  capacity i _ := by
+    have htot : totalStake (fun v =>
+        min ((i + 1) * totalStake c.stake) (n * (prefixStake c.stake v + c.stake v)) -
+          max (i * totalStake c.stake) (n * prefixStake c.stake v)) =
+      (((List.finRange m).take m).map fun v =>
+        min ((i + 1) * totalStake c.stake) (n * (prefixStake c.stake v + c.stake v)) -
+          max (i * totalStake c.stake) (n * prefixStake c.stake v)).sum := by
+      unfold totalStake quorumStake
+      rw [weigh_all_eq_map_sum, List.take_of_length_le (by simp)]
+    rw [htot]
+    have hsum := take_prefix_sum c.stake m (Nat.le_refl m)
+      (i * totalStake c.stake) ((i + 1) * totalStake c.stake) n
+    dsimp only at hsum
+    have hwidth : (i + 1) * totalStake c.stake = i * totalStake c.stake + totalStake c.stake := by
+      rw [Nat.succ_mul]
+    change _ ≤ totalStake c.stake
+    have : (((List.finRange m).take m).map fun v =>
+        min ((i + 1) * totalStake c.stake) (n * (prefixStake c.stake v + c.stake v)) -
+          max (i * totalStake c.stake) (n * prefixStake c.stake v)).sum =
+      min ((i + 1) * totalStake c.stake) (n * (((List.finRange m).take m).map c.stake).sum) -
+        max (i * totalStake c.stake) 0 := hsum
+    rw [this]
+    omega
+  quota v := by
+    have hsum := range_overlap_sum (n * prefixStake c.stake v)
+      (n * (prefixStake c.stake v + c.stake v)) (totalStake c.stake) n
+    rw [hsum]
+    have hle := Nat.mul_le_mul_left n (prefix_le_total c.stake v)
+    have hmul : n * (prefixStake c.stake v + c.stake v) = n * prefixStake c.stake v + n * c.stake v :=
+      Nat.mul_add n _ _
+    omega
+
+/-- A seat keeps row `i` under `intervalPartition` iff its scaled stake interval
+`[n * prefixStake v, n * (prefixStake v + stake v))` overlaps row `i`'s cell
+`[i * W, (i + 1) * W)` — the exact predicate computed by `stripes::assigned`. -/
+theorem intervalPartition_width_pos_iff (c : Committee m) (n i : Nat) (v : Fin m) :
+    0 < (intervalPartition c n).width i v ↔
+      n * prefixStake c.stake v < (i + 1) * totalStake c.stake ∧
+      i * totalStake c.stake < n * (prefixStake c.stake v + c.stake v) ∧
+      0 < n * c.stake v ∧ 0 < totalStake c.stake := by
+  unfold intervalPartition
+  dsimp only
+  have hadd : (i + 1) * totalStake c.stake = i * totalStake c.stake + totalStake c.stake := by
+    rw [Nat.succ_mul]
+  have hmul : n * (prefixStake c.stake v + c.stake v) = n * prefixStake c.stake v + n * c.stake v :=
+    Nat.mul_add n _ _
+  omega
+
 open Classical in
 noncomputable def present (p : Nat → Fin m → Nat) (S : Fin m → Bool) (i : Nat) : Bool :=
   decide (∃ v, S v = true ∧ 0 < p i v)
@@ -228,7 +350,30 @@ theorem recovered_account_has_page {H : Comp} {Q : Asked} (nb : ¬ Broken H Q)
   rw [← any_k x y ok many agree]
   exact follower_shows_a_page nb u good within asked root mine
 
-#assert_std_axioms stakeWeightedPartition_covers_k_rows any_k honest_stake_stripes_reconstruct_escape recovered_account_has_page
+/-- Specialization of `honest_stake_stripes_reconstruct_escape` to the concrete
+interval-cut assignment `intervalPartition c n` (zero abstract `Partition` parameter). -/
+theorem honest_interval_stripes_reconstruct_escape {H : Comp} {Q : Asked} (nb : ¬ Broken H Q)
+    (z : Commitment G cols) (rate : 3 * k < n)
+    (disk : Fin m → Nat → (Fin cols → R) → List Hash48 → Prop)
+    (unpack : (Fin cols → List R) → List UInt8) (replay : Dg → List UInt8 → Option Dg)
+    {t : Word} (enough : 2 * totalStake c.stake < 3 * t.toNat) (hq : QuorumIn H Q t c.places)
+    {bad : Fin m → Bool} (few : 3 * quorumStake c.stake bad < totalStake c.stake) {inst : Dg}
+    (keeps : ∀ v, bad v = false →
+      Keeps H Q c (rootOf z) (fun pre x => replay pre (unpack x.col)) (stored z (intervalPartition c n) disk) inst v)
+    {s : Settled} (key : s.committee = quorumKey H t c.places) (approved : Approved H Q inst s) :
+    (∃ t' i, OddBlock H Q t' i) ∨ BadOpening H Q inst s z disk ∨
+    ∃ (x : Matrix G cols) (nonce : Word) (ok : Nat → Bool), WordIn H Q inst s (rootOf z x) nonce ∧
+      Says H Q s.committee nonce.toNat (settleWord H inst s (rootOf z x) nonce) ∧
+      replay s.pre (unpack x.col) = some s.post ∧ k < ((List.range n).filter ok).length ∧
+      (∀ i ∈ List.range n, ok i = true → ∃ v path, bad v = false ∧ disk v i (x.row i) path ∧ z.checks (rootOf z x) i (x.row i) path) ∧
+      (∀ y : Matrix G cols, (∀ i ∈ List.range n, ok i = true → y.row i = x.row i) →
+        unpack y.col = unpack x.col ∧ ∀ (Item Witness : Type) (openFor : List UInt8 → Item → Witness) (a : Item),
+          openFor (unpack y.col) a = openFor (unpack x.col) a) :=
+  honest_stake_stripes_reconstruct_escape nb z (intervalPartition c n) rate disk unpack replay
+    enough hq few keeps key approved
+
+#assert_std_axioms intervalPartition_width_pos_iff stakeWeightedPartition_covers_k_rows any_k
+  honest_stake_stripes_reconstruct_escape honest_interval_stripes_reconstruct_escape recovered_account_has_page
 
 end CodedRows
 end PanZk.Zkvm.SolanaSquared.Book

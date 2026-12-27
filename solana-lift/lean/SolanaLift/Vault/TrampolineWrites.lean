@@ -757,6 +757,54 @@ theorem svm_return {course : Ran.Course} {writable : Nat → Bool} {ci : CpiInst
   rw [r.before, r.now]
   exact back.keeps
 
+open Svm Svm.Sys in
+/-- For the SVM's own successful CPI of any arity up to `maxCallAccounts`
+(including the 8-account SPL and 4-account native `OP_ENQUEUE` calls in
+`Trampoline.deposit`), write-back touches only `vInfos` (below `sInput`) and
+account regions in `[input, 2^64)`, preserving all five saved sweep words. -/
+theorem svm_invocation_stable {course : Ran.Course} {k : Nat} {writable : Nat → Bool}
+    {ci : CpiInstr} {callee : InstrInfo} {U V : TxnCtx} {I : Nat → Nat} {old new : Memory}
+    (F : Flat m) (r : Ran.Ready course m v ixAt vInfos k A writable ci callee U V I old new)
+    (arity : k ≤ maxCallAccounts)
+    (inRegion : ∀ i, i < k → input ≤ A i)
+    (fit : ∀ i, i < k → ∀ a b, U.accounts[I i]? = some a → V.accounts[I i]? = some b →
+      max a.data.size b.data.size ≤ L i + growth) :
+    Trampoline.Stable m v := by
+  obtain ⟨_, after, -⟩ := r.out
+  have back := (r.back (refreshed k A L) fun i hi _ a ha _ _ => by
+    have live : I i < V.accounts.size := by
+      rw [after, Ran.as_many]
+      exact (Array.getElem?_eq_some_iff.mp ha).1
+    have hb := Array.getElem?_eq_getElem live
+    have cap := fit i hi a _ ha hb
+    have cell : Ran.Cov (refreshed k A L) (A i + 40) (48 + L i + 10240) := by
+      refine ⟨(A i + aOwner, span (L i) - aOwner),
+        List.mem_cons_of_mem _ (List.mem_map.mpr ⟨i, List.mem_range.mpr hi, rfl⟩),
+        Nat.le_refl _, ?_⟩
+      simp only [span, aOwner, aData, growth]
+      omega
+    have infos : Ran.Cov (refreshed k A L) vInfos (56 * k) :=
+      ⟨_, List.mem_cons_self, Nat.le_refl _, Nat.add_le_add_left (Nat.mul_le_mul_left 56 arity) _⟩
+    unfold growth at cap
+    exact ⟨_, hb, .inl (cell.less (by omega) (by omega)),
+      .inl (cell.less (by omega) (by omega)), .inl (cell.less (by omega) (by omega)),
+      .inr ⟨infos, cell.less (by omega) (by omega)⟩⟩).1
+  have K : Keeps (refreshed k A L) m v := by
+    rw [r.before, r.now]
+    exact back.keeps
+  have top : vInfos + 56 * maxCallAccounts ≤ sInput := by decide
+  have keep (q : Nat) (lo : sInput ≤ q) (hi : q + 8 ≤ input) : wd v q = wd m q := by
+    have small : input < 2^64 := by decide
+    apply K.wd F (by omega)
+    intro w hw
+    rcases List.mem_cons.mp hw with rfl | hw
+    · right; omega
+    · obtain ⟨i, hi_i, rfl⟩ := List.mem_map.mp hw
+      left
+      exact Nat.le_trans hi (Nat.le_trans (inRegion i (List.mem_range.mp hi_i)) (Nat.le_add_right _ _))
+  exact ⟨K.flat, keep _ (by decide) (by decide), keep _ (by decide) (by decide),
+    keep _ (by decide) (by decide), keep _ (by decide) (by decide), keep _ (by decide) (by decide)⟩
+
 theorem first_return (T : Tidy' S) (F : Flat g) (w : Walked g c A L D l)
     (frame : AccountReturn S) {args : List UInt64}
     (r : Runs S Trampoline.statements (trampRow.take firstInvokeIdx) g m)
@@ -1391,7 +1439,7 @@ theorem trampoline_partial_fill_conserves_and_reenqueues
 
 #assert_std_axioms before_claim checked first_bounds one_row row_loop trailer_frame between_frame
   publish_keeps publish_all_keeps account_return publish_stable publish_all_stable
-  account_invocation_frame account_measured_records tooth_return_growth svm_return
+  account_invocation_frame account_measured_records tooth_return_growth svm_return svm_invocation_stable
   first_return between_calls tooth_oversize_after_claim input_key input_claim restore trampoline_accepted_claims_first
 
 end SolanaLift.Vault.CleanClosedWorld
