@@ -47,12 +47,19 @@ impl<'a> WordGuest<'a> {
         Ok(Self { source, key, order })
     }
 
+    /// A creator also pins the source witness order. The original Studio
+    /// uses a compiled-in order and retains its existing registration.
+    pub fn drawing_pin(&self) -> Digest {
+        digest50(b"solana-squared.studio.drawing/v1",
+            &[&self.source.digest(), &self.source.run, self.key.digest50(), self.order])
+    }
+
     pub fn circuit(&self) -> &LoadedSlabCircuit {
         &self.key
     }
 
     pub(crate) fn run(&self, input: &[u64]) -> Result<Vec<u64>, String> {
-        let base = self.source.key.run(self.source.run, input).map_err(|e| format!("guest execution: {e:?}"))?;
+        let base = self.source.key.run(&self.source.run, input).map_err(|e| format!("guest execution: {e:?}"))?;
         self.key.run(self.order, &base).map_err(|e| format!("word execution: {e:?}"))
     }
 
@@ -115,7 +122,7 @@ mod tests {
         let pin = WordGuest::registration(source, key, order);
         assert!(WordGuest::load(source, key, &order[1..], &pin).is_err());
         let guest = WordGuest::load(source, key, order, &pin).unwrap();
-        let original = source.key.run(source.run, input).unwrap();
+        let original = source.key.run(&source.run, input).unwrap();
         let io: Vec<_> = source.key.pub_io_words().iter().map(|&i| original[i]).collect();
         source.key.check_witness(&io, &original).unwrap();
         let mut w = guest.run(input).unwrap();

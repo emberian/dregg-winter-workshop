@@ -27,6 +27,7 @@ pub mod studio;
 
 use std::sync::OnceLock;
 
+pub mod custom_collection;
 pub mod directory;
 pub mod credential_door;
 pub mod cpi;

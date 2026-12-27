@@ -62,12 +62,22 @@ pub const DEPTH: usize = 20;
 /// A RISC-V program's key, and what its witness is computed from. Its only free words are the private input.
 pub struct Guest {
     key: LoadedSlabCircuit,
-    run: &'static [u8],
+    run: std::borrow::Cow<'static, [u8]>,
 }
 
 impl Guest {
     fn load(slcl: &'static [u8], run: &'static [u8]) -> Self {
-        Guest { key: LoadedSlabCircuit::from_slcl_bytes(slcl).expect("an emitted key loads"), run }
+        Guest { key: LoadedSlabCircuit::from_slcl_bytes(slcl).expect("an emitted key loads"), run: run.into() }
+    }
+
+    /// Load the source key from a creator's RV64 build. The order is part
+    /// of the deployment pin, alongside the word translation and its order.
+    pub fn from_drawing(slcl: &[u8], run: Vec<u8>) -> Result<Self, String> {
+        let key = LoadedSlabCircuit::from_slcl_bytes(slcl).map_err(|e| format!("drawing: {e:?}"))?;
+        if key.pub_io_words().len() != WRITTEN {
+            return Err("a Studio drawing must write five digests".into());
+        }
+        Ok(Self { key, run: run.into() })
     }
 
     pub fn digest(&self) -> Digest {
@@ -81,7 +91,7 @@ impl Guest {
 
     fn prove(&self, input: &[u64], written: &[u8], binding: &Digest, profile: BinZkProfile, seed: Hash) -> Result<SlabCircuitProof, String> {
         let io: Vec<u64> = written.iter().map(|&b| b.into()).collect();
-        let w = self.key.run(self.run, input).map_err(|e| format!("the program's run: {e:?}"))?;
+        let w = self.key.run(&self.run, input).map_err(|e| format!("the program's run: {e:?}"))?;
         let mut rng = XofRng::bound(seed, b"solana-squared/collection/v1", &[binding], &[&w]);
         prove_slab_circuit(&self.key, &io, &w, binding, profile, Destination::Offchain, &mut rng).map_err(|e| format!("{e:?}"))
     }
@@ -601,8 +611,8 @@ impl CollectionLeg {
 
 /// A collection as anybody rebuilds it from its legs, which is all that a mint or a move is made from besides secrets.
 #[derive(Clone, Debug)]
-pub struct Book {
-    pub key: CollectionKey,
+pub struct Book<K = CollectionKey> {
+    pub key: K,
     contents: Pieces,
     processes: Processes,
     pieces: Tree,
@@ -610,7 +620,7 @@ pub struct Book {
 
 // Keep the read-only indexing API of the node and wallet. No mutable access to
 // the columns can bypass the update of a cached root.
-impl std::ops::Deref for Book {
+impl<K> std::ops::Deref for Book<K> {
     type Target = Pieces;
 
     fn deref(&self) -> &Pieces {
@@ -618,11 +628,13 @@ impl std::ops::Deref for Book {
     }
 }
 
-impl Book {
-    pub fn new(key: CollectionKey) -> Self {
+impl<K> Book<K> {
+    pub fn new(key: K) -> Self {
         Book { key, contents: Pieces::default(), processes: Processes::new(), pieces: Tree::pieces() }
     }
+}
 
+impl Book {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut b = vec![self.key.name.len() as u8];
         b.extend(self.key.name.as_bytes());
@@ -654,8 +666,16 @@ impl Book {
         }
         r.0.is_empty().then_some(book)
     }
+}
 
-    fn append(&mut self, process: Digest, record: Record, canvas: Box<[u64; CANVAS_WORDS]>, envelope: Envelope) -> Result<(), String> {
+impl<K> Book<K> {
+    pub(super) fn mint_paths(&self, process: Digest) -> Result<(BatchInsertWitness, Vec<Digest>), String> {
+        let before = self.state();
+        let split = self.processes.witness(&before, process).map_err(|e| format!("the process has a piece: {e:?}"))?;
+        Ok((split, self.pieces.path(before.count)))
+    }
+
+    pub(super) fn append(&mut self, process: Digest, record: Record, canvas: Box<[u64; CANVAS_WORDS]>, envelope: Envelope) -> Result<(), String> {
         let at = self.records.len();
         self.processes.insert(process, at as u64 + 1).map_err(|e| format!("{e:?}"))?;
         self.contents.order.set(at, process);
@@ -673,7 +693,9 @@ impl Book {
     pub fn state(&self) -> State {
         State { processes: self.processes.tree.root, pieces: self.pieces.root, count: self.records.len() as u64 }
     }
+}
 
+impl Book {
     /// Take a leg in, which must be of this state and check.
     pub fn take(&mut self, account: &Key, tx: &Digest, leg: &CollectionLeg, profile: BinZkProfile) -> Result<(), String> {
         if leg.key != self.key || leg.before != self.state() {
@@ -721,8 +743,8 @@ impl Book {
         let action = match given {
             Given::New(piece) => {
                 let (_, process) = minted(piece.kind, &piece.written, piece.shown, piece.holder);
-                let process = self.processes.witness(&before, process).map_err(|e| format!("the process has a piece: {e:?}"))?;
-                CollectionMove::Mint(Box::new(Mint { piece: *piece, process, path: self.pieces.path(before.count) }))
+                let (process, path) = self.mint_paths(process)?;
+                CollectionMove::Mint(Box::new(Mint { piece: *piece, process, path }))
             }
             Given::On(piece) => {
                 if self.records.get(piece.number as usize) != Some(&piece.before) {

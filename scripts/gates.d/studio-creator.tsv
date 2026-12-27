@@ -1,0 +1,2 @@
+ssq-studio	panzk-ledger	lib	-	solana_squared::step::closing::custom_collection::tests::drawing_registration_and_paths	light	-	--exact --nocapture
+studio-bound	panzk-ledger	lib	-	solana_squared::step::closing::custom_collection::tests::creator_mint_closes	heavy	GATE_GB=32	--ignored --exact --nocapture

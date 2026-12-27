@@ -97,11 +97,11 @@ impl Binding {
         })
     }
 
-    fn place(self) -> Place {
+    pub(super) fn place(self) -> Place {
         Place { tx: self.tx, key: self.account, nonce: self.nonce, slot: self.slot, inst: self.instance }
     }
 
-    fn outputs(self) -> [u64; 17] {
+    pub(super) fn outputs(self) -> [u64; 17] {
         let mut out = [0; 17];
         out[3..].copy_from_slice(&self.place().outs());
         out
