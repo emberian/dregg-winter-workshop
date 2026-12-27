@@ -1218,6 +1218,8 @@ pub(crate) struct Server {
     core: mpsc::Sender<CoreCmd>,
     ws: broadcast::Sender<WsEvent>,
     l1: Arc<L1Watch>,
+    /// Its directory, for what is left of the disk.
+    dir: std::path::PathBuf,
     alarms: Arc<Alarms>,
     /// What provers outside have earned, where the node pays them.
     earned: Option<Arc<crate::till::Standing>>,
@@ -1313,6 +1315,7 @@ impl Server {
         match tokio::time::timeout(STATUS_TIMEOUT, self.ask(RpcRequest::Status)).await.map_err(|_| busy())?? {
             RpcResponse::Ok(mut v) => {
                 v["l1"] = self.l1.to_json();
+                v["disk"] = crate::health::disk(&self.dir).unwrap_or_default();
                 v["alarms"] = self.alarms.to_json();
                 v["till"] = self.earned.as_ref().map_or(Value::Null, |t| t.to_json());
                 v["unix_us"] = json!(crate::peers::now());
@@ -2744,7 +2747,7 @@ async fn start_daemon(
     } else {
         None
     };
-    let server = Arc::new(Server { collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
+    let server = Arc::new(Server { collection, heard, orders, door: MemberDoor::default(), role, me, vault: manifest.vault_address()?, token: cfg.auth_token, outside: cfg.outside, known, provers, profile: manifest.profile.clone(), sequencers, manifest: shown, layers: manifest.layers_url.clone(), explorer: manifest.explorer_url.clone(), http, core: core_tx.clone(), ws, l1: l1_watch, dir: cfg.wal_dir.clone(), alarms, earned, stop: stopping.clone(), names: Arc::default(), local_names, private_from: cfg.private_names_from, proofs, studio, credentials, relay: Default::default(), solana: Arc::new(L1Desk::new(manifest.clone(), witness)) });
     if let Some(collection) = server.collection.clone() {
         tasks.spawn(collection.run(server.clone()));
     }

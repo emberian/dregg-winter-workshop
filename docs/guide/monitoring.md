@@ -63,7 +63,7 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `till_unsettled_proofs`, `till_log_frames` | the first grows with `batches_unsettled`. The second is cut when more than half of it is about settled proofs, and grows without end only if that fails |
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
 | `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
-| `wal_bytes` | the disk is filling |
+| `wal_bytes`, `disk_free_bytes` | the disk is filling: the first is the node's own log, the second all that is left where its directory is, whoever fills it |
 
 ### What to be woken by
 
@@ -152,7 +152,7 @@ solana-squared watch --manifest network.toml --node prover-0=http://10.0.0.4:189
 
 | It tells | When |
 |---|---|
-| What broke | Something of the table above is broken. Beyond that: a node has said for 5 minutes that it is not ready, for instance because its payer is empty, or Solana has not answered the watch for as long, so that it sees nothing that is late |
+| What broke | Something of the table above is broken. Beyond that: a node has said for 5 minutes that it is not ready, for instance because its payer is empty, or Solana has not answered the watch for as long, so that it sees nothing that is late. And a disk that nodes write to is full in four days as it fills now, or has less than 20 GB; and once more at one day or 5 GB |
 | That all is whole again | None of it is so any more, and every node answers and is ready. What nothing mends, two histories or a stake that is gone, is named there again |
 | That the watch has ended | Nobody told it to: it could not begin, a line of `--control` was wrong, or something broke without `--go-on` |
 
@@ -160,6 +160,7 @@ solana-squared watch --manifest network.toml --node prover-0=http://10.0.0.4:189
 * **A command that fails** or takes longer than 30 seconds is logged as `NOBODY WAS TOLD` and run again a minute later, with how the network stands by then. The watch goes on meanwhile.
 * **`--told`** is a small file with what was told. A watch that is started again with it does not repeat itself. It says that all is whole only after it has looked for a lease, or for `--within` if that is less.
 * **`--died`**, added to the same options, watches nothing. It tells that the watch died, unless the watch said so itself. Have systemd run it with `OnFailure=`, since a watch that is killed can say nothing.
+* **The disk** is the nodes', as they say it in `/status`, and not that of the machine that the watch is on. How fast it fills is what it lost in the last day, by the network or by anything else on that machine, and is known after an hour.
 * **Give `--within`.** Without it a network that settles nothing breaks nothing for a whole lease.
 
 The staging script does all of this in the units `ssqnew-watch` and `solana2-watch`. Put the command in the env file as `SSQ_TELL_CMD`. The script's `status` says `NOBODY IS TOLD` when there is none. `SSQ_WATCH_WITHIN` is the bound in slots, 3000 unless you say otherwise.

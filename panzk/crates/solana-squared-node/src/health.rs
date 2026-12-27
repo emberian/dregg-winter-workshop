@@ -10,6 +10,20 @@ use serde_json::{Value, json};
 
 use crate::config::RoleKind;
 
+/// The disk that `dir` is on: what this process may still write there, how large it is, and by what several nodes on one disk are known to be. `None` where the system does not say.
+pub fn disk(dir: &std::path::Path) -> Option<Value> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends with a zero, and `s` is written whole where the call says that it went well.
+    let s = unsafe { (libc::statvfs(path.as_ptr(), s.as_mut_ptr()) == 0).then(|| s.assume_init()) }?;
+    let bytes = |blocks: u64| blocks.saturating_mul(s.f_frsize as u64);
+    #[allow(clippy::unnecessary_cast)]
+    let (free, all) = (bytes(s.f_bavail as u64), bytes(s.f_blocks as u64));
+    Some(json!({ "free_bytes": free, "total_bytes": all, "device": std::fs::metadata(dir).ok()?.dev() }))
+}
+
 #[derive(Default)]
 struct Seen {
     answered: Option<Instant>,
@@ -221,6 +235,7 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("flow_reserve_tokens", false, "The same of the pool's token, in its smallest unit", "/flow_reserve/tokens"),
     ("wal_records", false, "Records in the write-ahead log since it was last cut", "/wal_records"),
     ("wal_bytes", false, "Size of the write-ahead log", "/wal_bytes"),
+    ("disk_free_bytes", false, "What may still be written to the disk that the node's directory is on", "/disk/free_bytes"),
     ("next_seq", false, "Number of the batch that takes what is sent now", "/next_seq"),
     ("batches_unsettled", false, "Batches sequenced and not settled on L1", "/unsettled"),
     ("batch_standing_milliseconds", false, "How long the first unsettled batch has waited since one settled; absent when there is none", "/standing/for_ms"),

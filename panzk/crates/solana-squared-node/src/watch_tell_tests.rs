@@ -125,6 +125,47 @@ fn a_node_that_says_it_cannot_and_a_silent_solana_are_told() {
     has(&hears(&mut t, &mut w, 8 * MINUTE).unwrap(), &["whole again"]);
 }
 
+/// A disk that fills is told of days before it is full, once for all the nodes that are on it, and again when it nearly is; and that there is room again. It breaks nothing: whoever watches a rehearsal does
+/// not fail by the machine.
+#[test]
+fn a_disk_that_fills_is_told_in_time() {
+    const GB: u64 = 1 << 30;
+    let (mut w, mut t) = (a_watch(), teller("true", None));
+    let says = |w: &mut Watch, ms: u64, free: u64| {
+        for name in ["sequencer", "committee-0"] {
+            let status = serde_json::json!({ "role": "watchtower", "vault": { "seq": 4, "solvent": true }, "disk": { "free_bytes": free, "total_bytes": 900 * GB, "device": 7 } });
+            w.node(ms, ms, name, Answer::Says { ready: Some(true), why: String::new(), status });
+        }
+    };
+    // It loses 10 GB an hour: 240 a day.
+    let hour = 60 * MINUTE;
+    says(&mut w, 0, 890 * GB);
+    says(&mut w, hour / 2, 100 * GB);
+    assert_eq!(hears(&mut t, &mut w, hour / 2 + 6_000), None, "half an hour says nothing of a day");
+    let (mut w, mut told) = (a_watch(), vec![]);
+    for h in 0..90 {
+        let ms = h * hour;
+        says(&mut w, ms, (890 - 10 * h.min(88)) * GB);
+        if let Some(text) = hears(&mut t, &mut w, ms + 6_000) {
+            told.push((h, text));
+        }
+    }
+    // Four days of 240 GB are more than there is, so as soon as it is known; and the second time a day before the end.
+    assert_eq!(told.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 66], "{told:?}");
+    has(&told[0].1, &["The disk of sequencer will be full in a few days.", "880.0 GB of 900 GB are left", "loses 240.0 GB a day", "full in 3.7 days"]);
+    has(&told[1].1, &["The disk of sequencer is nearly full."]);
+    assert!(w.broken().is_empty());
+    says(&mut w, 200 * hour, 800 * GB);
+    says(&mut w, 201 * hour, 800 * GB);
+    all_answer(&mut w, 201 * hour, &["sequencer", "committee-0"]);
+    has(&hears(&mut t, &mut w, 202 * hour).unwrap(), &["whole again", "Over: The disk of sequencer"]);
+
+    // One that fills by nothing is short by its least.
+    let mut w = a_watch();
+    says(&mut w, 0, 19 * GB);
+    has(&hears(&mut teller("true", None), &mut w, 6_000).unwrap(), &["will be full in a few days", "How fast it fills is not known yet"]);
+}
+
 /// What a person says is done on purpose is no trouble any more, and what nothing mends is named beside what is whole.
 #[test]
 fn what_cannot_mend_is_said_and_does_not_hide_the_rest() {

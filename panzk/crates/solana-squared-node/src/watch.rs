@@ -238,6 +238,9 @@ enum Kind {
     NotReady,
     /// The watch does not hear from Solana, and so sees nothing late.
     Solana,
+    /// A disk that nodes write to will be full in days, or is nearly.
+    DiskShort,
+    DiskFull,
     Whole,
     Ended,
 }
@@ -248,6 +251,8 @@ impl fmt::Display for Kind {
             Kind::Broken(s) => s.fmt(f),
             Kind::NotReady => f.write_str("a node is not ready"),
             Kind::Solana => f.write_str("Solana is silent"),
+            Kind::DiskShort => f.write_str("a disk gets short"),
+            Kind::DiskFull => f.write_str("a disk is nearly full"),
             Kind::Whole => f.write_str("whole again"),
             Kind::Ended => f.write_str("the watch ended"),
         }
@@ -274,6 +279,8 @@ enum Until {
     Solvent(String),
     /// L1's slot goes on.
     Solana,
+    /// The disk of this name has room again.
+    Room(String),
 }
 
 impl Until {
@@ -299,6 +306,8 @@ impl Until {
             Until::Hears(n, _) => format!("{n} says that it is ready, and has not heard what Solana settled."),
             Until::Shows(n, _) => format!("{n} says that it is ready, and lacks batches that Solana settled."),
             Until::Solvent(_) => "The vault holds less than it owes.".into(),
+            Until::Room(d) if kind == Kind::DiskFull => format!("The disk of {d} is nearly full. A node that cannot write stops, and with it the network."),
+            Until::Room(d) => format!("The disk of {d} will be full in a few days."),
             Until::Solana => "Solana does not answer the watch, which sees nothing that is late meanwhile.".into(),
         }
     }
@@ -392,6 +401,13 @@ struct Node {
 const TROUBLES: usize = 1 << 10;
 /// So long a node may say that it is not ready, and Solana be silent, before a person is told.
 const PATIENT_MS: u64 = 300_000;
+/// A disk is short when it is full in this many days as it fills now, or has less than so many bytes; and nearly full by the second marks. It has room again a quarter above.
+const DISK_SHORT: (u64, u64) = (4, 20 << 30);
+const DISK_FULL: (u64, u64) = (1, 5 << 30);
+const DAY_MS: u64 = 86_400_000;
+/// How fast it fills is not known before an hour, and what it was is looked at so often.
+const DISK_LEAST_MS: u64 = 3_600_000;
+const DISK_EVERY_MS: u64 = 600_000;
 /// Batches of which it is remembered what was shown.
 const KEPT: usize = 1 << 16;
 
@@ -423,6 +439,8 @@ pub struct Watch {
     /// What is wrong now, and what was since somebody was told that all is well.
     troubles: Vec<Trouble>,
     next_trouble: u64,
+    /// What was left of each disk that nodes are on, as they say it, in the last day: the first node that said so, and when there were how many bytes.
+    disks: BTreeMap<(u64, u64), (String, VecDeque<(u64, u64)>)>,
     /// The last slot of L1's, and when it was first seen.
     heard: Option<(u64, u64)>,
     receipts: u64,
@@ -435,7 +453,7 @@ impl Watch {
         let nodes = plan.nodes.iter().map(|n| (n.0.clone(), Node::default())).collect();
         let mut w = Watch {
             plan, nodes, within: None, down: BTreeSet::new(), ended: false, expected: BTreeSet::new(), first: None, l1: None, looks: VecDeque::new(), batches: BTreeMap::new(), late: BTreeSet::new(),
-            makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), troubles: vec![], next_trouble: 0, heard: None, receipts: 0, entries: BTreeSet::new(), slowest: 0,
+            makes: None, settles: None, stood: None, broken: vec![], said: BTreeSet::new(), troubles: vec![], next_trouble: 0, disks: BTreeMap::new(), heard: None, receipts: 0, entries: BTreeSet::new(), slowest: 0,
         };
         w.works();
         w
@@ -736,6 +754,9 @@ impl Watch {
     /// What came of asking `name` at `asked` how it is, at `ms`.
     pub fn node(&mut self, asked: u64, ms: u64, name: &str, answer: Answer) {
         let up = self.is_up(name);
+        if let Answer::Says { status, .. } = &answer {
+            self.disk(ms, name, &status["disk"]);
+        }
         let (slot, can) = (self.l1.as_ref().map(|l| (l.slot, l.lease)), self.makes.is_some());
         // What L1 had settled by the look that is `back` milliseconds before the question.
         let had = |back: u64| asked.checked_sub(back).and_then(|t| self.looks.iter().rfind(|l| l.0 <= t)).map(|l| l.2);
@@ -836,6 +857,40 @@ impl Watch {
         }
         for (since, what, key, until, said) in all {
             self.breaks(ms, since, what, key, until, said);
+        }
+    }
+
+    /// `name` says that of `total` bytes of its disk `free` are left. Everything on the machine fills it, builds as well as the network, and the watch may be on another one: so it goes by what the nodes say.
+    fn disk(&mut self, ms: u64, name: &str, d: &Value) {
+        let Some((free, total)) = d["free_bytes"].as_u64().zip(d["total_bytes"].as_u64()) else { return };
+        let (first, was) = self.disks.entry((d["device"].as_u64().unwrap_or(0), total)).or_insert_with(|| (name.into(), VecDeque::new()));
+        // One node speaks for the others on its disk.
+        if first != name {
+            return;
+        }
+        let first = first.clone();
+        if was.back().is_none_or(|w| ms.saturating_sub(w.0) >= DISK_EVERY_MS) {
+            was.push_back((ms, free));
+        }
+        while was.get(1).is_some_and(|w| ms.saturating_sub(w.0) >= DAY_MS) {
+            was.pop_front();
+        }
+        let (then, had) = was[0];
+        let over = ms.saturating_sub(then);
+        let a_day = if over < DISK_LEAST_MS { 0 } else { (u128::from(had.saturating_sub(free)) * u128::from(DAY_MS) / u128::from(over)) as u64 };
+        let gb = |n: u64| n as f64 / f64::from(1 << 30);
+        let mut room = true;
+        for (kind, (days, least)) in [(Kind::DiskFull, DISK_FULL), (Kind::DiskShort, DISK_SHORT)] {
+            let mark = least.min(total / 4).max(a_day.saturating_mul(days));
+            room &= free > mark.saturating_add(mark / 4);
+            if free < mark {
+                let fills = if a_day == 0 { "How fast it fills is not known yet".to_string() } else { format!("It loses {:.1} GB a day as things are, and so is full in {:.1} days", gb(a_day), free as f64 / a_day as f64) };
+                let said = format!("{:.1} GB of {:.0} GB are left on the disk that {first}'s directory is on. {fills}. Stop what else writes there, and delete nothing in a node's wal directory", gb(free), gb(total));
+                self.trouble(ms, ms, kind, &first, Until::Room(first.clone()), &said);
+            }
+        }
+        if room {
+            self.mends(ms, |u| matches!(u, Until::Room(d) if *d == first));
         }
     }
 
