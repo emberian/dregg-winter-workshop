@@ -11,7 +11,6 @@ use dsig_solana_wire::claim_run::{Reader, Refused};
 use dsig_solana_wire::ledger_run::Crossing;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::evidence::{VkDesc, exits_of, handover_tx, tx_digest};
-use panzk_zkvm::solana_squared::fission::{Ask, Order};
 use panzk_zkvm::solana_squared::guarded_wallet::{Devices, Formula, Move, Policy, Request, Slot, State};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Keyset, check_signed};
@@ -88,9 +87,6 @@ fn the_browser_wallets_signatures_are_the_receivers() {
     let after = before.next(&policy, 100, &Move::Freeze).unwrap();
     let tx = tx_of(&root(1), &[], [root(2)].into_iter());
     of_devices("guarded_freeze", &step(tx, &after.commitment(), 0, &before.commitment(), &VkDesc::GuardedWallet(policy).digest(), 1, 100));
-
-    let order = Order { pool: solana_key(&[4; 32]), asset: 7, ask: Ask { sell: true, amount: 100, least: 90 }, fee: 1, until: 500 };
-    of_ed25519("order", &order.signed_digest(&inst, &root(2), 3));
 }
 
 /// The seed of the link `[6; 32]`'s one-time keys in the vault `[8; 32]` (`wallet-wasm/src/keys.rs` `in_vault`).

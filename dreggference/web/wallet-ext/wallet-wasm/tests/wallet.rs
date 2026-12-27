@@ -2052,7 +2052,6 @@ fn vectors_for_the_receiver() {
         vector(name, json!({ "handover": { "ledger": ledger, "scheme": "ed25519", "key": hex(&[&[2; 32][..], &[0; 18]].concat()), "nonce": "9", "next": next } }));
     }
     vector("guarded_freeze", guarded(&me, json!("freeze")));
-    vector("order", json!({ "order": { "pool": hex(&[&[4; 32][..], &[0; 18]].concat()), "asset": "7", "sell": true, "amount": "100", "least": "90", "fee": "1", "until": "500", "owner": hex(&[2; 32]), "nonce": "3" } }));
     // Of each one-time key that signed: what it signed, the key's root, and the signature's digest.
     let mine = one_time();
     let other = opens(6)["key"].clone();
@@ -2173,25 +2172,6 @@ fn an_order_of_the_hall_shows_what_it_costs_at_its_worst() {
     assert!(refused(with("slot", json!("15"))).contains("closed"));
     assert!(refused(with("limit", json!("256"))).contains("does not take") && refused(with("last", json!(3))).contains("does not take"));
     assert!(text_of(&review(&basket(true, 1, 1))).contains("Sells up to: 3 of Memory hour"));
-}
-
-#[test]
-fn limits_and_offers_say_their_price() {
-    me();
-    let order = |limit: Value| json!({ "order": { "pool": hex(&[&[0xd1u8; 32][..], &[0; 18]].concat()), "asset": "7777", "sell": false, "amount": "1000000000", "least": "220000000", "fee": "5000",
-        "until": "30", "owner": hex(&[4; 32]), "nonce": "1", "limit": limit } });
-    let plain = review(&order(Value::Null));
-    // Two lamports for a base unit: the root of it in Q64.64.
-    let root = review(&order(json!({ "root": "26087635650665564424" })));
-    assert!(text_of(&root).contains("Not over: 0.001999999 SOL for a million base units") || text_of(&root).contains("Not over: 0.002 SOL"), "{}", text_of(&root));
-    let price = review(&order(json!({ "price": "2000000" })));
-    assert!(text_of(&price).contains("Not over: 0.002 SOL for a million base units"), "{}", text_of(&price));
-    assert!(plain["shown"] != root["shown"] && root["shown"] != price["shown"] && plain["shown"] != price["shown"]);
-    assert!(!review(&order(json!({ "root": "007" })))["refused"].is_null());
-    let quote = |ask: bool, qty: &str| json!({ "quote": { "book": hex(&[2; 50]), "asset": "7777", "maker": "1", "slot": "0", "ask": ask, "price": "4444444", "qty": qty, "fee": "5000", "until": "30",
-        "owner": hex(&[4; 32]), "nonce": "1" } });
-    assert!(text_of(&review(&quote(false, "1500000"))).contains("Holds: 0.006666666 SOL"), "{}", text_of(&review(&quote(false, "1500000"))));
-    assert!(text_of(&review(&quote(true, "0"))).contains("is emptied"));
 }
 
 /// Four seats that orders are sealed to, three of which open them, and what a node tells a sender of them.

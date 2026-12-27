@@ -320,15 +320,6 @@ impl Deposit {
     }
 }
 
-/// The message for the ledger by which `lamports` of the wallet's Solana account there go to its address on L1, unsigned. `nonce` tells it from
-/// another like it.
-pub fn home(pins: &Pins, me: &Address, lamports: Num, nonce: Num) -> Result<Bytes, String> {
-    let name = pins.solana.ok_or("the pinned network runs no Solana messages")?.0;
-    let lifetime: Address = [&name[..24], &nonce.0.to_le_bytes()].concat().try_into().expect("32 bytes");
-    let data = [&[1][..], &lamports.0.to_le_bytes(), me].concat();
-    Ok(message(me, &lifetime, &[Instruction { program: BRIDGE, accounts: &[(*me, true, true)], data }]))
-}
-
 record! {
     #[derive(Clone, Copy, Debug)]
     pub told struct Paid {

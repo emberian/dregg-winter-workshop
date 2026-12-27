@@ -192,8 +192,6 @@ choice! {
         /// An unsigned L1 transaction, for [`Call::Review`]. The blob is the vault's data, or the batch's record.
         Deposit { pins: intent::Pins, deposit: node::Deposit, me: Option<Hex<32>> },
         Claim { pins: intent::Pins, claim: node::Claim, me: Option<Hex<32>> },
-        /// An unsigned message for the ledger that takes lamports of the wallet's Solana account there to L1.
-        Home { pins: intent::Pins, lamports: json::Num, nonce: json::Num, me: Option<Hex<32>> },
         /// What an account of the ledger is under that this wallet's Ed25519 key signs for.
         SignerKey { me: Option<Hex<32>> },
         /// What the wallet's account is under in the ledger of `vault`, whose proof checks the signatures: the root of its one-time keys.
@@ -327,7 +325,6 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Claimed { pins, of, seq, index } => out(of.is_claimed(&pins, seq.0, index, blob)?),
         Call::Deposit { pins, deposit, me } => out(deposit.transaction(&pins, &asker(me)?, blob)?),
         Call::Claim { pins, claim, me } => out(claim.transaction(&pins, &asker(me)?, blob)?),
-        Call::Home { pins, lamports, nonce, me } => out(node::home(&pins, &asker(me)?, lamports, nonce)?),
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
         Call::HoldsOneTime { vault, key, nonce } => with_keys(|k| out(k.one_time_now(&vault.0, &engine::step::short(&key.0), nonce.0).is_some())),
         Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),

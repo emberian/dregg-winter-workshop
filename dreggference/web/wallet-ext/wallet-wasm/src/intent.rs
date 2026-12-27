@@ -424,24 +424,6 @@ record! {
     }
 }
 
-record! {
-    /// An order to a public pool or an order book, good once, filled at its price or not at all.
-    #[derive(Clone, Debug)]
-    pub struct Order {
-        pool: H50,
-        asset: Num,
-        sell: bool,
-        amount: Num,
-        least: Num,
-        fee: Num,
-        until: Num,
-        owner: H32,
-        nonce: Num,
-        /// A price that it may not take the venue past. A constant-product pool takes none.
-        limit: Option<market::Limit>,
-    }
-}
-
 choice! {
     #[derive(Clone, Debug)]
     pub enum Request {
@@ -452,14 +434,11 @@ choice! {
         Handover(Handover),
         Gate(Box<GateLeg>),
         Guarded(Box<GuardedLeg>),
-        Order(Order),
-        Quote(market::Quote),
         Basket(Box<market::Basket>),
         ShieldedBasket(Box<market::NoteBasket>),
         SealedBasket(Box<SealedBasket>),
         SubmitSealedEnvelope(Box<Envelope>),
         Collect(Box<market::Collect>),
-        Gift(market::Gift),
         ClaimsSplit(Box<claims::Split>),
         ClaimsMerge(Box<claims::Merge>),
         ClaimsRedeem(Box<claims::Redeem>),
@@ -937,29 +916,6 @@ fn read_guarded(g: &GuardedLeg, pins: &Pins, me: &Account) -> Result<Read, Strin
     Ok(Read { title: title.into(), effects, signs: Signs::Digest { bytes: legal.digest(pins, &tx)?.into(), scheme: Scheme::MlDsa65 } })
 }
 
-fn read_order(o: &Order, pins: &Pins, me: &Account) -> Result<Read, String> {
-    let words = [o.asset.0, o.sell as u64, o.amount.0, o.least.0, o.fee.0, o.until.0, o.nonce.0].map(u64::to_le_bytes).concat();
-    let inst = pinned(pins.instance, "instance name")?;
-    let digest = digest50(b"solana-squared.pool-order/v1", &[&solana_key(&inst.0), &o.pool.0, &solana_key(&o.owner.0), &words]);
-    let digest = o.limit.as_ref().map_or(Ok(digest), |l| l.over(&digest))?;
-    let (give, want) = if o.sell { (o.asset.0, 0) } else { (0, o.asset.0) };
-    let mut effects = vec![
-        info("Account", account(&solana_key(&o.owner.0), &me.public_key.0)),
-        info("Pool", account(&o.pool.0, &me.public_key.0)),
-        effect(Level::Pay, "Gives", of_asset(give, o.amount.0)),
-        effect(Level::Receive, "For at least", of_asset(want, o.least.0)),
-        effect(Level::Pay, "Fee, filled or not", sol(o.fee.0)),
-        info("Good until", format!("slot {}, for the account's update {}", o.until.0, o.nonce.0)),
-    ];
-    if let Some(l) = &o.limit {
-        effects.insert(4, l.effect(o.sell)?);
-    }
-    if o.least.0 == 0 {
-        effects.push(danger("No limit", "the order takes any price"));
-    }
-    Ok(Read { title: "Swap with a public pool".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
-}
-
 fn of_plan(mut p: Plan) -> Read {
     Read { title: p.title.into(), effects: std::mem::take(&mut p.effects), signs: Signs::Spend(Box::new(p)) }
 }
@@ -1002,11 +958,6 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Handover(h) => read_handover(h, pins, me),
         Request::Gate(g) => read_gate(g, pins, me),
         Request::Guarded(g) => read_guarded(g, pins, me),
-        Request::Order(o) => read_order(o, pins, me),
-        Request::Quote(q) => {
-            let (title, effects, digest) = q.read(pins)?;
-            Ok(Read { title, effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
-        }
         Request::Basket(b) => {
             let (title, effects, digests) = b.read(pins, me)?;
             Ok(Read { title, effects, signs: Signs::Several(digests) })
@@ -1023,10 +974,6 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Collect(c) => {
             let (effects, digests) = c.read(pins, me)?;
             Ok(Read { title: "Take out what orders of the hall came to".into(), effects, signs: Signs::Several(digests) })
-        }
-        Request::Gift(g) => {
-            let (effects, digest) = g.read(pins, me)?;
-            Ok(Read { title: "Take test money".into(), effects, signs: Signs::Digest { bytes: digest.into(), scheme: Scheme::Ed25519 } })
         }
         Request::ClaimsSplit(x) => x.plan(pins, me, notes).map(of_claims),
         Request::ClaimsMerge(x) => x.plan(pins, me, notes).map(of_claims),
