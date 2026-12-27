@@ -466,10 +466,10 @@ export class Ledger {
 
   async overview(options?: { checkLinks?: LinkCheck }): Promise<Overview> {
     const { n, node, solana, address } = await this.#pinned();
-    const [s, account, l1] = await Promise.all([node.state(), failing(this.#own()),
-      // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
-      Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === CLEAN_VAULT_BYTES }))),
-        wait(2_500).then(() => ({ error: "Solana has not answered yet." }))])]);
+    // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
+    const l1Promise = Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === CLEAN_VAULT_BYTES }))),
+      wait(2_500).then(() => ({ error: "Solana has not answered yet." }))]);
+    const [s, account] = await Promise.all([node.state(), failing(this.#own())]);
     let batch: Overview["batch"];
     try { const c = this.#checked(n, s); batch = c && { seq: c.seq, postState: c.postState, signers: c.signers, soundnessBits: c.soundnessBits, bytes: s.light.length / 2 }; } catch (e) { batch = { error: said(e) }; }
     const good = !batch || !("error" in batch);
@@ -504,7 +504,10 @@ export class Ledger {
         await this.#note(a.id, { offer: a.offer, detail: a.detail });
       }
     }
-    const exits = await Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
+    const linksPromise = this.#links(activity, options?.checkLinks ?? SHOWN_LINKS);
+    const lettersPromise = failing(this.#letters(node)).then(l => "error" in l ? { names: [], letters: [] } : l);
+    const l1 = await l1Promise;
+    const exitsPromise = Promise.all(activity.filter(a => a.exit && a.seq).map(async (a): Promise<Exit> => {
       const settled = !("error" in l1) && BigInt(l1.settled) > BigInt(a.seq!);
       const claimed = a.exit!.claimed || (settled && await failing(l1.clean
         ? new CleanVault(this.wallet, n).claimed(BigInt(a.seq!), a.exit!.index)
@@ -513,11 +516,15 @@ export class Ledger {
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
       return { id: a.id, seq: a.seq!, to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
     }));
-    const mode = options?.checkLinks ?? SHOWN_LINKS;
+    const [exits, links, { names, letters }] = await Promise.all([exitsPromise, linksPromise, lettersPromise]);
+    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
+  }
+
+  async #links(activity: Entry[], mode: LinkCheck): Promise<Payment[]> {
     const wanted = Array.isArray(mode) ? new Set(mode) : undefined;
     const cap = typeof mode === "number" ? mode : SHOWN_LINKS;
     let checkedOpen = 0;
-    const links = (await Promise.all(activity.filter(a => a.link && a.status !== "working").map(async (a): Promise<Payment[]> => {
+    return (await Promise.all(activity.filter(a => a.link && a.status !== "working").map(async (a): Promise<Payment[]> => {
       const { seed, lamports, taken } = a.link!;
       if (taken) return [{ id: a.id, seed, lamports, taken: true, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
       if (a.status === "failed" && a.seq === undefined && mode !== "all" && !(wanted && wanted.has(a.id))) return [];
@@ -530,8 +537,11 @@ export class Ledger {
       if (now === 0n) await this.#note(a.id, { link: { seed, lamports, taken: true } });
       return [{ id: a.id, seed, lamports, taken: now === 0n, ...(a.name === undefined ? {} : { name: a.name, untold: a.status !== "done" }) }];
     }))).flat();
-    const { names, letters } = await failing(this.#letters(node)).then(l => "error" in l ? { names: [], letters: [] } : l);
-    return { names, letters, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
+  }
+
+  /** Check open payment links against the ledger without waiting for Solana's RPC. */
+  async checkLinks(mode: LinkCheck = SHOWN_LINKS): Promise<Payment[]> {
+    return this.#links(await this.activity(), mode);
   }
 
   /** Include cleared escrows even after their inputs are spent or their order has expired. */

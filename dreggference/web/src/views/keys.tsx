@@ -39,11 +39,11 @@ export function SignOut(p: { chain: Chain; session: Session }) {
   const [passkey] = createResource(() => session.me()?.address, () => session.ofPasskey());
   const needs = () => leaving() && !session.hasExtension() && !session.ofSolana() && !passkey();
   const [code] = createResource(needs, () => session.backup()), [elsewhere] = createResource(leaving, () => session.openElsewhere());
-  const [here] = createResource(leaving, () => session.refresh(true));
+  const [here] = createResource(leaving, () => session.refreshLinks());
   const leave = doing(async () => { await session.disconnect(); setLeaving(false); setSaved(false); });
   const unopened = () => session.view()?.links.filter(l => !l.taken) ?? [];
   const empties = doing(async () => {
-    await session.refresh(true);
+    await session.refreshLinks();
     for (const l of unopened()) await session.act(x => x.take(l.seed));
     await leave.start();
   });

@@ -620,7 +620,7 @@ function Request(p: { chain: Chain; session: Session; gate: Gate }) {
 function Waiting(p: { chain: Chain; session: Session }) {
   const [all, setAll] = createSignal(false);
   onCleanup(p.session.watchLinks(() => all() ? "all" : SHOWN_LINKS));
-  if (p.session.view()?.links.some(l => !l.taken)) void p.session.refresh(true);
+  if (p.session.view()?.links.some(l => !l.taken)) void p.session.refreshLinks();
   const exits = () => p.session.view()?.exits.filter(x => !x.claimed) ?? [], links = () => p.session.view()?.links.filter(l => !l.taken) ?? [], letters = () => p.session.view()?.letters ?? [];
   const shown = () => all() ? links() : links().slice(0, SHOWN_LINKS);
   return <Show when={exits().length + links().length + letters().length}><Panel title="In progress"><ul class="rows">
@@ -637,7 +637,7 @@ function Waiting(p: { chain: Chain; session: Session }) {
       return <li><strong>{sol(x.lamports)}</strong><div><Show when={x.name} fallback={<><span>Unclaimed link</span><small>Anyone with the link can claim it</small></>}>{n => <><span>{x.untold ? "Paid" : "Sent"} to @{n()}</span><small>{x.untold ? "They were not told, so they cannot take it yet" : "Not taken yet"}</small></>}</Show></div>
         <div class="actions"><Show when={!x.name}><CopyButton text={linkTo(p.chain, x.seed)} name="Copy the link" /></Show><Show when={x.untold}><Go of={tell} name="Tell them" busy="Telling them, a few seconds…" /></Show><Go of={back} name="Take it back" busy="Taking it back…" quiet /></div></li>;
     }}</Rows>
-  </ul><Show when={links().length > SHOWN_LINKS && !all()}><p class="fine"><button type="button" class="text" onClick={() => { setAll(true); void p.session.refresh(true); }}>Show all {some(links().length, "open link", "open links")}</button></p></Show></Panel></Show>;
+  </ul><Show when={links().length > SHOWN_LINKS && !all()}><p class="fine"><button type="button" class="text" onClick={() => { setAll(true); void p.session.refreshLinks(); }}>Show all {some(links().length, "open link", "open links")}</button></p></Show></Panel></Show>;
 }
 
 function Activity(p: { chain: Chain; session: Session }) {

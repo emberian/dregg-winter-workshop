@@ -2009,4 +2009,52 @@ test("takeName v2 global_handle pays directly from Solana² L2 balance via What:
   balance = "9000000";
   quoteLamports = "2000000";
   await assert.rejects(ledger.takeName("drift", { mode: "global_handle", evaluation }), /certified directory terms changed/);
+
+test("overview and checkLinks ask for open links without waiting for a slow Solana RPC", async () => {
+  const entries = Array.from({ length: 10 }, (_, i) => ({
+    id: `link-${i}`, at: 1000 - i, title: "Sent by link", status: "done", seq: String(i + 1), detail: "",
+    link: { seed: (i + 1).toString(16).padStart(64, "0"), lamports: "100000", taken: false },
+  }));
+  const { wallet, ledger } = played({ batches: 40 }, entries);
+  const claimedAddr = entries[7].link.seed;
+  const origCall = wallet.core.call;
+  wallet.core.call = r => {
+    if (r.link) return { address: r.link.seed };
+    if (r.verifyAccount?.account?.address === claimedAddr) {
+      return { mine: false, held: null, plain: false, nonce: "1", commitment: h(50), lamports: "0" };
+    }
+    return origCall(r);
+  };
+  const baseFetch = globalThis.fetch;
+  let solanaCalls = 0, solanaResolvedAt = 0, firstLinkAt = 0, linkCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const { pathname, port } = new URL(url);
+    if (port === "1") {
+      solanaCalls++;
+      await new Promise(r => setTimeout(r, 350));
+      solanaResolvedAt = performance.now();
+      return baseFetch(url, init);
+    }
+    if (pathname.startsWith("/light/account/") && !pathname.endsWith("/" + HERE)) {
+      if (!firstLinkAt) firstLinkAt = performance.now();
+      linkCalls++;
+    }
+    return baseFetch(url, init);
+  };
+  const ov = await ledger.overview({ checkLinks: "all" });
+  assert.equal(linkCalls, 10);
+  assert.ok(solanaCalls > 0 && solanaResolvedAt > 0, "Solana RPC ran during overview");
+  assert.ok(firstLinkAt > 0 && firstLinkAt < solanaResolvedAt,
+    `link checks started at ${firstLinkAt.toFixed(1)} ms, must precede slow Solana RPC at ${solanaResolvedAt.toFixed(1)} ms`);
+  assert.equal(ov.links.find(l => l.id === "link-7")?.taken, true);
+
+  // checkLinks checks every open link directly with zero Solana RPC calls.
+  solanaCalls = 0; linkCalls = 0;
+  const t0 = performance.now();
+  const checked = await ledger.checkLinks("all");
+  const elapsed = performance.now() - t0;
+  assert.equal(solanaCalls, 0, "checkLinks must not wait on or call Solana RPC");
+  assert.equal(linkCalls, 9, "already-taken link-7 is not queried again");
+  assert.equal(checked.find(l => l.id === "link-7")?.taken, true);
+  assert.ok(elapsed < 250, `checkLinks took ${elapsed.toFixed(1)} ms without waiting on Solana`);
 });

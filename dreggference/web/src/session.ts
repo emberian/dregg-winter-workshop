@@ -169,9 +169,9 @@ export function createSession(chain: Chain) {
     return wallet;
   }
   const [registering, setRegistering] = createSignal<string>();
-  let generation = 0, retry: ReturnType<typeof setTimeout> | undefined, waitTimer: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0, linksGeneration = 0, retry: ReturnType<typeof setTimeout> | undefined, waitTimer: ReturnType<typeof setTimeout> | undefined;
   function left() {
-    ++generation;
+    ++generation; ++linksGeneration;
     clearTimeout(retry); clearTimeout(looks); clearTimeout(waitTimer);
     retry = looks = waitTimer = undefined;
     names?.close(); names = undefined;
@@ -301,13 +301,20 @@ export function createSession(chain: Chain) {
         // A locked wallet would ask for its passphrase; one that is asked for ever would never lock.
         if (showing() && !keeper && !(await w.features["standard:connect"].connect({ silent: true })).accounts.length) return;
         if (!active()) return;
+        const linksBefore = linksGeneration;
         const now = await l.overview({ checkLinks: wantedLinks() });
         if (!active()) return;
         // Keep the last good reading only within this session.
         const had = view(), kept = <K extends "account" | "solana">(k: K) => bad(now[k]) !== undefined && had && bad(had[k]) === undefined ? had[k] : now[k];
+        let links = now.links;
+        if (had && linksGeneration !== linksBefore) {
+          const taken = new Set(had.links.filter(x => x.taken).map(x => x.id));
+          links = now.links.map(x => taken.has(x.id) ? { ...x, taken: true } : x);
+        }
         const there = good(now.account);
         if (there && since() === undefined) setSince(Number(there.seq));
-        setView({ ...now, account: kept("account"), solana: kept("solana") }); setTrouble(had && bad(now.account));
+        setView({ ...now, account: kept("account"), solana: kept("solana"), links }); setTrouble(had && bad(now.account));
+        if (linksGeneration !== linksBefore) void refreshLinks();
         if (bad(now.solana)) retry = setTimeout(() => { if (active()) void refresh(); }, 5_000);
         const nextWait = now.waiting.reduce<number | undefined>((soon, w) =>
           w.waitUntilMs !== undefined ? (soon === undefined ? w.waitUntilMs : Math.min(soon, w.waitUntilMs)) : soon, undefined);
@@ -318,6 +325,23 @@ export function createSession(chain: Chain) {
       } catch (e) { if (active()) setTrouble(said(e)); }
     })().finally(() => { if (reading === pending) reading = undefined; });
     return reading = pending;
+  }
+
+  /** Check open payment links against the ledger without waiting for Solana's RPC or an in-flight overview. */
+  async function refreshLinks(): Promise<void> {
+    const l = ledger, current = generation;
+    if (!l) return;
+    const active = () => current === generation && l === ledger;
+    const mode = wantedLinks();
+    if (mode === 0 || (Array.isArray(mode) && mode.length === 0)) return;
+    const seq = ++linksGeneration;
+    try {
+      const links = await l.checkLinks(mode);
+      if (!active() || seq !== linksGeneration) return;
+      const had = view();
+      if (!had) { await refresh(); return; }
+      setView({ ...had, links });
+    } catch (e) { if (active()) setTrouble(said(e)); }
   }
 
   /** Have Solana pay what is due, where nobody else has. A network's faucet pays out what settles (`Faucet::pays_out`); when that has not for a while, the wallet
@@ -482,6 +506,7 @@ export function createSession(chain: Chain) {
     ofPasskey: async () => (await keeper?.ofPasskey())?.makes === true,
     registering, openAccount, credentials, asset, crossing, payment, payIn, me, view, trouble, elsewhere, showing, opening, connect, resume, start, solana,
     refresh: (force?: boolean) => force === true ? again() : refresh(),
+    refreshLinks,
     watchLinks(read: () => LinkCheck): () => void {
       linkWatchers.add(read);
       return () => { linkWatchers.delete(read); };
