@@ -744,6 +744,65 @@ times more, at a higher target (`Classical128` against `Everyday80`). `UniformPl
 copies the table into committed order one word at a time (157 against 117 ms in the one loaded
 run): the slab should lay its table out in committed order and hand `pcs::commit` that.
 
+### 5.6 Direct prefix openings (opt-in)
+
+`PrefixBinPcs::new_direct_hiding` selects `prfpcs/2`. Six fully random rows occupy
+the top of the table. Stage 0 is a multilinear fold with weights `eq(r_row, u)`.
+The six weights share the nonzero high selector. Their remaining factors are
+`eq(r_row[..3])[2..8]`. Expressed in five limbs these give a **5 × 6** matrix.
+The same matrix acts on every coefficient. The affine fold of `ZKU1` has
+a second coefficient proportional to the evaluation coordinate and cannot use
+this test. Its verifier and coin checks are unchanged.
+
+The prefix mask tree commits the lane keys and two independent extension
+coefficients per row round. For round k the factor is `a + b (X + X²)`.
+Its endpoint sum is zero. A prefix product of earlier challenges scales both
+sent coefficients and the running claim sets the linear term. Equation 3 of
+`build_otp_slot_weights_and_targets` opens the matching linear combination of
+the committed coefficients with both the prefix and suffix products. The
+prover rejects zero row challenges and insufficient rank before returning a
+proof. Restart from a fresh commitment on refusal.
+
+The five-limb slab API pairs `commit_direct` and `open_direct` with
+`new_direct` and `finish_direct`. Its `ZKU2` bytes require explicit
+`direct_bytes` and `from_direct_bytes`. Select the backend in the enclosing
+protocol before drawing any coins. The logical layout uses the existing
+aligned bank and reserved block. Of the sixteen reserved rows, ten are
+fixed to zero and omitted from the first tree. The placement of public pieces
+and bank slots determines the last data row to encode. A separate tree still commits
+the blinders. Compare the **whole** proof, including that tree.
+
+The `zk_slab` word-system and wiring fixture, pinned to Qrom128 in a
+single-thread SIMD128 WebAssembly build on x64 V8 (Node 26.13), gave the
+following medians. Each size used one warmup then five alternating runs per
+mode with seeds 39 through 43. Time includes commitment, the coprocessor
+runs, opening and serialization. Bytes count the serialized opening alone.
+
+| Table bits | ZKU1 time | ZKU2 time | ZKU1 bytes | ZKU2 bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 2^20 | 312.6 ms | 92.2 ms | 102,080 | 131,072 |
+| 2^22 | 480.9 ms | 228.3 ms | 172,160 | 210,408 |
+
+The five-by-six check alone took 6.23 µs on the same architecture including
+point generation (median of seven groups of 4,000). A phone and a dense
+workload may give different results.
+
+A claim batch also shows its final bit evaluation. `batch_reachable` checks
+the binary images of a bank pad kernel and the one remaining direction of
+the six-row matrix. Both must reach 320 bits. It uses multiples of the
+opened columns' vanishing polynomial for both. The first check permits
+bank-row corrections, and the second restores the public evaluation
+without disturbing the folded polynomial. These checks are additional to
+the five-limb rank test.
+
+`Dsig.Crypto.UniformChar2MaskHvzk` proves the round identities and a
+fixed-coin split-tape coupling under its stated hypotheses.
+`ConstantFold.finiteRowsReach` gives the constant matrix correction on finite
+tables for any shared linear encoding, preserving all opened fibers. Connecting all
+the restricted tape coordinates, the batch checks and the exact byte
+verifier to that experiment remains open. Pinned verifiers and collaborative
+proofs continue to use their existing modes.
+
 ## 6. A zero-knowledge statement for what ships
 
 For a proof made of `run_hidden` coprocessors: (a) `HiddenAlgebra.view_shift`/`shift_shift` per

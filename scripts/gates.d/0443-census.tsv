@@ -2,7 +2,7 @@ census	dsig-slab	test:conservation_byte_identity	-	lean_conservation_k4_wprog_by
 census	dsig-slab	test:no_y_masks	-	controls:: scalar_only_replays_hidden_batch	light	-	-
 census	dsig-slab	test:slbc_codec_kat	-	loader_agrees_with_lean_on_the_codec_vectors pinned_sheetpan_receipt_descriptors_have_the_shape_lean_states	light	-	-
 census	dsig-slab	test:wfs_dual_rank	-	wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected wfs_dual_rank_lean_check_and_locate	light	-	-
-census	dsig-slab	test:zk_slab	-	a_second_run_on_one_segment_verifies_in_uniform_mode honest_proofs_verify_and_tampering_is_rejected profile_downgrade_is_rejected_by_verifier regression_commitments_swapped_after_the_challenges regression_pcs_opening_of_another_proof tiled_lanes_are_one_block_with_the_rows_of_every_slot	light	-	-
+census	dsig-slab	test:zk_slab	-	a_second_run_on_one_segment_verifies_in_uniform_mode direct_prefix_slab_binds_the_real_coprocessors_and_bank honest_proofs_verify_and_tampering_is_rejected profile_downgrade_is_rejected_by_verifier regression_commitments_swapped_after_the_challenges regression_pcs_opening_of_another_proof tiled_lanes_are_one_block_with_the_rows_of_every_slot	light	-	-
 census	dsig-slab	test:zk_twist	-	a_consistent_trace_verifies_in_zero_knowledge_and_forgeries_do_not umem_twist_zk_chains_two_turns_and_rejects_one_bit_suspend_resume_tamper	light	-	-
 census	dsig-solana-wire	lib	std	field:: ledger_name:: slab:: wire::	light	-	-
 census	dsig-twist	lib	-	kat:: protocol:: tests:: umem:: zk_tests::	light	-	-
@@ -13,3 +13,5 @@ census	dsig-vulkan	test:pow_elim_pointerlink_differential	-	gf64_panel_elim_matc
 census	dsig-vulkan	test:zoda_gpu_parity	-	zoda_gpu_commitment_and_proofs_match_cpu_across_shapes_and_rates zoda_gpu_refuses_what_the_cpu_refuses_and_bad_slices zoda_gpu_z_slices_match_cpu	light	DSIG_VULKAN_REQUIRE_GPU=1	--test-threads=1
 census	dsig-whir	lib	-	domain:: evm:: pair:: prover:: schedule:: verifier::	light	-	-
 census	dsig-whir	lib	-	merkle:: round0:: stack:: sumcheck::	light	-	-
+census	dsig-slab	lib	-	zk::direct::tests::both_binary_images_are_required_before_publishing	light	-	--exact
+census	dsig-slab	lib	row-lab	zk::tests::row_lab_pins_quarter_and_separates_the_first_challenge zk::tests::two_witnesses_one_whole_row_lab_proof_view zk::tests::two_keccak_witnesses_one_whole_row_lab_proof_view	light	-	--exact
