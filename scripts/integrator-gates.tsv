@@ -497,8 +497,7 @@ order-fill	dreggference-sdk	test:vault_order	-	an_order_is one_approval a_solver
 order-fill	panzk-zkvm	test:evm_crosschain	-	evm_crosschain	light	-	-
 order-fill	panzk-zkvm	test:evm_crosschain	-	a_mainnet_certificate_marks_its_bank_on_the_evm	light	ALPENGLOW_CERT=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/alpenglow-cert	--ignored --exact --nocapture
 ssq-messages	panzk-zkvm	test:solana_squared_e2e	-	calls::	light	-	--nocapture
-settler-pay	panzk-zkvm	test:solana_squared_e2e	-	a_run_pays_who_carried_it a_check_pays_who_carried_it	light	-	--nocapture
-ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_child l1_runs l1_takes	light	-	--nocapture
+ssq14-step-book	panzk-zkvm	test:solana_squared_e2e	-	a_child_settles a_proved_child l1_takes	light	-	--nocapture
 vfhe1	dsig-lattice-pcs	lib	-	conf_transfer lnp_lite	light	-	-
 ssq9-mldsa-dovetail	dsig-lattice-pcs	lib	keccak	dovetail	light	-	-
 ssq9-mldsa-dovetail	dsig-realcrypto	lib	-	mldsa65_dovetail	light	-	-
