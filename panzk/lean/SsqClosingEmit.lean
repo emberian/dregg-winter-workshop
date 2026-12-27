@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredClosing
+import PanZk.Zkvm.SovereignBook.Program
 import PanZk.Zkvm.SolanaSquaredStudioLeg
 import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
 import PanZk.Zkvm.WalletAuthorityBook
@@ -9,6 +10,7 @@ import PanZk.Zkvm.WalletAuthorityBook
 def main (args : List String) : IO Unit := do
   PanZk.Zkvm.SolanaSquared.Closing.main args
   if let [dir] := args then
+    PanZk.Zkvm.SolanaSquared.Fold.writeBook dir "solana_squared_agent" PanZk.Zkvm.SolanaSquared.Sovereign.Book.agentBook PanZk.Zkvm.SolanaSquared.Sovereign.Book.agentAbi
     PanZk.Zkvm.SolanaSquared.Fold.writeBook dir "wallet_authority_port" PanZk.Zkvm.WalletAuthorityBook.book PanZk.Zkvm.WalletAuthorityBook.abi
     PanZk.Zkvm.SolanaSquared.Fold.writeBook dir "solana_squared_orders" PanZk.Zkvm.SolanaSquared.Book.ordersBook PanZk.Zkvm.SolanaSquared.Book.ordersAbi
     for mint in [true, false] do

@@ -31,6 +31,10 @@ open PanZk.Bushel
 
 set_option autoImplicit false
 
+/-- The eight bytes of a word, and the fifty of a key. -/
+def w (n : Nat) : Bytes := le 8 n
+def key (k : BitVec 400) : Bytes := le 50 k.toNat
+
 def askDomain : Bytes := Wire.ascii "solana-squared.agent-call/v1"
 
 /-- What the context of a session for an agent's call is the hash of. -/

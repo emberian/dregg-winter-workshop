@@ -917,6 +917,8 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/wallet_authority_port.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_orders.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/wallet_authority_port.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_agent.digest
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_agent.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/studio_mint.digest
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/studio_mint.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/studio_move.digest

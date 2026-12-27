@@ -12,19 +12,20 @@ import PanZk.Zkvm.SovereignSpend
 The agent is a `VkAccount` whose key is its `Terms`. No secret goes with it: a leg of the account is one `Move`, which every receiver makes itself (`step`), and no consent to another key is ever accepted
 (`keyless`). Its commitment is of an `Agent`: the mind, the memory, the letters that wait, its money and what it owes.
 
-**An episode** takes three blocks, and none of its steps asks who does it.
+**An episode** takes three slots, and none of its steps asks who does it.
 
 1. `mail`: a letter, with a fee for whoever runs the episode that answers it. The fee is never the agent's money.
 2. `cut`: the letters that wait become a `Cut`. What the episode may read and spend is in it: the letters, the budget, the places for payments, the epoch's meter. Whatever others do afterwards changes none of it.
-3. `crank`: from the second block after the cut, anybody makes the episode. Its seed is of the cut and of the draw of **the first** block after it (`Host.beacon (c.slot + 1)`). A rule that took any later
-   block would let whoever cranks pick one, and with it the outcome.
+3. `crank`: from the second slot after the cut, anybody makes the episode. Its seed is of the cut and of the draw of **the first** slot after it (`Host.beacon (c.slot + 1)`). A rule that took any later
+   slot would let whoever cranks pick one, and with it the outcome.
 
 `episode_output_unique`: so there is one outcome of a cut, whoever cranks, whenever, and whatever anybody did in between. Two keepers who race make the same one, and there is nothing to lease, to dispute or to
 slash.
 
-**A mind is one of two things** (`Mind`). A `reflex` is run by every receiver, and its episode can be made by anybody at any time (`crank_never_waits_for_anybody`). A `vk` is the key of a brain that no receiver
+**A mind is one of two things** (`Mind`). A `reflex` is run by every receiver, and its episode can be made by anybody once the draw is there (`crank_never_waits_for_anybody`). A `vk` is the key of a brain that no receiver
 runs: whoever cranks shows the words that it gave (`Shown`) and a proof that they are what the brain gives on this prompt and this seed. The proof is of a function (`Host.Thinks`), so the keeper who makes it has
-no choice either. If nobody proves the episode within `Terms.lapse` slots of the cut, anybody closes it (`Move.pass`): nothing is done, and the fee that waited goes to the treasury.
+no choice either. If nobody makes the episode within `Terms.lapse` slots of the cut, because its draw or its proof did not come, anybody closes it (`Move.pass`, `withheld_draw_never_blocks`): nothing is done, and the fee
+that waited goes to the treasury.
 
 **The mind is not trusted**, of either kind. What the acts of an episode may spend is checked act by act (`admitted`, `SpendOk`), after the thought and outside it. So `reserve_never_touched` and `epoch_cap` hold of every mind, a new one included, and a change of mind has nothing to prove about them. It is the agent's own act, and waits for
 `Terms.delay` slots in sight of everybody (`a_mind_is_its_own_choice`).
@@ -41,8 +42,9 @@ The keeper and service agree on a 32-byte context before the request. It binds t
 The service signs this context and the request and response roots of its own TLS session. The host checks that signature and a WitnessedCall proof over the same roots.
 `SovereignCall.readOrigin` models these two checks as parameters of the receiver. `SovereignCall.origin_pays_once` covers a second proof for the same context.
 
-**What is assumed.** `Host.beacon` is a function: the chain has one block after another. A producer knows whether it won a slot before others do, and may keep a block to itself, so whoever has a part of the stake can
-pass over some draws at the price of the block. That a receiver runs `step` is `FloorSound` for `agentFloor`, as for any key.
+**What is assumed.** `Host.beacon` is a function: a slot has one draw. The draws are of the agent's own terms (`SovereignReflex`, `Terms.Draws`, `draws_unique`): each root that the terms name is of a tree with a secret for
+every slot. They are fixed when the trees are made, so nobody grinds them. Whoever has the secrets under all roots knows every draw beforehand, and can choose letters and the slot of a cut by it. Whoever alone has those
+under one root can keep a slot's to itself after it has seen the others', and with it that one episode from being made: it is passed over then, and everybody sees which secret is missing. This costs it nothing else. That a receiver runs `step` is `FloorSound` for `agentFloor`, as for any key.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.Sovereign
@@ -104,6 +106,9 @@ structure Terms where
   soonVks : List Digest := []
   /-- What it pays for a cheaper brain, if it pays for one (`PanZk.ZkLean.AutonomousBountyLoop.Upgrades`). -/
   asks : Option BrainAsks := none
+  /-- The beacon of its episodes: the roots of trees that have a secret for each slot below `2 ^ depth` (`SovereignReflex`, `Opens`). -/
+  depth : Nat := 0
+  roots : List Digest := []
   deriving DecidableEq, Repr
 
 /-- Look up `(epochCap, reserve)` for asset `a` (`(0, 0)` when `a ≠ native` is unconfigured, refusing spends). -/
@@ -371,7 +376,7 @@ structure Prompt (M : Type) where
 
 /-- What is around an agent. -/
 structure Host (M : Type) where
-  /-- The draw of the block whose batch is the ledger's slot `t`. -/
+  /-- The draw of the ledger's slot `t`. -/
   beacon : Nat → Option Digest
   seed : Prompt M → Digest → Digest
   /-- A reflex on a prompt and its seed. -/
@@ -583,13 +588,19 @@ def Agent.due (s : Agent M) (slot : Nat) : Bool := (s.wakeAt.map fun w => decide
 /-- What of this epoch's cap is used at `slot`. -/
 def Agent.used (T : Terms) (s : Agent M) (slot : Nat) : Nat := if slot / T.epochSlots = s.epoch then s.spent else 0
 
+/-- Whether `slot` still has a beacon draw at `slot + 1` (`slot + 1 < 2 ^ T.depth` whenever a beacon depth is configured). -/
+def Terms.withinBeacon (T : Terms) (slot : Nat) : Prop := T.depth = 0 ∨ slot + 1 < 2 ^ T.depth
+
+instance (T : Terms) (slot : Nat) : Decidable (T.withinBeacon slot) :=
+  inferInstanceAs (Decidable (T.depth = 0 ∨ slot + 1 < 2 ^ T.depth))
+
 def Agent.cutOff (T : Terms) (s : Agent M) (slot : Nat) : Option (Agent M) :=
   let places := T.room - s.dues.length
   let aPlaces := T.room - s.assetDues.length
   let vaults := resetVaultEpoch (slot / T.epochSlots == s.epoch) s.assetVaults
   let aSpent := vaults.map fun v => (v.asset, v.spent)
   let aBudgets := vaults.map fun v => (v.asset, v.treasury)
-  if s.cut.isSome then none
+  if s.cut.isSome ∨ ¬ T.withinBeacon slot then none
   else if s.inbox ≠ [] then
     some { s with inbox := [], epoch := slot / T.epochSlots, spent := s.used T slot, assetVaults := vaults,
                   cut := some ⟨slot, s.inbox, s.due slot, fees s.inbox, s.treasury, places, aSpent, aBudgets, aPlaces⟩ }
@@ -598,11 +609,8 @@ def Agent.cutOff (T : Terms) (s : Agent M) (slot : Nat) : Option (Agent M) :=
                   cut := some ⟨slot, [], true, T.bounty, s.treasury - T.bounty, places, aSpent, aBudgets, aPlaces⟩ }
   else none
 
-/-- Whether an episode of the cut `c` can still be made: one that needs a proof, for `Terms.lapse` slots. -/
-def Agent.open_ (T : Terms) (s : Agent M) (c : Cut) (slot : Nat) : Bool :=
-  match s.mind with
-  | .reflex _ => true
-  | .vk _ => decide (slot ≤ c.slot + T.lapse)
+/-- Whether an episode of the cut `c` can still be made: for `Terms.lapse` slots, whatever the mind is. Whoever has the beacon's secrets may keep one to itself, and a brain may have nobody who runs it. -/
+def Agent.open_ (T : Terms) (_ : Agent M) (c : Cut) (slot : Nat) : Bool := decide (slot ≤ c.slot + T.lapse)
 
 /-- The agent after a cut whose episode nobody proved. -/
 def Agent.passed (s : Agent M) (c : Cut) : Agent M :=
@@ -613,7 +621,7 @@ def Terms.reply (T : Terms) (n : Nat) : Nat := min T.least n
 
 /-- **The agent's rule**, for a leg in the ledger's slot `slot`. -/
 def step (H : Host M) (T : Terms) (slot : Nat) (s : Agent M) : Move M → Option (Agent M)
-  | .mail l => if T.least ≤ l.fee ∧ l.words.length ≤ T.words ∧ s.inbox.length < T.room then some { s with inbox := s.inbox ++ [l] } else none
+  | .mail l => if T.least ≤ l.fee ∧ l.words.length ≤ T.words ∧ s.inbox.length < T.room ∧ T.withinBeacon slot then some { s with inbox := s.inbox ++ [l] } else none
   | .fund n => some { s with treasury := s.treasury + n }
   | .cut => s.cutOff T slot
   | .crank shown =>
@@ -1309,11 +1317,17 @@ theorem episode_output_unique {H : Host M} {T : Terms} {s u v t w : Agent M} {c 
   refine ⟨d, th, hd, ht, ht', rfl, rfl, ?_, ⟨_, rfl, by rw [p.1]; rfl⟩, by simp only [Move.gain, cu, cv]⟩
   simp only [Agent.finish, p.1, p.2.1, p.2.2.2.1, pu, pv, wu, wv, nu, nv]
 
-/-- **Nobody has to be waited for.** A cut of an agent with a reflex, whose next block is there, can be cranked by anybody from the block after that on, whatever the reflex is and the letters say. -/
+/-- **No keeper has to be waited for.** A cut of an agent with a reflex, whose draw is there, can be cranked by anybody from the second slot after it on, for `Terms.lapse` slots, whatever the reflex is and the letters say. -/
 theorem crank_never_waits_for_anybody {H : Host M} {T : Terms} {s : Agent M} {c : Cut} {b : Digest} {slot : Nat} {r : M} (mind : s.mind = .reflex r) (cut : s.cut = some c)
-    (beacon : H.beacon (c.slot + 1) = some b) (later : c.slot + 2 ≤ slot) :
+    (beacon : H.beacon (c.slot + 1) = some b) (later : c.slot + 2 ≤ slot) (intime : slot ≤ c.slot + T.lapse) :
     step H T slot s (.crank none) = some (s.finish T c (outcome T (s.asks c) (H.think r (s.asks c) (H.seed (s.asks c) b)))) := by
-  simp [step, cut, beacon, later, Agent.open_, Host.thought, Agent.asks, mind]
+  simp [step, cut, beacon, later, intime, Agent.open_, Host.thought, Agent.asks, mind]
+
+/-- **A draw that never comes stops no agent.** After `Terms.lapse` slots anybody passes over the cut, whatever the mind is: nothing is done, nobody is paid, and what was set aside for the keeper is the agent's. -/
+theorem withheld_draw_never_blocks {H : Host M} {T : Terms} {s : Agent M} {c : Cut} {slot : Nat} (cut : s.cut = some c) (late : c.slot + T.lapse < slot) :
+    step H T slot s .pass = some (s.passed c) ∧ ∀ x, step H T slot s (.crank x) = none := by
+  have no : ¬ slot ≤ c.slot + T.lapse := by omega
+  simp [step, cut, Agent.open_, no]
 
 /-- And one with a brain, by whoever has a proof, in time; and then by anybody without one. So a brain that nobody runs, or that fails on some letter, keeps no agent from its next letters. -/
 theorem brain_never_blocks {H : Host M} {T : Terms} {s : Agent M} {c : Cut} {b d : Digest} (mind : s.mind = .vk d) (cut : s.cut = some c) (beacon : H.beacon (c.slot + 1) = some b) :
@@ -1323,29 +1337,27 @@ theorem brain_never_blocks {H : Host M} {T : Terms} {s : Agent M} {c : Cut} {b d
   constructor
   · intro slot x h1 h2 h3
     have m : (s.asks c).mind = .vk d := mind
-    simp [step, cut, beacon, h1, h2, Agent.open_, mind, Host.thought, m, h3]
+    simp [step, cut, beacon, h1, h2, Agent.open_, Host.thought, m, h3]
   · intro slot h
-    simp [step, cut, Agent.open_, mind, h]
+    simp [step, cut, Agent.open_, h]
 
 /-- A cut is passed over only after the time in which its episode could be made, so no keeper who has a proof is passed by. Nothing is done by it, and nobody is paid. -/
 theorem pass_is_after_every_crank {H : Host M} {T : Terms} {s u v t w : Agent M} {c : Cut} {i j : Nat} {x : Option Shown} (cut : s.cut = some c) (a : Meanwhile H T s u) (b : Meanwhile H T s v)
     (hu : step H T i u (.crank x) = some t) (hv : step H T j v .pass = some w) : i < j ∧ w = v.passed c ∧ Move.pass.gain H T v = 0 := by
-  obtain ⟨cu, au, _⟩ := a.keeps cut
-  obtain ⟨cv, av, _⟩ := b.keeps cut
+  obtain ⟨cu, _⟩ := a.keeps cut
+  obtain ⟨cv, _⟩ := b.keeps cut
   obtain ⟨c', _, _, e, _, h1, _⟩ := crank_some hu
   obtain rfl := Option.some.inj (cu.symm.trans e)
   obtain ⟨c'', e', h2, rfl⟩ := pass_some hv
   obtain rfl := Option.some.inj (cv.symm.trans e')
-  have mu : u.mind = s.mind := congrArg Prompt.mind au
-  have mv : v.mind = s.mind := congrArg Prompt.mind av
   refine ⟨?_, rfl, rfl⟩
-  unfold Agent.open_ at h1 h2
-  rw [mu] at h1; rw [mv] at h2
-  cases m : s.mind <;> simp_all <;> omega
+  have h1 : i ≤ c.slot + T.lapse := of_decide_eq_true h1
+  have h2 : ¬ j ≤ c.slot + T.lapse := of_decide_eq_false h2
+  omega
 
-/-- And a letter that waits can always be cut off for an episode, unless one is under way. -/
-theorem letters_can_be_sealed {T : Terms} {s : Agent M} (slot : Nat) (free : s.cut = none) (some_ : s.inbox ≠ []) : (s.cutOff T slot).isSome := by
-  simp [Agent.cutOff, free, some_]
+/-- And a letter that waits can always be cut off for an episode, unless one is under way or the beacon has reached its last slot (after which no letter is taken and no cut is made, so treasury and waiting fees cannot leave through later episodes; creators must choose a beacon depth long enough for the agent's life). -/
+theorem letters_can_be_sealed {T : Terms} {s : Agent M} (slot : Nat) (free : s.cut = none) (wb : T.withinBeacon slot) (some_ : s.inbox ≠ []) : (s.cutOff T slot).isSome := by
+  simp [Agent.cutOff, free, wb, some_]
 
 /-- **An agent's mind is its own choice**: another one is put in only if an episode chose it, and no mind is chosen but by an episode's acts, `Terms.delay` slots after whose cut it can be put in at the earliest. -/
 theorem a_mind_is_its_own_choice {H : Host M} {T : Terms} {slot : Nat} {s t : Agent M} {m : Move M} (h : step H T slot s m = some t) :
@@ -2082,7 +2094,7 @@ theorem keyless {cfg : Config} {be : Backend P} {k : Key} {vk : Digest} (none_ :
   owed_eraseIdx owed_erase owes_some calls_duesOf crank_some pass_some collect_some fulfil_some Agent.finish_good Good.used
   Run.append step_reserve Meanwhile.keeps mem_or_eraseIdx owes_erase Run.over AllAllowed.run
   futamuraSoonGate_two_owners admitted_soons_whitelisted admits_soon_eq_gate admitted_fits Good.genesis step_good step_calls Run.good step_held mail_never_drains_treasury reserve_never_touched epoch_cap Host.OneThought.eq episode_output_unique
-  crank_never_waits_for_anybody brain_never_blocks pass_is_after_every_crank a_call_is_paid_on_a_receipt fulfil_iff
+  crank_never_waits_for_anybody withheld_draw_never_blocks brain_never_blocks pass_is_after_every_crank a_call_is_paid_on_a_receipt fulfil_iff
   fulfil_commutes_out_of_order a_call_is_paid_once receipt_pays_once letters_can_be_sealed a_mind_is_its_own_choice carriers_choose_nothing agent_over_batch agent_keeps keyless
 
 end PanZk.Zkvm.SolanaSquared.Sovereign

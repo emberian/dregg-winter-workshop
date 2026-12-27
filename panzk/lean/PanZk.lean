@@ -195,6 +195,7 @@ import PanZk.Zkvm.SovereignMind
 import PanZk.Zkvm.SovereignMindWeights
 import PanZk.Zkvm.SovereignQuote
 import PanZk.Zkvm.SovereignReflex
+import PanZk.Zkvm.SovereignBook.Sound
 import PanZk.Zkvm.SovereignSpend
 import PanZk.Zkvm.SemVmHiddenSettlement
 import PanZk.Zkvm.TransparentRuns
