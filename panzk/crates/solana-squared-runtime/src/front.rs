@@ -605,8 +605,7 @@ impl RelayLimits {
         let missing = || refuse(StatusCode::NOT_FOUND, "no such thing here");
         let mut admitted = Admitted { target: path.into(), _body: None, _seat: None };
         let what = if r.post {
-            // The legacy wallet's health probe is the only raw RPC method here.
-            if path != "/rpc" && !shows(path) && !takes(path) {
+            if !shows(path) && !takes(path) {
                 return Err(missing());
             }
             let bytes = r.body.len();
@@ -615,16 +614,9 @@ impl RelayLimits {
             }
             self.known.lock().unwrap_or_else(|e| e.into_inner()).open(who, bytes).map_err(busy)?;
             admitted._body = Some(Body { known: &self.known, who, bytes });
-            if path == "/rpc" {
-                if !matches!(serde_json::from_slice(&r.body), Ok(crate::wire::RpcRequest::Health)) {
-                    return Err(missing());
-                }
-                What::Look
-            } else {
-                let (what, seat) = checked_post(path, &r.body, &self.improving)?;
-                admitted._seat = seat;
-                what
-            }
+            let (what, seat) = checked_post(path, &r.body, &self.improving)?;
+            admitted._seat = seat;
+            what
         } else if !r.body.is_empty() {
             return Err(refuse(StatusCode::BAD_REQUEST, "a look has no body"));
         } else if path == "/ticket-keys" {

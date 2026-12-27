@@ -225,7 +225,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
             ("/network", None),
             ("/ticket-keys?seq=0&round=none", None),
             ("/quote", Some(&quote)),
-            ("/rpc", Some(&rpc_health)),
+            ("/chains", None),
             ("/submit", Some(&send)),
             ("/swap", Some(&swap)),
             ("/exit", Some(&exit)),
@@ -311,7 +311,7 @@ async fn a_wallet_asks_a_sequencer_through_two_relays() {
         // Fresh streams from this egress still share the front's limits.
         for (target, body, status) in [
             ("/metrics", None, 404),
-            ("/rpc", Some(json!({ "method": "get_desk_state" })), 404),
+            ("/rpc", Some(json!({ "method": "health" })), 404),
             ("/submit", Some(json!({ "kind": "agent_create", "brain": "01" })), 400),
             ("/submit", Some(json!({ "kind": "change_key", "then": { "kind": "agent_move", "what": { "brain": "01" } } })), 400),
             ("/improve", Some(json!({ "kind": "transfer_or_exit" })), 400),
