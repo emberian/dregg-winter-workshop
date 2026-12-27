@@ -7,6 +7,9 @@ use super::*;
 pub const MAKER: u8 = 17;
 pub const RANGE: u8 = 23;
 pub const BASKET: u8 = 24;
+pub const HOUSE: u8 = 25;
+pub const BOUNTY: u8 = 26;
+pub const CHANNEL: u8 = 27;
 pub const BOOK_BLOCKS: usize = 18;
 
 #[derive(Clone, Copy)]
@@ -21,6 +24,8 @@ pub struct Share {
 impl Share {
     pub fn id(&self, h: &impl Keccak256Oracle) -> Option<Digest> {
         match self.op {
+            HOUSE | BOUNTY => Some(super::account_id(h, &self.holding)),
+            CHANNEL => Some(h.keccak256_slices(&[b"SSQECHAN", bytes(&self.holding), &self.selector[..8]])),
             BASKET => Some(h.keccak256_slices(&[b"SSQEBASK", bytes(&self.holding), &self.selector])),
             RANGE => Some(h.keccak256_slices(&[b"SSQERANG", bytes(&self.holding), &self.selector[..8]])),
             MAKER => Some(h.keccak256_slices(&[b"SSQELOBS", bytes(&self.holding), &self.selector[..8]])),
@@ -70,4 +75,27 @@ pub fn basket_body(market: &Digest, roster: &[u8], state: &[u8], entry: &[u8], p
     data.extend(entry);
     data.extend(path.iter().rev().flatten());
     data
+}
+
+/// Exact key and commitment preimages, plus the owner's ledger opening.
+#[cfg(feature = "std")]
+pub fn house_body(signer: &[u8], programs: &[u8; 50], authors: &[u8], state: &[u8]) -> Vec<u8> {
+    [signer, programs, &(authors.len() as u32).to_le_bytes(), authors, state].concat()
+}
+
+#[cfg(feature = "std")]
+pub fn bounty_body(numbers: Dg, genesis: &[u8; 50], admits: &[u8; 50], ratchets: &[u8; 50]) -> Vec<u8> {
+    [&bytes(&numbers)[..], genesis, admits, ratchets].concat()
+}
+
+/// The payer need not know the word. Its claim uses the payee's share record.
+#[cfg(feature = "std")]
+pub fn channel_body(payer: &Digest, payee: &Digest, terms: Dg, root: &Digest, settled: u64, anchor: &Digest, last: Option<(u64, Digest)>) -> Vec<u8> {
+    let mut b = [&payer[..], payee, bytes(&terms), root, &settled.to_le_bytes()].concat();
+    b.extend(anchor);
+    if let Some((tick, word)) = last {
+        b.extend(tick.to_le_bytes());
+        b.extend(word);
+    }
+    b
 }

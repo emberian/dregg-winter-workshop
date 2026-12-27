@@ -3,6 +3,7 @@ import SolanaLift.Shown.EscapeBytes
 import SolanaLift.Shown.EscapeMaker
 import SolanaLift.Shown.EscapeRange
 import SolanaLift.Shown.EscapeBasket
+import SolanaLift.Shown.EscapeOwners
 import SolanaLift.Shown.EscapeRights
 import SolanaLift.Shown.EscapePartition
 
@@ -61,6 +62,7 @@ def handlers : List (Nat × Stm) := [(opClose, shut), (opOpen, open_), (opItems,
   (opMaker, maker),
   (RangeOut.op, RangeOut.take),
   (BasketOut.op, BasketOut.take),
+  (Owners.opHouse, Owners.house), (Owners.opBounty, Owners.bounty), (Owners.opChannel, Owners.channel),
   (opPartition, partition),
   (Rights.op, Rights.handler),
   (Consent.opOpen, consent), (Consent.opItems, Consent.items), (Consent.opClose, Consent.shut)]

@@ -34,7 +34,11 @@ impl<R: L1Rpc> VaultClient<R> {
         let count = at(&[item::COUNT_SEED, &self.vault_address, &head.state, dsig_solana_wire::claim_run::bytes(&share.holding)]);
         let pay = |source, brought: Vec<u8>| {
             let signer_key = AccountMeta::new_readonly(holder.pubkey(), true);
-            let accounts = vec![signer(payer), rw(receipt), ro(SYSTEM), ro(source), signer_key, rw(taken), rw(count)];
+            let mut accounts = vec![signer(payer), rw(receipt), ro(SYSTEM), ro(source), signer_key, rw(taken), rw(count)];
+            if share.op == item::public_share::CHANNEL && share.selector[0] == 1 {
+                let first = Share { selector: [0; 32], ..*share }.id(&HostKeccak256).unwrap();
+                accounts.push(ro(at(&[item::SHARE_SEED, &self.vault_address, &head.state, &first])));
+            }
             let data = share.data(salt, &self.vault_address, &head.state, head.consumed, &pins.to_bytes(), &brought);
             let mut keys = vec![payer];
             if holder.pubkey() != me {

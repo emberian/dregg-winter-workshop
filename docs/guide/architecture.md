@@ -114,7 +114,10 @@ Solana opens an address with the rent of an account or more. To take out less th
 | An order book slot | `solana-squared escape --address BOOK --share maker:0 --signer-key KEY --to RECIPIENT` with the manifest and payer. Slots are numbered 0 to 7. The current Ed25519 signer of the maker account takes the remaining bid escrow rounded up, or the lamports already earned on an ask. Tokens and fees stay in the vault. |
 | A concentrated range | Use `--share range:ID` on the pool with the range owner's `--signer-key` and `--to`. You get the lamports at the frozen price, fees and amounts owed. A closed range can still have a balance. Token amounts stay behind. |
 | A basket deposit | Use `--share basket:DEPOSIT` on the hall with the owner’s `--signer-key` and `--to`. DEPOSIT is the 64-digit hex id. Only resolved payouts and passed-over deposits can leave, and only in lamports. Waiting and partially funded deposits stay. |
-| An escrow, a channel, a payment that an agent owes | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
+| A house | Use `--share house:FILE` on the house with the owner's `--signer-key` and `--to`. Only the house's free native balance leaves; cells (including escrows) stay behind. |
+| A contract with a bounty | Use `--share bounty` on the contract with the owner's `--signer-key` and `--to` to take its remaining lamports. |
+| A payment channel | The payee finalizes the last PayWord tick first with `--share payee:FILE` (including tick 0 with `finalize: true` in `FILE`), then the payer reclaims the remainder with `--share payer:FILE`. |
+| An escrow inside a house, a payment that an agent owes | no way out of a frozen vault yet: take it back into an account of a key while batches settle |
 | What is in an account that a program made in the ledger | none is possible in general: only the program's code says who has what in it, and no program runs in a frozen vault |
 | The reserves of a public constant-product pool | none is possible: no record says whose they are |
 

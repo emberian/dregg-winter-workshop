@@ -19,7 +19,11 @@ fn issue(n: &mut Net, vault: Address, root: [u8; 32], share: Share, opening: &[u
     for (i, part) in opening.chunks(900).enumerate() {
         n.send(vec![], PROGRAM, a.clone(), item::buffer_data(salt, len, (i * 900) as u32, part), &[]).unwrap();
     }
-    let accounts = vec![signer(payer), rw(receipt), ro(SYSTEM), ro(buf), AccountMeta::new_readonly(who.pubkey(), true), rw(taken), rw(count)];
+    let mut accounts = vec![signer(payer), rw(receipt), ro(SYSTEM), ro(buf), AccountMeta::new_readonly(who.pubkey(), true), rw(taken), rw(count)];
+    if share.op == public::CHANNEL && share.selector[0] == 1 {
+        let first = Share { selector: [0; 32], ..share }.id(&H).unwrap();
+        accounts.push(ro(address(item::SHARE_SEED, &vault, &root, &first)));
+    }
     let result = n.send(vec![], PROGRAM, accounts, share.data(salt, vault.as_array(), &root, INBOX, &pins(), &item::buffered(len)), &[who]);
     n.send(vec![], PROGRAM, a, item::buffer_data(salt, 0, 0, &[]), &[]).unwrap();
     result.map(|units| {
@@ -233,4 +237,106 @@ fn resolved_and_passed_deposits_pay_the_native_part() {
         assert_eq!(issue(&mut n, vault, root, share, &body, &other_owner), Err(Some(1465)));
         leaves(&mut n, share, &body, other_root, &proof(&other[0], &leaf_up_path), &owner);
     }
+}
+
+#[test]
+fn house_only_pays_the_free_balance() {
+    let who = holder();
+    let owner = [71; 4];
+    let programs = [0x12; 50];
+    let key = short(digest50_framed(b"solana-squared.vk.house/v1", &[&programs, &wide(&owner), &[]]));
+    let mut cell = [0; 59];
+    cell[7] = 3;
+    cell[12] = HELD - 1_500_000;
+    let state = [le(&[1]), wide(&owner).to_vec(), le(&[1]), le(&cell), le(&[1, 0, 1_500_000, 0])].concat();
+    let cm = short(digest50_framed(b"solana-squared.house/v1", &[&state]));
+    let mut records = [keyed(key, 5, cm), [owner, vk("solana-squared.vk.signer/v1", &[]), [5, 2, 0, 0], ZERO, ZERO, ZERO]];
+    let mut n = Net::frozen(&records);
+    records[0][2][1] += 1;
+    let (other_root, other) = state_of(&records);
+    let proof = |o: &[Vec<u8>]| [o[0].clone(), public::house_body(&o[1], &programs, &[], &state)].concat();
+    let share = Share { op: public::HOUSE, holding: KEY, selector: [0; 32], to: TO.to_bytes(), amount: 1_500_000 };
+    let body = proof(&n.opened);
+    let (vault, root) = (n.vault, n.root);
+    assert_eq!(issue(&mut n, vault, root, Share { amount: HELD, ..share }, &body, &who), Err(Some(1413)));
+    assert_eq!(issue(&mut n, vault, root, share, &body, &Keypair::new_from_array([42; 32])), Err(Some(1416)));
+    leaves(&mut n, share, &body, other_root, &proof(&other), &who);
+}
+
+#[test]
+fn bounty_owner_has_the_remaining_balance() {
+    let who = holder();
+    let terms = [2, 10, 3, 4];
+    let body = public::bounty_body(terms, &[4; 50], &[5; 50], &[6; 50]);
+    let key = short(digest50_framed(b"solana-squared.vk.bounty/v1", &[who.pubkey().as_ref(), &le(&terms), &[4; 50], &[5; 50], &[6; 50]]));
+    let mut record = keyed(key, 6, [12; 4]);
+    let mut n = Net::frozen(&[record]);
+    record[2][1] += 1;
+    let (other_root, other) = state_of(&[record]);
+    let proof = |o: &[Vec<u8>]| [o[0].clone(), body.clone()].concat();
+    let share = Share { op: public::BOUNTY, holding: KEY, selector: [0; 32], to: TO.to_bytes(), amount: HELD };
+    let proof0 = proof(&n.opened);
+    let (vault, root) = (n.vault, n.root);
+    assert_eq!(issue(&mut n, vault, root, share, &proof0, &Keypair::new_from_array([42; 32])), Err(Some(1482)));
+    leaves(&mut n, share, &proof0, other_root, &proof(&other), &who);
+}
+
+#[test]
+fn payword_payee_decides_the_last_word_before_the_refund() {
+    let (a, b) = (holder(), Keypair::new_from_array([37; 32]));
+    let (payer, payee) = (a.pubkey().to_bytes(), b.pubkey().to_bytes());
+    let terms = [0, 1_000_000, 5, 99];
+    let tag_bytes = [&b"solana-squared.payword/v1"[..], &wide(&KEY), &payer, &payee, &le(&terms)].concat();
+    let mut tag = [0; 32];
+    dsig_field::keccak::turboshake256(&tag_bytes, 0x1f, &mut tag);
+    let word = [7; 4];
+    let anchor = *bytes(&compress(&compress(&word, &dg(&tag)), &dg(&tag)));
+    let pay = public::channel_body(&payer, &payee, terms, &anchor, 0, &anchor, Some((2, *bytes(&word))));
+    let key = short(digest50_framed(b"solana-squared.vk.payword/v1", &[&pay[..128]]));
+    let cm = short(digest50_framed(b"solana-squared.payword/v1", &[&pay[128..168]]));
+    let mut record = keyed(key, 5, cm);
+    let mut n = Net::frozen(&[record]);
+    record[2][1] += 1;
+    let (other_root, other) = state_of(&[record]);
+    let share = Share { op: public::CHANNEL, holding: KEY, selector: [0; 32], to: TO.to_bytes(), amount: 2_000_000 };
+    let back = Share { selector: *bytes(&[1, 0, 0, 0]), amount: 3_000_000, ..share };
+    let proof = |o: &[Vec<u8>], len| [o[0].clone(), pay[..len].to_vec()].concat();
+    let (vault, root) = (n.vault, n.root);
+    let (body, refund) = (proof(&n.opened, 208), proof(&n.opened, 168));
+    assert_eq!(issue(&mut n, vault, root, back, &refund, &a), Err(Some(1498)));
+    let mut wrong = body.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert_eq!(issue(&mut n, vault, root, share, &wrong, &b), Err(Some(1497)));
+    assert_eq!(issue(&mut n, vault, root, share, &body, &a), Err(Some(1495)));
+    leaves(&mut n, share, &body, other_root, &proof(&other, 208), &b);
+    assert_eq!(issue(&mut n, vault, root, back, &refund, &b), Err(Some(1495)));
+    leaves(&mut n, back, &refund, other_root, &proof(&other, 168), &a);
+    assert_eq!(n.lamports(&TO), HELD);
+}
+
+#[test]
+fn payword_zero_finalization_releases_full_balance_to_payer() {
+    let (a, b) = (holder(), Keypair::new_from_array([39; 32]));
+    let (payer, payee) = (a.pubkey().to_bytes(), b.pubkey().to_bytes());
+    let terms = [0, 1_000_000, 5, 99];
+    let tag_bytes = [&b"solana-squared.payword/v1"[..], &wide(&KEY), &payer, &payee, &le(&terms)].concat();
+    let mut tag = [0; 32];
+    dsig_field::keccak::turboshake256(&tag_bytes, 0x1f, &mut tag);
+    let anchor = [9; 4];
+    let pay = public::channel_body(&payer, &payee, terms, bytes(&anchor), 0, bytes(&anchor), Some((0, *bytes(&anchor))));
+    let key = short(digest50_framed(b"solana-squared.vk.payword/v1", &[&pay[..128]]));
+    let cm = short(digest50_framed(b"solana-squared.payword/v1", &[&pay[128..168]]));
+    let mut record = keyed(key, 5, cm);
+    let mut n = Net::frozen(&[record]);
+    record[2][1] += 1;
+    let (other_root, other) = state_of(&[record]);
+    let zero_share = Share { op: public::CHANNEL, holding: KEY, selector: [0; 32], to: TO.to_bytes(), amount: 0 };
+    let full_back = Share { selector: *bytes(&[1, 0, 0, 0]), amount: HELD, ..zero_share };
+    let proof = |o: &[Vec<u8>], len| [o[0].clone(), pay[..len].to_vec()].concat();
+    let (vault, root) = (n.vault, n.root);
+    let (body, refund) = (proof(&n.opened, 208), proof(&n.opened, 168));
+    assert_eq!(issue(&mut n, vault, root, full_back, &refund, &a), Err(Some(1498)));
+    leaves(&mut n, zero_share, &body, other_root, &proof(&other, 208), &b);
+    leaves(&mut n, full_back, &refund, other_root, &proof(&other, 168), &a);
+    assert_eq!(n.lamports(&TO), HELD);
 }

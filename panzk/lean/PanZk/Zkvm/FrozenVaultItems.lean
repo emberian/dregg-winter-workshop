@@ -2,6 +2,7 @@
 import PanZk.Zkvm.FrozenMaker
 import PanZk.Zkvm.FrozenRange
 import PanZk.Zkvm.FrozenBasket
+import PanZk.Zkvm.FrozenOwners
 import PanZk.Zkvm.ShieldedFlowFrozenExit
 import PanZk.Zkvm.FrozenPartition
 import PanZk.Zkvm.FrozenVenueRights
@@ -16,6 +17,7 @@ An account of the settled ledger is **one item, or a pot of items**, and its rec
 
 * the lamports at an address without data leave whole when the address signs (`Shows.itself`), or, where the address is of an account that nobody made, as that account would (`Shows.unmade`); under one id, for it is one account;
 * an account of a key leaves whole by its holder's signature (`Shows.whole`), or by a chain of updates of its circuit or of proofs under its key, of which the holder says which is the last (`Updates`, `Legs`);
+* a house pays its free native balance, a bounty its remaining lamports and a channel its final signed ticks and then the remainder (`Pays.house`, `Pays.bounty`, `Pays.channel`).
 * a basket deposit pays its recorded owner the native part after resolution or being passed over (`Pays.basket`, `FrozenBasket.covered`). Incomplete and waiting entries stay.
 * a concentrated range pays its owner the lamports of a full burn and collection, including fees (`Pays.range`, `FrozenRange.all_covered`). A position put aside still pays its uncollected debt.
 * a maker takes the lamports of one order book slot, by the current signer of the ring account (`Pays.maker`, `FrozenMaker.covered`). Fees and tokens stay behind.
@@ -35,7 +37,7 @@ exits were set aside. **Whoever has not been paid can be** (`whoever_was_not_pai
 **A part, and the rest.** An id is used once, so what the last step leaves in an account stays in the vault. It is the holder that says so: `a_step_is_not_the_last` has that the word signed for a step on the way is not that of a last one, so
 nobody can end the account of another with less than its holder asked for. Each step is an update that the treasury's circuit admits, or a leg that the account's floor allows (`every_leg_keeps_the_floor`).
 
-**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, a pool without recorded ownership, an agent, a contract, a token account or a program's account that was made in the ledger. Their lamports are among what every
+**Not everybody is paid.** There is no receipt out of a market without an identified holder, a venue without a priced native right, a pool without recorded ownership, an agent, a contract without a bounty, a token account or a program's account that was made in the ledger. Their lamports are among what every
 account "still has" in the theorem, and stay in the vault. A share needs `room`: whoever is in a ledger whose accounts have more than is held for it may come too late.
 
 What an accepted run of the program says is taken here as `Pays`; that the emitted program asks for all of it is read off its text and not proved.
@@ -212,6 +214,20 @@ inductive RightOwner (H : Comp) (Q : Asked) (N : Native M) (signed : Dg → Prop
 inductive Pays (H : Comp) (Q : Asked) (N : Native M) (vault : Dg) (signed : Dg → Prop) (onTime : Word → Prop) (holds : Dg → Prop) (Q' : NotesAsked) (d : Nat) (pots : List Pot) (root : Dg) : Item → Nat → Dg → Nat → Prop where
   | account (k x m a b c to : Dg) (n : Nat) (opens : Opens H Q root (slotOf k) [k, x, m, a, b, c]) (shows_ : Shows H Q N vault signed onTime [k, x, m, a, b, c] to n) (some_ : 0 < n) (fits : n ≤ lamportsOf [k, x, m, a, b, c]) :
       Pays H Q N vault signed onTime holds Q' d pots root (.account k) (slotOf k) to n
+  | house (i m fl pt pk a b c z to : Dg) (h : FrozenOwners.House) (place : Nat) (here : place = slotOf i)
+      (inst : Opens H Q root (slotOf i) [i, h.key, m, fl, h.cm, pt]) (keyed : Keyed m) (holder : holds h.key)
+      (owner : Opens H Q root (slotOf h.owner) [h.owner, N.vk (.signer (wide pk)), a, b, c, z]) (kind : Keyed a) (sig : signed pk) (some_ : 0 < h.native) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share i ⟨0#64, 2#64, 0#64, 0#64⟩) place to h.native
+  | bounty (i m fl cm pt to : Dg) (b : FrozenOwners.Bounty) (place : Nat) (here : place = slotOf i)
+      (inst : Opens H Q root (slotOf i) [i, b.key, m, fl, cm, pt]) (keyed : Keyed m) (holder : holds b.key) (sig : signed b.owner)
+      (some_ : 0 < lamportsOf [i, b.key, m, fl, cm, pt]) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share i ⟨0#64, 2#64, 0#64, 0#64⟩) place to (lamportsOf [i, b.key, m, fl, cm, pt])
+  | channel (i m fl pt payer payee to : Dg) (f : FrozenOwners.Final) (place port : Nat) (refund : Bool) (here : place = slotOf i)
+      (inst : Opens H Q root (slotOf i) [i, f.key, m, fl, f.cm, pt]) (keyed : Keyed m) (holder : holds f.key)
+      (held : port = lamportsOf [i, f.key, m, fl, f.cm, pt]) (valid : f.Valid i port)
+      (parties : f.terms.payer = FrozenAside.bytes payer ∧ f.terms.payee = FrozenAside.bytes payee)
+      (finalized : signed payee) (back : refund = true → signed payer) :
+      Pays H Q N vault signed onTime holds Q' d pots root (.share i ⟨lastWord refund, 3#64, 0#64, 0#64⟩) place to (if refund then port - f.due else f.due)
   | basket (i m fl pt to market id : Dg) (roster waiting : List UInt8) (leaf : FrozenBasket.Leaf) (path : List Dg) (place : Nat)
       (here : place = slotOf i)
       (inst : Opens H Q root (slotOf i) [i, FrozenBasket.key market roster, m, fl, FrozenBasket.commitment waiting id leaf path, pt])
@@ -496,6 +512,12 @@ theorem left_is_fine (nb : ¬ Broken H Q) {s : L2State} (good : GoodLedger s.acc
       · obtain ⟨m', fl, pt, r', keyed, -⟩ := keyed_vk e.1 w
         exact (apart _ hw).shows keyed (by rw [← r', ← ew, q]; exact shows_)
       · rw [← q, lamportsOf_enc (good.accounts e he)] at fits; exact fits
+    | house _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ _ =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
+    | bounty _ _ _ _ _ _ _ _ here inst keyed holder _ _ =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
+    | channel _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ _ _ =>
+      exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | basket _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ =>
       exact .inl (f.share nb good within asked r hp here inst keyed holder (fun _ => rfl) (room trivial))
     | range _ _ _ _ _ _ _ _ _ _ _ _ here inst keyed holder _ _ _ =>
