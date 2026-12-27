@@ -463,7 +463,7 @@ export function createSession(chain: Chain) {
     /** Whether the account's address may be given out, and about how many seconds are left if not. */
     addressReady: (): { done: boolean; seconds: number } => !ADDRESS_AFTER_SETTLEMENT ? { done: true, seconds: 0 } : since() === undefined ? { done: false, seconds: 0 } : chain.settles(since()!),
     /** The address of the wallet's account here, in hex. */
-    accountKey: () => mine().here(), dealsAt: () => mine().dealsAt(),
+    accountKey: () => mine().here(),
     /** Whether this browser has the only key of the wallet, and its holder has not said that they have its recovery code. */
     unsaved: () => { const m = me(); return m !== undefined && keeper !== undefined && !passkeyed() && signedFor() === undefined && saved() !== m.address; },
     codeSaved: () => { const m = me()?.address; if (m) { localStorage.setItem(SAVED, m); setSaved(m); } },

@@ -74,7 +74,7 @@ export function Ranges(p: { chain: Chain; session: Session; of: Markets; ready: 
               <>Estimated deposit <b>{both(quote()!.takes)}</b>. The pool returns unused funds when you withdraw.{quote()!.in ? "" : " The price is outside this range, so it earns no fees yet."}</>}
         </p>
         <p class="fine">Price changes affect your mix of tokens. Even with fees, you may receive less than if you held both tokens.</p>
-        <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={add} name="Add liquidity" busy="Waiting for the batch…" disabled={!quote()?.liquidity} /></Show>
+        <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={add} name="Add liquidity" busy="Waiting for the batch…" disabled={!quote()?.liquidity} /></Show>
       </div>
     </Panel>
     </Show>

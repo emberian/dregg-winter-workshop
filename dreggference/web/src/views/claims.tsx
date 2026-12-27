@@ -225,7 +225,7 @@ function One(p: { closed: boolean; chain: Chain; session: Session; of: ClaimMark
           <Choice name="Pay from" of={[["open", "Your account"], ["note", "A private note"]]} value={from()} set={setFrom} />
           <p class="fine">{from() === "note" ? "Everybody sees that sets were made, and neither who paid nor who has the legs." : "Everybody sees that your account paid for sets, and not who has the legs."} The proof is made on this device.</p>
           <Show when={many()}>{n => <p class="quote">Total <b>{sol(n() * BigInt(m().of.q))}</b> plus a 0.000005 SOL fee.</p>}</Show>
-          <Show when={p.ready || (from() === "note" && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={make} name={short() ? "Not enough SOL" : "Make sets"} busy="Proving on this device…" disabled={short()} /></Show>
+          <Show when={p.ready || (from() === "note" && p.session.me())} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={make} name={short() ? "Not enough SOL" : "Make sets"} busy="Proving on this device…" disabled={short()} /></Show>
         </div>
       </Panel></Show>
       <Panel title="Your claims" note="Only this wallet can read whose they are, until you redeem one.">
@@ -316,7 +316,7 @@ function Trade(p: { chain: Chain; session: Session; of: ClaimMarket; ready: bool
           <Show when={!sell() && at()! > 100n}> A whole set costs less than your limit and includes every leg.</Show>
         </p></Show>
         <p class="fine">Your order and wallet key are public. {sell() ? "The notes you sell stay private." : note() ? "Others cannot see which note paid." : "Who holds the resulting notes stays private."}</p>
-        <Show when={p.ready || (noted() && me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name="Place the order" disabled={!many() || !at()} busy={sell() || note() ? "Proving on this device…" : "Placing your order…"} /></Show>
+        <Show when={p.ready || (noted() && me())} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={place} name="Place the order" disabled={!many() || !at()} busy={sell() || note() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
     </Show>
     <Show when={hall().waiting.length}><h3>Waiting</h3><ul class="log"><For each={hall().waiting}>{w => <li><strong>{order(w)}</strong><span>{w.owner === me() ? "yours, " : ""}{p.over ? `goes back from slot ${w.late}` : `batch ${w.batch}`}</span></li>}</For></ul></Show>

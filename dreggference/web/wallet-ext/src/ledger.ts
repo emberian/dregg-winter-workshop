@@ -1523,22 +1523,6 @@ export class Ledger {
     }
   }
 
-  /** Test money of the network's house into the public account, which is opened first when there is none. */
-  async gift(): Promise<Entry> {
-    const there = await this.#account((await this.#pinned()).here);
-    if (!there || there.nonce === null) await this.open();
-    return this.#do("Test money", async () => {
-      const { node, n, me } = await this.#pinned(), { slot } = await node.state();
-      const got = await this.#venue<{ lamports: string; tokens: string }>(node, async () => {
-        const a = await this.#mine(), m = await this.#markets(node), next = await node.next();
-        const s = await this.wallet.approve({ gift: { house: m.house, asset: m.asset, lamports: m.gives.lamports, tokens: m.gives.tokens, nonce: a.nonce, slot: next.slot } });
-        return { act: "fund", signer_pubkey_hex: me, signature_hex: s.signature };
-      }, async () => (await this.#mine()).nonce);
-      const { seq } = await this.#at(node, n, slot), { asset } = await this.#markets(node);
-      return { seq, moved: got.lamports, detail: `${got.lamports} lamports and ${got.tokens} units of asset ${asset}. They are worth nothing.` };
-    });
-  }
-
   /** An order to the pool with concentrated liquidity, or to the order book at `book`, filled whole or not at all. `limit` is a price of that venue. */
   trade(book: string | null, sell: boolean, amount: bigint, least: bigint, limit?: bigint): Promise<Entry> {
     return this.#do(book === null ? "Order to the pool" : "Order to a book", async () => {

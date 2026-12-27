@@ -271,7 +271,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
   const mine = () => account()?.owner === session.me()?.address && !session.elsewhere() ? account()?.address : undefined;
   const identify = async () => {
     const owner = session.me()?.address;
-    if (owner) setAccount({ owner, address: await session.dealsAt() });
+    if (owner) setAccount({ owner, address: await session.accountKey() });
   };
   const check = doing(identify);
   /** The visitor's own account, opened and with something in it. */
@@ -281,8 +281,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
     if (!session.view()?.account) await session.act(l => l.open());
     await identify();
     const has = () => { const v = session.view()?.account; return v && !("error" in v) ? BigInt(v.lamports) : 0n; };
-    // Where notes hold the money, the account that deals with agents is made out of the public one.
-    if (has() < (needs || (chain.runs().notes ? 1_000_000n : 0n))) await session.act(l => chain.runs().markets ? l.gift() : l.faucet());
+    if (has() < needs) await session.act(l => l.faucet());
   };
   const send = doing(async () => {
     const why = invalid();

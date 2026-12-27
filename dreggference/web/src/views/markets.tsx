@@ -91,9 +91,6 @@ export function Markets(p: {
       try { return { owner, list: await session.ledger().goods() }; } catch { return { owner, list: undefined }; }
     });
   const holdings = () => goods.latest?.owner === wallet() ? goods.latest?.list ?? [] : [];
-  const funded = () => { const owner = here(); return !!owner && m()?.gives.to.includes(owner); };
-  const hasGift = (x: All) => BigInt(x.gives.lamports) > 0n || BigInt(x.gives.tokens) > 0n;
-  const gift = doing(async () => { if (!session.me()) await session.start("new"); const said = await session.act(l => l.gift()); void refetch(); return said; });
   return <>
     <Show when={bad(result())}>{error => <p class="banner" role="alert">
       Could not load markets. {error()}{" "}
@@ -111,14 +108,9 @@ export function Markets(p: {
         <Show when={refreshing()}><p role="status">{bad(result()) ? "Showing the last market snapshot." : "Updating markets."} Orders are paused.</p></Show>
         <div inert={refreshing()}>
         <Show when={kind !== "new"}><section class="market-account" aria-label="Your account">
-          <Show when={ready()} fallback={
-            <Show when={hasGift(x())} fallback={<p>Open and fund your account to trade here. <a href="#/you">Open your account</a></p>}>
-              <p>Trade with {sol(x().gives.lamports)} and {token(x().gives.tokens)} in test funds. <Show when={!session.me()}>This opens a wallet in your browser.</Show></p>
-            </Show>
-          }>
+          <Show when={ready()} fallback={<p>Open and fund your account to trade here. <a href="#/you">Open your account</a></p>}>
             {a => <div class="purse"><Facts of={[["SOL", sol(a().lamports)], [TOKEN, a().asset === x().asset ? token(a().tokens) : token(0n)], ...holdings().filter(g => g.amount !== "0").map(g => [g.name, count(BigInt(g.amount))] as [string, string])]} /></div>}
           </Show>
-          <Show when={hasGift(x()) && !funded() && !key.loading && !session.elsewhere()}><Go of={gift} name="Get test money" busy="Getting test funds…" quiet /></Show>
           <WayOut session={session} into="trade" />
         </section></Show>
         <Show when={closed(x())}><p class="notice" role="status">This network settles by proofs, and they don’t cover this market yet. You can look at it, but you can’t trade in it. <a href="#/markets/notes">Trade where you can</a></p></Show>
@@ -298,7 +290,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; closed: boolean;
             : <>The hall holds up to <b>{sol(many()! * levels()! * level())}</b>. Collect your goods and change after clearing.</>}
           {closed() ? " Sealing costs an additional fee." : sell() ? "" : " The network fee is 0.000005 SOL."}
         </p></Show>
-        <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty">Get test money first.</p>}><Go of={place} name={shut() ? "Place slot-encrypted order" : "Place public order"} disabled={!many() || !levels() || unavailable()} busy={closed() ? "Waiting for the batch to close…" : pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
+        <Show when={p.ready || (pays() && p.session.me())} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={place} name={shut() ? "Place slot-encrypted order" : "Place public order"} disabled={!many() || !levels() || unavailable()} busy={closed() ? "Waiting for the batch to close…" : pays() ? "Proving on this device…" : "Placing your order…"} /></Show>
       </div>
     </Panel></Show>
     <div class="stack">
@@ -426,7 +418,6 @@ function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean;
 /** An order that is filled whole or not at all, estimated locally. */
 function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; book: string | null; mid: bigint; feeParts: string; offer?: All["books"][number]["slots"][number] | undefined }) {
   const takersOnly = () => p.book === null ? p.all.clmm.takersOnly === true : p.all.books.find(b => b.address === p.book)?.takersOnly === true;
-  const hasGift = () => BigInt(p.all.gives.lamports) > 0n || BigInt(p.all.gives.tokens) > 0n;
   const [sell, setSell] = createSignal(p.offer ? !p.offer.ask : false);
   const [amount, setAmount] = createSignal("1"), [slack, setSlack] = createSignal("0.5");
   // Where proofs settle, an order to somebody's own book is signed with a price: the visitor's, or else the last price that the shown quote goes to.
@@ -519,7 +510,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
       ["Network fee", "0.000005 SOL"]]} />
     <Show when={setting()}><div class="slack"><Choice name="Accept at most this much less" of={[["0.1", "0.1%"], ["0.5", "0.5%"], ["1", "1%"], ["3", "3%"]]} value={slack()} set={setSlack} /><Field name="Accept at most this much less" unit="%" value={slack()} set={setSlack} numeric />
       <Show when={!takersOnly()}><Field name={sell() ? "Do not take the price under (optional)" : "Do not take the price over (optional)"} unit={`SOL/${TOKEN}`} value={limit()} set={setLimit} numeric help={`Reference price ${decimal(p.mid, 9)} SOL/${TOKEN}`} /></Show></div></Show>
-    <Show when={p.ready} fallback={<p class="empty">{hasGift() ? "Get test money first." : <><a href="#/you">Open your account</a> first.</>}</p>}><Go of={go} disabled={!least()} name="Place the order" busy="Waiting for the batch…" /></Show>
+    <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={go} disabled={!least()} name="Place the order" busy="Waiting for the batch…" /></Show>
     <p class="fine">The order must fill in full. You pay the network fee even if it does not fill.</p>
   </div>;
 }
@@ -582,7 +573,7 @@ function Rest(p: { session: Session; ready: boolean; own: All["books"][number] |
     <Choice name="Side" of={[["ask", "Sell " + TOKEN], ["bid", "Buy " + TOKEN]]} value={ask() ? "ask" : "bid"} set={v => setAsk(v === "ask")} />
     <div class="pair"><Field name="Amount" unit={TOKEN} value={qty()} set={setQty} numeric /><Field name="Price" unit={`SOL/${TOKEN}`} value={price()} set={setPrice} numeric /></div>
     <Show when={holds()}>{h => <p class="fine">The book holds {h()} until the offer fills or you withdraw it. If this network stops for good before then, nothing takes it out yet.</p>}</Show>
-    <Show when={p.ready} fallback={<p class="empty">Get test money first.</p>}><Go of={go} name="Leave the offer" disabled={!holds()} busy="Waiting for the batch…" /></Show>
+    <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={go} name="Leave the offer" disabled={!holds()} busy="Waiting for the batch…" /></Show>
     <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i); return <li>
       <strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {sol(s.price)}</strong>
       <Show when={s.qty !== "0"}>
