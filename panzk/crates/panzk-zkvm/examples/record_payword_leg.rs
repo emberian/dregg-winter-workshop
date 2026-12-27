@@ -13,8 +13,9 @@ fn main() {
     let sem_vm = PathBuf::from(args.next().expect("usage: record_payword_leg <sem_vm-dir>"));
     let book_path = sem_vm.join("pool5_payword_leg.semstate");
     let verifier_dir = sem_vm.join("verifier");
-    let prog = load_payword_leg_from_path(&book_path).expect("load pool5_payword_leg.semstate");
-    let files = payword_leg_shape_files(&prog, &verifier_dir).expect("record payword_leg shape");
+    // A proof keeps its book for as long as the program runs.
+    let prog = Box::leak(Box::new(load_payword_leg_from_path(&book_path).expect("load pool5_payword_leg.semstate")));
+    let files = payword_leg_shape_files(prog, &verifier_dir).expect("record payword_leg shape");
     let out = verifier_dir.join("payword_leg");
     std::fs::create_dir_all(&out).expect("create payword_leg dir");
     for (name, body) in files {

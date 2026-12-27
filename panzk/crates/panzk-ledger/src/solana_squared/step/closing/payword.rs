@@ -31,7 +31,7 @@ use crate::solana_squared::shielded_payword::{
 };
 use crate::solana_squared::shielded_spend::{Proven, Spend, spend_circuit};
 use crate::solana_squared::step::{
-    FUEL, LIMIT, Moves, Root, StepError, ZERO, chain, short,
+    FUEL, LIMIT, Moves, Root, StepError, chain, short,
     last_wire::{LastOpening, LastWireProof, hiding},
     tx_of,
 };
@@ -388,7 +388,7 @@ impl PayWordLegCandidate {
         }
     }
 
-    pub fn prove(&self, prog: &SemVmProgram, entropy: [u8; 32]) -> Result<LastWireProof, StepError> {
+    pub fn prove(&self, prog: &'static SemVmProgram, entropy: [u8; 32]) -> Result<LastWireProof, StepError> {
         let exec = self.execute(prog)?;
         let room = Self::room();
         if !SemTileCounts::of(&exec).fits(&room) {
@@ -399,7 +399,7 @@ impl PayWordLegCandidate {
 
     pub fn proven_leg(
         &self,
-        prog: &SemVmProgram,
+        prog: &'static SemVmProgram,
         leg_desc: Descriptor,
         entropy: [u8; 32],
     ) -> Result<ProvenLeg, StepError> {
@@ -413,7 +413,7 @@ impl PayWordLegCandidate {
 /// (consuming `pool5/verifier.desc` and `payword/verifier.desc`) so `panzk-verifier-emit` can emit
 /// `verifier/payword_leg/verifier.desc`.
 pub fn payword_leg_shape_files(
-    prog: &SemVmProgram,
+    prog: &'static SemVmProgram,
     verifier_dir: &Path,
 ) -> Result<Vec<(&'static str, String)>, StepError> {
     let pool5_desc = super::descriptor(verifier_dir, "pool5")

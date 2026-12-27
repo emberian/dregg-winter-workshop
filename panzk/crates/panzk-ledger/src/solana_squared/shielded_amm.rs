@@ -2127,7 +2127,7 @@ impl Op {
                 settlement.check_at(scope, &payword_binding(scope), st.slot, profile, key.on_l1())?;
                 view.spend(&[settlement.nullifier], routed)?;
                 view.add(settlement.output_commitments())?;
-                [0, 0]
+                vec![]
             }
         };
         view.close();
@@ -2514,7 +2514,7 @@ impl DetachedArchive {
         self.first.get(cm, 0)
     }
 
-    pub fn opening(&self, at: u32) -> Option<(Vec<QuadStep>, Hash)> {
+    pub fn opening(&self, at: u32) -> Option<(Vec<dreggference_wire::pool_spend::QuadStep>, Hash)> {
         self.tree.opening(at)
     }
 
