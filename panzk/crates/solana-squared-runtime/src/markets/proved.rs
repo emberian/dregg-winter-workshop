@@ -35,8 +35,32 @@ impl MarketsEnv {
     }
 
     fn proved_vk(&self, at: &Root) -> Option<Root> {
+        if *at == self.dark_ladder { return self.ladder_vk(); }
         let shape = self.proved_market(at)?;
         Some(fission_child::key_of(&PoolKey { terms: self.terms, asset: self.asset }, shape).vk())
+    }
+
+    pub(crate) fn ladder_vk(&self) -> Option<Root> {
+        let shape = self.ladder_shape?;
+        Some(panzk_zkvm::solana_squared::step::closing::ProvenKey {
+            shapes: vec![shape],
+            terms: panzk_zkvm::solana_squared::venue_circuit::general::ladder_terms(&self.dark_ladder_key),
+            asset: self.dark_ladder_key.asset,
+        }.bound_vk())
+    }
+
+    pub(crate) fn has_proved_ladder(&self, ledger: &Ledger) -> bool {
+        self.ladder_vk().is_some_and(|vk| {
+            ledger.get(&self.dark_ladder).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&vk))
+        })
+    }
+
+    pub(super) fn ladder_root(&self, vault: &DarkLadderVault) -> Result<Root, String> {
+        if self.ladder_shape.is_some() {
+            panzk_zkvm::solana_squared::venue_circuit::general::ladder_commitment(&self.dark_ladder_key, vault)
+        } else {
+            Ok(short(&vault_commitment(vault)))
+        }
     }
 
     pub(crate) fn has_proved_key(&self, ledger: &Ledger, at: &Root) -> bool {
@@ -282,5 +306,128 @@ impl Work {
             Answer::Moved(g) => json!({ "gained": g.map(|n| n.to_string()), "filled": g != [0; 2], "proof": true }),
             Answer::Paid(n) => json!({ "paid": dec(n), "filled": n != 0, "proof": true }),
         })
+    }
+}
+
+pub(crate) struct LadderSweep {
+    pub(crate) item: Option<usize>,
+    pub(crate) owner_key: Root,
+    pub(crate) delta_lots: i64,
+    pub(crate) max_quote: Option<u64>,
+    pub(crate) min_quote: Option<u64>,
+    pub(crate) salt: Root,
+    pub(crate) fee: u64,
+    pub(crate) auth: Auth,
+}
+
+impl LadderSweep {
+    pub(crate) fn read(env: &Env, w: &mut Work, prior: &[Self], item: Option<usize>, act: &MarketAct) -> Result<Self, String> {
+        let MarketAct::DarkLadderSweep { owner_key, signer_pubkey_hex, delta_lots, max_quote, min_quote, salt, fee, signature_hex } = act else {
+            return Err("not a dark ladder sweep".into());
+        };
+        if !signer_pubkey_hex.is_empty() {
+            return Err(crate::book::UNSIGNED.into());
+        }
+        let (auth, proof) = crate::book::authority(signature_hex, None)?;
+        if proof.is_some() {
+            return Err(crate::book::UNSIGNED.into());
+        }
+        let sweep = Self {
+            item,
+            owner_key: *owner_key,
+            delta_lots: *delta_lots,
+            max_quote: *max_quote,
+            min_quote: *min_quote,
+            salt: *salt,
+            fee: *fee,
+            auth,
+        };
+        w.isolated(|alone| {
+            for prev in prior {
+                alone.sweep_proved(env, prev, false)?;
+            }
+            alone.sweep_proved(env, &sweep, false)?;
+            alone.run_check()
+        })?;
+        Ok(sweep)
+    }
+}
+
+impl Work {
+    /// Execute a one-time-authorized `DarkLadderSweep` against the bound-proof ladder account.
+    /// Both proposer and followers check the step leg and execute `general_ladder`; the proposer
+    /// attaches the `Proof::Proven(ProgramCall)` closed on ClosingBook lane 18.
+    pub(crate) fn sweep_proved(&mut self, env: &Env, s: &LadderSweep, prove: bool) -> Result<Value, String> {
+        use panzk_zkvm::solana_squared::step::closing::{Place, ProgramCall};
+        use panzk_zkvm::solana_squared::venue_circuit::general as venue;
+
+        let (e, mut m) = self.venues(env)?;
+        let shape = e.ladder_shape.ok_or("no proved dark ladder here")?;
+        if !e.has_proved_ladder(self.batch.ledger()) {
+            return Err("dark ladder account is not bound to the ladder proof key".into());
+        }
+        if m.dark_ladder.book.len() > venue::LADDER_LOTS {
+            return Err(format!("dark ladder exceeds {} resting lots for one proof", venue::LADDER_LOTS));
+        }
+        let before = m.dark_ladder.clone();
+        let (after, lamports_delta, tokens_delta, clear_res) = DarkLadderLeg {
+            key: e.dark_ladder_key,
+            before: before.clone(),
+            action: DarkLadderMove::Sweep { delta_lots: s.delta_lots },
+            signature: None,
+        }.step()?;
+        let clear = clear_res.ok_or("dark ladder sweep produced no result")?;
+        if lamports_delta > 0 && s.max_quote.is_some_and(|cap| lamports_delta as u64 > cap) {
+            return Err("dark ladder sweep quote exceeds max_quote".into());
+        }
+        if s.delta_lots < 0 && s.min_quote.is_some_and(|floor| -lamports_delta < i128::from(floor)) {
+            return Err("dark ladder sweep payout below min_quote".into());
+        }
+        let l_d = i64::try_from(lamports_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+        let t_d = i64::try_from(tokens_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
+        let owner_lamports = (-l_d).checked_sub(signed(s.fee)?).ok_or("an amount")?;
+        let owner_acc = vk_account(self.batch.ledger(), &s.owner_key)?;
+        crate::book::has_room_for(owner_acc, e.asset)?;
+        let com = narrow(&owner_acc.commitment).ok_or("a commitment")?;
+        let after_root = e.ladder_root(&after)?;
+        let legs = vec![
+            leg(s.owner_key, com, owner_lamports, (e.asset, -t_d), s.auth.clone()),
+            leg(e.dark_ladder, after_root, l_d, (e.asset, t_d), Auth::Claimed),
+        ];
+        let tx = Transaction { salt: s.salt, legs, fee: s.fee, ..Transaction::default() };
+        self.run_shown(&tx, vec![None])?;
+        self.mark_recursive();
+        let idx = self.batch.claims().len() - 1;
+        let claim = self.batch.claims()[idx].clone();
+        let place = Place::of(&env.inst, &claim).ok_or("missing dark ladder claim place")?.outs();
+        let run = venue::sweep(&e.dark_ladder_key, &before, &after, place)?;
+        run.check_leg(&env.inst, &claim, shape)?;
+        run.execute()?;
+        if prove {
+            let desc = crate::core::ladder_descriptor()?;
+            if desc.digest() != shape {
+                return Err("unrecognized dark ladder proof key".into());
+            }
+            let entropy = address_of(&claim.digest(&env.inst).ok_or("missing dark ladder claim digest")?);
+            let proven = run.bound(&env.inst, &claim, &desc, venue::ladder_room(), entropy)?;
+            let call = ProgramCall::from_node_bytes(&proven.node_bytes().map_err(why)?)?;
+            call.check_node(&env.inst, &claim)?;
+            self.set_proof(idx, Proof::Proven(Box::new(call)));
+        }
+        m.dark_ladder = after;
+        m.dark_ladder_last = Some((self.state.seq, clear));
+        let cert_valid = clear.cert.verify(&m.dark_ladder.book);
+        self.state.markets = Some(m);
+        Ok(json!({
+            "cursorBefore": clear.cursor_before,
+            "cursorAfter": clear.cursor_after,
+            "netBaseOut": clear.net_base_out.to_string(),
+            "netQuoteIntoVault": clear.net_quote_into_vault.to_string(),
+            "boundaryPrice": dec(clear.cert.boundary_price),
+            "cost": dec(clear.cert.cost),
+            "discount": dec(clear.cert.discount),
+            "certValid": cert_valid,
+            "proofMode": "l1_proof",
+        }))
     }
 }

@@ -1753,6 +1753,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 let shape = crate::core::clearing_descriptor()?.digest();
                 m.root_clearing_hex = Some(hex::encode(crate::book::address_of(&shape)));
             }
+            if m.proof_shapes.is_some() {
+                let shape = crate::core::ladder_descriptor()?.digest();
+                m.ladder_shape_hex = Some(hex::encode(crate::book::address_of(&shape)));
+            }
             // A proof vault cannot spend the house and gift accounts' Ed25519
             // signatures. Only the explicit rehearsal seeds those balances.
             if m.proof_shapes.is_some() && !rich {

@@ -431,7 +431,7 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
         tx: [1; 4], key: [2; 4], commitment: PLAIN, moves: Moves::default(),
         before: PLAIN, vk: [3; 4], nonce: 0, slot: 1,
     });
-    let err = finish_proofs(true, true, &mut tape, vec![None]).unwrap_err();
+    let err = finish_proofs(true, true, false, &mut tape, vec![None]).unwrap_err();
     assert!(err.contains("missing proof for a claim"), "{err}");
 
     // 2) `prove == true` refuses an orphan `Proof::ProvedPool` without a sibling `Proof::Ordered`
@@ -446,8 +446,13 @@ fn replays_catches_off_ledger_side_state_and_finish_proofs_guards() {
         fuel_out: 0,
         proof: Arc::new(vec![]),
     }));
-    let err = finish_proofs(true, true, &mut tape, vec![Some(orphan_pool)]).unwrap_err();
+    let err = finish_proofs(true, true, false, &mut tape, vec![Some(orphan_pool)]).unwrap_err();
     assert!(err.contains("a pool's leg without its orders"), "{err}");
+
+    // 3) `prove == true` with `recursive == true` refuses a batch with no `is_taken_in` proof.
+    let signed = Proof::Signed { desc: VkDesc::Signer([9; 32]), signature: [0; 64] };
+    let err = finish_proofs(true, true, true, &mut tape, vec![Some(signed)]).unwrap_err();
+    assert!(err.contains("a recursive batch without a taken-in proof"), "{err}");
 }
 
 /// Measure `Assembled::replays` on 1,000- and 10,000-account ledgers (both non-checkpoint

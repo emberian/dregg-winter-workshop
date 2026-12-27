@@ -3153,6 +3153,18 @@ pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(closing::descriptor(&sem_vm_dir()?.join("verifier"), ROOT_CLEARING)?)).clone())
 }
 
+pub(crate) fn ladder_descriptor() -> Result<Arc<Descriptor>, String> {
+    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
+    let mut read = READ.lock().map_err(why)?;
+    if let Some(d) = &*read {
+        return Ok(d.clone());
+    }
+    Ok(read.insert(Arc::new(closing::descriptor(
+        &sem_vm_dir()?.join("verifier"),
+        panzk_zkvm::solana_squared::venue_circuit::general::LADDER_SHAPE,
+    )?)).clone())
+}
+
 /// The descriptor order is shared with the receiver's World::venue_shapes.
 fn venue_descriptors() -> Result<[Arc<Descriptor>; 2], String> {
     static READ: Mutex<Option<[Arc<Descriptor>; 2]>> = Mutex::new(None);

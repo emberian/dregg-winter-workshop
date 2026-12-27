@@ -25,6 +25,7 @@ pub mod gauge;
 pub mod funded;
 pub mod ranges;
 mod proved;
+pub(crate) use proved::LadderSweep;
 use crate::core::venue_modes::{self, ProofMode};
 #[cfg(test)]
 mod gauge_tests;
@@ -116,6 +117,8 @@ pub struct MarketsConfig {
     pub proof_shapes: Option<[Root; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_clearing_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ladder_shape_hex: Option<String>,
     /// Only a disposable rich rehearsal locks test tokens for a founding LP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cohort_mint_hex: Option<String>,
@@ -196,6 +199,7 @@ impl MarketsConfig {
         MarketsConfig {
             proof_shapes: None,
             root_clearing_hex: None,
+            ladder_shape_hex: None,
             cohort_mint_hex: None,
             clmm_address_hex: at(0xd1),
             book_address_hex: at(0xd2),
@@ -333,9 +337,9 @@ impl MarketsConfig {
             (e.book, opened(e.venue_vk(&e.book, &VkDesc::FissionedOrderbook(book.key.clone())), book.book.commitment(), self.asset, book.book.reserves.tokens)),
             (
                 e.dark_ladder,
-                account(
-                    &VkDesc::DarkLadder(e.dark_ladder_key),
-                    short(&vault_commitment(&m.dark_ladder)),
+                opened(
+                    e.venue_vk(&e.dark_ladder, &VkDesc::DarkLadder(e.dark_ladder_key)),
+                    e.ladder_root(&m.dark_ladder)?,
                     self.asset,
                     m.dark_ladder.base_x.saturating_mul(e.dark_ladder_key.lot_size),
                 ),
@@ -364,6 +368,7 @@ pub fn holding(owner: &[u8; 32], number: u64) -> Root {
 pub struct MarketsEnv {
     pub(crate) personal_shape: Option<Root>,
     pub proof_shapes: Option<[Root; 2]>,
+    pub ladder_shape: Option<Root>,
     pub clmm_key: ClmmKey,
     pub clmm: Root,
     pub book: Root,
@@ -422,8 +427,10 @@ impl MarketsEnv {
         }
         let hall = at("hall_address_hex", &c.hall_address_hex)?;
         let root_book = default_root_book(&hall, &c.goods)?;
+        let ladder_shape = c.ladder_shape_hex.as_deref().map(|s| at("ladder_shape_hex", s)).transpose()?;
         Ok(MarketsEnv {
             proof_shapes: c.proof_shapes,
+            ladder_shape,
             personal_shape: c.proof_shapes.map(|_| crate::core::listing_descriptor().map(|s| s.digest())).transpose()?,
             clmm_key: ClmmKey { terms, asset: c.asset },
             clmm: at("clmm_address_hex", &c.clmm_address_hex)?,
@@ -584,7 +591,7 @@ impl Markets {
         });
         let hall = is(&e.hall, &VkDesc::BasketMarket(Box::new(e.hall_key.clone())), short(&basket::commitment(&self.hall)));
         let ladder = self.dark_ladder.is_backed()
-            && is(&e.dark_ladder, &VkDesc::DarkLadder(e.dark_ladder_key), short(&vault_commitment(&self.dark_ladder)));
+            && e.ladder_root(&self.dark_ladder).is_ok_and(|root| is(&e.dark_ladder, &VkDesc::DarkLadder(e.dark_ladder_key), root));
         // Each deposit that waits has its order here, and nothing else does.
         let waits = self.hall.entries().filter(|(_, x)| x.stage == basket::Stage::Waiting);
         let opened = waits.clone().count() == self.opened.len()
@@ -1503,6 +1510,9 @@ impl Work {
                 json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
             }
             MarketAct::DarkLadderPost { owner_key, signer_pubkey_hex, price, lots, salt, fee, signature_hex } => {
+                if e.has_proved_ladder(self.batch.ledger()) {
+                    return Err("the dark ladder proof covers sweeps only. Posting and tapping out cannot settle here".into());
+                }
                 let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
                 let leg_proof = DarkLadderLeg {
                     key: e.dark_ladder_key,
@@ -1535,6 +1545,9 @@ impl Work {
                 })
             }
             MarketAct::DarkLadderTapOut { owner_key, signer_pubkey_hex, price, salt, fee, lp_signature_hex, account_signature_hex } => {
+                if e.has_proved_ladder(self.batch.ledger()) {
+                    return Err("the dark ladder proof covers sweeps only. Posting and tapping out cannot settle here".into());
+                }
                 let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
                 let leg_proof = DarkLadderLeg {
                     key: e.dark_ladder_key,
@@ -1565,6 +1578,9 @@ impl Work {
                 })
             }
             MarketAct::DarkLadderSweep { owner_key, signer_pubkey_hex, delta_lots, max_quote, min_quote, salt, fee, signature_hex } => {
+                if e.has_proved_ladder(self.batch.ledger()) {
+                    return Err("proved dark ladder sweeps require one-time authorization".into());
+                }
                 let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
                 let leg_proof = DarkLadderLeg {
                     key: e.dark_ladder_key,
@@ -2268,6 +2284,7 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
                 "cost": dec(res.cert.cost),
                 "discount": dec(res.cert.discount),
                 "certValid": res.cert.verify(&sim.book),
+                "proofMode": ProofMode::ladder(env, &state.ledger, &e.dark_ladder),
                 "current": dark_ladder_view(env, &state.ledger, e, &m.dark_ladder, m.dark_ladder_last.as_ref()),
             }))
         }

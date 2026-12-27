@@ -94,7 +94,9 @@ impl ProofMode {
     pub(crate) const LADDER: Self = CircuitChecked;
 
     pub(crate) fn ladder(env: &Env, ledger: &Ledger, key: &Root) -> Self {
-        if is_mosaic_account(env, ledger, key, mosaic::Venue::DarkLadder) {
+        if (env.proved && env.markets.as_ref().is_some_and(|e| e.dark_ladder == *key && e.has_proved_ladder(ledger)))
+            || is_mosaic_account(env, ledger, key, mosaic::Venue::DarkLadder)
+        {
             L1Proof
         } else {
             Self::LADDER

@@ -1095,9 +1095,8 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     assert_eq!(with_room["darkLadder"]["proofMode"], "circuit_checked");
 
     // Real `venues`-room proof network (`KeygenOptions::new` -> `L1ExecutionKind::in_room("venues")`):
-    // accounts with proved L1 keys (`clmm`, house book, `rootBook`, `flowCurve`) report `l1_proof`,
-    // legacy circuit-checked venues (`darkLadder`) remain `circuit_checked`, and unproved venues
-    // (`hall`, claims markets) remain `unproved`.
+    // accounts with proved L1 keys (`clmm`, house book, `rootBook`, `flowCurve`, `darkLadder`)
+    // report `l1_proof`, while unproved venues (`hall`, claims markets) remain `unproved`.
     let proved_dir = tempfile::tempdir().unwrap();
     let made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions {
         max_seqs: 1,
@@ -1116,7 +1115,7 @@ fn settlement_modes_follow_claims_not_the_network_label() {
     assert_eq!(proved_markets["rootBook"]["proofMode"], "l1_proof");
     assert_eq!(proved_markets["flowCurve"]["proofMode"], "l1_proof");
     assert_eq!(proved_markets["hall"]["proofMode"], "unproved");
-    assert_eq!(proved_markets["darkLadder"]["proofMode"], "circuit_checked");
+    assert_eq!(proved_markets["darkLadder"]["proofMode"], "l1_proof");
 
     let mosaic_venues = [
         ("scoringDealer", panzk_zkvm::solana_squared::step::closed::mosaic::Venue::ScoringDealer),

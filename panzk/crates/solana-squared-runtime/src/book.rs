@@ -142,7 +142,7 @@ const MOST_EVM_CIRCUITS: usize = 16;
 const MOST_EVM_SLCL: usize = 64 << 20;
 /// Why an order of the first pool by an Ed25519 key, or one of another venue, is refused where L1 checks proofs. The legs of their accounts are shown by proofs that neither L1's program nor the proof of a batch
 /// reads, so a batch with one would never settle, nor any after it.
-const UNSIGNED: &str = "sign the order with the one-time key of the account and leave signer_pubkey_hex empty";
+pub(crate) const UNSIGNED: &str = "sign the order with the one-time key of the account and leave signer_pubkey_hex empty";
 const UNREAD: &str = "the batch proof cannot settle this action. Use provedPool or a taker venue marked l1_proof";
 const NO_PROVED_POOL: &str = "this network settles by proofs and has no pool whose orders the proof of a batch takes in: its pool takes the orders of private notes alone, and there are no other markets";
 /// Said of a private order on a custody vault: the proof of its batches leaves no claim, and its book has no lane that checks a spend of private notes.
@@ -335,6 +335,12 @@ impl Env {
                 }
                 world.root_clearing = Some(shape);
             }
+            if let Some(pin) = config.ladder_shape_hex.as_ref() {
+                let shape = key_of(&decode_hex_exact("dark ladder proof", pin)?);
+                if world.venue_shapes.is_none() || shape != crate::core::ladder_descriptor()?.digest() {
+                    return Err("unrecognized dark ladder proof key".into());
+                }
+            }
         }
         if world.market.is_some() && !m.execution.takes_roots() {
             return Err("a pool whose orders the proof of a batch takes in, on a network whose vault takes no such proof".into());
@@ -478,6 +484,13 @@ impl Env {
                 if self.proved => Err("the batch proof covers takers only. Maker and range changes cannot settle here".into()),
             MempoolAction::Market { act: MarketAct::RootBookSettle { .. } }
                 if self.proved && self.world.root_clearing.is_some() => Ok(()),
+            MempoolAction::Market { act: MarketAct::DarkLadderSweep { signer_pubkey_hex, .. } }
+                if self.proved && self.markets.as_ref().is_some_and(|e| e.ladder_shape.is_some()) => {
+                if !signer_pubkey_hex.is_empty() { return Err(UNSIGNED.into()); }
+                Ok(())
+            }
+            MempoolAction::Market { act: MarketAct::DarkLadderPost { .. } | MarketAct::DarkLadderTapOut { .. } }
+                if self.proved => Err("the dark ladder proof covers sweeps only. Posting and tapping out cannot settle here".into()),
             MempoolAction::Market { .. } if self.proved => Err(UNREAD.into()),
             MempoolAction::FissionOrder { signer_pubkey_hex, .. } if self.proved && !signer_pubkey_hex.trim().is_empty() => Err(UNSIGNED.into()),
             _ => Ok(()),
@@ -2665,6 +2678,10 @@ pub(crate) struct Work {
     book: names::Book,
     /// The first signature that was not of what it came with, for whoever is told that the ledger refuses it.
     unsigned: Option<String>,
+    /// Set by actions that close through the recursive path on `prove == true` while
+    /// leaving a `None` placeholder on `prove == false` (such as bound-proof dark ladder
+    /// sweeps), keeping `Work::fits` and `finish_proofs` identical across both paths.
+    recursive: bool,
 }
 
 /// With whom the grains cross that a batch's orders of the flow curve do not have of each other.
@@ -2784,6 +2801,8 @@ enum Step {
     Trade(Trade),
     /// An order for the pool of one-time keys.
     Order(Asked),
+    /// A sweep of the proved `DarkLadder` vault.
+    Ladder(markets::LadderSweep),
     /// An order of a hall, with the accounts that it moves.
     Venue(markets::Trade, Vec<Root>),
     /// Already committed to the draft after the last check. What its sender is told, and which intent it takes back.
@@ -2833,6 +2852,8 @@ pub struct Draft {
     trades: Vec<Trade>,
     /// Those with the pool of one-time keys.
     orders: Vec<Asked>,
+    /// Sweeps of the proved `DarkLadder` vault.
+    ladders: Vec<markets::LadderSweep>,
     /// Those with the other venues.
     venues: Vec<markets::Trade>,
     /// Whether the batch goes on without anybody's action: it resolved a batch of the hall, or an order there waits.
@@ -2901,7 +2922,7 @@ impl Work {
         let (pool, markets) = (records.pool.len(), records.markets.len());
         (self.state.svm, self.state.records) = (svm, records);
         let (history, book, unsigned) = (self.history.clone(), self.book.clone(), self.unsigned.clone());
-        let (proofs, gone) = (self.proofs.len(), self.gone.len());
+        let (proofs, gone, recursive) = (self.proofs.len(), self.gone.len(), self.recursive);
         let result = f(self);
         if result.is_err() {
             for (key, old) in self.svm_undo.drain(..).rev() {
@@ -2913,7 +2934,7 @@ impl Work {
             self.state.records.pool.truncate(pool);
             self.state.records.markets.truncate(markets);
             (state.svm, state.records) = (std::mem::take(&mut self.state.svm), std::mem::take(&mut self.state.records));
-            (self.state, self.history, self.book, self.unsigned) = (state, history, book, unsigned);
+            (self.state, self.history, self.book, self.unsigned, self.recursive) = (state, history, book, unsigned, recursive);
             self.proofs.truncate(proofs);
             self.gone.truncate(gone);
         } else {
@@ -2939,12 +2960,12 @@ impl Work {
     }
 
     /// Run an action on its own tape. Even success discards the changes to the desk.
-    fn isolated<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn isolated<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let alone = Batch::new(*self.batch.instance(), self.batch.ledger());
         let batch = std::mem::replace(&mut self.batch, alone);
-        let (proofs, gone, unsigned) = (std::mem::take(&mut self.proofs), std::mem::take(&mut self.gone), self.unsigned.take());
+        let (proofs, gone, unsigned, recursive) = (std::mem::take(&mut self.proofs), std::mem::take(&mut self.gone), self.unsigned.take(), std::mem::replace(&mut self.recursive, false));
         let result = self.with_state(|w| Err::<(), _>(f(w))).unwrap_err();
-        (self.batch, self.proofs, self.gone, self.unsigned) = (batch, proofs, gone, unsigned);
+        (self.batch, self.proofs, self.gone, self.unsigned, self.recursive) = (batch, proofs, gone, unsigned, recursive);
         result
     }
 
@@ -2967,6 +2988,18 @@ impl Work {
             return Err(format!("{} proof slots for {} claims", self.proofs.len(), self.batch.claims().len()));
         }
         Ok(())
+    }
+
+    pub(crate) fn mark_recursive(&mut self) {
+        self.recursive = true;
+    }
+
+    pub(crate) fn set_proof(&mut self, at: usize, proof: Proof) {
+        self.proofs[at] = Some(proof);
+    }
+
+    pub(crate) fn run_check(&mut self) -> Result<(), String> {
+        self.batch.run().map(drop).map_err(|e| self.unsigned.take().unwrap_or_else(|| format!("the ledger refuses it: {e:?}")))
     }
 
     /// Which one-time signature of `t` is not of this transaction and of its account as they are here, and what it had to be of. The batch's program refuses such a transaction and says no more.
@@ -4027,10 +4060,9 @@ impl Work {
                     return Err("a claim that nothing in the batch shows".into());
                 }
                 let direct = shown.iter().flatten().any(|p| matches!(p, Proof::Mosaic(_)));
-                // Safe across `prove == true`/`false`: `Proof::ProvedPool` is the only
-                // `is_taken_in` variant that can be `None`, and `finish_proofs` + `core::inside`
-                // require a sibling `Some(Proof::Ordered(_))` beside it.
-                let recursive = shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
+                // Safe across `prove == true`/`false`: `Proof::ProvedPool` requires a sibling
+                // `Some(Proof::Ordered(_))`, and deferred `Proof::Proven` sweeps set `self.recursive`.
+                let recursive = self.recursive || shown.iter().flatten().any(|p| crate::core::is_taken_in(p));
                 if (direct && recursive) || (!recursive && !mosaic::fits(&shown)) {
                     return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
                 }
@@ -4585,7 +4617,7 @@ impl Draft {
         }
         let opening_fees = batch.ledger().fees;
         let inbox = state.ledger.inbox;
-        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
+        let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None, recursive: false };
         let slot = w.slot();
         w.book.unfinished(&mut w.state.names, inbox);
         w.book.expire(&w.state.names, slot);
@@ -4617,6 +4649,7 @@ impl Draft {
             named: BTreeSet::new(),
             trades: vec![],
             orders: vec![],
+            ladders: vec![],
             venues: vec![],
             goes_on,
             held: BTreeSet::new(),
@@ -4815,6 +4848,11 @@ impl Draft {
                 let told = tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), Env::takes)?;
                 Ok(Step::Moves { told, back: None })
             }
+            MempoolAction::Market { act: act @ MarketAct::DarkLadderSweep { .. } }
+                if env.proved && env.markets.as_ref().is_some_and(|e| e.has_proved_ladder(self.ledger())) =>
+            {
+                markets::LadderSweep::read(env, &mut self.w, &self.ladders, Some(self.results.len()), act).map(Step::Ladder)
+            }
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => self.order(env, &item.action, Some(self.results.len())).map(Step::Order),
             MempoolAction::FissionOrder { .. } => self.trade(env, &item.action, Some(self.results.len())).map(Step::Trade),
             // They move nothing in the ledger until the batch ends.
@@ -4878,6 +4916,11 @@ impl Draft {
                 self.orders.push(a);
                 Ok(Value::Null)
             }
+            Step::Ladder(s) => {
+                self.held.insert(s.owner_key);
+                self.ladders.push(s);
+                Ok(Value::Null)
+            }
             Step::Venue(t, moves) => {
                 self.held.extend(moves);
                 self.venues.push(t);
@@ -4901,7 +4944,7 @@ impl Draft {
     /// Whether something here may clear: orders enough for a sum of them, trades with the pool, or envelopes.
     pub fn clears(&self, _env: &Env) -> bool {
         let crowds: Vec<FlowOrderCrowd> = self.swaps.iter().map(|s| s.intent.crowd).collect();
-        flow_crowd_allows_any(&crowds) || !self.trades.is_empty() || !self.orders.is_empty() || !self.offered_tickets.is_empty()
+        flow_crowd_allows_any(&crowds) || !self.trades.is_empty() || !self.orders.is_empty() || !self.ladders.is_empty() || !self.offered_tickets.is_empty()
     }
 
     /// The items whose orders are to be summed: all that wait, or where a keeper pays them in the batch ([`Env::keeps_caps`]) those that this node can pay; and none that is in a sum of `before`.
@@ -5485,6 +5528,20 @@ impl Draft {
         }
     }
 
+    /// Sweeps of the proved `DarkLadder` vault, each as its own bound-proof transaction.
+    fn trade_ladders(&mut self, env: &Env, prove: bool) {
+        for sweep in std::mem::take(&mut self.ladders) {
+            let r = self.w.try_append(|w| {
+                let told = w.sweep_proved(env, &sweep, prove)?;
+                w.fits(env)?;
+                Ok(told)
+            });
+            if let Some(slot) = sweep.item.and_then(|at| self.results.get_mut(at)) {
+                *slot = r;
+            }
+        }
+    }
+
     /// What the house does next in this batch, if anything.
     pub fn house_next(&self, env: &Env, sealed: bool) -> Option<MempoolAction> {
         markets::house_next(env, &self.w, sealed).map(|act| MempoolAction::Market { act })
@@ -5656,6 +5713,14 @@ impl Draft {
             MempoolAction::FlowCurveOrder { .. } => Err("an order of the flow curve in an envelope: it is encrypted as it is, so send it by itself".into()),
             MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.personal(act)) => {
                 tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), |_| Ok(()))?;
+                Ok(())
+            }
+            MempoolAction::Market { act: act @ MarketAct::DarkLadderSweep { .. } }
+                if env.proved && env.markets.as_ref().is_some_and(|e| e.has_proved_ladder(self.ledger())) =>
+            {
+                let s = markets::LadderSweep::read(env, &mut self.w, &self.ladders, None, act)?;
+                self.held.insert(s.owner_key);
+                self.ladders.push(s);
                 Ok(())
             }
             MempoolAction::FissionOrder { .. } | MempoolAction::Market { act: MarketAct::Order { .. } } if env.proved => {
@@ -6360,6 +6425,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         !r.at.is_some_and(|i| d.paid_flow.contains(&i))
     });
     d.trade_proved(env, prove);
+    d.trade_ladders(env, prove);
     d.trade_venues(env, prove);
     let told = std::mem::take(&mut d.results);
     results
@@ -6370,7 +6436,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
         .for_each(|((r, _), t)| *r = t);
 
     let (deposits, flow_paid, flow_owed) = (d.deposits, d.flow_paid, d.flow_owed);
-    let Work { history, mut batch, proofs, mut state, gone, book, .. } = d.w;
+    let Work { history, mut batch, proofs, mut state, gone, book, recursive, .. } = d.w;
     let doors = state.doors_digest(env);
     book.seal(&mut state.names, &state.studio, &doors, &mut batch, pre.seq)?;
     let mut tape = batch.proving_tape();
@@ -6378,7 +6444,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;
     // The recovery readers locate names and account images from the end.
     // Keep those trailers last. Recursive jobs use the ordinary step tape.
-    let proofs = finish_proofs(prove, env.venues, &mut tape, proofs)?;
+    let proofs = finish_proofs(prove, env.venues, recursive, &mut tape, proofs)?;
     history.finish(&mut state);
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
     tape.far.extend(book.published());
@@ -6393,7 +6459,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
 
 /// Enforce claim-to-proof slot alignment, refuse missing producer proofs or
 /// orphan `ProvedPool` legs, and attach Mosaic venue witnesses when needed.
-fn finish_proofs(prove: bool, venues: bool, tape: &mut ProvingTape, proofs: Vec<Option<Proof>>) -> Result<Vec<Proof>, String> {
+fn finish_proofs(prove: bool, venues: bool, recursive: bool, tape: &mut ProvingTape, proofs: Vec<Option<Proof>>) -> Result<Vec<Proof>, String> {
     if prove {
         let proofs: Vec<Proof> = proofs
             .into_iter()
@@ -6403,14 +6469,18 @@ fn finish_proofs(prove: bool, venues: bool, tape: &mut ProvingTape, proofs: Vec<
             return Err(format!("{} proofs for {} claims", proofs.len(), tape.claims.len()));
         }
         // `Proof::ProvedPool` is the only `is_taken_in` variant that becomes `None` on
-        // `prove == false`; `core::inside` requires a `Proof::Ordered` leg beside it, and
-        // `Proof::Ordered` stays `Some` on members so both paths agree on `mosaic::attach`.
+        // `prove == false` without setting `Work::recursive`; `core::inside` requires a
+        // `Proof::Ordered` leg beside it, and `Proof::Ordered` stays `Some` on members so
+        // both paths agree on `mosaic::attach`.
         if proofs.iter().any(|p| matches!(p, Proof::ProvedPool(_)))
             && !proofs.iter().any(|p| matches!(p, Proof::Ordered(_)))
         {
             return Err("a pool's leg without its orders".into());
         }
-        if venues && !proofs.iter().any(crate::core::is_taken_in) {
+        if recursive && !proofs.iter().any(crate::core::is_taken_in) {
+            return Err("a recursive batch without a taken-in proof".into());
+        }
+        if venues && !recursive && !proofs.iter().any(crate::core::is_taken_in) {
             let shown: Vec<_> = proofs.iter().map(Some).collect();
             mosaic::attach(tape, &shown)?;
         }
@@ -6420,7 +6490,7 @@ fn finish_proofs(prove: bool, venues: bool, tape: &mut ProvingTape, proofs: Vec<
             return Err(format!("{} proof slots for {} claims", proofs.len(), tape.claims.len()));
         }
         let shown: Vec<_> = proofs.iter().map(Option::as_ref).collect();
-        if venues && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
+        if venues && !recursive && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
             mosaic::attach(tape, &shown)?;
         }
         Ok(proofs.into_iter().flatten().collect())

@@ -662,3 +662,150 @@ fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
     assert_eq!(nonce(&s, maker), count + 3);
     assert_eq!(s.has(0), [before[0] - i128::from(3 * FEE + amount), before[1] + i128::from(amount)]);
 }
+
+/// Resting `DarkLadder` liquidity settles reversibly via one-time-signed sweeps
+/// discharged as `Proof::Proven(ProgramCall)` on ClosingBook lane 18, reporting
+/// `l1_proof` on `/markets` and `/state`, refusing legacy post/tap-out/Ed25519
+/// pathways and rejecting omitted, corrupted or claim-mismatched proofs.
+#[test]
+fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
+    use panzk_zkvm::solana_squared::dark_ladder::{DarkLadderLeg, DarkLadderMove};
+    use crate::wire::{decode_claim_proof, encode_claim_proof};
+
+    let mut s = Street::new();
+    let e = s.t.member.markets.as_ref().unwrap().clone();
+    assert!(e.has_proved_ladder(&s.t.state.ledger));
+
+    let page = markets::view(&s.t.member, &s.t.state);
+    assert_eq!(page["darkLadder"]["proofMode"], "l1_proof");
+    let modes = crate::core::venue_modes::venue_proofs(&s.t.member, &s.t.state);
+    assert!(
+        modes.iter().any(|v| v["venue"] == "darkLadder" && v["address"] == hex::encode(address_of(&e.dark_ladder)) && v["proofMode"] == "l1_proof"),
+        "{modes:?}"
+    );
+    let q = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::DarkLadder { delta_lots: 2 }).unwrap();
+    assert_eq!(q["proofMode"], "l1_proof");
+
+    // Legacy posting, tapping out and Ed25519 sweeps are all refused on a proved ladder.
+    let signer = hex::encode(s.house.verifying_key().to_bytes());
+    let post = MempoolAction::Market { act: MarketAct::DarkLadderPost {
+        owner_key: s.at[1], signer_pubkey_hex: signer.clone(), price: 100, lots: 1,
+        salt: [1; 4], fee: FEE, signature_hex: hex::encode([0; 64]),
+    } };
+    let tap = MempoolAction::Market { act: MarketAct::DarkLadderTapOut {
+        owner_key: s.at[1], signer_pubkey_hex: signer.clone(), price: None,
+        salt: [2; 4], fee: FEE, lp_signature_hex: hex::encode([0; 64]), account_signature_hex: hex::encode([0; 64]),
+    } };
+    let ed_sweep = MempoolAction::Market { act: MarketAct::DarkLadderSweep {
+        owner_key: s.at[1], signer_pubkey_hex: signer, delta_lots: 1,
+        max_quote: None, min_quote: None, salt: [3; 4], fee: FEE, signature_hex: hex::encode([0; 64]),
+    } };
+    let refused = s.t.batch(&[], vec![post, tap, ed_sweep], &[]);
+    assert!(refused.results[0].as_ref().unwrap_err().contains("sweeps only"), "{:?}", refused.results);
+    assert!(refused.results[1].as_ref().unwrap_err().contains("sweeps only"), "{:?}", refused.results);
+    assert_eq!(refused.results[2].as_ref().unwrap_err(), UNSIGNED);
+    assert!(refused.batch.claims().is_empty());
+
+    let sign_sweep = |s: &Street, i: usize, delta_lots: i64, salt: Root| -> MempoolAction {
+        let m = s.t.state.markets.as_ref().unwrap();
+        let (_, lamports_delta, tokens_delta, _) = DarkLadderLeg {
+            key: e.dark_ladder_key,
+            before: m.dark_ladder.clone(),
+            action: DarkLadderMove::Sweep { delta_lots },
+            signature: None,
+        }.step().unwrap();
+        let l_d = i64::try_from(lamports_delta).unwrap();
+        let t_d = i64::try_from(tokens_delta).unwrap();
+        let owner_lamports = (-l_d) - (FEE as i64);
+        let owner_key = s.at[i];
+        let nonce = s.t.state.ledger.get(&owner_key).unwrap().as_vk().unwrap().nonce;
+        let slot = s.t.state.ledger.slot + 1;
+        let tx = tx_of(&salt, &[], [owner_key, e.dark_ladder].into_iter());
+        let moves = Moves { lamports: owner_lamports, asset: if t_d == 0 { NATIVE } else { e.asset }, amount: -t_d };
+        let leg = Claim::Leg { tx, key: owner_key, commitment: PLAIN, moves, before: PLAIN, vk: s.keys[i].vk(), nonce, slot };
+        let sig = s.keys[i].sign(nonce, &leg.digest(&s.t.member.inst).unwrap()).unwrap();
+        MempoolAction::Market { act: MarketAct::DarkLadderSweep {
+            owner_key, signer_pubkey_hex: String::new(), delta_lots,
+            max_quote: None, min_quote: None, salt, fee: FEE,
+            signature_hex: hex::encode(sig.to_bytes()),
+        } }
+    };
+
+    // Forward sweep (+2 base lots) closes under ClosingBook lane 18 (`Proof::Proven`).
+    let before_has = s.has(1);
+    let forward = sign_sweep(&s, 1, 2, [0x41; 4]);
+    let a = s.t.batch(&[], vec![forward.clone()], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    let res = a.results[0].as_ref().unwrap();
+    assert_eq!(res["proofMode"], "l1_proof");
+    assert_eq!(res["cursorBefore"], 0);
+    assert_eq!(res["cursorAfter"], 2);
+    assert_eq!(res["certValid"], true);
+    let paid_quote: i128 = res["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
+    let got_lots: i128 = res["netBaseOut"].as_str().unwrap().parse().unwrap();
+    assert!(paid_quote > 0 && got_lots == 2, "paid_quote={paid_quote} got_lots={got_lots}");
+    assert_eq!(s.has(1), [before_has[0] - paid_quote - i128::from(FEE), before_has[1] + got_lots * i128::from(e.dark_ladder_key.lot_size)]);
+    let saved = DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).unwrap();
+    assert_eq!(saved.markets, s.t.state.markets);
+
+    let claims = a.batch.claims();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(a.proofs.len(), 1);
+    assert!(matches!(a.proofs[0], Proof::Proven(_)));
+    let encoded = encode_claim_proof(&a.proofs[0]).unwrap();
+    let decoded = vec![decode_claim_proof(&encoded).unwrap()];
+    all_shown(&mut s.t.member, claims, &decoded, None).unwrap();
+    assert!(OnL1::of(&s.t.member, claims, &decoded).unwrap().is_none());
+
+    // Negative fail-closed checks: omitted, truncated, bit-flipped, or mismatched claim.
+    assert!(all_shown(&mut s.t.member, claims, &[], None).is_err());
+    assert!(OnL1::of(&s.t.member, claims, &[]).is_err());
+    let unclosed = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &[], false).unwrap();
+    assert_eq!(unclosed.claims.len(), 1);
+    assert!(decode_claim_proof(&encoded[..encoded.len() - 1]).is_none());
+    let mut flipped = encoded.clone();
+    let mid = flipped.len() / 2;
+    flipped[mid] ^= 1;
+    if let Some(forged) = decode_claim_proof(&flipped) {
+        let bad = vec![forged];
+        assert!(all_shown(&mut s.t.member, claims, &bad, None).is_err());
+        let shown = taken_in(&bad).collect::<Vec<_>>();
+        assert!(crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &shown, false).is_err());
+    }
+    let inside = taken_in(&decoded).collect::<Vec<_>>();
+    for tamper in [0u8, 1, 2] {
+        let mut changed = a.tape.clone();
+        let Claim::Leg { commitment, moves, nonce, .. } = &mut changed.claims[0] else { unreachable!() };
+        match tamper {
+            0 => commitment[0] ^= 1,
+            1 => moves.amount += 1,
+            _ => *nonce += 1,
+        }
+        assert!(all_shown(&mut s.t.member, &changed.claims, &decoded, None).is_err());
+        assert!(crate::core::prove_span(&changed, crate::core::SPAN_ROOM, &inside, false).is_err());
+    }
+
+    // Real recursive ClosingBook span and L1 root proof close the bound ladder leg with zero open L1 claims.
+    let span = crate::core::prove_span(&a.tape, crate::core::SPAN_ROOM, &inside, false).unwrap();
+    crate::core::check_venue_root(&a.tape, &span);
+    assert_eq!((span.statement().pre_root, span.statement().settled_root), (a.tape.pre, a.tape.post));
+
+    // Reverse sweep (-1 base lot) returns quote lamports under the same bound proof path,
+    // and replaying the spent forward sweep fails closed.
+    let mid_has = s.has(1);
+    let reverse = sign_sweep(&s, 1, -1, [0x42; 4]);
+    let b = s.t.batch(&[], vec![reverse], &[]);
+    assert!(b.results[0].is_ok(), "{:?}", b.results);
+    let b_res = b.results[0].as_ref().unwrap();
+    assert_eq!(b_res["proofMode"], "l1_proof");
+    assert_eq!(b_res["cursorBefore"], 2);
+    assert_eq!(b_res["cursorAfter"], 1);
+    let rev_quote: i128 = b_res["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
+    assert!(rev_quote < 0);
+    assert_eq!(s.has(1), [mid_has[0] - rev_quote - i128::from(FEE), mid_has[1] - i128::from(e.dark_ladder_key.lot_size)]);
+    all_shown(&mut s.t.member, b.batch.claims(), &b.proofs, None).unwrap();
+    assert!(OnL1::of(&s.t.member, b.batch.claims(), &b.proofs).unwrap().is_none());
+
+    let replay = s.t.batch(&[], vec![forward], &[]);
+    assert!(replay.results[0].is_err() && replay.batch.claims().is_empty());
+}
