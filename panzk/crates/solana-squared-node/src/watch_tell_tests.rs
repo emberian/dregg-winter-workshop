@@ -282,13 +282,15 @@ fn idle_purse_warns_before_empty_and_clears_after_funding() {
         }
         w.node(ms, ms, "sequencer", a);
     };
-    update(&mut w, 100, 7);
+    update(&mut w, 100, 25);
     assert!(hears(&mut t, &mut w, 200).is_none());
-    update(&mut w, 300, 6);
-    has(&hears(&mut t, &mut w, 6_300).unwrap(), &["sequencer", "6 hours left"]);
-    update(&mut w, 7_000, 0);
+    update(&mut w, 300, 24);
+    has(&hears(&mut t, &mut w, 6_300).unwrap(), &["sequencer", "24 hours left"]);
+    update(&mut w, 7_000, 6);
+    has(&hears(&mut t, &mut w, 13_000).unwrap(), &["sequencer", "6 hours left"]);
+    update(&mut w, 14_000, 0);
     assert!(w.troubles.iter().any(|x| x.said.contains("0 hours left") && x.over_ms.is_none()));
-    update(&mut w, 8_000, 24);
+    update(&mut w, 15_000, 36);
     assert!(w.troubles.iter().all(|x| x.over_ms.is_some()));
     assert!(w.well());
 }

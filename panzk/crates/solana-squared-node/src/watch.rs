@@ -238,8 +238,9 @@ enum Kind {
     NotReady,
     /// The watch does not hear from Solana, and so sees nothing late.
     Solana,
-    /// A disk that nodes write to will be full in days, or is nearly.
     Purse,
+    PurseUrgent,
+    /// A disk that nodes write to will be full in days, or is nearly.
     DiskShort,
     DiskFull,
     Whole,
@@ -253,6 +254,7 @@ impl fmt::Display for Kind {
             Kind::NotReady => f.write_str("a node is not ready"),
             Kind::Solana => f.write_str("Solana is silent"),
             Kind::Purse => f.write_str("a settler needs funds"),
+            Kind::PurseUrgent => f.write_str("a settler needs funds urgently"),
             Kind::DiskShort => f.write_str("a disk gets short"),
             Kind::DiskFull => f.write_str("a disk is nearly full"),
             Kind::Whole => f.write_str("whole again"),
@@ -773,7 +775,7 @@ impl Watch {
         }
         let mut all: Vec<(u64, Statement, String, Until, String)> = vec![];
         let hours = match &answer {
-            Answer::Says { status, .. } => status["l1"]["payer_hours_left"].as_u64(),
+            Answer::Says { status, .. } => status["l1"]["payer_hours_left"].as_u64().map(|h| (h, status["l1"]["payer_sample_seconds"].as_u64().unwrap_or(0))),
             _ => None,
         };
         let mut unready = None;
@@ -860,14 +862,20 @@ impl Watch {
             Until::Shows(n, seq) => n == name && has_all >= *seq,
             _ => right.contains(u),
         });
-        if let Some(h) = hours {
+        if let Some((h, seconds)) = hours {
             let until = Until::Funded(name.into());
-            if h <= 6 {
-                let said = format!("{name} has {h} hours left for settlement fees at the estimated busy-day rate.");
+            let kind = if h <= 6 { Kind::PurseUrgent } else { Kind::Purse };
+            if h <= 24 {
+                let rate = if seconds == 0 { "the busy-day budget".to_owned() } else { format!("the last {} minutes of spending", seconds / 60) };
+                let said = format!("{name} has {h} hours left for settlement fees based on {rate}.");
+                // Retire the other level so the urgent warning has its own notification.
+                for t in self.troubles.iter_mut().filter(|t| t.over_ms.is_none() && t.until == until && t.kind != kind) {
+                    t.over_ms = Some(ms);
+                }
                 if let Some(t) = self.troubles.iter_mut().find(|t| t.over_ms.is_none() && t.until == until) {
                     t.said = said;
                 } else {
-                    self.trouble(ms, ms, Kind::Purse, name, until, &said);
+                    self.trouble(ms, ms, kind, name, until, &said);
                 }
             } else {
                 self.mends(ms, |u| *u == until);

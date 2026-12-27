@@ -89,12 +89,16 @@ fn make_token<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, keys: &Path, a
 
 /// What the network in `dir` costs, line by line: what is there and what is not, what each key gets and for what, and what of it comes back. Nobody is paid. With a `funder` it says whether that one can.
 pub fn dry_run(dir: &Path, funder: Option<&Path>, sealer: Option<&Path>, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
+    dry_run_for(dir, funder, sealer, payer_lamports, faucet_lamports, crate::bill::PRODUCER_HOURS)
+}
+
+pub(crate) fn dry_run_for(dir: &Path, funder: Option<&Path>, sealer: Option<&Path>, payer_lamports: u64, faucet_lamports: u64, hours: u32) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
     crate::vault_program::circuits_named(&m)?;
     let payer = Arc::new(load_solana_keypair(dir.join("keys/payer.key"))?);
     let l1: SolanaRpcL1Client = VaultClient::new(Arc::new(HttpRpc::new(rpc_url(&m))), &m, Some(payer), None)?;
     let sealer = sealer.map(load_solana_keypair).transpose()?;
-    let bill = Bill::of(&l1, &m, dir, sealer.as_ref(), payer_lamports, faucet_lamports)?;
+    let bill = Bill::for_hours(&l1, &m, dir, sealer.as_ref(), payer_lamports, faucet_lamports, hours)?;
     println!("{bill}");
     if let Some(k) = funder.map(load_solana_keypair).transpose()? {
         let has = l1.balance(&k.pubkey().to_bytes())?;
@@ -106,6 +110,10 @@ pub fn dry_run(dir: &Path, funder: Option<&Path>, sealer: Option<&Path>, payer_l
 
 /// `sealer` is the key of the manifest's sealer, which seals what no network before this one had sealed, and with `keep` gives up closing any of it.
 pub fn bootstrap(dir: &Path, funder: &Path, sealer: Option<&Path>, keep: bool, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
+    bootstrap_for(dir, funder, sealer, keep, payer_lamports, faucet_lamports, crate::bill::PRODUCER_HOURS)
+}
+
+pub(crate) fn bootstrap_for(dir: &Path, funder: &Path, sealer: Option<&Path>, keep: bool, payer_lamports: u64, faucet_lamports: u64, hours: u32) -> Result<(), String> {
     let m = NetworkManifest::load(dir.join("network.toml"))?;
     // Before anybody is paid: a vault that no circuit is named for is refused when it is opened, which is after the purses and the token.
     crate::vault_program::circuits_named(&m)?;
@@ -117,12 +125,12 @@ pub fn bootstrap(dir: &Path, funder: &Path, sealer: Option<&Path>, keep: bool, p
         return Err("this is mainnet, and the network's token is one for tests".into());
     }
     let sealer = sealer.map(load_solana_keypair).transpose()?.map(Arc::new);
-    open(&l1, &m, dir, &funder, sealer, keep, payer_lamports, faucet_lamports)
+    open(&l1, &m, dir, &funder, sealer, keep, payer_lamports, faucet_lamports, hours)
 }
 
 /// The same for a client of the network's payer and operator, on whichever L1 it is of.
 #[allow(clippy::too_many_arguments)]
-fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: &Keypair, sealer: Option<Arc<Keypair>>, keep: bool, payer_lamports: u64, faucet_lamports: u64) -> Result<(), String> {
+fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: &Keypair, sealer: Option<Arc<Keypair>>, keep: bool, payer_lamports: u64, faucet_lamports: u64, hours: u32) -> Result<(), String> {
     let circuits = m.genesis_pool.as_ref().filter(|p| p.shown_to_l1 && m.custody.is_none());
     let keys = dir.join("keys");
     let key = |name: &str| load_solana_keypair(keys.join(name)).map(Arc::new);
@@ -153,7 +161,7 @@ fn open<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, funder: 
         }
     }
     // All of it is counted before the first is paid.
-    let bill = Bill::of(l1, m, dir, sealer.as_deref(), payer_lamports, faucet_lamports)?;
+    let bill = Bill::for_hours(l1, m, dir, sealer.as_deref(), payer_lamports, faucet_lamports, hours)?;
     // An attempt that stopped when the circuits were sealed left what it had lent for them with the authority, whose key is this network's alone.
     if let Some(p) = bill.purses.iter().find(|p| p.to == authority.pubkey() && p.lent == 0) {
         let over = p.has.saturating_sub(p.lamports()?);

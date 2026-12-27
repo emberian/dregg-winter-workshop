@@ -34,12 +34,47 @@ struct Seen {
     last_refusal: Option<String>,
     /// What the payer had when it was last asked for.
     payer: Option<(u64, Instant)>,
-    /// Estimated lamports per busy day and remaining whole hours after rent.
-    budget: Option<(u64, u64)>,
+    /// Lamports per day, remaining hours after rent and seconds of observations used.
+    budget: Option<(u64, u64, u64)>,
+    balances: VecDeque<(Instant, u64)>,
 }
 
 /// A sequencer whose payer has less than this many lamports cannot settle for long: a batch settled by proof cost 793,000 on Devnet (docs/guide/monitoring.md), so it is some 25 batches.
 pub const LEAST_PAYER: u64 = 20_000_000;
+/// Net spend over the last hour, starting afresh on a top-up. Moving
+/// lamports between liquid funds and kept rent does not move this balance.
+/// Wait ten minutes for a sample. With no observed spend use the budget.
+fn recent(samples: &mut VecDeque<(Instant, u64)>, now: Instant, balance: u64) -> Option<(u64, u64)> {
+    if samples.back().is_some_and(|p| balance > p.1) {
+        samples.clear();
+    }
+    while samples.front().is_some_and(|p| now.duration_since(p.0).as_secs() > 3600) {
+        samples.pop_front();
+    }
+    samples.push_back((now, balance));
+    let &(then, had) = samples.front()?;
+    let secs = now.duration_since(then).as_secs();
+    if secs < 600 || had <= balance {
+        return None;
+    }
+    let daily = (u128::from(had - balance) * 86_400).div_ceil(u128::from(secs));
+    Some((daily.min(u128::from(u64::MAX)) as u64, secs))
+}
+
+#[test]
+fn idle_purse_rate_tracks_recent_spending_and_resets_on_funding() {
+    let mut values = VecDeque::new();
+    let start = Instant::now();
+    let mut sample = |secs, balance| recent(&mut values, start + Duration::from_secs(secs), balance);
+    assert_eq!(sample(0, 1000), None);
+    assert_eq!(sample(590, 900), None);
+    assert_eq!(sample(600, 900), Some((14_400, 600)));
+    assert_eq!(sample(4200, 800), Some((2400, 3600)));
+    assert_eq!(sample(4201, 2000), None);
+    assert_eq!(sample(4801, 2000), None);
+    assert_eq!(sample(5401, 1900), Some((7200, 1200)));
+}
+
 /// How often the payer's balance is asked for: a provider counts the calls.
 const PAYER_EVERY: Duration = Duration::from_secs(30);
 
@@ -88,9 +123,11 @@ impl L1Watch {
 
     pub fn settler_has(&self, liquid: u64, held: u64, reserve: u64, daily: u64) {
         let mut s = self.seen();
-        s.payer = Some((liquid, Instant::now()));
+        let now = Instant::now();
+        s.payer = Some((liquid, now));
         let free = liquid.saturating_sub(reserve.saturating_sub(held));
-        s.budget = Some((daily, crate::bill::hours(free, daily)));
+        let (rate, secs) = recent(&mut s.balances, now, liquid.saturating_add(held)).unwrap_or((daily, 0));
+        s.budget = Some((rate, crate::bill::hours(free, rate), secs));
     }
 
     pub fn begins(&self, action: &str) {
@@ -128,7 +165,7 @@ impl L1Watch {
         let s = self.seen();
         json!({
             "answered_ms_ago": s.answered.map(|t| t.elapsed().as_millis() as u64), "patience_ms": self.patience.as_millis() as u64, "error": s.error, "actions_taken": s.taken, "actions_refused": s.refused,
-            "payer_hours_left": s.budget.map(|p| p.1), "payer_lamports_per_day": s.budget.map(|p| p.0.to_string()),
+            "payer_sample_seconds": s.budget.map(|p| p.2), "payer_hours_left": s.budget.map(|p| p.1), "payer_lamports_per_day": s.budget.map(|p| p.0.to_string()),
             "last_refusal": s.last_refusal, "payer_lamports": s.payer.map(|p| p.0.to_string()), "doing": s.doing.as_ref().map(|d| json!({ "action": d.0, "for_ms": d.1.elapsed().as_millis() as u64 })),
         })
     }
@@ -231,8 +268,8 @@ const METRICS: &[(&str, bool, &str, &str)] = &[
     ("l1_action_milliseconds", false, "How long the L1 action in hand has taken so far; absent when there is none", "/l1/doing/for_ms"),
     ("l1_actions_taken_total", true, "L1 actions that were carried out", "/l1/actions_taken"),
     ("l1_actions_refused_total", true, "L1 actions that failed or had no answer", "/l1/actions_refused"),
-    ("payer_hours_left", false, "Whole hours of producer fees at the busy-day estimate after settlement rent", "/l1/payer_hours_left"),
-    ("payer_lamports_per_day", false, "Estimated producer fees per busy day in lamports", "/l1/payer_lamports_per_day"),
+    ("payer_hours_left", false, "Estimated whole hours of producer fees after settlement rent", "/l1/payer_hours_left"),
+    ("payer_lamports_per_day", false, "Estimated daily producer spend in lamports", "/l1/payer_lamports_per_day"),
     ("payer_lamports", false, "What the account has that pays for this node's transactions; absent where there is none", "/l1/payer_lamports"),
     ("vault_seq", false, "Number of the batch L1 settles next", "/vault/seq"),
     ("vault_inbox", false, "First entry of L1's queue that no settled batch took in", "/vault/inbox"),

@@ -63,8 +63,8 @@ Every name begins with `solana_squared_` and has the label `role`.
 | `till_owed_lamports` | it grows while `payer_lamports` is high: payments to provers fail |
 | `till_unsettled_proofs`, `till_log_frames` | the first grows with `batches_unsettled`. The second is cut when more than half of it is about settled proofs, and grows without end only if that fails |
 | `alarms_total` | it rises. The label `kind` says what the node found: the table below |
-| `payer_hours_left` | on a proof network with several producers, the watch warns at six whole hours or less and clears after funding above that level. See `l1.payer_hours_left` in `/status` |
-| `payer_lamports_per_day` | [estimated daily fees](operating.md) at the starting stake. Hours use the balance after reserving settlement rent and fees, counting rent already held for this payer's checks and claims once |
+| `payer_hours_left` | on a proof network with several producers, the watch warns at 24 whole hours or less and again at six. The warning clears above 24 hours. See `l1.payer_hours_left` in `/status` |
+| `payer_lamports_per_day` | net spend over the last hour, scaled to a day. A top-up restarts sampling. With less than ten minutes of samples or no net spend the node uses [the busy-day estimate](operating.md) at the starting stake. `l1.payer_sample_seconds` is zero for this fallback. Hours use the balance after reserving settlement rent and fees, counting rent already held for this payer's checks and claims once |
 | `payer_lamports` | near what a day of batches costs (below). This account pays for the transactions, and lends Solana the account of each check. A sequencer is not ready under 20,000,000 |
 | `wal_bytes`, `disk_free_bytes` | the disk is filling: the first is the node's own log, the second all that is left where its directory is, whoever fills it |
 | `disk_refuses` | 1. The node's last write failed, and it signs nothing. `disk_error` in `/status` says why |
@@ -81,7 +81,7 @@ These are goals to start from, and not measured ones. Set your own after a [rehe
 | No entry of the queue waits for half of its window | `vault_queue_slots_left` below half of `lease_slots` |
 | The end is far | `solana_squared_vault_wind_slots_left < 1512000`, a week at 0.4 seconds a slot |
 | Nobody signs twice | `increase(solana_squared_alarms_total{kind=~"two_seals|two_blocks|two_statements|equivocation|broken_preconf"}[1h]) > 0` |
-| Settling is paid for | `solana_squared_payer_hours_left <= 6 or solana_squared_payer_lamports < 100000000` |
+| Settling is paid for | `solana_squared_payer_hours_left <= 24 or solana_squared_payer_lamports < 100000000` |
 
 A metric that a node has nothing to say of is left out, and an alert on a missing one is another rule: `absent(solana_squared_ready{role="sequencer"})`. A node starts its count of alarms anew when it restarts. Scrape `/metrics` on the private network, a few times a minute: each asks the node's state machine.
 

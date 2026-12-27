@@ -430,6 +430,9 @@ pub enum Commands {
         /// Lamports that the payer has at least, beside what it deposits. Without it it has what sealing the keys, settling and some days of fees take.
         #[arg(long, default_value_t = 0)]
         payer_lamports: u64,
+        /// Busy hours of fees to fund per producer, in addition to the settlement reserve.
+        #[arg(long, default_value_t = crate::bill::PRODUCER_HOURS, value_parser = clap::value_parser!(u32).range(1..))]
+        producer_hours: u32,
         /// Lamports that the key of the network's faucet is brought up to. Zero: it is left as it is, and a faucet under it has nothing to give.
         #[arg(long, default_value_t = 0)]
         faucet_lamports: u64,
@@ -959,9 +962,9 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
                 Ok(())
             }
         },
-        Commands::Bootstrap { dir, funder_key, dry_run, sealer_key, keep_sealed, payer_lamports, faucet_lamports } => match funder_key {
-            Some(k) if !dry_run => crate::bootstrap::bootstrap(&dir, &k, sealer_key.as_deref(), keep_sealed, payer_lamports, faucet_lamports),
-            k => crate::bootstrap::dry_run(&dir, k.as_deref(), sealer_key.as_deref(), payer_lamports, faucet_lamports),
+        Commands::Bootstrap { dir, funder_key, dry_run, sealer_key, keep_sealed, payer_lamports, faucet_lamports, producer_hours } => match funder_key {
+            Some(k) if !dry_run => crate::bootstrap::bootstrap_for(&dir, &k, sealer_key.as_deref(), keep_sealed, payer_lamports, faucet_lamports, producer_hours),
+            k => crate::bootstrap::dry_run_for(&dir, k.as_deref(), sealer_key.as_deref(), payer_lamports, faucet_lamports, producer_hours),
         },
         Commands::SeedDemo(args) => crate::demo_seed::run(&args),
         Commands::CohortSeed(args) => {

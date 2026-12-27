@@ -39,7 +39,7 @@ fn a_network_costs_what_its_bill_says() {
     println!("{first}");
     let payer = key("payer.key").pubkey().to_bytes();
     rpc.airdrop(&funder.pubkey().to_bytes(), first.lacks().unwrap() - 1).unwrap();
-    let e = open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000).unwrap_err();
+    let e = open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000, crate::bill::PRODUCER_HOURS).unwrap_err();
     assert!(e.contains("nobody was paid"), "{e}");
     assert_eq!(l1.balance(&payer).unwrap(), 0);
     rpc.airdrop(&funder.pubkey().to_bytes(), 1).unwrap();
@@ -51,7 +51,7 @@ fn a_network_costs_what_its_bill_says() {
     VaultClient::new(rpc.clone(), &m, Some(authority.clone()), None).unwrap().seal_circuits(&m, false).unwrap();
     // It costs the fees of that sealing once more, and none of what was lent.
     rpc.airdrop(&funder.pubkey().to_bytes(), 20_000_000).unwrap();
-    open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000).unwrap();
+    open(&l1, &m, &dir, &funder, None, false, 0, 7_000_000, crate::bill::PRODUCER_HOURS).unwrap();
     assert!(l1.balance(&of.to.to_bytes()).unwrap() < 200_000_000);
     assert!(l1.balance(&payer).unwrap() >= l1.needs_to_settle(&m.execution).unwrap(), "sealing took what settling needs");
 
@@ -94,7 +94,7 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     println!("{first}");
     // To the lamport, where nothing is interrupted.
     rpc.airdrop(&funder.pubkey().to_bytes(), first.lacks().unwrap()).unwrap();
-    open(&l, &a, &of_a, &funder, Some(sealer.clone()), true, 0, 0).unwrap();
+    open(&l, &a, &of_a, &funder, Some(sealer.clone()), true, 0, 0, crate::bill::PRODUCER_HOURS).unwrap();
     let left = l.balance(&sealer.pubkey().to_bytes()).unwrap();
 
     let (b, of_b) = made("b", &sealer.pubkey(), Some(&a));
@@ -104,7 +104,7 @@ fn a_second_network_goes_by_what_the_first_one_sealed() {
     assert!(sealed(&first) > 0 && sealed(&second) == 0);
     assert_eq!((second.sealed.len(), second.sealed.iter().filter(|s| s.2.is_some()).count()), (3, 0), "all there, and closed by nobody");
     rpc.airdrop(&funder.pubkey().to_bytes(), second.lacks().unwrap()).unwrap();
-    open(&l, &b, &of_b, &funder, None, false, 0, 0).unwrap();
+    open(&l, &b, &of_b, &funder, None, false, 0, 0, crate::bill::PRODUCER_HOURS).unwrap();
     assert_eq!(l.balance(&sealer.pubkey().to_bytes()).unwrap(), left, "the sealer paid nothing for the second");
     let close = |at: Pubkey, k: &Arc<Keypair>, l: &InMemoryLiteSvmL1| {
         let ix = Instruction { program_id: Pubkey::new_from_array(verifier), accounts: vec![AccountMeta::new(k.pubkey(), true), AccountMeta::new(at, false)], data: vec![wire::OP_CLOSE_VK] };

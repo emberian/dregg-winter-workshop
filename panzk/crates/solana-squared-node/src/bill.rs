@@ -46,6 +46,13 @@ pub(crate) fn fees_per_day(m: &NetworkManifest, i: usize) -> Option<u64> {
     share_per_day(&m.stakes(), i, m.slot_len)
 }
 
+pub(crate) const PRODUCER_HOURS: u32 = 36;
+
+fn fee_budget(daily: u64, hours: u32) -> u64 {
+    // At most 10,800 draws per day for the whole network at slot_len = 1.
+    ((u128::from(daily) * u128::from(hours)).div_ceil(24) as u64).max(FEES_OF_ONE)
+}
+
 pub(crate) fn hours(fees: u64, daily: u64) -> u64 {
     (u128::from(fees) * 24 / u128::from(daily)).min(u128::from(u64::MAX)) as u64
 }
@@ -56,6 +63,9 @@ fn idle_purses_cover_a_busy_day_by_stake() {
     let daily = |i| share_per_day(&stakes, i, 2).unwrap();
     assert_eq!((0..5).map(daily).sum::<u64>(), 5_400 * 1_125_000);
     assert_eq!(daily(0), daily(4) * 3);
+    assert_eq!(hours(fee_budget(daily(1), PRODUCER_HOURS), daily(1)), 36);
+    assert_eq!(hours(fee_budget(daily(1), 12), daily(1)), 12);
+    assert_eq!(fee_budget(1, 1), FEES_OF_ONE);
     assert_eq!(hours(daily(1), daily(1)), 24);
     assert_eq!(hours(daily(1) / 4, daily(1)), 6);
     assert_eq!(hours(0, daily(4)), 0);
@@ -174,6 +184,10 @@ impl Bill {
     /// Of the network in `dir`, for a client `l1` of its payer. `sealer` is the key of the manifest's sealer, which seals what is not there yet; without it the payer and the
     /// authority do. `at_least` is what the payer is brought up to beside what it deposits, if its parts come to less, and `faucet` what the faucet's key is.
     pub fn of<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, sealer: Option<&Keypair>, at_least: u64, faucet: u64) -> Result<Self, String> {
+        Self::for_hours(l1, m, dir, sealer, at_least, faucet, PRODUCER_HOURS)
+    }
+
+    pub(crate) fn for_hours<R: L1Rpc>(l1: &VaultClient<R>, m: &NetworkManifest, dir: &Path, sealer: Option<&Keypair>, at_least: u64, faucet: u64, target: u32) -> Result<Self, String> {
         const SWEPT: &str = "what is left of it, by `solana-squared sweep`";
         const LENT: &str = "within the minute of each settlement, to the same key, and from there by a transfer";
         const CLOSED: &str = "when the key that sealed them closes their accounts, after the network has ended";
@@ -191,7 +205,7 @@ impl Bill {
 
         let producer = |i: usize, fallback: Part| {
             let Some(daily) = fees_per_day(m, i) else { return fallback };
-            let budget = daily.max(FEES_OF_ONE);
+            let budget = fee_budget(daily, target);
             part(format!("producer {i} fees at {} SOL per busy day, about {} hours", sol(daily), hours(budget, daily)), budget, SWEPT)
         };
         let mut of_payer = vec![producer(0, part("fees of the batches it settles", FEES_OF_THE_PAYER, SWEPT)), part("lent to Solana while it settles a batch", lent, LENT)];
