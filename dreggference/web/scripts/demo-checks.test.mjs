@@ -116,6 +116,11 @@ test("only the selected request and a matching settled batch pass the gate", asy
   const keeper = observeSwap(context, url);
   context.emit("request", { method: () => "POST", url: () => url + "/swap/keeper", response: () => reply });
   assert.equal(await keeper(), reply);
+  // An order that the wallet proves first is sent a while after the press.
+  const late = observeSwap(context, url);
+  setTimeout(() => context.emit("request", { method: () => "POST", url: () => url + "/swap", response: () => reply }), 300);
+  await assert.rejects(observeSwap(context, url)(), /did not submit/);
+  assert.equal(await late(5_000), reply);
   const check = () => checkClearing(reply, url, before, "test", 100);
   state = { batches: "3", of: { spent: [input], leaves: [receipt.money, "other"] }, cleared: { seq: "2", amount: "1", filled: 2 } };
   await assert.rejects(check(), /nullifier/);

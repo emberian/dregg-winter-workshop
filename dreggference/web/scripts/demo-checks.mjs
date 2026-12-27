@@ -292,9 +292,11 @@ export function observeSwap(context, nodeUrl) {
     }
   }
   context.on("request", start);
-  return async () => {
+  // `wait`: how long the wallet may still take to send it, which proves an order before it does.
+  return async (wait = 0) => {
+    for (const end = Date.now() + wait; !request && Date.now() < end;) await delay(250);
     context.off("request", start);
-    if (!request) throw new Error("The wallet did not submit to " + nodeUrl + "/swap");
+    if (!request) throw new Error("The wallet did not submit to " + nodeUrl + "/swap" + (wait ? ` in ${wait / 1000} s` : ""));
     return request.response();
   };
 }

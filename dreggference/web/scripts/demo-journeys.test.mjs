@@ -686,7 +686,8 @@ row("private: SOL swapped for the token out of private notes, and what came of i
       await until("smaller-batch privacy review", async () => { await v.noFailure(); return dialog.isVisible(); });
       assert.match(await dialog.innerText(), /others in the batch may work out your order/i);
       await page.getByRole("button", { name: "Approve", exact: true }).click();
-      response = await retrySwap();
+      // The wallet proves the order again before it sends it.
+      response = await retrySwap(T);
     }
   }
   await until("private payout or collection", async () => (await balance()).token > had.token || await collect.isVisible());
