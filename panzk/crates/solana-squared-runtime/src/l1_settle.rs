@@ -12,14 +12,13 @@
 //! (`dsig_solana_wire::semvm::pieces`). The settlement goes out behind them, before the last of them is seen ([`Settling::rush`]), and it is what is waited for until it is
 //! confirmed. It is one transaction with the end of the work: a batch's deposits and exits are told, and the vault settles.
 //!
-//! The work of a batch, the check of its proof or the run of its items, is in one account at an address that the payer and the vault
+//! The check of a batch proof is in one account at an address that the payer and the vault
 //! determine. Whoever restarts with the payer's key finds it there without having kept anything. One who settles batch after batch keeps the account of the check, and the
 //! next proof is written over the last one; whoever settles one batch closes it with the settlement. The claims that a batch leaves are shown in another account like
 //! it ([`Settling::claims`]), as the first part of the same work: it goes on from what is shown there, and is closed with the check.
 
 use dsig_solana_wire::bridge_vault::members_root;
 use dsig_solana_wire::samasika::slot_at;
-use dsig_solana_wire::ledger_run::{Counters, RUN_LEN, Run};
 
 use super::*;
 use crate::rehearse_config::Part;
@@ -52,15 +51,12 @@ const ROUNDS: usize = 16;
 pub(super) const HEAD: usize = 8 * machine::c::LEN + size_of::<settle::Batch>();
 /// Records of deposits closed by one transaction.
 pub(super) const CLOSED_AT_ONCE: usize = 16;
-/// The number of the run that settles a batch, among those of its payer ([`VaultClient::run_address`]).
-const SETTLEMENT_RUN: u64 = u64::MAX;
 
 /// What L1 does before the vault settles.
 pub(super) enum Work<'a> {
     /// The vault takes its committee's word.
     Vouched,
     Check(Check<'a>),
-    Run(Steps<'a>),
     #[cfg(feature = "last-proof")]
     Last(LastCheck<'a>),
 }
@@ -110,13 +106,6 @@ pub(super) struct Check<'a> {
     pub flows: [&'a [Crossing]; 2],
     /// What shows L1 the claims it leaves.
     pub shown: Option<&'a Shown>,
-}
-
-/// The run of a batch's items.
-pub(super) struct Steps<'a> {
-    pub opening: &'a [u8],
-    /// The items, by transaction.
-    pub packed: Vec<Vec<u8>>,
 }
 
 impl Check<'_> {
@@ -185,34 +174,6 @@ impl Check<'_> {
         }
         let b = settle::batch(&mut w).ok_or("a check shorter than its layout")?;
         Ok(b.told().is_none() || (settle::digest(&b.vault), b.seq + self.between.len() as u64) == (h.instance, h.seq))
-    }
-}
-
-impl Steps<'_> {
-    /// How many of its transactions' items the run in `held` has taken; `None` when it is not this one.
-    fn taken(&self, held: &[u8], payer: Address, h: &Header, v: &[u8]) -> Result<Option<usize>, String> {
-        let Some(held) = <&[u8; RUN_LEN]>::try_from(held).ok().and_then(Run::read) else { return Ok(None) };
-        // As `RUN_OPEN` begins it.
-        let o = self.opening;
-        if o.len() != 3 * 32 + 4 * 8 {
-            return Err("not the opening of a ledger".into());
-        }
-        let root = |at: usize| words(&o[at..at + 32]).try_into().expect("4 words");
-        let mut c = Counters::default();
-        (c.acc, c.done, c.reg) = (root(0), root(32), root(64));
-        (c.vault, c.fees, c.slot, c.bond) = (u64_at(o, 96)?, u64_at(o, 104)?, u64_at(o, 112)?, u64_at(o, 120)?);
-        c.inst = words(&v[vault::V_EXECUTION..vault::V_WINDOW]).try_into().expect("4 words");
-        (c.inbox, c.seq) = (u64_at(v, vault::V_INBOX)?, h.seq);
-        let mut run = Run::new(payer, h.instance, bytes_at(v, vault::V_INBOX_CHAIN)?, c);
-        for (n, items) in self.packed.iter().enumerate() {
-            if run == held {
-                return Ok(Some(n));
-            }
-            if run.items(&HostKeccak256, items).is_err() {
-                return Ok(None);
-            }
-        }
-        Ok((run == held).then_some(self.packed.len()))
     }
 }
 
@@ -419,7 +380,12 @@ impl<R: L1Rpc> VaultClient<R> {
 
     /// Where the accounts of a settlement's work are that this payer has, and what closes each.
     pub(super) fn of_settling(&self) -> Result<[(Pubkey, u8); 3], String> {
-        Ok([(self.check_address()?.0, vault::CHECK_CLOSE), (self.claims_address()?.0, vault::CLAIMS_CLOSE), (self.run_address(SETTLEMENT_RUN)?, vault::RUN_CLOSE)])
+        Ok([
+            (self.check_address()?.0, vault::CHECK_CLOSE),
+            (self.claims_address()?.0, vault::CLAIMS_CLOSE),
+            // Recover rent from an interrupted settlement made by an older client.
+            (self.run_address(u64::MAX)?, vault::RUN_CLOSE),
+        ])
     }
 
     /// Close the accounts of a settlement's work that this payer has, and the records of the deposits that were taken in ([`L1Action::Tidy`]).
@@ -561,7 +527,6 @@ impl<R: L1Rpc> Settling<'_, R> {
             Work::Check(_) => Ok(self.l1.check_address()?.0),
             #[cfg(feature = "last-proof")]
             Work::Last(_) => Ok(self.l1.check_address()?.0),
-            Work::Run(_) => self.l1.run_address(SETTLEMENT_RUN),
         }
     }
 
@@ -641,14 +606,10 @@ impl<R: L1Rpc> Settling<'_, R> {
                     let room = || Ok::<_, String>(!self.claims_wait()? || l1.balance(&self.by.pubkey().to_bytes())? >= SETTLING_FEES + l1.rpc.rent_exempt_minimum(MOST_OF_NOTES + space)?);
                     return Ok((c.fits(&held.data, h)? || self.keep && c.goes_in(&held, |n| l1.rpc.rent_exempt_minimum(n))?) && room()?);
                 }
-                let Some(held) = self.account()? else { return Ok(false) };
-                match &self.work {
-                    Work::Run(r) => Ok(r.taken(&held, l1.payer()?.pubkey().to_bytes(), h, &l1.vault_data()?)?.is_some()),
-                    _ => Ok(false),
-                }
+                Ok(false)
             }
             SettlementOp::Clear => {
-                let op = if matches!(self.work, Work::Run(_)) { vault::RUN_CLOSE } else { vault::CHECK_CLOSE };
+                let op = vault::CHECK_CLOSE;
                 let payer = l1.payer()?;
                 self.sent(&[l1.ix(vec![signer(payer), rw(self.address()?)], vec![op])], &[payer], CALL_UNITS)
             }
@@ -660,7 +621,6 @@ impl<R: L1Rpc> Settling<'_, R> {
             SettlementOp::Rush => self.rush(),
             SettlementOp::Work => match &self.work {
                 Work::Check(_) => Ok(self.claims()? && self.check()?),
-                Work::Run(_) => self.run(),
                 _ => Ok(false),
             },
             SettlementOp::Settle => self.finish(),
@@ -695,12 +655,8 @@ impl<R: L1Rpc> Settling<'_, R> {
 
     /// Make the work's account and begin it, in one transaction.
     fn make(&mut self) -> Result<bool, String> {
-        let (l1, payer) = (self.l1, self.l1.payer()?);
+        let l1 = self.l1;
         let all = match &self.work {
-            Work::Run(r) => {
-                let data = [&[vault::RUN_OPEN][..], &SETTLEMENT_RUN.to_le_bytes(), r.opening].concat();
-                vec![l1.ix(vec![signer(payer), ro(l1.vault()), rw(self.address()?), ro(SYSTEM)], data)]
-            }
             Work::Check(c) => {
                 let (at, seed) = l1.check_address()?;
                 l1.check_opened(c, at, &seed, self.keep)?
@@ -709,33 +665,6 @@ impl<R: L1Rpc> Settling<'_, R> {
         };
         // Whatever is made after this goes on from it, so a block that has it is enough. But one that is refused is refused for good.
         self.sent_all(&[Call::new(all, CALL_UNITS)], false)
-    }
-
-    /// Send a call of the work. A refusal counts only if the account is as it was before: otherwise a transaction of an earlier attempt landed after all,
-    /// this one was made for what was there before it, and the next attempt goes on from what is.
-    pub(super) fn step(&mut self, account: Pubkey, seen: &[u8], instructions: &[Instruction], units: u32) -> Result<bool, String> {
-        let took = self.sent(instructions, &[self.l1.payer()?], units)?;
-        if !took && self.l1.rpc.data_prefix(&account, seen.len())?.as_deref() != Some(seen) {
-            return Err(format!("the work of batch {} moved on under this attempt: {}", self.h.seq, self.refused.join("; ")));
-        }
-        Ok(took)
-    }
-
-    /// Add the items that the run does not have.
-    fn run(&mut self) -> Result<bool, String> {
-        let (l1, payer, run) = (self.l1, self.l1.payer()?, self.address()?);
-        let mut held = self.account()?.ok_or("the run's account is gone")?;
-        let Work::Run(r) = &self.work else { return Ok(false) };
-        let taken = r.taken(&held, payer.pubkey().to_bytes(), self.h, &l1.vault_data()?)?;
-        let Some(taken) = taken else { return self.no("the run is not this batch's") };
-        for items in r.packed[taken..].to_vec() {
-            let data = [&[vault::RUN_ITEMS][..], &items].concat();
-            if !self.step(run, &held, &[l1.ix(vec![signer(payer), rw(run)], data)], HEAVY_UNITS)? {
-                return Ok(false);
-            }
-            held = self.account()?.ok_or("the run's account is gone")?;
-        }
-        Ok(true)
     }
 
     /// Whether one transaction has room for these.
@@ -962,7 +891,7 @@ impl<R: L1Rpc> Settling<'_, R> {
         if !matches!(self.work, Work::Vouched) {
             let at = self.address()?;
             accounts.push(ro(at));
-            let op = if matches!(self.work, Work::Run(_)) { vault::RUN_CLOSE } else { vault::CHECK_CLOSE };
+            let op = vault::CHECK_CLOSE;
             if !self.keep {
                 close.push(l1.ix(vec![signer(self.by), rw(at)], vec![op]));
             }
@@ -1015,7 +944,7 @@ impl<R: L1Rpc> Settling<'_, R> {
             return Ok(true);
         }
         // It was sent as soon as a block had the end of the check. If that block is gone it was refused for that, and the work is still to be gone on with.
-        if flying.is_empty() && !matches!(self.work, Work::Vouched | Work::Run(_)) {
+        if flying.is_empty() && !matches!(self.work, Work::Vouched) {
             let there = self.l1.rpc.data_prefix(&self.address()?, HEAD)?.map(|d| words(&d));
             if !there.is_some_and(|w| w.len() * 8 == HEAD && w[machine::c::PHASE] >= machine::DONE) {
                 return Err(format!("the block with the end of batch {}'s check was lost: {}", self.h.seq, self.refused.join("; ")));

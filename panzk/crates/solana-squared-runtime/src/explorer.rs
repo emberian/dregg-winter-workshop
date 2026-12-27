@@ -642,7 +642,6 @@ fn named(m: &NetworkManifest) -> Result<Named, String> {
     let (by, room) = match &m.execution {
         L1ExecutionKind::L1ZkProof { room, .. } => ("proof", room_name(room)),
         L1ExecutionKind::CommitteeFastPath => ("committee", ""),
-        _ => ("run", ""),
     };
     // What a batch of the room has place for.
     let room = ROOMS.iter().find(|r| r.0 == room).map_or(Value::Null, |(name, r)| json!({ "name": name, "deposits": r.deposits + r.credits, "transactions": r.transactions, "exits": r.exits, "accounts": r.creates }));

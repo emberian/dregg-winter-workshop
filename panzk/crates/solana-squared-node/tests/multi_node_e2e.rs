@@ -1095,8 +1095,12 @@ fn a_counter_crosses_and_comes_home_only_with_registered_evidence() {
 /// watchtower freezes the vault when the slots are over, and everything in it goes to whose it is, on what the light client serves.
 #[test]
 fn a_dead_committee_leaves_nothing_in_the_vault() {
-    // L1 runs each batch of this ledger itself, so it can open its state. A pool's account has no holder to escape with: there is none.
-    let n = Net::up(L1ExecutionKind::StepLedgerRun);
+    // Only accounts with holders participate in this wind-out.
+    let n = Net::with(|o| {
+        o.execution = L1ExecutionKind::in_room("open");
+        o.pool = false;
+    });
+    assert_eq!(n.status()["settled_by"], "proof");
     assert!(n.m().genesis_pool.is_none());
     let rent = n.see().rent_exempt_minimum;
     assert_eq!(n.see().vault_lamports, rent);
@@ -1113,7 +1117,7 @@ fn a_dead_committee_leaves_nothing_in_the_vault() {
     for (to, amount) in [(hashes[0], 5_000_000), (address_of(&account_of(&holder)), 3_000_000), (carol, 2_000_000)] {
         n.deposit(&to, amount);
     }
-    // One pays the other, and somebody on L1: transactions that L1 runs, with their one-time signatures.
+    // One pays the other, and somebody on L1: the batch proof covers both one-time signatures.
     let home = addr(&user(72));
     n.l1.airdrop_rpc(&home, RENT).unwrap();
     let pay = |to: Option<Root>, lamports: u64, slot: u64, salt: Root| {

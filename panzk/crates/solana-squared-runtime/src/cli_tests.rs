@@ -143,11 +143,14 @@ fn a_program_with_another_book_does_not_begin_on_a_network() {
     crate::core::NodeCore::open(&RoleConfig::load(&made.light_client).unwrap(), &mine).unwrap();
 }
 
-/// A vault that can be frozen begins with nothing that could not leave it.
+/// The operator can choose a proof vault without a genesis pool.
 #[test]
-fn a_vault_that_winds_out_begins_without_a_pool() {
+fn a_proof_vault_can_begin_without_a_pool() {
     let tmp = tempfile::tempdir().unwrap();
-    let made = generate_cluster_configs(&KeygenOptions { execution: L1ExecutionKind::StepLedgerRun, ..small(tmp.path().join("net")) }).unwrap();
+    let made = generate_cluster_configs(&KeygenOptions { pool: false, execution: L1ExecutionKind::in_room(ROOM), ..small(tmp.path().join("net")) }).unwrap();
+    assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "net", "--execution", "step-ledger-run"]).is_err());
+    assert!(serde_json::from_str::<L1ExecutionKind>(r#"{"mode":"step-ledger-run"}"#).is_err());
+    assert_eq!(made.manifest.cipherclerk_network_json().unwrap()["settledBy"], "proof");
     assert!(made.manifest.genesis_pool.is_none());
     assert!([POOL, NOTES].iter().all(|k| made.manifest.genesis_ledger().unwrap().get(&key_of(k)).is_none()));
 }
@@ -804,7 +807,7 @@ esac
 }
 
 /// A network that proofs settle has the vault beside a verifier where it is asked for, with the keys of that vault's programs, and otherwise the vault that checks each proof
-/// itself: its manifest has no custody that could not be opened. A vault that runs each item itself cannot use a separate verifier.
+/// itself: its manifest has no custody that could not be opened.
 #[test]
 fn a_proof_network_has_the_vault_it_was_made_for() {
     let tmp = tempfile::tempdir().unwrap();
@@ -820,8 +823,6 @@ fn a_proof_network_has_the_vault_it_was_made_for() {
         assert_eq!(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes(), id, "{name}");
     }
     assert!(crate::vault_program::note(&beside.manifest).is_none());
-    let run = KeygenOptions { custody: true, execution: L1ExecutionKind::StepLedgerRun, ..small(tmp.path().join("run")) };
-    assert!(generate_cluster_configs(&run).is_err_and(|e| e.contains("proofs settle")));
 }
 
 /// Every TCP client sees public messages and exactly one local secret. An old dealer has no new identity.

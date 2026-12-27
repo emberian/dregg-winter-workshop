@@ -1449,7 +1449,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         Some(2) => return Err("two seat-vouched relays require at least 3 committee members (two seats beside the operator)".into()),
         Some(k) => return Err(format!("--relays {k}: only 0 or 2 relays are supported (blind streams route through two distinct seat-vouched relays)")),
     };
-    let has_pool = o.pool && o.execution != L1ExecutionKind::StepLedgerRun;
+    let has_pool = o.pool;
     // An entry names what each member's vote weighs, so a wallet that pins it counts stake as consensus and L1 do.
     let stakes = o.producers.iter().map(|s| s.checked_mul(MIN_BOND)).collect::<Option<Vec<_>>>().ok_or("a stake that is too large")?;
     if has_pool && flow_ceremony::threshold(n as usize, &stakes).is_none() {
@@ -1546,7 +1546,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         None
     };
     let secrets: Vec<[u8; 32]> = members.iter().map(|m| m.1).collect();
-    let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun;
+    let takes = (o.slot_orders || !o.producers.is_empty()) && n - f >= 2;
     let seating = match &o.producers[..] {
         [] => Seating::each(&roster),
         stakes => Seating::by_stake(o.seats, stakes).ok_or_else(|| {
@@ -1559,7 +1559,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         return Err(uneven(&o.producers, "envelopes", "--tickets 0"));
     }
     let ticket_slab = (o.tickets != 0 && crate::tickets::takes(&roster, &stakes)).then(|| crate::tickets::keygen(&roster, &stakes, &secrets, fresh("tickets")?, o.tickets)).transpose()?;
-    let tibe_master_pk = (o.effective_lattice_tibe() && n - f >= 2 && o.execution != L1ExecutionKind::StepLedgerRun)
+    let tibe_master_pk = (o.effective_lattice_tibe() && n - f >= 2)
         .then(|| crate::tibe::keygen(&roster, &seating, &secrets, fresh("lattice tibe")?, o.tibe_profile, &keys_dir))
         .transpose()?;
     let slot_keys = if takes && tibe_master_pk.is_none() {
@@ -1713,7 +1713,7 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         producers,
     };
     let chain = manifest.name_ledger()?;
-    // L1 is shown what private notes and their pool do where it checks proofs, and nobody shows it where it runs the batches itself. A vault can be frozen, and then an
+    // L1 is shown what private notes and their pool do where it checks proofs. A vault can be frozen, and then an
     // account leaves by its holder's word: a pool and a shielded account have no holder, so what is in them then stays.
     let mut pool = has_pool.then_some(pool);
     // A pool whose orders a batch's proof takes in, where the vault takes roots: L1 has no other way to know of them.

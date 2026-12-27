@@ -340,8 +340,6 @@ fn enough_is_what_the_network_needs() {
     assert_eq!((works(&p, &[]), works(&p, &["committee-1", "prover-0", "light-client"])), ((true, true), (true, true)));
     assert_eq!((works(&p, &["committee-1", "committee-3"]), works(&p, &["sequencer"])), ((false, true), (false, true)));
     assert_eq!((works(&p, &["prover-0", "prover-1"]), works(&p, &["sequencer", "prover-0"])), ((false, false), (false, true)));
-    let by_run = Plan { execution: L1ExecutionKind::StepLedgerRun, ..plan() };
-    assert_eq!(works(&by_run, &["sequencer"]), (false, false));
     // Of 40, 30, 20 and 10 more than two thirds have to be there.
     let many = Plan { stakes: vec![40, 30, 20, 10], members: 0, ..plan() };
     assert_eq!((works(&many, &["producer-2", "producer-3"]), works(&many, &["producer-1", "producer-3"]), works(&many, &["sequencer"])), ((true, true), (false, true), (false, true)));

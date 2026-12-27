@@ -108,10 +108,9 @@ impl Plan {
             all => quorum(self.stakes.iter().enumerate().filter(|(i, _)| !makers.contains(i)).map(|s| s.1).sum(), all),
         };
         let members = self.members == 0 || self.members.saturating_sub(away(|p| *p == Part::Member)) >= self.quorum;
-        // Whoever made a certified batch settles it, or a prover does in its place; where L1 checks a proof a prover has to make it, and where L1 runs the items only their maker has them.
+        // Whoever made a certified batch settles it, or a prover does in its place; where L1 checks a proof a prover has to make it.
         let settled = match self.execution {
             L1ExecutionKind::CommitteeFastPath => made || (provers > 0 && proved),
-            L1ExecutionKind::StepLedgerRun => made,
             L1ExecutionKind::L1ZkProof { .. } => proved,
         };
         (made && members && proved, settled)

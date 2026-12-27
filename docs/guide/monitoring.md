@@ -96,7 +96,7 @@ An alarm is also a line `ALARM <kind>: …` in the node's log, and `alarms` in `
 | `two_seals` | the watchtower | A seat signed two seals of one number: of an entry of the vault's log, or of the inputs of one batch. Producers tell the watchtowers each signature when it comes, and members those of a seal they open for. Where `stake.so` holds the bond it is taken for this, a tenth to the finder and the rest burnt. **A vault that checks proofs itself takes nothing for it, and today no alarm sounds there** |
 | `committee_double_vote`, `committee_bad_release` | a sequencer | A member voted for two batches in one round, or released what does not open the batch. `detail` names the member |
 | `zoda_strip` | the watchtower | The operator signed data that does not open under its header |
-| `batch_late`, `wind_out` | the watchtower | A batch waits for its operator, or none came for so long that the vault is wound out |
+| `wind_out` | the watchtower | No batch settled before the wind-out deadline. The watchtower submits a request to wind out the vault |
 | `batch_unprovable` | a sequencer | A batch was not proposed because nobody could prove it, or a locked one cannot be proved. Of one that was not proposed, the action that spoiled it is refused and the others go into the next |
 | `root_not_made` | a sequencer | No prover made [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) that it had asked for. They settle one by one, and others for a while. Look at whether the provers have the memory for a root |
 | `root_refused` | a sequencer | Solana did not take [one proof of many batches](provers.md#when-more-batches-come-than-solana-takes-one-by-one) after four attempts. They settle one by one |

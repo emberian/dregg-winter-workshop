@@ -52,8 +52,6 @@ impl RoleKind {
 pub enum L1ExecutionKind {
     /// Vault trusts a `(t, N)` committee quorum (`V_EXECUTION == [0; 32]`).
     CommitteeFastPath,
-    /// L1 executes the step ledger's items directly (`RUN_OPEN` + `RUN_ITEMS`).
-    StepLedgerRun,
     /// L1 verifies transparent `SemVm` proofs over `GF(2^192)` (`CHECK_*`) and establishes claims (`CLAIMS_*`).
     L1ZkProof {
         /// The room of a batch that settles alone, and the digest of its sealed key in hex: `<room>:<digest>`.
@@ -408,7 +406,6 @@ pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZk
         return if execution.custody_room() { deployed_chain(id, profile, programs) } else { Ok(None) };
     }
     match execution {
-        L1ExecutionKind::StepLedgerRun => return Err("direct step ledgers cannot run deployed programs".into()),
         L1ExecutionKind::L1ZkProof { root, .. } => {
             let expected = execution.tree()?.ok_or("deployed programs require a pinned execution tree")?;
             let keys = crate::core::tree_keys()?;

@@ -583,7 +583,7 @@ ssq-custody-seats	solana-squared-runtime	lib	-	quorum_seat:: core::settlement_te
 ssq-custody-seats	panzk-ledger	lib	-	solana_squared::step::approval::	light	-	-
 settle-clean-restart	solana-squared-runtime	lib	last-proof	l1::external::decider::ssqbdec1_noncurrent_header_recovers_both_accounts	light	-	--exact --nocapture
 ssq-node-on-lean	solana-squared-node	test:unified_log_multi_seat	-	multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth direct_l1_unified_log_and_240_deposit_anti_dos_flood confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit	light	-	--nocapture
-explorer	solana-squared-runtime	lib	-	explorer:: l1::tests::a_proof_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one l1::tests::a_nested_run_item_gets_its_own_transaction	light	-	--nocapture
+explorer	solana-squared-runtime	lib	-	explorer:: l1::tests::a_proof_vault_over_http l1::tests::a_vault_that_checks_proofs_settles_by_one	light	-	--nocapture
 fi-demo	solana-squared-runtime	lib	-	front::tests faucet::tests	light	-	-
 fi-demo	solana-squared-web	lib	-	front::tests confine::tests	light	-	-
 ssq-crossing	panzk-zkvm	test:solana_squared_crossing	-	the_deployed it_gives a_program an_account a_holder_makes the_rent a_search token	light	-	--nocapture
@@ -768,7 +768,7 @@ fable-pool5-notes-out	panzk-notes	lib	-	the_blocks_of_level_zero_hold_what_the_a
 fable-pool5-notes-out	panzk-ledger	lib	-	a_note_is_proved_for_the_verifier_on_solana	heavy	-	--nocapture
 fable-pool5-notes-out	panzk-zkvm	test:solana_squared_e2e	-	notes_leave_the_frozen_vault	heavy	-	--nocapture
 astra-q3-frozen-rights	panzk-zkvm	test:solana_squared_e2e	-	frozen_step_bearer_redemption	heavy	-	--nocapture
-hiding-shielded	solana-squared-runtime	lib	-	wire::hiding_account_wire_keeps_the_clear_tag	light	-	--exact
+hiding-shielded	solana-squared-runtime	lib	-	wire::hiding_account_wire_keeps_the_clear_tag wire::shielded_wire_rejects_retired_tag_and_keeps_bought	light	-	--exact
 hiding-shielded	panzk-ledger	lib	-	solana_squared::shielded_amm::hiding::tests::	light	-	--nocapture
 tachyon-routed	panzk-notes	lib	-	solana_squared::routed_nullifiers::hiding	light	-	--nocapture
 partition-exit	dsig-solana-wire	lib	std	frozen_prices_cover_the_last_of_sixty_four_legs	light	-	-

@@ -58,7 +58,6 @@ use super::Checks;
 use crate::book::{NO_ROOM, PublicItem, envelope_of, again, touches, Assembled, Draft, Entry, PublicPart, account_of, assemble, blind_fee, blind_fee_message, intent_of, spends};
 use crate::config::{L1ExecutionKind, load_ed25519_signing_key};
 use crate::l1_shown::Shown;
-use crate::l1::RUN_SHOWN;
 use crate::slots::{self, slot_fees};
 use crate::tibe::{self, SignedEcho, SignedOmega, SignedZeta, TibeKeys};
 use crate::anchor::{AnchorVote, SealVotes, SealWire, batch_seal};
@@ -795,8 +794,6 @@ struct Sequenced {
     a: Assembled,
     /// What the members sign of the state after it.
     after: After,
-    /// L1's opening of the ledger before it.
-    opening: Vec<u8>,
     /// The state before it, as the members name it.
     pre_state: [u8; 50],
     release: WireMsg,
@@ -4071,7 +4068,7 @@ impl Sequencer {
             deposits_wire: a.deposits.iter().map(|d| (hex::encode(d.to_bytes()), d.amount)).collect(),
             exits_wire: a.exits.iter().map(|e| (hex::encode(e.crossing().to_bytes()), e.amount)).collect(),
         };
-        let (opening, pre_state) = (self.head.ledger.l1_opening(), self.head.ledger.commitment());
+        let pre_state = self.head.ledger.commitment();
         // On the disk before anybody proves it. A batch that is made again after a restart says the same, and is heard once.
         out.extend(fee_events.into_iter().map(NodeEffect::Proofs));
         self.head = a.after.clone();
@@ -4090,7 +4087,6 @@ impl Sequencer {
         self.behind.insert(seq, Sequenced {
             a,
             after,
-            opening,
             pre_state,
             release,
             how: Arc::new(how),
@@ -4743,10 +4739,6 @@ impl Sequencer {
         let (header, Some(cert)) = (q.a.header, warrant(first)) else { return Ok(None) };
         let action = match &c.manifest.execution {
             L1ExecutionKind::CommitteeFastPath => L1Action::SettleBatch { header, cert },
-            L1ExecutionKind::StepLedgerRun => {
-                let items = q.a.batch.l1_items(RUN_SHOWN).ok_or("a batch with a claim that L1 has nobody to check")?;
-                L1Action::SettleLedgerRun { header, cert, opening: q.opening.clone(), items }
-            }
             L1ExecutionKind::L1ZkProof { .. } => {
                 let Some(proof_words) = q.l1_proof.clone() else { return Ok(None) };
                 let [vk_words, book_words] = super::vault_key(&c.manifest)?;

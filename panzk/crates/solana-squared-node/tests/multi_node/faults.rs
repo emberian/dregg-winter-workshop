@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use dsig_solana_wire::ledger_run::{RUN_LEN, RUN_SEED};
 use solana_squared_node::core::{execute_prover_job, strip_message};
 use solana_squared_node::wire::{ProverJob, ProverOutput};
 
@@ -172,16 +171,15 @@ impl Net {
 
 // --- 1. The sequencer is killed in the middle of a settlement ---
 
-/// L1 runs the items of each batch, so a settlement is several transactions: an account for the run, its items, the settlement, the account's end, the ends of the deposits'
-/// records. The sequencer is killed at each of them, once with the transaction on L1 and once without it. It starts from its log and what L1 has, and
-/// ends the same settlement: no batch is made twice, no account is left, and nobody pays its rent twice.
+/// Kill the sequencer at every transaction of a proof check, both before submission and after L1 has taken it.
+/// On restart the batch must settle exactly once and at most one account's rent can remain tied up.
 #[test]
 fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
     let mut wire = None;
-    let n = Net::made(|o| o.execution = L1ExecutionKind::StepLedgerRun, |made| wire = Some(Wire::before_the_sequencer(made)));
+    let n = Net::made(|o| { o.execution = L1ExecutionKind::in_room("open"); o.pool = false; }, |made| wire = Some(Wire::before_the_sequencer(made)));
     let wire = wire.unwrap();
     let (alice, payer) = (user(60), addr(&n.key("payer.key")));
-    let run = n.pda(&[RUN_SEED, &n.vault(), &payer, &u64::MAX.to_le_bytes()]);
+    let check = Pubkey::create_with_seed(&Pubkey::new_from_array(payer), &hex::encode(&n.vault()[..16]), &Pubkey::new_from_array(n.m().program_id().unwrap())).unwrap();
     n.open_account(&alice);
     n.still();
     // Nothing of a settlement is left to do at L1.
@@ -190,7 +188,8 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
         (s["l1"]["doing"].is_null() && s["vault"]["seq"] == n.see().seq && s["unsettled"] == 0).then_some(())
     };
     until("the sequencer to rest", rests);
-    let purse = || n.l1.balance(&payer).unwrap();
+    let held = || n.l1.balance(&check.to_bytes()).unwrap();
+    let purse = || n.l1.balance(&payer).unwrap() + held();
 
     // What one deposit costs whoever pays, when nothing happens.
     let mut total = 1_000_000;
@@ -198,8 +197,8 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
     n.deposit(&addr(&alice), total);
     until("the sequencer to rest", rests);
     let calm = was - purse() - total;
-    let rent = n.l1.rpc.rent_exempt_minimum(RUN_LEN).unwrap();
-    assert!(calm < rent, "{calm} lamports of fees, and a run's rent is {rent}");
+    let rent = held();
+    assert!(calm < rent, "{calm} lamports of fees, and the check account's rent is {rent}");
 
     let (begun, bond) = (n.see(), n.see().bonded);
     let (purse_before, paid_before) = (purse(), total);
@@ -207,6 +206,7 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
     for how in [Fault::Unanswered, Fault::Unsent] {
         for nth in 1.. {
             let before = n.see();
+            let funds = purse();
             let told = wire.cut(nth, how);
             n.l1.deposit(1_000 + u64::from(nth), &solana_key(&addr(&alice)), None).unwrap();
             total += 1_000 + u64::from(nth);
@@ -223,6 +223,7 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
             }
             cuts += 1;
             n.of.kill("sequencer").unwrap();
+            let settled = n.see().seq > before.seq;
             wire.change(|p| p.dead = false);
             n.of.start("sequencer").unwrap();
             n.still();
@@ -230,7 +231,13 @@ fn a_sequencer_killed_at_each_transaction_ends_its_settlement() {
             let after = n.see();
             assert_eq!(after.seq, before.seq + 1, "{how:?} {nth}: one batch");
             assert_eq!(after.vault_lamports, before.vault_lamports + 1_000 + u64::from(nth));
-            until("the run's account to be closed", || (n.l1.balance(&run.to_bytes()).unwrap() == 0).then_some(()));
+            // When SETTLE landed before the crash, Tidy may already have refunded the check.
+            // Charge only the deposit and transaction fees, whether the next proof reuses it or reopens it.
+            let escrow = held();
+            assert!(escrow == rent || (settled && escrow == 0), "{how:?} {nth}: {escrow} held after recovery");
+            let returned = n.l1.balance(&payer).unwrap() + escrow;
+            let fees = funds.checked_sub(returned + 1_000 + u64::from(nth)).expect("no credit from a restart");
+            assert!(fees <= calm + rent / 4, "{how:?} {nth}: {fees} in fees, {escrow} still held");
             assert_eq!(n.shown(&key_of(&addr(&alice))).lamports, total);
         }
     }

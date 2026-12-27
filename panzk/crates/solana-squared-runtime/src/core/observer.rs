@@ -177,8 +177,6 @@ impl Worker {
                 self.busy = Some((OWN_JOB | seq, c.now_ms));
                 Ok(vec![NodeEffect::RunProverJob(job)])
             }
-            // The run's items are the operator's: they are not in this form in the published data.
-            L1ExecutionKind::StepLedgerRun => Ok(vec![alert("batch_late", format!("batch {seq} waits for its operator: L1 runs this vault's items"))]),
         }
     }
 

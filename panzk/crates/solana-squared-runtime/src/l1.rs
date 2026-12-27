@@ -500,15 +500,6 @@ pub enum L1Action {
         deposits: Vec<Crossing>,
         exits: Vec<Crossing>,
     },
-    /// Settle a batch of a vault that names a step ledger by running its items on L1 (`RUN_OPEN`, `RUN_ITEMS`, `SETTLE`, `RUN_CLOSE`).
-    SettleLedgerRun {
-        header: Header,
-        cert: Warrant,
-        /// `Ledger::l1_opening` of the ledger the batch starts from.
-        opening: Vec<u8>,
-        /// `Batch::l1_items` with [`RUN_SHOWN`] values of a signature to an item.
-        items: Vec<Vec<u8>>,
-    },
     /// Close what an attempt that was stopped after its batch settled left on L1: the account of its work, and the records of deposits taken in. Only when this
     /// payer has no settlement to go on with, whose work the account may be.
     Tidy,
@@ -627,7 +618,7 @@ const SYSTEM: Pubkey = Pubkey::new_from_array([0; 32]);
 
 /// Bytes a legacy transaction may have on the wire.
 const LEGACY_BYTES: usize = wire::SOLANA_LEGACY_TX_MAX_BYTES;
-/// Bytes of a proof, a key or a run's items in one transaction.
+/// Bytes of a proof or a key in one transaction.
 const CHUNK: usize = 3_600;
 /// How often a piece of those may fail with nothing of it written.
 const STANDS: u32 = 5;
@@ -652,14 +643,8 @@ const CRANK_UNITS: u32 = 1_350_000;
 const LANDED_INLINE: usize = 2_560;
 /// Bytes of an account and its opening that one has room for.
 const ESCAPED_INLINE: usize = 3_340;
-/// Values of a one-time signature in one item of a run ([`L1Action::SettleLedgerRun`]): as many as one transaction's units pay for when
-/// every chain is walked its whole length.
-pub const RUN_SHOWN: usize = 52;
 /// Values of a consent's signature in one transaction, which is then a legacy one.
 const CONSENT_SHOWN: usize = 16;
-/// Compute units a run's item takes for each hash it makes, rounded up, and what a transaction of items may use.
-const HASH_UNITS: usize = 6_000;
-const ITEM_UNITS: usize = 1_250_000;
 /// Accounts asked for in one `getMultipleAccounts`.
 pub(crate) const MOST_ACCOUNTS: usize = 100;
 
@@ -716,14 +701,12 @@ pub fn room_name(room: &str) -> &str {
     room.split_once(':').map_or(room, |(name, _)| name)
 }
 
-/// What the vault is opened with as `V_EXECUTION`: zero for one that takes its committee's word, the step ledger's name for one that
-/// runs batches, and the name of that and of the sealed keys that it takes proofs under for one that checks proofs ([`L1ExecutionKind::keys`]). A proving vault is named by its keys, so
+/// What the vault is opened with as `V_EXECUTION`: zero for one that takes its committee's word, or the name of the ledger and of the sealed keys that it takes proofs under for one that checks proofs ([`L1ExecutionKind::keys`]). A proving vault is named by its keys, so
 /// its manifest has their digests ([`sealed_key_digest`]).
 pub fn execution_name(manifest: &NetworkManifest) -> Result<[u8; 32], String> {
     let instance = manifest.step_chain()?.instance();
     match &manifest.execution {
         L1ExecutionKind::CommitteeFastPath => Ok([0; 32]),
-        L1ExecutionKind::StepLedgerRun => Ok(wide(&instance)[..32].try_into().expect("32 bytes")),
         of @ L1ExecutionKind::L1ZkProof { .. } => Ok(settle::name(&HostKeccak256, &instance, of.keys()?.as_flattened())),
     }
 }
@@ -839,46 +822,6 @@ fn tipped_tx(instructions: &[Instruction], by: &[&Keypair], units: u32, tip: u64
         VersionedMessage::V1(v1::Message::try_compile_with_config(&payer, instructions, blockhash, config).map_err(|e| format!("{e:?}"))?)
     };
     VersionedTransaction::try_new(message, by).map_err(|e| format!("signing: {e:?}"))
-}
-
-/// Hash allowance for packing a run. Each path starts after the tag and the fixed words of
-/// Batch::l1_items. A nested path climbs two roots per tree and may also expand a singleton.
-/// Give those items and the ones with multiple paths a transaction of their own.
-fn item_hashes(item: &[u8]) -> usize {
-    const ALONE: usize = ITEM_UNITS.div_ceil(HASH_UNITS);
-    let path = |words: usize, hashes| if item.get(1 + 8 * words) == Some(&1) { hashes } else { ALONE };
-    match item.first() {
-        Some(&ledger_run::DEPOSIT) => path(25, 72),
-        Some(&ledger_run::CREDIT) => path(14, 76),
-        Some(&ledger_run::ARRIVE) => path(15, 80),
-        Some(&ledger_run::LEG) => path(32, 84),
-        Some(&ledger_run::REGISTER) => path(5, 69),
-        Some(&ledger_run::END) => path(1, 66),
-        Some(&(ledger_run::CREATE | ledger_run::UPGRADE)) => ALONE,
-        Some(&(ledger_run::BEGIN | ledger_run::EXIT | ledger_run::BOUNCE)) => 4,
-        // Three steps of a chain at most, and one into the key.
-        Some(&ledger_run::SHOWN) => 4 * item.get(1).copied().unwrap_or(0) as usize,
-        Some(&ledger_run::KEY_PATH) => 10,
-        _ => 1,
-    }
-}
-
-/// `items` in as few transactions' data as they fit, in order.
-fn pack_items(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let (mut out, mut data, mut units) = (Vec::new(), Vec::new(), 0);
-    for item in items {
-        let cost = item_hashes(item) * HASH_UNITS;
-        if !data.is_empty() && (data.len() + item.len() > CHUNK || units + cost > ITEM_UNITS) {
-            out.push(std::mem::take(&mut data));
-            units = 0;
-        }
-        data.extend(item);
-        units += cost;
-    }
-    if !data.is_empty() {
-        out.push(data);
-    }
-    out
 }
 
 // --- What the driver needs of a cluster ---
@@ -2372,9 +2315,6 @@ impl<R: L1Rpc> L1Adapter for VaultClient<R> {
             L1Action::SettleLastProof { header, cert, proof, deposits, exits } => {
                 self.settle(header, cert, Work::Last(settling::LastCheck { proof, flows: [deposits, exits] }), false)
             }
-            L1Action::SettleLedgerRun { header, cert, opening, items } => {
-                self.settle(header, cert, Work::Run(Steps { opening, packed: pack_items(items) }), false)
-            }
             L1Action::Tidy => self.tidy(),
             L1Action::ClaimExit { first, exits, index } => self.legacy_exit(*first, exits, *index, &LegacyPaths::new(), None),
             L1Action::LandAccount { first, exits, index, owner, data } => {
@@ -2490,7 +2430,7 @@ mod external;
 #[path = "l1_settle.rs"]
 mod settling;
 pub use settling::{most_at_once, word_fits};
-use settling::{Check, Steps, Work};
+use settling::{Check, Work};
 
 #[path = "l1_slab.rs"]
 mod slab;

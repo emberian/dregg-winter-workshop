@@ -250,7 +250,7 @@ fn prove_payments<L: L1Adapter>(
 /// operator that promised twice slashed, and the next committee.
 #[test]
 fn a_proof_vault_over_http() {
-    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
+    let (n, mut ledger, keys) = step_net();
     let local = n.open();
     let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
     let l = n.client(&server.url);
@@ -382,7 +382,7 @@ fn a_proof_vault_over_http() {
 /// paid beside them, for a fee and no more: two exits to one address too, of which only the larger opens it. What waited is paid when there is something at its address.
 #[test]
 fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
-    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
+    let (n, mut ledger, keys) = step_net();
     let local = n.open();
     let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
     let l = n.client(&server.url);
@@ -424,7 +424,7 @@ fn whoever_pays_a_batch_out_adds_nothing_of_its_own() {
 /// somebody else has it paid back.
 #[test]
 fn an_operator_that_is_away_keeps_its_stake() {
-    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
+    let (n, mut ledger, keys) = step_net();
     let l = n.open();
     let (bond, me) = (n.manifest.min_bond, n.manifest.operator_pubkey().unwrap());
     let (h, settle) = prove_payments(&n, &l, &mut ledger, &keys[0], &[]);
@@ -580,13 +580,12 @@ fn root_of(a: &Address) -> Root {
     step::narrow(&solana_key(a)).unwrap()
 }
 
-/// The network with a ledger of `A` and `B`, accounts of one-time keys, settled as `execution` says.
-fn step_net(execution: impl FnOnce(&NetworkManifest) -> L1ExecutionKind) -> (Net, Ledger, [Keys; 2]) {
+/// The network with a ledger of `A` and `B`, accounts of one-time keys, settled by proof.
+fn step_net() -> (Net, Ledger, [Keys; 2]) {
     let (mut n, keys) = (net(), [21, 22].map(|k| Keys::new([k; 32])));
     let accounts = [A, B].iter().zip(&keys).map(|(k, v)| (root_of(k), step::account(&v.vk(), &[1, 0, 0, 0]))).collect();
     let ledger = Ledger::genesis(accounts, &[]).unwrap();
     n.manifest.genesis_ledger_hex = hex::encode(ledger.to_snapshot_bytes());
-    n.manifest.execution = execution(&n.manifest);
     (n, ledger, keys)
 }
 
@@ -724,7 +723,7 @@ impl Give for SolanaRpcL1Client {
 #[test]
 fn a_wallet_signs_the_deposit_that_a_code_asks_for() {
     use solana_signer::Signer as _;
-    let (n, ..) = step_net(|_| L1ExecutionKind::StepLedgerRun);
+    let (n, ..) = step_net();
     let l = n.open();
     let (wallet, other) = (solana_keypair::Keypair::new(), solana_keypair::Keypair::new());
     let me = wallet.pubkey().to_bytes();
@@ -741,31 +740,6 @@ fn a_wallet_signs_the_deposit_that_a_code_asks_for() {
     assert_eq!(l.observe_vault().unwrap().vault_lamports, held + 4_000_000);
 }
 
-/// L1 runs the batch's items, whatever the quorum signs, and then lets everybody out. Over HTTP.
-#[test]
-fn a_step_ledgers_vault_runs_its_batch_and_winds_out_over_http() {
-    let (n, ledger, keys) = step_net(|_| L1ExecutionKind::StepLedgerRun);
-    let local = n.open();
-    let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
-    let l = n.client(&server.url);
-    l.deposit(20_000_000, &solana_key(&A), None).unwrap();
-    let exits = [Exit::pay([0xE1; 32], 1_000_000)];
-    let b = batch(&n.manifest, &ledger, &keys, &exits[0].recipient);
-    let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
-    let run = |h: &Header| L1Action::SettleLedgerRun {
-        header: *h,
-        cert: n.certify(h, &[0, 1, 2]).into(),
-        opening: ledger.l1_opening(),
-        items: b.l1_items(RUN_SHOWN).unwrap(),
-    };
-    refused(l.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2, 3]))), "InvalidInstructionData");
-    // All of them sign a state the batch does not leave. The run is closed again, so the good one can be made.
-    refused(l.execute_action(&run(&Header { post_state: [9; 50], ..h })), DENIED);
-    let units = l.execute_action(&run(&h)).unwrap();
-    println!("a batch of three actions run and settled: {units} units");
-    everybody_leaves(&n, &l, &|n| l.warp_slots_rpc(n).unwrap(), b.ledger(), &keys, &h, &exits);
-}
-
 /// L1 checks a proof of the batch under the key its vault names, and settles by it.
 #[test]
 fn a_vault_that_checks_proofs_settles_by_one() {
@@ -773,7 +747,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     let counts = ROOMS[0].1.counts().unwrap();
     let exits = [Exit::pay([0xE1; 32], 1_000_000)];
     // The key names the vault, so the proof is made before there is one.
-    let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
+    let (mut n, ledger, keys) = step_net();
     let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::COMMON, &counts, [5; 32]).unwrap();
     let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
     n.manifest.execution = L1ExecutionKind::in_room("small");
@@ -874,6 +848,16 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     }
     assert_eq!(l.observe_vault().unwrap().state, after.commitment());
     everybody_leaves(&n, &l, &|n| l.warp_slots(n).unwrap(), &after, &keys, &h, &exits);
+
+    // The HTTP client can also settle and wind out the same proved ledger.
+    {
+        let local = n.open();
+        let server = LiteSvmRpcServer::spawn(&local, "127.0.0.1:0").unwrap();
+        let remote = n.client(&server.url);
+        remote.deposit(20_000_000, &solana_key(&A), None).unwrap();
+        remote.execute_action(&by_proof(&h, &proof_words)).unwrap();
+        everybody_leaves(&n, &remote, &|slots| remote.warp_slots_rpc(slots).unwrap(), &after, &keys, &h, &exits);
+    }
 
     // Another vault like it, whose L1 answers no transaction. Somebody sent lamports to where the check will be.
     let calm = n.open();
@@ -1313,7 +1297,7 @@ impl Net {
 /// vault after it. A record that is missing while the vault stands still is an error, and a queue that never stands still ends in one.
 #[test]
 fn a_vault_is_observed_in_one_state_while_batches_settle() {
-    let (n, mut ledger, keys) = step_net(|m| m.execution.clone());
+    let (n, mut ledger, keys) = step_net();
     let l = n.open();
     let real = |keys: &[Pubkey]| l.rpc.accounts(keys).unwrap();
     l.deposit(5_000_000, &solana_key(&A), None).unwrap();
@@ -1613,7 +1597,7 @@ fn a_batch_of_each_room_by_either_program() {
         let programs = Programs::read(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), room).unwrap();
         let counts = ROOMS.iter().find(|r| r.0 == room).unwrap().1.counts().unwrap();
         let exits = [Exit::pay([0xE1; 32], 1_000_000)];
-        let (mut n, ledger, keys) = step_net(|m| m.execution.clone());
+        let (mut n, ledger, keys) = step_net();
         let (proof, after) = batch(&n.manifest, &ledger, &keys, &exits[0].recipient).prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
         let (vk_words, proof_words) = (proof.key(&programs).unwrap(), proof.words().unwrap());
         n.manifest.execution = L1ExecutionKind::in_room(format!("{room}:{}", hex::encode(sealed_key_digest(&vk_words))));
@@ -1705,7 +1689,7 @@ mod by_last_proof {
             let programs = Programs::read(&workshop().join("panzk/crates/panzk-zkvm/artifacts/sem_vm/solana_squared_l1"), room).unwrap();
             let counts = ROOMS.iter().find(|r| r.0 == room).unwrap().1.counts().unwrap();
             let exits = [Exit::pay([0xE1; 32], 1_000_000)];
-            let (n, ledger, ledger_keys) = step_net(|m| m.execution.clone());
+            let (n, ledger, ledger_keys) = step_net();
             let b = batch(&n.manifest, &ledger, &ledger_keys, &exits[0].recipient);
             let (proof, after) = b.clone().prove_l1(Opening1::of_room(room), &counts, [5; 32]).unwrap();
             Proved { n, proof, after, programs, exits, checker, ledger_keys, batch: b }
@@ -1902,80 +1886,10 @@ mod by_last_proof {
     }
 }
 
-#[test]
-fn a_nested_run_item_gets_its_own_transaction() {
-    // The two addresses share a hashed digit. The first two deposits touch a single tree,
-    // the third splits a leaf, and the fourth updates the earlier account under that split.
-    let (a, b) = ([1231, 0, 0, 0], [37303, 0, 0, 0]);
-    let ledger = Ledger::genesis(vec![(a, step::account(&Keys::new([27; 32]).vk(), &[1, 0, 0, 0]))], &[]).unwrap();
-    let mut batch = Batch::new([9; 4], &ledger);
-    for key in [a, a, b, a] {
-        batch.deposit(key, 1).unwrap();
-    }
-    let items = batch.l1_items(RUN_SHOWN).unwrap();
-    assert_eq!(pack_items(&items), vec![items[..2].concat(), items[2].clone(), items[3].clone()]);
-}
-
-/// The payer of a run stops at every transaction; one that stopped after the vault settled, or in the run of another batch, leaves an account that the
-/// next attempt closes; and when the operator is gone for good, somebody else settles the batch from nothing.
-#[test]
-fn a_run_goes_on_where_it_stopped() {
-    let (n, ledger, keys) = step_net(|_| L1ExecutionKind::StepLedgerRun);
-    let exits = [Exit::pay([0xE1; 32], 1_000_000)];
-    let b = batch(&n.manifest, &ledger, &keys, &exits[0].recipient);
-    let open = || {
-        let l = n.open();
-        l.deposit(20_000_000, &solana_key(&A), None).unwrap();
-        let h = next(&l, l.vault_address, b.ledger().commitment(), &exits);
-        (l, h)
-    };
-    let run = |h: &Header, items: Vec<Vec<u8>>| L1Action::SettleLedgerRun {
-        header: *h,
-        cert: n.certify(h, &[0, 1, 2]).into(),
-        opening: ledger.l1_opening(),
-        items,
-    };
-    let items = b.l1_items(RUN_SHOWN).unwrap();
-    // It is made, given its items, and settled by, which closes it.
-    let sends = pack_items(&items).len() as u64 + 2;
-    for loses in [Loses::Answers, Loses::Both] {
-        let (l, h) = open();
-        let payer = l.payer().unwrap().pubkey().to_bytes();
-        let before = l.balance(&payer).unwrap();
-        assert_eq!(settles_when_nothing_is_answered(&n, &l, &run(&h, items.clone()), loses).0, sends);
-        assert_eq!(l.observe_vault().unwrap().seq, 1);
-        assert!(before < l.balance(&payer).unwrap() + l.rpc.rent_exempt_minimum(dsig_solana_wire::ledger_run::RUN_LEN).unwrap(), "only fees are gone");
-    }
-
-    // A run that stopped where this one never does is no beginning of it.
-    let (l, h) = open();
-    let cut = n.cutting(&l, Loses::Answers);
-    let other = vec![items[0].clone()];
-    (0..2).for_each(|_| drop(cut.execute_action(&run(&h, other.clone())).unwrap_err()));
-    let at = l.run_address(u64::MAX).unwrap();
-    assert!(l.account(&at).unwrap().is_some());
-    l.execute_action(&run(&h, items.clone())).unwrap();
-    assert!(l.account(&at).unwrap().is_none());
-
-    // The operator is gone in the middle. Whoever has the batch settles it then, with an account of its own.
-    let (l, h) = open();
-    let gone = n.cutting(&l, Loses::Answers);
-    (0..3).for_each(|_| drop(gone.execute_action(&run(&h, items.clone())).unwrap_err()));
-    let key = Keypair::new_from_array([0x77; 32]);
-    l.airdrop(&key.pubkey().to_bytes(), 1_000_000_000).unwrap();
-    let rescuer = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(key)), None).unwrap();
-    rescuer.execute_action(&run(&h, items.clone())).unwrap();
-    // The operator is back: its batch is settled, and it has its rent.
-    assert!(l.account(&at).unwrap().is_some());
-    l.execute_action(&run(&h, items)).unwrap();
-    assert!(l.account(&at).unwrap().is_none());
-    assert_eq!(l.observe_vault().unwrap().seq, 1);
-}
-
 /// An L1 proof hides nothing, and its seed is of what it proves: a prover that lost one makes the same again.
 #[test]
 fn a_lost_proof_is_made_again() {
-    let (n, ledger, keys) = step_net(|m| m.execution.clone());
+    let (n, ledger, keys) = step_net();
     let b = batch(&n.manifest, &ledger, &keys, &[0xE1; 32]);
     let tape = b.proving_tape();
     let job = crate::wire::ProverJob::L1TransparentSpan {
@@ -2298,8 +2212,6 @@ fn a_vault_ends_only_at_a_time_it_named() {
     let proof = &plain.manifest.execution;
     assert!(matches!(proof, L1ExecutionKind::L1ZkProof { .. }));
     for (execution, wind, ok) in [
-        (L1ExecutionKind::StepLedgerRun, 0, false),
-        (L1ExecutionKind::StepLedgerRun, 1_000, true),
         (proof.clone(), 0, false),
         (proof.clone(), vault::MAX_WIND_SLOTS, false),
         (proof.clone(), vault::MAX_WIND_SLOTS - plain.manifest.lease_slots, true),

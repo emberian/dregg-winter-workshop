@@ -558,7 +558,7 @@ const SEALS_AT_ONCE: u64 = 64;
 /// The first and the last batch that `a` settles.
 fn settles(a: &L1Action) -> Option<(u64, u64)> {
     match a {
-        L1Action::SettleBatch { header, .. } | L1Action::SettleLedgerRun { header, .. } => Some((header.seq, header.seq)),
+        L1Action::SettleBatch { header, .. } => Some((header.seq, header.seq)),
         L1Action::SettleExternal { frame, .. } => Some((frame.batch, frame.batch)),
         L1Action::SettleTrustlessProof { header, between, .. } => Some((header.seq - between.len() as u64, header.seq)),
         #[cfg(feature = "last-proof")]
@@ -711,7 +711,6 @@ fn name_of(a: &L1Action) -> &'static str {
         L1Action::SettleTrustlessProof { .. } => "SettleTrustlessProof",
         #[cfg(feature = "last-proof")]
         L1Action::SettleLastProof { .. } => "SettleLastProof",
-        L1Action::SettleLedgerRun { .. } => "SettleLedgerRun",
         L1Action::Tidy => "Tidy",
         L1Action::ClaimExit { .. } => "ClaimExit",
         L1Action::LandAccount { .. } => "LandAccount",
@@ -2896,7 +2895,6 @@ mod tests {
                 header, cert: cert(), deposits: vec![], exits: vec![],
                 proof: crate::l1::last_proof::LastProof { program: key, circuit: key, state: 0, bytes: vec![] },
             },
-            SettleLedgerRun { header, cert: cert(), opening: vec![], items: vec![] },
             Tidy,
             ClaimExit { first: 0, exits: vec![], index: 0 },
             LandAccount { first: 0, exits: vec![], index: 0, owner: key, data: vec![] },

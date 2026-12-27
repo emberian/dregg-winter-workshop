@@ -271,7 +271,6 @@ pub fn asks(m: &NetworkManifest) -> Vec<(&'static str, Vec<u8>)> {
     }
     match m.execution {
         L1ExecutionKind::CommitteeFastPath => {}
-        L1ExecutionKind::StepLedgerRun => l.push(("a batch that L1 runs", vec![v::RUN_OPEN])),
         L1ExecutionKind::L1ZkProof { .. } => {
             l.push(("the key that proofs are checked with", vec![w::OP_FREEZE_VK]));
             if cfg!(feature = "last-proof") {
@@ -554,8 +553,6 @@ mod tests {
         // A committee's network asks its own vault program for them, as before.
         assert_eq!(crossing_id(&NetworkManifest { programs: proofs_small_with_spl.programs.clone(), ..legacy_committee.clone() }), Ok(None));
         assert!(note(&legacy_committee).unwrap().contains("(36)"));
-        let runs = note(&manifest(|o| o.execution = L1ExecutionKind::StepLedgerRun)).unwrap();
-        assert!(runs.contains("a batch that L1 runs (42)"), "{runs}");
         // What is named is taken, whatever it has.
         let m = proofs_open;
         let file = tempfile::NamedTempFile::new().unwrap();
