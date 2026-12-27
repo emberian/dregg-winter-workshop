@@ -86,13 +86,3 @@ test("one public standings request verifies each account and keeps results in ma
   assert.deepEqual(result[2].value, [2]);
   assert.match(result[1].reason.message, /another market/);
 });
-
-test("a node without standings still serves individual market notes and openings", async () => {
-  const node = new Node("https://legacy.example");
-  globalThis.fetch = async (url, init) => {
-    if (!init.body) return Response.json({ ok: { address: url.split("/").at(-1) } });
-    const q = JSON.parse(init.body);
-    return q.venue === "standings" ? Response.json({ error: "unknown variant standings" }) : Response.json({ ok: { records: [q.address] } });
-  };
-  assert.deepEqual(await node.standings(["a", "b"]), ["a", "b"].map(address => ({ address, account: { address }, notes: { records: [address] } })));
-});

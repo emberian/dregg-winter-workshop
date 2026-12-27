@@ -213,7 +213,7 @@ export type VenueSettlement = VenueStatus & { venue: string; address: string };
 export type L1ProofsStatus = { room: string; target?: string; log_inv_rate?: number; venues?: { venue: string; vk: string }[] };
 export type NodeStatus = { role?: string; build?: string; settled_by?: "proof" | "committee"; l1Proved?: boolean; l1_proofs?: L1ProofsStatus };
 
-export type NodeState = { l1Proved?: boolean; flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string }) | null; window: { intent: string; until: string; crowd?: "private" | "trade_now" | "public_maker"; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; provenContracts?: ProvenContract[]; cells?: Evolving[]; agents?: Agent[] };
+export type NodeState = { l1Proved?: boolean; flowBuyLotFee?: string | null; venueProofs?: VenueSettlement[]; flowPendingBase?: string | null; pendingFlowSettles?: PendingFlow[]; batches: string; slot: string; commitment: string; light: string; of: (VenueStatus & Record<string, unknown> & { account: string; asset: string; pool: string; records: unknown[]; spent: string[] }) | null; pool: (VenueStatus & { lamports: string; tokens: string; /** What the pool keeps, in parts of 10,000. */ feeParts: string }) | null; window: { intent: string; until: string; crowd?: "private" | "trade_now" | "public_maker"; shut?: string }[]; /** Nullifiers of unspent notes that were in an opened sum: no order of one is taken again. */ openedNotes?: string[]; cleared: Cleared | null; contracts?: Contract[]; provenContracts?: ProvenContract[]; cells?: Evolving[]; agents?: Agent[] };
 /** The last batch of private swaps as everybody sees it: one order to the pool, one rate, how many were filled, and the intents that were not. */
 /** What a flow curve's clearing took beside the orders' own trades, each where the ledger has it (the node's `FlowFees`). The buy lots fund
  * `clearingFee`, included in the ledger credit `settlerFee`. The pool keeps `poolFee` on the residual. What it pays beyond the batch's
@@ -473,20 +473,12 @@ export class Node {
   feeQuote(bytes: number, bits: number, sealed: boolean): Promise<FeeQuote> {
     return this.#ask(`/fees/quote?bytes=${bytes}&trace_bits=${bits}&sealed=${sealed}`);
   }
-  /** One public snapshot for the positions view. Older nodes only know claim_notes. */
+  /** The account and the notes of each market of claims at `addresses`, as they were after one batch. */
   async standings(addresses: string[]): Promise<(MarketStanding | null)[]> {
     if (!addresses.length) return [];
-    try {
-      const rows = await this.marketQuote<(MarketStanding | null)[]>({ venue: "standings", addresses });
-      if (!Array.isArray(rows) || rows.length !== addresses.length) throw new Error("Incomplete market standings.");
-      return rows;
-    } catch (e) {
-      if (!(e instanceof Error && /unknown variant.*standings|unsupported.*standings/i.test(e.message))) throw e;
-      return Promise.all(addresses.map(async address => {
-        const [account, notes] = await Promise.all([this.account(address), this.marketQuote<Record<string, unknown>>({ venue: "claim_notes", address })]);
-        return { address, account, notes };
-      }));
-    }
+    const rows = await this.marketQuote<(MarketStanding | null)[]>({ venue: "standings", addresses });
+    if (!Array.isArray(rows) || rows.length !== addresses.length) throw new Error("Incomplete market standings.");
+    return rows;
   }
   /** What an order is sealed with for the batch that is being made. An error while a batch is with the committee. */
   slotKeys(): Promise<SlotKeys> { return this.#ask("/slot-keys"); }

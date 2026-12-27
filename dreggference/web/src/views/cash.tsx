@@ -7,7 +7,7 @@ import type { Chain } from "../chain";
 import { flowProof } from "../lib/settlement";
 import { TOKEN, ago, base58, decimal, dial, money, plainly, said, size, sol, some, token, units } from "../format";
 import type { Session } from "../session";
-import type { Cleared, ClearedFlow, NodeState } from "../../wallet-ext/src/node";
+import type { Cleared, ClearedFlow } from "../../wallet-ext/src/node";
 import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
@@ -20,8 +20,6 @@ import { TransportBadge, transportSummary } from "./transport";
 
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
-/** What the pool keeps, in parts of 10,000. A node of before 26 December 2026 does not say, and each of them has the manifest's 30. */
-const feeOf = (pool: NonNullable<NodeState["pool"]> & { feeParts?: string }) => BigInt(pool.feeParts ?? "30");
 
 type Way = "add" | "swap" | "limit" | "order" | "send" | "receive";
 const PRIVATE = [["swap", "Swap"], ["limit", "Limit order"]] as const;
@@ -271,7 +269,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
       const q = market && flowQuote(market, sell(), n, buyLotFee(), BigInt(l.lamports), BigInt(l.tokens));
       return q ? { give: n, pays: q.pays, impact: undefined } : { error: "The order must fund a whole lot at the current price." };
     }
-    const res = quoteConstantProductLocal(BigInt(l.lamports), BigInt(l.tokens), sell(), n, feeOf(l));
+    const res = quoteConstantProductLocal(BigInt(l.lamports), BigInt(l.tokens), sell(), n, BigInt(l.feeParts));
     recordQuoteMs(res.quoteMs);
     return res.paysAtoms > 0n ? { give: n, pays: res.paysAtoms, impact: res.impactPct } : { error: "Amount is too small for one atom of output." };
   });

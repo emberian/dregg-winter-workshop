@@ -34,8 +34,7 @@ export type Round = { seq: number; round: number; takes: boolean; waiting: numbe
 /** What a network has beside accounts that pay, as its node says in `GET /network`. */
 const PARTS = ["notes", "markets", "agents", "contracts", "provenTreasuries", "provenContracts", "programCalls", "layers", "names", "studio", "credentials", "provers", "proved"] as const;
 export type Runs = Record<typeof PARTS[number], boolean>;
-const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), notes: raw.notes === true || raw.oneTime === false,
-  proved: raw.settledBy === undefined ? raw.oneTime === true : raw.settledBy === "proof" }) as Runs;
+const runsOf = (raw: Record<string, unknown>) => ({ ...Object.fromEntries(PARTS.map(p => [p, raw[p] === true])), proved: raw.settledBy === "proof" }) as Runs;
 /** A network that this site shows. */
 export type Place = { url: string; name: string; runs: Runs; vault: string };
 /** The networks of this site (`solana-squared front`). A server that has one network and no such list says so with anything that is no JSON. */
