@@ -132,7 +132,7 @@ def executables(job):
     return [(os.path.normpath(Path(job["dir"]) / (d or ".")), e) for d, names in calls for e in names.split()]
 
 
-def build(jobs, old, logs, opts):
+def build(jobs, old, logs, opts, broken):
     records, pending = {}, {}
     for j in jobs.values():
         for d, exe in executables(j):
@@ -146,9 +146,21 @@ def build(jobs, old, logs, opts):
                 pending.setdefault(d, set()).add(exe)
     if not opts.no_build:
         for d, names in pending.items():
-            compile_exes(d, sorted(names), logs)
+            try:
+                compile_exes(d, sorted(names), logs)
+            except RuntimeError as e:
+                if not opts.batch:
+                    raise
+                say(str(e))
+                # A failed project build may still have built other executables.
+                # Lake alone decides which ones are usable, never file existence.
+                for exe in sorted(names):
+                    if subprocess.run(["lake", "build", "--no-build", "-q", exe], cwd=d,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                        broken.add((d, exe))
             for exe in names:
-                records[f"{d}:{exe}"] = lake_record(d, exe)
+                if (d, exe) not in broken:
+                    records[f"{d}:{exe}"] = lake_record(d, exe)
     return records
 
 
@@ -208,6 +220,7 @@ def rust_inputs(d):
 # forms in this manifest participate. A changed shell program needs a review
 # of its reads before it is eligible again.
 COMMANDS = {
+    "panzk/zklean-slbc-upgrade": "10a6ab548a3423e94bde5de2",
     "panzk/verifier-wallet-authority": "fb60777e26fcefcc9f5e80cb",
     "panzk/recorded-wallet-authority": "9bb73fda1a56d1bd77b07320",
     "dregg/weth-transfer-lean": "8d9249e781d3a97db767ad79",
@@ -317,15 +330,19 @@ def key(job, records, results, graph):
                 inputs.append(sha("scripts/riscv-rustc"))
             if "cargo-build-sbf" in cmd:
                 inputs.append(subprocess.check_output(["cargo-build-sbf", "--version"], timeout=10).decode())
-            if "cargo test" in cmd:
-                for d in dirs:
-                    tests = Path(d) / "tests"
-                    inputs.append(sources(str(p) for p in tests.rglob("*.rs")))
+            if re.search(r"cargo (?:\+\S+ )?(?:test|bench)\b", cmd):
+                roots = re.findall(r"(?:-p|--package) +([\w-]+)", cmd)
+                selected = [d for d in dirs if tomllib.loads((Path(d) / "Cargo.toml").read_text()).get("package", {}).get("name") in roots]
+                if not roots or len(selected) != len(set(roots)):
+                    raise ValueError("unresolved test inputs")
+                for d in selected:
+                    for sub in ("tests", "benches", "src"):
+                        inputs.append(sources(str(p) for p in (Path(d) / sub).rglob("*") if p.is_file()))
     return digest(inputs)
 
 
 def jobs_of(path):
-    jobs = {}
+    jobs, owners = {}, {}
     for line in path.read_text().splitlines():
         if not line.strip() or line.startswith(("#", "name\t")):
             continue
@@ -334,6 +351,9 @@ def jobs_of(path):
             raise ValueError(f"invalid job {name}")
         for o in outs.split():
             relative(o)
+            if o in owners:
+                raise ValueError(f"duplicate output {o}: {owners[o]} and {name}")
+            owners[o] = name
         jobs[name] = dict(name=name, kind=kind, dir=d, target=target, args=args, row=row,
                           command=f"{target} {args}", outputs=outs.split(), cap=int(cap),
                           deps=set(after.split(",")) - {"-"})
@@ -460,6 +480,7 @@ def publish(k, out, files):
                 z.writestr("index.json", encode(dict(key=k, files=files, checksum=digest([k, files]))))
                 for p in files:
                     z.write(out / p, "files/" + p)
+        os.chmod(tmp.name, 0o644)
         os.replace(tmp.name, STORE / k)
         transfer(k, upload=True)
     except OSError as e:
@@ -495,14 +516,35 @@ def install(out, files, opts):
     return changed
 
 
+def retire(job, before, files, opts, protected):
+    """Only retire files we installed and still own. Nested outputs may have
+    changed hands, and a directory can contain tracked files too."""
+    prefixes = tuple(o for o in job["outputs"] if o.endswith("/"))
+    removed = 0
+    for p in sorted(set(before) - set(files)):
+        if not p.startswith(prefixes) or p in protected:
+            continue
+        dest = ROOT / relative(p)
+        if not dest.exists():
+            continue
+        if dest.is_symlink() or not dest.resolve().is_relative_to(ROOT) or sha(dest) != before[p]:
+            raise ValueError(f"obsolete generated file has local changes: {p}")
+        if opts.check:
+            print(f"EXTRA        {p}")
+        else:
+            dest.unlink()
+        removed += 1
+    return removed
+
+
 def execute(job, out, log, deps):
     # Staging per producer is important. Several directory outputs surround
     # other jobs' outputs. A shared scratch tree makes their contents depend
     # on the order in which parallel jobs finish.
-    for p in deps:
+    for p, origin in deps.items():
         dest = out / p
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / p, dest)
+        shutil.copyfile(origin / p, dest)
     for o in job["outputs"]:
         dest = out / o
         (dest if o.endswith("/") else dest.parent).mkdir(parents=True, exist_ok=True)
@@ -539,7 +581,9 @@ def emit(opts, stage):
     logs = stage / "logs"
     logs.mkdir()
     old = read_record(RECEIPT)
-    records = build(jobs, old.get("lake", {}), logs, opts)
+    owners = {p: n for n, j in jobs_of(Path(os.environ["EMIT_MANIFEST"])).items() for p in j["outputs"]}
+    broken, failed, deferred, staged = set(), set(), set(), {}
+    records = build(jobs, old.get("lake", {}), logs, opts, broken)
     results, entries = {}, {}
     checked = {k for k, r in records.items() if r is not old.get("lake", {}).get(k)}
     building = threading.Lock()
@@ -570,6 +614,8 @@ def emit(opts, stage):
         files = lookup(job, k, out) if k else None
         verdict = "hit"
         if files is None:
+            if name in opts.defer:
+                return "defer", {}, 0
             if not opts.no_build:
                 with building:
                     for d, exe in executables(job):
@@ -587,7 +633,7 @@ def emit(opts, stage):
                         except (ValueError, OSError, subprocess.SubprocessError) as e:
                             say(f"uncached {name}: {e}")
                             k = None
-            feeds = {p for n in job["feeds"] for p in results[n]}
+            feeds = {p: staged.get(n, ROOT) for n in job["feeds"] for p in results[n]}
             # Two SBF variants copy a binary from the same deploy directory.
             # Keep build and copy in a single critical section.
             with sbf if "cargo-build-sbf" in job["command"] else contextlib.nullcontext():
@@ -596,7 +642,16 @@ def emit(opts, stage):
                 publish(k, out, files)
             verdict = "ok"
         changes = install(out, files, opts)
-        if not opts.keep:
+        previous = prev.get("files", {})
+        if any(o.endswith("/") for o in job["outputs"]):
+            protected = {p for p in previous if owners.get(p, name) != name or
+                         any(owners.get(str(d) + "/", name) != name for d in Path(p).parents)}
+            changes += retire(job, previous, files, opts, protected)
+        if opts.check:
+            # A comparison reads the newly generated inputs, even if the
+            # corresponding file in the workspace is absent or different.
+            staged[name] = out
+        elif not opts.keep:
             shutil.rmtree(out)
         say(f"{verdict}   {name} ({time.monotonic()-started:.2f} s)")
         return verdict, dict(key=k, files=files), changes
@@ -610,6 +665,15 @@ def emit(opts, stage):
             for n, j in list(pending.items()):
                 if len(running) >= opts.j:
                     break
+                if j["deps"] & failed or broken.intersection(executables(j)):
+                    say(f"FAIL {n} (prerequisite failed)")
+                    failed.add(n)
+                    del pending[n]
+                    continue
+                if j["deps"] & deferred:
+                    deferred.add(n)
+                    del pending[n]
+                    continue
                 if not j["deps"] <= results.keys() or running and used + j["cap"] > mem:
                     continue
                 running[pool.submit(resolve, j)] = n
@@ -620,20 +684,31 @@ def emit(opts, stage):
                 n = running.pop(future)
                 try:
                     verdict, record, changes = future.result()
-                except Exception:
+                except Exception as e:
                     say(f"FAIL {n} (log directory {logs})")
-                    raise
+                    if not opts.batch:
+                        raise
+                    say(str(e))
+                    failed.add(n)
+                    continue
+                if verdict == "defer":
+                    deferred.add(n)
+                    continue
                 entries[n] = record
                 results[n] = record["files"]
                 changed += changes
                 kept += verdict == "kept"
                 hits += verdict == "hit"
                 ran += verdict == "ok"
-    if not fresh:
+    if not (opts.no_build or opts.check):
+        previous = {k: v for k, v in old.get("jobs", {}).items() if k not in failed | deferred}
         write_record(RECEIPT, dict(manifest=sha(os.environ["EMIT_MANIFEST"]),
-                                   jobs=old.get("jobs", {}) | entries, lake=old.get("lake", {}) | records))
+                                   jobs=previous | entries, lake=old.get("lake", {}) | records))
+        if opts.batch:
+            write_record(STATE / "pass.json", dict(sha=sha(RECEIPT), completed=sorted(entries),
+                                                   failed=sorted(failed), deferred=sorted(deferred)))
     say(f"{ran} ran, {hits} restored, {kept} verified in place, {changed} {'different' if opts.check else 'installed'}")
-    return int(opts.check and changed != 0)
+    return int(bool(failed) or opts.check and changed != 0)
 
 
 def cargo_selection(args):
@@ -688,6 +763,8 @@ def guard(args, argv):
         if os.getenv("EMIT_BLOCKED"):
             Path(os.environ["EMIT_BLOCKED"]).write_text(reason)
         return 2
+    if os.getenv("EMIT_BLOCKED") and os.environ.get("EMIT_DIRECT") == "1":
+        Path(os.environ["EMIT_BLOCKED"]).unlink(missing_ok=True)
     os.execvp(argv[0], argv)
 
 
@@ -718,10 +795,13 @@ def main():
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         if head != marker["commit"]:
             sys.exit(f"emit-all: source {head} differs from emission {marker['commit']}")
+        if not marker.get("verified") or marker.get("failed") or marker.get("deferred"):
+            sys.exit("emit-all: incomplete emission cannot supply a base")
         return verify(marker["verified"])
     if args[:1] == ["--cargo"]:
         return guard(args[1:], ["cargo", *args[1:]])
     if args[:1] == ["--guard-cargo"]:
+        os.environ["EMIT_DIRECT"] = "1"
         return guard(json.loads(args[1])[1:], args[3:])
     parser = argparse.ArgumentParser()
     parser.add_argument("jobs", nargs="*")
@@ -730,9 +810,12 @@ def main():
     parser.add_argument("--tests-for", dest="tests", action="append", default=[])
     parser.add_argument("-j", type=int, default=4)
     parser.add_argument("--if-new")
-    for f in ("workspace", "check", "no-build", "keep", "reuse"):
+    parser.add_argument("--defer", action="append", default=[])
+    for f in ("workspace", "check", "no-build", "keep", "reuse", "batch"):
         parser.add_argument("--" + f, action="store_true")
     opts = parser.parse_intermixed_args(args)
+    if opts.defer and not opts.batch or opts.batch and (opts.workspace or opts.check or opts.no_build):
+        parser.error("--defer requires --batch, which only supports a normal emission")
     if opts.j < 1 or opts.workspace and (opts.no_build or opts.check):
         parser.error("need positive parallelism and a verified workspace")
     os.environ["EMIT_MANIFEST"] = str(Path(os.environ.get("EMIT_MANIFEST", ROOT / "scripts/artifacts.tsv")).resolve())
@@ -746,7 +829,7 @@ def main():
         except Exception as e:
             print(f"emit-all: {e}\nscratch root: {stage}", file=sys.stderr)
             return 2 if opts.workspace else 1
-        if opts.keep:
+        if opts.keep or rc and opts.batch:
             print(f"scratch root: {stage}")
         else:
             shutil.rmtree(stage)

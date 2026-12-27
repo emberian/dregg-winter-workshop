@@ -452,6 +452,8 @@ def observed(req, mine):
             # without touching a crate directory. Only reuse a matched follower snapshot.
             if mine or known["commit"] != tip or not known.get("matched") or not crates or not all(known.get("closure", {}).get(c) for c in crates):
                 return None
+            if known["matched"] != json.loads((I.LOOP / "emitted.json").read_bytes()).get("verified"):
+                return None
             dirs = sorted({d for c in crates for d in known["closure"][c]})
             if set(req["args"]) - {"--lib"} or any(I.under(p, dirs) for p in mine):
                 return None
@@ -467,7 +469,7 @@ def observed(req, mine):
                     or any(I.under(p, deps) for p in I.changed(st["commit"], tip)) or not built(js[-1].with_suffix("") / "src" / proj, f[len(proj) + 1:]):
                 return None
         return "green", st["commit"], known["at"], ""
-    except (KeyError, RuntimeError, IndexError):
+    except (KeyError, RuntimeError, IndexError, OSError, ValueError):
         return None
 
 
@@ -924,14 +926,19 @@ def guard_cargo(src, argv, marker, seconds):
     if REPO:
         return argv
     marker.unlink(missing_ok=True)
-    if not (src / "scripts/emit-bin/cargo").is_file():
+    if not os.access(src / "scripts/emit-bin/cargo", os.X_OK) or not all(
+            (src / "scripts" / p).is_file() for p in ("emit-all", "emit_cache.py", "check-artifacts")):
         if argv[0] == "cargo" or re.search(r"\bcargo\b", " ".join(argv)):
             marker.write_text("snapshot lacks the generation guard")
             return ["false"]
         return argv
     guard = ["--guard-cargo", json.dumps(argv)] if argv[0] == "cargo" else ["--guard"]
-    settings = [f"EMIT_STORE={I.ROOT}/emit-cache"]
-    if (BASE / "emit-remote.json").is_file():
+    if argv[0] == "cargo":
+        # Only the guard clears this, immediately before executing Cargo.
+        marker.write_text("generation guard did not start")
+    store = I.ROOTS["hbox"] if I.BOX else I.ROOT
+    settings = [f"EMIT_STORE={store}/emit-cache"]
+    if not I.BOX and (BASE / "emit-remote.json").is_file():
         remote = json.loads((BASE / "emit-remote.json").read_text())
         settings += [f"EMIT_REMOTE={remote['store']}", f"EMIT_RSH={remote['rsh']}"]
     return ["env", *settings, f"EMIT_BLOCKED={marker}", f"EMIT_LIMIT={max(1, min(120, int(seconds) - 5))}",
@@ -1246,10 +1253,16 @@ def artifacts(src, expected=None):
         mark, now = src.parent / "emitted.json", (I.LOOP / "emitted.json").read_text()
         if not mark.exists() or mark.read_text() != now:
             I.copy_new(I.LOOP / "outputs", I.ARTS, src, json.loads(mark.read_text()).get("rev") if mark.exists() else None)
-            mark.write_text(now)
         if expected:
             pinned = json.loads(now)["verified"]
-            subprocess.run(["python3", "scripts/emit_cache.py", "--verify-files", pinned], cwd=src, check=True)
+            verify = ["python3", "scripts/emit_cache.py", "--verify-files", pinned]
+            if subprocess.run(verify, cwd=src).returncode:
+                # A prior interrupted copy or damage of the same size can
+                # escape the incremental copy. Repair from the locked source.
+                I.copy_new(I.LOOP / "outputs", I.ARTS, src, None)
+                subprocess.run(verify, cwd=src, check=True)
+        mark.write_text(now)
+        return json.loads(now).get("verified")
 
 
 def failed(lg):
@@ -1268,12 +1281,12 @@ def rust_loop():
                 continue
             STATE["rust_at"] = time.time()
             I.checkout(src, c)
-            artifacts(src, c)
+            verified = artifacts(src, c)
             rc, s, lg = step("rust-lib", "cargo check --locked --workspace --lib --keep-going", src, 24, 3600, weight=2000)
             red = failed(lg) or (["the workspace"] if rc else [])
             STATE["good"] = STATE["good"] if red else c
             ws = I.Workspace.of(src, "Cargo.toml", c)
-            info = {"matched": True, "red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
+            info = {"matched": verified, "red": red, "good": STATE["good"], "closure": {n: ws.closure(n) for n in ws.member}, "dir": {n: ws.dir(i) for n, i in ws.member.items()},
                     "errors": "\n".join(re.findall(r"^error.*\n.*-->.*", lg.read_text(errors="replace"), re.M)[:20])}
 
             def share():
@@ -1785,9 +1798,8 @@ def push(name="second"):
             if now != emitted:
                 with I.stored(read=True):
                     now = (I.LOOP / "emitted.json").read_text()
-                    copy("--delete", f"--rsync-path=flock {to['at']}/store.lock rsync", f"{I.ARTS}/", f"{far}/artifacts/")
-                    copy(I.LOOP / "outputs", f"{far}/loop/")
-                    copy(I.LOOP / "emitted.json", f"{far}/loop/")
+                    copy("-Rc", "--delete", "--delay-updates", f"--rsync-path=flock {to['at']}/store.lock rsync",
+                         f"{I.ROOT}/./artifacts", f"{I.ROOT}/./loop/outputs", f"{I.ROOT}/./loop/emitted.json", f"{far}/")
                 emitted = now
                 print(time.strftime("%m-%d %H:%M:%S"), f"fed {tip[:9]}, artifacts of {json.loads(now).get('commit', '')[:9]}", flush=True)
             copy(f"--include={to.get('letter', 'L')}*", "--exclude=*", f"{far}/answers/", f"{BASE}/answers/")
@@ -2250,6 +2262,14 @@ def rules():
     here = Path(__file__).resolve().parent
     subprocess.run(["uvx", "ruff", "check", "--quiet", "--select", "F821,F811,E9", str(here / "check.py")], check=True)
     subprocess.run(["rsync", "-c", str(here / "check.py"), str(here / "integrator.py"), f"hbox:{BASE}/code.next/"], check=True)
+    if I.THE_BOX:
+        # Use the same host and already-installed identity as the artifact
+        # relay. No private keys are transferred to any other desk.
+        peer = I.THE_BOX
+        cfg = {"store": f"{peer['from']}:{I.ROOTS['hbox']}/emit-cache",
+               "rsh": shlex.join(["ssh", "-i", peer["key"], "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])}
+        subprocess.run([*SSH, f"cat > {BASE}/emit-remote.new && mv {BASE}/emit-remote.new {BASE}/emit-remote.json"],
+                       input=json.dumps(cfg), text=True, check=True)
     subprocess.run([*SSH, f"python3 -I {BASE}/code.next/check.py _trial && cp -p {BASE}/code.next/*.py {BASE}/ && mv {BASE}/integrator.py {CODE}/integrator.py && mv {BASE}/check.py {CODE}/check.py && echo the desk has them"], check=True)
 
 

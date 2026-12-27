@@ -18,6 +18,8 @@
 #                    Exact instead: run scripts/emit-all inside the export.
 #     --no-build     run the already-built emitters; do not run `lake build` / cargo builds
 #     --workspace    before Cargo, verify the selected outputs against this source view (exit 2 if unavailable)
+#     --batch        finish independent jobs on failure, record pass.json for the integrator
+#     --defer JOB    in --batch, delay this job and its dependents on a cache miss
 #     --guard -- CMD prepend the workspace-aware Cargo wrapper for CMD and its shell scripts
 #     --reuse, --if-new "J K" accepted for older callers. Reuse always requires a verified input key.
 #   EMIT_STORE is a shared directory of verified jobs (default ~/.cache/dww/emission-v1).

@@ -611,19 +611,36 @@ exec "$HOME/.cargo/bin/cargo" "$@"
 """
 
 
-def publish_emission(src, commit, directory, secs):
-    """Publish only the files verified by the successful invocation. A failed
-    copy leaves the preceding generation readable, with its own marker."""
+# The batch does not read these. Hits are still available immediately.
+LATER_JOBS = {"dregg/evm-block26651203", "panzk/passkey-wasm", "dregg/flappy-wasm", "dregg/hfhss-wire-wasm",
+              "hfhss/wire-wasm", "dragons/studio-wasm"}
+
+
+def publish_emission(src, commit, directory, secs, failed=None, deferred=()):
+    """Stage one complete copy before swapping it under the relay lock.
+    Only a complete emission gets a verified marker. The batch can also use a
+    partial pass with named exceptions borrowed from the preceding publication."""
     receipt = "target/emit-all/inputs.json"
     raw = (src / receipt).read_bytes()
     manifest, _ = json.loads(raw)
     if manifest["manifest"] != hashlib.sha256((src / "scripts/artifacts.tsv").read_bytes()).hexdigest():
         raise RuntimeError("the emitter inventory belongs to a different manifest")
-    paths = {p for j in art_jobs(src) for p in manifest["jobs"][j["name"]]["files"]}
+    failed = failed or {}
+    omitted = set(failed) | set(deferred)
+    jobs = art_jobs(src)
+    paths = {p for j in jobs if j["name"] not in omitted for p in manifest["jobs"][j["name"]]["files"]}
+    carry = set()
+    for j in jobs:
+        if j["name"] in omitted:
+            for o in j["outputs"].split():
+                p = ARTS / o
+                carry.update(str(f.relative_to(ARTS)) for f in (p.rglob("*") if o.endswith("/") else [p]) if f.is_file())
+    carry -= paths
     paths |= {lean_exe_path(*x) for x in gate_lean_exes(src, light=True)}
     paths.add(receipt)
     outputs = "".join(f"{p}\n" for p in sorted(paths))
-    (directory / "outputs").write_text(outputs)
+    listing = "".join(f"{p}\n" for p in sorted(paths | carry))
+    (directory / "outputs").write_text(listing)
     ARTS.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT, prefix="publish-") as tmp:
         prepared = Path(tmp) / "next"
@@ -632,11 +649,18 @@ def publish_emission(src, commit, directory, secs):
         r = subprocess.run(["rsync", "-rlic", "--files-from=-", f"--link-dest={ARTS}", f"{src}/", f"{prepared}/"],
                            input=outputs, capture_output=True, text=True, check=True)
         wrote = sum(line.startswith(">f") and not line.endswith(" " + receipt) for line in r.stdout.splitlines())
+        for path in carry:
+            (prepared / path).parent.mkdir(parents=True, exist_ok=True)
+            os.link(ARTS / path, prepared / path)
         old = S["emitted"] or {}
         stamp = time.time()
-        marker = {"commit": commit, "at": stamp, "secs": secs, "verified": hashlib.sha256(raw).hexdigest(),
+        marker = {"commit": commit, "at": stamp, "secs": secs,
                   "rev": stamp if wrote or not old.get("rev") else old["rev"]}
-        (LOOP / "outputs.new").write_text(outputs)
+        if omitted:
+            marker.update(failed=sorted(failed), deferred=sorted(deferred), carried=len(carry))
+        else:
+            marker["verified"] = hashlib.sha256(raw).hexdigest()
+        (LOOP / "outputs.new").write_text(listing)
         (LOOP / "emitted.new").write_text(json.dumps(marker))
         with stored():
             last_list = LOOP / "outputs"
@@ -658,8 +682,12 @@ def publish_emission(src, commit, directory, secs):
                     last_list.unlink(missing_ok=True)
                 raise
             with LOCK:
-                S.update(emitted=marker, emit={})
-            (LOOP / "emit-failed.json").unlink(missing_ok=True)
+                S.update(emitted=marker, emit=failed)
+            if failed:
+                (LOOP / "emit-failed.new").write_text(json.dumps(failed))
+                (LOOP / "emit-failed.new").replace(LOOP / "emit-failed.json")
+            else:
+                (LOOP / "emit-failed.json").unlink(missing_ok=True)
         save()
     return wrote
 
@@ -684,23 +712,48 @@ def emit(commit):
     secs = 0
     steps = [(src / proj, "lake build -q --log-level=error " + " ".join(names), f"build-{proj.replace('/', '_')}")
              for proj, names in exes.items()]
-    steps.append((src, f"bash scripts/emit-all -j {12 if BOX else 6}", "emit"))
     for cwd, command, label in steps:
         doing("lean", f"{label} at {commit[:9]}")
         lg = d / f"{label}.log"
         rc, s, _, _ = step("lean", label, command, lg, BUILD_MEM, 3 * 3600, cwd, env, "integ-lean", weight=400)
         secs += s
         if rc:
-            bad = re.findall(r"^emit-all: FAIL (\S+)", lg.read_text(errors="replace"), re.M) or [label]
-            with LOCK:
-                S["emit"] = {n: {"log": str(lg), "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)} for n in bad}
-                (LOOP / "emit-failed.new").write_text(json.dumps(S["emit"]))
-                (LOOP / "emit-failed.new").replace(LOOP / "emit-failed.json")
-            save()
-            raise RuntimeError(f"emission failed at {commit[:9]} ({lg}), retaining previous generation")
-    doing("lean", f"storing the artifacts of {commit[:9]}")
-    wrote = publish_emission(src, commit, d, secs)
-    log(f"emit {commit[:9]}: {wrote} files new, {secs}s")
+            raise RuntimeError(f"gate executable build failed at {commit[:9]} ({lg})")
+
+    failed = {}
+    names = {j["name"] for j in art_jobs(src)}
+    for label in ("emit", "later"):
+        # Only a cache miss on a long job goes to the second pass. Never copy
+        # old bytes from the mutable producer tree after a failed process.
+        doing("lean", f"{label} at {commit[:9]}")
+        report = src / "target/emit-all/pass.json"
+        report.unlink(missing_ok=True)
+        lg = d / f"{label}.log"
+        args = ["bash", "scripts/emit-all", "--batch", "-j", "12" if BOX else "6"]
+        if label == "emit":
+            for n in sorted(LATER_JOBS & names):
+                args.extend(["--defer", n])
+        else:
+            args.extend(sorted(deferred))
+        rc, s, _, _ = step("lean", label, shlex.join(args), lg, BUILD_MEM, 3 * 3600, src, env, "integ-lean", weight=400)
+        secs += s
+        if rc not in (0, 1) or not report.is_file():
+            raise RuntimeError(f"emission interrupted at {commit[:9]} ({lg})")
+        part, _ = json.loads(report.read_bytes())
+        if (part["sha"] != hashlib.sha256((src / "target/emit-all/inputs.json").read_bytes()).hexdigest()
+                or bool(rc) != bool(part["failed"])
+                or not (names if label == "emit" else deferred) <= set(part["completed"] + part["failed"] + part["deferred"])):
+            raise RuntimeError(f"incomplete emission report at {commit[:9]} ({lg})")
+        deferred = set(part["deferred"])
+        for n in part["completed"]:
+            failed.pop(n, None)
+        for n in part["failed"]:
+            failed[n] = {"log": str(lg), "commit": commit, "since": S["emit"].get(n, {}).get("since", commit)}
+        doing("lean", f"storing the artifacts of {commit[:9]}")
+        wrote = publish_emission(src, commit, d, secs, failed.copy(), deferred)
+        log(f"{label} {commit[:9]}: {wrote} files new, {len(failed)} failed, {len(deferred)} deferred, {secs}s")
+        if not deferred:
+            break
 
 
 BUSY = set()                 # what the slow loops give way to: hbox's build of a whole batch, which replaces what they have queued
@@ -723,7 +776,8 @@ def lean_loop():
             c = fetch()
             e, src = S["emitted"], LEAN / "src"
             # A job that failed runs again with the next commit's emission, or after a while: it may have been ended for want of memory.
-            if e and e.get("verified") and e["commit"] == c and not S["emit"] and (S["lean"] or BOX):
+            if (e and e["commit"] == c and (e.get("verified") and (S["lean"] or BOX)
+                                         or S["emit"] and time.time() - e["at"] < 600)):
                 doing("lean", "idle")
                 time.sleep(30)
                 continue

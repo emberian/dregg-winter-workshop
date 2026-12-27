@@ -149,6 +149,113 @@ mod tests {
             self.write("reader/value", "damage")
             self.assertNotEqual(verify(), 0)
 
+    def test_check_reads_new_inputs_without_changing_workspace(self):
+        self.write("scripts/artifacts.tsv",
+                   "x/first\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n"
+                   "x/copy\tcmd\t.\tcat @OUT@/reader/value >\t@OUT@/reader/read\treader/read\t1\tx/first\n")
+        self.write("input", "right")
+        self.write("reader/read", "right")
+        result = self.call("--check", rc=1)
+        self.assertIn("MISSING      reader/value", result)
+        self.assertNotIn("DIFFERS      reader/read", result)
+        self.assertFalse((self.root / "reader/value").exists())
+
+    def test_batch_keeps_last_bytes_out_of_verified_bases(self):
+        import integrator as I
+        from unittest.mock import patch
+        self.write("scripts/artifacts.tsv",
+                   "x/first\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n"
+                   "x/copy\tcmd\t.\tcat @OUT@/reader/value >\t@OUT@/reader/read\treader/read\t1\tx/first\n"
+                   "x/other\tcmd\t.\tcat other >\t@OUT@/reader/other\treader/other\t1\t-\n")
+        self.write("input", "first")
+        self.write("other", "A")
+        root = self.root / "publisher"
+        loop = root / "loop"
+        loop.mkdir(parents=True)
+        state = dict(emitted=None, emit={})
+        def publish():
+            part = json.loads((self.root / "target/emit-all/pass.json").read_bytes())[0]
+            I.publish_emission(self.root, "src", loop, 1, {n: {} for n in part["failed"]}, part["deferred"])
+            return json.loads((loop / "emitted.json").read_bytes())
+        with patch.multiple(I, ROOT=root, LOOP=loop, ARTS=root / "artifacts", S=state), patch.object(I, "gate_lean_exes", return_value=[]):
+            self.call("--batch")
+            self.assertTrue(publish()["verified"])
+            self.write("reader/read", "untrusted")
+            self.write("input", "second")
+            self.call("--batch", "--defer", "x/copy")
+            marker = publish()
+            self.assertEqual(marker["deferred"], ["x/copy"])
+            self.assertNotIn("verified", marker)
+            self.assertEqual((I.ARTS / "reader/read").read_text(), "first")
+            self.assertEqual((I.ARTS / "reader/value").read_text(), "second")
+            self.call("--batch", "x/copy")
+            self.assertTrue(publish()["verified"])
+            self.assertEqual((I.ARTS / "reader/read").read_text(), "second")
+            (self.root / "input").unlink()
+            self.write("other", "B")
+            self.call("--batch", rc=1)
+            marker = publish()
+            self.assertEqual(marker["failed"], ["x/copy", "x/first"])
+            self.assertNotIn("verified", marker)
+            self.assertEqual((I.ARTS / "reader/value").read_text(), "second")
+            self.assertEqual((I.ARTS / "reader/other").read_text(), "B")
+
+    def test_warm_rust_output_keeps_its_producer(self):
+        self.write("scripts/artifacts.tsv", "x/job\tcmd\t.\tcat input >\t@OUT@/reader/value.rs\treader/value.rs\t1\t-\n")
+        self.write("reader/src/lib.rs", 'pub const VALUE: &str = include_str!("../value.rs");')
+        for value in ("one", "two"):
+            self.write("input", value)
+            self.call("--for", "reader")
+            self.assertEqual((self.root / "reader/value.rs").read_text(), value)
+
+    def test_directory_retires_only_its_previous_members(self):
+        self.write("scripts/artifacts.tsv", "x/job\tcmd\t.\tcp -r data/.\t@OUT@/reader/gen/\treader/gen/\t1\t-\n")
+        self.write("data/kept", "first")
+        self.write("data/old", "earlier")
+        self.write("reader/gen/foreign", "unowned")
+        self.call("x/job")
+        (self.root / "data/old").unlink()
+        self.call("x/job")
+        self.assertFalse((self.root / "reader/gen/old").exists())
+        self.assertEqual((self.root / "reader/gen/foreign").read_text(), "unowned")
+
+    def test_integrator_releases_batch_before_a_slow_miss(self):
+        import integrator as I
+        from unittest.mock import patch
+        self.write("scripts/artifacts.tsv",
+                   "x/first\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n"
+                   "x/slow\tcmd\t.\tcat @OUT@/reader/value >\t@OUT@/reader/read\treader/read\t1\tx/first\n")
+        self.write("input", "fresh")
+        root = self.root / "pub"
+        loop = root / "loop"
+        loop.mkdir(parents=True)
+        (root / "src").symlink_to(self.root, target_is_directory=True)
+        state = dict(emitted=None, emit={})
+        seen = []
+        def step(who, label, cmd, lg, mem, limit, cwd, env, *args, **kw):
+            lg.parent.mkdir(exist_ok=True, parents=True)
+            if label == "later":
+                first = json.loads((loop / "emitted.json").read_bytes())
+                self.assertEqual(first["deferred"], ["x/slow"])
+                self.assertNotIn("verified", first)
+                self.assertEqual((I.ARTS / "reader/value").read_text(), "fresh")
+            seen.append(label)
+            with lg.open("w") as f:
+                rc = subprocess.call(["bash", "-c", cmd], cwd=cwd, env=self.env | env,
+                                     stdout=f, stderr=subprocess.STDOUT)
+            return rc, 1, None, None
+        with patch.multiple(I, ROOT=root, LOOP=loop, LEAN=root, ARTS=root / "artifacts", S=state,
+                            LATER_JOBS={"x/slow"}, BUILD_ENV={}, gate_lean_exes=lambda *a, **kw: [],
+                            tree_gb=lambda *a: 0, uniting=lambda *a: False, doing=lambda *a: None, step=step):
+            I.emit("fixture")
+            self.assertEqual(seen, ["emit", "later"])
+            self.assertTrue(state["emitted"]["verified"])
+            self.assertEqual((I.ARTS / "reader/read").read_text(), "fresh")
+            (self.root / "input").unlink()
+            I.emit("broken")
+            self.assertEqual(state["emitted"]["failed"], ["x/first", "x/slow"])
+            self.assertNotIn("verified", state["emitted"])
+
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
         for value in ["old", "new"]:
