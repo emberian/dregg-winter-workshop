@@ -648,9 +648,22 @@ DSIG_THREADS=${PROVER_THREADS}
 EOF
 }
 
+# The nodes that the front asks while the light client is away, as TOML writes a list: each producer, or the one sequencer.
+front_others() {
+  if [[ "$EXECUTE" == 0 ]]; then printf '["http://127.0.0.1:%s", "<each other producer>"]' "$((BASE_PORT + 1))"; return; fi
+  python3 -I - "$NET_DIR/network.toml" <<'PY'
+import json, sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    m = tomllib.load(f)
+urls = [p["endpoint"] for p in (m.get("producers") or {}).get("list", [])] or [m["sequencer_url"]]
+print(json.dumps([u.rstrip("/") for u in dict.fromkeys(urls) if u.rstrip("/") != m["light_client_url"].rstrip("/")]), end="")
+PY
+}
+
 render_front_toml() {
   local bind_addr="$1" web_root="$2" node_url="$3" faucet_url="$4" explorer_url="$5" seq_url="$6" faucet_a_day="${7:-}"
-  local behind_toml
+  local behind_toml others_toml
+  others_toml="$(front_others)"
   behind_toml="$(python3 -I - "$BEHIND_PROXIES" <<'PY'
 import json, sys
 items = [x.strip() for x in sys.argv[1].split(",") if x.strip()]
@@ -661,6 +674,7 @@ PY
 bind_addr = "${bind_addr}"
 web_root = "${web_root}"
 node = "${node_url}"
+others = ${others_toml}
 faucet = "${faucet_url}"
 explorer = "${explorer_url}"
 sequencer = "${seq_url}"
@@ -673,6 +687,7 @@ EOF
 [[also]]
 at = "/play"
 node = "${node_url}"
+others = ${others_toml}
 faucet = "${faucet_url}"
 explorer = "${explorer_url}"
 sequencer = "${seq_url}"

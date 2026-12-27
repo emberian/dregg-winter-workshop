@@ -617,9 +617,12 @@ fn the_staging_script_runs_commands_of_this_program() {
                 let aliases = front["also"].as_array().unwrap();
                 assert_eq!(aliases.len(), 1);
                 assert_eq!(aliases[0]["at"].as_str(), Some("/play"));
-                for key in ["node", "faucet", "explorer", "sequencer", "limits"] {
+                for key in ["node", "others", "faucet", "explorer", "sequencer", "limits"] {
                     assert_eq!(aliases[0].get(key), front.get(key), "{key}");
                 }
+                // The front takes the file, and has somebody to ask while the light client is away.
+                let taken: crate::front::FrontConfig = toml::from_str(&lines.join("\n")).unwrap();
+                assert!(!taken.others.is_empty() && !taken.others.contains(&taken.node), "{said}");
                 fronts += 1;
             }
             assert!(fronts >= 2, "{said}");
