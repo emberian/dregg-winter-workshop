@@ -2011,6 +2011,30 @@ fn whoever_was_away_asks_for_each_batch_a_few_times() {
     assert!(bodies <= 3 * n && chain <= 6 * n && read <= 2 * n + 4, "{n} batches: {bodies} questions for them, {chain} for the chain, and {read} read");
 }
 
+/// Somebody has the members list a payment while the producers are down. When those are up none of them has the list, and their next block is without the payment. The members once refused such a block at
+/// the vote, when it was in everybody's chain: four batches were locked, and none after them.
+#[test]
+fn a_list_that_no_producer_has_stops_nothing() {
+    let mut s = Sim::of(1_024);
+    s.until("two batches", 60_000, |s| s.settled() >= 2);
+    let makers: Vec<PeerId> = (0..STAKES.len() as u32).map(PeerId::Producer).collect();
+    let pays = s.pay_by(s.producer(0), s.producer(0).head().unwrap().ledger.slot + 30, &user(0), [0x77; 32], SOL, 0);
+    // The members hear of it, and of each other's lists, while the producers are down.
+    makers.iter().for_each(|p| drop(s.nodes.insert(*p, None)));
+    for i in 0..STAKES.len() as u32 {
+        let id = s.ask(PeerId::Committee(i), RpcRequest::ListAction { action: pays.clone() });
+        assert!(matches!(s.replies.get(&id), Some(Ok(_))), "{:?}", s.replies.get(&id));
+    }
+    s.run(10_000);
+    makers.iter().for_each(|p| s.up(*p));
+    let locked = |s: &Sim| s.producer(1).chain().map_or(0, |k| k.locked());
+    s.run(5_000);
+    let was = locked(&s);
+    s.l1.deposit(SOL, &solana_key(&address(&user(1))), None).unwrap();
+    s.run(120_000);
+    assert!(locked(&s) > was + 3, "nothing is locked any more");
+}
+
 /// A producer whose disk is full signs no block, says why, and answers who waits for its block with the next: it makes blocks again when there is room.
 #[test]
 fn a_producer_whose_disk_is_full_signs_no_block_and_says_so() {

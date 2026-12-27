@@ -838,10 +838,8 @@ impl Seat {
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
         let x = held.ok_or("a call")?;
         // It votes for none that it would not open.
-        if x.polka.is_none() {
-            let refused = self.check_lists(c, number, &public)?;
-            if !refused.is_empty() { return Ok(refused); }
-        }
+        // What the members have listed ([`crate::inclusion`]) decides no vote here. The block is in everybody's chain by now and nobody makes it anew, so one whose maker had not heard of a list would never be
+        // locked, nor any after it. The makers take what is listed into the next batch.
         match self.may_take(c, number, &public) {
             Ok(VoteCheck::Ready) => {}
             Ok(VoteCheck::Missing(lacks)) => return Ok(fetch_admissions(c.maker(c.now_ms / c.retry_ms()), &lacks)),

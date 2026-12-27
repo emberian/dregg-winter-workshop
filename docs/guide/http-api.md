@@ -114,7 +114,7 @@ One JSON object a message, by its `event`:
 
 | Request | Front | |
 |---|---|---|
-| `POST /focil` | no | Send a signed public action to a committee member. The response names its digest and the first batch and slot for which the member lists it. A fresh proposal must execute a valid demand unless higher-ranked work excludes it. |
+| `POST /focil` | no | Send a signed public action to a committee member. The response names its digest and the first batch and slot for which the member lists it. Where one sequencer makes the batches, a fresh proposal must execute a valid demand unless higher-ranked work excludes it. Where there are several producers, each takes into its next batch what it has heard of, and no vote hangs on it. |
 | `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
 | `POST /faucet` | yes | `{"address", "to"}`: test lamports for the account `address`, and for the Solana address `to`, both in hex. `{"address"}` alone, a payment address of private notes: notes of the network's own faucet. The faucet's process, where there is one, pays the first and has the node answer the second |
 | `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |
