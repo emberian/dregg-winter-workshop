@@ -35,6 +35,9 @@ jobs = [shlex.split(l)[-1] for l in script.splitlines() if l.startswith("echo 'c
 with (at / 'calls').open('a') as out:
     out.write(json.dumps([lane, rev, jobs]) + '\n')
 until = time.time() + 60
+while (at / 'full').exists() and time.time() < until:
+    time.sleep(0.02)
+print('change: preparing', flush=True)
 while (at / 'hold').exists() and time.time() < until:
     time.sleep(0.02)
 def end(rc):
@@ -299,6 +302,24 @@ class Together(unittest.TestCase):
                 self.git('reset', '-q', '--hard', 'origin/main')
                 self.base = self.git('rev-parse', 'HEAD')
 
+    def test_who_comes_before_the_check_begins_is_taken_in(self):
+        (self.at / 'full').touch()
+        (self.at / 'hold').touch()
+        a = self.client('one', self.edit('a', 'x'))
+        self.until(self.calls, a)
+        b = self.client('two', self.edit('b', 'x'))
+        self.until(lambda: len(self.calls()) > 1, a, b)
+        (self.at / 'full').unlink()
+        # The box has begun with both: who comes now waits for the next round.
+        time.sleep(1)
+        late = self.client('late', self.edit('d', 'x'))
+        time.sleep(1)
+        self.assertEqual(len(self.calls()), 2)
+        (self.at / 'hold').unlink()
+        for p, n in ((a, 2), (b, 2), (late, 1)):
+            self.assertIn(f'one check for {n}', self.ends(p, 0))
+        self.assertEqual(self.pushes(), 2)
+
     def test_a_client_that_ends_takes_its_request_with_it(self):
         lock = landing.locked(self.landing / 'leader')
         gone, a, b = [self.client(lane, self.edit(crate, 'x')) for lane, crate in (('gone', 'd'), ('one', 'a'), ('two', 'b'))]
@@ -360,7 +381,8 @@ class Together(unittest.TestCase):
         # The built main has not moved: the second round must not ask for the same workspace again.
         for lane, crate in (('two', 'b'), ('three', 'd')):
             self.ends(self.client(lane, self.edit(crate, 'x')), 0)
-        self.assertEqual((self.at / 'syncs').read_text(), 'x')
+        # The first round knew no base and asked too.
+        self.assertEqual((self.at / 'syncs').read_text(), 'xx')
 
     def test_documents_land_as_before(self):
         copy = self.at / 'notes'

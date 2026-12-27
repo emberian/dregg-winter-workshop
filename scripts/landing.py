@@ -17,6 +17,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 import change as c
@@ -163,12 +164,13 @@ def chain(tmp, tip, waiting):
 def renew(d, tip):
     """A workspace whose base is far behind builds what a new one on the built main has. Not again until
     main has gone as far once more: the newest built main may be old itself."""
+    base = 'a base that no round has noted'
     try:
         base, synced = json.loads((d / 'base').read_text())
         if min(int(git('rev-list', '--count', f'{rev}..{tip}')) for rev in (base, synced or base)) <= BEHIND:
             return
     except (OSError, ValueError):
-        return  # no round has said on what base it ran
+        pass
     c.say(f'the workspace stands on {base}, making it anew')
     p = subprocess.run(['lb', 'sync', '--lane', LANE], capture_output=True, text=True)
     c.say((p.stdout + p.stderr).strip()[-300:])
@@ -240,12 +242,29 @@ def lead(d, lock):
                 waited = time.time() - int(r.id.split('-')[0]) / 1e9
                 out.write(f'{run.name}\t{what}\t{len(links)}\t{time.time() - began:.0f}\t{waited:.0f}\t{r.lane}\t{tree.commit}\n')
 
+    seen, begins, more = set(), threading.Event(), threading.Event()
+
+    def on_call(p, begun):
+        """While the first call still waits for a place, who comes now is taken in: the call is given up for a longer chain."""
+        while not begins.is_set() and p.poll() is None:
+            if begun.wait(POLL):
+                begins.set()
+            elif len(links) < min([MOST, *(r.state['limit'] for r, _, _ in links)]) and any(r.id not in seen for r in requests(d)):
+                more.set()
+                return p.terminate()
+
     with tempfile.TemporaryDirectory(dir=run) as scratch:
-        tmp = Path(scratch)
-        for attempt in range(12):
+        tmp, attempt, c.on_call = Path(scratch), -1, on_call
+        while (attempt := attempt + 1) < 12 + MOST:
             tip = c.main_tip()
+            if more.is_set():
+                c.say('requests came before the check began, taking them in')
+                more.clear()
+                checks, group = c.Round(LANE, pooled=True), None
             # After a green the group only shrinks: what is reused of the check covered these commits and no others.
-            links = chain(tmp, tip, [r for r in requests(d) if not r.landed(tip) and (group is None or r.id in group)])
+            waiting = [r for r in requests(d) if not r.landed(tip) and (group is None or r.id in group)]
+            seen = {r.id for r in waiting}
+            links = chain(tmp, tip, waiting)
             if not links:
                 return
             group = {r.id for r, _, _ in links}
@@ -259,6 +278,8 @@ def lead(d, lock):
             try:
                 jobs = checks.jobs(tree, tip, changed)
                 status, reason = checks.check(tmp, tip, tree, jobs, logs)
+                if more.is_set():
+                    continue
                 note_base(d, '\n'.join(f.read_text() for f in logs.rglob('lb.log')))
                 if not status:
                     held = holders()
@@ -280,7 +301,7 @@ def lead(d, lock):
                 status, reason = 2, str(e) or type(e).__name__
             put_back(links, status, reason, tip, jobs, logs)
             return record(('red', 'no-verdict')[status - 1])
-        put_back(links, 2, 'main advanced on twelve pushes', tip, [], run)
+        put_back(links, 2, 'main advanced again and again', tip, [], run)
         record('no-verdict')
 
 
@@ -307,7 +328,10 @@ def join(lane, base, tree, files, message, inputs):
                     with lock:
                         # The leader before may have answered between the two looks.
                         if not path.with_suffix('.answer').exists():
-                            lead(d, lock)
+                            try:
+                                lead(d, lock)
+                            finally:
+                                c.on_call = None
                     continue
                 if (run := (d / 'leader').read_text()) != seen:
                     seen = run

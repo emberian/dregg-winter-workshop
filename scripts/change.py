@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -287,12 +288,21 @@ def result(rc, log, engine, tests=(), rows=False):
     return 2, ' | '.join(l for l in lines[-9:] if l.strip() and not l.startswith(('lb: END', 'check: END')))[:550]
 
 
+# Set by landing.py: told of each call of lb, with the event that its box has begun it.
+on_call = None
+
+
 def run(argv, engine, log, tests=(), rows=False):
     lines, queued = [], False
     say(f'log {log}')
     with log.open('w') as out, subprocess.Popen(argv, text=True, errors='replace', env=dict(os.environ, DWW_PINNED_CHANGE='1'),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+        begun = threading.Event()
+        if engine == 'lb' and on_call:
+            threading.Thread(target=on_call, args=(p, begun), daemon=True).start()
         for line in p.stdout:
+            if line.startswith('change: preparing'):
+                begun.set()
             out.write(line)
             out.flush()
             lines.append(line)
