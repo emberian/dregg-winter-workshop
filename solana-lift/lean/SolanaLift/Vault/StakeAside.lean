@@ -127,7 +127,7 @@ theorem slash_scan : ends (foreign 7 []) statements Stake.slashEquivocation stil
 theorem left_alone (H : AccountScan.Calls S) (O : OwnersPay S) (B : Began g₀ g c A L D l) (r : Dispatched S g m op) (hi : i < c) (v : Foreign g (D + l) (A i)) :
     Flat m ∧ BodySame g m (A i) (L i) ∧ (wd m (A i + aLamports) = wd g (A i + aLamports) ∨ op = opWithdrawStake ∧ A i = A 0 ∧ num g (A i + aLamports) ≤ num m (A i + aLamports)) := by
   have hc := r.counts B
-  let Γ : Ctx := ⟨S, g, c, A, L, D, l, i, (wd g (D + 1)).getD 0⟩
+  let Γ : Ctx := ⟨S, g, c, A, L, D, l, i, (wd g (D + 1)).getD 0, g⟩
   have go : ∀ {body : Stm} {n : Nat}, body.eval S statements (n + 1) 1 g = .ok m → ∀ {no : List Nat} {ok : AccountScan.St → Bool}, ends (foreign c no) statements body ok = true → (∀ j ∈ no, j < c → A j ≠ A i) →
       ∃ s, ok s = true ∧ Inv (foreign c no) Γ s m := fun r _ _ h hn =>
     ends_ok (Γ := Γ) H (fun _ => O) h (fun sd =>

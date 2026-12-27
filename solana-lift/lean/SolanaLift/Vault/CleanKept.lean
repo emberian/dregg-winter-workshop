@@ -59,7 +59,7 @@ def none_ : HV := .ix 1
 variable {S : Runtime} {g₀ g m : GuestMem} {c D l i : Nat} {A L : Nat → Nat}
 
 /-- The run and the vault as the scan has them. -/
-def ctx (S : Runtime) (g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l i : Nat) (n : UInt64) : Ctx := ⟨S, g, c, A, L, D, l, i, n⟩
+def ctx (S : Runtime) (g : GuestMem) (c : Nat) (A L : Nat → Nat) (D l i : Nat) (n : UInt64) : Ctx := ⟨S, g, c, A, L, D, l, i, n, g⟩
 
 theorem fits (B : Began g₀ g c A L D l) (hi : i < c) (v : IsVault g (D + l) (A i)) {self : Option Nat} {no : List Nat} {amt : HV} {held : List (Test × Bool)} {fresh : List (Nat × Nat)} {cur : Bool} {n : UInt64}
     (hs : ∀ k, self = some k → k < c ∧ A k = A i) (hn : ∀ j ∈ no, j < c → A j ≠ A i) (hh : ∀ x ∈ held, x.1.val g = some x.2) (ha : ∀ x, amt.ok (ctx S g c A L D l i n) g x → x = n)

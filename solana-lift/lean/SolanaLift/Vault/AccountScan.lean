@@ -50,11 +50,13 @@ inductive HV where
   | rent
   /-- What is read where the low bytes of `v` were written. -/
   | low (w : MemWidth) (v : UInt64)
+  /-- A word in a fixed snapshot taken mid-handler. With no account, the offset is an absolute address. -/
+  | saved (account : Option Nat) (offset : Nat)
   deriving DecidableEq, Repr
 
 /-- The word does not depend on what is written later. -/
 def HV.stable : HV → Bool
-  | .lit _ | .old .. | .succ .. | .ix _ | .rent => true
+  | .lit _ | .old .. | .succ .. | .ix _ | .rent | .saved .. => true
   | _ => false
 
 /-- Against the word that the handler began with. -/

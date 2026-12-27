@@ -57,6 +57,8 @@ structure Ctx where
   l : Nat
   i : Nat
   n : UInt64
+  /-- Used only by a scan resumed with explicitly established saved words. -/
+  snapshot : GuestMem
 
 variable {Γ : Ctx} {P : Asked} {s s' t : St} {m m' : GuestMem}
 
@@ -74,6 +76,7 @@ def HV.ok (Γ : Ctx) (m : GuestMem) : HV → UInt64 → Prop
   | .between lo n, x => lo ≤ x.toNat ∧ x.toNat ≤ lo + n
   | .rent, x => RentSaid Γ.S x
   | .low w v, x => x = lowOf w v
+  | .saved j o, x => wd Γ.snapshot (match j with | none => o | some i => Γ.A i + o) = some x
 
 structure Fits (P : Asked) (Γ : Ctx) : Prop where
   flat : Flat Γ.g
