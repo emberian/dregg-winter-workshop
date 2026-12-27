@@ -43,6 +43,10 @@ async function open(path, scheme = "light", viewport = { width: 1320, height: 90
   page.on("console", m => { if (m.type() === "error") errors.push(`${path}: console: ${m.text()}`); });
   page.on("pageerror", e => errors.push(`${path}: page: ${e.message}`));
   await recordNode(page, origin, node);
+  // The signed kernel and ledger fixtures target a direct node. The public
+  // /node mount deliberately does not carry those actions. Every request
+  // to this other origin is still answered by the recording above.
+  if (node) await page.addInitScript(() => localStorage.setItem("solana2/node", "http://127.0.0.1:18902"));
   page.setDefaultTimeout(6000);
   await page.goto(origin + path);
   await page.waitForSelector("header.top nav a");
