@@ -159,7 +159,7 @@ The body of `/submit` is JSON with a `kind`. The type is `MempoolAction` in `pan
 | `settle_child` | at `/improve` | `child`, `message_hex`, `signatures_hex`: a message of this ledger that sends accounts down or takes them up; `arrivals`, `calls`: the data of those that go down, and the child's own messages; `batch_hex`: the proof. Anybody may send it |
 | `settle_below` | at `/improve` | A batch of a ledger inside this one: `account`, `number`, `entries`, `acts`, `with`, `at`, `fee`, `proof_hex`. `solana-squared ledger serve` makes it, and `solana-squared-node/src/below.rs` says what each is |
 | `private_l3_settle` | no | A batch of a private child ledger. No command sends this |
-| `across_instances` | no | One step of an exchange between ledgers that do not know each other |
+| `across_instances` | Mosaic with signed payments | A [public venue transaction](#public-venue-transactions) or, directly at a node, an exchange between ledgers |
 | `shielded_faucet`, `flow_curve_order`, `shielded_exit`, `shielded_renew`, `shielded_consolidate` | no | What `/faucet`, `/swap`, `/exit`, `/renew` and `/consolidate` make |
 | `flow_self_settle` | yes | `escrow_cm_hex`, `money_record`, `goods_record`, `proof_hex`: the owner of a cleared flow-curve order takes its escrow out by itself, as the two notes it pays |
 | `wallet_authority` | no | `turn_hex`: a turn of a wallet under guardians. This front does not pass it on |
@@ -171,6 +171,47 @@ From a shell:
 ```sh
 solana-squared submit --manifest network.toml --action action.json
 ```
+
+### Public venue transactions
+
+On a proof network check `GET /status` for `l1_proofs.room = "venues"`.
+The `l1_proofs.venues` entries give the four program keys in hex. The room
+and its verifier are chosen at network creation. An earlier vault with the
+`open` key cannot accept this proof.
+
+Use `step::closed::mosaic::Transition` in `panzk-zkvm` to prepare the order.
+**The order inputs are public.** Both the batch and its recovery data contain
+the witness. Choose one of the following relations.
+
+| Constructor | What the account can do |
+| --- | --- |
+| `dealer` or `dealer_leg` | Trade the first inventory column of a three-outcome ScoringDealer with a fixed basis |
+| `ladder` or `ladder_leg` | Sweep a committed DarkLadder of four unit lots with a fixed clamp |
+| `margin` | Post PolytopeMargin for the first time against four committed bands |
+| `bounty` | Pay for a preapproved KernelBounty improvement with a fixed transaction and a capped reward |
+
+For a new account submit `create_account` with `vk = order.vk()` and
+`commitment = order.before()`. To provision an existing address, use its
+one-time key to set the commitment and fund its balances, then `change_key`
+to the venue key. The bounty transaction names the existing address, so
+use this route for a bounty and pay the finder on this ledger. Its nonce
+must be the first of the new key generation. Check the replacement certificate
+and finder with `Transition::bounty` before committing funds. The proof checks
+the approved weights, transaction and payout. A margin posting needs a fresh
+account at nonce zero.
+
+Send `POST /submit` with `kind` set to `across_instances`, plus `salt`, `fee`
+and an ordered array `legs`. For a venue leg give `account`, `commitment`
+from `order.after()`, the signed fields `lamports`, `asset`, `amount` from
+`order.moves()`, and `shown` set to `{"Mosaic":"<hex of order.node_bytes()>"}`.
+Use `{"OneTime":"<hex of the signature>"}` or
+`{"Signed":{"signer_pubkey_hex":"…","signature_hex":"…"}}` for each payment.
+Sign the leg digest for this instance and the transaction's ordered accounts.
+A one-time signature can include its last valid slot.
+
+One batch takes one order per venue. It settles directly. A recursive pool
+or child-ledger order goes in a separate batch. The four keys here are
+distinct from the accounts that a committee checks on the general market path.
 
 ### One-time signatures
 

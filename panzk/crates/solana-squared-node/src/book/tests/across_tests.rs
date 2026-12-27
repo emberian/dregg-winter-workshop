@@ -103,3 +103,126 @@ fn a_table_of_stakes_is_what_the_public_part_says() {
     }
     assert!(headers.chunks(2).all(|h| h[0] == h[1]));
 }
+
+/// A venue on either side of a signed leg. The committee replays the public
+/// orders, the prover sees only its tape, and the L1 machine checks the words.
+#[test]
+fn mosaic_venues_settle_in_one_node_proof() {
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    use crate::wire::{ProverJob, ProverOutput, encode_proving_tape};
+    use panzk_zkvm::solana_squared::{dark_ladder::dark_ladder_book_commit, scoring_dealer::scoring_dealer_state_commit};
+    use panzk_zkvm::solana_squared::step::{KEY_DEPTH, account, closed::mosaic::Transition};
+
+    let dir = tempfile::tempdir().unwrap();
+    let execution = L1ExecutionKind::in_room(crate::cli::ROOM);
+    let options = KeygenOptions { execution, pool: false, max_seqs: 8, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) };
+    let mut m = generate_cluster_configs(&options).unwrap().manifest;
+    let L1ExecutionKind::L1ZkProof { room, .. } = &m.execution else { unreachable!() };
+    let room = room.clone();
+    assert_eq!(crate::l1::room_name(&room), mosaic::ROOM);
+    let signers = [11, 12, 13].map(|n| SigningKey::from_bytes(&[n; 32]));
+    let keys = signers.each_ref().map(|s| vk_of(&VkDesc::Signer(s.verifying_key().to_bytes())));
+    let payers = keys.map(|vk| home_of(&vk, None, &PLAIN, 0));
+    let holder = Keys::new([22; 32]);
+    let wallet = home_of(&holder.vk(), None, &PLAIN, 0);
+
+    let q = 1 << 62;
+    let mut x = [0; 85];
+    x[..4].copy_from_slice(&scoring_dealer_state_commit(10, 2, &[0; 3]));
+    x[4..8].copy_from_slice(&scoring_dealer_state_commit(11, 2, &[0; 3]));
+    x[8..15].copy_from_slice(&[1, 0, 0, 10_000, 0, 1, 0]);
+    x[15..17].copy_from_slice(&[10, 2]);
+    x[20..22].copy_from_slice(&[11, 2]);
+    x[25..31].copy_from_slice(&[q, 0, 0, 1, 1, 1]);
+    for j in [31, 34, 37] { x[j] = q; }
+    x[40] = 9999;
+    for j in [52, 63, 74] { x[j..j+11].copy_from_slice(&[0, 0, 0, q/4, 3, 0, u64::MAX, 0, 0, 0, 0]); }
+    let dealer = Transition::dealer(7, &x).unwrap();
+    let mut y = [0; 14];
+    y[..4].copy_from_slice(&dark_ladder_book_commit(&[10, 20, 30, 40]));
+    y[4..].copy_from_slice(&[2, 2, 30, 25, 0, 4, 10, 20, 30, 40]);
+    let ladder = Transition::ladder(7, 1, &y).unwrap();
+    let margin = Transition::margin(20, [12, 13, 20, 9], [8, 9]).unwrap();
+    // A sponsor rotated an already addressed account into the preapproved
+    // improvement. Its transaction is bound to this address and the finder.
+    let bounty_at = [91; 4];
+    let salt = |i: usize| [i as u64, 5, 6, 7];
+    let tx = tx_of(&salt(3), &[], [bounty_at, payers[2]].into_iter());
+    let mut bounty_bytes = vec![3];
+    bounty_bytes.extend([[6; 4], [7; 4], tx].as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+    bounty_bytes.extend([5u64, 4, 1, 100, 80, 0, 80].into_iter().flat_map(u64::to_le_bytes));
+    let bounty = Transition::from_node_bytes(&bounty_bytes).unwrap();
+    let orders = [dealer, ladder, margin, bounty];
+    let mut at = orders.each_ref().map(|v| home_of(&v.vk(), None, &v.before(), 0));
+    at[3] = bounty_at;
+    let mut accounts = crate::names::genesis();
+    for (k, vk) in payers.into_iter().zip(keys) { accounts.push((k, account(&vk, &PLAIN))); }
+    accounts.push((wallet, account(&holder.vk(), &PLAIN)));
+    for (i, v) in orders.iter().enumerate() {
+        let mut a = account(&v.vk(), &v.before());
+        let Account::Vk(held) = &mut a else { unreachable!() };
+        if i == 1 { held.port = vec![(NATIVE, 0), (7, 3)]; }
+        if i == 3 { held.nonce = 1 << KEY_DEPTH; }
+        accounts.push((at[i], a));
+    }
+    m.genesis_ledger_hex = hex::encode(Ledger::genesis(accounts, &[]).unwrap().to_snapshot_bytes());
+    let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
+    let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
+    t.batch(&[payers[0], payers[1], wallet, bounty_at].map(|k| (address_of(&k), 80)), vec![], &[]);
+    let slot = t.state.ledger.slot + 1;
+    let mut actions = Vec::new();
+    for (i, v) in orders.iter().enumerate() {
+        let moves = v.moves();
+        let venue = AcrossLeg {
+            account: at[i], commitment: v.after(), lamports: moves.lamports, asset: moves.asset, amount: moves.amount,
+            shown: AcrossProof::Mosaic(hex::encode(v.node_bytes().unwrap())),
+        };
+        let (payer, vk) = if i == 2 { (wallet, holder.vk()) } else { (payers[i.min(2)], keys[i.min(2)]) };
+        let order = if i == 0 { [payer, at[i]] } else { [at[i], payer] };
+        let tx = tx_of(&salt(i), &[], order.into_iter());
+        let moves = Moves { lamports: -moves.lamports, asset: moves.asset, amount: -moves.amount };
+        let leg = Claim::Leg { tx, key: payer, commitment: PLAIN, moves, before: PLAIN, vk, nonce: 0, slot };
+        let digest = leg.digest(&t.member.inst).unwrap();
+        let shown = if i == 2 {
+            AcrossProof::OneTime(hex::encode(holder.sign(0, &digest).unwrap().to_bytes()))
+        } else {
+            let s = &signers[i.min(2)];
+            AcrossProof::Signed { signer_pubkey_hex: hex::encode(s.verifying_key().to_bytes()), signature_hex: hex::encode(s.sign(&wide(&digest)).to_bytes()) }
+        };
+        let paid = AcrossLeg { account: payer, commitment: PLAIN, lamports: moves.lamports, asset: moves.asset, amount: moves.amount, shown };
+        let legs = if i == 0 { vec![paid, venue] } else { vec![venue, paid] };
+        actions.push(MempoolAction::AcrossInstances { salt: salt(i), legs, fee: 0 });
+    }
+    let mut bad = actions[2].clone();
+    let MempoolAction::AcrossInstances { legs, .. } = &mut bad else { unreachable!() };
+    legs[0].commitment[0] ^= 1;
+    actions.insert(0, bad);
+    let a = t.batch(&[], actions, &[]);
+    assert_eq!(ok(&a), [false, true, true, true, true], "{:?}", a.results);
+    for (k, v) in at.iter().zip(&orders) { assert_eq!(t.commitment(k), wide(&v.after())); }
+    let shown = crate::l1_shown::Shown::of(&t.member, &a.tape.claims, &a.proofs).unwrap().unwrap();
+    assert_eq!(shown.calls.len(), 3);
+    let [key, book] = crate::core::vault_key(&m).unwrap();
+    let job = ProverJob::L1TransparentSpan {
+        job_id: 1, first_seq: a.header.seq, last_seq: a.header.seq, room_name: room.clone(), tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)),
+    };
+    let check_job = |job| {
+        let out = crate::core::execute_prover_job(&job, m.bin_profile(), 0, false).unwrap();
+        let ProverOutput::L1TransparentSpan { proof_words, post_root, .. } = out else { unreachable!() };
+        assert_eq!(post_root, a.tape.post);
+        let words = Words { key: &key, book: &book, proof: &proof_words };
+        let claimed = Claimed { header: &a.header, place: &a.place, pre: &a.header.prev_state, inbox: a.inbox, deposits: &a.tape.deposits, exits: &a.tape.exits, shown: Some(&shown) };
+        let takes = Takes::of(&m).unwrap();
+        check(&takes, words, &claimed).unwrap();
+        assert!(check(&takes, words, &Claimed { shown: None, ..claimed }).is_err());
+        let mut reversed = shown.clone();
+        reversed.calls.reverse();
+        assert!(check(&takes, words, &Claimed { shown: Some(&reversed), ..claimed }).is_err());
+    };
+    check_job(job);
+    check_job(ProverJob::PermissionlessDaFallback {
+        job_id: 2, seq: a.header.seq, room_name: room, inst: a.tape.inst, pre_root: a.tape.pre,
+        header_bytes_hex: hex::encode(a.header.to_bytes()), cert_wire_hex: String::new(), published_da_hex: hex::encode(&a.data),
+        deposits: a.tape.deposits.clone(), exits: a.tape.exits.clone(),
+    });
+}

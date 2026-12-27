@@ -308,6 +308,7 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
                 }
                 Ok(())
             }
+            (_, Proof::Mosaic(t)) if !rights.contains_key(&i) => t.check_node(c),
             (_, Proof::OwingPort(_)) => Ok(()),
             _ => check(&v, solana, c, p, rights.get(&i)),
         };

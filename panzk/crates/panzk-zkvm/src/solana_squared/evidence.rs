@@ -518,6 +518,8 @@ impl PolytopeEscrow {
 
 #[derive(Clone, Debug)]
 pub enum Proof {
+    /// A public witness for a fixed venue. Checked against the exact step claim, including both ports.
+    Mosaic(Box<step::closed::mosaic::Transition>),
     /// A signed bearer cell, checked together with its owner's leg in step::claims.
     OwingPort(Box<step::OwingPort>),
     /// The signer accepts all accounts in one contiguous root-book settlement.

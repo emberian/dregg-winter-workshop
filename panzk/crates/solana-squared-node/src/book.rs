@@ -90,6 +90,7 @@ use panzk_zkvm::solana_squared::step::orders;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove};
+use panzk_zkvm::solana_squared::step::closed::mosaic;
 use panzk_zkvm::solana_squared::step::{Auth, Batch, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, narrow, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::vault::{self, FloorRegistry};
 use panzk_zkvm::solana_squared::{Account, Deposit, Digest, NATIVE, net, solana_key};
@@ -117,7 +118,7 @@ use crate::below;
 use crate::child::{self, Brought, Kept};
 use crate::terms::Shares;
 use crate::wire::{
-    AcrossLeg, AgentAct, AgentParty, BrainWire, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
+    AcrossProof, AgentAct, AgentParty, BrainWire, BatchNotes, BinReader, BinWriter, MOST_AGENT, MOST_CIRCUIT, MOST_PAID, MOST_VERIFIER, MempoolAction, PaidNote, ShieldedRecordWire, decode_registration, SignedMessage, read_batch_zk, read_bounty_terms, read_claim_proof, read_contract, read_vk_desc,
     write_bounty_terms, write_contract, read_kernel_bounty_terms, read_kernel_contract, write_kernel_bounty_terms, write_kernel_contract,
 };
 
@@ -323,6 +324,8 @@ pub struct Env {
     pub key_set: u64,
     /// What a proof for this vault has room for, where L1 checks proofs. A batch with more would never settle, nor any after it.
     pub(crate) room: Option<SemTileCounts>,
+    /// The vault pins the venue book, which checks the four public relations.
+    pub(crate) venues: bool,
     /// Signs the faucet's payments ([`Draft::item`]).
     pub faucet: Option<SigningKey>,
     /// What this node was given to pay orders of the flow curve by, each by its escrow note. They are the orders in the clear: nothing that leaves the node has one.
@@ -441,7 +444,9 @@ impl Env {
             proved: matches!(m.execution, L1ExecutionKind::L1ZkProof { .. }),
             below: m.execution.tree()?.map(|tree| Code { tree }),
             key_set: 0,
+            venues: matches!(&m.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM),
             room: match &m.execution {
+                L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == mosaic::ROOM => Some(mosaic::step_room().map_err(why)?),
                 L1ExecutionKind::L1ZkProof { room, .. } => Some(crate::core::room(crate::l1::room_name(room))?),
                 _ => None,
             },
@@ -2991,9 +2996,21 @@ impl Work {
                 }
             }
             MempoolAction::AcrossInstances { salt, legs, fee } => {
-                let proofs = legs.iter().map(AcrossLeg::proof).collect::<Result<_, _>>()?;
-                let legs = legs.iter().map(|l| StepLeg { key: l.account, commitment: l.commitment, moves: Moves { lamports: l.lamports, asset: l.asset, amount: l.amount }, auth: Auth::Claimed });
-                self.run(&Transaction { salt: *salt, legs: legs.collect(), fee: *fee, ..Transaction::default() }, proofs).map(|()| Value::Null)
+                let mut proofs = Vec::new();
+                let mut steps = Vec::with_capacity(legs.len());
+                for l in legs {
+                    let auth = match &l.shown {
+                        AcrossProof::OneTime(s) => authority(s, None)?.0,
+                        AcrossProof::Mosaic(_) if !env.venues => return Err("the vault has no Mosaic venue key".into()),
+                        _ => {
+                            proofs.push(l.proof()?);
+                            Auth::Claimed
+                        }
+                    };
+                    let moves = Moves { lamports: l.lamports, asset: l.asset, amount: l.amount };
+                    steps.push(StepLeg { key: l.account, commitment: l.commitment, moves, auth });
+                }
+                self.run(&Transaction { salt: *salt, legs: steps, fee: *fee, ..Transaction::default() }, proofs).map(|()| Value::Null)
             }
             MempoolAction::ShieldedFaucet { payment_address_hex } => self.faucet(env, payment_address_hex, beside),
             MempoolAction::Shield { from, from_new_commitment, notes, records, fee, auth_hex, signer_pubkey_hex } => {
@@ -3546,6 +3563,13 @@ impl Work {
         env.checked(|| {
             // Retain the measurement before the temporary seal. The next
             // action then extends this prefix even when names are present.
+            if env.venues {
+                let direct = self.proofs.iter().any(|p| matches!(p, Proof::Mosaic(_)));
+                let recursive = self.proofs.iter().any(crate::core::is_taken_in);
+                if (direct && recursive) || (!recursive && !mosaic::fits(&self.proofs)) {
+                    return Err(format!("{NO_ROOM} for this combination of claims: send it for the next batch"));
+                }
+            }
             env.has_room(&mut self.batch, 0)?;
             if self.book.is_empty() {
                 return Ok(());
@@ -5798,6 +5822,11 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let mut tape = batch.proving_tape();
     // The run is given them with the rest of its advice, and nothing in the tape points to them.
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;
+    // The recovery readers locate names and account images from the end.
+    // Keep those trailers last. Recursive jobs use the ordinary step tape.
+    if env.venues && !proofs.iter().any(crate::core::is_taken_in) {
+        mosaic::attach(&mut tape, &proofs)?;
+    }
     tape.far.extend(book.published());
     tape.far.extend(accounts);
     let data = tape.published();

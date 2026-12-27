@@ -759,7 +759,7 @@ impl Sequenced {
     /// What the batch's proof says once it has taken in the proofs of those: that they are not among its claims.
     fn told(&self) -> Result<Told, String> {
         let mut t = self.a.tape.told().map_err(why)?;
-        retain_external(&mut t.claims, self.a.proofs.iter().map(super::is_taken_in));
+        retain_external(&mut t.claims, self.a.proofs.iter().map(|p| super::is_taken_in(p) || matches!(p, Proof::Mosaic(_))));
         Ok(t)
     }
 
@@ -3407,7 +3407,11 @@ impl Sequencer {
         let Some(r) = &mut self.roots else { return Ok(all) };
         for (seq, q) in self.behind.iter().filter(|(_, q)| mine(q)) {
             if !r.has(*seq) {
-                r.add(*seq, q.a.header.epoch, q.told()?, q.inside().next().is_some());
+                if q.a.proofs.iter().any(|p| matches!(p, Proof::Mosaic(_))) {
+                    r.add_venues(*seq, q.a.header.epoch, q.told()?);
+                } else {
+                    r.add(*seq, q.a.header.epoch, q.told()?, q.inside().next().is_some());
+                }
             }
         }
         // A stranger counts while it has a job: anybody can ask under any number of keys.

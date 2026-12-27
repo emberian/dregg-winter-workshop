@@ -146,7 +146,7 @@ impl Registration {
             }
             _ => return Err("unsupported venue balance or asset".into()),
         };
-        Ok(Transition { venue: self.venue, before, after, moves, aux, public, witness: w })
+        Ok(Transition { venue: self.venue, before, after, moves, aux, inputs: inputs.to_vec(), public, witness: w })
     }
 }
 
@@ -158,6 +158,7 @@ pub struct Transition {
     after: Root,
     moves: Moves,
     aux: [Root; 3],
+    inputs: Vec<u64>,
     public: Vec<u64>,
     witness: Vec<u64>,
 }
@@ -258,10 +259,11 @@ impl Transition {
         }
     }
 
-    fn context(&self, inst: &Root, claim: &Claim) -> Result<Vec<u8>, String> {
+    fn matches_leg(&self, claim: &Claim, rotated: bool) -> Result<(), String> {
         let Claim::Leg { commitment, before, vk, moves, nonce, tx, slot, key } = claim else { return Err("expected a leg".into()) };
         if *commitment != self.after || *before != self.before || *vk != self.vk() || *moves != self.moves
-            || (matches!(self.venue, Venue::PolytopeMargin | Venue::KernelBounty) && *nonce != 0)
+            || (self.venue == Venue::PolytopeMargin && *nonce != 0)
+            || (self.venue == Venue::KernelBounty && *nonce != 0 && !(rotated && *nonce % (1 << super::KEY_DEPTH) == 0))
             || (self.venue == Venue::KernelBounty && *tx != self.aux[2])
             || (self.venue == Venue::DirectorySeal && *slot != self.public[0])
             || (self.venue == Venue::DirectoryEdit && (*slot != self.public[2]
@@ -269,6 +271,11 @@ impl Transition {
         {
             return Err("wrong venue leg".into());
         }
+        Ok(())
+    }
+
+    fn context(&self, inst: &Root, claim: &Claim) -> Result<Vec<u8>, String> {
+        self.matches_leg(claim, false)?;
         let mut bytes = b"SSQ/MOSAIC/LEG/v1".to_vec();
         bytes.extend(self.venue.registration().digest());
         bytes.extend(wide(&claim.digest(inst).ok_or("leg digest")?));
@@ -308,21 +315,190 @@ impl Presentation {
     pub(super) fn append(&self, inst: &Root, claim: &Claim, tape: &mut Vec<u64>) -> Result<(), String> {
         let t = &self.transition;
         t.verify(inst, claim, &self.proof)?;
-        let Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot } = claim else { return Err("expected a leg".into()) };
         tape.extend([super::PROGRAM + super::program::programs().len() as u64 + t.venue as u64, 0, 0, 0]);
+        t.append_words(claim, tape)
+    }
+}
+
+/// The node proves public orders. The sequencer, members, provers and anyone with
+/// the published tape can see these inputs. Never send private directory openings.
+impl Transition {
+    pub fn node_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut b = vec![self.venue as u8];
+        match self.venue {
+            Venue::ScoringDealer => b.extend(self.moves.asset.to_le_bytes()),
+            Venue::DarkLadder => {
+                b.extend(self.moves.asset.to_le_bytes());
+                b.extend(self.aux[0][0].to_le_bytes());
+            }
+            Venue::PolytopeMargin => {}
+            Venue::KernelBounty => b.extend(self.aux.as_flattened().iter().flat_map(|w| w.to_le_bytes())),
+            _ => return Err("not a public venue order".into()),
+        }
+        b.extend(self.inputs.iter().flat_map(|w| w.to_le_bytes()));
+        Ok(b)
+    }
+
+    /// Only a fixed SLRN input vector travels on the wire. Recompute the keys,
+    /// commitments, movements and complete witness from the emitted registration.
+    pub fn from_node_bytes(b: &[u8]) -> Result<Self, String> {
+        let bad = "invalid public venue order";
+        let (&tag, body) = b.split_first().ok_or(bad)?;
+        let (words, tail) = body.as_chunks::<8>();
+        if !tail.is_empty() || words.len() > 86 {
+            return Err(bad.into());
+        }
+        let w = words.iter().map(|w| u64::from_le_bytes(*w)).collect::<Vec<_>>();
+        match (tag, w.as_slice()) {
+            (0, [asset, x @ ..]) => Self::dealer(*asset, x.try_into().map_err(|_| bad)?),
+            (1, [asset, cursor, x @ ..]) => Self::ladder(*asset, usize::try_from(*cursor).map_err(|_| bad)?, x.try_into().map_err(|_| bad)?),
+            (2, [sets, a, b, c, d, u, v]) => Self::margin(*sets, [*a, *b, *c, *d], [*u, *v]),
+            (3, w) if w.len() == 19 => Venue::KernelBounty.registration().prepare(&w[12..], 0, std::array::from_fn(|i| w[i*4..i*4+4].try_into().unwrap())),
+            _ => Err(bad.into()),
+        }
+    }
+
+    pub fn check_node(&self, claim: &Claim) -> Result<(), String> {
+        if self.venue as usize >= VENUES.len() {
+            return Err("not a venue".into());
+        }
+        self.matches_leg(claim, true)
+    }
+
+    fn append_words(&self, claim: &Claim, tape: &mut Vec<u64>) -> Result<(), String> {
+        let Claim::Leg { tx, key, commitment, moves, before, vk, nonce, slot } = claim else { return Err("expected a leg".into()) };
         tape.extend([*tx, *key, *commitment, moves.words(), *before, *vk, [*nonce, *slot, 0, 0]].as_flattened());
-        tape.extend(t.aux.as_flattened());
-        tape.extend_from_slice(&t.witness);
+        tape.extend(self.aux.as_flattened());
+        tape.extend_from_slice(&self.witness);
         tape.resize(tape.len().next_multiple_of(4), 0);
         Ok(())
     }
+}
+
+impl std::fmt::Debug for Transition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transition").field("venue", &self.venue).finish_non_exhaustive()
+    }
+}
+
+pub const ROOM: &str = "venues";
+pub const VENUES: [Venue; 4] = [Venue::ScoringDealer, Venue::DarkLadder, Venue::PolytopeMargin, Venue::KernelBounty];
+const MAX_LEFT: usize = 64;
+const DONE: u64 = 23;
+const KEEP: u64 = 24;
+const TAKE: u64 = 25;
+const CHECK: u64 = 26;
+
+use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts};
+use crate::solana_squared::evidence::Proof;
+use crate::solana_squared::step::{ProvingTape, StepError, FUEL, l1};
+
+/// The room keeps the ordinary open step's limits. Reserve one activation per
+/// fixed checker, plus the wrapper, relocated entry and two claim chains.
+pub fn counts() -> Result<SemTileCounts, StepError> {
+    let mut c = step_room()?;
+    c.activations.extend([1, 1, MAX_LEFT, VENUES.len()]);
+    c.activations.extend([1; VENUES.len()]);
+    c.hash_ops += 2 * MAX_LEFT + 16 * VENUES.len();
+    c.arena_words += 32 + 8 * MAX_LEFT;
+    for v in VENUES {
+        c.arena_words += 52 + v.registration().circuit.num_words().next_multiple_of(4);
+    }
+    Ok(c)
+}
+
+pub fn step_room() -> Result<SemTileCounts, StepError> {
+    l1::ROOMS.iter().find(|r| r.0 == "open").expect("open step room").1.counts()
+}
+
+/// The step and the venue book have different numbers of regions. Limit the
+/// step prefix independently, then account for the appended walk.
+pub fn fits(proofs: &[Proof]) -> bool {
+    let mut used = [false; VENUES.len()];
+    let mut left = 0;
+    for p in proofs {
+        if let Proof::Mosaic(t) = p {
+            let Some(slot) = used.get_mut(t.venue as usize) else { return false };
+            if std::mem::replace(slot, true) { return false; }
+        } else {
+            left += 1;
+        }
+    }
+    left <= MAX_LEFT
+}
+
+/// Advice follows the step's existing far blocks. No address in the published
+/// step changes. Header cell 9 points to the same ordered walk on every peer.
+pub fn attach(t: &mut ProvingTape, proofs: &[Proof]) -> Result<(), String> {
+    if proofs.len() != t.claims.len() || !fits(proofs) {
+        return Err("venue witnesses do not fit the batch".into());
+    }
+    let mut words = Vec::new();
+    for (c, p) in t.claims.iter().zip(proofs) {
+        let digest = c.digest(&t.inst).ok_or("claim without a digest")?;
+        if let Proof::Mosaic(v) = p {
+            v.check_node(c)?;
+            words.extend([TAKE, 0, 0, 0]);
+            words.extend(digest);
+            let at = words.len();
+            words.extend([CHECK + v.venue as u64, 0, 0, 0]);
+            v.append_words(c, &mut words)?;
+            words[at + 1] = ((words.len() - at - 4) / 2) as u64;
+        } else {
+            words.extend([KEEP, 0, 0, 0]);
+            words.extend(digest);
+        }
+    }
+    words.extend([DONE, 0, 0, 0]);
+    if t.tape.len() < 20 || t.tape[super::CLAIMS_AT] != 0 || t.tape.len() % 4 != 0 {
+        return Err("invalid step header for venues".into());
+    }
+    t.tape[super::CLAIMS_AT] = ((t.tape.len() + 4) / 2 + t.far.len() * 2) as u64;
+    t.far.extend_from_slice(words.as_chunks::<4>().0);
+    Ok(())
+}
+
+/// Like a fold's root, the venue book travels with its verifier. Resolve it
+/// from the same deployment directory as the recorded shape and verifier.
+pub const BOOK_FILE: &str = "venues.semstate";
+
+pub fn node_book(rooms: &std::path::Path) -> Result<&'static SemVmProgram, String> {
+    let path = rooms.join(ROOM).join(BOOK_FILE);
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let program = SemVmProgram::from_lean_state_book_bytes(&bytes).map_err(|e| format!("{}: {e:?}", path.display()))?;
+    if program.name() != "solana_squared_venues"
+        || program.state_abi() != Some(StateAbi { nargs: 4, nouts: 13 })
+        || program.regions().len() != CHECK as usize + VENUES.len()
+        || program.regions()[CHECK as usize..].iter().enumerate().any(|(i, r)| r.region_id != CHECK + i as u64 || r.name != format!("ssq_venue_{i}"))
+    {
+        return Err(format!("{}: wrong venue book", path.display()));
+    }
+    Ok(Box::leak(Box::new(program)))
+}
+
+fn execute(book: &'static SemVmProgram, inst: &Root, pre: Root, arena: Vec<u64>) -> Result<SemExecution, StepError> {
+    let run = book.execute_with_args(0, 0, 0, inst, FUEL, pre, arena)?;
+    if run.statement.outcome != SemOutcome::Ok {
+        return Err(StepError::Refused);
+    }
+    Ok(run)
+}
+
+pub fn shape_files(book: &'static SemVmProgram) -> Result<Vec<(&'static str, String)>, StepError> {
+    let mut tape = super::Batch::new([1; 4], &super::Ledger::default()).proving_tape();
+    attach(&mut tape, &[]).map_err(|_| StepError::Shape("venue sizing tape"))?;
+    l1::shape_files_of_run(book, execute(book, &tape.inst, tape.pre, tape.arena())?, &counts()?)
+}
+
+pub fn prove(book: &'static SemVmProgram, inst: &Root, pre: Root, arena: Vec<u64>, opening: l1::Opening1, entropy: [u8; 32]) -> Result<l1::L1Proof, StepError> {
+    Ok(l1::L1Proof::of(book, execute(book, inst, pre, arena)?, opening, &counts()?, entropy)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::{Auth, Batch, Closed, Keys, Ledger, Opening, StepLeg, Transaction, tx_of};
-    use crate::solana_squared::{dark_ladder::dark_ladder_book_commit, scoring_dealer::scoring_dealer_state_commit, step::{account, l1, l1_claims}};
+    use crate::solana_squared::{dark_ladder::dark_ladder_book_commit, scoring_dealer::scoring_dealer_state_commit, step::{account, l1_claims}};
 
     const NAMES: Opening = Opening { id: [0xA5; 50], chain: [41; 50] };
     const KEY: Root = [301, 2, 3, 4];
@@ -490,4 +666,38 @@ mod tests {
 
     #[test]
     fn l1_discharges_a_kernel_improvement() { discharge(make_batch(bounty())); }
+
+    #[test]
+    fn node_orders_bind_the_exact_checker_claim_and_witness() {
+        let rooms = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/sem_vm/solana_squared_l1");
+        let program = node_book(&rooms).unwrap();
+        let margin = Transition::margin(20, [12, 13, 20, 9], [8, 9]).unwrap();
+        for t in [dealer(), ladder(), margin, bounty()] {
+            let bytes = t.node_bytes().unwrap();
+            assert!(Transition::from_node_bytes(&bytes[1..]).is_err());
+            let v = Transition::from_node_bytes(&bytes).unwrap();
+            assert_eq!(v.node_bytes().unwrap(), bytes);
+            let (batch, _) = make_batch(t);
+            let mut tape = batch.proving_tape();
+            let proof = Proof::Mosaic(Box::new(v));
+            assert!(!fits(&[proof.clone(), proof.clone()]));
+            attach(&mut tape, &[proof]).unwrap();
+            assert_eq!(tape.run().unwrap().statement.settled_root, tape.post);
+            let run = |words| execute(program, &tape.inst, tape.pre, words);
+            let arena = tape.arena();
+            let exec = run(arena.clone()).unwrap();
+            assert_eq!(exec.statement.settled_root, tape.post);
+            assert_eq!(exec.statement.outs[1..5], ZERO);
+            assert!(SemTileCounts::of(&exec).fits(&counts().unwrap()));
+            let at = 2 * arena[super::super::CLAIMS_AT] as usize;
+            for offset in [4, 8, 12 + 20, 12 + 40] {
+                let mut bad = arena.clone();
+                bad[at + offset] ^= 1;
+                assert!(run(bad).is_err(), "accepted changed word {offset}");
+            }
+            let mut bad = arena;
+            bad[at + 8] = CHECK + VENUES.len() as u64;
+            assert!(run(bad).is_err());
+        }
+    }
 }

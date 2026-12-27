@@ -415,8 +415,11 @@ pub fn run(all: &[Outside], gpu: bool, idle: Option<Duration>) -> Result<(), Str
 /// Prove a batch that fills `room`, for the committee and for L1, `runs` times each, as a network of `profile` asks for them, and print how long each took: with its
 /// check, as a job does.
 pub fn bench(room: &str, profile: BinZkProfile, gpu: bool, runs: u32) -> Result<(), String> {
-    let full = ROOMS.iter().find(|r| r.0 == room).ok_or_else(|| format!("{room}: no such room"))?.1.full().map_err(|e| format!("{e:?}"))?;
-    let tape = full.proving_tape();
+    use panzk_zkvm::solana_squared::step::closed::mosaic;
+    let base = if room == mosaic::ROOM { "open" } else { room };
+    let full = ROOMS.iter().find(|r| r.0 == base).ok_or_else(|| format!("{room}: no such room"))?.1.full().map_err(|e| format!("{e:?}"))?;
+    let mut tape = full.proving_tape();
+    if room == mosaic::ROOM { mosaic::attach(&mut tape, &[])?; }
     let ms = |f: &dyn Fn() -> Result<usize, String>| -> Result<(), String> {
         for _ in 0..runs {
             let start = Instant::now();

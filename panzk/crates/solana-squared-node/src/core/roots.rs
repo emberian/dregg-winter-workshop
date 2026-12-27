@@ -151,6 +151,7 @@ struct Batch {
     epoch: u64,
     /// Whether a ledger inside settled in it.
     inside: bool,
+    venues: bool,
     how: How,
 }
 
@@ -247,7 +248,13 @@ impl Roots {
 
     /// The batch `seq`, of the committee's epoch `epoch`, is to be settled. `told` is what its proof says, and `inside` whether that has taken in what a ledger inside did.
     pub fn add(&mut self, seq: u64, epoch: u64, told: Told, inside: bool) {
-        self.batches.entry(seq).or_insert(Batch { told, epoch, inside, how: How::Open });
+        self.batches.entry(seq).or_insert(Batch { told, epoch, inside, venues: false, how: How::Open });
+    }
+
+    /// A fold's child key is for a step with all its claims. It cannot consume
+    /// the four fixed checkers. Keep a direct proof even when work backs up.
+    pub fn add_venues(&mut self, seq: u64, epoch: u64, told: Told) {
+        self.batches.entry(seq).or_insert(Batch { told, epoch, inside: false, venues: true, how: How::Alone });
     }
 
     /// L1 has settled the batches before `next`. What was folded of them and of others is taken apart.
@@ -370,8 +377,13 @@ impl Roots {
             return next;
         }
         // By the time that a root is there L1 asks for more, and for more yet while something is still to be folded.
-        let far = takes(lands + pace.root()).max(next);
-        let joined = takes(lands + 3 * pace.root()).max(far);
+        let bound = self.batches.range(next..).find(|(_, b)| b.venues).map_or(u64::MAX, |(&n, _)| n);
+        if bound == next {
+            self.goal = None;
+            return next;
+        }
+        let far = takes(lands + pace.root()).max(next).min(bound - 1);
+        let joined = takes(lands + 3 * pace.root()).max(far).min(bound - 1);
         self.batches.range_mut(next..=joined).for_each(|b| b.1.how = How::Joined);
         if self.goal.is_none_or(|e| e <= far) {
             self.goal = self.end(next, far, joined);

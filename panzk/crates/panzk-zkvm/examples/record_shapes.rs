@@ -82,6 +82,10 @@ fn run() -> Result<(), Failed> {
         println!("{dir}: {} files in {:.1?}", files.len(), now.elapsed());
         Ok(())
     };
+    let venues = || {
+        let book = closed::mosaic::node_book(&artifacts.join("sem_vm/solana_squared_l1"))?;
+        write(&format!("solana_squared_l1/{}", closed::mosaic::ROOM), &mut || Ok(closed::mosaic::shape_files(book)?))
+    };
     for family in &families {
         match family.as_str() {
             "q22" => write("transparent_q22", &mut || child(&q22_leaf_child()?))?,
@@ -108,7 +112,9 @@ fn run() -> Result<(), Failed> {
                 let key = fold::FoldBook::read_root(&sem_vm, &keys)?.root_key(&keys, &l1::Programs::read(&rooms, fold::ROOT)?)?;
                 std::fs::write(rooms.join(fold::ROOT).join(fold::KEY_FILE), key.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>())?;
             }
+            "venues" => venues()?,
             "l1" => {
+                venues()?;
                 for (name, room) in l1::ROOMS {
                     write(&format!("solana_squared_l1/{name}"), &mut || Ok(room.shape_files()?))?;
                 }

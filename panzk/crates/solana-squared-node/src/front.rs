@@ -169,7 +169,7 @@ const NOT_HERE: [(&str, &str); 30] = [
     ("settle_child", "a child's batch goes to /improve"),
     ("settle_below", "the batch of a ledger below goes to /improve"),
     ("door", "a claim, a vote and an enrolment go to /credentials"),
-    ("across_instances", "this front does not pass it on: it goes to a node of the network"),
+    ("across_instances", "the public front accepts fixed Mosaic venues with signed payment legs"),
     ("reserve_blind_ticket", "this front does not pass it on: it goes to a node of the network"),
     ("private_l3_settle", "no command sends this: it goes to a node of the network"),
     ("treasury_create", "this front does not pass it on: it goes to a node of the network"),
@@ -314,6 +314,25 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         p if shows(p) => Ok(()),
         "/submit" => match serde_json::from_slice::<Kind>(body) {
+            Ok(k) if k.kind == "across_instances" && k.then.is_none() => {
+                use crate::wire::{AcrossProof, MempoolAction};
+                let Ok(MempoolAction::AcrossInstances { legs, .. }) = serde_json::from_slice(body) else { return Err("not a venue order") };
+                let mut seen = [false; 4];
+                for leg in legs {
+                    match leg.shown {
+                        AcrossProof::Mosaic(order) => {
+                            let tag = order.get(..2).and_then(|s| u8::from_str_radix(s, 16).ok()).ok_or("missing venue")?;
+                            let slot = seen.get_mut(tag as usize).ok_or("unknown venue")?;
+                            if order.len() > 2048 || std::mem::replace(slot, true) {
+                                return Err("one fixed order per venue");
+                            }
+                        }
+                        AcrossProof::OneTime(_) | AcrossProof::Signed { .. } => {}
+                        _ => return Err("only signed payments beside a venue order"),
+                    }
+                }
+                if seen.contains(&true) { Ok(()) } else { Err("no venue order") }
+            }
             Ok(k) if all(&k, |k| KINDS.contains(&k.kind.as_str()) && k.brain.is_none() && k.what.as_ref().is_none_or(|w| w["brain"].is_null())) => Ok(()),
             Ok(k) => Err(NOT_HERE.iter().find(|(n, _)| *n == k.kind).map_or("not an action that this network takes from outside", |(_, why)| *why)),
             Err(_) => Err("not an action"),
@@ -1388,6 +1407,25 @@ mod tests {
         there.sort_unstable();
         named.sort_unstable();
         assert_eq!(there, named);
+    }
+
+    #[test]
+    fn mosaic_venues_allow_only_the_fixed_orders_and_payments() {
+        use crate::wire::{AcrossLeg, AcrossProof, MempoolAction};
+        let accepts = |shown: Vec<AcrossProof>| {
+            let legs = shown.into_iter().map(|shown| AcrossLeg {
+                account: [1; 4], commitment: [2; 4], lamports: 0, asset: 0, amount: 0, shown,
+            }).collect();
+            let body = serde_json::to_vec(&MempoolAction::AcrossInstances { salt: [0; 4], legs, fee: 0 }).unwrap();
+            acts("/submit", &body).is_ok()
+        };
+        let order = AcrossProof::Mosaic("01".into());
+        let pay = AcrossProof::OneTime("00".into());
+        assert!(accepts(vec![order.clone(), pay.clone()]));
+        assert!(!accepts(vec![pay]));
+        assert!(!accepts(vec![order.clone(), order.clone()]));
+        assert!(!accepts(vec![order, AcrossProof::Book("00".into())]));
+        assert!(!accepts(vec![AcrossProof::Mosaic("04".into())]));
     }
 
     #[test]

@@ -172,8 +172,17 @@ impl Shown {
         if claims.len() != proofs.len() {
             return Err(format!("{} proofs of {} claims", proofs.len(), claims.len()));
         }
-        crate::core::inside(&crate::core::taken_in(proofs).collect::<Vec<_>>())?;
-        let (claims, proofs): (Vec<Claim>, Vec<Proof>) = claims.iter().zip(proofs).filter(|c| !crate::core::is_taken_in(c.1)).map(|(c, p)| (c.clone(), p.clone())).unzip();
+        let inside = crate::core::taken_in(proofs).collect::<Vec<_>>();
+        crate::core::inside(&inside)?;
+        for (claim, proof) in claims.iter().zip(proofs) {
+            if let Proof::Mosaic(t) = proof {
+                if !env.venues || !inside.is_empty() {
+                    return Err("venue legs require the direct venue proof".into());
+                }
+                t.check_node(claim)?;
+            }
+        }
+        let (claims, proofs): (Vec<Claim>, Vec<Proof>) = claims.iter().zip(proofs).filter(|c| !crate::core::is_taken_in(c.1) && !matches!(c.1, Proof::Mosaic(_))).map(|(c, p)| (c.clone(), p.clone())).unzip();
         if claims.is_empty() {
             return Ok(None);
         }

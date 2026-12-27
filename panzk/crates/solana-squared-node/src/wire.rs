@@ -1293,6 +1293,7 @@ const PROVED_POOL: u8 = 42;
 const ORDERED: u8 = 43;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
+const MOSAIC: u8 = 45;
 /// The tag of what shows that a call does not run.
 const STUCK: u8 = 8;
 
@@ -1568,6 +1569,10 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
         Proof::ReverseOrder(l) => {
             w.u8(34);
             w.bytes(&l.to_bytes());
+        }
+        Proof::Mosaic(t) => {
+            w.u8(MOSAIC);
+            w.bytes(&t.node_bytes()?);
         }
         Proof::KernelBounty(l) => {
             w.u8(24);
@@ -1887,6 +1892,10 @@ pub struct AcrossLeg {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcrossProof {
+    /// Hex of a public venue order (`Transition::node_bytes`). The batch proof checks its circuit.
+    Mosaic(String),
+    /// A one-time payment, optionally valid through a named slot.
+    OneTime(String),
     /// An account of an Ed25519 key, and its signature of the leg.
     Signed { signer_pubkey_hex: String, signature_hex: String },
     /// `atomic::LaneLeg::to_bytes`.
@@ -1905,6 +1914,8 @@ impl AcrossLeg {
                 desc: VkDesc::Signer(crate::config::decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?),
                 signature: crate::config::decode_hex_exact("signature_hex", signature_hex)?,
             },
+            AcrossProof::Mosaic(b) => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(&bytes(b)?)?)),
+            AcrossProof::OneTime(_) => return Err("the step book checks this signature directly".into()),
             AcrossProof::Lane(b) => Proof::Lane(Box::new(LaneLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a step's account")?)),
             AcrossProof::Panel(b) => Proof::Panel(Box::new(PanelLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a panel's account")?)),
             AcrossProof::Book(b) => Proof::Book(Box::new(BookLeg::from_bytes(&bytes(b)?).ok_or("not an entry of a book")?)),
@@ -2017,6 +2028,7 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
+        MOSAIC => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(r.slice(1024)?).ok()?)),
         PANEL => Proof::Panel(Box::new(PanelLeg::from_bytes(r.slice(1 << 17)?)?)),
         0 => Proof::Signed {
             desc: read_vk_desc(r)?,

@@ -461,3 +461,18 @@ fn non_canonical_and_underflowing_folds_are_refused() {
     r.take(&canonical, child());
     assert_eq!(r.parts.keys().copied().collect::<Vec<_>>(), [0, 2]);
 }
+
+#[test]
+fn mosaic_venues_are_not_given_to_the_step_folder() {
+    let mut r = Roots::new(8, LEASE);
+    r.add(0, 0, told(0, 0), false);
+    r.add_venues(1, 0, told(1, 0));
+    r.add(2, 0, told(2, 0), true);
+    for next in [0, 1] {
+        let tasks = r.plan(0, L1 { next, busy_ms: 100_000 }, 3, 0, &[], |_| false, |_| 2);
+        assert!(tasks.contains(&Task::Alone(1)));
+        assert!(!tasks.contains(&Task::Child(1)));
+        assert!(tasks.contains(&Task::Child(2)));
+        r.settled(next + 1);
+    }
+}

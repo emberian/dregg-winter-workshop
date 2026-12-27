@@ -371,7 +371,7 @@ pub enum Commands {
         #[arg(long)]
         out_dir: PathBuf,
         /// The room of the networks, as `keygen` has it.
-        #[arg(long, default_value = "open")]
+        #[arg(long, default_value = ROOM)]
         room: String,
     },
     /// A network over several machines, on a validator of its own, up and down by one command.
@@ -617,7 +617,7 @@ impl LocalnetAction {
 
 /// The room that `keygen` makes a vault for whose batches L1 checks proofs of: the smallest that takes every kind of entry of L1's queue. A vault whose proofs
 /// had no room for one kind would stop for good at the first of it.
-pub(crate) const ROOM: &str = "open";
+pub(crate) const ROOM: &str = panzk_zkvm::solana_squared::step::closed::mosaic::ROOM;
 /// The profile of a network's proofs.
 const PROFILE: &str = "everyday80";
 

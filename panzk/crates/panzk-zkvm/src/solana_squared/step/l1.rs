@@ -139,7 +139,7 @@ impl Programs {
     fn whole(name: &str) -> &str {
         match name {
             super::l1_floor::ROOM | super::fold::ROOT | super::l1_wallet::ROOM => name,
-            "panel" => name,
+            "panel" | super::closed::mosaic::ROOM => name,
             _ if super::closed::ROOMS.iter().any(|r| r.0 == name) => "keyed",
             _ => "claims",
         }
@@ -149,6 +149,9 @@ impl Programs {
     pub fn files(name: &str) -> Vec<String> {
         let mut all = vec![format!("{name}/verifier.vops"), format!("{}/verifier.vops", Self::whole(name))];
         all.dedup();
+        if name == super::closed::mosaic::ROOM {
+            all.push(format!("{name}/{}", super::closed::mosaic::BOOK_FILE));
+        }
         all
     }
 }

@@ -69,6 +69,7 @@ use panzk_zkvm::solana_squared::step::child::ChildLeg;
 use panzk_zkvm::solana_squared::step::closing::{self, OrdersLegs, Shown as Closes};
 use panzk_zkvm::solana_squared::step::fold::{self, Told};
 use panzk_zkvm::solana_squared::step::l1::{Opening1, Programs, ROOMS};
+use panzk_zkvm::solana_squared::step::closed::mosaic;
 use panzk_zkvm::solana_squared::step::settle::{LightProof, Settled, light_verify};
 use panzk_zkvm::solana_squared::step::orders::{self as signed_orders, Filled as OrderFilled};
 use panzk_zkvm::solana_squared::step::{Batch, BatchZk, Ledger, ProvingTape, Root, chain, prove_published_da_l1, verify_batch_zk, wide};
@@ -2574,6 +2575,12 @@ impl NodeCore {
             let name = crate::l1::room_name(room);
             let o = l1_opening(c.manifest.bin_profile(), name);
             v["l1_proofs"] = json!({ "room": name, "target": format!("{:?}", o.target), "log_inv_rate": o.shape.log_inv_rate });
+            if c.env.venues {
+                v["l1_proofs"]["venues"] = json!(mosaic::VENUES.map(|venue| json!({
+                    "venue": format!("{venue:?}"),
+                    "vk": hex::encode(crate::book::address_of(&venue.registration().step_key())),
+                })));
+            }
         }
         let more = match &self.of {
             Role::Sequencer(s) => s.status(c),
@@ -2671,6 +2678,9 @@ fn on_device<R>(gpu: bool, f: impl FnOnce() -> R) -> Result<R, String> {
 
 /// The step library shares the built-in room counts with recursive provers.
 pub(crate) fn room(name: &str) -> Result<SemTileCounts, String> {
+    if name == mosaic::ROOM {
+        return mosaic::counts().map_err(why);
+    }
     let of = ROOMS.iter().find(|r| r.0 == name).ok_or_else(|| format!("{name}: no such room"))?;
     of.1.counts().map_err(why)
 }
@@ -2705,7 +2715,11 @@ pub(crate) fn room_key(profile: BinZkProfile, name: &str) -> Result<[Vec<u64>; 2
     let (counts, programs) = (room(name)?, room_programs(name)?);
     let mut batch = Batch::new([1; 4], &Ledger::default());
     batch.tick();
-    let (proof, _) = batch.prove_l1(l1_opening(profile, name), &counts, l1_seed(&[name.as_bytes()])).map_err(why)?;
+    let mut tape = batch.proving_tape();
+    if name == mosaic::ROOM {
+        mosaic::attach(&mut tape, &[])?;
+    }
+    let proof = prove_room(&tape, name, profile, &counts, l1_seed(&[name.as_bytes()]))?;
     if !proof.opening_is_a_row().map_err(why)? {
         return Err(format!("the room {name}: its opening is no row that Lean proves of the target, and no vault gets a key of it"));
     }
@@ -3012,6 +3026,31 @@ pub fn prove_batch(tape: &ProvingTape, profile: BinZkProfile, gpu: bool) -> Resu
     Ok(batch)
 }
 
+fn venue_book() -> Result<&'static panzk_zkvm::sem_vm::SemVmProgram, String> {
+    static BOOK: Mutex<Option<&'static panzk_zkvm::sem_vm::SemVmProgram>> = Mutex::new(None);
+    let mut book = BOOK.lock().map_err(why)?;
+    if let Some(program) = *book {
+        return Ok(program);
+    }
+    Ok(*book.insert(mosaic::node_book(&rooms_dir())?))
+}
+
+/// Sizing a sealed key and proving a real batch must select the same emitted book.
+fn prove_room(tape: &ProvingTape, name: &str, profile: BinZkProfile, counts: &SemTileCounts, seed: [u8; 32])
+    -> Result<panzk_zkvm::solana_squared::step::l1::L1Proof, String>
+{
+    let opening = l1_opening(profile, name);
+    if name != mosaic::ROOM {
+        return tape.prove_l1(opening, counts, seed).map_err(why);
+    }
+    tape.run().map_err(why)?;
+    let proof = mosaic::prove(venue_book()?, &tape.inst, tape.pre, tape.arena(), opening, seed).map_err(why)?;
+    if proof.statement.settled_root != tape.post {
+        return Err("another venue batch's root".into());
+    }
+    Ok(proof)
+}
+
 /// Do a proving job, on this thread. The daemon's worker and the tests both call it.
 pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32, gpu: bool) -> Result<ProverOutput, String> {
     match job {
@@ -3048,7 +3087,7 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
             let (counts, [key, _]) = (room(crate::l1::room_name(room_name))?, room_key(profile, crate::l1::room_name(room_name))?);
             is_key_of(room_name, &key)?;
             let seed = l1_seed(&[room_name.as_bytes(), tape_wire_hex.as_bytes()]);
-            let p = on_device(gpu, || tape.prove_l1(l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?.map_err(why)?;
+            let p = on_device(gpu, || prove_room(&tape, crate::l1::room_name(room_name), profile, &counts, seed))??;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
                 prover_id,
@@ -3098,7 +3137,17 @@ pub fn execute_prover_job(job: &ProverJob, profile: BinZkProfile, prover_id: u32
             let (counts, [key, _], data) = (room(crate::l1::room_name(room_name))?, room_key(profile, crate::l1::room_name(room_name))?, unhex("published data", published_da_hex)?);
             is_key_of(room_name, &key)?;
             let seed = l1_seed(&[room_name.as_bytes(), machine::bytes(inst), machine::bytes(pre_root), &data]);
-            let made = on_device(gpu, || prove_published_da_l1(inst, pre_root, &data, l1_opening(profile, crate::l1::room_name(room_name)), &counts, seed))?;
+            let name = crate::l1::room_name(room_name);
+            let opening = l1_opening(profile, name);
+            let made = if name == mosaic::ROOM {
+                let (words, tail) = data.as_chunks::<8>();
+                if !tail.is_empty() { return Err("partial venue advice word".into()); }
+                let arena = words.iter().map(|w| u64::from_le_bytes(*w)).collect();
+                let program = venue_book()?;
+                on_device(gpu, || mosaic::prove(program, inst, *pre_root, arena, opening, seed))?
+            } else {
+                on_device(gpu, || prove_published_da_l1(inst, pre_root, &data, opening, &counts, seed))?
+            };
             let p = made.map_err(why)?;
             Ok(ProverOutput::L1TransparentSpan {
                 job_id: *job_id,
