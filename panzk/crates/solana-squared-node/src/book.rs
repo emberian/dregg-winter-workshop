@@ -3131,7 +3131,7 @@ impl Work {
                     decode_memo("money_record.sealed_hex", money_record)?,
                     decode_memo("goods_record.sealed_hex", goods_record)?,
                 ];
-                let proof = dsig_slab::slab_circuit::SlabCircuitProof::from_bytes(&unhex("proof_hex", proof_hex)?)
+                let proof = amm::Proven::from_bytes(&unhex("proof_hex", proof_hex)?)
                     .ok_or("malformed flow self-settlement proof")?;
                 let clear = notes
                     .pending()
@@ -3144,7 +3144,7 @@ impl Work {
                     goods: amm::note_asset(p.shielded.asset),
                     clear,
                 };
-                env.checked(|| terms.check(&[escrow_cm, money_cm, goods_cm], &flow_self_settle_binding(&notes.scope()), env.profile(), &proof))?;
+                env.checked(|| terms.check_for(&[escrow_cm, money_cm, goods_cm], &flow_self_settle_binding(&notes.scope()), env.profile(), &proof, p.shielded.on_l1()))?;
                 let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, SELF_SETTLE_SALT, 0, 0];
                 let m = notes.self_settled(FlowSelfSettle { escrow_cm, notes: [money_cm, goods_cm], amounts, proof, salt }, self.slot())?;
                 let clean = self.state.pending_flow_clean.remove(&escrow_cm).unwrap_or(true);

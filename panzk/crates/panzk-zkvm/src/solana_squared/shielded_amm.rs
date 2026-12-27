@@ -65,7 +65,7 @@ use dreggference_wire::pool5_banked::{BankedCircuit, prove_banked_sbf};
 use dsig_binfield::{BinZkProfile, Destination};
 use dsig_field::rng::XofRng;
 use dsig_sheetpan::sorted_gap_nft::BatchInsertWitness;
-use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit};
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, prove_slab_circuit};
 use dsig_solana_wire::claim_run::{self, Head, Refused, shielded as on_l1};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::keccak::HostKeccak256;
@@ -943,7 +943,7 @@ pub struct FlowSelfSettle {
     pub notes: [Hash; 2],
     /// Encrypted amount memos `[money, goods]` (`seal_flow_amount`).
     pub amounts: [[u8; 24]; 2],
-    pub proof: SlabCircuitProof,
+    pub proof: Proven,
     pub salt: Root,
 }
 
@@ -974,7 +974,7 @@ impl FlowSelfSettle {
         if b.len() != len {
             return None;
         }
-        let proof = SlabCircuitProof::from_bytes(b)?;
+        let proof = Proven::from_bytes(b)?;
         Some(FlowSelfSettle {
             escrow_cm: *escrow_cm,
             notes: [*m, *g],
@@ -1696,15 +1696,12 @@ impl Op {
                 m
             }
             Op::FlowSelfSettle(s) => {
-                if key.on_l1() {
-                    return Err("L1 flow legs do not yet support deferred self-settle".into());
-                }
                 if !(Opening { exits: vec![], keys: vec![short(&st.key)] }).opens(&st.tx, &s.salt) {
                     return Err("the transaction does something else".into());
                 }
                 let clear = view.take_pending(&s.escrow_cm)?;
                 let terms = SelfTerms { venue: flow_venue(key), money: note_asset(NATIVE), goods: note_asset(key.asset), clear };
-                terms.check(&[s.escrow_cm, s.notes[0], s.notes[1]], &flow_self_settle_binding(scope), profile, &s.proof)?;
+                terms.check_for(&[s.escrow_cm, s.notes[0], s.notes[1]], &flow_self_settle_binding(scope), profile, &s.proof, key.on_l1())?;
                 view.spend(&[], routed)?;
                 view.add(s.notes)?;
                 [0, 0]
@@ -1932,17 +1929,51 @@ impl ShieldedLeg {
                     proofs.push(slab(proof, FLOW_KEY_SBF, &pub_words)?);
                 }
             }
-            Op::Bought(_) | Op::Pay { .. } | Op::FlowSelfSettle(_) | Op::Consolidate { .. } => {
-                return Err("the orders of a private child, a payment to a market, deferred flow self-settle, or consolidation, which L1 does not follow".into());
+            Op::FlowSelfSettle(s) => {
+                let clear = *self.before.pending.get(&s.escrow_cm).ok_or("no waiting escrow")?;
+                let index = self.before.pending.keys().position(|cm| cm == &s.escrow_cm).ok_or("no waiting escrow")?;
+                let leaves = self.before.pending_leaves();
+                let path = super::shielded_note::pending_path(&leaves, index).ok_or("no path to waiting escrow")?;
+                w.push(on_l1::COLLECT);
+                w.extend(bytes(&s.salt));
+                w.extend(s.escrow_cm);
+                w.extend(s.notes.as_flattened());
+                w.extend(clear.to_bytes());
+                w.extend((index as u32).to_le_bytes());
+                for (level, digest) in path.iter().enumerate() {
+                    if (index >> level) & 1 == 1 {
+                        w.extend(digest);
+                    }
+                }
+                w.extend(leaves[index + 1..].as_flattened());
+                let t = SelfTerms { venue: flow_venue(k), money: note_asset(NATIVE), goods: note_asset(k.asset), clear };
+                let public = t.public_words(&[s.escrow_cm, s.notes[0], s.notes[1]]).ok_or("bad collection terms")?;
+                if flow_settle::l1_self_key().1 != on_l1::SELF_KEY_SBF {
+                    return Err("a different self-settlement circuit than the vault's".into());
+                }
+                proofs.push(slab(&s.proof, on_l1::SELF_KEY_SBF, &public)?);
+            }
+            Op::Bought(_) | Op::Pay { .. } | Op::Consolidate { .. } => {
+                return Err("the orders of a private child, a payment to a market, or consolidation, which L1 does not follow".into());
             }
         }
+        let extra = if matches!(&self.op, Op::FlowSelfSettle(_)) {
+            on_l1::COLLECTION_ROOM
+        } else {
+            if !self.before.pending.is_empty() {
+                let leaves = self.before.pending_leaves();
+                let path = super::shielded_note::pending_path(&leaves, 0).ok_or("no path to first waiting escrow")?;
+                w.extend(path.iter().fold(leaves[0], |l, r| dsig_field::keccak::hash_node(&l, r)));
+            }
+            0
+        };
         let (account, active) = self.before.l1_image();
         let (mut v, mut witness) = (self.before.nullifiers.clone(), Vec::new());
         v.l1_advance(k.epoch(st.slot), &mut witness).map_err(|e| format!("a rollover of the nullifiers: {e:?}"))?;
         for r in &self.routed {
             v.l1_spend(&r.tx, &r.inserts, &mut witness).map_err(|e| format!("a nullifier's history: {e:?}"))?;
         }
-        Ok(OnL1 { room: active.len() / 50 + self.routed.len(), account, active, op: w, witness, proofs })
+        Ok(OnL1 { room: active.len() / 50 + self.routed.len() + extra, account, active, op: w, witness, proofs })
     }
 }
 
@@ -3358,6 +3389,7 @@ mod tests {
             Op::Shield { notes, nonce, opening } => tx_of(&shield_salt(notes, *nonce), &opening.exits, opening.keys.iter().copied()),
             Op::Exit { to, lamports, salt, .. } => tx_of(salt, &[Crossing::value(*to, *lamports)], [NOTES].into_iter()),
             Op::Renew { salt, .. } | Op::Consolidate { salt, .. } => tx_of(salt, &[], [NOTES].into_iter()),
+            Op::FlowSelfSettle(s) => tx_of(&s.salt, &[], [NOTES].into_iter()),
             _ => [6; 4],
         };
         let deltas = vec![Delta { asset: NATIVE, delta: m.moved[0] }, Delta { asset: 7, delta: m.moved[1] }];
@@ -3824,6 +3856,117 @@ mod tests {
         assert!(other.verify(&INST, &st, &Book::default(), profile).is_err());
         st.nonce += 1;
         assert!(on_chain(&leg, &st, 1_300_000).is_ok(), "the number of an update is in the claim that L1 writes down, and is nobody's to prove");
+    }
+
+    /// Start from an authenticated waiting table. Check collection with a real
+    /// owner proof, then compare the host claim reader against the engine.
+    #[test]
+    fn l1_collects_one_waiting_escrow_and_preserves_the_rest() {
+        use super::super::flow_curve::FlowOrderSpec;
+        use super::super::flow_keeper::{FlowLadder, FlowPayee, GRAINS};
+        let profile = BinZkProfile::Everyday80;
+        let key = l1_key(4);
+        let venue = flow_venue(&key);
+        let ladder = FlowLadder { base: 10, step: 1, size: 7 };
+        let clear = FlowClear::new(&ladder, 60, GRAINS / 2, GRAINS).unwrap();
+        let owner = note(NATIVE, 500000, 11).note.owner_root;
+        let col = ladder.collateral(FlowSide::Buy, 70).unwrap();
+        let cap = KeeperFillCap {
+            venue_id: venue,
+            spec: FlowOrderSpec { side: FlowSide::Buy, lot_qty: 2, limit_tick: 70 },
+            collateral_per_lot: col,
+            amount: 2 * col,
+            owner,
+            salt: [0x30; 24],
+            to: FlowPayee { money_owner: owner, goods_owner: owner, salt: [0x20; 24] },
+        };
+        let terms = SelfTerms { venue, money: note_asset(NATIVE), goods: note_asset(7), clear };
+        let mut s = Shielded::new(key, INST, NOTES, 9);
+        let binding = flow_self_settle_binding(&s.scope());
+        let ([escrow_cm, m, g], amounts, proof) = terms.prove_for(&cap, &binding, profile, [3; 32], true).unwrap();
+        let request = FlowSelfSettle { escrow_cm, notes: [m, g], amounts, proof, salt: [4; 4] };
+        let req = FlowSelfSettle::from_bytes(&request.to_bytes()).unwrap();
+        assert!(escrow_cm[0] > 0 && escrow_cm[0] < 255);
+        for (left, right) in [(0u32, 0u32), (0, 1), (7, 0), (13, 300)] {
+            let mut waiting = BTreeMap::from([(escrow_cm, clear)]);
+            for (n, first) in [(left, 0), (right, 255)] {
+                for i in 1..=n {
+                    let mut cm = [first; 32];
+                    cm[28..].copy_from_slice(&i.to_be_bytes());
+                    waiting.insert(cm, clear);
+                }
+            }
+            s.restore_pending(waiting.clone());
+            assert!(s.view.pending_shown(&escrow_cm).is_some());
+            let made = s.self_settled(req.clone(), 17).unwrap();
+            let st = state(&made, s.commitment(), 17);
+            made.leg.verify(&INST, &st, &Book::default(), profile).unwrap();
+            assert_replay(&s, &made, 17);
+            waiting.remove(&escrow_cm);
+            assert_eq!(made.after.pending(), &waiting);
+            assert!(made.after.view.pending_shown(&escrow_cm).is_none());
+            assert!(made.after.self_settled(req.clone(), 18).is_err());
+            let leg = made.leg.on_l1(&INST, &st, profile).unwrap();
+            assert_eq!(leg.proofs[0].vk_digest, on_l1::SELF_KEY_SBF);
+            let (mut w, calls) = on_chain(&leg, &st, 1_300_000).unwrap();
+            let h = claim_run::split(slice(&mut w)).unwrap().0;
+            assert_eq!(h.claims, claim(&key, &st));
+            assert_eq!(h.phase, claim_run::IDLE);
+            eprintln!("collection left={left} right={right} op={} space={} host_calls={calls}", leg.op.len(), leg.space());
+            if right == 300 {
+                assert!(calls > 1);
+            }
+            let mut stale = st.clone();
+            stale.before = st.after;
+            assert!(on_chain(&leg, &stale, 1_300_000).is_err());
+            if left == 0 && right == 0 {
+                // Full waiting tree, removing the very last entry. Its prefix
+                // consists of 24 complete subtrees. Compute both roots by the
+                // ordinary rightmost path, without allocating 16M leaves.
+                use dsig_field::keccak::hash_node;
+                use super::super::shielded_note::{PENDING_DEPTH, pending_leaf};
+                let mut full = leg.clone();
+                full.op.truncate(full.op.len() - 4);
+                full.op.extend(((1u32 << PENDING_DEPTH) - 1).to_le_bytes());
+                let mut before = pending_leaf(&escrow_cm, &clear.to_bytes());
+                let mut after = [0; 50];
+                for level in 0..PENDING_DEPTH {
+                    let left = [level as u8 + 1; 50];
+                    full.op.extend(left);
+                    before = hash_node(&left, &before);
+                    after = hash_node(&left, &after);
+                }
+                let with = |v: &View, root: &Digest| {
+                    let growing = digest50(b"solana-squared.flow-pending/v2", &[&v.flow_pending_base(), root]);
+                    wide(&short(&digest50(b"solana-squared.shielded/v3", &[&growing, v.anchors.as_flattened(), &v.nullifiers.commitment()])))
+                };
+                let mut last = st.clone();
+                last.before = with(&s.view, &before);
+                last.after = with(&made.after.view, &after);
+                let (mut w, _) = on_chain(&full, &last, 700_000).unwrap();
+                assert_eq!(claim_run::split(slice(&mut w)).unwrap().0.claims, claim(&key, &last));
+                full.op.extend([1; 50]);
+                assert!(on_chain(&full, &last, 700_000).is_err());
+            }
+            let mut bad = leg.clone();
+            bad.proofs[0].vk_digest[0] ^= 1;
+            assert!(on_chain(&bad, &st, 1_300_000).is_err());
+            let at = dsig_solana_wire::note_out::KEY + 1;
+            for i in [at, at + 32, at + 64, at + 96, at + 128, at + 161, leg.op.len() - 1] {
+                let mut bad = leg.clone();
+                bad.op[i] ^= 1;
+                assert!(on_chain(&bad, &st, 1_300_000).is_err(), "accepted change at {i}");
+            }
+            let mut padded = leg.clone();
+            padded.op.extend([0; 50]);
+            assert!(on_chain(&padded, &st, 1_300_000).is_err());
+            let other = s.shield(vec![note(NATIVE, 200, 41).note], 3, Opening { exits: vec![], keys: vec![NOTES] }, 10).unwrap();
+            let st = state(&other, s.commitment(), 10);
+            let mut carried = other.leg.on_l1(&INST, &st, profile).unwrap();
+            on_chain(&carried, &st, 1_300_000).unwrap();
+            *carried.op.last_mut().unwrap() ^= 1;
+            assert!(on_chain(&carried, &st, 1_300_000).is_err());
+        }
     }
 
     /// A flow-curve leg proved for L1 (both exact internal cross and residual pool cross) is accepted by the engine and by `claim_run::shielded`, producing the same claim digest; tampered proofs, amounts, or keys are refused.

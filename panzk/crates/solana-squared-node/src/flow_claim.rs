@@ -6,7 +6,7 @@
 
 use panzk_zkvm::solana_squared::NATIVE;
 use panzk_zkvm::solana_squared::flow_keeper::{FlowClear, KeeperFillCap};
-use panzk_zkvm::solana_squared::flow_settle::{SelfTerms, prove_self_settle};
+use panzk_zkvm::solana_squared::flow_settle::SelfTerms;
 use panzk_zkvm::solana_squared::shielded_amm as amm;
 use panzk_zkvm::solana_squared::shielded_note::{Spending, flow_self_settle_binding, renew_binding, renew_notes};
 use dreggference_wire::pool5::{SparsePool5Tree, pool5_nullifier};
@@ -37,7 +37,7 @@ pub fn escrow_of(pool: &PoolEnv, cap: &KeeperFillCap) -> [u8; 32] {
 /// The body of `POST /flow-settle` for the order that `cap` opens, which cleared at `clear`, of the account with the scope `scope`. `payout` is the record that went with the order, by which its owner finds both notes.
 pub fn settlement(pool: &PoolEnv, scope: &[u8; 32], cap: &KeeperFillCap, payout: &Value, clear: &FlowClear, profile: BinZkProfile) -> Result<Value, String> {
     let terms = SelfTerms { venue: amm::flow_venue(&pool.shielded), money: amm::note_asset(NATIVE), goods: amm::note_asset(pool.shielded.asset), clear: *clear };
-    let (made, amounts, proof) = prove_self_settle(&terms, cap, &flow_self_settle_binding(scope), profile, fresh_secret()?)?;
+    let (made, amounts, proof) = terms.prove_for(cap, &flow_self_settle_binding(scope), profile, fresh_secret()?, pool.shielded.on_l1())?;
     let record = |i: usize| {
         let mut r = payout.clone();
         r["commitment"] = json!(hex::encode(made[i + 1]));

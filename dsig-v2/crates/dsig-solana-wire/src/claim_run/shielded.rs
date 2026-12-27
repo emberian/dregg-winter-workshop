@@ -32,7 +32,7 @@ use core::cmp::Ordering;
 use super::{BLOCK, Dg, Head, IDLE, Key, MESSAGE, Reader, Refused, Res, bytes, bytes50, dg, short, words50};
 use crate::keccak::Keccak256Oracle;
 use crate::ledger_run::{Crossing, LIMIT, ZERO, compress, owe};
-use crate::note_out::{ANCHORS, KEY};
+use crate::note_out::{ANCHORS, KEY, WAIT_DEPTH};
 use crate::pcs::{TIER_EVERYDAY80, TIER_STANDARD128};
 use crate::wire::{PHASE_VERIFIED, STAGE_BATCH_COUNT, STAGE_KIND, STAGE_KIND_SLAB, STAGE_MAGIC, STAGE_PHASE, STAGE_STATEMENTS_ROOT, STAGE_STATE_OFF, STAGE_TIER, STAGE_VK_DIGEST};
 
@@ -228,6 +228,116 @@ struct Terms<'a> {
 /// Bytes of a spend in an op: the root it is under, its two nullifiers and the three notes it makes.
 const SPENT: usize = 192;
 
+/// Digest sealed over FlowSelfSettle.selfKey. Compared with the emitted key in the engine.
+pub const SELF_KEY_SBF: Key = [
+    0x48, 0xa8, 0x17, 0xb8, 0x9d, 0x04, 0x2e, 0x62, 0xfc, 0xe7, 0xfe, 0x97, 0x02, 0xa2, 0x66, 0xc1,
+    0x8c, 0xa0, 0x80, 0x29, 0x1a, 0x0c, 0x5f, 0x0a, 0xcd, 0x1f, 0x98, 0x03, 0x8f, 0x03, 0x1c, 0xd1,
+];
+
+/// Spare 50-byte cells beyond the active nullifiers while folding a claim.
+pub const COLLECTION_ROOM: usize = WAIT_DEPTH;
+pub const COLLECT: u8 = 6;
+
+/// Owner collection. The statement has the venue, the two assets, the
+/// clearing and the three commitments. Only the escrow and clearing enter
+/// the waiting leaf. See Lean `ShieldedFlowDeferred.claim_of_trace`.
+struct Collection<'a> {
+    salt: Dg,
+    slot: &'a [u8],
+    clear: &'a [u8],
+    index: usize,
+    prefix: &'a [D50],
+    suffix: &'a [D50],
+}
+
+impl<'a> Collection<'a> {
+    fn read(r: &mut Reader<'a>) -> Res<Self> {
+        let salt = r.dg()?;
+        let slot = r.take(96)?;
+        let clear = r.take(crate::note_out::CLEAR)?;
+        let index = r.u32()? as usize;
+        let (hashes, rest) = r.take(r.0.len())?.as_chunks::<50>();
+        let (prefix, suffix) = hashes.split_at_checked(index.count_ones() as usize).ok_or(Refused::Shape)?;
+        if !rest.is_empty() || index + suffix.len() >= 1 << WAIT_DEPTH
+            || slot.chunks_exact(32).any(|x| x == [0; 32])
+            || clear[0] >= FLOW_TICKS || word(clear, 0) == 0 || word(clear, 1) == 0
+            || word(clear, 2) > FLOW_GRAINS || word(clear, 3) > FLOW_GRAINS {
+            return Err(Refused::Shape);
+        }
+        Ok(Self { salt, slot, clear, index, prefix, suffix })
+    }
+
+    /// Fold the old sorted leaves and then the very same leaves except the
+    /// claimed one. In a packed tree every leaf to its right shifts left by
+    /// one, so a single Merkle path cannot authenticate the new root.
+    ///
+    /// The prefix is identical on both passes. Its complete subtrees, one
+    /// per set bit of index, are given in increasing height. No initial
+    /// value in scratch is trusted. The suffix is a list of leaf hashes.
+    /// Reject padding in it, including after the last real leaf, so that
+    /// removal of the last escrow always restores the bare frontier.
+    #[inline(never)]
+    fn fold(&self, run: &mut Run, scratch: &mut [u8], left: &mut Budget) -> Res<Option<Option<D50>>> {
+        let keep = usize::from(run.stage == BEFORE);
+        let count = self.index + keep + self.suffix.len();
+        if count == 0 {
+            return Ok(Some(None));
+        }
+        let stack = scratch.as_chunks_mut::<50>().0;
+        if run.sub == 0 {
+            let mut roots = self.prefix.iter();
+            for (level, slot) in stack.iter_mut().take(WAIT_DEPTH).enumerate() {
+                if self.index & (1 << level) != 0 {
+                    *slot = *roots.next().ok_or(Refused::Shape)?;
+                }
+            }
+            run.part = self.index as u64;
+            run.sub = 1;
+        }
+        while (run.part as usize) < count {
+            let n = run.part as usize;
+            let height = n.trailing_ones() as usize;
+            if !pay(left, height + 2) { return Ok(None); }
+            let mut node = if keep == 1 && n == self.index {
+                digest50_framed(b"solana-squared.flow-waiting/v1", &[&self.slot[..32], self.clear])
+            } else {
+                self.suffix[n - self.index - keep]
+            };
+            if node == [0; 50] {
+                return Err(Refused::Rule);
+            }
+            for lo in &stack[..height] {
+                node = hash_node(lo, &node);
+            }
+            if height == WAIT_DEPTH {
+                // Exactly 2^depth leaves. This final carry is already the root.
+                // It has no low count bits and needs no further padding.
+                stack[0] = node;
+                run.sub = 2;
+            } else {
+                stack[height] = node;
+            }
+            run.part += 1;
+        }
+        if run.sub == 1 {
+            if !pay(left, 2 * WAIT_DEPTH) { return Ok(None); }
+            let mut empty = [0; 50];
+            let mut node = empty;
+            for (level, lo) in stack.iter().take(WAIT_DEPTH).enumerate() {
+                node = if count & (1 << level) != 0 { hash_node(lo, &node) } else { hash_node(&node, &empty) };
+                empty = hash_node(&empty, &empty);
+            }
+            stack[0] = node;
+            run.sub = 2;
+        }
+        Ok(Some(Some(stack[0])))
+    }
+}
+
+fn word(clear: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(clear[1 + 8 * i..9 + 8 * i].try_into().expect("clearing word"))
+}
+
 enum Body<'a> {
     /// Notes in the clear, each its asset (0 for lamports), amount, owner and salt, that other accounts of the transaction pay for.
     Shield { nonce: u64, exits: &'a [u8], keys: &'a [u8], notes: &'a [u8] },
@@ -235,6 +345,7 @@ enum Body<'a> {
     Renew { salt: Dg, spend: &'a [u8] },
     Swap(Trade<'a>),
     Flow(Flow<'a>),
+    Collect(Collection<'a>),
 }
 
 struct Flow<'a> {
@@ -328,6 +439,8 @@ const NOTE: usize = 72;
 pub struct Op<'a> {
     of: Terms<'a>,
     body: Body<'a>,
+    // A leg that leaves the waiting table untouched carries its root once.
+    pending: Option<&'a D50>,
 }
 
 fn d50<'a>(r: &mut Reader<'a>) -> Res<&'a D50> {
@@ -407,9 +520,11 @@ impl<'a> Op<'a> {
                     runs: r.take(16 * runs_n)?,
                 })
             }
+            COLLECT => Body::Collect(Collection::read(&mut r)?),
             _ => return Err(Refused::Shape),
         };
-        if r.0.is_empty() { Ok(Op { of, body }) } else { Err(Refused::Shape) }
+        let pending = if r.0.is_empty() { None } else { Some(d50(&mut r)?) };
+        if r.0.is_empty() { Ok(Op { of, body, pending }) } else { Err(Refused::Shape) }
     }
 
     /// The digest that the account's key goes by (`ShieldedKey::digest`).
@@ -421,7 +536,7 @@ impl<'a> Op<'a> {
 
     fn spends(&self) -> &'a [u8] {
         match &self.body {
-            Body::Shield { .. } => &[],
+            Body::Shield { .. } | Body::Collect(_) => &[],
             Body::Exit { spend, .. } | Body::Renew { spend, .. } => spend,
             Body::Swap(t) => t.spends,
             Body::Flow(f) => f.spends,
@@ -441,6 +556,7 @@ impl<'a> Op<'a> {
     fn proofs(&self) -> usize {
         match &self.body {
             Body::Flow(f) => f.n() + f.runs_n(),
+            Body::Collect(_) => 1,
             _ => self.spends().len() / SPENT + matches!(self.body, Body::Swap(_)) as usize,
         }
     }
@@ -452,11 +568,13 @@ impl<'a> Op<'a> {
             Body::Exit { .. } | Body::Renew { .. } => 3,
             Body::Swap(t) => 3 * t.payouts.len() / 32 + 1,
             Body::Flow(f) => 4 * f.n(),
+            Body::Collect(_) => 2,
         }
     }
 
     fn note(&self, i: usize) -> Dg {
         match &self.body {
+            Body::Collect(c) => root_at(c.slot, 1 + i),
             Body::Shield { notes, .. } => {
                 let mut r = Reader(&notes[NOTE * i..NOTE * (i + 1)]);
                 let mut w = [0; 16];
@@ -491,7 +609,14 @@ impl<'a> Op<'a> {
         let scope = self.scope(of);
         let mut p = Public::new();
         let n_spends = self.spends().len() / SPENT;
-        if let (Body::Swap(t), true) = (&self.body, i == n_spends) {
+        if let Body::Collect(c) = &self.body {
+            p.dg(&dg(&self.of.pool[..32]));
+            p.dg(&ZERO);
+            p.dg(&[self.of.asset, 0, 0, 0]);
+            p.word(c.clear[0] as u64);
+            (0..4).for_each(|i| p.word(word(c.clear, i)));
+            (0..3).for_each(|i| p.dg(&root_at(c.slot, i)));
+        } else if let (Body::Swap(t), true) = (&self.body, i == n_spends) {
             let moves = [of[3][0] as i64, of[3][2] as i64];
             p.dg(&ZERO);
             p.dg(&[self.of.asset, 0, 0, 0]);
@@ -776,7 +901,8 @@ pub fn begin(h: &mut Head, m: &mut [u8], data: &[u8]) -> Res {
     p.run.of[5] = short(&o.vk());
     p.run.proofs = (1 << o.proofs()) - 1;
     let v = &p.view;
-    let most = v.before.checked_add(v.now).and_then(|n| n.checked_add(o.nullifiers() as u64));
+    let extra = if matches!(o.body, Body::Collect(_)) { COLLECTION_ROOM } else { o.nullifiers() };
+    let most = v.before.checked_add(v.now).and_then(|n| n.checked_add(extra as u64));
     if v.next >> (2 * QUADS) != 0 || v.n_anchors as usize > ANCHORS || most.is_none_or(|n| n > p.run.room) {
         return Err(Refused::Account);
     }
@@ -800,6 +926,8 @@ pub fn spent(h: &Head, m: &mut [u8], k: &impl Keccak256Oracle, owner: &Key, stag
         o.of.spend
     } else if matches!(o.body, Body::Flow(_)) {
         &FLOW_KEY_SBF
+    } else if matches!(o.body, Body::Collect(_)) {
+        &SELF_KEY_SBF
     } else {
         o.of.clear
     };
@@ -927,12 +1055,23 @@ fn digest(p: &mut Parts<'_>, left: &mut Budget) -> Res<Option<Dg>> {
         (p.run.state, p.run.fed) = ([0; 25], 0);
         p.run.lists += 1;
     }
+    let op = Op::read(p.op)?;
+    let pending = if let Body::Collect(c) = &op.body {
+        let end = p.sets.len().checked_sub(50 * COLLECTION_ROOM).ok_or(Refused::Memory)?;
+        let Some(root) = c.fold(p.run, &mut p.sets[end..], left)? else { return Ok(None) };
+        root
+    } else {
+        op.pending.copied()
+    };
+    if pending.is_some() && !left.pay(2) {
+        return Ok(None);
+    }
     // The open blocks and the notes' tree are some thirty blocks at most, and the roots come to them.
     if !left.pay(32 + (32 * v.n_anchors).div_ceil(super::RATE as u64)) {
         return Ok(None);
     }
     p.run.lists = 0;
-    Ok(Some(commitment(v, &p.run.list)))
+    Ok(Some(commitment(v, &p.run.list, pending.as_ref())))
 }
 
 fn digit(next: u64, l: usize) -> usize {
@@ -941,7 +1080,7 @@ fn digit(next: u64, l: usize) -> usize {
 
 /// [`digest`], given those of the two active lists.
 #[inline(never)]
-fn commitment(v: &View, lists: &[[u64; 7]; 2]) -> Dg {
+fn commitment(v: &View, lists: &[[u64; 7]; 2], pending: Option<&D50>) -> Dg {
     let mut open = [0; 66 * (LEVELS + 1)];
     for (o, b) in v.open.iter().zip(open.chunks_exact_mut(66)) {
         b[..8].copy_from_slice(&o.run.to_le_bytes());
@@ -963,6 +1102,9 @@ fn commitment(v: &View, lists: &[[u64; 7]; 2]) -> Dg {
     (0..QUADS).for_each(|l| v.left[l][..digit(v.next, l)].iter().for_each(|x| { s.absorb(bytes(x)); }));
     let mut growing = [0; 50];
     s.finalize_into(0x1F, &mut growing);
+    if let Some(root) = pending {
+        growing = digest50_framed(b"solana-squared.flow-pending/v2", &[&growing, root]);
+    }
     // SAFETY: words are bytes.
     let anchors = unsafe { core::slice::from_raw_parts(v.anchors.as_ptr().cast::<u8>(), 32 * v.n_anchors as usize) };
     short(&digest50_framed(b"solana-squared.shielded/v3", &[&growing, anchors, &nullifiers]))
@@ -1075,6 +1217,7 @@ fn read(p: &Parts<'_>) -> Res {
             }
             (tx(salt, &owe(&Crossing::value(*to, *lamports), &ZERO), bytes(&of[1])), [-(out as i64), 0])
         }
+        Body::Collect(c) => (tx(&c.salt, &ZERO, bytes(&of[1])), [0, 0]),
         Body::Renew { salt, spend } => {
             if !known(spend) {
                 return Err(Refused::Rule);
