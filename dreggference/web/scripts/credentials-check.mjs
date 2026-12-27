@@ -63,10 +63,17 @@ try {
     return { is: await said.getAttribute("data-is"), text: await text(said), ms: Date.now() - from };
   };
 
+  // On a one-time account network the header links to Accounts. Open
+  // the wallet without requesting public funds before the credential claim.
+  await page.goto(SITE + "/#/you/crossing");
+  await press("Open a wallet", panel("Deposit or withdraw"));
+  await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
   await page.goto(SITE + "/#/apps");
   await page.locator('main a[href="#/apps/credentials"]').first().click();
-  await press("Open wallet", page.locator("header.top"));
-  await page.getByRole("button", { name: "Get a test credential", exact: true }).waitFor();
+  const enrollButton = page.getByRole("button", { name: "Get a test credential", exact: true });
+  const unavailable = page.getByText("Enrollment, votes and claims require a credential proof on this network.", { exact: true });
+  await enrollButton.or(unavailable).first().waitFor();
+  assert.ok(await enrollButton.isVisible(), "this network cannot prove credential changes");
   await shot("1-none");
 
   // --- Too young ---
