@@ -145,6 +145,96 @@ impl StepExit {
     }
 }
 
+/// Public material a wallet can give the payer of a custody escape. In
+/// particular it contains neither the note opening nor the spending key.
+#[derive(Clone, Debug)]
+pub struct CustodyNote {
+    pub anchor: Hash,
+    pub nullifier: Hash,
+    pub key: Vec<u8>,
+    pub blocks: Vec<Vec<u8>>,
+    pub proof: dsig_solana_wire::prover::ProvedSlab,
+}
+
+impl StepExit {
+    /// An escape of one note, whose id is its one nullifier. The single-note
+    /// circuit exposes the right as its asset and units as its amount.
+    pub fn custody_note(&self, vault: &Hash, pool: &Shielded, note: &Owned, to: Hash, tier: u8, seed: Hash) -> Result<CustodyNote, String> {
+        use crate::solana_squared::frozen_escape::prove_note;
+        let asset = self.cell.asset();
+        if pool.key.asset != asset || note.note.asset_id != note_asset(asset) || note.note.amount != self.quote.units {
+            return Err("expected one whole note of the quoted right".into());
+        }
+        let (at, path, anchor) = pool.placed_note(&note.note.commitment()).ok_or("no such note in this pool")?;
+        let scope = pool.scope();
+        let bind = right_binding(vault, &scope, &to, asset, self.quote.units);
+        let (nullifier, proof) = prove_note(note, at, &path, &anchor, &scope, &bind, tier, seed)?;
+        let blocks = pool.shown_unspent_of(&[nullifier])?;
+        Ok(CustodyNote { anchor, nullifier, key: pool.key_shown(), blocks, proof })
+    }
+
+    /// Bytes for `solana-squared escape --right`. A public holder signs at
+    /// redemption. A pool holder includes the proof made for that recipient.
+    pub fn custody_bundle(&self, note: Option<&CustodyNote>) -> Result<Vec<u8>, String> {
+        let mut b = b"SSQERITE".to_vec();
+        blob(&mut b, &self.issuer)?;
+        blob(&mut b, &self.holder)?;
+        b.push(u8::from(note.is_some()));
+        if let Some(n) = note {
+            b.extend(n.anchor);
+            b.extend(n.nullifier);
+            blob(&mut b, &n.key)?;
+            b.extend(u32::try_from(n.blocks.len()).map_err(|_| "too many blocks")?.to_le_bytes());
+            for piece in &n.blocks {
+                blob(&mut b, piece)?;
+            }
+            b.push(n.proof.security_tier);
+            b.extend(n.proof.statements_root);
+            blob(&mut b, &n.proof.proof_bytes)?;
+        }
+        Ok(b)
+    }
+}
+
+impl CustodyNote {
+    /// Parse a wallet export. The quote, the holder and the statement must
+    /// still be checked against the ledger and the destination.
+    pub fn read_bundle(raw: &[u8]) -> Result<(&[u8], &[u8], Option<Self>), dsig_solana_wire::claim_run::Refused> {
+        use dsig_solana_wire::claim_run::{Reader, Refused};
+        fn field<'a>(r: &mut Reader<'a>) -> Result<&'a [u8], Refused> {
+            let len = r.u32()?;
+            r.take(len as usize)
+        }
+        let mut r = Reader(raw);
+        if r.take(8)? != b"SSQERITE" { return Err(Refused::Shape); }
+        let (issuer, holder) = (field(&mut r)?, field(&mut r)?);
+        let note = match r.u8()? {
+            0 => None,
+            1 => {
+                let (anchor, nullifier) = (r.take(32)?.try_into().unwrap(), r.take(32)?.try_into().unwrap());
+                let key = field(&mut r)?.to_vec();
+                let mut blocks = Vec::new();
+                for _ in 0..r.u32()? {
+                    let piece = field(&mut r)?;
+                    if piece.is_empty() { return Err(Refused::Shape); }
+                    blocks.push(piece.to_vec());
+                }
+                let proof = dsig_solana_wire::prover::ProvedSlab {
+                    batch_count: 1,
+                    security_tier: r.u8()?,
+                    vk_digest: crate::solana_squared::frozen_escape::note_key().1,
+                    statements_root: r.take(32)?.try_into().unwrap(),
+                    proof_bytes: field(&mut r)?.to_vec(),
+                };
+                Some(Self { anchor, nullifier, key, blocks, proof })
+            }
+            _ => return Err(Refused::Shape),
+        };
+        if !r.0.is_empty() { return Err(Refused::Shape); }
+        Ok((issuer, holder, note))
+    }
+}
+
 #[cfg(test)]
 #[path = "frozen_tests.rs"]
-mod tests;
+pub(in crate::solana_squared) mod tests;
