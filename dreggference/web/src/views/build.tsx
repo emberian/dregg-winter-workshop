@@ -110,6 +110,7 @@ export function Build(p: { chain: Chain; session: Session }) {
   ] as const;
   return <>
     <h1>Build with Solana²</h1>
+    <Show when={chain.runs().programCalls}><p><a href="#/apps/programs">Deploy or call a bounded program</a> with a signed Surface or EVM request.</p></Show>
     <div class="columns">
       <div class="stack wide">
         <Show when={chain.network()} fallback={<p class="empty" role="status">

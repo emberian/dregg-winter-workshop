@@ -47,6 +47,7 @@ const Studio = part(() => import("./views/studio").then(m => ({ default: m.Studi
 const You = part(() => import("./views/wallet").then(m => ({ default: m.You })));
 const TradeCash = part(() => import("./views/trade_cash").then(m => ({ default: m.TradeCash })));
 const Clearing = part(() => import("./views/clearing").then(m => ({ default: m.Clearing })));
+const Programs = part(() => import("./views/programs"));
 const KernelEvm = part(() => import("./views/kernel_evm").then(m => ({ default: m.KernelEvm })));
 const NewApp = part(() => import("./views/protocol_actions").then(m => ({ default: m.NewApp })));
 const ObjectActions = part(() => import("./views/protocol_actions").then(m => ({ default: m.ObjectActions })));
@@ -468,6 +469,9 @@ function App() {
         <Match when={place() === "you"}><You chain={chain} session={session} at={at()} /></Match>
         <Match when={place() === "take" && at()}>{path => <Tagged chain={chain} tag={path().split("/")[1]}><Take chain={chain} session={session} seed={path().split("/")[0]!} /></Tagged>}</Match>
         <Match when={place() === "ask" && at()}>{path => <Tagged chain={chain} tag={path().split("/")[2]}><Ask chain={chain} session={session} at={path()} /></Tagged>}</Match>
+        <Match when={place() === "apps" && (kind() === "programs" || kind() === "evm" && address() === "new")}>
+          <Programs chain={chain} />
+        </Match>
         <Match when={place() === "apps" && kind() === "studio"}>
           <Tagged chain={chain} tag={/^\d+\//.test(studioAt()) ? studioAt().split("/")[1] : undefined}>
             <Studio chain={chain} session={session} at={studioAt()} />
@@ -528,10 +532,11 @@ function App() {
           <Show when={place() === "apps"}><nav class="actions">
             <Show when={chain.runs().agents || chain.runs().contracts}><a href="#/apps/new">Create an app account</a></Show>
             <a href="#/apps/treasury/open">Open treasury</a>
+            <Show when={chain.runs().programCalls}><a href="#/apps/programs">Deploy or call a program</a></Show>
             <a href="#/apps/ledgers">Child ledgers</a>
             <Show when={chain.runs().contracts}>
               <a href="#/apps/across/new">Transfer across instances</a>
-              <a href="#/apps/kernel/new">Create kernel bounty</a><a href="#/apps/evm/new">Create EVM account</a>
+              <a href="#/apps/kernel/new">Create kernel bounty</a>
             </Show>
           </nav></Show>
           <Show when={place() === "apps"}><ul class="app-links"><AppLinks chain={chain} /></ul></Show>

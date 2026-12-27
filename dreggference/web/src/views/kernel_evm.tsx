@@ -4,7 +4,7 @@ import { hex, unhex } from "../../wallet-ext/src/wire";
 import type { Chain } from "../chain";
 import { base58, said, size, sol } from "../format";
 import { accountKey, decodeAccount, mptLookup, type Executed, type Trust, type State } from "../interchain_atomic";
-import { type EvmAccount, type KernelAct, LAWS, evmCreate, evmStep, evmTerms, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
+import { type EvmAccount, type KernelAct, LAWS, kernelAction, kernelCreate, kernelTerms, refundLimit } from "../lib/kernel_evm";
 import { type KernelContract, directory } from "../objects";
 import { Choice, Copy, Facts, Panel, type Fact } from "../ui";
 import { KernelDesk, KernelPreview } from "./optimize";
@@ -82,9 +82,9 @@ function Kernel(p: { chain: Chain; contract: KernelContract; floor: string | nul
   </div></>;
 }
 
-function Create(p: { chain: Chain; evm: boolean }) {
+function Create(p: { chain: Chain }) {
   return <div class="columns">
-    <Show when={p.evm} fallback={<Panel title="Register a kernel">
+    <Panel title="Register a kernel">
       <Dispatch chain={p.chain} name="kernel bounty" scope="kernel" prepare={f => {
         const request = kernelCreate(f), t = kernelTerms(request.terms_hex);
         return { request, facts: [["Owner", address(t.owner)], ["Sponsor", address(t.sponsor)], ["Reward per unit", sol(t.reward)],
@@ -93,26 +93,10 @@ function Create(p: { chain: Chain; evm: boolean }) {
         <Input name="terms_hex" label="Kernel terms in hex" area help="136 bytes from write_kernel_bounty_terms" />
         <Files />
       </Dispatch>
-    </Panel>}>
-      <Panel title="Initial state">
-        <Dispatch chain={p.chain} name="EVM account" scope="evm" prepare={f => {
-          const request = evmCreate(f), t = evmTerms(request.terms_hex);
-          return { request, facts: [["Chain", String(t.chain)], ["Token", key(t.token)], ["Reserve", key(t.reserve)],
-            ["Code hash", key(t.code)], ["Balances slot", key(t.balances)], ["Asset", String(t.asset)], ["Units", String(t.unit)],
-            ["Initial state", request.initial_root_hex ? key(request.initial_root_hex) : "Local vault"]] };
-        }}>
-          <Input name="terms_hex" label="EVM terms in hex" area help="Canonical evm_vk_account terms" />
-          <Input name="number" label="Account number" initial="0" />
-          <Input name="initial_supply_hex" label="Local reserve supply (optional)" help="32 bytes in hex. Defaults to zero." />
-          <Input name="initial_root_hex" label="Existing state root (optional)" help="32 bytes in hex. Leave the supply blank to use an existing root." />
-          <Input name="circuit_slcl_hex" label="Pinned SLCL or SLBC circuit in hex (optional)" area />
-        </Dispatch>
-      </Panel>
-    </Show>
-    <Panel title={p.evm ? "Token contract" : "Starting balance"}>
-      <p>{p.evm ? "The terms specify the chain, token, reserve, code hash and balance layout. Only attach a circuit whose digest is pinned in those terms."
-        : "A new kernel starts with zero principal and bounty. After creation, open its account to fund it. The reward applies to the weight saved by a certified replacement."}</p>
-      <a href={p.evm ? "#/docs/http-api/evm-accounts" : "#/docs/http-api/kernel-bounties"}>Request format and proof scope</a>
+    </Panel>
+    <Panel title="Starting balance">
+      <p>A new kernel starts with zero principal and bounty. After creation, open its account to fund it.</p>
+      <a href="#/docs/http-api/kernel-bounties">Request format and proof scope</a>
     </Panel>
   </div>;
 }
@@ -155,14 +139,13 @@ export function LiftedTransition(p: { before: State; result: Executed; trust: Tr
       ["Transfer digest", key(hex(p.result.publicWords.slice(96, 128)))],
       ["Public words", String(p.result.publicWords.length / 8)],
     ]} />
-    <p class="fine">This local EvmVkAccount uses the captured token code hash and transfer layout. A connected account needs a trie witness or a proof of the circuit its terms pin.</p>
-    <a href="#/apps/evm/new">Open EVM accounts</a>
+    <p class="fine">This local EvmVkAccount uses the captured token code hash and transfer layout. A registered EVM program needs a proof for its pinned circuit and custody ports.</p>
+    <a href="#/apps/programs">Deploy or call an EVM circuit</a>
   </details>;
 }
 
 function Step(p: { chain: Chain; account: EvmAccount }) {
   const a = () => p.account;
-  const [payer, setPayer] = createSignal(false), [pool, setPool] = createSignal(false), [change, setChange] = createSignal(false);
   return <div class="columns">
     <Panel title="Lifted EVM account" class="ia-account" side={<small>Connected node</small>}>
       <Facts of={[["State root", key(a().root)], ["Step sequence", a().seq], ["Chain ID", a().chain],
@@ -175,36 +158,9 @@ function Step(p: { chain: Chain; account: EvmAccount }) {
         <For each={directory(p.chain).evm()?.admittedCircuits} fallback={<p>None listed.</p>}>{d => <p>{key(d)}</p>}</For>
       </details>
     </Panel>
-    <Panel title="Advance one step" note="Use a proof for the current sequence and root. The ledger fee is in lamports.">
-      <Dispatch chain={p.chain} name="step" scope={[a().address, a().root, a().seq].join("/")} prepare={f => {
-        const request = evmStep(a(), f);
-        return { request, facts: [["Account", address(a().address)], ["Next step", String(BigInt(a().seq) + 1n)],
-          ["Current root", key(a().root)], ["Proposed root", key(request.after_root_hex)], ["Signed movement", String(request.moved.n)],
-          ["Fee", sol(request.fee.n)], ["Proof", request.evm_proof_hex.startsWith("01") ? "Batch circuit" : "Trie witness"]] };
-      }}>
-        <Input name="moved" label="Signed movement in asset units" />
-        <Input name="after_root_hex" label="Resulting state root in hex" />
-        <Input name="evm_proof_hex" label="EVM proof in hex" area />
-        <SaltFee />
-        <label><input name="payer" type="checkbox" onChange={e => setPayer(e.currentTarget.checked)} /> Include a signed payer</label>
-        <Show when={payer()}>
-          <Input name="payer_account" label="Payer account in hex" /><Input name="new_commitment" label="Next commitment in hex" />
-          <Input name="amount_delta" label="Signed payer amount" />
-          <Input name="lamports_delta" label="Additional lamport change" initial="0" />
-          <Input name="signer_pubkey_hex" label="Payer public key in hex" /><Input name="signature_hex" label="Payer signature in hex" area />
-        </Show>
-        <label><input name="pool_spend" type="checkbox" onChange={e => setPool(e.currentTarget.checked)} /> Include a shielded pool spend</label>
-        <Show when={pool()}>
-          <Input name="out" label="Pool payout in lamports" /><Input name="spend_wire_hex" label="Spend proof in hex" area />
-          <Input name="admission_hex" label="Credential admission in hex (optional)" area />
-          <label><input name="change" type="checkbox" checked={change()} onChange={e => setChange(e.currentTarget.checked)} /> Include change</label>
-          <Show when={change()}>
-            <Input name="commitment_hex" label="Note commitment in hex" /><Input name="leaf_index" label="Leaf index" />
-            <Input name="ciphertext_hex" label="Ciphertext in hex" area /><Input name="body_hex" label="Note body in hex" area />
-            <Input name="sealed_hex" label="Sealed data in hex (optional)" area />
-          </Show>
-        </Show>
-      </Dispatch>
+    <Panel title="Registered EVM circuits">
+      <p>This earlier account is read-only. A proof-settled program has its own registered verifier and address.</p>
+      <Show when={p.chain.runs().programCalls}><a href="#/apps/programs">Deploy or call an EVM circuit</a></Show>
     </Panel>
   </div>;
 }
@@ -228,7 +184,8 @@ export function KernelEvm(p: { chain: Chain; kind: string; address?: string; flo
       <Match when={account()}>{a => <Step chain={p.chain} account={a()} />}</Match>
       <Match when={contract()}>{c => <Kernel chain={p.chain} contract={c()} floor={p.floor} />}</Match>
       <Match when={!p.address && !evm() && !p.chain.runs().contracts}><p role="status">Kernel bounties are inactive on this network.</p></Match>
-      <Match when={!p.address}><Create chain={p.chain} evm={evm()} /></Match>
+      <Match when={!p.address && evm()}><a href="#/apps/programs">Open registered EVM circuits</a></Match>
+      <Match when={!p.address}><Create chain={p.chain} /></Match>
     </Switch>
   </>;
 }
