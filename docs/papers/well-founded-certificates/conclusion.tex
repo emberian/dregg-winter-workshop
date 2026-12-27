@@ -1,7 +1,7 @@
 The rule that justifies a true atom is already a support for it in the reduct, so only the undefined atoms need an order
 of their own. Placed after the decided atoms, they share a single rank with them, and equal ranks keep the weak
 comparison that an unfounded set needs. This one integer per atom replaces the rounds of the alternating fixpoint. A
-solver obtains it from its own evaluation order, and one scan checks it. The weak comparison also carries the result from
+solver proposes it from its own evaluation order and falls back to a reference construction proved to pass, and one scan of a ground program checks it. The weak comparison also carries the result from
 ground programs to programs with variables, because all facts outside a closed table are false together at rank zero. The certificate then has
 the size of the facts that can be derived and not of the domain. Where the rules come from a graph, the tests can be read from the graph.
 

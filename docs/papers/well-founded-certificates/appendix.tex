@@ -22,14 +22,14 @@ beyond those of the Lean distribution.
 \item \lean{SingleRankCert P t f rank} is Definition~\ref{def:cert}. Its fields \lean{closed\_t} and \lean{t\_rank}
   are test~(1), \lean{f\_unfounded} is test~(2), \lean{u\_rank} is test~(3), and \lean{bounded\_rank} is the range
   of the rank. \lean{DecidedCert} is the same without test~(3). \lean{DualRankCert P t f sigma ellS} states the conditions
-  on $\sigma$ and $\ell$ of Section~\ref{sec:wfs}, with closure and with levels that are 64-bit words.
+  of a two-level certificate of Section~\ref{sec:wfs}, with levels that are 64-bit words. Its fields \lean{closed\_t} and \lean{closed\_s} are the closure conditions.
 \item \lean{FlatProgram} is a program in CSR form, \lean{toGround} the program with lists of rules that it stands for, and
   \lean{FlatProgram.WF} its well-formedness (including monotone offsets, valid endpoints and $m,L<2^{32}$), which \lean{ready} decides. \lean{Values} is an array of bytes, $0$ for undefined, $1$ for true and $2$ for
   false, and \lean{Levels} an array of 32-bit words. \lean{flatT v} and \lean{flatF v} are the sets of true and false atoms,
   and \lean{readLevel k a} is entry \lean{a} as a natural number.
   \lean{FlatModel P v} states that \lean{P} is well formed and \lean{v} is its well-founded model.
 \item \lean{checkSingleFlat} is the flat scan and \lean{checkDualFlat} a check of the two columns $\sigma$ and $\ell$. \lean{checkSingle} is the checker on lists
-  of rules, \lean{checkSingleFast} its scan, and \lean{checkSingleProfile} the scan with its number of iterations as a second component.
+  of rules, \lean{checkSingleFast} its scan, and \lean{checkSingleProfile} the scan with its number of charged visits as a second component.
 \item \lean{Solver.Trace} is the record of an evaluation: the truth values \lean{vals}, the columns \lean{stage} ($\sigma$),
   \lean{derivStep} and \lean{upper} ($\ell$), and the numbers of rounds and components. \lean{Solver.bucketKey t a} is $\kappa(a)$,
   \lean{Solver.rankCount t j} the number of distinct keys below \lean{j}, and \lean{Solver.buckets} the bucket passes.
@@ -61,8 +61,8 @@ beyond those of the Lean distribution.
   well-founded model over $N$. \lean{liftSet} and \lean{liftRanks} extend a certificate to $G_N$ as in the proof of Theorem~\ref{thm:table}, and \lean{shift A H} is the number that they add to the ranks.
 \item \lean{plan}, \lean{encode}, \lean{numberRows} and \lean{indexedProgram} are the compiled joins and indexes, and \lean{findFact} is the reference lookup of a row.
 \item In \lean{WfsAlternating} an \lean{Op} is a map on sets of atoms, \lean{Presents P step} states that \lean{P} presents \lean{step}, and \lean{LeastFix g s} that \lean{s} is
-  the least fixpoint of \lean{g}. \lean{PairModel n g t f} is the right-hand side of Theorem~\ref{thm:alternating}.
-\item \lean{CSR} is a graph with \lean{row i} the entries of vertex \lean{i}. \lean{WinMoveGame} and \lean{ArgFramework} are names for it. \lean{G.game} and \lean{G.dung} are the two
+  a fixpoint of \lean{g} and contained in every set \lean{u} with \lean{g u} included in \lean{u}. \lean{PairModel n g t f} is the right-hand side of Theorem~\ref{thm:alternating}.
+\item \lean{CSR} is a graph with \lean{row i} the entries of vertex \lean{i}. \lean{G.Layout} states the conditions on its offsets, \lean{G.WF} adds that every destination is below \lean{n}, and \lean{G.Labels v} is validity of labels. \lean{WinMoveGame} and \lean{ArgFramework} are names for it. \lean{G.game} and \lean{G.dung} are the two
   presentations, \lean{winOp} and \lean{unattacked} the maps $g$ of Section~\ref{sec:alternating}, and \lean{defense} is $\Delta$. \lean{Rows G t f k} states the three conditions on
   each vertex. \lean{checkGame} and \lean{checkArg} run \lean{checkRows} on the two readings of the labels. \lean{DrawCert} is Definition~13 of~\cite{thapa2026causal}.
 \item \lean{selfLoop}, \lean{circularAdminProgram}, \lean{evenNegCycleProgram} and \lean{factChain n} are the four

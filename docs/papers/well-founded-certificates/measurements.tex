@@ -19,14 +19,14 @@ sizes the program has $2k+1$ strongly connected components and takes $k/2+1$ rou
 \para{Datalog databases.} The database of \emph{win} for even $N$ has the moves $i \to i-1$ for $0 < i < N$, except that position $N/2$ moves to $N-1$. The positions below $N/2$ form a path that ends in $0$ and the others
 a cycle. The database of \emph{access} has $\mathit{member}(i,i)$, $\mathit{policy}(i,i)$ and $\mathit{conflict}(i, i - (i \bmod 2))$ for every $i < N$.
 
-\para{The test graph.} The edges are $i \to i-1$ for $0 < i < n$ and $1 \to n-1$. The vertices $1, \dots, n-1$ form one strongly connected component and $0$ is terminal. For even $n$ the
-game and the framework each take $n/2+1$ rounds on the whole graph. The benchmark program tests this count on every graph that it times.
+\para{The test graph.} The edges are $i \to i-1$ for $0 < i < n$ and $1 \to n-1$. The vertices $1, \dots, n-1$ form one strongly connected component and $0$ is terminal. At the measured
+sizes, $n = 1{,}024$ and $n = 4{,}096$, the game and the framework each take $n/2+1$ rounds on the whole graph. The benchmark program asserts this count, which is not one of the formal results.
 
 \para{Exhaustive comparison on two atoms.} There are 32 rules over two atoms whose body is a set of positive premises
 and a set of negated atoms, and 41,449 programs with at most four of them. For every such program and each of
 the nine vectors of truth values, the flat scan, with ranks quantified over $\{0,1\}$, agrees with an independent
 evaluator over lists of rules on all 373,041 decisions. The proposal by components was accepted on each of these programs and
-on every program of Tables~\ref{tab:time} and~\ref{tab:datalog}, so that no reported time includes the direct construction.
+on every program of Tables~\ref{tab:time} and~\ref{tab:datalog}, so that no reported time includes the reference construction.
 
 \para{Constraint accounting.} For $m<2^{32}$ the formulas of Section~\ref{sec:circuit} add up as follows. An atom has ten words and eleven AND constraints, nine that are the same for every atom and two for the
 range check of its rank. A rule has two words for its bits $v_1$ and $v_3$ and six AND constraints: two make them

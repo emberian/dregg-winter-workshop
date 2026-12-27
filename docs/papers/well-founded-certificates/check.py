@@ -162,18 +162,28 @@ def micros(value):
     return f"{x:,.0f}" if x >= 99.95 else f"{x:.1f}" if x >= 9.995 else f"{x:.2f}"
 
 
+def raw_medians(name):
+    """Medians of the samples themselves. The published CSV medians are rounded, and rounding them again is wrong."""
+    series = {}
+    for *case, _, reps, ns in csv_rows(name):
+        series.setdefault(tuple(case), []).append(int(ns) / int(reps) / 1000)
+    return {case: median(values) for case, values in series.items()}
+
+
 def ground_rows():
     names = ("n", "m", "L", "rounds", "components", "local", *METHODS)
-    return {(r[0], int(r[1])): dict(zip(names, map(float, r[1:]))) for r in csv_rows("median")}
+    raw = raw_medians("time")
+    return {(r[0], int(r[1])): dict(zip(names, [*map(int, r[1:7]), *(raw[(*r[:7], m)] for m in METHODS)]))
+            for r in csv_rows("median")}
 
 
 def application_rows():
     """Dimensions and the median of each method, by program and size."""
     out = {}
     names = ("base", "per", "instances", "edb", "active", "joins", "edges", "components", "rounds")
-    for f, n, *dims, method, value in csv_rows("applications-median"):
+    for (f, n, *dims, method), value in raw_medians("applications").items():
         row = out.setdefault((f, int(n)), dict(zip(names, map(int, dims))))
-        row[method] = float(value)
+        row[method] = value
     return out
 
 
@@ -232,6 +242,9 @@ def check_article():
     env = json.loads((BENCH / "environment.json").read_text(encoding="utf-8"))
     loads = [row[0] for row in env["loads"].values()] + env["load_samples"]
 
+    require(max(r["certify"] / r["scc"] for r in rows.values()) < 1.205 and top["certify"] <= top["scc"],
+            "the overhead of certifying differs from the text")
+
     def prose(name):
         text = (ROOT / name).read_text(encoding="utf-8")
         for old, new in (("{,}", ","), ("~", " "), (chr(92) + ",", " "), (chr(92) + "textmu s", "us")):
@@ -240,15 +253,15 @@ def check_article():
 
     facts = {"costs.tex": [
         f"between {min(loads):.3f} and {max(loads):.3f}",
-        f"by a factor of {top['certify'] / before['certify']:.0f} from 1,024", f"reaches {top['certify'] / 1000:.1f} ms",
+        f"by a factor of about {top['certify'] / before['certify']:.0f} from 1,024", f"reaches {top['certify'] / 1000:.1f} ms",
         f"takes {top['one']:.1f} us", f"factor of {top['certify'] / top['one']:,.0f} in time",
         f"factor of {perf['singleSccChain', 'certify'] / perf['singleSccChain', 'one']:,.0f} in instructions",
         f"at least {int(10 * min(r['certify'] / r['one'] for r in rows.values())) / 10:.1f} times",
         f"between {min(unit):.1f} and {max(unit):.1f} ns per atom, rule", f"between {min(rank):.1f} and {max(rank):.1f} ns",
-        f"at most {100 * max(r['certify'] / r['scc'] - 1 for r in rows.values()):.0f} percent",
+        "less than 20.5 percent",
         f"{access['base']:,} facts", f"{access['instances']:,} instances", f"{access['active']:,} facts and {access['joins']:,} joins",
         f"solver takes {access['solve'] / 1000:.2f} ms", f"{access['buckets']:.1f} us", f"takes {access['check'] / 1000:.3f} ms",
-        f"a factor between {min(growth):.1f} and {max(growth):.1f}",
+        f"a factor between {min(growth):.2f} and {max(growth):.2f}",
         f"{apps['game', 4096]['check']:.1f} us for the game", f"{apps['dung', 4096]['check']:.1f} us for the framework"],
         "main.tex": [f"{unrolled:,} gates and {words:,} words"],
         "abstract.tex": [f"takes {top['certify'] / 1000:.0f} ms", f"{top['one'] / 1000:.2f} ms", f"{access['check'] / 1000:.2f} ms",

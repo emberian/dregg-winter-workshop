@@ -34,7 +34,7 @@ graph can justify a single derived fact, while our certificate is always for a w
 \para{Games and argumentation.} Thapa gives certificates for the won, lost and drawn positions of a
 win--move game, and reaches programs through a compilation of a fixed program and a database into such a
 game~\cite{thapa2026causal}. Our checker accepts a labeling of the whole game, and Result~\ref{res:graphs} relates the two notions of a draw. A game has no
-positive recursion, so its draws need no rank. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
+positive recursion, so the test for a draw compares no ranks, although our checker expects a bounded rank entry for every vertex. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
 Dung introduced the grounded extension and related it to the well-founded semantics~\cite{dung1995acceptability}. Caminada and Dunne
 number the accepted and rejected arguments of an admissible labeling by alternating maxima and minima along attacks, and call the labeling strongly admissible if all
 numbers are finite. The grounded labeling is the largest strongly admissible

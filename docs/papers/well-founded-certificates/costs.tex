@@ -1,6 +1,12 @@
 The evaluation asks how the cost of a check compares with the cost of solving, what the certificate adds to a
 solver, and whether checking a program with variables follows the size of the table and not of the grounding.
 
+\begin{figure}[t]
+\centering
+\input{figures/growth}
+\caption{Median times on the guarded chain, both axes logarithmic. From one size to the next, $n$ grows by four, the time of the certifying solver by 11 to 17, and the times of checking and ranking by about four.}\label{fig:growth}
+\end{figure}
+
 \begin{table*}[t]
 \caption{Median times in microseconds on ground programs with $n$ atoms, $m$ rules and $L$ literal occurrences. \emph{Rounds} are those of the
 alternating fixpoint on the whole program. \emph{Solve} is the alternating fixpoint on the whole program and by strongly connected components (SCC). \emph{Rank} is the
@@ -35,7 +41,7 @@ Program & $N$ & Base & Instances & $|D|$ & $|A|$ & Joins & Solve & Rank & Check 
 \end{table*}
 
 \para{Setting.} The solvers, the rank generation and the checkers are compiled Lean~4 (version 4.37.1). They ran under Linux on one
-pinned core of an AMD EPYC Genoa server whose one-minute load average, the benchmark included, stayed between 0.082 and 0.765. Each time is the median of seven
+pinned core of an AMD EPYC Genoa server. The recorded one-minute load averages, the benchmark included, are between 0.082 and 0.765, rounded to three decimals. Each time is the median of seven
 samples. A sample is the mean over a batch of calls sized to last about 5\,ms, or 10\,ms for Datalog and graphs, or a single call if
 that takes longer. Instructions were counted in separate batches.
 
@@ -46,23 +52,16 @@ every test and every truth value occurs. Appendix~\ref{app:measure} gives its ru
 
 Table~\ref{tab:time} gives the times. Evaluation by components removes the
 quadratic growth from the chain and the mixed programs. On the guarded
-chain there is nothing to decompose. The time of the certifying solver grows by a factor of 17 from 1,024 to 4,096 atoms and reaches
-436.0\,ms, while the check of the same program grows by a factor of four and takes 329.1\,\textmu s
+chain there is nothing to decompose. The time of the certifying solver grows by a factor of about 17 from 1,024 to 4,096 atoms and reaches
+436.0\,ms, while the check of the same program grows by a factor of about four and takes 329.1\,\textmu s
 (Figure~\ref{fig:growth}). At 4,096 atoms the check is faster by a
 factor of 1,325 in time and by a factor of 1,200 in instructions. In every row of the table it
 is at least 10.9 times as fast as the certifying solver.
 
-\begin{figure}[t]
-\centering
-\input{figures/growth}
-\caption{Median times on the guarded chain, both axes logarithmic. The certifying solver grows with $n^2$, since the
-program is one component. Checking and ranking grow linearly.}\label{fig:growth}
-\end{figure}
-
 The time of the check follows the size of the program: it is between 13.4 and 16.1\,ns per atom, rule and literal in every
-row. The bucket passes take between 14.9 and 16.2\,ns per atom. Solving by components, ranking and checking
-together cost at most 20 percent more than solving by components alone, and on the guarded chain of 4,096 atoms the
-difference is below the variation of the measurement.
+row, and the bucket passes take between 14.9 and 16.2\,ns per atom, all rounded to one decimal. Solving by components, ranking and checking
+together cost less than 20.5 percent more than solving by components alone, and on the guarded chain of 4,096 atoms the
+median of the certifying solver is not above that of solving.
 
 \para{Datalog.} The program \emph{win} is rule~\eqref{eq:win} on a graph with a path to a terminal position and a separate cycle
 of drawn positions. The program \emph{access} grants a user $U$ a resource $R$ unless a conflicting activity blocks it:
@@ -78,7 +77,7 @@ A resource with even number conflicts with itself, which leaves its grant undefi
 Table~\ref{tab:datalog} compares the table with the full grounding. At $N = 512$, \emph{access} has 1,310,720 facts in its base and
 268,435,456 instances of its two clauses. The envelope has 2,560 facts and 1,024 joins. The certifying solver takes 8.55\,ms, of which the ranks are
 39.2\,\textmu s, and the check of the certificate against program and database takes 0.829\,ms. From one row of a program to the next the grounding grows by a
-factor of four or eight and the check by a factor between 1.8 and 2.1, close to the factor of two by which the table and the joins grow.
+factor of four or eight and the check by a factor between 1.83 and 2.14, close to the factor of two by which the table and the joins grow.
 
 \para{Games and argumentation.} The test graph has $n$ vertices and $n$ edges. All vertices but one form a single component, with one exit to the
 remaining vertex, which is terminal. As a game and as a framework with 4,096 vertices it needs 2,049 rounds of the
