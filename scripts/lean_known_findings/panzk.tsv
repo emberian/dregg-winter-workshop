@@ -196,6 +196,7 @@ premise never established	PanZk.ZkLean.SemVmBookSound.StepEntryCert	run: R_7's c
 premise never established	PanZk.ZkLean.SemVmBookSound.TypesLeft	run: decidable relation of two fact records
 premise never established	PanZk.ZkLean.SubstRow.Denotes	run: the substitution row's three outputs decode and instantiate
 premise never established	PanZk.Zkvm.AppGlue.GlueStmt.WF	run: syntactic well-formedness of the glue statement
+premise never established	PanZk.Zkvm.BlindSequencing.Kem.KemTail.MatchesFipsDraw	run: that the pair's vectors at this seed are those of the draw given; an encoding, which whoever applies the theorem reads off the pair, and it does not ask the draw to be in the counted space
 premise never established	PanZk.Zkvm.BlindSequencing.Recombines	to prove: Kem.Roster.recombines requires inside for every key and seat. The product and norm criteria are conditional. Establish them for deployed draws or state recombination on good draws and bound the probability of failure.
 premise never established	PanZk.Zkvm.BoundedMessages.Clash	run
 premise never established	PanZk.Zkvm.CredentialGate.Door.Admits	run

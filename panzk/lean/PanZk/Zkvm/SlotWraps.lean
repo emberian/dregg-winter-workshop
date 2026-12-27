@@ -369,9 +369,9 @@ private theorem shiftTotal {m : Nat} (i : Index) (f : Fin m → Poly) (h : Index
     shift i (fun j => total fun k => f k j) h = total (fun k => shift i (f k) h) := by
   unfold shift
   split
-  · rename_i e; simp only [e, ite_true]
+  · rename_i e; simp only [ite_eq_left e]
   · rename_i e
-    simp only [e, ite_false]
+    simp only [ite_eq_right e]
     simpa only [Int.neg_one_mul] using (mulSum (-1) (fun k => f k (idx h i))).symm
 
 private theorem shiftProd (i : Index) (a b : Poly) (h : Index) :
@@ -745,7 +745,7 @@ theorem goodCipher_recovers : Recovers B.goodCipher := by
       τ.property r.1 r.2 (valid r hr).1 (valid r hr).2
   change (if h : B.GoodTape (B.reconstruct rs (B.header τ.val)) then
     some ⟨B.reconstruct rs (B.header τ.val), h⟩ else none) = some τ
-  rw [hr, dif_pos τ.property]
+  rw [hr, dite_eq_left τ.property]
 
 theorem goodCipher_opens [DecidableEq (Header k w × Bytes)]
     {rs : List (Release k)} (len : rs.length = t) (good : B.goodCipher.valid rs = true)
@@ -844,7 +844,7 @@ theorem goodForKeysCipher_recovers (keys : Nat → Vec k) : Recovers (B.goodForK
       rw [(valid r hr).2.2]; exact τ.property r.1 (valid r hr).1
   change (if h : B.GoodForKeys keys (B.reconstruct rs (B.header τ.val)) then
     some ⟨B.reconstruct rs (B.header τ.val), h⟩ else none) = some τ
-  rw [hr, dif_pos τ.property]
+  rw [hr, dite_eq_left τ.property]
 
 theorem goodForKeysCipher_honest_never_voided [DecidableEq (Header k w × Bytes)]
     (keys : Nat → Vec k)
@@ -857,12 +857,60 @@ theorem goodForKeysCipher_honest_never_voided [DecidableEq (Header k w × Bytes)
     (ho : o.2 = (B.goodForKeysCipher keys).encrypt τ m) : e.isVoid = false :=
   honest_never_voided (B.goodForKeysCipher_recovers keys) (B.goodForKeysCipher_reads keys) h hp ho
 
+/-- On `B.cipher` itself: where the releases of a checked key part are the vectors `keys r.1` of one roster (`hpart`; the check
+does not enforce this, it tests `authentic` only), an order sealed with a tape that is `B.GoodForKeys keys τ` is not marked void.
+`WrapTail.slot_honest_block_goodForKeys_failure_le` counts the rosters at which `GoodForKeys` fails for a fixed tape: over `n`
+honest `Setup::register` draws, for coins in `BoxMullerRange` (a hypothesis there, not derived for `cipher.rs::normals`) that do
+not vary with the roster, at `n` up to the certificate's `nMax`, at most `2⁻³⁷⁷ … 2⁻⁴⁰⁶` (rank 5 `RomCompact`) and
+`2⁻²¹⁷ … 2⁻²²²` (rank 5 direct, `Rom48`); rank 4: `2⁻¹²⁶ … 2⁻¹²⁸` and `2⁻⁷¹ … 2⁻⁷³`. -/
+theorem honest_goodForKeys_never_voided [DecidableEq (Header k w × Bytes)]
+    {keys : Nat → Vec k}
+    {cts : List (Nat × (Header k w × Bytes))} {part : KeyPart (Tape w d) (Release k)}
+    (h : checkKeyPart B.cipher cts part = true)
+    (hpart : ∀ rs, part.keys = some rs → ∀ r ∈ rs, r.2 = keys r.1)
+    {o : Nat × (Header k w × Bytes)} {e : Entry (Tape w d)}
+    (hp : (o, e) ∈ cts.zip part.entries)
+    {τ : Tape w d} (good : B.GoodForKeys keys τ) {m : Bytes}
+    (ho : o.2 = B.cipher.encrypt τ m) : e.isVoid = false := by
+  have A := accepts_of_check h
+  cases e with
+  | opened _ _ => rfl
+  | void tk =>
+    obtain ⟨rs, hrs, hnone⟩ := A.void o tk hp
+    obtain ⟨_, hlen, hval⟩ := A.keys_some rs hrs
+    rw [ho, B.openK_of_goodForKeys hlen hval (hpart rs hrs) good m] at hnone
+    cases hnone
+
+/-- Under the hypotheses of `honest_goodForKeys_never_voided`, a good honest order is charged nothing and gets its reservation
+back. The other two conjuncts are `void_settle_honest_free_and_spoilers_cover_exact_cost` for the part's entries and hold for any
+entries: no charge exceeds `cost`, charge and refund make `reserved`, and where an entry is void the charges come to `cost`. An
+honest order on a draw that is not good can be marked void (`Example.tooth_large_flood_allows_void_on_unrestricted_cipher`) and
+then pays its part. -/
+theorem honest_goodForKeys_pays_zero [DecidableEq (Header k w × Bytes)]
+    {keys : Nat → Vec k}
+    {cts : List (Nat × (Header k w × Bytes))} {part : KeyPart (Tape w d) (Release k)}
+    {reserved cost : Nat} (hc : cost ≤ reserved)
+    (h : checkKeyPart B.cipher cts part = true)
+    (hpart : ∀ rs, part.keys = some rs → ∀ r ∈ rs, r.2 = keys r.1) :
+    (∀ o e, (o, e) ∈ cts.zip part.entries →
+      ∀ τ m, B.GoodForKeys keys τ → o.2 = B.cipher.encrypt τ m →
+        e.isVoid = false ∧
+        ∀ s, (e, s) ∈ part.entries.zip (settle part.entries reserved cost) →
+          s.charged = 0 ∧ s.refunded = reserved) ∧
+    (∀ s ∈ settle part.entries reserved cost, s.charged ≤ cost ∧ s.charged + s.refunded = reserved) ∧
+    (0 < voids part.entries → ((settle part.entries reserved cost).map Settled.charged).sum = cost) := by
+  obtain ⟨hfree, hbd, hsum⟩ := void_settle_honest_free_and_spoilers_cover_exact_cost part.entries hc
+  refine ⟨fun o e hp τ m good ho => ?_, hbd, hsum⟩
+  have hnv : e.isVoid = false := B.honest_goodForKeys_never_voided h hpart hp good ho
+  exact ⟨hnv, fun s hs => hfree (e, s) hs hnv⟩
+
 end GoodDraw
 
 #assert_std_axioms reads reconstruct_header recovers_of_margin recovers opens
   goodCipher_reads goodCipher_recovers goodCipher_opens goodCipher_honest_never_voided
   openK_of_good honest_good_never_voided openK_of_goodForKeys
   goodForKeysCipher_reads goodForKeysCipher_recovers goodForKeysCipher_honest_never_voided
+  honest_goodForKeys_never_voided honest_goodForKeys_pays_zero
 end Block
 
 namespace Example
@@ -937,7 +985,178 @@ theorem block_goodForKeys (τ : Tape 1 1) : block.GoodForKeys (fun _ _ _ => 0) �
   rw [sender, x, project, y] at t
   cases hb : bits (a 0) 0 <;> rw [hb] at t <;> exact absurd t (by decide)
 
+/-- A 2-of-3 `Block` whose coins have flood `16775168 = 2M` at every coordinate. This is outside what `cipher.rs::normals`
+returns: 8.4 times `floodMax = 1991949` of the matching certificate. It shows that `Recovers B.cipher` is false for a `Block`
+whose coins are not constrained, and that the void check then accepts a void for an order a tape made. It does not show a
+failing draw inside `BoxMullerRange`. -/
+def badBlock : Block 3 2 5 1 1 where
+  positive := by decide
+  enough := by decide
+  fits := by decide
+  rows := by decide
+  setup := setup
+  extra τ _ _ := τ 0 ⟨0, by decide⟩
+  coins _ := sample 16775168
+  key _ := List.replicate 32 0
+  aad _ := []
+
+#tooth tooth_large_flood_allows_void_on_unrestricted_cipher :
+    let τ0 : Tape 1 1 := fun _ _ => zero
+    let z0 : Vec 5 := fun _ _ => 0
+    let rs0 : List (Release 5) := [(0, z0), (1, z0)]
+    let ct := badBlock.cipher.encrypt τ0 []
+    ¬ badBlock.GoodForKeys (fun _ => z0) τ0 ∧
+    ¬ badBlock.GoodTape τ0 ∧
+    (open Classical in badBlock.cipher.openK rs0 ct = none) ∧
+    (open Classical in checkKeyPart badBlock.cipher [(0, ct)] ⟨[.void 0], some rs0⟩ = true) := by
+  classical
+  intro τ0 z0 rs0 ct
+  have hclean_all : ∀ i, authentic setup i z0 = true := fun i => by
+    simp only [authentic, List.all_eq_true]
+    intro j _ h _
+    have e : dot (fun l => setup.matrix l j) z0 h = 0 := dot_zero _ h
+    rw [e]
+    change decide ((-4 : Int) ≤ 0 ∧ (0 : Int) ≤ 4 ∧ -4 ≤ center setup.q (0 - 0) ∧ center setup.q (0 - 0) ≤ 4) = true
+    decide
+  have hngk : ¬ badBlock.GoodForKeys (fun _ => z0) τ0 := fun h =>
+    tooth_large_flood (badBlock.shares τ0 0) (h 0 (by decide))
+  have hngt : ¬ badBlock.GoodTape τ0 := fun h =>
+    tooth_large_flood (badBlock.shares τ0 0) (h 0 z0 (by decide) (hclean_all 0))
+  have hshare_const : ∀ (x : F) (i : Nat), badBlock.shares (fun _ _ => x) i 0 = x := by
+    intro x i
+    unfold Block.shares Packed.share Packed.tapePoly
+    let constP : UniPoly F := ⟨[x]⟩
+    have hconst : ∀ y : F, constP.eval y = x := fun y => by
+      simp [constP, UniPoly.eval, UniPoly.evalCoeffs, LawfulCommRing.mul_zero, LawfulCommRing.add_zero]
+    rw [Dsig.Piop.Twist.lagrangePoly_eval,
+      ← Dsig.Piop.Twist.eval_eq_interpAt badBlock.points.point _ 2 badBlock.points.positive
+        badBlock.points.points constP (by simp [constP]) (fun j hj => by
+          rw [hconst, dite_eq_left hj]
+          unfold Block.expandTape badBlock
+          dsimp only
+          split <;> rfl)]
+    exact hconst _
+  have hread_seat : ∀ i, i < 3 → badBlock.readSeat (badBlock.header τ0) (i, z0) 0 = packWord (fun _ => true) := by
+    intro i hi
+    have hget : (badBlock.header τ0).2.getD i (.direct fun _ _ => 0) =
+        wrap setup (sample 16775168) i (badBlock.shares τ0 i) := by
+      simp only [Block.header, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi,
+        Option.map_some, Option.getD_some, badBlock]
+    unfold Block.readSeat
+    rw [hget]
+    change packWord (takeBits setup.M (project setup.q setup.scale (c1 setup (sample 16775168)) z0)
+      (sendBits setup.M (sender setup (sample 16775168) i) fun j => bits (badBlock.shares τ0 i j)) 0) =
+      packWord (fun _ => true)
+    congr 1; funext h
+    let idx : Index := ⟨16 * (0 : Fin 1).val + h.val, by omega⟩
+    have hx : sender setup (sample 16775168) i idx.val = 16775168 := by
+      unfold sender
+      have hdot : dot (setup.publicKey i) (sample 16775168).r idx.val = 0 :=
+        dot_zero (sample 16775168).r idx
+      rw [hdot]
+      rfl
+    have hy : project setup.q setup.scale (c1 setup (sample 16775168)) z0 idx.val = 0 := by
+      unfold project z0
+      exact (commute _ _ idx).trans (dot_zero _ idx)
+    have hbit : bits (badBlock.shares τ0 i 0) h = false := by
+      have hs0 : badBlock.shares τ0 i 0 = zero := hshare_const zero i
+      rw [hs0]
+      have hz : ∀ k : Fin 16, bits (zero : F) k = false := by decide +kernel
+      exact hz h
+    change decide (compress1 (4 * setup.M + 1)
+      (expand (4 * setup.M + 1) 4 (compress (4 * setup.M + 1) 4
+        (sender setup (sample 16775168) i idx.val + encode setup.M (bits (badBlock.shares τ0 i 0) h))) -
+        project setup.q setup.scale (c1 setup (sample 16775168)) z0 idx.val) = 1) = true
+    rw [hx, hy, hbit]
+    exact (by decide +kernel :
+      decide (compress1 (4 * setup.M + 1)
+        (expand (4 * setup.M + 1) 4 (compress (4 * setup.M + 1) 4
+          (16775168 + encode setup.M false)) - 0) = 1) = true)
+  have hrec_eq : badBlock.reconstruct rs0 (badBlock.header τ0) = fun _ _ => packWord (fun _ => true) := by
+    funext j r
+    have hj : j = 0 := Fin.ext (by omega)
+    subst hj
+    have hrec_const := Packed.recover_eq badBlock.points
+      (badBlock.expandTape (fun _ _ => packWord (fun _ => true)) 0) [0, 1]
+      (fun i => badBlock.readSeat (badBlock.header τ0) (rs0.getD i (0, fun _ _ => 0)) 0)
+      (by decide) (by decide) (by decide) fun i hi => by
+        have hc : i = 0 ∨ i = 1 := by omega
+        rcases hc with rfl | rfl
+        · exact (hread_seat 0 (by decide)).trans (hshare_const (packWord (fun _ => true)) 0).symm
+        · exact (hread_seat 1 (by decide)).trans (hshare_const (packWord (fun _ => true)) 1).symm
+    change Packed.recover badBlock.points [0, 1]
+      (fun i => badBlock.readSeat (badBlock.header τ0) (rs0.getD i (0, fun _ _ => 0)) 0)
+      (Fin.castLE badBlock.rows r) = packWord (fun _ => true)
+    rw [hrec_const]
+    have hr : r = ⟨0, by decide⟩ := Fin.ext (by omega)
+    subst hr
+    rfl
+  have hct1 : ct.1 = badBlock.header τ0 := rfl
+  have hopen_none : badBlock.cipher.openK rs0 ct = none := by
+    unfold Cipher.openK Cipher.reopen
+    have htape : badBlock.cipher.tapeOf rs0 ct = some (fun _ _ => packWord (fun _ => true)) := by
+      change some (badBlock.reconstruct rs0 ct.1) = _
+      rw [hct1, hrec_eq]
+    rw [htape, Option.bind_some]
+    cases hread : badBlock.cipher.read (fun _ _ => packWord (fun _ => true)) ct with
+    | none => rfl
+    | some m' =>
+      simp only [Option.bind_some]
+      have hne : badBlock.cipher.encrypt (fun _ _ => packWord (fun _ => true)) m' ≠ ct := by
+        intro heq
+        have hhd1 : (badBlock.cipher.encrypt (fun _ _ => packWord (fun _ => true)) m').1 = ct.1 :=
+          congrArg Prod.fst heq
+        rw [hct1] at hhd1
+        have hhd := congrArg (fun h : Header 5 1 => h.2.getD 0 (.direct fun _ _ => 0)) hhd1
+        have h1 : (badBlock.header (fun _ _ => packWord (fun _ => true))).2.getD 0 (.direct fun _ _ => 0) =
+            wrap setup (sample 16775168) 0 (badBlock.shares (fun _ _ => packWord (fun _ => true)) 0) := by
+          simp only [Block.header, List.getD_eq_getElem?_getD, List.getElem?_map,
+            List.getElem?_range (by decide : 0 < 3), Option.map_some, Option.getD_some, badBlock]
+        have h2 : (badBlock.header τ0).2.getD 0 (.direct fun _ _ => 0) =
+            wrap setup (sample 16775168) 0 (badBlock.shares τ0 0) := by
+          simp only [Block.header, List.getD_eq_getElem?_getD, List.getElem?_map,
+            List.getElem?_range (by decide : 0 < 3), Option.map_some, Option.getD_some, badBlock]
+        change (badBlock.header (fun _ _ => packWord (fun _ => true))).2.getD 0 (.direct fun _ _ => 0) =
+          (badBlock.header τ0).2.getD 0 (.direct fun _ _ => 0) at hhd
+        rw [h1, h2] at hhd
+        have hw : ∀ a : Row 1, wrap setup (sample 16775168) 0 a =
+            Wrap.direct (sendBits setup.M (sender setup (sample 16775168) 0) fun j => bits (a j)) :=
+          fun _ => rfl
+        rw [hw, hw] at hhd
+        have h00 := congrFun (congrFun (Wrap.direct.inj hhd) 0) 0
+        have hb1 : bits (badBlock.shares (fun _ _ => packWord (fun _ => true)) 0 0) 0 = true := by
+          rw [hshare_const]; decide +kernel
+        have hb0 : bits (badBlock.shares τ0 0 0) 0 = false := by
+          rw [hshare_const]; decide +kernel
+        have hx0 : sender setup (sample 16775168) 0 (16 * (0 : Fin 1).val + (0 : Fin 16).val) = 16775168 := by
+          unfold sender
+          have hdot : dot (setup.publicKey 0) (sample 16775168).r (16 * (0 : Fin 1).val + (0 : Fin 16).val) = 0 :=
+            dot_zero (sample 16775168).r ⟨16 * (0 : Fin 1).val + (0 : Fin 16).val, by decide⟩
+          rw [hdot]
+          rfl
+        change compress (4 * setup.M + 1) 4
+            (sender setup (sample 16775168) 0 (16 * (0 : Fin 1).val + (0 : Fin 16).val) +
+              encode setup.M (bits (badBlock.shares (fun _ _ => packWord (fun _ => true)) 0 0) 0)) =
+          compress (4 * setup.M + 1) 4
+            (sender setup (sample 16775168) 0 (16 * (0 : Fin 1).val + (0 : Fin 16).val) +
+              encode setup.M (bits (badBlock.shares τ0 0 0) 0)) at h00
+        rw [hx0, hb1, hb0] at h00
+        exact absurd h00 (by decide +kernel)
+      rw [ite_eq_right hne]; rfl
+  have hvalid : badBlock.cipher.valid rs0 = true := by
+    apply decide_eq_true
+    refine ⟨by decide, fun r hr => ?_⟩
+    simp only [rs0, List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl
+    · exact ⟨by decide, hclean_all 0⟩
+    · exact ⟨by decide, hclean_all 1⟩
+  refine ⟨hngk, hngt, hopen_none, ?_⟩
+  have hl : rs0.length = badBlock.cipher.t := rfl
+  unfold checkKeyPart keysOk entryOk
+  simp [Entry.isVoid, hvalid, hopen_none, hl]
+
 #assert_std_axioms clean light_at light direct_margin block_goodTape block_goodForKeys tooth_large_flood
+  tooth_large_flood_allows_void_on_unrestricted_cipher
 end Example
 
 /-! ## Finite-distribution Chernoff tail engine (reused by `SlotWraps` and `BlindKem`) -/

@@ -267,6 +267,100 @@ private theorem decrypt_eq_true_of_phase (p : Pair) (c : Ct) (h : Fin 256) (v : 
     p.decrypt c h = true := by
   unfold decrypt; rw [hv, hc]; rfl
 
+private theorem badCbd2Pair_dot0 :
+    dot badCbd2Pair.pk (badCbd2Pair.randomness (fun _ => false)).1 0 = 1024 := by
+  have hconst : ∀ (m : Nat) (c : Int), (List.ofFn fun _ : Fin m => c).sum = (m : Int) * c := by
+    intro m c
+    induction m with
+    | zero => simp
+    | succ m ih =>
+      rw [List.ofFn_succ, List.sum_cons, ih, Int.natCast_add, Int.natCast_one,
+        Int.add_mul, Int.one_mul, Int.add_comm]
+  have hrow : ∀ j : Fin 3,
+      (List.ofFn fun i : Fin 256 =>
+        badCbd2Pair.pk j i *
+          if i.val ≤ 0 then (badCbd2Pair.randomness (fun _ => false)).1 j ⟨(0 - i.val) % 256, by omega⟩
+          else -(badCbd2Pair.randomness (fun _ => false)).1 j ⟨(256 + 0 - i.val) % 256, by omega⟩).sum =
+      if j.val = 0 then 1024 else 0 := by
+    intro j
+    by_cases hj : j.val = 0
+    · simp only [hj, ↓reduceIte]
+      have heq : (List.ofFn fun i : Fin 256 =>
+          badCbd2Pair.pk j i *
+            if i.val ≤ 0 then (badCbd2Pair.randomness (fun _ => false)).1 j ⟨(0 - i.val) % 256, by omega⟩
+            else -(badCbd2Pair.randomness (fun _ => false)).1 j ⟨(256 + 0 - i.val) % 256, by omega⟩) =
+          List.ofFn (fun _ : Fin 256 => (4 : Int)) := by
+        apply List.ext_getElem
+        · rw [List.length_ofFn, List.length_ofFn]
+        · intro i hi _; rw [List.length_ofFn] at hi
+          rw [List.getElem_ofFn, List.getElem_ofFn]
+          unfold badCbd2Pair randomness
+          dsimp only
+          by_cases hi0 : i = 0
+          · subst hi0; simp [hj]
+          · have h1 : ¬ i ≤ 0 := by omega
+            have h2 : ¬ (256 + 0 - i) % 256 = 0 := by omega
+            simp [hj, h1, h2]
+      rw [heq, hconst]; decide
+    · simp only [hj, ↓reduceIte]
+      have heq : (List.ofFn fun i : Fin 256 =>
+          badCbd2Pair.pk j i *
+            if i.val ≤ 0 then (badCbd2Pair.randomness (fun _ => false)).1 j ⟨(0 - i.val) % 256, by omega⟩
+            else -(badCbd2Pair.randomness (fun _ => false)).1 j ⟨(256 + 0 - i.val) % 256, by omega⟩) =
+          List.ofFn (fun _ : Fin 256 => (0 : Int)) := by
+        apply List.ext_getElem
+        · rw [List.length_ofFn, List.length_ofFn]
+        · intro i hi _; rw [List.length_ofFn] at hi
+          rw [List.getElem_ofFn, List.getElem_ofFn]
+          have hpk0 : badCbd2Pair.pk j ⟨i, hi⟩ = 0 := by
+            unfold badCbd2Pair; dsimp only; simp [hj]
+          rw [hpk0, Int.zero_mul]
+      rw [heq, hconst]; decide
+  unfold dot
+  rw [List.ofFn_succ, List.sum_cons, hrow, List.ofFn_succ, List.sum_cons, hrow,
+    List.ofFn_succ, List.sum_cons, hrow, List.ofFn_zero, List.sum_nil]
+  decide
+
+/-- The first coefficient of the second part of what `badCbd2Pair` makes of a seed. Its sample does not read the seed. -/
+private theorem badCbd2Pair_v0 (m : Seed) :
+    (badCbd2Pair.encrypt m).2 ⟨0, by decide⟩ = compress 3329 16 (1024 + 0 + message (m ⟨0, by decide⟩)) := by
+  have hdot := badCbd2Pair_dot0
+  unfold encrypt; dsimp only
+  have hr : (badCbd2Pair.sample (badCbd2Pair.derive m).2).1 = (badCbd2Pair.randomness (fun _ => false)).1 := rfl
+  have he2 : (badCbd2Pair.sample (badCbd2Pair.derive m).2).2.2 ⟨0, by decide⟩ = 0 := rfl
+  rw [hr, he2, hdot]
+
+theorem badCbd2Pair_decap_rejects :
+    badCbd2Pair.decap (badCbd2Pair.encrypt (fun _ => false)) = fun _ => true := by
+  have hm0 : badCbd2Pair.decrypt (badCbd2Pair.encrypt (fun _ => false)) ⟨0, by decide⟩ = true := by
+    have hdot := badCbd2Pair_dot0
+    have hv : (badCbd2Pair.encrypt (fun _ => false)).2 ⟨0, by decide⟩ = compress 3329 16 1024 := by
+      unfold encrypt; dsimp only
+      have hr : (badCbd2Pair.sample (badCbd2Pair.derive (fun _ => false)).2).1 =
+          (badCbd2Pair.randomness (fun _ => false)).1 := rfl
+      have he2 : (badCbd2Pair.sample (badCbd2Pair.derive (fun _ => false)).2).2.2 ⟨0, by decide⟩ = 0 := rfl
+      rw [hr, he2, hdot]; rfl
+    have hph : badCbd2Pair.phase (badCbd2Pair.encrypt (fun _ => false)) ⟨0, by decide⟩ =
+        liftSymbol 16 (compress 3329 16 1024) := by
+      unfold phase; rw [hv]
+      have hz : dot (fun j l => liftSymbol 1024 ((badCbd2Pair.encrypt (fun _ => false)).1 j l).toNat)
+          badCbd2Pair.sk (⟨0, by decide⟩ : Fin 256) = 0 :=
+        (commute _ badCbd2Pair.sk _).trans (dot_zero _ _)
+      rw [hz, Int.sub_zero]
+    have hval : liftSymbol 16 (compress 3329 16 1024) = 1040 := by decide +kernel
+    exact decrypt_eq_true_of_phase badCbd2Pair _ ⟨0, by decide⟩ 1040 (hph.trans hval) (by decide +kernel)
+  have hne : badCbd2Pair.encrypt (badCbd2Pair.decrypt (badCbd2Pair.encrypt (fun _ => false))) ≠
+      badCbd2Pair.encrypt (fun _ => false) := by
+    intro heq
+    have h2 := congrFun (congrArg Prod.snd heq) ⟨0, by decide⟩
+    have hlhs := badCbd2Pair_v0 (badCbd2Pair.decrypt (badCbd2Pair.encrypt (fun _ => false)))
+    rw [hm0] at hlhs
+    have hrhs := badCbd2Pair_v0 (fun _ => false)
+    rw [hlhs, hrhs] at h2
+    exact absurd h2 (by decide +kernel)
+  unfold decap
+  exact ite_eq_right hne
+
 #tooth tooth_cbd2_worst_case_fails_inside :
     (∀ j l, (badCbd2Pair.sk j l).natAbs ≤ 2 ∧ (badCbd2Pair.keyErr j l).natAbs ≤ 2 ∧
       ((badCbd2Pair.randomness (fun _ => false)).1 j l).natAbs ≤ 2 ∧
@@ -287,58 +381,7 @@ private theorem decrypt_eq_true_of_phase (p : Pair) (c : Ct) (h : Fin 256) (v : 
     refine ⟨by simp [badCbd2Pair], ?_, ?_, by simp [randomness, badCbd2Pair]⟩
     · split <;> decide
     · unfold randomness badCbd2Pair; dsimp only; split <;> (try split) <;> decide
-  have hdot : dot badCbd2Pair.pk (badCbd2Pair.randomness (fun _ => false)).1 0 = 1024 := by
-    have hconst : ∀ (m : Nat) (c : Int), (List.ofFn fun _ : Fin m => c).sum = (m : Int) * c := by
-      intro m c
-      induction m with
-      | zero => simp
-      | succ m ih =>
-        rw [List.ofFn_succ, List.sum_cons, ih, Int.natCast_add, Int.natCast_one,
-          Int.add_mul, Int.one_mul, Int.add_comm]
-    have hrow : ∀ j : Fin 3,
-        (List.ofFn fun i : Fin 256 =>
-          badCbd2Pair.pk j i *
-            if i.val ≤ 0 then (badCbd2Pair.randomness (fun _ => false)).1 j ⟨(0 - i.val) % 256, by omega⟩
-            else -(badCbd2Pair.randomness (fun _ => false)).1 j ⟨(256 + 0 - i.val) % 256, by omega⟩).sum =
-        if j.val = 0 then 1024 else 0 := by
-      intro j
-      by_cases hj : j.val = 0
-      · simp only [hj, ↓reduceIte]
-        have heq : (List.ofFn fun i : Fin 256 =>
-            badCbd2Pair.pk j i *
-              if i.val ≤ 0 then (badCbd2Pair.randomness (fun _ => false)).1 j ⟨(0 - i.val) % 256, by omega⟩
-              else -(badCbd2Pair.randomness (fun _ => false)).1 j ⟨(256 + 0 - i.val) % 256, by omega⟩) =
-            List.ofFn (fun _ : Fin 256 => (4 : Int)) := by
-          apply List.ext_getElem
-          · rw [List.length_ofFn, List.length_ofFn]
-          · intro i hi _; rw [List.length_ofFn] at hi
-            rw [List.getElem_ofFn, List.getElem_ofFn]
-            unfold badCbd2Pair randomness
-            dsimp only
-            by_cases hi0 : i = 0
-            · subst hi0; simp [hj]
-            · have h1 : ¬ i ≤ 0 := by omega
-              have h2 : ¬ (256 + 0 - i) % 256 = 0 := by omega
-              simp [hj, h1, h2]
-        rw [heq, hconst]; decide
-      · simp only [hj, ↓reduceIte]
-        have heq : (List.ofFn fun i : Fin 256 =>
-            badCbd2Pair.pk j i *
-              if i.val ≤ 0 then (badCbd2Pair.randomness (fun _ => false)).1 j ⟨(0 - i.val) % 256, by omega⟩
-              else -(badCbd2Pair.randomness (fun _ => false)).1 j ⟨(256 + 0 - i.val) % 256, by omega⟩) =
-            List.ofFn (fun _ : Fin 256 => (0 : Int)) := by
-          apply List.ext_getElem
-          · rw [List.length_ofFn, List.length_ofFn]
-          · intro i hi _; rw [List.length_ofFn] at hi
-            rw [List.getElem_ofFn, List.getElem_ofFn]
-            have hpk0 : badCbd2Pair.pk j ⟨i, hi⟩ = 0 := by
-              unfold badCbd2Pair; dsimp only; simp [hj]
-            rw [hpk0, Int.zero_mul]
-        rw [heq, hconst]; decide
-    unfold dot
-    rw [List.ofFn_succ, List.sum_cons, hrow, List.ofFn_succ, List.sum_cons, hrow,
-      List.ofFn_succ, List.sum_cons, hrow, List.ofFn_zero, List.sum_nil]
-    decide
+  have hdot : dot badCbd2Pair.pk (badCbd2Pair.randomness (fun _ => false)).1 0 = 1024 := badCbd2Pair_dot0
   have hph : badCbd2Pair.phase (badCbd2Pair.encrypt (fun _ => false)) ⟨0, by decide⟩ =
       liftSymbol 16 (compress 3329 16 1024) := by
     have hv : (badCbd2Pair.encrypt (fun _ => false)).2 ⟨0, by decide⟩ = compress 3329 16 1024 := by
@@ -517,6 +560,39 @@ theorem same_opening_of_good (K : Key) (good : R.GoodKey K) (b : Bytes) (A A' : 
     openWith R.envelope n (R.envelope.wrap K) b A = openWith R.envelope n (R.envelope.wrap K) b A' := by
   rw [R.openWith_good K good b A ha, R.openWith_good K good b A' hb]
 
+/-- For any wraps `w` and any two sets of `t` seats: both read the same, or `w` is the wraps of a key `K` that is not
+`R.GoodKey`. For one fixed `K`, over independent `CBD₂` draws of every seat's key and coins,
+`KemTail.mlkem768_roster_goodKey_failure_le` counts at most `n · 2⁻⁴⁵` such draws on the actual `Pair.inside` (`2⁻³⁸` at
+`n = 128`), and `KemTail.mlkem768_fips203_roster_n2048_failure_le` at most `2⁻¹⁴²` for `n ≤ 2048` on the product criterion with
+the 10-bit rounding error of `u` drawn independently (`round10Dist`, a model of that rounding). Neither count is a bound for a
+sender that chooses `K` after trying many: such a sender is under the disjunction and under neither count. -/
+theorem openWith_eq_or_bad_preimage (w : Nat → Ct × Key) (b : Bytes) (A A' : Nat → Bool)
+    (ha : t ≤ PanZk.Zkvm.FractalSolanaSquared.cnt n A)
+    (hb : t ≤ PanZk.Zkvm.FractalSolanaSquared.cnt n A') :
+    openWith R.envelope n w b A = openWith R.envelope n w b A' ∨
+      ∃ K, ¬ R.GoodKey K ∧ ∀ i, i < n → R.envelope.wrap K i = w i := by
+  by_cases h : ∃ K, ∀ i, i < n → R.envelope.wrap K i = w i
+  · obtain ⟨K, hK⟩ := h
+    by_cases hg : R.GoodKey K
+    · left
+      have r : ∀ C, t ≤ PanZk.Zkvm.FractalSolanaSquared.cnt n C →
+          openWith R.envelope n w b C = R.body K b := fun C hC => by
+        have e : R.envelope.recombine (seen n w C) = some K := by
+          rw [← seen_congr hK C]; exact R.recombine_of_good K hg C hC
+        unfold openWith
+        rw [e]
+        exact ite_eq_left hK
+      rw [r A ha, r A' hb]
+    · exact .inr ⟨K, hg, hK⟩
+  · left
+    have r : ∀ C, openWith R.envelope n w b C = none := fun C => by
+      unfold openWith
+      split
+      · rfl
+      · rename_i K _
+        exact ite_eq_right fun hK => h ⟨K, hK⟩
+    rw [r A, r A']
+
 /-- Concrete 2-of-3 ML-KEM-768 roster establishing `GoodKey` on a non-trivial instance. -/
 def fixtureRoster : Roster 3 2 where
   positive := by decide
@@ -531,9 +607,127 @@ def fixtureRoster : Roster 3 2 where
 theorem fixtureRoster_goodKey (K : Key) : fixtureRoster.GoodKey K :=
   fun _ _ => (Pair.fixture_recovers _).1
 
-#assert_std_axioms Pair.read_symbol Pair.decap_encrypt unwrap_wrap recombine_key recombines same_opening
-  goodEnvelope_recombines goodEnvelope_same_opening recombine_of_good openWith_good same_opening_of_good
-  fixtureRoster_goodKey
+/-- A 2-of-3 ML-KEM-768 roster whose seat 0 is `Pair.badCbd2Pair`, every coefficient of which is in `CBD₂`'s range `[−2, 2]`
+(a point of the product distribution; not shown to be the expansion of a seed), and whose seats 1 and 2 are `Pair.fixture`. On
+`badRoster.envelope` a key that is not `GoodKey` splits two sets of `t` seats: `{1, 2}` opens to `some []`, `{0, 1}` to `none`. -/
+def badRoster : Roster 3 2 where
+  positive := by decide
+  enough := by decide
+  fits := by decide
+  keys i := if i = 0 then Pair.badCbd2Pair else Pair.fixture
+  coefficients _ _ _ := zero
+  coins _ _ _ := false
+  mask _ s _ := if s ⟨0, by decide⟩ then one else zero
+  body _ b := some b
+
+#tooth tooth_bad_cbd2_splits_unrestricted_envelope :
+    let K0 : Key := fun _ => zero
+    let A12 : Nat → Bool := fun i => decide (i = 1 ∨ i = 2)
+    let A01 : Nat → Bool := fun i => decide (i = 0 ∨ i = 1)
+    ¬ badRoster.GoodKey K0 ∧
+    openWith badRoster.envelope 3 (badRoster.wrap K0) [] A12 = some [] ∧
+    openWith badRoster.envelope 3 (badRoster.wrap K0) [] A01 = none := by
+  intro K0 A12 A01
+  refine ⟨?_, ?_, ?_⟩
+  · intro hg
+    have h0 : Pair.badCbd2Pair.inside (fun _ => false) = true := hg 0 (by decide)
+    rw [Pair.tooth_cbd2_worst_case_fails_inside.2.1] at h0
+    cases h0
+  · have hr : badRoster.envelope.recombine (seen 3 (badRoster.wrap K0) A12) = some K0 :=
+      badRoster.recombine_key K0 A12 (by decide) fun i hi hA => by
+        have h12 : i = 1 ∨ i = 2 := of_decide_eq_true hA
+        rcases h12 with rfl | rfl <;> exact (Pair.fixture_recovers _).1
+    unfold openWith
+    rw [hr]
+    exact ite_eq_left fun _ _ => rfl
+  · have hseats : ((List.range 3).filter fun i => (seen 3 (badRoster.wrap K0) A01 i).isSome) = [0, 1] := by
+      have h0 : (seen 3 (badRoster.wrap K0) A01 0).isSome = true := by simp [seen, A01]
+      have h1 : (seen 3 (badRoster.wrap K0) A01 1).isSome = true := by simp [seen, A01]
+      have h2 : (seen 3 (badRoster.wrap K0) A01 2).isSome = false := by simp [seen, A01]
+      change ([0, 1, 2].filter fun i => (seen 3 (badRoster.wrap K0) A01 i).isSome) = [0, 1]
+      simp [h0, h1, h2]
+    have hwrap_val : ∀ (K : Key) (i : Nat) (j : Fin 16), (badRoster.wrap K i).2 j = K j := by
+      intro K i j
+      have hpoly : (badRoster.poly K j).eval (word (i + 1)) = K j := by
+        simp only [poly, UniPoly.eval, UniPoly.evalCoeffs, badRoster, List.ofFn_succ, List.ofFn_zero,
+          mul_zero, add_zero]
+      have hmask : badRoster.mask i ((badRoster.keys i).derive (badRoster.coins K i)).1 j = zero := by
+        unfold badRoster
+        by_cases hi : i = 0
+        · subst hi; simp [Pair.badCbd2Pair]
+        · simp [hi, Pair.fixture]
+      show sub ((badRoster.poly K j).eval (word (i + 1)))
+        (badRoster.mask i ((badRoster.keys i).derive (badRoster.coins K i)).1 j) = K j
+      rw [hpoly, hmask, sub_zero]
+    have hu0 : badRoster.unwrap 0 (badRoster.wrap K0 0) ⟨0, by decide⟩ = one := by
+      unfold unwrap
+      rw [hwrap_val K0 0 ⟨0, by decide⟩]
+      change add zero (badRoster.mask 0 (Pair.badCbd2Pair.decap (Pair.badCbd2Pair.encrypt (fun _ => false))) ⟨0, by decide⟩) = one
+      rw [Pair.badCbd2Pair_decap_rejects]
+      simp only [badRoster, ↓reduceIte, zero_add]
+    have hu1 : badRoster.unwrap 1 (badRoster.wrap K0 1) ⟨0, by decide⟩ = zero := by
+      have hok : (badRoster.keys 1).inside (badRoster.coins K0 1) = true := (Pair.fixture_recovers _).1
+      rw [badRoster.unwrap_wrap K0 1 hok]
+      simp only [poly, UniPoly.eval, UniPoly.evalCoeffs, badRoster, K0, List.ofFn_succ, List.ofFn_zero,
+        mul_zero, add_zero]
+    let K' : Key := fun j =>
+      interpAt (fun i => word (([0, 1] : List Nat).getD i 0 + 1))
+        (fun i =>
+          let u := ([0, 1] : List Nat).getD i 0
+          ((seen 3 (badRoster.wrap K0) A01 u).map (fun v => badRoster.unwrap u v j)).getD zero) 2 zero
+    have hrec : badRoster.envelope.recombine (seen 3 (badRoster.wrap K0) A01) = some K' := by
+      unfold envelope
+      dsimp only
+      rw [hseats]
+      simp [K']
+    have hK'0_ne : K' ⟨0, by decide⟩ ≠ zero := by
+      have hs0 : seen 3 (badRoster.wrap K0) A01 0 = some (badRoster.wrap K0 0) := by simp [seen, A01]
+      have hs1 : seen 3 (badRoster.wrap K0) A01 1 = some (badRoster.wrap K0 1) := by simp [seen, A01]
+      have hy0 : ((seen 3 (badRoster.wrap K0) A01 0).map (fun v => badRoster.unwrap 0 v ⟨0, by decide⟩)).getD zero = one := by
+        rw [hs0]; exact hu0
+      have hy1 : ((seen 3 (badRoster.wrap K0) A01 1).map (fun v => badRoster.unwrap 1 v ⟨0, by decide⟩)).getD zero = zero := by
+        rw [hs1]; exact hu1
+      have hcalc : K' ⟨0, by decide⟩ =
+          mul (sub zero (word 2)) (LawfulField.inv (sub (word 1) (word 2))) := by
+        unfold K' interpAt
+        simp only [sumTo, prodSkip, List.getD_cons_zero, List.getD_cons_succ, hy0, hy1,
+          zero_mul, add_zero, zero_add, one_mul, mul_one, ↓reduceIte,
+          show ¬ (0 = 1) by decide, show ¬ (1 = 0) by decide]
+      rw [hcalc]
+      have ha : sub (zero : F) (word 2) ≠ zero := by
+        intro h
+        have hw0 : (word 0 : F) = zero := by decide +kernel
+        have heq : (word 2 : F) = word 0 := by
+          have := congrArg (add (word 2)) h
+          rw [add_zero] at this
+          have hsub : add (word 2) (sub (zero : F) (word 2)) = zero := by
+            rw [add_comm, sub_add_cancel]
+          rw [hsub] at this
+          exact this.symm.trans hw0.symm
+        exact absurd (word_inj (by decide) (by decide) heq) (by decide)
+      have hb : sub (word 1) (word 2) ≠ zero := by
+        intro h
+        have heq : (word 1 : F) = word 2 := by
+          have := congrArg (add · (word 2)) h
+          rw [sub_add_cancel, zero_add] at this
+          exact this
+        exact absurd (word_inj (by decide) (by decide) heq) (by decide)
+      intro hmul
+      have h1 := congrArg (fun x => mul x (sub (word 1) (word 2))) hmul
+      rw [mul_assoc, mul_comm (LawfulField.inv _) _, LawfulField.mul_inv_cancel _ hb, mul_one, zero_mul] at h1
+      exact ha h1
+    unfold openWith
+    rw [hrec]
+    refine ite_eq_right fun hall => ?_
+    have h1 : (badRoster.wrap K' 1).2 ⟨0, by decide⟩ = (badRoster.wrap K0 1).2 ⟨0, by decide⟩ :=
+      congrFun (congrArg Prod.snd (hall 1 (by decide))) ⟨0, by decide⟩
+    rw [hwrap_val K' 1 ⟨0, by decide⟩, hwrap_val K0 1 ⟨0, by decide⟩] at h1
+    exact hK'0_ne h1
+
+#assert_std_axioms Pair.read_symbol Pair.decap_encrypt Pair.badCbd2Pair_decap_rejects unwrap_wrap
+  recombine_key recombines same_opening goodEnvelope_recombines goodEnvelope_same_opening
+  recombine_of_good openWith_good same_opening_of_good openWith_eq_or_bad_preimage
+  fixtureRoster_goodKey tooth_bad_cbd2_splits_unrestricted_envelope
 end Roster
 
 /-! ## Deployed ML-KEM-768 `CBD₂` decryption-failure probability bounds
@@ -1841,11 +2035,64 @@ theorem mlkem768_roster_goodKey_failure_le {n t : Nat} (R : Roster n t)
       n * (seqs kemSeatDrawSpace n).length :=
   mlkem768_roster_bad_draw_unconditional n As derive reject e₂ he₂ (R.coins K)
 
+/-- The vectors of the pair `p` at the seed `m` are those of `ω`: its key error, the encryption's randomness, the first error
+with the rounding of `u` (`e₁ + c_u`), the secret key and the second error. An encoding: it does not ask `ω` to be in
+`fipsSeatDrawSpace`. -/
+def MatchesFipsDraw (p : Pair) (m : Seed) (ω : FipsSeatDraw) : Prop :=
+  p.keyErr = vecOfList 3 ω.1.2.2 ∧
+  (p.randomness m).1 = vecOfList 3 ω.1.1.1.1 ∧
+  p.firstErr m = (fun j l => vecOfList 3 ω.1.1.1.2 j l + vecOfList 3 ω.1.1.2 j l) ∧
+  p.sk = vecOfList 3 ω.1.2.1 ∧
+  (∀ h : Fin 256, (p.randomness m).2.2 h = ω.2.getD h.val 0)
+
+/-- A pair whose vectors are those of `ω` (`MatchesFipsDraw`) and whose products are at most 727 has `Pair.inside m = true`.
+The set of `ω` that fail is the one counted in `mlkem768_fips203_seat_failure_le`, over a space whose `c_u` factor is a model of
+the rounding of `u`, not something the scheme draws. -/
+theorem pair_inside_of_fipsDraw (p : Pair) (m : Seed) (ω : FipsSeatDraw)
+    (hmatch : MatchesFipsDraw p m ω)
+    (hgood : ((List.finRange 256).all fun h => decide ((fipsShortProduct ω h).natAbs ≤ 727)) = true) :
+    p.inside m = true := by
+  apply Pair.inside_of_products
+  intro h
+  have hg := of_decide_eq_true (List.all_eq_true.mp hgood h (List.mem_finRange h))
+  obtain ⟨hke, hr, hfe, hsk, he2⟩ := hmatch
+  have hsp : p.shortProduct m h = fipsShortProduct ω h := by
+    unfold Pair.shortProduct fipsShortProduct
+    rw [hke, hr, hfe, hsk, he2 h]
+  rwa [hsp]
+
+/-- If every seat of `R` has the vectors of `draws[i]` at `R.coins K i`, and `draws` is outside the set counted in
+`mlkem768_fips203_roster_failure_le` (at most `n · 2⁻¹⁵³` of `seqs fipsSeatDrawSpace n`, where the rounding error of `u` is an
+independent factor), then `R.GoodKey K`, `R.envelope.recombine` gives `K` back from every set of `t` seats, and every two such
+sets open `(R.envelope.wrap K, b)` to the same `R.body K b`. It does not say that a roster's vectors are distributed as that
+space. -/
+theorem roster_goodKey_and_openWith_of_fipsDraws {n t : Nat} (R : Roster n t) (K : Key)
+    (draws : List FipsSeatDraw)
+    (hmatch : ∀ i, i < n →
+      MatchesFipsDraw (R.keys i) (R.coins K i) (draws.getD i (((([], []), []), ([], [])), [])))
+    (hgood : ((List.range n).all fun i =>
+      (List.finRange 256).all fun h =>
+        decide ((fipsShortProduct (draws.getD i (((([], []), []), ([], [])), [])) h).natAbs ≤ 727)) = true) :
+    R.GoodKey K ∧
+    (∀ A, t ≤ PanZk.Zkvm.FractalSolanaSquared.cnt n A →
+      R.envelope.recombine (seen n (R.envelope.wrap K) A) = some K) ∧
+    (∀ b A A', t ≤ PanZk.Zkvm.FractalSolanaSquared.cnt n A →
+      t ≤ PanZk.Zkvm.FractalSolanaSquared.cnt n A' →
+      openWith R.envelope n (R.envelope.wrap K) b A = R.body K b ∧
+      openWith R.envelope n (R.envelope.wrap K) b A = openWith R.envelope n (R.envelope.wrap K) b A') := by
+  have hgk : R.GoodKey K := fun i hi =>
+    pair_inside_of_fipsDraw (R.keys i) (R.coins K i) _ (hmatch i hi)
+      (List.all_eq_true.mp hgood i (List.mem_range.mpr hi))
+  exact ⟨hgk,
+    fun A ha => R.recombine_of_good K hgk A ha,
+    fun b A A' ha hb => ⟨R.openWith_good K hgk b A ha, R.same_opening_of_good K hgk b A A' ha hb⟩⟩
+
 #assert_std_axioms cbd2Space_length cbd2Space_bound cbd2Space_symm permIdx_twice
   dotCoeff_natAbs_eq_perm sumOver_seqs_prod mlkem768_seat_inside_failure_unconditional
   mlkem768_roster_bad_draw_unconditional rosterOfDraws_goodKey_iff mlkem768_roster_goodKey_failure_le
   round10Dist_bound round10_counts sumOver_round10Dist
   mlkem768_fips203_seat_failure_le mlkem768_fips203_roster_failure_le mlkem768_fips203_roster_n2048_failure_le
+  pair_inside_of_fipsDraw roster_goodKey_and_openWith_of_fipsDraws
 end KemTail
 
 end
