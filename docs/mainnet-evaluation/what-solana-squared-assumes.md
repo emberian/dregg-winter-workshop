@@ -169,7 +169,7 @@ What is proved of Solana² is proved under premises. This page has those that ar
 
 **The cited bounds on lists and correlated agreement.** Few codewords are close to any one word, and folding a word that is far from the code leaves it far, up to the cited error: CWYZ26 for the binary opening, ePrint 2024/1586 with 2026/2056 (Theorem 5.12) for WHIR.
 
-*What stands behind it.* The papers. Of CWYZ26 the bound on the list at the first level is a theorem for each shape of the deployed opening (`closeWords_decodes`); that folding keeps the distance is cited. `dsig-v2/lean-real` and `dsig-v2/lean-proximity` have a part of it over Mathlib, which the main libraries do not import.
+*What stands behind it.* The papers. Of CWYZ26 the bound on the list at the first level is a theorem for each shape of the deployed opening (`closeWords_decodes`); that folding keeps the distance is cited. Over Mathlib, in `dsig-v2/lean-proximity`, which the main libraries do not import: Theorem 4.10 at any field width (`DsigProximity.cwyz26_thm4_10_at`, on ArkLib's proof), and the soundness of the folds' query phase for a model of it, a prover's tree of words over a tower of halved domains (`basefold_list_query_soundness_at`; at the custody row's numbers and a field of 2^192 elements, `custody_row26_basefold_sound_192`). Not proved: that the emitted query check is that model, and that the model's list of close polynomials is the list of tables the theorems here take; so `CWYZ26_AffineBaseFoldSound` is still taken where the table below says. `dsig-v2/lean-real` has another part over Mathlib.
 
 | Where it enters | What is taken there |
 |---|---|
