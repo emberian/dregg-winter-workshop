@@ -166,6 +166,32 @@ fn of_lamports(n: u64) -> VersionedTransaction {
 }
 
 #[test]
+fn wide_packets_refused_at_submission_never_wait_for_confirmation() {
+    let payer = Keypair::new_from_array([7; 32]);
+    let ix = Instruction { program_id: SYSTEM, accounts: vec![], data: vec![1; 3600] };
+    let tx = signed_tx(&[ix], &[&payer], 1_000, Hash::new_from_array([9; 32])).unwrap();
+    assert!(matches!(&tx.message, VersionedMessage::V1(_)));
+    for (code, message) in [(-32602, "transaction too large: max 1232"), (-32015, "Transaction version (1) is not supported"), (413, "")] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc = HttpRpc::new(format!("http://{}", listener.local_addr().unwrap()));
+        let peer = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let q = request(&stream);
+                assert_eq!(q["method"], "sendTransaction");
+                let body = json!({"jsonrpc": "2.0", "id": q["id"], "error": {"code": code, "message": message}}).to_string();
+                let status = if code == 413 { "413 Payload Too Large" } else { "200 OK" };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        assert!(matches!(rpc.submit(&tx), Err(Unlanded::Refused(e)) if slab::packet_refused(&e)));
+        let sent = rpc.submit_all(std::slice::from_ref(&tx), Until::Confirmed);
+        assert!(matches!(sent, Err(Unlanded::Refused(e)) if slab::packet_refused(&e)));
+        peer.join().unwrap();
+    }
+}
+
+#[test]
 fn a_dropped_transaction_is_sent_again() {
     let (url, sent) = cluster(2);
     assert_eq!(HttpRpc::new(url).submit(&transaction()), Ok(7));

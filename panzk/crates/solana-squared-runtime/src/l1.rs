@@ -2599,7 +2599,9 @@ fn provider_key(url: &str) -> Result<Option<String>, String> {
 /// Whether `sendTransaction`'s error is of the transaction: it was run on a state of the cluster and failed, or it is malformed or wrongly signed. A
 /// node that is behind or has not seen the blockhash says nothing of it.
 fn ran_and_failed(e: &str) -> bool {
-    ["(-32002)", "(-32003)", "(-32602)"].iter().any(|code| e.ends_with(code)) && !not_seen(e)
+    // Size errors may carry an Agave hint after the RPC code. An unsupported
+    // version has its own code. Neither will turn up on a status poll.
+    !not_seen(e) && (["(-32002)", "(-32003)", "(-32602)"].iter().any(|code| e.ends_with(code)) || slab::packet_refused(e))
 }
 
 /// What a number that the vault's or the verifier's program fails with stands for. Each kind of refusal has numbers of its own.
@@ -2736,6 +2738,7 @@ impl HttpRpc {
                     }
                     return reply.get_mut("result").map(Value::take).ok_or_else(|| format!("{method}: a reply without a result"));
                 }
+                Err(ureq::Error::Status(413, _)) => return Err(format!("{method}: HTTP 413 Payload Too Large")),
                 Err(ureq::Error::Status(429, _)) => {
                     // Asked too often: it answers again after some seconds.
                     most = 8;
