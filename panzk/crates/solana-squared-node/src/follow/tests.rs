@@ -257,3 +257,137 @@ fn a_server_that_breaks_in_later_keeps_the_follower_from_nothing() {
         assert_eq!(f.lock().at.ledger.commitment(), w.batches[3].header.post_state);
     }
 }
+
+/// Where producers vote, three of five with 75 of 100 of the stake have certified two batches that Solana has not settled. The follower has them. Then all of the network's machines are gone at once, and
+/// the vault freezes one batch behind the follower, or in the last one that it has: it stands at the state that the vault froze in, and what it shows of an account opens there. It does so too when it
+/// starts again.
+#[test]
+fn a_follower_of_producers_has_what_solana_settles_last() {
+    for last in [3, 4] {
+        let w = World::new(&[30, 25, 20, 15, 10]).with(&[1, 2, 3, 4], &[0, 1, 2]);
+        let f = w.follower(&[server(w.honest())]);
+        assert_eq!(f.sees(&w.vault(2, 0, 2)), 4);
+        assert!(f.lock().agreed == 2 && f.lock().behind().is_none());
+        f.lock().sources.iter_mut().for_each(|s| s.url = "http://127.0.0.1:9".into());
+        let frozen = L1VaultSnapshot { frozen: true, ..w.vault(last, 0, 1) };
+        let whole = |f: &Shared| {
+            assert_eq!(f.sees(&frozen), last as u64);
+            let f = f.lock();
+            assert!(f.agreed == last as u64 && f.behind().is_none() && f.at.ledger.commitment()[..] == frozen.state[..]);
+            // As `escape` opens it.
+            let key = *f.at.ledger.accounts().find(|(_, a)| a.as_vk().is_some()).expect("an account of the beginning").0;
+            let opening = hex::decode(f.account(&key).unwrap()["escape"]["self"].as_str().unwrap()).unwrap();
+            let record = dsig_solana_wire::wind_out::account(&frozen.state, frozen.inbox, &mut dsig_solana_wire::claim_run::Reader(&opening[1..]));
+            assert!(record.is_ok_and(|r| r[0] == key));
+        };
+        whole(&f);
+        drop(f);
+        whole(&w.follower(&["http://127.0.0.1:9".into()]));
+    }
+}
+
+/// What producers with two thirds of the stake or less signed is no certificate: nothing beyond Solana is taken by it. And where a stake that could signed two batches, the one that Solana did not
+/// settle is let go of, also when the vault freezes right after the other.
+#[test]
+fn a_follower_of_producers_goes_beyond_solana_by_the_stake_alone() {
+    for (stakes, who, takes) in [(&[20, 20, 10, 10], &[0, 1][..], 2), (&[20, 20, 10, 10], &[0, 1, 2], 4), (&[30, 25, 25, 20], &[0, 1], 2)] {
+        let w = World::new(stakes).with(&[1, 2, 3, 4], who);
+        let f = w.follower(&[server(w.honest())]);
+        assert_eq!(f.sees(&w.vault(2, 0, 2)), takes, "{stakes:?}, signed by {who:?}");
+        assert!(f.lock().behind().is_none());
+    }
+    let w = World::new(&[30, 25, 20, 15, 10]).with(&[1, 2, 3], &ALL);
+    let (other, _) = w.history(&[1, 2, 7, 8], &ALL);
+    assert!(other[1].header == w.batches[1].header && other[2].header != w.batches[2].header);
+    let f = w.follower(&[server(w.shows(&other, &[]))]);
+    assert_eq!(f.sees(&w.vault(2, 0, 2)), 4);
+    f.lock().sources[0].url = server(w.honest());
+    assert_eq!(f.sees(&L1VaultSnapshot { frozen: true, ..w.vault(3, 0, 1) }), 3);
+    assert_eq!(f.lock().at.ledger.commitment(), w.batches[2].header.post_state);
+}
+
+/// The servers give batches and never the history of the private notes, as when each question for it came too late. The follower makes the history after every batch of what the batches published, so
+/// whoever has notes finds them, unspent and opened to the ledger that the vault froze in, whichever batch that was the state after.
+#[test]
+fn private_notes_are_found_after_whichever_batch_the_vault_froze() {
+    use crate::book::{Draft, Entry};
+    use crate::note_history::{History, Keys};
+    use dsig_realcrypto::mlkem_diversified::Wallet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let made = generate_cluster_configs(&KeygenOptions {
+        producers: vec![30, 25, 20, 15, 10], seats: 20, tickets: 0, ticket_bits: 1, max_rounds: 1, execution: crate::config::L1ExecutionKind::in_room("open"),
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap();
+    let m = made.manifest;
+    let keys: Vec<_> = (0..5).map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap()).collect();
+    let mut env = Env::new(&m, None, dir.path()).unwrap();
+    env.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
+    let pool = PoolEnv::of(&m).unwrap().unwrap();
+    let (sk, view) = ([31; 32], [41; 32]);
+    let wallet = Wallet::from_seed(&view, &dreggference_wire::pool5::pool5_pk_prf(&sk));
+    let to = hex::encode(wallet.address(&wallet.index(&[1; 8])).0);
+    let mut state = DeskState::genesis(&env, &m).unwrap();
+    let mut batches = vec![];
+    // Whether the batch pays the owner a note of lamports.
+    let pays = [false, true, false, true, true, false];
+    for (i, pays) in pays.iter().enumerate() {
+        let items = if *pays {
+            let draft = Draft::new(&mut env, &state, &[]).unwrap();
+            vec![draft.item(&env, crate::wire::MempoolAction::ShieldedFaucet { payment_address_hex: to.clone() }, Some(hex::encode([i as u8; 32]))).unwrap()]
+        } else {
+            vec![]
+        };
+        // The first batch takes in what the pool and its faucet begin with.
+        let begins = if i == 0 { m.genesis_pool.as_ref().unwrap().deposits().unwrap() } else { vec![] };
+        let deposits: Vec<_> = begins.into_iter().map(|(to, n)| hex::encode(Entry { of: panzk_zkvm::solana_squared::Deposit::value(n, to), brings: vec![] }.to_bytes())).collect();
+        let deposits = serde_json::from_value(json!(deposits)).unwrap();
+        let public = PublicPart { slot: i as u64 + 1, inbox: state.ledger.inbox, deposits, prices: [1, 1, 1000], tables: env.tables_in(&items), items, ..PublicPart::default() };
+        let a = assemble(&mut env, &state, &public, &[], false).unwrap();
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        let cert = sign(&keys, &m.stakes(), &cert_message(&a.header.digest(&HostKeccak256)), &ALL);
+        batches.push(Batch { header: a.header, cert, data: a.data, availability: a.availability });
+        state = a.after;
+    }
+    let w = World { m, keys, batches, steps: vec![], dir };
+    for last in 1..=pays.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |url: String| Shared { f: Mutex::new(Follower::open(dir.path(), w.m.clone(), &[url]).unwrap()), agent: ureq::Agent::new() };
+        let mut f = open(server(w.honest()));
+        assert_eq!(f.sees(&w.vault(1, 0, 1)), pays.len() as u64);
+        // One goes on, one starts again when every server is gone, and one has kept no history at all.
+        if last % 3 != 0 {
+            drop(f);
+            f = open("http://127.0.0.1:9".into());
+        }
+        if last % 3 == 2 {
+            f.lock().notes = Kept::default();
+        }
+        let frozen = L1VaultSnapshot { frozen: true, ..w.vault(last, 0, 1) };
+        assert_eq!(f.sees(&frozen), last as u64);
+        let f = f.lock();
+        // As `escape --notes` reads it.
+        let told: Told = serde_json::from_value(f.note_history([0; 3]).unwrap()).unwrap();
+        let commitment = f.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).unwrap();
+        let (history, inst) = (History::of(&told).unwrap(), f.pool.as_ref().unwrap().1);
+        let account = history.account(&pool, inst, &commitment).unwrap();
+        let mine = history.unspent(&Keys::new(sk, &view), &account, pool.shielded.asset);
+        assert_eq!(mine.len(), pays[..last].iter().filter(|p| **p).count(), "after batch {last}");
+        assert!(mine.iter().all(|o| o.note.amount == pool.pays[0]));
+    }
+}
+
+/// A follower that is ahead of Solana all the time writes a ledger down all the same, one that Solana has come to, so that neither a new start nor the way back to a frozen vault begins at the first batch.
+#[test]
+fn a_follower_that_is_always_ahead_has_a_ledger_on_the_disk() {
+    let slots: Vec<u64> = (1..=70).collect();
+    let w = World::new(&[30, 25, 20, 15, 10]).with(&slots, &ALL);
+    let f = w.follower(&[server(w.honest())]);
+    assert_eq!(f.sees(&w.vault(63, 0, 1)), 70);
+    assert!(f.lock().marked == 0 && f.lock().marks.get(LEDGER).unwrap().is_none(), "Solana has not come to it");
+    assert_eq!(f.sees(&w.vault(66, 0, 1)), 70);
+    let written = |f: &Shared| At::from_bytes(&f.lock().marks.get(LEDGER).unwrap().unwrap()).unwrap().next;
+    assert!((64..=66).contains(&written(&f)));
+    assert_eq!(f.sees(&L1VaultSnapshot { frozen: true, ..w.vault(68, 0, 1) }), 68);
+    assert_eq!(f.lock().at.ledger.commitment(), w.batches[67].header.post_state);
+}

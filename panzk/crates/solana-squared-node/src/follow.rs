@@ -29,6 +29,7 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, StatusCode};
 use panzk_zkvm::solana_squared::batch::{Availability, Place};
 use panzk_zkvm::solana_squared::operator::{Certificate, Step, certified, follow};
+use panzk_zkvm::solana_squared::shielded_amm::Shielded;
 use panzk_zkvm::solana_squared::step::claims::key_of;
 use panzk_zkvm::solana_squared::step::settle::header_of;
 use panzk_zkvm::solana_squared::step::{Ledger, Root, narrow};
@@ -46,6 +47,11 @@ use crate::wire::{read_header, BinReader, BinWriter, decode_availability, encode
 /// How often Solana is asked, a public RPC and one of this machine.
 const LOOK: Duration = Duration::from_secs(15);
 const LOOK_HERE: Duration = Duration::from_secs(1);
+/// How often the servers are asked for the next batch, whether Solana has settled it or not. When all of a network's machines are gone at once, its people leave the frozen vault by the state that Solana
+/// settled last, and whoever was behind it then opens nothing with what is here.
+const NEXT: Duration = Duration::from_secs(1);
+/// A follower that is further behind Solana than so many batches has the notes' history of a server when it is level, and not of each batch.
+const NOTED: u64 = 64;
 /// How long Solana may be silent before what is shown here may be old.
 const SILENT: Duration = Duration::from_secs(180);
 /// Batches that are asked for at once while there are many to catch up with. A front lets one address have twenty looks a second.
@@ -209,6 +215,10 @@ struct Follower {
     agreed: u64,
     /// The number that the ledger on the disk is of.
     marked: u64,
+    /// The ledger before a batch that Solana has not come to. It goes to the disk when Solana has, for the one that is here then is a later one.
+    due: Option<(u64, Vec<u8>)>,
+    /// Whether it tried to make the notes' history of a frozen vault of the batches here ([`Self::notes_back`]): once is enough.
+    back: bool,
     l1: Option<(L1VaultSnapshot, Instant)>,
     l1_trouble: Option<String>,
     sources: Vec<Source>,
@@ -240,7 +250,7 @@ impl Follower {
         let named: [u8; 32] = decode_hex_exact("step_instance_hex", &m.step_instance_hex)?;
         let pool = PoolEnv::of(&m)?.map(|p| (p, dsig_solana_wire::claim_run::dg(&named)));
         let notes = marks.get(NOTES).ok().flatten().and_then(|b| Kept::from_bytes(&b)).unwrap_or_default();
-        let mut f = Follower { m, anchor, steps, sure: 0, batches, marks, at, notes, pool, agreed: 0, marked: 0, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
+        let mut f = Follower { m, anchor, steps, sure: 0, batches, marks, at, notes, pool, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
         f.reload(u64::MAX)?;
         Ok(f)
     }
@@ -327,6 +337,7 @@ impl Follower {
 
     /// Have the ledger before batch `to`, or before the first that is not on the disk or is no good there, which is removed.
     fn reload(&mut self, to: u64) -> Result<(), String> {
+        self.due = self.due.take().filter(|d| d.0 <= to);
         let marked = self.marks.get(LEDGER).ok().flatten().and_then(|b| At::from_bytes(&b)).filter(|a| a.next <= to);
         // The root in the file of the last batch before it: a ledger that is not of the batches here begins again.
         let marked = marked.filter(|a| a.next.checked_sub(1).and_then(|n| self.kept(n)).is_some_and(|b| b.header.post_state == a.ledger.commitment() && b.header.inbox_chain == a.inbox_chain && b.header.leaves(&HostKeccak256) == a.trail));
@@ -350,7 +361,7 @@ impl Follower {
         Ok(())
     }
 
-    /// Whether a committee's quorum vouches for the batches, one committee after another. Where many producers make them the stake does, and only what Solana settled is taken.
+    /// Whether a committee's quorum vouches for the batches, one committee after another. Where many producers make them the stake does, as the manifest names it.
     fn by_committee(&self) -> bool {
         self.m.producers.is_none()
     }
@@ -421,6 +432,12 @@ impl Follower {
             return Ok(Err(e));
         }
         self.sources[from].gave = true;
+        if self.due.is_none() && self.at.next >= self.marked + MARK {
+            self.due = Some((self.at.next, self.at.to_bytes()));
+        }
+        if let Err(e) = self.notes_by(b) {
+            eprintln!("the notes' history after batch {} is asked for: {e}", b.header.seq);
+        }
         // Hand-overs are kept with the first batch that is good by them, and not before.
         if new {
             self.marks.put(STEPS, &crate::terms::write_steps(&walk)).map_err(disk)?;
@@ -441,9 +458,16 @@ impl Follower {
         if here.is_some_and(|h| h[..] == state[..]) {
             (self.agreed, self.wrong, self.lead) = (n, None, None);
             self.sources.iter_mut().for_each(|s| s.gave = false);
+            if let Some((at, ledger)) = self.due.take_if(|d| d.0 <= n).filter(|d| d.0 > self.marked) {
+                self.marks.put(LEDGER, &ledger).map_err(disk)?;
+                self.marked = at;
+            }
             // A vault that is frozen ends in that state, whatever was certified after it.
             if frozen && self.at.next > n {
                 self.reload(n)?;
+            }
+            if frozen && self.at.next == n && self.pool.is_some() && self.notes.before(n) != Some(n) && !std::mem::replace(&mut self.back, true) {
+                self.notes_back().unwrap_or_else(|e| eprintln!("the notes' history before batch {n} is not to be made of the batches here: {e}"));
             }
             let due = self.marked + if frozen { 1 } else { MARK };
             if self.at.next == n && n >= due {
@@ -491,11 +515,52 @@ impl Follower {
     }
 
     /// Take the notes' history that a server told, when it is of the ledger that is here. `false`: it is of an earlier or a later one, and another time will do.
-    fn take_notes(&mut self, t: Told, reset: bool) -> Result<bool, String> {
+    fn take_notes(&mut self, t: Told, reset: bool, keep: bool) -> Result<bool, String> {
         let Some((pool, inst)) = self.pool.as_ref().filter(|_| t.seq == self.at.next) else { return Ok(false) };
         let a = self.at.ledger.get(&pool.notes).and_then(|a| a.as_vk()).and_then(|a| narrow(&a.commitment)).ok_or("the ledger has no account of private notes")?;
-        self.notes.take_and_save(t, pool, *inst, &a, reset, |notes| notes.save(&mut self.marks, NOTES).map_err(disk))?;
+        self.notes.take_and_save(t, pool, *inst, &a, reset, |notes| if keep { notes.save(&mut self.marks, NOTES).map_err(disk) } else { Ok(()) })?;
         Ok(true)
+    }
+
+    /// Go on with the notes' history by what `b`, the last batch here, published of it. A server tells the history after its own last batch alone, so one that is asked too late leaves none of the batch that a
+    /// vault froze after, and nobody could take a private note out of it. The history before `b` has to be here, or nothing before it.
+    fn notes_by(&mut self, b: &Batch) -> Result<(), String> {
+        let Some((pool, inst)) = &self.pool else { return Ok(()) };
+        let (seq, far) = (b.header.seq, self.l1.as_ref().is_some_and(|(l, _)| b.header.seq + NOTED < l.seq));
+        let begins = seq == 0 && self.notes.seq().is_none();
+        if far || !begins && self.notes.seq() != Some(seq) {
+            return Ok(());
+        }
+        let told = match crate::da::recovery::notes_in(seq, &b.data).ok_or("it published no account of its notes that reads")? {
+            Some(t) => t,
+            None if begins => Told::first(1, &Shielded::new(pool.shielded, *inst, pool.notes, 0)),
+            None => {
+                let mut same = self.notes.told(seq, self.notes.had()).ok_or("the history before it is gone")?;
+                same.seq = seq + 1;
+                same
+            }
+        };
+        // What is not on the disk is made again of the batches there.
+        self.take_notes(told, false, (seq + 1).is_multiple_of(16)).map(drop)
+    }
+
+    /// The notes' history after the last batch here, of a vault that is frozen: from the last point before it on, or from the beginning, by what the batches on the disk published. It is good when it makes the
+    /// account that the ledger has.
+    fn notes_back(&mut self) -> Result<(), String> {
+        let Some((pool, inst)) = &self.pool else { return Ok(()) };
+        let from = self.notes.before(self.at.next);
+        let mut all = match from {
+            Some(seq) => self.notes.told(seq, [0; 3]).ok_or("the history before it is gone")?,
+            None => Told::first(0, &Shielded::new(pool.shielded, *inst, pool.notes, 0)),
+        };
+        for seq in from.unwrap_or(0)..self.at.next {
+            let b = self.kept(seq).ok_or_else(|| format!("batch {seq} is not on this follower's disk"))?;
+            if let Some(next) = crate::da::recovery::notes_in(seq, &b.data).ok_or_else(|| format!("batch {seq} published no account of its notes that reads"))? {
+                all.then(next);
+            }
+        }
+        all.seq = self.at.next;
+        self.take_notes(all, true, true).map(drop)
     }
 
     fn note_history(&self, had: [usize; 3]) -> Result<Value, String> {
@@ -664,14 +729,16 @@ impl Shared {
             let (next, end, head) = {
                 let f = self.lock();
                 let Some((l1, _)) = &f.l1 else { return Ok(()) };
-                (f.at.next, l1.seq, !l1.frozen && f.by_committee())
+                (f.at.next, l1.seq, !l1.frozen)
             };
             if next >= end {
                 self.lock().agree()?;
-                // What the committee has certified and Solana has not settled yet.
+                // What the committee, or two thirds of the stake, has certified and Solana has not settled yet.
                 if !head || !self.one(next, false, None) {
                     return Ok(());
                 }
+                // The history of the notes after this batch, before the server has gone on: it tells the last one alone, and the vault may freeze in any of them.
+                self.notes();
                 continue;
             }
             let (i, first) = self.order().swap_remove(0);
@@ -701,7 +768,7 @@ impl Shared {
                 let Ok(Said::Got(v)) = get(&self.agent, &format!("{url}/light/notes?leaves={l}&spent={s}&records={r}")) else { break };
                 let Ok(told) = serde_json::from_value::<Told>(v) else { break };
                 let mut f = self.lock();
-                match f.take_notes(told, [l, s, r] == [0; 3]) {
+                match f.take_notes(told, [l, s, r] == [0; 3], true) {
                     Ok(_) => return,
                     Err(e) => eprintln!("{url}: the notes' history that it gave is not this network's: {e}"),
                 }
@@ -733,6 +800,14 @@ impl Shared {
                 f.l1_trouble = Some(e);
                 return;
             }
+        }
+        self.go_on();
+    }
+
+    /// What is new since Solana was asked last, of the servers alone.
+    fn go_on(&self) {
+        if self.lock().l1.is_none() {
+            return;
         }
         if let Err(e) = self.catch_up() {
             eprintln!("{e}");
@@ -838,7 +913,13 @@ pub fn run(o: &Options) -> Result<(), String> {
                     println!("{} batches are here and good, and Solana has settled {}", now.0, now.1);
                 }
                 was = Some(now);
-                std::thread::sleep(every);
+                let asked = Instant::now();
+                while let Some(left) = every.checked_sub(asked.elapsed()).filter(|l| !l.is_zero()) {
+                    std::thread::sleep(left.min(NEXT));
+                    if asked.elapsed() < every {
+                        looks.go_on();
+                    }
+                }
             }
         })
         .map_err(|e| e.to_string())?;
