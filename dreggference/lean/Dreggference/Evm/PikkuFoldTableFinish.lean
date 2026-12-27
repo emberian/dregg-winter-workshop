@@ -78,16 +78,20 @@ theorem rotate_loop (e : Env) :
   rw [wlt_eq,ite01_eq_zero,idx] at stop
   exact ⟨l.1,fun i hi => rows _ hi (by omega)⟩
 
+theorem rotate_start (p : LoadedRows base 8 F) :
+    LoadedRows base 8 (put F 30 0) ∧ reg (put F 30 0) 30 = 0 ∧ CosPrefix 0 (put F 30 0) := by
+  have k : Kept (rotateZone 0) F (put F 30 0) := by
+    intro j h
+    apply other
+    intro eq;subst j;exact absurd h (by decide)
+  exact ⟨rotate_keep p k,same _ _ (by decide),fun _ _ h => by omega⟩
+
 theorem rotate_begin (e : Env) :
     Exec e (LoadedRows base 8) (RotateInv base) (initOp 19) := by
   apply C80.start
   intro f p
-  have k : Kept (rotateZone 0) f (put f 30 0) := by
-    intro j h
-    apply other
-    intro eq;subst j;exact absurd h (by decide)
-  exact doneWith (assign e f (by decide : 30 < 48) 0 rfl)
-    ⟨rotate_keep p k,0,by decide,same _ _ (by decide),fun _ _ h => by omega⟩
+  obtain ⟨rows,idx,cos⟩ := rotate_start p
+  exact doneWith (assign e f (by decide : 30 < 48) 0 rfl) ⟨rows,0,by decide,idx,cos⟩
 
 theorem init_body (e : Env) (F : Mem) :
     From e F (PreparedTables F) pkfFnInitTables.body := by

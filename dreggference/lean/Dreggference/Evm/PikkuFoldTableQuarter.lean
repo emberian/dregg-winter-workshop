@@ -61,17 +61,21 @@ theorem unpack_quarter (e : Env) :
   refine hoare_cons (load_quarter e (by decide : 6 < 8)) ?_
   exact load_quarter e (by decide : 7 < 8)
 
-theorem init_quarter (e : Env) :
-    Exec e (InitOK base) (LoadedRows base 0) (initOp 10) := by
-  apply C80.start
-  intro f p
-  let g := put f quarterBase 65536
-  have h : Lower f g := fun _ hi => other _ _ (by unfold quarterBase at *;omega)
-  refine doneWith (exactStep (G := g) rfl) ⟨p.move h,?_⟩
+theorem InitOK.first_row (p : InitOK base F) :
+    LoadedRows base 0 (put F quarterBase 65536) := by
+  let g := put F quarterBase 65536
+  have h : Lower F g := fun _ hi => other _ _ (by unfold quarterBase at *;omega)
+  refine ⟨p.move h,?_⟩
   intro i hi
   have eq : i = 0 := by omega
   subst i
   exact (same _ _ (by decide : 65536 < 2^256)).trans (by decide)
+
+theorem init_quarter (e : Env) :
+    Exec e (InitOK base) (LoadedRows base 0) (initOp 10) := by
+  apply C80.start
+  intro f p
+  exact doneWith (exactStep (G := put f quarterBase 65536) rfl) (p.first_row)
 
 def initHead := prepTables ++ (initOp 9 :: initOp 10 :: unpackEight)
 theorem initial_tables (e : Env) (F : Mem) : From e F (LoadedRows F 8) (seqList initHead) := by

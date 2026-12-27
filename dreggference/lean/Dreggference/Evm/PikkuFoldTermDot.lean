@@ -88,6 +88,18 @@ theorem zero_pair {i : Nat} (l : reg F i = 0) (h : reg F (i+1) = 0) :
     AtK F i Reference.zero := by
   rw [AtK,l,h];decide +kernel
 
+theorem dot_start (F : Mem) (a b : Vec) :
+    let A := put (put (put F 135 0) 136 0) 137 0
+    reg A 135 = 0 ∧ DotState F a b 0 A := by
+  let A := put (put (put F 135 0) 136 0) 137 0
+  have q : reg A 135 = 0 := (other _ _ (by decide : 135 ≠ 137)).trans
+    ((other _ _ (by decide : 135 ≠ 136)).trans (same _ _ (by decide)))
+  have p : DotState F a b 0 A :=
+    ⟨fun i h => (other _ _ (by omega)).trans ((other _ _ (by omega)).trans (other _ _ (by omega))),
+      zero_pair (F := A) (i := 136) ((other _ _ (by decide : 136 ≠ 137)).trans (same _ _ (by decide)))
+        (same _ _ (by decide))⟩
+  exact ⟨q,p⟩
+
 theorem dot_body (e : Env) (hr : 5 < e.rank) (u : Coordinates false a F)
     (v : Coordinates true b F) :
     From e F (fun g => DotKeep F g ∧ AtK g 46 (sumK 32 (dotTerm a b))) pkfFnDotK8_32.body := by
@@ -97,12 +109,7 @@ theorem dot_body (e : Env) (hr : 5 < e.rank) (u : Coordinates false a F)
   refine hoare_cons (putWord e (by decide : 136 < 2300) (constPush 0 (by decide))) ?_
   refine hoare_cons (putWord e (by decide : 137 < 2300) (constPush 0 (by decide))) ?_
   let A := put (put (put F 135 0) 136 0) 137 0
-  have q : reg A 135 = 0 := (other _ _ (by decide : 135 ≠ 137)).trans
-    ((other _ _ (by decide : 135 ≠ 136)).trans (same _ _ (by decide)))
-  have p : DotState F a b 0 A :=
-    ⟨fun i h => (other _ _ (by omega)).trans ((other _ _ (by omega)).trans (other _ _ (by omega))),
-      zero_pair (F := A) (i := 136) ((other _ _ (by decide : 136 ≠ 137)).trans (same _ _ (by decide)))
-        (same _ _ (by decide))⟩
+  obtain ⟨q,p⟩ := dot_start F a b
   have h : Counter (DotState F a b) 135 32 A := ⟨0,by decide,q,p⟩
   have run : From e A (DotState F a b 32) dotLoop := by
     refine enter h (loop (fun g => wlt (reg g 135) 32) (fun _ _ => rfl) ?_ ?_)

@@ -30,6 +30,13 @@ theorem split_done (p : Splitting B ps s n (2^n) F) : EqTable ps s (n+1) F := by
     rw [ite_eq_left l,Nat.sub_add_cancel (by omega)] at w
     exact w.2
 
+theorem split_start (initial : EqTable ps s n B) :
+    Splitting B ps s n 0 (put B 135 0) := by
+  refine ⟨fun i _ h _ _ => other _ _ (by omega),?_⟩
+  intro j hj
+  rw [ite_eq_right (by omega)]
+  exact (initial j hj).move (other _ _ (by unfold eqSlot;omega)) (other _ _ (by unfold eqSlot;omega))
+
 theorem eq_loop (e : Env) (hr : 5 < e.rank) (hn : n < 4)
     (l : ps[4*s+n]?.getD Reference.zero = r) (hs : Small r)
     (len : reg B 26 = 2^n) (pt : AtK B 474 r) (initial : EqTable ps s n B) :
@@ -37,13 +44,8 @@ theorem eq_loop (e : Env) (hr : 5 < e.rank) (hn : n < 4)
       (seqList [setVar 135 (pushNat 0),eqLoop]) := by
   refine hoare_cons (putWord e (F := B) (by decide : 135 < 2300) (constPush 0 (by decide))) ?_
   let A := put B 135 0
-  have start : Splitting B ps s n 0 A := by
-    refine ⟨fun i _ h _ _ => other _ _ (by omega),?_⟩
-    intro j hj
-    rw [ite_eq_right (by omega)]
-    exact (initial j hj).move (other _ _ (by unfold eqSlot;omega)) (other _ _ (by unfold eqSlot;omega))
   have init : Counter (Splitting B ps s n) 135 (2^n) A :=
-    ⟨0,Nat.zero_le _,same _ _ (by decide),start⟩
+    ⟨0,Nat.zero_le _,same _ _ (by decide),split_start initial⟩
   refine enter init (loop (fun g => wlt (reg g 135) (reg g 26)) (fun _ _ => rfl) ?_ ?_)
   · apply C80.start
     rintro G ⟨⟨j,_,t,z⟩,c⟩

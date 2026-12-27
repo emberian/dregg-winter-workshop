@@ -94,6 +94,12 @@ theorem zero_step (e : Env) (hv : pkfVr cd k ≤ 20) (h : Zeros cd k s F)
 def zeroR := [
   setVar 22 (eMul (getVar 6) (pushNat 49)),setVar 23 (pushNat 0),zeroLoop] ++ setArgs 6 (getVar 22)
 
+theorem zeros_start (p : PreparedState cd k s F) (hv : pkfVr cd k ≤ 20) :
+    Zeros cd k s (put (put F 22 (pkfVr cd k * 49)) 23 0) := by
+  have a := p.put (i := 22) (pkfVr cd k * 49) (by decide)
+  refine ⟨a.put _ (by decide),(other _ _ (by decide)).trans (same _ _ (by omega)),?_,?_⟩ <;>
+    rw [same _ _ (by decide)] <;> first | omega | (intro _ h; omega)
+
 theorem zero_r_run (e : Env) (hr : 6 < e.rank) (s : FsTranscript) (k : Nat)
     (hv : pkfVr e.ctx.calldata k ≤ 20) :
     Exec e (PreparedState e.ctx.calldata k s) (PreparedState e.ctx.calldata k
@@ -105,10 +111,7 @@ theorem zero_r_run (e : Env) (hr : 6 < e.rank) (s : FsTranscript) (k : Nat)
   apply C80.start
   intro f p
   let g := put f 22 n
-  have a := p.put (i := 22) n (by decide)
-  have init : Zeros e.ctx.calldata k s (put g 23 0) := by
-    refine ⟨a.put _ (by decide),(other _ _ (by decide)).trans (same _ _ (show n < 2^256 by omega)),
-      ?_,?_⟩ <;> rw [same _ _ (by decide)] <;> first | omega | (intro _ h; omega)
+  have init := zeros_start p hv
   unfold zeroR
   simp only [List.cons_append,List.nil_append]
   refine hoare_cons (assign e f (by decide) n ?_) ?_

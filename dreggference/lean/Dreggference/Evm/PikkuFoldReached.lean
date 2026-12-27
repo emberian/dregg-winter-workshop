@@ -28,9 +28,7 @@ theorem through_ring (h : HeaderOk ctx.calldata k) :
   have first : Triple e (AfterRanges ctx w k) (Holds e (InputsAtTrace ctx.calldata k))
       (Accepts False) (seqList beforeTrace) := by
     refine hoare_weaken ?_ (fun _ p => p) (fun _ p => p) (before_trace e (by omega) k h)
-    intro u q
-    obtain ⟨⟨v,sec,F,hv,l⟩,_⟩ := q
-    exact ⟨F,sections_reg (F := F) (v := v) (fun i hi => hv i (by omega)) sec,l⟩
+    exact fun u q => sections_hold (ctx := ctx) u q.1
   let rest := accCode ++ ringCode
   let sealedProgram := sealCode ++ rest
   let scProgram := scCode ++ sealedProgram

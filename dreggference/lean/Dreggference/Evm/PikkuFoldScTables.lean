@@ -79,19 +79,23 @@ theorem Tables.move (p : Tables cd k w g ps F) (h : Held ps.size F G) :
       atWord _ (by omega) (by omega) (.inr (by omega)) (by unfold pointAddr rBase; omega)]
     exact (p.points j hj).2
 
-theorem Tables.append (p : Tables cd k w g ps F) (sz : ps.size = n)
-    (h : Held n F G) {r : Vec} (sr : Small r) (val : pairAt G (pointAddr n) = packK r) :
-    Tables cd k w g (ps.push r) G := by
-  have q := p.move (sz.symm ▸ h)
-  refine ⟨q.pins,q.hw,q.hg,q.sw,q.sg,q.vw,q.vg,q.weights,q.gamma,?_⟩
+theorem Tables.points_push (p : Tables cd k w g ps F) (sz : ps.size = n)
+    {r : Vec} (sr : Small r) (val : pairAt F (pointAddr n) = packK r) :
+    Points (ps.push r) F := by
   intro j hj
   rw [Array.getElem_push]
   split
-  · rename_i l; exact q.points j l
+  · rename_i l; exact p.points j l
   · rename_i l
     rw [Array.size_push] at hj
     have eq : j = n := by omega
     exact ⟨sr,eq.symm ▸ val⟩
+
+theorem Tables.append (p : Tables cd k w g ps F) (sz : ps.size = n)
+    (h : Held n F G) {r : Vec} (sr : Small r) (val : pairAt G (pointAddr n) = packK r) :
+    Tables cd k w g (ps.push r) G := by
+  have q := p.move (sz.symm ▸ h)
+  exact ⟨q.pins,q.hw,q.hg,q.sw,q.sg,q.vw,q.vg,q.weights,q.gamma,q.points_push sz sr val⟩
 
 theorem Held.ofFrame (n : Nat) (hn : n ≤ 20) (h : FsFrame F G) : Held n F G := by
   refine ⟨fun _ hi => base_frame h _ (by omega) (by omega) (by omega),?_⟩

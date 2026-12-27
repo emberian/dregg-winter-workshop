@@ -93,32 +93,46 @@ theorem test_run (e : Env) :
       (other _ _ (by decide)).trans d.block,(other _ _ (by decide)).trans d.hash,
       same _ _ (by omega)⟩
 
+theorem Prior.begin_draw (s t k start : Nat) : Prior s t k start start :=
+  ⟨Nat.le_refl _,fun _ h l => False.elim (Nat.not_lt_of_ge h l)⟩
+
+theorem Prior.reject (q : Prior s t k start j) (h : ¬ c80Candidate s t j < limit k) :
+    Prior s t k start (j+1) := by
+  refine ⟨by have := q.1; omega,?_⟩
+  intro i h1 h2
+  by_cases hij : i = j
+  · subst i; omega
+  · exact q.2 _ h1 (by omega)
+
+/-- A passing comparison followed by the remainder and flag stores records the first hit. -/
+theorem found_after_pick (hk : k < 80) (h : Fixed base s t k F)
+    (q : Prior s t k start j) (c : Cursor s t (j+1) F) (ok : c80Candidate s t j < limit k) :
+    Found base s t k start (put (put F 37 (c80Candidate s t j % (256-k))) 31 0) := by
+  have hit := first_hit (s := s) (t := t) (start := start) (bound := limit k) (j := j)
+    ⟨q.1,q.2,ok⟩
+  let r := c80Candidate s t j % (256-k)
+  have hr : r < 256-k := Nat.mod_lt _ (by omega)
+  have z : Fixed base s t k (put F 37 r) := h.write _ (by decide)
+  have c' : Cursor s t (j+1) (put F 37 r) := c.write _ (by decide)
+  exact ⟨z.write _ (by decide),same _ _ (by decide),_,_,hit,c'.write _ (by decide),
+    (other _ _ (by decide)).trans (same _ _ (show r < 2^256 by omega))⟩
+
 theorem take_run (e : Env) (hk : k < 80) :
     Exec e (Tested base s t k start) (DrawInv base s t k start) takeOp := by
   refine branch (fun f => wlt (reg f 38) (reg f 30)) (fun _ _ => rfl) ?_ ?_
   · apply C80.start
     intro f ⟨⟨h,_,j,q,c,x⟩,cond⟩
     rw [wlt_eq,ite01_ne_zero,x,h.threshold] at cond
-    have hit := first_hit (s := s) (t := t) (start := start) (bound := limit k) (j := j)
-      ⟨q.1,q.2,cond⟩
     let r := c80Candidate s t j % (256-k)
-    have hr : r < 256-k := Nat.mod_lt _ (by omega)
-    have z : Fixed base s t k (put f 37 r) := h.write _ (by decide)
-    have c' : Cursor s t (j+1) (put f 37 r) := c.write _ (by decide)
     refine hoare_seq (assign e f (by decide) r ?_) ?_
     · have eq : r = if reg f 29 = 0 then 0 else reg f 38 % reg f 29 := by
         rw [h.rem,x,ite_eq_right (by omega)]
       rw [eq]; rfl
     refine doneWith (assign e (put f 37 r) (by decide) 0 rfl) ?_
-    exact .inr ⟨z.write _ (by decide),same _ _ (by decide),_,_,hit,c'.write _ (by decide),
-      (other _ _ (by decide)).trans (same _ _ (show r < 2^256 by omega))⟩
+    exact .inr (found_after_pick hk h q c cond)
   · intro f ⟨h,flag,j,q,c,x⟩ cond
     rw [wlt_eq,ite01_eq_zero,x,h.threshold] at cond
-    refine .inl ⟨h,flag,j+1,⟨by have := q.1; omega,?_⟩,c⟩
-    intro i h1 h2
-    by_cases hij : i = j
-    · subst i; omega
-    · exact q.2 _ h1 (by omega)
+    exact .inl ⟨h,flag,j+1,q.reject cond,c⟩
 
 theorem draw_run (e : Env) (hk : k < 80) :
     Exec e (DrawInv base s t k start) (Found base s t k start) drawLoop := by

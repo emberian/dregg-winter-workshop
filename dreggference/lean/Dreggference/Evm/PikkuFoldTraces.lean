@@ -27,6 +27,12 @@ theorem off_small (hh : HeaderOk cd k) : traceOffset cd k < 2^32 := by
   have := hh.1.2.1
   unfold traceOffset pkfHdr pkfBase; omega
 
+theorem loaded_after_unpack (p : TraceStep cd k t (t+1) F) (ht : t < 6)
+    (clean : Clean F G)
+    (good : Small (msgK cd k t)) (words : (reg G 46,reg G 47) = packK (msgK cd k t)) :
+    LoadedTrace cd k t (appendTrace G t) :=
+  append_ok (p.move ht (fun _ hi => clean.low _ (by omega)) clean.high) ht good words
+
 theorem read_trace (e : Env) (hr : 11 < e.rank) (hh : HeaderOk e.ctx.calldata k) (ht : t < 6)
     (p : TraceStep e.ctx.calldata k t (t+1) F) :
     From e F (LoadedTrace e.ctx.calldata k t) (seqList readTrace) := by
@@ -47,8 +53,9 @@ theorem read_trace (e : Env) (hr : 11 < e.rank) (hh : HeaderOk e.ctx.calldata k)
     (checked_unpack e hr l (same F 32 (by omega))) ?_
   apply C80.start
   intro g ⟨clean,words,good⟩
-  have h : TraceStep cd k t (t+1) g := a.move ht (fun _ hi => clean.low _ (by omega)) clean.high
-  exact doneWith (write_run e ht h.index) (append_ok h ht good words)
+  have idx := (clean.low 22 (by decide)).trans a.index
+  exact doneWith (write_run e ht idx)
+    (loaded_after_unpack a ht clean good words)
 
 def stepCode := weightsCode ++ (readTrace ++ (guardCode ++ [setVar 22 (eAdd (getVar 22) (pushNat 1))]))
 def traceLoop := whileDo (eLt (getVar 22) (pushNat 6)) (seqList stepCode)
@@ -108,7 +115,7 @@ theorem traces_run (e : Env) (hr : 11 < e.rank) (hh : HeaderOk e.ctx.calldata k)
   obtain ⟨⟨⟨_,_,_,_,h6,_,_,_,_,h9⟩,_⟩,_,h11,h12,_,h14,h15⟩ := sec
   have p : Pins e.ctx.calldata k f := ⟨h6,h9,h11,h12,h14,h15,seed⟩
   have fill : Filled (traceState e.ctx.calldata k) 0 f :=
-    ⟨#[],0,rfl,empty_small,rfl,at_zero _ _ st rfl rfl,fun j h => by simp at h⟩
+    ⟨_,_,bank_start st rfl rfl⟩
   have init : TraceInv e.ctx.calldata k (put f 22 0) :=
     ⟨0,by decide,p.move (fun _ h => other _ _ (by omega)),same _ _ (by decide),
       fill.tmp _ (by decide) (by decide),fun _ h => by omega⟩

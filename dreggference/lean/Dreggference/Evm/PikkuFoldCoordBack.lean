@@ -94,16 +94,19 @@ theorem backRun (e : Env) (src : Back a F) (ha : Small a) (pow : PowOK F)
   exact hoare_weaken (fun _ z => z) (imply fun _ z => ⟨z.1,z.2.1.all⟩)
     (fun _ z => z) (enter b (backAll e src ha pow hr))
 
+theorem front_start (F : Mem) (a : Vec) (r : Nat) :
+    reg (put F 29 0) 29 = 0 ∧ FrontState F a r 0 (put F 29 0) := by
+  have k : GatherKeep F F := fun _ _ => rfl
+  exact ⟨same _ _ (by decide),k.scratch _ (by decide),fun j hj => by omega⟩
+
 theorem frontRun (e : Env) (src : Front a F) (pow : PowOK F)
     (hr : r < 16) (idx : reg F 28 = r) :
     From e F (GotColumn F false a r) (seqList (gatherOps false)) := by
   refine hoare_cons (assign e F (by decide : 29 < 48) 0 (expr := pushNat 0) rfl) ?_
-  have k : GatherKeep F F := fun _ _ => rfl
-  have init : FrontState F a r 0 (put F 29 0) :=
-    ⟨k.scratch _ (by decide),fun j hj => by omega⟩
+  obtain ⟨ptr,init⟩ := front_start F a r
   exact hoare_weaken (fun _ z => z) (imply fun _ z => ⟨z.2.1,z.2.2.all⟩) (fun _ z => z)
     (counted (FrontState F a r) 29 16 (by decide) (by decide)
-      (fun _ h _ => frontStep e src pow hr idx h) (same _ _ (by decide)) init)
+      (fun _ h _ => frontStep e src pow hr idx h) ptr init)
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 

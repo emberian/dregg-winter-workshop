@@ -42,6 +42,15 @@ theorem finish_draw (e : Env) (hr : 9 < e.rank) (hn : 48 ≤ n) :
 
 def gammaCode := beginGamma ++ [.callFn 9,.callFn 9]
 
+theorem before_sc_of_draws {a : Vec} {j : Nat} (p : Archive cd k a 6 F)
+    (len : a.size = 64) (small : Small a) (eq : collect (gammaState cd k) 0 64 = some (a,j))
+    (u : At (gammaState cd k) j F) (cl : claim F = packK (gammaSum cd k a 6)) :
+    BeforeSc cd k F := by
+  refine ⟨a,p,len,small,?_,?_,cl⟩
+  · rw [collect_draws,eq];rfl
+  · obtain ⟨_,_,_,_,c⟩ := u
+    rcases c with ⟨_,h⟩|h <;> exact h.1
+
 theorem gamma_run (e : Env) (hr : 9 < e.rank) :
     Exec e (BeforeGamma cd k) (BeforeSc cd k) (seqList gammaCode) := by
   have main : Exec e (BeforeGamma cd k) (Finishing cd k 48) (seqList beginGamma) := by
@@ -52,12 +61,7 @@ theorem gamma_run (e : Env) (hr : 9 < e.rank) :
   refine hoare_seq (finish_draw e hr (by decide : 48 ≤ 48)) ?_
   refine hoare_weaken (fun _ h => h) (imply ?_) (fun _ h => h)
     (finish_draw e hr (by decide : 48 ≤ 56))
-  intro f ⟨a,j,p,len,small,eq,u,cl⟩
-  refine ⟨a,p,len,small,?_,?_,cl⟩
-  · change draws _ (56+8) = some a
-    rw [collect_draws,eq];rfl
-  · obtain ⟨_,_,_,_,c⟩ := u
-    rcases c with ⟨_,h⟩|h <;> exact h.1
+  exact fun _ ⟨_,_,p,len,small,eq,u,cl⟩ => before_sc_of_draws p len small eq u cl
 
 def scTail := skipN gammaCode.length gammaTail
 theorem sc_split : gammaTail = seqList (gammaCode ++ [scTail]) := by rfl

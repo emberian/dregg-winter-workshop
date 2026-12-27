@@ -110,20 +110,22 @@ theorem group_step (e : Env) (hr : 5 < e.rank) (hs : s < 5)
       (u.term (.inr (.inr (by omega)))).trans (pi k l)
     exact (p.2 i hi).move (keep _ (by unfold piBase;omega)) (keep _ (by unfold piBase;omega))
 
+theorem group_start (v : PiWords (groupPi ps seed s) F) :
+    GroupKeep F (put F 27 0) ∧ PiPrefix ps seed s 0 (put F 27 0) := by
+  refine ⟨fun i h => other _ _ (by unfold GroupKey at h;omega),?_⟩
+  intro i hi
+  rw [ite_eq_right (by omega)]
+  exact (v i hi).2.move (other _ _ (by unfold piBase;omega)) (other _ _ (by unfold piBase;omega))
+
 theorem group_run (e : Env) (hr : 5 < e.rank) (hs : s < 5)
     (dig : Digests false seed 17 F) (q : reg F 22 = s) (l : reg F 26 = 2^coreSize ps s)
     (a : EqTable ps s (coreSize ps s) F) (v : PiWords (groupPi ps seed s) F) :
     From e F (fun G => GroupKeep F G ∧ PiWords (groupPi ps seed (s+1)) G) (seqList groupOps) := by
   unfold groupOps
   refine hoare_cons (assignP e 27 (by decide) (F := F) (constPush 0 (by decide))) ?_
-  have init : GroupState F ps seed s 0 (put F 27 0) := by
-    refine ⟨fun i h => other _ _ (by unfold GroupKey at h;omega),?_⟩
-    intro i hi
-    rw [ite_eq_right (by omega)]
-    exact (v i hi).2.move (other _ _ (by unfold piBase;omega)) (other _ _ (by unfold piBase;omega))
   refine hoare_weaken (fun _ h => h) (imply ?_) (fun _ h => h)
     (counted (GroupState F ps seed s) 27 17 (by decide) (by decide)
-      (fun _ b _ r p => group_step e hr hs dig q l a b r p) (same _ _ (by decide)) init)
+      (fun _ b _ r p => group_step e hr hs dig q l a b r p) (same _ _ (by decide)) (group_start v))
   rintro G ⟨_,k,p⟩
   refine ⟨k,fun i hi => ⟨groupPi_small _ _ _ _,?_⟩⟩
   have z := p i hi

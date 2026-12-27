@@ -68,6 +68,12 @@ theorem lut_step (e : Env) (hi : i < 16) :
     exact same _ _ (Nat.mod_lt _ (by decide : 0 < 2^256))
   · exact (other _ _ (by omega)).trans (p.data _ (by omega))
 
+theorem lut_start (F : Mem) (x y : Nat) :
+    LutState F x y 0 (put (put F 26 (wmul x (nibMask 15))) 27 (wsub y x)) :=
+  ⟨fun i l r _ => (other _ _ r).trans (other _ _ l),
+   (other _ _ (by decide : 26 ≠ 27)).trans (same _ _ (Nat.mod_lt _ (by decide : 0 < 2^256))),
+   same _ _ (Nat.mod_lt _ (by decide : 0 < 2^256)),fun _ h => by omega⟩
+
 theorem lut_run (e : Env) (a : reg F 24 = x) (b : reg F 25 = y) :
     From e F (LutState F x y 16) (seqList lutOps) := by
   let A := put F 26 (wmul x (nibMask 15))
@@ -77,10 +83,7 @@ theorem lut_run (e : Env) (a : reg F 24 = x) (b : reg F 25 = y) :
     (product (regPush a (by decide)) (constPush _ (by decide : nibMask 15 < 2^256)))) ?_
   refine hoare_cons (assign e A (by decide : 27 < 48) (wsub y x) ?_) ?_
   · rw [← l,← r];rfl
-  have init : LutState F x y 0 (put A 27 (wsub y x)) :=
-    ⟨fun i l r _ => (other _ _ r).trans (other _ _ l),
-     (other _ _ (by decide : 26 ≠ 27)).trans (same _ _ (Nat.mod_lt _ (by decide : 0 < 2^256))),
-     same _ _ (Nat.mod_lt _ (by decide : 0 < 2^256)),fun _ h => by omega⟩
+  have init := lut_start F x y
   exact enter init (mapped_steps e (LutState F x y) lutWrite 16 (fun _ h => lut_step e h))
 
 theorem lut_read {cd : Bytes} (p : Lookup x y 16 F) (m : reg F 24 = z) (hi : i < 64) :

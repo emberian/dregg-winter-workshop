@@ -85,6 +85,10 @@ theorem rad_accumulate (e : Env) (hw : Small w) (hj : j < 32) :
     Exec e (RadAccum base w t seed j 0) (RadAccum base w t seed j 64) (seqList radAccOps) :=
   mapped_steps e (RadAccum base w t seed j) radWrite 64 (fun _ h => rad_write e hw hj h)
 
+theorem LutState.load_digest {x y : Nat} (p : LutState F x y 16 G) (word : Nat) :
+    Lookup x y 16 (put G 24 word) :=
+  fun i l => (other _ _ (by unfold lutSlot;omega)).trans (p.data _ l)
+
 theorem rad_code (e : Env) (hw : Small w) (hj : j < 32) (q : reg F 23 = j)
     (x : reg F 24 = rowWeight w t j) (y : reg F 25 = negWeight (rowWeight w t j))
     (bits : Digests true seed 32 F) (sums : RadSums w t seed j 0 F) :
@@ -103,7 +107,7 @@ theorem rad_code (e : Env) (hw : Small w) (hj : j < 32) (q : reg F 23 = j)
   have k : RadKeep F G := fun i a l _ => p.frame i (by omega) (by omega) l
   refine enter ?_ (rad_accumulate e hw hj)
   exact ⟨k.scratch _ (by decide),(other _ _ (by decide)).trans ix,same _ _ (digest_lt _),
-    fun i l => (other _ _ (by unfold lutSlot;omega)).trans (p.data _ l),
+    p.load_digest _,
     sums.move fun i l _ => (other _ _ (by unfold hSlot at l;omega)).trans
       (p.frame i (by unfold hSlot at l;omega) (by unfold hSlot at l;omega)
         (.inr (by unfold lutSlot;unfold hSlot at l;omega)))⟩

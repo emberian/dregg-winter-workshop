@@ -40,6 +40,11 @@ theorem save_loaded (h : Empty s b F) (p : Scratch F G) :
     rw [val_upd_apart _ _ (word_length _) (by decide),
       val_upd_apart _ _ (word_length _) (by decide),val_word _ _ (show blockDigest s b < 2^256 from digest_lt _)]
 
+theorem readable_after_refill (h : Empty s b F) (p : Scratch F G) :
+    CanRead F s (4*b+0) (saveBlock G s b) := by
+  obtain ⟨k,l⟩ := save_loaded h p
+  exact ⟨k,b,0,rfl,by decide,l⟩
+
 theorem refill_run (e : Env) (hr : 0 < e.rank) (h : Empty s b F) :
     From e F (CanRead F s (4*b+0)) (seqList refillCode) := by
   let A := byte F 0x600 0x53
@@ -73,8 +78,7 @@ theorem refill_run (e : Env) (hr : 0 < e.rank) (h : Empty s b F) :
   · have eq : (b+1)%2^256 = wadd (val B ctr) 1 := by rw [cg]; unfold wadd; omega
     unfold C store
     rw [eq]; rfl
-  obtain ⟨k,l⟩ := save_loaded h hg.held
-  exact doneWith (exactStep (G := saveBlock g s b) rfl) ⟨k,b,0,rfl,by decide,l⟩
+  exact doneWith (exactStep (G := saveBlock g s b) rfl) (readable_after_refill h hg.held)
 
 theorem fill_run (e : Env) (hr : 0 < e.rank) (h : At s i F) :
     From e F (CanRead F s i) fillOp := by

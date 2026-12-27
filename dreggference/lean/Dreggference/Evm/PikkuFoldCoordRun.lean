@@ -22,10 +22,10 @@ private theorem rd_zeros (G : Mem) (a n j : Nat) (h : rd G a n = List.replicate 
   have t := congrArg (fun xs : List UInt8 => xs.getD j 0) h
   simpa [rd,List.getD_eq_getElem?_getD,hj] using t
 
-theorem clear64 (e : Env) (F : Mem) (base : Nat) (h : base ≤ 2048) :
-    From e F (Cleared F base) (pkfClear (32*base) 6) := by
-  obtain ⟨G,run,zero,frame⟩ := PikkuClear.clear_run e.ctx.calldata F (32*base) 6 (by omega)
-  refine doneWith (exactStep run) ⟨?_,?_⟩
+theorem clear64_effect (cd : Bytes) (F : Mem) (base : Nat) (h : base ≤ 2048) :
+    ∃ G, prun cd (pkfClear (32*base) 6) (F,[]) = some (G,[]) ∧ Cleared F base G := by
+  obtain ⟨G,run,zero,frame⟩ := PikkuClear.clear_run cd F (32*base) 6 (by omega)
+  refine ⟨G,run,?_,?_⟩
   · intro i hi
     exact val_congr (fun k l r => frame k (by omega))
   · intro i l u
@@ -39,6 +39,11 @@ theorem clear64 (e : Env) (F : Mem) (base : Nat) (h : base ≤ 2048) :
       rw [show ((List.range 32).map (fun _ => (0 : UInt8))) = List.replicate 32 0 by decide]
       rfl
 
+theorem clear64 (e : Env) (F : Mem) (base : Nat) (h : base ≤ 2048) :
+    From e F (Cleared F base) (pkfClear (32*base) 6) := by
+  obtain ⟨G,run,cleared⟩ := clear64_effect e.ctx.calldata F base h
+  exact doneWith (exactStep run) cleared
+
 def coordCode (d : Bool) := seqList [
   pkfClear (32*coordBase d) 6,
   setVar 28 (pushNat 0),
@@ -49,6 +54,25 @@ def Transformed (F : Mem) (d : Bool) (a : Vec) (G : Mem) :=
 
 variable {F G : Mem} {d : Bool} {a : Vec}
 
+theorem cleared_frame (p : Cleared F (coordBase d) G) : CoordFrame F d (put G 28 0) := by
+  have lim := addrBound d
+  intro i hi
+  unfold dftBase powBase at hi
+  exact (other _ _ (by omega)).trans (p.1 _ (by omega))
+
+theorem coord_start (a : Vec) (p : Cleared F (coordBase d) G) :
+    CoordInv F d a 0 (put G 28 0) := by
+  have lim := addrBound d
+  refine ⟨cleared_frame p,?_⟩
+  intro m hm r hr
+  have b := dst_lt d hm r
+  unfold cell
+  rw [other _ _ (by omega),p.2 _ (by omega) (by omega)]
+  simp [lane]
+
+theorem CoordInv.transformed (p : CoordInv F d a 16 G) : Transformed F d a G :=
+  ⟨p.1,p.2.finish⟩
+
 theorem coordinate_run (e : Env) (hrank : 12 < e.rank)
     (src : CoordSource d a F) (t : CoordTables F) :
     From e F (Transformed F d a) (coordCode d) := by
@@ -56,19 +80,10 @@ theorem coordinate_run (e : Env) (hrank : 12 < e.rank)
   unfold coordCode
   refine hoare_cons (clear64 e F (coordBase d) (by omega)) ?_
   apply C80.start
-  rintro G ⟨frame,zero⟩
+  intro G cleared
   refine hoare_cons (assign e G (by decide) 0 (expr := pushNat 0) rfl) ?_
-  have init : CoordInv F d a 0 (put G 28 0) := by
-    constructor
-    · intro i hi
-      unfold dftBase powBase at hi
-      exact (other _ _ (by omega)).trans (frame _ (by omega))
-    · intro m hm r hr
-      have b := dst_lt d hm r
-      unfold cell
-      rw [other _ _ (by omega),zero _ (by omega) (by omega)]
-      simp [lane]
-  exact hoare_weaken (fun _ z => z) (imply fun _ z => ⟨z.2.1,z.2.2.finish⟩) (fun _ z => z)
+  have init := coord_start a (d := d) cleared
+  exact hoare_weaken (fun _ z => z) (imply fun _ z => CoordInv.transformed z.2) (fun _ z => z)
     (counted (CoordInv F d a) 28 16 (by decide) (by decide)
       (fun _ h _ ix l => columnStep e hrank src t h ix l) (same _ _ (by decide)) init)
 

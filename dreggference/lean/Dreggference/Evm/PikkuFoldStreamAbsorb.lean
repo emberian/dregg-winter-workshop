@@ -46,6 +46,15 @@ theorem SamePayload.state (h : SamePayload F G) (p : StateWords s F) :
 def Absorbed (F : Mem) (s : FsTranscript) (t : Nat) (bs : Bytes) (G : Mem) :=
   FsFrame F G ∧ FsTranscript.read G = s.absorb (UInt8.ofNat t) bs
 
+theorem absorbed_of_call {t : Nat} {bs : Bytes} (k : SamePayload F G) (state : StateWords s F)
+    (tag : val G (32*32) = t) (frame : FsFrame G H)
+    (eq : FsTranscript.read H = (FsTranscript.read G).absorb (UInt8.ofNat (val G (32*32))) bs) :
+    Absorbed F s t bs H := by
+  refine ⟨k.keep.trans frame,?_⟩
+  rw [eq,tag]
+  have m := k.state state
+  simp only [FsTranscript.absorb,FsTranscript.message,FsTranscript.state,FsTranscript.read,m.1,m.2]
+
 def payload := memFsScratch + 55
 
 theorem absorb_op (e : Env) (hr : 6 < e.rank) (t : Nat) (ht : t < 256) (bs : Bytes)
@@ -70,10 +79,7 @@ theorem absorb_op (e : Env) (hr : 6 < e.rank) (t : Nat) (ht : t < 256) (bs : Byt
   refine hoare_weaken (fun _ h => h) ?_ (fun _ h => h)
     (fs_absorb_framed (rejects_accepts False) B bs n bound data')
   intro u ⟨M,eq,frame,l⟩
-  refine ⟨M,⟨k.keep.trans frame,?_⟩,l⟩
-  rw [eq,tag]
-  have m := k.state state
-  simp only [FsTranscript.absorb,FsTranscript.message,FsTranscript.state,FsTranscript.read,m.1,m.2]
+  exact ⟨M,absorbed_of_call k state tag frame eq,l⟩
 
 theorem calldata_op (e : Env) (hr : 6 < e.rank) (t : Nat) (ht : t < 256) (a : Nat)
     (src : EvmStmt) (hsrc : ∀ stack, prun e.ctx.calldata src (F,stack) = some (F,a::stack))

@@ -86,6 +86,17 @@ private def Scan (w : World) (T : Mem) (P : (Nat → Nat) → Prop) (s : Frame.S
 
 variable {T : Mem} {P Q : (Nat → Nat) → Prop}
 
+private theorem same_high_refl (T : Mem) : SameHigh T T := fun _ _ => rfl
+
+private theorem same_high_write {F : Mem} (h : SameHigh T F) {i : Nat} (hi : i < 48) (x : Nat) :
+    SameHigh T (upd F (32*i) (word x)) := by
+  intro a ha
+  rw [upd_apart _ _ _ (.inr (by rw [word_length]; omega)), h _ ha]
+
+private theorem scan_entry (s : Frame.State) (h : Line w T [] s) :
+    Scan w T (fun _ => True) s :=
+  ⟨_,T,trivial,Vars.read T,same_high_refl T,h⟩
+
 private theorem scan_stable (w : World) (T : Mem) (P : (Nat → Nat) → Prop) :
     Stable (Scan w T P) := fun _ _ ⟨v,F,p,h,u,l⟩ k e =>
   ⟨v,F,p,h,u,line_stable w F [] _ _ l k e⟩
@@ -102,9 +113,7 @@ private theorem scan_set (hR : HaltOk R) {i : Nat} (hi : i < 48) {e : EvmStmt}
     simp only [setVar, mstore, seqList, prun, he v F hp hv ht, Option.bind_some, prun_pushNat, varAddr]
     rw [Nat.mod_eq_of_lt (show 32*i < 2^256 by omega)]
     rfl
-  have keep : SameHigh T (upd F (32*i) (word (x v))) := by
-    intro a ha
-    rw [upd_apart _ _ _ (.inr (by rw [word_length]; omega)), ht _ ha]
+  have keep := same_high_write ht hi (x v)
   exact hoare_weaken (fun _ h => h)
     (fun _ h => ⟨_,_,hq v hp,hv.set hi (hx v F hp hv),keep,h⟩)
     (fun _ h => h) (prun_sound hR _ step) s hs
@@ -125,6 +134,11 @@ private theorem scan_imp (h : ∀ v, P v → Q v) (s : Frame.State) :
 /-- The original flag and all preceding comparisons must have passed. -/
 private def Tested (x freq : Nat) (ok : Prop) (v : Nat → Nat) :=
   v 30 = x ∧ v 29 = freq ∧ (v 45 = 0 ∨ v 45 = 1) ∧ (v 45 ≠ 0 → ok)
+
+private theorem tested_reset {v : Nat → Nat} {freq : Nat} {ok : Prop}
+    (hf : v 29 = freq) (flag : v 45 = 0 ∨ v 45 = 1) (prev : v 45 ≠ 0 → ok) :
+    Tested 0 freq ok (setv v 30 0) :=
+  ⟨rfl,hf,flag,prev⟩
 
 private theorem pair_guard_prun (cd : Bytes) (v : Nat → Nat) (F : Mem) (hv : Vars F v) :
     prun cd (eGt (eAdd (eMul (getVar 36) (getVar 36)) (eMul (getVar 37) (getVar 37)))
@@ -243,9 +257,7 @@ private theorem block_step (hR : HaltOk R) {i : Nat} {ok : Prop} :
     have run := block_prun ctx.calldata F v hv
     have small := block_lt F (v 31) (v 29) (v 30) (hv.lt (by decide))
     rw [hp,h.1,h.2.1,block_high ht hb,← packedSum] at run small
-    have keep (x : Nat) : SameHigh T (upd F (32*30) (word x)) := by
-      intro a ha
-      rw [upd_apart _ _ _ (.inr (by rw [word_length]; omega)), ht _ ha]
+    have keep := same_high_write ht (by decide : 30 < 48)
     have post (x : Nat) (hx : x < 2^256) (ex : x = packedSum T i (b+1)) :
         ∀ t, Line w (upd F (32*30) (word x)) [] t → Scan w T After t := by
       intro t ht'
@@ -326,10 +338,8 @@ private theorem scan_step (hR : Rejects R) :
   let G := upd F (32*30) (word 0)
   have start : ∀ t, Line w G [] t → Scan w T (Tested 0 (freqWord i) good) t := by
     intro t h
-    refine ⟨setv v 30 0,G,⟨rfl,hf,hflag,hok⟩,hv.set (by decide) (by decide),?_,h⟩
-    intro a ha
-    unfold G
-    rw [upd_apart _ _ _ (.inr (by rw [word_length]; omega)), ht _ ha]
+    exact ⟨setv v 30 0,G,tested_reset hf hflag hok,hv.set (by decide) (by decide),
+      same_high_write ht (by decide) 0,h⟩
   refine hoare_weaken start (fun _ h => h) (fun _ h => h) ?_
   refine hoare_cons (scan_set (Q := BlockInv T i good) hR.halt (by decide)
     (fun _ => memChalItems) (fun _ _ _ _ => by decide) (fun _ _ _ _ _ => rfl)
@@ -350,9 +360,7 @@ private theorem scan_step (hR : Rejects R) :
 theorem spectral_scan (hR : Rejects R) (T : Nat → UInt8) :
     EvmHoare fns ctx rank hidden (Line w T [])
       (St w fun v => v 45 ≠ 0 → spectralMax T 32 ≤ pkfOp18MaxSq) R pkfSpectralScan := by
-  let start := fun i => val T (32*i)
-  refine hoare_weaken (P := Scan w T fun _ => True)
-    (fun s h => ⟨start,T,trivial,fun _ _ => rfl,fun _ _ => rfl,h⟩) (fun _ h => h) (fun _ h => h) ?_
+  refine hoare_weaken scan_entry (fun _ h => h) (fun _ h => h) ?_
   unfold pkfSpectralScan
   refine hoare_cons (scan_set (Q := fun v => v 45 = 1) hR.halt (by decide)
     (fun _ => 1) (fun _ _ _ _ => by decide) (fun _ _ _ _ _ => rfl) (fun _ _ => rfl)) ?_

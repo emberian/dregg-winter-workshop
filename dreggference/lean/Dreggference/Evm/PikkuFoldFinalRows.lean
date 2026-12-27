@@ -95,17 +95,20 @@ theorem TraceRows.move (p : TraceRows ps u w g seed F) (h : FinalKeep F G) :
   · intro j hj
     exact (h _ (by simp only [maskBase,ite_true,FinalKey];omega)).trans (p.bits j hj)
 
+theorem lambda_after_tt (s : Sealed cd k w g st F) (r : TtResult F st.2.2 seed G) :
+    LamWords w G := by
+  intro t ht j hj
+  have l := s.data.weights (49*t+j) (by rw [s.data.sw];omega)
+  rw [wt_lam t j hj] at l
+  rw [r.1 _ (by unfold TtSaved;omega),reg,show 32*(178+17*t+j) = lam+32*(17*t+j) by unfold lam;omega]
+  exact l
+
 theorem from_tt (s : Sealed cd k w g st F) (crt : CoordTables F) (a : Coordinates false u F)
     (r : TtResult F st.2.2 seed G) :
     TraceRows st.2.2 u w g seed G := by
   have top : ∀ i, 990 ≤ i → i < 1054 ∨ 1134 ≤ i ∧ i < 2300 → reg G i = reg F i :=
     fun i l b => r.1 i (.inr (.inr (.inr (b.imp_left fun h => ⟨l,h⟩))))
-  refine ⟨s.data.vw,s.data.vg,?_,?_,?_,?_,r.2.2,?_,?_⟩
-  · intro t ht j hj
-    have l := s.data.weights (49*t+j) (by rw [s.data.sw];omega)
-    rw [wt_lam t j hj] at l
-    rw [r.1 _ (by unfold TtSaved;omega),reg,show 32*(178+17*t+j) = lam+32*(17*t+j) by unfold lam;omega]
-    exact l
+  refine ⟨s.data.vw,s.data.vg,lambda_after_tt s r,?_,?_,?_,r.2.2,?_,?_⟩
   · intro t ht j hj
     have l := s.data.weights (49*t+17+j) (by rw [s.data.sw];omega)
     rw [wt_mu t j hj] at l

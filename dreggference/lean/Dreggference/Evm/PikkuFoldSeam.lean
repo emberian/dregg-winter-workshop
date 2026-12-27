@@ -90,6 +90,9 @@ theorem upd_apart (F : Nat → UInt8) (i : Nat) (bs : List UInt8) {k : Nat}
 /-- The first 48 words of memory are `v`. -/
 def Vars (F : Nat → UInt8) (v : Nat → Nat) : Prop := ∀ i, i < 48 → val F (32 * i) = v i
 
+theorem Vars.read (F : Nat → UInt8) : Vars F (fun i => val F (32*i)) :=
+  fun _ _ => rfl
+
 /-- `v` with variable `i` set to `x`. -/
 def setv (v : Nat → Nat) (i x : Nat) : Nat → Nat := fun j => if j = i then x else v j
 
@@ -369,6 +372,11 @@ theorem cond01 {p : Prop} [Decidable p] : ((if p then 1 else 0 : Nat) ≠ 0) ↔
 
 /-- Some variables `v` satisfying `P`, with an empty local stack. -/
 def St (w : World) (P : (Nat → Nat) → Prop) (s : Frame.State) : Prop := ∃ v, P v ∧ Rel w v s
+
+/-- Receipt dispatch reads the incoming memory as it stands. Only the stack must be empty. -/
+theorem st_entry (s : Frame.State) (empty : s.machine.stack = []) :
+    St s.world (fun _ => True) s :=
+  ⟨fun i => val (mb s.machine.memory) (32*i), trivial, mb s.machine.memory, Vars.read _, rfl, rfl, by rw [empty]; rfl⟩
 
 theorem st_stable (w : World) (P : (Nat → Nat) → Prop) : Stable (St w P) :=
   fun _ _ ⟨v, hp, h⟩ k e => ⟨v, hp, rel_stable w v _ _ h k e⟩
@@ -832,6 +840,14 @@ variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
 theorem len_mod_le (cd : Bytes) : cd.length % 2 ^ 256 ≤ cd.length := Nat.mod_le _ _
 
 
+theorem PA.of_sentinels {cd : Bytes} {v : Nat → Nat}
+    (args : v 1 = cdw cd 4 ∧ v 2 = cdw cd 36 ∧ v 3 = pkfBase cd ∧ v 4 = pkfLen cd ∧
+      cdw cd 68 ≤ 0x100000 ∧ pkfLen cd ≤ 0x100000 ∧ pkfBase cd + pkfLen cd ≤ cd.length)
+    (ok : wz (v 1) ||| wz (v 2) = 0) : PA cd v := by
+  obtain ⟨h1,h2,h3,h4,d0,d1,d2⟩ := args
+  rw [wz_eq, wz_eq, or01, ite01_eq_zero] at ok
+  exact ⟨h1,h2,h3,h4,d0,d1,d2,fun e => ok (.inl (h1.trans e)),fun e => ok (.inr (h2.trans e))⟩
+
 theorem PA_set {cd : Bytes} {v : Nat → Nat} {i : Nat} (x : Nat) (hi : 4 < i) (h : PA cd v) :
     PA cd (setv v i x) := by
   obtain ⟨h1, h2, h3, h4, r⟩ := h
@@ -864,6 +880,33 @@ def E6 (cd : Bytes) (k : Nat) (v : Nat → Nat) : Prop :=
 /-- After a pass at rank `k`. -/
 def Mid (cd : Bytes) (k : Nat) (v : Nat → Nat) : Prop :=
   PA cd v ∧ v 22 = k ∧ 4 ≤ k ∧ k ≤ 6 ∧ (v 7 = 0 ∨ Found cd v)
+
+theorem E0.of_loop_guard {cd : Bytes} {v : Nat → Nat} {k : Nat}
+    (pa : PA cd v) (lo : 4 ≤ v 22) (ix : v 22 = k)
+    (ok : wz (v 7) &&& wz (wgt (v 22) 6) ≠ 0) : E0 cd k v := by
+  rw [wz_eq, wz_wgt, and01, cond01] at ok
+  exact ⟨pa, ix, ix ▸ lo, ix ▸ ok.2, ok.1⟩
+
+theorem E4.of_mode_guard {cd : Bytes} {k : Nat} {v : Nat → Nat}
+    (entry : E0 cd k v) (off : v 10 = pkfHdr cd k)
+    (fits : pkfHdr cd k + 64 ≤ pkfBase cd + pkfLen cd) (word : v 23 = pkfHw cd k)
+    (magic : pkfHw cd k >>> 224 = 0x504b464b) (tier : (pkfHw cd k >>> 216) % 256 = 1)
+    (mode : v 5 = pkfPm cd k) (rings : v 6 = pkfVr cd k)
+    (ok : wz (wgt (v 5) 1) &&& (wz (wlt (v 6) 1) &&& wz (wgt (v 6) 20)) ≠ 0) :
+    E4 cd k v := by
+  rw [wz_wgt, wz_wlt, wz_wgt, and01, and01, cond01, mode, rings] at ok
+  exact ⟨⟨⟨⟨entry,off,fits⟩,word,magic,tier⟩,mode,rings⟩,ok⟩
+
+theorem Probe.of_rank_guard {cd : Bytes} {k : Nat} {v : Nat → Nat}
+    (p : E4 cd k v) (rank : v 24 = pkfExpectedKappa (pkfVr cd k))
+    (len : v 25 = 5702 + pkfExpectedKappa (pkfVr cd k) * 1568 + pkfVr cd k * 98)
+    (ok : weq (v 24) (v 22) &&& weq (v 4) (v 25) ≠ 0) : v 24 = k ∧ Probe cd k := by
+  rw [weq_eq, weq_eq, and01, cond01] at ok
+  obtain ⟨⟨⟨⟨⟨pa,ix,_⟩,_,fit⟩,_,magic,tier⟩,_,_⟩,pm,lo,hi⟩ := p
+  have found := ok.1.trans ix
+  refine ⟨found,fit,magic,tier,pm,lo,hi,?_,?_⟩
+  · rw [← rank,found]
+  · rw [← pa.2.2.2.1,ok.2,len,← rank,found]
 
 theorem E0.mid {cd : Bytes} {k : Nat} {v : Nat → Nat} (h : E0 cd k v) : Mid cd k v :=
   ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1, .inl h.2.2.2.2⟩
@@ -979,9 +1022,8 @@ theorem probe_body (hR : Rejects R) (k : Nat) :
     ?_ (fun v h _ => h.1.1.1.mid)
   -- An admitted `(projMode, vRings)`: the sound rank and the envelope length.
   refine hoare_weaken (P := St w (E4 ctx.calldata k))
-    (fun s hs => st_weaken (fun v ⟨h3, hc⟩ => by
-      rw [wz_wgt, wz_wlt, wz_wgt, and01, and01, cond01, h3.2.1, h3.2.2] at hc
-      exact ⟨h3, hc.1, hc.2.1, hc.2.2⟩) s hs) (fun _ h => h) (fun _ h => h) ?_
+    (fun s hs => st_weaken (fun _ ⟨⟨⟨⟨entry,off,fit⟩,word,magic,tier⟩,pm,vr⟩,hc⟩ =>
+      E4.of_mode_guard entry off fit word magic tier pm vr hc) s hs) (fun _ h => h) (fun _ h => h) ?_
   refine hoare_cons (ite_st (Q := E5 ctx.calldata k) hR.halt (fun v => wz (wgt (v 6) 12))
     (fun v F _ hv => by rw [← hv 6 (by decide)]; rfl)
     (set_st hR.halt (by decide) (fun _ => 4) (fun _ _ => by decide) (fun _ _ _ _ => rfl)
@@ -1024,17 +1066,12 @@ theorem probe_body (hR : Rejects R) (k : Nat) :
       rw [h6.1.2]; exact Nat.lt_of_le_of_lt (kappa_le _) (by decide))
     (fun v F _ hv => by rw [← hv 24 (by decide)]; rfl) ?_
   intro v ⟨⟨⟨h4, h24⟩, h25⟩, hc⟩
-  rw [weq_eq, weq_eq, and01, cond01] at hc
-  obtain ⟨⟨⟨⟨⟨pa, h22, hk1, hk2, h7⟩, h10, hfit⟩, h23, hmag, htier⟩, h5, h6⟩, hpm, hvr1, hvr2⟩ := h4
-  have pa' := pa
-  obtain ⟨_, _, _, h4l, _⟩ := pa'
-  have hkk : v 24 = k := hc.1.trans h22
+  obtain ⟨hkk,probe⟩ := Probe.of_rank_guard h4 h24 h25 hc
+  obtain ⟨⟨⟨⟨⟨pa, h22, hk1, hk2, _⟩, _, _⟩, _, _, _⟩, h5, h6⟩, _⟩ := h4
   refine ⟨PA_set _ (by decide) pa, by rw [setv_ne _ _ (by decide)]; exact h22, hk1, hk2, .inr ?_⟩
   refine ⟨by rw [setv_same, hkk]; exact hk1, by rw [setv_same, hkk]; exact hk2, ?_, ?_, ?_⟩
   · rw [setv_same, hkk]
-    refine ⟨hfit, hmag, htier, hpm, hvr1, hvr2, ?_, ?_⟩
-    · rw [← h24, hkk]
-    · rw [← h4l, hc.2, h25, ← h24, hkk]
+    exact probe
   · rw [setv_same, hkk, setv_ne _ _ (by decide)]; exact h5
   · rw [setv_same, hkk, setv_ne _ _ (by decide)]; exact h6
 
@@ -1069,9 +1106,7 @@ theorem probe_loop (hR : Rejects R) :
     (cond_st hR.halt (fun v => wz (v 7) &&& wz (wgt (v 22) 6))
       (fun v F _ hv => by rw [← hv 7 (by decide), ← hv 22 (by decide)]; rfl))
     (st_split (fun v => v 22) fun k => hoare_weaken
-      (fun s hs => st_weaken (fun v ⟨⟨⟨pa, h4, _, _⟩, hc⟩, e⟩ => by
-        rw [wz_eq, wz_wgt, and01, cond01] at hc
-        exact ⟨pa, e, e ▸ h4, e ▸ hc.2, hc.1⟩) s hs)
+      (fun s hs => st_weaken (fun _ ⟨⟨⟨pa, h4, _, _⟩, hc⟩, e⟩ => E0.of_loop_guard pa h4 e hc) s hs)
       (fun _ h => h) (fun _ h => h) (probe_body hR k))
 
 /-- A rank was found, with its header read. -/
@@ -1103,6 +1138,18 @@ theorem HK_set {cd : Bytes} {k : Nat} {v : Nat → Nat} (x : Nat) {i : Nat}
 
 theorem and_mask32 (x : Nat) : x &&& pkfMask32 = x % 2 ^ 32 := Nat.and_two_pow_sub_one_eq_mod x 32
 
+
+theorem checked_fresh_bound {cd : Bytes} {k : Nat} {v : Nat → Nat}
+    (pa : PA cd v) (rank : v 7 = k) (mode : v 5 = pkfPm cd k) (rings : v 6 = pkfVr cd k)
+    (lo : 4 ≤ k) (hi : k ≤ 6) (probe : Probe cd k) (off : v 10 = pkfHdr cd k)
+    (nonce : (pkfHw cd k >>> 192) % 256 < 64) (epoch : (pkfHw cd k >>> 160) % 2^32 = 0)
+    (h9 : v 9 = (pkfHw cd k >>> 192) % 256) (h8 : v 8 = bFreshOf cd k)
+    (h24 : v 24 = pkfExpectedBFreshMax (pkfVr cd k))
+    (hc : wz (v 8) ||| wgt (v 8) (v 24) = 0) : HF cd k ∧ HK cd k v := by
+  obtain ⟨p1,p2,p3,_,p68,pl,pbl,p4n,p36n⟩ := pa
+  rw [wz_eq, wgt_eq, or01, ite01_eq_zero, h8, h24] at hc
+  exact ⟨⟨lo,hi,probe,p4n,p36n,p68,pl,pbl,nonce,epoch,by omega,by omega⟩,
+    p1,p2,p3,mode,rings,rank,off,h24,h8,h9⟩
 
 theorem head_live (hR : Rejects R) (hrank : 0 < rank) :
     EvmHoare pikkuFoldVerifierProg.fns ctx rank hidden (St w fun _ => True)
@@ -1174,10 +1221,7 @@ theorem head_live (hR : Rejects R) (hrank : 0 < rank) :
       exact ⟨h1, h2, h3, h4, c2, d1, by omega⟩)) ?_
   refine hoare_cons (guard_st (Q := PA ctx.calldata) hR (fun v => wz (v 1) ||| wz (v 2))
     (fun v F _ hv => by rw [← hv 1 (by decide), ← hv 2 (by decide)]; rfl)
-    (fun v ⟨h1, h2, h3, h4, d0, d1, d2⟩ hc => by
-      rw [wz_eq, wz_eq, or01, ite01_eq_zero] at hc
-      exact ⟨h1, h2, h3, h4, d0, d1, d2, fun e => hc (.inl (h1.trans e)),
-        fun e => hc (.inr (h2.trans e))⟩)) ?_
+    (fun _ args hc => PA.of_sentinels args hc)) ?_
   -- The rank probe.
   refine hoare_cons (set_st (Q := fun v => PA ctx.calldata v ∧ v 7 = 0) hR.halt (by decide)
     (fun _ => 0) (fun _ _ => by decide) (fun _ _ _ _ => rfl)
@@ -1276,11 +1320,8 @@ theorem head_live (hR : Rejects R) (hrank : 0 < rank) :
   refine hoare_cons (guard_st (Q := fun v => HF ctx.calldata k ∧ HK ctx.calldata k v) hR
     (fun v => wz (v 8) ||| wgt (v 8) (v 24))
     (fun v F _ hv => by rw [← hv 8 (by decide), ← hv 24 (by decide)]; rfl)
-    (fun v ⟨⟨⟨p1, p2, p3, p4, p68, pl, pbl, p4n, p36n⟩, h7, h5, h6, hk1, hk2, hp, h10, h23⟩,
-        hr, he, h9, h8, h24⟩ hc => by
-      rw [wz_eq, wgt_eq, or01, ite01_eq_zero, h8, h24] at hc
-      exact ⟨⟨hk1, hk2, hp, p4n, p36n, p68, pl, pbl, hr, he, by omega, by omega⟩,
-        p1, p2, p3, h5, h6, h7, h10, h24, h8, h9⟩)) ?_
+    (fun _ ⟨⟨pa,h7,h5,h6,hk1,hk2,hp,h10,_⟩,hr,he,h9,h8,h24⟩ hc =>
+      checked_fresh_bound pa h7 h5 h6 hk1 hk2 hp h10 hr he h9 h8 h24 hc)) ?_
   -- The verifying key and `cm_fresh` digests: memory above `0x600`, variables 25, 26, 36, 42-44.
   have frK : Framed fun v => HF ctx.calldata k ∧ HK ctx.calldata k v := fun v v' ⟨hf, hk⟩ e =>
     ⟨hf, by
@@ -1427,8 +1468,7 @@ theorem pkf_true_header {code : ByteArray} (hComp : pikkuFoldVerifierProg.compil
     Accepts (∃ k, HeaderOk ctx.calldata k) (Frame.run ⟨0, ctx, s⟩) := by
   refine Tactics.hoare_to_jaune_run hComp hCode (P := St s.world fun _ => True) ?_
     (fun _ _ => fun ⟨b, hb, _⟩ => absurd hb (List.not_mem_nil)) (main_spec hsel) s hEmpty
-    ⟨fun i => val (mb s.machine.memory) (32 * i), trivial, mb s.machine.memory, fun _ _ => rfl,
-      rfl, rfl, by rw [hEmpty]; rfl⟩
+    (st_entry s hEmpty)
   intro e₁ e₂ ho h
   match e₁, e₂, ho with
   | .ok (.finished _ _), .ok (.finished _ _), ⟨ho, _⟩ => exact fun ht => h (ho ▸ ht)

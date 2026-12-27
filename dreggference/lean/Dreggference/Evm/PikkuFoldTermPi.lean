@@ -113,13 +113,9 @@ theorem pi_step (e : Env) (hr : 4 < e.rank) (ht : t < 6) (q : reg base 22 = t)
   exact z.move (other _ _ (by decide)) (other _ _ (by decide))
 
 
-theorem pi_run (e : Env) (hr : 4 < e.rank) (ht : t < 6) (q : reg F 22 = t)
-    (v0 : PiWords v F) (w0 : LamWords w F) :
-    From e F (fun G => reg G 23 = 17 ∧ PiState F v w t 17 G) (seqList piOps) := by
-  unfold piOps
-  refine hoare_cons (putWord e (F := F) (by decide : 474 < 2300) (constPush 0 (by decide))) ?_
-  refine hoare_cons (putWord e (by decide : 475 < 2300) (constPush 0 (by decide))) ?_
-  refine hoare_cons (assignP e 23 (by decide) (constPush 0 (by decide))) ?_
+theorem pi_clear (F : Mem) :
+    let G := put (put (put F 474 0) 475 0) 23 0
+    PiKeep F G ∧ reg G 474 = 0 ∧ reg G 475 = 0 := by
   let G := put (put (put F 474 0) 475 0) 23 0
   have k : PiKeep F G := fun i _ a b c =>
     (other _ _ a).trans ((other _ _ c).trans (other _ _ b))
@@ -127,9 +123,22 @@ theorem pi_run (e : Env) (hr : 4 < e.rank) (ht : t < 6) (q : reg F 22 = t)
     ((other _ _ (by decide : 474 ≠ 475)).trans (same _ _ (by decide)))
   have b : reg G 475 = 0 :=
     (other _ _ (by decide : 475 ≠ 23)).trans (same _ _ (by decide))
-  have init : PiState F v w t 0 G := ⟨k,zero_pair a b⟩
+  exact ⟨k,a,b⟩
+
+theorem pi_start (F : Mem) (v : Nat → Vec) (w : Vec) (t : Nat) :
+    PiState F v w t 0 (put (put (put F 474 0) 475 0) 23 0) := by
+  obtain ⟨k,a,b⟩ := pi_clear F
+  exact ⟨k,zero_pair a b⟩
+
+theorem pi_run (e : Env) (hr : 4 < e.rank) (ht : t < 6) (q : reg F 22 = t)
+    (v0 : PiWords v F) (w0 : LamWords w F) :
+    From e F (fun G => reg G 23 = 17 ∧ PiState F v w t 17 G) (seqList piOps) := by
+  unfold piOps
+  refine hoare_cons (putWord e (F := F) (by decide : 474 < 2300) (constPush 0 (by decide))) ?_
+  refine hoare_cons (putWord e (by decide : 475 < 2300) (constPush 0 (by decide))) ?_
+  refine hoare_cons (assignP e 23 (by decide) (constPush 0 (by decide))) ?_
   exact counted (PiState F v w t) 23 17 (by decide) (by decide)
-    (fun _ l _ ix u => pi_step e hr ht q v0 w0 l ix u) (same _ _ (by decide)) init
+    (fun _ l _ ix u => pi_step e hr ht q v0 w0 l ix u) (same _ _ (by decide)) (pi_start F v w t)
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 

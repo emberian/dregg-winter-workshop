@@ -112,6 +112,14 @@ theorem sign_run (e : Env) (h : Stage s t a i F) (hi : i < 80) :
     rw [reg_store _ _ (by unfold addr memChalItems; omega),hc.index,wadd_small (by omega)]
   rw [eq]; rfl
 
+theorem Stage.signed_table (h : Stage s t a 80 F) :
+    TableAndItems F (signed s t a) := by
+  refine ⟨h.roots,?_⟩
+  intro j hj
+  change val F (addr j) = _
+  rw [h.items j hj,ite_eq_left hj,signed,tab_get _ _ _ hj]
+  rfl
+
 theorem sign_loop (e : Env) (s t : Nat) : Exec e (Signing s t) (Complete s t) signLoop := by
   refine loop (fun f => wlt (reg f 28) 80) (fun _ _ => rfl) ?_ ?_
   · apply C80.start
@@ -124,11 +132,7 @@ theorem sign_loop (e : Env) (s t : Nat) : Exec e (Signing s t) (Complete s t) si
     rw [wlt_eq,ite01_eq_zero,h.index] at hc
     have eq : i = 80 := by omega
     subst i
-    refine ⟨signed s t a,finish_path _ _ (a,n) p,h.roots,?_⟩
-    intro j hj
-    change val f (addr j) = _
-    rw [h.items j hj,ite_eq_left hj,signed,tab_get _ _ _ hj]
-    rfl
+    exact ⟨signed s t a,finish_path _ _ (a,n) p,h.signed_table⟩
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.C80
 

@@ -51,13 +51,8 @@ theorem term_step (e : Env) (hr : 16 < e.rank) (p : TraceRows ps u w g seed base
     (ys := (addCodePair 19 19).tail ++ [bump22])
     (eval_term e hr ht ix (p.move s.1)) (finish_step e (by omega) ht v s)
 
-theorem six_terms_run (e : Env) (hr : 16 < e.rank) (p : TraceRows ps u w g seed F) :
-    From e F (TermState F (traceTerm ps u w g seed) 6) traceEnd := by
-  rw [end_code]
-  unfold termOps
-  refine hoare_cons (assignP e 19 (by decide) (F := F) (constPush 0 (by decide))) ?_
-  refine hoare_cons (assignP e 20 (by decide) (constPush 0 (by decide))) ?_
-  refine hoare_cons (assignP e 22 (by decide) (constPush 0 (by decide))) ?_
+theorem terms_start (F : Mem) (v : Nat → Vec) :
+    TermState F v 0 (put (put (put F 19 0) 20 0) 22 0) := by
   let B := put (put (put F 19 0) 20 0) 22 0
   have k : FinalKeep F B := by
     intro i h
@@ -67,10 +62,18 @@ theorem six_terms_run (e : Env) (hr : 16 < e.rank) (p : TraceRows ps u w g seed 
     ((other _ _ (by decide : 19 ≠ 20)).trans (same _ _ (by decide)))
   have h : reg B 20 = 0 :=
     (other _ _ (by decide : 20 ≠ 22)).trans (same _ _ (by decide))
-  have init : TermState F (traceTerm ps u w g seed) 0 B := ⟨k,zero_pair l h⟩
+  exact ⟨k,zero_pair l h⟩
+
+theorem six_terms_run (e : Env) (hr : 16 < e.rank) (p : TraceRows ps u w g seed F) :
+    From e F (TermState F (traceTerm ps u w g seed) 6) traceEnd := by
+  rw [end_code]
+  unfold termOps
+  refine hoare_cons (assignP e 19 (by decide) (F := F) (constPush 0 (by decide))) ?_
+  refine hoare_cons (assignP e 20 (by decide) (constPush 0 (by decide))) ?_
+  refine hoare_cons (assignP e 22 (by decide) (constPush 0 (by decide))) ?_
   exact hoare_weaken (fun _ z => z) (imply fun _ z => z.2) (fun _ z => z)
     (counted (TermState F (traceTerm ps u w g seed)) 22 6 (by decide) (by decide)
-      (fun _ t _ ix s => term_step e hr p t ix s) (same _ _ (by decide)) init)
+      (fun _ t _ ix s => term_step e hr p t ix s) (same _ _ (by decide)) (terms_start F _))
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 

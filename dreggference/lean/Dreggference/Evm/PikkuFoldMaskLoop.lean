@@ -50,6 +50,11 @@ theorem MaskState.bump (p : MaskState base h seed n F) (x : Nat) :
   rw [other _ _ (by unfold piBase;omega),other _ _ (by unfold piBase;omega)]
   exact p.ones e _ hi
 
+theorem MaskState.after_hash (p : MaskState base h seed n F) (hn : n < maskCount h)
+    (k : ∀ i, (i < 48 ∨ 50 ≤ i) → i ≠ maskBase h+n → reg G i = reg F i) :
+    MaskFrame base h G :=
+  fun i a b c d => (k i b (by omega)).trans (p.kept i a b c d)
+
 theorem mask_finish_step (e : Env) (hn : n < maskCount h) (p : MaskState base h seed n F)
     (idx : reg F 22 = n)
     (hash : reg G (maskBase h+n) = digest (maskMsg h seed n))
@@ -58,8 +63,7 @@ theorem mask_finish_step (e : Env) (hn : n < maskCount h) (p : MaskState base h 
       (seqList (maskSeedOps h ++ [bump22])) := by
   have lim := mask_bounds h
   have q := (k 22 (.inl (by decide)) (by omega)).trans idx
-  have f : MaskFrame base h G :=
-    fun i a b c d => (k i b (by omega)).trans (p.kept i a b c d)
+  have f := p.after_hash hn k
   have dg : Digests h seed (n+1) G := by
     intro i hi
     by_cases eq : i = n

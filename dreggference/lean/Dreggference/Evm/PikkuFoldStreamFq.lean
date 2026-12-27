@@ -54,16 +54,21 @@ private def Probe (s : FsTranscript) (i : Nat) (F G : Mem) :=
 def maskOp := setVar 47 (eAnd (getVar 47) (pushNat pkfQ49Mask))
 def successOp := whenDo (eLt (getVar 47) (pushNat pkfQ49)) (setVar 35 (pushNat 0))
 
+theorem got_after_test (k : FrameFq F G) (u : At s (j+1) G)
+    (r : reg G 47 = fqCandidate s j) (hit : Hit (fqCandidate s) pkfQ49 i j) :
+    Got s i F (put G 35 0) := by
+  refine ⟨k.tmp _ (by decide),j+1,?_,u.move (sameState_put _ _ _ (by decide))⟩
+  rw [other _ _ (by decide),r]
+  exact fq_hit hit
+
 private theorem check_fq (e : Env) :
     Exec e (Probe s i F) (Poll s i F) successOp := by
   refine branch (fun g => wlt (reg g 47) pkfQ49) (fun _ _ => rfl) ?_ ?_
   · apply C80.start
     intro g ⟨⟨_,k,j,q,u,r⟩,h⟩
     rw [wlt_eq,ite01_ne_zero,r] at h
-    have hit := fq_hit (s := s) (i := i) (j := j) ⟨q.1,q.2,h⟩
-    refine doneWith (assign e g (by decide) 0 rfl) ?_
-    refine .inr ⟨same _ _ (by decide),k.tmp _ (by decide),j+1,?_,u.move (sameState_put _ _ _ (by decide))⟩
-    rw [other _ _ (by decide),r]; exact hit
+    exact doneWith (assign e g (by decide) 0 rfl)
+      (.inr ⟨same _ _ (by decide),got_after_test k u r ⟨q.1,q.2,h⟩⟩)
   · intro g p h
     obtain ⟨flag,k,j,q,u,r⟩ := p
     rw [wlt_eq,ite01_eq_zero,r] at h

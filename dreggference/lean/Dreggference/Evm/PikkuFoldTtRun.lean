@@ -35,6 +35,22 @@ theorem mask_first_frame (k : MaskFrame F false G) :
   exact k _ (by omega) (by omega)
     (by change i < 604 ∨ 604+17 ≤ i;omega) (.inr (by unfold piBase;omega))
 
+theorem after_masks {H J : Mem} (first : MaskFrame F false G)
+    (h : TtKeep G H) (p : PiWords (piValue seed ps) H) (r : MaskState H true seed 32 J) :
+    TtResult F ps seed J := by
+  have k := mask_first_frame first
+  refine ⟨?_,?_,r.rows⟩
+  · intro i hi
+    have a := hi
+    unfold TtSaved at a
+    exact (r.kept i (by omega) (by omega)
+      (by change i < 622 ∨ 622+32 ≤ i;omega) (.inl rfl)).trans
+      ((h i (by unfold TtKey;omega)).trans (k _ hi))
+  · intro i hi
+    have keep (j : Nat) (l : 538 ≤ j ∧ j < 572) : reg J j = reg H j :=
+      r.kept j (by omega) (by omega) (.inl (by change j < 622;omega)) (.inl rfl)
+    exact ⟨(p _ hi).1,(p _ hi).2.move (keep _ (by unfold piBase;omega)) (keep _ (by unfold piBase;omega))⟩
+
 theorem tt_run (e : Env) (hr : 5 < e.rank) (sz : ps.size ≤ 20) (pts : PointWords ps F)
     (cnt : reg F 6 = ps.size) (s : reg F 16 = seed) :
     From e F (TtResult F ps seed) (seqList ttOps) := by
@@ -55,17 +71,7 @@ theorem tt_run (e : Env) (hr : 5 < e.rank) (sz : ps.size ≤ 20) (pts : PointWor
   have hs := (h 16 (.inl (by decide))).trans gs
   refine hoare_weaken (fun _ z => z) (imply ?_) (fun _ z => z) (mask_loop e true hs)
   rintro J ⟨_,r⟩
-  refine ⟨?_,?_,r.rows⟩
-  · intro i hi
-    have a := hi
-    unfold TtSaved at a
-    exact (r.kept i (by omega) (by omega)
-      (by change i < 622 ∨ 622+32 ≤ i;omega) (.inl rfl)).trans
-      ((h i (by unfold TtKey;omega)).trans (k _ hi))
-  · intro i hi
-    have keep (j : Nat) (l : 538 ≤ j ∧ j < 572) : reg J j = reg H j :=
-      r.kept j (by omega) (by omega) (.inl (by change j < 622;omega)) (.inl rfl)
-    exact ⟨(p _ hi).1,(p _ hi).2.move (keep _ (by unfold piBase;omega)) (keep _ (by unfold piBase;omega))⟩
+  exact after_masks g.kept h p r
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 

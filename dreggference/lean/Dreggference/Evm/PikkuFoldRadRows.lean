@@ -89,20 +89,23 @@ theorem rad_row (e : Env) (ht : t < 6) (hw : Small w)
   intro i hi
   rw [other _ _ (by unfold hSlot;omega),u.rows i hi,ite_eq_left hi,ite_eq_right (by omega)]
 
+theorem rows_start (w : Vec) (t seed : Nat) (p : Cleared F hSlot G) :
+    RowState F w t seed 0 (put G 23 0) := by
+  have k : RadKeep F G := fun i _ _ l => p.1 i l
+  refine ⟨k.scratch _ (by decide),?_⟩
+  intro i hi
+  rw [other _ _ (by unfold hSlot;omega),p.2 _ (by omega) (by omega),ite_eq_right (by omega)]
+  change 0 = swarPack4 0 0 0 0
+  decide +kernel
+
 theorem rad_rows (e : Env) (ht : t < 6) (hw : Small w) (p : RadInputs w t seed F) :
     From e F (fun g => reg g 23 = 32 ∧ RowState F w t seed 32 g) (seqList radRows) := by
   unfold radRows
   refine hoare_cons (clear64 e F hSlot (by decide)) ?_
   apply C80.start
-  rintro G ⟨frame,z⟩
+  intro G cleared
   refine hoare_cons (assignP e 23 (by decide) (F := G) (constPush 0 (by decide))) ?_
-  have k : RadKeep F G := fun i _ _ l => frame i l
-  have init : RowState F w t seed 0 (put G 23 0) := by
-    refine ⟨k.scratch _ (by decide),?_⟩
-    intro i hi
-    rw [other _ _ (by unfold hSlot;omega),z _ (by omega) (by omega),ite_eq_right (by omega)]
-    change 0 = swarPack4 0 0 0 0
-    decide +kernel
+  have init := rows_start w t seed cleared
   exact counted (RowState F w t seed) 23 32 (by decide) (by decide)
     (fun _ l _ q a => rad_row e ht hw p l q a) (same _ _ (by decide)) init
 

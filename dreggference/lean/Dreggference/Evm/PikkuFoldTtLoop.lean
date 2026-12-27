@@ -78,12 +78,30 @@ theorem core_count (cd : Bytes) (F : Mem) :
     prun cd (eDiv (eAdd (getVar 6) (pushNat 3)) (pushNat 4)) (F,[]) =
       some (F,[wadd (reg F 6) 3 / 4]) := by rfl
 
+theorem core_start (sz : ps.size ≤ 20) (ones : PiOnes 17 F) :
+    let B := put (put F 22 0) 23 ((ps.size+3)/4)
+    reg B 22 = 0 ∧ TtState F ps seed 0 B := by
+  let N := (ps.size+3)/4
+  have small : N ≤ 5 := by unfold N;omega
+  let B := put (put F 22 0) 23 N
+  have keep (i : Nat) (h : i ≠ 22) (l : i ≠ 23) : reg B i = reg F i :=
+    (other _ _ l).trans (other _ _ h)
+  refine ⟨(other _ _ (by decide : 22 ≠ 23)).trans (same _ _ (by decide)),
+    fun i h => keep _ (by unfold TtKey at h;omega) (by unfold TtKey at h;omega),
+    same _ _ (by omega),?_⟩
+  intro j hj
+  have z : AtK F (piBase+2*j) Reference.one := by
+    rw [AtK,(ones _ hj).1,(ones _ hj).2]
+    decide +kernel
+  exact ⟨groupPi_small _ _ _ _,z.move
+    (keep _ (by unfold piBase;omega) (by unfold piBase;omega))
+    (keep _ (by unfold piBase;omega) (by unfold piBase;omega))⟩
+
 theorem core_run (e : Env) (hr : 5 < e.rank) (sz : ps.size ≤ 20)
     (pts : PointWords ps F) (dig : Digests false seed 17 F) (cnt : reg F 6 = ps.size)
     (ones : PiOnes 17 F) :
     From e F (fun G => TtKeep F G ∧ PiWords (piValue seed ps) G) (seqList coreOps) := by
   let N := (ps.size+3)/4
-  have small : N ≤ 5 := by unfold N;omega
   let A := put F 22 0
   let B := put A 23 N
   have r := core_count e.ctx.calldata A
@@ -92,19 +110,8 @@ theorem core_run (e : Env) (hr : 5 < e.rank) (sz : ps.size ≤ 20)
   unfold coreOps
   refine hoare_cons (assignP e 22 (by decide) (F := F) (constPush 0 (by decide))) ?_
   refine hoare_cons (assign e A (by decide) N r) ?_
-  have keep (i : Nat) (h : i ≠ 22) (l : i ≠ 23) : reg B i = reg F i :=
-    (other _ _ l).trans (other _ _ h)
-  have init : Counter (TtState F ps seed) 22 N B := by
-    refine ⟨0,Nat.zero_le _,(other _ _ (by decide : 22 ≠ 23)).trans (same _ _ (by decide)),
-      fun i h => keep _ (by unfold TtKey at h;omega) (by unfold TtKey at h;omega),
-      same _ _ (by omega),?_⟩
-    intro j hj
-    have z : AtK F (piBase+2*j) Reference.one := by
-      rw [AtK,(ones _ hj).1,(ones _ hj).2]
-      decide +kernel
-    exact ⟨groupPi_small _ _ _ _,z.move
-      (keep _ (by unfold piBase;omega) (by unfold piBase;omega))
-      (keep _ (by unfold piBase;omega) (by unfold piBase;omega))⟩
+  obtain ⟨idx,t⟩ := core_start (seed := seed) sz ones
+  have init : Counter (TtState F ps seed) 22 N B := ⟨0,Nat.zero_le _,idx,t⟩
   refine enter init (loop (fun G => wlt (reg G 22) (reg G 23)) (fun _ _ => rfl) ?_ ?_)
   · apply C80.start
     rintro G ⟨⟨s,_,q,t⟩,h⟩

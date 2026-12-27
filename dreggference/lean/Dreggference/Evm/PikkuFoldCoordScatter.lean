@@ -101,17 +101,21 @@ theorem scatter_step (e : Env) (sc : ScaleOK 16 base)
 def scatterLoop (d : Bool) :=
   whileDo (eLt (getVar 29) (pushNat 16)) (seqList (scatterOps d))
 
+theorem scatter_start (p : CoordFill d a r 0 F) :
+    reg (put F 29 0) 29 = 0 ∧ Scattering F d a r 0 (put F 29 0) :=
+  ⟨same _ _ (by decide),fun _ l => other _ _ (by omega),
+    p.move (fun _ l _ => other _ _ (by have := addrBound d;omega))⟩
+
 theorem scatter_run (e : Env) (sc : ScaleOK 16 F)
     (rows : DftRows d (ringColumn a r) 4 F) (hr : r < 16) (idx : reg F 28 = r)
     (p : CoordFill d a r 0 F) :
     From e F (fun g => ScatterFrame F d g ∧ CoordFill d a (r+1) 0 g)
       (seqList [setVar 29 (pushNat 0),scatterLoop d]) := by
   refine hoare_cons (assign e F (by decide) 0 (expr := pushNat 0) rfl) ?_
-  have init : Scattering F d a r 0 (put F 29 0) :=
-    ⟨fun _ l => other _ _ (by omega),p.move (fun _ l _ => other _ _ (by have := addrBound d;omega))⟩
+  obtain ⟨ptr,init⟩ := scatter_start p
   refine hoare_weaken (fun _ z => z) (imply ?_) (fun _ z => z)
     (counted (Scattering F d a r) 29 16 (by decide) (by decide)
-      (fun _ hm _ => scatter_step e sc rows hr idx hm) (same _ _ (by decide)) init)
+      (fun _ hm _ => scatter_step e sc rows hr idx hm) ptr init)
   rintro G ⟨_,q,t⟩
   refine ⟨q,?_⟩
   intro u hu v hv

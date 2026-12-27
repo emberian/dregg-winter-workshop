@@ -90,10 +90,14 @@ def Loaded (s : FsTranscript) (b o : Nat) (F : Mem) :=
 def At (s : FsTranscript) (i : Nat) (F : Mem) :=
   ∃ b o, i = 4*b+o ∧ o < 4 ∧ ((o = 0 ∧ Empty s b F) ∨ Loaded s b o F)
 
-theorem at_zero (F : Mem) (s : FsTranscript) (h : FsTranscript.read F = s)
-    (c : s.counter = 0) (u : s.used = 32) : At s 0 F := by
+theorem empty_after_absorb (F : Mem) (s : FsTranscript) (h : FsTranscript.read F = s)
+    (c : s.counter = 0) (u : s.used = 32) : Empty s 0 F := by
   subst s
-  exact ⟨0,0,rfl,by decide,.inl ⟨rfl,⟨rfl,rfl⟩,c,u⟩⟩
+  exact ⟨⟨rfl,rfl⟩,c,u⟩
+
+theorem at_zero (F : Mem) (s : FsTranscript) (h : FsTranscript.read F = s)
+    (c : s.counter = 0) (u : s.used = 32) : At s 0 F :=
+  ⟨0,0,rfl,by decide,.inl ⟨rfl,empty_after_absorb F s h c u⟩⟩
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 

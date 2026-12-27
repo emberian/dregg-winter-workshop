@@ -95,20 +95,26 @@ theorem reduce_rad (e : Env) (hr : 3 < e.rank) (hw : Small w)
       · rw [ite_eq_left h,ite_eq_left (by omega)]
       · rw [ite_eq_right h,ite_eq_right (by omega)]
 
+theorem reducing_start (p : RowState base w t seed 32 F) :
+    Reducing base w t seed 0 (put F 23 0) := by
+  refine ⟨fun i _ s k d => p.1.scratch 0 (by decide : 23 ≤ 23 ∧ 23 < 28) i s k d,?_⟩
+  intro i hi
+  rw [other _ _ (by unfold hSlot;omega),p.2 i hi,ite_eq_right (by omega),ite_eq_right (by omega)]
+
+theorem Reducing.finished (p : Reducing base w t seed 64 F) :
+    RadFrame base F ∧ Back (radVector w t seed) F :=
+  ⟨p.1,fun i hi => (p.2 _ hi).trans (ite_eq_left hi)⟩
+
 theorem rad_normalize (e : Env) (hr : 3 < e.rank) (hw : Small w)
     (p : RowState base w t seed 32 F) :
     From e F (fun G => RadFrame base G ∧ Back (radVector w t seed) G) (seqList radReduceOps) := by
   unfold radReduceOps
   refine hoare_cons (assignP e 23 (by decide) (F := F) (constPush 0 (by decide))) ?_
-  have init : Reducing base w t seed 0 (put F 23 0) := by
-    refine ⟨fun i _ s k d => p.1.scratch 0 (by decide : 23 ≤ 23 ∧ 23 < 28) i s k d,?_⟩
-    intro i hi
-    rw [other _ _ (by unfold hSlot;omega),p.2 i hi,ite_eq_right (by omega),ite_eq_right (by omega)]
+  have init := reducing_start p
   refine hoare_weaken (fun _ z => z) (imply ?_) (fun _ z => z)
     (counted (Reducing base w t seed) 23 64 (by decide) (by decide)
       (fun _ l _ q a => reduce_rad e hr hw l q a) (same _ _ (by decide)) init)
-  rintro G ⟨_,k,l⟩
-  exact ⟨k,fun i hi => (l _ hi).trans (ite_eq_left hi)⟩
+  exact fun _ h => Reducing.finished h.2
 
 theorem rad_run (e : Env) (hr : 3 < e.rank) (ht : t < 6) (hw : Small w)
     (p : RadInputs w t seed F) :

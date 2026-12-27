@@ -54,7 +54,7 @@ theorem setup_run (e : Env) (r : Round s t k a n F) (hk : k < 80) :
   refine doneWith (assign e C (by decide) 0 rfl) ?_
   exact .inl ⟨(f.write (i := 31) 1 (by decide)).write 0 (by decide),
     (other _ _ (by decide)).trans (same _ _ (by decide)),n,
-    ⟨Nat.le_refl _,fun _ h l => False.elim (Nat.not_lt_of_ge h l)⟩,c.write _ (by decide)⟩
+    Prior.begin_draw _ _ _ _,c.write _ (by decide)⟩
 
 theorem perm_run (e : Env) (s t : Nat) : Exec e (Outer s t) (Chosen s t) permLoop := by
   refine loop (fun f => wlt (reg f 28) 80) (fun _ _ => rfl) ?_ ?_

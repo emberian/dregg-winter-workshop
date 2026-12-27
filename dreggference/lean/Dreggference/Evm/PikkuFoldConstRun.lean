@@ -120,13 +120,16 @@ def checks (w : Zone) (code : EvmStmt) (input output : Facts) :=
   | some (m,[]) => output.all fun p => m p.1 == some p.2
   | _ => false
 
+theorem tracks_input (w : Zone) {input : Facts} {F : Mem} (hin : Has input F) :
+    Tracks w F (EnvOf input) F := by
+  refine ⟨fun i x h => ?_,fun _ _ => rfl⟩
+  obtain ⟨a,b,eq,_⟩ := List.lookup_eq_some_iff.mp h
+  exact hin (i,x) (by rw [eq]; simp)
+
 theorem checked (e : Env) (code : EvmStmt) (input output : Facts)
     (ok : checks w code input output = true) (F : Mem) (hin : Has input F) :
     From e F (fun G => Kept w F G ∧ Has output G) code := by
-  have p : Tracks w F (EnvOf input) F := by
-    refine ⟨fun i x h => ?_,fun _ _ => rfl⟩
-    obtain ⟨a,b,eq,_⟩ := List.lookup_eq_some_iff.mp h
-    exact hin (i,x) (by rw [eq]; simp)
+  have p := tracks_input w hin
   unfold checks at ok
   cases r : runC w code (EnvOf input,[]) with
   | none => simp [r] at ok

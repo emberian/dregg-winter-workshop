@@ -409,6 +409,12 @@ private theorem limit_eq (cd : Bytes) (k : Nat) :
   rw [wmul_small (Nat.lt_of_le_of_lt hs (by decide)),
     wmul_small (Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 544 hs) (by decide)), Nat.mul_assoc]
 
+theorem RangeOk.of_jl_guard {v : Nat → Nat} (sec : Sections cd k v)
+    (sum : v 22 = jlBlocks cd k 68)
+    (ok : wgt (v 22) (wmul 544 (wmul (v 8) (v 8))) = 0) : RangeOk cd k := by
+  rw [wgt_eq,ite01_eq_zero,sum,sec.1.1.2.2.2.2.2.2.2.2.1,limit_eq] at ok
+  exact ⟨sec.2.1,Nat.le_of_not_lt ok⟩
+
 /-- The postcondition includes every section offset consumed by the transcript. -/
 theorem range_spec (hR : Rejects R) (hr : 11 < rank) (head : HeaderOk ctx.calldata k) :
     Hoare ctx rank hidden (St w (Inputs ctx.calldata k))
@@ -465,8 +471,7 @@ theorem range_spec (hR : Rejects R) (hr : 11 < rank) (head : HeaderOk ctx.callda
   refine guard_st hR (fun v => wgt (v 22) (wmul 544 (wmul (v 8) (v 8))))
     (fun v F _ hv => by rw [← hv 22 (by decide), ← hv 8 (by decide)]; rfl) ?_
   intro v ⟨sec,_,h22⟩ hc
-  rw [wgt_eq,ite01_eq_zero,h22,sec.1.1.2.2.2.2.2.2.2.2.1,limit_eq] at hc
-  exact ⟨sec,sec.2.1,Nat.le_of_not_lt hc⟩
+  exact ⟨sec,RangeOk.of_jl_guard sec h22 hc⟩
 
 /-! ### Connecting the two loops to both public entry points -/
 
@@ -487,6 +492,18 @@ private theorem remember {P Q : Frame.State → Prop} {stmt : EvmStmt}
   | cont u => rw [e] at spec; exact ⟨spec,t,ht,e⟩
   | halt o => rw [e] at spec; exact spec
 
+/-- Successful fall-through of the receipt head fixes both the rank and the
+    register file for the first commitment. The witness describes this very frame. -/
+theorem head_continued {s t : Frame.State} (entry : St w (fun _ => True) s)
+    (run : evalStmt pikkuFoldVerifierProg.fns ctx pikkuFoldVerifierProg.fns.size
+      (seqList pkfReceiptHead) 0 s = .cont t) :
+    ∃ j v, HeaderOk ctx.calldata j ∧ Inputs ctx.calldata j v ∧ Rel w v t := by
+  have p := head_live (ctx := ctx) (hidden := 0) (rank := pikkuFoldVerifierProg.fns.size)
+    (rejects_accepts False) (by decide) s entry
+  rw [run] at p
+  obtain ⟨v,⟨j,hk,h26,hf,hbind⟩,rel⟩ := p
+  exact ⟨j,v,⟨hf,hbind⟩,⟨hk,h26⟩,rel⟩
+
 /-- A continuation rule at the first transcript instruction. In particular
     the rank witnessed by the head and the rank used by the body agree. -/
 theorem receipt_run_reachable {code : ByteArray} (hComp : pikkuFoldVerifierProg.compile = .ok code)
@@ -501,20 +518,27 @@ theorem receipt_run_reachable {code : ByteArray} (hComp : pikkuFoldVerifierProg.
   refine Tactics.hoare_to_jaune_run hComp hCode (P := St s.world fun _ => True) ?_
     (fun _ _ => fun ⟨b, hb, _⟩ => absurd hb List.not_mem_nil)
     (dispatch_spec hsel ?_) s hEmpty
-    ⟨fun i => val (mb s.machine.memory) (32*i), trivial, mb s.machine.memory, fun _ _ => rfl,
-      rfl, rfl, by rw [hEmpty]; rfl⟩
+    (st_entry s hEmpty)
   · intro e₁ e₂ ho h
     match e₁, e₂, ho with
     | .ok (.finished _ _), .ok (.finished _ _), ⟨ho, _⟩ => exact fun ht => h (ho ▸ ht)
     | .ok (.reverted _ _), _, _ => trivial
     | .ok (.halted _ _), _, _ => trivial
     | .error _, _ , _ => trivial
-  · refine hoare_seq (head_live hR (by decide)) ?_
-    intro t ⟨v,⟨j,hk,h26,hf,hbind⟩,hv⟩
-    have hj : HeaderOk ctx.calldata j := ⟨hf,hbind⟩
-    refine hoare_seq (remember (range_spec (w := s.world) hR (by decide) hj)) ?_ t ⟨v,⟨hk,h26⟩,hv⟩
-    intro u ⟨⟨z,⟨sec,r⟩,hu⟩,trace⟩
-    exact suffix j hj r u ⟨⟨z,sec,hu⟩,trace⟩
+  · intro a entry
+    rw [pkfVerifyReceipt,evalStmt]
+    cases run : evalStmt pikkuFoldVerifierProg.fns ctx pikkuFoldVerifierProg.fns.size
+        (seqList pkfReceiptHead) 0 a with
+    | halt o =>
+      have rejected := head_live (ctx := ctx) (hidden := 0) (rank := pikkuFoldVerifierProg.fns.size)
+        hR (by decide) a entry
+      rw [run] at rejected
+      exact rejected
+    | cont t =>
+      obtain ⟨j,v,hj,inputs,hv⟩ := head_continued entry run
+      refine hoare_seq (remember (range_spec (w := s.world) hR (by decide) hj)) ?_ t ⟨v,inputs,hv⟩
+      intro u ⟨⟨z,⟨sec,r⟩,hu⟩,trace⟩
+      exact suffix j hj r u ⟨⟨z,sec,hu⟩,trace⟩
 
 theorem receipt_run_of_suffix {code : ByteArray} (hComp : pikkuFoldVerifierProg.compile = .ok code)
     (hCode : ctx.code = code)

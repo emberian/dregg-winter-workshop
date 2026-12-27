@@ -75,6 +75,12 @@ theorem Preserve.wt (p : Preserve F G) (x : Nat) (hi : i < 6*49) :
   exact ⟨fun _ hj => (reg_store _ _ (by omega)).trans (p.1 _ hj),
     fun _ hq => (val_upd_apart _ _ (word_length _) (.inr (by omega))).trans (p.2 _ hq)⟩
 
+/-- Start the physical weight table at the reset cursor of the transcript.
+    The table bytes have no required initial contents. -/
+theorem bank_start (h : FsTranscript.read F = s) (c : s.counter = 0) (u : s.used = 32) :
+    Bank s 0 #[] 0 F :=
+  ⟨rfl,empty_small,rfl,at_zero _ _ h c u,fun j l => by simp at l⟩
+
 theorem Filled.tmp (p : Filled s n F) (x : Nat) (hi : i < 48) (hn : n ≤ 6*49) :
     Filled s n (put F i x) := by
   obtain ⟨a,j,h⟩ := p
@@ -84,13 +90,13 @@ theorem Filled.tmp (p : Filled s n F) (x : Nat) (hi : i < 48) (hn : n ≤ 6*49) 
   unfold lam at this
   exact (val_upd_apart _ _ (word_length _) (.inr (by omega))).trans (h.saved _ hk)
 
-theorem advance_weight (p : Bank s n a j F) (lt : n < 6*49) (g : Got s j F G) :
-    Filled s (n+1) (store G (wt n) (reg G 47)) := by
+theorem Bank.push (p : Bank s n a j F) (lt : n < 6*49) (g : Got s j F G) :
+    ∃ u, Bank s (n+1) (a.push (reg G 47)) u (store G (wt n) (reg G 47)) := by
   obtain ⟨frame,u,hit,atU⟩ := g
   have valid : reg G 47 < pkfQ49 := (firstBelow_spec hit).2.2.2.1
   have bound := (wt_bounds lt).1
   unfold lam at bound
-  refine ⟨a.push (reg G 47),u,by rw [Array.size_push,p.count],small_push p.small valid,
+  refine ⟨u,by rw [Array.size_push,p.count],small_push p.small valid,
     collect_step p.draws hit,?_,?_⟩
   · obtain ⟨b,o,eq,ho,h⟩ := atU
     refine ⟨b,o,eq,ho,?_⟩
@@ -111,6 +117,10 @@ theorem advance_weight (p : Bank s n a j F) (lt : n < 6*49) (g : Got s j F G) :
     rw [push_other (by have := p.count; omega),store,
       val_upd_apart _ _ (word_length _) (wt_apart (by omega) lt),frame.read _ (by omega)]
     exact p.saved _ (by rw [p.count]; omega)
+
+theorem advance_weight (p : Bank s n a j F) (lt : n < 6*49) (g : Got s j F G) :
+    Filled s (n+1) (store G (wt n) (reg G 47)) :=
+  ⟨_,p.push lt g⟩
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 

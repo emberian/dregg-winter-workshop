@@ -103,6 +103,14 @@ theorem before_trace (e : Env) (hr : 6 < e.rank) (k : Nat) (hh : HeaderOk e.ctx.
 def top (ctx : CallContext) (w : World) : Env :=
   ⟨ctx,w,0,pikkuFoldVerifierProg.fns.size⟩
 
+/-- Read the registers validated by the range checks in the transcript's memory view. -/
+theorem sections_hold {ctx : CallContext} {w : World} (u : Frame.State)
+    (h : St w (Sections ctx.calldata k) u) :
+    Holds (top ctx w) (Sections ctx.calldata k ∘ reg) u := by
+  obtain ⟨v,sec,F,vars,l⟩ := h
+  have b : Base' v F := fun i hi => vars i (by omega)
+  exact ⟨F,sections_reg b sec,l⟩
+
 def TraceTailRefines (ctx : CallContext) (w : World) :=
   ∀ k, HeaderOk ctx.calldata k → RangeOk ctx.calldata k →
     Triple (top ctx w) (Holds (top ctx w) (InputsAtTrace ctx.calldata k))
@@ -117,11 +125,7 @@ theorem rounds_of_trace {ctx : CallContext} {w : World} (p : TraceTailRefines ct
   refine hoare_weaken ?_ (fun _ h => h) (fun _ h => h)
     (chain (xs := beforeTrace) (y := traceTail) (ys := [])
       (before_trace e rank k hh) (p k hh hr))
-  intro u h
-  obtain ⟨⟨v,sec,F,vars,l⟩,_⟩ := h
-  refine ⟨F,?_,l⟩
-  have b : Base' v F := fun i hi => vars i (by omega)
-  exact sections_reg b sec
+  exact fun u h => sections_hold (ctx := ctx) u h.1
 
 end Dreggference.Evm.PikkuFoldSeam.Reference.Stream
 
