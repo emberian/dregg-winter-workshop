@@ -111,6 +111,8 @@ By name, with every declaration through which each enters: [What Solana² assume
 
 ## Building & Verifying
 
+In the shared workshop checkout, follow [Builds](AGENTS.md#builds) to lock files, run remote checks and land changes. For a standalone clone, use the steps below.
+
 Toolchains: **Rust `1.99.1`** ([`rust-toolchain.toml`](rust-toolchain.toml)) and **Lean `v4.37.1`** (`lean-toolchain` across the Lake projects).
 
 1. **Emit generated artifacts** (books, circuits, Lean-emitted sBPF/EVM bytecodes, descriptors, wasm packages — none are tracked in Git; SPIR-V shaders compile at build time via pinned `glslang` `14.3.0`/`16.6.0` and `glslc` `v2026.4`):
