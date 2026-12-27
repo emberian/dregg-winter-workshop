@@ -204,122 +204,6 @@ private theorem layerIn_getElem {Q : Asked} (l : List Dg) (hl : LayerIn Q l) (i 
   | a :: b :: rest, i + 1 =>
     exact layerIn_getElem rest hl.2 i (by simp only [List.length_cons] at hi; omega)
 
-/-- Every `(left, right)` pair hashed while folding one binary tree layer. -/
-def layerQueries : List Dg → List (Dg × Dg)
-  | a :: b :: rest => (a, b) :: layerQueries rest
-  | _ => []
-
-/-- Every `(left, right)` pair hashed while building a depth-`d` binary Merkle tree. -/
-def treeQueries (H : Comp) : Nat → List Dg → List (Dg × Dg)
-  | 0, _ => []
-  | d + 1, l => layerQueries l ++ treeQueries H d (foldLayer H l)
-
-theorem layerIn_mono {Q Q' : Asked} (h : ∀ a b, Q a b → Q' a b) :
-    ∀ (l : List Dg), LayerIn Q l → LayerIn Q' l
-  | [], _ => trivial
-  | [_], _ => trivial
-  | _ :: _ :: rest, ⟨h1, h2⟩ => ⟨h _ _ h1, layerIn_mono h rest h2⟩
-
-theorem treeIn_mono {H : Comp} {Q Q' : Asked} (h : ∀ a b, Q a b → Q' a b) :
-    ∀ (d : Nat) (l : List Dg), TreeIn H Q d l → TreeIn H Q' d l
-  | 0, _, _ => trivial
-  | d + 1, l, ⟨hl, ht⟩ => ⟨layerIn_mono h l hl, treeIn_mono h d (foldLayer H l) ht⟩
-
-/-- Every internal pair of `l` is recorded in the concrete finite query list `layerQueries l`. -/
-theorem layerIn_queries : ∀ (l : List Dg),
-    LayerIn (fun a b => (a, b) ∈ layerQueries l) l
-  | [] => trivial
-  | [_] => trivial
-  | _ :: _ :: rest =>
-    ⟨List.mem_cons_self,
-      layerIn_mono (fun _ _ h => List.mem_cons_of_mem _ h) rest (layerIn_queries rest)⟩
-
-/-- Every internal node hash of a depth-`d` tree is recorded in `treeQueries H d l`. -/
-theorem treeIn_queries (H : Comp) : ∀ (d : Nat) (l : List Dg),
-    TreeIn H (fun a b => (a, b) ∈ treeQueries H d l) d l
-  | 0, _ => trivial
-  | d + 1, l =>
-    ⟨layerIn_mono (fun _ _ h => List.mem_append_left _ h) l (layerIn_queries l),
-      treeIn_mono (fun _ _ h => List.mem_append_right _ h) d (foldLayer H l)
-        (treeIn_queries H d (foldLayer H l))⟩
-
-/-- Concrete sibling path of leaf `idx` in a depth-`d` binary tree `l`. -/
-def merkleSibs (H : Comp) : Nat → List Dg → Nat → List Dg
-  | 0, _, _ => []
-  | d + 1, l, idx =>
-    let sib := if idx % 2 = 1 then l.getD (2 * (idx / 2)) Dg.zero else l.getD (2 * (idx / 2) + 1) Dg.zero
-    sib :: merkleSibs H d (foldLayer H l) (idx / 2)
-
-theorem merkleSibs_length (H : Comp) : ∀ (d : Nat) (l : List Dg) (idx : Nat),
-    (merkleSibs H d l idx).length = d
-  | 0, _, _ => rfl
-  | d + 1, l, idx => by simp [merkleSibs, merkleSibs_length H d]
-
-private theorem list_getD_of_lt {l : List Dg} {i : Nat} (h : i < l.length) :
-    l.getD i Dg.zero = l[i]'h := by
-  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h]
-
-/-- The sibling path extracted by `merkleSibs` records every hash in `Q` whenever `TreeIn H Q d l`. -/
-theorem pathIn_merkleSibs {H : Comp} {Q : Asked} :
-    ∀ (d : Nat) (l : List Dg) (hlen : l.length = 2 ^ d), TreeIn H Q d l →
-    ∀ (idx : Nat) (hi : idx < 2 ^ d),
-      PathIn H Q (l[idx]'(by rw [hlen]; exact hi)) idx (merkleSibs H d l idx)
-  | 0, _, _, _, _, _ => trivial
-  | d + 1, l, hlen, htree, idx, hi => by
-    have hdiv : idx / 2 < 2 ^ d := by rw [Nat.pow_succ] at hi; omega
-    have hfl : (foldLayer H l).length = 2 ^ d := by rw [length_foldLayer, hlen, Nat.pow_succ]; omega
-    have h2k : 2 * (idx / 2) + 1 < l.length := by rw [hlen, Nat.pow_succ]; omega
-    have hq := layerIn_getElem l htree.1 (idx / 2) h2k
-    have hfold := foldLayer_getElem H l (idx / 2) h2k
-    have hrec := pathIn_merkleSibs d (foldLayer H l) hfl htree.2 (idx / 2) hdiv
-    unfold merkleSibs PathIn
-    by_cases hb : idx % 2 = 1
-    · have hget : l.getD (2 * (idx / 2)) Dg.zero = l[2 * (idx / 2)]'(by omega) :=
-        list_getD_of_lt (by omega)
-      have hleaf : l[idx]'(by rw [hlen]; exact hi) = l[2 * (idx / 2) + 1]'h2k := by congr 1; omega
-      simp only [ite_eq_left hb, hget, hleaf]
-      exact ⟨hq, hfold ▸ hrec⟩
-    · have hget : l.getD (2 * (idx / 2) + 1) Dg.zero = l[2 * (idx / 2) + 1]'h2k :=
-        list_getD_of_lt h2k
-      have hleaf : l[idx]'(by rw [hlen]; exact hi) = l[2 * (idx / 2)]'(by omega) := by congr 1; omega
-      simp only [ite_eq_right hb, hget, hleaf]
-      exact ⟨hq, hfold ▸ hrec⟩
-
-/-- Unconditional concrete producer of `PathIn` over the finite query set `treeQueries H d l`. -/
-theorem pathIn_queries (H : Comp) (d : Nat) (l : List Dg) (hlen : l.length = 2 ^ d)
-    (idx : Nat) (hi : idx < 2 ^ d) :
-    PathIn H (fun a b => (a, b) ∈ treeQueries H d l) (l[idx]'(by rw [hlen]; exact hi)) idx (merkleSibs H d l idx) :=
-  pathIn_merkleSibs d l hlen (treeIn_queries H d l) idx hi
-
-/-- Completeness of `merkleSibs`: climbing any in-bounds leaf reaches `merkleRoot H d l`. -/
-theorem climbPath_merkleSibs (H : Comp) :
-    ∀ (d : Nat) (l : List Dg) (hlen : l.length = 2 ^ d) (idx : Nat) (hi : idx < 2 ^ d),
-      climbPath H (l[idx]'(by rw [hlen]; exact hi)) idx (merkleSibs H d l idx) = merkleRoot H d l
-  | 0, l, hlen, idx, hi => by
-    have hidx : idx = 0 := by simpa using hi
-    match l, hlen with
-    | [x], _ => subst hidx; rfl
-  | d + 1, l, hlen, idx, hi => by
-    have hdiv : idx / 2 < 2 ^ d := by rw [Nat.pow_succ] at hi; omega
-    have hfl : (foldLayer H l).length = 2 ^ d := by rw [length_foldLayer, hlen, Nat.pow_succ]; omega
-    have h2k : 2 * (idx / 2) + 1 < l.length := by rw [hlen, Nat.pow_succ]; omega
-    have hfold := foldLayer_getElem H l (idx / 2) h2k
-    have hrec := climbPath_merkleSibs H d (foldLayer H l) hfl (idx / 2) hdiv
-    unfold merkleSibs climbPath merkleRoot
-    by_cases hb : idx % 2 = 1
-    · have hget : l.getD (2 * (idx / 2)) Dg.zero = l[2 * (idx / 2)]'(by omega) :=
-        list_getD_of_lt (by omega)
-      have hleaf : l[idx]'(by rw [hlen]; exact hi) = l[2 * (idx / 2) + 1]'h2k := by congr 1; omega
-      simp only [ite_eq_left hb, hget, hleaf]
-      exact hfold ▸ hrec
-    · have hget : l.getD (2 * (idx / 2) + 1) Dg.zero = l[2 * (idx / 2) + 1]'h2k :=
-        list_getD_of_lt h2k
-      have hleaf : l[idx]'(by rw [hlen]; exact hi) = l[2 * (idx / 2)]'(by omega) := by congr 1; omega
-      simp only [ite_eq_right hb, hget, hleaf]
-      exact hfold ▸ hrec
-
-#assert_std_axioms layerIn_queries treeIn_queries pathIn_merkleSibs pathIn_queries climbPath_merkleSibs
-
 /-- **Collision-free Merkle inclusion**: under `¬ Book.Broken H Q`, any valid Merkle path of
 depth `d` climbing from `leaf` at index `idx` to `merkleRoot H d l` (for a power-of-two list `l`)
 proves `leaf = l[idx % 2^d]`. Each caller bounds the index by the unpadded table size. -/
@@ -1145,12 +1029,7 @@ private def frameLoopProg : SemM Wire := do
 
 /-! ## Region 0: Entry (pins `SSQMOSVK1` terms, commitments, root frame, RAM, loop, outputs) -/
 
-/-- Alternative commitment discipline for a registered guest. It checks the current
-root against the advice and returns the new root. All frame and I/O checks stay shared. -/
-abbrev StateCheck := Wire → Wire → List Wire → List Wire → SemM DW
-
-private def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
-    (check : Option StateCheck) : SemM Wire := do
+private def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64) : SemM Wire := do
   let zero ← constW 0#64
   let one ← constW 1#64
   -- Pin all 32 bytes of the registered `SSQMOSVK1` digest as the 4 `terms` words.
@@ -1170,11 +1049,9 @@ private def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
   requireEqW outLen (← constW (BitVec.ofNat 64 exactOutBytes))
   -- Read `pre` (and `place` in port mode) from `inPtr`, `post` (and gains) from `outPtr`.
   let inHead ← readWords inPtr (states + if asset.isSome then placeWords else 0)
-  if check.isNone then sameD (dwAt 2) (← commit (inHead.take states) zero)
+  sameD (dwAt 2) (← commit (inHead.take states) zero)
   let outHead ← readWords outPtr (states + if asset.isSome then 2 else 0)
-  let postRoot ← match check with
-    | none => commit (outHead.take states) zero
-    | some verify => verify inPtr inLen inHead outHead
+  let postRoot ← commit (outHead.take states) zero
   -- Verify RAM consistency (`inv` bijection + sorted address/time chain) when `numOps > 0`.
   let hasOps ← neZeroW numOps
   whenW hasOps (do
@@ -1213,8 +1090,7 @@ private def entryProg (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
     packOuts postRoot ([zero, cash, amount] ++ place) zero
 
 /-- Build the 6-region `SemBook` for a parsed `RVCFGK01` key. -/
-def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
-    (check : Option StateCheck := none) : SemBook :=
+def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64) : SemBook :=
   let dText := merkleDepth pk.text.size
   let textRoot := buildRoot compH dText (pk.text.toList.map (textLeaf compH))
   let dRom := merkleDepth pk.rom.size
@@ -1224,11 +1100,11 @@ def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
   let dData := merkleDepth dataCells.size
   let dataRoot := buildRoot compH dData (dataCells.toList.map fun (a, v) => dataLeaf compH a v)
   {
-    name := if check.isSome then "ssq_rvcfg_kv_leg_v1" else if asset.isSome then "ssq_rvcfg_port_leg_v1" else "ssq_rvcfg_leg_v1"
+    name := if asset.isSome then "ssq_rvcfg_port_leg_v1" else "ssq_rvcfg_leg_v1"
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
     srcs := [
-      SemM.regionC entryId     "rvcfg_entry"      1 8 (entryProg pk states asset check),
+      SemM.regionC entryId     "rvcfg_entry"      1 8 (entryProg pk states asset),
       SemM.regionC frameLoopId "rvcfg_frame_loop" 1 7 frameLoopProg,
       SemM.regionC memPermId   "rvcfg_mem_perm"   1 3 memPermProg,
       SemM.regionC memSortedId "rvcfg_mem_sorted" 1 6 (memSortedProg roRanges dataRanges dataCells.size dData dataRoot),
@@ -1237,11 +1113,8 @@ def buildBook (pk : ParsedKey) (states : Nat) (asset : Option UInt64)
     ]
   }
 
-/-- The KV SDK keeps a registration marker in a loaded ELF segment.
-Refuse ordinary port/state registration of a KV guest, and require the
-marker for `--rvcfg-kv-leg` so a stripped marker yields no book at all.
-The actual trust anchor is still the locally derived descriptor pinned
-by the account key. -/
+/-- Whether the image is of a guest of the KV SDK (`rvguests::kv_contract`), which keeps this mark in a loaded segment. Such a guest takes its caller, its amounts and its rows
+as they are told: the books here check only the state before and the place, so anybody could withdraw another's position in their own transaction. -/
 private def hasKvSdkMarker (segs : List SegImage) : Bool := Id.run do
   let tag := "SSQKV-CALLER-v01".toUTF8
   for s in segs do
@@ -1250,23 +1123,20 @@ private def hasKvSdkMarker (segs : List SegImage) : Bool := Id.run do
         return true
   return false
 
-#guard hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "xxSSQKV-CALLER-v01yy".toUTF8⟩] == true
-#guard hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "plain-guest-rodata".toUTF8⟩] == false
+#guard hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "xxSSQKV-CALLER-v01yy".toUTF8⟩]
+#guard !hasKvSdkMarker [⟨0x200800#64, 32#64, 4, "SSQKV-CALLER-v0".toUTF8⟩]
 
 def emit (keyPath mosvkPath : String) (states : Nat) (dest : String)
-    (asset : Option UInt64 := none) (check : Option StateCheck := none) : IO Unit := do
+    (asset : Option UInt64 := none) : IO Unit := do
   unless states > 0 do throw (IO.userError "expected positive state word count")
   let keyBytes ← IO.FS.readBinFile keyPath
   let mosvkBytes ← IO.FS.readBinFile mosvkPath
   let pk ← match parseKey keyBytes mosvkBytes with
     | .ok x => pure x
     | .error e => throw (IO.userError e)
-  let kvMarked := hasKvSdkMarker pk.segs
-  if check.isNone && kvMarked then
-    throw (IO.userError "KV guest requires --rvcfg-kv-leg")
-  if check.isSome && !kvMarked then
-    throw (IO.userError "non-KV guest cannot use --rvcfg-kv-leg")
-  let book := buildBook pk states asset check
+  if hasKvSdkMarker pk.segs then
+    throw (IO.userError "a KV guest needs a book that checks its caller and its rows")
+  let book := buildBook pk states asset
   let abi : StateAbi := if asset.isSome then ⟨4, 17⟩ else ⟨4, 3⟩
   IO.FS.writeBinFile dest (encodeStateBook book abi)
 
