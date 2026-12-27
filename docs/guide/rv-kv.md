@@ -8,6 +8,8 @@ From a built workshop checkout, run `scripts/check-rvcfg-kv` on a build host. It
 
 The three unwrapped claims took 11,556,680 arena words and 150,979 activations of region 7. The standard closing room allows 3,145,728 words and 4,608 activations. A successful `closing_book().run` checks the claims without enforcing that limit. It does not produce a closing proof.
 
+The [wrapped example](../../panzk/crates/panzk-zkvm/examples/ssq_cpi_smoke/kv.rs) uses two deposits, each with a separate hiding predicate. On the worker build with 75 superblocks, the two proofs encoded to 8,115,834 and 8,116,126 bytes. Both passed node verification with 3,762 of 3,840 tree lanes. Recursive closing verified the expected post-transaction root with no outstanding claims. This uses the batch API. Check the room and wire sizes again for each new ELF, opening and predicate.
+
 ## Write a guest
 
 The SDK is [kv_sdk.rs](../../rvlift/guests/src/kv_sdk.rs). Implement the same function for native planning and RV execution. This example increments a per-caller access counter without moving funds.

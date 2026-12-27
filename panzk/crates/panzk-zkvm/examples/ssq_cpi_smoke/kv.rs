@@ -43,11 +43,12 @@ pub fn vaults(emitter: &Path, dir: &Path, runner: &Path) {
         v.port = vec![(0, 0), (77, tokens)];
         a
     };
-    let start = |key| {
+    let start = |keys: [Root; 2]| {
         let accounts = intents
             .iter()
             .zip(&users)
-            .flat_map(|(c, user)| {
+            .zip(keys)
+            .flat_map(|((c, user), key)| {
                 [(c.caller, funded(user.vk(), [0; 4], 100)), (c.account, funded(key, store.root(), 40))]
             })
             .collect();
@@ -55,7 +56,7 @@ pub fn vaults(emitter: &Path, dir: &Path, runner: &Path) {
     };
     // No signing during registration. The state transition binds the
     // account address, instance, transaction, nonce and ledger slot.
-    let plan = start([1; 4]);
+    let plan = start([[1; 4]; 2]);
     let traces = [0, 1].map(|i| {
         let prep = bundle.prepare(i, &plan, &store, timelock::apply).unwrap();
         let trace = guest.record(prep, &dir.join(format!("trace{i}"))).unwrap();
@@ -114,7 +115,7 @@ pub fn vaults(emitter: &Path, dir: &Path, runner: &Path) {
     emit(&["--descriptor", "joined"]);
     let shape = descriptor(dir, "joined").unwrap();
     let key = contract.key(&shape);
-    let mut batch = start(key.bound_vk());
+    let mut batch = start([key.bound_vk(); 2]);
     let a = ProvenLeg { key, shape: shape.clone(), proof: outer };
     // Measure transport before signing. The full receiver check runs
     // against the actual claims inside the atomic append below.
@@ -142,20 +143,19 @@ pub fn vaults(emitter: &Path, dir: &Path, runner: &Path) {
     signed[1].0.salt ^= 1;
     assert!(append_vaults(&mut batch, &bundle, &signed).is_err());
     signed[1].0.salt ^= 1;
-    // The proof still verifies natively, but no longer has the single
-    // registered wire shape. Refusal rolls back the entire transaction.
+    // Only the second registration is ineligible for transport. Its
+    // native proof remains valid. Undo the first admission too.
     let name = signed[1].1.shape.digest();
-    for (_, p) in &mut signed {
-        p.key.shapes.push(name);
-    }
-    let mut multi = start(signed[1].1.key.bound_vk());
+    signed[1].1.key.shapes.push(name);
+    let mut multi = start([signed[0].1.key.bound_vk(), signed[1].1.key.bound_vk()]);
     let old = multi.ledger().root();
-    assert!(append_vaults(&mut multi, &bundle, &signed).is_err());
+    assert!(matches!(
+        append_vaults(&mut multi, &bundle, &signed),
+        Err(panzk_zkvm::solana_squared::step::StepError::Shape("program registration"))
+    ));
     assert_eq!(multi.ledger().root(), old);
     assert!(multi.claims().is_empty());
-    for (_, p) in &mut signed {
-        p.key.shapes.pop();
-    }
+    signed[1].1.key.shapes.pop();
     assert_eq!(batch.ledger().root(), pre);
     assert!(batch.claims().is_empty());
     let discharges = append_vaults(&mut batch, &bundle, &signed).unwrap();

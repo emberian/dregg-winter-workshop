@@ -242,7 +242,7 @@ fn kv_guest_refused_by_ordinary_emitters() {
 fn vault_closes_with_two_token_legs() {
     use crate::sem_vm::{SemOutcome, SemTileCounts, SemVmProgram};
     use crate::solana_squared::step::{
-        closing::{Shown, closing_book, descriptor},
+        closing::{Shown, closing_book, descriptor, room as closing_room},
         fold,
         last_wire::LastWireProof,
     };
@@ -326,6 +326,8 @@ fn vault_closes_with_two_token_legs() {
     // Adversarial arena tamper directly against the emitted KV verifier book.
     {
         let arena = &exec0.arena_words;
+        let input = arena[7] as usize * 2;
+        let output = arena[9] as usize * 2;
         let paths = arena[12] as usize * 2;
         let manifest = arena[13] as usize * 2;
         let arena = &arena[..manifest + 8 + 12 * MAX_PAIRS];
@@ -335,7 +337,16 @@ fn vault_closes_with_two_token_legs() {
                 .is_ok_and(|e| e.statement.outcome == SemOutcome::Ok)
         };
         assert!(replay(arena.to_vec()));
-        for j in [paths, paths + 4, paths + 4 * 32, manifest + 1, manifest + 8, manifest + 16] {
+        // One row, 14 place words, caller, then asset and gains.
+        let caller = input + ROW + 14;
+        let amount = caller + 4 + 2;
+        assert_eq!(&arena[caller..caller + 4], &calls77[0].caller);
+        assert_eq!(arena[amount], calls77[0].amount as u64);
+        assert_eq!(arena[output + ROW + 1], arena[amount]);
+        for j in [
+            caller, amount, output + ROW + 1, paths, paths + 4, paths + 4 * 32,
+            manifest + 1, manifest + 8, manifest + 16,
+        ] {
             let mut bad = arena.to_vec();
             bad[j] ^= 1;
             assert!(!replay(bad), "bad KV word {j}");
@@ -369,6 +380,14 @@ fn vault_closes_with_two_token_legs() {
     let prep2 = bundle88.prepare(0, &planning, &stores[2], timelock::apply).unwrap();
     let wit2 = guest.record(prep2, &work.join("trace2")).unwrap();
     let exec2 = program88.execute(&wit2).unwrap();
+    // The only valid index in a single-pair transaction is zero.
+    let manifest = exec2.arena_words[13] as usize * 2;
+    let mut bad = exec2.arena_words[..manifest + 8 + 12 * MAX_PAIRS].to_vec();
+    assert_eq!(&bad[manifest..manifest + 2], &[1, 0]);
+    bad[manifest + 1] = 1;
+    assert!(!book88
+        .execute_with_args(0, 0, 0, &program88.terms(), crate::solana_squared::step::FUEL, stores[2].root(), bad)
+        .is_ok_and(|e| e.statement.outcome == SemOutcome::Ok));
     let room88 = SemTileCounts::of(&exec2);
     println!("asset 88: {room88:?}, {} trace bytes", wit2.trace().len());
     drop(exec2);
@@ -435,7 +454,9 @@ fn vault_closes_with_two_token_legs() {
     assert!(book.run(&INST, &keys, &child, &[shown[0], shown[1], Shown::Proven(&claims[2], &signed88[0].1)]).is_err());
     let closed = book.run(&INST, &keys, &child, &shown).unwrap();
     let counts = SemTileCounts::of(&closed);
-    println!("closing lane-18 run (3 bound KV legs): {counts:?}");
+    let fits = counts.fits(&closing_room());
+    println!("closing lane-18 run (3 unwrapped KV legs) {counts:?}, fits standard room = {fits}");
+    assert!(!fits, "raw KV proofs now fit, update the guide and prove the closing child");
     assert_eq!(closed.statement.outcome, SemOutcome::Ok);
     assert_eq!(closed.activation_counts[18], 3);
     assert_eq!(closed.statement.outs[1..5], ZERO);
