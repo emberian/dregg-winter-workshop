@@ -401,11 +401,17 @@ fn sign_record(body: &[u8], evaluated: Option<Ready>) -> Result<Vec<u8>, String>
                 let ready = evaluated.as_ref().ok_or(BAD)?;
                 (ready.target.mode, ready.name_key, ready.key.clone())
             }
-            "global_handle" | "web_attested" => {
-                let mode_tag = if mode_str == "global_handle" { 2u8 } else { 3u8 };
+            "global_handle" => {
+                oblivious_naming::validate_canonical_name(job.name.as_bytes()).map_err(|_| "Invalid global handle.")?;
                 let nk = bytes::<50>("nameKey", meta.name_key.as_deref().ok_or("TOPRF nameKey is required.")?)?;
                 let ek = Zeroizing::new(bytes::<32>("encKey", meta.enc_key.as_deref().ok_or("TOPRF encKey is required.")?)?);
-                (mode_tag, nk, ek)
+                (2u8, nk, ek)
+            }
+            "web_attested" => {
+                oblivious_naming::living::validate_web_handle(&job.name).map_err(|_| "Invalid web handle.")?;
+                let nk = bytes::<50>("nameKey", meta.name_key.as_deref().ok_or("TOPRF nameKey is required.")?)?;
+                let ek = Zeroizing::new(bytes::<32>("encKey", meta.enc_key.as_deref().ok_or("TOPRF encKey is required.")?)?);
+                (3u8, nk, ek)
             }
             _ => return Err("Unsupported directory v2 mode.".into()),
         };

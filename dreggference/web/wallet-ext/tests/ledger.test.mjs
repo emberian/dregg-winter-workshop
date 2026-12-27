@@ -2,7 +2,7 @@
 // What the wallet can still name after an answer was lost or a page was closed. A node and Solana are played. `node --test wallet-ext/tests/`
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce } from "../src/ledger.ts";
+import { Ledger, assertVenueProofMode, kept, stillIn, inItsBatch, atItsNonce, named, namedV2 } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
 import { Node, Solana } from "../src/node.ts";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
@@ -971,4 +971,90 @@ test("takeName with v2 options gates directoryV2 proofMode and submits signed Op
     await assert.rejects(ledger.takeName("alice", opts), /Invalid directory lease upload/);
     assert.equal(paid.length, 2);
   } finally { Object.assign(Solana.prototype, original); }
+});
+
+test("takeName v2 accepts multi-segment SDSI paths and dotted/prefixed web handles while v1 stays strict", async () => {
+  assert.throws(() => named("org/pay"), /3 to 63/);
+  assert.throws(() => named("alice.bsky.social"), /3 to 63/);
+  assert.deepEqual(namedV2("@org/pay", { mode: "scoped_public" }), { name: "org/pay" });
+  assert.deepEqual(namedV2("@org/agent", { mode: "scoped_secret" }), { name: "org/agent" });
+  assert.deepEqual(namedV2("alice.bsky.social", { mode: "web_attested" }), { name: "alice.bsky.social", origin: "bsky.network" });
+  assert.deepEqual(namedV2("ember.software", { mode: "web_attested" }), { name: "ember.software", origin: "ember.software" });
+  assert.deepEqual(namedV2("github:alice", { mode: "web_attested" }), { name: "alice", origin: "github.com" });
+  assert.deepEqual(namedV2("web:ember.software/ember_arlynx", { mode: "web_attested" }), { name: "ember_arlynx", origin: "ember.software" });
+  assert.throws(() => namedV2("github:alice", { mode: "web_attested", evaluation: { origin: "bsky.network" } }), /does not match/);
+  assert.throws(() => namedV2("org//pay", { mode: "scoped_public" }), /scoped path/);
+  assert.throws(() => namedV2("org/pay", { mode: "global_handle" }), /3 to 63/);
+
+  const dirKey = "ab".repeat(32);
+  const approved = [];
+  const net = {
+    batches: 2,
+    state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: "l1_proof" }] },
+  };
+  const { wallet } = played(net);
+  wallet.network = async () => ({ ...network, proved: true });
+  wallet.approve = async r => {
+    approved.push(r.name);
+    return {
+      name: r.name.name,
+      v2: { record: "deadbeef", signature: "cafebabe", principalPin: "11".repeat(32), nameKey: "22".repeat(50), webChallenge: "33".repeat(32) },
+    };
+  };
+  wallet.approveEvaluatedName = async (r, ev) => {
+    approved.push({ ...r.name, evaluatedOrigin: ev.origin });
+    return {
+      name: r.name.name,
+      v2: { record: "deadbeef", signature: "cafebabe", principalPin: "11".repeat(32), nameKey: "22".repeat(50), webChallenge: "33".repeat(32), webTag: "44".repeat(50) },
+    };
+  };
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p === "/names/v2") {
+      return Response.json({
+        ok: {
+          account: null, key_hex: dirKey, root_hex: "", letters_chain_hex: "", letters: "0", names: 0, private: false, studio_hex: "", doors_hex: "",
+          v2: { scope: "44".repeat(32), nextSlot: "7",
+            lease: { treasury: Array(32).fill(71), lamports: "101", slots: "1000" }, toprfKeyCommit: "55".repeat(50), dirStateCommit: "66".repeat(32), snapshot: "77".repeat(32) },
+        },
+      });
+    }
+    if (p === "/names/v2/submit") {
+      net.batches++;
+      return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+    }
+    return baseFetch(url, init);
+  };
+  const ledger = new Ledger(wallet, { find: async () => null });
+  await assert.rejects(async () => ledger.takeName("@org/pay"), /3 to 63/);
+  const scoped = await ledger.takeName("@org/pay", { mode: "scoped_public" });
+  assert.match(scoped.detail, /@1{64}\/org\/pay/);
+  await ledger.takeName("@org/agent", { mode: "scoped_secret", salt: "42".repeat(32) });
+  await ledger.takeName("alice.bsky.social", {
+    mode: "web_attested",
+    evaluation: { committee: "55".repeat(50), params: new Uint8Array(), ticket: "ff", evaluate: async () => new Uint8Array() },
+    proveWeb: async () => "proof-bsky",
+  });
+  await ledger.takeName("github:alice", {
+    mode: "web_attested",
+    evaluation: { committee: "55".repeat(50), params: new Uint8Array(), ticket: "ff", evaluate: async () => new Uint8Array() },
+    proveWeb: async () => "proof-gh",
+  });
+  await ledger.takeName("ember.software", {
+    mode: "web_attested",
+    evaluation: { committee: "55".repeat(50), params: new Uint8Array(), ticket: "ff", evaluate: async () => new Uint8Array() },
+    proveWeb: async () => "proof-domain",
+  });
+  assert.equal(approved[0].name, "org/pay");
+  assert.equal(approved[1].name, "org/agent");
+  assert.equal(approved[2].name, "alice.bsky.social");
+  assert.equal(approved[2].origin, "bsky.network");
+  assert.equal(approved[2].evaluatedOrigin, "bsky.network");
+  assert.equal(approved[3].name, "alice");
+  assert.equal(approved[3].origin, "github.com");
+  assert.equal(approved[3].evaluatedOrigin, "github.com");
+  assert.equal(approved[4].name, "ember.software");
+  assert.equal(approved[4].origin, "ember.software");
+  assert.equal(approved[4].evaluatedOrigin, "ember.software");
 });

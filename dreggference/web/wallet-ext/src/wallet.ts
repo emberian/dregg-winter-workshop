@@ -515,10 +515,12 @@ export class Wallet {
     await this.#unlocked(OWN);
     if (!this.#noteReader || Object.keys(request).length !== 1 || !request.name) throw new Error("No local directory reader.");
     const req = JSON.parse(JSON.stringify(encode(request))) as Record<string, unknown>;
-    const { name: handle, v2 } = req.name as { name: string; v2: Record<string, unknown> };
+    const { name: handle, origin: reqOrigin, v2 } = req.name as { name: string; origin?: string; v2: Record<string, unknown> };
     if (!v2 || !["web_attested", "global_handle"].includes(String(v2.mode)) ||
-        v2.toprfKeyCommit !== exchange.committee || (v2.mode === "web_attested") !== !!exchange.origin)
+        v2.toprfKeyCommit !== exchange.committee || (v2.mode === "web_attested") !== !!exchange.origin ||
+        (reqOrigin !== undefined && reqOrigin !== exchange.origin))
       throw new Error("Wrong committee or origin for this name.");
+    if (exchange.origin && reqOrigin === undefined) (req.name as Record<string, unknown>).origin = exchange.origin;
     const net = await this.network();
     if (!net) throw new Error("No network is pinned.");
     const reader = await this.#noteReader();
@@ -694,7 +696,8 @@ export class Wallet {
       const { v2, ...plain } = request.name as Record<string, unknown>;
       if (!v2 || typeof v2 !== "object" || Array.isArray(v2)) throw new Error("Invalid directory v2 options.");
       nameV2 = v2 as Record<string, unknown>;
-      request = { ...request, name: plain };
+      const mode = typeof nameV2.mode === "string" ? nameV2.mode : "scoped_public";
+      request = { ...request, name: { ...plain, mode } };
     }
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.

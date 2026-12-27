@@ -242,19 +242,23 @@ test("what the front turns away for now has not run, and what the node may have 
 test("directory jobs use the same reader after a blind exchange and tolerate a transferred prover job", async () => {
   const committee = "55".repeat(50), keys = new Map();
   const storage = { get: async k => keys.get(k), set: async (k, v) => { keys.set(k, v); } };
+  const seen = [], reviewed = [];
+  let consumed, expectedHandle = "alice";
   const core = { open() {}, call(r) {
     if (r === "account") return { address: "me" };
-    if (r.review) { assert.equal(r.review.request.name.v2, undefined); return { shown: "approved", refused: null }; }
+    if (r.review) {
+      assert.equal(r.review.request.name.v2, undefined);
+      reviewed.push(r.review.request.name);
+      return { shown: "approved", refused: null };
+    }
     if (r.authorize) return { name: r.authorize.request.name.name };
     throw new Error("Unexpected wallet request");
   }, takeJob: () => Uint8Array.of(42) };
   const encode = value => new TextEncoder().encode(JSON.stringify(value));
-  const seen = [];
-  let consumed;
   const reader = { call({ v2 }, bytes) {
     seen.push(v2.begin ? "begin" : v2);
     if (v2.begin) {
-      assert.equal(v2.begin.locator.handle, "alice");
+      assert.equal(v2.begin.locator.handle, expectedHandle);
       assert.equal(v2.begin.committee, committee);
       assert.deepEqual(bytes, Uint8Array.of(1));
       return { ok: { step: "blind" }, blob: Uint8Array.of(2) };
@@ -289,6 +293,18 @@ test("directory jobs use the same reader after a blind exchange and tolerate a t
   assert.deepEqual(seen, ["begin", "unblind", "register", "cancel"]);
   assert.equal(signed.v2.record, "global");
   assert.ok(consumed.every(x => !x));
-  const scoped = await wallet.approve({ name: { name: "alice", v2: { mode: "scoped_public" } } });
+  const scoped = await wallet.approve({ name: { name: "org/pay", v2: { mode: "scoped_public" } } });
   assert.equal(scoped.v2.record, "scoped");
+  expectedHandle = "alice.bsky.social";
+  const webSigned = await wallet.approveEvaluatedName(
+    { name: { name: "alice.bsky.social", v2: { mode: "web_attested", toprfKeyCommit: committee } } },
+    { ...exchange, origin: "bsky.network" },
+  );
+  assert.equal(webSigned.v2.record, "global");
+  assert.equal(reviewed[0].mode, "global_handle");
+  assert.equal(reviewed[1].name, "org/pay");
+  assert.equal(reviewed[1].mode, "scoped_public");
+  assert.equal(reviewed[2].name, "alice.bsky.social");
+  assert.equal(reviewed[2].mode, "web_attested");
+  assert.equal(reviewed[2].origin, "bsky.network");
 });

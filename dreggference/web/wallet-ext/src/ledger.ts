@@ -103,6 +103,67 @@ export function named(text: string): string {
   return name;
 }
 
+const PATH_SEGMENT = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const WEB_HANDLE = /^[a-z0-9](?:[a-z0-9._-]{0,125}[a-z0-9])?$/;
+
+function isWebDomain(host: string): boolean {
+  return host.length >= 4 && host.length <= 253 && host.includes(".") && host.split(".").every(label => PATH_SEGMENT.test(label));
+}
+
+/** Normalize and validate a directory v2 locator according to its mode:
+ *  - `global_handle`: v1 bare handle (`3..=63` `[a-z0-9-]`).
+ *  - `scoped_public` / `scoped_secret`: canonical `/`-separated path (`@org/pay`, `@org/agent`).
+ *  - `web_attested`: dotted domain / Bluesky handle / `github:<user>` / `bsky:<user>` / `web:<origin>/<handle>`. */
+export function namedV2(text: string, opts: Pick<TakeNameV2Options, "mode" | "evaluation">): { name: string; origin?: string } {
+  const mode = opts.mode ?? "scoped_public", raw = text.trim();
+  if (mode === "global_handle") return { name: named(raw) };
+  if (mode === "scoped_public" || mode === "scoped_secret") {
+    const path = raw.replace(/^@/, "").toLowerCase();
+    if (!path || path.length > 255 || !path.split("/").every(seg => PATH_SEGMENT.test(seg))) {
+      throw new Error("A scoped path has 1 to 255 bytes of /-separated lowercase labels (e.g. @org/pay).");
+    }
+    return { name: path };
+  }
+  if (mode === "web_attested") {
+    let handle = raw, inferred: string | undefined;
+    const lower = raw.toLowerCase();
+    if (lower.startsWith("github:")) {
+      inferred = "github.com";
+      handle = raw.slice(7);
+    } else if (lower.startsWith("bsky:")) {
+      inferred = "bsky.network";
+      const acct = raw.slice(5).toLowerCase();
+      handle = acct.includes(".") ? acct : `${acct}.bsky.social`;
+    } else if (lower.startsWith("web:")) {
+      const parts = raw.slice(4).replace(/^https:\/\//i, "").split("/");
+      if (parts.length !== 2) throw new Error("Use web:site/handle for a web identity.");
+      inferred = parts[0]!.toLowerCase();
+      handle = parts[1]!;
+    } else {
+      handle = raw.replace(/^@/, "");
+      const h = handle.toLowerCase();
+      if (!opts.evaluation?.origin) {
+        if (h.endsWith(".bsky.social")) inferred = "bsky.network";
+        else if (isWebDomain(h)) inferred = h;
+      }
+    }
+    handle = handle.toLowerCase();
+    if (!handle || handle.length > 127 || !WEB_HANDLE.test(handle)) {
+      throw new Error("A web handle has 1 to 127 lowercase letters, digits, dots, underscores or hyphens.");
+    }
+    const explicit = opts.evaluation?.origin?.trim().toLowerCase();
+    if (inferred && explicit && inferred !== explicit) {
+      throw new Error("Web handle origin does not match the evaluation origin.");
+    }
+    const origin = explicit ?? inferred;
+    if (origin !== undefined && !isWebDomain(origin)) {
+      throw new Error("A web origin must be a lowercase domain.");
+    }
+    return origin ? { name: handle, origin } : { name: handle };
+  }
+  throw new Error("Unsupported directory v2 mode.");
+}
+
 const said = (e: unknown) => e instanceof Error ? e.message : String(e);
 const failing = <T>(p: Promise<T>): Promise<Or<T>> => p.catch(e => ({ error: said(e) }));
 /** A node's refusal of an action for want of room in the batch it is making. The next has room. */
@@ -1766,8 +1827,8 @@ export class Ledger {
    *  living record with ML-DSA-44 owner signing inside `names-wasm`.
    *  A first global lease needs a paid L1 upload. Other records go to `POST /names/v2/submit`. */
   takeName(text: string, v2?: TakeNameV2Options): Promise<Entry> {
+    if (v2) return this.#takeNameV2(text, v2);
     const name = named(text);
-    if (v2) return this.#takeNameV2(name, v2);
     return this.#do("Took a name", async id => {
       const { node, n } = await this.#pinned(), address = await this.dealsAt();
       await this.#note(id, { name });
@@ -1811,7 +1872,8 @@ export class Ledger {
     });
   }
 
-  #takeNameV2(name: string, opts: TakeNameV2Options): Promise<Entry> {
+  #takeNameV2(text: string, opts: TakeNameV2Options): Promise<Entry> {
+    const parsed = namedV2(text, opts), name = parsed.name;
     return this.#do("Directory registration", async id => {
       const { node, n, me } = await this.#pinned(), address = await this.dealsAt();
       const mode = opts.mode ?? "scoped_public";
@@ -1823,7 +1885,8 @@ export class Ledger {
       const recordSeq = opts.recordSeq !== undefined ? BigInt(opts.recordSeq) : 1n;
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
       const global = mode === "global_handle" && recordSeq === 1n;
-      const lease = opts.lease && { ...opts.lease }, evaluation = opts.evaluation;
+      const lease = opts.lease && { ...opts.lease };
+      const evaluation = opts.evaluation && parsed.origin && !opts.evaluation.origin ? { ...opts.evaluation, origin: parsed.origin } : opts.evaluation;
       if (global && (!lease || !evaluation)) throw new Error("Global leases require a paid L1 directory upload.");
       if (lease && !global) throw new Error("Only a new global lease requires a payment.");
       if (evaluation && (opts.nameKey || opts.encKey || !["global_handle", "web_attested"].includes(mode) ||
@@ -1854,7 +1917,8 @@ export class Ledger {
         ...(opts.nameKey ? { nameKey: opts.nameKey } : {}),
         ...(opts.encKey ? { encKey: opts.encKey } : {}),
       };
-      const request = { name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null, v2: meta } };
+      const request = { name: { name, account: address, replaces: recordSeq > 1n ? String(recordSeq - 1n) : null,
+        ...(parsed.origin ? { origin: parsed.origin } : {}), v2: meta } };
       const approved = evaluation ? await this.wallet.approveEvaluatedName!(request, evaluation) : await this.wallet.approve(request);
       const signed = approved.v2 as { record: string; signature: string; principalPin: string; nameKey: string;
         webChallenge?: string | null; webTag?: string | null; leaseUpload?: LeaseUpload | null } | undefined;

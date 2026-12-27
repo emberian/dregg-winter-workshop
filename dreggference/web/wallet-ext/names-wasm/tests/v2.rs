@@ -349,3 +349,81 @@ fn v2_register_job_seals_and_signs_owner_mldsa44_and_updates() {
     );
     assert!(mldsa44_verify(upk, &expected_upd, b"DRGDIR/UPDATE/v3", usig));
 }
+
+#[test]
+fn v2_register_supports_multisegment_scoped_paths_and_dotted_web_handles() {
+    use oblivious_naming::job::Job;
+    let scope = ledger::scope(&[0x09; 32]);
+    let wrap = |meta: Value, name: &str| {
+        let j = Job {
+            secret: [0x11; 32], random: [0x22; 32], scope, guardians: [0; 32],
+            replaces: None, account: [0x33; 32], solana: [0x44; 32], payment: [0x55; 1584], name: name.into(),
+        };
+        let m = serde_json::to_vec(&meta).unwrap();
+        let jb = j.to_bytes();
+        let mut out = Vec::with_capacity(12 + m.len() + jb.len());
+        out.extend_from_slice(b"DRGNV2J1");
+        out.extend_from_slice(&(m.len() as u32).to_le_bytes());
+        out.extend_from_slice(&m);
+        out.extend_from_slice(&jb);
+        out
+    };
+
+    // 1. Multi-segment SDSI public paths (`org/pay`, `org/agent`) seal, sign, and open in Desk.
+    for path in ["org/pay", "org/agent"] {
+        let raw = solana2_names::prove(&wrap(json!({ "slot": "1", "expiry": "500", "mode": "scoped_public" }), path)).unwrap();
+        let out: Value = serde_json::from_slice(&raw).unwrap();
+        let sealed = hex::decode(out["record"].as_str().unwrap()).unwrap();
+        let mut d = Desk::default();
+        call(&mut d, json!({
+            "begin": {
+                "instance": hex::encode([0x09; 32]), "random": "01".repeat(32), "route": "pay",
+                "locator": { "kind": "ScopedPublic", "owner": out["principalPin"], "path": path },
+            }
+        }), &[]).unwrap();
+        let (opened, _) = call(&mut d, json!("open"), &sealed).unwrap();
+        assert_eq!(opened["step"], "opened");
+        assert_eq!(opened["principal"], out["principalPin"]);
+    }
+
+    // 2. Dotted Bluesky handles and web domains register through real 2-of-3 blind TOPRF.
+    let setup = ToprfCommitteeSetup::deal_deterministic(9, 2, 3, &[77; 32]).unwrap();
+    let params = setup.public.to_bytes();
+    let issuer = RateIssuer::new([88; 32]);
+    let admission = RateTokenAdmission::new(9, issuer.issuer_pin());
+    for (idx, (origin, handle)) in [("bsky.network", "alice.bsky.social"), ("ember.software", "ember.software"), ("github.com", "ember_arlynx")].into_iter().enumerate() {
+        let mut d = Desk::default();
+        let token = issuer.issue(9, &[0, 1], [idx as u8 + 1; 32]).unwrap();
+        let (_, wire) = call(&mut d, json!({
+            "begin": {
+                "instance": hex::encode([0x09; 32]), "random": hex::encode([idx as u8 + 10; 32]),
+                "locator": { "kind": "WebAttested", "origin": origin, "handle": handle },
+                "committee": hex::encode(setup.public.key_commit()),
+                "token": hex::encode(&token.to_bytes()[..]),
+            }
+        }), &params).unwrap();
+        let req = ToprfBlindRequest::from_bytes(&wire).unwrap();
+        let mut reply = vec![];
+        for seat in &setup.seats[..2] {
+            reply.extend(seat.evaluate_blind(&setup.public, &req, &[0, 1], &mut admission.clone()).unwrap().to_bytes());
+        }
+        assert_eq!(call(&mut d, json!("unblind"), &reply).unwrap().0, json!({ "step": "ready" }));
+        let job = wrap(json!({
+            "mode": "web_attested", "slot": "2", "expiry": "900",
+            "toprfKeyCommit": hex::encode(setup.public.key_commit()),
+        }), handle);
+        let (_, signed) = call(&mut d, json!("register"), &job).unwrap();
+        let v: Value = serde_json::from_slice(&signed).unwrap();
+        assert!(v["webChallenge"].is_string() && v["webTag"].is_string() && v["leaseUpload"].is_null());
+    }
+
+    // 3. Fallback global_handle/web_attested paths still reject malformed names.
+    assert!(solana2_names::prove(&wrap(json!({
+        "mode": "global_handle", "slot": "1", "expiry": "500",
+        "nameKey": "11".repeat(50), "encKey": "22".repeat(32),
+    }), "org/pay")).is_err());
+    assert!(solana2_names::prove(&wrap(json!({
+        "mode": "web_attested", "slot": "1", "expiry": "500",
+        "nameKey": "11".repeat(50), "encKey": "22".repeat(32),
+    }), "org/pay")).is_err());
+}

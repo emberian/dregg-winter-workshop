@@ -5,7 +5,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { concat, hex, unhex } from "../../wallet-ext/src/wire";
 import { Node, behindRelays } from "../../wallet-ext/src/node";
-import type { Letter } from "../../wallet-ext/src/ledger";
+import { type Letter, namedV2 } from "../../wallet-ext/src/ledger";
 import type { LeaseUpload } from "../../wallet-ext/src/custody";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
@@ -81,11 +81,25 @@ function EvaluatedName(p: { session: Session; chain: Chain }) {
       if (give === respond) respond(bytes);
     } catch { if (give === respond) stop?.(new Error("Could not read the reply.")); }
   };
+  const inferredHost = () => {
+    const explicit = origin().trim().toLowerCase();
+    if (explicit) return explicit;
+    const raw = handle().trim().toLowerCase();
+    if (raw.startsWith("github:")) return "github.com";
+    if (raw.startsWith("bsky:") || raw.replace(/^@/, "").endsWith(".bsky.social")) return "bsky.network";
+    if (raw.startsWith("web:")) return raw.slice(4).replace(/^https:\/\//i, "").split("/")[0] ?? "";
+    const bare = raw.replace(/^@/, "");
+    return bare.includes(".") ? bare : "";
+  };
   const run = doing(async () => {
-    const name = handle().trim().toLowerCase(), host = origin().trim().toLowerCase();
+    const rawHandle = handle().trim(), host = inferredHost();
+    const parsed = host
+      ? namedV2(rawHandle, { mode: "web_attested", ...(origin().trim() ? { evaluation: { origin: host } as never } : {}) })
+      : namedV2(rawHandle, { mode: "global_handle" });
+    const name = parsed.name, resolvedHost = parsed.origin ?? host;
     const n = p.chain.network(), session = p.session, payer = session.solana.outside(), ledger = session.ledger();
     const current = () => {
-      if (!active || !n || p.chain.network() !== n || session.ledger() !== ledger || (!host && payer !== session.solana.outside()))
+      if (!active || !n || p.chain.network() !== n || session.ledger() !== ledger || (!resolvedHost && payer !== session.solana.outside()))
         throw new Error("The network, wallet or payer changed.");
     };
     current();
@@ -95,7 +109,7 @@ function EvaluatedName(p: { session: Session; chain: Chain }) {
     if (!file?.size || file.size > (64 << 20)) throw new Error("Choose the pinned committee parameter file.");
     const evaluation = {
       committee: pin(), params: new Uint8Array(await file.arrayBuffer()), ticket: ticket(),
-      ...(host ? { origin: host } : {}),
+      ...(resolvedHost ? { origin: resolvedHost } : {}),
       async evaluate(bytes: Uint8Array) {
         current(); setTicket(""); setRequest(bytes);
         try { const shares = await receive(); current(); return shares; }
@@ -104,7 +118,7 @@ function EvaluatedName(p: { session: Session; chain: Chain }) {
     };
     current();
     try {
-      if (host) {
+      if (resolvedHost) {
         return await session.act(l => l.takeName(name, {
           mode: "web_attested", evaluation,
           async proveWeb(text, _record, tag) {
@@ -115,7 +129,7 @@ function EvaluatedName(p: { session: Session; chain: Chain }) {
             current(); setChallenge(""); give = stop = undefined;
             let binary = "";
             for (let i = 0; i < raw.length; i += 8192) binary += String.fromCharCode(...raw.subarray(i, i + 8192));
-            return JSON.stringify({ origin: host, handle: name, tag, transcript: btoa(binary) });
+            return JSON.stringify({ origin: resolvedHost, handle: name, tag, transcript: btoa(binary) });
           },
         }));
       }
@@ -138,12 +152,12 @@ function EvaluatedName(p: { session: Session; chain: Chain }) {
   return <div class="form">
     <p class="fine">Use the embedded wallet. Get the committee pin and any lease terms independently. This requires a network that accepts directory registrations.</p>
     <fieldset disabled={busy()}>
-      <Field name="Handle" value={handle()} set={setHandle} help="Use 3 to 63 letters, digits or hyphens." />
-      <Field name="Profile origin (leave blank for a global lease)" value={origin()} set={setOrigin} placeholder="github.com" />
+      <Field name="Handle" value={handle()} set={setHandle} help="Global handle (3–63 letters, digits or hyphens), or web handle such as alice.bsky.social, ember.software, or github:alice." />
+      <Field name="Profile origin (leave blank for a global lease or inferred web handle)" value={origin()} set={setOrigin} placeholder="github.com" />
       <Field name="Committee commitment" value={pin()} set={setPin} />
       <label class="field">Committee parameters<input type="file" onChange={e => { params = e.currentTarget; }} /></label>
       <label class="field">Single-use rate ticket<input type="password" autocomplete="off" value={ticket()} onInput={e => setTicket(e.currentTarget.value)} /></label>
-      <Show when={!origin().trim()} fallback={<p class="fine">Your handle and origin become public. Only submit a proof of public profile data.</p>}>
+      <Show when={!inferredHost()} fallback={<p class="fine">Your handle and origin become public. Only submit a proof of public profile data.</p>}>
         <Field name="Treasury address in hex" value={treasury()} set={setTreasury} />
         <Field name="Fee in lamports" value={fee()} set={setFee} numeric />
         <Field name="Term in slots" value={slots()} set={setSlots} numeric />
@@ -194,7 +208,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       <Go of={go} name="Take it" busy="Proving it and waiting for a batch…" quiet={names().length > 0} />
     </form>
     <details><summary>Register under your owner key</summary>
-      <p class="fine">Use the name above as a path under your wallet’s public owner key. Share the full path for lookup. This leaves the bare handle available.</p>
+      <p class="fine">Use the name above as a path under your wallet’s public owner key (e.g. org/pay or org/agent). Share the full path for lookup. This leaves the bare handle available.</p>
       <Go of={scoped} name="Submit scoped name" busy="Signing the record…" quiet />
     </details>
     <details><summary>Register a v2 lease or verified profile</summary>

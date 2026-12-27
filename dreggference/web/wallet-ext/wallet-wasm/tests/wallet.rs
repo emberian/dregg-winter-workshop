@@ -2521,3 +2521,63 @@ fn what_a_node_leaves_out_is_named() {
     none["exit"] = Value::Null;
     held(&none).unwrap();
 }
+
+#[test]
+fn v2_name_approval_widens_scoped_paths_and_web_handles_without_relaxing_v1() {
+    let me = me();
+    let pins = pins();
+    let req = |name: Value| json!({ "name": name });
+    let base = |n: &str| json!({ "name": n, "replaces": Value::Null, "account": me["publicKey"] });
+    // Legacy v1 bare handles stay strictly 3..=63 [a-z0-9-].
+    for bad in ["ab", "org/pay", "alice.bsky.social", "ember.software", "ember_arlynx", "-alice", "alice-"] {
+        let r = ask1("review", json!({ "request": req(base(bad)), "pins": pins })).unwrap();
+        assert!(r["refused"].is_string(), "v1 should refuse {bad}: {r}");
+    }
+    let v1_alice = ask1("review", json!({ "request": req(base("alice")), "pins": pins })).unwrap();
+    assert_eq!(v1_alice["refused"], Value::Null);
+    // Scoped paths accept multi-segment SDSI routes and short segments, and reject malformed slashes.
+    for path in ["org/pay", "org/agent", "a", "team/treasury/v2"] {
+        for mode in ["scoped_public", "scoped_secret"] {
+            let mut n = base(path);
+            n["mode"] = json!(mode);
+            let r = ask1("review", json!({ "request": req(n.clone()), "pins": pins })).unwrap();
+            assert_eq!(r["refused"], Value::Null, "{mode} {path}: {r}");
+            assert!(text_of(&r).contains(path), "{r}");
+            sign(&req(n), &r["shown"]).unwrap();
+            let job = solana2_wallet::naming::job::Job::from_bytes(&take_job().expect("job")).expect("DRGNJOB1");
+            assert_eq!(job.name, path);
+        }
+    }
+    for bad in ["", "/org/pay", "org/pay/", "org//pay", "org/-pay", "org/pay.x"] {
+        let mut n = base(bad);
+        n["mode"] = json!("scoped_public");
+        assert!(ask1("review", json!({ "request": req(n), "pins": pins })).unwrap()["refused"].is_string(), "scoped should refuse {bad}");
+    }
+    // Web-attested handles accept dotted Bluesky handles, domains, and underscores with pinned origins.
+    for (handle, origin) in [("alice.bsky.social", Some("bsky.network")), ("ember.software", Some("ember.software")), ("ember_arlynx", Some("github.com")), ("alice", None)] {
+        let mut n = base(handle);
+        n["mode"] = json!("web_attested");
+        if let Some(o) = origin { n["origin"] = json!(o); }
+        let r = ask1("review", json!({ "request": req(n.clone()), "pins": pins })).unwrap();
+        assert_eq!(r["refused"], Value::Null, "web {handle}: {r}");
+        assert!(text_of(&r).contains(handle), "{r}");
+        if let Some(o) = origin { assert!(text_of(&r).contains(o), "{r}"); }
+        sign(&req(n), &r["shown"]).unwrap();
+        let job = solana2_wallet::naming::job::Job::from_bytes(&take_job().expect("job")).expect("DRGNJOB1");
+        assert_eq!(job.name, handle);
+    }
+    for (handle, origin) in [(".alice", Some("github.com")), ("alice/pay", Some("github.com")), ("alice", Some("localhost")), ("alice", Some("bad_origin.com"))] {
+        let mut n = base(handle);
+        n["mode"] = json!("web_attested");
+        if let Some(o) = origin { n["origin"] = json!(o); }
+        assert!(ask1("review", json!({ "request": req(n), "pins": pins })).unwrap()["refused"].is_string(), "web should refuse ({handle}, {origin:?})");
+    }
+    // Mode separation: an approval for v2 scoped_public/global_handle cannot reuse v1's shown digest, and origin is forbidden outside web_attested.
+    let mut scoped_alice = base("alice");
+    scoped_alice["mode"] = json!("scoped_public");
+    let v2_alice = ask1("review", json!({ "request": req(scoped_alice.clone()), "pins": pins })).unwrap();
+    assert_ne!(v1_alice["shown"], v2_alice["shown"]);
+    assert!(sign(&req(scoped_alice.clone()), &v1_alice["shown"]).is_err());
+    scoped_alice["origin"] = json!("github.com");
+    assert!(ask1("review", json!({ "request": req(scoped_alice), "pins": pins })).unwrap()["refused"].is_string());
+}
