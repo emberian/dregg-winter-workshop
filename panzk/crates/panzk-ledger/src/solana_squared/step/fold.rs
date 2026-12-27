@@ -106,7 +106,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
         autopoietic::SHAPE, hall::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
-        super::contract::PLAIN, super::contract::BETTER,
+        super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain(FINALITY_BOOKS.iter().flat_map(|name| [

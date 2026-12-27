@@ -1,0 +1,2 @@
+reverse-order-leg	panzk-ledger	lib	-	solana_squared::step::closing::reverse_order::tests::reverse_order_checks_the_transaction_and_the_followed_block	light	-	--exact
+reverse-order-leg	panzk-ledger	lib	-	solana_squared::step::closing::reverse_order::tests::reverse_order_proves_all_three_moves	heavy	GATE_GB=32	--exact --ignored --nocapture --test-threads=1

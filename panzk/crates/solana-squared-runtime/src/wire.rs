@@ -1097,6 +1097,44 @@ fn shielded_wire_rejects_retired_tags_and_keeps_shield() {
     assert!(decode_claim_proof(&[prefix, w.finish()].concat()).is_none());
 }
 
+/// A standalone reverse leg also requires a followed block and the companion
+/// refund check. Its envelope is deliberately outside generic claim admission.
+const REVERSE_ORDER_LEG: u8 = 69;
+
+pub fn encode_reverse_order_leg(leg: &panzk_zkvm::solana_squared::step::closing::ProvenLeg) -> Result<Vec<u8>, String> {
+    use panzk_zkvm::solana_squared::step::closing::reverse_order::NAME;
+    let shape = crate::core::installed(NAME)?.digest();
+    if leg.key.shapes != [shape] || leg.shape.digest() != shape || leg.key.asset != 0 {
+        return Err("unregistered reverse order leg".into());
+    }
+    let mut w = BinWriter::new();
+    w.u8(REVERSE_ORDER_LEG);
+    w.bytes(&leg.node_bytes().map_err(|e| format!("reverse order proof: {e:?}"))?);
+    Ok(w.finish())
+}
+
+/// Check a standalone statement against the receiver's own view of the chain.
+/// Supply the companion notes program proof exactly for a refund.
+pub fn verify_reverse_order_leg(
+    wire: &[u8],
+    order: &ReverseLeg,
+    seen: &panzk_zkvm::solana_squared::market_evidence::Seen,
+    inst: &Root,
+    claims: &[panzk_zkvm::solana_squared::step::claims::Claim],
+    fund_salt: Option<Root>,
+    notes: Option<&ProgramCall>,
+) -> Result<(), String> {
+    use panzk_zkvm::solana_squared::step::closing::{Place, reverse_order::{NAME, ReverseOrderLeg}};
+    let mut r = BinReader::new(wire);
+    let bytes = r.u8().filter(|&tag| tag == REVERSE_ORDER_LEG)
+        .and_then(|_| r.slice(ProgramCall::MAX_BYTES)).filter(|_| r.is_empty())
+        .ok_or("invalid reverse order envelope")?;
+    let place = claims.first().and_then(|c| Place::of(inst, c)).ok_or("missing reverse order claim")?;
+    let shape = crate::core::installed(NAME)?.digest();
+    ReverseOrderLeg::new(shape, order, place, seen, fund_salt)?
+        .check_call(&ProgramCall::from_node_bytes(bytes)?, claims, notes)
+}
+
 /// What shows a claim, by itself: as a prover's job has it.
 pub fn encode_claim_proof(p: &Proof) -> Result<Vec<u8>, String> {
     let mut w = BinWriter::new();

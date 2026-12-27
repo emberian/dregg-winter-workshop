@@ -448,3 +448,7 @@ root = "PanZk.Zkvm.PayWordLegEmit"
 [[lean_exe]]
 name = "studio-move-emit"
 root = "StudioMoveEmit"
+
+[[lean_exe]]
+name = "ssq-reverse-order-emit"
+root = "SsqReverseOrderEmit"
