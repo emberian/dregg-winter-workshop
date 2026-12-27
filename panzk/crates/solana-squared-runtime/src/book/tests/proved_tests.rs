@@ -32,6 +32,7 @@ impl Street {
         let (sequencer, member) = (env(1), env(2));
         let state = DeskState::genesis(&member, m).unwrap();
         let mut t = Two::new(sequencer, member, state);
+        t.sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         assert!(t.member.claimless && t.member.proved);
         let keys = [Keys::new([1; 32]), Keys::new([2; 32])];
         let at = [0, 1].map(|i: usize| home_of(&keys[i].vk(), None, &PLAIN, 0));
@@ -971,4 +972,94 @@ fn a_ledger_inside_opens_settles_and_reads_back() {
     assert_eq!((again.below[&account].batches, again.below[&account].ledger.accounts().count()), (1, 2));
     s.t.state.below.clear();
     assert!(DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).is_err_and(|e| e.contains("without its state")));
+}
+
+#[test]
+fn shared_clob_persists_receipts_and_labels_only_the_bound_key() {
+    use panzk_zkvm::solana_squared::fission_lob::{LobOp,Quote,SCALE,shared};
+    let mut s = Street::new();
+    let e = s.t.member.markets.clone().unwrap();
+    let (market,_) = e.shared.unwrap();
+    let key = PoolKey { terms:e.terms,asset:e.asset };
+    let buy = s.bounded(1,e.book,Some(u64::MAX.into()));
+    let start = s.t.batch(&[],vec![buy],&[]);
+    assert!(start.results[0].is_ok(),"{:?}",start.results);
+    let amount = u64::try_from(s.has(1)[1]/2).unwrap().min(40_000);
+    assert!(amount > 1);
+    let quote = |qty| LobOp::Quote { maker:1,quote:Quote { slot:0,ask:false,price:SCALE,qty } };
+    let take = LobOp::Take { ask:Ask { sell:true,amount,least:1 },limit:Some(SCALE) };
+    let mut book = shared::Book::default();
+    for (i,op) in [(0,quote(shared::MIN_QUOTE)),(1,take),(0,quote(0))] {
+        let actor = s.at[i];
+        let n = vk_account(&s.t.state.ledger,&actor).unwrap().nonce;
+        let until = s.t.state.ledger.slot + 2;
+        let f = shared::preview(&book,&key,shared::Action {market,actor,op,once:n}).unwrap();
+        let claim = Claim::Leg { tx:f.tx,key:actor,before:PLAIN,commitment:PLAIN,moves:f.other(FEE).unwrap(),slot:until,nonce:n,vk:s.keys[i].vk() };
+        let signature_hex = hex::encode(s.keys[i].sign(n,&claim.digest(&s.t.member.inst).unwrap()).unwrap().to_bytes());
+        let act = match op {
+            LobOp::Quote { maker,quote:q } => MarketAct::Quote { book:market,owner_key:actor,signer_pubkey_hex:String::new(),slot:maker,ask:q.ask,price:q.price,qty:q.qty,fee:FEE,until,once:Some(n),signature_hex },
+            LobOp::Take { ask,.. } => MarketAct::Order { venue:market,owner_key:actor,signer_pubkey_hex:String::new(),sell:ask.sell,amount,least:1,limit:Some(SCALE.to_string()),fee:FEE,until,once:Some(n),signature_hex },
+        };
+        let a = s.t.batch(&[],vec![MempoolAction::Market { act }],&[]);
+        assert!(a.results[0].is_ok(),"{:?}",a.results);
+        assert_eq!(a.batch.claims().len(),1);
+        s.t.state = DeskState::from_bytes(&s.t.member,&s.t.state.to_bytes()).unwrap();
+        let m = s.t.state.markets.as_ref().unwrap();
+        assert_eq!(m.shared.as_ref(),Some(&f.after));
+        let view = markets::view(&s.t.member,&s.t.state);
+        let v = view["books"].as_array().unwrap().iter().find(|v| v["shared"] == true).unwrap();
+        assert_eq!(v["takersOnly"],false);
+        assert_eq!(v["proofMode"],"l1_proof");
+        let mut wrong = e.clone();
+        wrong.shared = Some((market,[0;4]));
+        assert!(!wrong.known_shared(&market,m,&s.t.state.ledger));
+        book = f.after;
+    }
+    assert!(book.receipt(1).is_none());
+}
+
+#[test]
+fn shared_clob_covers_the_flow_residual_under_the_bound_key() {
+    use panzk_zkvm::solana_squared::{fission_lob::{LobOp,Quote,SCALE,shared},flow_curve::FlowSide};
+    let mut s = Street::new();
+    let pool = s.t.member.pool.clone().unwrap();
+    assert!(pool.shielded.on_l1());
+    let e = s.t.member.markets.clone().unwrap();
+    let (market,_) = e.shared.unwrap();
+    let actor = s.at[1];
+    let buy = s.bounded(1,e.book,Some(u64::MAX.into()));
+    assert!(s.t.batch(&[],vec![buy],&[]).results[0].is_ok());
+    let qty = shared::MIN_QUOTE;
+    assert!(s.has(1)[1] >= i128::from(qty));
+    let n = vk_account(&s.t.state.ledger,&actor).unwrap().nonce;
+    let until = s.t.state.ledger.slot + 3;
+    let key = PoolKey { terms:e.terms, asset:e.asset };
+    let op = LobOp::Quote { maker:1,quote:Quote { slot:0,ask:true,price:SCALE,qty } };
+    let f = shared::preview(&shared::Book::default(),&key,shared::Action { market,actor,op,once:n }).unwrap();
+    let claim = Claim::Leg { tx:f.tx,key:actor,before:PLAIN,commitment:PLAIN,moves:f.other(FEE).unwrap(),slot:until,nonce:n,vk:s.keys[1].vk() };
+    let signature_hex = hex::encode(s.keys[1].sign(n,&claim.digest(&s.t.member.inst).unwrap()).unwrap().to_bytes());
+    let act = MarketAct::Quote { book:market,owner_key:actor,signer_pubkey_hex:String::new(),slot:1,ask:true,price:SCALE,qty,fee:FEE,until,once:Some(n),signature_hex };
+    let post = s.t.batch(&[],vec![MempoolAction::Market {act}],&[]);
+    assert!(post.results[0].is_ok(),"{:?}",post.results);
+    let mut who = [Trader::new(0),Trader::new(1)];
+    let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex:hex::encode(w.payee().0) }).collect();
+    let funded = s.t.batch(&[(pool.faucet,1 << 44)],pays,&[]);
+    assert!(funded.results.iter().all(Result::is_ok),"{:?}",funded.results);
+    let until = s.t.state.tip.slot + 3;
+    let orders = [
+        who[0].offer_with(&s.t,false,456*pool.ladder.collateral(FlowSide::Buy,75).unwrap(),75,until,FlowOrderCrowd::TradeNow),
+        who[1].offer_with(&s.t,true,pool.ladder.collateral(FlowSide::Sell,50).unwrap(),50,until,FlowOrderCrowd::TradeNow),
+    ];
+    let before = s.t.state.pool;
+    let batch = s.t.batch(&[],orders.into_iter().map(|o|o.0).collect(),&[]);
+    assert!(batch.results.iter().all(Result::is_ok),"{:?}",batch.results);
+    batch.tape.run().unwrap();
+    let fees = &s.t.state.cleared.as_ref().unwrap().flow_curve.as_ref().unwrap().fees;
+    assert_eq!(fees.shared_book,Some(hex::encode(address_of(&market))));
+    assert!(fees.owed > 0 && fees.paid >= fees.owed);
+    assert_eq!(s.t.state.pool,before);
+    let receipt = s.t.state.markets.as_ref().unwrap().shared.as_ref().unwrap().receipt(1).unwrap();
+    assert_eq!((qty - receipt.slot.qty,receipt.slot.owed),(fees.paid,fees.gave-fees.pool_fee));
+    assert!(batch.proofs.iter().any(|p| matches!(p,Proof::Proven(_))));
+    assert!(batch.proofs.iter().any(|p| matches!(p,Proof::Shielded(_))));
 }

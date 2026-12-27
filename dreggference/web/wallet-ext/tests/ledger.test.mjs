@@ -787,13 +787,20 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
     };
     const baseFetch = globalThis.fetch;
     const address = "99".repeat(32);
-    let enabled = false;
+    let enabled = false, firstShared = false;
     globalThis.fetch = async (url, init) => {
       const p = new URL(url).pathname;
       if (p === "/markets") {
         const m = baseMarkets({ book: "l1_proof" });
         m.books[0].takersOnly = true;
-        if (enabled) m.ownBookProofMode = "l1_proof";
+        if (firstShared) {
+          m.ownBookProofMode = "circuit_checked";
+          m.openSharedBook = { address: "98".repeat(32), proofMode: "l1_proof" };
+        } else if (enabled) {
+          m.ownBookProofMode = "l1_proof";
+          m.books.push({ ...m.books[0], house: false, shared: true, address: "98".repeat(32), nextOrderId: "259",
+            takersOnly: false, makers: [], slots: [{ maker: 0, price: "0", qty: "0", owed: "0", ask: false }] });
+        }
         return Response.json({ ok: m });
       }
       if (p === "/markets/quote") {
@@ -836,6 +843,17 @@ test("on a proof-settled network, Ledger refuses value-moving acts to unproved o
       await ledger.rest(true, 1_000_000n, 100n);
       assert.equal(submitted[1].once, 1024);
       wallet.approve = prevApprove;
+      const shared = { address: "98".repeat(32) };
+      await assert.rejects(ledger.rest(true, 1_000_000n, 99_999n, undefined, shared), /minimum/);
+      await ledger.rest(true, 1_000_000n, 100_000_000n, undefined, shared);
+      assert.equal(submitted[2].slot, 259);
+      assert.equal(submitted[2].once, 1);
+      assert.deepEqual(approved.at(-1).update.what.sharedListing.slip.slice(3, 5), [0n, 259n]);
+      await assert.rejects(ledger.rest(true, 0n, 0n, 0, { ...shared, orderId: "1" }), /no longer yours/);
+      firstShared = true;
+      await ledger.rest(false, 1_000_000n, 100_000_000n, undefined, shared);
+      assert.equal(submitted[3].slot, 1);
+      assert.equal(approved.at(-1).update.what.sharedListing.market, shared.address);
     } finally { globalThis.fetch = baseFetch; }
   }
 

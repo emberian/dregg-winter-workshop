@@ -276,3 +276,116 @@ fn one_time_maker_settles_fills_and_reclaims_in_the_vault() {
     l.claim(&good, &above, 0, 40_000).unwrap();
     assert_eq!(l.svm.get_balance(&recipient), Some(before + 40_000));
 }
+
+#[test]
+fn shared_book_three_makers_sweep_collect_and_exit() {
+    use panzk_zkvm::solana_squared::fission_lob::{Answer, LobOp, Quote, SCALE, shared};
+    use panzk_zkvm::solana_squared::step::closing::ProvenLeg;
+    let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let dir = sem_vm.join("verifier");
+    let keys = TreeKeys::read(&dir).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
+    let shape = closing::descriptor(&dir, shared::NAME).unwrap();
+    let none = Rate { parts: 0, cap: 0 };
+    let key = PoolKey { terms: Terms { fee: none, transfer: none }, asset: TOKEN };
+    let registration = fission_child::key_of(&key, shape.digest());
+    let mut c = step_ledger(solana_key(&L1::vault_address().to_bytes()));
+    let signers = [71,72,73,74].map(|n| Keys::new([n;32]));
+    let actors = [A,[0x41;32],[0x72;32],B].map(|a| root_of(&a));
+    let start = [1,0,0,0];
+    c.ledger = StepLedger::genesis(actors.into_iter().enumerate().map(|(i,actor)| {
+        let mut account = step::account(&signers[i].vk(), &start);
+        let StepAccount::Vk(v) = &mut account else { unreachable!() };
+        v.port = vec![(0,0),(TOKEN,if i == 3 { 0 } else { 100_000_000 })];
+        (actor,account)
+    }).collect(), &[]).unwrap();
+    let (inst, genesis) = (c.chain.instance(), c.ledger.commitment());
+    let mut b = c.batch();
+    b.deposit(actors[3],300_000_000).unwrap();
+    b.register(registration.bound_vk()).unwrap();
+    let mut opening = shared::Book::default();
+    let market = b.create(registration.bound_vk(),None,opening.commitment(),0).unwrap();
+    let quote = |maker,price,qty| LobOp::Quote { maker, quote: Quote { slot: 0, ask: true, price, qty } };
+    let buy = LobOp::Take { ask: Ask { sell: false, amount: 300_000_000, least: 250_000_000 }, limit: Some(2*SCALE) };
+    let mut shown = vec![];
+    for (j,(i,op,answer)) in [
+        (0,quote(1,2*SCALE,100_000_000),Answer::Moved([0,-100_000_000])),
+        (1,quote(2,SCALE,100_000_000),Answer::Moved([0,-100_000_000])),
+        (2,quote(3,SCALE,100_000_000),Answer::Moved([0,-100_000_000])),
+        (3,buy,Answer::Paid(250_000_000)),
+        (2,quote(3,0,0),Answer::Moved([100_000_000,0])),
+        (0,quote(1,0,0),Answer::Moved([100_000_000,50_000_000])),
+        (1,quote(2,0,0),Answer::Moved([100_000_000,0])),
+    ].into_iter().enumerate() {
+        let actor = actors[i];
+        let nonce = b.ledger().get(&actor).unwrap().as_vk().unwrap().nonce;
+        let count = b.ledger().get(&market).unwrap().as_vk().unwrap().nonce;
+        let action = shared::Action { market, actor, op, once: nonce };
+        let timer = Instant::now();
+        let (f,proof) = shared::prove(&opening,&key,action,inst,count,b.ledger().slot,[101+j as u8;32]).unwrap();
+        let ms = timer.elapsed().as_millis();
+        let rows: usize = shared::program().regions().iter().zip(shared::room().activations)
+            .map(|(r,n)| r.system.num_rows()*n).sum();
+        eprintln!("shared {j} steps={} region_rows={rows} proof_bytes={} prove_ms={ms}",f.steps,proof.proof.to_bytes().len());
+        assert_eq!(f.answer,answer);
+        if i == 3 { assert_eq!(f.steps,3); }
+        let other = f.other(0).unwrap();
+        let word = b.leg_digest_until(&f.tx,&actor,&start,&other,nonce,4).unwrap();
+        let by = Auth::SignedUntil(signers[i].sign(nonce,&word).unwrap(),4);
+        let legs = vec![
+            StepLeg { key: market, commitment: f.after.commitment(), moves: f.moves, auth: Auth::Claimed },
+            StepLeg { key: actor, commitment: start, moves: other, auth: by },
+        ];
+        b.transaction(&Transaction { salt: f.salt, legs, ..Transaction::default() }).unwrap();
+        shown.push(ProvenLeg { key: registration.clone(), shape: shape.clone(), proof });
+        opening = f.after;
+    }
+    assert_eq!(opening.reserves.holds(),[0,0]);
+    let users = users();
+    let above = [addr(&users.alice),addr(&users.bob),addr(&users.carol)].map(|addr| Exit::pay(addr,100_000_000));
+    let exits: Vec<_> = [addr(&users.alice),addr(&users.bob),addr(&users.carol)].map(|addr| Crossing::value(root_of(&addr),100_000_000)).into();
+    let salt = [88,7,0,0];
+    let tx = tx_of(&salt,&exits,actors[..3].iter().copied());
+    let legs = (0..3).map(|i| {
+        let key = actors[i];
+        let nonce = b.ledger().get(&key).unwrap().as_vk().unwrap().nonce;
+        let moves = Moves::lamports(-100_000_000);
+        let word = b.leg_digest(&tx,&key,&start,&moves).unwrap();
+        StepLeg { key, commitment: start, moves, auth: Auth::Signed(signers[i].sign(nonce,&word).unwrap()) }
+    }).collect();
+    b.transaction(&Transaction { salt,legs,exits,..Transaction::default() }).unwrap();
+    let claims = b.claims().to_vec();
+    let (mut child,after) = b.prove_child("open",[110;32]).unwrap();
+    let close = closing_book();
+    assert_eq!(claims.len(),shown.len());
+    for (i,call) in shown.iter().enumerate() {
+        let mut one = vec![Shown::Left;shown.len()-i];
+        one[0] = Shown::Bound(&claims[i],call);
+        child = close.prove_child(&inst,&keys,&child,&one,[111+i as u8;32]).unwrap();
+    }
+    assert!(child.claims.is_empty());
+    let proof = root.prove_l1(&inst,&keys,&child,Opening1::EVERYDAY,[121;32]).unwrap();
+    let programs = room_programs(fold::ROOT);
+    let digest = H.keccak256(&[&[0xFF;4][..],machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis,step_name(&c,&[digest]));
+    l.svm.airdrop(&l.payer.pubkey(),1_000_000_000_000).unwrap();
+    l.deposit(300_000_000,B);
+    let key = l.seal(&proof,&programs);
+    let words = proof.words().unwrap();
+    let bad = changed(&key.words,&programs.book,&words,key.words[key_word::STATEMENT] as usize + 11);
+    let (mutated,_) = l.upload(&key,&bad,95);
+    assert_eq!(Unchecked::Program as u32,202);
+    assert!(refused_by(l.check(&key,mutated,&bad),Unchecked::Program));
+    let (check,_) = l.upload(&key,&words,96);
+    l.check(&key,check,&words).unwrap();
+    l.tell(check,&child.deposits,&child.exits,&[digest]).unwrap();
+    let good = header_of(&l,&genesis,after.commitment(),&above);
+    l.settle_with(&good,&l.certificate(&good,&[0,1,2]),true,&[check]).unwrap();
+    for (i,addr) in [addr(&users.alice),addr(&users.bob),addr(&users.carol)].into_iter().enumerate() {
+        let recipient = Pubkey::new_from_array(addr);
+        l.svm.airdrop(&recipient,1_000_000).unwrap();
+        let before = l.svm.get_balance(&recipient).unwrap();
+        l.claim(&good,&above,i,100_000_000).unwrap();
+        assert_eq!(l.svm.get_balance(&recipient),Some(before+100_000_000));
+    }
+}

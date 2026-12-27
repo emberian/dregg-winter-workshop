@@ -6,6 +6,7 @@ import PanZk.Zkvm.ProofFission.Sound
 import PanZk.Zkvm.ProofFission.ClmmSound
 import PanZk.Zkvm.ProofFission.OrderbookSound
 import PanZk.Zkvm.ProofFission.OrderbookBound
+import PanZk.Zkvm.ProofFission.OrderbookShared
 import PanZk.Zkvm.BoundLegBook
 import PanZk.Zkvm.ProofFission.CpmmLp
 import PanZk.Zkvm.SamasikaBook.Sound
@@ -47,6 +48,7 @@ def stateBooks (_ : Unit) : List (String × ByteArray × List UInt8) :=
    ("clmm_fission.semstate", ProofFission.Clmm.clmmStateBook, ProofFission.Clmm.clmmBookDigest),
    ("lob_fission.semstate", ProofFission.Lob.lobStateBook, ProofFission.Lob.lobBookDigest),
    ("lob_personal.semstate", ProofFission.Lob.Personal.stateBook, ProofFission.Lob.Personal.bookDigest),
+   ("lob_shared.semstate", ProofFission.Lob.Shared.stateBook, semBookDigest ProofFission.Lob.Shared.stateBook),
    ("bound_leg.semstate", FrozenProgram.BoundLegBook.boundLegStateBook, semBookDigest FrozenProgram.BoundLegBook.boundLegStateBook),
    ("cpmm_lp_burn.semstate", ProofFission.CpmmLp.cpmmLpBurnStateBook, semBookDigest ProofFission.CpmmLp.cpmmLpBurnStateBook),
    ("cpmm_lp_mint.semstate", ProofFission.CpmmLp.cpmmLpMintStateBook, semBookDigest ProofFission.CpmmLp.cpmmLpMintStateBook),

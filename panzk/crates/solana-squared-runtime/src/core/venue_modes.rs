@@ -103,7 +103,7 @@ impl ProofMode {
 
     pub(crate) fn fission(env: &Env, state: &DeskState, at: &panzk_zkvm::solana_squared::step::Root) -> Self {
         if env.proved && env.markets.as_ref().is_some_and(|e| {
-            e.has_proved_key(&state.ledger, at) || state.markets.as_ref()
+            e.has_proved_key(&state.ledger, at) || state.markets.as_ref().is_some_and(|m| e.known_shared(at,m,&state.ledger)) || state.markets.as_ref()
                 .and_then(|m| m.books.get(at))
                 .is_some_and(|book| *at != e.book && e.known_listing(at, book, &state.ledger))
         }) {
@@ -246,6 +246,9 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     }
     if let Some((e, m)) = env.markets.as_ref().zip(state.markets.as_ref()) {
         add("clmm", address_of(&e.clmm), ProofMode::fission(env, state, &e.clmm));
+        if let Some((k,_)) = e.shared.filter(|(k,_)| e.known_shared(k,m,&state.ledger)) {
+            add("orderbook", address_of(&k), ProofMode::fission(env,state,&k));
+        }
         for k in m.books.keys() {
             add("orderbook", address_of(k), ProofMode::fission(env, state, k));
         }

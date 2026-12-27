@@ -225,7 +225,7 @@ pub struct Env {
     /// L1 checks proofs of the batches, and then what they leave as well ([`crate::l1_shown`]).
     pub proved: bool,
     /// This room proves the closed batch itself. A separate L1 claim check cannot discharge a claim in it.
-    custody_room: bool,
+    pub(crate) custody_room: bool,
     /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): a proof's room has to have a draw slot (including custody vaults via `custody_room::ROOM`), and L1's own run knows no such item.
     drawable: bool,
     /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
@@ -334,6 +334,13 @@ impl Env {
         let solana = m.solana_chain()?;
         world.chains.extend(solana.iter().map(|c| (c.digest(), c.clone())));
         let pool = PoolEnv::of(m)?;
+        let markets = m.genesis_markets.as_ref().map(|c| MarketsEnv::of(c).map(|e| MarketsEnv { inst: of.instance(), ..e })).transpose()?;
+        if let Some((e,p)) = markets.as_ref().zip(pool.as_ref())
+            && let Some((address,vk)) = e.shared
+            && e.asset == p.shielded.asset && p.shielded.on_l1() && !m.execution.custody_room()
+        {
+            world.shared_clob = Some((address,vk,p.notes,e.asset));
+        }
         world.market = pool.as_ref().and_then(|p| p.proved).map(|p| p.shape);
         world.venue_shapes = m.genesis_markets.as_ref().and_then(|m| m.proof_shapes);
         if let Some(shapes) = world.venue_shapes {
@@ -405,7 +412,7 @@ impl Env {
             },
             pool,
             dregg_asset: panzk_zkvm::solana_squared::step::asset_of(&short(&solana_key(&m.dregg_mint()?))),
-            markets: m.genesis_markets.as_ref().map(|c| MarketsEnv::of(c).map(|e| MarketsEnv { inst: of.instance(), ..e })).transpose()?,
+            markets,
             house: None,
             claimless: true,
             proved: true,
@@ -549,6 +556,13 @@ impl Env {
                 if self.proved && self.markets.as_ref().and_then(|e| e.proved_market(venue)).is_some() => {
                 if !signer_pubkey_hex.is_empty() { return Err(UNSIGNED.into()); }
                 Ok(())
+            }
+            MempoolAction::Market { act } if self.proved && self.markets.as_ref().is_some_and(|e| e.shared_act(act)) => {
+                match act {
+                    MarketAct::Quote { signer_pubkey_hex, once:Some(_), .. } | MarketAct::Order { signer_pubkey_hex, limit:Some(_), once:Some(_), .. }
+                        if signer_pubkey_hex.is_empty() => Ok(()),
+                    _ => Err("sign an exact shared fill with the account nonce and price".into()),
+                }
             }
             MempoolAction::Market { act } if self.proved && self.markets.as_ref().is_some_and(|e| e.personal(act)) => {
                 match act {
@@ -1836,6 +1850,9 @@ pub struct FlowFees {
     pub crossed: [u64; 2],
     /// Whether they crossed with resting dark-ladder liquidity, and not with the pool.
     pub ladder: bool,
+    /// The authenticated CLOB that covered this residual, if any.
+    #[serde(default,skip_serializing_if = "Option::is_none")]
+    pub shared_book: Option<String>,
     /// The self-funding venue that they crossed with, by its address in hex, where it paid more than the pool and the dark ladder ([`markets::venue_for_flow_ask`]); the fee that
     /// the venue took of the crossing, `κG + κ'R` of what moved; and what of that fee came back to the batch. The rest is the venue's shares' and its two pots'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1873,7 +1890,7 @@ impl FlowClearedSummary {
             "venue": self.venue_id_hex, "seq": dec(self.log_seq), "orders": self.order_count, "tick": self.clearing_tick, "lots": dec(self.matched_lots), "fee": dec(self.fee),
             "crossedIn": dec(x.crossed[0]), "crossedOut": dec(x.crossed[1]), "ladder": x.ladder, "gave": dec(x.gave), "paid": dec(x.paid), "owed": dec(x.owed),
             "poolFee": dec(x.pool_fee), "withheld": dec(x.withheld), "settlerFee": dec(x.settler_fee), "clearingFee": dec(x.clearing_fee),
-            "selfFundingVenue": x.venue, "venueFee": dec(x.venue_fee), "venueBack": dec(x.venue_back),
+            "sharedBook": x.shared_book, "selfFundingVenue": x.venue, "venueFee": dec(x.venue_fee), "venueBack": dec(x.venue_back),
             "reserveGain": x.reserve_gain.map(|n| n.to_string()), "reserve": x.reserve.map(dec), "unclaimed": dec(x.unclaimed),
         })
     }
@@ -2907,6 +2924,7 @@ pub(crate) struct Work {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FlowWay {
     Pool,
+    Shared,
     /// Resting `DarkLadder` liquidity.
     Ladder,
     /// The self-funding venue at this address ([`markets::venue_for_flow_ask`]).
@@ -3053,6 +3071,8 @@ pub const MOST_ITEMS: usize = 16 << 20;
 
 pub struct Draft {
     w: Work,
+    /// Draft admission and replay execute the shared state book without proving.
+    prove_shared: bool,
     opening_fees: u64,
     deposits: Vec<Deposit>,
     swaps: flow_orders::Orders<FlowSwap>,
@@ -5382,6 +5402,7 @@ impl Draft {
         w.fits(env)?;
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
         Ok(Draft {
+            prove_shared: false,
             w,
             opening_fees,
             deposits,
@@ -5544,6 +5565,22 @@ impl Draft {
     }
 
     /// Check an action, committing any immediate moves only once every check passes.
+    fn shared_order(&mut self, env: &mut Env, act: &MarketAct) -> Result<Value,String> {
+        env.code_below()?;
+        let prove = self.prove_shared;
+        // This is a two-leg, no-exit transaction. Run it at its actual
+        // position, including earlier makers and takers in this batch.
+        let r = self.w.try_append(|w| {
+            let response = w.shared_fill(env,act,prove)?;
+            w.fits(env)?;
+            env.checked(|| w.run_check())?;
+            env.takes()?;
+            Ok(response)
+        })?;
+        self.w.state.shown_to(env);
+        Ok(r)
+    }
+
     fn read(&mut self, env: &mut Env, item: &PublicItem) -> Result<Step, String> {
         self.may_take(env, &item.action)?;
         match &item.action {
@@ -5591,6 +5628,10 @@ impl Draft {
                     _ => return Err("an envelope fee requires a payer, a positive amount and its signature together".into()),
                 }
                 Ok(Step::GgEnvelope(pkt))
+            }
+            MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.shared_act(act)) => {
+                let told = self.shared_order(env,act)?;
+                Ok(Step::Moves { told, back: None })
             }
             MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.personal(act)) => {
                 let told = tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), Env::takes)?;
@@ -5912,10 +5953,14 @@ impl Draft {
     fn pay_flow(&mut self, env: &Env, public: &PublicPart, prove: bool, p: &PoolEnv, of: &[usize], opened: &OpenedFlow) -> Result<Option<(FlowClear, FlowFees)>, String> {
         let (notes, pool) = self.w.state.notes.as_deref().zip(self.w.state.pool).ok_or("no shielded account")?;
         let clears = opened.candidates(notes.key.on_l1());
-        // L1 follows a residual with a pool proof alone. Elsewhere quote only the
+        // A bound shared book can close inside the batch, leaving the notes' claim to L1. Elsewhere quote only the
         // ladder whose terms and current book the account in this batch commits to.
         let markets = self.w.state.markets.as_ref().filter(|_| !notes.key.on_l1());
         let ledger = self.w.batch.ledger();
+        let shared_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e,m)| {
+            env.proved && !env.custody_room && notes.key.on_l1() && e.asset == p.shielded.asset &&
+                e.shared.is_some_and(|(k,_)| e.known_shared(&k,m,ledger))
+        });
         let dl_ctx = env.markets.as_ref().zip(markets).filter(|(e, m)| {
             e.dark_ladder_key.asset == p.shielded.asset
                 && ledger.get(&e.dark_ladder).and_then(Account::as_vk).is_some_and(|v| {
@@ -5937,7 +5982,9 @@ impl Draft {
             let full = Ask { least: crossing.owed, ..*ask };
             let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, full)).map(|(_, paid, ..)| paid);
             let venue_paid = markets.and_then(|m| markets::venue_for_flow_ask(m, ledger, slot, p.shielded.asset, &full));
-            let ways = [pool_paid.map(|n| (n, FlowWay::Pool)), ladder_paid.map(|n| (n, FlowWay::Ladder)), venue_paid.map(|(home, fill)| (fill.paid, FlowWay::Venue(home)))];
+            let shared_paid = shared_ctx.and_then(|(e,m)| e.cross(m,p.notes,full,self.w.state.seq))
+                .and_then(|(_,f)| if let panzk_zkvm::solana_squared::fission_lob::Answer::Paid(n) = f.answer { Some(n) } else { None });
+            let ways = [shared_paid.map(|n| (n,FlowWay::Shared)), pool_paid.map(|n| (n, FlowWay::Pool)), ladder_paid.map(|n| (n, FlowWay::Ladder)), venue_paid.map(|(home, fill)| (fill.paid, FlowWay::Venue(home)))];
             ways.into_iter().flatten().filter(|(paid, way)| *way == FlowWay::Pool || *paid >= crossing.owed).max_by_key(|w| w.0)
         };
         // The clearing that is paid, and the grains that cross by it: nobody chooses ([`amm::flow_route`]).
@@ -6045,12 +6092,27 @@ impl Draft {
         let (cms, nfs, pairs, amounts) = (f.made(&p.shielded), f.nullifiers(), f.paid.notes.clone(), f.paid.amounts.clone());
         let m = notes.flowed(f, self.w.slot(), Some(opened))?;
         let asset = p.shielded.asset;
-        let salt = [self.w.state.seq, FLOW_SALT, 0, 0];
+        let mut salt = [self.w.state.seq, FLOW_SALT, 0, 0];
         let mut legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed)];
         let mut proofs = vec![Some(Proof::Shielded(Box::new(m.leg)))];
         let mut tx_fee = 0u64;
         if let Some(ask) = ask {
-            if let FlowWay::Venue(home) = way {
+            if way == FlowWay::Shared {
+                let (e,markets) = shared_ctx.ok_or("missing shared order book")?;
+                let at = markets.shared.as_ref().ok_or("missing receipt tree")?;
+                let full = Ask { least:fees.owed,..ask };
+                let (a,fill) = e.cross(markets,p.notes,full,self.w.state.seq).ok_or("shared book no longer fills the residual")?;
+                if fill.answer != panzk_zkvm::solana_squared::fission_lob::Answer::Paid(fees.paid) { return Err("shared residual price changed".into()); }
+                let (first,proof) = self.w.shared_leg(env,e,at,a,&fill,prove)?;
+                fees.shared_book = Some(hex::encode(address_of(&a.market)));
+                salt = fill.salt;
+                legs.insert(0,first);
+                proofs.insert(0,proof);
+                fees.pool_fee = fill.after.reserves.fees - at.reserves.fees;
+                fees.withheld = fill.after.reserves.withheld - at.reserves.withheld;
+                self.w.state.markets.as_mut().ok_or("no markets")?.shared = Some(fill.after);
+                self.w.mark_recursive();
+            } else if let FlowWay::Venue(home) = way {
                 // One trade of the venue's, shown by its account's leg as any other: its fee is the shares' and the two pots', and of a purchase's lamports what its whole
                 // lots do not take is the proposer's, as with the dark ladder.
                 let venues = &mut self.w.state.markets.as_mut().ok_or("no venue")?.venues;
@@ -6489,6 +6551,10 @@ impl Draft {
         match &a {
             // The seats sum the orders of the inputs that they sealed, and what an envelope holds is in none of those.
             MempoolAction::FlowCurveOrder { .. } => Err("an order of the flow curve in an envelope: it is encrypted as it is, so send it by itself".into()),
+            MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.shared_act(act)) => {
+                self.shared_order(env,act)?;
+                Ok(())
+            }
             MempoolAction::Market { act } if env.proved && env.markets.as_ref().is_some_and(|e| e.personal(act)) => {
                 tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), |_| Ok(()))?;
                 Ok(())
@@ -7194,6 +7260,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     // (1) L1 inbox entries in the order they were posted.
     let next = public.entries().ok().filter(|_| public.inbox == pre.ledger.inbox).unwrap_or_default();
     let mut d = Draft::new(env, pre, &next).or_else(|_| Draft::new(env, pre, &[]))?;
+    d.prove_shared = prove;
 
     // (2) Public actions, preserving exact 1-to-1 `results` indices without carrier lag
     let mut results: Vec<Result<Value, String>> = Vec::with_capacity(public.items.len());

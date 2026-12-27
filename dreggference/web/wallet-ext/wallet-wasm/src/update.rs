@@ -85,6 +85,8 @@ choice! {
         Order { market: H32, asset: Num, sell: bool, amount: Num, least: Num, limit: Option<[Num; 2]> },
         /// Two receipt blocks for a personal book. The one-time leg binds the exact net moves.
         Listing { market: H32, asset: Num, slip: [Num; 8] },
+        /// Slot zero in the projection, stable order ID in the second block.
+        SharedListing { market: H32, asset: Num, slip: [Num; 8] },
         /// A sweep of a proof-settled price ladder (`DarkLadderSweep`), moving quote SOL and base tokens with `ladder`.
         Sweep { ladder: H32, asset: Num, buy: bool, tokens: Num },
         /// Direct Solana² L2 lease payment for a directory v2 registration or renewal (`leasePaidTx`).
@@ -250,14 +252,26 @@ fn text(words: &[Num]) -> Option<(u64, String)> {
     Some((asks.0, text))
 }
 
-fn listing(slip: &[Num; 8]) -> Result<[i64; 2], String> {
+fn listing(slip: &[Num; 8], shared: bool) -> Result<[i64; 2], String> {
     let [tag, a, b, c, d, x, y, z] = slip.map(|n| n.0);
     let bad = "Invalid order book receipt";
     let lim = 1u64 << 62;
     if a >= lim || b >= lim || z != 0 { return Err(bad.into()); }
     let g = match tag {
-        6 | 7 if c < 8 && d == 1 && (a != 0 || b == 0) => [x as i64, y as i64],
-        2 | 3 if a != 0 && c != 0 && c < lim && c >= b && x == 0 && y == 0 => {
+        6 | 7 if shared && c == 0 && d > 0 && d < lim => {
+            let cash = x as i64;
+            let base = y as i64;
+            if b == 0 {
+                if cash < 0 || base < 0 { return Err(bad.into()); }
+            } else {
+                let cost = (u128::from(a) * u128::from(b)).div_ceil(1_000_000);
+                if a == 0 || (tag == 7 && (cash != 0 || base != -(b as i64)))
+                    || (tag == 6 && (cost >= lim as u128 || base != 0 || cash != -(cost as i64))) { return Err(bad.into()); }
+            }
+            [cash, base]
+        }
+        6 | 7 if !shared && c < 8 && d == 1 && (a != 0 || b == 0) => [x as i64, y as i64],
+        2 | 3 if !shared && a != 0 && c != 0 && c < lim && c >= b && x == 0 && y == 0 => {
             if tag == 3 { [c as i64, -(a as i64)] } else { [-(a as i64), c as i64] }
         }
         _ => return Err(bad.into()),
@@ -296,7 +310,7 @@ impl Update {
                 (8, [&account.0[..], &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat()),
             What::Shield { account, order: None } => (6, account.0.to_vec()),
             What::Shield { account, order: Some(order) } => (7, [account.0, order.0].concat()),
-            What::Listing { market, asset, slip } => {
+            What::Listing { market, asset, slip } | What::SharedListing { market, asset, slip } => {
                 let mut data = market.0.to_vec();
                 data.extend(asset.0.to_le_bytes());
                 for n in slip { data.extend(n.0.to_le_bytes()); }
@@ -347,12 +361,12 @@ impl Update {
             What::Order { asset, amount, least, .. } if asset.0 == 0 || amount.0 == 0 || amount.0 >= 1 << 62 || least.0 >= 1 << 62 || self.fee.0 >= 1 << 62 || self.lamports.0 != 0 =>
                 return Err("An order needs a non-native asset, a positive amount, and amounts below the ledger limit.".into()),
             What::Order { .. } => {}
-            What::Listing { asset, slip, .. } if asset.0 != 0 && self.lamports.0 == 0 && self.fee.0 < 1 << 62 => {
-                if (listing(slip)?[0] - self.fee.0 as i64).unsigned_abs() >= 1 << 62 {
+            What::Listing { asset, slip, .. } | What::SharedListing { asset, slip, .. } if asset.0 != 0 && self.lamports.0 == 0 && self.fee.0 < 1 << 62 => {
+                if (listing(slip, matches!(&self.what, What::SharedListing { .. }))?[0] - self.fee.0 as i64).unsigned_abs() >= 1 << 62 {
                     return Err("Invalid order book receipt".into());
                 }
             }
-            What::Listing { .. } => return Err("Invalid order book receipt".into()),
+            What::Listing { .. } | What::SharedListing { .. } => return Err("Invalid order book receipt".into()),
             What::Sweep { asset, buy, tokens, .. } => {
                 if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 == 0 || self.lamports.0 >= 1 << 62 || self.fee.0 >= 1 << 62 {
                     return Err("A ladder sweep needs a non-native asset, positive amounts, and amounts below the ledger limit.".into());
@@ -391,7 +405,7 @@ impl Update {
     /// Everywhere else it changes the key first and draws which comes next, and where a leg begins under it. The ledger takes an order at the account's own nonce and beside no change of key, so
     /// an order's place cannot be drawn: it is signed when the change is done.
     fn places(&self, choice: u32, draw: u64, key: Option<u32>) -> Result<(Option<u64>, Option<u64>, u32), String> {
-        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::Venue { .. }));
+        let (now, list, order) = (self.nonce.0, nonces(&self.signed), matches!(self.what, What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Venue { .. }));
         let of = now / GENERATION;
         // The choice that a nonce changes the key to, if it is for that.
         let chose = |n: u64| step::LEG_KEYS.checked_sub(place_of(n)).filter(|c| *c < u64::from(step::CHOICES)).map(|c| c as u32);
@@ -474,11 +488,15 @@ impl Update {
                     info("Private notes are held by", account(&solana_key(&at.0), &me.public_key.0)),
                 ],
             ),
-            What::Listing { market, asset, slip } => {
+            What::Listing { market, asset, slip } | What::SharedListing { market, asset, slip } => {
                 let [tag, a, b, c, limit, ..] = slip.map(|n| n.0);
                 let mut e = vec![info("Venue", account(&solana_key(&market.0), &me.public_key.0))];
                 let title = if tag >= 6 {
-                    e.push(info("Slot", c.to_string()));
+                    if matches!(&self.what, What::SharedListing { .. }) {
+                        e.push(info("Shared order", limit.to_string()));
+                    } else {
+                        e.push(info("Slot", c.to_string()));
+                    }
                     e.push(info("Price per million units", a.to_string()));
                     e.push(info("Quantity", of_asset(asset.0, b)));
                     if b == 0 { "Cancel and collect" } else if tag == 7 { "Rest an ask" } else { "Rest a bid" }
@@ -486,7 +504,7 @@ impl Update {
                     e.push(info("Limit per million units", limit.to_string()));
                     "Fill an offer"
                 };
-                for (id, v) in [0, asset.0].into_iter().zip(listing(slip)?) {
+                for (id, v) in [0, asset.0].into_iter().zip(listing(slip, matches!(&self.what, What::SharedListing { .. }))?) {
                     if v != 0 {
                         let (level, label) = if v < 0 { (Level::Pay, "Pays") } else { (Level::Receive, "Receives") };
                         e.push(effect(level, label, of_asset(id, v.unsigned_abs())));
@@ -616,7 +634,7 @@ impl Update {
         } else {
             None
         };
-        if matches!(&self.what, What::Listing { .. } | What::Order { .. } | What::Venue { .. }) {
+        if matches!(&self.what, What::Listing { .. } | What::SharedListing { .. } | What::Order { .. } | What::Venue { .. }) {
             let mine = next.as_ref().unwrap_or(now);
             let (market, tx) = match &self.what {
                 What::Venue { venue, number, cash, asset, tokens, rights } => (*venue, if let Some(nonce) = plan_leg {
@@ -648,12 +666,12 @@ impl Update {
                     push_sig(mine, here, nonce, &digest, None, &mut auth, &mut uses)?;
                     tx
                 } else { [0; 4] }),
-                What::Listing { market, asset, slip } => (*market, if let Some(nonce) = plan_leg {
+                What::Listing { market, asset, slip } | What::SharedListing { market, asset, slip } => (*market, if let Some(nonce) = plan_leg {
                     let [a, b, c, d, e, f, g, h] = slip.map(|v| v.0);
                     let salt = chain(&[[a, b, c, d], [e, f, g, h], [nonce, 0, 0, 0]]);
                     let at = short(&here);
                     let tx = step::tx_of(&salt, &[], &[short(&market.0), at]);
-                    let [cash, tokens] = listing(slip)?;
+                    let [cash, tokens] = listing(slip, matches!(&self.what, What::SharedListing { .. }))?;
                     let state = short(&self.commitment.0);
                     let delta = [(cash - self.fee.0 as i64) as u64, asset.0, tokens as u64, 0];
                     let digest = chain(&[tx, at, state, delta, state, mine.vk(), inst, [1, nonce, self.until.0, 0]]);
@@ -683,7 +701,7 @@ impl Update {
         let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } | What::Venue { .. } => None,
+            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Sweep { .. } | What::DirectoryLease { .. } | What::Venue { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -701,7 +719,7 @@ impl Update {
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
             What::Sweep { buy, .. } => (vec![own(if *buy { -all } else { n - self.fee.0 as i64 })], vec![]),
             What::DirectoryLease { treasury, .. } => (vec![own(-all)], vec![(short(&treasury.0), self.lamports.0)]),
-            What::Order { .. } | What::Listing { .. } | What::Venue { .. } => unreachable!(),
+            What::Order { .. } | What::Listing { .. } | What::SharedListing { .. } | What::Venue { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();

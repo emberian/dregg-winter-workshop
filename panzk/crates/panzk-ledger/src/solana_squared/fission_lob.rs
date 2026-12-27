@@ -26,6 +26,7 @@ use crate::bushel_host::digest50;
 use crate::sem_vm::{SemExecution, SemHidingPolicy, SemOutcome, SemProveOptions, SemVmError, SemVmProgram, SemVmZkProof, StateAbi};
 
 pub mod personal;
+pub mod shared;
 
 const FUEL: u64 = 1 << 32;
 /// Lean `lobPoolTag`.

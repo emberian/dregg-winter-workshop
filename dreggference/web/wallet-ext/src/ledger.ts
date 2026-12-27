@@ -1831,7 +1831,7 @@ export class Ledger {
         }
       }
       let once: { once?: U64 } = {};
-      if ("listing" in what) {
+      if ("listing" in what || "sharedListing" in what) {
         const used = signed.uses?.at(-1)?.nonce;
         if (used === undefined) throw new Error("The wallet did not record the nonce it signed for this listing.");
         once = { once: new U64(used) };
@@ -2204,30 +2204,41 @@ export class Ledger {
     });
   }
 
-  /** An offer that rests in an order book of the wallet's own. The first one opens it, and it is closed when the last is out. Nothing of `qty` takes one out. */
-  rest(ask: boolean, price: bigint, qty: bigint, slot?: number): Promise<Entry> {
+  /** Personal offers use their own slot. Shared receipts keep a stable order number until collection. */
+  rest(ask: boolean, price: bigint, qty: bigint, slot?: number, shared?: { address: string; orderId?: string }): Promise<Entry> {
     return this.#do(qty ? "Offer in an order book" : "Offer taken out", async () => {
-      const { node, n, here } = await this.#pinned(), own = (m: Markets) => m.books.find(b => b.makers[0] === here), before = await node.state();
-      const m = await this.#markets(node), book = own(m);
-      if (book ? book.takersOnly : m.ownBookProofMode !== "l1_proof") {
+      const { node, n, here } = await this.#pinned(), own = (m: Markets) => m.books.find(b => !b.shared && b.makers[0] === here), before = await node.state();
+      const m = await this.#markets(node);
+      const book = shared ? m.books.find(b => b.shared && b.address === shared.address) : own(m);
+      if (shared && !book && m.openSharedBook?.address !== shared.address) throw new Error("The shared book changed. Refresh your offers.");
+      const mode = book ? book.proofMode : shared ? m.openSharedBook?.proofMode : m.ownBookProofMode;
+      if (shared && mode !== "l1_proof") throw new Error("Shared book settlement is unavailable.");
+      if (book ? book.takersOnly : mode !== "l1_proof") {
         throw new Error("This proof-settled order book is taker-only and does not accept resting maker quotes.");
       }
-      if (qty > 0n) this.#requireProofVenue("orderbook", venueMode(book ? book.proofMode : m.ownBookProofMode, m.venueProofs, book?.address, "orderbook"));
+      if (qty > 0n) this.#requireProofVenue("orderbook", venueMode(mode, m.venueProofs, shared?.address ?? book?.address, "orderbook"));
       if (!book && !qty) throw new Error("You have no book with an offer.");
-      const at = slot ?? (book ? book.slots.findIndex(s => s.maker === 0) : 0);
-      const address = book ? book.address : (await node.marketQuote<{ address: string }>({ venue: "own_book", maker: here })).address;
+      const at = shared && !qty ? book?.slots.findIndex(s => s.orderId === shared.orderId && s.maker !== 0 && book.makers[s.maker - 1] === here) ?? -1
+        : slot ?? (book ? book.slots.findIndex(s => s.maker === 0) : 0);
+      if (shared && at < 0) throw new Error(qty ? "The shared book is full." : "This receipt is no longer yours to collect.");
+      const id = shared ? BigInt(qty ? book?.nextOrderId ?? "1" : shared.orderId ?? "0") : 1n;
+      if (id <= 0n || id >= 1n << 62n) throw new Error("Invalid order number.");
+      const address = shared ? shared.address : book ? book.address : (await node.marketQuote<{ address: string }>({ venue: "own_book", maker: here })).address;
       if (at < 0) throw new Error("Your book has eight offers, and room for no more. Take one out first.");
       const was = book?.slots[at];
       const cost = (p: bigint, q: bigint) => (p * q + 999_999n) / 1_000_000n;
+      if (shared && qty && ((ask && qty < BigInt(m.sharedMinimum?.base ?? "100000")) || price * qty < BigInt(m.sharedMinimum?.quote ?? "100000000") * 1_000_000n)) {
+        throw new Error("The deposit is below this shared book’s minimum.");
+      }
       const oldCash = was ? (was.ask ? BigInt(was.owed) : cost(BigInt(was.price), BigInt(was.qty))) : 0n;
       const oldTokens = was ? BigInt(was.ask ? was.qty : was.owed) : 0n;
       const cash = oldCash - (ask ? 0n : cost(price, qty));
       const tokens = oldTokens - (ask ? qty : 0n);
       if ([cash, tokens].some(v => v <= -(1n << 62n) || v >= 1n << 62n)) throw new Error("Offer outside the ledger range.");
-      const slip = [ask ? 7n : 6n, price, qty, BigInt(at), 1n, BigInt.asUintN(64, cash), BigInt.asUintN(64, tokens), 0n];
+      const slip = [ask ? 7n : 6n, price, qty, shared ? 0n : BigInt(at), id, BigInt.asUintN(64, cash), BigInt.asUintN(64, tokens), 0n];
       const got = await this.#signedVenue<{ gained: [string, string]; proof?: VenueProof }>(node, n,
-        { listing: { market: address, asset: m.asset, slip } },
-        { act: "quote", book: words(address), slot: at, ask, price: new U64(price), qty: new U64(qty) });
+        { [shared ? "sharedListing" : "listing"]: { market: address, asset: m.asset, slip } },
+        { act: "quote", book: words(address), slot: shared ? new U64(id) : at, ask, price: new U64(price), qty: new U64(qty) });
       const { seq } = await this.#at(node, n, before.slot);
       return { seq, ...(got.proof && { proof: got.proof }), detail: `${qty ? "Offer posted" : "Offer cancelled"}. Account change before fees is ${got.gained[0]} lamports and ${got.gained[1]} units of asset ${m.asset}.` };
     });

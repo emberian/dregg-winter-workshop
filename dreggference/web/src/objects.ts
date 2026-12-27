@@ -116,7 +116,7 @@ export const RECORDS = {
 /** What a thing is called in a list that has its address beside it. */
 export function label(t: Thing): string {
   switch (t.kind) {
-    case "book": return t.of.house ? "House order book" : "Maker order book";
+    case "book": return t.of.house ? "House order book" : t.of.shared ? "Shared order book" : "Maker order book";
     case "store": return t.good.name + " store";
     case "claims": return t.of.name;
     case "contract": return "Bounty contract";

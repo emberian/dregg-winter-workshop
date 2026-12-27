@@ -212,14 +212,14 @@ use panzk_zkvm::solana_squared::step::{closing, sig_ok, Signature};
 
 impl MarketsEnv {
     pub(crate) fn personal(&self, act: &MarketAct) -> bool {
-        self.personal_shape.is_some() && match act {
+        self.personal_shape.is_some() && !self.shared_act(act) && match act {
             MarketAct::Order { venue, .. } => *venue != self.book && *venue != self.clmm,
             MarketAct::Quote { book, .. } => *book != self.book && *book != self.clmm,
             _ => false,
         }
     }
 
-    fn listing_key(&self) -> PoolKey { PoolKey { terms: self.terms, asset: self.asset } }
+    pub(super) fn listing_key(&self) -> PoolKey { PoolKey { terms: self.terms, asset: self.asset } }
 
     pub(super) fn listing_home(&self, owner: Root) -> Option<(Root, Root)> {
         let vk = fission_child::key_of(&self.listing_key(), self.personal_shape?).bound_vk();

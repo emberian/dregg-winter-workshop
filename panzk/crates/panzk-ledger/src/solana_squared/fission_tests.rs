@@ -247,3 +247,26 @@ fn a_batchs_residual_is_shown_by_its_pool_or_by_a_venues_trade() {
     b.traded(tx, asset, -120, 300);
     assert!(b.settle().is_ok());
 }
+
+#[test]
+fn shared_clob_matches_only_the_full_notes_residual() {
+    let (tx, pool, asset): (Digest, Key, Asset) = ([7; 50], [8; 50], 9);
+    for (ask, paid, cash, base) in [
+        (Ask { sell: true, amount: 300, least: 100 }, 120, -120, 300),
+        (Ask { sell: false, amount: 1000, least: 40 }, 50, 1000, -50),
+    ] {
+        for (delta, other, yes) in [(0, asset, true), (-1, asset, false), (1, asset, false), (0, asset+1, false)] {
+            let b = Book::default();
+            b.order(tx, pool, asset, &ask, paid);
+            b.shared_trade(tx, pool, other, cash+delta, base).unwrap();
+            assert_eq!(b.settle().is_ok(), yes);
+        }
+        let b = Book::default();
+        b.order(tx, pool, asset, &ask, paid);
+        b.shared_trade(tx, pool, asset, cash, base+1).unwrap();
+        assert!(b.settle().is_err());
+        let b = Book::default();
+        b.shared_trade(tx, pool, asset, cash, base).unwrap();
+        assert!(b.settle().is_err());
+    }
+}

@@ -312,6 +312,21 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
         }
     }
     if !checked::pending() {
+        // A bound book is first and the notes leg second. Both were checked
+        // above. A taker's ordinary signed leg never enters this pairing.
+        if let Some((market, bound, notes, asset)) = world.shared_clob {
+            for (cs, ps) in claims.windows(2).zip(proofs.windows(2)) {
+                let [Proof::Proven(_), Proof::Shielded(flow)] = ps else { continue };
+                let [Claim::Leg { tx, key, vk, moves, slot, .. },
+                    Claim::Leg { tx: other, key: account, slot: at, .. }] = cs else { continue };
+                if *key == market && *vk == bound && *account == notes && slot == at && tx == other
+                    && moves.asset == asset && flow.key.asset == asset && flow.key.on_l1()
+                    && matches!(&flow.op, super::super::shielded_amm::Op::Flow(_))
+                {
+                    v.orders.shared_trade(wide(tx), flow.key.pool, asset, moves.lamports, moves.amount)?;
+                }
+            }
+        }
         v.orders.settle()?;
     }
     let Stripped::Collect(left) = v.stripped else { unreachable!("a collecting verifier") };

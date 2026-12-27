@@ -25,6 +25,7 @@ pub mod gauge;
 pub mod funded;
 pub mod ranges;
 mod proved;
+mod shared;
 pub(crate) use proved::LadderSweep;
 use crate::core::venue_modes::{self, ProofMode};
 #[cfg(test)]
@@ -112,6 +113,9 @@ fn default_dark_ladder_lot_size() -> u64 {
 /// Where the venues are, and what they began with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketsConfig {
+    /// Per-book minima, in lamports of notional and base units offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_minimum: Option<[u64; 2]>,
     /// ClosingBook descriptors in concentrated pool, house book order.
     #[serde(default, with = "proved::shapes", skip_serializing_if = "Option::is_none")]
     pub proof_shapes: Option<[Root; 2]>,
@@ -197,6 +201,7 @@ impl MarketsConfig {
     pub fn standard(asset: u64, price: [u64; 2], house: [u8; 32]) -> Self {
         let at = |n: u8| hex::encode([n; 32]);
         MarketsConfig {
+            shared_minimum: None,
             proof_shapes: None,
             root_clearing_hex: None,
             ladder_shape_hex: None,
@@ -366,6 +371,8 @@ pub fn holding(owner: &[u8; 32], number: u64) -> Root {
 /// What does not change of the venues.
 #[derive(Clone, Debug)]
 pub struct MarketsEnv {
+    pub(crate) shared: Option<(Root, Root)>,
+    pub(crate) shared_minimum: [u64; 2],
     pub(crate) personal_shape: Option<Root>,
     pub proof_shapes: Option<[Root; 2]>,
     pub ladder_shape: Option<Root>,
@@ -428,9 +435,12 @@ impl MarketsEnv {
         let hall = at("hall_address_hex", &c.hall_address_hex)?;
         let root_book = default_root_book(&hall, &c.goods)?;
         let ladder_shape = c.ladder_shape_hex.as_deref().map(|s| at("ladder_shape_hex", s)).transpose()?;
+        let shared_minimum = c.shared_minimum.unwrap_or([fission_lob::shared::MIN_QUOTE, fission_lob::shared::MIN_BASE]);
         Ok(MarketsEnv {
+            shared_minimum,
             proof_shapes: c.proof_shapes,
             ladder_shape,
+            shared: c.proof_shapes.map(|_| shared::home(terms,c.asset,shared_minimum)).transpose()?,
             personal_shape: c.proof_shapes.map(|_| crate::core::listing_descriptor().map(|s| s.digest())).transpose()?,
             clmm_key: ClmmKey { terms, asset: c.asset },
             clmm: at("clmm_address_hex", &c.clmm_address_hex)?,
@@ -526,6 +536,7 @@ pub struct RootBookClearingRecord {
 pub struct Markets {
     pub clmm: Ranged,
     pub books: BTreeMap<Root, Listing>,
+    pub shared: Option<fission_lob::shared::Book>,
     pub hall: State,
     /// The orders of the deposits in the hall that wait. Everybody saw them opened.
     pub opened: BTreeMap<Hash, Opened>,
@@ -558,6 +569,7 @@ impl Markets {
         Ok(Markets {
             clmm: c.clmm()?,
             books: [(e.book, first)].into(),
+            shared: None,
             hall: State::default(),
             opened: BTreeMap::new(),
             resolved: vec![],
@@ -581,6 +593,9 @@ impl Markets {
         };
         if e.proof_shapes.is_some() && !self.fixed_openings(e) {
             return Err("positions outside the fixed venue proof".into());
+        }
+        if self.shared.is_some() && !e.shared.is_some_and(|(k,_)| e.known_shared(&k,self,l)) {
+            return Err("shared order book does not open the ledger account".into());
         }
         let books = self.books.iter().all(|(k, b)| {
             if e.proof_shapes.is_some() && *k != e.book {
@@ -608,7 +623,9 @@ impl Markets {
 
     pub fn write(&self, w: &mut BinWriter) {
         ranges::write(w, &self.clmm);
-        w.u32(self.books.len() as u32);
+        // The top bit extends this section only once the first maker posts.
+        w.u32(self.books.len() as u32 | (u32::from(self.shared.is_some()) << 31));
+        if let Some(b) = &self.shared { shared::write(w,b); }
         for (k, b) in &self.books {
             w.root(k);
             write_lob_key(w, &b.key);
@@ -687,7 +704,11 @@ impl Markets {
             }
             Some((k, Listing { key, book }))
         };
-        let books = (0..r.u32()?).map(|_| book(r)).collect::<Option<_>>()?;
+        let header = r.u32()?;
+        let count = header & 0x7fff_ffff;
+        if count as usize > MOST_BOOKS { return None; }
+        let shared = if header >> 31 != 0 { e.shared?; Some(shared::read(r)?) } else { None };
+        let books = (0..count).map(|_| book(r)).collect::<Option<_>>()?;
         let hall = State::from_bytes(e.market(), r.slice(MOST)?)?;
         let names: Vec<Hash> = hall.entries().filter(|x| x.1.stage == basket::Stage::Waiting).map(|x| *x.0).collect();
         if r.u32()? as usize != names.len() {
@@ -741,6 +762,7 @@ impl Markets {
         Some(Markets {
             clmm,
             books,
+            shared,
             hall,
             opened,
             resolved,
@@ -1932,7 +1954,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
     let Some((e, m)) = env.markets.as_ref().zip(state.markets.as_ref()) else { return Value::Null };
     let at = |k: &Root| hex::encode(address_of(k));
     let pool = |p: &Pool| json!({ "lamports": dec(p.lamports), "tokens": dec(p.tokens) });
-    let books: Vec<Value> = m
+    let mut books: Vec<Value> = m
         .books
         .iter()
         .map(|(k, b)| {
@@ -1940,6 +1962,14 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             json!({ "proofMode": ProofMode::fission(env, state, k), "takersOnly": e.proved_market(k).is_some(), "batchStepLimit": e.proved_market(k).map(|_| proved::ORDERBOOK_STEPS), "l1Proved": env.proved, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
         })
         .collect();
+    let mut launch = None;
+    if let Some((k,_)) = e.shared.filter(|_| env.proved && !env.custody_room && env.code_below().is_ok()) {
+        if let Some(b) = m.shared.as_ref().filter(|_| e.known_shared(&k,m,&state.ledger)) {
+            books.push(shared::view(k,b));
+        } else if m.shared.is_none() && state.ledger.get(&k).is_none() {
+            launch = Some(json!({"address":at(&k),"proofMode":ProofMode::L1Proof}));
+        }
+    }
     let (next, gives) = (state.ledger.slot + 1, e.gives(&state.ledger).unwrap_or_default());
     let (batch, market) = (e.batch(next), e.market());
     let order = |(n, t): (&Hash, &Opened)| {
@@ -1962,6 +1992,8 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
         },
         "books": books,
+        "openSharedBook": launch,
+        "sharedMinimum": {"quote":dec(e.shared_minimum[0]), "base":dec(e.shared_minimum[1])},
         "ownBookProofMode": if env.proved && e.personal_shape.is_some() { ProofMode::L1Proof } else { ProofMode::CircuitChecked },
         "hall": {
             "proofMode": ProofMode::Unproved,
@@ -2100,8 +2132,13 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
         }
         MarketQuote::Book { address, sell, amount } => {
             let at = key_of(&decode_hex_exact("a book", address)?);
-            let b = m.books.get(&at).ok_or("no such book")?;
             let request = ask(*sell, amount)?;
+            if env.proved && e.known_shared(&at,m,&state.ledger) {
+                let (_,f) = e.cross(m, [0;4],request,0).ok_or("not enough liquidity in three makers")?;
+                let Answer::Paid(n) = f.answer else { return Err(unserved.into()) };
+                return Ok(json!({"pays":dec(n),"crosses":f.steps,"proofSteps":f.steps,"batchStepLimit":fission_lob::shared::K}));
+            }
+            let b = m.books.get(&at).ok_or("no such book")?;
             let steps = e.proof_shapes.filter(|_| at == e.book).map(|_| m.proof_steps(e, at, &[request])).transpose()?;
             let (after, paid) = fission_lob::replay_asks(&b.key, &b.book, &[request]).ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;

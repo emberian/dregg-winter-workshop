@@ -268,12 +268,14 @@ export type HallResult = { seq: string; batch: string; prices: string[]; least: 
 /** What there is to trade on beside the constant-product pool. */
 export type Markets = {
   ownBookProofMode?: ProofMode;
+  openSharedBook?: { address: string; proofMode: ProofMode } | null;
+  sharedMinimum?: { quote: string; base: string };
   l1Proved?: boolean;
   venueProofs?: VenueSettlement[];
   flowCurve?: VenueStatus & { cleared: ClearedFlow | null };
   slot: string; asset: string; house: string; feeParts: string; gives: { lamports: string; tokens: string; to: string[] };
   clmm: VenueStatus & { takersOnly?: boolean; address: string; reserves: { lamports: string; tokens: string }; sqrtPrice: string; liquidity: string; tick: number; ticks: { sqrtPrice: string; net: string }[] };
-  books: (VenueStatus & { takersOnly?: boolean; address: string; house: boolean; makers: string[]; slots: { maker: number; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
+  books: (VenueStatus & { shared?: boolean; nextOrderId?: string; batchStepLimit?: number; takersOnly?: boolean; address: string; house: boolean; makers: string[]; slots: { maker: number; orderId?: string; ask: boolean; price: string; qty: string; owed: string; seq: string }[] })[];
   claims: ClaimMarket[];
   darkLadder?: DarkLadder;
   autopoieticVenues?: VenueSummary[];

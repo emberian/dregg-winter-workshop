@@ -1,0 +1,1 @@
+closed-by-proofs	panzk-zkvm	test:solana_squared_e2e	-	closing::shared_book_three_makers_sweep_collect_and_exit	heavy	GATE_GB=24	--exact --nocapture

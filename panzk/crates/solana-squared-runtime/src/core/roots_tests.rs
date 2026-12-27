@@ -10,6 +10,12 @@ fn a_machine_has_what_folds_need_or_is_told() {
         std::fs::copy(from.join(f), there.path().join(f)).unwrap();
     }
     super::super::folding_in(there.path()).unwrap();
+    use panzk_zkvm::solana_squared::{fission_lob::{personal, shared}, step::closing};
+    assert!(super::super::installed("unlisted-order-book").is_err_and(|e| e.contains("step::fold::files")));
+    for name in [personal::NAME, shared::NAME] {
+        let installed = super::super::installed(name).unwrap();
+        assert_eq!(closing::descriptor(&there.path().join("verifier"), name).unwrap().digest(), installed.digest());
+    }
     for f in &files {
         let (is, was) = (there.path().join(f), there.path().join("away"));
         std::fs::rename(&is, &was).unwrap();

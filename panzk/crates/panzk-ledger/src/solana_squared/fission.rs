@@ -381,6 +381,8 @@ struct Proved {
 pub struct Book {
     pub(super) flow: RefCell<Option<std::sync::Arc<super::shielded_amm::OpenedFlow>>>,
     filled: RefCell<BTreeMap<Place, Slips>>,
+    /// A verified bound book payment for a specific L1 notes residual.
+    shared: RefCell<BTreeMap<Place, [i64; 2]>>,
     venues: RefCell<BTreeMap<Place, Proved>>,
     /// How many of a place's orders one-time keys signed ([`Self::ordered`]), and the venues whose proof another proof takes in ([`Self::proved`]).
     ordered: RefCell<BTreeMap<Place, u64>>,
@@ -471,6 +473,15 @@ impl Book {
     /// the two below nothing.
     pub(super) fn traded(&self, tx: Digest, asset: Asset, lamports: i128, tokens: i128) {
         self.traded.borrow_mut().entry((tx, asset)).or_default().push((lamports, tokens));
+    }
+
+    /// Called only after the registered book proof and adjacent Flow
+    /// proof have verified against the same transaction and slot.
+    pub(super) fn shared_trade(&self, tx: Digest, pool: Key, asset: Asset, cash: i64, base: i64) -> Result<(), String> {
+        if self.shared.borrow_mut().insert((tx,pool,asset),[cash,base]).is_some() {
+            return Err("two shared fills for one residual".into());
+        }
+        Ok(())
     }
 
     /// The proof of the leg of `key` in `tx` signs the transaction.
@@ -573,7 +584,25 @@ impl Book {
             crossings.contains(at) && !venues.contains_key(at) && l.orders == 1
                 && matches!(&l.blocks[..], [[sell, amount, _, paid]] if trades.is_some_and(|t| t.iter().any(|t| gave(*sell, *amount, *paid, t))))
         };
-        let filled: Vec<(&Place, &Slips)> = filled.iter().filter(|(at, l)| !by_venue(at, l)).collect();
+        // L1 Flow records one order against the notes' configured pool.
+        // A shared book must fund that exact order on both legs. Unlike a
+        // whole-lot venue, it cannot hand any unspent input to the settler.
+        let shared = self.shared.borrow();
+        for (at, &[cash,base]) in shared.iter() {
+            let order = filled.get(at).filter(|s| s.orders == 1 && !venues.contains_key(at) && !crossings.contains(at))
+                .ok_or("a shared fill needs one L1 flow residual")?;
+            let [[sell,amount,least,paid]] = order.blocks.as_slice() else { return Err("a single flow receipt".into()) };
+            let expected = match sell {
+                0 => [i128::from(*amount),-i128::from(*paid)],
+                1 => [-i128::from(*paid),i128::from(*amount)],
+                _ => return Err("unknown residual side".into()),
+            };
+            if *paid == 0 || paid < least || [i128::from(cash),i128::from(base)] != expected {
+                return Err("shared fill and notes residual disagree".into());
+            }
+        }
+        let filled: Vec<(&Place, &Slips)> = filled.iter()
+            .filter(|(at,l)| !shared.contains_key(*at) && !by_venue(at,l)).collect();
         let same = |((a, l), (b, p)): ((&Place, &Slips), (&Place, &Proved))| a == b && l.orders == p.orders && chain(&l.blocks) == p.fills;
         if filled.len() != venues.len() || !filled.iter().copied().zip(venues.iter()).all(same) {
             return Err("the orders of a pool's proof are not the legs'".into());

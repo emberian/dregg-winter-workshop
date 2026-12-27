@@ -185,6 +185,7 @@
 /artifacts/sem_vm/lazy_merkle_loop.sembook
 /artifacts/sem_vm/lob_fission.semstate
 /artifacts/sem_vm/lob_personal.semstate
+/artifacts/sem_vm/lob_shared.semstate
 /artifacts/sem_vm/megacircuit_shard.sembook
 /artifacts/sem_vm/notarized_call.sembook
 /artifacts/sem_vm/oblivious_branch_loop.sembook
@@ -501,6 +502,12 @@
 /artifacts/sem_vm/verifier/lob-personal/runs.txt
 /artifacts/sem_vm/verifier/lob-personal/shape.txt
 /artifacts/sem_vm/verifier/lob-personal/verifier.desc
+/artifacts/sem_vm/verifier/lob-shared/calls.txt
+/artifacts/sem_vm/verifier/lob-shared/cursors.txt
+/artifacts/sem_vm/verifier/lob-shared/header.txt
+/artifacts/sem_vm/verifier/lob-shared/runs.txt
+/artifacts/sem_vm/verifier/lob-shared/shape.txt
+/artifacts/sem_vm/verifier/lob-shared/verifier.desc
 /artifacts/sem_vm/verifier/move/shape.txt
 /artifacts/sem_vm/verifier/move/verifier.desc
 /artifacts/sem_vm/verifier/open/calls.txt

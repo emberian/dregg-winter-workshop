@@ -1788,9 +1788,13 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
         (4, [2, 40, 40, 40, 1_000_000, 0, 0, 0], -5040, 40),
         (5, [2, 40, 40, 40, 1_000_000, 0, 0, 0], -5040, 40),
         (6, [7, 1_000_000, 0, 0, 1, 40, 60, 0], -4960, 60),
+        (7, [7, 1_000_000, 100_000, 0, 259, 0, (-100_000i64) as u64, 0], -5000, -100_000),
+        (8, [6, 1_500_001, 100_000, 0, 260, (-150_001i64) as u64, 0, 0], -155_001, 0),
+        (9, [7, 0, 0, 0, 259, 40, 60, 0], -4960, 60),
     ] {
         let mut req = make(i, json!([(i-1).to_string()]), None, false, 1, 1, 50);
-        req["update"]["what"] = json!({"listing":{"market":hex(&market),"asset":"7","slip":slip.map(|v|v.to_string())}});
+        let kind = if i >= 7 { "sharedListing" } else { "listing" };
+        req["update"]["what"] = json!({(kind):{"market":hex(&market),"asset":"7","slip":slip.map(|v|v.to_string())}});
         let r = review(&req);
         assert!(r["refused"].is_null(), "{r}");
         let signed = sign(&req, &r["shown"]).unwrap();
@@ -1804,7 +1808,7 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
         assert!(sig_ok(&word(&mine), i, &digest, &sig));
         for index in 0..8 {
             let mut bad = req.clone();
-            bad["update"]["what"]["listing"]["slip"][index] = json!((slip[index] ^ 1).to_string());
+            bad["update"]["what"][kind]["slip"][index] = json!((slip[index] ^ 1).to_string());
             assert!(sign(&bad, &r["shown"]).is_err());
         }
     }

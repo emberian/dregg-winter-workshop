@@ -1569,6 +1569,9 @@ pub struct World {
     pub market: Option<Root>,
     /// Independently pinned descriptor digests for CLMM and taker-only orderbook, in that order.
     pub venue_shapes: Option<[Root; 2]>,
+    /// The receiver's shared book, its bound verifier key, the notes account
+    /// and the token whose residual may close against it.
+    pub shared_clob: Option<(Root, Root, Root, Asset)>,
     /// Descriptor of the public three-good clearing book, pinned by the receiver.
     pub root_clearing: Option<Root>,
     /// The wallets' device keys.

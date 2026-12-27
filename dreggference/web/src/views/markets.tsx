@@ -468,6 +468,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
       ...(lim !== undefined ? { limitPriceLamports: lim } : {}),
     });
     recordQuoteMs(res.quoteMs);
+    if (b.shared && res.crosses > (b.batchStepLimit ?? 3)) return undefined;
     return res.paysAtoms > 0n ? { pays: res.paysAtoms, crosses: res.crosses } : undefined;
   });
   const pays = () => q()?.pays, least = () => {
@@ -520,7 +521,7 @@ function Order(p: { chain: Chain; session: Session; ready: boolean; all: All; bo
 
 function Offers(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; here: string | undefined; book: All["books"][number]; at: string }) {
   const book = () => p.book;
-  const own = () => p.of.books.find(b => p.here !== undefined && b.makers[0] === p.here);
+  const own = () => p.of.books.find(b => !b.shared && p.here !== undefined && b.makers[0] === p.here);
   // The house's book is for takers alone where proofs settle. Books of the accounts' own are another circuit, and the node says whether it has it.
   const posts = () => p.of.ownBookProofMode === "l1_proof" || !book().takersOnly;
   const side = (ask: boolean) => book().slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0 && s.qty !== "0" && s.ask === ask).sort((a, b) => Number(BigInt(ask ? a.price : b.price) - BigInt(ask ? b.price : a.price)) || Number(a.seq) - Number(b.seq));
@@ -546,10 +547,21 @@ function Offers(p: { chain: Chain; session: Session; of: All; closed: boolean; r
         </Show>
       </Show>
     </Panel></Show>
+    <Show when={!p.closed && book().house && p.ready && p.of.openSharedBook}>{at =>
+      <Panel title="Start the shared book" note="Your offer opens one book for everyone trading this pair.">
+        <Rest session={p.session} ready={p.ready} own={undefined} mid={mid()} shared={at().address} here={p.here} minimum={p.of.sharedMinimum} />
+      </Panel>}
+    </Show>
     <Show when={!p.closed}><Switch>
       <Match when={!posts()}><Panel title="Taker-only book"><p class="empty">This proof-settled order book settles taker orders only and does not accept resting maker offers.</p></Panel></Match>
       <Match when={!p.session.me()}><Panel title="Post offers"><p class="empty"><a href="#/you">Open your wallet</a> to post offers in your own book.</p></Panel></Match>
       <Match when={!p.here}><p class="empty">Your order book address is unavailable.</p></Match>
+      <Match when={book().shared}>
+        <Panel title="Shared offers" note="One trade can fill up to three makers. If the payout changes, request a new quote before signing.">
+          <p class="fine">{book().slots.filter(s => s.maker !== 0).length} of {book().slots.length} places in use. A filled order keeps its place until its maker collects. When full, the book still accepts trades and withdrawals.</p>
+          <Rest session={p.session} ready={p.ready} own={book()} mid={mid()} shared={book().address} here={p.here} minimum={p.of.sharedMinimum} />
+        </Panel>
+      </Match>
       <Match when={own() && own()!.address !== book().address}>
         <Panel title="Your offers"><p><a href={"#/markets/book/" + base58(own()!.address)}>Open your book</a> to post or withdraw an offer.</p></Panel>
       </Match>
@@ -563,23 +575,34 @@ function Offers(p: { chain: Chain; session: Session; of: All; closed: boolean; r
   </div>;
 }
 
-function Rest(p: { session: Session; ready: boolean; own: All["books"][number] | undefined; mid: bigint }) {
+function Rest(p: { shared?: string; minimum?: All["sharedMinimum"]; here?: string | undefined; session: Session; ready: boolean; own: All["books"][number] | undefined; mid: bigint }) {
   const [ask, setAsk] = createSignal(true), [qty, setQty] = createSignal("50"), [price, setPrice] = createSignal(decimal(p.mid * 101n / 100n, 9));
   const parts = () => ({ q: units(qty(), 6) || undefined, at: units(price(), 9) || undefined });
+  const full = () => !!p.shared && p.own?.slots.every(s => s.maker !== 0);
+  const minimum = () => {
+    const at = parts().at;
+    if (!p.shared || !at) return 0n;
+    const unitsByPrice = (BigInt(p.minimum?.quote ?? "100000000") * 1_000_000n + at - 1n) / at;
+    const unitsBySide = ask() ? BigInt(p.minimum?.base ?? "100000") : 0n;
+    return unitsByPrice > unitsBySide ? unitsByPrice : unitsBySide;
+  };
   const holds = () => { const { q, at } = parts(); return q && at ? ask() ? token(q) : sol((q * at + 999_999n) / 1_000_000n) : undefined; };
-  const go = doing(async () => { const { q, at } = parts(); if (!q || !at) throw new Error("Enter an amount and a price above zero."); return p.session.act(x => x.rest(ask(), at, q)); });
-  const mine = () => p.own?.slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0) ?? [];
-  const back = (i: number) => doing(() => p.session.act(x => x.rest(true, 0n, 0n, i)));
+  const go = doing(async () => { const { q, at } = parts(); if (!q || !at) throw new Error("Enter an amount and a price above zero."); return p.session.act(x => x.rest(ask(), at, q, undefined, p.shared ? { address: p.shared } : undefined)); });
+  const mine = () => p.own?.slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0 && (!p.shared || p.own?.makers[s.maker - 1] === p.here)) ?? [];
+  const back = (i: number, id?: string) => doing(() => p.session.act(x => x.rest(true, 0n, 0n, i,
+    p.shared ? { address: p.shared, orderId: id ?? "0" } : undefined)));
   return <div class="form">
     <Choice name="Side" of={[["ask", "Sell " + TOKEN], ["bid", "Buy " + TOKEN]]} value={ask() ? "ask" : "bid"} set={v => setAsk(v === "ask")} />
     <div class="pair"><Field name="Amount" unit={TOKEN} value={qty()} set={setQty} numeric /><Field name="Price" unit={`SOL/${TOKEN}`} value={price()} set={setPrice} numeric /></div>
+    <Show when={p.shared}><p class="fine">New orders must be worth at least {sol(BigInt(p.minimum?.quote ?? "100000000"))}. An ask must offer at least {token(BigInt(p.minimum?.base ?? "100000"))}. Smaller remainders can still trade or be withdrawn.</p>
+      <Show when={minimum() > 0n}><p class="fine">At this price the minimum order is {token(minimum())}. A lower price requires a larger quantity.</p></Show></Show>
     <Show when={holds()}>{h => <p class="fine">The book holds {h()} until the offer fills or you withdraw it. If this network stops for good before then, nothing takes it out yet.</p>}</Show>
-    <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={go} name="Leave the offer" disabled={!holds()} busy="Waiting for the batch…" /></Show>
-    <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i); return <li>
+    <Show when={p.ready} fallback={<p class="empty"><a href="#/you">Open your account</a> first.</p>}><Go of={go} name={full() ? "Book full" : "Leave the offer"} disabled={!holds() || !!full() || (parts().q ?? 0n) < minimum()} busy="Waiting for the batch…" /></Show>
+    <Show when={mine().length}><ul class="log"><Rows each={mine()} by={s => `${s.i}/${s.seq}`}>{s => { const b = back(s.i, s.orderId); return <li>
       <strong>{s.ask ? "Sells" : "Buys"} {token(s.qty)} at {sol(s.price)}</strong>
       <Show when={s.qty !== "0"}>
         <a href={"#/markets/book/" + base58(p.own!.address) + "/offer/" + s.i + "/" + s.seq}>Offer {s.i + 1}</a>
       </Show>
-      <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name="Take it out" quiet /></li>; }}</Rows></ul></Show>
+      <p>{s.owed === "0" ? "Nobody has taken any of it." : `Paid for what was taken: ${s.ask ? sol(s.owed) : token(s.owed)}.`}</p><Go of={b} name={p.shared ? (s.qty === "0" ? "Collect proceeds" : "Cancel and collect") : "Take it out"} quiet /></li>; }}</Rows></ul></Show>
   </div>;
 }
