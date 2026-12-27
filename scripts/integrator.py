@@ -1647,7 +1647,7 @@ def run_gate(src, g, exes, mem, limit, lg, who, threads, sbf=SBF / "current", vi
     if g.get("cmd"):
         cmd = f"cd {shlex.quote(str(src / g['dir']))} && {g['cmd']}"
     if g.get("target") == "browser":
-        # The light worker has the browser. Its slow queue retains both the source tree and this batch's SBF images.
+        # The browser worker’s slow queue retains both the source tree and this batch's SBF images.
         env |= {"BROWSER_TOOLS": str(ROOT / "tools/browser"), "BROWSER_STAGE": str(tree / "browser"),
                 "SOURCE_REPO": str(GIT), "SOURCE_COMMIT": g["commit"], "CARGO_TARGET_DIR": str(GATE / "target/browser")}
     if view:
@@ -1947,6 +1947,29 @@ def record(g, res, commit, batch, exesha, seq, begun=None):
             S["gates"].pop(g["id"], None)
 
 
+def browser_need():
+    """Activate a worker by linking tools/browser to its tested Playwright installation.
+    The browser cache can be beside the package or in the gate user's normal location."""
+    at = ROOT / "tools/browser"
+    if not (at / "node_modules/playwright/index.mjs").is_file():
+        return f"no Playwright at {at}/node_modules/playwright/index.mjs"
+    cache = at / "browsers"
+    if not cache.is_dir():
+        cache = Path.home() / ".cache/ms-playwright"
+    manifest = at / "node_modules/playwright-core/browsers.json"
+    try:
+        revs = {b["name"]: b["revision"] for b in json.loads(manifest.read_text())["browsers"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return f"cannot read Playwright browser revisions from {manifest}"
+    for name, binaries in (("chromium", ("chrome",)), ("chromium-headless-shell", ("chrome-headless-shell", "headless_shell"))):
+        if name not in revs:
+            return f"no {name} revision in {manifest}"
+        directory = cache / f"{name.replace('-', '_')}-{revs[name]}"
+        if not any(p.is_file() and os.access(p, os.X_OK) for binary in binaries for p in directory.glob(f"*/{binary}")):
+            return f"no executable {name} in {directory}"
+    return ""
+
+
 def for_hbox(g):
     """It needs hbox's memory, its GPU, data of its /tank, or for its build the shader compiler that is only there."""
     return g["class"] == "heavy" or on_gpu(g["line"]) or len(on_tank(g["env"])) > len(lean_exes(g["env"])) or "vulkan" in g["features"]
@@ -2177,8 +2200,15 @@ def batch_of(c, wide, asked, alone):
     # most once in FEATURES_S, beside the heavy gates of the last batch.
     # hbox takes what needs its memory, its GPU or its /tank; forge the rest.
     away = set(json.loads((LOOP / "extra.json").read_text())) if (LOOP / "extra.json").exists() else set(S["elsewhere"])
+    # A browser can be on either side of the pool. Only enable the tools link on the
+    # chosen worker. The light loop keeps a waiting record if no worker has it.
+    browsers = [g for g in good if g["target"] == "browser"]
+    good = [g for g in good if g["target"] != "browser"]
+    missing_browser = browser_need() if browsers else ""
     big = [g for g in good if (for_hbox(g) or g["id"] in away) and not g.get("request")]
     good = [g for g in good if g not in big] if LIGHT_PART else [g for g in big if not (BOX and only_hbox(g) or GPU and not only_hbox(g))]
+    if LIGHT_PART or not missing_browser:
+        good.extend(browsers)
     with LOCK:
         mine = {g["id"] for g in good} | {g["id"] for g, _ in bad if LIGHT_PART}
         for k in [k for k in S["gates"] if k not in mine]:
@@ -2232,14 +2262,14 @@ def batch_of(c, wide, asked, alone):
     for g in good:
         if g["target"] == "browser":
             # Never replace a queued, coherent run with a mixture while waiting for the next emission.
-            reason = ""
-            if not LIGHT_BOX or not (ROOT / "tools/browser/node_modules/playwright/index.mjs").is_file():
-                reason = "the light worker needs its tools/browser installation"
-            elif arts != c:
+            reason = missing_browser
+            if not reason and says(g["line"], 0) > MEM_SUM << 10:
+                reason = f"browser gate needs more than this worker's {MEM_SUM} GB limit"
+            if not reason and arts != c:
                 reason = "waiting for the batch of the emitted artifacts"
-            elif swaps:
+            elif not reason and swaps:
                 reason = "waiting for a batch without source substitutions"
-            elif g["filters"].endswith("demo-journeys.test.mjs") and S["sbf"].get("SOLANA_SQUARED_SBF_SO", {}).get("status") != "green":
+            elif not reason and g["filters"].endswith("demo-journeys.test.mjs") and S["sbf"].get("SOLANA_SQUARED_SBF_SO", {}).get("status") != "green":
                 reason = "waiting for the vault program to build"
             if reason:
                 with LOCK:
@@ -2729,8 +2759,8 @@ def slow_loop(who, heavy):
                      and not any(r.startswith(f"{k}-") for r in RUNNING) and not only_away(k) and (S["gates"][k]["line"].split("\t")[5:6] == ["heavy"] and not on_gpu(S["gates"][k]["line"])) == heavy]
                 # Do not park the other slow workers on the same build lock. Once the page exists,
                 # its callers can run alongside the network journey.
-                if LIGHT_BOX and any("\tbrowser\t" in g["line"] and any(r.startswith(k + "-") for r in RUNNING)
-                                     for k, g in S["gates"].items()):
+                if any("\tbrowser\t" in g["line"] and any(r.startswith(k + "-") for r in RUNNING)
+                       for k, g in S["gates"].items()):
                     q = [item for item in q if "\tbrowser\t" not in S["gates"][item[-1]]["line"]
                          or (TREES / S["gates"][item[-1]]["queued"]["tree"] / "browser/site").is_dir()]
             if not q:
@@ -2780,7 +2810,7 @@ def slow_loop(who, heavy):
                 return run_gate(GATE / "src", j, exes, cap, HEAVY_S if heavy or j.get("target") == "browser" else HEAVY_S // 2, lg, who, 6 if heavy else 4, HEAVY_BINS / j["own"] / "sbf",
                                 takes=min(FORGE_SLOW_GB, S["gates"].get(gid, {}).get("peak", 0) // 1024 + 1) if FORGE else None, tree=TREES / j["tree"])
             res = go(f"{FORGE_SLOW_GB}G") if FORGE else MEMORY.run(gid, go, says(j["line"], HEAVY_GUESS if heavy else 2300))
-            if LIGHT_PART and res["status"] == "oom" and j.get("target") != "browser":  # only the light worker has the browser
+            if LIGHT_PART and res["status"] == "oom" and j.get("target") != "browser":  # the other worker may have no browser
                 ends(gid, j["commit"], res)
                 shutil.rmtree(HEAVY_BINS / j["own"], ignore_errors=True)
                 with LOCK:
@@ -2859,7 +2889,10 @@ def render(states):
     o.append(f"Written {time.strftime('%m-%d %H:%M:%S %Z')}. origin/main is {(heads or ['?'])[-1][:9]}.")
     tip = (heads or [""])[-1]
     for h, (st, now, load, free) in states.items():
-        g |= {k: x | {"host": h} for k, x in st["gates"].items()}
+        for k, x in st["gates"].items():
+            if k in g and "\tbrowser\t" in x["line"] and x["status"] == "never-run" and not x.get("queued"):
+                continue  # another worker already has this row
+            g[k] = x | {"host": h}
         lean |= {k: x | {"host": h} for k, x in st["lean"].items() if x.get("at", 0) >= lean.get(k, {}).get("at", 0)}      # both machines have some
         if h != "dregg-forge" and st.get("role") not in ("gpu", "light"):
             emit_, sbf_, emits = st["emit"], st["sbf"], h
@@ -2895,7 +2928,13 @@ def render(states):
     open_ = [(k, x) for k, x in g.items() if x["status"] in ("never-run", "no-end-yet", *CUT)]
     if open_:
         o.append("Gates without a verdict on the code they wait to run (lane, crate, target, filters: what became of their starts):")
-        o += [f"  {' '.join(' '.join(f for f in x['line'].split(chr(9))[:5] if f != '-').split())[:150]}: {tried(runs[k]) if k in runs else 'not begun'}" for k, x in sorted(open_, key=lambda kx: (kx[1]["status"] == "never-run", kx[1]["line"]))]
+        for k, x in sorted(open_, key=lambda kx: (kx[1]["status"] == "never-run", kx[1]["line"])):
+            fields = x["line"].split("\t")[:5]
+            if len(fields) == 5 and fields[2] == "browser":
+                fields[1] = fields[1].split(",")[0]
+            label = " ".join(" ".join(f for f in fields if f != "-").split())[:150]
+            why = tried(runs[k]) if k in runs else "queued" if x.get("queued") else x.get("note") or "not begun"
+            o.append(f"  {label} on {x['host']}: {why}")
     red = [x for x in g.values() if x["status"] not in ("green", "never-run", "no-end-yet", "no-artifact-yet")]
     wait = [x for x in g.values() if x["status"] == "no-artifact-yet"]
     if wait:

@@ -15,6 +15,24 @@ I = check.I
 
 
 class GateResults(unittest.TestCase):
+    def test_browser_worker_needs_the_package_and_both_launch_modes(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(I, "ROOT", Path(d)):
+            tools = Path(d) / "tools/browser"
+            self.assertIn(str(tools), I.browser_need())
+            entry = tools / "node_modules/playwright/index.mjs"
+            entry.parent.mkdir(parents=True)
+            entry.touch()
+            manifest = tools / "node_modules/playwright-core/browsers.json"
+            manifest.parent.mkdir()
+            manifest.write_text('{"browsers":[{"name":"chromium","revision":"1"},{"name":"chromium-headless-shell","revision":"1"}]}')
+            for binary in ("chromium-1/linux/chrome", "chromium_headless_shell-2/linux/headless_shell"):
+                p = tools / "browsers" / binary
+                p.parent.mkdir(parents=True)
+                p.touch(mode=0o755)
+            self.assertIn("chromium_headless_shell-1", I.browser_need())
+            (tools / "browsers/chromium_headless_shell-2").rename(tools / "browsers/chromium_headless_shell-1")
+            self.assertEqual(I.browser_need(), "")
+
     def test_nested_rust_fixture_is_not_the_outer_test(self):
         rust = "running 1 test\ntest standard128_spend_budget ... ok\n"
         with tempfile.TemporaryDirectory() as d, patch.object(I, "step", return_value=(0, 1, 0, False)):

@@ -7,9 +7,10 @@ set -euo pipefail
 root=$(cd ../.. && pwd)
 tools=$(realpath "$BROWSER_TOOLS")
 export NODE_PATH="$tools/node_modules" PLAYWRIGHT="$tools/node_modules/playwright/index.mjs"
-export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers" FONTCONFIG_FILE="$tools/fonts.conf"
+if [[ -d "$tools/browsers" ]]; then export PLAYWRIGHT_BROWSERS_PATH="$tools/browsers"; fi
+if [[ -f "$tools/fonts.conf" ]]; then export FONTCONFIG_FILE="$tools/fonts.conf"; fi
 export LD_LIBRARY_PATH="$tools/host/usr/lib/x86_64-linux-gnu:$tools/host/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export XDG_CACHE_HOME="$tools/cache" WEB_BUILD_TOOLS=1 BINARYEN_CORES=4 CARGO_BUILD_JOBS=4
+export WEB_BUILD_TOOLS=1 BINARYEN_CORES=4 CARGO_BUILD_JOBS=4
 mkdir -p "$CARGO_TARGET_DIR" "$BROWSER_STAGE"
 # Both the Rust toolchains and Cargo's outputs are shared across batches. Only the
 # staging directory is per snapshot. Never write through its source hard links.
