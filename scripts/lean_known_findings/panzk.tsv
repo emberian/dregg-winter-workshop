@@ -386,6 +386,9 @@ premise never established	PanZk.Zkvm.TransparentOpeningQueries.StagesOk	run
 premise never established	PanZk.Zkvm.TransparentOpeningVerifier.StageAt	run
 premise never established	PanZk.Zkvm.TransparentOpeningW.FrobAt	run: the Frobenius tables in the advice
 premise never established	PanZk.Zkvm.TransparentOpeningWeight.Holds2	run
+premise never established	PanZk.Zkvm.TransparentHidingSpec.Moved	run: where a step of the receiver leaves the duplex; the end state of each step's Spec (quads_spec, wireRun_spec)
+premise never established	PanZk.Zkvm.TransparentTables.Forms	run: the registers hold the forms of the listed shifts; the end state of shiftForms_spec
+premise never established	PanZk.Zkvm.TransparentVmSpec.Same	run: a step that reads no stream leaves the cursors; the end state of each such Spec
 premise never established	PanZk.Zkvm.WordCompile.IntMul64Row.Bounded	size: the row's operands bounded
 premise never established	Solana.Bank.Observed	run: the output opens the changed marker and deployment
 premise never established	Solana.BankComplete.Sorted	run: keys strictly increasing

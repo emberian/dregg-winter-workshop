@@ -593,3 +593,6 @@ import PanZk.Zkvm.FrozenVaultItems
 import PanZk.Zkvm.FrozenVaultItemsExample
 import PanZk.Zkvm.VenueFlowCrossing
 import PanZk.Zkvm.SolanaSquaredSystemExcellence
+import PanZk.Zkvm.TransparentTables
+import PanZk.Zkvm.TransparentHidingSpec
+import PanZk.Zkvm.TransparentHidingWireSpec
