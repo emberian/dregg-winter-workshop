@@ -161,7 +161,7 @@ def executables(job):
 
 
 def build(jobs, old, logs, opts, broken):
-    records, pending = {}, {}
+    records, pending, checked = {}, {}, set()
     for j in jobs.values():
         for d, exe in executables(j):
             k = f"{d}:{exe}"
@@ -188,8 +188,12 @@ def build(jobs, old, logs, opts, broken):
                         broken.add((d, exe))
             for exe in names:
                 if (d, exe) not in broken:
-                    records[f"{d}:{exe}"] = lake_record(d, exe)
-    return records
+                    ident = f"{d}:{exe}"
+                    records[ident] = lake_record(d, exe)
+                    checked.add(ident)
+    # Upgrading a receipt with the local source digest also creates a
+    # new dict. Only Lake can tell us an executable was actually built.
+    return records, checked
 
 
 def compile_exes(d, names, logs):
@@ -712,9 +716,8 @@ def emit(opts, stage):
     old = read_record(RECEIPT)
     owners = {p: n for n, j in all_jobs.items() for p in j["outputs"]}
     broken, failed, deferred, staged = set(), set(), set(), {}
-    records = build(jobs, old.get("lake", {}), logs, opts, broken)
+    records, checked = build(jobs, old.get("lake", {}), logs, opts, broken)
     results, entries = {}, {}
-    checked = {k for k, r in records.items() if r is not old.get("lake", {}).get(k)}
     building = threading.Lock()
     sbf = threading.Lock()
     fresh = opts.no_build or opts.check

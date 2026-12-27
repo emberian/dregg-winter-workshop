@@ -397,6 +397,35 @@ mod tests {
             self.assertIn("1 verified in place", again)
             self.assertNotIn("lake build", again)
 
+    def test_receipt_upgrade_still_builds_a_missing_emitter_on_a_miss(self):
+        import emit_cache as E
+        self.write("lean/Write.lean", 'def main (args : List String) : IO Unit := IO.FS.writeFile args.head! "one"\n')
+        self.assertIn("1 ran", self.call("tiny/emit"))
+        receipt = self.root / "target/emit-all/inputs.json"
+        old = E.read_record(receipt)
+        # Reproduce a portable legacy inventory, even on runners where
+        # Lake returns a synthetic trace without an input list.
+        record = old["lake"]["lean:writer"]
+        files = ["lean/Write.lean", "lean/lakefile.toml", "lean/lean-toolchain"]
+        old["lake"]["lean:writer"] = dict(artifact=record["artifact"], platform=list(E.PLATFORM),
+                                            files=files, inputs=E.digest([(f, E.sha(self.root / f)) for f in files]))
+        binary = self.root / "lean/.lake/build/bin/writer"
+        binary.unlink()
+        # A machine with just the old receipt can still restore a hit.
+        E.write_record(receipt, old)
+        value = self.root / "reader/value"
+        value.unlink()
+        self.assertIn("1 restored", self.call("tiny/emit"))
+        self.assertFalse(binary.exists())
+        # The same receipt cannot supply a binary on a miss.
+        E.write_record(receipt, old)
+        value.unlink()
+        self.env["EMIT_STORE"] = str(self.root / "empty")
+        result = self.call("tiny/emit")
+        self.assertIn("lake build writer", result)
+        self.assertIn("1 ran", result)
+        self.assertEqual(value.read_text(), "one")
+
     def test_a_record_holds_where_no_package_is(self):
         import emit_cache as E
         pkg = "p/.lake/packages/svm/Svm.lean"
