@@ -58,6 +58,20 @@ def Covers (cfg : Config) (be target : Backend P) (acts : List (Action P)) : Pro
     be.handover old (cfg.handoverTx k n next) k n next auth = true →
     target.handover old (cfg.handoverTx k n next) k n next auth = true
 
+/-- Backends may use different leg checks. Keeping the handover
+verifier suffices for all upgrades, including skipped nonces. -/
+theorem Covers.of_same_handover (same : be.handover = target.handover) :
+    Covers cfg be target acts := by
+  intro k next skip auth p _ old n accepted
+  rwa [← same]
+
+/-- With no upgrade, even the handover verifier can be replaced. -/
+theorem Covers.of_no_upgrades
+    (none : ∀ k next skip auth p, Action.upgrade k next skip auth p ∉ acts) :
+    Covers cfg be target acts := by
+  intro k next skip auth p mem
+  exact (none k next skip auth p mem).elim
+
 theorem Origins.advance (start : Origins cfg target g s)
     (run : applyAll cfg be s acts = some t) (covers : Covers cfg be target acts) :
     Origins cfg target g t := by
@@ -101,8 +115,8 @@ theorem Origins.ideal (start : Origins cfg be g s) (run : applyAll cfg be s acts
     Ideal.Run (fun st a k => Agreed cfg be st k a) L2State.ideal cfg be s acts t ∧
     Origins cfg be g t := by
   obtain ⟨ideal, _, _⟩ := every_run_is_ideal acts run start.all
-  exact ⟨ideal, start.advance run (fun _ _ _ _ _ _ _ _ h => h)⟩
+  exact ⟨ideal, start.advance run (.of_same_handover rfl)⟩
 
-#assert_std_axioms checked_key begin_at Origins.advance Origins.ideal
+#assert_std_axioms Covers.of_same_handover Covers.of_no_upgrades checked_key begin_at Origins.advance Origins.ideal
 
 end PanZk.Zkvm.SolanaSquared.Home
