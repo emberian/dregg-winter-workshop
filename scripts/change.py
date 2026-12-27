@@ -517,7 +517,7 @@ def pool(tmp, parent, rev, jobs, lane, log):
     quick, npm = True, set()
     emitting = any(j.args[0] == 'scripts/emit-all' for j in jobs)
     for job in jobs:
-        if job.args[0] in ('cargo', 'scripts/emit-all'):
+        if job.args[0] in ('cargo', 'scripts/emit-all') or 'WEB_BUILD_TOOLS=1' in job.env:      # that gate builds the wallet
             quick = False
         if job.npm:
             d = 'dreggference/web'

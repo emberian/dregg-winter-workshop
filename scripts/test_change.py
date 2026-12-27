@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import change as c
-from change_plan import GATES, ARTS, Job, Tree, git, plan, retry_jobs
+from change_plan import GATES, ARTS, Job, Tree, check_lock_alone, git, plan, retry_jobs
 
 
 class Verdict(unittest.TestCase):
@@ -851,6 +851,27 @@ class Candidate(unittest.TestCase):
         script = 'dreggference/web/wallet-ext/module.sh'
         tree, _ = self.make({script: '#!/usr/bin/env bash\n'})
         self.assertEqual(plan(tree, self.base, {script})[0], [Job('lb', ('bash', '-n', script))])
+
+    def test_heavy_node_gate_is_the_integrators(self):
+        gate = 'heavy-page\ttree:w\tnode\t-\tbuild.mjs\theavy\t-\t-\nlight-page\ttree:w\tnode\t-\tbuild.mjs\tlight\tSIZE=1\t-\n'
+        tree, _ = self.make({'w/build.mjs': 'export {}', GATES: '# gates\n' + gate})
+        jobs, notes = plan(tree, self.base, {'w/build.mjs'})
+        self.assertEqual([j.env for j in jobs if j.args[0] == 'node'], [('SIZE=1',)])
+        self.assertIn('omit build.mjs (heavy heavy-page, the integrator runs it)', notes)
+
+    def test_lock_alone(self):
+        def lock(a, b='1'):
+            return f'[[package]]\nname = "a"\nversion = "0"\n{a}\n[[package]]\nname = "k"\nversion = "{b}"\nsource = "registry+x"\n'
+        files = {'a/Cargo.toml': '[package]\nname = "a"\n', 'Cargo.lock': lock('')}
+        old, _ = self.make(files)
+        named = {'a/Cargo.toml': '[package]\nname = "a"\n[dependencies]\nk = "1"\n', 'Cargo.lock': lock('dependencies = ["k"]')}
+        good, _ = self.make(files | named)
+        self.assertIsNone(check_lock_alone(old, good, set(named)))
+        with self.assertRaises(ValueError):
+            check_lock_alone(old, good, {'Cargo.lock'})
+        moved, _ = self.make(files | named | {'Cargo.lock': lock('dependencies = ["k"]', '2')})
+        with self.assertRaises(ValueError):
+            check_lock_alone(old, moved, set(named))
 
     def test_same_module_name_in_another_project(self):
         files = {f'{p}/{f}': s for p in 'pq' for f, s in

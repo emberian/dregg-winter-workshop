@@ -324,6 +324,10 @@ def web(tree, files, gates, notes):
                         # It needs a built site and Chromium, which only the integrator's machine has.
                         notes.append(f'omit {rel} (browser, the integrator runs it)')
                         continue
+                    if grade == 'heavy':
+                        notes.append(f'omit {rel} (heavy {lane}, the integrator runs it)')
+                        remaining -= linked
+                        continue
                     yield Job('lb', ('node', '--test', rel) + tuple(shlex.split(args)), d, tuple(shlex.split(env)),
                               need and d.startswith('dreggference/web'))
                     remaining -= linked
@@ -396,12 +400,28 @@ def added_gates(tree, base, jobs, scripts):
             jobs.append(cargo_test(crate, target, features, env, args, remaining, exact=False))
 
 
+def check_lock_alone(old, tree, paths):
+    """Cargo.lock without Cargo.toml: members whose manifests change with it may name other packages that the lock already holds.
+    No package comes, goes or moves to another version, and nobody else's dependencies change. The crate checks build the members."""
+    (prior, lock) = ([dict(p) for p in tomllib.loads(t.texts({'Cargo.lock'})['Cargo.lock']).get('package', [])] for t in (old, tree))
+    manifests = tree.texts(f for f in paths if f.endswith('/Cargo.toml'))
+    own = {tomllib.loads(text).get('package', {}).get('name') for text in manifests.values()}
+    for p in prior + lock:
+        if 'source' not in p and p['name'] in own:
+            p.pop('dependencies', None)
+    if prior != lock or not own:
+        raise ValueError('the workspace lock changes more than the dependencies of crates whose Cargo.toml is in this change')
+
+
 def check_new_members(tree, base, paths):
     """The crate checks cover new workspace members and references to them.
     Other root edits can affect the resolution or build of unchanged crates.
     """
     old = Tree(base)
     root = {'Cargo.toml', 'Cargo.lock'}
+    if 'Cargo.toml' not in paths and 'Cargo.lock' in old.files.keys() & tree.files.keys():
+        check_lock_alone(old, tree, paths)
+        return set()
     if not root <= paths or not root <= old.files.keys() & tree.files.keys():
         raise ValueError('adding workspace members requires both Cargo.toml and Cargo.lock')
     before, after = old.texts(root), tree.texts(root)
