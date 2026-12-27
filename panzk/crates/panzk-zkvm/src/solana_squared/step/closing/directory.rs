@@ -8,6 +8,9 @@
 //! from the deployment. Never source these pins from the proof or register
 //! the programs against an unchecked receiver.
 
+mod tags;
+pub use tags::{Scoped, TagSet};
+
 use std::sync::OnceLock;
 
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
@@ -465,6 +468,29 @@ mod tests {
     }
 
     #[test]
+    fn successive_paths_preserve_spent_tags() {
+        let mut tags = TagSet::default();
+        let items = (1..=28).map(|i| ([i % 3 + 1; 4], [i; 4])).collect::<Vec<_>>();
+        for &(s,t) in &items {
+            let (next, mut path) = tags.insert(s,t).unwrap();
+            assert_eq!(enter(tags.root(), s, t, &path).unwrap(), next.root());
+            assert!(enter(next.root(), s, t, &path).is_err());
+            for i in [0, 63, 64, 127, 128, 191, 192, 255] {
+                path[i][0] ^= 1;
+                assert!(enter(tags.root(), s, t, &path).is_err());
+                path[i][0] ^= 1;
+            }
+            tags = next;
+        }
+        let mut reversed = TagSet::default();
+        for &(s,t) in items.iter().rev() {
+            assert!(tags.insert(s,t).is_err());
+            reversed = reversed.insert(s,t).unwrap().0;
+        }
+        assert_eq!(tags.root(), reversed.root());
+    }
+
+    #[test]
     fn scoped_act_requires_the_receiver_and_consumes_its_leaf() {
         let mut issuer = Issuer::new([3; 32], 7, 40).unwrap();
         let p = CredentialPolicy {
@@ -504,7 +530,18 @@ mod tests {
         });
         let doors = Doors { standing: short(&venue.digest()), history: ZERO, tags: empty };
         let before = Frame { directory: [1; 4], studio: [2; 4], doors: doors.commitment(), config: PINS.config() };
-        let (c, next) = Candidate::door(PINS, AT, before, doors, &st, [u64::from_le_bytes([33; 8]); 4], Some(&path)).unwrap();
+        let scoped = Scoped { venue: &venue, standing: &standing, kind: b"poll", window: 1, subject: &subject, admission: &admission };
+        let tags = TagSet::default();
+        assert!(Scoped { admission: &corrupt, ..scoped }.prepare(PINS, AT, before, doors, &tags).is_err());
+        assert!(Scoped { subject: &[31; 32], ..scoped }.prepare(PINS, AT, before, doors, &tags).is_err());
+        let (c, next, updated) = scoped.prepare(PINS, AT, before, doors, &tags).unwrap();
+        assert!(scoped.prepare(PINS, AT, c.after(), next, &updated).is_err());
+        assert!(scoped.prepare(PINS, AT, c.after(), next, &tags).is_err());
+        let second = present(&p, &cred, &scope_id(&p.venue, b"poll", 2), &subject, None, [25; 32]).unwrap();
+        let second = Admission { presentation: Presentation::UniformBlind(second), innocence: None };
+        let (later, _, _) = Scoped { admission: &second, window: 2, ..scoped }
+            .prepare(PINS, Binding { nonce: AT.nonce + 1, ..AT }, c.after(), next, &updated).unwrap();
+        refuses_omission(&later);
         refuses_omission(&c);
         assert!(Candidate::door(PINS, AT, c.after(), next, &st, ZERO, Some(&path)).is_err());
         assert!(Candidate::door(PINS, AT, before, doors, &st, ZERO, None).is_err());

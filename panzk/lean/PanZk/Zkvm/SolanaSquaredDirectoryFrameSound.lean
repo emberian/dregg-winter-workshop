@@ -275,4 +275,58 @@ theorem insertM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : N
     exact four_limbs full_word full_word full_word full_word pa' pb' pc' pd'
 
 #assert_std_axioms insertM_bwp
+
+/-- Build the empty roots in the same order as the prover. Only one
+compression per height is needed, even at depth 256. -/
+def emptyRoot (H : Comp) : Nat → Dg → Dg
+  | 0, x => x
+  | n+1, x => emptyRoot H n (H x x)
+
+def emptyAsked (H : Comp) (Q : Asked) : Nat → Dg → Prop
+  | 0, _ => True
+  | n+1, x => Q x x ∧ emptyAsked H Q n (H x x)
+
+theorem empty_tree {n : Nat} {x : Dg} (asked : emptyAsked H Q n x) :
+    emptyRoot H n x = treeRoot H n (fun _ => x) ∧ TreeIn H Q n (fun _ => x) := by
+  induction n generalizing x with
+  | zero => exact ⟨rfl, trivial⟩
+  | succ n ih =>
+    obtain ⟨eq, live⟩ := ih asked.2
+    exact ⟨eq, fun _ _ => asked.1, live⟩
+
+/-- Only scoped actions change the spent-tag root. Keep the actions in
+reverse order, including actions of days which the ledger has forgotten. -/
+inductive TagHistory (H : Comp) (Q : Asked) : List (Dg × Dg) → Dg → Prop where
+  | empty (asked : emptyAsked H Q 256 Dg.zero) : TagHistory H Q [] (emptyRoot H 256 Dg.zero)
+  | act {past : List (Dg × Dg)} {r s t r' : Dg} (earlier : TagHistory H Q past r)
+      (insert : EntersTag H Q s t r r') : TagHistory H Q ((s,t) :: past) r'
+
+theorem history_spent (nb : ¬ Book.Broken H Q) {past : List (Dg × Dg)} {r : Dg} (run : TagHistory H Q past r) :
+    past.Nodup ∧ ∃ f, r = treeRoot H 256 f ∧ TreeIn H Q 256 f ∧
+      ∀ s t, (s,t) ∈ past → f (H s t).nat ≠ Dg.zero := by
+  induction run with
+  | empty asked =>
+    obtain ⟨eq, tree⟩ := empty_tree asked
+    exact ⟨List.nodup_nil, _, eq, tree, fun _ _ h => (List.not_mem_nil h).elim⟩
+  | @act past r s t r' earlier insert ih =>
+    obtain ⟨nodup,f,rfl,tree,spent⟩ := ih
+    obtain ⟨old,root,next⟩ := consumes nb tree insert
+    refine ⟨List.nodup_cons.mpr ⟨fun h => spent s t h old,nodup⟩,_,root,next,?_⟩
+    intro u v p
+    simp only [Book.set]
+    split
+    · exact block_ne_zero nb insert.1
+    · rename_i ne
+      rcases List.mem_cons.mp p with h | h
+      · obtain ⟨rfl,rfl⟩ := Prod.mk.inj h
+        exact (ne rfl).elim
+      · exact spent u v h
+
+theorem never_again (nb : ¬ Book.Broken H Q) {past : List (Dg × Dg)} {r s t : Dg}
+    (run : TagHistory H Q past r) (used : (s,t) ∈ past) (later : Dg) :
+    ¬ EntersTag H Q s t r later := by
+  obtain ⟨_,_,rfl,tree,spent⟩ := history_spent nb run
+  exact fun h => spent s t used (consumes nb tree h).1
+
+#assert_std_axioms empty_tree history_spent never_again
 end PanZk.Zkvm.SolanaSquared.DirectoryFrame

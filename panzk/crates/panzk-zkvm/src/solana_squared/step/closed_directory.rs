@@ -431,6 +431,27 @@ mod tests {
         let edit = Edit::checked(d, action, &Issuer).unwrap();
         let t = edit.prepare(d).unwrap();
         assert_eq!(t.vk(), program_key());
+
+        // Exercise the same action under the composite account. Even
+        // a valid certificate or owner signature cannot replace its proof.
+        use crate::solana_squared::step::closing::directory::{Binding, Candidate, Frame, Pins};
+        let pins = Pins { authority: [3; 4], edit: [4; 4], gate: [5; 4], studio: [6; 4] };
+        let at = Binding { instance: [1; 4], account: [2; 4], nonce: 7, slot: edit.after.slot(), tx: [8; 4] };
+        let frame = |state: &Directory, meta| Frame { directory: h(short(&state.commitment()), meta),
+            studio: [9; 4], doors: [10; 4], config: pins.config() };
+        let meta = [[11; 4], [12; 4]];
+        let before = frame(d, meta[0]);
+        let mut replay = Replay::new(d, &Issuer, action).unwrap();
+        let candidate = Candidate::directory(pins, at, before, meta, &replay).unwrap();
+        assert_eq!(candidate.after(), frame(&edit.after, meta[1]));
+        assert_eq!(candidate.request().unwrap().descriptor, pins.edit);
+        assert!(candidate.prove(None, [0; 32]).is_err());
+        replay.witness[11] ^= 1;
+        assert!(Candidate::directory(pins, at, before, meta, &replay).is_err());
+        if edit.after.queue().next().is_some() {
+            assert!(Replay::new(&edit.after, &Issuer, &Action::SealBatch(at.slot)).is_err());
+        }
+
         let mut words = edit.inputs(d);
         words[12] ^= 1;
         assert!(Venue::DirectoryEdit.registration().prepare(&words, 0, [ZERO; 3]).is_err());
