@@ -11,7 +11,7 @@ import { InvoiceDrawer } from "./named_invoice";
 import { Unsaved } from "./keys";
 import { To, addressed } from "./names";
 import { ByPasskey, Locked } from "./passkey";
-import { flowLimit, flowQuote, lotSize } from "../flow-order";
+import { flowLimit, flowLot, flowQuote, lotSize } from "../flow-order";
 import { recordQuoteMs } from "../lens";
 import { quoteConstantProductLocal } from "../quoting";
 import { Choice, Copy, CopyButton, Facts, Field, Go, Lines, Panel, Rows, Sum, Tabs, Turn, bad, doing, good, type Doing, type Fact } from "../ui";
@@ -226,6 +226,10 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
   const to = addressed(p.session, "payment"), gives = () => sell() ? TOKEN : "SOL", gets = () => sell() ? "SOL" : TOKEN;
   const give = createMemo(() => { const n = units(amount(), sell() ? 6 : 9); return n || undefined; }), below = createMemo(() => { const n = units(slack(), 2); return n !== undefined && n < 10_000n ? n : undefined; });
   const buyLotFee = () => BigInt(p.chain.state()?.flowBuyLotFee ?? "0");
+  const buyLot = createMemo(() => {
+    const market = p.chain.network()?.flow, pool = p.chain.state()?.pool;
+    if (!open && !sell() && market && pool) return flowLot(market, false, buyLotFee(), BigInt(pool.lamports), BigInt(pool.tokens))?.cost;
+  });
   const localQuote = createMemo(() => {
     const l = p.chain.state()?.pool, n = give();
     if (!l || !n) return undefined;
@@ -277,6 +281,7 @@ function Trade(p: { chain: Chain; session: Session; hand: Hand; is: "swap" | "li
       <Show when={p.is === "limit"} fallback={<Sum name="Estimated return" of={gets()} value={pays() === undefined ? "" : decimal(pays()!, sell() ? 9 : 6)} />}>
         <Sum name="You want at least" of={gets()} value={limit()} set={setLimit} has={pays() === undefined ? undefined : `Current estimate ${out(pays()!)}`} /></Show></div>
     <Show when={!open} fallback={<p class="fine">Your order and account are public. The next batch fills the order if the price meets your minimum.</p>}>
+      <Show when={buyLot()}>{cost => <p class="fine">One lot at the current price costs {sol(cost())}, including fees.</p>}</Show>
       <FlowSettlement chain={p.chain} keeper={keeper()} set={setKeeper} />
     </Show>
     <Show when={orderError()}>{e => <p class="outcome" data-is="failed" role="alert">{e()}</p>}</Show>

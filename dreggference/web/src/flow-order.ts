@@ -21,21 +21,28 @@ export function flowLimit(flow: Ladder, sell: boolean, amount: bigint, least: bi
   }
 }
 
-/** The same whole-lot estimate as PoolEnv::quote_flow, without sending the amount to a node. */
-export function flowQuote(flow: Ladder, sell: boolean, amount: bigint, buyLotFee: bigint, lamports: bigint, tokens: bigint) {
+/** Cost of one whole lot at the pool's current tick, including the buyer's fee. */
+export function flowLot(flow: Ladder, sell: boolean, buyLotFee: bigint, lamports: bigint, tokens: bigint) {
   const goods = lotSize(flow), spot = lamports * BigInt(flow.size);
-  if (amount <= 0n || amount >= LIMIT || goods <= 0n || tokens <= 0n || spot <= 0n || buyLotFee < 0n || (sell && amount % goods)) return;
+  if (goods <= 0n || tokens <= 0n || spot <= 0n || buyLotFee < 0n) return;
   for (let i = 0; i < 128; i++) {
     const tick = sell ? 127 - i : i;
     const price = BigInt(flow.base) + BigInt(flow.step) * BigInt(tick);
     if (sell ? price * tokens > spot : price * tokens < spot) continue;
     const money = price * GRAINS;
     if (money <= 0n || money >= 1n << 64n || goods >= 1n << 64n) return;
-    const lots = amount / (sell ? goods : money + buyLotFee);
-    const pays = lots * (sell ? money : goods);
-    if (!lots || lots > 1n << 30n || pays >= LIMIT) return;
-    return { tick, lots, pays, fee: sell ? 0n : lots * buyLotFee };
+    return { tick, cost: sell ? goods : money + buyLotFee, pays: sell ? money : goods };
   }
+}
+
+/** The same whole-lot estimate as PoolEnv::quote_flow, without sending the amount to a node. */
+export function flowQuote(flow: Ladder, sell: boolean, amount: bigint, buyLotFee: bigint, lamports: bigint, tokens: bigint) {
+  if (amount <= 0n || amount >= LIMIT) return;
+  const lot = flowLot(flow, sell, buyLotFee, lamports, tokens);
+  if (!lot || (sell && amount % lot.cost)) return;
+  const lots = amount / lot.cost, pays = lots * lot.pays;
+  if (!lots || lots > 1n << 30n || pays >= LIMIT) return;
+  return { tick: lot.tick, lots, pays, fee: sell ? 0n : lots * buyLotFee };
 }
 
 /** Split whole units (lots on a sell, lamports on a buy), breaking equal remainders in tick order. */

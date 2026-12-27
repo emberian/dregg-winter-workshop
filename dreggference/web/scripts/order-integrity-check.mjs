@@ -406,10 +406,10 @@ try {
     check("only the notes account's private order proof enables swaps", hasFlow({}, row) && hasFlow({ proofMode: "l1_proof" }) &&
       !hasFlow({}, { ...row, address: a }) && !hasFlow({}, { ...row, venue: "swapClear" }) && !hasFlow({}, row, row) &&
       !hasFlow({ proofMode: "circuit_checked" }, row) && !hasFlow({ proofMode: "l1_proof" }, { ...row, proofMode: "committee_checked" }));
-    net2.flow = net.flow;
+    net2.flow = { size: "4096", base: "284", step: "284" };
     window.testSession.showing = () => false;
     window.testSession.hasExtension = () => false;
-    const market = { ...state2, pool: { lamports: "1000000000", tokens: "10000000" } };
+    const market = { ...state2, pool: { lamports: "400000000000", tokens: "90000000000" } };
     connect(market);
     location.hash = "#/markets/notes/" + base58(b);
     await wait(() => root.innerText.includes("Private orders are unavailable"), "no proof for swaps");
@@ -417,6 +417,17 @@ try {
     check("no single or split private order without venue proof", !el('[aria-label="Order type"]') && !splitOrder());
     connect({ ...market, venueProofs: [row] });
     await wait(() => el('[aria-label="Order type"]') && splitOrder(), "private order forms");
+    const swapCard = () => el('[aria-label="Private order"]');
+    input(swapCard().querySelector('input[aria-label="Give"]'), "0.003");
+    check("sub-lot swap explains the live cost", swapCard().textContent.includes("0.00472576 SOL") &&
+      swapCard().querySelector('[role="alert"]').textContent.includes("whole lot"));
+    Array.from(root.querySelectorAll("summary")).find(e => e.textContent.includes("Split a private order")).click();
+    await wait(() => amount(), "private split editor");
+    input(amount(), "0.003");
+    const priceLimits = () => el('[aria-label="Price limits"]').textContent;
+    check("split gives the same current cost per lot", priceLimits().includes("0.00472576 SOL"));
+    connect({ ...market, venueProofs: [row], flowBuyLotFee: "5000" });
+    check("both lot prices update with the fee", priceLimits().includes("0.00473076 SOL") && swapCard().textContent.includes("0.00473076 SOL"));
     connect({ ...market, of: { ...market.of, proofMode: "circuit_checked" } });
     await wait(() => root.innerText.includes("Private orders are unavailable"), "proof withdrawn");
     check("both private order forms close when only a circuit is checked", !el('[aria-label="Order type"]') && !splitOrder());

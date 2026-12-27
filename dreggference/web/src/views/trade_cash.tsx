@@ -5,7 +5,7 @@ import type { Markets as NodeMarkets } from "../../wallet-ext/src/node";
 import type { Chain } from "../chain";
 import { TOKEN, base58, count, decimal, plainly, said, short, sol, some, token, units } from "../format";
 import { FlowSettlement } from "./flow_settlement";
-import { flowLimit, lotSize, split } from "../flow-order";
+import { flowLimit, flowLot, lotSize, split } from "../flow-order";
 import { usableReserves } from "../objects";
 import { recordQuoteMs } from "../lens";
 import {
@@ -135,6 +135,10 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
 
   const flow = () => p.chain.network()?.flow;
   const hasLiveFlow = () => Boolean(p.chain.state()?.of && flow());
+  const buyLot = createMemo(() => {
+    const market = flow();
+    if (market && !sellTokens()) return flowLot(market, false, BigInt(p.chain.state()?.flowBuyLotFee ?? "0"), p.pool.lamports, p.pool.tokens)?.cost;
+  });
   const flowPrices = createMemo(() => FLOW_TICK_NUM.map(num =>
     (Number(p.pool.tokens * num * 1000n) / Number(p.pool.lamports * FLOW_TICK_DEN)).toLocaleString("en-US", { maximumSignificantDigits: 5, useGrouping: false })
   ));
@@ -283,6 +287,7 @@ function FlowCurveInstrument(p: Desk & { pool: { lamports: bigint; tokens: bigin
               />
             </div>
 
+            <Show when={buyLot()}>{cost => <p class="fine">One lot at the current price costs {sol(cost())}, including fees. Each split order needs a whole lot at its limit.</p>}</Show>
             <Choice
               name="How to split the order"
               of={[
