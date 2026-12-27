@@ -45,7 +45,7 @@ For a large tree the book can rehash the accessed paths, binding untouched subtr
 #block(breakable: false)[
 #counterexample-box(
   "A genuine proof for 83",
-  [The second prover starts with 83 and the same recipient and fee counter. It supplies the requested fallback $s$ and ends at 59. Verification of the prover's own statement succeeds. Bob's statement uses $s$ for the account with 82 inside the pair hash, so the very same proof fails. The test also rejects a changed fee counter, order or successor.],
+  [The second prover starts with 83 and the same recipient and fee counter. It supplies the requested fallback $s$ and ends at 59. Verification of the prover's own statement succeeds. Bob's statement uses $s$ for the account with 82 inside the pair hash, so the very same proof fails. A separate test, `two_payments_independent_or_shared`, rejects a changed fee counter, order or successor.],
   src: "tests/sem_vm_payment.rs · fallback_does_not_authenticate_the_initial_heap",
 )
 ]
@@ -68,9 +68,9 @@ The basic record has eight words. A call can also carry extra inputs.
 enable   region   arg0   arg1   fuel_in   ret0   fuel_out   status
 ```
 
-An ordinary call uses a committed one-hot pointer to select a record in the callee table. An adjacent call uses the next lane in its own region. A row-zero call fixes the head of a chain. These links must agree on the arguments and the reply, including status and remaining fuel. Every enabled subcall descends in fuel. A region whose cost exceeds its input fuel takes the exhaustion branch.
+An ordinary call uses a committed one-hot pointer to select a record in the callee table. An adjacent call uses the next lane in its own region. A row-zero call fixes the head of a chain. These links must agree on the arguments and the reply, including status and remaining fuel. In a satisfying trace of the compiled book, every enabled subcall descends in fuel. A region whose cost exceeds its input fuel takes the exhaustion branch.
 
-Arena and sponge ports also use record lookups. Each enabled hash port links eight input and four output words to a sponge instance. The transparent path can use `KeccakSponge1BlockCo`. The hiding path proves the corresponding word circuit. The book specifies which path and root the instances establish. The cost of a lazy Merkle traversal includes the padding for its hash table, or the full capacity reserved by an envelope.
+Arena ports and ordinary one-block sponge ports also use record lookups. Each enabled sponge lookup links eight input and four output words to one instance. The transparent path can use `KeccakSponge1BlockCo`. The hiding path proves the corresponding word circuit. The book specifies which path and root the instances establish. The cost of a lazy Merkle traversal includes the padding for its hash table, or the full capacity reserved by an envelope.
 
 #invariant-box(
   "What a region contract buys",
@@ -84,7 +84,7 @@ Arena and sponge ports also use record lookups. Each enabled hash port links eig
 
 The RV64 experiment runs a small ELF guest through `rv64im_gpt_mmap.sembook`. Guarded page table translation distinguishes mutable Twist RAM, mapped proof data and a `MmapSemanticPortal` entry. A portal invocation takes two arguments and returns two words. The trace builder supports one distinct portal tuple, allowing identical invocations to reuse it. The example accelerator hashes its identifier, arguments and the two halves of their product.
 
-`verify_rv64_elf_gpt_mmap_zk` pins the program and page table digest, input register, initial memory root and proof profile. It checks a Twist continuation, the SemVM result with its ordered event digest, and a `.zolean` certificate about the mapped object against the requested environment, goal and export. In the example that environment holds one entry, an axiom about the digest of the mapped words, so the certificate shows the link between the guest's page and a proposition and says nothing else of the words. A remaining obligation is equality between SemVM's memory event stream and the individual Twist cycles. Matching boundary roots alone cannot authenticate the value of every load.
+`verify_rv64_elf_gpt_mmap_zk` pins the program and page table digest, input register, initial memory root and proof profile. It checks a Twist continuation, the SemVM result with its ordered event digest, and a `.zolean` certificate about the mapped object against the requested environment and goal. Its sole export must match the mapped commitment in the SemVM result. In the example that environment holds one entry, an axiom about the digest of the mapped words, so the certificate shows the link between the guest's page and a proposition and says nothing else of the words. A remaining obligation is equality between SemVM's memory event stream and the individual Twist cycles. Matching boundary roots alone cannot authenticate the value of every load.
 
 == Hiding an execution
 
@@ -100,7 +100,7 @@ In `FlatCHidEnd.lean`, `accepts` assumes sound operations, a successful evaluati
 
 The uniform opening protocol (`ZKU1`) masks the information revealed by opening queries and sumcheck rounds. Over a binary field additive inverses equal the original elements. A mask that relies on opposite signs to distinguish terms can vanish identically. The implementation uses characteristic-two masking and reserves independent padding for the opening.
 
-One constraint in $FF_(2^320)$ couples five coordinates over $FF_(2^64)$. A one-data-row layout with fewer than five remaining padding dimensions cannot cover all five coordinates. A nonzero linear functional then survives every choice of pad. For instance, 64 padding positions and 59 queries leave five dimensions by this count. This necessary dimension check leaves a further question. Does the actual map reach the required values simultaneously?
+One constraint in $FF_(2^320)$ couples five coordinates over $FF_(2^64)$. With one data row and fewer padding positions than queries plus five, the joint map cannot cover all query and coupling values. A nonzero linear functional cancels the pad. If the query rows are independent, this functional involves the coupling. For instance, 64 padding positions and 59 independent queries leave five dimensions. This necessary dimension check leaves a further question. Does the actual map reach the required values simultaneously?
 
 #invariant-box(
   "Hiding the modeled view",
@@ -128,7 +128,7 @@ A receiver may be asked to check a batch of related claims, a sequence split int
   (76pt, 1fr, 1fr),
   [*Shape*], [*Work shared*], [*Receiver's obligation*],
   [Matrix fold], [Combine deferred evaluations by public matrix identifier. The ordinary `prove_batch_zk` builder checks children on the host and passes an empty sumcheck list to the folding circuit.], [Pin the ordered child digests with `verify_batch_zk_for_children`. Check the parent and decide each folded root against the registered matrix oracle. Account for the original child checks.],
-  [Shards], [A common read-only environment and a product of boundary factors connect continuations.], [Check the environment, contiguous indices, expected ingress and egress, and each shard under the chosen policy. A commutative product alone loses order.],
+  [Shards], [A common read-only environment and a product of boundary factors connect continuations.], [Check the environment, contiguous indices and each shard under the chosen policy. Compare the supplied ingress and egress with your own request. A commutative product alone loses order.],
   [Proof DAG], [Verify a shared ancestor once when branches meet. Each node binds the ordered parent ports and its own export.], [Pin the domain, allowed sources, expected tip and budget. Check every supplied certificate and require each parent index to name an earlier matching export.],
 )
 
@@ -175,7 +175,7 @@ In `dag_pcd.rs` the Standard128 diamond begins with 100. Branches add 50 and 75.
   caption: [Two readings of the same diamond. The cumulative value in the private opening counts paths. A receiver with private openings and an authorized allocation can also check conservation.],
 ) <fig-dagpcd-diamond>
 
-`verify_resource_frontier_with_budget` checks the linked graph and the private openings against a separate allocation map keyed by export. In @fig-dagpcd-diamond branch A spends 60 of the source and B spends 40. Their available balances become 110 and 115. The single sink receives 250. Allocating 100 to each branch fails, as does leaving one unit behind or changing the approved merge delta to 26.
+`verify_resource_frontier_with_budget` checks the linked graph and the private openings against a separate allocation map keyed by export. The diamond test calls its accounting step, `account_verified_frontier`, after checking the links. In @fig-dagpcd-diamond A spends 60 of the source and B spends 40. Their available balances become 110 and 115. The single sink receives 250. Allocating 100 to each branch fails, as does leaving one unit behind or changing the approved merge delta to 26.
 
 `DagPcdBushelCut::verify_current` also compares the host identity, journal head, sink and amount to an independently pinned request. The caller must serialize the decision with its effect. To exclude the same spend across two separately valid graphs, both need to consume the same right on a shared ordering service.
 
@@ -190,12 +190,12 @@ The strongest useful reading of a root certificate is that *every reachable asse
 #manual-table(
   (100pt, 1fr, 1fr),
   [*Registration*], [*What the receiver gets*], [*Limits on use*],
-  [Experimental SemVM journal], [Registered books and mode, independently retained 36-byte head (count and digest), and the latest variable-size receipt. The guest checks one opening at genesis and two on append.], [The issuer still performs native checks and prepares matrix claims. Two statements may both start at 100. The ordered list alone grants no right to advance an account.],
+  [SemVM journal in the test build], [Registered books and mode, independently retained 36-byte head (count and digest), and the latest variable-size receipt. The guest checks one opening at genesis and two on append.], [The issuer still performs native checks and prepares matrix claims. Two statements may both start at 100. The ordered list alone grants no right to advance an account.],
   [Hiding payment checkpoint], [Native checks reconstruct each new statement from the previous root and proposed successor. A 68-byte image retains the head and current account. Keep its 32-byte pin separately.], [Native leaf verification guards publication even in the recursive comparison. The registration, openings and signatures have separate costs.],
   [Transparent `EndpointIvc`], [The registered transition embeds payment equations, hash links and predecessor verification. A fresh verifier checks the final frame against genesis, count and expected frontier.], [The key fixes entry shapes and block width. The payment registration uses TurboSHAKE12. The receiver still chooses the operations and orders publication.],
 )
 
-The endpoint compiler also admits bounded repeated reads and conditional allocations via `register_with_arena`. A separate `CallRelation` handles a bounded call tree over one immutable Arena. Its default allows traps and existential input cells. `require_success` constrains every root invocation and `fixed` pins the initial cells as well. General interleaving of dynamic calls and allocation needs further work. #link(<ch-compiler>)[Chapter 17] follows the compiler and #link(<ch-recursion>)[Chapter 18] follows a complete transparent payment history.
+The endpoint compiler also admits bounded repeated reads and conditional allocations via `register_with_arena`. For a bounded call tree, `CallRelation::compile` starts with no cells. `compile_read_only` allows traps and existential input cells. `require_success` constrains every root invocation and `fixed` pins the initial cells as well. For calls interleaved with allocations, `projected` takes a public route and constrains a successful activation’s raw reply. #link(<ch-compiler>)[Chapter 17] follows the compiler and #link(<ch-recursion>)[Chapter 18] follows a complete transparent payment history.
 
 == Blinded 48-byte cospan cuts
 
@@ -258,7 +258,7 @@ For a private interface choose a fresh secret random salt. A public context in t
 
 #invariant-box(
   "What equality buys",
-  [`drglinkBusCommit48_or_collision` proves that equal concrete ports give equal schema, payload and salt or a collision among the sponge inputs. If the payload itself is a digest, binding the underlying record takes another argument. In the abstract blinded-port model, `blindedPort_compose_or_collision` starts with two accepted legs including witnesses, relation proofs and openings. It yields a common witness or a collision. The concrete verifier for each leg must establish those premises.],
+  [`drglinkBusCommit48_or_collision` proves that equal concrete ports give equal schema, payload and salt or a collision among the sponge inputs. If the payload itself is a digest, binding the underlying record takes another argument. In the separate model with 50-byte anchors, `blindedPort_compose_or_collision` starts with two accepted legs including witnesses, relation proofs and openings. It yields a common witness or a collision. The concrete verifier for each leg must establish those premises.],
   src: "PanZk/Bushel/Spec.lean · Dsig/Category/BlindedPortZk.lean",
 )
 
@@ -272,8 +272,8 @@ The arithmetic behind the interface affects both prover cost and the verifier a 
 #manual-table(
   (99pt, 1fr, 1fr),
   [*Substrate*], [*Arithmetic*], [*Example use*],
-  [Binary tower], [$F = FF_2[X] slash (X^64 + X^4 + X^3 + X + 1)$\ $E = F[Y] slash (Y^5 + Y^2 + 1)$], [SemVM uses XOR for addition. An extension element has five 64-bit limbs. Carryless multiplication helps compute base-field products.],
-  [Goldilocks], [$p = 2^64 - 2^32 + 1$\ $E = FF_p[X] slash (X^5 - 3)$], [The quintic extension supports diagonal Frobenius and out-of-domain blinding.],
+  [Binary tower], [$F = FF_2[X] slash (X^64 + X^4 + X^3 + X + 1)$\ $E = F[Y] slash (Y^5 + Y^2 + 1)$], [SemVM uses XOR for addition. An element of this extension has five 64-bit limbs. Carryless multiplication helps compute base-field products.],
+  [Goldilocks], [$p = 2^64 - 2^32 + 1$\ $E = FF_p[X] slash (X^5 - 3)$], [The earlier zk-Hem v2 used this quintic for blinding. The WHIR implementation uses the next row’s quintic.],
   [`Fp61` and `Ring71`], [$p = 127 dot 2^54 + 1$\ $FF_p[X] slash (X^5 - X - 5)$\ $FF_p[X] slash Phi_71(X)$], [OuterLab71 and matrix checks use the transform-friendly arithmetic. The cyclotomic quotient supports lattice constructions and adaptor protocols.],
   [Other rings], [BabyBear $15 dot 2^27 + 1$\ Mersenne $2^61 - 1$\ Pikku uses 49-bit lanes.], [Examples include matrix proof experiments, tree RAM and packed EVM arithmetic respectively.],
 )
