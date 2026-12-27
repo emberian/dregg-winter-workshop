@@ -1487,6 +1487,9 @@ impl Seat {
                 // Repair only from data that reproduces the exact signed commitment.
                 let (_, coded) = panzk_zkvm::solana_squared::batch::publish(&settled.data).map_err(why)?;
                 crate::da::keep(&dir, &settled.header, c.walk(settled.header.epoch), &coded, &stakes, self.index as usize)?;
+                if let Some(shelf) = &c.shelf {
+                    shelf.ensure_zcert(seq)?;
+                }
             }
             return Ok(self.header_msg(c, seq).map(|m| send(from, m)).into_iter().collect());
         }

@@ -62,7 +62,7 @@ pub struct NoteRead {
 
 impl NoteRead {
     pub fn ask(pin: &[u8; 32], rows: &[Vec<u8>], picks: &[usize; READS], random: &[u8; 32]) -> Result<(Vec<u8>, Self), NamingError> {
-        if picks.iter().any(|&i| i >= rows.len()) { return Err(BAD); }
+        if picks.iter().any(|&i| i >= rows.len()) || random.iter().all(|&b| b == 0) { return Err(BAD); }
         #[cfg(target_arch = "wasm32")]
         let entropy = SeedSource::Drawn(random);
         #[cfg(not(target_arch = "wasm32"))]
@@ -105,14 +105,15 @@ mod tests {
         changed[37][0] ^= 1;
         let bad = NoteServer::new(&pin, &changed).unwrap();
         let mut shape = None;
+        assert!(matches!(NoteRead::ask(&pin, &rows, &[5; READS], &[0; 32]), Err(NamingError::PirConfig(_))));
         for pick in [5, 37] {
-            let (q, pending) = NoteRead::ask(&pin, &rows, &[pick; READS], &[0; 32]).unwrap();
+            let (q, pending) = NoteRead::ask(&pin, &rows, &[pick; READS], &[1; 32]).unwrap();
             let corrupt = bad.answer(&q).unwrap();
             let sizes = (q.len(), corrupt.len());
             assert_eq!(*shape.get_or_insert(sizes), sizes);
             assert!(matches!(pending.finish(&corrupt), Err(NamingError::PirSketchRejected(_))));
         }
-        let (q, pending) = NoteRead::ask(&pin, &rows, &[37; READS], &[0; 32]).unwrap();
+        let (q, pending) = NoteRead::ask(&pin, &rows, &[37; READS], &[2; 32]).unwrap();
         let reply = good.answer(&q).unwrap();
         assert_eq!(shape, Some((q.len(), reply.len())));
         assert_eq!(pending.finish(&reply).unwrap(), vec![rows[37].clone(); READS]);

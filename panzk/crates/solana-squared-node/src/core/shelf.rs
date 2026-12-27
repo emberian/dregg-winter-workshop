@@ -90,6 +90,17 @@ impl Shelf {
         if self.has(seq) { Ok(()) } else { write(&self.path(seq, "batch"), &s.to_file()) }
     }
 
+    /// If `{seq}.zoda` was repaired after `{seq}.batch` was shelved, restore `{seq}.zcert` from it.
+    pub(super) fn ensure_zcert(&self, seq: u64) -> Result<(), String> {
+        if !self.path(seq, "zoda").is_file() || crate::da::intact(&self.dir, seq) {
+            return Ok(());
+        }
+        let Some(s) = self.get(seq) else { return Ok(()) };
+        let mut head = s.header.to_bytes().to_vec();
+        super::packed(&mut head, &s.cert);
+        write(&self.path(seq, "zcert"), &head)
+    }
+
     /// The numbers of the batches that are here.
     pub(super) fn numbers(&self) -> Vec<u64> {
         numbers(&self.dir, "batch")
@@ -181,5 +192,24 @@ mod tests {
         let whole = fs::read(&path).unwrap();
         fs::write(&path, &whole[..whole.len() - 1]).unwrap();
         assert!(shelf.get(12).is_none());
+    }
+
+    #[test]
+    fn ensure_zcert_restores_certificate_after_zoda_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Shelf::open(dir.path().join("batches")).unwrap();
+        let data = b"public repaired batch".to_vec();
+        let (zoda, coded) = publish(&data).unwrap();
+        let header = Header { seq: 12, zoda, ..Header::from_bytes(&[0; dsig_solana_wire::bridge_vault::HEADER_BYTES]) };
+        let cert = Certificate { members: vec![[1; 32], [2; 32]], stakes: vec![], signatures: vec![(1, [3; 64])] };
+        let availability = Availability::open_under(&[7; 50], &data, &coded).unwrap();
+        let after = After { made: [8; 50], records: [9; 50], whole: None };
+        let s = Strip { header, cert: cert.clone(), availability, data, operator_sig: [4; 64], after, after_cert: cert, records: Default::default(), script: None, shown: None };
+        shelf.put(&s, false).unwrap();
+        assert!(!shelf.path(12, "zcert").exists());
+        crate::da::keep(&shelf.dir, &header, &[], &coded, &[1, 1], 0).unwrap();
+        assert!(!crate::da::intact(&shelf.dir, 12));
+        shelf.ensure_zcert(12).unwrap();
+        assert!(crate::da::intact(&shelf.dir, 12));
     }
 }
