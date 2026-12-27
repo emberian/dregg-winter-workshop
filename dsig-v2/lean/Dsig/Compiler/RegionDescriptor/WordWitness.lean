@@ -13,7 +13,7 @@ the circuit's values. `wDescriptor_valid`: the descriptor passes `validateDescri
 Two sections are generated. `lean/scripts/regiondescriptor/genhonest.py` writes the gate proofs
 of `section Honest`, from `wGatesCore` to the doc comment of `wHonest_pub`;
 `lean/scripts/regiondescriptor/genvalid.py` writes the last section, `## The descriptor passes the
-schema validator`, from the gate and pull lists of `WordDescriptor` and their degrees. Run either
+schema validator`, from the preprocessed columns of `WordDescriptor`. Run either
 with `--check` to compare the committed text with what it generates. -/
 
 namespace Dsig.Compiler.RegionDescriptor
@@ -838,120 +838,8 @@ theorem wColVals_lt (c : WCircuit) (f : Nat → Option WGate → Nat) (B : Nat)
 section Valid
 variable (c : WCircuit)
 
-theorem gBoolC0_table : gBoolC0.table = "w" := rfl
-theorem gBoolC0_valid : exprValidOn (wTable c) gBoolC0.expr = true := rfl
-theorem gBoolC0_degree : exprDegree gBoolC0.expr = 2 := rfl
-theorem gBoolC1_table : gBoolC1.table = "w" := rfl
-theorem gBoolC1_valid : exprValidOn (wTable c) gBoolC1.expr = true := rfl
-theorem gBoolC1_degree : exprDegree gBoolC1.expr = 2 := rfl
-theorem gBoolE_table : gBoolE.table = "w" := rfl
-theorem gBoolE_valid : exprValidOn (wTable c) gBoolE.expr = true := rfl
-theorem gBoolE_degree : exprDegree gBoolE.expr = 2 := rfl
-theorem gAddLo_table : gAddLo.table = "w" := rfl
-theorem gAddLo_valid : exprValidOn (wTable c) gAddLo.expr = true := rfl
-theorem gAddLo_degree : exprDegree gAddLo.expr = 2 := rfl
-theorem gAddHi_table : gAddHi.table = "w" := rfl
-theorem gAddHi_valid : exprValidOn (wTable c) gAddHi.expr = true := rfl
-theorem gAddHi_degree : exprDegree gAddHi.expr = 2 := rfl
-theorem gSubLo_table : gSubLo.table = "w" := rfl
-theorem gSubLo_valid : exprValidOn (wTable c) gSubLo.expr = true := rfl
-theorem gSubLo_degree : exprDegree gSubLo.expr = 2 := rfl
-theorem gSubHi_table : gSubHi.table = "w" := rfl
-theorem gSubHi_valid : exprValidOn (wTable c) gSubHi.expr = true := rfl
-theorem gSubHi_degree : exprDegree gSubHi.expr = 2 := rfl
-theorem gLtuLo_table : gLtuLo.table = "w" := rfl
-theorem gLtuLo_valid : exprValidOn (wTable c) gLtuLo.expr = true := rfl
-theorem gLtuLo_degree : exprDegree gLtuLo.expr = 2 := rfl
-theorem gLtuHi_table : gLtuHi.table = "w" := rfl
-theorem gLtuHi_valid : exprValidOn (wTable c) gLtuHi.expr = true := rfl
-theorem gLtuHi_degree : exprDegree gLtuHi.expr = 2 := rfl
-theorem gLtuOLo_table : gLtuOLo.table = "w" := rfl
-theorem gLtuOLo_valid : exprValidOn (wTable c) gLtuOLo.expr = true := rfl
-theorem gLtuOLo_degree : exprDegree gLtuOLo.expr = 2 := rfl
-theorem gLtuOHi_table : gLtuOHi.table = "w" := rfl
-theorem gLtuOHi_valid : exprValidOn (wTable c) gLtuOHi.expr = true := rfl
-theorem gLtuOHi_degree : exprDegree gLtuOHi.expr = 2 := rfl
-theorem gMulLo_table : gMulLo.table = "w" := rfl
-theorem gMulLo_valid : exprValidOn (wTable c) gMulLo.expr = true := rfl
-theorem gMulLo_degree : exprDegree gMulLo.expr = 3 := rfl
-theorem gMulHi_table : gMulHi.table = "w" := rfl
-theorem gMulHi_valid : exprValidOn (wTable c) gMulHi.expr = true := rfl
-theorem gMulHi_degree : exprDegree gMulHi.expr = 3 := rfl
-theorem gMulhL0_table : gMulhL0.table = "w" := rfl
-theorem gMulhL0_valid : exprValidOn (wTable c) gMulhL0.expr = true := rfl
-theorem gMulhL0_degree : exprDegree gMulhL0.expr = 3 := rfl
-theorem gMulhL1_table : gMulhL1.table = "w" := rfl
-theorem gMulhL1_valid : exprValidOn (wTable c) gMulhL1.expr = true := rfl
-theorem gMulhL1_degree : exprDegree gMulhL1.expr = 3 := rfl
-theorem gMulhH0_table : gMulhH0.table = "w" := rfl
-theorem gMulhH0_valid : exprValidOn (wTable c) gMulhH0.expr = true := rfl
-theorem gMulhH0_degree : exprDegree gMulhH0.expr = 3 := rfl
-theorem gMulhH1_table : gMulhH1.table = "w" := rfl
-theorem gMulhH1_valid : exprValidOn (wTable c) gMulhH1.expr = true := rfl
-theorem gMulhH1_degree : exprDegree gMulhH1.expr = 3 := rfl
-theorem gAndLo_table : gAndLo.table = "w" := rfl
-theorem gAndLo_valid : exprValidOn (wTable c) gAndLo.expr = true := rfl
-theorem gAndLo_degree : exprDegree gAndLo.expr = 2 := rfl
-theorem gAndHi_table : gAndHi.table = "w" := rfl
-theorem gAndHi_valid : exprValidOn (wTable c) gAndHi.expr = true := rfl
-theorem gAndHi_degree : exprDegree gAndHi.expr = 2 := rfl
-theorem gOrLo_table : gOrLo.table = "w" := rfl
-theorem gOrLo_valid : exprValidOn (wTable c) gOrLo.expr = true := rfl
-theorem gOrLo_degree : exprDegree gOrLo.expr = 2 := rfl
-theorem gOrHi_table : gOrHi.table = "w" := rfl
-theorem gOrHi_valid : exprValidOn (wTable c) gOrHi.expr = true := rfl
-theorem gOrHi_degree : exprDegree gOrHi.expr = 2 := rfl
-theorem gXorLo_table : gXorLo.table = "w" := rfl
-theorem gXorLo_valid : exprValidOn (wTable c) gXorLo.expr = true := rfl
-theorem gXorLo_degree : exprDegree gXorLo.expr = 2 := rfl
-theorem gXorHi_table : gXorHi.table = "w" := rfl
-theorem gXorHi_valid : exprValidOn (wTable c) gXorHi.expr = true := rfl
-theorem gXorHi_degree : exprDegree gXorHi.expr = 2 := rfl
-theorem gMuxZ_table : gMuxZ.table = "w" := rfl
-theorem gMuxZ_valid : exprValidOn (wTable c) gMuxZ.expr = true := rfl
-theorem gMuxZ_degree : exprDegree gMuxZ.expr = 3 := rfl
-theorem gMuxTLo_table : gMuxTLo.table = "w" := rfl
-theorem gMuxTLo_valid : exprValidOn (wTable c) gMuxTLo.expr = true := rfl
-theorem gMuxTLo_degree : exprDegree gMuxTLo.expr = 3 := rfl
-theorem gMuxTHi_table : gMuxTHi.table = "w" := rfl
-theorem gMuxTHi_valid : exprValidOn (wTable c) gMuxTHi.expr = true := rfl
-theorem gMuxTHi_degree : exprDegree gMuxTHi.expr = 3 := rfl
-theorem gMuxOLo_table : gMuxOLo.table = "w" := rfl
-theorem gMuxOLo_valid : exprValidOn (wTable c) gMuxOLo.expr = true := rfl
-theorem gMuxOLo_degree : exprDegree gMuxOLo.expr = 3 := rfl
-theorem gMuxOHi_table : gMuxOHi.table = "w" := rfl
-theorem gMuxOHi_valid : exprValidOn (wTable c) gMuxOHi.expr = true := rfl
-theorem gMuxOHi_degree : exprDegree gMuxOHi.expr = 3 := rfl
-theorem gConstLo_table : gConstLo.table = "w" := rfl
-theorem gConstLo_valid : exprValidOn (wTable c) gConstLo.expr = true := rfl
-theorem gConstLo_degree : exprDegree gConstLo.expr = 2 := rfl
-theorem gConstHi_table : gConstHi.table = "w" := rfl
-theorem gConstHi_valid : exprValidOn (wTable c) gConstHi.expr = true := rfl
-theorem gConstHi_degree : exprDegree gConstHi.expr = 2 := rfl
-theorem gPubLo_table : gPubLo.table = "w" := rfl
-theorem gPubLo_valid : exprValidOn (wTable c) gPubLo.expr = true := rfl
-theorem gPubLo_degree : exprDegree gPubLo.expr = 2 := rfl
-theorem gPubHi_table : gPubHi.table = "w" := rfl
-theorem gPubHi_valid : exprValidOn (wTable c) gPubHi.expr = true := rfl
-theorem gPubHi_degree : exprDegree gPubHi.expr = 2 := rfl
-
 theorem wd_tables : (wDescriptor c).tables = [wTable c, rTable, nTable] := rfl
-theorem wd_gates : (wDescriptor c).polyGates = wGates := rfl
-theorem wd_pulls : (wDescriptor c).logupPulls = wPulls := rfl
-theorem wd_buses : (wDescriptor c).linmemBuses = [] := rfl
-theorem wd_bounds : (wDescriptor c).beforeBounds = [] := rfl
-theorem wd_keccak : (wDescriptor c).keccakCalls = [] := rfl
-theorem wd_find_w : findTable (wDescriptor c) "w" = some (wTable c) := rfl
-theorem wd_find_r : findTable (wDescriptor c) "r" = some rTable := rfl
-theorem wd_find_n : findTable (wDescriptor c) "n" = some nTable := rfl
-theorem wTable_name : (wTable c).name = "w" := rfl
-theorem wTable_logRows : (wTable c).logRows = rowsLog c.gates.length := rfl
-theorem rTable_name : rTable.name = "r" := rfl
-theorem rTable_logRows : rTable.logRows = 8 := rfl
-theorem nTable_name : nTable.name = "n" := rfl
-theorem nTable_logRows : nTable.logRows = 8 := rfl
-theorem nhVals_ok : nhVals.length = 256 ∧ nhVals.all (fun x => decide (x < p61)) = true := by decide +kernel
-theorem naVals_ok : naVals.length = 256 ∧ naVals.all (fun x => decide (x < p61)) = true := by decide +kernel
+
 open Dsig.Ir.ValidateFast in
 set_option maxRecDepth 16384 in
 set_option maxHeartbeats 8000000 in
@@ -962,7 +850,6 @@ theorem wDescriptor_valid (hwf : WGatesWF c.gates) (hfit : c.gates.length ≤ 2 
   have h1 := one_le_rowsLog c.gates.length
   have h2 := rowsLog_le c.gates.length 24 hfit (by decide)
   have hN := wRows_lt_p61 c hfit
-  have h32 : (4294967296 : Nat) < p61 := by decide
   have hlen : ∀ f, (wColVals c f).length = 1 <<< rowsLog c.gates.length := wColVals_length c
   have v1 := eq_true (wColVals_lt c wxi p61 (fun r hr => Nat.lt_trans (wxi_lt c hwf r hr).1 hN))
   have v2 := eq_true (wColVals_lt c wyi p61 (fun r hr => Nat.lt_trans (wxi_lt c hwf r hr).2.1 hN))
