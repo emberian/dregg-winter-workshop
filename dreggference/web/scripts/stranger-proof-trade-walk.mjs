@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { watchChange } from "./kept-settlement.mjs";
 import { directoryProof } from "../src/lib/directory_proof.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { announce, solanaKey, doneAgain, getJson, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
+import { doneAgain, getJson, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement } from "./demo-checks.mjs";
 import { base58 as name58, unbase58 } from "./l1-fault.mjs";
 
 const env = process.env, { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -165,30 +165,31 @@ try {
 
   const names = net.names && await ask("/names"), state = await ask("/state");
   if (proved("name", !!names?.v2 && directoryProof(state, names.key_hex, "directoryV2"), names?.v2 ? "the directory's row is not l1_proof" : "nobody has set up the directory of this network")) {
-    // Only here does the stranger need a Solana wallet of the browser: the lease of a bare name is paid through the inbox on Solana.
-    const name = "walk" + Date.now().toString(36), own = stranger.panel("Take a name"), key = solanaKey(), settled = await watchChange(NODE, "directoryV2", T);
-    await rpc("requestAirdrop", [key.address, 5_000_000_000]);
-    await until("the Solana wallet has SOL", async () => await lamports(key.address) > 0n);
-    await stranger.context.exposeFunction("standInSigns", h => key.sign(Buffer.from(h, "hex")).toString("hex"));
-    await stranger.page.evaluate(announce, { address: key.address, publicKey: key.publicKey.toString("hex") });
+    // Paid from the account like everything else here. The price, and to whom it goes, are the directory's.
+    const name = "walk" + Date.now().toString(36), own = stranger.panel("Take a name"), settled = await watchChange(NODE, "directoryV2", T), lease = names.v2.lease;
+    const treasury = name58(Buffer.from(lease.treasury)), had = await lamports(treasury), price = BigInt(lease.lamports);
     await stranger.go("apps/names");
     assert.equal(await own.locator("input[type=file]").count(), 0, "a name takes no file");
     await own.getByLabel("Name", { exact: true }).fill(name);
-    await own.getByRole("button", { name: "Connect Stand-in", exact: true }).click();
-    const register = own.getByRole("button", { name: "Register @" + name, exact: true });
+    const register = own.getByRole("button", { name: "Register @" + name, exact: true }), out = own.locator(".go", { has: register }).locator(".outcome"), says = await out.elementHandle();
     await until("the page can register the name", () => register.isEnabled());
-    await register.click();
-    // The batch whose proof changed the directory, and that Solana took that proof.
+    await stranger.press(register, "the name is registered", async () => {
+      const now = await says.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim() }));
+      if (now.is === "done") assert.ok(now.text.startsWith(`Registered @${name}.`), "the page says of the name: " + now.text);
+      return now.is === "done";
+    });
+    const { waited } = stranger;
     await settled();
-    const reader = await person("reader");
+    await until("Solana pays the lease to the directory's treasury", async () => await lamports(treasury) === had + price);
+    // Somebody who has nothing finds the stranger by the name.
+    const reader = await person("reader"), look = reader.panel("Look somebody up");
     await reader.go("apps/names");
-    const look = reader.panel("Look somebody up");
     await look.locator("input:not([type=checkbox])").first().fill("@" + name);
     await look.getByRole("button", { name: "Look it up", exact: true }).click();
     await reader.page.locator(`button[title="${stranger.solana}"]`).first().waitFor({ timeout: T });
-    await stranger.failed();
     await stranger.shot("3-name");
-    step("name", { name, batches: await allSettled() });
+    await reader.shot("3-name-found");
+    step("name", { waited, name, lease: String(price), batches: await allSettled() });
   }
 
   const house = first.books.find(b => b.house);
