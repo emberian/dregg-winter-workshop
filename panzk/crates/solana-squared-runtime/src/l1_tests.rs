@@ -908,7 +908,10 @@ fn a_vault_that_checks_proofs_settles_by_one() {
         hasty.execute_action(&L1Action::SettleTrustlessProof { header, cert, between, vk_words, book_words, proof_words, deposits, exits, shown, keep }).unwrap();
         assert_eq!(calm.observe_vault().unwrap().state, after.commitment());
         assert_eq!(rpc.early.load(Ordering::Relaxed), 1);
-        assert_eq!(calm.account(&calm.check_address().unwrap().0).unwrap().is_some(), keep);
+        let kept = calm.account(&calm.check_address().unwrap().0).unwrap();
+        assert_eq!(kept.is_some(), keep);
+        let (has, needs) = crate::ops::purse(&calm, &n.manifest.execution, true).unwrap();
+        assert_eq!((has, needs), (calm.payer_lamports().unwrap().unwrap() + kept.map_or(0, |a| a.lamports), calm.needs_to_settle(&n.manifest.execution).unwrap()), "the rent of a check that is kept is the settler's");
     }
     // A check that is of another proof is closed, and the batch settles by its own.
     let calm = n.open();

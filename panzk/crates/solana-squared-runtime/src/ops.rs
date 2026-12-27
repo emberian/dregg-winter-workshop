@@ -799,6 +799,12 @@ fn log(c: &RoleConfig) -> Result<String, String> {
     Ok(format!("{}: {} records{torn}", c.wal_dir.display(), all.len()))
 }
 
+/// What the payer of this client has, and what it has to have. One that settles keeps an account on L1 for its next proof, whose rent is its own.
+pub(crate) fn purse<R: L1Rpc>(l1: &VaultClient<R>, execution: &crate::config::L1ExecutionKind, settles: bool) -> Result<(u64, u64), String> {
+    let (liquid, held) = l1.settler_funds()?;
+    Ok(if settles { (liquid.saturating_add(held), l1.needs_to_settle(execution)?) } else { (liquid, 1) })
+}
+
 /// L1 answers, has this network's vault, and the node can pay there.
 fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
     let look = || {
@@ -832,10 +838,11 @@ fn on_l1(c: &RoleConfig, m: &NetworkManifest) -> Vec<(Found, String)> {
     }
     if let Some(p) = &c.payer_key_file {
         // A prover settles only when the sequencer does not, and it has to be able to then.
-        let needs = if matches!(c.role, RoleKind::Sequencer | RoleKind::Prover) { l1.needs_to_settle(&m.execution) } else { Ok(1) };
-        match load_solana_keypair(p).map(|k| k.pubkey()).and_then(|k| Ok((k, l1.balance(&k.to_bytes())?, needs?))) {
-            Ok((k, n, needs)) if n < needs => out.push((Found::Bad, format!("{k} pays for this node's transactions and has {n} lamports: it needs {needs}"))),
-            Ok((k, n, _)) => out.push((Found::Good, format!("{k} pays for this node's transactions and has {n} lamports"))),
+        let settles = matches!(c.role, RoleKind::Sequencer | RoleKind::Prover);
+        let look = || Ok::<_, String>((load_solana_keypair(p)?.pubkey(), purse(&SolanaRpcL1Client::from_manifest(m, Some(p), None)?, &m.execution, settles)?));
+        match look() {
+            Ok((k, (n, needs))) if n < needs => out.push((Found::Bad, format!("{k} pays for this node's transactions and has {n} lamports: it needs {needs}"))),
+            Ok((k, (n, _))) => out.push((Found::Good, format!("{k} pays for this node's transactions and has {n} lamports"))),
             Err(e) => out.push((Found::Bad, e)),
         }
     }
