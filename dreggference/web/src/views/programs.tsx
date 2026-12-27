@@ -6,9 +6,9 @@ import { Copy, Facts, Panel } from "../ui";
 import { unhex } from "../../wallet-ext/src/wire";
 
 type Envelope = { vault_hex: string; path: string; signer_pubkey_hex: string; signature_hex: string; request: string };
-type Review = { envelope: Envelope; address: string; key: string; post: string; nonce: bigint; action: string; gains: string };
+type Review = { envelope: Envelope; address: string; key: string; post: string; nonce: bigint; action: string; gains: string; tx: string };
 type State = { address: string; vk_hex: string; commitment_hex: string; nonce: string; batch: string;
-  ledger_root_hex: string; proofMode: string; port: { asset: string; amount: string }[] };
+  ledger_root_hex: string; proofMode: string; transaction_hex: string | null; port: { asset: string; amount: string }[] };
 
 const paths = new Map([["/programs/deploy", "Deploy program"], ["/programs/call", "Call program"],
   ["/evm/create", "Deploy EVM circuit"], ["/evm/step", "Call EVM circuit"]]);
@@ -36,7 +36,7 @@ async function read(file: File, vault: string): Promise<Review> {
   const call = e.path === "/programs/call" || e.path === "/evm/step";
   const gains = call ? `${integer(p.lamports)} lamports · ${integer(p.amount)} units of asset ${integer(p.asset)} · fee ${integer(p.fee)} lamports` : "Starts with the registered state";
   return { envelope: e, address: digest(p.account_hex), key: digest(p.vk_hex), post: digest(p.commitment_hex),
-    nonce: call ? integer(p.nonce) + 1n : 0n, action, gains };
+    nonce: call ? integer(p.nonce) + 1n : 0n, action, gains, tx: call ? digest(p.tx_hex) : "" };
 }
 
 const word = (s: string) => <Copy text={s} what="hex value" />;
@@ -73,17 +73,20 @@ export default function Programs(p: { chain: Chain }) {
         const response = await fetch(node.url + r.envelope.path, { method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify(r.envelope), credentials: "omit", redirect: "error", signal: AbortSignal.timeout(120_000) });
         const reply = await response.json() as { ok?: unknown; error?: string };
-        if (!response.ok || reply.ok === undefined) throw new Error(reply.error ?? "The node did not return a receipt.");
+        if (!response.ok || reply.ok === undefined) {
+          if (current === generation && response.status === 400) setSent(false);
+          throw new Error(reply.error ?? "The node did not return a receipt.");
+        }
       }
       if (current !== generation) return;
       setStatus("Waiting for the vault to settle this state by proof…");
       for (let i = 0; current === generation && i < 120; i++) {
         if (i) await new Promise(resolve => setTimeout(resolve, 3000));
         if (current !== generation) return;
-        const s = await asked<State | null>(node, "/programs/" + r.address);
+        const s = await asked<State | null>(node, "/programs/" + r.address + (r.tx ? "?tx=" + r.tx : ""));
         if (current !== generation) return;
         if (!s || BigInt(s.nonce) < r.nonce) continue;
-        if (s.address !== r.address || s.vk_hex !== r.key || s.proofMode !== "l1_proof"
+        if ((r.tx && r.tx !== s.transaction_hex) || s.address !== r.address || s.vk_hex !== r.key || s.proofMode !== "l1_proof"
             || s.commitment_hex !== r.post || BigInt(s.nonce) !== r.nonce)
           throw new Error("The settled account differs from this request or has advanced. Check its history before sending another call.");
         const seq = Number(s.batch);
@@ -119,7 +122,7 @@ export default function Programs(p: { chain: Chain }) {
           <Show when={receipt()}>{s => <div class="answer" role="status">
             <h2>Settled by proof</h2>
             <Facts of={[["L1 batch", <a href={"#/network/batch/" + s().batch}>{s().batch}</a>],
-              ["State commitment", word(s().commitment_hex)], ["Account nonce", s().nonce],
+              ["Transaction", s().transaction_hex ? word(s().transaction_hex!) : "Account creation"], ["State commitment", word(s().commitment_hex)], ["Account nonce", s().nonce],
               ["Balances", s().port.map(x => x.asset === "0" ? x.amount + " lamports" : x.amount + " of asset " + x.asset).join(", ") || "Empty"]]} />
           </div>}</Show>
         </Panel>

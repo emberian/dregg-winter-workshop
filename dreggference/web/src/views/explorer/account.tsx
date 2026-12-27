@@ -181,7 +181,7 @@ const REQUESTS: Record<Thing["kind"], Request> = {
   "dark-ladder": ["/market", "Use dark_ladder_post, dark_ladder_tap_out or dark_ladder_sweep. A tap-out needs both signatures.", "http-api/clearing-venues", "ladder"],
   "scoring-dealer": ["/markets/quote", "Use venue = scoring_dealer with the claim market address, receive and deliver.", "http-api/clearing-venues", "dealer-quote"],
   "polytope-margin": ["/markets", "Read polytopeCovers by escrow address. The margin quote uses venue = portfolio_margin.", "http-api/clearing-venues"],
-  evm: ["/evm/step", "Supply account, salt, fee, moved, after_root_hex and evm_proof_hex. Include payer or pool_spend for the other legs.", "http-api/evm-accounts", "evm-step"],
+  evm: ["/evm", "Read the earlier EVM accounts here. A registered EVM circuit has its own program key and address.", "http-api/evm-accounts"],
   kernel: ["/submit", "On a direct node use kind = kernel_bounty_improve with address_hex, salt, slbc_hex, slrn_hex, certificate_hex and finder_hex. For a local payout supply to, to_new_commitment, auth_hex and any signer_pubkey_hex.", "http-api/kernel-bounties", "kernel-improvement"],
   identity: ["/verifier/check", "Check verifier and certificate with this account’s address. Include programs and same to check the proposed translation. This only checks the proposal.", "replaceable-verifiers/who-may-replace-a-verifier", "verifier"],
   agent: ["/submit", "For a letter use kind = agent_move with address_hex, number, what and with. Set what.move to mail with words and fee. Supply account, new_commitment, auth_hex and any signer_pubkey_hex under with.", "http-api/agents", "letter"],

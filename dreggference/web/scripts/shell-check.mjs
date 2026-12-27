@@ -6,6 +6,7 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -58,8 +59,8 @@ const word = n => n.toString(16).padStart(2, "0").repeat(32);
 function fixture() {
   return {
     "/network": { name: "Shell fixture", rpc: "http://127.0.0.1", anchor: "00".repeat(156), chain: "00".repeat(50),
-      bridge: word(1), instance: word(2), vault: word(3), oneTime: true, notes: false, markets: true, contracts: true, agents: true, solana: "00".repeat(50) },
-    "/status": { certified_seq: null, vault: null }, "/relays": { relays: 2 },
+      bridge: word(1), instance: word(2), vault: word(3), programCalls: true, settledBy: "proof", l1Proved: true, oneTime: true, notes: false, markets: true, contracts: true, agents: true, solana: "00".repeat(50) },
+    "/status": { certified_seq: null, settled_by: "proof", vault: null }, "/relays": { relays: 2 },
     "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
     "/evm": { accounts: [], admittedCircuits: [] },
     "/markets": null,
@@ -74,7 +75,7 @@ async function clearingChecks() {
       if (req.venue === "dark_ladder") return { current: data["/markets"].darkLadder, cursorBefore: 1, cursorAfter: 0,
         netQuoteIntoVault: "-80", netBaseOut: "-1", certValid: true };
     }
-    if (["/market", "/submit", "/evm/create", "/evm/step"].includes(path)) {
+    if (["/market", "/submit", "/programs/deploy", "/programs/call", "/evm/create", "/evm/step"].includes(path)) {
       sent.push({ path, raw, body: JSON.parse(raw) });
       return receipt;
     }
@@ -183,10 +184,38 @@ async function clearingChecks() {
     await go("apps/kernel/new", "Create kernel bounty");
     await fill({ terms_hex: "01".repeat(136), slbc_hex: "01", slrn_hex: "02" });
     check("create kernel", (await dispatch("kernel bounty")).body.kind === "kernel_bounty_create");
-    await go("apps/evm/new", "Create EVM account");
-    await fill({ terms_hex: "01".repeat(128) + "00000000" });
-    const create = await dispatch("EVM account");
-    check("EVM create uses the front route", create.path === "/evm/create" && !("kind" in create.body));
+    // The recording node checks transport. The vault gate proves the actual
+    // circuit and the account payment. Here a receipt for a different payment
+    // must never complete the one a user is looking at.
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const signer_pubkey_hex = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+    const vault_hex = word(3), account_hex = word(255), vk_hex = word(24), commitment_hex = word(25);
+    const signed = (path, payload) => {
+      const request = JSON.stringify({ account_hex, vk_hex, commitment_hex, ...payload });
+      const signature_hex = sign(null, Buffer.from(`SolanaSquared/program/v1\n${vault_hex}\n${path}\n${request}`), privateKey).toString("hex");
+      return { path, vault_hex, signer_pubkey_hex, signature_hex, request };
+    };
+    const loadRequest = body => page.locator('main input[type="file"]').setInputFiles({
+      name: "program.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(body)),
+    });
+    for (const [path, title] of [["/programs/deploy", "Deploy program"], ["/evm/create", "Deploy EVM circuit"],
+                                  ["/programs/call", "Call program"], ["/evm/step", "Call EVM circuit"]]) {
+      await go(path.startsWith("/evm") ? "apps/evm/new" : "apps/programs", "Deploy or call a program");
+      const call = path.endsWith("/call") || path.endsWith("/step");
+      const envelope = signed(path, call ? { nonce: 0, fee: 1, asset: 17, lamports: 12, amount: 8, tx_hex: word(26) } : {});
+      await loadRequest({ ...envelope, request: envelope.request + " " });
+      await page.getByText(/signature does not match/).waitFor();
+      check(path + " refuses changed signed bytes", !await button(title).count());
+      await loadRequest(envelope);
+      data["/programs/" + account_hex] = { address: account_hex, vk_hex, commitment_hex, nonce: "1",
+        transaction_hex: word(27), proofMode: "l1_proof", batch: "7", port: [] };
+      await button(title).click();
+      await page.getByText(/settled account differs/).waitFor();
+      const offered = sent.at(-1);
+      check(path + " forwards signed bytes and refuses another payment", offered.path === path &&
+        offered.body.request === envelope.request && offered.body.signature_hex === envelope.signature_hex &&
+        !await page.getByText("Settled by proof", { exact: true }).count() && await fit());
+    }
     await go("apps/evm", "EVM account");
     await page.getByText("Inspect storage root and code hash").click();
     await fill({ path: leaf });
@@ -197,14 +226,7 @@ async function clearingChecks() {
     await fill({ path: leaf.slice(0, -2) + "ff" });
     await button("Check account path").click();
     check("a changed leaf cannot retain the old storage root", !await page.getByTitle(word(20)).count());
-    await fill({ salt: word(3), moved: "-7", after_root_hex: word(22), evm_proof_hex: "00" + word(4) + "00".repeat(24) });
-    await button("Review step").click();
-    await page.getByText(/starts at another state root/).waitFor();
-    check("stale EVM witness is refused", !await button("Send step").count());
-    await fill({ evm_proof_hex: "00" + hash(leaf) + "00".repeat(24) });
-    const step = await dispatch("step");
-    check("EVM signed step and batch receipt", step.path === "/evm/step" && step.raw.includes("18446744073709551615") &&
-      step.body.moved === -7 && (await text(page, "main")).includes("batch 7") && await fit());
+    check("legacy EVM account is read-only", !await button("Review step").count() && await fit());
     if (SHOTS) await page.screenshot({path: SHOTS + "390-evm.png", fullPage: true});
     await go("apps/kernel/new", "Create kernel bounty");
     delete receipt.seq;
