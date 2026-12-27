@@ -48,6 +48,12 @@ theorem lobFissionBook_regions {sponge : SpongeRel} (hs : IsComp H Q sponge) :
   · exact lob_make_region hs
   · exact lob_take_region hs
 
+/-- **An accepted run of the book's semantics** from region `0` with status `0` is a batch. -/
+theorem lobFissionBook_semantics {sponge : SpongeRel} (hs : IsComp H Q sponge) (mem : Heap) (rec : SRec)
+    (sem : BookSem lobFissionBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    Batch H Q mem (dgAt rec.carry 0) (dgAt rec.carry 4) rec.ret :=
+  prove_sembook_sound lobFissionBook 0 lobFissionBook_anchors_ok sponge (lobContracts H Q) (lobFissionBook_regions hs) mem rec sem entry ok
+
 /-- What a statement of the book says: the terms `t`, the order book's commitment before and after, and the outputs. -/
 def Accepted (H : Comp) (Q : Asked) (pre t post : Dg) (outs : List Word) : Prop :=
   ∃ (res : Dg) (next : Word) (slots : List SlotW) (ks : List Slip) (res' : Dg) (next' : Word) (slots' : List SlotW),
@@ -335,7 +341,7 @@ the maker's leave would take 2 and 119,600, all there is; were each unit sold pa
 
 end Example
 
-#assert_std_axioms lobFissionBook_regions lobFissionBook_sound lob_batch_fills orderbook_fission_sound lob_orders_settle_as_transactions
+#assert_std_axioms lobFissionBook_regions lobFissionBook_semantics lobFissionBook_sound lob_batch_fills orderbook_fission_sound lob_orders_settle_as_transactions
   Example.book_eq Example.small_eq Example.tooth_lob_price_priority_bypassed Example.tooth_lob_fifo_time_priority_bypassed
   Example.tooth_lob_crossed_post_only_rejected Example.tooth_lob_escrow_rounding_theft
 

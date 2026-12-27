@@ -14,7 +14,7 @@ set_option autoImplicit false
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel}
   {r : SRec} {p q : Pots} {cash tokens n : Nat}
 
-def balances (m : Heap) (i cash tokens : Nat) (p : Pots) : Prop :=
+abbrev balances (m : Heap) (i cash tokens : Nat) (p : Pots) : Prop :=
   (recAt m (w64 i)).a = w64 (cash + p.all) ∧ (recAt m (w64 i)).b = w64 tokens
 
 def returned (H : Comp) (m : Heap) (r : SRec) (money goods : Word) : Prop :=

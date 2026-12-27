@@ -23,7 +23,7 @@ def filled (p : Nat → Int) (rs : List FilledRow) :=
 
 /-- A seller's x is the unsold quantity. The two inequalities are
 therefore identical for bids and offers. -/
-def Demand (m : BasketMarket.Market) (b : Nat) (p : Nat → Int) (r : FilledRow) : Prop :=
+abbrev Demand (m : BasketMarket.Market) (b : Nat) (p : Nat → Int) (r : FilledRow) : Prop :=
   let o := r.d.order
   let y := basketPrice m.K p o.basket
   r.d.batch = b ∧ m.collateral o = some r.d.held ∧ o.basket.span m.K ≠ none ∧
