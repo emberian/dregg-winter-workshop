@@ -165,8 +165,7 @@ def result(rc, log, engine, tests=()):
     # Failed generation may include diagnostics from a dependency. The selected
     # Cargo check itself has not run and those diagnostics are not its verdict.
     if rc and (blocked := next((l for l in reversed(lines) if 'emission unavailable' in l.lower()), None)):
-        failures = [l for l in lines if l.startswith('emit-all: FAIL ')]
-        return 2, blocked + (' · ' + failures[0] if failures else '')
+        return 2, blocked
     # A completed Lean diagnostic remains actionable when the quick limit
     # expired later, during a sibling build.
     if not desk and rc in (124, 137) and end == f'lb: END {rc}' and 'change: candidate ready' in lines:
@@ -641,9 +640,32 @@ def check(tmp, lane, parent, tree, jobs, logs, verified=None):
 
 def current(tmp, lane, parent, tree, jobs, logs, pending):
     status, reason = run_jobs(tmp, lane, parent, tree, jobs, logs)
-    if status == 2 and pending and ('emission' in reason or 'generated' in reason or "couldn't read" in reason):
-        reason += ' (waiting for ' + pending + ')'
+    if status == 2 and pending and ('generated' in reason or "couldn't read" in reason):
+        reason += ' (requested ' + pending + ')'
+    elif status == 2 and pending and 'emission unavailable' in reason and not any(
+            detail in reason for detail in ('last emitter request ', 'failed job ')):
+        reason += ' (requested ' + pending + ')'
     return status, reason
+
+
+def emission_detail(tree, report):
+    """Use the last actual request, not the output gap before the guard ran."""
+    if failure := re.search(r'^emit-all: FAIL (\S+)', report, re.M):
+        return 'failed job ' + failure[1]
+    builds = re.findall(r'^emit-all: lake build (.+) in (\S+)$', report, re.M)
+    if not builds:
+        return ''
+    targets, directory = builds[-1]
+    finished = set(re.findall(r'^emit-all: (?:hit|ok|kept)\s+(\S+)', report, re.M))
+    names = []
+    for line in tree.texts([ARTS]).get(ARTS, '').splitlines():
+        fields = line.split('\t')
+        if len(fields) != 8 or fields[0] in finished or fields[2] != directory:
+            continue
+        if set(targets.split()).intersection(re.findall(r'[\w-]+', fields[3])):
+            names.append(fields[0])
+    detail = ', '.join(names[:5]) if names else targets[:180] + ' in ' + directory
+    return 'last emitter request ' + detail
 
 
 def test_keys(job, names):
@@ -718,6 +740,11 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
         for job, report in reports:
             if unmatched := missing_filter(job, report):
                 return 2, 'no passing test for gate filter ' + unmatched
+    if status == 2 and 'emission unavailable' in reason:
+        for _, report in reports:
+            if 'emission unavailable' in report and (detail := emission_detail(tree, report)):
+                reason += ' · ' + detail
+                break
     coverage = test_count(jobs, reports)
     return status, ' · '.join(x for x in (reason, coverage) if x)
 

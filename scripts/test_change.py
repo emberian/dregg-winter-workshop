@@ -404,6 +404,16 @@ class Candidate(unittest.TestCase):
             self.assertEqual(c.check(self.scratch, 'me', self.base, Tree(self.base), jobs, self.scratch)[0], 1)
             self.assertEqual([args.args[4] for args in run.call_args_list], [[lean]])
 
+    def test_timeout_identifies_the_outstanding_emitter(self):
+        tree, _ = self.make({ARTS: 'first\tlean\tp\tinitial\t-\ta.bin\t4\t-\n'
+                                   'hit\tcmd\tq\tlake build -q gen\t-\tb.bin\t4\t-\n'
+                                   'needed\tcmd\tq\tlake build -q gen\t-\tc.bin\t4\t-\n'})
+        log = ('emit-all: lake build initial in p\nemit-all: hit   first (0.1 s)\n'
+               'emit-all: hit   hit (0.1 s)\nemit-all: lake build gen in q\n'
+               'emission unavailable: generation exceeded 900s. Cargo did not run.')
+        self.assertEqual(c.emission_detail(tree, log), 'last emitter request needed')
+        self.assertEqual(c.emission_detail(tree, 'emit-all: FAIL needed (error)'), 'failed job needed')
+
     def test_new_gate_runs_the_registered_filter(self):
         tree, _ = self.make({GATES: 'demo\tpkg\tlib\t-\tmy_test\tlight\t-\t--exact\n'})
         jobs, _ = plan(tree, self.base, {GATES})
