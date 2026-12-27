@@ -206,7 +206,7 @@ The simplest case is a registered recipient and an online sender. The sender res
 
 A recipient must find their envelopes among everyone's. Trial-decapsulating every envelope costs an `ML-KEM-1024` decapsulation each. A static recipient tag in the clear would make scanning cheap and also link every envelope to its recipient. The sender derives a fresh hint for each ciphertext using
 $ "hint" = "TS256"("DRGPOOL5/DISCOVER-HINT/v2" || "dir_id" || "kem_ct")_[0..2]. $
-Because `kem_ct` is fresh for every envelope, the hint changes with the ciphertext. The recipient decapsulates only envelopes whose hint matches, skipping an expected $1 - 2^(-16) approx 99.9985%$ of the rest under a uniform hint model. The hint is not free of leakage. An observer who already suspects a particular recipient and knows their public `dir_id` can test envelopes against that candidate, with false positives at the $2^(-16)$ rate. The code recommends decoy traffic when hiding *who might be a recipient* matters.
+The recipient recomputes the hint for each ciphertext. Two hints can coincide. The recipient decapsulates only envelopes whose hint matches, skipping an expected $1 - 2^(-16) approx 99.9985%$ of the rest under a uniform hint model. The hint is not free of leakage. An observer who already suspects a particular recipient and knows their public `dir_id` can test envelopes against that candidate, with false positives at the $2^(-16)$ rate. The code recommends decoy traffic when hiding *who might be a recipient* matters.
 
 === Several readers with DRGRABE1
 
