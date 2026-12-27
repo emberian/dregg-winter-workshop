@@ -114,6 +114,10 @@ name = "hiding-leg-emit"
 root = "PanZk.Zkvm.HidingLegEmit"
 
 [[lean_exe]]
+name = "flow-leg-emit"
+root = "PanZk.Zkvm.FlowLegEmit"
+
+[[lean_exe]]
 name = "panzk-transparent320-emit"
 root = "Transparent320Emit"
 

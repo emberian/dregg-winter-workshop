@@ -82,6 +82,11 @@ pub fn l1_self_key() -> (&'static [u8], [u8; 32]) {
     (&k.0, k.1)
 }
 
+/// The compiled `PanZk.Pool.FlowSelfSettle.selfKey` slab circuit for recursive machine verification.
+pub fn self_circuit() -> &'static LoadedSlabCircuit {
+    &self_key().circuit
+}
+
 fn self_key() -> &'static Key {
     static K: OnceLock<Key> = OnceLock::new();
     K.get_or_init(|| {
@@ -127,6 +132,43 @@ impl SelfTerms {
     pub fn check(&self, settled: &Settled, binding: &[u8], profile: BinZkProfile, proof: &SlabCircuitProof) -> Result<(), String> {
         let public = self.public_words(settled).ok_or("no self-settlement")?;
         checked::slab(&self_key().circuit, &public, binding, profile, proof).map_err(|e| format!("the self-settlement: {e}"))
+    }
+
+    /// Verify a recursive machine proof (`Proven::Machine`) of `PanZk.Pool.FlowSelfSettle.selfKey`
+    /// for `ClosingBook` lane 18 (`Pool5FlowCollect`).
+    pub fn check_machine(&self, settled: &Settled, binding: &[u8], proof: &Proven) -> Result<(), String> {
+        let Proven::Machine(p) = proof else {
+            return Err("expected a recursive self-settlement".into());
+        };
+        let public = self.public_words(settled).ok_or("no self-settlement")?;
+        dsig_slab::slab_circuit::machine::record(self_circuit(), &public, binding, p)
+            .map(|_| ())
+            .map_err(|e| format!("recursive self-settlement: {e:?}"))
+    }
+
+    /// Prove keeperless owner self-settlement for `cap` in recursive machine form (`Proven::Machine`),
+    /// ready for `ClosingBook` lane 18 (`Pool5FlowCollect`).
+    pub fn prove_machine(
+        &self,
+        cap: &KeeperFillCap,
+        binding: &[u8],
+        seed: [u8; 32],
+    ) -> Result<(Settled, [[u8; 24]; 2], Proven), String> {
+        if cap.venue_id != self.venue {
+            return Err("the escrow belongs to another venue".into());
+        }
+        let paid = cap.mint(&self.clear, &self.money, &self.goods).ok_or("an escrow that does not cover its order")?;
+        let settled: Settled = [cap.escrow(&self.money, &self.goods).commitment(), paid.money.commitment(), paid.goods.commitment()];
+        let public = self.public_words(&settled).ok_or("no self-settlement")?;
+        let w = self.witness(cap, &paid, &public).ok_or("order that these clearing terms do not settle")?;
+        let key = self_key();
+        let w = Zeroizing::new(key.kept.iter().map(|k| w[*k]).collect::<Vec<_>>());
+        let mut rng = XofRng::bound(seed, b"solana-squared/recursive-flow-self-settle/v1", &[binding], &[&w]);
+        let proof = dsig_slab::slab_circuit::machine::prove(&key.circuit, &public, &w, binding, &mut rng)
+            .map(Proven::Machine)
+            .map_err(|e| format!("the recursive self-settlement: {e:?}"))?;
+        let amounts = [seal_flow_amount(&paid.money)?, seal_flow_amount(&paid.goods)?];
+        Ok((settled, amounts, proof))
     }
 
     /// The account selects the proof format. The Solana statement has
