@@ -7,7 +7,7 @@ import { recordNode } from "./demo-checks.mjs";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, sign as signRequest } from "node:crypto";
 import { readFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -193,7 +193,7 @@ async function clearingChecks() {
     const vault_hex = word(3), account_hex = word(255), vk_hex = word(24), commitment_hex = word(25);
     const signed = (path, payload) => {
       const request = JSON.stringify({ account_hex, vk_hex, commitment_hex, ...payload });
-      const signature_hex = sign(null, Buffer.from(`SolanaSquared/program/v1\n${vault_hex}\n${path}\n${request}`), privateKey).toString("hex");
+      const signature_hex = signRequest(null, Buffer.from(`SolanaSquared/program/v1\n${vault_hex}\n${path}\n${request}`), privateKey).toString("hex");
       return { path, vault_hex, signer_pubkey_hex, signature_hex, request };
     };
     const loadRequest = body => page.locator('main input[type="file"]').setInputFiles({
