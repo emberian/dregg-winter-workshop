@@ -743,7 +743,11 @@ export class Wallet {
         job.fill(0);
         try {
           proved = reader ? reader.call({ v2: "register" }, wrapped).blob : await this.prove(wrapped);
-        } finally { wrapped.fill(0); }
+        } finally {
+          // A worker prover can take ownership of the ArrayBuffer and
+          // wipe it there. Only clear a buffer still attached here.
+          if (wrapped.byteLength) wrapped.fill(0);
+        }
         return { ...signed, v2: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown> };
       }
       proved = await this.prove(job);

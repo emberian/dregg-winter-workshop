@@ -238,3 +238,54 @@ test("what the front turns away for now has not run, and what the node may have 
   for (const [status, error] of [[429, "it may have run: ask again"], [502, "the node does not answer"], [400, "it may have run: look at your account"]])
     assert.ok(unconfirmed(await said(status, error)), status + " " + error);
 });
+
+test("directory jobs use the same reader after a blind exchange and tolerate a transferred prover job", async () => {
+  const committee = "55".repeat(50), keys = new Map();
+  const storage = { get: async k => keys.get(k), set: async (k, v) => { keys.set(k, v); } };
+  const core = { open() {}, call(r) {
+    if (r === "account") return { address: "me" };
+    if (r.review) { assert.equal(r.review.request.name.v2, undefined); return { shown: "approved", refused: null }; }
+    if (r.authorize) return { name: r.authorize.request.name.name };
+    throw new Error("Unexpected wallet request");
+  }, takeJob: () => Uint8Array.of(42) };
+  const encode = value => new TextEncoder().encode(JSON.stringify(value));
+  const seen = [];
+  let consumed;
+  const reader = { call({ v2 }, bytes) {
+    seen.push(v2.begin ? "begin" : v2);
+    if (v2.begin) {
+      assert.equal(v2.begin.locator.handle, "alice");
+      assert.equal(v2.begin.committee, committee);
+      assert.deepEqual(bytes, Uint8Array.of(1));
+      return { ok: { step: "blind" }, blob: Uint8Array.of(2) };
+    }
+    if (v2 === "unblind") { assert.deepEqual(bytes, Uint8Array.of(3)); return { ok: { step: "ready" } }; }
+    if (v2 === "register") {
+      assert.equal(new TextDecoder().decode(bytes.slice(0, 8)), "DRGNV2J1");
+      assert.equal(bytes.at(-1), 42);
+      consumed = bytes;
+      return { blob: encode({ record: "global" }) };
+    }
+    assert.equal(v2, "cancel");
+  } };
+  const prove = async job => {
+    const copy = structuredClone(job, { transfer: [job.buffer] });
+    assert.equal(copy.at(-1), 42);
+    copy.fill(0);
+    return encode({ record: "scoped" });
+  };
+  const wallet = new Wallet(core, storage, async () => "approved", prove, () => {}, true, undefined, async () => reader);
+  wallet.network = async () => ({ name: "test", vault: "22".repeat(32), instance: "11".repeat(32) });
+  await wallet.create(await backupOf(new Uint8Array(32).fill(1)), "correct horse battery");
+  const request = { name: { name: "alice", v2: { mode: "global_handle", toprfKeyCommit: committee } } };
+  const exchange = { committee, params: Uint8Array.of(1), ticket: "ff", evaluate: async b => {
+    assert.deepEqual(b, Uint8Array.of(2)); return Uint8Array.of(3);
+  } };
+  await assert.rejects(wallet.approveEvaluatedName(request, { ...exchange, committee: "00".repeat(50) }), /Wrong committee/);
+  const signed = await wallet.approveEvaluatedName(request, exchange);
+  assert.deepEqual(seen, ["begin", "unblind", "register", "cancel"]);
+  assert.equal(signed.v2.record, "global");
+  assert.ok(consumed.every(x => !x));
+  const scoped = await wallet.approve({ name: { name: "alice", v2: { mode: "scoped_public" } } });
+  assert.equal(scoped.v2.record, "scoped");
+});

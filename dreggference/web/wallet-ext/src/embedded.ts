@@ -13,7 +13,7 @@ import type { Delegation } from "./passkey-proofs.ts";
 import type { Review } from "./core.ts";
 import { button, draw, el } from "./ui.ts";
 
-import { type Network, type PageRequest, type Store } from "./wallet.ts";
+import { type BlindEvaluation, type Network, type PageRequest, type Store } from "./wallet.ts";
 import { encode } from "./wire.ts";
 
 const PREFIX = "solana2-cipherclerk/2/";
@@ -55,6 +55,7 @@ export type Keeper = {
   preview(request: { policy: Policy; act: Act }): Promise<Review>;
   /** A request for the wallet's isolated directory. No raw WASM calls or key export. */
   naming(request: unknown): Promise<unknown>;
+  approveEvaluatedName(request: Record<string, unknown>, exchange: BlindEvaluation): Promise<Record<string, unknown>>;
   closeNaming(scope: string): void;
   /** Encrypted history of this account, held under a worker-owned key. */
   pageLists(prefix: string, still: () => boolean): Store;
@@ -80,6 +81,7 @@ export function prepareEmbedded(options: Options): () => Installed {
 
   // Made here, so that a page whose policy allows no inline style can have the wallet.
   let style: CSSStyleSheet | undefined;
+  const evaluations = new Map<string, BlindEvaluation["evaluate"]>();
   const holders = new Map<string, (challenge: Uint8Array) => Promise<Uint8Array>>();
   let generation = 0, dismiss: (() => void) | undefined;
   let last: Promise<unknown> = Promise.resolve();
@@ -133,6 +135,12 @@ export function prepareEmbedded(options: Options): () => Installed {
           case "get": return JSON.parse(localStorage.getItem(PREFIX + String(arg)) ?? "null") ?? undefined;
           case "set": return localStorage.setItem(PREFIX + String(arg), JSON.stringify(details));
           case "assert": return signAssertion(arg as Uint8Array<ArrayBuffer>, details as Uint8Array<ArrayBuffer>);
+          case "blindRequest": {
+            const evaluate = evaluations.get(String(arg));
+            if (!evaluate || !(details instanceof Uint8Array)) throw new Error("No blind request is pending.");
+            evaluations.delete(String(arg));
+            return (await evaluate(details)).slice();
+          }
           case "signHolder": {
             const sign = holders.get(String(arg));
             if (!sign) throw new Error("No credential holder is waiting.");
@@ -235,6 +243,13 @@ export function prepareEmbedded(options: Options): () => Installed {
     credentials: () => call("credentials"),
     preview: request => call("preview", [request]),
     naming: request => call("naming", [request]),
+    async approveEvaluatedName(request, exchange) {
+      const id = crypto.randomUUID(), { evaluate, ...parameters } = exchange;
+      evaluations.set(id, evaluate.bind(exchange));
+      try {
+        return await call<Record<string, unknown>>("approveEvaluatedName", [request, { id, parameters }]);
+      } finally { evaluations.delete(id); }
+    },
     closeNaming: scope => { void made?.then(r => r.call("naming", [{ scope, request: null }])).catch(() => {}); },
     pageLists: (prefix, still) => ({
       get: name => call("historyRead", [prefix, { name }]),

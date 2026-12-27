@@ -6,6 +6,7 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { concat, hex, unhex } from "../../wallet-ext/src/wire";
 import { Node, behindRelays } from "../../wallet-ext/src/node";
 import type { Letter } from "../../wallet-ext/src/ledger";
+import type { LeaseUpload } from "../../wallet-ext/src/custody";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, units } from "../format";
 import { directory, directoryWrite, objectHref } from "../objects";
@@ -53,6 +54,124 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
   </div>;
 }
 
+/** The committee and TLS client can be offline. A ticket and an owner
+ * job never enter the download containing the blinded request together. */
+function EvaluatedName(p: { session: Session; chain: Chain }) {
+  const [handle, setHandle] = createSignal(""), [origin, setOrigin] = createSignal("");
+  const [pin, setPin] = createSignal(""), [ticket, setTicket] = createSignal("");
+  const [treasury, setTreasury] = createSignal(""), [fee, setFee] = createSignal(""), [slots, setSlots] = createSignal("");
+  const [request, setRequest] = createSignal<Uint8Array>(), [challenge, setChallenge] = createSignal("");
+  const [upload, setUpload] = createSignal<LeaseUpload>(), [saved, setSaved] = createSignal(false);
+  let params: HTMLInputElement | undefined, active = true;
+  let give: ((value: Uint8Array) => void) | undefined, stop: ((why: Error) => void) | undefined;
+  const cancel = () => stop?.(new Error("The registration exchange was cancelled."));
+  onCleanup(() => { active = false; cancel(); });
+  const receive = () => new Promise<Uint8Array>((resolve, reject) => { give = resolve; stop = reject; });
+  const download = (file: string, blob: Blob) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = file; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+  };
+  const answer = async (file?: File) => {
+    const respond = give;
+    if (!respond || !file) return;
+    if (!file.size || file.size > (16 << 20)) { stop?.(new Error("Choose a nonempty reply smaller than 16 MiB.")); return; }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (give === respond) respond(bytes);
+    } catch { if (give === respond) stop?.(new Error("Could not read the reply.")); }
+  };
+  const run = doing(async () => {
+    const name = handle().trim().toLowerCase(), host = origin().trim().toLowerCase();
+    const n = p.chain.network(), session = p.session, payer = session.solana.outside(), ledger = session.ledger();
+    const current = () => {
+      if (!active || !n || p.chain.network() !== n || session.ledger() !== ledger || (!host && payer !== session.solana.outside()))
+        throw new Error("The network, wallet or payer changed.");
+    };
+    current();
+    if (!n || !/^[a-f0-9]{100}$/.test(pin()) || !/^(5254303300[\da-f]{2788}|5254303301[\da-f]{10236})$/.test(ticket()))
+      throw new Error("Use an independent committee pin and a v3 rate ticket in lowercase hex.");
+    const file = params?.files?.[0];
+    if (!file?.size || file.size > (64 << 20)) throw new Error("Choose the pinned committee parameter file.");
+    const evaluation = {
+      committee: pin(), params: new Uint8Array(await file.arrayBuffer()), ticket: ticket(),
+      ...(host ? { origin: host } : {}),
+      async evaluate(bytes: Uint8Array) {
+        current(); setTicket(""); setRequest(bytes);
+        try { const shares = await receive(); current(); return shares; }
+        finally { setRequest(undefined); give = stop = undefined; }
+      },
+    };
+    current();
+    try {
+      if (host) {
+        return await session.act(l => l.takeName(name, {
+          mode: "web_attested", evaluation,
+          async proveWeb(text, _record, tag) {
+            current();
+            if (!tag) throw new Error("Missing profile lookup tag.");
+            setChallenge(text);
+            const raw = await receive();
+            current(); setChallenge(""); give = stop = undefined;
+            let binary = "";
+            for (let i = 0; i < raw.length; i += 8192) binary += String.fromCharCode(...raw.subarray(i, i + 8192));
+            return JSON.stringify({ origin: host, handle: name, tag, transcript: btoa(binary) });
+          },
+        }));
+      }
+      if (!payer) throw new Error("Connect a Solana wallet for the lease and inbox rent.");
+      if (!/^[a-f0-9]{64}$/.test(treasury()) || ![fee(), slots()].every(v => /^[1-9][0-9]{0,19}$/.test(v)))
+        throw new Error("Check the treasury, fee in lamports and lease term.");
+      const lease = {
+        payer, treasury: treasury(), lamports: BigInt(fee()), slots: BigInt(slots()),
+        async save(packet: LeaseUpload) {
+          current(); setUpload(packet); setSaved(false);
+          await receive(); current(); setUpload(undefined); give = stop = undefined;
+        },
+      };
+      return await session.act(l => l.takeName(name, { mode: "global_handle", evaluation, lease }));
+    } finally {
+      give = stop = undefined; setRequest(undefined); setChallenge(""); setUpload(undefined); setTicket("");
+    }
+  });
+  const busy = () => run.state().is === "busy";
+  return <div class="form">
+    <p class="fine">Use the embedded wallet. Get the committee pin and any lease terms independently. This requires a network that accepts directory registrations.</p>
+    <fieldset disabled={busy()}>
+      <Field name="Handle" value={handle()} set={setHandle} help="Use 3 to 63 letters, digits or hyphens." />
+      <Field name="Profile origin (leave blank for a global lease)" value={origin()} set={setOrigin} placeholder="github.com" />
+      <Field name="Committee commitment" value={pin()} set={setPin} />
+      <label class="field">Committee parameters<input type="file" onChange={e => { params = e.currentTarget; }} /></label>
+      <label class="field">Single-use rate ticket<input type="password" autocomplete="off" value={ticket()} onInput={e => setTicket(e.currentTarget.value)} /></label>
+      <Show when={!origin().trim()} fallback={<p class="fine">Your handle and origin become public. Only submit a proof of public profile data.</p>}>
+        <Field name="Treasury address in hex" value={treasury()} set={setTreasury} />
+        <Field name="Fee in lamports" value={fee()} set={setFee} numeric />
+        <Field name="Term in slots" value={slots()} set={setSlots} numeric />
+      </Show>
+    </fieldset>
+    <Show when={request()} keyed>{bytes => <>
+      <button type="button" onClick={() => download("blind-request.bin", new Blob([bytes.slice()]))}>Download blinded request</button>
+      <p class="fine">Send this request to the committee seats. Combine their binary replies in seat order. Keep this page open.</p>
+      <label>Combined replies<input type="file" onChange={e => void answer(e.currentTarget.files?.[0])} /></label>
+    </>}</Show>
+    <Show when={challenge()} keyed>{text => <>
+      <p>Publish this exact challenge as your GitHub bio, Bluesky description or the challenge field at /.well-known/dregg/{handle()}.json.</p>
+      <Copy text={text} what="the profile challenge" />
+      <label>Verified HTTPS transcript<input type="file" onChange={e => void answer(e.currentTarget.files?.[0])} /></label>
+    </>}</Show>
+    <Show when={upload()} keyed>{packet => <>
+      <p>The payer will approve {packet.parts.length} Solana v1 transactions for @{handle()}. The first pays {fee()} lamports to the treasury. Each also costs transaction fees and inbox rent.</p>
+      <button type="button" onClick={() => {
+        download("lease-inbox.json", new Blob([JSON.stringify({ vault: p.chain.network()?.vault, ...packet })], { type: "application/json" }));
+        setSaved(true);
+      }}>Save upload for recovery</button>
+      <button type="button" disabled={!saved()} onClick={() => give?.(new Uint8Array())}>Continue to Solana wallet</button>
+    </>}</Show>
+    <Show when={request() || challenge() || upload()}><button type="button" onClick={cancel}>Cancel exchange</button></Show>
+    <Go of={run} name="Start blind evaluation" busy="Registering…" quiet />
+  </div>;
+}
+
 /** Take a name, or see the one there is. */
 export function YourName(p: { chain: Chain; session: Session }) {
   const { session } = p, [name, setName] = createSignal(""), names = () => session.view()?.names ?? [];
@@ -77,6 +196,9 @@ export function YourName(p: { chain: Chain; session: Session }) {
     <details><summary>Register under your owner key</summary>
       <p class="fine">Use the name above as a path under your wallet’s public owner key. Share the full path for lookup. This leaves the bare handle available.</p>
       <Go of={scoped} name="Submit scoped name" busy="Signing the record…" quiet />
+    </details>
+    <details><summary>Register a v2 lease or verified profile</summary>
+      <EvaluatedName session={session} chain={p.chain} />
     </details>
     <Show when={!names().length}><p class="fine">Already registered a name in another browser? Enter it here to find it again.</p></Show>
     <p class="fine">Anyone who knows or guesses your name can look up your Solana² account and Solana address.</p>

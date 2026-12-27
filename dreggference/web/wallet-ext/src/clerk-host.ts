@@ -9,7 +9,7 @@ import { type DcApiPresentRequest, DcApiSessions } from "./dcapi-core.ts";
 import type { Attempt } from "./gate.ts";
 import { fetched, prover, type Prove } from "./prover.ts";
 import { sealedIn, seedOf } from "./vault.ts";
-import { LOCK_MINUTES, type Network, type PageRequest, Wallet } from "./wallet.ts";
+import { LOCK_MINUTES, type BlindEvaluation, type Network, type PageRequest, Wallet } from "./wallet.ts";
 import type { Act, Policy } from "./credentials.ts";
 
 export type StartClerk = { port: MessagePort; wasm: ArrayBuffer; spends?: string; credentials?: string; names?: string; pieces?: string; stopped: string };
@@ -116,6 +116,13 @@ export function serveClerk(start: StartClerk, warm?: Prove, passkeyUrl = "panzk_
       case "backup": return w.backup();
       case "credentials": return w.whole();
       case "preview": return w.preview(arg as { policy: Policy; act: Act });
+      case "approveEvaluatedName": {
+        const { id, parameters } = second as { id: string; parameters: Omit<BlindEvaluation, "evaluate"> };
+        return w.approveEvaluatedName(arg as Record<string, unknown>, {
+          ...parameters,
+          evaluate: request => rpc.call<Uint8Array>("blindRequest", [id, request]),
+        });
+      }
       case "naming":
         if (!naming) throw new Error("This wallet has no naming worker.");
         return naming(w, arg);

@@ -75,10 +75,19 @@ function listsAt(at: string, key: CryptoKey, still: () => boolean): Store {
   return sealedIn({ get: async k => JSON.parse(localStorage.getItem(at + k) ?? "null") ?? undefined, set: async (k, v) => { if (still()) localStorage.setItem(at + k, JSON.stringify(v)); } }, Promise.resolve(key));
 }
 
-function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, ours: boolean, handed: (admission: string) => void, lists: Store, still: () => boolean): Party {
+function party(wallet: SolanaSquaredWallet, core: Core, network: Network, me: Me, shows: () => boolean, keeper: Keeper | undefined, handed: (admission: string) => void, lists: Store, still: () => boolean): Party {
   let key: Promise<string> | undefined;
+  const ours = keeper !== undefined;
   return {
     core, account: me, lists: () => lists,
+    ...(keeper ? {
+      async approveEvaluatedName(request: Record<string, unknown>, exchange: Parameters<Keeper["approveEvaluatedName"]>[1]) {
+        if (!still()) throw new Error("Open this wallet and network before evaluating the name.");
+        const signed = await keeper.approveEvaluatedName(request, exchange);
+        if (!still()) throw new Error("Wallet or network changed while signing the name.");
+        return signed;
+      },
+    } : {}),
     network: async () => network,
     pins: async () => pinsOf(network),
     approve: async request => {
@@ -181,7 +190,7 @@ export function createSession(chain: Chain) {
     names?.close();
     names = core ? new NamingClient(network, { keeper: local, still, address: of.address,
       prefix: placeOf(network.vault, of.address) + (local ? "" : "beside/") }) : undefined;
-    ledger = core && names ? new Ledger(party(w, core, network, of, showing, keeper !== undefined, setHanded, lists(network.vault), still), names) : undefined;
+    ledger = core && names ? new Ledger(party(w, core, network, of, showing, local, setHanded, lists(network.vault), still), names) : undefined;
     batch(() => { setElsewhere(other); setMe(of); });
     // Whoever is here on a network with private notes may soon wait for a proof about one.
     if (keeper && network.notes) ahead(keeper.warmSpend);
