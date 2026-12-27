@@ -353,6 +353,68 @@ theorem release_one_event {H : Bytes → Nat} (hH : ∀ b, H b < word) {g : Guar
     · exact List.mem_append_left _ hx
     · exact List.mem_append_right _ (List.mem_append_right _ hx)
 
+/-- Rebuild the schedule bottom up, recording precisely the internal
+queries, including the duplicated last child at odd widths. -/
+def scheduleTree (H : Bytes → Nat) : Nat → List Nat → Option (Nat × List Bytes)
+  | 0, _ => none
+  | _ + 1, [] => none
+  | _ + 1, [r] => some (r, [])
+  | fuel + 1, a :: b :: xs =>
+    let level := pairs (a :: b :: xs)
+    (scheduleTree H fuel (level.map H)).map fun t => (t.1, level ++ t.2)
+
+theorem scheduleTree_sound {H : Bytes → Nat} {fuel : Nat} {xs : List Nat} {r : Nat} {Q : List Bytes}
+    (ok : scheduleTree H fuel xs = some (r, Q)) : Tree H xs r Q := by
+  induction fuel generalizing xs r Q with
+  | zero => cases ok
+  | succ fuel ih =>
+    match xs with
+    | [] => cases ok
+    | [x] =>
+      simp only [scheduleTree, Option.some.injEq, Prod.mk.injEq] at ok
+      obtain ⟨rfl, rfl⟩ := ok
+      exact .root _
+    | a :: b :: ys =>
+      rw [scheduleTree] at ok
+      obtain ⟨⟨z, rest⟩, up, eq⟩ := Option.map_eq_some_iff.mp ok
+      cases eq
+      exact .level (by simp) (ih up)
+
+/-- Admit a schedule against an installed record and return its hash log.
+The leaf count suffices as fuel since each nonsingleton level shrinks. -/
+def checkSchedule (H : Bytes → Nat) (g : GuardianRec) (es : List Entry) : Option (List Bytes) := do
+  if g.count = es.length ∧ ∀ e ∈ es, e.tag.Fits ∧ e.seedHash < word ∧ e.keyHash < word then
+    let leaves := es.map (Entry.leaf g.member)
+    let (r, qs) ← scheduleTree H es.length (leaves.map H)
+    if r = g.root then some (leaves ++ qs) else none
+  else none
+
+theorem checkSchedule_commits {H : Bytes → Nat} {g : GuardianRec} {es : List Entry} {Q : List Bytes}
+    (ok : checkSchedule H g es = some Q) : Commits H g es Q := by
+  unfold checkSchedule at ok
+  split at ok
+  · rename_i checks
+    cases e : scheduleTree H es.length ((es.map (Entry.leaf g.member)).map H) with
+    | none => simp only [e, Option.bind_eq_bind, Option.bind_none] at ok; cases ok
+    | some t =>
+      obtain ⟨r, qs⟩ := t
+      simp only [e, Option.bind_eq_bind, Option.bind_some] at ok
+      split at ok
+      · rename_i same
+        subst r
+        cases ok
+        refine ⟨checks.1, checks.2, qs, ?_, rfl⟩
+        simpa only [List.map_map, Function.comp_def] using scheduleTree_sound e
+      · cases ok
+  · cases ok
+
+theorem checked_release {H : Bytes → Nat} (hH : ∀ b, H b < word) {g : GuardianRec}
+    {es : List Entry} {Q : List Bytes} {lane : Nat} {r : Release}
+    (admit : checkSchedule H g es = some Q) (ok : releaseOk H g lane r = true) :
+    (∃ e ∈ es, e.tag = eventOf g lane ∧ e.seedHash = H r.seed ∧ e.keyHash = r.keyHash) ∨
+      Broken H (releaseAsks H g lane r ++ Q) :=
+  release_sound hH (checkSchedule_commits admit) ok
+
 /-! ## Strings that read back -/
 
 /-- `enc` can be read off the front of a string, for the values `P` allows. The string is of bytes here, and of a ledger's blocks in `PqQuorumWalletBook`. -/

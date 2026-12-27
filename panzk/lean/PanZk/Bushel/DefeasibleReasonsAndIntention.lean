@@ -509,6 +509,41 @@ theorem no_conclusion_from_positive_cycles (P : BitProgram) (U : BitVec 64)
       rw [BitVec.getLsbD_not, decide_eq_true ha, Bool.true_and, haU] at this; simp at this
   exact ⟨by simp [statusBits, hnotSup, hnotPos], by simp [admitsAtom, statusBits, hnotSup, hnotPos]⟩
 
+/-- The first positive closure allows every negative premise. Its complement
+is unfounded even for rules whose conclusion sets several bits. -/
+theorem outside_closure_unfounded (P : BitProgram) : UnfoundedSet P (~~~(gammaBits P 0#64)) := by
+  let I := gammaBits P 0#64
+  have disjoint (m : BitVec 64) : m &&& (~~~I) = 0#64 ↔ SubMask m I := by
+    rw [disjoint_and_zero_iff]
+    constructor
+    · intro h i hi hm
+      cases hi' : I.getLsbD i with
+      | true => rfl
+      | false =>
+        have := h i hi (by rw [BitVec.getLsbD_not, decide_eq_true hi, Bool.true_and, hi'] <;> rfl)
+        simp [hm] at this
+    · intro h i hi hn
+      cases hm : m.getLsbD i with
+      | false => rfl
+      | true =>
+        rw [BitVec.getLsbD_not, decide_eq_true hi, Bool.true_and, h i hi hm] at hn
+        contradiction
+  have fixed : stepT P 0#64 I = I := gammaBits_fix P _
+  refine ⟨(disjoint _).mpr ?_, fun r hr touches miss => touches ((disjoint _).mpr ?_)⟩
+  · exact fixed ▸ facts_sub_stepT P 0#64 I
+  · have fired := (firesRule_eq_true_iff 0#64 I r).mpr ⟨(disjoint _).mp miss, by simp⟩
+    intro i hi hm
+    have h := (stepT_getLsbD P 0#64 I hi).mpr (.inr ⟨r, hr, fired, hm⟩)
+    rwa [fixed] at h
+
+/-- A miss in this one closure suffices to refuse an atom without computing
+all the alternating rounds. -/
+theorem refused_outside_closure (P : BitProgram) {a : Nat} (ha : a < 64)
+    (miss : (gammaBits P 0#64).getLsbD a = false) :
+    statusBits (wfBits P) a = .unsupported ∧ admitsAtom P a = false :=
+  no_conclusion_from_positive_cycles P _ (outside_closure_unfounded P) ha
+    (by rw [BitVec.getLsbD_not, decide_eq_true ha, Bool.true_and, miss] <;> rfl)
+
 /-- `defeat_blocks_authorization`:
 If defeater atom `d` is supported (`(wfBits P).1.getLsbD d = true`), `auth` is not a ground fact,
 and every rule concluding `auth` lists `d` in `negMask`, then `auth` is `.unsupported` and
@@ -1942,6 +1977,17 @@ def PermanentlyBlocked {dPool dReg : Nat} (w : WorldState dPool dReg) (ref : Int
   ref.expirySlot.toNat < w.nowSlot.toNat ∨
   w.regLeaves ref.regSlot.toNat = some (vcRegLeaf ref.regSlot ref.capId 1#64)
 
+/-- The three irreversible reasons to discard a pin. A stale path or a
+temporary policy refusal does not suffice. -/
+def discardPin {dPool dReg : Nat} (w : WorldState dPool dReg) (ref : IntentionRef) : Bool :=
+  w.spentNullifiers.contains ref.noteNf || decide (ref.expirySlot.toNat < w.nowSlot.toNat) ||
+    decide (w.regLeaves ref.regSlot.toNat = some (vcRegLeaf ref.regSlot ref.capId 1#64))
+
+theorem discardPin_iff {dPool dReg : Nat} (w : WorldState dPool dReg) (ref : IntentionRef) :
+    discardPin w ref = true ↔ PermanentlyBlocked w ref := by
+  simp only [discardPin, PermanentlyBlocked, Bool.or_eq_true, List.contains_iff_mem,
+    decide_eq_true_eq, or_assoc]
+
 /-- `permanent_block_irreversible`:
 Once a `ShieldedIntention` is permanently blocked at world `w` (spent nullifier, `nowSlot > expirySlot`,
 or revoked `cap_id` in `regLeaves`), then across all monotonic world extensions `w'` and all
@@ -1949,13 +1995,13 @@ candidate pins `pin'`, `pin'` can never be admissible at `w'` unless
 two of the sponge calls of that pin's own registry check collide (`revokedRegQueries`). -/
 theorem permanent_block_irreversible {dPool dReg : Nat}
     {w w' : WorldState dPool dReg} (hstep : MonotonicWorldStep w w')
-    {ref : IntentionRef} (hblock : PermanentlyBlocked w ref)
+    {ref : IntentionRef} (discarded : discardPin w ref = true)
     (pin' : IntentionPin dPool dReg) (href : pin'.ref = ref) :
     ¬ PinAdmissibleAt w' pin' ∨
       TraceCollision
         (revokedRegQueries w'.regLeaves pin'.regPath pin'.ref.regSlot pin'.ref.capId) := by
   subst href
-  rcases hblock with hSpent | hExp | hRev
+  rcases (discardPin_iff w _).mp discarded with hSpent | hExp | hRev
   · left
     intro hadm
     exact hadm.2.2.2.2.2.2.2.2.2.2.1 (hstep.spentMono pin'.ref.noteNf hSpent)

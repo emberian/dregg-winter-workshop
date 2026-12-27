@@ -35,6 +35,20 @@ def mldsa65Decoded (pk msg : Bytes) (σ : DecSig) : Prop :=
     verifyDecoded 2 aHat (pkT1 pk)
       (muOf pk ([0, UInt8.ofNat walletCtx.length] ++ walletCtx ++ msg)) σ.ctilde σ.z σ.h = true
 
+/-- Verify the decoded signature against the actual device key and the
+wallet domain. Failure to expand the matrix rejects the approval. -/
+def DecSig.verify (pk msg : Bytes) (σ : DecSig) : Bool :=
+  decide (pk.length = 1952) &&
+    match expandA (pk.take 32) with
+    | none => false
+    | some a => verifyDecoded 2 a (pkT1 pk)
+        (muOf pk ([0, UInt8.ofNat walletCtx.length] ++ walletCtx ++ msg)) σ.ctilde σ.z σ.h
+
+theorem DecSig.verify_iff (pk msg : Bytes) (σ : DecSig) :
+    σ.verify pk msg = true ↔ mldsa65Decoded pk msg σ := by
+  unfold verify mldsa65Decoded
+  cases expandA (pk.take 32) <;> simp
+
 /-- An accepted decoded signature encodes to a byte signature `mldsa65` accepts. -/
 theorem mldsa65_sigEncode {pk msg : Bytes} {σ : DecSig} (h : mldsa65Decoded pk msg σ) :
     mldsa65 pk msg σ.encode = true := by
@@ -51,6 +65,20 @@ the key at its position. -/
 def quorumDecoded (ks : Keyset) (msg : Bytes) (need : Nat) (dap : DecApproval) : Prop :=
   need ≤ dap.length ∧ distinct (dap.map Prod.fst) = true ∧
     ∀ p ∈ dap, ∃ pk, ks.devices[p.1]? = some pk ∧ mldsa65Decoded pk msg p.2
+
+def DecApproval.verify (ks : Keyset) (msg : Bytes) (need : Nat) (dap : DecApproval) : Bool :=
+  decide (need ≤ dap.length) && distinct (dap.map Prod.fst) &&
+    dap.all fun p => (ks.devices[p.1]?).any fun pk => p.2.verify pk msg
+
+theorem DecApproval.verify_iff (ks : Keyset) (msg : Bytes) (need : Nat) (dap : DecApproval) :
+    dap.verify ks msg need = true ↔ quorumDecoded ks msg need dap := by
+  simp only [verify, quorumDecoded, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    and_assoc]
+  have one (p : Nat × DecSig) :
+      (ks.devices[p.1]?).any (fun pk => p.2.verify pk msg) = true ↔
+        ∃ pk, ks.devices[p.1]? = some pk ∧ mldsa65Decoded pk msg p.2 := by
+    cases ks.devices[p.1]? <;> simp [Option.any, DecSig.verify_iff]
+  simp only [one]
 
 theorem quorum_encode {ks : Keyset} {msg : Bytes} {need : Nat} {dap : DecApproval}
     (h : quorumDecoded ks msg need dap) : quorum mldsa65 ks msg need dap.encode = true := by
@@ -97,6 +125,33 @@ structure DecodedBatchProof (Pf : Type) where
 def DecodedBatchProof.KnownAt {Pf : Type} (B : DecodedBatchProof Pf) (sts : List (Option AuthTx)) (π : Pf) : Prop :=
   B.verify sts π = true → BatchRelDecoded sts (B.extract sts π)
 
+/-- Direct verification for a receiver with the decoded approvals in hand.
+Consume one list per call, including unsigned calls, and reject either
+kind of length mismatch. -/
+def checkDecoded : List (Option AuthTx) → List DecApproval → Bool
+  | [], [] => true
+  | none :: sts, _ :: daps => checkDecoded sts daps
+  | some t :: sts, dap :: daps =>
+    decide t.msg.Fits && (dap.verify t.keyset (encodeAuth t.msg) t.need && checkDecoded sts daps)
+  | _, _ => false
+
+theorem checkDecoded_iff : ∀ sts daps, checkDecoded sts daps = true ↔ BatchRelDecoded sts daps
+  | [], [] => by simp [checkDecoded, BatchRelDecoded]
+  | [], _ :: _ => by simp [checkDecoded, BatchRelDecoded]
+  | _ :: _, [] => by simp [checkDecoded, BatchRelDecoded]
+  | none :: sts, dap :: daps => by
+    simp only [checkDecoded, BatchRelDecoded, true_and, checkDecoded_iff sts daps]
+  | some t :: sts, dap :: daps => by
+    simp only [checkDecoded, BatchRelDecoded, Bool.and_eq_true, decide_eq_true_eq,
+      DecApproval.verify_iff, checkDecoded_iff sts daps, and_assoc]
+
+def directDecoded : DecodedBatchProof (List DecApproval) where
+  verify := checkDecoded
+  extract _ approvals := approvals
+
+theorem directDecoded_known (sts : List (Option AuthTx)) (aps : List DecApproval) :
+    directDecoded.KnownAt sts aps := (checkDecoded_iff sts aps).mp
+
 /-- The batch proof over byte signatures: extract, then encode every signature. -/
 def DecodedBatchProof.toBatchProof {Pf : Type} (B : DecodedBatchProof Pf) : BatchProof mldsa65 Pf where
   verify := B.verify
@@ -118,6 +173,15 @@ theorem stripped_run_sound_decoded {C : Ctx} (hsv : C.sv = mldsa65) {Pf : Type}
   have hrel : BatchRel mldsa65 sts aps := DecodedBatchProof.toBatchProof_knownAt known hv
   have hrel' : BatchRel C.sv sts aps := by rw [hsv]; exact hrel
   exact ⟨hrel, runSigned_of_rel cs s t sts aps hrun hrel'⟩
+
+/-- In the direct path no extraction or proof-system soundness premise is needed. -/
+theorem run_checked_decoded {C : Ctx} (hsv : C.sv = mldsa65)
+    {s t : Sys} {cs : List Call} {sts : List (Option AuthTx)} {aps : List DecApproval}
+    (ran : runStripped C s cs = some (t, sts)) (ok : checkDecoded sts aps = true) :
+    let signed := aps.map DecApproval.encode
+    BatchRel mldsa65 sts signed ∧ signed.length = cs.length ∧
+      runSigned C s (List.zipWith Call.withAp cs signed) = some t :=
+  stripped_run_sound_decoded hsv directDecoded ran (directDecoded_known sts aps) ok
 
 #assert_std_axioms mldsa65_sigEncode quorum_encode batchRel_encode stripped_run_sound_decoded
 

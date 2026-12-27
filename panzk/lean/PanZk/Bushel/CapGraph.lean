@@ -644,6 +644,63 @@ theorem endowed_invoke_sliceHi_lt {es : List (PrincipalId × UInt32 × AuthGrant
     g.sliceHi < 2 ^ 64 :=
   invokeViaSlot_sliceHi_lt _ (run_slicesFit turns S (genesis_slicesFit ok)) actor slot t bit g h
 
+/-- Check the finite endowments instead of quantifying over a function
+from principals and unbounded slot numbers. -/
+def internalGrants (member : PrincipalId → Bool) (es : List (PrincipalId × UInt32 × AuthGrant)) : Bool :=
+  es.all fun e => member e.1 == member e.2.2.root
+
+theorem genesis_closed (member : PrincipalId → Bool) {es : List (PrincipalId × UInt32 × AuthGrant)}
+    {S : CapSys} (ok : genesis es = some S) (inside : internalGrants member es = true) :
+    Closed (fun a => member a = true) S := by
+  let G := fun a => member a = true
+  suffices aux : ∀ (xs : List (PrincipalId × UInt32 × AuthGrant)) (A : CapSys),
+      Closed G A → internalGrants member xs = true → endow A xs = some S → Closed G S from
+    aux es ⟨fun _ _ => none, 0⟩ (fun _ _ ⟨_, _, h, _⟩ => nomatch h) inside ok
+  intro xs
+  induction xs with
+  | nil => intro A closed _ h; cases h; exact closed
+  | cons x xs ih =>
+    obtain ⟨a, slot, g⟩ := x
+    intro A closed check h
+    simp only [internalGrants, List.all_cons, Bool.and_eq_true, beq_iff_eq] at check
+    rw [endow] at h
+    split at h
+    · refine ih _ ?_ check.2 h
+      rintro b c ⟨i, v, hv, root⟩
+      rcases put_nodes _ _ _ _ _ _ _ hv with ⟨rfl, _, rfl⟩ | old
+      · subst c
+        change member _ = true ↔ member g.root = true
+        rw [check.1]
+      · exact closed b c ⟨i, v, old, root⟩
+    · cases h
+
+/-- Even a refused delegation into the component needs a via slot to
+one of its members. The edge therefore identifies the actor as a member. -/
+theorem confined_of_closed {G : PrincipalId → Prop} {S : CapSys} (closed : Closed G S)
+    (turns : List CapTurn) : Confined G S turns := by
+  induction turns generalizing S with
+  | nil => trivial
+  | cons t ts ih =>
+    refine ⟨?_, ih (step_closed G S t closed)⟩
+    cases t with
+    | delegate a cs vs child ds =>
+      by_cases ha : G a
+      · exact .inl ha
+      · exact .inr fun ⟨v, hv, mem⟩ => ha ((closed a _ ⟨vs, v, hv, rfl⟩).mpr mem)
+    | _ => exact .inr id
+
+theorem internal_invoke (member : PrincipalId → Bool) {es : List (PrincipalId × UInt32 × AuthGrant)}
+    {S : CapSys} (ok : genesis es = some S) (inside : internalGrants member es = true)
+    (turns : List CapTurn) {a : PrincipalId} (ha : member a = true) {slot : Nat}
+    {t : Target} {bit : Nat} {g : AuthGrant} (call : (S.run turns).invokeViaSlot a slot t bit = some g) :
+    member g.root = true := by
+  have closed := genesis_closed member ok inside
+  apply Decidable.byContradiction
+  intro outside
+  have initial : ∀ x, member x = true → ¬ S.edge x g.root :=
+    fun x hx edge => outside ((closed x _ edge).mp hx)
+  exact confined_cannot_invoke _ _ outside turns S initial (confined_of_closed closed turns) a ha slot t bit g call rfl
+
 /-! ## Slots and call contexts -/
 
 /-- The call context of an object that presents the grant of one of its slots. -/

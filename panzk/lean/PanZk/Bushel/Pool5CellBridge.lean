@@ -27,7 +27,7 @@ namespace PanZk.Bushel.Pool5CellBridge
 
 open PanZk.Bushel
 open PanZk.Bushel.PrefixUmem
-open PanZk.Pool.PoolSpend (TraceCollision)
+open PanZk.Pool.PoolSpend (TraceCollision QuadStep StepWF pathIdx pathRoot)
 open PanZk.Pool.Pool5Spend
   (note5Tag nf5Tag pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
    pool5Note_msg_bytes pool5Nullifier_msg_bytes pool5_distinct_note_openings_collision
@@ -226,6 +226,28 @@ def Pool5NoteSpendWitness.ValidSpend (depth : Nat) (poolRoot poolScope : List (B
   nf ≠ List.replicate 4 0#64 ∧
   nf ∉ spentNullifiers
 
+/-- Recompute the owner, the note path and exact index, and the scoped
+nullifier. The path is supplied as data, not as a membership proof. -/
+def Pool5NoteSpendWitness.checkSpend (depth : Nat) (root scope : List (BitVec 64))
+    (spent : List (List (BitVec 64))) (w : Pool5NoteSpendWitness) (nf : List (BitVec 64))
+    (ps : List QuadStep) : Bool :=
+  w.note.wfB && decide (w.note.isStandard = true ∧ w.skSpend.length = 4 ∧
+    w.guardianPolicyRoot.length = 4 ∧
+    ownerRoot5 (pkPrf5 w.skSpend) w.guardianPolicyRoot = w.note.ownerRoot ∧
+    w.note.commitment ≠ List.replicate 4 0#64 ∧
+    (ps.length = depth ∧ (∀ s ∈ ps, StepWF s) ∧ pathRoot ps w.note.commitment = root ∧
+      pathIdx ps 0 = w.leafIdx) ∧
+    nf = note5Nullifier w.skSpend w.note.commitment (BitVec.ofNat 64 w.leafIdx) scope ∧
+    nf.length = 4 ∧ nf ≠ List.replicate 4 0#64 ∧ nf ∉ spent)
+
+theorem Pool5NoteSpendWitness.checked {depth : Nat} {root scope nf : List (BitVec 64)}
+    {spent : List (List (BitVec 64))} {w : Pool5NoteSpendWitness} {ps : List QuadStep}
+    (ok : w.checkSpend depth root scope spent nf ps = true) :
+    w.ValidSpend depth root scope spent nf := by
+  simp only [checkSpend, Bool.and_eq_true, Pool5Note.wfB_iff, decide_eq_true_eq] at ok
+  obtain ⟨wf, std, sk, guard, owner, nz, path, rest⟩ := ok
+  exact ⟨wf, std, sk, guard, owner, nz, ⟨ps, path⟩, rest⟩
+
 namespace Pool5CellValuePort
 
 /-- Per-Asset Conservation Predicate (`sum(notes_in) + cell_delta = sum(notes_out)`):
@@ -371,6 +393,32 @@ theorem conservesForListB_sound (bridge : AssetBridge) (registered : List AssetI
       exact hUnmapped a' (hMap.trans hEq)
     rw [hInZero, hOutZero]
 
+/-- Replay a port against the current ledger tables. Look up a path at the
+witness index and check it against that index. Check lengths before zipping. -/
+def checkPort (bridge : AssetBridge) (registered : List AssetId) (H : Sponge64) (depth : Nat)
+    (roots spent made : List (List (BitVec 64))) (wits : List Pool5NoteSpendWitness)
+    (path : Nat → List QuadStep) (salt : Hash256) (p : Pool5CellValuePort) : Bool :=
+  p.conservesForListB bridge registered &&
+    decide (p.poolRoot ∈ roots ∧ p.poolRoot.length = 4 ∧ p.poolScope.length = 4 ∧
+      wits.map (·.note) = p.notesIn ∧ p.inNullifiers.length = wits.length ∧ p.inNullifiers.Nodup) &&
+    ((wits.zip p.inNullifiers).all fun e =>
+      e.1.checkSpend depth p.poolRoot p.poolScope spent e.2 (path e.1.leafIdx)) &&
+    (p.notesOut.all fun n => n.wfB && decide (n.isStandard = true ∧
+      n.commitment ≠ List.replicate 4 0#64 ∧ n.commitment ∉ made)) &&
+    decide ((p.notesOut.map Pool5Note.commitment).Nodup ∧ salt ≠ (0#64, 0#64, 0#64, 0#64) ∧
+      p.busSchema = schemaPool5CellPortV1 ∧
+      p.busCommit48 = drglinkBusCommit48 H p.busSchema (p.canonicalPayload H) salt)
+
+theorem checkPort_sound {bridge : AssetBridge} {registered : List AssetId} {H : Sponge64}
+    {depth : Nat} {roots spent made : List (List (BitVec 64))} {wits : List Pool5NoteSpendWitness}
+    {path : Nat → List QuadStep} {salt : Hash256} {p : Pool5CellValuePort}
+    (ok : p.checkPort bridge registered H depth roots spent made wits path salt = true) :
+    p.Valid bridge H depth roots spent made wits salt := by
+  simp only [checkPort, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, Pool5Note.wfB_iff] at ok
+  obtain ⟨⟨⟨⟨balance, ⟨known, width, scope, notes, len, unique⟩⟩, ins⟩, outs⟩, bus⟩ := ok
+  exact ⟨conservesForListB_sound _ _ _ balance, known, width, scope, notes, len, unique,
+    fun e he => Pool5NoteSpendWitness.checked (ins e he), outs, bus⟩
+
 end Pool5CellValuePort
 
 /-! ## 4. Global Zero-Inflation Value Model (`DRGPOOL5` Supply + `Cell` `Umem` Vault) -/
@@ -413,6 +461,25 @@ def EncodesPoolPortFlow (bridge : AssetBridge) (port : Pool5CellValuePort)
   ∀ a : AssetId,
     DeltaVec.net poolDeltas a =
       (assetNotesSum bridge port.notesIn a : Int) - (assetNotesSum bridge port.notesOut a : Int)
+
+/-- The pool is the opposite side of the port. Reuse the finite support
+check with the input and output note lists exchanged. No signed word is
+negated, even at INT64_MIN. -/
+def checkPoolFlow (bridge : AssetBridge) (registered : List AssetId)
+    (port : Pool5CellValuePort) (ds : DeltaVec) : Bool :=
+  Pool5CellValuePort.conservesForListB bridge registered
+    { port with notesIn := port.notesOut, notesOut := port.notesIn, cellDeltas := ds }
+
+theorem checked_pool_flow {bridge : AssetBridge} {registered : List AssetId}
+    {port : Pool5CellValuePort} {ds : DeltaVec}
+    (ok : checkPoolFlow bridge registered port ds = true) :
+    EncodesPoolPortFlow bridge port ds := by
+  intro a
+  unfold checkPoolFlow at ok
+  have eq := (Pool5CellValuePort.conservesForListB_sound _ _ _ ok).1 a
+  change (assetNotesSum bridge port.notesOut a : Int) + DeltaVec.net ds a =
+    (assetNotesSum bridge port.notesIn a : Int) at eq
+  omega
 
 /-- Port Balance Equivalence:
 Whenever `poolDeltas` encodes `sum(notes_in) - sum(notes_out)` per asset, the `MixedJoint` delta

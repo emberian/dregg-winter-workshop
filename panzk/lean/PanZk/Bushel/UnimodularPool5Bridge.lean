@@ -341,6 +341,36 @@ inductive Step (M : MarketOf) : Pool → Act d scope → Pool → Prop
       Step M P (.refund w) { P.grow d [.plain (paidBack w)] with
         gone := w.leaf :: P.gone, nfs := settleNullifier w.made.cm scope :: P.nfs }
 
+/-- Check freshness across old and new notes and within the outputs.
+A duplicate commitment is forbidden even for different openings. -/
+def checkOutputs (P : Pool) (l : List Made) : Bool :=
+  decide ((P.made.map Made.cm ++ l.map Made.cm).Nodup)
+
+theorem checked_distinct {P : Pool} {l : List Made} (ok : checkOutputs P l = true) :
+    Distinct (P.made ++ l) := by
+  unfold checkOutputs at ok
+  rw [← List.map_append] at ok
+  have nd := of_decide_eq_true ok
+  unfold List.Nodup at nd
+  exact List.pairwise_map.mp nd
+
+/-- The receiver's shield arm, including the standard-tag and shape checks. -/
+def Pool.shield? (d : Nat) (P : Pool) (n : Note) : Option Pool :=
+  if n.tag = zeros ∧ n.asset.length = 4 ∧ n.owner.length = 4 ∧ n.tag.length = 4 ∧
+      n.salt.length = 3 ∧ checkOutputs P [.plain n] = true then
+    some { P.grow d [.plain n] with vault := updVault P.vault (enc n.asset) n.amount.toNat }
+  else none
+
+theorem shield_step {P P' : Pool} {n : Note} (M : MarketOf) (ok : P.shield? d n = some P') :
+    Step M P (Act.shield (d := d) (scope := scope) n) P' := by
+  unfold Pool.shield? at ok
+  split at ok
+  · rename_i checks
+    cases ok
+    obtain ⟨standard, asset, owner, tag, salt, fresh⟩ := checks
+    exact .shield _ _ standard ⟨asset, owner, tag, salt⟩ (checked_distinct fresh)
+  · cases ok
+
 /-! ## What stays true -/
 
 def Made.Ok (W : Seen d scope) : Made → Prop
@@ -614,6 +644,18 @@ theorem Inv.leave {W : Seen d scope} {P : Pool} (inv : Inv W P) {w : Shown} (h :
     · exact ⟨_, List.mem_cons_self, _, h, rfl, asked⟩
     · obtain ⟨i, hi, k⟩ := inv.nfs nf hn; exact ⟨i, List.mem_cons_of_mem _ hi, k⟩
 
+/-- The spend checker requires a real input to carry the standard tag.
+If its authenticated ledger note was a deposit, the terms actually shown
+therefore have the reserved tag. The witness stays local to this trace. -/
+theorem broken_of_deposit_spend {W : Seen d scope} {P : Pool} (inv : Inv W P)
+    {x : Input d scope} (real : x.opened.isDummy = false)
+    {a : Digest} {v : Word} {s : List Word} {T : Terms}
+    (atLeaf : P.made[x.opened.leafIdx.toNat]? = some (.deposit a v s T))
+    (opened : (Made.deposit a v s T).note = x.note) : Broken W (P.made.map Made.note) := by
+  have terms := (inv.made _ (List.mem_of_getElem? atLeaf)).2
+  have standard : x.note.tag = zeros := x.opened.hrealStandard real
+  exact .inr (.inl ⟨T.words, terms, .inr ((congrArg Note.tag opened).trans standard)⟩)
+
 /-- A standard note is spent. -/
 theorem Inv.spend {W : Seen d scope} {P : Pool} (inv : Inv W P) {x : Input d scope} (hx : x.Hashed W.asked)
     (known : x.anchor ∈ P.anchors) (fresh : x.nf ∉ P.spent) (real : x.opened.isDummy = false) (seen : x ∈ W.inputs) :
@@ -629,12 +671,8 @@ theorem Inv.spend {W : Seen d scope} {P : Pool} (inv : Inv W P) {x : Input d sco
   · exact .inr (broken b)
   simp only [Pool.notes, List.getElem?_map, Option.map_eq_some_iff] at hn
   obtain ⟨m, hm, e⟩ := hn
-  have okm := inv.made m (List.mem_of_getElem? hm)
-  have std : x.note.tag = zeros := x.opened.hrealStandard real
   cases m with
-  | deposit a v s T =>
-    have : termsTag T = x.note.tag := congrArg Note.tag e
-    exact .inr (.inr (.inl ⟨_, okm.2, .inr (this.trans std)⟩))
+  | deposit a v s T => exact .inr (broken_of_deposit_spend inv real hm e)
   | plain n =>
     refine .inl ⟨n, hm, e, un, ?_⟩
     exact {

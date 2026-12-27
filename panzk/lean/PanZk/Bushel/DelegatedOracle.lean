@@ -20,6 +20,16 @@ def Ready (c : AuthCtx) (required : Conditions) : Prop :=
   ∀ k ∈ required, ∃ d ∈ c.discharges, d.callBind.isSome = true ∧
     d.discharges k c.caller c.target c.callDigest = true
 
+/-- An unbound token may discharge an ordinary caveat but cannot authorize
+the delegated branch. Inspect even the conditions already in the grant. -/
+def readyB (c : AuthCtx) (required : Conditions) : Bool :=
+  required.all fun k => c.discharges.any fun d =>
+    d.callBind.isSome && d.discharges k c.caller c.target c.callDigest
+
+theorem readyB_iff (c : AuthCtx) (required : Conditions) :
+    readyB c required = true ↔ Ready c required := by
+  simp only [readyB, List.all_eq_true, List.any_eq_true, Bool.and_eq_true, Ready]
+
 /-- The host appends only missing conditions, in policy order. -/
 def includeMissing (old : Conditions) : Conditions → Conditions
   | [] => old
@@ -93,6 +103,23 @@ theorem required_token_spent {c : AuthCtx} {required : Conditions}
     obtain ⟨_, rfl⟩ := consumeDischarges_eq_some spent
     have used := List.all_eq_true.mp all d hd
     exact List.mem_append_left _ (List.mem_map.mpr ⟨d, List.mem_filter.mpr ⟨hd, used⟩, rfl⟩)
+
+/-- The delegated branch checks all action bindings before spending any token. -/
+def authorize (c : AuthCtx) (required : Conditions) (before : List DischargeKey) :
+    Option (List DischargeKey) :=
+  if readyB c required then (impose c required).consumeUsedDischarges before c.target else none
+
+theorem authorize_sound {c : AuthCtx} {required : Conditions} {before after : List DischargeKey}
+    (ok : authorize c required before = some after) :
+    (∀ bit, (impose c required).actsFor bit = c.actsFor bit) ∧
+    ∀ k ∈ required, ∃ d ∈ c.discharges, d.discharges k c.caller c.target c.callDigest = true ∧
+      (∃ action, d.callBind = some action ∧ c.callDigest = some action) ∧ d.key ∈ after := by
+  unfold authorize at ok
+  split at ok
+  · rename_i checked
+    have ready := (readyB_iff c required).mp checked
+    exact ⟨actsFor_eq ready, fun _ hk => required_token_spent ready ok hk⟩
+  · cases ok
 
 end PanZk.Bushel.DelegatedOracle
 

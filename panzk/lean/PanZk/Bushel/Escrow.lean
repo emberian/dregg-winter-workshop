@@ -930,6 +930,16 @@ def VoucherClaim (iter : D4 → D4 → D4 → Nat → D4) (c : Call) : Prop :=
   iter ⟨c.p5, c.p6, c.p7, c.p8⟩ ⟨c.p9, c.p10, c.p11, c.p12⟩ ⟨c.p1, c.p2, c.p3, c.p4⟩ c.p0.toNat =
     ⟨c.p13, c.p14, c.p15, c.p16⟩
 
+/-- Receiver side of a voucher. Hash exactly the claimed distance and
+compare all four words of the advertised tip. -/
+def checkVoucher (iter : D4 → D4 → D4 → Nat → D4) (c : Call) : Bool :=
+  (iter ⟨c.p5, c.p6, c.p7, c.p8⟩ ⟨c.p9, c.p10, c.p11, c.p12⟩
+    ⟨c.p1, c.p2, c.p3, c.p4⟩ c.p0.toNat).is c.p13 c.p14 c.p15 c.p16
+
+theorem checkVoucher_iff (iter : D4 → D4 → D4 → Nat → D4) (c : Call) :
+    checkVoucher iter c = true ↔ VoucherClaim iter c :=
+  D4.is_iff _ _ _ _ _
+
 /-- The claim an activation states: the ordering domain it names finalized
     this cell frozen at the sequence number the call was signed at. The step
     does not check it. -/
@@ -949,15 +959,16 @@ def Chained (iter : D4 → D4 → D4 → Nat → D4) (root : D4) (s : St) : Prop
 
     Hypotheses: `add` is the definition of an iterated hash, and is
     discharged by whoever defines `iter` (the PayWord chain function of the
-    hash lane). `claim` is discharged by the hash receipt joined to the
-    voucher's turn. -/
+    hash lane). The receiver checks the published hash words separately
+    from the cell step. -/
 theorem voucher_chain (iter : D4 → D4 → D4 → Nat → D4)
     (add : ∀ i ch x a b, iter i ch x (a + b) = iter i ch (iter i ch x b) a)
     {c : Call} {s : St} {r : Result} (h : Accepted c s r) (tag : c.tag = 10)
-    (claim : VoucherClaim iter c) {root : D4} (pre : Chained iter root s) :
+    (checked : checkVoucher iter c = true) {root : D4} (pre : Chained iter root s) :
     Chained iter root r.st := by
   obtain ⟨id, chain, tip, id', chain', tip', ticks, -⟩ := accepted_voucher h tag
   unfold Chained at pre ⊢
+  have claim := (checkVoucher_iff iter c).mp checked
   unfold VoucherClaim at claim
   rw [id', chain', tip', ticks, add, id, chain, claim, ← tip, ← id, ← chain]
   exact pre

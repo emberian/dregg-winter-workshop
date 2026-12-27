@@ -28,11 +28,20 @@ theorem cosigner_signs_once {m : PrincipalId} {pool : List Cosigned} {r : Record
     (left : ∀ a ∈ pool, m ∈ a.signers → a.step ∈ (run Prod.fst r es).2) : SignsOnce m pool := fun a ha b hb sa sb same =>
   congrArg Prod.snd (PanZk.Zkvm.SignsOnce.signs_once Prod.fst o k (left a ha sa) (left b hb sb) same)
 
+/-- Run the bonded leg's nonempty unanimity test on the signers of this receipt. -/
+def Cosigned.unanimous (a : Cosigned) (cohort : List PrincipalId) : Bool :=
+  (CohortWitness.mk cohort a.signers).unanimous
+
+theorem Cosigned.by_of_unanimous {a : Cosigned} {cohort : List PrincipalId}
+    (ok : a.unanimous cohort = true) : a.By cohort :=
+  (CohortWitness.unanimous_mem (w := ⟨cohort, a.signers⟩) ok).2
+
 /-- **So no two receipts that its whole cohort signed fork.** -/
 theorem a_cosigners_cohort_has_no_fork {m : PrincipalId} {cohort : List PrincipalId} {pool : List Cosigned} {r : Record Digest50 (Digest50 × Digest50)}
     {es : List (Ev Digest50 (Digest50 × Digest50))} (o : One r) (k : Kept es) (left : ∀ a ∈ pool, m ∈ a.signers → a.step ∈ (run Prod.fst r es).2) (hm : m ∈ cohort) {a b : Cosigned}
-    (ha : a ∈ pool) (hb : b ∈ pool) (ca : a.By cohort) (cb : b.By cohort) : ¬ Forks a b :=
-  one_honest_member_excludes_forks cohort pool m hm (cosigner_signs_once o k left) a b ha hb ca cb
+    (ha : a ∈ pool) (hb : b ∈ pool) (ca : a.unanimous cohort = true) (cb : b.unanimous cohort = true) : ¬ Forks a b :=
+  one_honest_member_excludes_forks cohort pool m hm (cosigner_signs_once o k left) a b ha hb
+    (Cosigned.by_of_unanimous ca) (Cosigned.by_of_unanimous cb)
 
 /-- **It signs, and refuses.** The member is stopped while it signs that `n` goes to `c`, and then asked for another successor of `n`, for the first one again, and for one of `c`. It signs the second time it is asked for the first, and the last: a chain of two receipts that a cohort of two
 signed. The other member signed the fork as well, and is off the rule. -/

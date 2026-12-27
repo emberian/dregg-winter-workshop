@@ -728,6 +728,30 @@ def houseHost (H : Nat × House → Digest50) (admits : LegStatement → Session
     exact (house_books i h).2 a
   admits := admits
 
+/-- Replay all prior calls from the actual initialization. Refused calls
+are included in the journal and leave their cell unchanged. -/
+theorem house_replayed (calls : List houseSpec.Call) :
+    houseInv (houseSpec.fold () (houseSpec.init ()) calls) := by
+  suffices replay : ∀ (B : BushelSpec) (p : B.Params) (xs : List B.Call),
+      B.Inv p (B.fold p (B.init p) xs) from replay houseSpec () calls
+  intro B p xs
+  refine IConfluent.fold_inv (B := B) (p := p) (C := fun _ => True) (B.Inv p)
+    ?_ xs (B.init p) (fun _ _ => trivial) (B.inv_init p)
+  intro x s _ inv
+  unfold BushelSpec.next stepNext
+  cases h : B.step x.1 p s x.2 with
+  | refused => exact inv
+  | accepted result =>
+    obtain ⟨t, ds⟩ := result
+    exact B.inv_step _ _ _ _ _ _ inv h
+
+theorem replayed_house_books (calls : List houseSpec.Call) {x : AuthCtx} {t : House}
+    {o : HouseOp} {ds : DeltaVec}
+    (ok : houseStep x () (houseSpec.fold () (houseSpec.init ()) calls) o = .accepted (t, ds)) :
+    houseInv t ∧ ∀ a, houseHeld t a =
+      houseHeld (houseSpec.fold () (houseSpec.init ()) calls) a + DeltaVec.net ds a :=
+  house_books (house_replayed calls) ok
+
 /-- The account the ledger has: a house and its board, on which the authors `may` names post digests, of calls to be done later among other
 things. `orderless` of it: a set of posts leaves one house. -/
 def houseWithBoard (may : PrincipalId → Bool) (H : Nat × (House × Posts Digest50) → Digest50)

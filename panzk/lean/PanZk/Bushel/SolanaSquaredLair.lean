@@ -176,6 +176,22 @@ theorem private_settlement {P : Type} {bridge : AssetBridge} {HBus : Sponge64} {
     List.map_nil, SolanaSquared.net, out a, into a]
   split <;> omega
 
+/-- Settlement from the finite receiver checks, including replay protection
+for every nullifier, with the same ledger sign convention on both legs. -/
+theorem checked_private_settlement {P : Type} {bridge : AssetBridge} {HBus : Sponge64} {depth : Nat} {roots spent made : List (List (BitVec 64))}
+    {wits : List Pool5NoteSpendWitness} {salt : Hash256} {port : Pool5CellValuePort}
+    {registered : List AssetId} {path : Nat → List PanZk.Pool.PoolSpend.QuadStep}
+    (valid : port.checkPort bridge registered HBus depth roots spent made wits path salt = true)
+    {poolDeltas : DeltaVec} (enc : checkPoolFlow bridge registered port poolDeltas = true) {home pool : SolanaSquared.Leg P}
+    (out : ∀ a, DeltaVec.net home.deltas a = -DeltaVec.net port.cellDeltas a)
+    (into : ∀ a, DeltaVec.net pool.deltas a = -DeltaVec.net poolDeltas a) {tx : Digest50} {ev : SolanaSquared.Evidence P} :
+    (∀ a, SolanaSquared.net (SolanaSquared.flow ⟨tx, [], ev, [home, pool], [], 0⟩ []) a = 0) ∧
+      (∀ nf ∈ port.inNullifiers, nf ∉ spent) ∧
+      ∀ (roots' made' : List (List (BitVec 64))) (wits' : List Pool5NoteSpendWitness) (salt' : Hash256) (again : Pool5CellValuePort) (nf : List (BitVec 64)),
+        nf ∈ port.inNullifiers → nf ∈ again.inNullifiers →
+          ¬ again.Valid bridge HBus depth roots' (port.inNullifiers ++ spent) made' wits' salt' :=
+  private_settlement (Pool5CellValuePort.checkPort_sound valid) (checked_pool_flow enc) out into
+
 open PanZk.Pool.NoteLedger in
 /-- **The notes a session is paid in are covered**, by the account of the notes itself (`NoteLedger`): after a leg of it that takes in what
 the lair's leg let out, the value of the unspent notes has grown by no more than that, or something the leg hashed is broken. -/

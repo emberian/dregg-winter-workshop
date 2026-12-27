@@ -564,6 +564,139 @@ theorem refusal_reason_unique (p : B.Params) (s : B.State) (x : B.Call) (r₁ r�
 end BushelSpec
 
 
+/-! ## Replaying a mixed joint with the private inputs available -/
+
+/-- Receiver input, before running the step. The receiver supplies the class,
+commitment function and expected target for the leg. We need a decision
+procedure for its pre-invariant, not evidence that the invariant holds. -/
+structure LegReplay where
+  B : BushelSpec
+  H : B.State → Digest50
+  p : B.Params
+  self : Target
+  c : AuthCtx
+  s : B.State
+  o : B.Op
+  invariant : Decidable (B.Inv p s)
+
+/-- Replay under a second live context only after comparing authority and
+checking that the operation does not inspect the era. -/
+def LegReplay.canReuse (x : LegReplay) (c' : AuthCtx) : Bool :=
+  !x.B.era.readsEra x.o && x.c.sameAuthorityB c'
+
+theorem LegReplay.reuse_step (x : LegReplay) (c' : AuthCtx) (ok : x.canReuse c' = true) :
+    x.B.step x.c x.p x.s x.o = x.B.step c' x.p x.s x.o := by
+  simp only [canReuse, Bool.and_eq_true, Bool.not_eq_true', AuthCtx.sameAuthorityB_iff] at ok
+  exact x.B.era.indep _ _ _ _ _ ok.1 ok.2
+
+/-- Both commitments and the entire signed delta vector must match the
+self-bound dispatch. Refusals have no opening. -/
+def LegReplay.check (x : LegReplay) (l : PrivLeg) : Bool :=
+  @decide _ x.invariant && decide (x.H x.s = l.before) &&
+    (x.B.stepOn x.self x.c x.p x.s x.o).any fun r =>
+      decide (r.2 = l.deltas ∧ x.H r.1 = l.after)
+
+theorem LegReplay.checked {x : LegReplay} {l : PrivLeg} (ok : x.check l = true) :
+    x.c.target = x.self ∧ x.B.Inv x.p x.s ∧ PrivLeg.Opens x.B x.H x.p l x.c x.s x.o := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨inv, pre⟩, result⟩ := ok
+  unfold BushelSpec.stepOn at result
+  split at result
+  · rename_i self
+    cases h : x.B.step? x.c x.p x.s x.o with
+    | none => rw [h] at result; cases result
+    | some pair =>
+      obtain ⟨t, ds⟩ := pair
+      rw [h] at result
+      have e : ds = l.deltas ∧ x.H t = l.after := of_decide_eq_true result
+      obtain ⟨rfl, post⟩ := e
+      exact ⟨self, inv, pre, t, x.B.step?_eq_some.mp h, post⟩
+  · cases result
+
+/-- A successful opening is reusable at the new verified context only
+after both the authority and era checks pass. -/
+theorem LegReplay.reuse_opening {x : LegReplay} {l : PrivLeg} {other : AuthCtx}
+    (ok : x.check l = true) (reuse : x.canReuse other = true) :
+    other.target = x.self ∧ PrivLeg.Opens x.B x.H x.p l other x.s x.o := by
+  obtain ⟨target, _, pre, t, step, post⟩ := checked ok
+  rw [reuse_step x other reuse] at step
+  simp only [canReuse, Bool.and_eq_true, AuthCtx.sameAuthorityB_iff] at reuse
+  have same := reuse.2
+  exact ⟨same.2.2.1.symm.trans target, pre, t, step, post⟩
+
+theorem LegReplay.preserves {x : LegReplay} {l : PrivLeg} (ok : x.check l = true) :
+    ∃ t, x.B.step x.c x.p x.s x.o = .accepted (t, l.deltas) ∧ x.H t = l.after ∧ x.B.Inv x.p t :=
+  privLeg_inv _ _ _ _ _ _ _ (checked ok).2.2 (checked ok).2.1
+
+def LegReplay.checkPeer (x : LegReplay) (l : PrivLeg) (w : CohortWitness) : Bool :=
+  x.check l && (decide (x.B.cohort x.p x.s = w.cohort) && w.unanimous)
+
+theorem LegReplay.checkedPeer {x : LegReplay} {l : PrivLeg} {w : CohortWitness}
+    (ok : x.checkPeer l w = true) :
+    PrivLeg.OpensBonded x.B x.H x.p l w x.c x.s x.o ∧ w.unanimous = true := by
+  simp only [checkPeer, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨⟨(checked ok.1).2.2, ok.2.1⟩, ok.2.2⟩
+
+theorem LegReplay.peer_signers {x : LegReplay} {l : PrivLeg} {w : CohortWitness}
+    (ok : x.checkPeer l w = true) :
+    x.B.cohort x.p x.s ≠ [] ∧ ∀ m ∈ x.B.cohort x.p x.s, m ∈ w.cosigners :=
+  peerLeg_signed_by_cohort _ _ _ _ _ _ _ _ (checkedPeer ok).1 (checkedPeer ok).2
+
+/-- Pair each statement with its own replay input. A public leg already
+contains its call. No private or peer leg can omit the input. -/
+def Leg.checkReplay (l : Leg) (input : Option LegReplay) : Bool :=
+  match l.body, input with
+  | .pub pl, none => (pl.B.step? pl.c pl.p pl.s pl.o).isSome
+  | .priv pl, some x => x.check pl
+  | .peer pl w, some x => x.checkPeer pl w
+  | _, _ => false
+
+theorem Leg.valid_of_replay {l : Leg} {input : Option LegReplay}
+    (ok : l.checkReplay input = true) : LegValid l := by
+  obtain ⟨owner, vk, body⟩ := l
+  cases body with
+  | pub pl =>
+    cases input with
+    | some => cases ok
+    | none =>
+      have someStep : (pl.B.step? pl.c pl.p pl.s pl.o).isSome = true := ok
+      obtain ⟨⟨t, ds⟩, h⟩ := Option.isSome_iff_exists.mp someStep
+      exact ⟨t, ds, pl.B.step?_eq_some.mp h⟩
+  | priv pl =>
+    cases input with
+    | none => cases ok
+    | some x =>
+      obtain ⟨self, inv, opens⟩ := LegReplay.checked (x := x) (l := pl) ok
+      exact ⟨⟨x.B, x.H, x.p, x.self, x.c, x.s, x.o, self, inv, opens⟩⟩
+  | peer pl w =>
+    cases input with
+    | none => cases ok
+    | some x =>
+      change x.checkPeer pl w = true at ok
+      have checked := LegReplay.checkedPeer ok
+      simp only [LegReplay.checkPeer, Bool.and_eq_true] at ok
+      have basic := LegReplay.checked ok.1
+      exact ⟨checked.2, ⟨x.B, x.H, x.p, x.self, x.c, x.s, x.o,
+        basic.1, basic.2.1, checked.1.1⟩, checked.1.2⟩
+
+def MixedJoint.checkReplay (xs : List (Leg × Option LegReplay)) : Bool :=
+  (xs.all fun e => e.1.checkReplay e.2) && MixedJoint.commitsB (xs.map Prod.fst)
+
+theorem MixedJoint.valid_of_replay {xs : List (Leg × Option LegReplay)}
+    (ok : MixedJoint.checkReplay xs = true) : MixedJoint.ValidJoint (xs.map Prod.fst) := by
+  simp only [MixedJoint.checkReplay, Bool.and_eq_true] at ok
+  obtain ⟨legs, bal⟩ := ok
+  refine ⟨(MixedJoint.commitsB_iff _).mp bal, fun l mem => ?_⟩
+  obtain ⟨e, belongs, rfl⟩ := List.mem_map.mp mem
+  exact Leg.valid_of_replay (List.all_eq_true.mp legs e belongs)
+
+theorem MixedJoint.replay_conserves {xs : List (Leg × Option LegReplay)}
+    (ok : MixedJoint.checkReplay xs = true) (n : Nat) (owners : ∀ l ∈ xs.map Prod.fst, l.owner < n)
+    (h : Holdings) (a : AssetId) :
+    ∃ es, MixedJoint.entries? (xs.map Prod.fst) = some es ∧ total (settle h es) a n = total h a n :=
+  MixedJoint.commit_conserves _ n owners
+    (MixedJoint.validJoint_implies_commits (MixedJoint.valid_of_replay ok)) h a
+
 /-! ## When a joint leg needs an anchor -/
 
 /-- A public leg needs an anchor when its operation is ordered and either its caller is outside

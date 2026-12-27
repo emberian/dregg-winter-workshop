@@ -3,6 +3,8 @@ import PanZk.Zkvm.SolanaSquaredL2
 import PanZk.Bushel.CompiledFloor
 import PanZk.Bushel.Modality
 import PanZk.Bushel.EscrowCell
+
+import PanZk.Bushel.EscrowContext
 import PanZk.Bushel.VoiceCell
 import PanZk.Bushel.CapCell
 
@@ -224,6 +226,31 @@ theorem Host.replay_iff (st : LegStatement) (x : Session B) :
   simp only [replay, Bool.and_eq_true, decide_eq_true_eq, Sense.matchesDeltas_iff, BushelSpec.journal_state]
   exact ⟨fun ⟨⟨⟨⟨b, a⟩, d⟩, c⟩, u⟩ => ⟨b, a, d, c, u⟩,
     fun h => ⟨⟨⟨⟨h.before, h.after⟩, h.deltas⟩, h.calls⟩, h.unordered⟩⟩
+
+/-- Consecutive statements agree at the boundary. If the two accepted
+replays disagree on the intermediate count or state, those two actual
+openings witness the exception in the chain theorem. -/
+theorem replay_mismatch {a b : LegStatement} {x y : Session B}
+    (left : K.replay admit a x = true) (right : K.replay admit b y = true)
+    (link : a.after = b.before) (different : (K.count x, K.last x) ≠ (y.n, y.s)) :
+    Broken K.H [(K.count x, K.last x), (y.n, y.s)] := by
+  have l := (K.replay_iff admit a x).mp left
+  have r := (K.replay_iff admit b y).mp right
+  exact ⟨_, List.mem_cons_self, _, List.mem_cons_of_mem _ List.mem_cons_self,
+    different, l.after.symm.trans (link.trans r.before)⟩
+
+theorem replay_continuity {a b : LegStatement} {x y : Session B}
+    (left : K.replay admit a x = true) (right : K.replay admit b y = true)
+    (link : a.after = b.before) :
+    (K.count x = y.n ∧ K.last x = y.s) ∨
+      Broken K.H [(x.n, x.s), (K.count x, K.last x), (y.n, y.s), (K.count y, K.last y)] := by
+  by_cases eq : (K.count x, K.last x) = (y.n, y.s)
+  · exact .inl (Prod.mk.inj eq)
+  · apply Or.inr
+    apply (replay_mismatch K admit left right link eq).mono
+    intro z hz
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hz ⊢
+    exact .inr (hz.imp_right Or.inl)
 
 /-- A receiver with the session in hand keeps the original proof check and replays
 the class at this key alone. A receiver with only a private proof still needs soundness. -/
@@ -617,6 +644,37 @@ def escrowDecides : Decides Escrow.cls where
 /-- The escrow as a bushel. -/
 def escrowSpec : BushelSpec :=
   classSpec Escrow.cls escrowDecides Escrow.Inv (fun nz => absurd rfl nz) fun _ _ _ i h => (Escrow.step_conserves h i).1
+
+/-- Recover the context comparison and the accepted class result together
+from the host's dispatch. The operation bit comes from the published tag. -/
+theorem escrow_at {x : AuthCtx} {c : Escrow.Call} {s t : Escrow.St} {ds : DeltaVec}
+    (ok : escrowSpec.step x () s c = .accepted (t, ds)) :
+    c.At x c.tag.toNat ∧ ∃ r, Escrow.Accepted c s r ∧ t = r.st ∧ ds = escrowDecides.deltas r := by
+  obtain ⟨r, ran, code, state, deltas⟩ := classSpec_accepted ok
+  refine ⟨?_, r, ⟨ran, code⟩, state, deltas⟩
+  have speaks : escrowSpeaks x c = true := by
+    simp only [escrowSpec, classSpec] at ok
+    split at ok
+    · rename_i h; exact h
+    · cases ok
+  simpa only [escrowSpeaks, Bool.and_eq_true, beq_iff_eq, and_assoc, Escrow.Call.At] using speaks
+
+/-- All three payment arms of the hosted escrow refine the tab step at the
+actual verified context. No separate equality of context words is needed. -/
+theorem escrow_payments {x : AuthCtx} {c : Escrow.Call} {s t : Escrow.St} {ds : DeltaVec}
+    (ok : escrowSpec.step x () s c = .accepted (t, ds)) :
+    ∃ r, Escrow.Accepted c s r ∧ t = r.st ∧ ds = escrowDecides.deltas r ∧
+      (c.tag = 0 → Examples.tabStep x s.tab (.settle c.p0) = .accepted (t.tab, [⟨r.dAsset, r.dDelta⟩])) ∧
+      (c.tag = 1 → Examples.tabStep x s.tab (.roll c.p0) = .accepted (t.tab, [])) ∧
+      (c.tag = 2 → Examples.tabStep x s.tab .expire = .accepted (t.tab, [⟨r.dAsset, r.dDelta⟩])) := by
+  obtain ⟨atCall, r, accepted, rfl, deltas⟩ := escrow_at ok
+  refine ⟨r, accepted, rfl, deltas, fun tag => ?_, fun tag => ?_, fun tag => ?_⟩
+  · rw [tag] at atCall
+    exact Escrow.settle_at accepted tag x atCall
+  · rw [tag] at atCall
+    exact Escrow.roll_at accepted tag x atCall
+  · rw [tag] at atCall
+    exact Escrow.expire_at accepted tag x atCall
 
 /-- What a cell holds: the units in escrow, of its asset. -/
 def escrowHeld (s : Escrow.St) (a : AssetId) : Int := if s.asset = a then Escrow.escrowed s else 0

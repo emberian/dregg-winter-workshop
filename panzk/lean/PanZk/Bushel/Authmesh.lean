@@ -850,6 +850,15 @@ def SameAuthority (c c' : AuthCtx) : Prop :=
   c.caller = c'.caller ∧ c.grant = c'.grant ∧ c.target = c'.target ∧
     c.amplifier = c'.amplifier ∧ c.discharges = c'.discharges ∧ c.callDigest = c'.callDigest
 
+/-- Compare the authority of live contexts without requiring identical eras. -/
+def sameAuthorityB (c c' : AuthCtx) : Bool :=
+  decide (c.caller = c'.caller ∧ c.grant = c'.grant ∧ c.target = c'.target ∧
+    c.amplifier = c'.amplifier ∧ c.discharges = c'.discharges ∧ c.callDigest = c'.callDigest)
+
+theorem sameAuthorityB_iff (c c' : AuthCtx) :
+    c.sameAuthorityB c' = true ↔ c.SameAuthority c' := by
+  simp only [sameAuthorityB, decide_eq_true_eq, SameAuthority]
+
 theorem SameAuthority.actsFor {c c' : AuthCtx} (h : c.SameAuthority c') (bit : Nat) :
     c.actsFor bit = c'.actsFor bit := by
   cases c

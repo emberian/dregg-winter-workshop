@@ -1013,8 +1013,27 @@ theorem wellFormed_pos {ks : Keyset} (h : ks.wellFormed = true) : 1 ≤ ks.k ∧
   simp only [Keyset.wellFormed, decide_eq_true_eq] at h
   exact ⟨h.1, h.2.2.1⟩
 
+/-- Rotation validates the replacement and clears all staged requests.
+Even the pre-rotation slots need no well-formedness hypothesis. -/
+theorem keys_after_rotate {C : Ctx} {s t : Sys} {ks : Keyset} {p : Policy} {ap : Approval}
+    (ok : step C s (.rotate ks p ap) = some t) : KeysWF t := by
+  have h := effect_of_step ok
+  simp only [effect] at h
+  split at h
+  · cases h
+  · rename_i valid
+    have good : ks.wellFormed = true := by simpa using valid
+    split at h
+    · cases h
+      exact ⟨good, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
+    · split at h
+      · cases h
+        exact ⟨good, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
+      · cases h
+
 theorem step_keysWF {C : Ctx} {s s' : Sys} {c : Call} (h : step C s c = some s')
     (hw : KeysWF s) : KeysWF s' := by
+  have ran := h
   have h := effect_of_step h
   cases c with
   | exec ixs ap =>
@@ -1037,18 +1056,7 @@ theorem step_keysWF {C : Ctx} {s s' : Sys} {c : Call} (h : step C s c = some s')
     split at h
     · cases h; exact hw
     · cases h
-  | rotate ks p ap =>
-    simp only [effect] at h
-    split at h
-    · cases h
-    · rename_i hk
-      split at h
-      · cases h
-        exact ⟨by simpa using hk, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
-      · split at h
-        · cases h
-          exact ⟨by simpa using hk, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
-        · cases h
+  | rotate ks p ap => exact keys_after_rotate ran
   | cancelRecovery ap => simp only [effect, Option.some.injEq] at h; cases h; exact ⟨hw.1, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
   | rollWindow =>
     simp only [effect] at h
@@ -1073,6 +1081,19 @@ theorem step_keysWF {C : Ctx} {s s' : Sys} {c : Call} (h : step C s c = some s')
       · cases h; exact ⟨hw.2 _ r hp, fun i r hr => by rw [standing_clear] at hr; cases hr⟩
       · cases h
     · cases h
+
+theorem Runs.keys {C : Ctx} {s t : Sys} (run : Runs C s t) (hw : KeysWF s) : KeysWF t := by
+  induction run with
+  | refl => exact hw
+  | call c h _ ih => exact ih (step_keysWF h hw)
+  | env e h _ ih =>
+    apply ih
+    cases e <;> simp only [envStep] at h
+    · split at h
+      · cases h; exact hw
+      · cases h
+    · cases h; exact hw
+    · cases h; exact hw
 
 /-- **No freeze authority outside the devices.** A step that changes whether the wallet is
 frozen, or its freeze epoch, is a call signed by at least one device of the current keyset
@@ -1626,5 +1647,16 @@ theorem recovery_unsticks_lost_devices : recoverAndSpend.map (·.outflow) = some
   tooth_undecoded_approve_drains_past_cap tooth_freeze_without_epoch_keeps_voucher
   tooth_guardians_spend_before_event_without_gate tooth_lost_devices_deadlock_without_recovery
   recovery_unsticks_lost_devices
+
+/-- From an accepted rotation through arbitrary interleavings, including
+recovery postings and completions, changing the freeze state needs a device. -/
+theorem freeze_authority_after_rotate {C : Ctx} {before installed s t : Sys}
+    {ks : Keyset} {p : Policy} {ap : Approval} {c : Call}
+    (install : step C before (.rotate ks p ap) = some installed)
+    (run : Runs C installed s) (ok : step C s c = some t)
+    (changed : t.w.frozen ≠ s.w.frozen ∨ t.w.freezeEpoch ≠ s.w.freezeEpoch) :
+    ∃ m need approval, c.auth C s.w = some (m, need, approval) ∧ 1 ≤ need ∧
+      quorum C.sv s.w.keyset (encodeAuth m) need approval = true :=
+  no_coordinator_freeze_authority (run.keys (keys_after_rotate install)) ok changed
 
 end PanZk.Bushel.PqSmartWallet

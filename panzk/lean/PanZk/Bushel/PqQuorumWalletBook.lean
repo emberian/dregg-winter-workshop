@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredBook.WindOut
+
+import PanZk.Zkvm.SolanaSquaredBook.Queries
 import PanZk.Bushel.GuardedWallet
 
 /-!
@@ -343,6 +345,23 @@ def outLeg (H : Comp) (vault : Dg) (k : Key) (X to c c' : Dg) (d0 : Word) (w : V
 def OutIn (H : Comp) (Q : Asked) (vault : Dg) (k : Key) (X to c c' : Dg) (d0 : Word) (w : VkAccount) (i : Nat) (slot : Word) : Prop :=
   ChainIn H Q Dg.zero (legOf (exitTx H vault (nar k) to) (nar k) c' d0 0#64 0#64 c X vault (w64 w.nonce + w64 i) slot)
 
+/-- Collect the actual compression inputs for the two chains in an exit.
+Keep the other L1 queries (wallet, vault, etc.) in the same transcript. -/
+def recordExit (H : Comp) (vault : Dg) (k : Key) (X to c c' : Dg) (d0 : Word)
+    (w : VkAccount) (i : Nat) (slot : Word) (rest : Queries) : Asked :=
+  let tx := chainInputs H Dg.zero [vault, nar k, to, ⟨12#64, 0#64, 0#64, 0#64⟩]
+  let leg := chainInputs H Dg.zero
+    (legOf (exitTx H vault (nar k) to) (nar k) c' d0 0#64 0#64 c X vault (w64 w.nonce + w64 i) slot)
+  fun a b => (a,b) ∈ tx ++ leg ++ rest
+
+theorem outIn_recorded (H : Comp) (vault : Dg) (k : Key) (X to c c' : Dg) (d0 : Word)
+    (w : VkAccount) (i : Nat) (slot : Word) (rest : Queries) :
+    ChainIn H (recordExit H vault k X to c c' d0 w i slot rest) Dg.zero
+      [vault, nar k, to, ⟨12#64, 0#64, 0#64, 0#64⟩] ∧
+    OutIn H (recordExit H vault k X to c c' d0 w i slot rest) vault k X to c c' d0 w i slot :=
+  ⟨Covers.chain fun _ _ mem => List.mem_append_left _ (List.mem_append_left _ mem),
+   Covers.chain fun _ _ mem => List.mem_append_left _ (List.mem_append_right _ mem)⟩
+
 theorem out_shows {k : Key} {w : VkAccount} {to c c' : Dg} {d0 slot : Word} {i : Nat} (asked : OutIn H Q vault k X to c c' d0 w i slot)
     (steps : Steps H Q C slot.toNat (signedBytes (outLeg H vault k X to c c' d0 w i slot)) (moving (deltasOf d0 0#64 0#64)) c c') :
     Shows H Q C (outLeg H vault k X to c c' d0 w i slot) :=
@@ -446,6 +465,21 @@ theorem no_quorum_no_exit (nb : ¬ Clashes H Q) (book : BookSound H Q C N X) {k 
     (others : ∀ j dev sig, j ∉ held → s.keyset.devices[j]? = some dev → C.sv dev (signedBytes (outLeg H vault k X to before com d0 w i slot)) sig = false) :
     N.proves X (outLeg H vault k X to before com d0 w i slot) = false :=
   (mldsa_wallet_no_quorum_pays_nothing nb book asked stands held few others).1 (lamports_move pays)
+
+/-- Apply the refusal theorem to the transcript of this particular exit.
+The soundness and no-clash assumptions cover the full, extended transcript. -/
+theorem recorded_exit_refused {H : Comp} {vault : Dg} {k : Key} {w : VkAccount}
+    {X to com before : Dg} {d0 slot : Word} {i : Nat} (rest : Queries)
+    (nb : ¬ Clashes H (recordExit H vault k X to before com d0 w i slot rest))
+    (book : BookSound H (recordExit H vault k X to before com d0 w i slot rest) C N X)
+    {P : Policy} {s : State}
+    (stands : Stands H (recordExit H vault k X to before com d0 w i slot rest) P s before)
+    (pays : d0 ≠ 0#64) (held : List Nat) (few : held.length < s.keyset.k)
+    (others : ∀ j dev sig, j ∉ held → s.keyset.devices[j]? = some dev →
+      C.sv dev (signedBytes (outLeg H vault k X to before com d0 w i slot)) sig = false) :
+    N.proves X (outLeg H vault k X to before com d0 w i slot) = false :=
+  no_quorum_no_exit nb book (outIn_recorded H vault k X to before com d0 w i slot rest).2
+    stands pays held few others
 
 /-- **A frozen wallet pays nobody**, whoever signs. -/
 theorem frozen_pays_nothing (nb : ¬ Clashes H Q) (book : BookSound H Q C N X) {tx key com : Dg} {d0 a d1 : Word} {before inst : Dg} {nonce slot : Word}

@@ -100,6 +100,18 @@ theorem Sound.mono {a b : List (List W)} (sub : ∀ x ∈ a, x ∈ b) {s : St} (
   · exact .inl ⟨none, own, m.mono sub⟩
   · exact .inr (d.mono sub)
 
+/-- A successful derive on a vacant cell publishes the identity of its actual
+deriver and the name of the new cell. The rest of the log is arbitrary. -/
+theorem published_derive {ps : List (List W)} {c : Call} {s : St} {r : Result}
+    (header : List W) (ran : step c s = some r) (ok : r.why = 0)
+    (vacant : s.seq = 0) (tag : c.tag = 1) :
+    DerivedIn (turnWords c header r :: ps) r.st := by
+  obtain ⟨_, _, name, _, origin⟩ := accepted_born ⟨ran, ok⟩ vacant
+  rcases origin with ⟨mint, _⟩ | ⟨_, caller⟩
+  · rw [tag] at mint
+    contradiction
+  · exact ⟨c, header, r, List.mem_cons_self, ok, tag, caller.symm, name.symm⟩
+
 /-- A step keeps `Sound`, of the turns with its own added. -/
 theorem sound_step {ps : List (List W)} {c : Call} {s : St} {r : Result} (header : List W)
     (inv : Sound ps s) (h : step c s = some r) : Sound (turnWords c header r :: ps) r.st := by
@@ -107,13 +119,12 @@ theorem sound_step {ps : List (List W)} {c : Call} {s : St} {r : Result} (header
   by_cases opened : s.seq = 0
   · by_cases code : r.why = 0
     · obtain ⟨unvouched, zero, name, fits, origin⟩ := accepted_born ⟨h, code⟩ opened
-      rcases origin with ⟨tag, none, own, caller⟩ | ⟨tag, caller⟩
+      rcases origin with ⟨tag, none, own, caller⟩ | ⟨tag, _⟩
       · have m : MintedIn (turnWords c header r :: ps) r.st :=
           ⟨c, header, r, List.mem_cons_self, code, tag, caller.symm, name.symm⟩
         exact fun _ => ⟨.inl ⟨none, own, m⟩, fun _ => .mint m none own,
           by rw [zero]; exact Nat.zero_le _, fits⟩
-      · have d : DerivedIn (turnWords c header r :: ps) r.st :=
-          ⟨c, header, r, List.mem_cons_self, code, tag, caller.symm, name.symm⟩
+      · have d := published_derive (ps := ps) header h code opened tag
         refine fun _ => ⟨.inr d, fun ent => ?_, by rw [zero]; exact Nat.zero_le _, fits⟩
         rcases ent with none | v
         · have : c.tag = 1 := tag
