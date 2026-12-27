@@ -24,3 +24,6 @@ fault-injection = []
 # Measurement-only stubs for dealer-free Amdahl gate studies (env BONSAI3P_STUBS).
 # Insecure; never enabled by default.
 measure_stubs = []
+
+[lints]
+workspace = true
