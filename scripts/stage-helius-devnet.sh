@@ -931,6 +931,17 @@ PY
 
   if [[ "$EXECUTE" -eq 1 ]]; then
     [[ -x "$BIN" ]] || die "solana-squared binary not executable: $BIN"
+    # A prover that cannot use the card answers /ready and proves nothing, so the network stands at its first batch. One proof on it now, before there are keys.
+    if [[ "$USE_GPU" -eq 1 ]]; then
+      (
+        set -a
+        # shellcheck disable=SC1090
+        source "$env_stage"
+        set +a
+        # shellcheck disable=SC2086
+        $EXEC_WRAPPER "$BIN" prove-bench --room venues --gpu --runs 1
+      ) || die "this program makes no proof on a graphics card here. Build it with \`--features vulkan\`, or give --no-gpu"
+    fi
     (
       set -a
       # shellcheck disable=SC1090

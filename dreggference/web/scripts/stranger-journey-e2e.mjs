@@ -365,7 +365,7 @@ try {
       if (await failed.count()) throw new Error(await failed.innerText());
       assert.match(await page.locator("dialog main").innerText(), /others in the batch may work out your order/i);
       await approve.click();
-      settledResponse = await retryResponse();
+      settledResponse = await retryResponse(TIMEOUT_MS);
     }
     await checkClearing(settledResponse, nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
     await shot("05-flow-order-done");

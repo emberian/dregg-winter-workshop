@@ -497,7 +497,7 @@ try {
       await tradeNowBtn.click();
       await tradeNowBtn.waitFor({ state: "hidden" });
     })(), /others in the batch may work out your order/i);
-    settledResponse = await retryResponse();
+    settledResponse = await retryResponse(TIMEOUT_MS);
   }
 
   await checkClearing(settledResponse, nodeUrl, beforeSwap, net.flow.epochKey, TIMEOUT_MS, owner);
