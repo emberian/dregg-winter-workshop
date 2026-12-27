@@ -2024,7 +2024,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         .iter()
         .map(|(k, b)| {
             let slots = b.book.slots.iter().map(|s| json!({ "maker": s.maker, "ask": s.ask, "price": dec(s.price), "qty": dec(s.qty), "owed": dec(s.owed), "seq": dec(s.seq) }));
-            json!({ "proofMode": ProofMode::fission(env, state, k), "takersOnly": e.proved_market(k).is_some(), "l1Proved": env.proved, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
+            json!({ "proofMode": ProofMode::fission(env, state, k), "takersOnly": e.proved_market(k).is_some(), "batchStepLimit": e.proved_market(k).map(|_| proved::ORDERBOOK_STEPS), "l1Proved": env.proved, "address": at(k), "house": *k == e.book, "makers": b.key.makers.iter().map(|x| hex::encode(&x[..32])).collect::<Vec<_>>(), "slots": slots.collect::<Vec<_>>() })
         })
         .collect();
     let (next, gives) = (state.ledger.slot + 1, e.gives(&state.ledger).unwrap_or_default());
@@ -2043,7 +2043,7 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
         "slot": dec(state.ledger.slot), "asset": dec(e.asset), "house": hex::encode(e.house), "feeParts": dec(e.terms.fee.parts),
         "gives": { "lamports": dec(gives[0]), "tokens": dec(gives[1]), "to": m.funded.iter().map(|k| at(k)).collect::<Vec<_>>() },
         "clmm": {
-            "proofMode": ProofMode::fission(env, state, &e.clmm), "takersOnly": e.proof_shapes.is_some(),
+            "proofMode": ProofMode::fission(env, state, &e.clmm), "takersOnly": e.proof_shapes.is_some(), "batchStepLimit": e.proof_shapes.map(|_| proved::CLMM_STEPS),
             "l1Proved": env.proved,
             "address": at(&e.clmm), "reserves": pool(&m.clmm.pool.reserves), "sqrtPrice": m.clmm.pool.sqrt_price.to_string(), "liquidity": dec(m.clmm.pool.liquidity), "tick": m.clmm.pool.tick,
             "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
@@ -2170,14 +2170,16 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
     let unserved = "the venue does not serve this amount";
     match q {
         MarketQuote::Clmm { sell, amount } => {
-            let orders = [ask(*sell, amount)?.into()];
+            let request = ask(*sell, amount)?;
+            let steps = e.proof_shapes.map(|_| m.proof_steps(e, e.clmm, &[request])).transpose()?;
+            let orders = [request.into()];
             let (after, paid) = if e.proof_shapes.is_some() {
                 panzk_zkvm::solana_squared::fission_clmm::replay(&e.clmm_key, &m.clmm.pool, &orders)
             } else {
                 m.clmm.replay(&e.clmm_key, &orders).map(|(pool, paid)| (pool.pool, paid))
             }.ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
-            Ok(json!({ "pays": dec(paid), "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.pool.tick) }))
+            Ok(json!({ "pays": dec(paid), "proofSteps": steps, "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.pool.tick) }))
         }
         MarketQuote::Range { .. } | MarketQuote::OwnBook { .. } if e.proof_shapes.is_some() =>
             Err("only taker orders can settle under this proof".into()),
@@ -2187,11 +2189,14 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             Ok(json!({ "address": hex::encode(address_of(&at)) }))
         }
         MarketQuote::Book { address, sell, amount } => {
-            let b = m.books.get(&key_of(&decode_hex_exact("a book", address)?)).ok_or("no such book")?;
-            let (after, paid) = fission_lob::replay_asks(&b.key, &b.book, &[ask(*sell, amount)?]).ok_or(unserved)?;
+            let at = key_of(&decode_hex_exact("a book", address)?);
+            let b = m.books.get(&at).ok_or("no such book")?;
+            let request = ask(*sell, amount)?;
+            let steps = e.proof_shapes.map(|_| m.proof_steps(e, at, &[request])).transpose()?;
+            let (after, paid) = fission_lob::replay_asks(&b.key, &b.book, &[request]).ok_or(unserved)?;
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
             let met = (0..SLOTS).filter(|i| after.slots[*i] != b.book.slots[*i]).count();
-            Ok(json!({ "pays": dec(paid), "crosses": met }))
+            Ok(json!({ "pays": dec(paid), "proofSteps": steps, "crosses": met }))
         }
         MarketQuote::Claims { address, at } => claims::pays(m, address, at),
         MarketQuote::ClaimHall { address, basket, sell, limit, lots } => claims::fills(m, address, state.ledger.slot + 1, (basket, *sell, *limit, *lots)),

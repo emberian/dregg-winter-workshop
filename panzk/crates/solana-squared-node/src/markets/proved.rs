@@ -87,20 +87,7 @@ impl Work {
         // Check the entire walk, including earlier orders in this transaction,
         // before taking the owner's nonce or committing any opening.
         let (e, m) = self.venues_ref(env)?;
-        e.proved_market(&at).ok_or("no proved venue here")?;
-        let (exec, room) = if at == e.clmm {
-            let (_, exec) = fission_clmm::run(&e.clmm_key, &m.clmm.pool, &orders(asks)).map_err(why)?;
-            (exec, fission_child::clmm_room())
-        } else {
-            let b = m.books.get(&at).ok_or("no book opening")?;
-            let ops: Vec<_> = asks.iter().copied().map(LobOp::from).collect();
-            let (_, exec) = fission_lob::run(&b.key, &b.book, &ops).map_err(why)?;
-            (exec, fission_child::orderbook_room())
-        };
-        if !panzk_zkvm::sem_vm::SemTileCounts::of(&exec).fits(&room) {
-            return Err(crate::book::NO_ROOM.into());
-        }
-        Ok(())
+        m.proof_steps(e, at, asks).map(drop)
     }
 
     /// Called under Work::try_append so a failed owner leg or a full batch
@@ -149,5 +136,34 @@ impl Work {
             b.book = o.after;
             Ok(Fill { commitment: b.book.commitment(), moves: moves(o.gained, e.asset), paid, proof })
         }
+    }
+}
+
+pub(super) use fission_child::{CLMM_STEPS, ORDERBOOK_STEPS};
+
+impl Markets {
+    /// The quote and admission use the same verifier dimensions. A walk can
+    /// exceed them even with one order, after the pool price reaches one end.
+    pub(super) fn proof_steps(&self, e: &MarketsEnv, at: Root, asks: &[Ask]) -> Result<usize, String> {
+        e.proved_market(&at).ok_or("no proved venue here")?;
+        let walk = |prefix: &[Ask]| -> Result<Option<usize>, String> {
+            let (steps, exec, room) = if at == e.clmm {
+                let (o, exec) = fission_clmm::run(&e.clmm_key, &self.clmm.pool, &orders(prefix)).map_err(why)?;
+                (o.steps, exec, fission_child::clmm_room())
+            } else {
+                let b = self.books.get(&at).ok_or("no book opening")?;
+                let ops: Vec<_> = prefix.iter().copied().map(LobOp::from).collect();
+                let (o, exec) = fission_lob::run(&b.key, &b.book, &ops).map_err(why)?;
+                (o.steps, exec, fission_child::orderbook_room())
+            };
+            Ok(panzk_zkvm::sem_vm::SemTileCounts::of(&exec).fits(&room).then_some(steps))
+        };
+        if let Some(steps) = walk(asks)? {
+            return Ok(steps);
+        }
+        if asks.len() > 1 && walk(&asks[asks.len() - 1..])?.is_some() {
+            return Err(crate::book::NO_ROOM.into());
+        }
+        Err("this order exceeds one venue proof at the current price. Send a smaller order".into())
     }
 }

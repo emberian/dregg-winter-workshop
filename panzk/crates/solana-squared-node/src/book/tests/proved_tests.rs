@@ -366,6 +366,43 @@ fn preflight_counts_all_the_ticks_and_slots_in_a_transaction() {
 }
 
 #[test]
+fn venue_quotes_and_admission_distinguish_an_oversized_walk_from_a_full_proof() {
+    use panzk_zkvm::solana_squared::{fission_child, fission_clmm::Tick};
+    use markets::MarketQuote;
+
+    let mut s = Street::new();
+    let t = &mut s.t;
+    // With no input fee each interval costs exactly 2^20 / 16 lamports.
+    // Give the pool enough intervals to exceed a single proof.
+    let e = t.sequencer.markets.as_mut().unwrap();
+    e.clmm_key.terms.fee.parts = 0;
+    let (at, book) = (e.clmm, e.book);
+    let pool = &mut t.state.markets.as_mut().unwrap().clmm.pool;
+    pool.tick = 0;
+    pool.liquidity = 1 << 20;
+    pool.sqrt_price = 1 << 64;
+    pool.ticks = (0..12u128).map(|i| Tick { sqrt_price: (16 + i) << 60, net: 0 }).collect();
+    let limit = fission_child::CLMM_STEPS;
+    let page = markets::view(&t.sequencer, &t.state);
+    assert_eq!(page["clmm"]["batchStepLimit"], limit);
+    assert_eq!(page["books"][0]["batchStepLimit"], fission_child::ORDERBOOK_STEPS);
+    let quote = |q| markets::quote(&t.sequencer, &t.state, &q);
+    let b = quote(MarketQuote::Book { address: hex::encode(address_of(&book)), sell: false, amount: SOL.to_string() }).unwrap();
+    assert!(b["proofSteps"].as_u64().unwrap() > 0);
+    let ask = |n: usize| Ask { sell: false, amount: (n as u64) << 16, least: 1 };
+    let clmm = |n| quote(MarketQuote::Clmm { sell: false, amount: ask(n).amount.to_string() });
+    assert_eq!(clmm(limit).unwrap()["proofSteps"], limit);
+    let too_large = clmm(limit + 1).unwrap_err();
+    assert!(too_large.contains("smaller order"));
+    let d = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+    let check = |asks: &[Ask]| d.w.can_fill(&t.sequencer, at, asks);
+    assert_eq!(check(&[ask(limit + 1)]).unwrap_err(), too_large);
+    check(&[ask(limit)]).unwrap();
+    check(&[ask(1)]).unwrap();
+    assert_eq!(check(&[ask(limit), ask(1)]).unwrap_err(), NO_ROOM);
+}
+
+#[test]
 fn fixed_venues_consume_each_order_once_and_roll_back_the_whole_trade() {
     let mut s = Street::new();
     let e = s.t.member.markets.as_ref().unwrap();
