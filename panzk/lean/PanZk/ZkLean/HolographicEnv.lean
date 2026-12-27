@@ -425,6 +425,15 @@ theorem blockLogChecks_examples :
       blockLogChecks (fun _ => zeroHash256) (fun _ => some x) [x] = false ∧
       blockLogChecks (fun _ => (domExprNode, 1#64, 0#64, 0#64)) (fun _ => some x) [x] = true := by decide
 
+/-- `entriesOk` accepts `.nat` entries for environments with canonical `Nat.add`/`Nat.mul` as well
+as `Nat`-only environments using undeclared sentinel IDs, and refuses swapped or bogus operators. -/
+theorem entriesOk_nat_examples :
+    entriesOk NatOpSound.Examples.standardNatRecEnv [.nat 1 2 3 5 6] = true ∧
+      entriesOk NatOpSound.Examples.natOnlyEnv [.nat 1 2 3 0xFFFF_FFF1 0xFFFF_FFF2] = true ∧
+      entriesOk NatOpSound.Examples.standardNatRecEnv [.nat 1 2 3 6 5] = false ∧
+      entriesOk NatOpSound.Examples.standardNatRecEnv [.nat 1 2 3 7 6] = false := by
+  decide +kernel
+
 end PanZk.ZkLean.HolographicEnv
 
 #assert_std_axioms
@@ -437,3 +446,4 @@ end PanZk.ZkLean.HolographicEnv
   PanZk.ZkLean.HolographicEnv.blockLogChecks_sound
   PanZk.ZkLean.HolographicEnv.receiver_of_checked_log
   PanZk.ZkLean.HolographicEnv.blockLogChecks_examples
+  PanZk.ZkLean.HolographicEnv.entriesOk_nat_examples

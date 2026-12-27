@@ -398,12 +398,12 @@ theorem natRow_ok (F : RunFacts H Q env entries mem b) (hNat : NatOk env mem b) 
     (Spec := fun adv b ret => readHash4 mem ret = natFact mem adv ∧ NatRow (Ran H Q mem) mem adv b)
     (zlCheckNatMulSrc_row mem _ _) h
   rw [hret] at hc ⊢
-  refine ⟨hrow.cls, .ofConv hrow.cls ?_⟩
+  refine ⟨hrow.cls, .ofConv hrow.cls fun hctx => ?_⟩
   obtain ⟨p, ⟨f1, f2, hp⟩, hty, hg, ha, hC⟩ := hrow.typed
-  have ht := (hc.facts _ rfl rfl rfl hp).typing hty
+  have ht := (hc.facts _ rfl rfl rfl hp).typing hty (by rw [← hg]; exact hctx)
   dsimp only at ht
   rw [← hg, ← ha, ← hC] at ht
-  obtain ⟨_, hadd, hmul⟩ := hNat hrow.named
+  obtain ⟨hids, hadd, hmul⟩ := hNat hrow.named
   obtain ⟨eL, e1, eF, eU, eA, eB, eR, oL, tL, o1, t1, oF, tF, oU, tU, oA, tA, oB, tB, oR, tR, hop⟩ := hrow.shape
   have ent : ∀ {i p : BitVec 64}, i.toNat < 2 ^ 32 → OpenAt (Ran H Q mem) b i p →
       ExprEntryDenotes H Q (entryAt mem b) (exprOf entries mem b) mem i.toNat p := by
@@ -411,6 +411,13 @@ theorem natRow_ok (F : RunFacts H Q env entries mem b) (hNat : NatOk env mem b) 
     obtain ⟨hlt, hp⟩ := (ran_openEntry ho).2.1 (hi32_of_lt hi)
     rw [lo32_of_lt hi] at hlt hp
     exact exprEntry_ok F hlt hp
+  obtain ⟨eC, eCU, oC, tC, dCId, oCU, tCU⟩ := hrow.natTy
+  obtain ⟨usC, husC, dC⟩ := (ent (hi32_bound _) oC).const tC
+  have hnilC : usC = [] := by
+    obtain ⟨hlt, hpU⟩ := openLvl (ran_openEntry oCU) (hi32_bound _)
+    have := (lvlEntry_ok F hlt hpU).nil tCU
+    rw [this] at husC; cases husC; rfl
+  subst hnilC
   have dL := (ent (lo32_bound _) oL).app tL
   have d1 := (ent (lo32_bound _) o1).app t1
   obtain ⟨us, hus, dF⟩ := (ent (lo32_bound _) oF).const tF
@@ -422,15 +429,15 @@ theorem natRow_ok (F : RunFacts H Q env entries mem b) (hNat : NatOk env mem b) 
     have := (lvlEntry_ok F hlt hpU).nil tU
     rw [this] at hus; cases hus; rfl
   subst hnil
-  rw [dL, d1, dF, dA, dB] at ht ⊢
+  rw [dL, d1, dF, dA, dB, dC, dCId] at ht ⊢
   rw [dR]
   rcases hop with ⟨hid, hv⟩ | ⟨hid, hv⟩
   · rw [hid] at ht ⊢
     rw [show (entD1 (readHash4 mem eR)).toNat = _ from hv]
-    exact hadd _ _ _ _ ht
+    exact hadd _ _ _ _ _ _ hids hctx ht
   · rw [hid] at ht ⊢
     rw [show (entD1 (readHash4 mem eR)).toNat = _ from hv]
-    exact hmul _ _ _ _ ht
+    exact hmul _ _ _ _ _ _ hids hctx ht
 
 /-- A row of the rank of `r` may cite `p`: `R_13` returned `p` to a caller of that rank. -/
 def Cites (H : Sponge64) (Q : Block64 → Prop) (mem : Heap) (b : BitVec 64) (r p : Hash256) : Prop :=
@@ -531,7 +538,7 @@ theorem facts_ranked (imp : Imports H Q mem b Δ) (F : RunFacts H Q env entries 
       rw [lo32_of_lt (lo32_bound _)] at ia pa
       have eaEq := (exprEntry_ok F ia pa).fvar isFVar
       obtain ⟨_, _, _, db⟩ := F.expr (hi32_bound _) openB
-      refine mk cls (by decide) (by decide) (.ofTyping cls ?_)
+      refine mk cls (by decide) (by decide) (.ofTyping cls fun _ => ?_)
       rw [g, ctxAt_empty, List.nil_append, eaEq]
       change LowTyped _ Δ (.fvar (mem ea).2.toNat) _
       rw [var]

@@ -3281,6 +3281,76 @@ fn zolean_seal_r14_nat_mul_even_high_word_and_boundary_teeth() {
         run_r14(arena_hdr2)
     };
     assert_eq!(exec_hdr2, SemOutcome::Trap, "R_14 must trap on hdr >>> 1 != 0");
+
+    // Non-`Nat` equation type `cField = Prop` (even with `lhs_ty` matching `cField`) MUST trap in `R_14`:
+    let mut bad_ty_wit = nat_op_witness(op_hash, false, 3, 4, 7);
+    let bad_ty_hash = bad_ty_wit
+        .certify_exprs(&bad_ty_wit.certify_levels().unwrap())
+        .unwrap()[0]
+        .expr_hash;
+    // Forge an ambient typing `Nat.add 3 4 : Prop` via `DeclTyping` on a fresh `bad : Prop` + `Delta` (`bad := Nat.add 3 4`),
+    // then invoke `R_14` with `cField = Prop` (expr 0): `R_14` must refuse any type other than `Expr.const natId []`!
+    bad_ty_wit.exprs.push(constant(99)); // 11: bad
+    let ce_bad = bad_ty_wit
+        .certify_exprs(&bad_ty_wit.certify_levels().unwrap())
+        .unwrap();
+    let bad_env = HolographicEnv::build(vec![
+        ZoleanEnvEntry::NatConfig {
+            nat_id: NAT_ID,
+            zero_id: ZERO_ID,
+            succ_id: SUCC_ID,
+            add_id: ADD_ID,
+            mul_id: MUL_ID,
+        },
+        ZoleanEnvEntry::DeclTyping {
+            const_id: 99,
+            num_us: 0,
+            decl_kind: ZoleanDeclKind::Defn,
+            raw_hash: bad_ty_hash,
+        },
+        ZoleanEnvEntry::DeclDelta {
+            const_id: 99,
+            num_us: 0,
+            raw_hash: ce_bad[7].expr_hash,
+        },
+    ]);
+    let mut bad_facts = vec![ty_sort(0, 1, 0, 1)]; // F[0]: Prop : Type 0
+    bad_facts.extend(ty_const(1, 11, 0, ZoleanDeclKind::Defn, 1, bad_ty_hash)); // F[1..=2]: bad : Prop
+    bad_facts.push(ZoleanFactStep {
+        rank: 0,
+        cls: 7,
+        n3_or_cut: 0,
+        op_tag: 0,
+        g_ctx: EMPTY_CTX_SENTINEL,
+        c_field: 0,
+        a_expr: 11,
+        b_expr: 7,
+        f3_lo: 0,
+        f3_hi: 0,
+        force_cut: false,
+        rule: ZoleanFactRule::CiteEnv {
+            sub: 1,
+            decl_kind: ZoleanDeclKind::Defn,
+            env_idx: 2,
+            raw_hash: ce_bad[7].expr_hash,
+            poly_prem: None,
+        },
+    }); // F[3]: delta bad := Nat.add 3 4
+    bad_facts.push(row(0, 11, 7, 0, eq_rule(5, 3, Some(2)))); // F[4]: bad ≡ Nat.add 3 4 : Prop
+    bad_facts.push(row(1, 7, 0, 0, eq_rule(8, 4, None))); // F[5]: Nat.add 3 4 : Prop
+    bad_facts.push(kept(row(
+        0,
+        7,
+        5,
+        0,
+        ZoleanFactRule::NatArith { is_mul: false, lhs_ty: Some(5) },
+    ))); // F[6]: Nat.add 3 4 ≡ 7 : Prop (MUST TRAP!)
+    bad_ty_wit.facts = ranked(bad_facts);
+    assert_eq!(
+        bad_ty_wit.execute(&bad_env).err(),
+        Some(ZoleanError::ExecutionTrapped(SemOutcome::Trap)),
+        "R_14 must trap when cField is Prop instead of Expr.const natId []"
+    );
 }
 
 #[test]

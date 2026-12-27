@@ -33,6 +33,10 @@ structure NatRow (CallOk : SRec → Prop) (mem : Heap) (adv b : BitVec 64) : Pro
   cls : factCls (natFact mem adv) = 0#64
   typed : ∃ p, PremAt mem CallOk adv b (mem (adv + 4#64 ^^^ 1#64)).2 p ∧ TypesLeft (natFact mem adv) (readHash4 mem p)
   named : (mem (b + 11#64)).2 ≠ 0#64
+  natTy : ∃ eC eCU,
+    OpenAt CallOk b (factC (natFact mem adv)) eC ∧ entTag (readHash4 mem eC) = 3#64 ∧
+    entD1 (readHash4 mem eC) = (mem (mem (b + 11#64)).2).1 ∧
+    OpenLvlAt CallOk b (entD2 (readHash4 mem eC)) eCU ∧ recTag mem eCU = 5#64
   shape : ∃ eL e1 eF eU eA eB eR,
     OpenAt CallOk b (factA (natFact mem adv)) eL ∧ entTag (readHash4 mem eL) = 4#64 ∧
     OpenAt CallOk b (entK1 (readHash4 mem eL)) e1 ∧ entTag (readHash4 mem e1) = 4#64 ∧
@@ -57,29 +61,30 @@ theorem zlCheckNatMulSrc_row (mem : Heap) (sponge : SpongeRel) (CallOk : SRec �
   sop_prune_wires
   zl_words
   clear hok hlog
-  refine ⟨readHash4_of_alloc halloc142.1 halloc142.2, hn2, ⟨v35, ⟨_, _, hcall29⟩, hn3, hn4, hn5, hn6⟩, hn11,
-    ⟨v55, v67, v79, v93, v117, v122, v127, ⟨_, _, hcall50⟩, hn7, ⟨_, _, hcall60⟩, hn8, ⟨_, _, hcall70⟩, hn9,
-      ⟨_, _, hcall82⟩, hn10, ⟨_, _, hcall105⟩, hn13, ⟨_, _, hcall107⟩, hn14, ⟨_, _, hcall109⟩, hn15, ?_⟩⟩
-  have ha := (mem v117).2.isLt
-  have hb := (mem v122).2.isLt
+  refine ⟨readHash4_of_alloc halloc165.1 halloc165.2, hn2, ⟨v35, ⟨_, _, hcall29⟩, hn3, hn4, hn5, hn6⟩, hn11,
+    ⟨v119, v135, ⟨_, _, hcall106⟩, hn13, hn14, ⟨_, _, hcall121⟩, hn15⟩,
+    ⟨v55, v67, v79, v93, v142, v147, v152, ⟨_, _, hcall50⟩, hn7, ⟨_, _, hcall60⟩, hn8, ⟨_, _, hcall70⟩, hn9,
+      ⟨_, _, hcall82⟩, hn10, ⟨_, _, hcall128⟩, hn16, ⟨_, _, hcall130⟩, hn17, ⟨_, _, hcall132⟩, hn18, ?_⟩⟩
+  have ha := (mem v142).2.isLt
+  have hb := (mem v147).2.isLt
   by_cases hm : (mem adv).1.getLsbD 0 = true
   · refine Or.inr ?_
-    simp only [hm, ↓reduceIte, forall_const] at hn12 hn16 hn18
+    simp only [hm, ↓reduceIte, forall_const] at hn12 hn19 hn21
     refine ⟨hn12, ?_⟩
-    have hz := congrArg BitVec.toNat hn16
-    have hlt : (mem v117).2.toNat * (mem v122).2.toNat < 2 ^ 64 * 2 ^ 64 := Nat.mul_lt_mul'' ha hb
+    have hz := congrArg BitVec.toNat hn19
+    have hlt : (mem v142).2.toNat * (mem v147).2.toNat < 2 ^ 64 * 2 ^ 64 := Nat.mul_lt_mul'' ha hb
     rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.div_lt_of_lt_mul hlt)] at hz
-    have hsmall : (mem v117).2.toNat * (mem v122).2.toNat < 2 ^ 64 := by
+    have hsmall : (mem v142).2.toNat * (mem v147).2.toNat < 2 ^ 64 := by
       rcases Nat.div_eq_zero_iff.mp hz with h | h
       · exact absurd h (by decide)
       · exact h
-    rw [hn18, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hsmall]
+    rw [hn21, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hsmall]
   · refine Or.inl ?_
     have hf : (mem adv).1.getLsbD 0 = false := by simpa using hm
-    simp only [hf, Bool.false_eq_true, ↓reduceIte, forall_const] at hn12 hn17 hn18
+    simp only [hf, Bool.false_eq_true, ↓reduceIte, forall_const] at hn12 hn20 hn21
     refine ⟨hn12, ?_⟩
-    rw [hn18]
-    rw [BitVec.toNat_add] at hn17 ⊢
+    rw [hn21]
+    rw [BitVec.toNat_add] at hn20 ⊢
     omega
 
 end PanZk.ZkLean.SemVmBookSound

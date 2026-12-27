@@ -1,4 +1,5 @@
 import PanZk.ZkLean.KernelLow
+import PanZk.ZkLean.NatOpSound
 import PanZk.ZkLean.ZkLeanExprTable
 import PanZk.ZkLean.ZkLeanRegionsMerkle
 
@@ -29,6 +30,7 @@ open PanZk.Zkvm.SemVmRegionsEmit.SemReg
 open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemBookWP
 open PanZk.ZkLean
+open PanZk.ZkLean.NatOpSound
 open PanZk.ZkLean.SemVmBook
 
 set_option autoImplicit false
@@ -237,13 +239,12 @@ def EnvEntry.hash (H : Sponge64) (en : EnvEntry) : Hash256 :=
   | some x => H x
   | none => zeroHash256
 
-/-- The constant `op` computes `f` on literals: an application of it to two literals that has a type is
-equal, at that type, to the literal of the result. The calculus has no rule for literal arithmetic, so
-the book's `Nat.add` and `Nat.mul` rows rest on this property of the two definitions in `env`. -/
-def NatOpOk (env : Env) (op : Nat) (f : Nat → Nat → Nat) : Prop :=
-  ∀ (Γ : LCtx) (x y : Nat) (A : Expr),
-    LowTyped ⟨env, []⟩ Γ (.app (.app (.const op []) (.lit (.natVal x))) (.lit (.natVal y))) A →
-      LowEq ⟨env, []⟩ Γ (.app (.app (.const op []) (.lit (.natVal x))) (.lit (.natVal y))) (.lit (.natVal (f x y))) A
+/-- The constant `op` computes `f` on literals at type `Nat`: an application of it to two literals
+that has type `Nat` in a well-formed context is equal, at `Nat`, to the literal of the result. The
+calculus has no rule for literal arithmetic, so the book's `Nat.add` and `Nat.mul` rows rest on
+this property of the two definitions in `env`. -/
+abbrev NatOpOk (env : Env) (op : Nat) (f : Nat → Nat → Nat) : Prop :=
+  PanZk.ZkLean.NatOpSound.NatOpOk env op f
 
 /-- What the entry says is true of `env`, and `P` holds of the blocks hashed under its leaf. -/
 def EnvEntry.Holds (H : Sponge64) (P : Block64 → Prop) (env : Env) : EnvEntry → Prop
@@ -512,8 +513,10 @@ instance (lps : List Nat) (e : Expr) : (bd : EnvBody) → Decidable (bd.Fits lps
   | .raw n h => inferInstanceAs (Decidable ((EnvBody.raw n h).arity = lps.length ∧ (EnvBody.raw n h).arity < 256 ∧
       exprBounded64 e))
 
-/-- The receiver's check of an entry against its own `env`. It refuses a `Nat` entry: that its two operations compute on
-literals (`NatOpOk`) is a statement about typing derivations, and takes a proof. -/
+/-- The receiver's check of an entry against its own `env`. For a `Nat` entry,
+`checkStandardNatEntry` verifies `env.natIds` and checks clean low-sort step certificates for
+`Nat.add` and `Nat.mul` (or confirms that an omitted operator is absent from `env`), establishing
+`NatOpOk`. -/
 def EnvEntry.check (env : Env) : EnvEntry → Bool
   | .typing c kind ci bd => decide (c < 2 ^ 64 ∧ env.find? c = some ci ∧ bd.Fits ci.lparams ci.type ∧
       (kind &&& 0xFF#64 = 3#64 → isCtorConst env c = true))
@@ -524,13 +527,13 @@ def EnvEntry.check (env : Env) : EnvEntry → Bool
       ((w >>> 16) &&& 0xFFFF#64).toNat = ri.nparams + rule.nfields ∧
       ((w >>> 32) &&& 0xFFFF#64).toNat = ri.nparams + ri.nmotives + ri.nminors ∧
       (w >>> 48).toNat = ri.nparams)
-  | .nat .. => false
+  | .nat n z s a m => checkStandardNatEntry env n z s a m
   | .sub e _ => decide (exprBounded64 e ∧ e.bvarRange = 0 ∧ e.hasFVar = false ∧ ∀ l ∈ e.levels, Level.params l = [])
   | .pad => true
 
 theorem EnvEntry.says_of_check {env : Env} {en : EnvEntry} (h : en.check env = true) : en.Says env := by
   cases en with
-  | nat => cases h
+  | nat n z s a m => exact natOpOk_of_standardNatEntry h
   | pad => trivial
   | _ =>
     simp only [EnvEntry.check, decide_eq_true_eq] at h

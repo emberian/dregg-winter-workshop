@@ -251,7 +251,17 @@ private theorem discharge {env₀ : Env} {entries : List EnvEntry} (s : Shard)
   rw [goalPtr] at ok
   obtain ⟨rt,tree,treeEq⟩ := run.ports hz
   obtain ⟨Γ,imp,ctx,parents⟩ := inputs closed inj nz check prev tree treeEq ok same
-  obtain ⟨pf,A,ha,t⟩ := goal_under_ports imp facts natOk run
+  have hΓ : NatOpSound.CtxWell ⟨env, []⟩ Γ := by
+    have go : ∀ Δ : LCtx, (∀ d ∈ Δ, ∃ x T, d = .cdecl x T ∧ Proved env T) → NatOpSound.CtxWell ⟨env, []⟩ Δ := by
+      intro Δ
+      induction Δ with
+      | nil => intro _; exact .nil
+      | cons d Δ ih =>
+        intro hp
+        obtain ⟨x, T, rfl, pf, hpf⟩ := hp d List.mem_cons_self
+        exact .cdecl (ih fun e he => hp e (List.mem_cons_of_mem _ he)) (PortCut.weaken closed hpf Δ) (.inl rfl)
+    exact go Γ parents
+  obtain ⟨pf,A,ha,t⟩ := goal_under_ports imp hΓ facts natOk run
   have proof := PortCut.cut closed ctx parents (a := pf) (A := s.goal) (ha.inj inj gh ▸ t) (KernelData.sc_shut goal)
   refine ⟨proof,fun c hc => ?_⟩
   obtain ⟨p,hp,rfl⟩ := List.mem_map.mp hc

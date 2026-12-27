@@ -272,14 +272,24 @@ impl ProofCompiler {
         let mut cuts = 0usize;
 
         // 4A. Built-in `R_14: NatArith` reflection for `DefEq` (`cls == 0`) facts proving
-        // `Nat.add (LitNat a) (LitNat b) ≡ LitNat (a + b)` or `Nat.mul` when `nat_env_idx` is active!
+        // `Nat.add (LitNat a) (LitNat b) ≡ LitNat (a + b) : Nat` or `Nat.mul` when `nat_env_idx` is active!
         if let Some((_, nat_cfg)) = wit.nat_env_idx {
+            let nat_id = nat_cfg[0];
             let add_id = nat_cfg[3];
             let mul_id = nat_cfg[4];
             let typings = Typings::new(&wit.facts);
             for fi in 0..wit.facts.len() {
                 let f = &wit.facts[fi];
                 if f.cls != 0 || matches!(f.rule, ZoleanFactRule::NatArith { .. }) {
+                    continue;
+                }
+                let is_nat_ty = matches!(
+                    wit.exprs.get(f.c_field as usize),
+                    Some(ZoleanExprKind::Const { const_id, ulst, .. })
+                        if *const_id == nat_id
+                            && matches!(wit.levels.get(*ulst as usize), Some(ZoleanLevelKind::ListNil))
+                );
+                if !is_nat_ty {
                     continue;
                 }
                 if let Some((is_mul, ok)) =

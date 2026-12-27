@@ -142,16 +142,17 @@ theorem runFacts_of_root {d : Nat} {tree : MerkleTree H d} {count : BitVec 64} {
 /-- **An accepted root types its goal**: the expression whose hash is in the header is the type of a
 term over the authenticated imports. -/
 theorem goal_under_ports {hdr mode ret : BitVec 64} {Δ : LCtx}
-    (imp : Imports H Q mem (hdrBundle mem hdr) Δ) (F : RunFacts H Q env entries mem (hdrBundle mem hdr))
+    (imp : Imports H Q mem (hdrBundle mem hdr) Δ) (hΔ : NatOpSound.CtxWell ⟨env, []⟩ Δ)
+    (F : RunFacts H Q env entries mem (hdrBundle mem hdr))
     (hNat : NatOk env mem (hdrBundle mem hdr)) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret) :
     ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ Δ pf goal := by
   have hcuts := cuts_derived hR.cuts
   obtain ⟨p, e, hp, hcls, hg, he, hh⟩ := hR.goal
   obtain ⟨_, hd, h2, h6⟩ := premise_derived hR.small hcuts (by decide) hp
   have hden := denotes_of_premise imp (facts_sound imp F hR.small hNat hcuts _ hd) h2 h6
-  have ht := hden.typing hcls
   have hctx : ctxAt (exprOf entries mem (hdrBundle mem hdr)) mem (hdrBundle mem hdr) (factG (readHash4 mem p)).toNat = [] := by
     rw [hg]; exact ctxAt_empty _
+  have ht := hden.typing hcls (by rw [hctx, List.nil_append]; exact hΔ)
   rw [hctx] at ht
   obtain ⟨_, _, _, hd⟩ := F.expr (hi32_bound _) he
   exact ⟨_, _, hh ▸ hd.hash, ht⟩
@@ -161,7 +162,8 @@ theorem goal_of_root {hdr mode ret : BitVec 64} (F : RunFacts H Q env entries me
     (hNat : NatOk env mem (hdrBundle mem hdr)) (hR : RootSpec H Q (Ran H Q mem) mem hdr mode ret)
     (hClosed : nPort mem (hdrBundle mem hdr) = 0#64) :
     ∃ pf goal, HashOf H Q goal (readHash4 mem (hdr + 4#64)) ∧ LowTyped ⟨env, []⟩ [] pf goal :=
-  goal_under_ports ⟨by simp, fun _ _ _ _ leaf _ => (imported_false F.noZero (hR.noPorts hClosed) leaf).elim⟩ F hNat hR
+  goal_under_ports ⟨by simp, fun _ _ _ _ leaf _ => (imported_false F.noZero (hR.noPorts hClosed) leaf).elim⟩
+    .nil F hNat hR
 
 end Assembly
 

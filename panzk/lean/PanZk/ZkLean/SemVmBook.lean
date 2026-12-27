@@ -2451,9 +2451,9 @@ def zlCheckBindIotaSrc : SemSrc := SP.region 11 "check_bind_iota" 1 do
 
 /-- **`R_14: check_nat_mul`** (`cost = 2`): isolated 64-bit binary `Nat` literal `add`/`mul`
 evaluation region using `SP.mul` (`IntMulCo`), costing `0` bits whenever untaken (`n_14 == 0`).
-Authenticates the operator head `E[fIdx] == Expr.const (if isMul then mulId else addId) []`
-against `EnvRoot` (`entryKind = 3` at `natIdsPtr`). The equation holds at the type `cField` that the
-premise gives the left side. -/
+Authenticates the operator head `E[fIdx] == Expr.const (if isMul then mulId else addId) []` and
+the equation type `E[cField] == Expr.const natId []` against `EnvRoot` (`entryKind = 3` at
+`natIdsPtr`), together with the premise typing the left side at `E[cField]`. -/
 def zlCheckNatMulSrc : SemSrc := SP.region 14 "check_nat_mul" 2 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
@@ -2499,10 +2499,20 @@ def zlCheckNatMulSrc : SemSrc := SP.region 14 "check_nat_mul" 2 do
   let b11 ← SP.addK bundlePtr 11#64
   let (_, natIdsPtr) ← SP.consRead one b11
   requireMask (← SP.neZero natIdsPtr)
+  let (natId, _) ← SP.consRead one natIdsPtr
   let (_, addId) ← SP.consRead one (← SP.addK natIdsPtr 1#64)
   let (mulId, _) ← SP.consRead one (← SP.addK natIdsPtr 2#64)
   let expOpId ← SP.mux isMul mulId addId
   requireEq constIdF expOpId
+  -- Authenticate `E[cField] = Expr.const natId []`:
+  let eC ← SP.call one openEntId cField bundlePtr
+  let (mC, constIdC, _, auxC) ← SP.hashRead one eC
+  requireEq (← SP.and mC m8) (← SP.const 3#64)
+  requireEq constIdC natId
+  let (_, ulstC) ← split32 auxC
+  let lC ← SP.call one openEntId (← SP.or ulstC (← SP.const 0x100000000#64)) bundlePtr
+  let (lmC, _) ← SP.consRead one lC
+  requireEq (← SP.and lmC m8) (← SP.const 5#64)
   let eA ← SP.call one openEntId litAIdx bundlePtr
   let (mA, valA, _, _) ← SP.hashRead one eA
   let eB ← SP.call one openEntId litBIdx bundlePtr
