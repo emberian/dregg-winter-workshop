@@ -420,10 +420,8 @@ pub fn step_room() -> Result<SemTileCounts, StepError> {
 /// the vault when measuring the fixed shape without any venue orders.
 pub fn sizing_tape() -> Result<ProvingTape, String> {
     let mut t = base_room().full().map_err(|e| format!("{e:?}"))?.proving_tape();
-    if t.claims.len() > MAX_LEFT {
-        return Err("more external claims than fit the venue room".into());
-    }
-    walk(&mut t, &[])?;
+    let shown = vec![None; t.claims.len()];
+    attach(&mut t, &shown)?;
     Ok(t)
 }
 
@@ -465,6 +463,9 @@ pub fn attach(t: &mut ProvingTape, shown: &[Option<&Proof>]) -> Result<(), Strin
 }
 
 fn walk(t: &mut ProvingTape, shown: &[Option<&Proof>]) -> Result<(), String> {
+    if shown.len() != t.claims.len() {
+        return Err("venue witnesses do not fit the batch".into());
+    }
     let mut words = Vec::new();
     for (i, c) in t.claims.iter().enumerate() {
         let digest = c.digest(&t.inst).ok_or("claim without a digest")?;
@@ -731,5 +732,28 @@ mod tests {
             bad[at + 8] = CHECK + VENUES.len() as u64;
             assert!(run(bad).is_err());
         }
+    }
+
+    #[test]
+    fn attach_rejects_short_or_long_slot_lists_and_matches_none_placeholders() {
+        let t = dealer();
+        let (batch, _) = make_batch(t.clone());
+        let proof = Proof::Mosaic(Box::new(t));
+        let mut short = batch.proving_tape();
+        assert!(attach(&mut short, &[]).is_err());
+        let mut long = batch.proving_tape();
+        assert!(attach(&mut long, &[Some(&proof), None]).is_err());
+
+        let mut keep_held = batch.proving_tape();
+        let mut keep_none = batch.proving_tape();
+        let other = Proof::Signed { desc: crate::solana_squared::evidence::VkDesc::Signer([9; 32]), signature: [0; 64] };
+        attach(&mut keep_held, &[Some(&other)]).unwrap();
+        attach(&mut keep_none, &[None]).unwrap();
+        assert_eq!(keep_held.arena(), keep_none.arena());
+
+        let max: Vec<Option<&Proof>> = vec![None; MAX_LEFT];
+        assert!(fits(&max));
+        let over: Vec<Option<&Proof>> = vec![None; MAX_LEFT + 1];
+        assert!(!fits(&over));
     }
 }

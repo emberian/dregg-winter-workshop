@@ -33,6 +33,7 @@ pub mod custody;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -100,7 +101,7 @@ use panzk_zkvm::vk_refine::CircuitDesc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::again::Script;
+use crate::again::{After, Script};
 use crate::anchor::{UnifiedInputsChain, batch_seal};
 use crate::config::{GenesisPoolConfig, L1ExecutionKind, NetworkManifest, decode_hex_exact};
 use crate::doors::{self, Doors, DoorsEnv};
@@ -2773,6 +2774,9 @@ impl Work {
         }
         self.batch.transaction(t).map_err(why)?;
         self.proofs.extend(proofs);
+        if self.proofs.len() != self.batch.claims().len() {
+            return Err(format!("{} proof slots for {} claims", self.proofs.len(), self.batch.claims().len()));
+        }
         Ok(())
     }
 
@@ -5621,6 +5625,44 @@ impl Assembled {
         self.as_made(env, public, |env| all_shown(env, self.batch.claims(), &self.proofs, None))
     }
 
+    /// Whether a member, which makes none of the maker's own proofs, makes this batch of `public` again, and whoever follows makes the state after it from its script. Each compares what it
+    /// comes to with what is signed ([`After`], where every `every`th state is signed whole); so does this, and it costs what the batch does and not what the ledger holds.
+    pub fn replays(&self, env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], every: NonZeroU64) -> Result<(), String> {
+        let read = PublicPart::from_bytes(&public.to_bytes())?;
+        let drawn = std::mem::replace(&mut env.drawn, self.script.drawn);
+        let had = std::mem::replace(env.checks.get_mut(), Checks::Noted(vec![]));
+        let made = env.with_tables(&read, |env| run(env, pre, &read, blind, false, None, &Idle::default()));
+        let Checks::Noted(checks) = std::mem::replace(env.checks.get_mut(), had) else { unreachable!("they are noted") };
+        env.drawn = drawn;
+        let made = made.map_err(|e| format!("member replay failed: {e}"))?;
+        if made.flow_owed != self.flow_owed {
+            return Err("member replay disagreed on flow clearing".into());
+        }
+        if made.data != self.data {
+            return Err("member replay made different published data".into());
+        }
+        let header = made.header(pre, self.header.zoda)?;
+        if header != self.header {
+            return Err("member replay made a different header".into());
+        }
+        if checks != self.script.checks {
+            return Err("member replay recorded different proof checks".into());
+        }
+        let (public_bytes, _) = made.idle.script(&read, made.flow.as_ref())?;
+        let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: self.script.drawn, checks, epoch_openings: made.epoch_openings };
+        let next = after(env, pre, &read, made.state, &header, &script, made.flow.as_ref(), &made.idle);
+        let signed = After::of(&self.after, every).0;
+        if After::of(&next, every).0 != signed {
+            return Err("member replay made a different state".into());
+        }
+        let told = Script::from_bytes(&self.script.to_bytes()).ok_or("batch script does not round-trip")?;
+        let replayed = again(env, pre, &told, &self.header).map_err(|e| format!("script replay failed: {e}"))?;
+        if After::of(&replayed, every).0 != signed || replayed.ledger.commitment() != self.header.post_state {
+            return Err("script replay made a different state".into());
+        }
+        Ok(())
+    }
+
     /// Do `f`, which checks what this batch of `public` leaves to be shown, with what the node knew when the batch was made, whatever it made since.
     pub(crate) fn as_made<R>(&self, env: &mut Env, public: &PublicPart, f: impl FnOnce(&mut Env) -> R) -> R {
         let Some(known) = &self.known else { return env.with_tables(public, f) };
@@ -6113,11 +6155,29 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let accounts = accounts_beside(&tape, &state.svm, &gone)?;
     // The recovery readers locate names and account images from the end.
     // Keep those trailers last. Recursive jobs use the ordinary step tape.
-    let shown: Vec<_> = proofs.iter().map(Option::as_ref).collect();
-    if env.venues && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
-        mosaic::attach(&mut tape, &shown)?;
-    }
-    let proofs = proofs.into_iter().flatten().collect();
+    let proofs = if prove {
+        let proofs: Vec<Proof> = proofs
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| "missing proof for a claim".to_string())?;
+        if proofs.len() != tape.claims.len() {
+            return Err(format!("{} proofs for {} claims", proofs.len(), tape.claims.len()));
+        }
+        if env.venues && !proofs.iter().any(crate::core::is_taken_in) {
+            let shown: Vec<_> = proofs.iter().map(Some).collect();
+            mosaic::attach(&mut tape, &shown)?;
+        }
+        proofs
+    } else {
+        if proofs.len() != tape.claims.len() {
+            return Err(format!("{} proof slots for {} claims", proofs.len(), tape.claims.len()));
+        }
+        let shown: Vec<_> = proofs.iter().map(Option::as_ref).collect();
+        if env.venues && !shown.iter().flatten().any(|p| crate::core::is_taken_in(p)) {
+            mosaic::attach(&mut tape, &shown)?;
+        }
+        proofs.into_iter().flatten().collect()
+    };
     history.finish(&mut state);
     tape.far.extend(crate::da::recovery::beside(pre, &state)?);
     tape.far.extend(book.published());
@@ -6679,6 +6739,11 @@ mod tests {
             let b = b.expect("the first pass comes to every proof").unwrap();
             let a = assemble(&mut self.sequencer, &self.state, &public, blind, true).unwrap();
             assert_eq!(a.header, b.header);
+            if self.sequencer.venues {
+                let began = std::time::Instant::now();
+                a.replays(&mut self.sequencer, &self.state, &public, blind, NonZeroU64::MAX).unwrap();
+                println!("made again by both ways in {:?}", began.elapsed());
+            }
             // The member has the whole state after it, though it proved nothing, and so has whoever is told what the checks came to.
             let told = Script::from_bytes(&a.script.to_bytes()).unwrap();
             let c = again(&mut self.member, &self.state, &told, &a.header).unwrap();

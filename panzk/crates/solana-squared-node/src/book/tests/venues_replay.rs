@@ -78,14 +78,17 @@ fn private_orders_beside_venue_trades_are_made_again_and_settle() {
     let crosses = |a: &Assembled| a.proofs.iter().filter(|p| matches!(p, Proof::FissionedPool(_))).count();
     let trades = |a: &Assembled| a.proofs.iter().filter(|p| matches!(p, Proof::Mosaic(_))).count();
 
-    let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    // All that the vault has when it is opened, in the order in which it comes (`cli::bootstrap_l1`).
+    let mut begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
+    begins.extend(m.genesis_markets.as_ref().map(|g| g.deposits().unwrap()).into_iter().flatten());
+    begins.extend(m.genesis_agent.as_ref().map(|a| a.deposit()).transpose().unwrap());
     let a = t.batch(&begins, vec![], &[]);
     let mut settled = vec![proved(&m, &t.member, a)];
-    let mut who: Vec<Trader> = (0..8).map(Trader::new).collect();
+    let mut who: Vec<Trader> = (0..10).map(Trader::new).collect();
     let pays = who.iter_mut().map(|w| MempoolAction::ShieldedFaucet { payment_address_hex: hex::encode(w.payee().0) }).collect();
     let funds: Vec<_> = payers.iter().map(|p| (address_of(&home_of(&vk_of(&VkDesc::Signer(p.verifying_key().to_bytes())), None, &PLAIN, 0)), 80)).collect();
     let a = t.batch(&funds, pays, &[]);
-    assert_eq!(ok(&a), [true; 8], "{:?}", a.results);
+    assert_eq!(ok(&a), [true; 10], "{:?}", a.results);
     settled.push(proved(&m, &t.member, a));
 
     // Orders that clear with a remainder for the pool, one that its owner replaced, one that is refused, and a trade with a venue before and after them all.
@@ -116,6 +119,14 @@ fn private_orders_beside_venue_trades_are_made_again_and_settle() {
     let a = t.batch(&[], orders, &[]);
     assert_eq!((crosses(&a), trades(&a)), (0, 1), "{:?}", a.results);
     assert!(a.results.iter().all(Result::is_ok) && !a.results.iter().any(paid), "{:?}", a.results);
+    settled.push(proved(&m, &t.member, a));
+
+    // Two that have all they want of each other: the pool is not asked.
+    let until = t.state.tip.slot + 3;
+    let orders = vec![who[8].offer(&t, false, worth(FlowSide::Buy, 63), 63, until).0, who[9].offer(&t, true, worth(FlowSide::Sell, 63), 63, until).0];
+    let a = t.batch(&[], orders, &[]);
+    assert_eq!((crosses(&a), trades(&a)), (0, 0), "{:?}", a.results);
+    assert!(a.results.iter().all(paid), "{:?}", a.results);
     settled.push(proved(&m, &t.member, a));
 
     // And once more with a remainder, by itself, in the batch right after.

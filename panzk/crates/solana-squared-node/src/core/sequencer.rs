@@ -869,6 +869,9 @@ pub(super) struct Sequencer {
     /// What a test has spoil a batch.
     #[cfg(test)]
     spoils: Option<fn(&PublicPart) -> bool>,
+    /// What a test has spoil only member replay after `assemble(..., true)` and `provable` pass.
+    #[cfg(test)]
+    spoils_replay: Option<fn(&PublicPart) -> bool>,
     /// The batch that was made when it was proposed, by the digest of its public part.
     made: Option<(Digest, Assembled)>,
     /// When L1 last settled a batch, or there was last none to settle.
@@ -1138,6 +1141,8 @@ impl Sequencer {
             takes_in: None,
             #[cfg(test)]
             spoils: None,
+            #[cfg(test)]
+            spoils_replay: None,
             made: None,
             moved_ms: 0,
             bare: None,
@@ -2432,15 +2437,23 @@ impl Sequencer {
         c.l1.as_ref()?.slot_at(c.l1_slot)
     }
 
-    /// Make the batch of `public` with nothing sealed in it, and see that it can be proved.
+    /// Make the batch of `public` with nothing sealed in it, and see that it can be proved, and that the members make the same one.
     fn rehearse(&self, c: &mut Common, public: &PublicPart) -> Result<Assembled, String> {
         #[cfg(test)]
         if self.spoils.is_some_and(|spoils| spoils(public)) {
             return Err("it is spoiled".into());
         }
         c.know_draw(self.head.seq);
-        let a = assemble(&mut c.env, &self.head, public, &[], true)?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut a = assemble(&mut c.env, &self.head, public, &[], true)?;
         a.provable(&mut c.env, public)?;
+        #[cfg(test)]
+        if self.spoils_replay.is_some_and(|spoils| spoils(public))
+            && let Some(b) = a.data.first_mut()
+        {
+            *b ^= 1;
+        }
+        a.replays(&mut c.env, &self.head, public, &[], c.manifest.whole_every)?;
         Ok(a)
     }
 
@@ -3442,7 +3455,7 @@ impl Sequencer {
                     out.extend(was.map(|_| alert("flow_not_paid", format!("another producer said how the orders of batch {} are paid, and they are not by that", lane.seq))));
                     return Ok(out);
                 }
-                if let Err(why) = a.provable(&mut c.env, &public) {
+                if let Err(why) = a.provable(&mut c.env, &public).and_then(|()| a.replays(&mut c.env, &self.head, &public, &blind, c.manifest.whole_every)) {
                     let mut out = vec![alert("batch_unprovable", format!("batch {} is locked, and nobody can prove it: {why}", lane.seq))];
                     for w in self.flight.iter_mut().flat_map(|f| std::mem::take(&mut f.waiting)) {
                         out.extend(tell(w.req_id, Err(format!("batch {}, which has it, cannot be proved: {why}", lane.seq))));
@@ -5036,5 +5049,55 @@ mod tests {
         println!("{has} of 40 entries are in the draft, after {runs} runs");
         assert_eq!(Some(has), s.takes_in.map(|t| t.1));
         assert!((4..40).contains(&has) && runs <= 10, "{runs} runs for {has} entries");
+    }
+
+    /// A batch that passes the producer's own assembly and `provable` check but
+    /// fails member replay (`replays`) is never proposed: `take_apart` refuses
+    /// only the offending item and proposes the healthy items cleanly.
+    #[test]
+    fn producer_does_not_propose_a_batch_that_fails_member_replay() {
+        let built = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so");
+        let so = std::fs::read(std::env::var_os("SOLANA_SQUARED_SBF_SO").unwrap_or_else(|| built.into())).expect("solana_squared_sbf.so");
+        let dir = tempfile::tempdir().unwrap();
+        let options = KeygenOptions {
+            max_seqs: 4, max_rounds: 1, ticket_bits: 0, pool: false,
+            execution: crate::config::L1ExecutionKind::in_room(crate::cli::ROOM),
+            ..KeygenOptions::new(dir.path().join("net"))
+        };
+        let made = generate_cluster_configs(&options).unwrap();
+        let l1 = bootstrap_l1(&made.manifest, &so, &made.keys_dir).unwrap();
+        let cfg = RoleConfig { wal_dir: dir.path().join("wal"), ..RoleConfig::load(&made.sequencer).unwrap() };
+        let mut node = NodeCore::open(&cfg, &made.manifest).unwrap();
+        assert!(node.common.env.venues);
+        let Role::Sequencer(s) = &mut node.of else { panic!("a sequencer") };
+        s.spoils_replay = Some(|p| p.items.iter().any(|i| matches!(i.action, MempoolAction::CreateAccount { number: 9, .. })));
+        let seen = l1.observe_vault().unwrap();
+        let at = seen.genesis + 10 * seen.slot_len;
+        node.handle(NodeIn::L1Observed(seen)).unwrap();
+        let mut told = vec![];
+        let mut hear = |out: Vec<NodeEffect>| {
+            let mut proposed = false;
+            for e in out {
+                match e {
+                    NodeEffect::RpcReply { req_id, resp } => told.push((req_id, resp)),
+                    NodeEffect::Broadcast { msg: WireMsg::ProposeBlind { .. }, .. } => proposed = true,
+                    _ => {}
+                }
+            }
+            proposed
+        };
+        for (req_id, number) in [(1, 0), (2, 9), (3, 0)] {
+            let action = MempoolAction::CreateAccount { vk: Keys::new([req_id as u8; 32]).vk(), commitment: [7, 0, 0, 0], number, signer_pubkey_hex: None };
+            hear(node.handle(NodeIn::ClientRpc { req_id, req: RpcRequest::SubmitAction { action } }).unwrap());
+        }
+        let proposed = (1..20).any(|n| hear(node.handle(NodeIn::Tick { now_ms: n * 60_000, l1_slot: at }).unwrap()));
+        assert!(proposed, "{:#?}", node.status());
+        let [(2, RpcResponse::Err(why))] = &told[..] else { panic!("who was told what: {told:?}") };
+        assert!(why.contains("member replay made different published data"), "{why}");
+        let Role::Sequencer(s) = &node.of else { panic!("a sequencer") };
+        assert_eq!(s.unprovable, 1);
+        let public = &s.flight.as_ref().unwrap().public;
+        assert_eq!(public.items.len(), 2);
+        assert!(public.items.iter().all(|i| !matches!(i.action, MempoolAction::CreateAccount { number: 9, .. })));
     }
 }
