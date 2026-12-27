@@ -71,5 +71,5 @@ pub fn load_image(elf: &[u8]) -> Result<(Program, (u64, u64, u64)), String> {
         code.push(word);
     }
     let info = (version.as_u64(), entry as u64, slots.len() as u64);
-    Ok((Program::new(version, code, entry, ro.to_vec()), info))
+    Ok((Program::new(version, code, entry, ro.to_vec()).with_text_vaddr(address), info))
 }

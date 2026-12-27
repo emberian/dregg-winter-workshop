@@ -237,17 +237,23 @@ pub struct SbpfLayout {
 }
 
 impl SbpfLayout {
-    /// 64 stack frames without gaps, a 32 KiB heap, text at `0x1_0000_0000`, and read-only data at
-    /// the same address in `v0..v2` and at `0` in `v3`.
-    pub const fn for_version(version: SbpfVersion, input_len: u64) -> Self {
+    /// 64 stack frames without gaps, a 32 KiB heap, text at `text_vaddr`, and read-only data at
+    /// `0x1_0000_0000` in `v0..v2` and at `0` in `v3`.
+    pub const fn for_program(version: SbpfVersion, text_vaddr: u64, input_len: u64) -> Self {
         Self {
-            text_vaddr: SBPF_MM_RODATA_START,
+            text_vaddr,
             ro_vaddr: if matches!(version, SbpfVersion::V3) { 0 } else { SBPF_MM_RODATA_START },
             gaps: false,
             stack_len: 64 * SBPF_FRAME_SIZE,
             heap_len: 32 * 1024,
             input_len,
         }
+    }
+
+    /// 64 stack frames without gaps, a 32 KiB heap, text at `0x1_0000_0000`, and read-only data at
+    /// the same address in `v0..v2` and at `0` in `v3`.
+    pub const fn for_version(version: SbpfVersion, input_len: u64) -> Self {
+        Self::for_program(version, SBPF_MM_RODATA_START, input_len)
     }
 
     /// The advance of `r10` on an internal call.

@@ -422,7 +422,7 @@ pub(crate) fn chain_of(id: [u8; 50], execution: &L1ExecutionKind, profile: BinZk
         return Err("the proof vault needs its registered sBPF evidence key".into());
     }
     crate::core::folding()?;
-    deployed_chain(id, profile, programs)
+    Ok(deployed_chain(id, profile, programs)?.map(Chain::with_sparse_programs))
 }
 
 pub(crate) fn deployed_chain(id: [u8; 50], profile: BinZkProfile, programs: &[ProgramEntry]) -> Result<Option<Chain>, String> {
@@ -456,11 +456,14 @@ impl NetworkManifest {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let p = path.as_ref();
         if let Some(url) = p.to_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
-            return Self::shown_at(url.trim_end_matches('/'));
+            let m = Self::shown_at(url.trim_end_matches('/'))?;
+            m.refuse_public_programs()?;
+            return Ok(m);
         }
         let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let m: Self = toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
         m.shows_no_key().map_err(|e| format!("{}: {e}", p.display()))?;
+        m.refuse_public_programs()?;
         Ok(m)
     }
 
@@ -745,8 +748,20 @@ impl NetworkManifest {
         [hex::encode(chain.digest()), hex::encode(&wide(&chain.instance())[..32])]
     }
 
+    /// Refuse deployed programs on a non-local Solana RPC cluster until the on-chain
+    /// claims program hashes `solana-squared.program/v2`.
+    pub(crate) fn refuse_public_programs(&self) -> Result<(), String> {
+        if !self.programs.is_empty()
+            && (!crate::l1::is_local(&self.l1_rpc_url) || !crate::l1::is_local(&crate::l1::rpc_url(self)))
+        {
+            return Err("deployed programs on a public Solana cluster are refused until the on-chain claims program hashes solana-squared.program/v2".into());
+        }
+        Ok(())
+    }
+
     /// The configuration by which the ledger runs Solana programs; `None` when the manifest names none.
     pub fn solana_chain(&self) -> Result<Option<Chain>, String> {
+        self.refuse_public_programs()?;
         chain_of(solana_key(&self.vault_address()?), &self.execution, self.bin_profile(), &self.programs)
     }
 
@@ -1367,5 +1382,86 @@ mod profile_tests {
             let e = toml::from_str::<Of>(&format!("profile = \"{name}\"")).map(|o| o.profile).unwrap_err().to_string();
             assert!(e.contains("standard128 or everyday80"), "{e}");
         }
+    }
+
+    #[test]
+    fn manifest_with_two_programs_opens_sparse_evidence_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = crate::cli::generate_cluster_configs(&crate::cli::KeygenOptions {
+            pool: false,
+            max_rounds: 1,
+            max_seqs: 2,
+            ticket_bits: 0,
+            tickets: 0,
+            relays: Some(0),
+            ..crate::cli::KeygenOptions::new(dir.path().join("net"))
+        })
+        .unwrap();
+        let keys = crate::core::tree_keys().unwrap();
+        let tree = hex::encode(crate::book::address_of(&keys.digest()));
+        let counter_elf = fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"
+        ))
+        .expect("emit panzk/crossing-counter-sbf");
+        let spl_elf = include_bytes!("../../../../solana-lift/programs/spl_token.so");
+        let m = &mut made.manifest;
+        m.execution = L1ExecutionKind::L1ZkProof {
+            room: format!("small:{}", hex::encode([7; 32])),
+            root: Some(hex::encode([9; 32])),
+            tree: Some(tree),
+        };
+        m.programs = vec![
+            ProgramEntry {
+                address_hex: hex::encode([0xc0; 32]),
+                elf_hex: hex::encode(&counter_elf),
+            },
+            ProgramEntry {
+                address_hex: hex::encode(SPL_TOKEN_PROGRAM_ID),
+                elf_hex: hex::encode(spl_elf),
+            },
+        ];
+
+        // Manifest -> solana_chain() -> chain_of() marks programs sparse and opens cleanly.
+        let chain = m.solana_chain().unwrap().expect("deployed sparse chain");
+        assert_eq!(chain.programs.deployed.len(), 2);
+        assert!(chain.programs.deployed.iter().all(|(_, p)| p.sparse_identity));
+        assert_eq!(chain.programs.deployed[0].1.text_vaddr(), 0x1_0000_0000);
+        assert_eq!(chain.programs.deployed[1].1.text_vaddr(), 0x1_0000_0120);
+        let opened = step::sbpf_evidence_book::opening(&chain).expect("sparse opening accepted");
+        assert_eq!(opened.chain, chain.digest());
+
+        // Direct deployed_chain() stays v1 so existing v1 callers remain unchanged,
+        // and sparse opening() refuses it.
+        let v1 = deployed_chain(chain.id, chain.profile, &m.programs)
+            .unwrap()
+            .expect("v1 deployed chain");
+        assert!(v1.programs.deployed.iter().all(|(_, p)| !p.sparse_identity));
+        assert_ne!(v1.digest(), chain.digest());
+        assert!(step::sbpf_evidence_book::opening(&v1).is_err());
+
+        // Wrong tree digest in the manifest is refused.
+        let mut wrong_tree = m.clone();
+        wrong_tree.execution = L1ExecutionKind::L1ZkProof {
+            room: format!("small:{}", hex::encode([7; 32])),
+            root: Some(hex::encode([9; 32])),
+            tree: Some(hex::encode([0xaa; 32])),
+        };
+        assert!(wrong_tree.solana_chain().is_err());
+
+        // Deployed programs on a public (non-local) Solana RPC cluster are refused until the
+        // on-chain claims program hashes solana-squared.program/v2; program-free manifests stay allowed.
+        let mut public_with_programs = m.clone();
+        public_with_programs.l1_rpc_url = "https://api.devnet.solana.com".into();
+        let err = public_with_programs.solana_chain().unwrap_err();
+        assert!(err.contains("solana-squared.program/v2"), "{err}");
+        let pub_path = dir.path().join("public-programs.toml");
+        public_with_programs.save(&pub_path).unwrap();
+        let load_err = NetworkManifest::load(&pub_path).unwrap_err();
+        assert!(load_err.contains("solana-squared.program/v2"), "{load_err}");
+
+        let mut public_no_programs = public_with_programs;
+        public_no_programs.programs.clear();
+        assert!(public_no_programs.solana_chain().unwrap().is_none());
     }
 }

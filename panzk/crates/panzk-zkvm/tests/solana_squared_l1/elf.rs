@@ -9,9 +9,23 @@ use solana_program_runtime::solana_sbpf::{elf::Executable, program::BuiltinProgr
 /// execution book has them relative.
 pub fn load_elf(path: &std::path::Path) -> Program {
     let elf = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let program = load_elf_bytes(&elf);
+    println!(
+        "{}: {} instructions, text at {:#x}, {} read-only bytes",
+        path.display(),
+        program.code().len(),
+        program.text_vaddr(),
+        program.rodata().len()
+    );
+    program
+}
+
+/// Load a v0 ELF directly from bytes with its relocated code, read-only region, and `.text` address.
+#[allow(dead_code)]
+pub fn load_elf_bytes(elf: &[u8]) -> Program {
     type Ctx = solana_program_runtime::invoke_context::InvokeContext<'static, 'static>;
     let loader = BuiltinProgram::<Ctx>::new_loader(Config { optimize_rodata: false, ..Config::default() });
-    let exe = Executable::<Ctx>::load(&elf, std::sync::Arc::new(loader)).expect("an ELF the loader takes");
+    let exe = Executable::<Ctx>::load(elf, std::sync::Arc::new(loader)).expect("an ELF the loader takes");
     let (text_vaddr, text) = exe.get_text_bytes();
     let version = SbpfVersion::V0;
     assert_eq!(exe.get_sbpf_version() as u64, 0);
@@ -30,6 +44,6 @@ pub fn load_elf(path: &std::path::Path) -> Program {
     // From the first address of the read-only region on, the text included.
     let rodata = exe.get_ro_section().to_vec();
     assert!(rodata[(text_vaddr & 0xFFFF_FFFF) as usize..].starts_with(text));
-    println!("{}: {} instructions, text at {text_vaddr:#x}, {} read-only bytes", path.display(), text.len() / 8, rodata.len());
     Program::new(version, code, exe.get_entrypoint_instruction_offset(), rodata)
+        .with_text_vaddr(text_vaddr)
 }

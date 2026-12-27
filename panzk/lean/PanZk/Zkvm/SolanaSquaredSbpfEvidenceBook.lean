@@ -389,7 +389,7 @@ def leaves (n : Wire) (shift : UInt8) : SemM Wire := do
   let v0 ← shrW (← muxW (← isZeroW n) z (← n -w (← k 1))) shift
   atCell (← smear [1,2,4,8,16,32] v0) 1
 
-def programRoot (base : Wire) (hdr : Words) (spl : W .mask) (gaps stk : Wire) : SemM DW := do
+def programRoot (base : Wire) (hdr : Words) (spl : W .mask) (gaps stk text : Wire) : SemM DW := do
   let ver := idx hdr 1
   let entryPc := idx hdr 2
   let slots := idx hdr 3
@@ -400,6 +400,7 @@ def programRoot (base : Wire) (hdr : Words) (spl : W .mask) (gaps stk : Wire) : 
   let roots ← cellsM (← base +w (idx hdr 4)) 4
   sameL ((image.drop 4).take 8) roots
   requireEqW (idx image 12) stk
+  requireEqW (idx image 13) text
   let codeTag ← shlW (← leaves slots 3) 1
   let ro ← leaves roLen 6
   let roTag ← ro +w (← shlW ro 1)
@@ -445,18 +446,19 @@ def runOne : SemM Wire := do
   requireLtW z n
   let dict ← base +w (idx hdr 19)
   let len ← muxW spl (← k (8*(103+4*1280)+42)) (← k (8*(31+2*1280)+33))
-  let text ← k 0x100000000
+  let text := idx hdr 36
+  let roBase ← muxW spl (← k 0x100000000) z
   let gaps ← muxW spl one z
   let stk := idx hdr 39
   requireLtW z stk
   requireLtW stk (← k 262145)
   requireEqW (← andW stk (← k 4095)) z
-  sameL ((hdr.drop 36).take 7) [text,← muxW spl text z,gaps,stk,← k 32768,len,one]
+  sameL ((hdr.drop 37).take 6) [roBase,gaps,stk,← k 32768,len,one]
   requireEqW (idx hdr 24) (← k 200000)
   requireEqW (idx hdr 45) one
   sameL (hdr.drop 58) zero.wires
   sameL ((hdr.drop 8).take 10) ([← k 0x400000000] ++ List.replicate 8 z ++ [← k 0x200001000])
-  let program ← programRoot base hdr spl gaps stk
+  let program ← programRoot base hdr spl gaps stk text
   let ret ← callW z (← k SbpfSparse.rOpen) (← k SbpfChiplets.rDecode) [base]
   let sparse ← readD (← base +w ret)
   let rows ← callW (← k 26) z n ([dict,← atCell p 5,ver] ++ zero.wires)
@@ -473,7 +475,7 @@ def runOne : SemM Wire := do
 
 def programName (image : Words) : SemM Words :=
   framed "solana-squared.program/v2"
-    (((List.range 4).map fun i => (32,(image.drop (4*i)).take 4)) ++ [(8,[idx image 16])])
+    (((List.range 4).map fun i => (32,(image.drop (4*i)).take 4)) ++ [(8,[idx image 16]), (8,[idx image 17])])
 
 /-- A two-entry manifest for both instruction layouts. The key is common
 across vaults and programs. The instance binds the two program images. -/

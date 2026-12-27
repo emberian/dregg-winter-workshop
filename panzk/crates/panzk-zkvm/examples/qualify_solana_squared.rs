@@ -85,8 +85,10 @@ fn token_program() -> Program {
             None => sbpf_raw(0x85, 0, 0, 0, imm as i32),
         }
     };
-    let code = exe.get_text_bytes().1.chunks_exact(8).enumerate().map(call).collect();
+    let (text_vaddr, text) = exe.get_text_bytes();
+    let code = text.chunks_exact(8).enumerate().map(call).collect();
     Program::new(SbpfVersion::V0, code, exe.get_entrypoint_instruction_offset(), exe.get_ro_section().to_vec())
+        .with_text_vaddr(text_vaddr)
 }
 
 struct Device(ExpandedSigningKey<MlDsa65>, Vec<u8>);
