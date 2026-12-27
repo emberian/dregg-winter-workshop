@@ -1529,3 +1529,38 @@ fn directory_flag_parses_and_deals_certifying_seats_gateway_and_priced_lease() {
     });
     assert!(too_small.unwrap_err().contains("between 2 and"));
 }
+
+#[test]
+fn custody_from_pins_and_explicit_batch_circuit_pin_escape_item() {
+    let base = L1ExecutionKind::in_room(ROOM);
+    assert_eq!(custody_from_pins(None, None, base.clone()).unwrap(), (false, base.clone()));
+    assert!(custody_from_pins(None, Some(&"0e".repeat(32)), base.clone()).unwrap_err().contains("SOLANA_SQUARED_BATCH_CIRCUIT"));
+    let pin_hex = "19".repeat(32);
+    let (custody, exec) = custody_from_pins(Some(&pin_hex), None, base.clone()).unwrap();
+    assert!(custody);
+    #[cfg(feature = "last-proof")]
+    assert_eq!(exec, L1ExecutionKind::in_room(format!("custody:{pin_hex}")));
+    #[cfg(not(feature = "last-proof"))]
+    assert_eq!(exec, base);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let batch_circuit = [0x19; 32];
+    let made = generate_cluster_configs(&KeygenOptions {
+        custody: true,
+        batch_circuit: Some(batch_circuit),
+        pool: false,
+        max_seqs: 4,
+        max_rounds: 1,
+        ticket_bits: 0,
+        tickets: 0,
+        relays: Some(0),
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        ..KeygenOptions::new(tmp.path().join("custody-net"))
+    })
+    .unwrap();
+    let p = made.manifest.custody.as_ref().expect("custody programs");
+    assert_eq!(p.batch_circuit, batch_circuit);
+    assert!(p.escape_verifier.is_some());
+    assert_eq!(p.escape_circuit, crate::l1::way_out::escape_pins(&made.manifest).unwrap().circuit_id());
+    crate::vault_program::circuits_named(&made.manifest).unwrap();
+}

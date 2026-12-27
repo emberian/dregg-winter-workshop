@@ -36,7 +36,9 @@ use solana_squared_node::cli::{
 use solana_squared_node::config::{
     L1ExecutionKind, NetworkManifest, RoleConfig, load_solana_keypair,
 };
+use solana_squared_node::l1::way_out::escape_pins;
 use solana_squared_node::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client, decode_transaction};
+use solana_squared_node::vault_program::circuits_named;
 use solana_squared_node::wire::{
     BinReader, MempoolAction, PeerId, WireMsg, decode_availability, read_op_cert,
 };
@@ -285,6 +287,8 @@ struct ClassifiedTx {
     slot: u64,
     wire_bytes: usize,
     payload_bytes: usize,
+    stage_size: Option<usize>,
+    write_offset: Option<usize>,
     compute_units_consumed: u64,
     program_cu: Option<u64>,
     fee_lamports: u64,
@@ -292,6 +296,7 @@ struct ClassifiedTx {
     fee_payer_balance_delta: i128,
     rent_delta_lamports: i128,
     principal_transfer_lamports: i128,
+    user_payer_refund_lamports: i128,
 }
 
 fn classify_tx(
@@ -303,6 +308,7 @@ fn classify_tx(
     verifier_prog: &str,
     vault_acct: &str,
     exit_recipient: &str,
+    user_payer: &str,
 ) -> (ClassifiedTx, Value) {
     let raw_b64 = tx_b64["transaction"][0].as_str().unwrap();
     let raw = BASE64.decode(raw_b64).unwrap();
@@ -342,22 +348,45 @@ fn classify_tx(
     assert_eq!(post.len(), keys.len(), "postBalances length mismatch on {sig}");
 
     // Find the primary non-System, non-ComputeBudget instruction.
+    // Clean v3.1 settlement bundles OP_CLOSE_CONSUMED_INBOX (op=5) after OP_SETTLE (op=3);
+    // keep OP_SETTLE as the primary instruction for classification.
     let mut primary_prog = SYSTEM_PROGRAM.to_string();
     let mut primary_op: Option<u8> = None;
     let mut payload_bytes = 0usize;
+    let mut stage_size = None;
+    let mut write_offset = None;
     for ix in decoded.message.instructions() {
         let p = &key_strs[ix.program_id_index as usize];
         if p != SYSTEM_PROGRAM && p != COMPUTE_BUDGET_PROGRAM {
+            let op = ix.data.first().copied();
+            if primary_prog == vault_prog && primary_op == Some(bridge::OP_SETTLE) {
+                continue;
+            }
             primary_prog = p.clone();
-            primary_op = ix.data.first().copied();
+            primary_op = op;
             payload_bytes = if p == verifier_prog && primary_op == Some(251) {
-                ix.data.len().saturating_sub(5)
+                write_offset = Some(u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as usize);
+                ix.data.len() - 5
             } else {
                 ix.data.len()
             };
         }
     }
 
+    if primary_prog == verifier_prog && primary_op == Some(250) {
+        // The allocation gives the size independently of the writes and their order.
+        use solana_system_interface::instruction::SystemInstruction;
+        stage_size = decoded.message.instructions().iter().find_map(|ix| {
+            if key_strs[ix.program_id_index as usize] != SYSTEM_PROGRAM {
+                return None;
+            }
+            match bincode::deserialize(&ix.data).unwrap() {
+                SystemInstruction::AllocateWithSeed { space, owner, .. } if owner.to_string() == verifier_prog =>
+                    Some(usize::try_from(space).unwrap()),
+                _ => None,
+            }
+        });
+    }
     let (category, label) = if primary_prog == verifier_prog {
         match primary_op {
             Some(250) => ("staging", "STAGE_OPEN (op=250)".to_string()),
@@ -400,6 +429,17 @@ fn classify_tx(
         _ => 0,
     };
     let exit_payout = if category == "claim" { recipient_delta } else { 0 };
+    // In Clean v3.1, OP_SETTLE atomically bundles OP_CLOSE_CONSUMED_INBOX and refunds the
+    // consumed deposit's inbox PDA rent directly to `user_payer` (`refund_to`).
+    let user_payer_refund = if category == "settle" && key_strs[0] != user_payer {
+        key_strs
+            .iter()
+            .position(|k| k == user_payer)
+            .map(|i| i128::from(post[i]) - i128::from(pre[i]))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     // Rent delta from fee-payer perspective (positive = rent locked, negative = rent reclaimed):
     // pre[0] - post[0] = fee + principal_transfer + rent_delta
     let rent_delta = (-fee_payer_balance_delta) - i128::from(fee) - principal_transfer;
@@ -413,6 +453,7 @@ fn classify_tx(
     raw_entry["wireBytes"] = json!(raw.len());
     raw_entry["payloadBytes"] = json!(payload_bytes);
     raw_entry["exitPayoutLamports"] = json!(exit_payout);
+    raw_entry["userPayerRefundLamports"] = json!(user_payer_refund);
     raw_entry["txBase64"] = json!(raw_b64);
 
     let rec = ClassifiedTx {
@@ -426,6 +467,8 @@ fn classify_tx(
         slot,
         wire_bytes: raw.len(),
         payload_bytes,
+        stage_size,
+        write_offset,
         compute_units_consumed: cu,
         program_cu,
         fee_lamports: fee,
@@ -433,6 +476,7 @@ fn classify_tx(
         fee_payer_balance_delta,
         rent_delta_lamports: rent_delta,
         principal_transfer_lamports: principal_transfer,
+        user_payer_refund_lamports: user_payer_refund,
     };
     (rec, raw_entry)
 }
@@ -463,43 +507,74 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
         .unwrap()
         .try_into()
         .unwrap();
-    let last_proof_so = fs::read(lp_dir.join("last_proof.so")).unwrap();
-    let last_proof_rows = fs::read(lp_dir.join("last_proof.rows")).unwrap();
-    let wired_18_plan = fs::read(lp_dir.join("wired-18.plan")).unwrap();
-    let vault_node_so = fs::read(sbf_dir.join("vault_node.so")).unwrap();
-    let stake_so = fs::read(sbf_dir.join("stake.so")).unwrap();
-    let trampoline_so = fs::read(sbf_dir.join("trampoline.so")).unwrap();
-    let escape_item_so = fs::read(sbf_dir.join("escape_item.so")).unwrap();
+    let (
+        vault_node_sha,
+        vault_node_len,
+        last_proof_sha,
+        last_proof_len,
+        last_proof_rows_sha,
+        last_proof_rows_len,
+        wired_18_plan_sha,
+        wired_18_plan_len,
+        stake_sha,
+        trampoline_sha,
+        escape_item_sha,
+    ) = {
+        let last_proof_so = fs::read(lp_dir.join("last_proof.so")).unwrap();
+        let last_proof_rows = fs::read(lp_dir.join("last_proof.rows")).unwrap();
+        let wired_18_plan = fs::read(lp_dir.join("wired-18.plan")).unwrap();
+        let vault_node_so = fs::read(sbf_dir.join("vault_node.so")).unwrap();
+        let stake_so = fs::read(sbf_dir.join("stake.so")).unwrap();
+        let trampoline_so = fs::read(sbf_dir.join("trampoline.so")).unwrap();
+        let escape_item_so = fs::read(sbf_dir.join("escape_item.so")).unwrap();
 
-    // Verify circuit pin & verifier cap agreement before booting the network.
-    let parsed_circuit = Circuit::read(&last_proof_rows).unwrap();
-    assert_eq!(parsed_circuit.k, 18, "expected k=18 custody circuit");
-    let parsed_plan = Plan::read(std::str::from_utf8(&wired_18_plan).unwrap()).unwrap();
-    let key = wired::Key::new(parsed_plan, parsed_circuit).unwrap();
-    assert_eq!(key.name, circuit, "last_proof.name must match last_proof.rows + wired-18.plan");
-    assert!(
-        last_proof_so.windows(key.cap().len()).any(|w| w == key.cap()),
-        "last_proof.so must commit to key.cap()"
-    );
+        // Verify circuit pin & verifier cap agreement before booting the network, then drop
+        // `wired::Key` and the raw rows/ELFs so the test runner does not hold gigabytes of
+        // prover state alongside `prover-0`'s k=18 LastProof prover.
+        let parsed_circuit = Circuit::read(&last_proof_rows).unwrap();
+        assert_eq!(parsed_circuit.k, 18, "expected k=18 custody circuit");
+        let parsed_plan = Plan::read(std::str::from_utf8(&wired_18_plan).unwrap()).unwrap();
+        let key = wired::Key::new(parsed_plan, parsed_circuit).unwrap();
+        assert_eq!(key.name, circuit, "last_proof.name must match last_proof.rows + wired-18.plan");
+        let cap = key.cap();
+        assert!(
+            last_proof_so.windows(cap.len()).any(|w| w == cap.as_slice()),
+            "last_proof.so must commit to key.cap()"
+        );
+
+        // If SOLANA_SQUARED_BATCH_CIRCUIT / SOLANA_SQUARED_LAST_PROOF_SO are set in the environment,
+        // verify they match the exact emitted custody artifacts; otherwise default to the emitted files
+        // so the test is self-contained under the batch integrator as well.
+        if let Ok(env_circuit) = std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT") {
+            assert_eq!(
+                env_circuit.trim(),
+                last_proof_name_str.as_str(),
+                "SOLANA_SQUARED_BATCH_CIRCUIT must match dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name"
+            );
+        }
+        let lp_sha = sha256_hex(&last_proof_so);
+        if let Ok(env_so) = std::env::var("SOLANA_SQUARED_LAST_PROOF_SO") {
+            assert_eq!(
+                sha256_hex(&fs::read(&env_so).unwrap()),
+                lp_sha,
+                "SOLANA_SQUARED_LAST_PROOF_SO must match emitted last_proof.so"
+            );
+        }
+        (
+            sha256_hex(&vault_node_so),
+            vault_node_so.len(),
+            lp_sha,
+            last_proof_so.len(),
+            sha256_hex(&last_proof_rows),
+            last_proof_rows.len(),
+            sha256_hex(&wired_18_plan),
+            wired_18_plan.len(),
+            sha256_hex(&stake_so),
+            sha256_hex(&trampoline_so),
+            sha256_hex(&escape_item_so),
+        )
+    };
     let book_digest = hex::encode(custody_book().book_digest());
-
-    // If SOLANA_SQUARED_BATCH_CIRCUIT / SOLANA_SQUARED_LAST_PROOF_SO are set in the environment,
-    // verify they match the exact emitted custody artifacts; otherwise default to the emitted files
-    // so the test is self-contained under the batch integrator as well.
-    if let Ok(env_circuit) = std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT") {
-        assert_eq!(
-            env_circuit.trim(),
-            last_proof_name_str.as_str(),
-            "SOLANA_SQUARED_BATCH_CIRCUIT must match dsig-v2/crates/dsig-lastproof/artifacts/last_proof.name"
-        );
-    }
-    if let Ok(env_so) = std::env::var("SOLANA_SQUARED_LAST_PROOF_SO") {
-        assert_eq!(
-            sha256_hex(&fs::read(&env_so).unwrap()),
-            sha256_hex(&last_proof_so),
-            "SOLANA_SQUARED_LAST_PROOF_SO must match emitted last_proof.so"
-        );
-    }
 
     let (out_dir, _tmp_guard): (PathBuf, Option<tempfile::TempDir>) =
         match std::env::var_os("LIVE_BATCH_OUT_DIR") {
@@ -529,6 +604,7 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     let made = std::thread::spawn(move || {
         generate_cluster_configs(&KeygenOptions {
             custody: true,
+            batch_circuit: Some(circuit),
             pool: false,
             explorer: false,
             relays: Some(0),
@@ -547,13 +623,22 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     .join()
     .unwrap()
     .unwrap();
-    if std::env::var_os("SOLANA_SQUARED_BATCH_CIRCUIT").is_some() {
-        assert_eq!(
-            made.manifest.custody.as_ref().unwrap().batch_circuit,
-            circuit,
-            "manifest must pin the real k=18 custody circuit"
-        );
-    }
+    let custody_programs = made.manifest.custody.as_ref().expect("custody manifest");
+    assert_eq!(
+        custody_programs.batch_circuit,
+        circuit,
+        "manifest must pin the real k=18 custody circuit"
+    );
+    assert!(
+        custody_programs.escape_verifier.is_some(),
+        "manifest must pin escape_item.so as frozen-vault escape verifier"
+    );
+    assert_eq!(
+        custody_programs.escape_circuit,
+        escape_pins(&made.manifest).unwrap().circuit_id(),
+        "manifest must pin escape_item.so's instance-bound escape circuit"
+    );
+    circuits_named(&made.manifest).expect("custody manifest must name both circuits");
 
     // Seed Alice and Bob's zero-balance one-time-key custody accounts into genesis_ledger_hex
     // (custody_room::ROOM checks post-quantum one-time signatures natively inside custody_book,
@@ -566,7 +651,6 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     let bob_l1_pk = Pubkey::new_from_array(bob_l1);
     {
         let mut manifest = made.manifest.clone();
-        manifest.custody.as_mut().unwrap().batch_circuit = circuit;
         let mut accounts: Vec<(Root, Account)> = manifest
             .genesis_ledger()
             .unwrap()
@@ -582,6 +666,12 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
         ];
         let genesis = Ledger::genesis_of(accounts, &registry, &[], &[]).unwrap();
         manifest.genesis_ledger_hex = hex::encode(genesis.to_snapshot_bytes());
+        assert_eq!(
+            manifest.custody.as_ref().unwrap().escape_circuit,
+            escape_pins(&manifest).unwrap().circuit_id(),
+            "escape_circuit pin must stay valid after updating genesis_ledger_hex"
+        );
+        circuits_named(&manifest).expect("custody manifest must remain valid after genesis edit");
         manifest.save(&made.network).unwrap();
     }
 
@@ -708,7 +798,16 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     );
 
     let wait_still = |want_seq: u64| -> u64 {
+        let mut ticks = 0u64;
         until("network to settle and catch up", || {
+            ticks += 1;
+            if ticks % 20 == 0 {
+                if let Ok(st) = handle.status() {
+                    if let Some(dead) = st.iter().find(|p| !p.alive) {
+                        panic!("live process {} exited while waiting for settlement", dead.name);
+                    }
+                }
+            }
             let s = ask("GET", &format!("{sequencer}/status"), None).ok()?;
             let next = num(&s["next_seq"]);
             let l1_snap = l1.observe_vault().ok()?;
@@ -908,25 +1007,33 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     );
 
     // --- Collect EVERY transaction of target_seq in exact chronological execution order ---
-    // 1. Payer's deposit tx (first new vault tx by payer)
-    // 2. Prover-0's settlement txs in exact chronological order (reverse of getSignaturesForAddress(prover0))
-    // 3. Payer's claim exit tx (last new vault tx by payer)
+    // Clean v3.1 OP_SETTLE (paid by prover-0) touches payer_pk via atomic OP_CLOSE_CONSUMED_INBOX,
+    // and OP_CLAIM_EXIT (paid by payer_pk) touches prover0_pk via BatchOutbox rent refund to opener.
+    // Partition strictly by each transaction's actual fee payer (`static_account_keys()[0]`).
+    let tx_fee_payer = |sig: &str| -> Pubkey {
+        let tx_b64 = l1
+            .rpc
+            .call("getTransaction", json!([sig, { "encoding": "base64", "maxSupportedTransactionVersion": 1 }]))
+            .unwrap();
+        let raw = BASE64.decode(tx_b64["transaction"][0].as_str().unwrap()).unwrap();
+        let decoded = decode_transaction(&raw).unwrap();
+        decoded.message.static_account_keys()[0]
+    };
     let mut payer_new: Vec<String> = list_sigs_newest_first(&l1, &payer_pk)
         .into_iter()
-        .filter(|s| !pre_sigs.contains(s))
+        .filter(|s| !pre_sigs.contains(s) && tx_fee_payer(s) == payer_pk)
         .collect();
     payer_new.reverse();
-    let payer_set: BTreeSet<String> = payer_new.iter().cloned().collect();
     let mut prover_new: Vec<String> = list_sigs_newest_first(&l1, &prover0_pk)
         .into_iter()
-        .filter(|s| !pre_sigs.contains(s) && !payer_set.contains(s))
+        .filter(|s| !pre_sigs.contains(s) && tx_fee_payer(s) == prover0_pk)
         .collect();
     prover_new.reverse();
 
-    assert_eq!(payer_new.len(), 2, "expected exact [OP_ENQUEUE, OP_CLAIM_EXIT] from payer, got {payer_new:?}");
+    assert_eq!(payer_new.len(), 2, "expected exact [OP_ENQUEUE, OP_CLAIM_EXIT] paid by payer, got {payer_new:?}");
     let mut ordered_sigs = Vec::with_capacity(prover_new.len() + 2);
     ordered_sigs.push(payer_new[0].clone()); // OP_ENQUEUE
-    ordered_sigs.extend(prover_new.iter().cloned()); // STAGE_OPEN, STAGE_WRITE*, CRANK_1, CRANK_2, STAGE_CLOSE, OP_SETTLE, CLOSE_RECEIPT
+    ordered_sigs.extend(prover_new.iter().cloned()); // STAGE_OPEN, STAGE_WRITE*, CRANK_1, CRANK_2, STAGE_CLOSE, OP_SETTLE+CLOSE_CONSUMED, CLOSE_RECEIPT
     ordered_sigs.push(payer_new[1].clone()); // OP_CLAIM_EXIT
 
     // Verify zero duplicates and that we didn't miss any transaction touching vault or verifier.
@@ -956,6 +1063,7 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     let verifier_prog_str = verifier_prog_pk.to_string();
     let vault_acct_str = vault_pk.to_string();
     let bob_l1_str = bob_l1_pk.to_string();
+    let payer_str = payer_pk.to_string();
 
     let mut rows = Vec::with_capacity(ordered_sigs.len());
     let mut jsonl_lines = Vec::with_capacity(ordered_sigs.len());
@@ -977,6 +1085,7 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
             &verifier_prog_str,
             &vault_acct_str,
             &bob_l1_str,
+            &payer_str,
         );
         jsonl_lines.push(serde_json::to_string(&raw_entry).unwrap());
         rows.push(rec);
@@ -984,21 +1093,26 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
 
     // Validate exact structure of the settlement pipeline.
     let stage_opens: Vec<_> = rows.iter().filter(|r| r.opcode == Some(250) && r.program_id == verifier_prog_str).collect();
-    let stage_writes: Vec<_> = rows.iter().filter(|r| r.opcode == Some(251) && r.program_id == verifier_prog_str).collect();
+    let mut stage_writes: Vec<_> = rows.iter().filter(|r| r.opcode == Some(251) && r.program_id == verifier_prog_str).collect();
     let stage_closes: Vec<_> = rows.iter().filter(|r| r.opcode == Some(252) && r.program_id == verifier_prog_str).collect();
     let cranks: Vec<_> = rows.iter().filter(|r| r.category == "verify").collect();
     let settles: Vec<_> = rows.iter().filter(|r| r.category == "settle").collect();
     let receipt_closes: Vec<_> = rows.iter().filter(|r| r.opcode == Some(2) && r.program_id == verifier_prog_str).collect();
     assert_eq!(stage_opens.len(), 1, "expected 1 STAGE_OPEN");
-    assert!(stage_writes.len() >= 55 && stage_writes.len() <= 62, "expected ~58 3,600B v1 STAGE_WRITEs, got {}", stage_writes.len());
-    assert!(
-        stage_writes.iter().all(|r| r.wire_bytes <= 4_096 && (r.payload_bytes < 1_000 || r.tx_version == "v1")),
-        "every full STAGE_WRITE must be v1 <= 4096 B (tail chunk may fit in legacy <= 1232 B)"
-    );
-    assert!(
-        stage_writes.iter().filter(|r| r.tx_version == "v1").count() >= 55,
-        "expected >= 55 v1 STAGE_WRITEs"
-    );
+    const CHUNK: usize = 3_600;
+    let proof_bytes = stage_opens[0].stage_size.expect("allocation in STAGE_OPEN")
+        .checked_sub(dsig_solana_wire::semvm::last_proof::P_STATEMENT).unwrap();
+    assert!(proof_bytes > 0);
+    assert_eq!(stage_writes.len(), proof_bytes.div_ceil(CHUNK));
+    stage_writes.sort_unstable_by_key(|r| r.write_offset);
+    for (i, r) in stage_writes.iter().enumerate() {
+        assert_eq!(r.write_offset, Some(i * CHUNK));
+        assert_eq!(r.payload_bytes, CHUNK.min(proof_bytes - i * CHUNK));
+        assert!(r.wire_bytes <= 4_096);
+        if r.tx_version != "v1" {
+            assert!(r.payload_bytes < CHUNK && r.wire_bytes <= 1_232, "only a short tail can use a legacy packet");
+        }
+    }
     assert_eq!(stage_closes.len(), 1, "expected 1 STAGE_CLOSE");
     assert_eq!(cranks.len(), 2, "expected exact 2 verifier cranks on two-call plan18");
     assert_eq!(settles.len(), 1, "expected 1 Clean vault OP_SETTLE");
@@ -1039,13 +1153,22 @@ fn run_live_multiprocess_custody_batch(gpu: bool) {
     );
     let payer_spent = i128::from(payer_bal_before) - i128::from(payer_bal_after);
     let deposit_and_claim = sum_subset(&|r| r.category == "deposit" || r.category == "claim");
+    let deposit_row = rows.iter().find(|r| r.category == "deposit").expect("deposit row");
+    let settle_row = rows.iter().find(|r| r.category == "settle").expect("settle row");
+    assert_eq!(
+        settle_row.user_payer_refund_lamports,
+        deposit_row.rent_delta_lamports,
+        "atomic OP_CLOSE_CONSUMED_INBOX inside OP_SETTLE must refund the exact inbox PDA rent to payer"
+    );
     assert_eq!(
         payer_spent,
-        deposit_and_claim["net_lamports_cost"].as_i64().unwrap() as i128 + i128::from(DEPOSIT_LAMPORTS),
-        "payer exact balance delta must match deposit principal + deposit/claim fees + inbox rent"
+        deposit_and_claim["net_lamports_cost"].as_i64().unwrap() as i128
+            + i128::from(DEPOSIT_LAMPORTS)
+            - settle_row.user_payer_refund_lamports,
+        "payer exact balance delta must match deposit principal + deposit/claim fees (net inbox rent = 0)"
     );
 
-    let proof_bytes: usize = stage_writes.iter().map(|r| r.payload_bytes).sum();
+    assert_eq!(proof_bytes, stage_writes.iter().map(|r| r.payload_bytes).sum::<usize>());
     let git_commit = std::env::var("LIVE_BATCH_COMMIT").ok().unwrap_or_else(|| {
         std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -1135,19 +1258,19 @@ cargo test --profile measure --locked -p solana-squared-node --features {} \
             "proof_bytes_with_statement": proof_bytes,
             "stage_write_chunk_bytes": 3600,
             "sha256": {
-                "vault_node.so": sha256_hex(&vault_node_so),
-                "last_proof.so": sha256_hex(&last_proof_so),
-                "last_proof.rows": sha256_hex(&last_proof_rows),
-                "wired-18.plan": sha256_hex(&wired_18_plan),
-                "stake.so": sha256_hex(&stake_so),
-                "trampoline.so": sha256_hex(&trampoline_so),
-                "escape_item.so": sha256_hex(&escape_item_so),
+                "vault_node.so": vault_node_sha,
+                "last_proof.so": last_proof_sha,
+                "last_proof.rows": last_proof_rows_sha,
+                "wired-18.plan": wired_18_plan_sha,
+                "stake.so": stake_sha,
+                "trampoline.so": trampoline_sha,
+                "escape_item.so": escape_item_sha,
             },
             "sizes_bytes": {
-                "vault_node.so": vault_node_so.len(),
-                "last_proof.so": last_proof_so.len(),
-                "last_proof.rows": last_proof_rows.len(),
-                "wired-18.plan": wired_18_plan.len(),
+                "vault_node.so": vault_node_len,
+                "last_proof.so": last_proof_len,
+                "last_proof.rows": last_proof_rows_len,
+                "wired-18.plan": wired_18_plan_len,
             },
         },
         "network": {
@@ -1231,13 +1354,13 @@ cargo test --profile measure --locked -p solana-squared-node --features {} \
            - `trampoline.so`: `{}`\n\
            - `escape_item.so`: `{}`\n\
          - **Raw `getTransaction` dump**: `live-batch-transactions.jsonl` ({} transactions, every tx includes `preBalances`, `postBalances`, `fee`, `computeUnitsConsumed`, `logMessages`, `txBase64`)\n\n",
-        sha256_hex(&vault_node_so),
-        vault_node_so.len(),
-        sha256_hex(&last_proof_so),
-        last_proof_so.len(),
-        sha256_hex(&stake_so),
-        sha256_hex(&trampoline_so),
-        sha256_hex(&escape_item_so),
+        vault_node_sha,
+        vault_node_len,
+        last_proof_sha,
+        last_proof_len,
+        stake_sha,
+        trampoline_sha,
+        escape_item_sha,
         rows.len(),
     ));
 
@@ -1292,6 +1415,10 @@ cargo test --profile measure --locked -p solana-squared-node --features {} \
     md.push_str("\n```\n");
 
     fs::write(out_dir.join("live-batch-receipt.md"), &md).unwrap();
+    eprintln!(
+        "Live custody batch totals: verify_and_settle={} all_in_settlement={} full_lifecycle={}",
+        verify_and_settle, all_in_settlement, full_lifecycle
+    );
     eprintln!(
         "Wrote live-batch-receipt.{{json,md}} and live-batch-transactions.jsonl to {}",
         out_dir.display()

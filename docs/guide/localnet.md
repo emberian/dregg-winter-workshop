@@ -44,7 +44,7 @@ target/release/solana-squared localnet up --dir net \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 
-The default pool needs `DSIG_SOLANA_SBF_SO` for its private-note proofs. `$SOLANA_SQUARED_SBF_SO` can name the vault program instead of `--program`. When neither does, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
+The default pool needs `DSIG_SOLANA_SBF_SO` for its private-note proofs. On a per-leg vault `$SOLANA_SQUARED_SBF_SO` can name the vault program instead of `--program`; on a custody vault (where `$SOLANA_SQUARED_BATCH_CIRCUIT` is set) `localnet up` uses Lean's `vault_node.so` and ignores `$SOLANA_SQUARED_SBF_SO` unless `--program` names another file. When neither names a file, the vault runs on the program that Lean writes, if it has every instruction that the network asks for; else the
 command says which are missing and starts nothing. The directory must not hold a network already: keys are never written over.
 
 That starts thirteen processes:

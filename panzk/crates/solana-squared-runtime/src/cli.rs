@@ -524,7 +524,7 @@ pub enum LocalnetAction {
         provers: u32,
         #[arg(long, default_value_t = 18900)]
         base_port: u16,
-        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO`, and without that the one that Lean writes, if it has all that the network asks for). The pool needs `$DSIG_SOLANA_SBF_SO` too, for private notes.
+        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO` on a per-leg vault, and Lean's `vault_node.so` on a custody vault; `--program` overrides either). The pool needs `$DSIG_SOLANA_SBF_SO` too, for private notes.
         #[arg(long)]
         program: Option<PathBuf>,
         #[arg(long)]
@@ -867,19 +867,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 .flatten();
             // A vault beside a verifier is opened for two circuits and keeps them, so it is made where that of its batches is named. The other is of `escape_item.so` where none is named.
             // A network that names none has the vault that checks each proof itself.
-            let named = |var: &str| std::env::var(var).is_ok_and(|s| !s.is_empty());
-            let custody = match ["SOLANA_SQUARED_BATCH_CIRCUIT", "SOLANA_SQUARED_ESCAPE_CIRCUIT"].map(named) {
-                [true, _] => true,
-                [false, false] => false,
-                _ => return Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into()),
-            };
-            #[cfg(feature = "last-proof")]
-            let execution = if custody {
-                let pin = std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT").map_err(|e| e.to_string())?;
-                L1ExecutionKind::in_room(format!("custody:{pin}"))
-            } else {
-                execution
-            };
+            let (custody, execution) = custody_from_env(execution)?;
             let made = generate_with_flow(&KeygenOptions {
                 custody,
                 committee_size,
@@ -1116,6 +1104,38 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
     }
 }
 
+/// Choose whether a new network uses a custody vault beside its verifier (`custody == true`) and its
+/// [`L1ExecutionKind`] from `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_ESCAPE_CIRCUIT`.
+/// Shared by `keygen` and `localnet up`.
+pub(crate) fn custody_from_env(execution: L1ExecutionKind) -> Result<(bool, L1ExecutionKind), String> {
+    custody_from_pins(
+        std::env::var("SOLANA_SQUARED_BATCH_CIRCUIT").ok().filter(|s| !s.is_empty()).as_deref(),
+        std::env::var("SOLANA_SQUARED_ESCAPE_CIRCUIT").ok().filter(|s| !s.is_empty()).as_deref(),
+        execution,
+    )
+}
+
+pub(crate) fn custody_from_pins(
+    batch_circuit: Option<&str>,
+    escape_circuit: Option<&str>,
+    execution: L1ExecutionKind,
+) -> Result<(bool, L1ExecutionKind), String> {
+    let custody = match (batch_circuit.is_some(), escape_circuit.is_some()) {
+        (true, _) => true,
+        (false, false) => false,
+        (false, true) => {
+            return Err("SOLANA_SQUARED_ESCAPE_CIRCUIT names the way out of a vault that takes a verifier's receipts: set SOLANA_SQUARED_BATCH_CIRCUIT too, or neither for a vault that checks proofs itself".into());
+        }
+    };
+    #[cfg(feature = "last-proof")]
+    let execution = if let Some(pin) = batch_circuit {
+        L1ExecutionKind::in_room(format!("custody:{pin}"))
+    } else {
+        execution
+    };
+    Ok((custody, execution))
+}
+
 /// Have the system's allocator make one heap beside the main one, for all threads. By itself it makes one for each, up to eight a core, and each keeps what it had once: `dsig_field::huge_alloc` tells it to, for
 /// the provers. A sequencer with 35 threads held 0.6 GB in 71 of them after 110 batches, and more with every one. To be called before there is another thread.
 fn few_heaps() {
@@ -1202,6 +1222,10 @@ pub struct KeygenOptions {
     /// Where proofs settle the batches: whether the vault is the one beside a verifier, which takes that program's receipts for the circuit that the network names
     /// (`$SOLANA_SQUARED_BATCH_CIRCUIT`) and pays a frozen vault's items on those of `escape_item.so`, or of the same program where `$SOLANA_SQUARED_ESCAPE_CIRCUIT` names one of its circuits, with stake and calls out in programs of their own. Without it the vault checks each proof itself.
     pub custody: bool,
+    /// Optional explicit batch circuit id (32 bytes) for a custody vault, taking precedence over `$SOLANA_SQUARED_BATCH_CIRCUIT`.
+    pub batch_circuit: Option<[u8; 32]>,
+    /// Optional explicit frozen-escape circuit id (32 bytes) for a custody vault, taking precedence over `$SOLANA_SQUARED_ESCAPE_CIRCUIT`.
+    pub escape_circuit: Option<[u8; 32]>,
     /// Sequence numbers and rounds of each that the members commit to keys for, an epoch. A member makes them all when it starts.
     pub max_seqs: u64,
     /// The same of the first epoch, if it is another number.
@@ -1313,6 +1337,8 @@ impl KeygenOptions {
             gpu: false,
             execution: L1ExecutionKind::in_room(ROOM),
             custody: false,
+            batch_circuit: None,
+            escape_circuit: None,
             max_seqs: MAX_SEQS,
             first_epoch: None,
             max_rounds: 4,
@@ -2063,8 +2089,14 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 Err(e) => Err(format!("{var}: {e}")),
             }
         };
-        let batch_circuit = pin("SOLANA_SQUARED_BATCH_CIRCUIT")?;
-        let raw_escape = pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?;
+        let batch_circuit = match o.batch_circuit {
+            Some(c) => c,
+            None => pin("SOLANA_SQUARED_BATCH_CIRCUIT")?,
+        };
+        let raw_escape = match o.escape_circuit {
+            Some(c) => c,
+            None => pin("SOLANA_SQUARED_ESCAPE_CIRCUIT")?,
+        };
         if batch_circuit != [0; 32] {
             crate::vault_program::check_circuit_id(&batch_circuit)?;
         }
@@ -2409,7 +2441,7 @@ pub struct LocalnetOptions {
     pub gated_pool: bool,
     pub name: Option<String>,
     pub public_url: Option<String>,
-    /// `solana_squared_sbf.so`; when it is not named `$SOLANA_SQUARED_SBF_SO`, and without that what [`crate::vault_program`] has.
+    /// The vault program; when `None`, `$SOLANA_SQUARED_SBF_SO` on a per-leg vault, or Lean's `vault_node.so` on a custody vault (ignoring `$SOLANA_SQUARED_SBF_SO`, which names the Rust per-leg vault).
     pub program: Option<PathBuf>,
     /// The `solana-squared` binary; `$SOLANA_SQUARED_BIN`, or the one running, when it is not named.
     pub binary: Option<PathBuf>,
@@ -2700,7 +2732,8 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
 /// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. On a cluster, the nodes that run already are left as they are. When this returns they all
 /// answer; on an error none that it started is left running.
 pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
-    let program = o.program.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_SBF_SO").map(PathBuf::from)).map(|p| canonical(&p)).transpose()?;
+    // Validate an explicit `--program` path before creating any files or directories.
+    let explicit_program = o.program.as_deref().map(canonical).transpose()?;
     let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {
         Some(b) => canonical(&b)?,
         None => std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?,
@@ -2729,6 +2762,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             ),
             None => (o.programs.clone(), o.program_id, o.execution.clone()),
         };
+        let (custody, execution) = custody_from_env(execution)?;
         let made = KeygenOptions::new(&dir);
         generate_cluster_configs(&KeygenOptions {
             name: o.name.clone().unwrap_or(made.name.clone()),
@@ -2739,6 +2773,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             base_port: o.base_port,
             gpu: o.gpu,
             execution,
+            custody,
             programs,
             program_id,
             trampoline_program_id: o.trampoline_program_id,
@@ -2769,6 +2804,22 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         })?;
     }
     let manifest = NetworkManifest::load(&network)?;
+    // A custody network uses Lean's `vault_node.so` unless `--program` explicitly overrides it;
+    // ignore `$SOLANA_SQUARED_SBF_SO`, which names the Rust per-leg vault, and note that clearly.
+    let program = match explicit_program {
+        Some(p) => Some(p),
+        None => match std::env::var_os("SOLANA_SQUARED_SBF_SO").filter(|s| !s.is_empty()) {
+            Some(env_so) if manifest.custody.is_some() => {
+                eprintln!(
+                    "note: ignoring SOLANA_SQUARED_SBF_SO ({}) on a custody network; using Lean's vault_node.so (pass --program to override)",
+                    Path::new(&env_so).display()
+                );
+                None
+            }
+            Some(env_so) => Some(canonical(&PathBuf::from(env_so))?),
+            None => None,
+        },
+    };
     // Before anything runs: no node of this program would.
     manifest.step_chain()?;
     let word = |p: &Path| p.to_string_lossy().into_owned();
