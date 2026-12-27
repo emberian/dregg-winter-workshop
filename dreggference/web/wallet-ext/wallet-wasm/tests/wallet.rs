@@ -112,6 +112,39 @@ fn leg(me: &Value) -> Value {
         "tx": { "step": { "salt": hex(&[1; 32]), "exits": [{ "to": hex(&[5; 32]), "lamports": "5000" }], "keys": [hex(&[2; 32])] } } } })
 }
 
+/// A leg by which the wallet buys 7 of a venue's right 3 and gives 2 of its right 4 back.
+fn rights_leg(me: &Value) -> Value {
+    json!({ "leg": { "ledger": "step", "scheme": "ed25519", "under": { "signer": { "key": me["publicKey"] } }, "key": hex(&[&[2; 32][..], &[0; 18]].concat()), "nonce": "3", "slot": "4",
+        "state": { "same": hex(&[0; 50]) }, "deltas": [{ "asset": "0", "delta": "-5000" }, { "asset": "9", "delta": "-60" }],
+        "rights": [{ "home": hex(&[6; 32]), "kind": "3", "delta": "7" }, { "home": hex(&[6; 32]), "kind": "4", "delta": "-2" }],
+        "tx": { "step": { "salt": hex(&[1; 32]), "exits": [], "keys": [hex(&[2; 32]), hex(&[6; 32])] } } } })
+}
+
+#[test]
+fn a_leg_shows_the_rights_that_come_and_go_and_they_are_signed() {
+    let g = rights_leg(&me());
+    let r = review(&g);
+    let text = text_of(&r);
+    assert!(text.contains("Receives: 7 of right 3 of ") && text.contains("Pays: 2 of right 4 of "), "{text}");
+    let digest = sign(&g, &r["shown"]).unwrap()["signedDigest"].clone();
+    for (at, field, to) in [(0, "delta", json!("8")), (0, "kind", json!("5")), (0, "home", json!(hex(&[7; 32]))), (1, "delta", json!("-3"))] {
+        let mut other = g.clone();
+        other["leg"]["rights"][at][field] = to;
+        assert_ne!(sign(&other, &review(&other)["shown"]).unwrap()["signedDigest"], digest, "{field}");
+        assert!(sign(&other, &r["shown"]).unwrap_err().contains("not the one that was shown"));
+    }
+    let mut none = g.clone();
+    none["leg"]["rights"] = json!([]);
+    let plain = sign(&none, &review(&none)["shown"]).unwrap()["signedDigest"].clone();
+    none["leg"].as_object_mut().unwrap().remove("rights");
+    assert_eq!(sign(&none, &review(&none)["shown"]).unwrap()["signedDigest"], plain, "a leg without rights is as it was");
+    assert_ne!(plain, digest);
+    // A ledger that runs its receivers issues none.
+    let mut g = g.clone();
+    g["leg"]["ledger"] = json!("kernel");
+    assert!(review(&g)["refused"].is_string());
+}
+
 #[test]
 fn a_leg_shows_who_is_paid_and_every_field_is_signed() {
     let me = me();
@@ -1547,6 +1580,7 @@ fn vectors_for_the_receiver() {
         lines.push(format!("{name} {} {}", s["signedDigest"].as_str().unwrap(), s["signature"].as_str().unwrap()));
     };
     vector("step_leg", leg(&me));
+    vector("rights_leg", rights_leg(&me));
     let mut kernel = leg(&me);
     kernel["leg"]["ledger"] = json!("kernel");
     // A message of the instance `[11; 50]` that pays 5 lamports above.

@@ -610,3 +610,29 @@ test("a name in a sealed envelope whose answer was lost is sealed to no second t
     assert.deepEqual([sealed, sent, (await ledger.activity())[0].status], [1, 1, "unconfirmed"], JSON.stringify(body));
   }
 });
+
+test("an act on a venue with rights is sent only where the wallet signed what the node reads", async () => {
+  const VENUE = "44".repeat(32), CELL = "66".repeat(32), net = { batches: 4, exits: {} }, { wallet, ledger } = played(net), sent = [], asked = [];
+  const quote = { home: VENUE, slot: "5", message_hex: h(50), tx: h(32), holder: HERE, keys: [HERE, VENUE, CELL], lamports: "-108750", asset: "7", amount: "0", rights: [{ kind: "3", asset: "9", change: "2", balance: "0" }] };
+  const node = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const { pathname } = new URL(url), say = ok => new Response(JSON.stringify({ ok }));
+    if (pathname === "/markets/quote") { asked.push(JSON.parse(init.body)); return say(quote); }
+    if (pathname === "/market") { sent.push(JSON.parse(init.body)); net.state = { slot: "10" }; return say({ home: VENUE }); }
+    if (pathname === "/next") return say({ seq: "4", slot: "9" });
+    return node(url, init);
+  };
+  let signs = h(50), leg;
+  wallet.approve = async r => { leg = r.leg; return { signature: "aa", signedDigest: signs }; };
+  const act = () => ledger.bearer("Bought", { do: "dealer_trade" }, q => q);
+  await act();
+  assert.deepEqual(leg.rights, [{ home: VENUE, kind: "3", delta: "2" }]);
+  assert.deepEqual(leg.deltas.map(d => [d.asset, String(d.delta)]), [["0", "-108750"]], "what does not move is not in it");
+  assert.deepEqual([leg.slot, leg.nonce, leg.tx.step.keys], ["5", "1", quote.keys]);
+  assert.equal(asked[0].of.payer.account.signature_hex, ""); assert.equal(sent[0].of.payer.account.signature_hex, "aa"); assert.deepEqual(sent[0].of.salt, asked[0].of.salt);
+  // The node means another transaction than the one that was signed; or quotes one that costs more than there is, or for somebody else.
+  signs = "ee".repeat(50); await assert.rejects(act(), /nothing was sent/); signs = h(50);
+  quote.lamports = "-9000001"; await assert.rejects(act(), /not enough SOL/); quote.lamports = "-108750";
+  quote.holder = PAID; await assert.rejects(act(), /another account/);
+  assert.equal(sent.length, 1);
+});

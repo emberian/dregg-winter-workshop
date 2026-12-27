@@ -8,6 +8,7 @@
 use dreggference_qwen_verify::claim::Ruling;
 use dsig_field::keccak::digest50_framed as digest50;
 use dsig_solana_wire::wind_out;
+use panzk_unimodular_clearing::scoring_dealer::derive_drg_right_sub_asset;
 
 use crate::credentials::{Present, Showing};
 use crate::engine::pq_wallet::Keyset;
@@ -224,6 +225,16 @@ record! {
 }
 
 record! {
+    /// Units of a right that the account `home` issues: a claim that its dealer sells, or a share of its liquidity.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Right {
+        home: H32,
+        kind: Num,
+        delta: Int,
+    }
+}
+
+record! {
     #[derive(Clone, Copy, Debug)]
     pub struct Exit {
         to: H32,
@@ -278,6 +289,8 @@ record! {
         slot: Num,
         state: State,
         deltas: Vec<Moved>,
+        /// What of others' rights comes to the account or leaves it in the same transaction, in its order. Its holder signs for that too.
+        rights: Option<Vec<Right>>,
         tx: Opened,
     }
 }
@@ -490,6 +503,14 @@ fn moved(ds: &[Moved]) -> Result<Vec<Effect>, String> {
     Ok(ds.iter().map(one).collect())
 }
 
+/// The ledger refuses a right that does not move, or that is named twice; here each is shown as it is signed.
+fn rights<'a>(all: &'a [Right], me: &'a [u8; 32]) -> impl Iterator<Item = Effect> + 'a {
+    all.iter().map(|r| {
+        let n = format!("{} of right {} of {}", r.delta.0.unsigned_abs(), r.kind.0, account(&solana_key(&r.home.0), me));
+        if r.delta.0 < 0 { effect(Level::Pay, "Pays", n) } else { effect(Level::Receive, "Receives", n) }
+    })
+}
+
 /// The digest of a leg, and of what the transaction it is in does.
 struct Legal<'a> {
     ledger: Ledger,
@@ -500,6 +521,7 @@ struct Legal<'a> {
     before: Digest,
     after: Digest,
     deltas: Vec<(u64, i64)>,
+    rights: &'a [Right],
     tx: &'a Opened,
 }
 
@@ -554,9 +576,19 @@ impl Legal<'_> {
         let moves = [of(true).next().map_or(0, |d| d.1) as u64, asset, amount as u64, 0];
         let under = short(&self.under.ok_or("a step ledger's leg names the account's key")?);
         let inst = short(&pinned(pins.instance, "instance name")?.0);
-        Ok(wide(&chain(&[
+        let leg = chain(&[
             short(tx), short(self.key), short(&self.after), moves, short(&self.before), under, inst, [1, self.nonce, self.slot, 0],
-        ])))
+        ]);
+        if self.rights.is_empty() {
+            return Ok(wide(&leg));
+        }
+        // `step/rights.rs`, `StepRightsBook::message`.
+        let each = self.rights.iter().flat_map(|r| {
+            let (home, kind) = (solana_key(&r.home.0), r.kind.0);
+            [short(&home), [kind, derive_drg_right_sub_asset(&home, kind), r.delta.0 as u64, 0]]
+        });
+        let blocks: Vec<_> = std::iter::once(leg).chain(each).collect();
+        Ok(digest50(b"solana-squared.owing-signature/v1", &[&wide(&chain(&blocks))]))
     }
 }
 
@@ -650,8 +682,12 @@ fn read_leg(g: &Leg, pins: &Pins, me: &Account) -> Result<Read, String> {
     }
     let legal = Legal {
         ledger: g.ledger, under: g.under.as_ref().map(KeyDesc::digest), key: &g.key.0, nonce: g.nonce.0, slot: g.slot.0, before, after,
-        deltas: g.deltas.iter().map(|d| (d.asset.0, d.delta.0)).collect(), tx: &g.tx,
+        deltas: g.deltas.iter().map(|d| (d.asset.0, d.delta.0)).collect(), rights: g.rights.as_deref().unwrap_or_default(), tx: &g.tx,
     };
+    if !legal.rights.is_empty() && g.ledger == Ledger::Kernel {
+        return Err("no account of this ledger issues rights".into());
+    }
+    effects.extend(rights(legal.rights, &me.public_key.0));
     let (of_tx, _, tx) = legal.transaction(pins, &me.public_key.0)?;
     effects.extend(of_tx);
     effects.push(info("Good for", format!("the account's update {}, in slot {} alone", g.nonce.0, g.slot.0)));
@@ -746,7 +782,7 @@ fn read_gate(g: &GateLeg, pins: &Pins, me: &Account) -> Result<Read, String> {
     let paid: u64 = flow.paid.iter().map(|p| p.1).sum();
     let legal = Legal {
         ledger: g.ledger, under: Some(key.digest()), key: &g.key.0, nonce: g.nonce.0, slot: g.slot.0, before: before.commitment(), after: after.commitment(),
-        deltas: if paid == 0 { Vec::new() } else { vec![(0, -i64::try_from(paid).map_err(|_| "an amount")?)] }, tx: &g.tx,
+        deltas: if paid == 0 { Vec::new() } else { vec![(0, -i64::try_from(paid).map_err(|_| "an amount")?)] }, rights: &[], tx: &g.tx,
     };
     let (_, exits, tx) = legal.transaction(pins, &me.public_key.0)?;
     if exits != flow.paid {
@@ -821,7 +857,7 @@ fn read_guarded(g: &GuardedLeg, pins: &Pins, me: &Account) -> Result<Read, Strin
     effects.push(info("Epochs", format!("freeze {}, keyset {}{}", before.freeze_epoch, before.keyset_epoch, if before.frozen { ", frozen" } else { "" })));
     let legal = Legal {
         ledger: g.ledger, under: Some(policy.digest()), key: &g.key.0, nonce: g.nonce.0, slot: g.slot.0, before: before.commitment(), after: after.commitment(),
-        deltas: g.deltas.iter().map(|d| (d.asset.0, d.delta.0)).collect(), tx: &g.tx,
+        deltas: g.deltas.iter().map(|d| (d.asset.0, d.delta.0)).collect(), rights: &[], tx: &g.tx,
     };
     let (of_tx, _, tx) = legal.transaction(pins, &me.public_key.0)?;
     effects.extend(of_tx);

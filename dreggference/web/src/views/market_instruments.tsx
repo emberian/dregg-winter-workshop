@@ -57,7 +57,7 @@ function publicKey(input: string) {
 
 // No signing key enters this page. A compatible account signer reviews the
 // action and independently reconstructs the next-slot bearer signing message.
-function Bearer(p: { desk: Desk; order: BearerOrder; label: string; account?: [() => string, (s: string) => void] }) {
+function Bearer(p: { desk: Desk; order: BearerOrder; label: string; name: string; account?: [() => string, (s: string) => void] }) {
   const [key, setKey] = p.account ?? createSignal("");
   const [sig, setSig] = createSignal("");
   const [salt, setSalt] = createSignal(fresh());
@@ -100,8 +100,19 @@ function Bearer(p: { desk: Desk; order: BearerOrder; label: string; account?: [(
     if ((receipt.home ?? receipt.dealer) !== latest.home) throw new Error("Unexpected receipt. Check your account before retrying.");
     return "Action accepted by the node.";
   });
+  const session = p.desk.session, own = () => { const a = good(session.view()?.account); return a?.mine && !session.elsewhere() ? a : undefined; };
+  const act = doing(async () => {
+    const order = p.order;
+    await session.act(l => l.bearer(p.name, order.action, q => checkBearer(q, order)));
+    p.desk.refresh();
+    return "Done. It is in your public account.";
+  });
   const exceeds = () => [p.order.cash, p.order.cash - actionFee, p.order.token?.amount ?? 0n].some(v => v <= -Q62 || v >= Q62);
   return <Show when={!exceeds()} fallback={<p role="alert">Reduce the quantity. The transfer including the fee exceeds the ledger limit.</p>}>
+    <Show when={own()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to do this with it.</p>}>
+      <p class="fine">With your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
+      <Go of={act} name={p.name} busy="Sending…" disabled={!online()} />
+    </Show>
     <details class="desk-sign"><summary>{p.label}</summary>
     <p class="fine">An external signer is required. The node sees your public account and order. Network fee {sol(actionFee)}.</p>
     <Field name="Account public key" value={key()} set={s => { setKey(s); setReview(); ask.clear(); send.clear(); }} />
@@ -237,7 +248,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
         <Show when={good(preview())}>{q => <>
           <Facts of={[["Dealer fee", sol(q().quote.fee)], ["Before network fee", amount(-q().order.cash)],
             ["Inventory after", q().quote.inventoryAfter[leg()]]]} />
-          <Bearer desk={p.desk} order={q().order} label="Review trade" />
+          <Bearer desk={p.desk} order={q().order} name={buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
         </>}</Show>
       </Show>
     </>}</Show>
@@ -426,7 +437,7 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
             ? "Carathéodory hull verified at current prices (" + d()!.hullAtoms.length + " support points)."
             : "Current hull unverified. Density and basket orders paused."}</p>
           <p class="fine">Payouts model the basket at expiry. A dealer trade moves public bearer units, separate from private claim notes.</p>
-          <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} order={t().order} label="Review basket" />}</Show>
+          <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} order={t().order} name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
           <Show when={m().outcome}><p>This market has settled. The chart shows hypothetical payoffs.</p></Show>
         </Show>
         <details><summary>Basket by leg</summary><Facts of={names().map((name, i) => [name, count(lots()[i]!)])} /></details>
@@ -910,7 +921,7 @@ export function LiveGauge(p: { desk: Desk }) {
             <p class="desk-line"><strong>{mode() === "deposit" ? "You deposit" : "You receive"}</strong>
               <span>{sol(v().order.cash < 0n ? -v().order.cash : v().order.cash)}
                 <Show when={v().order.token}>{t => <> + {fmt(t().amount < 0n ? -t().amount : t().amount)} of {asset(t().asset)}</>}</Show></span></p>
-            <Bearer desk={p.desk} account={account} order={v().order} label={mode() === "exit" ? "Review share exit" : "Review deposit"} />
+            <Bearer desk={p.desk} account={account} order={v().order} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
           </>}</Show>
           <h3>Accrued per share</h3>
           <Facts of={[["Fees (" + asset(g().venue.quote) + ")", perShare(g().venue.feePerShareQ62)],

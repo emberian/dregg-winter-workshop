@@ -16,6 +16,7 @@ use panzk_zkvm::solana_squared::guarded_wallet::{Devices, Formula, Move, Policy,
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::pq_wallet::{DeviceKeys, Keyset, check_signed};
 use panzk_zkvm::solana_squared::step::claims::{Claim, consent_digest};
+use panzk_zkvm::solana_squared::step::rights::StepRightsBook;
 use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, home_of, short, sig_ok, tx_of, wide};
 use panzk_zkvm::solana_squared::{Delta, Digest, LegStatement, solana_key};
 use pqtr_sched::Commitment;
@@ -58,6 +59,15 @@ fn the_browser_wallets_signatures_are_the_receivers() {
     };
     let tx = tx_of(&root(1), &[Crossing::value(root(5), 5000)], [root(2)].into_iter());
     of_devices("step_leg", &step(tx, &zero, -5000, &zero, &VkDesc::PqWallet(wallet.clone()).digest(), 3, 4));
+
+    // Seven of the right 3 that the account `[6; 32]` issues come, and two of its right 4 go back: the book of the transaction has the issuer's side of each beside the holder's.
+    let mut book = StepRightsBook::default();
+    book.issue(root(6), 3, root(2), 7).unwrap();
+    book.issue(root(6), 4, root(2), -2).unwrap();
+    let tx = tx_of(&root(1), &[], [root(2), root(6)].into_iter());
+    let moves = Moves { lamports: -5000, asset: 9, amount: -60 };
+    let claim = Claim::Leg { tx, key: root(2), commitment: short(&zero), moves, before: short(&zero), vk: short(&VkDesc::Signer(ed).digest()), nonce: 3, slot: 4 };
+    of_ed25519("rights_leg", &book.message(&inst, &claim).unwrap());
 
     // The floor of a treasury, whose interface's digest is `[1; 50]`.
     let floor = digest50_framed(b"solana-squared.vault-floor/v1", &[&[1; 50], &5000u64.to_le_bytes(), &4u64.to_le_bytes()]);

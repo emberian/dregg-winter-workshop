@@ -162,6 +162,13 @@ export async function stillIn(link: NonNullable<Entry["link"]>, payment: (seed: 
 }
 
 /** Who works the network: the wallet itself, or a page of ours that asks it through its Wallet Standard features. */
+/** What a node reads in an act on a venue with rights: what of them and of money comes to the account `holder`, or goes, and what its holder signs for the slot. */
+export type BearerQuote = {
+  home: string; slot: string; message_hex: string; tx: string; holder: string; keys: string[];
+  lamports: string; asset: string; amount: string;
+  rights: { kind: string; asset: string; change: string; balance: string }[];
+};
+
 export interface Party {
   /** Of a page, the module without keys. */
   readonly core: Core;
@@ -1239,6 +1246,27 @@ export class Ledger {
       }, async () => (await this.#mine()).nonce);
       const { asset } = await this.#markets(node), { seq } = await this.#at(node, n, before.slot);
       return { seq, moved: String(-net - FEE), detail: `${base > 0n ? "Got" : "Gave"} ${base > 0n ? base : -base} units of asset ${asset}.` };
+    });
+  }
+
+  /** An act on a venue that issues rights of its own: a dealer's claims, or shares of liquidity. `action` is what the node takes, but for who signs it; `check` holds the node's reading of it, which the
+   *  signature is over, against what the user read. It is for the next batch, and is not signed for another: the prices may be others by then. */
+  bearer(title: string, action: Record<string, unknown>, check: (q: BearerQuote) => BearerQuote): Promise<Entry> {
+    return this.#do(title, async () => {
+      const { node, n, me, here } = await this.#pinned(), before = await node.state(), a = await this.#mine();
+      const of = (signature: string) => ({ ...action, fee: new U64(FEE), salt: words(salt), payer: { account: { signer_pubkey_hex: me, signature_hex: signature } } });
+      const salt = hex(crypto.getRandomValues(new Uint8Array(32))), q = check(await node.marketQuote<BearerQuote>({ venue: "bearer_trade", of: of("") }));
+      if (q.holder !== here || !q.keys.includes(here) || !q.keys.includes(q.home)) throw new Error("The node quoted this for another account.");
+      const deltas = [{ asset: "0", delta: BigInt(q.lamports) }, { asset: q.asset, delta: BigInt(q.amount) }].filter(d => d.delta);
+      if (BigInt(a.lamports) + BigInt(q.lamports) < 0n) throw new Error("Your public account has not enough SOL for this.");
+      if ((a.asset === q.asset ? BigInt(a.tokens) : 0n) + BigInt(q.amount) < 0n) throw new Error("Your public account has not enough of the token for this.");
+      const signed = await this.wallet.approve({ leg: { ledger: "step", scheme: "ed25519", under: { signer: { key: me } }, key: here + "00".repeat(18), nonce: a.nonce, slot: q.slot, state: { same: a.commitment }, deltas,
+        rights: q.rights.map(r => ({ home: q.home, kind: r.kind, delta: r.change })), tx: { step: { salt, exits: [], keys: q.keys } } } });
+      // The wallet made what it signs from what the user read. The node reads the same, or the two mean different things.
+      if (signed.signedDigest !== q.message_hex) throw new Error("Somebody’s batch came first, so nothing was sent. Look at the price again.");
+      await node.market({ act: "claims", of: of(String(signed.signature)) });
+      const { seq } = await this.#at(node, n, before.slot);
+      return { seq, moved: q.lamports, detail: "" };
     });
   }
 

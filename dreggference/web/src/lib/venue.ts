@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Wire readers for Followed::write, AutopoieticLeg::to_bytes and the public
 // prefix of WalletAuthority's anonymous recovery statement. No proof is verified here.
+import type { BearerQuote } from "../../wallet-ext/src/ledger.ts";
 import { U64, words } from "../../wallet-ext/src/node.ts";
 import { Reader, hex } from "../../wallet-ext/src/wire.ts";
 
@@ -253,6 +254,7 @@ function word(n: bigint) {
   return hex(bytes);
 }
 
+export type { BearerQuote };
 export type BearerOrder = {
   home: string; slot: string; changes: { kind: bigint; delta: bigint }[];
   cash: bigint; token?: { asset: string; amount: bigint };
@@ -308,11 +310,6 @@ export function bearerAction(order: BearerOrder, signer: string, salt: string, s
     payer: { account: { signer_pubkey_hex: signer, signature_hex: signature } } };
 }
 
-export type BearerQuote = {
-  home: string; slot: string; message_hex: string; tx: string; holder: string;
-  lamports: string; asset: string; amount: string;
-  rights: { kind: string; asset: string; change: string; balance: string }[];
-};
 
 /** Check every displayed credit and debit against the local draft. The external
  * signer must independently derive the message from the reviewed action. */
