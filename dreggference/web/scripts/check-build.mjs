@@ -11,11 +11,14 @@ import { test } from "node:test";
 import { brotliDecompressSync } from "node:zlib";
 import { Core } from "../wallet-ext/src/core.ts";
 import { prover } from "../wallet-ext/src/prover.ts";
+import { onlyFrom } from "./cargo-cache.mjs";
 
 const web = resolve(import.meta.dirname, "..");
 const root = resolve(web, "../..");
 const cache = resolve(process.env.CARGO_TARGET_DIR || join(root, "target"), "wallet-wasm");
 const env = { ...process.env, CARGO_TARGET_DIR: cache };
+// The outputs there may be of another commit, whose tree was at this path before.
+if (existsSync(cache)) onlyFrom(cache, root);
 function run(cmd, args, cwd = web, extra = {}) {
   execFileSync(cmd, args, { cwd, env: { ...env, ...extra }, stdio: "inherit" });
 }
