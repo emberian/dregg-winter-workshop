@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceRelocA
+import PanZk.Zkvm.SbpfTwoLayouts.RelocA
 import Dsig.Tactics.KernelDecide
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemDsl
@@ -22,4 +22,4 @@ theorem reloc_memSplit_ok : oneRegionCheck false (SbpfChiplets.src SbpfChiplets.
 theorem reloc_rodata_ok : oneRegionCheck false (SbpfChiplets.src SbpfChiplets.rRodata "sbpf_rodata" SbpfChiplets.rodataProg) = true := by
   dsimp only [SbpfChiplets.src, SemM.regionC]; exact oneRegionCheck_sp false _ _ _ _ _ (by kernel_decide)
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

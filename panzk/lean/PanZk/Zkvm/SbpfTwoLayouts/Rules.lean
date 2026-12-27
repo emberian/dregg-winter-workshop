@@ -1,21 +1,21 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceBook
+import PanZk.Zkvm.SbpfTwoLayouts.Book
 import PanZk.Zkvm.SolanaSquaredBook.ClosedRules
 import PanZk.Zkvm.MlDsaBook.Rules
 import PanZk.Zkvm.SbpfSparseSound.Tree
 import Dsig.Tactics.StdAxioms
 
 /-!
-# Pure specifications and `SemBWP` rules for `SolanaSquaredSbpfEvidenceBook`
+# Pure specifications and `SemBWP` rules for `SbpfTwoLayouts.Book`
 
-Every helper in `SolanaSquaredSbpfEvidenceBook` (`pack`, `sponge`, `framed`, `inputIndex`,
+Every helper in `SbpfTwoLayouts.Book` (`pack`, `sponge`, `framed`, `inputIndex`,
 `dictionary`, `written`, `accounts`, `checkAccount`, `dataHash`, `payerPair`, `tokenPair`,
 `mintPair`, `guestPair`, `apartKeys`, `posted`, `leaves`, `programRoot`, `executionRoot`)
 has a pure functional model over `Word` / `List Word` / `Dg` and a `SemBWP` lemma equating
 the circuit's output wires to that model.
 -/
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRefine
@@ -599,10 +599,10 @@ theorem bwp_absorbBlocks (hp : MlDsaBook.IsPerm sponge) {z : Wire} (hzV : V z.id
 
 theorem bwp_sponge (hp : MlDsaBook.IsPerm sponge) (domain : Nat) (parts : List Part)
     (hparts : ∀ p ∈ parts, Below p.2 n) :
-    SemBWP mem sponge CallOk V g gVal n es (SbpfEvidence.sponge domain parts)
+    SemBWP mem sponge CallOk V g gVal n es (SbpfTwoLayouts.sponge domain parts)
       (fun o n' _ => n ≤ n' ∧ Below o n' ∧ o.length = 7 ∧
         vs V o = spongeSpec domain (parts.map fun p => (p.1, vs V p.2))) := by
-  unfold SbpfEvidence.sponge spongeSpec k
+  unfold SbpfTwoLayouts.sponge spongeSpec k
   refine (SemBWP.of_semWP (wp_constW (BitVec.ofNat 64 domain))).step ?_
   intro domW n1 _ _ ⟨l1, hdom, _, vdom⟩
   refine (bwp_pack (parts ++ [(1, [domW])]) ?_).step ?_
@@ -777,12 +777,12 @@ theorem bwp_absorbBlocks_logged (hp : MlDsaBook.IsPerm sponge) {z : Wire} (hzV :
 
 theorem bwp_sponge_logged (hp : MlDsaBook.IsPerm sponge) (domain : Nat) (hdom : domain ≠ 1) (parts : List Part)
     (hparts : ∀ p ∈ parts, Below p.2 n) :
-    SemBWP mem sponge CallOk V g gVal n es (SbpfEvidence.sponge domain parts)
+    SemBWP mem sponge CallOk V g gVal n es (SbpfTwoLayouts.sponge domain parts)
       (fun o n' _ => n ≤ n' ∧ Below o n' ∧ o.length = 7 ∧
         vs V o = spongeSpec domain (parts.map fun p => (p.1, vs V p.2)) ∧
         ∀ s ∈ spongeStates domain (parts.map fun p => (p.1, vs V p.2)),
           s.length = 25 ∧ sponge (s ++ p12List s)) := by
-  unfold SbpfEvidence.sponge spongeSpec spongeStates k
+  unfold SbpfTwoLayouts.sponge spongeSpec spongeStates k
   refine (SemBWP.of_semWP (wp_constW (BitVec.ofNat 64 domain))).step ?_
   intro domW n1 _ _ ⟨l1, hdomW, _, vdom⟩
   refine (bwp_pack (parts ++ [(1, [domW])]) ?_).step ?_
@@ -1119,4 +1119,4 @@ end BWP
   bwp_inputIndexGo bwp_inputIndex bwp_smear bwp_leaves bwp_dictionary
   bwp_accountsGo bwp_apartList bwp_apartKeys
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

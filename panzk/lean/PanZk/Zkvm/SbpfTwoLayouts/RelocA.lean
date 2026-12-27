@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceBook
+import PanZk.Zkvm.SbpfTwoLayouts.Book
 import PanZk.Zkvm.FpPcsLinkSound
 import PanZk.Zkvm.SbpfChipletSound.OpTab
 import Dsig.Tactics.KernelDecide
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRefine
@@ -458,4 +458,4 @@ theorem opTab_oneRegionCheck (tbl : List (List B64)) :
   rw [heq]
   kernel_decide
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

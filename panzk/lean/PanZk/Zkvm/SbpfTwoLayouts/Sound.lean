@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceRegions
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceLift
+import PanZk.Zkvm.SbpfTwoLayouts.Regions
+import PanZk.Zkvm.SbpfTwoLayouts.Lift
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -17,7 +17,7 @@ Composes:
    over `shifted mem run.base` with `< 2 ^ 31` fuel, returning `EntryOk` with `SparseLifted`.
 -/
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRefine
@@ -525,4 +525,4 @@ theorem sbpfEvidenceBook_sound {H : Comp} {Q : Asked} {mem : Heap} {sponge : Spo
   bookSem_fuel_le runs_subcall_fuel_lt outerContract_of_bookSem
   opTabBothOk_of_bookSem rec4_shifted_eq sbpfEvidenceBook_sound
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

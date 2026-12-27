@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceRelocA
+import PanZk.Zkvm.SbpfTwoLayouts.RelocA
 import Dsig.Tactics.KernelDecide
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemDsl
@@ -33,4 +33,4 @@ theorem reloc_tapeHash_ok : oneRegionCheck false SbpfSparse.tapeHashSrc = true :
 theorem reloc_branch_ok : oneRegionCheck false (SbpfChiplets.src SbpfChiplets.rBranch "sbpf_branch" SbpfChiplets.branchProg) = true := by
   dsimp only [SbpfChiplets.src, SemM.regionC]; exact oneRegionCheck_sp false _ _ _ _ _ (by kernel_decide)
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

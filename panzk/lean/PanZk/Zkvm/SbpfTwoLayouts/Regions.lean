@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceRules
+import PanZk.Zkvm.SbpfTwoLayouts.Rules
 import PanZk.Zkvm.SolanaSquaredBook.ClosedPaid
 import PanZk.Zkvm.SbpfSparseSound.Statement
 import Dsig.Tactics.StdAxioms
@@ -21,7 +21,7 @@ Proves `SemBWP` contracts for:
   the `1..64` claim stretch from `pre` to `post` returning `[count]`.
 -/
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRefine
@@ -498,7 +498,7 @@ structure EntryOk (H : Comp) (Q : Asked) (mem : Heap) (sponge : SpongeRel)
   out_count : (mem (mem retPtr).2).1 = count
   out_zero : (mem (mem retPtr).2).2 = 0#64
 
-/-! ## BWP rules for `ifW`, `cellsM`, and the remaining `SbpfEvidence` helpers -/
+/-! ## BWP rules for `ifW`, `cellsM`, and the remaining helpers -/
 
 section Helpers
 variable {H : Comp} {Q : Asked} {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
@@ -1267,7 +1267,7 @@ theorem bwp_posted (hs : IsComp H Q sponge) (hp : MlDsaBook.IsPerm sponge) (gT :
       SemBWP mem sponge CallOk V g gVal n3 es3
         (do
           let ks := (keys ++ [program, life]).map fun d => (32, d.wires)
-          let payload ← SbpfEvidence.sponge 1 ([← literal "SSQPLD01", (4, [headW])] ++ ks ++ [adv, ix])
+          let payload ← SbpfTwoLayouts.sponge 1 ([← literal "SSQPLD01", (4, [headW])] ++ ks ++ [adv, ix])
           let tx ← chainM (zeroD z) ((← hashD (headD payload) (zeroD z)) :: keys)
           let write : DW := ⟨← constW 6#64, z, z, z⟩
           let fee ← constW feeW
@@ -2736,4 +2736,4 @@ end Regions
   bwp_payerPair bwp_checkAccount bwp_tokenPair bwp_mintPair bwp_guestPair bwp_posted
   bwp_programRoot bwp_executionRoot touches_bwp project_bwp runOne_bwp entry_bwp
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceRelocB
+import PanZk.Zkvm.SbpfTwoLayouts.RelocB
 import Dsig.Tactics.StdAxioms
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRefine
@@ -1257,4 +1257,4 @@ theorem repeatedSparse_to_sparseCallBook {mem : Heap} {sponge : SpongeRel}
   outer_unique opTabBoth_sound opTab_bookSem_of_mem repeatedSparse_sub_to_sparse
   repeatedEntry_to_sparseEntry repeatedSparse_to_sparseCallBook
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

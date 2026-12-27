@@ -42,7 +42,7 @@ open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Permutation IsPerm Dg Word Record
   custodySpanBook_settles l1Backend Ends Seen)
 open PanZk.Zkvm.SolanaSquared.Closing (OrdersSay RightsSay Proofs insideBackend)
 open PanZk.Zkvm.SolanaSquared.Fold (dgS nameWords instAt ordersKey rightsKey)
-open PanZk.Zkvm.SolanaSquared.SbpfEvidence (headDgOf compToH)
+open PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts (headDgOf compToH)
 
 set_option autoImplicit false
 

@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceReloc1
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceReloc2
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceReloc3
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceReloc4
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceReloc5
+import PanZk.Zkvm.SbpfTwoLayouts.Reloc1
+import PanZk.Zkvm.SbpfTwoLayouts.Reloc2
+import PanZk.Zkvm.SbpfTwoLayouts.Reloc3
+import PanZk.Zkvm.SbpfTwoLayouts.Reloc4
+import PanZk.Zkvm.SbpfTwoLayouts.Reloc5
 import PanZk.Zkvm.SbpfSparseSound.WholeBook
 
-namespace PanZk.Zkvm.SolanaSquared.SbpfEvidence
+namespace PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRefine
@@ -156,4 +156,4 @@ theorem repeatedSparse_zero_ncarry :
   simp [heq] at h
   exact h.1.1.2
 
-end PanZk.Zkvm.SolanaSquared.SbpfEvidence
+end PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SolanaSquaredSbpfEvidenceSound
+import PanZk.Zkvm.SbpfTwoLayouts.Sound
 import SolanaLift.SolanaSquaredCustodySbpf
 import SolanaLift.SbpfZkExec.RuntimeCfg
 import SolanaLift.SbpfZkExec.Decode
@@ -12,13 +12,14 @@ import Dsig.Tooth
 /-!
 # Runtime soundness of the Joined sBPF Evidence Book (`sbpfEvidenceBook`)
 
-Bridges the PanZk whole-book theorem `PanZk.Zkvm.SolanaSquared.SbpfEvidence.sbpfEvidenceBook_sound`
+Bridges the PanZk whole-book theorem `PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts.sbpfEvidenceBook_sound`
 all the way to `SolanaLift.SolanaSquared.Received`, `Discharge.ok` / `Discharge.Hashed` under
 `withMarkedRuns`, and the `EvidenceBatch` / `Closing.Joined` contract consumed by `ClosingBook`
 region 20 (`SolanaSquaredSbpfClosing` / `SolanaSquaredCustodySbpf` ->
 `SolanaSquaredTop.settled_batch_is_the_runtimes`).
 
-**Scope**: covers the two instruction layouts (sBPF v3 counter, sBPF v0 SPL Token
+**Scope**: the book is `PanZk.Zkvm.SbpfTwoLayouts.Book`, which the general evidence book has replaced; for that one the
+theorem is still owed. It covers the two instruction layouts (sBPF v3 counter, sBPF v0 SPL Token
 `TransferChecked`), **no CPI**, and **no failed calls** (`exit_code == 0`). In `BookSays`,
 the fuel hypothesis `fi.toNat + 256 < 2 ^ 31` is discharged at `hslots` by the emitted
 verifier descriptor's fixed fuel word (`2 ^ 29` on the host).
@@ -60,7 +61,7 @@ open PanZk.Zkvm.SolanaSquared.Book (Comp Asked Dg D50 Word EvItem Discharge Chai
   headDg headD50 absorbed twoBlocks solanaBlocks instanceBlocks spill Seen)
 open PanZk.Zkvm.SolanaSquared.Closing (EvidenceBatch ledgerVk)
 open PanZk.Zkvm.SolanaSquared.Fold (dgS nameWords preAt instAt settledAt outsAt)
-open PanZk.Zkvm.SolanaSquared.SbpfEvidence
+open PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts
 
 set_option autoImplicit false
 
@@ -5712,7 +5713,7 @@ theorem sbpfEvidenceBook_tree_settles {M : Type} {H : Comp} {Q : Asked} {sponge 
     have h1 := run.image_stk.symm
     rw [run.image_eq, hspl] at h1
     have h2 : (heapWords mem 13#64 7).getD 12 0#64 = (mem (13#64 + BitVec.ofNat 64 6)).1 :=
-      (PanZk.Zkvm.SolanaSquared.SbpfEvidence.heapWords_getD mem 13#64 7 6 (by decide)).1
+      (PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts.heapWords_getD mem 13#64 7 6 (by decide)).1
     exact h1.trans h2
   refine ⟨fun h4 h8 => by rw [hstk, h4] at h8; exact absurd h8 (by decide),
     fun h64 => ⟨fun h8 => by rw [hstk, h64] at h8; exact absurd h8 (by decide),
@@ -5728,7 +5729,7 @@ word 17 (`(mem 28#64).2`, e.g. `0x100000000` when `0x100000120` is committed) is
   have h1 := run.image_text.symm
   rw [run.image_eq, hspl] at h1
   have h2 : (heapWords mem 22#64 7).getD 13 0#64 = (mem (22#64 + BitVec.ofNat 64 6)).2 :=
-    (PanZk.Zkvm.SolanaSquared.SbpfEvidence.heapWords_getD mem 22#64 7 6 (by decide)).2
+    (PanZk.Zkvm.SolanaSquared.SbpfTwoLayouts.heapWords_getD mem 22#64 7 6 (by decide)).2
   have htext : run.hdr.getD 36 0#64 = (mem 28#64).2 := h1.trans h2
   rw [htext, htv] at heq
   exact absurd heq (by decide)
