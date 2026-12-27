@@ -740,8 +740,10 @@ def run_jobs(tmp, lane, parent, tree, jobs, logs):
         for i, job in enumerate(desk_jobs):
             args = list(job.args)
             tests = expected(job)
+            # Generating files that main has not emitted yet counts against the desk's
+            # ten minutes, and alone may take fifteen.
             argv = [sys.executable, '-B', 'scripts/check.py', args[0], '--lane', lane, '--at', parent,
-                    '--patch', str(tmp / 'delta'), *args[1:]]
+                    '--limit', '30', '--patch', str(tmp / 'delta'), *args[1:]]
             answer = run(argv, 'desk', logs / f'desk-{i}.log', tests)
             if answer[0]:
                 return answer
