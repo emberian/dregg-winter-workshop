@@ -1,4 +1,4 @@
-// Compile the decisions of agents and of CommonsMind keeper steps, and under lean-native the
+// Compile custody input checks and decisions of agents and CommonsMind keeper steps, and under lean-native the
 // certificate kernels with their accelerator laws.
 // No Lake build, workspace writes or dependencies on a user's cached oleans.
 use std::{
@@ -16,7 +16,14 @@ struct Decisions {
     exports: &'static [(&'static str, &'static str, &'static str)],
 }
 
-const DECISIONS: [Decisions; 2] = [
+const DECISIONS: [Decisions; 3] = [
+    Decisions {
+        source: "PanZk/Zkvm/SolanaSquaredBook/CustodyInputC.lean",
+        exports: &[
+            ("dww_custody_kind", "uint64_t,uint64_t,uint64_t,uint64_t,uint64_t", "uint64_t"),
+            ("dww_custody_in_order", "uint64_t,uint64_t,uint64_t,uint64_t", "uint8_t"),
+        ],
+    },
     // What an agent may spend. The Rust has no copy of the rule.
     Decisions {
         source: "PanZk/Zkvm/SovereignSpend.lean",

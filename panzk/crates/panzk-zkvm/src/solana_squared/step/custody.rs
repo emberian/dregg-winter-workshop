@@ -50,14 +50,19 @@ fn bytes(x: &Root) -> [u8; 32] {
     wire::bytes(x)
 }
 
-/// The crossing a record of the vault's inbox enters the ledger as (Lean `EntersAs`).
+// Scalar exports of CustodyInputC.lean, signature-checked by build.rs.
+// SettleV3Kernel.custody_next proves their joint effect on the queue.
+unsafe extern "C" {
+    fn dww_custody_kind(a: u64, b: u64, c: u64, d: u64, decimals: u64) -> u64;
+    fn dww_custody_in_order(expected: u64, seq: u64, posted: u64, reference: u64) -> u8;
+}
+
+/// The crossing a record enters the ledger as (Lean `custodyCrossing`).
 pub fn crossing_of(r: &InboxRecordV3) -> Crossing {
-    let (to, back) = (key(&r.l2_recipient), key(&r.refund_to));
-    if r.mint == [0; 32] {
-        Crossing { to, n: r.amount, kind: wire::VALUE, data: carried(&back, &ZERO) }
-    } else {
-        Crossing { to, n: r.amount, kind: wire::token_kind(r.decimals), data: carried(&back, &key(&r.mint)) }
-    }
+    let mint = key(&r.mint);
+    // SAFETY: pure, unboxed Lean export with no pointers or initialization.
+    let kind = unsafe { dww_custody_kind(mint[0], mint[1], mint[2], mint[3], r.decimals.into()) };
+    Crossing { to: key(&r.l2_recipient), n: r.amount, kind, data: carried(&key(&r.refund_to), &mint) }
 }
 
 /// The vault's leaf of an exit (Lean `exitLeaf`): tokens with their mint and decimals; a call with the digest of what it calls; anything else lamports, for whoever
@@ -104,8 +109,11 @@ impl Custody {
         if b.deposits != records.iter().map(crossing_of).collect::<Vec<_>>() {
             return Err("the batch's entries are not these records".into());
         }
-        let first = b.ledger.inbox - b.deposits.len() as u64;
-        if records.iter().zip(first..).any(|(r, i)| r.seq != i || r.posted_slot > l1_ref_slot) {
+        let end = b.ledger.inbox;
+        let first = end.checked_sub(b.deposits.len() as u64).ok_or("more deposits than consumed entries")?;
+        // SAFETY: only unboxed integers cross the ABI. The deposit comparison above
+        // makes the length of first..end equal to the number of records.
+        if records.iter().zip(first..end).any(|(r, i)| unsafe { dww_custody_in_order(i, r.seq, r.posted_slot, l1_ref_slot) == 0 }) {
             return Err("a record out of its place, or posted after the slot".into());
         }
         if b.exits.len() > vault::MAX_EXITS_V3 {

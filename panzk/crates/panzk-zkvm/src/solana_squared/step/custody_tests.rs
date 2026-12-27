@@ -63,6 +63,33 @@ fn the_tags_are_the_vaults() {
     assert_eq!(settler(), [0x7469786520515353, 0x656f6877206f7420, 0x7474657320726576, 0x736968742064656c]);
 }
 
+#[test]
+fn linked_custody_input_checks() {
+    let mut r = record(0, &ONE, 123, 3, [0; 32], 255);
+    assert_eq!(crossing_of(&r).kind, wire::VALUE);
+    for byte in 0..32 {
+        r.mint = [0; 32];
+        r.mint[byte] = 0x80;
+        let x = crossing_of(&r);
+        assert_eq!(x.kind, wire::token_kind(255));
+        assert_eq!(x.data, carried(&key(&r.refund_to), &key(&r.mint)));
+    }
+    let one = Keys::new([14; 32]);
+    let mut ledger = Ledger::genesis(vec![(ONE, account(&one.vk(), &ZERO))], &[]).unwrap();
+    ledger.inbox = 7;
+    let mut b = Batch::new(names().instance(), &ledger);
+    let mut rs = [record(7, &ONE, 1_000, 0, [0; 32], 0), record(8, &ONE, 2_000, 0, [0; 32], 0)];
+    for entry in &mut rs {
+        entry.posted_slot = 50;
+        b.deposit_back(ONE, entry.amount, key(&entry.refund_to)).unwrap();
+    }
+    let closed = Closed::of(b, names(), &[]).unwrap();
+    assert!(Custody::new(closed.clone(), VAULT, rs.to_vec(), [0; 32], 50).is_ok());
+    assert!(Custody::new(closed.clone(), VAULT, rs.to_vec(), [0; 32], 49).is_err());
+    rs[1].seq = 7;
+    assert!(Custody::new(closed, VAULT, rs.to_vec(), [0; 32], u64::MAX).is_err());
+}
+
 /// Entries alone, through the force window: the run's words are the statement that the vault's functions make, with its chain over the records and no tree.
 #[test]
 fn entries_alone_are_the_vaults_statement() {
