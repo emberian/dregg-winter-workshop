@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredClosing
-import PanZk.Zkvm.SolanaSquaredStudio
+import PanZk.Zkvm.SolanaSquaredStudioLeg
 import PanZk.Zkvm.SolanaSquaredBook.SignedOrders
 
-/-! `ssq-closing-emit <dir>`: `solana_squared_closing`, a batch and the proofs of its claims as one proof, and `solana_squared_orders`, the orders of a transaction on a market. The two Studio books check collection updates against guest statements. -/
+/-! `ssq-closing-emit <dir>`: `solana_squared_closing`, a batch and the proofs of its claims as one proof, and `solana_squared_orders`, the orders of a transaction on a market. Studio emits both the guest request check and the bound child verifier. -/
 
 def main (args : List String) : IO Unit := do
   PanZk.Zkvm.SolanaSquared.Closing.main args
@@ -12,3 +12,5 @@ def main (args : List String) : IO Unit := do
     for mint in [true, false] do
       let book := PanZk.Zkvm.SolanaSquared.Studio.book mint
       PanZk.Zkvm.SolanaSquared.Fold.writeBook dir book.name book PanZk.Zkvm.SolanaSquared.Studio.abi
+      let bound := PanZk.Zkvm.SolanaSquared.Studio.boundBook mint
+      PanZk.Zkvm.SolanaSquared.Fold.writeBook dir bound.name bound ⟨4, 17⟩

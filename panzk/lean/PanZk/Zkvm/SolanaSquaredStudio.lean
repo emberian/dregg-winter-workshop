@@ -43,7 +43,10 @@ private def literal (s : String) : SemM Part := do
 without inserting any padding between parts. -/
 private def pack (parts : List Part) : SemM Part := do
   let z ← k 0
-  let mut words := #[z]
+  -- A part can start in the last partial word of its predecessor.
+  -- Reserve the carry by absolute position, including one word for padding.
+  let size := parts.foldl (fun n p => n + p.1) 0
+  let mut words := Array.replicate ((size+7)/8 + 1) z
   let mut len := 0
   for (n, xs) in parts do
     let mut atByte := len
@@ -52,7 +55,7 @@ private def pack (parts : List Part) : SemM Part := do
       let shift := (atByte % 8) * 8
       let lo ← if shift == 0 then pure x else shlW x (UInt8.ofNat shift)
       let hi ← if shift == 0 then pure z else shrW x (UInt8.ofNat (64 - shift))
-      words := (words.set! i (← xorW (words[i]?.getD z) lo)).push hi
+      words := (words.set! i (← xorW (words[i]?.getD z) lo)).set! (i+1) hi
       atByte := atByte + 8
     len := len + n
   return (len, words.toList.take ((len+7)/8))
@@ -217,6 +220,8 @@ def transitionM (mint : Bool) (start : Nat := 0) : SemM (DW × Request) := do
     let old ← leaf fields kind shown before moves
     let new ← leaf fields kind shown holder (← addKW moves 1#64)
     let changed ← replace pieces number path old new
+    -- The Studio's free handover uses the zero payment digest in art-wasm.
+    -- The shared ledger transaction is bound separately by boundEntry.
     let binding ← framed "solana-squared.collection.move/v1"
       [dg collection, dg account, dg zero, num number, dg old, dg new, dg envelope]
     return (← frame (← state processes changed count), ⟨← k 3, collection, account, [before], binding⟩)
