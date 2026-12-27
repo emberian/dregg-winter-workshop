@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What the committee keeps beside the ledger, with its root in the state of one account: a directory of handles with sealed payment links beside it, the
-//! studio's collection of generative pieces ([`panzk_zkvm::solana_squared::collection`]), and the doors that take a credential ([`crate::doors`]).
+//! The shared account commits to the directory, sealed payment links,
+//! the studio collection and credential doors. [`Book::seal`] updates
+//! their combined commitment once at the end of a batch. A light reader
+//! checks the account opening under the certified batch header.
 //!
-//! **Where the root is.** The directory ([`oblivious_naming`]) is no part of the ledger's program. Its root, with the chain of the letters and the studio's state, is the commitment of
-//! an account ([`commitment`]), so whoever checks an account under a batch's header ([`light_verify`](panzk_zkvm::solana_squared::step::settle::light_verify))
-//! has the root that the batch left, and every later batch keeps it until a name changes. A batch that changes names moves the account once, at its end ([`Book::seal`]).
+//! For a compact name, every member reconstructs the owner and notary
+//! checks and checks the registered Mosaic rows for the directory action.
+//! [`v2`] also checks the compact tables before closing. Legacy uploads,
+//! the studio and doors have their own rules. Members replay those too.
 //!
-//! **Who may change it.** The account's keys are no secret ([`keys`]): everybody computes them, and each batch that finds the next one due goes over to it. What makes a change good is that whoever makes the batch again
-//! gets the same root: each registration carries the proof that `obliviousNameCircuit` is satisfied, and [`Names`] applies it by the directory's own rules; each piece carries the proof of its
-//! RISC-V program, and the collection its own rules. No other action may touch the account ([`is_names`]). So a wrong directory or collection needs a quorum of the committee.
-//! Every ledger begins with this account ([`genesis`]).
-//! L1's proof does not speak of them: it says that the account's state is what the batch made it, and not what that state is of. A batch on a vault whose proofs L1
-//! checks leaves no claim to be shown, so a piece there is a move here and not a leg of a collection's own account.
-//!
-//! **What is public.** Each registration's key, owner root and sealed record. The key is a function of the name: a guess can be tested.
+//! A standalone [`directory account`](panzk_zkvm::solana_squared::step::closed::directory)
+//! has only the directory commitment and can use the paired program key.
+//! The shared account here still uses deterministic one-time signatures
+//! for the outer commitment. Everybody can compute these keys. The step
+//! proof binds the committed value, while committee replay checks how
+//! the node obtained it. [`is_names`] reserves this account at admission.
 //!
 //! **Letters.** On this ledger the payee signs too, so a payer pays an account that a fresh seed opens, and leaves the seed, sealed to the payment address in the payee's
 //! record ([`oblivious_naming::mail`]). Envelopes live in certified batch data. Snapshots carry just the count and chain.

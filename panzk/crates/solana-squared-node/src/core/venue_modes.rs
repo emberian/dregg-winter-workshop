@@ -84,6 +84,12 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
     let mut add = |venue: &str, address: [u8; 32], mode: ProofMode| {
         rows.push(json!({ "venue": venue, "address": hex::encode(address), "proofMode": mode }));
     };
+    // Members check every v2 directory step against the Mosaic rows.
+    // Notary and owner signatures, table openings, escrow, configuration
+    // and the outer studio/doors commitment are still checked natively.
+    if state.names.v2.setup.is_some() {
+        add("directoryV2", address_of(&crate::names::account()), CommitteeChecked);
+    }
     if let Some(pool) = &env.pool {
         let mode = ProofMode::pool(env);
         add("cpmm", address_of(&pool.pool), mode);

@@ -436,13 +436,37 @@ impl Default for State {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CHANGE_DRAIN_WORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl State {
+    /// Proposer, member, script replay and snapshot restoration all use
+    /// this path. Only a checked candidate becomes the live machine.
+    fn step(&mut self, judge: &impl od::Judge, action: &od::Action) -> Result<Option<od::Receipt>, String> {
+        let replay = panzk_zkvm::solana_squared::step::closed::directory::Replay::new(&self.machine, judge, action)?;
+        #[cfg(test)]
+        let replay = {
+            let mut replay = replay;
+            if matches!(action, od::Action::DrainForced(_)) && CHANGE_DRAIN_WORD.replace(false) {
+                replay.witness[12] ^= 1; // selected refusal
+            }
+            replay
+        };
+        let (after, receipt) = replay.verify()?;
+        self.machine = after;
+        Ok(receipt)
+    }
+
     pub fn expires(&self, slot: u64) -> bool {
         self.records.iter().any(|b| header(b).is_ok_and(|h| h.mode_tag == 2 && h.lease_expiry <= slot))
     }
 
     fn advance(&mut self, slot: u64) -> Result<(), String> {
-        self.machine.step(&Clock, &od::Action::AdvanceClock(slot)).map_err(err)?;
+        // A second action or seal at this slot has no new expiry to process.
+        if self.machine.slot() == slot { return Ok(()); }
+        self.step(&Clock, &od::Action::AdvanceClock(slot))?;
         self.records.retain(|b| header(b).is_ok_and(|h| self.machine.entry(&h.name_key).is_some()));
         Ok(())
     }
@@ -486,20 +510,20 @@ impl State {
         if forced {
             if h.record_seq != 1 { return Err("only a registration can be forced".into()); }
             let f = od::Forced { enqueued_slot: self.machine.slot(), of: r, payload_digest: od::Forced::digest(payload) };
-            self.machine.step(&judge, &od::Action::EnqueueForced(f)).map_err(err)?;
-            if self.machine.step(&judge, &od::Action::DrainForced(payload.to_vec())).map_err(err)?.is_some() {
+            self.step(&judge, &od::Action::EnqueueForced(f))?;
+            if self.step(&judge, &od::Action::DrainForced(payload.to_vec()))?.is_some() {
                 // Keep the refusal in the account and replay log. It does
                 // not consume a record slot or publish a living row.
                 return Ok(());
             }
             if occupied { return Err("inconsistent directory key index".into()); }
         } else if h.record_seq == 1 {
-            self.machine.step(&judge, &od::Action::Register(r, payload.to_vec())).map_err(err)?;
+            self.step(&judge, &od::Action::Register(r, payload.to_vec()))?;
         } else {
             let old = self.machine.entry(&r.name_key).ok_or("unknown living record")?;
             if old.mode != r.mode { return Err("cannot change the name mode".into()); }
             // The account checks the signer against the stored pin before installing the signed replacement.
-            self.machine.step(&judge, &od::Action::Update(update(scope, &raw)?, hex::decode(sig).map_err(err)?)).map_err(err)?;
+            self.step(&judge, &od::Action::Update(update(scope, &raw)?, hex::decode(sig).map_err(err)?))?;
         }
         if h.record_seq == 1 {
             self.next_slot = h.slot_idx.checked_add(1).ok_or("no more record slots")?;
@@ -589,7 +613,7 @@ impl State {
 
     fn close(&mut self, slot: u64) -> Result<(), String> {
         self.advance(slot)?;
-        self.machine.step(&Clock, &od::Action::SealBatch(slot)).map_err(err)?;
+        self.step(&Clock, &od::Action::SealBatch(slot))?;
         self.append(slot, Came::Batch, &[]);
         Ok(())
     }

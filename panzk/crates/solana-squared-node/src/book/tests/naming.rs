@@ -581,3 +581,26 @@ fn named_wallet_honors_limits_and_anonymous_recovery_delay() {
     // Of the three openings sent, the accepted one alone took a lane.
     assert_eq!(view.requests, 1);
 }
+
+#[test]
+fn a_member_rejects_a_changed_directory_drain_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut t, scope, notary) = cluster(dir.path(), None, vec![]);
+    let before = t.state.clone();
+    let op = register(&scope, &principal(7), &notary, [17; 50], vec![]);
+    let a = t.batch(&[], vec![item(op)], &[]);
+    assert!(a.results[0].is_ok());
+    let script = Script::from_bytes(&a.script.to_bytes()).unwrap();
+    let accepted = |member: &mut Env| {
+        again(member, &before, &script, &a.header).is_ok_and(|s| s.made == a.after.made)
+    };
+    assert!(accepted(&mut t.member));
+    names::v2::CHANGE_DRAIN_WORD.set(true);
+    assert!(!accepted(&mut t.member));
+    assert!(!names::v2::CHANGE_DRAIN_WORD.get());
+    assert!(accepted(&mut t.member));
+    let venues = crate::core::venue_modes::venue_proofs(&t.member, &t.state);
+    let row = venues.iter().find(|v| v["venue"] == "directoryV2").unwrap();
+    assert_eq!(row["proofMode"], "committee_checked");
+    assert_eq!(row["address"], hex::encode(address_of(&names::account())));
+}
