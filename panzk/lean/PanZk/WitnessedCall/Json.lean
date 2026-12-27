@@ -499,6 +499,17 @@ def takeNum : Bytes → Bytes × Bytes
 /-- What may follow a number in a document: nothing, or a byte that cannot extend it. -/
 def NumStop (r : Bytes) : Prop := ∀ b r', r = b :: r' → isNumByte b = false
 
+/-- Executable check for `NumStop`. -/
+def checkNumStop : Bytes → Bool
+  | [] => true
+  | b :: _ => !isNumByte b
+
+theorem checkNumStop_ok {r : Bytes} (h : checkNumStop r = true) : NumStop r := by
+  intro b r' heq
+  subst heq
+  simp only [checkNumStop, Bool.not_eq_true'] at h
+  exact h
+
 theorem takeNum_append (l r : Bytes) (hl : l.all isNumByte = true) (hr : NumStop r) :
     takeNum (l ++ r) = (l, r) := by
   induction l with
@@ -509,6 +520,10 @@ theorem takeNum_append (l r : Bytes) (hl : l.all isNumByte = true) (hr : NumStop
   | cons b l ih =>
     simp only [List.all_cons, Bool.and_eq_true] at hl
     simp [takeNum, hl.1, ih hl.2]
+
+theorem takeNum_append_of_check (l r : Bytes) (hl : l.all isNumByte = true) (hr : checkNumStop r = true) :
+    takeNum (l ++ r) = (l, r) :=
+  takeNum_append l r hl (checkNumStop_ok hr)
 
 mutual
 /-- Canonical serialization (RFC 8785 for the strings and the layout; numbers as written). -/
@@ -614,6 +629,90 @@ def JList.NumsOk : JList → Prop
 def JObj.NumsOk : JObj → Prop
   | .nil => True
   | .cons _ v rest => v.NumsOk ∧ rest.NumsOk
+end
+
+mutual
+/-- Executable RFC 8259 number check on JSON values, arrays, and objects. -/
+def checkJValNumsOk : JVal → Bool
+  | .num l => numLexOk l
+  | .arr xs => checkJListNumsOk xs
+  | .obj ms => checkJObjNumsOk ms
+  | _ => true
+def checkJListNumsOk : JList → Bool
+  | .nil => true
+  | .cons v rest => checkJValNumsOk v && checkJListNumsOk rest
+def checkJObjNumsOk : JObj → Bool
+  | .nil => true
+  | .cons _ v rest => checkJValNumsOk v && checkJObjNumsOk rest
+end
+
+mutual
+theorem checkJValNumsOk_ok : ∀ (v : JVal), checkJValNumsOk v = true → v.NumsOk
+  | .null, _ => trivial
+  | .bool _, _ => trivial
+  | .num _, h => h
+  | .str _, _ => trivial
+  | .arr xs, h => checkJListNumsOk_ok xs h
+  | .obj ms, h => checkJObjNumsOk_ok ms h
+theorem checkJListNumsOk_ok : ∀ (xs : JList), checkJListNumsOk xs = true → xs.NumsOk
+  | .nil, _ => trivial
+  | .cons v rest, h => by
+    simp only [checkJListNumsOk, Bool.and_eq_true] at h
+    exact ⟨checkJValNumsOk_ok v h.1, checkJListNumsOk_ok rest h.2⟩
+theorem checkJObjNumsOk_ok : ∀ (ms : JObj), checkJObjNumsOk ms = true → ms.NumsOk
+  | .nil, _ => trivial
+  | .cons _ v rest, h => by
+    simp only [checkJObjNumsOk, Bool.and_eq_true] at h
+    exact ⟨checkJValNumsOk_ok v h.1, checkJObjNumsOk_ok rest h.2⟩
+end
+
+mutual
+/-- Structural boolean equality on `JVal`, `JList`, and `JObj`. -/
+def jvalEqb : JVal → JVal → Bool
+  | .null, .null => true
+  | .bool a, .bool b => a == b
+  | .num a, .num b => decide (a = b)
+  | .str a, .str b => decide (a = b)
+  | .arr a, .arr b => jlistEqb a b
+  | .obj a, .obj b => jobjEqb a b
+  | _, _ => false
+def jlistEqb : JList → JList → Bool
+  | .nil, .nil => true
+  | .cons a as, .cons b bs => jvalEqb a b && jlistEqb as bs
+  | _, _ => false
+def jobjEqb : JObj → JObj → Bool
+  | .nil, .nil => true
+  | .cons k1 v1 r1, .cons k2 v2 r2 => decide (k1 = k2) && jvalEqb v1 v2 && jobjEqb r1 r2
+  | _, _ => false
+end
+
+mutual
+theorem jvalEqb_eq : ∀ {a b : JVal}, jvalEqb a b = true → a = b
+  | .null, .null, _ => rfl
+  | .bool a, .bool b, h => by cases a <;> cases b <;> simp [jvalEqb] at h ⊢
+  | .num a, .num b, h => by simp only [jvalEqb, decide_eq_true_eq] at h; rw [h]
+  | .str a, .str b, h => by simp only [jvalEqb, decide_eq_true_eq] at h; rw [h]
+  | .arr a, .arr b, h => congrArg JVal.arr (jlistEqb_eq h)
+  | .obj a, .obj b, h => congrArg JVal.obj (jobjEqb_eq h)
+  | .null, .bool _, h | .null, .num _, h | .null, .str _, h | .null, .arr _, h | .null, .obj _, h
+  | .bool _, .null, h | .bool _, .num _, h | .bool _, .str _, h | .bool _, .arr _, h | .bool _, .obj _, h
+  | .num _, .null, h | .num _, .bool _, h | .num _, .str _, h | .num _, .arr _, h | .num _, .obj _, h
+  | .str _, .null, h | .str _, .bool _, h | .str _, .num _, h | .str _, .arr _, h | .str _, .obj _, h
+  | .arr _, .null, h | .arr _, .bool _, h | .arr _, .num _, h | .arr _, .str _, h | .arr _, .obj _, h
+  | .obj _, .null, h | .obj _, .bool _, h | .obj _, .num _, h | .obj _, .str _, h | .obj _, .arr _, h => by
+    simp [jvalEqb] at h
+theorem jlistEqb_eq : ∀ {a b : JList}, jlistEqb a b = true → a = b
+  | .nil, .nil, _ => rfl
+  | .cons a as, .cons b bs, h => by
+    simp only [jlistEqb, Bool.and_eq_true] at h
+    rw [jvalEqb_eq h.1, jlistEqb_eq h.2]
+  | .nil, .cons _ _, h | .cons _ _, .nil, h => by simp [jlistEqb] at h
+theorem jobjEqb_eq : ∀ {a b : JObj}, jobjEqb a b = true → a = b
+  | .nil, .nil, _ => rfl
+  | .cons k1 v1 r1, .cons k2 v2 r2, h => by
+    simp only [jobjEqb, Bool.and_eq_true, decide_eq_true_eq] at h
+    rw [h.1.1, jvalEqb_eq h.1.2, jobjEqb_eq h.2]
+  | .nil, .cons _ _ _, h | .cons _ _ _, .nil, h => by simp [jobjEqb] at h
 end
 
 mutual
@@ -982,6 +1081,93 @@ def TObj.KeysDistinct : TObj → Prop
 def TObj.keys : TObj → List Bytes
   | .nil => []
   | .cons k _ rest => k :: rest.keys
+end
+
+mutual
+/-- Executable RFC 8259 number check on template values, lists, and objects. -/
+def checkTValNumsOk : TVal → Bool
+  | .num l => numLexOk l
+  | .arr xs => checkTListNumsOk xs
+  | .obj ms => checkTObjNumsOk ms
+  | _ => true
+def checkTListNumsOk : TList → Bool
+  | .nil => true
+  | .cons v rest => checkTValNumsOk v && checkTListNumsOk rest
+def checkTObjNumsOk : TObj → Bool
+  | .nil => true
+  | .cons _ v rest => checkTValNumsOk v && checkTObjNumsOk rest
+end
+
+mutual
+theorem checkTValNumsOk_ok : ∀ (t : TVal), checkTValNumsOk t = true → t.NumsOk
+  | .null, _ => trivial
+  | .bool _, _ => trivial
+  | .num _, h => h
+  | .str _, _ => trivial
+  | .arr xs, h => checkTListNumsOk_ok xs h
+  | .obj ms, h => checkTObjNumsOk_ok ms h
+theorem checkTListNumsOk_ok : ∀ (xs : TList), checkTListNumsOk xs = true → xs.NumsOk
+  | .nil, _ => trivial
+  | .cons v rest, h => by
+    simp only [checkTListNumsOk, Bool.and_eq_true] at h
+    exact ⟨checkTValNumsOk_ok v h.1, checkTListNumsOk_ok rest h.2⟩
+theorem checkTObjNumsOk_ok : ∀ (ms : TObj), checkTObjNumsOk ms = true → ms.NumsOk
+  | .nil, _ => trivial
+  | .cons _ v rest, h => by
+    simp only [checkTObjNumsOk, Bool.and_eq_true] at h
+    exact ⟨checkTValNumsOk_ok v h.1, checkTObjNumsOk_ok rest h.2⟩
+end
+
+theorem sz_le_serMembers_of_check (ms : JObj) (h : checkJObjNumsOk ms = true) :
+    ms.sz ≤ 2 * (serMembers ms).length :=
+  sz_le_serMembers ms (checkJObjNumsOk_ok ms h)
+
+theorem parse_render_of_check (σ : Nat → Bytes) (t : TVal) (ht : checkTValNumsOk t = true) :
+    parse (render σ t.skel) = some (t.fill σ) :=
+  parse_render σ t (checkTValNumsOk_ok t ht)
+
+theorem fillL_numsOk_of_check (σ : Nat → Bytes) (xs : TList) (h : checkTListNumsOk xs = true) :
+    (xs.fill σ).NumsOk :=
+  fillL_numsOk σ xs (checkTListNumsOk_ok xs h)
+
+theorem fillO_numsOk_of_check (σ : Nat → Bytes) (ms : TObj) (h : checkTObjNumsOk ms = true) :
+    (ms.fill σ).NumsOk :=
+  fillO_numsOk σ ms (checkTObjNumsOk_ok ms h)
+
+mutual
+/-- Executable distinct-key check on template values, lists, and objects. -/
+def checkTValKeysDistinct : TVal → Bool
+  | .arr xs => checkTListKeysDistinct xs
+  | .obj ms => decide ms.keys.Nodup && checkTObjKeysDistinct ms
+  | _ => true
+def checkTListKeysDistinct : TList → Bool
+  | .nil => true
+  | .cons v rest => checkTValKeysDistinct v && checkTListKeysDistinct rest
+def checkTObjKeysDistinct : TObj → Bool
+  | .nil => true
+  | .cons _ v rest => checkTValKeysDistinct v && checkTObjKeysDistinct rest
+end
+
+mutual
+theorem checkTValKeysDistinct_ok : ∀ (t : TVal), checkTValKeysDistinct t = true → t.KeysDistinct
+  | .null, _ => trivial
+  | .bool _, _ => trivial
+  | .num _, _ => trivial
+  | .str _, _ => trivial
+  | .arr xs, h => checkTListKeysDistinct_ok xs h
+  | .obj ms, h => by
+    simp only [checkTValKeysDistinct, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1, checkTObjKeysDistinct_ok ms h.2⟩
+theorem checkTListKeysDistinct_ok : ∀ (xs : TList), checkTListKeysDistinct xs = true → xs.KeysDistinct
+  | .nil, _ => trivial
+  | .cons v rest, h => by
+    simp only [checkTListKeysDistinct, Bool.and_eq_true] at h
+    exact ⟨checkTValKeysDistinct_ok v h.1, checkTListKeysDistinct_ok rest h.2⟩
+theorem checkTObjKeysDistinct_ok : ∀ (ms : TObj), checkTObjKeysDistinct ms = true → ms.KeysDistinct
+  | .nil, _ => trivial
+  | .cons _ v rest, h => by
+    simp only [checkTObjKeysDistinct, Bool.and_eq_true] at h
+    exact ⟨checkTValKeysDistinct_ok v h.1, checkTObjKeysDistinct_ok rest h.2⟩
 end
 
 end PanZk.WitnessedCall

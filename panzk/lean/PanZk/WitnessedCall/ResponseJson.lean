@@ -469,6 +469,34 @@ def JsonIds.Agrees (ids : JsonIds) (C : Nat → RegionContract) : Prop :=
   C ids.val = valC ∧ (∀ i < 7, C (ids.kind + i) = valC) ∧
     C ids.tail = tailC ∧ C ids.members = membersC
 
+/-- Assign `valC`, `tailC`, and `membersC` to `ids` on top of a base contract table. -/
+def JsonIds.assign (ids : JsonIds) (base : Nat → RegionContract) (r : Nat) : RegionContract :=
+  if r = ids.tail then tailC
+  else if r = ids.members then membersC
+  else if r = ids.val ∨ (ids.kind ≤ r ∧ r < ids.kind + 7) then valC
+  else base r
+
+/-- Executable disjointness check on `ids`. -/
+def JsonIds.checkDisjoint (ids : JsonIds) : Bool :=
+  decide (ids.val ≠ ids.tail) && decide (ids.val ≠ ids.members) &&
+  decide (ids.tail ≠ ids.members) &&
+  decide (ids.tail < ids.kind ∨ ids.kind + 7 ≤ ids.tail) &&
+  decide (ids.members < ids.kind ∨ ids.kind + 7 ≤ ids.members)
+
+theorem JsonIds.assign_agrees (ids : JsonIds) (base : Nat → RegionContract)
+    (h : ids.checkDisjoint = true) : ids.Agrees (ids.assign base) := by
+  simp only [JsonIds.checkDisjoint, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hvt, hvm⟩, htm⟩, htk⟩, hmk⟩ := h
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp [JsonIds.assign, hvt, hvm]
+  · intro i hi
+    have h1 : ids.kind + i ≠ ids.tail := by omega
+    have h2 : ids.kind + i ≠ ids.members := by omega
+    have h3 : ids.kind ≤ ids.kind + i ∧ ids.kind + i < ids.kind + 7 := by omega
+    simp [JsonIds.assign, h1, h2, h3.1, h3.2]
+  · simp [JsonIds.assign]
+  · simp [JsonIds.assign, Ne.symm htm]
+
 /-! ## 3. The regions -/
 
 /-- `json_val`. -/
@@ -1069,3 +1097,4 @@ end PanZk.WitnessedCall.Resp
   PanZk.WitnessedCall.Resp.num_satisfies PanZk.WitnessedCall.Resp.str_satisfies
   PanZk.WitnessedCall.Resp.arr_satisfies PanZk.WitnessedCall.Resp.obj_satisfies
   PanZk.WitnessedCall.Resp.tail_satisfies PanZk.WitnessedCall.Resp.members_satisfies
+  PanZk.WitnessedCall.Resp.JsonIds.assign_agrees

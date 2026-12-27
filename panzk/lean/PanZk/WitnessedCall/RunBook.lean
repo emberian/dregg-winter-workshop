@@ -163,6 +163,32 @@ some returned word. -/
 def AnchorsHold (C : Nat → RegionContract) (mem : Heap) (anchors : List (Nat × BitVec 64)) : Prop :=
   ∀ p ∈ anchors, ∃ ret, C p.1 mem 0#64 0#64 [p.2] ret
 
+/-- Construct `CallsAt` from return pointers satisfying `Call` at consecutive heap cells from `p`. -/
+theorem callsAt_of_rets (Call : RegionContract) (mem : Heap) :
+    ∀ (p : BitVec 64) (rets : List (BitVec 64)),
+      (∀ i, (hi : i < rets.length) → Call mem (mem (p + BitVec.ofNat 64 i)).1 0#64 [] rets[i]) →
+      CallsAt Call mem p (rets.map (recWords mem))
+  | _, [], _ => trivial
+  | p, ret :: rest, h => by
+    refine ⟨⟨ret, ?_, rfl⟩, callsAt_of_rets Call mem (p + 1#64) rest fun i hi => ?_⟩
+    · have h0 := h 0 (Nat.zero_lt_succ _)
+      simpa using h0
+    · have h1 := h (i + 1) (Nat.succ_lt_succ hi)
+      rw [BitVec.add_assoc]
+      have heq : (1#64 : BitVec 64) + BitVec.ofNat 64 i = BitVec.ofNat 64 (i + 1) := by
+        rw [show (1#64 : BitVec 64) = BitVec.ofNat 64 1 from rfl, BitVec.add_comm, ← BitVec.ofNat_add]
+      rw [heq]
+      exact h1
+
+/-- Construct `AnchorsHold` from per-anchor return witnesses satisfying each anchor's region contract. -/
+theorem anchorsHold_of_witnesses (C : Nat → RegionContract) (mem : Heap)
+    (ws : List ((Nat × BitVec 64) × BitVec 64))
+    (h : ∀ w ∈ ws, C w.1.1 mem 0#64 0#64 [w.1.2] w.2) :
+    AnchorsHold C mem (ws.map Prod.fst) := by
+  intro p hp
+  obtain ⟨w, hw, rfl⟩ := List.mem_map.mp hp
+  exact ⟨w.2, h w hw⟩
+
 /-- **`run_root`'s contract** on `(adv, n)`: what the anchors certify (`Anch`), and `n` roots, each
 the root a status-0 run of the call entry returned on the advice listed at its position from cell
 `(mem adv).1`, and the returned record holds their fold from the starting words. -/
@@ -394,6 +420,20 @@ theorem foldRoots_concat (H : Hash8) (a : List (BitVec 64)) (rs : List (List (Bi
 def FoldHashed (H : Hash8) (a : List (BitVec 64)) (rs : List (List (BitVec 64))) (x : List (BitVec 64)) : Prop :=
   ∃ pre r post, rs = pre ++ r :: post ∧ x = foldRoots H a pre ++ r
 
+private theorem list_split_at {α : Type} :
+    ∀ (l : List α) (i : Nat) (hi : i < l.length), l = l.take i ++ l[i] :: l.drop (i + 1)
+  | [], _, hi => absurd hi (Nat.not_lt_zero _)
+  | _ :: _, 0, _ => rfl
+  | x :: xs, i + 1, hi => by
+    simp only [List.take_succ_cons, List.getElem_cons_succ, List.drop_succ_cons, List.cons_append]
+    exact congrArg (x :: ·) (list_split_at xs i (Nat.lt_of_succ_lt_succ hi))
+
+/-- The `i`-th input hashed by `foldRoots H a rs` satisfies `FoldHashed`. -/
+theorem foldHashed_at (H : Hash8) (a : List (BitVec 64)) (rs : List (List (BitVec 64)))
+    (i : Nat) (hi : i < rs.length) :
+    FoldHashed H a rs (foldRoots H a (rs.take i) ++ rs[i]) :=
+  ⟨rs.take i, rs[i], rs.drop (i + 1), list_split_at rs i hi, rfl⟩
+
 private theorem pins_rev (H : Hash8) (a a' : List (BitVec 64)) :
     ∀ (L L' : List (List (BitVec 64))), (∀ r ∈ L, r.length = 4) → (∀ r ∈ L', r.length = 4) →
       L.length = L'.length → foldRoots H a L.reverse = foldRoots H a' L'.reverse →
@@ -465,3 +505,5 @@ end PanZk.WitnessedCall.Run
 
 #assert_std_axioms PanZk.WitnessedCall.Run.step_satisfies PanZk.WitnessedCall.Run.root_satisfies
   PanZk.WitnessedCall.Run.foldRoots_pins
+  PanZk.WitnessedCall.Run.callsAt_of_rets PanZk.WitnessedCall.Run.anchorsHold_of_witnesses
+  PanZk.WitnessedCall.Run.foldHashed_at

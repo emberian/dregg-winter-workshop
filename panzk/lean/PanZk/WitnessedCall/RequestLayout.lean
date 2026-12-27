@@ -614,7 +614,32 @@ theorem request_of_layout (method target host : Bytes) (headers : List (Bytes ×
     obtain ⟨o, ho⟩ := hole_run method target host headers skel views bodyLens credLens i hi hv
     exact hlen o i _ ho
 
+/-- Executable check for `ViewOk`. -/
+def checkViewOk (views : Nat → HoleView) (i : Nat) : Bool :=
+  match views i with
+  | .shown v => decide (utf8Run 0 v = 0) && v.all (fun b => decide (b < 256))
+  | .hidden => true
+  | .committed c => decide (c.length = 32) && c.all (fun b => decide (b < 256))
+
+theorem checkViewOk_ok {views : Nat → HoleView} {i : Nat} (h : checkViewOk views i = true) :
+    ViewOk views i := by
+  unfold checkViewOk at h
+  unfold ViewOk
+  cases hv : views i with
+  | hidden => trivial
+  | shown v =>
+    rw [hv] at h
+    dsimp only at h
+    simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1, fun b hb => h.2 b hb⟩
+  | committed c =>
+    rw [hv] at h
+    dsimp only at h
+    simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1, fun b hb => h.2 b hb⟩
+
 end PanZk.WitnessedCall
 
 #assert_std_axioms PanZk.WitnessedCall.requestPieces_fill PanZk.WitnessedCall.layout_of_checks
   PanZk.WitnessedCall.request_of_layout PanZk.WitnessedCall.hole_run PanZk.WitnessedCall.mem_skelHoles
+  PanZk.WitnessedCall.checkViewOk_ok

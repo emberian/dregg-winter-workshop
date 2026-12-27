@@ -272,6 +272,21 @@ theorem Venue.Took.canon {S I R : Type} {E : Venue S I R} {order : Slip → I} {
   | [], _, _, _ => fun _ m => absurd m List.not_mem_nil
   | _ :: _, _, _, ⟨c, _, h⟩ => List.forall_mem_cons.2 ⟨c, Venue.Took.canon h⟩
 
-#assert_std_axioms swapped_spec Venue.zero_inflation Venue.telescopes Venue.settles_as_transactions flat_inj Venue.Took.runs
+/-- Converse of `Venue.Took.runs`: canonical slips whose answers match `E.runs` take `p` to `q`. -/
+theorem Venue.took_of_runs {S I R : Type} {E : Venue S I R} {order : Slip → I} {answer : Slip → R} :
+    ∀ {ks : List Slip} {p q : S},
+      (∀ k ∈ ks, k.Canon) →
+      E.runs p (ks.map order) = (q, ks.map fun k => (order k, answer k)) →
+      E.Took order answer p ks q
+  | [], _, _, _, h => by
+    simp only [List.map_nil, Venue.runs, Prod.mk.injEq] at h
+    exact h.1
+  | k :: ks, p, q, hc, h => by
+    simp only [List.map_cons, Venue.runs, Prod.mk.injEq, List.cons.injEq] at h
+    obtain ⟨h1, ⟨_, h2⟩, h3⟩ := h
+    exact ⟨hc k List.mem_cons_self, h2,
+      Venue.took_of_runs (fun x hx => hc x (List.mem_cons_of_mem _ hx)) (Prod.ext h1 h3)⟩
+
+#assert_std_axioms swapped_spec Venue.zero_inflation Venue.telescopes Venue.settles_as_transactions flat_inj Venue.Took.runs Venue.took_of_runs
 
 end PanZk.Zkvm.ProofFission

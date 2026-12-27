@@ -125,6 +125,21 @@ def TableFor (step : Nat → Nat → Nat) (mem : Heap) (tb : BitVec 64) : Prop :
 /-- The string-body automaton's table. -/
 abbrev TableOk (mem : Heap) (tb : BitVec 64) : Prop := TableFor strScanStep mem tb
 
+/-- Executable check that cells `tb .. tb + 4096` hold the transition table of `step`. -/
+def checkTableFor (step : Nat → Nat → Nat) (mem : Heap) (tb : BitVec 64) : Bool :=
+  (List.range 4096).all fun v =>
+    decide ((mem (tb + BitVec.ofNat 64 v)).1 = BitVec.ofNat 64 (step (v / 256) (v % 256)))
+
+theorem checkTableFor_ok {step : Nat → Nat → Nat} {mem : Heap} {tb : BitVec 64}
+    (h : checkTableFor step mem tb = true) : TableFor step mem tb := by
+  intro v hv
+  simp only [checkTableFor, List.all_eq_true, List.mem_range, decide_eq_true_eq] at h
+  exact h v hv
+
+theorem checkTableOk_ok {mem : Heap} {tb : BitVec 64}
+    (h : checkTableFor strScanStep mem tb = true) : TableOk mem tb :=
+  checkTableFor_ok h
+
 /-- A byte automaton over a run of bytes (`strScanRun` is `scanRun strScanStep`). -/
 def scanRun (step : Nat → Nat → Nat) (s : Nat) (b : Bytes) : Nat := b.foldl step s
 
@@ -1137,3 +1152,4 @@ end PanZk.WitnessedCall.Text
   PanZk.WitnessedCall.Text.check_satisfies PanZk.WitnessedCall.Text.part_satisfies
   PanZk.WitnessedCall.Text.full_satisfies PanZk.WitnessedCall.Text.table_satisfies
   PanZk.WitnessedCall.Text.strCheckBook_anchors
+  PanZk.WitnessedCall.Text.checkTableFor_ok PanZk.WitnessedCall.Text.checkTableOk_ok

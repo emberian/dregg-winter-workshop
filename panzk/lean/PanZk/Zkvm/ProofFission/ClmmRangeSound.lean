@@ -46,6 +46,13 @@ def Ranged.pool (s : Ranged) : ClmmPool := ⟨s.reserves, ⟨s.price, force s.ra
 /-- Somebody's liquidity is in force, so that orders are taken. -/
 def Ranged.Live (s : Ranged) : Prop := 0 < force s.ranges s.here
 
+/-- Executable check that positive liquidity is active at `s.here`. -/
+def checkRangedLive (s : Ranged) : Bool := decide (0 < force s.ranges s.here)
+
+theorem checkRangedLive_ok {s : Ranged} (h : checkRangedLive s = true) : s.Live := by
+  unfold Ranged.Live
+  exact of_decide_eq_true h
+
 /-! ## An order -/
 
 /-- What a lane's part of the fee `F` adds for a unit of liquidity; `all` is what the lanes moved together. -/
@@ -996,6 +1003,12 @@ theorem trades_pool {t : Terms} (ht : t.Ok) : ∀ (os : List ClmmOrder) {s : Ran
     simp only [Venue.runs, Ranged.trades, st, ← e, ← p, List.map_cons]
     exact ⟨a, b, c, by rw [d]⟩
 
+theorem trades_pool_of_check {t : Terms} (ht : t.Ok) (os : List ClmmOrder) {s : Ranged}
+    (g : Good s) (live : checkRangedLive s = true) :
+    Good (s.trades t os).1 ∧ (s.trades t os).1.Live ∧ ((clmm t ht).runs s.pool os).1 = (s.trades t os).1.pool ∧
+      ((clmm t ht).runs s.pool os).2.map (·.2) = (s.trades t os).2 :=
+  trades_pool ht os g (checkRangedLive_ok live)
+
 /-! ## A run -/
 
 namespace RangeExample
@@ -1052,6 +1065,6 @@ liquidity taken out, since its net is zero, the lower would have the fees that w
 end RangeExample
 
 #assert_std_axioms start_good Good.pool_ok trade_keeps mint_good burn_good collect_good Runs.good port_is_moves fees_to_who_was_there dues_credit
-  every_range_leaves Seated.replace Step.seated Runs.seated crowd_load a_place_for_more trades_pool RangeExample.tooth_mint_capacity RangeExample.two_pool RangeExample.sale RangeExample.tooth_a_net_of_zero_is_not_nobody
+  every_range_leaves Seated.replace Step.seated Runs.seated crowd_load a_place_for_more trades_pool checkRangedLive_ok trades_pool_of_check RangeExample.tooth_mint_capacity RangeExample.two_pool RangeExample.sale RangeExample.tooth_a_net_of_zero_is_not_nobody
 
 end PanZk.Zkvm.ProofFission.Clmm

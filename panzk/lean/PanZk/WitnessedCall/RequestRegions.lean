@@ -298,6 +298,30 @@ two. -/
 def RunOk (mem : Heap) (base a : BitVec 64) : Prop :=
   RunRowOk mem base (quad mem a) (quad mem (a + 2#64)) (streamBytes mem (a + 4#64) 0 32)
 
+/-- Executable check for `RunRowOk`. -/
+def checkRunRowOk (mem : Heap) (base : BitVec 64) (row cw : List (BitVec 64)) (salt : Bytes) : Bool :=
+  decide ((row.getD 0 0#64).toNat < 2 ^ 60) &&
+  decide ((row.getD 1 0#64).toNat < 2 ^ 40) &&
+  decide ((row.getD 2 0#64).toNat < 16) &&
+  decide (strScanRun (row.getD 2 0#64).toNat
+    (streamBytes mem base (row.getD 0 0#64).toNat (row.getD 1 0#64).toNat) = (row.getD 2 0#64).toNat) &&
+  (decide (row.getD 3 0#64 = 0#64) ||
+    decide (cw = leWords4 (valueCommitBytes salt
+      (streamBytes mem base (row.getD 0 0#64).toNat (row.getD 1 0#64).toNat))))
+
+/-- Executable check for `RunOk`. -/
+def checkRunOk (mem : Heap) (base a : BitVec 64) : Bool :=
+  checkRunRowOk mem base (quad mem a) (quad mem (a + 2#64)) (streamBytes mem (a + 4#64) 0 32)
+
+theorem checkRunOk_ok {mem : Heap} {base a : BitVec 64} (h : checkRunOk mem base a = true) :
+    RunOk mem base a := by
+  simp only [checkRunOk, checkRunRowOk, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨h0, h1⟩, h2⟩, hscan⟩, hcw⟩ := h
+  refine ⟨h0, h1, h2, hscan, fun hne => ?_⟩
+  rcases hcw with hz | heq
+  · exact False.elim (hne hz)
+  · exact heq
+
 /-- `1` for a committed hole. -/
 def kindOf (views : Nat → HoleView) (i : Nat) : Nat :=
   match views i with
@@ -360,6 +384,13 @@ def layoutBlocksAt (mem : Heap) (lay : BitVec 64) : List (List (BitVec 64)) :=
 /-- One step of the book's one-block sponge: `out` is the four words it returns for `inp`. -/
 def SpongeStep (sponge : SpongeRel) (inp out : List (BitVec 64)) : Prop :=
   out.length = 4 ∧ sponge (inp ++ out)
+
+/-- Any 4-word compression function `f` satisfies `SpongeStep` under its functional sponge relation. -/
+theorem spongeStep_of_fn (f : List (BitVec 64) → List (BitVec 64)) (inp : List (BitVec 64))
+    (hinp : inp.length = 8) (hout : (f inp).length = 4) :
+    SpongeStep (fun l => l.length = 12 → l.drop 8 = f (l.take 8)) inp (f inp) := by
+  refine ⟨hout, fun _ => ?_⟩
+  rw [← hinp, List.drop_left, List.take_left]
 
 /-- A chain of sponge steps from `h` over the blocks, ending in `d`. -/
 def HashChain (sponge : SpongeRel) : List (BitVec 64) → List (List (BitVec 64)) → List (BitVec 64) → Prop
@@ -1893,3 +1924,4 @@ end PanZk.WitnessedCall.Text
   PanZk.WitnessedCall.Text.runs_of_pairs PanZk.WitnessedCall.Text.leWords4_inj
   PanZk.WitnessedCall.Text.check_satisfiesR PanZk.WitnessedCall.Text.reqBook_anchors
   PanZk.WitnessedCall.Text.ReqExample.pieces_ok
+  PanZk.WitnessedCall.Text.checkRunOk_ok PanZk.WitnessedCall.Text.spongeStep_of_fn

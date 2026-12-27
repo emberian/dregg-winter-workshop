@@ -1334,6 +1334,34 @@ theorem venue_maximizes_profit {fac : VenueFacility} {K : Nat} {prices : Nat →
     · have h0 : sumGoods K prices - fac.setPrice = 0 := by omega
       simp [h0]
 
+/-- Executable checker for `VenueCertOk`. -/
+def checkVenueCert (fac : VenueFacility) (K : Nat) (prices : Nat → Int) (y : Int) : Bool :=
+  decide (0 ≤ fac.setPrice) &&
+  decide (-(fac.maxSets : Int) ≤ y) &&
+  decide (y ≤ (fac.maxSets : Int)) &&
+  (!(decide (y < (fac.maxSets : Int))) || decide (sumGoods K prices ≤ fac.setPrice)) &&
+  (!(decide (-(fac.maxSets : Int) < y)) || decide (fac.setPrice ≤ sumGoods K prices))
+
+theorem checkVenueCert_ok {fac : VenueFacility} {K : Nat} {prices : Nat → Int} {y : Int}
+    (h : checkVenueCert fac K prices y = true) :
+    VenueCertOk fac K prices y := by
+  simp only [checkVenueCert, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+    decide_eq_true_eq, decide_eq_false_iff_not] at h
+  obtain ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩ := h
+  refine ⟨h1, h2, h3, fun hlt => ?_, fun hgt => ?_⟩
+  · rcases h4 with hn | hle
+    · exact False.elim (hn hlt)
+    · exact hle
+  · rcases h5 with hn | hle
+    · exact False.elim (hn hgt)
+    · exact hle
+
+theorem venue_maximizes_profit_of_check {fac : VenueFacility} {K : Nat} {prices : Nat → Int} {y : Int}
+    (h : checkVenueCert fac K prices y = true) :
+    ∀ y' : Int, -(fac.maxSets : Int) ≤ y' → y' ≤ (fac.maxSets : Int) →
+      venueProfit fac K prices y' ≤ venueProfit fac K prices y :=
+  venue_maximizes_profit (checkVenueCert_ok h)
+
 /-- Succinct primal-dual Walrasian equilibrium certificate. -/
 structure WalrasianCert where
   prices : Nat → Int
@@ -1463,6 +1491,47 @@ theorem ordersCertOk_welfare_sum {K : Nat} {prices : Nat → Int} :
     obtain ⟨h1, h2⟩ := ordersCertOk_welfare_sum hrest
     simp only [totalPrimalWelfare, totalOrderPayment, sumList, totalIndirectUtility]
     constructor <;> omega
+
+/-- Executable per-order Fenchel–Young certificate checker mirroring `verify_walrasian_certificate`. -/
+def checkOrdersCert (K : Nat) (prices : Nat → Int) :
+    List UnimodularOrder → List Nat → List Int → Bool
+  | [], [], [] => true
+  | o :: os, z :: zs, f :: fs =>
+    (o.basket.span K).isSome &&
+    decide (z ≤ o.totalLots) &&
+    decide (f = indirectUtility o.tiers (basketPrice K prices o.basket)) &&
+    decide (primalUtility o.tiers z - (z : Int) * basketPrice K prices o.basket = f) &&
+    checkOrdersCert K prices os zs fs
+  | _, _, _ => false
+
+theorem checkOrdersCert_ok {K : Nat} {prices : Nat → Int} :
+    ∀ {orders : List UnimodularOrder} {alloc : List Nat} {duals : List Int},
+      checkOrdersCert K prices orders alloc duals = true →
+      OrdersCertOk K prices orders alloc duals
+  | [], [], [], _ => trivial
+  | [], [], _ :: _, h | [], _ :: _, _, h | _ :: _, [], _, h | _ :: _, _ :: _, [], h => by
+    simp [checkOrdersCert] at h
+  | o :: os, z :: zs, f :: fs, h => by
+    simp only [checkOrdersCert, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨⟨⟨hspan, hz⟩, hf⟩, hfy⟩, hrest⟩ := h
+    refine ⟨fun hnone => by simp [hnone] at hspan, hz, hf, hfy, checkOrdersCert_ok hrest⟩
+
+theorem ordersCertOk_individual_opt_of_check {K : Nat} {prices : Nat → Int}
+    {orders : List UnimodularOrder} {alloc : List Nat} {duals : List Int}
+    (h : checkOrdersCert K prices orders alloc duals = true) :
+    ∀ i (hi : i < orders.length),
+      ∃ z_i, alloc[i]? = some z_i ∧ z_i ≤ orders[i].totalLots ∧
+        ∀ z', z' ≤ orders[i].totalLots →
+          primalUtility orders[i].tiers z' - (z' : Int) * basketPrice K prices orders[i].basket ≤
+          primalUtility orders[i].tiers z_i - (z_i : Int) * basketPrice K prices orders[i].basket :=
+  ordersCertOk_individual_opt (checkOrdersCert_ok h)
+
+theorem ordersCertOk_welfare_sum_of_check {K : Nat} {prices : Nat → Int}
+    {orders : List UnimodularOrder} {alloc : List Nat} {duals : List Int}
+    (h : checkOrdersCert K prices orders alloc duals = true) :
+    totalPrimalWelfare orders alloc - totalOrderPayment K prices orders alloc = sumList duals ∧
+    sumList duals = totalIndirectUtility K prices orders :=
+  ordersCertOk_welfare_sum (checkOrdersCert_ok h)
 
 /-- Universal weak duality bound for ANY feasible allocation profile `alloc'`. -/
 def FeasibleAllocs : List UnimodularOrder → List Nat → Prop
@@ -2221,6 +2290,34 @@ theorem cs2_squatter_cannot_block_honest_holder (M : Market) (asset amt : Nat)
           (fun x hx => hbind x (List.mem_cons_of_mem _ hx))
   exact hAux squatters [] (by simp) hSquatPk hBindSound
 
+/-- Executable `BIND` admission checker for `BindAdmissible` (`CS-2`). -/
+def checkBindAdmissible (M : Market) (note : PoolNote) (slot : SlotRec) : Bool :=
+  match note with
+  | .deposit asset amt terms =>
+    decide ((asset, amt) = worstCaseCollateral M terms.limitLevel terms.quantity terms.sideSell) &&
+    decide (slot.holderPk = terms.slotHolderPk)
+  | .ordinary _ _ _ => false
+
+theorem checkBindAdmissible_ok {M : Market} {note : PoolNote} {slot : SlotRec}
+    (h : checkBindAdmissible M note slot = true) :
+    BindAdmissible M note slot := by
+  cases note with
+  | ordinary _ _ _ => simp [checkBindAdmissible] at h
+  | deposit asset amt terms =>
+    simp only [checkBindAdmissible, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨asset, amt, terms, rfl, h.1, h.2⟩
+
+theorem cs2_squatter_cannot_block_honest_holder_of_check (M : Market) (asset amt : Nat)
+    (terms : DepositTerms) (noteId : Nat)
+    (squatters : List SlotRec) (honestSlot : SlotRec) (tail : List SlotRec)
+    (hSquatPk : ∀ s ∈ squatters, s.noteId = noteId → s.holderPk ≠ terms.slotHolderPk)
+    (hBindCheck : ∀ s ∈ squatters, s.confirmed = true → s.noteId = noteId →
+      checkBindAdmissible M (.deposit asset amt terms) s = true)
+    (hHonest : honestSlot.noteId = noteId ∧ honestSlot.confirmed = true) :
+    honestSlot.slotId ∈ decideLiveSlots (squatters ++ honestSlot :: tail) [] :=
+  cs2_squatter_cannot_block_honest_holder M asset amt terms noteId squatters honestSlot tail
+    hSquatPk (fun s hs hc hn => checkBindAdmissible_ok (hBindCheck s hs hc hn)) hHonest
+
 /-- Settlement ledger state. -/
 structure LedgerSt where
   notes : List PoolNote
@@ -2966,6 +3063,39 @@ theorem settle_refund_conserves_value (M : Market) {s : LedgerSt} (r : LedgerRun
     obtain ⟨hb', hc'⟩ := ledgerStep_conserves hs hb hc
     exact ih hb' hc'
 
+/-- Executable bounds check on `s.spent` indices. -/
+def checkSpentInBounds (s : LedgerSt) : Bool :=
+  s.spent.all (fun j => decide (j < s.notes.length))
+
+theorem checkSpentInBounds_ok {s : LedgerSt} (h : checkSpentInBounds s = true) :
+    SpentInBounds s := by
+  intro j hj
+  simp only [checkSpentInBounds, List.all_eq_true, decide_eq_true_eq] at h
+  exact h j hj
+
+/-- Every ledger state reachable from `initLedger` satisfies `SpentInBounds`. -/
+theorem ledgerRuns_spentInBounds {M : Market} {s : LedgerSt} (r : LedgerRuns M initLedger s) :
+    SpentInBounds s := by
+  have hInit : SpentInBounds initLedger ∧ (∀ a, totalExercisableClaims M initLedger a = initLedger.vault a) :=
+    ⟨fun _ h => (by cases h), fun _ => rfl⟩
+  suffices aux : ∀ {u v : LedgerSt}, LedgerRuns M u v →
+      SpentInBounds u → (∀ a, totalExercisableClaims M u a = u.vault a) →
+      SpentInBounds v ∧ (∀ a, totalExercisableClaims M v a = v.vault a) by
+    exact (aux r hInit.1 hInit.2).1
+  intro u v run
+  induction run with
+  | refl => intro hb hc; exact ⟨hb, hc⟩
+  | step act hs _ ih =>
+    intro hb hc
+    obtain ⟨hb', hc'⟩ := ledgerStep_conserves hs hb hc
+    exact ih hb' hc'
+
+/-- Single-step conservation applied directly to any reachable state from `initLedger`. -/
+theorem ledgerStep_conserves_of_run {M : Market} {s t : LedgerSt} {act : LedgerAct}
+    (hrun : LedgerRuns M initLedger s) (hstep : LedgerStep M s act t) :
+    SpentInBounds t ∧ (∀ a, totalExercisableClaims M t a = t.vault a) :=
+  ledgerStep_conserves hstep (ledgerRuns_spentInBounds hrun) (settle_refund_conserves_value M hrun)
+
 /-- **CS-1 Refutation (`cs1_no_refund_or_settle_minting`)**:
 1. Any `refundDeposit` on a deposit note `(asset, amt, terms)` appends strictly
    `.ordinary asset amt terms.payoutOwner` (independent of `terms.limitLevel` and `terms.quantity`).
@@ -3671,6 +3801,123 @@ theorem corruptStep_preserves_fillCanonical {M : Market} {s t : LedgerSt} {act :
     · exact hfc _ _ _ _ _ _ _ hn' hr hl
     · simp at hmem
 
+private def containsNat (x : Nat) : List Nat → Bool
+  | [] => false
+  | y :: ys => decide (y = x) || containsNat x ys
+
+private theorem not_mem_of_containsNat_false {x : Nat} :
+    ∀ {l : List Nat}, containsNat x l = false → x ∉ l
+  | [], _ => fun h => by cases h
+  | y :: ys, h => by
+    simp only [containsNat, Bool.or_eq_false_iff, decide_eq_false_iff_not] at h
+    intro hmem
+    rcases List.mem_cons.mp hmem with rfl | hrest
+    · exact h.1 rfl
+    · exact not_mem_of_containsNat_false h.2 hrest
+
+/-- Executable check for `AllDistinct`. -/
+def checkAllDistinct : List Nat → Bool
+  | [] => true
+  | x :: xs => !(containsNat x xs) && checkAllDistinct xs
+
+theorem checkAllDistinct_ok : ∀ {l : List Nat}, checkAllDistinct l = true → AllDistinct l
+  | [], _ => trivial
+  | x :: xs, h => by
+    simp only [checkAllDistinct, Bool.and_eq_true, Bool.not_eq_true'] at h
+    exact ⟨not_mem_of_containsNat_false h.1, checkAllDistinct_ok h.2⟩
+
+/-- Executable check for `CanonicalEntries`. -/
+def checkCanonicalEntries (s : LedgerSt) (pStar : Nat) (entries : List LiveEntry) : Bool :=
+  entries.all fun e =>
+    match s.notes[e.noteId]? with
+    | some (.deposit _ _ terms) => decide (totalOrderFill terms.limitLevel terms.quantity pStar e.fillX = e.fillX)
+    | _ => true
+
+/-- Executable check for `ResolveCanonical`. -/
+def checkResolveCanonical (s : LedgerSt) : LedgerAct → Bool
+  | .resolveBatch _ pStar entries _ => checkCanonicalEntries s pStar entries
+  | _ => true
+
+theorem checkResolveCanonical_ok {s : LedgerSt} {act : LedgerAct}
+    (h : checkResolveCanonical s act = true) :
+    ResolveCanonical s act := by
+  cases act with
+  | resolveBatch b pStar entries now =>
+    intro e he asset amt terms hnote
+    simp only [checkResolveCanonical, checkCanonicalEntries, List.all_eq_true] at h
+    have hEntry := h e he
+    rw [hnote] at hEntry
+    exact of_decide_eq_true hEntry
+  | _ => trivial
+
+/-- Executable check for `ValidNettedEntries`. -/
+def checkValidNettedEntries (M : Market) (s : LedgerSt) (b pStar : Nat) (entries : List LiveEntry) : Bool :=
+  checkAllDistinct (entries.map (·.noteId)) &&
+  entries.all (fun e =>
+    match s.notes[e.noteId]? with
+    | some (.deposit asset amt terms) =>
+      !(containsNat e.noteId s.spent) &&
+      decide (terms.batchId = b) &&
+      decide ((asset, amt) = worstCaseCollateral M terms.limitLevel terms.quantity terms.sideSell) &&
+      decide (e.fillX ≤ terms.quantity) &&
+      (!(decide (terms.sideSell = false)) || decide (e.fillX = 0 ∨ pStar ≤ terms.limitLevel))
+    | _ => false) &&
+  decide (entries.foldl (fun acc e =>
+    match s.notes[e.noteId]? with
+    | some (.deposit _ _ terms) => acc + signedDelta terms.quantity terms.sideSell e.fillX
+    | _ => acc) (0 : Int) = 0)
+
+/-- Executable check for `ResolveNetted`. -/
+def checkResolveNetted (M : Market) (s : LedgerSt) : LedgerAct → Bool
+  | .resolveBatch b pStar entries _ => checkValidNettedEntries M s b pStar entries
+  | _ => true
+
+theorem checkResolveNetted_ok {M : Market} {s : LedgerSt} {act : LedgerAct}
+    (h : checkResolveNetted M s act = true) :
+    ResolveNetted M s act := by
+  cases act with
+  | resolveBatch b pStar entries now =>
+    simp only [checkResolveNetted, checkValidNettedEntries, Bool.and_eq_true, List.all_eq_true,
+      decide_eq_true_eq] at h
+    obtain ⟨⟨hdist, hall⟩, hfold⟩ := h
+    refine ⟨checkAllDistinct_ok hdist, ?_, hfold⟩
+    intro e he
+    have hEntry := hall e he
+    cases hn : s.notes[e.noteId]? with
+    | none => simp [hn] at hEntry
+    | some note =>
+      cases note with
+      | ordinary _ _ _ => simp [hn] at hEntry
+      | deposit asset amt terms =>
+        rw [hn] at hEntry
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
+          decide_eq_true_eq, decide_eq_false_iff_not] at hEntry
+        obtain ⟨⟨⟨⟨hunsp, hbid⟩, hcoll⟩, hle⟩, hbuy⟩ := hEntry
+        refine ⟨asset, amt, terms, rfl, not_mem_of_containsNat_false hunsp, hbid, hcoll, hle, fun hs => ?_⟩
+        rcases hbuy with hns | hok
+        · exact False.elim (hns hs)
+        · exact hok
+  | _ => trivial
+
+/-- Every honest `LedgerStep` satisfies `ResolveNetted`. -/
+theorem ledgerStep_resolveNetted {M : Market} {s t : LedgerSt} {act : LedgerAct}
+    (hstep : LedgerStep M s act t) : ResolveNetted M s act := by
+  cases hstep with
+  | resolve _ _ _ _ _ _ hvalid => exact hvalid
+  | _ => trivial
+
+theorem corrupt_step_is_honest_of_check {M : Market} {s t : LedgerSt} {act : LedgerAct}
+    (hstep : CorruptStep M s act t) (hfc : FillCanonical s)
+    (hnet : checkResolveNetted M s act = true) :
+    LedgerStep M s act t :=
+  corrupt_step_is_honest hstep hfc (checkResolveNetted_ok hnet)
+
+theorem corruptStep_preserves_fillCanonical_of_check {M : Market} {s t : LedgerSt} {act : LedgerAct}
+    (hstep : CorruptStep M s act t) (hfc : FillCanonical s)
+    (hcan : checkResolveCanonical s act = true) :
+    FillCanonical t :=
+  corruptStep_preserves_fillCanonical hstep hfc (checkResolveCanonical_ok hcan)
+
 /-- Honest runs every resolve of which lists canonical entries. -/
 inductive CanonicalRuns (M : Market) : LedgerSt → LedgerSt → Prop
   | refl (s : LedgerSt) : CanonicalRuns M s s
@@ -4092,5 +4339,21 @@ theorem witness_mixed_alt_has_no_least_prefix_witness (witness : List TightArc) 
   witness_mixed_bad_witnesses_rejected
   witness_mixed_alt_equilibrium
   witness_mixed_alt_has_no_least_prefix_witness
+  checkVenueCert_ok
+  venue_maximizes_profit_of_check
+  checkOrdersCert_ok
+  ordersCertOk_individual_opt_of_check
+  ordersCertOk_welfare_sum_of_check
+  checkBindAdmissible_ok
+  cs2_squatter_cannot_block_honest_holder_of_check
+  checkSpentInBounds_ok
+  ledgerRuns_spentInBounds
+  ledgerStep_conserves_of_run
+  checkAllDistinct_ok
+  checkResolveCanonical_ok
+  checkResolveNetted_ok
+  ledgerStep_resolveNetted
+  corrupt_step_is_honest_of_check
+  corruptStep_preserves_fillCanonical_of_check
 
 end PanZk.Bushel.UnimodularClearing

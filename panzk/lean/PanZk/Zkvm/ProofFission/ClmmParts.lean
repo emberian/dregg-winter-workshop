@@ -59,6 +59,23 @@ theorem Reads.get {mem : Heap} : ∀ {ks : List Dg} {p : Word} {i : Nat}, Reads 
       simp only [w64]; rw [show 2 * (i + 1) = 2 + 2 * i by omega, BitVec.ofNat_add]]
     exact this
 
+/-- The `n` digest records stored on `mem` starting at `p`. -/
+def readList (mem : Heap) : Word → Nat → List Dg
+  | _, 0 => []
+  | p, n + 1 => recAt mem p :: readList mem (p + 2#64) n
+
+theorem readList_length (mem : Heap) : ∀ (p : Word) (n : Nat), (readList mem p n).length = n
+  | _, 0 => rfl
+  | p, n + 1 => by simp only [readList, List.length_cons, readList_length mem (p + 2#64) n]
+
+theorem reads_readList (mem : Heap) : ∀ (p : Word) (n : Nat), Reads mem p (readList mem p n)
+  | _, 0 => trivial
+  | p, n + 1 => ⟨rfl, reads_readList mem (p + 2#64) n⟩
+
+theorem readList_get (mem : Heap) (p : Word) {n i : Nat} (hi : i < n) :
+    recAt mem (p + w64 (2 * i)) = (readList mem p n).getD i Dg.zero :=
+  Reads.get (reads_readList mem p n) (by rw [readList_length]; exact hi)
+
 theorem ticksOf_get (ks : List Dg) (i : Nat) (h : i < ks.length) : tickAt (ticksOf ks) i = tickOf (ks.getD i Dg.zero) := by
   simp only [tickAt, ticksOf, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem h, Option.map_some, Option.getD_some]
 
@@ -245,6 +262,6 @@ theorem passM_bwp {zero one lim_ x0 x1 net up last : W .u64} {sell cross : W .ma
       exact sub_word (show (1#64 : Word).toNat ≤ (V cur.d.id).toNat from r0)
 end
 
-#assert_std_axioms Reads.get pastM_bwp passM_bwp
+#assert_std_axioms Reads.get readList_length reads_readList readList_get pastM_bwp passM_bwp
 
 end PanZk.Zkvm.ProofFission.Clmm

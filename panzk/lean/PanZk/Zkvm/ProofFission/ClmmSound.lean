@@ -103,6 +103,34 @@ def commitOf (H : Comp) (p : ClmmPool) : SolanaSquared.Digest :=
 def PoolIn (H : Comp) (Q : Asked) (p : ClmmPool) : Prop :=
   CommitIn H Q (dgOf p.reserves) (dgOfSpot p.spot) (chain H (p.ticks.map dgOfTick)) ∧ ChainIn H Q Dg.zero (p.ticks.map dgOfTick)
 
+/-- Every `(left, right)` block pair hashed in `chainFrom H acc ks`. -/
+def chainPairs (H : Comp) : Dg → List Dg → List (Dg × Dg)
+  | _, [] => []
+  | acc, k :: ks => (acc, k) :: chainPairs H (H acc k) ks
+
+theorem chainIn_of_pairs {H : Comp} {Q : Asked} :
+    ∀ {acc : Dg} {ks : List Dg}, (∀ a b, (a, b) ∈ chainPairs H acc ks → Q a b) → ChainIn H Q acc ks
+  | _, [], _ => trivial
+  | acc, k :: ks, h =>
+    ⟨h acc k List.mem_cons_self, chainIn_of_pairs fun a b m => h a b (List.mem_cons_of_mem _ m)⟩
+
+/-- Every `(left, right)` block pair hashed to form `commitOf H p`. -/
+def poolHashInputs (H : Comp) (p : ClmmPool) : List (Dg × Dg) :=
+  let ts := p.ticks.map dgOfTick
+  let r := dgOf p.reserves
+  let s := dgOfSpot p.spot
+  let rt := chain H ts
+  (r, s) :: (H r s, rt) :: (H (H r s) rt, clmmPoolTag) :: chainPairs H Dg.zero ts
+
+theorem poolIn_of_asked {H : Comp} {Q : Asked} {p : ClmmPool}
+    (h : ∀ a b, (a, b) ∈ poolHashInputs H p → Q a b) :
+    PoolIn H Q p :=
+  ⟨⟨h _ _ List.mem_cons_self,
+    h _ _ (List.mem_cons_of_mem _ List.mem_cons_self),
+    h _ _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))⟩,
+   chainIn_of_pairs fun a b m =>
+     h a b (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ m)))⟩
+
 /-- What of a pool its words have room for: fewer than `lim` ticks, and signed words of liquidity at them. -/
 structure Fits (p : ClmmPool) : Prop where
   ticks : p.ticks.length < lim
@@ -201,6 +229,17 @@ theorem clmm_batch_fills (nb : ¬ Broken H Q) {t post : Dg} {n d0 d1 : Word} {p 
     rw [h₀, h₁]
     rw [s₀, s₁, p₀, p₁]
     rfl
+
+theorem clmm_batch_fills_of_asked (nb : ¬ Broken H Q) {t post : Dg} {n d0 d1 : Word} {p : ClmmPool}
+    (okp : p.Ok) (fit : Fits p) (hpool : ∀ a b, (a, b) ∈ poolHashInputs H p → Q a b)
+    {ks : List Slip} (canon : ∀ k ∈ ks, k.Canon)
+    (hks : ∀ a b, (a, b) ∈ chainPairs H Dg.zero (flat ks) → Q a b)
+    (h : Accepted H Q (commit H (dgOf p.reserves) (dgOfSpot p.spot) (chain H (p.ticks.map dgOfTick))) t post
+      (n :: d0 :: d1 :: (chain H (flat ks)).words)) :
+    ∃ (q : ClmmPool) (ht : (termsOf t).Ok), q.Ok ∧ q.ticks = p.ticks ∧ wide post = commitOf H q ∧ n = w64 ks.length ∧
+      (clmm (termsOf t) ht).runs p (ks.map orderOf) = (q, ks.map fun k => (orderOf k, paidOf k)) ∧
+      ∀ asset, legMoves asset d0 d1 = movesTo asset p.reserves q.reserves :=
+  clmm_batch_fills nb okp fit (poolIn_of_asked hpool) canon (chainIn_of_pairs hks) h
 
 /-- **A batch settles as its orders' transactions do**, however many ticks they cross: the kernel opens the ledger at the pool once.
 The kernel took one transaction with the pool's leg and the owners', and is at `u`. Transactions with one order each, `sides` being the
@@ -313,7 +352,7 @@ paid: the pool keeps its price, its liquidity and its tick, and a lane that leav
 
 end Example
 
-#assert_std_axioms clmmFissionBook_regions clmmFissionBook_sound clmm_batch_fills clmm_orders_settle_as_transactions Example.pool_ok Example.run_eq
+#assert_std_axioms clmmFissionBook_regions clmmFissionBook_sound clmm_batch_fills clmm_orders_settle_as_transactions chainIn_of_pairs poolIn_of_asked clmm_batch_fills_of_asked Example.pool_ok Example.run_eq
   Example.tooth_clmm_wrong_tick_direction Example.tooth_clmm_liquidity_underflow Example.tooth_clmm_rounding_inflation
   Example.tooth_clmm_failed_probe_mutates_tick
 

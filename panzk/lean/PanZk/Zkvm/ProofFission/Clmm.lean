@@ -287,6 +287,21 @@ theorem Rise.step : ∀ {ts : List Tick} {lo i : Nat}, Rise lo ts → i + 1 < ts
   | t :: ts, lo, 0, h, l => (Rise.get h.2.2 (i := 0) (by simpa using l)).1
   | t :: ts, lo, i + 1, h, l => Rise.step h.2.2 (i := i) (by simpa using l)
 
+/-- Executable check that tick prices strictly rise from `lo` and stay below `high`. -/
+def checkRise : Nat → List Tick → Bool
+  | _, [] => true
+  | lo, t :: ts => decide (lo < t.price) && decide (t.price < high) && checkRise t.price ts
+
+theorem checkRise_ok : ∀ {lo : Nat} {ts : List Tick}, checkRise lo ts = true → Rise lo ts
+  | _, [], _ => trivial
+  | _, _ :: _, h => by
+    simp only [checkRise, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1.1, h.1.2, checkRise_ok h.2⟩
+
+theorem Rise.get_of_check {ts : List Tick} {lo i : Nat} (h : checkRise lo ts = true) (hi : i < ts.length) :
+    lo < (tickAt ts i).price ∧ (tickAt ts i).price < high :=
+  Rise.get (checkRise_ok h) hi
+
 /-- The price is between the ticks the place names, and there is liquidity. -/
 structure Placed (ts : List Tick) (s : Spot) : Prop where
   tick : s.tick + 1 < ts.length
@@ -517,6 +532,6 @@ theorem clmm_fission_subchain_telescopes {P : Type} {t : Terms} (ht : t.Ok) {com
       done := (sides.map (·.tx)).reverse ++ s.done } := (clmm t ht).telescopes ok len at_ cold c backed
 
 #assert_std_axioms boundaryA boundaryB move_exact walk_placed walk_step fill_ok fill_moves fill_least clmm clmmSpec clmm_fission_zero_inflation
-  clmm_fission_subchain_telescopes
+  clmm_fission_subchain_telescopes checkRise_ok Rise.get_of_check
 
 end PanZk.Zkvm.ProofFission.Clmm

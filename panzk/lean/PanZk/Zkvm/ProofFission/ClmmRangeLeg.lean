@@ -194,6 +194,63 @@ theorem every_range_leaves_after_a_leg (nb : ¬ Broken H Q) {dig : List Range �
   refine ⟨_, rfl, e, by rw [replay_trades ht _ g live], ?_⟩
   exact every_range_leaves ht lo hi runs' (by rw [trades_ranges]; exact there)
 
+/-- Every `(left, right)` block pair hashed to form `v.root H`. -/
+def shownHashInputs (H : Comp) (v : Shown) : List (Dg × Dg) :=
+  let pr := poolRoot H v.pool
+  let gr := chain H (v.grown.map dgOfGrown)
+  (pr, gr) :: (H pr gr, v.ranges) :: (H (H pr gr) v.ranges, rangesTag) ::
+    (poolHashInputs H v.pool ++ chainPairs H Dg.zero (v.grown.map dgOfGrown))
+
+theorem shownIn_of_asked {H : Comp} {Q : Asked} {v : Shown}
+    (h : ∀ a b, (a, b) ∈ shownHashInputs H v → Q a b) :
+    v.In H Q :=
+  ⟨poolIn_of_asked fun a b m =>
+     h a b (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_left _ m)))),
+   chainIn_of_pairs fun a b m =>
+     h a b (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_right _ m)))),
+   h _ _ List.mem_cons_self,
+   h _ _ (List.mem_cons_of_mem _ List.mem_cons_self),
+   h _ _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))⟩
+
+theorem shown_is_of_asked (nb : ¬ Broken H Q) {u v : Shown}
+    (hu : ∀ a b, (a, b) ∈ shownHashInputs H u → Q a b)
+    (hv : ∀ a b, (a, b) ∈ shownHashInputs H v → Q a b)
+    (su : u.Sized) (sv : v.Sized) (e : u.root H = v.root H) :
+    u = v :=
+  shown_is nb (shownIn_of_asked hu) (shownIn_of_asked hv) su sv e
+
+/-- Construct a `Taken` leg certificate from an accepted pool proof, hash-oracle coverage, and matching replay. -/
+theorem taken_of_accepted {H : Comp} {Q : Asked} {t pre post : Dg} {n d0 d1 : Word} {v : Shown} {ks : List Slip}
+    (hshown : ∀ a b, (a, b) ∈ shownHashInputs H v → Q a b)
+    (hsized : v.Sized) (hopens : v.root H = pre)
+    (hcanon : ∀ k ∈ ks, k.Canon)
+    (hblocks : ∀ a b, (a, b) ∈ chainPairs H Dg.zero (flat ks) → Q a b)
+    (hpaid : (replay (termsOf t) (v.pool, v.cells) (ks.map orderOf)).2 = ks.map paidOf)
+    (hproved : Accepted H Q (poolRoot H v.pool) t (poolRoot H (v.after (termsOf t) ks).pool)
+      (n :: d0 :: d1 :: (chain H (flat ks)).words))
+    (hcloses : (v.after (termsOf t) ks).root H = post) :
+    Taken H Q t pre post (n :: d0 :: d1 :: (chain H (flat ks)).words) v ks :=
+  ⟨shownIn_of_asked hshown, hsized, hopens, hcanon, chainIn_of_pairs hblocks, hpaid,
+    ⟨n, d0, d1, rfl⟩, hproved, hcloses⟩
+
+theorem leg_is_trades_of_accepted (nb : ¬ Broken H Q) {dig : List Range → Dg} {s : Ranged}
+    (g : Good s) (live : checkRangedLive s = true)
+    (asked : ∀ a b, (a, b) ∈ shownHashInputs H (s.shown dig) → Q a b)
+    (sized : (s.shown dig).Sized) {t post : Dg} {n d0 d1 : Word} {v : Shown} {ks : List Slip}
+    (hshown : ∀ a b, (a, b) ∈ shownHashInputs H v → Q a b)
+    (hsized : v.Sized) (hopens : v.root H = (s.shown dig).root H)
+    (hcanon : ∀ k ∈ ks, k.Canon)
+    (hblocks : ∀ a b, (a, b) ∈ chainPairs H Dg.zero (flat ks) → Q a b)
+    (hpaid : (replay (termsOf t) (v.pool, v.cells) (ks.map orderOf)).2 = ks.map paidOf)
+    (hproved : Accepted H Q (poolRoot H v.pool) t (poolRoot H (v.after (termsOf t) ks).pool)
+      (n :: d0 :: d1 :: (chain H (flat ks)).words))
+    (hcloses : (v.after (termsOf t) ks).root H = post) :
+    v = s.shown dig ∧ post = ((s.trades (termsOf t) (ks.map orderOf)).1.shown dig).root H ∧
+      (s.trades (termsOf t) (ks.map orderOf)).2 = ks.map paidOf :=
+  leg_is_trades nb g (checkRangedLive_ok live) (shownIn_of_asked asked) sized
+    (taken_of_accepted hshown hsized hopens hcanon hblocks hpaid hproved hcloses)
+
 #assert_std_axioms replay_trades trades_runs shown_is leg_is_trades every_range_leaves_after_a_leg
+  shownIn_of_asked shown_is_of_asked taken_of_accepted leg_is_trades_of_accepted
 
 end PanZk.Zkvm.ProofFission.Clmm

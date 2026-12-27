@@ -548,4 +548,76 @@ theorem witnessed_hole_utf8 (P : Primitives) (inst : CallInstance) (w : CallWitn
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hholes, _⟩ := h
   exact (utf8_esc_iff _).mpr (hholes i hi).1
 
+/-- Executable printable-ASCII check establishes `HeaderSafe`. -/
+theorem headerSafe_of_all_isPrint {v : Bytes} (h : v.all isPrint = true) : HeaderSafe v := by
+  intro b hb
+  have hp := List.all_eq_true.mp h b hb
+  simp only [isPrint, Bool.and_eq_true, decide_eq_true_eq] at hp
+  exact hp
+
+/-- Structural boolean equality on lists given an element equality test. -/
+def listEqb {α : Type} (eqb : α → α → Bool) : List α → List α → Bool
+  | [], [] => true
+  | a :: as, b :: bs => eqb a b && listEqb eqb as bs
+  | _, _ => false
+
+theorem listEqb_eq {α : Type} {eqb : α → α → Bool} (heq : ∀ {x y}, eqb x y = true → x = y) :
+    ∀ {xs ys : List α}, listEqb eqb xs ys = true → xs = ys
+  | [], [], _ => rfl
+  | a :: as, b :: bs, h => by
+    simp only [listEqb, Bool.and_eq_true] at h
+    rw [heq h.1, listEqb_eq heq h.2]
+  | [], _ :: _, h | _ :: _, [], h => by simp [listEqb] at h
+
+/-- Structural boolean equality on `ResponseForm`. -/
+def responseFormEqb : ResponseForm → ResponseForm → Bool
+  | .json, .json => true
+  | .eventStream, .eventStream => true
+  | _, _ => false
+
+theorem responseFormEqb_eq : ∀ {a b : ResponseForm}, responseFormEqb a b = true → a = b
+  | .json, .json, _ => rfl
+  | .eventStream, .eventStream, _ => rfl
+  | .json, .eventStream, h | .eventStream, .json, h => by simp [responseFormEqb] at h
+
+/-- Structural boolean equality on `PathSeg`. -/
+def pathSegEqb : PathSeg → PathSeg → Bool
+  | .key a, .key b => decide (a = b)
+  | .idx a, .idx b => decide (a = b)
+  | _, _ => false
+
+theorem pathSegEqb_eq : ∀ {a b : PathSeg}, pathSegEqb a b = true → a = b
+  | .key a, .key b, h => by simp only [pathSegEqb, decide_eq_true_eq] at h; rw [h]
+  | .idx a, .idx b, h => by simp only [pathSegEqb, decide_eq_true_eq] at h; rw [h]
+  | .key _, .idx _, h | .idx _, .key _, h => by simp [pathSegEqb] at h
+
+/-- Structural boolean equality on `Reveal`. -/
+def revealEqb : Reveal → Reveal → Bool
+  | .shown p1 v1, .shown p2 v2 => listEqb pathSegEqb p1 p2 && jvalEqb v1 v2
+  | .committed p1 c1, .committed p2 c2 => listEqb pathSegEqb p1 p2 && decide (c1 = c2)
+  | .shownFirst a1 e1 v1, .shownFirst a2 e2 v2 =>
+    listEqb pathSegEqb a1 a2 && listEqb pathSegEqb e1 e2 && jvalEqb v1 v2
+  | .committedText a1 e1 c1, .committedText a2 e2 c2 =>
+    listEqb pathSegEqb a1 a2 && listEqb pathSegEqb e1 e2 && decide (c1 = c2)
+  | _, _ => false
+
+theorem revealEqb_eq : ∀ {a b : Reveal}, revealEqb a b = true → a = b
+  | .shown p1 v1, .shown p2 v2, h => by
+    simp only [revealEqb, Bool.and_eq_true] at h
+    rw [listEqb_eq pathSegEqb_eq h.1, jvalEqb_eq h.2]
+  | .committed p1 c1, .committed p2 c2, h => by
+    simp only [revealEqb, Bool.and_eq_true, decide_eq_true_eq] at h
+    rw [listEqb_eq pathSegEqb_eq h.1, h.2]
+  | .shownFirst a1 e1 v1, .shownFirst a2 e2 v2, h => by
+    simp only [revealEqb, Bool.and_eq_true] at h
+    rw [listEqb_eq pathSegEqb_eq h.1.1, listEqb_eq pathSegEqb_eq h.1.2, jvalEqb_eq h.2]
+  | .committedText a1 e1 c1, .committedText a2 e2 c2, h => by
+    simp only [revealEqb, Bool.and_eq_true, decide_eq_true_eq] at h
+    rw [listEqb_eq pathSegEqb_eq h.1.1, listEqb_eq pathSegEqb_eq h.1.2, h.2]
+  | .shown _ _, .committed _ _, h | .shown _ _, .shownFirst _ _ _, h | .shown _ _, .committedText _ _ _, h
+  | .committed _ _, .shown _ _, h | .committed _ _, .shownFirst _ _ _, h | .committed _ _, .committedText _ _ _, h
+  | .shownFirst _ _ _, .shown _ _, h | .shownFirst _ _ _, .committed _ _, h | .shownFirst _ _ _, .committedText _ _ _, h
+  | .committedText _ _ _, .shown _ _, h | .committedText _ _ _, .committed _ _, h | .committedText _ _ _, .shownFirst _ _ _, h => by
+    simp [revealEqb] at h
+
 end PanZk.WitnessedCall

@@ -440,8 +440,39 @@ theorem clearM_bwp {ask : W .mask} {price idx : W .u64} {ab : Bool} (ea : V ask.
     intro r _ _ _ ⟨_, hr, er⟩
     refine ⟨by omega, hr, ?_⟩
     rw [er, Bool.and_assoc]; rfl
+
+/-- Executable check that accumulator `a` holds `best` under wire valuation `V`. -/
+def checkHolds (V : Nat → Word) (sb : Bool) (a : Acc) : Option (Nat × SlotW) → Bool
+  | none => decide (V a.found.id = maskOf false)
+  | some (i, w) =>
+    decide (V a.found.id = maskOf true) &&
+    decide (V a.rank.id = w.price ^^^ maskOf sb) &&
+    decide (V a.key.id = w.key) &&
+    decide (V a.qty.id = w.qty) &&
+    decide (V a.owed.id = w.owed) &&
+    decide (V a.idx.id = w64 i) &&
+    w.slot.meets sb
+
+theorem checkHolds_ok {V : Nat → Word} {sb : Bool} {a : Acc} {best : Option (Nat × SlotW)}
+    (h : checkHolds V sb a best = true) :
+    Holds V sb a best := by
+  cases best with
+  | none =>
+    unfold Holds
+    exact of_decide_eq_true h
+  | some x =>
+    obtain ⟨i, w⟩ := x
+    simp only [checkHolds, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1.1.1.1.1.1, h.1.1.1.1.1.2, h.1.1.1.1.2, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
+
+theorem scanM_bwp_of_check {sell : W .mask} {sb : Bool} (es' : V sell.id = maskOf sb)
+    (l : List SW) (k : Nat) (a : Acc) (best : Option (Nat × SlotW)) {n : Nat} {es : ESt}
+    (hs : sell.id < n) (hl : LtS l n) (ha : a.Lt n) (h : checkHolds V sb a best = true) :
+    SemBWP mem sponge CallOk V g true n es (scanM sell l k a) (fun r n' _ => n ≤ n' ∧ r.Lt n' ∧
+      ∃ b, Holds V sb r b ∧ scan sb (slotsOf (vs V l)) k (read best) = read b) :=
+  scanM_bwp es' l k a best hs hl ha (checkHolds_ok h)
 end
 
-#assert_std_axioms scanM_bwp setM_bwp muxS_bwp pickM_bwp putM_bwp clearM_bwp
+#assert_std_axioms scanM_bwp setM_bwp muxS_bwp pickM_bwp putM_bwp clearM_bwp checkHolds_ok scanM_bwp_of_check
 
 end PanZk.Zkvm.ProofFission.Lob

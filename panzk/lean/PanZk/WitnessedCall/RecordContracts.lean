@@ -61,6 +61,15 @@ at `iNxt`). -/
 def KeyIn (cs : List (BitVec 64)) (s : Bytes) : Prop :=
   cws cs iKey 6 ++ cws cs iNxt 4 = keyState s
 
+/-- Executable check for `KeyIn`. -/
+def checkKeyIn (cs : List (BitVec 64)) (s : Bytes) : Bool :=
+  decide (cws cs iKey 6 ++ cws cs iNxt 4 = keyState s)
+
+theorem checkKeyIn_ok {cs : List (BitVec 64)} {s : Bytes} (h : checkKeyIn cs s = true) :
+    KeyIn cs s := by
+  unfold KeyIn
+  exact of_decide_eq_true h
+
 /-! ## 2. Records in the heap and the chain digest -/
 
 /-- The book sponge as a function: four words of eight. -/
@@ -226,6 +235,77 @@ def RecSoFar (H : Hash8) (mem : Heap) (p : BitVec 64) (cs : List (BitVec 64)) (s
   cw cs iLowM = BitVec.allOnes 64 <<< (8 * (pos % 8)) ∧
   cw cs iOn = (if typ = 23 then BitVec.allOnes 64 else 0#64) ∧
   (cw cs iLs).toNat = L + pos % 8 ∧ (cw cs iL1).toNat = L + 1
+
+/-- Executable check for `RecSoFar`. -/
+def checkRecSoFar (H : Hash8) (mem : Heap) (p : BitVec 64) (cs : List (BitVec 64)) (s : Bytes)
+    (dg0 : List (BitVec 64)) : Bool :=
+  let y := (cw cs iY).toNat
+  let hp := p - BitVec.ofNat 64 (1 + y / 16)
+  let n := (cw cs iCt).toNat
+  let L := (cw cs iL).toNat
+  let typ := (cw cs iTyp).toNat
+  let pos := (cw cs iPos).toNat
+  let kv := trafficKeyIv realPrimitives s
+  let nonce := recordNonce kv.2 (cw cs iSeq).toNat
+  let otk := chacha20Block kv.1 0 nonce
+  let r := polyClamp (leNat (otk.take 16))
+  let hdr := [23, 3, 3, (n + 16) / 256, (n + 16) % 256]
+  let msgSoFar := hdr ++ List.replicate 11 0 ++ (List.range (min y (16 * ((n + 15) / 16)))).map (ctByte mem hp)
+  let pt := ptByte mem hp kv.1 nonce
+  decide (y % 64 = 0) &&
+  decide (y ≤ 16 * ctCells n) &&
+  decide (n < 2 ^ 16 - 16) &&
+  decide (L < n) &&
+  decide (typ = 21 ∨ typ = 22 ∨ typ = 23) &&
+  decide (mem hp = (cw cs iHdr, cw cs iCt)) &&
+  decide (cw cs iHdr = BitVec.ofNat 64 (leNat hdr)) &&
+  decide ((cw cs iNlo, cw cs iNhi) = nonceWords kv.2 (cw cs iSeq).toNat) &&
+  decide ((cw cs iCtr).toNat = 1 + y / 64) &&
+  decide (cw cs iR0 = BitVec.ofNat 64 (r % 2 ^ 64)) &&
+  decide (cw cs iR1 = BitVec.ofNat 64 (r / 2 ^ 64)) &&
+  decide (cw cs iS1 = BitVec.ofNat 64 (r / 2 ^ 64 + r / 2 ^ 64 / 4)) &&
+  decide (cws cs iSk 2 = leWords 2 (slice otk 16 16)) &&
+  decide (polyVal (cw cs iH) (cw cs (iH + 1)) (cw cs (iH + 2)) % polyP = polyAcc r (1 + y / 16) msgSoFar 0 % polyP) &&
+  decide ((cw cs (iH + 2)).toNat ≤ 4) &&
+  decide (cws cs iDg 4 = chainChunks H dg0 ((List.range y).map (ctByte mem hp)) (y / 64)) &&
+  (decide (typ ≠ 23) ||
+    (List.range L).all fun i =>
+      !(decide ((pos % 8 + i) / 8 < y / 8)) || decide (streamByte mem (cw cs iBase) (pos + i) = pt i)) &&
+  ((List.range (min n y)).all fun i => !(decide (L < i)) || decide (pt i = 0)) &&
+  ((List.range y).all fun i => !(decide (n ≤ i)) || decide (ctByte mem hp i = 0)) &&
+  decide (cw cs iTypAcc = (if L < y then BitVec.ofNat 64 (pt L * 2 ^ (8 * (L % 8))) else 0#64)) &&
+  decide (cw cs iPrev = (if y = 0 then 0#64 else ptWord mem hp kv.1 nonce (y / 8 - 1))) &&
+  decide (cw cs iPt0 = (if y = 0 then 0#64 else ptWord mem hp kv.1 nonce 0)) &&
+  ((List.range 3).all fun j => decide (cw cs (iSb + j) = if (pos % 8).testBit j then BitVec.allOnes 64 else 0#64)) &&
+  decide ((cw cs iK0).toNat = pos / 8) &&
+  decide (cw cs iLowM = BitVec.allOnes 64 <<< (8 * (pos % 8))) &&
+  decide (cw cs iOn = (if typ = 23 then BitVec.allOnes 64 else 0#64)) &&
+  decide ((cw cs iLs).toNat = L + pos % 8) &&
+  decide ((cw cs iL1).toNat = L + 1)
+
+theorem checkRecSoFar_ok {H : Hash8} {mem : Heap} {p : BitVec 64} {cs : List (BitVec 64)}
+    {s : Bytes} {dg0 : List (BitVec 64)} (h : checkRecSoFar H mem p cs s dg0 = true) :
+    RecSoFar H mem p cs s dg0 := by
+  unfold checkRecSoFar at h
+  dsimp only at h
+  simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', List.all_eq_true,
+    List.mem_range, decide_eq_true_eq, decide_eq_false_iff_not] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩, h14⟩, h15⟩, h16⟩, h17⟩, h18⟩, h19⟩, h20⟩, h21⟩, h22⟩, h23⟩, h24⟩, h25⟩, h26⟩, h27⟩, h28⟩ := h
+  refine ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16, ?_, ?_, ?_, h20, h21, h22, h23, h24, h25, h26, h27, h28⟩
+  · intro ht i hi hy
+    rcases h17 with hnt | hall
+    · exact False.elim (hnt ht)
+    · rcases hall i hi with hny | heq
+      · exact False.elim (hny hy)
+      · exact heq
+  · intro i hLi hiy
+    rcases h18 i hiy with hnL | heq
+    · exact False.elim (hnL hLi)
+    · exact heq
+  · intro i hni hiy
+    rcases h19 i hiy with hnn | heq
+    · exact False.elim (hnn hni)
+    · exact heq
 
 /-- The record's header cell under the state `cs` at cell `p` (`RecSoFar`). -/
 def hdrCell (p : BitVec 64) (cs : List (BitVec 64)) : BitVec 64 :=

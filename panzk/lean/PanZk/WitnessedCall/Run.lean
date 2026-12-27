@@ -484,8 +484,115 @@ theorem sealed_carry (P : Primitives) (t : Transcript) (ws : List CallWitness) (
     carried_text P s.inst d.inst _ _ (hholds _ s _ hs hw) (hholds _ d _ hd hv') k.reveal k.hole arr each c hr hh hv
   exact ⟨s, d, _, _, arr, each, xs, doc, hs, hd, hw, hv', hxs, hor⟩
 
+/-- Executable check for `Linked`. -/
+def checkLinked (run : Bytes) (index : Nat) (prev : Bytes) (c : CallRecord) : Bool :=
+  c.inst.statement.all (fun b => decide (b < 256)) &&
+  c.auth.all (fun b => decide (b < 256)) &&
+  decide (c.auth.length = 32) &&
+  decide (statementContext c.inst.statement = some (context run index prev c.auth))
+
+theorem checkLinked_ok {run : Bytes} {index : Nat} {prev : Bytes} {c : CallRecord}
+    (h : checkLinked run index prev c = true) : Linked run index prev c := by
+  simp only [checkLinked, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  exact ⟨fun b hb => h.1.1.1 b hb, fun b hb => h.1.1.2 b hb, h.1.2, h.2⟩
+
+/-- Executable check for `ChainedFrom`. -/
+def checkChainedFrom (run : Bytes) : Nat → Bytes → List CallRecord → Bool
+  | _, _, [] => true
+  | i, prev, c :: rest =>
+    checkLinked run i prev c && checkChainedFrom run (i + 1) (callDigest c.inst.statement) rest
+
+theorem checkChainedFrom_ok {run : Bytes} :
+    ∀ {i : Nat} {prev : Bytes} {cs : List CallRecord},
+      checkChainedFrom run i prev cs = true → ChainedFrom run i prev cs
+  | _, _, [], _ => trivial
+  | _, _, _ :: _, h => by
+    simp only [checkChainedFrom, Bool.and_eq_true] at h
+    exact ⟨checkLinked_ok h.1, checkChainedFrom_ok h.2⟩
+
+theorem chainedFrom_get_of_check {run : Bytes} {cs : List CallRecord} {i : Nat} {prev : Bytes}
+    (h : checkChainedFrom run i prev cs = true) (j : Nat) (c : CallRecord) (hc : cs[j]? = some c) :
+    Linked run (i + j) (prevAt prev cs j) c :=
+  chainedFrom_get (checkChainedFrom_ok h) j c hc
+
+/-- Executable check for `CarryOk`. -/
+def checkCarryOk (cs : List CallRecord) (k : Carry) : Bool :=
+  decide (k.src < k.dst) &&
+  match cs[k.src]?, cs[k.dst]? with
+  | some s, some d =>
+    match s.inst.reveals[k.reveal]?, d.inst.template.holes k.hole with
+    | some (.committedText _ _ c), .committed c' =>
+      decide (Piece.hole k.hole ∈ d.inst.template.body.skel) && decide (c = c')
+    | _, _ => false
+  | _, _ => false
+
+theorem checkCarryOk_ok {cs : List CallRecord} {k : Carry} (h : checkCarryOk cs k = true) :
+    CarryOk cs k := by
+  unfold checkCarryOk at h
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨hlt, hm⟩ := h
+  cases hs : cs[k.src]? with
+  | none => simp [hs] at hm
+  | some s =>
+    cases hd : cs[k.dst]? with
+    | none => simp [hs, hd] at hm
+    | some d =>
+      rw [hs, hd] at hm
+      dsimp only at hm
+      cases hr : s.inst.reveals[k.reveal]? with
+      | none => simp [hr] at hm
+      | some rev =>
+        cases rev with
+        | shown _ _ | committed _ _ | shownFirst _ _ _ => simp [hr] at hm
+        | committedText arr each c =>
+          rw [hr] at hm
+          cases hv : d.inst.template.holes k.hole with
+          | shown _ | hidden => simp [hv] at hm
+          | committed c' =>
+            rw [hv] at hm
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hm
+            obtain ⟨hmem, rfl⟩ := hm
+            exact ⟨hlt, s, d, arr, each, c, hs, hd, hr, hmem, hv⟩
+
+/-- Establish `Transcript.SealedBy` from executable chain/carry checks and per-call `Holds` witnesses. -/
+theorem Transcript.sealedBy_of_checks {P : Primitives} {t : Transcript} {ws : List CallWitness}
+    (hidLen : t.id.length = 32) (hidRange : t.id.all (fun b => decide (b < 256)) = true)
+    (hlen : t.calls.length < 2 ^ 64)
+    (hchain : checkChainedFrom t.id 0 zero32 t.calls = true)
+    (hwlen : ws.length = t.calls.length)
+    (hholds : ∀ (j : Nat) (c : CallRecord) (w : CallWitness),
+      t.calls[j]? = some c → ws[j]? = some w → Holds P c.inst w)
+    (hcarries : t.carries.all (checkCarryOk t.calls) = true) :
+    t.SealedBy P ws :=
+  ⟨⟨hidLen, fun b hb => of_decide_eq_true (List.all_eq_true.mp hidRange b hb), hlen,
+    checkChainedFrom_ok hchain⟩,
+   hwlen, hholds, fun k hk => checkCarryOk_ok (List.all_eq_true.mp hcarries k hk)⟩
+
+theorem sealed_carry_of_checks (P : Primitives) (t : Transcript) (ws : List CallWitness)
+    (hidLen : t.id.length = 32) (hidRange : t.id.all (fun b => decide (b < 256)) = true)
+    (hlen : t.calls.length < 2 ^ 64)
+    (hchain : checkChainedFrom t.id 0 zero32 t.calls = true)
+    (hwlen : ws.length = t.calls.length)
+    (hholds : ∀ (j : Nat) (c : CallRecord) (w : CallWitness),
+      t.calls[j]? = some c → ws[j]? = some w → Holds P c.inst w)
+    (hcarries : t.carries.all (checkCarryOk t.calls) = true)
+    (k : Carry) (hk : k ∈ t.carries) :
+    ∃ (s d : CallRecord) (w v : CallWitness) (arr each : List PathSeg) (xs : JList) (doc : JVal),
+      t.calls[k.src]? = some s ∧ t.calls[k.dst]? = some d ∧ ws[k.src]? = some w ∧ ws[k.dst]? = some v ∧
+      doc.at? arr = some (.arr xs) ∧
+      (v.holeValues k.hole = xs.textAt each ∨
+        (toU8 (w.revealSalts k.reveal ++ esc (xs.textAt each)) ≠
+            toU8 (v.holeSalts k.hole ++ esc (v.holeValues k.hole)) ∧
+          P.valueCommit (w.revealSalts k.reveal) (esc (xs.textAt each)) =
+            P.valueCommit (v.holeSalts k.hole) (esc (v.holeValues k.hole)))) :=
+  sealed_carry P t ws
+    (Transcript.sealedBy_of_checks hidLen hidRange hlen hchain hwlen hholds hcarries) k hk
+
 end PanZk.WitnessedCall.Run
 
 #assert_std_axioms PanZk.WitnessedCall.Run.chain_pins PanZk.WitnessedCall.Run.head_pins
   PanZk.WitnessedCall.Run.carried_text PanZk.WitnessedCall.Run.sealed_carry
   PanZk.WitnessedCall.Run.chainedFrom_take
+  PanZk.WitnessedCall.Run.checkLinked_ok PanZk.WitnessedCall.Run.checkChainedFrom_ok
+  PanZk.WitnessedCall.Run.chainedFrom_get_of_check PanZk.WitnessedCall.Run.checkCarryOk_ok
+  PanZk.WitnessedCall.Run.Transcript.sealedBy_of_checks PanZk.WitnessedCall.Run.sealed_carry_of_checks

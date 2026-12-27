@@ -400,7 +400,83 @@ theorem responseView_events (evs : List Event) (hok : ∀ e ∈ evs, EventOk e) 
   simp only [responseView, sseData_events evs hok, Option.bind_some, mapM_readJson_events evs hok hnum]
   rfl
 
+/-- Executable checker for `HeaderOk`. -/
+def checkHeaderOk (h : Bytes × Bytes) : Bool :=
+  !h.1.isEmpty && h.1.all isTchar && h.2.all isPrint
+
+theorem checkHeaderOk_ok {h : Bytes × Bytes} (hc : checkHeaderOk h = true) : HeaderOk h := by
+  simp only [checkHeaderOk, Bool.and_eq_true, Bool.not_eq_true'] at hc
+  refine ⟨?_, hc.1.2, hc.2⟩
+  intro he
+  rw [he] at hc
+  simp at hc
+
+theorem readHeader_line_of_check (n v : Bytes) (h : checkHeaderOk (n, v) = true) :
+    readHeader (n ++ [58, 32] ++ v) = some (n, v) :=
+  readHeader_line n v (checkHeaderOk_ok h)
+
+/-- Executable checker for `ChunkOk`. -/
+def checkChunkOk (c : Bytes × Bytes) : Bool :=
+  !(c.1.any fun b => decide (b = 13)) && decide (hexNat c.1 = some c.2.length) && !c.2.isEmpty
+
+theorem checkChunkOk_ok {c : Bytes × Bytes} (hc : checkChunkOk c = true) : ChunkOk c := by
+  simp only [checkChunkOk, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hc
+  refine ⟨?_, hc.1.2, ?_⟩
+  · intro h13
+    have htrue : c.1.any (fun b => decide (b = 13)) = true :=
+      List.any_eq_true.mpr ⟨13, h13, by decide⟩
+    rw [htrue] at hc
+    cases hc.1.1
+  · intro he
+    rw [he] at hc
+    simp at hc
+
+theorem dechunk_chunks_of_check (cs : List (Bytes × Bytes)) (zl : Bytes)
+    (hok : cs.all checkChunkOk = true) (hz : 13 ∉ zl) (hz0 : hexNat zl = some 0)
+    (fuel : Nat) (hf : cs.length < fuel) :
+    dechunk fuel (cs.flatMap chunkEnc ++ zl ++ [13, 10, 13, 10]) = some (cs.flatMap (·.2)) :=
+  dechunk_chunks cs zl (fun c hc => checkChunkOk_ok (List.all_eq_true.mp hok c hc)) hz hz0 fuel hf
+
+/-- Executable checker for `PreLine`. -/
+def checkPreLine (l : Bytes) : Bool :=
+  !l.isEmpty && l.all isPrint && decide (l.head? ≠ some 100)
+
+theorem checkPreLine_ok {l : Bytes} (hc : checkPreLine l = true) : PreLine l := by
+  simp only [checkPreLine, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hc
+  refine ⟨?_, hc.1.2, hc.2⟩
+  intro he
+  rw [he] at hc
+  simp at hc
+
+/-- Executable checker for `EventOk`. -/
+def checkEventOk (e : Event) : Bool :=
+  e.pre.all checkPreLine &&
+  !(e.raw.any fun b => decide (b = 10)) &&
+  !(e.raw.any fun b => decide (b = 13)) &&
+  decide (jsonLex e.raw = some (ser e.val))
+
+theorem checkEventOk_ok {e : Event} (hc : checkEventOk e = true) : EventOk e := by
+  simp only [checkEventOk, Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true,
+    decide_eq_true_eq] at hc
+  refine ⟨fun l hl => checkPreLine_ok (hc.1.1.1 l hl), ?_, ?_, hc.2⟩
+  · intro h10
+    have htrue : e.raw.any (fun b => decide (b = 10)) = true :=
+      List.any_eq_true.mpr ⟨10, h10, by decide⟩
+    rw [htrue] at hc
+    cases hc.1.1.2
+  · intro h13
+    have htrue : e.raw.any (fun b => decide (b = 13)) = true :=
+      List.any_eq_true.mpr ⟨13, h13, by decide⟩
+    rw [htrue] at hc
+    cases hc.1.2
+
+theorem eventEnc_no13_of_check (e : Event) (h : checkEventOk e = true) : 13 ∉ eventEnc e :=
+  eventEnc_no13 e (checkEventOk_ok h)
+
 end PanZk.WitnessedCall
 
 #assert_std_axioms PanZk.WitnessedCall.readResponse_chunked PanZk.WitnessedCall.sseData_events
   PanZk.WitnessedCall.responseView_events PanZk.WitnessedCall.dechunk_chunks
+  PanZk.WitnessedCall.checkHeaderOk_ok PanZk.WitnessedCall.readHeader_line_of_check
+  PanZk.WitnessedCall.checkChunkOk_ok PanZk.WitnessedCall.dechunk_chunks_of_check
+  PanZk.WitnessedCall.checkEventOk_ok PanZk.WitnessedCall.eventEnc_no13_of_check

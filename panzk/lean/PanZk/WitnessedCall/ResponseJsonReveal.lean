@@ -359,6 +359,28 @@ salt is 32 bytes, and the salt, the value's serialization and the path are bytes
 def ItemOk (v : JVal) (it : List PathSeg × JVal × Bytes) : Prop :=
   v.at? it.1 = some it.2.1 ∧ it.2.2.length = 32 ∧ ByteRange it.2.2 ∧ ByteRange (ser it.2.1) ∧ PathOk it.1
 
+/-- Executable check for `ItemOk`. -/
+def checkItemOk (v : JVal) (it : List PathSeg × JVal × Bytes) : Bool :=
+  (match v.at? it.1 with
+   | some w => jvalEqb w it.2.1
+   | none => false) &&
+  decide (it.2.2.length = 32) &&
+  it.2.2.all (fun b => decide (b < 256)) &&
+  (ser it.2.1).all (fun b => decide (b < 256)) &&
+  checkPathOk it.1
+
+theorem checkItemOk_ok {v : JVal} {it : List PathSeg × JVal × Bytes}
+    (h : checkItemOk v it = true) : ItemOk v it := by
+  simp only [checkItemOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hat, hlen⟩, hbr1⟩, hbr2⟩, hpath⟩ := h
+  refine ⟨?_, hlen, fun b hb => hbr1 b hb, fun b hb => hbr2 b hb, checkPathOk_ok hpath⟩
+  cases hq : v.at? it.1 with
+  | none => simp [hq] at hat
+  | some w =>
+    rw [hq] at hat
+    dsimp only at hat
+    exact congrArg some (jvalEqb_eq hat)
+
 /-- `json_reveals` on `(r, node)`, carried `[bb, zs]`: for the value `v` the node holds, the reveal
 list at `r` names values of `v` at paths, each under 32 salt bytes, and the returned record holds
 their chain under the 32 bytes at `zs`. -/
@@ -539,3 +561,4 @@ theorem reveals_satisfies (book : SemBook) (H : Hash8) (pathId digestId commitId
 end PanZk.WitnessedCall.Resp
 
 #assert_std_axioms PanZk.WitnessedCall.Resp.digest_satisfies PanZk.WitnessedCall.Resp.reveals_satisfies
+  PanZk.WitnessedCall.Resp.checkItemOk_ok

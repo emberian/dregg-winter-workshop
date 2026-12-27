@@ -536,12 +536,46 @@ def JsonRevealOk : Reveal → Prop
   | .committed p c => Resp.PathOk p ∧ c.length = 32 ∧ ByteRange c
   | _ => False
 
+/-- Executable check for `JsonRevealOk`. -/
+def checkJsonRevealOk : Reveal → Bool
+  | .shown p v => Resp.checkPathOk p && checkJValNumsOk v && (ser v).all (fun b => decide (b < 256))
+  | .committed p c => Resp.checkPathOk p && decide (c.length = 32) && c.all (fun b => decide (b < 256))
+  | _ => false
+
+theorem checkJsonRevealOk_ok {r : Reveal} (h : checkJsonRevealOk r = true) : JsonRevealOk r := by
+  cases r with
+  | shown p v =>
+    simp only [checkJsonRevealOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact ⟨Resp.checkPathOk_ok h.1.1, checkJValNumsOk_ok v h.1.2, fun b hb => h.2 b hb⟩
+  | committed p c =>
+    simp only [checkJsonRevealOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact ⟨Resp.checkPathOk_ok h.1.1, h.1.2, fun b hb => h.2 b hb⟩
+  | shownFirst _ _ _ | committedText _ _ _ => simp [checkJsonRevealOk] at h
+
 /-- What the verifier checks of the shape's revealed values: RFC 8259 numbers, byte
 serializations, a 32-byte commitment. -/
 def RespShape.Ok : RespShape → Prop
   | .modelApi vm vs c => vm.NumsOk ∧ vs.NumsOk ∧ ByteRange (ser vm) ∧ ByteRange (ser vs) ∧ c.length = 32 ∧
       ByteRange c
   | .json revs => ∀ r ∈ revs, JsonRevealOk r
+
+/-- Executable check for `RespShape.Ok`. -/
+def checkRespShapeOk : RespShape → Bool
+  | .modelApi vm vs c =>
+    checkJValNumsOk vm && checkJValNumsOk vs &&
+    (ser vm).all (fun b => decide (b < 256)) && (ser vs).all (fun b => decide (b < 256)) &&
+    decide (c.length = 32) && c.all (fun b => decide (b < 256))
+  | .json revs => revs.all checkJsonRevealOk
+
+theorem checkRespShapeOk_ok {s : RespShape} (h : checkRespShapeOk s = true) : s.Ok := by
+  cases s with
+  | modelApi vm vs c =>
+    simp only [checkRespShapeOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact ⟨checkJValNumsOk_ok vm h.1.1.1.1.1, checkJValNumsOk_ok vs h.1.1.1.1.2,
+      fun b hb => h.1.1.1.2 b hb, fun b hb => h.1.1.2 b hb, h.1.2, fun b hb => h.2 b hb⟩
+  | json revs =>
+    simp only [checkRespShapeOk, List.all_eq_true] at h
+    exact fun r hr => checkJsonRevealOk_ok (h r hr)
 
 /-- A reveal's part of a JSON document's chain, as the verifier recomputes it: the path's digest
 and the value's commitment (a shown value's under the zero salt). -/
@@ -1401,6 +1435,56 @@ theorem call_holds (inst : CallInstance) (d : CallCheck) (hd : d.Ok inst) (mem :
     (∃ w, Holds realPrimitives inst w) ∨ CallBreak inst d mem rec.arg0 rec.ret :=
   holds_of_facts inst d hd mem rec.arg0 rec.ret (callBook_sound mem rec hsem hentry hcarry hok0) hroot
 
+/-- Executable check for `RecOk`. -/
+def checkRecOk (r : Bytes) : Bool :=
+  decide (21 < r.length) && decide (ctLenOf r < 2 ^ 16 - 16) && r.all (fun b => decide (b < 256))
+
+theorem checkRecOk_ok {r : Bytes} (h : checkRecOk r = true) : RecOk r := by
+  simp only [checkRecOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.1.1, h.1.2, fun b hb => h.2 b hb⟩
+
+/-- Executable verifier check for `CallCheck.Ok`. -/
+def checkCallCheckOk (inst : CallInstance) (d : CallCheck) : Bool :=
+  responseFormEqb inst.form d.shape.form &&
+  listEqb revealEqb inst.reveals d.shape.reveals &&
+  checkRespShapeOk d.shape &&
+  decide (LayoutOk (d.pieces inst)) &&
+  (skelHoles inst.template.body.skel).all (checkViewOk inst.template.holes) &&
+  checkTValNumsOk inst.template.body &&
+  checkTValKeysDistinct inst.template.body &&
+  decide (PqTlsn.Spec.Wire.parse (toU8 inst.statement) = some (.shared d.sh)) &&
+  decide (d.sh.release = .relayed d.respCommit) &&
+  decide (d.sh.core.suite = 0x1303) &&
+  decide (d.sh.core.satsCommit.length = 32) &&
+  decide (d.sh.core.catsCommit.length = 32) &&
+  d.spki.all (fun b => decide (b < 256)) &&
+  decide (PqTlsn.Spec.Wire.serverId (toU8 inst.serverName) (toU8 d.spki) = some d.sh.core.serverId) &&
+  inst.statement.all (fun b => decide (b < 256)) &&
+  inst.serverName.all (fun b => decide (b < 256)) &&
+  decide (PqTlsn.Spec.Records.commitment PqTlsn.Spec.Records.requestDomain d.sh.core.sid (d.reqRecs.map toU8) =
+    some d.sh.core.reqCommit) &&
+  decide (PqTlsn.Spec.Records.commitment PqTlsn.Spec.Records.responseDomain d.sh.core.sid (d.respRecs.map toU8) =
+    some d.respCommit) &&
+  d.reqRecs.all checkRecOk &&
+  d.respRecs.all checkRecOk
+
+theorem checkCallCheckOk_ok {inst : CallInstance} {d : CallCheck}
+    (h : checkCallCheckOk inst d = true) : d.Ok inst := by
+  unfold checkCallCheckOk at h
+  simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩, h14⟩, h15⟩, h16⟩, h17⟩, h18⟩, h19⟩, h20⟩ := h
+  exact ⟨responseFormEqb_eq h1, listEqb_eq revealEqb_eq h2, checkRespShapeOk_ok h3, h4,
+    fun i hi => checkViewOk_ok (h5 i hi), checkTValNumsOk_ok _ h6, checkTValKeysDistinct_ok _ h7,
+    h8, h9, h10, h11, h12, fun b hb => h13 b hb, h14, fun b hb => h15 b hb, fun b hb => h16 b hb,
+    h17, h18, fun r hr => checkRecOk_ok (h19 r hr), fun r hr => checkRecOk_ok (h20 r hr)⟩
+
+theorem call_holds_of_check (inst : CallInstance) (d : CallCheck) (hd : checkCallCheckOk inst d = true)
+    (mem : Heap) (rec : SRec)
+    (hsem : BookSem callBook mem realSponge rec) (hentry : rec.region = BitVec.ofNat 64 ridCall)
+    (hcarry : rec.carry = []) (hok0 : rec.status = 0#64) (hroot : digestAt mem rec.ret = d.root inst) :
+    (∃ w, Holds realPrimitives inst w) ∨ CallBreak inst d mem rec.arg0 rec.ret :=
+  call_holds inst d (checkCallCheckOk_ok hd) mem rec hsem hentry hcarry hok0 hroot
+
 end PanZk.WitnessedCall.Call
 
 
@@ -1408,3 +1492,5 @@ end PanZk.WitnessedCall.Call
   PanZk.WitnessedCall.Call.callRootWords_modelApi
   PanZk.WitnessedCall.Call.layout_pins PanZk.WitnessedCall.Call.fold_pins
   PanZk.WitnessedCall.Call.pathDigest_pins PanZk.WitnessedCall.Call.jsonReveals_hold
+  PanZk.WitnessedCall.Call.checkJsonRevealOk_ok PanZk.WitnessedCall.Call.checkRespShapeOk_ok
+  PanZk.WitnessedCall.Call.checkCallCheckOk_ok PanZk.WitnessedCall.Call.call_holds_of_check

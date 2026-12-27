@@ -406,6 +406,39 @@ theorem streamByte_bit (mem : Heap) (c : BitVec 64) (i k : Nat) (hk : k < 8) :
 /-- The word `w` is bits `a .. a + 64` of `B`. -/
 def Win (B : Nat → Bool) (a : Nat) (w : BitVec 64) : Prop := ∀ z < 64, w.getLsbD z = B (a + z)
 
+/-- Little-endian natural of `k` bits of bit stream `B` starting at `a`. -/
+def winNat (B : Nat → Bool) : Nat → Nat → Nat
+  | _, 0 => 0
+  | a, k + 1 => (if B a then 1 else 0) + 2 * winNat B (a + 1) k
+
+private theorem winNat_testBit (B : Nat → Bool) :
+    ∀ (k a z : Nat), z < k → (winNat B a k).testBit z = B (a + z)
+  | 0, _, _, hz => absurd hz (Nat.not_lt_zero _)
+  | k + 1, a, 0, _ => by
+    simp only [winNat, Nat.add_zero]
+    cases B a <;> simp [Nat.testBit_zero]
+  | k + 1, a, z + 1, hz => by
+    simp only [winNat]
+    have ih := winNat_testBit B k (a + 1) z (by omega)
+    rw [show a + (z + 1) = a + 1 + z by omega, ← ih]
+    cases B a with
+    | false =>
+      rw [if_neg Bool.false_ne_true, Nat.zero_add, Nat.testBit_succ,
+        show 2 * winNat B (a + 1) k / 2 = winNat B (a + 1) k by omega]
+    | true =>
+      rw [if_pos rfl, Nat.testBit_succ,
+        show (1 + 2 * winNat B (a + 1) k) / 2 = winNat B (a + 1) k by omega]
+
+/-- The 64-bit window word of bit stream `B` starting at bit `a`. -/
+def winWord (B : Nat → Bool) (a : Nat) : BitVec 64 :=
+  BitVec.ofNat 64 (winNat B a 64)
+
+theorem win_winWord (B : Nat → Bool) (a : Nat) : Win B a (winWord B a) := by
+  intro z hz
+  rw [winWord, BitVec.getLsbD, BitVec.toNat_ofNat, Nat.testBit_mod_two_pow,
+    decide_eq_true hz, Bool.true_and]
+  exact winNat_testBit B 64 a z hz
+
 theorem funnel_win {B : Nat → Bool} {a : Nat} {x y : BitVec 64} (hx : Win B a x) (hy : Win B (a + 64) y)
     (c : Nat) (hc0 : 0 < c) (hc : c < 64) : Win B (a + c) ((x >>> c) ||| (y <<< (64 - c))) := by
   intro z hz
@@ -416,6 +449,10 @@ theorem funnel_win {B : Nat → Bool} {a : Nat} {x y : BitVec 64} (hx : Win B a 
   · rw [BitVec.getLsbD_of_ge x _ (by omega), hy _ (by omega)]
     simp [hz, show ¬ z < 64 - c by omega]
     congr 1; omega
+
+theorem funnel_winWord (B : Nat → Bool) (a c : Nat) (hc0 : 0 < c) (hc : c < 64) :
+    Win B (a + c) ((winWord B a >>> c) ||| (winWord B (a + 64) <<< (64 - c))) :=
+  funnel_win (win_winWord B a) (win_winWord B (a + 64)) c hc0 hc
 
 /-! ## 5. Gadgets -/
 

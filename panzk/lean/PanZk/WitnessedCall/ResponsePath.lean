@@ -54,6 +54,47 @@ theorem pathOk_of_pathAt (mem : Heap) (ps : BitVec 64) : ∀ (path : List PathSe
   | .key k :: rest, p, ⟨_, hk, hr⟩ => ⟨hk ▸ streamBytes_byteRange _ _ _ _, pathOk_of_pathAt mem ps rest _ hr⟩
   | .idx i :: rest, p, ⟨_, hi, hr⟩ => ⟨hi ▸ BitVec.isLt _, pathOk_of_pathAt mem ps rest _ hr⟩
 
+/-- Executable heap-layout check for `PathAt`. -/
+def checkPathAt (mem : Heap) (ps : BitVec 64) : BitVec 64 → List PathSeg → Bool
+  | p, [] => decide ((mem p).1 = 0#64)
+  | p, .key k :: rest =>
+    decide ((mem p).1 = 1#64) &&
+    decide (streamBytes mem ps (mem (p + 1#64)).1.toNat (mem (p + 1#64)).2.toNat = esc k) &&
+    checkPathAt mem ps (mem p).2 rest
+  | p, .idx i :: rest =>
+    decide ((mem p).1 = 2#64) &&
+    decide ((mem (p + 1#64)).1.toNat = i) &&
+    checkPathAt mem ps (mem p).2 rest
+
+theorem checkPathAt_ok (mem : Heap) (ps : BitVec 64) :
+    ∀ (path : List PathSeg) (p : BitVec 64), checkPathAt mem ps p path = true → PathAt mem ps p path
+  | [], p, h => by unfold PathAt; exact of_decide_eq_true h
+  | .key k :: rest, p, h => by
+    simp only [checkPathAt, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1.1, h.1.2, checkPathAt_ok mem ps rest _ h.2⟩
+  | .idx i :: rest, p, h => by
+    simp only [checkPathAt, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1.1, h.1.2, checkPathAt_ok mem ps rest _ h.2⟩
+
+/-- Executable check for `PathOk`. -/
+def checkPathOk : List PathSeg → Bool
+  | [] => true
+  | .key k :: rest => (esc k).all (fun b => decide (b < 256)) && checkPathOk rest
+  | .idx i :: rest => decide (i < 2 ^ 64) && checkPathOk rest
+
+theorem checkPathOk_ok : ∀ {path : List PathSeg}, checkPathOk path = true → PathOk path
+  | [], _ => trivial
+  | .key k :: rest, h => by
+    simp only [checkPathOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact ⟨fun b hb => h.1 b hb, checkPathOk_ok h.2⟩
+  | .idx i :: rest, h => by
+    simp only [checkPathOk, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1, checkPathOk_ok h.2⟩
+
+theorem pathOk_of_checkPathAt (mem : Heap) (ps : BitVec 64) (path : List PathSeg) (p : BitVec 64)
+    (h : checkPathAt mem ps p path = true) : PathOk path :=
+  pathOk_of_pathAt mem ps path p (checkPathAt_ok mem ps path p h)
+
 theorem ofNat_kind_ne (v : JVal) (k : Nat) (hk : k < 7) (h : kindOf v ≠ k) :
     BitVec.ofNat 64 (kindOf v) ≠ BitVec.ofNat 64 k := by
   intro e
@@ -617,4 +658,5 @@ theorem path_satisfies (book : SemBook) (keyId nthId id : Nat) (hkid : keyId < 2
 end PanZk.WitnessedCall.Resp
 
 #assert_std_axioms PanZk.WitnessedCall.Resp.nth_satisfies PanZk.WitnessedCall.Resp.keyDyn_satisfies
-  PanZk.WitnessedCall.Resp.path_satisfies
+  PanZk.WitnessedCall.Resp.path_satisfies PanZk.WitnessedCall.Resp.checkPathAt_ok
+  PanZk.WitnessedCall.Resp.checkPathOk_ok PanZk.WitnessedCall.Resp.pathOk_of_checkPathAt

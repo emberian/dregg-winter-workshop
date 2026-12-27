@@ -326,7 +326,92 @@ theorem tree_parse (mem : Heap) (sb : BitVec 64) (v : JVal) (t : BitVec 64) (h :
   obtain ⟨c, s, e, hm, _, _, _, hb⟩ := tree_ser mem sb v t h
   exact ⟨s, e, hm, by rw [hb]; exact parse_ser v (tree_numsOk mem sb v t h)⟩
 
+/-- Executable check that node `t` spans `bs` with kind `k` and child `(mem (t + 1#64)).2`. -/
+def checkExt (mem : Heap) (sb t : BitVec 64) (k : Nat) (bs : Bytes) : Bool :=
+  let s := (mem t).1
+  let e := (mem t).2
+  decide ((mem (t + 1#64)).1 = BitVec.ofNat 64 k) &&
+  decide (s.toNat ≤ e.toNat) &&
+  decide (e.toNat < posLimit) &&
+  decide (streamBytes mem sb s.toNat (e.toNat - s.toNat) = bs)
+
+theorem checkExt_ok {mem : Heap} {sb t : BitVec 64} {k : Nat} {bs : Bytes}
+    (h : checkExt mem sb t k bs = true) :
+    Ext mem sb t k bs (mem (t + 1#64)).2 := by
+  simp only [checkExt, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨(mem t).1, (mem t).2, rfl, Prod.ext h.1.1.1 rfl, h.1.1.2, h.1.2, h.2⟩
+
+mutual
+/-- Executable heap-layout checks for `Tree`, `LTree`, and `OTree`. -/
+def checkTree (mem : Heap) (sb : BitVec 64) : JVal → BitVec 64 → Bool
+  | .null, t => checkExt mem sb t 0 [110, 117, 108, 108]
+  | .bool true, t => checkExt mem sb t 1 [116, 114, 117, 101]
+  | .bool false, t => checkExt mem sb t 2 [102, 97, 108, 115, 101]
+  | .num l, t => numLexOk l && checkExt mem sb t 3 l
+  | .str s, t => decide (utf8Run 0 s = 0) && checkExt mem sb t 4 (34 :: esc s ++ [34])
+  | .arr xs, t => checkExt mem sb t 5 (91 :: serTail1 xs) && checkLTree mem sb xs (mem (t + 1#64)).2
+  | .obj ms, t => checkExt mem sb t 6 (123 :: serMembers1 ms) && checkOTree mem sb ms (mem (t + 1#64)).2
+def checkLTree (mem : Heap) (sb : BitVec 64) : JList → BitVec 64 → Bool
+  | .nil, c => decide ((mem c).1 = 0#64)
+  | .cons v rest, c =>
+    decide ((mem c).1 ≠ 0#64) && checkTree mem sb v (mem c).1 && checkLTree mem sb rest (mem c).2
+def checkOTree (mem : Heap) (sb : BitVec 64) : JObj → BitVec 64 → Bool
+  | .nil, c => decide ((mem c).1 = 0#64)
+  | .cons k v rest, c =>
+    decide ((mem c).1 ≠ 0#64) &&
+    decide (streamBytes mem sb (mem (c + 1#64)).1.toNat (mem (c + 1#64)).2.toNat = esc k) &&
+    checkTree mem sb v (mem c).1 && checkOTree mem sb rest (mem c).2
+end
+
+mutual
+theorem checkTree_ok (mem : Heap) (sb : BitVec 64) :
+    ∀ (v : JVal) (t : BitVec 64), checkTree mem sb v t = true → Tree mem sb v t
+  | .null, t, h => ⟨(mem (t + 1#64)).2, checkExt_ok h⟩
+  | .bool true, t, h => ⟨(mem (t + 1#64)).2, checkExt_ok h⟩
+  | .bool false, t, h => ⟨(mem (t + 1#64)).2, checkExt_ok h⟩
+  | .num l, t, h => by
+    simp only [checkTree, Bool.and_eq_true] at h
+    exact ⟨h.1, (mem (t + 1#64)).2, checkExt_ok h.2⟩
+  | .str s, t, h => by
+    simp only [checkTree, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1, (mem (t + 1#64)).2, checkExt_ok h.2⟩
+  | .arr xs, t, h => by
+    simp only [checkTree, Bool.and_eq_true] at h
+    exact ⟨(mem (t + 1#64)).2, checkExt_ok h.1, checkLTree_ok mem sb xs _ h.2⟩
+  | .obj ms, t, h => by
+    simp only [checkTree, Bool.and_eq_true] at h
+    exact ⟨(mem (t + 1#64)).2, checkExt_ok h.1, checkOTree_ok mem sb ms _ h.2⟩
+theorem checkLTree_ok (mem : Heap) (sb : BitVec 64) :
+    ∀ (xs : JList) (c : BitVec 64), checkLTree mem sb xs c = true → LTree mem sb xs c
+  | .nil, c, h => by unfold LTree; exact of_decide_eq_true h
+  | .cons v rest, c, h => by
+    simp only [checkLTree, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1.1, checkTree_ok mem sb v _ h.1.2, checkLTree_ok mem sb rest _ h.2⟩
+theorem checkOTree_ok (mem : Heap) (sb : BitVec 64) :
+    ∀ (ms : JObj) (c : BitVec 64), checkOTree mem sb ms c = true → OTree mem sb ms c
+  | .nil, c, h => by unfold OTree; exact of_decide_eq_true h
+  | .cons k v rest, c, h => by
+    simp only [checkOTree, Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨h.1.1.1, h.1.1.2, checkTree_ok mem sb v _ h.1.2, checkOTree_ok mem sb rest _ h.2⟩
+end
+
+theorem tree_parse_of_check (mem : Heap) (sb : BitVec 64) (v : JVal) (t : BitVec 64)
+    (h : checkTree mem sb v t = true) :
+    ∃ s e, mem t = (s, e) ∧ parse (streamBytes mem sb s.toNat (e.toNat - s.toNat)) = some v :=
+  tree_parse mem sb v t (checkTree_ok mem sb v t h)
+
+theorem ltree_numsOk_of_check (mem : Heap) (sb : BitVec 64) (xs : JList) (c : BitVec 64)
+    (h : checkLTree mem sb xs c = true) : xs.NumsOk :=
+  ltree_numsOk mem sb xs c (checkLTree_ok mem sb xs c h)
+
+theorem otree_numsOk_of_check (mem : Heap) (sb : BitVec 64) (ms : JObj) (c : BitVec 64)
+    (h : checkOTree mem sb ms c = true) : ms.NumsOk :=
+  otree_numsOk mem sb ms c (checkOTree_ok mem sb ms c h)
+
 end PanZk.WitnessedCall.Resp
 
 #assert_std_axioms PanZk.WitnessedCall.Resp.tree_parse PanZk.WitnessedCall.Resp.numLexOk_of_respRun
   PanZk.WitnessedCall.Resp.respRun_tchar PanZk.WitnessedCall.Resp.respRun_pre
+  PanZk.WitnessedCall.Resp.checkTree_ok PanZk.WitnessedCall.Resp.checkLTree_ok
+  PanZk.WitnessedCall.Resp.checkOTree_ok PanZk.WitnessedCall.Resp.tree_parse_of_check
+  PanZk.WitnessedCall.Resp.ltree_numsOk_of_check PanZk.WitnessedCall.Resp.otree_numsOk_of_check
