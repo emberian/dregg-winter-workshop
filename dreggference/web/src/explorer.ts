@@ -22,7 +22,7 @@ export type BatchAt = Row & { slot_ms: number | null; entries: Entry[]; solana: 
 export type Move = { is: "in" | "out" | "back" | "escaped"; n: number; signature: string; slot: number; at: number | null; batch?: number | null; index?: number; what?: string; from?: string; account?: string; to?: string; lamports?: string };
 export type AccountAt = { times: number; history: { seq: number; made_at: number | null; settled: boolean; step: Step }[]; crossed: Move[] };
 export type Act = { is: string; [k: string]: unknown };
-export type Vault = { read: false } | { read: true; vault: string; program: string; settles_by: "proof" | "committee" | "run"; room: { name: string; deposits: number; transactions: number; exits: number; accounts: number } | null;
+export type Vault = { read: false } | { read: true; vault: string; program: string; settles_by: "proof"; room: { name: string; deposits: number; transactions: number; exits: number; accounts: number } | null;
   slot: number; slot_ms: number | null; at: number | null; state: string; next_batch: number; last_batch: string; held_lamports: string; deposits: number; taken: number;
   waiting: { index: number; lamports: string; mint: string | null; tokens: string | null; decimals: number; to: string; back: string; what: string | null; signature: string | null; slot: number | null; at: number | null; due_slot: number | null }[];
   last_settled_slot: number; lease_slots: number; wind_slots: number; frozen: boolean; freezes_slot: number | null; freezes_at: number | null; reclaimed: string; escaped: string;

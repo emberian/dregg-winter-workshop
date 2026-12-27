@@ -138,7 +138,7 @@ export function Provers(p: { chain: Chain; at: string }) {
         </Show>
       </Panel>
       <Panel title="Settlement" side={<a href="#/network/vault">Vault</a>}>
-        <p>{status()?.settled_by === "committee" ? "The vault accepts committee signatures for settlement." : status()?.settled_by === "proof" ? "Solana checks a proof and signatures." : "Settlement method unavailable."}</p>
+        <p>{status()?.settled_by === "proof" ? "Solana checks a proof and signatures." : "Settlement method unavailable."}</p>
         <Facts of={[[status()?.settled_by === "proof" ? "Settled by proof through" : "Settled through",
           settled() === undefined ? "Unknown" : settled() === 0 ? "None yet" : <>Batch <BatchLink seq={settled()! - 1} /></>]]} />
         <Show when={status()?.together}>{t => <>

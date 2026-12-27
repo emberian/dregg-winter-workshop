@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Settlement and trust follow docs/guide/{architecture,provers,ledgers,user-manual}. The node and the explorer supply the current vault's figures.
-import { Match, Show, Switch, createResource } from "solid-js";
+import { Show, createResource } from "solid-js";
 import type { Chain, Runs } from "../chain";
-import { type Home, type Vault, apart, live } from "../explorer";
+import { type Home, apart, live } from "../explorer";
 import { base58, count, short, size, sol, some } from "../format";
 import { directory, objectHref } from "../objects";
 import { Copy, type Fact, Facts, Panel } from "../ui";
@@ -45,10 +45,6 @@ export function About(p: { chain: Chain }) {
     const matches = directory(chain).all().filter(t => t.kind === kind);
     return matches.length === 1 ? objectHref(matches[0]!) : "#/apps";
   };
-  const record = live<Vault>(chain, () => "/vault");
-  const details = () => { const v = record.value(); return v?.read ? v : undefined; };
-  const mode = () => details()?.settles_by ?? chain.status()?.settled_by;
-  const members = () => details()?.committee;
   const key = (hex: string, name: string) => onDevnet(chain) ? <Seen chain={chain} of={base58(hex)} is="address"><span class="mono" title={base58(hex)}>{short(base58(hex))}</span></Seen> : <Copy text={base58(hex)} what={name} />;
   return <>
     <h1>How Solana² works</h1>
@@ -57,16 +53,12 @@ export function About(p: { chain: Chain }) {
         <p class="lead">Solana² groups payments into batches and runs them off Solana. A vault on Solana holds the SOL and records one fingerprint of all accounts and balances, called the state root.</p>
         <h2>How a payment settles<Show when={chain.network()}>{n => <> on {n().name}</>}</Show></h2>
         <p>Your wallet signs the payment. {!chain.status() ? "The sequencer or a producer" : chain.producers() ? "A producer selected by stake" : "The sequencer"} chooses which payments go into a batch. The vault checks the order of batches and that no more SOL leaves than came in.</p>
-        <Switch fallback={<p>Depending on the vault, Solana verifies a proof, relies on a quorum’s signatures, or runs the actions itself. <a href="#/docs/architecture/two-kinds-of-vault">Compare settlement methods</a></p>}>
-          <Match when={mode() === "proof"}><p><strong>The vault checks a proof and signatures.</strong> The proof shows that applying the ledger rules to the previous state gives the new root. Even if a quorum signs an invalid batch, the vault rejects it.</p></Match>
-          <Match when={mode() === "committee"}><p><strong>The vault relies on signatures.</strong> {chain.producers() ? "Producers with more than two thirds of the stake" : members() ? `${members()!.quorum} of ${members()!.size} committee members` : "Committee members"} must certify the result. The vault accepts their word for the payments. A dishonest quorum could spend from your account.</p></Match>
-          <Match when={mode() === "run"}><p><strong>Solana runs the batch itself.</strong> The vault executes the actions before accepting the new root.</p></Match>
-        </Switch>
+        <p><strong>The vault checks a proof and signatures.</strong> The proof shows that applying the ledger rules to the previous state gives the new root. Even if a quorum signs an invalid batch, the vault rejects it.</p>
         <p>Once the vault records the new root, the batch is settled. A Solana program can <a href="#/docs/build">check your balance against that root</a>.</p>
 
         <h2>How recursive proofs work</h2>
         <p>A prover runs a verifier on two consecutive batch proofs and produces one proof that both checks passed. Another prover can pair that proof with the next one. A vault configured for this can settle up to 64 batches by checking a single proof. <a href="#/docs/provers/when-more-batches-come-than-solana-takes-one-by-one">How batches share a proof</a></p>
-        <p>A whole ledger can also occupy one account. On a network that settles by proof, the parent ledger’s proof checks the child’s proof. Even with several <a href="#/docs/ledgers">layers of ledgers</a>, Solana checks one proof.<Show when={mode() === "committee"}> Here the committee checks the child’s proof instead.</Show></p>
+        <p>A whole ledger can also occupy one account. The parent ledger’s proof checks the child’s proof. Even with several <a href="#/docs/ledgers">layers of ledgers</a>, Solana checks one proof.</p>
 
         <h2>What you still trust</h2>
         <ul>
@@ -100,7 +92,7 @@ export function About(p: { chain: Chain }) {
               <p class="note">{onDevnet(chain) ? "Solana Devnet uses test SOL with no monetary value." : "The operator runs Solana locally. The SOL here is for testing and balances can disappear on restart."}</p>
             </Show>
             <Facts of={[
-              ["Settlement", mode() === "proof" ? "Proof and signatures" : mode() === "run" ? "Execution on Solana" : mode() === "committee" ? "Quorum signatures" : "Unknown"],
+              ["Settlement", "Proof and signatures"],
               ["Vault", key(network().vault, "vault address")], ["Program", key(network().bridge, "program address")],
               ...(vault() ? [["Vault balance", sol(vault()!.held_lamports)], ["Batches settled", count(vault()!.seq)]] as Fact[] : []),
             ]} />

@@ -124,7 +124,7 @@ function NetworkStrip(p: { chain: Chain }) {
   const timed = createMemo(() => settlementSeries(home.value(), 30));
   const median = createMemo(() => medianMs(timed()));
   const batch = (seq: number) => <a href={"#/network/batch/" + seq}>#{count(seq)}</a>;
-  const method = () => status()?.settled_by === "proof" ? "Proof settlement" : status()?.settled_by === "committee" ? "Committee settlement" : "Settlement method unknown";
+  const method = () => status()?.settled_by === "proof" ? "Proof settlement" : "Settlement method unknown";
   return <section class="network-readings" aria-label="Network activity">
     <MetricStrip label="Settlement and liquidity">
       <Metric label="Certified batch" value={!status() ? "Unavailable" : status()?.certified_seq == null ? "None yet" : batch(status()!.certified_seq!)}
@@ -134,8 +134,8 @@ function NetworkStrip(p: { chain: Chain }) {
       <Show when={median() != null}><Metric label="Median settlement" value={<a href="#/network/batches">{lasts(median()!)}</a>}
         note={<>{some(timed().length, "batch", "batches")}
           <SparklineSvg values={timed().map(x => x.ms)} label={"Settlement time over the last " + timed().length + " timed batches, oldest first"} /></>} /></Show>
-      <Show when={work() || status()?.settled_by === "committee"}><Metric label="Active provers" value={<a href="#/network/provers">{work() ? count(provers()) : status()?.settled_by === "committee" ? "Not required" : "Unreported"}</a>}
-        note={longest() >= 0 ? "Oldest lease " + lasts(longest()) : work() ? some(work()!.length, "active job") : status()?.settled_by === "committee" ? "Signatures only" : "No job timings"} /></Show>
+      <Show when={work()}><Metric label="Active provers" value={<a href="#/network/provers">{count(provers())}</a>}
+        note={longest() >= 0 ? "Oldest lease " + lasts(longest()) : some(work()!.length, "active job")} /></Show>
       <Metric label="L1 inbox" value={<a href="#/network/moves">{vault() ? count(vault()!.deposits_waiting) + " waiting" : "Unavailable"}</a>}
         note={<>
           <Show when={slots() != null}>{slots() === 0 ? <Badge kind="wait">Inclusion due</Badge> : some(slots()!, "slot") + " left"}</Show>

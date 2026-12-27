@@ -60,7 +60,7 @@ function NetworkList(p: { chain: Chain }) {
       case "moves": return v ? some(v.deposits_waiting, "pending deposit") : "Queue unavailable";
       case "vault": return v ? <>{v.frozen ? "Frozen" : sol(v.held_lamports)}<small class="under">{v.seq ? <>Settled through <a href={network("batch/" + (v.seq - 1))}>batch {count(v.seq - 1)}</a></> : "None settled"}</small></> : "Unavailable";
       case "participants": return s.producers ? some(s.producers.list.length, "producer") : "One sequencer";
-      case "provers": return s.settled_by === "proof" ? "Proof settlement" : s.settled_by === "committee" ? "Committee settlement" : "Method unknown";
+      case "provers": return s.settled_by === "proof" ? "Proof settlement" : "Method unknown";
       case "sealed": return s.ticket_slabs ? some(ticketSlabs(s, false).length, "ticket slab") :
         s.sealed ? <>{s.sealed.threshold} of {s.sealed.seats} keys required</> : chain.state()?.window?.length ? some(chain.state()!.window.length, "private order") : "Unavailable";
       case "chains": return chain.runs().markets ? "Markets enabled" : "No markets";

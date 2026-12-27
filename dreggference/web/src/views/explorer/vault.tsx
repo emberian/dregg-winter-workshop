@@ -20,7 +20,7 @@ function Alone(p: { chain: Chain; v: At & { read: true } }) {
       <Show when={!v().frozen} fallback={<>
         <dt>Recover a deposit</dt><dd>Anyone can return a deposit that no batch took.</dd>
       </>}>
-        <dt>Settle a batch</dt><dd>Anyone with the batch and its {v().settles_by === "proof" ? "signatures and proof" : "signatures"} can submit it.</dd>
+        <dt>Settle a batch</dt><dd>Anyone with the batch and its signatures and proof can submit it.</dd>
         <dt>Freeze the vault</dt>
         <dd><Show when={v().freezes_slot !== null} fallback="This vault has no freeze deadline.">
           <Show when={v().freezes_slot! >= now()} fallback={<b data-tone="bad">The freeze deadline has passed.</b>}>
@@ -42,7 +42,6 @@ export function Vault(p: { chain: Chain }) {
     return status && vault && status.seq === vault.next_batch && status.held_lamports === vault.held_lamports &&
       status.inbox === vault.taken && status.deposits_waiting === vault.waiting.length ? status : undefined;
   };
-  const how = (x: At & { read: true }) => x.settles_by === "proof" ? "A proof of each batch, which the vault checks" : x.settles_by === "run" ? "Running each batch on Solana" : "The committee's signatures";
   const [expanded, setExpanded] = createSignal(false);
   const events = () => (v()?.events ?? []).flatMap(e => e.acts.flatMap(a => { const text = acted(a); return text && !["deposit", "entry", "paid", "settled"].includes(a.is) ? [{ e, text }] : []; }));
   const now = () => chain.status()?.l1_slot ?? v()!.slot, last = () => between(v()!.last_settled_slot, now(), v()!.slot_ms);
@@ -68,7 +67,7 @@ export function Vault(p: { chain: Chain }) {
         <Facts of={[
           ["Vault", <Above chain={chain} of={v().vault} />], ["Program", <Above chain={chain} of={v().program} />], ["State", <Key of={v().state} what="the state's root" />], ["Batches settled", count(v().next_batch)],
         ["Last settlement", v().next_batch === 0 ? "none yet" : last() === undefined ? apart(v().last_settled_slot, now(), null) + " ago" : <When at={Date.now() - last()!} />], ["Deposits", `${count(v().deposits)}, ${v().waiting.length ? count(v().waiting.length) : "none"} waiting`],
-        ["Settlement method", how(v())], ...(v().room ? [["Batch limits", `${some(v().room!.transactions, "transaction")}, ${some(v().room!.deposits, "deposit")}, ${some(v().room!.exits, "withdrawal")}`]] : [])] as Fact[]} /></Panel>
+        ["Settlement method", "A proof of each batch, which the vault checks"], ...(v().room ? [["Batch limits", `${some(v().room!.transactions, "transaction")}, ${some(v().room!.deposits, "deposit")}, ${some(v().room!.exits, "withdrawal")}`]] : [])] as Fact[]} /></Panel>
       <nav class="related relation" aria-label="Vault activity"><a href="#/network/participants">Committee and stake</a>
         <a href="#/network/batches">Settled batches</a><a href="#/network/moves">Transfers</a></nav>
       <Show when={events().length}><Panel title="Vault events">

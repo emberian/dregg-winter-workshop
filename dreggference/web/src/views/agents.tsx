@@ -425,8 +425,7 @@ function One(p: { chain: Chain; session: Session; a: Agent; address: string }) {
           <TheoremChip name="net_has_one_thought" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
           <TheoremChip name="net_thinks" path="panzk/lean/PanZk/Zkvm/SovereignMind.lean" />
         </div>
-        <p class="fine">{chain.status()?.settled_by === "proof" ? "The vault checks a batch proof on Solana." :
-          chain.status()?.settled_by === "committee" ? "The vault accepts the committee certificate on Solana." : "The node has not reported how batches settle."}{" "}
+        <p class="fine">The vault checks a batch proof on Solana.{" "}
           <a href="#/network/provers">Settlement</a>{" · "}<a href="#/docs/http-api/agents">Agent rules and limits</a></p>
       </div>
     </details>

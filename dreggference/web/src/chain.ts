@@ -63,9 +63,9 @@ export type WindowOrder = NodeState["window"][number] & { shut?: string };
 type State = Omit<NodeState, "window"> & { window: WindowOrder[] };
 /** `GET /status` of a node that serves wallets. */
 export type Status = {
-  role: string; /** The commit of the node's program, as whoever built it said. A node of before 24 December 2026 has no word of it. */ build?: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
-  /** What Solana takes a batch on: a proof that it checks, or the word of a quorum of the committee. */
-  settled_by?: "proof" | "committee";
+  role: string; /** The commit of the node's program, as whoever built it said. Nothing where nobody said it. */ build?: string; epoch: number; certified_seq: number | null; l1_slot: number; shows_settled: boolean;
+  /** What Solana takes a batch on: a proof that it checks. */
+  settled_by?: "proof";
   vault: { seq: number; inbox: number; deposits_waiting: number; frozen: boolean; staked: number; bonded: number; convicted: boolean;
     wind_slots_left: number | null; held_lamports: string; owed_lamports: string | null; solvent: boolean | null } | null;
   l1?: { answered_ms_ago: number | null; error: string | null };

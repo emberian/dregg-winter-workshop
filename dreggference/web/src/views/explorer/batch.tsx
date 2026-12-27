@@ -59,8 +59,8 @@ function Settlement(p: { chain: Chain; b: Checked; at: BatchAt }) {
 }
 
 function Statement(p: { chain: Chain; b: Checked; at: BatchAt | undefined }) {
-  const h = () => p.b.header, proved = () => p.chain.status()?.settled_by === "proof", taken = () => p.at?.entries.length;
-  return <Panel title={proved() ? "What the proof says" : "What the members signed"} note={"These transactions link the two state roots." + (proved() ? "" : " This network relies on committee signatures.")}>
+  const h = () => p.b.header, taken = () => p.at?.entries.length;
+  return <Panel title="What the proof says" note="These transactions link the two state roots.">
     <Facts of={[["State before", <Key of={h().prevState} what="the state's root" />], ["State after", <Key of={h().postState} what="the state's root" />], ["Data", <><Copy text={h().zoda} what="the 144-byte commitment" head={8} tail={6} /> commits to {size(p.b.raw.data_hex.length / 2)}</>],
       ["Solana queue", <>{taken() !== undefined && <>{some(taken()!, "entry", "entries")} in this batch, </>}{count(h().inbox)} total</>], ["Withdrawals", <>{sol(h().exitsTotal)}{h().exitsTotal ? <>, by <Key of={h().exitsRoot} what="the withdrawals' root" /></> : ""}</>], ["Committee's epoch", h().epoch.toString()]] as Fact[]} />
   </Panel>;

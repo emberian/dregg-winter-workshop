@@ -37,7 +37,7 @@ export function Batches(p: { chain: Chain }) {
           ["Latest certified batch", chain.status()?.certified_seq == null ? "Unavailable" : count(chain.status()!.certified_seq!)],
           ["Latest settled batch", settled(h()) > 0 ? <a href={"#/network/batch/" + (settled(h()) - 1)}>{count(settled(h()) - 1)}</a> : "None yet"],
           ["Ledger slot", chain.state()?.slot ? count(BigInt(chain.state()!.slot)) : "Unavailable"],
-          ["Settlement", chain.status()?.settled_by === "proof" ? "Proof" : chain.status()?.settled_by === "committee" ? "Committee signatures" : "Unavailable"],
+          ["Settlement", chain.status()?.settled_by === "proof" ? "Proof" : "Unavailable"],
         ]} />
         <Show when={chain.producers()?.final}>{f => <p>Batch {count(f().seq)} is final{f().signed && f().total && BigInt(f().total!) > 0n ? ` with ${percent(f().signed!, f().total!)} of stake` : ""}.</p>}</Show>
         <Show when={h().settled}><p>Each settled batch averaged {sol(BigInt(h().totals.l1_fees) / BigInt(h().settled))} and {round(BigInt(h().totals.l1_units) / BigInt(h().settled))} compute units.</p></Show>

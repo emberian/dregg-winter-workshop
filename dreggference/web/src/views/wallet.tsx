@@ -416,7 +416,7 @@ export function Wallet(p: { chain: Chain; session: Session }) {
       <Show when={session.me() && !session.elsewhere()}>
         <p class="actions"><a href="#/you">View accounts</a><Show when={chain.runs().names}><a href="#/apps/names">Manage names</a></Show><Show when={account()}><a href="#/you/keys">Keys and recovery</a></Show></p>
       </Show>
-      <p class="notice">Test SOL has no monetary value. <Show when={chain.status()?.settled_by === "committee"}>The vault accepts committee signatures to settle batches. </Show><Show when={chain.status()?.settled_by === "proof"}>Solana checks a proof of each batch. </Show><a href="#/docs/about">How settlement works</a></p>
+      <p class="notice">Test SOL has no monetary value. Solana checks a proof of each batch. <a href="#/docs/about">How settlement works</a></p>
     </div>
     <Sheet title={session.waits() ? "Open your account" : "Open an account"} open={asks()} close={() => setAsks(false)}><Begin chain={chain} session={session} then={() => opens.start()} /></Sheet>
   </div>;
