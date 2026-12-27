@@ -367,6 +367,21 @@ def SameShape (e e' : Entry) : Prop := e.numHashes = e'.numHashes ∧ e.isTick =
 /-- The same hash and the same mixin. -/
 def Agree (e e' : Entry) : Prop := e.hash = e'.hash ∧ e.mixin = e'.mixin
 
+/-- At one step of a verified chain the end hashes come from the following
+step (or the slot boundary). The two replay equations then bind the mixin. -/
+theorem agree_of_replay {s s' : Bytes} {e e' : Entry} (hs : s.length = 32) (hs' : s'.length = 32)
+    (v : e.hash = nextHash s e.numHashes e.transactions)
+    (v' : e'.hash = nextHash s' e'.numHashes e'.transactions)
+    (sh : SameShape e e') (he : e.hash = e'.hash) :
+    (s = s' ∧ Agree e e') ∨ Dsig.CollisionIn sha256
+      (nextHashInputs s e.numHashes e.transactions ++ nextHashInputs s' e'.numHashes e'.transactions) := by
+  have step : nextHash s e.numHashes e.transactions = nextHash s' e.numHashes e'.transactions := by
+    rw [← v, he, v', sh.1]
+  rcases nextHash_inj hs hs' sh.2 step with ⟨st, m⟩ | c
+  · exact .inl ⟨st, he, m⟩
+  · rw [← sh.1]
+    exact .inr c
+
 /-- **The entries bind their mixins.** Two entry lists that verify from 32-byte start hashes, of
 the same structure, ending at the same hash: the same start, and the same hash and mixin at every
 entry, or two SHA-256 inputs hashed along the two chains collide. -/
@@ -381,12 +396,10 @@ theorem chain_binds : ∀ {s s' : Bytes} {es es' : List Entry}, s.length = 32 �
     have le := v.1 ▸ nextHash_length hs e.numHashes e.transactions
     have le' := v'.1 ▸ nextHash_length hs' e'.numHashes e'.transactions
     rcases chain_binds le le' v.2 v'.2 rest eq with ⟨he, all⟩ | c
-    · have step : nextHash s e.numHashes e.transactions = nextHash s' e.numHashes e'.transactions := by
-        rw [← v.1, he, v'.1, sh.1]
-      rcases nextHash_inj hs hs' sh.2 step with ⟨st, m⟩ | c
-      · exact .inl ⟨st, .cons ⟨he, m⟩ all⟩
+    · rcases agree_of_replay hs hs' v.1 v'.1 sh he with ⟨st, a⟩ | c
+      · exact .inl ⟨st, .cons a all⟩
       · refine .inr (c.mono fun q hq => ?_)
-        simp only [chainInputs, sh.1] at *
+        simp only [chainInputs]
         rcases List.mem_append.1 hq with hq | hq
         · exact List.mem_append_left _ (List.mem_append_left _ hq)
         · exact List.mem_append_right _ (List.mem_append_left _ hq)
@@ -613,6 +626,23 @@ theorem merkleRoot_inj {xs ys : List Bytes} (len : xs.length = ys.length)
 /-- Same structure, and the same number of signatures in each entry. -/
 def SameCounts (e e' : Entry) : Prop :=
   SameShape e e' ∧ e.transactions.flatten.length = e'.transactions.flatten.length
+
+/-- Keep each count with its entry. A slot total would miss a change of
+Merkle tree shape at two compensating positions. -/
+def Entry.counts (e : Entry) : Nat × Bool × Nat :=
+  (e.numHashes, e.isTick, e.transactions.flatten.length)
+
+theorem sameCounts_of_counts {e e' : Entry} (h : e.counts = e'.counts) : SameCounts e e' := by
+  simp only [Entry.counts, Prod.mk.injEq] at h
+  exact ⟨⟨h.1, h.2.1⟩, h.2.2⟩
+
+theorem counts_of_check : ∀ {es es' : List Entry},
+    (es.map Entry.counts == es'.map Entry.counts) = true → Pointwise SameCounts es es'
+  | [], [], _ => .nil
+  | [], _ :: _, h | _ :: _, [], h => by simp at h
+  | e :: es, e' :: es', h => by
+    simp only [beq_iff_eq, List.map_cons, List.cons.injEq] at h
+    exact .cons (sameCounts_of_counts h.1) (counts_of_check (beq_iff_eq.mpr h.2))
 
 /-- The same hash and the same signatures, in order. -/
 def AgreeSigs (e e' : Entry) : Prop := e.hash = e'.hash ∧ e.transactions.flatten = e'.transactions.flatten

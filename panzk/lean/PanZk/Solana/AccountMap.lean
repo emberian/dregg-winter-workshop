@@ -1,5 +1,5 @@
 import PanZk.Solana.Blake3
-import PanZk.Solana.BankSlab
+import PanZk.Solana.Table
 import Dsig.Prelude.CollisionIn
 
 /-!
@@ -319,6 +319,110 @@ theorem consistent_write {M : List Bool → Option Val} {raw : Raw} (c : Consist
     rw [upd, old, hraw i, same i]
     have := sum i
     omega
+
+/-! ## Building and advancing a map from a bank snapshot -/
+
+/-- Only exact encodings of addresses are map keys. In particular, truncated
+or overlong bit strings cannot alias a key through `fromBits`. -/
+def accountMap (s : State) (bs : List Bool) : Option Val :=
+  let k := fromBits bs
+  if k.length = 32 ∧ bits k = bs then entry k (s k) else none
+
+theorem accountMap_bits (s : State) {k : Bytes} (hk : k.length = 32) :
+    accountMap s (bits k) = entry k (s k) := by
+  simp [accountMap, fromBits_bits, hk]
+
+/-- Read the supplied snapshot at its enumerated addresses only. Its
+completeness relative to a trusted bank is a separate question. -/
+def snapshot (keys : List Bytes) (read : State) : State :=
+  fun k => if k ∈ keys then read k else none
+
+def snapshotRaw (keys : List Bytes) (read : State) : Raw := fun i =>
+  ⟨(((keys.map fun k => latAcc k (read k) i).sum) % 65536).toNat, by omega⟩
+
+def keysOk (keys : List Bytes) : Bool :=
+  decide keys.Nodup && keys.all (fun k => k.length == 32)
+
+theorem snapshot_consistent {keys : List Bytes} (ok : keysOk keys = true) (read : State) :
+    Consistent (accountMap (snapshot keys read)) (snapshotRaw keys read) := by
+  simp only [keysOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, beq_iff_eq] at ok
+  refine ⟨snapshot keys read, keys, ok.1, ?_, ok.2, fun _ hk => accountMap_bits _ hk, ?_, ?_⟩
+  · intro k live
+    by_cases mem : k ∈ keys
+    · exact mem
+    · exact absurd (by simp [snapshot, mem]) live
+  · intro bs invalid
+    simp only [accountMap]
+    split
+    · next h => exact absurd h.2 (invalid _ h.1)
+    · rfl
+  · intro i
+    have eq : keys.map (fun k => latAcc k (snapshot keys read k) i) =
+        keys.map (fun k => latAcc k (read k) i) :=
+      List.map_congr_left fun k hk => by simp [snapshot, hk]
+    rw [eq]
+    simp only [snapshotRaw]
+    omega
+
+theorem accountMap_write (s : State) (c : Change) (hk : c.key.length = 32) :
+    accountMap (s.write c) = setAt (accountMap s) (bits c.key) (entry c.key c.new) := by
+  funext bs
+  by_cases e : bs = bits c.key
+  · subst bs
+    simp [accountMap_bits _ hk, setAt, State.write]
+  · simp only [setAt, e, ↓reduceIte, accountMap, State.write]
+    split
+    · next h =>
+      have ne : fromBits bs ≠ c.key := fun eq => e (h.2.symm.trans (congrArg bits eq))
+      rw [ite_eq_right ne]
+    · rfl
+
+/-- Replay checks each old account before overwriting it. The vector is the
+one used by the bank step, including reduction modulo 65536 after every update. -/
+theorem consistent_run {s t : State} {cs : List Change} {raw : Raw}
+    (start : Consistent (accountMap s) raw) (keys : ∀ c ∈ cs, c.key.length = 32)
+    (ok : run s cs = some t) : Consistent (accountMap t) (Table.advance raw cs) := by
+  induction cs generalizing s raw with
+  | nil =>
+    simp only [run, Option.some.injEq] at ok
+    subst t
+    have eq : Table.advance raw [] = raw := by
+      funext i
+      apply Fin.ext
+      simp only [Table.advance, Table.net, List.map_nil, List.sum_nil]
+      have := (raw i).isLt
+      omega
+    rwa [eq]
+  | cons c cs ih =>
+    rw [run] at ok
+    split at ok
+    · rename_i old
+      have hk := keys c List.mem_cons_self
+      have moved : Consistent (accountMap (s.write c)) (Table.advance raw [c]) := by
+        rw [accountMap_write s c hk]
+        apply consistent_write start hk c.old c.new (by rw [accountMap_bits _ hk, old])
+        intro i
+        have value (x : Option Account) :
+            BankStep.latOpt (x.map (image c.key)) i = latAcc c.key x i := by cases x <;> rfl
+        simp only [Table.advance, Table.net, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil,
+          Change.post, Change.pre, value]
+        omega
+      have eq : Table.advance raw (c :: cs) = Table.advance (Table.advance raw [c]) cs := by
+        funext i
+        apply Fin.ext
+        simp only [Table.advance, Table.net, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]
+        omega
+      rw [eq]
+      exact ih moved (fun x hx => keys x (List.mem_cons_of_mem _ hx)) ok
+    · contradiction
+
+theorem snapshot_run {keys : List Bytes} (read : State) {cs : List Change} {t : State}
+    (input : keysOk keys = true) (addresses : (cs.map Change.key).all (fun k => k.length == 32) = true)
+    (ok : run (snapshot keys read) cs = some t) :
+    Consistent (accountMap t) (Table.advance (snapshotRaw keys read) cs) := by
+  simp only [List.all_eq_true, beq_iff_eq] at addresses
+  exact consistent_run (snapshot_consistent input read)
+    (fun c hc => addresses c.key (List.mem_map_of_mem hc)) ok
 
 /-! ## Opening an address -/
 

@@ -358,6 +358,30 @@ private theorem unpack {o : ProjectionHashes} {p : Policy} {r : Request} {t : He
         subst z
         exact ⟨rfl,rfl,hx,List.mem_of_find?_eq_some hx⟩
 
+/-- What the check establishes directly on the supplied edge, before comparing it
+with the complete frozen delta. -/
+theorem checked_edge {o : Hashes} {p : Policy} {r : Request} {t : Header} {w : Edge} {b : Bytes}
+    (accepted : check o p r t w = some b) :
+    shape w.changes = true ∧ digest o t w = t.bank ∧ Observed o p r t w.changes b := by
+  simp only [check] at accepted
+  split at accepted
+  · contradiction
+  · rename_i z hz
+    split at accepted
+    · rename_i ok
+      simp only [Bool.and_eq_true, beq_iff_eq] at ok
+      obtain ⟨⟨⟨⟨⟨hw, hwbank⟩, dep⟩, rt⟩, bod⟩, st⟩ := ok
+      obtain ⟨a, e, m, u⟩ := unpack hz
+      have enc := (Option.some.inj accepted).symm
+      refine ⟨hw, hwbank, z, a, e, m, u, dep, rt, bod, st, enc, ?_⟩
+      simp only [route, body, Bool.and_eq_true, beq_iff_eq] at rt bod
+      rw [enc]
+      simp only [encode, List.length_append]
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨hlen, glen⟩, alen⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := rt
+      obtain ⟨⟨⟨⟨⟨⟨⟨_, dlen⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := bod
+      omega
+    · contradiction
+
 /-- A valid certified target fixes the real child's bank digest. Assume D is
 the *complete* actual net delta and its ordinary parent opening (including
 sysvars, fees and all non-transactional changes). Same local crypto
@@ -369,28 +393,10 @@ theorem sound {o : Hashes} {p : Policy} {r : Request} {t : Header} {w d : Edge} 
     (frozen : digest o t d = t.bank) :
     Observed o p r t d.changes b ∨ HashFailure o t w d ∨
       RelationFound o.lattice w.changes d.changes (size w.changes) (size d.changes) := by
-  simp only [check] at accepted
-  split at accepted
-  · contradiction
-  · rename_i z hz
-    split at accepted
-    · rename_i ok
-      simp only [Bool.and_eq_true,beq_iff_eq] at ok
-      obtain ⟨⟨⟨⟨⟨hw,hwbank⟩,dep⟩,rt⟩,bod⟩,st⟩ := ok
-      rcases bind o t w d hw actual (hwbank.trans frozen.symm) with eq|bad
-      · left
-        rw [← eq]
-        obtain ⟨a,e,m,u⟩ := unpack hz
-        have enc := (Option.some.inj accepted).symm
-        refine ⟨z,a,e,m,u,dep,rt,bod,st,enc,?_⟩
-        simp only [route,body,Bool.and_eq_true,beq_iff_eq] at rt bod
-        rw [enc]
-        simp only [encode,List.length_append]
-        obtain ⟨⟨⟨⟨⟨⟨⟨⟨hlen,glen⟩,alen⟩,_⟩,_⟩,_⟩,_⟩,_⟩,_⟩ := rt
-        obtain ⟨⟨⟨⟨⟨⟨⟨_,dlen⟩,_⟩,_⟩,_⟩,_⟩,_⟩,_⟩ := bod
-        omega
-      · exact .inr bad
-    · contradiction
+  obtain ⟨hw, hwbank, observation⟩ := checked_edge accepted
+  rcases bind o t w d hw actual (hwbank.trans frozen.symm) with eq | bad
+  · exact .inl (eq ▸ observation)
+  · exact .inr bad
 
 /-- Code continuity requires authenticated deployment bytes in this profile.
 The 45-byte ProgramData prefix includes deployment slot zero. A change
@@ -479,6 +485,13 @@ theorem exclusive {o : Hashes} {p : Policy} {r s : Request} {t : Header}
     have left := bx.1.1.1.1.2
     rw [same] at left
     exact Option.some.inj (left.symm.trans by'.1.1.1.1.2)
+
+/-- Two successful requests against the same edge select the same outcome for an order. -/
+theorem check_exclusive {o : Hashes} {p : Policy} {r s : Request} {t : Header}
+    {w : Edge} {b c : Bytes} (a : check o p r t w = some b) (e : check o p s t w = some c)
+    (terms : r.terms = s.terms) (tier : r.tier = s.tier) :
+    b = c ∧ r.kind = s.kind :=
+  exclusive (checked_edge a).2.2 (checked_edge e).2.2 terms tier
 
 /-- The creation and credit requests are disjoint even for the same timestamp. -/
 theorem creation_ne_credit {p : Policy} {now : Nat} {old : Option Image} {x : Image}

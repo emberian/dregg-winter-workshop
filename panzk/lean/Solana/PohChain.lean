@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import Solana.AlpenglowBlock
 import Solana.Chain
-import PanZk.Solana.Poh
+import PanZk.Solana.PohSlab
 
 /-!
 # Proof of history in the chain statement
@@ -16,7 +17,7 @@ slot's entries start from the checkpoint's own last blockhash, opened from its b
 hash, whose slots have entries of the same structure, agree at every bank on every entry's hash
 and transaction mixin, besides what `Chain.chain_binds` gives; or a SHA-256 collision or a
 lattice relation is exhibited. A mixin is the Merkle root of the entry's transaction signatures
-(`Poh.hashTransactions`); `Poh.slot_binds_signatures` turns equal mixins into equal signatures
+(`PanZk.Solana.Poh.hashTransactions`); `PanZk.Solana.Poh.slot_binds_signatures` turns equal mixins into equal signatures
 given the per-entry signature counts.
 
 What a receiver still takes from outside: the entries' structure (which entries are ticks, their
@@ -87,6 +88,75 @@ theorem Receipt.chain {cp : Checkpoint} {regime : Nat → PanZk.Solana.Poh.Regim
     Chain.Receipt cp blocks target := by
   obtain ⟨s, o, c, t, _⟩ := h
   exact ⟨s0, s, o.opens, c, t⟩
+
+/-! ## Replay from a held checkpoint -/
+
+open PanZk.Solana.BankSlab (bankHash Raw)
+
+/-- Open the checkpoint itself, including the inner preimage needed to
+authenticate the first entry's start. -/
+def checkLast (cp : Checkpoint) (parent : Bytes) (sig : UInt64) (raw : Raw) (last : Bytes) : Bool :=
+  parent.length == 32 && last.length == 32 && bankHash parent sig last raw == cp.bank
+
+theorem opensLast_of_check {cp : Checkpoint} {parent last : Bytes} {sig : UInt64} {raw : Raw}
+    (ok : checkLast cp parent sig raw last = true) :
+    OpensLast cp parent sig ⟨cp.bank, raw⟩ last := by
+  simp only [checkLast, Bool.and_eq_true, beq_iff_eq] at ok
+  exact ⟨rfl, ok.1.2, ok.1.1, ok.2.symm⟩
+
+/-- Replay data indexed by position in the bank list. Only positions in range
+are read. Each group contains the public inputs of one entry's segments. -/
+structure Replay where
+  parent : Bytes
+  sig : UInt64
+  last : Bytes
+  raw : Raw
+  blocks : List Block
+  regime : Nat → PanZk.Solana.Poh.Regime
+  entries : Nat → List PanZk.Solana.Poh.Entry
+  groups : Nat → List (List PanZk.Solana.PohSlab.Receipt)
+
+def Replay.start (r : Replay) (cp : Checkpoint) : State := ⟨cp.bank, r.raw⟩
+
+/-- Check each bank's shape and public PoH fields, then compare the hash
+obtained by applying the tables to the opened vector with the target. -/
+def Replay.check (r : Replay) (cp : Checkpoint) (target : Bytes) : Bool :=
+  checkLast cp r.parent r.sig r.raw r.last &&
+  r.blocks.all (fun b => Bank.shape (Chain.delta b.changes) && b.last.length == 32) &&
+  (List.range r.blocks.length).all (fun k =>
+    match r.blocks[k]? with
+    | none => false
+    | some b => PanZk.Solana.PohSlab.checkSlot (r.regime k) (lastBefore r.last r.blocks k)
+        (r.entries k) (r.groups k) b.last b.signatures) &&
+  (Chain.chainState (r.start cp) r.blocks).hash == target
+
+theorem chain_of_tables (s : State) (bs : List Block)
+    (ok : bs.all (fun b => Bank.shape (Chain.delta b.changes) && b.last.length == 32) = true) :
+    Chain s bs (Chain.chainState s bs) := by
+  induction bs generalizing s with
+  | nil => exact .nil _
+  | cons b bs ih =>
+    simp only [List.all_cons, Bool.and_eq_true, beq_iff_eq] at ok
+    have first : Chain s [b] (Chain.stepState s b) :=
+      .snoc (.nil s) ⟨ok.1.1, ok.1.2, rfl, rfl⟩
+    exact Chain.chain_append first (ih _ ok.2)
+
+/-- The segment proof system supplies traces on the compared public inputs.
+No hash link between proofs or between banks is supplied by the prover. -/
+theorem Replay.receipt {r : Replay} {cp : Checkpoint} {target : Bytes}
+    (trace : Nat → PanZk.Solana.PohSlab.Receipt → Nat → BitVec 64)
+    (sat : ∀ k, k < r.blocks.length → ∀ x ∈ (r.groups k).flatten,
+      (PanZk.Solana.PohSlab.segCircuit x.c x.mix).Sat x.pubIo (trace k x))
+    (ok : r.check cp target = true) :
+    Receipt cp r.regime r.entries r.parent r.sig r.last (r.start cp) r.blocks target := by
+  simp only [Replay.check, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨opened, tables⟩, slots⟩, tip⟩ := ok
+  refine ⟨_, opensLast_of_check opened, chain_of_tables _ _ tables, tip, ?_⟩
+  intro k b hb
+  have hk := (List.getElem?_eq_some_iff.1 hb).1
+  have slot := List.all_eq_true.1 slots k (List.mem_range.2 hk)
+  rw [hb] at slot
+  exact PanZk.Solana.PohSlab.gives_of_checkSlot (trace k) (sat k hk) slot
 
 theorem chain_last_length {s t : State} {bs : List Block} (h : Chain s bs t) :
     ∀ b ∈ bs, b.last.length = 32 := by
@@ -198,5 +268,108 @@ theorem entries_bind {cp : Checkpoint} {regime regime' : Nat → PanZk.Solana.Po
       · exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_left _ (by simp [opensLastInputs])))
       · exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_right _ hq))
   · exact .inr (.inr rel)
+
+/-- Compare checked receipts at the same checkpoint and target. Compare the
+per-entry layout, since a signature total does not determine a Merkle shape. -/
+theorem checked_entries_bind {cp : Checkpoint} {target : Bytes} {r r' : Replay}
+    (trace trace' : Nat → PanZk.Solana.PohSlab.Receipt → Nat → BitVec 64)
+    (sat : ∀ k, k < r.blocks.length → ∀ x ∈ (r.groups k).flatten,
+      (PanZk.Solana.PohSlab.segCircuit x.c x.mix).Sat x.pubIo (trace k x))
+    (sat' : ∀ k, k < r'.blocks.length → ∀ x ∈ (r'.groups k).flatten,
+      (PanZk.Solana.PohSlab.segCircuit x.c x.mix).Sat x.pubIo (trace' k x))
+    (left : r.check cp target = true) (right : r'.check cp target = true)
+    (len : r.blocks.length = r'.blocks.length)
+    (layout : (List.range r.blocks.length).all (fun k =>
+      (r.entries k).map PanZk.Solana.Poh.Entry.counts == (r'.entries k).map PanZk.Solana.Poh.Entry.counts) = true) :
+    (∀ (k : Nat) (b b' : Block), r.blocks[k]? = some b → r'.blocks[k]? = some b' →
+      Same b b' ∧ PanZk.Solana.Poh.Pointwise PanZk.Solana.Poh.Agree (r.entries k) (r'.entries k) ∧
+        (PanZk.Solana.Poh.Pointwise PanZk.Solana.Poh.AgreeSigs (r.entries k) (r'.entries k) ∨
+          Dsig.CollisionIn sha256 ((r.entries k).flatMap PanZk.Solana.Poh.entrySigInputs ++
+            (r'.entries k).flatMap PanZk.Solana.Poh.entrySigInputs))) ∨
+    Dsig.CollisionIn sha256
+      (receiptInputs r.entries r.parent r.sig r.last (r.start cp) r.blocks ++
+        receiptInputs r'.entries r'.parent r'.sig r'.last (r'.start cp) r'.blocks) ∨
+    ∃ k : Nat, ∃ b b' : Block, r.blocks[k]? = some b ∧ r'.blocks[k]? = some b' ∧
+      Relation b.changes b'.changes := by
+    have counts (k : Nat) (hk : k < r.blocks.length) :=
+      PanZk.Solana.Poh.counts_of_check (List.all_eq_true.1 layout k (List.mem_range.2 hk))
+    refine (entries_bind (Replay.receipt trace sat left) (Replay.receipt trace' sat' right) len
+      (fun k hk => PanZk.Solana.Poh.pointwise_shape (counts k hk))).imp ?_ id
+    intro agree k b b' hb hb'
+    obtain ⟨same, entries⟩ := agree k b b' hb hb'
+    exact ⟨same, entries, PanZk.Solana.Poh.pointwise_sigs (counts k (List.getElem?_eq_some_iff.1 hb).1) entries⟩
+
+/-! ## The same chain under a certificate at its tip -/
+
+open Votor (Schedule Certificate Footer Target Voter ranks weight)
+open AlpenglowBlock (Witness opensTargetIn)
+open Consensus (StakeReplay alpenglow)
+
+/-- Keep the computed footer and BLS checks. Across epoch boundaries compare
+the candidate table with the receiver's independently authenticated replay. -/
+def replayChecks (db : StakeReplay) (w : Witness) : Votor.Checks :=
+  { AlpenglowBlock.runChecks w with transition := db.check }
+
+def Replay.inner (r : Replay) : Bytes := sha256 (r.parent ++ le64 r.sig ++ r.last)
+
+theorem Replay.finalized {db : StakeReplay} {ws : List Witness} {w : Witness} (hw : w ∈ ws)
+    {held : Schedule × List Schedule} {c : Certificate} {f : Footer} {t : Target}
+    (received : Votor.receive (replayChecks db w) held.1 held.2 c f = some t)
+    {r : Replay} {cp : Checkpoint} (trace : Nat → PanZk.Solana.PohSlab.Receipt → Nat → BitVec 64)
+    (sat : ∀ k, k < r.blocks.length → ∀ x ∈ (r.groups k).flatten,
+      (PanZk.Solana.PohSlab.segCircuit x.c x.mix).Sat x.pubIo (trace k x))
+    (ok : r.check cp (PanZk.Passkey.beBytes 32 t.bank) = true) :
+    Consensus.Finalized (alpenglow (opensTargetIn ws) (fun a b => db.check a b = true))
+      held cp r.inner (r.start cp) r.blocks (c, f) t.slot := by
+  obtain ⟨s, op, chain, tip, _⟩ := Replay.receipt trace sat ok
+  refine ⟨_, ⟨t, Votor.receive_mono (h := replayChecks db w) ?_ ?_ ?_ received, rfl, rfl⟩,
+    op.opensWith, s, chain, tip⟩
+  · intro _ _ _ good
+    exact good
+  · intro x _ opened
+    simp only [replayChecks, AlpenglowBlock.runChecks, AlpenglowBlock.target,
+      beq_iff_eq, Option.map_eq_some_iff] at opened
+    obtain ⟨o, ho, e⟩ := opened
+    simp only [Consensus.checks, decide_eq_true_eq]
+    exact ⟨w, hw, o, ho, by rw [← e], by rw [← e], by rw [← e]⟩
+  · intro a b h
+    simp only [Consensus.checks, decide_eq_true_eq]
+    exact h
+
+/-- Two accepted receipts at the same slot bind their bank tables. Keep the
+footer binding event on precisely the witnesses under comparison, and the
+stake and voting discipline for the two received certificates. -/
+theorem finalized_replays_bind {db : StakeReplay} {w w' : Witness}
+    {held : Schedule × List Schedule} {c c' : Certificate} {f f' : Footer} {t t' : Target}
+    (received : Votor.receive (replayChecks db w) held.1 held.2 c f = some t)
+    (received' : Votor.receive (replayChecks db w') held.1 held.2 c' f' = some t')
+    (slot : t.slot = t'.slot)
+    (safe : ¬ Dsig.CollisionIn AlpenglowBlock.sha20 ([w, w'].flatMap AlpenglowBlock.witnessInputs))
+    (discipline : ∀ b, Votor.Chain
+      (Consensus.checks (opensTargetIn [w, w']) (fun a b => db.check a b = true)) held.1 held.2 b →
+      ∃ bad : Voter → Bool, 5 * weight ((ranks b).filter bad) < weight (ranks b) ∧
+        Votor.HonestVotes (Consensus.checks (opensTargetIn [w, w']) (fun a b => db.check a b = true))
+          b bad (c.signatures ++ c'.signatures))
+    {r r' : Replay} {cp : Checkpoint} (trace trace' : Nat → PanZk.Solana.PohSlab.Receipt → Nat → BitVec 64)
+    (sat : ∀ k, k < r.blocks.length → ∀ x ∈ (r.groups k).flatten,
+      (PanZk.Solana.PohSlab.segCircuit x.c x.mix).Sat x.pubIo (trace k x))
+    (sat' : ∀ k, k < r'.blocks.length → ∀ x ∈ (r'.groups k).flatten,
+      (PanZk.Solana.PohSlab.segCircuit x.c x.mix).Sat x.pubIo (trace' k x))
+    (ok : r.check cp (PanZk.Passkey.beBytes 32 t.bank) = true)
+    (ok' : r'.check cp (PanZk.Passkey.beBytes 32 t'.bank) = true)
+    (len : r.blocks.length = r'.blocks.length) :
+    (∀ (k : Nat) (b b' : Block), r.blocks[k]? = some b → r'.blocks[k]? = some b' →
+      Chain.delta b.changes = Chain.delta b'.changes) ∨
+    Dsig.CollisionIn sha256 (Chain.receiptInputs r.inner (r.start cp) r.blocks ++
+      Chain.receiptInputs r'.inner (r'.start cp) r'.blocks) ∨
+    ∃ k : Nat, ∃ b b' : Block, r.blocks[k]? = some b ∧ r'.blocks[k]? = some b' ∧
+      Relation b.changes b'.changes := by
+  have left := Replay.finalized (db := db) (r := r) (held := held) (ws := [w, w']) List.mem_cons_self received trace sat ok
+  have right := Replay.finalized (db := db) (r := r') (held := held) (ws := [w, w'])
+    (List.mem_cons_of_mem _ List.mem_cons_self) received' trace' sat' ok'
+  rw [slot] at left
+  exact Consensus.finalized_binds
+    (AlpenglowBlock.alpenglow_safe (held := held) (e := (c, f)) (e' := (c', f'))
+      (db.canonical _) safe discipline) left right len
 
 end Solana.PohChain

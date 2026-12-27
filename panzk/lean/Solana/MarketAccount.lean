@@ -125,6 +125,32 @@ def Apart (I : Bytes → Prop) : Prop := ∀ x y, I x → I y → ¬ Collides x 
 
 theorem apart_empty : Apart (fun _ => False) := fun _ _ h => h.elim
 
+/-- Only compare outputs for distinct compression inputs. Shared subtrees and
+repeated images legitimately repeat inputs. This finite check is optional,
+independent of the post-table read performed by the market receiver. -/
+def checkApart (images : List Bytes) : Bool :=
+  decide (((images.flatMap rootOutputInputs).eraseDups.map compChain).Nodup)
+
+theorem apart_of_check {images : List Bytes} (ok : checkApart images = true) :
+    Apart (fun img => img ∈ images) := by
+  let qs := (images.flatMap rootOutputInputs).eraseDups
+  have nd : (qs.map compChain).Nodup := of_decide_eq_true ok
+  intro a b ha hb col
+  have mem : ∀ q ∈ rootOutputInputs a ++ rootOutputInputs b, q ∈ qs := by
+    intro q hq
+    unfold qs
+    rw [List.mem_eraseDups]
+    rcases List.mem_append.1 hq with h | h
+    · exact List.mem_flatMap.2 ⟨a, ha, h⟩
+    · exact List.mem_flatMap.2 ⟨b, hb, h⟩
+  obtain ⟨x, hx, y, hy, ne, eq⟩ := col
+  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem (mem x hx)
+  obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem (mem y hy)
+  have ij : i = j := nd.eq_of_getElem_eq (by simpa using hi) (by simpa using hj)
+    (by rw [List.getElem_map, List.getElem_map]; exact eq)
+  subst j
+  exact ne rfl
+
 /-- **And with one image**, or the hashes made of two of them collide. -/
 theorem lastWritten_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta) {t : Nat} {a img img' : Bytes} (hl : img.length < 2 ^ 64) (hl' : img'.length < 2 ^ 64)
     (l : LastWritten h t a (rootOf img)) (l' : LastWritten h t a (rootOf img')) : img = img' ∨ Collides img img' :=
@@ -652,16 +678,105 @@ theorem le_inj : ∀ {a b : Bytes}, a.length = b.length → le a = le b → a = 
     subst this
     rw [le_inj (a := a) (b := b) (by simpa using h) (by omega)]
 
+/-! ## Reading a Solana sample from the followed tables -/
+
+theorem wrote_of_find {b : Block} {a : Bytes} {r : Root}
+    (found : b.delta.post.find? (fun x => x.key == a) = some r) : Wrote b a r :=
+  ⟨List.mem_of_find?_eq_some found,
+    beq_iff_eq.mp (List.find?_some (p := fun x : Root => x.key == a) found)⟩
+
+/-- Check one side of every later delta through the sample time. -/
+def silentSide (side : Block → List Root) (h : History) (i t : Nat) (a : Bytes) : Bool :=
+  (h.drop (i + 1)).all fun e => decide (t < e.1) || !((side e.2).map Root.key).contains a
+
+theorem silentSide_sound {side : Block → List Root} {h : History} {i t : Nat} {a : Bytes}
+    (ok : silentSide side h i t a = true) {j u : Nat} {c : Block}
+    (lt : i < j) (atj : h[j]? = some (u, c)) (le : u ≤ t) : a ∉ (side c).map Root.key := by
+  have hj : (h.drop (i + 1))[j - (i + 1)]? = some (u, c) := by
+    rw [List.getElem?_drop, Nat.add_sub_of_le lt, atj]
+  have silent := List.all_eq_true.1 ok _ (List.mem_of_getElem? hj)
+  simpa [Nat.not_lt_of_ge le] using silent
+
+/-- The write at position `i` and the receiver's post-only silence test.
+The lookup compares the entire record, including its BLAKE3 output. -/
+def checkWrite (h : History) (i t : Nat) (a : Bytes) (r : Root) : Bool :=
+  match h[i]? with
+  | none => false
+  | some (s, b) => decide (s ≤ t) && (b.delta.post.find? (fun x => x.key == a) == some r) &&
+      silentSide (fun x => x.delta.post) h i t a
+
+theorem lastWritten_of_check {h : History} {i t : Nat} {a : Bytes} {r : Root}
+    (ok : checkWrite h i t a r = true) :
+    ∃ s b, h[i]? = some (s, b) ∧ s ≤ t ∧ Wrote b a r ∧
+      ∀ j u c, i < j → h[j]? = some (u, c) → u ≤ t → a ∉ c.delta.post.map Root.key := by
+  unfold checkWrite at ok
+  split at ok
+  · contradiction
+  · rename_i s b atI
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+    exact ⟨s, b, atI, ok.1.1, wrote_of_find ok.1.2,
+      fun _ _ _ lt hj le => silentSide_sound ok.2 lt hj le⟩
+
+/-- A live read additionally checks the pre tables. A pre-only closure passes
+the ordinary post test, so this extra comparison cannot be inferred from it. -/
+theorem left_of_checks {h : History} {i t : Nat} {a : Bytes} {r : Root}
+    (write : checkWrite h i t a r = true)
+    (pre : silentSide (fun x => x.delta.pre) h i t a = true) : Left h t a r := by
+  obtain ⟨s, b, atI, le, w, post⟩ := lastWritten_of_check write
+  exact silence_after atI le w fun j u c lt hj hu hit =>
+    hit.elim (silentSide_sound pre lt hj hu) (post j u c lt hj hu)
+
+theorem live_read_unique {h : History} (sh : ∀ e ∈ h, Shape e.2.delta)
+    {i j t : Nat} {a : Bytes} {r r' : Root}
+    (w : checkWrite h i t a r = true) (p : silentSide (fun x => x.delta.pre) h i t a = true)
+    (w' : checkWrite h j t a r' = true) (p' : silentSide (fun x => x.delta.pre) h j t a = true) :
+    r = r' :=
+  left_record_unique sh (left_of_checks w p) (left_of_checks w' p')
+
+def readSolana (F : Followed) (chain address offset t i : Nat) (a img : Bytes) : Option Nat :=
+  if t ≤ F.solanaTip chain ∧ le a = address ∧ a.length = 32 ∧ img.length < 2 ^ 64 ∧
+      checkWrite (F.solana chain) i t a (rootOf img) = true then dataAt img offset else none
+
+theorem evidence_of_readSolana {I N : Bytes → Prop} {F : Followed}
+    {chain address offset t i n : Nat} {a img : Bytes} (shown : I img)
+    (ok : readSolana F chain address offset t i a img = some n) :
+    Evidence I N F (.solana chain address offset) t n := by
+  unfold readSolana at ok
+  split at ok
+  · rename_i h
+    exact ⟨a, img, h.1, h.2.1, h.2.2.1, shown, h.2.2.2.1, ⟨i, lastWritten_of_check h.2.2.2.2⟩, ok⟩
+  · contradiction
+
+theorem solana_unique {I N : Bytes → Prop} {F : Followed} {chain address offset t x y : Nat}
+    (apart : Apart I) (sh : ∀ e ∈ F.solana chain, Shape e.2.delta)
+    (l : Evidence I N F (.solana chain address offset) t x)
+    (r : Evidence I N F (.solana chain address offset) t y) : x = y := by
+  obtain ⟨a, img, _, ha, la, hi, hl, w, d⟩ := l
+  obtain ⟨a', img', _, ha', la', hi', hl', w', d'⟩ := r
+  obtain rfl := le_inj (la.trans la'.symm) (ha.trans ha'.symm)
+  rcases lastWritten_unique sh hl hl' w w' with rfl | col
+  · exact Option.some.inj (d.symm.trans d')
+  · exact absurd col (apart _ _ hi hi')
+
+/-- Agreement for two reads at the same feed, with the finite comparison
+restricted to the actual two images. No condition on other chains is needed. -/
+theorem readSolana_unique {F : Followed} {chain address offset t i j x y : Nat} {a b img img' : Bytes}
+    (sh : ∀ e ∈ F.solana chain, Shape e.2.delta) (checked : checkApart [img, img'] = true)
+    (l : readSolana F chain address offset t i a img = some x)
+    (r : readSolana F chain address offset t j b img' = some y) : x = y :=
+  solana_unique (F := F) (chain := chain) (address := address) (offset := offset) (t := t)
+    (N := fun node => node ∈ [img, img']) (apart_of_check checked) sh
+    (evidence_of_readSolana List.mem_cons_self l)
+    (evidence_of_readSolana (List.mem_cons_of_mem _ List.mem_cons_self) r)
+
 /-- **At every feed (`.solana`, `.evm`, `.ledger`) and every time, evidence opens at most one 256-bit value.** -/
 theorem evidence_unique {I N : Bytes → Prop} {F : Followed}
     (apartSol : Apart I) (apartEvm : EvmApart N) (nbLedger : ¬ Broken F.comp F.asked)
     (sh : ∀ c, ∀ e ∈ F.solana c, Shape e.2.delta) :
     ∀ (f : Feed) (t x y : Nat), Evidence I N F f t x → Evidence I N F f t y → x = y
-  | .solana c _ _, _, _, _, ⟨a, img, _, ha, la, hi, hl, l, d⟩, ⟨a', img', _, ha', la', hi', hl', l', d'⟩ => by
-    obtain rfl := le_inj (la.trans la'.symm) (ha.trans ha'.symm)
-    rcases lastWritten_unique (sh c) hl hl' l l' with rfl | col
-    · exact Option.some.inj (d.symm.trans d')
-    · exact absurd col (apartSol _ _ hi hi')
+  | .solana c addr off, t, _, _, l, r =>
+    solana_unique (N := N) (F := F) (chain := c) (address := addr) (offset := off) (t := t)
+      apartSol (sh c) l r
   | .evm _ _ _, _, _, _, ⟨_, _, _, hr, ha, hs, h⟩, ⟨_, _, _, hr', ha', hs', h'⟩ => by
     obtain rfl := Option.some.inj (hr.symm.trans hr')
     exact evmWord_unique apartEvm ha hs ha' hs' h h'

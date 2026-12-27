@@ -1446,18 +1446,22 @@ theorem pieces_length_le (l : List UInt8) : (pieces 1023 l).length ≤ l.length 
     rw [pieces.eq_1]; simp only [long, ↓reduceIte, List.length_cons]
     simp only [List.length_drop] at ih; omega
 
+/-- The full tree constructor uses precisely the chunks hashed by the bank, starting at
+counter zero. No compression binding assumption is needed in this direction. -/
+theorem full_opensImage (img : List UInt8) : (full (pieces 1023 img)).OpensImage img :=
+  full_opens _ _ 0 rfl (pieces_length_pos img)
+
 theorem full_root (img : List UInt8) :
     (full (pieces 1023 img)).out (pieces 1023 img).length 0 = some (rootOutput img) ∧
       (full (pieces 1023 img)).Fits img.length (pieces 1023 img).length 0 ∧
       (full (pieces 1023 img)).Spine := by
   have pos := pieces_length_pos img
-  have o := full_opens _ (pieces 1023 img) 0 rfl pos
   refine ⟨?_, full_fits _ _ _ 0 rfl pos (by simpa using pieces_shaped img 0), full_spine _ _ rfl⟩
   cases e : (full (pieces 1023 img)).out (pieces 1023 img).length 0 with
   | none =>
     rw [full_eq] at e
     split at e <;> simp [Tree.out] at e
-  | some x => rw [(Opens.node o).2 x e]; rfl
+  | some x => rw [opensImage_out (full_opensImage img) e]
 
 /-- **Two images with one root output are equal**, or two compression inputs evaluated for them
 collide (images shorter than `2^64` bytes). -/

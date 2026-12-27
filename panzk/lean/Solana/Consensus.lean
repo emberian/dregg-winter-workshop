@@ -510,4 +510,41 @@ theorem succession_binds (programs : List Bytes) (rule : StakeAccounts → Nat �
       ← List.foldl_map (f := Block.changes) (g := track programs), t]
   rw [hb.2, hb'.2, epoch, fold]
 
+/-- The receiver's authenticated history for schedule replay. The checkpoint
+account set, epoch boundaries, programs and Agave rule remain host inputs.
+Do not derive this history from the candidate certificate's own signers. -/
+structure StakeReplay where
+  programs : List Bytes
+  rule : StakeAccounts → Nat → Schedule
+  held : StakeAccounts
+  blocks : List Block
+  boundary : Nat → Nat
+
+/-- Refuse a missing boundary instead of silently taking a shorter prefix.
+The receiver selects the epoch from the old schedule. Votor separately
+checks the epoch and all continuity fields of the supplied successor. -/
+def StakeReplay.check (r : StakeReplay) (a b : Schedule) : Bool :=
+  let epoch := a.epoch + 1
+  let n := r.boundary epoch
+  decide (n ≤ r.blocks.length) &&
+    decide (b = r.rule ((r.blocks.take n).foldl (fun sa x => track r.programs sa x.changes) r.held) epoch)
+
+theorem StakeReplay.succession (r : StakeReplay) {a b : Schedule}
+    (epoch : b.epoch = a.epoch + 1) (ok : r.check a b = true) :
+    Succession r.programs r.rule r.held r.blocks r.boundary a b := by
+  simp only [StakeReplay.check, Bool.and_eq_true, decide_eq_true_eq] at ok
+  exact ⟨epoch, by rw [epoch]; exact ok.2⟩
+
+/-- A single authenticated replay determines the entire next table, not
+just its epoch. This is the transition used by the Alpenglow regime. -/
+theorem StakeReplay.canonical (r : StakeReplay) (opens : Votor.Target → Prop) :
+    Votor.Canonical (checks opens (fun a b => r.check a b = true)) := by
+  intro a b c hb hc
+  simp only [Votor.advance, checks, Bool.and_eq_true, decide_eq_true_eq] at hb hc
+  have eb := hb.1.1.2.2.2
+  have ec := hc.1.1.2.2.2
+  exact succession_binds r.programs r.rule r.held r.boundary (bs := r.blocks) (bs' := r.blocks)
+    (fun _ _ _ i j => congrArg Block.changes (Option.some.inj (i.symm.trans j))) rfl
+    (r.succession eb hb.2) (r.succession ec hc.2) (eb.trans ec.symm)
+
 end Solana.Consensus

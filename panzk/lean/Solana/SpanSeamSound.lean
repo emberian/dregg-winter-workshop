@@ -383,6 +383,46 @@ def Covers (block : Nat → Block) (ls : List Link) : Prop :=
   ∀ l ∈ ls, ∀ c ∈ [l.read, l.wrote],
     (block c.1).start ≤ c.2 ∧ c.2 < (block c.1).start + 2 ^ (block c.1).vars
 
+/-- The same aligned window as `Block::around(lo, hi + 1)`, with inclusive
+endpoints. The highest bit on which they differ is the last bit to vary. -/
+def Block.around (lo hi : Nat) : Block :=
+  let d := lo ^^^ hi
+  let n := if d = 0 then 0 else d.log2 + 1
+  ⟨2 ^ n * (lo / 2 ^ n), n⟩
+
+theorem Block.around_mem {lo hi w : Nat} (lower : lo ≤ w) (upper : w ≤ hi) :
+    (Block.around lo hi).start ≤ w ∧ w < (Block.around lo hi).start + 2 ^ (Block.around lo hi).vars := by
+  let n := if lo ^^^ hi = 0 then 0 else (lo ^^^ hi).log2 + 1
+  have small : lo ^^^ hi < 2 ^ n := by
+    unfold n
+    split
+    · next h => rw [h]; decide
+    · exact Nat.lt_log2_self
+  have common : lo / 2 ^ n = hi / 2 ^ n := by
+    have zero : (lo ^^^ hi) >>> n = 0 := by
+      rw [Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt small]
+    rw [Nat.shiftRight_xor_distrib, Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow] at zero
+    have h := congrArg (fun x : Nat => x ^^^ (hi / 2 ^ n)) zero
+    simpa only [Nat.xor_assoc, Nat.xor_self, Nat.xor_zero, Nat.zero_xor] using h
+  change 2 ^ n * (lo / 2 ^ n) ≤ w ∧ w < 2 ^ n * (lo / 2 ^ n) + 2 ^ n
+  refine ⟨Nat.le_trans (Nat.mul_div_le _ _) lower, ?_⟩
+  rw [common]
+  have := Nat.div_add_mod hi (2 ^ n)
+  have := Nat.mod_lt hi (Nat.two_pow_pos n)
+  omega
+
+/-- Enumerating the ends of the unrolled bands retains their extrema.
+A step with no ends contributes no weight, so its default block is immaterial. -/
+def seamBlock (ls : List Link) (s : Nat) : Block :=
+  let addrs := ((ls.flatMap fun l => [l.read, l.wrote]).filter fun c => c.1 == s).map Prod.snd
+  Block.around (addrs.min?.getD 0) (addrs.max?.getD 0)
+
+theorem seamBlock_covers (ls : List Link) : Covers (seamBlock ls) ls := by
+  intro l hl c hc
+  have mem : c.2 ∈ ((ls.flatMap fun x => [x.read, x.wrote]).filter fun y => y.1 == c.1).map Prod.snd :=
+    List.mem_map.2 ⟨c, List.mem_filter.2 ⟨List.mem_flatMap.2 ⟨l, hl, hc⟩, by simp⟩, rfl⟩
+  exact Block.around_mem (List.min?_getD_le_of_mem mem) (List.le_max?_getD_of_mem mem)
+
 /-- Step `s`'s true sum: its block's words, each with its weight. -/
 def stepSum (value : Cell → R) (block : Nat → Block) (lift : Nat) (r : R) (ls : List Link) (s : Nat) : R :=
   sumTo (fun y => mul (weight lift r ls (s, (block s).start + y)) (value (s, (block s).start + y))) (2 ^ (block s).vars)
@@ -680,6 +720,29 @@ theorem receive_span_accepted (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanRe
   rcases seamed_of_accepts picks cov acc with seam | esc
   · exact .inr (receive_span_sound hE ok cert banks seam pubs)
   · exact .inl esc
+
+open Dsig.BinField Solana.SpanReceipt Solana.SlotReceipt in
+/-- Receipt soundness for the blocks chosen from the span's actual link addresses.
+The opening and escape events refer to those same blocks. -/
+theorem receive_span_layout (hE : Dsig.Bls12381.EndoG1) {h : Held} {r : SpanReceipt} {st : SpanStatement}
+    (ok : receive h r = some st)
+    (cert : Dsig.Sidecar.Bls.Received st.tip.payload
+      (Consensus.keyTable (Votor.ranks h.schedule) r.tip.cert.notar.bits) st.tip.signature)
+    {steps : List Reading} (banks : ∀ x ∈ steps, x.Ok) (pubs : steps.map (·.pubIo) = st.pubIos)
+    (picks : picksOk steps = true) {lift : Nat} {q : BinExt320}
+    {claims : Nat → BinExt320} {rounds : Nat → List BinExt320 → UniPoly BinExt320} {points : Nat → List BinExt320}
+    (acc : Accepts ofWord steps (seamBlock (links steps)) lift q claims rounds points) :
+    Escapes steps (seamBlock (links steps)) lift q claims rounds points ∨
+      (Votor.receive (AlpenglowBlock.runChecks r.tip.opening) h.schedule [] r.tip.cert ⟨st.tip.target, 0⟩ =
+          some st.tip.target ∧
+        (Dsig.CollisionIn PanZk.Passkey.sha256 (steps.flatMap BankKey.Reading.seamInputs) ∨
+          ∃ (inner : Solana.SlotReceipt.Bytes) (s0 s : Chain.State) (bs : List Root.Block),
+          bs.length = r.links.length + 1 ∧
+          Chain.OpensWith ⟨h.parent, st.tip.target.slot⟩ inner s0 ∧ Root.Chain s0 bs s ∧
+          s.hash = PanZk.Passkey.beBytes 32 st.tip.target.bank ∧
+          Paired (fun (b : Root.Block) (x : Solana.SlotReceipt.Bytes × List PanZk.Solana.Poh.Entry) =>
+            PanZk.Solana.Poh.Gives .alpenglow x.1 x.2 b.last b.signatures) bs (st.slots h.parentLast))) :=
+  receive_span_accepted hE ok cert banks pubs picks (seamBlock_covers _) acc
 
 #assert_std_axioms seamed_of_links links_sorted stepSums_total seamed_total seam_roots_le claim_false_le spanSeam_sound
   seam_roots_le_binExt320 receive_span_accepted

@@ -581,6 +581,12 @@ theorem group_key : ∀ xs ys : List Bytes, ∀ g ∈ group xs ys,
 /-- Keys strictly increasing in a list of images. -/
 abbrev Sorted (xs : List Bytes) : Prop := (xs.map keyOf).Pairwise (· < ·)
 
+/-- Both streams consumed by the merge inherit their order from the bank check. -/
+theorem sorted_of_shape {d : SignedDifference.Delta} (ok : Bank.shape d = true) :
+    Sorted d.pre ∧ Sorted d.post := by
+  obtain ⟨_, pre, post⟩ := Bank.canonical ok
+  exact ⟨List.pairwise_map.2 pre, List.pairwise_map.2 post⟩
+
 theorem group_sorted : ∀ xs ys : List Bytes, Sorted xs → Sorted ys →
     ((group xs ys).map G.key).Pairwise (· < ·)
   | [], [], _, _ => by rw [group_nil_nil]; exact List.Pairwise.nil
@@ -704,10 +710,11 @@ theorem group_of_shape {d : SignedDifference.Delta} (sh : Bank.shape d = true) :
     (∀ g ∈ group d.pre d.post, g.Ok) ∧ Increasing ((group d.pre d.post).map G.key) ∧
       (group d.pre d.post).length ≤ 65536 ∧
       (group d.pre d.post).filterMap G.old = d.pre ∧ (group d.pre d.post).filterMap G.new = d.post := by
+  obtain ⟨pre, post⟩ := sorted_of_shape sh
   simp only [Bank.shape, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, Bool.not_eq_true',
     List.contains_eq_any_beq] at sh
-  obtain ⟨⟨⟨⟨⟨opre, opost⟩, vpre⟩, vpost⟩, dif⟩, n⟩ := sh
-  have pw := group_sorted d.pre d.post (List.pairwise_map.2 opre) (List.pairwise_map.2 opost)
+  obtain ⟨⟨⟨⟨_, vpre⟩, vpost⟩, dif⟩, n⟩ := sh
+  have pw := group_sorted d.pre d.post pre post
   refine ⟨group_ok _ _ (fun x hx => live_of_valid x (vpre x hx)) (fun y hy => live_of_valid y (vpost y hy))
     (fun y hy hy' => ?_), increasing_of_pairwise _ pw, ?_, group_old _ _, group_new _ _⟩
   · have := dif y hy

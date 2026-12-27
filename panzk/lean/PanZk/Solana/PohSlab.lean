@@ -633,4 +633,61 @@ theorem gives_of_receipts {r : Regime} {p : Bytes} {es : List Entry} {xss : List
     (count : n.toNat = signatureCount es) : Gives r p es (final p es) n :=
   ⟨by simp [SlotOk, verify_of_receipts h, ticks], rfl, count⟩
 
+/-! ## The public joins, beside the proofs of the individual circuits -/
+
+/-- Carry the end words forward only after comparing the next start. -/
+def joinEnd : Bytes → List Receipt → Option Bytes
+  | s, [] => some s
+  | s, x :: xs => if x.start = s then joinEnd x.stop xs else none
+
+theorem joined_of_joinEnd (trace : Receipt → Nat → BitVec 64) :
+    ∀ {s t : Bytes} {xs : List Receipt}, joinEnd s xs = some t →
+      (∀ x ∈ xs, (segCircuit x.c x.mix).Sat x.pubIo (trace x)) → Joined s xs t
+  | _, _, [], h, _ => Option.some.inj h
+  | _, _, x :: xs, h, sat => by
+    rw [joinEnd] at h
+    split at h
+    · rename_i start
+      exact ⟨⟨trace x, sat x List.mem_cons_self⟩, start,
+        joined_of_joinEnd trace h (fun y hy => sat y (List.mem_cons_of_mem _ hy))⟩
+    · contradiction
+
+/-- Compare the public segment counts, signature payloads and endpoints with the
+entries in order. Reject missing or trailing groups, including a missing zero-step tick. -/
+def checkGroups : Bytes → List Entry → List (List Receipt) → Bool
+  | _, [], [] => true
+  | s, e :: es, xs :: xss =>
+    let counts := xs.map Receipt.c
+    (!xs.isEmpty) &&
+      (xs.map (fun x => (x.c, x.sigs)) == chunked counts (entrySigs e)) &&
+      (counts.sum == plainCount e.numHashes e.transactions) &&
+      (joinEnd s xs == some e.hash) && checkGroups e.hash es xss
+  | _, _, _ => false
+
+theorem slotReceipts_of_check (trace : Receipt → Nat → BitVec 64) :
+    ∀ {s : Bytes} {es : List Entry} {xss : List (List Receipt)}, checkGroups s es xss = true →
+      (∀ x ∈ xss.flatten, (segCircuit x.c x.mix).Sat x.pubIo (trace x)) → SlotReceipts s es xss
+  | _, [], [], _, _ => trivial
+  | _, [], _ :: _, h, _ | _, _ :: _, [], h, _ => by simp [checkGroups] at h
+  | _, _ :: _, xs :: xss, h, sat => by
+    simp only [checkGroups, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff, beq_iff_eq] at h
+    obtain ⟨⟨⟨⟨ne, sigs⟩, sum⟩, joined⟩, rest⟩ := h
+    rw [List.flatten_cons] at sat
+    exact ⟨ne, sigs, sum, joined_of_joinEnd trace joined (fun x hx => sat x (List.mem_append_left _ hx)),
+      slotReceipts_of_check trace rest (fun x hx => sat x (List.mem_append_right _ hx))⟩
+
+/-- With segment traces established separately, these are all the public
+comparisons against a bank's last blockhash and 64-bit signature count. -/
+def checkSlot (r : Regime) (p : Bytes) (es : List Entry) (xss : List (List Receipt))
+    (last : Bytes) (n : UInt64) : Bool :=
+  ticksOk r es && (signatureCount es == n.toNat) && (final p es == last) && checkGroups p es xss
+
+theorem gives_of_checkSlot {r : Regime} {p last : Bytes} {es : List Entry}
+    {xss : List (List Receipt)} {n : UInt64} (trace : Receipt → Nat → BitVec 64)
+    (sat : ∀ x ∈ xss.flatten, (segCircuit x.c x.mix).Sat x.pubIo (trace x))
+    (ok : checkSlot r p es xss last n = true) : Gives r p es last n := by
+  simp only [checkSlot, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨ticks, count⟩, rfl⟩, groups⟩ := ok
+  exact gives_of_receipts (slotReceipts_of_check trace groups sat) ticks count.symm
+
 end PanZk.Solana.PohSlab

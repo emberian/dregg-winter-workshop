@@ -115,18 +115,50 @@ theorem wholeStep_whole : wholeStep.Whole := by
   simp only [BankKey.shapeOk, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
   exact BankKey.bank_fold (BankKey.step_pub sat (fun c hc => BankKey.changeOk_wf (ok.1 c hc)) ok.2)
 
-/-- **The emitted tree-opened step is a bank over root records**, by `BankKey.open_pub`. -/
-theorem openStep_roots : openStep.Roots := by
-  intro p ⟨shape, w, ok, sat⟩
+/-- Keep the outer preimages of this very trace, including the vector at
+each end. A start's two public hashes alone do not specify those bytes. -/
+theorem openStep_roots_at {shape : BankKey.OpenShape} {w : Nat → Word} {p : List Word}
+    (ok : PanZk.Solana.BankOpen.openShapeOk 0 shape = true)
+    (sat : (PanZk.Solana.BankOpen.stepCircuit shape).Sat p w) :
+    RootInv (parentHash p) (childHash p) 1 ((BankKey.openWit shape w).ends p) := by
   obtain ⟨st, op⟩ := BankKey.read_pub_at (PanZk.Solana.BankOpen.openShapeOk_ok ok) sat
     (BankKey.no_reads (PanZk.Solana.BankOpen.openShapeOk_alone ok) w)
-  refine ⟨(BankKey.openWit shape w).ends p, ⟨parentHash p, (BankKey.openWit shape w).pr⟩,
+  refine ⟨⟨parentHash p, (BankKey.openWit shape w).pr⟩,
     ⟨childHash p, (BankKey.openWit shape w).cr⟩,
     [⟨BankKey.signatures p, BankKey.lastHash p, OpenStep.deltaOf w shape⟩],
     rfl, rfl, Root.Chain.snoc (Root.Chain.nil _) st, rfl, fun _ => ?_⟩
   exact ⟨⟨(BankKey.openWit shape w).openInner, op.1, rfl, op.2⟩,
     ⟨sha256 (parentHash p ++ le64 (BankKey.signatures p) ++ BankKey.lastHash p),
       Chain.sha256_length _, rfl, st.hash⟩⟩
+
+/-- **The emitted tree-opened step is a bank over root records**, by `BankKey.open_pub`. -/
+theorem openStep_roots : openStep.Roots := by
+  intro p ⟨shape, w, ok, sat⟩
+  exact ⟨_, openStep_roots_at ok sat⟩
+
+/-- Public data and the trace extracted for a single tree-opened leaf. -/
+structure OpenLeaf where
+  shape : BankKey.OpenShape
+  pubIo : List Word
+  trace : Nat → Word
+
+def OpenLeaf.ends (x : OpenLeaf) : Ends := (BankKey.openWit x.shape x.trace).ends x.pubIo
+
+/-- Compare the decoded fold state with the public words, after the same
+standalone shape check as the emitted key. -/
+def OpenLeaf.check (x : OpenLeaf) (s : List Word) : Bool :=
+  PanZk.Solana.BankOpen.openShapeOk 0 x.shape && s.length == stateWords &&
+  (dec s).banks && (dec s).k == 1 &&
+  (dec s).h0 == parentHash x.pubIo && (dec s).h == childHash x.pubIo
+
+theorem OpenLeaf.start {x : OpenLeaf} {s : List Word} (ok : x.check s = true)
+    (sat : (PanZk.Solana.BankOpen.stepCircuit x.shape).Sat x.pubIo x.trace) :
+    SlotStart openStep s ∧ RootInv (dec s).h0 (dec s).h 1 x.ends := by
+  simp only [OpenLeaf.check, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨shape, len⟩, banks⟩, count⟩, parent⟩, child⟩ := ok
+  refine ⟨⟨x.pubIo, ⟨x.shape, x.trace, shape, sat⟩, len, banks, count, parent, child⟩, ?_⟩
+  rw [parent, child]
+  exact openStep_roots_at shape sat
 
 /-- **A slot leaf is a start of the fold.** The hypothesis `st` of `FoldChain.fold_sound` at
 `St := SlotStart c`, given boundary preimages `ends` for each start. -/
@@ -364,21 +396,20 @@ theorem rootInv_chain {a0 a b0 b : Bytes} {ka kb : Nat} {ea eb : Ends}
       · rw [← hxpre, ← hypre] at col
         exact .inr col
 
-/-- **Every state a run of tree-opened leaves reaches is a chain of banks over root records**, or
-two SHA-256 outer preimages compared at its joins collide. -/
-theorem open_slots_inv {c : BankCircuit} (ends : List Word → Ends)
-    (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
+theorem root_run_inv {St : List Word → Prop} (ends : List Word → Ends)
+    (leaf : ∀ s, St s → s.length = stateWords ∧ (dec s).banks = true ∧
+      RootInv (dec s).h0 (dec s).h (dec s).k (ends s))
     {R : List Word → List Word → List Word → Prop}
     {J : List Word → List Word → List Word → List Word → Prop}
     (hR : ∀ s x t, R s x t → Acts (dec s) (dec t))
     (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JAct (dec l) (dec r) (dec t))
     (lenR : ∀ s x t, R s x t → t.length = stateWords) (lenJ : ∀ l r x t, J l r x t → t.length = stateWords)
-    {log : Log} {fin : List Word} (run : Run R J (SlotStart c) log fin) :
+    {log : Log} {fin : List Word} (run : Run R J St log fin) :
     fin.length = stateWords ∧ (dec fin).banks = true ∧
       (RootInv (dec fin).h0 (dec fin).h (dec fin).k (FoldChain.logEnds ends (fun _ _ _ _ => none) log) ∨
         Dsig.CollisionIn sha256 (slotInputs ends log)) := by
   induction run with
-  | leaf h => obtain ⟨l, b, i⟩ := slotStart_roots hc h; exact ⟨l, b, .inl i⟩
+  | leaf h => obtain ⟨l, b, i⟩ := leaf _ h; exact ⟨l, b, .inl i⟩
   | step _ rel ih =>
     obtain ⟨-, hb, inv⟩ := ih
     refine ⟨lenR _ _ _ rel, ?_⟩
@@ -401,6 +432,50 @@ theorem open_slots_inv {c : BankCircuit} (ends : List Word → Ends)
         · exact .inr (col.append_left _)
       · exact .inr ((Dsig.CollisionIn.append_right _ col).append_right _)
     · exact .inr ((col.append_left _).append_right _)
+
+/-- **Every state a run of tree-opened leaves reaches is a chain of banks over root records**, or
+two SHA-256 outer preimages compared at its joins collide. -/
+theorem open_slots_inv {c : BankCircuit} (ends : List Word → Ends)
+    (hc : ∀ s, SlotStart c s → RootInv (dec s).h0 (dec s).h 1 (ends s))
+    {R : List Word → List Word → List Word → Prop}
+    {J : List Word → List Word → List Word → List Word → Prop}
+    (hR : ∀ s x t, R s x t → Acts (dec s) (dec t))
+    (hJ : ∀ l r x t, l.length = stateWords → J l r x t → JAct (dec l) (dec r) (dec t))
+    (lenR : ∀ s x t, R s x t → t.length = stateWords) (lenJ : ∀ l r x t, J l r x t → t.length = stateWords)
+    {log : Log} {fin : List Word} (run : Run R J (SlotStart c) log fin) :
+    fin.length = stateWords ∧ (dec fin).banks = true ∧
+      (RootInv (dec fin).h0 (dec fin).h (dec fin).k (FoldChain.logEnds ends (fun _ _ _ _ => none) log) ∨
+        Dsig.CollisionIn sha256 (slotInputs ends log)) := by
+  exact root_run_inv ends (fun _ h => slotStart_roots hc h) hR hJ lenR lenJ run
+
+open PanZk.Solana.FoldJoin (joinCircuit joinPorts) in
+/-- For a run of checked tree-opened leaves, the seam inputs come from
+the same witnesses as the bank traces. No start or boundary invariant
+is required from the caller. -/
+theorem checked_open_chain (leaf : List Word → OpenLeaf) {log : Log} {fin : List Word}
+    (run : Run (fun _ _ _ => False) (JoinRelation joinCircuit joinPorts)
+      (fun s => (leaf s).check s = true ∧
+        (PanZk.Solana.BankOpen.stepCircuit (leaf s).shape).Sat (leaf s).pubIo (leaf s).trace) log fin) :
+    fin.length = stateWords ∧ (dec fin).banks = true ∧ (dec fin).k = log.size + 1 ∧
+      (RootInv (dec fin).h0 (dec fin).h (log.size + 1)
+        (FoldChain.logEnds (fun s => (leaf s).ends) (fun _ _ _ _ => none) log) ∨
+        Dsig.CollisionIn sha256 (slotInputs (fun s => (leaf s).ends) log)) := by
+  let starts := fun s => (leaf s).check s = true ∧
+    (PanZk.Solana.BankOpen.stepCircuit (leaf s).shape).Sat (leaf s).pubIo (leaf s).trace
+  have hJ : ∀ (l r x t : List Word), l.length = stateWords → JoinRelation joinCircuit joinPorts l r x t →
+      JAct (dec l) (dec r) (dec t) :=
+    fun _ _ _ _ hl h => PanZk.Solana.FoldJoin.joinCircuit_jact h hl
+  obtain ⟨len, banks, count⟩ := slots_count (St := starts) hJ (fun _ _ _ _ h => join_length h)
+    (fun s h => slotStart_one (OpenLeaf.start (x := leaf s) h.1 h.2).1) run
+  refine ⟨len, banks, count, ?_⟩
+  rw [← count]
+  refine (root_run_inv (St := starts) (R := fun _ _ _ => False)
+    (fun s => (leaf s).ends) ?_ (fun _ _ _ h => h.elim) hJ
+    (fun _ _ _ h => h.elim) (fun _ _ _ _ h => join_length h) run).2.2
+  intro s h
+  obtain ⟨start, inv⟩ := OpenLeaf.start (x := leaf s) h.1 h.2
+  obtain ⟨len, tag, one⟩ := slotStart_one start
+  exact ⟨len, tag, by rw [one]; exact inv⟩
 
 /-- **The count and the receipt for tree-opened leaves.** With no Step relation and a Join
 performing `Fold.JAct`, a run of tree-opened leaves ends at a chain over root records of
