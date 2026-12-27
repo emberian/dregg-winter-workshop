@@ -89,6 +89,16 @@ impl Word {
     }
 }
 
+/// What a payer commits to in the salt of a program transaction. The
+/// ledger transaction digest otherwise names the accounts without their
+/// new commitments. The composite key already binds shape, terms and asset.
+pub fn program_salt(account: Root, vk: Root, before: Root, after: Root, nonce: u64, moves: Moves) -> Root {
+    panzk_zkvm::solana_squared::step::chain(&[
+        [u64::from_le_bytes(*b"SSQPORT1"), 0, 0, 0], account, vk, before, after,
+        [nonce, moves.lamports as u64, moves.asset, moves.amount as u64],
+    ])
+}
+
 /// Gains of a registered program and the one-time account signing the
 /// opposite leg. The signer commits to both accounts in this order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +248,12 @@ impl Next {
                 let v = n.batch.ledger().get(account).and_then(Account::as_vk).ok_or("no program account")?;
                 if v.vk != wide(&key.vk()) {
                     return Err("the account is under another program".into());
+                }
+                if ports.is_some() {
+                    let before = narrow(&v.commitment).ok_or("invalid program commitment")?;
+                    if *salt != program_salt(*account, key.vk(), before, *commitment, v.nonce, moves) {
+                        return Err("payment for another program transition".into());
+                    }
                 }
                 let mut legs = vec![StepLeg { key: *account, commitment: *commitment, moves, auth: panzk_zkvm::solana_squared::step::Auth::Claimed }];
                 legs.extend(pair.map(|(_, payer)| payer));
@@ -525,7 +541,7 @@ mod tests {
         use panzk_zkvm::solana_squared::{VkAccount, step::{Keys, tx_of}};
         let of = StepChain { id: [1; 50], profile: BinZkProfile::Everyday80, solana: None, floors: None };
         let code = Code { tree: [2; 4] };
-        let (descriptor, terms, asset, salt) = ([3; 4], [4; 4], 17, [7; 4]);
+        let (descriptor, terms, asset) = ([3; 4], [4; 4], 17);
         let (account, payer, commitment) = ([5; 4], [6; 4], [8; 4]);
         let owner = Keys::new([31; 32]);
         let vk = ProvenKey { shapes: vec![descriptor], terms, asset }.vk();
@@ -534,11 +550,13 @@ mod tests {
         let kept = Kept { ledger, ..Kept::default() };
         let entries = [Entry { to: payer, lamports: 30, back: [10; 4] }];
         let n = Next::of(&of, &code, &kept, &entries, &[]).unwrap();
+        let payment = |post, amount| program_salt(account, vk, [9; 4], post, 0, Moves { lamports: 12, asset, amount });
+        let salt = payment(commitment, 8);
         let tx = tx_of(&salt, &[], [account, payer].into_iter());
         let m = n.batch.leg_digest(&tx, &payer, &commitment, &Moves { lamports: -12, asset, amount: -8 }).unwrap();
         let auth_hex = hex::encode(owner.sign(0, &m).unwrap().to_bytes());
         let call = |amount| Act::Program {
-            account, descriptor, terms, commitment, salt,
+            account, descriptor, terms, commitment, salt: payment(commitment, amount),
             ports: Some(ProgramPorts { asset, lamports: 12, amount, payer, commitment, auth_hex: auth_hex.clone() }),
         };
         let replay = |amount| Next::build(&of, &code, &kept, &entries, &[call(amount)], true);
@@ -548,6 +566,14 @@ mod tests {
         assert_eq!((net(&holds(account), NATIVE), net(&holds(account), asset)), (12, 8));
         assert_eq!((net(&holds(payer), NATIVE), net(&holds(payer), asset)), (18, 3));
         assert!(matches!(n.claims(), [Claim::Leg { moves, .. }] if *moves == Moves { lamports: 12, asset, amount: 8 }));
+        let mut changed = call(8);
+        let Act::Program { commitment: post, .. } = &mut changed else { unreachable!() };
+        *post = [22; 4];
+        let replay_changed = |act| Next::build(&of, &code, &kept, &entries, &[act], true);
+        assert!(replay_changed(changed.clone()).is_err());
+        let Act::Program { salt, .. } = &mut changed else { unreachable!() };
+        *salt = payment([22; 4], 8);
+        assert!(replay_changed(changed).unwrap().batch.run().is_err());
         assert!(replay(7).unwrap().batch.run().is_err());
         assert!(replay(12).is_err());
         assert!(replay(i64::MIN).is_err());
