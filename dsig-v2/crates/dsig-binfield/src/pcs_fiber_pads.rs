@@ -106,8 +106,16 @@ struct Coins {
     folds: Vec<(BinExt, BinExt)>,
 }
 
+fn rand_at<E: ChallengeField>(rng: &mut SplitMix64) -> E {
+    let mut x = E::ZERO;
+    for w in x.words_mut() {
+        *w = GF2_64(rng.next_u64());
+    }
+    x
+}
+
 fn rand_ext(rng: &mut SplitMix64) -> BinExt {
-    BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+    rand_at(rng)
 }
 
 impl Coins {
@@ -678,12 +686,16 @@ fn forward_view(
 /// Random coins of an opening of `plan` with `claims` claims (points in committed order), a word
 /// claim on words of the data rows or none, and `opened` distinct opened fibers.
 fn random_opening(plan: &uniform::UniformPlan, claims: usize, with_words: bool, opened: usize, rng: &mut SplitMix64) -> (Vec<(Vec<BinExt>, BinExt)>, Option<WordClaim>, OpeningCoins) {
+    random_opening_at(plan, claims, with_words, opened, rng)
+}
+
+fn random_opening_at<E: ChallengeField>(plan: &uniform::UniformPlan, claims: usize, with_words: bool, opened: usize, rng: &mut SplitMix64) -> (Vec<(Vec<E>, E)>, Option<WordClaim<E>>, OpeningCoins<E>) {
     let k = plan.params.word_vars;
     let fiber_bits = k + plan.params.log_inv_rate - plan.f0();
-    let claims: Vec<(Vec<BinExt>, BinExt)> = (0..claims).map(|_| ((0..k + 6).map(|_| rand_ext(rng)).collect(), BinExt::ZERO)).collect();
+    let claims: Vec<(Vec<E>, E)> = (0..claims).map(|_| ((0..k + 6).map(|_| rand_at(rng)).collect(), E::ZERO)).collect();
     let words = with_words.then(|| {
-        let terms = (0..64).map(|i| (plan.code_index(i + (1 << plan.pad_bits)), rand_ext(rng))).collect();
-        WordClaim { terms, value: BinExt::ZERO }
+        let terms = (0..64).map(|i| (plan.code_index(i + (1 << plan.pad_bits)), rand_at(rng))).collect();
+        WordClaim { terms, value: E::ZERO }
     });
     let mut queries: Vec<usize> = Vec::new();
     while queries.len() < opened {
@@ -694,9 +706,9 @@ fn random_opening(plan: &uniform::UniformPlan, claims: usize, with_words: bool, 
     }
     queries.sort_unstable();
     let coins = OpeningCoins {
-        eta: rand_ext(rng),
-        ring_alpha: rand_ext(rng),
-        folds: (0..plan.params.total_folds()).map(|_| (rand_ext(rng), rand_ext(rng))).collect(),
+        eta: rand_at(rng),
+        ring_alpha: rand_at(rng),
+        folds: (0..plan.params.total_folds()).map(|_| (rand_at(rng), rand_at(rng))).collect(),
         queries,
     };
     (claims, words, coins)
@@ -1001,10 +1013,32 @@ fn route_i_failure_rate_at_small_shapes() {
     }
 }
 
+/// Chain's two candidate layouts at the spend size, in the order tried by
+/// select_uniform_plan. The bank and pieces of Pool5Spend fit the second.
+/// Pin the schedules and the machine's encoding, including the first candidate
+/// so a change to the table order or either plan cannot silently skip a test.
+fn machine_spend_plans() -> [uniform::UniformPlan; 2] {
+    use crate::pcs_plan::{Destination, hiding_plans};
+    let mut rows = hiding_plans(21, BinTarget::Common128, Destination::Chain);
+    let plans = [5, 6].map(|f0| {
+        let row = rows.next().expect("Common128 Chain spend row");
+        assert_eq!(row.folds, &[f0, 2]);
+        assert_eq!((row.log_inv_rate, row.final_vars, row.pow_bits, row.queries), (5, 13 - f0, 20, 45));
+        let witness = if f0 == 5 { (194177, 1990, 71671) } else { (197889, 18917, 496086) };
+        assert_eq!((row.agreement, row.mca_m, row.mca_d), witness);
+        let params = BinPcsParams::from_row(row).unwrap().with_encoding(OpeningEncoding::CanopyPaths);
+        let plan = uniform::UniformPlan::from_params(params, uniform::MIN_UNIFORM_ROWS_128).unwrap();
+        assert_eq!((plan.pad_bits, plan.row_bits()), (6, 15 - f0));
+        plan
+    });
+    assert!(rows.next().is_none());
+    plans
+}
+
 /// Differential byte-agreement test tying the Lean shipped-proof bridge
 /// (`Dsig.Crypto.UniformShippedBridge`) to the actual `UniformPlan::open_hidden_batch_encoded`
 /// prover and `UniformPlan::verify_bound_encoded` verifier on shipped plans
-/// (`for_slab_128(19, Qrom128)` and `for_slab_128(18, Classical128)`):
+/// (the Qrom128 and Classical128 micro plans and both 21-bit Common128 Chain candidates):
 ///
 /// 1. `table_index` / `code_index` bijection and `code_point` permutation match Lean
 ///    `tableIndex`, `codeIndex`, `codePointList`.
@@ -1012,7 +1046,7 @@ fn route_i_failure_rate_at_small_shapes() {
 /// 3. `proof.sumcheck[..f0]` and `proof.fold_terms[..f0]` match `stage_rounds_transpose` (`shippedRounds`)
 ///    byte-for-byte.
 /// 4. Lean's `padRowMatrix` (GF(2) rank of `padEval` over the row's `pad_null` kernel) matches
-///    `open_hidden_batch_encoded`'s `pad_row_rank == 320` gate on BOTH accepting and rejecting draws
+///    `open_hidden_batch_encoded`'s `pad_row_rank == E::BITS` gate on BOTH accepting and rejecting draws
 ///    (including the tight square `320 x 320` `for_slab_128(18, Classical128)` micro-row, where a
 ///    random binary draw fails rank 320 with probability `1 - prod_{k=1}^{320} (1 - 2^-k) ~= 71.1%`
 ///    and triggers witness-independent retry).
@@ -1022,11 +1056,11 @@ fn route_i_failure_rate_at_small_shapes() {
 fn shipped_plan_maps_and_checks_match_lean_bridge() {
     use uniform::{UniformError, UniformPlan};
 
-    fn lean_pad_row_rank(plan: &UniformPlan, subs: &Subspaces, z: &[BinExt], queries: &[usize]) -> usize {
+    fn lean_pad_row_rank<E: ChallengeField>(plan: &UniformPlan, subs: &Subspaces, z: &[E], queries: &[usize]) -> usize {
         let f0 = plan.f0();
         let s = plan.pad_bits;
         let rb = plan.row_bits();
-        if z[6 + s..6 + rb].contains(&BinExt::ONE) {
+        if z[6 + s..6 + rb].contains(&E::ONE) {
             return 0;
         }
         let pad_len = 1usize << s;
@@ -1071,7 +1105,7 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
         for &c in &piv_cols {
             is_piv[c] = true;
         }
-        let mut gf2_basis = [BinExt::ZERO; 320];
+        let mut gf2_basis = vec![E::ZERO; E::BITS];
         let mut gf2_rank = 0usize;
         for free in (0..pad_len).filter(|&c| !is_piv[c]) {
             let mut k = vec![GF2_64::ZERO; pad_len];
@@ -1086,11 +1120,11 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
                 while let Some(pos) = v.words().iter().enumerate().find_map(|(i, w)| {
                     (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
                 }) {
-                    if gf2_basis[pos] == BinExt::ZERO {
+                    if gf2_basis[pos] == E::ZERO {
                         gf2_basis[pos] = v;
                         gf2_rank += 1;
-                        if gf2_rank == 320 {
-                            return 320;
+                        if gf2_rank == E::BITS {
+                            return E::BITS;
                         }
                         break;
                     }
@@ -1101,12 +1135,7 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
         gf2_rank
     }
 
-    let plans = [
-        ("for_slab_128(19, Qrom128)", UniformPlan::for_slab_128(19, BinTarget::Qrom128).unwrap(), true),
-        ("for_slab_128(18, Classical128)", UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap(), false),
-    ];
-
-    for (label, plan, expect_first_try) in plans {
+    fn check<E: ChallengeField>(label: &str, plan: UniformPlan, expect_first_try: bool) {
         let f0 = plan.f0();
         let rb = plan.row_bits();
         let s = plan.pad_bits;
@@ -1145,8 +1174,8 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
         //    square 18/c, every rejected draw must ALSO have Lean `padRowMatrix` rank < 320!).
         let mut chosen = None;
         for attempt in 1..=32usize {
-            let z: Vec<BinExt> = (0..bv).map(|_| rand_ext(&mut rng)).collect();
-            let lean_code_pt: Vec<BinExt> = [&z[..6], &z[6 + rb..], &z[6..6 + rb]].concat();
+            let z: Vec<E> = (0..bv).map(|_| rand_at(&mut rng)).collect();
+            let lean_code_pt: Vec<E> = [&z[..6], &z[6 + rb..], &z[6..6 + rb]].concat();
             assert_eq!(plan.code_point(&z), lean_code_pt, "{label}: code_point matches codePointList");
             let claim = (z.clone(), crate::poly::mle_eval_bits(&table, &z));
             let mut t_coins = make_t();
@@ -1157,7 +1186,7 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
             let mut t_open = make_t();
             match plan.open_hidden_batch_encoded(&bound, &state, &claim, None, FiberWire::Full, &mut t_open) {
                 Ok(proof) => {
-                    assert_eq!(lean_rk, 320, "{label}: accepted attempt {attempt} must have Lean padRowMatrix rank 320");
+                    assert_eq!(lean_rk, E::BITS, "{label}: accepted attempt {attempt} must have full binary rank");
                     if expect_first_try {
                         assert_eq!(attempt, 1, "{label}: expected 0 retries");
                     }
@@ -1166,14 +1195,14 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
                 }
                 Err(UniformError::GeneralPosition) => {
                     assert!(!expect_first_try, "{label}: unexpected GeneralPosition rejection on attempt {attempt}");
-                    assert!(lean_rk < 320, "{label}: rejected attempt {attempt} must have Lean padRowMatrix rank < 320 (got {lean_rk})");
+                    assert!(lean_rk < E::BITS, "{label}: rejected attempt {attempt} must have deficient binary rank (got {lean_rk})");
                 }
                 Err(e) => panic!("{label}: unexpected error {e:?}"),
             }
         }
         let (attempt, z, lean_code_pt, claim, proof, proof2, coins) =
             chosen.expect("shipped plan must open within 32 attempts");
-        println!("{label}: opened on attempt {attempt}, Lean padRowMatrix rank = 320");
+        println!("{label}: opened on attempt {attempt}, Lean padRowMatrix rank = {}", E::BITS);
 
         let mut t_ver = make_t();
         plan.verify_bound_encoded(&bound, &comm, core::slice::from_ref(&claim), None, &proof, FiberWire::Full, &mut t_ver)
@@ -1182,7 +1211,7 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
 
         // 2a. Exact `shippedLaneEval` byte match (`codeWord` evaluated at `codePointList[6..]`).
         let eq_hi = crate::poly::eq_table(&lean_code_pt[6..]);
-        let mut lean_lanes = [BinExt::ZERO; 64];
+        let mut lean_lanes = [E::ZERO; 64];
         for (c, &w) in code_words.iter().enumerate() {
             let mut bits = w;
             let ec = eq_hi[c];
@@ -1198,16 +1227,16 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
         // 2b. Exact `shippedRounds` (`stage_rounds_transpose`) byte match against `proof.sumcheck[..f0]` & `proof.fold_terms[..f0]`.
         let mut coeffs: Vec<GF2_64> = code_words.iter().map(|&w| GF2_64(w)).collect();
         crate::poly::mobius_layers(&mut coeffs, 1);
-        let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
-        let monos = vec![(StreamingEq::new_monomial(&lean_code_pt[6..]), BinExt::ONE)];
+        let phi = PhiLut::<E>::new(&powers_alpha(coins.ring_alpha));
+        let monos = vec![(StreamingEq::new_monomial(&lean_code_pt[6..]), E::ONE)];
         let (weight, _) = first_round(&vec![GF2_64::ZERO; coeffs.len()], &monos, &phi, &subs.times_y_scales(1, wv - 1), None);
         let functionals = uniform::stage_rounds_transpose(weight, &coins.folds[..f0], &subs, coeffs.len(), |i| i);
         assert_eq!(functionals.len(), 4 * f0);
         for t in 0..f0 {
-            let c0 = dot_gf64(&functionals[4 * t], &coeffs);
-            let c2 = dot_gf64(&functionals[4 * t + 1], &coeffs);
-            let e0 = dot_gf64(&functionals[4 * t + 2], &coeffs);
-            let e1 = dot_gf64(&functionals[4 * t + 3], &coeffs);
+            let c0 = E::dot_gf64(&functionals[4 * t], &coeffs);
+            let c2 = E::dot_gf64(&functionals[4 * t + 1], &coeffs);
+            let e0 = E::dot_gf64(&functionals[4 * t + 2], &coeffs);
+            let e1 = E::dot_gf64(&functionals[4 * t + 3], &coeffs);
             assert_eq!(proof.sumcheck[t], [c0, c2], "{label}: sumcheck[{t}] matches shippedRounds");
             assert_eq!(proof.fold_terms[t], [e0, e1], "{label}: fold_terms[{t}] matches shippedRounds");
         }
@@ -1218,7 +1247,8 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
 
         // 3. Negative teeth matching UniformShippedBridge.{tooth_hiNe, tooth_boolean_zero_low_point, tooth_topNe}.
         let mut z_hi = z.clone();
-        z_hi[6 + s] = BinExt::ONE;
+        z_hi[6 + s] = E::ONE;
+        assert_eq!(lean_pad_row_rank(&plan, &subs, &z_hi, &coins.queries), 0);
         let bad_hi = (z_hi.clone(), crate::poly::mle_eval_bits(&table, &z_hi));
         assert_eq!(
             plan.open_hidden_batch_encoded(&bound, &state, &bad_hi, None, FiberWire::Full, &mut make_t()),
@@ -1228,8 +1258,9 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
 
         let mut z_low = z.clone();
         for x in &mut z_low[..6 + s] {
-            *x = BinExt::ZERO;
+            *x = E::ZERO;
         }
+        assert!(lean_pad_row_rank(&plan, &subs, &z_low, &coins.queries) <= 1);
         let bad_low = (z_low.clone(), crate::poly::mle_eval_bits(&table, &z_low));
         assert_eq!(
             plan.open_hidden_batch_encoded(&bound, &state, &bad_low, None, FiberWire::Full, &mut make_t()),
@@ -1239,13 +1270,23 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
 
         let top = 6 + rb + plan.uniform_rows.trailing_zeros() as usize;
         let mut z_top = z.clone();
-        z_top[top] = BinExt::ZERO;
+        z_top[top] = E::ZERO;
         let bad_top = (z_top.clone(), crate::poly::mle_eval_bits(&table, &z_top));
         assert_eq!(
             plan.open_hidden_batch_encoded(&bound, &state, &bad_top, None, FiberWire::Full, &mut make_t()),
             Err(UniformError::GeneralPosition),
             "{label}: tooth 3 (topNe violated) must reject"
         );
+    }
+
+    check::<BinExt>("for_slab_128(19, Qrom128)", UniformPlan::for_slab_128(19, BinTarget::Qrom128).unwrap(), true);
+    check::<BinExt>("for_slab_128(18, Classical128)", UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap(), false);
+    for plan in machine_spend_plans() {
+        // Include the word-claim weight used by the slab, on the bank's first 64 free words.
+        let mut rng = SplitMix64::new(0x9001_5e3d ^ plan.f0() as u64);
+        let (claims, words, coins) = random_opening_at::<BinExt192>(&plan, 1, true, plan.params.queries, &mut rng);
+        assert!(plan.general_position(&claims, words.as_ref(), &coins));
+        check::<BinExt192>(&format!("Pool5Spend Common128 Chain f0={}", plan.f0()), plan, true);
     }
 }
 
