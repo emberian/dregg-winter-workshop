@@ -191,7 +191,8 @@ export async function forgetBuckets(pool: string): Promise<void> {
  * global-nullifier commitment; never true for transient network, account-proof, or storage errors. */
 export function isBucketBorderError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return msg.includes("Stale nullifier checkpoint")
+  if (msg.includes("Rolled-back nullifier checkpoint")) return false;
+  return msg.includes("Epoch cursor mismatch")
     || msg.includes("not the nullifiers of the validator's state")
     || msg.includes("a nullifier no validator recorded")
     || msg.includes("saved note history has a different first epoch")

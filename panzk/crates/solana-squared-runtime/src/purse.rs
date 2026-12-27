@@ -115,4 +115,14 @@ mod tests {
         assert_eq!(p.left(5_000), (2, 0), "it is never more than full");
         assert!(Purse::full(terms(0, 100)).is_err());
     }
+
+    /// Kills N29 (`Purse::pays` folding from 0 instead of `drawn`).
+    #[test]
+    fn purse_pays_credits_drawn_fees_to_settler_threshold() {
+        let p = Purse::full(PurseToml { burst: 1, every_ms: 1_000, settle_lamports: 500 }).unwrap();
+        assert!(!p.pays(&[], 499), "drawn below settle_lamports must not qualify");
+        assert!(p.pays(&[], 500), "drawn >= settle_lamports MUST qualify even with zero user exits (N29)");
+        assert!(p.pays(&[], 1_000), "larger drawn fee must qualify");
+    }
+
 }

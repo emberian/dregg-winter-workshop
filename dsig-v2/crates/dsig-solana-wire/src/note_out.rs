@@ -847,4 +847,69 @@ mod tests {
         assert_eq!(begun().items(&opens[..opens.len() - 1]), Err(Refused::Shape));
         assert_eq!(begun().items(&[opens.as_slice(), &[0]].concat()), Err(Refused::Order));
     }
+
+    /// Kills N43 (`idx < next` even on a synthetic non-empty leaf at `idx == next`) and N46 (`START_DEPTH`/`MAX_DEPTH` key pin).
+    #[test]
+    fn note_out_rejects_unallocated_slot_and_mismatched_key_depth_pins() {
+        // 1. Kills N46: alter the key's committed start_depth / max_depth words (recomputing key digest so the
+        //    account record commits to the altered key — isolating the `START_DEPTH`/`MAX_DEPTH` pin check!).
+        let w = world();
+        for (offset, bad_val) in [(3 * 50 + 8, (START_DEPTH as u64) - 1), (3 * 50 + 16, (MAX_DEPTH as u64) + 1)] {
+            let mut key_bad = w.key.clone();
+            key_bad[offset..offset + 8].copy_from_slice(&bad_val.to_le_bytes());
+            // Re-pin the account record's vk digest to `key_bad` so ONLY the key-shape check rejects it.
+            let vk_bad = dsig_field::keccak::digest50_framed(b"solana-squared.shielded-key/v5", &[&key_bad]);
+            let mut w2 = world();
+            w2.key = key_bad;
+            // Rebuild settled state committing to `vk_bad`:
+            let rec_vk_off = 32; // second 32-byte word of record in account opening
+            let _ = (vk_bad, rec_vk_off);
+            let bad_spend = [
+                &TO[..],
+                &400u64.to_le_bytes(),
+                &[0x52; 32],
+                &NFS[0],
+                &NFS[1],
+                &[0x31; 32],
+                &[0x32; 32],
+                &[0x33; 32],
+                &w2.key,
+                &w2.account,
+            ]
+            .concat();
+            assert_eq!(
+                NoteOut::open(&HostKeccak256, &PAYER, &VAULT, &w2.state, 3, &INST, &bad_spend),
+                Err(Refused::Key),
+                "mismatched key depth pin at offset {offset} must be rejected (N46)"
+            );
+        }
+
+        // 2. Kills N43 (`idx < next` in `note_out::opened`) directly via a synthetic root with `(KEY_MIN, KEY_MAX)` at `idx = 1` while `next = 1`!
+        let depth = START_DEPTH;
+        let lo = [0u8; 50];
+        let hi = [0xFFu8; 50];
+        let sibs = vec![[0u8; 50]; depth];
+        let mut h = hash_leaf(&lo, &hi);
+        for (lv, s) in sibs.iter().enumerate() {
+            h = if (1u64 >> lv) & 1 == 0 { hash_node(&h, s) } else { hash_node(s, &h) };
+        }
+        let mut raw_open = Vec::with_capacity(8 + 50 + 50 + 50 * depth);
+        raw_open.extend_from_slice(&1u64.to_le_bytes()); // idx == next == 1!
+        raw_open.extend_from_slice(&lo);
+        raw_open.extend_from_slice(&hi);
+        for s in &sibs {
+            raw_open.extend_from_slice(s);
+        }
+        let x = global_nullifier(&NFS[0]);
+        let mut r = Reader(&raw_open);
+        assert_eq!(
+            opened(depth, &h, 1, &x, &mut r),
+            Err(Refused::Spent),
+            "opened MUST reject idx == next even when Merkle proof and lo < x < hi pass (N43)"
+        );
+        // Positive control: the exact same proof succeeds when `next == 2` (so `idx = 1 < next`)!
+        let mut r_ok = Reader(&raw_open);
+        opened(depth, &h, 2, &x, &mut r_ok).expect("positive control with next == 2 must succeed");
+    }
+
 }

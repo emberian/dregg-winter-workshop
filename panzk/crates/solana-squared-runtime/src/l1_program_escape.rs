@@ -773,4 +773,126 @@ mod tests {
         assert_eq!(l.balance(&to3).unwrap() - sol3_pre, 4_000_000);
         assert_eq!(tok_bal(&to3) - tok3_pre, 500_000);
     }
+
+    /// Kills N24 (`recover_voucher` `voucher.to != req.to`) and N25 (`bound_receipt` `stmt.inst`/`stmt.account` check).
+    #[test]
+    fn escape_program_refuses_wrong_receipt_binding_and_mismatched_recovery_voucher_recipient() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            bridged_mints: vec![],
+            pool: false,
+            custody: true,
+            execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            max_rounds: 1,
+            max_seqs: 4,
+            ticket_bits: 0,
+            tickets: 0,
+            relays: Some(0),
+            ..KeygenOptions::new(dir.path().join("net"))
+        })
+        .unwrap();
+        let m = &mut made.manifest;
+        let (esc_circuit, esc_prog) = pinned(m, [1; 32], [0; 32], || Ok([0x5E; 32])).unwrap();
+        let p = m.custody.as_mut().unwrap();
+        (p.batch_circuit, p.escape_circuit, p.escape_verifier) = ([1; 32], esc_circuit, esc_prog);
+        let p = p.clone();
+        let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+        let payer_pk = l.payer().unwrap().pubkey().to_bytes();
+
+        let names: Root = [0xA1, 0xA2, 0xA3, 0xA4];
+        let terms: Root = [0xB1, 0xB2, 0xB3, 0xB4];
+        let prog_vk = bound_key(names, terms, 0);
+        let cm0: Root = [0xC0, 1, 2, 3];
+        let cm1: Root = [0xC1, 1, 2, 3];
+        let prog_key = home_of(&prog_vk, None, &cm0, 0);
+
+        l.enqueue(Kind::Deposit, *bytes(&prog_key), 20_000_000, None, &[], None).unwrap();
+        let genesis = Ledger::genesis_of(
+            vec![(prog_key, Account::Vk(VkAccount { vk: wide(&prog_vk), floor: None, commitment: wide(&cm0), nonce: 0, port: vec![] }))],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut batch = Batch::new(m.step_chain().unwrap().instance(), &genesis);
+        batch.deposit(prog_key, 20_000_000).unwrap();
+        let ledger = batch.ledger().clone();
+        let h = l.head().unwrap();
+        let frame = l.frame_to_sign(&h, *bytes(&ledger.root()), &[], h.total, None).unwrap();
+        l.rpc.put(&[0x82; 32], &p.decider, frame.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer_pk).to_vec()).unwrap();
+        l.settle_receipt([0x82; 32], &frame).unwrap();
+        l.warp_slots(m.wind_slots + 1).unwrap();
+
+        let prog_open = ledger.escape(&prog_key, SELF).unwrap().split_off(1);
+        let head = l.head().unwrap();
+        let slot = head.slot;
+        let stmt_slot = ledger.slot + (slot - head.last_settle);
+        let to0: Address = [0xE0; 32];
+        let attacker: Address = [0xEE; 32];
+        let salt0: Root = [10, 0, 0, 0];
+        let tx0 = direct_tx(&salt0, &prog_key, &to0, &[0; 32], 0, 5_000_000, 0);
+
+        // Kills N25: bound receipt with wrong `inst` MUST be refused client-side before sending tx!
+        let mut wrong_inst = l.vault_address;
+        wrong_inst[0] ^= 0x01;
+        let bad_rcpt_addr = [0xD1; 32];
+        let bad_stmt = BoundLegStatement {
+            inst: wrong_inst,
+            account: *bytes(&prog_key),
+            vk: *bytes(&prog_vk),
+            before: *bytes(&cm0),
+            after: *bytes(&cm1),
+            tx: *bytes(&tx0),
+            nonce: 0,
+            slot: stmt_slot,
+            pay_sol: 5_000_000,
+            asset: 0,
+            pay_tok: 0,
+        };
+        l.rpc.put(&bad_rcpt_addr, &p.decider, bad_stmt.to_verified_receipt(&p.batch_circuit, &[3; 32], &[4; 32], &payer_pk).to_vec()).unwrap();
+        let err_n25 = l.escape_program(m, &ProgramEscapeLeg {
+            key: prog_key,
+            init: ProgramEscapeInit { opening: &prog_open, names, terms, asset: 0, bridged: None },
+            bound_receipt: Pubkey::new_from_array(bad_rcpt_addr),
+            nonce: Some(0),
+            to: to0,
+            to_ata: None,
+            l1_slot: slot,
+            tx_salt: salt0,
+            vk_path: None,
+            lock: false,
+            auth: ProgramHolderAuth::Direct,
+        }).unwrap_err();
+        assert!(err_n25.contains("another vault or program account"), "expected N25 refusal, got: {err_n25}");
+
+        // Kills N24: pre-seed a LegVoucher PDA whose `voucher.to == attacker`, call `escape_program` with `req.to == to0`:
+        let lv_pda = Pubkey::find_program_address(
+            &[LEG_VOUCHER_SEED, &l.vault_address, bytes(&ledger.root()), bytes(&prog_key), &0u64.to_le_bytes()],
+            &Pubkey::new_from_array(esc_prog),
+        ).0;
+        let mut lv_bytes = vec![0u8; dsig_solana_wire::escape_item::program::LEG_VOUCHER_LEN];
+        lv_bytes[0..8].copy_from_slice(dsig_solana_wire::escape_item::program::LEG_TAG);
+        lv_bytes[8..40].copy_from_slice(&attacker); // voucher.to != to0
+        lv_bytes[40..48].copy_from_slice(&5_000_000u64.to_le_bytes()); // pay_sol
+        l.rpc.put(&lv_pda.to_bytes(), &esc_prog, lv_bytes).unwrap();
+
+        let good_rcpt_addr = [0xD2; 32];
+        let good_stmt = BoundLegStatement { inst: l.vault_address, ..bad_stmt };
+        l.rpc.put(&good_rcpt_addr, &p.decider, good_stmt.to_verified_receipt(&p.batch_circuit, &[3; 32], &[4; 32], &payer_pk).to_vec()).unwrap();
+        let err_n24 = l.escape_program(m, &ProgramEscapeLeg {
+            key: prog_key,
+            init: ProgramEscapeInit { opening: &prog_open, names, terms, asset: 0, bridged: None },
+            bound_receipt: Pubkey::new_from_array(good_rcpt_addr),
+            nonce: Some(0),
+            to: to0,
+            to_ata: None,
+            l1_slot: slot,
+            tx_salt: salt0,
+            vk_path: None,
+            lock: false,
+            auth: ProgramHolderAuth::Direct,
+        }).unwrap_err();
+        assert!(err_n24.contains("another recipient") || err_n24.contains("voucher"), "expected N24 refusal, got: {err_n24}");
+    }
+
 }

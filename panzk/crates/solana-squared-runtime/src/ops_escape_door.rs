@@ -1071,4 +1071,87 @@ mod tests {
         let ata_data = l.account(&to_ata).unwrap().unwrap().data;
         assert_eq!(u64::from_le_bytes(ata_data[64..72].try_into().unwrap()), 333_000);
     }
+
+    /// Kills N22 (`vault_hex != vault_addr`) and N23 (bundled note header vault/root/recipient binding).
+    #[test]
+    fn execute_bundle_refuses_wrong_vault_and_mismatched_note_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut made = generate_cluster_configs(&KeygenOptions {
+            pool: false,
+            custody: true,
+            bridged_mints: vec![],
+            execution: crate::config::L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+            max_rounds: 1,
+            max_seqs: 4,
+            ticket_bits: 0,
+            tickets: 0,
+            relays: Some(0),
+            ..KeygenOptions::new(dir.path().join("net"))
+        })
+        .unwrap();
+        let m = &mut made.manifest;
+        let (name, prog) = pinned(m, [1; 32], [0; 32], || Ok([0x5E; 32])).unwrap();
+        let p = m.custody.as_mut().unwrap();
+        (p.batch_circuit, p.escape_circuit, p.escape_verifier) = ([1; 32], name, prog);
+        let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+        let ledger = m.genesis_ledger().unwrap();
+        settle_ledger(&l, m, &ledger);
+        l.warp_slots(m.wind_slots + 1).unwrap();
+
+        let to = [0xD9; 32];
+        let attacker = [0xEE; 32];
+        let mut wrong_vault = l.vault_address;
+        wrong_vault[0] ^= 0xFF;
+
+        // Kills N22: wrong vault_hex MUST be rejected immediately.
+        let b_vault = FrozenEscapeBundle {
+            version: BUNDLE_VERSION.into(),
+            vault_hex: hex::encode(wrong_vault),
+            state_root_hex: hex::encode(bytes(&ledger.root())),
+            inbox: ledger.inbox,
+            to: Pubkey::new_from_array(to).to_string(),
+            accounts: vec![],
+            links: vec![],
+            notes: vec![],
+        };
+        let err_n22 = execute_bundle(m, &l, &b_vault, None, &[]).unwrap_err();
+        assert!(err_n22.contains("vault"), "wrong vault_hex MUST fail (N22), got: {err_n22}");
+
+        // Kills N23: bundled note header whose recipient (`h_to = attacker`) differs from `bundle.to` MUST fail!
+        let nf = [0x55u8; 32];
+        let mut bad_head = Vec::new();
+        bad_head.push(1u8); // kind = 1
+        bad_head.extend_from_slice(&l.vault_address);
+        bad_head.extend_from_slice(bytes(&ledger.root()));
+        bad_head.extend_from_slice(&attacker); // != to!
+        bad_head.extend_from_slice(&1_000u64.to_le_bytes());
+        bad_head.extend_from_slice(&nf);
+        let b_note = FrozenEscapeBundle {
+            version: BUNDLE_VERSION.into(),
+            vault_hex: hex::encode(l.vault_address),
+            state_root_hex: hex::encode(bytes(&ledger.root())),
+            inbox: ledger.inbox,
+            to: Pubkey::new_from_array(to).to_string(),
+            accounts: vec![],
+            links: vec![],
+            notes: vec![BundledNoteEscape {
+                nullifier_hex: hex::encode(nf),
+                mint_hex: None,
+                head_hex: hex::encode(&bad_head),
+                body_hex: String::new(),
+                items_hex: vec![],
+                proof: BundledSlabProof {
+                    statement: vec![],
+                    proof_hex: String::new(),
+                    tier: 1,
+                },
+            }],
+        };
+        let err_n23 = execute_bundle(m, &l, &b_note, None, &[]).unwrap_err();
+        assert!(
+            err_n23.contains("vault, state root, or recipient differs"),
+            "mismatched note header recipient MUST be rejected upfront (N23), got: {err_n23}"
+        );
+    }
+
 }

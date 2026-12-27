@@ -611,3 +611,77 @@ fn freeze_with_unsettled_tail_preserves_settled_child_state_and_reloads_from_dis
     let served = f2.ledger_below(&[child_k]).unwrap();
     assert_eq!(below::of_told(&served).unwrap().ledger.root(), child_a.ledger.root(), "GET /ledger/<child> must serve batch n state A after freeze rollback!");
 }
+
+
+/// Kills N26 (`Follower::take_below` `kept.ledger.root() != want` with a SELF-CONSISTENT wrong-root
+/// child ledger, bypassing `below::of_told`!) and N30 (`Follower::end` must wait for notes before writing `exit.ssq`).
+#[test]
+fn take_below_refuses_self_consistent_wrong_root_and_end_waits_for_notes() {
+    use panzk_zkvm::solana_squared::{Account, VkAccount, step::wide};
+    let w = World::new(&[]);
+    let code = Code { tree: [0x42; 4] };
+    let vk = code.digest();
+    let child_k: Root = [0x15, 2, 3, 4];
+    let alice_k: Root = [0x35, 8, 9, 10];
+    let alice_vk = wide(&[0x45; 4]);
+
+    let child_a = below::Kept {
+        batches: 1,
+        ledger: Ledger::genesis(
+            vec![(alice_k, Account::Vk(VkAccount { vk: alice_vk, floor: None, commitment: wide(&[1; 4]), nonce: 0, port: vec![] }))],
+            &[],
+        )
+        .unwrap(),
+        below: BTreeMap::new(),
+    };
+    let child_b = below::Kept {
+        batches: 1,
+        ledger: Ledger::genesis(
+            vec![(alice_k, Account::Vk(VkAccount { vk: alice_vk, floor: None, commitment: wide(&[2; 4]), nonce: 0, port: vec![] }))],
+            &[],
+        )
+        .unwrap(),
+        below: BTreeMap::new(),
+    };
+    let parent_a = Ledger::genesis(
+        vec![(child_k, Account::Vk(VkAccount { vk, floor: None, commitment: wide(&child_a.ledger.root()), nonce: 1, port: vec![] }))],
+        &[],
+    )
+    .unwrap();
+    let parent_b = Ledger::genesis(
+        vec![(child_k, Account::Vk(VkAccount { vk, floor: None, commitment: wide(&child_b.ledger.root()), nonce: 1, port: vec![] }))],
+        &[],
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut f = Follower::open(dir.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
+    f.below_code = Some(code);
+    f.at.ledger = parent_a;
+
+    // Produce a 100% self-consistent JSON payload for `child_b` (so `below::of_told` succeeds!),
+    // then feed it to `f` whose `parent_a` commits to `child_a.root() != child_b.root()`!
+    let mut view_b = BTreeMap::new();
+    view_b.insert(child_k, Arc::new(child_b.clone()));
+    let told_b = below::Kept::find(&parent_b, &view_b, &f.of, &code, &[child_k]).unwrap().json(&code);
+    assert!(below::of_told(&told_b).is_ok(), "precondition: told_b must pass below::of_told");
+    let err = f.take_below(child_k, told_b).expect_err("self-consistent wrong-root child ledger MUST be rejected (N26)");
+    assert!(err.contains("another batch"), "unexpected error: {err}");
+    assert!(f.below.is_empty(), "poisoned child ledger must not be stored");
+
+    // Positive control: `told_a` matching `parent_a` succeeds.
+    let mut view_a = BTreeMap::new();
+    view_a.insert(child_k, Arc::new(child_a));
+    let told_a = below::Kept::find(&f.at.ledger, &view_a, &f.of, &code, &[child_k]).unwrap().json(&code);
+    assert_eq!(f.take_below(child_k, told_a).unwrap(), true);
+
+    // Kills N30: when `f.pool.is_some()` and note history for `f.at.next` is missing (`notes.told == None`),
+    // `f.end()` MUST return Ok(()) WITHOUT writing `exit.ssq` and WITHOUT setting `f.ended = true`!
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut f_pool = Follower::open(dir2.path(), w.m.clone(), &["http://127.0.0.1:1".into()]).unwrap();
+    f_pool.pool = Some((crate::book::PoolEnv { notes: [7; 4], key: panzk_zkvm::solana_squared::shielded_amm::ShieldedKey::default() }, [8; 4]));
+    f_pool.at.next = 1;
+    f_pool.end().unwrap();
+    assert!(!f_pool.ended, "Follower::end MUST NOT mark ended=true while note history is missing (N30)");
+    assert!(!dir2.path().join(crate::exit_file::NAME).exists(), "exit.ssq MUST NOT be written without notes (N30)");
+}

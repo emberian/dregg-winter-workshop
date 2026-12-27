@@ -762,3 +762,159 @@ fn bridged_token_below_count_refuses_overdraw_of_holding_account() {
     );
     assert_eq!(token_amount(&l, &usdc_tok.reserve), 600_000);
 }
+
+
+/// Negative LiteSVM guard matrix for `SolanaLift.Shown.EscapeBridged` & `EscapeItemBase` — kills
+/// N01 (`nonzero 1702` mint), N02 (`mintAsset 1703`), N03 (`regRoot` Merkle proof 1704, uncoupled from N02!),
+/// N05 (`unmadeToken` `home_of(vk)==account` 1719), N06 (`belowToken` holding-asset==inner-asset 1731),
+/// N08 (`openTokenNote` port asset==kAsset 1743), N09 (`openTokenNote` `out <= bPort` 1216),
+/// and N10 (`openTokenNote` `ShieldedKey` vk digest 1215).
+#[test]
+fn bridged_escape_refuses_zero_mint_bad_reg_proof_forged_vk_cross_asset_and_note_overdraw() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = generate_cluster_configs(&KeygenOptions {
+        pool: false,
+        custody: true,
+        bridged_mints: vec![BridgedMint::of(&USDC, USDC_DEC), BridgedMint::of(&T22, T22_DEC)],
+        execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
+        max_rounds: 1,
+        max_seqs: 4,
+        ticket_bits: 0,
+        tickets: 0,
+        relays: Some(0),
+        ..KeygenOptions::new(dir.path().join("net"))
+    })
+    .unwrap();
+    let m = &mut made.manifest;
+    let (name, program) = pinned(m, [1; 32], [0; 32], || Ok([0x5E; 32])).unwrap();
+    let p = m.custody.as_mut().unwrap();
+    (p.batch_circuit, p.escape_circuit, p.escape_verifier) = ([1; 32], name, program);
+    let l = bootstrap_l1_with_verifier(m, vault_program::LEAN, &made.keys_dir, Some(vault_program::LEAN)).unwrap();
+    let payer = l.payer().unwrap().pubkey().to_bytes();
+
+    put_mint(&l, &USDC, &TOKEN, USDC_DEC, 10_000_000);
+    put_mint(&l, &T22, &TOKEN_2022, T22_DEC, 10_000_000);
+    let usdc_tok = l.token(&USDC).unwrap();
+    let t22_tok = l.token(&T22).unwrap();
+    l.rpc.put(&usdc_tok.ata(&payer).to_bytes(), &TOKEN.to_bytes(), holding(&USDC, &payer, 10_000_000)).unwrap();
+    l.rpc.put(&t22_tok.ata(&payer).to_bytes(), &TOKEN_2022.to_bytes(), holding(&T22, &payer, 10_000_000)).unwrap();
+
+    let victim_ed = Keypair::new_from_array([61; 32]);
+    let attacker_ed = Keypair::new_from_array([62; 32]);
+    let victim_unmade = Unmade {
+        vk: vk_of(&VkDesc::Signer(victim_ed.pubkey().to_bytes())),
+        floor: None,
+        commitment: PLAIN,
+        number: 0,
+    };
+    let attacker_unmade = Unmade {
+        vk: vk_of(&VkDesc::Signer(attacker_ed.pubkey().to_bytes())),
+        floor: None,
+        commitment: PLAIN,
+        number: 0,
+    };
+
+    // Child ledger holding USDC while parent holding account holds T22 (cross-asset drain probe for N06).
+    let child_holder = Keypair::new_from_array([63; 32]);
+    let mut cb = Batch::new([9; 4], &Ledger::genesis_of(vec![], &[], &[], &[(dg(&USDC), USDC_DEC)]).unwrap());
+    paid_inside(&mut cb, None, (USDC, USDC_DEC), &[(dg(child_holder.pubkey().as_array()), 1_000_000, 200_000)]);
+    let inner = cb.ledger().clone();
+    let code = Code { tree: [64, 6, 6, 6] };
+    let child_at: Root = [92, 6, 6, 6];
+
+    let mut pb = Batch::new(
+        m.step_chain().unwrap().instance(),
+        &Ledger::genesis_of(
+            vec![(child_at, account(&code.vk(), &inner.root()))],
+            &[],
+            &[],
+            &[(dg(&USDC), USDC_DEC), (dg(&T22), T22_DEC)],
+        )
+        .unwrap(),
+    );
+    l.enqueue(clean::Kind::Deposit, *bytes(&child_at), 2_000_000, None, &[], None).unwrap();
+    pb.deposit(child_at, 2_000_000).unwrap();
+    // Deliberately fund child holding account on outer ledger with T22 (NOT USDC!) to probe N06.
+    l.enqueue(clean::Kind::Deposit, *bytes(&child_at), 500_000, None, &[], Some((T22, t22_tok.ata(&payer).to_bytes()))).unwrap();
+    assert!(pb.tokens(child_at, 500_000, child_at, dg(&T22), T22_DEC).unwrap());
+    paid_inside(&mut pb, Some((&l, usdc_tok.ata(&payer).to_bytes())), (USDC, USDC_DEC), &[(victim_unmade.home(), 1_000_000, 300_000)]);
+    let parent = pb.ledger().clone();
+    settle_state(&l, m, &parent);
+    l.warp_slots(m.wind_slots + 1).unwrap();
+
+    let victim_open = parent.account_opening(&victim_unmade.home()).unwrap();
+    let usdc_bridge = parent.bridge_opening(&dg(&USDC), USDC_DEC).unwrap();
+
+    // 1. Kills N03 (uncoupled from N02!): valid USDC mint & decimals (so N02 passes!), but 1 bit flipped
+    //    in `bridge_opening` Merkle sibling -> MUST fail on `same 1704`!
+    let mut bad_reg = usdc_bridge.clone();
+    let last = bad_reg.len() - 1;
+    bad_reg[last] ^= 0x01;
+    assert!(
+        l.way_out_token(
+            m,
+            &WayOut { key: victim_unmade.home(), to: [0xA1; 32], opening: &victim_open, unmade: Some(&victim_unmade), holder: Holder::Signer(&victim_ed) },
+            &BridgedToken { mint: USDC, decimals: USDC_DEC, bridge_opening: &bad_reg, destination: None },
+        )
+        .is_err(),
+        "corrupted regRoot Merkle proof with valid (USDC, 6) MUST be refused (N03)"
+    );
+
+    // 2. Kills N01 & N02: zero mint (`[0; 32]`) and wrong decimals (`USDC_DEC + 1`) MUST be refused!
+    assert!(
+        l.way_out_token(
+            m,
+            &WayOut { key: victim_unmade.home(), to: [0xA2; 32], opening: &victim_open, unmade: Some(&victim_unmade), holder: Holder::Signer(&victim_ed) },
+            &BridgedToken { mint: [0u8; 32], decimals: USDC_DEC, bridge_opening: &usdc_bridge, destination: None },
+        )
+        .is_err(),
+        "zero mint MUST be refused (N01)"
+    );
+    assert!(
+        l.way_out_token(
+            m,
+            &WayOut { key: victim_unmade.home(), to: [0xA3; 32], opening: &victim_open, unmade: Some(&victim_unmade), holder: Holder::Signer(&victim_ed) },
+            &BridgedToken { mint: USDC, decimals: USDC_DEC + 1, bridge_opening: &usdc_bridge, destination: None },
+        )
+        .is_err(),
+        "mismatched decimals / mintAsset MUST be refused (N02)"
+    );
+
+    // 3. Kills N05 (`unmadeToken` `home_of(vk) == account` check 1719):
+    //    Attacker signs with `attacker_ed` and passes `attacker_unmade` against `victim_unmade.home()`'s opening!
+    assert!(
+        l.way_out_token(
+            m,
+            &WayOut { key: victim_unmade.home(), to: [0xA4; 32], opening: &victim_open, unmade: Some(&attacker_unmade), holder: Holder::Signer(&attacker_ed) },
+            &BridgedToken { mint: USDC, decimals: USDC_DEC, bridge_opening: &usdc_bridge, destination: None },
+        )
+        .is_err(),
+        "forged unmade VK with valid attacker signature MUST be refused (N05)"
+    );
+
+    // 4. Kills N06 (`belowToken` holding-ledger asset == inner asset check 1731):
+    //    Inner account holds USDC while outer `child_at` port holds T22 -> MUST be refused!
+    let top = parent.account_opening(&child_at).unwrap();
+    let child_open = inner.account_opening(&dg(child_holder.pubkey().as_array())).unwrap();
+    let inner_usdc_bridge = inner.bridge_opening(&dg(&USDC), USDC_DEC).unwrap();
+    assert!(
+        l.way_out_token_along(
+            m,
+            &WayOut { key: dg(child_holder.pubkey().as_array()), to: [0xA5; 32], opening: &child_open, unmade: None, holder: Holder::Itself(&child_holder) },
+            &BridgedToken { mint: USDC, decimals: USDC_DEC, bridge_opening: &inner_usdc_bridge, destination: None },
+            &[*bytes(&child_at)],
+            &[item::Down { opening: &top, program: Code::program(), tree: code.tree, inbox: inner.inbox }],
+        )
+        .is_err(),
+        "cross-asset child-ledger escape (inner USDC vs outer T22) MUST be refused (N06)"
+    );
+
+    // 5. Positive control: honest unmade victim withdraws USDC cleanly!
+    l.way_out_token(
+        m,
+        &WayOut { key: victim_unmade.home(), to: [0xA6; 32], opening: &victim_open, unmade: Some(&victim_unmade), holder: Holder::Signer(&victim_ed) },
+        &BridgedToken { mint: USDC, decimals: USDC_DEC, bridge_opening: &usdc_bridge, destination: None },
+    )
+    .expect("positive control unmade bridged withdrawal must succeed");
+    assert_eq!(token_amount(&l, &usdc_tok.ata(&[0xA6; 32])), 300_000);
+}

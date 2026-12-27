@@ -1205,4 +1205,73 @@ mod tests {
         assert!(old_open.check(2, &old_root, &global_nullifier(&probe)));
         assert!(new_open.check(3, &grown.root(), &global_nullifier(&probe)));
     }
+
+    /// Kills N36 (`run.slot >= next`), N37 (`EMPTY` append-slot Merkle check against `cut` — S0 root hijack!),
+    /// and N38 (`o.idx < self.next` even when an unallocated slot carries a non-empty synthetic leaf).
+    #[test]
+    fn verify_single_insert_and_opened_reject_forged_append_root_hijack_and_unallocated_slot() {
+        // 1. Positive control + N37 killer (S0 arbitrary Merkle root hijack / infinite double-spend):
+        let mut a = GlobalArchive::new();
+        let v = a.verifier();
+        let good = a.insert(&nk(1234)).unwrap();
+        let mut v_ok = v.clone();
+        v_ok.spend(&good).expect("honest spend witness must succeed");
+
+        // Corrupt a single sibling in `append.siblings`: without the EMPTY-leaf check at `next`
+        // against `cut` (N37), `verify_single_insert` accepts the forged append path and overwrites
+        // the global nullifier root with an attacker-controlled tree!
+        let mut hijacked = good.clone();
+        hijacked.append.siblings[0][0] ^= 0x01;
+        assert_eq!(
+            v.clone().spend(&hijacked),
+            Err(Refusal::Insert),
+            "forged append sibling path MUST be rejected (N37 S0 root hijack)"
+        );
+
+        // 2. Kills N36 (`run.slot >= next`) directly even if a synthetic non-empty leaf sits at slot >= next:
+        let depth = START_DEPTH;
+        let x = global_nullifier(&nk(9999));
+        let synthetic_gap = GapLeaf { lo: KEY_MIN, hi: KEY_MAX };
+        let zero_sibs = vec![[0u8; 50]; depth];
+        // Build a tree with `synthetic_gap` at unallocated slot 2 (while next == 1) and EMPTY at slot 1!
+        let mut leaves_root = synthetic_gap.hash();
+        // Construct an explicit 2-leaf subtree at indices (0,1,2,3) with EMPTY at 1 and synthetic_gap at 2:
+        let empty_h = GapLeaf::EMPTY.hash();
+        let pair01 = hash_node(&empty_h, &empty_h);
+        let pair23 = hash_node(&leaves_root, &empty_h);
+        let mut root_bad = hash_node(&pair01, &pair23);
+        let mut run_sibs = vec![empty_h, pair01];
+        let mut app_sibs = vec![empty_h, hash_node(&GapLeaf { lo: KEY_MIN, hi: x }.hash(), &empty_h)];
+        let mut cur_e = hash_node(&empty_h, &empty_h);
+        cur_e = hash_node(&cur_e, &cur_e);
+        for _ in 2..depth {
+            root_bad = hash_node(&root_bad, &cur_e);
+            run_sibs.push(cur_e);
+            app_sibs.push(cur_e);
+            cur_e = hash_node(&cur_e, &cur_e);
+        }
+        let bad_run = GapRun { slot: 2, lo: KEY_MIN, hi: KEY_MAX, siblings: run_sibs };
+        let bad_app = AppendProof { siblings: app_sibs };
+        assert!(
+            verify_single_insert(depth, root_bad, 1, x, &bad_run, &bad_app).is_none(),
+            "slot >= next MUST be rejected even when both cut and append Merkle paths match (N36)"
+        );
+
+        // 3. Kills N38 (`o.idx < self.next` in GlobalVerifier::accept_opened) with a synthetic non-empty leaf at idx == next:
+        leaves_root = merkle_root_from_path(synthetic_gap.hash(), 1, &zero_sibs);
+        let v_unalloc = GlobalVerifier::from_bytes_with_bounds(
+            &[&(depth as u64).to_le_bytes()[..], &leaves_root, &1u64.to_le_bytes()].concat(),
+            START_DEPTH,
+            MAX_DEPTH,
+        )
+        .unwrap();
+        let forged_open = Opening { idx: 1, lo: KEY_MIN, hi: KEY_MAX, siblings: zero_sibs };
+        assert!(forged_open.check(depth, &leaves_root, &x), "opening itself passes Merkle+gap check");
+        assert_eq!(
+            v_unalloc.accept_opened(&nk(9999), &forged_open),
+            Err(Refusal::Opening),
+            "accept_opened MUST reject idx >= next even when Opening::check passes (N38)"
+        );
+    }
+
 }

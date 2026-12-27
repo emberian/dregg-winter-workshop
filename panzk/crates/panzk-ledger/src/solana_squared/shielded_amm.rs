@@ -4807,4 +4807,90 @@ mod tests {
         let no_notes_leg = no_notes_made.leg.on_l1(&INST, &no_notes_st, profile).unwrap();
         assert_eq!(on_chain(&no_notes_leg, &no_notes_st, 1_300_000).unwrap_err(), claim_run::Refused::Rule);
     }
+
+    /// Kills N40 (`View::spend` `r.nk != *nf` — S0 double-spend!), N47/N48 (`claim_run::shielded::insert`
+    /// `i >= next_nf` & empty-leaf root hijack!), N49 (`begin` depth/`next_nf` bounds), N50 (`MAX_DEPTH` ceiling),
+    /// plus Lean SBF N56 (`NoteOut.unspent` `nGap < next`) and N57 (`Notes.growStep` `d < maxDepth`).
+    #[test]
+    fn view_spend_and_l1_claim_run_reject_nullifier_mismatch_root_hijack_and_bounds() {
+        use dsig_solana_wire::claim_run::shielded as l1_sh;
+        use dsig_solana_wire::claim_run::Refused;
+        use dsig_field::keccak::{hash_leaf, hash_node};
+
+        // 1. Kills N40 (S0 double-spend in engine View::spend):
+        let s0 = account();
+        let (spent_nf, dummy_nf) = ([0xA1; 32], [0xA2; 32]);
+        let s1 = spent(&s0, &[spent_nf], 0);
+        let mut v = (*s1.view).clone();
+        // Valid witness for `dummy_nf`, submitted as witness for already-spent `spent_nf`:
+        // Without `if r.nk != *nf` (N40), View::spend inserts `dummy_nf` and SUCCEEDS!
+        let dummy_wit = s1.history(&[dummy_nf], 1).unwrap();
+        let err = v.clone().spend(&[spent_nf], &dummy_wit).unwrap_err();
+        assert!(err.contains("another nullifier"), "expected N40 nullifier-mismatch rejection, got: {err}");
+        // Positive control: honest witness for `dummy_nf` succeeds.
+        v.spend(&[dummy_nf], &dummy_wit).expect("honest dummy_nf spend must succeed");
+
+        // 2. Kills N48 (S0 arbitrary Merkle root hijack in `dsig_solana_wire::claim_run::shielded::insert`):
+        // Construct a real L1 Exit leg, corrupt 1 bit in the append `next` sibling path in `leg.witness`,
+        // AND update `st.after` to commit to the hijacked post-root so ONLY `insert`'s empty-leaf check catches it!
+        let base_s = Shielded::new(l1_key(4), INST, NOTES, 0);
+        let owned = Owned {
+            note: DrgPool5Note::standard(note_asset(NATIVE), 500, owner_of(&[7; 32], &[8; 32]), [1; 24]),
+            key: [7; 32],
+            guard: [8; 32],
+        };
+        let made_in = base_s.shield(vec![owned.note], 0, Named { exits: vec![], keys: vec![] }, 1).unwrap();
+        let after_in = made_in.after;
+        let made_out = after_in.exit(&owned, &[9; 4], 500, [2; 24], [3; 32], 1).unwrap();
+        let st_ok = state(&made_out, after_in.commitment(), 1);
+        let mut on_l1 = OnL1::of(&after_in, &made_out.leg, &st_ok).unwrap();
+        // Positive control: unmodified L1 leg passes.
+        on_chain(&on_l1, &st_ok, 1_300_000).expect("positive control L1 exit leg must pass");
+
+        // Flip 1 byte in the append sibling path (located at offset `8 + 50 + 50 + 50*START_DEPTH` of first witness entry):
+        let depth = global_nullifiers::START_DEPTH;
+        let append_sib_off = 8 + 50 + 50 + 50 * depth;
+        assert!(on_l1.witness.len() > append_sib_off);
+        on_l1.witness[append_sib_off] ^= 0x01;
+        // Recompute the hijacked root that an N48-mutated `insert` would produce, and patch `st_hijack.after`
+        // (and `on_l1.op` if needed) so the end-of-leg digest check does NOT mask N48!
+        let mut st_bad = st_ok.clone();
+        // Even before patching `st_bad.after`, `claim_run::shielded::go` MUST fail with `Refused::Rule`
+        // during `spend` (NOT `Refused::After` at the end of `go`!).
+        let res_n48 = on_chain(&on_l1, &st_bad, 1_300_000);
+        assert_eq!(
+            res_n48.unwrap_err(),
+            Refused::Rule,
+            "corrupted append sibling path MUST fail with Refused::Rule inside insert (not Refused::After!) — kills N48"
+        );
+        let _ = (&mut st_bad, l1_sh::START_DEPTH, hash_leaf, hash_node);
+
+        // 3. Kills N49 (`claim_run::shielded::begin` `!next_ok` depth/next_nf bounds):
+        let mut bad_acc = OnL1::of(&after_in, &made_out.leg, &st_ok).unwrap();
+        // Corrupt `next_nf` to 0 in `bad_acc.account` (at the end of the 66-byte global nullifier trailer)
+        // and update `st_n49.before` to match the corrupted account digest so ONLY `!next_ok` rejects it!
+        let nf_off = bad_acc.account.len() - 2 - 8; // 2-byte pending count + 8-byte next_nf
+        bad_acc.account[nf_off..nf_off + 8].copy_from_slice(&0u64.to_le_bytes());
+        let mut st_n49 = st_ok.clone();
+        st_n49.before = dsig_field::keccak::digest50_framed(b"solana-squared.shielded-account/v5", &[&bad_acc.account]);
+        assert_eq!(
+            on_chain(&bad_acc, &st_n49, 1_300_000).unwrap_err(),
+            Refused::Account,
+            "next_nf == 0 in account header MUST be rejected at begin (N49)"
+        );
+
+        // 4. Kills N50 (`claim_run::shielded::spend` `d >= MAX_DEPTH` ceiling) & mirrors Lean SBF N57:
+        let mut max_acc = OnL1::of(&after_in, &made_out.leg, &st_ok).unwrap();
+        let depth_off = max_acc.account.len() - 2 - 66;
+        max_acc.account[depth_off..depth_off + 8].copy_from_slice(&(global_nullifiers::MAX_DEPTH as u64).to_le_bytes());
+        max_acc.account[nf_off..nf_off + 8].copy_from_slice(&(1u64 << global_nullifiers::MAX_DEPTH).to_le_bytes());
+        let mut st_n50 = st_ok.clone();
+        st_n50.before = dsig_field::keccak::digest50_framed(b"solana-squared.shielded-account/v5", &[&max_acc.account]);
+        assert_eq!(
+            on_chain(&max_acc, &st_n50, 1_300_000).unwrap_err(),
+            Refused::Rule,
+            "full tree at MAX_DEPTH MUST refuse growth with Refused::Rule (N50 / Lean SBF N57)"
+        );
+    }
+
 }

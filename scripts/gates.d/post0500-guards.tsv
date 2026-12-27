@@ -1,0 +1,7 @@
+post0500-guards	panzk-notes	lib	-	solana_squared::global_nullifiers::tests::verify_single_insert_and_opened_reject_forged_append_root_hijack_and_unallocated_slot	light	-	-
+post0500-guards	dsig-solana-wire	lib	std	note_out::tests::note_out_rejects_unallocated_slot_and_mismatched_key_depth_pins	light	-	-
+post0500-guards	panzk-ledger	lib	-	solana_squared::shielded_amm::tests::view_spend_and_l1_claim_run_reject_nullifier_mismatch_root_hijack_and_bounds solana_squared::step::tests::draw_rejects_kernel_overdraw_vault_underflow_max_exits_and_corrupt_replay	light	-	-
+post0500-guards	solana-squared-runtime	lib	litesvm-backend	purse::tests::purse_pays_credits_drawn_fees_to_settler_threshold follow::tests::take_below_refuses_self_consistent_wrong_root_and_end_waits_for_notes ops::escape_door::tests::execute_bundle_refuses_wrong_vault_and_mismatched_note_header l1::way_out::program::tests::escape_program_refuses_wrong_receipt_binding_and_mismatched_recovery_voucher_recipient l1::way_out::bridged_tests::bridged_escape_refuses_zero_mint_bad_reg_proof_forged_vk_cross_asset_and_note_overdraw	light	-	-
+post0500-guards	path:dsig-v2/crates/crossing-counter-sbf	test:escape_accounts	-	program::program_escape_refuses_live_vault_bad_mint_bad_key_and_forged_receipts	light	-	-
+post0500-guards	path:dreggference/web/wallet-ext/wallet-wasm	test:wallet	-	bucket_batch_refuses_seq_rollback_and_invalid_epoch_ranges	light	-	-
+post0500-guards	tree:dreggference/web/wallet-ext	node	-	tests/bucket-recovery.test.mjs	light	-	-

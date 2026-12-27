@@ -2874,3 +2874,121 @@ fn v2_name_approval_widens_scoped_paths_and_web_handles_without_relaxing_v1() {
     scoped_alice["origin"] = json!("github.com");
     assert!(ask1("review", json!({ "request": req(scoped_alice), "pins": pins })).unwrap()["refused"].is_string());
 }
+
+/// Kills N51 (Path A `from == first` and Path B `from > first` rollback bypass) and N52 (invalid epoch range).
+#[test]
+fn bucket_batch_refuses_seq_rollback_and_invalid_epoch_ranges() {
+    use dsig_solana_wire::ledger_run::{Dg, ZERO};
+    use solana2_wallet::engine::global_nullifiers::GlobalArchive;
+    use solana2_wallet::engine::shielded_note::note_nullifier_domain_check;
+    use solana2_wallet::engine::step::wide;
+
+    let me = me();
+    let keys_hex = un(&ask(json!({ "noteKeys": {} })).unwrap());
+    let _ = &keys_hex;
+    let pool_addr: [u8; 32] = [0x61; 32];
+    let scope_bytes: [u8; 32] = [0x62; 32];
+    let cm_a: [u8; 32] = [0x63; 32];
+    let _ = note_nullifier_domain_check;
+
+    // Build two valid certified snapshots of the same shielded pool account:
+    // seq=2 (with `nf_a` spent in epoch 0) and an older seq=1 (with empty nullifier tree).
+    // Note: construct the shown notes bytes matching `nullifiers_commitment_of_shown`.
+    let make_notes_bytes = |arch: &GlobalArchive| -> (Dg, Vec<u8>) {
+        use dsig_field::keccak::{digest50_framed, hash_node};
+        let tree_root = [0x44u8; 50];
+        let anchors_count: u16 = 1;
+        let anchor0 = [0x55u8; 32];
+        let nf_bytes = arch.verifier().to_bytes(); // 66 bytes: depth || root(50) || next
+        let mut shown = Vec::new();
+        shown.extend_from_slice(&tree_root);
+        shown.extend_from_slice(&anchors_count.to_le_bytes());
+        shown.extend_from_slice(&anchor0);
+        shown.extend_from_slice(&nf_bytes);
+        shown.extend_from_slice(&0u16.to_le_bytes()); // 0 pending escrows
+        let d = digest50_framed(b"solana-squared.shielded-account/v5", &[&shown]);
+        let _ = hash_node;
+        (short(&d), shown)
+    };
+
+    let mut arch_seq1 = GlobalArchive::new();
+    let (cm_seq1, notes_seq1) = make_notes_bytes(&arch_seq1);
+    let mut arch_seq2 = GlobalArchive::new();
+    let nf_spent = [0x7Au8; 32];
+    arch_seq2.insert(&nf_spent).unwrap();
+    let (cm_seq2, notes_seq2) = make_notes_bytes(&arch_seq2);
+
+    let sets = committee(30);
+    let cert_account = |seq: u64, cm: Dg| {
+        let rec: [Dg; 6] = [short(&[&pool_addr[..], &[0; 18]].concat()), [1, 2, 3, 4], [5, seq, 0, 0], ZERO, cm, [0; 4]];
+        let (anchor, mut p, opening) = opened_account(rec);
+        p.header.seq = seq;
+        let p = resampled(&p, &sets);
+        (anchor, p, opening)
+    };
+
+    let (anchor, p2, open2) = cert_account(2, cm_seq2);
+    let (_, p1, open1) = cert_account(1, cm_seq1);
+
+    let holding = json!({
+        "commitment": hex(&cm_a),
+        "leafIndex": "0",
+        "asset": "0",
+        "amount": "1000",
+        "spent": false
+    });
+
+    let sync_call = |p: &Package, open: &[u8], first: &str, from: &str, epoch: &str, buckets: Value, notes: &[u8]| {
+        call(
+            json!({
+                "checkHoldings": {
+                    "batch": {
+                        "anchor": hex(&anchor.to_bytes()),
+                        "account": { "address": hex(&pool_addr), "opening": hex(open), "held": Value::Null },
+                        "first": first,
+                        "from": from,
+                        "epoch": epoch,
+                        "buckets": buckets,
+                        "notes": hex(notes),
+                    },
+                    "holdings": [holding.clone()],
+                    "scope": hex(&scope_bytes),
+                }
+            })
+            .to_string()
+            .as_bytes(),
+            &p.to_bytes(),
+        )
+    };
+
+    // Positive control: sync to seq=2 succeeds.
+    sync_call(&p2, &open2, "0", "0", "0", json!([[hex(&nf_spent)]]), &notes_seq2)
+        .expect("initial certified seq=2 sync must succeed");
+
+    // Kills N52: invalid epoch range length (from=0, epoch=2, 1 bucket) and epoch=u64::MAX must be refused.
+    assert!(
+        sync_call(&p2, &open2, "0", "0", "2", json!([[hex(&nf_spent)]]), &notes_seq2)
+            .unwrap_err()
+            .contains("Invalid epoch range")
+    );
+    assert!(
+        sync_call(&p2, &open2, "0", "0", &u64::MAX.to_string(), json!([[hex(&nf_spent)]]), &notes_seq2)
+            .unwrap_err()
+            .contains("Invalid epoch range")
+    );
+
+    // Kills N51 (Path A: from == first): older certified seq=1 < 2 MUST be refused (never reset seq to 0!).
+    let err_a = sync_call(&p1, &open1, "0", "0", "0", json!([[]]), &notes_seq1)
+        .expect_err("Path A rollback (seq=1 < 2, from==first) MUST be refused (N51)");
+    assert!(err_a.contains("Rolled-back"), "unexpected error: {err_a}");
+
+    // Kills N51 (Path B: from > first followed by full retry from first): high-water seq=2 must stay pinned!
+    let err_b1 = sync_call(&p1, &open1, "0", "1", "1", json!([[]]), &notes_seq1)
+        .expect_err("Path B step 1 rollback MUST be refused (N51)");
+    assert!(err_b1.contains("Rolled-back"), "unexpected error: {err_b1}");
+    let err_b2 = sync_call(&p1, &open1, "0", "0", "0", json!([[]]), &notes_seq1)
+        .expect_err("Path B retry from first_epoch MUST STILL refuse seq=1 < 2 (N51)");
+    assert!(err_b2.contains("Rolled-back"), "unexpected error: {err_b2}");
+
+    let _ = (&me, wide(&[0; 4]), &mut arch_seq1);
+}

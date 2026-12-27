@@ -1034,3 +1034,143 @@ fn bound_leg_statement_roundtrip_and_domain_separation() {
     assert_ne!(sol_item_id(&H, &k, 0), sol_item_id(&H, &k, 1));
     assert_eq!(mint_asset(&mint, 6) >> 48, 0x351D);
 }
+
+
+/// Negative LiteSVM guard matrix for `SolanaLift.Shown.EscapeProgram` — kills ALL 8 surviving S0
+/// on-chain checks: N11 (`wind_slots` freeze check 1702), N12 (`regRoot` Merkle proof 1708),
+/// N13 (`boundKey` 1705), N14 (receipt `status==CHECKED` 1721), N15 (`pDigest==v3VkHash` 1725),
+/// N16 (`BoundLegStatement.inst` 1730), N17 (`BoundLegStatement.vk` 1731), N18 (`BoundLegStatement.slot` 1734).
+#[test]
+fn program_escape_refuses_live_vault_bad_mint_bad_key_and_forged_receipts() {
+    let asset = mint_asset(MINT_ADDR.as_array(), MINT_DECIMALS);
+    let names: Dg = [0x411, 1, 0, 0];
+    let terms: Dg = [0x412, 2, 0, 0];
+    let cm0: Dg = [0x413, 3, 0, 0];
+    let cm1: Dg = [0x414, 4, 0, 0];
+    let vk = bound_key(names, terms, asset);
+    let k = home(&vk, &cm0, 0);
+    let rec = [k, vk, [5, 0, 0, 0], ZERO, cm0, [2, 2_000_000, asset, 200_000]];
+    let bound_key_id = [0x55u8; 32];
+
+    // 1. Kills N11 (check 1702): live (unfrozen) vault MUST refuse `OP_PROGRAM_INIT`!
+    {
+        let mut live = ProgHarness::new(&[rec], bound_key_id, /*freeze_immediately=*/ false);
+        assert_eq!(
+            live.init_program(0, &k, &names, &terms, true),
+            Err(Some(1702)),
+            "live vault before wind_slots expiry MUST be refused (N11)"
+        );
+    }
+
+    // Frozen harness for N12..N18 + positive control.
+    let mut h = ProgHarness::new(&[rec], bound_key_id, /*freeze_immediately=*/ true);
+
+    // 2. Kills N13 (check 1705): wrong `terms` so `boundKey(names, bad_terms, asset) != rec.vk`!
+    let bad_terms: Dg = [0x999, 2, 0, 0];
+    assert_eq!(
+        h.init_program(0, &k, &names, &bad_terms, true),
+        Err(Some(1705)),
+        "forged boundKey(names, terms, asset) MUST be refused (N13)"
+    );
+
+    // 3. Kills N12 (check 1708): flip 1 bit in `reg_opening` Merkle sibling on bridged SPL init!
+    {
+        let orig_reg = h.reg_opening.clone();
+        let last = h.reg_opening.len() - 1;
+        h.reg_opening[last] ^= 0x01;
+        let res_n12 = h.init_program(0, &k, &names, &terms, true);
+        h.reg_opening = orig_reg;
+        assert_eq!(
+            res_n12,
+            Err(Some(1708)),
+            "corrupted bridged regRoot Merkle proof in EscapeProgram MUST be refused (N12)"
+        );
+    }
+
+    // Positive control: honest `init_program` succeeds.
+    h.init_program(0, &k, &names, &terms, true).expect("honest OP_PROGRAM_INIT must succeed");
+
+    let slot0 = 100 + WIND + 1;
+    let leg_slot0 = SLOT + (slot0 - 100);
+    let to = Address::new_from_array([0xF5; 32]);
+    let salt: Dg = [7, 7, 7, 7];
+    let tx = direct_tx(&salt, &k, to.as_array(), MINT_ADDR.as_array(), MINT_DECIMALS, 500_000, 0);
+    let good_stmt = BoundLegStatement {
+        inst: *h.vault.as_array(),
+        account: *bytes(&k),
+        vk: *bytes(&vk),
+        before: *bytes(&cm0),
+        after: *bytes(&cm1),
+        nonce: 0,
+        tx: *bytes(&tx),
+        slot: leg_slot0,
+        pay_sol: 500_000,
+        asset,
+        pay_tok: 0,
+    };
+
+    // 4. Kills N14 (check 1721): receipt with `status = 1` (STAGED, not CHECKED=2) MUST be refused!
+    {
+        let rcpt_n14 = h.put_bound_receipt(&good_stmt);
+        let mut acc = h.svm.get_account(&rcpt_n14).unwrap();
+        acc.data[0..8].copy_from_slice(&1u64.to_le_bytes()); // status = 1 != 2
+        h.svm.set_account(rcpt_n14, acc).unwrap();
+        assert_eq!(
+            h.submit_leg(&h.payer.insecure_clone(), &k, 0, rcpt_n14, &to, slot0, &salt, MODE_DIRECT_EXIT, None),
+            Err(Some(1721)),
+            "unverified receipt (status != CHECKED) MUST be refused (N14)"
+        );
+    }
+
+    // 5. Kills N15 (check 1725): receipt carrying a bogus `key_id` so `pDigest != v3VkHash` MUST be refused!
+    {
+        let fake_key_id = [0x99u8; 32];
+        let rcpt_n15 = Address::new_from_array([0xB5; 32]);
+        let raw = good_stmt.to_verified_receipt(&fake_key_id, &[0x31; 32], &[0x32; 32], h.payer.pubkey().as_array()).to_vec();
+        h.svm.set_account(rcpt_n15, Account { lamports: 10_000_000, data: raw, owner: WIRED_DECIDER, ..Account::default() }).unwrap();
+        assert_eq!(
+            h.submit_leg(&h.payer.insecure_clone(), &k, 0, rcpt_n15, &to, slot0, &salt, MODE_DIRECT_EXIT, None),
+            Err(Some(1725)),
+            "receipt with fake decider/vk digest MUST be refused (N15)"
+        );
+    }
+
+    // 6. Kills N16 (check 1730): cross-vault replay (`stmt.inst != vault`) MUST be refused!
+    {
+        let mut other_vault = *h.vault.as_array();
+        other_vault[0] ^= 0xFF;
+        let rcpt_n16 = h.put_bound_receipt(&BoundLegStatement { inst: other_vault, ..good_stmt });
+        assert_eq!(
+            h.submit_leg(&h.payer.insecure_clone(), &k, 0, rcpt_n16, &to, slot0, &salt, MODE_DIRECT_EXIT, None),
+            Err(Some(1730)),
+            "cross-vault BoundLegStatement.inst replay MUST be refused (N16)"
+        );
+    }
+
+    // 7. Kills N17 (check 1731): wrong program VK (`stmt.vk != psVk`) MUST be refused!
+    {
+        let mut other_vk = *bytes(&vk);
+        other_vk[0] ^= 0xFF;
+        let rcpt_n17 = h.put_bound_receipt(&BoundLegStatement { vk: other_vk, ..good_stmt });
+        assert_eq!(
+            h.submit_leg(&h.payer.insecure_clone(), &k, 0, rcpt_n17, &to, slot0, &salt, MODE_DIRECT_EXIT, None),
+            Err(Some(1731)),
+            "wrong program BoundLegStatement.vk MUST be refused (N17)"
+        );
+    }
+
+    // 8. Kills N18 (check 1734): future/forged clock slot (`stmt.slot != frozenSlot + (l1_slot - since)`) MUST be refused!
+    {
+        let rcpt_n18 = h.put_bound_receipt(&BoundLegStatement { slot: leg_slot0 + 1, ..good_stmt });
+        assert_eq!(
+            h.submit_leg(&h.payer.insecure_clone(), &k, 0, rcpt_n18, &to, slot0, &salt, MODE_DIRECT_EXIT, None),
+            Err(Some(1734)),
+            "forged BoundLegStatement.slot MUST be refused (N18)"
+        );
+    }
+
+    // 9. Positive control: honest `good_stmt` executes and emits receipt cleanly!
+    let rcpt_ok = h.put_bound_receipt(&good_stmt);
+    h.submit_leg(&h.payer.insecure_clone(), &k, 0, rcpt_ok, &to, slot0, &salt, MODE_DIRECT_EXIT, None)
+        .expect("positive control honest leg must succeed");
+}

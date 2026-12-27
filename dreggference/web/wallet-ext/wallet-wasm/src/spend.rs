@@ -339,7 +339,12 @@ impl BucketBatch {
         }
         SYNC.with_borrow_mut(|cached| {
             let mut update = |c: &mut Synced| -> Result<(), String> {
-                if self.from.0 != c.ladder.from() || account.seq.0 < c.seq { return Err("Stale nullifier checkpoint.".into()); }
+                if account.seq.0 < c.seq {
+                    return Err("Rolled-back nullifier checkpoint.".into());
+                }
+                if self.from.0 != c.ladder.from() {
+                    return Err("Epoch cursor mismatch.".into());
+                }
                 c.ladder.absorb(&buckets, &state)?;
                 c.seq = account.seq.0;
                 for h in &mut holdings {
@@ -348,18 +353,22 @@ impl BucketBatch {
                 Ok(())
             };
             if let Some(c) = cached.as_mut().filter(|c| c.anchor == self.anchor && c.address == address) {
+                // Never drop or reset the high-water `c.seq` on a rolled-back certified snapshot.
+                if account.seq.0 < c.seq {
+                    return Err("Rolled-back nullifier checkpoint.".into());
+                }
+                let floor_seq = c.seq;
                 if let Err(err) = update(c) {
-                    // Drop the cached sync so the wallet cannot stay wedged if an earlier server
-                    // shifted an epoch border (the global commitment binds spend order, not epoch
-                    // boundaries). If this batch already starts at `first_epoch`, recover in place;
-                    // otherwise the next `bucketCursor` returns 0 so the caller re-syncs from genesis.
-                    *cached = None;
+                    // Recover from epoch-border shifts only while preserving `floor_seq`.
                     if self.from.0 == self.first.0 {
                         let ladder = Ladder::starting(self.first.0);
-                        let mut fresh = Synced { anchor: self.anchor, address, seq: 0, ladder };
+                        let mut fresh = Synced { anchor: self.anchor, address, seq: floor_seq, ladder };
                         update(&mut fresh)?;
                         *cached = Some(fresh);
                     } else {
+                        // Reset only the ladder cursor so `bucket_cursor` prompts a full re-sync
+                        // from `first_epoch` while still rejecting any replay with `seq < floor_seq`.
+                        c.ladder = Ladder::starting(self.first.0);
                         return Err(err);
                     }
                 }

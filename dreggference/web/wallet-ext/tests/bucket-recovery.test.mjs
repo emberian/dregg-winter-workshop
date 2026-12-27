@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { syncShieldedBuckets, verificationBuckets } from "../src/bucket-history.ts";
+import { isBucketBorderError, replaceBuckets, syncShieldedBuckets, verificationBuckets } from "../src/bucket-history.ts";
 
 function reply(first_epoch, from, epoch, buckets) {
   return {
@@ -230,4 +230,32 @@ test("recovery atomic replace QuotaExceededError leaves original cached history 
   assert.deepEqual(mem.counts(), { rememberCalls: 0, replaceCalls: 1 });
   assert.deepEqual(mem.snapshot(), initialCache);
   assert.deepEqual(await mem.store.resume("p", "0"), { from: "8", memory: 0n, closed: [["nf1", "nf2"]], hasHead: true });
+});
+
+test("replaceBuckets refuses a reply that does not start at first_epoch (kills N54)", async () => {
+  await assert.rejects(
+    replaceBuckets("pool-prefix-guard", reply("7", "8", "8", [["nf2"]])),
+    /must start at the account's first epoch/,
+  );
+});
+
+test("rolled-back nullifier checkpoint is refused and never triggers border-shift cache replacement", async () => {
+  assert.equal(isBucketBorderError(new Error("Rolled-back nullifier checkpoint.")), false);
+  assert.equal(isBucketBorderError(new Error("Epoch cursor mismatch.")), true);
+  const fetched = [];
+  const mem = makeStore(initialCache);
+  await assert.rejects(
+    syncShieldedBuckets({
+      pool: "p",
+      cursor: "0",
+      hasHoldings: true,
+      store: mem.store,
+      fetchBuckets: async from => { fetched.push(from); return reply("7", "8", "8", [["nf2"]]); },
+      verify: () => { throw new Error("Rolled-back nullifier checkpoint."); },
+    }),
+    /Rolled-back/,
+  );
+  assert.deepEqual(fetched, ["8"]);
+  assert.deepEqual(mem.counts(), { rememberCalls: 0, replaceCalls: 0 });
+  assert.deepEqual(mem.snapshot(), initialCache);
 });

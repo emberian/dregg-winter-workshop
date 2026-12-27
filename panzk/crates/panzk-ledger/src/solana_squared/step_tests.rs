@@ -1473,3 +1473,61 @@ fn a_leg_names_who_is_beside_it_and_not_what_they_gain() {
 }
 
 use panzk_orders::solana_squared::step::test_support::{TestKey, TestSignature};
+
+
+/// Kills N31 (`State::apply` `n > net(vault)`), N32 (`State::apply` `fees.checked_sub`),
+/// N33 (`Batch::draw` `MAX_EXITS`), N34 (`Batch::draw` vault underflow), and N35 (`Ledger::replay` tag 21 underflow).
+#[test]
+fn draw_rejects_kernel_overdraw_vault_underflow_max_exits_and_corrupt_replay() {
+    use crate::solana_squared::Refused;
+
+    let mut from = ledger();
+    from.vault = 1_000;
+    from.fees = 500;
+
+    // Positive control: kernel accepts valid draw <= fees <= vault.
+    let s_ok = with_entries(from.inbox, &[], &[], |cfg| kernel_of(&from).apply(cfg, &Sigs, &Action::Draw(200))).unwrap();
+    assert_eq!((s_ok.fees, s_ok.vault), (300, vec![(NATIVE, 800)]));
+
+    // Kills N32: kernel Action::Draw with n > fees (but n <= vault) MUST fail with Refused::Amount!
+    let err_n32 = with_entries(from.inbox, &[], &[], |cfg| kernel_of(&from).apply(cfg, &Sigs, &Action::Draw(501)));
+    assert_eq!(err_n32.unwrap_err(), Refused::Amount, "kernel Action::Draw MUST reject n > fees (N32)");
+
+    // Kills N31: kernel Action::Draw with n <= fees but n > vault MUST fail with Refused::Vault!
+    let mut low_vault = from.clone();
+    low_vault.vault = 100;
+    low_vault.fees = 500;
+    let err_n31 = with_entries(low_vault.inbox, &[], &[], |cfg| kernel_of(&low_vault).apply(cfg, &Sigs, &Action::Draw(200)));
+    assert_eq!(err_n31.unwrap_err(), Refused::Vault, "kernel Action::Draw MUST reject n > vault (N31)");
+
+    // Kills N34: Batch::draw with n <= fees but n > vault MUST return Err!
+    let mut b_low = Batch::new(INST, &low_vault);
+    assert!(b_low.draw(200).is_err(), "Batch::draw MUST reject n > vault even when n <= fees (N34)");
+
+    // Kills N33: Batch::draw exceeding MAX_EXITS MUST return Err!
+    let mut rich = from.clone();
+    rich.fees = (MAX_EXITS as u64) + 10;
+    rich.vault = rich.fees + 10;
+    let mut b_cap = Batch::new(INST, &rich);
+    for _ in 0..MAX_EXITS {
+        b_cap.draw(1).unwrap();
+    }
+    assert!(b_cap.draw(1).is_err(), "Batch::draw MUST reject draw beyond MAX_EXITS (N33)");
+
+    // Kills N35: Ledger::replay tag 21 MUST reject an overdrawn amount (not saturate fees/vault to 0)!
+    let mut b_good = Batch::new(INST, &from);
+    b_good.draw(from.fees).unwrap();
+    let mut bad_pub = b_good.published();
+    // Bump the single tag-21 item's drawn amount by +1 in published batch bytes:
+    // Each published item is (tag: u8, words: [u64; 32]); locate tag 21 with word[0] == from.fees.
+    let needle = [&[21u8][..], &from.fees.to_le_bytes()].concat();
+    let pos = bad_pub
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+        .expect("published batch must contain tag-21 draw item");
+    bad_pub[pos + 1..pos + 9].copy_from_slice(&(from.fees + 1).to_le_bytes());
+    assert!(
+        from.clone().replay(&bad_pub).is_err(),
+        "Ledger::replay tag 21 MUST reject draw > fees/vault instead of saturating (N35)"
+    );
+}
