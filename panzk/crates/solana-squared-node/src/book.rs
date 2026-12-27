@@ -1130,6 +1130,9 @@ pub struct Seats {
     /// batch had asked for it and had none either ([`PublicPart::tickets_without`]; Lean `only_a_silent_seat_is_dropped`). A seat stays out of that slab, and begins the next one of the epoch
     /// when it is back.
     without: BTreeMap<u32, BTreeSet<u32>>,
+    /// The tickets of each slab whose envelope is in a batch, so that its keys were given: no batch has one again. A node that went past the batches in between has them from here, and its own log cannot
+    /// know of them.
+    used: BTreeMap<u32, BTreeSet<u32>>,
     /// The members' one-time keys for the settlements of a custody vault ([`NextKey`]), by the vault's epoch and the member's place. Those of the first epoch are in the manifest.
     steps: BTreeMap<(u64, u32), [u8; 32]>,
     /// Optional explicit fault bound per epoch when committee size or fault tolerance changes (`N_e -> N_{e+1}`).
@@ -1530,6 +1533,11 @@ impl Seats {
         self.slabs.iter().filter(|s| s.1.made).map(one).collect()
     }
 
+    /// Whether an envelope under the ticket `at` is in a batch before.
+    pub fn is_used(&self, at: tickets::Ticket) -> bool {
+        self.used.get(&at.0).is_some_and(|u| u.contains(&at.1))
+    }
+
     /// The seats that the further tickets of `slab` are without.
     pub fn without_of(&self, slab: u32) -> BTreeSet<u32> {
         self.without.get(&slab).cloned().unwrap_or_default()
@@ -1658,7 +1666,7 @@ impl Seats {
     /// Take what batch `seq` brings of the slabs: the members' words, and what its maker says it has given. A word that does not hold is passed over. A slab is made when every member has
     /// registered it. One that as many have as open an envelope is made without the others when its epoch runs or begins with the next batch, [`GRACE`] batches after the last of those words at
     /// the earliest: nobody who is away keeps the others from sealing, and whoever is up has had the time.
-    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, String)])>) {
+    pub(crate) fn take_slabs(&mut self, env: &Env, seq: u64, words: &[String], given: Option<(u32, u32)>, without: Option<((u32, u32, u32), &[(u32, String)])>, used: &[u64]) {
         for w in words.iter().take(2 * MAX_MEMBERS) {
             let Some((b, k)) = hex::decode(w).ok().and_then(|b| SlabKeys::from_bytes(&b).map(|k| (b, k))) else { continue };
             if self.takes_slab(env, seq, &k) {
@@ -1696,6 +1704,9 @@ impl Seats {
         if let Some((w, _)) = without.filter(|(w, by)| self.drops(env, seq, *w, by)) {
             self.without.entry(w.0).or_default().insert(w.2);
         }
+        for (slab, j) in used.iter().map(|n| tickets::place(*n)) {
+            self.used.entry(slab).or_default().insert(j);
+        }
         // Those of the epoch before stay, as the members' keys do.
         let kept = env.shares.epoch_of(seq + 1).saturating_sub(1);
         if self.slabs.values().any(|s| s.epoch < kept) {
@@ -1705,6 +1716,7 @@ impl Seats {
         let stays = |id: &u32| if *id == tickets::SLAB { env.roster.epoch >= kept } else { slabs.contains_key(id) };
         self.given.retain(|id, _| stays(id));
         self.without.retain(|id, _| stays(id));
+        self.used.retain(|id, _| stays(id));
     }
 
     /// How far the makers of batches said they had come in `slab`.
@@ -2185,6 +2197,12 @@ impl DeskState {
             w.u32(seats.len() as u32);
             seats.iter().for_each(|i| w.u32(*i));
         }
+        w.u32(self.seats.used.len() as u32);
+        for (slab, seats) in &self.seats.used {
+            w.u32(*slab);
+            w.u32(seats.len() as u32);
+            seats.iter().for_each(|i| w.u32(*i));
+        }
         w.u32(self.seats.steps.len() as u32);
         for ((epoch, member), key) in &self.seats.steps {
             w.u64(*epoch);
@@ -2317,6 +2335,8 @@ impl DeskState {
             let given = (0..r.u32()?).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;
             let dropped = |r: &mut BinReader<'_>| Some((r.u32()?, (0..r.u32()?.min(MAX_MEMBERS as u32 + 1)).map(|_| r.u32()).collect::<Option<BTreeSet<u32>>>()?));
             let without = (0..r.u32()?).map(|_| dropped(&mut r)).collect::<Option<_>>()?;
+            let tickets = |r: &mut BinReader<'_>| Some((r.u32()?, (0..r.u32()?.min(1 << 20)).map(|_| r.u32()).collect::<Option<BTreeSet<u32>>>()?));
+            let used = (0..r.u32()?).map(|_| tickets(&mut r)).collect::<Option<_>>()?;
             let steps = (0..r.u32()?).map(|_| Some(((r.u64()?, r.u32()?), r.fixed()?))).collect::<Option<_>>()?;
             let slot_windows = if r.0.starts_with(&u32::MAX.to_le_bytes()) {
                 r.u32()?;
@@ -2343,7 +2363,7 @@ impl DeskState {
             } else {
                 (BTreeMap::new(), BTreeMap::new())
             };
-            let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, steps, fault_bounds, stakes };
+            let seats = Seats { slot_windows, keys: Arc::new(keys), held: Arc::new(held), slabs: Arc::new(slabs), made: made_slabs, given, without, used, steps, fault_bounds, stakes };
             let names = Arc::new(Names::from_bytes(&env.inst, r.slice(MOST)?)?);
             let studio = Arc::new(Studio::from_bytes(r.slice(MOST)?)?);
             let leaves = notes.as_ref().map_or(&[][..], |n| &n.2);
@@ -6225,7 +6245,7 @@ fn after(env: &Env, pre: &DeskState, public: &PublicPart, mut state: DeskState, 
     state.seats.give(env, pre.seq, &public.seats);
     state.seats.take(env, pre.seq, &public.keys);
     state.seats.take_steps(env, pre.seq, &public.step_keys);
-    state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without.map(|w| (w, &public.silent_words[..])));
+    state.seats.take_slabs(env, pre.seq, &public.slabs, public.tickets_given, public.tickets_without.map(|w| (w, &public.silent_words[..])), &public.open_tickets);
     state.seats.take_window(public.slot_window.as_ref());
     state.made = if idle.orders.is_empty() {
         script.follows_public(&pre.made, h, flow, Some(public.with_items(&public.items)))

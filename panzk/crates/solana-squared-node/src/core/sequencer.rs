@@ -1822,7 +1822,7 @@ impl Sequencer {
             if e.epoch < epoch && t.slab_of(e.slab_id).is_none_or(|s| s.epoch == e.epoch) {
                 return Err(format!("ticket {} is of epoch {}, which is over: no batch opens it any more. If none did before, seal it to another ticket", e.ticket_j, e.epoch));
             }
-            if !t.names(&e, epoch) || self.opened_tickets.contains(&at) || self.draft.as_ref().is_some_and(|d| d.has_offered_ticket(at)) {
+            if !t.names(&e, epoch) || self.is_used(at) || self.draft.as_ref().is_some_and(|d| d.has_offered_ticket(at)) {
                 return Err("an envelope under a ticket that is not of this network, or that was used".into());
             }
             // The members' keys of a ticket open every envelope under it, so they are given for the one that the ticket's owner signed, and no member reads a batch that has another.
@@ -2040,7 +2040,7 @@ impl Sequencer {
         if let Some(t) = &c.tickets {
             let epoch = c.env.shares.epoch_of(self.head.seq);
             // An envelope is opened in a batch that has every member's key of its ticket with it ([`Self::keys_with`]). One of which a key is not here yet is in no draft ([`Self::lacks_keys`]).
-            let all: BTreeSet<u64> = public.envelopes()?.iter().filter(|e| t.names(e, epoch) && !self.opened_tickets.contains(&ticket_of(e)) && self.has_keys_for(c, e)).map(|e| tickets::number(ticket_of(e))).collect();
+            let all: BTreeSet<u64> = public.envelopes()?.iter().filter(|e| t.names(e, epoch) && !self.is_used(ticket_of(e)) && self.has_keys_for(c, e)).map(|e| tickets::number(ticket_of(e))).collect();
             public.open_tickets = all.into_iter().collect();
         }
         crate::inputs::shut_if_too_large(&mut public);
@@ -2169,6 +2169,11 @@ impl Sequencer {
             self.opened_tickets.extend(tickets);
         }
         Ok(())
+    }
+
+    /// Whether the ticket `at` was opened in a batch: by this node's log, which has it from the batch's lock on, or by the state, which has it also of the batches that this node went past.
+    fn is_used(&self, at: Ticket) -> bool {
+        self.opened_tickets.contains(&at) || self.head.seats.is_used(at)
     }
 
     fn opened_record(seq: u64, tickets: &BTreeSet<Ticket>) -> WalRecord {
@@ -2568,7 +2573,7 @@ impl Sequencer {
         let (t, e) = c.tickets.as_ref().zip(envelope_of(a))?;
         let of = ticket_of(&e);
         let silent = self.silent_openers(c, &e);
-        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.opened_tickets.contains(&of) || self.has_keys_for(c, &e) && silent.is_empty() {
+        if !t.names(&e, c.env.shares.epoch_of(self.head.seq)) || self.is_used(of) || self.has_keys_for(c, &e) && silent.is_empty() {
             self.lacks.remove(&of);
             return None;
         }

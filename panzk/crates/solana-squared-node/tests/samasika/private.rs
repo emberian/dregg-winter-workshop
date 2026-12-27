@@ -573,3 +573,46 @@ fn a_seat_votes_for_no_block_whose_batch_it_has_not_read() {
     s.until("one state", 120_000, Sim::agree);
     assert!((0..12).any(|_| paid(&mut s).iter().any(|b| voted(&s, b))), "it votes for none that it has read");
 }
+
+/// A producer was away for more batches than anybody keeps, and an envelope was opened meanwhile. It begins again at a later state, and is sent that envelope once more: everybody has it, for it is in a
+/// batch. The members have given the ticket's keys and would vote for no batch with it, so it has to be in none.
+#[test]
+fn an_envelope_that_was_opened_while_a_producer_was_away_stops_nothing() {
+    was_away_and_is_sent_a_used_ticket(false);
+}
+
+/// The same where the producers have turns and make a batch when there is something to do.
+#[test]
+fn an_envelope_that_was_opened_while_a_producer_was_away_stops_nothing_on_two_gears() {
+    was_away_and_is_sent_a_used_ticket(true);
+}
+
+fn was_away_and_is_sent_a_used_ticket(two_gear: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { two_gear, ..options(&PUBLIC, 160, 16, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    let gone = PeerId::Producer(1);
+    s.nodes.insert(gone, None);
+    let (ticket, sealed, id) = s.sealed_pay(&user(1), [PeerId::Producer(0), PeerId::Producer(2)]);
+    assert_eq!(s.told(id).unwrap()["opened"], true, "ticket {ticket}");
+    let blocks = |s: &Sim| s.producer(0).chain().unwrap().locked();
+    let from = blocks(&s);
+    while blocks(&s) < from + 75 {
+        let n = blocks(&s);
+        s.l1.deposit(SOL, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 400_000, |s| blocks(s) > n);
+    }
+    s.up(gone);
+    s.until("one chain", 60_000, Sim::agree);
+    assert!(s.producer(1).chain().unwrap().first() > from, "it took each batch, and knows the ticket by its own log");
+    let again = s.act(gone, sealed);
+    let was = blocks(&s);
+    for _ in 0..20 {
+        s.l1.deposit(SOL, &solana_key(&address(&user(3))), None).unwrap();
+        s.run(10_000);
+    }
+    let refused = s.alerts.iter().filter(|a| a.1 == "batch_not_voted").count();
+    assert!(matches!(s.replies.get(&again), Some(Err(e)) if e.contains("was used")), "{:?}", s.replies.get(&again));
+    assert!(blocks(&s) > was + 10 && refused == 0, "nothing is locked any more");
+}

@@ -208,9 +208,9 @@ pub(super) struct Storm<const TWO_GEAR: bool = false> {
     /// The tickets that users asked for, and who seals an envelope as soon as it has one.
     tickets: Vec<(usize, Asked)>,
     seals: Vec<usize>,
-    /// When a quorum of the stake was last up, and how many blocks were locked [`FLIES`] after that.
+    /// When a quorum of the stake was last up, and the most blocks that anybody had seen locked up to [`FLIES`] after that.
     quorate: u64,
-    still: Option<u64>,
+    most: u64,
     /// The batch that is locked and that nobody has opened, and since when, with nothing in the way.
     shut: Option<(u64, u64)>,
     /// Who is behind what L1 has in the calm, and since when.
@@ -327,13 +327,15 @@ impl<const TWO_GEAR: bool> Storm<TWO_GEAR> {
     fn locks_by_a_quorum(&mut self) {
         let stakes = self.kind.stakes();
         let up: u64 = (0..).zip(stakes).filter(|(i, _)| self.s.nodes[&PeerId::Committee(*i)].is_some()).map(|s| *s.1).sum();
+        // Of those that are up now. The one that has the most may be down, or everybody.
+        let locked = self.s.live().filter_map(|n| n.1.chain()).map(|k| k.locked()).max().unwrap_or(0);
         if 3 * up > 2 * stakes.iter().sum::<u64>() {
-            (self.quorate, self.still) = (self.s.now, None);
-        } else if self.s.now > self.quorate + FLIES {
-            let locked = self.s.live().filter_map(|n| n.1.chain()).map(|k| k.locked()).max().unwrap_or(0);
-            let was = *self.still.get_or_insert(locked);
-            assert_eq!(was, locked, "a block was locked while members with {up} of {} were up, and no more for {} ms", stakes.iter().sum::<u64>(), self.s.now - self.quorate);
+            self.quorate = self.s.now;
         }
+        if self.s.now <= self.quorate + FLIES {
+            self.most = self.most.max(locked);
+        }
+        assert!(locked <= self.most, "block {} was locked while members with {up} of {} were up, and no more for {} ms", self.most, stakes.iter().sum::<u64>(), self.s.now - self.quorate);
     }
 
     /// Whoever locks a batch opens it: while a quorum of the stake is up and nothing is in its way, no batch stays locked and shut.
@@ -708,7 +710,7 @@ impl<const TWO_GEAR: bool> World for Storm<TWO_GEAR> {
         }
         let v = s.l1.observe_vault().unwrap();
         let people = of.steps.iter().filter_map(|t| if let Step::Rush(n) = t.1 { Some(n as usize) } else { None }).max().unwrap_or(0).max(PEOPLE);
-        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, still: None, shut: None, behind: BTreeMap::new() }
+        Storm { trades: of.steps.iter().any(|t| matches!(t.1, Step::Order { .. } | Step::Rush(_))), people: (1..=people as u8).map(|i| (Trader::new(i), None)).collect(), wants: vec![], offers: vec![], summed: BTreeMap::new(), read: 0, sender: SlotSender::new(&s.manifest).unwrap(), bonds: v.stakers.iter().map(|x| (x.key, x.bonded)).collect(), signs_two: [&s.doubles, &s.sign_twice].into_iter().flatten().map(address).collect(), s, paid: vec![], blind: vec![], given: BTreeMap::new(), told: Told::new(), receipts: Receipts::default(), kind: of.kind, trouble: 0, over: false, calm: None, gone: BTreeSet::new(), tickets: vec![], seals: vec![], quorate: 0, most: 0, shut: None, behind: BTreeMap::new() }
     }
 
     fn now(&self) -> u64 {
