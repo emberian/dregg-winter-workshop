@@ -46,9 +46,6 @@ pub(crate) fn describe(env: &crate::book::Env, state: &DeskState, key: &Root, pr
         proof["escape"]["shares"]["bounty"] = json!({"lamports": proof["lamports"], "body_hex": hex::encode(b)});
     }
     let Some(markets) = &state.markets else { return };
-    if let Some(e) = env.markets.as_ref().filter(|e| e.clmm == *key) {
-        range_openings(proof, &markets.clmm, &e.clmm_key);
-    }
     if let Some(e) = env.markets.as_ref().filter(|e| e.hall == *key) {
         basket_openings(proof, e, markets);
     }
@@ -134,52 +131,6 @@ pub(super) fn take(by: &Payer, address: Pubkey, to: Pubkey, signer: Option<&Path
     let units = l1.escape_share(&m, &share, &opening, key.as_ref())?;
     println!("{amount} lamports from {which} of {address} went to {to} ({units} units)");
     Ok(())
-}
-
-fn range_openings(proof: &mut Value, pool: &panzk_zkvm::solana_squared::fission_clmm::ranges::Ranged, key: &panzk_zkvm::solana_squared::fission_clmm::ClmmKey) {
-    use panzk_unimodular_clearing::aside::Thing;
-    use panzk_zkvm::solana_squared::fission_clmm::{self, ranges::Range};
-    use dsig_solana_wire::ledger_run::{ZERO, chain_from, compress};
-    let p = &pool.pool;
-    let t = key.terms;
-    let terms = [t.fee.parts, t.fee.cap, t.transfer.parts, t.transfer.cap, key.asset];
-    let program = fission_clmm::book().book_digest();
-    let mut active = Vec::new();
-    for r in &pool.ranges {
-        r.write(&mut active);
-    }
-    let ticks: Vec<_> = p.ticks.iter().map(|t| [t.sqrt_price as u64, (t.sqrt_price >> 64) as u64, t.net as u64, 0]).collect();
-    let growth: Vec<_> = pool.grown.iter().map(|&g| [g as u64, (g >> 64) as u64, 0, 0]).collect();
-    let mut put = |r: &Range, body: Vec<u8>| {
-        let Some([a, b]) = pool.worth(r) else { return };
-        if let Some(amount) = a[0].checked_add(b[0]).filter(|n| *n > 0) {
-            proof["escape"]["shares"][format!("range:{}", r.id)] = json!({"lamports": amount.to_string(), "body_hex": hex::encode(body)});
-        }
-    };
-    let header = |mode, index, count| public_share::range_header(program, terms, mode, pool.ranges.len() as u64, index, pool.next, count);
-    let add = |b: &mut Vec<u8>, w: &[u64]| b.extend(w.iter().flat_map(|x| x.to_le_bytes()));
-    let v = p.reserves;
-    for (i, r) in pool.ranges.iter().enumerate() {
-        let mut body = header(0, i as u64, ticks.len() as u64);
-        body.extend(pool.over.root());
-        add(&mut body, &[v.lamports, v.tokens, v.fees, v.withheld, p.sqrt_price as u64, (p.sqrt_price >> 64) as u64, p.liquidity, p.tick as u64]);
-        add(&mut body, ticks.as_flattened());
-        add(&mut body, growth.as_flattened());
-        body.extend(&active);
-        put(r, body);
-    }
-    let folded = chain_from(ZERO, &active.chunks_exact(32).map(dg).collect::<Vec<_>>());
-    let base = compress(&p.commitment(), &chain_from(ZERO, &growth));
-    for (name, r) in pool.over.iter() {
-        let Some(path) = pool.over.path(name) else { continue };
-        let mut body = header(1, 0, 0);
-        add(&mut body, &folded);
-        add(&mut body, &base);
-        add(&mut body, &ZERO);
-        r.write(&mut body);
-        body.extend(path.iter().rev().flatten());
-        put(r, body);
-    }
 }
 
 fn basket_openings(proof: &mut Value, key: &crate::markets::MarketsEnv, markets: &crate::markets::Markets) {

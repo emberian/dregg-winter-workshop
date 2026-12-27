@@ -63,25 +63,21 @@ test("Cox–de Boor partitions unity at repeated knots, endpoints and outside th
   assert.throws(() => dealerGrid({ ...terms, shape: { curve: { ...curve, knots: ["0","0",String(2n**63n),String(2n**63n)] } } }));
 });
 
-test("market requests retain u64 roots, signed i64 coefficients and distinct tap-out signatures", async () => {
+test("market requests retain u64 roots, and signed i64 coefficients", async () => {
   const log = [], node = new Node("https://localhost"), api = new MarketClient(node);
   node.marketQuote = node.market = async act => { log.push(actionJson(act)); };
-  const a = { owner: repeat(255), publicKey: repeat(2), salt: repeat(3), fee: 5000n };
-  const sig = { account: repeat(4, 64), lp: repeat(5, 64) };
-  const portfolio = { markets: [a.owner, repeat(1)], coef: [[-9007199254740993n], [1n]], prompt: true, salt: a.salt };
+  const market = repeat(255), a = { publicKey: repeat(2), salt: repeat(3), fee: 5000n };
+  const sig = { account: repeat(4, 64) };
+  const portfolio = { markets: [market, repeat(1)], coef: [[-9007199254740993n], [1n]], prompt: true, salt: a.salt };
   await api.margin(portfolio, true);
   assert.match(log[0], /"markets":\[\[18446744073709551615,/);
   assert.match(log[0], /"coef":\[\[-9007199254740993\],\[1\]\]/);
-  await api.dealer(a.owner, { receive: [9007199254740993n], deliver: [0n] });
+  await api.dealer(market, { receive: [9007199254740993n], deliver: [0n] });
   assert.match(log[1], /"venue":"scoring_dealer".*"receive":\[9007199254740993\]/);
-  const tap = { kind: "dark_ladder_tap_out", price: null };
-  assert.throws(() => api.submit(tap, a, { account: sig.account }), /also sign/);
-  assert.doesNotMatch(signingRequest(tap, a), /signature_hex/);
-  await api.submit(tap, a, sig);
-  const t = JSON.parse(log[2]);
-  assert.deepEqual([t.price, t.lp_signature_hex, t.account_signature_hex], [null, sig.lp, sig.account]);
-  await api.submit({ kind: "dealer_trade", market: a.owner, net: -100n, fill: { receive: [2n, 0n], deliver: [0n, 0n] } }, a, sig);
-  const trade = JSON.parse(log[3]);
+  const sell = { kind: "dealer_trade", market, net: -100n, fill: { receive: [2n, 0n], deliver: [0n, 0n] } };
+  assert.doesNotMatch(signingRequest(sell, a), /signature_hex/);
+  await api.submit(sell, a, sig);
+  const trade = JSON.parse(log[2]);
   assert.equal(trade.act, "claims");
   assert.equal(trade.of.do, "dealer_trade");
   assert.equal(trade.of.min_payout, 100);

@@ -967,10 +967,6 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
             venue(&mut b, p.orders, &p.fills, p.ret0, p.fuel_out, &p.proof);
             ranges::write_orders(&mut b, l);
         }
-        Proof::ClmmRange(l) => {
-            b.u8(7);
-            ranges::write_leg(&mut b, l);
-        }
         Proof::FissionedOrderbook(l) => {
             b.u8(1);
             write_lob_key(&mut b, &l.key);
@@ -1086,7 +1082,7 @@ pub fn write_proof(w: &mut BinWriter, p: &Proof) -> bool {
         Proof::Solana(_) | Proof::Signed { .. } | Proof::Program(_) | Proof::Vault(_) | Proof::Instance(_) | Proof::Step(_) | Proof::Floor { .. } | Proof::PqSigned { .. } | Proof::PqStripped { .. }
         | Proof::WalletAuthority(_) | Proof::GuardedWallet(_) | Proof::WalletBook(_) | Proof::House(_) | Proof::PayWord(_) | Proof::Dispatch(_) | Proof::Agent(_) | Proof::Gate(_) | Proof::QwenGate(_) | Proof::FissionedPool(_) | Proof::Filled(_)
         | Proof::Shielded(_) | Proof::HidingShielded(_) | Proof::NoteBox(_) | Proof::ReverseOrder(_) | Proof::Collection(_) | Proof::Child(_) | Proof::ProvedPool(_) | Proof::Ordered(_) | Proof::Lane(_) | Proof::Panel(_) | Proof::Book(_) | Proof::Bounty(_) | Proof::KernelBounty(_) | Proof::KernelFloor(_) | Proof::Mosaic(_) | Proof::Proven(_) | Proof::RootPayment(_) | Proof::RootClearing(_)
-        | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
+        | Proof::ClmmRange(_) | Proof::EvmAccount(_) | Proof::AgileFirst(_) | Proof::Agile(_) | Proof::Stuck(_) => return false,
     }
     w.bytes(&b.finish());
     true
@@ -1138,7 +1134,6 @@ fn read_one(r: &mut BinReader<'_>) -> Option<Proof> {
             };
             Proof::BasketMarket(Box::new(MarketLeg { key, before, action }))
         }
-        7 => Proof::ClmmRange(Box::new(ranges::read_leg(r)?)),
         8 => Proof::ScoringDealer(Box::new(ScoringDealerLeg::from_bytes(r.slice(MOST)?)?)),
         9 => Proof::DarkLadder(Box::new(DarkLadderLeg::from_bytes(r.slice(MOST)?)?)),
         15 => Proof::RootFill(Box::new(panzk_zkvm::solana_squared::blind_combinatorial::funded::RootFill {
@@ -1206,37 +1201,6 @@ pub enum MarketAct {
     Collect { signer_pubkey_hex: String, deposits: Vec<String>, takes: Vec<Take> },
     /// Test money of the house, once an account. The account signs that it takes it.
     Fund { signer_pubkey_hex: String, signature_hex: String },
-    /// Put liquidity between two square-root prices of the concentrated pool, in decimal, for `lamports` and `tokens` of the account `owner_key` at
-    /// most: what the range does not need is owed to it.
-    MintRange {
-        owner_key: Root,
-        signer_pubkey_hex: String,
-        lower: String,
-        upper: String,
-        liquidity: u64,
-        lamports: u64,
-        tokens: u64,
-        nonce: u64,
-        fee: u64,
-        signature_hex: String,
-    },
-    /// Take liquidity out of a range, which its owner signs: what it comes to and the range's fees are owed to it. None of it takes the fees alone.
-    BurnRange { range: u64, liquidity: u64, signature_hex: String },
-    /// Take out what a range is owed, into the account `owner_key`. The range's owner signs that it leaves, and the account that it takes it.
-    CollectRange { owner_key: Root, signer_pubkey_hex: String, range: u64, leave_hex: String, to_hex: String },
-    /// Post `lots` unit LP bins at `price` into the keyless reversible `DarkLadder` vault.
-    DarkLadderPost { owner_key: Root, signer_pubkey_hex: String, price: u64, lots: u64, salt: Root, fee: u64, signature_hex: String },
-    /// Tap out one LP bin at `price` (or exit all bins of `signer_pubkey_hex` when `price` is `None`).
-    DarkLadderTapOut {
-        owner_key: Root,
-        signer_pubkey_hex: String,
-        #[serde(default)]
-        price: Option<u64>,
-        salt: Root,
-        fee: u64,
-        lp_signature_hex: String,
-        account_signature_hex: String,
-    },
     /// Sweep resting `DarkLadder` liquidity reversibly by signed `delta_lots` (`> 0` buy base, `< 0` sell base).
     DarkLadderSweep {
         owner_key: Root,
@@ -1280,15 +1244,11 @@ pub fn touches(env: &Env, a: &MarketAct) -> Vec<Root> {
     match a {
         MarketAct::Order { owner_key, .. }
         | MarketAct::Quote { owner_key, .. }
-        | MarketAct::MintRange { owner_key, .. }
-        | MarketAct::CollectRange { owner_key, .. }
-        | MarketAct::DarkLadderPost { owner_key, .. }
-        | MarketAct::DarkLadderTapOut { owner_key, .. }
         | MarketAct::DarkLadderSweep { owner_key, .. } => vec![*owner_key],
         MarketAct::Claims { of } => claims::touches(of),
         MarketAct::RootBookSettle { orders, .. } => env.markets.iter()
             .flat_map(|e| orders.iter().filter_map(|o| o.accounts(e).ok()).flatten()).collect(),
-        MarketAct::BurnRange { .. } | MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
+        MarketAct::Call {} | MarketAct::Basket { note: Some(_), .. } => vec![],
         MarketAct::Basket { signer_pubkey_hex: s, sell, basket, .. } => {
             let goods = env.markets.as_ref().and_then(|m| m.goods.get(usize::from(basket[0])..=usize::from(basket[1]))).unwrap_or_default();
             let from: Vec<u64> = if *sell { goods.iter().map(|g| g.asset).collect() } else { vec![0] };
@@ -1406,8 +1366,7 @@ impl Work {
         let (e, mut m) = self.venues(env)?;
         let sig = |s: &str| decode_hex_exact::<64>("a signature", s);
         let told = match a {
-            MarketAct::Order { .. } | MarketAct::Quote { .. } => return Err("trades run together".into()),
-            MarketAct::MintRange { .. } | MarketAct::BurnRange { .. } | MarketAct::CollectRange { .. } => self.range(e, &mut m, a)?,
+            MarketAct::Order { .. } | MarketAct::Quote { .. } | MarketAct::DarkLadderSweep { .. } => return Err("trades run together".into()),
             MarketAct::Call {} => {
                 let batch = e.batch(self.slot());
                 m.called = Some(batch);
@@ -1510,119 +1469,6 @@ impl Work {
                 let proofs = vec![Proof::Signed { desc: VkDesc::Signer(e.house), signature }, Proof::Signed { desc: VkDesc::Signer(me), signature: sig(signature_hex)? }];
                 self.run(&Transaction { salt: fund_salt(&g.to), legs: g.legs, ..Transaction::default() }, proofs)?;
                 json!({ "lamports": dec(g.gives[0]), "tokens": dec(g.gives[1]) })
-            }
-            MarketAct::DarkLadderPost { owner_key, signer_pubkey_hex, price, lots, salt, fee, signature_hex } => {
-                if e.has_proved_ladder(self.batch.ledger()) {
-                    return Err("the dark ladder proof covers sweeps only. Posting and tapping out cannot settle here".into());
-                }
-                let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
-                let leg_proof = DarkLadderLeg {
-                    key: e.dark_ladder_key,
-                    before: m.dark_ladder.clone(),
-                    action: DarkLadderMove::PostBin { owner, price: *price, lots: *lots },
-                    signature: None,
-                };
-                let (after, lamports_in, tokens_in, _) = leg_proof.step()?;
-                let l_in = i64::try_from(lamports_in).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-                let t_in = i64::try_from(tokens_in).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-                let owner_lamports = (-l_in).checked_sub(signed(*fee)?).ok_or("an amount")?;
-                let com = narrow(&vk_account(self.batch.ledger(), owner_key)?.commitment).ok_or("a commitment")?;
-                let legs = vec![
-                    leg(*owner_key, com, owner_lamports, (e.asset, -t_in), Auth::Claimed),
-                    leg(e.dark_ladder, short(&vault_commitment(&after)), l_in, (e.asset, t_in), Auth::Claimed),
-                ];
-                let proofs = vec![
-                    Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(signature_hex)? },
-                    Proof::DarkLadder(Box::new(leg_proof)),
-                ];
-                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
-                m.dark_ladder = after;
-                json!({
-                    "postedLots": dec(*lots),
-                    "price": dec(*price),
-                    "quoteDeposited": dec(lamports_in as u64),
-                    "tokensDeposited": dec(tokens_in as u64),
-                    "cursor": m.dark_ladder.cursor,
-                    "totalLots": m.dark_ladder.book.len(),
-                })
-            }
-            MarketAct::DarkLadderTapOut { owner_key, signer_pubkey_hex, price, salt, fee, lp_signature_hex, account_signature_hex } => {
-                if e.has_proved_ladder(self.batch.ledger()) {
-                    return Err("the dark ladder proof covers sweeps only. Posting and tapping out cannot settle here".into());
-                }
-                let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
-                let leg_proof = DarkLadderLeg {
-                    key: e.dark_ladder_key,
-                    before: m.dark_ladder.clone(),
-                    action: DarkLadderMove::TapOut { owner, price: *price },
-                    signature: Some(sig(lp_signature_hex)?),
-                };
-                let (after, lamports_delta, tokens_delta, _) = leg_proof.step()?;
-                let l_d = i64::try_from(lamports_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-                let t_d = i64::try_from(tokens_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-                let owner_lamports = (-l_d).checked_sub(signed(*fee)?).ok_or("an amount")?;
-                let com = narrow(&vk_account(self.batch.ledger(), owner_key)?.commitment).ok_or("a commitment")?;
-                let legs = vec![
-                    leg(e.dark_ladder, short(&vault_commitment(&after)), l_d, (e.asset, t_d), Auth::Claimed),
-                    leg(*owner_key, com, owner_lamports, (e.asset, -t_d), Auth::Claimed),
-                ];
-                let proofs = vec![
-                    Proof::DarkLadder(Box::new(leg_proof)),
-                    Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(account_signature_hex)? },
-                ];
-                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
-                m.dark_ladder = after;
-                json!({
-                    "quoteOut": dec((-lamports_delta) as u64),
-                    "tokensOut": dec((-tokens_delta) as u64),
-                    "cursor": m.dark_ladder.cursor,
-                    "totalLots": m.dark_ladder.book.len(),
-                })
-            }
-            MarketAct::DarkLadderSweep { owner_key, signer_pubkey_hex, delta_lots, max_quote, min_quote, salt, fee, signature_hex } => {
-                if e.has_proved_ladder(self.batch.ledger()) {
-                    return Err("proved dark ladder sweeps require one-time authorization".into());
-                }
-                let owner = decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?;
-                let leg_proof = DarkLadderLeg {
-                    key: e.dark_ladder_key,
-                    before: m.dark_ladder.clone(),
-                    action: DarkLadderMove::Sweep { delta_lots: *delta_lots },
-                    signature: None,
-                };
-                let (after, lamports_delta, tokens_delta, clear_res) = leg_proof.step()?;
-                let clear = clear_res.ok_or("dark ladder sweep produced no result")?;
-                if lamports_delta > 0 && max_quote.is_some_and(|cap| lamports_delta as u64 > cap) {
-                    return Err("dark ladder sweep quote exceeds max_quote".into());
-                }
-                if *delta_lots < 0 && min_quote.is_some_and(|floor| -lamports_delta < i128::from(floor)) {
-                    return Err("dark ladder sweep payout below min_quote".into());
-                }
-                let l_d = i64::try_from(lamports_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-                let t_d = i64::try_from(tokens_delta).ok().filter(|n| n.unsigned_abs() < LIMIT).ok_or("an amount")?;
-                let owner_lamports = (-l_d).checked_sub(signed(*fee)?).ok_or("an amount")?;
-                let com = narrow(&vk_account(self.batch.ledger(), owner_key)?.commitment).ok_or("a commitment")?;
-                let legs = vec![
-                    leg(*owner_key, com, owner_lamports, (e.asset, -t_d), Auth::Claimed),
-                    leg(e.dark_ladder, short(&vault_commitment(&after)), l_d, (e.asset, t_d), Auth::Claimed),
-                ];
-                let proofs = vec![
-                    Proof::Signed { desc: VkDesc::Signer(owner), signature: sig(signature_hex)? },
-                    Proof::DarkLadder(Box::new(leg_proof)),
-                ];
-                self.run(&Transaction { salt: *salt, legs, fee: *fee, ..Transaction::default() }, proofs)?;
-                m.dark_ladder = after;
-                m.dark_ladder_last = Some((self.state.seq, clear));
-                json!({
-                    "cursorBefore": clear.cursor_before,
-                    "cursorAfter": clear.cursor_after,
-                    "netBaseOut": clear.net_base_out.to_string(),
-                    "netQuoteIntoVault": clear.net_quote_into_vault.to_string(),
-                    "boundaryPrice": dec(clear.cert.boundary_price),
-                    "cost": dec(clear.cert.cost),
-                    "discount": dec(clear.cert.discount),
-                    "certValid": clear.cert.verify(&m.dark_ladder.book),
-                })
             }
             MarketAct::RootBookSettle { orders, scale, search_budget, signatures } => {
                 let plan = funded::plan(env, e, self.batch.ledger(), self.slot(), self.state.seq, orders, *scale, *search_budget)?;
@@ -2114,7 +1960,6 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
             "l1Proved": env.proved,
             "address": at(&e.clmm), "reserves": pool(&m.clmm.pool.reserves), "sqrtPrice": m.clmm.pool.sqrt_price.to_string(), "liquidity": dec(m.clmm.pool.liquidity), "tick": m.clmm.pool.tick,
             "ticks": m.clmm.pool.ticks.iter().map(|t| json!({ "sqrtPrice": t.sqrt_price.to_string(), "net": t.net.to_string() })).collect::<Vec<_>>(),
-            "ranges": ranges::view(e, &m.clmm),
         },
         "books": books,
         "ownBookProofMode": if env.proved && e.personal_shape.is_some() { ProofMode::L1Proof } else { ProofMode::CircuitChecked },
@@ -2172,8 +2017,6 @@ pub fn view(env: &Env, state: &crate::book::DeskState) -> Value {
 #[serde(tag = "venue", rename_all = "snake_case")]
 pub enum MarketQuote {
     Clmm { sell: bool, amount: String },
-    /// The most liquidity between two square-root prices that these amounts pay for, while the price is no further than `slack` parts of 10,000 from here.
-    Range { lower: String, upper: String, lamports: String, tokens: String, slack: u32 },
     Book { address: String, sell: bool, amount: String },
     /// Where the book is that an account's first offer opens.
     OwnBook { maker: String },
@@ -2251,9 +2094,6 @@ pub fn quote(env: &Env, state: &crate::book::DeskState, q: &MarketQuote) -> Resu
             let paid = *paid.first().filter(|n| **n != 0).ok_or(unserved)?;
             Ok(json!({ "pays": dec(paid), "proofSteps": steps, "sqrtPrice": after.sqrt_price.to_string(), "crosses": after.tick.abs_diff(m.clmm.pool.tick) }))
         }
-        MarketQuote::Range { .. } if e.proof_shapes.is_some() =>
-            Err("only taker orders can settle under this proof".into()),
-        MarketQuote::Range { lower, upper, lamports, tokens, slack } => ranges::quote(&m.clmm, lower, upper, [lamports, tokens], *slack),
         MarketQuote::OwnBook { maker } => {
             let (at, ..) = own_book(e, &state.ledger, &key_of(&decode_hex_exact("an account", maker)?));
             Ok(json!({ "address": hex::encode(address_of(&at)) }))

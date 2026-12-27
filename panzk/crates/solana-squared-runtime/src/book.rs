@@ -525,8 +525,8 @@ impl Env {
                     _ => Err("a one-time signature and explicit price for a personal listing".into()),
                 }
             }
-            MempoolAction::Market { act: MarketAct::Quote { .. } | MarketAct::MintRange { .. } | MarketAct::BurnRange { .. } | MarketAct::CollectRange { .. } }
-                if self.proved => Err("the batch proof covers takers only. Maker and range changes cannot settle here".into()),
+            MempoolAction::Market { act: MarketAct::Quote { .. } }
+                if self.proved => Err("the batch proof covers takers only. Maker quotes cannot settle here".into()),
             MempoolAction::Market { act: MarketAct::RootBookSettle { .. } }
                 if self.proved && self.world.root_clearing.is_some() => Ok(()),
             MempoolAction::Market { act: MarketAct::DarkLadderSweep { signer_pubkey_hex, .. } }
@@ -534,8 +534,6 @@ impl Env {
                 if !signer_pubkey_hex.is_empty() { return Err(UNSIGNED.into()); }
                 Ok(())
             }
-            MempoolAction::Market { act: MarketAct::DarkLadderPost { .. } | MarketAct::DarkLadderTapOut { .. } }
-                if self.proved => Err("the dark ladder proof covers sweeps only. Posting and tapping out cannot settle here".into()),
             MempoolAction::Market { .. } if self.proved => Err(UNREAD.into()),
             MempoolAction::FissionOrder { signer_pubkey_hex, .. } if self.proved && !signer_pubkey_hex.trim().is_empty() => Err(UNSIGNED.into()),
             _ => Ok(()),

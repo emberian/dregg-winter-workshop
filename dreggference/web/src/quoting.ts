@@ -1281,39 +1281,14 @@ export function quoteClmmSwapLocal(params: {
   return { paysAtoms, crosses, nextSqrtPriceQ64: curSqrt, quoteMs: performance.now() - t0 };
 }
 
-/**
- * What a range of a concentrated pool takes of a deposit, in Q64.64. A range is the pool's own from its lower bound up to, and not at,
- * its upper bound: at `price = lower` it is in range, and all of what it takes is tokens, since no lamports are in it yet.
- */
-export function quoteClmmRangeLocal(
-  sqrtPriceQ64: bigint,
-  lowerSqrtQ64: bigint,
-  upperSqrtQ64: bigint,
-  maxLamports: bigint,
-  maxTokens: bigint,
-  slackParts = 0n,
-): { liquidity: bigint; takesLamports: bigint; takesTokens: bigint; inRange: boolean } {
-  const CAP = (1n << 54n) - 1n;
-  const lo = lowerSqrtQ64, hi = upperSqrtQ64;
-  if (lo <= 1n || hi <= lo || hi >= (1n << 96n) - 1n ||
-      maxLamports < 0n || maxTokens < 0n || maxLamports >= AMOUNT_LIMIT || maxTokens >= AMOUNT_LIMIT) {
-    return { liquidity: 0n, takesLamports: 0n, takesTokens: 0n, inRange: false };
-  }
-  const within = (root: bigint) => root < lo ? lo : root > hi ? hi : root;
-  // A higher price takes more lamports and a lower one more tokens, so the two ends of the slack say it for all between (`ranges::quote`).
-  const move = sqrtPriceQ64 / 10_000n * slackParts;
-  const liquidity = [within(sqrtPriceQ64 - move), within(sqrtPriceQ64 + move)].reduce((least, root) => {
-    const byMoney = root === lo ? CAP : maxLamports * Q64 / (root - lo);
-    const byTokens = root === hi ? CAP : maxTokens * root * hi / ((hi - root) * Q64);
-    return [byMoney, byTokens].reduce((a, b) => a < b ? a : b, least);
-  }, CAP);
-  const at = within(sqrtPriceQ64);
-  return {
-    liquidity,
-    takesLamports: ceilDiv(liquidity * (at - lo), Q64),
-    takesTokens: ceilDiv(liquidity * (hi - at) * Q64, at * hi),
-    inRange: lo <= sqrtPriceQ64 && sqrtPriceQ64 < hi,
-  };
+/** Lamports for a million base units, which is one token, from a pool's square root in Q64.64. */
+export const priceOf = (root: string): bigint => { const r = BigInt(root); return r * r * 1_000_000n >> 128n; };
+/** The square root in Q64.64 of a price in lamports for one token. */
+export function rootOf(price: bigint): bigint {
+  const n = (price << 128n) / 1_000_000n;
+  let x = 1n << BigInt(n.toString(2).length + 1 >> 1);
+  for (let y = (x + n / x) >> 1n; y < x; y = (x + n / x) >> 1n) x = y;
+  return x;
 }
 
 /**

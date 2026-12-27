@@ -148,38 +148,30 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
   let active = true;
   onCleanup(() => { active = false; });
   const [salt, setSalt] = createSignal(fresh());
-  const [sig, setSig] = createSignal(""), [lp, setLp] = createSignal("");
-  const [external, setKey] = createSignal(""), [owner, setOwner] = createSignal("");
+  const [sig, setSig] = createSignal(""), [external, setKey] = createSignal("");
   const key = () => {
     const refund = p.order.kind === "polytope_cover" && p.order.portfolio.destinations?.refund;
     return refund && "account" in refund ? refund.account : external();
   };
-  const ladder = () => p.order.kind.startsWith("dark_ladder_");
-  const tap = () => p.order.kind === "dark_ladder_tap_out";
-  const account = () => ({ publicKey: publicKey(key()), owner: ladder() ? publicKey(owner()) : "", fee: 5000n,
+  const account = () => ({ publicKey: publicKey(key()), fee: 5000n,
     salt: p.order.kind === "polytope_cover" ? p.order.portfolio.salt : salt() });
-  const request = createMemo(() => key() && (!ladder() || owner()) ? attempt(() => signingRequest(p.order, account())) : undefined);
+  const request = createMemo(() => key() ? attempt(() => signingRequest(p.order, account())) : undefined);
   const [reviewed, review] = createSignal("");
   const context = () => JSON.stringify([p.desk.chain.url(), p.desk.chain.state()?.batches, good(request())]);
   const online = () => p.desk.chain.link().is === "up" && !p.desk.chain.status()?.vault?.frozen;
   const send = doing(async () => {
     const order = p.order, from = account(), client = new MarketClient(p.desk.chain.node());
-    const id = reviewed(), approval = { account: sig().trim(), ...(tap() && { lp: lp().trim() }) };
+    const id = reviewed(), approval = { account: sig().trim() };
     if (!id || id !== context()) throw new Error("Review the current request first.");
     if (order.kind === "dealer_trade") {
       const q = await client.dealer(order.market, order.fill);
       if (BigInt(q.netLamportsIntoDealer) !== order.net) throw new Error("The node’s price changed. Review a new quote.");
     }
-    if (order.kind === "dark_ladder_sweep") {
-      const q = await client.ladder(order.delta);
-      if (!q.certValid || !q.current.backed || q.current.address !== p.desk.all.darkLadder?.address ||
-          BigInt(q.netQuoteIntoVault) !== order.net) throw new Error("The ladder changed. Request a new quote.");
-    }
     if (!active || !online() || id !== context() || reviewed() !== id || client.node.url !== p.desk.chain.node().url ||
-        approval.account !== sig().trim() || (tap() && approval.lp !== lp().trim()))
+        approval.account !== sig().trim())
       throw new Error("The account, batch or order changed.");
     await client.submit(order, from, approval);
-    setSalt(fresh()); review(""); setSig(""); setLp(""); p.desk.refresh();
+    setSalt(fresh()); review(""); setSig(""); p.desk.refresh();
     return "The node accepted the action.";
   });
   return <details><summary>Review and submit with an external signer</summary>
@@ -187,18 +179,16 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
     <Show when={p.order.kind !== "polytope_cover"} fallback={<Copy text={key()} what="funding public key" />}>
       <Field name="Signer public key" value={key()} set={setKey} />
     </Show>
-    <Show when={ladder()}><Field name="Owner account address" value={owner()} set={setOwner} /></Show>
     <Show when={bad(request())}>{e => <p role="alert">{e()}</p>}</Show>
     <Show when={good(request())}>{raw => <>
       <Facts of={[["Node", p.desk.chain.url()], ["Action", <Copy text={raw()} what="unsigned market action" />]]} />
       <p class="fine">Use a compatible signer to check the action and sign its ledger leg for the next batch. Signing the JSON text will not authorize a trade.</p>
-      <button type="button" disabled={send.state().is === "busy"} onClick={() => { setSig(""); setLp(""); review(context()); send.clear(); }}>Enter signatures for this request</button>
+      <button type="button" disabled={send.state().is === "busy"} onClick={() => { setSig(""); review(context()); send.clear(); }}>Enter signatures for this request</button>
       <Show when={reviewed() && reviewed() !== context()}><p role="status">The batch or action changed. Review it again.</p></Show>
       <Show when={reviewed() === context()}>
         <Field name="Account signature (hex)" value={sig()} set={setSig} />
-        <Show when={tap()}><Field name="Liquidity owner’s signature (hex)" value={lp()} set={setLp} /></Show>
       </Show>
-      <Go of={send} name="Submit signed action" disabled={!online() || reviewed() !== context() || !sig() || (tap() && !lp())} />
+      <Go of={send} name="Submit signed action" disabled={!online() || reviewed() !== context() || !sig()} />
     </>}</Show>
   </details>;
 }
@@ -512,9 +502,6 @@ export function Sweep(p: { desk: Desk }) {
         <Show when={account()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to trade with it.</p>}>
           <p class="fine">From your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
         </Show>
-        <Show when={!provedNetwork(p.desk)}>
-          <Sign desk={p.desk} order={{ kind: "dark_ladder_sweep", delta: q().delta, net: q().net }} />
-        </Show>
       </>}</Show>
       <Show when={account()}><Go of={trade} name={buy() ? "Buy these lots" : "Sell these lots"} busy="Trading…" disabled={quote()?.id !== id()} /></Show>
     </Show>
@@ -522,27 +509,8 @@ export function Sweep(p: { desk: Desk }) {
 }
 
 export function Ladder(p: { desk: Desk }) {
-  const [mode, setMode] = createSignal<"post" | "one" | "all">("post");
-  const [price, setPrice] = createSignal(""), [lots, setLots] = createSignal("1");
   const ladder = () => p.desk.all.darkLadder;
   const canSweep = () => { const d = ladder(); return !!d && canActOn(p.desk, d.proofMode, d.address, "darkLadder", d.l1Proved); };
-  const canPost = () => !provedNetwork(p.desk) && canSweep();
-  const preview = createMemo(() => attempt(() => {
-    const d = ladder()!;
-    if (mode() === "all") return { order: { kind: "dark_ladder_tap_out" as const, price: null }, note: "Withdraw every lot belonging to the signer." };
-    const at = uint(price());
-    if (!at) throw new Error("Choose a positive price.");
-    if (mode() === "one") {
-      if (!d.bins.some(b => BigInt(b.price) === at)) throw new Error("No bin at this price.");
-      return { order: { kind: "dark_ladder_tap_out" as const, price: at }, note: "Withdraw one of your lots at this price." };
-    }
-    const n = uint(lots(), 4096n);
-    if (!n || n + BigInt(d.totalLots) > 4096n) throw new Error("Choose a quantity that fits the ladder.");
-    const filled = d.bins.filter(b => b.filledLots !== "0").at(-1);
-    const deposit = filled && at < BigInt(filled.price) ? sol(uint(at * n, Q62 - 1n))
-      : count(uint(n * BigInt(d.lotSize), Q62 - 1n)) + " units of asset " + d.asset;
-    return { order: { kind: "dark_ladder_post" as const, price: at, lots: n }, note: "Deposit " + deposit + " at the current cursor." };
-  }));
   const depth = createMemo(() => {
     const d = ladder();
     let end = 0, peak = 1;
@@ -555,17 +523,13 @@ export function Ladder(p: { desk: Desk }) {
     return { bins: bins.reverse(), peak };
   });
   const width = (n: string) => 100 * Number(n) / depth().peak;
-  const pick = (at: string, action: "post" | "one") => {
-    setPrice(at); setMode(action);
-    if (action === "post" && !lots()) setLots("1");
-  };
   return <Panel class="market-desk" title="Shielded Price Ladder" side={<small>DarkLadder</small>}>
     <Show when={ladder()} fallback={<p class="empty">No ladder reported. <a href="#/network/node">Choose another node</a></p>}>{d => <>
       <p class="fine">{settlementLabel(d().proofMode, d().l1Proved)}</p>
       <div class="desk-line"><strong>Clearing cursor {d().cursor} / {d().totalLots}</strong><span>{fmt(d().lotSize)} base units per lot</span></div>
-      <Show when={d().bins.length} fallback={<p class="empty">{canPost() ? "No resting lots. Deposit the first bin below." : "No resting lots."}</p>}>
+      <Show when={d().bins.length} fallback={<p class="empty">No resting lots.</p>}>
         <div class="rungs" role="group" aria-label="Depth in lots">
-          <div class="rung headings"><span>Bid lots</span><span>Price (SOL)</span><span>Ask lots</span><span>{canPost() ? "LP" : ""}</span></div>
+          <div class="rung headings"><span>Bid lots</span><span>Price (SOL)</span><span>Ask lots</span><span /></div>
           <Rows each={depth().bins} by={b => b.price}>{b => {
             const boundary = () => d().cursor === b.end || (d().cursor > b.start && d().cursor < b.end) || (!d().cursor && !b.start);
             const cells = () => <>
@@ -575,34 +539,13 @@ export function Ladder(p: { desk: Desk }) {
               <span class="ask"><svg aria-hidden="true"><rect width={width(b.openLots) + "%"} height="100%" /></svg>{b.openLots}</span>
             </>;
             return <div class="rung" classList={{ boundary: boundary() }}>
-              <Show when={canPost()} fallback={<><div class="pick-rung">{cells()}</div><span /></>}>
-                <button class="pick-rung" type="button" aria-pressed={price() === b.price && mode() === "post"}
-                    aria-label={"Post at " + sol(b.price) + ", " + b.filledLots + " bid lots, " + b.openLots + " ask lots"}
-                    disabled={!d().backed} onClick={() => pick(b.price, "post")}>
-                  {cells()}
-                </button>
-                <button type="button" class="tap" aria-pressed={mode() === "one" && price() === b.price} disabled={!d().backed}
-                  aria-label={"Tap out one lot at " + sol(b.price)} onClick={() => pick(b.price, "one")}>Tap out</button>
-              </Show>
+              <div class="pick-rung">{cells()}</div><span />
             </div>;
           }}</Rows>
         </div>
-        <p class="fine">{canPost() ? "Select a price to post a limit lot. " : ""}Filled lots hold quote for bids. Open lots hold base for asks.</p>
+        <p class="fine">Filled lots hold quote for bids. Open lots hold base for asks.</p>
       </Show>
-      <Show when={canPost()} fallback={<p class="fine" role="status">{canSweep() ? "The L1 batch proof covers sweeps only. Posting and tapping out are not available on this network." : "Trading on this venue requires an L1 proof on this network."}</p>}>
-        <Show when={d().backed} fallback={<p role="alert">Insufficient backing. Actions paused.</p>}>
-          <Choice name="Liquidity action" of={[["post", "Post limit"], ["one", "Tap out one"], ["all", "Exit all"]]} value={mode()} set={setMode} />
-          <div class="pair">
-            <Show when={mode() !== "all"}><Field name="Price per lot" unit="lamports" value={price()} set={setPrice} numeric /></Show>
-            <Show when={mode() === "post"}><Field name="Lots" value={lots()} set={setLots} numeric /></Show>
-          </div>
-          <Show when={price() && bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
-          <Show when={good(preview())}>{s => <><p>{s().note}</p>
-            <Show when={mode() !== "post"}><p class="fine">A withdrawal requires account and LP signatures. Only the owner can withdraw.</p></Show>
-            <Sign desk={p.desk} order={s().order} />
-          </>}</Show>
-        </Show>
-      </Show>
+      <Show when={!canSweep()}><p class="fine" role="status">Trading on this venue requires an L1 proof on this network.</p></Show>
       <details><summary>Vault and last clear</summary>
         <Facts of={[["Vault", <Copy text={base58(d().address)} what="ladder address" />], ["Base asset", d().asset],
           ["Base / quote", d().baseLots + " lots / " + sol(d().quoteLamports)], ["Boundary", sol(d().boundaryPrice)]]} />

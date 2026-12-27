@@ -20,23 +20,16 @@ export type MarginQuote = Pick<PolytopeCover, "posted" | "separableCollateral" |
 type TradeResult = Pick<DealerQuote, "dealer" | "debit" | "fee" | "netLamportsIntoDealer"> & {
   inventory: string[]; potential: string; view: ScoringDealer;
 };
-type Depth = Pick<DarkLadder, "cursor" | "totalLots">;
-type PostResult = Depth & { postedLots: string; price: string; quoteDeposited: string; tokensDeposited: string };
-type TapResult = Depth & { quoteOut: string; tokensOut: string };
 
 export type MarketOrder =
   | { kind: "seed_dealer"; market: string; b: bigint; subsidy: bigint; kappa: bigint; kappaPrime: bigint }
   | { kind: "dealer_trade"; market: string; fill: Fill; net: bigint }
-  | { kind: "polytope_cover"; portfolio: Portfolio; quote: MarginQuote }
-  | { kind: "dark_ladder_post"; price: bigint; lots: bigint }
-  | { kind: "dark_ladder_tap_out"; price: bigint | null }
-  | { kind: "dark_ladder_sweep"; delta: bigint; net: bigint };
+  | { kind: "polytope_cover"; portfolio: Portfolio; quote: MarginQuote };
 
-export type Account = { owner: string; publicKey: string; salt: string; fee: bigint };
-export type Approval = { account: string; lp?: string };
+export type Account = { publicKey: string; salt: string; fee: bigint };
+export type Approval = { account: string };
 type Receipts = {
   seed_dealer: ScoringDealer; dealer_trade: TradeResult; polytope_cover: PolytopeCover;
-  dark_ladder_post: PostResult; dark_ladder_tap_out: TapResult; dark_ladder_sweep: LadderClear;
 };
 
 function bytes(s: string, size?: number) {
@@ -68,7 +61,7 @@ function quantities({ receive, deliver }: Fill) {
   return { receive: receive.map(u), deliver: deliver.map(u) };
 }
 
-// Omit signatures in a signing request. A submitted tap-out requires both signatures.
+// Omit signatures in a signing request.
 function body(order: MarketOrder, a: Account, approval?: Approval) {
   const signer_pubkey_hex = bytes(a.publicKey, 32), fee = u(uint(a.fee, Q62 - 1n)), salt = root(a.salt);
   const signer = { signer_pubkey_hex, ...(approval && { signature_hex: bytes(approval.account, 64) }) };
@@ -96,15 +89,6 @@ function body(order: MarketOrder, a: Account, approval?: Approval) {
       return claims({ ...portfolioBody(order.portfolio), posted: u(q.posted), cert_hex: bytes(q.certHex),
         bands_proof_hex: q.bandsProofHex === null ? null : bytes(q.bandsProofHex), bands_sets: q.bandsSets === null ? null : u(q.bandsSets) });
     }
-    case "dark_ladder_post":
-      return { act: order.kind, owner_key: root(a.owner), ...signer, price: u(order.price), lots: u(order.lots), salt, fee };
-    case "dark_ladder_tap_out":
-      if (approval && !approval.lp) throw new Error("The liquidity owner must also sign the tap-out.");
-      return { act: order.kind, owner_key: root(a.owner), signer_pubkey_hex, price: order.price === null ? null : u(order.price), salt, fee,
-        ...(approval && { account_signature_hex: bytes(approval.account, 64), lp_signature_hex: bytes(approval.lp!, 64) }) };
-    case "dark_ladder_sweep":
-      return { act: order.kind, owner_key: root(a.owner), ...signer, delta_lots: signed(order.delta), salt, fee,
-        max_quote: u(order.net > 0n ? order.net : 0n), min_quote: u(order.net < 0n ? -order.net : 0n) };
   }
 }
 export const signingRequest = (order: MarketOrder, account: Account) => actionJson(body(order, account));

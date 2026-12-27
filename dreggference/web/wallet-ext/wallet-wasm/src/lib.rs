@@ -34,7 +34,6 @@ use frozen_reader::{bump, net};
 pub mod naming;
 pub mod claims;
 pub mod market;
-pub mod ranges;
 pub mod node;
 pub mod notes;
 pub mod outbound;

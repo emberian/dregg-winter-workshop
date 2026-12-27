@@ -14,9 +14,6 @@ use panzk_zkvm::solana_squared::step::claims::stripped;
 
 const SOL: u64 = 1_000_000_000;
 
-#[path = "markets/ranges_tests.rs"]
-mod ranges_tests;
-
 #[path = "markets/agent_tests.rs"]
 mod agent_tests;
 

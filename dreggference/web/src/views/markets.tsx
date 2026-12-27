@@ -4,13 +4,12 @@ import { For, type JSX, Match, Show, Switch, createMemo, createResource, createS
 import { type Chain, checker } from "../chain";
 import { TOKEN, base58, count, decimal, dial, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
-import { matchingHallOrders, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal } from "../quoting";
+import { matchingHallOrders, priceOf, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal, rootOf } from "../quoting";
 import { venueTakesActs } from "../lib/settlement";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
 import { AgentIntentHook, Bar, Choice, TheoremChip, Facts, Field, Go, Lines, Panel, Rows, Sum, Turn, bad, doing, good } from "../ui";
-import { Ranges, priceOf, rootOf } from "./ranges";
 import { ClaimsView } from "./claims";
 import { MarketInstruments } from "./market_instruments";
 import { WayOut } from "./way_out";
@@ -393,12 +392,12 @@ function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean;
   const most = createMemo(() => shown().reduce((a, r) => r.liquidity > a ? r.liquidity : a, 1n));
   return <div class="columns">
     <div class="stack">
-      <Show when={!p.closed}><Panel title="Trade with the pool" note={pool().takersOnly ? "Orders are public and settled by L1 proof. Fixed liquidity (taker-only)." : "Orders and liquidity ranges are public."}>
-        <Show when={now() && BigInt(pool().liquidity)} fallback={<p class="empty">No liquidity at the current price. Add a range to enable trading here.</p>}>
+      <Show when={!p.closed}><Panel title="Trade with the pool" note="Orders are public. The pool’s liquidity is fixed.">
+        <Show when={now() && BigInt(pool().liquidity)} fallback={<p class="empty">No liquidity at the current price.</p>}>
           <Order chain={p.chain} session={p.session} ready={p.ready} all={p.of} book={null} mid={now()} feeParts={p.of.feeParts} />
         </Show>
       </Panel></Show>
-      <Panel title="Liquidity by price" note={<>The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} {pool().takersOnly ? "across fixed liquidity" : `across ${some(pool().ranges.length, "range")}`}. Prices are in SOL per {TOKEN}.</>}>
+      <Panel title="Liquidity by price" note={<>The pool holds {sol(pool().reserves.lamports)} and {token(pool().reserves.tokens)} across fixed liquidity. Prices are in SOL per {TOKEN}.</>}>
         <div class="scroll"><table><thead><tr><th>From</th><th>To</th><th>Relative liquidity</th></tr></thead>
           <tbody><For each={shown()}>{r => <tr data-here={r.here || undefined}>
             <td>{decimal(r.from, 9)}</td><td>{decimal(r.to, 9)}</td>
@@ -407,11 +406,6 @@ function PoolView(p: { chain: Chain; session: Session; of: All; closed: boolean;
         </table></div>
       </Panel>
     </div>
-    <Show when={!p.closed}><Show when={!pool().takersOnly} fallback={<div class="stack"><Panel title="Fixed liquidity"><p class="empty">This proof-settled pool settles taker orders against fixed liquidity and does not accept new ranges.</p></Panel></div>}>
-      <div class="stack">
-        <Ranges at={p.at} chain={p.chain} session={p.session} of={p.of} ready={p.ready} />
-      </div>
-    </Show></Show>
   </div>;
 }
 

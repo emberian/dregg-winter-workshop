@@ -103,17 +103,6 @@ test("A hall clears at the least prices, against orders of its own batch", () =>
   assert.deepEqual([none.fills, none.venueSets], [[0n, 0n], 0n]);
 });
 
-test("A range is still paid for when the price has moved by its slack", () => {
-  const unit = 1n << 64n, most = 1_000_000_000n, plenty = 1n << 61n;
-  // From 1 to 4 at 2, a unit of liquidity takes a lamport. At 2.01 it takes 1.01, and 10^9 / 1.01 is 990,099,009.9.
-  const range = (slack, root = 2n * unit) => q.quoteClmmRangeLocal(root, unit, 4n * unit, most, plenty, slack);
-  assert.equal(range(0n).liquidity, most);
-  assert.deepEqual([range(50n).liquidity, range(50n).takesLamports], [990_099_009n, 990_099_009n]);
-  // Below its lower price a range takes tokens alone, and one atom pays for one unit from 1 to 4 (3/4 of an atom, rounded up).
-  const least = q.quoteClmmRangeLocal(unit, unit, 4n * unit, 0n, 1n);
-  assert.deepEqual([least.liquidity, least.takesLamports, least.takesTokens], [1n, 0n, 1n]);
-});
-
 test("A split gives every unit to a step, and none to a step of nothing", () => {
   // 2.6, 3.7 and 3.7: the two that are left over go to the two that miss the most.
   assert.deepEqual(split(10n, [26, 37, 37]), [2n, 4n, 4n]);

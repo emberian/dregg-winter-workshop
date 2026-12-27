@@ -119,7 +119,7 @@ async function clearingChecks() {
     const leaf = "f86aa120" + hash("ab".repeat(20)) + "b846f8448080a0" + word(20) + "a0" + word(21);
     data["/evm"].accounts.push({ address: word(255), root: hash(leaf), asset: "0", seq: "0", chain: "1", token: "ab".repeat(20),
       reserve: "12".repeat(20), vk: "cd".repeat(50), port: [], unit: "1", law: "weth9", hasLocalVault: true });
-    data["/markets"] = { slot: "1", asset: "1", books: [], clmm: { address: word(13), ranges: [], sqrtPrice: "18446744073709551616" },
+    data["/markets"] = { slot: "1", asset: "1", books: [], clmm: { address: word(13), sqrtPrice: "18446744073709551616" },
       hall: { address: word(14), market: { goods: [] }, waiting: [], ended: [], resolved: [] },
       darkLadder: { address: word(4), asset: "1", lotSize: "10", cursor: 1, totalLots: 2, baseLots: "1", quoteLamports: "80",
         proofMode: "circuit_checked", backed: true, boundaryPrice: "80", lastClear: null, bins: [{ price: "80", filledLots: "1", openLots: "1", totalLots: "2" }] },
@@ -148,7 +148,7 @@ async function clearingChecks() {
       !await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Buy base|Sell base|Quote sweep|Buy these lots|Sell these lots|Submit signed action)$/ }).count() && await fit());
     data["/markets"].darkLadder.proofMode = "l1_proof";
     await page.reload();
-    await page.getByText(/covers sweeps only/).first().waitFor();
+    await button("Quote sweep").waitFor();
     check("proved darkLadder offers sweeps and withholds post/tap-out buttons",
       await button("Quote sweep").isVisible() &&
       !await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Submit signed action)$/ }).count() && await fit());
@@ -158,44 +158,6 @@ async function clearingChecks() {
     await page.getByText("Minimum payout", { exact: true }).waitFor();
     check("proved darkLadder quotes sweeps without Ed25519 external signer",
       !await page.getByRole("button", { name: "Submit signed action", exact: true }).count() && await fit());
-    const prevNetwork = data["/network"], prevStatus = data["/status"];
-    data["/network"] = { ...prevNetwork, settledBy: "committee", l1Proved: false };
-    delete data["/network"].l1Proofs;
-    data["/status"] = { ...prevStatus, settled_by: "committee" };
-    await page.reload();
-    await page.getByLabel(/Price per lot/).waitFor();
-    const sign = async (act, index = 0) => {
-      const panel = page.locator("section.panel").filter({has: page.getByRole("heading", { name: index ? "Sweep lots" : "Shielded Price Ladder" })});
-      const approval = panel.locator("details").filter({ hasText: "Review and submit with an external signer" });
-      if (!await approval.evaluate(d => d.open)) await approval.locator("summary").click();
-      await panel.getByLabel(/Signer public key/).fill(word(2));
-      await panel.getByLabel(/Owner account address/).fill(word(255));
-      await panel.getByText("Enter signatures for this request").click();
-      await panel.getByLabel(/Account signature/).fill("01".repeat(64));
-      if (act === "dark_ladder_tap_out") await panel.getByLabel(/Liquidity owner/).fill("02".repeat(64));
-      const response = page.waitForResponse(r => r.request().method() === "POST"
-        && ["/market", "/node/market"].includes(new URL(r.url()).pathname));
-      await panel.getByText("Submit signed action").click();
-      await response;
-      const result = sent.at(-1);
-      check(act + " uses lossless roots", result.body.act === act && result.raw.includes("18446744073709551615"));
-      return result.body;
-    };
-    await page.getByLabel(/Price per lot/).fill("80");
-    await page.getByLabel("Lots", { exact: true }).fill("1");
-    await sign("dark_ladder_post");
-    await button("Exit all").click();
-    const tap = await sign("dark_ladder_tap_out");
-    check("tap out keeps both signatures", tap.price === null && tap.lp_signature_hex !== tap.account_signature_hex);
-    await button("Sell base").click();
-    await page.getByLabel("Lots to sweep").fill("1");
-    await button("Quote sweep").click();
-    const sweep = await sign("dark_ladder_sweep", 1);
-    check("sell sweep binds the quoted floor", sweep.delta_lots === -1 && sweep.min_quote === 80 && await fit());
-    data["/network"] = prevNetwork;
-    data["/status"] = prevStatus;
-    await page.reload();
-
     await go("apps/kernel", "Kernel bounty");
     await fill({ from: word(255), from_new_commitment: word(11), salt: word(10), auth_hex: "01", bounty: "80" });
     check("kernel fund via direct node", (await dispatch("funding")).body.kind === "kernel_bounty_fund");

@@ -279,12 +279,6 @@ section("6. exponent, range", () => {
   }
   check("fracProductNegQ62 is the chain", true);
 
-  const [lower, upper] = [3n << 64n, 5n << 64n];
-  const at = q.quoteClmmRangeLocal(lower, lower, upper, 10n ** 9n, 10n ** 9n);
-  check("a range at its lower bound", at.inRange && at.takesLamports === 0n && at.takesTokens > 0n);
-  check("a range below, at its upper bound, and inside", !q.quoteClmmRangeLocal(lower - 1n, lower, upper, 10n ** 9n, 10n ** 9n).inRange && !q.quoteClmmRangeLocal(upper, lower, upper, 10n ** 9n, 10n ** 9n).inRange
-    && q.quoteClmmRangeLocal(upper - 1n, lower, upper, 10n ** 9n, 10n ** 9n).inRange && q.quoteClmmRangeLocal(4n << 64n, lower, upper, 10n ** 9n, 10n ** 9n).inRange);
-
   // Exact integer waterfall loan conservation: lender + borrower === collateral for every price including crash and zero.
   const col = 1_000_000_000n, debt = 145_000_000n;
   for (const spot of [0n, 1n, 100_000_000n, 145_000_000n, 180_000_000n, 240_000_000n, 10_000_000_000n]) {
@@ -317,7 +311,6 @@ const timed = [
   ["constant-product swap", () => q.quoteConstantProductLocal(1_250_000_000_000n, 225_000_000_000n, false, 2_500_000_000n), 20000, true],
   ["orderbook, 16 slots", () => q.quoteOrderbookLocal({ slots: book, feePartsBps: 30n, sellTokens: false, giveAtoms: 900_000_000n }), 5000, true],
   ["ladder, 8 bins", i => q.quoteDarkLadderLocal(ladder, 18, (i % 30) - 10), 10000, true],
-  ["range deposit", () => q.quoteClmmRangeLocal(4n << 64n, 3n << 64n, 5n << 64n, 10n ** 9n, 10n ** 9n), 20000, true],
   ["dealer, degree 0 (5 states)", dealer(0), 3000, false],
   ["dealer, degree 1 (5 states)", dealer(1), 3000, false],
   ["dealer, degree 2 (161 states)", dealer(2), 1500, false],

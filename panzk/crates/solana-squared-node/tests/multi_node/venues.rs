@@ -3,13 +3,10 @@
 //! against the certified account opening, separately from the desk's receipt.
 use super::*;
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove, lp_kind};
-use panzk_zkvm::solana_squared::dark_ladder::{
-    DarkLadderLeg, DarkLadderMove, DarkLadderVault, read_ladder_vault, vault_commitment, write_ladder_vault,
-};
 use panzk_zkvm::solana_squared::polytope_margin::settlement::Cover;
 use panzk_zkvm::solana_squared::step::{OwingPort, StepRightsBook, narrow, short};
 use solana_squared_node::claims::{Act, ClaimsConfig, Destinations, Payer, Receipt, Receiver, Shape};
-use solana_squared_node::markets::{MarketAct, Markets, MarketsEnv, holding};
+use solana_squared_node::markets::{MarketAct, MarketsEnv, holding};
 use solana_squared_node::outcomes::{Asks, Reads, Watch};
 
 const FEE: u64 = 5_000;
@@ -120,102 +117,6 @@ fn spline_dealer_quote_and_bearer_inventory_only_with_proved_writes() {
     assert_eq!(n.shown(&home).lamports, was + cost);
     check_right(&n, home, 1, holding(&addr(&house), 0), 100_000);
     assert!(n.get("/claims")["claims"].as_array().unwrap().iter().any(|c| c["dealer"] == r["view"]));
-}
-
-#[test]
-fn ladder_post_sweep_and_signed_tap_only_with_proved_writes() {
-    let n = Net::up(L1ExecutionKind::in_room(step::closed::mosaic::ROOM));
-    n.still();
-    let sk = if takers_only(&n) {
-        let signer = user(94);
-        n.open_account(&signer);
-        signer
-    } else {
-        n.key("house.key")
-    };
-    let owner = addr(&sk);
-    let key = holding(&owner, 0);
-    let cfg = n.m().genesis_markets.as_ref().unwrap();
-    let e = MarketsEnv::of(cfg).unwrap();
-    let home = e.dark_ladder;
-    let ladder_root = |vault: &DarkLadderVault| {
-        if e.ladder_shape.is_some() {
-            panzk_zkvm::solana_squared::venue_circuit::general::ladder_commitment(&e.dark_ladder_key, vault).unwrap()
-        } else {
-            short(&vault_commitment(vault))
-        }
-    };
-    let mut vault = Markets::genesis(&e, cfg).unwrap().dark_ladder;
-    let price = vault.book[0].price - 1;
-    let lot = e.dark_ladder_key.lot_size;
-    let initial = n.shown(&key);
-    for action in [DarkLadderMove::PostBin { owner, price, lots: 2 },
-                   DarkLadderMove::Sweep { delta_lots: 1 },
-                   DarkLadderMove::TapOut { owner, price: Some(price) },
-                   DarkLadderMove::TapOut { owner, price: Some(price) }] {
-        let mut bytes = Vec::new();
-        write_ladder_vault(&mut bytes, &vault);
-        assert_eq!(&bytes[..4], b"DLV2");
-        let mut wire = bytes.as_slice();
-        assert_eq!(read_ladder_vault(&mut wire).unwrap(), vault);
-        assert!(wire.is_empty());
-        let (from, lp) = (n.shown(&key), n.shown(&home));
-        assert_eq!(commitment(&lp), ladder_root(&vault));
-        let leg = DarkLadderLeg { key: e.dark_ladder_key, before: vault, action, signature: None };
-        let (after, cash, tokens, _) = leg.step().unwrap();
-        let (slot, salt) = (n.still().1, n.salt());
-        let tap = matches!(leg.action, DarkLadderMove::TapOut { .. });
-        let tx = tx_of(&salt, &[], if tap { [home, key] } else { [key, home] }.into_iter());
-        let asset = if tokens == 0 { NATIVE } else { e.asset };
-        let moves = Moves { lamports: -cash as i64 - FEE as i64, asset, amount: -tokens as i64 };
-        let msg = n.leg(&tx, &key, &from, &vk_of(&VkDesc::Signer(owner)), &commitment(&from), moves, from.nonce, slot);
-        let sig = signature(&sk, &wide(&msg));
-        let pk = hex::encode(owner);
-        match leg.action {
-            DarkLadderMove::ClearFlow { .. } => unreachable!(),
-            DarkLadderMove::PostBin { .. } => {
-                let post = MarketAct::DarkLadderPost { owner_key: key, signer_pubkey_hex: pk, price, lots: 2,
-                    salt, fee: FEE, signature_hex: sig };
-                if takers_only(&n) {
-                    n.reject(post, "the dark ladder proof covers sweeps only");
-                    return;
-                }
-                let r = n.market(post);
-                assert_eq!(num(&r["tokensDeposited"]), 2 * lot);
-                assert_eq!(after.book[0].owner, owner);
-            }
-            DarkLadderMove::Sweep { .. } => {
-                let q = n.quote(json!({"venue":"dark_ladder","delta_lots":1}));
-                let sweep = |cap| MarketAct::DarkLadderSweep { owner_key: key, signer_pubkey_hex: pk.clone(), delta_lots: 1,
-                    max_quote: Some(cap), min_quote: None, salt, fee: FEE, signature_hex: sig.clone() };
-                n.reject(sweep(price - 1), "dark ladder sweep quote exceeds max_quote");
-                let r = n.market(sweep(price));
-                assert_eq!(num(&r["netQuoteIntoVault"]), price);
-                assert_eq!(r["certValid"], true);
-                for k in ["cursorBefore","cursorAfter","netBaseOut","netQuoteIntoVault","boundaryPrice","cost","discount"] {
-                    assert_eq!(r[k], q[k], "{k}");
-                }
-            }
-            DarkLadderMove::TapOut { .. } => {
-                let m = Moves { lamports: cash as i64, asset, amount: tokens as i64 };
-                let msg = n.leg(&tx, &home, &lp, &vk_of(&VkDesc::DarkLadder(e.dark_ladder_key)),
-                    &ladder_root(&after), m, lp.nonce, slot);
-                let r = n.market(MarketAct::DarkLadderTapOut { owner_key: key, signer_pubkey_hex: pk, price: Some(price),
-                    salt, fee: FEE, lp_signature_hex: signature(&sk, &wide(&msg)), account_signature_hex: sig });
-                assert_eq!([num(&r["quoteOut"]), num(&r["tokensOut"])], if cash < 0 { [price, 0] } else { [0, lot] });
-            }
-        }
-        let (paid, settled) = (n.shown(&key), n.shown(&home));
-        assert_eq!(paid.holds(NATIVE), from.holds(NATIVE) - cash - i128::from(FEE));
-        assert_eq!(paid.holds(e.asset), from.holds(e.asset) - tokens);
-        assert_eq!(settled.holds(NATIVE), lp.holds(NATIVE) + cash);
-        assert_eq!(settled.holds(e.asset), lp.holds(e.asset) + tokens);
-        assert_eq!(commitment(&settled), ladder_root(&after));
-        vault = after;
-    }
-    assert_eq!(n.shown(&key).lamports, initial.lamports - 4 * FEE);
-    assert_eq!(n.shown(&key).holds(e.asset), initial.holds(e.asset));
-    assert_eq!(n.get("/markets")["darkLadder"]["totalLots"], 4);
 }
 
 #[test]

@@ -320,7 +320,7 @@ wallet with the new key and has all three pay into the pinned address, which pay
 
 ### Clearing venues
 
-On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_post`, `dark_ladder_tap_out` or `dark_ladder_sweep`. A positive sweep buys base lots. A negative sweep sells them. A tap-out needs both the liquidity provider and account signatures.
+On a network with markets, `GET /markets` reports aggregate DarkLadder bins and clears, scoring dealers under their claim markets, and polytope margin covers by escrow address. Use `POST /market` with `act` set to `dark_ladder_sweep` and a one-time signature. A positive sweep buys base lots. A negative sweep sells them.
 
 For a [funded RootBook batch](trading.md#the-acts), send `venue` set to `root_book_settle` to `POST /markets/quote`. Review the fills, slot and account changes. Every owner signs the same `message_hex` bytes. Submit the orders and signatures together to `POST /market` with `act` set to `root_book_settle`.
 

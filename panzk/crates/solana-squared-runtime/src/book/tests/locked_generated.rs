@@ -329,25 +329,6 @@ impl Street {
                 let d = q.signed_digest(&inst, &at, vk_account(l, &at).ok()?.nonce);
                 MempoolAction::Market { act: MarketAct::Quote { book, owner_key: at, signer_pubkey_hex: u.hex(), slot: 0, ask, price, qty, fee, until, once: None, signature_hex: u.sign(&d) } }
             }
-            // The dark ladder: more of it, or a sweep through it.
-            12 | 13 => {
-                let (e, u) = (self.member.markets.as_ref()?, user?);
-                let (at, m) = (u.at(0), self.state.markets.as_ref()?);
-                let top = m.dark_ladder.book.last().map_or(1, |b| b.price);
-                let lots = 1 + r.below(3);
-                let word = |key: Root, m: Moves| Some(u.sign(&leg_message(&inst, l, tx_of(&salt, &[], [key, e.dark_ladder].into_iter()), key, &u.pk(), m).ok()?));
-                let act = if kind == 12 {
-                    let moved = lots.checked_mul(e.dark_ladder_key.lot_size)?;
-                    let signature_hex = word(at, Moves { lamports: -(fee as i64), asset: e.asset, amount: -(moved as i64) })?;
-                    MarketAct::DarkLadderPost { owner_key: at, signer_pubkey_hex: u.hex(), price: top + 1 + r.below(3), lots, salt, fee, signature_hex }
-                } else {
-                    let said = quote(&self.member, &self.state, &MarketQuote::DarkLadder { delta_lots: lots as i64 }).ok()?;
-                    let cost: u64 = said["netQuoteIntoVault"].as_str()?.parse().ok()?;
-                    let signature_hex = word(at, Moves { lamports: -((cost + fee) as i64), asset: e.asset, amount: (lots * e.dark_ladder_key.lot_size) as i64 })?;
-                    MarketAct::DarkLadderSweep { owner_key: at, signer_pubkey_hex: u.hex(), delta_lots: lots as i64, max_quote: None, min_quote: None, salt, fee, signature_hex }
-                };
-                MempoolAction::Market { act }
-            }
             // The note that a box has paid for.
             14 => MempoolAction::LandNote {
                 salt: amm::shield_salt(&[self.boxed], 0), memo: [0; 32], fee: BOX_FEE, record: None,

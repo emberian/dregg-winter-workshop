@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! End-to-end node integration tests for keyless `ScoringDealer` (Q62 hull + NURBS),
-//! `DarkLadder` (LP tap-in/tap-out, reversible sweep, and residual FlowCurve clearing),
+//! `DarkLadder` (its view, and residual FlowCurve clearing),
 //! and `PolytopeMarginCert` (+ `bands4.slbc` ZK cover proof).
 
 use super::tests::{Net, User};
@@ -245,19 +245,10 @@ fn keyless_scoring_dealer_trades_and_exposes_hull_nurbs_view_without_operator_ke
     assert_eq!(&published["dealer"], live);
 }
 
-/// `DarkLadder` tap-in (`PostBin`), reversible sweep (`Sweep` + `PrefixOptimalCert`),
-/// LP-signed tap-out (`TapOut` + unsigned/wrong-signer refusal), live `GET /markets` depth view,
-/// and residual FlowCurve ask clearing (`clear_dark_ladder_for_flow_ask`).
+/// The ladder of a new network as `GET /markets` tells it, and what the rest of a flow clearing would trade with it: a purchase takes the first lot, and a sale puts it back.
 #[test]
-fn dark_ladder_post_sweep_tap_out_and_flow_curve_residual_clearing() {
-    let mut n = Net::new();
-    let lot_size = n.e().dark_ladder_key.lot_size;
-    let lp = setup_user(&mut n, 0x61, 20 * SOL, 10 * lot_size);
-    let trader = setup_user(&mut n, 0x62, 20 * SOL, 10 * lot_size);
-    let asset = n.e().asset;
-    let dl_addr = n.e().dark_ladder;
-
-    // 1. Genesis `GET /markets` exposes live `darkLadder` depth with 4 base-backed bins at cursor 0.
+fn dark_ladder_view_and_flow_curve_residual_clearing() {
+    let n = Net::new();
     let mv = view(&n.member, &n.state);
     assert_eq!(mv["darkLadder"]["backed"], json!(true));
     assert_eq!(mv["darkLadder"]["cursor"], json!(0));
@@ -266,155 +257,17 @@ fn dark_ladder_post_sweep_tap_out_and_flow_curve_residual_clearing() {
     assert_eq!(mv["darkLadder"]["quoteLamports"], json!("0"));
     assert_eq!(mv["darkLadder"]["bins"].as_array().unwrap().len(), 4);
 
-    // 2. LP posts 2 base-backed lots at a price above existing bins.
-    let top_price = n.m().dark_ladder.book.last().unwrap().price + 1_000;
-    let post_salt = [0xAA, 1, 0, 0];
-    let post_tx = tx_of(&post_salt, &[], [lp.at(0), dl_addr].into_iter());
-    let post_sig = {
-        let next = n.next();
-        let d = leg_message(
-            &n.member.inst,
-            &next,
-            post_tx,
-            lp.at(0),
-            &lp.pk(),
-            Moves { lamports: -(FEE as i64), asset, amount: -((2 * lot_size) as i64) },
-        )
-        .unwrap();
-        lp.sign(&d)
-    };
-    let posted = n.act(vec![MarketAct::DarkLadderPost {
-        owner_key: lp.at(0),
-        signer_pubkey_hex: lp.hex(),
-        price: top_price,
-        lots: 2,
-        salt: post_salt,
-        fee: FEE,
-        signature_hex: post_sig,
-    }]);
-    assert_eq!(posted[0]["postedLots"], json!("2"));
-    assert_eq!(posted[0]["totalLots"], json!(6));
-    assert_eq!(n.m().dark_ladder.book.len(), 6);
+    let (ladder, lot_size) = (&n.m().dark_ladder, n.e().dark_ladder_key.lot_size);
+    let price = ladder.book[0].price;
+    let buy = Ask { sell: false, amount: price + 123, least: lot_size };
+    let (bought, tokens, surplus, leg, res) = clear_dark_ladder_for_flow_ask(n.e(), ladder, buy).expect("dark ladder clears buy flow ask");
+    assert_eq!((tokens, surplus, bought.cursor), (lot_size, 123, 1));
+    assert!(bought.is_backed() && res.cert.verify(&bought.book) && leg.step().is_ok());
 
-    // 3. Quote and execute a reversible `DarkLadderSweep` of +2 lots (buys 2 base lots).
-    let q = quote(&n.member, &n.state, &MarketQuote::DarkLadder { delta_lots: 2 }).unwrap();
-    assert_eq!(q["certValid"], json!(true));
-    let quote_cost: u64 = q["netQuoteIntoVault"].as_str().unwrap().parse().unwrap();
-    let sweep_salt = [0xAA, 2, 0, 0];
-    let sweep_tx = tx_of(&sweep_salt, &[], [trader.at(0), dl_addr].into_iter());
-    let sweep_sig = {
-        let next = n.next();
-        let d = leg_message(
-            &n.member.inst,
-            &next,
-            sweep_tx,
-            trader.at(0),
-            &trader.pk(),
-            Moves { lamports: -((quote_cost + FEE) as i64), asset, amount: (2 * lot_size) as i64 },
-        )
-        .unwrap();
-        trader.sign(&d)
-    };
-    let swept = n.act(vec![MarketAct::DarkLadderSweep {
-        owner_key: trader.at(0),
-        signer_pubkey_hex: trader.hex(),
-        delta_lots: 2,
-        max_quote: Some(quote_cost),
-        min_quote: None,
-        salt: sweep_salt,
-        fee: FEE,
-        signature_hex: sweep_sig,
-    }]);
-    assert_eq!(swept[0]["cursorAfter"], json!(2));
-    assert_eq!(swept[0]["certValid"], json!(true));
-    assert_eq!(view(&n.member, &n.state)["darkLadder"]["proofMode"], "circuit_checked");
-    assert_eq!(n.m().dark_ladder.cursor, 2);
-    assert_eq!(n.m().dark_ladder.quote_y, quote_cost);
-    assert!(n.m().dark_ladder.is_backed());
-
-    // 4. Residual FlowCurve ask clearing (`clear_dark_ladder_for_flow_ask`): both buy-base and sell-base asks clear cleanly.
-    let buy_ask = Ask { sell: false, amount: n.m().dark_ladder.book[2].price + 123, least: lot_size };
-    let (after_buy, paid_tokens, surplus_fee, buy_leg, buy_res) =
-        clear_dark_ladder_for_flow_ask(n.e(), &n.m().dark_ladder, buy_ask).expect("dark ladder clears buy flow ask");
-    assert_eq!(paid_tokens, lot_size);
-    assert_eq!(surplus_fee, 123);
-    assert_eq!(after_buy.cursor, 3);
-    assert!(after_buy.is_backed() && buy_res.cert.verify(&after_buy.book));
-    assert!(buy_leg.step().is_ok());
-
-    let sell_ask = Ask { sell: true, amount: lot_size, least: 1 };
-    let (after_sell, paid_lamports, sell_fee, sell_leg, sell_res) =
-        clear_dark_ladder_for_flow_ask(n.e(), &n.m().dark_ladder, sell_ask).expect("dark ladder clears sell flow ask");
-    assert!(paid_lamports > 0 && sell_fee == 0 && after_sell.cursor == 1);
-    assert!(after_sell.is_backed() && sell_res.cert.verify(&after_sell.book));
-    assert!(sell_leg.step().is_ok());
-
-    // 5. LP tap-out: wrong LP signature is REFUSED; genuine LP signature succeeds and returns exact base tokens.
-    let tap_salt = [0xAA, 3, 0, 0];
-    let dl_key = n.e().dark_ladder_key;
-    let tap_leg = DarkLadderLeg {
-        key: dl_key,
-        before: n.m().dark_ladder.clone(),
-        action: DarkLadderMove::TapOut { owner: lp.pk(), price: None },
-        signature: None,
-    };
-    let (after_tap, l_d, t_d, _) = tap_leg.step().unwrap();
-    assert_eq!((l_d, t_d), (0, -((2 * lot_size) as i128)), "LP's open top-price lots exit as base tokens");
-    let tap_tx = tx_of(&tap_salt, &[], [dl_addr, lp.at(0)].into_iter());
-    let dl_vk = vk_of(&VkDesc::DarkLadder(dl_key));
-    let dl_nonce = n.state.ledger.get(&dl_addr).unwrap().as_vk().unwrap().nonce;
-    let dl_claim_digest = Claim::Leg {
-        tx: tap_tx,
-        key: dl_addr,
-        commitment: short(&vault_commitment(&after_tap)),
-        moves: Moves { lamports: l_d as i64, asset, amount: t_d as i64 },
-        before: short(&vault_commitment(&n.m().dark_ladder)),
-        vk: dl_vk,
-        nonce: dl_nonce,
-        slot: n.slot(),
-    }
-    .digest(&n.member.inst)
-    .unwrap();
-    let dl_claim_digest = wide(&dl_claim_digest);
-    let acct_sig = {
-        let next = n.next();
-        let d = leg_message(
-            &n.member.inst,
-            &next,
-            tap_tx,
-            lp.at(0),
-            &lp.pk(),
-            Moves { lamports: -(l_d as i64) - FEE as i64, asset, amount: -(t_d as i64) },
-        )
-        .unwrap();
-        lp.sign(&d)
-    };
-    let bad_tap = MarketAct::DarkLadderTapOut {
-        owner_key: lp.at(0),
-        signer_pubkey_hex: lp.hex(),
-        price: None,
-        salt: tap_salt,
-        fee: FEE,
-        lp_signature_hex: trader.sign(&dl_claim_digest),
-        account_signature_hex: acct_sig.clone(),
-    };
-    assert!(n.refused(bad_tap).contains("signature"));
-
-    let good_tap = MarketAct::DarkLadderTapOut {
-        owner_key: lp.at(0),
-        signer_pubkey_hex: lp.hex(),
-        price: None,
-        salt: tap_salt,
-        fee: FEE,
-        lp_signature_hex: lp.sign(&dl_claim_digest),
-        account_signature_hex: acct_sig,
-    };
-    let tapped = n.act(vec![good_tap]);
-    assert_eq!(tapped[0]["tokensOut"], json!((2 * lot_size).to_string()));
-    assert_eq!(tapped[0]["quoteOut"], json!("0"));
-    assert_eq!(n.m().dark_ladder.book.len(), 4);
-    assert!(n.m().dark_ladder.book.iter().all(|l| l.owner != lp.pk()));
-    assert!(n.m().dark_ladder.is_backed());
+    let sell = Ask { sell: true, amount: lot_size, least: 1 };
+    let (sold, lamports, fee, leg, res) = clear_dark_ladder_for_flow_ask(n.e(), &bought, sell).expect("dark ladder clears sell flow ask");
+    assert_eq!((lamports, fee, sold.cursor), (price, 0, 0));
+    assert!(sold.is_backed() && res.cert.verify(&sold.book) && leg.step().is_ok());
 }
 
 /// Cross-market `PolytopeMarginCert` + `bands4.slbc` ZK proof:

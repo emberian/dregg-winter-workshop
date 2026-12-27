@@ -19,7 +19,6 @@ import { Discovery } from "./cash";
 import { TransportBadge, TransportNote } from "./transport";
 import { TradeCash } from "./trade_cash";
 import { Crossing } from "./crossing";
-import { priceOf } from "./ranges";
 import { ByPasskey, Locked } from "./passkey";
 import { Connected, DevnetFirst, FEE, PickWallet, depositFloor, payable, rentAt, solanaBalance, solanaRent, toPayIn } from "./outside";
 import { WayOut } from "./way_out";
@@ -205,14 +204,6 @@ function openPositions(things: readonly Thing[], key: string, here: string | und
     const href = objectHref(t), name = nameOf(t);
     const add = (holding: string, status: string) => rows.push({ href, name, holding, status });
     switch (t.kind) {
-      case "clmm":
-        for (const r of t.of.ranges) if (r.owner === key) {
-          const active = BigInt(r.lower) <= BigInt(t.of.sqrtPrice) && BigInt(t.of.sqrtPrice) < BigInt(r.upper);
-          const range = decimal(priceOf(r.lower), 9) + " to " + decimal(priceOf(r.upper), 9) + " SOL/" + TOKEN;
-          if (r.liquidity !== "0") add(range, active ? "In range" : "Out of range");
-          if (r.due.lamports !== "0" || r.due.tokens !== "0") add(sol(r.due.lamports) + " + " + token(r.due.tokens), "Fees and unused funds");
-        }
-        break;
       case "book":
         for (const s of t.of.slots) if (here && s.maker && t.of.makers[s.maker - 1] === here) {
           if (s.qty !== "0") add((s.ask ? "Sell " : "Buy ") + token(s.qty), sol(s.price) + " per " + TOKEN);

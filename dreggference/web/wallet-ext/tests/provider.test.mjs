@@ -10,7 +10,7 @@ const spend = { spend: h(9), until: null, payout: null, change: { ...record, lea
 const PROOFS = { records: [record, record], nonce: "7", signatures: [h(64)], change: null, proofs: [h(5), h(6)] };
 /** The answers have the fields of `wallet-wasm`: `update::Signed`, `claims`, `market`, `sealed`, `spend::Public`. */
 const ANSWERS = {
-  leg, order: leg, quote: leg, basket: { signatures: [h(64), h(64)] }, gift: leg, rangeMint: leg, rangeBurn: leg, rangeCollect: { signatures: [h(64), h(64)] }, transaction: { signedTransaction: h(80) },
+  leg, order: leg, quote: leg, basket: { signatures: [h(64), h(64)] }, gift: leg, transaction: { signedTransaction: h(80) },
   collect: { signatures: [h(64), h(64)] },
   claimsSplit: PROOFS, claimsMerge: PROOFS, claimsRedeem: PROOFS, claimsPay: PROOFS, claimsOrder: PROOFS, claimsTake: PROOFS,
   sealedBasket: { lane: h(50), order: h(200), deposit: h(32) },

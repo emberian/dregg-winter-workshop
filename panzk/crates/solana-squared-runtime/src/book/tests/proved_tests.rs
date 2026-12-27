@@ -271,7 +271,6 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
         assert_eq!(v["proofMode"], "l1_proof");
         assert_eq!(v["takersOnly"], true);
     }
-    assert!(page["clmm"]["ranges"].as_array().unwrap().is_empty());
     let bounds = [(1u128 << 96) - 1, u128::from(u64::MAX)];
     let actions = vec![s.bounded(0, book, Some(bounds[1])), s.bounded(1, clmm, Some(bounds[0]))];
     let mut wrong = actions[0].clone();
@@ -340,7 +339,7 @@ fn fixed_venue_orders_require_their_own_market_and_both_child_proofs() {
 }
 
 #[test]
-fn fixed_proof_keys_refuse_maker_and_range_rights() {
+fn fixed_proof_keys_refuse_maker_rights() {
     let s = Street::new();
     let e = s.t.member.markets.as_ref().unwrap();
     let mut wrong = s.t.member.markets.clone().unwrap();
@@ -350,17 +349,9 @@ fn fixed_proof_keys_refuse_maker_and_range_rights() {
         assert!(!wrong.has_proved_key(&s.t.state.ledger, &at));
     }
     let owner_key = s.at[0];
-    let acts = [
-        MarketAct::Quote { book: e.book, owner_key, signer_pubkey_hex: String::new(), slot: 0, ask: true,
-            price: 1, qty: 0, fee: FEE, until: 100, once: None, signature_hex: String::new() },
-        MarketAct::MintRange { owner_key, signer_pubkey_hex: String::new(), lower: "1".into(), upper: "2".into(),
-            liquidity: 1, lamports: 1, tokens: 1, nonce: 0, fee: FEE, signature_hex: String::new() },
-        MarketAct::BurnRange { range: 0, liquidity: 1, signature_hex: String::new() },
-        MarketAct::CollectRange { owner_key, signer_pubkey_hex: String::new(), range: 0, leave_hex: String::new(), to_hex: String::new() },
-    ];
-    for act in acts {
-        assert!(s.t.member.trades_here(&MempoolAction::Market { act }).unwrap_err().contains("takers only"));
-    }
+    let quote = MarketAct::Quote { book: e.book, owner_key, signer_pubkey_hex: String::new(), slot: 0, ask: true,
+        price: 1, qty: 0, fee: FEE, until: 100, once: None, signature_hex: String::new() };
+    assert!(s.t.member.trades_here(&MempoolAction::Market { act: quote }).unwrap_err().contains("takers only"));
     let bytes = s.t.state.to_bytes();
     let restored = DeskState::from_bytes(&s.t.member, &bytes).unwrap();
     assert_eq!(restored.proved_pool, s.t.state.proved_pool);
@@ -712,8 +703,8 @@ fn one_time_listing_recovers_each_opening_and_pays_its_maker() {
 
 /// Resting `DarkLadder` liquidity settles reversibly via one-time-signed sweeps
 /// discharged as `Proof::Proven(ProgramCall)` on ClosingBook lane 18, reporting
-/// `l1_proof` on `/markets` and `/state`, refusing legacy post/tap-out/Ed25519
-/// pathways and rejecting omitted, corrupted or claim-mismatched proofs.
+/// `l1_proof` on `/markets` and `/state`, refusing a sweep under an Ed25519
+/// key and rejecting omitted, corrupted or claim-mismatched proofs.
 #[test]
 fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     use panzk_zkvm::solana_squared::dark_ladder::{DarkLadderLeg, DarkLadderMove};
@@ -733,24 +724,14 @@ fn dark_ladder_sweeps_close_under_bound_proof_and_reject_tampering() {
     let q = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::DarkLadder { delta_lots: 2 }).unwrap();
     assert_eq!(q["proofMode"], "l1_proof");
 
-    // Legacy posting, tapping out and Ed25519 sweeps are all refused on a proved ladder.
+    // The holder signs with its one-time key and no other.
     let signer = hex::encode(s.house.verifying_key().to_bytes());
-    let post = MempoolAction::Market { act: MarketAct::DarkLadderPost {
-        owner_key: s.at[1], signer_pubkey_hex: signer.clone(), price: 100, lots: 1,
-        salt: [1; 4], fee: FEE, signature_hex: hex::encode([0; 64]),
-    } };
-    let tap = MempoolAction::Market { act: MarketAct::DarkLadderTapOut {
-        owner_key: s.at[1], signer_pubkey_hex: signer.clone(), price: None,
-        salt: [2; 4], fee: FEE, lp_signature_hex: hex::encode([0; 64]), account_signature_hex: hex::encode([0; 64]),
-    } };
     let ed_sweep = MempoolAction::Market { act: MarketAct::DarkLadderSweep {
         owner_key: s.at[1], signer_pubkey_hex: signer, delta_lots: 1,
         max_quote: None, min_quote: None, salt: [3; 4], fee: FEE, signature_hex: hex::encode([0; 64]),
     } };
-    let refused = s.t.batch(&[], vec![post, tap, ed_sweep], &[]);
-    assert!(refused.results[0].as_ref().unwrap_err().contains("sweeps only"), "{:?}", refused.results);
-    assert!(refused.results[1].as_ref().unwrap_err().contains("sweeps only"), "{:?}", refused.results);
-    assert_eq!(refused.results[2].as_ref().unwrap_err(), UNSIGNED);
+    let refused = s.t.batch(&[], vec![ed_sweep], &[]);
+    assert_eq!(refused.results[0].as_ref().unwrap_err(), UNSIGNED);
     assert!(refused.batch.claims().is_empty());
 
     let sign_sweep = |s: &Street, i: usize, delta_lots: i64, salt: Root| -> MempoolAction {

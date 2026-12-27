@@ -140,7 +140,7 @@ export function standing(t: Thing): string {
     }
     case "proved":
     case "pool": return t.holds && usableReserves(t.holds) ? `${sol(t.holds.lamports)} and ${token(t.holds.tokens)}` : "Reserves unavailable";
-    case "clmm": return t.of.takersOnly ? "Fixed liquidity (taker-only)" : `${some(t.of.ranges.length, "range")} from ${some(new Set(t.of.ranges.map(r => r.owner)).size, "owner")}`;
+    case "clmm": return `${sol(t.of.reserves.lamports)} and ${token(t.of.reserves.tokens)}`;
     case "book": return `${some(t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").length, "offer")} from ${some(t.of.makers.length, "maker")}`;
     case "hall": return `${some(t.of.market.goods.length, "good")}, ${some(t.of.waiting.length, "order")} waiting, batch ${t.of.batch}`;
     case "store": return "Asset " + t.good.asset;
@@ -165,7 +165,6 @@ export type Ref = { address: string; as: string; more?: string };
 /** The accounts that a thing names. */
 export function refs(t: Thing): Ref[] {
   switch (t.kind) {
-    case "clmm": return t.of.ranges.map(r => ({ address: r.owner, as: "Owner of a range", more: "range " + r.id }));
     case "book": return t.of.makers.map(m => ({ address: m, as: "Maker" }));
     case "hall": return [...t.of.waiting.map(o => ({ address: o.owner, as: "Order that waits", more: "batch " + o.batch })), ...t.of.ended.map(o => ({ address: o.owner, as: "Order to take out", more: "batch " + o.batch })),
       ...t.of.resolved.flatMap(r => r.orders.map(o => ({ address: o.owner, as: "Order that was met", more: "batch " + r.batch })))];

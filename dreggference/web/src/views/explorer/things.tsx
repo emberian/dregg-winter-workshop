@@ -8,7 +8,7 @@ import { TOKEN, base58, count, decimal, sol, some, token } from "../../format";
 import { objectHref, venueSettlement, KINDS, type Kind, type Thing, directory, label, nameOf, refs, standing, usableReserves } from "../../objects";
 import { LAWS } from "../../lib/kernel_evm";
 import { Badge, Copy, DepthBar, type Fact, Panel } from "../../ui";
-import { priceOf } from "../ranges";
+import { priceOf } from "../../quoting";
 import { Key, Who } from "./parts";
 
 /** A thing by its name, at its account. */
@@ -64,10 +64,9 @@ function State(p: { chain: Chain; of: Thing }) {
       <ReserveShare chain={p.chain} of={t} holds={t.holds!} />
     </>}</Show>;
     case "clmm": return <>
-      <Readings of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`], ["Ranges", count(t.of.ranges.length)]]} />
+      <Readings of={[["Reserves", both(t.of.reserves)], ["Price", `${decimal(priceOf(t.of.sqrtPrice), 9)} SOL for 1 ${TOKEN}`]]} />
       <ReserveShare chain={p.chain} of={t} holds={t.of.reserves} />
-      <Show when={t.of.ranges.length}><Table head={["Range", "Owner", ["From", "n"], ["To", "n"], ["Worth now", "n"], ["Fees due", "n"]]}
-        rows={t.of.ranges.map(r => [<a href={objectHref(t) + "/range/" + r.id}>{r.id}</a>, <Who of={r.owner} />, decimal(priceOf(r.lower), 9), decimal(priceOf(r.upper), 9), both(r.is), both(r.due)])} /></Show></>;
+    </>;
     case "book": {
       const offers = () => t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").sort((a, b) => Number(b.ask) - Number(a.ask) || Number(BigInt(a.price) - BigInt(b.price)));
       return <>
