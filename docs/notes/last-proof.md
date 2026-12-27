@@ -540,6 +540,124 @@ verifier was 319,320 bytes, used 27,824 bytes of heap and took 1,311.67 s
 to compute its fixed commitment once. That setup time is separate from
 the time to prove a batch.
 
+### Single custody room after sharing claim coordinates
+
+The five-seat, four-signature room at `16edd465a8` includes one fee draw.
+The inner opening folds 6, 4, 3 variables and has 29 queries. These counts
+are for one batch in the full room.
+
+| Rows from `ssq-lastproof-emit` | Before | With sharing |
+| --- | ---: | ---: |
+| Program | 153,685 | 140,742 |
+| Alignment to 64 | 43 | 58 |
+| Hashing | 94,039 | 94,039 |
+| Remaining stream words | 1,722 | 909 |
+| Total | 249,489 | 235,748 |
+| Rows above 131,072 | 118,417 | 104,676 |
+
+The verifier checks many exported claim coordinates against the same
+challenge, zero or one. `exportSources` gives equal coordinates a common
+address before numbering products and sums. The original programs still
+go through `Circuit.check`. The prover checks every occurrence against the
+word at that address. The only new aliases permitted are between
+raw exports beyond the hash rows. The compiler also counts two-factor
+products as possible shared pairs and puts both commutative operand pairs
+of arithmetic rows in address order.
+
+To isolate the effect of factoring, take the keys before `ownRows` and the
+distinct zero checks of the full verifier, opening included. Map each distinct
+input to one graph input, treating stream 1 as drawn. Count reachable
+nonconstant products after the passes in `semvm::graph::shrink`.
+
+| Graph | Original exports | Shared exports |
+| --- | ---: | ---: |
+| Distinct keys | 220,623 | 203,277 |
+| Zero checks | 15,185 | 8,411 |
+| Products before shrinking | 104,871 | 102,493 |
+| After flattening | 104,581 | 102,203 |
+| After interpolation and flattening | 100,440 | 98,062 |
+| After two rounds of factoring and flattening | 91,049 | 88,906 |
+| After pairing | 85,995 | 83,354 |
+
+The paired graph still has 8,666 nonunit weights and 60,231 sums.
+At one product per gate, even counting only the 83,354 products and the
+`27 × 2,100 − 1 = 56,699` transcript rows gives 140,053 rows. This
+excludes all tree paths, leaf hashes, copies, sums, lane columns and
+alignment. The result limits this particular compilation strategy.
+Reaching `k = 17` requires a different calculation or table layout.
+
+Before the fee draw, on the recording at `43cbaafcc`, the same compiler
+change took 247,150 rows to 234,235. The paired graph then had 82,628
+products and the transcript took 56,294 rows. Together they needed 138,922.
+
+The fee-draw room's child transcript takes 18,537 words, of which the programs read
+18,536. In `calls.txt`, 234 calls take no words, 775 take six and
+380 take nine. All 1,389 draw from the result. The permutation run
+uses 485 calls, the Keccak run 391 and the arena link 210, assigning
+a call spanning two phases to the phase that began it. A call absorbs
+at most 16 words. Even ignoring every challenge boundary, the same
+messages would take at least 1,159 calls, saving at most 25,407 rows.
+Moving a draw would change the inner proof's transcript and require
+a corresponding argument for the joint rounds.
+
+Merging paths also has a small ceiling for these trees. With 29 independent
+uniform queries, the expected number of occupied nodes at depth `d` is
+`2^d × (1 − (1 − 2^(-d))^29)`. Sum over depths zero through height minus
+one. At heights 21, 17 and 14 that gives 471.03, 355.04 and 268.08
+internal nodes, against 495, 379 and 292 with the five-level canopy.
+At 26 rows per node this saves about 1,868 rows on average before
+accounting for the merge logic. The maximum number of occupied nodes
+at each depth is `min(29, 2^d)`. These maxima can coincide, so the
+fixed schedule saves no worst-case rows by merging paths.
+
+### What the large plans store and send
+
+The CPU prover keeps the Merkle tree starting one level above the leaves
+of the 54 witness words and three above the leaves of the ten fixed words.
+It reconstructs the bottom subtrees from the code at the drawn points and
+their neighbours. For `k = 18` this releases 4 GiB of witness digests
+and 7 GiB of fixed digests before the next code is made. The space saving
+costs extra evaluations at opening time. The GPU uses the same fixed key.
+
+The installed verifier now holds 8,192 fixed digests (256 KiB), up from
+256 (8 KiB). Each fixed path is five levels shorter. Its top two levels
+are merged, and the prover trees still merge 12 levels in the first round
+and 11 thereafter. Plans `17` and `18` use 21 grinding bits and 54, 36,
+27, 20 and 16 queries. The last two codes have rates 2⁻¹¹ and 2⁻¹⁴.
+`plans_sound` checks the same 128-bit bounds for all rounds. The check
+still pauses after the second round.
+
+Regenerate `solift/last-proof-custody` and use its matching rows, plan,
+verifier and circuit name together. The file format stays `LPROWS04`.
+A vault configured with an earlier name still needs that circuit's files.
+
+### CPU and Vulkan on the pre-draw full room
+
+On `11eb0beb5` with the smaller proof schedule and shared exports, the
+release build of `last-proof-wired` produced byte-identical CPU and
+Vulkan statements and proofs. The input was the fixed-seed full room
+from `lastproof_custody record`, before the fee draw, with 234,235 rows.
+The proof was 191,905 bytes plus 312 statement bytes, or 54 payloads of
+at most 3,600 bytes. These are local prover timings without L1 execution.
+
+| Phase or resource | CPU | Vulkan |
+| --- | ---: | ---: |
+| Fixed key setup | 47.371 s | 57.339 s |
+| Table fill | 1.964 s | 1.808 s |
+| Table commitment | 57.506 s | 3.798 s |
+| Hashing check | 20.459 s | 20.946 s |
+| Opening the first rows | 5.466 s | 5.372 s |
+| Proving including table fill | 137.288 s | 41.822 s |
+| Peak host RSS | 11,383,772 KiB | 6,947,324 KiB |
+
+The Vulkan prover took 40.014 s after fill and peaked at 4,220,325,888
+bytes of device buffers. Its hashing check and the fixed tree's openings
+still run on the CPU. Both runs used six Rayon threads on hbox, with
+one-minute load averages of 35.8 for the CPU run and 40.7 for the GPU
+run. The GPU was an RX 6750 XT using RADV. Each process built its own
+key. The proof's SHA-256 was
+`6f890469e1e2d9858881f3b5613c6413abbfab76e572d23281d8fe0b51cdb7b4`.
+
 ### What an outer proof has to check
 
 The burst-7 custody proof has 312 bytes of statement, 169,489 bytes

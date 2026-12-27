@@ -71,6 +71,7 @@ pub struct Stream {
 /// the bits of the opening's 64 lanes by columns, and words of the trees again that are read alone, each before two zero words: every
 /// word of that last stream is named, the zero ones too.
 pub const STREAMS: usize = 6;
+const EXPORTS: usize = 2;
 const TREES: usize = 3;
 const COLUMNS: usize = 4;
 const ALONE: usize = 5;
@@ -207,13 +208,24 @@ impl Circuit {
         if self.gates.len() > h.base as usize || h.base as u64 + h.rows as u64 > rows {
             return Err(format!("{} gates and {} rows that hash from {} on, in 2^{}", self.gates.len(), h.rows, h.base, self.k));
         }
-        // The words that hash are where the hashing has them, and no two words are in one place. Address 0 is the zero word.
+        // The words that hash are where the hashing has them. Address 0 is the zero word.
         for (s, places) in [0, 1, 3].into_iter().zip(h.places()) {
             if !self.streams[s].at.starts_with(&places) {
                 return Err(format!("the words of stream {s} are not those that its calls take or give"));
             }
         }
-        let mut at: Vec<u32> = self.streams[..ALONE].iter().flat_map(|s| &s.at).copied().filter(|a| *a != 0).collect();
+        // Only raw exports beyond the last hash row may repeat within their own stream.
+        // placed() checks every supplied occurrence against the final word at that address.
+        let mut at: Vec<u32> = self.streams[EXPORTS].at.iter().copied().filter(|&a| a != 0).collect();
+        at.sort_unstable();
+        let raw = 32 * (h.base + h.rows);
+        if at.windows(2).any(|a| a[0] == a[1] && a[0] < raw) {
+            return Err("repeated export inside program or hashing".into());
+        }
+        at.dedup();
+        for s in [0, 1, TREES, COLUMNS] {
+            at.extend(self.streams[s].at.iter().copied().filter(|&a| a != 0));
+        }
         at.sort_unstable();
         if at.windows(2).any(|a| a[0] == a[1]) || at.last().is_some_and(|a| *a as u64 >= 32 * rows) || at.iter().any(|a| *a % 32 >= FIXED as u32) {
             return Err("two words of the streams in one place, or one where none may be".into());
@@ -291,6 +303,9 @@ impl Circuit {
         for (s, stream) in self.streams.iter().enumerate() {
             let given = streams.get(s).map_or(&[][..], |w| w);
             if let Some(i) = stream.at.iter().zip(given).position(|(at, x)| words[*at as usize] != *x) {
+                if s == EXPORTS {
+                    return Err(format!("word {i} of stream {s} disagrees with the shared export"));
+                }
                 return Err(format!("word {i} of stream {s} is not the one that its call gives"));
             }
         }

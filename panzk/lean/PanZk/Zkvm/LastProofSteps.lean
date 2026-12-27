@@ -1327,7 +1327,7 @@ def termLe (a b : Nat × Words) : Bool :=
     (a.2.2.1 == b.2.2.1 && a.2.2.2 ≤ b.2.2.2)))))
 
 /-- The values of one program's operations. -/
-def valuesOf (v : Values) (prog : List (VOp bin192)) : Values × Array OpAt := Id.run do
+def valuesOf (v : Values) (prog : List (VOp bin192)) (src : Array Nat := #[]) : Values × Array OpAt := Id.run do
   let mut v := v
   let mut regs : Array Nat := #[]
   let mut args : Array (Option Nat × List Nat) := #[]
@@ -1335,6 +1335,7 @@ def valuesOf (v : Values) (prog : List (VOp bin192)) : Values × Array OpAt := I
   for op in prog do
     match op with
     | .input s off =>
+      let off := if s == 2 then src.getD off off else off
       let (i, v') := v.id (.input s off); v := v'
       args := args.push (some regs.size, []); regs := regs.push i; out := out.push ⟨i, true, false⟩
     | .const c =>
@@ -1656,7 +1657,9 @@ def pairProducts (ks : Array Key) (live own : Array Bool) (uses : Array Nat) : C
           inner := x :: inner
           continue
       leaves := x :: leaves
-    if inner.isEmpty || leaves.eraseDups.length != leaves.length then continue
+    -- Count existing two-factor definitions too. A reassociation can then
+    -- use a pair even when only one longer product contains it.
+    if leaves.eraseDups.length != leaves.length then continue
     -- Each (1 + x) doubles the number of monomials the checker might see.
     if (leaves.filter fun x => (near ks[x]!).isSome).length > 3 then continue
     for x in inner do inlined := inlined.set! x true
@@ -1667,7 +1670,7 @@ def pairProducts (ks : Array Key) (live own : Array Bool) (uses : Array Nat) : C
   let mut rewritten := Array.replicate n []
   let mut hidden := #[]
   for (i, j) in roots.zipIdx do
-    if lists[j]!.any (· ≥ n) then
+    if !sub[j]!.isEmpty && lists[j]!.any (· ≥ n) then
       rewritten := rewritten.set! i lists[j]!
       hidden := hidden ++ sub[j]!.toArray
   return ⟨pairs, rewritten, hidden⟩
@@ -1678,6 +1681,9 @@ structure Rows where
   at_ : Std.HashMap Gate Nat := {}
 
 def Rows.add (b : Rows) (g : Gate) : Nat × Rows :=
+  -- Addition and multiplication commute, but copy/compare slots have roles.
+  let g := if g.cp || g.cm then g else
+    { g with a0 := min g.a0 g.a1, a1 := max g.a0 g.a1, a2 := min g.a2 g.a3, a3 := max g.a2 g.a3 }
   match b.at_[g]? with
   | some r => (r, b)
   | none => let r := b.rows.size; (r, ⟨b.rows.push g, b.at_.insert g r⟩)
@@ -1977,6 +1983,45 @@ theorem Shown.custody_words (words : Nat) : Shown.custody.covers words = true �
   have := h.2 38 (by decide)
   omega
 
+/-- In the closing step, thousands of claim coordinates are checked against
+the same constant or the same draw. Give such exports one address *before*
+numbering values so products of equal coordinates are shared as well. The
+checks stay in the programs passed to `Circuit.check`. -/
+private def exportSources (progs : List (List (VOp bin192))) (n : Nat) : Array Nat := Id.run do
+  let mut src := Array.range n
+  if n == 0 then return src
+  let mut v : Values := {}
+  v := (v.id (.lin (0, 0, 0) [])).2
+  v := (v.id (.lin wOne [])).2
+  let mut seen : Std.HashMap Nat Nat := {}
+  let mut ties := #[]
+  for p in progs do
+    let (next, ops) := valuesOf v p
+    v := next
+    for (op, atOp) in p.zip ops.toList do
+      let .zero _ := op | continue
+      let (off, ref) ← match v.keys[atOp.value]! with
+        | .input 2 x => pure (x, 0)
+        | .lin (1, 0, 0) [(i, (1, 0, 0))] =>
+          let .input 2 x := v.keys[i]! | continue
+          pure (x, 1)
+        | .lin (0, 0, 0) [(i, (1, 0, 0)), (j, (1, 0, 0))] =>
+          match v.keys[i]!, v.keys[j]! with
+          | .input 2 x, .input 1 _ => pure (x, j)
+          | .input 1 _, .input 2 x => pure (x, i)
+          | _, _ => continue
+        | _ => continue
+      -- The closing step's coordinates have a fourth, padding word.
+      -- Restrict sharing to disjoint triples, each justified by a zero check.
+      if off % 4 != 0 || off + 2 ≥ n then continue
+      seen := seen.insert ref (min off (seen.getD ref off))
+      ties := ties.push (off, ref)
+  -- The least offset may be checked last. Choose it before placing any word.
+  for (off, ref) in ties do
+    let rep := min src[off]! seen[ref]!
+    for j in [0:3] do src := src.set! (off + j) (rep + j)
+  return src
+
 /-- The rows of the programs, of a statement of `words` words at `header` in stream 0 whose words `shown` are the public ones, and of the words the wiring run has again, for streams
 laid out as `L` says with `after` rows after the programs'; and how many words of each stream are read. The words that are read and that `L`
 does not have get rows after those, 25 words a row. `lanes` is the offset in stream 0 of the first of the opening's 64 lanes: each gets a row
@@ -1985,10 +2030,22 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
     (lanes : Option Nat := none) : Circuit × Array Nat := Id.run do
   -- Every word that is read has a place.
   let need := streamWords progs ((List.range words).map (header + ·) ++ wiring.map (·.2) ++ wiring.map (header + ·.1))
+  let src := if (L.getD 2 #[]).isEmpty then exportSources progs (need.getD 2 0) else #[]
   let mut after := after
   let mut all : Layout := #[]
   for s in [0:need.size] do
     let have_ := L.getD s #[]
+    if s == 2 && !src.isEmpty then
+      let mut placed : Array Place := #[]
+      let mut used := 0
+      for (j, i) in src.zipIdx do
+        if j < i then placed := placed.push placed[j]!
+        else
+          placed := placed.push (.after (32 * (after + used / 25) + used % 25))
+          used := used + 1
+      all := all.push placed
+      after := after + (used + 24) / 25
+      continue
     let more := need[s]! - have_.size
     all := all.push (have_ ++ (Array.range more).map fun i => .after (32 * (after + i / 25) + i % 25))
     after := after + (more + 24) / 25
@@ -1999,7 +2056,7 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
   v := (v.id (.lin wOne [])).2
   let mut ops : Array (Array OpAt) := #[]
   for p in progs do
-    let (v', o) := valuesOf v p
+    let (v', o) := valuesOf v p src
     v := v'
     ops := ops.push o
   let keys := v.keys
@@ -2201,6 +2258,34 @@ private def exampleCircuit : Circuit :=
        .mul 3 0, .mul 6 1, .mul 5 7, .zero 8, .zero 3]
     let C := (compile [p] 0 0 [] [] #[] 0).1
     C.inOrder && (C.hints.flatten.countP (fun h => !h.expand.isEmpty) == 2) && C.check [p]
+
+-- Three coordinates tied to the same challenge, a fourth tied to a different
+-- challenge. Changing one address after compilation must fail the check.
+#guard
+    let coord := fun x y => ([.input 2 x, .input 1 y, .lin 0 [(0, 1), (1, 1)], .zero 2] : List (VOp bin192))
+    let ps := [coord 12 0, coord 4 0, coord 0 0, coord 8 3]
+    let C := (compile ps 0 0 [] [] #[] 0).1
+    let changed := { C with words := C.words.modify 2 fun ws => ws.set! 4 (C.wordAddr 2 8) }
+    C.inOrder && C.check ps && C.wordAddr 2 12 == C.wordAddr 2 0 &&
+      C.wordAddr 2 0 == C.wordAddr 2 4 && C.wordAddr 2 4 != C.wordAddr 2 8 &&
+      changed.check ps == false
+
+-- A product used by itself should also be available to a single longer
+-- chain. Here (ac)b reuses ab, with no row for ac.
+#guard
+    let p : List (VOp bin192) :=
+      [.input 0 0, .input 0 3, .input 0 6, .mul 0 1, .mul 0 2, .mul 4 1,
+       .mul 3 3, .mul 5 5, .zero 6, .zero 7]
+    let C := (compile [p] 0 0 [] [] #[] 0).1
+    C.inOrder && C.check [p] && C.rows.size == 36
+
+#guard
+    let g : Gate := ⟨0, 32, 64, 96, 128, true, false, false⟩
+    let rev := { g with a0 := g.a1, a1 := g.a0, a2 := g.a3, a3 := g.a2 }
+    let size := fun cp cm =>
+      let (_, b) := Rows.add { rows := #[] } { g with cp, cm }
+      (b.add { rev with cp, cm }).2.rows.size
+    size false false == 1 && size true false == 2 && size false true == 2
 
 #assert_std_axioms Circuit.agrees_val Circuit.addScaled_val Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words compile
 
