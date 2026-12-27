@@ -188,6 +188,27 @@ theorem bounce_region (hs : IsComp H Q sponge) :
 theorem arrive_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) arriveSrc := arrive_paid hs none
 
+/-- Both `putM` openings in `tokensProg` are checked even on a miss. The
+negated credit bit then certifies the reason for returning the tokens. -/
+theorem noRoom_of_refund_guard {acc reg k e y x m fl cm pt r r' : Dg} {a n : Word}
+    {known there : Bool}
+    (entry : ChainIn H Q Dg.zero [l1Key a, y])
+    (registry : Put H Q (slotOf (l1Key a)) (if known then chain H [l1Key a, y] else Dg.zero)
+      (chain H [l1Key a, y]) reg r)
+    (record : ChainIn H Q Dg.zero [k, x, m, fl, cm, pt])
+    (account : Put H Q (slotOf k) (if there then chain H [k, x, m, fl, cm, pt] else Dg.zero)
+      (chain H [k, x, m, fl, cm, pt]) acc r')
+    (rejected : (decide (y = e) && known && there &&
+      (decide (m.a = tagPlain) || decide (m.a = tagFloor)) && roomW pt a n) = false) :
+    NoRoom H Q acc reg k e a n := by
+  refine ⟨y, x, m, fl, cm, pt, r, r', known, there, entry, registry, record, account, ?_⟩
+  rintro ⟨same, registered, present, tag, fits⟩
+  have accepted : (decide (y = e) && known && there &&
+      (decide (m.a = tagPlain) || decide (m.a = tagFloor)) && roomW pt a n) = true := by
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+    exact ⟨⟨⟨⟨same, registered⟩, present⟩, tag⟩, fits⟩
+  exact Bool.false_ne_true (rejected.symm.trans accepted)
+
 set_option maxHeartbeats 1000000 in
 theorem tokens_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
     PaysRow H Q sponge budget tokensSrc := by
@@ -264,12 +285,8 @@ theorem tokens_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
   rw [h40, h39, h38, h37, h36, h35, h34, h33, h32, h31, h30, h28, h24, h23, SemVmRefine.maskOf_and, SemVmRefine.maskOf_and, SemBookWP.maskOf_or_maskOf, SemVmRefine.maskOf_and,
     SemVmRefine.maskOf_and, maskOf_not_eq, maskOf_getLsbD_zero, Bool.not_eq_true'] at h41
   refine next.next' (.tokens (cw.cx V) (k.v V) (back.v V) (mint.v V) (V n.1.id) (V n.2.id) h11 h12 h3 h43 h42.2 h15
-    ⟨y.v V, x.v V, m.v V, fl.v V, cm.v V, pt.v V, r.v V, r'.v V, (V was.2.id).getLsbD 0, (V was.1.id).getLsbD 0, h20.2, h29, h25.2, h27, fun q => ?_⟩) ?_ ?_
-    ⟨trivial, h47, h48.2⟩
-  · obtain ⟨q₁, q₂, q₃, q₄, q₅⟩ := q
-    have q₄ : V m.a.id = tagPlain ∨ V m.a.id = tagFloor := q₄
-    rw [decide_eq_true q₁, q₂, q₃, q₅] at h41
-    rcases q₄ with q₄ | q₄ <;> rw [q₄] at h41 <;> exact absurd h41 (by decide)
+    (noRoom_of_refund_guard (known := (V was.2.id).getLsbD 0) (there := (V was.1.id).getLsbD 0)
+      h20.2 h29 h25.2 h27 h41)) ?_ ?_ ⟨trivial, h47, h48.2⟩
   · simp only [CW.cx, h44]
   · simp only [CW.ac, h45, h46, h48.1]; rfl
 
@@ -401,6 +418,6 @@ theorem send_paid (hs : IsComp H Q sponge) (budget : Option Nat) :
 theorem send_region (hs : IsComp H Q sponge) :
     RegionSatisfiesContract solanaSquaredStepBook sponge (stepContracts H Q) sendSrc := send_paid hs none
 
-#assert_std_axioms bring_region send_region credit_region call_region bounce_region arrive_region tokens_paid tokens_region
+#assert_std_axioms bring_region send_region credit_region call_region bounce_region arrive_region noRoom_of_refund_guard tokens_paid tokens_region
 
 end PanZk.Zkvm.SolanaSquared.Book
