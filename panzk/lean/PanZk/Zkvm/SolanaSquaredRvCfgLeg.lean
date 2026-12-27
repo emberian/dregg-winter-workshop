@@ -79,6 +79,45 @@ def compH (a b : Dg) : Dg :=
   let out := keccakP12 st
   ⟨out 0, out 1, out 2, out 3⟩
 
+/-- The limbs after `n` rounds, each round's computed once. `keccakRounds` is a tower of functions: a limb of one round asks for 33 of the round before, and nobody lives to see `33 ^ 12`. -/
+private def roundTable (s : Nat → Word) : Nat → Array Word
+  | 0 => Array.ofFn fun i : Fin 25 => s i
+  | n + 1 =>
+    let t := roundTable s n
+    Array.ofFn fun i : Fin 25 => keccakRoundBV (rc12 n) (fun j => t.getD j 0#64) i
+
+private theorem roundTable_eq (s : Nat → Word) (n : Nat) {i : Nat} (hi : i < 25) :
+    (roundTable s n).getD i 0#64 = keccakRounds n s i := by
+  induction n generalizing i with
+  | zero => simp [roundTable, keccakRounds, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hi]
+  | succ n ih =>
+    rw [keccakRounds_succ]
+    simp only [roundTable, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hi, ↓reduceDIte, Option.getD_some]
+    exact keccakRoundBV_congr _ (fun j hj => by rw [← Array.getD_eq_getD_getElem?]; exact ih hj) i
+
+def compHTable (a b : Dg) : Dg :=
+  let st : Nat → BitVec 64 := fun i =>
+    match i with
+    | 0 => a.a | 1 => a.b | 2 => a.c | 3 => a.d
+    | 4 => b.a | 5 => b.b | 6 => b.c | 7 => b.d
+    | 8 => 0x1F#64
+    | 16 => (1#64 <<< 63)
+    | _ => 0#64
+  let out := roundTable st 12
+  ⟨out.getD 0 0#64, out.getD 1 0#64, out.getD 2 0#64, out.getD 3 0#64⟩
+
+/-- What the emitter runs for `compH`. -/
+@[csimp] theorem compH_eq_table : compH = compHTable := by
+  funext a b
+  simp only [compH, compHTable, keccakP12, roundTable_eq _ 12 (show 0 < 25 by decide), roundTable_eq _ 12 (show 1 < 25 by decide),
+    roundTable_eq _ 12 (show 2 < 25 by decide), roundTable_eq _ 12 (show 3 < 25 by decide)]
+
+#assert_std_axioms compH_eq_table
+
+-- TurboSHAKE128 with domain byte `0x1F` of the words 1 to 8, computed apart.
+#guard compH ⟨1#64, 2#64, 3#64, 4#64⟩ ⟨5#64, 6#64, 7#64, 8#64⟩ ==
+  ⟨0x595df5b4c276cbf2#64, 0x1fc80b999013bcc4#64, 0x2132f13083d2ac5a#64, 0x2967b1f418dee993#64⟩
+
 def log2Ceil (n : Nat) : Nat :=
   let rec go (fuel p k : Nat) : Nat :=
     match fuel with
