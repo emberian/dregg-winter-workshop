@@ -2918,6 +2918,17 @@ def away_loop(who):
                     away(f"rm -rf {AWAY_AT}/run/{j['own']}")
 
 
+def crowded(beside, heavy, load=None, cpus=None, begun=None):
+    """On the servers that the pool, the desk and this loop share: nothing is begun beside what runs while the load is over 0.85 of the threads
+    (30 to 45 on 48 is what these machines are to stand at), and heavy gates begin twenty seconds apart, for the load shows a new one late.
+    With nothing of ours running one gate begins at any load."""
+    if not (BOX or LIGHT_BOX) or not beside:
+        return False
+    load, cpus = os.getloadavg()[0] if load is None else load, cpus or os.cpu_count()
+    last = max((x[0] for x in (BEGUN if begun is None else begun)), default=0)
+    return load > 0.85 * cpus or heavy and time.time() - last < 20
+
+
 def slow_loop(who, heavy):
     """Runs queued gates: those of class heavy, or the others. Each worker has one at a time; what the workers of a machine run beside
     each other fits its memory (MEMORY). A line of the file loop/first is a part of the rows that go before the rest."""
@@ -2945,6 +2956,10 @@ def slow_loop(who, heavy):
             # for that, and beside another gate the room of an emission too while one runs. What the gates begun in the last minutes will
             # take is not taken yet.
             beside, avail = len(RUNNING - AWAY_OWN.keys()), 999 if FORGE else available_gb()
+            if crowded(beside, heavy):
+                doing(who, f"waiting: load {os.getloadavg()[0]:.0f} ({len(q)} in the queue)")
+                time.sleep(15)
+                continue
             spare = 12 + (EMIT_GB if beside and EMITTING.is_set() else 0) + (EMIT_GB if BUILDING.is_set() else 0) + sum(gb for at, gb, one in BEGUN if time.time() - at < 300 and one in RUNNING)
 
             def own(k):

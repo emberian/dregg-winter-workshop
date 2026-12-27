@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -477,6 +478,28 @@ class TestMutantsVerdict(unittest.TestCase):
                 v_mac, _ = I.render(states, mutants=info)
             self.assertNotIn("Mutants (", v_box)
             self.assertIn("Mutants (123456789", v_mac)
+
+class Crowded(unittest.TestCase):
+    """A shared server takes nothing new over 0.85 of its threads, and always runs one thing."""
+    def test_gates(self):
+        now = time.time()
+        with patch.object(I, "BOX", True):
+            self.assertTrue(I.crowded(1, True, load=42, cpus=48, begun=[]))
+            self.assertFalse(I.crowded(1, True, load=40, cpus=48, begun=[(now - 30, 1, "")]))
+            self.assertTrue(I.crowded(1, True, load=10, cpus=48, begun=[(now - 5, 1, "")]))
+            self.assertFalse(I.crowded(1, False, load=10, cpus=48, begun=[(now - 5, 1, "")]))
+            self.assertFalse(I.crowded(0, True, load=200, cpus=48, begun=[]))
+        with patch.object(I, "BOX", False), patch.object(I, "LIGHT_BOX", False):
+            self.assertFalse(I.crowded(3, True, load=200, cpus=48, begun=[]))
+
+    def test_desk(self):
+        with patch.dict(check.HERE, {"cpus": 16}):
+            self.assertTrue(check.crowded(1, load=42, cpus=48))
+            self.assertFalse(check.crowded(1, load=40, cpus=48))
+            self.assertFalse(check.crowded(0, load=200, cpus=48))
+        with patch.dict(check.HERE, clear=True):
+            self.assertFalse(check.crowded(5, load=200, cpus=48))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -259,6 +259,13 @@ def places(kind, short_waits=False):
 # All that may run at once, those that outgrew their size among them, before one more of this size begins. Nothing bounded that until 2026-12-24:
 # 26 ran on fourteen cores, a third of the time some of them stood still for memory, and nine of forty were stopped at their time limit, their work lost.
 MOST = HERE.get("most") or {"short": 16, "medium": 13, "long": 12, "critical": 18}
+
+def crowded(running, load=None, cpus=None):
+    """On a server that the desk shares with the pool: nothing begins beside what runs while the load is over 0.85 of the threads (30 to 45 on 48 is
+    what these machines are to stand at). One question runs at any load."""
+    return bool("cpus" in HERE and running and (os.getloadavg()[0] if load is None else load) > 0.85 * (cpus or os.cpu_count()))
+
+
 KEEP_S = 900                                                  # a question whose caller went away keeps its place this long
 WEIGHTS = {}                                                  # as the follower last set them
 WEIGHT = {"short": 600, "medium": 100, "long": 20}            # the follower's builds, which all share, have 300
@@ -653,7 +660,8 @@ def wait_turn(v, req, lock):
                 # As earlyoom counts it: under 12 GB, with swap full, it ends compilers. What ZFS holds is not free to it.
                 # And a view may write 7 GB: on 2026-12-24 those of twenty checks took 47, and / fell from 60 GB free to 41 in half an hour.
                 room = free_gb("/") >= FLOOR_GB + 7 and avail > max(0, req["mem"] - 14) + ({"short": 6, "medium": 7, "long": 8} if POOL else {"short": 15, "medium": 19, "long": 24})[kind] + (0 if req["critical"] else claimed()) or bool(os.environ.get("CHECK_TRIAL"))
-                full = sum(1 for _, r in every.values() if r.get("began")) >= (MOST["critical"] if req["critical"] else MOST[kind])
+                running = sum(1 for _, r in every.values() if r.get("began"))
+                full = running >= (MOST["critical"] if req["critical"] else MOST[kind]) or crowded(running)
                 why = "soon" if o == "soon" else "line" if pos or sum(1 for r in busy if r["critical"] == req["critical"]) >= (2 if req["critical"] else here) or full else "" if room else "memory"
                 if os.environ.get("CHECK_TRIAL") and time.time() - req["born"] < 25:
                     why = "line"
