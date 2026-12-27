@@ -282,6 +282,9 @@ impl Directory {
         self.entries.iter().find(|e| e.name_key == *name_key)
     }
 
+    /// In the compact snapshot's insertion order, after removing expired leases.
+    pub(super) fn live_entries(&self) -> &[Entry] { &self.entries }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

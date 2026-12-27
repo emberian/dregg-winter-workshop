@@ -210,6 +210,7 @@ pub struct Replay {
     expected: Vec<u64>,
     after: Directory,
     receipt: Option<Receipt>,
+    prior: Option<Box<oblivious_naming::vpir::DirectoryPreimage>>,
     pub witness: Vec<u64>,
 }
 
@@ -230,7 +231,19 @@ impl Replay {
         };
         expected.extend(short(&before.commitment()));
         expected.extend(short(&after.commitment()));
-        Ok(Self { venue, expected, after, receipt, witness })
+        let inserted = match action {
+            Action::Register(r, _) => Some(r.name_key),
+            Action::DrainForced(_) if receipt.is_none() => Some(before.queue().next().ok_or("empty directory queue")?.of.name_key),
+            _ => None,
+        };
+        let prior = if let Some(key) = inserted {
+            let (last, prefix) = after.live_entries().split_last().ok_or("empty registration")?;
+            if prefix != before.live_entries() || last.name_key != key {
+                return Err("registration did not append the requested key".into());
+            }
+            Some(Box::new(before.preimage()))
+        } else { None };
+        Ok(Self { venue, expected, after, receipt, prior, witness })
     }
 
     /// The public observation vector and the emitted order's witness,
@@ -238,6 +251,12 @@ impl Replay {
     pub(in crate::solana_squared::step) fn opening(&self) -> Result<(Venue, &[u64]), String> {
         self.venue.registration().check(&self.expected, &self.witness)?;
         Ok((self.venue, &self.expected))
+    }
+
+    /// The preimage captured before an actual append, including any
+    /// prior expiry or forced queue entry, and its immediate successor.
+    pub(in crate::solana_squared::step) fn insertion(&self) -> Option<(&oblivious_naming::vpir::DirectoryPreimage, &Directory)> {
+        self.prior.as_deref().map(|prior| (prior, &self.after))
     }
 
     /// Release the candidate state only if every row and both native
@@ -445,6 +464,7 @@ mod tests {
         let candidate = Candidate::directory(pins, at, before, meta, &replay).unwrap();
         assert_eq!(candidate.after(), frame(&edit.after, meta[1]));
         assert_eq!(candidate.request().unwrap().descriptor, pins.edit);
+        assert_eq!(candidate.insertion().is_some(), edit.after.len() > d.len());
         assert!(candidate.prove(None, [0; 32]).is_err());
         replay.witness[11] ^= 1;
         assert!(Candidate::directory(pins, at, before, meta, &replay).is_err());

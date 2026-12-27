@@ -415,6 +415,34 @@ fn browser(scope: Hash, secret: bool, seq: u64, slot: u64) -> (Digest, Op) {
     })
 }
 
+/// Check the node's real action immediately before releasing the replay,
+/// while the preimage still has the L1 entry for any successful drain.
+fn observe_insertion(instance: [u64; 4], scope: Hash, rows: Vec<Vec<u8>>) {
+    use panzk_zkvm::solana_squared::step::closing::directory::{Binding, Candidate, Frame, Pins};
+    names::v2::WATCH_INSERT.set(Some(Box::new(move |prior, replay| {
+        let pins = Pins { authority: [1; 4], edit: [2; 4], gate: [3; 4], studio: [4; 4] };
+        let at = Binding { instance, account: names::account(), nonce: 9, slot: prior.slot(), tx: [5; 4] };
+        let meta = [[6; 4], [7; 4]];
+        let frame = Frame { directory: Frame::directory_leaf(prior, meta[0]), studio: [8; 4], doors: [9; 4], config: pins.config() };
+        let mut c = Candidate::directory(pins, at, frame, meta, replay).unwrap();
+        let mut proof = c.insertion().unwrap().prove([11; 32]).unwrap();
+        let mut other = scope;
+        other[0] ^= 1;
+        assert!(c.check_insertion(other, &rows, &proof).is_err());
+        assert!(c.check_insertion(scope, &rows[1..], &proof).is_err());
+        let mut changed = rows.clone();
+        changed[0][0] ^= 1;
+        assert!(c.check_insertion(scope, &changed, &proof).is_err());
+        proof.opening.commitment.root[0] ^= 1;
+        assert!(c.check_insertion(scope, &rows, &proof).is_err());
+        proof.opening.commitment.root[0] ^= 1;
+        c.check_insertion(scope, &rows, &proof).unwrap();
+        assert!(c.insertion().is_none());
+        assert!(c.check_insertion(scope, &rows, &proof).is_err());
+        assert!(c.prove(None, [0; 32]).is_err(), "a gap proof cannot substitute for the pinned receiver");
+    })));
+}
+
 #[test]
 fn browser_scopes_register_and_replace_without_a_remote_signer() {
     let dir = tempfile::tempdir().unwrap();
@@ -425,10 +453,18 @@ fn browser_scopes_register_and_replace_without_a_remote_signer() {
         let Op::Register { attestation, .. } = &mut extra else { unreachable!() };
         *attestation = Some("00".repeat(64));
         assert!(t.batch(&[], vec![item(extra)], &[]).results[0].is_err());
+        let snapshot = |s: &names::v2::State| account_shape(scope, &s.machine.preimage(), &s.records).unwrap().root;
+        let mut rows = t.state.names.v2.records.clone();
+        let Op::Register { record, .. } = &op else { unreachable!() };
+        rows.push(hex::decode(record).unwrap());
+        observe_insertion(t.member.inst, scope, rows);
         one(&mut t, op);
+        assert!(names::v2::WATCH_INSERT.take().is_none());
+        let next = snapshot(&t.state.names.v2);
         let (same, update) = browser(scope, secret, 2, slot);
         assert_eq!(same, key);
         one(&mut t, update);
+        assert_eq!(snapshot(&t.state.names.v2).gap_state_digest, next.gap_state_digest);
         let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
         assert_eq!(restored.names.v2.machine.entry(&key).unwrap().seq, 2);
     }
@@ -475,7 +511,9 @@ fn global_lease_needs_a_blind_token_and_the_paid_l1_manifest() {
     let restored = DeskState::from_bytes(&t.member, &t.state.to_bytes()).unwrap();
     assert_eq!(restored.names.mail(), t.state.names.mail());
     let entries = parts.into_iter().skip(1).map(|b| entry(b, 0, 8)).collect();
+    observe_insertion(t.member.inst, scope, vec![first.clone()]);
     assert_eq!(names_of(&t.take(entries, vec![], &[]).data).unwrap().ordered, [(id, names::Outcome::Done)]);
+    assert!(names::v2::WATCH_INSERT.take().is_none());
     assert_eq!(t.state.names.v2.machine.entry(&keys.name_key).unwrap().lease_expiry, 500);
     assert!(t.batch(&[], vec![item(signed_update(&scope, &owner, &raw(2, 501)))], &[]).results[0].is_err());
     one(&mut t, signed_update(&scope, &owner, &raw(2, 500)));

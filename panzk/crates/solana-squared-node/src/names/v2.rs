@@ -533,6 +533,8 @@ impl Default for State {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static WATCH_INSERT: std::cell::Cell<Option<Box<dyn FnOnce(&od::Directory, &panzk_zkvm::solana_squared::step::closed::directory::Replay)>>> =
+        const { std::cell::Cell::new(None) };
     pub(crate) static CHANGE_DRAIN_WORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -547,6 +549,9 @@ impl State {
         #[cfg(test)]
         let replay = {
             let mut replay = replay;
+            if matches!(action, od::Action::Register(..) | od::Action::DrainForced(_)) {
+                if let Some(check) = WATCH_INSERT.take() { check(&self.machine, &replay); }
+            }
             if matches!(action, od::Action::DrainForced(_)) && CHANGE_DRAIN_WORD.replace(false) {
                 replay.witness[12] ^= 1; // selected refusal
             }

@@ -26,6 +26,12 @@ use crate::solana_squared::step::{
 use crate::uniform_blind_vc::{UniformBlindVcCircuit, UniformBlindVcStatement};
 use crate::verifier_machine::Descriptor;
 use dsig_slab::mosaic_vk::MosaicVkArtifact;
+use dsig_binfield::BinTarget;
+use dsig_sheetpan::sorted_gap_nft::{
+    BatchInsertProof, BatchInsertWitness, SortedGapTree, prove_batch_nullifier_insert, verify_batch_nullifier_insert,
+};
+use crate::solana_squared::oblivious_directory_account::Directory;
+use oblivious_naming::vpir::{DirectoryPreimage, account_shape};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame {
@@ -36,6 +42,10 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn directory_leaf(state: &Directory, metadata: Root) -> Root {
+        h(crate::solana_squared::step::short(&state.commitment()), metadata)
+    }
+
     pub fn commitment(&self) -> Root {
         chain(&[self.directory, self.studio, self.doors, self.config])
     }
@@ -190,6 +200,50 @@ impl StudioKeys {
     }
 }
 
+/// One non-membership and insertion proof over the living directory's
+/// compact index. Rebuild in record order, exactly as vpir::Index does.
+/// Merkle slots are dense even when the encrypted rows retain holes.
+/// A lease expiration is a separate transition before the insertion.
+pub struct GapInsert {
+    witness: BatchInsertWitness,
+    prior: DirectoryPreimage,
+    next: DirectoryPreimage,
+}
+
+impl GapInsert {
+    fn from_replay(prior: DirectoryPreimage, next: &Directory) -> Result<Self, StepError> {
+        let (added, entries) = next.live_entries().split_last().ok_or(StepError::Refused)?;
+        let mut tree = SortedGapTree::new(32).map_err(|_| StepError::Refused)?;
+        for entry in entries {
+            tree.apply_batch(&[entry.name_key]).map_err(|_| StepError::Refused)?;
+        }
+        let witness = tree.apply_batch(&[added.name_key]).map_err(|_| StepError::Refused)?;
+        Ok(Self { witness, prior, next: next.preimage() })
+    }
+
+    pub fn prove(&self, seed: [u8; 32]) -> Result<BatchInsertProof, StepError> {
+        prove_batch_nullifier_insert(&self.witness, BinTarget::Qrom128, seed).map_err(|_| StepError::Refused)
+    }
+
+    /// Check both exact account preimages. Record order and all existing
+    /// records must agree. A proof cannot supply its own public statement.
+    fn verify(&self, scope: [u8; 32], rows: &[Vec<u8>], proof: &BatchInsertProof) -> Result<(), StepError> {
+        let (_, prefix) = rows.split_last().ok_or(StepError::Refused)?;
+        let prior = account_shape(scope, &self.prior, prefix).map_err(|_| StepError::Refused)?.root;
+        let next = account_shape(scope, &self.next, rows).map_err(|_| StepError::Refused)?.root;
+        let w = &self.witness;
+        if prior.directory_scope != next.directory_scope || prior.depth != w.statement.depth || next.depth != prior.depth
+            || prior.gap_root != w.pre_root || next.gap_root != w.post_root
+            || prior.next_free_idx != w.pre_next_free_idx || next.next_free_idx != w.post_next_free_idx
+            || prior.gap_state_digest != w.statement.pre_state_digest || next.gap_state_digest != w.statement.post_state_digest
+            || proof.run_lengths != [1]
+        {
+            return Err(StepError::Refused);
+        }
+        verify_batch_nullifier_insert(&w.statement, proof, BinTarget::Qrom128).map_err(|_| StepError::Refused)
+    }
+}
+
 /// Only a candidate. The checked receiver's proof is needed to execute it.
 pub struct Candidate {
     kind: Kind,
@@ -197,6 +251,7 @@ pub struct Candidate {
     after: Frame,
     binding: Binding,
     request: Option<Request>,
+    gap: Option<Box<GapInsert>>,
     guest: Option<Root>,
     arena: Vec<u64>,
 }
@@ -243,7 +298,7 @@ impl Candidate {
         ]
         .as_flattened()
         .to_vec();
-        Ok(Self { kind, before, after, binding, request, guest: None, arena })
+        Ok(Self { kind, before, after, binding, request, gap: None, guest: None, arena })
     }
 
     pub fn directory(pins: Pins, binding: Binding, before: Frame, metadata: [Root; 2], replay: &Replay) -> Result<Self, StepError> {
@@ -267,6 +322,9 @@ impl Candidate {
             ZERO
         };
         let mut candidate = Self::prepare(kind, pins, binding, before, after, metadata, fact)?;
+        if let Some((prior, next)) = replay.insertion() {
+            candidate.gap = Some(Box::new(GapInsert::from_replay(*prior, next)?));
+        }
         candidate.arena.extend_from_slice(&replay.witness);
         candidate.arena.resize(candidate.arena.len().next_multiple_of(4), 0);
         Ok(candidate)
@@ -335,6 +393,21 @@ impl Candidate {
         Ok(candidate)
     }
 
+    pub fn insertion(&self) -> Option<&GapInsert> { self.gap.as_deref() }
+
+    /// Native preflight for a direct registration or successful forced
+    /// drain. The bound edit receiver must still authenticate the tables,
+    /// metadata and authority under its independently pinned descriptor.
+    pub fn check_insertion(&mut self, scope: [u8; 32], rows: &[Vec<u8>], proof: &BatchInsertProof) -> Result<(), StepError> {
+        let instance = crate::solana_squared::step::wide(&self.binding.instance);
+        if scope != oblivious_naming::ledger::scope(instance[..32].try_into().unwrap()) {
+            return Err(StepError::Refused);
+        }
+        self.insertion().ok_or(StepError::Refused)?.verify(scope, rows, proof)?;
+        self.gap = None;
+        Ok(())
+    }
+
     pub fn after(&self) -> Frame {
         self.after
     }
@@ -364,6 +437,9 @@ impl Candidate {
     }
 
     pub fn prove(&self, receiver: Option<(&Descriptor, &LastWireProof)>, seed: [u8; 32]) -> Result<LastWireProof, StepError> {
+        if self.gap.is_some() {
+            return Err(StepError::Shape("missing directory insertion proof"));
+        }
         if self.guest.is_some() {
             return Err(StepError::Shape("a Studio leg requires a hiding guest proof"));
         }
@@ -401,7 +477,7 @@ impl Candidate {
     pub fn append_bound(&self, batch: &mut Batch, salt: Root, key: &ProvenKey,
         shape: &Descriptor, proof: LastWireProof) -> Result<ProvenLeg, StepError>
     {
-        if !key.shapes.contains(&shape.digest()) || !std::ptr::eq(proof.program, self.kind.program())
+        if self.gap.is_some() || !key.shapes.contains(&shape.digest()) || !std::ptr::eq(proof.program, self.kind.program())
             || proof.statement.outcome != SemOutcome::Ok
             || proof.statement.args != key.terms || proof.statement.pre_root != self.before.commitment()
             || proof.statement.settled_root != self.after.commitment() || proof.statement.outs != self.binding.outputs()
