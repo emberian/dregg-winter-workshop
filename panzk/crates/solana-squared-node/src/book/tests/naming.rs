@@ -425,12 +425,19 @@ fn observe_insertion(instance: [u64; 4], scope: Hash, rows: Vec<Vec<u8>>) {
         let meta = [[6; 4], [7; 4]];
         let frame = Frame { directory: Frame::directory_leaf(prior, meta[0]), studio: [8; 4], doors: [9; 4], config: pins.config() };
         let mut c = Candidate::directory(pins, at, frame, meta, replay).unwrap();
+        use panzk_zkvm::solana_squared::step::StepError;
+        assert!(matches!(c.prove(None, [0; 32]), Err(StepError::Shape("missing directory insertion proof"))));
         let mut proof = c.insertion().unwrap().prove([11; 32]).unwrap();
         let mut other = scope;
         other[0] ^= 1;
         assert!(c.check_insertion(other, &rows, &proof).is_err());
         assert!(c.check_insertion(scope, &rows[1..], &proof).is_err());
         let mut changed = rows.clone();
+        if changed.len() >= 2 {
+            changed.swap(0, 1);
+            assert!(c.check_insertion(scope, &changed, &proof).is_err());
+            changed.swap(0, 1);
+        }
         changed[0][0] ^= 1;
         assert!(c.check_insertion(scope, &changed, &proof).is_err());
         proof.opening.commitment.root[0] ^= 1;
@@ -439,7 +446,8 @@ fn observe_insertion(instance: [u64; 4], scope: Hash, rows: Vec<Vec<u8>>) {
         c.check_insertion(scope, &rows, &proof).unwrap();
         assert!(c.insertion().is_none());
         assert!(c.check_insertion(scope, &rows, &proof).is_err());
-        assert!(c.prove(None, [0; 32]).is_err(), "a gap proof cannot substitute for the pinned receiver");
+        assert!(matches!(c.prove(None, [0; 32]), Err(StepError::Shape("missing or mismatched directory receiver"))),
+            "a gap proof cannot substitute for the pinned receiver");
     })));
 }
 
@@ -712,7 +720,9 @@ fn settle_gift(refund: bool) {
     assert!(t.state.names.v2.machine.entry(&key).is_none());
     assert!(t.state.names.v2.approvals.contains_key(&nf));
     assert!(t.records.is_empty());
+    observe_insertion(t.member.inst, scope, vec![raw.clone()]);
     t.batch(&[], vec![graduate(recovered.discovery.clone())], &[]).results[0].as_ref().unwrap();
+    assert!(names::v2::WATCH_INSERT.take().is_none());
     assert_eq!(t.state.names.v2.machine.entry(&key).unwrap().owner_pin, owner_pin(&claimant));
     assert!(local.serve(&t.state.names.v2_metadata(true).unwrap(), &path, &ledger_sig).is_err());
     let spent = t.state.names.v2_metadata(true).unwrap();
