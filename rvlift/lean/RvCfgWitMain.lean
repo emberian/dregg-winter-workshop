@@ -4,8 +4,11 @@ import RvLift.Cfg.Wire
 open RvLift.Cfg
 
 def main (args : List String) : IO UInt32 := do
-  let [path, keyDir, src, dir] := args
-    | IO.eprintln "usage: rv-cfg-wit PROGRAM.elf KEYDIR INPUT|- OUTDIR"; return 2
+  let (stepsOnly, rest) := match args with
+    | "--steps" :: xs => (true, xs)
+    | xs => (false, xs)
+  let [path, keyDir, src, dir] := rest
+    | IO.eprintln "usage: rv-cfg-wit [--steps] PROGRAM.elf KEYDIR INPUT|- OUTDIR"; return 2
   let file ← IO.FS.readBinFile path
   let r ← match register file with
     | .ok r => pure r
@@ -16,7 +19,8 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "registered key does not match this ELF"
     return 1
   let input ← if src == "-" then pure ByteArray.empty else IO.FS.readBinFile src
-  let (wit, output) ← match proveInput r input with
+  let res := if stepsOnly then proveStepsInput r input else proveInput r input
+  let (wit, output) ← match res with
     | .ok x => pure x
     | .error err => IO.eprintln err; return 1
   IO.FS.createDirAll dir

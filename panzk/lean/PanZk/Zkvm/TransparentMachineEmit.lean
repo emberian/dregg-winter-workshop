@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.TransparentMachineChild
 import PanZk.Zkvm.SolanaSquaredMosaicLeg
+import PanZk.Zkvm.SolanaSquaredRvCfgLeg
 import PanZk.Zkvm.LastProofHashing
 import PanZk.Zkvm.SemVmLinkChecks
 
@@ -69,6 +70,19 @@ def main (args : List String) : IO Unit :=
   | ["--mosaic-leg", source, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
     SolanaSquared.MosaicLeg.emit source n dest
+  | ["--mosaic-port-leg", source, states, asset, dest] => do
+    let some n := states.toNat? | throw (IO.userError "expected a state word count")
+    let some a := asset.toNat? | throw (IO.userError "expected an asset id")
+    unless a < 2^64 do throw (IO.userError "asset id out of range")
+    SolanaSquared.MosaicLeg.emit source n dest (some a.toUInt64)
+  | ["--rvcfg-leg", keyPath, mosvkPath, states, dest] => do
+    let some n := states.toNat? | throw (IO.userError "expected a state word count")
+    SolanaSquared.RvCfgLeg.emit keyPath mosvkPath n dest
+  | ["--rvcfg-port-leg", keyPath, mosvkPath, states, asset, dest] => do
+    let some n := states.toNat? | throw (IO.userError "expected a state word count")
+    let some a := asset.toNat? | throw (IO.userError "expected an asset id")
+    unless a < 2^64 do throw (IO.userError "asset id out of range")
+    SolanaSquared.RvCfgLeg.emit keyPath mosvkPath n dest (some a.toUInt64)
   | ["--descriptor", dir] => emitChild dir
   | dir :: shapes => do emitBook dir; shapes.forM emitChild
   | [] => throw (IO.userError "usage: panzk-verifier-emit <dir> <shape dir>..")

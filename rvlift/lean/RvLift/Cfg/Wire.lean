@@ -133,8 +133,36 @@ def runLanes (book : CfgBook) : Nat → Nat → Frame → LaneBytes → List Vis
           else runLanes book fuel (j+1) q.advance lanes visits
         else .error s!"invalid lane {j} in region {i} at {pc}"
 
+/-- Single-instruction (`R_step`) lane runner: emits every executed step in the fallback region
+`book.blocks.size`, producing a canonical `RVCFGW01` witness accepted directly by
+`SolanaSquared.RvCfgLeg` (`ClosingBook` child). -/
+def runStepLanes (book : CfgBook) : Nat → Nat → Frame → LaneBytes → List Visit → Except String Trace
+  | 0, _, _, _, _ => .error "lane budget exhausted"
+  | fuel+1, j, f, lanes, visits =>
+    let pc := f.atW 1
+    match book.fetch[pc]? with
+    | none => .error s!"outside registered text at {pc}"
+    | some t =>
+      let i := book.blocks.size
+      match book.nets[i]? with
+      | none => .error "missing fallback region"
+      | some g =>
+        let q := g.execute {f with text := t.words, taken := false}
+        if q.bad then .error s!"store to read-only cell in fallback at {pc}"
+        else if g.valid q.words then
+          let lanes := putLane lanes i q
+          let visits := recordVisit book i pc q visits
+          if q.atW 80 == 1 then
+            if q.atW 79 != 0 then .error s!"exit {q.atW 79}"
+            else .ok ⟨j+1,lanes,q.trace,q.output,visits.reverse⟩
+          else runStepLanes book fuel (j+1) q.advance lanes visits
+        else .error s!"invalid fallback lane {j} at {pc}"
+
 def runBook (book : CfgBook) (input : ByteArray) (limit := 2^24) : Except String Trace :=
   runLanes book limit 0 (firstFrame book input) (Array.replicate book.nets.size (0,.empty)) []
+
+def runStepsBook (book : CfgBook) (input : ByteArray) (limit := 2^24) : Except String Trace :=
+  runStepLanes book limit 0 (firstFrame book input) (Array.replicate book.nets.size (0,.empty)) []
 
 def certify (r : Registration) (input : ByteArray) (t : Trace) : Except String ByteArray :=
   if accepts r.book input.data.toList t.output.data.toList t.visits then
@@ -143,6 +171,10 @@ def certify (r : Registration) (input : ByteArray) (t : Trace) : Except String B
 
 def proveInput (r : Registration) (input : ByteArray) : Except String (ByteArray × ByteArray) := do
   let t ← runBook r.book input
+  return (← certify r input t, t.output)
+
+def proveStepsInput (r : Registration) (input : ByteArray) : Except String (ByteArray × ByteArray) := do
+  let t ← runStepsBook r.book input
   return (← certify r input t, t.output)
 
 end RvLift.Cfg

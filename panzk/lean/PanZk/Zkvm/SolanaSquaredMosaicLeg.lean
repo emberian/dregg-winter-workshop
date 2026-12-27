@@ -2,16 +2,22 @@
 import PanZk.Zkvm.MosaicVkRegistry
 import PanZk.Zkvm.ProofFission.Program
 import Dsig.Compiler.SlabCircuitCodec
+import Dsig.Tactics.StdAxioms
 
 /-!
 # A registered Surface call as a child of the closing book
 
-Compile a call-free circuit with Surface's public layout `args ++ pre ++ post`.
-The four terms of the closing key are the complete SSQMOSVK1 digest. The
-descriptor of this book binds the layout and the circuit independently.
-The account changes its own state only. The circuit cannot debit its
-custody ports. Arguments are existential, so any authorization required
-for the state transition must be checked by the program.
+Compile a call-free circuit with Surface's public layout:
+- State-only (`--mosaic-leg`, `StateAbi ⟨4, 3⟩`, registered under `provenKey` head `18`):
+  `args ++ pre ++ post`. The account changes its own state only and outputs zero gains.
+- Bound custody-port (`--mosaic-port-leg`, `StateAbi ⟨4, 17⟩`, registered under `boundKey` head `23`):
+  `args ++ tx[4] ++ [nonce, slot] ++ account[4] ++ instance[4] ++ [lamports, amount] ++ pre ++ post`.
+  The emitted book checks `smallM` on both signed gains, requires `amount = 0` when `asset = 0`,
+  and returns all 17 outputs `[0, lamports, amount, tx0..3, nonce, slot, account0..3, instance0..3]`
+  checked by `Closing.boundProg` (lane 18).
+
+The four terms of the closing key are the complete `SSQMOSVK1` digest. The descriptor of this
+book binds the layout and the circuit independently.
 -/
 
 namespace PanZk.Zkvm.SolanaSquared.MosaicLeg
@@ -23,9 +29,9 @@ open PanZk.Zkvm.SolanaSquared.Book
 
 set_option autoImplicit false
 
-private abbrev Wire := W .u64
+abbrev Wire := W .u64
 
-private def bounded (c : SlabCircuit) : Bool :=
+def bounded (c : SlabCircuit) : Bool :=
   let ok := fun (l : SlabLin) => l.terms.all fun t => decide (t.1 < c.numWords)
   c.pubIoWords.all (fun i => decide (i < c.numWords)) &&
   c.allAndRows.all (fun r => ok r.a && ok r.b && ok r.c) &&
@@ -35,7 +41,7 @@ private def bounded (c : SlabCircuit) : Bool :=
 two-byte shift tags (`ShiftOp.encodeTag` only preserves `rsm` fields with
 `rot = 0`, `k = 6`, `start = 0`, so general `rsm` is expanded via `rotr64`,
 `sar`, and `andW` with `m.bits`). -/
-private def shiftTerm (x : Wire) : SlabShiftOp → SemM Wire
+def shiftTerm (x : Wire) : SlabShiftOp → SemM Wire
   | .id => pure x
   | .rsm rot ash m => do
     let r ← if rot.val == 0 then pure x else
@@ -45,14 +51,26 @@ private def shiftTerm (x : Wire) : SlabShiftOp → SemM Wire
     andW s (← constW m.bits)
   | op => emitW .u64 (.shift x.id (WordCompile.slabShiftToWord op))
 
-private def linear (w : Nat → Wire) (l : SlabLin) : SemM Wire := do
+/-- The two shift tags in the expansion have exactly the SLBC semantics.
+This includes arithmetic shifts of negative words and masks across bit 63. -/
+theorem expanded_rsm (x : BitVec 64) (r a : Fin 64) (m : MaskCode) :
+    ((WordCompile.ShiftOp.sar (UInt8.ofNat a.val)).eval
+      ((WordCompile.ShiftOp.rotr64 (UInt8.ofNat r.val)).eval x) &&& m.bits) =
+    (SlabShiftOp.rsm r a m).eval x := by
+  simp only [WordCompile.ShiftOp.eval, SlabShiftOp.eval, UInt8.toNat_ofNat']
+  rw [Nat.mod_eq_of_lt (show r.val < 256 by omega), Nat.mod_eq_of_lt r.isLt,
+    Nat.mod_eq_of_lt (show a.val < 256 by omega), Nat.min_eq_left (by omega)]
+
+#assert_std_axioms expanded_rsm
+
+def linear (w : Nat → Wire) (l : SlabLin) : SemM Wire := do
   let mut a ← constW l.constWord
   for (i, op) in l.terms do
     let v ← shiftTerm (w i) op
     a ← xorW a v
   pure a
 
-private def checkRows (c : SlabCircuit) (w : Nat → Wire) : SemM Unit := do
+def checkRows (c : SlabCircuit) (w : Nat → Wire) : SemM Unit := do
   for r in c.allAndRows do
     requireEqW (← andW (← linear w r.a) (← linear w r.b)) (← linear w r.c)
   for r in c.mulRows do
@@ -61,7 +79,7 @@ private def checkRows (c : SlabCircuit) (w : Nat → Wire) : SemM Unit := do
     requireEqW hi (← linear w r.hi)
 
 /-- State length and the words in order, with zero padding in the final block. -/
-private def commit (words : List Wire) (zero : Wire) : SemM DW := do
+def commit (words : List Wire) (zero : Wire) : SemM DW := do
   let n ← constW (BitVec.ofNat 64 words.length)
   let mut d : DW := ⟨n, zero, zero, zero⟩
   let a := words.toArray
@@ -71,7 +89,21 @@ private def commit (words : List Wire) (zero : Wire) : SemM DW := do
     d ← hashD d ⟨w j, w (j+1), w (j+2), w (j+3)⟩
   return d
 
-private def entry (c : SlabCircuit) (states : Nat) : SemM Wire := do
+/-- Pack the return value of a state book: settled root pointer followed by the
+cons-list of output words in order. -/
+def packOuts (post : DW) (outs : List Wire) (zero : Wire) : SemM Wire := do
+  let root ← allocD post
+  let mut tail := zero
+  for x in outs.reverse do
+    tail := (← consAllocW x tail).fromConsPtr
+  let ret ← consAllocW root.fromHashPtr tail
+  return ret.fromConsPtr
+
+/-- Number of trailing context words immediately before `pre ++ post` in bound port layout:
+`tx[4] ++ [nonce, slot] ++ account[4] ++ instance[4] ++ [lamports, amount]`. -/
+def boundContextWords : Nat := 16
+
+private def entry (c : SlabCircuit) (states : Nat) (asset : Option UInt64) : SemM Wire := do
   let zero ← constW 0#64
   let vk := MosaicVk.circuitMosaicVk ⟨c, []⟩
   let piece := fun i => constW (MosaicVkRegistry.packWord64LE ((vk.drop i).take 8))
@@ -83,29 +115,48 @@ private def entry (c : SlabCircuit) (states : Nat) : SemM Wire := do
     values := (values.push lo).push hi
   let w := fun i => values[i]?.getD zero
   checkRows c w
-  let both := (c.pubIoWords.drop (c.pubIoWords.length - 2 * states)).map w
+  let start := c.pubIoWords.length - 2 * states
+  let both := (c.pubIoWords.drop start).map w
   sameD (dwAt 2) (← commit (both.take states) zero)
-  let post ← allocD (← commit (both.drop states) zero)
-  -- Closing.legM reads outputs 1 and 2 as signed gains.
-  let amount ← consAllocW zero zero
-  let cash ← consAllocW zero amount.fromConsPtr
-  let count ← consAllocW zero cash.fromConsPtr
-  let ret ← consAllocW post.fromHashPtr count.fromConsPtr
-  return ret.fromConsPtr
+  let post ← commit (both.drop states) zero
+  match asset with
+  | none =>
+    -- Closing.legM (lane 14) reads outputs 1 and 2 as signed gains; state-only fixes both to zero.
+    packOuts post [zero, zero, zero] zero
+  | some a =>
+    -- Closing.boundProg (lane 18, StateAbi ⟨4, 17⟩):
+    -- public = args ++ tx4 ++ [nonce, slot] ++ account4 ++ instance4 ++ [lamports, amount] ++ pre ++ post
+    -- outs   = [0, lamports, amount, tx0..3, nonce, slot, account0..3, instance0..3]
+    let pub := fun off => w (c.pubIoWords.getD (start - boundContextWords + off) 0)
+    let cash := pub 14
+    let amount := pub 15
+    smallM cash
+    smallM amount
+    if a == 0 then requireEqW amount zero
+    packOuts post
+      [zero, cash, amount,
+       pub 0, pub 1, pub 2, pub 3,
+       pub 4, pub 5,
+       pub 6, pub 7, pub 8, pub 9,
+       pub 10, pub 11, pub 12, pub 13]
+      zero
 
-def emit (source : String) (states : Nat) (dest : String) : IO Unit := do
+def emit (source : String) (states : Nat) (dest : String) (asset : Option UInt64 := none) : IO Unit := do
   let bytes ← IO.FS.readBinFile source
   let some c := decodeSlabCircuitSlbc bytes | throw (IO.userError "expected SLBC v1 or v2")
   unless encodeSlabCircuitSlbc c == bytes do throw (IO.userError "noncanonical circuit")
   unless states > 0 && 2 * states ≤ c.pubIoWords.length do
     throw (IO.userError "expected arguments followed by two equal-size states")
+  if asset.isSome && c.pubIoWords.length < 2 * states + boundContextWords then
+    throw (IO.userError "expected 16 bound context and gain words before both states")
   unless c.shoutTables.isEmpty && c.allShoutReads.isEmpty && bounded c do
     throw (IO.userError "expected a bounded circuit without table lookups")
   let book : SemBook := {
-    name := "ssq_mosaic_leg_v1"
+    name := if asset.isSome then "ssq_mosaic_port_leg_v1" else "ssq_mosaic_leg_v1"
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
-    srcs := [SemM.regionC 0 "ssq_mosaic_leg" 1 8 (entry c states)] }
-  IO.FS.writeBinFile dest (encodeStateBook book ⟨4, 3⟩)
+    srcs := [SemM.regionC 0 "ssq_mosaic_leg" 1 8 (entry c states asset)] }
+  let abi : StateAbi := if asset.isSome then ⟨4, 17⟩ else ⟨4, 3⟩
+  IO.FS.writeBinFile dest (encodeStateBook book abi)
 
 end PanZk.Zkvm.SolanaSquared.MosaicLeg
