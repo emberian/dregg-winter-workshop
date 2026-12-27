@@ -1,9 +1,14 @@
 import OleanAudit.Checks
+import OleanAudit.Paths
 
 /-! # `olean-audit` — theorems that say less than their names
 
     lake exe olean-audit [flags] <root module>...
     lake exe olean-audit --self-test
+    lake exe olean-audit --paths MODULES ROOTS DEST
+
+The paths mode takes one module or theorem per line, checks the roots' axioms,
+and writes their transitive declaration graph as JSON lines. See scripts/proof_paths.py.
 
 A root `M.+` is every compiled module under `M`, programs (a `main` in the import closure) aside.
 Imports the roots and reports, for every declaration whose
@@ -235,6 +240,13 @@ end OleanAudit
 unsafe def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   if args == ["--self-test"] then return ← OleanAudit.selfTest
+  if let ["--paths", mods, roots, dest] := args then
+    enableInitializersExecution
+    let imports := (← IO.FS.lines mods).map fun m => ({ module := m.toName, importAll := true } : Import)
+    let env ← importModules imports {} (loadExts := true)
+    let names := (← IO.FS.lines roots).map String.toName
+    IO.FS.withFile dest .write fun out => OleanAudit.Paths.exportGraph (env.setExporting false) names out
+    return 0
   match OleanAudit.parseArgs {} args with
   | .ok a => OleanAudit.run a
   | .error e => IO.eprintln s!"olean-audit: {e}"; return 2
