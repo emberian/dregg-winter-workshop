@@ -773,7 +773,6 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
     const entry = await ledger.trade(withChange ? bookAddr : null, false, 100n, 50n);
     assert.equal(entry.detail, "Filled: 250 units of asset 1.");
     assert.equal(approved.length, 1);
-    assert.equal("choice" in approved[0].update, false, "initial approval leaves choice unset so restored wallets draw randomly");
     assert.equal(approved[0].update.what.order.market, withChange ? bookAddr : clmmAddr);
     assert.equal(approved[0].update.lamports, 0n);
     if (withChange) {

@@ -1411,7 +1411,7 @@ fn the_account_goes_on_to_its_next_key_by_itself() {
     let at = |nonce: u64, key: Option<&[u8]>| {
         let mut u = update(json!({ "leave": { "to": hex(&[5; 32]) } }));
         u["update"]["nonce"] = json!(nonce.to_string());
-        u["update"]["signed"] = json!(if nonce == 0 { vec![] } else { vec![(nonce - 1).to_string()] });
+        u["update"]["signed"] = json!([(nonce >= 1_024).then(|| nonce / 1_024 * 1_024 - 2), (nonce >= 1_024).then(|| nonce / 1_024 * 1_024 - 100), nonce.checked_sub(1)].into_iter().flatten().map(|n| n.to_string()).collect::<Vec<_>>());
         u["update"]["key"] = key.map_or(Value::Null, |k| json!(hex(k)));
         u
     };
@@ -1458,6 +1458,100 @@ fn the_account_goes_on_to_its_next_key_by_itself() {
     // The change may be by the last one-time key but one, and nothing is by the last.
     assert!(!done(&at(1_022, None))["change"].is_null());
     assert!(review(&at(1_023, None))["refused"].as_str().unwrap().contains("ledger that has ended"));
+}
+
+/// **Nor on two devices.** Two hold one account and know nothing of each other. One of them has a record or neither has; each signs its own of every two acts, whether or not the other's change of key
+/// was done in between, and goes on. No one-time key of the account signs two messages, whatever they draw, unless they draw the same next key twice running, once in 256 times: then an order's place is one, and a leg's one in 256 again.
+#[test]
+fn two_devices_never_sign_two_messages_with_one_key() {
+    use solana2_wallet::engine::step::Signature;
+    me();
+    let mine = un(&one_time());
+    let acts = [
+        ("exit", json!({ "leave": { "to": hex(&[5; 32]) } }), "5000"),
+        ("payment to a link", json!({ "give": link("0") }), "5000"),
+        ("take from a link", json!({ "take": link("1") }), "5000"),
+        ("fund a contract", json!({ "fund": { "contract": hex(&[51; 32]) } }), "5000"),
+        ("earn a bounty", json!({ "earn": { "contract": hex(&[51; 32]) } }), "5000"),
+        ("agent", json!({ "agent": { "agent": hex(&[7; 32]), "deed": "fund" } }), "5000"),
+        ("private deposit", json!({ "shield": { "account": hex(&[52; 32]) } }), "5000"),
+        ("tokens to a note", json!({ "shieldReturn": { "account": hex(&[52; 32]), "asset": "7", "tokens": "9" } }), "0"),
+        ("order", json!({ "order": { "market": hex(&[0x44; 32]), "asset": "7", "sell": false, "amount": "100", "least": "50" } }), "0"),
+    ];
+    // One device: what it recorded.
+    struct Device(Value, u8);
+    let act = |d: &mut Device, what: &Value, lamports: &str, now: u64, key: &[u8], salt: u8| {
+        let mut u = update(what.clone());
+        let q = &mut u["update"];
+        (q["nonce"], q["key"], q["signed"], q["lamports"], q["salt"]) = (json!(now.to_string()), json!(hex(key)), d.0.clone(), json!(lamports), json!(hex(&[salt; 32])));
+        if what.get("agent").is_some() { q["fee"] = json!("0"); }
+        // An order has no salt: two of one slot, amount and nonce are one message.
+        q["until"] = json!((100 + u64::from(salt)).to_string());
+        let r = review(&u);
+        assert_eq!(r["refused"], Value::Null, "{r}");
+        d.1 = d.1.wrapping_mul(29).wrapping_add(13);
+        let s = ask1("authorize", json!({ "request": u, "pins": pins(), "shown": r["shown"], "random": hex(&[d.1; 32]) })).unwrap();
+        let account = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
+        let uses: Vec<(u64, String)> = s["uses"].as_array().unwrap().iter().filter(|x| x["account"] == account).map(|x| (x["nonce"].as_str().unwrap().parse().unwrap(), x["digest"].to_string())).collect();
+        if d.0.is_null() { d.0 = json!([]); }
+        d.0.as_array_mut().unwrap().extend(uses.iter().map(|(n, _)| json!(n.to_string())));
+        (s, uses)
+    };
+    for record in [Value::Null, json!(["0", "1", "2"])] {
+        for (i, (name, what, n)) in acts.iter().enumerate() {
+            // The places are one rule for all legs and one for orders: so each with itself and with an order, and a device with a record does an exit or an order.
+            if !record.is_null() && i != 0 && i != 8 { continue; }
+            for (other, that, m) in [&acts[i], &acts[8]] {
+                let (mut a, mut b) = (Device(record.clone(), 1), Device(Value::Null, 2));
+                // Under which key, at which nonce: which message.
+                let mut seen = std::collections::BTreeMap::new();
+                let mut note = |key: &[u8], s: &Value, uses: &[(u64, String)]| {
+                    let next = s["change"].get("next").map(un);
+                    for (at, digest) in uses {
+                        let under = if *at / 1_024 > 0 && next.is_some() && *at >= 1_024 * (Signature::from_bytes(&un(&s["change"]["auth"])).unwrap().nonce / 1_024 + 1) { next.clone().unwrap() } else { key.to_vec() };
+                        let old = seen.insert((under, *at), digest.clone());
+                        assert!(old.is_none() || old.as_ref() == Some(digest), "{name} and {other}: two messages at {at}");
+                    }
+                };
+                // Both sign before either's is done.
+                let (s, u) = act(&mut a, what, n, 3, &mine, 1);
+                note(&mine, &s, &u);
+                let (t, v) = act(&mut b, that, m, 3, &mine, 2);
+                note(&mine, &t, &v);
+                // The one that changed the key is done, with its leg if it has one. Then both sign again, twice, from what the ledger has.
+                let (won, w) = if s["change"].is_null() { (&t, &v) } else { (&s, &u) };
+                let key = un(&won["change"]["next"]);
+                let mut now = w.iter().map(|x| x.0).filter(|x| *x >= 1_024).max().map_or(1_024, |x| x + 1);
+                for round in 0..2 {
+                    let (x, p) = act(&mut a, what, n, now, &key, 3 + round);
+                    note(&key, &x, &p);
+                    let (y, q) = act(&mut b, that, m, now, &key, 13 + round);
+                    note(&key, &y, &q);
+                    now += 1;
+                }
+            }
+        }
+    }
+}
+
+/// A payment of another device that no batch took leaves a signature some places ahead. This device goes on under its own key, and does not come to that place under the same one.
+#[test]
+fn a_payment_does_not_come_to_the_place_of_another_devices() {
+    me();
+    let sign_at = |now: u64, list: Value, key: &Value, to: u8, r: u8| {
+        let mut u = update(json!({ "leave": { "to": hex(&[to; 32]) } }));
+        (u["update"]["nonce"], u["update"]["signed"], u["update"]["key"]) = (json!(now.to_string()), list, key.clone());
+        let s = ask1("authorize", json!({ "request": u, "pins": pins(), "shown": review(&u)["shown"], "random": hex(&[r; 32]) })).unwrap();
+        let uses: Vec<u64> = s["uses"].as_array().unwrap().iter().map(|x| x["nonce"].as_str().unwrap().parse().unwrap()).collect();
+        (s, uses)
+    };
+    let (a, at_a) = sign_at(3, Value::Null, &one_time(), 5, 0x10);
+    let (b, at_b) = sign_at(3, Value::Null, &one_time(), 6, 0x21);
+    assert!(at_a[1] < at_b[1]);
+    // The first is done, and its device has paid up to the place where the other signed.
+    let (s, uses) = sign_at(at_b[1], json!([at_a[0].to_string(), at_a[1].to_string(), (at_b[1] - 1).to_string()]), &a["change"]["next"], 7, 0x32);
+    let under = if s["change"].is_null() { &a["change"]["next"] } else { &s["change"]["next"] };
+    assert!((under, uses.last()) != (&b["change"]["next"], at_b.last()), "two payments are signed by one one-time key");
 }
 
 /// **A one-time key signs one message, in one network.** Whatever batches a payment misses, each try has a one-time key of its own, and in another vault the wallet's account and a link's have other keys.
@@ -1586,7 +1680,7 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
     assert_eq!(s["uses"].as_array().unwrap().len(), 2);
 
     // Subsequent order at nonce 1025 under the rotated key needs no further rotation.
-    let next_req = make(1_025, json!(["1022", "1024"]), Some(&next_vk), false, 2_000_000, 400_000, 60);
+    let next_req = make(1_025, json!(["0", "1022", "1024"]), Some(&next_vk), false, 2_000_000, 400_000, 60);
     let next_s = sign(&next_req, &review(&next_req)["shown"]).unwrap();
     assert!(next_s["change"].is_null());
     let next_sig = Signature::from_bytes(&un(&next_s["auth"][0])).unwrap();
@@ -1609,6 +1703,35 @@ fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
     let restored_s2 = ask1("authorize", json!({ "request": restored, "pins": pins(), "shown": restored_shown, "random": hex(&[2; 32]) })).unwrap();
     assert!(!restored_s1["change"].is_null() && restored_s1["auth"].as_array().unwrap().is_empty());
     assert_ne!(restored_s1["change"]["next"], restored_s2["change"]["next"], "two restored devices draw distinct next keys");
+
+    // The first device's change is done, and the account is at 1,024 under its key. Each device has recorded its own change and nothing else.
+    let key = un(&restored_s1["change"]["next"]);
+    let nonce_of = |sig: &Value| Signature::from_bytes(&un(sig)).unwrap().nonce;
+    let after = |now: u64, list: Vec<u64>, key: &[u8], amount: u64, choice: u8, r: u8| {
+        let list: Vec<String> = list.iter().map(u64::to_string).collect();
+        let mut q = make(now, json!(list), Some(key), false, amount, 100_000, 90);
+        q["update"]["choice"] = json!(choice.to_string());
+        ask1("authorize", json!({ "request": q, "pins": pins(), "shown": review(&q)["shown"], "random": hex(&[r; 32]) })).unwrap()
+    };
+    let (c1, c2) = (nonce_of(&restored_s1["change"]["auth"]), nonce_of(&restored_s2["change"]["auth"]));
+    let a = after(1_024, vec![c1], &key, 1_000_000, 0, 3);
+    // The other may have drawn the same key. So the device whose key it is draws once more, and then signs.
+    assert!(!a["change"].is_null() && a["auth"].as_array().unwrap().is_empty());
+    let a = after(2_048, vec![c1, nonce_of(&a["change"]["auth"])], &un(&a["change"]["next"]), 1_000_000, 0, 6);
+    assert!(a["change"].is_null(), "a restored wallet signs after two changes");
+    assert_eq!(nonce_of(&a["auth"][0]), 2_048);
+    let b = after(1_024, vec![c2], &key, 2_000_000, 0, 4);
+    assert!(!b["change"].is_null() && b["auth"].as_array().unwrap().is_empty(), "the other changes the key again and signs no order under this one");
+    // Nor does it when it signed an order ahead, under a key that did not come, and the count fits.
+    let ahead = after(1_025, vec![c2, 1_024], &key, 2_000_000, 0, 4);
+    assert!(!ahead["change"].is_null() && ahead["auth"].as_array().unwrap().is_empty());
+    // While a change is on its way, a try again is the same change and signs nothing ahead. Where that key is taken, the next choice is another.
+    let vk0 = wide(&word(&mine))[..32].to_vec();
+    let again = after(0, vec![c1], &vk0, 1_000_000, 0, 5);
+    let taken = after(0, vec![c1], &vk0, 1_000_000, 1, 5);
+    assert!(again["auth"].as_array().unwrap().is_empty() && taken["auth"].as_array().unwrap().is_empty());
+    assert_eq!(again["change"], restored_s1["change"]);
+    assert_ne!(again["change"]["next"], taken["change"]["next"]);
 
     // At 3/4 generation (`CHANGE_FROM = 768`), rotates automatically; at `LAST_KEY = 1023`, refuses.
     let due = make(768, json!(["767"]), None, false, 1_000_000, 100_000, 85);

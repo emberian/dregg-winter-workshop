@@ -1351,12 +1351,12 @@ export class Ledger {
   async #tradeOneTime(node: Node, n: Network, venue: string, asset: string, sell: boolean, amount: bigint, least: bigint): Promise<{ paid: string; filled?: boolean; proof?: VenueProof }> {
     const { here } = await this.#pinned();
     const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
-    let choice: number | undefined;
+    let choice = 0;
     for (let tries = 1; ; tries++) {
       const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
       const signed = await this.wallet.approve({
         update: {
-          nonce: a.nonce, commitment: a.commitment, key: a.under, ...(choice !== undefined ? { choice: String(choice) } : {}),
+          nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
           lamports: 0n, fee: FEE, maxFee: FEE,
           what: { order: { market: venue, asset, sell, amount, least } },
           until, salt,
@@ -1368,7 +1368,7 @@ export class Ledger {
           const { seq } = await node.submit({ kind: "change_key", account: words(signed.change.account), next: words(signed.change.next), auth_hex: signed.change.auth, then: null });
           await this.#until(node, n, BigInt(seq));
         } catch (e) {
-          if (TAKEN.test(said(e)) && (choice = choice === undefined ? 0 : choice + 1) < CHOICES) continue;
+          if (TAKEN.test(said(e)) && ++choice < CHOICES) continue;
           if (full(e) && tries < 4) { await this.#after(node, changeSlot); continue; }
           throw e;
         }

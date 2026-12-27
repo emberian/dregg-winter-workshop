@@ -204,6 +204,11 @@ impl Keys {
         self.generation
     }
 
+    /// Which of the [`CHOICES`] keys of its generation it is.
+    pub fn choice(&self) -> u32 {
+        self.choice
+    }
+
     /// The nonce that an account has when it comes to have this key.
     pub fn first_nonce(&self) -> u64 {
         self.generation * GENERATION

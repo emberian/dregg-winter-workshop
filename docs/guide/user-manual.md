@@ -73,6 +73,8 @@ What the machines in the middle can do to you depends on [how the vault settles]
 
 So for more than pocket money use a recovery code, and save it before you add anything.
 
+A wallet that you open on a second device changes the account's key before it signs anything else. Do not pay or trade from both devices at the same moment ([why](trading.md)).
+
 **2. Know what signs.** On Devnet your account is under hash-based one-time keys. Each signs one message, and the wallet changes them for you. A quantum computer that breaks Ed25519 does not break them. Your Solana address is an ordinary Ed25519 key all the same.
 
 **3. Add SOL.** Under **Add SOL** your Solana wallet signs one deposit. From a shell:
