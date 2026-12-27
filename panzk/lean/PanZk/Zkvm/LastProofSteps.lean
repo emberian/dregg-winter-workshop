@@ -16,10 +16,12 @@ words of the rows that hash them, which come after the programs' rows, and a wor
 row. No row of a program states them: they are what the streams are. An `input` whose three words are next to one another in a row
 is the value at their address; any other is a row that copies three words into a value.
 
-**The check.** A register is a sum of a constant word, values at addresses and products of two of them (`Expr`). A row that neither copies nor
+**The check.** Usually a register is a sum of a constant word, values at addresses and products of two of them (`Expr`). A row that neither copies nor
 compares says that such a sum is zero. For each operation the circuit names rows (`Hint`), and the check is that their sums and the
 operation's come to nothing when equal terms cancel (`Circuit.isZero`). So a sum spread over several rows, a sum shared by several others and
-a product inside a sum need no case of their own, and nothing is assumed of the compiler that found the rows.
+a product inside a sum need no case of their own. A linear row may be multiplied by an address. For reassociated products and
+interpolation, `Circuit.agrees` expands only the arithmetic rows named in the hint, then compares sparse polynomials. Nothing is
+assumed of the compiler that found the rows.
 -/
 
 namespace PanZk.Zkvm.LastProofSteps
@@ -259,6 +261,128 @@ theorem val_mul (a b e : Expr) (h : a.mul b = some e) : e.val W = a.val W * b.va
 
 end Expr
 
+/-! ### Checking changes of multiplication order
+
+A scaled linear equation suffices for factoring a quadratic. It cannot, for example,
+change the association of a triple product. For a stretch with no intervening
+materialized register we can compare sparse polynomials instead. Each factor is
+an address. There are no test points or polynomial identity assumptions. -/
+
+abbrev Mon := List Nat × bin192.E
+abbrev Polynomial := List Mon
+
+namespace Polynomial
+
+def variables (W : Nat → GF2_64) : List Nat → bin192.E
+  | [] => 1
+  | x :: xs => mv W x * variables W xs
+
+def eval (W : Nat → GF2_64) (t : Mon) : bin192.E := t.2 * variables W t.1
+
+def val (W : Nat → GF2_64) (p : Polynomial) : bin192.E := sumL (eval W) p
+
+def combine (t : Mon) : Polynomial → Polynomial
+  | [] => [t]
+  | u :: us => if t.1 = u.1 then (u.1, t.2 + u.2) :: us else t :: u :: us
+
+def norm (p : Polynomial) : Polynomial :=
+  ((p.mergeSort fun t u => decide (t.1 ≤ u.1)).foldr combine []).filter fun t => decide (t.2 ≠ 0)
+
+def times (t u : Mon) : Mon :=
+  ((t.1 ++ u.1).mergeSort, if t.2 = 1 then u.2 else if u.2 = 1 then t.2 else t.2 * u.2)
+
+def mul (p q : Polynomial) : Polynomial := norm (p.flatMap fun t => q.map (times t))
+
+def const (k : bin192.E) : Polynomial := if k = 0 then [] else [([], k)]
+
+variable (W : Nat → GF2_64)
+
+theorem val_const (k : bin192.E) : val W (const k) = k := by
+  unfold const
+  split
+  · rename_i hk; exact hk.symm
+  · show k * 1 + 0 = k; grind
+
+theorem val_add (p q : Polynomial) : val W (p ++ q) = val W p + val W q := sumL_append _ _ _
+
+theorem val_combine (t : Mon) (p : Polynomial) : val W (combine t p) = eval W t + val W p := by
+  cases p with
+  | nil => rfl
+  | cons u us =>
+    rw [combine]
+    split
+    · rename_i h
+      simp only [val, sumL_cons, eval, h]
+      grind
+    · rfl
+
+theorem val_fold (p : Polynomial) : val W (p.foldr combine []) = val W p := by
+  induction p with
+  | nil => rfl
+  | cons t ts ih => rw [List.foldr_cons, val_combine, ih]; rfl
+
+theorem val_norm (p : Polynomial) : val W (norm p) = val W p := by
+  unfold norm val
+  rw [sumL_filter]
+  · exact (val_fold W _).trans (sumL_perm _ (List.mergeSort_perm ..))
+  intro t ht
+  have hz : t.2 = 0 := by simpa using ht
+  unfold eval
+  rw [hz]; grind
+
+theorem variables_perm {xs ys : List Nat} (h : xs.Perm ys) : variables W xs = variables W ys := by
+  induction h with
+  | nil => rfl
+  | cons a _ ih => rw [variables, variables, ih]
+  | swap => simp only [variables]; grind
+  | trans _ _ h1 h2 => exact h1.trans h2
+
+theorem variables_append (xs ys : List Nat) : variables W (xs ++ ys) = variables W xs * variables W ys := by
+  induction xs with
+  | nil => rw [List.nil_append, variables]; grind
+  | cons a l ih => rw [List.cons_append, variables, variables, ih]; grind
+
+theorem eval_times (t u : Mon) : eval W (times t u) = eval W t * eval W u := by
+  unfold eval times
+  simp only [variables_perm W (List.mergeSort_perm ..), variables_append]
+  split <;> grind
+
+theorem val_mul (p q : Polynomial) : val W (mul p q) = val W p * val W q := by
+  unfold mul
+  rw [val_norm]
+  unfold val
+  induction p with
+  | nil => rw [List.flatMap_nil, sumL_nil]; grind
+  | cons t ts ih =>
+    rw [List.flatMap_cons, sumL_append, sumL_map, ih, sumL_cons]
+    simp only [eval_times]
+    rw [mul_sumL]; grind
+
+end Polynomial
+
+/-- Most registers remain quadratic. Keep a larger polynomial only between
+a reassociated product and the next checked address. -/
+inductive Reg where
+  | short (e : Expr)
+  | long (p : Polynomial)
+
+def Reg.val (W : Nat → GF2_64) : Reg → bin192.E
+  | .short e => e.val W
+  | .long p => Polynomial.val W p
+
+def Reg.atom (a : Nat) : Reg := .short (.atom a)
+
+def Reg.norm : Reg → Reg
+  | .short e => .short e.norm
+  | .long p => .long (Polynomial.norm p)
+
+theorem Reg.val_atom (W : Nat → GF2_64) (a : Nat) : (atom a).val W = mv W a := Expr.val_atom W a
+
+theorem Reg.val_norm (W : Nat → GF2_64) (h0 : mv W 0 = 0) (e : Reg) : e.norm.val W = e.val W := by
+  cases e with
+  | short e => exact Expr.val_norm W h0 e
+  | long p => exact Polynomial.val_norm W p
+
 /-! ## The circuit and what is checked of it -/
 
 /-- A row that is a constant word. -/
@@ -278,6 +402,10 @@ structure Hint where
   at_ : Option Nat := none
   /-- The rows whose equations add up to what the operation says. -/
   rows : List Nat := []
+  /-- A linear row times the value at a multiplier address. Only used to justify a factored sum. -/
+  scaled : List (Nat × Nat) := []
+  /-- For a reassociated product, the arithmetic rows to expand in dependency order. -/
+  expand : List Nat := []
   deriving Inhabited
 
 structure Circuit where
@@ -337,9 +465,22 @@ def addRows : List Nat → Expr → Option Expr
     | some g => if g.cp || g.cm then none else addRows rs ((rowExpr r g).add e)
     | none => none
 
-/-- `e` is the sum of what the rows say is zero. -/
-def isZero (e : Expr) (rs : List Nat) : Bool :=
-  match C.addRows rs e with
+/-- A row has a product slot even when a factor is zero. Normalize before multiplying:
+the partial product refuses nonlinear expressions and constants it cannot represent. -/
+def addScaled : List (Nat × Nat) → Expr → Option Expr
+  | [], e => some e
+  | (r, a) :: rs, e =>
+    match C.rows[r]? with
+    | some g =>
+      if g.cp || g.cm || (g.a0 != 0 && g.a1 != 0) then none
+      else match (Expr.atom a).mul (rowExpr r g).norm with
+        | some m => addScaled rs (m.add e)
+        | none => none
+    | none => none
+
+/-- The operation follows by adding row equations and address multiples of linear ones. -/
+def isZero (e : Expr) (h : Hint) : Bool :=
+  match (C.addRows h.rows e).bind (C.addScaled h.scaled) with
   | some e => e.norm == {}
   | none => false
 
@@ -376,32 +517,100 @@ def summand (x : bin192.E) : Option Expr :=
   let n := (x.val.headD zero).val
   if x = wordE n then some { c := n } else C.factor x
 
-/-- A register as a sum. -/
-def reg (regs : Array (Option Expr)) (i : Nat) : Option Expr := regs[i]?.join
+/-- The expansion table starts with address zero and the checked constants.
+An address without a definition is an indeterminate. -/
+abbrev Env := List (Nat × Polynomial)
 
-def sumTerms (regs : Array (Option Expr)) : List (Nat × bin192.E) → Expr → Option Expr
+def initial : Env := (0, []) :: C.consts.map fun (k, a) => (a, Polynomial.const k)
+
+def read (env : Env) (a : Nat) : Polynomial :=
+  match env.find? (fun t => t.1 == a) with
+  | some t => t.2
+  | none => [([a], 1)]
+
+def expand (env : Env) (e : Expr) : Polynomial :=
+  Polynomial.const (wordE e.c) ++
+    (e.atoms.flatMap (read env) ++ e.prods.flatMap fun (x, y) => Polynomial.mul (read env x) (read env y))
+
+def poly : Reg → Polynomial
+  | .short e => expand C.initial e
+  | .long p => p
+
+def plus (x y : Reg) : Reg :=
+  match x, y with
+  | .short a, .short b => .short (a.add b)
+  | _, _ => .long (C.poly x ++ C.poly y)
+
+def times (x y : Reg) : Option Reg :=
+  let large := fun _ : Unit => some (Reg.long (Polynomial.mul (C.poly x) (C.poly y)))
+  match x, y with
+  | .short a, .short b =>
+    match a.mul b with
+    | some m => some (.short m)
+    | none => large ()
+  | _, _ => large ()
+
+/-- Only an arithmetic row with a saved value supplies a definition.
+A repeated or out-of-order row cannot add a hypothesis about a memory. -/
+def definitions : List Nat → Env → Option Env
+  | [], env => some env
+  | r :: rs, env =>
+    match C.rows[r]? with
+    | some g =>
+      if g.cp || g.cm || !g.sv then none
+      else
+        let e : Expr := ⟨g.kappa, [g.a2, g.a3], [(g.a0, g.a1)]⟩
+        definitions rs ((32 * r, Polynomial.norm (expand env e)) :: env)
+    | none => none
+
+/-- A zero factor or cancellation can lower the degree of a long register.
+Ordinary row hints still work: compare their sum with the polynomial. -/
+def longZero (p : Polynomial) (e : Expr) (h : Hint) : Bool :=
+  match (C.addRows h.rows e).bind (C.addScaled h.scaled) with
+  | some q => (Polynomial.norm (p ++ expand C.initial q.norm)).isEmpty
+  | none => false
+
+def checkZero (x : Reg) (h : Hint) : Bool :=
+  match x with
+  | .short e => C.isZero e h
+  | .long p => C.longZero p {} h
+
+def agrees (x : Reg) (a : Nat) (h : Hint) : Bool :=
+  if h.expand.isEmpty then
+    match x with
+    | .short e => C.isZero (e.add (.atom a)) h
+    | .long p => C.longZero p (.atom a) h
+  else
+    match C.definitions h.expand C.initial with
+    | some env => (Polynomial.norm (C.poly x ++ read env a)).isEmpty
+    | none => false
+
+/-- A register by its program index. -/
+def reg (regs : Array (Option Reg)) (i : Nat) : Option Reg := regs[i]?.join
+
+def sumTerms (regs : Array (Option Reg)) : List (Nat × bin192.E) → Reg → Option Reg
   | [], e => some e
   | t :: ts, e =>
     match reg regs t.1, C.factor t.2 with
     | some x, some y =>
-      match y.mul x with
-      | some m => sumTerms regs ts (m.add e)
+      match C.times (.short y) x with
+      | some m => sumTerms regs ts (C.plus m e)
       | none => none
     | _, _ => none
 
 /-- The registers and a new one that is `e`, as the hint has it. -/
-def settle (regs : Array (Option Expr)) (h : Hint) (e : Option Expr) : Option (Array (Option Expr)) :=
+def settle (regs : Array (Option Reg)) (h : Hint) (e : Option Reg) : Option (Array (Option Reg)) :=
   if h.live then
     match e with
     | some e =>
       match h.at_ with
       | none => some (regs.push (some e.norm))
-      | some a => if C.isZero (e.add (.atom a)) h.rows then some (regs.push (some (.atom a))) else none
+      | some a => if C.agrees e a h then some (regs.push (some (.atom a))) else none
     | none => none
   else some (regs.push none)
 
 /-- The rows account for an operation: the registers after it. -/
-def step (regs : Array (Option Expr)) (h : Hint) : VOp bin192 → Option (Array (Option Expr))
+def step (regs : Array (Option Reg)) (h : Hint) : VOp bin192 → Option (Array (Option Reg))
   | .input s off =>
     match h.rows with
     | [r] =>
@@ -416,22 +625,22 @@ def step (regs : Array (Option Expr)) (h : Hint) : VOp bin192 → Option (Array 
           else none
         | none => none
       else some (regs.push none)
-  | .const c => C.settle regs h (C.factor c)
+  | .const c => C.settle regs h ((C.factor c).map Reg.short)
   | .lin c ts =>
-    C.settle regs h (if h.live then (C.summand c).bind (C.sumTerms regs ts) else none)
+    C.settle regs h (if h.live then (C.summand c).bind (fun e => C.sumTerms regs ts (.short e)) else none)
   | .mul a b =>
-    C.settle regs h (if h.live then (reg regs a).bind fun x => (reg regs b).bind x.mul else none)
+    C.settle regs h (if h.live then (reg regs a).bind fun x => (reg regs b).bind (C.times x) else none)
   | .zero a =>
     match reg regs a with
-    | some e => if C.isZero e h.rows then some regs else none
-    | none => none
+    | some e => if C.checkZero e h then some regs else none
+    | _ => none
   | .word s off w =>
     match h.rows with
     | [r] => if C.rows[r]? = some (rowCompare w.toNat (C.wordAddr s off) 0) then some regs else none
     | _ => none
 
 /-- The rows account for a program's operations, from registers on. -/
-def runs (regs : Array (Option Expr)) : List (VOp bin192) → List Hint → Bool
+def runs (regs : Array (Option Reg)) : List (VOp bin192) → List Hint → Bool
   | [], _ => true
   | _ :: _, [] => false
   | op :: ops, h :: hs =>
@@ -540,11 +749,31 @@ theorem addRows_val (H : C.Holds W) : ∀ (rs : List Nat) (e e' : Expr), C.addRo
         grind
     · cases h
 
-theorem isZero_val (H : C.Holds W) (e : Expr) (rs : List Nat) (h : C.isZero e rs = true) : e.val W = 0 := by
+theorem addScaled_val (H : C.Holds W) : ∀ (rs : List (Nat × Nat)) (e e' : Expr),
+    C.addScaled rs e = some e' → e'.val W = e.val W
+  | [], e, e', h => by cases h; rfl
+  | (r, a) :: rs, e, e', h => by
+    unfold addScaled at h
+    split at h
+    · rename_i g hg
+      split at h
+      · cases h
+      · rename_i hc
+        simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hc
+        split at h
+        · rename_i m hm
+          rw [addScaled_val H rs _ e' h, Expr.val_add, Expr.val_mul W _ _ m hm, Expr.val_norm W H.zero_,
+            rowExpr_val W g r hc.1.1 hc.1.2 (H.row r g hg)]
+          grind
+        · cases h
+    · cases h
+
+theorem isZero_val (H : C.Holds W) (e : Expr) (hint : Hint) (h : C.isZero e hint = true) : e.val W = 0 := by
   unfold isZero at h
   split at h
   · rename_i e' he
-    rw [← addRows_val H rs e e' he, ← Expr.val_norm W H.zero_ e', eq_of_beq h, Expr.val_empty]
+    obtain ⟨m, hm, hs⟩ := Option.bind_eq_some_iff.mp he
+    rw [← addRows_val H _ e m hm, ← addScaled_val H _ m e' hs, ← Expr.val_norm W H.zero_ e', eq_of_beq h, Expr.val_empty]
   · cases h
 
 theorem factor_val (H : C.Holds W) (x : bin192.E) (e : Expr) (h : C.factor x = some e) : e.val W = x := by
@@ -567,11 +796,122 @@ theorem summand_val (H : C.Holds W) (x : bin192.E) (e : Expr) (h : C.summand x =
   · rename_i hx; cases h; rw [Expr.val_c]; exact hx.symm
   · exact factor_val H x e h
 
-/-- The registers as sums are the registers. -/
-def Inv (W : Nat → GF2_64) (regs : Array (Option Expr)) (vs : List bin192.E) : Prop :=
-  regs.size = vs.length ∧ ∀ (i : Nat) (e : Expr), regs[i]? = some (some e) → vs[i]? = some (e.val W)
+def Valid (W : Nat → GF2_64) (env : Env) : Prop :=
+  ∀ t ∈ env, Polynomial.val W t.2 = mv W t.1
 
-theorem Inv.push {regs : Array (Option Expr)} {vs : List bin192.E} (I : Inv W regs vs) (o : Option Expr) (v : bin192.E)
+theorem initial_valid (H : C.Holds W) : Valid W C.initial := by
+  intro t ht
+  simp only [initial, List.mem_cons, List.mem_map] at ht
+  rcases ht with rfl | ⟨⟨k, a⟩, hk, rfl⟩
+  · exact H.zero_.symm
+  · exact (Polynomial.val_const W k).trans (H.const _ hk).symm
+
+theorem read_val {env : Env} (h : Valid W env) (a : Nat) : Polynomial.val W (read env a) = mv W a := by
+  unfold read
+  split
+  · rename_i t ht
+    have eq : t.1 = a := by simpa using List.find?_some ht
+    rw [h t (List.mem_of_find?_eq_some ht), eq]
+  · show 1 * (mv W a * 1) + 0 = mv W a; grind
+
+theorem flat_val {α : Type} (f : α → Polynomial) (xs : List α) :
+    Polynomial.val W (xs.flatMap f) = sumL (fun x => Polynomial.val W (f x)) xs := by
+  induction xs with
+  | nil => rfl
+  | cons a l ih => rw [List.flatMap_cons, Polynomial.val_add, ih, sumL_cons]
+
+theorem expand_val {env : Env} (h : Valid W env) (e : Expr) : Polynomial.val W (expand env e) = e.val W := by
+  simp only [expand, Polynomial.val_add, Polynomial.val_const, flat_val, Polynomial.val_mul, read_val h, Expr.val]
+
+theorem poly_val (H : C.Holds W) (x : Reg) : Polynomial.val W (C.poly x) = x.val W := by
+  cases x with
+  | short e => exact expand_val (initial_valid H) e
+  | long _ => rfl
+
+theorem plus_val (H : C.Holds W) (x y : Reg) : (C.plus x y).val W = x.val W + y.val W := by
+  have eq : Polynomial.val W (C.poly x ++ C.poly y) = x.val W + y.val W := by
+    rw [Polynomial.val_add, poly_val H, poly_val H]
+  cases x <;> cases y <;> first | exact eq | exact Expr.val_add W _ _
+
+theorem times_val (H : C.Holds W) (x y z : Reg) (h : C.times x y = some z) : z.val W = x.val W * y.val W := by
+  have eq : Polynomial.val W (Polynomial.mul (C.poly x) (C.poly y)) = x.val W * y.val W := by
+    rw [Polynomial.val_mul, poly_val H, poly_val H]
+  unfold times at h
+  dsimp only at h
+  split at h
+  · rename_i a b
+    split at h
+    · rename_i e he; cases h; exact Expr.val_mul W a b e he
+    · cases h; exact eq
+  · cases h; exact eq
+
+theorem definitions_valid (H : C.Holds W) : ∀ (rs : List Nat) (env env' : Env), Valid W env →
+    C.definitions rs env = some env' → Valid W env'
+  | [], env, env', hv, h => by cases h; exact hv
+  | r :: rs, env, env', hv, h => by
+    unfold definitions at h
+    split at h
+    · rename_i g hg
+      split at h
+      · cases h
+      · rename_i hc
+        simp only [Bool.or_eq_true, not_or, Bool.not_eq_true] at hc
+        have sv : g.sv = true := by simpa using hc.2
+        refine definitions_valid H rs _ env' ?_ h
+        intro t ht
+        rcases List.mem_cons.mp ht with rfl | ht
+        · rw [Polynomial.val_norm, expand_val hv]
+          have hr := rowExpr_val W g r hc.1.1 hc.1.2 (H.row r g hg)
+          simp only [rowExpr, Expr.val, sv, ite_true, sumL_cons, sumL_nil] at hr ⊢
+          apply eq_of_add
+          grind
+        · exact hv t ht
+    · cases h
+
+theorem longZero_val (H : C.Holds W) (p : Polynomial) (e : Expr) (hint : Hint)
+    (h : C.longZero p e hint = true) : Polynomial.val W p + e.val W = 0 := by
+  unfold longZero at h
+  split at h
+  · rename_i q he
+    obtain ⟨m, hm, hs⟩ := Option.bind_eq_some_iff.mp he
+    have hz := congrArg (Polynomial.val W) (List.isEmpty_iff.mp h)
+    rw [Polynomial.val_norm, Polynomial.val_add, expand_val (initial_valid H), Expr.val_norm W H.zero_,
+      addScaled_val H _ _ q hs, addRows_val H _ _ m hm] at hz
+    exact hz
+  · cases h
+
+theorem checkZero_val (H : C.Holds W) (x : Reg) (hint : Hint) (h : C.checkZero x hint = true) : x.val W = 0 := by
+  cases x with
+  | short e => exact isZero_val H e hint h
+  | long p =>
+    have hz := longZero_val H p {} hint h
+    rw [Expr.val_empty] at hz
+    exact eq_of_add hz
+
+theorem agrees_val (H : C.Holds W) (x : Reg) (a : Nat) (hint : Hint)
+    (h : C.agrees x a hint = true) : x.val W = mv W a := by
+  unfold agrees at h
+  split at h
+  · split at h
+    · have hz := isZero_val H _ _ h
+      rw [Expr.val_add, Expr.val_atom] at hz
+      exact eq_of_add hz
+    · have hz := longZero_val H _ _ _ h
+      rw [Expr.val_atom] at hz
+      exact eq_of_add hz
+  · split at h
+    · rename_i env he
+      have hv := definitions_valid H _ _ env (initial_valid H) he
+      have hz := congrArg (Polynomial.val W) (List.isEmpty_iff.mp h)
+      rw [Polynomial.val_norm, Polynomial.val_add, poly_val H, read_val hv] at hz
+      exact eq_of_add hz
+    · cases h
+
+/-- The registers as sums are the registers. -/
+def Inv (W : Nat → GF2_64) (regs : Array (Option Reg)) (vs : List bin192.E) : Prop :=
+  regs.size = vs.length ∧ ∀ (i : Nat) (e : Reg), regs[i]? = some (some e) → vs[i]? = some (e.val W)
+
+theorem Inv.push {regs : Array (Option Reg)} {vs : List bin192.E} (I : Inv W regs vs) (o : Option Reg) (v : bin192.E)
     (h : ∀ e, o = some e → e.val W = v) : Inv W (regs.push o) (vs ++ [v]) := by
   refine ⟨by rw [Array.size_push, List.length_append, I.1]; rfl, fun i e hi => ?_⟩
   rw [Array.getElem?_push] at hi
@@ -584,7 +924,7 @@ theorem Inv.push {regs : Array (Option Expr)} {vs : List bin192.E} (I : Inv W re
     have : i < vs.length := (List.getElem?_eq_some_iff.mp h1).1
     rw [List.getElem?_append_left this, h1]
 
-theorem Inv.reg {regs : Array (Option Expr)} {st : VSt bin192} (I : Inv W regs st.regs) (i : Nat) (e : Expr)
+theorem Inv.reg {regs : Array (Option Reg)} {st : VSt bin192} (I : Inv W regs st.regs) (i : Nat) (e : Reg)
     (h : reg regs i = some e) : st.x i = e.val W := by
   unfold Circuit.reg at h
   have h1 : regs[i]? = some (some e) := by
@@ -594,8 +934,8 @@ theorem Inv.reg {regs : Array (Option Expr)} {st : VSt bin192} (I : Inv W regs s
   unfold VSt.x
   rw [List.getD_eq_getElem?_getD, I.2 i e h1]; rfl
 
-theorem sumTerms_val (H : C.Holds W) {regs : Array (Option Expr)} {st : VSt bin192} (I : Inv W regs st.regs) :
-    ∀ (ts : List (Nat × bin192.E)) (e e' : Expr) (v : bin192.E), C.sumTerms regs ts e = some e' → e.val W = v →
+theorem sumTerms_val (H : C.Holds W) {regs : Array (Option Reg)} {st : VSt bin192} (I : Inv W regs st.regs) :
+    ∀ (ts : List (Nat × bin192.E)) (e e' : Reg) (v : bin192.E), C.sumTerms regs ts e = some e' → e.val W = v →
       e'.val W = ts.foldl (fun acc t => acc + t.2 * st.x t.1) v
   | [], e, e', v, h, hv => by cases h; exact hv
   | t :: ts, e, e', v, h, hv => by
@@ -605,15 +945,15 @@ theorem sumTerms_val (H : C.Holds W) {regs : Array (Option Expr)} {st : VSt bin1
       split at h
       · rename_i m hm
         refine sumTerms_val H I ts _ e' _ h ?_
-        rw [Expr.val_add, Expr.val_mul W y x m hm, factor_val H _ y hy, hv]
+        rw [plus_val H, times_val H _ x m hm, show (Reg.short y).val W = _ from factor_val H _ y hy, hv]
         show _ = v + t.2 * st.x t.1
         rw [I.reg _ x hx]
         exact Lean.Grind.Semiring.add_comm _ _
       · cases h
     · cases h
 
-theorem settle_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {vs : List bin192.E} (I : Inv W regs vs)
-    (h : Hint) (o : Option Expr) (v : bin192.E) (hs : C.settle regs h o = some regs')
+theorem settle_val (H : C.Holds W) {regs regs' : Array (Option Reg)} {vs : List bin192.E} (I : Inv W regs vs)
+    (h : Hint) (o : Option Reg) (v : bin192.E) (hs : C.settle regs h o = some regs')
     (hv : ∀ e, o = some e → e.val W = v) : Inv W regs' (vs ++ [v]) := by
   unfold settle at hs
   split at hs
@@ -621,16 +961,14 @@ theorem settle_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {vs : List
     · rename_i e
       split at hs
       · cases hs
-        exact I.push _ _ fun e' he => by cases he; rw [Expr.val_norm W H.zero_, hv e rfl]
+        exact I.push _ _ fun e' he => by cases he; rw [Reg.val_norm W H.zero_, hv e rfl]
       · rename_i a _
         split at hs
         · rename_i hz
           cases hs
           refine I.push _ _ fun e' he => ?_
           cases he
-          have := isZero_val H _ _ hz
-          rw [Expr.val_add, hv e rfl] at this
-          exact (eq_of_add this).symm
+          rw [Reg.val_atom, ← agrees_val H e a h hz, hv e rfl]
         · cases hs
     · cases hs
   · cases hs
@@ -675,7 +1013,7 @@ theorem rowCompare_val (H : C.Holds W) (r n a b : Nat) (h : C.rows[r]? = some (r
   have h3 := congrArg GF2_64.val (mk3_inj h2).1
   exact GF2_64.ext (xor_zero_eq h3.symm)
 
-theorem step_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {st : VSt bin192} (I : Inv W regs st.regs)
+theorem step_val (H : C.Holds W) {regs regs' : Array (Option Reg)} {st : VSt bin192} (I : Inv W regs st.regs)
     (h : Hint) (op : VOp bin192) (hs : C.step regs h op = some regs') :
     Inv W regs' (vstep (C.streams W) st op).regs ∧ (st.ok = true → (vstep (C.streams W) st op).ok = true) := by
   cases op with
@@ -690,7 +1028,7 @@ theorem step_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {st : VSt bi
         cases hs
         refine I.push _ _ fun e he => ?_
         cases he
-        rw [Expr.val_atom, extAt_streams, rowCopy_val H r _ _ _ _ hr]
+        rw [Reg.val_atom, extAt_streams, rowCopy_val H r _ _ _ _ hr]
         congr 1
         exact GF2_64.ext (Nat.zero_xor _)
       · cases hs
@@ -702,25 +1040,28 @@ theorem step_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {st : VSt bi
             cases hs
             refine I.push _ _ fun e he => ?_
             cases he
-            rw [Expr.val_atom, extAt_streams, ← ha.1, ha.2.1, ha.2.2]
+            rw [Reg.val_atom, extAt_streams, ← ha.1, ha.2.1, ha.2.2]
             rfl
           · cases hs
         · cases hs
       · cases hs
         exact I.push _ _ fun e he => by cases he
-  | const c => exact ⟨settle_val H I h _ _ hs fun e he => factor_val H c e he, id⟩
+  | const c =>
+    refine ⟨settle_val H I h _ _ hs fun e he => ?_, id⟩
+    obtain ⟨v, hv, rfl⟩ := Option.map_eq_some_iff.mp he
+    exact factor_val H c v hv
   | lin c ts =>
     refine ⟨settle_val H I h _ _ hs fun e he => ?_, id⟩
     split at he
     · obtain ⟨e0, h0, h1⟩ := Option.bind_eq_some_iff.mp he
-      exact sumTerms_val H I ts e0 e c h1 (summand_val H c e0 h0)
+      exact sumTerms_val H I ts (.short e0) e c h1 (summand_val H c e0 h0)
     · cases he
   | mul a b =>
     refine ⟨settle_val H I h _ _ hs fun e he => ?_, id⟩
     split at he
     · obtain ⟨x, hx, h1⟩ := Option.bind_eq_some_iff.mp he
       obtain ⟨y, hy, h2⟩ := Option.bind_eq_some_iff.mp h1
-      rw [Expr.val_mul W x y e h2, I.reg a x hx, I.reg b y hy]
+      rw [times_val H x y e h2, I.reg a x hx, I.reg b y hy]
     · cases he
   | zero a =>
     simp only [step] at hs
@@ -731,7 +1072,7 @@ theorem step_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {st : VSt bi
         cases hs
         refine ⟨I, fun hk => ?_⟩
         show (st.ok && decide (st.x a = 0)) = true
-        rw [hk, I.reg a e he, isZero_val H e _ hz]; rfl
+        rw [hk, I.reg a e he, checkZero_val H e _ hz]; rfl
       · cases hs
     · cases hs
   | word s off w =>
@@ -753,7 +1094,7 @@ theorem step_val (H : C.Holds W) {regs regs' : Array (Option Expr)} {st : VSt bi
       · cases hs
     · cases hs
 
-theorem runs_val (H : C.Holds W) : ∀ (ops : List (VOp bin192)) (hs : List Hint) (regs : Array (Option Expr))
+theorem runs_val (H : C.Holds W) : ∀ (ops : List (VOp bin192)) (hs : List Hint) (regs : Array (Option Reg))
     (st : VSt bin192), Inv W regs st.regs → st.ok = true → C.runs regs ops hs = true →
       (ops.foldl (vstep (C.streams W)) st).ok = true
   | [], _, _, _, _, hk, _ => hk
@@ -919,6 +1260,9 @@ Nothing is proved of it: what it returns is checked (`Circuit.check`). Equal val
 order they first occur, and the values that a check depends on get rows. A sum used once is written out where it is used, and so is a product
 that is only added to other things, where the rows of those sums have room for it: a row holds one product and two more terms beside its
 constant, so a sum of `u` values and `p` products takes `max p (u - 1)` rows. Pairs of values that several long sums share are summed once.
+Before placing rows, `rounds` converts chains of shifts of a challenge to Newton form, and `pairProducts` uses the same pair
+counter as the long sums to share subproducts. The last pass factors quadratic terms only where the removed products pay
+for the new linear rows. A word used as a multiplier can itself be a stream address, so the final placement rewrites hints too.
 
 Rows are written with a stream's word at an address from `streamBase` on, and the words get their rows when each stream's are counted. -/
 
@@ -1011,6 +1355,86 @@ def valuesOf (v : Values) (prog : List (VOp bin192)) : Values × Array OpAt := I
       for a in as do live := live.setIfInBounds a true
   return (v, out)
 
+/-- Newton coefficients of the values at a drawn challenge. The suppressed
+products never become memory addresses: the checker keeps their factors. -/
+structure Newton where
+  point : Nat
+  coeff : Array (List (Nat × Nat))
+  inner : List Nat
+  shared : List Nat
+  deriving Inhabited
+
+/-- Recognize the base-field shifts of a drawn challenge. -/
+def shifted (ks : Array Key) (x : Nat) : Option (Nat × Nat) :=
+  match ks[x]! with
+  | .input 1 _ => some (x, 0)
+  | .lin (c, 0, 0) [(r, (1, 0, 0))] =>
+    match ks[r]! with
+    | .input 1 _ => some (r, c)
+    | _ => none
+  | _ => none
+
+/-- Flatten one-use product chains. In the basis B₀ = 1, Bⱼ₊₁ = (r+j)Bⱼ,
+multiplication by r+n sends Bⱼ to Bⱼ₊₁ + (j+n)Bⱼ. The weights and shifts
+come from the graph. No particular interpolation formula is trusted. -/
+def interpolate (ks : Array Key) (uses : Array Nat) (ts : List (Nat × Words)) (r : Nat) : Option Newton := do
+  let d := ts.length - 1
+  let mut inner := []
+  let mut shifts : List Nat := []
+  let mut coeff : Array (List (Nat × Nat)) := Array.replicate (d + 1) []
+  for (x, w) in ts do
+    guard (w.2 == (0, 0))
+    let mut y := x
+    let mut p := #[w.1]
+    for _ in [0:d] do
+      guard (uses[y]! == 1)
+      let .mul a b := ks[y]! | none
+      let (z, v) := if (shifted ks b).any (·.1 == r) then (b, a) else (a, b)
+      let some (u, n) := shifted ks z | none
+      guard (u == r)
+      if z != r then shifts := z :: shifts
+      inner := y :: inner
+      y := v
+      let mut q := #[0]
+      for (k, j) in p.zipIdx do
+        q := (q.modify j (· ^^^ GF64.rmul k (n ^^^ j))).push k
+      p := q
+    guard (y > 1)
+    for (k, j) in p.zipIdx do
+      if k != 0 then coeff := coeff.modify j ((y, k) :: ·)
+  -- The same challenge may also be used by another check. Retain shared
+  -- shifts and expand their defining rows alongside the Horner steps.
+  let (alone, shared) := shifts.eraseDups.partition fun x => uses[x]! == shifts.count x
+  return ⟨r, coeff, alone ++ inner, shared⟩
+
+def Key.args : Key → List Nat
+  | .mul a b => [a, b]
+  | .lin _ ts => ts.map (·.1)
+  | .input .. => []
+
+def useCounts (ks : Array Key) (live : Array Bool) (zeros : Array Nat) : Array Nat := Id.run do
+  let mut uses := Array.replicate ks.size 0
+  for i in [0:ks.size] do
+    if live[i]! then
+      for x in ks[i]!.args do uses := uses.modify x (· + 1)
+  for z in zeros do uses := uses.modify z (· + 1)
+  return uses
+
+def rounds (ks : Array Key) (live : Array Bool) (uses : Array Nat) : Array (Option Newton) := Id.run do
+  let mut out := Array.replicate ks.size none
+  for i in [0:ks.size] do
+    if !live[i]! then continue
+    let .lin (0, 0, 0) ts := ks[i]! | continue
+    if ts.length < 3 || ts.length > 17 then continue
+    let (x, _) := ts.head!
+    let .mul a b := ks[x]! | continue
+    for z in [a, b] do
+      let some (r, _) := shifted ks z | continue
+      if let some nw := interpolate ks uses ts r then
+        out := out.set! i (some nw)
+        break
+  return out
+
 /-- `1 + y`: the value `y`. -/
 def near : Key → Option Nat
   | .lin (1, 0, 0) [(y, (1, 0, 0))] => some y
@@ -1041,7 +1465,8 @@ def Expr.isSimple (e : Expr) : Bool :=
   | _ => false
 
 /-- The sums, where the values of `rows` have rows of their own and the others are written out. -/
-def sums (keys : Array Key) (live rows : Array Bool) : Sums := Id.run do
+def sums (keys : Array Key) (live rows : Array Bool) (newton : Array (Option Newton) := #[])
+    (products : Array (List Nat) := #[]) : Sums := Id.run do
   let mut s : Sums := { base := keys.size + 1 }
   for i in [0:keys.size] do
     let mut e : Expr := {}
@@ -1061,6 +1486,12 @@ def sums (keys : Array Key) (live rows : Array Bool) : Sums := Id.run do
             f := .atom j
           e := ((f.mul s.use[x]!).getD {}).add e
         e := e.norm
+    if let some nw := newton.getD i none then
+      for ts in nw.coeff do
+        for (_, k) in ts do
+          if k != 1 then s := (s.const (k, 0, 0)).2
+      e := .atom (i + 1)
+    if !(products.getD i []).isEmpty then e := .atom (i + 1)
     let u := if live[i]! && rows[i]! && !e.isSimple then .atom (i + 1) else e
     s := { s with body := s.body.push e, use := s.use.push u }
   return s
@@ -1174,6 +1605,52 @@ def sharePairs (base : Nat) (lists : Array (List Nat)) : Array (Nat × Nat) × A
         if m ≥ 2 then buckets := buckets.modify (min m c) (q :: ·)
   return (pairs, sets.map fun s => s.toList.mergeSort)
 
+/-- Reassociate runs of products to share pairs across programs. A boundary is
+a shared value, a value in a fused sum or a bound on polynomial expansion.
+Leave powers alone: unlike the additive lists, factors have multiplicity. -/
+structure Chains where
+  pairs : Array (Nat × Nat)
+  roots : Array (List Nat)
+  hidden : Array Nat
+
+def pairProducts (ks : Array Key) (live own : Array Bool) (uses : Array Nat) : Chains := Id.run do
+  let n := ks.size
+  let mut inlined := Array.replicate n false
+  let mut roots := #[]
+  let mut args := #[]
+  let mut sub := #[]
+  for j in [0:n] do
+    let i := n - j - 1
+    if !live[i]! || !own[i]! || inlined[i]! then continue
+    let .mul a b := ks[i]! | continue
+    let mut todo := [a, b]
+    let mut leaves := []
+    let mut inner := []
+    while !todo.isEmpty do
+      let x := todo.head!
+      todo := todo.tail
+      if inner.length < 8 && uses[x]! == 1 && own[x]! && live[x]! then
+        if let .mul l r := ks[x]! then
+          todo := l :: r :: todo
+          inner := x :: inner
+          continue
+      leaves := x :: leaves
+    if inner.isEmpty || leaves.eraseDups.length != leaves.length then continue
+    -- Each (1 + x) doubles the number of monomials the checker might see.
+    if (leaves.filter fun x => (near ks[x]!).isSome).length > 3 then continue
+    for x in inner do inlined := inlined.set! x true
+    roots := roots.push i
+    args := args.push leaves
+    sub := sub.push inner
+  let (pairs, lists) := sharePairs n args
+  let mut rewritten := Array.replicate n []
+  let mut hidden := #[]
+  for (i, j) in roots.zipIdx do
+    if lists[j]!.any (· ≥ n) then
+      rewritten := rewritten.set! i lists[j]!
+      hidden := hidden ++ sub[j]!.toArray
+  return ⟨pairs, rewritten, hidden⟩
+
 /-- The rows so far, and which row has a gate. -/
 structure Rows where
   rows : Array Gate
@@ -1206,6 +1683,112 @@ def Rows.sum (b : Rows) (sv : Bool) (c : Nat) (atoms : List Nat) (prods : List (
     prev := 32 * r
     out := r :: out
   return (out, b)
+
+/-- Factor the most frequent operand first. A new sum of `n` values takes `n-1` rows:
+only share it where the removed products leave that much space. Equal sums across
+programs share the same rows. Each scaled equation cancels one step of the sum. -/
+def Rows.factor (b : Rows) (atoms : Nat) (ps : List (Nat × Nat)) :
+    List (Nat × Nat) × List (Nat × Nat) × Rows := Id.run do
+  let mut b := b
+  let mut rest := ps
+  let mut out := []
+  let mut scaled := []
+  let mut space := ps.length - max (atoms - 1) 1
+  while space > 0 && rest.length ≥ 2 do
+    let mut counts : Std.HashMap Nat Nat := {}
+    let mut best := (0, 1)
+    for (x, y) in rest do
+      for z in (if x == y then [x] else [x, y]) do
+        let n := counts.getD z 0 + 1
+        counts := counts.insert z n
+        if n > best.2 then best := (z, n)
+    if best.2 < 2 then break
+    let a := best.1
+    let (group, more) := rest.partition fun (x, y) => x == a || y == a
+    let n := min (space + 1) group.length
+    let xs := ((group.take n).map fun (x, y) => if x == a then y else x).mergeSort
+    let (rs, b') := b.sum true 0 xs []
+    b := b'
+    out := (a, 32 * rs.headD 0) :: out
+    scaled := (rs.map (·, a)) ++ scaled
+    rest := group.drop n ++ more
+    space := space - (n - 1)
+  return (out ++ rest, scaled, b)
+
+/-- Emit a coefficient and a Horner step together when the row has space.
+The hint lists every definition, including previously shared ones. -/
+def Rows.horner (b : Rows) (nw : Newton) (s : Sums) (addr : Array Nat) : Hint × Rows := Id.run do
+  let mut b := b
+  let mut rs := #[]
+  for i in nw.shared do
+    if addr[i + 1]! != 0 then rs := rs.push (addr[i + 1]! / 32)
+  let mut prev := 0
+  for i in [0:nw.coeff.size] do
+    let j := nw.coeff.size - 1 - i
+    let mut prods := []
+    let mut atoms := []
+    let mut c := 0
+    if i != 0 then
+      let mut a := addr[nw.point + 1]!
+      if j != 0 then
+        let (rr, b') := b.sum true j [a] []
+        b := b'
+        rs := rs.push (rr.headD 0)
+        a := 32 * rr.headD 0
+      prods := [(a, prev)]
+    for (x, k) in nw.coeff[j]! do
+      let v := s.use[x]!
+      match v.atoms with
+      | [] => if v.c == 1 then c := c ^^^ k
+      | a :: _ =>
+        if k == 1 then atoms := addr[a]! :: atoms
+        else prods := (addr[s.constIds[(k, 0, 0)]!]!, addr[a]!) :: prods
+    let (rr, b') := b.sum true c atoms prods
+    b := b'
+    rs := rs ++ rr.reverse.toArray
+    prev := 32 * rr.headD 0
+  return ({ at_ := some prev, expand := rs.toList }, b)
+
+/-- A pair can itself be made of pairs. Produce its rows on first use via
+`Rows.add`, and cite them in dependency order on every use. -/
+def Rows.product (b : Rows) (ch : Chains) (xs : List Nat) (s : Sums) (addr : Array Nat) : Hint × Rows := Id.run do
+  let mut b := b
+  let mut rs := #[]
+  let mut todo := xs
+  let mut pairs := []
+  while !todo.isEmpty do
+    let x := todo.head!
+    todo := todo.tail
+    if x ≥ ch.roots.size then
+      let (l, r) := ch.pairs[x - ch.roots.size]!
+      todo := l :: r :: todo
+      pairs := x :: pairs
+  let leaf := fun x =>
+    let e := s.use[x]!
+    { e with atoms := e.atoms.map (addr[·]!), prods := e.prods.map fun (a, b) => (addr[a]!, addr[b]!) }
+  let mut made : Std.HashMap Nat Expr := {}
+  let mut acc : Option Expr := none
+  for x in pairs.mergeSort ++ xs do
+    let mut a := ({} : Expr)
+    let mut y := ({} : Expr)
+    let making := x ≥ ch.roots.size && !made.contains x
+    if making then
+      let (l, r) := ch.pairs[x - ch.roots.size]!
+      a := (made[l]?).getD (if l < ch.roots.size then leaf l else {})
+      y := (made[r]?).getD (if r < ch.roots.size then leaf r else {})
+    else
+      y := (made[x]?).getD (if x < ch.roots.size then leaf x else {})
+      if acc.isNone then
+        acc := some y
+        continue
+      a := acc.getD {}
+    let e := ((a.mul y).getD {}).norm
+    let (rr, b') := b.sum true e.c e.atoms e.prods
+    b := b'
+    rs := rs ++ rr.reverse.toArray
+    let val := Expr.atom (32 * rr.headD 0)
+    if making then made := made.insert x val else acc := some val
+  return ({ at_ := (acc.getD {}).atoms.head?, expand := rs.toList }, b)
 
 def streamBase : Nat := 2 ^ 48
 
@@ -1410,8 +1993,17 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
       if let .zero _ := op then isZero := isZero.set! a.value true
       j := j + 1
   let zeros := (Array.range n).filter fun i => isZero[i]!
-  let own := ownRows keys live zeros
-  let s := sums keys live own
+  let uses := useCounts keys live zeros
+  let newton := rounds keys live uses
+  let mut own := ownRows keys live zeros
+  for nw in newton do
+    if let some nw := nw then
+      for i in nw.inner do live := live.set! i false
+      for ts in nw.coeff do
+        for (x, _) in ts do own := own.set! x true
+  let chains := pairProducts keys live own uses
+  for i in chains.hidden do live := live.set! i false
+  let s := sums keys live own newton chains.roots
   -- The sums that get rows, and the pairs that long ones share.
   let hasRows := fun i => live[i]! && own[i]! && !s.body[i]!.isSimple
   let roots := ((Array.range n).filter hasRows).map (fun i => s.body[i]!) ++ zeros.map fun z => s.use[z]!
@@ -1454,7 +2046,7 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
     consts := (K192.ofWords c.1 c.2.1 c.2.2, a) :: consts
   let mut hints : Array Hint := Array.replicate n {}
   let mut pairRows : Array (List Nat) := Array.replicate pairs.size []
-  let mut zeroRows : Std.HashMap Nat (List Nat) := {}
+  let mut zeroRows : Std.HashMap Nat Hint := {}
   let mut root := 0
   -- The values in order, then the checks.
   for t in [0:n + zeros.size] do
@@ -1471,6 +2063,16 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
         let (r, b') := b.add (rowCopy 0 (streamAddr s off) (streamAddr s (off + 1)) (streamAddr s (off + 2))); b := b'
         addr := addr.set! (i + 1) (32 * r)
         hints := hints.set! i { rows := [r] }
+    else if t < n && newton[i]!.isSome then
+      let (h, b') := b.horner (newton[i]!.getD default) s addr
+      b := b'
+      hints := hints.set! i h
+      addr := addr.set! (i + 1) (h.at_.getD 0)
+    else if t < n && !chains.roots[i]!.isEmpty then
+      let (h, b') := b.product chains chains.roots[i]! s addr
+      b := b'
+      hints := hints.set! i h
+      addr := addr.set! (i + 1) (h.at_.getD 0)
     else if t ≥ n || hasRows i then
       let e := roots[root]!
       let as := atoms[root]!
@@ -1493,12 +2095,14 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
           let under := fun q => if q ≥ firstPair then pairRows[q - firstPair]! else []
           pairRows := pairRows.set! (p - firstPair) (r ++ under x ++ under y)
       if e != {} then
-        let (r, b') := b.sum (t < n) e.c (as.map (addr[·]!)) (e.prods.map fun (x, y) => (addr[x]!, addr[y]!)); b := b'
+        let (ps, scaled, b') := b.factor as.length (e.prods.map fun (x, y) => (addr[x]!, addr[y]!))
+        let (r, b'') := b'.sum (t < n) e.c (as.map (addr[·]!)) ps
+        b := b''
         let rows := r ++ (as.filter (· ≥ firstPair)).flatMap fun p => pairRows[p - firstPair]!
         if t < n then
           addr := addr.set! (i + 1) (32 * r.headD 0)
-          hints := hints.set! i { at_ := some (32 * r.headD 0), rows }
-        else zeroRows := zeroRows.insert i rows
+          hints := hints.set! i { at_ := some (32 * r.headD 0), rows, scaled }
+        else zeroRows := zeroRows.insert i { rows, scaled }
   -- How the rows account for each operation.
   let mut out : List (List Hint) := []
   for (p, o) in progs.zip ops.toList do
@@ -1508,7 +2112,7 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
       let a := o[j]!
       j := j + 1
       match op with
-      | .zero _ => hs := hs.push { rows := zeroRows.getD a.value [] }
+      | .zero _ => hs := hs.push (zeroRows.getD a.value {})
       | .word s off w =>
         let (r, b') := b.add (rowCompare w.toNat (streamAddr s off) 0); b := b'
         hs := hs.push { rows := [r] }
@@ -1532,7 +2136,7 @@ def compile (progs : List (List (VOp bin192))) (header words : Nat) (shown : Lis
   let table := L.words base
   let at_ := placed table
   let gates := rows.map fun g => { g with a0 := at_ g.a0, a1 := at_ g.a1, a2 := at_ g.a2, a3 := at_ g.a3 }
-  let accounts := out.reverse.map fun hs => hs.map fun h => { h with at_ := h.at_.map at_ }
+  let accounts := out.reverse.map fun hs => hs.map fun h => { h with at_ := h.at_.map at_, scaled := h.scaled.map fun (r, a) => (r, at_ a) }
   let k := Nat.log2 (base + after - 1) + 1
   let C : Circuit :=
     { rows := gates, k := k, words := table, base := base, consts := consts, hints := accounts, stmt := stmt, stmtRow := stmtRow,
@@ -1546,6 +2150,28 @@ def Circuit.inOrder (C : Circuit) : Bool :=
     let g := C.gate r
     r == 0 || [g.a0, g.a1, g.a2, g.a3].all fun a => let q := a / 32; q < r || (16 ≤ q && q < 32) || C.base ≤ q
 
-#assert_std_axioms Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words compile
+/-! Two small translation checks. Supplying a different multiplier, a nonlinear
+row in the linear hint, or one fewer product definition must fail. -/
+
+private def exampleCircuit : Circuit :=
+  { rows := #[rowZero, ⟨0, 0, 0, 512, 544, true, false, false⟩,
+        ⟨0, 576, 32, 0, 0, true, false, false⟩,
+        ⟨0, 512, 544, 0, 0, true, false, false⟩,
+        ⟨0, 576, 96, 0, 0, true, false, false⟩]
+    k := 6, words := #[], base := 32, consts := [], hints := [], stmt := [], stmtRow := 0,
+    header := 0, wiring := [], wiringRow := 0 }
+
+#guard
+    let e : Expr := { atoms := [64], prods := [(512, 576), (544, 576)] }
+    exampleCircuit.isZero e { rows := [2], scaled := [(1, 576)] } &&
+    exampleCircuit.isZero e { rows := [2], scaled := [(1, 544)] } == false &&
+    exampleCircuit.isZero {} { scaled := [(2, 0)] } == false
+
+#guard
+    let p := Reg.long [([512, 544, 576], 1)]
+    exampleCircuit.agrees p 128 { expand := [3, 4] } &&
+    exampleCircuit.agrees p 128 { expand := [4] } == false
+
+#assert_std_axioms Circuit.agrees_val Circuit.addScaled_val Circuit.check_ok Circuit.check_size Circuit.check_stmt Circuit.check_sound Circuit.check_zero Circuit.check_lanes Shown.covers_says Shown.all_covers Shown.custody_covers Shown.custody_words compile
 
 end PanZk.Zkvm.LastProofSteps
