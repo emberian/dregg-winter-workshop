@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Whole.RecordedFactors
+import SolanaLift.Whole.RecordedSeed
 import SolanaLift.Whole.RecordedRows
+import SolanaLift.Whole.KnownRead
 import SolanaLift.LastProof.CircuitRuns
 
 /-!
@@ -13,7 +14,8 @@ uses the full field and the plan's computed distances.
 
 A conflict in an authenticated row is reported before constructing a view.
 A discrepancy in the closing arithmetic exhibits the first wrong input
-to an update of the weight. It remains to exclude those discrepancies.
+to an update of the weight. The seed and every coordinate factor agree.
+The seven products and the opening batches remain to be identified.
 Only the phase draws in `Hit` have a counting bound. Table identity and the
 fixed cells enter at `evidence`, after `accepted`.
 -/
@@ -69,7 +71,6 @@ structure RecordedOpening (R : Room Ext) (c : Check Ext P) (p : Plan) (I state :
   size : p.k = R.circuit.k
   cols : p.cols = colsOf R.circuit
   fits : p.cols.isSome = true → R.circuit.base + 64 ≤ 2 ^ p.k
-  known : KnownInputs p (RecordedOpening.cap R p) I
   statement : c.stmt = (stmtOf I).take 32
   padding : ∀ j, 32 ≤ j → j < statementWords → get64 I (adr (statementAt + 8*j)) = 0
   challenges : c.coins = Front.coins p (circuitName p (RecordedOpening.cap R p)) I
@@ -93,7 +94,6 @@ def from_rows (R : Room Ext) (c : Check Ext P) {q : Plan}
       (Cap.capBytes {q with cols := colsOf (rowsOnly R.circuit)} (rowsOnly R.circuit) R.hashing))
     {calls : List (MachineCalls.Call a.out)} (runs : MachineCalls.Recorded a calls I state base)
     (load : ∀ x ∈ calls, x.vm.mem.rodata.data = a.out.image.rodata)
-    (known : KnownInputs {q with cols := colsOf R.circuit} (cap R {q with cols := colsOf R.circuit}) I)
     (fits : (colsOf R.circuit).isSome = true → R.circuit.base + 64 ≤ 2 ^ q.k)
     (padding : ∀ j, 32 ≤ j → j < statementWords → get64 I (adr (statementAt + 8*j)) = 0)
     (sound : Opening.OpeningSound {q with cols := colsOf R.circuit} Opening.alphabet OracleView.roots
@@ -109,11 +109,16 @@ def from_rows (R : Room Ext) (c : Check Ext P) {q : Plan}
       (loaded : ∀ x ∈ xs, x.vm.mem.rodata.data = image.out.image.rodata) :
       RecordedOpening R (observed R p I c) p I state base := by
     subst k
-    exact ⟨image, xs, h, loaded, size, rfl, fits, known,
+    exact ⟨image, xs, h, loaded, size, rfl, fits,
       rfl, padding, rfl, rfl, sound⟩
   exact transfer _ same a calls runs load
 
 variable (r : RecordedOpening R c p I state base)
+
+include r in
+/-- The read audit applies to the same plan, input and recorded calls. -/
+theorem known : KnownInputs p (cap R p) I :=
+  KnownInputs.of_recorded r.runs r.load
 
 /-- The fixed tree of the first word is the very one installed in each call. -/
 theorem installed :
@@ -212,6 +217,28 @@ theorem accepted :
   rw [← words, ← ms, ← broke]
   exact e.accepted
 
+include r in
+/-- All initial coordinate factors are proved by `Weight.seed`. It
+suffices to match the inputs to the seven product additions and each
+batch addition. This test does not read the final weight, polynomial,
+claim or outcome of the comparison. -/
+theorem no_fault_of_addends
+    (each : ∀ i, p.n + 1 ≤ i → i < (Weight.schedule p).length →
+      (Weight.actual p (cap R p) I)[i]? = (Weight.expected p (circuitName p (cap R p)) I)[i]?) :
+    ¬ ArithmeticFault R p I := by
+  intro fault
+  obtain ⟨i, lo, hi, _, _, _, _, left, right, ne, _⟩ :=
+    Weight.first_addend r.image.plan fault.2.2
+  exact ne (Prod.mk.inj (Option.some.inj (left.symm.trans ((each i lo hi).trans right)))).2
+
+theorem accepted_of_addends
+    (each : ∀ i, p.n + 1 ≤ i → i < (Weight.schedule p).length →
+      (Weight.actual p (cap R p) I)[i]? = (Weight.expected p (circuitName p (cap R p)) I)[i]?) :
+    collisionAt p (cap R p) I ∨
+    (∃ T, Opening.Close p OracleView.roots (Opening.msOf p 0) (oracle p I 0) T ∧
+      AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ r.Hit := by
+  exact r.accepted.imp_right fun ok => ok.resolve_left (r.no_fault_of_addends each)
+
 /-- Compare inputs to the individual updates only. Neither the final
 weight, the polynomial, nor the decoded acceptance test is compared. -/
 theorem accepted_of_terms
@@ -220,11 +247,7 @@ theorem accepted_of_terms
     collisionAt p (cap R p) I ∨
     (∃ T, Opening.Close p OracleView.roots (Opening.msOf p 0) (oracle p I 0) T ∧
       AcceptsH p.k p.nch (pubOf c.stmt) p.cols T c.coins c.sent) ∨ r.Hit := by
-  rcases r.accepted with clash | fault | checked
-  · exact .inl clash
-  · obtain ⟨i, hi, _, _, left, right, ne, _⟩ := fault.2.2
-    exact (ne (Prod.mk.inj (Option.some.inj (left.symm.trans ((each i hi).trans right)))).2).elim
-  · exact .inr checked
+  exact r.accepted_of_addends fun i _ hi => each i hi
 
 /-- The two additional premises identify the finite table and all five
 fixed blocks. Neither condition is supplied by the receipt's circuit name. -/
@@ -273,7 +296,7 @@ No view with these same committed words can then agree with the run. -/
   rw [same] at verdict
   exact (multi_decoded_iff recd.image.plan bounds aligned loaded ok facts fault.1).mp verdict fault.2.1
 
-#assert_std_axioms from_rows no_substitute columns installed bounded execution accepted accepted_of_terms evidence settled_run
+#assert_std_axioms from_rows known no_substitute columns installed bounded execution accepted no_fault_of_addends accepted_of_addends accepted_of_terms evidence settled_run
 
 end RecordedOpening
 end SolanaLift.SolanaSquared.Whole
