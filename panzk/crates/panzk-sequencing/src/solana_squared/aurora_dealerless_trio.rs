@@ -2314,6 +2314,13 @@ impl DealerlessTrioParty {
                 let rhs = local_mul_gf128_bool(self.delta_rl, self.beav_c_rl[i], (0, 0));
                 t_acc = psi_tab[j].mul(t_acc) ^ (lhs ^ rhs);
             }
+            // Shift the Horner polynomial up by one power of `χ` so `r_gf2` / `mr_gf2` sits alone
+            // at degree 0 and wire `n - 1` sits at degree 1, preventing simultaneous Round-1
+            // errors in `beaver_ma[n - 1]` and `mr_gf2` from cancelling at degree 0.
+            a_r = chi_tab[j].mul(a_r);
+            a_l = chi_tab[j].mul(a_l);
+            m_r = chi_tab[j].mul(m_r);
+            m_l = chi_tab[j].mul(m_l);
             v_gf2_rl[j] = (a_r ^ self.r_gf2_rl[j].0, a_l ^ self.r_gf2_rl[j].1);
             self.m_agg_gf2_rl[j] = (m_r ^ self.mr_gf2_rl[j].0, m_l ^ self.mr_gf2_rl[j].1);
             self.own_t_gf2[j] = t_acc ^ pr.next_u128() ^ pl.next_u128();
@@ -3819,5 +3826,42 @@ mod tests {
     fn dealerless_trio_end_to_end_via_os_identities_kem_and_wire_codec() {
         run_end_to_end_via_kem_and_wire([0, 1, 2], 0, false);
         run_end_to_end_via_kem_and_wire([1, 3, 4], 9, true);
+    }
+
+    #[test]
+    fn horner_degree0_shift_catches_simultaneous_last_wire_and_mask_mac_error() {
+        // Inject the same nonzero additive error `e` into both `beaver_ma[n - 1]` and `mr_gf2`
+        // in Round 1. Without shifting the Horner polynomial by one factor of `χ`, `e` cancels
+        // identically at degree 0 (`χ^0 = 1`) for every challenge `χ`. With the shift, the error
+        // polynomial is `e · χ + e` (nonzero), so the Compare-View MAC check rejects.
+        let cfg = DealerlessTrioConfig::custom(0, false, 16, 16);
+        let mut parties = small_parties(cfg);
+        let mut r1 = routed_round(&mut parties, &[]);
+        let err = 0xdead_beef_cafe_babe_0123_4567_89ab_cdefu128;
+        let TrioMsg::Round1(ref mut m0) = r1[0] else { panic!() };
+        *m0.beaver_ma.last_mut().unwrap() ^= err;
+        m0.mr_gf2[0] ^= err;
+        m0.mr_gf2[1] ^= err;
+
+        let r2 = routed_round(&mut parties, &r1);
+        let r3 = routed_round(&mut parties, &r2);
+        let r4 = routed_round(&mut parties, &r3);
+        let r5 = routed_round(&mut parties, &r4);
+        let TrioMsg::Round5(ref m5_0) = r5[0] else { panic!() };
+        let TrioMsg::Round5(ref m5_1) = r5[1] else { panic!() };
+        let TrioMsg::Round5(ref m5_2) = r5[2] else { panic!() };
+        // Specifically verify Compare-View MAC opening `z_gf2_rl` rejects (not only sacrifice `t_gf2`).
+        for j in 0..2 {
+            assert_eq!(
+                verify_rss_open_u128([m5_0.z_gf2_rl[j], m5_1.z_gf2_rl[j], m5_2.z_gf2_rl[j]])
+                    .unwrap_err(),
+                FlowError::InconsistentShareCodeword
+            );
+        }
+        for p in &mut parties {
+            let to = p.pos();
+            let inbox: Vec<TrioMsg> = r5.iter().filter_map(|m| m.recipient_view(to)).collect();
+            assert_eq!(p.step(&inbox).unwrap_err(), FlowError::InconsistentShareCodeword);
+        }
     }
 }
