@@ -27,6 +27,16 @@ fn sample<T>(name: &str, times: usize, mut f: impl FnMut() -> T) -> T {
     result
 }
 
+#[test]
+fn sample_returns_the_last_of_the_requested_calls() {
+    let mut calls = 0;
+    let last = sample("counter", 3, || {
+        calls += 1;
+        calls
+    });
+    assert_eq!((calls, last), (3, 3));
+}
+
 fn shape(name: &str, circuit: &LoadedSlabCircuit) {
     let (words, and, mul, reads, calls) = circuit.mosaic_cost_counts();
     println!("SIZE {name} words={words} and_rows={and} mul_rows={mul} reads={reads} calls={calls}");

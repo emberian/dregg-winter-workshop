@@ -539,6 +539,8 @@ ssq33-routed-spends	panzk-zkvm	lib	-	solana_squared::routed_nullifiers solana_sq
 ssq-doctor	solana-squared-node	lib	-	ops::doctor::tests	light	-	--nocapture
 ssq-doctor	solana-squared-node	test:doctor	-	doctor_checks_the_deployment	light	-	--nocapture
 ssq-node	solana-squared-node	lib	-	l1::tests deploy::tests cli::tests ops::tests keys::tests config::profile_tests health::tests net::tests inputs::flow_admission prove::tests	light	-	--nocapture
+ssq-node	solana-squared-node	lib	-	core::stake_tests:: demo_seed::maker::tests:: follow::tests:: inputs::a_batch_that_opens watch::tell::tests::	light	-	--nocapture
+ssq-node	solana-squared-node	test:multi_node_e2e	-	maker::	heavy	GATE_GB=16	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	net::tests::success_envelopes_preserve_the_wire_values	light	-	--exact
 ssq-node	solana-squared-node	test:multi_node_e2e	-	nine_processes a_dead_committee a_counter_crosses faults:: outside:: terms::	heavy	-	--nocapture --test-threads=1
 ssq-node	solana-squared-node	lib	-	book::tests core::sequencer:: core::bodies::tests core::committee::tests core::shelf::tests core::finals::tests core::producers::tests core::observer::tests wal::tests purse::tests terms::tests	light	-	--nocapture
@@ -602,6 +604,7 @@ ssq-home	panzk-zkvm	test:solana_squared_e2e	devnet	a_program_and_a_house	light	-
 ssq-home	panzk-zkvm	lib	-	solana_squared::home::	light	-	-
 fast-gate	dsig-field	lib	-	par::	light	-	-
 fast-gate	dsig-binfield	lib	-	pcs:: pcs_plan::	light	-	-
+provercore	dsig-binfield	lib	-	zk_pcs::tests::	light	-	-
 fast-gate	dsig-slab	lib	-	binext_mul adjacent_link keccak_in_place hidden::	light	-	-
 fast-gate	dsig-slab	lib	-	word_and_co ragged_outer word_ops::tests::the_ word_ops::tests::a_ word_ops::tests::lean_wprg_word_and_mul_codec_roundtrip_and_negative_checks	light	-	-
 fast-gate	dsig-slab	test:slab	-	-	light	-	-
@@ -1113,7 +1116,7 @@ sealed-inputs	solana-squared-node	lib	-	anchor::tests tickets::tests honest_core
 sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture
 l1-epoch-envelope	panzk-zkvm	lib	-	solana_squared::slot_encrypt::l1_epoch_envelope::tests::	light	-	--nocapture
 sealed-inputs	panzk-zkvm	lib	-	a_seats_secret_reads_back	light	-	-
-sealed-inputs	solana-squared-node	test:samasika_consensus	-	private::whoever_wins private::who_waits	light	-	--nocapture
+sealed-inputs	solana-squared-node	test:samasika_consensus	-	a_member_that_knows_a_quorums_prevotes private::	heavy	GATE_GB=16	--nocapture
 identity	dregg-id	test:verify_cursor	-	-	light	-	-
 condenser	dragons-breath-condenser	lib	-	condenser_net:: net_pool:: wire::	light	-	-
 condenser	dragons-breath-condenser	lib	-	dead_drop:: dead_drop_net::	light	-	-
@@ -1179,3 +1182,5 @@ ssq-prop-log	solana-squared-node	lib	-	durable_properties::	light	-	-
 ssq-way-out	solana-squared-node	lib	-	l1::way_out::tests::each_owner_has_theirs_out_of_a_frozen_proof_vault	light	-	--nocapture
 ssq-locked-batches	solana-squared-node	lib	-	book::tests::locked_generated:: a_step_through_a_door what_comes_in_at_a_door a_sealed_payment_that_a_node a_batch_is_of_the_state a_blind_name_pays	light	SSQ_BOOK_CASES=150	--nocapture
 zolean-ports	panzk-zkvm	lib	-	vk_registry::tests::standalone_and_single_shard_certificates_share_export_and_import_rules	light	-	--exact
+integrator	tree:scripts	node	-	test_integrator.test.mjs	light	-	-
+protocol-benchmarks	panzk-zkvm	example:protocol_benchmarks	-	sample_returns_the_last_of_the_requested_calls	light	-	--exact
