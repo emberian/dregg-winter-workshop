@@ -259,10 +259,11 @@ fn build_fixture_json() -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn wire_rss_and_allocation_benchmark() {
     // Commitment pins for the fixture (EXPECTED_DIGEST reflects the 8-byte OnL1 run fee field in FlowPaid;
-    // EXPECTED_LOCKED, EXPECTED_MADE, and EXPECTED_ROSTER_ROOT match the pre-HexBytes 32c6dc04e baseline bit-for-bit).
+    // EXPECTED_LOCKED and EXPECTED_ROSTER_ROOT match the pre-HexBytes 32c6dc04e baseline bit-for-bit; EXPECTED_MADE is of the
+    // script's tail without the draw of the block before, which 01a046ab29 took out of `again::Script`).
     const EXPECTED_DIGEST: &str = "cc3be8e0ce06e30b63f83a002de621904a458c56e155c53711ce9ff607f35ee7712b7c8a861759a4d67fd33c793ecb24df4e";
     const EXPECTED_LOCKED: &str = "9a8e9a87da0bd5035a215768fe6c686c3f9c492d22ab6eed6a1293d6fe497458c0f41ae099f5e4dc12aec5fbaba57dc276ee";
-    const EXPECTED_MADE: &str = "02d576548dfe1f989fda293854b158b783fa5528823651c95bfdcc44f6ed012836e0d0779203428bec9ef832ce4e6e0ba7d9";
+    const EXPECTED_MADE: &str = "2a372734c9fd8fb2c6b779aef4bfae7aa2d542ffd5bb4a2435fd9269cbaf391074049b3da4152275dc343f35f68a3c9ebdf4";
     const EXPECTED_ROSTER_ROOT: &str = "1c2441362e3097b9f0d0857cb134f83d07f0da90278bd6cbfd3f242482228b2f";
 
     let (fixture_json, flow_paid_bytes) = build_fixture_json();
