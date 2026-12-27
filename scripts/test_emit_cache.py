@@ -318,6 +318,18 @@ mod tests {
             self.assertNotEqual(first, state["emitted"]["rev"])
             self.assertFalse((I.ARTS / "reader/gen/goes").exists())
 
+    def test_lake_executable_root_in_sibling_directory(self):
+        self.write("lean/lakefile.toml", 'name = "sample"\n[[lean_exe]]\nname = "writer"\nroot = "Write"\nsrcDir = "../bench"\n')
+        self.write("scripts/artifacts.tsv", "tiny/zklean\tlean\tlean\twriter\t> @OUT@/reader/value\treader/value\t1\t-\n")
+        for value in ("one", "two"):
+            path = self.write("bench/Write.lean", f'def main : IO Unit := IO.print "{value}"\n')
+            os.utime(path, (1, 1))
+            self.assertIn("1 ran", self.call("tiny/zklean"))
+            self.assertEqual((self.root / "reader/value").read_text(), value)
+            again = self.call("tiny/zklean")
+            self.assertIn("1 verified in place", again)
+            self.assertNotIn("lake build", again)
+
     def test_unknown_command_is_never_reused(self):
         self.write("scripts/artifacts.tsv", "custom/x\tcmd\t.\tcat input >\t@OUT@/reader/value\treader/value\t1\t-\n")
         for value in ["old", "new"]:

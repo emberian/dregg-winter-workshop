@@ -106,6 +106,14 @@ def lake_record(project, target):
         return dict(artifact=sha(binary))
     files = set()
     projects = {project}
+    # Lake writes the executable root's object under build/ir even when
+    # lean_exe.srcDir puts that source outside the package directory.
+    config = Path(project) / "lakefile.toml"
+    roots = {}
+    if config.is_file():
+        for exe in tomllib.loads(config.read_text()).get("lean_exe", []):
+            if exe.get("name") == target and exe.get("srcDir"):
+                roots[exe.get("root", target).replace(".", "/")] = exe["srcDir"]
     # Lake 4.37.1, Build/Executable.lean and Build/Common.lean. A fetched
     # (synthetic) trace omits inputs, so cannot attest to a source inventory.
     objects = re.findall(r'"([^"]+?)/\.lake/build/ir/([^"]+)\.c\.o(?:\.export)?"', json.dumps(trace.get("inputs")))
@@ -114,7 +122,11 @@ def lake_record(project, target):
             proj = str(Path(base).resolve().relative_to(ROOT))
         except ValueError:
             return dict(artifact=identity)
-        name = f"{proj}/{module}.lean"
+        folder = roots.get(module, ".") if proj == project else "."
+        try:
+            name = str((Path(proj) / folder / f"{module}.lean").resolve().relative_to(ROOT))
+        except ValueError:
+            return dict(artifact=identity)
         if not Path(name).is_file():
             return dict(artifact=identity)
         files.add(name)
@@ -299,6 +311,9 @@ def key(job, records, results, graph):
                 raise ValueError("no Lake source inventory for runtime imports")
             inputs.append(record["inputs"])
     for path in sorted(set(re.findall(r"@SRC@/([\w./+-]+)", cmd)) - {"target"}):
+        if job["target"] == "zklean-bench-export" and re.search(
+                r"(?m)^\s*(?:(?:public|meta)\s+)*import\s", Path(path).read_text()):
+            raise ValueError("benchmark imports modules at runtime")
         inputs.append([path, tree(path)])
     # Include transitive feeds too: a consumer can read a grandparent under @OUT@.
     inputs.extend((n, digest(results[n])) for n in sorted(job["before"]))
