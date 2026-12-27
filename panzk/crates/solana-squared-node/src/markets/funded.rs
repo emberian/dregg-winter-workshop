@@ -65,10 +65,18 @@ impl RootBookOrderRecord {
     }
 }
 
+struct Solution {
+    result: RootBookClearingRecord,
+    outputs: Vec<Vec<DrgPool5Note>>,
+    // The aggregate schedule and its solution. These commitments alone
+    // authorize no debit from any participant.
+    clearing: Option<[Root; 2]>,
+}
+
 fn solve(
     env: &Env, e: &MarketsEnv, orders: &[RootBookOrderRecord], seq: u64,
     clear_scale: u64, budget: usize,
-) -> Result<(RootBookClearingRecord, Vec<Vec<DrgPool5Note>>), String> {
+) -> Result<Solution, String> {
     if clear_scale == 0 {
         return Err("root book price scale must be positive".into());
     }
@@ -116,14 +124,25 @@ fn solve(
     e.root_book
         .verify_clearing(key, &batch, seq, &shares, clear_scale, &price, &fills)
         .map_err(|err| format!("root book verify clearing: {err:?}"))?;
+    // Use exactly the recovered channel capacities the solver received.
+    // Every three-good schedule must fit the registered shape. Fail closed
+    // if any slot, price or fill fails the circuit, including on replay.
+    let clearing = if e.root_book.goods() == 3 {
+        let report = e.root_book.clearing_report(key, &batch, seq, &shares, clear_scale, &price, &fills)?;
+        report.check_registered()?;
+        Some([report.before(), report.after()])
+    } else {
+        None
+    };
     let outputs = e
         .root_book
         .verify_settlement_escrows(&batch, &price, &fills, &openings)
         .map_err(|err| format!("root book settlement escrows: {err:?}"))?;
     let order_count = orders.len();
-    Ok((RootBookClearingRecord {
+    let result = RootBookClearingRecord {
         seq, orders: order_count, prices_num: price.num, prices_denom: price.denom, fills,
-    }, outputs))
+    };
+    Ok(Solution { result, outputs, clearing })
 }
 
 fn summary(rec: &RootBookClearingRecord) -> Value {
@@ -138,6 +157,7 @@ fn summary(rec: &RootBookClearingRecord) -> Value {
 
 pub struct Plan {
     result: RootBookClearingRecord,
+    clearing: Option<[Root; 2]>,
     message: [u8; 50],
     slot: u64,
     transactions: Vec<Transaction>,
@@ -207,11 +227,14 @@ pub fn plan(
         signers.push(owner);
     }
 
-    let (result, outputs) = solve(env, e, &rows, seq, scale, budget)?;
+    let Solution { result, outputs, clearing } = solve(env, e, &rows, seq, scale, budget)?;
     if result.fills.iter().all(|&n| n == 0) { return Err("no root fills".into()); }
     opening.u64_slice(&result.prices_num);
     opening.u64(result.prices_denom);
     opening.u64_slice(&result.fills);
+    // The v1 signed opening already fixes the venue, scale, owners,
+    // quantities, prices and fills from which both projections are derived.
+    // Keep its bytes stable so replay can check existing funded signatures.
     let header = opening.finish();
     let mut transactions = Vec::new();
     let mut owners = Vec::new();
@@ -254,7 +277,7 @@ pub fn plan(
         transactions.push(t);
     }
     let message = fill_message(&env.inst, &claims)?;
-    Ok(Plan { result, message, slot, transactions, owners, signers, create })
+    Ok(Plan { result, clearing, message, slot, transactions, owners, signers, create })
 }
 
 impl Plan {
@@ -264,6 +287,12 @@ impl Plan {
 
     pub(super) fn view(&self, settled: bool) -> Value {
         let mut result = summary(&self.result);
+        if let Some([pending, cleared]) = self.clearing {
+            result["clearing"] = json!({
+                "pending": hex::encode(address_of(&pending)),
+                "cleared": hex::encode(address_of(&cleared)),
+            });
+        }
         result["settled"] = json!(settled);
         result["slot"] = json!(dec(self.slot));
         result["message_hex"] = json!(hex::encode(self.message));

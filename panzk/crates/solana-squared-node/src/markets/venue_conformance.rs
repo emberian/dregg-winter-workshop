@@ -181,11 +181,23 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
     let q = ask(&n, request(orders.clone())).unwrap();
     assert_eq!(q["settled"], false);
     assert_eq!(q["legs"].as_array().unwrap().len(), 6);
+    let roots = &q["clearing"];
+    for field in ["pending", "cleared"] {
+        assert_eq!(hex::decode(roots[field].as_str().unwrap()).unwrap().len(), 32);
+    }
+    assert_ne!(roots["pending"], roots["cleared"]);
+    let mut changed = orders.clone();
+    changed[0]["lots"][0] = json!(1);
+    let other = ask(&n, request(changed)).unwrap();
+    assert_ne!(roots["pending"], other["clearing"]["pending"]);
+    assert_ne!(roots["cleared"], other["clearing"]["cleared"]);
+    let other_message = hex::decode(other["message_hex"].as_str().unwrap()).unwrap();
     let msg = hex::decode(q["message_hex"].as_str().unwrap()).unwrap();
     let submit = |a, b| serde_json::from_value::<MarketAct>(json!({
         "act":"root_book_settle", "orders":orders, "scale":100, "search_budget":4096, "signatures":[a,b]
     })).unwrap();
     assert!(n.refused(submit(seller.sign(&msg), buyer.sign(&msg))).contains("root fill signature"));
+    assert!(n.refused(submit(buyer.sign(&other_message), seller.sign(&msg))).contains("root fill signature"));
     assert_eq!(n.state.to_bytes(), before);
     let cash = |n: &Net, u: &User| n.has(&u.at(0), NATIVE)[0];
     let (a, b) = (cash(&n, &buyer), cash(&n, &seller));
@@ -196,6 +208,7 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
     assert_eq!((r["settled"].clone(), r["indicative"].clone()), (json!(true), json!(false)));
     assert_eq!(r["proofMode"], "committee_checked");
     assert_eq!(q["legs"], r["legs"]);
+    assert_eq!(q["clearing"], r["clearing"]);
     let rec = n.m().root_last.as_ref().unwrap();
     assert_eq!(rec.orders, 2);
     assert_eq!(view(&n.member, &n.state)["rootBook"]["lastClear"]["indicative"], false);
@@ -215,6 +228,16 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
     let proofs = &batch.proofs[i..i+6];
     // Even a balanced pair of cash legs is not an authorization to leave out the goods.
     let check = |c: &[Claim], p: &[Proof]| stripped(&n.member.world, &n.member.of, c, p);
+    assert!(check(claims, &[]).is_err());
+    for omitted in 0..proofs.len() {
+        let mut missing = proofs.to_vec();
+        missing.remove(omitted);
+        assert!(check(claims, &missing).is_err());
+        let mut stale = proofs.to_vec();
+        let Proof::RootFill(fill) = &mut stale[omitted] else { unreachable!() };
+        fill.signature[0] ^= 1;
+        assert!(check(claims, &stale).is_err());
+    }
     assert!(check(&claims[..2], &proofs[..2]).unwrap_err().contains("truncated"));
     let mut altered = claims.to_vec();
     altered.swap(2, 3);
@@ -224,7 +247,9 @@ fn funded_root_batch_settles_two_tiers_and_two_goods_or_nothing() {
         if let Proof::RootFill(f) = p { f.count = 2; }
     }
     assert!(check(&claims[..2], &shortened).unwrap_err().contains("signature"));
+    let settled = n.state.to_bytes();
     assert!(n.refused(act).contains("root fill signature"));
+    assert_eq!(n.state.to_bytes(), settled);
 }
 
 #[test]
