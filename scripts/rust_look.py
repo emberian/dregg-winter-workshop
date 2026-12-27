@@ -49,7 +49,7 @@ def document(path):
 def modules(source):
     # Include inline modules and multiline declarations. Be conservative about
     # path attributes, include! and macro-generated modules.
-    return re.findall(r'[^\n]*?\bmod\s+(?:r#)?\w+\s*[;{]|\bpath\s*=\s*[^\]\n]+|\binclude!\s*[^\n]+', source)
+    return re.findall(r'(?m)^[^\n]*?\bmod\s+(?:r#)?\w+\s*[;{]|\bpath\s*=\s*[^\]\n]+|\binclude!\s*[^\n]+', source)
 
 
 def validate(root, changes):
@@ -176,9 +176,14 @@ def preview(ra, changes, edit):
 
 def query(ra, req):
     changes, op = req['changes'], req.get('op', 'look')
+    originals = validate(ra.root, changes)
     if not changes or len(changes) > 12:
         raise ValueError('name 1 to 12 Rust files')
-    originals = validate(ra.root, changes)
+    parent = req.get('parent', originals)
+    if parent != originals:
+        if parent.keys() != changes.keys():
+            raise ValueError('incomplete candidate parent')
+        validate(ra.root, parent)
     opened = {}
 
     def enter(path, old):
@@ -215,17 +220,28 @@ def query(ra, req):
                 if f:
                     locations.append((f, start['line'] + 1, start['character'] + 1))
             return {'references': sorted(set(locations))}
-        result = []
-        for path in opened:
-            result.extend((path, *e) for e in delta(ra.diagnostics[path], errors(ra, path)))
+        # Compare to the built generation and, if different, to the input
+        # files on fetched main. A reformat can move a pre-existing error
+        # inside the edit. Avoid paying for a third pull on the common miss.
+        after = {p: errors(ra, p) for p in opened}
+        novel = {p: list(delta(ra.diagnostics[p], after[p])) for p in opened}
+        if parent != originals and any(novel.values()):
+            for path, text in parent.items():
+                if text != changes[path]:
+                    change(path, text, 3)
+            for path, found in novel.items():
+                if found:
+                    from_parent = set(delta(errors(ra, path), after[path]))
+                    novel[path] = [x for x in found if x in from_parent]
+        result = [(p, *e) for p in opened for e in novel[p]]
         return {'errors': result[:30], 'users': callers, 'total': total, 'items': count,
                 'examined': done}
     finally:
         # Restore synchronously on the LSP stream, even on a cancelled pull.
         # didClose alone schedules a disk read which can race the next didOpen.
         for path, old in opened.items():
-            if path in changes and changes[path] != old:
-                change(path, old, 3)
+            if path in changes and (changes[path] != old or parent[path] != old):
+                change(path, old, 4)
             ra.notify('textDocument/didClose', document(path))
 
 
@@ -266,7 +282,13 @@ def question(args, top):
         paths = git('diff', '--name-only', '-z', '--no-renames', rev + '^', rev).decode().split('\0')
         gone = set(git('diff', '--name-only', '-z', '--no-renames', '--diff-filter=D', rev + '^', rev).decode().split('\0'))
         changes = {f: None if f in gone else git('show', rev + ':' + f).decode() for f in paths if relevant(f)}
-        return {'changes': changes}
+        added = set(git('diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', rev + '^', rev).decode().split('\0'))
+        if added.intersection(changes) or gone.intersection(changes):
+            reasons = [f'{p}: new file' for p in sorted(added.intersection(changes))]
+            reasons += [f'{p}: deletion' for p in sorted(gone.intersection(changes))]
+            raise ValueError(', '.join(reasons))
+        parent = {f: git('show', rev + '^:' + f).decode() for f in changes}
+        return {'changes': changes, 'parent': parent}
     files = args.files
     req = {'op': 'look'}
     if args.references or args.rename:
@@ -318,10 +340,14 @@ def client(argv, top, boxes, ssh):
         wire = (json.dumps(req, ensure_ascii=False) + '\n').encode()
         if len(wire) > 12 << 20:
             raise ValueError('question exceeds 12 MiB')
-        hosts = [args.box] if args.box else random.sample(boxes, min(2, len(boxes)))
+        hosts = [args.box] if args.box else random.sample(boxes, len(boxes))
+        deadline = time.monotonic() + (8 if args.candidate else 23)
         for host in hosts:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError('quick look timed out')
             proc = subprocess.run([*ssh(host), 'python3 -B /usr/local/lib/dww-look/rust_look_pool.py ask'],
-                                  input=wire, capture_output=True, timeout=8 if args.candidate else 23)
+                                  input=wire, capture_output=True, timeout=remaining)
             data = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout else {'skipped': 'unavailable'}
             if data.get('skipped') not in ('warming up', 'unavailable', 'busy'):
                 break

@@ -44,7 +44,7 @@ class Fake:
             assert f in self.open
             old = {'code': 'E0609', 'message': 'old', 'severity': 1, 'range': loc}
             items = [old]
-            if self.open['lib.rs'] == 'fn b() {}':
+            if self.open['lib.rs'].strip() == 'fn b() {}':
                 if self.cancel:
                     raise TimeoutError()
                 if f == 'user.rs':
@@ -68,6 +68,11 @@ class QuickLook(unittest.TestCase):
         self.assertEqual(result['errors'], [('user.rs', 'E0004', 'new', 1, 4)])
         self.assertEqual(self.ra.open, {})
         self.assertEqual((self.root / 'lib.rs').read_text(), 'fn a() {}')
+
+    def test_parent_already_has_the_error_on_a_reformatted_line(self):
+        req = {'changes': {'lib.rs': 'fn b() {}'}, 'parent': {'lib.rs': 'fn b() {} '}}
+        self.assertEqual(look.query(self.ra, req)['errors'], [])
+        self.assertEqual(self.ra.open, {})
 
     def test_restore_on_cancel_and_next_lane(self):
         self.ra.cancel = True
@@ -110,8 +115,12 @@ class QuickLook(unittest.TestCase):
     def test_candidate_does_not_read_working_copy(self):
         rev = '0' * 40
         args = argparse.Namespace(candidate=rev)
-        with patch('change_plan.git', side_effect=[b'lib.rs\0gone.rs\0README.md\0', b'gone.rs\0', b'fn exact() {}']):
-            self.assertEqual(look.question(args, self.root)['changes'], {'lib.rs': 'fn exact() {}', 'gone.rs': None})
+        with patch('change_plan.git', side_effect=[b'lib.rs\0README.md\0', b'', b'fn exact() {}', b'', b'fn parent() {}']):
+            self.assertEqual(look.question(args, self.root),
+                             {'changes': {'lib.rs': 'fn exact() {}'}, 'parent': {'lib.rs': 'fn parent() {}'}})
+        with patch('change_plan.git', side_effect=[b'gone.rs\0new.rs\0', b'gone.rs\0', b'', b'new.rs\0']):
+            with self.assertRaisesRegex(ValueError, 'new.rs: new file, gone.rs: deletion'):
+                look.question(args, self.root)
 
 
 if __name__ == '__main__':
