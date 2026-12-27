@@ -300,3 +300,13 @@ each one before hashing. These are the SHA-256 values on both sides.
 This covers compiled library test names and ignored flags under the
 features selected by these invocations. It does not compare assertion
 bodies or execute the full suites.
+
+I separately compared the text of parenthesized Rust assertion macros
+in the affected `src` trees. All 10,577 occurrences matched across the
+first sequencing cut. All 5,990 matched across the node cut. Of 10,738
+in the VM and ledger cut, two differed after stripping whitespace.
+They read `root_book_digests.txt` and the withheld rows fixtures. Both
+differences were relative paths into the original artifacts directory.
+After resolving those paths all occurrences matched. This source scan
+counts duplicate assertions and includes production code. It cannot
+prove that changes to the functions called by a test preserve behavior.
