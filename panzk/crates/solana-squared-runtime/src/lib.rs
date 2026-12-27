@@ -54,6 +54,8 @@ pub mod deploy;
 pub mod doors;
 pub mod durable;
 pub mod da;
+/// The last state of a frozen network, for whoever leaves it without a node.
+pub mod exit_file;
 pub mod explorer;
 pub mod faucet;
 pub mod follow;

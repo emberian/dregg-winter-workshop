@@ -369,6 +369,21 @@ fn private_notes_are_found_after_whichever_batch_the_vault_froze() {
         let mine = history.unspent(&Keys::new(sk, &view), &account, pool.shielded.asset);
         assert_eq!(mine.len(), pays[..last].iter().filter(|p| **p).count(), "after batch {last}");
         assert!(mine.iter().all(|o| o.note.amount == pool.pays[0]));
+        // And so does whoever has the file that the follower leaves, with what Solana says of the vault.
+        let file = std::fs::read(f.dir.join(crate::exit_file::NAME)).unwrap();
+        let mut rest = file.strip_prefix(crate::exit_file::MAGIC).unwrap();
+        let mut take = |n: usize| {
+            let (a, b) = rest.split_at(n);
+            rest = b;
+            a
+        };
+        assert_eq!(u64::from_le_bytes(take(8).try_into().unwrap()), last as u64);
+        let n = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+        let ledger = Ledger::from_snapshot_bytes(take(n)).unwrap();
+        assert_eq!(ledger.commitment(), f.at.ledger.commitment());
+        let n = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+        assert_eq!(serde_json::from_slice::<Told>(take(n)).unwrap(), told);
+        assert!(rest.is_empty());
     };
     for last in 1..=pays.len() {
         let dir = tempfile::tempdir().unwrap();

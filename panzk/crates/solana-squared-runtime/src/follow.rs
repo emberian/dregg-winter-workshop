@@ -212,6 +212,7 @@ struct Follower {
     steps: Vec<Step>,
     /// So many of them lead to an entry that Solana has had. One after those may be another than Solana will take, if members signed two.
     sure: usize,
+    dir: PathBuf,
     batches: Records,
     marks: Records,
     at: At,
@@ -230,6 +231,8 @@ struct Follower {
     marked: u64,
     /// The ledger before a batch that Solana has not come to. It goes to the disk when Solana has, for the one that is here then is a later one.
     due: Option<(u64, Vec<u8>)>,
+    /// Whether the end of a frozen network is written down here ([`crate::exit_file`]).
+    ended: bool,
     /// Whether it tried to make the notes' history of a frozen vault of the batches here ([`Self::notes_back`]): once is enough.
     back: bool,
     l1: Option<(L1VaultSnapshot, Instant)>,
@@ -332,7 +335,7 @@ impl Follower {
                 kept.ledger.root() == *root && verify_below_tree(&kept.ledger, &kept.below, code).is_ok()
             });
         }
-        let mut f = Follower { m, anchor, steps, sure: 0, batches, marks, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
+        let mut f = Follower { m, anchor, steps, sure: 0, dir: dir.into(), ended: false, batches, marks, at, notes, pool, of, below_code, below, agreed: 0, marked: 0, due: None, back: false, l1: None, l1_trouble: None, sources, lead: None, wrong: None };
         f.reload(u64::MAX)?;
         Ok(f)
     }
@@ -555,6 +558,9 @@ impl Follower {
             if frozen && self.at.next == n && self.pool.is_some() && self.notes.before(n) != Some(n) && !std::mem::replace(&mut self.back, true) {
                 self.notes_back().unwrap_or_else(|e| eprintln!("the notes' history before batch {n} is not to be made of the batches here: {e}"));
             }
+            if frozen && self.at.next == n && !self.ended {
+                self.end()?;
+            }
             let due = self.marked + if frozen { 1 } else { MARK };
             if self.at.next == n && n >= due {
                 self.marks.put(LEDGER, &self.at.to_bytes()).map_err(disk)?;
@@ -570,6 +576,18 @@ impl Follower {
         let from = self.agreed;
         self.throw_away(from)?;
         Err(format!("the batches from {from} on that were given here do not lead to the state that Solana settled before batch {n}, though the committee signed them: they are thrown away"))
+    }
+
+    /// Write down the end of the frozen network that this ledger is of, for those who leave when no follower answers either. Without the notes' history it waits: a server may still tell it.
+    fn end(&mut self) -> Result<(), String> {
+        let notes = self.notes.told(self.at.next, [0; 3]);
+        if self.pool.is_some() && notes.is_none() {
+            return Ok(());
+        }
+        crate::exit_file::keep(&self.dir, &crate::exit_file::bytes(self.at.next, &self.at.ledger, notes.as_ref())).map_err(disk)?;
+        self.ended = true;
+        eprintln!("whoever has {} and Solana leaves with everything, without a node: hand it to anybody", self.dir.join(crate::exit_file::NAME).display());
+        Ok(())
     }
 
     /// Why what is shown here may not be all there is.
