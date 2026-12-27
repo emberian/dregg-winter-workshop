@@ -45,6 +45,8 @@ mod out;
 mod sealed;
 #[path = "lean_vault/settle.rs"]
 mod settle;
+#[path = "lean_vault/solvency.rs"]
+mod solvency;
 #[path = "lean_vault/stakers.rs"]
 mod stakers;
 #[path = "lean_vault/tokens.rs"]
