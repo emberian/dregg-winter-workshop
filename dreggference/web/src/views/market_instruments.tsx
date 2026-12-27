@@ -11,7 +11,7 @@ import { base58, count, decimal, money, said, short, sol } from "../format";
 import { MarketClient, signingRequest, type MarketOrder, type Portfolio, type SettlementQuote } from "../lib/node";
 import { type DealerQuote, type Fill, Q62, dealerGrid, dealerHull, densityQ62, foundingSubsidy, prepareDealer, projectedPrices, splineBasis, uint } from "../lib/q3_protocols";
 import { actionFee, bearerAction, type BearerOrder, type BearerQuote, checkBearer, liveOpening, lpOrder, readGauge, type GaugeReply, followedHeads, gaugeAt, venueSnapshot } from "../lib/venue";
-import { Choice, Copy, CopyButton, Facts, Field, Go, Panel, Rows, bad, doing, good } from "../ui";
+import { Choice, Copy, CopyButton, Facts, Field, Go, Outcome, Panel, Rows, bad, doing, good } from "../ui";
 
 type Desk = {
   chain: Chain; all: Markets;
@@ -57,7 +57,19 @@ function publicKey(input: string) {
 
 // No signing key enters this page. A compatible account signer reviews the
 // action and independently reconstructs the next-slot bearer signing message.
-function Bearer(p: { desk: Desk; order: BearerOrder; label: string; name: string; account?: [() => string, (s: string) => void] }) {
+/** An act of the visitor's wallet on a venue. It is of the panel and not of the form: the batch that does it changes the quote, and with it the form is made again, which would lose what came of the act
+ *  and let it be pressed a second time while it is under way. */
+function acts(desk: Desk) {
+  let next: { name: string; order: BearerOrder } | undefined;
+  const of = doing(async () => {
+    const { name, order } = next!;
+    await desk.session.act(l => l.bearer(name, order.action, q => checkBearer(q, order)));
+    desk.refresh();
+    return "Done. It is in your public account.";
+  });
+  return { of, start: (name: string, order: BearerOrder) => { if (of.state().is !== "busy") { next = { name, order }; void of.start(); } } };
+}
+function Bearer(p: { desk: Desk; by: ReturnType<typeof acts>; order: BearerOrder; label: string; name: string; account?: [() => string, (s: string) => void] }) {
   const [key, setKey] = p.account ?? createSignal("");
   const [sig, setSig] = createSignal("");
   const [salt, setSalt] = createSignal(fresh());
@@ -101,17 +113,12 @@ function Bearer(p: { desk: Desk; order: BearerOrder; label: string; name: string
     return "Action accepted by the node.";
   });
   const session = p.desk.session, own = () => { const a = good(session.view()?.account); return a?.mine && !session.elsewhere() ? a : undefined; };
-  const act = doing(async () => {
-    const order = p.order;
-    await session.act(l => l.bearer(p.name, order.action, q => checkBearer(q, order)));
-    p.desk.refresh();
-    return "Done. It is in your public account.";
-  });
+  const busy = () => p.by.of.state().is === "busy";
   const exceeds = () => [p.order.cash, p.order.cash - actionFee, p.order.token?.amount ?? 0n].some(v => v <= -Q62 || v >= Q62);
   return <Show when={!exceeds()} fallback={<p role="alert">Reduce the quantity. The transfer including the fee exceeds the ledger limit.</p>}>
     <Show when={own()} fallback={<p class="empty"><a href="#/you">Open your public account</a> to do this with it.</p>}>
       <p class="fine">With your public account, for a network fee of {sol(actionFee)}. Everybody can see it.</p>
-      <Go of={act} name={p.name} busy="Sending…" disabled={!online()} />
+      <button type="button" class="primary" disabled={!online() || busy()} aria-busy={busy()} onClick={() => p.by.start(p.name, p.order)}>{busy() ? "Sending…" : p.name}</button>
     </Show>
     <details class="desk-sign"><summary>{p.label}</summary>
     <p class="fine">An external signer is required. The node sees your public account and order. Network fee {sol(actionFee)}.</p>
@@ -192,6 +199,7 @@ function Sign(p: { desk: Desk; order: MarketOrder }) {
 }
 
 export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
+  const act = acts(p.desk);
   const [leg, select] = createSignal(0), [buy, setBuy] = createSignal(false);
   const [qty, setQty] = createSignal(""), [depth, setDepth] = createSignal("");
   const m = () => p.market, d = () => m().dealer;
@@ -221,6 +229,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
     </Show>
     <Show when={!grid().spline || !d()}>
     <Panel title="Scoring dealer" side={<small>Local Q62 quote</small>}>
+    <Outcome of={act.of} />
     <Show when={d()} fallback={<Show when={m().dealer === null && !m().outcome} fallback={<p class="empty">{m().dealer === undefined ? "This node does not publish dealer state." : "This market has settled."}</p>}>
       <p>No dealer has been funded here. The founding subsidy covers all {grid().states.length} outcomes, including failure.</p>
       <Field name="Liquidity parameter b" value={depth()} set={setDepth} numeric unit="lamports" />
@@ -248,7 +257,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
         <Show when={good(preview())}>{q => <>
           <Facts of={[["Dealer fee", sol(q().quote.fee)], ["Before network fee", amount(-q().order.cash)],
             ["Inventory after", q().quote.inventoryAfter[leg()]]]} />
-          <Bearer desk={p.desk} order={q().order} name={buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
+          <Bearer desk={p.desk} by={act} order={q().order} name={buy() ? "Buy from the dealer" : "Sell to the dealer"} label="Sign elsewhere" />
         </>}</Show>
       </Show>
     </>}</Show>
@@ -283,6 +292,7 @@ function basketOrder(market: ClaimMarket, slot: string, fill: Fill, net: bigint)
 
 /** The market fixes knots and settlement ticks. Edit the basket, never the contract. */
 function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
+  const act = acts(p.desk);
   const m = () => p.market, d = () => m().dealer, names = () => m().of.legs;
   const [strategy, setStrategy] = createSignal<Strategy | undefined>("Smooth Forecast");
   const [weights, setWeights] = createSignal(preset(names().length, "Smooth Forecast"));
@@ -423,6 +433,7 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
           <Show when={projected()}>{v => <> The density scale peaks at {percent(v().peak)}.</>}</Show></p>
       </div>
       <div class="curve-ticket">
+        <Outcome of={act.of} />
         <Choice name="Basket direction" of={[["buy", "Buy basket"], ["sell", "Sell basket"]]} value={side()} set={setSide} />
         <Field name="Units at 100% weight" numeric value={size()} set={setSize} />
         <Show when={bad(scale()) ?? bad(pricer()) ?? bad(preview())}>{e => <p role="status">{e()}</p>}</Show>
@@ -437,7 +448,7 @@ function Curve(p: { desk: Desk; market: ClaimMarket; grid: Grid }) {
             ? "Carathéodory hull verified at current prices (" + d()!.hullAtoms.length + " support points)."
             : "Current hull unverified. Density and basket orders paused."}</p>
           <p class="fine">Payouts model the basket at expiry. A dealer trade moves public bearer units, separate from private claim notes.</p>
-          <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} order={t().order} name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
+          <Show when={certified() && trade()}>{t => <Bearer desk={p.desk} by={act} order={t().order} name={side() === "buy" ? "Buy this basket" : "Sell this basket"} label="Sign elsewhere" />}</Show>
           <Show when={m().outcome}><p>This market has settled. The chart shows hypothetical payoffs.</p></Show>
         </Show>
         <details><summary>Basket by leg</summary><Facts of={names().map((name, i) => [name, count(lots()[i]!)])} /></details>
@@ -820,6 +831,7 @@ function Gauges(p: { g: GaugeReply }) {
 }
 
 export function LiveGauge(p: { desk: Desk }) {
+  const act = acts(p.desk);
   const account = createSignal("");
   const [selected, select] = createSignal("");
   const [epoch, setEpoch] = createSignal("");
@@ -886,6 +898,7 @@ export function LiveGauge(p: { desk: Desk }) {
       </Show>
       <Show when={live.loading}><p role="status">Updating rewards…</p></Show>
       <Show when={bad(result())}>{e => <p role="alert">{e()}</p>}</Show>
+      <Outcome of={act.of} />
       <Show when={gauge()}>{g => <div class="desk-split">
         <Gauges g={g()} />
         <div>
@@ -921,7 +934,7 @@ export function LiveGauge(p: { desk: Desk }) {
             <p class="desk-line"><strong>{mode() === "deposit" ? "You deposit" : "You receive"}</strong>
               <span>{sol(v().order.cash < 0n ? -v().order.cash : v().order.cash)}
                 <Show when={v().order.token}>{t => <> + {fmt(t().amount < 0n ? -t().amount : t().amount)} of {asset(t().asset)}</>}</Show></span></p>
-            <Bearer desk={p.desk} account={account} order={v().order} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
+            <Bearer desk={p.desk} by={act} account={account} order={v().order} name={mode() === "exit" ? "Exit these shares" : "Buy these shares"} label="Sign elsewhere" />
           </>}</Show>
           <h3>Accrued per share</h3>
           <Facts of={[["Fees (" + asset(g().venue.quote) + ")", perShare(g().venue.feePerShareQ62)],

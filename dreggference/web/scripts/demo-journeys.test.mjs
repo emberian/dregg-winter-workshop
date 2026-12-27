@@ -536,7 +536,9 @@ row("liquidity: a share of a venue's liquidity bought with the page's wallet, an
   await v.account(); await v.money();
   await page.getByRole("button", { name: "Liquidity & rewards", exact: true }).click();
   await desk.getByLabel(/Shares to mint/).fill("1");
-  await v.said(desk, "Buy these shares", /^Done\./);
+  await desk.getByRole("button", { name: "Buy these shares", exact: true }).click();
+  // The batch that sells the share changes the quote, and the form with it. What came of the act stays.
+  await until("the page says what came of it", async () => { await v.noFailure(); return await desk.locator(".outcome[data-is=done]", { hasText: /^Done\./ }).count(); });
   // Others may buy shares beside this one. What this account has is what the exit of the page asks the node for.
   await until("the venue has the share", async () => BigInt((await venue()).totalShares) > BigInt(before.totalShares));
   await desk.getByRole("button", { name: "Exit shares", exact: true }).click();
