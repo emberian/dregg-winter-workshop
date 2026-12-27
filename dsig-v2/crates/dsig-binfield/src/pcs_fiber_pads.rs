@@ -1135,7 +1135,7 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
         gf2_rank
     }
 
-    fn check<E: ChallengeField>(label: &str, plan: UniformPlan, expect_first_try: bool) {
+    fn check<E: ChallengeField>(label: &str, plan: UniformPlan, expected_attempt: usize) {
         let f0 = plan.f0();
         let rb = plan.row_bits();
         let s = plan.pad_bits;
@@ -1170,10 +1170,10 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
             t
         };
 
-        // 2. Retry on `UniformError::GeneralPosition` (on 19/q must succeed on attempt 1; on tight
-        //    square 18/c, every rejected draw must ALSO have Lean `padRowMatrix` rank < 320!).
+        // Pin the seeded retry sequence. The tight 18/c row has a square pad
+        // matrix, and its first draw leaves the caller's transcript untouched.
         let mut chosen = None;
-        for attempt in 1..=32usize {
+        for attempt in 1..=expected_attempt {
             let z: Vec<E> = (0..bv).map(|_| rand_at(&mut rng)).collect();
             let lean_code_pt: Vec<E> = [&z[..6], &z[6 + rb..], &z[6..6 + rb]].concat();
             assert_eq!(plan.code_point(&z), lean_code_pt, "{label}: code_point matches codePointList");
@@ -1187,21 +1187,21 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
             match plan.open_hidden_batch_encoded(&bound, &state, &claim, None, FiberWire::Full, &mut t_open) {
                 Ok(proof) => {
                     assert_eq!(lean_rk, E::BITS, "{label}: accepted attempt {attempt} must have full binary rank");
-                    if expect_first_try {
-                        assert_eq!(attempt, 1, "{label}: expected 0 retries");
-                    }
+                    assert_eq!(attempt, expected_attempt, "{label}: seeded retry sequence changed");
+                    assert_eq!(t_open.challenge_ext(), t_coins.challenge_ext(), "{label}: accepted transcript");
                     chosen = Some((attempt, z, lean_code_pt, claim, proof, proof2, coins));
                     break;
                 }
                 Err(UniformError::GeneralPosition) => {
-                    assert!(!expect_first_try, "{label}: unexpected GeneralPosition rejection on attempt {attempt}");
+                    assert!(attempt < expected_attempt, "{label}: unexpected rejection on attempt {attempt}");
+                    assert_eq!(t_open.challenge_ext(), make_t().challenge_ext(), "{label}: refused transcript");
                     assert!(lean_rk < E::BITS, "{label}: rejected attempt {attempt} must have deficient binary rank (got {lean_rk})");
                 }
                 Err(e) => panic!("{label}: unexpected error {e:?}"),
             }
         }
         let (attempt, z, lean_code_pt, claim, proof, proof2, coins) =
-            chosen.expect("shipped plan must open within 32 attempts");
+            chosen.expect("shipped plan must open on the expected attempt");
         println!("{label}: opened on attempt {attempt}, Lean padRowMatrix rank = {}", E::BITS);
 
         let mut t_ver = make_t();
@@ -1279,14 +1279,14 @@ fn shipped_plan_maps_and_checks_match_lean_bridge() {
         );
     }
 
-    check::<BinExt>("for_slab_128(19, Qrom128)", UniformPlan::for_slab_128(19, BinTarget::Qrom128).unwrap(), true);
-    check::<BinExt>("for_slab_128(18, Classical128)", UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap(), false);
+    check::<BinExt>("for_slab_128(19, Qrom128)", UniformPlan::for_slab_128(19, BinTarget::Qrom128).unwrap(), 1);
+    check::<BinExt>("for_slab_128(18, Classical128)", UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap(), 2);
     for plan in machine_spend_plans() {
         // Include the word-claim weight used by the slab, on the bank's first 64 free words.
         let mut rng = SplitMix64::new(0x9001_5e3d ^ plan.f0() as u64);
         let (claims, words, coins) = random_opening_at::<BinExt192>(&plan, 1, true, plan.params.queries, &mut rng);
         assert!(plan.general_position(&claims, words.as_ref(), &coins));
-        check::<BinExt192>(&format!("Pool5Spend Common128 Chain f0={}", plan.f0()), plan, true);
+        check::<BinExt192>(&format!("Pool5Spend Common128 Chain f0={}", plan.f0()), plan, 1);
     }
 }
 

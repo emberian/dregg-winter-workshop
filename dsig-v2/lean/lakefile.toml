@@ -136,3 +136,8 @@ globs = ["AuditProbe.+"]
 [[lean_exe]]
 name = "slab-upgrade-source"
 root = "SlabUpgradeSource"
+
+# Single-claim ZKU1 coin decision for dsig-binfield.
+[[lean_exe]]
+name = "uniform-coin-emit"
+root = "UniformCoinEmit"

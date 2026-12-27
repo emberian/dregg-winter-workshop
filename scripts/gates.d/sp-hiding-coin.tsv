@@ -1,0 +1,1 @@
+sp-hiding	dsig-binfield	lib	-	pcs::uniform::coin_checks::tests::projected_family_fallback_matches_scalar_elimination	light	DSIG_CLMUL=portable	--exact

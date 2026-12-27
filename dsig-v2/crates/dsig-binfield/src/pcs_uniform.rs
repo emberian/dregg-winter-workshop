@@ -63,6 +63,9 @@
 //! of `320 K + 20 f0 - 5` vectors of that length.
 
 use super::*;
+
+#[path = "pcs_uniform_checks.rs"]
+mod coin_checks;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::clmul::wasm_clmul;
 
@@ -184,7 +187,7 @@ impl FlatMatrix {
 
     /// Forward row-echelon elimination (upper triangular, skipping back-elimination above pivots)
     /// on the first `n` columns; returns the pivot column of each leading row. Used by lazy
-    /// null-space extraction in [`UniformPlan::pad_row_rank`] where only `<= E::WORDS` free columns
+    /// null-space extraction in [`UniformPlan::pad_matrix_rank`] where only `<= E::WORDS` free columns
     /// need back-substitution.
     fn forward_echelon(&mut self, n: usize) -> Vec<usize> {
         let rows = self.rows;
@@ -1119,6 +1122,10 @@ impl UniformPlan {
     /// in the last `J` rows, and the final evaluation fixes that block's
     /// aggregate when its top selector is nonzero (`bankRow_all_rounds_zero`).
     ///
+    /// The five public checks run together via the Lean-emitted coin program
+    /// (`Dsig.Crypto.UniformCoinChecks.emitted_iff_runtimeChecksOk`). The rank kernels
+    /// supply counts and can short-circuit at full rank without deciding on retry.
+    ///
     /// The raw `c0`/`c2` pairs are dependent. In particular, the first `c0`
     /// after the pad block still multiplies values from the same block.
     /// A rank test on every bit of every pair would always refuse.
@@ -1139,11 +1146,10 @@ impl UniformPlan {
             return Err(UniformError::InfeasibleShape);
         }
         let mut trial = t.clone();
-        let (mut proof, coins) = self.open_inner(Some(bound), state, core::slice::from_ref(claim), words, &mut trial)?;
-        let top = 6 + self.row_bits() + self.uniform_rows.trailing_zeros() as usize;
-        if claim.0[top..].contains(&E::ZERO) || self.pad_row_rank(&claim.0, &coins.queries) != E::BITS {
-            return Err(UniformError::GeneralPosition);
-        }
+        let (mut proof, coins) = self.open_checked(
+            Some(bound), state, core::slice::from_ref(claim), words, &mut trial,
+            |claims, code_words, coins| self.hidden_checks(&claim.0, claims, code_words, coins),
+        )?;
         if wire == FiberWire::Reduced {
             reduced::reduce(&self.params, &mut proof, &coins)?;
         }
@@ -1151,18 +1157,23 @@ impl UniformPlan {
         Ok(proof)
     }
 
+    /// Pre-emission reference for the differential tests. The high factor used to be
+    /// checked inside the rank computation. It is now a separate program instruction.
+    #[cfg(test)]
+    pub(super) fn pad_row_rank<E: ChallengeField>(&self, point: &[E], queries: &[usize]) -> usize {
+        if point[6 + self.pad_bits..6 + self.row_bits()].contains(&E::ONE) {
+            return 0;
+        }
+        self.pad_matrix_rank(point, queries)
+    }
+
     /// Rank over `GF(2)` of the folded bit value on one row's pad kernel.
     /// Every bank row uses this same matrix. The fiber rows are the first
     /// `pad_len` entries of `UniformShiftSolver`'s `fiber_eqs` up to a nonzero
     /// row factor. Dropping that factor preserves the kernel. No witness word
     /// enters, and the space used is independent of the table height.
-    fn pad_row_rank<E: ChallengeField>(&self, point: &[E], queries: &[usize]) -> usize {
+    fn pad_matrix_rank<E: ChallengeField>(&self, point: &[E], queries: &[usize]) -> usize {
         let s = self.pad_bits;
-        // The high word variables of a pad block are all zero, so the
-        // common factor is `prod(1 + r)`. It must be invertible.
-        if point[6 + s..6 + self.row_bits()].contains(&E::ONE) {
-            return 0;
-        }
         let len = 1usize << s;
         let subs = self.params.subspaces(self.params.word_vars + 1);
         let mut mat = FlatMatrix::zeros(queries.len(), len);
@@ -1267,6 +1278,22 @@ impl UniformPlan {
         words: Option<&WordClaim<E>>,
         t: &mut BinTranscript,
     ) -> Result<(BinPcsProof<E>, OpeningCoins<E>), UniformError> {
+        self.open_checked(bound, state, claims, words, t, |claims, words, coins| {
+            self.general_position(claims, words, coins)
+        })
+    }
+
+    /// Check the drawn coins before publishing the transcript. The hidden-batch
+    /// caller retains the table-order point as well as these code-order claims.
+    fn open_checked<E: ChallengeField>(
+        &self,
+        bound: Option<&BoundStatement>,
+        state: &BinProverState,
+        claims: &[(Vec<E>, E)],
+        words: Option<&WordClaim<E>>,
+        t: &mut BinTranscript,
+        checks: impl FnOnce(&[(Vec<E>, E)], Option<&WordClaim<E>>, &OpeningCoins<E>) -> bool,
+    ) -> Result<(BinPcsProof<E>, OpeningCoins<E>), UniformError> {
         if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
             return Err(BinPcsError::Claims.into());
         }
@@ -1283,7 +1310,7 @@ impl UniformPlan {
             Some(b) => open_bound_with_coins(b, state, &claims, words.as_ref(), &mut t_try)?,
             None => open_with_coins(&self.params, state, &claims, words.as_ref(), &mut t_try)?,
         };
-        if !self.general_position(&claims, words.as_ref(), &coins) {
+        if !checks(&claims, words.as_ref(), &coins) {
             return Err(UniformError::GeneralPosition);
         }
         *t = t_try;
@@ -1528,8 +1555,28 @@ impl UniformPlan {
     /// bound (step 2 of the module's header), or it has no syzygy. `claims` and `words` are the
     /// opening's (committed indices).
     pub(super) fn family<E: ChallengeField>(&self, claims: &[(Vec<E>, E)], words: Option<&WordClaim<E>>, coins: &OpeningCoins<E>) -> Option<Family<E>> {
+        let shape = self.check_shape_at(E::WORDS, claims.len(), coins.queries.len())?;
+        // The rows' weights `(c_v0, c_v1)`: the polynomial after the stage of the row that is `1`.
+        let weights = self.uniform_row_weights(claims, words, coins);
+
+        // Step 2 of the header: the pencil reaches every polynomial at the least degree it can.
+        // A pivot in every row of `eliminate` gives that reach: `Dsig.Crypto.RowRank.reaches_of_rank`
+        // (`eliminate` and `pencil_flat` as `RowRank.eliminate`, `RowRank.pencilMat`).
+        let j = self.uniform_rows;
+        let n0 = E::WORDS.div_ceil(j - E::WORDS);
+        let mut reach = Self::pencil_flat(&weights, n0);
+        if reach.eliminate(j * n0).len() != E::WORDS * (n0 + 1) {
+            return None;
+        }
+        self.family_from_weights(claims, words, coins, weights, shape)
+    }
+
+    /// No pencil decision here. Hidden batches obtain it from the emitted program.
+    fn family_from_weights<E: ChallengeField>(
+        &self, claims: &[(Vec<E>, E)], words: Option<&WordClaim<E>>, coins: &OpeningCoins<E>,
+        weights: Vec<(E, E)>, (deg, multiples, col_bits): (usize, usize, usize),
+    ) -> Option<Family<E>> {
         let (f0, j, rows) = (self.f0(), self.uniform_rows, self.rows());
-        let (deg, multiples, col_bits) = self.check_shape_at(E::WORDS, claims.len(), coins.queries.len())?;
         let folds = &coins.folds[..f0];
         let subs = self.params.subspaces(self.params.word_vars + 1);
         let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
@@ -1549,17 +1596,6 @@ impl UniformPlan {
         claims.iter().for_each(|_| eta_pow *= coins.eta);
         let dual = words.map(|w| w.dual(eta_pow));
 
-        // The rows' weights `(c_v0, c_v1)`: the polynomial after the stage of the row that is `1`.
-        let weights = self.uniform_row_weights(claims, words, coins);
-
-        // Step 2 of the header: the pencil reaches every polynomial at the least degree it can.
-        // A pivot in every row of `eliminate` gives that reach: `Dsig.Crypto.RowRank.reaches_of_rank`
-        // (`eliminate` and `pencil_flat` as `RowRank.eliminate`, `RowRank.pencilMat`).
-        let n0 = E::WORDS.div_ceil(j - E::WORDS);
-        let mut reach = Self::pencil_flat(&weights, n0);
-        if reach.eliminate(j * n0).len() != E::WORDS * (n0 + 1) {
-            return None;
-        }
         let generators = Self::syzygy_generators(&weights, deg);
         if generators.is_empty() {
             return None;
@@ -1731,82 +1767,58 @@ impl UniformPlan {
         // here as well, since callers can pass committed indices directly to this method.
         // A singular minor tells us nothing about the remaining rows: use the full test.
         let data_rows = self.rows() - self.uniform_rows;
+        if words.is_none_or(|w| w.terms.iter().all(|&(i, _)| (i & (self.rows() - 1)) < data_rows))
+            && family.view_rank(target_rank, true, &mut trace) == target_rank
+        {
+            return true;
+        }
+        family.view_rank(total, false, &mut trace) == target_rank
+    }
+}
+
+impl<E: ChallengeField> Family<E> {
+    /// Rank of the first `count` member views. With `project`, omit exactly the
+    /// last round's c0 limbs (UniformShippedBridge.dropLastC0).
+    fn view_rank(&self, count: usize, project: bool, trace: &mut PhaseTrace) -> usize {
+        let need = self.unit_stride;
+        let (skip, dropped) = if project { (need - 4 * E::WORDS, E::WORDS) } else { (need, 0) };
+        let cols = need - dropped;
         let use_tower_family = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().is_none()) && {
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            { target_rank >= 32 }
+            { cols >= 32 }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            { target_rank >= 32 && crate::clmul::clmul_tier() == "portable" }
+            { cols >= 32 && crate::clmul::clmul_tier() == "portable" }
         };
-        if words.is_none_or(|w| w.terms.iter().all(|&(i, _)| (i & (self.rows() - 1)) < data_rows)) {
-            let c0 = need - 4 * E::WORDS;
-            if use_tower_family {
-                let rk = crate::gf256_rank::forward_rank_family_gf64(
-                    &family.unit,
-                    family.unit_stride,
-                    self.uniform_rows,
-                    family.vw.len(),
-                    &family.generators,
-                    &family.members[..target_rank],
-                    c0,
-                    E::WORDS,
-                );
-                trace.lap(format_args!("general position: tower-fused {target_rank} x {target_rank} rank {rk}"));
-                if rk == target_rank {
-                    return true;
-                }
-            } else {
-                let mut square = FlatMatrix::zeros(target_rank, target_rank);
-                let fill = |off: usize, part: &mut [GF2_64]| {
-                    let mut full = vec![GF2_64::ZERO; need];
-                    for (k, dst) in part.chunks_exact_mut(target_rank).enumerate() {
-                        family.view_into(off / target_rank + k, &mut full);
-                        dst[..c0].copy_from_slice(&full[..c0]);
-                        dst[c0..].copy_from_slice(&full[c0 + E::WORDS..]);
-                    }
-                };
-                if target_rank * target_rank < (1 << 16) {
-                    fill(0, &mut square.data);
-                } else {
-                    par::for_each_aligned_chunk_mut(&mut square.data, target_rank, 8, fill);
-                }
-                trace.lap(format_args!("general position: {target_rank} x {target_rank} views"));
-                if square.forward_rank(target_rank) == target_rank {
-                    trace.lap(format_args!("general position: rank {target_rank} of {target_rank}"));
-                    return true;
-                }
-            }
-        }
         if use_tower_family {
             let rank = crate::gf256_rank::forward_rank_family_gf64(
-                &family.unit,
-                family.unit_stride,
-                self.uniform_rows,
-                family.vw.len(),
-                &family.generators,
-                &family.members,
-                need,
-                0,
+                &self.unit, need, self.weights.len(), self.vw.len(), &self.generators,
+                &self.members[..count], skip, dropped,
             );
-            trace.lap(format_args!("general position: tower-fused {total} x {need} rank {rank} of {target_rank}"));
-            return rank == target_rank;
+            trace.lap(format_args!("general position: tower-fused {count} x {cols} rank {rank}"));
+            return rank;
         }
-        let mut mat = FlatMatrix::zeros(total, need);
-        if total * need < (1 << 16) {
-            for (i, dst) in mat.data.chunks_exact_mut(need).enumerate() {
-                family.view_into(i, dst);
-            }
-        } else {
-            par::for_each_aligned_chunk_mut(&mut mat.data, need, 8, |off, part| {
-                let row_base = off / need;
-                for (k, dst) in part.chunks_exact_mut(need).enumerate() {
-                    family.view_into(row_base + k, dst);
+        let mut mat = FlatMatrix::zeros(count, cols);
+        let fill = |off: usize, part: &mut [GF2_64]| {
+            let mut full = if project { vec![GF2_64::ZERO; need] } else { Vec::new() };
+            for (k, dst) in part.chunks_exact_mut(cols).enumerate() {
+                if project {
+                    self.view_into(off / cols + k, &mut full);
+                    dst[..skip].copy_from_slice(&full[..skip]);
+                    dst[skip..].copy_from_slice(&full[skip + dropped..]);
+                } else {
+                    self.view_into(off / cols + k, dst);
                 }
-            });
+            }
+        };
+        if count * cols < (1 << 16) {
+            fill(0, &mut mat.data);
+        } else {
+            par::for_each_aligned_chunk_mut(&mut mat.data, cols, 8, fill);
         }
-        trace.lap(format_args!("general position: {total} x {need} views"));
-        let rank = mat.forward_rank(need);
-        trace.lap(format_args!("general position: rank {rank} of {target_rank}"));
-        rank == target_rank
+        trace.lap(format_args!("general position: {count} x {cols} views"));
+        let rank = mat.forward_rank(cols);
+        trace.lap(format_args!("general position: rank {rank} of {cols}"));
+        rank
     }
 }
 
@@ -2439,13 +2451,14 @@ mod tests {
         assert_eq!(t.challenge_ext(), before_challenge, "transcript must be untouched on InfeasibleShape");
     }
 
-    fn rand_e<E: ChallengeField>(rng: &mut SplitMix64) -> E {
+    pub(super) fn rand_e<E: ChallengeField>(rng: &mut SplitMix64) -> E {
         let w: Vec<GF2_64> = (0..E::WORDS).map(|_| GF2_64(rng.next_u64())).collect();
         E::from_words(&w)
     }
 
     fn check_rank_fallback<E: ChallengeField>(
         plan: &UniformPlan,
+        point: &[E],
         code_claims: &[(Vec<E>, E)],
         code_words: &WordClaim<E>,
         coins: &OpeningCoins<E>,
@@ -2467,6 +2480,8 @@ mod tests {
         let probe = std::rc::Rc::new(RequireFull::default());
         with_binpcs_accelerator(probe.clone(), || {
             assert!(plan.general_position(code_claims, Some(code_words), coins));
+            assert_eq!(probe.0.take(), [true, false]);
+            assert!(plan.hidden_checks(point, code_claims, Some(code_words), coins));
             assert_eq!(probe.0.take(), [true, false]);
             // A direct caller that names a uniform row must go straight to the full check.
             let mut touches_uniform = code_words.clone();
@@ -2514,6 +2529,20 @@ mod tests {
         let mut tp = BinTranscript::new(b"bound-uniform");
         let bound_p = bind_hdr(&mut tp, &comm_a);
         let (proof_a, coins) = plan.open_bound_with_coins(&bound_p, &state_a, &claims, Some(&words), &mut tp).expect("general position");
+        // The projected family assumes the checked word claim never touches
+        // uniform rows, and the program reads a full table-order point.
+        let mut invalid = words.clone();
+        invalid.terms[0].0 = n_words - 1;
+        let mut short = claims[0].clone();
+        short.0.pop();
+        for (claim, wc) in [(&claims[0], &invalid), (&short, &words)] {
+            let mut t = BinTranscript::new(b"bound-uniform");
+            let bound = bind_hdr(&mut t, &comm_a);
+            let before = t.clone().challenge_ext();
+            let err = plan.open_hidden_batch_encoded(&bound, &state_a, claim, Some(wc), FiberWire::Full, &mut t);
+            assert!(matches!(err, Err(UniformError::Pcs(BinPcsError::Claims))));
+            assert_eq!(t.challenge_ext(), before);
+        }
         // Check the hidden-batch bank-row pad rank on top of `general_position`.
         // A Boolean pad point reads a single bit and cannot span the extension;
         // zero high-word or top-row selectors must also be refused.
@@ -2592,7 +2621,7 @@ mod tests {
         }
         let code_claims = plan.code_claims(&claims);
         let code_words = plan.code_words(&words);
-        check_rank_fallback(plan, &code_claims, &code_words, &coins);
+        check_rank_fallback(plan, &z, &code_claims, &code_words, &coins);
         let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
         let monos = vec![(StreamingEq::new_monomial(&code_claims[0].0[6..]), E::ONE)];
         let dual = code_words.dual(coins.eta);
@@ -2769,7 +2798,7 @@ mod tests {
 
     /// Reference scalar nested-Vec elimination (the pre-SIMD baseline) for differential testing
     /// and speedup measurement against [`FlatMatrix::eliminate`].
-    fn eliminate_scalar_ref(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
+    pub(super) fn eliminate_scalar_ref(rows: &mut [Vec<GF2_64>], n: usize) -> Vec<usize> {
         let mut pivots = Vec::new();
         for c in 0..n {
             let r = pivots.len();
