@@ -144,8 +144,8 @@ is a row that copies three. Sixteen rows are public: `1`,
   folds and last code word (`Dsig.Spine.BinPcsQueryGeneric`, equal to `BinPcsVerify`'s at `GF(2^320)`) and its canopy-path query phase over
   `TurboSHAKE256`; or the coins fell in a counted case. That verifier's soundness is `binPcs_opening_sound`, which takes
   `CWYZ26_AffineBaseFoldSound` as `verify_opening_sound` does for `GF(2^320)`. One side condition depends on the shape: `TwReg` of the code's
-  table, decided by the kernel for folds 5, 4, 4, 3 (`TransparentOpeningTwRegShape`); the binary proof the last proof is of, folds 6, 5, 5 at
-  rate `2^-8`, needs its own line there.
+  table, decided by the kernel for folds 5, 4, 4, 3, for `large` with folds 6, 5, 5 and for custody with folds 6, 4, 4
+  (`TransparentOpeningTwRegShape`).
 * **Lean, the program** (`SolanaLift/LastProof`, `Wired.lean`): the whole check as sBPF, for a plan and a circuit's commitment, which `SolanaLift.LastProof.Cap` makes from the rows (`circuitCap`: the fixed words' code on the first round's points and its tree; `capBytes_eq`: the transform and tasks that compute it give those bytes; `fixed_of_cells`: a table with the cells it commits to has `Fixed`).
 * **Rust** (`dsig-v2/crates/dsig-lastproof`): the prover; circuits of `2^6` to `2^8` rows accepted (746,312 to 852,692 units), one of them with the calls of a transcript and two trees' messages in its rows, each with a changed bit in
   every word of the statement and about 200 places of the proof, all refused; a cell that is no digit, a value digit of the other parity, a quotient bit, a
@@ -237,7 +237,7 @@ leaves out what was swapped. Parts the change does not touch differ by seconds b
 **The measurements of this section before the real batch's are of made-up circuits of the same size.** The real one is above, and the
 settlement of one through the node is under *A batch settled by it*.
 
-**The emitted steps are twice the machine's.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
+**Earlier counts of the emitted steps and the machine.** `large` has 81,832 products as Lean emits them, 66,938 after equal ones are shared; today's on-chain
 machine does 34,297, because its key maker loops and shares them in Rust and compares the result with the steps on random words. The table proves the
 steps. Rows by room, at `fe6d9a543`: small 79,465, large 99,628, huge 116,375 (`2^17` rows); open 133,075, claims 137,389, span 139,921, floor 144,375
 (`2^18`). Of these 11,000 to 17,000 a room are the copies of stream values.
@@ -410,7 +410,55 @@ end. Measured on 2026-12-26 on a shared 48-core machine:
 | The batch and its proof | 2.3 s |
 
 A changed bit in any of the frame's 28 words after the vault's key, or in the proof's last byte, gets no receipt, and the vault does not move.
-The room leaves 5,309 rows, about what two regions of the step book cost. A book with more needs a smaller room or a plan of 2^19.
+That version of the room leaves 5,309 rows, about what two regions of the step book cost. A book with more needs a smaller room or a plan of 2^19.
+
+### Where the rows of one custody batch go
+
+The 2026-12-26 measurement above uses the earlier compiler. With the same recorded
+custody input (artifacts of `6f8ea4493`), the compiler at `2a592a2c43` produces
+the following counts. Each line includes the changes above it. The emitter
+checked the rows against the original programs and checked their read order.
+
+| Compiler | Program rows | Rows in use |
+|---|---:|---:|
+| Earlier | 159,373 | 256,835 |
+| Factor quadratic terms | 159,207 | 256,643 |
+| Evaluate shifted products in Newton form | 156,731 | 254,147 |
+| Share pairs across product chains | 149,005 | 246,467 |
+
+At the last line the hash rows start at 149,056, after alignment to 64. They
+occupy 95,817 rows and the remaining stream words occupy 1,594. That leaves
+15,677 spare rows in the same table of 262,144. Fitting 131,072 would require
+saving another 115,395. Even halving the original program rows would leave
+too little room for the hashing.
+
+A gate adds two values and a constant beside its product. Factoring `n`
+products can spend all `n - 1` saved rows forming their sum. The compiler
+uses scaled linear equations for those rewrites. Reassociating three or more
+factors needs higher degrees. The checker expands the specified saved rows
+and compares the resulting polynomials exactly. The hints do not enter
+`LPROWS04`. Changing the gates does change the commitment, so regenerate the
+rows, verifier and name together.
+
+The custody opening has folds 6, 4, 4, six final variables and 29 queries.
+Its three tree heights are 22, 18 and 14. The 2,081 transcript permutations
+take 56,186 rows, the lane columns take 64 and the trees take 39,567. For
+each tree of height `h` with canopy depth `c`, count `2^c - 1` canopy nodes
+and `29 (h - c)` path nodes. A node takes 26 rows. A leaf with `w` words
+before the address takes `27 (1 + floor((w + 1) / 17)) - 1` rows. Its
+width is `2^fold` in the first tree and three times that in later trees.
+
+| Folds | Canopy depth | Tree rows from the schedule |
+|---|---:|---:|
+| 6, 4, 4 | 4 | 40,581 |
+| 6, 4, 4 | 5 | 39,567 |
+| 6, 4, 4 | 7 | 42,531 |
+| 6, 4, 4 | 8 | 50,253 |
+| 8, 6 | 5 | 41,574 |
+| 6, 8 | 5 | 60,308 |
+
+The two-tree entries hold the total fold count and query count fixed.
+The extra permutations for wider leaves outweigh the removed paths.
 
 ## What is left for the real one
 
@@ -421,8 +469,7 @@ The room leaves 5,309 rows, about what two regions of the step book cost. A book
    query phase included, or the coins fell in a counted case. It takes the last proof's own opening as true of the table (WHIR over a prime field),
    that the program computes the checks, and that the commitment a program holds is that of the rows Lean wrote.
 3. **The feature.** Settlement by it is built, for vaults that ask for it, behind the feature `last-proof` (above). It stays there until 1 is done.
-4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the
-   rounds' interpolation, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*).
+4. **Fewer rows.** The table is the emitted steps. Each loop the on-chain machine has and the Lean emitter lacks (tables of `eq` by doubling, the links' runs) is rows to save, with its theorem; at the machine's count the steps of a room might fit `2^16` rows (*estimate*).
    The runs' transcript is the largest part of the hashing (1,646 of `large`'s 1,774 calls), so a shorter transcript is rows twice.
 5. **The prover.** At `2^28` cells the plan in the tree is 26 s of one core, half of it the first code, and near what the processor can do (`prover-ceiling.md`). The dial below applies: the rates `2^-2`, `2^-4` took 47% of the time
    of the plan's at 41% more units on the run.

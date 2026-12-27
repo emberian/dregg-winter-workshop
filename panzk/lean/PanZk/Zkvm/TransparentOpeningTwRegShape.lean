@@ -35,6 +35,21 @@ theorem room_conditions :
 
 example : roomShape.d0 = 30 ∧ roomShape.placeBits = 24 ∧ roomShape.height 1 = 19 ∧ roomShape.height 2 = 14 := by decide
 
-#assert_std_axioms twReg_large twReg_room room_conditions
+/-- The recorded one-batch custody opening has 26 committed variables. Its
+first fold consumes the six column coordinates. The two later folds each
+consume four, leaving six for the final polynomial. -/
+def custodyShape : Shape := ⟨[6, 4, 4], 6, 8, 29, 20, 5, 2⟩
+
+theorem twReg_custody : TwReg custodyShape.tws (custodyShape.folds.sum + custodyShape.final) := by decide +kernel
+
+theorem custody_conditions :
+    (∀ k ∈ custodyShape.folds, 1 ≤ k) ∧ custodyShape.folds ≠ [] ∧ custodyShape.d0 < 64 ∧ custodyShape.placeBits ≤ 56 ∧
+      custodyShape.folds.length < 256 ∧ custodyShape.dig = 2 ∧ 1 ≤ custodyShape.canopy ∧
+      (∀ s, s < custodyShape.folds.length → custodyShape.canopy ≤ custodyShape.height s) := by decide +kernel
+
+example : custodyShape.d0 = 28 ∧ custodyShape.placeBits = 22 ∧ custodyShape.height 1 = 18 ∧
+    custodyShape.height 2 = 14 := by decide +kernel
+
+#assert_std_axioms twReg_large twReg_room room_conditions twReg_custody custody_conditions
 
 end PanZk.Zkvm.TransparentOpeningTwRegShape
