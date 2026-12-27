@@ -6,8 +6,8 @@ import PanZk.Zkvm.SolanaSquaredBook.SettleV3Facts
 /-!
 # A custody vault's settlement is a batch of its ledger
 
-The vault of seven instructions moves its root on a receipt of a last proof. `VaultReceipt` takes that receipt to a run of the custody book, and
-`SettleV3Kernel.custody_settles` takes what a run of that book says to actions of the kernel. Here is the one after the other.
+The vault of seven instructions moves its root on a receipt of a last proof. `VaultReceipt` takes that receipt to acceptance of binary proof streams for the custody book, and
+`SettleV3Kernel.custody_settles_with_good` takes what a run of that book says to actions of the kernel. Here is the one after the other.
 
 * `frameOf stmt`: the 32 public words as the statement that the book is about.
 * `Groundless`: the binary proof under this receipt is one its
@@ -90,6 +90,33 @@ where
       · exact .inl ⟨fun h => ne h.1, link⟩
       · exact .inr (collide_after F rs _ _ link e)
 
+/-- Both chains have the length and digest in question. The competing records
+pass the book's sequence and posting-slot tests for this very statement. -/
+def PrefixConflict (H : Comp) (s : PanZk.Zkvm.SolanaSquared.Book.Settled) (start : Nat)
+    (before : Dg) (own : List Record) : Prop :=
+  ∃ (prev : Dg) (rs : List Record) (ds : List Crossing),
+    rs ≠ own ∧ rs.length = own.length ∧ Taken H s.ref (w64 start) rs ds ∧
+    s.inbox = linked keccakF24 prev rs ∧ s.inbox = linked keccakF24 before own ∧
+    LinksCollide keccakF24 prev rs before own
+
+/-- The cursor, approval and forced replay belong to the very same actions
+and final state that pay the exits. The fuel in the public header is not
+a bound on the length of an arbitrary relational run. -/
+structure CustodyEffects (H : Comp) (Q : Asked) (cfg : Config) (inst : Dg)
+    (s : PanZk.Zkvm.SolanaSquared.Book.Settled) (st : L2State) (own : List Record)
+    (es : List Crossing) (acts : List (Action Seal)) (st' : L2State) : Prop where
+  good : Good st'
+  stateIn : StateIn H Q st'
+  rootIn : RootIn H Q st'
+  cursor : st'.inbox = st.inbox + own.length
+  fits : es.length ≤ 2048
+  count : s.count.toNat = es.length
+  approved : s.committee ≠ Dg.zero → Approved H Q inst s
+  forced : s.committee = Dg.zero →
+    s.rotation = Dg.zero ∧ w64 acts.length = w64 own.length ∧
+      (2 ^ 64 ≤ acts.length ∨ acts.length = own.length ∧ acts = forcedPlan H cfg st own ∧
+        st' = PanZk.Zkvm.SolanaSquared.Mempool.replay cfg (fun _ _ => none) st (own.map (depositOf H)))
+
 section
 variable {P : Type} {R : Room Ext} {c : Check Ext P} {p : Plan} {I state : Bytes} {base : UInt64}
   {program vault receipt : Dg} {r : Past_} {H : Comp} {Q : Asked} {π : Permutation} {cfg : Config}
@@ -119,37 +146,43 @@ theorem MultiEvidence.settles_ledger (e : MultiEvidence R c p I state base) (roo
     (consumed : (frameOf c.stmt).consumedTo = w64 st.inbox + w64 own.length)
     (queue : ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf H own[j])) :
     c.Unlucky R ∨ e.view.Broke ∨ c.Groundless H Q π R ∨ Broken H Q ∨
-      (∃ (prev : Dg) (rs : List Record), LinksCollide keccakF24 prev rs before own) ∨
+      PrefixConflict H (frameOf c.stmt) st.inbox before own ∨
       ∃ (inst : Dg) (here : Word × Word × Word) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
         InstOf π (dgIn c.stmt 0) inst here ∧ Taken H (frameOf c.stmt).ref (w64 st.inbox) own ds ∧
         (frameOf c.stmt).exits = exitRoot keccakF24 (dgIn c.stmt 0) (es.map exitLeaf) ∧ (frameOf c.stmt).count = w64 es.length ∧
         (frameOf c.stmt).total.toNat = solTotal (es.map exitLeaf) ∧
         applyAll cfg (closedBackend H Q π inst) st acts = some st' ∧
-        rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays H) := by
+        rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧ acts.flatMap exitsOf = es.map (fun x => x.pays H) ∧
+        CustodyEffects H Q cfg inst (frameOf c.stmt) st own es acts st' := by
   have words := e.clean_settlement same s
   rcases e.settled_run room same s with run | u | b
   · by_cases ground : SettledBy H Q π (dgIn c.stmt 4) (dgIn c.stmt 0) (frameOf c.stmt)
     · have pre : rootOf H st = dgIn c.stmt 4 := dg_words (under.trans (words.2.2.1.trans (root_words c.stmt 4).symm))
-      rcases custody_settles bc ground g w ri pre with nb | ⟨inst, here, rs, ds, es, prev, io, taken, small, inbox, upTo, exits, count, total, _, _, k⟩
+      rcases custody_settles_with_good bc ground g w ri pre with nb | ⟨inst, here, rs, ds, es, prev, io, taken, small, inbox, upTo, exits, count, total, approved, rotation, k⟩
       · exact .inr (.inr (.inr (.inl nb)))
       · -- As many records as the vault consumed.
         have len : rs.length = own.length := by
           have h := (BitVec.add_right_inj _).mp (upTo.symm.trans consumed)
           have h := congrArg BitVec.toNat h
           simpa only [w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt small, Nat.mod_eq_of_lt few] using h
-        have one : rs = own ∨ LinksCollide keccakF24 prev rs before own := by
-          by_cases ho : own = []
-          · subst ho; exact .inl (List.length_eq_zero_iff.mp len)
-          · have hr : rs ≠ [] := fun h => ho (List.length_eq_zero_iff.mp (by rw [← len, h]; rfl))
-            rw [ite_eq_right hr] at inbox
-            rw [ite_eq_right ho] at chained
-            exact linked_eq keccakF24 rs own prev before len (inbox.symm.trans chained)
-        rcases one with rfl | hit
-        · obtain ⟨acts, st', run, post, paid, _⟩ := k queue
-          refine .inr (.inr (.inr (.inr (.inr ⟨inst, here, ds, es, acts, st', io, taken, exits, count, total, run, ?_, paid⟩))))
-          rw [post]
-          exact (root_words c.stmt 8).trans words.2.2.2.1.symm
-        · exact .inr (.inr (.inr (.inr (.inl ⟨prev, rs, hit⟩))))
+        by_cases eq : rs = own
+        · subst rs
+          obtain ⟨acts, st', run, post, paid, fits, cursor, forced, good, stateIn, rootIn, _⟩ := k queue
+          refine .inr (.inr (.inr (.inr (.inr ⟨inst, here, ds, es, acts, st', io, taken, exits, count,
+            total, run, ?_, paid, good, stateIn, rootIn, cursor, fits, ?_, approved, ?_⟩))))
+          · rw [post]
+            exact (root_words c.stmt 8).trans words.2.2.2.1.symm
+          · rw [count, w64, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt fits (by decide))]
+          · intro z
+            obtain ⟨sameCount, replay⟩ := forced z
+            rw [taken.owes_eq es] at replay
+            exact ⟨rotation z, sameCount, replay⟩
+        · have ho : own ≠ [] := fun h => eq ((List.length_eq_zero_iff.mp (len.trans (by rw [h]; rfl))).trans h.symm)
+          have hr : rs ≠ [] := fun h => ho (List.length_eq_zero_iff.mp (by rw [← len, h]; rfl))
+          rw [ite_eq_right hr] at inbox
+          rw [ite_eq_right ho] at chained
+          have hit := (linked_eq keccakF24 rs own prev before len (inbox.symm.trans chained)).resolve_left eq
+          exact .inr (.inr (.inr (.inr (.inl ⟨prev, rs, ds, eq, len, taken, inbox, chained, hit⟩))))
     · exact .inr (.inr (.inl ⟨run.accepted, ground⟩))
   · exact .inl u
   · exact .inr (.inl b)

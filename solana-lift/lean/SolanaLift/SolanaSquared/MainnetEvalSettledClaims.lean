@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.SolanaSquared.MainnetEvalSettledLedger
 import SolanaLift.Vault.CleanEnqueueChain
+import SolanaLift.SolanaSquared.MainnetEvalHashInputs
 import SolanaLift.Vault.CleanClaimPath
 
 /-!
@@ -15,7 +16,7 @@ settled receipt. The claim's siblings and exit are read from its instruction.
 namespace SolanaLift.SolanaSquared.Whole
 open SolanaLift.Asm SolanaLift.Vault SolanaLift.LastProof Dsig.LastProof.Ext Dsig.Piop
 open SolanaLift.Vault.Clean (SettleInput wordsAt v3StateRoot v3ConsumedSeq v3InboxSeq
-  obMerkleRoot PaysLamports lamportsOf opClaimExit IsVault)
+  obMerkleRoot PaysLamports lamportsOf opClaimExit)
 open PanZk.Zkvm.SolanaSquared (Action Config L2State applyAll)
 open PanZk.Zkvm.SolanaSquared.Book
 open Trjitt Trjitt.Sbpf
@@ -106,7 +107,6 @@ def PaidAt (H : Comp) (u : GuestMem) (D : Nat) (v : Dg) (es : List Crossing) (ac
 theorem settled_claim
     (a : CleanAssumes d) (hr : r ∈ d.setup.runs) (req : SettleInput r vault receipt)
     (s : SettleOnce d.setup.day d.setup.keccak d.setup.asked d.setup.program d.setup.vaults r vault receipt g m A D l)
-    (t : AccountScan.Calls r.runtime)
     (e : MultiEvidence R c p I state base) (room : CustodyRoom R custodyBookWords) (same : ReceiptAt (r.before receipt) state base)
     (bc : BookCfg H Q cfg) {st : L2State} (good : Good st) (w : StateIn H Q st) (ri : RootIn H Q st)
     (under : rootIs (rootOf H st) (wordsAt (r.before vault) v3StateRoot))
@@ -114,37 +114,32 @@ theorem settled_claim
     (ch : Clean.Inbox.Chained st.inbox before rs saved g (A 1))
     (cur : AccountScan.num g (A 1 + (aData + v3ConsumedSeq)) = st.inbox)
     (boundary : Clean.Inbox.BoundaryRecord st.inbox saved g A)
-    (queue : ∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf H rs[j]))
+    (queue : let own := Clean.Inbox.portion g A st.inbox rs
+             ∀ j (hj : j < own.length), cfg.deposits[st.inbox + j]? = some (depositOf H own[j]))
     {S : Runtime} {u₀ u z : GuestMem} {B L : Nat → Nat} {N J len : Nat}
     (T : AccountScan.Calls S) (hash : Hashes S d.setup.keccak) (compat : Clean.ClaimPath.Compatible d.setup.keccak)
-    (walk : Began u₀ u N B L J len) (valid : IsVault u (J + len) (B 0))
+    (walk : Began u₀ u N B L J len)
     (claim : Clean.Dispatched S u z Clean.opClaimExit) (outbox : SameOutbox g A u B) :
     let own := Clean.Inbox.portion g A st.inbox rs
     (PaysLamports u J → lamportsOf z (B 0) + (Clean.ClaimPath.shown u J).amount.toNat = lamportsOf u (B 0)) ∧
     (c.Unlucky R ∨ e.view.Broke ∨ c.Groundless H Q π R ∨ Broken H Q ∨
-      (∃ (prev : Dg) (xs : List Record), LinksCollide keccakF24 prev xs before own) ∨
-      ∃ (inst : Dg) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
-        Taken H (frameOf c.stmt).ref (w64 st.inbox) own ds ∧
-        applyAll cfg (closedBackend H Q π inst) st acts = some st' ∧
-        rootIs (rootOf H st') (wordsAt (r.after vault) v3StateRoot) ∧
-        Lawful cfg (closedBackend H Q π inst) st acts st' ∧ PaidAt H u J (dgIn c.stmt 0) es acts) := by
+      PrefixConflict H (frameOf c.stmt) st.inbox before own ∨
+      ∃ (inst : Dg) (here : Word × Word × Word) (ds es : List Crossing) (acts : List (Action Seal)) (st' : L2State),
+        SettledActions H Q π cfg c.stmt (wordsAt (r.after vault) v3StateRoot) st own inst here ds es acts st' ∧
+        AccountScan.num m (A 1 + (aData + v3ConsumedSeq)) = st'.inbox ∧
+        PaidAt H u J (dgIn c.stmt 0) es acts) := by
+  have valid := claim.claim_vault T.tidy.tidy walk
   obtain ⟨verified, debit⟩ := Clean.ClaimPath.claim_verified T hash compat walk valid claim
   refine ⟨debit, ?_⟩
-  obtain ⟨few, chain, count, -⟩ := settled_prefix (d := d) s t e same ch cur boundary
-  have q : ∀ j (hj : j < (Clean.Inbox.portion g A st.inbox rs).length),
-      cfg.deposits[st.inbox + j]? = some (depositOf H (Clean.Inbox.portion g A st.inbox rs)[j]) := by
-    intro j hj
-    unfold Clean.Inbox.portion at hj ⊢
-    rw [List.getElem_take]
-    exact queue j (by rw [List.length_take] at hj; omega)
-  rcases settled_ledger (π := π) a hr req e room same bc good w ri under _ before few chain count q with
-    h | h | h | h | h | ⟨inst, here, ds, es, acts, st', _, taken, exits, total, _, paid, run, root, laws⟩
+  obtain ⟨few, chain, count, cursor⟩ := settled_prefix (d := d) s (a.calls hr) e same ch cur boundary
+  rcases settled_ledger (π := π) a hr req e room same bc good w ri under _ before few chain count queue with
+    h | h | h | h | h | ⟨inst, here, ds, es, acts, st', batch⟩
   · exact .inl h
   · exact .inr (.inl h)
   · exact .inr (.inr (.inl h))
   · exact .inr (.inr (.inr (.inl h)))
   · exact .inr (.inr (.inr (.inr (.inl h))))
-  refine .inr (.inr (.inr (.inr (.inr ⟨inst, ds, es, acts, st', taken, run, root, laws, ?_⟩))))
+  refine .inr (.inr (.inr (.inr (.inr ⟨inst, here, ds, es, acts, st', batch, cursor.trans batch.effects.cursor.symm, ?_⟩))))
   have vk : dgOf u (.ofNat (B 0 + aKey)) = dgIn c.stmt 0 := outbox.1.trans (receipt_digest (d := d) s e same 0 (by decide))
   have rx : dgOf u (.ofNat (B 1 + (aData + obMerkleRoot))) = (frameOf c.stmt).exits :=
     outbox.2.1.trans (receipt_digest (d := d) s e same 16 (by decide))
@@ -152,14 +147,12 @@ theorem settled_claim
     receipt_word (d := d) s e same 20 (by decide)
   have size : Clean.ClaimPath.count u (B 1) = (frameOf c.stmt).count.toNat :=
     outbox.2.2.trans (AccountScan.num_of cw)
-  rw [vk, rx, exits, size, total] at verified
-  have bound : (w64 es.length).toNat ≤ (es.map exitLeaf).length := by
-    rw [List.length_map, w64, BitVec.toNat_ofNat]
-    exact Nat.mod_le _ _
+  rw [vk, rx, batch.exits, size, batch.effects.count] at verified
+  have bound : es.length ≤ (es.map exitLeaf).length := by simp
   rcases Clean.ExitPath.verified_member verified bound with shown | hit
   · rw [List.getElem?_map] at shown
     obtain ⟨y, hy, eq⟩ := Option.map_eq_some_iff.mp shown
-    exact .inl ⟨y, hy, eq, by rw [paid, List.getElem?_map, hy]; rfl⟩
+    exact .inl ⟨y, hy, eq, by rw [batch.paid, List.getElem?_map, hy]; rfl⟩
   · exact .inr hit
 
 end

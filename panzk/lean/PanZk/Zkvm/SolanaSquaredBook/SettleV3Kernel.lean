@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.SolanaSquaredBook.CustodyInputC
 import PanZk.Zkvm.SolanaSquaredBook.SettleV3Sound
 import PanZk.Zkvm.SolanaSquaredBook.MempoolBook
 
@@ -71,6 +72,45 @@ theorem EntersAs.entryIs {r : Record} {x : Crossing} (h : EntersAs H r x) (c : r
       exact this
     · simp only [depositOf, minted, if_false]
 
+/-- The crossing made by the host, including its single call of carried
+on the record's refund address and mint (also for the zero mint). -/
+def custodyCrossing (H : Comp) (r : Record) : Crossing :=
+  let m := r.mint
+  let kind := custodyKind ⟨m.a⟩ ⟨m.b⟩ ⟨m.c⟩ ⟨m.d⟩ ⟨r.decimals⟩
+  ⟨r.recipient, r.amount, kind.toBitVec, carried H r.refund m⟩
+
+theorem custodyCrossing_enters (H : Comp) (r : Record) : EntersAs H r (custodyCrossing H r) := by
+  have zero : (UInt64.ofBitVec r.mint.a = 0 ∧ UInt64.ofBitVec r.mint.b = 0 ∧
+      UInt64.ofBitVec r.mint.c = 0 ∧ UInt64.ofBitVec r.mint.d = 0) ↔ r.mint = Dg.zero := by
+    generalize r.mint = m
+    cases m
+    simp only [Dg.zero, Dg.mk.injEq, ← UInt64.toBitVec_inj, show (0 : UInt64).toBitVec = 0#64 from rfl]
+  simp only [custodyCrossing, custodyKind, zero]
+  split
+  · rename_i h
+    rw [h]
+    exact .lamports r h
+  · rename_i h
+    exact .tokens r h
+
+/-- The list check consumes one consecutive index for each entry.
+The host uses checked subtraction from the final cursor to get the first. -/
+def custodyOrdered (ref : Word) : Word → List Record → Bool
+  | _, [] => true
+  | i, r :: rs =>
+    custodyInOrder ⟨i⟩ ⟨r.seq⟩ ⟨r.posted⟩ ⟨ref⟩ && custodyOrdered ref (i + 1#64) rs
+
+theorem custody_taken {ref i : Word} {rs : List Record} {ds : List Crossing}
+    (matches_ : ds = rs.map (custodyCrossing H)) (ok : custodyOrdered ref i rs = true) :
+    Taken H ref i rs ds := by
+  subst ds
+  induction rs generalizing i with
+  | nil => exact .nil _
+  | cons r rs ih =>
+    rw [custodyOrdered, Bool.and_eq_true, custodyInOrder, decide_eq_true_eq] at ok
+    exact .cons (congrArg UInt64.toBitVec ok.1.1) (UInt64.le_iff_toNat_le.mp ok.1.2)
+      (custodyCrossing_enters H r) (ih ok.2)
+
 /-- **The records a run walked are the queue's next entries**, where the queue has them at their numbers. -/
 theorem Taken.next {ref : Word} : ∀ {i : Word} {rs : List Record} {ds : List Crossing} (n : Nat), Taken H ref i rs ds → (∀ r ∈ rs, r.Carried Q) →
     (∀ j (hj : j < rs.length), cfg.deposits[n + j]? = some (depositOf H rs[j])) → NextDeposits H Q cfg n ds := by
@@ -90,6 +130,22 @@ theorem Taken.next {ref : Word} : ∀ {i : Word} {rs : List Record} {ds : List C
         rw [show n + 1 + k = n + (k + 1) by omega]; exact q) j hj'
       rw [show n + (j + 1) = n + 1 + j by omega]
       exact this
+
+/-- With the deposit comparison in Custody::new and the emitted checks,
+the records satisfy Taken and the kernel sees the next entries. Ask for
+exactly the carried calls made by crossing_of. -/
+theorem custody_next {ref i : Word} {rs : List Record} {ds : List Crossing}
+    (matches_ : ds = rs.map (custodyCrossing H)) (ok : custodyOrdered ref i rs = true)
+    (logged : ∀ r ∈ rs, Q r.refund r.mint)
+    (queue : ∀ j (hj : j < rs.length), cfg.deposits[i.toNat + j]? = some (depositOf H rs[j])) :
+    Taken H ref i rs ds ∧ NextDeposits H Q cfg i.toNat ds := by
+  have t := custody_taken matches_ ok
+  refine ⟨t, t.next i.toNat (fun r hr => ?_) queue⟩
+  unfold Record.Carried
+  split
+  · rename_i z
+    exact z ▸ logged r hr
+  · exact logged r hr
 
 /-! ## The kernel -/
 
@@ -285,7 +341,7 @@ has the records the run walked at the ledger's count of entries. Then some actio
 what keys say and nothing else, take `st` to a ledger under the root after; they pay the exits that the statement's tree is of, and every
 transaction among them that wrote a Solana account is an order that ran. The statement's tree, number and lamports are of those exits'
 leaves, its count of entries is the ledger's before with the records, and its chain is the vault's over them. -/
-theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h : SettledBy H Q P pre vault s)
+theorem custody_settles_with_good (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h : SettledBy H Q P pre vault s)
     {st : L2State} (g : Good st) (w : StateIn H Q st) (ri : RootIn H Q st) (e : rootOf H st = pre) :
     Broken H Q ∨ ∃ (inst : Dg) (here : Word × Word × Word) (rs : List Record) (ds es : List Crossing) (prev : Dg),
       InstOf P vault inst here ∧ Taken H s.ref (w64 st.inbox) rs ds ∧ rs.length < 2 ^ 64 ∧
@@ -299,6 +355,7 @@ theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h
           (s.committee = Dg.zero → w64 acts.length = w64 rs.length ∧
             (2 ^ 64 ≤ acts.length ∨ acts.length = owes es (w64 st.inbox) ds ∧
               acts = forcedPlan H cfg st rs ∧ st' = Mempool.replay cfg (fun _ _ => none) st (rs.map (depositOf H)))) ∧
+          Good st' ∧ StateIn H Q st' ∧ RootIn H Q st' ∧
           ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
             ∃ m t, applyAll cfg (closedBackend H Q P inst) st before = some m ∧ RanAt H P cfg inst m x t) := by
   by_cases nb : Broken H Q
@@ -330,12 +387,36 @@ theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h
     have rel := rel_of_root nb g w ri h₁ h₂ (ep.trans e.symm)
     have dep := inBlocks_inj (chain_eq nb hd hin.deposits ed)
     rw [tape.final_inbox nb g' w' ri' root, rel.inbox, taken.length, dep]
-  refine ⟨acts, st', run, root, pays, exitsFit, cursor, fun z => ?_, closed_batch_is_orders bc run⟩
+  refine ⟨acts, st', run, root, pays, exitsFit, cursor, fun z => ?_, g', w', ri', closed_batch_is_orders bc run⟩
   have count := len.trans (forced z).2
   rw [taken.owes_eq]
   exact ⟨count, forced_custody_actions run queue cursor few count⟩
 
+/-- The one-batch interface for callers that do not continue from the new ledger. -/
+theorem custody_settles (bc : BookCfg H Q cfg) {pre vault : Dg} {s : Settled} (h : SettledBy H Q P pre vault s)
+    {st : L2State} (g : Good st) (w : StateIn H Q st) (ri : RootIn H Q st) (e : rootOf H st = pre) :
+    Broken H Q ∨ ∃ (inst : Dg) (here : Word × Word × Word) (rs : List Record) (ds es : List Crossing) (prev : Dg),
+      InstOf P vault inst here ∧ Taken H s.ref (w64 st.inbox) rs ds ∧ rs.length < 2 ^ 64 ∧
+      s.inbox = (if rs = [] then Dg.zero else linked keccakF24 prev rs) ∧ s.consumedTo = w64 st.inbox + w64 rs.length ∧
+      s.exits = exitRoot keccakF24 vault (es.map exitLeaf) ∧ s.count = w64 es.length ∧ s.total.toNat = solTotal (es.map exitLeaf) ∧
+      (s.committee ≠ Dg.zero → Approved H Q inst s) ∧ (s.committee = Dg.zero → s.rotation = Dg.zero) ∧
+      ((∀ j (hj : j < rs.length), cfg.deposits[st.inbox + j]? = some (depositOf H rs[j])) →
+        ∃ (acts : List (Action Seal)) (st' : L2State), applyAll cfg (closedBackend H Q P inst) st acts = some st' ∧
+          rootOf H st' = s.post ∧ acts.flatMap exitsOf = es.map (fun x => x.pays H) ∧
+          es.length ≤ 2048 ∧ st'.inbox = st.inbox + rs.length ∧
+          (s.committee = Dg.zero → w64 acts.length = w64 rs.length ∧
+            (2 ^ 64 ≤ acts.length ∨ acts.length = owes es (w64 st.inbox) ds ∧
+              acts = forcedPlan H cfg st rs ∧ st' = Mempool.replay cfg (fun _ _ => none) st (rs.map (depositOf H)))) ∧
+          ∀ before x after, acts = before ++ .exec x :: after → x.writes ≠ [] →
+            ∃ m t, applyAll cfg (closedBackend H Q P inst) st before = some m ∧ RanAt H P cfg inst m x t) := by
+  refine (custody_settles_with_good bc h g w ri e).imp_right ?_
+  rintro ⟨inst, here, rs, ds, es, prev, io, taken, few, inbox, upTo, exits, count, total, approved, rotation, step⟩
+  refine ⟨inst, here, rs, ds, es, prev, io, taken, few, inbox, upTo, exits, count, total, approved, rotation, fun queue => ?_⟩
+  obtain ⟨acts, st', run, root, pays, fits, cursor, forced, _, _, _, orders⟩ := step queue
+  exact ⟨acts, st', run, root, pays, fits, cursor, forced, orders⟩
+
+#assert_std_axioms custodyCrossing_enters custody_taken custody_next
 #assert_std_axioms tokenKind_low EntersAs.entryIs Taken.next Taken.owes_eq Run.final_inbox
-  forced_custody_actions Tape.action_bound tooth_action_word_wrap tooth_forced_refund custody_settles
+  forced_custody_actions Tape.action_bound tooth_action_word_wrap tooth_forced_refund custody_settles_with_good custody_settles
 
 end PanZk.Zkvm.SolanaSquared.Book
