@@ -279,6 +279,8 @@ COMMANDS = {
     "panzk/transparent-static-reads": "57d6514351fb5a731f08df0a",
     "panzk/recorded-orders": "db9c1f6be74fece4d1340f52",
     "panzk/verifier-orders": "5b9cb888357c9bed009bfb8b",
+    "panzk/recorded-contract": "7bfcc9f7a9401b04f9ed9899",
+    "panzk/verifier-contract": "ac13fbbffe6be6cd35129f5a",
     "panzk/recorded-sbpf-evidence": "1f4777f51021289a446fbf7a",
     "panzk/verifier-sbpf-evidence": "3cb2e33b34c8448c260d3a2c",
     "panzk/solana-squared-root": "f7964b9e08755972592cc640",
