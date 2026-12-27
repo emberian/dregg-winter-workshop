@@ -100,7 +100,7 @@ solana-squared escape   --manifest devnet.toml --payer-key solana.json \
 
 A network keeps the keys it began with, so leave with a build of a version that makes them. For the Devnet vault `BKQRJwBL5KrqEnMewaoLBNQGa1XfFgzNcQiFPTfRycPK` that is the commit `6cb26ac6a`; later ones make other one-time keys of a recovery code, and say that the address is not the wallet's.
 
-The payer covers fees and temporary account rent. For a bare Solana balance, supply the address’s own key with `--signer-key`. The payer can be someone else. A committee vault sends those lamports to the signing address. A custody vault that settles by proofs also accepts a different `--to`. Existing vaults keep their deployed programs. Older committee programs allowed anyone to send a bare balance to its address.
+The payer covers fees and temporary account rent. For a bare Solana balance, supply the address’s own key with `--signer-key`. The payer can be someone else. A vault that checks proofs itself sends those lamports to the signing address. A vault beside a verifier also accepts a different `--to`. Existing vaults keep their deployed programs, and older ones let anyone send a bare balance to its address.
 
 ```sh
 solana-squared escape --manifest network.toml --payer-key payer.json \
@@ -109,7 +109,7 @@ solana-squared escape --manifest network.toml --payer-key payer.json \
 
 For a keyed account, name a separate Solana recipient with `--to` and supply the Ed25519 key with `--signer-key`, a seed with `--one-time-key`, or the web wallet’s code with `--recovery-code`. The same key can claim a balance sent before account creation. Include `--number` if its address used a number other than zero. Use a one-time key for only one recipient.
 
-**If a payment is interrupted**, check the recipient and repeat the same command with the same destination. On a custody vault the command checks the paid record before sending the withdrawal. For committee accounts it checks the address marker or paid count, including the child path, and reports the remaining amount when it pays. An `already paid` message means that item has used its one payment. A warning about rent after payment concerns only the temporary account. Never sign for a different destination to try to recover rent.
+**If a payment is interrupted**, check the recipient and repeat the same command with the same destination. On a custody vault the command checks the paid record before sending the withdrawal. On a vault that checks proofs itself it checks the address marker or paid count, including the child path, and reports the remaining amount when it pays. An `already paid` message means that item has used its one payment. A warning about rent after payment concerns only the temporary account. Never sign for a different destination to try to recover rent.
 
 Private notes leave by the recovery code alone, all of them that hold lamports:
 
@@ -169,7 +169,7 @@ solana-squared escape --manifest network.toml --payer-key payer.json \
 
 `--below-state` takes the reply to `GET /ledger/<first child address in hex>`. For a frozen custody vault, the default [coded recovery](coded-escape.md) gets the ledger and parent openings from committee seats. Supply `--stripe-peer` once per seat to pick sources. For the light-client path use `--from` or `--below-state`. That path gets the first child’s opening from the light client. The recovery-code option works only in the outer ledger.
 
-On a committee vault, the child command needs the legacy bridge instruction `ESCAPE_BELOW` (83). It accepts a bare address or an existing Ed25519 or one-time key. A bare address signs and receives the payment itself. The committee command cannot send treasury updates, book legs, program-key requests, child program returns or SPL owner requests. The seven-instruction custody vault uses the separate receipt program for child withdrawals.
+On a vault that checks proofs itself, the child command uses the instruction `ESCAPE_BELOW` (83). It accepts a bare address or an existing Ed25519 or one-time key. A bare address signs and receives the payment itself. The command cannot send this vault treasury updates, book legs, program-key requests, child program returns or SPL owner requests. The seven-instruction custody vault uses the separate receipt program for child withdrawals.
 
 A program account that came from Solana returns to its original address with its settled bytes. In the outer ledger, give only its `--address`, manifest and payer. In a custody child, supply the saved departures as well.
 
