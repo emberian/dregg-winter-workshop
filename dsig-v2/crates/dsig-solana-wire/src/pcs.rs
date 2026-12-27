@@ -214,7 +214,7 @@ impl SolanaSecurityTier {
             Self::Everyday80 => LOG_INV_RATE_E80,
             Self::EvmUnique80 | Self::EvmJohnson128 | Self::EvmJohnson106 => LOG_INV_RATE_EVM,
             Self::SettleCommon128 | Self::SettleEveryday80 => {
-                let room = crate::field::MAX_COSET_D - m;
+                let room = 20 - m;
                 if room < LOG_INV_RATE_SETTLE { room } else { LOG_INV_RATE_SETTLE }
             }
         }
@@ -259,7 +259,7 @@ pub const POW_BITS_SETTLE_E80: u32 = 20;
 pub const NUM_QUERIES_SETTLE_C128: [usize; 6] = [44, 41, 44, 41, 56, 65];
 pub const NUM_QUERIES_SETTLE_E80: [usize; 6] = [66, 62, 66, 62, 83, 97];
 
-pub const MAX_TREES: usize = 7;
+pub const MAX_TREES: usize = 8;
 pub const MAX_FINAL_COEFFS: usize = 8;
 
 /// Merkle domain separators.
@@ -267,7 +267,7 @@ pub const DOMAIN_LEAF0: u8 = 0x00;
 pub const DOMAIN_LEAF_INNER: u8 = 0x01;
 pub const DOMAIN_NODE: u8 = 0x02;
 
-/// Canonical BaseFold dimensions for `word_vars_total in 8..=14` (`code_word_vars in 11..=16`).
+/// Canonical BaseFold dimensions through 16 word variables (18 code variables) for the Solana tiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaseFoldParams {
     pub security_tier: u8,
@@ -283,7 +283,7 @@ pub struct BaseFoldParams {
 }
 
 impl BaseFoldParams {
-    /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in 8..=14`.
+    /// Construct canonical `Everyday80` BaseFold parameters for `word_vars in 8..=16`.
     pub const fn everyday80(word_vars: usize) -> Option<Self> {
         match word_vars {
             // `m = 10` would leave no room for the HVZK mask block next to `512` M words and
@@ -296,7 +296,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 11 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0, 0], // sum = 9 = 11 - 2
                 queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
@@ -308,7 +308,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 11 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0, 0], // sum = 9 = 11 - 2
                 queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
@@ -320,7 +320,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 12 - 3
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0, 0], // sum = 9 = 12 - 3
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
@@ -332,7 +332,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
                 num_trees: 6,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 13 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 2, 0, 0], // sum = 11 = 13 - 2
                 queries: NUM_QUERIES_ODD,
                 pow_bits: POW_BITS,
             }),
@@ -344,39 +344,27 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE_E80,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 6,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 14 - 3
+                fold_schedule: [1, 2, 2, 2, 2, 2, 0, 0], // sum = 11 = 14 - 3
                 queries: NUM_QUERIES,
                 pow_bits: POW_BITS,
             }),
-            13 => Some(Self {
+            13..=16 => Some(Self {
                 security_tier: TIER_EVERYDAY80,
-                word_vars: 13,
-                code_word_vars: 15, // 16,384 M words + 512 pads <= 32,768
+                word_vars,
+                code_word_vars: word_vars + 2,
                 pad_vars: 9,
                 log_inv_rate: LOG_INV_RATE_E80,
-                final_vars: 2, // 4 final coeffs, d_final = 5 (32 pts)
-                num_trees: 7,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 15 - 2
-                queries: NUM_QUERIES_ODD,
-                pow_bits: POW_BITS,
-            }),
-            14 => Some(Self {
-                security_tier: TIER_EVERYDAY80,
-                word_vars: 14,
-                code_word_vars: 16, // 32,768 M words + 192 mask + 512 pads <= 65,536
-                pad_vars: 9,
-                log_inv_rate: LOG_INV_RATE_E80,
-                final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
-                num_trees: 7,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 16 - 3
-                queries: NUM_QUERIES,
+                final_vars: if word_vars % 2 == 0 { 3 } else { 2 },
+                num_trees: if word_vars <= 14 { 7 } else { 8 },
+                fold_schedule: [1, 2, 2, 2, 2, 2, 2, if word_vars <= 14 { 0 } else { 2 }],
+                queries: if word_vars % 2 == 0 { NUM_QUERIES } else { NUM_QUERIES_ODD },
                 pow_bits: POW_BITS,
             }),
             _ => None,
         }
     }
 
-    /// Construct canonical `Standard128` BaseFold parameters for `word_vars in 9..=14`
+    /// Construct canonical `Standard128` BaseFold parameters for `word_vars in 9..=16`
     /// (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `32 B` salts, `223` queries at
     /// an even `code_word_vars` and `255` at an odd one, `20` PoW bits, `1,024` upper-subcube pads).
     /// `word_vars <= 8` is refused because `2^8 = 256` blind bits cannot
@@ -392,7 +380,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 3, // 8 final coeffs, d_final = 6 (64 pts)
                 num_trees: 5,
-                fold_schedule: [1, 2, 2, 2, 2, 0, 0], // sum = 9 = 12 - 3
+                fold_schedule: [1, 2, 2, 2, 2, 0, 0, 0], // sum = 9 = 12 - 3
                 queries: NUM_QUERIES_S128,
                 pow_bits: POW_BITS_S128,
             }),
@@ -404,7 +392,7 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 2,
                 num_trees: 6,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 13 - 2
+                fold_schedule: [1, 2, 2, 2, 2, 2, 0, 0], // sum = 11 = 13 - 2
                 queries: NUM_QUERIES_S128_ODD,
                 pow_bits: POW_BITS_S128,
             }),
@@ -416,32 +404,20 @@ impl BaseFoldParams {
                 log_inv_rate: LOG_INV_RATE,
                 final_vars: 3,
                 num_trees: 6,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 0], // sum = 11 = 14 - 3
+                fold_schedule: [1, 2, 2, 2, 2, 2, 0, 0], // sum = 11 = 14 - 3
                 queries: NUM_QUERIES_S128,
                 pow_bits: POW_BITS_S128,
             }),
-            13 => Some(Self {
+            13..=16 => Some(Self {
                 security_tier: TIER_STANDARD128,
-                word_vars: 13,
-                code_word_vars: 15,
+                word_vars,
+                code_word_vars: word_vars + 2,
                 pad_vars: 10,
                 log_inv_rate: LOG_INV_RATE,
-                final_vars: 2,
-                num_trees: 7,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 15 - 2
-                queries: NUM_QUERIES_S128_ODD,
-                pow_bits: POW_BITS_S128,
-            }),
-            14 => Some(Self {
-                security_tier: TIER_STANDARD128,
-                word_vars: 14,
-                code_word_vars: 16,
-                pad_vars: 10,
-                log_inv_rate: LOG_INV_RATE,
-                final_vars: 3,
-                num_trees: 7,
-                fold_schedule: [1, 2, 2, 2, 2, 2, 2], // sum = 13 = 16 - 3
-                queries: NUM_QUERIES_S128,
+                final_vars: if word_vars % 2 == 0 { 3 } else { 2 },
+                num_trees: if word_vars <= 14 { 7 } else { 8 },
+                fold_schedule: [1, 2, 2, 2, 2, 2, 2, if word_vars <= 14 { 0 } else { 2 }],
+                queries: if word_vars % 2 == 0 { NUM_QUERIES_S128 } else { NUM_QUERIES_S128_ODD },
                 pow_bits: POW_BITS_S128,
             }),
             _ => None,
@@ -459,6 +435,7 @@ impl BaseFoldParams {
             SolanaSecurityTier::EvmJohnson106 => NUM_QUERIES_EVM_JOHNSON106,
             _ => return None,
         };
+        if word_vars > 14 { return None; }
         match Self::everyday80(word_vars) {
             Some(p) => Some(Self {
                 security_tier: tier.tag(),
@@ -481,6 +458,7 @@ impl BaseFoldParams {
             SolanaSecurityTier::SettleEveryday80 => NUM_QUERIES_SETTLE_E80,
             _ => return None,
         };
+        if word_vars > 14 { return None; }
         match Self::everyday80(word_vars) {
             Some(p) => Some(Self {
                 security_tier: tier.tag(),
@@ -493,7 +471,7 @@ impl BaseFoldParams {
         }
     }
 
-    /// Construct canonical BaseFold parameters for `tier` and `word_vars in 8..=14`.
+    /// Construct canonical BaseFold parameters for `tier` and the sizes it supports.
     #[inline]
     pub const fn for_tier(tier: SolanaSecurityTier, word_vars: usize) -> Option<Self> {
         match tier {
@@ -554,7 +532,7 @@ impl BaseFoldParams {
     }
 
     /// Canonical 16-byte parameter descriptor bound into the Fiat–Shamir transcript. It carries
-    /// the first six fold-schedule entries; where `num_trees` is `7`, the seventh entry is `2`.
+    /// the first six fold-schedule entries; any remaining trees each fold twice.
     pub const fn descriptor(&self) -> [u8; 16] {
         [
             self.security_tier,
@@ -845,7 +823,7 @@ mod tests {
                     (p.code_word_vars, p.pad_vars, p.final_vars, p.num_trees, p.fold_schedule),
                     (e.code_word_vars, e.pad_vars, e.final_vars, e.num_trees, e.fold_schedule),
                 );
-                assert_eq!(p.log_inv_rate, LOG_INV_RATE_SETTLE.min(crate::field::MAX_COSET_D - p.code_word_vars));
+                assert_eq!(p.log_inv_rate, LOG_INV_RATE_SETTLE.min(20 - p.code_word_vars));
                 assert!(p.d0() <= crate::field::MAX_COSET_D);
                 assert!(p.log_inv_rate >= t.log_inv_rate && p.queries < t.queries, "{tier:?} {wv}");
                 assert!(2 * p.queries < (1usize << p.pad_vars));
@@ -897,7 +875,7 @@ mod tests {
 
     #[test]
     fn everyday80_shapes_fit_their_layout_and_pads() {
-        for wv in 8..=14 {
+        for wv in 8..=16 {
             let p = BaseFoldParams::everyday80(wv).unwrap();
             let sum_f: usize = p.fold_schedule[..p.num_trees].iter().sum();
             assert_eq!(sum_f, p.total_folds());
@@ -912,18 +890,18 @@ mod tests {
             assert!(p.fold_schedule[1..p.num_trees].iter().all(|&f| f == 2));
             assert!(p.total_folds() <= crate::slab::MAX_TOTAL_FOLDS);
             assert!(p.d0() <= crate::field::MAX_COSET_D);
-            // Two symbols a leaf: half the domain, at most `2^19` leaves at rate `1/16`.
+            // Two symbols a leaf: half the domain, at most `2^21` leaves at rate `1/16`.
             assert_eq!(p.stage0_leaves(), 1usize << (p.d0() - 1));
             assert!(p.stage0_leaves() <= 1usize << (crate::field::MAX_COSET_D - 1));
             // Two symbols a query: the Stage-0 openings stay below the 512 uniform pads.
             assert!(2 * p.queries < (1usize << p.pad_vars));
         }
-        assert!(BaseFoldParams::everyday80(15).is_none());
+        assert!(BaseFoldParams::everyday80(17).is_none());
     }
 
     #[test]
     fn standard128_shapes_fit_their_layout_and_pads() {
-        for wv in 9..=14 {
+        for wv in 9..=16 {
             let p = BaseFoldParams::standard128(wv).unwrap();
             assert_eq!(p.security_tier, TIER_STANDARD128);
             assert!(p.queries <= SolanaSecurityTier::Standard128.queries());
@@ -942,7 +920,7 @@ mod tests {
             assert!(mask_off + crate::slab::zk_mask_block_slots::<Ext5>() <= (1usize << p.code_word_vars) - (1usize << p.pad_vars));
         }
         assert!(BaseFoldParams::standard128(8).is_none());
-        assert!(BaseFoldParams::standard128(15).is_none());
+        assert!(BaseFoldParams::standard128(17).is_none());
         assert!(SolanaSecurityTier::Standard128.satisfies(SolanaSecurityTier::Everyday80));
         assert!(SolanaSecurityTier::Standard128.satisfies(SolanaSecurityTier::Standard128));
         assert!(SolanaSecurityTier::Everyday80.satisfies(SolanaSecurityTier::Everyday80));

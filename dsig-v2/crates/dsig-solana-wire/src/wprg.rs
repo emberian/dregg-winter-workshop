@@ -9,16 +9,16 @@ pub const WPRG_MAGIC: &[u8; 4] = b"WPRG";
 pub const WPRG_VERSION: u32 = 1;
 pub const WPRG_HEADER_BYTES: usize = 36;
 
-/// Maximum supported witness words per statement (`2^14 = 16,384`, covering `DRGPOOL5` depth-12
-/// `11,982`-word spends).
-pub const MAX_WORD_VARS: usize = 14;
+/// Depth-12 Pool5Consolidate needs 43,810 banked words at width eight.
+pub const MAX_WORD_VARS: usize = 16;
+/// Original per-axis limit for compact stages and ShoutRead.
+pub(crate) const COMPACT_VARS: usize = 14;
 /// Minimum `Everyday80` word-index variables (`2^8 = 256 >= 192` bits to mask `Ext3` ring-switch).
 pub const MIN_WORD_VARS: usize = 8;
 /// Minimum `Standard128` word-index variables (`2^9 = 512 >= 320` bits to mask `Ext5` ring-switch).
 pub const MIN_WORD_VARS_S128: usize = 9;
-/// Maximum supported `WordAndRow`s per statement (`2^14 = 16,384`, covering `DRGPOOL5` depth-12
-/// `12,059`-row spends).
-pub const MAX_ROW_VARS: usize = 14;
+/// The row span includes all aligned bank templates.
+pub const MAX_ROW_VARS: usize = 16;
 /// Floor of [`WprgView::row_vars`] and `SlbcVk::row_vars` (`16` rows). Zero knowledge depends on
 /// it: each outer zerocheck final is masked by `64 << blind_row_vars` blind bits, which must be
 /// able to cover a `GF(2^192)` element; the prover checks the span on every proof.

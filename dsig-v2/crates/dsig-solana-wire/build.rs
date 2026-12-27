@@ -85,10 +85,10 @@ fn find_primitive_t4_for_x3() -> u16 {
     panic!("no primitive generator with g^255 == X_3 found for T_4");
 }
 
-// The disjoint domains through d=20 live in T_5. Linearized reductions
-// preserve that subfield. Generate one maximal domain, including e_20, so
+// The disjoint domains through d=22 live in T_5. Linearized reductions
+// preserve that subfield. Generate one maximal domain, including e_22, so
 // smaller domains select their own shift e_d in the same window table.
-fn coset_windows() -> [[u32; 80]; 20] {
+fn coset_windows() -> [[u32; 96]; 22] {
     fn mul(a: u32, b: u32) -> u32 {
         let (a0, a1) = (a as u16, (a >> 16) as u16);
         let (b0, b1) = (b as u16, (b >> 16) as u16);
@@ -96,8 +96,8 @@ fn coset_windows() -> [[u32; 80]; 20] {
         let hi = mul_t4(a0 ^ a1, b0 ^ b1) ^ lo ^ mul_t4(mul_t4(a1, b1), 0x100);
         (lo as u32) | ((hi as u32) << 16)
     }
-    let mut basis: [u32; 21] = core::array::from_fn(|i| 1 << i);
-    let mut windows = [[0; 80]; 20];
+    let mut basis: [u32; 23] = core::array::from_fn(|i| 1 << i);
+    let mut windows = [[0; 96]; 22];
     for (step, row) in windows.iter_mut().enumerate() {
         let mut inv = 1;
         for _ in 0..31 {
@@ -105,7 +105,7 @@ fn coset_windows() -> [[u32; 80]; 20] {
             inv = mul(inv, inv);
         }
         assert_eq!(mul(inv, basis[0]), 1);
-        for i in 0..20 - step {
+        for i in 0..22 - step {
             let w = mul(basis[i + 1], inv);
             basis[i] = mul(w, w) ^ w;
             for mask in 0..16 {
@@ -160,7 +160,7 @@ fn main() {
 
     fs::write(
         out_path.join("coset_windows.rs"),
-        format!("static COSET_WINDOWS: [[u32; 80]; 20] = {:?};", coset_windows()),
+        format!("static COSET_WINDOWS: [[u32; 96]; 22] = {:?};", coset_windows()),
     ).expect("write coset_windows.rs");
     let marked: Vec<u8> = b"SSQ/1 SOURCES OF".iter().copied().chain(sources().to_be_bytes()).collect();
     fs::write(out_path.join("sources.rs"), format!("/// See [`sources_in`].\npub static SOURCES: [u8; 32] = {marked:?};\n")).expect("write sources.rs");

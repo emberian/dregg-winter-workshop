@@ -1781,10 +1781,11 @@ pub fn mle_u64_with_eq(mut word: u64, eq_j: &[Ext3]) -> Ext3 {
     acc
 }
 
-/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 20`: `m = 16` at `rho = 1/16`).
-pub const MAX_COSET_D: usize = 20;
+/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 22`: `m = 18` at `rho = 1/16`).
+pub const MAX_COSET_D: usize = 22;
 
 /// Zero-alloc Disjoint Affine Coset domain `beta + span(e_0, ..., e_{d - 1})` over `T_6 = GF(2^64)`.
+#[cfg(any(test, feature = "std"))]
 #[derive(Clone, Copy, Debug)]
 pub struct CosetDomain {
     pub d: usize,
@@ -1797,6 +1798,7 @@ pub struct CosetDomain {
     pub lead: [u64; MAX_COSET_D],
 }
 
+#[cfg(any(test, feature = "std"))]
 impl CosetDomain {
     /// Construct the canonical disjoint affine coset `e_d + span(e_0, ..., e_{d-1})` (`shift = 1 << d`).
     pub fn disjoint(d: usize, steps: usize) -> Self {
@@ -1889,6 +1891,7 @@ pub fn xor_transform_ext3(a: &mut [Ext3]) {
 
 /// Zero-alloc additive FFT of `final_coeffs` (length `1 << final_vars <= 16`) onto `out`
 /// (length `1 << d_final <= 128`) starting at `start_step` on `dom`.
+#[cfg(any(test, feature = "std"))]
 pub fn coset_additive_fft_small(
     coeffs: &[Ext3],
     d_final: usize,

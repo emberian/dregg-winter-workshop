@@ -78,10 +78,10 @@ pub const FREEZE_VK_TERM_CHUNK: usize = 65_536;
 
 /// Maximum supported `Everyday80` proof payload size (`640 KiB`). The compile-time bound below
 /// includes maximum public I/O, outer/inner sumchecks, ShoutRead GKR, all openings, and the
-/// conservative `queries * tree_height` Merkle-sibling ceiling at `m = 16` (`word_vars = 14`).
+/// conservative `queries * tree_height` Merkle-sibling ceiling at `m = 18` (`word_vars = 16`).
 pub const MAX_PROOF_BYTES: usize = 655_360;
 
-/// Maximum supported `Standard128` proof payload size (`1.5 MiB`, covering `m = 16`, `Ext5 = 40 B`,
+/// Maximum supported `Standard128` proof payload size (`1.5 MiB`, covering `m = 18`, `Ext5 = 40 B`,
 /// `48 B` digests, the `MAX_QUERIES_S128` query cap, and the conservative worst-case Merkle sibling
 /// count).
 pub const MAX_PROOF_BYTES_S128: usize = 1_572_864;
@@ -131,6 +131,50 @@ const fn conservative_proof_bytes_upper_bound(tier: SolanaSecurityTier, word_var
         tree += 1;
     }
     header_and_pub + outer + shout + inner + ring_switch_and_mask + basefold + stage0 + inner_openings
+}
+
+/// Tight conservative proof byte upper bound for a single (`batch_count = 1`, `ShoutRead`-free)
+/// `SLBC` circuit proof at `(tier, word_vars, row_vars)` with up to [`crate::slbc::MAX_SLBC_PUB`]
+/// public words. Used to size settler stage-rent budgets to the network's own profile and enabled
+/// consolidation widths without charging `Everyday80` networks for `Standard128` or multi-batch
+/// `ShoutRead` scratch.
+pub const fn single_slbc_proof_bytes_upper_bound(
+    tier: SolanaSecurityTier,
+    word_vars: usize,
+    row_vars: usize,
+) -> usize {
+    let p = match BaseFoldParams::for_tier(tier, word_vars) {
+        Some(p) => p,
+        None => panic!("parameters must exist for every tier at this size"),
+    };
+    let ext = tier.ext_bytes();
+    let dig = tier.digest_bytes();
+    let hdr = if tier.is_ext3_layout() { 44 } else { 60 };
+    let header_and_pub = hdr + 2 + 10 * crate::slbc::MAX_SLBC_PUB;
+    let outer_vars = 6 + row_vars + 1;
+    let outer = outer_vars * 3 * ext + 3 * ext + 2 * ext;
+    let inner = (6 + p.word_vars + 1) * 2 * ext + 3 * ext;
+    let ring_switch_and_mask = 64 * ext + 2 * ext;
+    let basefold = p.total_folds() * 4 * ext
+        + (p.num_trees - 1) * dig
+        + ((1usize << p.final_vars) + 1) * ext
+        + 8;
+    let q = p.queries;
+    let stage0_height = p.d0() - p.fold_schedule[0];
+    let stage0 = q * (2 * 8 + 2 * ext + tier.salt_bytes() + stage0_height * dig);
+
+    let mut inner_openings = 0usize;
+    let mut domain_vars = p.d0() - p.fold_schedule[0];
+    let mut tree = 1usize;
+    while tree < p.num_trees {
+        let height = domain_vars - 2;
+        inner_openings += q * (3 * ext + height * dig);
+        if tree + 1 < p.num_trees {
+            domain_vars -= p.fold_schedule[tree];
+        }
+        tree += 1;
+    }
+    header_and_pub + outer + inner + ring_switch_and_mask + basefold + stage0 + inner_openings
 }
 
 /// Maximum supported batch size `B = 2^{log_b}` (`log_b in 0..=3`, `B in {1, 2, 4, 8}`).
@@ -234,7 +278,9 @@ pub(crate) const SPARSE_WORD_ENTRIES: usize = 512;
 /// Scratch reservation for both Everyday80 compact layouts. Returns zero
 /// for unsupported keys. Use this for the tail argument to [`compact_size`].
 pub fn compact_tail_len(vk: &crate::wprg::VkView<'_>) -> usize {
-    if !vk.wprg.needs_scratch_tail() || vk.shout.enabled() {
+    if !vk.wprg.needs_scratch_tail() || vk.shout.enabled()
+        || vk.wprg.word_vars() > crate::wprg::COMPACT_VARS || vk.row_vars() > crate::wprg::COMPACT_VARS
+    {
         return 0;
     }
     if sparse_words(vk) {
@@ -483,7 +529,7 @@ const _: () = {
     assert!(VK_HEADER_BYTES == 84);
     assert!(RECEIPT_BYTES == 80);
     // Every `Ext3` tier at every size, at the most queries of its shapes; `Standard128` at
-    // `m = 16` and its query cap.
+    // `m = 18` and the largest query count of its shapes.
     let mut tag = 1u8;
     while tag <= TIER_SETTLE_EVERYDAY80 {
         if SolanaSecurityTier::is_ext3_tag(tag) {
@@ -492,7 +538,7 @@ const _: () = {
                 None => panic!("an ext3 tag names a tier"),
             };
             let mut wv = 8;
-            while wv <= 14 {
+            while wv <= if tag == TIER_EVERYDAY80 { 16 } else { 14 } {
                 assert!(conservative_proof_bytes_upper_bound(tier, wv, tier.queries()) <= MAX_PROOF_BYTES);
                 wv += 1;
             }
@@ -501,9 +547,17 @@ const _: () = {
     }
     assert!(SolanaSecurityTier::Standard128.queries() <= MAX_QUERIES_S128);
     assert!(
-        conservative_proof_bytes_upper_bound(SolanaSecurityTier::Standard128, 14, MAX_QUERIES_S128)
+        conservative_proof_bytes_upper_bound(SolanaSecurityTier::Standard128, 16, SolanaSecurityTier::Standard128.queries())
             <= MAX_PROOF_BYTES_S128
     );
+    let mut wv = 8;
+    while wv <= 16 {
+        assert!(single_slbc_proof_bytes_upper_bound(SolanaSecurityTier::Everyday80, wv, MAX_ROW_VARS) <= MAX_PROOF_BYTES);
+        if wv >= 9 {
+            assert!(single_slbc_proof_bytes_upper_bound(SolanaSecurityTier::Standard128, wv, MAX_ROW_VARS) <= MAX_PROOF_BYTES_S128);
+        }
+        wv += 1;
+    }
     assert!(STAGE_KIND + 1 <= STAGE_STATE_OFF);
     assert!(STAGE_PAYLOAD_OFF == 31_272);
     assert!(STAGE_PAYLOAD_OFF_S128 == 168 + 4_160 + 56_256);

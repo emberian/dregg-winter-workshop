@@ -34,21 +34,21 @@ use crate::slbc::{
 };
 use crate::transcript::{KeccakTranscript, KeccakTranscript48, SlabTranscript};
 use crate::wire::*;
-use crate::wprg::{FIELD_TAG, LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, VkView, WEIGHT_BUCKETS, bucket_amount};
+use crate::wprg::{COMPACT_VARS, FIELD_TAG, LeanShiftOp, MAX_ROW_VARS, MAX_WORD_VARS, VkView, WEIGHT_BUCKETS, bucket_amount};
 
 pub const PROOF_MAGIC: &[u8; 4] = b"SLAB";
 /// Format `3`: the outer zero-check carries a committed mask (its hypercube sum before the
 /// rounds, its evaluation after the finals), and the mask block holds both masks' coefficients.
 pub const PROOF_VERSION: u8 = 3;
 
-/// Maximum total word-index variables including batch axis (`wv_s + log_b <= 14`).
+/// Maximum total word-index variables including batch axis (`wv_s + log_b <= 16`).
 pub const MAX_WORD_VARS_TOTAL: usize = MAX_WORD_VARS;
-/// Maximum total outer row variables including batch axis (`rv_s + log_b <= 17`).
+/// Maximum total outer row variables including batch axis (`rv_s + log_b <= 19`).
 pub const MAX_ROW_VARS_TOTAL: usize = MAX_ROW_VARS + MAX_LOG_BATCH;
 /// Maximum total ShoutRead read variables including batch axis (`6 + 3 = 9`).
 pub const MAX_SHOUT_RVARS_TOTAL: usize = 6 + MAX_LOG_BATCH;
-/// Maximum total BaseFold fold steps (`16 - 3 = 13`).
-pub const MAX_TOTAL_FOLDS: usize = 13;
+/// Maximum total BaseFold fold steps (`18 - 3 = 15`).
+pub const MAX_TOTAL_FOLDS: usize = 15;
 
 /// Crank cursor phases executed sequentially by [`verify_crank_step`].
 pub const STEP_OUTER: u8 = 0;
@@ -291,8 +291,10 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Basis width of one stored twiddle row (`>= d0 = 19`).
-const DOM_W: usize = 20;
+/// The first 14 coordinates, seven roots and thirteen fold pairs retain their
+/// original offsets so checks in flight can continue after an upgrade.
+const BASE_TREES: usize = 7;
+const BASE_FOLDS: usize = 13;
 /// Sentinel value in `STAGE_MERKLE_LVL` indicating `crank_inner_tree` is resuming chunked fiber opens.
 const MERKLE_LVL_OPENING_FIBERS: u8 = 0xFF;
 
@@ -344,10 +346,10 @@ trait TierLayout: Sized {
     const ST_RHO_B: usize = Self::ST_W_DATA_ACC + Self::F::BYTES;
     const ST_R_J: usize = Self::ST_RHO_B + Self::F::BYTES;
     const ST_R_I: usize = Self::ST_R_J + 6 * Self::F::BYTES;
-    const ST_R_B: usize = Self::ST_R_I + MAX_ROW_VARS * Self::F::BYTES;
+    const ST_R_B: usize = Self::ST_R_I + COMPACT_VARS * Self::F::BYTES;
     const ST_RHO_J: usize = Self::ST_R_B + MAX_LOG_BATCH * Self::F::BYTES;
     const ST_RHO_W: usize = Self::ST_RHO_J + 6 * Self::F::BYTES;
-    const ST_TAU_J_PUB: usize = Self::ST_RHO_W + MAX_WORD_VARS_TOTAL * Self::F::BYTES;
+    const ST_TAU_J_PUB: usize = Self::ST_RHO_W + COMPACT_VARS * Self::F::BYTES;
     const ST_TAU_J_SHOUT: usize = Self::ST_TAU_J_PUB + 6 * Self::F::BYTES;
     const ST_TAU_K_SHOUT: usize = Self::ST_TAU_J_SHOUT + 6 * Self::F::BYTES;
     const ST_R_GKR_K: usize = Self::ST_TAU_K_SHOUT + MAX_SHOUT_RVARS_TOTAL * Self::F::BYTES;
@@ -383,7 +385,7 @@ trait TierLayout: Sized {
     const SCR_MERKLE_IDX: usize = Self::SCR_ACTIVE_VAL + Self::Q_CAP * Self::F::BYTES;
     const SCR_MERKLE_HASH: usize = Self::SCR_MERKLE_IDX + Self::Q_CAP * 4;
     const SCR_ROOTS: usize = Self::SCR_MERKLE_HASH + Self::Q_CAP * Self::DIGEST_BYTES;
-    const SCR_FINAL_COEFFS: usize = Self::SCR_ROOTS + MAX_TREES * Self::DIGEST_BYTES;
+    const SCR_FINAL_COEFFS: usize = Self::SCR_ROOTS + BASE_TREES * Self::DIGEST_BYTES;
     // Sorted fibers compact into ACTIVE in place. No second index/value
     // array is required, including across Standard128 continuations.
     // `2^final_vars` low coefficients and the affine fold's high one.
@@ -391,17 +393,44 @@ trait TierLayout: Sized {
     const SCR_FINAL_CODE: usize = Self::SCR_S_WORK + 64 * Self::F::BYTES;
     const SCR_FINAL_TMP: usize = Self::SCR_FINAL_CODE + 64 * Self::F::BYTES;
     const SCR_DOM_TW: usize = Self::SCR_FINAL_TMP + 64 * Self::F::BYTES;
-    const SCR_DOM_SH: usize = Self::SCR_DOM_TW + 16 * DOM_W * 8;
+    const SCR_DOM_SH: usize = Self::SCR_DOM_TW + 16 * 20 * 8;
     const SCR_R_FOLD: usize = Self::SCR_DOM_SH + 16 * 8;
     /// The affine fold's second challenge `beta` of every fold round.
-    const SCR_B_FOLD: usize = Self::SCR_R_FOLD + MAX_TOTAL_FOLDS * Self::F::BYTES;
+    const SCR_B_FOLD: usize = Self::SCR_R_FOLD + BASE_FOLDS * Self::F::BYTES;
     /// The mask join's second challenge `delta`.
-    const SCR_D_MASK: usize = Self::SCR_B_FOLD + MAX_TOTAL_FOLDS * Self::F::BYTES;
+    const SCR_D_MASK: usize = Self::SCR_B_FOLD + BASE_FOLDS * Self::F::BYTES;
     /// The final check's two transform buffers (`2^d_final` elements each, `d_final <= 7` at
     /// `rho = 1/16`), placed over regions dead by `STEP_FINAL_CHECK`: the Merkle hash workspace
     /// (all trees climbed) and `s_work | final_code | final_tmp` (ring switch and `W_final` done).
     const SCR_FINAL_A: usize = Self::SCR_S_WORK;
     const SCR_FINAL_B: usize = Self::SCR_MERKLE_HASH;
+
+    // The wide shapes are single statements without ShoutRead (validate_proof_prefix).
+    #[inline(always)]
+    fn row_at(k: usize) -> usize {
+        if k < COMPACT_VARS { Self::ST_R_I + k * Self::F::BYTES }
+        else { Self::ST_TAU_J_SHOUT + (k - COMPACT_VARS) * Self::F::BYTES }
+    }
+    #[inline(always)]
+    fn word_at(k: usize) -> usize {
+        if k < COMPACT_VARS { Self::ST_RHO_W + k * Self::F::BYTES }
+        else { Self::ST_TAU_J_SHOUT + (MAX_ROW_VARS - COMPACT_VARS + k - COMPACT_VARS) * Self::F::BYTES }
+    }
+
+    // Twiddles now live in COSET_WINDOWS. The old twiddle area holds
+    // root 8 and the two additional (alpha, beta) pairs.
+    #[inline(always)]
+    fn root_at(tree: usize) -> usize {
+        if tree < BASE_TREES { Self::SCR_ROOTS + tree * Self::DIGEST_BYTES } else { Self::SCR_DOM_TW }
+    }
+    #[inline(always)]
+    fn fold_at(base: usize, step: usize) -> usize {
+        if step < BASE_FOLDS { base + step * Self::F::BYTES }
+        else {
+            let pair = 2 * (step - BASE_FOLDS) + usize::from(base == Self::SCR_B_FOLD);
+            Self::SCR_DOM_TW + Self::DIGEST_BYTES + pair * Self::F::BYTES
+        }
+    }
 
     /// Parameters of the wire tier `tier` at `wv_total`, `None` unless `tier` uses this layout.
     fn params(tier: u8, wv_total: usize) -> Option<BaseFoldParams>;
@@ -589,10 +618,10 @@ pub const EXT3_CRANK_FIELDS: &[(&str, usize, usize)] = &[
     ("w_data_acc", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_W_DATA_ACC, EXT3_BYTES),
     ("rho_b", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_B, EXT3_BYTES),
     ("r_j", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_J, 6 * EXT3_BYTES),
-    ("r_i", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_I, MAX_ROW_VARS * EXT3_BYTES),
+    ("r_i", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_I, COMPACT_VARS * EXT3_BYTES),
     ("r_b", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_B, MAX_LOG_BATCH * EXT3_BYTES),
     ("rho_j", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_J, 6 * EXT3_BYTES),
-    ("rho_w", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_W, MAX_WORD_VARS_TOTAL * EXT3_BYTES),
+    ("rho_w", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_W, COMPACT_VARS * EXT3_BYTES),
     ("tau_j_pub", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TAU_J_PUB, 6 * EXT3_BYTES),
     ("tau_j_shout", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TAU_J_SHOUT, 6 * EXT3_BYTES),
     ("tau_k_shout", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TAU_K_SHOUT, MAX_SHOUT_RVARS_TOTAL * EXT3_BYTES),
@@ -608,10 +637,10 @@ pub const EXT3_CRANK_FIELDS: &[(&str, usize, usize)] = &[
     ("zk_g_eval", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_G_EVAL, EXT3_BYTES),
     ("zk_g_out", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_G_OUT, EXT3_BYTES),
     ("active_idx_u32", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ACTIVE_IDX, <TierE80 as TierLayout>::Q_CAP * 4),
-    ("roots", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ROOTS, MAX_TREES * DIGEST32_BYTES),
+    ("roots", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ROOTS, BASE_TREES * DIGEST32_BYTES),
     ("final_coeffs", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_FINAL_COEFFS, (MAX_FINAL_COEFFS + 1) * EXT3_BYTES),
-    ("r_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_R_FOLD, MAX_TOTAL_FOLDS * EXT3_BYTES),
-    ("b_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_B_FOLD, MAX_TOTAL_FOLDS * EXT3_BYTES),
+    ("r_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_R_FOLD, BASE_FOLDS * EXT3_BYTES),
+    ("b_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_B_FOLD, BASE_FOLDS * EXT3_BYTES),
     ("d_mask", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_D_MASK, EXT3_BYTES),
 ];
 
@@ -639,8 +668,8 @@ const _: () = {
     // With Shout disabled, the prefix through inner final fits even at
     // maximum public I/O. Ring switch starts after all scratch is released.
     let prefix = PROOF_HEADER_BYTES + MAX_BATCH_COUNT * (2 + 10 * 64);
-    let outer = 3 * (6 + MAX_ROW_VARS_TOTAL + 1) + 3 + 2;
-    let inner = 2 * (6 + MAX_WORD_VARS_TOTAL + 1) + 3;
+    let outer = 3 * (6 + COMPACT_VARS + MAX_LOG_BATCH + 1) + 3 + 2;
+    let inner = 2 * (6 + COMPACT_VARS + 1) + 3;
     assert!(prefix + (outer + inner) * EXT3_BYTES <= STAGE_COMPACT_HEAD);
     assert!(TierE80::ST_SLIR_DONE + 8 <= STAGE_STATE_BYTES);
     assert!(crate::slbc::MAX_SLIR_BLOCKS <= 64);
@@ -668,7 +697,10 @@ const _: () = {
     // Shared SLIR workspace & coset assertions.
     assert!(MAX_BLOCK_REFS + 4 * DP_CAP <= 512);
     assert!(CLUSTER_SPAN < DP_CAP);
-    assert!(DOM_W >= crate::field::MAX_COSET_D);
+    assert!(COSET_WINDOWS.len() == crate::field::MAX_COSET_D);
+    assert!(MAX_ROW_VARS + MAX_WORD_VARS_TOTAL - 2 * COMPACT_VARS <= 6);
+    assert!(MAX_TREES == BASE_TREES + 1);
+    assert!(DIGEST48_BYTES + 2 * (MAX_TOTAL_FOLDS - BASE_FOLDS) * EXT5_BYTES <= 16 * 20 * 8);
 };
 
 /// Fixed proof header length for `Everyday80` (`44 B`: `12 B` prefix + `32 B` `root0`).
@@ -789,6 +821,10 @@ pub fn validate_proof_prefix<H: Keccak256Oracle>(
         return Err(ERR_PROOF_FORMAT);
     }
     let wv_total = wv_s + log_b;
+    // Wide axes use four of the six otherwise idle Shout challenge slots.
+    if (wv_total > COMPACT_VARS || rv_s > COMPACT_VARS) && (vk.shout.enabled() || log_b != 0) {
+        return Err(ERR_PROOF_FORMAT);
+    }
     let _params = BaseFoldParams::for_tier(expected_tier_enum, wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let computed_root =
         compute_statements_root(h, log_b, pub_blocks, vk.wprg.num_words).ok_or(ERR_PROOF_FORMAT)?;
@@ -888,7 +924,7 @@ fn eval_shout_table_mle_from_scratch<L: TierLayout>(
 fn load_r_i<L: TierLayout>(state_buf: &[u8], n: usize) -> [L::F; MAX_ROW_VARS] {
     let mut r = [L::F::ZERO; MAX_ROW_VARS];
     for (k, slot) in r.iter_mut().enumerate().take(n) {
-        *slot = L::F::read_le(state_buf, L::ST_R_I + k * L::F::BYTES);
+        *slot = L::F::read_le(state_buf, L::row_at(k));
     }
     r
 }
@@ -1224,7 +1260,7 @@ fn dom_twiddle(d: usize, step: usize, j: usize) -> GF2_64 {
     let row = &COSET_WINDOWS[step];
     let x = j | (1 << (d - step - 1));
     GF2_64((row[x & 15] ^ row[16 + ((x >> 4) & 15)] ^ row[32 + ((x >> 8) & 15)]
-        ^ row[48 + ((x >> 12) & 15)] ^ row[64 + ((x >> 16) & 15)]) as u64)
+        ^ row[48 + ((x >> 12) & 15)] ^ row[64 + ((x >> 16) & 15)] ^ row[80 + ((x >> 20) & 15)]) as u64)
 }
 
 /// The step-`step` coordinate of the point at index `idx`: `dom_twiddle(idx >> 1)` plus the low bit.
@@ -1235,7 +1271,7 @@ fn dom_point(d: usize, step: usize, idx: usize) -> GF2_64 {
 
 #[test]
 fn window_twiddles_match_disjoint_domains() {
-    for d in 1..=DOM_W {
+    for d in 1..=crate::field::MAX_COSET_D {
         let steps = d.min(COSET_WINDOWS.len());
         let dom = crate::field::CosetDomain::disjoint(d, steps);
         for step in 0..steps {
@@ -1991,7 +2027,7 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
         r_j[k].write_le(state_buf, L::ST_R_J + k * L::F::BYTES);
     }
     for k in 0..rv_s {
-        r_i[k].write_le(state_buf, L::ST_R_I + k * L::F::BYTES);
+        r_i[k].write_le(state_buf, L::row_at(k));
     }
     for k in 0..log_b {
         r_b[k].write_le(state_buf, L::ST_R_B + k * L::F::BYTES);
@@ -2402,7 +2438,7 @@ fn crank_pub_and_inner<L: TierLayout, H: Keccak256Oracle>(
         tau_j_pub[k].write_le(state_buf, L::ST_TAU_J_PUB + k * L::F::BYTES);
     }
     for k in 0..wv_total {
-        rho[6 + k].write_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
+        rho[6 + k].write_le(state_buf, L::word_at(k));
     }
     wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     wr_u32(header, STAGE_ROW_CURSOR, 0);
@@ -2435,7 +2471,7 @@ fn crank_inner_eq<L: TierLayout>(
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let mut rho_w = [L::F::ZERO; MAX_WORD_VARS_TOTAL];
     for k in 0..wv_s {
-        rho_w[k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
+        rho_w[k] = L::F::read_le(state_buf, L::word_at(k));
     }
     let budget = eq_budget::<L>(vk, cursor);
     let high = if tiled::<L>(vk) {
@@ -2443,7 +2479,7 @@ fn crank_inner_eq<L: TierLayout>(
             tile_correlations(small, &load_r_i::<L>(state_buf, TILE_BITS), &rho_w);
         }
         (TILE_BITS, &mut small[WORD_HIGH * L::F::BYTES..])
-    } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() {
+    } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() && wv_s <= COMPACT_VARS {
         if cursor == 0 && L::TIER == TIER_EVERYDAY80 && (header[STAGE_LAYOUT] != 0 || factored) {
             fill_eq_in_scratch(small, RUN_LOW_CACHE * L::F::BYTES, &rho_w[..RUN_TILE_BITS]);
             if factored {
@@ -2494,7 +2530,7 @@ const _: () = assert!((CORR + 2 * TILE) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
 /// word weight from them through a cache at the table's start, the buckets follow the cache, and
 /// public and unstrided `SLIR` words read the factors too.
 fn factored_word_table<L: TierLayout>(vk: &VkView<'_>) -> bool {
-    L::TIER == TIER_EVERYDAY80 && vk.wprg.needs_scratch_tail() && !vk.shout.enabled() && sparse_words(vk)
+    L::TIER == TIER_EVERYDAY80 && vk.wprg.needs_scratch_tail() && vk.wprg.word_vars() <= COMPACT_VARS && !vk.shout.enabled() && sparse_words(vk)
 }
 
 fn tiled<L: TierLayout>(vk: &VkView<'_>) -> bool {
@@ -3334,7 +3370,7 @@ fn crank_slir_const<L: TierLayout>(
 // its window of strip sums).
 const RUN_HIGH: usize = 128; // in small, after the two live bit tables
 const RUN_TILE_BITS: usize = 4;
-const RUN_LOW_CACHE: usize = RUN_HIGH + (1 << (MAX_WORD_VARS - RUN_TILE_BITS));
+const RUN_LOW_CACHE: usize = RUN_HIGH + (1 << (COMPACT_VARS - RUN_TILE_BITS));
 const RUN_A: usize = 128;
 const RUN_STRIP: usize = RUN_A + 32;
 const RUN_T: usize = RUN_STRIP + ROT_STRIPS;
@@ -3861,7 +3897,7 @@ fn crank_slir_weights<L: TierLayout>(
     let r_i = load_r_i::<L>(state_buf, rv_s);
     let mut rho_w = [L::F::ZERO; MAX_WORD_VARS_TOTAL];
     for (k, slot) in rho_w.iter_mut().enumerate().take(wv_s) {
-        *slot = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
+        *slot = L::F::read_le(state_buf, L::word_at(k));
     }
     let rho_w = &rho_w[..wv_s];
     let tv = blk.tpl_vars;
@@ -3879,6 +3915,7 @@ fn crank_slir_weights<L: TierLayout>(
             }
         }
         if t_cur == 0
+            && wv_s <= COMPACT_VARS
             && vk.wprg.needs_scratch_tail()
             && crank_rotation_classes::<L>(s, b, header, state_buf, small, tbl, &r_i[..rv_s], rho_w, units)?
         {
@@ -4110,13 +4147,13 @@ fn crank_inner_final<L: TierLayout>(
         rho_j[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
     }
     for k in 0..rv_s {
-        r_rows[k] = L::F::read_le(state_buf, L::ST_R_I + k * L::F::BYTES);
+        r_rows[k] = L::F::read_le(state_buf, L::row_at(k));
     }
     for k in 0..log_b {
         r_rows[rv_s + k] = L::F::read_le(state_buf, L::ST_R_B + k * L::F::BYTES);
     }
     for k in 0..wv_total {
-        rho_w_full[k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
+        rho_w_full[k] = L::F::read_le(state_buf, L::word_at(k));
     }
     let r_b = &r_rows[rv_s..rv_total];
     let rho_batch = &rho_w_full[wv_s..wv_total];
@@ -4276,6 +4313,13 @@ const S_WORK_AP_SLOT: usize = 40;
 /// The mask block's two final weights, between `Standard128`'s mask call and its last call.
 const S_WORK_MASK_SLOT: usize = 41;
 
+// A 17th coordinate in each point goes beyond the two mask slots.
+#[inline(always)]
+fn z_slot(start: usize, k: usize) -> usize {
+    if k < 16 { start + k } else { S_WORK_MASK_SLOT + 2 + start / 16 }
+}
+const _: () = assert!(MAX_WORD_VARS_TOTAL <= 16 && S_WORK_MASK_SLOT + 3 < 64);
+
 #[inline(never)]
 fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
     h: &H,
@@ -4304,7 +4348,7 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
         let target_rs = L::F::read_le(state_buf, L::ST_W_DATA_ACC);
         let rho_b = L::F::read_le(state_buf, L::ST_RHO_B);
         for k in 0..wv_total {
-            z0[k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
+            z0[k] = L::F::read_le(state_buf, L::word_at(k));
         }
         z0[wv_total] = rho_b;
 
@@ -4336,13 +4380,13 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
             let beta = t.challenge(h);
             bf_claim = quad_next_claim_f(bf_claim, c0, c2, r) ^ (beta * (e0 ^ (r * e1)));
             r_fold[step] = r;
-            beta.write_le(scratch, L::SCR_B_FOLD + step * L::F::BYTES);
+            beta.write_le(scratch, L::fold_at(L::SCR_B_FOLD, step));
 
             if step + 1 == next_commit_step && tree_idx + 1 < params.num_trees {
                 tree_idx += 1;
                 let root_t = read_proof_bytes(proof, &mut cur, L::DIGEST_BYTES)?;
                 t.absorb_bytes(h, TAG_BF_ROOT, root_t);
-                let dst_off = L::SCR_ROOTS + tree_idx * L::DIGEST_BYTES;
+                let dst_off = L::root_at(tree_idx);
                 scratch[dst_off..dst_off + L::DIGEST_BYTES].copy_from_slice(root_t);
                 next_commit_step += params.fold_schedule[tree_idx];
             }
@@ -4360,18 +4404,18 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
         gamma_bf.write_le(state_buf, L::ST_GAMMA_BF);
         bf_claim.write_le(state_buf, L::ST_BF_CLAIM);
         for step in 0..total_folds {
-            r_fold[step].write_le(scratch, L::SCR_R_FOLD + step * L::F::BYTES);
+            r_fold[step].write_le(scratch, L::fold_at(L::SCR_R_FOLD, step));
         }
         for k in 0..z_len {
-            z0[k].frob16().write_le(scratch, L::SCR_S_WORK + (S_WORK_Z1_SLOT + k) * L::F::BYTES);
+            z0[k].frob16().write_le(scratch, L::SCR_S_WORK + z_slot(S_WORK_Z1_SLOT, k) * L::F::BYTES);
         }
         wr_u32(header, STAGE_PROOF_CURSOR, cur as u32);
     } else {
         for step in 0..total_folds {
-            r_fold[step] = L::F::read_le(scratch, L::SCR_R_FOLD + step * L::F::BYTES);
+            r_fold[step] = L::F::read_le(scratch, L::fold_at(L::SCR_R_FOLD, step));
         }
         for k in 0..z_len {
-            z0[k] = L::F::read_le(scratch, L::SCR_S_WORK + (S_WORK_Z0_SLOT + k) * L::F::BYTES);
+            z0[k] = L::F::read_le(scratch, L::SCR_S_WORK + z_slot(S_WORK_Z0_SLOT, k) * L::F::BYTES);
         }
         for u in 0..4 {
             w_lo[u] = L::F::read_le(scratch, L::SCR_S_WORK + (S_WORK_WLO_SLOT + u) * L::F::BYTES);
@@ -4380,7 +4424,11 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
         ap = L::F::read_le(scratch, L::SCR_S_WORK + S_WORK_AP_SLOT * L::F::BYTES);
     }
 
-    let r_end = if L::TIER == TIER_STANDARD128 { (r_cur + 8).min(16) } else { 16 };
+    let r_end = if L::TIER == TIER_STANDARD128 {
+        (r_cur + if params.code_word_vars > 16 { 4 } else { 8 }).min(16)
+    } else {
+        16
+    };
     ring_switch_w_final_paired_chunk(
         alpha_rs,
         &r_fold[..total_folds],
@@ -4395,7 +4443,7 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
 
     if r_end < 16 {
         for k in 0..z_len {
-            z0[k].write_le(scratch, L::SCR_S_WORK + (S_WORK_Z0_SLOT + k) * L::F::BYTES);
+            z0[k].write_le(scratch, L::SCR_S_WORK + z_slot(S_WORK_Z0_SLOT, k) * L::F::BYTES);
         }
         for u in 0..4 {
             w_lo[u].write_le(scratch, L::SCR_S_WORK + (S_WORK_WLO_SLOT + u) * L::F::BYTES);
@@ -4517,7 +4565,7 @@ fn eval_zk_mask_final<L: TierLayout>(
         rho[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
     }
     for k in 0..wv_total {
-        rho[6 + k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
+        rho[6 + k] = L::F::read_le(state_buf, L::word_at(k));
     }
     rho[6 + wv_total] = L::F::read_le(state_buf, L::ST_RHO_B);
     let outer_vars = 6 + rv_s + log_b + 1;
@@ -4526,7 +4574,7 @@ fn eval_zk_mask_final<L: TierLayout>(
         r_outer[k] = L::F::read_le(state_buf, L::ST_R_J + k * L::F::BYTES);
     }
     for k in 0..rv_s {
-        r_outer[6 + k] = L::F::read_le(state_buf, L::ST_R_I + k * L::F::BYTES);
+        r_outer[6 + k] = L::F::read_le(state_buf, L::row_at(k));
     }
     for k in 0..log_b {
         r_outer[6 + rv_s + k] = L::F::read_le(state_buf, L::ST_R_B + k * L::F::BYTES);
@@ -4593,11 +4641,11 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
     let alpha_rs = L::F::read_le(state_buf, L::ST_ALPHA_RS);
     let mut r_fold = [L::F::ZERO; MAX_TOTAL_FOLDS];
     for step in 0..total_folds {
-        r_fold[step] = L::F::read_le(scratch, L::SCR_R_FOLD + step * L::F::BYTES);
+        r_fold[step] = L::F::read_le(scratch, L::fold_at(L::SCR_R_FOLD, step));
     }
     let mut z1 = [L::F::ZERO; MAX_WORD_VARS_TOTAL + 1];
     for k in 0..z_len {
-        z1[k] = L::F::read_le(scratch, L::SCR_S_WORK + (S_WORK_Z1_SLOT + k) * L::F::BYTES);
+        z1[k] = L::F::read_le(scratch, L::SCR_S_WORK + z_slot(S_WORK_Z1_SLOT, k) * L::F::BYTES);
     }
     let mut w_lo = [L::F::ZERO; 4];
     let mut w_hi = [L::F::ZERO; 4];
@@ -4615,13 +4663,17 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
     // next, in a call of their own) and `17` (weights stored, the dot check, grinding and
     // sampling next). Short Standard128 domains fit ten pairs then six; larger ones eight, then
     // four at a time.
-    let split = L::TIER == TIER_STANDARD128;
+    let split = L::TIER == TIER_STANDARD128 || params.code_word_vars > 16;
     let r_end = if r_cur >= 16 {
         16
-    } else if split {
+    } else if L::TIER == TIER_STANDARD128 {
         if params.code_word_vars == 12 {
             if r_cur == 0 { 10 } else { (r_cur + 6).min(16) }
+        } else if params.code_word_vars > 16 {
+            (r_cur + 4).min(16)
         } else if r_cur == 0 { 8 } else { (r_cur + 4).min(16) }
+    } else if params.code_word_vars > 16 {
+        (r_cur + 8).min(16)
     } else {
         16
     };
@@ -4641,7 +4693,7 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
 
     if r_end < 16 || (split && r_cur < 16) {
         for k in 0..z_len {
-            z1[k].write_le(scratch, L::SCR_S_WORK + (S_WORK_Z1_SLOT + k) * L::F::BYTES);
+            z1[k].write_le(scratch, L::SCR_S_WORK + z_slot(S_WORK_Z1_SLOT, k) * L::F::BYTES);
         }
         for u in 0..4 {
             w_lo[u].write_le(scratch, L::SCR_S_WORK + (S_WORK_WLO_SLOT + u) * L::F::BYTES);
@@ -4955,10 +5007,10 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
         let mut cur = rd_u32(header, STAGE_PROOF_CURSOR) as usize;
         let mut a_pos = if merkle_cnt == 0 { 0usize } else { rd_u32(header, STAGE_ROW_CURSOR) as usize };
         let mut next_count = if merkle_cnt == 0 { 0usize } else { merkle_cnt };
-        let r0 = L::F::read_le(scratch, L::SCR_R_FOLD + step0 * L::F::BYTES);
-        let r1 = L::F::read_le(scratch, L::SCR_R_FOLD + (step0 + 1) * L::F::BYTES);
-        let b0 = L::F::read_le(scratch, L::SCR_B_FOLD + step0 * L::F::BYTES);
-        let b1 = L::F::read_le(scratch, L::SCR_B_FOLD + (step0 + 1) * L::F::BYTES);
+        let r0 = L::F::read_le(scratch, L::fold_at(L::SCR_R_FOLD, step0));
+        let r1 = L::F::read_le(scratch, L::fold_at(L::SCR_R_FOLD, step0 + 1));
+        let b0 = L::F::read_le(scratch, L::fold_at(L::SCR_B_FOLD, step0));
+        let b1 = L::F::read_le(scratch, L::fold_at(L::SCR_B_FOLD, step0 + 1));
 
         let mut done_fibers = 0usize;
         while a_pos < count && done_fibers < L::INNER_FIBER_CHUNK {
@@ -5019,7 +5071,7 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
     }
 
     let mut root_t = [0u8; DIGEST48_BYTES];
-    let r_off = L::SCR_ROOTS + tree_idx * L::DIGEST_BYTES;
+    let r_off = L::root_at(tree_idx);
     root_t[..L::DIGEST_BYTES].copy_from_slice(&scratch[r_off..r_off + L::DIGEST_BYTES]);
     let budget = if chunked { L::MERKLE_BUDGET } else { usize::MAX };
     let start_count = rd_u16(header, STAGE_MERKLE_COUNT) as usize;

@@ -223,6 +223,28 @@ pub const COLLECTION_ROOM: usize = WAIT_DEPTH;
 pub const COLLECT: u8 = 6;
 /// A shielded note paying other accounts of a multi-leg transaction (`shielded_amm::Op::Pay`).
 pub const PAY: u8 = 7;
+/// Consolidate: salt, width, anchor, eight nullifiers (zero for padding), one output.
+pub const CONSOLIDATE: u8 = 8;
+
+/// Digests sealed over the depth-12 banked Pool5Consolidate keys. Width
+/// selects a fixed circuit, never a digest supplied by the claimant.
+pub fn consolidate_key(width: u8) -> Option<&'static Key> {
+    match width {
+        2 => Some(&[
+            0xf8, 0xe5, 0x1b, 0x12, 0xe7, 0xf6, 0x40, 0xbd, 0x7b, 0x4e, 0xe2, 0x4a, 0xb9, 0x1e, 0x1f, 0x2d,
+            0xf2, 0x70, 0x8d, 0xa5, 0x68, 0x7f, 0x34, 0xdf, 0x6b, 0x38, 0xea, 0xd1, 0xa9, 0x1a, 0xde, 0xae,
+        ]),
+        4 => Some(&[
+            0x87, 0x45, 0x03, 0xd4, 0x39, 0x08, 0x9f, 0xcd, 0x87, 0x0d, 0x8a, 0x0d, 0x53, 0xe7, 0x6a, 0x7a,
+            0xfc, 0x1c, 0x4f, 0xd3, 0x53, 0x27, 0xac, 0x01, 0xf8, 0x6b, 0x56, 0x30, 0xc2, 0x4f, 0x2e, 0x6e,
+        ]),
+        8 => Some(&[
+            0x1c, 0x5c, 0xb1, 0xa5, 0x94, 0x8c, 0x4d, 0xdc, 0x23, 0x6e, 0xe5, 0x2c, 0x5d, 0x05, 0x8c, 0xe2,
+            0x88, 0xb0, 0x6b, 0x83, 0x63, 0x53, 0x85, 0x20, 0x5f, 0xf1, 0x22, 0x96, 0xa1, 0x07, 0x91, 0x62,
+        ]),
+        _ => None,
+    }
+}
 /// Maximum account keys or token exits opened by one L1 `Body::Pay` leg (keeps `read` bounded).
 pub const MAX_PAY_OPENING: usize = 16;
 
@@ -331,6 +353,7 @@ enum Body<'a> {
     Shield { nonce: u64, exits: &'a [u8], keys: &'a [u8], notes: &'a [u8] },
     Exit { salt: Dg, to: Dg, lamports: u64, fee: u64, spend: &'a [u8] },
     Renew { salt: Dg, spend: &'a [u8] },
+    Consolidate { salt: Dg, key: &'static Key, anchor: Dg, nfs: &'a [u8], out: Dg },
     Swap(Trade<'a>),
     Flow(Flow<'a>),
     Collect(Collection<'a>),
@@ -477,6 +500,17 @@ impl<'a> Op<'a> {
             }
             1 => Body::Exit { salt: r.dg()?, to: r.dg()?, lamports: r.u64()?, fee: r.u64()?, spend: r.take(SPENT)? },
             2 => Body::Renew { salt: r.dg()?, spend: r.take(SPENT)? },
+            CONSOLIDATE => {
+                let salt = r.dg()?;
+                let width = r.u8()?;
+                let key = consolidate_key(width).ok_or(Refused::Shape)?;
+                let anchor = r.dg()?;
+                let nfs = r.take(8 * 32)?;
+                if nfs[32 * width as usize..].iter().any(|&b| b != 0) {
+                    return Err(Refused::Shape);
+                }
+                Body::Consolidate { salt, key, anchor, nfs, out: r.dg()? }
+            }
             3 => {
                 let ask = Ask { sell: r.u8()? as u64, amount: r.u64()?, least: r.u64()? };
                 let (paid, fee, rate) = (r.u64()?, r.u64()?, [r.u64()?, r.u64()?, r.u64()?, r.u64()?]);
@@ -544,19 +578,27 @@ impl<'a> Op<'a> {
 
     fn spends(&self) -> &'a [u8] {
         match &self.body {
-            Body::Shield { .. } | Body::Collect(_) => &[],
+            Body::Shield { .. } | Body::Collect(_) | Body::Consolidate { .. } => &[],
             Body::Exit { spend, .. } | Body::Renew { spend, .. } | Body::Pay { spend, .. } => spend,
             Body::Swap(t) => t.spends,
             Body::Flow(f) => f.spends,
         }
     }
 
-    /// Its nullifiers, two a spend.
+    /// A consolidation authenticates all eight positions, but only real
+    /// inputs consume sorted-gap witnesses, in statement order.
     fn nullifiers(&self) -> usize {
+        if let Body::Consolidate { nfs, .. } = self.body {
+            return nfs.chunks_exact(32).filter(|nf| **nf != [0; 32]).count();
+        }
         self.spends().len() / SPENT * 2
     }
 
     fn nullifier(&self, i: usize) -> &'a Key {
+        if let Body::Consolidate { nfs, .. } = self.body {
+            return nfs.chunks_exact(32).filter(|nf| **nf != [0; 32]).nth(i)
+                .expect("active nullifier").try_into().expect("32 bytes");
+        }
         let at = i / 2 * SPENT + 32 + i % 2 * 32;
         self.spends()[at..at + 32].try_into().expect("32 bytes")
     }
@@ -564,7 +606,7 @@ impl<'a> Op<'a> {
     fn proofs(&self) -> usize {
         match &self.body {
             Body::Flow(f) => f.n() + f.runs_n(),
-            Body::Collect(_) => 1,
+            Body::Collect(_) | Body::Consolidate { .. } => 1,
             _ => self.spends().len() / SPENT + matches!(self.body, Body::Swap(_)) as usize,
         }
     }
@@ -577,12 +619,14 @@ impl<'a> Op<'a> {
             Body::Swap(t) => 3 * t.payouts.len() / 32 + 1,
             Body::Flow(f) => 3 * f.n(),
             Body::Collect(_) => 2,
+            Body::Consolidate { .. } => 1,
         }
     }
 
     fn note(&self, i: usize) -> Dg {
         match &self.body {
             Body::Collect(c) => root_at(c.slot, 1 + i),
+            Body::Consolidate { out, .. } => *out,
             Body::Shield { notes, .. } => {
                 let mut r = Reader(&notes[NOTE * i..NOTE * (i + 1)]);
                 let mut w = [0; 16];
@@ -617,7 +661,13 @@ impl<'a> Op<'a> {
         let scope = self.scope(of);
         let mut p = Public::new();
         let n_spends = self.spends().len() / SPENT;
-        if let Body::Collect(c) = &self.body {
+        if let Body::Consolidate { anchor, nfs, out, .. } = &self.body {
+            p.dg(anchor);
+            p.dg(&scope);
+            (0..8).for_each(|j| p.dg(&root_at(nfs, j)));
+            p.dg(out);
+            p.dg(&hash32(b"solana-squared.shielded-consolidate/v1", &[bytes(&scope)]));
+        } else if let Body::Collect(c) = &self.body {
             p.dg(&dg(&self.of.pool[..32]));
             p.dg(&ZERO);
             p.dg(&[self.of.asset, 0, 0, 0]);
@@ -831,6 +881,8 @@ pub fn spent(h: &Head, m: &mut [u8], k: &impl Keccak256Oracle, owner: &Key, stag
         o.of.spend
     } else if matches!(o.body, Body::Flow(_)) {
         &FLOW_KEY_SBF
+    } else if let Body::Consolidate { key, .. } = o.body {
+        key
     } else if matches!(o.body, Body::Collect(_)) {
         &SELF_KEY_SBF
     } else {
@@ -1047,6 +1099,13 @@ fn read(p: &Parts<'_>) -> Res {
             }
             let moved = if *token { [0, -(out as i64)] } else { [-(out as i64), 0] };
             (tx(salt, &owed, keys), moved)
+        }
+        Body::Consolidate { salt, anchor, .. } => {
+            if !p.view.anchors[..p.view.n_anchors as usize].contains(anchor) || o.nullifiers() < 2 {
+                return Err(Refused::Rule);
+            }
+            // Strict gap insertion in spend also refuses duplicates within this leg.
+            (tx(salt, &ZERO, bytes(&of[1])), [0, 0])
         }
         Body::Renew { salt, spend } => {
             if !known(spend) {

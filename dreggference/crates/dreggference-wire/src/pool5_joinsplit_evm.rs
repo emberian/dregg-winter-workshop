@@ -64,8 +64,8 @@ pub const fn pool5_js_evm_words(depth: usize) -> usize {
     8_419 + 1_290 * depth
 }
 
-/// Depths whose circuit fits the `2^14`-word limit of the slab prover and verifier
-/// (`dsig_solana_wire::wprg::MAX_WORD_VARS`): `d <= 6`.
+/// Depths whose circuit fits the `2^14`-word EVM tier limit of the slab prover and verifier
+/// (`dsig_solana_wire::pcs::BaseFoldParams::evm`): `d <= 6`.
 pub const POOL5_JS_EVM_MAX_DEPTH: usize = 6;
 
 const _: () = assert!(pool5_js_evm_words(POOL5_JS_EVM_MAX_DEPTH) <= 1 << 14);

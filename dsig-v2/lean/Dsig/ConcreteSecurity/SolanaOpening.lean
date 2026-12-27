@@ -47,7 +47,7 @@ full credit:
   `GF(2^192)`: the tiers `EvmJohnson128` and `SettleCommon128`;
 * `common106`: the same at `2^-106`: the tier `EvmJohnson106`.
 
-`Row.shapeOk` is what the verifier runs today: rate `1/8` to `1/64` with the domain within `20`
+`Row.shapeOk` is what the verifier runs today: rate `1/8` to `1/64` with the domain within `22`
 variables (`MAX_COSET_D`), at most `8` final coefficients, trees of fold `1` then `2` in the
 committed view, at most `Target.queryCap` queries (`TierLayout::Q_CAP`).
 
@@ -154,7 +154,7 @@ def rbr (r : Row) (credit : Nat) : Frac :=
 def shapeOk (r : Row) : Bool :=
   decide (3 ≤ r.logInvRate) && decide (r.logInvRate ≤ 6) && decide (1 ≤ r.finalVars) && decide (r.finalVars ≤ 3)
     && decide (r.finalVars + 1 ≤ r.codeVars) && r.folds % 2 == 1
-    && decide (r.codeVars + r.logInvRate ≤ 20) && decide (r.powBits ≤ 63)
+    && decide (r.codeVars + r.logInvRate ≤ 22) && decide (r.powBits ≤ 63)
     && decide (0 < r.queries) && decide (r.queries ≤ r.target.queryCap)
 
 /-- The target's level at the row's query count. -/
@@ -202,7 +202,9 @@ def everyday80Rows : List Row :=
     ⟨13, 4, 2, 16, .everyday80, 376833, 133, 797, 109⟩,
     ⟨14, 4, 3, 16, .everyday80, 335873, 142, 842, 98⟩,
     ⟨15, 4, 2, 16, .everyday80, 376833, 133, 797, 109⟩,
-    ⟨16, 4, 3, 16, .everyday80, 335873, 142, 842, 98⟩ ]
+    ⟨16, 4, 3, 16, .everyday80, 335873, 142, 842, 98⟩,
+    ⟨17, 4, 2, 16, .everyday80, 376833, 133, 797, 109⟩,
+    ⟨18, 4, 3, 16, .everyday80, 335873, 142, 842, 98⟩ ]
 
 /-- The `Standard128` rows (`BaseFoldParams::standard128`): rate `1/8`, 20 grinding bits. -/
 def standard128Rows : List Row :=
@@ -210,12 +212,14 @@ def standard128Rows : List Row :=
     ⟨13, 3, 2, 20, .standard128, 524289, 16, 67, 255⟩,
     ⟨14, 3, 3, 20, .standard128, 475137, 12, 46, 223⟩,
     ⟨15, 3, 2, 20, .standard128, 524289, 16, 67, 255⟩,
-    ⟨16, 3, 3, 20, .standard128, 475137, 12, 46, 223⟩ ]
+    ⟨16, 3, 3, 20, .standard128, 475137, 12, 46, 223⟩,
+    ⟨17, 3, 2, 20, .standard128, 524289, 16, 67, 255⟩,
+    ⟨18, 3, 3, 20, .standard128, 475137, 12, 46, 223⟩ ]
 
 /-- `everyday80Rows`' shapes at another grinding and target, `even` queries at even `m` and `odd` at
 odd: the shapes of `BaseFoldParams::evm`. -/
 def evmRows (powBits : Nat) (target : Target) (even odd : Nat) : List Row :=
-  everyday80Rows.map fun r => { r with powBits, target, queries := if r.codeVars % 2 = 0 then even else odd }
+  (everyday80Rows.take 6).map fun r => { r with powBits, target, queries := if r.codeVars % 2 = 0 then even else odd }
 
 /-- The `EvmUnique80` rows: `Everyday80`'s target and shapes at 20 grinding bits. -/
 def evmUnique80Rows : List Row := evmRows 20 .everyday80 97 108
@@ -271,11 +275,15 @@ solopen m=13 target=e80 rate=4 final=2 pow=16 theta=376833 mcaM=133 mcaD=797 q=1
 solopen m=14 target=e80 rate=4 final=3 pow=16 theta=335873 mcaM=142 mcaD=842 q=98
 solopen m=15 target=e80 rate=4 final=2 pow=16 theta=376833 mcaM=133 mcaD=797 q=109
 solopen m=16 target=e80 rate=4 final=3 pow=16 theta=335873 mcaM=142 mcaD=842 q=98
+solopen m=17 target=e80 rate=4 final=2 pow=16 theta=376833 mcaM=133 mcaD=797 q=109
+solopen m=18 target=e80 rate=4 final=3 pow=16 theta=335873 mcaM=142 mcaD=842 q=98
 solopen m=12 target=s128 rate=3 final=3 pow=20 theta=475137 mcaM=12 mcaD=46 q=223
 solopen m=13 target=s128 rate=3 final=2 pow=20 theta=524289 mcaM=16 mcaD=67 q=255
 solopen m=14 target=s128 rate=3 final=3 pow=20 theta=475137 mcaM=12 mcaD=46 q=223
 solopen m=15 target=s128 rate=3 final=2 pow=20 theta=524289 mcaM=16 mcaD=67 q=255
 solopen m=16 target=s128 rate=3 final=3 pow=20 theta=475137 mcaM=12 mcaD=46 q=223
+solopen m=17 target=s128 rate=3 final=2 pow=20 theta=524289 mcaM=16 mcaD=67 q=255
+solopen m=18 target=s128 rate=3 final=3 pow=20 theta=475137 mcaM=12 mcaD=46 q=223
 solopen m=11 target=e80 rate=4 final=2 pow=20 theta=376833 mcaM=133 mcaD=797 q=108
 solopen m=12 target=e80 rate=4 final=3 pow=20 theta=335873 mcaM=142 mcaD=842 q=97
 solopen m=13 target=e80 rate=4 final=2 pow=20 theta=376833 mcaM=133 mcaD=797 q=108

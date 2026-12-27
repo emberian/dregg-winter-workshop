@@ -79,7 +79,11 @@ fn every_tiers_shapes_are_the_lean_rows() {
             assert!(p.fold_schedule[1..p.num_trees].iter().all(|&k| k == 2));
             assert_eq!(p.fold_schedule[..p.num_trees].iter().sum::<usize>(), p.total_folds());
         }
-        assert_eq!(shapes, if tier == SolanaSecurityTier::Standard128 { 6 } else { 7 }, "{tier:?}");
+        assert_eq!(shapes, match tier {
+            SolanaSecurityTier::Everyday80 => 9,
+            SolanaSecurityTier::Standard128 => 8,
+            _ => 7,
+        }, "{tier:?}");
     }
     assert!(used.iter().all(|&u| u), "every Lean row is a shape the wire uses");
 }
