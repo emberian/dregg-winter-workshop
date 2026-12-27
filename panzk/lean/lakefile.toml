@@ -452,3 +452,7 @@ root = "StudioMoveEmit"
 [[lean_exe]]
 name = "ssq-reverse-order-emit"
 root = "SsqReverseOrderEmit"
+
+[[lean_exe]]
+name = "agent-fulfil-emit"
+root = "AgentFulfilEmit"
