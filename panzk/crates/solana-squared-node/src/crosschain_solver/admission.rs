@@ -11,6 +11,43 @@ use dsig_solana_wire::wprg::WprgView;
 
 use super::Word;
 
+use dreggference_wire::interchain::{EscrowLifecycle, EvmDreggFiNote, SolanaOpenOrder};
+use dreggference_wire::solana_fill::{SolanaFillLane, origin::{AdmissionError, RelayBounds, Reservation}};
+
+/// Only a finalized, funded origin PDA can authorize a forward SOL order.
+/// The adapter, deployment and relay bounds are the solver's local policy.
+pub fn admit_solana_fill(
+    rpc: &impl crate::l1::L1Rpc, lane: &SolanaFillLane, adapter: Word, bounds: RelayBounds, intent: Word,
+    order: &SolanaOpenOrder, now: u64, delivered: u128, payout: Word,
+) -> Result<([u8; 516], EvmDreggFiNote), AdmissionError> {
+    use dreggference_wire::solana_fill::origin::SEED;
+    use solana_address::Address;
+    let (key, _) = Address::find_program_address(&[SEED, &intent], &Address::new_from_array(lane.program));
+    let mut bank = rpc.finalized_accounts(&[key]).map_err(|_| AdmissionError::InvalidReservation)?;
+    let account = bank.pop().flatten().filter(|a| bank.is_empty() && a.owner == lane.program && !a.executable)
+        .ok_or(AdmissionError::InvalidReservation)?;
+    let r = Reservation::unpack(&account.data).ok_or(AdmissionError::InvalidReservation)?;
+    let rent = rpc.rent_exempt_minimum(account.data.len()).map_err(|_| AdmissionError::InvalidReservation)?;
+    if r.terms.intent_id() != intent || r.terms.sell_amount > u128::from(account.lamports.saturating_sub(rent)) {
+        return Err(AdmissionError::InvalidReservation);
+    }
+    checked_fill(lane, adapter, bounds, &r, order, now, delivered, payout)
+}
+
+fn checked_fill(
+    lane: &SolanaFillLane, adapter: Word, bounds: RelayBounds, r: &Reservation,
+    order: &SolanaOpenOrder, now: u64, delivered: u128, payout: Word,
+) -> Result<([u8; 516], EvmDreggFiNote), AdmissionError> {
+    bounds.check_rule(r.rule)?;
+    if r.status != EscrowLifecycle::Open || r.spine != lane.spine_scope || r.adapter != adapter
+        || now >= r.terms.expiry_timestamp
+    {
+        return Err(AdmissionError::InvalidReservation);
+    }
+    r.terms.validate().map_err(AdmissionError::Fill)?;
+    lane.calldata(order, &r.terms, delivered, payout).map_err(AdmissionError::Fill)
+}
+
 /// Gas and size limits for an ordinary type-2 call with an empty access
 /// list. Even allowing 32 bytes for every integer and the RLP lengths,
 /// the signed envelope adds less than 512 bytes.
@@ -135,6 +172,59 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_fill_checks_the_funded_timer() {
+        use dreggference_wire::interchain::CrossChainCoReceiptTerms;
+        use dreggference_wire::solana_fill::origin::RefundRule;
+        use dreggference_wire::protocol::NATIVE_SOL_MINT;
+
+        let lane = SolanaFillLane { program: [1; 32], genesis: [2; 32], origin_pool: [3; 32], chain_id: 4,
+            vault: [5; 20], target_pool: [6; 32], spine_scope: [7; 32] };
+        let order = SolanaOpenOrder { salt: [8; 32] };
+        let terms = CrossChainCoReceiptTerms {
+            origin_chain_scope: dreggference_wire::interchain::solana_pool_scope(&lane.program, &lane.genesis, &lane.origin_pool),
+            target_chain_scope: dreggference_wire::interchain::evm_pool_scope(lane.chain_id, &lane.vault, &lane.target_pool),
+            origin_nullifier: [9; 32], sell_asset: NATIVE_SOL_MINT, sell_amount: 73,
+            buy_asset: [0; 32], min_buy_amount: 19, receive_precommit: [10; 32],
+            owner_root: [11; 32], target_proceeds_cm: [0; 32], expiry_timestamp: 100,
+            drglink_bus_commit48: [12; 48], nonce: order.intent_nonce(lane.scope()).unwrap(),
+        };
+        let adapter = [13; 32];
+        let mut reservation = Reservation {
+            terms, maker: [14; 32], adapter, spine: lane.spine_scope, rule: RefundRule::decode(10),
+            status: EscrowLifecycle::Open, delivered: 0, destination_index: 0,
+        };
+        let mut raw = [0; Reservation::LEN];
+        reservation.pack(&mut raw).unwrap();
+        let bounds = |delay| RelayBounds { max_clock_skew: 5, max_relay_delay: delay };
+        let admit = |raw: &[u8], delay| checked_fill(&lane, adapter, bounds(delay), &Reservation::unpack(raw).unwrap(), &order, 90, 19, [15; 32]);
+        assert_eq!(admit(&raw, 16).unwrap().0, lane.calldata(&order, &terms, 19, [15; 32]).unwrap().0);
+        assert_eq!(admit(&raw, 17).err(), Some(AdmissionError::UnsafeRefundWindow));
+        assert!(bounds(u64::MAX).check(u64::MAX, 3).is_err());
+        assert!(bounds(u64::MAX).check(u64::MAX, 4).is_ok());
+        #[cfg(feature = "litesvm-backend")]
+        {
+            use solana_address::Address;
+            use dreggference_wire::solana_fill::origin::SEED;
+            // Populate a bank directly with the bytes the origin program packs.
+            let rpc = crate::l1::LiteSvmRpc::new(&[45; 32], crate::vault_program::LEAN).unwrap();
+            let id = terms.intent_id();
+            let pda = Address::find_program_address(&[SEED, &id], &Address::new_from_array(lane.program)).0.to_bytes();
+            let check = |delay| admit_solana_fill(&rpc, &lane, adapter, bounds(delay), id, &order, 90, 19, [15; 32]);
+            assert_eq!(check(16).err(), Some(AdmissionError::InvalidReservation));
+            rpc.put(&pda, &[41; 32], raw.to_vec()).unwrap();
+            assert_eq!(check(16).err(), Some(AdmissionError::InvalidReservation));
+            rpc.put(&pda, &lane.program, raw.to_vec()).unwrap();
+            assert_eq!(check(16).err(), Some(AdmissionError::InvalidReservation));
+            rpc.airdrop(&pda, 73).unwrap();
+            assert_eq!(check(17).err(), Some(AdmissionError::UnsafeRefundWindow));
+            assert_eq!(check(16).unwrap().0, admit(&raw, 16).unwrap().0);
+        }
+        reservation.request(111).unwrap();
+        reservation.pack(&mut raw).unwrap();
+        assert_eq!(admit(&raw, 16).err(), Some(AdmissionError::InvalidReservation));
+    }
 
     #[test]
     fn stage_commits_to_the_exact_rebased_call() {
