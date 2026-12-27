@@ -59,6 +59,8 @@ use crate::wire::{BinReader, BinWriter, decode_blind_cert, encode_blind_cert};
 
 /// Blocks that keep their proofs, for whoever comes late. L1 has settled what is before them, and a node that lacks those begins at one of these.
 const PROVED: u64 = super::KEPT as u64;
+/// Bytes of blocks that whoever asks for the chain may be sent before it can take them ([`Chain::show`]).
+const ANSWER: usize = 1 << 19;
 /// Slots of L1's by which this node's sight of its clock may be behind that of the producer who won a slot: a node looks every [`crate::net::REMOTE_L1`], and an answer may take as long again. On a validator
 /// the sights of two nodes were up to seven apart. It is in L1's slots and not in the ledger's, of which one may be shorter than the time between two looks.
 const BEHIND: u64 = 2 * crate::net::REMOTE_L1.as_millis() as u64 / 400;
@@ -1132,6 +1134,11 @@ impl Chain {
         self.done
     }
 
+    /// Whether it has the certificate of the block of number `seq`, which may not be here.
+    pub fn has_certificate(&self, seq: u64) -> bool {
+        self.certified.contains_key(&seq)
+    }
+
     pub fn is_certified(&self, b: &Block) -> bool {
         self.certified.get(&b.seq) == Some(&self.signed_digest(b))
     }
@@ -1658,7 +1665,18 @@ impl Chain {
             let Some(b) = self.begin().filter(|b| *b >= self.proved && *b > first) else { return (vec![], vec![], false) };
             first = b;
         }
-        let blocks: Vec<Block> = (first..self.next_seq()).take(most).map_while(|s| self.read(&self.file(s)).filter(Block::available)).collect();
+        // Of two blocks with something in them it takes the second only when it has the first one's batch and lock, and asks for the chain again then. Each has its proof with it, and what it cannot take
+        // would come with every answer: a node that was away for fifty such blocks was sent two thousand.
+        let (mut blocks, mut bytes, mut full) = (vec![], 0, false);
+        for s in (first..self.next_seq()).take(most) {
+            let Some((b, n)) = std::fs::read(self.file(s)).ok().and_then(|x| Some((Block::from_bytes(&x)?, x.len()))).filter(|x| x.0.available()) else { break };
+            let empty = self.empty_at(s).is_some();
+            if !empty && full && bytes + n > ANSWER {
+                break;
+            }
+            (bytes, full) = (bytes + n, full || !empty);
+            blocks.push(b);
+        }
         let to = blocks.last().map_or(first, |b| b.seq + 1);
         let since = if gone { first + 1 } else { from };
         let locks = self.locks.range(since..to.max(since)).map(|l| l.1.cert.clone()).take(most).collect();

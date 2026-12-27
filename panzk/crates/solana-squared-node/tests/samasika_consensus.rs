@@ -59,6 +59,8 @@ mod storm;
 mod fast_clock;
 #[path = "samasika/two_gear.rs"]
 mod two_gear;
+#[path = "samasika/away.rs"]
+mod away;
 
 use scenario::Weather;
 

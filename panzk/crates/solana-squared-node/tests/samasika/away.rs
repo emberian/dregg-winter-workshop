@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Somebody is away for more batches than anybody keeps with their proofs, and comes back to a network at rest: L1 has settled all that there is, and nobody makes another batch.
+use super::*;
+
+/// Host `gone` with its producer and its member is away for 70 batches.
+fn back_to_rest(two_gear: bool, gone: u32) -> Sim {
+    let dir = tempfile::tempdir().unwrap();
+    let o = KeygenOptions { two_gear, ..options(&[30, 25, 20, 15, 10], 160, 16, dir.path()) };
+    let mut s = Sim::configured(dir, o, None);
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    let host = [PeerId::Producer(gone), PeerId::Committee(gone)];
+    host.iter().for_each(|p| drop(s.nodes.insert(*p, None)));
+    let locked = |s: &Sim| s.producer(1).chain().unwrap().locked();
+    let from = locked(&s);
+    while locked(&s) < from + 70 {
+        let n = locked(&s);
+        s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+        s.until("one more batch", 400_000, |s| locked(s) > n);
+    }
+    if two_gear {
+        s.until("L1 has all of it", 120_000, |s| s.settled() >= locked(s));
+        s.run(10_000);
+        assert!(s.settled() == locked(&s) && s.producer(1).last_certified().unwrap().number == locked(&s), "the network is at rest");
+    }
+    host.iter().for_each(|p| s.up(*p));
+    s
+}
+
+fn comes_back(two_gear: bool) {
+    let mut s = back_to_rest(two_gear, 0);
+    s.until("who was away has the chain", 60_000, Sim::agree);
+    // Now it has to vote, or there is no quorum: 30 and 45 of 100 are up.
+    s.falls(PeerId::Committee(1), false, 1 << 40);
+    let n = s.settled();
+    s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+    s.until("a batch by the vote of who was away", 400_000, |s| s.settled() > n + 1 || two_gear && s.settled() > n);
+    check_chain(&s);
+}
+
+#[test]
+fn gone_for_long_and_back_to_a_network_at_rest() {
+    comes_back(true);
+}
+
+#[test]
+fn gone_for_long_and_back_to_one_that_goes_on() {
+    comes_back(false);
+}
+
+/// Two hosts are away one after the other, as in a slow rollout. The network needs one of them at the least.
+#[test]
+fn two_gone_for_long_in_turn_are_a_quorum_with_the_rest() {
+    let mut s = back_to_rest(true, 0);
+    s.run(60_000);
+    // The next goes while the first should be back.
+    s.falls(PeerId::Committee(2), false, 1 << 40);
+    s.falls(PeerId::Producer(2), false, 1 << 40);
+    let n = s.settled();
+    s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+    s.until("a batch by the vote of who was away", 600_000, |s| s.settled() > n);
+}
