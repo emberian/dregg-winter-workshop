@@ -2663,6 +2663,43 @@ theorem inputs_sems (n : Nat) (w : Wit) : sems w (inputs n) = ((List.range n).ma
   simp only [sems, inputs, List.map_map]
   exact List.map_congr_left fun i _ => congrArg WVal.w64 (eval_word w i)
 
+/-- The initial state and input words used by both ordinary and loop compilation. -/
+theorem inputs_inv (T : List (List Word64)) (n : Nat) : (({ next := n } : St)).Inv (decls T) := {
+    rows := fun _ h => nomatch h
+    muls := fun _ h => nomatch h
+    reads := fun _ h => nomatch h
+    carries := fun _ _ _ _ h => by simp at h
+    ands := fun _ _ _ h => by simp at h
+    divs := fun _ _ _ h => by simp at h
+    words := fun _ _ h => by simp at h }
+
+theorem inputs_bounded (n : Nat) : allBounded (inputs n) n := fun v hv => by
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hv
+    exact ⟨bounded_word (List.mem_range.mp hi), fun _ h => nomatch h⟩
+
+theorem inputs_ok (n : Nat) (w : Wit) : allOk (inputs n) w := fun v hv => by
+    obtain ⟨i, _, rfl⟩ := List.mem_map.mp hv
+    exact fun _ h => nomatch h
+
+/-- A successful execution at the outer (unconditionally active) mask
+supplies the precondition for extending its witness. -/
+theorem needs_of_run {α : Type} {T : List (List Word64)} {ev : Run α} {w : Wit}
+    {st : WExecState} (hs : st.tables = T) (h : (ev w st).isSome = true) (pure : Bool) :
+    Needs T pure (SlabLin.const ones) ev w :=
+  .inr (.inr ⟨rfl, st, hs, h⟩)
+
+/-- Bounds for every intermediate port of a region lowered from the input words. -/
+theorem lowerNs_bounds {T : List (List Word64)} {ns : List WNode} {n : Nat} {e : Env} {s : St}
+    (h : lowerNs T ns ⟨(inputs n).toArray, #[]⟩ (SlabLin.const ones) { next := n } = some (e, s)) :
+    e.All (Val.Bounded s.next) :=
+  (lowerNs_lowers ns _ _ _ _ h (inputs_inv T n) (bounded_const _ _)
+    ⟨inputs_bounded n, fun _ h => nomatch h⟩).2.1
+
+theorem lowerNs_port_bounded {T : List (List Word64)} {ns : List WNode} {n : Nat} {e : Env} {s : St}
+    (h : lowerNs T ns ⟨(inputs n).toArray, #[]⟩ (SlabLin.const ones) { next := n } = some (e, s))
+    {p : WPort} {v : Val} (hp : e.get p = some v) : v.Bounded s.next :=
+  Env.get_mem hp (lowerNs_bounds h)
+
 def St.circuit (T : List (List Word64)) (s : St) (pub : List Nat) : SlabCircuit where
   numWords := s.next
   pubIoWords := pub
@@ -2705,20 +2742,9 @@ theorem compile_spec {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {
   obtain ⟨hp, o, ho, rfl⟩ := h
   generalize hn : r.inputs.length = n at *
   have hp : ∀ i ∈ pubIn, i < n := fun i hi => by simpa using List.all_eq_true.mp hp i hi
-  have hinv : (({ next := n } : St)).Inv (decls T) := {
-    rows := fun _ h => nomatch h
-    muls := fun _ h => nomatch h
-    reads := fun _ h => nomatch h
-    carries := fun _ _ _ _ h => by simp at h
-    ands := fun _ _ _ h => by simp at h
-    divs := fun _ _ _ h => by simp at h
-    words := fun _ _ h => by simp at h }
-  have hb : allBounded (inputs n) n := fun v hv => by
-    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hv
-    exact ⟨bounded_word (List.mem_range.mp hi), fun _ h => nomatch h⟩
-  have hok : ∀ w, allOk (inputs n) w := fun w v hv => by
-    obtain ⟨i, _, rfl⟩ := List.mem_map.mp hv
-    exact fun _ h => nomatch h
+  have hinv := inputs_inv T n
+  have hb := inputs_bounded n
+  have hok := inputs_ok n
   obtain ⟨⟨a⟩, a2⟩ := lowerR_lowers r (inputs n) (SlabLin.const ones) { next := n } o ho hinv (bounded_const _ _) hb
   obtain ⟨b, b2⟩ := commitAll_ext (decls_pub T) o.1 a.inv a2
   generalize commitAll o.1 o.2 = q at b b2 ⊢
@@ -2740,7 +2766,10 @@ theorem compile_spec {T : List (List Word64)} {pubIn : List Nat} {r : WRegion} {
       intro i h1 h2
       simp [w0, h2]
     obtain ⟨w1, h1, k1⟩ := a.complete w0 ⟨(fun _ h => nomatch h), (fun _ h => nomatch h), fun _ h => nomatch h⟩
-      ⟨hok w0, .inr (.inr ⟨rfl, WExecState.empty T, rfl, by dsimp only; rw [inputs_sems, hw0, he]; rfl⟩)⟩
+      ⟨hok w0, needs_of_run (st := WExecState.empty T) rfl (by
+        change (r.eval (sems w0 (inputs n)) (WExecState.empty T) true).isSome = true
+        rw [inputs_sems, hw0, he]
+        rfl) _⟩
     obtain ⟨w2, h2, k2⟩ := b.complete w1 k1 trivial
     have h12 : Agree n w0 w2 := h1.trans a.le h2
     have hw2 : (List.range n).map w2 = ins := by

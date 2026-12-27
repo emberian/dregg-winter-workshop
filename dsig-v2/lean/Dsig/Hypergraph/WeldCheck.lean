@@ -57,6 +57,12 @@ def DedupRel (P : List Fp61) (ed : Edge) (op : Op) : Prop :=
 def SeenOk (P : List Fp61) (seen : List (List Fp61 × Nat)) : Prop :=
   ∀ q ∈ seen, q.2 + q.1.length ≤ P.length ∧ slice P q.2 (q.2 + q.1.length) = q.1
 
+/-- A newly interned lookup payload begins at the old end of the parameter array. -/
+theorem seen_payload (P pl : List Fp61) : SeenOk (P ++ pl) [(pl, P.length)] := by
+  intro q hq
+  obtain rfl := List.mem_singleton.mp hq
+  exact ⟨by simp, slice_append_self P pl⟩
+
 theorem SeenOk.append {P : List Fp61} {seen : List (List Fp61 × Nat)} (h : SeenOk P seen)
     (T : List Fp61) : SeenOk (P ++ T) seen := fun q hq => by
   obtain ⟨h1, h2⟩ := h q hq
@@ -112,7 +118,7 @@ theorem dedupGo_rel : ∀ (es : List Edge) (P : List Fp61) (seen : List (List Fp
           intro q hq
           simp only [List.mem_cons] at hq
           rcases hq with rfl | hq
-          · exact ⟨by simp, slice_append_self P ed.pl⟩
+          · exact seen_payload P ed.pl _ List.mem_cons_self
           · exact hseen.append ed.pl q hq
       · exact appendCase seen (hseen.append ed.pl)
 
@@ -340,6 +346,121 @@ theorem lowerTop_outputTys {r : Region} {bits : List Nat} {c : RegionCircuit}
 theorem lowerChecked_outputTys {r : Region} {bits : List Nat} {c : RegionCircuit}
     (h : lowerChecked r bits = .ok c) : c.outputTys = r.outTys :=
   lowerTop_outputTys (lowerChecked_wf h).2.1
+
+/-! ## Receiver checks -/
+
+/-- `public_input_fp` and `check_public` on the circuit's declared types and widths.
+The three lists must end together. Index inputs are words below the field modulus. -/
+def checkPublicInputs : List Ty → List Nat → List Val → Bool
+  | [], [], [] => true
+  | t :: ts, b :: bs, x :: xs =>
+    (match t, x with
+      | .word, .w n => decide (n < 2 ^ b)
+      | .index, .w n => decide (n < p61)
+      | .field, .f _ => true
+      | _, _ => false) && checkPublicInputs ts bs xs
+  | _, _, _ => false
+
+def RegionCircuit.checkPublic (c : RegionCircuit) (xs : List Val) : Bool :=
+  xs.length == c.nPublic && checkPublicInputs c.inputTys c.inputBits xs
+
+theorem checkPublicInputs_sound : ∀ ts bs xs, checkPublicInputs ts bs xs = true → PubOk ts bs xs
+  | [], [], [], _ => trivial
+  | t :: ts, b :: bs, x :: xs, h => by
+    simp only [checkPublicInputs, Bool.and_eq_true] at h
+    refine ⟨?_, checkPublicInputs_sound ts bs xs h.2⟩
+    intro ht
+    subst t
+    cases x <;> simp_all [Val.asWord]
+  | [], [], _ :: _, h | [], _ :: _, _, h | _ :: _, [], _, h | _ :: _, _ :: _, [], h => by cases h
+
+theorem checked_public_ok {r : Region} {bits : List Nat} {c : RegionCircuit} {xs : List Val}
+    (h : lowerChecked r bits = .ok c) (hp : c.checkPublic xs = true) : PubOk r.inputs bits xs := by
+  have hl := (lowerChecked_wf h).2.1
+  have spec : c.inputTys = r.inputs ∧ c.inputBits = bits := by
+    unfold lowerTop at hl
+    simp only [bind, Except.bind, pure, Except.pure] at hl
+    repeat' split at hl
+    all_goals (cases hl <;> exact ⟨rfl, rfl⟩)
+  unfold RegionCircuit.checkPublic at hp
+  rw [spec.1, spec.2] at hp
+  exact checkPublicInputs_sound _ _ _ (Bool.and_eq_true_iff.mp hp).2
+
+/-- The CSR soundness statement for inputs checked against the very circuit received. -/
+theorem checked_public_eval (r : Region) (bits : List Nat) (c : RegionCircuit)
+    (h : lowerChecked r bits = .ok c) (v : Assign) (xs : List Val)
+    (hp : c.checkPublic xs = true) (hholds : c.hg.Holds v)
+    (hzero : ∀ z ∈ c.hg.outputs.drop c.nOutputs, v z = Fp61.zero)
+    (hpub : Forall2 (fun w x => (v w).val = Val.asWord x) (c.hg.inputs.take c.nPublic) xs) :
+    c.hg.wf = true ∧ ∃ ys, r.eval xs = some ys ∧
+      Forall2 (fun w y => (v w).val = Val.asWord y) (c.hg.outputs.take c.nOutputs) ys ∧
+      ∀ (i b : Nat) (y : Val), c.outputBits[i]? = some (some b) → ys[i]? = some y → y.asWord < 2 ^ b :=
+  lowerChecked_sound r bits c h v xs hholds hzero hpub (checked_public_ok h hp)
+
+/-- The selector of an outer Gamma, after checking its comparison edges and zeros. -/
+theorem checkedSelector {p : Lv} {P : Val} {st : LSt} {v : Assign} (hi : Inv st) (hp : R v p P)
+    (hs : satB (nonzeroH p none st).2 v = true) :
+    IsBit v (nonzeroH p none st).1 ∧ (iv (v (nonzeroH p none st).1) = 1 ↔ P.asWord ≠ 0) :=
+  nonzeroH_sound p none st hi v P ((satB_iff _ _).mp hs) trivial hp
+
+/-- Both branches of the selection, including the zero branch where the subtraction
+edge must produce one. The selector is also used to merge the results. -/
+theorem checkedArm {p : Lv} {P : Val} {st : LSt} {v : Assign} (hi : Inv st) (hp : R v p P)
+    (hs : satB (armActs (nonzeroH p none st).1 none (nonzeroH p none st).2).2 v = true) :
+    let nz := nonzeroH p none st
+    let arms := armActs nz.1 none nz.2
+    On v (some (if P.asWord ≠ 0 then arms.1.1 else arms.1.2)) := by
+  let nz := nonzeroH p none st
+  have i1 := (nonzeroH_good p none st hi).2
+  have hs2 := (satB_iff _ _).mp hs
+  have hs1 := Sat.of_ext (armActs_good nz.1 none nz.2 i1).1 hs2
+  obtain ⟨hb, he⟩ := checkedSelector hi hp ((satB_iff _ _).mpr hs1)
+  obtain ⟨ht, hf⟩ := armActs_sound nz.1 none nz.2 i1 v hs2 trivial
+  dsimp only
+  split
+  · rename_i hn
+    exact ht (he.mpr hn)
+  · rename_i hz
+    exact hf (Or.resolve_right hb (fun h => hz (he.mp h)))
+
+/-- Lower both arms in the order used by `lowerNode`. The then arm starts
+after the activity gates, the else arm after the then arm. Check the final
+state once and read the outputs of whichever arm was taken. -/
+theorem checkedArm_eval {p : Lv} {P : Val} {st stT stE : LSt} {v : Assign}
+    (hi : Inv st) (hp : R v p P) (t e : Region) (ins tv ev : List Lv) (xs : List Val)
+    (ht : let nz := nonzeroH p none st
+          let arms := armActs nz.1 none nz.2
+          lowerRegion t ins (some arms.1.1) arms.2 = .ok (tv, stT))
+    (he : let nz := nonzeroH p none st
+          let arms := armActs nz.1 none nz.2
+          lowerRegion e ins (some arms.1.2) stT = .ok (ev, stE))
+    (hs : satB stE v = true) (hx : Forall2 (R v) ins xs) :
+    ∃ ys, (if P.asWord ≠ 0 then t else e).eval xs = some ys ∧
+      Forall2 (R v) (if P.asWord ≠ 0 then tv else ev) ys := by
+  let nz := nonzeroH p none st
+  let arms := armActs nz.1 none nz.2
+  have i1 := (nonzeroH_good p none st hi).2
+  have i2 := (armActs_good nz.1 none nz.2 i1).2
+  obtain ⟨extT, iT, runT⟩ := lowerRegion_sound t ins (some arms.1.1) arms.2 stT tv ht i2
+  obtain ⟨extE, _, runE⟩ := lowerRegion_sound e ins (some arms.1.2) stT stE ev he iT
+  have satE := (satB_iff _ _).mp hs
+  have satT := Sat.of_ext extE satE
+  have taken : On v (some (if P.asWord ≠ 0 then arms.1.1 else arms.1.2)) :=
+    checkedArm hi hp ((satB_iff _ _).mpr (Sat.of_ext extT satT))
+  by_cases hn : P.asWord ≠ 0
+  · rw [ite_eq_left hn] at taken
+    rw [ite_eq_left hn, ite_eq_left hn]
+    exact runT v xs satT taken hx
+  · rw [ite_eq_right hn] at taken
+    rw [ite_eq_right hn, ite_eq_right hn]
+    exact runE v xs satE taken hx
+
+/-- The word width, index modulus and value sort are each enforced. -/
+example :
+    checkPublicInputs [.word, .index] [3, 0] [.w 7, .w (p61 - 1)] = true ∧
+    checkPublicInputs [.word, .index] [3, 0] [.w 8, .w 0] = false ∧
+    checkPublicInputs [.word, .index] [3, 0] [.w 7, .w p61] = false ∧
+    checkPublicInputs [.word, .index] [3, 0] [.f Fp61.one, .w 0] = false := by decide
 
 /-! ## Falsifiers -/
 

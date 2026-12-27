@@ -878,6 +878,56 @@ theorem direct_binding {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key →
   · exact .inr (e ▸ hv)
   · exact .inl (CollisionIn.intro (by simp) (by simp) e hd)
 
+/-- Replay a newest-first admission log from genesis. Keep precisely the materialised
+keys for the collision alternative of `accepts_means`. -/
+def Registry.replay {R : Rels} {Code : Type} (C : Canon R Code) (Hk : Key → Digest50) :
+    List (Entry Code × Evidence) → Option (Registry Code × List Key)
+  | [] => some ([], [])
+  | (e, ev) :: es => do
+    let state ← Registry.replay C Hk es
+    let reg ← Registry.admit C Hk state.1 e.code e.id ev
+    pure (reg, (ev.key C e.code).toList ++ state.2)
+
+theorem Registry.replay_sound {R : Rels} {Code : Type} {C : Canon R Code} {Hk : Key → Digest50} :
+    ∀ {es : List (Entry Code × Evidence)} {reg keys},
+      Registry.replay C Hk es = some (reg, keys) → Registry.Sound C Hk reg keys
+  | [], reg, keys, h => by
+    cases h
+    exact fun _ he => nomatch he
+  | (e, ev) :: es, reg, keys, h => by
+    simp only [Registry.replay, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq,
+      Prod.mk.injEq] at h
+    obtain ⟨⟨prev, ks⟩, hp, next, ha, rfl, rfl⟩ := h
+    exact admit_sound (Registry.replay_sound hp) ha
+
+/-- Evaluate the first resident key matching the requested digest. Missing keys fail closed. -/
+def lookupDirect {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key → Pt → Val)
+    (held : List Key) (id : Digest50) (x : Pt) : Option (Key × Val) :=
+  (held.find? (fun k => Hk k == id)).map fun k => (k, wiring k x)
+
+theorem lookupDirect_sound {Pt Val : Type} {Hk : Key → Digest50} {wiring : Key → Pt → Val}
+    {held : List Key} {id : Digest50} {x : Pt} {o : Key} {v : Val}
+    (h : lookupDirect Hk wiring held id x = some (o, v)) :
+    o ∈ held ∧ direct Hk wiring id x v o := by
+  obtain ⟨k, hk, eq⟩ := Option.map_eq_some_iff.mp h
+  cases eq
+  exact ⟨List.mem_of_find?_eq_some hk, by simpa using List.find?_some hk, rfl⟩
+
+/-- A verifier using a resident key after replay. The receipt proof system
+still supplies its own soundness. Digest collisions remain explicit. -/
+theorem replay_accepts {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon R Code}
+    {Hk : Key → Digest50} {Pt Val Proof : Type} {wiring : Key → Pt → Val}
+    {point : List Word → Proof → Pt} {check : List Word → Proof → Val → Prop}
+    {Bad : Prop} (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    {es : List (Entry Code × Evidence)} {reg keys} (hr : Registry.replay C Hk es = some (reg, keys))
+    {cl : Claim Code} (ha : reg.accepts cl = true) {π : Proof} {o : Key} {v : Val}
+    (hl : lookupDirect Hk wiring keys cl.key (point cl.pubIo π) = some (o, v))
+    (hc : check cl.pubIo π v) :
+    Bad ∨ CollisionIn Hk (o :: keys) ∨ C.spec cl.code cl.pubIo := by
+  obtain ⟨_, hd, hv⟩ := lookupDirect_sound hl
+  rw [← hv] at hc
+  exact (sound o _ π hc).imp id (accepts_means (Registry.replay_sound hr) ha hd)
+
 /-! ## A block: many keys under one proof
 
 One proof may cover several circuits at once (`dsig_slab::slab_circuit::verify_slab_circuit_batch`:

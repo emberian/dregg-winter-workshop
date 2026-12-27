@@ -232,6 +232,22 @@ theorem portSrc_eq {pairs : List (Nat × Nat)} {w : Nat → BitVec 64}
     simp only
     rw [← h p (List.mem_of_find?_eq_some hf), he]
 
+/-- The last guard of the rewriter checks the whole source, including calls and
+the unrolled reads of uniform blocks. -/
+theorem rewire_wf {subs : List (List SlabAndRow × List SlabAndRow)} {pairs : List (Nat × Nat)}
+    {n : Nat} {c c' : Circuit} (h : rewire subs pairs n c = some c') : c.WF := by
+  unfold rewire at h
+  split at h
+  · rename_i ok
+    unfold rewireOk at ok
+    exact of_decide_eq_true (Bool.and_eq_true_iff.mp ok).2
+  · cases h
+
+theorem rewire_read_bounded {subs : List (List SlabAndRow × List SlabAndRow)} {pairs : List (Nat × Nat)}
+    {n : Nat} {c c' : Circuit} (h : rewire subs pairs n c = some c') {r : ShoutReadRow}
+    (hr : r ∈ c.base.allShoutReads) : r.Bounded c.base.numWords c.base.shoutTables.length :=
+  (rewire_wf h).1.2.2.2.2 r hr
+
 /-- **Rewiring is a backward simulation on the same words**: a satisfying witness of the rewired
 circuit satisfies the original. Who discharges `h`: the emitter, which writes the circuit `rewire`
 returns. -/
@@ -274,6 +290,7 @@ the emitter, which writes the circuit `rewire` returns. -/
 theorem rewire_complete (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat))
     (n : Nat) (c c' : Circuit) (h : rewire subs pairs n c = some c') (pubIo : List (BitVec 64))
     (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : c'.Sat pubIo fun i => w (portSrc pairs i) := by
+  have accepted := h
   unfold rewire at h
   by_cases hok : rewireOk subs pairs c = true
   · simp only [hok, ↓reduceIte, Option.some.injEq] at h
@@ -281,8 +298,8 @@ theorem rewire_complete (subs : List (List SlabAndRow × List SlabAndRow)) (pair
     unfold rewireOk at hok
     simp only [Bool.and_eq_true, List.all_eq_true, beq_iff_eq, decide_eq_true_eq,
       Std.HashSet.contains_ofList, List.contains_iff_mem] at hok
-    obtain ⟨⟨hsubs, hf⟩, hwf⟩ := hok
-    obtain ⟨⟨hpubB, hrowB, hmulB, htabB, hrdB⟩, hcallB⟩ := hwf
+    obtain ⟨⟨hsubs, hf⟩, _⟩ := hok
+    obtain ⟨⟨hpubB, hrowB, hmulB, htabB, _⟩, hcallB⟩ := rewire_wf accepted
     obtain ⟨⟨hl, hp, hrows, hmul, hreads⟩, hcalls⟩ := hs
     have F1 : ∀ i, i < c.base.numWords → portSrc pairs i = i := by
       intro i hi
@@ -326,7 +343,7 @@ theorem rewire_complete (subs : List (List SlabAndRow × List SlabAndRow)) (pair
       · exact (F1' i (bounded_words hb.2.2.1 i hi)).symm
       · exact (F1' i (bounded_words hb.2.2.2 i hi)).symm
     · intro rd hrd
-      exact read_sat_below F1' (hrdB rd hrd) htabB (hreads rd hrd)
+      exact read_sat_below F1' (rewire_read_bounded accepted hrd) htabB (hreads rd hrd)
     · intro b hb f hf' r hr
       obtain ⟨_, _, hbd⟩ := hcallB b hb f hf'
       have e1 : (f.inWords r).map (fun i => w (portSrc pairs i)) = (f.inWords r).map w :=
@@ -834,6 +851,26 @@ theorem gather_andOnly {L : SlotLayout} {subs : List (List SlabAndRow × List Sl
   obtain ⟨a2, p2⟩ := relayout_andOnly h2 a1
   obtain ⟨a3, p3⟩ := formBlock_andOnly h3 a2
   exact ⟨a3, by rw [p3, p2, p1]⟩
+
+/-- The shape check for a cycle program, on the SLBC source representation.
+The loaded system also refuses unused tables. Reject reads inside block templates
+before unrolling, even for blocks of count zero. -/
+def Circuit.checkAndOnly (c : Circuit) : Bool :=
+  c.base.shoutTables.isEmpty && (c.base.mulRows.isEmpty && c.base.shoutReads.isEmpty &&
+    c.calls.isEmpty && c.base.blocks.all (fun b => b.templateShoutReads.isEmpty))
+
+theorem Circuit.checkAndOnly_iff (c : Circuit) :
+    c.checkAndOnly = true ↔ c.base.shoutTables = [] ∧ c.AndOnly := by
+  simp [checkAndOnly, AndOnly, List.all_eq_true, List.isEmpty_iff, and_assoc]
+
+/-- The shape check is performed on the gathered program. Its registered AND
+rows alone suffice to recover the original relation on the same public words. -/
+theorem gather_sat_of_andRows {L : SlotLayout} {subs : List (List SlabAndRow × List SlabAndRow)}
+    {pairs : List (Nat × Nat)} {c c' : Circuit} (h : gather L subs pairs c = some c')
+    (hc : c'.checkAndOnly = true) (w : Nat → BitVec 64)
+    (hs : ∀ r ∈ c'.base.allAndRows, r.Sat w) :
+    c.Sat (c'.base.pubIoWords.map w) (fun i => w (L.place i)) :=
+  gather_sound h _ w ((c'.checkAndOnly_iff.mp hc).2.sat w hs)
 
 /-- Three copies of a two-row gadget at stride 4, reading one shared word, become one block,
 and the row outside the gadget stays. -/

@@ -1343,4 +1343,32 @@ theorem optimize_eval (r : WRegion) (ws : List Word64) (st : WExecState) (act : 
 
 #assert_std_axioms optimize_eval
 
+
+/-- Run a prefix from the input ports. Every key recorded by the optimizer
+describes the word in the optimized trace, even after redirects and CSE. -/
+theorem goNodes_knows {dce act : Bool} {live : Array Bool} {ns : List WNode}
+    {ws : List Word64} {out : State} {st st' : WExecState} {vals : List (List WVal)}
+    (hg : goNodes dce ws.length live 0 ns {} = some out)
+    (he : evalWNodes ns (ws.map .w64) [] st act = some (vals, st')) :
+    ∃ nv, evalWNodes out.nodes.toList (ws.map .w64) [] st act = some (nv, st') ∧
+      Knows (getWVal (ws.map .w64) nv) out.keyAt ∧ Words (ws.map .w64) nv := by
+  obtain ⟨new, hn, same⟩ := goNodes_step dce live ns (ins := ws.map .w64)
+    (nIn := ws.length) (List.length_map _) act 0 {} out hg
+  have h := same [] [] (Tracks.start ws) st
+  rw [he] at h
+  obtain ⟨nv, hn', track⟩ := h
+  have eq : out.nodes.toList = new := by simpa using hn
+  exact ⟨nv, by rw [eq]; exact hn', track.knows, track.nw⟩
+
+/-- The next rewrite after a successful prefix has the value of the original key. -/
+theorem rewrite_after_goNodes {dce act : Bool} {live : Array Bool} {ns : List WNode}
+    {ws : List Word64} {out : State} {st st' : WExecState} {vals : List (List WVal)}
+    (hg : goNodes dce ws.length live 0 ns {} = some out)
+    (he : evalWNodes ns (ws.map .w64) [] st act = some (vals, st')) (k : Key) :
+    ∃ nv, evalWNodes out.nodes.toList (ws.map .w64) [] st act = some (nv, st') ∧
+      ∀ w, k.eval (getWVal (ws.map .w64) nv) = some w →
+        (rewrite out.keyAt k).Holds (getWVal (ws.map .w64) nv) w := by
+  obtain ⟨nv, hn, knows, words⟩ := goNodes_knows hg he
+  exact ⟨nv, hn, fun _ hw => rewrite_holds knows k hw words⟩
+
 end Dsig.Compiler.WRegion.Opt

@@ -401,6 +401,56 @@ theorem p256Modmul_sound (pub w : TableAssignment) (h : Sat p256ModmulDescriptor
     r = a * b % [p256P, p256N].getD row 0 :=
   p256ModmulCfg.sound p256ModmulCfg_wellFormed pub w h row hrow a b r ha hb hr hpa hpb hpr
 
+/-- Read a public limb from the receiver's two-row modular multiplication statement.
+Each row selects its own operands and result. -/
+private def parseLimb (col : String) : String × Nat :=
+  let names := ["a", "b", "r"].flatMap fun nm => (List.range 20).map fun i => (nm, i)
+  (names.find? fun p => limbCol p.1 p.2 == col).getD ("", 0)
+
+def modmulColumns (a b r : Nat → Nat) : TableAssignment := fun tbl col row =>
+  let k := parseLimb col
+  let x := if k.1 = "a" then a row else if k.1 = "b" then b row else if k.1 = "r" then r row else 0
+  if tbl = "mm" then Fp61.ofNat ((digits 8192 20 x).getD k.2 0) else Fp61.zero
+
+set_option maxRecDepth 4096 in
+private theorem parseLimb_ok : ∀ i : Fin 20,
+    parseLimb (limbCol "a" i.val) = ("a", i.val) ∧
+    parseLimb (limbCol "b" i.val) = ("b", i.val) ∧
+    parseLimb (limbCol "r" i.val) = ("r", i.val) := by decide +kernel
+
+private theorem pubNum_of_limbs {pub : TableAssignment} {row x : Nat} {nm : String}
+    (h : ∀ i < 20, pub "mm" (limbCol nm i) row = Fp61.ofNat ((digits 8192 20 x).getD i 0)) :
+    PubNum pub "mm" nm 8192 20 row x := by
+  unfold PubNum limbCols
+  apply List.ext_getElem (by simp [digits_length])
+  intro i hi hi'
+  have hit : i < 20 := by simpa using hi
+  have hd : i < (digits 8192 20 x).length := by rw [digits_length]; exact hit
+  simpa [List.getD_eq_getElem?_getD, hd] using h i hit
+
+theorem modmulColumns_encoded (a b r : Nat → Nat) (row : Nat) :
+    PubNum (modmulColumns a b r) "mm" "a" 8192 20 row (a row) ∧
+    PubNum (modmulColumns a b r) "mm" "b" 8192 20 row (b row) ∧
+    PubNum (modmulColumns a b r) "mm" "r" 8192 20 row (r row) := by
+  refine ⟨pubNum_of_limbs ?_, pubNum_of_limbs ?_, pubNum_of_limbs ?_⟩
+  · intro i hi
+    have hp : parseLimb (limbCol "a" i) = ("a", i) := (parseLimb_ok ⟨i, hi⟩).1
+    simp [modmulColumns, hp]
+  · intro i hi
+    have hp : parseLimb (limbCol "b" i) = ("b", i) := (parseLimb_ok ⟨i, hi⟩).2.1
+    simp [modmulColumns, hp]
+  · intro i hi
+    have hp : parseLimb (limbCol "r" i) = ("r", i) := (parseLimb_ok ⟨i, hi⟩).2.2
+    simp [modmulColumns, hp]
+
+set_option exponentiation.threshold 300 in
+theorem modmulColumns_sound (a b r : Nat → Nat) (w : TableAssignment)
+    (h : Sat p256ModmulDescriptor (modmulColumns a b r) w) (row : Nat) (hrow : row < 2)
+    (ha : a row < 2 ^ 260) (hb : b row < 2 ^ 260) (hr : r row < 2 ^ 260) :
+    r row = a row * b row % [p256P, p256N].getD row 0 := by
+  obtain ⟨pa, pb, pr⟩ := modmulColumns_encoded a b r row
+  exact p256Modmul_sound _ w h row hrow _ _ _ ha hb hr pa pb pr
+
 /-! ## Falsifiers, on 4-bit operands modulo 13 and 11 -/
 
 def toyModmulCfg : MMCfg :=

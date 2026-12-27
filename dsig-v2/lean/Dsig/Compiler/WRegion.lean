@@ -1470,4 +1470,27 @@ theorem evalWNode_toWeld :
   | .coprocCall .., _, _, hok, _, _, _, _, _, _, _, _ => by simp [wnodeToWeld] at hok
 end
 
+
+/-- Synchronise a complete node run, starting at the actual inputs. Extra Weld
+outputs of assertion nodes do not shift any following row. -/
+theorem weld_run_rows {ns : List WNode} {wns : List Node} (hl : wnodesToWeld ns = .ok wns)
+    {ins : List Word64} {st st' : WExecState} {vals : List (List WVal)}
+    (hr : evalWNodes ns (ins.map WVal.w64) [] st true = some (vals, st')) :
+    st' = st ∧ ∃ (ws : List (List Word64)) (wv : List (List Val)),
+      vals = ws.map (·.map WVal.w64) ∧ RowsTo ws wv ∧
+      evalNodes wns (ins.map wvalToWeld) [] = some wv :=
+  evalWNodes_toWeld ns wns hl ins [] [] ⟨rfl, by simp⟩ st vals st' hr
+
+/-- Read any requested ports from that run, including intermediate results. -/
+theorem weld_run_ports {ns : List WNode} {wns : List Node} (hl : wnodesToWeld ns = .ok wns)
+    {ins : List Word64} {st st' : WExecState} {vals : List (List WVal)}
+    (hr : evalWNodes ns (ins.map WVal.w64) [] st true = some (vals, st'))
+    {ps : List WPort} {res : List WVal} (hp : ps.mapM (getWVal (ins.map WVal.w64) vals) = some res) :
+    st' = st ∧ ∃ (wv : List (List Val)) (ws : List Word64), evalNodes wns (ins.map wvalToWeld) [] = some wv ∧
+      res = ws.map WVal.w64 ∧
+      (ps.map wportToWeld).mapM (getV (ins.map wvalToWeld) wv) = some (ws.map wvalToWeld) := by
+  obtain ⟨hs, _, wv, rfl, rows, he⟩ := weld_run_rows hl hr
+  obtain ⟨ws, hw, hget⟩ := mapM_getWVal_word64 rows ps res hp
+  exact ⟨hs, wv, ws, he, hw, hget⟩
+
 end Dsig.Compiler.WRegion

@@ -590,6 +590,99 @@ theorem slabClaimsHold_implies_slabCircuitSat (c : SlabCircuit) (hwf : c.WF) (P 
   exact ⟨hlen, pubIo_sound c P pubIo wTable hWpub, hW.1, mulRow_sound hP hW hM hWmul,
     read_sound hwf hP hW hS hWread hWshout⟩
 
+/-! ## Validating a loader plan against the source operands -/
+
+/-- The two branches of `LoadedSlabCircuit::slot`. A projection must be in the
+extension, so subtraction cannot silently alias slot zero. -/
+def checkSlot (c : SlabCircuit) (P : SlabPlan) (l : SlabLin) (s : Nat) : Bool :=
+  decide (l = SlabLin.word s) ||
+    (decide (c.numWords ≤ s) && decide (P.projections[s - c.numWords]? = some l))
+
+theorem checkSlot_sound {c : SlabCircuit} {P : SlabPlan} {l : SlabLin} {s : Nat}
+    (h : checkSlot c P l s = true) : SlotOf c P l s := by
+  simp only [checkSlot, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with h | ⟨hle, he⟩
+  · exact .inl h
+  · exact .inr ⟨s - c.numWords, by omega, he⟩
+
+private def checkPairs {α β : Type} (f : α → β → Bool) : List α → List β → Bool
+  | [], [] => true
+  | a :: as, b :: bs => f a b && checkPairs f as bs
+  | _, _ => false
+
+private theorem checkPairs_sound {α β : Type} {f : α → β → Bool} :
+    ∀ {as : List α} {bs : List β}, checkPairs f as bs = true →
+    as.length = bs.length ∧ ∀ (i : Nat) (a : α) (b : β), as[i]? = some a → bs[i]? = some b → f a b = true
+  | [], [], _ => ⟨rfl, by simp⟩
+  | [], _ :: _, h | _ :: _, [], h => by cases h
+  | _ :: as, _ :: bs, h => by
+    simp only [checkPairs, Bool.and_eq_true] at h
+    obtain ⟨len, rest⟩ := checkPairs_sound h.2
+    refine ⟨congrArg Nat.succ len, ?_⟩
+    intro i a b ha hb
+    cases i with
+    | zero => cases ha; cases hb; exact h.1
+    | succ i => exact rest i a b ha hb
+
+/-- Validate the multiplication and read slots, the widths of referenced tables,
+and coverage of each query by its component column. The actual bit positions
+remain those of `P`, used unchanged by the four relations. -/
+def SlabPlan.checkLayout (P : SlabPlan) (c : SlabCircuit) : Bool :=
+  checkPairs (fun (r : SlabMul64Row) (s : Nat × Nat × Nat × Nat) =>
+    checkSlot c P r.lhs s.1 && checkSlot c P r.rhs s.2.1 &&
+    checkSlot c P r.lo s.2.2.1 && checkSlot c P r.hi s.2.2.2) c.mulRows P.mulSlots &&
+  checkPairs (fun (r : ShoutReadRow) (s : Nat × List Nat) =>
+    checkSlot c P r.addr s.1 && checkPairs (checkSlot c P) r.vals s.2) c.allShoutReads P.reads &&
+  c.allShoutReads.all (fun r =>
+    (c.shoutTables[r.tableId]?).any (fun d => r.vals.length == d.tupleWords)) &&
+  (List.range c.allShoutReads.length).all (fun i =>
+    (c.allShoutReads[i]?).any fun r =>
+      (List.range r.vals.length).all fun j =>
+        P.columns.any fun col => col.1 == r.tableId && col.2.1 == j && col.2.2.contains i) &&
+  c.shoutTables.all (fun t => decide (1 ≤ t.addrBits ∧ t.addrBits ≤ 32)) &&
+  P.columns.all (fun col => decide (col.1 < c.shoutTables.length))
+
+theorem SlabPlan.checkLayout_sound {P : SlabPlan} {c : SlabCircuit}
+    (h : P.checkLayout c = true) : P.Lowers c := by
+  unfold SlabPlan.checkLayout at h
+  simp only [Bool.and_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨mul, reads⟩, tabs⟩, queries⟩, bits⟩, cols⟩ := h
+  obtain ⟨lm, hm⟩ := checkPairs_sound mul
+  obtain ⟨lr, hr⟩ := checkPairs_sound reads
+  refine ⟨lm.symm, ?_, lr.symm, ?_, ?_, ?_, ?_, ?_⟩
+  · intro i r s hi hs
+    have ok := hm i r s hi hs
+    simp only [Bool.and_eq_true] at ok
+    exact ⟨checkSlot_sound ok.1.1.1, checkSlot_sound ok.1.1.2,
+      checkSlot_sound ok.1.2, checkSlot_sound ok.2⟩
+  · intro i r s hi hs
+    have ok := Bool.and_eq_true_iff.mp (hr i r s hi hs)
+    obtain ⟨len, vals⟩ := checkPairs_sound ok.2
+    exact ⟨checkSlot_sound ok.1, len.symm, fun j l v hl hv => checkSlot_sound (vals j l v hl hv)⟩
+  · intro r hr
+    have ok := List.all_eq_true.mp tabs r hr
+    cases hd : c.shoutTables[r.tableId]? with
+    | none => simp [hd] at ok
+    | some d => exact ⟨d, rfl, by simpa [hd] using ok⟩
+  · intro i r hi j hj
+    have ok := List.all_eq_true.mp queries i (List.mem_range.mpr (List.getElem?_eq_some_iff.mp hi).1)
+    simp only [hi, Option.any_some, List.all_eq_true, List.mem_range] at ok
+    obtain ⟨⟨tid, comp, rs⟩, hm, hcol⟩ := List.any_eq_true.mp (ok j hj)
+    simp only [Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem] at hcol
+    obtain ⟨⟨rfl, rfl⟩, hmem⟩ := hcol
+    obtain ⟨col, hc⟩ := List.mem_iff_getElem?.mp hm
+    obtain ⟨q, hq⟩ := List.mem_iff_getElem?.mp hmem
+    exact ⟨col, q, rs, hc, hq⟩
+  · exact fun t ht => of_decide_eq_true (List.all_eq_true.mp bits t ht)
+  · exact fun col hc => of_decide_eq_true (List.all_eq_true.mp cols col hc)
+
+/-- Verify the plan before interpreting the coprocessor claims. -/
+theorem checkedLayout_sat (c : SlabCircuit) (hwf : c.WF) (P : SlabPlan)
+    (h : P.checkLayout c = true) (pubIo : List (BitVec 64)) (hlen : pubIo.length = c.pubIoWords.length)
+    (wTable : Nat → GF2_64) (hc : SlabClaimsHold c P pubIo wTable) :
+    c.Sat pubIo (slabTrace P wTable) :=
+  slabClaimsHold_implies_slabCircuitSat c hwf P (SlabPlan.checkLayout_sound h) pubIo hlen wTable hc
+
 /-! ## Spine packaging -/
 
 /-- A `fixed` wiring constraint is a point claim on the committed table. -/
@@ -693,21 +786,13 @@ def pinTable : Nat → GF2_64 := fun i =>
   else if i = 21 then ⟨16, by decide⟩
   else ⟨0, by decide⟩
 
-theorem pinPlan_lowers : pinPlan.Lowers pinCircuit where
-  mul_len := rfl
-  mul_slot := by
-    intro i r s hr hs
-    cases i with
-    | zero =>
-      cases hr; cases hs
-      exact ⟨Or.inl rfl, Or.inl rfl, Or.inl rfl, Or.inl rfl⟩
-    | succ i => cases hr
-  reads_len := rfl
-  read_slot := by intro i rd s hr; cases hr
-  read_table := by intro rd hrd; cases hrd
-  read_column := by intro i rd hr; cases hr
-  table_bits := by intro t ht; cases ht
-  column_table := by intro col hcol; cases hcol
+/-- Changing a bare operand to a nonexistent projection fails validation. -/
+example : pinPlan.checkLayout pinCircuit = true ∧
+    ({ pinPlan with mulSlots := [(pinCircuit.numWords, 1, 2, 3)] } : SlabPlan).checkLayout pinCircuit = false := by
+  decide +kernel
+
+theorem pinPlan_lowers : pinPlan.Lowers pinCircuit :=
+  SlabPlan.checkLayout_sound (by decide +kernel)
 
 /-- The wiring of `pinPlan` is the four copies and the three zero pins of its one slot. -/
 theorem pinPlan_wiring :

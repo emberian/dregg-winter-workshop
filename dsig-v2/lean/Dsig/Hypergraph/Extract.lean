@@ -452,6 +452,49 @@ theorem extractNet_certified (env : RvsdgEnv Fp61) (h0 : env.valToIndex Fp61.zer
   simp only [List.all_eq_true] at hp
   exact arithEval_eq_eval env h0 h1 x t (hp t ht) (hm t ht)
 
+
+/-- Check selectors on the actual assignment, including those in nested muxes.
+Extraction already rejects lookups and primitives. -/
+def checkMuxes (x : List Fp61) : Tm → Bool
+  | .slot _ | .const _ => true
+  | .add a b | .sub a b | .mul a b => checkMuxes x a && checkMuxes x b
+  | .scale _ a => checkMuxes x a
+  | .gammaMux s f t =>
+    let b := arithEval x s
+    (b == Fp61.zero || b == Fp61.one) && (checkMuxes x s && (checkMuxes x f && checkMuxes x t))
+  | .lutQuery _ _ | .prim1 _ _ | .prim2 _ _ _ => false
+
+theorem checkMuxes_sound (x : List Fp61) : ∀ t, checkMuxes x t = true → MuxBool x t
+  | .slot _, _ | .const _, _ => trivial
+  | .add a b, h | .sub a b, h | .mul a b, h => by
+    simp only [checkMuxes, Bool.and_eq_true] at h
+    exact ⟨checkMuxes_sound x a h.1, checkMuxes_sound x b h.2⟩
+  | .scale _ a, h => checkMuxes_sound x a h
+  | .gammaMux s f t, h => by
+    simp only [checkMuxes, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+    exact ⟨h.1, checkMuxes_sound x s h.2.1, checkMuxes_sound x f h.2.2.1, checkMuxes_sound x t h.2.2.2⟩
+  | .lutQuery _ _, h | .prim1 _ _, h | .prim2 _ _ _, h => by cases h
+
+/-- Check the input length and the selectors together before executing the extracted net. -/
+def checkExtractionInputs (n : Nat) (dsts : List Tm) (x : List Fp61) : Bool :=
+  x.length == n && dsts.all (checkMuxes x)
+
+theorem extractNet_checked (env : RvsdgEnv Fp61) (h0 : env.valToIndex Fp61.zero = 0)
+    (h1 : env.valToIndex Fp61.one ≠ 0) (n : Nat) (srcs dsts : List Tm)
+    (chains : List (List (SlottedStepRule Fp61 × Tm))) (hc : checkAllOutputChains env srcs dsts chains = true)
+    (net : Net) (he : extractNet n dsts = some net) (x : List Fp61)
+    (hx : checkExtractionInputs n dsts x = true) :
+    ∃ u, net.evalWires x = some u ∧ net.outputs.map u = srcs.map (evalSlottedTemplate env x) := by
+  simp only [checkExtractionInputs, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at hx
+  exact extractNet_certified env h0 h1 n srcs dsts chains hc net he x hx.1
+    (fun t ht => checkMuxes_sound x t (hx.2 t ht))
+
+/-- A good outer selector cannot mask a bad selector in an inner expression. -/
+example :
+    let ts : List Tm := [.gammaMux (.slot 0) (.slot 0) (.gammaMux (.slot 1) (.slot 0) (.slot 1))]
+    checkExtractionInputs 2 ts [Fp61.zero, Fp61.one] = true ∧
+    checkExtractionInputs 2 ts [Fp61.zero, Fp61.ofNat 2] = false := by decide
+
 /-! ## Falsifiers -/
 
 /-- `x - y` is `x + (-1) y`: at `(5, 3)` the net outputs `2`; reading `Sub` as `Add` would give `8`. -/

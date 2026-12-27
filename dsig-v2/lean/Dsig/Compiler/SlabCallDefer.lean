@@ -195,4 +195,48 @@ theorem arx_tableSat (width : Nat) (prog : Arx.Prog width) (T : Table)
   obtain ⟨adv, hr⟩ := h e he
   exact Arx.rel_sound prog _ adv _ hr
 
+
+/-- Compare one projected instance at a time, refusing missing entries as well as
+wrong words or arities. The same table can hold other steps before and after this range. -/
+def checkLink (proj : BitVec 64 → BitVec 64) (T : Table) (first : Nat) (b : CallBlock)
+    (w : Nat → BitVec 64) : Bool :=
+  (List.range b.ports.length).all fun k =>
+    match b.ports[k]? with
+    | none => false
+    | some p => T[first + k]? == some ((p.1.map w).map proj, (p.2.map w).map proj)
+
+theorem checkLink_sound {proj : BitVec 64 → BitVec 64} {T : Table} {first : Nat}
+    {b : CallBlock} {w : Nat → BitVec 64} (h : checkLink proj T first b w = true) :
+    Linked proj T first b w := by
+  intro k p hp
+  have hk := (List.getElem?_eq_some_iff.mp hp).1
+  have he := List.all_eq_true.mp h k (List.mem_range.mpr hk)
+  simpa only [hp, beq_iff_eq] using he
+
+/-- The ARX proof supplies the table relation, while the measured word width
+determines the projection used on both sides of the link. -/
+theorem checked_arx_block {width : Nat} (hw : width ≤ 64) (prog : Arx.Prog width)
+    {b : CallBlock} (hb : b.co = arxCo width prog) (T : Table)
+    (hT : ∀ e ∈ T, ∃ adv, Arx.Rel prog (e.1.map (·.setWidth width)) adv (e.2.map (·.setWidth width)))
+    {first : Nat} {w : Nat → BitVec 64} (h : checkLink (lowWord width) T first b w = true) :
+    BlockOk w b := by
+  refine .inr ⟨lowWord width, T, first, ?_, ?_, checkLink_sound h⟩
+  · rw [hb]; exact arx_relProj width hw prog
+  · rw [hb]; exact arx_tableSat width prog T hT
+
+/-- Mixed main proof and deferred ARX calls. Each deferred block has its own
+offset. The same slot proof may serve multiple blocks. -/
+theorem sat_of_checked_arx (c : Circuit) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (hbase : c.base.Sat pubIo w) {width : Nat} (hw : width ≤ 64) (prog : Arx.Prog width)
+    (T : Table)
+    (hT : ∀ e ∈ T, ∃ adv, Arx.Rel prog (e.1.map (·.setWidth width)) adv (e.2.map (·.setWidth width)))
+    (calls : ∀ b ∈ c.calls, b.Sat w ∨
+      (b.co = arxCo width prog ∧ ∃ first, checkLink (lowWord width) T first b w = true)) :
+    c.Sat pubIo w := by
+  apply sat_of_calls c pubIo w hbase
+  intro b hb
+  rcases calls b hb with h | ⟨hco, _, h⟩
+  · exact .inl h
+  · exact checked_arx_block hw prog hco T hT h
+
 end Dsig.Compiler.SlabCall

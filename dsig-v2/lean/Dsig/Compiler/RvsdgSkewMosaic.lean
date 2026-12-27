@@ -85,20 +85,9 @@ private theorem transfer {pub : List Nat} (hc : compileOpt T pub g = some C)
   simp only [Option.ite_none_right_eq_some, Option.map_eq_some_iff] at hc
   obtain ⟨_, o, ho, _⟩ := hc
   generalize hn : g.inputs.length = m at *
-  have hinv : (({ next := m } : St)).Inv (decls T) := {
-    rows := fun _ h => nomatch h
-    muls := fun _ h => nomatch h
-    reads := fun _ h => nomatch h
-    carries := fun _ _ _ _ h => by simp at h
-    ands := fun _ _ _ h => by simp at h
-    divs := fun _ _ _ h => by simp at h
-    words := fun _ _ h => by simp at h }
-  have hb : allBounded (inputs m) m := fun v hv => by
-    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hv
-    exact ⟨bounded_word (List.mem_range.mp hi), fun _ h => nomatch h⟩
-  have hok : ∀ w, allOk (inputs m) w := fun w v hv => by
-    obtain ⟨i, _, rfl⟩ := List.mem_map.mp hv
-    exact fun _ h => nomatch h
+  have hinv := inputs_inv T m
+  have hb := inputs_bounded m
+  have hok := inputs_ok m
   obtain ⟨⟨a⟩, _⟩ := lowerR_lowers (Opt.optimize g) (inputs m) (SlabLin.const ones)
     { next := m } o ho hinv (bounded_const _ _) hb
   let w : Wit := fun i => xs.getD i 0#64
@@ -108,10 +97,10 @@ private theorem transfer {pub : List Nat} (hc : compileOpt T pub g = some C)
     simp [w, h2]
   obtain ⟨w', ha, hsat⟩ := a.complete w
     ⟨(fun _ h => nomatch h), (fun _ h => nomatch h), fun _ h => nomatch h⟩
-    ⟨hok w, .inr (.inr ⟨rfl, s, hs, by
-      dsimp only
+    ⟨hok w, needs_of_run hs (by
+      change ((Opt.optimize g).eval (sems w (inputs m)) s true).isSome = true
       rw [inputs_sems, hw, Opt.optimize_eval, he]
-      rfl⟩)⟩
+      rfl) _⟩
   have hw' : (List.range m).map w' = xs :=
     (List.map_congr_left fun i hi => ha i (List.mem_range.mp hi)).trans hw
   obtain ⟨_, hr⟩ := a.sound w' hsat (hok w')

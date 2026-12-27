@@ -1282,6 +1282,74 @@ theorem hypergraphOpsToCcs_unique (g : HgGraph) (s : SparseCcsSpec) (w w' : Nat 
   (hypergraphOpsToCcs_eval g s w order w hC hSat hTopo (fun _ _ => rfl) k).symm.trans
     (hypergraphOpsToCcs_eval g s w' order w hC hSat' hTopo hIn k)
 
+
+/-- Validate the scheduler's flattened edge order before running the reference evaluator.
+For each input port, scan all still unwritten targets, including the edge's own. -/
+def checkHgOrder (g : HgGraph) : List Nat → Bool
+  | [] => true
+  | e :: es =>
+    match g.ops[e]? with
+    | none => false
+    | some op =>
+      (List.range (hgOpArity op).1).all (fun i =>
+        (e :: es).all fun d =>
+          match g.ops[d]? with
+          | none => false
+          | some src => (List.range (hgOpArity src).2).all fun p => g.tgt d p != g.src e i) &&
+        checkHgOrder g es
+
+theorem checkHgOrder_sound (g : HgGraph) :
+    ∀ es, checkHgOrder g es = true → HgTopoOrder g es
+  | [], _ => trivial
+  | e :: es, h => by
+    simp only [checkHgOrder] at h
+    split at h
+    · cases h
+    rename_i op he
+    obtain ⟨ports, tail⟩ := Bool.and_eq_true_iff.mp h
+    refine ⟨⟨op, he, ?_⟩, checkHgOrder_sound g es tail⟩
+    rintro i hi d hd ⟨src, hs, p, hp, eq⟩
+    have hsrc := List.all_eq_true.mp (List.all_eq_true.mp ports i (List.mem_range.mpr hi)) d hd
+    rw [hs] at hsrc
+    have hne := List.all_eq_true.mp hsrc p (List.mem_range.mpr hp)
+    simp [eq] at hne
+
+/-- Check coverage as well as order. Reversing each layer tests the other
+direction of every within-layer dependency, so peers cannot feed one another. -/
+def checkHgLayers (g : HgGraph) (layers : List (List Nat)) : Bool :=
+  let es := layers.flatten
+  es.length == g.ops.length && (List.range g.ops.length).all es.contains &&
+    checkHgOrder g es && checkHgOrder g (layers.map List.reverse).flatten
+
+/-- Executing all layers recovers the compiled witness from just the undriven
+wires, in either order within each layer. -/
+theorem checkedLayers_eval (g : HgGraph) (s : SparseCcsSpec) (w : Nat → Fp61)
+    (layers : List (List Nat)) (init : Nat → Fp61)
+    (hC : hypergraphOpsToCcs g = some s) (hSat : s.satBool w = true)
+    (h : checkHgLayers g layers = true)
+    (hInit : ∀ k, (∀ e, ¬ hgProduces g e k) → init k = w k) :
+    (∀ k, hgEvalWires g layers.flatten init k = w k) ∧
+    ∀ k, hgEvalWires g (layers.map List.reverse).flatten init k = w k := by
+  simp only [checkHgLayers, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem,
+    List.mem_range] at h
+  obtain ⟨⟨⟨_, cover⟩, hf⟩, hr⟩ := h
+  have eval : ∀ es, checkHgOrder g es = true → (∀ e < g.ops.length, e ∈ es) →
+      ∀ k, hgEvalWires g es init k = w k := by
+    intro es ok contains
+    refine hypergraphOpsToCcs_eval g s w es init hC ((s.satBool_iff w).mp hSat)
+      (checkHgOrder_sound g es ok) ?_
+    intro k hk
+    apply hInit k
+    intro e prod
+    have he : e < g.ops.length := by
+      obtain ⟨op, hop, _⟩ := prod
+      exact (List.getElem?_eq_some_iff.mp hop).1
+    exact hk e (contains e he) prod
+  refine ⟨eval _ hf cover, eval _ hr ?_⟩
+  intro e he
+  obtain ⟨l, hl, hm⟩ := List.mem_flatten.mp (cover e he)
+  exact List.mem_flatten.mpr ⟨l.reverse, List.mem_map.mpr ⟨l, hl, rfl⟩, List.mem_reverse.mpr hm⟩
+
 /-! ### Canonical RFC 8949 §4.2 dCBOR for `SparseCcsSpec`, `0x21` pin and pinned loader
 
 Key order (length first, then bytewise): `"kind"` (4), `"terms"` (5), `"version"` (7),
@@ -1653,6 +1721,14 @@ def hgAllOpsGraph : HgGraph :=
     tWires := [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     inputs := [0, 1], outputs := [13]
     params := [Fp61.ofNat 1, Fp61.ofNat 2, Fp61.ofNat 3, Fp61.ofNat 4] }
+
+set_option maxRecDepth 8192 in
+/-- The scale may follow the addition but cannot share a layer with it.
+Omitting the final edge is also refused. -/
+example :
+    checkHgLayers hgAllOpsGraph [[0, 1], [2, 4], [3], [5], [6], [7], [8]] = true ∧
+    checkHgLayers hgAllOpsGraph [[0, 1, 2], [4], [3], [5], [6], [7], [8]] = false ∧
+    checkHgLayers hgAllOpsGraph [[0, 1], [2, 4], [3], [5], [6], [7]] = false := by decide +kernel
 
 /-- Reference evaluation of `hgAllOpsGraph` in edge order on inputs `w0 = 3`, `w1 = 5`. -/
 def hgAllOpsWires : Nat → Fp61 :=

@@ -321,4 +321,41 @@ theorem regionStatement_decode {a b : Nat} (r : Region a b) (hr : r.IsWord) (ins
   · obtain ⟨j, _, rfl⟩ := List.mem_map.mp h
     exact (dec _ (hout j) _ (hO j)).2
 
+
+/-- Which primitives can be sent to either descriptor backend. -/
+theorem checkedPrim_isWord (op : BOp) (h : op.wordOkB = true) : op.IsWord :=
+  (BOp.wordOkB_iff op).mp h
+
+/-- A primitive's output before the public copy gates in `regionGatesBit`. -/
+def primOutput (op : BOp) : List Nat × Gs :=
+  let t := bConst true (List.replicate (64 * 2) Gate.inp)
+  let f := bConst false t.2
+  primG ⟨t.1, f.1⟩ op (inputWords 2 0) (inputWords 2 1) f.2
+
+/-- Start with the input pins, allocate the constants, then lower the checked
+operation. No wire relation is required of the caller. -/
+theorem checkedPrim_bits (op : BOp) (h : op.wordOkB = true) (ins : Fin 2 → Nat) :
+    BitsR (regionPinBit ins) (primOutput op).2 (primOutput op).1
+      (bitsN 64 (wordBOp op (BitVec.ofNat 64 (ins 0)) (BitVec.ofNat 64 (ins 1))).getLsbD) := by
+  let t := bConst true (List.replicate (64 * 2) Gate.inp)
+  let f := bConst false t.2
+  obtain ⟨st, bt⟩ := bConst_spec (regionPinBit ins) true (List.replicate (64 * 2) Gate.inp)
+  obtain ⟨sf, bf⟩ := bConst_spec (regionPinBit ins) false t.2
+  have hk : ConstsR (regionPinBit ins) f.2 ⟨t.1, f.1⟩ := ⟨bt.mono sf, bf⟩
+  exact (primG_spec hk op (checkedPrim_isWord op h)
+    ((inputWords_spec ins 0).mono (st.trans sf)) ((inputWords_spec ins 1).mono (st.trans sf))).2
+
+/-- Read the checked primitive from the bit descriptor's public output rows. -/
+theorem checkedPrim_copy (op : BOp) (h : op.wordOkB = true) (ins : Fin 2 → Nat) :
+    ∀ i, i < 64 → BitR (regionPinBit ins) (regionGatesBit (.prim op)) ((primOutput op).2.length + i)
+      ((wordBOp op (BitVec.ofNat 64 (ins 0)) (BitVec.ofNat 64 (ins 1))).getLsbD i) := by
+  have bits := checkedPrim_bits op h ins
+  obtain ⟨_, _, hc⟩ := copyG_spec (regionPinBit ins) _ _ _ bits
+  have len := ListR.length_eq bits
+  rw [bitsN_length] at len
+  intro i hi
+  have bit := hc i (by rw [len]; exact hi)
+  rw [getD_bitsN _ hi] at bit
+  exact bit
+
 end Dsig.Compiler.RegionDescriptor

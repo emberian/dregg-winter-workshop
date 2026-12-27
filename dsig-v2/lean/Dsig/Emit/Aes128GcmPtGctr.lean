@@ -252,4 +252,97 @@ theorem aes128GcmPtDescriptor_sound (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 
     hct hdl hivb hctb htag htagb hdb hiv hxb htg hciv hcx hd hsat
   exact ⟨keyOf m pub w, ptOf m n pub w ct.length, keyOf_length m pub w, keyOf_lt m pub w, hopen, hdisc⟩
 
+
+/-! ## Public columns computed by the receiver -/
+
+/-- Find a declared public column by the same family names and lengths
+used by the descriptor. No decimal string parser is needed. -/
+private def splitColumn (col : String) : String × Nat :=
+  let iv := (List.range 96).map (fun i => ("iv", i))
+  let bytes := ["tag", "cx", "cm", "dm", "dp"].flatMap fun f =>
+    (List.range 16).map (fun i => (f, i))
+  ((iv ++ bytes).find? fun p => bitCol p.1 p.2 == col).getD ("", 0)
+
+set_option maxRecDepth 8192 in
+private theorem ivColumn : ∀ i : Fin 96, splitColumn (bitCol "iv" i.val) = ("iv", i.val) := by
+  decide +kernel
+
+set_option maxRecDepth 8192 in
+private theorem byteColumns : ∀ i : Fin 16,
+    splitColumn (bitCol "tag" i.val) = ("tag", i.val) ∧
+    splitColumn (bitCol "cx" i.val) = ("cx", i.val) ∧
+    splitColumn (bitCol "cm" i.val) = ("cm", i.val) ∧
+    splitColumn (bitCol "dm" i.val) = ("dm", i.val) ∧
+    splitColumn (bitCol "dp" i.val) = ("dp", i.val) := by
+  decide +kernel
+
+/-- The tag and plaintext receivers use the same IV. The GHASH input is
+derived from the very ciphertext used to lay out the counter rows. -/
+def receiverColumns (iv aad ct tag : List Nat) (disc : List (Option Nat)) : TableAssignment :=
+  fun tbl col row =>
+    let ivBit := fun i : Nat => ((iv.getD (i / 8) 0).testBit (i % 8)).toNat
+    let k := splitColumn col
+    let b := 16 * (row / 16) + k.2
+    let d := disc.getD b none
+    Fp61.ofNat (
+      if tbl = "aes" then
+        if row = 0 ∧ k.1 = "iv" then ivBit k.2
+        else if row = 11 ∧ k.1 = "tag" then tag.getD k.2 0 else 0
+      else if tbl = "gh" ∧ col = "xb" then
+        ((blockBits (blockAt (ghashInput aad ct) (row / 128))).getD (row % 128) false).toNat
+      else if tbl = "ctr" then
+        if row % 16 = 0 ∧ k.1 = "iv" then ivBit k.2
+        else if row % 16 = 10 then
+          if k.1 = "cx" then ct.getD b 0
+          else if k.1 = "cm" then (if b < ct.length then 1 else 0)
+          else if k.1 = "dm" then (if d.isSome then 1 else 0)
+          else if k.1 = "dp" then d.getD 0 else 0
+        else 0
+      else 0)
+
+theorem receiverColumns_encoded (m n : Nat) (iv aad ct tag : List Nat) (disc : List (Option Nat)) :
+    let pub := receiverColumns iv aad ct tag disc
+    IvEncoded pub iv ∧ XbEncoded m pub (ghashInput aad ct) ∧ TagEncoded pub tag ∧
+      CtrIvEncoded n pub iv ∧ CtEncoded n pub ct ∧ DiscEncoded n pub disc := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro i hi
+    have hk : splitColumn (bitCol "iv" i) = ("iv", i) := ivColumn ⟨i, hi⟩
+    simp [receiverColumns, hk]
+  · intro i _ j hj
+    have hdiv : (128 * i + j) / 128 = i := by omega
+    have hmod : (128 * i + j) % 128 = j := by omega
+    simp [receiverColumns, hdiv, hmod]
+  · intro i hi
+    have ht : splitColumn (bitCol "tag" i) = ("tag", i) := (byteColumns ⟨i, hi⟩).1
+    simp [receiverColumns, ht]
+  · intro c _ i hi
+    have hk : splitColumn (bitCol "iv" i) = ("iv", i) := ivColumn ⟨i, hi⟩
+    simp [receiverColumns, hk]
+  · intro c _ i hi
+    have hdiv : (16 * c + 10) / 16 = c := by omega
+    have hmod : (16 * c + 10) % 16 = 10 := by omega
+    have hx : splitColumn (bitCol "cx" i) = ("cx", i) := (byteColumns ⟨i, hi⟩).2.1
+    have hm : splitColumn (bitCol "cm" i) = ("cm", i) := (byteColumns ⟨i, hi⟩).2.2.1
+    simp [receiverColumns, hx, hm, hdiv, hmod]
+  · intro c _ i hi
+    have hdiv : (16 * c + 10) / 16 = c := by omega
+    have hmod : (16 * c + 10) % 16 = 10 := by omega
+    have hm : splitColumn (bitCol "dm" i) = ("dm", i) := (byteColumns ⟨i, hi⟩).2.2.2.1
+    have hp : splitColumn (bitCol "dp" i) = ("dp", i) := (byteColumns ⟨i, hi⟩).2.2.2.2
+    simp [receiverColumns, hm, hp, hdiv, hmod]
+
+/-- Authenticated decryption and disclosure on the receiver's actual public columns. -/
+theorem receiver_open_key (m n : Nat) (hm1 : 1 ≤ m) (hm : m ≤ 2 ^ 20) (hn : n ≤ 2 ^ 20)
+    (w : TableAssignment) (iv aad ct tag : List Nat) (disc : List (Option Nat))
+    (hlen : (ghashInput aad ct).length = 16 * m) (hct : ct.length ≤ 16 * n) (hdl : disc.length ≤ 16 * n)
+    (hivb : ∀ b ∈ iv, b < 256) (hctb : ∀ b ∈ ct, b < 256) (htag : tag.length = 16)
+    (htagb : ∀ b ∈ tag, b < 256) (hdb : ∀ b v, disc.getD b none = some v → v < 256)
+    (hsat : Sat (aes128GcmPtDescriptor m n) (receiverColumns iv aad ct tag disc) w) :
+    let pub := receiverColumns iv aad ct tag disc
+    aes128GcmOpen (keyOf m pub w) iv aad ct tag = some (ptOf m n pub w ct.length) ∧
+      ∀ b v, disc.getD b none = some v → b < ct.length ∧ (ptOf m n pub w ct.length).getD b 0 = v := by
+  obtain ⟨hi, hx, ht, hc, hm', hd⟩ := receiverColumns_encoded m n iv aad ct tag disc
+  exact aes128GcmPtDescriptor_sound_open_key m n hm1 hm hn _ w iv aad ct tag disc hlen hct hdl
+    hivb hctb htag htagb hdb hi hx ht hc hm' hd hsat
+
 end Dsig.Emit.Aes128Gcm

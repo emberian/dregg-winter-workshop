@@ -3109,6 +3109,77 @@ theorem compileHedgeTreeAutDescriptor_tree_sound (A : HedgeTreeAutSpec)
   exact fp61_ofNat_inj_lt (Nat.lt_trans (evalHedgeTree_lt A hHcl hVcl h0 root) hQLt) (by decide)
     (hQ.symm.trans hQ1)
 
+/-! ## Reading a tree from public rows -/
+
+/-- Compare the live edges of this parent to the expected position/child pairs.
+Step rows may be interleaved across parents. Check both inclusions so a missing
+edge or an extra live step at this parent cannot pass. -/
+def checkNodeRows (logNodes logSteps : Nat) (pub : TableAssignment)
+    (pid sym : Nat) (kids : List OrderedTree) : Bool :=
+  let steps := (List.range (1 <<< logSteps)).filter fun s =>
+    pub "hstep" "live" s == Fp61.ofNat 1 && pub "hstep" "parent" s == Fp61.ofNat pid
+  let positions := List.range kids.length
+  let matchesChild := fun j s : Nat =>
+    kids[j]?.any fun c =>
+      pub "hstep" "pos" s == Fp61.ofNat j && pub "hstep" "child" s == Fp61.ofNat c.id
+  decide (pid < 1 <<< logNodes) && decide (sym < p61) && decide (kids.length < p61) &&
+    pub "node" "live" pid == Fp61.ofNat 1 &&
+    pub "node" "label" pid == Fp61.ofNat sym &&
+    pub "node" "nch" pid == Fp61.ofNat kids.length &&
+    positions.all (fun j => steps.any (matchesChild j)) &&
+    steps.all (fun s => positions.any (fun j => matchesChild j s))
+
+mutual
+def checkSubtree (logNodes logSteps : Nat) (pub : TableAssignment) : OrderedTree → Bool
+  | .mk pid sym kids =>
+    checkNodeRows logNodes logSteps pub pid sym kids && checkChildren logNodes logSteps pub kids
+def checkChildren (logNodes logSteps : Nat) (pub : TableAssignment) : List OrderedTree → Bool
+  | [] => true
+  | c :: cs => checkSubtree logNodes logSteps pub c && checkChildren logNodes logSteps pub cs
+end
+
+mutual
+theorem checkSubtree_sound {ln ls : Nat} {pub : TableAssignment} :
+    ∀ t, checkSubtree ln ls pub t = true → SubtreeValidOn ln ls pub t
+  | .mk pid sym kids, h => by
+    simp only [checkSubtree, Bool.and_eq_true] at h
+    obtain ⟨rows, children⟩ := h
+    simp only [checkNodeRows, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, List.all_eq_true,
+      List.any_eq_true, List.mem_range, List.mem_filter] at rows
+    obtain ⟨⟨⟨⟨⟨⟨⟨idLt, symLt⟩, arityLt⟩, live⟩, label⟩, nch⟩, forward⟩, backward⟩ := rows
+    refine ⟨idLt, symLt, arityLt, live, label, nch, ?_, ?_, checkChildren_sound kids children⟩
+    · intro j hj
+      obtain ⟨s, ⟨hs, hl, hp⟩, matchRow⟩ := forward j hj
+      rw [List.getElem?_eq_getElem hj, Option.any_some, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at matchRow
+      exact ⟨s, hs, kids[j], List.getElem?_eq_getElem hj, hl, hp, matchRow⟩
+    · intro s hs hl hp
+      obtain ⟨j, hj, matchRow⟩ := backward s ⟨hs, hl, hp⟩
+      rw [List.getElem?_eq_getElem hj, Option.any_some, Bool.and_eq_true, beq_iff_eq, beq_iff_eq] at matchRow
+      exact ⟨j, kids[j], List.getElem?_eq_getElem hj, matchRow⟩
+
+theorem checkChildren_sound {ln ls : Nat} {pub : TableAssignment} :
+    ∀ ks, checkChildren ln ls pub ks = true → SubtreeListValidOn ln ls pub ks
+  | [], _ => trivial
+  | c :: cs, h => by
+    simp only [checkChildren, Bool.and_eq_true] at h
+    exact ⟨checkSubtree_sound c h.1, checkChildren_sound cs h.2⟩
+end
+
+/-- Acceptance for the shipped Boolean automaton, given the public-row check,
+the descriptor's table sizes and a satisfying witness. -/
+theorem checked_treeaut_bool (ln ls lh lv : Nat) (pub wit : TableAssignment) (root : OrderedTree)
+    (hn : (1 <<< ln) < p61) (hs : (1 <<< ls) < p61)
+    (hc : (pub "node" "is_root" root.id == Fp61.ofNat 1 && checkSubtree ln ls pub root) = true)
+    (hw : Sat (compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec ln ls lh lv) pub wit) :
+    evalHedgeTree boolHedgeTreeAutSpec root = 1 := by
+  obtain ⟨hr, ht⟩ := Bool.and_eq_true_iff.mp hc
+  refine compileHedgeTreeAutDescriptor_tree_sound _ ln ls lh lv pub wit root ?_ hw
+  refine ⟨hn, hs, by decide, ?_, by decide, by decide, by decide, by decide,
+    by decide, eq_of_beq hr, checkSubtree_sound root ht⟩
+  intro sym hf _
+  simp only [boolHedgeTreeAutSpec]
+  split <;> decide
+
 /-- Mutant `treeaut_bool` descriptor omitting `"child_label"` (tampered child-state forgery). -/
 def mutantNoChildLabelTreeAutDescriptor : CanonicalDescriptor :=
   let base := compileHedgeTreeAutDescriptor boolHedgeTreeAutSpec 1 1 3 4
@@ -3195,6 +3266,16 @@ theorem treeAutAndLeaf_embedded (leafSym : Nat) (hLeaf : leafSym < p61) :
       rcases hs01 with rfl | rfl
       · exact absurd (show (Fp61.ofNat 0 : Fp61) = Fp61.ofNat 1 from hP) (by decide)
       · exact absurd hL hNoStep1
+
+/-- A real edge passes. Altering its child column alone must fail before
+checking any witness. -/
+theorem checkSubtree_child_column :
+    let tree : OrderedTree := .mk 0 1 [.mk 1 3 []]
+    let pub := treeAutAndLeafPub 3
+    checkSubtree 1 1 pub tree = true ∧
+      checkSubtree 1 1 (fun t c s =>
+        if t = "hstep" ∧ c = "child" then Fp61.zero else pub t c s) tree = false := by
+  decide +kernel
 
 /-- Witness for `AND(TRUE)` (`leafSym = 3`): `q(1) = 1`, `lab(0) = 1`, `ha(0) = hfin(0) = 1`, `q(0) = 1`. -/
 def treeAutAndTrueWit : TableAssignment := fun tbl col r =>
