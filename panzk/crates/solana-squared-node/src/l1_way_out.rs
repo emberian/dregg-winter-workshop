@@ -8,6 +8,9 @@ use panzk_zkvm::solana_squared::frozen_escape::Pins;
 
 use super::*;
 
+#[path = "l1_escape_bytes.rs"]
+mod escape_bytes;
+
 /// The longest account of a program whose bytes go beside its opening in one transaction.
 const GUEST_INLINE: usize = 1_536;
 

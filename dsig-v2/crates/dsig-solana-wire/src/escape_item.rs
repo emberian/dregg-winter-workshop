@@ -48,6 +48,23 @@ pub const MOST_BELOW: usize = 3;
 #[cfg(feature = "std")]
 pub mod partition;
 
+/// Write a piece of a public opening, or close the payer's buffer with size and offset both zero.
+pub const BUFFER: u8 = 19;
+pub const BUFFER_SEED: &[u8; 8] = b"SSQEBYTS";
+pub const BUFFER_HEADER: u32 = 40;
+pub const MAX_OPENING: usize = 10_240 - 192; // Crossing.maxData
+
+#[cfg(feature = "std")]
+pub fn buffer_data(salt: u64, size: u32, offset: u32, piece: &[u8]) -> Vec<u8> {
+    [&[BUFFER][..], &salt.to_le_bytes(), &size.to_le_bytes(), &offset.to_le_bytes(), piece].concat()
+}
+
+/// The tag and slice that `Crossing.brought` reads from the supplied buffer.
+#[cfg(feature = "std")]
+pub fn buffered(size: u32) -> Vec<u8> {
+    [&[1][..], &BUFFER_HEADER.to_le_bytes(), &size.to_le_bytes()].concat()
+}
+
 /// Bytes of what a vault pins, as the program is shown them.
 pub const PINS: usize = 136;
 
