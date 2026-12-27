@@ -572,6 +572,13 @@ export function createSession(chain: Chain) {
       setWaits(false); left(); solana.leave();
       if (mine) await forgetAll(mine);
     },
+    async tabRequest() {
+      mine();
+      const nonce = crypto.getRandomValues(new BigUint64Array(1))[0]!;
+      const { ownerRoot } = await wallet!.features["solanasquared:receive"].address(nonce);
+      return `DRGPAYW/v1/request/${hex(ownerRoot)}/${nonce}`;
+    },
+    tabs: () => mine().tabs(),
     /** An address for one payment to this wallet. */
     address: () => { mine(); return wallet!.features["solanasquared:receive"].address(crypto.getRandomValues(new BigUint64Array(1))[0]!).then(a => hex(a.address)); },
     /** Authorize frozen-vault withdrawal (accounts, un-opened payment links, private notes) inside wallet.wasm + escape.wasm. */

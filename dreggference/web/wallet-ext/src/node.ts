@@ -550,7 +550,7 @@ export class Node {
   /** Something on a venue, answered when its batch is certified. */
   market<T>(act: Record<string, unknown>): Promise<T> { return this.#ask("/market", actionJson(act)); }
   /** `/faucet`, `/swap`, `/flow-settle`, `/renew` and `/exit`, answered when the batch is certified. */
-  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/exit", body: Record<string, unknown>): Promise<T> {
+  desk<T>(path: "/faucet" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/exit", body: Record<string, unknown>): Promise<T> {
     // The public faucet accepts a diversified address. Keep the optional
     // directory key local. Faucet records use the legacy recovery path.
     const base = 2 * (16 + 4 * 384 + 32);

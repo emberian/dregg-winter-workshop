@@ -131,6 +131,9 @@ pub enum Signs {
     Envelope(Box<Envelope>, Digest),
     /// A spend of a shielded note: a proof authorizes it, not a signature.
     Spend(Box<Plan>),
+    PayWordOpen(Box<spend::PayWordOpenPlan>),
+    PayWordTick(Bytes, [u8; 32]),
+    PayWordSettle(Box<spend::PayWordSettlePlan>),
     /// Keeperless owner self-settlement of a cleared flow order: a proof authorizes it.
     FlowSelfSettle(Box<spend::SelfSettlePlan>),
     /// An `8-to-1` dust consolidation of shielded notes: a proof authorizes it.
@@ -158,6 +161,9 @@ impl Signs {
             Signs::Digest { bytes, .. } => <Digest>::try_from(&bytes[..]).unwrap_or_else(|_| digest50(b"solana2-wallet.shown/v1", &[bytes])),
             Signs::Several(l) => digest50(b"solana2-wallet.several/v1", &[l.as_flattened()]),
             Signs::Spend(p) => p.shown(),
+            Signs::PayWordOpen(p) => p.shown(),
+            Signs::PayWordTick(frame, nf) => digest50(b"solana2-wallet.payword-tick/v1", &[nf, &frame.0]),
+            Signs::PayWordSettle(p) => p.shown(),
             Signs::FlowSelfSettle(p) => p.shown(),
             Signs::Consolidate(p) => p.shown(),
             Signs::Update(u) => u.shown(),
@@ -452,6 +458,9 @@ choice! {
         ReverseOrder(Box<crate::outbound::Reverse>),
         ShieldedRenew(Box<spend::Renew>),
         ShieldedPay(Box<spend::Pay>),
+        PayWordOpen(Box<spend::PayWordOpen>),
+        PayWordTick(Box<spend::PayWordSettle>),
+        PayWordSettle(Box<spend::PayWordSettle>),
         ShieldedConsolidate(Box<spend::Consolidate>),
         Update(Box<Update>),
         Name(Box<Name>),
@@ -993,6 +1002,20 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::ReverseOrder(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedRenew(x) => x.plan(pins, me, notes).map(of_plan),
         Request::ShieldedPay(x) => x.plan(pins, me, notes).map(of_plan),
+        Request::PayWordOpen(x) => x.plan(pins, me, notes).map(|mut p| Read {
+            title: p.title.into(),
+            effects: std::mem::take(&mut p.effects),
+            signs: Signs::PayWordOpen(Box::new(p)),
+        }),
+        Request::PayWordTick(x) => {
+            let (frame, nf, effects) = x.tick(pins, notes)?;
+            Ok(Read { title: "Release a payment tick".into(), effects, signs: Signs::PayWordTick(frame, nf) })
+        }
+        Request::PayWordSettle(x) => x.plan(pins, me, notes).map(|mut p| Read {
+            title: p.title.into(),
+            effects: std::mem::take(&mut p.effects),
+            signs: Signs::PayWordSettle(Box::new(p)),
+        }),
         Request::ShieldedConsolidate(x) => x.plan(pins, me, notes).map(|mut p| Read {
             title: p.title.into(),
             effects: std::mem::take(&mut p.effects),

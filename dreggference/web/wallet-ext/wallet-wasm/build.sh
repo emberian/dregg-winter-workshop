@@ -35,6 +35,13 @@ wasm-opt $FEATURES --zero-filled-memory --memory-packing --skip-pass=simplify-lo
 node order-functions.mjs "$WORK/optimized.wasm" "$WORK/named.wasm"
 # shellcheck disable=SC2086
 wasm-opt $FEATURES --reorder-functions-by-name --strip-debug "$WORK/named.wasm" -o "$OUT/wallet.wasm"
+# Compact local assignments after grouping similar functions. Run a second
+# sweep for assignments exposed by vacuum, then group the changed bodies.
+# shellcheck disable=SC2086
+wasm-opt $FEATURES --simplify-locals-nostructure --vacuum --simplify-locals-nostructure --vacuum "$OUT/wallet.wasm" -o "$WORK/compact.wasm"
+node order-functions.mjs "$WORK/compact.wasm" "$WORK/grouped.wasm"
+# shellcheck disable=SC2086
+wasm-opt $FEATURES --reorder-functions-by-name --strip-debug "$WORK/grouped.wasm" -o "$OUT/wallet.wasm"
 SIZE="$(wc -c < "$OUT/wallet.wasm" | tr -d ' ')"
 # Use the same window and length hint as scripts/pack.mjs. The production
 # build also checks the actual .br payload and its decompressed contents.

@@ -155,7 +155,9 @@ fn wallet_discovers_consolidates_renews_and_pays_four_assets_in_unified_masp() {
     let rr = review(&renew_req);
     assert_eq!(rr["refused"], Value::Null, "{rr}");
     let _rs = sign(&renew_req, &rr["shown"]).unwrap();
-    let rjob = Job::from_bytes(&take_job().expect("renew job")).unwrap();
+    let raw = take_job().expect("recursive renewal");
+    assert_eq!(&raw[..8], b"SSQZKU11");
+    let rjob = Job::from_bytes(&[b"SSQSPND1\0".as_slice(), &raw[8..]].concat()).unwrap();
     assert_eq!(rjob.spending.binding, renew_binding(&rjob.spending.scope));
     assert_eq!(rjob.spending.owned.note.asset_id, note_asset(asset_erc20));
     assert_eq!(rjob.spending.owned.note.amount, 900_000);

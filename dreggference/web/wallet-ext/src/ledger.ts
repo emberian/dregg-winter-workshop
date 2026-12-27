@@ -4,11 +4,13 @@
 //
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
+import { type SavedTab, closeFields, nonce as tabNonce, readTick, request as tabRecipient } from "./payword.ts";
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
 import { CLEAN_VAULT_BYTES, CleanVault, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
+import { interchain, type Prove } from "./prover.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
 import type { BlindEvaluation, Claim, Holding, BridgedMint, Network, SeenPiece, ShieldedAccount, Store } from "./wallet.ts";
@@ -985,6 +987,64 @@ export class Ledger {
     const [least, has] = await Promise.all([solana.rent(0), at === undefined ? 0n : solana.balance(base58(at))]);
     if (has + lamports < least) throw new Error(at === undefined ? `Send ${least} lamports or more to Solana. A private payment does not ask what is at the address already, and Solana opens none with less.`
       : `Solana opens an address with ${least} lamports or more, and this one has ${has}. Send more, or bring some to it first.`);
+  }
+
+  async tabs(): Promise<SavedTab[]> {
+    const tabs = (await this.#lists.get("payword") ?? []) as SavedTab[];
+    return tabs.map(t => ({ ...t }));
+  }
+
+  async #saveTab(t: SavedTab) {
+    const rest = (await this.tabs()).filter(x => x.commitment !== t.commitment);
+    await this.#lists.set("payword", [t, ...rest]);
+  }
+
+  openTab(request: string, price: bigint, count: bigint, lifetime: bigint, asset = "0"): Promise<Entry> {
+    return this.#do("Open streaming tab", async () => {
+      const { node, n } = await this.#pinned(), s = await this.#shielded(node, n);
+      if (!this.#checked(n, s) || !s.l1Proved || s.of.payWord !== true) throw new Error("This node has not advertised proof-settled tabs.");
+      if (price < 1n || count < 1n || count > 16n || lifetime < 1n) throw new Error("Use a positive price and lifetime, and 1 to 16 ticks.");
+      const recipient = tabRecipient(request), terms = { asset, deposit: String(price * count), unitPrice: String(price), maxTicks: String(count),
+        expirySlot: String(BigInt(s.slot) + lifetime), payeeOwnerRoot: recipient.payeeOwnerRoot, refundNonce: tabNonce() };
+      const p = await this.#withNotes(s.of, () => this.wallet.approve({ payWordOpen: { ...terms, of: s.of } }));
+      const tab: SavedTab = { ...terms, k: "0", nonce: recipient.nonce, account: s.of.account, vault: n.vault,
+        commitment: String(p.channelCommitment), payRoot: String(p.payRoot), chanSecret: String(p.chanSecret), saltIn: String(p.saltIn),
+        payerRefundOwnerRoot: String(p.payerRefundOwner), refundAddress: String(p.refundAddress), refundCoins: String(p.refundCoins) };
+      // Keep the refund witness even if submission succeeds and the response is lost.
+      await this.#saveTab(tab);
+      await node.desk("/payword-open", { spend: p.spend, changeRecord: p.change });
+      const after = await this.#afterRenew(node, n, String(p.nullifier), tab.commitment);
+      return { seq: this.#checked(n, after)!.seq, detail: "Channel funded. Release one tick at a time." };
+    });
+  }
+
+  advanceTab(commitment: string): Promise<Entry> {
+    return this.#do("Release payment tick", async () => {
+      const t = (await this.tabs()).find(x => x.commitment === commitment);
+      if (!t) throw new Error("No such tab.");
+      const { node, n } = await this.#pinned(), s = await this.#shielded(node, n), k = String(BigInt(t.k) + 1n);
+      if (!this.#checked(n, s)) throw new Error("Wait for a signed batch.");
+      const p = await this.wallet.approve({ payWordTick: { ...closeFields(t, s, n.vault), k, authNonce: t.refundNonce } });
+      if (typeof p.frame !== "string") throw new Error("The wallet returned no payment tick.");
+      await this.#saveTab({ ...t, k, frame: p.frame });
+      return { detail: `Tick ${k} issued. Send it privately to the recipient.` };
+    });
+  }
+
+  closeTab(action: { token: string } | { refund: string }): Promise<Entry> {
+    return this.#do("Close streaming tab", async () => {
+      const refund = "refund" in action;
+      const t = refund ? (await this.tabs()).find(x => x.commitment === action.refund) : readTick(action.token);
+      if (!t) throw new Error("No such tab.");
+      const { node, n } = await this.#pinned(), s = await this.#shielded(node, n);
+      if (!this.#checked(n, s)) throw new Error("Wait for a signed batch.");
+      const auth = refund && "refundNonce" in t ? { k: "0", authNonce: t.refundNonce } : { k: t.k, frame: t.frame, authNonce: t.nonce };
+      const p = await this.wallet.approve({ payWordSettle: { ...closeFields(t, s, n.vault), ...auth } });
+      await node.desk("/payword-settle", { settlement: p.settlement, payeeRecord: p.payeeRecord, refundRecord: p.refundRecord });
+      const after = await this.#afterRenew(node, n, String(p.nullifier), String(refund ? p.refundCommitment : p.payeeCommitment));
+      if (refund) await this.#lists.set("payword", (await this.tabs()).filter(x => x.commitment !== t.commitment));
+      return { seq: this.#checked(n, after)!.seq, detail: refund ? "Deposit reclaimed." : "Payment settled in private notes." };
+    });
   }
 
   /** Wait until the node's checked state reflects a submitted renewal (`nf` spent and `commitment` present).
@@ -2973,6 +3033,6 @@ export const deliverRequest = (o: Outbound) => actionJson({ kind: "deliver", ter
 export const refundRequest = (o: Outbound) => actionJson({ kind: "refund", terms_hex: o.terms, note: refundNote(o), record: recorded(o.record) });
 
 /** Check on this device that a batch of the hall was cleared as the node says: no other fills are worth more, and no lower prices clear. */
-export const checkResult = (core: Core, goods: number, r: HallResult): { primal: string; dual: string; gains: string[]; back: string[][] } =>
-  core.call({ verifyClearing: { of: { goods, prices: r.prices, least: r.least.map(([kind, at]) => ({ kind, at })),
-    orders: r.orders.map(({ sell, basket: [first, last], limit, lots, fill }) => ({ sell, first, last, limit, lots, fill })) } } });
+export const checkResult = (run: Prove, goods: number, r: HallResult): Promise<{ primal: string; dual: string; gains: string[]; back: string[][] }> =>
+  interchain(run, { verifyClearing: { of: { goods, prices: r.prices, least: r.least.map(([kind, at]) => ({ kind, at })),
+    orders: r.orders.map(({ sell, basket: [first, last], limit, lots, fill }) => ({ sell, first, last, limit, lots, fill })) } } }, new Uint8Array());

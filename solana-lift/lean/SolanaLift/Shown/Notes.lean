@@ -287,11 +287,19 @@ def opF : Stm :=
     put qV (rp runLen), put qS (vp viewLen), put qO (at_ qS + r8 rRoom * 50), put qW (o + r8 rOp), put qEnd (at_ qW + r8 rWit), must 930 (le (at_ qEnd) (mem + memLen)),
     must 931 (le (lit (keyLen + 1)) (r8 rOp)), same 931 32 o o kSpend kSealed, allZero 931 18 o (kSpend + 32), allZero 931 18 o (kClear + 32),
     must 931 (eq (kw kShape) (lit startDepth)), must 931 (eq (kw (kShape + 8)) (lit maxDepth)), must 931 (eq (kw (kShape + 16)) (lit near)), must 931 (eq (kw (kShape + 24)) (lit spread)),
-    put qKind (w1 o keyLen), put qBody (o + lit (keyLen + 1)), must 932 (le (at_ qKind) 3), put qNs 0, put qSp 0, put qP 0,
+    put qKind (w1 o keyLen), put qBody (o + lit (keyLen + 1)), need 932 [le (at_ qKind) 3, eq (at_ qKind) 9], put qNs 0, put qSp 0, put qP 0,
     is 0 <| .all [
       must 932 (le (b + 11) (at_ qW)), put qN (w1 b 8), must 932 (ne (at_ qN) 0), must 932 (le (at_ qN) (lit mostNotes)), put qNotes (b + 11), put qKeys (at_ qNotes + at_ qN * lit noteLen),
       put qExits (at_ qKeys + .bin .lsh (w1 b 9) 5), ends (at_ qExits + w1 b 10 * lit exitLen)],
     is 1 <| .all [put qSp (b + 80), put qNs 1, put qN 3, ends (b + lit (80 + spentLen))],
+    -- DRGPAYW/v1. One receipt, one nullifier, and the nonzero outputs in order.
+    is 9 <| .all [
+      ends (b + 176), put qSp (b + 32), put qNs 1, put qN 1, put qPay (b + 96),
+      nonzero 932 32 b 64,
+      .ite (eq (w8 b 168) 0)
+        (.all [nonzero 932 32 b 96, when (ne (keyDiff (b + 128) (lit gZero)) 0) (put qN 2)])
+        (.all [must 932 (eq (w8 b 168) 1), must 932 (le (w8 b 160) (r8 (rOf + 240))),
+          allZero 932 32 b 96, nonzero 932 32 b 128, put qPay (b + 128)])],
     is 2 <| .all [put qSp (b + 32), put qNs 1, put qN 3, ends (b + lit (32 + spentLen))],
     is 3 <| .all [
       must 932 (le (b + 67) (at_ qW)), must 932 (le (w1 b) 1), put qNs (w1 b 65), put qP (w1 b 66), must 932 (ne (at_ qNs) 0), must 932 (le (at_ qNs + at_ qP) (lit slots)),
@@ -319,7 +327,9 @@ def noteF : Stm :=
         (.ite (lt (at_ qI) (at_ qNs)) (of (at_ qPay + .bin .lsh (at_ qI) 5))
           (.ite (eq (at_ qI) (at_ qNs)) (of (at_ qBack))
             (.all [put n_ (at_ qI - at_ qNs - 1), of (at_ qSp + .bin .rsh n 1 * lit spentLen + .bin .lsh (.bin .and n 1) 5 + 128)])))
-        (of (at_ qSp + .bin .lsh (at_ qI) 5 + 96)))]
+        (.ite (eq (at_ qKind) 9)
+          (of (at_ qPay + .bin .lsh (at_ qI) 5))
+          (of (at_ qSp + .bin .lsh (at_ qI) 5 + 96))))]
 where n_ := qT
 
 /-! ## A leg begins -/
@@ -366,6 +376,17 @@ def spending : Stm :=
       .call fVk, copy 50 (lit qA50) (lit lanes), framedTo (lit qBind) "solana-squared.intent/v1" [(lit qScope, 32), (lit qA50, 50), (at_ qUntil + .bin .lsh (at_ qK) 3, 8)]],
     put qL (at_ qSp + at_ qK * lit spentLen), pD 0 s, pD 4 (lit qScope), .all ((List.range 5).map fun j => pD (8 + 4 * j) s (32 + 32 * j)), pD 28 (lit gZero), pW 32 (at_ qD), pD 33 (lit qBind), pRoot 37]
 
+/-- Pool5PayWordSettlePublic.public_words and the D12/S16 slab key
+(`dsig_solana_wire::claim_run::shielded::PAYWORD_KEY_SBF`). -/
+def payWordReceipt (receipt : E) : Stm :=
+  let s := at_ qSp
+  let key : List UInt64 := [0xd3278f50799d5c1a, 0x80eaf5ce9acc18c6, 0xea976910a317afd0, 0x47080b26a7d2b457]
+  .all [
+    .all (key.zipIdx.map fun (x, i) => must 949 (eq (w8 receipt (aData + 72 + i * 8)) (.lit x))),
+    framedTo (lit qBind) "solana-squared.shielded-payword/v1" [(lit qScope, 32)],
+    pD 0 s, pD 4 (lit qScope), pD 8 s 32, pD 12 s 64, pD 16 s 96,
+    pW 20 (w8 s 128), pW 21 (w8 s 136), pD 22 (lit qBind), pRoot 26]
+
 def spent : Stm :=
   let s := acct 2
   .all [
@@ -373,7 +394,8 @@ def spent : Stm :=
     put qK (w1 ixd 1), must 944 (lt (at_ qK) proofs), must 945 (le 168 (w8 s aLen)), same 946 32 s (at_ qO) aOwner kVerifier, must 947 (eq (w8 s aData) (.lit (word "PQSLAB02"))),
     must 948 (eq (w1 s (aData + 137)) 3), must 948 (eq (w1 s (aData + 167)) 0), need 948 [eq (w1 s (aData + 136)) 1, eq (w1 s (aData + 136)) 2], must 948 (le (w1 (at_ qO) kTier) (w1 s (aData + 136))),
     must 948 (eq (w2 s (aData + 158)) 1), scope,
-    .ite (eq (at_ qK) (at_ qNs)) (.all [same 949 32 s (at_ qO) (aData + 72) kClear, clearing]) (.all [same 949 32 s (at_ qO) (aData + 72) kSealed, spending]),
+    .ite (eq (at_ qK) (at_ qNs)) (.all [same 949 32 s (at_ qO) (aData + 72) kClear, clearing])
+      (.ite (eq (at_ qKind) 9) (payWordReceipt s) (.all [same 949 32 s (at_ qO) (aData + 72) kSealed, spending])),
     same 950 32 s (lit pOut) (aData + 104), setR rShown (.bin .or (r8 rShown) (.bin .lsh 1 (at_ qK)))]
 
 /-! ## The run -/
@@ -478,6 +500,7 @@ def readF : Stm :=
     is 1 <| .all [
       put qL (w8 b 64 + w8 b 72), must 967 (le (w8 b 64) (at_ qL)), must 967 (lt (at_ qL) limit), must 967 (ne (at_ qL) 0), put pM (0 - at_ qL), anchored, copy 32 (lit qSalt) b,
       owe (b + 32) (w8 b 64) (0) (lit gZero), named (ofBlock_ 1) (ofBlock_ 2)],
+    is 9 <| .all [anchored, copy 32 (lit qSalt) b, named (ofBlock_ 1) (ofBlock_ 2)],
     is 2 <| .all [anchored, copy 32 (lit qSalt) b, named (ofBlock_ 1) (ofBlock_ 2)],
     is 3 <| .all [
       traded, put qL (at_ qUntil), .loop (.all [must 968 (le (r8 (rOf + 240)) (w8 (at_ qL))), put qL (at_ qL + 8)]) (ne (at_ qL) (at_ qSp)), anchored,
@@ -520,13 +543,14 @@ def insertF : Stm :=
 
 /-- Record all nullifiers of the op sequentially, auto-doubling depth when `vNextNf == 2^vDepth`. -/
 def spendF : Stm :=
-  .ite (le (.bin .lsh (at_ qNs) 1) (r8 rPart)) (stage 3) <| .all [
+  put qT (.bin .lsh (at_ qNs) 1) ++ when (eq (at_ qKind) 9) (put qT 1) ++
+  (.ite (le (at_ qT) (r8 rPart)) (stage 3) <| .all [
     must 973 (le (lit startDepth) (v8 vDepth)), must 973 (le (v8 vDepth) (lit maxDepth)),
     .ite (eq (v8 vNextNf) (.bin .lsh 1 (v8 vDepth)))
       (pay (v8 vDepth + 2) growStep)
       (pay (v8 vDepth * 4 + 6) <| .all [
         put nNf (at_ qSp + .bin .rsh (r8 rPart) 1 * lit spentLen + .bin .lsh (.bin .and (r8 rPart) 1) 5 + 32),
-        globalNf (at_ nNf), witness, .call fInsert, used, setR rPart (r8 rPart + 1)])]
+        globalNf (at_ nNf), witness, .call fInsert, used, setR rPart (r8 rPart + 1)])])
 
 /-! ### Notes are added -/
 

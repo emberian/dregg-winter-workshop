@@ -2348,8 +2348,19 @@ impl ShieldedLeg {
             Op::Consolidate { .. } => {
                 return Err("a consolidation, which L1 does not follow".into());
             }
-            Op::PayWordSettle { .. } => {
-                return Err("a PayWord settlement uses ClosingBook lane 18 on L1".into());
+            Op::PayWordSettle { settlement: s, salt } => {
+                if super::shielded_payword::l1_payword_key().1 != on_l1::PAYWORD_KEY_SBF {
+                    return Err("the vault pins a different PayWord circuit".into());
+                }
+                w.push(on_l1::PAYWORD);
+                w.extend(bytes(salt));
+                w.extend(s.anchor);
+                w.extend(s.nullifier);
+                w.extend(s.payee_proceeds_cm);
+                w.extend(s.payer_refund_cm);
+                w.extend(s.expiry_slot.to_le_bytes());
+                w.extend(s.settle_mode.to_le_bytes());
+                proofs.push(slab(&s.proof, on_l1::PAYWORD_KEY_SBF, &s.words(&scope, &payword_binding(&scope)))?);
             }
         }
         let extra = if matches!(&self.op, Op::FlowSelfSettle(_)) {
@@ -4306,6 +4317,36 @@ mod tests {
     }
 
     /// L1 follows the account as the engine does: the same claim, or both refuse.
+    // As in unproved(), the stage is an oracle here. The wallet gate separately
+    // builds and checks the actual banked proof. This test compares every word
+    // the vault binds, the single nullifier, and the optional output order.
+    #[test]
+    fn l1_payword_consumes_once_and_observes_expiry() {
+        let key = l1_key(4);
+        let pool = Shielded::new(key, INST, NOTES, 1)
+            .shield(vec![note(NATIVE, 5_000_000, 1).note], 0, Opening { exits: vec![], keys: vec![NOTES] }, 1).unwrap().after;
+        for (mode, payee, refund) in [(0, [21; 32], [22; 32]), (0, [21; 32], [0; 32]), (1, [0; 32], [22; 32])] {
+            let proof = PayWordSettlement {
+                anchor: *pool.anchors().last().unwrap(), nullifier: [9; 32],
+                payee_proceeds_cm: payee, payer_refund_cm: refund, expiry_slot: 30, settle_mode: mode,
+                proof: Proven::OnL1(b"SLAB".to_vec()),
+            };
+            let made = pool.payword_settled(proof.clone(), [41; 4], 30).unwrap();
+            let st = state(&made, pool.commitment(), 30);
+            let leg = made.leg.on_l1(&INST, &st, BinZkProfile::Everyday80).unwrap();
+            assert_eq!(leg.proofs.len(), 1);
+            assert_eq!(leg.proofs[0].vk_digest, on_l1::PAYWORD_KEY_SBF);
+            let (mut w, _) = on_chain(&leg, &st, 1_300_000).unwrap();
+            assert_eq!(claim_run::split(slice(&mut w)).unwrap().0.claims, claim(&key, &st));
+            let early = LegStatement { slot: 29, ..st.clone() };
+            assert_eq!(on_chain(&leg, &early, 1_300_000).is_ok(), mode == 0);
+            assert!(made.after.payword_settled(proof, [42; 4], 31).is_err());
+            let mut wrong = leg.clone();
+            wrong.proofs[0].vk_digest = on_l1::SELF_KEY_SBF;
+            assert!(on_chain(&wrong, &st, 1_300_000).is_err());
+        }
+    }
+
     #[test]
     fn l1_follows_an_account_of_notes_as_the_engine_does() {
         let key = l1_key(4);

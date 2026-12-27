@@ -212,8 +212,6 @@ choice! {
         ClaimsKey { of: claims::Claims },
         /// The notes of this wallet in a market of claims.
         ClaimHoldings { of: claims::Claims, pins: intent::Pins },
-        /// Check that a batch of a hall was cleared as a node says.
-        VerifyClearing { of: market::Cleared },
         /// The account that the seed of a payment link opens in the ledger of `vault`.
         Link { vault: Hex<32>, seed: Hex<32> },
         /// What an anchor says, for the user to compare.
@@ -282,6 +280,11 @@ fn with_keys<T>(f: impl FnOnce(&Keys) -> Result<T, String>) -> Result<T, String>
 /// Answer one call.
 pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
     let v = Value::parse(request).ok_or("Not JSON as the wallet writes it.")?;
+    // Native clients also use the public worker's certificate reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(&v, Value::Record(o) if o.len() == 1 && o[0].0 == "verifyClearing") {
+        return interchain::call(request, blob);
+    }
     match Call::read(&v).map_err(|e| format!("Not a request this wallet knows: {e}."))? {
         Call::Account => with_keys(|k| out(k.account())),
         Call::Review { request, pins } => with_keys(|k| out(intent::review(&request, &pins, &k.account(), k.notes()))),
@@ -333,7 +336,6 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::HallKey { hall } => out(Hex::<32>(hall.key()?[..32].try_into().expect("32 bytes"))),
         Call::ClaimsKey { of } => out(Hex::<32>(of.key()?[..32].try_into().expect("32 bytes"))),
         Call::ClaimHoldings { of, pins } => with_keys(|k| out(of.holdings(&pins, k.notes())?)),
-        Call::VerifyClearing { of } => out(of.check()?),
         Call::Link { vault, seed } => out(update::link(&vault.0, &seed.0)),
         Call::Recovery(r) => out(r.check()?),
         Call::MirrorKey { anchor, now, epoch, pin, certificate } => with_keys(|k| {

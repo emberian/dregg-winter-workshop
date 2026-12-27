@@ -7,6 +7,9 @@ use crate::json::{self, Hex, Json, Value};
 #[path = "../../../../../panzk/crates/panzk-ledger/src/solana_squared/return_sweep.rs"]
 mod return_sweep;
 
+#[path = "clearing.rs"]
+pub mod clearing;
+
 crate::record! {
     /// Both payments use ledger addresses. Recovery is a separate L1
     /// destination should the key account be unable to hold the tokens.
@@ -22,6 +25,7 @@ crate::record! {
 
 crate::choice! {
     enum Call {
+        VerifyClearing { of: clearing::Cleared },
         /// Check contiguous record bytes against pinned chain heads and a settled call.
         ReadReturnSweep { from: Hex<32>, call_hash: Hex<32>, paid: json::Num, call: json::Bytes, first: json::Num, before: Hex<32>, after: Hex<32> },
         /// Bind the return terms before computing the exit digest.
@@ -39,6 +43,7 @@ fn out(v: impl Json) -> Result<Value, String> {
 pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
     let v = Value::parse(request).ok_or("InvalidInterchainRequest")?;
     match Call::read(&v)? {
+        Call::VerifyClearing { of } => out(of.check()?),
         Call::ReadReturnSweep { from, call_hash, paid, call, first, before, after } => {
             let r = return_sweep::Returned::read(&from.0, &call_hash.0, paid.0, &call.0, first.0, before.0, after.0, blob)
                 .ok_or("InvalidReturnRecords")?;

@@ -35,6 +35,10 @@ pub mod shielded_note;
 #[allow(dead_code)]
 pub mod shielded_spend;
 #[cfg(feature = "spends")]
+#[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_payword.rs"]
+#[allow(dead_code)]
+pub mod shielded_payword;
+#[cfg(feature = "spends")]
 #[path = "../../../../../panzk/crates/panzk-notes/src/solana_squared/shielded_consolidate.rs"]
 #[allow(dead_code)]
 pub mod shielded_consolidate;
@@ -229,6 +233,13 @@ pub fn prove(job: &[u8]) -> Result<Vec<u8>, String> {
         Some(ClaimJob::TAG) => prove_claims(ClaimJob::from_bytes(job).ok_or("Not a job this prover knows.")?),
         #[cfg(feature = "spends")]
         Some(HeldNotes::TAG) => prove_held(HeldNotes::from_bytes(job).map_err(bad)?),
+        #[cfg(feature = "spends")]
+        Some(shielded_payword::PayWordJob::TAG) => {
+            let mut job = shielded_payword::PayWordJob::from_bytes(job).ok_or("Not a PayWord settlement to prove.")?;
+            let proved = prove_payword(&job);
+            job.wipe();
+            proved
+        }
         #[cfg(feature = "spends")]
         Some(ConsolidateJob::TAG) => {
             let mut job = ConsolidateJob::from_bytes(job).ok_or("Not a consolidation to prove.")?;
@@ -489,6 +500,16 @@ fn forget(c: &mut Credential) {
 /// Wire format: `SSQZKU11 || SSQSPND1[9..]` or `SSQZKU12 || SSQSPND2[9..]`.
 /// The first byte after the 8-byte tag is seed[0]. There is no profile byte.
 /// Reuse the bounded spend parser with an internal placeholder profile.
+#[cfg(feature = "spends")]
+fn prove_payword(job: &shielded_payword::PayWordJob) -> Result<Vec<u8>, String> {
+    let s = &job.settling;
+    let proved = s.prove_for(job.profile, job.seed, job.on_l1).and_then(|p| {
+        p.check_at(&s.scope, &s.binding, job.current_slot, job.profile, job.on_l1)?;
+        Ok(p.to_bytes())
+    });
+    proved.map_err(|e| format!("The PayWord settlement was not proved: {e}"))
+}
+
 #[cfg(feature = "spends")]
 fn prove_machine_spend(raw: &[u8]) -> Result<Vec<u8>, String> {
     if raw.len() > 4096 { return Err("Oversized spend job.".into()); }

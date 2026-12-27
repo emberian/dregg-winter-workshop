@@ -77,7 +77,7 @@ pub fn once(a: &MempoolAction) -> bool {
         // A ticket opens one envelope. The payment inside has its nonce besides.
         MempoolAction::SealedGgEnvelope { .. } => true,
         // They spend notes, and a note's nullifier is taken once.
-        MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::ShieldedConsolidate { .. } => true,
+        MempoolAction::ShieldedExit { .. } | MempoolAction::ShieldedRenew { .. } | MempoolAction::PayWordOpen { .. } | MempoolAction::PayWordSettle { .. } | MempoolAction::ShieldedConsolidate { .. } => true,
         // The ledger does each transaction once, by its digest, and a message's is of all its bytes.
         MempoolAction::Message { .. } => true,
         // Its proof states the account's count, which the leg moves.

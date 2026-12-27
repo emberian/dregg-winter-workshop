@@ -1355,3 +1355,62 @@ fn bearer_hall_from_issue_to_resolution() {
     assert_eq!(held(&s, s.at[1]), 0);
     assert_eq!(s.has(1)[0], before + 100_000_000 - i128::from(FEE));
 }
+
+/// Start from the funded notes account of a freshly generated proof network.
+/// Its key requires banked proofs. Both members must replay exactly the same
+/// records, commitments and nullifier and the vault must read the claim.
+#[test]
+fn payword_proved_pool_open_close_and_expiry() {
+    use dreggference_wire::pool5_payword::{Pool5PayWordChannelTerms, payword_chain_ts12};
+    use panzk_zkvm::solana_squared::shielded_payword::{PayWordSettling, payword_open_notes_from_total};
+    for k in [5u64, 0] {
+        let mut s = Street::new();
+        let n = s.t.state.notes.as_ref().unwrap();
+        let scope = n.scope();
+        assert!(n.key.on_l1());
+        let profile = s.t.member.profile();
+        let expiry = s.t.state.ledger.slot + 3;
+        let (seed, secret, salt) = ([8; 32], [9; 32], [10; 24]);
+        let (sk, guard) = ([31; 32], [32; 32]);
+        let terms = Pool5PayWordChannelTerms::open_registered(&seed, 16, 50_000, expiry, amm::owner_of(&sk, &guard), s.note.note.owner_root).unwrap();
+        let made = payword_open_notes_from_total([0; 32], s.note.note.amount, 800_000, &terms, &secret, salt, (s.note.note.owner_root, [11; 24])).unwrap();
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        for cm in s.t.state.leaves.iter() { tree.insert(*cm).unwrap(); }
+        let spend = amm::Spending::new(scope, renew_binding(&scope), &s.note, n.find(&s.note.note.commitment()).unwrap(), &tree, made, 0)
+            .unwrap().prove_for(profile, [12; 32], true).unwrap();
+        let open = MempoolAction::PayWordOpen {
+            spend_wire_hex: hex::encode(spend.to_bytes()),
+            channel_record: None, change_record: Some(a_record(&spend.made[1])),
+        };
+        let opened = s.t.batch(&[], vec![open], &[]);
+        assert!(opened.results[0].is_ok(), "{:?}", opened.results);
+        all_shown(&mut s.t.member, opened.batch.claims(), &opened.proofs, None).unwrap();
+        let (at, _) = tree.insert(spend.made[0]).unwrap();
+        tree.insert(spend.made[1]).unwrap();
+        tree.insert(spend.made[2]).unwrap();
+        let (auth, guardian) = if k == 0 { (s.note.key, s.note.guard) } else { (sk, guard) };
+        let preimage = payword_chain_ts12(&terms.chan_domain(), &seed, (16 - k) as u32);
+        let close = PayWordSettling::new(scope, amm::payword_binding(&scope), [0; 32], 800_000, salt, at, &tree, secret,
+            terms, k, preimage, if k == 0 { [0; 24] } else { [13; 24] }, auth, guardian)
+            .unwrap().prove_for(profile, [14; 32], true).unwrap();
+        let action = MempoolAction::PayWordSettle {
+            settlement_wire_hex: hex::encode(close.to_bytes()),
+            payee_record: (k > 0).then(|| a_record(&close.payee_proceeds_cm)),
+            refund_record: Some(a_record(&close.payer_refund_cm)),
+        };
+        assert_eq!(spent_nullifiers(&action), vec![close.nullifier]);
+        if k == 0 {
+            let early = s.t.batch(&[], vec![action.clone()], &[]);
+            assert!(early.results[0].is_err());
+            assert_eq!(s.t.state.ledger.slot + 1, expiry);
+        }
+        let a = s.t.batch(&[], vec![action.clone()], &[]);
+        assert!(a.results[0].is_ok(), "{:?}", a.results);
+        assert!(OnL1::of(&s.t.member, a.batch.claims(), &a.proofs).unwrap().is_some());
+        all_shown(&mut s.t.member, a.batch.claims(), &a.proofs, None).unwrap();
+        let notes = s.t.state.notes.as_ref().unwrap();
+        for cm in close.output_commitments() { assert!(notes.find(&cm).is_some()); }
+        let replay = s.t.batch(&[], vec![action], &[]);
+        assert!(replay.results[0].is_err());
+    }
+}

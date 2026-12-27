@@ -234,6 +234,14 @@ pub const SELF_KEY_SBF: Key = [
     0x8c, 0xa0, 0x80, 0x29, 0x1a, 0x0c, 0x5f, 0x0a, 0xcd, 0x1f, 0x98, 0x03, 0x8f, 0x03, 0x1c, 0xd1,
 ];
 
+/// A DRGPAYW/v1 close consumes one channel and appends its nonempty outputs.
+pub const PAYWORD: u8 = 9;
+/// The registered D12/S16 banked settlement circuit.
+pub const PAYWORD_KEY_SBF: Key = [
+    0x1a, 0x5c, 0x9d, 0x79, 0x50, 0x8f, 0x27, 0xd3, 0xc6, 0x18, 0xcc, 0x9a, 0xce, 0xf5, 0xea, 0x80,
+    0xd0, 0xaf, 0x17, 0xa3, 0x10, 0x69, 0x97, 0xea, 0x57, 0xb4, 0xd2, 0xa7, 0x26, 0x0b, 0x08, 0x47,
+];
+
 /// Spare 50-byte scratch cells reserved while folding a `Body::Collect` claim.
 pub const COLLECTION_ROOM: usize = WAIT_DEPTH;
 pub const COLLECT: u8 = 6;
@@ -343,6 +351,7 @@ fn word(clear: &[u8], i: usize) -> u64 {
 }
 
 enum Body<'a> {
+    PayWord { salt: Dg, head: &'a [u8], expiry: u64, mode: u64 },
     /// Notes in the clear, each its asset (0 for lamports), amount, owner and salt, that other accounts of the transaction pay for.
     Shield { nonce: u64, exits: &'a [u8], keys: &'a [u8], notes: &'a [u8] },
     Exit { salt: Dg, to: Dg, lamports: u64, fee: u64, spend: &'a [u8] },
@@ -533,6 +542,7 @@ impl<'a> Op<'a> {
                     runs: r.take(24 * runs_n)?,
                 })
             }
+            PAYWORD => Body::PayWord { salt: r.dg()?, head: r.take(128)?, expiry: r.u64()?, mode: r.u64()? },
             COLLECT => Body::Collect(Collection::read(&mut r)?),
             PAY => {
                 let token = r.u8()?;
@@ -560,7 +570,7 @@ impl<'a> Op<'a> {
 
     fn spends(&self) -> &'a [u8] {
         match &self.body {
-            Body::Shield { .. } | Body::Collect(_) => &[],
+            Body::Shield { .. } | Body::Collect(_) | Body::PayWord { .. } => &[],
             Body::Exit { spend, .. } | Body::Renew { spend, .. } | Body::Pay { spend, .. } => spend,
             Body::Swap(t) => t.spends,
             Body::Flow(f) => f.spends,
@@ -569,10 +579,13 @@ impl<'a> Op<'a> {
 
     /// Its nullifiers, two a spend.
     fn nullifiers(&self) -> usize {
-        self.spends().len() / SPENT * 2
+        if matches!(self.body, Body::PayWord { .. }) { 1 } else { self.spends().len() / SPENT * 2 }
     }
 
     fn nullifier(&self, i: usize) -> &'a Key {
+        if let Body::PayWord { head, .. } = &self.body {
+            return head[32..64].try_into().expect("32 bytes");
+        }
         let at = i / 2 * SPENT + 32 + i % 2 * 32;
         self.spends()[at..at + 32].try_into().expect("32 bytes")
     }
@@ -580,7 +593,7 @@ impl<'a> Op<'a> {
     fn proofs(&self) -> usize {
         match &self.body {
             Body::Flow(f) => f.n() + f.runs_n(),
-            Body::Collect(_) => 1,
+            Body::Collect(_) | Body::PayWord { .. } => 1,
             _ => self.spends().len() / SPENT + matches!(self.body, Body::Swap(_)) as usize,
         }
     }
@@ -592,12 +605,14 @@ impl<'a> Op<'a> {
             Body::Exit { .. } | Body::Renew { .. } | Body::Pay { .. } => 3,
             Body::Swap(t) => 3 * t.payouts.len() / 32 + 1,
             Body::Flow(f) => 3 * f.n(),
+            Body::PayWord { head, .. } => (2..4).filter(|&i| root_at(head, i) != ZERO).count(),
             Body::Collect(_) => 2,
         }
     }
 
     fn note(&self, i: usize) -> Dg {
         match &self.body {
+            Body::PayWord { head, .. } => root_at(head, 2 + i + usize::from(root_at(head, 2) == ZERO)),
             Body::Collect(c) => root_at(c.slot, 1 + i),
             Body::Shield { notes, .. } => {
                 let mut r = Reader(&notes[NOTE * i..NOTE * (i + 1)]);
@@ -633,7 +648,17 @@ impl<'a> Op<'a> {
         let scope = self.scope(of);
         let mut p = Public::new();
         let n_spends = self.spends().len() / SPENT;
-        if let Body::Collect(c) = &self.body {
+        if let Body::PayWord { head, expiry, mode, .. } = &self.body {
+            // Pool5PayWordSettlePublic::public_words. Derive the scope and binding here.
+            p.dg(&root_at(head, 0));
+            p.dg(&scope);
+            for j in 1..4 {
+                p.dg(&root_at(head, j));
+            }
+            p.word(*expiry);
+            p.word(*mode);
+            p.dg(&hash32(b"solana-squared.shielded-payword/v1", &[bytes(&scope)]));
+        } else if let Body::Collect(c) = &self.body {
             p.dg(&dg(&self.of.pool[..32]));
             p.dg(&ZERO);
             p.dg(&[self.of.asset, 0, 0, 0]);
@@ -849,6 +874,8 @@ pub fn spent(h: &Head, m: &mut [u8], k: &impl Keccak256Oracle, owner: &Key, stag
         &FLOW_KEY_SBF
     } else if matches!(o.body, Body::Collect(_)) {
         &SELF_KEY_SBF
+    } else if matches!(o.body, Body::PayWord { .. }) {
+        &PAYWORD_KEY_SBF
     } else {
         o.of.clear
     };
@@ -1050,6 +1077,18 @@ fn read(p: &Parts<'_>) -> Res {
                 return Err(Refused::Rule);
             }
             (tx(salt, &owe(&Crossing::value(*to, *lamports), &ZERO), bytes(&of[1])), [-(out as i64), 0])
+        }
+        Body::PayWord { salt, head, expiry, mode } => {
+            let pays = root_at(head, 2) != ZERO;
+            let valid = match *mode {
+                0 => pays,
+                1 => slot >= *expiry && !pays && root_at(head, 3) != ZERO,
+                _ => false,
+            };
+            if !valid || root_at(head, 1) == ZERO || !p.view.anchors[..p.view.n_anchors as usize].contains(&root_at(head, 0)) {
+                return Err(Refused::Rule);
+            }
+            (tx(salt, &ZERO, bytes(&of[1])), [0, 0])
         }
         Body::Collect(c) => (tx(&c.salt, &ZERO, bytes(&of[1])), [0, 0]),
         Body::Pay { token, salt, out, spend, keys, exits } => {

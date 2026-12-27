@@ -267,6 +267,19 @@ impl Keys {
                 crate::leave_job(Zeroizing::new(piece.job(pins, self, random)?.to_bytes()));
                 Ok(answer([("piece", piece.piece.number.write())]))
             }
+            Signs::PayWordTick(frame, _) => Ok(answer([("frame", frame.write())])),
+            Signs::PayWordOpen(plan) => {
+                let made = plan.job(self.notes.secret(b"payword-open-proof", &[random, shown]));
+                let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
+                crate::leave_job(job);
+                Ok(public.write())
+            }
+            Signs::PayWordSettle(plan) => {
+                let made = plan.job(self.notes.secret(b"payword-settle-proof", &[random, shown]));
+                let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;
+                crate::leave_job(job);
+                Ok(public.write())
+            }
             Signs::Spend(plan) => {
                 let made = plan.job(self.notes.secret(b"proof", &[random, shown]));
                 let (job, public) = made.ok_or("The ledger's proofs have parameters this wallet does not know.")?;

@@ -453,3 +453,152 @@ fn bound_account_present_emits_common128_machine_admission_without_leaking_secre
         assert!(!has(&bytes, secret) && !told.to_string().contains(&hex(secret)));
     }
 }
+
+#[test]
+fn payword_open_stream_and_settle_roundtrip_and_refusals() {
+    use solana2_prover::shielded_payword::{PayWordSettlement, payword_binding};
+    use solana2_prover::shielded_spend::Spend;
+    open(&mut [7; 32]);
+    let (mut of, _) = shielded(&[], &[]);
+    of["exit"]["legs"] = json!(true);
+    open(&mut [8; 32]);
+    let payee = ask1("address", json!({ "nonce": "9002" })).unwrap();
+    let payee_owner_root = payee["ownerRoot"].as_str().unwrap().to_string();
+
+    open(&mut [7; 32]);
+    // 1. Open DRGPAYW/v1 tab (deposit 800_000, 16 macro-ticks x 50_000, expiry slot 100)
+    let open_req = json!({
+        "payWordOpen": {
+            "of": of,
+            "asset": "0",
+            "deposit": "800000",
+            "maxTicks": "16",
+            "unitPrice": "50000",
+            "expirySlot": "100",
+            "payeeOwnerRoot": payee_owner_root,
+            "refundNonce": "9001",
+        }
+    });
+    let (open_proof_bytes, open_pub) = proved(&open_req, 11);
+    let open_spend = Spend::from_bytes(&open_proof_bytes).unwrap();
+    assert_eq!(open_spend.made[0], h32(&open_pub["channelCommitment"]));
+
+    // 2. Append opened notes into `of["leaves"]` to simulate confirmed open
+    let chan_leaf = of["leaves"].as_array().unwrap().len();
+    for cm in open_spend.made {
+        of["leaves"].as_array_mut().unwrap().push(json!(hex(&cm)));
+    }
+
+    assert!(open_pub.get("paySeed").is_none());
+    let pay_root = open_pub["payRoot"].as_str().unwrap();
+    let settle_req = |k: u64, frame: Option<&str>, slot: u64, auth_nonce: u64| json!({
+        "payWordSettle": {
+            "of": of,
+            "leafIndex": chan_leaf.to_string(),
+            "asset": "0",
+            "deposit": "800000",
+            "saltIn": open_pub["saltIn"],
+            "chanSecret": open_pub["chanSecret"],
+            "payRoot": pay_root,
+            "maxTicks": "16",
+            "unitPrice": "50000",
+            "expirySlot": "100",
+            "payeeOwnerRoot": payee_owner_root,
+            "payerRefundOwnerRoot": open_pub["payerRefundOwner"],
+            "k": k.to_string(),
+            "frame": frame,
+            "refundAddress": open_pub["refundAddress"],
+            "refundCoins": open_pub["refundCoins"],
+            "currentSlot": slot.to_string(),
+            "authNonce": auth_nonce.to_string(),
+        }
+    });
+
+    let tick_req = json!({"payWordTick": settle_req(5, None, 50, 9001)["payWordSettle"]});
+    let shown = review(&tick_req);
+    assert_eq!(shown["refused"], Value::Null, "{shown}");
+    let more = json!({"payWordTick": settle_req(6, None, 50, 9001)["payWordSettle"]});
+    assert!(authorize(&more, &shown["shown"], 11).is_err());
+    let tick = authorize(&tick_req, &shown["shown"], 11).unwrap();
+    assert!(take_job().is_none());
+    assert_eq!(&un(&tick["frame"])[..8], b"DTIK0001");
+    let tick5 = tick["frame"].as_str();
+    let mut forged = un(&tick["frame"]);
+    forged[40] ^= 1;
+    assert!(refused(&settle_req(5, Some(&hex(&forged)), 50, 9002)).contains("preimage"));
+
+    // Negative controls (PW-2 / PW-3):
+    // (a) Forged tick index k = 6 with tick 5 preimage refused
+    assert!(refused(&settle_req(6, tick5, 50, 9002)).contains("preimage"));
+    // (b) Payer (nonce 9001) attempting tick close k = 5 refused
+    assert!(refused(&settle_req(5, tick5, 50, 9001)).contains("authorized settler"));
+    // (c) Payee (nonce 9002) attempting refund k = 0 refused
+    assert!(refused(&settle_req(0, None, 100, 9002)).contains("authorized settler"));
+    // (d) Premature payer refund (slot 99 < expiry 100) refused
+    assert!(refused(&settle_req(0, None, 99, 9001)).contains("expired"));
+
+    open(&mut [8; 32]);
+    // Positive 1: Payee proves k = 5 tick settlement via `prover-wasm` (`SSQPWST1`) and verifies cleanly!
+    let (settle_bytes, settle_pub) = proved(&settle_req(5, tick5, 50, 9002), 12);
+    let settled = PayWordSettlement::from_bytes(&settle_bytes).unwrap();
+    let scope = h32(&ask1("noteScope", json!({ "of": of, "pins": pins() })).unwrap());
+    assert!(settled.check_at(&scope, &payword_binding(&scope), 50, dsig_binfield::BinZkProfile::Everyday80, true).is_ok());
+    assert_eq!(settled.settle_mode, 0);
+    assert!(settled.check_at(&[0; 32], &payword_binding(&[0; 32]), 50, dsig_binfield::BinZkProfile::Everyday80, true).is_err());
+    assert_eq!(settled.payee_proceeds_cm, h32(&settle_pub["payeeCommitment"]));
+    assert_eq!(settled.payer_refund_cm, h32(&settle_pub["refundCommitment"]));
+
+    let mut closed = of.clone();
+    for (name, amount) in [("payeeRecord", "250000"), ("refundRecord", "550000")] {
+        if name == "refundRecord" { open(&mut [7; 32]); }
+        let mut record = settle_pub[name].clone();
+        record["leafIndex"] = json!(closed["leaves"].as_array().unwrap().len().to_string());
+        closed["leaves"].as_array_mut().unwrap().push(record["commitment"].clone());
+        closed["records"].as_array_mut().unwrap().push(record.clone());
+        let notes = ask1("holdings", json!({"of": closed, "pins": pins()})).unwrap();
+        assert!(notes.as_array().unwrap().iter().any(|n| n["commitment"] == record["commitment"] && n["amount"] == amount));
+    }
+    // Positive 2: Payer proves unilateral expiry refund (k = 0, slot 100 == expiry 100) via `SSQPWST1`!
+    let (refund_bytes, refund_pub) = proved(&settle_req(0, None, 100, 9001), 13);
+    let refunded = PayWordSettlement::from_bytes(&refund_bytes).unwrap();
+    assert_eq!(refunded.settle_mode, 1);
+    assert_eq!(refunded.nullifier, settled.nullifier);
+    assert_eq!(refunded.payee_proceeds_cm, [0u8; 32]);
+    assert_eq!(refunded.payer_refund_cm, h32(&refund_pub["refundCommitment"]));
+    assert!(refunded.check_at(&scope, &payword_binding(&scope), 99, dsig_binfield::BinZkProfile::Everyday80, true).is_err());
+    assert!(refunded.check_at(&scope, &payword_binding(&scope), 100, dsig_binfield::BinZkProfile::Everyday80, true).is_ok());
+}
+
+#[test]
+fn masp_private_payment_preserves_asset_and_change() {
+    use solana2_wallet::engine::shielded_note::{Job, note_asset, renew_binding};
+    open(&mut [7; 32]);
+    let (mut of, _) = shielded(&[], &[]);
+    of["asset"] = json!("0");
+    of["exit"] = Value::Null;
+    let to = ask1("address", json!({ "nonce": "99" })).unwrap()["address"].clone();
+    let request = |id: &str, amount: &str| json!({
+        "shieldedPay": { "of": of, "asset": id, "lamports": amount, "to": to }
+    });
+    // Several billion lamports are also in the pool. They cannot make up a shortfall.
+    refused(&request("7", "901"));
+    refused(&request("8", "100"));
+    let pay = request("7", "650");
+    let shown = review(&pay);
+    let posted = authorize(&pay, &shown["shown"], 41).unwrap();
+    let raw = take_job().expect("recursive renewal");
+    assert_eq!(&raw[..8], b"SSQZKU11");
+    let job = Job::from_bytes(&[b"SSQSPND1\0".as_slice(), &raw[8..]].concat()).unwrap();
+    let work = job.spending;
+    let proof = solana2_prover::shielded_spend::Spend::from_bytes(&prove(&raw).unwrap()).unwrap();
+    proof.check_machine(&work.scope, (&[0; 32], 0), &renew_binding(&work.scope)).unwrap();
+    assert!(proof.check_machine(&[0; 32], (&[0; 32], 0), &renew_binding(&work.scope)).is_err());
+    assert_eq!(work.binding, renew_binding(&work.scope));
+    assert_eq!(work.owned.note.asset_id, note_asset(7));
+    assert_eq!(work.out, 0);
+    assert_eq!(work.made[0].amount, 650);
+    assert_eq!(work.made[1].amount, 250);
+    assert!(work.made[..2].iter().all(|n| n.asset_id == note_asset(7)));
+    assert_eq!(h32(&posted["payout"]["commitment"]), work.made[0].commitment());
+    assert_eq!(h32(&posted["change"]["commitment"]), work.made[1].commitment());
+}

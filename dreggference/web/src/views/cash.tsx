@@ -2,6 +2,7 @@
 // Shielded notes: what the wallet holds, a private swap, a payment out to Solana, and an address to be paid at.
 import { For, type JSX, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { FlowSettlement } from "./flow_settlement";
+import { StreamingTabs } from "./streaming_tabs";
 import { WayOut } from "./way_out";
 import type { Chain } from "../chain";
 import { flowProof } from "../lib/settlement";
@@ -19,9 +20,9 @@ import { TransportBadge, transportSummary } from "./transport";
 /** Lamports the network takes for a payment into notes. */
 const FEE = 5_000n;
 
-type Way = "add" | "swap" | "limit" | "send" | "receive";
+type Way = "tabs" | "add" | "swap" | "limit" | "send" | "receive";
 const PRIVATE = [["swap", "Swap"], ["limit", "Limit order"]] as const;
-const BALANCE = [["add", "Add SOL"], ["receive", "Receive"], ["send", "Send to Solana"]] as const;
+const BALANCE = [["add", "Add SOL"], ["receive", "Receive"], ["send", "Send to Solana"], ["tabs", "Streaming tabs"]] as const;
 
 export function privateOrders(chain: Chain) {
   return !!chain.network()?.flow && flowProof(chain.state());
@@ -82,6 +83,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "balan
           </Match>
           <Match when={way() === "swap"}><Trade chain={chain} session={session} hand={hand} is="swap" /></Match>
           <Match when={way() === "limit"}><Trade chain={chain} session={session} hand={hand} is="limit" /></Match>
+          <Match when={way() === "tabs"}><StreamingTabs chain={chain} session={session} /></Match>
           <Match when={way() === "add"}><Add session={session} /></Match>
           <Match when={way() === "send"}><Send session={session} hand={hand} /></Match>
           <Match when={way() === "receive"}>

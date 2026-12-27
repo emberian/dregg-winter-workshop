@@ -184,7 +184,7 @@ const KINDS: [&str; 17] = [
     "submit_blind_order", "sealed_gg_envelope", "flow_self_settle",
 ];
 /// The other kinds, and why `/submit` does not take them here. A new kind of action is in one of the two lists, or the test below fails.
-const NOT_HERE: [(&str, &str); 32] = [
+const NOT_HERE: [(&str, &str); 34] = [
     ("evm_account_create", "create the account at /evm/create"),
     ("evm_account_step", "advance the account at /evm/step"),
     ("land_note", "send the invoice to a node of the network"),
@@ -206,6 +206,8 @@ const NOT_HERE: [(&str, &str); 32] = [
     ("market", "what a market takes goes to /market"),
     ("bounty_improve", "an improvement goes to /improve"),
     ("agile_create", "an account with a verifier goes to /improve"),
+    ("pay_word_open", "open a streaming tab at /payword-open"),
+    ("pay_word_settle", "close a streaming tab at /payword-settle"),
     ("settle_child", "a child's batch goes to /improve"),
     ("settle_below", "the batch of a ledger below goes to /improve"),
     ("door", "a claim, a vote and an enrolment go to /credentials"),
@@ -325,7 +327,7 @@ pub fn takes(path: &str) -> bool {
     if crate::net::blind_names::limit(path).is_some() { return true; }
     if crate::net::note_sync::public(path, true) { return true; }
     if is_v2_ask(path) { return true; }
-    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
+    crate::faucet::asked_for(path).is_some() || matches!(path, "/submit" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/faucet" | "/faucet/stake" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/markets/quote" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/quote" | "/solana" | "/names/v2/submit" | "/credentials/enroll" | "/credentials/claim" | "/credentials/vote")
 }
 
 /// Whom a member's message goes to, of the sequencer and the node that serves wallets.
@@ -405,7 +407,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
         (k.kind == "change_key" || k.then.is_none()) && if let Some(t) = &k.then { all(t, good) } else { good(k) }
     }
     match path {
-        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
+        "/faucet" | "/faucet/stake" | "/swap" | "/swap/keeper" | "/flow-settle" | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE => Ok(()),
         "/credentials/enroll" | "/credentials/claim" | "/credentials/vote" => Ok(()),
         // Signed records only. No seat RPC or network setup through the browser's directory route.
         "/names/v2/submit" => {
@@ -464,7 +466,7 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
 /// action tells everybody (a quote's side and amount, an order's opening for a keeper), nor what the issuer or the faucet of one node does.
 pub fn elsewhere(path: &str, body: &[u8]) -> bool {
     match path {
-        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
+        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/praod/prepare" | "/market" | "/programs/deploy" | "/programs/call" | "/evm/create" | "/evm/step" | PORT | PROVE | "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/flow-settle" => true,
         "/swap" => !opened(body),
         _ => false,
     }
@@ -519,7 +521,7 @@ pub fn runs_once(path: &str, body: &[u8]) -> bool {
         "/submit" => serde_json::from_slice(body).is_ok_and(|a| once(&a)),
         "/swap" => !opened(body),
         // They spend a note or an escrow, or move nothing.
-        "/renew" | "/consolidate" | "/exit" | "/flow-settle" | "/improve/check" | "/verifier/check" | "/praod/prepare" => true,
+        "/renew" | "/payword-open" | "/payword-settle" | "/consolidate" | "/exit" | "/flow-settle" | "/improve/check" | "/verifier/check" | "/praod/prepare" => true,
         // Its proof is for one count of the account, and a proof that is asked for twice is made twice and moves nothing.
         PORT | PROVE => true,
         _ => false,
@@ -1180,7 +1182,7 @@ follower = "http://127.0.0.1:18994"
             assert!(!looks(p) && acts(p, b"{}").is_err(), "{p}");
         }
         // What the rules name has a way through, and what they do not has none.
-        for p in ["/submit", "/swap", "/swap/keeper", "/flow-settle", "/renew", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana"] {
+        for p in ["/submit", "/swap", "/swap/keeper", "/flow-settle", "/renew", "/payword-open", "/payword-settle", "/exit", "/faucet", "/improve", "/improve/check", "/quote", "/solana"] {
             assert!(takes(p), "{p}");
         }
         for p in ["/rpc", "/peer", "/v1/prover/submit", "/improve/", "/watchtower/preconf", "/pool/buckets"] {

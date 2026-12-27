@@ -25,6 +25,7 @@ use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried, is_token};
 use std::borrow::Cow;
 use std::cell::RefCell;
+pub mod private_notes;
 pub mod custody;
 pub mod port;
 pub mod proven_contract;
@@ -83,7 +84,7 @@ use panzk_zkvm::solana_squared::reverse_order::{self, ReverseLeg};
 use panzk_zkvm::solana_squared::operator::signed_by;
 use panzk_zkvm::solana_squared::global_nullifiers::Bucket;
 use panzk_zkvm::solana_squared::self_upgrade;
-use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, Shielded, ShieldedKey, Spend};
+use panzk_zkvm::solana_squared::shielded_amm::{self as amm, Consolidation, FlowBatch, FlowPaid, FlowSelfSettle, FlowSpend, Hash, OpenedFlow, Opening, PayWordSettlement, Shielded, ShieldedKey, Spend, payword_binding};
 use panzk_zkvm::solana_squared::shielded_note::{FlowOrderCrowd, consolidate_binding, exit_binding, flow_order_binding_of, flow_order_digest, flow_self_settle_binding, renew_binding};
 use panzk_zkvm::solana_squared::slot_encrypt::{SealedPayload, SingleUseTicketEnvelope, TicketSlab};
 use panzk_zkvm::solana_squared::step::child::Code;
@@ -155,6 +156,7 @@ pub const CLAIMLESS: &str = "no proof can discharge this action's claims";
 const NET_SALT: u64 = u64::from_le_bytes(*b"ssq-net\0");
 const EXIT_SALT: u64 = u64::from_le_bytes(*b"ssq-exit");
 const PROVED_SALT: u64 = u64::from_le_bytes(*b"ssq-prov");
+const PAYWORD_SALT: u64 = u64::from_le_bytes(*b"ssq-payw");
 const RENEW_SALT: u64 = u64::from_le_bytes(*b"ssq-renw");
 const CONSOLIDATE_SALT: u64 = u64::from_le_bytes(*b"ssq-cons");
 /// Of the payment of a flow curve's orders.
@@ -2717,6 +2719,7 @@ struct Beside {
     paid: Option<[u8; 64]>,
     spend: Option<Box<Spend>>,
     merge: Option<Box<Consolidation>>,
+    payword: Option<Box<PayWordSettlement>>,
 }
 
 impl Beside {
@@ -2724,8 +2727,11 @@ impl Beside {
     fn read(action: &MempoolAction) -> Result<Self, String> {
         let mut b = Self::default();
         match action {
-            MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } => {
+            MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } | MempoolAction::PayWordOpen { spend_wire_hex: x, .. } => {
                 b.spend = Some(Box::new(Spend::from_bytes(&unhex("a spend", x)?).ok_or("not a spend")?));
+            }
+            MempoolAction::PayWordSettle { settlement_wire_hex: x, .. } => {
+                b.payword = Some(Box::new(PayWordSettlement::from_bytes(&unhex("a PayWord settlement", x)?).ok_or("not a PayWord settlement")?));
             }
             MempoolAction::ShieldedConsolidate { consolidation_wire_hex: x, .. } => {
                 b.merge = Some(Box::new(Consolidation::from_bytes(&unhex("a consolidation", x)?).ok_or("not a consolidation")?));
@@ -2948,7 +2954,7 @@ pub fn intent_of(a: &MempoolAction) -> Option<Hash> {
 
 /// The nullifiers of a spend of shielded notes.
 pub fn spends(a: &MempoolAction) -> Option<[Hash; 2]> {
-    let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. }
+    let (MempoolAction::FlowCurveOrder { spend_wire_hex: x, .. } | MempoolAction::ShieldedExit { spend_wire_hex: x, .. } | MempoolAction::ShieldedTokensOut { spend_wire_hex: x, .. } | MempoolAction::ShieldedRenew { spend_wire_hex: x, .. } | MempoolAction::PayWordOpen { spend_wire_hex: x, .. }
     | MempoolAction::ReverseOrderFund { pays: markets::NotePays { spend_wire_hex: x, .. }, .. }) = a
     else {
         return None;
@@ -2974,6 +2980,13 @@ pub fn spent_nullifiers(a: &MempoolAction) -> Vec<Hash> {
             }
         }
         return out;
+    }
+    if let MempoolAction::PayWordSettle { settlement_wire_hex, .. } = a
+        && let Some(hex_slice) = settlement_wire_hex.get(64..128)
+        && let Ok(nf) = decode_hex_exact::<32>("a nullifier", hex_slice)
+        && nf != [0u8; 32]
+    {
+        return vec![nf];
     }
     if let MempoolAction::ShieldedConsolidate { consolidation_wire_hex, .. } = a {
         let mut out = Vec::new();
@@ -3847,6 +3860,73 @@ impl Work {
                 self.spent(&p.shielded, nfs);
                 self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
                 Ok(json!({ "commitment": hex::encode(out_cm) }))
+            }
+            MempoolAction::PayWordOpen { channel_record, change_record, .. } => {
+                let p = env.pool.as_ref().ok_or("no shielded account")?;
+                let spend = *beside.spend.ok_or("not a spend")?;
+                let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
+                if let Some(r) = channel_record {
+                    recorded(Some(r), &spend.made[0])?;
+                }
+                if let Some(r) = change_record {
+                    recorded(Some(r), &spend.made[1])?;
+                }
+                fresh(env, self, notes, &spend, 0, &renew_binding(&notes.scope()))?;
+                let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, RENEW_SALT, 0, 0];
+                let (made, nfs) = (spend.made, spend.nullifiers);
+                let m = notes.renewed(spend, salt, self.slot())?;
+                let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
+                let recs = channel_record.iter().chain(change_record).cloned().collect();
+                let leaf_start = self.state.leaves.len() + self.history.added.leaves.len();
+                self.notes_made(m.after, made, recs);
+                self.spent(&p.shielded, nfs);
+                self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({
+                    "channelCommitment": hex::encode(made[0]),
+                    "changeCommitment": hex::encode(made[1]),
+                    "channelLeafIndex": dec(leaf_start as u64),
+                }))
+            }
+            MempoolAction::PayWordSettle { payee_record, refund_record, .. } => {
+                let p = env.pool.as_ref().ok_or("no shielded account")?;
+                let settlement = *beside.payword.ok_or("not a PayWord settlement")?;
+                let notes = self.state.notes.as_deref().ok_or("no shielded account")?;
+                for (cm, r) in [(&settlement.payee_proceeds_cm, payee_record), (&settlement.payer_refund_cm, refund_record)] {
+                    if *cm != [0; 32] {
+                        recorded(r.as_ref(), cm)?;
+                    } else if r.is_some() {
+                        return Err("unexpected record for an empty PayWord output".into());
+                    }
+                }
+                if self.is_spent(&settlement.nullifier) {
+                    return Err("a channel already settled or refunded".into());
+                }
+                if !notes.anchors().contains(&settlement.anchor) {
+                    return Err("a PayWord settlement under a root the account does not keep".into());
+                }
+                let slot = self.slot();
+                let scope = notes.scope();
+                let binding = payword_binding(&scope);
+                let on_l1 = p.shielded.on_l1();
+                env.checked(|| settlement.check_at(&scope, &binding, slot, env.profile(), on_l1))?;
+                let salt = [vk_account(self.batch.ledger(), &p.notes)?.nonce, PAYWORD_SALT, 0, 0];
+                let nf = settlement.nullifier;
+                let payee_cm = settlement.payee_proceeds_cm;
+                let refund_cm = settlement.payer_refund_cm;
+                let mode = settlement.settle_mode;
+                let made = settlement.output_commitments();
+                let m = notes.payword_settled(settlement, salt, slot)?;
+                let legs = vec![leg(p.notes, m.after.commitment(), 0, (p.shielded.asset, 0), Auth::Claimed)];
+                let recs = payee_record.iter().chain(refund_record).cloned().collect();
+                self.notes_made(m.after, made, recs);
+                self.spent(&p.shielded, [nf]);
+                self.run(&Transaction { salt, legs, ..Transaction::default() }, vec![Proof::Shielded(Box::new(m.leg))])?;
+                Ok(json!({
+                    "nullifier": hex::encode(nf),
+                    "payeeCommitment": hex::encode(payee_cm),
+                    "refundCommitment": hex::encode(refund_cm),
+                    "settleMode": dec(mode),
+                }))
             }
             MempoolAction::BridgeMint { mint_hex, decimals } => {
                 let mint = key_of(&decode_hex_exact("mint_hex", mint_hex)?);
@@ -5119,6 +5199,8 @@ fn records_of(a: &MempoolAction) -> Vec<&ShieldedRecordWire> {
         MempoolAction::Shield { records, .. } => records.iter().collect(),
         MempoolAction::LandNote { record, .. } | MempoolAction::ReverseOrderSettle { record, .. } => record.iter().collect(),
         MempoolAction::ReverseOrderFund { pays, .. } => pays.change.iter().collect(),
+        MempoolAction::PayWordOpen { channel_record, change_record, .. } => channel_record.iter().chain(change_record).collect(),
+        MempoolAction::PayWordSettle { payee_record, refund_record, .. } => payee_record.iter().chain(refund_record).collect(),
         MempoolAction::ShieldedRenew { kept, rest, .. } => vec![kept, rest],
         MempoolAction::ShieldedConsolidate { kept, .. } => vec![kept],
         MempoolAction::Market { act: MarketAct::Basket { note: Some(n), .. } } => n.change.iter().collect(),

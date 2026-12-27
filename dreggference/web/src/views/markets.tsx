@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The hall where orders on bundles of goods meet at one price a good, the pool with concentrated liquidity, and the order books.
 import { For, type JSX, Match, Show, Switch, createMemo, createResource, createSignal, onCleanup } from "solid-js";
-import { type Chain, checker } from "../chain";
+import type { Chain } from "../chain";
+import { inWorker, type Prove } from "../../wallet-ext/src/prover";
 import { TOKEN, base58, count, decimal, dial, ms, said, short, sol, some, token, units } from "../format";
 import { recordQuoteMs } from "../lens";
 import { matchingHallOrders, priceOf, quoteClmmSwapLocal, quoteCombinatorialHallLocal, quoteOrderbookLocal, rootOf } from "../quoting";
@@ -155,6 +156,9 @@ export function Markets(p: {
 // --- The hall ---
 
 function HallView(p: { chain: Chain; session: Session; of: All; closed: boolean; ready: boolean; at: string }) {
+  // One on-demand public certificate reader shared by all outcomes on this page.
+  const reader = inWorker(() => new Worker(new URL("../prover.worker.ts", import.meta.url), { type: "module" }));
+  onCleanup(() => { void reader.close(); });
   const hall = () => p.of.hall, goods = () => hall().market.goods, level = () => BigInt(hall().market.level);
   const initial = `0-${goods().length - 1}`;
   const [sell, setSell] = createSignal(false), [what, setWhat] = createSignal(initial), [lots, setLots] = createSignal("2"), [limit, setLimit] = createSignal("0.075");
@@ -328,7 +332,7 @@ function HallView(p: { chain: Chain; session: Session; of: All; closed: boolean;
     </div>
     <Panel title="Clearing results" class="full">
       <Show when={hall().resolved.length} fallback={<p class="empty">No batch of the hall has been cleared yet.</p>}>
-        <For each={hall().resolved}>{(r, i) => <Outcome hall={hall()} of={r} open={p.at ? p.at === "batch/" + r.batch || p.at === r.batch : i() === 0} me={p.session.me()?.publicKey} />}</For>
+        <For each={hall().resolved}>{(r, i) => <Outcome reader={reader} hall={hall()} of={r} open={p.at ? p.at === "batch/" + r.batch || p.at === r.batch : i() === 0} me={p.session.me()?.publicKey} />}</For>
       </Show>
     </Panel>
   </div>;
@@ -350,9 +354,9 @@ function Orders(p: { hall: Hall; of: (HallOrder & { house: boolean; owner?: stri
 }
 
 /** A cleared batch, and what this browser finds when it checks it. */
-function Outcome(p: { hall: Hall; of: HallResult; open: boolean; me?: string | undefined }) {
+function Outcome(p: { reader: Prove; hall: Hall; of: HallResult; open: boolean; me?: string | undefined }) {
   const goods = () => p.hall.market.goods;
-  const [check] = createResource(() => p.of.seq, async () => { try { const c = await checker(), at = performance.now(); return { ...checkResult(c, goods().length, p.of), took: performance.now() - at }; } catch (e) { return { error: (e as Error).message }; } });
+  const [check] = createResource(() => p.of.seq, async () => { try { const at = performance.now(); return { ...await checkResult(p.reader, goods().length, p.of), took: performance.now() - at }; } catch (e) { return { error: (e as Error).message }; } });
   // Goods of a sold bundle that nobody wanted: their price is zero, and the seller has them back.
   const returned = (o: HallResult["orders"][number]) => { const l = o.back.flatMap((n, i) => n === "0" ? [] : [`${n} ${goods()[o.basket[0] + i]?.name}`]); return l.length ? `, and has back ${l.join(" and ")}` : ""; };
   const got = (o: HallResult["orders"][number]) => o.sell ? BigInt(o.lots) - BigInt(o.fill) : BigInt(o.fill);

@@ -88,6 +88,12 @@ fn proof_key(digest: [u8; 32]) -> Result<(&'static [u8], [u8; 32]), String> {
     if let Some(key) = l1_circuit_keys().into_iter().find(|k| k.1 == digest) {
         return Ok(key);
     }
+    if digest == dsig_solana_wire::claim_run::shielded::PAYWORD_KEY_SBF {
+        let key = panzk_zkvm::solana_squared::shielded_payword::l1_payword_key();
+        if key.1 == digest {
+            return Ok(key);
+        }
+    }
     if digest == dsig_solana_wire::claim_run::shielded::SELF_KEY_SBF {
         let key = panzk_zkvm::solana_squared::flow_settle::l1_self_key();
         if key.1 == digest {

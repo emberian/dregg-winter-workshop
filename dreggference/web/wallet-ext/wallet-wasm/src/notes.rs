@@ -264,6 +264,10 @@ impl NoteKeys {
         held::MoveJob { sk: *self.spend, ..job }
     }
 
+    pub(crate) fn sk_spend(&self) -> &[u8; 32] {
+        &self.spend
+    }
+
     pub fn nullifier(&self, commitment: &[u8; 32], at: u64, scope: &[u8; 32]) -> [u8; 32] {
         pool5_nullifier(&self.spend, commitment, at, scope)
     }

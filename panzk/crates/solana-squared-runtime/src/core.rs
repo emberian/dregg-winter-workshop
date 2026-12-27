@@ -2149,6 +2149,7 @@ impl Common {
                 .collect();
             json!({
                 "proofMode": ProofMode::pool(&self.env), "l1Proved": self.env.proved,
+                "payWord": self.env.proved && k.on_l1() && !k.is_masp(),
                 "account": hex::encode(p.notes_address), "asset": dec(k.asset), "pool": hex::encode(k.pool), "slack": k.slack.map(dec), "floor": dec(k.floor),
                 "epochSlots": dec(k.epoch_slots), "profile": self.manifest.profile.to_ascii_lowercase(),
                 "exit": k.out.map(|o| json!({ "verifier": hex::encode(o.verifier), "key": hex::encode(o.key), "tier": dec(o.tier.into()), "legs": o.legs })),
@@ -3291,7 +3292,7 @@ pub fn has_roots(profile: BinZkProfile) -> bool {
     profile == BinZkProfile::Everyday80
 }
 
-fn sem_vm_dir() -> Result<std::path::PathBuf, String> {
+pub(crate) fn sem_vm_dir() -> Result<std::path::PathBuf, String> {
     Ok(rooms_dir().parent().ok_or("no directory of the programs")?.to_path_buf())
 }
 

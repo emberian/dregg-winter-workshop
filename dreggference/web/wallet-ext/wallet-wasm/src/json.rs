@@ -418,8 +418,21 @@ pub fn context(name: &str, error: String) -> String {
     format!("{name}: {error}")
 }
 
+#[inline(never)]
 pub fn field<T: Json>(o: &[(String, Value)], name: &str) -> Read<T> {
     T::read(lookup(o, name)).map_err(|e| context(&camel(name), e))
+}
+
+// Share the conversion, comparison and drop code across wallet requests.
+// A separate expansion for each variant costs several KB in the Wasm module.
+#[inline(never)]
+pub fn matches_variant(input: &str, name: &str) -> bool {
+    input == camel(name)
+}
+
+#[inline(never)]
+pub fn entry<T: Json>(name: &str, value: &T) -> (String, Value) {
+    (camel(name), value.write())
 }
 
 /// A choice's name, and what comes with it.
@@ -453,7 +466,7 @@ macro_rules! record {
             }
 
             fn write(&self) -> $crate::json::Value {
-                $crate::json::Value::Record(vec![$(($crate::json::camel(stringify!($f)), $crate::json::Json::write(&self.$f))),*])
+                $crate::json::Value::Record(vec![$($crate::json::entry(stringify!($f), &self.$f)),*])
             }
         }
     };
@@ -478,7 +491,7 @@ macro_rules! choice {
         impl $name {
             pub fn read(v: &$crate::json::Value) -> $crate::json::Read<Self> {
                 let (name, x) = $crate::json::chosen(v, &[$(stringify!($v)),*], $word)?;
-                $(if name == $crate::json::camel(stringify!($v)) {
+                $(if $crate::json::matches_variant(name, stringify!($v)) {
                     return $crate::choice!(@make ($word) $v x $({ $($f: $t),* })? $(($i))?).map_err(|e: String| $crate::json::context(name, e));
                 })*
                 Err(format!("no such choice: {name}"))

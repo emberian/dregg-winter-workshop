@@ -165,7 +165,7 @@ fn desks(a: &MempoolAction) -> bool {
             | MempoolAction::ShieldedExit { .. }
             | MempoolAction::BridgeMint { .. }
             | MempoolAction::ShieldedTokensOut { .. }
-            | MempoolAction::ShieldedRenew { .. }
+            | MempoolAction::ShieldedRenew { .. } | MempoolAction::PayWordOpen { .. } | MempoolAction::PayWordSettle { .. }
             | MempoolAction::ShieldedConsolidate { .. }
             | MempoolAction::Market { .. }
             | MempoolAction::Door { .. }

@@ -1734,6 +1734,23 @@ pub enum MempoolAction {
         consolidation_wire_hex: String,
         kept: ShieldedRecordWire,
     },
+    /// Open a `DRGPAYW/v1` shielded PayWord streaming channel note (`made[0]`) + change (`made[1]`) via `Pool5Spend`.
+    PayWordOpen {
+        spend_wire_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_record: Option<ShieldedRecordWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_record: Option<ShieldedRecordWire>,
+    },
+    /// Settle (`settle_mode = 0`, merchant ticks) or unilaterally refund after expiry (`settle_mode = 1`, `slot >= expiry_slot`)
+    /// a `DRGPAYW/v1` shielded PayWord channel note (`PanZk.Pool.Pool5PayWord`).
+    PayWordSettle {
+        settlement_wire_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payee_record: Option<ShieldedRecordWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refund_record: Option<ShieldedRecordWire>,
+    },
     /// Settle a batch of a child of this ledger ([`crate::child`]), by a message here that sends accounts down to it or takes them up.
     SettleChild {
         child: u32,

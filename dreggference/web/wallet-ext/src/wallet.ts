@@ -258,7 +258,7 @@ type SignedFor = Record<string, Record<string, string>>;
 /** One page of a site at a time: they share what is stored, and each of them could sign for the same nonce. */
 const alone = <T>(f: () => Promise<T>): Promise<T> => globalThis.navigator?.locks ? navigator.locks.request("solana2-one-time-keys", f) as Promise<T> : f();
 
-const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", shieldedPay: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
+const METHOD_OF: Record<string, Method> = { message: "signMessage", transaction: "signTransaction", custody: "signTransaction", submitFlowOrder: "spendNotes", flowReceipt: "spendNotes", settleFlowOrder: "spendNotes", shieldedExit: "spendNotes", shieldedRenew: "spendNotes", payWordOpen: "spendNotes", payWordTick: "spendNotes", payWordSettle: "spendNotes", shieldedPay: "spendNotes", shieldedConsolidate: "spendNotes", present: "credentials", shieldedBasket: "spendNotes",
   claimsSplit: "spendNotes", claimsMerge: "spendNotes", claimsRedeem: "spendNotes", claimsPay: "spendNotes", claimsOrder: "spendNotes", claimsTake: "spendNotes" };
 const random = () => crypto.getRandomValues(new Uint8Array(32));
 const OWN = "This wallet";
@@ -847,6 +847,11 @@ export class Wallet {
         notes: b.notes_hex, base: state.flowPendingBase, entries: state.pendingFlowSettles };
       request = { ...request, settleFlowOrder: { ...order, pending } };
     }
+    const openingTab = request.payWordOpen as { expirySlot: string } | undefined;
+    const issue = request.payWordTick as { expirySlot: string; currentSlot: string } | undefined;
+    const settle = request.payWordSettle as { currentSlot: string } | undefined;
+    if (issue || settle) (issue ?? settle)!.currentSlot = await this.#slot();
+    if (openingTab && BigInt(openingTab.expirySlot) <= BigInt(await this.#slot())) throw new Error("Choose a future expiry slot.");
     const update = request.update as Record<string, unknown> | undefined;
     if (update) {
       await this.#knows(update);
@@ -869,7 +874,7 @@ export class Wallet {
     }
     const review = this.core.call<Review>({ review: { request, pins } });
     // A proof authorizes a spend of a note, the taking of a name and the move of a piece, and shows what is shown of a credential. It is made here and now, while the user looks on.
-    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || METHOD_OF[kind] === "spendNotes" || kind === "name" || kind === "piece" || kind === "frozenExit";
+    const kind = Object.keys(request)[0] ?? "", presents = kind === "present", proves = presents || (METHOD_OF[kind] === "spendNotes" && kind !== "payWordTick") || kind === "name" || kind === "piece" || kind === "frozenExit";
     if ((kind === "transaction" || kind === "custody") && review.refused === null) await this.#onPinned(review, chain, origin === OWN || this.own);
     let done!: () => void;
     const work = new Promise<void>(r => { done = r; });
@@ -883,6 +888,7 @@ export class Wallet {
       const network = what?.shield || what?.shieldReturn ? await this.network() : undefined;
       const detection = network?.syncMirrors && network.vault === pins.vault ? await this.#plan(network) : undefined;
       const authorize = () => this.core.call<Record<string, unknown>>({ authorize: { request, pins, shown, random: random() } });
+      if ((openingTab || issue) && BigInt(await this.#slot()) >= BigInt((openingTab ?? issue)!.expirySlot)) throw new Error("This tab has expired.");
       if (update && BigInt(await this.#slot()) > BigInt(String(update.until))) throw new Error("This fee approval has expired. Review the payment again.");
       if (kind === "sealedBasket") {
         const order = request.sealedBasket as { lane: string; anchor: string; pair: number };
@@ -1005,6 +1011,7 @@ export class Wallet {
         return { ...signed, v2: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown> };
       }
       proved = await this.prove(job);
+      if (kind === "payWordSettle") return { ...signed, settlement: hex(proved) };
       if (kind === "frozenExit") {
         return { ...signed, provedNotes: JSON.parse(new TextDecoder().decode(proved)) as Record<string, unknown>[] };
       }

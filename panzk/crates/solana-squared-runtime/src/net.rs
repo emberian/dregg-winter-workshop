@@ -1050,6 +1050,26 @@ struct RenewRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PayWordOpenRequest {
+    spend: String,
+    #[serde(default)]
+    channel_record: Option<WalletRecord>,
+    #[serde(default)]
+    change_record: Option<WalletRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PayWordSettleRequest {
+    settlement: String,
+    #[serde(default)]
+    payee_record: Option<WalletRecord>,
+    #[serde(default)]
+    refund_record: Option<WalletRecord>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConsolidateRequest {
     consolidation: String,
@@ -1130,6 +1150,22 @@ fn flow_self_settle_action(r: FlowSelfSettleRequest) -> MempoolAction {
         money_record: r.money_record.into(),
         goods_record: r.goods_record.into(),
         proof_hex: r.proof,
+    }
+}
+
+fn payword_open_action(r: PayWordOpenRequest) -> MempoolAction {
+    MempoolAction::PayWordOpen {
+        spend_wire_hex: r.spend,
+        channel_record: r.channel_record.map(Into::into),
+        change_record: r.change_record.map(Into::into),
+    }
+}
+
+fn payword_settle_action(r: PayWordSettleRequest) -> MempoolAction {
+    MempoolAction::PayWordSettle {
+        settlement_wire_hex: r.settlement,
+        payee_record: r.payee_record.map(Into::into),
+        refund_record: r.refund_record.map(Into::into),
     }
 }
 
@@ -2154,6 +2190,8 @@ impl Server {
             "/swap" => self.act(path, body, |b| parse(b).map(swap_action)).await,
             "/flow-settle" | "/swap/settle" => self.act(path, body, |b| parse(b).map(flow_self_settle_action)).await,
             "/exit" => self.act(path, body, |b| parse(b).map(exit_action)).await,
+            "/payword-open" => self.act(path, body, |b| parse(b).map(payword_open_action)).await,
+            "/payword-settle" => self.act(path, body, |b| parse(b).map(payword_settle_action)).await,
             "/renew" => self.act(path, body, |b| parse(b).map(renew_action)).await,
             "/consolidate" => self.act(path, body, |b| parse(b).map(consolidate_action)).await,
             "/praod/prepare" => {

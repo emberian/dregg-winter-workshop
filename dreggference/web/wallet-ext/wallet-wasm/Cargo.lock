@@ -1528,6 +1528,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
  "getrandom 0.4.4",
+ "keccak 0.1.6",
  "libm",
  "ml-dsa",
  "panzk-passkey",

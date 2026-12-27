@@ -4,6 +4,7 @@
 // shieldReturn approved-note verification, keeper-required flow swaps, and colliding one-time key reuse.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { envelope, readTick } from "../src/payword.ts";
 import { Ledger } from "../src/ledger.ts";
 import { Names } from "../src/names.ts";
 import { Wallet } from "../src/wallet.ts";
@@ -101,6 +102,9 @@ function harness(t, opts = {}) {
         exits: [],
         data_hex: tape(net.batches[seq] ?? []),
       });
+    }
+    if (opts.desk && init?.body && pathname.startsWith("/payword-")) {
+      return say(await opts.desk(pathname, JSON.parse(init.body)));
     }
     if (pathname === "/submit") {
       const a = JSON.parse(init.body);
@@ -358,4 +362,53 @@ test("a wallet refuses to release a second signature when a one-time key nonce c
   // Stored record remains pinned to the original digest.
   const signed = kept.get("signed");
   assert.equal(signed[h(32, "aa") + "/" + h(32, "34")]["3"], "digest_a");
+});
+
+test("a streamed payment posts two proofs, never the private tick or refund witness", async t => {
+  const of = { account: ANA, asset: "7", leaves: [], spent: [], records: [], payWord: true };
+  const cm = h(32, "aa"), nf = h(32, "bb"), paid = h(32, "cd"), tabNF = h(32, "ab");
+  const frame = Buffer.from("DTIK0001").toString("hex") + h(100);
+  const calls = [];
+  const { ledger } = harness(t, {
+    state: { l1Proved: true, of },
+    approveOverride(r) {
+      if (r.payWordOpen) return {
+        channelCommitment: cm, nullifier: nf, spend: "01", change: { commitment: "02" },
+        payRoot: h(32), chanSecret: h(32, "88"), saltIn: h(24), payerRefundOwner: h(32, "66"),
+        refundAddress: h(1584), refundCoins: h(32, "33"),
+      };
+      if (r.payWordTick) {
+        assert.equal(r.payWordTick.leafIndex, "0");
+        assert.equal(r.payWordTick.k, "1");
+        return { frame };
+      }
+      assert.equal(r.payWordSettle.authNonce, "32");
+      assert.equal(r.payWordSettle.frame, frame);
+      return { settlement: "03", payeeRecord: { commitment: paid }, nullifier: tabNF, payeeCommitment: paid };
+    },
+    async desk(path, body) {
+      calls.push([path, body]);
+      if (path === "/payword-open") {
+        assert.equal((await ledger.tabs())[0].commitment, cm);
+        of.leaves.push(cm);
+        of.spent.push(nf);
+        return { channelLeafIndex: "100" }; // the client must find the actual commitment
+      }
+      of.leaves.push(paid);
+      of.spent.push(tabNF);
+      return {};
+    },
+  });
+  await ledger.openTab(`DRGPAYW/v1/request/${ME}/32`, 50n, 2n, 80n);
+  await ledger.advanceTab(cm);
+  assert.equal(calls.length, 1);
+  const token = envelope((await ledger.tabs())[0]);
+  assert.equal("refundNonce" in readTick(token), false);
+  assert.throws(() => readTick(token.replace(frame, frame.slice(2))));
+  await assert.rejects(ledger.closeTab({ token: token.replace(ANA, h(32, "f2")) }), /another network/);
+  await ledger.closeTab({ token });
+  assert.deepEqual(calls, [
+    ["/payword-open", { spend: "01", changeRecord: { commitment: "02" } }],
+    ["/payword-settle", { settlement: "03", payeeRecord: { commitment: paid } }],
+  ]);
 });
