@@ -66,7 +66,7 @@ def admitted (i : Nat) (base : SlabCircuit) : Bool :=
 private abbrev Wire := W .u64
 
 /-- The same shifts as the SLBC decoder, including masked rotates. -/
-private def linear (w : Nat → Wire) (l : SlabLin) : SemM Wire := do
+def linear (w : Nat → Wire) (l : SlabLin) : SemM Wire := do
   let mut a ← constW l.constWord
   for (i, op) in l.terms do
     let v ← if op == .id then pure (w i) else
