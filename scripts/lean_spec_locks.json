@@ -616,6 +616,22 @@
       "file": "dreggference/lean/Dreggference/Evm/SegFrame.lean",
       "why": "trust [PROOF-EXTRACTION]: A receiver relying only on a table proof needs the checked records and range calls for this frame. With the data, MemTable.check_sound derives validity from balance and order and replays the hashes on the same reads."
     },
+    "PanZk.Zkvm.SolanaSquared.Closing.Joined": {
+      "file": "panzk/lean/PanZk/Zkvm/SolanaSquaredClosingSound.lean",
+      "why": "trust [RECURSION-EXTRACTION]: For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1\u201364 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. A raw execution proof alone cannot supply this premise."
+    },
+    "SolanaLift.SolanaSquared.CustodySbpf.Joined": {
+      "file": "solana-lift/lean/SolanaLift/SolanaSquaredCustodySbpf.lean",
+      "why": "trust [RECURSION-EXTRACTION]: The execution descriptors at slots 6 and 7 open to ordered evidence discharges at this closing heap. The tree-level Closing.Joined premise supplies this condition."
+    },
+    "SolanaLift.SolanaSquared.Whole.CustodyExtraction.Plain.Layout.ProofExtraction": {
+      "file": "solana-lift/lean/SolanaLift/Whole/CustodyEvidence.lean",
+      "why": "trust [PROOF-EXTRACTION]: For accepted streams, every listed candidate matching the exports passes product and Keccak replay. Each scheduled clear program has a strategy that accepts above its soundness bound on that table. extraction_of_complete suffices given success on all tapes. A single accepting transcript supplies neither fact."
+    },
+    "SolanaLift.SolanaSquared.Whole.FirstWord.Near": {
+      "file": "solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalRecordedLedger.lean",
+      "why": "trust [PROOF-EXTRACTION]: The first committed oracle differs from the encoding of the table with the circuit\u2019s fixed columns in at most 2^(n \u2212 k\u2080) rows, where k\u2080 is the first fold width. Exact encoding suffices. The receipt alone does not establish this distance."
+    },
     "SolanaLift.Vault.Meter.Rates": {
       "file": "solana-lift/lean/SolanaLift/Vault/MeterRun.lean",
       "why": "trust [COMPUTE-UNITS, SOLANA-RUNTIME]: a call of the runtime costs no more than a tariff (Meter.tariff for the vault's four witness instructions, Clean.Budget.prices for the custody program), and nothing is paid back; the audit counts it as concluded, by charge_rates and Clean.Budget.rates, which are about machines that charge the tariff itself"

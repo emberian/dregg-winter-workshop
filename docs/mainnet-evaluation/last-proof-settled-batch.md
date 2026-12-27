@@ -133,7 +133,8 @@ The test that made the run is [`live_multiprocess_custody_batch_settles_with_las
 
 The vault is `vault_node.so` and the verifier is `last_proof.so`. Lean writes both. The theorem that covers the whole path is
 [`settled_ledger_from_calls`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalRecordedLedger.lean).
-It starts from the verifier's recorded calls and the vault's accepted `OP_SETTLE`. Under [the premises below](#what-it-still-assumes) it gives:
+Its plain-table specialization `settled_ledger_from_calls_of_extraction` keeps the same alternatives and the same post-cursor.
+The theorem starts from the verifier's recorded calls and the vault's accepted `OP_SETTLE`. Under [the premises below](#what-it-still-assumes) it gives:
 
 * **The proof is of this settlement.** The binary proof under the receipt is one that its verifier accepts. Its statement names the custody book, begins at entry 0 and ends in `Ok`. Its root before and root after are the vault's, before and after this transaction ([`SettledRun`](../../solana-lift/lean/SolanaLift/Whole/VaultReceipt.lean)).
 * **The custody book ran.** A run of that book has exactly the 32 words of the receipt as its statement (`SettledBy`).
@@ -162,7 +163,7 @@ The counts are over coins that are drawn. The programs read their coins off a ha
 
 ## What it still assumes
 
-[What Solana² assumes](what-solana-squared-assumes.md) explains the names in capitals. This table has the premises of this theorem, each under the name that it falls under. The list itself has no line for `ListEvidence` or `Reads`, because another theorem concludes each of them from premises of the same kind.
+[What Solana² assumes](what-solana-squared-assumes.md) explains the names in capitals. This table has the premises of this theorem, each under the name that it falls under. For the two table extractions the table also gives the sufficient conditions used by the plain specialization.
 
 | Premise | It says | Name |
 |---|---|---|
@@ -175,12 +176,18 @@ The counts are over coins that are drawn. The programs read their coins off a ha
 | `RecordedOpening.runs`, `RecordedOpening.load` | The calls that left the receipt ran the emitted verifier, on the recorded input | [`SOLANA-RUNTIME`](what-solana-squared-assumes.md#solana-runtime), [`DEPLOYMENT`](what-solana-squared-assumes.md#deployment) |
 | `ReceiptAt` | The vault read the 448 bytes that the verifier wrote | [`SOLANA-RUNTIME`](what-solana-squared-assumes.md#solana-runtime) |
 | `Opening.OpeningSound` (`RecordedOpening.sound`) | WHIR over the 31-bit prime's sextic extension is sound round by round (ePrint 2024/1586, with 2026/2056, Theorem 5.12) | [`PROXIMITY-BOUNDS`](what-solana-squared-assumes.md#proximity-bounds) |
-| `binding`, `cells` (fields of `MultiEvidence`) | The table that the opening is close to is the one the statement is about, and has the circuit's fixed cells | [`PROOF-EXTRACTION`](what-solana-squared-assumes.md#proof-extraction) |
+| `binding`, `cells` (fields of `MultiEvidence`) | The table that the opening is close to is the one the statement is about, and has the circuit's fixed cells. The plain specialization constructs these cells and uses `FirstWord.Near` for binding | [`PROOF-EXTRACTION`](what-solana-squared-assumes.md#proof-extraction) |
 | `CustodyOpening.Site.ListEvidence`, or the premises of `CustodyOpening.Site.listEvidence_of_cover` | For a given list of tables: the sum-check of each is the honest one for this claim, and `CWYZ26_AffineBaseFoldSound` holds of these paths and that list, with no exception for a collision. Nothing in the tree proves that statement of CWYZ26 | [`PROXIMITY-BOUNDS`](what-solana-squared-assumes.md#proximity-bounds), [`PROOF-EXTRACTION`](what-solana-squared-assumes.md#proof-extraction) |
-| `CustodyExtraction.Reads`, or the premises of `CustodyExtraction.reads_of_runs` | Where a listed table's claims are true, it decodes to a trace that satisfies the custody book's gates, wiring, hashes and links | [`PROOF-EXTRACTION`](what-solana-squared-assumes.md#proof-extraction) |
+| `CustodyExtraction.Reads`, or the premises of `CustodyExtraction.reads_of_runs` | Where a listed table's claims are true, it decodes to a trace that satisfies the custody book's gates, wiring, hashes and links. The plain specialization uses `Layout.valid` and `Layout.ProofExtraction` | [`PROOF-EXTRACTION`](what-solana-squared-assumes.md#proof-extraction) |
 | The coins of both proofs | Challenges read off a hash are as good as drawn ones | [`FIAT-SHAMIR`](what-solana-squared-assumes.md#fiat-shamir) |
 
-**`CustodyExtraction.Reads` is the largest of them.** It is what turns an accepted binary proof into a run of the book. [`reads_of_runs`](../../solana-lift/lean/SolanaLift/Whole/CustodyEvidence.lean) splits it into four parts: the wiring checks hold of the table's bits, the decoder puts the entry's words where the layout has them, every row satisfies its gates, and the links between lanes hold. Nobody has derived those four from an accepted proof. Without it the theorem is [`settled_ledger`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean), which has one more case, `Check.Groundless`: an accepted binary proof of no run.
+### How the plain specialization gets the two tables
+
+**The last proof.** [`FirstWord.cells`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalRecordedLedger.lean) fills the ten fixed columns from `Cap.fixedEntry`. Let `N = 2^(p.n − 6)`, the dimension of a column. `FirstWord.Near` requires that at most `N` places in the first oracle disagree with the resulting codeword. For every supported multiproof plan, `Opening.Close` gives more than `2N` agreements with the oracle. At least `N` distinct evaluation points remain in common. `FirstWord.binding` recovers the coefficients there and then all the cells, including trailing zeros. The recorded calls alone give no distance bound.
+
+**The binary proof.** [`CustodyExtraction.Plain.Layout.reads`](../../solana-lift/lean/SolanaLift/Whole/CustodyEvidence.lean) packs the tiled Boolean table and proves that the same bits answer the closing exports. It reads the entry and lane zero at their computed offsets. `Layout.valid` checks the geometry, wiring and public pins. The layout determines which clear programs to check. The ledger and the decoded traces share one set of compression queries.
+
+The remaining `Layout.ProofExtraction` premise concerns every listed candidate matching those exports when the programs accept. Its multiplication and Keccak records must pass replay. For each wiring, AND-row and link program a strategy must accept on a fraction of challenge tapes greater than `Layout.bound / |bin192|`. The run bounds then give wiring, row satisfaction and links. Neither a single acceptance nor `ListEvidence` supplies that premise. Without extraction [`settled_ledger`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean) retains `Check.Groundless`, an accepted binary proof of no run.
 
 The rest are facts about one batch, which whoever has its data can check: that the starting ledger is well formed and under the vault's old root (`Good`, `StateIn`, `RootIn`), that its queue has the deposits in the vault's records and those records are chained as the vault says (`Clean.Inbox.Chained`, `Clean.Inbox.BoundaryRecord`), that its book is configured as the vault was (`BookCfg`), and that the circuit is the custody room (`CustodyRoom`, `CustodyOpening.Installed`).
 
@@ -190,4 +197,4 @@ The rest are facts about one batch, which whoever has its data can check: that t
 
 * **The theorems build on the programs that ran.** On 27 December 2026 Lean checked `settled_ledger_from_calls`, `settled_ledger`, `settled_batch` and `settle_once` on the sources that these programs were emitted from, with a repair of one proof that landed as `53ee1237eb`. `#print axioms` gives `propext`, `Classical.choice` and `Quot.sound` for each, and nothing else.
 * **The circuit is the custody room's.** The emitter refuses a circuit whose programs, header or public words are not those of `CustodyRoom`. What it leaves is whether the programs pin the book: all eight words of `custodyBookWords` are pinned in the recorded room, whose circuit is `36fb7e3bebbfccc8cf62f3f0ab1d1534d65af7a390299854249edba97b892819`. With one word of the book changed, the same test fails.
-* **Not checked by anybody:** the premises `binding`, `cells`, `ListEvidence` and `Reads` for this batch, and that LiteSVM is `Svm`.
+* **Still unchecked for this batch** are `binding`, `cells`, `ListEvidence` and `Reads`. The sufficient conditions `FirstWord.Near`, `Layout.valid` and `Layout.ProofExtraction` have not been verified on its data. Equivalence of LiteSVM and `Svm` also remains open.

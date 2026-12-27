@@ -99,6 +99,8 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | `Solana.QAx.KeccakRows` | Keccak-GKR at the shown committed table: keccakRows_or_gkr_bound bounds by gkrErr/\|S\| the coins on which verifyGkr accepts a table that is not KeccakRows with both boundary claims true; the opening behind those claims and Fiat-Shamir are outside; keccakRows_of_states is the table of a prover that ran the permutation |
 | `Solana.SlotReceipt.BatchReceived` | the shown Ed25519 batch proof's statement on these signatures |
 | `SolanaLift.SolanaSquared.Whole.Broke` | four located events: a hash collision, a record-address collision, unlucky coins, a taken proof of no run |
+| `SolanaLift.SolanaSquared.Whole.CustodyExtraction.Plain.Layout.ProofExtraction` | For accepted streams, every listed candidate matching the exports passes product and Keccak replay. Each scheduled clear program has a strategy that accepts above its soundness bound on that table. extraction_of_complete suffices given success on all tapes. A single accepting transcript supplies neither fact. |
+| `SolanaLift.SolanaSquared.Whole.FirstWord.Near` | The first committed oracle differs from the encoding of the table with the circuit’s fixed columns in at most 2^(n − k₀) rows, where k₀ is the first fold width. Exact encoding suffices. The receipt alone does not establish this distance. |
 | `SolanaLift.SolanaSquared.Whole.MultiEvidence.binding` | the table close to the words that were committed is the one the statement is about |
 | `SolanaLift.SolanaSquared.Whole.MultiEvidence.cells` | the fixed cells of that table are the circuit's, to which the verifier has the commitment |
 
@@ -111,12 +113,13 @@ What is proved of Solana² is proved under premises. This page has those that ar
 | Where it enters | What is taken there |
 |---|---|
 | `PanZk.Zkvm.SolanaSquared.Book.BookLeaf` | of the leaves a recursion took in (book_claim_unrefuted), that each leaf proof has a run of the step book: the extraction; bookLeaf_of_ran gives the leaf of a run in hand with the receiver's discharges and entries |
-| `PanZk.Zkvm.SolanaSquared.Closing.Joined` / `SolanaLift.SolanaSquared.CustodySbpf.Joined` | For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1–64 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. A raw execution proof alone cannot supply this premise. |
+| `PanZk.Zkvm.SolanaSquared.Closing.Joined` | For each registered execution descriptor at slot 6 or 7, every accepted verifier output opens to 1–64 ordered `Claim::Evidence` discharges satisfying `EvidenceBatch` (authorization, deployed image, fee and every account write). `ClosingBook` region 20 checks the key slot and both ends of the claim chain, and `tree_runs` / `closed_span_settles` / `tree_custody_writes` carry `Joined` across arbitrary fold and closing trees. A raw execution proof alone cannot supply this premise. |
 | `PanZk.Zkvm.SolanaSquared.Closing.Proofs` | that the proofs under a root are a tree of runs of the emitted books: getting it from the root's proof is the extraction (StraightlineTreeReduction.NodeSound); its batches are runs of the step book, and tree_runs and Runs.shown say what it states |
 | `PanZk.Zkvm.SolanaSquared.Fold.Folded` | that the proofs under a fold are a tree of runs of the emitted books (the extraction, as Closing.Proofs); BookRuns.folded gives Folded of such a tree |
 | `PanZk.Zkvm.SolanaSquared.Fold.IsRun` | of a fold's children and a span's leaves (fold_is_run, RecursiveSpan's leafSound), that each child proof has a run of the step book: the extraction; isRun_of_semantics gives it of a run in hand |
 | `PanZk.Zkvm.SolanaSquared.KernelStep` | of the leaves a recursion took in (proven_claim_unrefuted), the statement of each shown leaf proof; KernelStep.of_apply gives it of the kernel's own step and kernelStep_of_leaf of a BookLeaf of one action |
 | `PanZk.Zkvm.StraightlineTreeReduction.NodeSound` | Fiat-Shamir for a hash evaluated in a circuit |
+| `SolanaLift.SolanaSquared.CustodySbpf.Joined` | The execution descriptors at slots 6 and 7 open to ordered evidence discharges at this closing heap. The tree-level Closing.Joined premise supplies this condition. |
 
 ### FIAT-SHAMIR
 
