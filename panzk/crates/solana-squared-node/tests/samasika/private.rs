@@ -196,6 +196,12 @@ fn whoever_makes_the_next_batch_pays_what_the_faucet_signed() {
     assert!(makers.iter().any(|m| *m != 0), "only the producer with the key paid");
 }
 
+/// Whoever asked hears that it was paid, or, of a node that went past the batch, that it may have been. That it was, and once, [`each_paid_once`] sees in the end.
+fn is_answered(s: &mut Sim, id: u64) {
+    let told = s.told(id);
+    assert!(told.is_ok() || told.as_ref().is_err_and(|e| e.starts_with(solana_squared_node::core::MAY_HAVE_RUN)), "{told:?}");
+}
+
 /// Another producer's batch is locked without the payment, so the key signs it again for the one after. That reaches a producer that has not opened the batch between, and the producer with the key is gone:
 /// the other pays in its next batch, also when a block of its that had the payment came to nothing.
 #[test]
@@ -224,10 +230,9 @@ fn what_the_faucet_signs_again_is_paid_by_a_producer_that_is_a_batch_behind() {
         let letter = again(&s);
         s.letters.clear();
         let Some((seq, msg)) = letter.filter(|l| s.producer(1).head().unwrap().seq < l.0) else {
-            s.told(id).unwrap();
+            is_answered(&mut s, id);
             continue;
         };
-        behind += 1;
         s.feed(slow, NodeIn::Net { from: signer, msg });
         // Only the slow one makes blocks now, and nobody signs anything again.
         s.apart.extend([0, 2, 3, 4].map(PeerId::Producer));
@@ -237,9 +242,16 @@ fn what_the_faucet_signs_again_is_paid_by_a_producer_that_is_a_batch_behind() {
         s.keep = false;
         s.lose(|_| true);
         s.until("the batch after it", 900_000, |s| locked(s.producer(1)).len() as u64 > seq);
-        assert_eq!(faucet_paid(s.producer(1), seq), [to], "batch {seq}, after one of producer {}", s.producer(1).chain().unwrap().block(seq - 1).map_or(9, |b| who(&s, &b.producer)));
+        // One of the others may have had the next slot before it was cut off, and its block was locked: then the slow one has not made this batch.
+        let maker = who(&s, &s.producer(1).chain().unwrap().block(seq).unwrap().producer);
+        if maker == 1 {
+            behind += 1;
+            assert_eq!(faucet_paid(s.producer(1), seq), [to], "batch {seq} of the producer that was behind");
+        } else {
+            println!("batch {seq} is producer {maker}'s");
+        }
         s.apart.clear();
-        s.told(id).unwrap();
+        is_answered(&mut s, id);
         if behind == 2 {
             break;
         }
