@@ -221,31 +221,22 @@ theorem pre_step (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank 
   exact Tactics.hoare_weaken (fun _ h => h) (fun t ht => ⟨_, ht, h.next p n0 q inp T wf hi hop ca cb hg⟩)
     (fun _ h => h) (prun_sound hR _ (incs_run ctx.calldata G [])) s hs
 
-/-- **The prefix**: `bitWeights n0 (4 * p.cut)` runs the `p.cut` prefix operations from registers
-below `q` holding the inputs, and leaves every register below `n0 + p.cut` outside `q ..< n0`
-holding its `den` value. -/
-theorem prefix_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (wf : WF p n0 q)
-    (htape : Holds T 0x30000 (bs (encode p))) :
-    EvmHoare fns ctx rank hidden
-      (fun s => ∃ F, Line w F [] s ∧ Above T F ∧ ∀ r, r < q → val F (regAt r) = rep (inp r))
-      (fun s => ∃ F, Line w F [] s ∧ PreAt p n0 q inp T F p.cut) R
-      (P3NativeOrdinary.bitWeights n0 (4 * p.cut)) := by
-  obtain ⟨hpre, hroom, hcut, hsz⟩ := wf.bounds
-  rw [bitWeights_eq]
-  intro s ⟨F, hs, htF, hregs⟩
+/-- After the two pointer stores, the prefix may read the decoded inputs,
+but no register reserved for the later projection. -/
+theorem prefix_entry (wf : WF p n0 q) {F : Nat → UInt8} (htF : Above T F)
+    (hregs : ∀ r, r < q → val F (regAt r) = rep (inp r)) :
+    let F1 := upd F (0x400 % 2 ^ 256) (word (0x30000 % 2 ^ 256))
+    let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg n0 % 2 ^ 256))
+    PreAt p n0 q inp T F2 0 := by
+  dsimp only
+  obtain ⟨hpre, _, _, _⟩ := wf.bounds
   let F1 := upd F (0x400 % 2 ^ 256) (word (0x30000 % 2 ^ 256))
   let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg n0 % 2 ^ 256))
   have e4 : (0x400 : Nat) % 2 ^ 256 = 0x400 := by decide
   have e42 : (0x420 : Nat) % 2 ^ 256 = 0x420 := by decide
-  have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
-      upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
   have pre0 : PreAt p n0 q inp T F2 0 := by
-    refine ⟨htF.step fun k hk => ?_, by omega, ?_, ?_, fun r hr hc => ?_⟩
-    · show upd F1 _ _ k = F k
-      rw [up _ _ _ k (by rw [e42]; omega)]
-      show upd F _ _ k = F k
-      rw [up _ _ _ k (by rw [e4]; omega)]
+    refine ⟨htF.step (above_pointers F (0x30000 % 2 ^ 256) (P3NativeOrdinary.reg n0 % 2 ^ 256)),
+      by omega, ?_, ?_, fun r hr hc => ?_⟩
     · show val (upd F1 _ _) _ = _
       rw [e42, val_upd_apart _ _ (word_length _) (by decide)]
       show val (upd F _ _) _ = _
@@ -261,6 +252,24 @@ theorem prefix_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
       show val (upd F _ _) _ = _
       rw [e4, val_upd_apart _ _ (word_length _) (by omega), hregs r hrq, den,
         if_pos (by omega)]
+  exact pre0
+
+/-- **The prefix**: `bitWeights n0 (4 * p.cut)` runs the `p.cut` prefix operations from registers
+below `q` holding the inputs, and leaves every register below `n0 + p.cut` outside `q ..< n0`
+holding its `den` value. -/
+theorem prefix_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) (wf : WF p n0 q)
+    (htape : Holds T 0x30000 (bs (encode p))) :
+    EvmHoare fns ctx rank hidden
+      (fun s => ∃ F, Line w F [] s ∧ Above T F ∧ ∀ r, r < q → val F (regAt r) = rep (inp r))
+      (fun s => ∃ F, Line w F [] s ∧ PreAt p n0 q inp T F p.cut) R
+      (P3NativeOrdinary.bitWeights n0 (4 * p.cut)) := by
+  obtain ⟨hpre, hroom, hcut, hsz⟩ := wf.bounds
+  rw [bitWeights_eq]
+  intro s ⟨F, hs, htF, hregs⟩
+  let F1 := upd F (0x400 % 2 ^ 256) (word (0x30000 % 2 ^ 256))
+  let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg n0 % 2 ^ 256))
+  have pre0 := prefix_entry p n0 q inp T wf htF hregs
   have sI : Stable (fun s => ∃ F i, Line w F [] s ∧ PreAt p n0 q inp T F i) :=
     fun s t ⟨F, i, hs, ha⟩ k e => ⟨F, i, line_stable w F [] s t hs k e, ha⟩
   have loop : EvmHoare fns ctx rank hidden (fun s => ∃ F i, Line w F [] s ∧ PreAt p n0 q inp T F i)
@@ -292,7 +301,7 @@ theorem prefix_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
     (hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x420 _ F1 []))
       (Tactics.hoare_weaken (fun t ht => ⟨F2, 0, ht, pre0⟩) (fun _ h => h) (fun _ h => h) loop)) s hs
 
-#assert_std_axioms prefix_spec
+#assert_std_axioms prefix_entry prefix_spec
 
 end Prefix
 

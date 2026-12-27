@@ -365,6 +365,12 @@ def Above (F G : Nat → UInt8) : Prop := ∀ k, 0x30000 ≤ k → G k = F k
 theorem Above.step {T F G : Nat → UInt8} (h : Above T F) (hG : ∀ k, 0x30000 ≤ k → G k = F k) :
     Above T G := fun k hk => (hG k hk).trans (h k hk)
 
+/-- Updating the two interpreter pointers leaves the fetched tape intact. -/
+theorem above_pointers (F : Nat → UInt8) (pos dst : Nat) :
+    Above F (upd (upd F 0x400 (word pos)) 0x420 (word dst)) := by
+  intro k hk
+  rw [upd_apart _ _ _ (by rw [word_length]; omega), upd_apart _ _ _ (by rw [word_length]; omega)]
+
 /-- The `len` operations from register `m0` on are a run of `kind`, each reading registers below
 its own, and their instructions are written at `P0` of the tape bytes `T`. -/
 structure Seg (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P0 m0 len : Nat) : Prop where
@@ -820,22 +826,19 @@ structure Ready (n0 : Nat) (kind : Bool) (T F : Nat → UInt8) (P m0 len : Nat) 
   top : P + 2 + 4 * len + 64 < 2 ^ 256
   room : regAt (m0 + len) ≤ 0x30000
 
-/-- **One run**: `P3NativeOrdinary.run kind` executes the `len` instructions after its header,
-leaving registers below `m0 + len` holding their values and `pos` after the run. -/
-theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P m0 len : Nat) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Ready ops inp n0 kind T F P m0 len)
-      (fun s => ∃ F, Line w F [] s ∧ At ops inp n0 kind T F (P + 2) m0 len len) R
-      (P3NativeOrdinary.run kind) := by
-  rw [run_eq]
-  refine hoare_ex fun F => ?_
-  intro s ⟨hs, h⟩
+/-- Read the length from the fetched bytes and account for all three header stores.
+The first instruction starts past the header, with the original registers. -/
+theorem after_header {n0 : Nat} {kind : Bool} {T F : Nat → UInt8} {P m0 len : Nat}
+    (h : Ready ops inp n0 kind T F P m0 len) :
+    let F1 := upd F 0x440 (word (val F (val F 0x400) >>> 240))
+    let F2 := upd F1 0x400 (word ((val F1 0x400 + 2) % 2 ^ 256))
+    let F3 := upd F2 0x440 (word ((val F2 0x440 + val F2 0x400) % 2 ^ 256))
+    At ops inp n0 kind T F3 (P + 2) m0 len 0 := by
+  dsimp only
   have hseg := h.seg
   have top := h.top
   have room := h.room
-  have rge := regAt_ge 0
   have hL := val_hdr (rd_congr (fun k hk _ => h.tape k (by have := h.hP; omega)) |>.trans h.hdr) h.hlen
-  -- after the header
   let F1 := upd F 0x440 (word (val F (val F 0x400) >>> 240))
   let F2 := upd F1 0x400 (word ((val F1 0x400 + 2) % 2 ^ 256))
   let F3 := upd F2 0x440 (word ((val F2 0x440 + val F2 0x400) % 2 ^ 256))
@@ -871,6 +874,22 @@ theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
     · show val (upd F2 0x440 _) 0x440 = _
       rw [e2', e2, val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt (by omega)]
       omega
+  exact at0
+
+/-- **One run**: `P3NativeOrdinary.run kind` executes the `len` instructions after its header,
+leaving registers below `m0 + len` holding their values and `pos` after the run. -/
+theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) (n0 : Nat) (kind : Bool) (T : Nat → UInt8) (P m0 len : Nat) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Ready ops inp n0 kind T F P m0 len)
+      (fun s => ∃ F, Line w F [] s ∧ At ops inp n0 kind T F (P + 2) m0 len len) R
+      (P3NativeOrdinary.run kind) := by
+  rw [run_eq]
+  refine hoare_ex fun F => ?_
+  intro s ⟨hs, h⟩
+  let F1 := upd F 0x440 (word (val F (val F 0x400) >>> 240))
+  let F2 := upd F1 0x400 (word ((val F1 0x400 + 2) % 2 ^ 256))
+  let F3 := upd F2 0x440 (word ((val F2 0x440 + val F2 0x400) % 2 ^ 256))
+  have at0 := after_header ops inp h
   refine (hoare_seq (prun_sound hR _ (head_run ctx.calldata kind F []))
     (hoare_seq (prun_sound hR _ (head1_run ctx.calldata kind F1 []))
       (hoare_seq (prun_sound hR _ (head2_run ctx.calldata kind F2 [])) ?_))) s hs
@@ -880,6 +899,7 @@ theorem run_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
 
 end Loops
 
+#assert_std_axioms above_pointers after_header Mid.of_at
 #assert_std_axioms decode_hi decode_lo step_xor step_mul rest_loop wide_loop run_spec
 
 end Dreggference.Evm.P3OrdinaryRun

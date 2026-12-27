@@ -235,6 +235,31 @@ theorem step_spec (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank
 def Tab (i : Nat) (G : Nat → UInt8) : Prop :=
   ∀ e, e < 2 ^ i → val G (dst + 32 * e) = rep (tab (pts.take i) e)
 
+/-- The initial store of one is the equality table of the empty prefix. -/
+theorem table_seed :
+    Tab dst pts 0 (upd M dst (word 1)) ∧ Kept dst n M (upd M dst (word 1)) := by
+  have h1 : 1 ≤ 2 ^ n := Nat.one_le_two_pow
+  have t0 : Tab dst pts 0 (upd M dst (word 1)) := by
+    intro e he
+    obtain rfl : e = 0 := by simpa using he
+    rw [Nat.mul_zero, Nat.add_zero, val_word _ _ (by decide), List.take_zero]
+    exact P3OrdinaryFront.rep_one.symm
+  have k0 : Kept dst n M (upd M dst (word 1)) := fun k hk1 hk2 hk3 =>
+    upd_apart _ _ _ (by rw [word_length]; omega)
+  exact ⟨t0, k0⟩
+
+/-- Resetting the cursor keeps the preceding stage's entries as the unsplit half. -/
+theorem stage_entry (hd : 0xc60 ≤ dst) (bound : dst < 2 ^ 256) {i : Nat} {G : Nat → UInt8}
+    (ht : Tab dst pts i G) (hk : Kept dst n M G) :
+    In dst n pts M i (upd G 0xc00 (word dst)) 0 := by
+  have h0 : In dst n pts M i (upd G 0xc00 (word dst)) 0 := by
+    refine ⟨Nat.zero_le _, ?_, fun a ha => absurd ha (Nat.not_lt_zero _), fun a _ ha => ?_,
+      fun a ha => absurd ha (Nat.not_lt_zero _), fun k hk1 hk2 hk3 => ?_⟩
+    · rw [val_word _ _ (by omega)]; rfl
+    · rw [val_upd_apart _ _ (word_length _) (by omega), ht a ha]
+    · rw [upd_apart _ _ _ (by rw [word_length]; omega)]; exact hk k hk1 hk2 hk3
+  exact h0
+
 /-- **Stage `i`** doubles the table. -/
 theorem stage_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
     (hrank : 0 < rank) (hf : Fit src dst n pts M) {i : Nat} (hi : i < n) :
@@ -249,12 +274,7 @@ theorem stage_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = s
   refine (show EvmHoare fns ctx rank hidden (Line w G []) _ R
     (.seq (EvmDsl.mstore (EvmDsl.pushNat 0xc00) (EvmDsl.pushNat dst)) (.whileNz
       (EvmDsl.eLt (EvmDsl.eMload (EvmDsl.pushNat 0xc00)) (EvmDsl.pushNat (dst + 32 * 2 ^ i))) _)) from ?_) s hs
-  have h0 : In dst n pts M i (upd G 0xc00 (word dst)) 0 := by
-    refine ⟨Nat.zero_le _, ?_, fun a ha => absurd ha (Nat.not_lt_zero _), fun a _ ha => ?_,
-      fun a ha => absurd ha (Nat.not_lt_zero _), fun k hk1 hk2 hk3 => ?_⟩
-    · rw [val_word _ _ (by omega)]; rfl
-    · rw [val_upd_apart _ _ (word_length _) (by omega), ht a ha]
-    · rw [upd_apart _ _ _ (by rw [word_length]; omega)]; exact hk k hk1 hk2 hk3
+  have h0 := stage_entry dst n pts M hd (by omega) ht hk
   have hput := P3ExitExtra.put_hoare (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w)
     hR 0xc00 dst (by decide) (by omega) (G := G)
   refine hoare_seq hput (hoare_weaken (P := fun s => ∃ G e, Line w G [] s ∧ In dst n pts M i G e)
@@ -304,14 +324,7 @@ theorem eqs_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
         Kept dst n M G) R (eqs src dst n) := by
   have hroom := hf.hroom
   have hd := hf.hdst
-  have h1 : 1 ≤ 2 ^ n := Nat.one_le_two_pow
-  have t0 : Tab dst pts 0 (upd M dst (word 1)) := by
-    intro e he
-    obtain rfl : e = 0 := by simpa using he
-    rw [Nat.mul_zero, Nat.add_zero, val_word _ _ (by decide), List.take_zero]
-    exact P3OrdinaryFront.rep_one.symm
-  have k0 : Kept dst n M (upd M dst (word 1)) := fun k hk1 hk2 hk3 =>
-    upd_apart _ _ _ (by rw [word_length]; omega)
+  obtain ⟨t0, k0⟩ := table_seed dst n pts M
   show EvmHoare _ _ _ _ _ _ _ (.seq (EvmDsl.mstore (EvmDsl.pushNat dst) (EvmDsl.pushNat 1))
     (EvmDsl.seqList ((List.range n).map (stage src dst))))
   refine hoare_seq (P3ExitExtra.put_hoare hR dst 1 (by omega) (by decide))
@@ -327,6 +340,6 @@ theorem eqs_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
       (fun i _ h2 => stage_spec src dst n pts M hR hE hfn hrank hf (by omega))
     rwa [Nat.zero_add] at this
 
-#assert_std_axioms eqs_spec
+#assert_std_axioms table_seed stage_entry eqs_spec
 
 end Dreggference.Evm.P3EqTable

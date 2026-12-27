@@ -362,6 +362,12 @@ theorem codeW_sound (w : Nat → BitVec 64) (ins : List WWord) (A : AcctS) (x : 
     rw [wordBytes_idx, this, hb]
     simp
 
+/-- Read the pinned code and unchanged account fields at the end of the code rows. -/
+theorem keepsCode_of_rows (w : Nat → BitVec 64) (ins : List WWord) (A : AcctS) (x : Raw)
+    (s : SlabSt) (hs : ((codeW ins A (kec x)).run s).2.RowsSat w) :
+    KeepsCode w ins A (kec x) :=
+  (codeW_sound w ins A x).hold s hs
+
 /-- What the rows of an other account say. -/
 def OtherSays (w : Nat → BitVec 64) (L : List Entry) (ins : List WWord) (o : Other) (A : AcctS) : Prop :=
   addrOf w (A.a ins) = o.addr ∧ KeepsCode w ins A (kec o.code.data.toList) ∧
@@ -404,6 +410,17 @@ theorem othersW_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w
     | succ i =>
       have := ih i o' (by simpa using hi)
       rwa [show j + 1 + i + 1 = j + (i + 1) + 1 by omega] at this
+
+/-- Index the rule's other accounts at their actual positions in the block. -/
+theorem otherSays_of_rows (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L)
+    (ins : List WWord) (B : BlockS) (os : List Other)
+    (s : SlabSt) (hs : ((othersW L ins B 0 os).run s).2.RowsSat w)
+    (i : Nat) (o : Other) (hi : os[i]? = some o) :
+    OtherSays w L ins o (B.acct (i + 1)) := by
+  have h := (othersW_sound w L hL ins B 0 os).hold s hs i o hi
+  rwa [Nat.zero_add] at h
+
+#assert_std_axioms keepsCode_of_rows otherSays_of_rows
 
 theorem belowW_sound (w : Nat → BitVec 64) (z : Bool) (x : List SlabLin) (hx : x.length = 4) :
     SlabSound w (belowW z x) (fun _ => z = true → linsVal w x < 2 ^ 255) := by
@@ -491,6 +508,23 @@ theorem stepsW_sound (w : Nat → BitVec 64) (z : Bool) (L : List Entry) (m : Na
     · exact key fun cur' hix hle hz hsz' hinv' =>
         ((stepsW_sound w z L m ss (o + 5) cur' _ hrest hsz' hinv').1).weaken fun _ h fin hf => ⟨hix, hle, hz, h fin hf⟩
     · exact key fun cur' _ _ _ hsz' hinv' => (stepsW_sound w z L m ss (o + 5) cur' _ hrest hsz' hinv').2
+
+/-- Read the transfer rows at the returned array. The same array supplies
+both the numeric balances for execution and the limb widths for finalW. -/
+theorem moves_of_rows (w : Nat → BitVec 64) (z : Bool) (L : List Entry) (m : Nat)
+    (ss : List (Nat × Nat)) (o : Nat) (cur : Array (List SlabLin)) (cv : Nat → Nat)
+    (idx : ∀ t ∈ ss, t.1 < m ∧ t.2 < m) (size : cur.size = m)
+    (start : ∀ j < m, (cur.getD j zeros4).length = 4 ∧ linsVal w (cur.getD j zeros4) = cv j)
+    (fin : Array (List SlabLin)) (s : SlabSt)
+    (returned : ((stepsW z L o ss cur).run s).1 = fin)
+    (rows : ((stepsW z L o ss cur).run s).2.RowsSat w) :
+    Moves z (postedOf w L) m o ss cv (fun j => linsVal w (fin.getD j zeros4)) ∧
+      ∀ j < m, (fin.getD j zeros4).length = 4 := by
+  subst fin
+  obtain ⟨hm, hl⟩ := stepsW_sound w z L m ss o cur cv idx size start
+  exact ⟨hm.hold s rows _ (fun _ _ => rfl), hl.hold s rows⟩
+
+#assert_std_axioms moves_of_rows
 
 #assert_std_axioms fixW_sound partyW_sound othersW_sound belowsW_sound stepsW_sound
 

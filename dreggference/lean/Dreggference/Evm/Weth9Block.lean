@@ -661,4 +661,155 @@ theorem chain_of_block (AU : AcctUpdate) (hAk : AU.key.length = 64) (hAn : Nibs 
   readAfter_cell readAfter_cons readAfter_skip readAfter_congr slotAt_mem mem_slotAt key_inj readAfter_last readAfter_last_skip
   acctRLP_length
 
+/-! ## Reading the individual circuits of a block
+
+The gas-accounted statement above takes a transfer path per call, a storage
+update per distinct slot, and one account update. Check their public links
+while replaying the rows. The path list used for collision accounting is
+computed from these same witnesses. This uses the in-place leaf circuits,
+so a slot absent at entry needs a different storage piece. -/
+
+open Dsig.Compiler.SlabDsl
+
+/-- The public words and assignment of a flat circuit. -/
+structure Piece where
+  io : List (BitVec 64)
+  witness : Nat → BitVec 64
+
+/-- Link the four call words, the cold gas budget, both reads and both writes
+of a transfer. These are the nonzero, changed-value cases of transfer_of_gas. -/
+def checkTransfer (slots : List Slot) (cur : Nat → Nat) (t : Step) (p : Piece) : Bool :=
+  let v := pubNat p.io
+  SlabSolve.checkB transferCircuit p.io p.witness &&
+    decide (t.a < slots.length ∧ t.b < slots.length ∧ t.a ≠ t.b ∧ t.call.length = 20 ∧
+      pubNat t.call 0 = v 0 ∧ pubNat t.call 1 = v 1 ∧ pubNat t.call 2 = v 2 ∧ pubNat t.call 3 = v 3 ∧
+      transferGas ≤ pubNat t.call 4 ∧
+      slotAt slots t.a = v 4 ∧ slotAt slots t.b = v 5 ∧ cur t.a = v 6 ∧ cur t.b = v 7 ∧
+      t.outA = v 9 ∧ t.outB = v 11 ∧ Nat.toU256 (v 5) ≠ Nat.toU256 (v 4) ∧
+      v 8 = v 4 ∧ v 10 = v 5 ∧ v 6 ≠ 0 ∧ v 7 ≠ 0 ∧
+      v 9 ≠ v 6 ∧ v 11 ≠ v 7 ∧ v 9 ≠ 0 ∧ v 11 ≠ 0)
+
+theorem transfer_checked {slots : List Slot} {cur : Nat → Nat} {t : Step} {p : Piece}
+    (ok : checkTransfer slots cur t p = true) :
+    t.a < slots.length ∧ t.b < slots.length ∧ t.a ≠ t.b ∧ t.outA < 2 ^ 256 ∧ t.outB < 2 ^ 256 ∧
+      Runs (slotAt slots t.a) (slotAt slots t.b) (cur t.a) (cur t.b) t.outA t.outB t.call := by
+  simp only [checkTransfer, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨rows, links⟩ := ok
+  obtain ⟨ha, hb, hab, _, v0, v1, v2, v3, gas, sa, sb, ia, ib, oa, ob, keys, wa, wb,
+    nzA, nzB, diffA, diffB, outA, outB⟩ := links
+  rw [sa, sb, ia, ib, oa, ob]
+  refine ⟨ha, hb, hab, pubNat_lt _ _, pubNat_lt _ _, ?_⟩
+  have sat := SlabSolve.checkB_sat _ _ _ rows
+  unfold transferCircuit at sat
+  obtain ⟨hpub, path⟩ := SlabM.run_sound (lowerPath_sound p.witness transferSpec) sat
+  generalize ((lowerPath transferSpec).run SlabSt.empty).1 = pub at hpub path
+  have words : pub.words.map (·.val p.witness) = p.io := hpub.symm
+  intro ctx hc args hl cd pr met sent hstatic s stack mem value caller wad dest gl ra rb a b coldA coldB
+  have budget : 8662 + 2100 + 2100 ≤ s.machine.gasLeft := by rw [gl]; exact gas
+  obtain ⟨e, ran, store, left, refund⟩ := transfer_of_gas pub.words pub.len_eq p.io words path
+    ctx hc args hl cd s stack mem (v0.symm.trans value) (v1.symm.trans caller)
+    (v2.symm.trans wad) (v3.symm.trans dest) ra rb pr met sent hstatic keys wa wb a b
+    nzA nzB diffA diffB outA outB 2100 2100 (by rw [coldA]; rfl) (by rw [coldB]; rfl) budget
+  exact ⟨e, ran, by rw [store, wa, wb], by rw [left, gl]; rfl, refund⟩
+
+def checkSteps (slots : List Slot) : (Nat → Nat) → List Step → List Piece → Bool
+  | _, [], [] => true
+  | cur, t :: ts, p :: ps => checkTransfer slots cur t p && checkSteps slots (t.apply cur) ts ps
+  | _, _, _ => false
+
+/-- Each path is checked against the two words left by its predecessors. -/
+theorem steps_checked (slots : List Slot) : ∀ (cur : Nat → Nat) (ts : List Step) (ps : List Piece),
+    checkSteps slots cur ts ps = true → StepsRun slots cur ts
+  | _, [], [], _ => trivial
+  | _, [], _ :: _, h => by cases h
+  | _, _ :: _, [], h => by cases h
+  | cur, t :: ts, p :: ps, h => by
+    rw [checkSteps, Bool.and_eq_true] at h
+    obtain ⟨ha, hb, ne, oa, ob, run⟩ := transfer_checked h.1
+    exact ⟨ha, hb, ne, oa, ob, run, steps_checked slots (t.apply cur) ts ps h.2⟩
+
+structure StoragePiece extends Piece where
+  shape : Update
+
+def StoragePiece.path (p : StoragePiece) : Node := updPath p.shape p.witness (pubNat p.io 2)
+
+def checkWrite (S : Raw) (s : Slot) (p : StoragePiece) : Bool :=
+  p.shape.ok && SlabSolve.checkB (updateCircuit p.shape) p.io p.witness &&
+    decide (pubBytes p.io 0 = S ∧ p.shape.key = slotKey s.slot ∧ pubNat p.io 2 = s.first ∧
+      pubNat p.io 3 = s.last ∧ s.first ≠ 0)
+
+theorem write_checked {S : Raw} {s : Slot} {p : StoragePiece} (ok : checkWrite S s p = true) :
+    WriteAt S (pubBytes p.io 1) (slotKey s.slot) s.first s.last p.path := by
+  simp only [checkWrite, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨shape, rows⟩, start, key, old, new, nz⟩ := ok
+  obtain ⟨P, P', path, wf, openP, root, read, write, root'⟩ :=
+    update_proved p.shape shape (pubIo := p.io) (w := p.witness) (SlabSolve.checkB_sat _ _ _ rows)
+  rw [key, old] at read
+  rw [key, new] at write
+  rw [StoragePiece.path, ← path]
+  exact ⟨wf, openP, root.trans start, by rw [cell, ite_eq_right nz]; exact read, P', write, root'⟩
+
+def checkWrites : Raw → List Slot → List StoragePiece → Raw → Bool
+  | S, [], [], S' => decide (S = S')
+  | S, s :: ss, p :: ps, S' => checkWrite S s p && checkWrites (pubBytes p.io 1) ss ps S'
+  | _, _, _, _ => false
+
+/-- Each update's public post-root is the next one's required pre-root. -/
+theorem writes_checked : ∀ (S : Raw) (slots : List Slot) (ps : List StoragePiece) (S' : Raw),
+    checkWrites S slots ps S' = true → Writes S slots (ps.map StoragePiece.path) S'
+  | _, [], [], _, h => by simpa [checkWrites, Writes] using h
+  | _, [], _ :: _, _, h => by cases h
+  | _, _ :: _, [], _, h => by cases h
+  | S, s :: ss, p :: ps, S', h => by
+    rw [checkWrites, Bool.and_eq_true] at h
+    exact ⟨pubBytes p.io 1, write_checked h.1, writes_checked _ ss ps S' h.2⟩
+
+/-- Recover the account path itself, before comparing it with a full state trie. -/
+theorem acct_checked (U : AcctUpdate) (hU : U.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (rows : SlabSolve.checkB (acctCircuit U) pubIo w = true) :
+    AcctAt U (pubBytes pubIo 0) (pubBytes pubIo 1) (pubBytes pubIo 2) (pubBytes pubIo 3)
+      (acctPath U w (pubBytes pubIo 2)) := by
+  have hsat := SlabSolve.checkB_sat _ _ _ rows
+  obtain ⟨hpub, P, P', hP, hwf, hst, hst', hr, hg, hs, hr'⟩ := SlabM.run_sound (acctM_soundAt w U hU) hsat
+  have h0 : (((acctM U).run SlabSt.empty).1.words.headD default).idx = 0 := by
+    simp only [acctM, SlabM.run_bind, SlabM.run_pure]; rfl
+  rw [h0] at hP
+  generalize ((acctM U).run SlabSt.empty).1 = pub at hpub hP hwf hst hst' hr hg hs hr'
+  have hb : ∀ i, wordBytes w (((pub.words.drop (4 * i)).take 4).map (·.idx)) = pubBytes pubIo i := by
+    intro i; rw [wordBytes_idx, pubBytes, hpub, WVec.vals, List.map_take, List.map_drop]
+  have hb2 := hb 2; have hb3 := hb 3
+  simp only [show 4 * 2 = 8 by rfl, show 4 * 3 = 12 by rfl] at hb2 hb3
+  rw [hb2] at hg hP; rw [hb3] at hs
+  have hr0 : rootOf P = pubBytes pubIo 0 := by rw [hr, ← hb 0]; simp
+  have hr1 : rootOf P' = pubBytes pubIo 1 := by rw [hr', ← hb 1]
+  change P = acctPath U w (pubBytes pubIo 2) at hP
+  rw [← hP]
+  exact ⟨hwf, hst, hr0, hg, P', hs, hst', hr1⟩
+
+/-- Replay all three sets of rows with the account's four public roots. The
+remaining shape and final-balance comparisons are on the supplied block.
+The collision alternative names only the paths these assignments spell. -/
+theorem chain_of_checked_block (AU : AcctUpdate) (hAU : AU.ok = true)
+    (hAk : AU.key.length = 64) (hAn : Nibs AU.key) (slots : List Slot) (steps : List Step)
+    (calls : List Piece) (stores : List StoragePiece) (io : List (BitVec 64)) (w : Nat → BitVec 64)
+    (hslot : ∀ s ∈ slots, s.slot < 2 ^ 256 ∧ s.first < 2 ^ 256 ∧ s.last < 2 ^ 256)
+    (hdist : slots.Pairwise fun s t => slotKey s.slot ≠ slotKey t.slot)
+    (hrun : checkSteps slots (fun j => (slots.getD j default).first) steps calls = true)
+    (hlast : ∀ j, j < slots.length →
+      after (fun j => (slots.getD j default).first) steps j = (slots.getD j default).last)
+    (hw : checkWrites (pubBytes io 2) slots stores (pubBytes io 3) = true)
+    (ha : SlabSolve.checkB (acctCircuit AU) io w = true)
+    (T0 ST0 : Node) (hT0 : CanonRoot 64 T0) (hT0v : Vals T0) (hT0r : rootOf T0 = pubBytes io 0)
+    (hST0 : CanonRoot 64 ST0) (hST0v : Vals ST0) (hST0r : rootOf ST0 = pubBytes io 2) :
+    Clash ((acctPath AU w (pubBytes io 2)).nodes ++ T0.nodes ++
+      (stores.map StoragePiece.path).flatMap Node.nodes ++ storeNodes ST0 (lastWrites slots)) ∨
+      (StepChain AU slots ST0 T0 (pubBytes io 3) (pubBytes io 1)
+        (fun j => (slots.getD j default).first) ST0 T0 steps ∧
+        Chain AU (pubBytes io 0) (steps.map (·.call)) (pubBytes io 1)) :=
+  chain_of_block AU hAk hAn slots steps _ _ _ _ _ _ hslot hdist
+    (steps_checked slots _ steps calls hrun) hlast (writes_checked _ slots stores _ hw)
+    (acct_checked AU hAU ha) T0 ST0 hT0 hT0v hT0r hST0 hST0v hST0r
+
+#assert_std_axioms transfer_checked steps_checked write_checked writes_checked acct_checked chain_of_checked_block
+
 end Dreggference.Evm.Weth9Block

@@ -20,7 +20,7 @@ open Dsig.Compiler.SlabKeccak
 open PanZk.Zkvm.Word256
 open Dreggference.Evm.Weth9 (Xfer)
 open Dreggference.Evm.Weth9BlockCircuit (chunkLen digestOf batchLen chunksOf holder xfer xfers Posted wordAt postedOf
-  finalW_sound digestW_sound SlabSound.and' look_nodup getSteps)
+  finalW_sound digestW_sound look_nodup getSteps)
 open Dreggference.Evm.TokenRun (mapSlot)
 open Dreggference.Evm.TokenRule
 set_option autoImplicit false
@@ -410,12 +410,16 @@ theorem batchBody_sound (w : Nat → BitVec 64) {R : Rule} (law : R.Law) (P : Pl
   have hin4 : ∀ o, (linsOf (in4 (insOf P.B.nIns) o)).length = 4 := fun o => by simp [linsOf, in4_length]
   unfold batchBody
   apply (eqW_sound w _ _ (by rw [AcctS.a, hin4]; simp [linsOf, hql])).step; intro _ htok
-  apply (codeW_sound w _ _ _).step; intro _ hcode
+  apply Weth9BlockCircuit.stepRows (codeW _ _ _)
+  intro _ sc _ rc
+  have hcode := keepsCode_of_rows w (insOf P.B.nIns) P.A R.code.data.toList sc rc
   apply (emitRow_sound w _).step; intro _ hhead
   apply (emitRows_sound w _).step; intro _ htail
   apply (partyW_sound w L hL _ P.T R.base 0 (P.held R)).step; intro _ hhold
   apply (fixW_sound w _ P.T _ _).step; intro _ hown
-  apply (othersW_sound w L hL _ P.B 0 R.others).step; intro _ hoth
+  apply Weth9BlockCircuit.stepRows (othersW L _ P.B 0 R.others)
+  intro _ so _ ro
+  have hoth := otherSays_of_rows w L hL (insOf P.B.nIns) P.B R.others so ro
   apply (belowsW_sound w R.frozen (startOf R P (insOf P.B.nIns)) (fun x hx => by
     obtain ⟨s, _, rfl⟩ := List.mem_map.1 hx; exact hin4 _)).step; intro _ hbelow
   have hcur : ∀ j < P.m R, (((startOf R P (insOf P.B.nIns)).toArray.getD j zeros4).length = 4 ∧
@@ -428,10 +432,11 @@ theorem batchBody_sound (w : Nat → BitVec 64) {R : Rule} (law : R.Law) (P : Pl
       simp [startOf, Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD, hj']
     rw [e]
     exact ⟨hin4 _, rfl⟩
-  obtain ⟨hs1, hs2⟩ := stepsW_sound w R.frozen L (P.m R) P.steps (1 + 3 * P.m R) (startOf R P (insOf P.B.nIns)).toArray
+  apply Weth9BlockCircuit.stepRows (stepsW R.frozen L (1 + 3 * P.m R) P.steps (startOf R P (insOf P.B.nIns)).toArray)
+  intro fin st₀ returned rows
+  obtain ⟨hmoves, hfll⟩ := moves_of_rows w R.frozen L (P.m R) P.steps (1 + 3 * P.m R) (startOf R P (insOf P.B.nIns)).toArray
     (fun j => (P.T.slot ((P.held R).getD j 0)).vB w (insOf P.B.nIns)) (fun t ht => by simpa using hidx t ht)
-    (by simp [startOf, hheld]) hcur
-  apply (SlabSound.and' hs1 hs2).step; intro fin ⟨hmoves, hfll⟩
+    (by simp [startOf, hheld]) hcur fin st₀ returned rows
   apply (finalW_sound w _ P.T fin 0 (P.held R) (fun k hk => by rw [Nat.zero_add]; exact hfll k (hheld ▸ hk))).step; intro _ hfin
   apply (digestW_sound w L hL _ _ (by simp [hql])).step; intro _ hdig
   refine (emitRow_sound w _).weaken fun _ hcount => ?_
@@ -466,7 +471,7 @@ theorem batchBody_sound (w : Nat → BitVec 64) {R : Rule} (law : R.Law) (P : Pl
     · have := htail _ (List.mem_map.2 ⟨k - batchLen (P.m R) P.n, List.mem_range.2 (by omega), rfl⟩)
       rw [eqLin_sat_iff, WWord.eval_lin, eval_zero, Nat.add_sub_cancel' h1] at this
       exact this
-    · exact Weth9BlockCircuit.Moves.named hm (hmoves _ fun _ _ => rfl).weth (fun t ht => by simpa using hidx t ht)
+    · exact Weth9BlockCircuit.Moves.named hm hmoves.weth (fun t ht => by simpa using hidx t ht)
   · rw [hdig', hdig]
   · rw [eqLin_sat_iff, WWord.eval_lin, eval_const] at hcount
     rw [← hcount, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_append_right (by omega), hpl,
@@ -475,13 +480,11 @@ theorem batchBody_sound (w : Nat → BitVec 64) {R : Rule} (law : R.Law) (P : Pl
   · intro tok T0 st hT0 hr0
     rw [hpubs 0 (by decide)] at hr0
     rw [hpubs 1 (by decide)]
-    refine batch_of_facts w law P hP L ho hcl hr1 hbe haf hcode (fun k s hs => ?_) hown (fun i o hi => ?_)
+    refine batch_of_facts w law P hP L ho hcl hr1 hbe haf hcode (fun k s hs => ?_) hown hoth
       (fun j => (P.T.slot ((P.held R).getD j 0)).vB w (insOf P.B.nIns))
       (fun j => linsVal w (fin.getD j zeros4)) (fun k s hs => by simp only [hget k s hs]) (fun hz k hk => ?_) (fun k s hs => ?_)
-      (hmoves _ fun _ _ => rfl) T0 st hT0 hr0 tok htokA
+      hmoves T0 st hT0 hr0 tok htokA
     · have := (hhold k s hs).2
-      rwa [Nat.zero_add] at this
-    · have := hoth i o hi
       rwa [Nat.zero_add] at this
     · have hk' : k < (P.held R).length := by rw [hheld]; exact hk
       exact hbelow hz _ (List.mem_map.2 ⟨(P.held R).getD k 0, by

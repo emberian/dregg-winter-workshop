@@ -333,6 +333,29 @@ def stageS (u v src dst k i : Nat) : EvmStmt :=
 /-- Where a coordinate sits: a word below the slots. -/
 def Coord (a : Nat) : Prop := 96 ≤ a ∧ a % 32 = 0 ∧ a + 32 ≤ 0xc00
 
+/-- The two field stores leave both cursors intact. Together the four
+stores set up the even and odd recurrence and preserve the source table. -/
+theorem shift_entry (bound : dst < 2 ^ 256) {G2 : Nat → UInt8}
+    (v40 : val G2 0xc40 = rep (mul y (add one x))) (v60 : val G2 0xc60 = rep (add x y))
+    (g2 : ∀ q, 96 ≤ q → (q < 0xc40 ∨ 0xc80 ≤ q) →
+      G2 q = upd (upd M 0xc00 (word 0)) 0xc20 (word dst) q) :
+    SIn dst k old x y M G2 0 := by
+  have s0 : SIn dst k old x y M G2 0 := by
+    refine ⟨Nat.zero_le _, ?_, ?_, v40, v60, fun a ha => absurd ha (Nat.not_lt_zero _),
+      fun a ha => absurd ha (Nat.not_lt_zero _), fun q h1 h2 h3 => ?_⟩
+    · rw [val_congr fun q q1 q2 => g2 q (by omega) (by omega)]
+      show val (upd (upd M _ _) _ _) _ = _
+      rw [ap32 _ _ _ _ (by decide), val_word _ _ (by decide)]
+    · rw [val_congr fun q q1 q2 => g2 q (by omega) (by omega)]
+      show val (upd _ _ _) _ = _
+      rw [val_word _ _ (by omega)]; omega
+    · by_cases hq : q < 0xc40 ∨ 0xc80 ≤ q
+      · rw [g2 q h1 hq]
+        show upd (upd M _ _) _ _ q = _
+        rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega)]
+      · omega
+  exact s0
+
 /-- **A stage** turns the old table at `src` into the doubled table at `dst`: entry `2 j` is
 `evenV`, entry `2 j + 1` is `oddV` of the old entries `j` and `j + 1 mod 2^(k+1)`. -/
 theorem stage_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
@@ -406,20 +429,7 @@ theorem stage_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = s
       rw [show Ln.writes _ = [0xc60] from rfl, List.mem_singleton] at ha; subst ha; omega).trans
     (hF1 q h1 fun a ha => by
       rw [show Ln.writes _ = [0xc40] from rfl, List.mem_singleton] at ha; subst ha; omega)
-  have s0 : SIn dst k old x y M G2 0 := by
-    refine ⟨Nat.zero_le _, ?_, ?_, v40, v60, fun a ha => absurd ha (Nat.not_lt_zero _),
-      fun a ha => absurd ha (Nat.not_lt_zero _), fun q h1 h2 h3 => ?_⟩
-    · rw [val_congr fun q q1 q2 => g2 q (by omega) (by omega)]
-      show val (upd (upd M _ _) _ _) _ = _
-      rw [ap32 _ _ _ _ (by decide), val_word _ _ (by decide)]
-    · rw [val_congr fun q q1 q2 => g2 q (by omega) (by omega)]
-      show val (upd _ _ _) _ = _
-      rw [val_word _ _ (by omega)]; omega
-    · by_cases hq : q < 0xc40 ∨ 0xc80 ≤ q
-      · rw [g2 q h1 hq]
-        show upd (upd M _ _) _ _ q = _
-        rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega)]
-      · omega
+  have s0 := shift_entry dst k old x y M (by omega) v40 v60 g2
   -- the loop
   have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G j, Line w G [] s ∧ SIn dst k old x y M G j)
       (fun s => ∃ G, Line w G [] s ∧ SIn dst k old x y M G (2 ^ (k + 1))) R
@@ -635,6 +645,6 @@ theorem shifts_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = 
   rwa [show srcOf scratch corr (0 + 5) = corr from rfl, show 5 - (0 + 5) = 0 from rfl, List.drop_zero,
     List.drop_zero] at this
 
-#assert_std_axioms evenV_corr oddV_corr sstep_spec stage_spec shifts_spec
+#assert_std_axioms evenV_corr oddV_corr sstep_spec shift_entry stage_spec shifts_spec
 
 end Dreggference.Evm.P3RoundShifts

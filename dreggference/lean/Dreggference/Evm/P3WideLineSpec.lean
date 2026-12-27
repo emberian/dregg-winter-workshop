@@ -225,6 +225,15 @@ theorem fx_spec (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank :
 
 /-! ## Blocks -/
 
+/-- A field expression can use the low scratch bytes. The store after it
+adds exactly one word to the set of bytes the caller must exclude. -/
+theorem frame_of_put {G G1 : Nat → UInt8} (low : ∀ k, 96 ≤ k → G1 k = G k) (a v : Nat) :
+    Frame G (upd G1 a (word v)) [a] := by
+  intro k hk hw
+  have := hw a (List.mem_singleton_self a)
+  rw [upd_apart _ _ _ (by rw [word_length]; omega)]
+  exact low k hk
+
 theorem frame_trans {G G1 G2 : Nat → UInt8} {W1 W2 : List Nat} (h1 : Frame G G1 W1) (h2 : Frame G1 G2 W2) :
     Frame G G2 (W1 ++ W2) := fun k hk hw =>
   (h2 k hk fun a ha => hw a (List.mem_append_right _ ha)).trans
@@ -266,10 +275,7 @@ theorem ln_spec (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank :
         · rw [if_neg e, val_upd_apart _ _ (word_length _) (apart (hS b hb) ha e),
             val_congr fun k h1' _ => h1 k (by have := (good_iff.1 (hS b hb)).1; omega)]
           exact hA b hb
-    · intro k hk hw
-      have := hw a (List.mem_singleton_self a)
-      rw [upd_apart _ _ _ (by rw [word_length]; omega)]
-      exact h1 k hk
+    · exact frame_of_put h1 a _
   | .seq l, S, G, ρ, hS, hok, hA => lns_spec hR hfn hrank l S hS hok hA
 
 theorem lns_spec (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank : 0 < rank) :
@@ -315,6 +321,6 @@ theorem outs_good : ∀ (l : List Ln) (S : List Nat), (∀ a ∈ S, Good a = tru
     exact outs_good l (x.out S) (out_good x S hS hok.1) hok.2 b hb
 end
 
-#assert_std_axioms dec_rep fits_iff fx_spec ln_spec
+#assert_std_axioms dec_rep fits_iff fx_spec frame_of_put ln_spec
 
 end Dreggference.Evm.P3WideLine

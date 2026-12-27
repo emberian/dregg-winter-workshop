@@ -221,6 +221,35 @@ theorem DecAt.next {G : Nat → UInt8} {i : Nat} (h : DecAt inp T sb G i) (hi : 
       exact val_word _ _ (P3WideField.rep_lt _)
     · rw [vfr _ (by unfold regAt P3OrdinaryTape.regBase at *; omega)]; exact h.done j (by omega)
 
+/-- The byte table survives the four stores of zero, one and the two cursors. -/
+theorem decode_entry (h0 : inp 0 = zero) (h1 : inp 1 = one)
+    {G1 : Nat → UInt8} (rows : Rows 0x5000 G1) (hT : Above T G1) :
+    let G2 := upd (upd (upd (upd G1 8352 (word 0)) 8384 (word 1)) 1024 (word 0)) 1056 (word 8416)
+    DecAt inp T sb G2 0 := by
+  dsimp only
+  let G2 := upd (upd (upd (upd G1 8352 (word 0)) 8384 (word 1)) 1024 (word 0)) 1056 (word 8416)
+  have dec0 : DecAt inp T sb G2 0 := by
+    have vfr (q : Nat) (hk : 8416 ≤ q) : val G2 q = val G1 q := by
+      show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega)]
+    refine ⟨fun a e ha he => ?_, fun k hk => ?_, ?_, ?_, ?_, ?_, fun j hj => absurd hj (by omega), by omega⟩
+    · rw [vfr _ (by unfold P3WideRead.rowA; omega)]; exact rows a e ha he
+    · show upd _ _ _ k = _
+      rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega),
+        up_apart _ _ _ _ (by omega)]; exact hT k hk
+    · show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by omega), val_word _ _ (by decide)]
+    · show val (upd _ _ _) _ = _
+      rw [val_word _ _ (by decide)]; rfl
+    · show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide),
+        show regAt 0 = 8352 from rfl, val_word _ _ (by decide), h0,
+        rep_zero]
+    · show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide), show regAt 1 = 8384 from rfl,
+        val_word _ _ (by decide), h1, rep_one]
+  exact dec0
+
 /-- **The scalars**: `decode sb` builds the byte tables and puts zero, one and the `sb / 24`
 field elements whose limbs the call data holds at `24 i` into registers `0`, `1` and `2 + i`. -/
 theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zero) (h1 : inp 1 = one)
@@ -243,26 +272,7 @@ theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zer
     show (0 : Nat) % 2 ^ 256 = 0 from rfl, show (1 : Nat) % 2 ^ 256 = 1 from rfl,
     show (8416 : Nat) % 2 ^ 256 = 8416 from rfl]
   let G2 := upd (upd (upd (upd G1 8352 (word 0)) 8384 (word 1)) 1024 (word 0)) 1056 (word 8416)
-  have dec0 : DecAt inp T sb G2 0 := by
-    have vfr (q : Nat) (hk : 8416 ≤ q) : val G2 q = val G1 q := by
-      show val (upd _ _ _) _ = _
-      rw [ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega)]
-    refine ⟨fun a e ha he => ?_, fun k hk => ?_, ?_, ?_, ?_, ?_, fun j hj => absurd hj (by omega), by omega⟩
-    · rw [vfr _ (by unfold P3WideRead.rowA; omega)]; exact rows a e ha he
-    · show upd _ _ _ k = _
-      rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega),
-        up_apart _ _ _ _ (by omega), fr1 k (by omega)]; exact hT k hk
-    · show val (upd _ _ _) _ = _
-      rw [ap32 _ _ _ _ (by omega), val_word _ _ (by decide)]
-    · show val (upd _ _ _) _ = _
-      rw [val_word _ _ (by decide)]; rfl
-    · show val (upd _ _ _) _ = _
-      rw [ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide),
-        show regAt 0 = 8352 from rfl, val_word _ _ (by decide), h0,
-        rep_zero]
-    · show val (upd _ _ _) _ = _
-      rw [ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide), show regAt 1 = 8384 from rfl,
-        val_word _ _ (by decide), h1, rep_one]
+  have dec0 := decode_entry inp T sb h0 h1 rows (hT.step fun k hk => fr1 k (by omega))
   have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G i, Line w G [] s ∧ DecAt inp T sb G i)
       (fun s => ∃ G, Line w G [] s ∧ DecAt inp T sb G (sb / 24)) R
       (.whileNz (EvmDsl.eLt (ldS 0x400) (EvmDsl.pushNat sb))
@@ -294,7 +304,7 @@ theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zer
   · exact hd.r1
   · have := hd.done r (by omega); rwa [show 2 + r = r + 1 + 1 by omega] at this
 
-#assert_std_axioms decode_spec
+#assert_std_axioms decode_entry decode_spec
 
 end Decode
 

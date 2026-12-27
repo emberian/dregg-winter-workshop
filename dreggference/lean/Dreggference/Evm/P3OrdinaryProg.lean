@@ -279,15 +279,12 @@ structure Alt (kind : Bool) (F : Nat → UInt8) (i : Nat) : Prop where
 variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
   {R : Except Fault Frame.Exit → Prop} {w : World}
 
-/-- **One run between boundaries**: `run kind` takes the interpreter past the longest prefix of
-kind `kind` of the operations left. -/
-theorem alt_run (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (wf : WF p n0 q) (kind : Bool) (i : Nat) (hl : left p i ≠ []) :
-    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Alt p n0 inp T kind F i)
-      (fun s => ∃ G, Line w G [] s ∧
-        Alt p n0 inp T (!kind) G (i + ((left p i).takeWhile (·.1 == kind)).length)) R
-      (P3NativeOrdinary.run kind) := by
-  intro s ⟨F, hs, h⟩
+/-- The pending bytes split into a length header and exactly the instructions
+that the next run reads. The register bounds come from the program's reads. -/
+theorem alt_ready (wf : WF p n0 q) (kind : Bool) (i : Nat) (hl : left p i ≠ [])
+    {F : Nat → UInt8} (h : Alt p n0 inp T kind F i) :
+    Ready p.ops inp n0 kind T F (val F 0x400) (n0 + p.cut + i)
+      ((left p i).takeWhile (·.1 == kind)).length := by
   obtain ⟨_, hroom, _, hsz⟩ := wf.bounds
   have hend := tapeEnd_le p
   have hfin := h.fin
@@ -296,15 +293,13 @@ theorem alt_run (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some
   have hb := runBytes_cons kind hl
   have hc := h.code
   rw [hb] at hc hfin
-  obtain ⟨hc12, hc3⟩ := hc.append
+  obtain ⟨hc12, _⟩ := hc.append
   obtain ⟨hc1, hc2⟩ := hc12.append
   have hpre := List.takeWhile_prefix (l := left p i) (·.1 == kind)
   have hll : (left p i).length = p.ops.size - (p.cut + i) := by simp [left]
   have htw := hpre.length_le
-  generalize hL : (left p i).takeWhile (·.1 == kind) = tw at hc1 hc2 hc3 hfin hpre htw ⊢
-  have hdw : left p (i + tw.length) = (left p i).dropWhile (·.1 == kind) := by
-    rw [← takeWhile_drop, hL]; simp only [left, List.drop_drop]; congr 1; omega
-  simp only [List.length_append, u16_length, flatMap_ins_length] at hfin hc3
+  generalize hL : (left p i).takeWhile (·.1 == kind) = tw at hc1 hc2 hfin hpre htw ⊢
+  simp only [List.length_append, u16_length, flatMap_ins_length] at hfin
   have ready : Ready p.ops inp n0 kind T F (val F 0x400) (n0 + p.cut + i) tw.length := by
     refine ⟨rfl, h.dst, hP0, hc1, by omega, ⟨by omega, by omega, fun j hj => ?_⟩, h.tape, h.regs,
       by omega, by unfold regAt regBase; omega⟩
@@ -325,6 +320,35 @@ theorem alt_run (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some
     · have := Holds.flatMap ins_length hc2 j hj
       rw [u16_length] at this
       exact this
+  exact ready
+
+/-- **One run between boundaries**: `run kind` takes the interpreter past the longest prefix of
+kind `kind` of the operations left. -/
+theorem alt_run (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
+    (hrank : 0 < rank) (wf : WF p n0 q) (kind : Bool) (i : Nat) (hl : left p i ≠ []) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Alt p n0 inp T kind F i)
+      (fun s => ∃ G, Line w G [] s ∧
+        Alt p n0 inp T (!kind) G (i + ((left p i).takeWhile (·.1 == kind)).length)) R
+      (P3NativeOrdinary.run kind) := by
+  intro s ⟨F, hs, h⟩
+  obtain ⟨_, hroom, _, hsz⟩ := wf.bounds
+  have hend := tapeEnd_le p
+  have hfin := h.fin
+  have hhi := h.hi
+  have hP0 := h.hP
+  have hb := runBytes_cons kind hl
+  have hc := h.code
+  rw [hb] at hc hfin
+  obtain ⟨_, hc3⟩ := hc.append
+  have hpre := List.takeWhile_prefix (l := left p i) (·.1 == kind)
+  have hll : (left p i).length = p.ops.size - (p.cut + i) := by simp [left]
+  have htw := hpre.length_le
+  generalize hL : (left p i).takeWhile (·.1 == kind) = tw at hc3 hfin hpre htw ⊢
+  have hdw : left p (i + tw.length) = (left p i).dropWhile (·.1 == kind) := by
+    rw [← takeWhile_drop, hL]; simp only [left, List.drop_drop]; congr 1; omega
+  simp only [List.length_append, u16_length, flatMap_ins_length] at hfin hc3
+  have ready := alt_ready p n0 inp T wf kind i hl h
+  rw [hL] at ready
   have spec := run_spec p.ops inp (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w)
     hR hE hfn hrank n0 kind T (val F 0x400) (n0 + p.cut + i) tw.length s ⟨F, hs, ready⟩
   revert spec
@@ -599,19 +623,16 @@ every register below `n0 + p.cut` holding its `den` value. -/
 def Pub (F : Nat → UInt8) : Prop :=
   Above T F ∧ ∀ r, r < n0 + p.cut → val F (regAt r) = rep (den n0 p.ops inp r)
 
-/-- **The runs and the return**: from `Pub`, with the tape image holding `encode p`, the rest of
-`progLayout` returns the packed words of `den` at the constant and matrix registers. -/
-theorem from_pub (wf : WF p n0 q) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
-    (htape : Holds T 0x30000 (bs (encode p))) (addr sb fb : Nat) :
-    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Pub p n0 inp T F)
-      (fun _ => False)
-      (Returns (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix))))
-      (rest 8 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main) := by
-  have hR := returns_haltOk (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
-  have hE := returns_error (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
+/-- The two stores after projection place the pointers at the first run.
+Use the length of the encoded prefix to locate its suffix. -/
+theorem first_alt (wf : WF p n0 q) (htape : Holds T 0x30000 (bs (encode p)))
+    {F : Nat → UInt8} (htF : Above T F)
+    (hregs : ∀ r, r < n0 + p.cut → val F (regAt r) = rep (den n0 p.ops inp r)) :
+    let F1 := upd F (0x400 % 2 ^ 256) (word ((0x30000 + 4 * p.cut) % 2 ^ 256))
+    let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg (n0 + 4 * p.cut / 4) % 2 ^ 256))
+    Alt p n0 inp T false F2 0 := by
+  dsimp only
   obtain ⟨hpre, hroom, hcut, hsz⟩ := wf.bounds
-  rw [rest8_eq]
-  intro s ⟨F, hs, htF, hregs⟩
   let F1 := upd F (0x400 % 2 ^ 256) (word ((0x30000 + 4 * p.cut) % 2 ^ 256))
   let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg (n0 + 4 * p.cut / 4) % 2 ^ 256))
   have hb := encode_bytes p
@@ -629,15 +650,8 @@ theorem from_pub (wf : WF p n0 q) (hc : p.constant < n0 + p.ops.size) (hm : p.ma
       rw [val_upd_apart _ _ (word_length _) (by decide)]
       show val (upd F _ _) _ = _
       rw [val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt (by omega)]
-    have up (H : Nat → UInt8) (a1 : Nat) (v : Nat) (k : Nat) (hk : k < a1 ∨ a1 + 32 ≤ k) :
-        upd H a1 (word v) k = H k := upd_apart H a1 (word v) (by rw [word_length]; exact hk)
-    refine ⟨htF.step fun k hk => ?_, by omega, by rw [v400]; omega, ?_, ?_, ?_, fun r hr => ?_⟩
-    · have e4 : (0x400 : Nat) % 2 ^ 256 = 0x400 := by decide
-      have e42 : (0x420 : Nat) % 2 ^ 256 = 0x420 := by decide
-      show upd F1 _ _ k = F k
-      rw [up _ _ _ k (by rw [e42]; omega)]
-      show upd F _ _ k = F k
-      rw [up _ _ _ k (by rw [e4]; omega)]
+    refine ⟨htF.step (above_pointers F ((0x30000 + 4 * p.cut) % 2 ^ 256)
+      (P3NativeOrdinary.reg (n0 + 4 * p.cut / 4) % 2 ^ 256)), by omega, by rw [v400]; omega, ?_, ?_, ?_, fun r hr => ?_⟩
     · rw [v400]; simpa [left] using hrun
     · rw [v400]; simp only [left, Nat.add_zero]; omega
     · show val (upd F1 _ _) _ = _
@@ -650,13 +664,30 @@ theorem from_pub (wf : WF p n0 q) (hc : p.constant < n0 + p.ops.size) (hm : p.ma
       show val (upd F _ _) _ = _
       rw [val_upd_apart _ _ (word_length _) (by omega)]
       exact hregs r (by omega)
+  exact alt0
+
+/-- **The runs and the return**: from `Pub`, with the tape image holding `encode p`, the rest of
+`progLayout` returns the packed words of `den` at the constant and matrix registers. -/
+theorem from_pub (wf : WF p n0 q) (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
+    (htape : Holds T 0x30000 (bs (encode p))) (addr sb fb : Nat) :
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Pub p n0 inp T F)
+      (fun _ => False)
+      (Returns (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix))))
+      (rest 8 (P3NativeOrdinary.progLayout addr (planOf n0 p) sb fb).main) := by
+  have hR := returns_haltOk (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
+  have hE := returns_error (word (rep (den n0 p.ops inp p.constant)) ++ word (rep (den n0 p.ops inp p.matrix)))
+  rw [rest8_eq]
+  intro s ⟨F, hs, htF, hregs⟩
+  let F1 := upd F (0x400 % 2 ^ 256) (word ((0x30000 + 4 * p.cut) % 2 ^ 256))
+  let F2 := upd F1 (0x420 % 2 ^ 256) (word (P3NativeOrdinary.reg (n0 + 4 * p.cut / 4) % 2 ^ 256))
+  have alt0 := first_alt p n0 inp T wf htape htF hregs
   exact hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x400 _ F []))
     (hoare_seq (prun_sound hR _ (put_run ctx.calldata 0x420 _ F1 []))
       (hoare_seq (Tactics.hoare_weaken (fun t ht => ⟨F2, 0, ht, alt0⟩) (fun _ h => h) (fun _ h => h)
         (alt_loop p n0 inp T hR hE P3WideTimes.fns_zero (by decide) wf))
         (tail_spec p n0 inp T wf hc hm))) s hs
 
-#assert_std_axioms from_pub
+#assert_std_axioms alt_ready first_alt from_pub
 
 end FromPub
 

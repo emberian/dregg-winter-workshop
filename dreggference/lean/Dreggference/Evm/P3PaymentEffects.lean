@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.DreggFiVaultHelpers
+import Dsig.Tooth
 
 /-!
 Native ETH effects of NativePayment.atomicWithExit. One vault and one scope.
@@ -360,6 +361,31 @@ sender. The later deposit cannot invalidate either check. -/
 def DisjointInputs (x p : Statement) :=
   x.nf0 ≠ p.nf0 ∧ x.nf0 ≠ p.nf1 ∧ x.nf1 ≠ p.nf0 ∧ x.nf1 ≠ p.nf1
 
+/-- The actual spent list after delivery characterizes the wallet's two
+pre-send checks. A publication or deposit leaves this list unchanged. -/
+theorem fresh_after_delivery {c : Scheme} {s t : Vault} {p : Statement}
+    (d : Delivered c s t p) (x : Statement) :
+    Fresh t x ↔ Fresh s x ∧ DisjointInputs x p := by
+  simp only [Fresh, d.burns, List.mem_cons, not_or, DisjointInputs]
+  constructor
+  · rintro ⟨z, z', ne, ⟨aa, ab, fa⟩, ba, bb, fb⟩
+    exact ⟨⟨z, z', ne, fa, fb⟩, aa, ab, ba, bb⟩
+  · rintro ⟨⟨z, z', ne, fa, fb⟩, aa, ab, ba, bb⟩
+    exact ⟨z, z', ne, ⟨aa, ab, fa⟩, ba, bb, fb⟩
+
+/-- A successful spend after delivery cannot reuse either input, including
+the dummy. This follows from the live guard even with intervening deposits. -/
+theorem spend_after_delivery {c : Scheme} {s t u v : Vault} {p x : Statement} {ok : Bool}
+    (d : Delivered c s t p) (h : Extends t u) (spent : applySpend u x ok = some v) :
+    Fresh s x ∧ DisjointInputs x p := by
+  unfold applySpend at spent
+  split at spent
+  · next live =>
+    obtain ⟨z, z', ne, a, b⟩ := live.2.1
+    exact (fresh_after_delivery d x).mp
+      ⟨z, z', ne, fun m => a (h.burns m), fun m => b (h.burns m)⟩
+  · contradiction
+
 /-- Funding pattern from pool5-exit-funded. The original reserve covers
 the note and some remaining liability. A new deposit changes the published
 prefix before the exit. No liquidity, freshness or root hypothesis on
@@ -381,11 +407,7 @@ theorem after_deposit {c : Scheme} {sender receiver : Statement → Bool}
       v.received a = s.received a + r.note.amount.toNat := by
   let u := deposit c t leaf extra
   have d := delivered send
-  have live : Fresh u x := by
-    obtain ⟨z, z', ne, fa, fb⟩ := fresh
-    obtain ⟨aa, ab, ba, bb⟩ := apart
-    exact ⟨z, z', ne, by simp [u, deposit, publish, d.burns, aa, ab, fa],
-      by simp [u, deposit, publish, d.burns, ba, bb, fb]⟩
+  have live : Fresh u x := (fresh_after_delivery d x).mpr ⟨fresh, apart⟩
   have size : u.tree.length ≤ vaultMaxLeaves := by
     have len : p.insertions.length ≤ 3 := List.length_filter_le _ _
     simp only [u, deposit, publish, d.append, List.length_append, List.length_singleton]
@@ -422,6 +444,8 @@ theorem funded_example {c : Scheme} {sender receiver : Statement → Bool}
       fresh apart capacity (by omega)
   rw [value] at paid credit
   exact ⟨v, success, paid, balance, credit⟩
+
+#assert_std_axioms fresh_after_delivery spend_after_delivery after_deposit
 
 end Dreggference.Evm.P3PaymentEffects
 #print axioms Dreggference.Evm.P3PaymentEffects.settlement

@@ -582,6 +582,18 @@ theorem SlabSound.and' {w : Nat → BitVec 64} {α : Type} {m : SlabM α} {P Q :
     (h : SlabSound w m P) (h' : SlabSound w m Q) : SlabSound w m fun a => P a ∧ Q a :=
   ⟨fun s hs => ⟨h.hold s hs, h'.hold s hs⟩⟩
 
+/-- Keep the builder state at a cut in a batch. The continuation can read the
+actual result array and all its rows at once, even when later rows have
+already been appended. -/
+theorem stepRows {w : Nat → BitVec 64} {α β : Type} (m : SlabM α)
+    {k : α → SlabM β} {Q : β → Prop}
+    (cont : ∀ a s, (m.run s).1 = a → (m.run s).2.RowsSat w → SlabSound w (k a) Q) :
+    SlabSound w (m >>= k) Q := by
+  refine ⟨fun s hs => ?_⟩
+  simp only [SlabM.run_bind] at hs ⊢
+  have rows := sat_mono ((k (m.run s).1).lawful (m.run s).2) hs
+  exact (cont _ s rfl rows).hold (m.run s).2 hs
+
 theorem finalW_sound (w : Nat → BitVec 64) (ins : List WWord) (T : StorS) (fin : Array (List SlabLin)) :
     ∀ (i : Nat) (ss : List Nat), (∀ k < ss.length, (fin.getD (i + k) zeros4).length = 4) →
       SlabSound w (finalW ins T fin i ss) (fun _ => ∀ k s, ss[k]? = some s →
@@ -598,6 +610,23 @@ theorem finalW_sound (w : Nat → BitVec 64) (ins : List WWord) (T : StorS) (fin
     | succ k =>
       have := ih k s' (by simpa using hk)
       rwa [show i + 1 + k = i + (k + 1) by omega] at this
+
+/-- Read the transfer rows at the returned array. The same array supplies
+both the numeric balances for execution and the limb widths for finalW. -/
+theorem moves_of_rows (w : Nat → BitVec 64) (L : List Entry) (m : Nat)
+    (ss : List (Nat × Nat)) (o : Nat) (cur : Array (List SlabLin)) (cv : Nat → Nat)
+    (idx : ∀ t ∈ ss, t.1 < m ∧ t.2 < m) (size : cur.size = m)
+    (start : ∀ j < m, (cur.getD j zeros4).length = 4 ∧ linsVal w (cur.getD j zeros4) = cv j)
+    (fin : Array (List SlabLin)) (s : SlabSt)
+    (returned : ((stepsW L o ss cur).run s).1 = fin)
+    (rows : ((stepsW L o ss cur).run s).2.RowsSat w) :
+    Moves (postedOf w L) m o ss cv (fun j => linsVal w (fin.getD j zeros4)) ∧
+      ∀ j < m, (fin.getD j zeros4).length = 4 := by
+  subst fin
+  obtain ⟨hm, hl⟩ := stepsW_sound w L m ss o cur cv idx size start
+  exact ⟨hm.hold s rows _ (fun _ _ => rfl), hl.hold s rows⟩
+
+#assert_std_axioms stepRows moves_of_rows
 
 #assert_std_axioms stepsW_sound finalW_sound
 
@@ -887,11 +916,13 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
       simp [Array.getD_eq_getD_getElem?, List.getD_eq_getElem?_getD, hj']
     rw [e]
     exact ⟨hin4 _, rfl⟩
-  obtain ⟨hs1, hs2⟩ := stepsW_sound w L P.m P.steps (1 + 3 * P.m)
+  apply stepRows (stepsW L (1 + 3 * P.m) P.steps
+    (P.held.map fun s => linsOf (in4 (insOf P.B.nIns) ((P.T.slot s).o + 4))).toArray)
+  intro fin st₀ returned rows
+  obtain ⟨hmoves, hfl⟩ := moves_of_rows w L P.m P.steps (1 + 3 * P.m)
     (P.held.map fun s => linsOf (in4 (insOf P.B.nIns) ((P.T.slot s).o + 4))).toArray
     (fun j => (P.T.slot (P.held.getD j 0)).vB w (insOf P.B.nIns)) (fun t ht => by simpa using hidx t ht)
-    (by simp [Plan.m]) hcur
-  apply (SlabSound.and' hs1 hs2).step; intro fin ⟨hmoves, hfl⟩
+    (by simp [Plan.m]) hcur fin st₀ returned rows
   apply (finalW_sound w _ P.T fin 0 P.held (fun k hk => by rw [Nat.zero_add]; exact hfl k hk)).step; intro _ hfin
   apply (digestW_sound w L hL _ _ (by simp [hql])).step; intro _ hdig
   refine (emitRow_sound w _).weaken fun _ hcount => ?_
@@ -929,7 +960,7 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
     · have := htail _ (List.mem_map.2 ⟨k - batchLen P.m P.n, List.mem_range.2 (by omega), rfl⟩)
       rw [eqLin_sat_iff, WWord.eval_lin, eval_zero, Nat.add_sub_cancel' h1] at this
       exact this
-    · exact Moves.named hm (hmoves _ fun _ _ => rfl) (fun t ht => by simpa using hidx t ht)
+    · exact Moves.named hm hmoves (fun t ht => by simpa using hidx t ht)
   · rw [hdig', hdig]
   · rw [eqLin_sat_iff, WWord.eval_lin, eval_const] at hcount
     rw [← hcount, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_append_right (by omega), hpl,
@@ -944,7 +975,7 @@ theorem batchBody_sound (w : Nat → BitVec 64) (P : Plan) (hP : P.okRest = true
     refine batch_of_facts w P hP (postedOf w L) ho hcl hr1 hbe haf ?_ ?_ (fun k s hs => ?_)
       (fun j => (P.T.slot (P.held.getD j 0)).vB w (insOf P.B.nIns))
       (fun j => linsVal w (fin.getD j zeros4)) (fun k s hs => by simp only [hget k s hs]) (fun k s hs => ?_)
-      (hmoves _ fun _ _ => rfl) T0 st hT0 hr0
+      hmoves T0 st hT0 hr0
     · simp only [Prod.mk.injEq]
       refine ⟨hnn, hbb, ?_⟩
       have := eqRows_vals w (P.A.c' (insOf P.B.nIns)) (P.A.c (insOf P.B.nIns)) (by rw [AcctS.c', AcctS.c, in4_length, in4_length]) hcc
