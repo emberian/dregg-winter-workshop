@@ -317,7 +317,8 @@ def finish (d : Run) : M Codec.Region := do
           text := s.text, input := s.mapped, call := s.call, access := s.access
           haltWire := 0, exitWire := s.regs[0]!}
 
-def compileWith (optimize : PackedIrProg → PackedIrProg) (d : Run) : Except String (Codec.Witness × Builder) := do
+def compileOpened (optimize : PackedIrProg → PackedIrProg) (d : Run) :
+    Except String (Codec.Key × Codec.Witness × Builder) := do
   let (im,p) ← program d
   let fp : UInt64 := if p.version.manualStackFrameBump then 0x200040000 else 0x200001000
   unless d.vasAdjust && d.status == 0 && d.entryPc == p.entryPc && d.version == versionId p.version &&
@@ -366,7 +367,10 @@ def compileWith (optimize : PackedIrProg → PackedIrProg) (d : Run) : Except St
     -- length, the instruction data, then the program id.
     let len := (readU64LE tail.data 8).toNat
     if 16 + len + 32 == tail.data.size then ix := tail.data.extract 16 (16+len)
-  return (⟨k.encode,d.cu.toUInt64,(d.cu-d.cuLeft).toUInt64,d.r0,d.heapSize.toUInt64,d.regs[2]!,
+  return (k,⟨k.encode,d.cu.toUInt64,(d.cu-d.cuLeft).toUInt64,d.r0,d.heapSize.toUInt64,d.regs[2]!,
     ix,accounts,s.calls,s.ops,#[⟨0,s.ws.size,#[s.ws]⟩]⟩,s)
+
+def compileWith (optimize : PackedIrProg → PackedIrProg) (d : Run) : Except String (Codec.Witness × Builder) :=
+  Prod.snd <$> compileOpened optimize d
 
 end SolanaLift.TrjittBatch.Emit

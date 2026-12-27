@@ -47,6 +47,21 @@ those conditions. The Rust proof has no signed message, ledger-account
 continuity, or Evidence fold. A ClosingBook child requires those joins
 and a SemVM LastWireProof.
 
+## Runtime admission
+
+`SolanaLift.TrjittBatch.admit` reopens a
+record using the runtime's selected ELF, invocation, feature set, and
+meter. It loads and serializes from that transaction, checks the emitted
+key and witness, and returns an `Admitted` value carrying the local and
+balance proofs. `Admitted.batch` constructs a satisfied decoded batch
+for any nonempty family of these values. `fromRuntime` can start from
+the installed SVM instead of a record. It captures handler byte changes
+and checks them again at admission.
+
+The mapped test exercises both timed transactions plus SPL CloseAccount
+and the counter's System Program CPI. CloseAccount changes the account
+length at write-back. Its VM input mappings stay fixed while it runs.
+
 ## Reproducing the paired run on a build worker
 
 With the workshop artifacts generated, from the workspace root, use a
@@ -59,14 +74,17 @@ export DSIG_THREADS=4
 export TRJITT_RUNS="$PWD"
 TRJITT_SPARSE=1 cargo test --locked --profile measure -p panzk-zkvm \
   --test sbpf_cfg_cost paired_trjitt_runs -- --nocapture
-(cd solana-lift/lean && lake build solana-trjitt-batch)
+(cd solana-lift/lean && lake build solana-trjitt-batch solana-trjitt-mapped-test)
 for name in counter checked
 do
   solana-lift/lean/.lake/build/bin/solana-trjitt-batch "$name.bin" "$name.wit"
 done
+solana-lift/lean/.lake/build/bin/solana-trjitt-mapped-test \
+  dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so counter.bin \
+  solana-lift/programs/spl_token.so checked.bin .
 cargo test --locked --profile measure -p dsig-slab --lib sbpf_cfg_memory_calls
 cargo run --locked --profile measure -p dsig-slab --features test-tamper \
-  --example trjitt_batch -- counter.wit checked.wit
+  --example trjitt_batch -- counter.wit checked.wit close.wit tip.wit
 ```
 
 The sparse timer sums independent proofs. The batch timer covers

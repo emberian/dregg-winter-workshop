@@ -215,3 +215,7 @@ root = "SolanaTokenFrames"
 [[lean_exe]]
 name = "solana-trjitt-batch"
 root = "SolanaTrjittBatch"
+
+[[lean_exe]]
+name = "solana-trjitt-mapped-test"
+root = "SolanaTrjittMappedTest"

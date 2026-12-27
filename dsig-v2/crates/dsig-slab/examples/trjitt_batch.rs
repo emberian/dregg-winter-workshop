@@ -38,6 +38,11 @@ fn measure(name: &str, runs: &[InvocationWitness]) {
         // Keep the image self-consistent. The actual write must still be refused.
         changed.after.clone_from(&changed.before);
         assert!(verify_trjitt_batch(&keys, &wrong, &proof).is_err());
+        if !s.invocations[0].calls.is_empty() {
+            let mut wrong = s.clone();
+            wrong.invocations[0].calls.remove(0);
+            assert!(verify_trjitt_batch(&keys, &wrong, &proof).is_err());
+        }
         let mut wrong = s.clone();
         wrong.invocations[0].initial_r2 ^= 1;
         assert!(verify_trjitt_batch(&keys, &wrong, &proof).is_err());
@@ -57,11 +62,13 @@ fn measure(name: &str, runs: &[InvocationWitness]) {
 }
 
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert!(
+        matches!(args.len(), 2 | 4),
+        "counter.wit checked.wit [close.wit tip.wit]"
+    );
     let mut items = vec![];
-    for (name, path) in ["counter", "checked"]
-        .into_iter()
-        .zip(std::env::args().skip(1))
-    {
+    for (name, path) in ["counter", "checked"].into_iter().zip(&args) {
         let mut bytes = std::fs::read(path).unwrap();
         let key = Registration::from_compiler(&bytes).unwrap();
         let run = key.witness(&bytes).unwrap();
@@ -95,4 +102,24 @@ fn main() {
     assert_eq!(items.len(), 2);
     items.push(items[0].clone());
     measure("mixed", &items);
+    if let [_, _, close, tip] = args.as_slice() {
+        let mut calls = Vec::new();
+        for path in [close, tip] {
+            let w = std::fs::read(path).unwrap();
+            let reg = Registration::from_compiler(&w).unwrap();
+            let run = reg.witness(&w).unwrap();
+            assert!(!run.statement().calls.is_empty());
+            calls.push(run);
+        }
+        assert_eq!(calls[0].statement().ix_data, [9]);
+        assert_eq!(calls[1].statement().ix_data, [3, 7]);
+        assert!(
+            calls[1]
+                .statement()
+                .calls
+                .iter()
+                .any(|c| matches!(c.key, 0xa22b9c85 | 0xd7449092) && c.result == 0)
+        );
+        measure("calls", &calls);
+    }
 }
