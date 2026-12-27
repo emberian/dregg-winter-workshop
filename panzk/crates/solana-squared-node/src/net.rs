@@ -23,7 +23,8 @@
 //! **Operators.** `/health` answers while the process runs, `/ready` when it can do its work and otherwise with 503 and why ([`crate::health`]), `/status`
 //! says how it stands, and `/metrics` says it to Prometheus.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,6 +155,8 @@ struct Effects {
 struct Said {
     /// Whether it goes by the queue of [`is_bulk`].
     bulk: bool,
+    /// [`says`].
+    says: Option<Says>,
     body: Mutex<Body>,
 }
 
@@ -168,7 +171,7 @@ enum Body {
 
 impl Said {
     fn new(msg: WireMsg) -> Arc<Self> {
-        Arc::new(Said { bulk: is_bulk(&msg), body: Mutex::new(Body::Msg(msg)) })
+        Arc::new(Said { bulk: is_bulk(&msg), says: says(&msg), body: Mutex::new(Body::Msg(msg)) })
     }
 
     /// The body of `POST /peer`. Its signature is another for each peer, and is no part of it.
@@ -215,14 +218,50 @@ impl Said {
 /// What waits to be sent to a peer, each with when it was said, and how many did not fit: what a round is made of, and what [`is_bulk`].
 #[derive(Clone)]
 struct Queue {
-    tx: [mpsc::Sender<(Instant, Arc<Said>)>; 2],
+    tx: [mpsc::Sender<Waits>; 2],
     lost: Arc<[AtomicU64; 2]>,
+    /// What waits, or was sent and has no answer yet.
+    there: Arc<Mutex<HashSet<Says>>>,
+}
+
+type Waits = (Instant, Arc<Said>, Option<Place>);
+
+/// What a message says that is sent again and again until its peer has answered: its kind, and what it is of.
+type Says = (u8, u64, u64);
+
+/// A member checks the proofs of a batch for as long as it takes, twenty seconds for five private orders, and is asked for its word of it twice a second, with a strip of 19 MB each time.
+/// One of each is enough: another is taken when that one was answered, or was too old to be sent.
+fn says(m: &WireMsg) -> Option<Says> {
+    Some(match m {
+        WireMsg::PublishDaStrip { seq, .. } => (0, *seq, 0),
+        WireMsg::CertifySettledBatch { at_seq, .. } => (1, *at_seq, 0),
+        WireMsg::RequestTicketRelease { batch_wire_hex, public_hex, .. } => {
+            let mut h = std::hash::DefaultHasher::new();
+            batch_wire_hex.hash(&mut h);
+            (2, h.finish(), public_hex.is_some().into())
+        }
+        WireMsg::FetchTicketColumn { slab, ticket, of } => (3, u64::from(*slab) << 32 | u64::from(*ticket), of.map_or(0, |m| 1 + u64::from(m))),
+        _ => return None,
+    })
+}
+
+/// The place of a message in [`Queue::there`], for as long as it is in the queue or with its peer.
+struct Place(Arc<Mutex<HashSet<Says>>>, Says);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
 }
 
 impl Queue {
     fn put(&self, at: Instant, msg: Arc<Said>) {
         let of = usize::from(msg.bulk);
-        if self.tx[of].try_send((at, msg)).is_err() {
+        let place = match msg.says {
+            Some(s) if !self.there.lock().unwrap_or_else(|e| e.into_inner()).insert(s) => return,
+            s => s.map(|s| Place(self.there.clone(), s)),
+        };
+        if self.tx[of].try_send((at, msg, place)).is_err() {
             self.lost[of].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -298,7 +337,8 @@ impl Effects {
     #[cfg(feature = "liars")]
     fn lie(&self, to: PeerId, msg: &WireMsg) {
         if let Some(other) = crate::liar::second(crate::liar::of_this_process(), self.stakes_key.as_ref(), to, msg) {
-            self.queue(to, Said::new(other));
+            // It says two things of one batch, and both are to go out.
+            self.queue(to, Arc::new(Said { bulk: is_bulk(&other), says: None, body: Mutex::new(Body::Msg(other)) }));
         }
     }
 
@@ -468,7 +508,7 @@ fn core_loop(
                             && let Ok(bytes) = frame::prime(fx.me, &order)
                         {
                             fx.seats.opens.orders.lock().unwrap_or_else(|e| e.into_inner()).keep(order);
-                            let msg = Arc::new(Said { bulk: true, body: Mutex::new(Body::Written(Ok(bytes))) });
+                            let msg = Arc::new(Said { bulk: true, says: None, body: Mutex::new(Body::Written(Ok(bytes))) });
                             for i in &fx.committee {
                                 fx.queue(PeerId::Committee(*i), msg.clone());
                             }
@@ -751,7 +791,7 @@ impl Opens {
     /// The queues of what is sent to `to`, until the node stops or they are dropped.
     fn outbox(&self, rt: &tokio::runtime::Handle, to: PeerId, way: Way) -> Queue {
         let ((round, rounds), (bulk, bulks)) = (mpsc::channel(PEER_QUEUE), mpsc::channel(PEER_QUEUE));
-        let q = Queue { tx: [round, bulk], lost: Arc::default() };
+        let q = Queue { tx: [round, bulk], lost: Arc::default(), there: Arc::default() };
         let lost = q.lost.clone();
         let (out, mut stopping) = (Outbox { to, way, by: self.clone() }, self.stop.clone());
         rt.spawn(async move {
@@ -769,9 +809,9 @@ struct Outbox {
 
 impl Outbox {
     /// Send a peer the messages of one queue in order, and take what it answers.
-    async fn run(&self, mut rx: mpsc::Receiver<(Instant, Arc<Said>)>, lost: &AtomicU64) {
+    async fn run(&self, mut rx: mpsc::Receiver<Waits>, lost: &AtomicU64) {
         let (mut stale, mut said, mut last) = (0u64, None::<Instant>, None::<(usize, String, Duration)>);
-        while let Some((at, msg)) = rx.recv().await {
+        while let Some((at, msg, _place)) = rx.recv().await {
             let waited = at.elapsed();
             if waited > STALE || lost.load(Ordering::Relaxed) > 0 {
                 stale += u64::from(waited > STALE);
@@ -2981,6 +3021,31 @@ mod tests {
         let first = got.recv_timeout(Duration::from_secs(20)).unwrap();
         assert!(first.contains("fetch_handoffs") && first.contains("40"), "{first}");
         assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    /// A member that is long about its word is asked for it twice a second, and has each question once until it answers.
+    #[test]
+    fn what_waits_for_a_peer_already_is_not_put_there_again() {
+        let (rt, (lets, waits)) = (one_worker(), std_mpsc::channel());
+        let (q, got, _stops) = listens(&rt, waits);
+        let next = || got.recv_timeout(Duration::from_secs(20)).expect("a message");
+        let ask = |ticket| q.put(Instant::now(), Said::new(WireMsg::FetchTicketColumn { slab: 0, ticket, of: None }));
+        q.put(Instant::now(), Said::new(WireMsg::ChainBlocks { blocks_hex: vec![], locks_hex: vec![], begins: false }));
+        assert!(next().contains("chain_blocks"));
+        for _ in 0..40 {
+            ask(7);
+            ask(8);
+        }
+        assert_eq!((q.tx[1].max_capacity() - q.tx[1].capacity(), q.there.lock().unwrap().len()), (2, 2));
+        lets.send(()).unwrap();
+        assert!(next().contains("7") && next().contains("8"));
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+        // It has answered: the same may be asked again. One that is too old to be sent keeps no place either.
+        assert!(q.there.lock().unwrap().is_empty());
+        q.put(Instant::now().checked_sub(2 * STALE).unwrap(), Said::new(WireMsg::FetchTicketColumn { slab: 0, ticket: 9, of: None }));
+        std::thread::sleep(Duration::from_millis(300));
+        ask(9);
+        assert!(next().contains("9"));
     }
 
     /// Neither blocks of four megabytes that a peer does not answer nor thousands of questions hold up a vote, what is behind them waits its turn, and a certificate stays behind the proposal that it is of.
