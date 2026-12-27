@@ -140,7 +140,7 @@ reference construction from the definitions otherwise.
 Let $P$ be well formed with $m < 2^{32}$. A public input of the emitted constraint system is satisfiable if and only if it is
 the list of the $2n$ status bits of the well-founded model. For every array of truth values and every array of
 numbers, both of length $n$, a satisfying assignment with these truth values as public input and these numbers in the
-rank words exists if and only if the single-rank checker accepts them. If the flat scan accepts a certificate, the assignment that the
+rank words exists if and only if the single-rank scan over lists accepts them. If the flat scan accepts a certificate, the assignment that the
 witness function computes from it satisfies the system and carries its ranks. The first statement holds for the two-level circuit as well.
 \leanpart{\lean{emitWfsSingleRankCircuit\_sat\_iff}, \lean{emitWfsSingleRankCircuit\_rank\_iff},
 \lean{emitWfsSingleRankCircuit\_eval\_witness}, \lean{emitWfsDualRankCircuit\_sat\_iff}.}
@@ -149,8 +149,8 @@ system that is applied to it.
 \end{res}
 
 \begin{res}[size]\label{res:size}
-The emitted system has the numbers of words, AND constraints and lookups given in Section~\ref{sec:circuit}, and $M$ is the least power of
-two that is at least $\max(m, 2)$ if $m < 2^{32}$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
+For every program, the emitted system has the numbers of words, AND constraints and lookups given in Section~\ref{sec:circuit}, where $M$ is the length of its
+table. If $m < 2^{32}$, then $M$ is the least power of two that is at least $\max(m, 2)$. For the guarded chain and every $n > 0$, the system has between $26n$ and $39n$ words. The
 unrolling into two reduct layers per round has $2k(n + m + L)$ gates for $k$ rounds, and at $k = \lfloor n/2 \rfloor + 1$ it computes $\Ts$ and has between $5n^2$ and
 $18n^2$ gates.
 \leanpart{\lean{emitWfsSingleRankCircuit\_size}, \lean{ruleArenaLen\_least},

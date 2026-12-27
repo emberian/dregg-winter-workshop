@@ -149,9 +149,10 @@ $\G(\{a\}) = \{a, c, x, y, z\}$ and $\G^2(\{a\}) = \{a, c\}$, and a third round 
 $\Ts = \{a, c\}$ and $\Fs = \{b, p, q\}$, and $x$, $y$ and $z$ are undefined.
 
 The original definition~\cite{vangelder1991wfs} builds both sets at once. A set $X$ is \emph{unfounded} with respect to
-$(T, F)$ if every rule for an atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. The atoms of $X$
-can then only support each other, and $\At \setminus \G(T)$ is the greatest such set whenever $F$ is disjoint from
-$\G(T)$. The operator
+$(T, F)$ if every rule for an atom of $X$ has a positive premise in $X \cup F$ or a negated atom in $T$. If $F$ is
+disjoint from $\G(T)$, no atom of $X$ can be the first of $X$ to be derived in $P^T$, so $X$ lies outside $\G(T)$. The set
+$\At \setminus \G(T)$ is itself unfounded, and therefore the greatest such set. The proof of Theorem~\ref{thm:exact} uses the case
+$F = \emptyset$. The operator
 \begin{align*}
 W_P(T, F) = \bigl(&\{\, h : \text{a rule for $h$ has a true body in $(T, F)$} \,\},\\
  &\At \setminus \G(T)\bigr)
@@ -179,8 +180,8 @@ $\Theta(n^2)$ steps.
 \centering
 \input{figures/spine}
 \caption{The guarded chain~\eqref{eq:guarded} for $n = 6$. Solid arrows are positive dependencies, dashed arrows
-negative ones, from a rule's head to its body. Grey atoms are false, white atoms true. The rounds advance by two atoms at a time, and the only rank is
-$r(a_i) = i$.}\label{fig:spine}
+negative ones, from a rule's head to its body. Grey atoms are false, white atoms true. Round $k$ finds $a_{2k-2}$ false, since $\G(A_{k-1})$ is the first
+overestimate without it, and then $a_{2k-1}$ true. Round 4 returns its argument. The only rank is $r(a_i) = i$.}\label{fig:spine}
 \end{figure}
 
 \para{What a check has to establish.} An interpretation $(T, F)$ is the well-founded model if and only if it decides
@@ -273,24 +274,25 @@ and precedes every undefined atom, or undefined with a smaller $\ell$. \qed
 \caption{The two cycles of program~\eqref{eq:example} under the three tests of Definition~\ref{def:cert}. A solid
 arrow is a positive dependency, a dashed arrow a negative one. On the positive cycle, true or undefined atoms need
 strictly descending positive premises, which a cycle does not have, while false atoms pass with equal ranks. On the
-negative cycle, a true atom and a false atom would each need the other to be earlier, while undefined atoms pass at any
-rank, because in the reduct by the true atoms both rules are facts.}\label{fig:cycles}
+negative cycle, a true atom and a false atom would each need the other to be earlier, while the undefined pair passes without a
+comparison between $x$ and $y$, because in the reduct by the true atoms both rules are facts. Only the rule for $z$ bounds a rank here:
+$z \leftarrow x, c$ needs $r(x) < r(z)$.}\label{fig:cycles}
 \end{figure}
 
 \para{The role of each comparison.} Figure~\ref{fig:cycles} shows the tests on the two cycles of
 program~\eqref{eq:example}. On the positive cycle, strictness in tests~(1) and~(3) refuses both atoms true and
 both atoms undefined, and the weak comparison in test~(2) admits both false, with equal ranks. On the negative cycle,
-strictness in tests~(1) and~(2) refuses the two stable models~\cite{gelfond1988stable}: with $x$ true and $y$ false, each
+strictness in tests~(1) and~(2) refuses both stable models~\cite{gelfond1988stable} of the program: with $x$ true and $y$ false, each
 needs the other earlier. Test~(3) makes ``undefined'' a claim that has to be supported. Without it, the program
 $p \leftarrow p$ passes with $p$ undefined.
 
 Without the ranks, the tests say that an atom is true, false or undefined as the bodies of its rules are, which makes the
-interpretation a fixpoint of Fitting's three-valued operator~\cite{fitting1985kripke}. Program~\eqref{eq:example} has
+interpretation a fixpoint of Fitting's three-valued operator~\cite{fitting1985kripke}. Among the $3^8$ interpretations of program~\eqref{eq:example}, enumeration finds
 nine of those: $p$ and $q$ both true, both false or both undefined, combined with $(x, y, z)$ true, false, true, or false,
 true, false, or all undefined. With the ranks, one of the nine remains (Result~\ref{res:example}).
 
 \para{Tightness of the range.} A fixed-width encoding needs $\lceil \log_2 n \rceil$ bits per atom, and no smaller range
-suffices for these tests. In the program with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$ for
+suffices for these tests. For $n > 0$, in the program with the fact $a_0$ and the rules $a_{i+1} \leftarrow a_i$ for
 $i + 1 < n$, every atom is true, and test~(1) forces $r(a_0) < r(a_1) < \dots < r(a_{n-1})$. Since ranks are below $n$,
 the only certificate has $r(a_i) = i$ (Result~\ref{res:strict}). The guarded chain~\eqref{eq:guarded} has the same unique
 rank, although it is a single component (Result~\ref{res:rounds}).
@@ -338,16 +340,16 @@ bytes, and the ranks are 32-bit words. The checker first tests that the arrays h
 offsets start at zero, do not decrease and end at the length of the premise arrays.
 
 \para{One scan.} Tests~(1) and~(3) ask, for an atom, whether \emph{some} rule supports it. Closure and
-test~(2) ask something of \emph{every} rule. A Boolean mark per atom records that a support has appeared, so the
+test~(2) ask something of \emph{every} rule. Boolean marks on the atoms record that a support has appeared, so the
 certificate need not name a supporting rule. For each rule the scan folds over the premises and maintains five Booleans:
 the atoms are in range; the body is true; the body is true and strictly earlier than the head; the rule is blocked in the
 sense of test~(2); and no negated atom is true while every positive premise is not false and strictly earlier. The input
 is refused if an atom is out of range, if a body is true and its head is not, or if a head is false and its rule is not
-blocked. The third and the fifth Boolean set the marks of the head for tests~(1) and~(3). A final pass over the atoms
-refuses an invalid truth value, a rank that is not below $n$, and an atom whose required mark is missing.
+blocked. Each atom has two marks, which the third and the fifth Boolean set for the head of the rule. A final pass over the atoms
+refuses an invalid truth value, a rank that is not below $n$, a true atom without both marks, and an undefined atom without the second.
 
-The scan visits each rule and each literal occurrence once. Stated on lists of rules, with one mark per atom, the same algorithm makes exactly $2n + m + L$ loop
-iterations: one for each mark initialized, each rule, each literal and each atom of the final pass. This is $33$ for
+The scan visits each rule and each literal occurrence once. The scan over lists of rules keeps a single mark per atom, set by the third or the fifth Boolean as the
+truth value of the head requires. On arrays of length $n$ with $0 < n < 2^{32}$ it makes exactly $2n + m + L$ loop iterations: one for each mark initialized, each rule, each literal and each atom of the final pass. This is $33$ for
 program~\eqref{eq:example}. The scan accepts exactly the certificates of Definition~\ref{def:cert}, on every input
 (Result~\ref{res:checker}).
 
@@ -382,9 +384,9 @@ occurrence has the auxiliary words of its comparisons and one bit that says whet
 \para{Comparisons.} For words $x$, $y$ and a third word $c$, the AND constraint
 \[ (x \oplus y) \wedge \bigl(y \oplus (c \ll 1)\bigr) \;=\; c \oplus (c \ll 1) \]
 holds exactly if $c$ is the word of borrows of the subtraction $x - y$, and then the highest bit of $c$ is $1$
-exactly if $x < y$ as unsigned numbers. Every ``$<$'' and ``$\le$'' of the tests
-is one such borrow word, defined by this constraint, and one more constraint on its highest bit. For ``$\le$'' the
-operands are exchanged.
+exactly if $x < y$ as unsigned numbers. A comparison ``$<$'' is one such borrow word, defined by this constraint, whose highest bit enters
+the constraints that depend on it. For ``$\le$'' the operands are exchanged and the bit is negated. A positive premise has three
+comparisons, one for each test. A negated atom has one, $r(c) < r(a)$, which serves both support and blocking.
 
 \para{The tests as constraints.} For a rule, the constraints force $v_1 = 1$ to imply that every positive premise
 is true and every negated atom false, each with a smaller rank than the head, and $v_3 = 1$ to imply that no
@@ -396,7 +398,7 @@ atom as its head and $v_1 = 1$, and if $f = 0$, the second must carry this atom 
 meets the second condition, since its support for test~(1) is a support for test~(3).
 
 \para{Size.} Let $L^{+}$ and $L^{-}$ be the numbers of positive and negative literal
-occurrences and $M$ the least power of two that is at least $\max(m, 2)$. The emitted system has
+occurrences and $M$ the length of the lookup table, which for $m < 2^{32}$ is the least power of two that is at least $\max(m, 2)$. The emitted system has
 \begin{align*}
 & 10n + M + 2m + 7L^{+} + 5L^{-} \ \text{words,}\\
 & 11n + 6m + 11L^{+} + 8L^{-} + (M - m) \ \text{AND constraints}
@@ -412,8 +414,8 @@ One consequence step already saturates each reduct of this program, so no layer 
 $\lfloor n/2 \rfloor + 1$ rounds the unrolling has between $5n^2$ and $18n^2$ Boolean gates, while the certificate circuit has between
 $26n$ and $39n$ words (Result~\ref{res:size}).
 
-\para{Both directions, constructively.} A public input is satisfiable if and only if it is the status vector of the
-well-founded model. For any status vector and ranks, an assignment that satisfies the system and carries these
+\para{Both directions, constructively.} Let $P$ be well formed with $m < 2^{32}$. A public input is satisfiable if and only if it is the status vector of the
+well-founded model. For any $n$ truth values and $n$ ranks, an assignment that satisfies the system and carries these
 ranks exists if and only if the checker of Section~\ref{sec:solver} accepts them (Result~\ref{res:circuit}). From a satisfying
 assignment one reads the rank words. Conversely, a certificate determines the borrow words, the rule bits and the
 blocking bits, and the scan finds a supporting rule for each atom that needs one. The function that computes the assignment

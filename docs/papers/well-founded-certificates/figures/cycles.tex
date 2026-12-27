@@ -30,6 +30,6 @@
 \foreach \y/\s/\t/\k/\w in {
   0.39/{$x$ true, $y$ false}/{(1), (2)}/{$r(y) < r(x) < r(y)$}/refused,
   -0.03/{$x$, $y$ false}/{(2)}/{$y$ true and $x$ true}/refused,
-  -0.45/{$x$, $y$ undefined}/{(3)}/{no comparison of ranks}/accepted} {
+  -0.45/{$x$, $y$ undefined}/{(3)}/{no order of $x$ and $y$}/accepted} {
   \node[c] at (\xs,\y) {\s}; \node[c] at (\xt,\y) {\t}; \node[c] at (\xc,\y) {\k}; \node[v] at (\xv,\y) {\w};}
 \end{tikzpicture}

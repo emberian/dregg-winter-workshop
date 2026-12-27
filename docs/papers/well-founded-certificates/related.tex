@@ -25,8 +25,8 @@ attribute to Fages~\cite{fages1994consistency}.
 
 \para{Certificates and justifications.} Thapa gives certificates for the won, lost and drawn positions of a
 win-move game, and reaches programs through a compilation of a fixed program and a database into such a
-game~\cite{thapa2026causal}. Won and lost positions share one strict rank, and a draw is certified by a set of positions without a rank, each with a
-successor in the set and with all its other successors won. A game has no positive recursion, so its draws need no
+game~\cite{thapa2026causal}. Won and lost positions share one strict rank. A draw at $q$ is certified by ranked sets $W^{+}$ and $W^{-}$ of won and lost positions together with a set $Z$
+that contains $q$ and is disjoint from both, such that every position in $Z$ has at least one successor in $Z$ and all its successors outside $Z$ are in $W^{+}$. A game has no positive recursion, so its draws need no
 rank. The rules of a program do, as $p \leftarrow p$ shows, and test~(3) ranks undefined atoms for that reason.
 Justifications explain why an atom has its truth
 value~\cite{pontelli2009justifications} and have been developed into a semantic
