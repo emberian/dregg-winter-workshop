@@ -1919,20 +1919,16 @@ fn a_member_whose_disk_is_full_signs_nothing_and_says_so() {
 
 // --- What a member that was away does not know ---
 
-/// A treasury's circuit is admitted while a member is down. When it is back, another is down, and the quorum for the treasury's payment is
-/// exactly the ones left: the member gets the state and the circuit's certificate from the others, checks them, and signs.
-#[test]
-fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
-    let c = cluster((4, 1), |_| ());
-    let mut s = Sim::new(&c, 5, 0, None);
+/// Admit and fund a treasury while `member` is away, then bring it back with a payment ready to propose.
+fn payment_after_missed_admission(s: &mut Sim, member: u32, total: u64) -> (Treasury, MempoolAction) {
     let artifacts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../panzk-zkvm/artifacts");
     let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| artifacts.join("../../../../target/solana-squared-certs"), PathBuf::from);
     let v1 = Candidates::load(&artifacts, Some(&kept)).unwrap().v1;
     let floor = interface(&artifacts).unwrap().floor_digest(&v1.floor);
     let t = Treasury { address: Treasury::home(&floor, &v1.circuit, &user(22)), floor, owner: user(22), circuit: v1.circuit.clone(), released: 0 };
-    let (key, away, other) = (key_of(&t.address), PeerId::Committee(2), PeerId::Committee(0));
+    let (key, away) = (key_of(&t.address), PeerId::Committee(member));
 
-    s.until("batch 0", 30_000, |s| s.vault().seq == 1 && s.open() == Some(1));
+    let start = s.open().unwrap();
     s.down(away, false);
     let made = s.submit(MempoolAction::TreasuryCreate {
         owner_pubkey_hex: hex::encode(address(&t.owner)),
@@ -1941,15 +1937,14 @@ fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
         statement_words: v1.statement.clone(),
         zolean_cert_hex: hex::encode(&v1.cert),
     });
-    s.until("the treasury on L1", 60_000, |s| s.vault().seq >= 2);
-    assert_eq!(s.receipt(made).unwrap().seq, 1);
+    s.until("the treasury on L1", 60_000, |s| s.vault().seq > start);
+    assert_eq!(s.receipt(made).unwrap().seq, start);
     s.l1.deposit(1_000_000, &solana_key(&t.address), None).unwrap();
-    s.until("its lamports", 60_000, |s| s.vault().seq >= 3 && s.open() == Some(3));
-    assert!(s.audit.headers.keys().all(|(m, seq)| *m != 2 || *seq == 0));
+    s.until("its lamports", 60_000, |s| s.vault().seq >= start + 2 && s.open() == Some(start + 2));
+    assert!(s.audit.headers.keys().all(|(m, seq)| *m != member || *seq < start));
 
     s.up(away);
-    s.down(other, true);
-    let (total, slot) = (3_000, s.slot());
+    let slot = s.slot();
     let exits = vec![Crossing::value(key_of(&recipient(0x7a)), total)];
     let commit = |n: u64| panzk_zkvm::solana_squared::step::short(&vault::commitment(n));
     let claim = Claim::Leg {
@@ -1966,12 +1961,27 @@ fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
     let proof = VaultProof::prove(&floor, &t.circuit, &t.owner, 0, total, &t.witness(&[total]).unwrap(), &usage, [8; 32]).unwrap();
     let mut w = solana_squared_node::wire::BinWriter::new();
     solana_squared_node::wire::write_claim_proof(&mut w, &proof).unwrap();
-    let pay = s.submit(MempoolAction::TreasuryPay {
+    let pay = MempoolAction::TreasuryPay {
         address_hex: hex::encode(t.address),
         payouts: vec![(hex::encode(recipient(0x7a)), total)],
         vault_proof_wire_hex: hex::encode(w.finish()),
         wires: vec![],
-    });
+    };
+    (t, pay)
+}
+
+/// A treasury's circuit is admitted while a member is down. When it is back, another is down, and the quorum for the treasury's payment is
+/// exactly the ones left: the member gets the state and the circuit's certificate from the others, checks them, and signs.
+#[test]
+fn a_member_that_missed_an_admission_asks_for_it_and_signs() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    s.until("batch 0", 30_000, |s| s.vault().seq == 1 && s.open() == Some(1));
+    let total = 3_000;
+    let (t, pay) = payment_after_missed_admission(&mut s, 2, total);
+    let key = key_of(&t.address);
+    s.down(PeerId::Committee(0), true);
+    let pay = s.submit(pay);
     s.until("the payment on L1", 90_000, |s| s.vault().seq >= 4);
     assert_eq!(s.receipt(pay).unwrap().seq, 3);
     let signed: BTreeSet<u32> = s.audit.headers.keys().filter(|h| h.1 == 3).map(|h| h.0).collect();

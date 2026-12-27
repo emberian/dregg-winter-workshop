@@ -1121,6 +1121,7 @@ blind-clearing	panzk-zkvm	test:blind_combinatorial	-	batcher_admits_a_funded_ord
 blind-clearing	panzk-zkvm	test:blind_combinatorial	-	public_dealer_proof_binds_matrix_contribution_and_projection	heavy	GATE_GB=24 DSIG_THREADS=4 RAYON_NUM_THREADS=4	-
 sealed-inputs	solana-squared-node	lib	-	anchor::tests tickets::tests honest_cores::tests turn_sys_runs liveness::tests	light	-	--nocapture
 sealed-inputs	solana-squared-node	test:chaos_netsim	-	sealed::	light	-	--nocapture
+flow-admission-retry	solana-squared-node	test:chaos_netsim	-	sealed::a_flow_vote_retries_after_a_missing_admission	heavy	-	--ignored --exact --nocapture
 l1-epoch-envelope	panzk-zkvm	lib	-	solana_squared::slot_encrypt::l1_epoch_envelope::tests::	light	-	--nocapture
 sealed-inputs	panzk-zkvm	lib	-	a_seats_secret_reads_back	light	-	-
 sealed-inputs	solana-squared-node	test:samasika_consensus	-	a_member_that_knows_a_quorums_prevotes private::	heavy	GATE_GB=16	--nocapture

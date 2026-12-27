@@ -450,6 +450,62 @@ fn a_flow_vote_checks_the_unopened_batch_where_the_prefix_is_known() {
     assert!(s.audit.shares.is_empty());
 }
 
+/// A returning member has the state but missed the treasury's admission. It must ask before the lock,
+/// since the payment and the summed orders have to run together before it can vote.
+#[test]
+#[ignore = "flow-admission-retry runs separately because proving uncached treasury certificates is expensive"]
+fn a_flow_vote_retries_after_a_missing_admission() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 5, 0, None);
+    s.until("batch 0", 30_000, |s| s.vault().seq == 1 && s.open() == Some(1));
+    let [mut buyer, mut seller] = two_traders(&mut s);
+    let funded = s.sequencer().unwrap().head().unwrap().seq;
+    s.until("funded traders", 60_000, |s| s.open() == Some(funded) && s.vault().seq == funded);
+    let (away, peer) = (PeerId::Committee(2), PeerId::Committee(1));
+    let (t, pay) = payment_after_missed_admission(&mut s, 2, 3_000);
+    let admission = (t.floor, t.circuit.digest());
+    let seq = s.open().unwrap();
+    s.until("the returning member has the prefix", 60_000, |s| s.nodes[&away].as_ref().unwrap().status()["state_seq"] == seq);
+    let has = |s: &Sim| s.nodes[&away].as_ref().unwrap().env().admission(&admission).is_some();
+    assert!(!has(&s));
+
+    let maker = s.sequencer().unwrap();
+    let (buy, _) = buyer.offer(maker, FlowSide::Buy, SOL, 80);
+    let (sell, _) = seller.offer(maker, FlowSide::Sell, 200_000_000, 50);
+    let pre = maker.head().unwrap();
+    let public = part(pre.tip.slot + 1, vec![bare(&buy), bare(&sell), pay.into()], 2, vec![]);
+    let mut env = Env::new(&c.manifest, None, &s.wal(SEQ)).unwrap();
+    let made = solana_squared_node::book::assemble(&mut env, pre, &public, &[], false).unwrap();
+    assert!(made.results[..2].iter().all(|r| r.as_ref().unwrap()["waits"] == true));
+    assert!(made.results[2].is_ok(), "{:?}", made.results[2]);
+    s.down(SEQ, false);
+    let (before, _) = s.last_lock();
+    assert_eq!(before.lane.seq + 1, seq);
+    let (batch, proposal) = s.batch_on(&before, seq, &public, true);
+
+    // Hold the requests. Deliver just the one for a peer that can answer it.
+    let held = Heard::default();
+    let capture = held.clone();
+    s.cuts.push(Box::new(move |from, to, m| {
+        if from != away || !matches!(m, WireMsg::FetchAdmission { .. }) {
+            return false;
+        }
+        if to == peer {
+            capture.borrow_mut().push(m.clone());
+        }
+        true
+    }));
+    assert!(s.votes_for(&[2], &batch, Phase::Prevote, &proposal, 3_000).is_empty());
+    assert!(!has(&s));
+    let msg = held.take().pop().expect("a request before voting");
+    assert!(matches!(&msg, WireMsg::FetchAdmission { floor_hex, circuit_hex }
+        if *floor_hex == hex::encode(admission.0) && *circuit_hex == hex::encode(admission.1)));
+    s.feed(peer, NodeIn::Net { from: away, msg });
+    s.until("the requested admission", 3_000, has);
+    let votes = s.votes_for(&[2], &batch, Phase::Prevote, &proposal, 3_000);
+    assert!(matches!(&votes[..], [v] if v.signed.member == 2));
+}
+
 /// Somebody wants to read one order. It has a batch with two orders locked, shows the members the lock without the batch's public part, so that they give nothing yet, and has a second batch locked
 /// on it whose sum has those two and one more. No member gives a share of both sums: their difference is the order. And once a member gave for a sum, it votes for no batch that has an order of it, nor
 /// one with another order of a note of it, by its own log: a member that is behind has no state that says so.
