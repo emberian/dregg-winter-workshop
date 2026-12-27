@@ -1,601 +1,190 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! End-to-end LiteSVM tests for the Direct Lean sBPF Root Binary Decider (`SolanaLift.Decider`,
-//! `artifacts/decider.so` or `LEAN_DECIDER_SO`) over `K192 = GF(2^192)` (`dsig_solana_wire::field::Ext3`)
-//! welded into `vault_node.so`'s `TAKE_DECIDER` (`[100, 1]`), `CHECK_FLOWS (49)`,
-//! `CHECK_SETTLE (50)`, `SETTLE (34)`, and `CLAIM (35)` across both direct-mapping and
-//! copied-buffer Solana account layouts.
-
+//! Feed the receipt written by decider.so directly to vault_node.so on both
+//! LiteSVM account layouts. The sample circuit exercises the wire format.
+//! It does not implement the ledger's transition relation.
 use super::*;
-use dsig_lastproof::hash::{digests, pairs};
-use dsig_solana_wire::bridge_vault::{
-    BATCH_SEED, B_LEFT, B_PAYER, B_SETTLER, CHECK_SETTLE, CLAIM, RootPublicFrame, SETTLE, SETTLER,
-    V_EXITED, V_INBOX, V_LAST_BATCH, V_SEQ, V_STATE, V_TAKEN, exit_leaf, told_exits_chain,
-    told_inputs_chain, trail,
-};
-use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::field::{EXT3_BYTES, Ext3};
-use dsig_solana_wire::ledger_run::{Crossing, Dg, ZERO, bytes, push_exit, root_of_exits, wide};
-use dsig_solana_wire::semvm::last_proof::{
-    CHECK_WORDS, CHECKED, S_DIGEST, S_NAME, S_OPENER, S_PROOF, S_STATEMENT, S_WORK, TAKE,
-    TAKE_DECIDER_MODE, decider_key, take_decider,
-};
-use dsig_solana_wire::semvm::settle::{DEPOSIT as IN, EXIT as OUT, name as execution_name};
+use dsig_solana_wire::ssqbdec1::{self, Frame, HEADER, PROOF_PREFIX};
+use node::{DECIDER_PROGRAM, metas, send_lean};
 
-const DECIDER_PROG: Address = Address::new_from_array([0xD1; 32]);
-const PROOF_ACCT: Address = Address::new_from_array([0xD2; 32]);
-const STATE_ACCT: Address = Address::new_from_array([0xD3; 32]);
-const CHECK_ACCT: Address = Address::new_from_array([0xD4; 32]);
-const RECIPIENT_ACCT: Address = Address::new_from_array([0xD5; 32]);
-const DECIDER_INSTANCE: Dg = [
-    0x5353_5132_0000_0001,
-    0x5353_5132_0000_0002,
-    0x5353_5132_0000_0003,
-    0x5353_5132_0000_0004,
-];
+#[path = "../ssqbdec1/fixture.rs"]
+mod fixture;
+use fixture::{sample, sha};
 
-const NUM_ROUNDS: usize = 12;
-const TREE_DEPTH: usize = 12;
-const NUM_LEAVES: usize = 1 << TREE_DEPTH;
-const NUM_QUERIES: usize = 16;
-const PROOF_HEADER_SKIP: usize = 64;
-const FRAME_BYTES: usize = 256;
-const QUERY_ENTRY_BYTES: usize = 48 + 32 * TREE_DEPTH;
-const PAYLOAD_BYTES: usize =
-    FRAME_BYTES + 32 + 48 + 48 * NUM_ROUNDS + 48 + NUM_QUERIES * QUERY_ENTRY_BYTES;
+const PROOF: Address = Address::new_from_array([0xD2; 32]);
+const STATE: Address = Address::new_from_array([0xD3; 32]);
+const STATE_LEN: usize = v::VERIFIED_RECEIPT_V3_MIN_LEN;
 
-/// Canonical 32-byte `decider_key_id` (`"SSQBMOS1"` + `[12, 12, 16]` as LE `u64` words),
-/// matching `SolanaLift.Decider.deciderKeyWords`.
-fn decider_key_id() -> [u8; 32] {
-    let words: [u64; 4] = [0x3153_4F4D_4251_5353, 12, 12, 16];
-    let mut out = [0u8; 32];
-    for (i, w) in words.into_iter().enumerate() {
-        out[8 * i..8 * (i + 1)].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-fn sha256_one(msg: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    digests(msg, msg.len(), std::slice::from_mut(&mut out));
-    out
-}
-
-fn challenge_of_digest(d: &[u8; 32]) -> Ext3 {
-    Ext3::from_bytes(d[..EXT3_BYTES].try_into().unwrap())
-}
-
-fn z_pow(n: usize) -> Ext3 {
-    (0..n).fold(Ext3::ONE, |acc, _| acc * Ext3::Y)
-}
-
-/// Build a real `7,872`-byte `SSQBDEC1` proof payload over `K192` (`Ext3`) for `frame` (`256` bytes),
-/// committing to all `4,096` (`2^12`) BaseFold fibers in a full depth-12 SHA-256 Merkle tree,
-/// executing the 12-round `WARP` x `Pi_GBF2` degree-2 sumcheck, and opening all 16
-/// Fiat-Shamir-drawn Merkle paths.
-fn prove_ssqbdec1_payload(
-    frame: &[u8; FRAME_BYTES],
-    lo: Ext3,
-    hi: Ext3,
-    s0: Ext3,
-    s1: Ext3,
-) -> Vec<u8> {
-    // 1. Commit to all 4,096 fibers in a real depth-12 SHA-256 Merkle tree.
-    let mut fiber = [0u8; 48];
-    fiber[..24].copy_from_slice(&lo.to_bytes());
-    fiber[24..].copy_from_slice(&hi.to_bytes());
-    let mut leaf_msgs = vec![0u8; NUM_LEAVES * 48];
-    for slot in leaf_msgs.chunks_exact_mut(48) {
-        slot.copy_from_slice(&fiber);
-    }
-    let mut levels: Vec<Vec<[u8; 32]>> = Vec::with_capacity(TREE_DEPTH + 1);
-    let mut cur = vec![[0u8; 32]; NUM_LEAVES];
-    digests(&leaf_msgs, 48, &mut cur);
-    levels.push(cur);
-    for _ in 0..TREE_DEPTH {
-        let prev = levels.last().unwrap();
-        let half = prev.len() / 2;
-        let mut left = Vec::with_capacity(half);
-        let mut right = Vec::with_capacity(half);
-        for pair in prev.chunks_exact(2) {
-            left.push(pair[0]);
-            right.push(pair[1]);
-        }
-        let mut next = vec![[0u8; 32]; half];
-        pairs(&left, &right, &mut next);
-        levels.push(next);
-    }
-    let merkle_root = levels[TREE_DEPTH][0];
-
-    // 2. Compute folded targets and initial Fiat-Shamir challenge gamma.
-    let z11 = z_pow(11);
-    let dw = lo ^ hi;
-    let ds = s0 ^ s1;
-    let eval_target = (dw ^ (hi * Ext3::Y)) * z11;
-    let struct_target = (ds ^ (s1 * Ext3::Y)) * z11;
-
-    let mut payload = Vec::with_capacity(PAYLOAD_BYTES);
-    payload.extend_from_slice(frame);
-    payload.extend_from_slice(&merkle_root);
-    payload.extend_from_slice(&eval_target.to_bytes());
-    payload.extend_from_slice(&struct_target.to_bytes());
-    assert_eq!(payload.len(), 336);
-
-    let key_id = decider_key_id();
-    let mut init_preimage = Vec::with_capacity(32 + 336);
-    init_preimage.extend_from_slice(&key_id);
-    init_preimage.extend_from_slice(&payload[..336]);
-    let mut digest = sha256_one(&init_preimage);
-    let gamma = challenge_of_digest(&digest);
-
-    // 3. Round 0 (degree-2 in X_0) + rounds 1..12 (degree-1 in X_j).
-    let v0 = lo ^ (gamma * s0);
-    let dv = dw ^ (gamma * ds);
-    let c0_0 = v0 * z11;
-    let c2_0 = (dv * Ext3::Y) * z11;
-    let mut round0 = [0u8; 48];
-    round0[..24].copy_from_slice(&c0_0.to_bytes());
-    round0[24..].copy_from_slice(&c2_0.to_bytes());
-    payload.extend_from_slice(&round0);
-
-    let mut step_in = [0u8; 80];
-    step_in[..32].copy_from_slice(&digest);
-    step_in[32..].copy_from_slice(&round0);
-    digest = sha256_one(&step_in);
-    let r0 = challenge_of_digest(&digest);
-
-    let final_wit = lo ^ (r0 * dw);
-    let final_struct = s0 ^ (r0 * ds);
-    let combined_val = final_wit ^ (gamma * final_struct);
-    let mut eq_weight = Ext3::ONE ^ (r0 * Ext3::Y);
-
-    for j in 1..NUM_ROUNDS {
-        let rem = (NUM_ROUNDS - 1) - j;
-        let c0 = (combined_val * eq_weight) * z_pow(rem);
-        let c2 = Ext3::ZERO;
-        let mut msg = [0u8; 48];
-        msg[..24].copy_from_slice(&c0.to_bytes());
-        msg[24..].copy_from_slice(&c2.to_bytes());
-        payload.extend_from_slice(&msg);
-
-        step_in[..32].copy_from_slice(&digest);
-        step_in[32..].copy_from_slice(&msg);
-        digest = sha256_one(&step_in);
-        let rj = challenge_of_digest(&digest);
-        eq_weight = eq_weight * (Ext3::ONE ^ (rj * Ext3::Y));
-    }
-    assert_eq!(payload.len(), 912);
-
-    // 4. Final evaluations (final_wit, final_struct) + query seed draw.
-    let mut finals = [0u8; 48];
-    finals[..24].copy_from_slice(&final_wit.to_bytes());
-    finals[24..].copy_from_slice(&final_struct.to_bytes());
-    payload.extend_from_slice(&finals);
-
-    step_in[..32].copy_from_slice(&digest);
-    step_in[32..].copy_from_slice(&finals);
-    digest = sha256_one(&step_in);
-
-    // 5. Open 16 Fiat-Shamir-drawn fibers & their 12-level SHA-256 Merkle sibling paths.
-    for _ in 0..NUM_QUERIES {
-        digest = sha256_one(&digest);
-        let mut idx = (u64::from_le_bytes(digest[..8].try_into().unwrap()) as usize) & (NUM_LEAVES - 1);
-        payload.extend_from_slice(&fiber);
-        for level in &levels[..TREE_DEPTH] {
-            payload.extend_from_slice(&level[idx ^ 1]);
-            idx >>= 1;
-        }
-    }
-    assert_eq!(payload.len(), PAYLOAD_BYTES);
-    payload
-}
-
-/// Execute an instruction against `DECIDER_PROG` across both Lean LiteSVM account layouts
-/// (direct-mapping and copied-buffer) and assert identical outcomes and post-states.
-fn send_decider(
-    b: &mut Both,
-    accounts: Vec<AccountMeta>,
-    data: Vec<u8>,
-    extra: &[&Keypair],
-) -> Result<u64, String> {
-    let limit = Instruction {
-        program_id: COMPUTE_BUDGET,
-        accounts: vec![],
-        data: [&[2u8][..], &1_400_000u32.to_le_bytes()].concat(),
-    };
-    let ixs = vec![
-        limit,
-        Instruction {
-            program_id: DECIDER_PROG,
-            accounts: accounts.clone(),
-            data,
-        },
-    ];
-    let payer = b.payer.insecure_clone();
-    let mut signers: Vec<&Keypair> = vec![&payer];
-    signers.extend_from_slice(extra);
-    let run = |svm: &mut LiteSVM| {
-        svm.expire_blockhash();
-        svm.send_transaction(Transaction::new_signed_with_payer(
-            &ixs,
-            Some(&payer.pubkey()),
-            &signers,
-            svm.latest_blockhash(),
-        ))
-    };
-    let (now, older) = (run(&mut b.lean), run(&mut b.older[1]));
-    both_layouts("decider", &ixs[1].data, &now, &older);
-    for k in accounts.iter().map(|a| a.pubkey).chain([payer.pubkey(), b.vault]) {
-        let [x, y] = [&b.lean, &b.older[1]].map(|svm| svm.get_account(&k).filter(|a| a.lamports != 0));
-        assert!(x == y, "{k}: now {x:?}\nin the older layout {y:?}");
-    }
-    match now {
-        Ok(m) => Ok(m.compute_units_consumed),
-        Err(e) => Err(format!("{:?}\n{}", e.err, e.meta.logs.join("\n"))),
-    }
-}
-
-/// Set up a `vault_node.so` + `decider.so` environment with an opened Entries vault whose
-/// `vExecution` pins `SSQBDEC1` (`decider_key(&H, DECIDER_PROG, decider_key_id, DECIDER_INSTANCE)`).
-fn setup_decider_vault() -> (Both, [u8; 32]) {
-    let mut b = life::unopened();
-    let node_so = std::env::var("LEAN_NODE_VAULT_SO")
-        .unwrap_or_else(|_| format!("{}/artifacts/vault_node.so", env!("CARGO_MANIFEST_DIR")));
-    b.lean_is(&std::fs::read(&node_so).unwrap_or_else(|e| panic!("{node_so}: {e}")));
-
-    let decider_so = std::env::var("LEAN_DECIDER_SO")
+fn setup() -> Both {
+    let mut b = node::both();
+    let path = std::env::var("LEAN_DECIDER_SO")
         .unwrap_or_else(|_| format!("{}/artifacts/decider.so", env!("CARGO_MANIFEST_DIR")));
-    let decider_bytes = std::fs::read(&decider_so).unwrap_or_else(|e| panic!("{decider_so}: {e}"));
+    let program = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     for svm in [&mut b.lean, &mut b.older[1]] {
-        svm.add_program(DECIDER_PROG, &decider_bytes).unwrap();
+        svm.add_program(DECIDER_PROGRAM, &program).unwrap();
     }
-
-    let key_id = decider_key_id();
-    let vk = decider_key(&H, DECIDER_PROG.as_array(), &key_id, &bytes(&DECIDER_INSTANCE));
-    let mut terms = life::Terms::new();
-    terms.execution = execution_name(&H, &DECIDER_INSTANCE, &vk);
-    terms.state = wide(&[0x5151; 4]);
-    terms.queue.entries = true;
-    let open_accts = life::opening(&b);
-    node::send_lean(&mut b, PROGRAM, &[], open_accts, terms.data(), &[]).unwrap();
-    b.clock(200, 1_000);
-    (b, vk)
+    b.put(STATE, DECIDER_PROGRAM, 10_000_000, vec![0; STATE_LEN]);
+    b
 }
 
-fn sample_elements() -> (Ext3, Ext3, Ext3, Ext3) {
-    (
-        Ext3([0x1357_9BDF_2468_ACE1, 0xA5A5_A5A5_5A5A_5A5A, 0x0123_4567_89AB_CDEF]),
-        Ext3([0xFEDC_BA98_7654_3210, 0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF01]),
-        Ext3([0x4242_4242_4242_4242, 0x0000_0001_0000_0002, 0xCAFE_BABE_CAFE_D00D]),
-        Ext3([0xDEAD_BEEF_BAAD_F00D, 0x0F0E_0D0C_0B0A_0908, 0x1020_3040_5060_7080]),
-    )
+fn upload(b: &mut Both, frame: &Frame) -> [u8; 32] {
+    let (c, witness) = sample(frame);
+    let key = c.key_id(sha);
+    let payload = c.prove(sha, key, frame, &witness).unwrap();
+    ssqbdec1::verify(sha, key, frame, &payload).unwrap();
+    let digest = sha(&payload[..HEADER]);
+    b.put(PROOF, SYSTEM, 4_000_000_000, [&[0; PROOF_PREFIX][..], &payload].concat());
+    digest
+}
+
+fn first(b: &Both) -> Vec<AccountMeta> {
+    vec![ro(PROOF), rw(STATE), by(b.payer.pubkey())]
+}
+
+fn crank(b: &mut Both, status: u64) {
+    let (accounts, call) = if status == 3 { (first(b), 1) } else { (vec![ro(PROOF), rw(STATE)], 3) };
+    send_lean(b, DECIDER_PROGRAM, &[], accounts, vec![call], &[]).unwrap();
+    assert_eq!(word(&b.get(&STATE).data, 0), status);
+}
+
+// The decider reports refusal with a deliberate load at a fixed address.
+// Require that signal on each layout and rollback of the whole receipt.
+fn refused(b: &mut Both, accounts: Vec<AccountMeta>, call: u8, extra: &[&Keypair]) {
+    let before = b.get(&STATE);
+    let quiet = b.quiet;
+    b.quiet = true;
+    let result = node::send_lean_traced(b, DECIDER_PROGRAM, &[], accounts, vec![call], extra, |log| {
+        assert!(log.iter().any(|l| l.contains("at address 0xdead00000000")), "{log:?}");
+    });
+    b.quiet = quiet;
+    assert!(result.is_err());
+    assert_eq!(b.get(&STATE), before);
 }
 
 #[test]
-fn decider_one_shot_settles_batch_on_vault_node() {
-    let (mut b, vk) = setup_decider_vault();
+fn decider_settles_batch_on_vault_node() {
+    let mut b = setup();
     let me = b.payer.pubkey();
+    let ns = [0x51; 32];
+    let vault = at(&[v::VAULT_SEED, me.as_ref(), &ns]);
+    let (committee, pre, post) = ([0x11; 32], [0x22; 32], [0x33; 32]);
+    // The circuit is fixed before there is an inbox or a settlement frame.
+    let key = sample(&[0; 256]).0.key_id(sha);
+    let pin = v::settle_vk_hash_v3(&H, DECIDER_PROGRAM.as_array(), &key, vault.as_array());
+    let escape = v::escape_vk_hash_v3(&H, node::ESCAPE_PROGRAM.as_array(), &[0xE1; 32], vault.as_array());
+    let init = v::encode_init_vault_v3(
+        &ns, DECIDER_PROGRAM.as_array(), node::TRAMPOLINE_PROGRAM.as_array(),
+        &pin, &escape, &committee, &[0xEE; 32], &pre, 50, 100, 300,
+    );
+    let accounts = v::init_vault_v3_accounts(me.to_bytes(), vault.to_bytes(), SYSTEM.to_bytes());
+    send_lean(&mut b, PROGRAM, &[], metas(&accounts), init.to_vec(), &[]).unwrap();
+    b.vault = vault;
 
-    // Enqueue 3 L1 deposits on `vault_node.so`; batch consumes the first 2 (8_000_000 lamports)
-    // and pays 2 exits (1_000_000 to who(1), 500_000 to SETTLER).
-    for (amt, who_idx) in [(5_000_000u64, 1u8), (3_000_000, 2), (2_000_000, 3)] {
-        let a = life::depositing(&b);
-        let ix = [&[v::DEPOSIT][..], &amt.to_le_bytes(), &life::to(&life::who(who_idx))].concat();
-        node::send_lean(&mut b, PROGRAM, &[], a, ix, &[]).unwrap();
+    // Consume the first two deposits and leave the third in the inbox.
+    let inbox = [0u64, 1, 2].map(|i| at(&[v::INBOX_V3_SEED, vault.as_ref(), &i.to_le_bytes()]));
+    for (addr, amount) in inbox.into_iter().zip([5_000_000, 3_000_000, 2_000_000]) {
+        let accounts = v::enqueue_sol_v3_accounts(me.to_bytes(), vault.to_bytes(), addr.to_bytes(), SYSTEM.to_bytes());
+        let data = v::encode_enqueue_v3(&[0; 32], amount, me.as_array(), &[0xAA; 32], v::INBOX_KIND_DEPOSIT, 0, b"");
+        send_lean(&mut b, PROGRAM, &[], metas(&accounts), data, &[]).unwrap();
     }
-    let deposits = vec![
-        settle::entry(5_000_000, life::who(1)),
-        settle::entry(3_000_000, life::who(2)),
+    let chain = v::InboxRecordV3::from_account_bytes(&b.get(&inbox[1]).data).unwrap().0.chain;
+    let bob = life::who(1);
+    let exits = [
+        v::ExitV3 { mint: [0; 32], amount: 1_000_000, decimals: 0, recipient: bob.to_bytes(), call_hash: [0; 32] },
+        v::ExitV3 { mint: [0; 32], amount: 500_000, decimals: 0, recipient: v::SETTLER_SENTINEL_V3, call_hash: [0; 32] },
     ];
-    let exits = vec![
-        Crossing::value(dg(life::who(1).as_ref()), 1_000_000),
-        Crossing::value(dg(&SETTLER), 500_000),
-    ];
-    let post: Dg = [0x6161; 4];
-    let root_frame = RootPublicFrame {
-        pre_root: [0x5151; 4],
-        post_root: post,
-        inputs_chain: told_inputs_chain(&deposits),
-        exits_root: told_exits_chain(&exits),
-        exits_total: 1_500_000,
-        exits_count: 2,
-        roster_or_qax_root: ZERO,
+    let stmt = v::SettleStatementV3 {
+        instance_id: vault.to_bytes(), pre_root: pre, post_root: post,
+        next_committee_or_enc_update: [0; 32],
+        exits_merkle_root: v::exit_v3_root(&H, vault.as_array(), &exits),
+        exits_count: 2, exits_sol_total: 1_500_000, proved_committee_root: committee,
+        consumed_inbox_chain: chain, consumed_to: 2, l1_ref_slot: 100,
     };
-    let frame_words = root_frame.to_decider_words(DECIDER_INSTANCE, 2, [0u64; 6]);
-    let mut frame_bytes = [0u8; FRAME_BYTES];
-    for (i, w) in frame_words.into_iter().enumerate() {
-        frame_bytes[8 * i..8 * (i + 1)].copy_from_slice(&w.to_le_bytes());
-    }
-
-    let (lo, hi, s0, s1) = sample_elements();
-    let payload = prove_ssqbdec1_payload(&frame_bytes, lo, hi, s0, s1);
-    let expected_sha = sha256_one(&payload);
-
-    let mut proof_acct_data = vec![0u8; PROOF_HEADER_SKIP + PAYLOAD_BYTES];
-    proof_acct_data[PROOF_HEADER_SKIP..].copy_from_slice(&payload);
-    b.put(PROOF_ACCT, DECIDER_PROG, 20_000_000, proof_acct_data);
-    b.put(STATE_ACCT, DECIDER_PROG, 10_000_000, vec![0u8; S_WORK]);
-    b.put(CHECK_ACCT, PROGRAM, 10_000_000, vec![0u8; 8 * CHECK_WORDS]);
-
-    // 1. Run `decider.so` in 1-shot mode (`callByte = 0`) and measure exact Solana CUs!
-    let cu_one_shot = send_decider(
-        &mut b,
-        vec![ro(PROOF_ACCT), rw(STATE_ACCT), by(me)],
-        vec![0],
-        &[],
-    )
-    .expect("decider.so one-shot check must accept honest K192 proof");
-    println!(
-        "decider.so one-shot (12 K192 sumcheck rounds + 16 depth-12 Merkle openings): {cu_one_shot} CU"
+    let digest = upload(&mut b, &stmt.to_bytes());
+    crank(&mut b, 3);
+    // Let another payer finish and settle. Only the opener named by the
+    // receipt should get the sentinel exit and the outbox rent.
+    b.payer = Keypair::new();
+    let submitter = b.payer.pubkey();
+    b.put(submitter, SYSTEM, 10_000_000, vec![]);
+    let outbox = at(&[v::OUTBOX_V3_SEED, vault.as_ref(), &0u64.to_le_bytes()]);
+    let accounts = v::settle_v3_accounts(
+        submitter.to_bytes(), vault.to_bytes(), STATE.to_bytes(), outbox.to_bytes(),
+        SYSTEM.to_bytes(), inbox[1].to_bytes(), inbox[2].to_bytes(),
     );
-    assert!(
-        cu_one_shot < 1_400_000,
-        "one-shot CU {cu_one_shot} exceeded Solana 1.4M CU/tx limit"
-    );
-
-    // 2. Verify every field of the 448-byte `SSQBDEC1` state account!
-    let state = b.get(&STATE_ACCT).data;
-    assert_eq!(state.len(), 448);
-    assert_eq!(word(&state, 0), CHECKED);
-    assert_eq!(&state[S_NAME..S_PROOF], &decider_key_id());
-    assert_eq!(&state[S_PROOF..S_DIGEST], PROOF_ACCT.as_ref());
-    assert_eq!(&state[S_DIGEST..S_OPENER], &expected_sha);
-    assert_eq!(&state[S_OPENER..S_STATEMENT], me.as_ref());
-    assert_eq!(&state[136..392], &frame_bytes);
-    assert_eq!(&state[392..448], &[0u8; 56]);
-
-    // 3. Chain into `vault_node.so` `TAKE_DECIDER` (`[100, 1]`) and verify byte-exact `SSQCHK04` parity!
-    let cu_take = node::send_lean(
-        &mut b,
-        PROGRAM,
-        &[],
-        vec![by(me), ro(STATE_ACCT), rw(CHECK_ACCT)],
-        vec![TAKE, TAKE_DECIDER_MODE],
-        &[],
-    )
-    .expect("vault_node.so TAKE_DECIDER ([100, 1]) must accept decided 448B SSQBDEC1 state");
-    println!("vault_node.so TAKE_DECIDER ([100, 1]): {cu_take} CU");
-
-    let mut expected_check = [0u64; CHECK_WORDS];
-    take_decider(&H, DECIDER_PROG.as_array(), &state, me.as_array(), &mut expected_check)
-        .expect("rust take_decider model must accept");
-    let expected_check_bytes: Vec<u8> =
-        expected_check.into_iter().flat_map(u64::to_le_bytes).collect();
-    assert_eq!(b.get(&CHECK_ACCT).data, expected_check_bytes);
-
-    // 4. Feed `CHECK_FLOWS (49)` -> `CHECK_SETTLE (50)` -> `SETTLE (34)` -> `CLAIM (35)` on `vault_node.so`!
-    let check_accts = vec![by(me), ro(b.vault), rw(CHECK_ACCT)];
-    node::send_lean(&mut b, PROGRAM, &[], check_accts.clone(), settle::flat(IN, &deposits), &[])
-        .unwrap();
-    node::send_lean(&mut b, PROGRAM, &[], check_accts.clone(), settle::flat(OUT, &exits), &[])
-        .unwrap();
-    node::send_lean(
-        &mut b,
-        PROGRAM,
-        &[],
-        check_accts,
-        [&[CHECK_SETTLE][..], &vk].concat(),
-        &[],
-    )
-    .unwrap();
-
-    let batch = settle::Batch {
-        pre: [0x5151; 4],
-        post,
-        acts: 2,
-        claims: ZERO,
-        deposits,
-        exits: exits.clone(),
-    };
-    let h = settle::header(&b, &batch);
-    let batch_pda = at(&[BATCH_SEED, b.vault.as_ref(), &0u64.to_le_bytes()]);
-    let settle_accts = vec![
-        by(me),
-        rw(b.vault),
-        rw(batch_pda),
-        ro(sealed::entry(&b, h.inbox.saturating_sub(1))),
-        ro(sealed::entry(&b, h.inbox)),
-        ro(sealed::INSTRUCTIONS),
-        ro(SYSTEM),
-        ro(CHECK_ACCT),
-    ];
-    let cu_settle = node::send_lean(
-        &mut b,
-        PROGRAM,
-        &[],
-        settle_accts,
-        [&[SETTLE][..], &h.to_bytes()].concat(),
-        &[],
-    )
-    .expect("vault_node.so SETTLE (34) must settle batch certified by decider.so");
-    println!("vault_node.so SETTLE (34) via SSQBDEC1: {cu_settle} CU");
-
-    let vdata = b.get(&b.vault).data;
-    assert_eq!(&vdata[V_STATE..V_LAST_BATCH], &wide(&post)[..]);
-    assert_eq!(word(&vdata, V_SEQ), 1);
-    assert_eq!(word(&vdata, V_INBOX), 2);
-    assert_eq!(word(&vdata, V_TAKEN), 8_000_000);
-    assert_eq!(word(&vdata, V_EXITED), 1_500_000);
-    assert_eq!(&vdata[V_LAST_BATCH..V_SEQ], &trail(&H, &[0; 32], &h.digest(&H)));
-
-    let bdata = b.get(&batch_pda).data;
-    assert_eq!((&bdata[B_SETTLER..B_PAYER], word(&bdata, B_LEFT)), (me.as_ref(), 1_500_000));
-
-    // Claim both exits and verify batch payout account closes cleanly!
-    let mut frontier = [[0u8; 32]; v::EXIT_DEPTH + 1];
-    let mut n = 0u64;
-    for x in &exits {
-        push_exit(&H, &mut frontier, &mut n, |i| exit_leaf(&H, b.vault.as_array(), 0, i, x)).unwrap();
+    let settle = |b: &mut Both| send_lean(b, PROGRAM, &[], metas(&accounts), v::encode_settle_plain_v3().to_vec(), &[]);
+    assert_eq!(settle(&mut b), Err(Some(307)));
+    for status in [4, 5] {
+        crank(&mut b, status);
+        assert_eq!(settle(&mut b), Err(Some(307)));
     }
-    let _ = root_of_exits(&H, &frontier, n as usize);
-    for (i, whom) in [(0usize, life::who(1)), (1usize, me)] {
-        let claim_accts = vec![rw(b.vault), rw(batch_pda), rw(whom), rw(me)];
-        let claim_ix = [&[CLAIM][..], &lifecycle::claim_of(&b, 0, &exits, i)].concat();
-        node::send_lean(&mut b, PROGRAM, &[], claim_accts, claim_ix, &[]).unwrap();
+    crank(&mut b, 2);
+    let expected = stmt.to_verified_receipt(&key, PROOF.as_array(), &digest, me.as_array());
+    assert_eq!(b.get(&STATE).data, expected);
+    settle(&mut b).unwrap();
+    let settled = v::VaultV3::from_bytes(&b.get(&vault).data).unwrap();
+    assert_eq!((settled.state_root, settled.batch_seq, settled.consumed_seq, settled.sol_reserve), (post, 1, 2, 8_500_000));
+    let batch = v::BatchOutboxV3::from_bytes(&b.get(&outbox).data).unwrap();
+    assert_eq!((batch.opener, batch.exits_count, batch.claimed_count), (me.to_bytes(), 2, 0));
+
+    let rent = b.get(&outbox).lamports;
+    let opener_before = b.get(&me).lamports;
+    let vault_before = b.get(&vault).lamports;
+    for (i, recipient) in [bob, me].into_iter().enumerate() {
+        let (_, siblings) = v::exit_v3_proof(&H, vault.as_array(), &exits, i);
+        let claim = v::encode_claim_exit_v3(0, i as u64, &exits[i], &siblings);
+        let accounts = v::claim_exit_sol_v3_accounts(vault.to_bytes(), outbox.to_bytes(), recipient.to_bytes(), me.to_bytes());
+        send_lean(&mut b, PROGRAM, &[], metas(&accounts), claim.to_vec(), &[]).unwrap();
+        if i == 0 {
+            assert_eq!(v::BatchOutboxV3::from_bytes(&b.get(&outbox).data).unwrap().claimed_count, 1);
+        }
     }
-    assert_eq!(b.get(&life::who(1)).lamports, 1_000_000);
-    assert_eq!(b.get(&batch_pda).lamports, 0);
+    assert_eq!(b.get(&bob).lamports, 1_000_000);
+    assert_eq!(b.get(&me).lamports - opener_before, 500_000 + rent);
+    assert_eq!(vault_before - b.get(&vault).lamports, stmt.exits_sol_total);
+    assert_eq!(b.get(&outbox).lamports, 0);
 }
 
 #[test]
-fn decider_two_call_cranked_and_close_lifecycle() {
-    let (mut b, _vk) = setup_decider_vault();
-    let me = b.payer.pubkey();
-
-    let mut frame_bytes = [0u8; FRAME_BYTES];
-    for i in 0..32usize {
-        frame_bytes[8 * i..8 * (i + 1)]
-            .copy_from_slice(&(0x5353_5132_0000_0001u64 + i as u64).to_le_bytes());
+fn decider_four_cranks_and_close() {
+    let mut b = setup();
+    upload(&mut b, &[1; 256]);
+    crank(&mut b, 3);
+    let proof = b.get(&PROOF);
+    upload(&mut b, &[2; 256]);
+    refused(&mut b, vec![ro(PROOF), rw(STATE)], 3, &[]);
+    b.put(PROOF, proof.owner, proof.lamports, proof.data);
+    for status in [4, 5, 2] {
+        crank(&mut b, status);
     }
-    let (lo, hi, s0, s1) = sample_elements();
-    let payload = prove_ssqbdec1_payload(&frame_bytes, lo, hi, s0, s1);
-
-    let mut proof_acct_data = vec![0u8; PROOF_HEADER_SKIP + PAYLOAD_BYTES];
-    proof_acct_data[PROOF_HEADER_SKIP..].copy_from_slice(&payload);
-    b.put(PROOF_ACCT, DECIDER_PROG, 20_000_000, proof_acct_data.clone());
-    b.put(STATE_ACCT, DECIDER_PROG, 10_000_000, vec![0u8; S_WORK]);
-    b.put(CHECK_ACCT, PROGRAM, 10_000_000, vec![0u8; 8 * CHECK_WORDS]);
-
-    // 1. Crank Part 1 (`callByte = 1`): runs sumcheck + queries 0..8, writes `status = 3` in-flight.
-    let cu_part1 = send_decider(
-        &mut b,
-        vec![ro(PROOF_ACCT), rw(STATE_ACCT), by(me)],
-        vec![1],
-        &[],
-    )
-    .expect("decider.so crank part 1 must succeed");
-    println!("decider.so crank part 1 (sumcheck + 8 queries -> status = 3): {cu_part1} CU");
-    assert!(cu_part1 < 1_200_000);
-    let mid_state = b.get(&STATE_ACCT).data;
-    assert_eq!(word(&mid_state, 0), 3);
-
-    // 2. `vault_node.so` `TAKE_DECIDER` (`[100, 1]`) MUST reject in-flight `status = 3` (`check 415`)!
-    assert_eq!(
-        node::send_lean(
-            &mut b,
-            PROGRAM,
-            &[],
-            vec![by(me), ro(STATE_ACCT), rw(CHECK_ACCT)],
-            vec![TAKE, TAKE_DECIDER_MODE],
-            &[],
-        ),
-        Err(Some(415)),
-        "TAKE_DECIDER must reject half-cranked status = 3 account"
-    );
-
-    // 3. Swapping `PROOF_ACCT` bytes before Part 2 (`callByte = 3`) MUST be refused (`proof_sha256` pin)!
-    let mut swapped_proof = proof_acct_data.clone();
-    swapped_proof[PROOF_HEADER_SKIP] ^= 1;
-    b.put(PROOF_ACCT, DECIDER_PROG, 20_000_000, swapped_proof);
-    assert!(
-        send_decider(&mut b, vec![ro(PROOF_ACCT), rw(STATE_ACCT)], vec![3], &[]).is_err(),
-        "Part 2 must reject mutated proof account whose SHA-256 differs from Part 1"
-    );
-    b.put(PROOF_ACCT, DECIDER_PROG, 20_000_000, proof_acct_data);
-
-    // 4. Crank Part 2 (`callByte = 3`, 2 accounts): verifies queries 8..16, zeroes `[392..448)`, sets `status = 2`!
-    let cu_part2 = send_decider(&mut b, vec![ro(PROOF_ACCT), rw(STATE_ACCT)], vec![3], &[])
-        .expect("decider.so crank part 2 must succeed");
-    println!("decider.so crank part 2 (remaining 8 queries -> status = 2): {cu_part2} CU");
-    assert!(cu_part2 < 1_200_000);
-
-    let final_state = b.get(&STATE_ACCT).data;
-    assert_eq!(word(&final_state, 0), CHECKED);
-    assert_eq!(&final_state[136..392], &frame_bytes);
-    assert_eq!(&final_state[392..448], &[0u8; 56]);
-
-    // `TAKE_DECIDER` (`[100, 1]`) now accepts the completed cranked account!
-    node::send_lean(
-        &mut b,
-        PROGRAM,
-        &[],
-        vec![by(me), ro(STATE_ACCT), rw(CHECK_ACCT)],
-        vec![TAKE, TAKE_DECIDER_MODE],
-        &[],
-    )
-    .expect("TAKE_DECIDER must accept completed 2-call SSQBDEC1 state");
-
-    // 5. Close (`callByte = 2`): non-opener signer is refused; opener refunds lamports & zeroes account!
-    let stranger = Keypair::new_from_array([0x7E; 32]);
-    b.put(RECIPIENT_ACCT, SYSTEM, 1_000_000, vec![]);
-    assert!(
-        send_decider(
-            &mut b,
-            vec![by(stranger.pubkey()), rw(STATE_ACCT), rw(RECIPIENT_ACCT)],
-            vec![2],
-            &[&stranger],
-        )
-        .is_err(),
-        "stranger must not close opener's state account"
-    );
-    send_decider(
-        &mut b,
-        vec![by(me), rw(STATE_ACCT), rw(RECIPIENT_ACCT)],
-        vec![2],
-        &[],
-    )
-    .expect("opener close (callByte = 2) must succeed");
-    assert_eq!(b.get(&STATE_ACCT).lamports, 0);
-    assert_eq!(b.get(&RECIPIENT_ACCT).lamports, 11_000_000);
+    let other = Keypair::new();
+    let heir = life::who(7);
+    b.put(heir, SYSTEM, 1_000_000, vec![]);
+    let close = |who| vec![by(who), rw(STATE), rw(heir)];
+    refused(&mut b, close(other.pubkey()), 2, &[&other]);
+    let me = b.payer.pubkey();
+    send_lean(&mut b, DECIDER_PROGRAM, &[], close(me), vec![2], &[]).unwrap();
+    assert_eq!(b.get(&STATE).lamports, 0);
+    assert_eq!(b.get(&heir).lamports, 11_000_000);
 }
 
 #[test]
-fn decider_refuses_tampered_payloads_and_bad_accounts() {
-    let (mut b, _vk) = setup_decider_vault();
-    let me = b.payer.pubkey();
-
-    let mut frame_bytes = [0u8; FRAME_BYTES];
-    frame_bytes[..32].copy_from_slice(&bytes(&DECIDER_INSTANCE));
-    let (lo, hi, s0, s1) = sample_elements();
-    let honest_payload = prove_ssqbdec1_payload(&frame_bytes, lo, hi, s0, s1);
-
-    // Every single section of the 7,872-byte payload must cause rejection on a 1-bit flip.
-    let tamper_offsets: [(&str, usize); 11] = [
-        ("RootPublicFrame byte 0", 0),
-        ("RootPublicFrame post_root", 64),
-        ("MosaicPCS merkle_root", 256),
-        ("WARP eval_target", 288),
-        ("Pi_GBF2 struct_target", 312),
-        ("sumcheck round 0 c0", 336),
-        ("sumcheck round 0 c2", 360),
-        ("final_wit", 912),
-        ("final_struct", 936),
-        ("query 0 fiber lo", 960),
-        ("query 0 Merkle sibling 0", 1008),
-    ];
-    for (label, off) in tamper_offsets {
-        let mut bad = vec![0u8; PROOF_HEADER_SKIP + PAYLOAD_BYTES];
-        bad[PROOF_HEADER_SKIP..].copy_from_slice(&honest_payload);
-        bad[PROOF_HEADER_SKIP + off] ^= 1;
-        b.put(PROOF_ACCT, DECIDER_PROG, 20_000_000, bad);
-        b.put(STATE_ACCT, DECIDER_PROG, 10_000_000, vec![0u8; S_WORK]);
-        assert!(
-            send_decider(
-                &mut b,
-                vec![ro(PROOF_ACCT), rw(STATE_ACCT), by(me)],
-                vec![0],
-                &[],
-            )
-            .is_err(),
-            "decider.so must reject tampered {label} (payload offset {off})"
-        );
-        assert_eq!(
-            word(&b.get(&STATE_ACCT).data, 0),
-            0,
-            "rejected transaction must leave state status == 0"
-        );
+fn decider_refuses_invalid_inputs() {
+    let mut b = setup();
+    upload(&mut b, &[1; 256]);
+    let accounts = first(&b);
+    let proof = b.get(&PROOF);
+    // Representative fields on both layouts. The standalone ssqbdec1
+    // suite exercises every field and query stage in the current format.
+    for offset in [0, 64, 256, HEADER, HEADER + 48] {
+        let mut data = proof.data.clone();
+        data[PROOF_PREFIX + offset] ^= 1;
+        b.put(PROOF, proof.owner, proof.lamports, data);
+        refused(&mut b, accounts.clone(), 1, &[]);
     }
-
-    // Account shape & ownership refusals: wrong state length, wrong state owner, wrong callByte.
-    let mut good_proof = vec![0u8; PROOF_HEADER_SKIP + PAYLOAD_BYTES];
-    good_proof[PROOF_HEADER_SKIP..].copy_from_slice(&honest_payload);
-    b.put(PROOF_ACCT, DECIDER_PROG, 20_000_000, good_proof);
-
-    b.put(STATE_ACCT, DECIDER_PROG, 10_000_000, vec![0u8; 440]);
-    assert!(send_decider(&mut b, vec![ro(PROOF_ACCT), rw(STATE_ACCT), by(me)], vec![0], &[]).is_err());
-
-    b.put(STATE_ACCT, SYSTEM, 10_000_000, vec![0u8; S_WORK]);
-    assert!(send_decider(&mut b, vec![ro(PROOF_ACCT), rw(STATE_ACCT), by(me)], vec![0], &[]).is_err());
-
-    b.put(STATE_ACCT, DECIDER_PROG, 10_000_000, vec![0u8; S_WORK]);
-    assert!(send_decider(&mut b, vec![ro(PROOF_ACCT), rw(STATE_ACCT), by(me)], vec![4], &[]).is_err());
+    b.put(PROOF, proof.owner, proof.lamports, proof.data);
+    for (owner, len, call) in [(DECIDER_PROGRAM, STATE_LEN - 8, 1), (SYSTEM, STATE_LEN, 1), (DECIDER_PROGRAM, STATE_LEN, 4)] {
+        b.put(STATE, owner, 10_000_000, vec![0; len]);
+        refused(&mut b, accounts.clone(), call, &[]);
+    }
+    crank(&mut b, 3);
 }

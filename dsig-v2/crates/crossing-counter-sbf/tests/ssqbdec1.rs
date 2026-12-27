@@ -4,7 +4,9 @@
 //! program, and both have to refuse it. Every refused transaction has to
 //! stop at one of the program's own checks and leave the state account as
 //! it was.
-use dsig_lastproof::hash::digests;
+#[path = "ssqbdec1/fixture.rs"]
+mod fixture;
+use fixture::{sample, sha};
 use dsig_solana_wire::{
     field::Ext3 as E,
     ssqbdec1::{self, BATCH, CRANKS, Circuit, Error, Frame, HEADER, PAYLOAD, PROOF_PREFIX},
@@ -47,39 +49,6 @@ const STAGES: [(usize, usize, usize); 10] = [
     (2448, 96, 6),
     (2736, 96, 4),
 ];
-
-fn sha(b: &[u8]) -> [u8; 32] {
-    let mut d = [0; 32];
-    digests(b, b.len(), std::slice::from_mut(&mut d));
-    d
-}
-
-// Four independent row constraints. Every public word has a nonzero
-// coefficient. Use non-base-field values to exercise the tower operations.
-// The matrices do not depend on the frame, the witness does.
-fn sample(frame: &Frame) -> (Circuit, [E; 32]) {
-    let mut m = [[E::ZERO; 256]; 4];
-    let mut w = [E::ZERO; 32];
-    for g in 0..4 {
-        let mut a = E::ZERO;
-        for i in 0..8 {
-            let j = 8 * g + i;
-            let c = E([1 + j as u64, 1, 0]);
-            m[0][g + 4 * (2 * j + 1)] = c;
-            a += c * E([
-                u64::from_le_bytes(frame[8 * j..8 * j + 8].try_into().unwrap()),
-                0,
-                0,
-            ]);
-        }
-        w[g] = E([41 + g as u64, 3, 5]);
-        w[g + 4] = a * w[g] + E::ONE;
-        m[1][g + 8 * g] = E::ONE;
-        m[2][g + 8 * (g + 4)] = E::ONE;
-        m[3][g] = E::ONE;
-    }
-    (Circuit(m), w)
-}
 
 /// A frame, the key of the sample circuit and an accepted payload.
 struct Proved {
