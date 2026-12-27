@@ -1146,7 +1146,7 @@ scenarios	solana-squared-node	lib	-	core::shelf::tests	light	-	-
 flow-share-proof	panzk-zkvm	lib	-	flow_share_proof::tests accountable_liveness::tests	light	-	-
 round-layer	panzk-zkvm	lib	-	solana_squared::round_layer::tests	light	-	-
 round-layer	solana-squared-node	lib	-	core::rounds:: a_precommit_release_is_once handover::tests	light	-	-
-round-layer	solana-squared-node	test:chaos_netsim	-	round_one_precommits_open a_bare_precommit_is	light	-	--nocapture
+round-layer	solana-squared-node	test:chaos_netsim	-	round_one_precommits_open a_bare_precommit_is a_precommit_said_again	light	-	--nocapture
 round-layer	path:dreggference/web/wallet-ext/wallet-wasm	test:roster_walk	-	three_epochs_follow	light	-	-
 round-layer	solana-squared-node	test:chaos_netsim	-	a_committee_past_27_seats	light	-	--nocapture
 double-seal	solana-squared-node	test:watchtower_doubleseal_slash	-	-	light	-	--nocapture

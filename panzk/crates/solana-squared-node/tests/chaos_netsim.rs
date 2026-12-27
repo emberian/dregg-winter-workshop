@@ -2008,6 +2008,29 @@ fn a_bare_precommit_is_made_up_for_by_the_answers_to_the_lock() {
     assert_eq!(s.account(&alice).nonce, 2);
 }
 
+/// A member that starts again after its precommit, which nobody had heard, says the same again with what it carried: the lock opens its order by that, and no answer to it ever comes.
+#[test]
+fn a_precommit_said_again_after_a_restart_still_opens() {
+    let c = cluster((4, 1), |_| ());
+    let mut s = Sim::new(&c, 1, 0, None);
+    let alice = user(0);
+    let ours = |m: &WireMsg| matches!(m, WireMsg::CastVote { vote_wire_hex } if {
+        let b = decode_vote(&hex::decode(vote_wire_hex).unwrap()).unwrap().ballot;
+        (b.lane.seq, b.phase) == (1, Phase::Precommit)
+    });
+    let paid = one_sealed_order(&mut s, &alice, |s| {
+        s.down(PeerId::Committee(3), false);
+        s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::TicketReleaseReply { seq: 1, .. })));
+        s.cuts.push(Box::new(move |from, _, m| from == PeerId::Committee(1) && ours(m)));
+    });
+    s.until("member 1 precommits", 30_000, |s| s.audit.votes.iter().any(|v| v.signed.member == 1 && v.ballot.phase == Phase::Precommit && v.ballot.lane.seq == 1));
+    s.down(PeerId::Committee(1), false);
+    s.up(PeerId::Committee(1));
+    s.cuts.pop();
+    s.until("the precommit said again opens the order", 60_000, |s| s.vault().seq >= 2);
+    assert_eq!(s.receipt(paid).unwrap().seq, 1);
+}
+
 /// Seal one order of `user` to a ticket of batch 1, let `before` spoil the network, and send it. What asks for its receipt.
 fn one_sealed_order(s: &mut Sim, user: &SigningKey, before: impl FnOnce(&mut Sim)) -> u64 {
     let reservation = s.reserve(user);

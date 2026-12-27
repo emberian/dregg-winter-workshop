@@ -677,6 +677,8 @@ impl ReplayState {
                 }
             }
             WalRecord::CommitteeRelease { seq, round, batch_root, stand, release_wire, slot_key } => {
+                // The number is locked: nobody needs a layer of it any more, and its seeds stay no longer than they have to.
+                self.round_releases.retain(|at, _| at.0 != *seq);
                 self.committee_stands.insert(*seq, stand.clone());
                 let r = Released { round: *round, root: *batch_root, release: release_wire.clone(), slot_key: slot_key.clone() };
                 self.committee_releases.insert(*seq, r);

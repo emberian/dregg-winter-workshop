@@ -3015,7 +3015,8 @@ impl Sequencer {
         }
         let Some(f) = self.flight.as_mut().filter(|f| f.p.blind.lane.seq == b.lane.seq && f.p.lock.is_none()) else { return Ok(vec![]) };
         let root = f.root;
-        if b.batch == root && let (Some(keys), Some(layer)) = (&c.round_keys, layer) {
+        // No member on the rules precommits in a round that this node has not begun, so nobody fills its memory with layers of those.
+        if b.batch == root && b.lane.round <= u64::from(f.p.round) && let (Some(keys), Some(layer)) = (&c.round_keys, layer) {
             self.layers.take(keys, &b, member, layer);
         }
         let (cert, fault) = f.tally.take(c, v, &root);

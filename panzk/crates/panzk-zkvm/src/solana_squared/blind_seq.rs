@@ -292,7 +292,8 @@ impl Committee {
             Some(_) => {}
             None => self.votes[i] = Some(key),
         }
-        if in_time {
+        // The first one counts: whoever hears a member twice has the keys that everybody has.
+        if in_time && self.schedules[i].is_none() {
             self.schedules[i] = Some(*c);
             self.seals[i] = Some(r.seal.clone()).filter(|s| !s.is_empty());
         }

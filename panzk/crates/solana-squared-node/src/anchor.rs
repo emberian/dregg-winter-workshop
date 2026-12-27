@@ -364,11 +364,11 @@ impl SeatQAxSigner {
 
     /// Deterministically derive a seat's `QAx` epoch keypair from its 32-byte epoch master seed.
     pub fn from_seed(params: Params, kinds: Kinds, seat: u32, master_seed: &[u8; 32]) -> Self {
-        let mut sk_in = [0u8; 36];
+        let mut sk_in = zeroize::Zeroizing::new([0u8; 36]);
         sk_in[..32].copy_from_slice(master_seed);
         sk_in[32..36].copy_from_slice(&seat.to_le_bytes());
-        let sk_full = blake3::derive_key("solana-squared/qax-anchor-sk/v1", &sk_in);
-        let seed_full = blake3::derive_key("solana-squared/qax-anchor-seed/v1", &sk_in);
+        let sk_full = zeroize::Zeroizing::new(blake3::derive_key("solana-squared/qax-anchor-sk/v1", &sk_in[..]));
+        let seed_full = blake3::derive_key("solana-squared/qax-anchor-seed/v1", &sk_in[..]);
         let kp = qax::KeyPair {
             params,
             kinds,

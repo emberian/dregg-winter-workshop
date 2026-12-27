@@ -85,7 +85,7 @@ pub(super) fn load(m: &NetworkManifest) -> Result<Option<Arc<RoundKeys>>, String
 /// The round keys of member `seat`, whose master key is at `path`. `over`: the epoch has ended for it, and it has none.
 ///
 /// The grants are erased before the master key ([`forget_generation`]), so a stop on the way leaves the master key alone. Where the epoch is over both are gone after this. In an epoch that runs, a
-/// master key without its grants is no hand-over but a file that was lost or never came, and the member says so and does not start.
+/// master key without its grants is no hand-over but a file that was lost or never came: an error, which the member says to its operator, and goes on with bare precommits.
 pub(super) fn book(keys: &Arc<RoundKeys>, path: &Path, seat: u32, over: bool) -> Result<Option<RoundBook>, String> {
     let p = path.with_added_extension("rounds");
     let has = |f: &Path| f.try_exists().map_err(|e| format!("{}: {e}", f.display()));

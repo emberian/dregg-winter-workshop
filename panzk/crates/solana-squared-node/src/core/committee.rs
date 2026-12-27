@@ -76,6 +76,8 @@ pub(super) struct Seat {
     /// starts again between the two votes has no batch here and sends a bare precommit: the lock then asks it as before.
     proposal: Option<BlindBatch>,
     rounds: Option<panzk_zkvm::solana_squared::round_layer::RoundBook>,
+    /// Why it has no round keys in an epoch that has them. Its precommits are bare then, and its operator is told once.
+    lacks_rounds: Option<String>,
     /// The file of the first epoch's secret, the epochs that are over for it, the one whose keys are being made, and when it last sent what others may lack.
     first_secret: PathBuf,
     closed: Option<Closed>,
@@ -241,7 +243,7 @@ impl Seat {
         c.advance(&state)?;
         let closed = c.terms.is_some().then(|| Closed::open(&c.dir)).transpose()?;
         let mut seat = Seat {
-            index, members: BTreeMap::new(), proposal: None, rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
+            index, members: BTreeMap::new(), proposal: None, rounds: None, lacks_rounds: None, first_secret, closed, over: false, making: None, told_ms: 0, slabs_ms: 0, making_slab: false, asked: BTreeMap::new(), forgot: 0, key, said, unwritten: BTreeMap::new(), tickets_unwritten: BTreeMap::new(), unlocked: BTreeMap::new(), parsed: None, lists: Lists::default(), given: Given::default(), listed_ms: 0, listed: (0, 0), next: 0, locked: BTreeMap::new(),
             shows: BTreeMap::new(), follows: Follower::default(), slots: vec![], tickets: None, flow: None, flow_prover: None, flow_file: None, qax: BTreeMap::new(), step: None, step_ms: 0, calls: vec![], voted: None, tip: None, asked_ms: 0, ballots: 0,
         };
         // The keys of the epoch it was in are made before it says anything. An epoch that it closed has no secret any more.
@@ -293,7 +295,12 @@ impl Seat {
         if let Some(keys) = c.round_keys.as_ref().filter(|k| first && k.setup.epoch == now) {
             // An entry after this epoch, or this member's own word that it is over: what a stop left of the epoch's secrets goes now.
             let over = c.terms.as_ref().is_some_and(|t| t.last().epoch > now) || seat.has_closed(&c.dir, &c.com.roster)?;
-            seat.rounds = super::rounds::book(keys, &seat.first_secret, index, over)?;
+            match super::rounds::book(keys, &seat.first_secret, index, over) {
+                Ok(book) => seat.rounds = book,
+                // It votes and answers every lock without them, and the others may need it for a quorum.
+                Err(e) if !over => seat.lacks_rounds = Some(e),
+                Err(e) => return Err(e),
+            }
             if let Some(book) = &mut seat.rounds {
                 super::rounds::spend(book, &seat.said);
             }
@@ -544,6 +551,7 @@ impl Seat {
         if self.over {
             return Ok(out);
         }
+        out.extend(self.lacks_rounds.take().map(|e| super::alert("round_keys", format!("this member's precommits open nothing by themselves: {e}"))));
         out.extend(self.keep_terms(c)?);
         out.extend(self.say_step(c));
         // What is wrong with its tickets keeps it from no vote.
@@ -1161,7 +1169,9 @@ impl Seat {
         if gave.flow.is_some() || gave.tickets.is_some() {
             let signed = batch_seal(&c.env.instance, seq, public)?;
             let vote = if c.sealers(c.header_before(seq))?.uses_qax() {
-                self.qax.get(&batch.lane.epoch).ok_or("this member has no one-time hash keys of the epoch, and the roster has too many seats for others".to_string()).and_then(|q| q.sign_once(wal, &mut self.said, self.index as u16, &signed))
+                // A key that the others have not from its registration, for it came late, signs nothing that counts.
+                let known = |q: &&SeatQAxSigner| c.qax.as_ref().is_some_and(|k| k.pubkeys.get(self.index as usize) == Some(&q.pubkey));
+                self.qax.get(&batch.lane.epoch).filter(known).ok_or("this member has no one-time hash keys of the epoch that the others know, and the roster has too many seats for others".to_string()).and_then(|q| q.sign_once(wal, &mut self.said, self.index as u16, &signed))
             } else {
                 sign_anchor_ed25519_once(wal, &mut self.said, &self.key, self.index as u16, &signed)
             };
