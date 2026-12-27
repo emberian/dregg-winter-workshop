@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! What the operator owes provers outside the network, and pays them on Solana.
+//! What the operator owes provers, producers, committee members and void payers on Solana.
+//! A batch's credits for the latter three are recorded by address. Like the
+//! provers' pay, they accrue only when the settlement frontier passes it.
 //!
 //! A prover's key is an address on Solana, and that is where it is paid: no account of the ledger, and nobody to ask. Its pay is by the work of the proof ([`crate::prover_market::worth`]), at one price that the operator
 //! sets ([`crate::config::RoleConfig::prover_lamports`]).
@@ -289,6 +291,9 @@ impl Journal {
     fn hears(&mut self, e: Event<Option<Address>>, price: u64) -> Result<(), String> {
         if self.failed {
             return Err("prover journal must be reopened after a failed write".into());
+        }
+        if let Event::Settled { next } = e {
+            self.made.settlement_budget(next)?;
         }
         let Some(due) = self.made.apply(e) else { return Ok(()) };
         // A write that fails can leave its frame on the disk or not. Never
@@ -858,6 +863,78 @@ mod tests {
         }
         assert_eq!(l.balance(&honest).unwrap(), LEAST);
         assert!(large.iter().zip(has).all(|(k, had)| l.balance(k).unwrap() == had + LEAST), "each is paid once");
+    }
+
+    #[test]
+    fn a_settlement_cannot_silently_clip_credits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut till = Till::open(dir.path()).unwrap();
+        let who = [19; 32];
+        for (seq, lamports) in [(0, u64::MAX), (1, 1)] {
+            till.hears(Event::Credit { seq, who, lamports }, 0).unwrap();
+        }
+        assert!(till.hears(Event::Settled { next: 2 }, 0).is_err());
+        assert_eq!(till.owes(&who), 0);
+        assert_eq!(on_disk(dir.path()).len(), 2);
+        till.hears(Event::Settled { next: 1 }, 0).unwrap();
+        assert_eq!(till.owes(&who), u64::MAX);
+    }
+
+    #[test]
+    fn four_way_fees_and_void_refunds_mature_once_with_the_dyadic_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let [ann, ben, cat, check, producer, member, payer] = [1, 2, 3, 4, 5, 6, 7].map(|b| [b; 32]);
+        let meter = crate::book::FeeMeter {
+            data: 50, proving: 120, void_cost: 11, refunds: [(payer, 11)].into(), ..Default::default()
+        };
+        // With proof sharing off only the overpayment is due, still once.
+        {
+            let refunds = tempfile::tempdir().unwrap();
+            let mut till = Till::open(refunds.path()).unwrap();
+            for e in prover_market::credits(0, &meter.refunds) {
+                till.hears(e, 0).unwrap();
+                till.hears(e, 0).unwrap();
+            }
+            till.hears(Event::Settled { next: 1 }, 0).unwrap();
+            assert_eq!((till.owes(&payer), till.owes(&producer)), (11, 0));
+        }
+        // 50 data + 120 proving + 41 margin/tip + two reserves of 11.
+        // The producer also holds one of the four units of committee stake.
+        let mut carrier = 0;
+        let mut events = vec![];
+        for seq in 0..4 {
+            let (kept, due) = prover_market::allocate(seq, 233, &meter, 0, 5000,
+                producer, &[producer, member], Some(&[1, 3])).unwrap();
+            assert_eq!(kept, 61);
+            carrier += kept;
+            events.extend(due);
+            events.push(Event::Proved { by: Some(check), task: Task::Committee(seq) });
+        }
+        for (first, who) in [(0, ann), (2, ben)] {
+            for task in [Task::Child(first), Task::Child(first + 1), Task::Fold { first, mid: first + 1, last: first + 1 }] {
+                events.push(Event::Proved { by: Some(who), task });
+            }
+        }
+        for task in [Task::Fold { first: 0, mid: 2, last: 3 }, Task::Root { first: 0, last: 3 }] {
+            events.push(Event::Proved { by: Some(cat), task });
+        }
+        for _ in 0..2 {
+            let mut till = Till::open(dir.path()).unwrap();
+            for &event in &events {
+                till.hears(event, 0).unwrap();
+            }
+            assert_eq!(till.owes(&member), 0);
+        }
+        for _ in 0..2 {
+            let mut till = Till::open(dir.path()).unwrap();
+            till.hears(Event::Settled { next: 4 }, 0).unwrap();
+            for &event in &events {
+                till.hears(event, 0).unwrap();
+            }
+            let due = [ann, ben, cat, check, producer, member, payer].map(|k| till.owes(&k));
+            assert_eq!(due, [120, 120, 160, 80, 100, 64, 44]);
+            assert_eq!(carrier + due.iter().sum::<u64>(), 4 * 233);
+        }
     }
 
     /// What the fees of a span have for its provers is in the log before its proofs are, and is paid beside the price, once, wherever the machine stops.

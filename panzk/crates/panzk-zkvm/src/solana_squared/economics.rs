@@ -7,7 +7,7 @@
 //! [`Roles`] ([`fee_message`]), so the kernel's conservation covers them and each role has lamports it can take out.
 //!
 //! **Capacity.** A [`Desk`] is the sequencer's book: the lamports it promised by pre-confirmations and let go on bonded
-//! verdicts, and its `$DREGG` bond. It promises more only within `p · 9/10 · bond`, the bond at a price less a haircut
+//! verdicts, and its bond. It promises more only within `p · 9/10 · bond`, the bond at a price less a haircut
 //! (Lean `Covered`, `book_stays_covered`, `covered_is_deterred`). A full desk stops promising and goes on sequencing:
 //! an action without a promise waits for L1 and is not refused.
 
@@ -19,7 +19,7 @@ mod price;
 use price::BPS;
 pub use price::{Prices, Quote, Usage, quote, sealed_fee, sealed_fees};
 
-/// Units of `$DREGG` a [`Risk::price`] is for.
+/// Units of the bond asset a [`Risk::price`] is for.
 const PRICE_UNIT: u128 = 1_000_000_000;
 
 /// The table that the run of a `TransferChecked` by mainnet's token program commits, and its compute units
@@ -90,7 +90,7 @@ pub fn fee_message(chain: &Chain, nonce: u64, payer: &Address, roles: &Roles, s:
 pub struct Risk {
     /// The probability that a broken promise is found and shown to the judge, in basis points.
     pub audit_bps: u16,
-    /// Lamports for `10^9` units of `$DREGG`.
+    /// Lamports for `10^9` units of the bond asset.
     pub price: u64,
     /// By how much the price may fall before the bond is short, in basis points.
     pub haircut_bps: u16,

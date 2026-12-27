@@ -85,7 +85,7 @@ mod wire;
 mod zq;
 
 pub use adaptive::{COMPACT_WRAP_BYTES, CompactMargin, compact_margin};
-pub use block::{Entry, Invalid, KeyPart, Opened, Settled, release_len, settle};
+pub use block::{Entry, Invalid, KeyPart, Opened, Settled, release_len, settle, settle_entries};
 pub use dirfree::{
     AuthenticatedRelease, BatchTracker, DirFreeError, DirectoryFreeWitness, EpochTree, FullRelease,
     SilentColumn, SlotSpec, build_directory_free_witness,

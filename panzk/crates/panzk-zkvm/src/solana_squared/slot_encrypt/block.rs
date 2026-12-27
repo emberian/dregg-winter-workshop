@@ -235,13 +235,19 @@ pub struct Settled {
 /// Lean `SlotEncryption.settle`: the i-th void entry pays `cost / v`, and one
 /// more while `i < cost % v`.
 pub fn settle(part: &KeyPart, reserved: u64, cost: u64) -> BTreeMap<u32, Settled> {
+    settle_entries(&part.entries, reserved, cost)
+}
+
+/// Apply the same rounding to the verified entries whose fee legs succeeded.
+/// Callers preserve ticket order so the first remainder tickets are canonical.
+pub fn settle_entries(entries: &[Entry], reserved: u64, cost: u64) -> BTreeMap<u32, Settled> {
     let void = |e: &Entry| matches!(e, Entry::Void { .. });
-    let (each, rest) = match part.entries.iter().filter(|e| void(e)).count() as u64 {
+    let (each, rest) = match entries.iter().filter(|e| void(e)).count() as u64 {
         0 => (0, 0),
         v => (cost / v, cost % v),
     };
     let mut before = 0;
-    part.entries
+    entries
         .iter()
         .map(|e| {
             let charged = match void(e) {

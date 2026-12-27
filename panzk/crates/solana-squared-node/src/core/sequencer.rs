@@ -29,7 +29,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use panzk_zkvm::checked;
 use panzk_zkvm::solana_squared::batch::Availability;
 use panzk_zkvm::solana_squared::blind_seq::{Ballot, Lane, MOST_SLOT_ORDERS, Phase, Reservation, SealedOrder, Vote, VoteCount};
-use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Quote, Risk, Usage, quote, split, trace_bits};
+use panzk_zkvm::solana_squared::economics::{Answer, Desk, Prices, Risk, Usage, quote};
 use panzk_zkvm::solana_squared::operator::Bond;
 use panzk_zkvm::solana_squared::flow_share_proof::{FlowShareProof, verify_flow_share};
 use panzk_zkvm::solana_squared::focil::FocilInclusionList;
@@ -743,13 +743,6 @@ fn retain_external<T>(claims: &mut Vec<T>, mut inside: impl Iterator<Item = bool
     claims.retain(|_| !inside.next().unwrap_or(false));
 }
 
-/// Lamports for the provers of a batch, of the `fees` that it collected: its data is paid first, and each of the ledgers that settle `inside` it is work of [`PROOF_FEE`].
-fn proving_part(prices: &Prices, seat_bps: u16, bytes: usize, acts: u64, inside: usize, fees: u64) -> u64 {
-    let (usage, inside) = (Usage { bytes: bytes as u64, bits: trace_bits(acts, 0) }, inside as u64);
-    let quoted = quote(prices, &usage, 0).map(|q| Quote { proving: q.proving.saturating_add(inside.saturating_mul(PROOF_FEE)), ..q });
-    quoted.map_or(0, |q| split(seat_bps, &q, fees).prover)
-}
-
 impl Sequenced {
     /// The claims that the batch's proof takes in, by their places among the batch's, with what shows each.
     fn inside(&self) -> impl Iterator<Item = (usize, &Proof)> {
@@ -875,6 +868,8 @@ pub(super) struct Sequencer {
     /// What the members want in the next batches, and what of it was offered to the draft of which number.
     lists: Lists,
     offered: (u64, BTreeSet<[u8; 32]>),
+    /// Only a fresh replacement changes the lane. A polka keeps the ciphertext lane.
+    replacement: Option<(u64, u8)>,
     /// How many batches had their orders' sum or their envelopes opened since the start, and how long the last one took from its lock.
     opens: (u64, u64),
     /// The envelopes that wait for a member's key without which nothing opens them, by their tickets: since when, and when it was last asked for.
@@ -1135,6 +1130,7 @@ impl Sequencer {
             bare: None,
             lists: Lists::default(),
             offered: (0, BTreeSet::new()),
+            replacement: None,
             opens: (0, 0),
             lacks: BTreeMap::new(),
             taken,
@@ -1177,7 +1173,7 @@ impl Sequencer {
 
     /// The round that the orders of the next batch are sealed to. Blocks for its number that nobody holds have used up as many.
     fn round(&self, c: &Common) -> u8 {
-        c.chain.as_ref().map_or(0, |k| k.of_number(self.head.seq).min(usize::from(c.manifest.max_rounds) - 1) as u8)
+        c.chain.as_ref().map_or_else(|| self.replacement.filter(|r| r.0 == self.head.seq).map_or(0, |r| r.1), |k| k.of_number(self.head.seq).min(usize::from(c.manifest.max_rounds) - 1) as u8)
     }
 
     /// Whether an order that is sealed now may still be in the batch that is being made: none is with the committee, as far as this node knows.
@@ -1196,6 +1192,7 @@ impl Sequencer {
         // What else its sender needs: the prices it pays by, and the batch's slot, which its payer's signatures name.
         v["prices"] = json!({ "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin });
         v["slot"] = json!(self.head.ledger.slot + 1);
+        v["hall_bytes"] = json!(c.env.markets.as_ref().map(|e| s.hall_bytes(e.goods.len())));
         v["hall_bits"] = json!(c.env.markets.as_ref().map(crate::markets::most_sealed_bits));
         Ok(v)
     }
@@ -1203,6 +1200,28 @@ impl Sequencer {
     /// The number of the batch that takes what is sent now.
     fn next_seq(&self) -> u64 {
         self.head.seq + u64::from(self.flight.is_some())
+    }
+
+    pub(super) fn fee_quote(&self, c: &Common, bytes: u64, bits: u64, tip: u64, risk: Option<u64>, sealed: bool) -> Result<Value, String> {
+        let bytes = bytes.checked_add(if sealed { 256 } else { 0 }).ok_or("fee size overflow")?;
+        let q = quote(&self.prices, &Usage { bytes, bits }, tip).ok_or("fee overflow")?;
+        let fee = q.total().ok_or("fee overflow")?;
+        let reserve = if sealed { self.prices.byte.checked_mul(c.env.key_set).ok_or("key set cost overflow")? } else { 0 };
+        let max = fee.checked_add(reserve).filter(|n| *n < panzk_zkvm::solana_squared::step::LIMIT).ok_or("fee outside the ledger range")?;
+        let value = risk.unwrap_or(max).max(max);
+        // A quote consumes no bond capacity. Admission repeats the check against the live book.
+        let answer = self.desk.map_or(Answer::Sequenced, |mut d| d.promise(value));
+        let rates = self.lists.rates(self.head.seq);
+        let percentile = |p: usize| rates.get((rates.len() * p).div_ceil(100).saturating_sub(1)).map(u64::to_string);
+        Ok(json!({
+            "batch": self.head.seq.to_string(), "bytes": bytes.to_string(), "trace_bits": bits.to_string(),
+            "prices": { "byte": self.prices.byte, "bit": self.prices.bit, "margin": self.prices.margin },
+            "data": q.data.to_string(), "proving": q.proving.to_string(), "margin": q.margin.to_string(), "tip": q.tip.to_string(),
+            "fee": fee.to_string(), "void_reserve": reserve.to_string(), "max_fee": max.to_string(),
+            "focil": { "samples": rates.len(), "p25": percentile(25), "p50": percentile(50), "p90": percentile(90),
+                       "rate_unit": "millionths of a lamport per byte plus one byte per million trace bits" },
+            "desk": { "risk": value.to_string(), "answer": format!("{answer:?}"), "headroom": self.desk.map_or(0, |d| d.headroom()).to_string() },
+        }))
     }
 
     pub(super) fn status(&self, c: &Common) -> Value {
@@ -1551,6 +1570,9 @@ impl Sequencer {
         // The members' own check, on a batch of this order alone.
         let (alone, a) = BlindBatch::new(want, prev, pair, vec![o.clone()], vec![], [0; 50]).map_err(why)?;
         alone.check(&c.com, &prev, pair, &holders, &a).map_err(why)?;
+        if o.bits == 0 {
+            return Err("a blind order must reserve trace bits".into());
+        }
         let fee = blind_fee(&self.prices, o.ciphertext.len(), o.bits, o.tip).ok_or("an amount")?;
         let most = match &o.void {
             Some(_) => slot_fees(&self.prices, c.env.key_set, o.ciphertext.len(), o.bits, o.tip).ok_or("an amount")?[1],
@@ -1572,8 +1594,8 @@ impl Sequencer {
         }
         draft.hold(key)?;
         self.blind.insert(o.ticket, o);
-        let promised = self.promise(fee);
-        self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: fee, promised, desk: false, signed: None });
+        let promised = self.promise(most);
+        self.waiting.push(Waiting { req_id, action, item: None, own: None, at_risk: most, promised, desk: false, signed: None });
         self.house(c, None)
     }
 
@@ -1905,12 +1927,26 @@ impl Sequencer {
             self.offered = (seq, BTreeSet::new());
         }
         let missing = self.lists.missing(seq, self.draft.as_ref().ok_or("no draft")?.items());
-        let new: Vec<_> = missing.into_iter().filter(|m| self.offered.1.insert(m.0)).collect();
+        let mut new: Vec<_> = missing.into_iter().filter(|m| self.offered.1.insert(m.0)).collect();
         if new.is_empty() {
             return Ok(vec![]);
         }
-        self.queue.extend(new.into_iter().map(|m| Waits::new((None, m.1))));
-        self.take(c)
+        // A list can arrive after a conflicting local action already took
+        // the nonce. Rebuild only if the proposed prefix would be refused.
+        let mut out = vec![];
+        let public = self.inputs(c, None)?;
+        if self.lists.check(&mut c.env, Some(&self.head), seq, &public).is_err() {
+            let again = self.unmade(&mut out);
+            self.queue.extend(again);
+            // Earlier lists can also be displaced by the rebuild. Reapply
+            // the complete union in rank order before the local queue.
+            new = self.lists.missing(seq, &[]);
+        }
+        for (_, action) in new.into_iter().rev() {
+            self.queue.push_front(Waits::new((None, action)));
+        }
+        out.extend(self.take(c)?);
+        Ok(out)
     }
 
     /// A member's list. What is in it waits as if it had been sent here.
@@ -1918,10 +1954,9 @@ impl Sequencer {
         let list = FocilInclusionList::from_bytes(&unhex("a list", list)?).ok_or("not a list")?;
         let seq = self.head.seq;
         Ok(match self.lists.hear(c.env.instance, &c.roster, (seq, seq), list, actions)? {
-            Heard::New(actions) if self.queue.len() + self.checking.len() < MOST_WAITING => {
-                self.queue.extend(actions.into_iter().map(|a| Waits::new((None, a))));
-                self.take(c)?
-            }
+            // Neither the order of arrival nor another batch's lists can
+            // take the place of a higher ranked demand for this number.
+            Heard::New(_) if self.draft.is_some() && self.flight.is_none() => self.take_listed(c)?,
             Heard::Twice(two) => two.iter().map(|l| to_all(BroadcastTarget::AllCommittee, super::list_msg(l, vec![]))).collect(),
             _ => vec![],
         })
@@ -2497,8 +2532,8 @@ impl Sequencer {
 
     /// Send again what was not answered, and begin another round when this one had its time.
     ///
-    /// The next round has the same batch, with the certificate of its prevotes. A batch that no quorum prevoted stays in its round:
-    /// this sequencer proposed nothing else there, so the votes it lacks are still to come, and its orders are sealed to this round.
+    /// A quorum's prevotes carry the same batch into the next round.
+    /// Otherwise a missed list can require a new batch, in a fresh lane.
     fn press(&mut self, c: &mut Common, wal: &mut Wal) -> Result<Effects, String> {
         let mut out = self.try_open(c, wal)?;
         let Some(f) = &self.flight else { return Ok(out) };
@@ -2506,7 +2541,31 @@ impl Sequencer {
             return Ok(out);
         }
         let over = f.p.lock.is_none() && c.now_ms >= f.round_ms + c.round_ms && f.p.round + 1 < c.manifest.max_rounds;
-        // A batch that no quorum prevoted is still to be voted on in the round it has.
+        if over && f.tally.polkas.is_empty() && f.p.polka.is_none() && self.lists.counts().contains_key(&self.head.seq) {
+            if self.lists.check(&mut c.env, Some(&self.head), self.head.seq, &f.public).is_err() {
+                let f = self.flight.take().expect("an unsealed proposal");
+                self.replacement = Some((self.head.seq, f.p.round + 1));
+                self.offered.1.clear();
+                self.made = None;
+                self.reservations = f.p.blind.next;
+                // The public actions survive a WAL restart even though RPC
+                // waiters do not. A ciphertext signed for the old lane cannot move.
+                if f.waiting.is_empty() {
+                    self.queue.extend(f.public.items.into_iter().map(|i| Waits::new((None, i.action))));
+                }
+                for w in f.waiting {
+                    self.unpromise(&w);
+                    if w.item.is_none() {
+                        out.extend(tell(w.req_id, Err("the sealed round ended without a quorum".into())));
+                    } else if w.own.is_none() {
+                        self.queue.push_back(Waits::again(w));
+                    }
+                }
+                self.begin(c)?;
+                out.extend(self.take_listed(c)?);
+                return Ok(out);
+            }
+        }
         if let (true, Some(polka)) = (over, f.tally.polkas.last_key_value()) {
             let p = Proposal { round: f.p.round + 1, polka: Some(polka.1.clone()), ..f.p.clone() };
             self.log(c, wal, &p)?;
@@ -2567,7 +2626,11 @@ impl Sequencer {
         if self.level(c) && rounds && self.flight.is_none() && self.behind.len() < MOST_UNSETTLED {
             // [`Self::follow`] has said what is wrong with a draft that cannot be made.
             out.extend(self.take(c).unwrap_or_default());
-            if self.has_some(c) {
+            if self.draft.is_some() {
+                out.extend(self.take_listed(c)?);
+            }
+            let pending = self.checking.values().filter_map(|w| listed(&w.action).ok()).any(|e| self.offered.1.contains(&e.digest));
+            if !pending && self.has_some(c) {
                 match self.inputs(c, Some(win.slot)) {
                     Ok(public) => p = self.close(c, Some(win.slot), public, &mut out)?,
                     // The slot is made use of all the same.
@@ -3243,6 +3306,23 @@ impl Sequencer {
         let promised = f.waiting.iter().any(|w| w.promised);
         let p = Preconf { instance: c.env.instance, slot: a.header.tip.slot, seq, digest };
         let mine = f.block.as_ref().is_none_or(|b| b.producer == self.me());
+        let fee_events = if let Some(seat_bps) = self.shares_fees.filter(|_| mine) {
+            let inside = a.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count() as u64;
+            // A draw of old fees and collection of new fees can occur in
+            // the same batch, even when the closing balance is smaller.
+            let fees = a.after.ledger.fees.checked_sub(a.meter.opening_fees).ok_or("fee balance fell after opening")?;
+            let weights = c.com.weights.as_ref().and_then(|w| w.range(..=seq).next_back()).map(|(_, w)| w.of.as_slice());
+            let child_fees = inside.checked_mul(PROOF_FEE).ok_or("child fee overflow")?;
+            let (_carrier, events) = prover_market::allocate(seq, fees, &a.meter, child_fees,
+                seat_bps, self.me(), &c.roster, weights)?;
+            events
+        } else if mine {
+            // A shared key publication costs the same even where the
+            // producer pays no part of its fees to external provers.
+            prover_market::credits(seq, &a.meter.refunds)
+        } else {
+            vec![]
+        };
         // A batch is its maker's to promise.
         let signature = if mine { self.preconf(wal, p, var, promised)? } else { [0; 64] };
         let r = if mine { self.recorded[&seq].clone() } else { RecordedPreconf { preconf: p, signature, value_at_risk: 0, promised: false } };
@@ -3360,12 +3440,7 @@ impl Sequencer {
         };
         let (opening, pre_state) = (self.head.ledger.l1_opening(), self.head.ledger.commitment());
         // On the disk before anybody proves it. A batch that is made again after a restart says the same, and is heard once.
-        if let Some(seat_bps) = self.shares_fees.filter(|_| mine) {
-            let inside = a.proofs.iter().filter(|p| matches!(p, Proof::Child(_))).count();
-            let fees = a.after.ledger.fees.saturating_sub(self.head.ledger.fees);
-            let lamports = proving_part(&self.prices, seat_bps, a.data.len(), a.tape.acts, inside, fees);
-            out.extend((lamports > 0).then_some(NodeEffect::Proofs(prover_market::Event::Collected { seq, lamports })));
-        }
+        out.extend(fee_events.into_iter().map(NodeEffect::Proofs));
         self.head = a.after.clone();
         // Where there are many producers the chain has it.
         self.last = Some((f.p.blind, lock)).filter(|_| self.turn.is_none());
@@ -4090,7 +4165,7 @@ impl Sequencer {
                 self.take(c)
             }
             WireMsg::FetchOpened { seq } => Ok(self.opened.get(&seq).map(|m| send(from, m.clone())).into_iter().collect()),
-            WireMsg::InclusionList { list_hex, actions } if self.turn.is_none() => self.hear_list(c, &list_hex, actions),
+            WireMsg::InclusionList { list_hex, actions } => self.hear_list(c, &list_hex, actions),
             WireMsg::FetchFlowPaid { seq, batch_root_hex } if matches!(from, PeerId::Producer(_)) => self.say_paid(from, seq, &batch_root_hex),
             WireMsg::FlowPaidIs { seq, batch_root_hex, paid_hex } if matches!(from, PeerId::Producer(_)) => self.hear_paid(c, wal, seq, &batch_root_hex, paid_hex),
             WireMsg::FetchTicketColumn { slab, ticket, .. } => Ok(self.columns.get(&(slab, ticket)).into_iter().flat_map(|k| k.values()).map(|k| send(from, tickets::column_msg(k))).collect()),
@@ -4582,9 +4657,16 @@ mod tests {
 
     #[test]
     fn the_fee_of_a_ledger_inside_is_for_the_prover_that_takes_its_proof() {
-        let prices = Prices { byte: 1, bit: 1_000_000, margin: 1_000 };
-        let of = |inside, fees| proving_part(&prices, 5_000, 3_000, 2, inside, fees);
+        use panzk_zkvm::solana_squared::economics::trace_bits;
         let (trace, all) = (trace_bits(2, 0), 10_000_000);
+        let meter = crate::book::FeeMeter { data: 3_000, proving: trace, ..Default::default() };
+        let of = |inside: u64, fees| {
+            let (_, events) = prover_market::allocate::<u32>(0, fees, &meter, inside * PROOF_FEE, 5_000, [1; 32], &[[2; 32]], None).unwrap();
+            events.iter().find_map(|e| match e {
+                prover_market::Event::Collected { lamports, .. } => Some(*lamports),
+                _ => None,
+            }).unwrap_or(0)
+        };
         assert_eq!([0, 1, 3].map(|n| of(n, all)), [0, 1, 3].map(|n| trace + n * PROOF_FEE));
         // The data first, and never more than there is.
         assert_eq!([0, 3_000, 3_001, 3_000 + trace + PROOF_FEE + 1].map(|f| of(1, f)), [0, 0, 1, trace + PROOF_FEE]);

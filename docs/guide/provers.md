@@ -125,7 +125,16 @@ Once you are owed at least 0.001 SOL, the sequencer checks for payment every hal
 
 **What a settlement pays is known before anybody proves.** `n` batches under one root cost `2n + 8(n - 1) + 8` times `prover_lamports`, and 2 more for each batch's proof for the committee, whatever provers do. All of that is paid out, each part to who made that proof, and no more (`split_range_pay_exact_conservation`). What the network's own provers made stays with the operator. Many keys earn what one earns for the same work (`sybil_split_neutrality`). A proof that no settlement used earns nothing: one of a batch that settled in another way after all, because Solana would have waited for the rest.
 
-**Fees.** With `provers_share_fees = true` in `sequencer.toml`, and `prover_lamports` above zero, provers also share the part of each batch's fees that is for proving: what the network's prices quote for the batch's trace, and 200,000 lamports for each ledger that settles inside it, as far as the fees go once the batch's data is paid for. It is divided by the same weights, in whole lamports for each unit of work, over every proof that settled the batches, committee proofs included, and never comes to more than was collected (`funded_pay_within_fees`). It is off by default, because the operator's `payer.key` pays it: the ledger keeps the fees it collects, and no batch can draw them yet. With it on, somebody who pays a fee and proves its batch turns that fee into lamports of the operator's.
+With `provers_share_fees = true` in `sequencer.toml`, the operator also shares the fees of batches it produces. This works even with a base work price of zero. The [quote](http-api.md#quoting-a-fee) measures each placed request separately, so two small proofs can each round up to one lamport.
+
+1. Set aside the price of publishing one key set when there are void orders, and return any excess deposits to their payers. The refunds apply even with fee sharing turned off.
+2. The carrier's share covers publication of the data, up to the fees left. The proof pool then takes the quoted proving cost and 200,000 lamports per ledger settled inside this batch, up to the remaining fees.
+3. The producer earns `prices.seat_bps` of what remains in basis points, rounded down. Committee members split the rest by stake, or equally without stake weights. The journal rounds cumulative shares in roster order so the parts add up exactly.
+4. The proofs used in settlement, including the committee proofs, earn whole lamports per unit of work. The division remainder stays with the carrier (`funded_pay_within_fees`). Work done by the network earns no outside payment.
+
+The operator's `payer.key` funds the journal payments on Solana. The journal records credits by batch and address before settlement and pays them at the same threshold as proofs. The carrier's share is what the operator retains when it carries the settlement and collects the fees.
+
+Fee sharing is off by default. It creates obligations even when the operator cannot recover the fees. A batch without a draw leaves its fees in the ledger. When a draw does create a reserved value exit, the vault pays the account that opened the settlement. Signing the batch alone earns no carrier payment. A different carrier does not inherit the producer's journal obligations.
 
 The operator decides which jobs there are, and pays from its own purse: no contract holds it to the price.
 

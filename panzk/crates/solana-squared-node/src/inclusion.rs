@@ -3,15 +3,15 @@
 //! ([`panzk_zkvm::solana_squared::focil`], Lean `PanZk.Zkvm.FocilInclusionList`).
 //!
 //! A member lists what it was given for the batch after the one that is made now, and sends the list, with the actions, to the sequencer and to the other members. When a batch's number has come a member
-//! takes no list of that number any more, and the sequencer still does until it shows the inputs: so it has what the members have, one batch's time before they ask for it. A list that reaches only
-//! members costs that batch its seal and no more; the next lists have the action again.
+//! takes no new list of that number. A producer that missed a list receives it again when a seat refuses its proposal. A fresh round may
+//! then replace that proposal. Once there is a quorum of prevotes the lock rules carry the same value forward.
 //!
 //! Test each demand against the state before the batch. Only higher-ranked transactions can take its room or conflict with its account ([`Lists::check`]).
 //! At an equal rate two demands rank by their digests. An action that no list names holds an account against a demand only at a higher rate: it is the sequencer's to make, and so is its digest.
-//! A batch without a seal opens no order and no envelope, but it is a batch: this holds back what a sequencer earns by its private orders, and does not stop a ledger whose sequencer leaves somebody out.
+//! A refused round opens no ciphertext. A replacement carries only public requests across the change of lane.
 //! What is signed for one slot of the ledger is good in one batch alone, so it is signed for the batch that the member names in its answer. A network where nobody sends anything makes no batch for a
 //! list's sake before that one.
-//! A member whose state is behind the batches that are made judges nothing: where they come faster than their proofs, a list is a request, and no more.
+//! A member waits for the pre-state before voting on a fresh proposal with a demand.
 //! Not everything can be listed ([`listed`]): what only the sequencer can sign or prove, and what is encrypted.
 
 use std::cmp::Reverse;
@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::checked;
-use panzk_zkvm::solana_squared::focil::{FocilInclusionList, FocilRules, ObservedLists, RefusalReason, TxEntry, verify_anchor_satisfies_focil};
+use panzk_zkvm::solana_squared::economics::{Usage, trace_bits};
+use panzk_zkvm::solana_squared::focil::{FocilInclusionList, FocilRules, ObservedLists, RefusalReason, TxEntry, pack_focil_union, verify_anchor_satisfies_focil};
 
 use crate::book::{DeskState, Draft, Env, MOST_ITEMS, PublicItem, PublicPart};
 use crate::markets::MarketAct;
@@ -36,11 +37,11 @@ const NEAR: u64 = 2;
 type Id = [u8; 32];
 
 /// Lamports offered to the ledger. Payments to an agent or a market are not transaction fees.
-fn lamport_fee(action: &MempoolAction) -> u64 {
+pub(crate) fn lamport_fee(action: &MempoolAction) -> u64 {
     use crate::claims::Act;
     use MempoolAction::*;
     match action.does() {
-        TransferOrExit { fee, .. } | AcrossInstances { fee, .. } | FissionOrder { fee, .. }
+        SealedGgEnvelope { fee, .. } | TransferOrExit { fee, .. } | AcrossInstances { fee, .. } | FissionOrder { fee, .. }
         | Shield { fee, .. } | LandNote { fee, .. } | ShieldedExit { fee, .. } | AgileMove { fee, .. }
         | ReverseOrderFund { fee, .. } | BountyFund { fee, .. } | KernelBountyFund { fee, .. } | EvmAccountStep { fee, .. } => *fee,
         SettleBelow(s) => s.fee,
@@ -64,11 +65,35 @@ fn lamport_fee(action: &MempoolAction) -> u64 {
     }
 }
 
+/// The public work requested. Prices differ between producers, so signed lists
+/// use a common weight of one byte per million bits. Rates have six decimals.
+/// No declared price or tip can change the rank of an already signed item.
+pub(crate) fn usage(action: &MempoolAction, bytes: u64) -> Usage {
+    use MempoolAction::*;
+    let steps = match action.does() {
+        // Reserve registration and creation when the transfer makes its receiver.
+        TransferOrExit { to, exit_recipient_hex, to_new_vk, .. } =>
+            3 + u64::from(to.is_some()) + u64::from(exit_recipient_hex.is_some()) + 2 * u64::from(to.is_some() && to_new_vk.is_some()),
+        Market { act: MarketAct::Basket { sell: true, basket, .. } } =>
+            (u64::from(basket[1].saturating_sub(basket[0])) + 1) * 5,
+        Message { message_hex, .. } => crate::book::unhex("a message", message_hex)
+            .and_then(|b| panzk_zkvm::solana_slot::partial_zk::parse_solana_message(&b).map(|m| m.instructions.len() as u64 + 1))
+            .unwrap_or(1),
+        _ => 4,
+    };
+    Usage { bytes, bits: trace_bits(steps + u64::from(matches!(action, ChangeKey { .. })), 0) }
+}
+
+fn rate(fee: u64, u: Usage) -> u64 {
+    let cost = u128::from(u.bytes) * 1_000_000 + u128::from(u.bits);
+    (u128::from(fee) * 1_000_000_000_000 / cost.max(1)).min(u128::from(u64::MAX)) as u64
+}
+
 /// Size, fee rate and digest are all determined by the public item.
 fn entry_of(item: &PublicItem) -> TxEntry {
     let b = serde_json::to_vec(item).expect("an item is JSON");
     let bytes = b.len() as u64;
-    TxEntry { digest: blake3::derive_key("solana-squared-node listed action v1", &b), bytes, fee_rate: lamport_fee(&item.action) / bytes }
+    TxEntry { digest: blake3::derive_key("solana-squared-node listed action v1", &b), bytes, fee_rate: rate(lamport_fee(&item.action), usage(&item.action, bytes)) }
 }
 
 /// How a list names `action`, if it may.
@@ -98,9 +123,13 @@ impl Seen {
 
     /// The listed actions that are not among `items`, each once.
     fn missing(&self, items: &[PublicItem]) -> Vec<(Id, MempoolAction)> {
-        let mut had: BTreeSet<Id> = items.iter().map(|i| entry_of(i).digest).collect();
-        let all = self.lists.lists().iter().flat_map(|l| &l.entries);
-        all.filter(|e| had.insert(e.digest)).filter_map(|e| Some((e.digest, self.actions.get(&e.digest)?.clone()))).collect()
+        let had: BTreeSet<Id> = items.iter().map(|i| entry_of(i).digest).collect();
+        let lists = self.lists.lists().iter().map(|l| l.entries.as_slice()).collect::<Vec<_>>();
+        // Get the whole ranked union. Draft::offer charges the real cap only
+        // for entries that run, so invalid entries never eat the tail's room.
+        let known = |e: &TxEntry| !had.contains(&e.digest) && self.actions.get(&e.digest).is_some_and(|a| listed(a).as_ref() == Ok(e));
+        pack_focil_union(u64::MAX, &lists, known).into_iter()
+            .map(|e| (e.digest, self.actions[&e.digest].clone())).collect()
     }
 }
 
@@ -161,12 +190,12 @@ impl Lists {
         self.0.get(&seq).map(|s| s.missing(items)).unwrap_or_default()
     }
 
-    /// Whether the inputs `p` of batch `seq` have what the lists of that batch demand. `pre` is the state before it, if this member has it. The inputs are run only where they lack something listed.
+    /// Test the accepted prefix. A listed item appended after another
+    /// action spent its nonce must not count as an inclusion.
     pub fn check(&self, env: &mut Env, pre: Option<&DeskState>, seq: u64, p: &PublicPart) -> Result<(), String> {
-        let missing = self.missing(seq, &p.items);
-        let Some(seen) = self.0.get(&seq).filter(|_| !missing.is_empty()) else { return Ok(()) };
-        // A member that is behind cannot say whether what is missing would run. If it refused, anybody could take the seals of a busy network by listing what never runs.
-        let Some(pre) = pre.filter(|s| s.seq == seq) else { return Ok(()) };
+        let demands = self.missing(seq, &[]);
+        let Some(seen) = self.0.get(&seq).filter(|_| !demands.is_empty()) else { return Ok(()) };
+        let pre = pre.filter(|s| s.seq == seq).ok_or("waiting for the state before the listed batch")?;
         if pre.ledger.inbox != p.inbox {
             return Err("inputs that begin elsewhere in L1's queue".into());
         }
@@ -177,7 +206,7 @@ impl Lists {
         let demanded = |e: &TxEntry| seen.lists.lists().iter().any(|l| l.entries.contains(e));
         let outranks = |other: &TxEntry, e: &TxEntry| if demanded(other) { rank(other) < rank(e) } else { other.fee_rate > e.fee_rate };
         let mut owed = Vec::new();
-        for (_, action) in missing {
+        for (_, action) in demands {
             let item = PublicItem::from(action);
             // Neither earlier demands nor any proposed item may consume this trial's room or nonce.
             if Draft::new(env, pre, &entries)?.offer(env, item.clone()).is_ok() {
@@ -203,6 +232,9 @@ impl Lists {
         let mut valid: BTreeMap<_, _> = runs.iter().map(|e| (e.digest, *e)).collect();
         for item in owed {
             let e = entry_of(&item);
+            if valid.contains_key(&e.digest) {
+                continue;
+            }
             // Sharing an address alone need not exclude either action. Require a higher-ranked
             // included action which runs by itself and actually blocks this demand.
             let mut excluded = false;
@@ -225,6 +257,23 @@ impl Lists {
         }
         checked::none_waits()?;
         verify_anchor_satisfies_focil(&runs, &seen.lists, |e| valid.get(&e.digest) == Some(e)).map_err(|e| e.to_string())
+    }
+
+    /// Repeat a signed list with its known actions to a producer that missed it.
+    pub fn resend(&self, seq: u64) -> Vec<crate::wire::WireMsg> {
+        self.0.get(&seq).into_iter().flat_map(|s| s.lists.lists().iter().map(|l| {
+            let actions = l.entries.iter().filter_map(|e| s.actions.get(&e.digest).cloned()).collect();
+            crate::core::list_msg(l, actions)
+        })).collect()
+    }
+
+    /// Current and next batch. Each digest contributes at most once.
+    pub fn rates(&self, seq: u64) -> Vec<u64> {
+        let mut seen = BTreeSet::new();
+        let mut rates: Vec<_> = self.0.range(seq..=seq.saturating_add(1)).flat_map(|(_, s)| s.missing(&[]))
+            .filter(|(d, _)| seen.insert(*d)).filter_map(|(_, a)| listed(&a).ok().map(|e| e.fee_rate)).collect();
+        rates.sort_unstable();
+        rates
     }
 
     /// How many lists there are of each batch.
@@ -270,6 +319,7 @@ impl Given {
             if self.waits.is_empty() {
                 return None;
             }
+            self.waits.sort_unstable_by_key(|(e, _, _)| (Reverse(e.fee_rate), e.digest));
             let (entries, actions) = self.waits.iter().map(|w| (w.0, w.1.clone())).unzip();
             self.last = Some((FocilInclusionList::sign(key, instance, now + 1, seat, entries), actions));
         }
@@ -355,7 +405,7 @@ mod tests {
         let raw = [&[1, 0, 0, 1][..], &[7; 32], &[8; 32], &[0]].concat();
         let item = MempoolAction::Message { message_hex: hex::encode(raw), signatures_hex: vec![] };
         let e = listed(&item).unwrap();
-        assert_eq!(e.fee_rate, 5_000 / e.bytes);
+        assert_eq!(e.fee_rate, rate(5_000, usage(&item, e.bytes)));
         assert!(e.fee_rate > 0);
     }
 
@@ -391,7 +441,7 @@ mod tests {
         let unrelated = order(&other, 90_000, 100_000_000);
         let tie = order(&user, 500, 100_000_001);
         let e = listed(&high).unwrap();
-        assert_eq!(e.fee_rate, 50_000 / e.bytes);
+        assert_eq!(e.fee_rate, rate(50_000, usage(&high, e.bytes)));
         let seq = n.state.seq;
         let mut all = |asked: &[MempoolAction], included: &[MempoolAction]| {
             let (l, a) = list(0, seq - 1, asked);
@@ -403,6 +453,8 @@ mod tests {
         let mut accepts = |asked: &MempoolAction, included: &[MempoolAction]| all(std::slice::from_ref(asked), included);
         assert!(!accepts(&high, &[]));
         assert!(!accepts(&high, &[low.clone(), unrelated]));
+        assert!(!accepts(&high, &[low.clone(), high.clone()]));
+        assert!(accepts(&high, std::slice::from_ref(&high)));
         assert!(accepts(&low, &[high]));
         let (first, second) = if listed(&low).unwrap().digest < listed(&tie).unwrap().digest { (low, tie) } else { (tie, low) };
         // At an equal rate what no list names holds the account against neither: a digest is its maker's to choose.

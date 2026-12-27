@@ -564,7 +564,7 @@ fn keep<T>(m: &mut BTreeMap<u64, T>, seq: u64, v: T) {
 }
 
 /// A list of what a batch is to have, for whoever checks it by.
-fn list_msg(list: &FocilInclusionList, actions: Vec<wire::MempoolAction>) -> WireMsg {
+pub(crate) fn list_msg(list: &FocilInclusionList, actions: Vec<wire::MempoolAction>) -> WireMsg {
     WireMsg::InclusionList { list_hex: hex::encode(list.to_bytes()), actions }
 }
 
@@ -2540,6 +2540,10 @@ impl NodeCore {
             RpcRequest::GetTicketKeys { seq, round, ticket } => match &mut self.of {
                 Role::Sequencer(s) => return Ok(s.ticket_keys(c, req_id, seq, round, ticket)),
                 _ => Err("the sequencer gathers the members' keys".into()),
+            },
+            RpcRequest::FeeQuote { bytes, trace_bits, tip, risk, sealed } => match &self.of {
+                Role::Sequencer(s) => s.fee_quote(c, bytes, trace_bits, tip, risk, sealed),
+                _ => Err("ask a producer for its prices".into()),
             },
             RpcRequest::GetSlotColumns => match &self.of {
                 Role::Sequencer(s) => s.slot_columns(c),

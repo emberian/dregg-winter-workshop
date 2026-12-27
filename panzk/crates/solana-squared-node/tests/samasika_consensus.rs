@@ -966,7 +966,15 @@ fn orders_under_slot_encryption(s: &mut Sim, u: &[SigningKey]) {
         s.until("an answer to both", 60_000, |s| s.replies.contains_key(&good.0) && s.replies.contains_key(&bad.0));
         if s.replies[&good.0].is_ok() && s.replies[&bad.0].is_ok() && s.tickets(good.1).len() == 2 {
             let set = status["slot_orders"]["key_set_bytes"].as_u64().unwrap();
-            break (was, good.1, [good.2, bad.2], slot_fees(&asks.prices, set, good.3, asks.bits, asks.tip).unwrap());
+            let prices = &asks.prices;
+            let fees = slot_fees(prices, set, good.3, asks.bits, asks.tip).unwrap();
+            let data = (good.3 as u64 + 256) * prices.byte;
+            let trace = (asks.bits * prices.bit).div_ceil(1_000_000);
+            assert!(trace > 0);
+            let margin = ((data + trace) * prices.margin).div_ceil(10_000);
+            assert_eq!(fees[0], data + trace + margin + asks.tip);
+            assert_eq!(fees[1] - fees[0], set * prices.byte);
+            break (was, good.1, [good.2, bad.2], fees);
         }
         println!("  that round was not theirs: {:?} {:?}", s.replies[&good.0].as_ref().err(), s.replies[&bad.0].as_ref().err());
     };

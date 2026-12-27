@@ -105,6 +105,51 @@ pub enum Event<W> {
     Observed { next: u64, price: u64 },
     /// The fees of the batch `seq` have so many lamports for whoever proves it.
     Collected { seq: u64, lamports: u64 },
+    /// One aggregate per batch and address for the producer, committee and
+    /// excess void deposits. It matures at the same L1 frontier as the proofs.
+    Credit { seq: u64, who: Address, lamports: u64 },
+}
+
+/// The L1 carrier receives the draw. The producer records the other
+/// liabilities here, including refunds when several voids shared a key set.
+/// An address can earn in several roles. Round the cumulative weight so the
+/// last positive seat gets the remaining lamports, including division dust.
+pub(crate) fn allocate<W>(
+    seq: u64, fees: u64, meter: &crate::book::FeeMeter, inside: u64, seat_bps: u16,
+    producer: Address, committee: &[Address], weights: Option<&[u64]>,
+) -> Result<(u64, Vec<Event<W>>), String> {
+    use panzk_zkvm::solana_squared::economics::{Quote, split};
+    let after_keys = meter.refunds.values().try_fold(fees.checked_sub(meter.void_cost).ok_or("unfunded key set")?,
+        |left, refund| left.checked_sub(*refund).ok_or("unfunded void refunds"))?;
+    let q = Quote { data: meter.data, proving: meter.proving.checked_add(inside).ok_or("proving quote overflow")?, margin: 0, tip: 0 };
+    let shares = split(seat_bps, &q, after_keys);
+    let mut credits = meter.refunds.clone();
+    *credits.entry(producer).or_default() += shares.seat;
+    if weights.is_some_and(|w| w.len() != committee.len()) {
+        return Err("committee weights disagree with the roster".into());
+    }
+    let weight = |i: usize| weights.map_or(1, |w| w[i]);
+    let total = (0..committee.len()).try_fold(0u64, |s, i| s.checked_add(weight(i))).ok_or("committee stake overflow")?;
+    if total == 0 && shares.committee > 0 {
+        return Err("no active committee".into());
+    }
+    let (mut prefix, mut paid) = (0, 0);
+    for (i, &who) in committee.iter().enumerate() {
+        prefix += weight(i);
+        let end = (u128::from(prefix) * u128::from(shares.committee) / u128::from(total.max(1))) as u64;
+        *credits.entry(who).or_default() += end - paid;
+        paid = end;
+    }
+    let mut events = Vec::new();
+    if shares.prover != 0 {
+        events.push(Event::Collected { seq, lamports: shares.prover });
+    }
+    events.extend(self::credits(seq, &credits));
+    Ok((shares.settler + meter.void_cost, events))
+}
+
+pub(crate) fn credits<W>(seq: u64, amounts: &BTreeMap<Address, u64>) -> Vec<Event<W>> {
+    amounts.iter().filter(|p| *p.1 > 0).map(|(&who, &lamports)| Event::Credit { seq, who, lamports }).collect()
 }
 
 impl<W> Event<W> {
@@ -115,6 +160,7 @@ impl<W> Event<W> {
             Event::GivenUp { first, last } => Event::GivenUp { first, last },
             Event::Settled { next } => Event::Settled { next },
             Event::Observed { next, price } => Event::Observed { next, price },
+            Event::Credit { seq, who, lamports } => Event::Credit { seq, who, lamports },
             Event::Collected { seq, lamports } => Event::Collected { seq, lamports },
         }
     }
@@ -191,6 +237,12 @@ impl Event<Option<Address>> {
                 b.push(5);
                 [next, price].iter().for_each(|n| b.extend(n.to_le_bytes()));
             }
+            Event::Credit { seq, who, lamports } => {
+                b.push(6);
+                b.extend(seq.to_le_bytes());
+                b.extend(who);
+                b.extend(lamports.to_le_bytes());
+            }
             Event::Collected { seq, lamports } => {
                 b.push(4);
                 [seq, lamports].iter().for_each(|n| b.extend(n.to_le_bytes()));
@@ -221,6 +273,12 @@ impl Event<Option<Address>> {
             1 => Event::Selected { task: take_task(b)? },
             2 => Event::GivenUp { first: take_u64(b)?, last: take_u64(b)? },
             3 => Event::Settled { next: take_u64(b)? },
+            6 => {
+                let seq = take_u64(b)?;
+                let (who, rest) = b.split_first_chunk::<32>()?;
+                *b = rest;
+                Event::Credit { seq, who: *who, lamports: take_u64(b)? }
+            }
             4 => Event::Collected { seq: take_u64(b)?, lamports: take_u64(b)? },
             5 => Event::Observed { next: take_u64(b)?, price: take_u64(b)? },
             _ => return None,
@@ -248,6 +306,7 @@ pub struct Attribution {
     of: BTreeMap<Task, Option<Address>>,
     /// What the fees of each batch have for its provers.
     fees: BTreeMap<u64, u64>,
+    credits: BTreeMap<(u64, Address), u64>,
     next: u64,
     selected: Option<Task>,
     pending: VecDeque<(u64, u64)>,
@@ -273,6 +332,14 @@ impl Attribution {
 
     pub(crate) fn pending(&self) -> Option<(u64, u64, u64)> {
         self.pending.front().map(|&(until, price)| (self.next, until, price))
+    }
+
+    /// Check the whole settlement before removing anything from the journal.
+    /// All per-address credits and all prover shares are bounded by this sum.
+    pub(crate) fn settlement_budget(&self, next: u64) -> Result<u64, String> {
+        self.fees.range(..next).map(|(_, &n)| n)
+            .chain(self.credits.range(..(next, [0; 32])).map(|(_, &n)| n))
+            .try_fold(0u64, u64::checked_add).ok_or_else(|| "settlement fees exceed the account limit".into())
     }
 
     /// A proof reconstructed after a restart still belongs to its first prover.
@@ -340,6 +407,8 @@ impl Attribution {
         let later = self.fees.split_off(&next);
         let fees = std::mem::replace(&mut self.fees, later);
         // Lamports of the fees a unit of work, for the proofs of the batches `first` to `last` that settled together, and those the committee checked of each.
+        // Whole units only (SplitRangeProverMarket.funded_pay_within_fees).
+        // The residue stays with the carrier. No debit is due for local work.
         let unit = |first: u64, last: u64, work: u64| {
             fees.range(first..=last).fold(0u64, |s, f| s.saturating_add(*f.1)) / (work + (last - first + 1) * worth(&Task::Committee(first)))
         };
@@ -348,6 +417,11 @@ impl Attribution {
             t => unit(t.first(), t.last(), worth(&t)),
         };
         let mut due: BTreeMap<Address, Due> = BTreeMap::new();
+        let later = self.credits.split_off(&(next, [0; 32]));
+        for ((_, who), amount) in std::mem::replace(&mut self.credits, later) {
+            let d = due.entry(who).or_default();
+            d.lamports = d.lamports.saturating_add(amount);
+        }
         self.of.retain(|&t, by| {
             if t.first() >= next {
                 return true;
@@ -392,6 +466,9 @@ impl Attribution {
             Event::GivenUp { first, last } if self.of.contains_key(&Task::Root { first, last }) => self.given_up(first, last),
             Event::Observed { next, price } if next > self.observed() => self.pending.push_back((next, price)),
             Event::Settled { next } if next > self.next => return Some(self.settled(next)),
+            Event::Credit { seq, who, lamports } if seq >= self.observed() && lamports > 0 && !self.credits.contains_key(&(seq, who)) => {
+                self.credits.insert((seq, who), lamports);
+            }
             Event::Collected { seq, lamports } if seq >= self.observed() && lamports > 0 && !self.fees.contains_key(&seq) => drop(self.fees.insert(seq, lamports)),
             _ => return None,
         }
@@ -400,7 +477,7 @@ impl Attribution {
 
     /// Outstanding proof makers, batch fees and observations waiting for history.
     pub(crate) fn len(&self) -> usize {
-        self.of.len() + self.fees.len() + self.pending.len()
+        self.of.len() + self.fees.len() + self.pending.len() + self.credits.len()
     }
 
     /// The events by which one that has heard nothing becomes this one: as many as [`Self::len`], and two more at most.
@@ -408,8 +485,9 @@ impl Attribution {
         let settled = (self.next > 0).then_some(Event::Settled { next: self.next });
         let proved = self.of.iter().map(|(&task, &by)| Event::Proved { by, task });
         let fees = self.fees.iter().map(|(&seq, &lamports)| Event::Collected { seq, lamports });
+        let credits = self.credits.iter().map(|(&(seq, who), &lamports)| Event::Credit { seq, who, lamports });
         let pending = self.pending.iter().map(|&(next, price)| Event::Observed { next, price });
-        settled.into_iter().chain(fees).chain(proved).chain(self.selected.map(|task| Event::Selected { task })).chain(pending)
+        settled.into_iter().chain(fees).chain(credits).chain(proved).chain(self.selected.map(|task| Event::Selected { task })).chain(pending)
     }
 
     /// The snapshot that a node wrote which kept no journal.

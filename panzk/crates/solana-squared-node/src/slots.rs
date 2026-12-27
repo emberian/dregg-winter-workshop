@@ -265,6 +265,12 @@ impl SlotKeys {
         self.setup.key_set_len(self.seating.how().0)
     }
 
+    /// The basket pads to every good independently of direction or range.
+    /// The envelope adds its binding and a zero inner-signature count.
+    pub fn hall_bytes(&self, goods: usize) -> usize {
+        self.setup.ciphertext_overhead(self.seating.how().1) + 32 + 1 + panzk_unimodular_clearing::ticket::sealed_len(goods)
+    }
+
     /// Whether what the honest members release for the batch they lock is too little, with the corrupt members' keys, to open what was sealed to
     /// another. It is from 85 seats on.
     pub fn seals_twins(&self) -> bool {

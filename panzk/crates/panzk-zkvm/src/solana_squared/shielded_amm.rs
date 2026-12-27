@@ -1037,13 +1037,19 @@ pub const FLOW_RESERVE_PARTS: u64 = 100;
 /// What a reserve that has `has` adds at most to a crossing that owes the orders `owed` (Lean `FlowReserve.cover`): a hundredth of it, rounded down, no
 /// more than it has, and not all of it, so that the venue is asked for something.
 pub fn flow_cover(owed: u64, has: u64, num: u64, den: u64) -> u64 {
+    flow_cover_with_parts(owed, has, num, den, FLOW_RESERVE_PARTS)
+}
+
+/// Explicit reserve policy in parts per fission::PARTS. The clearing fee still
+/// bounds every draw even when the policy permits the entire shortfall.
+pub fn flow_cover_with_parts(owed: u64, has: u64, num: u64, den: u64, parts: u64) -> u64 {
     // A payout unit is num/den lamports at this clearing. Subtract BEFORE dividing:
     // even an exact multiple must cost more than it gets (Lean FlowReserve.drawCap).
     if num == 0 || den == 0 {
         return 0;
     }
     let cap = (u128::from(CLEARING_FEE) * u128::from(den) - 1) / u128::from(num);
-    let part = (u128::from(owed) * u128::from(FLOW_RESERVE_PARTS) / u128::from(fission::PARTS)) as u64;
+    let part = (u128::from(owed) * u128::from(parts.min(fission::PARTS)) / u128::from(fission::PARTS)) as u64;
     part.min(has).min(owed.saturating_sub(1)).min(u64::try_from(cap).unwrap_or(u64::MAX))
 }
 
@@ -1064,10 +1070,17 @@ impl FlowCrossing {
     /// [`flow_ask`] with the reserve capped at the authenticated ladder's top
     /// price. Choosing a lower clearing tick cannot buy a larger draw.
     pub fn new(clear: &FlowClear, into: u128, out: u128, reserve: [u64; 2], top: u64) -> Result<Option<Self>, String> {
+        Self::with_parts(clear, into, out, reserve, top, FLOW_RESERVE_PARTS)
+    }
+
+    pub fn with_parts(clear: &FlowClear, into: u128, out: u128, reserve: [u64; 2], top: u64, parts: u64) -> Result<Option<Self>, String> {
+        if parts > fission::PARTS {
+            return Err("reserve fraction exceeds one".into());
+        }
         Ok(flow_ask(clear, into, out)?.map(|ask| {
             let owed = ask.least;
             let (num, den) = if ask.sell { (1, 1) } else { (top.max(clear.price), clear.size) };
-            let cover = flow_cover(owed, reserve[Self::paid_in(&ask)], num, den);
+            let cover = flow_cover_with_parts(owed, reserve[Self::paid_in(&ask)], num, den, parts);
             FlowCrossing { ask: Ask { least: owed - cover, ..ask }, owed }
         }))
     }
@@ -1106,7 +1119,15 @@ pub type FlowRoute<R> = (FlowClear, Option<(FlowCrossing, u64, R)>);
 pub fn flow_route<R>(
     clears: &[FlowClear], demand: &super::flow_curve::AggregateExcessDemand, reserve: [u64; 2], top: u64, venue: impl Fn(&FlowCrossing) -> Option<(u64, R)>,
 ) -> Option<FlowRoute<R>> {
-    let tried = clears.iter().filter_map(|c| match FlowCrossing::new(c, c.bought(demand), c.sold(demand), reserve, top).ok()? {
+    flow_route_with_parts(clears, demand, reserve, top, FLOW_RESERVE_PARTS, venue)
+}
+
+/// Use the same reserve fraction for every candidate clearing. Both producer
+/// and verifier must use the policy of the same venue.
+pub fn flow_route_with_parts<R>(
+    clears: &[FlowClear], demand: &super::flow_curve::AggregateExcessDemand, reserve: [u64; 2], top: u64, parts: u64, venue: impl Fn(&FlowCrossing) -> Option<(u64, R)>,
+) -> Option<FlowRoute<R>> {
+    let tried = clears.iter().filter_map(|c| match FlowCrossing::with_parts(c, c.bought(demand), c.sold(demand), reserve, top, parts).ok()? {
         None => Some((*c, None)),
         Some(x) => {
             let (paid, way) = venue(&x)?;
@@ -2641,6 +2662,8 @@ mod tests {
     /// The numbers of Lean `FlowReserve`'s examples: what a reserve adds, and what a crossing leaves of it.
     #[test]
     fn the_reserve_adds_a_hundredth_and_never_more_than_it_has() {
+        assert_eq!(flow_cover_with_parts(10_000, 500, 1, 1, 0), 0);
+        assert_eq!(flow_cover_with_parts(10_000, 500, 1, 1, 250), 250);
         let cover = |owed, has| flow_cover(owed, has, 1000, 4096);
         assert_eq!([cover(4096, 1000), cover(4096, 7), cover(1, 1000), cover(0, 1000)], [40, 7, 0, 0]);
         let max = u64::MAX;
@@ -2665,6 +2688,10 @@ mod tests {
         // One grain bought: 1000 lamports for 4096 tokens at the batch's price.
         let clear = FlowClear { tick: 63, price: 1000, size: 4096, k_buy: 256, k_sell: 256 };
         let of = |tokens: u64| FlowCrossing::new(&clear, 1, 0, [0, tokens], clear.price).unwrap().unwrap();
+        let policy = |parts| FlowCrossing::with_parts(&clear, 1, 0, [0, 1000], clear.price, parts);
+        assert_eq!(policy(0).unwrap().unwrap().cover(), 0);
+        assert_eq!(policy(FLOW_RESERVE_PARTS).unwrap().unwrap(), of(1000));
+        assert!(policy(fission::PARTS + 1).is_err());
         let x = of(1000);
         assert_eq!((x.ask, x.owed, x.cover()), (Ask { sell: false, amount: 1000, least: 4056 }, 4096, 40));
         assert_eq!(x.settle([9, 1000], 4084), Some([9, 988]));

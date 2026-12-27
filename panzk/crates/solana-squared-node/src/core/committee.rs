@@ -629,7 +629,7 @@ impl Seat {
 
     /// Keep an action for this member's next list.
     pub(super) fn list_action(&mut self, c: &Common, action: MempoolAction) -> Result<Value, String> {
-        if c.chain.is_some() || self.over || !self.sits(c, c.com.roster.epoch) {
+        if self.over || !self.sits(c, c.com.roster.epoch) {
             return Err("this member seals no inputs now: where there are many producers, send it to another".into());
         }
         let (s, now) = (c.newest(), self.now(c));
@@ -646,7 +646,7 @@ impl Seat {
 
     /// Send this member's list for the batch after the next, and again while that is so.
     fn send_list(&mut self, c: &Common) -> Result<Effects, String> {
-        if c.chain.is_some() || !self.sits(c, c.com.roster.epoch) || self.listed_ms != 0 && c.now_ms < self.listed_ms + c.retry_ms() {
+        if !self.sits(c, c.com.roster.epoch) || self.listed_ms != 0 && c.now_ms < self.listed_ms + c.retry_ms() {
             return Ok(vec![]);
         }
         let now = self.now(c);
@@ -659,7 +659,12 @@ impl Seat {
         }
         let m = super::list_msg(&list, actions.clone());
         self.lists.hear(c.env.instance, &c.roster, (now, now + 1), list, actions)?;
-        Ok(vec![send(PeerId::Sequencer, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)])
+        Ok(vec![Self::to_makers(c, m.clone()), super::to_all(super::BroadcastTarget::AllCommittee, m)])
+    }
+
+    fn to_makers(c: &Common, m: WireMsg) -> super::NodeEffect {
+        if c.chain.is_some() { super::to_all(super::BroadcastTarget::AllProducers, m) }
+        else { send(PeerId::Sequencer, m) }
     }
 
     /// A list of another member. The sequencer has it from here too: a member that sends different ones to the two is found out there.
@@ -667,8 +672,8 @@ impl Seat {
         let list = FocilInclusionList::from_bytes(&unhex("a list", list)?).ok_or("not a list")?;
         let now = self.now(c);
         Ok(match self.lists.hear(c.env.instance, &c.roster, (now, now + 1), list.clone(), actions)? {
-            Heard::New(actions) if from != PeerId::Sequencer => vec![send(PeerId::Sequencer, super::list_msg(&list, actions))],
-            Heard::Twice(two) if from != PeerId::Sequencer => two.iter().map(|l| send(PeerId::Sequencer, super::list_msg(l, vec![]))).collect(),
+            Heard::New(actions) if from != PeerId::Sequencer => vec![Self::to_makers(c, super::list_msg(&list, actions))],
+            Heard::Twice(two) if from != PeerId::Sequencer => two.iter().map(|l| Self::to_makers(c, super::list_msg(l, vec![]))).collect(),
             _ => vec![],
         })
     }
@@ -727,6 +732,10 @@ impl Seat {
         let held = all.into_iter().find(|x| x.round == round && ready(x) && above(x));
         let x = held.ok_or("a call")?;
         // It votes for none that it would not open.
+        if x.polka.is_none() {
+            let refused = self.check_lists(c, number, &public)?;
+            if !refused.is_empty() { return Ok(refused); }
+        }
         match self.may_take(c, number, &public) {
             Ok(VoteCheck::Ready) => {}
             Ok(VoteCheck::Missing(lacks)) => return Ok(fetch_admissions(c.maker(c.now_ms / c.retry_ms()), &lacks)),
@@ -956,6 +965,12 @@ impl Seat {
             return Ok(fetch_admissions(from, &lacks));
         }
         let polka = polka.map(|p| decode_blind_cert(&unhex("a certificate", p)?).ok_or("not a certificate".to_string())).transpose()?;
+        // The presence of arbitrary certificate bytes is not an exemption.
+        // prevote verifies a prior quorum for this exact root on a reproposal.
+        if batch.lane.round == lane.round {
+            let refused = self.check_lists(c, lane.seq, public)?;
+            if !refused.is_empty() { return Ok(refused); }
+        }
         let member = own(&mut self.members, c.com.roster.epoch)?;
         let old = member.stand(lane.seq);
         let b = member.prevote(&c.com, lane, &batch, polka.as_ref()).ok_or("no prevote: another batch is locked, or the round is over")?;
@@ -963,6 +978,22 @@ impl Seat {
             self.proposal = Some(batch);
         }
         self.cast(wal, &[from], old, b)
+    }
+
+    /// A fresh ballot binds the list for its number. A prior quorum's
+    /// value must remain available even if another list has arrived.
+    fn check_lists(&mut self, c: &mut Common, seq: u64, public: &PayloadBytes) -> Result<Effects, String> {
+        if !self.lists.counts().contains_key(&seq) { return Ok(vec![]); }
+        c.knows_newest();
+        let p = self.public_part(public)?;
+        c.know_draw(seq);
+        let pre = c.before.get(&seq).or(Some(&c.genesis).filter(|s| s.seq == seq)).cloned();
+        if let Err(e) = self.lists.check(&mut c.env, pre.as_deref(), seq, &p) {
+            let mut out = vec![super::alert("batch_not_voted", format!("inclusion list for {seq}: {e}"))];
+            out.extend(self.lists.resend(seq).into_iter().map(|m| Self::to_makers(c, m)));
+            return Ok(out);
+        }
+        Ok(vec![])
     }
 
     fn public_part(&mut self, bytes: &PayloadBytes) -> Result<std::sync::Arc<PublicPart>, String> {
@@ -983,9 +1014,6 @@ impl Seat {
     /// of the orders: what too few could open would hold up every batch after it. And on the state before the batch, where this member has that state, the whole batch runs unopened and leaves every
     /// summed order waiting: its note is not spent, its anchor is one that the account keeps, and nothing before it in the batch takes it away. A member that is behind checks that against no state:
     /// the others do, and this one's own log keeps it from any order of a sum that it opened.
-    ///
-    /// What the members listed for the batch ([`crate::inclusion`]) is not asked here. One sequencer proposes one batch a number, so a vote that waited for a list which that sequencer got late
-    /// would stop the ledger for good; the lists bind when a refused proposal can be replaced.
     fn may_take(&mut self, c: &mut Common, seq: u64, public: &PayloadBytes) -> Result<VoteCheck, String> {
         c.knows_newest();
         let p = self.public_part(public)?;
@@ -1607,7 +1635,7 @@ impl Seat {
                 Ok(vec![])
             }
             WireMsg::DaSampleReply { .. } => Ok(vec![]),
-            WireMsg::InclusionList { list_hex, actions } if c.chain.is_none() => self.hear_list(c, from, &list_hex, actions),
+            WireMsg::InclusionList { list_hex, actions } => self.hear_list(c, from, &list_hex, actions),
             WireMsg::FetchTicketColumn { slab, ticket, of } => match of.filter(|seat| *seat != self.index) {
                 None => Ok(vec![send(from, tickets::column_msg(&self.tickets.as_ref().ok_or("this member has no tickets")?.column((slab, ticket))?))]),
                 Some(seat) => Ok(self.asks_for(c, Some(from), (slab, ticket), seat)),

@@ -102,8 +102,8 @@ fn a_seat_that_proposes_stops_nothing() {
     assert!(s.audit.votes.iter().all(|v| v.ballot.batch != b.root()));
 }
 
-/// Nobody sends the sequencer the payment but a member, and it is in the batch that the member named. A sequencer that the lists do not reach goes on: the payment, which was good in that batch alone, is
-/// in none, and the members ask for it no more. (No vote waits for a list: one sequencer proposes one batch a number, and a list that it got late would stop the ledger for good.)
+/// A censored proposal gets no quorum. Once lists reach the producer it
+/// replaces the proposal in a fresh round, preserving the signed slot.
 #[test]
 fn what_a_member_lists_is_in_the_batch_that_it_names() {
     let c = cluster((4, 1), |_| ());
@@ -114,19 +114,55 @@ fn what_a_member_lists_is_in_the_batch_that_it_names() {
 
     let (n, had) = (s.list(1, 0), nonce(&s, 0));
     s.all_have(n);
+    let ask = RpcRequest::FeeQuote { bytes: 320, trace_bits: 1_000_001, tip: 7, risk: Some(u64::MAX), sealed: true };
+    let id = s.ask(SEQ, ask);
+    let q = s.answer(id).unwrap();
+    assert_eq!(q["bytes"], "576");
+    assert_eq!(q["desk"]["answer"], "Sequenced");
+    let part = |name: &str| q[name].as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(part("max_fee"), part("data") + part("proving") + part("margin") + 7 + part("void_reserve"));
     assert_eq!(s.step_on(1), n - 1);
     assert_eq!(nonce(&s, 0), had, "it is not good before its batch");
     s.until("the listed payment", 60_000, |s| s.account(&user(0)).nonce == had + 1);
 
     s.step_on(1);
     s.cuts.push(Box::new(|_, to, m| to == SEQ && matches!(m, WireMsg::InclusionList { .. })));
-    let (n, had) = (s.list(2, 2), nonce(&s, 2));
+    let had = nonce(&s, 2);
+    let balance = net(&s.account(&user(2)).port, 0);
+    let high = s.pay_with(s.slot() + 1, &user(2), recipient(0xA0), SOL, 0, 50_000);
+    let id = s.ask(PeerId::Committee(2), RpcRequest::ListAction { action: high.clone() });
+    let n = s.answer(id).unwrap()["from_batch"].as_str().unwrap().parse::<u64>().unwrap();
     s.all_have(n);
     assert_eq!(s.step_on(1), n - 1);
-    assert_eq!(s.step_on(1), n);
+    let low = s.pay_with(s.slot(), &user(2), recipient(0xA1), SOL, 0, 500);
+    // Observe the proposal itself so a producer that simply waited for
+    // the list cannot pass this test.
+    let sent = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = sent.clone();
+    let first = low.clone();
+    s.cuts.push(Box::new(move |from, _, msg| {
+        if from == SEQ && let WireMsg::ProposeBlind { batch_wire_hex, valid_polka_hex, public_hex: Some(bytes), .. } = msg {
+            let b = decode_blind_batch(&hex::decode(batch_wire_hex).unwrap()).unwrap();
+            if b.lane.seq == n && b.lane.round == 0 {
+                let public = solana_squared_node::book::PublicPart::from_bytes(bytes.as_slice()).unwrap();
+                assert!(valid_polka_hex.is_none());
+                assert!(public.items.iter().any(|i| i.action == first));
+                assert!(!public.items.iter().any(|i| i.action == high));
+                seen.set(true);
+            }
+        }
+        false
+    }));
+    s.submit(low);
+    s.run(3_000);
+    assert!(sent.get(), "no censoring proposal");
     assert_eq!(nonce(&s, 2), had);
-    // The payment was good in that batch alone, so the members ask for it no more.
+    assert!(s.audit.votes.iter().all(|v| v.ballot.lane.seq != n));
     s.cuts.clear();
+    s.until("a fresh round includes the high fee", 60_000, |s| s.account(&user(2)).nonce == had + 1);
+    assert_eq!(balance - net(&s.account(&user(2)).port, 0), i128::from(SOL + 50_000));
+    assert!(s.audit.votes.iter().any(|v| v.ballot.lane.seq == n && v.ballot.lane.round > 0));
+    s.until("the replacement locked", 60_000, |s| s.open().is_some_and(|b| b > n));
     let next = s.step_on(1);
     assert_eq!(next, n + 1);
     s.until("L1 has settled all of it", 120_000, |s| s.vault().seq > next);

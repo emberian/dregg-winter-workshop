@@ -1179,6 +1179,19 @@ pub(crate) fn query_num<T: std::str::FromStr>(q: Option<&str>, name: &str) -> Re
     query(q, name)?.parse().map_err(|_| format!("{name} is not a number of its size"))
 }
 
+fn fee_request(q: Option<&str>) -> Result<RpcRequest, String> {
+    let n = |name| query(q, name).ok().map(|_| query_num::<u64>(q, name)).transpose();
+    Ok(RpcRequest::FeeQuote {
+        bytes: n("bytes")?.unwrap_or(0), trace_bits: n("trace_bits")?.unwrap_or(0),
+        tip: n("tip")?.unwrap_or(0), risk: n("risk")?,
+        sealed: match query(q, "sealed").ok() {
+            None | Some("false" | "0") => false,
+            Some("true" | "1") => true,
+            _ => return Err("sealed must be true or false".into()),
+        },
+    })
+}
+
 // --- The server ---
 
 /// Until the flag is up, or its other side is gone.
@@ -1999,6 +2012,15 @@ impl Server {
                 "/manifest" => reply(StatusCode::OK, self.manifest.clone(), true),
                 "/network" => self.asked(RpcRequest::GetNetwork).await,
                 "/next" => self.next().await,
+                "/fees/quote" if self.gateway() => {
+                    let target = q.map_or_else(|| path.to_string(), |args| format!("{path}?{args}"));
+                    let (status, b) = self.forward(Method::GET, &target, Vec::new()).await;
+                    reply(status, b, true)
+                }
+                "/fees/quote" => match fee_request(q) {
+                    Ok(request) => self.asked(request).await,
+                    Err(e) => bad(e),
+                },
                 "/state" => match (query_num(q, "leaves"), query_num(q, "spent"), query_num(q, "records")) {
                     (Ok(leaves), Ok(spent), Ok(records)) => self.asked(RpcRequest::GetDeskStateSince { leaves, spent, records }).await,
                     _ => self.asked(RpcRequest::GetDeskState).await,
@@ -2544,7 +2566,9 @@ async fn start_daemon(
     let (slabs_tx, slabs_rx) = std_mpsc::channel::<Box<KeyJob>>();
     let (checks_tx, checks_rx) = std_mpsc::channel::<(u64, Checks)>();
     let mut earned = None;
-    let (recorder, payments) = if (provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0 {
+    // Even a producer with no external provers owes refunds for a shared key set.
+    let pays = cfg.provers_share_fees || manifest.slot_keys.is_some() || ((provers.any || !provers.keys.is_empty()) && cfg.prover_lamports > 0);
+    let (recorder, payments) = if makes && pays {
         let till = crate::till::Till::open(&cfg.wal_dir.join("provers"))?;
         let (mut writer, wake) = till.recorder(cfg.prover_lamports);
         earned = Some(till.standing());

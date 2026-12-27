@@ -3666,6 +3666,8 @@ pub enum RpcRequest {
     GetTicketKeys { seq: u64, round: u8, ticket: u32 },
     /// The members' keys of slot encryption for the next batch, each with its path to the member's root in the manifest.
     GetSlotColumns,
+    /// A read-only quote. For a sealed order bytes is its ciphertext length.
+    FeeQuote { bytes: u64, trace_bits: u64, tip: u64, risk: Option<u64>, sealed: bool },
     /// `GET /ggm/ticket?owner=<key>`: a ticket that nobody else is given, with the members' keys of it and their word that it is the key `owner_hex`'s, which whoever asks made for this
     /// ticket alone ([`crate::tickets::Tickets::told_to`]). The envelope under it is signed with that key, and nothing else is opened under the ticket.
     GetTicket {

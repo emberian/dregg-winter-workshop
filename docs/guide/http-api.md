@@ -47,11 +47,22 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /layers`, `/layers/trips/<id>`, `/layers/orders/<id>`, `/layers/swaps/<id>` | yes | What a network started with `--layers` shows between ledgers: its child ledger; and how far an account's trip, an order from Ethereum or a swap in two ledgers has come |
 | `GET /ready` | no | 200 or 503 with why |
 | `GET /metrics` | no | Prometheus |
+| `GET /fees/quote?bytes=320&trace_bits=1000001&sealed=true&tip=7` | yes | [Fee breakdown](#quoting-a-fee), inclusion rates and available pre-confirmation cover |
 | `GET /slot-keys` | yes | The members' keys of slot encryption for the next batch, each with its path to its root; the roots themselves (`sealers`), whose digest `/network` has; the prices and the slot. An error while a batch is with the committee |
 | `GET /ggm/ticket?owner=<key>` | yes | A ticket that is given to nobody else and used once: `{slab, ticket, columns, lease}`. `owner` is an Ed25519 public key, 32 bytes in hex, that the sender makes for this ticket alone; without it the answer is an error. `lease` is the members' word that the ticket is that key's: `owner`, `handoffs` (the vault's entries from the first committee to the slab's), that committee's `members`, and `signatures`, each a `member` and its signature. A member signs for one key a ticket and for none whose keys it gave out, so with as many signatures as open an envelope no other key has the ticket (`slot_encrypt::ticket_lease`, `tickets::given`). The answer comes when that many have signed. `slab` says whom an envelope is sealed to. `/network` has the digest of the first slab as `tickets`, which is `null` on a network without them; a later slab comes with `by`, which shows whose it is: `first` (the slab of that digest), `handoffs` (the vault's entries from the first committee to the slab's), that committee's `members`, and each one's signature of its root (`tickets::told_slab`); `columns` has every member's key of the ticket with its path to that member's root in the slab. A ticket is good in the epoch of its slab, and an envelope that comes later is refused. The members register the next slab before one is used up or its epoch ends, and `/status` has where that stands as `ticket_slabs`. When few tickets are left and no slab follows yet, an error says to ask again. Of many producers each gives tickets of its own part of a slab |
 | `GET /ticket-keys?seq=&round=&ticket=` | no | The members' keys of one ticket |
 | `GET /ws` | yes | A WebSocket of [events](#events) |
 | `POST /quote` | yes | `{sell, amount}` to `{pays, lots, tick, indicative, fee, feePerLot}` for a whole-lot [Flow order](trading.md#a-private-order). The buy budget includes the fee. The batch sets the final tick and fill |
+
+### Quoting a fee
+
+Ask the producer for `GET /fees/quote`. With no query parameters it returns the schedule and market for the current batch. Supply `bytes`, `trace_bits` and an optional `tip` in lamports for a particular request. Read `data`, `proving`, `margin`, `tip`, `fee`, `void_reserve` and `max_fee` as decimal strings.
+
+* `data` pays the byte price. `proving` rounds up the trace bits times the bit price divided by one million. The margin rounds up the sum of those two costs times the margin in basis points divided by 10,000. The tip comes last.
+* For an open payment, sign the amount you offer. An inclusion list ranks it by that offer. A quote cannot increase it. The wallet binds a capped approval to the last valid slot as well as the amount.
+* For a slot-encrypted order, set `sealed=true` and give the ciphertext length alone. The node adds 256 bytes for the fee envelope. The hall publishes `hall_bytes` and `hall_bits` in `/slot-keys` so a request reveals neither side nor basket size. Use `max_fee` as the budget including the reserve. A valid opening leaves the entire reserve in the account, even when the order does not fill. A void authorizes the larger debit. If several orders are void, their payers split one key publication in ticket order and receive the excess through the [operator's payment journal](provers.md#getting-paid).
+* `focil` reports the 25th, 50th and 90th percentiles over distinct known actions in signed lists for this batch and the next. A rate is in millionths of a lamport per weighted byte. One million trace bits count as one extra byte. With no samples the percentiles are `null`.
+* Give `risk` in lamports for the total value at risk, including fees. The desk uses at least `max_fee`. Its answer is `Promised` or `Sequenced` at the current bond and load. A quote reserves no capacity. Admission checks the action again and the producer's signed receipt records the actual promise.
 
 ### An account
 
@@ -102,6 +113,7 @@ One JSON object a message, by its `event`:
 
 | Request | Front | |
 |---|---|---|
+| `POST /focil` | no | Send a signed public action to a committee member. The response names its digest and the first batch and slot for which the member lists it. A fresh proposal must execute a valid demand unless higher-ranked work excludes it. |
 | `POST /submit` | some kinds | Any [action](#actions). Answers with the operator's receipt at once |
 | `POST /faucet` | yes | `{"address", "to"}`: test lamports for the account `address`, and for the Solana address `to`, both in hex. `{"address"}` alone, a payment address of private notes: notes of the network's own faucet. The faucet's process, where there is one, pays the first and has the node answer the second |
 | `POST /faucet/stake` | yes | The least bond of the network's test token, for `{"to": <a Solana address in hex>}` that has a token account for it: once. None on a network of many producers, whose stakes vote |

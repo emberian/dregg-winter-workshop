@@ -57,7 +57,7 @@ use panzk_zkvm::agile_verifier::{Impl, Translation};
 use panzk_zkvm::solana_squared::agile::{self, AgileLeg, Held as Cell, Statements};
 use panzk_zkvm::solana_squared::bounty::{self, BountyLeg, Contract, KernelContract, KernelLeg, KernelMove, KernelPayout, KernelTerms, Obligation, Ratchets, obligations};
 use panzk_zkvm::solana_squared::dark_ladder::vault_commitment;
-use panzk_zkvm::solana_squared::economics::{Prices, sealed_fee, trace_bits};
+use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote, sealed_fee, trace_bits};
 use panzk_zkvm::solana_squared::evm_vk_account::{self, EvmAccountLeg, EvmProof, Vault as EvmVault};
 use panzk_zkvm::solana_squared::evidence::OpenDoor;
 use panzk_zkvm::solana_squared::evidence::{Aside, Chain, Exit, Proof, StepChain, StepProof, VkDesc, World, ledger_accounts, message_accounts};
@@ -2235,6 +2235,56 @@ pub struct Unsealed {
     pub void: bool,
 }
 
+/// Meter only placements and paid reservations. The quote rounds each
+/// request independently, just as it did when its payer signed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FeeMeter {
+    /// Fees retained from earlier batches after any opening draw, before
+    /// deposits or public and sealed actions contribute to this batch.
+    pub opening_fees: u64,
+    pub usage: Usage,
+    pub data: u64,
+    pub proving: u64,
+    pub void_cost: u64,
+    pub refunds: BTreeMap<[u8; 32], u64>,
+}
+
+impl FeeMeter {
+    fn add(&mut self, prices: &Prices, usage: Usage) -> Result<(), String> {
+        let q = quote(prices, &usage, 0).ok_or("fee quote overflow")?;
+        self.usage.bytes = self.usage.bytes.checked_add(usage.bytes).ok_or("batch size overflow")?;
+        self.usage.bits = self.usage.bits.checked_add(usage.bits).ok_or("batch trace overflow")?;
+        self.data = self.data.checked_add(q.data).ok_or("data quote overflow")?;
+        self.proving = self.proving.checked_add(q.proving).ok_or("proving quote overflow")?;
+        Ok(())
+    }
+
+    fn blind(&mut self, prices: &Prices, key_set: u64, blind: &[Unsealed], paid: &[bool]) -> Result<(), String> {
+        use panzk_zkvm::solana_squared::slot_encrypt::{Entry, settle_entries};
+        let mut spoilers = BTreeMap::new();
+        for (b, _) in blind.iter().zip(paid).filter(|(_, ok)| **ok) {
+            let o = &b.order;
+            self.add(prices, Usage { bytes: o.ciphertext.len() as u64 + 256, bits: o.bits })?;
+            // An opened order used the smaller signature. Its entire reserve
+            // stayed with it, even when the transaction itself was refused.
+            if b.void && o.void.is_some() && spoilers.insert(o.ticket, o.payer).is_some() {
+                return Err("duplicate void ticket".into());
+            }
+        }
+        if !spoilers.is_empty() {
+            self.void_cost = prices.byte.checked_mul(key_set).ok_or("key set cost overflow")?;
+            let entries = spoilers.keys().map(|&ticket| Entry::Void { ticket }).collect::<Vec<_>>();
+            // Each void leg authorized the whole reserve. Return its excess
+            // over its share of the one published key set through the Till.
+            for (ticket, part) in settle_entries(&entries, self.void_cost, self.void_cost) {
+                let refund = self.refunds.entry(spoilers[&ticket]).or_default();
+                *refund = refund.checked_add(part.refunded).ok_or("void refund overflow")?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The trace bits of a transfer with `legs` accounts and `exits` payments out.
 pub fn transfer_bits(legs: usize, exits: usize) -> u64 {
     trace_bits((legs + exits + 2) as u64, 0)
@@ -2480,6 +2530,7 @@ pub const MOST_ITEMS: usize = 16 << 20;
 
 pub struct Draft {
     w: Work,
+    opening_fees: u64,
     deposits: Vec<Deposit>,
     swaps: flow_orders::Orders<FlowSwap>,
     /// Draft positions, after refused items have been skipped.
@@ -4155,6 +4206,7 @@ impl Draft {
         if let Some(m) = &mut state.markets {
             crate::claims::follow(env, m, &state.contracts, &state.ledger)?;
         }
+        let opening_fees = batch.ledger().fees;
         let inbox = state.ledger.inbox;
         let mut w = Work { batches: Default::default(), history: DraftHistory::default(), batch, proofs: vec![], state, gone: vec![], svm_undo: vec![], book: names::Book::default(), unsigned: None };
         let slot = w.slot();
@@ -4175,6 +4227,7 @@ impl Draft {
         let deposits = entries.iter().map(|e| e.of.clone()).collect();
         Ok(Draft {
             w,
+            opening_fees,
             deposits,
             swaps: flow_orders::Orders::new(),
             last_flow: None,
@@ -5165,9 +5218,7 @@ impl Draft {
         let a: MempoolAction = serde_json::from_slice(raw).map_err(why)?;
         if bits.is_some() {
             paid_for(match &a {
-                MempoolAction::TransferOrExit { to, exit_recipient_hex, .. } => {
-                    transfer_bits(1 + to.iter().len(), exit_recipient_hex.iter().len())
-                }
+                MempoolAction::TransferOrExit { .. } => crate::inclusion::usage(&a, 0).bits,
                 MempoolAction::Market { act } => markets::sealed_bits(env, act, self.w.slot())?,
                 MempoolAction::FissionOrder { .. } | MempoolAction::FlowCurveOrder { .. } => trace_bits(4, 0),
                 _ => return Err("not a supported sealed action".into()),
@@ -5327,6 +5378,7 @@ pub struct Assembled {
     pub results: Vec<Result<Value, String>>,
     /// Whether each blind order's transaction ran.
     pub ran: Vec<bool>,
+    pub meter: FeeMeter,
     /// How this batch pays the orders of the flow curve, where its public part does not say it yet ([`PublicPart::flow_paid_hex`]).
     pub flow_paid: Option<Vec<u8>>,
     /// Whether the sum of its orders was opened and clears, and they are not paid by that clearing: whoever made it had not what pays all of them. No member signs the header of such a batch.
@@ -5474,11 +5526,11 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let header = made.header(pre, zoda)?;
     let availability = Availability::open(&header, &made.data, &coded).map_err(why)?;
     let (public_bytes, original_inputs) = made.idle.script(public, made.flow.as_ref())?;
-    let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings } = made;
+    let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), drawn: env.drawn, checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
     let known = (!batch.claims().is_empty()).then(|| Known::of(&env.world));
-    Ok((Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, flow_paid, flow_owed }, coded))
+    Ok((Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed }, coded))
 }
 
 /// The state after the batch with the certified header `h`, by its script: what [`assemble`] made, with none of its checks. Who has it from somebody else compares its [`DeskState::made`] with the one
@@ -5672,6 +5724,7 @@ struct Run {
     state: DeskState,
     results: Vec<Result<Value, String>>,
     ran: Vec<bool>,
+    meter: FeeMeter,
     flow_paid: Option<Vec<u8>>,
     flow_owed: bool,
     /// The digest of the orders that were summed and of what their sum opened to, where it was opened.
@@ -5775,6 +5828,13 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     }
     let prices = public.prices();
     let paid: Vec<bool> = blind.iter().map(|b| d.pay_blind(env, &prices, &b.order, b.void).is_ok()).collect();
+    let mut meter = FeeMeter { opening_fees: d.opening_fees, ..Default::default() };
+    for (item, ok) in public.items.iter().zip(&placed) {
+        if *ok {
+            meter.add(&prices, crate::inclusion::usage(&item.action, item_size(item)? as u64))?;
+        }
+    }
+    meter.blind(&prices, env.key_set, blind, &paid)?;
     let ran: Vec<bool> = blind
         .iter()
         .zip(paid)
@@ -5844,7 +5904,7 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
     let flow = env.world.flow.as_ref().map(|o| {
         digest50_framed(b"solana-squared.opened-sum/v1", &[&o.demand().to_bytes(), o.notes().as_flattened()])
     });
-    Ok(Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, flow_paid, flow_owed, flow, epoch_openings })
+    Ok(Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings })
 }
 
 /// The deposits and exits of a batch, read from its published data: what whoever settles it for its operator tells L1. The caller
@@ -6413,6 +6473,7 @@ mod tests {
                 bend(&mut other);
                 assert!(again(&mut self.member, &self.state, &other, &a.header).map_or(true, |s| s.made != a.after.made));
             }
+            assert_eq!(a.meter, b.meter);
             assert_eq!((&a.ran, a.results.iter().map(Result::is_ok).collect::<Vec<_>>()), (&b.ran, b.results.iter().map(Result::is_ok).collect()));
             assert_eq!(flows_of(&a.data).unwrap(), (a.tape.deposits.clone(), a.exits.clone()));
             let bytes = a.after.to_bytes();
@@ -6498,6 +6559,19 @@ mod tests {
             Err(e) => e,
         };
         assert!(why.contains("the vault's own address"), "{why}");
+
+        // A blind payment making a new receiver reserves the same steps as
+        // a public one, including registration and creation.
+        let c = of(4);
+        let fresh = pays(&a, &c, [2, 0], slot, 1_000, true);
+        let bits = crate::inclusion::usage(&fresh, 0).bits;
+        assert_eq!(bits, transfer_bits(2, 0) + trace_bits(2, 0));
+        let payload = Payload { message: serde_json::to_vec(&fresh).unwrap(), signatures: vec![] };
+        let mut d = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+        assert!(d.run_blind(&mut t.sequencer, bits - 1, &payload).unwrap_err().contains("trace bits"));
+        assert!(d.ledger().get(&c.0).is_none());
+        d.run_blind(&mut t.sequencer, bits, &payload).unwrap();
+        assert!(d.ledger().get(&c.0).is_some());
     }
 
     /// **A payment that is signed once is taken while the ledger goes on.** Its signatures name the last slot that they are good in. Whichever of the next batches it comes to would take it, and
@@ -8292,6 +8366,80 @@ mod tests {
         assert!(again(&mut member, &state, &changed, &a.header).is_err());
         script.epoch_openings.pop();
         assert!(again(&mut member, &state, &script, &a.header).is_err());
+    }
+
+    #[test]
+    fn binary_blind_payload_pays_for_trace_and_only_void_pays_for_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
+        let m = &made.manifest;
+        let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
+        let (sequencer, member) = (env(1), env(2));
+        let state = DeskState::genesis(&member, m).unwrap();
+        let mut t = Two::new(sequencer, member, state);
+        let pool = t.member.pool.clone().unwrap();
+        let alice = SigningKey::from_bytes(&[0x31; 32]);
+        let alice_pk = alice.verifying_key().to_bytes();
+        let (vk, plain) = (vk_of(&VkDesc::Signer(alice_pk)), PLAIN);
+        let alice_key = home_of(&vk, None, &plain, 0);
+        let create = MempoolAction::CreateAccount {
+            vk,
+            commitment: plain,
+            number: 0,
+            signer_pubkey_hex: Some(hex::encode(alice_pk)),
+        };
+        t.batch(
+            &[(address_of(&pool.pool), m.genesis_pool.as_ref().unwrap().pool_lamports), (address_of(&alice_key), 20 * SOL)],
+            vec![create],
+            &[],
+        );
+
+        // The blind fee takes nonce zero, then the order uses nonce one.
+        let slot = t.state.ledger.slot + 1;
+        t.member.key_set = 101;
+        t.sequencer.key_set = 101;
+        let raw = SealedPayload::SovereignAgentTurn {
+            agent_key: [9; 32], episode_nonce: 0, reply_encrypt_pk: [2; 32], message_bytes: vec![3; 24],
+        }.to_bytes();
+        let bits = transfer_bits(1, 0);
+        let mut draft = Draft::new(&mut t.sequencer, &t.state, &[]).unwrap();
+        let payload = Payload { message: raw, signatures: vec![] };
+        assert!(draft.run_blind(&mut t.sequencer, bits - 1, &payload).unwrap_err().contains("trace bits"));
+        let prices = Prices { byte: 1, bit: 1, margin: 1_000 };
+        let [normal, most] = slot_fees(&prices, 101, 320, bits, 5).unwrap();
+        assert!(normal > blind_fee(&prices, 320, 0, 5).unwrap());
+        assert_eq!(most, normal + 101);
+        let inst = t.member.inst;
+        let make = |nonce: u64, void: bool| {
+            let ciphertext = vec![nonce as u8; 320];
+            let pair = |n| {
+                let m = blind_fee_message(&inst, alice_key, &alice_pk, &plain, nonce, slot + nonce, &ciphertext, n);
+                let sig = alice.sign(&m).to_bytes();
+                (m, sig)
+            };
+            let (fee, fee_signature) = pair(normal);
+            let other = pair(most);
+            Unsealed {
+                order: SealedOrder { ticket: 1 << 31, payer: alice_pk, ciphertext, bits, tip: 5,
+                    fee_signature, fee, void: Some(other), signature: [0; 64] },
+                holds: (!void).then(|| payload.clone()), void,
+            }
+        };
+        // An opened letter to an absent agent still pays the normal fee only.
+        let opened = t.batch(&[], vec![], &[make(0, false)]);
+        assert_eq!(opened.meter.usage, Usage { bytes: 576, bits });
+        assert_eq!(opened.meter.void_cost, 0);
+        assert_eq!(net(&t.state.ledger.get(&alice_key).unwrap().as_vk().unwrap().port, NATIVE), i128::from(20 * SOL - normal));
+        let spoiled = t.batch(&[], vec![], &[make(1, true)]);
+        assert_eq!(spoiled.meter.void_cost, 101);
+        assert_eq!(spoiled.after.ledger.fees - spoiled.meter.opening_fees, most);
+        assert_eq!(net(&t.state.ledger.get(&alice_key).unwrap().as_vk().unwrap().port, NATIVE), i128::from(20 * SOL - normal - most));
+        let mut second = make(2, true);
+        second.order.ticket += 1;
+        second.order.payer = [42; 32];
+        let mut meter = FeeMeter::default();
+        meter.blind(&prices, 101, &[second, make(1, true)], &[true; 2]).unwrap();
+        assert_eq!((meter.void_cost, meter.refunds[&alice_pk], meter.refunds[&[42; 32]]), (101, 50, 51));
     }
 
     #[test]
