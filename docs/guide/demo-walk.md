@@ -13,7 +13,7 @@ Build the node and the two vault programs first, as [A local network](localnet.m
 Run these from the root of the repository, with `target/release` in your `PATH`. `DSIG_SOLANA_SBF_SO` has to name the verifier of private notes.
 
 ```sh
-solana-squared localnet up --dir net --execution l1-proof --demo --slot-orders --slot-len 1 --provers 1 \
+solana-squared localnet up --dir net --demo --slot-orders --slot-len 1 --provers 1 \
   --program dsig-v2/crates/solana-squared-sbf/target/deploy/solana_squared_sbf.so
 ```
 

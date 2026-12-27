@@ -57,7 +57,7 @@ async function throughProxy() {
   writeFileSync(pidFile, String(child.pid));      // `localnet down` stops it with the others.
 }
 try {
-  localnet("up", "--program", program, "--execution", "l1-proof", "--credentials", "--slot-orders",
+  localnet("up", "--program", program, "--credentials", "--slot-orders",
     "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []), ...(options.includes("--directory") ? ["--directory"] : []));
   if (options.includes("--faulty-l1")) await throughProxy();
   // The credentials issuer pays a separate, once-a-day claim. The payment

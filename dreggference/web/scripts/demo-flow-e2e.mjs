@@ -204,7 +204,6 @@ try {
     execFileSync(BIN, [
       "keygen",
       "--out-dir", localnetDir,
-      "--execution", "l1-proof",
       "--credentials", "--credentials-faucet", "http://127.0.0.1:" + (basePort + 88),
       "--producers", "30,25,20,15,10",
       "--seats", "16",
@@ -215,7 +214,7 @@ try {
       "--provers", "1",
     ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
     localnetUp = true;
-    execFileSync(BIN, ["localnet", "up", "--dir", localnetDir, "--execution", "l1-proof", "--program", PROGRAM], {
+    execFileSync(BIN, ["localnet", "up", "--dir", localnetDir, "--program", PROGRAM], {
       env: localProofEnv(PROGRAM), encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 240_000,

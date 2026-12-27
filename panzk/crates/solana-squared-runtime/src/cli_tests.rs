@@ -262,11 +262,7 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
     assert_eq!(of(&["--profile", "alpenglow"]).execution, plain.execution);
     for args in [vec!["keygen", "--help"], vec!["localnet", "up", "--help"]] {
         let help = Cli::try_parse_from(std::iter::once("solana-squared").chain(args)).err().unwrap().to_string();
-        assert!(help.contains("l1-proof") && !help.contains("committee-fast-path"), "{help}");
-    }
-    for mode in ["committee-fast-path", "step-ledger-run"] {
-        assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "net", "--execution", mode]).is_err());
-        assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "net", "--execution", mode]).is_err());
+        assert!(!help.contains("--execution"), "a network settles in one way: {help}");
     }
     assert_eq!((&plain.producers, plain.slot_orders, plain.pool, plain.slot_len, plain.max_seqs), (&new.producers, false, true, SLOT_LEN, MAX_SEQS));
     let named = of(&["--profile", "samasika"]);
@@ -275,10 +271,10 @@ fn a_localnet_has_the_producers_it_is_asked_for() {
     assert!(Seating::by_stake(named.seats, &named.producers).is_some());
     // A deposit has the lease to get into a block, and half of it is for the blocks before that one. A gap as long as the other half is not to be met with, whatever a slot's length.
     for len in [1, SLOT_LEN] {
-        let gap = own_lease(&named.execution, &named.producers, len) / 2 / len;
+        let gap = own_lease(&named.producers, len) / 2 / len;
         assert!((1.0 - 1.0 / MEAN_GAP as f64).powf(gap as f64) < 1e-9, "{gap} slots without a block");
     }
-    assert_eq!(own_lease(&plain.execution, &plain.producers, plain.slot_len), PROVING_LEASE_SLOTS);
+    assert_eq!(own_lease(&plain.producers, plain.slot_len), PROVING_LEASE_SLOTS);
     let alpenglow = of(&["--profile", "alpenglow"]);
     assert_eq!((alpenglow.producers.len(), alpenglow.slot_orders, alpenglow.slot_len, alpenglow.execution), (4, true, 1, L1ExecutionKind::in_room(ROOM)));
     let other = of(&["--profile", "samasika", "--producers", "40,25,20,10,5", "--slot-len", "3", "--seats", "20", "--max-seqs", "64", "--no-pool", "--relays", "0"]);
@@ -651,7 +647,7 @@ fn the_staging_script_runs_commands_of_this_program() {
             let steps: Vec<&str> = said.lines().filter_map(|l| l.split("] == ").nth(1)).filter(|l| !l.contains(": done")).collect();
             let want = ["release", "network", "bill", "program", "bootstrap", "up", "stage", "journey", "maker", "maker-stands", "playwright", "maker-stands", "stranger"];
             assert_eq!(steps, want, "{said}");
-            assert!(said.contains("--execution l1-proof") && !said.contains("localnet up --dir"), "{said}");
+            assert!(said.contains(" keygen ") && !said.contains("localnet up --dir"), "{said}");
             let mut fronts = 0;
             for block in said.split(".toml (mode 644):\n").skip(1) {
                 let lines: Vec<_> = block.lines().map_while(|l| l.strip_prefix("  | ")).collect();
@@ -1154,7 +1150,7 @@ fn proof_settled_keygen_defaults_to_lattice_tibe_and_honors_no_lattice_tibe() {
     assert!(single.manifest.tibe_master_pk.is_none());
 
     // 4. CLI flags `--no-lattice-tibe` and `--lattice-tibe` parse and conflict cleanly.
-    assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "/tmp/x", "--execution", "l1-proof", "--no-lattice-tibe"]).is_ok());
+    assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "/tmp/x", "--no-lattice-tibe"]).is_ok());
     assert!(Cli::try_parse_from(["solana-squared", "keygen", "--out-dir", "/tmp/x", "--lattice-tibe", "--no-lattice-tibe"]).is_err());
     assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "/tmp/x", "--no-lattice-tibe"]).is_ok());
     assert!(Cli::try_parse_from(["solana-squared", "localnet", "up", "--dir", "/tmp/x", "--lattice-tibe", "--no-lattice-tibe"]).is_err());

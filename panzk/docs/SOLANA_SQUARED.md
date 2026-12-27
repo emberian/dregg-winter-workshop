@@ -621,7 +621,7 @@ solana-squared wind-out | reclaim | escape --address A [--to B --signer-key K]  
 vault by its circuit, and these commands do not do that (`L1Action::EscapeAccount` does).
 
 **L1** (`l1.rs`). The nodes speak Solana's JSON-RPC, to a cluster or to `solana-squared l1-server`, which is LiteSVM with the vault program behind
-the same calls and one more that moves its clock. Both `keygen` and every `localnet up` profile default to `--execution l1-proof`.
+the same calls and one more that moves its clock. Every batch settles by a proof that L1 checks.
 The manifest pins the `venues` room and its sealed key. On a cluster `bootstrap` makes the token, seals the proofs' key
 and opens the vault, `localnet up --on-cluster` starts the nodes, and `journey` does what a user does and checks each step.
 [`solana-squared-devnet.md`](../../docs/notes/solana-squared-devnet.md) is the network on Solana Devnet, and how to make another.

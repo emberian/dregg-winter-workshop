@@ -136,7 +136,7 @@ def plan(evidence, head, elf, o):
   solana -ud -k <deployer.json> program deploy --program-id <new program.json> --upgrade-authority <deployer.json> \\
     --with-compute-unit-price 1000 --max-sign-attempts 20 {o.program}
   {evidence['binary']['path']} keygen --out-dir <new dir> --l1-rpc-url {DEVNET} --program-id <new program address> \\
-    --execution l1-proof{'' if evidence['pool'] else ' --no-pool'} --committee-size {evidence['members']} --fault-bound {evidence['fault_bound']} --provers {evidence['provers']} \\
+    {'' if evidence['pool'] else '--no-pool '}--committee-size {evidence['members']} --fault-bound {evidence['fault_bound']} --provers {evidence['provers']} \\
     --lease-slots 216000 --unbond-slots 216000 --wind-slots 6480000 --max-seqs 16384 --first-epoch 64 --ticket-bits 0 --public-url https://<host>/node
   {evidence['binary']['path']} bootstrap --dir <new dir> --funder-key <deployer.json>
   {evidence['binary']['path']} localnet up --dir <new dir> --on-cluster
@@ -367,7 +367,7 @@ def cohort(o, e, work):
     e["members"], e["fault_bound"], e["provers"], e["pool"] = o.members, (o.members - 1) // 3, o.provers, not o.no_pool
     if e["pool"]:
         e["note_verifier_sha256"] = sha256(os.environ["DSIG_SOLANA_SBF_SO"])
-    cmd = [o.bin, "localnet", "up", "--dir", net, "--execution", "l1-proof", "--committee-size", o.members, "--fault-bound", e["fault_bound"], "--provers", o.provers, "--base-port", o.base_port]
+    cmd = [o.bin, "localnet", "up", "--dir", net, "--committee-size", o.members, "--fault-bound", e["fault_bound"], "--provers", o.provers, "--base-port", o.base_port]
     try:
         run(cmd + (["--program", o.program] if o.program else []) + (["--no-pool"] if o.no_pool else []) + (["--demo-cohort"] if o.demo_cohort else []), work / "up.log", 420)
         text = (net / "network.toml").read_text()

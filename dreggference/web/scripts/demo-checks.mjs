@@ -131,7 +131,7 @@ export function localProxy(node, faucetPort) {
 export function proofNetwork(net, manifest, status) {
   assert.equal(net.settledBy, "proof", "the node must settle by proof");
   assert.ok(net.vault && manifest.vault_address_hex === net.vault, "manifest for a different vault");
-  assert.equal(manifest.execution?.mode, "l1-zk-proof", "use --execution l1-proof");
+  assert.equal(manifest.execution?.mode, "l1-zk-proof");
   assert.match(manifest.execution.room ?? "", /^venues:(?!0{64}$)[0-9a-f]{64}$/, "expected the sealed venues room");
   assert.equal(status.settled_by, "proof", "the node's status must agree with the manifest");
 }

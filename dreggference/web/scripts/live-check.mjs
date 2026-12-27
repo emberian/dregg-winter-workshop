@@ -59,9 +59,9 @@ try {
   // --- The network and the site ---
   const extension = (await buildExtension(join(tmp, "ext"), join(root, "src/wasm"))).chrome;
   if (!shared) {
-    run("keygen", "--out-dir", net, "--execution", "l1-proof", "--credentials", "--slot-orders", "--base-port", String(await ports(96)));
+    run("keygen", "--out-dir", net, "--credentials", "--slot-orders", "--base-port", String(await ports(96)));
     up = true;
-    run("localnet", "up", "--dir", net, "--execution", "l1-proof", "--program", PROGRAM);
+    run("localnet", "up", "--dir", net, "--program", PROGRAM);
   }
   const manifest = await readFile(join(net, "network.toml"), "utf8"), named = k => manifest.match(new RegExp(`^${k} = "(.*)"`, "m"))[1];
   const NODE = to = named("light_client_url").replace(/\/$/, ""), l1 = named("l1_rpc_url");

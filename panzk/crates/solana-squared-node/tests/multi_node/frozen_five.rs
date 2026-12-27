@@ -67,7 +67,7 @@ fn five_producers_all_off_everyone_leaves_through_follower_alone() {
         o.tickets = 0;
         o.relays = Some(0);
         o.execution = L1ExecutionKind::in_room("open");
-        o.lease_slots = solana_squared_node::cli::own_lease(&o.execution, &o.producers, o.slot_len);
+        o.lease_slots = solana_squared_node::cli::own_lease(&o.producers, o.slot_len);
         o.pool = true;
     });
     let prod_count = n

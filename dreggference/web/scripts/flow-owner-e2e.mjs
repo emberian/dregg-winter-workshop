@@ -347,7 +347,7 @@ await mkdir(scratch, { recursive: true });
 const dir = shared || await mkdtemp(join(scratch, "owner-net-"));
 const network = (action, ...args) => execFileSync(bin, ["localnet", action, "--dir", dir, ...args], { env: action === "up" ? localProofEnv() : process.env, timeout: 300000, stdio: "inherit" });
 try {
-  if (!shared) network("up", "--execution", "l1-proof", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
+  if (!shared) network("up", "--base-port", String(base), "--relays", "0", "--max-seqs", "128");
   await readyNode("", url, 420_000, true);
   await run();
   if (failed) throw failed;

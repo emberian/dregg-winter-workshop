@@ -133,7 +133,7 @@ A batch may also come too late. Solana's vault takes none that leaves a deposit 
 
 **Which proofs are folded follows from the numbers of the batches.** The batches `a` to `b - 1` are folded at the number strictly between `a` and `b` that the largest power of two divides, and both halves in the same way: 3 to 9 are 3 and 4 to 7 in one half, and 8 and 9 in the other. So provers who know nothing of each other make proofs that fit, whatever the order, and none becomes useless because another chose other pairs. A batch that is late keeps back only the folds that have it. `n` batches take `n - 1` folds, of which at most `log2 n + 2` lie on top of one another. As long as somebody proves what can be proved, a span is done in that many rounds, whoever stalls (`PanZk.Zkvm.SplitRangeProverMarket`). A job has all that a fold needs: the two proofs and what they say, about a megabyte. The sequencer checks a fold as it checks any proof.
 
-A network takes roots if its vault was opened with their key, which `keygen --execution l1-proof` does since 24 December 2026. The vault's name has its keys in it, so an older one never does, and settles batch after batch as before.
+A network takes roots if its vault was opened with their key, which `keygen` does since 24 December 2026. The vault's name has its keys in it, so an older one never does, and settles batch after batch as before.
 
 A job holds the batch before it is published. The answers are not encrypted by this protocol, so an operator who takes provers from outside puts TLS or an SSH tunnel in front of the sequencer.
 

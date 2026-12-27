@@ -13,7 +13,7 @@
 //
 // Self-contained localnet mode (boots `solana-squared localnet up --demo` + `vite preview`):
 //   NODE_PATH=~/tools/playwright/node_modules node dreggference/web/scripts/stranger-journey-e2e.mjs \
-//     --localnet --bin target/release/solana-squared [--profile samasika] [--execution l1-proof] \
+//     --localnet --bin target/release/solana-squared [--profile samasika] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
 import { flowProof } from "../src/lib/settlement.ts";
@@ -55,8 +55,6 @@ const REQUIRE_FLOW = hasFlag("--require-flow");
 const BIN = arg("--bin") ?? process.env.SOLANA_SQUARED_BIN;
 const PROGRAM = arg("--program") ?? process.env.SOLANA_SQUARED_SBF_SO;
 const PROFILE = arg("--profile") ?? "samasika";
-const EXECUTION = "l1-proof";
-if (hasFlag("--execution")) assert.equal(arg("--execution"), EXECUTION, "this journey requires --execution l1-proof");
 const DIST = arg("--dist") ?? join(webRoot, "dist");
 const SHOTS = arg("--shots");
 const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.STRANGER_E2E_TIMEOUT_MS ?? 300_000);
@@ -113,7 +111,6 @@ try {
       "--base-port", String(basePort),
       "--provers", "1",
       "--profile", PROFILE,
-      "--execution", EXECUTION,
       "--demo",
     ];
     if (GATED_POOL) upArgs.push("--credentials", "--gated-pool");
@@ -140,7 +137,7 @@ try {
     });
     siteUrl = `http://127.0.0.1:${viteServer.httpServer.address().port}`;
     nodeUrl = siteUrl + "/node";
-    step(`localnet --demo ready (${PROFILE}/${EXECUTION}) at ${siteUrl} (node ${nodeUrl})`);
+    step(`localnet --demo ready (${PROFILE}) at ${siteUrl} (node ${nodeUrl})`);
   } else {
     nodeUrl = await readyNode(siteUrl, nodeUrl, TIMEOUT_MS);
     if (!siteUrl) {

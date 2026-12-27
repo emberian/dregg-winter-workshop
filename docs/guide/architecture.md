@@ -23,13 +23,13 @@ In a vault that settles by a proof, that one proof is of the children too: a pro
 
 ## Two kinds of vault
 
-New networks default to `keygen --execution l1-proof` in the `venues` room. The vault's rule is fixed when it opens. The committee orders batches, certifies data availability and opens sealed orders. Its signatures alone cannot settle a batch.
+Every network settles by proofs, and `keygen` makes its vault for the `venues` room. The vault's rule is fixed when it opens. The committee orders batches, certifies data availability and opens sealed orders. Its signatures alone cannot settle a batch.
 
 Two programs can settle a proof. Which one a network uses also determines what can leave it when it stops.
 
 | | Checks proofs itself | Beside a verifier |
 |---|---|---|
-| Made with | `keygen` by default, or `--vault checks` in the staging script | `--execution l1-proof` with the digests of the circuits, or `--vault custody` in the staging script |
+| Made with | `keygen` by default, or `--vault checks` in the staging script | `keygen` where the environment names the batches' circuit, or `--vault custody` in the staging script |
 | Program | `solana_squared_sbf.so`, in Rust | `vault_node.so`, seven instructions written in Lean, with `last_proof.so`, `stake.so`, `trampoline.so` and, unless its operator names another circuit for the way out, `escape_item.so` |
 | Which networks | Local proof networks by default, public Devnet and the network of several producers that takes its place | No public one. A local network [has settled a batch](../mainnet-evaluation/last-proof-settled-batch.md) |
 | Solana checks | The proof of the whole batch, the queue, the totals and the quorum's signatures | A receipt of the verifier for a proof of the whole batch, the queue and the totals |

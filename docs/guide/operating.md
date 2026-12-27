@@ -6,7 +6,6 @@ This page describes a fresh proof network on Solana Devnet. Before applying it t
 
 | `keygen` option | How to choose it |
 |---|---|
-| `--execution` | Defaults to `l1-proof` in the `venues` room. Staging passes it explicitly |
 | `--producers` and `--seats` | Staging uses stakes `30,25,20,15,10` and 16 seats. Seats are apportioned by stake. A seat is not an independent operator |
 | `--lease-slots` | The cluster default is 216,000. On the new vault check the resulting lag and force windows separately |
 | `--wind-slots` | 6,480,000 on a cluster. Choose a nonzero interval longer than the outages you expect |

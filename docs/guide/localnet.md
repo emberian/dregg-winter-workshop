@@ -68,7 +68,6 @@ That starts thirteen processes:
 | `--producers` | none | Stakes, as `keygen` has them. The producers are the committee then |
 | `--slot-orders`, `--lattice-tibe`, `--no-lattice-tibe`, `--seats`, `--slot-len`, `--max-seqs`, `--no-pool`, `--program-id`, `--trampoline-program-id`, `--relays` | as `keygen` | They go before what the profile says (`--lattice-tibe` defaults on for proof-settled multi-member networks with 0 `.reg` files; pass `--no-lattice-tibe` for legacy `.reg` slot keys; `--relays` defaults to `2` seat-vouched relays when `n >= 3`, or `0` for none) |
 | `--provers` | 2 | |
-| `--execution` | `l1-proof` | All profiles use the `venues` room by default. See [the kinds of vault](architecture.md#two-kinds-of-vault) |
 | `--solana-program` | none | The proof network does not run guest Solana programs |
 | `--layers` | none | The counter example requires guest program support |
 | `--no-agent` | off | Skip agent seeding. The default proof network starts without an agent |
@@ -165,7 +164,7 @@ export SOLANA_SQUARED_STAKE_PROGRAM_ID=$(solana-keygen pubkey stake.json)
 export SOLANA_SQUARED_DECIDER_PROGRAM_ID=$(solana-keygen pubkey verifier.json)
 $S keygen --out-dir mine --l1-rpc-url "$U" --program-id "$(solana-keygen pubkey vault.json)" \
   --trampoline-program-id "$(solana-keygen pubkey trampoline.json)" \
-  --execution l1-proof --no-pool --provers 1 --ticket-bits 0
+  --no-pool --provers 1 --ticket-bits 0
 $S bootstrap --dir mine --funder-key deployer.json --faucet-lamports 2000000000
 $S localnet up --dir mine --on-cluster
 ```

@@ -893,7 +893,6 @@ PY
     "$BIN" keygen
     --out-dir "$NET_DIR"
     --l1-rpc-url "$L1_RPC_PUBLIC"
-    --execution l1-proof
     --producers "$PRODUCERS"
     --seats "$SEATS"
     --slot-orders

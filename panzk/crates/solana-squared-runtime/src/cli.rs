@@ -126,9 +126,6 @@ pub enum Commands {
         base_port: u16,
         #[arg(long)]
         l1_rpc_url: Option<String>,
-        /// How L1 verifies each batch. By default it checks a proof in the venues room.
-        #[arg(long, value_enum, default_value_t = ExecutionArg::L1Proof)]
-        execution: ExecutionArg,
         /// Provers use a GPU.
         #[arg(long)]
         gpu: bool,
@@ -531,14 +528,11 @@ pub enum LocalnetAction {
         provers: u32,
         #[arg(long, default_value_t = 18900)]
         base_port: u16,
-        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO`, and without that the one that Lean writes, if it has all that the network asks for).
+        /// The vault program (default: `$SOLANA_SQUARED_SBF_SO`, and without that the one that Lean writes, if it has all that the network asks for). The pool needs `$DSIG_SOLANA_SBF_SO` too, for private notes.
         #[arg(long)]
         program: Option<PathBuf>,
         #[arg(long)]
         gpu: bool,
-        /// Defaults to l1-proof in the venues room for every profile. The default pool needs DSIG_SOLANA_SBF_SO for private notes.
-        #[arg(long, value_enum)]
-        execution: Option<ExecutionArg>,
         /// A network by its name. What the options below say goes before what the name does.
         #[arg(long, value_enum, default_value_t = Profile::OneSequencer)]
         profile: Profile,
@@ -648,7 +642,7 @@ impl LocalnetAction {
     /// What `up` starts.
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
-            dir, committee_size, fault_bound, provers, base_port, program, gpu, execution, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
+            dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, gated_pool, demo,
             directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             forced_fee, seal_window_log2,
             no_agent,
@@ -667,7 +661,6 @@ impl LocalnetAction {
             base_port,
             program,
             gpu,
-            execution: execution.map(Into::into).unwrap_or_else(|| named.execution.clone()),
             programs,
             program_id: program_id.map(|k| k.to_bytes()),
             trampoline_program_id: trampoline_program_id.map(|k| k.to_bytes()),
@@ -711,13 +704,6 @@ pub const DIRECTORY_LEASE_SLOTS: u64 = 100_000;
 /// Default post-expiry lease grace window in ledger slots for `--directory`.
 pub const DIRECTORY_LEASE_GRACE_SLOTS: u64 = 0;
 
-/// The ways of settling that `keygen` makes a vault for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ExecutionArg {
-    /// L1 checks a proof of each batch.
-    L1Proof,
-}
-
 /// The networks that `localnet up` knows by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Profile {
@@ -756,14 +742,6 @@ fn program_entry(s: &str) -> Result<ProgramEntry, String> {
     let (address, path) = s.split_once('=').ok_or("write <address>=<path of the .so>")?;
     let elf = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     Ok(ProgramEntry { address_hex: hex::encode(l1_address(address)?), elf_hex: hex::encode(elf) })
-}
-
-impl From<ExecutionArg> for L1ExecutionKind {
-    fn from(a: ExecutionArg) -> Self {
-        match a {
-            ExecutionArg::L1Proof => L1ExecutionKind::in_room(ROOM),
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -884,11 +862,11 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, execution, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
+        Commands::Keygen { out_dir, agent_lamports, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, gated_pool, tickets, relays, directory, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
-            let execution: L1ExecutionKind = execution.into();
+            let execution = L1ExecutionKind::in_room(ROOM);
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
-            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&execution, &producers, slot_len), UNBOND_SLOTS, WIND_SLOTS] };
+            let [lease, unbond, wind] = if l1_rpc_url.is_some() { ON_A_CLUSTER } else { [own_lease(&producers, slot_len), UNBOND_SLOTS, WIND_SLOTS] };
             let relayer = demo_cohort
                 .then(|| crate::cohort_feeds::demo_relayer_config(None, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url))
                 .flatten();
@@ -1398,7 +1376,7 @@ impl KeygenOptions {
 }
 
 /// The lease on a Solana of one's own.
-pub fn own_lease(_execution: &L1ExecutionKind, producers: &[u64], slot_len: u64) -> u64 {
+pub fn own_lease(producers: &[u64], slot_len: u64) -> u64 {
     let least = PROVING_LEASE_SLOTS;
     if producers.is_empty() { least } else { least.max(GAPS_OF_A_LEASE * MEAN_GAP * slot_len) }
 }
@@ -2787,7 +2765,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             lattice_tibe: o.lattice_tibe,
             no_lattice_tibe: o.no_lattice_tibe,
             seats: o.seats,
-            lease_slots: own_lease(&o.execution, &o.producers, o.slot_len),
+            lease_slots: own_lease(&o.producers, o.slot_len),
             slot_len: o.slot_len,
             max_seqs: o.max_seqs,
             pool: o.pool,
