@@ -161,16 +161,23 @@ fn an_order_that_nobody_could_show_l1_is_refused_by_itself() {
     let mut s = Street::new();
     let good = s.order(0, false, SOL, 1);
     let MempoolAction::FissionOrder { owner_key, sell, amount, fee, until, signature_hex, .. } = s.order(1, false, SOL, 1) else { unreachable!() };
-    // The same order for less than was signed, one by an Ed25519 key, and one of a venue whose proofs no batch's proof reads.
+    // The same order for less than was signed, one by an Ed25519 key, one for an unregistered personal listing, and one of a venue whose proofs no batch's proof reads.
     let forged = MempoolAction::FissionOrder { owner_key, signer_pubkey_hex: String::new(), sell, amount, least: 2, fee, until, signature_hex };
     let signer = hex::encode(s.house.verifying_key().to_bytes());
     let signed = MempoolAction::FissionOrder { owner_key: s.at[1], signer_pubkey_hex: signer.clone(), sell: false, amount: SOL, least: 1, fee: FEE, until, signature_hex: hex::encode([0; 64]) };
-    let venue = MempoolAction::Market { act: MarketAct::Order { venue: s.pool().at, owner_key: s.at[1], signer_pubkey_hex: signer, sell: false, amount: SOL, least: 1, limit: None, fee: FEE, until, signature_hex: hex::encode([0; 64]) } };
+    let personal = MempoolAction::Market { act: MarketAct::Order { venue: s.pool().at, owner_key: s.at[1], signer_pubkey_hex: signer, sell: false, amount: SOL, least: 1, limit: None, fee: FEE, until, signature_hex: hex::encode([0; 64]) } };
+    let venue = MempoolAction::Market { act: MarketAct::Call {} };
     let before = s.has(1);
-    let a = s.t.batch(&[], vec![forged, signed, venue, good], &[]);
-    let why: Vec<&str> = a.results[..3].iter().map(|r| r.as_ref().unwrap_err().as_str()).collect();
-    assert!(why[0].contains("the owner's signature") && why[1] == UNSIGNED && why[2] == UNREAD, "{why:?}");
-    assert!(a.results[3].is_ok() && s.has(1) == before, "{:?}", a.results);
+    let a = s.t.batch(&[], vec![forged, signed, personal, venue, good], &[]);
+    let why: Vec<&str> = a.results[..4].iter().map(|r| r.as_ref().unwrap_err().as_str()).collect();
+    assert!(
+        why[0].contains("the owner's signature")
+            && why[1] == UNSIGNED
+            && why[2] == "a one-time signature and explicit price for a personal listing"
+            && why[3] == UNREAD,
+        "{why:?}"
+    );
+    assert!(a.results[4].is_ok() && s.has(1) == before, "{:?}", a.results);
     assert_eq!(a.batch.claims().len(), 2);
     // More of the same account in the batch waits for the next, and what a one-time key signed is good once.
     let again = s.order(0, false, SOL, 1);
