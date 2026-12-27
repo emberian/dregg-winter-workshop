@@ -9,7 +9,7 @@ import Dsig.Crypto.PadCouplingZk
 import Dsig.Crypto.UniformZkWholeProofHvzk
 import PanZk.Zkvm.HonestCoresCSound
 import PanZk.Zkvm.NodeLogSigns
-import PanZk.Zkvm.PositionFreeL1Envelope
+import PanZk.Zkvm.ClockWindowEnvelope
 import PanZk.Zkvm.SolanaSquaredIdeal
 import PanZk.Zkvm.SolanaSquaredBook.Queries
 import PanZk.Zkvm.SolanaSquaredBook.ClosedSound
@@ -43,7 +43,7 @@ signature `RO ⊕ₒ Sign ⊕ₒ KemRelease ⊕ₒ SvmHost`:
 2. **`censorship_and_exit` (Theorem 2):**
    Proves that even when `100%` of off-chain sequencers, provers, and committee seats halt or
    withhold shares, any holder with a valid settled state witness—covering untaken direct L1 forced
-   entries (`PositionFreeL1Envelope`), native/token/`Takes` accounts, `VkAccount`s that leave by a proof under their key,
+   entries (`ClockWindowEnvelope`), native/token/`Takes` accounts, `VkAccount`s that leave by a proof under their key,
    Option B `PqQuorumWallet` device-quorum and guardian-recovered smart wallets, and settled
    shielded notes—unilaterally freezes an inactive vault and exits on L1 within the bounded
    `settledAt + lease + wind + 1` window with failure probability at most `q_RO^2 / 2^256`.
@@ -1623,13 +1623,37 @@ def haltedKemHandler (M_slots SCoins : Nat) (DK CT Key : Type) :
     | .decap _ _   => ((), .decapAns none)
     | .challenge _ => ((), .challengeAns none)
 
--- A direct L1 sender can accept any assigned number without changing the sealed bytes.
-open PanZk.Zkvm.PositionFreeL1Envelope in
-theorem direct_l1_envelope_position_free (s : Scheme) (k : EpochKey)
-    (a r : Digest) (m : Bytes) (seq : Nat) (hk : s.pinned k) (hm : m.length ≤ 568) :
-    let raw := s.encode (seal_l1_epoch_envelope s k a r m)
-    openEntry s k (enqueue s a seq raw) raw = some (Outcome.ValidPlaintext m) :=
-  (assigned_entry_opens s k a r m seq hk hm).2
+-- A direct L1 sender seals to the ticket of its clock window (`slot >> K`), independent of its
+-- assigned inbox sequence `seq`: every checked quorum opens the sealed entry to the same plaintext
+-- regardless of `seq`, and any copy under another entry header or clock window is deterministically void.
+open PanZk.Zkvm.ClockWindowEnvelope in
+theorem direct_l1_envelope_position_free
+    {WKey Col Tape Head Share Sealed : Type} [DecidableEq Head]
+    (R : Reading WKey Col Tape Head Share) (B : Body Tape Bound Sealed)
+    (cols : Nat → Col) (vault : Bytes) (epoch K : Nat)
+    (e e' : Entry) (T : Tape) (h : Head) (m : Bytes) (keys : List (Nat × WKey))
+    (made : R.make cols T = some h) (c : Checked R cols keys)
+    (sameWindow : windowOf K e'.postedSlot = windowOf K e.postedSlot)
+    (sameHeader : e'.header = e.header) :
+    verdict R B cols (boundOf vault epoch K e') h (B.close T (boundOf vault epoch K e) m) keys =
+      Verdict.valid m := by
+  have hBound : boundOf vault epoch K e' = boundOf vault epoch K e := by
+    unfold boundOf
+    rw [sameWindow, sameHeader]
+  rw [hBound]
+  exact sealed_is_read R B cols (boundOf vault epoch K e) T h m keys made c
+
+open PanZk.Zkvm.ClockWindowEnvelope in
+theorem direct_l1_window_envelope_copied_void
+    {WKey Col Tape Head Share Sealed : Type} [DecidableEq Head]
+    (R : Reading WKey Col Tape Head Share) (B : Body Tape Bound Sealed)
+    (cols : Nat → Col) (vault : Bytes) (epoch K : Nat)
+    (e e' : Entry) (T : Tape) (h : Head) (m : Bytes) (keys : List (Nat × WKey))
+    (made : R.make cols T = some h) (c : Checked R cols keys)
+    (other : e'.header ≠ e.header ∨ windowOf K e'.postedSlot ≠ windowOf K e.postedSlot) :
+    verdict R B cols (boundOf vault epoch K e') h (B.close T (boundOf vault epoch K e) m) keys =
+      Verdict.void :=
+  copied_entry_void R B cols vault epoch K e e' T h m keys made c other
 
 /-- Unified settled-state holder witness covering every SolanaSquared custody class:
 untaken direct L1 log deposits, native/token/`Takes` accounts, `VkAccount`s that leave by a proof under their key, Option B
@@ -5546,6 +5570,7 @@ end PanZk.Zkvm.SolanaSquaredSecurityCapstone
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.qprob_le_of_count_mul
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.safety_and_finality
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.direct_l1_envelope_position_free
+  PanZk.Zkvm.SolanaSquaredSecurityCapstone.direct_l1_window_envelope_copied_void
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.unilateral_l1_exit_of_not_broken
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.censorship_and_exit
   PanZk.Zkvm.SolanaSquaredSecurityCapstone.saltedLeaf_lazyRo_tv_le

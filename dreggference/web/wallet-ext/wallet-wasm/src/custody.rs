@@ -4,16 +4,21 @@
 extern crate alloc;
 use alloc::{format, string::String, vec, vec::Vec};
 use dsig_solana_wire::{bridge_vault as v, keccak::HostKeccak256 as H, semvm::last_proof::CHECKED};
-use crate::engine::slot_encrypt::{L1EpochEnvelope, L1EpochPublicKey, RANK, seal_l1_epoch_envelope};
+use zeroize::Zeroize as _;
+use crate::engine::slot_encrypt::{
+    L1WindowEpoch, L1WindowKeys, SingleUseTicketColumn, l1_entry_header, l1_window_of_slot,
+    l1_window_payload_overhead, l1_window_slab_ticket, seal_l1_window_ticket,
+};
 use crate::intent::{Effect, Pins, info, pinned, warn};
 use crate::json::{Bytes, Hex, Num};
 use crate::node::{custody_transaction, derived, with_bump};
+use crate::sealed::Column;
 use crate::solana::{ASSOCIATED, SYSTEM, TOKEN, TOKEN_2022, base58, sol, units};
 
 type Key = [u8; 32];
 type H32 = Hex<32>;
 
-const NO_WINDOW: &str = "window tickets unsupported";
+const NO_WINDOW: &str = "vault requires clock-window tickets (seal_window_log2 in 1..=8)";
 const FEE_LABEL: &str = "Forced entry fee";
 
 #[inline(never)]
@@ -85,7 +90,7 @@ impl<'a> VaultView<'a> {
 
 record! {
     pub struct Head {
-        epoch: Num, epoch_enc_key_hash: H32, inbox_seq: Num, consumed_seq: Num,
+        epoch: Num, epoch_enc_key_hash: H32, seal_window_log2: u8, inbox_seq: Num, consumed_seq: Num,
         batch_seq: Num, frozen: bool, state_root: H32, decider: H32,
         inbox: H32, outbox: H32,
     }
@@ -96,7 +101,8 @@ pub fn head(pins: &Pins, raw: &[u8], seq: Option<Num>) -> Result<Head, String> {
     let (program, key, a) = VaultView::parse(pins, raw)?;
     let s = seq.unwrap_or(Num(a.inbox_seq())).0.to_le_bytes();
     Ok(Head {
-        epoch: Num(a.epoch()), epoch_enc_key_hash: Hex(a.epoch_enc_key_hash()), inbox_seq: Num(a.inbox_seq()),
+        epoch: Num(a.epoch()), epoch_enc_key_hash: Hex(a.epoch_enc_key_hash()),
+        seal_window_log2: a.seal_window_log2(), inbox_seq: Num(a.inbox_seq()),
         consumed_seq: Num(a.consumed_seq()), batch_seq: Num(a.batch_seq()), frozen: a.frozen(),
         state_root: Hex(a.state_root()), decider: Hex(a.decider_program()),
         inbox: Hex(pda(&key, &program, v::INBOX_V3_SEED, &s)),
@@ -104,56 +110,92 @@ pub fn head(pins: &Pins, raw: &[u8], seq: Option<Num>) -> Result<Head, String> {
     })
 }
 
-/// The public key is the complete SSQEKEY1 preimage of L1EpochPublicKey::key_hash.
-/// Only the PDA of an enqueue uses the sequence. No position enters sealing.
-pub fn seal(pins: &Pins, raw: &[u8], key: &[u8], plaintext: &[u8], random: &Key) -> Result<Bytes, String> {
+/// Seal a forced kind-3 L1 entry to the ticket of its clock window (`slot >> seal_window_log2`).
+/// `key` is the canonical `SSQWKEY1` preimage of `l1_window_key_hash(&L1WindowKeys)`:
+/// `"SSQWKEY1" || epoch_le8 || threshold_le8 || seats_le8 || tickets_log2 || slabs_log2 || first_slab_le8 || seed (32) || roots (32 * seats)`.
+/// Only the PDA of an enqueue uses the sequence; sealing binds the vault, epoch, clock window, and 112-byte entry header.
+#[allow(clippy::too_many_arguments)]
+pub fn seal(
+    pins: &Pins,
+    raw: &[u8],
+    key: &[u8],
+    slot: u64,
+    columns: &[Column],
+    payer: Key,
+    plaintext: &[u8],
+    random: &Key,
+) -> Result<Bytes, String> {
     let (_, address, a) = VaultView::parse(pins, raw)?;
-    if a.seal_window_log2() != 0 { return Err(NO_WINDOW.into()); }
-    let invalid = "invalid epoch key";
-    if a.frozen() || key.len() < 32 || !key.starts_with(b"SSQEKEY1") || word(key, 8) != a.epoch() {
+    let k = a.seal_window_log2();
+    if k == 0 { return Err(NO_WINDOW.into()); }
+    if *random == [0; 32] { return Err("missing randomness".into()); }
+    let invalid = "invalid window epoch key";
+    if a.frozen() || key.len() < 74 || !key.starts_with(b"SSQWKEY1") || word(key, 8) != a.epoch() {
         return Err("frozen vault or wrong epoch".into());
     }
+    let threshold = u32::try_from(word(key, 16)).map_err(|_| invalid)?;
     let n = word(key, 24);
-    if !(1..=2048).contains(&n) || key.len() != 64 + 8 * n as usize + RANK * 256 * 4 {
+    if !(4..=2048).contains(&n) || key.len() != 74 + 32 * n as usize {
         return Err(invalid.into());
     }
-    let offset = 32 + 8 * n as usize;
-    let mut seat_weights = Vec::with_capacity(n as usize);
-    let mut i = 32;
-    while i < offset {
-        seat_weights.push(word(key, i));
-        i += 8;
+    let tickets_log2 = key[32];
+    let slabs_log2 = key[33];
+    let first_slab = u32::try_from(word(key, 34)).map_err(|_| invalid)?;
+    let seed = key32(key, 42);
+    let mut roots = Vec::with_capacity(n as usize);
+    let mut at = 74;
+    while at < key.len() {
+        roots.push(key32(key, at));
+        at += 32;
     }
-    let mut pk_poly = Vec::with_capacity(RANK);
-    let mut at = offset + 32;
-    for _ in 0..RANK {
-        let mut poly = [0i32; 256];
-        for c in &mut poly {
-            *c = i32::from_le_bytes(key[at..at + 4].try_into().unwrap());
-            at += 4;
-        }
-        pk_poly.push(poly);
-    }
-    let pk = L1EpochPublicKey {
-        epoch: a.epoch(), threshold_weight: word(key, 16),
-        seat_weights,
-        matrix_seed: key32(key, offset),
-        pk_poly,
+    let keys = L1WindowKeys {
+        seed,
+        epoch: a.epoch(),
+        threshold,
+        tickets_log2,
+        slabs_log2,
+        first_slab,
+        roots,
     };
-    if pk.key_hash() != a.epoch_enc_key_hash() {
+    let w_epoch = L1WindowEpoch::new(keys).map_err(|_| invalid)?;
+    if w_epoch.key_hash() != a.epoch_enc_key_hash() {
         return Err("epoch key does not match the vault".into());
     }
-    if plaintext.is_empty() || plaintext.len() > L1EpochEnvelope::MAX_PLAINTEXT {
-        return Err("an inbox message must hold 1 to 568 bytes".into());
+    let overhead = l1_window_payload_overhead(n as usize, threshold as usize);
+    let max_plain = v::MAX_INBOX_V3_PAYLOAD.saturating_sub(overhead);
+    if plaintext.is_empty() || plaintext.len() > max_plain {
+        return Err(format!("an inbox message must hold 1 to {max_plain} bytes"));
     }
-    let e = seal_l1_epoch_envelope(&pk, &address, plaintext, random).map_err(|_| invalid)?;
-    Ok(Bytes(e.to_bytes()))
+    let window = l1_window_of_slot(slot, k);
+    let (slab_id, ticket_j) = l1_window_slab_ticket(window, tickets_log2).ok_or("window out of range")?;
+    let mut cols = Vec::with_capacity(columns.len());
+    for c in columns {
+        if c.path.0.len() % 32 != 0 {
+            return Err("invalid window column path".into());
+        }
+        cols.push(SingleUseTicketColumn {
+            member: c.member,
+            slab_id,
+            ticket_j,
+            u_bytes: c.key.0.clone(),
+            path: c.path.0.as_chunks::<32>().0.to_vec(),
+        });
+    }
+    let ticket = w_epoch.ticket(window, &cols).map_err(|_| "invalid window ticket columns")?;
+    let header = l1_entry_header(&SYSTEM, 0, &payer, &payer, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    let (payload, mut tape) = seal_l1_window_ticket(&ticket, &address, &header, plaintext, random)
+        .map_err(|_| invalid)?;
+    tape.zeroize();
+    if payload.len() > v::MAX_INBOX_V3_PAYLOAD {
+        return Err("sealed window ticket exceeds max L1 inbox payload".into());
+    }
+    Ok(Bytes(payload))
 }
 
 choice! {
     #[derive(Clone, Debug)]
     pub enum Operation {
-        Force { envelope: Bytes },
+        Force { envelope: Bytes, slot: Num },
         Deposit { to: H32, amount: Num, mint: H32, decimals: u8 },
         Claim { batch: Num, index: Num, outbox: Bytes, mint: H32, recipient: H32, amount: Num, decimals: u8, siblings: [H32; 11] },
         Close { seq: Num, record: Bytes },
@@ -212,13 +254,22 @@ impl Custody {
                 if a.frozen() || inbox_seq == u64::MAX { return Err("the inbox is closed".into()); }
                 let inbox = pda(&key, &program, v::INBOX_V3_SEED, &inbox_seq.to_le_bytes());
                 let (mint, amount, decimals, to, kind, payload) = match &self.operation {
-                    Force { envelope } => {
-                        if a.seal_window_log2() != 0 { return Err(NO_WINDOW.into()); }
-                        let e = L1EpochEnvelope::from_bytes(&envelope.0).map_err(|_| "invalid envelope")?;
-                        if e.epoch != a.epoch() || e.key_hash != a.epoch_enc_key_hash() || e.ciphertext.is_empty() {
-                            return Err("wrong epoch or empty envelope".into());
+                    Force { envelope, slot } => {
+                        let k = a.seal_window_log2();
+                        if k == 0 { return Err(NO_WINDOW.into()); }
+                        let min_len = l1_window_payload_overhead(4, 2) + 1;
+                        if envelope.0.len() < min_len || envelope.0.len() > v::MAX_INBOX_V3_PAYLOAD {
+                            return Err("invalid window envelope".into());
                         }
-                        effects.push(warn("Force inclusion", format!("Post {} encrypted bytes for epoch {}. Your address will be public. The action may already have reached the node.", e.ciphertext.len(), a.epoch())));
+                        let window = word(&envelope.0, 0);
+                        let epoch = word(&envelope.0, 8);
+                        if epoch != a.epoch() || window != l1_window_of_slot(slot.0, k) {
+                            return Err("wrong epoch or clock window".into());
+                        }
+                        effects.push(warn("Force inclusion", format!(
+                            "Post {} encrypted bytes for epoch {}, window {}. Your address will be public. The action may already have reached the node.",
+                            envelope.0.len(), a.epoch(), window
+                        )));
                         (SYSTEM, 0, 0, payer, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, envelope.0.as_slice())
                     }
                     Deposit { to, amount, mint, decimals } => {

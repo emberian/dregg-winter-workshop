@@ -2709,7 +2709,11 @@ fn orders_that_meet_nobody_have_all_of_it_back_and_an_escrow_waits_once() {
 
 #[test]
 fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
-    use panzk_zkvm::solana_squared::slot_encrypt::{seal_l1_epoch_envelope, partial_decrypt_l1_inbox_entry};
+    use panzk_zkvm::solana_squared::slot_encrypt::{
+        GgmEnvelopeError, GgmTicketMaster, GgmTicketVerdict, L1WindowEpoch, L1WindowKeys,
+        L1WindowSeatTree, Setup, l1_entry_header, l1_window_slab_ticket, open_l1_window_ticket,
+        seal_l1_window_ticket,
+    };
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions { max_seqs: 1, max_rounds: 1, ticket_bits: 0, tickets: 0, ..KeygenOptions::new(dir.path().join("net")) }).unwrap();
     let member = Env::new(&made.manifest, None, &dir.path().join("1")).unwrap();
@@ -2735,7 +2739,7 @@ fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
         before: PLAIN, vk, nonce: 0, slot,
     };
     let sig = signer.sign(&wide(&leg.digest(&member.inst).unwrap())).to_bytes();
-    // Omit null Option fields so the signed exit stays within `L1EpochEnvelope::MAX_PLAINTEXT` (568 B).
+    // Omit null Option fields so the signed exit is small beside the vault's 3,584 bytes.
     let message = serde_json::to_vec(&json!({
         "kind": "transfer_or_exit",
         "salt": salt,
@@ -2750,28 +2754,97 @@ fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
         "signer_pubkey_hex": hex::encode(owner),
     })).unwrap();
     let first = state.ledger.inbox;
-    let (pk, mut seats) = L1EpochPublicKey::deal(1, 2, &[1, 1, 1], &[9; 32]).unwrap();
+    let seed = [9u8; 32];
+    let setup = Setup::new_single_use(seed, 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 1, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 2, 0, 1).unwrap()).collect();
+    let wkeys = L1WindowKeys {
+        seed, epoch: 1, threshold: 3, tickets_log2: 2, slabs_log2: 1, first_slab: 0,
+        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(wkeys).unwrap();
+    let window = 0u64;
+    let cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], window).unwrap()).collect();
+    let seal_ticket = w_epoch.ticket(window, &cols).unwrap();
     let vault = member.instance;
-    let env = seal_l1_epoch_envelope(&pk, &vault, &message, &[77; 32]).unwrap();
+    let header = l1_entry_header(&[0; 32], 0, &[8; 32], &[8; 32], 3, 0);
+    let (payload, _) = seal_l1_window_ticket(&seal_ticket, &vault, &header, &message, &[77; 32]).unwrap();
     let entry = |brings: Vec<u8>| {
         let hash = HostKeccak256.keccak256_slices(&[b"SSQPLD01", &brings]);
         let of = Deposit { asset: NATIVE, amount: 0, to: solana_key(&[8; 32]), kind: KIND_SEAL, back: [8; 32], what: dsig_solana_wire::claim_run::dg(&hash) };
         Entry { of, brings }
     };
-    let good = entry(env.to_bytes());
+    let good = entry(payload);
+    // A valid prefix and length with an impossible seat table is already void.
+    // Keep the encrypted body intact in the descriptor case: body bytes are not seats.
+    use panzk_zkvm::solana_squared::slot_encrypt::{GGM_SHARED_C1_BYTES, L1_WINDOW_PREFIX_BYTES};
+    let start = L1_WINDOW_PREFIX_BYTES + GGM_SHARED_C1_BYTES;
+    let end = L1_WINDOW_PREFIX_BYTES + SingleUseTicketEnvelope::header_bytes_for(4, 3);
+    let desc = crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, 6, w_epoch.keys()).unwrap();
+    let mut empty_table = good.brings.clone();
+    empty_table[start..end].fill(0);
+    let mut no_wraps = good.brings.clone();
+    no_wraps[start..].fill(0);
+    let mut impossible_window = good.brings.clone();
+    impossible_window[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    // The vault's keys are the manifest's, and this one names none: no bytes are a ticket for it. A stranger's that look like one are void, and what comes after them is taken in.
+    let of = |deposits: Vec<Entry>, epoch_key_descriptor| PublicPart {
+        slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000], epoch_key_descriptor,
+        deposits: deposits.iter().map(|e| e.to_bytes().into()).collect(), ..PublicPart::default()
+    };
+    let after = Entry { of: Deposit { asset: NATIVE, amount: 5, to: wide(&key), kind: VALUE, back: [8; 32], what: [0; 4] }, brings: vec![] };
+    let a = assemble(&mut member, &state, &of(vec![good.clone(), after], None), &[], false).expect("a stranger's payload stops nothing");
+    assert_eq!((a.after.ledger.inbox, a.script.epoch_openings), (first + 2, vec![None]));
+
+    member.sealed_to = Some((w_epoch.key_hash(), 6));
+    // Other keys of the same vault and epoch, which do not cover the window: whoever proposes them voids nothing by it, now or by the state that kept them.
+    let others = L1WindowKeys { first_slab: 5, ..w_epoch.keys().clone() };
+    let forged = crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, 6, &others).unwrap();
+    let sized = crate::l1::clean::EpochKeyDescriptor::from_window_keys(vault, 7, w_epoch.keys()).unwrap();
+    let mut kept = state.clone();
+    kept.epoch_keys.insert(1, forged.clone());
+    for (pre, bytes, said) in [(&state, &good.brings, Some(forged)), (&kept, &good.brings, None), (&state, &empty_table, Some(sized))] {
+        let e = assemble(&mut member, pre, &of(vec![entry(bytes.clone())], said), &[], false).err().expect("no word of a proposer voids a ticket");
+        assert!(e.contains("waiting for a finalized inbox opening"), "{e}");
+    }
+    // The vault's own keys count beside them.
+    let a = assemble(&mut member, &kept, &of(vec![entry(empty_table.clone())], Some(desc.clone())), &[], false).unwrap();
+    assert_eq!(a.script.epoch_openings, [None]);
+    for (bytes, descriptor) in [(empty_table, Some(desc)), (no_wraps, None), (impossible_window, None)] {
+        assert_eq!(bytes.len(), good.brings.len());
+        assert!(!is_forced(&bytes));
+        let void = PublicPart {
+            slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000],
+            deposits: vec![entry(bytes).to_bytes().into()], epoch_key_descriptor: descriptor,
+            ..PublicPart::default()
+        };
+        assert!(possible_window_payload(&good.brings, &member, &state, &void));
+        let a = assemble(&mut member, &state, &void, &[], false).expect("definite void before any release");
+        assert_eq!(a.after.ledger.inbox, first + 1);
+        assert_eq!(a.script.epoch_openings, [None]);
+        a.tape.run().unwrap();
+        assert_eq!(again(&mut member, &state, &a.script, &a.header).unwrap().made, a.after.made);
+    }
     let bad = entry(vec![2; 16]);
     let public = PublicPart { slot: state.tip.slot + 1, inbox: first, prices: [1, 1, 1000],
         deposits: vec![bad.to_bytes().into(), good.to_bytes().into()], ..PublicPart::default() };
     assert!(public.envelopes().unwrap().is_empty());
     let seq = first + 1;
     assert!(assemble(&mut member, &state, &public, &[], false).is_err());
-    let shares: Vec<_> = seats.iter_mut().map(|s| {
-        s.record_finalized(&vault, seq, &env.envelope_hash()).unwrap();
-        partial_decrypt_l1_inbox_entry(s, &vault, seq, &env).unwrap()
-    }).collect();
-    assert_eq!(member.open_finalized_epoch_entry(first, &good, &pk.key_hash(), &pk, &shares), Err(L1EnvelopeError::InvalidShare));
-    assert_eq!(member.open_finalized_epoch_entry(seq, &good, &pk.key_hash(), &pk, &shares[..1]), Err(L1EnvelopeError::InsufficientWeight));
-    member.open_finalized_epoch_entry(seq, &good, &pk.key_hash(), &pk, &shares).unwrap();
+    let (slab_id, ticket_j) = l1_window_slab_ticket(window, 2).unwrap();
+    let releases: Vec<_> = masters.iter_mut().map(|m| m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).collect();
+    let mut open_ticket = w_epoch.ticket(window, &cols).unwrap();
+    for r in &releases[..2] { open_ticket.admit_release(r).unwrap(); }
+    assert_eq!(open_l1_window_ticket(&open_ticket, &vault, &header, &good.brings), Err(GgmEnvelopeError::TooFewReleases { got: 2, need: 3 }));
+    open_ticket.admit_release(&releases[2]).unwrap();
+    let wrong_header = l1_entry_header(&[0; 32], 0, &[9; 32], &[8; 32], 3, 0);
+    assert_eq!(open_l1_window_ticket(&open_ticket, &vault, &wrong_header, &good.brings).unwrap(), GgmTicketVerdict::Void);
+    let opened = match open_l1_window_ticket(&open_ticket, &vault, &header, &good.brings).unwrap() {
+        GgmTicketVerdict::Valid { plaintext, .. } => plaintext,
+        GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
+    };
+    assert_eq!(opened, message);
+    member.record_window(seq, &good, Some(opened)).unwrap();
     let a = assemble(&mut member, &state, &public, &[], false).unwrap();
     assert_eq!(a.after.ledger.inbox, first + 2);
     assert_eq!(a.script.epoch_openings, [None, Some(message)]);
@@ -2782,7 +2855,7 @@ fn turn_sys_runs_finalized_epoch_envelopes_without_ticket_or_replay_key() {
     assert_eq!(a.after.ledger.fees, state.ledger.fees + fee);
     a.tape.run().unwrap();
     member.forget_settled_openings(first + 2);
-    for seat in &mut seats { seat.erase_for_settled_epoch(); }
+    drop(masters);
     let mut script = Script::from_bytes(&a.script.to_bytes()).unwrap();
     assert_eq!(again(&mut member, &state, &script, &a.header).unwrap().made, a.after.made);
     let mut changed = script.clone();

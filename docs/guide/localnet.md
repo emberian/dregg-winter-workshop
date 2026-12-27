@@ -78,7 +78,7 @@ That starts thirteen processes:
 | `--directory` | off | Single-machine (`127.0.0.1`) v2 TOPRF directory: deals certifying seats (`keys/directory/`), starts committee members with their shares and the blind gateway on `light-client`, and settles `Op::Configure` with a `1,000,000`-lamport lease to `keys/directory-treasury.key` (bare `@name` registration on a non-custody localnet awaits direct lease payment) |
 | `--demo-cohort` | off | Request demo markets. Check `genesis_markets` in the manifest for the openings available on this network |
 | `--eth-rpc-url`, `--eth-beacon-url`, `--base-rpc-url`, `--robinhood-rpc-url` | none | Endpoints for the demo cohort's chain relayer. |
-| `--forced-fee`, `--seal-window-log2` | `0`, `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record, and optional clock-window exponent (`1..=8`) for timed window-ticket sealing |
+| `--forced-fee`, `--seal-window-log2` | `0`, `0` | Optional lamports a forced L1 inbox entry pays to whoever closes its consumed record, and an exponent `n` (`1..=8`) with which the vault takes a sealed entry only in the window of `2^n` slots that it names |
 | `--solana-anchors-url` | none | Where [the anchors of Solana's latest slots](operating.md#slots-of-solana) are, 64 in a row or more. The demo cohort's market on SOL is opened on them, and not without: three of its five prices are in pools of Solana |
 | `--gpu` | off | Provers use a graphics card, in a build with `--features vulkan` |
 | `--on-cluster` | off | Solana is the cluster that the directory's network names. Start the nodes alone |
@@ -140,7 +140,7 @@ A Rust client can build a payload with `VaultClient::prove_decider_settlement` o
 
 ### Deploying the network programs
 
-For encrypted inbox entries, also export the first epoch public key digest in hex as `SOLANA_SQUARED_EPOCH_KEY_HASH`. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
+No forced entry can be sealed yet: the vault names no key for one, and what looks sealed is void. The network stores these values in `network.toml` during key generation. For an embedded L1, omit `--program` and let the node load the four programs. You can override the emitted stake and trampoline files with `SOLANA_SQUARED_STAKE_SO` and `SOLANA_SQUARED_TRAMPOLINE_SO`.
 
 For a persistent validator, deploy all four before bootstrap.
 

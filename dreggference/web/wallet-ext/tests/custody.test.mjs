@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { keccak_256 } from "@noble/hashes/sha3.js";
+import { keccak_256, shake256 } from "@noble/hashes/sha3.js";
 import { Core } from "../src/core.ts";
 import { CLEAN_VAULT_BYTES, CleanVault, nativeExitProof, submitOrEnqueue } from "../src/custody.ts";
 import { Node, Solana, U64, Unanswered, actionJson, words } from "../src/node.ts";
@@ -14,6 +14,7 @@ import { readNetwork } from "../src/wallet.ts";
 const bytes = (n, x) => Buffer.alloc(n, x);
 const key = x => bytes(32, x);
 const le = x => { const b = bytes(8); b.writeBigUInt64LE(BigInt(x)); return b; };
+const le32 = x => { const b = bytes(4); b.writeUInt32LE(x >>> 0); return b; };
 const hash = (...parts) => keccak_256(Buffer.concat(parts));
 const program = key(69);
 function pda(...seeds) {
@@ -23,7 +24,16 @@ function pda(...seeds) {
   }
 }
 const [vault, bump] = pda(Buffer.from("SSQVAULT"), key(1), key(2));
-const pk = Buffer.concat([Buffer.from("SSQEKEY1"), le(7), le(2), le(3), le(1), le(1), le(1), key(4), bytes(5120)]);
+const sealWindowLog2 = 6;
+const windowNum = 100n;
+const slotNum = Number(windowNum << BigInt(sealWindowLog2)) + 7;
+const slabId = (0x80000000 | Number(windowNum)) >>> 0;
+const uBytes = bytes(3200);
+const roots = [0, 1, 2, 3].map(member =>
+  Buffer.from(shake256(Buffer.concat([Buffer.from("ssq/ggm-ticket/u-leaf/v1"), le(7), le32(member), le32(slabId), le32(0), uBytes]), { dkLen: 32 }))
+);
+const pk = Buffer.concat([Buffer.from("SSQWKEY1"), le(7), le(3), le(4), Buffer.of(0, 0), le(windowNum), key(4), ...roots]);
+const columns = [0, 1, 2, 3].map(member => ({ member, key: hex(uBytes), path: "" }));
 const n = readNetwork({ name: "Test", rpc: "https://rpc.example", sequencer: "https://desk.example", vault: hex(vault),
   bridge: hex(program), instance: hex(key(2)), chain: hex(bytes(50, 3)), anchor: hex(bytes(156, 4)), l1EpochKey: hex(pk) });
 const seq = 2n ** 55n + 1n;
@@ -32,19 +42,21 @@ const order = { kind: "fission_order", owner_key: words(hex(key(255))), signer_p
 function state() {
   const b = bytes(CLEAN_VAULT_BYTES);
   b.write("SSQVAULT"); b.set(key(1), 8); b.set(key(2), 40); b[408] = bump;
-  b.set(hash(pk), 232); b.set(le(7), 296); b.set(le(seq), 312);
+  b.set(hash(pk), 232); b.set(le(7), 296); b.set(le(seq), 312); b[423] = sealWindowLog2;
   return b;
 }
 
 test("an unpromised sequencing receipt is still a receipt, and unsupported actions never pay rent", async () => {
   const receipt = { promised: false, seq: 3 };
-  assert.equal(await submitOrEnqueue({}, n, { submit: async () => receipt }, order), receipt);
+  assert.equal(await submitOrEnqueue({}, n, { submit: async () => receipt }, order, columns), receipt);
   const down = { submit: async () => { throw new Unanswered("offline"); } };
-  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, kind: "flow_curve_order" }), /FlowCurve/);
-  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, extra: "a".repeat(569) }), /568/);
-  await assert.rejects(submitOrEnqueue({}, { ...n, l1EpochKey: undefined }, down, order), /offline/);
+  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, kind: "compact_dark_order" }, columns), /compact/);
+  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, kind: "flow_curve_order" }, columns), /FlowCurve/);
+  await assert.rejects(submitOrEnqueue({}, n, down, { ...order, extra: "a".repeat(1665) }, columns), /1664/);
+  await assert.rejects(submitOrEnqueue({}, { ...n, l1EpochKey: undefined }, down, order, columns), /offline/);
+  await assert.rejects(submitOrEnqueue({}, n, down, order), /offline/);
   for (const why of ["declined", "The node: invalid action", "The node: an order past its last slot"]) {
-    await assert.rejects(submitOrEnqueue({}, n, { submit: async () => { throw new Error(why); } }, order), { message: why });
+    await assert.rejects(submitOrEnqueue({}, n, { submit: async () => { throw new Error(why); } }, order, columns), { message: why });
   }
 });
 
@@ -64,6 +76,7 @@ function rpc(t, data, behavior) {
       assert.equal(params[0], base58(n.vault));
       return ok({ value: { owner: base58(n.bridge), lamports: 1, data: [data.toString("base64"), "base64"] } });
     }
+    if (method === "getSlot") return ok(slotNum);
     if (method === "getLatestBlockhash") return ok({ value: { blockhash: base58(hex(key(9))) } });
     if (method === "sendTransaction") {
       sent.push(Buffer.from(params[0], "base64"));
@@ -103,7 +116,7 @@ for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on "
     assert.equal(review.blockhash, hex(key(9)));
     return core.call({ authorize: { request, pins, shown: review.shown, random: key(5) } });
   } };
-  const result = await submitOrEnqueue(wallet, n, new Node(n.sequencer), order);
+  const result = await submitOrEnqueue(wallet, n, new Node(n.sequencer), order, columns);
   const at = behavior === "race" ? seq + 1n : seq;
   const [inbox] = pda(Buffer.from("SSQINBOX"), vault, le(at));
   assert.deepEqual(result, { signature: "signature", inboxSeq: String(at), inbox: hex(inbox) });
@@ -118,16 +131,16 @@ for (const behavior of ["down", "refuse", "race"]) test("signed V1 fallback on "
   assert.equal(b[218], 2);
   assert.equal(b.readUInt32LE(218 + 105), 3);
   const env = b.subarray(218 + 113, end);
-  assert.equal(env.length, 1992 + Buffer.byteLength(actionJson(order)));
-  assert.equal(env.readBigUInt64LE(), 7n);
-  assert.equal(hex(env.subarray(8, 40)), hex(hash(pk)));
+  assert.equal(env.length, 1920 + Buffer.byteLength(actionJson(order)));
+  assert.equal(env.readBigUInt64LE(0), windowNum);
+  assert.equal(env.readBigUInt64LE(8), 7n);
   assert.equal(env.includes(Buffer.from("fission_order")), false);
   if (behavior === "race") assert.deepEqual(sent[0].subarray(331, -64), env);
-  data[423] = 8;
-  await assert.rejects(new CleanVault(wallet, n).force(key(17)), /window/);
   data[423] = 0;
+  await assert.rejects(new CleanVault(wallet, n).force(key(17), columns), /window/);
+  data[423] = sealWindowLog2;
   data[232] ^= 1;
-  await assert.rejects(new CleanVault(wallet, n).force(key(17)), /epoch key/);
+  await assert.rejects(new CleanVault(wallet, n).force(key(17), columns), /epoch key/);
   assert.equal(sent.length, behavior === "race" ? 2 : 1);
 });
 

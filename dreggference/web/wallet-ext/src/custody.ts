@@ -9,9 +9,10 @@ import { type L1Snapshot, behindRelays, type NodeBatch, Node, Solana, Unanswered
 import { address32, base58, concat, encode, hex, unhex } from "./wire.ts";
 
 export type VaultHead = {
-  epoch: string; epochEncKeyHash: string; inboxSeq: string; consumedSeq: string; batchSeq: string;
+  epoch: string; epochEncKeyHash: string; sealWindowLog2: number; inboxSeq: string; consumedSeq: string; batchSeq: string;
   frozen: boolean; stateRoot: string; decider: string; inbox: string; outbox: string;
 };
+export type WindowColumn = { member: number; key: string; path: string };
 export type Enqueued = { inboxSeq: string; inbox: string; signature: string };
 export type LeaseUpload = { id: string; parts: string[] };
 export type LeaseTerms = { treasury: string; lamports: bigint; slots: bigint };
@@ -237,7 +238,7 @@ export class CleanVault {
         // moved PDA permit a new signature. Never reseal for a different epoch.
         if (tries === 3 || e instanceof Unanswered || !(e instanceof Error) || !/^Solana(:| refused)/.test(e.message)) throw e;
         s = await this.#read();
-        if (BigInt(s.head.inboxSeq) <= BigInt(inboxSeq)) throw e;
+        if (BigInt(s.head.inboxSeq) <= BigInt(inboxSeq) || s.head.epoch !== start.head.epoch) throw e;
       }
     }
   }
@@ -411,16 +412,25 @@ export class CleanVault {
     return last!;
   }
 
-  /** Already signed MempoolAction JSON or a serialized SealedPayload. */
-  async force(plaintext: Uint8Array, key = this.#network.l1EpochKey): Promise<Enqueued> {
-    if (!key) throw new Error("This network has no L1 epoch public key.");
-    if (!plaintext.length || plaintext.length > 568) throw new Error("A forced action must fit in 568 bytes.");
+  /** Already signed MempoolAction JSON or a serialized SealedPayload, sealed to the current clock window (`slot >> sealWindowLog2`). */
+  async force(plaintext: Uint8Array, columns: readonly WindowColumn[], key = this.#network.l1EpochKey, slot?: bigint): Promise<Enqueued> {
+    if (!key) throw new Error("This network has no L1 window epoch key.");
+    if (!columns.length) throw new Error("Window ticket columns are required to seal a forced L1 entry.");
+    if (!plaintext.length || plaintext.length > 1664) throw new Error("A forced action must fit in 1664 bytes.");
+    const me = this.#wallet.account?.publicKey;
+    if (!me) throw new Error("The wallet is locked.");
     const message = plaintext.slice();
-    const s = await this.#read(), random = crypto.getRandomValues(new Uint8Array(32));
+    const s = await this.#read();
+    const currentSlot = slot ?? BigInt(await this.#rpc.ask<number>("getSlot", { commitment: "confirmed" }));
+    const random = crypto.getRandomValues(new Uint8Array(32));
     let envelope: string;
-    try { envelope = this.#wallet.core.call<string>({ sealL1: { pins: this.#pins, key, plaintext: message, random } }, s.data); }
-    finally { random.fill(0); message.fill(0); }
-    return this.#enqueue(s, { force: { envelope } });
+    try {
+      envelope = this.#wallet.core.call<string>(
+        { sealL1: { pins: this.#pins, key, slot: currentSlot, columns, plaintext: message, random, me } },
+        s.data,
+      );
+    } finally { random.fill(0); message.fill(0); }
+    return this.#enqueue(s, { force: { envelope, slot: currentSlot } });
   }
 
   /** The program closes the outbox when the last exit is paid. */
@@ -472,16 +482,24 @@ export class CleanVault {
 
 /** Try the signed packet once. A sequencing receipt without a preconfirmation
  * still counts. A queued L1 entry has no batch number or fill yet. */
-export async function submitOrEnqueue(wallet: Reader, n: Network, node: Node, action: Record<string, unknown>): Promise<Receipt | Enqueued> {
+export async function submitOrEnqueue(
+  wallet: Reader,
+  n: Network,
+  node: Node,
+  action: Record<string, unknown>,
+  columns?: readonly WindowColumn[],
+  slot?: bigint,
+): Promise<Receipt | Enqueued> {
   const body = actionJson(action);
   try {
     const receipt = await node.submit(action);
     if (!receipt || receipt.seq === undefined) throw new Unanswered("The node gave no receipt.");
     return receipt;
   } catch (e) {
-    if (!n.l1EpochKey || (!(e instanceof Unanswered) && !(e instanceof Error && e.message.startsWith("The node:")))) throw e;
+    if (!n.l1EpochKey || !columns?.length || (!(e instanceof Unanswered) && !(e instanceof Error && e.message.startsWith("The node:")))) throw e;
     if (!(e instanceof Unanswered) && /^The node: (invalid (action|signature)|an order past its last slot|more than the account has|the owner's signature of an order)\b/i.test(e.message)) throw e;
-    if (action.kind === "flow_curve_order") throw new Error("The ledger cannot clear a FlowCurve order inside an epoch envelope.");
-    return new CleanVault(wallet, n).force(new TextEncoder().encode(body));
+    if (action.kind === "compact_dark_order") throw new Error("A compact order must go directly to its batch.");
+    if (action.kind === "flow_curve_order") throw new Error("The ledger cannot clear a FlowCurve order inside a window ticket envelope.");
+    return new CleanVault(wallet, n).force(new TextEncoder().encode(body), columns, n.l1EpochKey, slot);
   }
 }

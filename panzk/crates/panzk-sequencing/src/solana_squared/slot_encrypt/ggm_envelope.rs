@@ -31,7 +31,7 @@
 //! seat's checked key reads its own share of that tape, whatever key it is, so every `t` of them find the same tape: an envelope is valid with one plaintext under all of them, or
 //! void under all of them. No probability is in it.
 //!
-//! A forced entry of L1's inbox is sealed to the ticket of its clock window ([`super::l1_window_ticket`]). [`super::l1_epoch_envelope`] is the per-epoch key that this replaces.
+//! A forced entry of L1's inbox is sealed to the ticket of its clock window ([`super::l1_window_ticket`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -792,9 +792,11 @@ pub fn verify_all_ticket_columns(
 /// The seats that `env` has a share for, of an envelope that `t` seats open: those whose place in its header is not empty. Its sender had their keys and no others
 /// ([`seal_single_use_ticket`]), and the ticket's domain names the rest, so it opens with the keys of exactly these.
 pub fn single_use_envelope_seats(setup: &Setup, t: usize, env: &SingleUseTicketEnvelope) -> Result<Vec<usize>, GgmEnvelopeError> {
-    let (c1, step) = ((setup.k * D * GGM_SHARED_C1_BITS) / 8, GgmWrapProfile::for_threshold(t).wrap_bytes());
-    let wraps = env.ciphertext.get(c1..c1 + setup.n * step).ok_or(GgmEnvelopeError::Ciphertext)?;
-    Ok(wraps.chunks_exact(step).enumerate().filter(|w| w.1.iter().any(|b| *b != 0)).map(|w| w.0).collect())
+    let profile = GgmWrapProfile::for_threshold(t);
+    let c1 = profile.header_bytes_for_rank(setup.k, 0);
+    let end = profile.header_bytes_for_rank(setup.k, setup.n);
+    let wraps = env.ciphertext.get(c1..end).ok_or(GgmEnvelopeError::Ciphertext)?;
+    Ok(profile.named_seats(wraps).collect())
 }
 
 /// Whether an envelope that `t` seats open can be sealed to `u_keys`: one key a seat, the empty vector for a seat without keys, and `t` seats with keys at the least.
@@ -831,6 +833,11 @@ impl GgmWrapProfile {
             Self::Compact10 => GGM_COMPACT_WRAP_BYTES,
             Self::SmallCommittee24 => GGM_SMALL_WRAP_BYTES,
         }
+    }
+
+    /// Indices of nonempty seat wraps following the shared column. Only complete wraps count.
+    pub fn named_seats(self, wraps: &[u8]) -> impl Iterator<Item = usize> + '_ {
+        wraps.chunks_exact(self.wrap_bytes()).enumerate().filter(|(_, w)| w.iter().any(|b| *b != 0)).map(|(i, _)| i)
     }
 
     /// Header length for the default single-use rank.

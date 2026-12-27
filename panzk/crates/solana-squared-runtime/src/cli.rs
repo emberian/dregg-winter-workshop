@@ -252,7 +252,7 @@ pub enum Commands {
         /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record for whoever closes it (`0..=2^32`).
         #[arg(long, default_value_t = 0)]
         forced_fee: u64,
-        /// Optional clock-window exponent (`0` = untimed legacy envelopes; `1..=8` = `Clock::slot >> seal_window_log2` window tickets).
+        /// Optional clock-window exponent (`1..=8`): the vault takes a sealed entry only in the window of `2^n` slots that it names. `0` asks for none.
         #[arg(long, default_value_t = 0)]
         seal_window_log2: u8,
         /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
@@ -625,7 +625,7 @@ pub enum LocalnetAction {
         /// Optional lamports a forced L1 inbox entry (`kind >= 1`) pays into its record for whoever closes it (`0..=2^32`).
         #[arg(long, default_value_t = 0)]
         forced_fee: u64,
-        /// Optional clock-window exponent (`0` = untimed legacy envelopes; `1..=8` = `Clock::slot >> seal_window_log2` window tickets).
+        /// Optional clock-window exponent (`1..=8`): the vault takes a sealed entry only in the window of `2^n` slots that it names. `0` asks for none.
         #[arg(long, default_value_t = 0)]
         seal_window_log2: u8,
         /// Where the anchors of the latest slots of Solana's mainnet are, 64 in a row or more, for `--demo-cohort`: its market on SOL is opened on them, and not without.
@@ -2049,7 +2049,8 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
                 }).collect::<Result<Vec<_>, String>>()?,
             },
             escape_circuit,
-            epoch_key_hash: pin("SOLANA_SQUARED_EPOCH_KEY_HASH")?,
+            // No keys that forced entries are sealed to: the nodes open none yet, and one that waited for that would hold up the queue. What looks sealed is void.
+            epoch_key_hash: [0; 32],
             force_window: manifest.lease_slots.min(manifest.wind_slots / 2).max(1),
             forced_fee: o.forced_fee,
             seal_window_log2: o.seal_window_log2,

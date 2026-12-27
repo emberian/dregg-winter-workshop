@@ -20,9 +20,6 @@ use solana_squared_book::book::flow_orders;
 pub use solana_squared_book::book::NoteLog;
 
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
-use panzk_zkvm::solana_squared::slot_encrypt::{
-    L1EnvelopeError, L1EpochEnvelope, L1EpochPublicKey, L1InboxDecryptionShare, combine_l1_inbox_opening,
-};
 use dsig_solana_wire::samasika::Tip;
 use dsig_solana_wire::crossing::marked;
 use dsig_solana_wire::ledger_run::{ACCOUNT, CALL, Crossing, EMPTY_DATA, VALUE, carried, is_token};
@@ -191,6 +188,9 @@ pub struct Env {
     pub instance: [u8; 32],
     /// Checked outcomes from this vault's finalized inbox reader, until settlement.
     epoch_openings: BTreeMap<(u64, Hash), Option<Vec<u8>>>,
+    /// The hash of the window keys that the manifest gives its vault, and the vault's window size. A node without a custody epoch hands this same hash to every
+    /// successor ([`Seats::rotation`]), so it is the vault's. `None`: the vault names no keys, and nobody can seal an entry for it.
+    sealed_to: Option<(Hash, u8)>,
     pub(crate) custody: Option<crate::handover::custody::Custody>,
     pub roster: Handoff,
     pub members: Vec<[u8; 32]>,
@@ -283,28 +283,7 @@ pub(crate) fn statements_dir() -> PathBuf {
 }
 
 impl Env {
-    /// The private opening service calls this with the authenticated entry,
-    /// its index and the vault's key digest at enqueue time. No share or
-    /// unverified plaintext is accepted from the public part of a batch.
-    pub fn open_finalized_epoch_entry(
-        &mut self, index: u64, entry: &Entry, pinned_key: &Hash, pk: &L1EpochPublicKey, shares: &[L1InboxDecryptionShare],
-    ) -> Result<(), L1EnvelopeError> {
-        if &pk.key_hash() != pinned_key {
-            return Err(L1EnvelopeError::InvalidKey);
-        }
-        let digest = entry.epoch_digest().ok_or(L1EnvelopeError::Unfinalized)?;
-        let result = L1EpochEnvelope::from_bytes(&entry.brings)
-            .and_then(|e| combine_l1_inbox_opening(pk, &self.instance, index, &e, shares));
-        let outcome = match result {
-            Ok(m) => Some(m),
-            Err(L1EnvelopeError::MalformedCiphertextVoid) => None,
-            Err(e) => return Err(e),
-        };
-        self.epoch_openings.insert((index, digest), outcome);
-        Ok(())
-    }
-
-    pub(crate) fn record_window(&mut self, index: u64, entry: &Entry, outcome: Option<Vec<u8>>) -> Result<(), String> {
+    pub fn record_window(&mut self, index: u64, entry: &Entry, outcome: Option<Vec<u8>>) -> Result<(), String> {
         let digest = entry.epoch_digest().ok_or("uncommitted window payload")?;
         self.epoch_openings.insert((index, digest), outcome);
         Ok(())
@@ -371,6 +350,7 @@ impl Env {
             of,
             instance: m.vault_address()?,
             epoch_openings: BTreeMap::new(),
+            sealed_to: m.custody.as_ref().filter(|p| p.epoch_key_hash != [0; 32]).map(|p| (p.epoch_key_hash, p.seal_window_log2)),
             custody: None,
             roster: m.handoff()?,
             members: m.member_pubkeys()?,
@@ -6426,6 +6406,51 @@ impl Run {
     }
 }
 
+/// L1 stores window || epoch || ticket ciphertext, without the off-chain GGMSEAL1 wrapper.
+/// Only a structurally possible ticket can require a quorum. Authentication of its body
+/// and the posted slot still belongs to the finalized opener.
+///
+/// A descriptor is somebody's word, in the public part and in the state that kept it from one. It counts only where it is of the keys and the window size
+/// that the vault has ([`Env::sealed_to`]): otherwise whoever proposes a batch could void a ticket by naming other keys.
+fn possible_window_payload(payload: &[u8], env: &Env, pre: &DeskState, public: &PublicPart) -> bool {
+    use panzk_zkvm::solana_squared::slot_encrypt::{
+        GGM_AEAD_TAG_BYTES, GGM_SHARED_C1_BYTES, GgmWrapProfile, L1_WINDOW_PREFIX_BYTES,
+        NO_TICKET_KEYS, l1_window_payload_overhead, l1_window_slab_ticket,
+    };
+    // No bytes hash to zero, so a vault without keys has no ticket.
+    let Some((key_hash, window_log2)) = env.sealed_to else { return false };
+    if !(l1_window_payload_overhead(4, 2)..=dsig_solana_wire::bridge_vault::MAX_INBOX_V3_PAYLOAD).contains(&payload.len()) {
+        return false;
+    }
+    let Some((prefix, ciphertext)) = payload.split_first_chunk::<L1_WINDOW_PREFIX_BYTES>() else { return false };
+    let window = u64::from_le_bytes(prefix[..8].try_into().unwrap());
+    let epoch = u64::from_le_bytes(prefix[8..].try_into().unwrap());
+    let wraps = &ciphertext[GGM_SHARED_C1_BYTES..ciphertext.len() - GGM_AEAD_TAG_BYTES];
+    let descriptor = pre.epoch_keys.get(&epoch).into_iter().chain(&public.epoch_key_descriptor)
+        .find(|d| d.verify_against(&env.instance, epoch, &key_hash, window_log2).is_ok());
+    if let Some(keys) = descriptor.and_then(|d| d.as_window_keys().ok()) {
+        let t = keys.threshold as usize;
+        let n = keys.roots.len();
+        if !keys.covers(window) || l1_window_slab_ticket(window, keys.tickets_log2).is_none()
+            || payload.len() < l1_window_payload_overhead(n, t)
+        {
+            return false;
+        }
+        let profile = GgmWrapProfile::for_threshold(t);
+        let mut count = 0;
+        for i in profile.named_seats(&wraps[..n * profile.wrap_bytes()]) {
+            if keys.roots[i] == NO_TICKET_KEYS { return false; }
+            count += 1;
+        }
+        return count >= t;
+    }
+    // No descriptor yet. Rule out only windows outside even the largest slab and
+    // headers that cannot fit a quorum under either legal wrap profile. The end
+    // of the table (and thus the start of the body) depends on the committee.
+    l1_window_slab_ticket(window, 16).is_some()
+        && [2, 16].into_iter().any(|t| GgmWrapProfile::for_threshold(t).named_seats(wraps).nth(t - 1).is_some())
+}
+
 fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], prove: bool, replay: Option<&[Option<Vec<u8>>]>, receipts: &Idle) -> Result<Run, String> {
     public.check_rotation(env, pre.seq)?;
     if env.seated.is_some() && public.rotation != pre.seats.rotation(env, pre.seq)? {
@@ -6481,7 +6506,9 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
                 return Err("an opening of an entry that is not sealed".into());
             }
             there
-        } else if is_forced(&entry.brings) || env.custody.is_none() && L1EpochEnvelope::from_bytes(&entry.brings).is_err() {
+        } else if is_forced(&entry.brings)
+            || env.custody.is_none() && !possible_window_payload(&entry.brings, env, pre, public)
+        {
             None
         } else {
             env.epoch_openings.get(&(index, hash)).ok_or("waiting for a finalized inbox opening")?.clone()

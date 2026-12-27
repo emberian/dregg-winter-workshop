@@ -9,7 +9,7 @@ use crate::wal::{ReplayState, Wal};
 use dsig_agg::qax;
 use dsig_binfield::{BinTarget, Destination};
 use dsig_solana_wire::{field::Ext3, ssqbdec1::Circuit};
-use panzk_zkvm::solana_squared::slot_encrypt::L1EpochPublicKey;
+use panzk_zkvm::solana_squared::slot_encrypt::{L1WindowKeys, l1_window_key_hash};
 use sha2::{Digest as _, Sha256};
 
 // Two batches per epoch, one leaf per batch. Keep the full q128 chains.
@@ -119,7 +119,15 @@ fn qax_128_unequal_stake_clean_settle_atomic_rotation() {
         [0, 1].map(|e| AnchorRoster::from_qax_stakes((0..128).map(|i| (voters[i].pubkey().to_bytes(), weights[i] * bond, signers[e][i].pubkey.clone()))));
     // The committee of epoch 1 is held by the vault as its table's own commitment.
     let next = QAxCommittee::direct(new, PARAMS, KINDS).unwrap();
-    let epoch_key = |e| L1EpochPublicKey::deal(e, 193, &weights, &[0x55; 32]).unwrap().0.key_hash();
+    let epoch_key = |e| l1_window_key_hash(&L1WindowKeys {
+        seed: [0x55; 32],
+        epoch: e,
+        threshold: 86,
+        tickets_log2: 4,
+        slabs_log2: 1,
+        first_slab: 0,
+        roots: (0..128u8).map(|i| [i.wrapping_add(1); 32]).collect(),
+    });
     let rotation = Rotation { committee: next.root(), epoch_key_hash: epoch_key(1) };
     let update = HostKeccak256.keccak256_slices(&[b"SSQROT01", &next.root(), &rotation.epoch_key_hash]);
     assert_eq!(rotation.commitment(), update);

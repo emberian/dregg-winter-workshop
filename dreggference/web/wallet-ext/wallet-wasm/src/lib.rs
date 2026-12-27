@@ -167,8 +167,16 @@ choice! {
         Vault,
         /// V3 account and record addresses. The blob is the pinned vault account.
         VaultV3 { pins: intent::Pins, seq: Option<json::Num> },
-        /// Seal without a ticket or position. The blob is the pinned vault account.
-        SealL1 { pins: intent::Pins, key: json::Bytes, plaintext: json::Bytes, random: Hex<32> },
+        /// Seal a forced L1 entry to its clock window (`slot >> seal_window_log2`). The blob is the pinned vault account.
+        SealL1 {
+            pins: intent::Pins,
+            key: json::Bytes,
+            slot: json::Num,
+            columns: Vec<sealed::Column>,
+            plaintext: json::Bytes,
+            random: Hex<32>,
+            me: Option<Hex<32>>,
+        },
         /// The unsigned wire of a typed custody request.
         VaultTransaction { pins: intent::Pins, custody: Box<custody::Custody>, me: Option<Hex<32>> },
         /// The same of an account that a node shows. The blob is the [`light::Package`] of the last batch that it has settled, of `light` bytes, and then its data.
@@ -305,7 +313,9 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::Places { pins, seq, account } => out(node::places(&pins, seq, account)?),
         Call::Vault => out(node::vault(blob)?),
         Call::VaultV3 { pins, seq } => out(custody::head(&pins, blob, seq)?),
-        Call::SealL1 { pins, key, plaintext, random } => out(custody::seal(&pins, blob, &key.0, &plaintext.0, &random.0)?),
+        Call::SealL1 { pins, key, slot, columns, plaintext, random, me } => {
+            out(custody::seal(&pins, blob, &key.0, slot.0, &columns, asker(me)?, &plaintext.0, &random.0)?)
+        }
         Call::VaultTransaction { pins, custody, me } => out(custody.build(&pins, asker(me)?)?.wire),
         Call::Snapshot { anchor, vault, now, window } => out(light::snapshot(&anchor.0, &vault.0, now.0, window)?),
         Call::SettledVault { anchor, light } => {

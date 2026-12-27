@@ -454,7 +454,6 @@ import PanZk.Zkvm.LatticeTibeMempool
 import PanZk.Zkvm.RoundKeyLayer
 import PanZk.Zkvm.MemberVotes
 import PanZk.Zkvm.CommitteeProgram
-import PanZk.Zkvm.PositionFreeL1Envelope
 import PanZk.Zkvm.ClockWindowEnvelope
 import PanZk.Zkvm.SequencerEconomics
 import PanZk.Zkvm.SettlingPurse

@@ -24,7 +24,11 @@ fn request(stream: &std::net::TcpStream) -> Value {
 #[test]
 fn epoch_hints_only_follow_finalized_inbox_records() {
     use crate::cli::{KeygenOptions, generate_cluster_configs};
-    use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochPublicKey, seal_l1_epoch_envelope};
+    use crate::l1::clean::EpochKeyDescriptor;
+    use panzk_zkvm::solana_squared::slot_encrypt::{
+        GgmTicketMaster, GgmTicketVerdict, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup,
+        l1_entry_header, l1_window_slab_ticket, open_l1_window_ticket, seal_l1_window_ticket,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc = Arc::new(HttpRpc::new(format!("http://{}", listener.local_addr().unwrap())));
@@ -33,13 +37,27 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
         // The finalized bank below serves VaultV3. Its custody committee needs a
         // batch for the next keys and another for the handover.
         custody: true, max_seqs: 2, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
+        seal_window_log2: 6,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap().manifest;
     let client = VaultClient::new(rpc, &m, None, None).unwrap();
-    let (key, mut seats) = L1EpochPublicKey::deal(0, 2, &[1, 1], &[12; 32]).unwrap();
-    let seal = |seed| seal_l1_epoch_envelope(&key, &client.vault_address, b"order", &[seed; 32]).unwrap();
-    let (fork, final_env) = (seal(1), seal(2));
+    let seed = [12u8; 32];
+    let setup = Setup::new_single_use(seed, 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 0, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 2, 0, 1).unwrap()).collect();
+    let wkeys = L1WindowKeys {
+        seed, epoch: 0, threshold: 3, tickets_log2: 2, slabs_log2: 1, first_slab: 0,
+        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(wkeys.clone()).unwrap();
+    let cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], 0).unwrap()).collect();
+    let ticket = w_epoch.ticket(0, &cols).unwrap();
+    let recipient = [0x22; 32];
+    let kind = vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE;
+    let header = l1_entry_header(&[0; 32], 0, &[1; 32], &recipient, kind, 0);
+    let seal = |s: u8| seal_l1_window_ticket(&ticket, &client.vault_address, &header, b"order", &[s; 32]).unwrap().0;
+    let (fork, final_payload) = (seal(1), seal(2));
     let account = |data: &[u8]| json!({
         "owner": client.program().to_string(), "lamports": 1, "executable": false,
         "data": [BASE64.encode(data), "base64"]
@@ -48,29 +66,33 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
     vault_data[..8].copy_from_slice(vault::VAULT_SEED);
     vault_data[8..40].copy_from_slice(&client.authority);
     vault_data[40..72].copy_from_slice(&m.namespace().unwrap());
-    vault_data[232..264].copy_from_slice(&key.key_hash());
+    vault_data[232..264].copy_from_slice(&w_epoch.key_hash());
     vault_data[312..320].copy_from_slice(&1u64.to_le_bytes());
+    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 6;
     let bank = account(&vault_data);
-    let mut window_data = vault_data;
-    window_data[vault::V3_SEAL_WINDOW_LOG2] = 8;
-    let window_bank = account(&window_data);
-    vault_data[232] ^= 1;
-    let wrong_key = account(&vault_data);
-    let record = |kind, payload: Vec<u8>| {
+    let mut untimed_data = vault_data;
+    untimed_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
+    let untimed_bank = account(&untimed_data);
+    let mut wrong_epoch_data = vault_data;
+    wrong_epoch_data[296..304].copy_from_slice(&1u64.to_le_bytes());
+    let wrong_epoch_bank = account(&wrong_epoch_data);
+    let mut wrong_key_data = vault_data;
+    wrong_key_data[232] ^= 1;
+    let wrong_key_bank = account(&wrong_key_data);
+    let record = |k: u32, payload: Vec<u8>| {
         let hash = vault::inbox_payload_hash_v3(&HostKeccak256, &payload);
         let r = vault::InboxRecordV3 {
-            seq: 0, posted_slot: 1, mint: [0; 32], amount: 0, refund_to: [1; 32], l2_recipient: hash,
-            kind, decimals: 0, payload_hash: hash, chain: [2; 32],
+            seq: 0, posted_slot: 1, mint: [0; 32], amount: 0, refund_to: [1; 32], l2_recipient: recipient,
+            kind: k, decimals: 0, payload_hash: hash, chain: [2; 32],
         };
         account(&[r.header_to_bytes().as_slice(), &payload].concat())
     };
-    let kind = vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE;
-    let provisional = record(kind, fork.to_bytes());
-    let other = record(vault::INBOX_KIND_FORCED_PUBLIC_TX, final_env.to_bytes());
-    let rooted = record(kind, final_env.to_bytes());
-    // Slot 1 is in window 0 of epoch 0. Even a valid legacy envelope behind
-    // the two words must never be stripped and charged to an epoch seat.
-    let prefixed = record(kind, [&[0; 16][..], &final_env.to_bytes()].concat());
+    let provisional = record(kind, fork.clone());
+    let other = record(vault::INBOX_KIND_FORCED_PUBLIC_TX, final_payload.clone());
+    let rooted = record(kind, final_payload.clone());
+    let mut wrong_window = final_payload.clone();
+    wrong_window[..8].copy_from_slice(&1u64.to_le_bytes());
+    let bad_window_rec = record(kind, wrong_window);
     let pda = client.record(vault::INBOX_V3_SEED, 0).to_string();
     let vault = client.vault().to_string();
     let server = std::thread::spawn(move || {
@@ -79,10 +101,10 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
             json!([provisional]),
             json!([bank, null]),
             json!([bank, other]),
-            json!([wrong_key, rooted]),
-            json!([window_bank, prefixed]),
-            json!([window_bank, rooted]),
-            json!([bank, rooted]),
+            json!([untimed_bank, rooted]),
+            json!([wrong_epoch_bank, rooted]),
+            json!([bank, bad_window_rec]),
+            json!([wrong_key_bank, rooted]),
             json!([bank, rooted]),
             json!([bank, rooted]),
         ] {
@@ -94,22 +116,28 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
         }
         seen
     });
-    let seat = &mut seats[0];
-    let hints = seat.remaining_hints();
-    assert_eq!(client.inbox_record(0).unwrap().payload, fork.to_bytes());
-    assert!(client.record_finalized_epoch(0, seat).is_err()); // absent from the rooted bank
-    assert!(client.record_finalized_epoch(0, seat).is_err()); // same bytes, wrong kind
-    assert!(client.record_finalized_epoch(0, seat).is_err()); // wrong finalized key
+    assert_eq!(client.inbox_record(0).unwrap().payload, fork);
+    assert!(client.finalized_window_record(0).is_err()); // absent from rooted bank
+    assert!(client.finalized_window_record(0).is_err()); // wrong kind
+    assert!(client.finalized_window_record(0).unwrap_err().contains("window")); // K=0 refused
+    assert!(client.finalized_window_record(0).unwrap_err().contains("epoch")); // wrong finalized epoch
+    assert!(client.finalized_window_record(0).unwrap_err().contains("window")); // wrong window prefix
+    let desc = EpochKeyDescriptor::from_window_keys(client.vault_address, 6, &wkeys).unwrap();
+    let (v_wrong, _) = client.finalized_window_record(0).unwrap();
+    assert!(desc.verify_against(&client.vault_address, v_wrong.epoch, &v_wrong.epoch_enc_key_hash, v_wrong.seal_window_log2).is_err());
     for _ in 0..2 {
-        assert!(client.record_finalized_epoch(0, seat).unwrap_err().contains("window"));
+        let (v, r) = client.finalized_window_record(0).unwrap();
+        desc.verify_against(&client.vault_address, v.epoch, &v.epoch_enc_key_hash, v.seal_window_log2).unwrap();
+        assert_eq!(r.payload, final_payload);
     }
-    assert_eq!(seat.remaining_hints(), hints);
-    let (_, mut other_seats) = L1EpochPublicKey::deal(0, 2, &[1, 1], &[13; 32]).unwrap();
-    assert!(client.record_finalized_epoch(0, &mut other_seats[0]).is_err());
-    assert_eq!(other_seats[0].remaining_hints(), hints);
-    for _ in 0..2 {
-        assert_eq!(client.record_finalized_epoch(0, seat).unwrap(), final_env);
-        assert_eq!(seat.remaining_hints(), hints - 1);
+    let (slab_id, ticket_j) = l1_window_slab_ticket(0, 2).unwrap();
+    let mut open_ticket = w_epoch.ticket(0, &cols).unwrap();
+    for m in &mut masters[..3] {
+        open_ticket.admit_release(&m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).unwrap();
+    }
+    match open_l1_window_ticket(&open_ticket, &client.vault_address, &header, &final_payload).unwrap() {
+        GgmTicketVerdict::Valid { plaintext, .. } => assert_eq!(plaintext, b"order"),
+        GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
     }
     for (i, q) in server.join().unwrap().into_iter().enumerate() {
         assert_eq!(q["method"], "getMultipleAccounts");
@@ -122,28 +150,43 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
 fn epoch_hints_replay_across_closed_consumed_inbox() {
     use crate::cli::{KeygenOptions, generate_cluster_configs};
     use crate::l1::clean::{ConsumedInboxRecord, EpochKeyDescriptor, FinalizedInboxArchive};
-    use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochPublicKey, seal_l1_epoch_envelope};
+    use panzk_zkvm::solana_squared::slot_encrypt::{
+        GgmTicketMaster, GgmTicketVerdict, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup,
+        l1_entry_header, l1_window_slab_ticket, open_l1_window_ticket, seal_l1_window_ticket,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let rpc = Arc::new(HttpRpc::new(format!("http://{}", listener.local_addr().unwrap())));
     let dir = tempfile::tempdir().unwrap();
     let m = generate_cluster_configs(&KeygenOptions {
         custody: true, max_seqs: 2, max_rounds: 1, ticket_bits: 0, tickets: 0, pool: false,
+        seal_window_log2: 6,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         ..KeygenOptions::new(dir.path().join("net"))
     }).unwrap().manifest;
     let base_client = VaultClient::new(rpc.clone(), &m, None, None).unwrap();
-    let (key, mut seats) = L1EpochPublicKey::deal(0, 2, &[1, 1], &[12; 32]).unwrap();
-    let final_env = seal_l1_epoch_envelope(&key, &base_client.vault_address, b"closed-order", &[7; 32]).unwrap();
-    let payload = final_env.to_bytes();
+    let seed = [12u8; 32];
+    let setup = Setup::new_single_use(seed, 4).unwrap();
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 0, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 2, 0, 1).unwrap()).collect();
+    let wkeys = L1WindowKeys {
+        seed, epoch: 0, threshold: 3, tickets_log2: 2, slabs_log2: 1, first_slab: 0,
+        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(wkeys.clone()).unwrap();
+    let cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], 0).unwrap()).collect();
+    let ticket = w_epoch.ticket(0, &cols).unwrap();
+    let recipient = [0x33; 32];
+    let header = l1_entry_header(&[0; 32], 0, &[1; 32], &recipient, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    let (payload, _) = seal_l1_window_ticket(&ticket, &base_client.vault_address, &header, b"closed-order", &[7; 32]).unwrap();
     let payload_hash = vault::inbox_payload_hash_v3(&HostKeccak256, &payload);
     let chain0 = vault::inbox_chain_link_v3(
-        &HostKeccak256, &[0; 32], 0, 1, &[0; 32], 0, &[1; 32], &payload_hash,
+        &HostKeccak256, &[0; 32], 0, 1, &[0; 32], 0, &[1; 32], &recipient,
         vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0, &payload_hash,
     );
     let rec0 = ConsumedInboxRecord {
-        seq: 0, posted_slot: 1, mint: [0; 32], amount: 0, refund: [1; 32], recipient: payload_hash,
-        kind: vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, decimals: 0, chain: chain0, payload,
+        seq: 0, posted_slot: 1, mint: [0; 32], amount: 0, refund: [1; 32], recipient,
+        kind: vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, decimals: 0, chain: chain0, payload: payload.clone(),
     };
     // Build a real finalized OP_ENQUEUE transaction for seq 0 so stale-fork eviction can recover from finalized history.
     let payer = Keypair::new_from_array([0x55; 32]);
@@ -155,7 +198,7 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
         program_id: base_client.program(),
         accounts: enqueue_accounts,
         data: vault::encode_enqueue_v3(
-            &[0; 32], 0, &[1; 32], &payload_hash, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0, &rec0.payload,
+            &[0; 32], 0, &[1; 32], &recipient, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0, &rec0.payload,
         ),
     };
     let enqueue_tx = signed_tx(&[enqueue_ix], &[&payer], 200_000, Hash::new_from_array([9; 32])).unwrap();
@@ -166,10 +209,11 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
     vault_data[..8].copy_from_slice(vault::VAULT_SEED);
     vault_data[8..40].copy_from_slice(&base_client.authority);
     vault_data[40..72].copy_from_slice(&m.namespace().unwrap());
-    vault_data[232..264].copy_from_slice(&key.key_hash());
+    vault_data[232..264].copy_from_slice(&w_epoch.key_hash());
     vault_data[312..320].copy_from_slice(&1u64.to_le_bytes()); // inbox_seq = 1
     vault_data[320..352].copy_from_slice(&chain0);              // inbox_chain = chain0
     vault_data[352..360].copy_from_slice(&1u64.to_le_bytes()); // consumed_seq = 1 (PDA 0 closed!)
+    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 6;
     let bank = json!({
         "owner": base_client.program().to_string(), "lamports": 1, "executable": false,
         "data": [BASE64.encode(vault_data), "base64"]
@@ -217,10 +261,10 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
         }
     });
     let good_arch = Arc::new(FinalizedInboxArchive::default());
-    good_arch.record_descriptor(EpochKeyDescriptor::from_epoch_key(base_client.vault_address, &key)).unwrap();
+    good_arch.record_descriptor(EpochKeyDescriptor::from_window_keys(base_client.vault_address, 6, &wkeys).unwrap()).unwrap();
     good_arch.record_inbox(rec0.clone()).unwrap();
     let cold_good = VaultClient::new(rpc.clone(), &m, None, None).unwrap().with_inbox_archive(good_arch.clone());
-    assert_eq!(cold_good.record_finalized_epoch(0, &mut seats[0]).unwrap(), final_env);
+    assert_eq!(cold_good.finalized_window_record(0).unwrap().1.payload, payload);
     // Once finalized-verified, an unauthenticated poisoned hint cannot overwrite seq 0.
     let mut poisoned = rec0.clone();
     poisoned.payload[0] ^= 0xff;
@@ -231,7 +275,7 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
     let bad_arch = Arc::new(FinalizedInboxArchive::default());
     bad_arch.record_inbox(poisoned.clone()).unwrap();
     let cold_bad = VaultClient::new(rpc.clone(), &m, None, None).unwrap().with_inbox_archive(bad_arch);
-    assert!(cold_bad.record_finalized_epoch(0, &mut seats[1]).is_err());
+    assert!(cold_bad.finalized_window_record(0).is_err());
 
     // Stale-fork / poisoned archive WITH finalized L1 history: evicts bad hint and recovers finalized Fork B!
     serve_history.store(true, Ordering::SeqCst);
@@ -240,9 +284,19 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
     fork_a.chain = [0; 32];
     fork_arch.record_inbox(fork_a).unwrap();
     let cold_fork = VaultClient::new(rpc, &m, None, None).unwrap().with_inbox_archive(fork_arch.clone());
-    assert_eq!(cold_fork.record_finalized_epoch(0, &mut seats[1]).unwrap(), final_env);
+    let recovered = cold_fork.finalized_window_record(0).unwrap().1.payload;
+    assert_eq!(recovered, payload);
     assert!(fork_arch.is_inbox_verified(0));
     assert_eq!(fork_arch.inbox(0).unwrap().payload, rec0.payload);
+    let (slab_id, ticket_j) = l1_window_slab_ticket(0, 2).unwrap();
+    let mut open_ticket = w_epoch.ticket(0, &cols).unwrap();
+    for m in &mut masters[..3] {
+        open_ticket.admit_release(&m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).unwrap();
+    }
+    match open_l1_window_ticket(&open_ticket, &base_client.vault_address, &header, &recovered).unwrap() {
+        GgmTicketVerdict::Valid { plaintext, .. } => assert_eq!(plaintext, b"closed-order"),
+        GgmTicketVerdict::Void => panic!("expected valid recovered window ticket opening"),
+    }
     let _ = stop_tx.send(());
     server.join().unwrap();
 }

@@ -51,7 +51,7 @@ export type Network = {
   tickets: string | null;
   /** Compact `pqtr-c1` Lattice TIBE master public key (`SSQTIBE1`, 0 `.reg` files, 0 `GetSlotColumns` / ticket round-trips). */
   tibeMasterPk?: TibeMasterPk;
-  /** Full SSQEKEY1 public key, available even if the node is offline. Its digest must match the vault at submission. */
+  /** Full SSQWKEY1 window-ticket public key (`L1WindowKeys`), available even if the node is offline. Its digest must match the vault at submission. */
   l1EpochKey?: string;
   /** Whether L1 settles batches by checking proofs (as opposed to committee signatures). */
   proved?: boolean;
@@ -115,8 +115,8 @@ export function readNetwork(v: unknown): Network {
     }
   }
   const l1EpochKey = n.l1EpochKey;
-  if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length > 43136 ||
-      !/^535351454b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 epoch key.");
+  if (l1EpochKey != null && (typeof l1EpochKey !== "string" || l1EpochKey.length < 404 || l1EpochKey.length > 131220 ||
+      !/^535351574b455931(?:[0-9a-f]{2})+$/.test(l1EpochKey))) throw new Error("Invalid L1 window epoch key.");
   let proved: boolean | undefined;
   const checkBool = (k: string, val: unknown) => {
     if (typeof val !== "boolean") throw new Error(k + " is not true or false.");

@@ -710,7 +710,6 @@ SOLANA_SQUARED_LAST_PROOF_SO=${LAST_PROOF_SO}
 SOLANA_SQUARED_ESCAPE_SO=${ESCAPE_SO}
 SOLANA_SQUARED_BATCH_CIRCUIT=${batch}
 SOLANA_SQUARED_ESCAPE_CIRCUIT=${escape}
-SOLANA_SQUARED_EPOCH_KEY_HASH=${SOLANA_SQUARED_EPOCH_KEY_HASH:-}
 DSIG_VULKAN_CACHE_DIR=${VK_CACHE_DIR}
 VK_DRIVER_FILES=${VK_DRIVER_FILES_VAL}
 RAYON_NUM_THREADS=${RAYON_THREADS}
@@ -862,7 +861,7 @@ cmd_network() {
     [[ ! -e "$NET_DIR" ]] || die "refusing to overwrite existing network $NET_DIR"
     [[ -d "$L1_DIR" && -d "$L1_DIR/../verifier" && -s "$L1_DIR/../solana_squared_root.semstate" ]] || die "missing rooms, verifier or root beside $L1_DIR"
     local pin
-    for pin in SOLANA_SQUARED_BATCH_CIRCUIT SOLANA_SQUARED_ESCAPE_CIRCUIT SOLANA_SQUARED_EPOCH_KEY_HASH; do
+    for pin in SOLANA_SQUARED_BATCH_CIRCUIT SOLANA_SQUARED_ESCAPE_CIRCUIT; do
       [[ "$VAULT_KIND" == custody ]] || break
       if [[ "$pin" == SOLANA_SQUARED_ESCAPE_CIRCUIT ]] && own_way_out; then continue; fi
       [[ "${!pin:-}" =~ ^[[:xdigit:]]{64}$ && ! "${!pin}" =~ ^0+$ ]] || die "set $pin to the nonzero 32-byte digest in hex"
@@ -993,7 +992,7 @@ assert len(m["producers"]["list"]) == len(sys.argv[4].split(",")), "producer cou
 if sys.argv[5] == "checks":
     assert m.get("custody") is None, "a vault that checks proofs itself has no custody programs: this program made the other kind"
     assert any(bytes.fromhex(m["genesis_pool"]["exit_verifier_hex"])), "exit verifier missing"
-for name in ("stake", "decider", "batch_circuit", "escape_circuit", "epoch_key_hash") if sys.argv[5] == "custody" else ():
+for name in ("stake", "decider", "batch_circuit", "escape_circuit") if sys.argv[5] == "custody" else ():
     key = bytes(m["custody"][name])
     assert len(key) == 32 and any(key), f"missing custody.{name}"
 assert "relays" in m and m["relays"] is not None, "relays missing (2 HORNET relays required)"

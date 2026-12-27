@@ -62,8 +62,6 @@ pub mod dirfree;
 mod field;
 #[path = "slot_encrypt/ggm_envelope.rs"]
 pub mod ggm_envelope;
-#[path = "slot_encrypt/l1_epoch_envelope.rs"]
-pub mod l1_epoch_envelope;
 #[path = "slot_encrypt/l1_window_ticket.rs"]
 pub mod l1_window_ticket;
 #[path = "slot_encrypt/index.rs"]
@@ -114,10 +112,6 @@ pub use l1_window_ticket::{
     L1_WINDOW_SLAB_FLAG, L1_WINDOW_SLAB_LOG2, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, L1WindowSend, L1WindowTicket, SOLANA_MAX_PROCESSING_AGE, l1_entry_header, l1_window_aad,
     l1_window_blockhash_age, l1_window_key_hash, l1_window_of_slot, l1_window_payload_overhead, l1_window_send, l1_window_slab_ticket, l1_window_slots_left, open_l1_window_ticket,
     seal_l1_window_ticket, verify_l1_window_column,
-};
-pub use l1_epoch_envelope::{
-    L1EnvelopeError, L1EpochEnvelope, L1EpochHints, L1EpochPublicKey, L1EpochSeatShare, L1InboxDecryptionShare,
-    combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope,
 };
 pub use ticket_lease::{LeasedBy, Owned, Signed, TicketLease, TicketName, opens, quorum_of, suffice};
 use ring::{D, Poly, Ring};

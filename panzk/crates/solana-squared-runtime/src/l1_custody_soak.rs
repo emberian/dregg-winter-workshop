@@ -18,7 +18,11 @@ use panzk_zkvm::solana_squared::{
     frozen_escape::{self as frozen, EscapeItem, Pins},
     shielded_amm::{Opening, Shielded},
     shielded_note::{Owned, ShieldedKey, WayOut, note_asset, owner_of},
-    slot_encrypt::{L1EpochPublicKey, combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry, seal_l1_epoch_envelope},
+    slot_encrypt::{
+        GgmTicketMaster, GgmTicketVerdict, L1_WINDOW_LOG2_DEFAULT, L1WindowEpoch, L1WindowKeys,
+        L1WindowSeatTree, Setup, l1_entry_header, l1_window_of_slot, l1_window_slab_ticket,
+        open_l1_window_ticket, seal_l1_window_ticket,
+    },
     step::{self, Batch, Ledger, short},
 };
 use std::path::Path;
@@ -184,22 +188,49 @@ fn take(l: &InMemoryLiteSvmL1, f: &Frozen, pins: &Pins, item: EscapeItem, salt: 
     refunded(l, run, payer.pubkey(), || send(vec![signer(payer), rw(run), rw(payer.pubkey())], vec![frozen::CLOSE]));
 }
 
-fn envelope(l: &InMemoryLiteSvmL1, pk: &L1EpochPublicKey, seats: &mut [L1EpochSeatShare], msg: &[u8], nonce: u8) -> Vec<u8> {
+fn window_epoch_deal(epoch: u64, n: usize, threshold: u32, seed: [u8; 32], first_slab: u32) -> (L1WindowEpoch, Vec<GgmTicketMaster>, Vec<L1WindowSeatTree>) {
+    let setup = Setup::new_single_use(seed, n).unwrap();
+    let masters: Vec<_> = (0..n).map(|i| GgmTicketMaster::from_seed(i, epoch, [seed[0].wrapping_add(i as u8); 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 4, first_slab, 1).unwrap()).collect();
+    let keys = L1WindowKeys {
+        seed, epoch, threshold, tickets_log2: 4, slabs_log2: 1, first_slab,
+        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    (L1WindowEpoch::new(keys).unwrap(), masters, trees)
+}
+
+fn envelope(
+    l: &InMemoryLiteSvmL1,
+    w_epoch: &L1WindowEpoch,
+    masters: &mut [GgmTicketMaster],
+    trees: &[L1WindowSeatTree],
+    msg: &[u8],
+    nonce: u8,
+) -> (Vec<u8>, Vec<u8>) {
     let vault = &l.vault_address;
-    let seq = l.head().unwrap().total;
-    let e = seal_l1_epoch_envelope(pk, vault, msg, &[nonce; 32]).unwrap();
-    l.seal_envelope(0, &e.envelope_hash(), &e.to_bytes(), None).unwrap();
-    let shares: Vec<_> = seats.iter_mut().map(|s| {
-        let hints = s.remaining_hints();
-        let final_entry = l.record_finalized_epoch(seq, s).unwrap();
-        assert_eq!(final_entry, e);
-        assert_eq!(l.record_finalized_epoch(seq, s).unwrap(), e);
-        assert_eq!(s.remaining_hints() + 1, hints);
-        partial_decrypt_l1_inbox_entry(s, vault, seq, &final_entry).unwrap()
-    }).collect();
-    let opened = combine_l1_inbox_opening(pk, vault, seq, &e, &shares).unwrap();
+    let h = l.head().unwrap();
+    let seq = h.total;
+    let window = l1_window_of_slot(h.slot, h.seal_window_log2);
+    let cols: Vec<_> = (0..trees.len()).map(|i| trees[i].column(w_epoch.setup(), &masters[i], window).unwrap()).collect();
+    let seal_ticket = w_epoch.ticket(window, &cols).unwrap();
+    let payer = l.payer().unwrap().pubkey().to_bytes();
+    let header = l1_entry_header(&[0; 32], 0, &payer, &payer, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    let (payload, _) = seal_l1_window_ticket(&seal_ticket, vault, &header, msg, &[nonce; 32]).unwrap();
+    l.seal_envelope(0, &payer, &payload, None).unwrap();
+    let (_, final_rec) = l.finalized_window_record(seq).unwrap();
+    assert_eq!(final_rec.payload, payload);
+    assert_eq!(l.finalized_window_record(seq).unwrap().1.payload, payload);
+    let (slab_id, ticket_j) = l1_window_slab_ticket(window, w_epoch.keys().tickets_log2).unwrap();
+    let mut open_ticket = w_epoch.ticket(window, &cols).unwrap();
+    for m in masters.iter_mut().take(w_epoch.keys().threshold as usize) {
+        open_ticket.admit_release(&m.release_and_puncture(w_epoch.setup(), slab_id, ticket_j).unwrap().into_release()).unwrap();
+    }
+    let opened = match open_l1_window_ticket(&open_ticket, vault, &header, &final_rec.payload).unwrap() {
+        GgmTicketVerdict::Valid { plaintext, .. } => plaintext,
+        GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
+    };
     assert_eq!(opened, msg);
-    opened.to_vec()
+    (opened, payload)
 }
 
 fn open_crossing(l: &InMemoryLiteSvmL1, program: Address, keys: &Path) {
@@ -219,6 +250,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let dir = tempfile::tempdir().unwrap();
     let made = generate_cluster_configs(&KeygenOptions {
         drawn: Some([0x37; 32]), pool: false, custody: true, producers: vec![7, 6, 5, 4, 3], seats: 25,
+        seal_window_log2: L1_WINDOW_LOG2_DEFAULT,
         execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
         max_rounds: 1, max_seqs: 2, ticket_bits: 0, tickets: 0, relays: Some(0),
         ..KeygenOptions::new(dir.path().join("net"))
@@ -232,10 +264,12 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let files: Vec<_> = made.committee.iter().map(|c| RoleConfig::load(c).unwrap().step_key_file.unwrap()).collect();
     let seats = || files.iter().take(4).map(|f| SeatKeys::open(f, &inst).unwrap()).collect::<Vec<_>>();
     let next = Quorum::by_stake(seats().iter_mut().map(|s| s.vk(1)).collect(), &[7, 6, 5, 4]).unwrap();
-    let (pk, mut old) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
-    let (new_pk, mut new) = L1EpochPublicKey::deal(1, 15, &[7, 6, 5, 4], &[0xa2; 32]).unwrap();
-    let rotation = Rotation { committee: next.root(), epoch_key_hash: new_pk.key_hash() };
-    assert_eq!(rotation.commitment(), HostKeccak256.keccak256_slices(&[b"SSQROT01", &next.root(), &new_pk.key_hash()]));
+    let clock0: solana_clock::Clock = litesvm::LiteSVM::new().get_sysvar();
+    let first_slab = (l1_window_of_slot(clock0.slot, L1_WINDOW_LOG2_DEFAULT) >> 4) as u32;
+    let (w_epoch, mut old_masters, old_trees) = window_epoch_deal(0, 5, 4, [0xa1; 32], first_slab);
+    let (new_epoch, _new_masters, _new_trees) = window_epoch_deal(1, 4, 3, [0xa2; 32], first_slab);
+    let rotation = Rotation { committee: next.root(), epoch_key_hash: new_epoch.key_hash() };
+    assert_eq!(rotation.commitment(), HostKeccak256.keccak256_slices(&[b"SSQROT01", &next.root(), &new_epoch.key_hash()]));
     let mut circuit = handover_circuit(rotation.commitment());
     // Shift the schedule to inbox cursors 3,4,5. Only the middle batch rotates.
     let [a, b, c] = [3, 4, 5].map(|i| Ext3([i, 0, 0]));
@@ -251,7 +285,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     p.batch_circuit = circuit.key_id(|b| Sha256::digest(b).into());
     p.escape_verifier = Some(ESCAPE);
     p.escape_circuit = pins.circuit_id();
-    p.epoch_key_hash = pk.key_hash();
+    p.epoch_key_hash = w_epoch.key_hash();
     let m = &manifest;
     let vault = m.vault_address().unwrap();
     let mint = m.dregg_mint().unwrap();
@@ -259,8 +293,8 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let boot = || bootstrap_l1_with_verifier(m, vault_program::LEAN, keys, Some(&verifier)).unwrap();
     let l = boot();
     let initialized = l.head().unwrap();
-    // This lifecycle sends unprefixed L1EpochEnvelope bytes and refunds full record rent.
-    assert_eq!((initialized.forced_fee, initialized.seal_window_log2), (0, 0));
+    // This lifecycle sends timed clock-window ticket payloads and refunds full record rent.
+    assert_eq!((initialized.forced_fee, initialized.seal_window_log2), (0, L1_WINDOW_LOG2_DEFAULT));
     assert_eq!((initialized.lag, initialized.force, initialized.wind), (5, 20, 120));
     let rent = l.balance(&vault).unwrap();
     let trader = |bank: &InMemoryLiteSvmL1| {
@@ -305,14 +339,17 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let fork = boot();
     fund(&trader(&fork));
     assert_eq!(fork.head().unwrap().tip, l.head().unwrap().tip);
-    let lost = seal_l1_epoch_envelope(&pk, &vault, b"obsolete", &[0x27; 32]).unwrap();
-    fork.seal_envelope(0, &lost.envelope_hash(), &lost.to_bytes(), None).unwrap();
-    assert_eq!(fork.inbox_record(2).unwrap().payload, lost.to_bytes());
-    let hints = old[0].remaining_hints();
-    assert!(l.record_finalized_epoch(2, &mut old[0]).is_err());
-    assert_eq!(old[0].remaining_hints(), hints);
+    let fork_w = l1_window_of_slot(fork.head().unwrap().slot, L1_WINDOW_LOG2_DEFAULT);
+    let fork_cols: Vec<_> = (0..old_trees.len()).map(|i| old_trees[i].column(w_epoch.setup(), &old_masters[i], fork_w).unwrap()).collect();
+    let fork_ticket = w_epoch.ticket(fork_w, &fork_cols).unwrap();
+    let fork_payer = fork.payer().unwrap().pubkey().to_bytes();
+    let fork_hdr = l1_entry_header(&[0; 32], 0, &fork_payer, &fork_payer, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    let (lost_payload, _) = seal_l1_window_ticket(&fork_ticket, &vault, &fork_hdr, b"obsolete", &[0x27; 32]).unwrap();
+    fork.seal_envelope(0, &fork_payer, &lost_payload, None).unwrap();
+    assert_eq!(fork.inbox_record(2).unwrap().payload, lost_payload);
+    assert!(l.finalized_window_record(2).is_err());
     let orders = [2_000_000u64, 2_000].map(u64::to_le_bytes).concat();
-    let opened = envelope(&l, &pk, &mut old, &orders, 0x28);
+    let (opened, expected_payload) = envelope(&l, &w_epoch, &mut old_masters, &old_trees, &orders, 0x28);
     assert_ne!(l.head().unwrap().tip, fork.head().unwrap().tip);
     drop(fork);
     let pool = Pool { lamports: 20_000_000, tokens: 20_000, fees: 0, withheld: 0 };
@@ -398,20 +435,16 @@ fn exchange_conviction_handover_halt_and_wind_out() {
     let payment = ExitLeaf { amount: out.paid[1], recipient: who, decimals: 0, mint: [0; 32], call_hash: [0; 32] };
     let goods = ExitLeaf { amount: out.paid[0], mint, decimals: u64::from(l.token(&mint).unwrap().decimals), ..payment };
     let exits = [payment, goods];
-    // Independent restart control (exact replay-control.diff). Same deterministic test seat and same epoch.
-    let (replayed_key, mut restart) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
-    assert_eq!(replayed_key.key_hash(), pk.key_hash());
-    let expected = l.record_finalized_epoch(2, &mut restart[0]).unwrap();
+    // Independent restart control (exact replay-control.diff). Same deterministic test epoch.
+    assert_eq!(l.finalized_window_record(2).unwrap().1.payload, expected_payload);
     let after = settle(3, bytes(&out.after.commitment()), &exits, None);
-    assert_eq!((after.epoch, after.epoch_key_hash), (0, pk.key_hash()));
+    assert_eq!((after.epoch, after.epoch_key_hash), (0, w_epoch.key_hash()));
     assert!(l.account(&l.record(INBOX, 2)).unwrap().is_none());
-    let (_, mut fresh) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
     eprintln!("REPLAY epoch=0 seq=2 present before close, absent after, trying fresh seat");
-    assert_eq!(l.record_finalized_epoch(2, &mut fresh[0]).expect("replay across close_consumed"), expected);
+    assert_eq!(l.finalized_window_record(2).expect("replay across close_consumed").1.payload, expected_payload);
     // Cold-restart VaultClient (brand new client, empty RAM, sharing only L1 RPC) also replays across close_consumed!
     let cold = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap();
-    let (_, mut cold_seat) = L1EpochPublicKey::deal(0, 17, &[7, 6, 5, 4, 3], &[0xa1; 32]).unwrap();
-    assert_eq!(cold.record_finalized_epoch(2, &mut cold_seat[0]).expect("cold restart replay across close_consumed"), expected);
+    assert_eq!(cold.finalized_window_record(2).expect("cold restart replay across close_consumed").1.payload, expected_payload);
     let had = l.balance(&who).unwrap();
     l.claim_exit(0, &exits, 0, None).unwrap();
     l.claim_exit(0, &exits, 1, Some(source)).unwrap();
@@ -437,7 +470,7 @@ fn exchange_conviction_handover_halt_and_wind_out() {
         ExitLeaf { recipient: caller.to_bytes(), call_hash: bytes(&vault::call_digest(&from, &call)), amount, ..payment },
     ];
     let handed = settle(4, rotation.commitment(), &exits, Some(rotation));
-    assert_eq!((handed.epoch, handed.committee, handed.epoch_key_hash), (1, next.root(), new_pk.key_hash()));
+    assert_eq!((handed.epoch, handed.committee, handed.epoch_key_hash), (1, next.root(), new_epoch.key_hash()));
     let had = l.balance(&who).unwrap();
     l.claim_exit(1, &exits, 0, Some(source)).unwrap();
     l.invoke_exit(1, &exits, 1, &from, &call, [0; 32], vec![rw(caller), rw(who.into())]).unwrap();

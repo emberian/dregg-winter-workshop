@@ -75,60 +75,118 @@ fn legacy(b: &[u8]) -> (Vec<Hash>, &[u8]) {
 #[test]
 fn seal_once_then_sign_the_v1_prefix_at_the_actual_position() {
     let (address, mut a) = vault();
-    let (pk, mut seats) = L1EpochPublicKey::deal(7, 2, &[1, 1, 1], &[29;32]).unwrap();
-    a.epoch_enc_key_hash = pk.key_hash();
-    let mut key = b"SSQEKEY1".to_vec();
-    for x in [7u64, 2, 3, 1, 1, 1] { key.extend(x.to_le_bytes()); }
-    key.extend(pk.matrix_seed);
-    for c in pk.pk_poly.iter().flatten() { key.extend(c.to_le_bytes()); }
-    let seal = |a: &v::VaultV3, n| ask(json!({"sealL1":{"pins":pins(), "key":hex(&key), "random":hex(&[37;32]), "plaintext":hex(&vec![42;n])}}), &a.to_bytes());
-    assert!(seal(&a,569).is_err());
-    assert!(seal(&v::VaultV3 { seal_window_log2: 8, ..a }, 568).is_err());
-    let sealed = seal(&a,568).unwrap();
-    a.inbox_seq += 1;
-    assert_eq!(seal(&a,568).unwrap(),sealed);
-    let payload = bytes(&sealed);
-    assert_eq!(payload.len(), 1992 + 568);
-    let env = L1EpochEnvelope::from_bytes(&payload).unwrap();
-    let shares: Vec<_> = seats.iter_mut().map(|s| {
-        s.record_finalized(&address, a.inbox_seq, &env.envelope_hash()).unwrap();
-        partial_decrypt_l1_inbox_entry(s, &address, a.inbox_seq, &env).unwrap()
-    }).collect();
-    assert_eq!(combine_l1_inbox_opening(&pk,&address,a.inbox_seq,&env,&shares).unwrap(), vec![42;568]);
+    a.seal_window_log2 = 6;
+    let seed = [29u8; 32];
+    let setup = Setup::new_single_use(seed, 4).unwrap();
+    let tickets_log2 = 2u8;
+    let slabs_log2 = 1u8;
+    let first_slab = 25u32;
+    let window = u64::from(first_slab) << tickets_log2; // 100
+    let slot = (window << a.seal_window_log2) + 7;
+    let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 7, [i as u8 + 11; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, tickets_log2, first_slab, slabs_log2).unwrap()).collect();
+    let wkeys = L1WindowKeys {
+        seed,
+        epoch: 7,
+        threshold: 3,
+        tickets_log2,
+        slabs_log2,
+        first_slab,
+        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(wkeys.clone()).unwrap();
+    a.epoch_enc_key_hash = w_epoch.key_hash();
+    let mut key = b"SSQWKEY1".to_vec();
+    key.extend(wkeys.epoch.to_le_bytes());
+    key.extend(u64::from(wkeys.threshold).to_le_bytes());
+    key.extend((wkeys.roots.len() as u64).to_le_bytes());
+    key.extend([wkeys.tickets_log2, wkeys.slabs_log2]);
+    key.extend(u64::from(wkeys.first_slab).to_le_bytes());
+    key.extend(wkeys.seed);
+    for root in &wkeys.roots { key.extend(root); }
 
-    open(&mut [5;32]);
-    let me: Hash = bytes(&ask(json!("account"),&[]).unwrap()["publicKey"]).try_into().unwrap();
-    let force = json!({"force":{"envelope":sealed}});
-    // Who forces an entry sees its fee; and a vault that asks for the window is sent no envelope that names none.
-    let review_of = |a: &v::VaultV3| ask(json!({"review":{"pins":pins(),"request":{"custody":request(a,force.clone())}}}),&[]);
+    let raw_cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], window).unwrap()).collect();
+    let cols_json: Vec<Value> = raw_cols.iter().map(|c| {
+        json!({"member": c.member, "key": hex(&c.u_bytes), "path": hex(&c.path.concat())})
+    }).collect();
+
+    open(&mut [5; 32]);
+    let me: Hash = bytes(&ask(json!("account"), &[]).unwrap()["publicKey"]).try_into().unwrap();
+    let seal = |a: &v::VaultV3, slot_val: u64, n: usize| ask(
+        json!({
+            "sealL1": {
+                "pins": pins(),
+                "key": hex(&key),
+                "slot": slot_val.to_string(),
+                "columns": cols_json,
+                "random": hex(&[37; 32]),
+                "plaintext": hex(&vec![42; n])
+            }
+        }),
+        &a.to_bytes(),
+    );
+    let overhead = l1_window_payload_overhead(4, 3);
+    assert_eq!(overhead, 1920);
+    let max_plain = v::MAX_INBOX_V3_PAYLOAD - overhead;
+    assert_eq!(max_plain, 1664);
+    assert!(seal(&a, slot, max_plain + 1).is_err());
+    assert!(seal(&v::VaultV3 { seal_window_log2: 0, ..a }, slot, max_plain).is_err());
+    let sealed = seal(&a, slot, max_plain).unwrap();
+    a.inbox_seq += 1;
+    assert_eq!(seal(&a, slot, max_plain).unwrap(), sealed);
+    let payload = bytes(&sealed);
+    assert_eq!(payload.len(), v::MAX_INBOX_V3_PAYLOAD);
+    assert_eq!(&payload[..8], &window.to_le_bytes());
+    assert_eq!(&payload[8..16], &7u64.to_le_bytes());
+
+    let (slab_id, ticket_j) = l1_window_slab_ticket(window, tickets_log2).unwrap();
+    let mut ticket = w_epoch.ticket(window, &raw_cols).unwrap();
+    for m in &mut masters[..3] {
+        ticket.admit_release(&m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).unwrap();
+    }
+    let header = l1_entry_header(&ZERO, 0, &me, &me, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    match open_l1_window_ticket(&ticket, &address, &header, &payload).unwrap() {
+        GgmTicketVerdict::Valid { plaintext, .. } => assert_eq!(plaintext, vec![42; max_plain]),
+        GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
+    }
+    let wrong_header = l1_entry_header(&ZERO, 0, &PAYER, &me, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    assert_eq!(open_l1_window_ticket(&ticket, &address, &wrong_header, &payload).unwrap(), GgmTicketVerdict::Void);
+
+    let force = json!({"force": {"envelope": sealed, "slot": slot.to_string()}});
+    // Who forces an entry sees its fee and window; untimed K=0 vaults and wrong-window slots are refused.
+    let review_of = |a: &v::VaultV3, op: Value| ask(json!({"review": {"pins": pins(), "request": {"custody": request(a, op)}}}), &[]);
     let paid = v::VaultV3 { forced_fee: 700_000, ..a };
-    assert!(review_of(&paid).unwrap().to_string().contains("Forced entry fee"));
-    assert!(!review_of(&a).unwrap().to_string().contains("Forced entry fee"));
-    assert!(review_of(&v::VaultV3 { seal_window_log2: 6, ..a }).unwrap()["refused"].as_str().unwrap().contains("window"));
-    let r = json!({"custody":request(&a,force.clone())});
-    let review = ask(json!({"review":{"pins":pins(),"request":r}}),&[]).unwrap();
-    assert_eq!(review["blockhash"],hex(&[77;32]));
-    let auth = |r: &Value| ask(json!({"authorize":{"pins":pins(),"request":r,"shown":review["shown"],"random":hex(&[6;32])}}),&[]);
+    assert!(review_of(&paid, force.clone()).unwrap().to_string().contains("Forced entry fee"));
+    assert!(!review_of(&a, force.clone()).unwrap().to_string().contains("Forced entry fee"));
+    assert!(review_of(&v::VaultV3 { seal_window_log2: 0, ..a }, force.clone()).unwrap()["refused"].as_str().unwrap().contains("window"));
+    let wrong_slot_force = json!({"force": {"envelope": sealed, "slot": (slot + (1u64 << a.seal_window_log2)).to_string()}});
+    assert!(review_of(&a, wrong_slot_force).unwrap()["refused"].as_str().unwrap().contains("window"));
+    let r = json!({"custody": request(&a, force.clone())});
+    let review = ask(json!({"review": {"pins": pins(), "request": r}}), &[]).unwrap();
+    assert_eq!(review["blockhash"], hex(&[77; 32]));
+    let auth = |r: &Value| ask(json!({"authorize": {"pins": pins(), "request": r, "shown": review["shown"], "random": hex(&[6; 32])}}), &[]);
     let signed = bytes(&auth(&r).unwrap()["signedTransaction"]);
-    let (m, sig) = signed.split_at(signed.len()-64);
+    let (m, sig) = signed.split_at(signed.len() - 64);
     assert!((1233..=4096).contains(&signed.len()));
-    VerifyingKey::from_bytes(&me).unwrap().verify_strict(m,&Signature::from_slice(sig).unwrap()).unwrap();
-    assert_eq!(&m[..8], &[129,1,0,2,12,0,0,0]);
-    assert_eq!(&m[8..40], &[77;32]);
-    assert_eq!(&m[40..42], &[1,5]);
+    VerifyingKey::from_bytes(&me).unwrap().verify_strict(m, &Signature::from_slice(sig).unwrap()).unwrap();
+    assert_eq!(&m[..8], &[129, 1, 0, 2, 12, 0, 0, 0]);
+    assert_eq!(&m[8..40], &[77; 32]);
+    assert_eq!(&m[40..42], &[1, 5]);
     let inbox = pda(&[b"SSQINBOX", &address, &a.inbox_seq.to_le_bytes()]).0;
     assert_eq!(&m[42..202], &[me, address, inbox, ZERO, PROGRAM].concat());
-    assert_eq!(&m[202..210], &[1_400_000u32.to_le_bytes(), (64u32<<20).to_le_bytes()].concat());
-    assert_eq!(&m[210..218], &[4,4,113,10,0,1,2,3]);
-    assert_eq!(&m[218..], v::encode_enqueue_v3(&ZERO,0,&me,&me,3,0,&payload));
+    assert_eq!(&m[202..210], &[1_400_000u32.to_le_bytes(), (64u32 << 20).to_le_bytes()].concat());
+    let ix_len = (113 + payload.len()) as u16;
+    assert_eq!(&m[210..218], &[4, 4, ix_len.to_le_bytes()[0], ix_len.to_le_bytes()[1], 0, 1, 2, 3]);
+    assert_eq!(&m[218..], v::encode_enqueue_v3(&ZERO, 0, &me, &me, 3, 0, &payload));
     let mut changed = r.clone();
-    changed["custody"]["blockhash"] = json!(hex(&[78;32]));
+    changed["custody"]["blockhash"] = json!(hex(&[78; 32]));
     assert!(auth(&changed).is_err());
     a.epoch_enc_key_hash[0] ^= 1;
-    assert!(seal(&a,32).is_err());
-    assert!(tx(&a,r["custody"]["operation"].clone()).is_err());
+    assert!(seal(&a, slot, 32).is_err());
+    a.epoch += 1;
+    assert!(tx(&a, r["custody"]["operation"].clone()).is_err());
     a.bump ^= 1;
-    assert!(ask(json!({"vaultV3":{"pins":pins()}}), &a.to_bytes()).is_err());
+    assert!(ask(json!({"vaultV3": {"pins": pins()}}), &a.to_bytes()).is_err());
 }
 
 #[test]

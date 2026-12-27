@@ -110,20 +110,24 @@ in lower-case hex, amounts and sequence numbers are bigint.
   Both operations freeze the vault if still live.
 
 For automatic fallback, include `l1EpochKey` in the network settings before the sequencer
-goes offline. This is the hex of the full `SSQEKEY1` preimage used by `L1EpochPublicKey::key_hash`.
-It contains the eight-byte tag, epoch, threshold weight, seat count, seat weights (all integers
-little-endian u64), 32-byte matrix seed and five 256-coefficient polynomials (little-endian u32).
-Refresh it after key rotation. The wallet checks the epoch and hash against Solana before sealing.
+goes offline. This is the hex of the full `SSQWKEY1` preimage used by `l1_window_key_hash`:
+the eight-byte tag `"SSQWKEY1"`, epoch, threshold, seat count (little-endian u64), `tickets_log2`
+and `slabs_log2` (1 byte each), `first_slab` (little-endian u64), 32-byte committee seed, and
+one 32-byte window-tree root per seat. Refresh it after key rotation. The wallet requires a timed
+vault (`seal_window_log2` in `1..=8`), checks the epoch and key hash against Solana, authenticates
+the window's seat columns against the committed roots, and seals with `seal_l1_window_ticket`
+bound to `window = slot >> seal_window_log2`, the epoch, the vault, and the 112-byte entry header.
 
-If submission fails, a public pool order or signed ledger message that fits in 568 bytes
+If submission fails, a public pool order or signed ledger message that fits within the vault's
+window-ticket payload budget (up to 1,664 bytes for a 4-seat committee, `3,584 - overhead`)
 can go to the inbox with a separate approval for rent and fees. The L1 payer is public.
-`vault.force(bytes, key?)` accepts a signed action in the node's JSON format or a serialized
-`SealedPayload`. The V1 transaction needs a cluster that accepts large packets.
+`vault.force(bytes, columns, key?, slot?)` accepts a signed action in the node's JSON format or a
+serialized `SealedPayload`. The V1 transaction needs a cluster that accepts large packets.
 Keep the returned `inboxSeq`, `inbox` and `signature` until the ledger processes the entry.
 A confirmed enqueue alone says nothing about the action's execution.
 
 Private `/swap` orders carry a FlowCurve ciphertext, spend proof and admission. The ledger
-excludes these orders from epoch envelopes. Retry the same terms to reconcile the saved
+excludes these orders from forced L1 window tickets. Retry the same terms to reconcile the saved
 packet with the keeper. The wallet never turns a private swap into a public trade.
 
 ## Build and check

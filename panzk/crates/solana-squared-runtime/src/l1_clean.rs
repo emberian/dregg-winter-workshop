@@ -6,9 +6,8 @@ use super::*;
 #[path = "l1_bond_approval.rs"]
 mod bond_approval;
 use panzk_zkvm::solana_squared::slot_encrypt::{
-    L1EpochEnvelope, L1EpochPublicKey, L1EpochSeatShare, L1WindowEpoch, L1WindowKeys, RANK,
-    SingleUseTicketColumn, l1_entry_header, l1_window_key_hash, l1_window_of_slot,
-    seal_l1_window_ticket,
+    L1WindowEpoch, L1WindowKeys, SingleUseTicketColumn, l1_entry_header, l1_window_key_hash,
+    l1_window_of_slot, l1_window_payload_overhead, seal_l1_window_ticket,
 };
 use zeroize::Zeroize as _;
 
@@ -32,55 +31,51 @@ fn is_zero<T: Default + PartialEq>(x: &T) -> bool {
     *x == T::default()
 }
 
-/// Canonical `SSQEKEY1` wire preimage of an `L1EpochPublicKey` (`K = 0`), matching `L1EpochPublicKey::key_hash()`.
-pub fn encode_epoch_public_key(pk: &L1EpochPublicKey) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + 8 * pk.seat_weights.len() + RANK * 256 * 4);
-    out.extend_from_slice(b"SSQEKEY1");
-    out.extend_from_slice(&pk.epoch.to_le_bytes());
-    out.extend_from_slice(&pk.threshold_weight.to_le_bytes());
-    out.extend_from_slice(&(pk.seat_weights.len() as u64).to_le_bytes());
-    for w in &pk.seat_weights {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out.extend_from_slice(&pk.matrix_seed);
-    for c in pk.pk_poly.iter().flatten() {
-        out.extend_from_slice(&c.to_le_bytes());
+/// Canonical `SSQWKEY1` wire preimage of [`L1WindowKeys`], matching [`l1_window_key_hash`].
+pub fn encode_window_keys(keys: &L1WindowKeys) -> Vec<u8> {
+    let mut out = Vec::with_capacity(74 + 32 * keys.roots.len());
+    out.extend_from_slice(b"SSQWKEY1");
+    out.extend_from_slice(&keys.epoch.to_le_bytes());
+    out.extend_from_slice(&u64::from(keys.threshold).to_le_bytes());
+    out.extend_from_slice(&(keys.roots.len() as u64).to_le_bytes());
+    out.extend_from_slice(&[keys.tickets_log2, keys.slabs_log2]);
+    out.extend_from_slice(&u64::from(keys.first_slab).to_le_bytes());
+    out.extend_from_slice(&keys.seed);
+    for root in &keys.roots {
+        out.extend_from_slice(root);
     }
     out
 }
 
-/// Decode a canonical `SSQEKEY1` preimage into an [`L1EpochPublicKey`].
-pub fn decode_epoch_public_key(key: &[u8]) -> Result<L1EpochPublicKey, String> {
-    if key.len() < 32 || !key.starts_with(b"SSQEKEY1") {
-        return Err("invalid SSQEKEY1 epoch key prefix".into());
+/// Decode a canonical `SSQWKEY1` preimage into [`L1WindowKeys`].
+pub fn decode_window_keys(key: &[u8]) -> Result<L1WindowKeys, String> {
+    if key.len() < 74 || !key.starts_with(b"SSQWKEY1") {
+        return Err("invalid SSQWKEY1 window key prefix".into());
     }
     let word = |at: usize| u64::from_le_bytes(key[at..at + 8].try_into().expect("8 bytes"));
     let epoch = word(8);
-    let threshold_weight = word(16);
+    let threshold = u32::try_from(word(16)).map_err(|_| "invalid SSQWKEY1 threshold")?;
     let n = word(24);
-    if !(1..=2048).contains(&n) || key.len() != 64 + 8 * n as usize + RANK * 256 * 4 {
-        return Err("invalid SSQEKEY1 epoch key length".into());
+    if !(4..=2048).contains(&n) || key.len() != 74 + 32 * n as usize {
+        return Err("invalid SSQWKEY1 window key length".into());
     }
-    let offset = 32 + 8 * n as usize;
-    let seat_weights = (32..offset).step_by(8).map(word).collect();
-    let matrix_seed: Address = key[offset..offset + 32].try_into().expect("32 bytes");
-    let pk_poly = key[offset + 32..]
-        .chunks_exact(256 * 4)
-        .map(|p| core::array::from_fn(|i| i32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().expect("4 bytes"))))
+    let tickets_log2 = key[32];
+    let slabs_log2 = key[33];
+    let first_slab = u32::try_from(word(34)).map_err(|_| "invalid SSQWKEY1 first_slab")?;
+    let seed: Address = key[42..74].try_into().expect("32 bytes");
+    let roots = key[74..]
+        .chunks_exact(32)
+        .map(|r| r.try_into().expect("32 bytes"))
         .collect();
-    Ok(L1EpochPublicKey { epoch, threshold_weight, seat_weights, matrix_seed, pk_poly })
+    let keys = L1WindowKeys { seed, epoch, threshold, tickets_log2, slabs_log2, first_slab, roots };
+    L1WindowEpoch::new(keys.clone()).map_err(|e| format!("invalid L1WindowKeys: {e:?}"))?;
+    Ok(keys)
 }
 
-/// Self-verifying epoch/window encryption key descriptor committed inside certified batch ZODA payloads
+/// Self-verifying clock-window encryption key descriptor committed inside certified batch ZODA payloads
 /// and `After` checkpoints, pinned directly against finalized L1 `VaultV3.epoch_enc_key_hash`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EpochKeyDescriptor {
-    /// Untimed (`seal_window_log2 == 0`): legacy `L1EpochPublicKey` (`SSQEKEY1` preimage).
-    EpochV0 {
-        vault: Address,
-        epoch: u64,
-        key_bytes: Vec<u8>,
-    },
     /// Timed (`seal_window_log2 in 1..=8`): `L1WindowKeys` (`SSQWKEY1` preimage).
     Windowed {
         vault: Address,
@@ -96,10 +91,6 @@ pub enum EpochKeyDescriptor {
 }
 
 impl EpochKeyDescriptor {
-    pub fn from_epoch_key(vault: Address, pk: &L1EpochPublicKey) -> Self {
-        Self::EpochV0 { vault, epoch: pk.epoch, key_bytes: encode_epoch_public_key(pk) }
-    }
-
     pub fn from_window_keys(vault: Address, seal_window_log2: u8, keys: &L1WindowKeys) -> Result<Self, String> {
         if !(1..=vault::MAX_SEAL_WINDOW_LOG2_V3).contains(&seal_window_log2) {
             return Err("windowed epoch descriptor requires seal_window_log2 in 1..=8".into());
@@ -120,33 +111,19 @@ impl EpochKeyDescriptor {
 
     pub fn vault(&self) -> Address {
         match self {
-            Self::EpochV0 { vault, .. } | Self::Windowed { vault, .. } => *vault,
+            Self::Windowed { vault, .. } => *vault,
         }
     }
 
     pub fn epoch(&self) -> u64 {
         match self {
-            Self::EpochV0 { epoch, .. } | Self::Windowed { epoch, .. } => *epoch,
+            Self::Windowed { epoch, .. } => *epoch,
         }
     }
 
     pub fn seal_window_log2(&self) -> u8 {
         match self {
-            Self::EpochV0 { .. } => 0,
             Self::Windowed { seal_window_log2, .. } => *seal_window_log2,
-        }
-    }
-
-    pub fn as_epoch_key(&self) -> Result<L1EpochPublicKey, String> {
-        match self {
-            Self::EpochV0 { epoch, key_bytes, .. } => {
-                let pk = decode_epoch_public_key(key_bytes)?;
-                if pk.epoch != *epoch {
-                    return Err("epoch descriptor epoch differs from SSQEKEY1 preimage".into());
-                }
-                Ok(pk)
-            }
-            Self::Windowed { .. } => Err("descriptor is windowed, not an untimed SSQEKEY1 epoch key".into()),
         }
     }
 
@@ -168,15 +145,11 @@ impl EpochKeyDescriptor {
                 L1WindowEpoch::new(keys.clone()).map_err(|e| format!("invalid L1WindowKeys: {e:?}"))?;
                 Ok(keys)
             }
-            Self::EpochV0 { .. } => Err("descriptor is untimed SSQEKEY1, not L1WindowKeys".into()),
         }
     }
 
     pub fn key_hash(&self) -> Result<Address, String> {
-        match self {
-            Self::EpochV0 { .. } => Ok(self.as_epoch_key()?.key_hash()),
-            Self::Windowed { .. } => Ok(l1_window_key_hash(&self.as_window_keys()?)),
-        }
+        Ok(l1_window_key_hash(&self.as_window_keys()?))
     }
 
     /// Authenticate this descriptor directly against finalized L1 vault fields (`VaultV3.epoch_enc_key_hash`).
@@ -1239,18 +1212,17 @@ impl<R: L1Rpc> VaultClient<R> {
         records[seq as usize].to_record()
     }
 
-    /// For unprefixed epoch envelopes only. Window tickets use the full payload
-    /// in Env::open_finalized_window, including its 16-byte window and epoch.
-    /// Read the epoch key and kind-3 PDA from one finalized bank. If `seq < v.consumed_seq`
-    /// and the PDA was already closed via `close_consumed`, authenticate and replay the record
-    /// from the certified archive / finalized L1 history pinned to finalized `VaultV3.inbox_chain`
-    /// and `VaultV3.epoch_enc_key_hash`.
-    pub fn record_finalized_epoch(&self, seq: u64, seat: &mut L1EpochSeatShare) -> Result<L1EpochEnvelope, String> {
+    /// Read a finalized timed kind-3 clock-window inbox record (`seal_window_log2 in 1..=8`)
+    /// from one finalized bank. If `seq < v.consumed_seq` and the PDA was already closed via
+    /// `close_consumed`, authenticate and replay the record from the certified archive / finalized
+    /// L1 history pinned to finalized `VaultV3.inbox_chain` and `VaultV3.epoch_enc_key_hash`.
+    pub fn finalized_window_record(&self, seq: u64) -> Result<(vault::VaultV3, Record), String> {
         let keys = [self.vault(), self.record(INBOX, seq)];
         let mut read = self.rpc.finalized_accounts(&keys)?.into_iter();
         let data = self.of_vault(read.next().flatten())?;
         let v = vault::VaultV3::from_bytes(&data).ok_or("invalid finalized vault")?;
-        if v.authority != self.authority || vault_address(&self.program_id, &v.authority, &v.namespace) != self.vault_address
+        if v.authority != self.authority
+            || vault_address(&self.program_id, &v.authority, &v.namespace) != self.vault_address
             || seq >= v.inbox_seq
         {
             return Err("entry is outside the finalized vault inbox".into());
@@ -1265,17 +1237,21 @@ impl<R: L1Rpc> VaultClient<R> {
             None => return Err("missing finalized inbox record".into()),
         };
         if r.kind != Kind::EpochEnvelope {
-            return Err("expected a finalized epoch envelope".into());
+            return Err("expected a finalized window ticket envelope".into());
         }
-        if v.seal_window_log2 != 0 || self.settings()?.programs.seal_window_log2 != 0 {
-            return Err("window tickets require the finalized window opener".into());
+        if v.seal_window_log2 == 0 || v.seal_window_log2 > vault::MAX_SEAL_WINDOW_LOG2_V3 {
+            return Err("vault requires clock-window tickets (seal_window_log2 in 1..=8)".into());
         }
-        let env = L1EpochEnvelope::from_bytes(&r.payload).map_err(|e| format!("invalid epoch envelope: {e:?}"))?;
-        if env.epoch != v.epoch || env.key_hash != v.epoch_enc_key_hash || !seat.matches_epoch(&env) {
-            return Err("epoch envelope, vault and seat disagree".into());
+        if r.payload.len() < l1_window_payload_overhead(4, 2) || r.payload.len() > vault::MAX_INBOX_V3_PAYLOAD {
+            return Err("invalid window ticket payload length".into());
         }
-        seat.record_finalized(&self.vault_address, seq, &env.envelope_hash()).map_err(|e| format!("record finalized envelope: {e:?}"))?;
-        Ok(env)
+        let window = l1_window_of_slot(r.posted_slot, v.seal_window_log2);
+        let payload_window = u64::from_le_bytes(r.payload[..8].try_into().unwrap());
+        let payload_epoch = u64::from_le_bytes(r.payload[8..16].try_into().unwrap());
+        if payload_window != window || payload_epoch != v.epoch {
+            return Err("window ticket prefix disagrees with finalized vault epoch or clock window".into());
+        }
+        Ok((v, r))
     }
 
     /// Ordinary observations and settlement boundaries carry no authority to spend a seat hint.
@@ -1380,7 +1356,7 @@ impl<R: L1Rpc> VaultClient<R> {
             return Err("vault is frozen".into());
         }
         if !(1..=vault::MAX_SEAL_WINDOW_LOG2_V3).contains(&h.seal_window_log2) {
-            return Err("vault has seal_window_log2 == 0; use unprefixed seal_envelope".into());
+            return Err("vault has seal_window_log2 == 0; window tickets require seal_window_log2 in 1..=8".into());
         }
         if keys.epoch != h.epoch || l1_window_key_hash(keys) != h.epoch_key_hash {
             return Err("window keys do not match vault epoch or epoch_enc_key_hash".into());

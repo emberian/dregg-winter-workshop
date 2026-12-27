@@ -16,8 +16,9 @@ use dsig_solana_wire::keccak::HostKeccak256 as H;
 use dsig_solana_wire::ledger_run::bytes as word_bytes;
 use dsig_solana_wire::sealed::MAX_DIRECT_SEAL_ENVELOPE;
 use panzk_zkvm::solana_squared::slot_encrypt::{
-    L1EpochEnvelope, L1EpochPublicKey, combine_l1_inbox_opening, partial_decrypt_l1_inbox_entry,
-    seal_l1_epoch_envelope,
+    GgmTicketVerdict, L1_WINDOW_LOG2_DEFAULT, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree,
+    l1_entry_header, l1_window_key_hash, l1_window_of_slot, l1_window_slab_ticket,
+    open_l1_window_ticket, seal_l1_window_ticket,
 };
 use solana_squared_node::cli::{GeneratedCluster, bootstrap_l1_with_verifier};
 use solana_squared_node::config::load_solana_keypair;
@@ -65,7 +66,7 @@ const SEAT_STAKES: [u64; 7] = [310, 210, 140, 120, 90, 70, 60];
 /// Nearly the same parts for a committee whose word is proved: each place is a signature in the proof, so it has 64 at the most. These have as many of the 20 seats as those above.
 const PLACES: [u64; 7] = [19, 13, 9, 8, 6, 4, 4];
 
-fn cluster(dir: &Path, key: &L1EpochPublicKey, circuit: [u8; 32]) -> GeneratedCluster {
+fn cluster(dir: &Path, epoch_key_hash: [u8; 32], seal_window_log2: u8, circuit: [u8; 32]) -> GeneratedCluster {
     let mut made = generate_cluster_configs(&KeygenOptions {
         max_seqs: 4,
         max_rounds: 1,
@@ -76,6 +77,7 @@ fn cluster(dir: &Path, key: &L1EpochPublicKey, circuit: [u8; 32]) -> GeneratedCl
         pool: false,
         producers: PLACES.to_vec(),
         custody: true,
+        seal_window_log2,
         execution: L1ExecutionKind::in_room("open"),
         ..KeygenOptions::new(dir.join("net"))
     })
@@ -88,7 +90,7 @@ fn cluster(dir: &Path, key: &L1EpochPublicKey, circuit: [u8; 32]) -> GeneratedCl
     p.batch_circuit = circuit;
     p.escape_circuit = [0xE3; 32];
     p.force_window = 20;
-    p.epoch_key_hash = key.key_hash();
+    p.epoch_key_hash = epoch_key_hash;
     made
 }
 
@@ -567,8 +569,16 @@ fn multi_seat_swrr_anchor_qax_double_seal_and_signed_peer_auth() {
 #[test]
 fn direct_l1_unified_log_and_240_deposit_anti_dos_flood() {
     let dir = tempfile::tempdir().unwrap();
-    let (pk, _) = L1EpochPublicKey::deal(0, 5, &[1; 7], &[0x55; 32]).unwrap();
-    let cluster = cluster(dir.path(), &pk, [0x77; 32]);
+    let epoch_key_hash = l1_window_key_hash(&L1WindowKeys {
+        seed: [0x55; 32],
+        epoch: 0,
+        threshold: 5,
+        tickets_log2: 4,
+        slabs_log2: 1,
+        first_slab: 0,
+        roots: (0..7u8).map(|i| [i + 1; 32]).collect(),
+    });
+    let cluster = cluster(dir.path(), epoch_key_hash, L1_WINDOW_LOG2_DEFAULT, [0x77; 32]);
     let l1 = open(&cluster);
     // Flood 240 refundable-rent deposits of 1,000 lamports each onto L1!
     for i in 0..240u64 {
@@ -857,7 +867,22 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     // The arithmetic sample proves the receipt framing and transport. Its
     // circuit is confined to this embedded cluster.
     let dir = tempfile::tempdir().unwrap();
-    let (pk, mut seats) = L1EpochPublicKey::deal(0, 5, &[1; 7], &[0x55; 32]).unwrap();
+    let wseed = [0x55u8; 32];
+    let wsetup = Setup::new_single_use(wseed, 7).unwrap();
+    let clock0: solana_clock::Clock = litesvm::LiteSVM::new().get_sysvar();
+    let first_slab = (l1_window_of_slot(clock0.slot, L1_WINDOW_LOG2_DEFAULT) >> 4) as u32;
+    let mut wmasters: Vec<_> = (0..7).map(|i| GgmTicketMaster::from_seed(i, 0, [i as u8 + 1; 32])).collect();
+    let wtrees: Vec<_> = wmasters.iter().map(|m| L1WindowSeatTree::build(&wsetup, m, 4, first_slab, 1).unwrap()).collect();
+    let wkeys = L1WindowKeys {
+        seed: wseed,
+        epoch: 0,
+        threshold: 5,
+        tickets_log2: 4,
+        slabs_log2: 1,
+        first_slab,
+        roots: wtrees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(wkeys).unwrap();
     let (circuit, streams) = sample(9, 400);
     let plan = String::from_utf8(artifact("wired-9.plan")).unwrap();
     let size = plan
@@ -883,7 +908,7 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
         ]
         .concat()
     };
-    let mut made = cluster(dir.path(), &pk, key.name);
+    let mut made = cluster(dir.path(), w_epoch.key_hash(), L1_WINDOW_LOG2_DEFAULT, key.name);
     // The vault's first committee: 28 seats of one stake each, held as the commitment of their table.
     let qax_params = Params { epoch_slots: 1024, height: 4, ..qax::tiny() };
     let qax_kinds = Kinds { zero_bit: 0 };
@@ -909,18 +934,21 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
             .to_bytes();
     l.rpc.give_dregg(m, &payer, 5000).unwrap();
     let init = l.head().unwrap();
-    assert_eq!(init.epoch_key_hash, pk.key_hash());
+    assert_eq!(init.epoch_key_hash, w_epoch.key_hash());
     assert_eq!(data(&l, vault).len(), v::VAULT_V3_LEN);
 
     // Encrypt before the first entry even exists. It will land at index 2.
     let plaintext = b"l1-censorship-free-order";
-    let envelope = seal_l1_epoch_envelope(&pk, &vault, plaintext, &[0xDD; 32]).unwrap();
-    let payload = envelope.to_bytes();
-    assert!((1233..=2560).contains(&payload.len()));
+    let w0 = l1_window_of_slot(init.slot, L1_WINDOW_LOG2_DEFAULT);
+    let wcols: Vec<_> = (0..7).map(|i| wtrees[i].column(&wsetup, &wmasters[i], w0).unwrap()).collect();
+    let seal_ticket = w_epoch.ticket(w0, &wcols).unwrap();
+    let entry_header = l1_entry_header(&[0; 32], 0, &payer, &alice, v::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    let (payload, _) = seal_l1_window_ticket(&seal_ticket, &vault, &entry_header, plaintext, &[0xDD; 32]).unwrap();
+    assert!((1233..=v::MAX_INBOX_V3_PAYLOAD).contains(&payload.len()));
     l.deposit(25_000_000, &solana_key(&alice), None).unwrap();
     l.enqueue(Kind::Deposit, alice, 2000, None, &[], Some((mint, source)))
         .unwrap();
-    l.seal_envelope(0, &envelope.envelope_hash(), &payload, None)
+    l.seal_envelope(0, &alice, &payload, None)
         .unwrap();
     let r = l.inbox_record(2).unwrap();
     assert_eq!(
@@ -930,21 +958,18 @@ fn confidential_flow_curve_ggm_s2_decider_settle_and_trampoline_exit() {
     assert_eq!(tokens(&l, reserve), 2000);
     assert_eq!(tokens(&l, source), 3000);
     assert_eq!(l.head().unwrap().reserve, 25_000_000);
-    let env = L1EpochEnvelope::from_bytes(&r.payload).unwrap();
-    let hash = v::inbox_payload_hash_v3(&H, &r.payload);
-    assert_eq!(hash, env.envelope_hash());
-    let shares: Vec<_> = seats
-        .iter_mut()
-        .map(|s| {
-            let finalized = l.record_finalized_epoch(r.seq, s).unwrap();
-            assert_eq!(finalized, env);
-            partial_decrypt_l1_inbox_entry(s, &vault, r.seq, &finalized).unwrap()
-        })
-        .collect();
-    assert_eq!(
-        combine_l1_inbox_opening(&pk, &vault, r.seq, &env, &shares).unwrap(),
-        plaintext
-    );
+    let (_, finalized) = l.finalized_window_record(r.seq).unwrap();
+    assert_eq!(finalized.payload, payload);
+    assert_eq!(v::inbox_payload_hash_v3(&H, &r.payload), v::inbox_payload_hash_v3(&H, &finalized.payload));
+    let (slab_id, ticket_j) = l1_window_slab_ticket(w0, 4).unwrap();
+    let mut open_ticket = w_epoch.ticket(w0, &wcols).unwrap();
+    for m in &mut wmasters[..5] {
+        open_ticket.admit_release(&m.release_and_puncture(&wsetup, slab_id, ticket_j).unwrap().into_release()).unwrap();
+    }
+    match open_l1_window_ticket(&open_ticket, &vault, &entry_header, &finalized.payload).unwrap() {
+        GgmTicketVerdict::Valid { plaintext: opened, .. } => assert_eq!(opened, plaintext),
+        GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
+    }
 
     stake_lifecycle(&l, &made);
     assert_eq!(tokens(&l, reserve), 2000);

@@ -145,36 +145,47 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         flow_share_proof::FlowShareKeys,
         round_layer::{RoundBook, RoundKeys, RoundSeeds, RoundSetup},
         slot_encrypt::{
-            GgmTicketMaster, L1EpochPublicKey, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup,
-            combine_l1_inbox_opening, l1_window_key_hash, l1_window_of_slot, partial_decrypt_l1_inbox_entry,
-            seal_l1_epoch_envelope,
+            GgmTicketMaster, GgmTicketVerdict, L1_WINDOW_LOG2_DEFAULT, L1WindowEpoch, L1WindowKeys,
+            L1WindowSeatTree, Setup, l1_entry_header, l1_window_key_hash, l1_window_of_slot,
+            l1_window_slab_ticket, open_l1_window_ticket,
         },
         step::{claims::vk_of, home_of},
         evidence::VkDesc,
     };
 
-    // === Part 1: Untimed (K = 0, forced_fee = 700_000) — atomic SETTLE+close_consumed, replay-control, cold restart, tampered archive rejection, third-party close ===
+    // === Part 1: Timed (K = 6, forced_fee = 700_000) — atomic SETTLE+close_consumed, replay-control, cold restart, tampered archive rejection, third-party close ===
     {
         const FEE: u64 = 700_000;
+        const K6: u8 = L1_WINDOW_LOG2_DEFAULT;
         let dir = tempfile::tempdir().unwrap();
         let mut made = generate_cluster_configs(&KeygenOptions {
             pool: false,
             custody: true,
             forced_fee: FEE,
-            seal_window_log2: 0,
+            seal_window_log2: K6,
             execution: L1ExecutionKind::in_room(format!("open:{}", hex::encode([7; 32]))),
             max_rounds: 1,
             max_seqs: 4,
             ticket_bits: 0,
             tickets: 0,
             relays: Some(0),
-            ..KeygenOptions::new(dir.path().join("net0"))
+            ..KeygenOptions::new(dir.path().join("net6"))
         })
         .unwrap();
-        let (pk, mut seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
+        let seed = [0xa1u8; 32];
+        let setup = Setup::new_single_use(seed, 4).unwrap();
+        let clock0: solana_clock::Clock = litesvm::LiteSVM::new().get_sysvar();
+        let first_slab = (l1_window_of_slot(clock0.slot, K6) >> 4) as u32;
+        let mut masters: Vec<_> = (0..4).map(|i| GgmTicketMaster::from_seed(i, 0, [i as u8 + 1; 32])).collect();
+        let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 4, first_slab, 1).unwrap()).collect();
+        let wkeys = L1WindowKeys {
+            seed, epoch: 0, threshold: 3, tickets_log2: 4, slabs_log2: 1, first_slab,
+            roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+        };
+        let w_epoch = L1WindowEpoch::new(wkeys.clone()).unwrap();
         {
             let p = made.manifest.custody.as_mut().unwrap();
-            (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([1; 32], [2; 32], pk.key_hash());
+            (p.batch_circuit, p.escape_circuit, p.epoch_key_hash) = ([1; 32], [2; 32], w_epoch.key_hash());
         }
         let m = &made.manifest;
         let p = m.custody.clone().unwrap();
@@ -183,34 +194,39 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         let back = [0xC1; 32];
         l.rpc.put(&back, &[0; 32], vec![]).unwrap();
 
-        // Build self-verifying EpochKeyDescriptor::EpochV0 and verify against finalized VaultV3.epoch_enc_key_hash.
-        let desc = EpochKeyDescriptor::from_epoch_key(l.vault_address, &pk);
+        // Build self-verifying EpochKeyDescriptor::Windowed and verify against finalized VaultV3.epoch_enc_key_hash.
+        assert!(EpochKeyDescriptor::from_window_keys(l.vault_address, 0, &wkeys).is_err());
+        let desc = EpochKeyDescriptor::from_window_keys(l.vault_address, K6, &wkeys).unwrap();
         l.verify_and_record_epoch_descriptor(&desc).unwrap();
-        // K = 0 regression: window sender refuses K = 0 vaults; untimed envelope succeeds.
-        assert!(l.seal_window_ticket_with_descriptor(&desc, &[], WHO, 0, Some(back), b"hi", &[1; 32], None).is_err());
 
         l.enqueue(Kind::Deposit, WHO, 1_000_000, Some(back), &[], None).unwrap();
-        let env0 = seal_l1_epoch_envelope(&pk, &l.vault_address, b"forced-order-0", &[0x28; 32]).unwrap();
-        l.seal_envelope(0, &env0.envelope_hash(), &env0.to_bytes(), Some(back)).unwrap();
+        let w0 = l1_window_of_slot(l.head().unwrap().slot, K6);
+        let cols: Vec<_> = (0..4).map(|i| trees[i].column(&setup, &masters[i], w0).unwrap()).collect();
+        let (seq1, used_w0, env0_payload) = l
+            .seal_window_ticket_with_descriptor(&desc, &cols, back, 0, Some(back), b"forced-order-0", &[0x28; 32], None)
+            .unwrap();
+        assert_eq!((seq1, used_w0), (1, w0));
         let rec0 = ConsumedInboxRecord::from_record(&l.inbox_record(0).unwrap());
         let rec1 = ConsumedInboxRecord::from_record(&l.inbox_record(1).unwrap());
-        let expected = l.record_finalized_epoch(1, &mut seats[0]).unwrap();
-        assert_eq!(expected, env0);
-        // Verify opening works cleanly before settle.
-        let parts: Vec<_> = seats
-            .iter_mut()
-            .take(3)
-            .map(|s| {
-                let e = l.record_finalized_epoch(1, s).unwrap();
-                partial_decrypt_l1_inbox_entry(s, &l.vault_address, 1, &e).unwrap()
-            })
-            .collect();
-        assert_eq!(combine_l1_inbox_opening(&pk, &l.vault_address, 1, &env0, &parts).unwrap(), b"forced-order-0");
+        let (_, expected) = l.finalized_window_record(1).unwrap();
+        assert_eq!(expected.payload, env0_payload);
+        // Verify opening works cleanly before settle with 3-of-4 window keys.
+        let (slab_id, ticket_j) = l1_window_slab_ticket(w0, 4).unwrap();
+        let mut open_ticket = w_epoch.ticket(w0, &cols).unwrap();
+        for m in &mut masters[..3] {
+            open_ticket.admit_release(&m.release_and_puncture(&setup, slab_id, ticket_j).unwrap().into_release()).unwrap();
+        }
+        let header1 = l1_entry_header(&[0; 32], 0, &back, &back, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+        let opened0 = match open_l1_window_ticket(&open_ticket, &l.vault_address, &header1, &env0_payload).unwrap() {
+            GgmTicketVerdict::Valid { plaintext, .. } => plaintext,
+            GgmTicketVerdict::Void => panic!("expected valid window ticket opening"),
+        };
+        assert_eq!(opened0, b"forced-order-0");
 
         // Commit descriptor + consumed inbox records into PublicPart -> DeskState (After checkpoint) & roundtrip bytes!
         let mut book_env = Env::new(m, None, &made.keys_dir).unwrap();
         let genesis = DeskState::genesis(&book_env, m).unwrap();
-        book_env.open_finalized_epoch_entry(1, &l.inbox_record(1).unwrap().wire().to_entry().unwrap(), &pk.key_hash(), &pk, &parts).unwrap();
+        book_env.record_window(1, &l.inbox_record(1).unwrap().wire().to_entry().unwrap(), Some(opened0)).unwrap();
         let deposits: Vec<crate::wire::HexBytes> = (0..2).map(|i| l.inbox_record(i).unwrap().wire().to_entry().unwrap().to_bytes().into()).collect();
         let public = PublicPart {
             slot: 1,
@@ -241,8 +257,7 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         assert_eq!(l.balance(&back).unwrap() - back_before, rent0 + (rent1_total - FEE));
 
         // (a) Same-process fresh seat replay across close_consumed (replay-control.diff)!
-        let (_, mut fresh) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
-        assert_eq!(l.record_finalized_epoch(1, &mut fresh[0]).unwrap(), expected);
+        assert_eq!(l.finalized_window_record(1).unwrap().1.payload, env0_payload);
 
         // (b) Cold restart with persisted disk FinalizedInboxArchive seeded from DeskState (After checkpoint)!
         let archive_path = dir.path().join("archive.json");
@@ -251,13 +266,11 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         let cold_arch = Arc::new(FinalizedInboxArchive::open(&archive_path).unwrap());
         let cold_disk = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap().with_inbox_archive(cold_arch);
         assert_eq!(cold_disk.verified_epoch_descriptor().unwrap().1, desc);
-        let (_, mut cold_disk_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
-        assert_eq!(cold_disk.record_finalized_epoch(1, &mut cold_disk_seats[0]).unwrap(), expected);
+        assert_eq!(cold_disk.finalized_window_record(1).unwrap().1.payload, env0_payload);
 
         // (c) Cold restart with EMPTY RAM (no disk archive at all), recovering via finalized L1 tx history pinned to VaultV3.inbox_chain!
         let cold_empty = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap();
-        let (_, mut cold_empty_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
-        assert_eq!(cold_empty.record_finalized_epoch(1, &mut cold_empty_seats[0]).unwrap(), expected);
+        assert_eq!(cold_empty.finalized_window_record(1).unwrap().1.payload, env0_payload);
 
         // (d) Poisoned/stale-fork unverified archive hint MUST NOT break recovery when finalized L1 history exists:
         //     `finalized_consumed_record` evicts the bad hint, recovers authentic seq 1 from finalized history, and verifies it!
@@ -267,14 +280,15 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         bad_arch.record_inbox(rec0.clone()).unwrap();
         bad_arch.record_inbox(bad_rec1).unwrap();
         let cold_tampered = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap().with_inbox_archive(bad_arch.clone());
-        let (_, mut tampered_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
-        assert_eq!(cold_tampered.record_finalized_epoch(1, &mut tampered_seats[0]).unwrap(), expected);
+        assert_eq!(cold_tampered.finalized_window_record(1).unwrap().1.payload, env0_payload);
         assert!(bad_arch.is_inbox_verified(1));
         assert_eq!(bad_arch.inbox(1).unwrap().payload, rec1.payload);
 
         // (e) Third-party close_consumed after settle_receipt_only: rival takes V3_FORCED_FEE, cold restart STILL replays!
-        let env2 = seal_l1_epoch_envelope(&pk, &l.vault_address, b"forced-order-2", &[0x29; 32]).unwrap();
-        l.seal_envelope(0, &env2.envelope_hash(), &env2.to_bytes(), Some(back)).unwrap();
+        let (seq2, _, env2_payload) = l
+            .seal_window_ticket_with_descriptor(&desc, &cols, back, 0, Some(back), b"forced-order-2", &[0x29; 32], None)
+            .unwrap();
+        assert_eq!(seq2, 2);
         let frame2 = l.settlement_frame([0x93; 32], &[], 3, None).unwrap();
         let receipt2 = [0x94; 32];
         l.rpc.put(&receipt2, &p.decider, frame2.statement.to_verified_receipt(&p.batch_circuit, &[1; 32], &[2; 32], &payer).to_vec()).unwrap();
@@ -287,9 +301,8 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
         assert!(l.account(&l.record(INBOX, 2)).unwrap().is_none());
         assert_eq!(rival.balance(&rival_kp.pubkey().to_bytes()).unwrap() + 5_000 - rival_before, FEE);
         let cold_after_rival = InMemoryLiteSvmL1::new(l.rpc.clone(), m, None, None).unwrap();
-        let (_, mut rival_replay_seats) = L1EpochPublicKey::deal(0, 3, &[1, 1, 1, 1], &[0xa1; 32]).unwrap();
-        assert_eq!(cold_after_rival.record_finalized_epoch(1, &mut rival_replay_seats[0]).unwrap(), env0);
-        assert_eq!(cold_after_rival.record_finalized_epoch(2, &mut rival_replay_seats[0]).unwrap(), env2);
+        assert_eq!(cold_after_rival.finalized_window_record(1).unwrap().1.payload, env0_payload);
+        assert_eq!(cold_after_rival.finalized_window_record(2).unwrap().1.payload, env2_payload);
     }
 
     // === Part 2: Timed (K = 8 != 6, forced_fee = 500_000) — seal_l1_window_ticket sender -> vault_node.so -> committee open -> execute -> atomic SETTLE+close_consumed -> cold restart ===

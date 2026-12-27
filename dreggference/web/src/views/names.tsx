@@ -652,7 +652,7 @@ function WebRecord(p: { session: Session }) {
 }
 
 // oblivious_naming::forced::upload. The directory expects raw entries,
-// not an encrypted L1EpochEnvelope. CleanVault.force cannot carry them.
+// not a sealed l1_window_ticket envelope. CleanVault.force cannot carry them.
 function directoryUpload(spend: string) {
   const width = 2560 - 42, bytes = unhex(spend);
   if (!bytes.length || bytes.length > 64 * width) throw new Error("This proof exceeds the vault’s 64-part limit. Use a committee member.");

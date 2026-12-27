@@ -4,7 +4,10 @@ use super::*;
 use crate::cli::{KeygenOptions, bootstrap_l1_with_verifier, generate_cluster_configs};
 use crate::vault_program;
 use clean::{ExitLeaf, Kind};
-use panzk_zkvm::solana_squared::slot_encrypt::{L1EpochPublicKey, seal_l1_epoch_envelope};
+use panzk_zkvm::solana_squared::slot_encrypt::{
+    GgmTicketMaster, L1_WINDOW_LOG2_DEFAULT, L1WindowEpoch, L1WindowKeys, L1WindowSeatTree, Setup,
+    l1_entry_header, l1_window_of_slot, seal_l1_window_ticket,
+};
 use ssqbdec1::Circuit;
 
 const SOL: u64 = 1_500_000;
@@ -473,6 +476,7 @@ fn exercise_decider(scenario: Scenario) {
     let mut made = generate_cluster_configs(&KeygenOptions {
         pool: false,
         custody: true,
+        seal_window_log2: L1_WINDOW_LOG2_DEFAULT,
         execution: L1ExecutionKind::in_room(format!("small:{}", hex::encode([7; 32]))),
         max_rounds: 1,
         max_seqs: 2,
@@ -483,11 +487,21 @@ fn exercise_decider(scenario: Scenario) {
     })
     .unwrap();
     let m = &mut made.manifest;
-    let (epoch, _) = L1EpochPublicKey::deal(0, 5, &[1; 7], &[0x55; 32]).unwrap();
+    let seed = [0x55u8; 32];
+    let setup = Setup::new_single_use(seed, 7).unwrap();
+    let clock0: solana_clock::Clock = litesvm::LiteSVM::new().get_sysvar();
+    let first_slab = (l1_window_of_slot(clock0.slot, L1_WINDOW_LOG2_DEFAULT) >> 4) as u32;
+    let masters: Vec<_> = (0..7).map(|i| GgmTicketMaster::from_seed(i, 0, [i as u8 + 1; 32])).collect();
+    let trees: Vec<_> = masters.iter().map(|m| L1WindowSeatTree::build(&setup, m, 4, first_slab, 1).unwrap()).collect();
+    let wkeys = L1WindowKeys {
+        seed, epoch: 0, threshold: 5, tickets_log2: 4, slabs_log2: 1, first_slab,
+        roots: trees.iter().map(L1WindowSeatTree::root).collect(),
+    };
+    let w_epoch = L1WindowEpoch::new(wkeys).unwrap();
     let batch = circuit(3, SOL + CALL);
     let escape = circuit(0, ESCAPE);
     let p = m.custody.as_mut().unwrap();
-    p.epoch_key_hash = epoch.key_hash();
+    p.epoch_key_hash = w_epoch.key_hash();
     p.batch_circuit = batch.key_id(sha256);
     p.escape_circuit = escape.key_id(sha256);
     let p = p.clone();
@@ -517,7 +531,11 @@ fn exercise_decider(scenario: Scenario) {
     let tokens = |at| u64_at(&account(&l, at).data, 64).unwrap();
     l.rpc.give_dregg(m, &payer, 5_000).unwrap();
     // Seal before either deposit, without knowing a final queue position.
-    let env = seal_l1_epoch_envelope(&epoch, &v, b"order", &[0xdd; 32]).unwrap();
+    let w0 = l1_window_of_slot(l.head().unwrap().slot, L1_WINDOW_LOG2_DEFAULT);
+    let cols: Vec<_> = (0..7).map(|i| trees[i].column(&setup, &masters[i], w0).unwrap()).collect();
+    let ticket = w_epoch.ticket(w0, &cols).unwrap();
+    let header = l1_entry_header(&[0; 32], 0, &payer, &recipient, vault::INBOX_KIND_FORCED_EPOCH_ENVELOPE, 0);
+    let (payload, _) = seal_l1_window_ticket(&ticket, &v, &header, b"order", &[0xdd; 32]).unwrap();
     l.enqueue(Kind::Deposit, recipient, 12_000_000, None, &[], None)
         .unwrap();
     l.enqueue(
@@ -529,12 +547,12 @@ fn exercise_decider(scenario: Scenario) {
         Some((mint, source)),
     )
     .unwrap();
-    l.seal_envelope(0, &env.envelope_hash(), &env.to_bytes(), None)
+    l.seal_envelope(0, &recipient, &payload, None)
         .unwrap();
     let last = l.inbox_record(2).unwrap();
     assert_eq!(
         (last.kind, last.payload),
-        (Kind::EpochEnvelope, env.to_bytes())
+        (Kind::EpochEnvelope, payload)
     );
     assert_eq!(tokens(source), 3_000);
     assert_eq!(l.head().unwrap().reserve, 12_000_000);
