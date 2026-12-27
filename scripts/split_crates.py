@@ -110,6 +110,12 @@ def translate():
     if have_vm:
         split[str(src(Z) / "mldsa_book.rs")] = [str(src(V) / "mldsa_book.rs")]
     if have_node:
+        if landed(PROVERS):
+            split[str(src(N) / "book.rs")] = [str(src(BOOK) / "book.rs"), str(src(R) / "book.rs")]
+            split[str(src(N) / "core/roots_tests.rs")] = [
+                str(src(PROVERS) / "core/roots_tests.rs"),
+                str(src(R) / "core/roots_tests.rs"),
+            ]
         split[str(src(N) / "rehearse.rs")] = [
             str(src(H) / "rehearse/driver.rs"),
             str(src(H) / "rehearse/mod.rs"),
@@ -165,6 +171,10 @@ def translate():
                     )
                 ):
                     moved = moved.replace("/" + N + "/", "/" + R + "/")
+                if have_node and landed(PROVERS):
+                    for pkg, rels in ((BOOK, BOOK_FILES), (PROVERS, PROVER_FILES)):
+                        if moved in {str(src(R) / rel) for rel in rels}:
+                            moved = moved.replace("/" + R + "/", "/" + pkg + "/")
                 if (
                     have_ledger
                     and moved.startswith(str(src(Z)) + "/")
@@ -197,7 +207,7 @@ def translate():
             # A single patch may contain both implementations. Never send
             # an ambiguous change to a stale path. Test against the new tree.
             possible = []
-            for target in [f, *split[f]]:
+            for target in dict.fromkeys([f, *split[f]]):
                 content = subprocess.run(["git", "show", "origin/main:" + target], capture_output=True)
                 if content.returncode:
                     continue
@@ -1523,6 +1533,10 @@ def links(which):
         if name == Z and which == "ledger" and not sub.startswith("bin/"):
             return L + "/src/" + sub
         if name == N and which == "node" and not sub.startswith(("bin/", "till.", "till/")):
+            if sub in BOOK_FILES:
+                return BOOK + "/src/" + sub
+            if sub in PROVER_FILES:
+                return PROVERS + "/src/" + sub
             return R + "/src/" + sub
         return m[0]
 
@@ -1560,13 +1574,13 @@ def links(which):
         s = f.read_text()
         s = s.replace(
             "solana-squared-node|dreggference-node",
-            "solana-squared-node|solana-squared-runtime|solana-squared-rehearsal|solana-squared-web|dreggference-node",
+            "solana-squared-node|solana-squared-runtime|solana-squared-rehearsal|solana-squared-web|solana-squared-book|solana-squared-prover-market|dreggference-node",
         )
         s = change(
             s,
             "Runs cargo test --locked -p PACKAGE --lib with the remaining arguments.",
             """Runs cargo test --locked -p PACKAGE --lib with the remaining arguments.
-The node includes the runtime, rehearsal and web libraries. An unambiguous
+The node includes the runtime, rehearsal, web, book and prover libraries. An unambiguous
 module filter selects only its package.""",
         )
         write(
@@ -1576,8 +1590,8 @@ module filter selects only its package.""",
 if [[ "$package" == solana-squared-node ]]; then
     # libtest treats filters as substrings. Reuse the planner's module walk
     # to find overlaps in other packages, even on ignored tests. With
-    # additional arguments or an unknown filter retain all four.
-    packages+=(solana-squared-runtime solana-squared-rehearsal solana-squared-web)
+    # additional arguments or an unknown filter retain all packages with tests.
+    packages+=(solana-squared-runtime solana-squared-rehearsal solana-squared-web solana-squared-book solana-squared-prover-market)
     if [[ $# == 1 && "$1" != --no-run ]]; then
         owners=$(python3 -B - "$1" "${packages[@]}" <<'PY'
 import sys
@@ -1607,9 +1621,9 @@ exec cargo test "${options[@]}" "$@"
         plan = Path("scripts/change_plan.py")
         if plan.is_file() and "INCREMENTAL = {" in plan.read_text():
             added = (
-                [R, H, W, WEB]
+                [R, H, W, WEB, BOOK, PROVERS]
                 if which == "node"
-                else [V, L, O, APPS, TIBE, NOTES, CONSENSUS, "panzk-sequencing"]
+                else [V, L, O, APPS, TIBE, NOTES, CONTRACTS, CONSENSUS, "panzk-sequencing"]
             )
             edit(
                 plan,
@@ -2114,6 +2128,146 @@ pub const MOST_ROUND_BYTES: usize = 1 << 20;
         + "\n"
         + body.rstrip()
         + "\n",
+    )
+
+
+BOOK = "solana-squared-book"
+PROVERS = "solana-squared-prover-market"
+BOOK_FILES = ("book/flow_orders.rs", "book/note_log.rs")
+PROVER_FILES = ("prover_market.rs", "core/roots.rs", "core/roots_tests.rs")
+
+
+def provers():
+    original = inventory(R)
+    high = src(R)
+    for pkg, about in [
+        (BOOK, "SolanaSquared book data, sealed orders, note history and batch fees"),
+        (PROVERS, "SolanaSquared proof scheduling, offers and credit allocation"),
+    ]:
+        header = workspace(R, pkg, about)
+        deps = "panzk-zkvm = { workspace = true }\n"
+        if pkg == PROVERS:
+            deps += "solana-squared-book = { workspace = true }\n"
+            deps += (
+                "\n[dev-dependencies]\nblake3 = { workspace = true }\n"
+                + next(
+                    line
+                    for line in manifest(R).read_text().splitlines()
+                    if line.startswith("dsig-solana-wire = ")
+                )
+                + "\n"
+            )
+            deps += 'panzk-zkvm = { workspace = true, features = ["deterministic-testing", "session-fixtures"] }\n'
+        write(manifest(pkg), header + "\n[dependencies]\n" + deps)
+        edit(manifest(R), "[dependencies]\n", f"[dependencies]\n{pkg} = {{ workspace = true }}\n")
+        lockfile(R, pkg)
+    # The meter and the opened orders it accounts for live together. No
+    # dependency on any producer role, the executor, or payment authority.
+    write(src(BOOK) / "lib.rs", SPDX + "//! Shared book data and fee accounting.\npub mod book;\n")
+    p = high / "book.rs"
+    body, fees = take(
+        p.read_text(),
+        "/// An order of a locked batch, opened.",
+        "/// The trace bits of a transfer",
+        "pub use solana_squared_book::book::{FeeMeter, Unsealed};\n\n",
+    )
+    body = change(
+        body,
+        "mod flow_orders;\nmod note_log;\npub use note_log::NoteLog;",
+        "use solana_squared_book::book::flow_orders;\npub use solana_squared_book::book::NoteLog;",
+    )
+    body = change(
+        body,
+        "use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote, sealed_fee, trace_bits};",
+        """#[cfg(test)]
+use panzk_zkvm::solana_squared::economics::Usage;
+use panzk_zkvm::solana_squared::economics::{Prices, sealed_fee, trace_bits};""",
+    )
+    write(p, body)
+    write(
+        src(BOOK) / "book.rs",
+        SPDX
+        + """//! The fee meter records what signed orders contribute to a batch.
+use std::collections::BTreeMap;
+use panzk_zkvm::solana_squared::blind_seq::{Payload, SealedOrder};
+use panzk_zkvm::solana_squared::economics::{Prices, Usage, quote};
+
+pub mod flow_orders;
+mod note_log;
+pub use note_log::NoteLog;
+
+"""
+        + fees.replace("    fn add(", "    pub fn add(")
+        .replace("    fn blind(", "    pub fn blind(")
+        .rstrip()
+        + "\n",
+    )
+    for rel in BOOK_FILES:
+        old = high / rel
+        s = old.read_text().replace(
+            "    #[cfg(test)]\n    pub(crate) fn is_empty(", "    pub(crate) fn is_empty("
+        )
+        write(src(BOOK) / rel, s.replace("pub(super) ", "pub ").replace("pub(crate) ", "pub "))
+        old.unlink()
+    write(
+        src(PROVERS) / "lib.rs",
+        SPDX
+        + """//! Scheduling the proof tree and accounting for its work.
+use solana_squared_book::book;
+pub mod core;
+pub mod prover_market;
+""",
+    )
+    write(src(PROVERS) / "core.rs", SPDX + "pub mod roots;\npub use roots::Task;\n")
+    edit(
+        high / "lib.rs",
+        "pub mod prover_market;",
+        "pub use solana_squared_prover_market::prover_market;",
+    )
+    for rel in PROVER_FILES:
+        dest = src(PROVERS) / rel
+        dest.parent.mkdir(exist_ok=True)
+        (high / rel).rename(dest)
+    f = src(PROVERS) / "core/roots.rs"
+    edit(f, "pub(super) most: u64,", "most: u64,")
+    edit(
+        f,
+        "impl Roots {",
+        """impl Roots {
+    /// Batch limit observed by the idle policy.
+    pub fn most(&self) -> u64 {
+        self.most
+    }
+""",
+    )
+    f = high / "core/idle.rs"
+    write(f, f.read_text().replace("r.most.min(", "r.most().min(").replace("r.most <=", "r.most() <="))
+    # Keep the test of the installed room files in the runtime.
+    f = src(PROVERS) / "core/roots_tests.rs"
+    body, test = take(f.read_text(), "/// What is copied to a machine", "/// The shortest lease,")
+    write(f, body)
+    write(high / "core/roots_tests.rs", SPDX + test.rstrip() + "\n")
+    write(
+        high / "core/roots.rs",
+        SPDX
+        + """pub use solana_squared_prover_market::core::roots::*;
+
+#[cfg(test)]
+#[path = "roots_tests.rs"]
+mod tests;
+""",
+    )
+    gates(R, original, [R, BOOK, PROVERS])
+    f = Path("scripts/integrator.py")
+    s = f.read_text()
+    if s.count('"solana-squared-rehearsal", "solana-squared-runtime",') != 2:
+        raise ValueError("node integrator shortlist")
+    write(
+        f,
+        s.replace(
+            '"solana-squared-rehearsal", "solana-squared-runtime",',
+            '"solana-squared-book", "solana-squared-prover-market", "solana-squared-rehearsal", "solana-squared-runtime",',
+        ),
     )
 
 
@@ -3163,6 +3317,7 @@ if __name__ == "__main__":
         wire()
         rehearsals()
         web()
+        provers()
         links("node")
     elif sys.argv[1:] == ["ledger"]:
         ledger()
