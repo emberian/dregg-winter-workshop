@@ -543,7 +543,8 @@ def publish (initial : GuestMem) (u : Update) (current : GuestMem) : Option Gues
     if u.slot < n.toNat then
       (wd initial (table + 8 * u.slot)).bind fun p =>
         (wd initial (p.toNat + aLen)).bind fun old =>
-          if u.image.data.size ≤ old.toNat + growth ∧
+          -- Do not let an unwalked pointer select the heap or wrap around.
+          if u.image.data.size ≤ old.toNat + growth ∧ input ≤ p.toNat ∧ p.toNat + aOwner < 2^64 ∧
               wd initial (vInfos + 56 * u.info.val) = some (p + .ofNat aKey) ∧
               initial.load .b1 (.ofNat (vMetas + 16 * u.info.val + 8)) = some 1 then
             (Vault.write (u.payload old.toNat) (.ofNat (p.toNat + aOwner)) current).bind fun next =>
@@ -629,6 +630,76 @@ theorem account_return (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
   obtain ⟨_, out, same⟩ := Option.map_eq_some_iff.mp writes
   cases same
   exact publish_all_keeps wm K.flat out
+
+/-- Even between invocations, without another walk, a successful write
+targets the input region and the bounded length field in the info array.
+Neither range includes any of the five balances and counters. -/
+theorem publish_stable {initial : GuestMem} {u : Update}
+    (F : Flat m) (put : publish initial u m = some v) : Stable m v := by
+  unfold publish at put
+  obtain ⟨count, -, ok⟩ := Option.bind_eq_some_iff.mp put
+  split at ok
+  · obtain ⟨p, -, ok⟩ := Option.bind_eq_some_iff.mp ok
+    obtain ⟨old, -, ok⟩ := Option.bind_eq_some_iff.mp ok
+    split at ok
+    · rename_i fits
+      obtain ⟨mid, body, len⟩ := Option.bind_eq_some_iff.mp ok
+      have K := (write_ok F body).1
+      have H := store_keeps K.flat len
+      have low := fits.2.1
+      have high := fits.2.2.1
+      rw [lit_toNat high] at K
+      have max := u.info.isLt
+      have top : vInfos + 56 * maxCallAccounts ≤ sInput := by decide
+      have cap : sInput < 2^64 := by decide
+      rw [lit_toNat (by omega)] at H
+      have keep (q : Nat) (lo : sInput ≤ q) (hi : q + 8 ≤ input) : wd v q = wd m q := by
+        have small : input < 2^64 := by decide
+        refine (H.wd K.flat (by omega) ?_).trans (K.wd F (by omega) ?_)
+        · intro x hx
+          cases List.mem_singleton.mp hx
+          right
+          change vInfos + 56 * u.info.val + 16 + 8 ≤ q
+          omega
+        · intro x hx
+          cases List.mem_singleton.mp hx
+          left
+          exact Nat.le_trans hi (Nat.le_trans low (Nat.le_add_right _ _))
+      exact ⟨H.flat, keep _ (by decide) (by decide), keep _ (by decide) (by decide),
+        keep _ (by decide) (by decide), keep _ (by decide) (by decide), keep _ (by decide) (by decide)⟩
+    · cases ok
+  · cases ok
+
+theorem publish_all_stable {initial : GuestMem} {us : List Update}
+    (F : Flat m) (out : publishAll initial us m = some v) : Stable m v := by
+  induction us generalizing m with
+  | nil => cases out; exact ⟨F, rfl, rfl, rfl, rfl, rfl⟩
+  | cons u us ih =>
+    obtain ⟨z, one, rest⟩ := Option.bind_eq_some_iff.mp out
+    obtain ⟨Fz, a1, a2, a3, a4, a5⟩ := publish_stable F one
+    obtain ⟨Fv, b1, b2, b3, b4, b5⟩ := ih Fz rest
+    exact ⟨Fv, b1.trans a1, b2.trans a2, b3.trans a3, b4.trans a4, b5.trans a5⟩
+
+/-- Account images returned by any callee preserve the measurements.
+This holds for all invocation arities and repeated updates to one slot. -/
+theorem account_invocation_frame (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update)) :
+    InvocationFrame (Ran.runtimeOf clock rent (accountInvoke answer)) := by
+  intro vs a b F call
+  rw [Ran.runtime_invoke] at call
+  obtain ⟨us, -, writes⟩ := Option.bind_eq_some_iff.mp call
+  obtain ⟨_, out, same⟩ := Option.map_eq_some_iff.mp writes
+  cases same
+  exact publish_all_stable F out
+
+theorem account_measured_records (clock : Svm.ClockSysvar) (rent : Svm.RentSysvar)
+    (answer : List UInt64 → GuestMem → Option (List Update)) (F : Flat g)
+    {a : Nat} (whereOut : wd g (table + 8 * (Trampoline.before + 1)) = some (.ofNat a))
+    (lo : input ≤ a) (hi : a < 2^40)
+    (e : Trampoline.sweep.eval (Ran.runtimeOf clock rent (accountInvoke answer)) Trampoline.statements (n+1) d g = .ok m) :
+    Trampoline.Recorded m ∧ wd m sActual = Trampoline.actual.val g ∧ wd m sChange = Trampoline.unspent.val g ∧
+    wd m sSeq = wd g sSeq ∧ wd m sInput = wd g sInput ∧ wd m sOutput = wd g sOutput :=
+  measured_records Ran.runtime_tidy.tidy (account_invocation_frame clock rent answer) F whereOut lo hi e
 
 /-- A returned image whose growth would invade another account is rejected,
 including on later updates to the same slot. -/
@@ -873,7 +944,8 @@ theorem trampoline_accepted_claims_first {out : Assembled} (b : Trampoline.build
     len2, r2, t2, key2, read2, bytes2, i2⟩
 
 #assert_std_axioms before_claim checked first_bounds one_row row_loop trailer_frame between_frame
-  publish_keeps publish_all_keeps account_return tooth_return_growth svm_return
+  publish_keeps publish_all_keeps account_return publish_stable publish_all_stable
+  account_invocation_frame account_measured_records tooth_return_growth svm_return
   first_return between_calls tooth_oversize_after_claim input_key input_claim restore trampoline_accepted_claims_first
 
 end SolanaLift.Vault.CleanClosedWorld
