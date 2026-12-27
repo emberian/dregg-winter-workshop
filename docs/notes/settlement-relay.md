@@ -198,3 +198,26 @@ arguments. The receipt theorem uses a verifier that writes the state
 account. In [Wired.verifier](../../solana-lift/lean/SolanaLift/LastProof/Wired.lean)
 an uncut plan currently returns no such account. An uncut capacity run
 alone cannot serve as a vault receipt.
+
+The last step to the ledger is [RelayLedger](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3RelayLedger.lean).
+For an accepted, correctly registered child, `receipt_ledger` separates
+three outstanding cases from the kernel transition.
+
+* `ChildGap` records the accepted streams at this program and these
+  32 words with no successful execution at those words.
+* `ClosingGap` records a specific custody span run without the required
+  `Closing.Runs` for its checked child.
+* `Broken` is the ledger's existing compression failure.
+
+The positive case keeps the vault opening, inbox chain, exit tree, count,
+total and approval conditions. Given the next deposits at the old inbox
+cursor, it gives kernel actions, a valid successor state with the public
+post-root, exactly the stated exits and the new cursor. Direct custody
+uses the closed backend. The span backend retains the action count for
+forced calls, including the refund rule. These failure alternatives are
+real proof obligations. The reduction does not bound their probabilities.
+
+[The vault composition](../../solana-lift/lean/SolanaLift/Whole/RelayLedger.lean)
+uses the before and after roots and account bytes from the same clean
+settlement. It retains the earlier trace and opening obligations as
+well as both descriptor-collision alternatives.

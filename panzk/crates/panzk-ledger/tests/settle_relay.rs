@@ -145,12 +145,15 @@ fn run(book: &Path, swapped: &Path, cap: &SemTileCounts, d: &Descriptor, dir: &P
     let layout = book.build_plain_layout(&book.shape_in_room(cap)).unwrap();
     let params = FOLD_OPENING.policy().params(&layout).unwrap();
     let trees = Permutations::of_trees(&params, None);
+    let leaf_calls = params.queries * params.fold_schedule.len();
+    let tree_rows = 26 * (trees.nodes + trees.canopies) + 27 * trees.leaves - leaf_calls;
     println!(
-        "2^{} bits, folds {:?}, {} queries, {trees:?}, >= {} hashing rows before transcript",
+        "2^{} bits, rate 2^-{}, folds {:?}, {} queries, {trees:?}, {} tree rows before columns or transcript",
         layout.committed_vars(),
+        params.log_inv_rate,
         params.fold_schedule,
         params.queries,
-        64 + trees.trees() * 26
+        tree_rows
     );
     let swapped = SemVmProgram::from_lean_state_book_bytes(&fs::read(swapped).unwrap()).unwrap();
     let refused = swapped
@@ -278,9 +281,18 @@ fn registered_receipts_share_one_circuit() {
     emit(&relay, &[Path::new("--budget"), &span], &[]);
     emit(&verifier, &[&dest, &span], &[]);
     let (a, b) = (descriptor(&room), descriptor(&span));
-    emit(&relay, &[&dest], [a.digest(), b.digest()].as_flattened());
+    // Recompute names with the proved Lean duplex and insist the two
+    // descriptors pin the actual books. Cross-check Rust's word packing.
+    let native = dest.join("native");
+    fs::create_dir(&native).unwrap();
+    emit(&relay, &[Path::new("--register"), &dest, &room, &span], &keys.digest());
+    emit(&relay, &[&native], [a.digest(), b.digest()].as_flattened());
     emit(&relay, &[&swapped], [b.digest(), a.digest()].as_flattened());
     let book = "solana_squared_relay.semstate";
+    assert!(
+        fs::read(dest.join(book)).unwrap() == fs::read(native.join(book)).unwrap(),
+        "descriptor digest disagreement"
+    );
     let output = [dest.join("relay-room"), dest.join("relay-span")];
     for (d, path, out) in [(&a, &room, &output[0]), (&b, &span, &output[1])] {
         run(&dest.join(book), &swapped.join(book), &both(&a, &b), d, path, out);
@@ -289,8 +301,14 @@ fn registered_receipts_share_one_circuit() {
     for out in &output {
         emit(&relay, &[Path::new("--rows"), out], &[]);
     }
-    let rows = |dir: &Path| fs::read(dir.join("lastproof.rows")).unwrap();
-    assert!(rows(&output[0]) == rows(&output[1]), "the registration depends on which proof was used");
+    for file in ["lastproof.rows", "calls.txt", "cursors.txt"] {
+        let read = |dir: &Path| fs::read(dir.join(file)).unwrap();
+        assert!(read(&output[0]) == read(&output[1]), "{file} depends on which proof was used");
+    }
+    assert_ne!(
+        fs::read(output[0].join("frame.bin")).unwrap(),
+        fs::read(output[1].join("frame.bin")).unwrap()
+    );
 }
 
 // Exercise the descriptor cost calculation in the normal test gate.
