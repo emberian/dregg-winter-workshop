@@ -53,6 +53,7 @@ pub mod crosschain_solver;
 pub mod demo_seed;
 pub mod flow_claim;
 pub mod deploy;
+pub mod placement;
 pub mod doors;
 pub mod durable;
 pub mod dark_portfolio_rotation;

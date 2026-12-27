@@ -21,6 +21,7 @@ Solana² is a validity rollup on Solana, built so that rollups can settle inside
 | Run a ledger of your own inside a network | [Ledgers inside ledgers](ledgers.md) |
 | Keep a network's data yourself, and leave it without its operator | [Follow a network from outside](following.md) |
 | Watch a network, and get it back after a fault | [Monitoring and recovery](monitoring.md) |
+| Put it on several machines, so that any one can be lost with its disk | [A network on several machines](multi-host-ha.md) |
 | Know what to do when something fails, step by step | [Operator's runbook](runbook.md) |
 | Know which keys there are, where each belongs and how to move or lose one | [Keys](key-handling.md) |
 | Change a binary, a committee, a circuit or a program | [Upgrades](upgrades.md) |

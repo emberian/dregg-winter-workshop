@@ -403,6 +403,29 @@ pub enum Commands {
         #[command(subcommand)]
         action: LocalnetAction,
     },
+    /// Say which machine runs which node, and check that any one place can be lost for good with its disk: `deploy-systemd` takes the cluster that this writes.
+    Place {
+        /// The machines: docs/guide/multi-host-ha.md.
+        #[arg(long)]
+        hosts: PathBuf,
+        /// `cluster.toml` as `keygen` wrote it. Without one, a network of `--producers` and `--provers` is checked that is still to be made.
+        #[arg(long, conflicts_with_all = ["producers", "provers", "no_relays"], requires = "out")]
+        manifest: Option<PathBuf>,
+        /// Where the cluster goes that has the machines in it.
+        #[arg(long, requires = "manifest")]
+        out: Option<PathBuf>,
+        /// The program that is sent to the machines.
+        #[arg(long, requires = "manifest")]
+        binary: Option<PathBuf>,
+        #[arg(long, value_delimiter = ',', required_unless_present = "manifest")]
+        producers: Vec<u64>,
+        #[arg(long, default_value_t = 2)]
+        provers: u32,
+        #[arg(long)]
+        no_relays: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Write `systemd` user units and an idempotent SSH/rsync rollout script from `cluster.toml`.
     DeploySystemd {
         #[arg(long)]
@@ -1084,6 +1107,23 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
         }
         Commands::Journey { dir, manifest, payer_key, patience_s, no_private_orders } => {
             crate::journey::journey(&manifest.unwrap_or_else(|| dir.join("network.toml")), &dir, &payer_key, Duration::from_secs(patience_s), !no_private_orders)
+        }
+        Commands::Place { hosts, manifest, out, binary, producers, provers, no_relays, json } => {
+            use crate::placement::{Hosts, Parts, place, survey};
+            let hosts = Hosts::load(&hosts)?;
+            let survey = match manifest.zip(out) {
+                None => survey(&Parts { stakes: producers, provers, relays: !no_relays }, &hosts).map_err(|w| w.join("\n"))?,
+                Some((manifest, out)) => {
+                    let mut m = ClusterManifest::load(&manifest)?;
+                    let network = NetworkManifest::load(&m.network_manifest)?;
+                    let of = place(&mut m, &network, &hosts)?;
+                    m.binary_path = binary.unwrap_or(m.binary_path);
+                    m.save(&out)?;
+                    of
+                }
+            };
+            if json { println!("{}", survey.json()) } else { print!("{}", survey.text()) }
+            Ok(())
         }
         Commands::DeploySystemd { manifest, out_dir } => {
             for p in crate::deploy::emit_systemd_deployment(&ClusterManifest::load(manifest)?, &out_dir)? {

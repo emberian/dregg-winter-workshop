@@ -209,7 +209,7 @@ Resharing keeps the encryption key and replaces the shares, their signing keys a
 
 ## Several machines
 
-`keygen` writes `cluster.toml` with every node on this machine. Fill in each node's `ssh_host`, `ssh_user`, `remote_dir`, `bind_addr` and `public_url`. If an explorer or `solana-squared layers` runs on another machine than the light client, add `explorer_url` or `layers_url` at the top: where the light client reaches it. Then:
+To place them so that any one machine can be lost with its disk, follow [A network on several machines](multi-host-ha.md), which fills in the file below for you. By hand: `keygen` writes `cluster.toml` with every node on this machine. Fill in each node's `ssh_host`, `ssh_user`, `remote_dir`, `bind_addr` and `public_url`. If an explorer or `solana-squared layers` runs on another machine than the light client, add `explorer_url` or `layers_url` at the top: where the light client reaches it. Then:
 
 ```sh
 solana-squared deploy-systemd --manifest <dir>/cluster.toml --out-dir rollout
