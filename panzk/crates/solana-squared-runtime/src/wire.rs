@@ -894,6 +894,8 @@ pub enum AcrossProof {
     Proven(String),
     /// A move of a contract with a bounty (`step::contract`): its opening (`Opening::to_bytes`), which everybody reads, and the proof of it as in [`Self::Proven`].
     Contract { opening_hex: String, proof_hex: String },
+    /// A move of an agile-verifier account (`step::agile_book`) discharged on ClosingBook lane 18.
+    Agile { opening_hex: String, proof_hex: String },
     /// Hex of a public venue order (`Transition::node_bytes`). The batch proof checks its circuit.
     Mosaic(String),
     /// A one-time payment, optionally valid through a named slot.
@@ -918,7 +920,7 @@ impl AcrossLeg {
                 desc: VkDesc::Signer(crate::config::decode_hex_exact("signer_pubkey_hex", signer_pubkey_hex)?),
                 signature: crate::config::decode_hex_exact("signature_hex", signature_hex)?,
             },
-            AcrossProof::Proven(b) | AcrossProof::Contract { proof_hex: b, .. } => Proof::Proven(Box::new(ProgramCall::from_node_bytes(&bytes(b)?)?)),
+            AcrossProof::Proven(b) | AcrossProof::Contract { proof_hex: b, .. } | AcrossProof::Agile { proof_hex: b, .. } => Proof::Proven(Box::new(ProgramCall::from_node_bytes(&bytes(b)?)?)),
             AcrossProof::Mosaic(b) => Proof::Mosaic(Box::new(panzk_zkvm::solana_squared::step::closed::mosaic::Transition::from_node_bytes(&bytes(b)?)?)),
             AcrossProof::OneTime(_) => return Err("the step book checks this signature directly".into()),
             AcrossProof::Lane(b) => Proof::Lane(Box::new(LaneLeg::from_bytes(&bytes(b)?).ok_or("not a leg of a step's account")?)),
@@ -1398,6 +1400,16 @@ pub struct EvmPoolSpendWire {
 pub enum MempoolAction {
     /// A bound program whose immutable first circuit determines its floor.
     TreasuryOpen(crate::treasury::Policy),
+    /// Open a proof-settled agile-verifier account (`step::agile_book`) at commitment ZERO.
+    AgileOpen { terms_hex: String },
+    /// Execute a proof-settled agile-verifier move with optional L1 exits (`ClosingBook` lane 18).
+    AgileStep {
+        salt: Root,
+        legs: Vec<AcrossLeg>,
+        #[serde(default)]
+        exits: Vec<(String, u64)>,
+        fee: u64,
+    },
     /// Register a verifier key and create an account under it, at the address [`panzk_zkvm::solana_squared::step::home_of`] makes of the two and `number`.
     CreateAccount {
         vk: Root,

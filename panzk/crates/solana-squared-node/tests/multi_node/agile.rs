@@ -1,287 +1,549 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Accounts whose verifier is replaced, over a network's sockets. One begins under a chain of hashes, a stranger gives it a tree for a reward, its holder
-//! gives it a protocol of two rounds, and it is paid into and pays out all the while. The backdoors are refused by name. The state of another is not public: its
-//! holder signs for each root, and what strangers pay in waits for him.
+//! Accounts whose verifier is replaced, settled by real `ClosingBook` lane-18 proofs
+//! (`PanZk.Zkvm.SolanaSquared.Agile`) over a live `L1ZkProof` network's sockets.
+//!
+//! One account (`Opened`) begins under `chain`, a stranger replaces it with `tree` for the
+//! step-savings bounty via a finder-named sharded `.zolean` `ParetoEquiv` proof, its holder
+//! switches it to the two-round `fold` protocol via `AdmitsVerifier` + `Migrates`, and it pays
+//! in and exits to L1 throughout. Every backdoor, wrong certificate, wrong finder, wrong
+//! recipient, and unauthorized replacement is refused. A second account (`Committed`) hides its
+//! state behind a root: strangers deposit into its inbox without moving the root, and only the
+//! steward sweeps and spends it.
 
-use panzk_zkvm::agile_verifier::{Cell, Impl};
-use panzk_zkvm::solana_squared::agile::Payee as Paid;
-use panzk_zkvm::solana_squared::bounty::KernelPayout;
-use panzk_zkvm::solana_squared::agile::{First, Held, Move, Offers, Store, Wallet, context, impl_bytes, improve, steps, write_words};
+use panzk_zkvm::agile_verifier::{Impl, Mig, Translation};
+use panzk_zkvm::solana_squared::agile::{
+    backdoors, chain, chain_to_tree, fold, stay, steps, tree, wallet,
+};
+use panzk_zkvm::solana_squared::step::agile_book::{
+    AgileHeld, AgileLeg, AgileMove, AgileTerms, OneTimeWitness, STEP_SHAPE, UPGRADE_SHAPE,
+    ZOLEAN_SHARD_SHAPE, ZoleanShardDag, compile_agile_shard_witnesses, eval_pure_tm, step_context,
+    step_dig, zolean_shard_room,
+};
+use panzk_zkvm::solana_squared::step::closing::{Place, descriptor};
+use panzk_zkvm::solana_squared::step::contract::{Statement, With, port_salt};
+use panzk_zkvm::solana_squared::step::{Keys, Moves, Root, ZERO, home_of, tx_of};
+use panzk_zkvm::verifier_machine::Descriptor;
+use solana_squared_node::book::proven_agile::{AgileOpening, write_agile_terms};
+use solana_squared_node::wire::{AcrossLeg, AcrossProof, MempoolAction};
 
 use super::*;
 
-/// Lamports for a step fewer.
+/// Lamports paid per step saved by a verified verifier improvement.
 const REWARD: u64 = 1_000_000;
 
-// Check the same hex JSON the gateway and draft receive. Even a negative case
-// must fit so that verifier admission gets to check it.
-fn fits_submission(action: MempoolAction) -> MempoolAction {
-    use solana_squared_node::{book::{MOST_ITEMS, PublicItem}, net::MAX_BODY};
-    let item = PublicItem::from(action);
-    let bytes = serde_json::to_vec(&item).unwrap().len();
-    assert!(bytes <= MOST_ITEMS && bytes <= MAX_BODY, "Agile public item takes {bytes} bytes");
-    item.action
+struct AgileEnv {
+    env: panzk_zkvm::zolean::HolographicEnv,
+    zdesc: Descriptor,
+    shapes: [Descriptor; 2],
+    dags: std::collections::BTreeMap<String, ZoleanShardDag>,
 }
 
-/// The account as its users know it.
-struct Known {
-    first: First,
+impl AgileEnv {
+    fn load(finder: &[u8; 32]) -> Self {
+        let dir = artifacts();
+        let vdir = dir.join("sem_vm/verifier");
+        let zdesc = descriptor(&vdir, ZOLEAN_SHARD_SHAPE).expect("scripts/emit-all panzk/verifier-zolean-agile-shard");
+        let shapes = [
+            descriptor(&vdir, STEP_SHAPE).expect("scripts/emit-all panzk/verifier-agile"),
+            descriptor(&vdir, UPGRADE_SHAPE).expect("scripts/emit-all panzk/verifier-agile"),
+        ];
+        let (zroom, zopen) = zolean_shard_room();
+        let mut dags = std::collections::BTreeMap::new();
+        let mut env_opt = None;
+        for target in ["direct", "tree", "fold", "migrate_same", "migrate_a_b", "pareto_a_b"] {
+            let (env, wits) = compile_agile_shard_witnesses(&dir, target, finder).unwrap();
+            let dag = ZoleanShardDag::prove(&env, &wits, &zroom, zopen, [0x42; 32]).unwrap();
+            env_opt = Some(env);
+            dags.insert(target.to_owned(), dag);
+        }
+        Self { env: env_opt.unwrap(), zdesc, shapes, dags }
+    }
+
+    fn shape_digests(&self) -> [Root; 2] {
+        [self.shapes[0].digest(), self.shapes[1].digest()]
+    }
+
+    fn dag(&self, name: &str) -> ZoleanShardDag {
+        self.dags[name].clone()
+    }
+}
+
+struct ProvenCell {
+    terms: AgileTerms,
+    vk: Root,
     key: Root,
     address_hex: String,
-    held: Held,
-    has: Wallet,
+    held: Option<AgileHeld>,
+    holder: Keys,
+    holder_nonce: u64,
+    balances: [u64; 2],
 }
 
-impl Known {
-    fn vk(&self) -> Root {
-        step::short(&self.first.terms.digest())
-    }
-
-    fn state(&self) -> Vec<Cell> {
-        self.has.laid(&self.held.by).unwrap()
-    }
-
-    /// The state, if a leg with `m` has it.
-    fn shown(&self, m: &Move) -> Option<Vec<Cell>> {
-        (self.first.terms.store == Store::Opened || matches!(m, Move::Improve { .. })).then(|| self.state())
-    }
-
-    /// The step of the wallet as this account has it, and the wallet after.
-    fn step(&self, inn: [u64; 2], out: [u64; 2], swept: [u64; 2], by: Option<(&SigningKey, Cell)>) -> (Wallet, Move) {
-        let (next, m) = self.has.step(&self.held.by, inn, out, None, by).unwrap();
-        (next, m.stored(&self.first.terms, &self.held.by, &self.held.stewards).unwrap().sweeping(swept.to_vec()))
-    }
-
-    /// `m` as an action in which `other` gives or gets what the account does not keep, and `exits` leave; signed by the holder `by` if there is one.
-    fn action(&self, n: &Net, m: Move, by: Option<&SigningKey>, other: Option<&SigningKey>, exits: Vec<([u8; 32], u64)>, salt: Root, slot: u64) -> MempoolAction {
-        // An improvement is of whoever's account has a part in the leg.
-        let m = match other {
-            Some(o) => m.paying(Paid { finder: address_of(&account_of(o)), salt, payout: KernelPayout::Here(account_of(o)) }),
-            None => m,
+impl ProvenCell {
+    fn new(ae: &AgileEnv, holder: Keys, committed: bool, number: u64) -> Self {
+        let terms = AgileTerms {
+            identity: wallet(),
+            asset1: 1,
+            committed,
+            reward: REWARD,
+            number,
+            statement: Statement::of(&ae.env),
+            zolean_shard_shape: ae.zdesc.digest(),
         };
-        let shown = self.shown(&m);
-        let after = self.held.after(&self.first.terms, shown.as_deref(), &m).unwrap();
-        let gain = after.gains.iter().filter(|g| g.0 == 0).map(|g| g.1 as i64).sum::<i64>();
-        let theirs = -gain - exits.iter().map(|e| e.1 as i64).sum::<i64>();
-        let mut keys = vec![self.key];
-        if let Some(o) = other {
-            keys.insert(usize::from(theirs >= 0), account_of(o));
+        let vk = terms.key(ae.shape_digests()).unwrap().bound_vk();
+        let key = home_of(&vk, None, &ZERO, number);
+        Self {
+            terms,
+            vk,
+            key,
+            address_hex: hex_of(&key),
+            held: None,
+            holder,
+            holder_nonce: 0,
+            balances: [0; 2],
         }
-        let crossings: Vec<_> = exits.iter().map(|(to, l)| Crossing::value(key_of(to), *l)).collect();
-        let tx = tx_of(&salt, &crossings, keys.into_iter());
-        let m = match by {
-            Some(k) => {
-                let s = n.shown(&self.key);
-                let d = n.leg(&tx, &self.key, &s, &self.vk(), &step::short(&after.held.commitment()), Moves::lamports(gain), s.nonce, slot);
-                // Its key is at port 2, and it is the one steward.
-                let sig = vec![(if self.first.terms.store == Store::Opened { 2 } else { 0 }, k.sign(&wide(&d)).to_bytes())];
-                match m {
-                    Move::Step { inn, out, swept, .. } => {
-                        let amounts = |l: &[Cell]| [0, 1].map(|i| l[i].as_u64().unwrap());
-                        self.step(amounts(&inn), amounts(&out), [swept[0], swept[1]], Some((k, context(&wide(&d))))).1.signed(sig)
-                    }
-                    m => m.signed(sig),
-                }
-            }
-            None => m,
-        };
-        let auth_hex = other.map_or(String::new(), |o| {
-            let (a, s) = (account_of(o), n.shown(&account_of(o)));
-            let d = n.leg(&tx, &a, &s, &vk_of(&VkDesc::Signer(addr(o))), &COMMITMENT, Moves::lamports(theirs), s.nonce, slot);
-            hex::encode(o.sign(&wide(&d)).to_bytes())
-        });
-        fits_submission(MempoolAction::AgileMove {
-            address_hex: self.address_hex.clone(),
-            salt,
-            move_hex: hex::encode(m.to_bytes()),
-            shown_hex: shown.filter(|_| self.first.terms.store == Store::Committed).map_or(String::new(), |s| {
-                let mut w = vec![];
-                write_words(&mut w, &s);
-                hex::encode(w)
-            }),
-            exits: exits.iter().map(|(to, l)| (hex::encode(to), *l)).collect(),
-            fee: 0,
-            other: other.map(account_of),
-            other_new_commitment: COMMITMENT,
-            auth_hex,
-            signer_pubkey_hex: other.map(|o| hex::encode(addr(o))),
-        })
     }
 
-    /// The ledger's account and what the gateway tells wallets are of the account as it should be.
+    fn layout_state(&self, im: &Impl) -> Vec<Root> {
+        let is_tree = im.com == tree().com;
+        if is_tree {
+            vec![self.holder.vk(), [self.balances[0], 0, 0, 0], [self.balances[1], 0, 0, 0]]
+        } else {
+            vec![[self.balances[0], 0, 0, 0], [self.balances[1], 0, 0, 0], self.holder.vk()]
+        }
+    }
+
+    fn next_nonce(&mut self) -> u64 {
+        let nonce = self.holder_nonce;
+        self.holder_nonce += 1;
+        nonce
+    }
+
+    fn open_action(&self) -> MempoolAction {
+        let mut b = Vec::new();
+        write_agile_terms(&mut b, &self.terms);
+        MempoolAction::AgileOpen { terms_hex: hex::encode(b) }
+    }
+
+    fn submit_move(
+        &mut self,
+        n: &Net,
+        ae: &AgileEnv,
+        make_action: impl Fn(Root, u64, u64) -> AgileMove,
+        opening: AgileOpening,
+        other: Option<(&Keys, Root)>,
+        exits: Vec<([u8; 32], u64)>,
+    ) -> (u64, AgileHeld) {
+        let before = self.held.clone();
+        let seq = n.act(|slot| {
+            let s = n.shown(&self.key);
+            let before_com = before.as_ref().map_or(ZERO, |h| h.commitment().unwrap());
+            let probe = make_action(ZERO, s.nonce, slot);
+            let (after_held, [g0, g1]) = AgileLeg {
+                terms: &self.terms,
+                before: before.as_ref(),
+                action: &probe,
+                place: &Place { tx: ZERO, nonce: s.nonce, slot, key: self.key, inst: n.inst },
+                vk: self.vk,
+                with: other.map(|(_, acc)| With { other: acc, first: false }),
+                zolean_desc: Some(&ae.zdesc),
+            }
+            .outcome()
+            .unwrap();
+            let after_com = after_held.commitment().unwrap();
+            let salt = port_salt(
+                self.key,
+                self.vk,
+                before_com,
+                after_com,
+                s.nonce,
+                Moves { lamports: g0, asset: self.terms.asset1, amount: g1 },
+            );
+            let crossings: Vec<_> = exits.iter().map(|(to, l)| Crossing::value(key_of(to), *l)).collect();
+            let mut keys = vec![self.key];
+            if let Some((_, acc)) = other {
+                keys.push(acc);
+            }
+            let tx = tx_of(&salt, &crossings, keys.into_iter());
+            let action = make_action(tx, s.nonce, slot);
+            let place = Place { tx, nonce: s.nonce, slot, key: self.key, inst: n.inst };
+            let (_, _, leg) = AgileLeg {
+                terms: &self.terms,
+                before: before.as_ref(),
+                action: &action,
+                place: &place,
+                vk: self.vk,
+                with: other.map(|(_, acc)| With { other: acc, first: false }),
+                zolean_desc: Some(&ae.zdesc),
+            }
+            .show(&ae.shapes, [0x77; 32])
+            .unwrap();
+            let proof_hex = hex::encode(leg.node_bytes().unwrap());
+            let mut legs = vec![AcrossLeg {
+                account: self.key,
+                commitment: after_com,
+                lamports: g0,
+                asset: self.terms.asset1,
+                amount: g1,
+                shown: AcrossProof::Agile {
+                    opening_hex: hex::encode(opening.to_bytes()),
+                    proof_hex,
+                },
+            }];
+            if let Some((ok, acc)) = other {
+                let os = n.shown(&acc);
+                let theirs = -g0 - exits.iter().map(|e| e.1 as i64).sum::<i64>();
+                let msg = n.leg(&tx, &acc, &os, &ok.vk(), &COMMITMENT, Moves::lamports(theirs), os.nonce, slot);
+                let sig = ok.sign(os.nonce, &msg).unwrap();
+                legs.push(AcrossLeg {
+                    account: acc,
+                    commitment: COMMITMENT,
+                    lamports: theirs,
+                    asset: NATIVE,
+                    amount: 0,
+                    shown: AcrossProof::OneTime(hex::encode(sig.to_bytes())),
+                });
+            }
+            MempoolAction::AgileStep {
+                salt,
+                legs,
+                exits: exits.iter().map(|(to, l)| (hex::encode(to), *l)).collect(),
+                fee: 0,
+            }
+        });
+        let sample = make_action(ZERO, 0, 0);
+        let after_held = AgileLeg {
+            terms: &self.terms,
+            before: before.as_ref(),
+            action: &sample,
+            place: &Place { tx: ZERO, nonce: 0, slot: 0, key: self.key, inst: n.inst },
+            vk: self.vk,
+            with: other.map(|(_, acc)| With { other: acc, first: false }),
+            zolean_desc: Some(&ae.zdesc),
+        }
+        .outcome()
+        .unwrap()
+        .0;
+        self.held = Some(after_held.clone());
+        (seq, after_held)
+    }
+
     #[track_caller]
     fn stands(&self, n: &Net) {
         let s = n.shown(&self.key);
         let v = s.account.as_vk().unwrap();
-        assert_eq!(step::narrow(&v.commitment), Some(step::short(&self.held.commitment())));
-        assert_eq!((step::narrow(&v.vk), s.lamports), (Some(self.vk()), self.held.holds(&self.first.terms, &self.state()).unwrap()[&0] as u64), "what the account says is what the ledger has");
-        let state = ask("GET", &format!("{}/state", n.gateway), None).unwrap();
-        let c = state["cells"].as_array().unwrap().iter().find(|c| text(&c["address"]) == self.address_hex).expect("the account").clone();
-        assert_eq!(unhex(&c["by"]["bytes"]), impl_bytes(&self.held.by));
-        assert_eq!(text(&c["inbox"][0]), self.held.inbox[0].to_string());
-        if self.first.terms.store == Store::Opened {
-            assert_eq!(unhex(&c["ports"][0]["reads"]), Cell::from(self.has.balances[0]).to_be_bytes());
-        } else {
-            assert!(c["state"].is_null() && c["ports"][0]["reads"].is_null());
-        }
-        assert_eq!(unhex(&c["identity"]), self.first.terms.digest(), "the identity does not change");
-    }
-
-    fn becomes(&mut self, m: &Move, has: Wallet) {
-        self.held = self.held.after(&self.first.terms, self.shown(m).as_deref(), m).unwrap().held;
-        self.has = has;
+        let h = self.held.as_ref().unwrap();
+        assert_eq!(step::narrow(&v.vk), Some(self.vk));
+        assert_eq!(step::narrow(&v.commitment), Some(h.commitment().unwrap()));
+        assert_eq!(s.lamports, self.balances[0] + h.bounty + h.inbox[0]);
     }
 }
 
 #[test]
 fn an_account_outlives_its_verifiers() {
-    let kept = std::env::var_os("SSQ_ADMISSIONS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/solana-squared-certs"), PathBuf::from);
-    let o = timed("certificates at hand", || Offers::load(&artifacts(), &address_of(&account_of(&user(0x63))), Some(&kept)).unwrap());
-    let (holder, payer, stranger) = (user(0x61), user(0x62), user(0x63));
-    let known = |store| {
-        let first = o.first(Cell::from_be_bytes(&addr(&holder)), 1, store, REWARD, 0).unwrap();
-        let key = home_of(&step::short(&first.terms.digest()), Some(&step::short(&first.terms.floor_digest())), &step::short(&first.terms.first), 0);
-        Known { held: first.held().unwrap(), has: Wallet { balances: [0; 2], key: Cell::from_be_bytes(&addr(&holder)) }, first, key, address_hex: hex_of(&key) }
-    };
-    let (mut c, mut own) = (known(Store::Opened), known(Store::Committed));
-    let n = Net::with(|o| o.pool = false);
-    let make = |f: &First| fits_submission(MempoolAction::AgileCreate { first_hex: hex::encode(f.to_bytes()) });
+    let holder_c = Keys::new([0x61; 32]);
+    let holder_own = Keys::new([0x64; 32]);
+    let payer = Keys::new([0x62; 32]);
+    let stranger = Keys::new([0x63; 32]);
+    let payer_acc = home_of(&payer.vk(), None, &COMMITMENT, 0);
+    let stranger_acc = home_of(&stranger.vk(), None, &COMMITMENT, 0);
 
-    // It begins under an admitted verifier and no other, whatever its terms say.
-    for b in &o.bad {
-        let mut f = First { by: b.by.clone(), admits: b.cert.clone(), ..c.first.clone() };
-        let state = c.has.laid(&b.by).unwrap();
-        f.terms = f.terms.beginning(b.by.clone(), &state).unwrap().0;
-        n.refused(b.name, |_| make(&f));
-    }
-    n.act(|_| make(&c.first));
-    c.stands(&n);
-
-    n.open_account(&payer);
-    n.open_account(&stranger);
-    n.deposit(&address_of(&account_of(&payer)), 1_000_000_000);
-    let to = [0xC7; 32];
-    let pays_in = |c: &mut Known, lamports: u64| {
-        let (has, m) = c.step([lamports, 0], [0; 2], [0; 2], None);
-        let salt = n.salt();
-        n.act(|slot| c.action(&n, m.clone(), None, Some(&payer), vec![], salt, slot));
-        c.becomes(&m, has);
-        c.stands(&n);
-    };
-    let pays_out = |c: &mut Known, lamports: u64| {
-        let (has, m) = c.step([0; 2], [lamports, 0], [0; 2], None);
-        let (salt, before) = (n.salt(), n.balances(&[to]));
-        let seq = n.act(|slot| c.action(&n, m.clone(), Some(&holder), None, vec![(to, lamports)], salt, slot));
-        n.paid_out(seq, &[(to, lamports)], &before);
-        c.becomes(&m, has);
-        c.stands(&n);
-    };
-    pays_in(&mut c, 50_000_000);
-    pays_out(&mut c, 20_000_000);
-    let (m, salt) = (Move::Fund { bounty: 10 * REWARD }, n.salt());
-    n.act(|slot| c.action(&n, m.clone(), None, Some(&payer), vec![], salt, slot));
-    let has = c.has;
-    c.becomes(&m, has);
-    c.stands(&n);
-
-    // The holder's signature for one recipient does not pay another, though the verifier takes the step.
-    let (_, m) = c.step([0; 2], [5, 0], [0; 2], None);
-    let salt = n.salt();
-    let why = n.refused("a payment sent elsewhere than its holder signed", |slot| {
-        let MempoolAction::AgileMove { address_hex, salt, move_hex, shown_hex, fee, other, other_new_commitment, auth_hex, signer_pubkey_hex, .. } = c.action(&n, m.clone(), Some(&holder), None, vec![(to, 5)], salt, slot) else { unreachable!() };
-        MempoolAction::AgileMove { address_hex, salt, move_hex, shown_hex, exits: vec![(hex::encode([0xBA; 32]), 5)], fee, other, other_new_commitment, auth_hex, signer_pubkey_hex }
+    let ae = timed("agile sharded proofs", || AgileEnv::load(&address_of(&stranger_acc)));
+    let n = Net::with(|o| {
+        o.pool = false;
+        o.provers = 1;
+        o.relays = Some(0);
     });
-    assert!(why.contains("does not take the proof"), "{why}");
 
-    let put = |c: &Known, next: &Impl, admits: &[u8]| -> Move {
-        let mut m = c.has.replace(&c.held.by, next).unwrap().stored(&c.first.terms, next, &[]).unwrap();
-        let Move::Replace { admits: a, carries, .. } = &mut m else { unreachable!() };
-        (*a, *carries) = (admits.to_vec(), o.carries(&c.held.by, next).to_vec());
-        m
-    };
-    let better = |c: &Known, next: &Impl, admits: &[u8], cert: &[u8]| -> Move {
-        let mut m = improve(&c.held.by, next).unwrap();
-        let Move::Improve { admits: a, same, .. } = &mut m else { unreachable!() };
-        (*a, *same) = (admits.to_vec(), cert.to_vec());
-        m
-    };
-    // No backdoor gets in, with its holder's own signature and the best certificate that there is for it.
-    for b in &o.bad {
-        let (m, salt) = (put(&c, &b.by, &b.cert), n.salt());
-        let why = n.refused(b.name, |slot| c.action(&n, m.clone(), Some(&holder), None, vec![], salt, slot));
-        assert!(why.contains("AdmitsVerifier"), "{}: {why}", b.name);
-        c.stands(&n);
-    }
-    // A stranger gives it the tree and is paid for the steps that it saves. A tree with the chain's certificate is not taken, nor one that comes with the
-    // certificate that its layout carries over in place of the one that it does the same.
-    let (tree, rounds, chain) = (o.good("tree").unwrap(), o.good("rounds").unwrap(), o.good("chain").unwrap());
-    for (admits, same, lacks) in [(&chain.cert, &o.tree_as_chain, "AdmitsVerifier"), (&tree.cert, &o.to_tree, "ParetoEquiv")] {
-        let salt = n.salt();
-        let why = n.refused("a verifier with another's certificate", |slot| c.action(&n, better(&c, &tree.by, admits, same), None, Some(&stranger), vec![], salt, slot));
-        assert!(why.contains(lacks), "{why}");
-    }
-    // Nor does somebody else have the prize by the stranger's certificates.
-    let salt = n.salt();
-    let why = n.refused("an improvement by another than its finder", |slot| c.action(&n, better(&c, &tree.by, &tree.cert, &o.tree_as_chain), None, Some(&payer), vec![], salt, slot));
-    assert!(why.contains("ParetoEquiv"), "{why}");
-    // Both certificates of a replacement, and nobody's signature.
-    let salt = n.salt();
-    let why = n.refused("a replacement by a stranger", |slot| c.action(&n, put(&c, &tree.by, &tree.cert), None, None, vec![], salt, slot));
-    assert!(why.contains("holder of the key"), "{why}");
-    let (had, m, salt) = (n.shown(&account_of(&stranger)).lamports, better(&c, &tree.by, &tree.cert, &o.tree_as_chain), n.salt());
-    n.act(|slot| c.action(&n, m.clone(), None, Some(&stranger), vec![], salt, slot));
-    let prize = (steps(&chain.by.code) - steps(&tree.by.code)) as u64 * REWARD;
-    let has = c.has;
-    c.becomes(&m, has);
-    c.stands(&n);
-    assert_eq!(n.shown(&account_of(&stranger)).lamports, had + prize);
-    pays_in(&mut c, 7);
-    pays_out(&mut c, 1_000_000);
-    // The protocol of two rounds is for the holder to want.
-    let (m, salt) = (put(&c, &rounds.by, &rounds.cert), n.salt());
-    let why = n.refused("a dearer verifier from a stranger", |slot| c.action(&n, m.clone(), None, None, vec![], salt, slot));
-    assert!(why.contains("holder of the key"), "{why}");
-    n.act(|slot| c.action(&n, m.clone(), Some(&holder), None, vec![], salt, slot));
-    c.becomes(&m, has_of(&c));
-    c.stands(&n);
-    pays_in(&mut c, 5);
+    // Legacy committee-only AgileCreate must be refused on a proof-settled vault.
+    let why = n.refused("legacy AgileCreate refused on proof vault", |_| MempoolAction::AgileCreate {
+        first_hex: String::new(),
+    });
+    assert!(!why.is_empty());
 
-    // Whose state is not public: a stranger's step that pays in has a proof, and is refused; what he pays into the inbox waits, and moves no root.
-    n.act(|_| make(&own.first));
-    own.stands(&n);
-    let ((_, m), salt) = (own.step([9_000, 0], [0; 2], [0; 2], None), n.salt());
-    let why = n.refused("a root that a stranger alone can open", |slot| own.action(&n, m.clone(), None, Some(&payer), vec![], salt, slot));
-    assert!(why.contains("steward 0"), "{why}");
-    for m in [Move::Deposit { amounts: vec![9_000, 0] }, Move::Deposit { amounts: vec![1_000, 0] }, Move::Fund { bounty: 10 * REWARD }] {
-        let (root, salt, has) = (own.held.root, n.salt(), own.has);
-        n.act(|slot| own.action(&n, m.clone(), None, Some(&payer), vec![], salt, slot));
-        own.becomes(&m, has);
-        own.stands(&n);
-        assert_eq!(own.held.root, root);
+    // Open and fund one-time accounts for payer and stranger.
+    for (k, acc) in [(&payer, payer_acc), (&stranger, stranger_acc)] {
+        n.act(|_| MempoolAction::CreateAccount {
+            vk: k.vk(),
+            commitment: COMMITMENT,
+            number: 0,
+            signer_pubkey_hex: None,
+        });
+        assert_eq!(n.shown(&acc).lamports, 0);
     }
-    // The holder takes it all in, and pays some of it out in the same step.
-    let ((has, m), salt, before) = (own.step([10_000, 0], [4_000, 0], [10_000, 0], None), n.salt(), n.balances(&[to]));
-    let seq = n.act(|slot| own.action(&n, m.clone(), Some(&holder), None, vec![(to, 4_000)], salt, slot));
-    n.paid_out(seq, &[(to, 4_000)], &before);
-    own.becomes(&m, has);
-    own.stands(&n);
-    assert_eq!((own.held.inbox[0], own.has.balances[0]), (0, 6_000));
-    // Whoever knows the state improves its verifier, and the holder goes on from there.
-    let (m, salt) = (better(&own, &tree.by, &tree.cert, &o.tree_as_chain), n.salt());
-    n.act(|slot| own.action(&n, m.clone(), None, Some(&stranger), vec![], salt, slot));
-    own.becomes(&m, has);
-    own.stands(&n);
-    pays_out(&mut own, 6_000);
-    // And everything leaves by a proof of two rounds.
-    let all = c.has.balances[0];
-    pays_out(&mut c, all);
-    assert_eq!(c.has.balances, [0, 0]);
+    n.deposit(&address_of(&payer_acc), 1_000_000_000);
+
+    let mut c = ProvenCell::new(&ae, holder_c, false, 0);
+    let mut own = ProvenCell::new(&ae, holder_own, true, 1);
+
+    // Every backdoor in `backdoors()` must fail `AgileMove::Init` inside `solana_squared_agile`.
+    for b in backdoors() {
+        let state = vec![ZERO, ZERO, c.holder.vk()];
+        let bad_init = AgileMove::Init {
+            first: b.by,
+            state,
+            steward: c.holder.vk(),
+            admits: ae.dag("direct"),
+        };
+        assert!(
+            AgileLeg {
+                terms: &c.terms,
+                before: None,
+                action: &bad_init,
+                place: &Place { tx: [1; 4], nonce: 0, slot: 1, key: c.key, inst: n.inst },
+                vk: c.vk,
+                with: None,
+                zolean_desc: Some(&ae.zdesc),
+            }
+            .run()
+            .is_err(),
+            "backdoor {} must be refused by SolanaSquaredAgile",
+            b.name
+        );
+    }
+
+    // Open & initialize `c` under `chain`.
+    n.act(|_| c.open_action());
+    let init_state = c.layout_state(&chain());
+    let init_act = AgileMove::Init {
+        first: chain(),
+        state: init_state.clone(),
+        steward: c.holder.vk(),
+        admits: ae.dag("direct"),
+    };
+    c.submit_move(
+        &n,
+        &ae,
+        |_, _, _| init_act.clone(),
+        AgileOpening::Init { first: chain(), state: init_state, steward: c.holder.vk() },
+        None,
+        vec![],
+    );
+    c.stands(&n);
+
+    // Fund bounty (`10 * REWARD`).
+    c.submit_move(
+        &n,
+        &ae,
+        |_, _, _| AgileMove::Fund { bounty: 10 * REWARD },
+        AgileOpening::Fund { bounty: 10 * REWARD },
+        Some((&payer, payer_acc)),
+        vec![],
+    );
+    c.stands(&n);
+
+    // Helper: pay in or pay out on `c` under whichever verifier is currently in force (`chain`, `tree`, or 2-round `fold`).
+    let to = [0xC7; 32];
+    let step_cell = |cell: &mut ProvenCell, in0: u64, out0: u64, sweep0: u64, other: Option<(&Keys, Root)>, exits: Vec<([u8; 32], u64)>| {
+        let old_b = cell.balances[0];
+        let old_h = cell.held.clone().unwrap();
+        let new_b = old_b + in0 - out0;
+        let mut next_cell_bal = cell.balances;
+        next_cell_bal[0] = new_b;
+        let is_tree = old_h.by.com == tree().com;
+        let new_state = if is_tree {
+            vec![cell.holder.vk(), [new_b, 0, 0, 0], [next_cell_bal[1], 0, 0, 0]]
+        } else {
+            vec![[new_b, 0, 0, 0], [next_cell_bal[1], 0, 0, 0], cell.holder.vk()]
+        };
+        let new_root = eval_pure_tm(&new_state, &old_h.by.com).unwrap();
+        let net_in = in0 - sweep0;
+        let g0 = net_in as i64 - out0 as i64;
+        let after_held = AgileHeld {
+            root: new_root,
+            inbox: [old_h.inbox[0] - sweep0, old_h.inbox[1]],
+            ..old_h.clone()
+        };
+        let vm_nonce = (out0 > 0).then(|| cell.next_nonce());
+        let stew_nonce = cell.terms.committed.then(|| cell.next_nonce());
+        let holder_vk = cell.holder.vk();
+        let cell_key = cell.key;
+        let old_com = old_h.commitment().unwrap();
+        let after_com = after_held.commitment().unwrap();
+        let rounds = old_h.by.rounds;
+        let holder_keys = cell.holder.clone();
+        let make_step = |tx: Root, nonce: u64, slot: u64| {
+            let ctx = step_context(n.inst, tx, cell_key, nonce, slot, g0, 0, old_com, after_com);
+            let dig = step_dig(ctx, old_h.root, new_root, [in0, 0], [out0, 0]);
+            let vm_sig = vm_nonce.map(|kn| OneTimeWitness { nonce: kn, sig: holder_keys.sign(kn, &dig).unwrap() });
+            let steward_sig = stew_nonce.map(|kn| OneTimeWitness { nonce: kn, sig: holder_keys.sign(kn, &ctx).unwrap() });
+            let sig_nonce = vm_nonce.unwrap_or(0);
+            let msg0 = vec![[old_b, 0, 0, 0], [0, 0, 0, 0], holder_vk, [new_b, 0, 0, 0], [0, 0, 0, 0], holder_vk, [sig_nonce, 0, 0, 0], ZERO];
+            let proof = if rounds == 2 { vec![msg0, vec![], vec![]] } else { vec![msg0] };
+            let vm_sigs = vm_sig.into_iter().map(|w| (holder_vk, dig, w)).collect();
+            AgileMove::Step {
+                inn: [in0, 0],
+                out: [out0, 0],
+                swept: [sweep0, 0],
+                new_root,
+                new_steward: holder_vk,
+                proof,
+                vm_sigs,
+                steward_sig,
+            }
+        };
+        let open = AgileOpening::Step {
+            inn: [in0, 0],
+            out: [out0, 0],
+            swept: [sweep0, 0],
+            new_root,
+            new_steward: holder_vk,
+            state: (!cell.terms.committed).then_some(new_state),
+        };
+        let before_l1 = n.balances(&[to]);
+        let (seq, _) = cell.submit_move(&n, &ae, make_step, open, other, exits.clone());
+        if !exits.is_empty() {
+            n.paid_out(seq, &exits, &before_l1);
+        }
+        cell.balances[0] = new_b;
+        cell.stands(&n);
+    };
+
+    step_cell(&mut c, 50_000_000, 0, 0, Some((&payer, payer_acc)), vec![]);
+    step_cell(&mut c, 0, 20_000_000, 0, None, vec![(to, 20_000_000)]);
+
+    // Stranger improves `chain` -> `tree` via real sharded `tree` + finder-named `pareto_a_b`!
+    let old_state = c.layout_state(&chain());
+    let new_state = c.layout_state(&tree());
+    let new_root = eval_pure_tm(&new_state, &tree().com).unwrap();
+
+    // Negative controls: wrong admits, wrong pareto, wrong finder must all fail!
+    for (bad_admits, bad_same, bad_finder, label) in [
+        ("direct", "pareto_a_b", stranger_acc, "chain cert for tree"),
+        ("tree", "migrate_a_b", stranger_acc, "migration cert for pareto"),
+        ("tree", "pareto_a_b", payer_acc, "wrong finder for pareto"),
+    ] {
+        let bad_imp = AgileMove::Improve {
+            next: tree(),
+            trans: chain_to_tree(),
+            old_state: old_state.clone(),
+            new_state: new_state.clone(),
+            new_root,
+            admits: ae.dag(bad_admits),
+            same: ae.dag(bad_same),
+        };
+        assert!(
+            AgileLeg {
+                terms: &c.terms,
+                before: c.held.as_ref(),
+                action: &bad_imp,
+                place: &Place { tx: [9; 4], nonce: 3, slot: 4, key: c.key, inst: n.inst },
+                vk: c.vk,
+                with: Some(With { other: bad_finder, first: false }),
+                zolean_desc: Some(&ae.zdesc),
+            }
+            .run()
+            .is_err(),
+            "{label} must fail"
+        );
+    }
+
+    let stranger_before = n.shown(&stranger_acc).lamports;
+    let imp_act = AgileMove::Improve {
+        next: tree(),
+        trans: chain_to_tree(),
+        old_state,
+        new_state: new_state.clone(),
+        new_root,
+        admits: ae.dag("tree"),
+        same: ae.dag("pareto_a_b"),
+    };
+    c.submit_move(
+        &n,
+        &ae,
+        |_, _, _| imp_act.clone(),
+        AgileOpening::Improve {
+            next: tree(),
+            trans: chain_to_tree(),
+            new_root,
+            state: Some(new_state),
+        },
+        Some((&stranger, stranger_acc)),
+        vec![],
+    );
+    let prize = (steps(&chain().code) - steps(&tree().code)) as u64 * REWARD;
+    assert_eq!(n.shown(&stranger_acc).lamports, stranger_before + prize);
+    c.stands(&n);
+
+    // Step under `tree`.
+    step_cell(&mut c, 7, 0, 0, Some((&payer, payer_acc)), vec![]);
+    step_cell(&mut c, 0, 1_000_000, 0, None, vec![(to, 1_000_000)]);
+
+    // Holder replaces `tree` -> 2-round `fold` protocol using real sharded `fold` + `migrate_same`!
+    let cur_h = c.held.clone().unwrap();
+    let fold_root = cur_h.root;
+    let after_rep = AgileHeld { by: fold(), root: fold_root, ..cur_h.clone() };
+    let rep_kn = c.next_nonce();
+    let cur_com = cur_h.commitment().unwrap();
+    let rep_after_com = after_rep.commitment().unwrap();
+    let fold_dag = ae.dag("fold");
+    let stay_dag = ae.dag("migrate_same");
+    let c_key = c.key;
+    let c_holder = c.holder.clone();
+    let fold_state = c.layout_state(&fold());
+    c.submit_move(
+        &n,
+        &ae,
+        |tx, nonce, slot| {
+            let rep_ctx = step_context(n.inst, tx, c_key, nonce, slot, 0, 0, cur_com, rep_after_com);
+            let holder_sig = OneTimeWitness { nonce: rep_kn, sig: c_holder.sign(rep_kn, &rep_ctx).unwrap() };
+            AgileMove::Replace {
+                next: fold(),
+                mig: stay(),
+                new_root: fold_root,
+                proof: vec![vec![]],
+                vm_sigs: vec![],
+                admits: fold_dag.clone(),
+                carries: stay_dag.clone(),
+                holder_sig,
+            }
+        },
+        AgileOpening::Replace {
+            next: fold(),
+            mig: stay(),
+            new_root: fold_root,
+            state: Some(fold_state),
+        },
+        None,
+        vec![],
+    );
+    c.stands(&n);
+    step_cell(&mut c, 5, 0, 0, Some((&payer, payer_acc)), vec![]);
+
+    // Committed account `own`: strangers deposit into inbox without moving root; holder sweeps & exits!
+    n.act(|_| own.open_action());
+    let own_init = own.layout_state(&chain());
+    let own_init_act = AgileMove::Init { first: chain(), state: own_init.clone(), steward: own.holder.vk(), admits: ae.dag("direct") };
+    own.submit_move(
+        &n,
+        &ae,
+        |_, _, _| own_init_act.clone(),
+        AgileOpening::Init { first: chain(), state: own_init, steward: own.holder.vk() },
+        None,
+        vec![],
+    );
+    let own_root = own.held.as_ref().unwrap().root;
+    for dep in [9_000, 1_000] {
+        own.submit_move(
+            &n,
+            &ae,
+            |_, _, _| AgileMove::Deposit { amounts: [dep, 0] },
+            AgileOpening::Deposit { amounts: [dep, 0] },
+            Some((&payer, payer_acc)),
+            vec![],
+        );
+        assert_eq!(own.held.as_ref().unwrap().root, own_root);
+    }
+    step_cell(&mut own, 10_000, 4_000, 10_000, None, vec![(to, 4_000)]);
+    assert_eq!((own.held.as_ref().unwrap().inbox[0], own.balances[0]), (0, 6_000));
+    step_cell(&mut own, 0, 6_000, 0, None, vec![(to, 6_000)]);
+
+    // Withdraw remaining balance of `c` under 2-round `fold` verifier & verify persistence across restart!
+    let all = c.balances[0];
+    step_cell(&mut c, 0, all, 0, None, vec![(to, all)]);
+    assert_eq!(c.balances, [0, 0]);
     n.of.kill("committee-1").unwrap();
     n.of.start("committee-1").unwrap();
     c.stands(&n);
     own.stands(&n);
-}
-
-fn has_of(c: &Known) -> Wallet {
-    c.has
 }

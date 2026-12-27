@@ -104,6 +104,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::contract::PLAIN, super::contract::BETTER,
+        super::agile_book::STEP_SHAPE, super::agile_book::UPGRADE_SHAPE, super::agile_book::ZOLEAN_SHARD_SHAPE,
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain(super::super::bounty::port::BOOKS.iter().flat_map(|name| {

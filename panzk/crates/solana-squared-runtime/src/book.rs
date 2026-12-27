@@ -29,6 +29,8 @@ pub mod custody;
 pub mod port;
 pub mod proven_contract;
 pub use proven_contract::{ProvenContract, ProvenContractEnv};
+pub mod proven_agile;
+pub use proven_agile::{AgileOpening, ProvenAgile, ProvenAgileEnv};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
@@ -257,6 +259,8 @@ pub struct Env {
     admissions: PathBuf,
     /// Pinned `[contract, contract-improve]` shapes and canonical Ratchet statement loaded once in `Env::new`.
     pub proven_contract: Option<ProvenContractEnv>,
+    /// Pinned `[agile-step, agile-upgrade]` shapes and canonical AgileVerifier statement loaded once in `Env::new`.
+    pub proven_agile: Option<ProvenAgileEnv>,
 }
 
 /// Why an order without what opens it is refused where a keeper pays it in the batch.
@@ -446,6 +450,7 @@ impl Env {
             flow_caps: flow_orders::Caps::default(),
             checks: RefCell::default(),
             entropy: panzk_zkvm::fresh_zk_seed(b"solana-squared/node-entropy/v1", [0; 32]).map_err(|e| format!("the system's randomness: {e}"))?,
+            proven_agile: ProvenAgileEnv::load(&floors.as_ref().cloned().unwrap_or_else(statements_dir)).ok(),
             proven_contract: match (&m.contract_shapes_hex, &m.contract_ratchet_hex) {
                 (Some(sh), Some(st)) => {
                     let expected = ProvenContractEnv {
@@ -1077,6 +1082,8 @@ pub struct DeskState {
     pub kernel_contracts: BTreeMap<Root, (KernelTerms, KernelContract)>,
     /// The contracts with a bounty whose every move a bound program proof shows.
     pub proven_contracts: BTreeMap<Root, ProvenContract>,
+    /// Agile-verifier accounts settled by ClosingBook lane-18 proofs.
+    pub proven_cells: BTreeMap<Root, ProvenAgile>,
     /// Accounts whose state is an Ethereum token MPT root (`VkDesc::EvmAccount`), settled by
     /// `Weth9BlockCircuit` zero-knowledge proofs or direct MPT transition steps.
     pub evm_accounts: BTreeMap<Root, EvmAccountKept>,
@@ -1940,7 +1947,7 @@ impl DeskState {
             ),
             _ => (None, None),
         };
-        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new_for(&env.inst, env.bound_names.as_ref())?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
+        let s = DeskState { seq: 0, inbox_chain: [0; 32], tip: Tip::GENESIS, trail: [0; 32], made: wide(&env.inst), ledger, pool, proved_pool: env.pool.as_ref().and_then(|p| p.proved).map(|p| p.begins), notes, leaves: Arc::default(), spent: Arc::default(), records: BatchNotes::default(), admitted: BTreeSet::new(), agents: BTreeMap::new(), brains: BTreeMap::new(), svm: BTreeMap::new(), children: BTreeMap::new(), below: BTreeMap::new(), contracts: BTreeMap::new(), kernel_contracts: BTreeMap::new(), proven_contracts: BTreeMap::new(), proven_cells: BTreeMap::new(), evm_accounts: BTreeMap::new(), evm_circuits: BTreeMap::new(), cells: BTreeMap::new(), window: vec![], pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared: None, seats: Seats::default(), epoch_keys: BTreeMap::new(), consumed_inbox: BTreeMap::new(), names: Arc::new(Names::new_for(&env.inst, env.bound_names.as_ref())?), studio: Arc::new(names::studio()), doors: env.doors.as_ref().map(Doors::new).transpose()?.map(Arc::new), markets: None };
         let s = DeskState { markets: env.markets.as_ref().zip(m.genesis_markets.as_ref()).map(|(e, c)| Markets::genesis(e, c)).transpose()?, ..s };
         let cohort = m.genesis_markets.as_ref().map(|c| c.cohort()).transpose()?.flatten();
         let s = DeskState {
@@ -2018,6 +2025,9 @@ impl DeskState {
         }
         if !self.proven_contracts.iter().all(|(k, c)| self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| v.vk == wide(&c.vk()) && v.commitment == wide(&c.held.commitment()))) {
             return Err("a contract that proofs move is not the ledger's".into());
+        }
+        if !self.proven_cells.iter().all(|(k, c)| self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| c.vk().is_ok_and(|vk| v.vk == wide(&vk)) && c.commitment().is_ok_and(|com| v.commitment == wide(&com)))) {
+            return Err("an agile account that proofs move is not the ledger's".into());
         }
         let is_evm = |(k, e): (&Root, &EvmAccountKept)| {
             self.ledger.get(k).and_then(Account::as_vk).is_some_and(|v| {
@@ -2138,7 +2148,7 @@ impl DeskState {
             seq, inbox_chain, tip, trail, made, ledger,
             pool, proved_pool, notes, leaves, spent, records,
             admitted, agents, brains, svm, names, studio, doors,
-            children, below, contracts, kernel_contracts, proven_contracts,
+            children, below, contracts, kernel_contracts, proven_contracts, proven_cells,
             evm_accounts, evm_circuits, cells,
             window, pending_flow_clean, opened_notes, cleared,
             markets, seats, epoch_keys, consumed_inbox,
@@ -2205,6 +2215,7 @@ impl DeskState {
         if contracts != &other.contracts { return Err("contracts"); }
         if kernel_contracts != &other.kernel_contracts { return Err("kernel_contracts"); }
         if proven_contracts != &other.proven_contracts { return Err("proven_contracts"); }
+        if proven_cells != &other.proven_cells { return Err("proven_cells"); }
         if evm_accounts.len() != other.evm_accounts.len()
             || !evm_accounts.iter().zip(&other.evm_accounts).all(|((k1, v1), (k2, v2))| k1 == k2 && v1.same_as(v2))
         {
@@ -2314,6 +2325,11 @@ impl DeskState {
         for (k, c) in &self.proven_contracts {
             w.root(k);
             w.bytes(&c.snapshot());
+        }
+        w.u32(self.proven_cells.len() as u32);
+        for (k, c) in &self.proven_cells {
+            w.root(k);
+            w.bytes(&c.to_bytes());
         }
         w.u32(self.evm_accounts.len() as u32);
         for (k, e) in &self.evm_accounts {
@@ -2477,6 +2493,7 @@ impl DeskState {
             let contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_bounty_terms(&mut r)?, read_contract(&mut r)?)))).collect::<Option<_>>()?;
             let kernel_contracts = (0..r.u32()?).map(|_| Some((r.root()?, (read_kernel_bounty_terms(&mut r)?, read_kernel_contract(&mut r)?)))).collect::<Option<_>>()?;
             let proven_contracts = (0..r.u32()?).map(|_| Some((r.root()?, ProvenContract::restore(r.slice(1 << 18)?)?))).collect::<Option<_>>()?;
+            let proven_cells = (0..r.u32()?).map(|_| Some((r.root()?, ProvenAgile::from_bytes(r.slice(1 << 18)?)?))).collect::<Option<_>>()?;
             let evm_accounts = (0..r.u32()?).map(|_| Some((r.root()?, EvmAccountKept::read(&mut r)?))).collect::<Option<_>>()?;
             let evm_circuits = (0..r.u32()?)
                 .map(|_| {
@@ -2591,10 +2608,10 @@ impl DeskState {
             };
             let markets = r.opt(|r| Markets::read(env.markets.as_ref()?, r))?;
             let pool = (pool, proved_pool);
-            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
+            r.is_empty().then_some((seq, inbox_chain, tip, trail, made, ledger, pool, notes, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts, proven_cells), evm_accounts, evm_circuits, cells, trades, seats, epoch_keys, consumed_inbox, names, studio, doors, markets))
         };
-        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts), evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
-        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, proven_contracts, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
+        let (seq, inbox_chain, tip, trail, made, ledger, (pool, proved_pool), parts, records, admitted, agents, brains, svm, children, below, contracts, (kernel_contracts, proven_contracts, proven_cells), evm_accounts, evm_circuits, cells, (window, cleared), seats, epoch_keys, consumed_inbox, names, studio, doors, markets) = read().ok_or("not a state")?;
+        let mut s = DeskState { seq, inbox_chain, tip, trail, made, ledger, pool, proved_pool, notes: None, leaves: Arc::default(), spent: Arc::default(), records, admitted, agents, brains, svm, children, below, contracts, kernel_contracts, proven_contracts, proven_cells, evm_accounts, evm_circuits, cells, window, pending_flow_clean: BTreeMap::new(), opened_notes: BTreeSet::new(), cleared, seats, epoch_keys, consumed_inbox, names, studio, doors, markets };
         if let (Some((epoch, anchors, leaves, spent, pending, reserve, opened)), Some(p)) = (parts, &env.pool) {
             if epoch > p.shielded.epoch(s.ledger.slot) {
                 return Err("shielded epoch exceeds ledger slot".into());
@@ -3625,6 +3642,58 @@ impl Work {
                 self.state.proven_contracts.insert(key, c);
                 Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
             }
+            MempoolAction::AgileOpen { terms_hex } => {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("an agile account needs a proof network with recursive program calls".into());
+                }
+                let pinned = env.proven_agile.as_ref().ok_or("no pinned agile verifiers")?;
+                let raw = unhex("agile terms", terms_hex)?;
+                let mut slice = raw.as_slice();
+                let terms = proven_agile::read_agile_terms(&mut slice).filter(|_| slice.is_empty()).ok_or("invalid agile terms")?;
+                if terms.statement != pinned.statement || terms.zolean_shard_shape != pinned.zolean_shard_shape {
+                    return Err("agile terms do not pin the canonical AgileVerifier environment and shard shape".into());
+                }
+                let cell = ProvenAgile { shapes: pinned.shapes, terms, held: None, state: None };
+                let vk = cell.vk()?;
+                self.register(vk);
+                let key = self.batch.create(vk, None, ZERO, cell.terms.number).map_err(why)?;
+                self.state.proven_cells.insert(key, cell);
+                Ok(json!({ "address_hex": hex::encode(address_of(&key)) }))
+            }
+            MempoolAction::AgileStep { salt, legs, exits, fee } => {
+                if !env.proved || env.code_below().is_err() {
+                    return Err("an agile account needs a proof network with recursive program calls".into());
+                }
+                let pinned = env.proven_agile.as_ref().ok_or("no pinned agile verifiers")?;
+                let mut proofs = Vec::new();
+                let mut steps = Vec::with_capacity(legs.len());
+                let mut moved = Vec::new();
+                for l in legs {
+                    let auth = match &l.shown {
+                        AcrossProof::OneTime(s) => authority(s, None)?.0,
+                        AcrossProof::Agile { opening_hex, proof_hex } => {
+                            let cur = self.state.proven_cells.get(&l.account).ok_or("unknown agile account")?;
+                            let opening = AgileOpening::from_bytes(&unhex("an agile opening", opening_hex)?).ok_or("invalid agile opening")?;
+                            let next = cur.after(pinned, &opening, proof_hex, l, vk_account(self.batch.ledger(), &l.account)?)?;
+                            moved.push((l.account, next));
+                            proofs.push(l.proof()?);
+                            Auth::Claimed
+                        }
+                        _ => return Err("agile step legs require AcrossProof::Agile or AcrossProof::OneTime".into()),
+                    };
+                    steps.push(leg(l.account, l.commitment, l.lamports, (l.asset, l.amount), auth));
+                }
+                let mut crossings = Vec::with_capacity(exits.len());
+                for (to_hex, lamports) in exits {
+                    let to = decode_hex_exact::<32>("exit recipient", to_hex)?;
+                    crossings.push(Crossing::value(key_of(&to), *lamports));
+                }
+                self.run(&Transaction { salt: *salt, legs: steps, exits: crossings, fee: *fee, ..Transaction::default() }, proofs)?;
+                for (k, c) in moved {
+                    self.state.proven_cells.insert(k, c);
+                }
+                none
+            }
             MempoolAction::TreasuryPay { .. } | MempoolAction::TreasuryUpgrade { .. } | MempoolAction::AgileMove { .. } if env.proved => {
                 Err("use a bound contract proof and a signed payment leg on this network".into())
             }
@@ -3682,6 +3751,9 @@ impl Work {
                         if self.state.proven_contracts.contains_key(&l.account) {
                             return Err("a contract's move must use AcrossProof::Contract with its opening".into());
                         }
+                        if self.state.proven_cells.contains_key(&l.account) {
+                            return Err("an agile account's move must use AgileStep with AcrossProof::Agile".into());
+                        }
                         if let Some(pinned) = &env.proven_contract {
                             let call = panzk_zkvm::solana_squared::step::closing::ProgramCall::from_node_bytes(&unhex("a program's proof", proof_hex)?)?;
                             if call.shapes()?.as_slice() == pinned.shapes.as_slice() {
@@ -3735,6 +3807,7 @@ impl Work {
                             proofs.push(pool_proof);
                             Auth::Claimed
                         }
+                        AcrossProof::Agile { .. } => return Err("use AgileStep for agile account moves".into()),
                         AcrossProof::Mosaic(_) if !env.venues => return Err("the vault has no Mosaic venue key".into()),
                         _ => {
                             proofs.push(l.proof()?);
@@ -5271,6 +5344,7 @@ pub(crate) fn touches(env: &Env, a: &MempoolAction) -> Vec<Root> {
             address(address_hex).into_iter().collect()
         }
         MempoolAction::AgileMove { address_hex, other, .. } => address(address_hex).into_iter().chain(*other).collect(),
+        MempoolAction::AgileStep { legs, .. } => legs.iter().map(|l| l.account).collect(),
         MempoolAction::BountyFund { address_hex, from: k, .. }
         | MempoolAction::BountyImprove { address_hex, to: k, .. }
         | MempoolAction::KernelBountyFund { address_hex, from: k, .. } => {
@@ -5435,7 +5509,7 @@ impl Draft {
             MempoolAction::LandNote { note, fee, .. } => note.amount.saturating_add(*fee),
             MempoolAction::ReverseOrderFund { terms_hex, fee, .. } => reverse_terms(terms_hex).map_or(0, |t| t.lamports.saturating_add(*fee)),
             MempoolAction::ReverseOrderSettle { leg_hex, .. } => reverse_leg(leg_hex).map_or(0, |l| l.terms.lamports),
-            MempoolAction::AgileMove { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
+            MempoolAction::AgileMove { exits, fee, .. } | MempoolAction::AgileStep { exits, fee, .. } => exits.iter().fold(*fee, |s, e| s.saturating_add(e.1)),
             MempoolAction::PortTurn { debit, .. } => *debit,
             MempoolAction::BountyPay { lamports, .. }
             | MempoolAction::KernelBountyPay { lamports, .. }

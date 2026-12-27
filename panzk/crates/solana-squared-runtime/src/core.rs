@@ -2198,6 +2198,7 @@ impl Common {
                 .chain(s.kernel_contracts.iter().map(|(k, (t, c))| kernel_contract(&self.env, s, k, t, c)))
                 .collect::<Vec<_>>(),
             "provenContracts": s.proven_contracts.iter().map(|(k, c)| proven_contract(&self.env, k, c, &s.ledger)).collect::<Vec<_>>(),
+            "provenCells": s.proven_cells.iter().map(|(k, c)| json!({ "address": hex::encode(crate::book::address_of(k)), "committed": c.terms.committed, "initialized": c.held.is_some(), "bounty": c.held.as_ref().map_or(0, |h| h.bounty), "inbox": c.held.as_ref().map_or([0, 0], |h| h.inbox) })).collect::<Vec<_>>(),
             "cells": s.cells.iter().map(|(k, c)| cell(k, c)).collect::<Vec<_>>(),
         })
     }
