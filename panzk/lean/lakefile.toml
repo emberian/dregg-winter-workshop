@@ -105,6 +105,10 @@ name = "panzk-verifier-emit"
 root = "VerifierEmit"
 
 [[lean_exe]]
+name = "panzk-transparent320-emit"
+root = "Transparent320Emit"
+
+[[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"
 

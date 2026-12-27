@@ -58,7 +58,7 @@ def absorb16 (st blk : List Nat) : SP (List Nat) := do
     else pure (st.getD i z)
 
 /-- `arg0` the next block's cell, `arg1` how many are left; carried the state and the cell of the digest. -/
-def digestSrc : SemSrc :=
+def digestSrcOf (cells : Nat) : SemSrc :=
   SP.regionC digestId "verifier_digest" 1 26 do
     let one ← SP.const 1#64
     let self ← SP.const (BitVec.ofNat 64 digestId)
@@ -69,10 +69,12 @@ def digestSrc : SemSrc :=
     let left' ← SP.subK left 1#64
     let more ← SP.neZero left'
     let last ← SP.not more
-    let want ← readCells last pD 2
-    SP.trapIf (← SP.and last (← neqWords want (out.take 4)))
+    let want ← readCells last pD cells
+    SP.trapIf (← SP.and last (← neqWords want (out.take (2 * cells))))
     let _ ← SP.callNext more self (← SP.addK p 8#64) left' (out ++ [pD])
     pure one
+
+def digestSrc : SemSrc := digestSrcOf 2
 
 /-- A lane is a duplex call. `arg0` the word address of its descriptor, `arg1` that of the last call's end; carried the
 state, the word address of the next absorbed word, and that of the next drawn block. A descriptor is the block's length,
@@ -155,22 +157,24 @@ def treesSrc : SemSrc :=
 
 /-- A lane has the 64 columns of word `arg0` of the 64 values from word address `lanes`: bit `u` of column `b` is bit `b` of
 value `u`'s word. They are the words from address `cols + 64 arg0` on, `cols` even. -/
-def columnsSrc : SemSrc :=
+def columnsSrcOf (words : Nat) : SemSrc :=
   SP.regionC columnsId "verifier_columns" 1 2 do
-    let one ← SP.const 1#64; let three ← SP.const 3#64
+    let one ← SP.const 1#64; let width ← SP.const (BitVec.ofNat 64 words)
     let self ← SP.const (BitVec.ofNat 64 columnsId)
     let l ← SP.arg0
     let lanes ← SP.carryIn 0; let cols ← SP.carryIn 1
     let a ← SP.add lanes l
     let xs ← (List.range 64).mapM fun u => do
-      return (← arenaWordsDyn one (← SP.addK a (BitVec.ofNat 64 (3 * u))) 1).getD 0 0
+      return (← arenaWordsDyn one (← SP.addK a (BitVec.ofNat 64 (words * u))) 1).getD 0 0
     let ys ← transpose64 xs
     let c ← SP.add cols (← SP.shl l 6)
     SP.trapIf (← neqWords ys (← readCells one (← SP.shr c 1) 32))
     let l1 ← SP.addK l 1#64
-    let more ← SP.ltu l1 three
+    let more ← SP.ltu l1 width
     let _ ← SP.callNext more self l1 one [lanes, cols]
     pure one
+
+def columnsSrc : SemSrc := columnsSrcOf 3
 
 /-- The three words of the register whose cell is `p`, an even one. -/
 def readReg (en p : Nat) : SP (List Nat) := do
@@ -311,7 +315,7 @@ def segsSrc : SemSrc :=
 def magic : Nat := 0x5356443100000000
 
 /-- `arg0` the descriptor's cell in the main block, `arg1` the block's cell. Returns the out record's cell in the block. -/
-def entrySrc : SemSrc :=
+def entrySrcOf (tag : Nat) : SemSrc :=
   SP.region 0 "verifier" 1 do
     let one ← SP.const 1#64; let z ← SP.const 0#64
     let at_ ← SP.add 1 0
@@ -319,7 +323,7 @@ def entrySrc : SemSrc :=
     let mask ← SP.const 0xFFFFFFFF#64
     let blocks ← SP.and (h.getD 0 0) mask
     let high ← SP.xor (h.getD 0 0) blocks
-    let mg ← SP.const (BitVec.ofNat 64 magic)
+    let mg ← SP.const (BitVec.ofNat 64 tag)
     -- The chain counts the blocks down to none: there is one.
     let none_ ← SP.isZero blocks
     let bad ← neqWords [high, h.getD 1 0] [mg, 0]
@@ -342,6 +346,8 @@ def entrySrc : SemSrc :=
     let kc ← SP.const (BitVec.ofNat 64 columnsId)
     let _ ← SP.callC one kc z one [l, c]
     pure (h.getD 9 0)
+
+def entrySrc : SemSrc := entrySrcOf magic
 
 /-- **The verifier** of transparent proofs over `GF(2^192)`. -/
 def machineBook : SemBook :=

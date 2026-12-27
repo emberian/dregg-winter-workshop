@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Hiding children of TransparentMachine. Both ends select the Chain hiding row of
-//! Common128 and bind CanopyPaths *before* drawing anything. The ordinary merged
-//! proof is a different statement and cannot be converted after proving.
-//!
-//! The families here cover the bound word system (including uniform blocks) and
-//! explicit public wiring. Refuse any additional run, even if its proof is missing.
+//! The hiding machine's two pinned plans. A three-word child uses Chain
+//! with canopy paths. A five-word child takes the wallet's Standard128
+//! Offchain table as is, including its merged opening encoding.
+//! Both use bound word rows and explicit public wiring.
 
 use super::*;
 use crate::claim_batch::ClaimView;
@@ -16,16 +14,18 @@ use dsig_field::duplex::{DuplexTap, duplex_tap_cursor, with_duplex_tap};
 const PROFILE: BinZkProfile = BinZkProfile::Common128;
 const DEST: Destination = Destination::Chain;
 
-fn plan<'a>(c: &'a LoadedSlabCircuit, public: &[u64]) -> Result<(SlabCircuitPlan<'a, E>, BinPcsParams), SlabCircuitError> {
-    let p = c.build_hiding_plan::<E>(public, PROFILE, DEST, None)?;
+fn plan_at<'a, F: MulField>(c: &'a LoadedSlabCircuit, public: &[u64], profile: BinZkProfile, dest: Destination) -> Result<(SlabCircuitPlan<'a, F>, BinPcsParams), SlabCircuitError> {
+    let p = c.build_hiding_plan::<F>(public, profile, dest, None)?;
     if !p.mul_cos.is_empty() || !p.shout_cos.is_empty() || !p.arx_cos.is_empty() || !p.call_cos.is_empty() {
         return Err(SlabCircuitError::Unsupported("the hiding machine child requires word rows and public wiring only"));
     }
-    let (uniform, _) = resolve_uniform_plan_at::<E>(&p.layout, cop_mask_slots(&p.shapes()), BinTarget::Common128, &PlanChoice::Table(DEST))
+    let (uniform, _) = resolve_uniform_plan_at::<F>(&p.layout, cop_mask_slots(&p.shapes()), crate::zk::uniform_target(profile), &PlanChoice::Table(dest))
         .map_err(SlabCircuitError::Slab)?;
-    let params = uniform.params.with_encoding(OpeningEncoding::CanopyPaths);
-    if params.digest_width().words() != 4 || params.uses_keccak_merkle() {
-        return Err(SlabCircuitError::Unsupported("the machine reads 32-byte TurboSHAKE trees"));
+    let params = if profile == PROFILE { uniform.params.with_encoding(OpeningEncoding::CanopyPaths) } else { uniform.params };
+    if params.digest_width().words() != F::WORDS + 1 || params.uses_keccak_merkle()
+        || (profile == BinZkProfile::Standard128 && params.encoding != OpeningEncoding::Merged)
+    {
+        return Err(SlabCircuitError::Unsupported("unexpected tree suite for hiding machine"));
     }
     Ok((p, params))
 }
@@ -36,7 +36,7 @@ pub fn prove(
     c: &LoadedSlabCircuit, public: &[u64], witness: &[u64], context: &[u8], rng: &mut XofRng,
 ) -> Result<SlabCircuitProof<E>, SlabCircuitError> {
     c.prover_check(public, witness)?;
-    let (p, params) = plan(c, public)?;
+    let (p, params) = plan_at::<E>(c, public, PROFILE, DEST)?;
     prove_on_plan(c, public, witness, context, PROFILE, &PlanChoice::Pinned(params), rng, p)
 }
 
@@ -54,19 +54,33 @@ pub struct Recording {
 pub fn record(
     c: &LoadedSlabCircuit, public: &[u64], context: &[u8], proof: &SlabCircuitProof<E>,
 ) -> Result<Recording, SlabCircuitError> {
-    let (p, params) = plan(c, public)?;
+    record_at(c, public, context, proof, PROFILE, DEST)
+}
+
+/// Record the same Offchain verification the browser spend binds. Do not
+/// change the opening encoding, even when paths will be expanded for the VM.
+pub fn record320(
+    c: &LoadedSlabCircuit, public: &[u64], context: &[u8], proof: &SlabCircuitProof<BinExt>,
+) -> Result<Recording, SlabCircuitError> {
+    record_at(c, public, context, proof, BinZkProfile::Standard128, Destination::Offchain)
+}
+
+fn record_at<F: MulField>(
+    c: &LoadedSlabCircuit, public: &[u64], context: &[u8], proof: &SlabCircuitProof<F>, profile: BinZkProfile, dest: Destination,
+) -> Result<Recording, SlabCircuitError> {
+    let (p, params) = plan_at::<F>(c, public, profile, dest)?;
     if !proof.mul_proofs.is_empty() || !proof.shout_proofs.is_empty() || !proof.arx_proofs.is_empty() || !proof.call_proofs.is_empty() {
         return Err(SlabCircuitError::ProofShape);
     }
     let statement = c.statement_bytes(public, context);
     let (position, tap) = with_duplex_tap(|| -> Result<_, SlabCircuitError> {
         let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-        let mut v = ZkSlabVerifier::<E>::new_for_opening(
-            p.layout.clone(), &p.shapes(), &proof.opening, &statement, PROFILE, &PlanChoice::Pinned(params.clone()), &mut t,
+        let mut v = ZkSlabVerifier::<F>::new_for_opening(
+            p.layout.clone(), &p.shapes(), &proof.opening, &statement, profile, &PlanChoice::Pinned(params.clone()), &mut t,
         ).map_err(SlabCircuitError::Slab)?;
         let header_words = duplex_tap_cursor().0 + t.pending_len();
         v.run_hidden(&p.word_co, &proof.and_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::WordOps))?;
-        v.run_hidden(&p.wiring.explicit().over::<E>(), &proof.wiring_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
+        v.run_hidden(&p.wiring.explicit().over::<F>(), &proof.wiring_proof, &mut t).map_err(|e| slab_err(e, SlabCircuitError::Wiring))?;
         v.finish_slab(&proof.opening, &mut t).map_err(SlabCircuitError::Slab)?;
         t.align();
         Ok(header_words)
@@ -74,8 +88,8 @@ pub fn record(
     let header_words = position?;
     // One lane array, four elements per fold, inner roots, final polynomial,
     // two elements per tail round, then the grinding nonce.
-    let tail = 3 * (64 + 4 * params.total_folds() + (1 << params.final_vars) + 1 + 2 * params.final_vars)
-        + 4 * (params.fold_schedule.len() - 1) + 1;
+    let tail = F::WORDS * (64 + 4 * params.total_folds() + (1 << params.final_vars) + 1 + 2 * params.final_vars)
+        + params.digest_width().words() * (params.fold_schedule.len() - 1) + 1;
     let lanes = tap.absorbed.len().checked_sub(tail).ok_or(SlabCircuitError::ProofShape)?;
     let blocks = tap.squeezed.len().checked_sub(1 + params.word_vars + (1 + params.queries).div_ceil(17)).ok_or(SlabCircuitError::ProofShape)?;
     if !tap.calls.iter().enumerate().all(|(i, c)| c.reset == (i == 0)) || lanes <= header_words {
@@ -102,11 +116,20 @@ pub struct Shape {
 /// The context length is part of the pinned ABI. The parent's outputs are the
 /// public words followed by the little-endian, zero-padded context words.
 pub fn shape(c: &LoadedSlabCircuit, context_bytes: usize) -> Result<Shape, SlabCircuitError> {
+    shape_at::<E>(c, context_bytes, PROFILE, DEST)
+}
+
+/// Registration for an existing Standard128 Offchain proof.
+pub fn shape320(c: &LoadedSlabCircuit, context_bytes: usize) -> Result<Shape, SlabCircuitError> {
+    shape_at::<BinExt>(c, context_bytes, BinZkProfile::Standard128, Destination::Offchain)
+}
+
+fn shape_at<F: MulField>(c: &LoadedSlabCircuit, context_bytes: usize, profile: BinZkProfile, dest: Destination) -> Result<Shape, SlabCircuitError> {
     let public = vec![0; c.pub_io_words.len()];
-    let (p, params) = plan(c, &public)?;
+    let (p, params) = plan_at::<F>(c, &public, profile, dest)?;
     let shapes = p.shapes();
     let slots = cop_mask_slots(&shapes);
-    let (u, reserved) = resolve_uniform_plan_at::<E>(&p.layout, slots, BinTarget::Common128, &PlanChoice::Pinned(params.clone()))
+    let (u, reserved) = resolve_uniform_plan_at::<F>(&p.layout, slots, crate::zk::uniform_target(profile), &PlanChoice::Pinned(params.clone()))
         .map_err(SlabCircuitError::Slab)?;
     let masks = slots + 2 * params.bit_vars;
     let mut header = Vec::new();
@@ -115,9 +138,9 @@ pub fn shape(c: &LoadedSlabCircuit, context_bytes: usize) -> Result<Shape, SlabC
     h.absorb_header(b"context", TRANSCRIPT_TAG);
     let statement = c.statement_bytes(&public, &vec![0; context_bytes]);
     let root = BinCommitment { root: [0; dsig_binfield::merkle::BIN_DIGEST_BYTES] };
-    header.extend(crate::zk::uniform_statement_words(&u, &shapes, masks, &statement, &p.layout, PROFILE, &root));
-    // After the statement are the profile and four words of root.
-    let public_at = header.len() - 5 - statement.len() / 8 + STATEMENT_TAG_WORDS + 7 + 1;
+    header.extend(crate::zk::uniform_statement_words(&u, &shapes, masks, &statement, &p.layout, profile, &root));
+    // After the statement are the profile and the root.
+    let public_at = header.len() - 1 - params.digest_width().words() - statement.len() / 8 + STATEMENT_TAG_WORDS + 7 + 1;
     let rows = c.split_rows()?;
     Ok(Shape {
         params, header, public_at, products: rows.prod.machine_rows(), linear: rows.lin.machine_rows(),

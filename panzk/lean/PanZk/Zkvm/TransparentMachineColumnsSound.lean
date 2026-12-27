@@ -87,7 +87,7 @@ def columnsProg : SP Nat := do
   pure one
 
 theorem columnsSrc_eq : columnsSrc = SP.regionC columnsId "verifier_columns" 1 2 columnsProg := by
-  unfold columnsSrc columnsProg laneWords
+  unfold columnsSrc columnsSrcOf columnsProg laneWords
   simp only [bind_assoc]
 
 /-- What a lane of `columnsSrc` establishes, its word `E.w 0`, and the word addresses `E.w 2` of the values and `E.w 3` of

@@ -20,8 +20,7 @@ open TransparentClosing (TSeg Piece Cover)
 
 set_option autoImplicit false
 
-local instance : Add bin192.E := ChallengeField.instAddE bin192
-local instance (n : Nat) : OfNat bin192.E n := ChallengeField.instOfNatE bin192 n
+variable {F : ChallengeField}
 
 abbrev M := VM bin192
 
@@ -30,25 +29,25 @@ structure H where
   c : V
   terms : List (Nat × V) := []
 
-def H.plus (x y : H) : M H := do
+def H.plus (x y : H) : VM F H := do
   return ⟨← add x.c y.c, x.terms ++ y.terms⟩
 
-def H.times (x : H) (r : V) : M H := do
+def H.times (x : H) (r : V) : VM F H := do
   return ⟨← mul x.c r, ← x.terms.mapM fun (s, a) => do return (s, ← mul a r)⟩
 
-def padded (base : Nat) (c : V) : M H := do return ⟨c, [(base, ← const 1)]⟩
+def padded (base : Nat) (c : V) : VM F H := do return ⟨c, [(base, ← const 1)]⟩
 
-def takeH (base : Nat) : M H := do padded base (← recv1)
+def takeH (base : Nat) : VM F H := do padded base (← recv1)
 
 /-- Degree three, at the four nodes 0,1,2,3. The message omits the value
 at one. Its pad is the pad of the value at zero plus that of the claim. -/
-def cubic (claim : H) (base : Nat) : M (V × H) := do
+def cubic (claim : H) (base : Nat) : VM F (V × H) := do
   let msg ← recv 3
   let r ← challenge
   let ds ← (List.range 4).mapM fun j => lin (node j) [(r, 1)]
   let ws ← (List.range 4).mapM fun i => do
     let others := (ds.zipIdx.filter fun (_, j) => j != i).map Prod.fst
-    scale ((cachedWeights bin192 3).getD i 0) (← TransparentLinks.prod others)
+    scale ((cachedWeights F 3).getD i 0) (← TransparentLinks.prod others)
   let a ← claim.times (ws.getD 1 0)
   let m0 ← add (ws.getD 0 0) (ws.getD 1 0)
   let coeffs := [m0, ws.getD 2 0, ws.getD 3 0]
@@ -56,7 +55,7 @@ def cubic (claim : H) (base : Nat) : M (V × H) := do
 
 /-- The message is (c₀,c₂). The coefficient of the previous claim is r
 and that of c₂ is r+r². Each message has two fresh slots. -/
-def quads (start : H) (base n : Nat) : M (List V × H) := do
+def quads (start : H) (base n : Nat) : VM F (List V × H) := do
   let mut claim := start
   let mut point := []
   for i in List.range n do
@@ -100,7 +99,7 @@ def readRows (words : Nat) : Parse Rows := do
 /-- The same grouping and weight specification as for transparent rows. -/
 def groups (ts : List TransparentRows.Term) := TransparentRows.byShift ts
 
-def rowTerms (rows : Rows) (r rho : List V) (words : Array V) (γ γ2 : V) : M (V × V) := do
+def rowTerms (rows : Rows) (r rho : List V) (words : Array V) (γ γ2 : V) : VM F (V × V) := do
   let sides := TransparentWords.sideWeight γ γ2
   let eqJ := (← eqTable (r.take 6)).toArray
   let eqI := (← eqTable (r.drop 6)).toArray
@@ -114,7 +113,7 @@ abbrev Claim := List V × H
 
 /-- The word system binds segment zero. The digest of the entire circuit
 has already been absorbed. The linear system takes its own τ and γ³. -/
-def wordRun (prod linear : Rows) (n : Nat) : M (Claim × List H × Nat) := do
+def wordRun (prod linear : Rows) (n : Nat) : VM F (Claim × List H × Nat) := do
   absorbConst 0
   absorbConst 0
   let outer := prod.vars + 6
@@ -157,27 +156,27 @@ def wordRun (prod linear : Rows) (n : Nat) : M (Claim × List H × Nat) := do
   return ((rho, v), [outerQ, innerQ, opens, ties], sends+3)
 
 /-- Every supplied bit is Boolean and its word is the one in the binding.
-Read triples ending at or before the last public word, including pinned
-words to the left for an array shorter than three. -/
-def wordBits (index width : Nat) : M (List V) := do
+Read groups of F.words ending at or before the last public word, including pinned
+words to the left for an array shorter than one group. -/
+def wordBits (index width : Nat) : VM F (List V) := do
   (List.range width).mapM fun i => do
-    let b ← value (.input 2 (4 * (index + i)))
+    let b ← value (.input 2 ((F.words + 1) * (index + i)))
     assertEq b (← mul b b)
     return b
 
-def checkPacked (off : Nat) (parts : List (List V)) (fixed : bin192.E) : M Unit := do
+def checkPacked (off : Nat) (parts : List (List V)) (fixed : F.E) : VM F Unit := do
   let x ← value (.input 0 off)
-  let ts := parts.zipIdx.flatMap fun (bits, l) => bits.zipIdx.map fun (b,i) => (b, bin192.limb l (2^i))
+  let ts := parts.zipIdx.flatMap fun (bits, l) => bits.zipIdx.map fun (b,i) => (b, F.limb l (2^i))
   assertZero (← lin fixed ((x,1) :: ts))
 
-def publicBits (start n : Nat) (header : List Nat) : M (List (List V)) := do
+def publicBits (start n : Nat) (header : List Nat) : VM F (List (List V)) := do
   let bits ← (List.range n).mapM fun i => wordBits (64*i) 64
-  for k in List.range ((n+2)/3) do
-    let p := min (3*k) (n-3)
-    let pad := 3 - min 3 n
+  for k in List.range ((n+F.words-1)/F.words) do
+    let p := min (F.words*k) (n-F.words)
+    let pad := F.words - min F.words n
     let off := start + p - pad
-    let fixed := (List.range pad).foldl (fun v i => v + bin192.limb i (header.getD (off+i) 0)) 0
-    checkPacked off (List.replicate pad [] ++ (bits.drop p).take 3) fixed
+    let fixed := (List.range pad).foldl (fun v i => v + F.limb i (header.getD (off+i) 0)) 0
+    checkPacked off (List.replicate pad [] ++ (bits.drop p).take F.words) fixed
   return bits
 
 /-- Indices in the statement of the singleton fixed words, then of each
@@ -207,7 +206,7 @@ def wireTies (runs : List Nat) (start header : Nat) : List (Nat × Nat) := Id.ru
 /-- Explicit wiring, with every public word (including contiguous slices)
 tied to the binding. The shape fixes the addresses, lengths and strides. -/
 def wireRun (W : Wiring) (runs : List Nat) (bits : List (List V)) (base start : Nat) :
-    M (List Claim × List H × Nat × List (Nat × Nat)) := do
+    VM F (List Claim × List H × Nat × List (Nat × Nat)) := do
   absorbConst 1
   let pos := (← get).cur.apos
   let ties := wireTies runs start pos
@@ -280,7 +279,7 @@ def readTiling : Parse (Nat × Nat × List TSeg) := do
 
 /-- One hidden claim batch and its residual bank equation. Only the public
 parts are reabsorbed. The final value is sent in the clear. -/
-def batch (claims : List Claim) (base n : Nat) (tiling : List TSeg) : M (List V × V × H) := do
+def batch (claims : List Claim) (base n : Nat) (tiling : List TSeg) : VM F (List V × V × H) := do
   absorbConst (BitVec.ofNat 64 claims.length)
   for (_,v) in claims do assertEq (← recv1) v.c
   let γ ← challenge
@@ -297,7 +296,7 @@ def batch (claims : List Claim) (base n : Nat) (tiling : List TSeg) : M (List V 
 
 /-- Fold in verifier order after the last batch message. Equal slots in
 different queries are summed by the word claim's linear evaluation. -/
-def foldBank (queries : List H) : M H := do
+def foldBank (queries : List H) : VM F H := do
   let lambda ← challenge
   let mut acc : H := ⟨← const 0, []⟩
   for q in queries.reverse do acc ← (← acc.times lambda).plus q

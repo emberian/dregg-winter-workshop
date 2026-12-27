@@ -134,7 +134,7 @@ def parseAll {α : Type} (p : Parse α) (xs : List Nat) : Option α := do
 
 /-- Parse only the explicit single segment shape. Every value in the
 wiring is free precisely once and is tied to a public word. -/
-def parseCircuit (sh : Shape) (lines : List (List String)) : Option Circuit := do
+def parseCircuitFor (width : Nat) (sh : Shape) (lines : List (List String)) : Option Circuit := do
   let line := fun k => TransparentEmit.shapeLine lines [k]
   let [start, publicWords, contextBytes] ← line "statement" | none
   let header ← line "binding"
@@ -149,13 +149,15 @@ def parseCircuit (sh : Shape) (lines : List (List String)) : Option Circuit := d
   guard (runs.all (· > 0) && runs.sum == publicWords)
   let (one, slices) := places runs
   guard (one.length == wiring.fixedWords.length && slices.map List.length == wiring.slices.map (·.values.length))
-  guard (start ≥ 3 && start+publicWords+1+(contextBytes+7)/8+5 == header.length &&
+  guard (start ≥ width && start+publicWords+1+(contextBytes+7)/8 + width + 2 == header.length &&
     header.getD (start-1) 0 == publicWords && header.getD (start+publicWords) 0 == contextBytes &&
     header.all (· < 2^64))
   guard (bank.all (· < 2^(nc-6)))
   let prod ← parseAll (readRows (2^(n-6))) (← line "products")
   let linear ← parseAll (readRows (2^(n-6))) (← line "linear")
   return { header, start, publicWords, contextBytes, prod, linear, wiring, runs, tiling, bank, sh }
+
+def parseCircuit := parseCircuitFor 3
 
 /-- The duplex schedule is computed by the programs themselves. -/
 def childOf (dir : String) : IO TransparentMachine.Child := do

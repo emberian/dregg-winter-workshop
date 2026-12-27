@@ -107,6 +107,8 @@ pub mod standard_vc;
 #[cfg(feature = "cap-fold")]
 pub mod tab;
 pub mod transparent_child;
+#[cfg(feature = "full")]
+pub mod transparent320;
 #[cfg(feature = "cap-fold")]
 pub mod uniform_blind_vc;
 pub mod verifier_machine;
