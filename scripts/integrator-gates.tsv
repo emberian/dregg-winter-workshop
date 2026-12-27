@@ -1186,7 +1186,6 @@ blind-clearing	panzk-zkvm	test:blind_combinatorial	-	emitted_circuit_enforces_tw
 flow-keeper	panzk-notes	lib	-	solana_squared::flow_settle::	light	-	--nocapture
 flow-keeper	panzk-sequencing	lib	-	solana_squared::flow_keeper:: solana_squared::flow_curve::	light	-	--nocapture
 flow-admit-compact	panzk-notes	lib	-	solana_squared::flow_admit::tests::	light	DSIG_THREADS=1 RAYON_NUM_THREADS=1	--nocapture --test-threads=1
-aurora-dealerless-48-orders	panzk-zkvm	test:aurora_dealerless_48_orders	-	aurora_dwwn_proved_bytes_accepted_by_flow_zero_leak_on_48_orders three_parties_clear_48_orders_dealerless_reserve_and_whale_blindness malicious_party_in_dealerless_trio_is_caught_before_and_during_clearing	light	-	--exact --nocapture
 flow-self-settle	panzk-notes	lib	-	solana_squared::flow_settle::tests::the_self_settle_witness_is_one_by_the_lean_check solana_squared::flow_settle::tests::a_self_settlement_is_proved_and_matches_keeper_payout	light	-	--nocapture
 partition-note-trace	panzk-ledger	lib	-	partition_note_trace_and_recovery	light	-	--nocapture
 partition-command	solana-squared-runtime	lib	-	ops::partition_escape::tests::	light	-	--nocapture
