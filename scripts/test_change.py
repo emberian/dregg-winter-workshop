@@ -476,6 +476,7 @@ class Candidate(unittest.TestCase):
         with patch.dict(os.environ, LB_STICKY='0'), patch.object(c, 'warm', return_value=False):
             self.assertEqual(c.route(jobs, 'cold')[0].engine, 'desk')
         with patch.object(c, 'warm', return_value=True):
+            self.assertEqual(c.route(jobs, 'warm', jobs), jobs)
             jobs = c.route(jobs, 'warm')
         job = jobs[0]
         self.assertEqual(job.engine, 'lb')

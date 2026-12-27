@@ -538,9 +538,11 @@ def warm(lane):
         return False
 
 
-def route(jobs, lane):
+def route(jobs, lane, before=()):
+    """What the desk has answered in the round before stays with the desk: that round may itself have made the lane's workspace warm,
+    and the same question sent to the pool would count as a new one."""
     sticky = os.getenv('LB_STICKY') == '1'
-    candidates = {j for j in jobs if j.engine == 'desk' and (sticky or j.args[1] in INCREMENTAL)}
+    candidates = {j for j in jobs if j.engine == 'desk' and (sticky or j.args[1] in INCREMENTAL) and j not in before}
     if not candidates:
         return jobs
     if sticky:
@@ -872,13 +874,13 @@ def execute(args):
         tmp = Path(scratch)
         msg = tmp / 'message'
         msg.write_text((args.message or 'Update ' + ', '.join(sorted(edits))[:120]) + '\n')
-        verified = {}
+        verified, previous = {}, ()
         for attempt in range(12):
             tree, changed = candidate(tmp, parent, before, edits, msg)
             rev = tree.commit
             say(f'main {parent[:12]}, candidate {rev[:12]}\n' + '\n'.join('  ' + f for f in sorted(changed)))
             selected, notes = plan(tree, parent, changed)
-            selected = route(selected, name)
+            selected = route(selected, name, previous)
             if attempt:
                 jobs = retry_jobs(previous, selected, old_tree, tree, changed)
                 say(f'main advanced, reusing {len(selected) - len(jobs)} unchanged checks')
