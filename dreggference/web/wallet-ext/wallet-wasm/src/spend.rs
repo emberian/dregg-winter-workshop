@@ -23,7 +23,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::engine::shielded_note::{
     CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
-    Offer, FlowOrderCrowd, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, flow_order_binding_with, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes_from_total, scope, seal_flow_amount,
+    Offer, FlowOrderCrowd, asset_of_note, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, exit_notes_of_from_total, flow_order_binding_with, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes_from_total, scope, seal_flow_amount,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
@@ -638,7 +638,8 @@ impl Shielded {
     }
 
     fn show(&self, mine: Vec<Mine>) -> Vec<Holding> {
-        let of = |id: &[u8; 32]| [0, self.asset.0].into_iter().find(|a| note_asset(*a) == *id);
+        let key = self.key();
+        let of = |id: &[u8; 32]| asset_of_note(id).filter(|&a| key.allows_asset(a));
         mine.into_iter().filter_map(|m| Some(Holding {
             commitment: Hex(m.owned.note.commitment()), leaf_index: Num(m.at.into()), asset: Num(of(&m.owned.note.asset_id)?), amount: Num(m.owned.note.amount), spent: m.spent,
         })).collect()
@@ -752,17 +753,26 @@ impl Shielded {
     }
 
     /// The payment of `out` lamports of one or two notes in the ledger's transaction `tx`, of which `effects` say what it is for. It goes to no venue that asks for a credential.
-    pub fn pay(&self, out: u64, tx: &Root, title: &'static str, mut effects: Vec<Effect>, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+    pub fn pay(&self, out: u64, tx: &Root, title: &'static str, effects: Vec<Effect>, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        self.pay_asset(0, out, tx, title, effects, pins, me, keys)
+    }
+
+    /// The payment of `out` units of ANY allowed `asset` (SOL or any MASP asset) of one or two notes in `tx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pay_asset(&self, asset: u64, out: u64, tx: &Root, title: &'static str, mut effects: Vec<Effect>, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
+        if !self.key().allows_asset(asset) {
+            return Err("an asset that this shielded account does not hold".into());
+        }
         let at = self.scope(pins)?;
         let binding = pay_binding(&at, tx, out);
-        let picked = self.pick(keys, &at, 0, out, &[], None)?;
+        let picked = self.pick(keys, &at, asset, out, &[], None)?;
         let total = picked.total()?;
         let fresh = Fresh::for_pick(keys, &picked, &binding, &[]);
-        let (change, change_record) = fresh.change(0, total - out)?;
-        let made = exit_notes_from_total(picked.first.owned.note.asset_id, total, out, change).ok_or("more than the note has")?;
+        let (change, change_record) = fresh.change(asset, total - out)?;
+        let made = exit_notes_of_from_total(picked.first.owned.note.asset_id, total, out, change).ok_or("more than the note has")?;
         let tree = self.tree().ok_or("the account's notes are no tree")?;
         let spending = picked.spending(at, binding, &tree, made, out)?;
-        effects.push(spends(0, &picked, out));
+        effects.push(spends(asset, &picked, out));
         effects.extend(self.about(&me.public_key.0));
         let public = Public {
             offer: None,
@@ -1188,7 +1198,7 @@ impl Renew {
                     return Err("secondNullifier requires nullifier".into());
                 }
                 let asset = self.asset.ok_or("name a note nullifier or an asset to merge")?.0;
-                if asset != 0 && asset != self.of.asset.0 {
+                if !self.of.key().allows_asset(asset) {
                     return Err("an asset that this shielded account does not hold".into());
                 }
                 let avoid = self.avoid.as_deref().unwrap_or(&[]);
@@ -1222,9 +1232,8 @@ impl Renew {
                 Pick { first, second: Some(second) }
             }
         };
-        let asset = [0, self.of.asset.0]
-            .into_iter()
-            .find(|a| note_asset(*a) == picked.first.owned.note.asset_id)
+        let asset = asset_of_note(&picked.first.owned.note.asset_id)
+            .filter(|&a| self.of.key().allows_asset(a))
             .ok_or("a note of another asset")?;
         let has = picked.total()?;
         if has >= LIMIT {
@@ -1322,7 +1331,7 @@ impl Consolidate {
             return Err("This account settles every leg on L1 and does not support 8-to-1 consolidation.".into());
         }
         let asset = self.asset.0;
-        if asset != 0 && asset != self.of.asset.0 {
+        if !self.of.key().allows_asset(asset) {
             return Err("an asset that this shielded account does not hold".into());
         }
         let max_notes = self.max_notes.unwrap_or(CONSOLIDATE_MAX_INPUTS).min(CONSOLIDATE_MAX_INPUTS);
