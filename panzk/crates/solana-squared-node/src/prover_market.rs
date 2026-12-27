@@ -830,6 +830,21 @@ mod tests {
         read
     }
 
+    #[test]
+    fn idle_direct_span_pays_once_across_a_restart() {
+        let mut a = Attribution::default();
+        let span = Task::Span { first: 0, last: 3 };
+        a.proved(span, who(0));
+        a.proved(Task::Alone(0), who(1));
+        prove(&mut a, 0, 3, |_| who(2));
+        a.selected(span);
+        assert_eq!(Attribution::from_bytes(&a.to_bytes()).as_ref(), Some(&a));
+        a.apply(Event::Observed { next: 4, price: 10 });
+        let mut b = journaled(&a);
+        assert_eq!(work(b.settled(4)), [(who(0).unwrap(), 1)]);
+        assert!(b.settled(4).is_empty());
+    }
+
     /// Whatever it has heard, the events it gives say all of it, each is new to whoever hears them in that order, and they are no more than its proofs and two.
     #[test]
     fn its_events_say_what_it_is() {

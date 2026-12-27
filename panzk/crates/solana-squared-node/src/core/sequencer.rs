@@ -1102,7 +1102,7 @@ impl Sequencer {
             checking: BTreeMap::new(),
             flight: None,
             behind: BTreeMap::new(),
-            idle: idle::Idle::default(),
+            idle: idle::Idle::new(place),
             roots: matches!(c.manifest.execution, L1ExecutionKind::L1ZkProof { .. }).then(|| Roots::new(c.most_at_once(), lease_ms(&c))),
             lent: BTreeMap::new(),
             provers: BTreeMap::new(),
@@ -3519,7 +3519,8 @@ impl Sequencer {
         if self.idle.plan(c, r, &self.behind, at.next, &mut all) {
             return Ok(all);
         }
-        for (seq, q) in self.behind.iter().filter(|(_, q)| mine(q)) {
+        let through = self.idle.through(c, r, &self.behind);
+        for (seq, q) in self.behind.range(..=through).filter(|(_, q)| mine(q)) {
             if !r.has(*seq) {
                 if q.a.proofs.iter().any(|p| matches!(p, Proof::Mosaic(_))) {
                     r.add_venues(*seq, q.a.header.epoch, q.told()?);

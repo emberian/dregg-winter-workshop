@@ -14,14 +14,27 @@ type Batches = BTreeMap<u64, Sequenced>;
 pub(super) struct Idle {
     pub span: Option<Span>,
     fallback: Option<u64>,
+    place: (u32, u32),
 }
 
 pub(super) struct Span {
     pub first: u64,
     pub last: u64,
     pub due: u64,
+    expires_ms: u64,
     pub tape: String,
     pub words: Option<Vec<u64>>,
+}
+
+// Walk around the producer list starting immediately after the maker.
+// Whoever is first can take over after the existing twelve rounds. Leave
+// the other standbys a separate turn, all within a second such interval.
+fn backup_delay((i, n): (u32, u32), maker: u32, standby: u64) -> u64 {
+    if n < 2 || maker >= n || i >= n || i == maker {
+        return standby;
+    }
+    let rank = (u64::from(i) + u64::from(n) - u64::from(maker) - 1) % u64::from(n);
+    standby + rank * (standby / u64::from(n - 1))
 }
 
 fn quiet(q: &Sequenced) -> bool {
@@ -87,6 +100,21 @@ fn together(c: &Common, b: &Batches, first: u64, last: u64) -> Option<String> {
 }
 
 impl Idle {
+    pub fn new(place: (u32, u32)) -> Self {
+        Self { place, ..Self::default() }
+    }
+
+    /// Do not preassign the trailing quiet run to individual proofs while
+    /// Solana is still working on its predecessor. Include all earlier
+    /// batches, including those needed to reach an overdue queue entry.
+    pub fn through(&self, c: &Common, r: &Roots, b: &Batches) -> u64 {
+        if c.finals.is_none() || capacity(c, r) <= 1 {
+            return u64::MAX;
+        }
+        let first = c.l1.as_ref().map_or(0, |l| l.seq);
+        b.range(first..).rev().find(|(_, q)| !quiet(q)).map_or(first, |(&n, _)| n)
+    }
+
     pub fn get(&self, first: u64, last: u64) -> Option<&Span> {
         self.span.as_ref().filter(|s| (s.first, s.last) == (first, last))
     }
@@ -117,7 +145,8 @@ impl Idle {
         if most <= 1 {
             return false;
         }
-        let reserve = (standby_ms(c) + lease_ms(c) + r.pace.settles).div_ceil(LEAST_L1_SLOT_MS);
+        let lease = r.pace.lease(&Task::Alone(first), lease_ms(c));
+        let reserve = (2 * standby_ms(c) + lease + r.pace.settles).div_ceil(LEAST_L1_SLOT_MS);
         let asks = l.asks(c.l1_slot.saturating_add(reserve));
         if self.span.is_none() {
             let slot = q.a.header.tip.slot;
@@ -139,12 +168,22 @@ impl Idle {
             };
             // The last maker would have sent the visible batch immediately.
             // Give it first turn even if earlier makers' timers have expired.
-            let due = if b[&last].until_ms.is_none() { 0 } else { c.now_ms.saturating_add(standby_ms(c)) };
-            self.span = Some(Span { first, last, tape, due, words: None });
+            let due = if b[&last].until_ms.is_none() {
+                c.now_ms
+            } else {
+                let maker = c.chain.as_ref().and_then(|k| k.position(&k.block(last)?.producer));
+                let delay = maker.map_or(standby_ms(c), |i| backup_delay(self.place, i as u32, standby_ms(c)));
+                c.now_ms.saturating_add(delay)
+            };
+            let expires_ms = c.now_ms.saturating_add(2 * standby_ms(c) + lease);
+            self.span = Some(Span { first, last, tape, due, expires_ms, words: None });
         }
         let s = self.span.as_ref().expect("closed run");
         let last = s.last;
-        if next == first && b[&last].a.header.inbox < asks {
+        // A job which no prover can finish must not hold up the
+        // frontier forever. A finished proof remains useful as long as
+        // the queue permits it, even when it arrived late.
+        if next == first && (b[&last].a.header.inbox < asks || s.words.is_none() && c.now_ms >= s.expires_ms) {
             self.give_up(first);
             return false;
         }
@@ -165,6 +204,16 @@ impl Idle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_standbys_take_distinct_turns_after_the_maker() {
+        for maker in 0..5 {
+            let mut turns: Vec<_> = (0..5).filter(|&i| i != maker).map(|i| backup_delay((i, 5), maker, 12_000)).collect();
+            turns.sort();
+            assert_eq!(turns, [12_000, 15_000, 18_000, 21_000]);
+            assert_eq!(backup_delay(((maker + 1) % 5, 5), maker, 12_000), 12_000);
+        }
+    }
 
     #[test]
     fn idle_reserves_time_for_every_vault_limit() {
