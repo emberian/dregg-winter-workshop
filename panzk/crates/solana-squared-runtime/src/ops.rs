@@ -10,7 +10,7 @@ use std::time::Duration;
 use clap::Subcommand;
 use dsig_solana_wire::bridge_vault::{Header, SETTLER};
 use dsig_solana_wire::claim_run::dg;
-use dsig_solana_wire::crossing::{SHELL_SEED, name_along};
+use dsig_solana_wire::crossing::{S_DATA, S_KEY, S_OWNER, SHELL_SEED, is_token as is_token_program, name_along};
 use dsig_solana_wire::ledger_run::{ACCOUNT, BACK, CALL, VALUE, bytes, is_token};
 use dsig_solana_wire::samasika::Staker;
 use dsig_solana_wire::wind_out;
@@ -1081,6 +1081,20 @@ fn native_payout<'a>(lands_accounts: bool, exit: &Exit, accounts: &'a BTreeMap<[
     NativePayout::Lamports
 }
 
+/// What to say of the account that `shell` has back. A token account is there without its tokens until they are fetched out of the vault's reserve, which anybody may do and this does. That
+/// fails while the mint's authority has the account or the reserve frozen; the account is back all the same.
+fn tokens_fetched<R: L1Rpc>(l1: &VaultClient<R>, shell: &Pubkey) -> Result<String, String> {
+    let s = l1.rpc.data_prefix(shell, S_DATA)?.filter(|s| s.len() == S_DATA).ok_or_else(|| format!("no shell at {shell}"))?;
+    let at = |i: usize| -> [u8; 32] { s[i..i + 32].try_into().expect("32 bytes") };
+    if !is_token_program(&at(S_OWNER)) {
+        return Ok(String::new());
+    }
+    Ok(match l1.execute_action(&L1Action::FetchToken { account: at(S_KEY) }) {
+        Ok(units) => format!(", with its tokens ({units} units)"),
+        Err(e) => format!(". Its tokens wait in the vault's reserve until they can be fetched: {e}"),
+    })
+}
+
 /// Have L1 pay the exits of `batch`, which it settled at once, with the `accounts` that come out in them. Whoever does this pays the fees and adds nothing to what anybody is paid: Solana opens
 /// an address with the rent of an account or more, so an exit of less to an address with nothing at it waits there, for whoever has the address to put something at it. That is no failure.
 /// With `lamports_only` accounts and calls stay where they are too: landing an account costs who does it the account's rent.
@@ -1115,7 +1129,9 @@ pub(crate) fn pay_exits<R: L1Rpc>(batch: &PreparedPayout<'_, R>, accounts: &BTre
             return Err(format!("exit {index} is a call for the program {to}: whoever has its accounts makes it"));
         }
         let (has, shell) = there[&to];
-        let (payment, what) = match native_payout(batch.lands_accounts(), e, accounts, shell) {
+        let how = native_payout(batch.lands_accounts(), e, accounts, shell);
+        let restores = how == NativePayout::RestoreShell;
+        let (payment, what) = match how {
             NativePayout::Land(a) => (batch.pay(index, Some((&a.owner, &a.data))), "the account"),
             NativePayout::RestoreShell => (batch.pay(index, Some((&[0; 32], &[]))), "back, the account in"),
             NativePayout::Lamports if e.recipient != SETTLER && has.saturating_add(e.amount) < least => {
@@ -1125,7 +1141,8 @@ pub(crate) fn pay_exits<R: L1Rpc>(batch: &PreparedPayout<'_, R>, accounts: &BTre
         };
         let units = payment.map_err(|err| format!("exit {index}, {} lamports, {what} {to}: {err}", e.amount))?;
         there.insert(to, (has.saturating_add(e.amount), shell));
-        Ok(format!("exit {index}: {} lamports, {what} {to} ({units} units)", e.amount))
+        let tokens = if restores { tokens_fetched(l1, &to)? } else { String::new() };
+        Ok(format!("exit {index}: {} lamports, {what} {to} ({units} units){tokens}", e.amount))
     })
 }
 

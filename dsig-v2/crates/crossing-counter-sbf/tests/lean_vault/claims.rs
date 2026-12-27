@@ -433,16 +433,21 @@ fn a_program_of_noise() {
 /// An entry of the queue that does not stay, for each reason that asks for no run.
 #[test]
 fn an_entry_does_not_stay() {
-    use dsig_solana_wire::claim_run::stuck::{NO_MESSAGE, NO_PROGRAMS, NOT_OURS, TAKEN};
+    use dsig_solana_wire::claim_run::stuck::{NO_ACCOUNTS, NO_MESSAGE, NO_PROGRAMS, NOT_OURS, TAKEN};
     let state = [&bytes(&[[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]].concat())[..], &bytes(&[100, 200, 3, 42, 5])].concat();
     let say = |to: [u8; 32], n: u64, salt: Dg, why: u8, rest: &[u8]| [&[v::CLAIMS_STUCK][..], &state, &to, &n.to_le_bytes(), &bytes(&salt), &[why], rest].concat();
     let mut b = opened(false);
     b.send(&[], mine(&b), say([4; 32], 9, ZERO, NO_MESSAGE, &[]), &[]).unwrap();
     assert!(b.send(&[], mine(&b), say([4; 32], 9, [1, 0, 0, 0], NO_MESSAGE, &[]), &[]).is_err());
     b.send(&[], mine(&b), say([4; 32], 9, [1, 0, 0, 0], NO_PROGRAMS, &[]), &[]).unwrap();
+    // An account, whatever it is.
+    assert!(b.send(&[], mine(&b), say([4; 32], 9, [1, 0, 0, 0], NO_ACCOUNTS, &[0]), &[]).is_err());
+    b.send(&[], mine(&b), say([4; 32], 9, [1, 0, 0, 0], NO_ACCOUNTS, &[]), &[]).unwrap();
+    assert!(b.send(&[], mine(&b), say([4; 32], 9, [1, 0, 0, 0], NO_ACCOUNTS + 1, &[]), &[]).is_err());
     assert!(head(&b, run::of_the_queue));
 
     let mut l = ledger(3, 0, &NOTHING, b"");
+    assert!(l.b.send(&[], mine(&l.b), say([4; 32], 9, [1, 0, 0, 0], NO_ACCOUNTS, &[]), &[]).is_err());
     assert!(l.b.send(&[], mine(&l.b), say([4; 32], 9, [1, 0, 0, 0], NO_PROGRAMS, &[]), &[]).is_err());
     // A message for another ledger, and one for this.
     let keys = [payer().pubkey().to_bytes(), [2; 32], [0; 32]];

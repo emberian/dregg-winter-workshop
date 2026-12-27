@@ -94,7 +94,7 @@ use panzk_zkvm::solana_squared::step::l1::ROOMS;
 use panzk_zkvm::solana_squared::step::l1_claims;
 use panzk_zkvm::solana_squared::step::orders;
 use panzk_zkvm::solana_squared::step::settle::header_of;
-use panzk_zkvm::solana_squared::step::stuck::{StuckProof, taken};
+use panzk_zkvm::solana_squared::step::stuck::{StuckProof, no_accounts, taken};
 use panzk_zkvm::solana_squared::autopoietic_venue::{AutopoieticLeg, AutopoieticMove};
 use panzk_zkvm::solana_squared::step::closed::mosaic;
 use panzk_zkvm::solana_squared::step::{Auth, Batch, settler, LIMIT, Ledger, Moves, ProvingTape, Root, Signature, StepError, StepLeg, Transaction, home_of, l1_asset, narrow, short, sig_ok, tx_of, wide};
@@ -3388,16 +3388,22 @@ impl Work {
             }
             ACCOUNT => {
                 let h = e.held(index).ok_or("another account than the entry's")?;
-                // L1 lets the accounts of this ledger's programs come and no others, and here one of any program is let in where there is room.
-                match self.batch.arrive(to, d.amount, back, d.what) {
-                    Ok(()) => drop(self.state.svm.insert(address_of(&to), h)),
-                    Err(StepError::Place) => {
-                        let p = taken(self.batch.ledger(), &to, d.amount, &d.what).ok_or("a place that is taken by nothing")?;
-                        self.batch.send_back(to, d.amount, back, d.what).map_err(why)?;
-                        self.proofs.push(Some(Proof::Stuck(Box::new(p))));
+                // L1 lets anybody send a token account or an empty address here, whatever this ledger runs. Without programs no message could use one or send it home, so it goes back.
+                // With programs one of any program is let in where there is room.
+                let p = if env.solana.is_none() {
+                    no_accounts(self.batch.ledger(), &to, d.amount, &d.what)
+                } else {
+                    match self.batch.arrive(to, d.amount, back, d.what) {
+                        Ok(()) => {
+                            self.state.svm.insert(address_of(&to), h);
+                            return Ok(());
+                        }
+                        Err(StepError::Place) => taken(self.batch.ledger(), &to, d.amount, &d.what).ok_or("a place that is taken by nothing")?,
+                        Err(e) => return Err(why(e)),
                     }
-                    Err(e) => return Err(why(e)),
-                }
+                };
+                self.batch.send_back(to, d.amount, back, d.what).map_err(why)?;
+                self.proofs.push(Some(Proof::Stuck(Box::new(p))));
             }
             KIND_SEAL => {
                 e.epoch_digest().ok_or("another payload than the inbox record commits")?;

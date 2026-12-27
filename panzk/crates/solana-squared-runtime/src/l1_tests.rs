@@ -955,7 +955,7 @@ fn a_vault_that_checks_proofs_settles_by_one() {
     assert!(calm.account(&calm.check_address().unwrap().0).unwrap().is_none());
 }
 
-/// What a stranger can put into the queue of a vault that settles by proofs, beside lamports: two messages, which no program here runs; two empty addresses of
+/// What a stranger can put into the queue of a vault that settles by proofs, beside lamports: two messages, which no program here runs; an empty address of
 /// theirs; and a token account.
 fn strangers(l: &InMemoryLiteSvmL1, tokens: (&Address, &Keypair)) {
     let (payer, ann) = (l.payer().unwrap(), Keypair::new_from_array([0x71; 32]));
@@ -980,7 +980,6 @@ fn strangers(l: &InMemoryLiteSvmL1, tokens: (&Address, &Keypair)) {
     };
     away(0x72);
     posts(2_000);
-    away(0x73);
     l.send_token(tokens.0, tokens.1).unwrap();
 }
 
@@ -1004,6 +1003,8 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let n = Net { keys: made.keys_dir, manifest: made.manifest, committee, _dir: dir };
     let (tokens, operator) = (n.manifest.operator_tokens().unwrap(), load_solana_keypair(n.keys.join("operator.key")).unwrap());
     let l = n.open();
+    let token_account = Pubkey::new_from_array(tokens);
+    let was = l.account(&token_account).unwrap().unwrap();
     strangers(&l, (&tokens, &operator));
 
     // The batch that takes them, made and proved as the nodes do.
@@ -1024,7 +1025,7 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     let genesis = DeskState::genesis(&env, &n.manifest).unwrap();
     let (a, words) = batch(&mut env, &l, &genesis);
     let shown = Shown::of(&env, a.batch.claims(), &a.proofs).unwrap();
-    assert_eq!(shown.as_ref().unwrap().calls.len(), 2, "the two messages");
+    assert_eq!(shown.as_ref().unwrap().calls.len(), 4, "two messages and two accounts");
     assert_eq!(Shown::from_bytes(&shown.as_ref().unwrap().to_bytes()), shown);
     let action = |a: &crate::book::Assembled, w: &[Vec<u64>; 3], shown: Option<Shown>| L1Action::SettleTrustlessProof {
         header: a.header,
@@ -1066,17 +1067,28 @@ fn a_strangers_message_does_not_stop_a_vault_of_proofs() {
     refused(l.execute_action(&action(&a, &words, one)), &claims);
     assert_eq!(l.observe_vault().unwrap().seq, 0, "it waits");
     let units = l.execute_action(&action(&a, &words, shown.clone())).unwrap();
-    println!("a batch with two entries that go back settled for {units} units");
+    println!("a batch with four entries that go back settled for {units} units");
     let s = l.observe_vault().unwrap();
-    assert_eq!((s.seq, s.inbox, s.pending_deposits.len()), (1, 5, 0));
+    assert_eq!((s.seq, s.inbox, s.pending_deposits.len()), (1, 4, 0));
 
     // What went back is its sender's, once something is at the sender's address.
     l.airdrop(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes(), l.rpc.rent_exempt_minimum(0).unwrap()).unwrap();
     let had = l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap();
-    assert_eq!(a.exits.len(), 2);
+    assert_eq!(a.exits.len(), 4);
     l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 0 }).unwrap();
     assert!(l.balance(&Keypair::new_from_array([0x71; 32]).pubkey().to_bytes()).unwrap() >= had + 50_000);
-    l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 1 }).unwrap();
+    l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 2 }).unwrap();
+    // The token account is its owner's again, as it was, while the network lives: whoever pays the batch out lands it, no claim pays it, and its tokens come out of the reserve.
+    let has = |k: &Pubkey| crossing::TokenAccount::read(&l.account(k).unwrap().unwrap().data).unwrap();
+    let reserve = l.reserve(&has(&token_account).mint);
+    let amount = crossing::TokenAccount::read(&was.data).unwrap().amount;
+    assert!(amount > 0);
+    assert_eq!((has(&token_account).amount, has(&reserve).amount), (0, amount));
+    refused(l.execute_action(&L1Action::ClaimExit { first: a.header.seq, exits: a.exits.clone(), index: 3 }), DENIED);
+    let payout = l.settled_payout(a.header.seq, |_| Ok((a.header, a.exits.clone()))).unwrap().unwrap();
+    crate::ops::pay_exits(&payout, &BTreeMap::new(), true).unwrap();
+    assert_eq!((l.account(&token_account).unwrap().unwrap(), has(&reserve).amount), (was, 0));
+    assert!(l.settled_payout(a.header.seq, |_| Ok((a.header, a.exits.clone()))).unwrap().is_none(), "nothing is left to pay");
     // The next batch settles, and so does one with a message again.
     l.warp_slots(n.manifest.slot_len).unwrap();
     let ann = Keypair::new_from_array([0x71; 32]);

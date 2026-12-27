@@ -93,7 +93,7 @@ About 11,000 units. The payer lends about 0.0009 SOL of rent for the record, and
 
 ## Before you send anything but SOL
 
-**Do not send a program account to the default proof network.** Its queue can accept an account even though the ledger cannot run the message that brings it home. An account sent there can remain locked for the life of the vault. Check the network's manifest and its return path before sending anything but SOL.
+**Do not send a program account to the default proof network.** The ledger runs no program that could use it. The batch that takes the entry gives the account back, and anybody can then land it on Solana (`LAND`) and, for a token account, fetch its tokens (`FETCH_TOKEN`). The nodes and the vault program change together for this: an older vault program refuses a batch that gives an account back, so nodes that do so over it settle nothing from the first account that somebody sends. A network that runs the older nodes and program holds the account until the vault is frozen. Check the network's manifest and its return path before sending anything but SOL.
 
 **A matching prefix no longer reserves your address.** The current ledger hashes all 32 bytes of an address. When two hashes share their first 32 bits, the ledger reads the next 32 bits in a tree below that leaf. It can use up to eight trees. A deposit to another address with the same prefix leaves yours available.
 
@@ -108,7 +108,7 @@ Nobody can keep an entry of the vault's queue out for good. No batch settles tha
 * **Accounts (`POST`):** payer (signer), vault, record, System program, then the message's signers in its order.
 * **Data (`POST`):** `[80]`, lamports for the account that pays for the message (8 bytes), who has them back if it does not run (32), the message.
 
-The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). A network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. It gives back no account that you send it ([above](#before-you-send-anything-but-sol)).
+The batch that takes the entry runs the message or gives the lamports back (`Pays.calls_answered`). A network that settles by proof runs no Solana programs, so it gives every message back, with its lamports. It gives back an account that you send it too ([above](#before-you-send-anything-but-sol)).
 
 **A vault that has Solana for its mempool** takes entries of its queue and nothing else. Solana's order is then the order, and the ledger is what the entries make of its first state, whoever proves the batches (`Mempool.settled_is_replay`). There is no sequencer to leave you out. It costs 5,000 lamports and 28,191 units a message, and a batch still costs a whole check. No public network runs this kind, and no command opens one: it is a library (`solana_squared::mempool`) and its tests.
 
