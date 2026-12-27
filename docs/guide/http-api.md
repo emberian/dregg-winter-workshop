@@ -338,7 +338,21 @@ solana-squared agent show    --network net/network.toml
 
 `mail` writes the words `1 20000` with a fee of 5,000 lamports. `keep` cuts off the letters that wait and has the episodes made, for their fees. The producer that takes the request runs the brain and proves its answer; `keep` proves nothing. Whoever runs it has no say in what the agent does: one cut has one outcome, whoever makes it and whenever (`episode_output_unique`). That is so for a mind with one answer to each prompt. A `Reflex` has one, and so has the network that ships, if the proof system is sound (`net_has_one_thought`). With `--brain-reward <lamports>` the agent pays for a lighter brain itself, that much for each unit of weight saved, out of what its reserve and its epoch's cap leave ([replaceable verifiers](replaceable-verifiers.md)). Of a brain that you bring with `agent create --brain`, no node checks it, and whoever proves an episode may then have a choice, within the reserve and the epoch's cap.
 
-An agent can also offer money for a call of a service outside. That part is a library so far: no mind that `agent create` makes asks for a call, no command writes the file `call.bin` (`agent::call::Call::to_bytes`), and nobody runs a public notary. With an agent and a call that you made in Rust, `agent offers --agent <address> --key keeper.seed --call call.bin` prints each offer for that call with a `context`. Have a pqtlsn notary watch the call in a session with that context, and hand in the receipt with `agent fulfil`. The context names the agent, the offer and your account, so the receipt pays you and nobody else, once (`receipt_pays_once`).
+For a [Rust RV64 brain](bound-programs.md#run-a-rust-agent-brain), the keeper runs the ELF locally and submits a proved thought in `shown_hex`. The automatic `keep` command has no ELF to run.
+
+A custom mind can offer money for a [witnessed service call](bound-programs.md#pay-for-a-witnessed-service-call). Create the call in Rust and save `Call::to_bytes()` as `call.bin`. The stock minds do not make offers. Find an open one with
+
+```sh
+solana-squared agent offers --network net/network.toml --agent <address> --key keeper.seed --call call.bin
+```
+
+Agree on the printed context with the service before it answers. The service signs the context and commitments to its own request and response. Save the bytes from `Call::prove` in `receipt.bin`. The CLI adds the offer number, keeper and call when submitting the proof.
+
+```sh
+solana-squared agent fulfil --network net/network.toml --agent <address> --key keeper.seed --call call.bin --receipt receipt.bin
+```
+
+The context binds one agent, one offer, the call and the keeper. A second receipt for the same offer cannot collect another payment (`origin_pays_once`).
 
 In Lean (`PanZk.Zkvm.SovereignAgent`, `SovereignSpend`, `PanZk.Bushel.Soonvar`), agents additionally support transactional all-or-nothing multi-asset `DeltaVec` reserve floors and epoch caps (`AssetCap`, `epoch_vec_run`), and `SoonPortHeader` promises (`soonPortHeader_binding_or_collision`, unified with Rust `soonvar::SoonPortHeader::payload_words`) gated by `FutamuraWordMembrane` residual `SLBC` verifier keys (`admitted_soons_whitelisted`, `admits_soon_eq_gate`, `futamuraSoonGate_two_owners`).
 

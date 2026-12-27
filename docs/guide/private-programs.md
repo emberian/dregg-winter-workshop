@@ -4,6 +4,8 @@ Write a program in Rust, run it on private input, and prove what it wrote. A rec
 
 The programs are compiled to RV64IM, with compressed instructions if you like. `rvlift` lifts the machine code to a circuit in Lean, proved against a model of the instruction set that is tied to the official Sail specification.
 
+For a branching guest with a public input prefix, an agent keeper or an account that joins two proofs, see [Bound programs and agent receipts](bound-programs.md).
+
 ## Write one
 
 A guest is a `no_std` binary with one function. `rvlift/guests/src/bin/` has a dozen.
