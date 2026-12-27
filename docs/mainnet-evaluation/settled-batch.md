@@ -22,7 +22,11 @@ and a `SettleOnce` witness for that run.
 | The vault's pin equals the runtime's Keccak hash of `SSQVVK01`, the receipt owner, the circuit name and the vault key, in that order. | [`SettleOnce.pin`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledBatch.lean#L43), [`receiptKeyBytes`](../../solana-lift/lean/SolanaLift/Vault/CleanVk.lean#L21) |
 | The receipt names the current committee or zero. Only a nonzero match permits handover to the committee and epoch key in the instruction. Handover increments the epoch without wrap. | [`SettleOnce.committee`](../../solana-lift/lean/SolanaLift/Vault/CleanCommittee.lean#L72) |
 | With no new entries consumed, the receipt's inbox chain is zero. Otherwise it matches the vault's chain if consumption reaches the tip, or the last consumed record's chain if it stops earlier. | [`SettleOnce.inbox`](../../solana-lift/lean/SolanaLift/Vault/CleanInboxChain.lean#L29) |
-| **Given `AccountScan.Calls`**, the batch number increases by one without wrap. The cursor becomes the receipt's `consumed_to`, with `old cursor ≤ consumed_to ≤ inbox tip`. It stays put if no entry is consumed. The reserve falls by the exit lamport total while the vault's balance stays unchanged. | [`SettleOnce.lamports`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledBatch.lean#L47) |
+| In this history the batch number increases by one without wrap. The cursor becomes the receipt's `consumed_to`, with `old cursor ≤ consumed_to ≤ inbox tip`. It stays put if no entry is consumed. The reserve falls by the exit lamport total while the vault's balance stays unchanged. | [`SettleOnce.lamports`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledBatch.lean#L47) |
+
+[`CleanAssumes.calls`](../../solana-lift/lean/SolanaLift/Whole/CustodyRuntime.lean) supplies the call contract for a run in this history.
+[`settled_runtime`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledRuntime.lean) gives the accounting on the SVM accounts
+immediately before and after this invocation. A later instruction can still change them.
 
 ### From the receipt to the proof
 
@@ -38,46 +42,87 @@ verifier accepts proof streams whose statement names the book, entry 0 and outco
 and the receipt's twenty output words. The alternatives are a counted case for the proof's coins (`Unlucky`) or a failed
 opening (`View.Broke`, a collision or a coin in a bad set).
 
+The verifier image contains a projection of the circuit. [`RecordedOpening.no_raw_custody`](../../solana-lift/lean/SolanaLift/Whole/RecordedRows.lean)
+rules out using the raw rows parser's output as the checked custody room. Use the full room and show that its projection
+is what the image builder read. For a multi-call plan, [`multi_decoded_iff`](../../solana-lift/lean/SolanaLift/Whole/RecordedClosing.lean)
+reduces opening agreement to excluding a closing weight mismatch under the layout, defined-read, execution and no-collision conditions.
+
 ### From the proof to the ledger
 
-[`settled_ledger`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean#L67) is a separate theorem.
+[`settled_ledger`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean#L103) is a separate theorem.
 It fixes the room to `custodyBookWords` and requires all of the following.
 
 * A matching book configuration (`BookCfg`) and a well-formed, bounded starting ledger (`Good`) under the vault's pre-root, with the required hash queries and mint registrations (`StateIn`, `RootIn`).
 * Fewer than 2⁶⁴ records whose chain from a supplied prior digest matches the receipt, with zero for an empty list. The receipt's `consumed_to` must equal the ledger's starting inbox index plus the list length in 64-bit arithmetic. Each record must map to the corresponding deposit in the queue starting at that index.
 
 In the ledger case, kernel actions take that state to one under the vault's post-root. The records meet the sequence and posting-slot
-checks. The actions' exits match the receipt's depth-11 tree, count and lamport total. [`Lawful`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean#L26)
-says each asset's supply, including native fees, changes by its net vault movement. Each executed transaction was absent from
+checks. The actions' exits match the receipt's depth-11 tree, count and lamport total. [`Lawful`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean#L28)
+says each asset's supply, including native fees, changes by deposits less exits. The vault balance changes by the
+same amount for assets it counts. For a bridged asset, [`SettledActions.tokens_covered`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean)
+bounds exits by starting supply plus deposits in the consumed prefix. Each executed transaction was absent from
 the ledger's `done` set immediately before execution. A verification-key account retains its floor and changes only through
 authorized legs, a consented upgrade or a queued deposit.
 
 The batch theorem alone gives no ledger laws. The ledger theorem allows five exceptions, including `Unlucky` and `View.Broke`.
 The other three concern the proof and the hash inputs.
 
-* [`Groundless`](../../solana-lift/lean/SolanaLift/Whole/CustodySettles.lean#L98) means the binary verifier accepts but no custody book run satisfies the statement (`SettledBy`).
+* [`Groundless`](../../solana-lift/lean/SolanaLift/Whole/CustodySettles.lean#L125) means the binary verifier accepts but no custody book run satisfies the statement (`SettledBy`).
 * [`Broken`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/Hashing.lean#L48) means two distinct ledger hash queries collide or a queried block hashes to zero.
-* [`LinksCollide`](../../solana-lift/lean/SolanaLift/Whole/CustodySettles.lean#L63) means two distinct inputs produce the same inbox link.
+* [`PrefixConflict`](../../solana-lift/lean/SolanaLift/Whole/CustodySettles.lean) requires a different list of the same length that passes the sequence and posting-slot checks, reaches the same receipt digest and has a colliding inbox link with the supplied prefix.
+
+### What would rule out an accepted proof of no run?
+
+For the one-batch room, [`CustodyExtraction.settled`](../../solana-lift/lean/SolanaLift/Whole/CustodyExtraction.lean)
+derives `SettledBy` from acceptance and a matching plain trace with the required entry wiring, gates, hash coverage
+and links. [`MultiEvidence.settled_frame`](../../solana-lift/lean/SolanaLift/Whole/CustodyExtraction.lean) instead takes
+the installed opening and batch layout, evidence about the candidate list, and `Reads`. The last premise must recover
+the wiring, trace and links from a single member whose claims are true. The alternatives then include a draw in a counted
+opening or batch set for this replay. Neither result extracts a trace from acceptance alone. Those interactive counts
+give no bound here on choosing a replay adaptively from hash challenges.
+
+[`settled_ledger_from_calls`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalRecordedLedger.lean)
+combines this reduction with [`RecordedOpening.evidence`](../../solana-lift/lean/SolanaLift/Whole/RecordedOpening.lean).
+It starts from recorded verifier calls and a journal, without taking a ready-made oracle view or `MultiEvidence`.
+It still takes the installed image and transcript conditions, defined inputs, opening soundness, binding and fixed cells,
+matching receipt and custody room, the three extraction conditions above and the ledger and journal inputs.
+A conflict in the authenticated opening or a discrepancy in the closing arithmetic is a separate outcome.
+After the verifier exceptions, it gives the 32 statement words, `SettledRun` and `SettledBy`. The ledger hash and
+prefix-conflict alternatives still apply. The ledger branch gives the actions and exact cursor.
+With a trace satisfying `Rows`, `Covered` and `LinksOk custodyBook`, [`settled_ledger_of_extraction`](../../solana-lift/lean/SolanaLift/Whole/CustodyLedger.lean)
+is the shorter route from `MultiEvidence`.
 
 ### What the custody book proves about the queue
 
-[`custody_settles`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3Kernel.lean#L284) starts with a
+[`custody_settles`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3Kernel.lean#L396) starts with a
 `SettledBy` statement, the book configuration and a valid starting ledger under the pre-root. Outside `Broken`,
 if the queue matches the records the book took, the resulting ledger's inbox index is the starting index plus
 the record count. This equality holds in natural numbers.
 
 With a zero committee root, the action and record counts agree as 64-bit words.
-[`forced_custody_actions`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3Kernel.lean#L168) leaves two possibilities.
+[`forced_custody_actions`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3Kernel.lean#L229) leaves two possibilities.
 Either there are at least 2⁶⁴ actions, or the actions replay the records in order, one per record, and produce exactly
 the replayed state. Each action credits the deposit if possible and refunds it otherwise. The record count alone
-cannot rule out action counter wrap. `settled_ledger` does not state the final index or this replay result.
+cannot rule out action counter wrap. [`CustodyEffects`](../../solana-lift/lean/SolanaLift/Whole/CustodySettles.lean) carries this alternative, zero rotation
+and the exact inbox index through `settled_ledger` and `settled_claim`. A nonzero committee instead gives `Approved` for some data digest and nonce. Identifying that digest with a particular published header is separate.
+The same final state satisfies `Good`, `StateIn` and `RootIn`. The exit count is exact and at most 2,048.
+
+The host builds each crossing and checks the record sequence and slot with [two Lean decisions](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/CustodyInputC.lean).
+[`custody_next`](../../panzk/lean/PanZk/Zkvm/SolanaSquaredBook/SettleV3Kernel.lean) connects these checks and the comparison with the batch deposits
+to `Taken` and `NextDeposits`. It still requires the carried hash inputs in the log and agreement with the kernel queue.
+Rust supplies the decoded words, the first index and the deposit comparison.
+
+Across batches, [`settled_directory`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalHome.lean)
+starts with the checked directory genesis, its hash evidence and a nonempty ordered sequence of settlements
+with connected roots and cursors. Outside the ledger exceptions, the last batch has a balance-only run.
+The key history reaches the current key from its first key or an earlier upgrade used another instance.
+This does not establish key origins for arbitrary snapshots or for the fixed faucet, pool and house addresses.
 
 On the vault side, [`enqueue_chained`](../../solana-lift/lean/SolanaLift/Vault/CleanEnqueueRun.lean#L382)
 extends an existing [journal of prefix hashes](../../solana-lift/lean/SolanaLift/Vault/CleanEnqueueChain.lean#L29)
 by the record written by one `OP_ENQUEUE`. This covers lamports and tokens. It assumes a dispatched handler,
 the starting layout, a valid vault, `AccountScan.Calls`, `Hashes` and byte and word hash agreement for inbox links.
 
-[`settled_prefix`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L62)
+[`settled_prefix`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L63)
 derives the prefix length, chain and `consumed_to` premises of `settled_ledger`. The vault's new cursor equals
 the starting cursor plus the prefix length without wrap. This takes `SettleOnce`, `AccountScan.Calls`,
 `MultiEvidence`, `ReceiptAt` and a journal starting at the old cursor. For a partial prefix the last consumed
@@ -90,12 +135,41 @@ record must still match the journal (`BoundaryRecord`).
 account layout, a valid vault, `AccountScan.Calls`, `Hashes` and agreement between byte and word hashes of leaves
 and nodes (`Compatible`).
 
-[`settled_claim`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L106) combines this
+[`settled_claim`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L107) combines this
 with the settlement and ledger evidence. It requires the journal to start at the ledger's inbox index, queue agreement
-for every journal record, and the same vault key, exit root and count at claim time (`SameOutbox`).
+for the consumed prefix, and the same vault key, exit root and count at claim time (`SameOutbox`).
 For a lamport payment, the vault's balance falls by the amount shown. This debit holds even in the five exception
-cases above. In the ledger case the result also gives `Lawful` and [`PaidAt`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L100).
+cases above. In the ledger case the vault's new cursor equals the final ledger inbox index. The result keeps
+the entire [`SettledActions`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledLedger.lean) witness, including the instance, outbox,
+payments and ledger laws, alongside [`PaidAt`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L101).
 The claim matches the kernel actions' exit at the given index or there is a leaf or node collision on that path.
+[`settled_claim_at_run`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalClaimHistory.lean) uses the call and hash contracts
+of a recorded runtime. Its inputs still identify the claim walk and dispatch and link its outbox to the settlement.
+[`settled_claim_logged`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalClaimLogged.lean)
+starts from the observed claim opcode in a logged run and returns the walk, dispatch and `Turn` for that run.
+It requires outbox continuity for the matching transition. Under the one-batch extraction conditions above it
+replaces the `Groundless` alternative with the two counted cases and retains the exact 32-word frame.
+
+For a direct exit without a call or settler sentinel, [`claim_native`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditNative.lean)
+proves the native credit, including a possible return of rent when the recipient also opened the account.
+For a positive classic token payment, [`claim_site`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditSite.lean)
+identifies the transfer invocation. [`CleanAssumes.claim_credit`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCredit.lean)
+derives the change to the destination token account given `OwnerCalls` for the invoked SPL program and room for the amount
+without 64-bit overflow. Its indexed result uses the same `PaidAt`, retaining the collision case. This is the classic owner
+path for direct payments. It leaves Token-2022 and calls outside its scope.
+[`settled_credit_at_run`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditSettlement.lean)
+takes a successful `ownerCheck` on the recorded course and token image. For a positive direct classic transfer it
+gives recipient credit. With `SameOutbox` it also carries the ledger result and the indexed token payment or path collision.
+This requires the checked owner path, including sufficient units and room in the destination account.
+
+### Runtime hash agreement
+
+[`custody_keccak`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalHashAgreement.lean) proves the agreement required by
+[`custody_hash_layouts`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCustodyLayouts.lean) for the Svm byte implementation
+and the book's word permutation on at most 32 whole words, excluding length 16. The link, leaf and node use 25, 20 and nine
+words. With just the history, run membership and the opcode read after the account walk, `CleanAssumes.enqueued_link` gives
+the new link on the record and vault, and `CleanAssumes.claim_path` gives the path check and lamport debit.
+Hash agreement still leaves the collision cases.
 
 ## Proved of the other instructions, each by itself
 
@@ -108,17 +182,24 @@ reserve and rent covered (`clean_vault_sol_reserve_accounting_sound`), and only 
 
 [What Solana² assumes](what-solana-squared-assumes.md) lists the wider assumptions.
 
-* Applying the model to a deployment requires [runtime agreement](what-solana-squared-assumes.md#solana-runtime) and the [emitted program bytes](what-solana-squared-assumes.md#deployment). `AccountScan.Calls` adds memory guarantees for system and token calls and return data. These theorems do not derive it from `Svm`.
+* Applying the model to a deployment requires [runtime agreement](what-solana-squared-assumes.md#solana-runtime) and the [emitted program bytes](what-solana-squared-assumes.md#deployment). `AccountScan.Calls` adds memory guarantees for system and token calls and return data. It follows for events in the history from `CleanAssumes.calls`. An isolated dispatch still needs it.
 * The verifier evidence relies on [proof extraction](what-solana-squared-assumes.md#proof-extraction) and [proximity bounds](what-solana-squared-assumes.md#proximity-bounds), including the cited WHIR bounds. The theorems assign no probability to the [hash](what-solana-squared-assumes.md#hash-collision) or [Fiat–Shamir](what-solana-squared-assumes.md#fiat-shamir) exceptions.
 
 ## Open
 
-* **History and verifier.** The history assumes careful invocations (`Fair.careful`), including distinct keys for distinct key pointers and no writable executable accounts. Both proof results also assume that the emitted opening checks imply oracle acceptance (`View.agrees`) and that the verifier reads only defined inputs (`MultiExecution.known`). These remain [owed](what-solana-squared-assumes.md#owed).
-* **Account history.** Extending one journal does not supply it at settlement. The [record and outbox lemmas](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCustodyLayouts.lean#L55) still need evidence that the relevant account data persisted between runs. Agreement with the ledger's queue is a separate premise.
-* **Keccak.** [`custody_hash_layouts`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCustodyLayouts.lean#L33) derives both hash agreements if the byte and word implementations agree on inputs of at most 32 whole words, excluding length 16. That agreement remains a premise.
-* **Exits.** The debit result does not establish token credits to claim or escape recipients. [`escape_item.so`](../../solana-lift/lean/SolanaLift/Shown/EscapeItemBase.lean#L156) can write the separate receipt for `OP_ESCAPE_FROZEN`.
+* **History and verifier.** The history assumes careful invocations (`Fair.careful`), including distinct keys for distinct key pointers and no writable executable accounts. [`History.custody_today`](../../solana-lift/lean/SolanaLift/Ran/CustodyAdmission.lean) derives those conditions for a transaction with the specified replay checks, decoded sysvar, course log and layout exclusions. The general `MultiEvidence` interface assumes opening agreement (`View.agrees`) and defined inputs (`MultiExecution.known`). The recorded-call route replaces the former with explicit failure cases. The remaining requirements are tracked in the [assumptions register](what-solana-squared-assumes.md#owed).
+* **Account history.** [`Archive.vault_step`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchive.lean) preserves a journal through a handler or extends it at enqueue. [`Archive.journal_at`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveHistory.lean) reconstructs the journal from the intervening runs after a funded checkpoint with no pending entries. A partial cut still needs the relevant record. The [record and outbox lemmas](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCustodyLayouts.lean#L55) still need evidence that the relevant account data persisted between runs. Agreement with the ledger's queue is a separate premise.
+* **Exits.** The classic token result needs callee evidence. It does not establish credits for every token program or every escape. [`escape_item.so`](../../solana-lift/lean/SolanaLift/Shown/EscapeItemBase.lean#L156) can write the separate receipt for `OP_ESCAPE_FROZEN`.
 * **Forced inclusion.** With a zero committee root the [vault code](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L559) requires an expired force window and strict cursor progress. A forced call enters the book as value. Replaying the deposit does not execute the call's payload.
 * **Other vault.** `solana_squared_holds` concerns the full instruction set. Its conclusions do not transfer to `vault_node.so`.
+
+## Reproducing the theorem paths
+
+[`scripts/proof_paths.py`](../../scripts/proof_paths.py) builds the [selected roots](../../scripts/settled_batch_roots.tsv)
+and asks `olean-audit --paths` for their compiled types and dependencies. Run it from the repository root in a build
+workspace with an output directory as its argument. The report distinguishes paths through types and definitions from
+those that require proof bodies. A row on a path can be a supplied hypothesis, an intermediate fact or a conclusion.
+Rows outside the paths may still matter at missing links.
 
 ## Settlement evidence
 
@@ -159,3 +240,4 @@ The test rejected a changed data root, a damaged proof, a change to each of the 
 It exercised no exit, payout or handover.
 
 These results cover the stated test versions. They establish no live settlement.
+The three-call run above predates the change in `b7ac619679` to two calls for [`plan18`](../../solana-lift/lean/SolanaLift/LastProof/Plan.lean).
