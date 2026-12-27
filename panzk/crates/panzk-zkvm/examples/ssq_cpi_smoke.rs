@@ -40,8 +40,14 @@ fn fixture(n: u32, private: bool) -> Vec<u8> {
     b
 }
 
+#[path = "ssq_cpi_smoke/kv.rs"]
+mod kv;
+
 fn main() {
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [emitter, scratch, runner] = &argv[..] {
+        return kv::vaults(Path::new(emitter), Path::new(scratch), Path::new(runner));
+    }
     let [emitter, scratch] = &argv[..] else { panic!("expected EMITTER SCRATCH") };
     let dir = Path::new(scratch);
     let guest_dir = dir.join("guest");

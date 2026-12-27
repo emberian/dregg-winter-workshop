@@ -30,7 +30,7 @@ use super::{Claim, Place, ProgramCall, ProvenKey, ProvenLeg};
 use crate::sem_vm::{SemExecution, SemOutcome, SemTileCounts, SemVmProgram, SemVmStatement, StateAbi};
 use crate::solana_squared::step::{
     Auth, Batch, FUEL, LIMIT, Moves, Root, StepError, StepLeg, Transaction, ZERO, chain, h,
-    fold::FOLD_OPENING, last_wire::{LastWireProof, hiding}, span::recursive::Discharge, tx_of, wide,
+    fold::FOLD_OPENING, last_wire::{LastOpening, LastWireProof, hiding}, span::recursive::Discharge, tx_of, wide,
 };
 use crate::verifier_machine::Descriptor;
 
@@ -211,11 +211,18 @@ impl Contract<'_> {
 
     pub fn prove(&self, effect: &Effect, salt: Root, guest: &LastWireProof, private: &[u8],
         room: &SemTileCounts, shape: &Descriptor, seed: [u8; 32]) -> Result<ProvenLeg, StepError> {
+        self.prove_with_opening(effect, salt, guest, private, room, shape, FOLD_OPENING, seed)
+    }
+
+    /// Use the opening selected at registration, with its matching descriptor.
+    /// A large guest may need a different final polynomial to fit the tree lanes.
+    pub fn prove_with_opening(&self, effect: &Effect, salt: Root, guest: &LastWireProof, private: &[u8],
+        room: &SemTileCounts, shape: &Descriptor, opening: LastOpening, seed: [u8; 32]) -> Result<ProvenLeg, StepError> {
         let exec = self.execute(effect, salt, guest, private)?;
         if !SemTileCounts::of(&exec).fits(room) {
             return Err(StepError::Shape("CPI room exceeded"));
         }
-        let proof = LastWireProof::of(self.book, exec, FOLD_OPENING, room, seed)?;
+        let proof = LastWireProof::of(self.book, exec, opening, room, seed)?;
         Ok(ProvenLeg { key: self.key(shape), shape: shape.clone(), proof })
     }
 }
@@ -281,6 +288,33 @@ pub fn append<'a>(batch: &mut Batch, salt: Root, legs: &[(&Effect, &'a ProvenLeg
         b.tile_counts().map(|_| ())
     })?;
     Ok(legs.iter().map(|&(_, p)| Discharge::Bound(p)).collect())
+}
+
+/// Submit a signed KV manifest with one joined proof per contract. Check
+/// the exact node bytes under the resulting ledger claims in the same
+/// rollback scope as the debit. Keep all snapshots provisional until the
+/// returned discharges have been consumed by closing.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn append_vaults<'a>(
+    batch: &mut Batch,
+    bundle: &crate::solana_squared::step::span::recursive::mosaic::kv::Bundle,
+    signed: &'a [(crate::solana_squared::step::Signature, ProvenLeg)],
+) -> Result<Vec<Discharge<'a>>, StepError> {
+    batch.try_append(|b| {
+        let start = b.claims().len();
+        bundle.append(b, signed)?;
+        let claims = &b.claims()[start..];
+        if claims.len() != signed.len() {
+            return Err(StepError::Shape("expected one claim per KV program"));
+        }
+        for (claim, (_, leg)) in claims.iter().zip(signed) {
+            ProgramCall::from_node_bytes(&leg.node_bytes()?)
+                .and_then(|call| call.check_node(b.instance(), claim))
+                .map_err(|_| StepError::Shape("KV proof failed node admission"))?;
+        }
+        b.tile_counts().map(|_| ())
+    })?;
+    Ok(signed.iter().map(|(_, leg)| Discharge::Bound(leg)).collect())
 }
 
 #[cfg(test)]
