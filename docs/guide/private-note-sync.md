@@ -47,3 +47,22 @@ For a snapshot with 1,000 payment records, each `GET /sync/fmd/<index>/<epoch>` 
 `POST /sync/vpir/<epoch>` carries a fresh 3,207,168-byte evaluation key and 116,000 bytes of packed 58-bit query residues. The 1,689-byte rows have 1,931 seven-bit columns. The reply has 223,996 bytes. The Standard128 reader checks the complete reply against four private projections before using its destination secret. The soundness estimate assumes fresh independent field probes. A modified table giving the same encrypted product has made no change to the reply. The accept bit inherits the query privacy bound.
 
 Ingress sees the phone and the middle relay. The middle sees ingress and egress. Egress sees the middle and the worker. Each receives its own hybrid setup, pass, payment session and tick. They see the public cohort, tick, sizes and timing. Only the worker opens the request and reverse tickets. A spend worker sees the proof, public nullifiers and output commitments. One compact forward header is 132 bytes. Each single-use dual-MAC ticket is 276 bytes. A 156-byte return header and 2,000-byte encrypted payload give 2,156 bytes per cell with room for 1,980 application bytes. Filters, root reads and renewals use 64 cells, the private read uses 256, and large public GETs use 4,096 per page. A changed page digest aborts the read. The gateway never repeats a submission to request a larger response.
+
+### What to budget for one read and renewal
+
+The table counts the compact packet at each relay, excluding setup and TCP framing. Each row costs one circuit, with its own pass and one PayWord tick at each hop. Egress sends the worker the sealed payload with a separate cohort prefix. The worker sees the request path. The relays can distinguish the size classes.
+
+| Operation | Padded request | Forward bytes | Return cells | Return bytes |
+| --- | ---: | ---: | ---: | ---: |
+| One archive page or nullifier bucket GET | 2 MiB | 3,228,956 | 4,096 | 8,830,976 |
+| Certificate or one mirror GET | 2 MiB | 2,116,124 | 64 | 137,984 |
+| Private read of 16 rows from 1,000 | 8 MiB | 8,460,572 | 256 | 551,936 |
+| Renewal fitting the first request size | 2 MiB | 2,116,124 | 64 | 137,984 |
+
+Add 1,308 bytes and 276 bytes per return cell to the padded request. These cover the forward header, the worker seal, the ticket block prefix, the page offset and the tickets. A larger spend moves to a larger request size. A paged archive carries up to 8,110,038 bytes per page. Count all pages, one filter call per mirror and the separate account check. Budget separately for connecting, polling and retries. See the [gateway](../../panzk/crates/solana-squared-node/src/onion_compact.rs) and [cell encoding](../../onion/crates/dregg-onion/src/wallet.rs).
+
+### What happens when a row changes
+
+The phone checks the [signed snapshot and each filter](../../panzk/crates/panzk-zkvm/src/solana_squared/shielded_sync.rs). The [private reader](../../dreggference/crates/oblivious-naming/src/remote/notes.rs) builds its four secret projections from those rows before sending the query. It checks the returned encrypted product against the entire encrypted query, including the components for unselected rows. If a changed row changes that product, all four projections must miss the error for it to reach decryption. Under fresh independent uniform probes in the field of size 288,230,373,735,792,641 the probability is at most the inverse fourth power of that size. Each attempt consumes the reader, including on rejection.
+
+The [acceptance theorem](../../panzk/lean/PanZk/Zkvm/ObliviousDirectoryLookup.lean) bounds the difference in acceptance probabilities by the distinguishing bound for the encrypted queries. Exact equality requires a zero bound. The phone also compares the opened rows with its archive before attempting note recovery.
