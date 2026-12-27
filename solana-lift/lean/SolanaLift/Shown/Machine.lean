@@ -447,8 +447,8 @@ def jumps : List Step :=
           put nDone 0, setHd hDepth (hd hDepth - 1), copy 40 (hp (hRegs + 6)) (hp hFrame + hd hDepth * 48), put nPc (w8 (hp hFrame + hd hDepth * 48) 40)])],
       only (eq (at_ nQ) 3) [callF fPush, .run (put nPc (at_ nPc + 1 + at_ nSimm))],
       only (eq (at_ nQ) 2) [
-        .run (put nT (at_ nImm)), .run (when (eq (at_ pgVer) 3) <| put nT (at_ nDst)), .ask fails (lt (at_ nT) 10), .run (put nA (reg (at_ nT))), .ask fails (le (.lit 0x100000000) (at_ nA)), callF fPush,
-        .run (put nPc (.bin .rsh (at_ nA - .lit 0x100000000) 3))],
+        .run (put nT (at_ nImm)), .run (when (eq (at_ pgVer) 3) <| put nT (at_ nDst)), .ask fails (lt (at_ nT) 10), .run (put nA (reg (at_ nT))), .ask fails (le (at_ pgText) (at_ nA)), callF fPush,
+        .run (put nPc (.bin .rsh (at_ nA - at_ pgText) 3))],
       only (eq (at_ nQ) 4) <| [
         .run sysPrice, .ask spentAll (le (at_ nT) (at_ gUnits)), .run (put gUnits (at_ gUnits - at_ nT)), .run (put nQ 1), .run (when (isName 8) <| put nQ 2), .run (when (isName 9) <| put nQ 2),
         .run (when (isName 12) <| put nQ 3), .run (when (isName 13) <| put nQ 3), .run (put jKind (at_ nQ)),

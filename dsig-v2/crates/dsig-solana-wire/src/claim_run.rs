@@ -364,52 +364,72 @@ impl<'a> Reader<'a> {
 
 // --- Programs ---
 
-/// A deployed program, sealed on L1: words `[PROGRAM_MAGIC, key (4), version, entry, instructions, bytes of read-only data]`, the
+/// A deployed program, sealed on L1: words `[PROGRAM_MAGIC, key (4), version, entry, instructions, bytes of read-only data, text_vaddr]`, the
 /// instructions, the read-only data.
 #[derive(Clone, Copy)]
 pub struct Prog<'a> {
     pub key: Dg,
     version: u64,
     entry: u64,
+    text_vaddr: u64,
     code: &'a [u64],
     ro: &'a [u8],
 }
 
-const PROG_HEAD: usize = 9;
+const PROG_HEAD: usize = 10;
+pub const TEXT_BASE: u64 = 1 << 32;
+pub const RECORD_STACK: usize = 27;
 
 impl<'a> Prog<'a> {
     /// Whether this is the program of an ELF of the third version, given its code, read-only data and entry ([`crate::crossing::strict_elf`]).
     pub fn is(&self, (code, ro, entry): (&[u8], &[u8], u64)) -> bool {
         // SAFETY: words are bytes.
         let own = unsafe { core::slice::from_raw_parts(self.code.as_ptr().cast::<u8>(), 8 * self.code.len()) };
-        self.version == 3 && self.entry == entry && own == code && self.ro == ro
+        self.version == 3 && self.text_vaddr == TEXT_BASE && self.entry == entry && own == code && self.ro == ro
     }
 
     pub fn read(w: &'a [u64]) -> Option<Self> {
         let h = w.get(..PROG_HEAD)?;
-        let (code, ro) = (h[7] as usize, h[8] as usize);
+        let (code, ro, text_vaddr) = (h[7] as usize, h[8] as usize, h[9]);
         let rest = &w[PROG_HEAD..];
-        // The versions before the third have their read-only data from the text's address on. The second moves the memory
-        // instructions; no cluster runs it.
-        if h[0] != PROGRAM_MAGIC || !matches!(h[5], 0 | 1 | 3) || code == 0 || code > rest.len() || h[6] >= h[7] || ro.div_ceil(8) != rest.len() - code {
+        // The versions before the third have their read-only data from `TEXT_BASE` on, with `.text` inside it at `text_vaddr`.
+        // The second moves the memory instructions; no cluster runs it.
+        if h[0] != PROGRAM_MAGIC || !matches!(h[5], 0 | 1 | 3) || code == 0 || code > rest.len() || h[6] >= h[7] || h[8] > u32::MAX as u64 || ro.div_ceil(8) != rest.len() - code {
             return None;
+        }
+        if h[5] == 3 {
+            if text_vaddr != TEXT_BASE {
+                return None;
+            }
+        } else {
+            let off = text_vaddr.checked_sub(TEXT_BASE)?;
+            let code_bytes = h[7].checked_mul(8)?;
+            if off.checked_add(code_bytes).is_none_or(|end| end > h[8]) {
+                return None;
+            }
         }
         let (code, tail) = rest.split_at(code);
         // SAFETY: words are bytes.
         let tail = unsafe { core::slice::from_raw_parts(tail.as_ptr().cast::<u8>(), 8 * tail.len()) };
-        Some(Prog { key: h[1..5].try_into().expect("4 words"), version: h[5], entry: h[6], code, ro: &tail[..ro] })
+        Some(Prog { key: h[1..5].try_into().expect("4 words"), version: h[5], entry: h[6], text_vaddr, code, ro: &tail[..ro] })
     }
 }
 
-/// What is known of a sealed program once it is hashed: its digest as a ledger's configuration has it.
+/// What is known of a sealed program once it is hashed: its `solana-squared.program/v2` digest as a ledger's configuration and the sBPF evidence book have it.
 #[repr(C)]
 pub struct Record {
     pub magic: u64,
     pub sealed: Dg,
     pub key: Dg,
-    state: [u64; 25],
-    /// Bytes taken in.
-    at: u64,
+    phase: u64,
+    idx: u64,
+    lvl: u64,
+    carry: u64,
+    flags: u64,
+    cur: Dg,
+    empty: Dg,
+    code_root: Dg,
+    stack: [Dg; RECORD_STACK],
     pub done: u64,
     digest: [u64; 7],
 }
@@ -430,7 +450,22 @@ pub fn record(b: &[u8]) -> Option<&Record> {
 
 impl Record {
     pub fn begin(&mut self, sealed: Dg, p: &Prog) {
-        *self = Record { magic: RECORD_MAGIC, sealed, key: p.key, state: [0; 25], at: 0, done: 0, digest: [0; 7] };
+        *self = Record {
+            magic: RECORD_MAGIC,
+            sealed,
+            key: p.key,
+            phase: 0,
+            idx: 0,
+            lvl: 0,
+            carry: 0,
+            flags: 0,
+            cur: ZERO,
+            empty: ZERO,
+            code_root: ZERO,
+            stack: [ZERO; RECORD_STACK],
+            done: 0,
+            digest: [0; 7],
+        };
     }
 
     /// A hashed program: its key, the digest it is sealed under, and the one a configuration has.
@@ -438,7 +473,7 @@ impl Record {
         (self.magic == RECORD_MAGIC && self.done == 1).then(|| (self.key, self.sealed, bytes50(&self.digest)))
     }
 
-    /// Go on for `budget` units with `digest50("solana-squared.program/v1", [key, version and entry, code, read-only data])`.
+    /// Go on for `budget` units with `digest50("solana-squared.program/v2", [key, shape, code_root, ro_root, stack_len, text_vaddr])`.
     pub fn hash(&mut self, p: &Prog, budget: u64) -> Res<bool> {
         if self.magic != RECORD_MAGIC || self.key != p.key {
             return Err(Refused::State);
@@ -447,39 +482,197 @@ impl Record {
             return Ok(true);
         }
         // SAFETY: words are bytes.
-        let code = unsafe { core::slice::from_raw_parts(p.code.as_ptr().cast::<u8>(), 8 * p.code.len()) };
-        const LABEL: &[u8; 25] = b"solana-squared.program/v1";
-        let mut front = [0; 8 + 25 + 8 + 32 + 8 + 16 + 8];
-        let mut at = 0;
-        for part in [&25u64.to_le_bytes()[..], LABEL, &32u64.to_le_bytes(), bytes(&p.key), &16u64.to_le_bytes(), &p.version.to_le_bytes(), &p.entry.to_le_bytes(), &(code.len() as u64).to_le_bytes()] {
-            front[at..at + part.len()].copy_from_slice(part);
-            at += part.len();
-        }
-        let ro = (p.ro.len() as u64).to_le_bytes();
-        let parts: [&[u8]; 4] = [&front, code, &ro, p.ro];
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let mut s = Sponge::from_raw_parts(self.state, 0, 12).ok_or(Refused::State)?;
-        for _ in 0..budget / price::BLOCK {
-            let from = self.at as usize;
-            let to = (from + RATE).min(total);
-            let mut start = 0;
-            for part in parts {
-                let (a, b) = (from.max(start), to.min(start + part.len()));
-                if a < b {
-                    s.absorb(&part[a - start..b - start]);
+        let code_bytes = unsafe { core::slice::from_raw_parts(p.code.as_ptr().cast::<u8>(), 8 * p.code.len()) };
+        let mut left = budget / price::BLOCK;
+        while left > 0 {
+            if self.phase == 4 {
+                if left < 2 {
+                    break;
                 }
-                start += part.len();
-            }
-            self.at = to as u64;
-            if to - from < RATE {
-                let mut d = [0; 50];
-                s.finalize_into(0x1F, &mut d);
+                let stack_len: u64 = if self.flags & 1 == 0 {
+                    4_096
+                } else if p.version == 0 {
+                    131_072
+                } else {
+                    65_536
+                };
+                let shape = [p.version, p.code.len() as u64, p.entry, p.ro.len() as u64];
+                let d = digest50_framed(
+                    b"solana-squared.program/v2",
+                    &[
+                        bytes(&p.key),
+                        bytes(&shape),
+                        bytes(&self.code_root),
+                        bytes(&self.cur),
+                        &stack_len.to_le_bytes(),
+                        &p.text_vaddr.to_le_bytes(),
+                    ],
+                );
                 self.digest = words50(&d);
                 self.done = 1;
                 return Ok(true);
             }
+            if self.phase > 4 {
+                return Err(Refused::State);
+            }
+            left -= 1;
+            let is_code = self.phase < 2;
+            let (buf, byte_len) = if is_code { (code_bytes, code_bytes.len()) } else { (p.ro, p.ro.len()) };
+            let used = (byte_len as u64).div_ceil(64).max(1);
+            let mut depth: u64 = 0;
+            while (1u64 << depth) < used {
+                depth += 1;
+            }
+            if self.phase == 0 || self.phase == 2 {
+                if self.carry == 0 {
+                    let mut leaf = [0u8; 64];
+                    let off = (self.idx as usize).saturating_mul(64);
+                    if off < byte_len {
+                        let n = (byte_len - off).min(64);
+                        leaf[..n].copy_from_slice(&buf[off..off + n]);
+                        if is_code {
+                            for k in 0..(n / 8) {
+                                if self.flags & 2 != 0 {
+                                    self.flags &= !2;
+                                } else {
+                                    let w = u64::from_le_bytes(leaf[8 * k..8 * k + 8].try_into().expect("8"));
+                                    let opc = w as u8;
+                                    let src = ((w >> 12) & 0x0f) as u8;
+                                    if (opc == 0x85 && src == 1) || opc == 0x8d {
+                                        self.flags |= 1;
+                                    }
+                                    if opc == 0x18 {
+                                        self.flags |= 2;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let a: Dg = core::array::from_fn(|i| u64::from_le_bytes(leaf[8 * i..8 * i + 8].try_into().expect("8")));
+                    let b: Dg = core::array::from_fn(|i| u64::from_le_bytes(leaf[32 + 8 * i..40 + 8 * i].try_into().expect("8")));
+                    self.cur = compress(&a, &b);
+                    self.lvl = 0;
+                    if self.idx & 1 == 1 {
+                        self.carry = 1;
+                    } else {
+                        self.stack[0] = self.cur;
+                        self.idx += 1;
+                        if self.idx == used {
+                            if used == (1u64 << depth) {
+                                let d = depth as usize;
+                                if d >= RECORD_STACK {
+                                    return Err(Refused::State);
+                                }
+                                if is_code {
+                                    self.code_root = self.stack[d];
+                                    self.phase = 2;
+                                    self.idx = 0;
+                                    self.lvl = 0;
+                                    self.carry = 0;
+                                    self.cur = ZERO;
+                                    self.empty = ZERO;
+                                } else {
+                                    self.cur = self.stack[d];
+                                    self.phase = 4;
+                                    self.idx = 0;
+                                    self.lvl = 0;
+                                    self.carry = 0;
+                                    self.empty = ZERO;
+                                }
+                            } else {
+                                self.phase += 1;
+                                self.lvl = 0;
+                                self.carry = 0;
+                            }
+                        }
+                    }
+                } else {
+                    let l = self.lvl as usize;
+                    if l >= RECORD_STACK {
+                        return Err(Refused::State);
+                    }
+                    self.cur = compress(&self.stack[l], &self.cur);
+                    self.lvl += 1;
+                    if (self.idx >> self.lvl) & 1 == 1 {
+                        self.carry = 1;
+                    } else {
+                        let nl = self.lvl as usize;
+                        if nl >= RECORD_STACK {
+                            return Err(Refused::State);
+                        }
+                        self.stack[nl] = self.cur;
+                        self.idx += 1;
+                        self.carry = 0;
+                        if self.idx == used {
+                            if used == (1u64 << depth) {
+                                let d = depth as usize;
+                                if d >= RECORD_STACK {
+                                    return Err(Refused::State);
+                                }
+                                if is_code {
+                                    self.code_root = self.stack[d];
+                                    self.phase = 2;
+                                    self.idx = 0;
+                                    self.lvl = 0;
+                                    self.carry = 0;
+                                    self.cur = ZERO;
+                                    self.empty = ZERO;
+                                } else {
+                                    self.cur = self.stack[d];
+                                    self.phase = 4;
+                                    self.idx = 0;
+                                    self.lvl = 0;
+                                    self.carry = 0;
+                                    self.empty = ZERO;
+                                }
+                            } else {
+                                self.phase += 1;
+                                self.lvl = 0;
+                                self.carry = 0;
+                            }
+                        }
+                    }
+                }
+            } else if self.carry == 0 {
+                self.empty = compress(&ZERO, &ZERO);
+                self.cur = self.empty;
+                self.lvl = 0;
+                self.carry = 1;
+            } else if self.carry == 1 {
+                if (used >> self.lvl) & 1 == 1 {
+                    let l = self.lvl as usize;
+                    if l >= RECORD_STACK {
+                        return Err(Refused::State);
+                    }
+                    self.cur = compress(&self.stack[l], &self.cur);
+                } else {
+                    self.cur = compress(&self.cur, &self.empty);
+                }
+                self.lvl += 1;
+                if self.lvl == depth {
+                    if is_code {
+                        self.code_root = self.cur;
+                        self.phase = 2;
+                        self.idx = 0;
+                        self.lvl = 0;
+                        self.carry = 0;
+                        self.cur = ZERO;
+                        self.empty = ZERO;
+                    } else {
+                        self.phase = 4;
+                        self.idx = 0;
+                        self.lvl = 0;
+                        self.carry = 0;
+                        self.empty = ZERO;
+                    }
+                } else {
+                    self.carry = 2;
+                }
+            } else {
+                self.empty = compress(&self.empty, &self.empty);
+                self.carry = 1;
+            }
         }
-        self.state = s.raw_parts().0;
         Ok(false)
     }
 }
@@ -2069,7 +2262,7 @@ impl<'a> Tx<'a> {
                     }
                     0x8d => {
                         let at = if v3 { dst } else { imm as usize };
-                        let to = r[..10].get(at).ok_or(Refused::Fault)?.checked_sub(1 << 32).ok_or(Refused::Fault)? >> 3;
+                        let to = r[..10].get(at).ok_or(Refused::Fault)?.checked_sub(p.text_vaddr).ok_or(Refused::Fault)? >> 3;
                         push(h, &mut r, pc, p)?;
                         pc = to as usize;
                     }
@@ -2797,10 +2990,10 @@ fn syscall(m: &Memory<'_>, number: u32, r: &[u64; 11], spent: &mut u64, rent: &[
 
 /// The words of a sealed program ([`Prog`]), after the four bytes of `0xFF` a key's payload begins with.
 #[cfg(feature = "std")]
-pub fn program_words(key: &Key, version: u64, entry: usize, code: &[u64], ro: &[u8]) -> alloc::vec::Vec<u64> {
+pub fn program_words(key: &Key, version: u64, entry: usize, text_vaddr: u64, code: &[u64], ro: &[u8]) -> alloc::vec::Vec<u64> {
     let mut w = alloc::vec![PROGRAM_MAGIC];
     w.extend(dg(key));
-    w.extend([version, entry as u64, code.len() as u64, ro.len() as u64]);
+    w.extend([version, entry as u64, code.len() as u64, ro.len() as u64, text_vaddr]);
     w.extend(code);
     w.extend(ro.chunks(8).map(|c| {
         let mut b = [0; 8];
@@ -2844,7 +3037,7 @@ mod tests {
         assert!(!shows(h, &dg(&vault), &h.inst, &forged_claims));
         assert!(!shows(h, &dg(&vault), &h.inst, &ZERO));
 
-        let prog_buf = program_words(&[7u8; 32], 3, 0, &[0x95], b"ro");
+        let prog_buf = program_words(&[7u8; 32], 3, 0, TEXT_BASE, &[0x95], b"ro");
         let prog = Prog::read(&prog_buf).unwrap();
         let mut rec_words = [0xFFFF_FFFF_FFFF_FFFFu64; RECORD / 8];
         // SAFETY: aligned `u64` array of `RECORD` bytes.

@@ -111,10 +111,10 @@ def sealedIs (s : E) : Stm :=
   let w (i : Nat) : E := w8 s (aData + kWords + 8 * i)
   let e := at_ mElf
   .all [
-    -- Nine words, the code's and the read-only data's.
-    must 790 (.mk .ge (w4 s (aData + kLen)) (lit (4 + 72))), must 790 (le (w4 s (aData + kLen) + 84) (w8 s aLen)), put mRest (.bin .rsh (w4 s (aData + kLen) - 4) 3 - 9),
-    must 791 (eq (w 0) (.lit (word "SSQPROG1"))), must 792 (eq (w 5) 3), must 793 (ne (w 7) 0), must 793 (le (w 7) (at_ mRest)), must 793 (lt (w 6) (w 7)),
-    must 794 (le (w 8) (.lit 0xffffffff)), must 794 (eq (.bin .rsh (w 8 + 7) 3) (at_ mRest - w 7)), put mWords (s + lit (aData + kWords + 72)),
+    -- Ten words, the code's and the read-only data's.
+    must 790 (.mk .ge (w4 s (aData + kLen)) (lit (4 + 80))), must 790 (le (w4 s (aData + kLen) + 84) (w8 s aLen)), put mRest (.bin .rsh (w4 s (aData + kLen) - 4) 3 - 10),
+    must 791 (eq (w 0) (.lit (word "SSQPROG1"))), must 792 (eq (w 5) 3), must 792 (eq (w 9) (.lit 0x100000000)), must 793 (ne (w 7) 0), must 793 (le (w 7) (at_ mRest)), must 793 (lt (w 6) (w 7)),
+    must 794 (le (w 8) (.lit 0xffffffff)), must 794 (eq (.bin .rsh (w 8 + 7) 3) (at_ mRest - w 7)), put mWords (s + lit (aData + kWords + 80)),
     must 795 (.mk .ge (at_ mLen) 104), must 795 (eq (w4 e) (.lit 0x464c457f)), must 795 (eq (w4 e 48) 3),
     -- The read-only data is a segment of its own before the code's, or there is none.
     segment 796 0 mCode mCodeLen, put mRo e, put mRoLen 0, put mI 0,

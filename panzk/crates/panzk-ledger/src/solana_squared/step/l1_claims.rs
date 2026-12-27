@@ -96,7 +96,9 @@ fn words(l: &[Root]) -> Vec<u8> {
 
 /// The words each program of `chain` is sealed as, in its order. The payload of a sealed account has four bytes of `0xFF` before them.
 pub fn programs(chain: &Chain) -> Vec<Vec<u64>> {
-    let of = |(k, p): &(Address, crate::sbpf_zk_exec::cpi::Program)| l1::program_words(k, p.version().as_u64(), p.entry(), p.code(), p.rodata());
+    let of = |(k, p): &(Address, crate::sbpf_zk_exec::cpi::Program)| {
+        l1::program_words(k, p.version().as_u64(), p.entry(), p.text_vaddr(), p.code(), p.rodata())
+    };
     chain.programs.deployed.iter().map(of).collect()
 }
 
@@ -697,6 +699,18 @@ mod tests {
 
     /// The same of the accounts `cells`, some of which came down under `marks`, and the instructions `ixs`; and the accounts as the walk leaves them.
     fn after_both(p: Program, cells: Vec<AccountInfoSnapshot>, marks: &Marks, ixs: &[Instruction]) -> (Option<Root>, Option<Root>, Vec<AccountInfoSnapshot>) {
+        let p = if p.version() != SbpfVersion::V3 {
+            let min_ro = (p.text_vaddr() - l1::TEXT_BASE) as usize + 8 * p.code().len();
+            if p.rodata().len() < min_ro {
+                let mut ro = p.rodata().to_vec();
+                ro.resize(min_ro, 0);
+                Program::new(p.version(), p.code().to_vec(), p.entry(), ro).with_text_vaddr(p.text_vaddr())
+            } else {
+                p
+            }
+        } else {
+            p
+        };
         let payer = SigningKey::from_bytes(&[7; 32]);
         let id = solana_key(&[9; 32]);
         // The program is the token program where an instruction is for that.
@@ -1211,5 +1225,293 @@ mod tests {
             assert_eq!(book, here, "{what}");
             assert!(!may || left.contains(&nothing(k, 7)), "it is as it was");
         }
+    }
+
+    /// One canonical `solana-squared.program/v2` digest for both real deployed binaries
+    /// (`crossing_counter.so` v3 at `0x1_0000_0000` and `spl_token.so` v0 at `0x1_0000_0120`)
+    /// across `ProgramEntry::digest`, `Chain::digest`, and `claim_run::Record::hash`
+    /// (both single-call and chunked multi-transaction budgets).
+    #[test]
+    fn program_v2_digest_matches_evidence_book_and_claims_for_real_binaries() {
+        use super::super::sbpf_evidence_book::ProgramEntry;
+        let counter = counters();
+        let spl = elf::load_elf(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zkvm",
+            "/../../../solana-lift/programs/spl_token.so"
+        )));
+        assert_eq!(counter.text_vaddr(), 0x1_0000_0000);
+        assert_eq!(spl.text_vaddr(), 0x1_0000_0120);
+
+        for (label, key, prog) in [("crossing_counter.so", RUNNER, &counter), ("spl_token.so", l1::TOKEN, &spl)] {
+            let entry_digest = ProgramEntry::of(prog).digest(&key);
+
+            // `Chain::parts()` commits to this exact `program/v2` digest.
+            let id = solana_key(&[0x42; 32]);
+            let programs = Programs {
+                deployed: vec![(key, prog.clone())],
+                token: l1::TOKEN,
+                reserved: Reserved::runtime(),
+                rent: crate::sbpf_zk_exec::cpi::RENT,
+            };
+            let chain = Chain {
+                id,
+                assets: BTreeMap::new(),
+                bridged: Default::default(),
+                programs,
+                profile: BinZkProfile::Everyday80,
+            };
+            let expected_chain = super::super::super::digest50(
+                b"solana-squared.chain/v1",
+                &[&id, &[], &[], &entry_digest, &l1::TOKEN, &[BinZkProfile::Everyday80.id()], &crate::sbpf_zk_exec::cpi::RENT],
+            );
+            assert_eq!(chain.digest(), expected_chain, "{label}: Chain::digest mismatch");
+
+            // `claim_run::Record::hash` computes the identical 50-byte digest both at once and chunked.
+            let sealed = l1::program_words(&key, prog.version().as_u64(), prog.entry(), prog.text_vaddr(), prog.code(), prog.rodata());
+            let parsed = Prog::read(&sealed).expect("Prog::read");
+            for budget in [u64::MAX, 1_300_000] {
+                let mut buf = vec![0u64; RECORD / 8];
+                let rec = l1::record_mut(bytes_mut(&mut buf)).expect("record_mut");
+                rec.begin([1, 2, 3, 4], &parsed);
+                let mut txs = 0usize;
+                while !rec.hash(&parsed, budget).expect("Record::hash") {
+                    txs += 1;
+                    assert!(txs < 100, "{label}: too many txs");
+                }
+                let (_, _, got) = rec.hashed().expect("hashed");
+                assert_eq!(got, entry_digest, "{label} budget={budget}: Record::hash != ProgramEntry::digest");
+            }
+        }
+
+        // Changing `text_vaddr` changes both `ProgramEntry::digest` and `Record::hash`.
+        let mut shifted = spl.clone().with_text_vaddr(0x1_0000_0000);
+        assert_ne!(
+            ProgramEntry::of(&spl).digest(&l1::TOKEN),
+            ProgramEntry::of(&shifted).digest(&l1::TOKEN),
+            "ProgramEntry::digest must bind text_vaddr"
+        );
+        let w_orig = l1::program_words(&l1::TOKEN, spl.version().as_u64(), spl.entry(), spl.text_vaddr(), spl.code(), spl.rodata());
+        let w_shift = l1::program_words(&l1::TOKEN, shifted.version().as_u64(), shifted.entry(), shifted.text_vaddr(), shifted.code(), shifted.rodata());
+        let hash_one = |w: &[u64]| {
+            let p = Prog::read(w).unwrap();
+            let mut buf = vec![0u64; RECORD / 8];
+            let r = l1::record_mut(bytes_mut(&mut buf)).unwrap();
+            r.begin([9, 0, 0, 0], &p);
+            assert!(r.hash(&p, u64::MAX).unwrap());
+            r.hashed().unwrap().2
+        };
+        assert_ne!(hash_one(&w_orig), hash_one(&w_shift), "Record::hash must bind text_vaddr");
+        // Verify shifted text_vaddr still matches ProgramEntry::of(&shifted).
+        assert_eq!(hash_one(&w_shift), ProgramEntry::of(&shifted).digest(&l1::TOKEN));
+        shifted = shifted.with_text_vaddr(0x1_0000_0120);
+        assert_eq!(hash_one(&w_orig), ProgramEntry::of(&shifted).digest(&l1::TOKEN));
+
+        // Explicit mid-leaf-boundary resume check for `flags & 2` (`0x18` lddw skip bit):
+        // slot 7 (last word of leaf 0) is `0x18` (lddw), slot 8 (first word of leaf 1) has low byte `0x8d`
+        // (looks like callx, but is the high word of lddw so must be skipped -> stack_len = 4096).
+        // Pause `Record::hash` after exactly 1 permutation (after leaf 0, with `flags & 2` set) and resume.
+        let mut cross_code = vec![op(0xb7, 0, 0, 0, 0); 7];
+        cross_code.push(op(0x18, 2, 0, 0, 0)); // slot 7: lddw low word
+        cross_code.push(0x8d); // slot 8: lddw high word whose low byte is 0x8d (NOT a callx!)
+        cross_code.push(op(0x95, 0, 0, 0, 0)); // slot 9: exit
+        let cross_prog = Program::new(SbpfVersion::V3, cross_code.clone(), 0, vec![]);
+        assert_eq!(super::super::sbpf_evidence_book::legacy_stack_len(&cross_prog), 4_096);
+        let cross_words = l1::program_words(&RUNNER, 3, 0, 0x1_0000_0000, &cross_code, &[]);
+        let cross_parsed = Prog::read(&cross_words).unwrap();
+        let mut cbuf = vec![0u64; RECORD / 8];
+        let crec = l1::record_mut(bytes_mut(&mut cbuf)).unwrap();
+        crec.begin([7, 0, 0, 0], &cross_parsed);
+        // Step 1 block at a time across the leaf boundary: leaf 0 sets `flags & 2` at slot 7 (`0x18`),
+        // leaf 1 resumes with `flags & 2` and skips slot 8 (`0x8d`), then phase 4 needs >= 2 blocks (13_200 CU).
+        assert!(!crec.hash(&cross_parsed, 6_600).unwrap());
+        assert!(!crec.hash(&cross_parsed, 6_600).unwrap());
+        while !crec.hash(&cross_parsed, 2 * 6_600).unwrap() {}
+        assert_eq!(crec.hashed().unwrap().2, ProgramEntry::of(&cross_prog).digest(&RUNNER));
+    }
+
+    /// A v0 program whose `.text` starts at `0x1_0000_0120` and executes `callx` (`0x8d`)
+    /// to slot 8 (with a failing decoy at old-offset slot 44) runs identically in `execute`
+    /// and `l1_claims::rehearse`, and a valid posted call is NOT provable as `stuck`,
+    /// whereas sealing with wrong `0x1_0000_0000` hits decoy slot 44 and proves `stuck_holds`.
+    #[test]
+    fn l1_v0_callx_with_nonzero_text_offset_runs_and_is_not_stuck() {
+        let lddw = |dst: u8, v: u64| [op(0x18, dst, 0, 0, v as u32 as i32), op(0, 0, 0, 0, (v >> 32) as i32)];
+        let [lo, hi] = lddw(4, 0x1_0000_0120 + 8 * 8);
+        // 2-account transfer program (identical to `lean_vault::guests` Agave LiteSVM test).
+        let mut slots = vec![
+            op(0xbf, 2, 1, 0, 0),
+            op(0x07, 2, 0, 0, 21025),
+            op(0x71, 3, 2, 0, 0),
+            lo,
+            hi,
+            op(0x8d, 0, 0, 0, 4),
+            op(0x95, 0, 0, 0, 0),
+            op(0xb7, 0, 0, 0, 99),
+            op(0x79, 5, 1, 160, 0),
+            op(0x1f, 5, 3, 0, 0),
+            op(0x7b, 1, 5, 160, 0),
+            op(0xbf, 2, 1, 0, 0),
+            op(0x07, 2, 0, 0, 10664),
+            op(0x79, 5, 2, 0, 0),
+            op(0x0f, 5, 3, 0, 0),
+            op(0x7b, 2, 5, 0, 0),
+            op(0xb7, 0, 0, 0, 0),
+            op(0x95, 0, 0, 0, 0),
+        ];
+        while slots.len() < 44 {
+            slots.push(op(0xb7, 0, 0, 0, 99));
+        }
+        slots.push(op(0xb7, 0, 0, 0, 42));
+        slots.push(op(0x95, 0, 0, 0, 0));
+        let mut ro = vec![0u8; 0x120];
+        for &w in &slots {
+            ro.extend_from_slice(&w.to_le_bytes());
+        }
+        let prog = Program::new(SbpfVersion::V0, slots, 0, ro).with_text_vaddr(0x1_0000_0120);
+        let make_acct = |pubkey: Address, amount: u64| {
+            let mut data = vec![0u8; 165];
+            data[64..72].copy_from_slice(&amount.to_le_bytes());
+            data[108] = 1;
+            AccountInfoSnapshot { pubkey, lamports: 5_000_000, owner: RUNNER, executable: false, data }
+        };
+        let (src, dst) = ([0x55; 32], [0x66; 32]);
+        let ix = Instruction { program: RUNNER, accounts: vec![(src, false, true), (dst, false, true)], data: vec![12, 42] };
+        let (book, here, left) = after_both(prog, vec![make_acct(src, 1000), make_acct(dst, 0)], &Marks::new(), &[ix]);
+        assert!(book.is_some());
+        assert_eq!(book, here);
+        assert_eq!(&left.iter().find(|a| a.pubkey == src).unwrap().data[64..72], &958u64.to_le_bytes());
+        assert_eq!(&left.iter().find(|a| a.pubkey == dst).unwrap().data[64..72], &42u64.to_le_bytes());
+
+        // STOPS control via `stuck` + `stuck_holds`: good 0x120 v0+callx call is NOT stuck;
+        // forcing old `0x1_0000_0000` lands on decoy slot 44 and proves `stuck_holds`.
+        let mut s_code = vec![
+            lo,
+            hi,
+            op(0x8d, 0, 0, 0, 4),
+            op(0x95, 0, 0, 0, 0),
+            op(0xb7, 0, 0, 0, 99),
+            op(0xb7, 0, 0, 0, 99),
+            op(0xb7, 0, 0, 0, 99),
+            op(0xb7, 0, 0, 0, 99),
+            op(0xb7, 0, 0, 0, 0),
+            op(0x95, 0, 0, 0, 0),
+        ];
+        while s_code.len() < 44 {
+            s_code.push(op(0xb7, 0, 0, 0, 99));
+        }
+        s_code.push(op(0xb7, 0, 0, 0, 42));
+        s_code.push(op(0x95, 0, 0, 0, 0));
+        let mut s_ro = vec![0u8; 0x120];
+        for &w in &s_code {
+            s_ro.extend_from_slice(&w.to_le_bytes());
+        }
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let to = super::super::short(&solana_key(&pk));
+        let ledger = Ledger::genesis(Vec::new(), &[]).unwrap();
+        for (vaddr, expect_stuck) in [(0x1_0000_0120u64, false), (0x1_0000_0000u64, true)] {
+            let p = Program::new(SbpfVersion::V0, s_code.clone(), 0, s_ro.clone()).with_text_vaddr(vaddr);
+            let id = solana_key(&[9; 32]);
+            let chain = Chain {
+                id,
+                assets: BTreeMap::new(),
+                bridged: Default::default(),
+                programs: Programs { deployed: vec![(RUNNER, p)], token: l1::TOKEN, reserved: Reserved::runtime(), rent: crate::sbpf_zk_exec::cpi::RENT },
+                profile: BinZkProfile::Everyday80,
+            };
+            let mut world = World::default();
+            let of = StepChain { id, profile: BinZkProfile::Everyday80, solana: Some(world.add(chain.clone())), floors: None };
+            let m = message(&chain, 0, &pk, &[Instruction { program: RUNNER, accounts: vec![(pk, true, true)], data: vec![1] }]);
+            let got = stuck(&world, &of, &ledger, &to, 9_000_000, Some(&m), &[], &Marks::new());
+            assert_eq!(got.is_some(), expect_stuck, "vaddr={vaddr:#x}");
+            if let Some(proof) = got {
+                let claim = Claim::Stuck {
+                    root: ledger.root(),
+                    to,
+                    what: super::super::claims::message_salt(&m),
+                    lamports: 9_000_000,
+                    kind: dsig_solana_wire::ledger_run::CALL,
+                };
+                stuck_holds(&world, &of, &claim, &proof).expect("decoy stuck proof holds");
+            }
+        }
+    }
+
+    /// A sparse two-program chain with both real deployed binaries (`crossing_counter.so` and
+    /// `spl_token.so`) opens under `sbpf_evidence_book::opening`, proves a failing `spl_token.so`
+    /// call through both `stuck` and `stuck_holds`, and refuses to mark a succeeding call stuck.
+    #[test]
+    fn sparse_chain_stuck_proof_holds_for_both_real_binaries() {
+        let pk = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+        let counter = counters();
+        let spl = elf::load_elf(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../panzk-zkvm",
+            "/../../../solana-lift/programs/spl_token.so"
+        )));
+        let id = solana_key(&[0x44; 32]);
+        let chain = Chain {
+            id,
+            assets: BTreeMap::new(),
+            bridged: Default::default(),
+            programs: Programs {
+                deployed: vec![(RUNNER, counter), (l1::TOKEN, spl)],
+                token: l1::TOKEN,
+                reserved: Reserved::runtime(),
+                rent: crate::sbpf_zk_exec::cpi::RENT,
+            },
+            profile: BinZkProfile::Everyday80,
+        }
+        .with_sparse_programs();
+        let opened = super::super::sbpf_evidence_book::opening(&chain).expect("sparse opening accepted");
+        assert_eq!(opened.chain, chain.digest());
+
+        let mut world = World::default();
+        let of = StepChain { id, profile: BinZkProfile::Everyday80, solana: Some(world.add(chain.clone())), floors: None };
+
+        let (a, b) = ([0x32; 32], [0x33; 32]);
+        let token_acct = |k: Address, amount: u64| {
+            let mut data = vec![0u8; 165];
+            data[..32].fill(9);
+            data[32..64].copy_from_slice(&pk);
+            data[64..72].copy_from_slice(&amount.to_le_bytes());
+            data[108] = 1;
+            AccountInfoSnapshot { pubkey: k, lamports: 2_000_000, owner: l1::TOKEN, executable: false, data }
+        };
+        let marks = Marks::from([(a, 3), (b, 4)]);
+        let before = vec![token_acct(a, 100), token_acct(b, 5)];
+        let mut ledger = Ledger::genesis(Vec::new(), &[]).unwrap();
+        for acct in &before {
+            ledger.put(super::super::short(&solana_key(&acct.pubkey)), step_account_of(acct, &marks).unwrap()).unwrap();
+        }
+        let to = super::super::short(&solana_key(&pk));
+        let pay = |amount: u64| {
+            let ix = Instruction {
+                program: l1::TOKEN,
+                accounts: vec![(a, false, true), (b, false, true), (pk, true, false)],
+                data: [&[3u8][..], &amount.to_le_bytes()].concat(),
+            };
+            message(&chain, 0, &pk, &[ix])
+        };
+
+        // Overdraft transfer (101 > 100) fails inside `spl_token.so`: `stuck` + `stuck_holds` succeed.
+        let fail_msg = pay(101);
+        let proof = stuck(&world, &of, &ledger, &to, 9_000_000, Some(&fail_msg), &before, &marks)
+            .expect("overdraft spl_token call on sparse chain must be provably stuck");
+        let claim = Claim::Stuck {
+            root: ledger.root(),
+            to,
+            what: super::super::claims::message_salt(&fail_msg),
+            lamports: 9_000_000,
+            kind: dsig_solana_wire::ledger_run::CALL,
+        };
+        stuck_holds(&world, &of, &claim, &proof).expect("stuck_holds must accept sparse-chain proof");
+
+        // Valid transfer (30 <= 100) succeeds inside `spl_token.so`: `stuck` must return `None`.
+        let ok_msg = pay(30);
+        assert!(
+            stuck(&world, &of, &ledger, &to, 9_000_000, Some(&ok_msg), &before, &marks).is_none(),
+            "valid spl_token transfer must not be provable as stuck"
+        );
     }
 }

@@ -1,0 +1,1 @@
+ssq-program-v2	path:dsig-v2/crates/crossing-counter-sbf	test:lean_vault	-	guests::v0_callx_with_nonzero_text_offset_matches_solana_and_is_not_stuck guests::spl_token_seals_identically_in_rust_and_lean	light	SOLANA_SQUARED_SBF_SO=/home/ember/mdpool/dww-integ/sbf/current/solana_squared_sbf.so	--exact --nocapture

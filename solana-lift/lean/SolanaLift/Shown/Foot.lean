@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Shown.Kept
 import SolanaLift.Vault.AbsorbSound
+import SolanaLift.Vault.Once
 import SolanaLift.Vault.ProgramLife
 
 /-!
@@ -453,17 +454,16 @@ theorem handled_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l)
 
 /-! ## The record of a sealed program -/
 
-/-- The loop that hashes writes the sponge, its own numbers, and in the record whether it is done and the digest. -/
-def programJ (who : Nat → Nat) : List Join :=
-  { stm := raise yX yFrom, outs := [heapAt yX 8] } :: { stm := lower sLeft yTo, outs := [heapAt sLeft 8] } :: { stm := raise sLeft yX, outs := [heapAt sLeft 8] } :: { stm := lower yTo yTotal, outs := [heapAt yTo 8] } ::
-  program.loops.map fun s => { stm := s, outs := [heapAt lanes 520, heapAt yFrom 16, heapAt yLeft 8, heapAt yX 8, ⟨who 2 + 1, hw rcDone, some 64⟩] }
+/-- The loop that hashes writes only the heap workspace (`lanes` and `yLeft..y0+ySpanBytes`, preserving `yRec` at `y0`); the record's streaming state and digest are written outside at fixed offsets past `rcKey`. -/
+def programJ (_who : Nat → Nat) : List Join :=
+  programLoop.turns.eraseDups.map fun s => { stm := s, outs := [heapAt lanes 520, heapAt (y0 + 8) (ySpanBytes - 8)] }
 /-- It was made, under the name of a record; or was one, and still is. -/
 def recorded (r : Nat) (o : Trail) : Bool := (strange r o && Sym.look .b8 r (aData + 0) o.at_.sym.cells = some (.lit recordTag)) || (named r recordTag o && headKept r o)
 def recordedWithPayer (who : Nat → Nat) (o : Trail) : Bool :=
   (strange (who 2 + 1) o && Sym.look .b8 (who 2 + 1) (aData + 0) o.at_.sym.cells = some (.lit recordTag)) ||
   (named (who 2 + 1) recordTag o && headKept (who 2 + 1) o && lamKept (who 0 + 1) o)
 
-theorem program_runs : sweepsOf [0, 2] programJ program 6000 (fun who o =>
+theorem program_runs : sweepsOf [0, 2] programJ program 12000 (fun who o =>
     loose [0, 2] who recorded o && recordedWithPayer who o) = true := by decide +kernel
 
 theorem record_name : recordTag ∈ 0 :: otherNames ++ strangeNames ∧ recordTag ≠ vaultTag_ ∧ recordTag ≠ Settle.checkTag := by decide +kernel

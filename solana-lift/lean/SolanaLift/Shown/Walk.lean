@@ -282,7 +282,7 @@ def putF : Stm :=
 
 /-! ## A program's instruction begins and ends -/
 
-/-- The sealed program that was given: its words' place, version, entry, code and how many instructions, read-only data and its bytes. -/
+/-- The sealed program that was given: its words' place, version, entry, code and how many instructions, read-only data and its bytes, and text virtual address. -/
 def pgAt := w0 + 768
 def pgVer := w0 + 776
 def pgEntry := w0 + 784
@@ -290,6 +290,7 @@ def pgCode := w0 + 792
 def pgN := w0 + 800
 def pgRo := w0 + 808
 def pgRoN := w0 + 816
+def pgText := w0 + 824
 
 def zN := w0 + 832
 def zAt := w0 + 840
