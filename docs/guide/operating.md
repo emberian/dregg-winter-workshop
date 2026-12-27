@@ -83,7 +83,15 @@ scripts/stage-helius-devnet.sh --env-file operator.env --execute-stage teardown
 6. Run `journey`, then `seed` and inspect its JSON. The proof network skips agents and bounty contracts. Credentials need an issuer. A browser purchase needs a live sell order. Run `maker`, so that [an order stands again after each fill](#a-maker-for-private-orders). Then run `playwright` with the staged web tag, and `stranger`. Count a swap only after its nullifier and two payouts are certified and the batch settles. A new binary, configuration or web build requires a fresh stage and gate.
 7. To stop the trial, run `teardown`, or `unstage` then `down`. Publication and public cutover are separate operator decisions. Review the dry runs for `sync-manifest`, `swap` and `back` before scheduling a change. To export a public copy separately, use `solana-squared manifest --manifest net/network.toml --out public.toml` and check it before publication.
 
-**What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer, the front, the maker and the watch. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, `swap` puts all of it back and starts what ran before; `back` does the same later, and also after a swap that was killed half way.
+**What `swap` changes.** It writes every `solana2*` unit itself, from `bin/current` and `net-fi`: the nodes, the relays, the faucet, the explorer, the front, the maker and the watch. Units, drop-ins and boot links of the release before go into `swap-<rev>.was`, and so do the four links and the list of what ran. After it the machine starts the new network at boot and nothing of the old. The explorer's index is the new network's own. If a service or a route does not answer in time, or the network has not certified two batches after the restart (`SSQ_SWAP_BATCHES`), `swap` puts all of it back and starts what ran before; `back` does the same later, and also after a swap that was killed half way.
+
+**After a swap, go the way of a visitor once**, over the public address and with private orders:
+
+```sh
+solana-squared journey --manifest https://<host>/node --dir visitor --payer-key <a key with some SOL>
+```
+
+It shows what no rehearsal does: that the proxy before the front lets a private order through, which is 1.5 MB.
 
 **The Playground shares the network.** The staged and public fronts each route `/play/node` and `/node` to the same light client. Both paths use the same sequencer, faucet and explorer. Run `stage` again before swapping a release that used a separate Playground.
 

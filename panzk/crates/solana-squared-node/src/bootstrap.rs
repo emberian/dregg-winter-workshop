@@ -104,6 +104,11 @@ pub(crate) fn dry_run_for(dir: &Path, funder: Option<&Path>, sealer: Option<&Pat
         let has = l1.balance(&k.pubkey().to_bytes())?;
         println!("the funder {} has {has} lamports", k.pubkey());
         bill.is_paid_by(&k, has)?;
+        // The programs go up before `bootstrap` looks at the funder, so whoever cannot pay for the rest hears of it here and not when they are paid for.
+        let all = bill.with_programs()?;
+        if has < all {
+            return Err(format!("the funder {} has {has} lamports, and this network takes {all} with the programs that are not there yet", k.pubkey()));
+        }
     }
     Ok(())
 }

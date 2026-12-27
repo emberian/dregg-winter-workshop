@@ -615,7 +615,7 @@ fn the_staging_script_runs_commands_of_this_program() {
         // `deploy` is every step, in the order in which one needs the other: the journey before a maker stands, and a gate only when one does.
         if sub == deploy {
             let steps: Vec<&str> = said.lines().filter_map(|l| l.split("] == ").nth(1)).filter(|l| !l.contains(": done")).collect();
-            let want = ["release", "network", "program", "bootstrap", "up", "stage", "journey", "maker", "maker-stands", "playwright", "maker-stands", "stranger"];
+            let want = ["release", "network", "bill", "program", "bootstrap", "up", "stage", "journey", "maker", "maker-stands", "playwright", "maker-stands", "stranger"];
             assert_eq!(steps, want, "{said}");
             assert!(said.contains("--execution l1-proof") && !said.contains("localnet up --dir"), "{said}");
             let mut fronts = 0;
@@ -660,6 +660,8 @@ fn the_staging_script_prepares_a_refill_and_does_not_start_it() {
     assert!(ok && said.contains("no refill is prepared") && !said.contains("solana2-refill"), "{said}");
     let (ok, said) = run("swap", &[("SSQ_REFILL_LAMPORTS_A_DAY", Path::new("5000000000"))]);
     assert!(ok && said.contains("solana2-refill.timer (mode 644)") && said.contains("--most-lamports-a-day 5000000000") && said.contains("prepared and OFF"), "{said}");
+    // Nodes that all answer may refuse each other the next batch: a swap stands only when batches follow it.
+    assert!(said.contains("2 batches made after the restart"), "{said}");
     let started = said.lines().find(|l| l.contains("7. Start unified")).unwrap();
     assert!(!started.contains("refill"), "{started}");
 }

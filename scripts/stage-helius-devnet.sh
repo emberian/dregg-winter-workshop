@@ -97,6 +97,8 @@ FAUCET_LAMPORTS="${SSQ_FAUCET_LAMPORTS:-0}"
 MARKET_LAMPORTS="${SSQ_MARKET_LAMPORTS:-1000000000}"
 PUBLIC_FAUCET_FUNDS="${SSQ_PUBLIC_FAUCET_FUNDS:-1250000000}"
 READY_SECONDS="${SSQ_READY_SECONDS:-180}"
+# A swap starts every node of the network at once. So many batches it has to have certified after that, within the same seconds, or the site before comes back.
+SWAP_BATCHES="${SSQ_SWAP_BATCHES:-2}"
 LEASE_SLOTS="${SSQ_LEASE_SLOTS:-216000}"
 UNBOND_SLOTS="${SSQ_UNBOND_SLOTS:-216000}"
 WIND_SLOTS="${SSQ_WIND_SLOTS:-6480000}"
@@ -160,7 +162,7 @@ Usage:
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
   deploy        From nothing to a staged network that passed its gates: files of the release, network,
-                program, bootstrap, up, stage, journey, maker, playwright and stranger. What is
+                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, journey, maker, playwright and stranger. What is
                 done is not done again, so after a break the same command goes on. It never swaps.
                 What follows `--` goes to `bootstrap`.
   teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` all SOL
@@ -174,6 +176,7 @@ Subcommands:
   network       Run `solana-squared keygen` for a proof-settled multi-seat
                 network with DRGPOOL5 pool, GGM ticket slabs, 2 HORNET relays,
                 GPU VkPipelineCache env, and unified /node + /play/node front.toml.
+  bill          What the network takes of the funder, line by line, and whether it has that. Pays nobody.
   bootstrap     Check executable programs, fund purses and the public faucet,
                 open the vault, deposit pool liquidity and bond producers.
   up            Start all staged nodes + 2 HORNET relays + local onion-gateway
@@ -394,6 +397,7 @@ validate_topology() {
   [[ "$TICKETS" =~ ^[1-9][0-9]{0,9}$ && "$TICKETS" -ge 256 && "$TICKETS" -le 2147483648 ]] || die "--tickets must be a power of two >= 256"
   [[ "$PUBLIC_FAUCET_FUNDS" =~ ^[1-9][0-9]*$ ]] || die "fund the public faucet"
   [[ "$STAGE_FAUCET_A_DAY" =~ ^[1-9][0-9]{0,5}$ ]] || die "SSQ_STAGE_FAUCET_A_DAY is a number of requests"
+  [[ "$SWAP_BATCHES" =~ ^[0-9]{1,6}$ ]] || die "SSQ_SWAP_BATCHES is a number of batches"
   [[ "$MARKET_LAMPORTS" =~ ^[1-9][0-9]{8,17}$ ]] || die "SSQ_MARKET_LAMPORTS is 100000000 lamports or more"
   [[ -z "$PRODUCER_HOURS" || "$PRODUCER_HOURS" =~ ^[1-9][0-9]{0,4}$ ]] || die "--producer-hours is a number of hours"
   [[ -z "$REFILL_LAMPORTS_A_DAY" || "$REFILL_LAMPORTS_A_DAY" =~ ^[1-9][0-9]{0,18}$ ]] || die "SSQ_REFILL_LAMPORTS_A_DAY is a number of lamports"
@@ -988,6 +992,21 @@ cmd_bootstrap() {
   fi
 }
 
+# What the network takes, line by line, before anybody pays for a program. It ends the script where the funder has less.
+cmd_bill() {
+  local hours=()
+  if [[ -n "$PRODUCER_HOURS" && " ${EXTRA_ARGS[*]-} " != *" --producer-hours"* ]]; then hours=(--producer-hours "$PRODUCER_HOURS"); fi
+  local args=("$BIN" bootstrap --dir "$NET_DIR" --dry-run --funder-key "$FUNDER_KEY" --faucet-lamports "$PUBLIC_FAUCET_FUNDS" ${hours[@]+"${hours[@]}"} ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"})
+  if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"; return; fi
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$NET_DIR/node.env"
+    set +a
+    "${args[@]}"
+  )
+}
+
 # STEP: written when a step that pays or that a gate stands on has ended well. `deploy` does not do it again.
 is_done() { mkdir -p "$DONE" && touch "$DONE/$1"; }
 was_done() { [[ "$EXECUTE" == 1 && -e "$DONE/$1" ]]; }
@@ -1036,11 +1055,37 @@ import json,sys
 v=json.load(sys.stdin)["ok"]
 if sys.argv[1]=="ready": sys.exit(0 if v.get("ready") is True else 1)
 sys.exit(0 if v.get("vault")==sys.argv[1] and v.get("settledBy")=="proof" else 1)' "$expected" <<<"$response"; then
-        return
+        # Not a bare `return`: in the trap that restores after a failed swap that gives what failed before the trap, and `set -e` ends the restore there without a word.
+        return 0
       fi
     fi
     (( SECONDS < deadline )) || die "timeout or wrong network at $url"
     sleep 1
+  done
+}
+
+# The number of the last batch that the light client has certified, or nothing.
+certified_now() {
+  curl -fsS --max-time 8 "http://$(read_manifest_field "$NET_DIR/light-client.toml" bind_addr "")/status" 2>/dev/null \
+    | python3 -I -c 'import json, sys
+n = json.load(sys.stdin)["ok"]["certified_seq"]
+print("" if n is None else n)' 2>/dev/null || true
+}
+
+# BATCHES: until so many are certified beyond what the light client has now. Nodes that all answer may still refuse each other the next batch for ever, and say so only minutes later.
+goes_on() {
+  local want="$1" from="" now deadline=$((SECONDS + READY_SECONDS))
+  if (( want == 0 )); then return; fi
+  if grep -q '^\[two_gear\]' "$NET_DIR/network.toml"; then
+    note "this network makes a batch when somebody asks for one: whether it goes on after the restart was not looked at. \`journey\` shows it"
+    return
+  fi
+  while true; do
+    now="$(certified_now)"
+    from="${from:-$now}"
+    if [[ -n "$now" ]] && (( now >= from + want )); then note "it goes on: batch $now, and $from at the start"; return; fi
+    (( SECONDS < deadline )) || die "every node answers, and the network does not go on: batch ${now:-none} after $READY_SECONDS s, and ${from:-none} at the start"
+    sleep 2
   done
 }
 
@@ -1924,7 +1969,7 @@ cmd_swap() {
     note "  5. Set aside every solana2* unit file, drop-in and boot link of the release that ran, and write this release's: nodes, front, faucet, explorer, relays, prover MemoryMax=$PROVER_MEMORY_MAX"
     note "  6. Flip symlinks: net-fi -> $NET_DIR, bin/current -> $BIN_TAG, bin/door -> current, web/current -> $web"
     note "  7. Start unified proof-settled units, and have them (and no unit of the release before) start with the machine: ${new_units[*]}, and then solana2-maker and solana2-watch"
-    note "  8. Verify all services and HTTP routes before publishing, restore automatically on failure"
+    note "  8. Verify all services, HTTP routes and $SWAP_BATCHES batches made after the restart before publishing, restore automatically on failure"
     install_public_units "$r1_addr" "$r1_key" "$r2_addr" "$door_addr"
     say_who_is_told
     return 0
@@ -1973,6 +2018,7 @@ PY
   systemctl --user start "${new_units[@]}"
   check_nodes "${node_names[@]}"
   check_front "$PUBLIC_BIND_ADDR" "$PUBLIC_FAUCET_ADDR" "$PUBLIC_EXPLORER_ADDR"
+  goes_on "$SWAP_BATCHES"
   # It looks from when all is there: before that it would tell somebody of nodes that are only starting.
   # That the maker stands is no condition of the release.
   systemctl --user start solana2-maker solana2-watch
@@ -2070,6 +2116,9 @@ cmd_deploy() {
   if was_done bootstrap; then
     note "== program, bootstrap: done before"
   else
+    EXTRA_ARGS=(${for_bootstrap[@]+"${for_bootstrap[@]}"})
+    step bill cmd_bill
+    EXTRA_ARGS=()
     step program cmd_program
     EXTRA_ARGS=(${for_bootstrap[@]+"${for_bootstrap[@]}"})
     step bootstrap cmd_bootstrap
@@ -2267,6 +2316,7 @@ case "$SUBCMD" in
   teardown)   cmd_teardown ;;
   program)    cmd_program ;;
   network)    cmd_network ;;
+  bill)       cmd_bill ;;
   bootstrap)  cmd_bootstrap ;;
   up)         cmd_up ;;
   down)       cmd_down ;;
