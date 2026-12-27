@@ -1000,3 +1000,415 @@ fn route_i_failure_rate_at_small_shapes() {
         assert_eq!(failures, 0);
     }
 }
+
+/// Differential byte-agreement test tying the Lean shipped-proof bridge
+/// (`Dsig.Crypto.UniformShippedBridge`) to the actual `UniformPlan::open_hidden_batch_encoded`
+/// prover and `UniformPlan::verify_bound_encoded` verifier on shipped plans
+/// (`for_slab_128(19, Qrom128)` and `for_slab_128(18, Classical128)`):
+///
+/// 1. `table_index` / `code_index` bijection and `code_point` permutation match Lean
+///    `tableIndex`, `codeIndex`, `codePointList`.
+/// 2. `proof.lane_evals[0]` matches Lean `shippedLaneEval` on `codeWord` (`flat rb x (tableIndex f0 rb c)`).
+/// 3. `proof.sumcheck[..f0]` and `proof.fold_terms[..f0]` match `stage_rounds_transpose` (`shippedRounds`)
+///    byte-for-byte.
+/// 4. Lean's `padRowMatrix` (GF(2) rank of `padEval` over the row's `pad_null` kernel) matches
+///    `open_hidden_batch_encoded`'s `pad_row_rank == 320` gate on BOTH accepting and rejecting draws
+///    (including the tight square `320 x 320` `for_slab_128(18, Classical128)` micro-row, where a
+///    random binary draw fails rank 320 with probability `1 - prod_{k=1}^{320} (1 - 2^-k) ~= 71.1%`
+///    and triggers witness-independent retry).
+/// 5. All three negative teeth of `UniformShippedBridge` (`hiNe`, Boolean zero low point, `topNe`)
+///    are rejected with `UniformError::GeneralPosition` by `open_hidden_batch_encoded`.
+#[test]
+fn shipped_plan_maps_and_checks_match_lean_bridge() {
+    use uniform::{UniformError, UniformPlan};
+
+    fn lean_pad_row_rank(plan: &UniformPlan, subs: &Subspaces, z: &[BinExt], queries: &[usize]) -> usize {
+        let f0 = plan.f0();
+        let s = plan.pad_bits;
+        let rb = plan.row_bits();
+        if z[6 + s..6 + rb].contains(&BinExt::ONE) {
+            return 0;
+        }
+        let pad_len = 1usize << s;
+        let q = queries.len();
+        let mut mat = vec![vec![GF2_64::ZERO; pad_len]; q];
+        for (i, &o) in queries.iter().enumerate() {
+            let row = &mut mat[i];
+            row[0] = GF2_64::ONE;
+            for t in 0..s {
+                let y = subs.point(f0 + t, o >> t);
+                for j in 0..1usize << t {
+                    let hi = row[j] * y;
+                    row[j + (1 << t)] = hi;
+                    row[j] ^= hi;
+                }
+            }
+        }
+        let mut piv_cols = Vec::new();
+        let mut r = 0usize;
+        for c in 0..pad_len {
+            if let Some(p) = (r..q).find(|&row_i| mat[row_i][c] != GF2_64::ZERO) {
+                mat.swap(r, p);
+                let inv = mat[r][c].inverse();
+                for j in c..pad_len {
+                    mat[r][j] *= inv;
+                }
+                for row_i in 0..q {
+                    if row_i != r && mat[row_i][c] != GF2_64::ZERO {
+                        let f = mat[row_i][c];
+                        for j in c..pad_len {
+                            let v = mat[r][j] * f;
+                            mat[row_i][j] ^= v;
+                        }
+                    }
+                }
+                piv_cols.push(c);
+                r += 1;
+            }
+        }
+        assert_eq!(piv_cols.len(), q, "pad block has full fiber rank q={q}");
+        let mut is_piv = vec![false; pad_len];
+        for &c in &piv_cols {
+            is_piv[c] = true;
+        }
+        let mut gf2_basis = [BinExt::ZERO; 320];
+        let mut gf2_rank = 0usize;
+        for free in (0..pad_len).filter(|&c| !is_piv[c]) {
+            let mut k = vec![GF2_64::ZERO; pad_len];
+            k[free] = GF2_64::ONE;
+            for (row_i, &pc) in piv_cols.iter().enumerate() {
+                k[pc] = mat[row_i][free];
+            }
+            for bit in 0..64u32 {
+                let scale = GF2_64(1u64 << bit);
+                let words: Vec<u64> = k.iter().map(|&w| (w * scale).0).collect();
+                let mut v = crate::poly::mle_eval_bits(&words, &z[..6 + s]);
+                while let Some(pos) = v.words().iter().enumerate().find_map(|(i, w)| {
+                    (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
+                }) {
+                    if gf2_basis[pos] == BinExt::ZERO {
+                        gf2_basis[pos] = v;
+                        gf2_rank += 1;
+                        if gf2_rank == 320 {
+                            return 320;
+                        }
+                        break;
+                    }
+                    v ^= gf2_basis[pos];
+                }
+            }
+        }
+        gf2_rank
+    }
+
+    let plans = [
+        ("for_slab_128(19, Qrom128)", UniformPlan::for_slab_128(19, BinTarget::Qrom128).unwrap(), true),
+        ("for_slab_128(18, Classical128)", UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap(), false),
+    ];
+
+    for (label, plan, expect_first_try) in plans {
+        let f0 = plan.f0();
+        let rb = plan.row_bits();
+        let s = plan.pad_bits;
+        let bv = plan.params.bit_vars;
+        let wv = plan.params.word_vars;
+        let n_words = 1usize << wv;
+        assert_eq!(bv, 6 + rb + f0, "{label}: bit_vars = 6 + row_bits + f0");
+
+        // 1. Exact index bijection & code_point permutation matching UniformShippedBridge.{tableIndex,codeIndex,codePointList}.
+        for c in 0..n_words {
+            let lean_ti = ((c & ((1 << f0) - 1)) << rb) | (c >> f0);
+            assert_eq!(plan.table_index(c), lean_ti, "{label}: table_index({c})");
+            assert_eq!(plan.code_index(lean_ti), c, "{label}: code_index(table_index({c}))");
+        }
+
+        let mut rng = SplitMix64::new(0x51a8_1280 ^ bv as u64);
+        let subs = plan.params.subspaces(wv + 1);
+        let mut table: Vec<u64> = (0..n_words).map(|_| rng.next_u64()).collect();
+        let mut rng_fill = SplitMix64::new(0xface_b00c ^ bv as u64);
+        for i in 0..n_words {
+            if plan.is_uniform(i) {
+                table[i] = rng_fill.next_u64();
+            }
+        }
+        let code_words: Vec<u64> = (0..n_words).map(|c| table[plan.table_index(c)]).collect();
+        let (comm, state) = commit(&plan.params, &code_words);
+        let bound = BoundStatement::new(&plan.params, &comm);
+        let make_t = || {
+            let mut t = BinTranscript::new(b"shipped-bridge-byte-check");
+            t.absorb_words(b"params", &plan.params.descriptor_words());
+            t.absorb_digest(b"root", &comm.root);
+            t
+        };
+
+        // 2. Retry on `UniformError::GeneralPosition` (on 19/q must succeed on attempt 1; on tight
+        //    square 18/c, every rejected draw must ALSO have Lean `padRowMatrix` rank < 320!).
+        let mut chosen = None;
+        for attempt in 1..=32usize {
+            let z: Vec<BinExt> = (0..bv).map(|_| rand_ext(&mut rng)).collect();
+            let lean_code_pt: Vec<BinExt> = [&z[..6], &z[6 + rb..], &z[6..6 + rb]].concat();
+            assert_eq!(plan.code_point(&z), lean_code_pt, "{label}: code_point matches codePointList");
+            let claim = (z.clone(), crate::poly::mle_eval_bits(&table, &z));
+            let mut t_coins = make_t();
+            let (proof2, coins) = plan
+                .open_bound_with_coins(&bound, &state, core::slice::from_ref(&claim), None, &mut t_coins)
+                .expect("open_bound_with_coins (general_position)");
+            let lean_rk = lean_pad_row_rank(&plan, &subs, &z, &coins.queries);
+            let mut t_open = make_t();
+            match plan.open_hidden_batch_encoded(&bound, &state, &claim, None, FiberWire::Full, &mut t_open) {
+                Ok(proof) => {
+                    assert_eq!(lean_rk, 320, "{label}: accepted attempt {attempt} must have Lean padRowMatrix rank 320");
+                    if expect_first_try {
+                        assert_eq!(attempt, 1, "{label}: expected 0 retries");
+                    }
+                    chosen = Some((attempt, z, lean_code_pt, claim, proof, proof2, coins));
+                    break;
+                }
+                Err(UniformError::GeneralPosition) => {
+                    assert!(!expect_first_try, "{label}: unexpected GeneralPosition rejection on attempt {attempt}");
+                    assert!(lean_rk < 320, "{label}: rejected attempt {attempt} must have Lean padRowMatrix rank < 320 (got {lean_rk})");
+                }
+                Err(e) => panic!("{label}: unexpected error {e:?}"),
+            }
+        }
+        let (attempt, z, lean_code_pt, claim, proof, proof2, coins) =
+            chosen.expect("shipped plan must open within 32 attempts");
+        println!("{label}: opened on attempt {attempt}, Lean padRowMatrix rank = 320");
+
+        let mut t_ver = make_t();
+        plan.verify_bound_encoded(&bound, &comm, core::slice::from_ref(&claim), None, &proof, FiberWire::Full, &mut t_ver)
+            .expect("shipped plan verifies under verify_bound_encoded");
+        assert_eq!(proof.to_bytes(), proof2.to_bytes(), "{label}: open_hidden_batch_encoded wire bytes match open_bound_with_coins");
+
+        // 2a. Exact `shippedLaneEval` byte match (`codeWord` evaluated at `codePointList[6..]`).
+        let eq_hi = crate::poly::eq_table(&lean_code_pt[6..]);
+        let mut lean_lanes = [BinExt::ZERO; 64];
+        for (c, &w) in code_words.iter().enumerate() {
+            let mut bits = w;
+            let ec = eq_hi[c];
+            while bits != 0 {
+                let u = bits.trailing_zeros() as usize;
+                lean_lanes[u] ^= ec;
+                bits &= bits - 1;
+            }
+        }
+        assert_eq!(proof.lane_evals.len(), 1);
+        assert_eq!(proof.lane_evals[0], lean_lanes, "{label}: lane_evals matches Lean shippedLaneEval");
+
+        // 2b. Exact `shippedRounds` (`stage_rounds_transpose`) byte match against `proof.sumcheck[..f0]` & `proof.fold_terms[..f0]`.
+        let mut coeffs: Vec<GF2_64> = code_words.iter().map(|&w| GF2_64(w)).collect();
+        crate::poly::mobius_layers(&mut coeffs, 1);
+        let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
+        let monos = vec![(StreamingEq::new_monomial(&lean_code_pt[6..]), BinExt::ONE)];
+        let (weight, _) = first_round(&vec![GF2_64::ZERO; coeffs.len()], &monos, &phi, &subs.times_y_scales(1, wv - 1), None);
+        let functionals = uniform::stage_rounds_transpose(weight, &coins.folds[..f0], &subs, coeffs.len(), |i| i);
+        assert_eq!(functionals.len(), 4 * f0);
+        for t in 0..f0 {
+            let c0 = dot_gf64(&functionals[4 * t], &coeffs);
+            let c2 = dot_gf64(&functionals[4 * t + 1], &coeffs);
+            let e0 = dot_gf64(&functionals[4 * t + 2], &coeffs);
+            let e1 = dot_gf64(&functionals[4 * t + 3], &coeffs);
+            assert_eq!(proof.sumcheck[t], [c0, c2], "{label}: sumcheck[{t}] matches shippedRounds");
+            assert_eq!(proof.fold_terms[t], [e0, e1], "{label}: fold_terms[{t}] matches shippedRounds");
+        }
+
+        // 2c. `general_position` passes on the exact code-order claim.
+        let code_claim = (lean_code_pt.clone(), claim.1);
+        assert!(plan.general_position(&[code_claim], None, &coins), "{label}: general_position holds");
+
+        // 3. Negative teeth matching UniformShippedBridge.{tooth_hiNe, tooth_boolean_zero_low_point, tooth_topNe}.
+        let mut z_hi = z.clone();
+        z_hi[6 + s] = BinExt::ONE;
+        let bad_hi = (z_hi.clone(), crate::poly::mle_eval_bits(&table, &z_hi));
+        assert_eq!(
+            plan.open_hidden_batch_encoded(&bound, &state, &bad_hi, None, FiberWire::Full, &mut make_t()),
+            Err(UniformError::GeneralPosition),
+            "{label}: tooth 1 (hiNe violated) must reject"
+        );
+
+        let mut z_low = z.clone();
+        for x in &mut z_low[..6 + s] {
+            *x = BinExt::ZERO;
+        }
+        let bad_low = (z_low.clone(), crate::poly::mle_eval_bits(&table, &z_low));
+        assert_eq!(
+            plan.open_hidden_batch_encoded(&bound, &state, &bad_low, None, FiberWire::Full, &mut make_t()),
+            Err(UniformError::GeneralPosition),
+            "{label}: tooth 2 (Boolean zero low point collapses padEval) must reject"
+        );
+
+        let top = 6 + rb + plan.uniform_rows.trailing_zeros() as usize;
+        let mut z_top = z.clone();
+        z_top[top] = BinExt::ZERO;
+        let bad_top = (z_top.clone(), crate::poly::mle_eval_bits(&table, &z_top));
+        assert_eq!(
+            plan.open_hidden_batch_encoded(&bound, &state, &bad_top, None, FiberWire::Full, &mut make_t()),
+            Err(UniformError::GeneralPosition),
+            "{label}: tooth 3 (topNe violated) must reject"
+        );
+    }
+}
+
+/// Measurement of `general_position` and `pad_row_rank` retry rates and runtimes across shipped plans
+/// (`for_slab_128` 18/c, 19/c, 19/q, 20/q, plus shipped `Everyday80` and `Qrom128` hiding rows).
+#[test]
+#[ignore = "a measurement; run by name"]
+fn measure_shipped_plan_coin_checks_and_retries() {
+    use uniform::UniformPlan;
+    use crate::pcs_plan::{Destination, hiding_plans};
+
+    let trials = env_or("SHIPPED_TRIALS", 10);
+    let mut plans: Vec<(String, UniformPlan)> = vec![
+        ("for_slab_128(18, Classical128)".into(), UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap()),
+        ("for_slab_128(19, Classical128)".into(), UniformPlan::for_slab_128(19, BinTarget::Classical128).unwrap()),
+        ("for_slab_128(19, Qrom128)".into(), UniformPlan::for_slab_128(19, BinTarget::Qrom128).unwrap()),
+        ("for_slab_128(20, Qrom128)".into(), UniformPlan::for_slab_128(20, BinTarget::Qrom128).unwrap()),
+    ];
+    for &(label, bv, target, dest, want_f0) in &[
+        ("FlowAdmit Everyday80 Chain (bv=24, f0=6)", 24usize, BinTarget::Everyday80, Destination::Chain, 6usize),
+        ("FlowAdmit Standard128 Qrom128 (bv=24, f0=6)", 24, BinTarget::Qrom128, Destination::Chain, 6),
+        ("Pool5Spend Everyday80 Offchain (bv=22, f0=6)", 22, BinTarget::Everyday80, Destination::Offchain, 6),
+        ("Pool5Spend Everyday80 Offchain (bv=23, f0=6)", 23, BinTarget::Everyday80, Destination::Offchain, 6),
+        ("Pool5Spend Standard128 Qrom128 (bv=22, f0=6)", 22, BinTarget::Qrom128, Destination::Offchain, 6),
+        ("Pool5Spend Standard128 Qrom128 (bv=23, f0=6)", 23, BinTarget::Qrom128, Destination::Offchain, 6),
+    ] {
+        if let Some(row) = hiding_plans(bv, target, dest).find(|r| r.folds.first().copied() == Some(want_f0)) {
+            let params = BinPcsParams::new_with_schedule(
+                row.bit_vars, row.log_inv_rate, row.folds.to_vec(), row.final_vars, row.target, row.pow_bits,
+            ).unwrap();
+            if let Ok(plan) = UniformPlan::from_params(params, uniform::MIN_UNIFORM_ROWS_128) {
+                plans.push((label.into(), plan));
+            }
+        }
+    }
+
+    for (label, plan) in plans {
+        let mut rng = SplitMix64::new(0x9001_5e3d ^ (plan.params.bit_vars as u64) ^ ((plan.params.queries as u64) << 16));
+        let subs = plan.params.subspaces(plan.params.word_vars + 1);
+        let mut gp_times = Vec::with_capacity(trials);
+        let mut pr_times = Vec::with_capacity(trials);
+        let mut gp_fails = 0usize;
+        let mut pr_fails = 0usize;
+        for _ in 0..trials {
+            let (claims, words, coins) = random_opening(&plan, 1, true, plan.params.queries, &mut rng);
+            let t0 = std::time::Instant::now();
+            let ok = plan.general_position(&claims, words.as_ref(), &coins);
+            gp_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            if !ok {
+                gp_fails += 1;
+            }
+            // Measure `pad_row_rank` (exact same algorithm as `UniformPlan::pad_row_rank`).
+            let t1 = std::time::Instant::now();
+            let z_tab: Vec<BinExt> = (0..plan.params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+            let s = plan.pad_bits;
+            let len = 1usize << s;
+            let mut mat = vec![vec![GF2_64::ZERO; len]; coins.queries.len()];
+            for (i, &o) in coins.queries.iter().enumerate() {
+                mat[i][0] = GF2_64::ONE;
+                for t in 0..s {
+                    let y = subs.point(plan.f0() + t, o >> t);
+                    for j in 0..1usize << t {
+                        let hi = mat[i][j] * y;
+                        mat[i][j + (1 << t)] = hi;
+                        mat[i][j] ^= hi;
+                    }
+                }
+            }
+            let mut pivs = Vec::new();
+            let mut r = 0usize;
+            for c in 0..len {
+                if let Some(p) = (r..coins.queries.len()).find(|&ri| mat[ri][c] != GF2_64::ZERO) {
+                    mat.swap(r, p);
+                    let inv = mat[r][c].inverse();
+                    for j in c..len {
+                        mat[r][j] *= inv;
+                    }
+                    for ri in (r + 1)..coins.queries.len() {
+                        if mat[ri][c] != GF2_64::ZERO {
+                            let f = mat[ri][c];
+                            for j in c..len {
+                                let v = mat[r][j] * f;
+                                mat[ri][j] ^= v;
+                            }
+                        }
+                    }
+                    pivs.push(c);
+                    r += 1;
+                }
+            }
+            let mut is_piv = vec![false; len];
+            for &c in &pivs {
+                is_piv[c] = true;
+            }
+            let eq_lo = crate::poly::eq_table(&z_tab[..6]);
+            let eq_hi = crate::poly::eq_table(&z_tab[6..6 + s]);
+            let mut basis = [BinExt::ZERO; 320];
+            let mut rank = 0usize;
+            let mut k = vec![GF2_64::ZERO; len];
+            let mut lane_acc = [BinExt::ZERO; 64];
+            'rank: for free in (0..len).filter(|&c| !is_piv[c]) {
+                k.fill(GF2_64::ZERO);
+                k[free] = GF2_64::ONE;
+                for (row_i, &pc) in pivs.iter().enumerate().rev() {
+                    let mut acc = mat[row_i][free];
+                    for &lpc in &pivs[row_i + 1..] {
+                        if mat[row_i][lpc] != GF2_64::ZERO && k[lpc] != GF2_64::ZERO {
+                            acc ^= mat[row_i][lpc] * k[lpc];
+                        }
+                    }
+                    k[pc] = acc;
+                }
+                for bit in 0..64u32 {
+                    let scale = GF2_64(1u64 << bit);
+                    lane_acc.fill(BinExt::ZERO);
+                    for (y, &x) in k.iter().enumerate() {
+                        if x != GF2_64::ZERO {
+                            let mut w = (x * scale).0;
+                            let ey = eq_hi[y];
+                            while w != 0 {
+                                lane_acc[w.trailing_zeros() as usize] ^= ey;
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                    let mut v = BinExt::ZERO;
+                    for b in 0..64 {
+                        if lane_acc[b] != BinExt::ZERO {
+                            v ^= lane_acc[b] * eq_lo[b];
+                        }
+                    }
+                    while let Some(pos) = v.words().iter().enumerate().find_map(|(i, w)| {
+                        (w.0 != 0).then(|| i * 64 + w.0.trailing_zeros() as usize)
+                    }) {
+                        if basis[pos] == BinExt::ZERO {
+                            basis[pos] = v;
+                            rank += 1;
+                            if rank == 320 {
+                                break 'rank;
+                            }
+                            break;
+                        }
+                        v ^= basis[pos];
+                    }
+                }
+            }
+            pr_times.push(t1.elapsed().as_secs_f64() * 1e3);
+            if rank != 320 {
+                pr_fails += 1;
+            }
+        }
+        gp_times.sort_by(|a, b| a.total_cmp(b));
+        pr_times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "MEASURE {label}: bv={} f0={} rb={} s={} q={} spare={} gp_fails={gp_fails}/{trials} gp_ms(min/med/max)={:.2}/{:.2}/{:.2} pad_rank_fails={pr_fails}/{trials} pad_rank_ms(min/med/max)={:.2}/{:.2}/{:.2}",
+            plan.params.bit_vars, plan.f0(), plan.row_bits(), plan.pad_bits, plan.params.queries,
+            (1usize << plan.pad_bits) - plan.params.queries,
+            gp_times[0], gp_times[gp_times.len() / 2], gp_times[gp_times.len() - 1],
+            pr_times[0], pr_times[pr_times.len() / 2], pr_times[pr_times.len() - 1],
+        );
+        assert_eq!(gp_fails, 0, "{label}: unexpected general_position failure");
+        if (1usize << plan.pad_bits) - plan.params.queries > 5 {
+            assert_eq!(pr_fails, 0, "{label}: unexpected pad_row_rank failure with excess columns");
+        }
+    }
+}
