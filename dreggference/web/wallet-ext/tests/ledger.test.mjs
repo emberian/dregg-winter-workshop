@@ -712,7 +712,8 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
   await overridden.ledger.trade(null, false, 100n, 1n).catch(() => {});
   assert.ok(overridden.approvals() >= 1, "dev override should allow unproved venue in tests");
 
-  // Taker-only proof-settled CLMM/orderbook venues refuse Ed25519 signing cleanly before wallet.approve.
+  // Taker-only proof-settled CLMM/orderbook venues refuse price limits and maker/range acts before wallet.approve,
+  // and sign taker orders via `update.what.order` with one-time keys (including optional key rotation).
   const takerOnly = setup(true, { pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
   const prevTakerFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
@@ -724,10 +725,71 @@ test("on a proof-settled network, Ledger refuses value-moving acts to committee_
     }
     return prevTakerFetch(url, init);
   };
-  await assert.rejects(takerOnly.ledger.trade(null, false, 100n, 1n), /one-time key order signature/);
-  await assert.rejects(takerOnly.ledger.trade(bookAddr, false, 100n, 1n), /one-time key order signature/);
+  await assert.rejects(takerOnly.ledger.trade(null, false, 100n, 1n, 999n), /no price limit/);
+  await assert.rejects(takerOnly.ledger.trade(bookAddr, false, 100n, 1n, 999n), /no price limit/);
   await assert.rejects(takerOnly.ledger.rest(false, 10n, 5n), /taker-only/);
-  assert.equal(takerOnly.approvals(), 0, "takersOnly venues must refuse before wallet.approve");
+  assert.equal(takerOnly.approvals(), 0, "price-limited and maker requests on takersOnly venues must refuse before wallet.approve");
+
+  // Direct one-time order (no key rotation) and rotated one-time order (change_key before /market).
+  for (const withChange of [false, true]) {
+    const net = { batches: 2, state: { slot: "9" } };
+    const { wallet } = played(net);
+    wallet.network = async () => ({ ...network, proved: true, oneTime: true });
+    const submitted = [], approved = [];
+    wallet.approve = async req => {
+      approved.push(req);
+      return {
+        auth: ["aa".repeat(16)],
+        change: withChange ? { account: h(32), next: "bb".repeat(32), auth: "cc".repeat(16) } : null,
+        until: String(req.update.until),
+      };
+    };
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      if (p === "/markets") {
+        const m = baseMarkets({ pool: "l1_proof", clmm: "l1_proof", book: "l1_proof", ladder: "l1_proof", hall: "l1_proof", contract: "l1_proof" });
+        m.clmm.takersOnly = true;
+        m.books[0].takersOnly = true;
+        return Response.json({ ok: m });
+      }
+      if (p === "/submit") {
+        submitted.push({ path: p, body: JSON.parse(init.body) });
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+      }
+      if (p === "/market") {
+        submitted.push({ path: p, body: JSON.parse(init.body) });
+        net.batches++;
+        net.state.slot = String(Number(net.state.slot) + 1);
+        return Response.json({ ok: { paid: "250", proofMode: "l1_proof" } });
+      }
+      return baseFetch(url, init);
+    };
+    const ledger = new Ledger(wallet, new Names(async () => { throw new Error("no names"); }));
+    const entry = await ledger.trade(withChange ? bookAddr : null, false, 100n, 50n);
+    assert.equal(entry.detail, "Filled: 250 units of asset 1.");
+    assert.equal(approved.length, 1);
+    assert.equal(approved[0].update.what.order.market, withChange ? bookAddr : clmmAddr);
+    assert.equal(approved[0].update.lamports, 0n);
+    if (withChange) {
+      assert.equal(submitted.length, 2);
+      assert.equal(submitted[0].path, "/submit");
+      assert.equal(submitted[0].body.kind, "change_key");
+      assert.equal(submitted[0].body.then, null);
+      assert.equal(submitted[1].path, "/market");
+      assert.equal(submitted[1].body.signer_pubkey_hex, "");
+      assert.equal(submitted[1].body.limit, null);
+      assert.equal(submitted[1].body.signature_hex, "aa".repeat(16));
+    } else {
+      assert.equal(submitted.length, 1);
+      assert.equal(submitted[0].path, "/market");
+      assert.equal(submitted[0].body.signer_pubkey_hex, "");
+      assert.equal(submitted[0].body.limit, null);
+      assert.equal(submitted[0].body.signature_hex, "aa".repeat(16));
+    }
+  }
 });
 
 test("takeName with v2 options gates directoryV2 proofMode and submits signed Op::Register to /names/v2/submit", async () => {

@@ -136,7 +136,7 @@ export function standing(t: Thing): string {
     }
     case "proved":
     case "pool": return t.holds && usableReserves(t.holds) ? `${sol(t.holds.lamports)} and ${token(t.holds.tokens)}` : "Reserves unavailable";
-    case "clmm": return `${some(t.of.ranges.length, "range")} from ${some(new Set(t.of.ranges.map(r => r.owner)).size, "owner")}`;
+    case "clmm": return t.of.takersOnly ? "Fixed liquidity (taker-only)" : `${some(t.of.ranges.length, "range")} from ${some(new Set(t.of.ranges.map(r => r.owner)).size, "owner")}`;
     case "book": return `${some(t.of.slots.filter(s => s.maker !== 0 && s.qty !== "0").length, "offer")} from ${some(t.of.makers.length, "maker")}`;
     case "hall": return `${some(t.of.market.goods.length, "good")}, ${some(t.of.waiting.length, "order")} waiting, batch ${t.of.batch}`;
     case "store": return "Asset " + t.good.asset;

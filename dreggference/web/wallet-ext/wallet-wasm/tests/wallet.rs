@@ -1496,6 +1496,124 @@ fn the_seed_of_a_recovery_code_has_one_key_in_a_network() {
     assert_eq!(one_time(), "67cf7dd3261cb2a9a8f1ed0903d79e2368f0f0aca967a85d7652ba099922de37");
 }
 
+/// One-time signed taker orders (`step::orders::Order::said`) produce raw `Signature::to_bytes()` signatures,
+/// bind every field into the review digest, and rotate keys safely instead of ever reusing a nonce.
+#[test]
+fn one_time_order_signs_exact_step_orders_said_and_rotates_cleanly() {
+    use solana2_wallet::engine::step::{Signature, chain, change_of, sig_ok, wide};
+    me();
+    let word = |v: &[u8]| short(&[v, &[0; 18]].concat());
+    let mine = un(&one_time());
+    let here = ask1("accountAt", json!({ "key": hex(&mine) })).unwrap();
+    let here_root = word(&un(&here));
+    let inst = word(&[10; 32]);
+    let market = [0x44u8; 32];
+    let make = |nonce: u64, signed: Value, key: Option<&[u8]>, sell: bool, amount: u64, least: u64, until: u64| {
+        json!({
+            "update": {
+                "nonce": nonce.to_string(),
+                "commitment": hex(&[&[1][..], &[0; 49]].concat()),
+                "key": key.map_or(Value::Null, |k| json!(hex(k))),
+                "signed": signed,
+                "lamports": "0",
+                "fee": "5000",
+                "maxFee": "5000",
+                "what": { "order": { "market": hex(&market), "asset": "7", "sell": sell, "amount": amount.to_string(), "least": least.to_string() } },
+                "until": until.to_string(),
+                "salt": hex(&[3; 32]),
+            }
+        })
+    };
+    let expected_said = |sell: bool, amount: u64, least: u64, until: u64, nonce: u64| {
+        chain(&[inst, here_root, word(&market), [7, u64::from(sell), amount, least], [5000, until, nonce, 20]])
+    };
+
+    // Direct buy and sell orders at fresh nonces match step::orders::Order::said bit-for-bit.
+    for (nonce, signed, sell, amount, least, until) in [
+        (0u64, json!([]), false, 5_000_000u64, 1_000_000u64, 42u64),
+        (1u64, json!(["0"]), true, 1_000_000u64, 4_000_000u64, 43u64),
+    ] {
+        let req = make(nonce, signed, None, sell, amount, least, until);
+        let r = review(&req);
+        assert_eq!(r["refused"], Value::Null, "{r}");
+        assert!(text_of(&r).contains("Swap on a proof-settled venue") || r["title"] == "Swap on a proof-settled venue");
+        let s = sign(&req, &r["shown"]).unwrap();
+        assert!(s["change"].is_null());
+        assert_eq!(s["from"], here);
+        assert_eq!(s["to"], json!(hex(&market)));
+        assert_eq!(s["until"], json!(until.to_string()));
+        let auth = s["auth"].as_array().unwrap();
+        assert_eq!(auth.len(), 1);
+        let raw = un(&auth[0]);
+        assert_eq!(raw.len(), Signature::BYTES, "order signature must be raw Signature::to_bytes(), not to_bytes_until");
+        let sig = Signature::from_bytes(&raw).expect("valid one-time signature");
+        let digest = expected_said(sell, amount, least, until, nonce);
+        assert_eq!(un(&s["uses"][0]["digest"]), wide(&digest)[..32]);
+        assert_eq!(un(&s["tx"]), wide(&digest)[..32]);
+        assert!(sig_ok(&word(&mine), nonce, &digest, &sig));
+
+        // Mutating any approved order field invalidates the shown digest.
+        let mut tampered = req.clone();
+        tampered["update"]["what"]["order"]["least"] = json!((least - 1).to_string());
+        assert!(sign(&tampered, &r["shown"]).is_err());
+        let mut tampered_until = req.clone();
+        tampered_until["update"]["until"] = json!((until + 1).to_string());
+        assert!(sign(&tampered_until, &r["shown"]).is_err());
+    }
+
+    // Invalid parameters are refused before signing.
+    let mut bad_lamports = make(0, json!([]), None, false, 100, 1, 10);
+    bad_lamports["update"]["lamports"] = json!("1");
+    assert_ne!(review(&bad_lamports)["refused"], Value::Null);
+    let bad_zero = make(0, json!([]), None, false, 0, 0, 10);
+    assert_ne!(review(&bad_zero)["refused"], Value::Null);
+
+    // Nonce 0 already locally signed while on-chain nonce is still 0 -> forces key rotation to 1024 (no key reuse!).
+    let stale = make(0, json!(["0"]), None, false, 5_000_000, 900_000, 50);
+    let r = review(&stale);
+    assert!(text_of(&r).contains("next key"), "{r}");
+    let s = sign(&stale, &r["shown"]).unwrap();
+    let change = &s["change"];
+    assert!(!change.is_null());
+    let next_vk = un(&change["next"]);
+    let change_sig = Signature::from_bytes(&un(&change["auth"])).unwrap();
+    assert_eq!(change_sig.nonce, 1_022);
+    let change_digest = change_of(&word(&mine), &here_root, &word(&next_vk), 1_022, &inst)[1];
+    assert!(sig_ok(&word(&mine), 1_022, &change_digest, &change_sig));
+    let order_sig = Signature::from_bytes(&un(&s["auth"][0])).unwrap();
+    assert_eq!(order_sig.nonce, 1_024);
+    assert!(sig_ok(&word(&next_vk), 1_024, &expected_said(false, 5_000_000, 900_000, 50, 1_024), &order_sig));
+    assert_eq!(s["uses"].as_array().unwrap().len(), 2);
+
+    // Subsequent order at nonce 1025 under the rotated key needs no further rotation.
+    let next_req = make(1_025, json!(["1022", "1024"]), Some(&next_vk), false, 2_000_000, 400_000, 60);
+    let next_s = sign(&next_req, &review(&next_req)["shown"]).unwrap();
+    assert!(next_s["change"].is_null());
+    let next_sig = Signature::from_bytes(&un(&next_s["auth"][0])).unwrap();
+    assert_eq!(next_sig.nonce, 1_025);
+    assert!(sig_ok(&word(&next_vk), 1_025, &expected_said(false, 2_000_000, 400_000, 60, 1_025), &next_sig));
+
+    // If a prior key-roll already signed 1024 but ChangeKey never landed on-chain, return ChangeKey alone (auth: []) so 1024 is never reused.
+    let aborted = make(0, json!(["0", "1022", "1024"]), None, false, 3_000_000, 500_000, 70);
+    let aborted_s = sign(&aborted, &review(&aborted)["shown"]).unwrap();
+    assert!(!aborted_s["change"].is_null());
+    assert!(aborted_s["auth"].as_array().unwrap().is_empty());
+    assert_eq!(aborted_s["uses"].as_array().unwrap().len(), 1);
+    assert_eq!(aborted_s["uses"][0]["nonce"], json!("1022"));
+
+    // Restored wallet with unknown history (`signed: null`) also rotates cleanly to 1024.
+    let restored = make(0, Value::Null, None, false, 1_000_000, 100_000, 80);
+    let restored_s = sign(&restored, &review(&restored)["shown"]).unwrap();
+    assert!(!restored_s["change"].is_null());
+    assert_eq!(Signature::from_bytes(&un(&restored_s["auth"][0])).unwrap().nonce, 1_024);
+
+    // At 3/4 generation (`CHANGE_FROM = 768`), rotates automatically; at `LAST_KEY = 1023`, refuses.
+    let due = make(768, json!(["767"]), None, false, 1_000_000, 100_000, 85);
+    assert!(!sign(&due, &review(&due)["shown"]).unwrap()["change"].is_null());
+    let exhausted = make(1_023, json!(["1022"]), None, false, 1_000_000, 100_000, 85);
+    assert!(review(&exhausted)["refused"].as_str().unwrap().contains("ledger that has ended"));
+}
+
 /// Something done with the agent at `[7; 32]`.
 fn deed(what: Value) -> Value {
     json!({ "agent": { "agent": hex(&[7; 32]), "deed": what } })

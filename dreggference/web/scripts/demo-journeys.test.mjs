@@ -623,8 +623,13 @@ row("private: SOL swapped for the token out of private notes, and what came of i
 
 test("markets: the hall, the concentrated pool, the order books and the markets of claims", { skip: !runs("markets"), timeout: 4 * T }, async t => {
   if (!net.markets) return t.skip("this network has no markets");
+  const m = await ask("/markets");
+  const venues = net.oneTime
+    ? [m.clmm?.proofMode === "l1_proof" && "pool", m.books?.some(b => b.proofMode === "l1_proof") && "books"].filter(Boolean)
+    : ["hall", "pool", "books", "claims"];
+  if (!venues.length) return t.skip("no proof-settled markets on this network");
   // One visitor for each venue, at once, as `markets-check.mjs` has them: a row for each.
-  const ends = await Promise.allSettled(["hall", "pool", "books", "claims"].map(which => t.test(which, () => check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", which, ...pictures("--shots")))));
+  const ends = await Promise.allSettled(venues.map(which => t.test(which, () => check("markets-check.mjs", "--node", NODE, "--site", SITE, "--only", which, ...pictures("--shots")))));
   assert.deepEqual(ends.filter(e => e.status === "rejected").map(e => String(e.reason)), []);
 });
 

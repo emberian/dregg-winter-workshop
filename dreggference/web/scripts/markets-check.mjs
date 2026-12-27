@@ -15,10 +15,10 @@ import { base58 } from "../wallet-ext/src/wire.ts";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { preview } from "vite";
 
-const playwright = createRequire(import.meta.url)("playwright");
+const playwright = process.env.PLAYWRIGHT ? await import(pathToFileURL(process.env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
 const root = fileURLToPath(new URL("..", import.meta.url)), arg = n => process.argv.includes(n) ? process.argv[process.argv.indexOf(n) + 1] : undefined;
 const NODE = arg("--node"), shots = arg("--shots"), dist = arg("--dist") ?? join(root, "dist");
 if (!NODE) throw new Error("Name the network's light client with --node.");
@@ -83,15 +83,33 @@ async function visitor(who, does) {
     await page.locator(`.address-line button[title="${href.split("/").at(-1)}"]`).waitFor();
     assert.equal(new URL(page.url()).hash, href);
   };
-  await venue("hall");
-  await panel("Your account").getByRole("button", { name: "Get test money" }).click();
-  // The balance, and not the words of the offer.
-  await panel("Your account").locator("dd", { hasText: /^3 SOL$/ }).waitFor({ timeout: 300_000 });
-  step("an account with test money, from one press");
-  await does({ page, panel, said, press, step, shot, venue });
+  const net = await ask("/network");
+  const isProof = net.oneTime === true || net.settledBy === "proof";
+  if (isProof) {
+    // On a proof-settled one-time-key network, open an account and receive SOL from the faucet.
+    await page.goto(SITE + "/#/you");
+    await page.getByRole("button", { name: "Open an account here", exact: true }).click();
+    await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
+    await page.locator("dt", { hasText: /^Public account$/ }).waitFor({ timeout: 300_000 });
+    const initial = BigInt((await ask("/faucet")).lamports);
+    assert.ok(initial > 0n, "the public faucet offers SOL");
+    const want = `${initial / 1_000_000_000n}.${String(initial % 1_000_000_000n).padStart(9, "0")}`.replace(/\.?0+$/, "") + " SOL";
+    await until(who + ": receives " + want, async () => await page.locator("p.balance").first().innerText({ timeout: 1_000 }).catch(() => "") === want);
+    step("a one-time account funded with " + want + " from the faucet");
+  } else {
+    await venue("hall");
+    await panel("Your account").getByRole("button", { name: "Get test money" }).click();
+    // The balance, and not the words of the offer.
+    await panel("Your account").locator("dd", { hasText: /^3 SOL$/ }).waitFor({ timeout: 300_000 });
+    step("an account with test money, from one press");
+  }
+  await does({ page, panel, said, press, step, shot, venue, isProof });
+  const pages = isProof
+    ? [["clmm", "Trade with the pool"], ["book", "Trade with this book"]]
+    : [["hall", "Place an order"], ["clmm", "Trade with the pool"], ["book", "Trade with this book"], ["claims", "Your claims"]];
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 900 });
-    for (const [m, section] of [["hall", "Place an order"], ["clmm", "Trade with the pool"], ["book", "Trade with this book"], ["claims", "Your claims"]]) {
+    for (const [m, section] of pages) {
       await venue(m);
       await panel(section).waitFor();
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${m} is wider than ${width}`);
@@ -166,12 +184,29 @@ const VISITS = {
   assert.equal(asked.length, 0, "a local quote must not send the order to the node");
   step("two goods were sold together, at the sum of their prices");
  },
- async pool({ page, panel, said, step, shot, venue }) {
+ async pool({ page, panel, said, step, shot, venue, isProof }) {
   await venue("clmm");
-  await panel("Trade with the pool").getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+  const trade = panel("Trade with the pool");
+  if (isProof) {
+    assert.equal(await page.getByRole("region", { name: "Add liquidity", exact: true }).count(), 0, "takersOnly CLMM must not offer Add liquidity");
+    await trade.getByLabel("Give", { exact: true }).fill("0.005");
+  }
+  await trade.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
   const receipt = page.waitForResponse(r => r.ok() && r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "order");
-  await said(panel("Trade with the pool"), "Place the order", /^Filled: 2\d\d\.\d+ tUSD\.$/);
-  const { proof } = (await (await receipt).json()).ok;
+  await said(trade, "Place the order", isProof ? /^Filled: [\d,.]+ tUSD\.$/ : /^Filled: 2\d\d\.\d+ tUSD\.$/);
+  const resp = await receipt;
+  const sent = resp.request().postDataJSON(), ok = (await resp.json()).ok;
+  if (isProof) {
+    assert.equal(sent.signer_pubkey_hex, "", "proof-settled CLMM taker must use one-time key signature");
+    assert.equal(sent.limit, null, "proof-settled CLMM taker must omit price limit");
+    assert.equal(ok.proofMode, "l1_proof", "CLMM taker response must report l1_proof");
+    assert.ok(BigInt(ok.paid) > 0n, "CLMM taker must fill with positive payout");
+    await waitForSettlement(NODE, (await ask("/state")).batches);
+    await shot("pool-proof");
+    step("a one-time-key CLMM taker swap filled and settled on the L1 proof vault");
+    return;
+  }
+  const { proof } = ok;
   assert.ok(proof?.orders > 0 && proof.micros > 0 && proof.bytes > 0, "the pool returned the batch proof measurements");
   await shot("pool");
   step("an order to the pool");
@@ -189,9 +224,26 @@ const VISITS = {
   await own.waitFor({ state: "detached" });
   step("a range of one's own, in and out");
  },
- async books({ panel, said, press, step, shot, venue }) {
+ async books({ page, panel, said, press, step, shot, venue, isProof }) {
   await venue("book");
   const take = panel("Trade with this book");
+  if (isProof) {
+    assert.equal(await page.getByRole("region", { name: "Open your own book", exact: true }).count(), 0, "takersOnly book must not offer maker quotes");
+    await take.getByLabel("Give", { exact: true }).fill("0.005");
+    await take.getByText(/^1 SOL = [\d.]+ tUSD$/).waitFor();
+    const receipt = page.waitForResponse(r => r.ok() && r.url().endsWith("/market") && r.request().method() === "POST" && r.request().postDataJSON()?.act === "order");
+    await said(take, "Place the order", /^Filled: [\d,.]+ tUSD\.$/);
+    const resp = await receipt;
+    const sent = resp.request().postDataJSON(), ok = (await resp.json()).ok;
+    assert.equal(sent.signer_pubkey_hex, "", "proof-settled orderbook taker must use one-time key signature");
+    assert.equal(sent.limit, null, "proof-settled orderbook taker must omit price limit");
+    assert.equal(ok.proofMode, "l1_proof", "orderbook taker response must report l1_proof");
+    assert.ok(BigInt(ok.paid) > 0n, "orderbook taker must fill with positive payout");
+    await waitForSettlement(NODE, (await ask("/state")).batches);
+    await shot("book-proof");
+    step("a one-time-key orderbook taker trade filled and settled on the L1 proof vault");
+    return;
+  }
   await take.getByLabel("Give").fill("0.1"); await take.getByRole("button", { name: /% less$/ }).click();
   // A limit below every offer must never produce a fill.
   await take.getByLabel(/Do not take the price over/).fill("0.004");

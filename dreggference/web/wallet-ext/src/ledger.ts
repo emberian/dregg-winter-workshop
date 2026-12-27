@@ -1266,8 +1266,12 @@ export class Ledger {
         ? venueMode(m.clmm.proofMode, m.venueProofs, m.clmm.address, "clmm")
         : venueMode(targetVenue?.proofMode, m.venueProofs, book, "orderbook");
       this.#requireProofVenue(n, book === null ? "clmm" : "orderbook", targetMode);
-      if (targetVenue?.takersOnly) {
-        throw new Error("This proof-settled venue requires a one-time key order signature (step::orders), which the browser wallet does not sign yet.");
+      if (targetVenue?.takersOnly || n.oneTime) {
+        if (limit !== undefined) throw new Error("This proof-settled venue supports a minimum payout but no price limit.");
+        const got = await this.#tradeOneTime(node, n, venue, m.asset, sell, amount, least);
+        const { seq } = await this.#at(node, n, before.slot);
+        const filled = got.filled ?? (BigInt(got.paid) > 0n && BigInt(got.paid) >= least);
+        return { seq, ...(got.proof && { proof: got.proof }), detail: filled ? `Filled: ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.` : "Not filled: the price was past your limit. Only the fee was paid." };
       }
       const got = await this.#venue<{ paid: string; filled: boolean; proof?: VenueProof }>(node, async () => {
         const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
@@ -1279,6 +1283,60 @@ export class Ledger {
       const { seq } = await this.#at(node, n, before.slot);
       return { seq, ...(got.proof && { proof: got.proof }), detail: got.filled ? `Filled: ${got.paid} ${sell ? "lamports" : "units of asset " + m.asset}.` : "Not filled: the price was past your limit. Only the fee was paid." };
     });
+  }
+
+  /** Sign and submit a taker order (`step::orders::Order`) under the account's one-time key, rolling the key first via `change_key` when needed. */
+  async #tradeOneTime(node: Node, n: Network, venue: string, asset: string, sell: boolean, amount: bigint, least: bigint): Promise<{ paid: string; filled?: boolean; proof?: VenueProof }> {
+    const { here } = await this.#pinned();
+    const salt = hex(crypto.getRandomValues(new Uint8Array(32)));
+    let choice = 0;
+    for (let tries = 1; ; tries++) {
+      const a = await this.#mine(), until = BigInt((await node.next()).slot) + GOOD_FOR;
+      const signed = await this.wallet.approve({
+        update: {
+          nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
+          lamports: 0n, fee: FEE, maxFee: FEE,
+          what: { order: { market: venue, asset, sell, amount, least } },
+          until, salt,
+        },
+      }) as { auth: string[]; change: Change | null; until: string };
+      if (signed.change !== null) {
+        const changeSlot = (await node.next()).slot;
+        try {
+          const { seq } = await node.submit({ kind: "change_key", account: words(signed.change.account), next: words(signed.change.next), auth_hex: signed.change.auth, then: null });
+          await this.#until(node, n, BigInt(seq));
+        } catch (e) {
+          if (TAKEN.test(said(e)) && ++choice < CHOICES) continue;
+          if (full(e) && tries < 4) { await this.#after(node, changeSlot); continue; }
+          throw e;
+        }
+        if (!signed.auth.length) {
+          if (tries < 4) continue;
+          throw new Error("Could not sign the order after rotating the account key.");
+        }
+      }
+      const act = {
+        act: "order", venue: words(venue), owner_key: words(here), signer_pubkey_hex: "",
+        sell, amount: new U64(amount), least: new U64(least), limit: null,
+        fee: new U64(FEE), until: new U64(signed.until), signature_hex: signed.auth[0],
+      };
+      for (let sends = 1; ; sends++) {
+        const slot = await this.#due(node);
+        try { return await node.market<{ paid: string; filled?: boolean; proof?: VenueProof }>(act); } catch (e) {
+          if (e instanceof Unanswered) throw e;
+          if (full(e) && sends < 4) { await this.#after(node, slot); continue; }
+          const next = await failing(node.next()), late = /signature|Refused/.test(said(e));
+          if (late && sends < 3 && "slot" in next && BigInt(next.slot) <= BigInt(signed.until)) {
+            await wait(1_200);
+            const cur = await this.#mine();
+            // Do not resend if the account nonce already moved past what was signed (unless we just rotated it).
+            if (signed.change === null && cur.nonce !== a.nonce) throw e;
+            continue;
+          }
+          throw e;
+        }
+      }
+    }
   }
 
   /** Lots of the price ladder bought (`lots` above zero) or sold to it, from the public account. `net` is what the user read: the SOL that goes into the ladder, below zero where it pays out. */

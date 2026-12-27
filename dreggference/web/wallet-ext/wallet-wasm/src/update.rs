@@ -22,7 +22,7 @@ use dsig_field::keccak::digest50_framed as digest50;
 
 use crate::engine::step::{self, GENERATION, Keys, Root, chain, change_of, place_of, plan, plan_shared, short, wide};
 use crate::engine::{Digest, solana_key};
-use crate::intent::{Effect, Level, Pins, effect, info, pinned, warn};
+use crate::intent::{Effect, Level, Pins, danger, effect, info, of_asset, pinned, warn};
 use crate::json::{Bytes, Hex, Num};
 use crate::engine::shielded_note::{NoteRecord, pay_to, shield_salt};
 use dreggference_wire::pool5::DrgPool5Note;
@@ -81,6 +81,8 @@ choice! {
         /// Both amounts are public and taken from the same port. An L1
         /// deposit that was returned to its recovery key cannot fund this.
         ShieldReturn { account: H32, asset: Num, tokens: Num },
+        /// An order to a proof-settled pool or order book (`step::orders::Order`), filled whole or not at all.
+        Order { market: H32, asset: Num, sell: bool, amount: Num, least: Num },
     }
 }
 
@@ -265,6 +267,8 @@ impl Update {
                 (8, [&account.0[..], &asset.0.to_le_bytes(), &tokens.0.to_le_bytes()].concat()),
             What::Shield { account, order: None } => (6, account.0.to_vec()),
             What::Shield { account, order: Some(order) } => (7, [account.0, order.0].concat()),
+            What::Order { market, asset, sell, amount, least } =>
+                (9, [&market.0[..], &asset.0.to_le_bytes(), &[u8::from(*sell)], &amount.0.to_le_bytes(), &least.0.to_le_bytes()].concat()),
         };
         let n = [self.nonce.0, self.lamports.0, self.fee.0].map(u64::to_le_bytes);
         if let Some(cap) = self.max_fee {
@@ -283,10 +287,32 @@ impl Update {
             What::ShieldReturn { asset, tokens, .. } if asset.0 == 0 || tokens.0 == 0 || tokens.0 >= 1 << 62 || self.lamports.0 >= 1 << 62 =>
                 return Err("A token payment needs a non-native asset and a positive amount below the ledger limit.".into()),
             What::ShieldReturn { .. } => {}
+            What::Order { asset, amount, least, .. } if asset.0 == 0 || amount.0 == 0 || amount.0 >= 1 << 62 || least.0 >= 1 << 62 || self.fee.0 >= 1 << 62 || self.lamports.0 != 0 =>
+                return Err("An order needs a non-native asset, a positive amount, and amounts below the ledger limit.".into()),
+            What::Order { .. } => {}
             _ if self.lamports.0 == 0 => return Err("not an amount".into()),
             _ => {}
         }
         self.lamports.0.checked_add(self.fee.0).and_then(|n| i64::try_from(n).ok()).ok_or("not an amount".into())
+    }
+
+    /// Plan one-time nonces for `step::orders::Order`, which requires `signature.nonce == account.nonce`
+    /// and forbids bundling `ChangeKey` with `Market::Order`. If `self.nonce` cannot be used directly,
+    /// roll to the next generation (`ChangeKey` at `change`); pre-sign the order at `next_first(nonce)`
+    /// only if no key in that generation has ever been signed locally.
+    fn order_plan(&self, choice: u32, draw: u64) -> Result<(Option<u64>, Option<u64>), String> {
+        let list = self.signed.is_some().then(|| nonces(&self.signed));
+        let p = plan(self.nonce.0, list.as_deref(), choice, draw)
+            .ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
+        if p.change.is_none() && p.leg == self.nonce.0 {
+            return Ok((None, Some(self.nonce.0)));
+        }
+        let change = p.change
+            .or_else(|| plan(self.nonce.0, None, choice, draw).and_then(|c| c.change))
+            .ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
+        let first = step::next_first(self.nonce.0).ok_or("an account that has counted to its end")?;
+        let used_next_gen = list.as_deref().is_some_and(|s| s.iter().any(|n| *n / GENERATION == first / GENERATION));
+        Ok((Some(change), (!used_next_gen).then_some(first)))
     }
 
     pub fn read(&self, pins: &Pins, me: &Account) -> Result<(&'static str, Vec<Effect>), String> {
@@ -294,7 +320,14 @@ impl Update {
         self.whole()?;
         let at_link = |l: &Link| Ok::<_, String>(account(&solana_key(&step::account_at(&link_keys(&pins.vault.as_ref().ok_or(NO_VAULT)?.0, &l.seed.0).vk())), &me.public_key.0));
         // The number of the wallet's part where the next key begins is drawn when it signs, and is in nothing that is said here.
-        let next = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), 0, 0).ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
+        let (change_at, leg_at) = match &self.what {
+            What::Order { .. } => self.order_plan(0, 0)?,
+            _ => {
+                let next = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), 0, 0)
+                    .ok_or("the account has one one-time key left, which takes its lamports out of a ledger that has ended")?;
+                (next.change, Some(next.leg))
+            }
+        };
         let (n, fee) = (sol(self.lamports.0), effect(Level::Pay, "Fee", sol(self.fee.0)));
         let (title, mut effects) = match &self.what {
             What::Leave { to } => {
@@ -341,6 +374,19 @@ impl Update {
                     info("Private notes are held by", account(&solana_key(&at.0), &me.public_key.0)),
                 ],
             ),
+            What::Order { market, asset, sell, amount, least } => {
+                let (give, want) = if *sell { (asset.0, 0) } else { (0, asset.0) };
+                let mut e = vec![
+                    info("Venue", account(&solana_key(&market.0), &me.public_key.0)),
+                    effect(Level::Pay, "Gives", of_asset(give, amount.0)),
+                    effect(Level::Receive, "For at least", of_asset(want, least.0)),
+                    effect(Level::Pay, "Fee, filled or not", sol(self.fee.0)),
+                ];
+                if least.0 == 0 {
+                    e.push(danger("No limit", "the order takes any price"));
+                }
+                ("Swap on a proof-settled venue", e)
+            }
             What::Agent { agent, deed } => {
                 if self.fee.0 != 0 {
                     return Err("an agent's move has no fee of its own".into());
@@ -360,9 +406,9 @@ impl Update {
                 }
             }
         };
-        effects.push(info("Signed with", match next.change {
+        effects.push(info("Signed with", match change_at {
             Some(at) => format!("the account's next key, to which one-time key {} of {GENERATION} signs it over. Its address stays", place_of(at) + 1),
-            None => format!("one-time key {} of {GENERATION}", place_of(next.leg) + 1),
+            None => format!("one-time key {} of {GENERATION}", place_of(leg_at.unwrap_or(self.nonce.0)) + 1),
         }));
         if let Some(cap) = self.max_fee {
             effects.push(info("Maximum fee", sol(cap.0)));
@@ -381,8 +427,15 @@ impl Update {
         let (mut auth, mut uses, mut change) = (Vec::new(), Vec::new(), None);
         let now = later.as_deref().unwrap_or(&*first);
         let choice = u32::try_from(self.choice.map_or(0, |c| c.0)).map_err(|_| "not a choice")?;
-        let plan = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), choice, draw(0)).ok_or("The account has one one-time key left, which takes its lamports out of a ledger that has ended.")?;
-        let next = if let Some(n) = plan.change {
+        let (plan_change, plan_leg) = match &self.what {
+            What::Order { .. } => self.order_plan(choice, draw(0))?,
+            _ => {
+                let p = plan(self.nonce.0, self.signed.is_some().then(|| nonces(&self.signed)).as_deref(), choice, draw(0))
+                    .ok_or("The account has one one-time key left, which takes its lamports out of a ledger that has ended.")?;
+                (p.change, Some(p.leg))
+            }
+        };
+        let next = if let Some(n) = plan_change {
             let at = short(&here);
             let next = now.next(self.nonce.0, choice).ok_or("an account that has counted to its end")?;
             let digest = change_of(&now.vk(), &at, &next.vk(), n, &inst)[1];
@@ -396,10 +449,33 @@ impl Update {
         } else {
             None
         };
-        let (mine, nonce) = (next.as_ref().unwrap_or(now), plan.leg);
+        if let What::Order { market, asset, sell, amount, least } = &self.what {
+            let mine = next.as_ref().unwrap_or(now);
+            let tx = if let Some(nonce) = plan_leg {
+                // `panzk_zkvm::solana_squared::step::orders::Order::said` (Lean `Filled.blocks`).
+                let digest = chain(&[
+                    inst,
+                    short(&here),
+                    short(&market.0),
+                    [asset.0, u64::from(*sell), amount.0, least.0],
+                    [self.fee.0, self.until.0, nonce, 20],
+                ]);
+                let s = mine.sign(nonce, &digest).ok_or("The account is under another key than the wallet was told.")?;
+                if !step::sig_ok(&mine.vk(), nonce, &digest, &s) {
+                    return Err("The signature does not verify. Nothing was signed.".into());
+                }
+                auth.push(Bytes(s.to_bytes()));
+                uses.push(Use { account: Hex(here), nonce: Num(nonce), digest: Hex(bytes(&digest)) });
+                digest
+            } else {
+                [0; 4]
+            };
+            return Ok(Signed { auth, uses, tx: Hex(bytes(&tx)), change, from: Hex(here), to: Some(*market), until: self.until, paid: None, returned: None });
+        }
+        let (mine, nonce) = (next.as_ref().unwrap_or(now), plan_leg.expect("a leg nonce"));
         let own = |moves| Leg { address: here, nonce, state: short(&self.commitment.0), moves, keys: mine };
         let other: Option<(Keys, &Link)> = match &self.what {
-            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } => None,
+            What::Leave { .. } | What::ShieldReturn { .. } | What::Shield { .. } | What::Fund { .. } | What::Earn { .. } | What::Agent { .. } | What::Order { .. } => None,
             What::Give { link } | What::Take { link } => Some((link_keys(&vault, &link.seed.0), link)),
         };
         // The account that a payment makes has no nonce but the first that is not signed for; whoever takes from it is not the only one who can.
@@ -415,6 +491,7 @@ impl Update {
             What::Earn { .. } => (vec![own(n)], vec![]),
             What::ShieldReturn { .. } | What::Shield { .. } => (vec![own(-all)], vec![]),
             What::Agent { deed, .. } => (vec![own(if deed.pays() { -all } else { n })], vec![]),
+            What::Order { .. } => unreachable!(),
         };
         // The accounts of the transaction, the one that pays first.
         let mut keys: Vec<Root> = legs.iter().map(|g: &Leg<'_>| short(&g.address)).collect();
@@ -426,7 +503,7 @@ impl Update {
             What::Agent { agent, deed } => keys.insert(usize::from(deed.pays()), short(&agent.0)),
             // The note is a function of the request, so the same payment tried again is of the same note.
             What::ShieldReturn { account, asset, tokens } => {
-                let count = if plan.change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
+                let count = if plan_change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
                 let mut made = Vec::new();
                 let mut payments = Vec::new();
                 for (id, amount) in [(asset.0, tokens.0), (0, self.lamports.0)] {
@@ -449,7 +526,7 @@ impl Update {
                     None => note_of(notes, self.lamports.0, |what| notes.secret(what, &[&self.salt.0, &self.nonce.0.to_le_bytes()]))?,
                 };
                 // The ledger has the account's nonce in the transaction's salt, as it is when the leg comes: after a change of key.
-                let count = if plan.change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
+                let count = if plan_change.is_some() { step::next_first(self.nonce.0).ok_or("an account that has counted to its end")? } else { self.nonce.0 };
                 salt = shield_salt(&[note], count);
                 keys.push(short(&account.0));
                 paid = Some(Paid { amount: self.lamports, owner: Hex(note.owner_root), salt: Hex(note.salt), record: record.into() });
