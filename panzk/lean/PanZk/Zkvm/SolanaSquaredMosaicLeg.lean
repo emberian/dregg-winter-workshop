@@ -15,6 +15,8 @@ Compile a call-free circuit with Surface's public layout:
   The emitted book checks `smallM` on both signed gains, requires `amount = 0` when `asset = 0`,
   and returns all 17 outputs `[0, lamports, amount, tx0..3, nonce, slot, account0..3, instance0..3]`
   checked by `Closing.boundProg` (lane 18).
+- Payment (`--mosaic-payment-leg`) uses the same ABI. Its proof also opens
+  the transaction salt to the exact state change and both custody gains.
 
 The four terms of the closing key are the complete `SSQMOSVK1` digest. The descriptor of this
 book binds the layout and the circuit independently.
@@ -103,7 +105,31 @@ def packOuts (post : DW) (outs : List Wire) (zero : Wire) : SemM Wire := do
 `tx[4] ++ [nonce, slot] ++ account[4] ++ instance[4] ++ [lamports, amount]`. -/
 def boundContextWords : Nat := 16
 
-private def entry (c : SlabCircuit) (states : Nat) (asset : Option UInt64) : SemM Wire := do
+/-- The signed transaction uses `tx_of(salt, [], [account, payer])`, or
+`[account]` alone. The payer signs its own leg, so the salt must bind
+the other leg. Read the two openings after the padded circuit witness.
+The account key in this preimage is what the payer named. The closing
+book independently checks the actual registered key and the transaction. -/
+private def checkPayment (n : Nat) (pub : Nat → Wire) (asset : UInt64) (post : DW) (zero : Wire) : SemM Unit := do
+  let pair := fun (i : Nat) => do
+    let p ← constW (BitVec.ofNat 64 (2 * ((n + 3) / 4) + i))
+    consReadW p.toConsPtr
+  let (k0, k1) ← pair 0
+  let (k2, k3) ← pair 1
+  let (p0, p1) ← pair 2
+  let (p2, p3) ← pair 3
+  let empty : DW := ⟨zero, zero, zero, zero⟩
+  let acct : DW := ⟨pub 6, pub 7, pub 8, pub 9⟩
+  let tx : DW := ⟨pub 0, pub 1, pub 2, pub 3⟩
+  let tag ← constW 0x3154524f50515353#64 -- SSQPORT1
+  let id ← constW (BitVec.ofNat 64 asset.toNat)
+  let salt ← chainM empty [⟨tag, zero, zero, zero⟩, acct, ⟨k0, k1, k2, k3⟩, dwAt 2, post,
+    ⟨pub 4, pub 14, id, pub 15⟩]
+  let alone ← chainM empty [← hashD salt empty, acct]
+  let both ← hashD alone ⟨p0, p1, p2, p3⟩
+  sameD tx (← muxD (← eqDM tx alone) alone both)
+
+private def entry (c : SlabCircuit) (states : Nat) (asset : Option UInt64) (payment : Bool) : SemM Wire := do
   let zero ← constW 0#64
   let vk := MosaicVk.circuitMosaicVk ⟨c, []⟩
   let piece := fun i => constW (MosaicVkRegistry.packWord64LE ((vk.drop i).take 8))
@@ -133,6 +159,7 @@ private def entry (c : SlabCircuit) (states : Nat) (asset : Option UInt64) : Sem
     smallM cash
     smallM amount
     if a == 0 then requireEqW amount zero
+    if payment then checkPayment c.numWords pub a post zero
     packOuts post
       [zero, cash, amount,
        pub 0, pub 1, pub 2, pub 3,
@@ -141,7 +168,7 @@ private def entry (c : SlabCircuit) (states : Nat) (asset : Option UInt64) : Sem
        pub 10, pub 11, pub 12, pub 13]
       zero
 
-def emit (source : String) (states : Nat) (dest : String) (asset : Option UInt64 := none) : IO Unit := do
+def emit (source : String) (states : Nat) (dest : String) (asset : Option UInt64 := none) (payment := false) : IO Unit := do
   let bytes ← IO.FS.readBinFile source
   let some c := decodeSlabCircuitSlbc bytes | throw (IO.userError "expected SLBC v1 or v2")
   unless encodeSlabCircuitSlbc c == bytes do throw (IO.userError "noncanonical circuit")
@@ -152,10 +179,10 @@ def emit (source : String) (states : Nat) (dest : String) (asset : Option UInt64
   unless c.shoutTables.isEmpty && c.allShoutReads.isEmpty && bounded c do
     throw (IO.userError "expected a bounded circuit without table lookups")
   let book : SemBook := {
-    name := if asset.isSome then "ssq_mosaic_port_leg_v1" else "ssq_mosaic_leg_v1"
+    name := if payment then "ssq_mosaic_payment_v1" else if asset.isSome then "ssq_mosaic_port_leg_v1" else "ssq_mosaic_leg_v1"
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
-    srcs := [SemM.regionC 0 "ssq_mosaic_leg" 1 8 (entry c states asset)] }
+    srcs := [SemM.regionC 0 "ssq_mosaic_leg" 1 8 (entry c states asset payment)] }
   let abi : StateAbi := if asset.isSome then ⟨4, 17⟩ else ⟨4, 3⟩
   IO.FS.writeBinFile dest (encodeStateBook book abi)
 

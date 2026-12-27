@@ -1970,7 +1970,7 @@ impl Common {
             "address": crate::programs::show(key), "vk_hex": hex::encode(&v.vk[..32]),
             "commitment_hex": hex::encode(&v.commitment[..32]), "nonce": v.nonce.to_string(),
             "port": v.port.iter().map(|(asset, n)| json!({"asset": asset.to_string(), "amount": n.to_string()})).collect::<Vec<_>>(),
-            "proofMode": ProofMode::L1Proof, "batch": seq.to_string(),
+            "proofMode": ProofMode::L1Proof, "proofScope": "ledger_snapshot", "batch": seq.to_string(),
             "transaction_hex": tx.filter(|k| ledger.is_done(k)).as_ref().map(crate::programs::show),
             "ledger_root_hex": hex::encode(&l1.state), "slot": ledger.slot.to_string()
         }))

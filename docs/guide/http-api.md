@@ -32,7 +32,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /state?leaves=<n>&spent=<n>&records=<n>` | yes | The same without so many of the first commitments, nullifiers and payments of the shielded account. The three lists only grow: a wallet that has read them asks for the rest |
 | `GET /pool/buckets?from=<epoch>&to=<epoch>` | yes | The shielded account's nullifiers, a list for each of these epochs, with the account's proof and its notes' state. `to` past the account's epoch means up to it. The request is of two epochs and says nothing of the asker's notes ([privacy](privacy.md#nullifiers-that-a-light-wallet-can-keep-up-with)) |
 | `GET /v1/oblivious/l1-snapshot` | yes | The vault on Solana for a wallet that does not ask Solana itself, the same for everybody: `vault_hex`, `settled`, the `records` of what the batches from `from` on pay, and `light_hex`, the certified header of the last settled batch, by which the vault is [checked](privacy.md#solana-asked-by-the-node) |
-| `GET /programs/<address>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
+| `GET /programs/<64 hex>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
 | `GET /evm` | yes | [Earlier EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
 | `GET /agents`, `/light/agent/<64 hex>` | yes | The agents without keys, and one with the proof of its account |
@@ -294,11 +294,20 @@ solana-squared program call --bundle ./switch --state-words 1 --words first.word
   --network net/network.toml --key-file author.key --account "$ADDRESS" --nonce 0 --out call.json
 ```
 
-Submit the two signed files in order at Apps → Deploy or call a program. Wait for deployment before calling. Omit `--out` to submit from the CLI. A file signs the exact request string, vault and route with Ed25519. The program must enforce its own authorization rules. A proof is visible to the batch maker. Compare the address and verifier key with a local compilation before funding an account. A MOSVK digest alone cannot tell you which program the verifier checks.
+Submit the two signed files in order at Apps → Deploy or call a program. Wait for deployment before calling. Omit `--out` to submit from the CLI. A file signs the exact request string, vault and route with Ed25519. The program must enforce its own authorization rules. A proof is visible to the batch maker. Compare the address and verifier key with a local compilation before funding an account. The author chooses the descriptor. A MOSVK digest alone cannot tell you which program the verifier checks. To derive the verifier locally and compare its key with the settled account, run
+
+```sh
+solana-squared program verify --network net/network.toml --account "$ADDRESS" \
+  --bundle ./switch --state-words 1 --words first.words
+```
+
+Use the same asset and EVM options as at deployment. Verification needs no signing key.
 
 For value movement pass `--asset ID` on both commands. Use 0 for native payments. The circuit must constrain both signed gains and check who can receive a payment. Between arguments and the two states, the public words are the four-word transaction, nonce, slot, four-word account, four-word ledger instance, lamport gain and token gain. Encode negative gains in two’s complement. The token gain must be zero with asset 0.
 
-On a call, `--program-key "$VK" --slot "$SLOT"` fills the first 14 of those 16 words. Reserve their positions in the file. The proof applies only to the specified ledger slot. Use `--pay-from "$PAYER,$PAYER_NONCE,$PAYER_COMMITMENT"` to sign the opposite leg and fee with the key file, keeping the payer commitment unchanged, or `--payer signed-leg.json` for an independently signed second leg. The salt commits to the program key, account, old and new states, nonce and gains. A different slot or changed account needs a fresh call.
+For these calls pass `--program-key "$VK" --slot "$SLOT"` to fill the first 14 of those 16 words. Reserve their positions in the file. The proof applies only to the specified ledger slot. Use `--pay-from "$PAYER,$PAYER_NONCE,$PAYER_COMMITMENT"` to sign the opposite leg and fee with the key file, keeping the payer commitment unchanged, or `--payer signed-leg.json` for an independently signed second leg. A different slot or changed account needs a fresh call.
+
+The CLI emits a payment book with `--mosaic-payment-leg`. Inside the proof it recomputes the salt from the program key, account, old and new states, nonce and both gains. It checks the transaction with no exits and the program first, alone or followed by the payer. A program in a child ledger can make the same proof with `Registration::payment_leg`. The generic `--mosaic-port-leg` emitter leaves transaction construction to the program author. The two descriptors have different account keys.
 
 `GET /programs/<address>?tx=<tx_hex>` reports the latest settled snapshot, including the account key, commitment, nonce, balances and zero-based batch number. A null transaction means the node has no such transaction at that root. The node can read any verification-key account this way. Compare the key, nonce, transaction and commitment before treating a call as settled.
 

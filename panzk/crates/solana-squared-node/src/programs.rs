@@ -240,9 +240,9 @@ pub(crate) mod tests {
             }
         }
         if words == 18 {
-            // A bound call is a payment of exactly 12 lamports and 8 tokens.
+            // This call pays 12 lamports in exchange for 8 tokens.
             b[16..20].copy_from_slice(&3u32.to_le_bytes());
-            for (wire, value) in [(14u32, 12u64), (15, 8)] {
+            for (wire, value) in [(14u32, (-12i64) as u64), (15, 8)] {
                 b.extend(0u64.to_le_bytes());
                 b.extend(1u32.to_le_bytes());
                 b.extend(wire.to_le_bytes());

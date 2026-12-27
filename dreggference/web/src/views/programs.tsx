@@ -130,6 +130,7 @@ export default function Programs(p: { chain: Chain }) {
           <p>Build the SLBC, SLRN and MOSVK files with the same stem. Run the CLI with the verifier emitter on your path.</p>
           <pre class="snippet">solana-squared program deploy --help{"\n"}solana-squared program call --help</pre>
           <p>Use <code>--out request.json</code> to review it here. Include <code>--asset</code> for custody changes and <code>--evm-terms</code> for an EVM circuit.</p>
+          <p>The author chooses the verifier. Before paying, run <code>solana-squared program verify</code> with your local bundle and the account address to compare keys.</p>
           <p>Anyone making the batch can read the transparent proof. Only submit public inputs.</p>
         </Panel>
       </div>

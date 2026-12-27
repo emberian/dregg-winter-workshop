@@ -89,15 +89,7 @@ impl Word {
     }
 }
 
-/// What a payer commits to in the salt of a program transaction. The
-/// ledger transaction digest otherwise names the accounts without their
-/// new commitments. The composite key already binds shape, terms and asset.
-pub fn program_salt(account: Root, vk: Root, before: Root, after: Root, nonce: u64, moves: Moves) -> Root {
-    panzk_zkvm::solana_squared::step::chain(&[
-        [u64::from_le_bytes(*b"SSQPORT1"), 0, 0, 0], account, vk, before, after,
-        [nonce, moves.lamports as u64, moves.asset, moves.amount as u64],
-    ])
-}
+pub use panzk_zkvm::solana_squared::step::span::recursive::mosaic::program_salt;
 
 /// Gains of a registered program and the one-time account signing the
 /// opposite leg. The signer commits to both accounts in this order.

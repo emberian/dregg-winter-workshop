@@ -18,7 +18,7 @@
 
 use crate::sem_vm::{SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::solana_squared::step::{
-    FUEL, LIMIT, Root, StepError, chain_from,
+    FUEL, LIMIT, Moves, Root, StepError, chain_from,
     closing::{ProvenKey, ProvenLeg},
     last_wire::{LastOpening, LastWireProof},
 };
@@ -28,6 +28,16 @@ use dsig_slab::{LoadedSlabCircuit, mosaic_vk::MosaicVkArtifact};
 /// Number of bound context and gain words immediately before `pre ++ post` in `--mosaic-port-leg`:
 /// `tx[4] ++ [nonce, slot] ++ account[4] ++ instance[4] ++ [lamports, amount]`.
 pub const BOUND_CONTEXT_WORDS: usize = 16;
+
+/// What a payer commits to in the salt of a program transaction. The
+/// ledger transaction digest otherwise names the accounts without their
+/// new commitments. The composite key already binds shape, terms and asset.
+pub fn program_salt(account: Root, vk: Root, before: Root, after: Root, nonce: u64, moves: Moves) -> Root {
+    crate::solana_squared::step::chain(&[
+        [u64::from_le_bytes(*b"SSQPORT1"), 0, 0, 0], account, vk, before, after,
+        [nonce, moves.lamports as u64, moves.asset, moves.amount as u64],
+    ])
+}
 
 /// Same length prefix and final padding as `SolanaSquared.MosaicLeg.commit`.
 pub fn commitment(state: &[u64]) -> Root {
@@ -125,6 +135,23 @@ impl Program {
     /// The emitted book rechecks the rows, key, bound place/gains (when enabled),
     /// and both state commitments.
     pub fn prove(&self, slrn: &[u8], public: &[u64], seed: [u8; 32]) -> Result<LastWireProof, StepError> {
+        if self.book.name() == "ssq_mosaic_payment_v1" {
+            return Err(StepError::Shape("payment book needs a transaction opening"));
+        }
+        self.prove_with(slrn, public, seed, None)
+    }
+
+    /// The payment book checks that the transaction opens to the two states,
+    /// signed amounts, nonce, key and optional counterparty. The extra digests
+    /// are advice. The public layout and the closing room are unchanged.
+    pub fn prove_payment(&self, slrn: &[u8], public: &[u64], seed: [u8; 32], vk: Root, peer: Option<Root>) -> Result<LastWireProof, StepError> {
+        if self.ports.is_none() || self.book.name() != "ssq_mosaic_payment_v1" {
+            return Err(StepError::Shape("expected --mosaic-payment-leg"));
+        }
+        self.prove_with(slrn, public, seed, Some([vk, peer.unwrap_or_default()]))
+    }
+
+    fn prove_with(&self, slrn: &[u8], public: &[u64], seed: [u8; 32], opening: Option<[Root; 2]>) -> Result<LastWireProof, StepError> {
         if public.len() != self.circuit.pub_io_words().len() {
             return Err(StepError::Shape("wrong public input count"));
         }
@@ -142,7 +169,10 @@ impl Program {
         self.circuit.check_witness(public, &witness).map_err(|_| StepError::Refused)?;
         let before = commitment(&public[mid - self.states..mid]);
         let after = commitment(&public[mid..]);
-        witness.resize(witness.len().next_multiple_of(4), 0);
+        witness.resize(self.circuit.num_words().next_multiple_of(4), 0);
+        if let Some(advice) = opening {
+            witness.extend_from_slice(advice.as_flattened());
+        }
         let exec = self.book.execute_with_args(0, 0, 0, &self.terms, FUEL, before, witness)?;
         if exec.statement.outcome != SemOutcome::Ok
             || exec.statement.settled_root != after
@@ -180,6 +210,13 @@ impl Registration {
     /// Whether this registration uses Closing lane 18 (`boundKey`, `StateAbi { nargs: 4, nouts: 17 }`).
     pub fn is_bound(&self) -> bool {
         self.program.ports.is_some()
+    }
+
+    /// A payment made in a child ledger has the same transaction binding
+    /// as a top-level payment. Use this for `--mosaic-payment-leg` books.
+    pub fn payment_leg(&self, peer: Option<Root>, slrn: &[u8], public: &[u64], seed: [u8; 32]) -> Result<ProvenLeg, StepError> {
+        let proof = self.program.prove_payment(slrn, public, seed, self.vk(), peer)?;
+        Ok(ProvenLeg { key: self.key.clone(), shape: self.descriptor.clone(), proof })
     }
 
     /// Refuse an unrelated account before proving. The closing book checks

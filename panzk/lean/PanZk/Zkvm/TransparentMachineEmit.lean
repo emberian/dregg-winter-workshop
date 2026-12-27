@@ -84,6 +84,11 @@ def main (args : List String) : IO Unit :=
     let some a := asset.toNat? | throw (IO.userError "expected an asset id")
     unless a < 2^64 do throw (IO.userError "asset id out of range")
     SolanaSquared.MosaicLeg.emit source n dest (some a.toUInt64)
+  | ["--mosaic-payment-leg", source, states, asset, dest] => do
+    let some n := states.toNat? | throw (IO.userError "expected a state word count")
+    let some a := asset.toNat? | throw (IO.userError "expected an asset id")
+    unless a < 2^64 do throw (IO.userError "asset id out of range")
+    SolanaSquared.MosaicLeg.emit source n dest (some a.toUInt64) true
   | ["--rvcfg-leg", keyPath, mosvkPath, states, dest] => do
     let some n := states.toNat? | throw (IO.userError "expected a state word count")
     SolanaSquared.RvCfgLeg.emit keyPath mosvkPath n dest

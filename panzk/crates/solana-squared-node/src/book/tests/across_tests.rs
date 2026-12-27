@@ -533,11 +533,11 @@ fn authored_program_moves_custody_under_the_vault_proof() {
     let env = |n: u8| Env::new(&m, None, &dir.path().join(n.to_string())).unwrap();
     let mut t = Two::new(env(1), env(2), DeskState::genesis(&env(3), &m).unwrap());
     let (program, create, call) = crate::program_cli::authored_call(dir.path(), t.member.inst, t.state.ledger.slot + 1, m.vault_address().unwrap(), payer, &owner);
-    let a = t.batch(&[(address_of(&payer), 30)], vec![create, call], &[]);
+    let a = t.batch(&[(address_of(&program), 30)], vec![create, call], &[]);
     assert_eq!(ok(&a), [true, true], "{:?}", a.results);
     assert_eq!(t.commitment(&program), wide(&commitment(&[3])));
     let holdings = |k| a.after.ledger.get(&k).unwrap().holds();
-    assert_eq!((net(&holdings(program), NATIVE), net(&holdings(program), 17)), (12, 8));
-    assert_eq!((net(&holdings(payer), NATIVE), net(&holdings(payer), 17)), (18, 3));
+    assert_eq!((net(&holdings(program), NATIVE), net(&holdings(program), 17)), (18, 8));
+    assert_eq!((net(&holdings(payer), NATIVE), net(&holdings(payer), 17)), (12, 3));
     settle_program(dir, generated.keys_dir, m, &t, &a);
 }

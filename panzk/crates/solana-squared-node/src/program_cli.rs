@@ -15,10 +15,19 @@ use crate::{book::why, bounty::{At, Desk}, config::{NetworkManifest, load_secret
 
 #[derive(Debug, Subcommand)]
 pub enum Operation {
+    /// Derive the verifier key locally and compare with the settled account.
+    Verify {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long)]
+        account: String,
+    },
     /// Register the locally derived descriptor and initialize the account.
     Deploy {
         #[command(flatten)]
         input: Input,
+        #[command(flatten)]
+        author: Author,
         #[arg(long, default_value_t = 0)]
         number: u64,
     },
@@ -26,6 +35,8 @@ pub enum Operation {
     Call {
         #[command(flatten)]
         input: Input,
+        #[command(flatten)]
+        author: Author,
         #[arg(long)]
         account: String,
         #[arg(long)]
@@ -66,11 +77,15 @@ pub struct Input {
     /// Binary canonical Terms of a registered nine-word EVM state.
     #[arg(long, requires = "asset")]
     evm_terms: Option<PathBuf>,
+    #[arg(long, default_value = "panzk-verifier-emit")]
+    emitter: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct Author {
     /// Local Ed25519 request signer. Account authority stays with the book.
     #[arg(long)]
     key_file: PathBuf,
-    #[arg(long, default_value = "panzk-verifier-emit")]
-    emitter: PathBuf,
     /// Save the signed JSON for the web panel instead of sending it.
     #[arg(long)]
     out: Option<PathBuf>,
@@ -151,13 +166,23 @@ impl Input {
         if n == 0 || n > words.len().saturating_sub(if self.asset.is_some() { 16 } else { 0 }) / 2 {
             return Err("expected arguments, optional context and gains, then pre and post states".into());
         }
+        // Before registration we have no descriptor name. Record this
+        // shape with a sample transaction, then use the actual registered
+        // key and peer when proving a call. Neither changes the shape.
+        let sample = self.asset.map(|_| {
+            let start = words.len() - 2 * n - 16;
+            let c = &words[start..start + 14];
+            Context { vk: [0; 4], nonce: c[4], slot: c[5], account: c[6..10].try_into().unwrap(),
+                inst: c[10..14].try_into().unwrap(), payer: None }
+        });
+        let context = context.or(sample.as_ref());
         if let Some(ctx) = context {
             ctx.fill(&mut words, n, self.asset.ok_or("context requires a port book")?)?;
         }
         let source = dir.path().join("call.slbc");
         fs::write(&source, &slbc).map_err(why)?;
         let mut c = Command::new(&self.emitter);
-        c.arg(if self.asset.is_some() { "--mosaic-port-leg" } else { "--mosaic-leg" }).arg(&source).arg(n.to_string());
+        c.arg(if self.asset.is_some() { "--mosaic-payment-leg" } else { "--mosaic-leg" }).arg(&source).arg(n.to_string());
         if let Some(a) = self.asset { c.arg(a.to_string()); }
         self.emit(c.arg(&book))?;
         // One book per CLI process. LastWireProof borrows it for its lifetime.
@@ -166,7 +191,11 @@ impl Input {
             None => Program::new(&slbc, &mosvk, n, vm),
             Some(a) => Program::with_ports(&slbc, &mosvk, n, a, vm),
         }.map_err(why)?;
-        let proof = program.prove(&slrn, &words, crate::cli::fresh_secret()?).map_err(why)?;
+        let seed = crate::cli::fresh_secret()?;
+        let proof = match context {
+            None => program.prove(&slrn, &words, seed),
+            Some(ctx) => program.prove_payment(&slrn, &words, seed, ctx.vk, ctx.payer),
+        }.map_err(why)?;
         for (name, text) in proof.files().map_err(why)? {
             fs::write(dir.path().join(name), text).map_err(why)?;
         }
@@ -187,15 +216,15 @@ impl Input {
         Ok((d, leg, words))
     }
 
-    fn submit(&self, vault: [u8; 32], path: &str, payload: &impl serde::Serialize) -> Result<(), String> {
-        let by = SigningKey::from_bytes(&load_secret_32(&self.key_file)?);
+    fn submit(&self, author: &Author, vault: [u8; 32], path: &str, payload: &impl serde::Serialize) -> Result<(), String> {
+        let by = SigningKey::from_bytes(&load_secret_32(&author.key_file)?);
         let signed = Signed::new(vault, path, serde_json::to_string(payload).map_err(why)?, &by);
         signed.action(vault, path)?;
         let body = serde_json::to_value(&signed).map_err(why)?;
         if serde_json::to_vec(&body).map_err(why)?.len() > crate::net::MAX_BODY {
             return Err("signed request exceeds the node's body limit".into());
         }
-        if let Some(out) = &self.out {
+        if let Some(out) = &author.out {
             use std::io::Write;
             fs::File::create_new(out).map_err(why)?.write_all(body.to_string().as_bytes()).map_err(why)?;
             println!("Signed {path} for submission from {}", out.display());
@@ -208,22 +237,32 @@ impl Input {
 
 impl Operation {
     pub fn run(self) -> Result<(), String> {
-        let input = match &self { Self::Deploy { input, .. } | Self::Call { input, .. } => input };
+        let input = match &self { Self::Verify { input, .. } | Self::Deploy { input, .. } | Self::Call { input, .. } => input };
         let m = NetworkManifest::load(&input.at.network)?;
         if !m.execution.takes_roots() || m.execution.tree()?.is_none() {
             return Err("programs require an L1 proof network with recursive roots".into());
         }
         let vault = m.vault_address()?;
         match &self {
-            Self::Deploy { number, .. } => {
+            Self::Verify { account, .. } => {
+                let address = show(&root("account", account)?);
+                let (d, _, _) = input.compile(None)?;
+                let response = Desk::new(&input.at)?.ask(&format!("/programs/{address}"), None)?;
+                if response["address"] != address || response["proofMode"] != "l1_proof" || response["vk_hex"] != d.vk_hex {
+                    return Err("no settled account under the locally compiled key".into());
+                }
+                println!("Program key {} matches account {} at settled batch {}", d.vk_hex, address, crate::bounty::num(&response, "batch")?);
+                Ok(())
+            }
+            Self::Deploy { number, author, .. } => {
                 let (mut d, leg, _) = input.compile(None)?;
                 let vk = root("registered key", &d.vk_hex)?;
                 d.number = *number;
                 d.account_hex = show(&home_of(&vk, None, &leg.proof.statement.pre_root, *number));
                 println!("Account {}\nKey {}\nInitial commitment {}", d.account_hex, d.vk_hex, d.commitment_hex);
-                input.submit(vault, if d.evm.is_some() { "/evm/create" } else { "/programs/deploy" }, &d)
+                input.submit(author, vault, if d.evm.is_some() { "/evm/create" } else { "/programs/deploy" }, &d)
             }
-            Self::Call { account, nonce, payer, pay_from, program_key, slot, fee, .. } => {
+            Self::Call { account, nonce, payer, pay_from, program_key, slot, fee, author, .. } => {
                 let key = root("account", account)?;
                 let mut payer: Option<AcrossLeg> = payer.as_ref().map(|p| serde_json::from_slice(&read(p)?).map_err(why)).transpose()?;
                 let payment = pay_from.as_deref().map(Payment::parse).transpose()?;
@@ -232,7 +271,7 @@ impl Operation {
                         account: key, vk: root("registered key", vk)?, nonce: *nonce, slot: *slot, inst: m.step_chain()?.instance(),
                         payer: payer.as_ref().map(|p| p.account).or_else(|| payment.as_ref().map(|p| p.account)),
                     }),
-                    (None, None) if payment.is_none() => None,
+                    (None, None) if payment.is_none() && input.asset.is_none() => None,
                     _ => return Err("provide both --program-key and --slot for a port payment".into()),
                 };
                 let (d, leg, words) = input.compile(context.as_ref())?;
@@ -245,11 +284,11 @@ impl Operation {
                 let moves = Moves { lamports: o[1] as i64, asset: d.asset, amount: o[2] as i64 };
                 let salt = crate::below::program_salt(key, vk, statement.pre_root, statement.settled_root, *nonce, moves);
                 if let (Some(pay), Some(ctx)) = (payment, context.as_ref()) {
-                    payer = Some(pay.sign(ctx, salt, moves, *fee, SigningKey::from_bytes(&load_secret_32(&input.key_file)?))?);
+                    payer = Some(pay.sign(ctx, salt, moves, *fee, SigningKey::from_bytes(&load_secret_32(&author.key_file)?))?);
                 }
                 let tx = tx_of(&salt, &[], std::iter::once(key).chain(payer.iter().map(|p| p.account)));
                 if d.ports {
-                    if o.len() != 17 || o[3..7] != tx || o[7] != *nonce || o[9..13] != key || o[13..17] != m.step_chain()?.instance() {
+                    if o.len() != 17 || o[3..7] != tx || o[7] != *nonce || Some(o[8]) != *slot || o[9..13] != key || o[13..17] != m.step_chain()?.instance() {
                         return Err(format!("port proof names another transaction, nonce, account or network. Expected tx {}", show(&tx)));
                     }
                 }
@@ -269,7 +308,7 @@ impl Operation {
                     asset: d.asset, lamports: moves.lamports, amount: moves.amount, fee: *fee, payer, evm, previous_root_hex,
                 };
                 println!("Account {}\nProposed commitment {}", account, call.commitment_hex);
-                input.submit(vault, if call.evm.is_some() { "/evm/step" } else { "/programs/call" }, &call)
+                input.submit(author, vault, if call.evm.is_some() { "/evm/step" } else { "/programs/call" }, &call)
             }
         }
     }
@@ -294,11 +333,11 @@ pub(crate) fn authored_call(dir: &std::path::Path, inst: Root, slot: u64, vault:
         fs::write(bundle.with_extension(name), b).unwrap();
     }
     let words = dir.join("switch.words");
-    fs::write(&words, format!("{}12 8 2 3", "0 ".repeat(14))).unwrap();
+    fs::write(&words, format!("{}{} 8 2 3", "0 ".repeat(14), (-12i64) as u64)).unwrap();
     let emitter = std::env::var_os("SSQ_PROGRAM_EMITTER").map(PathBuf::from).unwrap_or_else(||
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lean/.lake/build/bin/panzk-verifier-emit"));
     let input = Input { at: At { network: dir.join("network.toml"), node: None }, bundle, words, state_words: 1,
-        asset: Some(17), evm_terms: None, key_file: dir.join("author"), emitter, out: None };
+        asset: Some(17), evm_terms: None, emitter };
     let (mut d, _, _) = input.compile(None).unwrap();
     let vk = root("key", &d.vk_hex).unwrap();
     let account = home_of(&vk, None, &commitment(&[2]), 0);
@@ -313,10 +352,23 @@ pub(crate) fn authored_call(dir: &std::path::Path, inst: Root, slot: u64, vault:
     d.mosvk_hex.push_str("00");
     assert!(sign("/programs/deploy", serde_json::to_string(&d).unwrap()).is_err());
     let ctx = Context { inst, account, vk, slot, nonce: 0, payer: Some(payer) };
-    let (_, leg, _) = input.compile(Some(&ctx)).unwrap();
+    let (_, leg, public) = input.compile(Some(&ctx)).unwrap();
+    let book = leg.proof.program;
+    let program = Program::with_ports(&read(&input.bundle.with_extension("slbc")).unwrap(),
+        &read(&input.bundle.with_extension("mosvk")).unwrap(), 1, 17, book).unwrap();
+    let order = read(&input.bundle.with_extension("slrn")).unwrap();
+    assert!(program.prove_payment(&order, &public, [9; 32], vk, Some([96; 4])).is_err());
+    assert!(program.prove_payment(&order, &public, [9; 32], [0; 4], Some(payer)).is_err());
+    // A second pair of states satisfies exactly the same SLBC, with the
+    // same payment. Its witness must fail under the first transaction.
+    let mut stale = public.clone();
+    stale[16..].copy_from_slice(&[4, 5]);
+    let w = circuit.run(&order, &stale[..17]).unwrap();
+    circuit.check_witness(&stale, &w).unwrap();
+    assert!(program.prove_payment(&order, &stale, [10; 32], vk, Some(payer)).is_err());
     assert_eq!(leg.key.bound_vk(), vk);
     let (before, post) = (commitment(&[2]), commitment(&[3]));
-    let gains = Moves { lamports: 12, amount: 8, asset: 17 };
+    let gains = Moves { lamports: -12, amount: 8, asset: 17 };
     let salt = crate::below::program_salt(account, vk, before, post, 0, gains);
     let tx = tx_of(&salt, &[], [account, payer].into_iter());
     let bytes = leg.node_bytes().unwrap();
@@ -335,13 +387,13 @@ pub(crate) fn authored_call(dir: &std::path::Path, inst: Root, slot: u64, vault:
     another[2] ^= 1;
     assert!(block.check_node(&another, &claim).is_err());
     let plain = [1, 0, 0, 0];
-    let pay = Claim::Leg { tx, key: payer, commitment: plain, moves: Moves { lamports: -12, asset: 17, amount: -8 },
+    let pay = Claim::Leg { tx, key: payer, commitment: plain, moves: Moves { lamports: 12, asset: 17, amount: -8 },
         before: plain, vk: owner.vk(), nonce: 0, slot };
     let shown = AcrossProof::OneTime(hex::encode(owner.sign(0, &pay.digest(&inst).unwrap()).unwrap().to_bytes()));
-    let other = AcrossLeg { account: payer, commitment: plain, lamports: -12, asset: 17, amount: -8, shown };
+    let other = AcrossLeg { account: payer, commitment: plain, lamports: 12, asset: 17, amount: -8, shown };
     let call = Call {
         account_hex: show(&account), vk_hex: show(&vk), before_hex: show(&before), commitment_hex: show(&post),
-        nonce: 0, fee: 0, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(bytes), asset: 17, lamports: 12, amount: 8,
+        nonce: 0, fee: 0, salt_hex: show(&salt), tx_hex: show(&tx), proof_hex: hex::encode(bytes), asset: 17, lamports: -12, amount: 8,
         payer: Some(other), evm: None, previous_root_hex: None,
     };
     let action = sign("/programs/call", serde_json::to_string(&call).unwrap()).unwrap();
@@ -359,8 +411,8 @@ fn signed_bundle_yields_a_verified_bound_program_call() {
     assert_eq!(legs.len(), 2);
     assert_eq!(legs[0].account, account);
     assert_eq!(legs[0].commitment, commitment(&[3]));
-    assert_eq!((legs[0].lamports, legs[0].asset, legs[0].amount), (12, 17, 8));
-    assert_eq!((legs[1].lamports, legs[1].asset, legs[1].amount), (-12, 17, -8));
+    assert_eq!((legs[0].lamports, legs[0].asset, legs[0].amount), (-12, 17, 8));
+    assert_eq!((legs[1].lamports, legs[1].asset, legs[1].amount), (12, 17, -8));
 }
 
 /// A deliberately narrow EVM program. Its one permitted transition is
@@ -423,7 +475,7 @@ fn weth9_registered_transition_checks_the_port_and_both_roots() {
     }
     let input = Input {
         at: At { network: dir.path().join("network.toml"), node: None }, words, state_words: 9, asset: Some(0),
-        evm_terms: Some(bundle.with_extension("terms")), bundle, key_file: dir.path().join("key"), out: None,
+        evm_terms: Some(bundle.with_extension("terms")), bundle,
         emitter: std::env::var_os("SSQ_PROGRAM_EMITTER").map(PathBuf::from).unwrap_or_else(||
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lean/.lake/build/bin/panzk-verifier-emit")),
     };
