@@ -123,10 +123,33 @@ by the record written by one `OP_ENQUEUE`. This covers lamports and tokens. It a
 the starting layout, a valid vault, `AccountScan.Calls`, `Hashes` and byte and word hash agreement for inbox links.
 
 [`settled_prefix`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L63)
-derives the prefix length, chain and `consumed_to` premises of `settled_ledger`. The vault's new cursor equals
-the starting cursor plus the prefix length without wrap. This takes `SettleOnce`, `AccountScan.Calls`,
-`MultiEvidence`, `ReceiptAt` and a journal starting at the old cursor. For a partial prefix the last consumed
-record must still match the journal (`BoundaryRecord`).
+derives the prefix length bound, chain and `consumed_to` premises of `settled_ledger`. The vault's new cursor equals
+the old cursor plus the prefix length without wrap. This takes `SettleOnce`, `AccountScan.Calls`, `MultiEvidence`,
+`ReceiptAt` and a journal starting at the old cursor. For a nonempty prefix short of the tip it also takes
+[`BoundaryRecord`](../../solana-lift/lean/SolanaLift/Vault/CleanEnqueueChain.lean#L68), which ties the last consumed record's link to the journal.
+
+### Recovering the prefix from account history
+
+[`Archive.archived_prefix`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchivePrefix.lean#L63)
+proves the same result for the records returned by this vault's enqueues. It still takes `SettleOnce`,
+`MultiEvidence` and `ReceiptAt`. A `CleanAssumes` history supplies the call contract and the runs between
+a [checkpoint](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveHistory.lean#L380) and settlement.
+At the checkpoint, after an earlier run, the program must own a 416-byte vault tagged `SSQVAULT`.
+Its balance must exceed its reserve and its cursor must equal its inbox tip.
+
+Starting with the link in that vault, [`Archive.journal_at`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveHistory.lean#L394)
+reconstructs the numbered records and saved links in enqueue order. [`Archive.vault_step`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchive.lean#L160)
+extends the journal only on enqueues to this vault. If earlier settlements advanced the cursor, the proof
+skips the records already consumed and carries their last link forward.
+
+Only a partial cut (`old cursor < consumed_to < tip`) needs evidence about settlement account 5.
+[`Selection`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveRecord.lean#L197) requires its key to match
+account 2 of an enqueue to this vault since the checkpoint. At creation the [record](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveRecord.lean#L126)
+must belong to the program, carry the tag `SSQINBOX`, have at least 200 data bytes and hold a positive lamport balance.
+Between that enqueue and settlement, the key must avoid the [excluded positions](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveRecord.lean#L25)
+for each instruction. [`Archive.record_at`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveRecord.lean#L143) then gives record continuity.
+[`Archive.boundary_at`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveRecord.lean#L256)
+uses the sequence check to locate the last consumed record and derives `BoundaryRecord`.
 
 ### From a settlement to a claim
 
@@ -145,10 +168,27 @@ payments and ledger laws, alongside [`PaidAt`](../../solana-lift/lean/SolanaLift
 The claim matches the kernel actions' exit at the given index or there is a leaf or node collision on that path.
 [`settled_claim_at_run`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalClaimHistory.lean) uses the call and hash contracts
 of a recorded runtime. Its inputs still identify the claim walk and dispatch and link its outbox to the settlement.
-[`settled_claim_logged`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalClaimLogged.lean)
-starts from the observed claim opcode in a logged run and returns the walk, dispatch and `Turn` for that run.
-It requires outbox continuity for the matching transition. Under the one-batch extraction conditions above it
-replaces the `Groundless` alternative with the two counted cases and retains the exact 32-word frame.
+
+[`settled_claim_logged`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalClaimLogged.lean#L36)
+starts from the [observed claim opcode](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalHashInputs.lean#L109)
+in a logged run and returns the walk, dispatch and `Turn` for that run. It still takes the settlement, verifier,
+custody room and ledger inputs above. [`Archive.archived`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchivePrefix.lean#L42)
+supplies its journal and boundary premises when the old cursor matches the ledger index and the checkpoint
+and selection conditions hold. Under the one-batch extraction conditions, `settled_claim_logged` replaces
+the `Groundless` alternative with the two counted cases and retains the exact 32-word frame.
+
+The other link required by `settled_claim_logged` is [`SameOutbox`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalSettledClaims.lean#L94)
+for every matching claim transition. [`Archive.linked_outbox`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveClaim.lean#L98)
+proves this from a settlement (`SettleInput` and `SettleOnce`) and a later
+`OP_CLAIM_EXIT` in one `CleanAssumes` history. Claim account 0 must name the vault and claim account 1
+must have the key of settlement account 3. Two conditions apply to that outbox.
+
+* [`Fresh`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveClaim.lean#L24) requires the outbox key to differ from the payer's (account 0). Account 3 starts with zero data length. Settlement must leave it owned by the program with 344 data bytes and a positive lamport balance.
+* [`Outbox.Survives`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveOutbox.lean#L248) requires each **intervening** claim on that outbox to leave it with a positive lamport balance. The claim being proved may close it.
+
+The proof recovers the outbox tag, exit root and exit count from the [settlement writes](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveWrites.lean#L92).
+The [first 80 data bytes](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveOutbox.lean#L251) persist up to the claim.
+The claimed count and bitmap can change.
 
 For a direct exit without a call or settler sentinel, [`claim_native`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCreditNative.lean)
 proves the native credit, including a possible return of rent when the recipient also opened the account.
@@ -188,7 +228,7 @@ reserve and rent covered (`clean_vault_sol_reserve_accounting_sound`), and only 
 ## Open
 
 * **History and verifier.** The history assumes careful invocations (`Fair.careful`), including distinct keys for distinct key pointers and no writable executable accounts. [`History.custody_today`](../../solana-lift/lean/SolanaLift/Ran/CustodyAdmission.lean) derives those conditions for a transaction with the specified replay checks, decoded sysvar, course log and layout exclusions. The general `MultiEvidence` interface assumes opening agreement (`View.agrees`) and defined inputs (`MultiExecution.known`). The recorded-call route replaces the former with explicit failure cases. The remaining requirements are tracked in the [assumptions register](what-solana-squared-assumes.md#owed).
-* **Account history.** [`Archive.vault_step`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchive.lean) preserves a journal through a handler or extends it at enqueue. [`Archive.journal_at`](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalArchiveHistory.lean) reconstructs the journal from the intervening runs after a funded checkpoint with no pending entries. A partial cut still needs the relevant record. The [record and outbox lemmas](../../solana-lift/lean/SolanaLift/SolanaSquared/MainnetEvalCustodyLayouts.lean#L55) still need evidence that the relevant account data persisted between runs. Agreement with the ledger's queue is a separate premise.
+* **Account history.** Applying these results to a deployment still requires a matching history and the checkpoint, key, header and funding observations above. The starting ledger's inbox index must equal the vault's old cursor. Each consumed record must map to the deposit at the corresponding queue index. The account history alone does not establish either ledger premise.
 * **Exits.** The classic token result needs callee evidence. It does not establish credits for every token program or every escape. [`escape_item.so`](../../solana-lift/lean/SolanaLift/Shown/EscapeItemBase.lean#L156) can write the separate receipt for `OP_ESCAPE_FROZEN`.
 * **Forced inclusion.** With a zero committee root the [vault code](../../solana-lift/lean/SolanaLift/Vault/Clean.lean#L559) requires an expired force window and strict cursor progress. A forced call enters the book as value. Replaying the deposit does not execute the call's payload.
 * **Other vault.** `solana_squared_holds` concerns the full instruction set. Its conclusions do not transfer to `vault_node.so`.
