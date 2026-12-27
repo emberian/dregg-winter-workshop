@@ -13,6 +13,7 @@ import { NamingClient } from "./lib/naming_client";
 import type { Person } from "./lib/naming_book";
 import { forgetContacts } from "./lib/naming_storage";
 import type { Held, Pieces, Proved, Secret } from "../wallet-ext/src/pieces";
+import { type Kept, Ports } from "../wallet-ext/src/port";
 import { Node } from "../wallet-ext/src/node";
 import { type Support, support } from "../wallet-ext/src/passkey";
 import { type SolanaSquaredWallet, approved } from "../wallet-ext/src/provider";
@@ -145,6 +146,9 @@ export function createSession(chain: Chain) {
     if (ids.size && !cap) return [...ids];
     return cap;
   }
+  /** The wallets of three devices that the wallet here is a device of, or keeps the terms of (`port.ts`). */
+  const [wallets, setWallets] = createSignal<readonly Kept[]>([]);
+  let ports: Ports | undefined;
   let wallet: SolanaSquaredWallet | undefined, ledger: Ledger | undefined, touched = Date.now(), reading: Promise<void> | undefined, seen = "";
   /** The batch at which this page load first read the account. */
   const [since, setSince] = createSignal<number>();
@@ -171,11 +175,11 @@ export function createSession(chain: Chain) {
     clearTimeout(retry); clearTimeout(looks); clearTimeout(waitTimer);
     retry = looks = waitTimer = undefined;
     names?.close(); names = undefined;
-    reading = ledger = listsOf = undefined;
+    reading = ledger = listsOf = ports = undefined;
     seen = ""; paying = false; payable.clear();
     batch(() => {
       setRegistering(undefined); setMe(undefined); setView(undefined); setSince(undefined); setShowing(false); setTrouble(undefined);
-      setElsewhere(undefined); setHanded(undefined); setWaits(false); setPasskeyed(false); setOpening(false);
+      setElsewhere(undefined); setHanded(undefined); setWaits(false); setPasskeyed(false); setOpening(false); setWallets([]);
     });
   }
   // follow() clears the network before the next pin, even for another URL of the same vault.
@@ -205,7 +209,12 @@ export function createSession(chain: Chain) {
     names?.close();
     names = core ? new NamingClient(network, { keeper: local, still, address: of.address,
       prefix: placeOf(network.vault, of.address) + (local ? "" : "beside/") }) : undefined;
-    ledger = core && names ? new Ledger(party(w, core, network, of, showing, local, setHanded, lists(network.vault), still), names) : undefined;
+    const who = core ? party(w, core, network, of, showing, local, setHanded, lists(network.vault), still) : undefined;
+    ledger = who && names ? new Ledger(who, names) : undefined;
+    const trees = w.features["solanasquared:oneTime"];
+    const devices = ports = who ? new Ports({ core: who.core, lists: who.lists, network: who.network, pins: who.pins, approve: who.approve,
+      portDevice: async () => hex(await trees.device(account)), portDevices: () => trees.devices(account) }) : undefined;
+    void devices?.kept().then(l => { if (still() && devices === ports) setWallets(l); }, () => {});
     batch(() => { setElsewhere(other); setMe(of); });
     // Whoever is here on a network with private notes may soon wait for a proof about one.
     if (keeper && network.notes) ahead(keeper.warmSpend);
@@ -478,6 +487,10 @@ export function createSession(chain: Chain) {
       return () => { linkWatchers.delete(read); };
     },
     moved, act, actEntry, ledger: mine,
+    /** The wallets of three devices that this browser keeps, and the way to work them. What is kept is read again after each act. */
+    wallets,
+    devices: (): Ports => { if (!ports) throw new Error(elsewhere() ? "The wallet is pinned to another network." : "Connect the wallet first."); return ports; },
+    keptWallets: async (): Promise<void> => { const p = ports; if (p) { const l = await p.kept(); if (p === ports) setWallets(l); } },
     /** Whether an exit that Solana can pay has waited longer than the network takes to pay it out. */
     overdue: (id: string) => { view(); return Date.now() - (payable.get(id) ?? Infinity) > 10_000; },
     /** Whether the account's address may be given out, and about how many seconds are left if not. */

@@ -139,6 +139,12 @@ function State(p: { chain: Chain; of: Thing }) {
     }
     case "directory": return <Readings of={[...(t.names ? [["Names taken", count(t.names.names)], ["Sealed payment links", count(BigInt(t.names.letters))]] as Fact[] : []),
       ...(t.studio ? [["Pieces minted", t.studio.room === undefined ? count(t.studio.pieces) : `${count(t.studio.pieces)} of ${count(t.studio.room)}`]] as Fact[] : [])]} />;
+    case "devices": {
+      const p = t.of.terms;
+      return <Readings of={[["Pays on Solana", <Copy text={base58(p.payee)} what="the address that the wallet pays" />],
+        ["One device", `${sol(p.perTx)} at once, ${sol(p.hot)} in ${some(Number(p.window), "batch", "batches")}`], ["Two devices", `${sol(p.standard)} in ${some(Number(p.window), "batch", "batches")}`],
+        ["One or two, ever", sol(p.drawdown)], ["All three", "Any amount"], ["A freeze lasts", some(Number(p.freezeFor), "batch", "batches")]]} />;
+    }
     case "treasury": return <Readings of={[
       ["Owner and signer", <Who of={t.of.owner} />], ["Signatures required", "1 of 1 (Ed25519)"],
       ["Minimum policy", <Copy text={t.of.floor} what="floor digest" />], ["Admitted circuit", <Copy text={t.of.circuit} what="circuit digest" />],
@@ -153,7 +159,7 @@ export function What(p: { chain: Chain; of: Thing }) {
   // Before a private swap come its form and not a page of counters. The line that stays has the three that matter.
   return <details class="chapter state-detail" open={p.of.kind !== "notes"}>
     <summary><span>{standing(p.of)}</span> <span>Account state</span></summary>
-    <p class="note">{KINDS[p.of.kind].is} The node reports these readings.</p>
+    <p class="note">{KINDS[p.of.kind].is} {p.of.kind === "devices" ? "The wallet in this browser keeps these terms. The account’s address is made of them, so the node has no say in them." : "The node reports these readings."}</p>
     <Show when={p.of} keyed>{t => <State chain={p.chain} of={t} />}</Show>
   </details>;
 }

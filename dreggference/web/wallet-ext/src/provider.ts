@@ -104,6 +104,10 @@ export type OneTimeFeature = { readonly [OneTime]: {
   readonly made: (account: WalletAccount) => Promise<void>;
   /** Sign an update of it: lamports to L1, into a link, or out of one. The wallet keeps count of its keys. */
   readonly sign: (input: { account: WalletAccount; update: Record<string, unknown> }) => Promise<SignedUpdate>;
+  /** A new tree of one-time keys, with which the wallet is a device of one wallet of three devices (`port.ts`): its key. */
+  readonly device: (account: WalletAccount) => Promise<Uint8Array>;
+  /** The keys of those trees in the pinned network, each with the last count that it signed for. */
+  readonly devices: (account: WalletAccount) => Promise<{ device: string; signed: string | null }[]>;
 } };
 export type NamesFeature = { readonly [Naming]: {
   readonly version: "1.0.0";
@@ -208,6 +212,8 @@ export function createWallet(transport: Transport): SolanaSquaredWallet {
         key: async account => { own(account); return unhex(await transport.request({ method: "oneTimeKey" }) as string); },
         holds: async (account, key, nonce) => { own(account); return await transport.request({ method: "holdsKey", key: hex(key), nonce }) === true; },
         made: async account => { own(account); await transport.request({ method: "madeOneTime" }); },
+        device: async account => { own(account); return unhex(await transport.request({ method: "portDevice" }) as string); },
+        devices: async account => { own(account); return await transport.request({ method: "portDevices" }) as { device: string; signed: string | null }[]; },
         sign: async ({ account, update }) => {
           const r = await transport.request({ method: "sign", account: own(account).address, request: { update } }) as { auth: string[]; from: string; to: string | null; until: string; tx: string; paid?: Record<string, unknown> | null; change?: Record<string, unknown> | null };
           return { auth: r.auth.map(unhex), from: r.from, to: r.to, until: r.until, tx: r.tx, paid: r.paid ?? null, change: r.change ?? null };

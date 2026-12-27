@@ -47,6 +47,7 @@ export function ObjectPage(p: { chain: Chain; session: Session; address: string;
     const r = a()?.rule, legs = (at.value()?.history ?? []).flatMap(h => h.step.items).filter(i => i.is === "leg").filter(i => i.account === key());
     if (a()?.shown.held) return "Its program, as on Solana";
     if (!r) return "Whoever holds the key of this address on Solana";
+    if (item()?.kind === "devices") return "Its devices: one, two or all three sign a turn with one-time keys, and a proof of the wallet’s program shows that the turn keeps the terms";
     if (item()?.kind === "treasury") return "The owner signs each payment under the admitted circuit. Replacing it requires the owner’s consent and the same minimum policy";
     if (r.floor) return "A key that can only be replaced by one that a proof shows to keep the account's minimum rule";
     return legs[0] ? legs[0].signed ? "A tree of one-time signing keys" : "A key whose signatures the network's members check" : "No signature appears in the available history";
@@ -158,6 +159,8 @@ const RESULTS: Partial<Record<Thing["kind"] | "account", Result>> = {
     "genealogy_chain_sound", "ZkLean/AgileVerifierChain", "replaceable-verifiers"],
   agent: ["Once the input letters are fixed, an agent whose mind gives one answer per prompt has only one episode outcome.",
     "episode_output_unique", "Zkvm/SovereignAgent", "http-api/agents"],
+  devices: ["An accepted run of the wallet’s program has the signatures of as many different devices as its turn takes, on one message of the terms, both states, the count, the slot and the transaction. It keeps the caps of one and of two devices, and what leaves is the amount less the fee. This holds under the book’s hash assumption.",
+    "walletAuthorityBook_semantics", "Zkvm/WalletAuthorityBookSound", "http-api/a-wallet-of-three-devices"],
   child: ["A child ledger moves its parent account through its own batches, by the amounts each batch takes in and pays out, under the book’s soundness assumptions.",
     "a_ledgers_leg_is_its_own", "Zkvm/SolanaSquaredClosingVenue", "ledgers"],
 };
@@ -177,6 +180,7 @@ const REQUESTS: Record<Thing["kind"], Request> = {
   hall: ["/market", "For a public order use act = basket with signer_pubkey_hex, batch, limit, lots, sell, basket, salt_hex, fee and signatures. Slot sealing uses POST /submit with kind = submit_blind_order, lane_hex and order_wire_hex.", "trading/the-acts", "basket"],
   claims: ["/market", "Use act = claims. For a bid, of contains do = bid, market, batch, limit, lots, basket, salt_hex, owner_hex, payer and fee. An account payer wraps signer_pubkey_hex and signature_hex under account.", "markets/from-a-program", "claim-bid"],
   directory: ["/submit", "For registration submit kind = name with tx_hex. For a mint or transfer use kind = piece with given_hex.", "http-api/actions", "registration"],
+  devices: ["/custody/port", "Send a turn with its proof: account_hex, commitment_hex, nonce, debit, fee, payee_hex, salt_hex and proof_hex. POST /custody/port/prove makes the proof of a turn that enough devices signed, and whoever is asked for it reads the wallet’s terms and state.", "http-api/a-wallet-of-three-devices", "turn"],
   treasury: ["/submit", "Send treasury_pay with payouts, vault_proof_wire_hex and wires to a direct node. An upgrade requires consent under the current key.", "http-api/actions", "treasury_pay"],
   contract: ["/improve", "Check address, circuit and certificate at POST /improve/check first. Submit kind = bounty_improve with address_hex, salt, next_circuit_code_hex, zolean_cert_hex, to, to_new_commitment, auth_hex and the signer_pubkey_hex if applicable.", "replaceable-verifiers/paid-improvement", "improvement"],
   "dark-ladder": ["/market", "Use dark_ladder_post, dark_ladder_tap_out or dark_ladder_sweep. A tap-out needs both signatures.", "http-api/clearing-venues", "ladder"],

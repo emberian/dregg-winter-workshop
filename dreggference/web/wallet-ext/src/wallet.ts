@@ -187,6 +187,8 @@ export type PageRequest =
   | { method: "oneTimeKey" }
   | { method: "holdsKey"; key: string; nonce: string }
   | { method: "madeOneTime" }
+  | { method: "portDevice" }
+  | { method: "portDevices" }
   | { method: "receive"; nonce: string }
   | { method: "notes"; of: ShieldedAccount }
   | { method: "syncedNotes"; of: ShieldedAccount; sync?: Resume }
@@ -494,6 +496,9 @@ export class Wallet {
       case "holdsKey": await this.#unlocked(origin); return this.holdsKey(r.key, r.nonce);
       // Another site's word for it is not taken: its account gets its next key first, which is right whoever made it.
       case "madeOneTime": await this.#unlocked(origin); if (this.own) await this.madeOneTime(); return null;
+      // The key of a device is in the terms of its wallet of three, which whoever has them reads. A new one is one more tree that this wallet keeps count of.
+      case "portDevice": await this.#allow(origin, "signPqLeg"); await this.#unlocked(origin); return this.portDevice();
+      case "portDevices": await this.#unlocked(origin); return this.portDevices();
       case "verifyZodaLight": {
         const pinned = (await this.network())?.anchor;
         if (!pinned) throw new Error("No committee is pinned in the wallet's settings.");
@@ -824,6 +829,8 @@ export class Wallet {
       const requested = BigInt(String(update.until ?? 0));
       update.until = String(requested === 0n || last < requested ? last : requested);
     }
+    const port = request.port as Record<string, unknown> | undefined;
+    if (port) await this.#knowsPort(port);
     let nameV2: Record<string, unknown> | undefined;
     if (request.name && typeof request.name === "object" && !Array.isArray(request.name) && "v2" in request.name) {
       const { v2, ...plain } = request.name as Record<string, unknown>;
@@ -859,8 +866,8 @@ export class Wallet {
           throw new Error("The approved round ended. Review a new order before sealing.");
         }
       }
-      const signed = update ? await this.#write(() => alone(async () => {
-        const all = await this.#knows(update), signed = authorize();
+      const signed = update || port ? await this.#write(() => alone(async () => {
+        const all = update ? await this.#knows(update) : await this.#knowsPort(port!), signed = authorize();
         await this.#keepUses(all, signed.uses as Use[]);
         return signed;
       })) : authorize(), job = this.core.takeJob();
@@ -978,6 +985,45 @@ export class Wallet {
       all[(await this.network())!.vault + "/" + account] ??= {};
       await this.store.set("signed", all);
     }));
+  }
+
+  /** A new tree of one-time keys, with which this wallet is a device of one wallet of three (`port.ts`): its key, which that wallet's terms name for good. Which tree it is is drawn, so
+   *  another copy of this wallet's seed does not come to the same one, and from here on the wallet keeps what the tree signed. Whoever loses that list has lost the device: the seed makes the
+   *  tree again and does not say which of its keys have signed. */
+  portDevice(): Promise<string> {
+    return this.#write(() => alone(async () => {
+      const vault = (await this.network())?.vault;
+      if (!vault) throw new Error("No network is pinned.");
+      const tree = String(crypto.getRandomValues(new BigUint64Array(1))[0]!), device = this.core.call<string>({ portDevice: { vault, tree } });
+      const all = (await this.store.get("signed") ?? {}) as SignedFor, trees = (await this.store.get("devices") ?? {}) as Record<string, string>;
+      trees[vault + "/" + device] = tree;
+      all[vault + "/" + device] ??= {};
+      await this.store.set("devices", trees);
+      await this.store.set("signed", all);
+      return device;
+    }));
+  }
+
+  /** The keys of those trees in the pinned network, each with the last count that it signed for. */
+  async portDevices(): Promise<{ device: string; signed: string | null }[]> {
+    const vault = (await this.network())?.vault, all = (await this.store.get("signed") ?? {}) as SignedFor, trees = (await this.store.get("devices") ?? {}) as Record<string, string>;
+    if (!vault) return [];
+    return Object.keys(trees).filter(at => at.startsWith(vault + "/")).map(at => {
+      const counts = Object.keys(all[at] ?? {}).map(BigInt);
+      return { device: at.slice(vault.length + 1), signed: counts.length ? String(counts.reduce((a, b) => a > b ? a : b)) : null };
+    });
+  }
+
+  /** Tell a turn of a wallet of three devices which of this wallet's trees its device is, and what that tree signed. The module signs for a count that the tree signed nothing else for
+   *  (`wallet-wasm/src/port.rs`). A tree whose list is not here signs nothing: its account has no other key to go on to. */
+  async #knowsPort(port: Record<string, unknown>): Promise<SignedFor> {
+    const vault = (await this.network())?.vault, all = (await this.store.get("signed") ?? {}) as SignedFor, trees = (await this.store.get("devices") ?? {}) as Record<string, string>;
+    if (!vault) throw new Error("No network is pinned.");
+    const at = vault + "/" + String(port.device), tree = trees[at], of = all[at];
+    if (tree === undefined || !of) throw new Error("This wallet has no such device key here, or no list of what it signed. A one-time key that signs two turns lets others sign in its name, so nothing is signed.");
+    port.tree = tree;
+    port.signed = Object.entries(of);
+    return all;
   }
 
   /** Keep what the keys signed, before anybody is given it. */

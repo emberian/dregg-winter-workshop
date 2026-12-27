@@ -38,6 +38,27 @@ one message, which names the last slot that it is good in: 64 after the next. So
 account went on by something else. The ledger takes any key later than the last it saw. The wallet writes down which have signed before it gives a signature away
 (`wallet.ts`). Where that list is missing, or the account went on by something that was signed on another device, the account changes its key with the next payment.
 
+## A wallet of three devices
+
+On a network whose vault checks the proofs of programs (`programCalls` in `GET /network`) the wallet is a device of an account that three devices hold together
+(`wallet-wasm/src/port.rs`, `src/port.ts`; the program is Lean's `PanZk.Zkvm.WalletAuthorityBook`). Its account with one key stays as it is.
+
+* The terms are the account's key, for good: the three devices' keys, one address on Solana that the wallet pays, and its caps. One device pays `perTx` at once and `hot` in a window, two pay
+  `standard` in a window, and both no more than `drawdown` ever. All three pay anything, also while it is frozen. One device freezes it, and all three end that. A window and a freeze are counted
+  in batches of the ledger, one slot a batch, not in time.
+* There is no other turn. No device is changed and nobody recovers one: whoever replaces a device has all three pay everything to the address and opens another wallet. With one device lost, the
+  other two pay what is left of `drawdown`, and what the wallet holds beyond that stays in it.
+* A device's key is a tree of one-time keys that the wallet draws for that one wallet (`Wallet.portDevice`), and the account never has another: 1,022 signatures, one for each count that the
+  device signs for. A turn is signed for one slot. One that missed its batch is signed again for the next count, with the next one-time key. The wallet keeps what each tree signed, as it does
+  for its own account, and the module signs for a count only where the tree signed nothing else for it or after it. A tree whose list is gone signs nothing: a recovery code brings the tree
+  back and not the list.
+* The module makes the message from the fields that it shows, by the program's own rule for the state after the turn, so it signs no turn that the terms forbid. It makes the account's
+  address from the terms and from the name of the program's verifier, which it pins (`port::SHAPE`): a node is not asked which program guards the account.
+* A turn goes from device to device as text, about 6,000 characters a signature. The device whose signature completes it asks a node for the proof (`POST /custody/port/prove`) and hands
+  the turn in (`POST /custody/port`). The proof has nothing in it that the devices did not sign, and the node that makes it reads the wallet's terms and its state.
+* The account's state is not published, only its commitment. A device keeps the state and holds it against the commitment under the committee's last header before it signs. One that took no
+  part in a turn has the state from one that did, in the wallet's text.
+
 A name and a move of a studio's piece are proved the same way, by `names.wasm` and `art.wasm`. The page finds which pieces are the wallet's by asking it, and gets the key of a
 picture and its traits; what moves a piece stays in the wallet.
 
@@ -115,7 +136,7 @@ Install the pinned toolchain once. Other modules use the repository toolchain.
 
     rustup toolchain install nightly-2026-09-17 --profile minimal --component rust-src
     node wallet-ext/build.mjs                                   # dist/chrome, dist/firefox, dist/{wallet,prover,names,art}.wasm
-    (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs
+    (cd wallet-ext/wallet-wasm && cargo test --locked)           # the readings, the light client, notes, guardians, credentials and disclosures with their proofs; a device's turns
     (cd wallet-ext/prover-wasm && cargo test --locked)           # spends proved, and jobs that do not add up
     (cd wallet-ext/art-wasm && cargo test --locked)              # pieces drawn, minted, checked, shown and given on
     NODE_PATH=~/tools/playwright/node_modules node wallet-ext/passkey-check.mjs   # wallets of passkeys, with a simulated authenticator; `--hardware` for one that can only sign
@@ -131,7 +152,7 @@ when it is given `--relay`. Its head says what to build first.
 The app beside it (`../README.md`) works the network by the same `src/ledger.ts`, through the wallet's Wallet Standard features, and has a live check of
 its own (`../scripts/live-check.mjs`).
 
-`WRITE_FIXTURES=1 cargo test` in `wallet-wasm` writes `fixtures/vectors.txt` and `fixtures/light.json` again. `fixtures/guardian.txt` is
+`WRITE_FIXTURES=1 cargo test` in `wallet-wasm` writes `fixtures/vectors.txt`, `fixtures/port.txt` and `fixtures/light.json` again. `fixtures/guardian.txt` is
 from `pqtr-sched`.
 
 ## What is where
@@ -147,6 +168,7 @@ from `pqtr-sched`.
 | `wallet-wasm/src/pieces.rs`, `art-wasm` | The studio's pieces: which are the wallet's, and giving one on; drawing, minting and checking them, on the browser's GPU where there is one |
 | `wallet-wasm/src/spend.rs`, `prover-wasm` | Swaps and exits of shielded notes: what is shown, and the proof |
 | `wallet-wasm/src/outbound.rs` | An order for a payment on an EVM chain: its terms, with a refund note of this wallet |
+| `wallet-wasm/src/port.rs`, `src/port.ts` | A wallet of three devices: a turn, its message, the account's key and address; and the turns' way round the devices and to a node |
 | `wallet-wasm/src/credentials.rs`, `src/credentials.ts` | What a credential shows and what stays; the doors of a node where one acts once |
 | `src/disclosure.ts` | A reader's check of a disclosure |
 | `src/prover.ts` | Loads the prover, one instance a proof |
@@ -165,6 +187,7 @@ from `pqtr-sched`.
   an account named twice and a lookup table refuse the transaction. For arbitrary transactions it reads version 0 and legacy messages. Only the typed custody builder can sign a V1 enqueue.
 * It signs no other instruction of a program, so an app's own calls on the ledger need another wallet. It does not land accounts
   that come home: `solana-squared claim` does, for anybody.
+* A wallet of three devices has no change of a device, no guardians and no recovery, and pays one address. The extension's own page does not show one: the site's page does (You, Three devices).
 * The address of the wallet has room for one account on the ledger: a public one, for orders, or a Solana account, for messages. Whoever is
   first makes the account at an address. The wallet pays nothing into one that is not under its key.
 * In a page of ours the proof is made on the browser's cores, with a GPU for jobs on numbers that the proof's verifier has as well: a GPU's driver sees nothing of the note

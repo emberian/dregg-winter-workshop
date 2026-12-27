@@ -201,3 +201,41 @@ fn the_browser_wallet_samples_a_batch_as_a_light_client_does() -> Result<(), Ref
     assert!(!a.sample_ok(&header));
     Ok(())
 }
+
+/// A wallet of three devices (`wallet-wasm/src/port.rs`, `fixtures/port.txt`). What a device signs there is the message that the program's own turn has, of the state that the program
+/// comes to; the emitted program takes each turn on the wallet's signatures; and the verifier that the wallet pins, of which it makes the account's key and address, is the one that Lean emits.
+#[test]
+fn the_browser_wallets_port_turns_are_the_programs() {
+    use panzk_zkvm::solana_squared::step::{Signature, closing};
+    use panzk_zkvm::solana_squared::wallet_authority_account::{Action, Policy, SHAPE, State, Turn};
+
+    let lines = include_str!("../../../../dreggference/web/wallet-ext/fixtures/port.txt").lines();
+    let v: BTreeMap<&str, Vec<&str>> = lines.map(|l| l.split_once(' ').expect("a name")).map(|(name, rest)| (name, rest.split(' ').collect())).collect();
+    let root = |s: &str| -> Root {
+        let b = unhex(s);
+        std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
+    };
+    let descriptor = closing::descriptor(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm/verifier")), SHAPE).unwrap();
+    assert_eq!(root(v["shape"][0]), descriptor.digest(), "SHAPE in wallet-wasm/src/port.rs is not the name of the emitted descriptor");
+    let devices: [Root; 3] = std::array::from_fn(|i| root(v["devices"][i]));
+    let of = |b: u8| short(&solana_key(&[b; 32]));
+    let policy = Policy { charter: of(1), devices, payee: of(5), window: 10, per_tx: 5_000_000, hot: 8_000_000, standard: 12_000_000, freeze_for: 3, drawdown: 20_000_000 };
+    let first = State::default();
+    let vk = policy.key(&descriptor).bound_vk();
+    let account = home_of(&vk, None, &first.commitment(), 0);
+    assert_eq!(v["account"].iter().map(|s| root(s)).collect::<Vec<_>>(), [policy.terms(), vk, account, first.commitment()]);
+    let mut before = first;
+    for (name, nonce, slot, action, amount, fee) in [("hot", 0, 1, Action::Hot, 5_000_000, 5_000), ("standard", 1, 2, Action::Standard, 7_000_000, 5_000),
+        ("freeze", 2, 3, Action::Freeze, 0, 0), ("cold", 3, 4, Action::Cold, 30_000_000, 5_000), ("thaw", 4, 5, Action::Thaw, 0, 0)] {
+        let turn = Turn { policy: policy.clone(), before: before.clone(), next_wallet: before.wallet, account, instance: of(10), nonce, slot, action, amount, fee, salt: of(9) };
+        let (m, after) = (turn.message().unwrap(), turn.after().unwrap());
+        assert_eq!([root(v[name][0]), root(v[name][1])], [m, after.commitment()], "{name}");
+        let signatures: [Option<Signature>; 3] = std::array::from_fn(|i| (v[name][2 + i] != "-").then(|| Signature::from_bytes(&unhex(v[name][2 + i])).unwrap()));
+        for (s, key) in signatures.iter().zip(&devices) {
+            assert!(s.as_ref().is_none_or(|s| sig_ok(key, nonce, &m, s)), "{name}");
+        }
+        // The emitted program on what the wallet signed, with nothing of the host's between.
+        turn.run(&signatures).unwrap_or_else(|e| panic!("{name}: the program refuses the wallet's turn: {e:?}"));
+        before = after;
+    }
+}

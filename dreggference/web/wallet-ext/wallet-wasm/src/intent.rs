@@ -145,6 +145,8 @@ pub enum Signs {
     Present(Box<Showing>),
     /// An act on a market of claims: proofs, and a signature where an account of the wallet has a part.
     Claims(Box<claims::Plan>),
+    /// A turn of a wallet of three devices, of which this wallet is one: its tree of one-time keys signs the turn's message.
+    Port(Box<crate::port::Turn>, Digest),
 }
 
 impl Signs {
@@ -157,7 +159,7 @@ impl Signs {
             Signs::FlowSelfSettle(p) => p.shown(),
             Signs::Consolidate(p) => p.shown(),
             Signs::Update(u) => u.shown(),
-            Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) => *shown,
+            Signs::Name(_, shown) | Signs::Piece(_, shown) | Signs::Sealed(_, shown) | Signs::Envelope(_, shown) | Signs::Port(_, shown) => *shown,
             Signs::Present(p) => p.shown(),
             Signs::Claims(p) => p.shown(),
         }
@@ -470,6 +472,7 @@ choice! {
         Name(Box<Name>),
         Piece(Box<Handing>),
         Present(Box<Present>),
+        Port(Box<crate::port::Turn>),
         /// Where an account's lamports go if its vault is wound out.
         Escape { key: H32, to: H32 },
         /// Where one update of a treasury pays if its vault is wound out: from the count of lamports it has released to the count after.
@@ -1005,6 +1008,10 @@ fn read(r: &Request, pins: &Pins, me: &Account, notes: &NoteKeys) -> Result<Read
         Request::Present(p) => {
             let mut showing = p.read()?;
             Ok(Read { title: "Show something of a credential".into(), effects: std::mem::take(&mut showing.effects), signs: Signs::Present(Box::new(showing)) })
+        }
+        Request::Port(t) => {
+            let (title, effects, message) = t.read(pins)?;
+            Ok(Read { title: title.into(), effects, signs: Signs::Port(t.clone(), wide(&message)) })
         }
         Request::Escape { key, to } => {
             let vault = pinned(pins.vault, "vault")?;

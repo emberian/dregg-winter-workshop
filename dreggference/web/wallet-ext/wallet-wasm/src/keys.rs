@@ -56,6 +56,8 @@ pub struct Keys {
     one_time: RefCell<Option<([u8; 32], Rc<step::Keys>)>>,
     /// The keys that the wallet's account has now, when it has gone on from those.
     later: RefCell<Option<([u8; 32], Rc<step::Keys>)>>,
+    /// The tree that it is a device of a wallet of three with, which it signed with last ([`Keys::port`]).
+    port: RefCell<Option<(([u8; 32], u64), Rc<step::Keys>)>>,
     /// Of a wallet that a passkey opens.
     custody: Option<Box<FaceIdPrfCustody>>,
 }
@@ -135,6 +137,7 @@ impl Keys {
             store: derive("credentials"),
             one_time: RefCell::new(None),
             later: RefCell::new(None),
+            port: RefCell::new(None),
             custody,
         }
     }
@@ -160,6 +163,18 @@ impl Keys {
         let keys = Rc::new(step::Keys::new(*in_vault("one-time", v, &self.once)));
         *made = Some((*v, keys.clone()));
         Ok(keys)
+    }
+
+    /// The `tree`th tree of one-time keys that the wallet is a device with, of a wallet of three devices in the ledger of `vault` ([`crate::port`]). The terms of such a wallet name the
+    /// tree for good and its account has no other key, so each wallet has a tree of its own, which signs for nothing else.
+    pub fn port(&self, vault: &[u8; 32], tree: u64) -> Rc<step::Keys> {
+        let mut made = self.port.borrow_mut();
+        if let Some((_, k)) = made.as_ref().filter(|m| m.0 == (*vault, tree)) {
+            return k.clone();
+        }
+        let keys = Rc::new(step::Keys::new(*in_vault(&format!("port/{tree}"), vault, &self.once)));
+        *made = Some(((*vault, tree), keys.clone()));
+        keys
     }
 
     fn custody(&self) -> Result<&FaceIdPrfCustody, String> {
@@ -243,6 +258,7 @@ impl Keys {
             Signs::Sealed(b, _) => Ok(b.seal(pins, &account, &|m| self.ed.sign(m).to_bytes(), &self.notes.secret(b"sealed-order", &[random, shown]))?.write()),
             Signs::Envelope(e, _) => Ok(e.seal(pins, &self.ticket_owner(&e.nonce.0), &self.notes.secret(b"sealed-envelope", &[random, shown]))?.write()),
             Signs::Update(u) => Ok(u.sign(pins, self, random, &self.notes)?.write()),
+            Signs::Port(t, _) => Ok(t.sign(pins, self)?.write()),
             Signs::Name(name, _) => {
                 crate::leave_job(Zeroizing::new(name.job(pins, self, random)?.to_bytes()));
                 Ok(answer([("name", Value::Text(name.name.clone()))]))

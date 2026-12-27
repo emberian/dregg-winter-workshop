@@ -39,6 +39,7 @@ pub mod node;
 pub mod notes;
 pub mod outbound;
 pub mod pieces;
+pub mod port;
 pub mod sealed;
 pub mod solana;
 pub mod spend;
@@ -192,6 +193,10 @@ choice! {
         OneTimeKeyIn { vault: Option<Hex<32>> },
         /// Whether `key` is what the wallet's account in that ledger is under when it has counted to `nonce`: its first key, or one that it went on to.
         HoldsOneTime { vault: Hex<32>, key: Hex<32>, nonce: json::Num },
+        /// The key of the `tree`th tree of one-time keys that this wallet is a device with, of a wallet of three devices in that ledger ([`port`]).
+        PortDevice { vault: Hex<32>, tree: json::Num },
+        /// The key and the address of a wallet of three devices, of its terms and its first state. It takes no wallet.
+        PortAccount { terms: port::Terms, first: port::Opening, number: json::Num },
         /// The address of the account that the wallet makes under `key`, one of the two above.
         AccountAt { key: Hex<32> },
         /// The address of the account for good number `number` under this wallet's Ed25519 key.
@@ -317,6 +322,8 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::SignerKey { me } => out(Hex(intent::KeyDesc::Signer { key: Hex(asker(me)?) }.digest())),
         Call::HoldsOneTime { vault, key, nonce } => with_keys(|k| out(k.one_time_now(&vault.0, &engine::step::short(&key.0), nonce.0).is_some())),
         Call::OneTimeKeyIn { vault } => with_keys(|k| out(Hex(update::key(&*k.one_time(vault.as_ref().map(|v| &v.0))?)))),
+        Call::PortDevice { vault, tree } => with_keys(|k| out(Hex(update::key(&k.port(&vault.0, tree.0))))),
+        Call::PortAccount { terms, first, number } => out(port::account(&terms, &first, number.0)),
         Call::AccountAt { key } => out(Hex(engine::step::account_at(&engine::step::short(&key.0)))),
         Call::Holding { number, me } => out(Hex::<32>(engine::step::wide(&market::holding(&asker(me)?, number.0))[..32].try_into().expect("32 bytes"))),
         Call::HallKey { hall } => out(Hex::<32>(hall.key()?[..32].try_into().expect("32 bytes"))),

@@ -11,6 +11,7 @@ import type { Me, Session } from "../session";
 import { Code2D, Copy, CopyButton, type Fact, Facts, Field, Go, Lines, Outcome, Panel, Rows, Sheet, Sum, Tabs, bad, doing, good } from "../ui";
 import { took } from "./explorer/batches";
 import { Keys, Unsaved } from "./keys";
+import { DeviceWallets } from "./devices";
 import { Seen, askFor, linkTo, onDevnet } from "./links";
 import { People, To, Waits, Who, addressed } from "./names";
 import { type Directory, RECORDS, type Thing, directory, nameOf, objectHref } from "../objects";
@@ -24,7 +25,7 @@ import { Connected, DevnetFirst, FEE, PickWallet, depositFloor, payable, rentAt,
 import { WayOut } from "./way_out";
 
 type Personal = { chain: Chain; session: Session };
-const SECTIONS = [["", "Accounts"], ["pay", "Payments"], ["notes", "Notes"], ["crossing", "Move SOL"], ["keys", "Keys"]] as const;
+const SECTIONS = [["", "Accounts"], ["pay", "Payments"], ["notes", "Notes"], ["crossing", "Move SOL"], ["devices", "Three devices"], ["keys", "Keys"]] as const;
 
 export function You(p: Personal & { at: string }) {
   const { chain, session } = p;
@@ -48,6 +49,7 @@ export function You(p: Personal & { at: string }) {
       <Match when={p.at === "pay"}><Wallet chain={chain} session={session} /></Match>
       <Match when={p.at === "notes"}><TradeCash chain={chain} session={session} kind="balance" address="" /></Match>
       <Match when={p.at === "crossing"}><Crossing chain={chain} session={session} /></Match>
+      <Match when={p.at === "devices"}><DeviceWallets chain={chain} session={session} /></Match>
       <Match when={p.at === "keys"}><Keys chain={chain} session={session} /></Match>
     </Switch>
   </>;

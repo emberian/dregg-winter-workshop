@@ -14,6 +14,7 @@ import type { RootBook } from "./lib/clearing";
 import type { EvmAccount, EvmView } from "./lib/kernel_evm";
 
 import type { Treasury } from "./lib/ledger_objects";
+import type { Kept } from "../wallet-ext/src/port";
 
 export type KernelContract = Pick<Contract, "proofMode" | "address" | "owner" | "reward" | "principal" | "bounty"> & {
   slbc: string; slrn: string; given: string; number: string;
@@ -48,6 +49,7 @@ export type Thing =
   | { kind: "evm"; address: string; of: EvmAccount }
   | { kind: "kernel"; address: string; of: KernelContract }
   | { kind: "treasury"; address: string; of: Treasury }
+  | { kind: "devices"; address: string; of: Kept }
   | { kind: "contract"; address: string; of: Contract }
   | { kind: "identity"; address: string; of: Evolving }
   | { kind: "agent"; address: string; of: Agent }
@@ -70,6 +72,7 @@ export const KINDS: Record<Kind, { one: string; many: string; is: string; place:
   "polytope-margin": { one: "Polytope margin", many: "Polytope margin escrows", is: "One escrow covers a position across several claim markets.", place: "markets", guide: "http-api/clearing-venues" },
   evm: { one: "EVM account", many: "EVM accounts", is: "Each step changes a token state committed by an Ethereum state root.", place: "apps", guide: "http-api/evm-accounts" },
   kernel: { one: "Kernel bounty", many: "Kernel bounties", is: "The sponsor rewards a lower measured cost for the same computation.", place: "apps", guide: "replaceable-verifiers" },
+  devices: { one: "Wallet of three devices", many: "Wallets of three devices", is: "One device pays a little, two pay more and all three pay anything, to one address on Solana. Its terms never change.", place: "network", guide: "http-api/a-wallet-of-three-devices" },
   treasury: { one: "Treasury", many: "Treasuries", is: "The owner authorizes payments under a circuit admitted for the account’s permanent floor.", place: "apps", guide: "replaceable-verifiers" },
   contract: { one: "Bounty contract", many: "Bounty contracts", is: "The bounty pays for a cheaper circuit that does the same work.", place: "apps", guide: "replaceable-verifiers" },
   identity: { one: "Account with a replaceable verifier", many: "Accounts with a replaceable verifier", is: "A new verifier must preserve the terms of the account.", place: "apps", guide: "replaceable-verifiers" },
@@ -118,12 +121,13 @@ export function label(t: Thing): string {
     case "identity": return "Replaceable verifier";
     case "agent": return "Agent";
     case "child": return "Child ledger " + t.of.number;
+    case "devices": return t.of.name || KINDS.devices.one;
     default: return KINDS[t.kind].one;
   }
 }
 /** What a thing is called where nothing else says which one it is: with its address, where there may be several of its name. */
 export function nameOf(t: Thing): string {
-  const several = t.kind === "treasury" || t.kind === "evm" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
+  const several = t.kind === "devices" || t.kind === "treasury" || t.kind === "evm" || t.kind === "polytope-margin" || t.kind === "scoring-dealer" || t.kind === "kernel" || t.kind === "contract" || t.kind === "identity" || t.kind === "agent" || t.kind === "book" && !t.of.house;
   return several ? (t.kind === "book" ? "Order book" : label(t)) + " " + short(base58(t.address), 5, 4) : label(t);
 }
 
@@ -146,6 +150,7 @@ export function standing(t: Thing): string {
     case "polytope-margin": return t.of.settled ? "Settled" : t.of.lockedLamports ? sol(t.of.lockedLamports) + " locked" : sol(t.of.posted) + " posted";
     case "evm": return "Chain " + t.of.chain + ", asset " + t.of.asset + ", step " + t.of.seq;
     case "kernel": return sol(t.of.bounty) + " remaining, " + (t.of.weight === null ? "weight unavailable" : "weight " + count(BigInt(t.of.weight)));
+    case "devices": return "Pays " + short(base58(t.of.terms.payee), 5, 4) + " on Solana, by one, two or three devices";
     case "treasury": return "One signer, floor " + short(t.of.floor);
     case "contract": return `${sol(t.of.bounty)} remaining, ${count(BigInt(t.of.cost))} rows`;
     case "identity": return t.of.store === "opened" ? "Its state is public" : "Its state is committed";
@@ -256,7 +261,14 @@ function make(chain: Chain) {
   function rememberTreasury(of: Treasury) {
     setKnown({ network: chain.network(), entries: [...treasuries().filter(t => t.address !== of.address), of] });
   }
+  // Nor does it list wallets of three devices: a wallet's terms are with its devices. These are the ones that the wallet in this browser keeps.
+  const [kept, setKept] = createSignal<{ network: ReturnType<Chain["network"]>; entries: readonly Kept[] }>();
+  const wallets = () => kept()?.network === chain.network() ? kept()?.entries ?? [] : [];
+  function rememberWallets(entries: readonly Kept[]) {
+    setKept({ network: chain.network(), entries });
+  }
   const all = createMemo<Thing[]>(() => [
+    ...wallets().map(of => ({ kind: "devices" as const, address: of.address, of })),
     ...treasuries().map(of => ({ kind: "treasury" as const, address: of.address, of })),
     ...current()?.things ?? [],
     ...(evm()?.accounts ?? []).map(of => ({ kind: "evm" as const, address: of.address, of })),
@@ -273,7 +285,7 @@ function make(chain: Chain) {
   });
   return {
     /** Every thing, in the order of `KINDS`. */
-    all, rememberTreasury, markets: () => current()?.markets, evm, refreshEvm, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
+    all, rememberTreasury, rememberWallets, markets: () => current()?.markets, evm, refreshEvm, issuer, issuerResult, refreshIssuer, issuerLoading: () => desk.loading,
     /** Whether the list was read at all yet. */
     read: () => current() !== undefined,
     loading: () => got.loading,

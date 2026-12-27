@@ -55,6 +55,7 @@ const NewApp = part(() => import("./views/protocol_actions").then(m => ({ defaul
 const ObjectActions = part(() => import("./views/protocol_actions").then(m => ({ default: m.ObjectActions })));
 const LedgerState = part(() => import("./views/ledger_state").then(m => ({ default: m.LedgerState })));
 const OpenTreasury = part(() => import("./views/ledger_state").then(m => ({ default: m.OpenTreasury })));
+const DeviceWallet = part(() => import("./views/devices").then(m => ({ default: m.DeviceWallet })));
 const Interchain = part(() => import("./views/interchain_atomic").then(m => ({ default: m.InterchainAtomic })));
 
 // The server can provide a direct URL for a minted piece.
@@ -350,6 +351,7 @@ function Actions(p: Context & { item: Thing; at: string; floor?: string | null |
     case "kernel": case "evm": return <KernelEvm chain={chain} floor={p.floor} kind={item.kind} address={item.address} />;
     case "dark-ladder": case "scoring-dealer": case "polytope-margin":
       return <Clearing chain={chain} session={session} kind={item.kind} address={item.address} />;
+    case "devices": return <DeviceWallet chain={chain} session={session} address={item.address} />;
     case "treasury": return <ObjectActions chain={chain} kind={item.kind} target={{ address: item.address, descriptor: item.of.descriptor, get available() { return p.available?.(); } }} />;
     case "agent": case "contract": case "identity": {
       const current = () => directory(chain).at(item.address);
@@ -426,6 +428,7 @@ function App() {
     }
   });
   createEffect(on(() => [chain.state(), chain.status()], () => session.moved()));
+  createEffect(() => dir.rememberWallets(session.wallets()));
   createEffect(on(() => chain.network()?.vault, v => { if (v) void session.resume(); }));
   createEffect(() => {
     if (place() === "docs") return;

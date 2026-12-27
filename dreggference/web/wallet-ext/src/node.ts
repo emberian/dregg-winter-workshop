@@ -551,6 +551,17 @@ export class Node {
       throw new Unconfirmed("The node returned an incomplete receipt.");
     return r;
   }
+  /** The proof of a turn of a wallet of three devices that its devices signed (`port.ts`): the node works on it for seconds, and changes nothing. It learns the wallet's terms and its state. The
+   *  answer is the turn's `Call`, bare or as other answers come. */
+  async portProve(turn: Record<string, unknown>): Promise<{ commitment_hex: string; proof_hex: string }> {
+    const v = await asked(this.url + "/custody/port/prove", "The node", actionJson(turn), ACT);
+    if (typeof v.error === "string") throw refusal(v.error);
+    const call = (v.ok ?? v) as { commitment_hex?: unknown; proof_hex?: unknown };
+    if (typeof call.commitment_hex !== "string" || typeof call.proof_hex !== "string") throw new Unanswered("The node answered no proof.");
+    return { commitment_hex: call.commitment_hex, proof_hex: call.proof_hex };
+  }
+  /** Such a turn with its proof, answered with a receipt. */
+  portTurn(call: Record<string, unknown>): Promise<Receipt> { return this.#ask("/custody/port", actionJson(call)); }
   /** One of the node's `MempoolAction`s, answered with a receipt. */
   submit(action: Record<string, unknown>): Promise<Receipt> {
     // What has certificates in it has a way of its own through the front, with room for them; and an account's small moves go with the others.
