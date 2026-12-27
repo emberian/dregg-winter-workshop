@@ -920,6 +920,7 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_dealer.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_ladder.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_margin.semstate
+/panzk/crates/panzk-zkvm/artifacts/sem_vm/general_margin_vault.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_bands.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/general_gauge.semstate
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/lob_fission.semstate
