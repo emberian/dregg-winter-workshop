@@ -38,7 +38,7 @@ What a node answers. A wallet asks a light client, which answers reads itself an
 | `GET /programs/<64 hex>` | yes | [Settled account](#registered-programs) at a 32-byte hex address. Add `?tx=<digest>` to check a call. |
 | `GET /evm` | yes | [Earlier EVM accounts](#evm-accounts), state roots and admitted circuit digests |
 | `GET /markets` | yes | The concentrated pool, the order books and the hall of baskets, with the certificates of its last batches. `null` without markets |
-| `GET /agents`, `/light/agent/<64 hex>`, `/agents/beacon/<slot>` | yes | The agents without keys, one with the proof of its account, and the opened beacon secrets of a settled slot (`opening_hex`, `missing`; when one machine deals every seed at setup, e.g. in a demo, that operator knows every draw) |
+| `GET /agents`, `/light/agent/<64 hex>`, `/agents/beacon/<number>` | yes | The agents without keys, one with the proof of its account, and the opened beacon secrets of a settled slot (`opening_hex`, `missing`; when one machine deals every seed at setup, e.g. in a demo, that operator knows every draw) |
 | `GET /names` | yes | The directory of names: `v2` has its state and terms, `null` until the network's directory is set up; `boundFrame` opens the ledger's account that commits to them, which `account` shows under a certified header |
 | `GET /names/v2/params`, `/names/v2/snapshot` | yes | The same with the committee's public parameters and its seats; and the tables' descriptor, which a private look-up is made with |
 | `POST /names/v2/ticket`, `/names/v2/blind-eval`, `/names/v2/ask/<64 hex>` | yes | The three steps of a private look-up: a grant, a seat's evaluation of a blinded name, and one encrypted query |
