@@ -522,3 +522,69 @@ fn sbpf_cfg_memory_calls_execwit_counter_and_transfer_checked() {
     }
     assert!(wire.is_empty());
 }
+
+#[test]
+fn sbpf_cfg_memory_calls_execwit_compliant_vault_capture() {
+    use sha2::{Digest, Sha256};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |name: &str| {
+        let hit = std::fs::read_to_string(root.join(format!("tests/data/{name}.hex.txt"))).unwrap();
+        hit.lines()
+            .flat_map(|s| {
+                s.as_bytes()
+                    .chunks_exact(2)
+                    .map(|x| u8::from_str_radix(std::str::from_utf8(x).unwrap(), 16).unwrap())
+            })
+            .collect::<Vec<u8>>()
+    };
+    let file = read("block-101-vault.execwit");
+    let wire_all = read("block-101-vault.wire");
+    let mut wire = wire_all.strip_prefix(b"SVMWIRE1").unwrap();
+    let block = ExecwitBlock::read(&file).unwrap();
+    assert_eq!(block.len(), 2);
+    block.check_post_chain().unwrap();
+    let expected_lifetime: [u8; 32] = [
+        70, 78, 78, 110, 226, 215, 119, 206, 210, 14, 212, 16, 198, 113, 150, 117, 136, 251, 238,
+        172, 69, 53, 223, 85, 101, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    for (i, units, tag, program_row, skip, sha) in [
+        (
+            0,
+            110,
+            7,
+            3,
+            45,
+            "ecdc1086bf04b8f6c77d67a9151f48fa18259dd440e31bf686c34775c50a390b",
+        ),
+        (
+            1,
+            105,
+            12,
+            4,
+            0,
+            "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+        ),
+    ] {
+        let tx = block.transaction(i).unwrap();
+        assert_eq!((tx.units, tx.fee, tx.slot, tx.features), (units, 5000, 101, 7));
+        let count = u16::from_le_bytes(wire[..2].try_into().unwrap()) as usize;
+        let (expected, next) = wire[2..].split_at(count);
+        wire = next;
+        assert_eq!(tx.wire, expected);
+        let rows = tx.changes().unwrap();
+        let elf = &rows[program_row].before.data[skip..];
+        assert_eq!(format!("{:x}", Sha256::digest(elf)), sha);
+        let program = rows[tx.resolved - 1].key;
+        let post = tx.posted_instruction(&program, elf).unwrap();
+        assert_eq!(post.data[0], tag);
+        let kcnt = post.message[3] as usize;
+        assert_eq!(&post.message[4 + 32 * kcnt..4 + 32 * kcnt + 32], &expected_lifetime);
+        if i == 0 {
+            assert_eq!(word(post.rows[1].after.data, 32).unwrap(), 7);
+        } else {
+            assert_eq!(word(post.rows[1].after.data, 64).unwrap(), 993);
+            assert_eq!(word(post.rows[2].after.data, 64).unwrap(), 1007);
+        }
+    }
+    assert!(wire.is_empty());
+}
