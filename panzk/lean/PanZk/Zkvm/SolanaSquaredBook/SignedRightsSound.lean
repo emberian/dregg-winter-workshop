@@ -169,6 +169,19 @@ theorem Row.is_movement (tx inst : Dg) (slot : Word) (o : Dg) (r : Row) :
   rw [nar_wide]
   rfl
 
-#assert_std_axioms OwnsGood.of_mem programs_then rightsBook_regions rightsBook_semantics Row.is_movement
+/-- An accepted run of `rightsBook` directly establishes `OwnsGood`, `RightSums`, and `Side` bounds
+on every moved cell before and after the transaction. -/
+theorem rightsBook_owners_sums_sides (hs : IsComp H Q sponge) (hp : IsPerm P sponge) (mem : Heap) (rec : SRec)
+    (sem : BookSem rightsBook mem sponge rec) (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    ∃ (tx : Dg) (slot : Word) (os : List RightOwner) (rs : List Row),
+      OwnsGood H Q tx (dgAt rec.carry 4) slot rs 0#64 os ∧
+      RightSums Dg.zero 0#64 0 rs ∧
+      ∀ r ∈ rs, Side (decide (ownerOf os r.who = r.home)) r.before ∧
+        Side (decide (ownerOf os r.who = r.home)) r.after := by
+  obtain ⟨tx, _, slot, _, os, rs, rights, _⟩ := rightsBook_semantics hs hp mem rec sem entry ok
+  exact ⟨tx, slot, os, rs, rights.owners, rights.sums,
+    fun r hr => ⟨(rights.cells r hr).2.before, (rights.cells r hr).2.after⟩⟩
+
+#assert_std_axioms OwnsGood.of_mem programs_then rightsBook_regions rightsBook_semantics rightsBook_owners_sums_sides Row.is_movement
 
 end PanZk.Zkvm.SolanaSquared.Book
