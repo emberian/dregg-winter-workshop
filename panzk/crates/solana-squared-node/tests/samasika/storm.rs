@@ -491,6 +491,31 @@ impl Storm {
         self.offers.iter().filter(|o| !o.over).count()
     }
 
+    /// An order that was in the sum of a batch with one of the other side is paid by that batch, also where its owner has no answer since the producer that it asked went down. The sum is known when
+    /// the batch is opened, and what was paid when it is certified: that comes `most` ms later at the latest.
+    fn matched_are_paid(&mut self, most: u64) {
+        let begun = self.s.now;
+        loop {
+            let Some(best) = self.best() else { return };
+            self.sums(best);
+            let a = self.ask(best, RpcRequest::GetDeskState);
+            // A node that is behind L1 answers later.
+            let spent: Option<BTreeSet<String>> = match self.s.replies.remove(&a.id) {
+                Some(Ok(desk)) => Some(desk["of"]["spent"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect()),
+                _ => None,
+            };
+            let meets = |o: &Offer| self.summed.get(&o.intent).filter(|seq| self.offers.iter().any(|x| x.sell != o.sell && self.summed.get(&x.intent) == Some(seq)));
+            let left: Vec<String> = self.offers.iter().filter_map(|o| meets(o).map(|seq| (o, seq))).filter(|(o, _)| spent.as_ref().is_none_or(|s| !o.nullifiers.iter().any(|n| s.contains(&hex::encode(n)))))
+                .map(|(o, seq)| format!("one {} of {} ms, in the sum of batch {seq}", if o.sell { "to sell" } else { "to buy" }, o.at)).collect();
+            if left.is_empty() {
+                return;
+            }
+            assert!(self.s.now < begun + most, "private orders that were in a sum with one of the other side that takes their price are not paid {most} ms later: {left:?}");
+            self.s.run(LOOKS);
+            self.watch();
+        }
+    }
+
     /// What is left of the private orders in the calm: an order that waits beside another is in a locked batch that opens their sum, whatever the two ask for. A slot is won in [`DRY`] of them,
     /// and the next one is if that block lost its number to another.
     fn meets(&mut self) {
@@ -506,11 +531,7 @@ impl Storm {
             let all: String = self.s.live().filter(|n| matches!(n.0, PeerId::Producer(_))).map(|(p, n)| format!("\n{p:?}: {}", n.status())).collect();
             panic!("{} private orders wait beside each other {most} ms after all else was settled, and nothing is in anybody's way; the longest message had {} bytes{all}", self.wait(), self.s.longest);
         }
-        // One that waits alone is in no sum that was opened with somebody of the other side.
-        for o in self.offers.iter().filter(|o| !o.over) {
-            let with = self.summed.get(&o.intent).filter(|seq| self.offers.iter().any(|x| x.sell != o.sell && self.summed.get(&x.intent) == Some(seq)));
-            assert!(with.is_none(), "a private order of {} ms was in the sum of batch {with:?} with one of the other side that takes its price, and it waits as if it had not been", o.at);
-        }
+        self.matched_are_paid(most);
         *self.told.entry("private orders that wait alone").or_default() += u64::from(self.wait() == 1);
     }
 
