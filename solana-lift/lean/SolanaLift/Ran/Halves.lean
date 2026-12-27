@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Ran.InvLeaf
 import SolanaLift.Layout.Invoked
 import SolanaLift.Ran.Others
 

@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Ran.InvLeaf
 import Svm.Proof.Foreign
 import Svm.Proof.Privilege
 import Dsig.Tactics.StdAxioms

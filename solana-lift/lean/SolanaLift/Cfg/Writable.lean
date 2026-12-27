@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import SolanaLift.Ran.InvLeaf
 import SolanaLift.Layout.Accounts
 import Svm.Proof.Lib.StateTactic
 import Svm.Spec.Runtime.Executor
