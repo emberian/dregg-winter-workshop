@@ -21,6 +21,9 @@ pub mod rv_cfg;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../kv.rs"]
 pub mod kv;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../portfolio_kv.rs"]
+pub mod portfolio_kv;
 
 use crate::sem_vm::{SemOutcome, SemTileCounts, SemVmProgram, StateAbi};
 use crate::solana_squared::step::{
