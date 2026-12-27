@@ -2,8 +2,11 @@
 //! `solana-squared localnet up --profile samasika`: what somebody sees who starts a network of four producers with one command, reads it at the light client's address as the
 //! web app does, and sends it a sealed order.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use solana_squared_node::l1::decode_transaction;
 use solana_squared_node::slots::{Asks, Payer, SlotSender};
 
 use super::*;
@@ -183,8 +186,79 @@ fn paid(n: &Net) -> (u64, u64) {
     (num(&result["transactions"]), num(&result["fees"]))
 }
 
+/// SETTLE names the first batch's record even with no exits. Its signed
+/// header names the last batch. Read it before LiteSVM evicts the transaction.
+fn idle_payment(n: &Net, first: u64) -> (u64, Pubkey) {
+    let program = Pubkey::new_from_array(n.l1.program_id);
+    let vault = Pubkey::new_from_array(n.vault());
+    let record = Pubkey::find_program_address(&[bridge::BATCH_SEED, vault.as_ref(), &first.to_le_bytes()], &program).0;
+    let rpc = &n.l1.rpc;
+    let list = rpc.call("getSignaturesForAddress", json!([record.to_string()])).unwrap();
+    for row in list.as_array().unwrap().iter().filter(|s| s.get("err") == Some(&Value::Null)) {
+        let sig = text(&row["signature"]);
+        let tx = rpc.call("getTransaction", json!([sig, {"encoding": "base64", "maxSupportedTransactionVersion": 1}])).unwrap();
+        assert_eq!(tx["meta"].get("err"), Some(&Value::Null), "{sig}");
+        let raw = STANDARD.decode(text(&tx["transaction"][0])).unwrap();
+        let msg = decode_transaction(&raw).unwrap().message;
+        let keys = msg.static_account_keys();
+        for ix in msg.instructions() {
+            if keys[ix.program_id_index as usize] != program || ix.data.first() != Some(&bridge::SETTLE) {
+                continue;
+            }
+            let account = |i: usize| keys[ix.accounts[i] as usize];
+            let h = Header::from_bytes(ix.data[1..=HEADER_BYTES].try_into().unwrap());
+            assert_eq!((account(1), account(2), h.instance), (vault, record, n.vault()));
+            let payer = keys[0];
+            assert_eq!(account(0), payer, "settler and fee payer differ in {sig}");
+            let fee = num(&tx["meta"]["fee"]);
+            assert!(fee > 0, "no fee in {sig}");
+            println!("SETTLE {first}..={} payer {payer} fee {fee} signature {sig}", h.seq);
+            return (h.seq, payer);
+        }
+    }
+    panic!("no successful SETTLE for the record of batch {first}");
+}
+
+/// A producer can report BatchSettledOnL1 after seeing the same header
+/// already settled by a peer (SettlementOp::Ours). Only the payer counts.
+fn idle_coverage(payments: &[(u64, u64, Pubkey)], payers: &BTreeMap<Pubkey, &str>, dry: &BTreeSet<u64>) -> Result<(), String> {
+    let (mut joined, mut covered) = (0, 0);
+    for &(first, last, payer) in payments {
+        let Some(&by) = payers.get(&payer) else { return Err(format!("unknown payer {payer} for {first}..={last}")) };
+        if by == "producer-1" {
+            return Err(format!("unfunded {by} paid for {first}..={last}"));
+        }
+        joined += usize::from(last > first);
+        // Only the last maker has first turn to submit the span.
+        if dry.contains(&last) {
+            println!("{by} paid for {first}..={last} ending in producer-1's block");
+            covered += 1;
+        }
+    }
+    if joined == 0 || covered == 0 {
+        return Err(format!("{joined} joined, {covered} taken over"));
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_takeover_requires_a_peer_payment_for_the_last_maker() {
+    let [empty, peer, other] = [1, 2, 3].map(|i| Pubkey::new_from_array([i; 32]));
+    let payers = BTreeMap::from([(empty, "producer-1"), (peer, "producer-2")]);
+    let dry = BTreeSet::from([7]);
+    let check = |first, last, payer| idle_coverage(&[(first, last, payer)], &payers, &dry);
+    check(6, 7, peer).unwrap();
+    assert!(check(6, 7, empty).is_err());
+    assert!(check(6, 7, other).is_err());
+    assert!(check(7, 8, peer).is_err());
+    assert!(check(7, 7, peer).is_err());
+    // A real takeover must not hide a second payment by the empty purse.
+    assert!(idle_coverage(&[(6, 7, peer), (8, 9, empty)], &payers, &BTreeSet::from([7, 9])).is_err());
+}
+
 #[test]
 fn idle_five_producers_and_an_empty_purse() {
+    assert!(std::env::var_os(solana_squared_node::l1::RPC_URL).is_none_or(|url| url.is_empty()), "this test requires its own LiteSVM");
     let n = Net::with_lease(Some(2_400), |o| {
         o.execution = L1ExecutionKind::in_room("open");
         o.producers = vec![30, 25, 20, 15, 10];
@@ -209,6 +283,16 @@ fn idle_five_producers_and_an_empty_purse() {
     assert_eq!(n.l1.balance(&empty).unwrap(), 0);
     let producers: Vec<_> = n.of.processes.iter().filter(|p| p.name == "sequencer" || p.name.starts_with("producer-")).collect();
     assert_eq!(producers.len(), 5);
+    let mut payers = BTreeMap::new();
+    for p in &producers {
+        let c = RoleConfig::load(n.of.dir.join(format!("{}.toml", p.name))).unwrap();
+        let payer = Pubkey::new_from_array(addr(&load_ed25519_signing_key(c.payer_key_file.unwrap()).unwrap()));
+        let index = c.producer_index.unwrap();
+        assert_eq!(index == 1, p.name == "producer-1");
+        assert_eq!(index == 1, payer.to_bytes() == empty);
+        assert!(payers.insert(payer, p.name.as_str()).is_none(), "shared payer {payer}");
+        println!("{} pid {} producer {index} payer {payer}", p.name, n.of.pid(&p.name).unwrap());
+    }
     let events: Vec<_> = producers.iter().map(|p| Events::of(&p.url)).collect();
     // A proof or a block can occupy the state machine while we poll it.
     // Retry that response only. Stop warping the clock while it is busy.
@@ -237,7 +321,8 @@ fn idle_five_producers_and_an_empty_purse() {
     println!("singleton control: {} batches, {} transactions, {} lamports", first.seq - start, base.0 - before.0, base.1 - before.1);
     assert!(first.seq > start);
     let (mut slot, mut seq) = (first.slot, first.seq);
-    let mut dry = std::collections::BTreeSet::new();
+    let mut dry = BTreeSet::new();
+    let mut payments = Vec::new();
     let began = Instant::now();
     while slot - first.slot < 18_000 {
         let s = n.see();
@@ -252,7 +337,12 @@ fn idle_five_producers_and_an_empty_purse() {
         };
         assert!(!s.frozen && s.freezes_after().is_none_or(|end| s.slot <= end));
         if seq < s.seq {
-            seq = s.seq;
+            while seq < s.seq {
+                let (last, payer) = idle_payment(&n, seq);
+                assert!((seq..s.seq).contains(&last) && last - seq < 4, "range {seq}..={last}, vault at {}", s.seq);
+                payments.push((seq, last, payer));
+                seq = last + 1;
+            }
             println!("idle +{} slots, settled through {}, cost {:?}", slot - first.slot, seq - 1, paid(&n));
         }
         // Remember only final blocks. The light client serves the last
@@ -273,23 +363,16 @@ fn idle_five_producers_and_an_empty_purse() {
     assert!(count >= 12 && end.1 - base.1 < count * previous);
     assert!(end.0 - base.0 < count * 5_471 / 25);
     assert_eq!(n.l1.balance(&empty).unwrap(), 0);
-    let mut joined = 0;
-    let mut covered = 0;
     for (node, feed) in producers.iter().zip(&events) {
         for (a, b, _) in super::roots::settlements(feed) {
             if a < first.seq || b >= seq { continue }
-            assert!(b - a < 4);
-            joined += usize::from(b > a);
+            assert!(a <= b && b - a < 4);
             if dry.contains(&b) {
-                // The last maker, not merely an earlier participant,
-                // would have submitted this particular settlement.
-                assert_ne!(node.name, "producer-1");
-                println!("{} settled {a}..={b} for producer-1", node.name);
-                covered += 1;
+                println!("{} reported {a}..={b} ending in producer-1's block", node.name);
             }
         }
     }
-    assert!(joined > 0 && covered > 0, "{joined} joined, {covered} taken over");
+    idle_coverage(&payments, &payers, &dry).unwrap();
     let dry_node = producers.iter().find(|p| p.name == "producer-1").unwrap();
     let dry_status = status(&dry_node.url);
     assert_eq!(dry_status["l1"]["payer_hours_left"], 0);
