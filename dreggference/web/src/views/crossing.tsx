@@ -7,13 +7,16 @@ import { base58, count, money, size, sol, units } from "../format";
 import type { Session } from "../session";
 import { Copy, Facts, Field, Go, Panel, Rows, bad, doing, good, type Fact } from "../ui";
 import { Activity } from "./cash";
+import { payable, solanaRent, toPayIn } from "./outside";
 import { WayOut } from "./way_out";
 
 export function Crossing(p: { chain: Chain; session: Session }) {
   const { session } = p, asset = () => p.chain.state()?.of?.asset ?? null, vault = () => p.chain.status()?.vault;
   const [amount, setAmount] = createSignal("");
   const lamports = () => { const n = units(amount(), 9); if (!n) throw new Error("Enter an amount of SOL above zero."); return n; };
-  const deposit = doing(async () => session.act(x => x.deposit(lamports()))), withdraw = doing(async () => session.act(x => x.withdraw(lamports())));
+  // A deposit leaves on Solana its fee, the rent of its record and what an address holds at the least. The form says how much that lets through, and not the program's number for an error.
+  const rent = solanaRent(p.chain), most = () => { const s = solana(), r = rent(); return s && r ? payable(BigInt(s.balance), r) : undefined; };
+  const deposit = doing(async () => { const s = solana(), r = rent(), n = s && r ? toPayIn(lamports(), BigInt(s.balance), r) : lamports(); return session.act(x => x.deposit(n)); }), withdraw = doing(async () => session.act(x => x.withdraw(lamports())));
   const wallet = doing(() => session.start("new"));
   const open = doing(async () => session.act(x => x.open()));
   const account = () => good(session.view()?.account), none = () => session.view()?.account === null, solana = () => good(session.view()?.solana);
@@ -30,6 +33,7 @@ export function Crossing(p: { chain: Chain; session: Session }) {
         <div class="moves">
           <Field name="Amount" unit="SOL" value={amount()} set={v => { setAmount(v); deposit.clear(); withdraw.clear(); }} numeric placeholder="0" />
           <Go of={deposit} name="Deposit to Solana²" busy="Depositing…" disabled={none() && p.chain.network()?.solana === null} />
+          <Show when={most() !== undefined}><p class="fine">You can deposit up to {sol(most()!)}. The rest of the balance on Solana covers its fee and deposit record.</p></Show>
           <Go of={withdraw} name="Withdraw to Solana" busy="Withdrawing…" quiet disabled={!account()} />
           <Show when={p.chain.network()?.oneTime}><WayOut session={session} into="account" /></Show>
         </div>
