@@ -47,7 +47,7 @@ case "$1" in
       fi
     ) 9>"$CARGO_TARGET_DIR/node.lock"
     if [[ "$1" == scripts/stranger-proof-trade-walk.mjs ]]; then
-      exec node "$root/scripts/browser-network.mjs" --markets --faulty-l1 node "$1"
+      exec node "$root/scripts/browser-network.mjs" --markets --directory --faulty-l1 node "$1"
     fi
     exec node "$root/scripts/browser-network.mjs" node --test --test-reporter=spec "$1" ;;
   wallet-ext/passkey-check.mjs)

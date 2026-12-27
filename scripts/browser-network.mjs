@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Run a command from the built web directory on a fresh local proof network.
-//   node browser-network.mjs [--markets] [--faulty-l1] COMMAND...
-// --markets: with the public pool and order book. --faulty-l1: the sequencer reaches Solana through `l1-fault.mjs`, whose switch is at $DEMO_L1_FAULT.
+//   node browser-network.mjs [--markets] [--directory] [--faulty-l1] COMMAND...
+// --markets: with the public pool and order book. --directory: with the directory of names set up, its seats and its price. --faulty-l1: the sequencer reaches Solana through `l1-fault.mjs`, whose switch is at $DEMO_L1_FAULT.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 
 const { getJson, readyNode, localProofEnv } = await import(pathToFileURL(resolve("scripts/demo-checks.mjs")));
 const command = process.argv.slice(2), options = command.splice(0, Math.max(command.findIndex(a => !a.startsWith("--")), 0));
-for (const o of options) assert.ok(["--markets", "--faulty-l1"].includes(o), "unknown option " + o);
+for (const o of options) assert.ok(["--markets", "--directory", "--faulty-l1"].includes(o), "unknown option " + o);
 const { SOLANA_SQUARED_BIN: bin, SOLANA_SQUARED_SBF_SO: program, SOURCE_COMMIT: commit } = process.env;
 assert.ok(bin && program && commit && command.length);
 assert.equal(execFileSync(bin, ["--version"], { encoding: "utf8" }).trim(), "solana-squared " + commit);
@@ -58,7 +58,7 @@ async function throughProxy() {
 }
 try {
   localnet("up", "--program", program, "--execution", "l1-proof", "--credentials", "--slot-orders",
-    "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []));
+    "--slot-len", "1", "--provers", "1", "--base-port", String(base), ...(options.includes("--markets") ? ["--demo-cohort"] : []), ...(options.includes("--directory") ? ["--directory"] : []));
   if (options.includes("--faulty-l1")) await throughProxy();
   // The credentials issuer pays a separate, once-a-day claim. The payment
   // and private-note journeys start with the public demo grant of 0.02 SOL.
