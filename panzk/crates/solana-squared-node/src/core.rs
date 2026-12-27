@@ -1700,7 +1700,13 @@ impl Common {
     /// Batch `seq` for whoever claims what it pays on L1.
     fn batch(&self, seq: u64) -> Result<Value, String> {
         let s = self.shelf.as_ref().ok_or("a light client and the members keep the batches")?.get(seq).ok_or_else(|| format!("no batch {seq} here"))?;
-        self.check_strip(&s)?;
+        self.batch_as(&s)
+    }
+
+    /// The same of the batch as it was published.
+    fn batch_as(&self, s: &Strip) -> Result<Value, String> {
+        let seq = s.header.seq;
+        self.check_strip(s)?;
         let of = Headed { walk: self.walk(s.header.epoch), header: &s.header, cert: &s.cert, availability: &s.availability };
         let mut v = of.batch(&s.data, self.last_settled().is_some_and(|l| l >= seq))?;
         for (k, x) in self.made_json(seq) {
@@ -2514,7 +2520,11 @@ impl NodeCore {
             RpcRequest::GetAccountLightProof { account_key } => c.account_proof(&account_key),
             RpcRequest::GetChild { child } => c.child(child),
             RpcRequest::GetLedger { path } => c.ledger(&path),
-            RpcRequest::GetBatch { seq } => c.batch(seq),
+            RpcRequest::GetBatch { seq } => match &self.of {
+                // A producer has the last ones. Somebody asks it whose light client is away, and has to see that what they sent is there.
+                Role::Sequencer(s) => s.kept(seq).ok_or_else(|| format!("no batch {seq} here")).and_then(|b| c.batch_as(&b)),
+                _ => c.batch(seq),
+            },
             RpcRequest::GetNames { whole } => c.names(whole),
             RpcRequest::GetLetters { from } => c.letters(from),
             RpcRequest::GetStudio { whole } => c.studio(whole),

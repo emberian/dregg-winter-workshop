@@ -1048,6 +1048,8 @@ fn beside(p: &Plan, network: &Path, keys: &Path, binary: &str, nodes: &[crate::c
             None => drop(m.sh(&format!("umask 077; mkdir -p '{dir}/web'; echo 'no page was built for this network' > '{dir}/web/index.html'"))?),
         }
         let mut c = format!("bind_addr = \"{addr}\"\nweb_root = \"{dir}/web\"\nnode = \"{}\"\nsequencer = \"{}\"\n", url(RoleKind::LightClient)?, url(RoleKind::Sequencer)?);
+        // Every producer is asked in the light client's place while that is away.
+        c += &format!("others = {:?}\n", nodes.iter().filter(|n| n.role == RoleKind::Sequencer).map(|n| &n.public_url).collect::<Vec<_>>());
         // The machines of a rehearsal say who asks, as the proxy before a public front does.
         c += &format!("behind = [{}]\n", p.machines.iter().map(|m| format!("\"{}\"", m.addr)).collect::<Vec<_>>().join(", "));
         for (what, port) in [("faucet", FAUCET), ("explorer", EXPLORER)] {

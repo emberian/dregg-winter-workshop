@@ -246,7 +246,15 @@ impl Journey {
             }
             let body = match signed.take().filter(|s| slot <= s.1) {
                 Some(s) => s,
-                None => (serde_json::to_value(make(slot + GOOD_FOR)?).map_err(|e| e.to_string())?, slot + GOOD_FOR),
+                None => {
+                    let made = make(slot + GOOD_FOR)?;
+                    // One that was sent before may have run since it was looked at, and then this one is signed for the nonce after it: both would be paid. What is certified only grows, so what is not here now
+                    // was not here when this was signed.
+                    if asked && self.holds(who)? + spends == had {
+                        return Ok(None);
+                    }
+                    (serde_json::to_value(made).map_err(|e| e.to_string())?, slot + GOOD_FOR)
+                }
             };
             asked = true;
             let answer = self.ask("/submit", Some(&body.0));

@@ -13,6 +13,9 @@
 //! They share nothing but the address: each has limits of its own, and its page at its place, `/` or `/<its place>/`. A page signs what the nodes of its own commit take, so networks
 //! of different commits are on one site when each has the page of its commit ([`Also::web_root`]).
 //!
+//! **A node that is away.** What the node that serves wallets does not answer goes to the next of [`FrontConfig::others`], so that one of them may be away and nobody notices ([`crate::upstream`]): a look to any that shows
+//! no less than was shown before, and an action so that it cannot run twice.
+//!
 //! **Limits.** Each address (of IPv6, each /64) has a number of looks, actions, sockets and faucet payments, and the 65,536 of a /48, which one customer can have, have as many actions and payments
 //! together as [`NETWORK`] addresses. All of them together have a number of actions a
 //! minute, since each batch costs the operator a proof, fees on L1 and one of the committee's keys. What is refused for one of these limits is not counted on the others. A look that many want at once is asked of the node once a
@@ -44,6 +47,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 
 use crate::net::{Reply, refuse, reply, websocket};
+use crate::upstream::{Nodes, once};
 use crate::{peers, prove};
 use crate::wire::WsEvent;
 
@@ -56,6 +60,9 @@ pub struct FrontConfig {
     pub web_root: PathBuf,
     /// The node that serves wallets, and the faucet if there is one: on this machine or its private network.
     pub node: String,
+    /// Nodes that are asked in its place, in this order, while it is away, behind or not ready: other light clients, and the producers. They then have what strangers ask, and not who asks ([`elsewhere`]).
+    #[serde(default)]
+    pub others: Vec<String>,
     #[serde(default)]
     pub faucet: Option<String>,
     /// Who makes the calls of Solana's RPC for wallets, where it is not the faucet: a node with a pool has a faucet of its own.
@@ -91,6 +98,9 @@ pub struct Also {
     #[serde(default)]
     pub web_root: Option<PathBuf>,
     pub node: String,
+    /// As [`FrontConfig::others`].
+    #[serde(default)]
+    pub others: Vec<String>,
     #[serde(default)]
     pub faucet: Option<String>,
     /// Who makes the calls of Solana's RPC for wallets, where it is not the faucet: a node with a pool has a faucet of its own.
@@ -342,6 +352,32 @@ fn acts(path: &str, body: &[u8]) -> Result<(), &'static str> {
             _ => Err("nothing here that has a certificate or a proof"),
         },
         _ => Err("no such thing here"),
+    }
+}
+
+/// Whether another node may have what is sent to `path`, when the one that serves wallets has not. It has not what one node keeps for its sender (a reader's key), what tells the one that it is sent to more than an
+/// action tells everybody (a quote's side and amount, an order's opening for a keeper), nor what the issuer or the faucet of one node does.
+fn elsewhere(path: &str, body: &[u8]) -> bool {
+    match path {
+        "/submit" | "/improve" | "/improve/check" | "/verifier/check" | "/market" | "/evm/create" | "/evm/step" | "/renew" | "/consolidate" | "/exit" | "/flow-settle" => true,
+        "/swap" => !opened(body),
+        _ => false,
+    }
+}
+
+/// Whether a private order comes with its opening, or cannot be read.
+fn opened(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body).map_or(true, |v| ["keeper_cap", "keeperCap"].iter().any(|k| !v[*k].is_null()))
+}
+
+/// Whether the ledger takes this once, however many nodes have it ([`once`]).
+fn runs_once(path: &str, body: &[u8]) -> bool {
+    match path {
+        "/submit" => serde_json::from_slice(body).is_ok_and(|a| once(&a)),
+        "/swap" => !opened(body),
+        // They spend a note or an escrow, or move nothing.
+        "/renew" | "/consolidate" | "/exit" | "/flow-settle" | "/improve/check" | "/verifier/check" => true,
+        _ => false,
     }
 }
 
@@ -711,6 +747,8 @@ struct Site {
 /// One network.
 struct Front {
     node: String,
+    /// It, and the others.
+    nodes: Arc<Nodes>,
     faucet: Option<String>,
     solana: Option<String>,
     explorer: Option<String>,
@@ -762,6 +800,7 @@ impl Front {
     fn new(a: &Also, behind: &[IpAddr], http: reqwest::Client, stop: watch::Receiver<bool>) -> Self {
         Front {
             node: a.node.clone(),
+            nodes: Nodes::new(std::iter::once(&a.node).chain(&a.others).cloned().collect(), http.clone(), MOST_ANSWER),
             faucet: a.faucet.clone(),
             solana: a.solana.clone(),
             explorer: a.explorer.clone(),
@@ -786,7 +825,8 @@ impl Front {
         self.known().admit(&self.limits, who, what, Instant::now()).map_err(busy)
     }
 
-    fn base(&self, path: &str) -> &str {
+    /// Who has what is under `path`, where that is another process than a node.
+    fn beside(&self, path: &str) -> Option<&String> {
         match path {
             "/faucet" | "/faucet/stake" => self.faucet.as_ref(),
             p if p.starts_with("/pay/") => self.faucet.as_ref(),
@@ -794,11 +834,20 @@ impl Front {
             p if p.starts_with("/explore") => self.explorer.as_ref(),
             _ => None,
         }
-        .unwrap_or(&self.node)
     }
 
     async fn ask(&self, method: Method, path: &str, body: Bytes, wait: Duration) -> (StatusCode, Bytes) {
-        answered(self.http.request(method, format!("{}{path}", self.base(path))).timeout(wait), body).await
+        if let Some(at) = self.beside(path) {
+            return answered(self.http.request(method, format!("{at}{path}")).timeout(wait), body).await;
+        }
+        if method == Method::GET {
+            return self.nodes.look(path, wait).await;
+        }
+        if !elsewhere(path, &body) {
+            return self.nodes.only(method, path, body, wait).await;
+        }
+        let same = body.clone();
+        self.nodes.act(path, body, wait, || runs_once(path, &same)).await
     }
 
     /// A look, asked of the node once for all who want it within [`FRESH`].
@@ -1140,8 +1189,8 @@ fn guarded(mut r: Reply) -> Reply {
 
 /// Pass the node's events on to everybody who listens, from one socket. What was looked at before an event may be otherwise after it, so nothing of that is kept.
 async fn relay(f: Arc<Front>) {
-    let host = f.node.trim_start_matches("http://").to_string();
     loop {
+        let host = f.nodes.first().trim_start_matches("http://").to_string();
         if let Ok(tcp) = TcpStream::connect(&host).await
             && let Ok((mut ws, _)) = tokio_tungstenite::client_async(format!("ws://{host}/ws"), tcp).await
         {
@@ -1237,11 +1286,11 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
         let u = u.trim_end_matches('/').to_string();
         if u.starts_with("http://") { Ok(u) } else { Err(format!("{u}: a node on this machine or its private network, as http://<host>:<port>")) }
     };
-    let mut also = vec![Also { at: String::new(), web_root: None, node: c.node, faucet: c.faucet, solana: c.solana, explorer: c.explorer, sequencer: c.sequencer, limits: c.limits }];
+    let mut also = vec![Also { at: String::new(), web_root: None, node: c.node, others: c.others, faucet: c.faucet, solana: c.solana, explorer: c.explorer, sequencer: c.sequencer, limits: c.limits }];
     also.extend(c.also);
     for (n, a) in also.iter_mut().enumerate() {
         a.node = plain(&a.node)?;
-        for u in a.faucet.iter_mut().chain(&mut a.solana).chain(&mut a.explorer).chain(&mut a.sequencer) {
+        for u in a.others.iter_mut().chain(&mut a.faucet).chain(&mut a.solana).chain(&mut a.explorer).chain(&mut a.sequencer) {
             *u = plain(u)?;
         }
         let name = a.at.strip_prefix('/').unwrap_or("");
@@ -1252,7 +1301,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     if also.iter().enumerate().any(|(n, a)| also[..n].iter().any(|b| b.at == a.at)) {
         return Err("two networks at one place".into());
     }
-    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.faucet).chain(&a.solana).chain(&a.explorer).chain(&a.sequencer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
+    let ports = also.iter().flat_map(|a| std::iter::once(&a.node).chain(&a.others).chain(&a.faucet).chain(&a.solana).chain(&a.explorer).chain(&a.sequencer)).map(|u| at(u).map(|a| a.port())).collect::<Result<Vec<_>, _>>()?;
     let confines = crate::confine::confines();
     // It stays up for as long as this runs.
     let (_running, stop) = watch::channel(false);
@@ -1282,6 +1331,7 @@ pub fn run(c: FrontConfig) -> Result<(), String> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| format!("tokio: {e}"))?.block_on(async {
         let listener = TcpListener::from_std(listener).map_err(|e| e.to_string())?;
         for (_, f) in &site.networks {
+            f.nodes.watch();
             tokio::spawn(relay(f.clone()));
         }
         // Everybody's connections come from a proxy of ours, if there is one, and the address that asks is known with the request.
@@ -1525,7 +1575,7 @@ mod tests {
             let target = req.uri().path_and_query().unwrap();
             reply(StatusCode::OK, format!("{} {target}", req.method()).into_bytes(), false)
         }));
-        let a = Also { at: String::new(), web_root: None, node: to.clone(), faucet: None, solana: None, explorer: None, sequencer: Some(to), limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: to.clone(), others: vec![], faucet: None, solana: None, explorer: None, sequencer: Some(to), limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
         let mounts = ["", "/play", "/nodewest", "/nodes"];
@@ -1595,7 +1645,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let ours = IpAddr::from([127, 0, 0, 1]);
         // Nobody listens there: a request that is let through is answered with 502.
-        let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: "http://127.0.0.1:9".into(), others: vec![], faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[ours], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
         let site = Arc::new(Site { apps: vec![], networks: vec![(String::new(), front.clone())], origin: None });
@@ -1654,7 +1704,7 @@ mod tests {
             let n = given.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move { passed(StatusCode::OK, n.to_string().into()) }
         }));
-        let a = Also { at: String::new(), web_root: None, node: format!("http://{at}"), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: format!("http://{at}"), others: vec![], faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Front::new(&a, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop);
         let both = async |path: &str| {
@@ -1835,7 +1885,7 @@ mod tests {
             "<!doctype html><html><head><meta property=\"og:title\" content=\"Old\"><title>Solana²</title><link rel=\"icon\" href=\"./solana2.svg\"><link rel=\"stylesheet\" href=\"./assets/main.css\"></head><body><div id=\"app\"></div><script type=\"module\" src=\"./assets/main.js\"></script></body></html>",
         )
         .unwrap();
-        let a = Also { at: String::new(), web_root: None, node: format!("http://{node_addr}"), faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
+        let a = Also { at: String::new(), web_root: None, node: format!("http://{node_addr}"), others: vec![], faucet: None, solana: None, explorer: None, sequencer: None, limits: Limits::default() };
         let (_running, stop) = watch::channel(false);
         let front = Arc::new(Front::new(&a, &[], reqwest::Client::builder().no_proxy().build().unwrap(), stop));
         let site = Arc::new(Site { apps: vec![(String::new(), Arc::new(site(dir.path()).unwrap()))], networks: vec![(String::new(), front.clone())], origin: None });

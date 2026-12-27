@@ -94,6 +94,7 @@ pub mod sweep;
 pub mod terms;
 pub mod tickets;
 pub mod till;
+mod upstream;
 pub mod vault_program;
 pub mod wal;
 pub mod watch;

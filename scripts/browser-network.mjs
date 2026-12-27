@@ -44,6 +44,7 @@ try {
   writeFileSync(config, `bind_addr = "127.0.0.1:${base + 90}"
 web_root = ${JSON.stringify(resolve("dist"))}
 node = "${url(2)}"
+others = ["${url(1)}"]
 faucet = "${url(87)}"
 explorer = "${url(8)}"
 sequencer = "${url(1)}"

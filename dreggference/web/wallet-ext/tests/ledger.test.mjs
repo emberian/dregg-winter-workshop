@@ -533,3 +533,51 @@ test("name tickets are reapproved only after definite nonexecution and a fresh l
     }
   }
 });
+
+// What a front or a light client says of an action that a node had before it went away (`lost` in solana-squared-node/src/upstream.rs), and where the next node was given the same bytes and refuses them.
+const WENT = "it may have run: a node had it, and it went away before it answered. Look at the account before it is signed again.", THEN = " Here it is refused: claim 0: the key's signature";
+
+test("a payment that ran while its answer was lost is made once, whatever is heard of it", async () => {
+  const real = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...x) => real(f, Math.min(ms, 5), ...x);
+  try {
+    for (const heard of [{ dies: true }, { refuses: WENT }, { refuses: WENT + THEN }, { refuses: "Refused: a nonce that the account has gone past" }]) {
+      for (const act of [l => l.give(1000n), l => l.withdraw(1000000n)]) {
+        const { net, wallet, make, done } = network1(), ana = wallet("ana", ANA);
+        net.balance = 5000000; net.accounts.set(ANA, { nonce: 3, lamports: 1e9 });
+        // Every copy that comes is run, as if nothing but the wallet stood between it and a second payment.
+        let ran = 0; net.takes = () => { ran++; make(["95".repeat(32)]); const seq = done(net.signed, 1000); net.exits = { [seq]: [{ recipient_hex: ME, lamports: "1000000", kind: 0, what_hex: "" }] }; return ran === 1 ? heard : { seq }; };
+        const e = await act(ana.ledger);
+        assert.deepEqual([ran, net.signings, e.status, e.seq], [1, 1, "done", "2"], JSON.stringify(heard));
+      }
+    }
+  } finally { globalThis.setTimeout = real; }
+});
+
+test("what is signed for one batch is signed again at its first nonce when a front has asked a second node, and not at all when nobody answered", async () => {
+  const { Unanswered } = await import("../src/node.ts"), none = async () => {};
+  const run = async (heard, ranFirst) => {
+    const n = { slot: 5, nonce: 7, ran: [] };
+    const got = await atItsNonce(async () => String(n.slot), none, async () => String(n.nonce), async () => ({ nonce: n.nonce }), async act => {
+      if (act.nonce === n.nonce && (n.ran.length || ranFirst || n.slot > 5)) { n.ran.push(act.nonce); n.nonce++; }
+      if (n.slot++ === 5) throw new Unanswered("The node: " + heard);
+      return "done";
+    }, none).catch(e => e);
+    return { ran: n.ran, got };
+  };
+  const [paid, missed, silent] = [await run(WENT + THEN, true), await run(WENT + THEN, false), await run(WENT, true)];
+  assert.deepEqual([paid.ran, missed.ran, silent.ran], [[7], [7], [7]]);
+  assert.ok(paid.got instanceof Unanswered && silent.got instanceof Unanswered && missed.got === "done");
+});
+
+test("a name in a sealed envelope whose answer was lost is sealed to no second ticket", async () => {
+  for (const [status, body] of [[502, { error: WENT }], [400, { error: WENT + " Here it is refused: Refused" }], [502, {}], [504, { error: "no answer yet: the request may still be carried out" }]]) {
+    const { wallet } = played({ batches: 2 });
+    wallet.network = async () => ({ ...network, oneTime: true, tickets: h(32) });
+    let sealed = 0, sent = 0;
+    wallet.approve = async r => r.name ? { spend: "ab" } : { envelope: "ab".repeat(++sealed) };
+    const ledger = new Ledger(wallet, { find: async () => null }), read = globalThis.fetch;
+    globalThis.fetch = async (url, init) => url.endsWith("/submit") ? (sent++, Response.json(body, { status })) : read(url, init);
+    await assert.rejects(ledger.takeName("alice"));
+    assert.deepEqual([sealed, sent, (await ledger.activity())[0].status], [1, 1, "unconfirmed"], JSON.stringify(body));
+  }
+});

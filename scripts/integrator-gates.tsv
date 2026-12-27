@@ -1202,3 +1202,5 @@ integrator	tree:scripts	node	-	test_integrator.test.mjs	light	-	-
 protocol-benchmarks	panzk-zkvm	example:protocol_benchmarks	-	sample_returns_the_last_of_the_requested_calls	light	-	--exact
 proof-contracts	solana-squared-node	lib	-	below::tests::a_program_proof_settles_in_the_parent	heavy	-	--ignored --exact --nocapture
 proof-contracts	solana-squared-node	lib	-	book::tests::across_tests::sealed_kernel_bounty_upgrades_and_settles_by_l1_proof	light	-	--exact --nocapture
+ssq-front	solana-squared-node	lib	-	upstream::tests	light	-	-
+ssq-front	solana-squared-node	test:multi_node_e2e	-	front::	heavy	-	--nocapture --test-threads=2

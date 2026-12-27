@@ -139,7 +139,13 @@ One JSON object a message, by its `event`:
 
 A receipt has `seq`, `promised`, `value_at_risk`, `desk_load_bps`, `preconf_digest_hex` and `operator_signature_hex`. With `promised` true the operator's bond stands behind the header it names. On a network that `bootstrap` made, that bond is of a test token whose whole supply the operator has, so losing it costs nothing. With `promised` false your action is in the batch and nothing stands behind that yet.
 
-An error says that the action is in no batch, unless it begins with `it may have run`: on a network of many producers this one may have gone past a batch that has it, or passed it on. Look at the account's nonce before you sign another in its place.
+An error says that the action is in no batch, unless it begins with `it may have run`: on a network of many producers this one may have gone past a batch that has it, or passed it on. Look at the account's nonce before you sign another in its place. A front and a light client say the same of an action that a node had and did not answer.
+An error that begins with `no node behind this one answers` says that nobody had it: send it again as it is.
+
+**A retry keeps the nonce.** This is for whoever writes a client. A refusal is of the copy that you just sent: of one that you sent before and had no answer to it says nothing, and that one may be why this one is refused. When an answer is lost, first send the same bytes again: the ledger takes them once. If they have to be signed again, because their slot is over or an envelope
+needs another ticket, sign at the nonce that the first signature was for, and keep the transaction's salt. Then at most one of the two runs. A client that reads the nonce anew just before it signs pays twice when the first payment runs in between, and there is time for
+that: `GET /ggm/ticket` alone takes seconds. If the account's nonce has moved, sign nothing. Find out first whether your payment moved it, in the batches since (`GET /light/batch/<number>`), and tell the user which it was. An answer of
+502, 503 or 504, one that broke off, and none at all are lost answers and not refusals.
 
 A request may wait 300 seconds for its batch. If it runs out, the action can still happen: look at the account before you send again.
 

@@ -178,6 +178,7 @@ cat > front.toml <<T
 bind_addr = "127.0.0.1:18931"
 web_root = "$PWD/page"
 node = "http://127.0.0.1:18902"
+others = ["http://127.0.0.1:18901"]
 sequencer = "http://127.0.0.1:18901"
 faucet = "http://127.0.0.1:18991"
 T

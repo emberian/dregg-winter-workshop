@@ -3872,6 +3872,11 @@ impl Sequencer {
         Ok(out)
     }
 
+    /// One of the last certified batches, from this node's disk.
+    pub(super) fn kept(&self, seq: u64) -> Option<Strip> {
+        self.published.get(seq)
+    }
+
     /// The certified batch `seq` as it was published, also before this node last started.
     fn strip(&self, seq: u64) -> Option<WireMsg> {
         self.strips.get(&seq).cloned().or_else(|| Some(self.published.get(seq)?.to_msg()))

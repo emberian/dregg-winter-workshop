@@ -60,7 +60,7 @@ use crate::l1::{L1Action, L1Adapter as _, SolanaRpcL1Client};
 use crate::names_desk::{Desk, No, private};
 use crate::rehearse::amid::Part;
 use crate::studio_desk::{Proofs, is_process};
-use crate::{front, peers};
+use crate::{front, peers, upstream};
 use crate::prove::{self, Asker, Lease, Outsiders};
 use crate::prover_market::Event;
 use crate::seats::{Holder, Sitting};
@@ -1219,8 +1219,8 @@ pub(crate) struct Server {
     orders: Arc<Mutex<frame::Cache>>,
     provers: Outsiders,
     profile: String,
-    /// Who takes what a gateway passes on: the first that answers.
-    sequencers: Vec<String>,
+    /// Who takes what a gateway passes on.
+    sequencers: Arc<upstream::Nodes>,
     /// The answer to `GET /manifest`.
     manifest: Vec<u8>,
     /// Who answers for `/layers` ([`crate::layers`]).
@@ -1342,7 +1342,7 @@ impl Server {
     /// certified state may be behind.
     async fn next(&self) -> Reply {
         let status = if self.gateway() {
-            let (_, b) = self.forward(Method::GET, "/status", Vec::new()).await;
+            let (_, b) = self.sequencers.look("/status", ANSWER_TIMEOUT).await;
             serde_json::from_slice::<Value>(&b).ok().and_then(|mut v| Some(v.get_mut("ok")?.take()))
         } else {
             self.status().await.ok()
@@ -1379,28 +1379,16 @@ impl Server {
         self.ask(req).await.map_or_else(|r| r, answer)
     }
 
-    /// Pass a request on to the sequencer as it came.
-    async fn forward(&self, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
-        self.pass(&self.sequencers, method, path, body).await
+    /// What the sequencer says to a look at `path`.
+    async fn sequencer_says(&self, path: &str) -> Reply {
+        let (status, b) = self.sequencers.look(path, ANSWER_TIMEOUT).await;
+        reply_bytes(status, b, true)
     }
 
-    async fn pass(&self, to: &[String], method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
-        // A connection failure can move the request to another upstream. All attempts share the payload.
-        let body = Bytes::from(body);
-        let mut sent = None;
-        for at in to {
-            let req = self.http.request(method.clone(), format!("{at}{path}")).timeout(ANSWER_TIMEOUT);
-            let r = req.header(header::CONTENT_TYPE, "application/json").body(body.clone()).send().await;
-            // One that did not take the connection has not had the request either.
-            let gone = r.as_ref().is_err_and(reqwest::Error::is_connect);
-            sent = Some(r);
-            if !gone {
-                break;
-            }
-        }
-        let Some(sent) = sent else { return (StatusCode::BAD_GATEWAY, b"no sequencer".to_vec()) };
-        let failed = |e: String| (StatusCode::BAD_GATEWAY, json!({ "error": format!("the sequencer: {e}") }).to_string().into_bytes());
-        match sent {
+    /// Pass a request on, as it came, to the process at `at`, which is no node.
+    async fn pass(&self, at: &str, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Vec<u8>) {
+        let failed = |e: String| (StatusCode::BAD_GATEWAY, json!({ "error": format!("whoever answers for this: {e}") }).to_string().into_bytes());
+        match self.http.request(method, format!("{at}{path}")).timeout(ANSWER_TIMEOUT).header(header::CONTENT_TYPE, "application/json").body(body).send().await {
             Ok(r) => {
                 let status = r.status();
                 read_limited(r).await.map_or_else(failed, |b| (status, b))
@@ -1416,7 +1404,7 @@ impl Server {
         let mut want = None;
         while Instant::now() < end {
             if want.is_none() {
-                let (_, b) = self.forward(Method::GET, "/status", Vec::new()).await;
+                let (_, b) = self.sequencers.look("/status", ANSWER_TIMEOUT).await;
                 want = serde_json::from_slice::<Value>(&b).ok().and_then(|v| v["ok"]["batches"].as_u64());
             }
             if let Some(want) = want {
@@ -1611,9 +1599,9 @@ impl Server {
             };
             // What the faucet pays only the node beside it knows.
             if what == DoorsQuery::All && self.gateway() && !self.sequencers.is_empty() {
-                let (status, b) = self.forward(Method::GET, path, Vec::new()).await;
+                let (status, b) = self.sequencers.only(Method::GET, path, Bytes::new(), ANSWER_TIMEOUT).await;
                 if status.is_success() {
-                    return reply(status, b, true);
+                    return reply_bytes(status, b, true);
                 }
             }
             let all = what == DoorsQuery::All;
@@ -1630,11 +1618,12 @@ impl Server {
         match what {
             "/vote" => self.act(path, body, crate::credentials::vote).await,
             "/enroll" | "/claim" if self.gateway() => {
-                let (status, b) = self.forward(method.clone(), path, body).await;
+                // The issuer is beside the first sequencer.
+                let (status, b) = self.sequencers.only(method.clone(), path, body.into(), ANSWER_TIMEOUT).await;
                 if status.is_success() {
                     self.catch_up().await;
                 }
-                reply(status, b, true)
+                reply_bytes(status, b, true)
             }
             "/enroll" | "/claim" => {
                 let Some(desk) = &self.credentials else { return refuse(StatusCode::NOT_FOUND, "this node has no issuer of credentials") };
@@ -1696,8 +1685,10 @@ impl Server {
             Err(e) => return refuse(StatusCode::BAD_REQUEST, &e),
         };
         if self.gateway() && matches!(req, RpcRequest::SubmitAction { .. } | RpcRequest::GetTicketKeys { .. }) {
-            let (status, b) = self.forward(Method::POST, "/rpc", body).await;
-            return reply(status, b, true);
+            // The keys of a ticket are the same however often they are asked for.
+            let again = || if let RpcRequest::SubmitAction { action } = &req { upstream::once(action) } else { true };
+            let (status, b) = self.sequencers.act("/rpc", body.into(), ANSWER_TIMEOUT, again).await;
+            return reply_bytes(status, b, true);
         }
         match self.ask(req).await {
             Ok(r) => match serde_json::to_vec(&r) {
@@ -1718,7 +1709,7 @@ impl Server {
             return self.asked(RpcRequest::SubmitAction { action }).await;
         }
         let mint = Proofs::of(&action);
-        let (status, b) = self.forward(Method::POST, path, body).await;
+        let (status, b) = self.sequencers.act(path, body.into(), ANSWER_TIMEOUT, || upstream::once(&action)).await;
         if status.is_success() && let Some(m) = mint {
             let proofs = self.proofs.clone();
             // The piece is minted whether or not this disk takes its proof.
@@ -1730,7 +1721,7 @@ impl Server {
         if status.is_success() && !matches!(path, "/submit" | "/improve") {
             self.catch_up().await;
         }
-        reply(status, b, true)
+        reply_bytes(status, b, true)
     }
 
     // --- Names ([`crate::names_desk`]) ---
@@ -1948,12 +1939,12 @@ impl Server {
         }
         if path == "/layers" || path.starts_with("/layers/") {
             let Some(at) = &self.layers else { return refuse(StatusCode::NOT_FOUND, "nothing shows the layers of this network") };
-            let (status, b) = self.pass(std::slice::from_ref(at), method.clone(), path, body).await;
+            let (status, b) = self.pass(at, method.clone(), path, body).await;
             return reply(status, b, true);
         }
         if method == Method::GET && crate::explorer::asked(path) {
             let Some(at) = &self.explorer else { return refuse(StatusCode::NOT_FOUND, "nobody keeps an index of this network") };
-            let (status, b) = self.pass(std::slice::from_ref(at), Method::GET, path, Vec::new()).await;
+            let (status, b) = self.pass(at, Method::GET, path, Vec::new()).await;
             return reply(status, b, true);
         }
         if path == "/credentials" || path.starts_with("/credentials/") {
@@ -2014,8 +2005,7 @@ impl Server {
                 "/next" => self.next().await,
                 "/fees/quote" if self.gateway() => {
                     let target = q.map_or_else(|| path.to_string(), |args| format!("{path}?{args}"));
-                    let (status, b) = self.forward(Method::GET, &target, Vec::new()).await;
-                    reply(status, b, true)
+                    self.sequencer_says(&target).await
                 }
                 "/fees/quote" => match fee_request(q) {
                     Ok(request) => self.asked(request).await,
@@ -2049,19 +2039,13 @@ impl Server {
                 "/bounties" => self.desk_list("bounties").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 "/agents" => self.desk_list("agents").await.map_or_else(|r| r, |v| answer(RpcResponse::Ok(v.into()))),
                 // As the members' tickets' keys, these are checked by whoever seals to them.
-                "/slot-keys" if self.gateway() => {
-                    let (status, b) = self.forward(Method::GET, "/slot-keys", Vec::new()).await;
-                    reply(status, b, true)
-                }
+                "/slot-keys" if self.gateway() => self.sequencer_says("/slot-keys").await,
                 "/slot-keys" => self.asked(RpcRequest::GetSlotColumns).await,
                 // The same: each member's key is checked against the root that the wallet pinned.
                 "/ggm/ticket" => match query(q, "owner").map(str::to_string) {
                     // The key is its sender's for this ticket alone, and the members' word of it is checked by whoever seals.
                     Ok(owner_hex) if owner_hex.len() != 64 || !owner_hex.bytes().all(|b| b.is_ascii_hexdigit()) => bad(format!("owner: 32 bytes in hex, and not {owner_hex:?}")),
-                    Ok(owner_hex) if self.gateway() => {
-                        let (status, b) = self.forward(Method::GET, &format!("/ggm/ticket?owner={owner_hex}"), Vec::new()).await;
-                        reply(status, b, true)
-                    }
+                    Ok(owner_hex) if self.gateway() => self.sequencer_says(&format!("/ggm/ticket?owner={owner_hex}")).await,
                     Ok(owner_hex) => self.asked(RpcRequest::GetTicket { owner_hex }).await,
                     Err(_) => bad("a ticket is given to a key: ask with ?owner=<32 bytes in hex>, a key made for this ticket alone, and sign the envelope with it".to_string()),
                 },
@@ -2071,8 +2055,7 @@ impl Server {
                         // The keys are checked against the members' roots by whoever seals to them.
                         Ok((seq, round, ticket)) if self.gateway() => {
                             let (seq, round, ticket): (u64, u8, u32) = (seq, round, ticket);
-                            let (status, b) = self.forward(Method::GET, &format!("/ticket-keys?seq={seq}&round={round}&ticket={ticket}"), Vec::new()).await;
-                            reply(status, b, true)
+                            self.sequencer_says(&format!("/ticket-keys?seq={seq}&round={round}&ticket={ticket}")).await
                         }
                         Ok((seq, round, ticket)) => self.asked(RpcRequest::GetTicketKeys { seq, round, ticket }).await,
                         Err(e) => bad(e),
@@ -2782,6 +2765,10 @@ async fn start_daemon(
         Some(p) => p.list.iter().map(|e| base_url(&e.endpoint)).collect(),
         None => vec![base_url(&manifest.sequencer_url)],
     };
+    let sequencers = upstream::Nodes::new(sequencers, http.clone(), MAX_REPLY);
+    if role == RoleKind::LightClient {
+        sequencers.watch();
+    }
     let proofs = Arc::new(Proofs::new(cfg.wal_dir.join("pieces")));
     let issuer = credentials.clone();
     let shown = serde_json::to_vec(&Success { ok: manifest.for_strangers() }).map_err(|e| e.to_string())?;
