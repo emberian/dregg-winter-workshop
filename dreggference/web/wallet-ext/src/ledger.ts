@@ -22,6 +22,8 @@ type Shown = { seq: string; lamports: string; asset: string; tokens: string; non
 
 /** Lamports the ledger is paid for an order or an exit. */
 const FEE = 5_000n;
+/** Must stay in sync with `NEED_TWO_NOTES` in `wallet-ext/wallet-wasm/src/spend.rs`. */
+const NEED_TWO_NOTES = "need at least 2 unspent notes of this asset to merge";
 /** Slots of the ledger, one a batch, that an offer is good for. */
 const GOOD_FOR = 20n;
 /** What the wallet answers when its account goes over to its next one-time key. */
@@ -688,16 +690,19 @@ export class Ledger {
   swap(sell: boolean, amount: bigint, least: bigint, to?: string, useKeeper = false, opts?: { tradeNow?: boolean; replaceId?: string }): Promise<Entry> {
     const tradeNow = opts?.tradeNow === true, replaceId = opts?.replaceId;
     return this.#do(tradeNow ? "Private swap (trade now)" : "Private swap", async id => {
-      const { node, n } = await this.#pinned(), s0 = await this.#shielded(node, n), { of } = s0;
-      this.#requireProofVenue(n, "flowCurve", venueMode(of.proofMode, s0.venueProofs, of.account, "flowCurve"));
+      const { node, n } = await this.#pinned();
+      let s0 = await this.#shielded(node, n);
+      this.#requireProofVenue(n, "flowCurve", venueMode(s0.of.proofMode, s0.venueProofs, s0.of.account, "flowCurve"));
+      if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
+      const needsKeeper = (s0.of.exit as { legs?: boolean } | null | undefined)?.legs === true;
+      if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
       const entries = await this.activity();
       const replaced = replaceId ? entries.find(a => a.id === replaceId)?.offer : undefined;
+      const avoid = entries.flatMap(a => a.offer && !a.offer.gone && a.id !== replaceId ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
+      s0 = await this.#ensureCoverable(id, node, n, s0, sell ? String(s0.of.asset) : "0", amount, avoid);
+      const { of } = s0;
       const baseUntil = BigInt(s0.slot) + WAITS;
       const until = replaced && BigInt(replaced.until) >= baseUntil ? BigInt(replaced.until) + 1n : baseUntil;
-      const avoid = entries.flatMap(a => a.offer && !a.offer.gone && a.id !== replaceId ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []).concat(s0.openedNotes ?? []);
-      if (!n.flow) throw new Error("This network has no pinned flow epoch key and settlement keeper.");
-      const needsKeeper = (of.exit as { legs?: boolean } | null | undefined)?.legs === true;
-      if (needsKeeper && !useKeeper) throw new Error("This vault requires a keeper. Choose keeper collection to share your order terms.");
       const delegated = useKeeper && !needsKeeper;
       const draft = { ...(delegated ? { delegated } : {}), ...(useKeeper ? { useKeeper } : {}), ...(tradeNow ? { tradeNow } : {}), ...(to ? { to } : {}), sell, amount: String(amount), least: String(least) };
       if (!needsKeeper) await this.#note(id, { draft });
@@ -879,12 +884,77 @@ export class Ledger {
       : `Solana opens an address with ${least} lamports or more, and this one has ${has}. Send more, or bring some to it first.`);
   }
 
+  /** Merge fragmented unspent notes of `asset` two at a time over `/renew` (`2-in / 3-out Op::Renew`, settled on L1).
+   *  Stops once at most `targetNotes` notes remain (default 2 so the full balance fits one spend without serializing on a single change note).
+   *  Always requests the pool's credential gate where one exists so clean notes are never silently turned unclean. */
+  mergeNotes(asset: string, targetNotes = 2): Promise<Entry> {
+    return this.#do("Merged private notes", async id => {
+      const { node, n } = await this.#pinned();
+      const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
+      const gate = await this.#gate(node);
+      let s = await this.#shielded(node, n), merges = 0;
+      const start = (await this.wallet.holdings(s.of)).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n).length;
+      const planned = Math.max(0, start - targetNotes);
+      for (; merges < 16; merges++) {
+        const held = (await this.wallet.holdings(s.of)).filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n);
+        if (held.length <= targetNotes || held.length < 2) break;
+        if (planned > 0) await this.#note(id, { detail: `Merging ${merges + 1} of ${planned}…` });
+        let p: Record<string, unknown>;
+        try {
+          p = await this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } });
+        } catch (e) {
+          if (merges > 0 && said(e).includes(NEED_TWO_NOTES)) break;
+          throw e;
+        }
+        await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
+        s = await this.#shielded(node, n);
+      }
+      if (merges === 0) throw new Error("Nothing to merge: fewer than two eligible notes of this asset.");
+      return { seq: this.#checked(n, s)!.seq, detail: `Merged notes in ${merges} ${merges === 1 ? "step" : "steps"}.` };
+    });
+  }
+
+  /** Where 3+ unspent notes cover `needed` but no 1 or 2 notes do, cascade 2-in `/renew` merges first so the subsequent spend succeeds on L1.
+   *  Always passes the pool's credential gate where one exists so clean notes stay clean. */
+  async #ensureCoverable(
+    id: string, node: Node, n: Network, s0: NodeState & { of: NonNullable<NodeState["of"]> }, asset: string, needed: bigint, avoid: readonly string[],
+  ): Promise<NodeState & { of: NonNullable<NodeState["of"]> }> {
+    let s = s0;
+    let gate: Policy | undefined | null = null;
+    for (let step = 0; step < 16; step++) {
+      const amounts = (await this.wallet.holdings(s.of))
+        .filter(h => !h.spent && h.asset === asset && BigInt(h.amount) > 0n)
+        .map(h => BigInt(h.amount))
+        .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+      if (amounts.length <= 2) return s;
+      const topTwo = (amounts[0] ?? 0n) + (amounts[1] ?? 0n);
+      if (topTwo >= needed) return s;
+      const total = amounts.reduce((acc, v) => acc + v, 0n);
+      if (total < needed) return s;
+      if (gate === null) gate = await this.#gate(node);
+      await this.#note(id, { detail: `Merging notes (${step + 1}) before sending…` });
+      let p: Record<string, unknown>;
+      try {
+        p = await this.wallet.approve({ shieldedRenew: { of: s.of, asset, avoid, gate } });
+      } catch (e) {
+        if (said(e).includes(NEED_TWO_NOTES)) return s;
+        throw e;
+      }
+      await node.desk("/renew", { spend: p.spend, kept: p.change, admission: p.admission });
+      s = await this.#shielded(node, n);
+    }
+    return s;
+  }
+
   /** Lamports of a note to an address on L1, without a word on whose they were. With `shown` what is left of the note stays clean at a venue that asks for
    *  credentials, and the node sees the credential's tag beside the address. */
   exit(to: string, lamports: bigint, shown = false): Promise<Entry> {
     return this.#do("Shielded exit", async id => {
-      const { node, n, solana } = await this.#pinned(), { of, batches } = await this.#shielded(node, n), at = address32(to);
+      const { node, n, solana } = await this.#pinned(), at = address32(to);
       await this.#opens(solana, lamports);
+      const avoid = (await this.activity()).flatMap(a => a.offer && !a.offer.gone ? [a.offer.nullifier, ...(a.offer.secondNullifier ? [a.offer.secondNullifier] : [])] : []);
+      const s = await this.#ensureCoverable(id, node, n, await this.#shielded(node, n), "0", lamports + FEE, avoid);
+      const { of, batches } = s;
       const p = await this.wallet.approve({ shieldedExit: { of, to: at, lamports, fee: FEE, gate: shown ? await this.#gate(node) : undefined } });
       return this.#leaves(id, node, n, at, lamports, async () => {
         await node.desk("/exit", { to: at, lamports, fee: FEE, spend: p.spend, change: p.change, admission: p.admission });

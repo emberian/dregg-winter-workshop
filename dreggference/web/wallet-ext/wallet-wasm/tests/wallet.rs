@@ -1317,6 +1317,56 @@ fn two_input_spend_and_eight_to_one_consolidate_end_to_end() {
     let unspent: Vec<_> = held.as_array().unwrap().iter().filter(|h| !h["spent"].as_bool().unwrap()).collect();
     assert_eq!(unspent.len(), 1);
     assert_eq!(unspent[0]["amount"], json!("400000000"));
+
+    // 3. On an L1 proof-settled account (`exit.legs = true`, `SPEND_KEY_SBF`), 8-to-1 consolidation is
+    //    explicitly refused, while cascading 2-in `shieldedRenew` (`Op::Renew`, opcode 2) merges all 4
+    //    0.1 SOL dust notes down to a single 0.4 SOL note that can exit the full balance minus fee!
+    let mut l1_of = of.clone();
+    l1_of["exit"]["legs"] = json!(true);
+    let l1_cons = json!({ "shieldedConsolidate": { "of": l1_of, "asset": "0" } });
+    assert!(review(&l1_cons)["refused"].as_str().unwrap().contains("does not support 8-to-1 consolidation"));
+    let l1_frag = json!({ "shieldedExit": { "of": l1_of, "to": hex(&[0xab; 32]), "lamports": "340000000", "fee": "10000000" } });
+    assert!(review(&l1_frag)["refused"].as_str().unwrap().contains("merge notes two at a time first, or send it in parts, two notes at a time"));
+    assert!(review(&json!({ "shieldedRenew": { "of": l1_of } }))["refused"].as_str().unwrap().contains("nullifier or an asset"));
+    assert!(review(&json!({ "shieldedRenew": { "of": l1_of, "secondNullifier": hex(&[1; 32]) } }))["refused"].as_str().unwrap().contains("requires nullifier"));
+
+    let mut cur = l1_of;
+    for step in 0..3 {
+        let req = json!({ "shieldedRenew": { "of": cur, "asset": "0" } });
+        let rr = review(&req);
+        assert_eq!(rr["refused"], Value::Null, "merge step {step}: {rr}");
+        assert!(text_of(&rr).contains("Merges: 2 notes into"), "{}", text_of(&rr));
+        let rs = sign(&req, &rr["shown"]).unwrap();
+        let nf0 = rs["nullifier"].as_str().unwrap().to_string();
+        let nf1 = rs["secondNullifier"].as_str().unwrap().to_string();
+        assert_ne!(nf0, nf1);
+        let job_bytes = take_job().expect("2-in renew job");
+        let job = Job::from_bytes(&job_bytes).unwrap();
+        assert_eq!(job.spending.out, 0);
+        assert!(job.spending.second.is_some());
+        let proved = Spend::from_bytes(&solana2_prover::prove(&job_bytes).unwrap()).unwrap();
+        assert_eq!(hex(&proved.nullifiers[0]), nf0);
+        assert_eq!(hex(&proved.nullifiers[1]), nf1);
+        proved.check_for(&job.spending.scope, 0, &job.spending.binding, job.profile, true).unwrap();
+        cur["leaves"].as_array_mut().unwrap().extend(proved.made.iter().map(|cm| json!(hex(cm))));
+        cur["records"].as_array_mut().unwrap().push(rs["change"].clone());
+        cur["spent"].as_array_mut().unwrap().extend([json!(nf0), json!(nf1)]);
+    }
+    let final_held = ask1("holdings", json!({ "of": cur, "pins": pins() })).unwrap();
+    let final_unspent: Vec<_> = final_held.as_array().unwrap().iter().filter(|h| !h["spent"].as_bool().unwrap() && h["amount"] != json!("0")).collect();
+    assert_eq!(final_unspent.len(), 1);
+    assert_eq!(final_unspent[0]["amount"], json!("400000000"));
+    assert!(review(&json!({ "shieldedRenew": { "of": cur, "asset": "0" } }))["refused"].as_str().unwrap().contains("at least 2 unspent notes"));
+    // Self-merge refusal via explicit duplicate nullifier:
+    let self_check = shielded();
+    let one_offer = sign(&swap(&self_check), &review(&swap(&self_check))["shown"]).unwrap();
+    drop(take_job());
+    let dup = json!({ "shieldedRenew": { "of": self_check, "nullifier": one_offer["nullifier"], "secondNullifier": one_offer["nullifier"] } });
+    assert!(review(&dup)["refused"].as_str().unwrap().contains("cannot merge a note with itself"));
+    // Full balance exit minus 5,000-lamport fee now succeeds on L1 in a single spend!
+    let full_exit = json!({ "shieldedExit": { "of": cur, "to": hex(&[0xab; 32]), "lamports": "399995000", "fee": "5000" } });
+    let er = review(&full_exit);
+    assert_eq!(er["refused"], Value::Null, "{er}");
 }
 
 #[test]

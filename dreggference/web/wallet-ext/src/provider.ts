@@ -83,8 +83,8 @@ export type ShieldedFeature = { readonly [Shielded]: {
    * Leave both flags absent for owner collection. Only useKeeper enables immediate settlement on a per-leg vault.
    * On a deferred vault, collectForMe instead asks to disclose the opening to the pinned node for unattended collection. */
   readonly swap: (input: { account: WalletAccount; of: ShieldedAccount; sell: boolean; amount: bigint; least: bigint; until: bigint; useKeeper?: boolean; collectForMe?: boolean; tradeNow?: boolean; to?: Uint8Array; avoid?: readonly string[]; gate?: Policy }) => Promise<SubmittedOrder>;
-  /** Take back an offer that was not filled: the note with this nullifier becomes a new one, and the offer is good for nothing. */
-  readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier: string; gate?: Policy }) => Promise<ProvedSpend>;
+  /** Take back an offer that was not filled, or merge two unspent notes of `asset` via 2-in `Op::Renew` on L1. */
+  readonly renew: (input: { account: WalletAccount; of: ShieldedAccount; nullifier?: string; secondNullifier?: string; asset?: string; avoid?: readonly string[]; gate?: Policy }) => Promise<ProvedSpend>;
   /** An order of the hall of baskets that a note pays for. */
   readonly basket: (input: { account: WalletAccount; of: ShieldedAccount; basket: Record<string, unknown> }) => Promise<ProvedSpend>;
   /** Take `lamports` out to the address `to` on L1. */

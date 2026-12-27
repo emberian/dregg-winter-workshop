@@ -1448,3 +1448,65 @@ test("takeName v2 accepts multi-segment SDSI paths and dotted/prefixed web handl
   assert.equal(approved[4].origin, "ember.software");
   assert.equal(approved[4].evaluatedOrigin, "ember.software");
 });
+
+test("mergeNotes preserves gated cleanliness, stops cleanly around open-offer notes, and exit cascades /renew", async () => {
+  let holdings = [
+    { commitment: "aa".repeat(32), leafIndex: "0", asset: "0", amount: "4000000", spent: false },
+    { commitment: "bb".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },
+    { commitment: "cc".repeat(32), leafIndex: "2", asset: "0", amount: "5000000", spent: false },
+  ];
+  const openOffer = { id: "o1", at: 1, title: "Private swap", status: "done", detail: "", offer: { sell: false, amount: "5000000", least: "1", intent: "dd".repeat(32), nullifier: "ee".repeat(32), until: "99" } };
+  const net = { batches: 2, exits: { 2: [pays(10000000)] }, state: { of: { account: h(32), asset: "7", pool: h(50), leaves: [], spent: [], records: [], exit: { legs: true } } } };
+  const { wallet, ledger } = played(net, [openOffer]);
+  const baseFetch = globalThis.fetch;
+  const renews = [], exits = [];
+  let gated = true;
+  globalThis.fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (p === "/credentials") {
+      if (!gated) return new Response(JSON.stringify({ error: "none" }), { status: 404 });
+      return Response.json({ ok: { issuer: h(32), venues: { pool: { venue: h(32), schema: "1", must_show: "0", shown: [null, null, null, null, null], range: ["18", "150"], association: 6, profile: "standard128" } } } });
+    }
+    if (p === "/renew") { renews.push(JSON.parse(init.body)); net.batches++; return Response.json({ ok: { seq: String(net.batches - 1) } }); }
+    if (p === "/exit") { exits.push(JSON.parse(init.body)); net.batches++; return Response.json({ ok: { seq: String(net.batches - 1) } }); }
+    return baseFetch(url, init);
+  };
+  wallet.holdings = async () => holdings;
+  const approved = [];
+  wallet.approve = async req => {
+    approved.push(req);
+    if (req.shieldedRenew) {
+      if (holdings.length <= 2) throw new Error("need at least 2 unspent notes of this asset to merge");
+      holdings = [
+        { commitment: "ff".repeat(32), leafIndex: "3", asset: "0", amount: String(BigInt(holdings[0].amount) + BigInt(holdings[1].amount)), spent: false },
+        ...holdings.slice(2),
+      ];
+      return { spend: "01", change: { commitment: "ff".repeat(32) }, admission: req.shieldedRenew.gate ? "ad" : undefined };
+    }
+    if (req.shieldedExit) {
+      return { spend: "02", change: { commitment: "00".repeat(32) } };
+    }
+    throw new Error("unexpected request");
+  };
+
+  // N1 + N2: On a gated pool, mergeNotes passes gate (preserving cleanliness) and stops cleanly at targetNotes = 1 when the remaining note is locked by an open offer.
+  const merged = await ledger.mergeNotes("0", 1);
+  assert.equal(merged.status, "done");
+  assert.equal(renews.length, 1);
+  assert.equal(renews[0].admission, "ad", "gated merge must carry credential admission so merged note stays clean");
+  assert.ok(approved[0].shieldedRenew.gate, "shieldedRenew must request gate on gated pool");
+  assert.deepEqual(approved[0].shieldedRenew.avoid, ["ee".repeat(32)]);
+
+  // Cascading exit: 3 small notes on ungated pool (0.004 + 0.003 + 0.005 = 0.012 SOL) exiting 0.010 SOL auto-merges 1 step before /exit.
+  gated = false;
+  holdings = [
+    { commitment: "aa".repeat(32), leafIndex: "0", asset: "0", amount: "4000000", spent: false },
+    { commitment: "bb".repeat(32), leafIndex: "1", asset: "0", amount: "3000000", spent: false },
+    { commitment: "cc".repeat(32), leafIndex: "2", asset: "0", amount: "5000000", spent: false },
+  ];
+  net.exits[net.batches + 1] = [pays(10000000)];
+  const exited = await ledger.exit(base58, 10_000_000n);
+  assert.equal(exited.status, "done");
+  assert.equal(renews.length, 2, "exit auto-merged once before submitting /exit");
+  assert.equal(exits.length, 1);
+});

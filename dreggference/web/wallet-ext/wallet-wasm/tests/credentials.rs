@@ -327,6 +327,23 @@ fn a_gated_swap_is_proved_with_its_admission_and_of_a_note_the_venue_takes() {
     };
     assert!(text_of(&review(&renew(&sets))).contains("Region: shown as it is: 756"));
     assert!(refused(&renew(&none)).contains("not in the venue's clean set"));
+    // Two-input merge via shieldedRenew with a gate proves innocence for both merged notes,
+    // and refuses when fewer than two clean notes exist in the venue's clean set.
+    let gated_merge = |sets: &SetLists| {
+        let mut r = swap(Some(sets), &alice);
+        let gate = r["submitFlowOrder"]["gate"].take();
+        json!({ "shieldedRenew": { "of": of, "asset": "0", "gate": gate } })
+    };
+    let gm = review(&gated_merge(&sets));
+    assert_eq!(gm["refused"], Value::Null, "{gm}");
+    assert!(text_of(&gm).contains("Merges: 2 notes into") && text_of(&gm).contains("Region: shown as it is: 756"), "{}", text_of(&gm));
+    let gs = authorize(&gated_merge(&sets), &gm["shown"], 5).unwrap();
+    assert!(gs["nullifier"].is_string() && gs["secondNullifier"].is_string() && gs["nullifier"] != gs["secondNullifier"]);
+    let gjob = take_job().expect("gated 2-in renew job");
+    let gproved = parts(&prove(&gjob).unwrap());
+    assert_eq!(gproved.len(), 2, "gated 2-in renew emits both spend and admission proofs");
+    let (_, one_clean) = shielded(&[7, 9], &[]);
+    assert!(refused(&gated_merge(&one_clean)).contains("at least 2 unspent notes"));
     // With no venue the same swap takes the note of 3 SOL, and what was shown with one does not approve it.
     let mut plain = request.clone();
     plain["submitFlowOrder"].as_object_mut().unwrap().remove("gate");

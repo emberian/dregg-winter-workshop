@@ -23,7 +23,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use crate::engine::shielded_note::{
     CONSOLIDATE_MAX_INPUTS, ConsolidateJob, Consolidating, Job, Owned, PROFILES, SPEND_KEY_SBF, ShieldedKey, Spending, WayOut,
-    Offer, FlowOrderCrowd, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, flow_order_binding_with, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes, scope, seal_flow_amount,
+    Offer, FlowOrderCrowd, intent_notes_from_total, swap_binding, consolidate_binding, exit_binding, exit_notes_from_total, flow_order_binding_with, flow_order_notes_from_total, note_asset, pay_binding, pay_to, renew_binding, renew_notes_from_total, scope, seal_flow_amount,
 };
 use crate::credentials::{Gate, Gated, Sets};
 use crate::engine::credentials::GatedSpend;
@@ -37,6 +37,8 @@ use crate::solana::{account, sol};
 
 /// Amounts of a step ledger are below this (`step::LIMIT`).
 const LIMIT: u64 = 1 << 62;
+/// Must stay in sync with `NEED_TWO_NOTES` in `dreggference/web/wallet-ext/src/ledger.ts`.
+const NEED_TWO_NOTES: &str = "need at least 2 unspent notes of this asset to merge";
 /// Maximum single-order lot count admissible by `PanZk.Pool.FlowOrderAdmission` (`flow_admit::FLOW_ADMIT_MAX_LOTS`).
 const FLOW_ADMIT_MAX_LOTS: u64 = 1 << 30;
 
@@ -237,12 +239,16 @@ record! {
 }
 
 record! {
-    /// Take back an offer that was not filled: its note becomes a new one of this wallet, and the offer is good for nothing.
+    /// Take back an offer that was not filled, or merge two unspent notes of the same asset
+    /// into one fresh note (`2-in / 3-out Pool5Spend`, settling on L1 via `Op::Renew`).
     #[derive(Clone, Debug)]
     pub struct Renew {
         of: Shielded,
-        nullifier: Hex<32>,
-        /// With it the new note is as clean at the venue as the old one.
+        nullifier: Option<Hex<32>>,
+        second_nullifier: Option<Hex<32>>,
+        asset: Option<Num>,
+        avoid: Option<Vec<Hex<32>>>,
+        /// With it the new note is as clean at the venue as the old one(s).
         gate: Option<Gate>,
     }
 }
@@ -674,10 +680,15 @@ impl Shielded {
         if eligible_sum >= u128::from(amount) {
             let held = u64::try_from(eligible_sum).unwrap_or(u64::MAX);
             return Err(format!(
-                "your wallet holds {} across {} unspent notes, but no 1 or 2 notes cover {}; consolidate up to 8 notes first",
+                "your wallet holds {} across {} unspent notes, but no 1 or 2 notes cover {}; {}",
                 of_asset(asset, held),
                 eligible.len(),
                 of_asset(asset, amount),
+                if self.key().on_l1() {
+                    "merge notes two at a time first, or send it in parts, two notes at a time"
+                } else {
+                    "consolidate up to 8 notes first"
+                },
             ));
         }
         let all_has_1_or_2 = all.iter().any(|m| m.owned.note.amount >= amount)
@@ -1092,28 +1103,144 @@ impl Renew {
     pub fn plan(&self, pins: &Pins, me: &Account, keys: &NoteKeys) -> Result<Plan, String> {
         let at = self.of.scope(pins)?;
         let binding = renew_binding(&at);
-        let mine = self.of.mine(keys, &at).into_iter().find(|m| m.nullifier == self.nullifier.0 && !m.spent);
-        let mine = mine.ok_or("no unspent note of this wallet has that nullifier: the offer was filled, or taken back before")?;
-        if sets_of(&self.gate)?.is_some_and(|s| !s.takes(mine.at, &mine.owned.note.commitment())) {
-            return Err("the offer's note is not in the venue's clean set, or is in its bad one".into());
+        let sets = sets_of(&self.gate)?;
+        let all = self.of.mine(keys, &at);
+        let picked = match self.nullifier {
+            Some(nf1) => {
+                let first = all
+                    .iter()
+                    .find(|m| m.nullifier == nf1.0 && !m.spent)
+                    .cloned()
+                    .ok_or("no unspent note of this wallet has that nullifier: the offer was filled, or taken back before")?;
+                let second = match self.second_nullifier {
+                    None => None,
+                    Some(nf2) => {
+                        if nf2.0 == nf1.0 {
+                            return Err("cannot merge a note with itself".into());
+                        }
+                        let sec = all
+                            .iter()
+                            .find(|m| m.nullifier == nf2.0 && !m.spent)
+                            .cloned()
+                            .ok_or("no unspent note of this wallet has that second nullifier")?;
+                        if sec.at == first.at {
+                            return Err("cannot merge a note with itself".into());
+                        }
+                        if sec.owned.note.asset_id != first.owned.note.asset_id {
+                            return Err("cannot merge notes of different assets".into());
+                        }
+                        if !first.owned.note.is_standard() || !sec.owned.note.is_standard() {
+                            return Err("only standard notes can be merged".into());
+                        }
+                        Some(sec)
+                    }
+                };
+                if sets.is_some_and(|s| {
+                    !s.takes(first.at, &first.owned.note.commitment())
+                        || second.as_ref().is_some_and(|b| !s.takes(b.at, &b.owned.note.commitment()))
+                }) {
+                    return Err(if second.is_some() {
+                        "a note to merge is not in the venue's clean set, or is in its bad one"
+                    } else {
+                        "the offer's note is not in the venue's clean set, or is in its bad one"
+                    }
+                    .into());
+                }
+                Pick { first, second }
+            }
+            None => {
+                if self.second_nullifier.is_some() {
+                    return Err("secondNullifier requires nullifier".into());
+                }
+                let asset = self.asset.ok_or("name a note nullifier or an asset to merge")?.0;
+                if asset != 0 && asset != self.of.asset.0 {
+                    return Err("an asset that this shielded account does not hold".into());
+                }
+                let avoid = self.avoid.as_deref().unwrap_or(&[]);
+                let mut candidates: Vec<Mine> = all
+                    .into_iter()
+                    .filter(|m| {
+                        !m.spent
+                            && m.owned.note.asset_id == note_asset(asset)
+                            && m.owned.note.is_standard()
+                            && m.owned.note.amount > 0
+                            && !avoid.iter().any(|n| n.0 == m.nullifier)
+                            && sets.is_none_or(|s| s.takes(m.at, &m.owned.note.commitment()))
+                    })
+                    .collect();
+                candidates.sort_by_key(|m| (m.owned.note.amount, m.at));
+                let mut pair = Vec::with_capacity(2);
+                for m in candidates {
+                    if pair.iter().any(|p: &Mine| p.at == m.at) {
+                        continue;
+                    }
+                    pair.push(m);
+                    if pair.len() == 2 {
+                        break;
+                    }
+                }
+                if pair.len() < 2 {
+                    return Err(NEED_TWO_NOTES.into());
+                }
+                let second = pair.pop().expect("two notes");
+                let first = pair.pop().expect("first note");
+                Pick { first, second: Some(second) }
+            }
+        };
+        let asset = [0, self.of.asset.0]
+            .into_iter()
+            .find(|a| note_asset(*a) == picked.first.owned.note.asset_id)
+            .ok_or("a note of another asset")?;
+        let has = picked.total()?;
+        if has >= LIMIT {
+            return Err("merged notes exceed the ledger limit".into());
         }
-        let asset = [0, self.of.asset.0].into_iter().find(|a| note_asset(*a) == mine.owned.note.asset_id).ok_or("a note of another asset")?;
-        let fresh = Fresh { keys, of: vec![&mine.nullifier[..], &binding[..], &[]] };
-        let has = mine.owned.note.amount;
+        let fresh = Fresh::for_pick(keys, &picked, &binding, &[]);
         let (keep, kept) = fresh.change(asset, has)?;
         let rest = (keep.0, fresh.bytes(b"rest")[..24].try_into().expect("24 bytes"));
-        let made = renew_notes(&mine.owned, has, keep, rest).ok_or("more than the note has")?;
+        let made = renew_notes_from_total(picked.first.owned.note.asset_id, has, has, keep, rest).ok_or("more than the note has")?;
         let tree = self.of.tree().ok_or("the account's notes are no tree")?;
-        let spending = Spending::new(at, binding, &mine.owned, mine.at, &tree, made, 0).ok_or("the note is not in the tree")?;
-        let mut effects = vec![
-            effect(Level::Receive, "Takes back", format!("{}, to a new address of this wallet", of_asset(asset, has))),
-            info("The offer", "no batch can fill it after this"),
-            info("Fee", "none"),
-        ];
+        let spending = picked.spending(at, binding, &tree, made, 0)?;
+        let merging = picked.second.is_some();
+        let mut effects = if merging {
+            vec![
+                effect(Level::Receive, "Merges", format!("2 notes into {} at a new address of this wallet", of_asset(asset, has))),
+                info("Fee", "none"),
+            ]
+        } else {
+            vec![
+                effect(Level::Receive, "Takes back", format!("{}, to a new address of this wallet", of_asset(asset, has))),
+                info("The offer", "no batch can fill it after this"),
+                info("Fee", "none"),
+            ]
+        };
         let gate = gated(&self.gate, &mut effects)?;
         effects.extend(self.of.about(&me.public_key.0));
-        let public = Public { offer: None, flow_ciphertext: None, clearing_fee: None, keeper_cap: None, venue_id: None, until: None, crowd: None, payout: None, change: kept, nullifier: Hex(mine.nullifier), second_nullifier: None, root: Hex(spending.root), locked: None };
-        Ok(Plan { title: "Take back an offer", effects, public, profile: self.of.profile.of(), circuit: self.of.key().spend_circuit(), spending, gate, flow: None })
+        let public = Public {
+            offer: None,
+            flow_ciphertext: None,
+            clearing_fee: None,
+            keeper_cap: None,
+            venue_id: None,
+            until: None,
+            crowd: None,
+            payout: None,
+            change: kept,
+            nullifier: Hex(picked.first.nullifier),
+            second_nullifier: picked.second_nullifier(),
+            root: Hex(spending.root),
+            locked: None,
+        };
+        Ok(Plan {
+            title: if merging { "Merge two private notes" } else { "Take back an offer" },
+            effects,
+            public,
+            profile: self.of.profile.of(),
+            circuit: self.of.key().spend_circuit(),
+            spending,
+            gate,
+            flow: None,
+        })
     }
 }
 

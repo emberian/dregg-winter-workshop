@@ -39,15 +39,25 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
   const [eyes, setEyes] = createSignal<"mine" | "all">("mine");
   const pool = () => chain.state()?.pool, asset = () => chain.state()?.of?.asset ?? null;
   const live = createMemo(() => session.view()?.notes.filter(n => !n.spent) ?? []);
-  const held = (native: boolean) => live().filter(n => n.asset === (native ? "0" : asset())).reduce((s, n) => s + BigInt(n.amount), 0n);
+  const notesOf = (native: boolean) => live().filter(n => n.asset === (native ? "0" : asset()) && BigInt(n.amount) > 0n);
+  const held = (native: boolean) => notesOf(native).reduce((s, n) => s + BigInt(n.amount), 0n);
+  const count = (native: boolean) => notesOf(native).length;
   const shown = () => session.showing() && session.view() !== undefined;
   const price = () => { const l = pool(); return l && BigInt(l.lamports) > 0n && BigInt(l.tokens) > 0n ? Number(l.tokens) / 1e6 / (Number(l.lamports) / 1e9) : undefined; };
   const show = doing(session.show);
   const test = doing(async () => { const e = await session.act(x => x.faucet()); if (!session.showing()) await session.show(); return e; });
+  const mergeSol = doing(() => session.act(x => x.mergeNotes("0")));
+  const mergeToken = doing(() => {
+    const id = asset();
+    if (!id) throw new Error("No token asset on this network.");
+    return session.act(x => x.mergeNotes(id));
+  });
   // The wallet in this page is this page. The extension shows its notes to no site that its user has not let see them.
   createEffect(on(() => kind !== "pool" && session.view() !== undefined && !session.elsewhere() && !session.showing() && !session.hasExtension() && !!chain.state()?.of, yes => { if (yes) void show.start(); }));
   const hand: Hand = {
     held: native => shown() ? held(native) : undefined,
+    count: native => shown() ? count(native) : 0,
+    merge: native => native ? mergeSol : mergeToken,
     show, test,
     add: () => proved() ? () => {
       if (kind === "balance") setWay("add");
@@ -115,7 +125,9 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
       <Show when={session.me() && !session.elsewhere()}><Panel title="Your notes">
         <Discovery chain={chain} session={session} />
         <Switch fallback={<><Tabs name="Whose eyes" of={[["mine", "What you see"], ["all", "What everybody sees"]]} value={eyes()} set={setEyes} />
-          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><details><summary>Commitment</summary><Copy text={n.commitment} what="the note's commitment" /></details></li>}</For></ul></Show></>}>
+          <Show when={eyes() === "mine"} fallback={<Outside chain={chain} session={session} />}><ul class="notes"><For each={session.view()!.notes}>{n => <li data-spent={n.spent || undefined}><strong>{money(n.asset, n.amount, asset())}</strong><span>note {n.leafIndex}{n.spent ? ", spent" : ""}</span><details><summary>Commitment</summary><Copy text={n.commitment} what="the note's commitment" /></details></li>}</For></ul>
+          <Show when={count(true) > 2}><Go of={mergeSol} name={`Merge ${count(true)} SOL notes`} busy="Merging notes…" quiet /></Show>
+          <Show when={count(false) > 2}><Go of={mergeToken} name={`Merge ${count(false)} ${TOKEN} notes`} busy="Merging notes…" quiet /></Show></Show></>}>
           <Match when={bad(session.view()?.batch)}>{error => <p class="banner" role="alert">Couldn’t verify notes. {error()}</p>}</Match>
           <Match when={!session.showing()}><p class="empty">Your wallet finds your notes by trying each payment on the ledger with its key. This page then sees which ones are yours.</p><Go of={show} name="Show my notes" quiet /></Match>
           <Match when={!session.view()}><p class="empty"><span class="skeleton wide" /></p></Match>
@@ -150,7 +162,7 @@ export function Cash(p: { chain: Chain; session: Session; kind: "notes" | "pool"
 }
 
 /** What the wallet has to give, and how it comes to have something. */
-type Hand = { held: (native: boolean) => bigint | undefined; show: Doing; test: Doing;
+type Hand = { held: (native: boolean) => bigint | undefined; count: (native: boolean) => number; merge: (native: boolean) => Doing; show: Doing; test: Doing;
   /** To the form by which the public account pays into notes, where a wallet gets its first ones so. */
   add: () => (() => void) | undefined };
 /** The action's button, or what comes before it: a wallet, a look at its notes, or something in it. */
@@ -425,24 +437,36 @@ function Add(p: { session: Session }) {
 
 function Send(p: { session: Session; hand: Hand }) {
   const [amount, setAmount] = createSignal(""), to = addressed(p.session, "solana");
+  const sendAmount = () => units(amount(), 9);
+  const sendable = () => { const h = p.hand.held(true); return h === undefined ? undefined : h > FEE ? h - FEE : 0n; };
   const go = doing(async () => {
-    const n = units(amount(), 9);
+    const n = sendAmount();
     if (!n) throw new Error("Enter an amount of SOL above zero.");
     const target = await to.solanaAddress();
-    return p.session.act(x => x.exit(target, n));
+    const detail = await p.session.act(x => x.exit(target, n));
+    setAmount("");
+    return detail || "Sent. Solana pays it out once the batch has settled.";
   });
   return <><div class="form" onInput={go.clear}>
-    <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={p.hand.held(true)} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
-    <Show when={p.hand.held(true)}>{held => <>
-      <Show when={p.session.view()?.notes.some(n => !n.spent && n.asset === "0" && BigInt(n.amount) === units(amount(), 9))}>
+    <Sum name="You send" label="Amount" of="SOL" value={amount()} set={setAmount} most={sendable()} has={p.hand.held(true) === undefined ? undefined : dial(p.hand.held(true)!, 9) + " SOL"} />
+    <Show when={p.hand.count(true) > 2}>
+      <p class="fine" role="status">Your SOL is spread across {p.hand.count(true)} notes; sending more than two notes cover merges notes two at a time automatically.</p>
+    </Show>
+    <Lines of={[
+      ["Fee", sol(FEE), "quiet"],
+      sendAmount() ? ["Total from notes", sol(sendAmount()! + FEE)] : false,
+    ]} />
+    <Show when={sendable()}>{cap => <>
+      <Show when={sendAmount() !== undefined && p.session.view()?.notes.some(n => !n.spent && n.asset === "0" && (BigInt(n.amount) === sendAmount() || BigInt(n.amount) === sendAmount()! + FEE))}>
         <p class="notice" role="status">This matches an entire note. A public deposit for the same amount could identify you.</p>
       </Show>
-      <div class="actions"><For each={denominations.filter(n => n <= held())}>{n =>
+      <div class="actions"><For each={denominations.filter(n => n <= cap())}>{n =>
         <button type="button" onClick={() => { setAmount(decimal(n, 9)); go.clear(); }}>{sol(n)}</button>}</For></div>
       <p class="fine">Choose a round amount to leave change in the pool. Timing and repeated transfers can still link deposits and exits.</p>
     </>}</Show>
     <To session={p.session} of={to} name="To the Solana address" placeholder="Any address, or @name" />
     <Do session={p.session} hand={p.hand}><Go of={go} name="Send to Solana" busy="Proving on this device…" /></Do></div>
+    <p class="fine">Only SOL can leave to Solana here. Private {TOKEN} stays in notes until you swap it to SOL.</p>
     <p class="fine">The amount and recipient are public on Solana. The payment must be collected after settlement. Collecting it yourself under <a href="#/you/crossing">Move SOL</a> also reveals your wallet address on Solana.</p></>;
 }
 

@@ -97,6 +97,7 @@ async function own(m: Record<string, unknown>): Promise<unknown> {
     case "tradeNowFlow": return l.tradeNowFlow(String(m.id));
     case "decideWaitingFlow": return l.decideWaitingFlow(String(m.id));
     case "renew": return l.renew(String(m.id));
+    case "mergeNotes": return l.mergeNotes(String(m.asset));
     case "shield": return l.shield(amount("amount"));
     case "exit": return l.exit(String(m.address), amount("amount"));
     case "open": return l.open();
