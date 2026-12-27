@@ -14,7 +14,7 @@ use dsig_solana_wire::{
 use ed25519_dalek::SigningKey;
 use panzk_zkvm::{
     sbpf_zk_exec::{
-        SbpfVersion,
+        self, SbpfVersion,
         cpi::{Program, Programs, RENT, Reserved},
         insn,
     },
@@ -608,7 +608,7 @@ fn e14_e20_e22_executed_close_posts_and_multi_claim_offset() {
             .call(dg(&h_key), 0, dg(&h_key), runs[0].transaction())
             .unwrap();
         // Positive control: full 7-key registry + matched 1-claim batch & 1 run succeeds cleanly.
-        let closed_ok = close_posts(
+        let (closed_ok, _) = close_posts(
             &keys,
             &chain,
             sbpf_evidence_book(),

@@ -491,7 +491,7 @@ fn a_prover_refuses_what_is_no_job_and_sets_that_do_not_take_the_note() {
     assert!(prove(&h.to_bytes().unwrap()).unwrap_err().contains("bad set"));
     (h.sets.bad, h.sets.clean) = (vec![], vec![]);
     assert!(prove(&h.to_bytes().unwrap()).unwrap_err().contains("clean set"));
-    let c = HeldCheck { profile: h.notes[0].profile, depth: 6, sets: solana2_wallet::engine::credentials::Sets { clean_root: [0; 32], bad_gap_root: [0; 32] }, scope: [0; 32], anchor: [0; 32], memo: [1; 32], name: [0; 32], innocence: vec![0; 40] };
+    let c = HeldCheck { profile: h.notes[0].profile, depth: 6, sets: solana2_wallet::engine::credentials::Sets { clean_root: [0; 32], bad_gap_root: [0; 32] }, scope: [0; 32], anchor: [0; 32], memo: [1; 32], name: [0; 32], innocence: vec![0; 40], mode: 2 };
     assert!(check(&c.to_bytes()).is_err() && Innocence::from_bytes(&[]).is_none());
 }
 
