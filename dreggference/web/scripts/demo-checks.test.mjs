@@ -7,7 +7,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { nextReads } from "./market-responses.mjs";
-import { localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+import { flowQuote, flowLimit } from "../src/flow-order.ts";
+import { units } from "../wallet-ext/src/wire.ts";
+import { DEMO_BUY_SOL, localProofEnv, checkClearing, flowEvidence, observeCollection, observeSwap, proofNetwork, readyNode } from "./demo-checks.mjs";
+
+test("demo buyers can afford one lot at the initial proof pool price in both editors", () => {
+  const ladder = { size: "4096", base: "284", step: "284" }, sol = 400_000_000_000n, usd = 90_000_000_000n;
+  const quote = n => flowQuote(ladder, false, n, 0n, sol, usd);
+  assert.equal(quote(4_000_000n), undefined);
+  const budget = units(DEMO_BUY_SOL, 9), q = quote(budget);
+  assert.equal(q.lots, 1n);
+  const denom = sol * 18n;
+  for (const minimum of [q.pays * 99n / 100n, (budget * usd * 16n + denom - 1n) / denom]) {
+    const limit = flowLimit(ladder, false, budget, minimum);
+    assert.equal(limit.lots, 1n);
+    assert.ok(limit.tick >= q.tick, "buy limit must reach the current pool price");
+  }
+});
 
 const input = "aa".repeat(32), escrow = "bb".repeat(32);
 const receipt = { money: "cc".repeat(32), goods: "dd".repeat(32) };

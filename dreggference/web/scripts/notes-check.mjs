@@ -4,7 +4,8 @@
 //   NODE_PATH=~/tools/playwright/node_modules node scripts/notes-check.mjs --site https://HOST [--shots DIR] [--minutes 10] [--keep FILE] [--browser webkit|firefox]
 // --keep writes the recovery code to a file of a test network's, for `solana-squared escape --notes`.
 import assert from "node:assert/strict";
-import { openDialogs, optionalLine, readyNode } from "./demo-checks.mjs";
+import { flowProof } from "../src/lib/settlement.ts";
+import { DEMO_BUY_SOL, openDialogs, optionalLine, readyNode } from "./demo-checks.mjs";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -20,6 +21,7 @@ const until = async (what, f, within = PATIENCE) => { for (const end = Date.now(
 const answer = async r => { const v = await r.json(); if (v.error) throw new Error(typeof v.error === "string" ? v.error : v.error.message); return v.ok ?? v.result; };
 const ask = path => fetch(SITE + "/node" + path).then(answer), network = await ask("/network");
 assert(network.notes && network.settledBy === "proof", "a network with private notes that Solana checks by proof");
+assert.ok(network.flow && flowProof(await ask("/state")), "private swaps require L1 proof coverage for this notes account");
 const rpc = (method, ...params) => fetch(network.rpc, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then(answer);
 const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const base58 = b => { let n = BigInt("0x" + b.toString("hex")), s = ""; for (; n; n /= 58n) s = DIGITS[Number(n % 58n)] + s; return "1".repeat(b.findIndex(x => x)) + s; };
@@ -63,7 +65,7 @@ try {
 
   await ana.page.getByRole("link", { name: "Trade with private notes" }).click();
   const trade = ana.page.getByRole("region", { name: "Private order" });
-  await trade.getByLabel("Give", { exact: true }).fill("0.004");
+  await trade.getByLabel("Give", { exact: true }).fill(DEMO_BUY_SOL);
   await until("a price", async () => { await ana.well(); return (await ana.page.getByText(/^1 SOL = /).count()) > 0; });
   if ((await ask("/state")).of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
@@ -71,7 +73,7 @@ try {
   await until("the wallet to show the order", async () => { await ana.well(); return dialog.isVisible(); });
   const review = await dialog.innerText();
   assert.match(review, /^Submit a shielded flow order/);
-  assert.match(review, /Gives at most\s+0\.004 SOL, of a shielded note/);
+  assert.match(review, /Gives at most\s+0\.005 SOL, of a shielded note/);
   await ana.press("Approve");
   await until("the private order receipt", async () => {
     await ana.well();
@@ -85,7 +87,7 @@ try {
   });
   if (await collect.isVisible()) await collect.click();
   await ana.has("test dollars", all => sum(all, "tUSD") > 0);
-  await ana.shot("2-swapped"); step(`ana swapped 0.004 SOL in private for ${(await ana.notes()).find(t => t.endsWith("tUSD"))}`);
+  await ana.shot("2-swapped"); step(`ana swapped up to ${DEMO_BUY_SOL} SOL in private for ${(await ana.notes()).find(t => t.endsWith("tUSD"))}`);
 
   const to = base58(Buffer.from(generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x, "base64url")), before = sum(await ana.notes(), "SOL");
   await ana.press("Send to Solana"); await ana.page.getByLabel("Amount").first().fill("0.003"); await ana.page.getByLabel("To the Solana address").fill(to); await ana.page.locator(".card .go").getByRole("button", { name: "Send to Solana", exact: true }).click();

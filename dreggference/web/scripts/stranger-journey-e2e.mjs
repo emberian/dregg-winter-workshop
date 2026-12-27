@@ -16,8 +16,9 @@
 //     --localnet --bin target/release/solana-squared [--profile samasika] [--execution l1-proof] \
 //     [--gated-pool] [--program VAULT_SO] [--dist DIR] [--shots DIR]
 import assert from "node:assert/strict";
+import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, openDialogs, optionalLine, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { base58 } from "../wallet-ext/src/wire.ts";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
@@ -163,7 +164,8 @@ try {
   const credentials = net.credentials && directoryProof(initialState, (await fetchJson(nodeUrl + "/names")).key_hex, "credentials");
   if (REQUIRE_CREDENTIALS) assert.ok(credentials, "the node must prove credential changes on L1");
   if (REQUIRE_AGENT) assert.equal(net.agents, true, "--require-agent set but /network reports agents=false");
-  if (REQUIRE_FLOW) assert.ok(net.flow && net.notes && initialState.of, "--require-flow needs a shielded account with private orders");
+  const orders = net.flow && net.notes && flowProof(initialState);
+  if (REQUIRE_FLOW) assert.ok(orders, "--require-flow needs a shielded account with L1-proved private orders");
 
   // --- Launch strictly blank incognito Chromium context (ZERO extension installed) ---
   browser = await chromium.launch({ headless: true });
@@ -222,7 +224,7 @@ try {
   await page.getByRole("navigation", { name: "Quick actions" }).getByRole("link", { name: /^Open (passkey )?wallet$/ }).click();
   await page.getByRole("button", { name: "Open an account here", exact: true }).click();
   await page.getByRole("link", { name: "Your wallet", exact: true }).waitFor();
-  await fundedAccount(page, net, net.oneTime ? 0.005005 : 0, TIMEOUT_MS);
+  await fundedAccount(page, net, net.oneTime ? 0.012005 : 0, TIMEOUT_MS);
   const hasVaultInPage = await page.evaluate(() => Boolean(localStorage.getItem("solana2-cipherclerk/2/vault")));
   assert.equal(hasVaultInPage, true, "embedded in-page wallet vault must be created in incognito storage (zero extension)");
   step("created embedded in-page Cipherclerk wallet with zero browser extension");
@@ -307,13 +309,13 @@ try {
   }
 
   // --- 5. Fund private notes, then trade on the shielded account's own page ---
-  if (net.notes && net.flow && initialState.of) {
+  if (orders) {
     await page.goto(`${siteUrl}/#/you/notes`);
     const cashCard = panel("Manage private notes");
     await cashCard.waitFor();
     if (net.oneTime) {
       await cashCard.getByRole("button", { name: "Add SOL", exact: true }).click();
-      await cashCard.getByLabel("Amount").fill("0.005");
+      await cashCard.getByLabel("Amount").fill("0.012");
       const added = await clickOutcome(cashCard, "Add to your private balance");
       assert.equal(added.is, "done", added.text);
     }
@@ -328,8 +330,8 @@ try {
     const flowPanel = panel("Order breakdown");
     await flowPanel.waitFor();
     const submitBtn = flowPanel.getByRole("button", { name: "Submit private order", exact: true });
-    await page.locator('svg[aria-label="Order limits by price"] circle.viz-knot').nth(3).click();
-    const gives = net.oneTime ? "0.003" : "1";
+    await page.locator('svg[aria-label="Order limits by price"] circle.viz-knot').nth(1).click();
+    const gives = net.oneTime ? DEMO_BUY_SOL : "1";
     await page.getByLabel("Amount to split").fill(gives);
     await submitBtn.waitFor();
     await until("executable order", () => submitBtn.isEnabled());

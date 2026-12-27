@@ -6,6 +6,10 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
+// At localnet genesis a buy costs 4,725,760 lamports per lot. At this
+// budget, the 16/18 limit in the split editor still asks for just one lot.
+export const DEMO_BUY_SOL = "0.005";
+
 // LiteSVM loads the vault and the private-note verifier as separate programs.
 // A packaged demo keeps them together. A source build gives each crate a
 // deploy directory. An explicitly pinned verifier must never be substituted.

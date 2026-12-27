@@ -21,7 +21,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { base58 } from "../wallet-ext/src/wire.ts";
-import { checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, checkClearing, doneAgain, localProxy, observeCollection, observeSwap, openDialogs, optionalLook, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 
 const web = fileURLToPath(new URL("..", import.meta.url)), env = process.env;
 const { chromium } = env.PLAYWRIGHT ? await import(pathToFileURL(env.PLAYWRIGHT).href) : createRequire(import.meta.url)("playwright");
@@ -596,8 +596,8 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   const had = await until("a private SOL note", async () => { const b = await balance(); return b.sol >= 15_000_000 && b; });
   await page.getByRole("link", { name: "Trade with private notes" }).click();
   const trade = v.panel("Private order");
-  await trade.getByLabel("Give", { exact: true }).fill("0.004");
-  await page.getByText(/^1 SOL = /).first().waitFor(batch);
+  await trade.getByLabel("Give", { exact: true }).fill(DEMO_BUY_SOL);
+  await until("a private order price", async () => { await v.noFailure(); return trade.getByText(/^1 SOL = /).count(); });
   const before = await ask("/state"), swap = observeSwap(context, NODE);
   if (before.of.exit?.legs) await trade.getByLabel("Let a keeper collect for me").check();
   const owner = before.of.exit?.legs ? undefined : observeCollection(context, NODE, T);
@@ -607,7 +607,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   await trade.locator(".go").getByRole("button", { name: "Swap", exact: true }).click();
   const dialog = page.locator("dialog main");
   await dialog.waitFor(batch);
-  assert.match(await dialog.innerText(), /Gives at most\s+0\.004 SOL, of a shielded note/);
+  assert.match(await dialog.innerText(), /Gives at most\s+0\.005 SOL, of a shielded note/);
   await page.getByRole("button", { name: "Approve", exact: true }).click();
   await until("private order receipt", async () => { await v.noFailure(); return trade.locator(".outcome[data-is=done]").count(); });
   const response = await swap();
@@ -617,7 +617,7 @@ row("private: SOL swapped for the token out of private notes, and what came of i
   if (await collect.isVisible()) await collect.click();
   await checkClearing(response, NODE, before, net.flow.epochKey, T, owner);
   const has = await until("the wallet shows the private payout", async () => { const b = await balance(); return b.token > had.token && b.sol < had.sol && b; });
-  assert.ok(has.sol >= had.sol - 4_000_000, "the wallet paid more SOL than approved");
+  assert.ok(has.sol >= had.sol - 5_000_000, "the wallet paid more SOL than approved");
   assert.ok(has.token - had.token >= minimum, "the payout fell below the quoted minimum");
   await v.end();
 });

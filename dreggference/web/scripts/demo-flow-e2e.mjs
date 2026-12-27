@@ -19,8 +19,9 @@
 //   NODE_PATH=~/tools/playwright/node_modules \
 //     node dreggference/web/scripts/demo-flow-e2e.mjs --localnet --bin <path/to/solana-squared> [--dist DIR]
 import assert from "node:assert/strict";
+import { flowProof } from "../src/lib/settlement.ts";
 import { directoryProof } from "../src/lib/directory_proof.ts";
-import { checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
+import { DEMO_BUY_SOL, checkClearing, clickOutcome as runAction, fundedAccount, localProxy, getJson as fetchJson, observeCollection, observeSwap, optionalLine, readyNode, waitForSettlement, localProofEnv } from "./demo-checks.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -59,7 +60,7 @@ const WASM_DIR = arg("--wasm") ?? join(webRoot, "src/wasm");
 const SHOTS = arg("--shots");
 const TIMEOUT_MS = Number(arg("--timeout-ms") ?? process.env.DEMO_FLOW_TIMEOUT_MS ?? 300_000);
 if (!Number.isFinite(TIMEOUT_MS) || TIMEOUT_MS <= 0) throw new Error("Invalid --timeout-ms");
-const SWAP_AMOUNT_SOL = arg("--swap-sol") ?? process.env.DEMO_FLOW_SWAP_SOL ?? "0.005";
+const SWAP_AMOUNT_SOL = arg("--swap-sol") ?? process.env.DEMO_FLOW_SWAP_SOL ?? DEMO_BUY_SOL;
 const SHIELD_AMOUNT_SOL = arg("--shield-sol") ?? process.env.DEMO_FLOW_SHIELD_SOL ?? "0.012";
 const PASS = "correct horse battery";
 
@@ -156,6 +157,7 @@ async function verifyNetworkInvariants({ stageUrl, nodeUrl, onionUrl }) {
     assert.equal(status.settled_by, "proof", `GET ${nodeUrl}/status must report settled_by="proof"`);
   }
   const state = await fetchJson(`${nodeUrl}/state`);
+  assert.ok(flowProof(state), "the notes account must support L1-proved swaps");
   assert.ok(state.of && state.of.account, "GET /state must expose live DRGPOOL5 shielded account (`of`)");
   assert.ok(state.pool && BigInt(state.pool.lamports) > 0n && BigInt(state.pool.tokens) > 0n, "GET /state must expose funded pool reserves");
 
@@ -415,11 +417,10 @@ try {
   const openLimits = async () => {
     await tool.waitFor();
     if (!(await tool.evaluate(d => d.open))) await tool.locator("summary").first().click();
+    await tool.locator('svg[aria-label="Order limits by price"] circle.viz-knot').nth(1).click();
   };
   await openLimits();
   const flowPanel = page.getByRole("region", { name: "Order breakdown" });
-  const svgCurve = tool.locator('svg[aria-label="Order limits by price"]');
-  await svgCurve.locator("circle.viz-knot").nth(3).click();
   await tool.getByLabel("Amount to split").fill(SWAP_AMOUNT_SOL);
   await flowPanel.getByText("Total to send", {exact:false}).waitFor();
   const submitFlowBtn = flowPanel.getByRole("button", { name: "Submit private order", exact: true });
