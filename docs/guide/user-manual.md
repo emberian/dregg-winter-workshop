@@ -153,7 +153,7 @@ On a [network you started](localnet.md#start-it), run `solana-squared journey --
 
 ### For a large order
 
-- **Count the crowd, not the encryption.** The sum of two orders less your own is the other one. With two orders in a batch your counterparty knows yours exactly. The published count of orders tells you how many there were.
+- **Count the crowd, not the encryption.** Committee members require at least three non-public orders (`K = 3`, not counting any standing maker whose terms are public) before opening a sum, unless every non-public order in the batch explicitly signed `trade_now`. That hides your order **against the other traders in a batch**, not **against everybody**: somebody who puts in two orders of their own learns the third for the price of two fees, until covers come from the committee's own shared noise (which hides from the operator too). When a quiet batch waits, the wallet tells you how many orders are in the window and asks whether to wait on, trade now though the others in the batch may work out your order, or take it back.
 - **The pool's part is public.** What the orders do not match among themselves goes to the pool, and everybody sees that amount and its price. If you are most of the batch, that is your size. Split over batches, and look at how much others bring.
 - **Set a limit that you mean.** Everybody pays the one price, so a better limit costs nothing if others set it, and is the price if you are the last one needed.
 - **Your deposit and your exit are public.** A trade between them that nobody saw is still guessed if the two amounts match. Use other amounts and other times.
