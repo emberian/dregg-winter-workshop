@@ -65,7 +65,7 @@ fn sweep_terms_are_part_of_the_exit_only() {
 #[test]
 fn read_sweep_checks_both_inbox_links() {
     use dsig_solana_wire::{bridge_vault::*, keccak::HostKeccak256 as H, ledger_run::bytes};
-    use solana2_wallet::json::{hex, Hex, Num};
+    use solana2_wallet::{interchain::ReturnDeposits, json::hex};
     let terms = ReturnSweep { out_mint: [3; 32], min_out: 42, stealth_out_recipient: [4; 32], stealth_refund_recipient: [5; 32], recovery: [6; 32] };
     let venue = [&[7u8;32][..], &[0,2], &[8;32], &[1], &[9;32], &[1], &[10,11]].concat();
     let bound = terms.bind(&venue).unwrap();
@@ -81,13 +81,15 @@ fn read_sweep_checks_both_inbox_links() {
     let ask = |end: [u8; 32], data: &[u8]| {
         let req = json!({"readReturnSweep":{"from":"08".repeat(32),"callHash":hex(&hash),"paid":"100","call":hex(&bound),
             "first":"1","before":"00".repeat(32),"after":hex(&end)}});
-        call(req.to_string().as_bytes(), data).map(|v| <((Hex<32>,Num),Option<(Hex<32>,Num)>)>::read(&v).unwrap())
+        call(req.to_string().as_bytes(), data).map(|v| ReturnDeposits::read(&v).unwrap())
     };
     let data = |n| [out.header_to_bytes(), change(n).header_to_bytes()].concat();
-    assert!(ask(out.chain, &out.header_to_bytes()).unwrap().1.is_none());
-    let ((who, proceeds), refund) = ask(change(40).chain, &data(40)).unwrap();
-    let (to, amount) = refund.unwrap();
-    assert_eq!((who.0, proceeds.0, to.0, amount.0), (terms.recovery, 42, terms.stealth_refund_recipient, 40));
+    assert!(ask(out.chain, &out.header_to_bytes()).unwrap().change.is_none());
+    let seen = ask(change(40).chain, &data(40)).unwrap();
+    assert_eq!((seen.mint.0, seen.decimals, seen.recovery.0), (terms.out_mint, 6, terms.recovery));
+    let (who, proceeds) = seen.proceeds;
+    let (to, amount) = seen.change.unwrap();
+    assert_eq!((who.0, proceeds.0, to.0, amount.0), (terms.stealth_out_recipient, 42, terms.stealth_refund_recipient, 40));
     assert!(ask(change(40).chain, &out.header_to_bytes()).is_err());
     for n in [0, 101] { assert!(ask(change(n).chain, &data(n)).is_err()); }
     let mut bad = data(40);

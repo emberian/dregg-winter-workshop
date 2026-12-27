@@ -13,7 +13,8 @@ type Key = [u8; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Returned {
-    /// Token custody. The current step ledger issues an exit to refund_to.
+    /// Registered mint and decimals with room in the key account: a token
+    /// credit. Otherwise the step ledger issues an exit to refund_to.
     pub proceeds: InboxRecordV3,
     /// Native value credited to the ledger key which can pay into notes.
     pub change: Option<InboxRecordV3>,

@@ -7,9 +7,22 @@ use crate::json::{self, Hex, Json, Value};
 #[path = "../../../../../panzk/crates/panzk-zkvm/src/solana_squared/return_sweep.rs"]
 mod return_sweep;
 
+crate::record! {
+    /// Both payments use ledger addresses. Recovery is a separate L1
+    /// destination should the key account be unable to hold the tokens.
+    /// Only settlement can establish whether that credit was accepted.
+    pub struct ReturnDeposits {
+        pub mint: Hex<32>,
+        pub decimals: u8,
+        pub proceeds: (Hex<32>, json::Num),
+        pub change: Option<(Hex<32>, json::Num)>,
+        pub recovery: Hex<32>,
+    }
+}
+
 crate::choice! {
     enum Call {
-        /// Check contiguous record bytes against pinned chain heads and a settled call. Returns the SPL recovery and optional native credit (key, amount).
+        /// Check contiguous record bytes against pinned chain heads and a settled call.
         ReadReturnSweep { from: Hex<32>, call_hash: Hex<32>, paid: json::Num, call: json::Bytes, first: json::Num, before: Hex<32>, after: Hex<32> },
         /// Bind the return terms before computing the exit digest.
         BindReturnSweep { out_mint: Hex<32>, min_out: json::Num, stealth_out_recipient: Hex<32>, stealth_refund_recipient: Hex<32>, recovery: Hex<32> },
@@ -29,9 +42,12 @@ pub fn call(request: &[u8], blob: &[u8]) -> Result<Value, String> {
         Call::ReadReturnSweep { from, call_hash, paid, call, first, before, after } => {
             let r = return_sweep::Returned::read(&from.0, &call_hash.0, paid.0, &call.0, first.0, before.0, after.0, blob)
                 .ok_or("InvalidReturnRecords")?;
-            // Recovery is the fallback for a mint the ledger cannot retain.
-            out(((Hex(r.proceeds.refund_to), json::Num(r.proceeds.amount)),
-                r.change.map(|c| (Hex(c.l2_recipient), json::Num(c.amount)))))
+            out(ReturnDeposits {
+                mint: Hex(r.proceeds.mint), decimals: r.proceeds.decimals,
+                proceeds: (Hex(r.proceeds.l2_recipient), json::Num(r.proceeds.amount)),
+                change: r.change.map(|c| (Hex(c.l2_recipient), json::Num(c.amount))),
+                recovery: Hex(r.proceeds.refund_to),
+            })
         }
         Call::BindReturnSweep { out_mint, min_out, stealth_out_recipient, stealth_refund_recipient, recovery } => {
             let sweep = dsig_solana_wire::bridge_vault::ReturnSweep {
