@@ -151,7 +151,7 @@ pub fn dealer_supported(s: &ScoringDealerState) -> bool {
         && s.states.iter().all(|r| r.len() == k && r.iter().map(|&v| u128::from(v)).sum::<u128>() == u128::from(Q62_ONE))
 }
 
-fn parameters(s: &ScoringDealerState) -> Root {
+pub(crate) fn parameters(s: &ScoringDealerState) -> Root {
     [s.b, s.kappa_bps, s.kappa_prime_bps, s.inventory.len() as u64]
 }
 
@@ -776,5 +776,102 @@ mod tests {
         run.heap[..4].copy_from_slice(&tx_evil);
         run.outputs[3..7].copy_from_slice(&tx_evil);
         assert!(run.execute().is_err());
+    }
+}
+
+/// The issuer book of a complete-set market. Every change is a signed
+/// bearer movement, including a losing leg worth zero after resolution.
+pub mod partition {
+    use super::*;
+    use crate::solana_squared::{partition_key::MarketKey, step::{Moves, StepLeg, Auth, rights_proof::RightsTx}};
+
+    pub fn registration(key: &MarketKey, shape: Root) -> Result<ProvenKey, String> {
+        if !key.sound() || !(2..=16).contains(&key.basis.legs()) || !(1..LIMIT).contains(&key.q) {
+            return Err("unsupported partition terms".into());
+        }
+        let terms = h([0x50415254495431, key.basis.legs() as u64, key.q, key.deadline], partition_feed::market_name(key));
+        Ok(ProvenKey { shapes: vec![shape, RIGHTS_MARK], terms, asset: 0 })
+    }
+
+    #[derive(Clone, Default, Debug, PartialEq, Eq)]
+    pub struct State {
+        pub sets: u64,
+        pub prices: Option<Vec<u64>>,
+    }
+
+    impl State {
+        pub fn commitment(&self, key: &MarketKey) -> Result<Root, String> {
+            let terms = registration(key, [0; 4])?.terms;
+            if self.sets >= LIMIT || self.prices.as_ref().is_some_and(|p| p.len() != key.basis.legs()
+                || p.iter().map(|&n| u128::from(n)).sum::<u128>() != u128::from(key.q)) {
+                return Err("invalid partition opening".into());
+            }
+            Ok(margin_plan::partition_commitment(terms, self.sets, self.prices.as_deref()))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum Action { Mint, Merge, Redeem(usize) }
+
+    pub struct Plan {
+        pub run: Run,
+        pub after: State,
+        pub rights: StepRightsBook,
+        pub moves: Moves,
+        pub place: Place,
+    }
+
+    pub fn plan(key: &MarketKey, state: &State, action: Action, units: u64, parties: Parties, mut place: Place) -> Result<Plan, String> {
+        let before = state.commitment(key)?;
+        if !(1..LIMIT).contains(&units) { return Err("invalid partition units".into()); }
+        let legs = key.basis.legs();
+        let mut after = state.clone();
+        let (mode, leg, price) = match action {
+            Action::Mint if state.prices.is_none() && place.slot < key.deadline => {
+                after.sets = state.sets.checked_add(units).ok_or("partition supply")?;
+                (0, 0, key.q)
+            }
+            Action::Merge => {
+                after.sets = state.sets.checked_sub(units).ok_or("not enough sets")?;
+                (1, 0, key.q)
+            }
+            Action::Redeem(i) if i < legs => {
+                let mode = if state.prices.is_some() { 2 } else if place.slot >= key.deadline { 3 }
+                    else { return Err("unresolved partition".into()); };
+                let prices = after.prices.get_or_insert_with(|| {
+                    let part = |i: usize| (u128::from(key.q) * i as u128 / legs as u128) as u64;
+                    (0..legs).map(|j| part(j+1) - part(j)).collect()
+                });
+                (mode, i, prices[i])
+            }
+            _ => return Err("closed partition or unknown leg".into()),
+        };
+        let cash = price.checked_mul(units).filter(|&x| x < LIMIT).ok_or("partition value")? as i64;
+        let moves = Moves::lamports(if mode == 0 { cash } else { -cash });
+        let mut rights = StepRightsBook::default();
+        for i in 0..legs {
+            if mode < 2 || leg == i {
+                rights.issue(place.key, i as u64, parties.holder, if mode == 0 { units as i64 } else { -(units as i64) })
+                    .map_err(|e| format!("partition right: {e:?}"))?;
+            }
+        }
+        let owner = |key| StepLeg { key, commitment: [0; 4], moves: Moves::default(), auth: Auth::Claimed };
+        let tx = RightsTx::new(parties.number, vec![owner(place.key)], vec![owner(parties.holder)], rights.clone(), 0)
+            .map_err(|e| format!("partition owners: {e:?}"))?.digest();
+        if place.tx != [0; 4] && place.tx != tx { return Err("wrong partition transaction".into()); }
+        place.tx = tx;
+        let mut heap = header(place.outs());
+        heap.extend([0x50415254495431, legs as u64, key.q, key.deadline]);
+        heap.extend(partition_feed::market_name(key));
+        heap.extend([mode, units, leg as u64, state.sets]);
+        heap.extend([parties.number, u64::from(state.prices.is_some()), 0, 0]);
+        heap.extend(parties.holder);
+        for i in 0..legs { heap.extend([after.prices.as_ref().map_or(0, |p| p[i]), 0, 0, 0]); }
+        heap.extend(rights.keys().flatten());
+        let mut outputs = vec![after.sets, moves.lamports as u64, 0];
+        outputs.extend(place.outs());
+        let terms = registration(key, [0; 4])?.terms;
+        let run = Run { program: partition_feed::issuer(), terms, before, after: after.commitment(key)?, outputs, heap };
+        Ok(Plan { run, after, rights, moves, place })
     }
 }

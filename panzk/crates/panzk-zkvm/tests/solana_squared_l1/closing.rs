@@ -389,3 +389,152 @@ fn shared_book_three_makers_sweep_collect_and_exit() {
         assert_eq!(l.svm.get_balance(&recipient),Some(before+100_000_000));
     }
 }
+
+/// The positive and refusal controls go through the same deployed root
+/// verifier. Change the post-state word and refresh the transcript nonce
+/// as in the existing proof tests, so that the failure is Program (202).
+#[test]
+fn bearer_vault_lp_lock() { settle_bearer("general_autopoietic"); }
+
+#[test]
+fn bearer_vault_hall_offer() { settle_bearer("general_partition_hall"); }
+
+#[test]
+fn bearer_vault_five_column_dealer() { settle_bearer("general_dealer"); }
+
+fn settle_bearer(name: &str) {
+    use panzk_zkvm::solana_squared::{
+        autopoietic_venue::{AutopoieticMove, Curve, DepthCurve, VenueKey, WatchedFeed, demo_kernel, kernel_digest},
+        bounty::KernelTerms,
+        market_rule::Feed,
+        scoring_dealer::{DealerKey, DealerMove, ScoringDealerLeg, ScoringDealerState, quote_bearer_fill},
+        step::{StepRightsBook, closing::{Place, ProgramCall, RightsLegs}, rights_proof::{self, RightsTx, Signed}},
+        venue_circuit::general::{self as venue, autopoietic as lp, hall},
+    };
+    let sem_vm = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/sem_vm"));
+    let dir = sem_vm.join("verifier");
+    let desc = closing::descriptor(&dir, name).unwrap();
+    let keys = TreeKeys::read(&dir).unwrap();
+    let root = FoldBook::read_root(sem_vm, &keys).unwrap();
+    let mut c = step_ledger(solana_key(&L1::vault_address().to_bytes()));
+    let (home, holder, inst) = (root_of(&MARKET), root_of(&A), c.chain.instance());
+    let zero = [0; 4];
+    let place = Place { key: home, inst, nonce: 0, slot: 0, tx: zero };
+    let parties = venue::Parties { holder, number: 55 };
+    let mut accounts = vec![];
+    let mut registered = vec![];
+    let (run, moves, rights, number, room, subsidy) = match name {
+        venue::DEALER_SHAPE => {
+            let before = ScoringDealerState::founded(1_003, 1_000_000, 5, 112, 87).unwrap();
+            let key = DealerKey::of([31, 32, 33, 34], &before, 1);
+            let fill = quote_bearer_fill(&before, vec![0; 5], vec![0, 0, 0, 0, 8976]).unwrap();
+            let (after, _) = ScoringDealerLeg { key, before: before.clone(), action: DealerMove::Trade { fill: fill.clone() } }.step().unwrap();
+            let mut rights = StepRightsBook::default();
+            rights.issue(home, 4, holder, 8976).unwrap();
+            let at = Place { tx: parties.transaction(home, &fill).unwrap(), ..place };
+            let run = venue::trade(&key, &before, &after, &fill, parties, at.outs()).unwrap();
+            let gain = i64::try_from(i128::from(fill.fee) - fill.debit).unwrap();
+            (run, Moves::lamports(gain), rights, parties.number, venue::dealer_room(), 1_000_000)
+        }
+        lp::SHAPE => {
+            let (slbc, slrn) = demo_kernel();
+            let keeper = Curve { grace: 1, per_slot: 20, cap: 100 };
+            let key = VenueKey {
+                base: TOKEN, lot_size: 100_000, quote: 0, reward: TOKEN, prices: vec![100_000, 120_000, 140_000],
+                kappa_bps: 120, kappa_prime_bps: 80, dealer: None, compile_bps: 1500, keeper_bps: 500,
+                reserve_floor: 100, epoch_cap: 1000, epoch_slots: 8,
+                liquidity: DepthCurve { target: 200, per_slot: 20 },
+                feeds: vec![WatchedFeed { feed: Feed::Ledger { inst: [7; 4], key: [8; 4], block: 4, way: vec![] },
+                    curve: keeper, slots_per_block: 1, from_block: 0 }],
+                keeper, kernel: KernelTerms {
+                    owner: [0; 32], sponsor: [0; 32], reward: 50, given: 2, weights: Default::default(),
+                    max_steps: 8, max_nodes: 64, number: 0,
+                },
+                first_kernel: kernel_digest(&slbc, &slrn), min_shares: 1, start_slot: 0, number: 0,
+            };
+            let initial = key.genesis(slbc, slrn).unwrap();
+            let action = AutopoieticMove::LockShieldedLp { shares: 8, open_at: Some(1) };
+            let p = lp::plan(&key, &initial, &action, place, lp::Payment::Shares(parties)).unwrap();
+            (p.run, p.moves, p.rights, parties.number, lp::room(), 0)
+        }
+        hall::SHAPE => {
+            let issuer = root_of(&B);
+            let key = hall::BatchKey { issuer, q: 5, lot: 2, closes: 10, deadline: 20 };
+            let mut cells = StepRightsBook::default();
+            cells.issue(issuer, 0, holder, 4).unwrap();
+            registered.push(cells.0[0].0.vk());
+            for (cell, n) in cells.0 {
+                let state = [n as u64, cell.owner[1], cell.owner[2], cell.owner[3]];
+                accounts.push((cell.key(), step::account(&cell.vk(), &state)));
+            }
+            let a = hall::Action::Offer(hall::Order { owner: holder, mask: 1, lots: 2, limit: 5 });
+            let p = hall::plan(&key, &hall::State::default(), &a, place).unwrap();
+            (p.run, p.moves, p.rights, p.number, hall::room(), 0)
+        }
+        _ => unreachable!(),
+    };
+    let vk = run.key(desc.digest());
+    let mut user = step::account(&c.keys[0].vk(), &zero);
+    if moves.amount > 0 {
+        let StepAccount::Vk(a) = &mut user else { unreachable!() };
+        a.port = vec![(0, 0), (moves.asset, i128::from(moves.amount))];
+    }
+    accounts.extend([(home, step::account(&vk.bound_vk(), &run.before_root())), (holder, user)]);
+    c.ledger = StepLedger::genesis(accounts, &registered).unwrap();
+    let genesis = c.ledger.commitment();
+    let mut batch = c.batch();
+    if subsidy > 0 { batch.deposit(home, subsidy).unwrap(); }
+    batch.deposit(holder, 5_000_000).unwrap();
+    let left = StepLeg { key: home, commitment: run.after_root(), moves, auth: Auth::Claimed };
+    let right = StepLeg { key: holder, commitment: zero, moves: Moves {
+        lamports: -moves.lamports, asset: moves.asset, amount: -moves.amount,
+    }, auth: Auth::Claimed };
+    let tx = RightsTx::new(number, vec![left], vec![right], rights, 0).unwrap();
+    tx.append(&mut batch).unwrap();
+    batch.run().unwrap();
+    let claims = batch.claims().to_vec();
+    let by = c.keys[0].sign(0, &rights_proof::said(&inst, &claims[1], 5).unwrap()).unwrap();
+    let signed = Signed { by, until: 5 };
+    run.check_leg(&inst, &claims[0], desc.digest()).unwrap();
+    run.execute().unwrap();
+    rights_proof::run(&inst, &zero, &tx, &claims, &[&vk], std::slice::from_ref(&signed)).unwrap();
+    eprintln!("{name}: batch, venue and rights executed");
+    let leg = run.bound(&inst, &claims[0], &desc, room, [71; 32]).unwrap();
+    let program = ProgramCall::from_node_bytes(&leg.node_bytes().unwrap()).unwrap();
+    program.check_node(&inst, &claims[0]).unwrap();
+    let auth = rights_proof::prove(&inst, &zero, &tx, &claims, &[&vk], &[signed], [72; 32]).unwrap();
+    auth.verify().unwrap();
+    let rights = RightsLegs { claims: claims.len() - 1, shape: keys.rights().clone(), proof: auth };
+    let (child, after) = batch.prove_child("open", [73; 32]).unwrap();
+    let shown = [Shown::Transmitted(&claims[0], &program), Shown::Rights(&rights)];
+    let all = closing_book().prove_child(&inst, &keys, &child, &shown, [74; 32]).unwrap_or_else(|error| {
+        let mut alone = vec![Shown::Left; claims.len()];
+        let run = |parts: &[Shown<'_>]| closing_book().run(&inst, &keys, &child, parts).map(|e| e.statement.outs);
+        let plain = run(&alone);
+        alone[0] = Shown::Transmitted(&claims[0], &program);
+        let bound = run(&alone);
+        let suffix = run(&[Shown::Left, Shown::Rights(&rights)]);
+        panic!("{name} closing: {error:?}, step only {plain:?}, program {bound:?}, signed suffix {suffix:?}");
+    });
+    assert!(all.claims.is_empty());
+    eprintln!("{name}: zero outstanding claims");
+    let proof = root.prove_l1(&inst, &keys, &all, Opening1::EVERYDAY, [75; 32]).unwrap();
+    let programs = room_programs(fold::ROOT);
+    let digest = H.keccak256(&[&[0xFF; 4][..], machine::bytes(&proof.key(&programs).unwrap())].concat());
+    let mut l = L1::open_with(&genesis, step_name(&c, &[digest]));
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    if subsidy > 0 { l.deposit(subsidy, MARKET); }
+    l.deposit(5_000_000, A);
+    let key = l.seal(&proof, &programs);
+    let words = proof.words().unwrap();
+    let bad = changed(&key.words, &programs.book, &words, key.words[key_word::STATEMENT] as usize + 11);
+    let (wrong, _) = l.upload(&key, &bad, 95);
+    assert_eq!(Unchecked::Program as u32, 202);
+    assert!(refused_by(l.check(&key, wrong, &bad), Unchecked::Program));
+    let (check, _) = l.upload(&key, &words, 96);
+    let (cost, _) = l.check(&key, check, &words).unwrap();
+    l.tell(check, &child.deposits, &child.exits, &[digest]).unwrap();
+    let good = header_of(&l, &genesis, after.commitment(), &[]);
+    l.settle_with(&good, &l.certificate(&good, &[0, 1, 2]), true, &[check]).unwrap();
+    eprintln!("{name}: Custom(202) on changed post, settled {} bytes in {} check calls, {} CU", words.len()*8, cost.calls, cost.units);
+}

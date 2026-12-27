@@ -224,6 +224,11 @@ pub enum Commands {
         /// For HOOD/USD also set SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to the contract and storage slot in hex.
         #[arg(long)]
         demo_cohort: bool,
+        /// JSON array of binary bearer feed terms. Each entry names a zero-based
+        /// claims source, one publication time (ledger slot), and three reporter
+        /// account addresses in hex. Any two reporters must sign.
+        #[arg(long, value_name = "PATH")]
+        bearer_feeds: Option<PathBuf>,
         /// Optional Ethereum L1 JSON-RPC endpoint for the in-process `chain_relayer` in `--demo-cohort`.
         #[arg(long)]
         eth_rpc_url: Option<String>,
@@ -621,6 +626,11 @@ pub enum LocalnetAction {
         /// For HOOD/USD also set SSQ_ROBINHOOD_EQUITY_ORACLE and SSQ_ROBINHOOD_EQUITY_SLOT to the contract and storage slot in hex.
         #[arg(long)]
         demo_cohort: bool,
+        /// JSON array of binary bearer feed terms. Each entry names a zero-based
+        /// claims source, one publication time (ledger slot), and three reporter
+        /// account addresses in hex. Any two reporters must sign.
+        #[arg(long, value_name = "PATH")]
+        bearer_feeds: Option<PathBuf>,
         /// Optional Ethereum L1 JSON-RPC endpoint for `chain_relayer` in `--demo-cohort`.
         #[arg(long)]
         eth_rpc_url: Option<String>,
@@ -660,7 +670,7 @@ impl LocalnetAction {
     fn options(self) -> Option<LocalnetOptions> {
         let LocalnetAction::Up {
             dir, committee_size, fault_bound, provers, base_port, program, gpu, profile, producers, slot_orders, lattice_tibe, no_lattice_tibe, seats, slot_len, max_seqs, no_pool, programs, program_id, trampoline_program_id, relays, on_cluster, layers, name, public_url, credentials, demo,
-            bridged_mints, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
+            bridged_mints, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, solana_anchors_url,
             forced_fee, seal_window_log2,
             no_agent,
         } = self
@@ -698,6 +708,7 @@ impl LocalnetAction {
             name,
             public_url,
             demo_dealer: demo,
+            bearer_feeds,
             demo_cohort,
             relayer,
             forced_fee,
@@ -886,7 +897,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
             println!("{result}");
             Ok(())
         }
-        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
+        Commands::Keygen { out_dir, committee_size, fault_bound, provers, ticket_bits, base_port, l1_rpc_url, gpu, programs, program_id, trampoline_program_id, exit_verifier, sealer, wind_slots, no_pool, defer_flow, pool_lamports, market_lamports, faucet_lamports, slot_orders, lattice_tibe, no_lattice_tibe, producers, lottery_only, lease_slots, unbond_slots, slot_len, max_seqs, first_epoch, name, public_url, seats, credentials, credentials_faucet, tickets, relays, demo_cohort, bearer_feeds, eth_rpc_url, eth_beacon_url, base_rpc_url, robinhood_rpc_url, forced_fee, seal_window_log2, solana_anchors_url } => {
             // A Solana that is named goes on when the nodes stop, on this machine too.
             let execution = L1ExecutionKind::in_room(ROOM);
             let slot_len = slot_len.unwrap_or(if producers.is_empty() || lottery_only { SLOT_LEN } else { 1 });
@@ -935,6 +946,7 @@ pub fn dispatch(open: crate::net::OpenPayments, rehearse: fn(crate::rehearse_con
                 tickets,
                 relays,
                 demo_cohort,
+                bearer_feeds,
                 relayer,
                 forced_fee,
                 seal_window_log2,
@@ -1347,6 +1359,7 @@ pub struct KeygenOptions {
     pub demo_cohort: bool,
     /// Endow the ranges dealer by an L1 deposit on a disposable proof demo.
     pub demo_dealer: bool,
+    pub bearer_feeds: Option<PathBuf>,
     /// Other chains that a network with markets follows, beside those of a demo cohort.
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` configuration attached to the light-client node when chain markets are enabled.
@@ -1416,6 +1429,7 @@ impl KeygenOptions {
             directory_lease: None,
             demo_cohort: false,
             demo_dealer: false,
+            bearer_feeds: None,
             chains: Default::default(),
             relayer: None,
             forced_fee: 0,
@@ -1995,6 +2009,10 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
         }),
         None => None,
     };
+    if o.bearer_feeds.is_some() && (markets.is_none() || rich || shapes.is_none() ||
+        !matches!(&o.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == ROOM)) {
+        return Err("--bearer-feeds requires a proof network with the venues room".into());
+    }
     let markets = match (markets, o.market_lamports) {
         (Some(m), Some(most)) if !rich => Some(m.with_venues_of(most)?),
         (None, Some(_)) => return Err("this network begins without a concentrated pool and a book, so --market-lamports has nobody to go to".into()),
@@ -2009,6 +2027,14 @@ fn generate_with_flow(o: &KeygenOptions, rich: bool, defer_flow: bool) -> Result
             if m.proof_shapes.is_some() {
                 let shape = crate::core::ladder_descriptor()?.digest();
                 m.ladder_shape_hex = Some(hex::encode(crate::book::address_of(&shape)));
+                if !rich && matches!(&o.execution, L1ExecutionKind::L1ZkProof { room, .. } if crate::l1::room_name(room) == ROOM) {
+                    m.bearer_shapes_hex = Some(crate::markets::bearer::pins()?);
+                    m.residual_pool_hex = pool.as_ref().map(|p| p.pool_address_hex.clone());
+                    if let Some(path) = &o.bearer_feeds {
+                        let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        m.bearer_feeds = serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+                    }
+                }
             }
             // A proof vault cannot spend the house and gift accounts' Ed25519
             // signatures. Only the explicit rehearsal seeds those balances.
@@ -2523,6 +2549,7 @@ pub struct LocalnetOptions {
     pub demo_cohort: bool,
     /// Endow the ranges dealer by an L1 deposit on a disposable proof demo.
     pub demo_dealer: bool,
+    pub bearer_feeds: Option<PathBuf>,
     /// As [`KeygenOptions`] has them.
     pub chains: crate::chains::ChainsConfig,
     /// Optional `[relayer]` config for the light-client node.
@@ -2568,6 +2595,7 @@ impl LocalnetOptions {
             directory_lease: None,
             demo_cohort: false,
             demo_dealer: false,
+            bearer_feeds: None,
             chains: Default::default(),
             relayer: None,
             forced_fee: 0,
@@ -2878,6 +2906,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
             directory_lease: o.directory_lease.clone(),
             demo_cohort: o.demo_cohort,
             demo_dealer: o.demo_dealer,
+            bearer_feeds: o.bearer_feeds.clone(),
             chains: o.chains.clone(),
             relayer: o.relayer.clone(),
             forced_fee: o.forced_fee,

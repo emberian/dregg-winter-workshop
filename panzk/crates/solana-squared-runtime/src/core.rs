@@ -2167,9 +2167,9 @@ impl Common {
         }).collect();
         let cleared = s.cleared.as_ref().map(|c| {
             // What a flow curve's clearing took, and where the ledger has each part ([`crate::book::FlowFees`]).
-            let flow = c.flow_curve.as_ref().map(|f| venue_modes::flow_view(&self.env, f));
+            let flow = c.flow_curve.as_ref().map(|f| venue_modes::flow_view(&self.env, &s, f));
             json!({
-                "proofMode": ProofMode::clearing(&self.env, c.flow_curve.as_ref()), "l1Proved": self.env.proved,
+                "proofMode": ProofMode::clearing(&self.env, &s, c.flow_curve.as_ref()), "l1Proved": self.env.proved,
                 "seq": dec(c.seq), "sell": c.sell, "amount": dec(c.amount), "paid": dec(c.paid), "fee": dec(c.fee), "rate": c.rate.map(dec), "filled": c.filled,
                 "passed": hashes(&mut c.passed.iter()), "leftOut": hashes(&mut c.left_out.iter()), "flow": flow,
             })
@@ -3397,11 +3397,17 @@ pub(crate) fn clearing_descriptor() -> Result<Arc<Descriptor>, String> {
     Ok(read.insert(Arc::new(installed(ROOT_CLEARING)?)).clone())
 }
 
+pub(crate) fn bearer_descriptor(name: &'static str) -> Result<Arc<Descriptor>, String> {
+    static CACHE: Mutex<std::collections::BTreeMap<&'static str, Arc<Descriptor>>> = Mutex::new(std::collections::BTreeMap::new());
+    let mut cache = CACHE.lock().map_err(why)?;
+    if let Some(d) = cache.get(name) { return Ok(d.clone()); }
+    let d = Arc::new(installed(name)?);
+    cache.insert(name, d.clone());
+    Ok(d)
+}
+
 pub(crate) fn dealer_descriptor() -> Result<Arc<Descriptor>, String> {
-    static READ: Mutex<Option<Arc<Descriptor>>> = Mutex::new(None);
-    let mut read = READ.lock().map_err(why)?;
-    if let Some(d) = &*read { return Ok(d.clone()); }
-    Ok(read.insert(Arc::new(installed(panzk_zkvm::solana_squared::venue_circuit::general::DEALER_SHAPE)?)).clone())
+    bearer_descriptor(panzk_zkvm::solana_squared::venue_circuit::general::DEALER_SHAPE)
 }
 
 pub(crate) fn ladder_descriptor() -> Result<Arc<Descriptor>, String> {
@@ -3549,7 +3555,7 @@ pub(crate) fn inside<'a>(shown: &[(usize, &'a Proof)]) -> Result<Vec<Inside<'a>>
             Proof::ProvedPool(pool) if !orders.is_empty() => all.push(Inside::Traded { first, orders: std::mem::take(&mut orders), pool }),
             Proof::Issued(issue) if orders.is_empty() && payments.is_empty() => {
                 all.push(Inside::Issue(at, issue));
-                parts = Issue::CLAIMS - 1;
+                parts = issue.count() - 1;
             }
             Proof::ProvedAgent(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Agent(at, l)),
             Proof::Proven(l) if orders.is_empty() && payments.is_empty() => all.push(Inside::Program(at, l)),
@@ -3662,21 +3668,21 @@ pub(crate) fn prove_span(tape: &ProvingTape, room: &str, shown: &[(usize, &Proof
     // together. The prefix excludes groups already closed, in claim order.
     for item in &inside {
         let Inside::Issue(at, issue) = *item else { continue };
-        let end = at.checked_add(Issue::CLAIMS).ok_or("issue range")?;
+        let end = at.checked_add(issue.count()).ok_or("issue range")?;
         let claims = tape.claims.get(at..end).ok_or("missing rights claims")?;
         let (t, key) = issue.checked(&tape.inst, claims)?;
         let place = left.binary_search(&at).map_err(|_| "missing rights issuer")?;
-        if !left[place..].iter().copied().take(Issue::CLAIMS).eq(at..end) { return Err("noncontiguous rights claims".into()); }
+        if !left[place..].iter().copied().take(issue.count()).eq(at..end) { return Err("noncontiguous rights claims".into()); }
         let before = left[..place].iter().map(|i| claim(*i)?.digest(&tape.inst).ok_or("a claim without a digest")).collect::<Result<Vec<_>, _>>()?;
         let proof = on_device(gpu, || rights_proof::prove(&tape.inst, &chain(&before), &t, claims, &[&key],
             std::slice::from_ref(&issue.signed), seed(program_seed)))?.map_err(why)?;
-        let by = closing::RightsLegs { claims: Issue::CLAIMS - 1, shape: keys.rights().clone(), proof };
-        let mut closes = vec![Closes::Left; left.len() - Issue::CLAIMS + 2];
+        let by = closing::RightsLegs { claims: issue.count() - 1, shape: keys.rights().clone(), proof };
+        let mut closes = vec![Closes::Left; left.len() - issue.count() + 2];
         closes[place] = Closes::Transmitted(&claims[0], &issue.program);
         closes[place+1] = Closes::Rights(&by);
         span = on_device(gpu, || closing::closing_book().prove_child(&tape.inst, &keys, &span, &closes, seed(program_seed + 1)))?.map_err(why)?;
         program_seed += 2;
-        left.drain(place..place + Issue::CLAIMS);
+        left.drain(place..place + issue.count());
     }
     // Each closing consumes one remaining program. Retain the relative order of all
     // remaining claims, including those that L1 is shown separately.

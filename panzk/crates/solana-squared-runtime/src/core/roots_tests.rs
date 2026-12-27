@@ -5,6 +5,13 @@ fn a_machine_has_what_folds_need_or_is_told() {
     let rooms = super::super::rooms_dir();
     let (from, there) = (rooms.parent().unwrap(), tempfile::tempdir().unwrap());
     let files = panzk_zkvm::solana_squared::step::fold::files();
+    let expected = ["lob-personal", "general_dealer", "general_autopoietic", "general_partition",
+        "general_partition_hall", "general_partition_feed"];
+    for name in expected {
+        let path = std::path::Path::new("verifier").join(name).join("verifier.desc");
+        assert_eq!(files.iter().filter(|f| **f == path).count(), 1, "register {name} exactly once");
+        super::super::installed(name).unwrap();
+    }
     for f in &files {
         std::fs::create_dir_all(there.path().join(f).parent().unwrap()).unwrap();
         std::fs::copy(from.join(f), there.path().join(f)).unwrap();

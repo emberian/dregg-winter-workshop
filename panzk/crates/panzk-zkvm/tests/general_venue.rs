@@ -682,3 +682,129 @@ fn dealer_and_holder_close_every_claim_together() {
     assert!(book.run(&INST, &keys, &batch, &[Shown::Left, Shown::Rights(&rights)]).is_ok_and(|e| e.statement.outs[1..5] != ZERO));
     assert!(book.run(&INST, &keys, &batch, &shown[..1]).is_err());
 }
+
+#[test]
+fn bearer_frozen_pins_are_the_emitted_general_books() {
+    use dsig_solana_wire::wind_out::rights;
+    for (name, shape) in [
+        ("general_autopoietic", rights::LP_SHAPE),
+        ("general_dealer", rights::DEALER_SHAPE),
+        ("general_partition", rights::PARTITION_SHAPE),
+    ] {
+        assert_eq!(descriptor(&verifier_dir(), name).unwrap().digest(), shape, "{name}");
+        if name == "general_autopoietic" {
+            let model = include_str!("../../../lean/PanZk/Zkvm/AutopoieticCrossing.lean");
+            let [a, b, c, d] = shape;
+            assert!(model.contains(&format!("[pool, ⟨{a}, {b}, {c}, {d}⟩]")), "Lean LP descriptor differs");
+        }
+    }
+}
+
+/// Issue all five legs and retire one set, in a single real batch.
+/// Each grouped proof starts at the current chain prefix.
+#[test]
+fn bearer_partition_mint_merge_and_failure() {
+    use panzk_zkvm::solana_squared::{
+        market_rule::{Bits, Feed, Path, Read, Rule, Stat, Window},
+        partition_key::{Basis, MarketKey},
+        step::{OwingPort, rights_proof::{self, RightsTx, Signed}},
+        venue_circuit::general::{Parties, margin_plan, partition::{Action, State, plan, registration}},
+    };
+    let key = MarketKey {
+        basis: Basis::Ranges { cuts: vec![10, 20, 30, 40] }, q: 103, opens: 4, deadline: 16,
+        epoch_slots: 100, hall: None,
+        rule: Rule::Path(Path { feed: Feed::Solana { chain: [0; 32], address: [9; 32], offset: 64 },
+            read: Read::Whole(Bits::word(0)), window: Window::at(4), stat: Stat::Last }),
+    };
+    let descriptor = descriptor(&verifier_dir(), margin_plan::PARTITION_SHAPE).unwrap();
+    let reg = registration(&key, descriptor.digest()).unwrap();
+    let buyer = Signers::new([9; 32]);
+    let mut state = State::default();
+    let genesis = Ledger::genesis(vec![
+        (POOL, account(&reg.bound_vk(), &state.commitment(&key).unwrap())),
+        (BUYER, account(&buyer.vk(), &ZERO)),
+    ], &[]).unwrap();
+    let mut batch = Batch::new(INST, &genesis);
+    batch.deposit(BUYER, 1_000_000).unwrap();
+    let there = |nonce, slot| Place { key: POOL, tx: ZERO, inst: INST, nonce, slot };
+    let party = |number| Parties { holder: BUYER, number };
+    for (i, a, n, outstanding) in [(0, Action::Mint, 3, 3), (1, Action::Merge, 1, 2)] {
+        let p = plan(&key, &state, a, n, party(i), there(i, 0)).unwrap();
+        let left = StepLeg { key: POOL, commitment: p.run.after_root(), moves: p.moves, auth: Auth::Claimed };
+        let holder = StepLeg { key: BUYER, commitment: ZERO, moves: Moves::lamports(-p.moves.lamports), auth: Auth::Claimed };
+        let tx = RightsTx::new(i, vec![left], vec![holder], p.rights, 0).unwrap();
+        assert_eq!(p.place.tx, tx.digest());
+        let first = batch.claims().len();
+        tx.append(&mut batch).unwrap();
+        let prior = chain(&batch.claims()[..first].iter().map(|c| c.digest(&INST).unwrap()).collect::<Vec<_>>());
+        let claims = &batch.claims()[first..];
+        let sig = buyer.sign(i, &rights_proof::said(&INST, &claims[1], 5).unwrap()).unwrap();
+        let signed = Signed { by: sig, until: 5 };
+        let checks = rights_proof::run(&INST, &prior, &tx, claims, &[&reg], &[signed]).unwrap();
+        assert!(SemTileCounts::of(&checks).fits(rights_proof::room()));
+        p.run.check_leg(&INST, &claims[0], descriptor.digest()).unwrap();
+        assert!(SemTileCounts::of(&p.run.execute().unwrap()).fits(margin_plan::partition_room()));
+        for kind in 0..5 {
+            let value = |owner| OwingPort { home: POOL, kind, owner }.balance(batch.ledger()).unwrap();
+            assert_eq!((value(POOL), value(BUYER)), (-outstanding, outstanding));
+        }
+        state = p.after;
+    }
+    batch.run().unwrap();
+    assert!(plan(&key, &state, Action::Redeem(1), 1, party(2), there(2, 15)).is_err());
+    assert!(plan(&key, &state, Action::Mint, 1, party(2), there(2, 16)).is_err());
+    let mut total = 0;
+    for kind in 0..5 {
+        let at = kind as u64 + 2;
+        let p = plan(&key, &state, Action::Redeem(kind), 1, party(at), there(at, 16)).unwrap();
+        p.run.execute().unwrap();
+        total -= p.moves.lamports;
+        state = p.after;
+    }
+    assert_eq!(total, 103);
+}
+
+#[test]
+fn bearer_reported_partition_resolves_and_missing_publication_expires() {
+    use panzk_zkvm::solana_squared::{
+        market_evidence::{Seen, show_ledger}, market_rule::Rule,
+        partition_key::{Basis, MarketKey},
+        venue_circuit::general::{Parties, partition::{self, Action}, partition_feed::Anchor},
+    };
+    let a = Anchor { time: 9, reporters: [[7; 4], [8; 4], [9; 4]] };
+    let k = MarketKey { rule: a.rule(), basis: Basis::Ranges { cuts: vec![200] }, q: 501,
+        opens: 7, deadline: 16, epoch_slots: 8, hall: None };
+    let feed = Place { key: a.address(), inst: INST, tx: ZERO, nonce: 0, slot: a.time };
+    let at = |slot| Place { key: POOL, slot, ..feed };
+    let owner = |number| Parties { holder: BUYER, number };
+    let mint = partition::plan(&k, &Default::default(), Action::Mint, 2, owner(1), at(3)).unwrap();
+    mint.run.execute().unwrap();
+    assert!(a.publish(Place { slot: 10, ..feed }, 201, 0).is_err());
+    let publish = a.publish(feed, 201, 0).unwrap();
+    publish.run.execute().unwrap();
+    let vk = a.registration(descriptor(&verifier_dir(), "general_partition_feed").unwrap().digest()).unwrap();
+    let mut historical = Ledger::genesis(vec![(feed.key, account(&vk.bound_vk(), &publish.post))], &[]).unwrap();
+    historical.slot = 9;
+    let Rule::Path(path) = &k.rule else { unreachable!() };
+    let proof = show_ledger(&path.feed, 9, &historical, &|_| Some([a.terms(), [201, 9, 1, 0]])).unwrap();
+    let mut seen = Seen::default();
+    let log = seen.ledgers.entry(INST).or_default();
+    log.push(9, historical.root()).unwrap();
+    historical.slot = 10;
+    log.push(10, historical.root()).unwrap();
+    let read = |slot| a.resolve(&k, 2, at(slot), Place { nonce: 1, slot, ..feed }, 2, &proof, &seen);
+    assert!(read(16).is_err());
+    let resolved = read(10).unwrap();
+    assert_eq!(resolved.resolve.before_root(), mint.run.after_root());
+    assert_eq!(resolved.observe.before_root(), publish.post);
+    resolved.observe.execute().unwrap();
+    resolved.resolve.execute().unwrap();
+    let settled = partition::State { sets: 2, prices: Some(resolved.prices) };
+    let redeem = partition::plan(&k, &settled, Action::Redeem(1), 2, owner(3), at(11)).unwrap();
+    assert_eq!(redeem.run.before_root(), resolved.post);
+    redeem.run.execute().unwrap();
+    assert_eq!(redeem.moves.lamports, -1002);
+    let expired = partition::plan(&k, &mint.after, Action::Redeem(1), 2, owner(4), at(16)).unwrap();
+    expired.run.execute().unwrap();
+    assert_eq!(expired.moves.lamports, -502);
+}

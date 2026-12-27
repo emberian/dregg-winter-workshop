@@ -1,0 +1,4 @@
+bearer-venue	panzk-zkvm	test:general_venue	-	bearer_	light	-	--nocapture
+bearer-venue	panzk-zkvm	test:solana_squared_e2e	-	closing::bearer_vault_ frozen_bound_lp_note	heavy	GATE_GB=36	--nocapture --test-threads=1
+bearer-venue	panzk-ledger	lib	-	bearer_bound_issuers_pay_from_their_actual_committed_state l1_follows_a_flow_leg_as_the_engine_does	heavy	-	--nocapture
+bearer-venue	solana-squared-runtime	lib	-	bearer_lp_quote_issue_snapshot_and_burn bearer_hall_from_issue_to_resolution a_machine_has_what_folds_need_or_is_told	heavy	-	--nocapture

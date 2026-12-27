@@ -360,6 +360,17 @@ impl Env {
                 }
                 world.root_clearing = Some(shape);
             }
+            if let Some(pool_hex) = &config.residual_pool_hex {
+                let registered = key_of(&decode_hex_exact("residual pool", pool_hex)?);
+                if config.bearer_shapes_hex.is_none() || pool.as_ref().is_none_or(|p| p.pool != registered || p.shielded.asset != config.asset) {
+                    return Err("the LP residual must name this network's notes pool and asset".into());
+                }
+            }
+            if let Some(pins) = &config.bearer_shapes_hex {
+                if world.venue_shapes.is_none() || pins != &markets::bearer::pins()? {
+                    return Err("unrecognized bearer proof keys".into());
+                }
+            }
             if let Some(pin) = &config.dealer_shape_hex {
                 let shape = key_of(&decode_hex_exact("dealer proof", pin)?);
                 if world.venue_shapes.is_none() || shape != crate::core::dealer_descriptor()?.digest() {
@@ -579,6 +590,8 @@ impl Env {
             }
             MempoolAction::Market { act: MarketAct::Quote { .. } }
                 if self.proved => Err("the batch proof covers takers only. Maker quotes cannot settle here".into()),
+            MempoolAction::Market { act: MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. } }
+                if self.proved && self.venues && self.markets.as_ref().is_some_and(|e| e.bearer_shapes.is_some()) => Ok(()),
             MempoolAction::Market { act: MarketAct::DealerFill { signer_pubkey_hex, .. } }
                 if self.proved && self.venues && signer_pubkey_hex.is_empty() && self.markets.as_ref().is_some_and(|e| e.dealer_shape.is_some()) => Ok(()),
             MempoolAction::Market { act: MarketAct::RootBookSettle { .. } }
@@ -3248,12 +3261,12 @@ impl Work {
     }
 
     pub(crate) fn issue(&mut self, t: &panzk_zkvm::solana_squared::step::rights_proof::RightsTx) -> Result<(), String> {
-        use panzk_zkvm::solana_squared::step::rights_proof::Issue;
+        let count = t.names().len();
         let start = self.proofs.len();
         t.append(&mut self.batch).map_err(why)?;
-        if start + Issue::CLAIMS != self.batch.claims().len() { return Err("wrong number of issued claims".into()); }
+        if start + count != self.batch.claims().len() { return Err("wrong number of issued claims".into()); }
         self.proofs.push(None);
-        self.proofs.resize(start + Issue::CLAIMS, Some(Proof::IssuePart));
+        self.proofs.resize(start + count, Some(Proof::IssuePart));
         self.mark_recursive();
         Ok(())
     }
@@ -5612,7 +5625,7 @@ impl Draft {
                 let told = tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), Env::takes)?;
                 Ok(Step::Moves { told, back: None })
             }
-            MempoolAction::Market { act: act @ MarketAct::DealerFill { .. } } => {
+            MempoolAction::Market { act: act @ (MarketAct::DealerFill { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. }) } => {
                 self.w.isolated(|w| { w.issue_claim(env, act, false)?; w.run_check() })?;
                 Ok(Step::Deal(Box::new(act.clone())))
             }
@@ -5684,7 +5697,12 @@ impl Draft {
                 Ok(Value::Null)
             }
             Step::Deal(act) => {
-                if let MarketAct::DealerFill { owner_key, market, .. } = &*act { self.held.extend([*owner_key, *market]); }
+                match &*act {
+                    MarketAct::DealerFill { owner_key, market, .. } => self.held.extend([*owner_key, *market]),
+                    MarketAct::PublishFeed { issuer, .. } | MarketAct::ResolveFeed { issuer, .. } => { self.held.insert(*issuer); }
+                    MarketAct::VenueOrder { order, .. } => self.held.extend(std::iter::once(order.owner_key).chain(order.home())),
+                    _ => unreachable!(),
+                }
                 self.dealers.push((Some(self.results.len()), act));
                 Ok(Value::Null)
             }
@@ -5939,6 +5957,7 @@ impl Draft {
         let clears = opened.candidates(notes.key.on_l1());
         // A bound shared book can close inside the batch, leaving the notes' claim to L1. Elsewhere quote only the
         // ladder whose terms and current book the account in this batch commits to.
+        // The registered LP can take a fully paid two-account crossing on a proof vault too.
         let markets = self.w.state.markets.as_ref().filter(|_| !notes.key.on_l1());
         let ledger = self.w.batch.ledger();
         let shared_ctx = env.markets.as_ref().zip(self.w.state.markets.as_ref()).filter(|(e,m)| {
@@ -5965,7 +5984,17 @@ impl Draft {
             // must pay the orders in full, even if the same trader owns the venue.
             let full = Ask { least: crossing.owed, ..*ask };
             let ladder_paid = dl_ctx.and_then(|(e, m)| markets::clear_dark_ladder_for_flow_ask(e, &m.dark_ladder, full)).map(|(_, paid, ..)| paid);
-            let venue_paid = markets.and_then(|m| markets::venue_for_flow_ask(m, ledger, slot, p.shielded.asset, &full));
+            let venue_paid = if notes.key.on_l1() && env.proved && env.venues {
+                env.markets.as_ref().zip(self.w.state.markets.as_ref()).and_then(|(e, m)| {
+                    let home = dsig_solana_wire::claim_run::shielded::residual_home(e.residual_pool?, p.shielded.asset);
+                    let open = m.venues.get(&home)?;
+                    if !markets::bearer::lp_keyed(e, ledger, &home, open) { return None; }
+                    let fill = open.before.flow_fill(&open.key, slot, p.shielded.asset, &full)?;
+                    // Only exact whole lots can cross directly. No price
+                    // remainder may become a fee on the two-party path.
+                    (fill.gave == full.amount).then_some((home, fill))
+                })
+            } else { markets.and_then(|m| markets::venue_for_flow_ask(m, ledger, slot, p.shielded.asset, &full)) };
             let shared_paid = shared_ctx.and_then(|(e,m)| e.cross(m,p.notes,full,self.w.state.seq))
                 .and_then(|(_,f)| if let panzk_zkvm::solana_squared::fission_lob::Answer::Paid(n) = f.answer { Some(n) } else { None });
             let ways = [shared_paid.map(|n| (n,FlowWay::Shared)), pool_paid.map(|n| (n, FlowWay::Pool)), ladder_paid.map(|n| (n, FlowWay::Ladder)), venue_paid.map(|(home, fill)| (fill.paid, FlowWay::Venue(home)))];
@@ -6076,7 +6105,10 @@ impl Draft {
         let (cms, nfs, pairs, amounts) = (f.made(&p.shielded), f.nullifiers(), f.paid.notes.clone(), f.paid.amounts.clone());
         let m = notes.flowed(f, self.w.slot(), Some(opened))?;
         let asset = p.shielded.asset;
-        let mut salt = [self.w.state.seq, FLOW_SALT, 0, 0];
+        let bound_lp = matches!(way, FlowWay::Venue(_)) && p.shielded.on_l1();
+        let mut salt = if bound_lp { dsig_solana_wire::claim_run::shielded::residual_salt(slot, vk_account(self.w.batch.ledger(), &p.notes)?.nonce) }
+            else { [self.w.state.seq, FLOW_SALT, 0, 0] };
+        let mut bound_run = None;
         let mut legs = vec![leg(p.notes, m.after.commitment(), m.moved[0], (asset, m.moved[1]), Auth::Claimed)];
         let mut proofs = vec![Some(Proof::Shielded(Box::new(m.leg)))];
         let mut tx_fee = 0u64;
@@ -6103,11 +6135,25 @@ impl Draft {
                 let open = venues.get(&home).cloned().ok_or("no such venue")?;
                 let fill = open.before.flow_fill(&open.key, slot, asset, &ask).filter(|f| Some(f.paid) == pool_paid).ok_or("the venue does not fill the flow residual as the batch says")?;
                 let (lamports, tokens) = if ask.sell { (-signed(fill.paid)?, signed(fill.gave)?) } else { (signed(fill.gave)?, -signed(fill.paid)?) };
-                legs.push(leg(home, short(&fill.after.commitment()), lamports, (asset, tokens), Auth::Claimed));
-                let action = AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() };
-                proofs.push(Some(Proof::AutopoieticVenue(Box::new(AutopoieticLeg { key: open.key.clone(), before: open.before.clone(), action }))));
+                if bound_lp {
+                    use panzk_zkvm::solana_squared::{step::closing::Place, venue_circuit::general::autopoietic};
+                    let account = vk_account(self.w.batch.ledger(), &home)?;
+                    let at = Place { tx: [0; 4], nonce: account.nonce, slot, key: home, inst: env.inst };
+                    let (_, plan) = autopoietic::pay_flow(&open.key, &open.before, at, p.notes, salt, &ask)?;
+                    if (plan.moves.lamports, plan.moves.amount) != (lamports, tokens) || plan.after != fill.after {
+                        return Err("residual gains differ from the venue".into());
+                    }
+                    legs.push(leg(home, plan.after_root(), lamports, (asset, tokens), Auth::Claimed));
+                    proofs.push(None);
+                    bound_run = Some(plan.run);
+                } else {
+                    legs.push(leg(home, short(&fill.after.commitment()), lamports, (asset, tokens), Auth::Claimed));
+                    let action = AutopoieticMove::TradeWithFeeSplit { route: fill.route.clone() };
+                    proofs.push(Some(Proof::AutopoieticVenue(Box::new(AutopoieticLeg { key: open.key.clone(), before: open.before.clone(), action }))));
+                }
                 venues.insert(home, Arc::new(AutopoieticLeg { key: open.key.clone(), before: fill.after, action: AutopoieticMove::TickGauge }));
-                tx_fee = ask.amount - fill.gave;
+                tx_fee = ask.amount.checked_sub(fill.gave).ok_or("venue overdraw")?;
+                if bound_lp && tx_fee != 0 { return Err("nonzero LP routing fee".into()); }
                 (fees.venue, fees.venue_fee, fees.venue_back) = (Some(hex::encode(address_of(&home))), fill.fee, fill.back);
             } else if use_ladder {
                 let (me, markets_state) = env.markets.as_ref().zip(self.w.state.markets.as_mut()).ok_or("no dark ladder venue")?;
@@ -6172,6 +6218,24 @@ impl Draft {
         self.w.notes_made(env, m.after, cms, records, clean);
         self.w.spent(&p.shielded, nfs);
         self.w.run_shown(&Transaction { salt, legs, fee: tx_fee, ..Transaction::default() }, proofs)?;
+        if let Some(run) = bound_run {
+            use panzk_zkvm::solana_squared::{step::closing::ProgramCall, venue_circuit::general::autopoietic};
+            self.w.mark_recursive();
+            let i = self.w.batch.claims().len() - 1;
+            let claim = &self.w.batch.claims()[i];
+            let desc = crate::core::bearer_descriptor(autopoietic::SHAPE)?;
+            run.check_leg(&env.inst, claim, desc.digest())?;
+            if !panzk_zkvm::sem_vm::SemTileCounts::of(&run.execute()?).fits(autopoietic::room()) {
+                return Err("residual exceeds venue proof room".into());
+            }
+            if prove {
+                let seed = env.seed(b"LP residual", &[&address_of(&claim.digest(&env.inst).ok_or("missing flow claim")?)]);
+                let leg = run.bound(&env.inst, claim, &desc, autopoietic::room(), seed)?;
+                let call = ProgramCall::from_node_bytes(&leg.node_bytes().map_err(why)?)?;
+                call.check_node(&env.inst, claim)?;
+                self.w.set_proof(i, Proof::Proven(Box::new(call)));
+            }
+        }
         self.flow_paid = made_here;
         Ok(Some((clear, fees)))
     }
@@ -6531,7 +6595,7 @@ impl Draft {
                 tried_with(env, &mut self.w, act, |env, w, act| w.personal_fill(env, act), |_| Ok(()))?;
                 Ok(())
             }
-            MempoolAction::Market { act: act @ MarketAct::DealerFill { .. } } => {
+            MempoolAction::Market { act: act @ (MarketAct::DealerFill { .. } | MarketAct::VenueOrder { .. } | MarketAct::PublishFeed { .. } | MarketAct::ResolveFeed { .. }) } => {
                 self.w.isolated(|w| { w.issue_claim(env, act, false)?; w.run_check() })?;
                 self.held.extend(markets::touches(env, act));
                 self.dealers.push((None, Box::new(act.clone())));
@@ -7371,6 +7435,29 @@ fn run(env: &mut Env, pre: &DeskState, public: &PublicPart, blind: &[Unsealed], 
             Ok(told)
         });
         if let Some(slot) = at.and_then(|i| d.results.get_mut(i)) { *slot = result; }
+    }
+    // Resolve a published observation in the first batch with room for
+    // both proofs. A full batch leaves it pending until the next slot.
+    if env.proved && env.venues {
+        if let Some((e, m)) = env.markets.as_ref().zip(d.w.state.markets.as_ref()) {
+            for issuer in markets::bearer::pending(e, m, d.w.slot()) {
+                let number = d.w.slot();
+                let action = MarketAct::ResolveFeed { issuer, number };
+                if d.w.isolated(|w| {
+                    w.feed_action(env, &action, false)?;
+                    w.run_check()
+                }).is_err() { continue; }
+                let mut fits = false;
+                let _ = d.w.try_append(|w| {
+                    w.feed_action(env, &action, false)?;
+                    fits = w.fits(env).is_ok();
+                    Err::<(), String>("preview".into())
+                });
+                if fits {
+                    d.w.try_append(|w| w.feed_action(env, &action, prove))?;
+                }
+            }
+        }
     }
     d.trade_venues(env, prove);
     let told = std::mem::take(&mut d.results);

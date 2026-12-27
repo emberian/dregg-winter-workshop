@@ -235,7 +235,7 @@ impl Shown {
         for group in crate::core::inside(&inside)? {
             if let crate::core::Inside::Issue(at, issue) = group {
                 if !env.proved || !env.venues || env.code_below().is_err() { return Err("rights need a recursive venues root".into()); }
-                issue.checked(&env.inst, &claims[at..at + panzk_zkvm::solana_squared::step::rights_proof::Issue::CLAIMS])?;
+                issue.checked(&env.inst, &claims[at..at + issue.count()])?;
             }
         }
         for (claim, proof) in claims.iter().zip(proofs) {

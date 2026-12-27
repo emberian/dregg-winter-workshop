@@ -38,7 +38,7 @@ impl BatchKey {
 }
 
 /// The two low bits of mask indicate which goods the order covers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Order {
     pub owner: Root,
     pub mask: u64,
@@ -46,7 +46,7 @@ pub struct Order {
     pub limit: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Row {
     order: Order,
     sell: bool,
@@ -76,13 +76,29 @@ impl Row {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct State {
     cleared: bool,
     rows: Vec<Row>,
 }
 
 impl State {
+    pub fn cleared(&self) -> bool { self.cleared }
+
+    pub fn rows(&self) -> impl Iterator<Item = (Order, bool, Root)> + '_ {
+        self.rows.iter().map(|r| (r.order, r.sell, r.credit))
+    }
+
+    /// The receiver must still compare the resulting commitment to the ledger.
+    pub fn restore(cleared: bool, rows: Vec<(Order, bool, Root)>) -> Option<Self> {
+        if rows.len() > ORDERS || rows.iter().any(|(o, _, c)| o.owner[0] == 0 || o.lots == 0
+            || !(1..=3).contains(&o.mask) || o.limit >= LIMIT || c[3] != 0) { return None; }
+        let rows = rows.into_iter().map(|(order, sell, credit)| Row { order, sell, credit }).collect();
+        let state = Self { cleared, rows };
+        state.fields().ok()?;
+        Some(state)
+    }
+
     fn fields(&self) -> Result<[Root; 3], String> {
         let mut total = [0u64; 3];
         let mut root = ZERO;

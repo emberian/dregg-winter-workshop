@@ -23,9 +23,23 @@ struct Street {
 const FEE: u64 = 5_000;
 
 impl Street {
-    fn new() -> Self {
+    fn new() -> Self { Self::configured(false) }
+
+    fn configured(feed: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let options = KeygenOptions { demo_dealer: true, max_seqs: 8, max_rounds: 1, ticket_bits: 0, execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net")) };
+        let keys = [Keys::new([1; 32]), Keys::new([2; 32])];
+        let at = [0, 1].map(|i: usize| home_of(&keys[i].vk(), None, &PLAIN, 0));
+        let bearer_feeds = feed.then(|| {
+            // Configure the binary range *before* serializing the genesis ledger.
+            let reporters = [at[0], at[1], home_of(&Keys::new([3; 32]).vk(), None, &PLAIN, 0)]
+                .map(|a| hex::encode(address_of(&a)));
+            let file = dir.path().join("reporters.json");
+            let specs = [markets::bearer::FeedSpec { source: 3, closes: Some(10), time: 13, reporters }];
+            std::fs::write(&file, serde_json::to_vec(&specs).unwrap()).unwrap();
+            file
+        });
+        let options = KeygenOptions { demo_dealer: true, bearer_feeds, max_seqs: if feed { 20 } else { 8 }, max_rounds: 1,
+            ticket_bits: 0, execution: L1ExecutionKind::in_room(crate::cli::ROOM), ..KeygenOptions::new(dir.path().join("net")) };
         let made = generate_cluster_configs(&options).unwrap();
         let m = &made.manifest;
         let env = |n: u8| Env::new(m, None, &dir.path().join(n.to_string())).unwrap();
@@ -34,8 +48,6 @@ impl Street {
         let mut t = Two::new(sequencer, member, state);
         t.sequencer.faucet = Some(load_ed25519_signing_key(made.keys_dir.join("faucet.key")).unwrap());
         assert!(t.member.claimless && t.member.proved);
-        let keys = [Keys::new([1; 32]), Keys::new([2; 32])];
-        let at = [0, 1].map(|i: usize| home_of(&keys[i].vk(), None, &PLAIN, 0));
         // The network's first deposits, and an account for each.
         let begins: Vec<([u8; 32], u64)> = m.genesis_pool.as_ref().unwrap().deposits().unwrap().iter().map(|(k, n)| (k[..32].try_into().unwrap(), *n)).collect();
         assert_eq!(begins.len(), 3);
@@ -1239,4 +1251,107 @@ fn an_agent_move_discharges_in_closing_lane_18_and_fails_when_omitted_or_mutated
     let span = crate::core::prove_span(&b4.tape, crate::core::SPAN_ROOM, &within, false).unwrap();
     span.holds().unwrap();
     assert!(span.claims.is_empty(), "lane 18 bound proof discharges the agent claim completely");
+}
+
+#[test]
+fn bearer_lp_quote_issue_snapshot_and_burn() {
+    use crate::markets::bearer::{Action, Order};
+    use panzk_zkvm::solana_squared::{autopoietic_venue::lp_kind, step::OwingPort};
+    let mut s = Street::new();
+    let buy = s.order(1, false, SOL, 1);
+    let got = s.t.batch(&[], vec![buy], &[]);
+    assert!(got.results[0].is_ok(), "{:?}", got.results);
+    let owner = s.at[1];
+    let home = *s.t.state.markets.as_ref().unwrap().venues.keys().next().unwrap();
+    let at = hex::encode(address_of(&home));
+    let epoch = (s.t.state.ledger.slot + 1) / s.t.state.markets.as_ref().unwrap().venues[&home].key.epoch_slots;
+    let balance = |s: &Street, who| OwingPort { home, owner: who, kind: lp_kind(epoch) }.balance(&s.t.state.ledger).unwrap();
+    let submit = |s: &mut Street, number, action| {
+        let order = Order { address: at.clone(), owner_key: owner, number, fee: FEE, until: s.t.state.ledger.slot + 1, action };
+        let q = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::VenueOrder { order: order.clone() }).unwrap();
+        assert_eq!(q["proofMode"], "l1_proof");
+        let message = key_of(&decode_hex_exact("quoted digest", q["message_hex"].as_str().unwrap()).unwrap());
+        let nonce = s.t.state.ledger.get(&owner).unwrap().as_vk().unwrap().nonce;
+        let sig = s.keys[1].sign(nonce, &message).unwrap();
+        let act = MarketAct::VenueOrder { order, signature_hex: hex::encode(sig.to_bytes()) };
+        let batch = s.t.batch(&[], vec![MempoolAction::Market { act }], &[]);
+        assert!(batch.results[0].is_ok(), "{:?}", batch.results);
+        assert!(OnL1::of(&s.t.member, batch.batch.claims(), &batch.proofs).unwrap().is_none());
+        let saved = DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).unwrap();
+        assert_eq!(saved.markets, s.t.state.markets);
+        batch
+    };
+    let issued = submit(&mut s, 123, Action::Lock { shares: 2, open_at: Some(1) });
+    assert_eq!((balance(&s, home), balance(&s, owner)), (-2, 2));
+    assert!(matches!(issued.proofs.first(), Some(Proof::Issued(_))));
+    let mut truncated = issued.proofs.clone();
+    truncated.pop();
+    assert!(inside(&taken_in(&truncated).collect::<Vec<_>>()).is_err());
+    let epoch_slots = s.t.state.markets.as_ref().unwrap().venues[&home].key.epoch_slots;
+    for _ in 0..epoch_slots {
+        if (s.t.state.ledger.slot + 1) / epoch_slots > epoch { break; }
+        s.t.batch(&[], vec![], &[]);
+    }
+    submit(&mut s, 124, Action::Burn { epoch, shares: 2 });
+    assert_eq!((balance(&s, home), balance(&s, owner)), (0, 0));
+}
+
+#[test]
+fn bearer_hall_from_issue_to_resolution() {
+    use crate::markets::bearer::{Action, Order};
+    use panzk_zkvm::solana_squared::step::OwingPort;
+    let mut s = Street::configured(true);
+    let view = markets::view(&s.t.member, &s.t.state);
+    let listing = &view["bearerPartitions"][0];
+    assert_eq!(listing["proofMode"], "l1_proof");
+    assert_eq!(listing["hall"]["proofMode"], "l1_proof");
+    let market = listing["address"].as_str().unwrap();
+    let hall = listing["hall"]["address"].as_str().unwrap();
+    let issuer = key_of(&decode_hex_exact("issuer", market).unwrap());
+    let submit = |s: &mut Street, i: usize, address: &str, action| {
+        let until = s.t.state.ledger.slot + 1;
+        let order = Order { address: address.to_owned(), owner_key: s.at[i], number: until, fee: FEE, until, action };
+        let q = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::VenueOrder { order: order.clone() }).unwrap();
+        let msg = key_of(&decode_hex_exact("digest", q["message_hex"].as_str().unwrap()).unwrap());
+        let sig = s.keys[i].sign(q["nonce"].as_str().unwrap().parse().unwrap(), &msg).unwrap();
+        let act = MarketAct::VenueOrder { order, signature_hex: hex::encode(sig.to_bytes()) };
+        let b = s.t.batch(&[], vec![MempoolAction::Market { act }], &[]);
+        assert!(b.results[0].is_ok(), "{:?}", b.results);
+        assert!(OnL1::of(&s.t.member, b.batch.claims(), &b.proofs).unwrap().is_none());
+        let saved = DeskState::from_bytes(&s.t.member, &s.t.state.to_bytes()).unwrap();
+        assert_eq!(saved.markets, s.t.state.markets);
+    };
+    let wait_until = |s: &mut Street, slot| {
+        for _ in s.t.state.ledger.slot..slot { s.t.batch(&[], vec![], &[]); }
+        assert_eq!(s.t.state.ledger.slot, slot);
+    };
+    let held = |s: &Street, owner| OwingPort { home: issuer, kind: 1, owner }.balance(&s.t.state.ledger).unwrap();
+    submit(&mut s, 0, market, Action::Mint { units: 2 });
+    assert_eq!(held(&s, issuer), -2);
+    submit(&mut s, 0, hall, Action::Offer { mask: 2, lots: 1, limit: 40_000_000 });
+    submit(&mut s, 1, hall, Action::Bid { mask: 2, lots: 1, limit: 60_000_000 });
+    wait_until(&mut s, 9);
+    submit(&mut s, 0, hall, Action::Clear { prices: [50_000_000; 2], allocations: vec![0, 1] });
+    submit(&mut s, 1, hall, Action::Take { index: 1 });
+    submit(&mut s, 0, hall, Action::Take { index: 0 });
+    assert_eq!((held(&s, s.at[0]), held(&s, s.at[1])), (1, 1));
+    let q = markets::quote(&s.t.member, &s.t.state, &markets::MarketQuote::PublishFeed { issuer, pair: 0, value: 2 }).unwrap();
+    let signatures = [0usize, 1].map(|i| {
+        let a = &q["signers"][i];
+        let msg = key_of(&decode_hex_exact("digest", a["message_hex"].as_str().unwrap()).unwrap());
+        hex::encode(s.keys[i].sign(a["nonce"].as_str().unwrap().parse().unwrap(), &msg).unwrap().to_bytes())
+    });
+    let act = MarketAct::PublishFeed { issuer, pair: 0, value: 2, signatures };
+    let published = s.t.batch(&[], vec![MempoolAction::Market { act }], &[]);
+    assert!(published.results[0].is_ok(), "{:?}", published.results);
+    // The last root at slot 13 becomes readable only once slot 14
+    // itself has settled. No external crank is required in slot 15.
+    let later = s.t.batch(&[], vec![], &[]);
+    assert!(!later.proofs.iter().any(|p| matches!(p, Proof::Proven(_))));
+    let resolved = s.t.batch(&[], vec![], &[]);
+    assert_eq!(resolved.proofs.iter().filter(|p| matches!(p, Proof::Proven(_))).count(), 2);
+    let before = s.has(1)[0];
+    submit(&mut s, 1, market, Action::Redeem { kind: 1, units: 1 });
+    assert_eq!(held(&s, s.at[1]), 0);
+    assert_eq!(s.has(1)[0], before + 100_000_000 - i128::from(FEE));
 }

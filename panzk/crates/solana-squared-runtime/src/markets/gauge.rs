@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 pub type Openings = BTreeMap<Root, Arc<AutopoieticLeg>>;
 
-pub(super) fn read(r: &mut BinReader<'_>) -> Option<Openings> {
+pub(super) fn read(e: &MarketsEnv, r: &mut BinReader<'_>) -> Option<Openings> {
     let mut all = Openings::new();
     for _ in 0..r.u32()? {
         let leg = AutopoieticLeg::from_bytes(r.slice(MOST)?)?;
-        let home = short(&leg.key.home());
+        let home = super::bearer::lp_home(e, &leg);
         if leg.action != AutopoieticMove::TickGauge || !leg.key.sound()
             || leg.before.gauge.heads.len() != leg.key.feeds.len()
             || all.last_key_value().is_some_and(|(k, _)| k >= &home)
@@ -63,8 +63,9 @@ pub(super) fn summary(env: &Env, ledger: &Ledger, (home, leg): (&Root, &Arc<Auto
     // once, not just the unspent endowment. Never infer a ticker from an id.
     let held = ledger.get(home).map(Account::holds).unwrap_or_default();
     json!({
-        "proofMode": super::ProofMode::Unproved,
+        "proofMode": super::ProofMode::lp(env, ledger, home, leg),
         "l1Proved": env.proved,
+        "frozenExit": "At freeze the vault pays only your share of lamports. Token reserves and rewards paid in tokens stay locked.",
         "address": hex::encode(address_of(home)), "base": dec(k.base), "lotSize": dec(k.lot_size),
         "quote": dec(k.quote), "reward": dec(k.reward), "lockedReward": net(&held, k.reward).to_string(),
         "dreggAsset": dec(env.dregg_asset), "lockedDregg": net(&held, env.dregg_asset).to_string(),
@@ -124,7 +125,7 @@ fn redemption(k: &VenueKey, next: &AutopoieticVenue, p: &Position, here: &Root, 
 pub(super) fn quote(env: &Env, m: &Markets, ledger: &Ledger, address: &str, position: Option<&Position>, tip: Option<&Tip>, opening: bool) -> Result<Value, String> {
     let home = key_of(&decode_hex_exact("a venue", address)?);
     let leg = m.venues.get(&home).ok_or("no such autopoietic venue")?;
-    if !backed(ledger, &home, leg) {
+    if !backed(ledger, &home, leg) && super::ProofMode::lp(env, ledger, &home, leg) != super::ProofMode::L1Proof {
         return Err("stale venue opening".into());
     }
     let k = &leg.key;

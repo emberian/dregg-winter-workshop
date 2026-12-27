@@ -99,11 +99,12 @@ pub fn files() -> Vec<std::path::PathBuf> {
     use super::super::fission_child::{CLMM, ORDERBOOK};
     use super::super::fission_lob::{personal, shared};
     use super::super::l2_rollup_finality::port::BOOKS as FINALITY_BOOKS;
-    use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE};
+    use super::super::venue_circuit::general::{DEALER_SHAPE, LADDER_SHAPE, autopoietic, hall, margin_plan, partition_feed};
     use super::closing::credential_door::{ACT_SHAPE, CRED_CHILD_SHAPE, PASS_SHAPE, WORD_SHAPE};
     use super::closing::directory::BOUND_SHAPE_NAMES;
     SHAPES.iter().chain(&ROOMS).chain(&[
         super::closing::MARKET, CLMM, ORDERBOOK, personal::NAME, shared::NAME, ROOT_CLEARING, LADDER_SHAPE, DEALER_SHAPE,
+        autopoietic::SHAPE, hall::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::contract::PLAIN, super::contract::BETTER,
     ]).chain(&BOUND_SHAPE_NAMES)

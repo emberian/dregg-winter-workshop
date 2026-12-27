@@ -33,6 +33,9 @@ pub const COVER: u8 = 1;
 pub const LADDER: u8 = 2;
 pub const VENUE: u8 = 3;
 pub const DEALER: u8 = 4;
+pub const BOUND_VENUE: u8 = 5;
+pub const BOUND_DEALER: u8 = 6;
+pub const BOUND_PARTITION: u8 = 7;
 type Res<T> = Result<T, Refused>;
 type Record = [Dg; 6];
 
@@ -111,6 +114,9 @@ impl Quote {
         let lamports = match r.u8()? {
             COVER if kind == 0 && debt == 1 => cover(&rec, &mut r)?,
             LADDER if debt == 1 => ladder(&rec, kind, &mut r)?,
+            BOUND_VENUE => bound_venue(&rec, kind, units, debt, &mut r)?,
+            BOUND_DEALER => bound_dealer(&rec, kind, units, debt, state, inbox, &mut r)?,
+            BOUND_PARTITION => bound_partition(&rec, kind, units, &mut r)?,
             VENUE => venue(&rec, kind, units, debt, &mut r)?,
             DEALER => dealer(&rec, kind, units, debt, state, inbox, &mut r)?,
             _ => return Err(Refused::Rule),
@@ -298,10 +304,17 @@ fn dealer(rec: &Record, kind: u64, units: u64, debt: u64, state: &[u8], inbox: u
     if !(2..=64).contains(&count) || kind >= count as u64 || inv.0.len() != count * 8 {
         return Err(Refused::Shape);
     }
+    dealer_payout(rec, dg(&terms[..32]), inv.0, kind, units, debt, state, inbox, r)
+}
+
+#[inline(never)]
+fn dealer_payout(rec: &Record, at: Dg, inventory: &[u8], kind: u64, units: u64, debt: u64,
+    state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Res<u64> {
+    let count = inventory.len() / 8;
     let market = account(state, inbox, r)?;
     let (spend_key, splits, key) = (r.take(50)?, r.take(200)?, blob(r)?);
     let (view, numbers, hall) = (r.take(32)?, r.take(24)?, blob(r)?);
-    if market[0] != dg(&terms[..32]) || market[2][0] != 5 ||
+    if market[0] != at || market[2][0] != 5 ||
         market[1] != short(&hash(b"solana-squared.vk.partition/v4", &[spend_key, splits, key])) ||
         market[4] != short(&hash(b"solana-squared.partition/v2", &[view, numbers, hall])) {
         return Err(Refused::Account);
@@ -310,14 +323,116 @@ fn dealer(rec: &Record, kind: u64, units: u64, debt: u64, state: &[u8], inbox: u
     let scale = payouts(key, numbers, &mut prices[..count])?;
     // Normalization subtracts the same number of complete sets at every
     // leg. Recover it from the checked debt and inventory at this leg.
-    let sets = add(debt, word(inv.0, kind as usize))?;
+    let sets = add(debt, word(inventory, kind as usize))?;
     let mut needed = 0;
     for (i, price) in prices[..count].iter().enumerate() {
-        let outstanding = sets.checked_sub(word(inv.0, i)).ok_or(Refused::Amount)?;
+        let outstanding = sets.checked_sub(word(inventory, i)).ok_or(Refused::Amount)?;
         needed = add(needed, part(outstanding, *price, scale)?)?;
     }
     if needed > held(&rec[5]) { return Err(Refused::Amount); }
     part(units, prices[kind as usize], scale)
+}
+
+/// Only these registered descriptor digests authorize the corresponding
+/// economic reading. The integration tests compare them to verifier.desc.
+pub const LP_SHAPE: Dg = [915373690251448108, 7054734343182928762, 11042614247164033715, 1291710383576860259];
+pub const DEALER_SHAPE: Dg = [7269538081555845930, 11379583656338159761, 17148085025048807097, 17837520404294629440];
+pub const PARTITION_SHAPE: Dg = [7419906384682074027, 17059333968266401170, 11751783028784926022, 7245336461683988078];
+
+fn bound(shape: Dg, terms: Dg, asset: u64) -> Dg {
+    crate::escape_item::program::bound_key(chain_from(ZERO, &[shape, [27, 0, 0, 0]]), terms, asset)
+}
+
+fn index(x: Dg) -> (u128, u128) {
+    (u128::from(x[0]) | (u128::from(x[1]) << 64), u128::from(x[2]) | (u128::from(x[3]) << 64))
+}
+
+/// Open exactly general::autopoietic::State::root. External data and
+/// unrelated pots remain committed. Only LP-owned lamports are priced.
+#[inline(never)]
+fn bound_venue(rec: &Record, kind: u64, units: u64, debt: u64, r: &mut Reader<'_>) -> Res<u64> {
+    let first = r.dg()?;
+    let [base, _, reward, bins] = first;
+    if base == 0 || (reward != 0 && reward != base) || !(1..=8).contains(&bins) { return Err(Refused::Rule); }
+    let mut terms = chain_from([0x4155544f4c5031, 0, 0, 0], &[first]);
+    for _ in 0..4 { terms = chain_from(terms, &[r.dg()?]); }
+    for i in 0..bins { terms = chain_from(terms, &[[i, r.u64()?, 0, 0]]); }
+    if rec[1] != bound(LP_SHAPE, terms, base) { return Err(Refused::Rule); }
+    let (vault, clock, pots, indices, totals) = (r.dg()?, r.dg()?, r.dg()?, r.dg()?, r.dg()?);
+    let external = r.dg()?;
+    let n = r.u8()?;
+    if !(1..=8).contains(&n) { return Err(Refused::Shape); }
+    let (mut cohorts, mut depth, mut start) = (ZERO, 0, None);
+    for _ in 0..n {
+        let (epoch, shares, origin) = (r.u64()?, r.u64()?, r.dg()?);
+        if epoch >= LIMIT || shares == 0 { return Err(Refused::Amount); }
+        depth = add(depth, shares)?;
+        cohorts = chain_from(cohorts, &[[epoch, shares, 0, 0], origin]);
+        if epoch + LIMIT == kind {
+            if shares != debt || start.is_some() { return Err(Refused::Amount); }
+            start = Some(index(origin));
+        }
+    }
+    let balances = r.dg()?;
+    let root = chain_from(terms, &[vault, clock, pots, indices, totals, external, cohorts, balances]);
+    if rec[4] != root || totals[0] != depth || depth >= LIMIT { return Err(Refused::Account); }
+    let (fees, income) = index(indices);
+    let (old_fee, old_income) = start.ok_or(Refused::Rule)?;
+    let mut due = add(part(units, vault[3], depth)?, earned(fees, old_fee, units)?)?;
+    let mut reserve = add(vault[3], pots[0])?;
+    if reward == 0 {
+        due = add(due, earned(income, old_income, units)?)?;
+        reserve = add(reserve, pots[1])?;
+    }
+    if reserve > held(&rec[5]) || due > reserve { return Err(Refused::Amount); }
+    Ok(due)
+}
+
+/// The issuer's state contains either a committed price vector or no
+/// outcome. At freeze use the same cumulative failure split as action 3.
+#[inline(never)]
+fn bound_partition(rec: &Record, kind: u64, units: u64, r: &mut Reader<'_>) -> Res<u64> {
+    let t = r.dg()?;
+    let [tag, n, q, _] = t;
+    if tag != 0x50415254495431 || !(2..=16).contains(&n) || kind >= n || !(1..LIMIT).contains(&q) {
+        return Err(Refused::Shape);
+    }
+    let terms = chain_from(t, &[r.dg()?]);
+    if rec[1] != bound(PARTITION_SHAPE, terms, 0) { return Err(Refused::Rule); }
+    let (sets, paid) = (r.u64()?, r.u8()?);
+    if sets >= LIMIT || paid > 1 { return Err(Refused::Shape); }
+    let mut prices = ZERO;
+    let (mut sum, mut value) = (0, 0);
+    for i in 0..n {
+        let price = if paid == 1 {
+            let p = r.u64()?;
+            prices = chain_from(prices, &[[i, p, 0, 0]]);
+            p
+        } else { part(i+1, q, n)? - part(i, q, n)? };
+        sum = add(sum, price)?;
+        if kind == i { value = price; }
+    }
+    if sum != q || rec[4] != chain_from(terms, &[[sets, paid.into(), 0, 0], prices]) {
+        return Err(Refused::Account);
+    }
+    value.checked_mul(units).ok_or(Refused::Amount)
+}
+
+#[inline(never)]
+fn bound_dealer(rec: &Record, kind: u64, units: u64, debt: u64, state: &[u8], inbox: u64, r: &mut Reader<'_>) -> Res<u64> {
+    let (market, params, number, rows) = (r.dg()?, r.dg()?, r.u64()?, r.u64()?);
+    let count = params[3];
+    if !(2..=16).contains(&count) || !(1..=17).contains(&rows) || kind >= count { return Err(Refused::Shape); }
+    let mut terms = chain_from([0x4445414c455231, rows, number, 0], &[params, market]);
+    for i in 0..rows {
+        for j in 0..count { terms = chain_from(terms, &[[i, j, r.u64()?, 0]]); }
+    }
+    if rec[1] != bound(DEALER_SHAPE, terms, 0) { return Err(Refused::Rule); }
+    let mut root = chain_from(params, &[[r.u64()?, 0, 0, 0]]);
+    let inventory = r.take(count as usize * 8)?;
+    for i in 0..count { root = chain_from(root, &[[i, word(inventory, i as usize), 0, 0]]); }
+    if rec[4] != root { return Err(Refused::Account); }
+    dealer_payout(rec, market, inventory, kind, units, debt, state, inbox, r)
 }
 
 /// MarketKey::pays using bounded arrays. First compute the cumulative

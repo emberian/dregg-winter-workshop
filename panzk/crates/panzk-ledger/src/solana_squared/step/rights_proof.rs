@@ -90,6 +90,8 @@ impl RightsTx {
         tx_of(&self.salt(), &[], self.names().into_iter())
     }
 
+    pub fn number(&self) -> u64 { self.number }
+
     pub fn rights(&self) -> &StepRightsBook {
         &self.rights
     }
@@ -132,23 +134,35 @@ pub fn said(inst: &Root, leg: &Claim, until: u64) -> Option<Root> {
     leg.digest(inst)
 }
 
-/// One kind issued to a holder (positive units) or returned to its issuer.
+/// A single position uses the original compact encoding. Full sets
+/// and hall transfers name the exact signed cells in ledger order.
+#[derive(Clone, Debug)]
+pub enum Changes {
+    Single { kind: u64, units: i64 },
+    Cells(StepRightsBook),
+}
+
+/// A marked account and one holder plus the signed rights book.
 /// The proof of the issuer travels with the batch. The prover reconstructs
 /// the rights proof at its actual position among the remaining claims.
 #[derive(Clone, Debug)]
 pub struct Issue {
     pub program: super::closing::ProgramCall,
     pub number: u64,
-    pub kind: u64,
-    pub units: i64,
+    pub changes: Changes,
     pub signed: Signed,
 }
 
 impl Issue {
-    pub const CLAIMS: usize = 5;
+    pub fn count(&self) -> usize {
+        3 + match &self.changes { Changes::Single { .. } => 2, Changes::Cells(c) => c.0.len() }
+    }
 
     pub fn checked(&self, inst: &Root, claims: &[Claim]) -> Result<(RightsTx, ProvenKey), String> {
-        let [issuer, holder, _, _, _] = claims else { return Err("five claims for one issued right".into()) };
+        if claims.len() != self.count() || !(5..=CELLS+3).contains(&claims.len()) {
+            return Err("wrong claim count for signed rights".into());
+        }
+        let (issuer, holder) = (&claims[0], &claims[1]);
         let owner = |c: &Claim| match *c {
             Claim::Leg { key, commitment, moves, .. } => Ok(StepLeg { key, commitment, moves, auth: Auth::Claimed }),
             _ => Err("expected an owner leg"),
@@ -156,10 +170,19 @@ impl Issue {
         let (program, bound) = self.program.registration(inst, issuer)?;
         if !bound || program.shapes.last() != Some(&MARK) { return Err("unmarked issuer".into()); }
         let (left, right) = (owner(issuer)?, owner(holder)?);
-        let mut cells = StepRightsBook::default();
-        cells.issue(left.key, self.kind, right.key, self.units).map_err(|e| format!("{e:?}"))?;
+        let cells = match &self.changes {
+            Changes::Single { kind, units } => {
+                let mut cells = StepRightsBook::default();
+                cells.issue(left.key, *kind, right.key, *units).map_err(|e| format!("{e:?}"))?;
+                cells
+            }
+            Changes::Cells(book) => book.clone(),
+        };
         let fee = u64::try_from(-i128::from(left.moves.lamports) - i128::from(right.moves.lamports)).map_err(|_| "invalid fee")?;
         let t = RightsTx::new(self.number, vec![left], vec![right], cells, fee).map_err(|e| format!("{e:?}"))?;
+        if let Changes::Cells(book) = &self.changes {
+            if t.rights().0 != book.0 { return Err("noncanonical order of rights".into()); }
+        }
         if !matches!(holder, Claim::Leg { nonce, tx, .. } if *nonce == self.signed.by.nonce && *tx == t.digest()) {
             return Err("wrong rights nonce or transaction".into());
         }

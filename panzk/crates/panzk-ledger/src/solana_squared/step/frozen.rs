@@ -4,6 +4,7 @@
 //! No batch, venue signature or new L2 state transition is involved.
 
 use super::{Ledger, OwingPort, Root, wide};
+use crate::solana_squared::{Account, venue_circuit::general};
 use crate::solana_squared::{
     autopoietic_venue::{AutopoieticLeg, AutopoieticMove, AutopoieticVenue, VenueKey, kernel_digest},
     dark_ladder::{DarkLadderKey, DarkLadderVault, write_ladder_vault},
@@ -21,6 +22,7 @@ pub enum Valuation<'a> {
     Cover(&'a PolytopeEscrow),
     Ladder(&'a DarkLadderKey, &'a DarkLadderVault),
     Venue(&'a VenueKey, &'a AutopoieticVenue),
+    Partition(&'a MarketKey, &'a general::partition::State),
     Dealer(&'a DealerKey, &'a ScoringDealerState, &'a MarketKey, &'a State),
 }
 
@@ -31,7 +33,8 @@ fn blob(b: &mut Vec<u8>, data: &[u8]) -> Result<(), String> {
 }
 
 impl Valuation<'_> {
-    fn write(&self, ledger: &Ledger, b: &mut Vec<u8>) -> Result<(), String> {
+    fn write(&self, ledger: &Ledger, home: &Root, b: &mut Vec<u8>) -> Result<(), String> {
+        let issuer = ledger.get(home).and_then(Account::as_vk).ok_or("missing issuer")?;
         match self {
             Self::Cover(c) => {
                 b.push(rights::COVER);
@@ -44,6 +47,22 @@ impl Valuation<'_> {
                 let mut state = vec![];
                 write_ladder_vault(&mut state, v);
                 blob(b, &state)?;
+            }
+            Self::Partition(k, s) => {
+                s.commitment(k)?;
+                b.push(rights::BOUND_PARTITION);
+                b.extend(bytes(&[0x50415254495431, k.basis.legs() as u64, k.q, k.deadline]));
+                b.extend(bytes(&general::partition_feed::market_name(k)));
+                b.extend(s.sets.to_le_bytes());
+                b.push(u8::from(s.prices.is_some()));
+                if let Some(prices) = &s.prices {
+                    for p in prices { b.extend(p.to_le_bytes()); }
+                }
+            }
+            Self::Venue(k, v) if general::autopoietic::registration(k, rights::LP_SHAPE)
+                .is_ok_and(|key| issuer.vk == wide(&key.bound_vk())) => {
+                b.push(rights::BOUND_VENUE);
+                general::autopoietic::write_frozen(k, v, b)?;
             }
             Self::Venue(k, v) => {
                 b.push(rights::VENUE);
@@ -58,13 +77,27 @@ impl Valuation<'_> {
                 b.extend(kernel_digest(&kernel.slbc, &kernel.slrn));
             }
             Self::Dealer(k, d, mk, m) => {
-                b.push(rights::DEALER);
-                b.extend(k.to_bytes());
-                let mut state = vec![];
-                write_dealer_state(&mut state, d);
-                // The states have their digest beside it, as in dealer_commitment.
-                state.truncate(44 + d.inventory.len() * 8);
-                blob(b, &state)?;
+                if general::dealer_terms(k, d).is_ok_and(|terms| {
+                    let key = crate::solana_squared::step::closing::ProvenKey { terms, shapes: vec![rights::DEALER_SHAPE, general::RIGHTS_MARK], asset: 0 };
+                    issuer.vk == wide(&key.bound_vk())
+                }) {
+                    b.push(rights::BOUND_DEALER);
+                    b.extend(bytes(&k.market));
+                    b.extend(bytes(&general::parameters(d)));
+                    b.extend(k.number.to_le_bytes());
+                    b.extend((d.states.len() as u64).to_le_bytes());
+                    for x in d.states.iter().flatten() { b.extend(x.to_le_bytes()); }
+                    b.extend((d.cash as u64).to_le_bytes());
+                    for x in &d.inventory { b.extend(x.to_le_bytes()); }
+                } else {
+                    b.push(rights::DEALER);
+                    b.extend(k.to_bytes());
+                    let mut state = vec![];
+                    write_dealer_state(&mut state, d);
+                    // The states have their digest beside it, as in dealer_commitment.
+                    state.truncate(44 + d.inventory.len() * 8);
+                    blob(b, &state)?;
+                }
                 b.extend(ledger.opening(&k.market).ok_or("missing market")?);
                 b.extend(CIRCUITS[0]);
                 b.extend(split_pins(mk.basis.legs()).as_flattened());
@@ -111,7 +144,7 @@ impl OwingPort {
         issuer.extend(open(&self.home)?);
         issuer.extend(open(&debt.key())?);
         issuer.extend(ledger.registry.way(&self.vk()).words().into_iter().flat_map(u64::to_le_bytes));
-        state.write(ledger, &mut issuer)?;
+        state.write(ledger, &self.home, &mut issuer)?;
         let quote = Quote::read(&wide(&ledger.root()), ledger.inbox, &issuer).map_err(|e| format!("frozen quote refused: {e:?}"))?;
         let holder = [open(&self.owner)?, open(&self.key())?].concat();
         Ok(StepExit { cell: *self, quote, issuer, holder })

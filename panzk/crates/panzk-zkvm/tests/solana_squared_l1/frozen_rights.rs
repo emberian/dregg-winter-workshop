@@ -219,3 +219,90 @@ fn frozen_step_bearer_redemption() {
     l.send(&[l.ix(accounts, vec![rights::CLOSE])], false).unwrap();
     assert!(l.svm.get_account(&l.quote_at(9)).is_none_or(|a| a.lamports == 0));
 }
+
+/// Start from the same frozen snapshot format as an LP lock. The quote
+/// opens the issuer and negative cell. The independent spend binds the
+/// holder pool, asset, amount, recipient and both nullifiers.
+#[test]
+fn frozen_bound_lp_note() {
+    use panzk_zkvm::solana_squared::{
+        autopoietic_venue::{AutopoieticMove, Curve, DepthCurve, VenueKey, demo_kernel, kernel_digest, lp_kind},
+        bounty::KernelTerms, venue_circuit::general::autopoietic as lp,
+    };
+    let world = World::default();
+    let mut chain = StepChain { id: [0; 50], profile: E80, solana: None, floors: None };
+    let ns = ledger_name::namespace([9; 8], &chain.code(&world).unwrap());
+    let vault = Pubkey::find_program_address(&[l1::VAULT_SEED, &addr(&user(41)), &ns], &PROGRAM).0;
+    chain.id = solana_key(&vault.to_bytes());
+    let inst = chain.instance();
+    let (code, order) = demo_kernel();
+    let terms = VenueKey {
+        base: 7, quote: 0, reward: 7, lot_size: 100_000, prices: vec![100_000, 120_000, 140_000],
+        kappa_bps: 120, kappa_prime_bps: 80, dealer: None, compile_bps: 1500, keeper_bps: 500,
+        reserve_floor: 100, epoch_cap: 1000, epoch_slots: 8, liquidity: DepthCurve { target: 200, per_slot: 20 },
+        feeds: vec![], keeper: Curve { grace: 1, per_slot: 20, cap: 100 },
+        kernel: KernelTerms { owner: [0; 32], sponsor: [0; 32], reward: 50, given: 2, weights: Default::default(),
+            max_steps: 8, max_nodes: 64, number: 0 },
+        first_kernel: kernel_digest(&code, &order), min_shares: 1, start_slot: 0, number: 0,
+    };
+    let shares = 64;
+    let v = terms.genesis(code, order).unwrap().step(&terms, 0,
+        &AutopoieticMove::LockShieldedLp { shares, open_at: Some(1) }, &inst, &Default::default()).unwrap().after;
+    let vk = lp::registration(&terms, rights::LP_SHAPE).unwrap().bound_vk();
+    let com = lp::commitment(&terms, &v).unwrap();
+    let home = home_of(&vk, None, &com, 77);
+    let pool = root_of(&NOTES);
+    let cell = OwingPort { home, kind: lp_kind(0), owner: pool };
+    let debt = OwingPort { owner: home, ..cell };
+    let word = |c: OwingPort, n: i64| (c.key(), account(&c.vk(), &[n as u64, c.owner[1], c.owner[2], c.owner[3]]));
+    let key = ShieldedKey { asset: cell.asset(), pool: wide(&home), slack: [0; 2], floor: 1, epoch_slots: 128,
+        out: Some(WayOut::by(VERIFIER.to_bytes(), TIER)) };
+    let note = DrgPool5Note::standard(note_asset(key.asset), shares, owner_of(&[9; 32], &[8; 32]), [7; 24]);
+    let owned = Owned { note, key: [9; 32], guard: [8; 32] };
+    let sh = Shielded::new(key, inst, pool, 0).shield(vec![note], 0, Named { exits: vec![], keys: vec![pool] }, 0).unwrap().after;
+    let mut issuer = account(&vk, &com);
+    let panzk_zkvm::solana_squared::Account::Vk(a) = &mut issuer else { unreachable!() };
+    a.port = vec![(0, 0), (terms.base, i128::from(v.vault.base_lots * terms.lot_size))];
+    let genesis = StepLedger::genesis(vec![
+        (home, issuer), (pool, account(&short(&key.digest()), &sh.commitment())),
+        word(cell, shares as i64), word(debt, -(shares as i64)),
+    ], &[cell.vk()]).unwrap();
+    let execution = dsig_solana_wire::semvm::settle::name(&H, &inst, &LAID);
+    let mut l = L1::open_named(&genesis.commitment(), execution, &l1::Mempool::default(), 0, ns, WIND_SLOTS);
+    let mut b = Batch::new(inst, &genesis);
+    let cash = v.vault.quote;
+    assert_eq!(cash, 6_400_000);
+    l.deposit(cash, at(&home));
+    b.deposit(home, cash).unwrap();
+    let last = b.ledger();
+    let h = header_of(&l, &genesis.commitment(), last.commitment(), &[]);
+    let check = l.checked(&h);
+    l.settle_with(&h, &l.certificate(&h, &[0, 1, 2]), true, &[check]).unwrap();
+    l.warp(LEASE_SLOTS + WIND_SLOTS + 1);
+    l.wind_out().unwrap();
+    let p = cell.frozen_exit(last, shares, Valuation::Venue(&terms, &v)).unwrap();
+    assert_eq!((p.quote.debt, p.quote.lamports), (shares, cash));
+    let priced = units(l.price_right(6, &p.issuer));
+    let bob = [0xb0; 32];
+    let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+    tree.insert(note.commitment()).unwrap();
+    let x = p.leave_note(&vault.to_bytes(), &sh, &tree, &owned, bob, [3; 32]).unwrap();
+    let so = std::env::var_os("DSIG_SOLANA_SBF_SO").map_or_else(|| root().join("dsig-v2/crates/dsig-solana-sbf/target/deploy/dsig_solana_sbf.so"), Into::into);
+    l.svm.add_program(VERIFIER, &std::fs::read(so).unwrap()).unwrap();
+    l.svm.airdrop(&l.payer.pubkey(), 1_000_000_000_000).unwrap();
+    let key = l.seal_spend_key();
+    let stage = l.stage_proof(key, 71, &x.proof);
+    let opening = wind_out::DATA - 1;
+    let begun = [&[1][..], &LAID, &chain.shown(&world).unwrap(), &x.shown(), &sh.key_shown(), &p.holder[..opening]].concat();
+    let salt = 73u64;
+    let accounts = vec![AccountMeta::new(l.payer.pubkey(), true), ro(vault), rw(l.note_run(salt)), ro(Pubkey::default())];
+    units(l.send_in(&[l.ix(accounts, [&[rights::OPEN_NOTE][..], &salt.to_le_bytes(), &begun].concat())], false, 1_400_000));
+    for item in &sh.shown_unspent(&x.nullifiers).unwrap() { units(l.note_item(salt, item)); }
+    let recipient = Pubkey::new_from_array(bob);
+    let had = l.svm.get_balance(&recipient).unwrap_or_default();
+    let paid = units(l.cash_right(6, &p, bob, Some((&x, salt, stage))));
+    assert_eq!(l.vault_u64(l1::V_ESCAPED), cash);
+    assert_eq!(l.svm.get_balance(&recipient), Some(had + cash));
+    assert!(l.cash_right(6, &p, bob, Some((&x, salt, stage))).is_err());
+    eprintln!("frozen bound LP note: {priced} quote CU, {paid} payment CU");
+}

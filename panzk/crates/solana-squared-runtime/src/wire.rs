@@ -361,7 +361,9 @@ const PROVED_POOL: u8 = 42;
 const ORDERED: u8 = 43;
 const ROOT_PAYMENT: u8 = 54;
 const ROOT_CLEARING: u8 = 55;
+use panzk_zkvm::solana_squared::step::rights_proof::{Changes as RightChanges, CELLS as RIGHT_CELLS};
 const ISSUED: u8 = 56;
+const ISSUED_CELLS: u8 = 71;
 const ISSUE_PART: u8 = 57;
 const BROUGHT: u8 = 14;
 const PANEL: u8 = 44;
@@ -606,10 +608,26 @@ pub fn write_claim_proof(w: &mut BinWriter, p: &Proof) -> Result<(), String> {
             w.bytes(&l.to_bytes());
         }
         Proof::Issued(i) => {
-            w.u8(ISSUED);
-            w.u64(i.number);
-            w.u64(i.kind);
-            w.u64(i.units as u64);
+            match &i.changes {
+                RightChanges::Single { kind, units } => {
+                    w.u8(ISSUED);
+                    w.u64(i.number);
+                    w.u64(*kind);
+                    w.u64(*units as u64);
+                }
+                RightChanges::Cells(book) => {
+                    if !(2..=RIGHT_CELLS).contains(&book.0.len()) { return Err("wrong cell count".into()); }
+                    w.u8(ISSUED_CELLS);
+                    w.u64(i.number);
+                    w.u8(book.0.len() as u8);
+                    for (cell, delta) in &book.0 {
+                        w.root(&cell.home);
+                        w.u64(cell.kind);
+                        w.root(&cell.owner);
+                        w.u64(*delta as u64);
+                    }
+                }
+            }
             w.u64(i.signed.until);
             w.bytes(&i.signed.by.to_bytes());
             w.bytes(&i.program.node_bytes());
@@ -1120,12 +1138,24 @@ pub fn read_claim_proof(r: &mut BinReader<'_>) -> Option<Proof> {
         }
         11 => Proof::Lane(Box::new(LaneLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
         12 => Proof::Book(Box::new(BookLeg::from_bytes(r.slice(MOST_ACROSS)?)?)),
-        ISSUED => {
-            use panzk_zkvm::solana_squared::step::rights_proof::{Issue, Signed};
-            let (number, kind, units, until) = (r.u64()?, r.u64()?, r.u64()? as i64, r.u64()?);
+        tag @ (ISSUED | ISSUED_CELLS) => {
+            use panzk_zkvm::solana_squared::step::{StepRightsBook, OwingPort, rights_proof::{Issue, Signed}};
+            let number = r.u64()?;
+            let changes = if tag == ISSUED {
+                RightChanges::Single { kind: r.u64()?, units: r.u64()? as i64 }
+            } else {
+                let n = usize::from(r.u8()?);
+                if !(2..=RIGHT_CELLS).contains(&n) { return None; }
+                let mut cells = StepRightsBook::default();
+                for _ in 0..n {
+                    cells.0.push((OwingPort { home: r.root()?, kind: r.u64()?, owner: r.root()? }, r.u64()? as i64));
+                }
+                RightChanges::Cells(cells)
+            };
+            let until = r.u64()?;
             let signed = Signed { by: Signature::from_bytes(r.slice(1 << 16)?)?, until };
             let program = ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?;
-            Proof::Issued(Box::new(Issue { program, number, kind, units, signed }))
+            Proof::Issued(Box::new(Issue { program, number, changes, signed }))
         }
         ISSUE_PART => Proof::IssuePart,
         PROVEN => Proof::Proven(Box::new(ProgramCall::from_node_bytes(r.slice(ProgramCall::MAX_BYTES)?).ok()?)),

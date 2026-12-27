@@ -88,6 +88,25 @@ impl State {
     }
 }
 
+/// Bounded preimage of the same fields, cohort commitments and totals
+/// as the live book. Frozen quotes do not replay the trading circuit.
+pub(crate) fn write_frozen(k: &VenueKey, s: &AutopoieticVenue, out: &mut Vec<u8>) -> Result<(), String> {
+    use dsig_solana_wire::ledger_run::bytes;
+    let opened = State::open(k, s)?;
+    for row in params(k)? { out.extend(bytes(&row)); }
+    for p in &k.prices { out.extend(p.to_le_bytes()); }
+    for row in opened.fields { out.extend(bytes(&row)); }
+    out.extend(bytes(&opened.external));
+    out.push(s.vault.cohorts.len() as u8);
+    for c in &s.vault.cohorts {
+        out.extend(c.epoch.to_le_bytes());
+        out.extend(c.shares.to_le_bytes());
+        out.extend(bytes(&start(c)));
+    }
+    out.extend(bytes(&opened.balances));
+    Ok(())
+}
+
 pub fn commitment(k: &VenueKey, s: &AutopoieticVenue) -> Result<Root, String> {
     let terms = terms(k)?;
     Ok(State::open(k, s)?.root(terms))

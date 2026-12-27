@@ -305,7 +305,7 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
                 Ok(())
             }
             (_, Proof::Issued(issue)) => {
-                issue_end = i + super::rights_proof::Issue::CLAIMS;
+                issue_end = i + issue.count();
                 if issue_end > claims.len() || !proofs[i+1..issue_end].iter().all(|p| matches!(p, Proof::IssuePart))
                     || (i..issue_end).any(|k| rights.contains_key(&k)) {
                     return Err("incomplete or overlapping rights group".into());
@@ -314,7 +314,15 @@ fn collect_claims(world: &World, of: &StepChain, claims: &[Claim], proofs: &[Pro
             }
             (_, Proof::IssuePart) if i < issue_end => Ok(()),
             (_, Proof::IssuePart) => Err("orphan right".into()),
-            (_, Proof::Proven(t)) if !rights.contains_key(&i) => t.check_node(&of.instance(), c),
+            (_, Proof::Proven(t)) if !rights.contains_key(&i) => {
+                let (program, bound) = t.registration(&of.instance(), c)?;
+                if bound && program.shapes == [dsig_solana_wire::wind_out::rights::LP_SHAPE, super::rights_proof::MARK] {
+                    if let Claim::Leg { tx, moves, .. } = c {
+                        v.orders.traded(wide(tx), moves.asset, i128::from(moves.lamports), i128::from(moves.amount));
+                    }
+                }
+                Ok(())
+            }
             (_, Proof::Door(w)) if !rights.contains_key(&i) => w.check(&of.instance(), c),
             (_, Proof::Mosaic(t)) if !rights.contains_key(&i) => t.check_node(c),
             (_, Proof::OwingPort(_)) => Ok(()),

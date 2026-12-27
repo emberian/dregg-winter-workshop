@@ -127,6 +127,17 @@ impl ProofMode {
         }
     }
 
+    pub(crate) fn lp(env: &Env, ledger: &Ledger, at: &Root,
+        leg: &panzk_zkvm::solana_squared::autopoietic_venue::AutopoieticLeg) -> Self {
+        if env.proved && env.venues && env.markets.as_ref().is_some_and(|e|
+            crate::markets::bearer::lp_keyed(e, ledger, at, leg)) { L1Proof } else { Unproved }
+    }
+
+    pub(crate) fn partition(env: &Env, ledger: &Ledger, m: &crate::markets::Markets, x: &crate::markets::bearer::Listing) -> Self {
+        if env.proved && env.venues && env.markets.as_ref().is_some_and(|e|
+            crate::markets::bearer::keyed(e, ledger, m, x)) { L1Proof } else { Unproved }
+    }
+
     pub(crate) const ROOT_BOOK: Self = Unproved;
 
     pub(crate) fn root_book(env: &Env) -> Self {
@@ -172,18 +183,24 @@ impl ProofMode {
         }
     }
 
-    pub(crate) fn clearing(env: &Env, flow: Option<&FlowClearedSummary>) -> Self {
+    pub(crate) fn clearing(env: &Env, state: &DeskState, flow: Option<&FlowClearedSummary>) -> Self {
         match flow {
-            Some(f) if f.fees.venue.is_some() => Unproved,
+            Some(f) if f.fees.venue.is_some() => {
+                let Some((e, m)) = env.markets.as_ref().zip(state.markets.as_ref()) else { return Unproved };
+                let Some(pool) = e.residual_pool else { return Unproved };
+                let at = dsig_solana_wire::claim_run::shielded::residual_home(pool, e.asset);
+                if f.fees.venue.as_ref() != Some(&hex::encode(address_of(&at))) { return Unproved; }
+                m.venues.get(&at).map_or(Unproved, |leg| Self::pool(env).weaker(Self::lp(env, &state.ledger, &at, leg)))
+            }
             Some(f) if f.fees.ladder => Self::pool(env).weaker(Self::LADDER),
             _ => Self::pool(env),
         }
     }
 }
 
-pub(crate) fn flow_view(env: &Env, flow: &FlowClearedSummary) -> Value {
+pub(crate) fn flow_view(env: &Env, state: &DeskState, flow: &FlowClearedSummary) -> Value {
     let mut v = flow.view();
-    v["proofMode"] = json!(ProofMode::clearing(env, Some(flow)));
+    v["proofMode"] = json!(ProofMode::clearing(env, state, Some(flow)));
     v["l1Proved"] = json!(env.proved);
     v
 }
@@ -262,8 +279,13 @@ pub(crate) fn venue_proofs(env: &Env, state: &DeskState) -> Vec<Value> {
         for c in &m.polytope_covers {
             add("polytopeMargin", address_of(&c.escrow().address()), ProofMode::margin(env, &state.ledger, c));
         }
-        for k in m.venues.keys() {
-            add("autopoieticVenue", address_of(k), Unproved);
+        for (k, leg) in &m.venues {
+            add("autopoieticVenue", address_of(k), ProofMode::lp(env, &state.ledger, k, leg));
+        }
+        for x in crate::markets::bearer::visible(e, m) {
+            let mode = ProofMode::partition(env, &state.ledger, m, &x);
+            add("claims", address_of(&x.issuer), mode);
+            if let Some((at, _)) = x.hall { add("hall", address_of(&at), mode); }
         }
         add("rootBook", e.root_book.venue(), ProofMode::root_book(env));
     }

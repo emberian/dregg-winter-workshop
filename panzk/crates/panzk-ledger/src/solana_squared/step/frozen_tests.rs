@@ -224,3 +224,36 @@ fn a_receipt_of_a_frozen_cover_has_what_was_posted() {
         assert!(paid(&l, &c, 1, Valuation::Cover(&cover)).is_err());
     }
 }
+
+#[test]
+fn bearer_bound_issuers_pay_from_their_actual_committed_state() {
+    use general::{autopoietic as lp, partition};
+    let k = venue_key(7, NATIVE, 7);
+    let (code, order) = demo_kernel();
+    let initial = k.genesis(code, order).unwrap();
+    let v = initial.step(&k, 0, &AutopoieticMove::LockShieldedLp { shares: 12, open_at: Some(1) },
+        &[1; 4], &Default::default()).unwrap().after;
+    let vk = lp::registration(&k, rights::LP_SHAPE).unwrap().bound_vk();
+    let (ledger, cell) = settled(vk, lp::commitment(&k, &v).unwrap(), 1, lp_kind(0), 12, v.vault.quote, vec![]);
+    assert_eq!(paid(&ledger, &cell, 12, Valuation::Venue(&k, &v)).unwrap(), v.vault.quote);
+
+    let key = market(Basis::Ranges { cuts: vec![2, 4, 6, 8] }, 100);
+    let vk = partition::registration(&key, rights::PARTITION_SHAPE).unwrap().bound_vk();
+    for prices in [None, Some(vec![0, 0, 0, 0, 100])] {
+        let due = if prices.is_some() { 300 } else { 60 };
+        let s = partition::State { sets: 3, prices };
+        let (ledger, cell) = settled(vk, s.commitment(&key).unwrap(), 2, 4, 3, 300, vec![]);
+        assert_eq!(paid(&ledger, &cell, 3, Valuation::Partition(&key, &s)).unwrap(), due);
+    }
+
+    let at = home_of(&short(&key.digest()), None, &[0; 4], 0);
+    let market = State { view: View::new(), sets: 0, outcome: Some(Outcome::Valid(10)), hall: None };
+    let d = ScoringDealerState::founded(1_003, 1_000_000, 5, 112, 87).unwrap();
+    let dk = DealerKey::of(at, &d, 1);
+    let reg = crate::solana_squared::step::closing::ProvenKey {
+        terms: general::dealer_terms(&dk, &d).unwrap(), shapes: vec![rights::DEALER_SHAPE, general::RIGHTS_MARK], asset: 0,
+    };
+    let other = vec![(at, account(&short(&key.digest()), &short(&market.commitment())))];
+    let (ledger, cell) = settled(reg.bound_vk(), general::dealer_commitment(&d).unwrap(), 3, 4, 99, PORT, other);
+    assert_eq!(paid(&ledger, &cell, 99, Valuation::Dealer(&dk, &d, &key, &market)).unwrap(), 99);
+}

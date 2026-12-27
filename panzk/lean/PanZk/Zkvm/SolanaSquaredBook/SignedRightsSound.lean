@@ -184,4 +184,69 @@ theorem rightsBook_owners_sums_sides (hs : IsComp H Q sponge) (hp : IsPerm P spo
 
 #assert_std_axioms OwnsGood.of_mem programs_then rightsBook_regions rightsBook_semantics rightsBook_owners_sums_sides Row.is_movement
 
+
+/-- Sum the signed changes in the actual cell claims of a single issuer
+and kind. The pool's cell already counts its notes. The home column is
+the liability, and all other columns together are outstanding rights. -/
+def rightColumn (os : List RightOwner) (home : Dg) (kind : Word) (issuer : Bool) (rs : List Row) : Int :=
+  (rs.map fun r => if r.home = home ∧ r.kind = kind ∧ decide (ownerOf os r.who = home) = issuer
+    then r.after.toInt - r.before.toInt else 0).sum
+
+theorem rightColumns (os : List RightOwner) (home : Dg) (kind : Word) (rs : List Row) :
+    rightColumn os home kind true rs + rightColumn os home kind false rs = sumOf home kind rs := by
+  induction rs with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [rightColumn, sumOf, List.map_cons, List.sum_cons] at ih ⊢
+    by_cases a : r.home = home <;> by_cases b : r.kind = kind <;>
+      by_cases c : ownerOf os r.who = home <;> simp [a, b, c] at ih ⊢ <;> omega
+
+/-- Nonempty example using the LP kind for epoch zero. The first owner
+is the issuer and the second is the bearer. Both start at zero. -/
+theorem owingPort_example :
+    ∃ (os : List RightOwner) (rs : List Row) (h : Dg),
+      RightSums Dg.zero 0#64 0 rs ∧ rightColumn os h (2^62) true rs = -7 ∧
+      rightColumn os h (2^62) false rs = 7 := by
+  let issuer : Dg := ⟨1, 0, 0, 0⟩
+  let holder : Dg := ⟨2, 0, 0, 0⟩
+  let owner := fun key how => RightOwner.mk key Dg.zero Dg.zero Dg.zero 0 0 0 0 how Dg.zero Dg.zero
+  refine ⟨[owner issuer 0, owner holder 1],
+    [⟨issuer, 2^62, 0, 7, 0, 1⟩, ⟨issuer, 2^62, 0, -7, 0, 0⟩], issuer, ?_⟩
+  simp [RightSums, rightColumn, ownerOf, issuer, holder, owner] <;> decide
+
+#assert_std_axioms rightColumns owingPort_example
+
+/-- The issuer and holder changes come from the very record whose
+terminal claim finishes the accepted run, including its chain prefix.
+No state coverage invariant is needed to obtain the changes. -/
+theorem rightsBook_owingPort (hs : IsComp H Q sponge) (hp : IsPerm P sponge)
+    (mem : Heap) (rec : SRec) (sem : BookSem rightsBook mem sponge rec)
+    (entry : rec.region = 0#64) (ok : rec.status = 0#64) :
+    ∃ (tx : Dg) (slot count : Word) (os : List RightOwner) (rs : List Row),
+      let inst := dgAt rec.carry 4
+      Rights H Q P tx inst slot os rs ∧
+      recAt mem (mem rec.ret).1 = chainFrom H (dgAt rec.carry 0)
+        (ownClaims H tx inst slot (signersOf os) ++ rowClaims H P tx inst slot os rs ++
+          [chain H (lastLeg H tx inst count slot)]) ∧
+      (∀ h k, rightColumn os h k true rs = -rightColumn os h k false rs) ∧
+      (∀ r ∈ rs, ownerOf os r.who = r.home →
+        ∃ issued : Nat, issued < lim ∧ r.after.toInt = -(issued : Int)) := by
+  obtain ⟨tx, _, slot, count, os, rs, good, _, _, _, post, _⟩ :=
+    rightsBook_semantics hs hp mem rec sem entry ok
+  refine ⟨tx, slot, count, os, rs, good, post, ?_, ?_⟩
+  · intro h k
+    have z := rightColumns os h k rs
+    rw [runs_zero good.sums] at z
+    omega
+  intro r row home
+  have side := (good.cells r row).2.after
+  simp only [Side, home, decide_true, ite_true] at side
+  refine ⟨_, side, ?_⟩
+  have := r.after.isLt
+  simp only [lim, BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod] at side
+  simp only [BitVec.toInt_eq_toNat_cond, BitVec.toNat_sub, BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod]
+  split <;> omega
+
+#assert_std_axioms rightsBook_owingPort
+
 end PanZk.Zkvm.SolanaSquared.Book

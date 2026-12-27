@@ -48,6 +48,22 @@ pub const QUADS: usize = 12;
 pub const SLOTS: usize = 6;
 /// Orders that one L1 flow-curve settlement proof (`FlowKeeperSettle.chargedKey`) settles at most.
 pub const FLOW_RUN: usize = 4;
+
+/// One dedicated genesis account per notes pool and token. Only the
+/// LP book with the registered descriptor is enrolled at this address.
+pub fn residual_home(pool: Dg, asset: u64) -> Dg {
+    crate::ledger_run::chain_from([0x4c50464c4f5731, asset, 0, 0], &[pool, crate::wind_out::rights::LP_SHAPE])
+}
+
+pub fn residual_salt(slot: u64, nonce: u64) -> Dg { [slot, 0x4c50464c4f5731, nonce, 0] }
+
+/// As step::tx_of, with no exits and precisely [notes, registered LP].
+/// This alternative applies only to the fully paid residual of a Flow.
+/// A swap or an ordinary order still requires the following pool claim.
+pub fn residual_tx(pool: Dg, notes: Dg, asset: u64, slot: u64, nonce: u64) -> Dg {
+    let start = compress(&residual_salt(slot, nonce), &ZERO);
+    crate::ledger_run::chain_from(ZERO, &[start, notes, residual_home(pool, asset)])
+}
 /// Most orders of a flow curve settled in one leg: `n + ceil(n / FLOW_RUN) <= 60 < 64` fits in the `u64` proof mask.
 pub const MAX_FLOW_ORDERS: usize = 48;
 /// Grains per lot and tick count of a flow curve (`PanZk.Pool.FlowKeeperSettle`).
@@ -895,8 +911,15 @@ pub fn go(h: &mut Head, m: &mut [u8], units: u64) -> Res<bool> {
                     }
                     Body::Flow(f) => {
                         if let Some((ask, paid)) = f.ask_and_moves()?.0 {
-                            h.order = Order { tx: of[0], pool: dg(&o.of.pool[..32]), asset: o.of.asset, ask, paid };
-                            h.phase = super::ORDERED;
+                            let pool = dg(&o.of.pool[..32]);
+                            // ask_and_moves checked the actual note-side price,
+                            // fee and both deltas. The step proof binds both
+                            // accounts. Lane 18 checks the other leg at this
+                            // same place, including the after-state and gains.
+                            if of[0] != residual_tx(pool, of[1], o.of.asset, of[7][2], of[7][1]) {
+                                h.order = Order { tx: of[0], pool, asset: o.of.asset, ask, paid };
+                                h.phase = super::ORDERED;
+                            }
                         }
                     }
                     _ => {}

@@ -2017,7 +2017,8 @@ impl Op {
                 if let Some((ask, paid)) = ask.zip(f.paid.pool_paid) {
                     // A subsidised residual needs the public pool leg. A trader's
                     // own venue can participate only when it pays in full.
-                    if key.on_l1() || subsidised {
+                    let bound = st.tx == wide(&on_l1::residual_tx(short(&key.pool), short(&st.key), key.asset, st.slot, st.nonce));
+                    if (key.on_l1() && !bound) || subsidised {
                         book.order(st.tx, key.pool, key.asset, &ask, paid);
                     } else {
                         book.crossing(st.tx, key.pool, key.asset, &ask, paid);
@@ -4867,6 +4868,19 @@ mod tests {
             assert_eq!(h.claims, claim(&key, &st));
             if let Some((a, p)) = ask.zip(pool_paid) {
                 assert_eq!(h.phase, claim_run::ORDERED);
+                let paired = on_l1::residual_tx(short(&key.pool), NOTES, key.asset, st.slot, st.nonce);
+                let home = on_l1::residual_home(short(&key.pool), key.asset);
+                assert_eq!(paired, tx_of(&on_l1::residual_salt(st.slot, st.nonce), &[], [NOTES, home].into_iter()));
+                for (tx, phase) in [(paired, claim_run::IDLE),
+                    (on_l1::residual_tx(short(&key.pool), NOTES, key.asset, st.slot + 1, st.nonce), claim_run::ORDERED),
+                    (on_l1::residual_tx(short(&key.pool), NOTES, key.asset, st.slot, st.nonce + 1), claim_run::ORDERED)] {
+                    let linked = LegStatement { tx: wide(&tx), ..st.clone() };
+                    let call = made.leg.on_l1(&INST, &linked, profile).unwrap();
+                    let (mut data, _) = on_chain(&call, &linked, 1_300_000).unwrap();
+                    let head = claim_run::split(slice(&mut data)).unwrap().0;
+                    assert_eq!(head.claims, claim(&key, &linked));
+                    assert_eq!(head.phase, phase);
+                }
                 on_l1::pool(h, &pools_leg(a, p)).unwrap();
             }
             assert_eq!(h.phase, claim_run::IDLE);

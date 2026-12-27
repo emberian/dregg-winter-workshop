@@ -466,6 +466,9 @@ use panzk_zkvm::solana_squared::step::closing::{Place, ProgramCall, ProvenKey};
 
 impl ScoringDealerVault {
     fn registration(&self, shape: Root) -> Result<ProvenKey, String> {
+        if self.state.inventory.len() > bound_dealer::DEALER_COLUMNS || self.state.states.len() > bound_dealer::DEALER_ROWS {
+            return Err("dealer exceeds the 16-column, 17-row settlement and frozen quote limits".into());
+        }
         Ok(ProvenKey {
             shapes: vec![shape, bound_dealer::RIGHTS_MARK],
             terms: bound_dealer::dealer_terms(&self.key, &self.state)?,
@@ -477,7 +480,7 @@ impl ScoringDealerVault {
         let Ok(key) = self.registration(shape) else { return false };
         let Ok(root) = bound_dealer::dealer_commitment(&self.state) else { return false };
         ledger.get(&self.address).and_then(Account::as_vk).is_some_and(|a|
-            a.vk == wide(&key.bound_vk()) && a.commitment == wide(&root))
+            a.floor.is_none() && a.vk == wide(&key.bound_vk()) && a.commitment == wide(&root))
     }
 
     /// Seed a keyless `ScoringDealerVault` for `market_addr` under `key.basis` and `cfg`.
@@ -1483,7 +1486,8 @@ pub fn follow(env: &mut Env, m: &mut Markets, contracts: &BTreeMap<Root, (Contra
         .filter(|p| matches!(p.feed, Feed::Ledger { inst: Feed::HERE, .. }))
         .map(|p| p.window.start)
         .min();
-    m.watched.follow(l, first)?;
+    let feeds = crate::markets::bearer::follow(env, m, l)?;
+    m.watched.follow(l, first.into_iter().chain(feeds).min())?;
     let sides = |key: &Root, x: &Root| contracts.get(key).map_or_else(|| m.clmm.sides(x), |(_, c)| c.sides(x));
     for h in m.claims.values_mut().filter(open) {
         h.shown.extend(outcomes::sample(&h.market.key.rule, l, &sides));
@@ -1760,6 +1764,12 @@ impl Work {
     /// All members execute both books. Only the maker needs the dealer's proof.
     pub(crate) fn issue_claim(&mut self, env: &Env, a: &crate::markets::MarketAct, prove: bool) -> Result<Value, String> {
         use panzk_zkvm::solana_squared::step::{Signature, rights_proof::{Issue, RightsTx, Signed}};
+        if matches!(a, crate::markets::MarketAct::PublishFeed { .. } | crate::markets::MarketAct::ResolveFeed { .. }) {
+            return self.feed_action(env, a, prove);
+        }
+        if let crate::markets::MarketAct::VenueOrder { order, signature_hex } = a {
+            return self.venue_order(env, order, signature_hex, prove);
+        }
         let crate::markets::MarketAct::DealerFill { owner_key, market, signer_pubkey_hex, number, kind, units, cost, fee, until, signature_hex } = a
             else { return Err("a single dealer fill".into()) };
         let mut m = self.state.markets.clone().ok_or("no markets")?;
@@ -1798,7 +1808,7 @@ impl Work {
             let seed = env.seed(b"issued dealer right", &[&address_of(&tx.digest()), &self.slot().to_le_bytes()]);
             let proven = run.bound(&env.inst, &claims[0], &desc, bound_dealer::dealer_room(), seed)?;
             let program = ProgramCall::from_node_bytes(&proven.node_bytes().map_err(why)?)?;
-            let issue = Issue { program, number: *number, kind: *kind, units: *units, signed };
+            let issue = Issue { program, number: *number, changes: panzk_zkvm::solana_squared::step::rights_proof::Changes::Single { kind: *kind, units: *units }, signed };
             issue.checked(&env.inst, claims)?;
             self.set_proof(first, Proof::Issued(Box::new(issue)));
         } else {
