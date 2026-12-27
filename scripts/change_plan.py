@@ -214,6 +214,11 @@ def rust(tree, directory, files, gates, notes):
                 notes.append(f'omit {name} (heavy {heavy[0]})')
                 omitted[target].add(name)
                 continue
+            if ignored and not matches:
+                # Surveys and tools wait behind #[ignore] for somebody who sets them up.
+                notes.append(f'omit {name} (ignored, and no gate asks for it)')
+                omitted[target].add(name)
+                continue
             # Project each matching gate onto this module. Several registered
             # filters can cover the same name. Only distinct configurations
             # need separate invocations, and --skip was applied by matches().
@@ -223,7 +228,7 @@ def rust(tree, directory, files, gates, notes):
                 args = tuple(x for i, x in enumerate(opts) if x not in ('--exact', '--skip', '--nocapture')
                              and not (i and opts[i - 1] == '--skip'))
                 configs.add((gate[3], gate[6], args))
-            for features, env, args in configs or [('', '', ('--include-ignored',) if ignored else ())]:
+            for features, env, args in configs or [('', '', ())]:
                 groups[target, features, env, args].add(name)
             notes.append(name + ' (' + (', '.join(sorted({g[0] for g in matches})) or 'unregistered') + ')')
     if missing := wanted - seen_files:
@@ -380,6 +385,9 @@ def plan(tree, base, paths):
             scripts.add(f)
         elif f in (GATES, ARTS, '.gitignore', 'scripts/check-artifacts'):
             jobs.append(Job('lb', ('scripts/check-artifacts', tree.commit)))
+        elif Path(f).name == 'lakefile.toml':
+            # Lake reads and resolves the project. What a new target builds is checked by its modules.
+            jobs.append(Job('lb', ('sh', '-c', 'lake env true'), str(Path(f).parent)))
         elif f == 'scripts/lean_spec_locks.json':
             jobs.append(Job('lb', ('python3', '-B', 'scripts/check_lean_spec_lock.py')))
         elif f.endswith(('.md', '.txt', '.rst', '.tex', '.bib', '.typ')):

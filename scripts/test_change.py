@@ -222,6 +222,22 @@ class Candidate(unittest.TestCase):
         jobs, _ = plan(tree, old.commit, {'a/src/tests.rs'})
         self.assertEqual(jobs, [Job('desk', ('test', 'pkg', 'lib', '--features', 'fancy', 'tests::one', 'tests::two', '--', '--exact'))])
 
+    def test_ignored_tests_run_only_for_a_gate(self):
+        files = {'a/Cargo.toml': '[package]\nname="pkg"', 'a/src/lib.rs': '#[cfg(test)] mod tests;',
+                 'a/src/tests.rs': '#[test]\nfn one() {}\n#[test]\n#[ignore]\nfn survey() {}\n#[test]\n#[ignore]\nfn asked() {}',
+                 GATES: 'demo\tpkg\tlib\t-\ttests::asked\tlight\t-\t--include-ignored\n'}
+        tree, _ = self.make(files)
+        jobs, notes = plan(tree, self.base, {'a/src/tests.rs'})
+        run = [a for j in jobs for a in j.args]
+        self.assertIn('tests::one', run)
+        self.assertIn('tests::asked', run)
+        self.assertNotIn('tests::survey', run)
+        self.assertIn('omit tests::survey (ignored, and no gate asks for it)', notes)
+
+    def test_lakefile_is_read_by_lake(self):
+        tree, _ = self.make({'p/lakefile.toml': 'name="p"'})
+        self.assertEqual(plan(tree, self.base, {'p/lakefile.toml'})[0], [Job('lb', ('sh', '-c', 'lake env true'), 'p')])
+
     def test_rust_heavy_and_nested_module_after_move(self):
         files = {'fresh/Cargo.toml': '[package]\nname="solana-squared-node"\n[lib]\npath="src/entry.rs"',
                  'fresh/src/entry.rs': '#[path="moved.rs"] mod newname; mod outside;',
