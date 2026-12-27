@@ -97,6 +97,8 @@ pub mod witness_proof;
 pub mod word_ops;
 mod word_rows_lean;
 pub mod zk;
+#[cfg(test)]
+mod zk_shipped_privacy_tests;
 
 pub use adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkError, AdjacentLinkProof};
 pub use arx::{ArxCo, ArxError, ArxOp, ArxProgram, ArxProof};
