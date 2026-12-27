@@ -4,6 +4,7 @@ use dregg_authmesh::digest50;
 pub use dregg_authmesh::Digest50 as Digest;
 
 pub mod accountable_liveness;
+pub mod aurora_dealerless_trio;
 pub mod batch;
 pub mod blind_seq;
 pub mod economics;
