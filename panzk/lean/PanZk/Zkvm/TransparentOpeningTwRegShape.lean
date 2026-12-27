@@ -50,21 +50,40 @@ theorem custody_conditions :
 example : custodyShape.d0 = 28 ∧ custodyShape.placeBits = 22 ∧ custodyShape.height 1 = 18 ∧
     custodyShape.height 2 = 14 := by decide +kernel
 
-/-- The two other schedules recorded with the native opening on 2026-12-26.
-The small room has 23 committed variables, and large and open have 27. -/
+/-- The recorded one-batch custody opening has 25 committed variables with the
+I/O-only Keccak sponge (`KeccakSpongeIoCo`): first fold 6, then 4 and 3, leaving
+6 for the final polynomial (`d0 = 27`, `placeBits = 21`, heights 21, 17, 14). -/
+def custodyShape25 : Shape := ⟨[6, 4, 3], 6, 8, 29, 20, 5, 2⟩
+
+theorem twReg_custody25 : TwReg custodyShape25.tws (custodyShape25.folds.sum + custodyShape25.final) := by decide +kernel
+
+theorem custody25_conditions :
+    (∀ k ∈ custodyShape25.folds, 1 ≤ k) ∧ custodyShape25.folds ≠ [] ∧ custodyShape25.d0 < 64 ∧ custodyShape25.placeBits ≤ 56 ∧
+      custodyShape25.folds.length < 256 ∧ custodyShape25.dig = 2 ∧ 1 ≤ custodyShape25.canopy ∧
+      (∀ s, s < custodyShape25.folds.length → custodyShape25.canopy ≤ custodyShape25.height s) := by decide +kernel
+
+example : custodyShape25.d0 = 27 ∧ custodyShape25.placeBits = 21 ∧ custodyShape25.height 1 = 17 ∧
+    custodyShape25.height 2 = 14 := by decide +kernel
+
+/-- The two other schedules recorded with the native opening on 2026-12-26, plus
+the 22-variable `small` room after switching to the I/O-only Keccak sponge
+(`KeccakSpongeIoCo`: folds `6 4`, `d0 = 24`, `placeBits = 18`, height 1 = 14).
+The earlier `small` room had 23 committed variables, and `large` and `open` had 27. -/
 def smallShape : Shape := ⟨[6, 5], 6, 8, 29, 20, 5, 2⟩
+def smallShape22 : Shape := ⟨[6, 4], 6, 8, 29, 20, 5, 2⟩
 def largeOpenShape : Shape := ⟨[6, 5, 4], 6, 8, 29, 20, 5, 2⟩
 
 theorem twReg_small : TwReg smallShape.tws (smallShape.folds.sum + smallShape.final) := by decide +kernel
+theorem twReg_small22 : TwReg smallShape22.tws (smallShape22.folds.sum + smallShape22.final) := by decide +kernel
 theorem twReg_largeOpen : TwReg largeOpenShape.tws (largeOpenShape.folds.sum + largeOpenShape.final) := by decide +kernel
 
-theorem other_room_conditions (sh : Shape) (h : sh = smallShape ∨ sh = largeOpenShape) :
+theorem other_room_conditions (sh : Shape) (h : sh = smallShape ∨ sh = smallShape22 ∨ sh = largeOpenShape) :
     (∀ k ∈ sh.folds, 1 ≤ k) ∧ sh.folds ≠ [] ∧ sh.d0 < 64 ∧ sh.placeBits ≤ 56 ∧
       sh.folds.length < 256 ∧ sh.dig = 2 ∧ 1 ≤ sh.canopy ∧
       (∀ s, s < sh.folds.length → sh.canopy ≤ sh.height s) := by
-  rcases h with rfl | rfl <;> decide +kernel
+  rcases h with rfl | rfl | rfl <;> decide +kernel
 
 #assert_std_axioms twReg_large twReg_room room_conditions twReg_custody custody_conditions
-  twReg_small twReg_largeOpen other_room_conditions
+  twReg_custody25 custody25_conditions twReg_small twReg_small22 twReg_largeOpen other_room_conditions
 
 end PanZk.Zkvm.TransparentOpeningTwRegShape

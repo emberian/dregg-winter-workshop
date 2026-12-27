@@ -123,7 +123,7 @@ pub use channel::{
     RaggedGrandProductProof, prove_ragged_grand_product, verify_ragged_grand_product,
 };
 pub use intmul::{IntMulCo, IntMulProof, MulShape, mul_u64_to_u128};
-pub use keccak::{KeccakCo, KeccakSponge1BlockCo, SpongeError, SpongeProof};
+pub use keccak::{KeccakCo, KeccakSponge1BlockCo, KeccakSpongeIoCo, SpongeError, SpongeIoProof, SpongeProof};
 pub use layout::{Axis, Layout, LayoutError, Pad, PaddingError, SegId, Segment};
 pub use micro_voleith::{
     MicroVoleithError, MicroVoleithProfile, MicroVoleithProof, MicroVoleithProver,

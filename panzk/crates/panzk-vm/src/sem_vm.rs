@@ -50,9 +50,9 @@
 //!   no query channel, no bridge segment, no query table. Hash ports `(en, in[0..8], out[0..4])`
 //!   are lookups the same way into the sponge's instance table, one pointer per port selecting an
 //!   instance record of 12 words.
-//! * **Lazy Merkle state DAG (`KeccakSponge1BlockCo` + pointer link):** only the `O(visited)`
+//! * **Lazy Merkle state DAG (`KeccakSpongeIoCo` + pointer link):** only the `O(visited)`
 //!   hash compressions actually executed are committed and verified (transparent / OuterLab71 use
-//!   `KeccakSponge1BlockCo`; the hiding mode proves the identical Keccak-p sponge as a
+//!   `KeccakSpongeIoCo`, committing only the 12 I/O words per instance; the hiding mode proves the identical Keccak-p sponge as a
 //!   [`WordSystem`], one lane per instance, with [`SimdWordAndCo`]).
 //! * **Total fuel & atomic revert ([`SemOutcome`]):** when `fuel_in < cost`, an activation takes
 //!   the `OutOfFuel` branch cleanly and the `"entry"` settlement boundary enforces
@@ -85,7 +85,7 @@ use dsig_slab::channel::{ChannelCo, ChannelPort, ChannelProof};
 use dsig_slab::intmul::{IntMulCo, IntMulProof, MulField, MulShape, mul_u64_to_u128};
 use dsig_slab::adjacent_link::{AdjacentHost, AdjacentLinkCo, AdjacentLinkProof, PublicTable, RecordSource, StaticSource, StaticTarget};
 use dsig_slab::aligned_link::{AlignedHost, AlignedLinkCo, AlignedLinkProof, AlignedPort};
-use dsig_slab::keccak::{GkrField, KeccakCo, KeccakSponge1BlockCo, SpongeProof, State as KeccakState, Variant as KeccakVariant};
+use dsig_slab::keccak::{GkrField, KeccakSpongeIoCo, SpongeIoProof, State as KeccakState, Variant as KeccakVariant};
 use dsig_slab::keccak_in_place::{KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort};
 use dsig_slab::pointer_link::{LinkHost, LinkPort, LinkTarget, PointerLinkCo, PointerLinkProof, TargetPart};
 use dsig_slab::wiring::{Wiring, WiringProof};
@@ -350,7 +350,7 @@ impl HashSpongeKind {
         [st[0], st[1], st[2], st[3]]
     }
 
-    /// Pack 8 input words into 64 little-endian bytes for [`KeccakSponge1BlockCo::fill`].
+    /// Pack 8 input words into 64 little-endian bytes for [`KeccakSpongeIoCo::fill`].
     pub fn pack_msg_bytes(inputs: [u64; 8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         for w in inputs {
@@ -4502,8 +4502,8 @@ impl SemVmProgram {
             }
         }
         if let Some(lh) = shape.hash_log_instances {
-            let axes = vec![fixed(Axis::zero(5, 25)), lanes(lh, tiles.map_or(0, |c| c.hash_ops)), fixed(Axis::whole(1))];
-            specs.push(("keccak".into(), vec![seg(KeccakCo::vars(1usize << lh), axes)?]));
+            let axes = vec![fixed(Axis::zero(4, 12)), lanes(lh, tiles.map_or(0, |c| c.hash_ops))];
+            specs.push(("keccak".into(), vec![seg(KeccakSpongeIoCo::vars(1usize << lh), axes)?]));
             for host in self.link_hosts(LinkKind::Hash, &entry, &shape.region_lane_vars) {
                 specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
@@ -4517,8 +4517,8 @@ impl SemVmProgram {
             }
         }
         for c in self.companions(&shape.region_lane_vars) {
-            let axes = vec![fixed(Axis::zero(5, 25)), lanes(c.lane_vars, acts(c.region)), fixed(Axis::whole(1))];
-            specs.push((c.seg(), vec![seg(KeccakCo::vars(1usize << c.lane_vars), axes)?]));
+            let axes = vec![fixed(Axis::zero(4, 12)), lanes(c.lane_vars, acts(c.region))];
+            specs.push((c.seg(), vec![seg(KeccakSpongeIoCo::vars(1usize << c.lane_vars), axes)?]));
         }
         if let Some(lm) = shape.intmul_log_n {
             specs.push(("intmul".into(), vec![whole(intmul_segment_vars(lm))]));
@@ -4751,8 +4751,8 @@ impl SemVmProgram {
         AdjacentLinkCo::new(layout, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("adjacent link: {e:?}")))
     }
 
-    /// A companion's target part: transparently the `Input` columns, then the `Output` columns in
-    /// the upper half ([`KeccakCo`]); in hiding mode (`zk = true`) the instance slot offsets of
+    /// A companion's target part: transparently the 12 I/O words (`0..8` input, `8..12` digest)
+    /// of [`KeccakSpongeIoCo`]; in hiding mode (`zk = true`) the instance slot offsets of
     /// [`keccak_zk_system`].
     fn companion_part(&self, layout: &Layout, c: &Companion, zk: bool) -> Result<TargetPart, SemVmError> {
         let seg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
@@ -4761,9 +4761,8 @@ impl SemVmProgram {
             let (ins, outs) = keccak_zk_record_words(self.hash_kind);
             (6 + stride_vars, ins.iter().chain(&outs).map(|&w| w << 6).collect())
         } else {
-            let slot_vars = KeccakCo::vars(1) - 1;
-            let upper = 1usize << (slot_vars + c.lane_vars);
-            (slot_vars, (0..8).map(|j| j << 6).chain((0..4).map(|j| upper + (j << 6))).collect())
+            let slot_vars = KeccakSpongeIoCo::SLOT_VARS;
+            (slot_vars, (0..12).map(|j| j << 6).collect())
         };
         Ok(TargetPart { seg, entry_vars: c.lane_vars, slot_vars, columns })
     }
@@ -4811,9 +4810,9 @@ impl SemVmProgram {
     }
 
     /// The sponge coprocessor of a companion table.
-    fn companion_co(&self, layout: &Layout, c: &Companion) -> Result<KeccakSponge1BlockCo, SemVmError> {
+    fn companion_co(&self, layout: &Layout, c: &Companion) -> Result<KeccakSpongeIoCo, SemVmError> {
         let seg = layout.id(&c.seg()).ok_or_else(|| SemVmError::Layout(format!("missing {} seg", c.seg())))?;
-        KeccakSponge1BlockCo::new(self.hash_kind.variant(), seg, 1usize << c.lane_vars, 64, self.hash_kind.domain_byte())
+        KeccakSpongeIoCo::new(self.hash_kind.variant(), seg, 1usize << c.lane_vars, self.hash_kind.domain_byte())
             .map_err(|e| SemVmError::Layout(format!("companion sponge: {e:?}")))
     }
 
@@ -4859,9 +4858,9 @@ impl SemVmProgram {
                 unreachable!("filtered to aligned hashes")
             };
             let co = self.companion_co(layout, &c)?;
-            let [source, dest] = words.get_disjoint_mut([layout.word_range(rseg), layout.word_range(co.keccak.seg)])
+            let [source, dest] = words.get_disjoint_mut([layout.word_range(rseg), layout.word_range(co.seg)])
                 .map_err(|_| SemVmError::Layout("invalid companion or region range".into()))?;
-            sponge_fill::fill(self.hash_kind, co.keccak.instances, dest, |u| {
+            sponge_fill::fill(self.hash_kind, co.instances, dest, |u| {
                 core::array::from_fn(|i| source[u * lane_words + in_words[i]])
             });
         }
@@ -4870,8 +4869,8 @@ impl SemVmProgram {
 
     /// The target and hosts of the lookups of one kind of port: arena ports into the `"arena"`
     /// segment's words, hash ports into the `"keccak"` segment's instance records (8 input words,
-    /// then 4 output words). Transparently the records are those of [`KeccakCo`] (the outputs in
-    /// the segment's upper half); in the hiding mode (`zk`) they are the tiled sponge
+    /// then 4 output words). Transparently the records are the 12 contiguous I/O words of
+    /// [`KeccakSpongeIoCo`]; in the hiding mode (`zk`) they are the tiled sponge
     /// [`WordSystem`]'s instance slots ([`load_keccak_zk_system`]). `None` when no host has such ports.
     fn link_parts(
         &self,
@@ -4894,9 +4893,8 @@ impl SemVmProgram {
                     let (ins, outs) = keccak_zk_record_words(self.hash_kind);
                     (6 + stride_vars, ins.iter().chain(&outs).map(|&w| w << 6).collect())
                 } else {
-                    let slot_vars = KeccakCo::vars(1) - 1;
-                    let upper = 1usize << (slot_vars + lh);
-                    (slot_vars, (0..8).map(|j| j << 6).chain((0..4).map(|j| upper + (j << 6))).collect())
+                    let slot_vars = KeccakSpongeIoCo::SLOT_VARS;
+                    (slot_vars, (0..12).map(|j| j << 6).collect())
                 };
                 LinkTarget::records(vec![TargetPart { seg: id("keccak")?, entry_vars: lh, slot_vars, columns }])
             }
@@ -4968,9 +4966,9 @@ impl SemVmProgram {
     }
 
     /// The Keccak sponge coprocessor of `2^lh` hash instances.
-    fn sponge_co(&self, layout: &Layout, lh: usize) -> Result<KeccakSponge1BlockCo, SemVmError> {
+    fn sponge_co(&self, layout: &Layout, lh: usize) -> Result<KeccakSpongeIoCo, SemVmError> {
         let kseg = layout.id("keccak").ok_or_else(|| SemVmError::Layout("missing keccak seg".into()))?;
-        KeccakSponge1BlockCo::new(self.hash_kind.variant(), kseg, 1usize << lh, 64, self.hash_kind.domain_byte())
+        KeccakSpongeIoCo::new(self.hash_kind.variant(), kseg, 1usize << lh, self.hash_kind.domain_byte())
             .map_err(|e| SemVmError::Layout(format!("keccak: {e:?}")))
     }
 
@@ -5457,7 +5455,7 @@ impl SemVmProgram {
             laps.lap("table: arena pointers");
         }
 
-        // 4. Lazy Merkle sponge (`KeccakSponge1BlockCo`), one instance per hash op (zero messages
+        // 4. Lazy Merkle sponge (`KeccakSpongeIoCo`), one instance per hash op (zero messages
         //    pad the rest), and the pointer of every hash port (after the regions are filled).
         if let Some(lh) = shape.hash_log_instances {
             let instances = 1usize << lh;
@@ -5465,7 +5463,7 @@ impl SemVmProgram {
                 return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
             let keccak = self.sponge_co(&layout, lh)?;
-            sponge_fill::fill(self.hash_kind, instances, &mut words[layout.word_range(keccak.keccak.seg)], |i| {
+            sponge_fill::fill(self.hash_kind, instances, &mut words[layout.word_range(keccak.seg)], |i| {
                 exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)
             });
             if let Some(link) = self.build_link(LinkKind::Hash, &layout, &entry, &shape)? {
@@ -5640,7 +5638,7 @@ impl SemVmProgram {
         if let (Some(lh), Some(kp)) = (shape.hash_log_instances, &inner.keccak) {
             let co = self.sponge_co(layout, lh)?;
             sv.run_co("keccak", &co, kp, t)?;
-            crate::transparent_child::run_shape("sponge", || Some(co.transparent_shape(layout)));
+            crate::transparent_child::run_shape("sponge_io", || Some(co.transparent_shape(layout)));
         }
         if let (Some(co), Some(p)) = (&hash_link, &inner.hash_link) {
             sv.run_co("hash_link", co, p, t)?;
@@ -5666,7 +5664,7 @@ impl SemVmProgram {
         for (c, p) in companions.iter().zip(&inner.companions) {
             let co = self.companion_co(layout, c)?;
             sv.run_co("companion", &co, p, t)?;
-            crate::transparent_child::run_shape("sponge", || Some(co.transparent_shape(layout)));
+            crate::transparent_child::run_shape("sponge_io", || Some(co.transparent_shape(layout)));
         }
         if let (Some(co), Some(p)) = (&aligned_co, &inner.aligned) {
             sv.run_co("aligned_link", co, p, t)?;
@@ -7978,7 +7976,7 @@ pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     pub fields: Vec<SimdBinExtMulProof<E>>,
     /// The arena lookups of every arena port ([`PointerLinkCo`]).
     pub arena_link: Option<PointerLinkProof<E>>,
-    pub keccak: Option<SpongeProof<E>>,
+    pub keccak: Option<SpongeIoProof<E>>,
     /// The sponge lookups of every hash port ([`PointerLinkCo`]).
     pub hash_link: Option<PointerLinkProof<E>>,
     pub intmul: Option<IntMulProof<E>>,
@@ -7990,7 +7988,7 @@ pub struct SemTransparentInner<E: ChallengeField = BinExt> {
     /// Every permutation port, on the regions' own words ([`KeccakInPlaceCo`]).
     pub perm: Option<KeccakInPlaceProof<E>>,
     /// The companion tables of the aligned sponge ports, in region and port order.
-    pub companions: Vec<SpongeProof<E>>,
+    pub companions: Vec<SpongeIoProof<E>>,
     /// Every aligned port against its companion ([`AlignedLinkCo`]).
     pub aligned: Option<AlignedLinkProof<E>>,
     pub wiring: WiringProof<E>,
@@ -8085,7 +8083,7 @@ impl<E: MulField> SemTransparentInner<E> {
             write_blob(out, &f.to_bytes());
         }
         write_opt_blob(out, self.arena_link.as_ref().map(PointerLinkProof::to_bytes));
-        write_opt_blob(out, self.keccak.as_ref().map(SpongeProof::to_bytes));
+        write_opt_blob(out, self.keccak.as_ref().map(SpongeIoProof::to_bytes));
         write_opt_blob(out, self.hash_link.as_ref().map(PointerLinkProof::to_bytes));
         write_opt_blob(out, self.intmul.as_ref().map(IntMulProof::to_bytes));
         out.extend_from_slice(&u32::try_from(self.exec_links.len()).expect("links fit u32").to_le_bytes());
@@ -8133,7 +8131,7 @@ impl<E: MulField> SemTransparentInner<E> {
         let arena_link = decode_opt(ab, PointerLinkProof::<E>::decode_shared)?;
         let (kb, rem) = read_opt_blob(rest)?;
         rest = rem;
-        let keccak = decode_opt(kb, SpongeProof::<E>::decode)?;
+        let keccak = decode_opt(kb, SpongeIoProof::<E>::decode)?;
         let (hpb, rem) = read_opt_blob(rest)?;
         rest = rem;
         let hash_link = decode_opt(hpb, PointerLinkProof::<E>::decode_shared)?;
@@ -8163,7 +8161,7 @@ impl<E: MulField> SemTransparentInner<E> {
         for _ in 0..n {
             let (b, rem) = read_blob(rest)?;
             rest = rem;
-            companions.push(SpongeProof::<E>::decode(b)?);
+            companions.push(SpongeIoProof::<E>::decode(b)?);
         }
         let (alb, rem) = read_opt_blob(rest)?;
         rest = rem;
@@ -8912,7 +8910,7 @@ mod tests {
             }
             let (in_words, out_words) = keccak_zk_record_words(kind);
 
-            let co = KeccakSponge1BlockCo::new(kind.variant(), SegId(0), 4, 64, kind.domain_byte()).unwrap();
+            let co = dsig_slab::keccak::KeccakSponge1BlockCo::new(kind.variant(), SegId(0), 4, 64, kind.domain_byte()).unwrap();
             for (i, &m) in msgs.iter().enumerate() {
                 let want_hash = kind.hash64(m);
                 let ref_state = co.output_state(&HashSpongeKind::pack_msg_bytes(m));

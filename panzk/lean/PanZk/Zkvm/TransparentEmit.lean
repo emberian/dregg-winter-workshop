@@ -136,7 +136,8 @@ abbrev Family (F : ChallengeField) := List Nat → Option (VM F Unit)
 def families (F : ChallengeField) : List (String × Family F) :=
   [("pointer_link", TransparentLinks.family), ("adjacent_link", TransparentFlow.family),
     ("ragged_word_and", TransparentWords.raggedFamily),
-    ("sponge", TransparentHash.spongeFamily), ("perm", TransparentHash.permFamily),
+    ("sponge", TransparentHash.spongeFamily), ("sponge_io", TransparentHash.spongeIoFamily),
+    ("perm", TransparentHash.permFamily),
     ("aligned_link", TransparentHash.alignedFamily), ("wiring", TransparentWiring.family),
     ("field", TransparentMults.family), ("intmul", TransparentIntMul.family)]
 

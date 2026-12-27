@@ -21,7 +21,7 @@ use dsig_field::sumcheck::verify_rounds;
 use dsig_keccak_gkr::{
     Boundary, ROW_VARS, WORDS_PER_STATE, bind_and_draw_r0, gkr_element_count, prove_with_r0, verify_with_r0,
 };
-use crate::hidden::{Algebra, Coprocessor, HiddenShape, Tx};
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Plain, Tx};
 use crate::keccak_in_place::{AlgGkrWrap, TxGkrChannel};
 pub use dsig_keccak_gkr::{GkrError, GkrField, GkrProof, State, Variant};
 
@@ -490,6 +490,305 @@ impl<E: GkrField> CoVerifier<E> for KeccakSponge1BlockCo {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Compact I/O-only one-block 64-byte -> 32-byte sponge (12 committed words/instance, no pad sumcheck)
+// ------------------------------------------------------------------------------------------------
+
+/// Message words committed per instance in [`KeccakSpongeIoCo`] (64 bytes, words `0..8`).
+pub const IO_IN_WORDS: usize = 8;
+/// Digest words committed per instance in [`KeccakSpongeIoCo`] (32 bytes, words `8..12`).
+pub const IO_OUT_WORDS: usize = 4;
+/// Logical words per instance slot in [`KeccakSpongeIoCo`] (`16 = 2^4`; words `12..16` are zero).
+pub const IO_SLOT_WORDS: usize = 16;
+/// Index variables of one [`KeccakSpongeIoCo`] instance slot (`6` bit-in-word + `4` word-in-slot).
+pub const IO_SLOT_VARS: usize = 10;
+/// Row variables of the 4-word output digest (`6` bit-in-word + `2` digest-word).
+const IO_OUT_ROW_VARS: usize = 8;
+
+const LABEL_IO_PARAMS: &[u8] = b"dsig-spine/keccak-io/params";
+const LABEL_IO_SEG: &[u8] = b"dsig-spine/keccak-io/seg";
+const LABEL_IO_IN_VAL: &[u8] = b"dsig-spine/keccak-io/in-val";
+
+/// `instances` one-block 64-byte -> 32-byte Keccak sponges storing only I/O words in the segment:
+/// each instance occupies a 16-word slot (`IO_SLOT_VARS = 10` variables) with the 8 message words
+/// in `0..8`, the 4 digest words in `8..12`, and zeros in `12..16` (omitted when tiled with
+/// `Axis::zero(4, 12)` — 768 committed bits per permutation instead of 3,200).
+///
+/// **Relation and soundness (`Dsig.Piop.KeccakSpongeIoSound.keccakSpongeIo_sound`).**
+/// Define the virtual 1600-bit padded input state `inT[i]` of instance `i` by taking bits
+/// `0..512` from words `0..8` of slot `i` and bits `512..1600` as the public sponge padding
+/// (`domain_byte` at byte 64, `0x80` at byte 135, zero capacity). The GKR starts at
+/// `r0 = (r_out_row[0..8], 0, 0, 0, r_inst)` so `top` evaluates only the first 4 output words
+/// (`256` bits), matching `Seg~(r_out_row, 0, 1, r_inst)`. At the GKR bottom point
+/// `in_pt = (r_b[0..6], r_w[0..5], r_i)`, the virtual input MLE satisfies the exact identity
+///
+/// ```text
+/// inT~(in_pt) = (1 + r_w[3]) (1 + r_w[4]) Seg~(r_b, r_w[0..3], 0, r_i) + pad_eval(domain_byte, r_b, r_w)
+/// ```
+///
+/// for every `(r_b, r_w, r_i)`, with no pad sum-check and no extra soundness error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeccakSpongeIoCo {
+    pub variant: Variant,
+    pub seg: SegId,
+    pub instances: usize,
+    pub domain_byte: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpongeIoProof<E: ChallengeField = BinExt> {
+    pub gkr: GkrProof<E>,
+    /// `Seg~(in_pt[0..9], 0, in_pt[11..])`: the committed 8-word input prefix evaluated at the GKR bottom point.
+    pub input_val: E,
+}
+
+impl<E: ChallengeField> SpongeIoProof<E> {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let gkr = self.gkr.to_bytes();
+        let mut w = Writer::new();
+        w.count(gkr.len());
+        w.part(&gkr);
+        w.ext(self.input_val);
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes);
+        let len = r.count()?;
+        let gkr = GkrProof::decode(r.part(len)?)?;
+        let input_val = r.field()?;
+        r.finish()?;
+        Some(Self { gkr, input_val })
+    }
+}
+
+impl SpongeIoProof {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::decode(bytes)
+    }
+}
+
+impl KeccakSpongeIoCo {
+    /// Logical variables of one instance slot (`10`, i.e., `16` words of `64` bits).
+    pub const SLOT_VARS: usize = IO_SLOT_VARS;
+
+    /// Variables of the segment for `instances` (a power of two) permutations: `10 + log2(instances)`.
+    pub fn vars(instances: usize) -> usize {
+        IO_SLOT_VARS + instances.trailing_zeros() as usize
+    }
+
+    pub fn new(variant: Variant, seg: SegId, instances: usize, domain_byte: u8) -> Result<Self, SpongeError> {
+        let co = Self { variant, seg, instances, domain_byte };
+        co.params()?;
+        Ok(co)
+    }
+
+    fn params(&self) -> Result<(), SpongeError> {
+        let ok = (0x01..=0x7F).contains(&self.domain_byte)
+            && self.instances.is_power_of_two()
+            && self.variant != Variant::Keccak24Checkpointed;
+        if ok { Ok(()) } else { Err(SpongeError::Params) }
+    }
+
+    fn check_layout(&self, layout: &Layout) -> Result<(), SpongeError> {
+        self.params()?;
+        if layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
+            return Err(SpongeError::Params);
+        }
+        Ok(())
+    }
+
+    fn rounds(&self) -> usize {
+        match self.variant {
+            Variant::TurboShake12 => 12,
+            _ => 24,
+        }
+    }
+
+    fn log_instances(&self) -> usize {
+        self.instances.trailing_zeros() as usize
+    }
+
+    /// Shape parameters read by `PanZk.Zkvm.TransparentHash.parseSpongeIo`:
+    /// `bit_vars seg_index seg_vars seg_sel variant_tag domain_byte`.
+    pub fn transparent_shape(&self, layout: &Layout) -> Vec<u64> {
+        let s = &layout.segments()[self.seg.0];
+        vec![
+            layout.bit_vars() as u64,
+            self.seg.0 as u64,
+            s.vars as u64,
+            (s.offset >> s.vars) as u64,
+            u64::from(self.variant.tag()),
+            u64::from(self.domain_byte),
+        ]
+    }
+
+    /// Full 25-word Keccak input state for an 8-word (64-byte) message under `self.domain_byte`.
+    pub fn input_state(&self, msg: &[u64; IO_IN_WORDS]) -> State {
+        let mut s: State = [0; 25];
+        s[..IO_IN_WORDS].copy_from_slice(msg);
+        s[8] = u64::from(self.domain_byte);
+        s[16] = 1u64 << 63;
+        s
+    }
+
+    /// 4-word (32-byte) digest of an 8-word message under `self.variant` and `self.domain_byte`.
+    pub fn digest_words(&self, msg: &[u64; IO_IN_WORDS]) -> [u64; IO_OUT_WORDS] {
+        let mut s = self.input_state(msg);
+        dsig_field::keccak::keccak_p(&mut s, self.rounds());
+        [s[0], s[1], s[2], s[3]]
+    }
+
+    /// Populate `self.seg` with `[msg[0..8], digest[0..4], 0, 0, 0, 0]` per instance.
+    pub fn fill(&self, layout: &Layout, msgs: &[[u64; IO_IN_WORDS]], words: &mut [u64]) {
+        assert_eq!(msgs.len(), self.instances);
+        let seg_words = &mut words[layout.word_range(self.seg)];
+        let (slots, tail) = seg_words.as_chunks_mut::<IO_SLOT_WORDS>();
+        assert!(tail.is_empty() && slots.len() == self.instances);
+        dsig_field::par::for_each_chunk_mut(slots, 64, |first, chunk| {
+            for (k, slot) in chunk.iter_mut().enumerate() {
+                let msg = &msgs[first + k];
+                slot[..IO_IN_WORDS].copy_from_slice(msg);
+                let out = self.digest_words(msg);
+                slot[IO_IN_WORDS..IO_IN_WORDS + IO_OUT_WORDS].copy_from_slice(&out);
+                slot[IO_IN_WORDS + IO_OUT_WORDS..].fill(0);
+            }
+        });
+    }
+
+    /// Evaluate `sum_{512 <= b < 1600, pad(b) = 1} eq(row_pt, b)` for a 64-byte message with
+    /// `domain_byte` at byte 64 (word 8, bits `0..7`) and `0x80` at byte 135 (word 16, bit 63).
+    pub fn pad_eval<E: ChallengeField>(domain_byte: u8, row_pt: &[E]) -> E {
+        debug_assert_eq!(row_pt.len(), ROW_VARS);
+        let r_b = &row_pt[..6];
+        let r_w = &row_pt[6..ROW_VARS];
+        let w_low0 = (E::ONE ^ r_w[0]) * (E::ONE ^ r_w[1]) * (E::ONE ^ r_w[2]);
+        let eq_w8 = w_low0 * r_w[3] * (E::ONE ^ r_w[4]);
+        let b_hi0 = (E::ONE ^ r_b[3]) * (E::ONE ^ r_b[4]) * (E::ONE ^ r_b[5]);
+        let eq_b3 = eq_table(&r_b[..3]);
+        let dom_sum = (0..8).filter(|&k| (domain_byte >> k) & 1 == 1).fold(E::ZERO, |acc, k| acc ^ eq_b3[k]);
+        let term_dom = eq_w8 * b_hi0 * dom_sum;
+        let eq_w16 = w_low0 * (E::ONE ^ r_w[3]) * r_w[4];
+        let eq_b63 = r_b[0] * r_b[1] * r_b[2] * r_b[3] * r_b[4] * r_b[5];
+        term_dom ^ (eq_w16 * eq_b63)
+    }
+
+    fn bind_and_draw_r0<E: ChallengeField>(&self, t: &mut BinTranscript) -> (Vec<E>, Vec<E>, Vec<E>) {
+        let log = self.log_instances();
+        t.absorb_small(LABEL_IO_PARAMS, &[self.variant.tag(), log as u8, self.domain_byte]);
+        t.absorb_word(LABEL_IO_SEG, self.seg.0 as u64);
+        let r_out_row: Vec<E> = t.challenge_fields(IO_OUT_ROW_VARS);
+        let r_inst: Vec<E> = t.challenge_fields(log);
+        let mut r0 = Vec::with_capacity(ROW_VARS + log);
+        r0.extend_from_slice(&r_out_row);
+        r0.extend_from_slice(&[E::ZERO, E::ZERO, E::ZERO]);
+        r0.extend_from_slice(&r_inst);
+        (r_out_row, r_inst, r0)
+    }
+
+    fn lift_io_claims<E: ChallengeField>(
+        &self,
+        layout: &Layout,
+        r_out_row: &[E],
+        r_inst: &[E],
+        out_val: E,
+        in_pt: &[E],
+        input_val: E,
+    ) -> Vec<Claim<E>> {
+        let log = self.log_instances();
+        let mut out_pt = Vec::with_capacity(IO_SLOT_VARS + log);
+        out_pt.extend_from_slice(r_out_row);
+        out_pt.push(E::ZERO);
+        out_pt.push(E::ONE);
+        out_pt.extend_from_slice(r_inst);
+
+        let mut in_seg_pt = Vec::with_capacity(IO_SLOT_VARS + log);
+        in_seg_pt.extend_from_slice(&in_pt[..9]);
+        in_seg_pt.push(E::ZERO);
+        in_seg_pt.extend_from_slice(&in_pt[ROW_VARS..]);
+
+        vec![(layout.lift(self.seg, &out_pt), out_val), (layout.lift(self.seg, &in_seg_pt), input_val)]
+    }
+
+    /// Direct MLE of the 8-word input prefix `words[i*16..i*16+8]` at `(r_b[0..6], r_w[0..3], r_i)`
+    /// (used only in the negligible `< 2^-191` event where `r_w[3] = 1` or `r_w[4] = 1`).
+    fn eval_input_prefix<E: ChallengeField>(&self, seg_words: &[u64], in_pt: &[E]) -> E {
+        let eq_b = eq_table(&in_pt[..6]);
+        let eq_w = eq_table(&in_pt[6..9]);
+        let eq_i = eq_table(&in_pt[ROW_VARS..]);
+        let mut acc = E::ZERO;
+        for (i, &ei) in eq_i.iter().enumerate() {
+            let slot = &seg_words[i * IO_SLOT_WORDS..i * IO_SLOT_WORDS + IO_IN_WORDS];
+            let mut inst_acc = E::ZERO;
+            for (w, &word) in slot.iter().enumerate() {
+                let mut v = word;
+                let mut w_acc = E::ZERO;
+                while v != 0 {
+                    w_acc ^= eq_b[v.trailing_zeros() as usize];
+                    v &= v - 1;
+                }
+                inst_acc ^= eq_w[w] * w_acc;
+            }
+            acc ^= ei * inst_acc;
+        }
+        acc
+    }
+}
+
+impl<E: GkrField> CoProver<E> for KeccakSpongeIoCo {
+    type Proof = SpongeIoProof<E>;
+    type Error = SpongeError;
+
+    fn prove(&self, table: &Bits<'_>, _rng: &mut XofRng, t: &mut BinTranscript) -> Result<(SpongeIoProof<E>, Vec<Claim<E>>), SpongeError> {
+        self.check_layout(table.layout)?;
+        let (r_out_row, r_inst, r0) = self.bind_and_draw_r0::<E>(t);
+        let seg_words = table.segment(self.seg);
+        let inputs: Vec<State> = dsig_field::par::map_range(self.instances, 64, |i| {
+            let mut s: State = [0; 25];
+            s[..IO_IN_WORDS].copy_from_slice(&seg_words[i * IO_SLOT_WORDS..i * IO_SLOT_WORDS + IO_IN_WORDS]);
+            s[8] = u64::from(self.domain_byte);
+            s[16] = 1u64 << 63;
+            s
+        });
+        let (boundary, gkr) = prove_with_r0(self.variant, &inputs, &r0, t);
+        let out_val = boundary.claims[0].value;
+        let in_pt = &boundary.claims[1].point;
+        let in_val = boundary.claims[1].value;
+        let denom = (E::ONE ^ in_pt[9]) * (E::ONE ^ in_pt[10]);
+        let pad = Self::pad_eval(self.domain_byte, &in_pt[..ROW_VARS]);
+        let input_val = if denom != E::ZERO {
+            (in_val ^ pad) * dsig_field::Field::inverse(denom)
+        } else {
+            self.eval_input_prefix(seg_words, in_pt)
+        };
+        t.absorb_ext(LABEL_IO_IN_VAL, &[input_val]);
+        let claims = self.lift_io_claims(table.layout, &r_out_row, &r_inst, out_val, in_pt, input_val);
+        Ok((SpongeIoProof { gkr, input_val }, claims))
+    }
+}
+
+impl<E: GkrField> CoVerifier<E> for KeccakSpongeIoCo {
+    type Proof = SpongeIoProof<E>;
+    type Error = SpongeError;
+
+    fn verify(&self, layout: &Layout, proof: &SpongeIoProof<E>, t: &mut BinTranscript) -> Result<Vec<Claim<E>>, SpongeError> {
+        self.check_layout(layout)?;
+        let (r_out_row, r_inst, r0) = self.bind_and_draw_r0::<E>(t);
+        let boundary = verify_with_r0(self.variant, self.instances, &r0, &proof.gkr, &mut AlgGkrWrap(&mut Plain), t)
+            .map_err(SpongeError::Gkr)?;
+        t.absorb_ext(LABEL_IO_IN_VAL, &[proof.input_val]);
+        let out_val = boundary[0].value;
+        let in_pt = &boundary[1].point;
+        let in_val = boundary[1].value;
+        let denom = (E::ONE ^ in_pt[9]) * (E::ONE ^ in_pt[10]);
+        let pad = Self::pad_eval(self.domain_byte, &in_pt[..ROW_VARS]);
+        if in_val != (denom * proof.input_val) ^ pad {
+            return Err(SpongeError::PadFinal);
+        }
+        Ok(self.lift_io_claims(layout, &r_out_row, &r_inst, out_val, in_pt, proof.input_val))
+    }
+}
+
 #[cfg(test)]
 mod hidden_tests {
     use super::*;
@@ -774,5 +1073,147 @@ mod sponge_tests {
         assert_eq!(run(&keccak, &layout, &words), Err(SlabError::Coprocessor(SpongeError::PadFinal)));
         assert_eq!(KeccakSponge1BlockCo::new(Variant::Keccak24, SegId(0), 2, 136, 0x06), Err(SpongeError::Params));
         assert_eq!(KeccakSponge1BlockCo::new(Variant::Keccak24, SegId(0), 2, 10, 0x80), Err(SpongeError::Params));
+    }
+}
+
+#[cfg(test)]
+mod sponge_io_tests {
+    use super::*;
+    use crate::layout::Axis;
+    use crate::slab::{SlabError, SlabProver, SlabVerifier};
+    use dsig_binfield::{BinExt192, BinTarget};
+
+    fn run_in<E: GkrField + crate::intmul::MulField>(
+        co: &KeccakSpongeIoCo,
+        layout: &Layout,
+        words: &[u64],
+    ) -> Result<usize, SlabError<SpongeError>> {
+        let mut rng = XofRng::from_seed([9; 32]);
+        let mut tp = BinTranscript::new(b"sponge-io-test");
+        let mut sp = SlabProver::commit(layout.clone(), words.to_vec(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp)
+            .unwrap()
+            .over::<E>();
+        let proof: SpongeIoProof<E> = sp.run(co, &mut rng, &mut tp).map_err(|e| match e {
+            SlabError::Coprocessor(e) => SlabError::Coprocessor(e),
+            _ => panic!("prover"),
+        })?;
+        let opening = sp.open(&mut tp).unwrap();
+        let bytes = proof.to_bytes();
+        let decoded = SpongeIoProof::<E>::decode(&bytes).expect("decodes");
+        assert_eq!(decoded, proof);
+        assert!(SpongeIoProof::<E>::decode(&[bytes.as_slice(), &[0]].concat()).is_none());
+        let opening = crate::slab::SlabOpening::<E>::decode(&opening.to_bytes()).expect("opening decodes");
+        let mut tv = BinTranscript::new(b"sponge-io-test");
+        let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv)
+            .unwrap()
+            .over::<E>();
+        sv.run(co, &decoded, &mut tv)?;
+        sv.finish(&opening, &mut tv).map_err(SlabError::from)?;
+        Ok(bytes.len())
+    }
+
+    fn msgs(n: usize) -> Vec<[u64; IO_IN_WORDS]> {
+        (0..n)
+            .map(|i| core::array::from_fn(|j| ((i * 8 + j + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .collect()
+    }
+
+    #[test]
+    fn pad_eval_matches_bruteforce_sum() {
+        let mut rng = XofRng::from_seed([42; 32]);
+        for dom in [0x01u8, 0x06, 0x1F, 0x7F] {
+            let ref_co = KeccakSponge1BlockCo::new(Variant::TurboShake12, SegId(0), 1, 64, dom).unwrap();
+            let row_pt: Vec<BinExt192> = (0..ROW_VARS)
+                .map(|_| BinExt192::from_words(&core::array::from_fn::<_, 3, _>(|_| dsig_binfield::GF2_64(rng.next_u64()))))
+                .collect();
+            let eq_all = eq_table(&row_pt);
+            let brute = (512..STATE_SLOT_BITS).filter(|&b| ref_co.pad_bit(b)).fold(BinExt192::ZERO, |acc, b| acc ^ eq_all[b]);
+            assert_eq!(KeccakSpongeIoCo::pad_eval(dom, &row_pt), brute, "dom {dom:#04x}");
+        }
+    }
+
+    #[test]
+    fn io_sponge_accepts_tiled_and_untiled_and_refuses_forgeries() {
+        for (variant, dom, n, live) in [
+            (Variant::TurboShake12, 0x1F, 1usize, 1),
+            (Variant::Keccak24, 0x01, 4, 3),
+            (Variant::TurboShake12, 0x1F, 64, 37),
+        ] {
+            let log = n.trailing_zeros() as usize;
+            let mut ms = msgs(n);
+            for m in &mut ms[live..] {
+                *m = [0; IO_IN_WORDS];
+            }
+            // Reference digest check.
+            for m in &ms[..live] {
+                let bytes: Vec<u8> = m.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let co_ref = KeccakSpongeIoCo::new(variant, SegId(0), n, dom).unwrap();
+                let got: Vec<u8> = co_ref.digest_words(m).iter().flat_map(|w| w.to_le_bytes()).collect();
+                let want = if variant == Variant::Keccak24 && dom == 0x01 {
+                    dsig_field::keccak::keccak256(&bytes)
+                } else {
+                    let mut out = [0u8; 32];
+                    dsig_field::keccak::turboshake256(&bytes, dom, &mut out);
+                    out
+                };
+                assert_eq!(got.as_slice(), &want[..]);
+            }
+            // 1. Tiled I/O-only layout: commits 12 words/live instance instead of 50!
+            let axes = if log == 0 {
+                vec![Axis::zero(4, 12)]
+            } else {
+                vec![Axis::zero(4, 12), Axis::repeat(log, live)]
+            };
+            let layout = Layout::tiled(&[("keccak", &axes)]).unwrap();
+            assert_eq!(layout.segment_data_bits(SegId(0)), 64 * 12 * (live + usize::from(live < n)));
+            let co = KeccakSpongeIoCo::new(variant, SegId(0), n, dom).unwrap();
+            let mut words = vec![0u64; layout.words()];
+            co.fill(&layout, &ms, &mut words);
+            run_in::<BinExt>(&co, &layout, &words).unwrap();
+            run_in::<BinExt192>(&co, &layout, &words).unwrap();
+
+            // 2. Uncut layout: still sound with zero pad sum-check!
+            let uncut = Layout::new(&[("keccak", KeccakSpongeIoCo::vars(n))]).unwrap();
+            let mut uwords = vec![0u64; uncut.words()];
+            co.fill(&uncut, &ms, &mut uwords);
+            run_in::<BinExt192>(&co, &uncut, &uwords).unwrap();
+
+            // Negative 1: wrong output digest bit in a live instance.
+            let mut bad_out = words.clone();
+            bad_out[layout.word_range(SegId(0)).start + (live - 1) * IO_SLOT_WORDS + IO_IN_WORDS + 2] ^= 1 << 17;
+            assert!(run_in::<BinExt192>(&co, &layout, &bad_out).is_err());
+
+            // Negative 2: wrong input bit without updating output.
+            let mut bad_in = words.clone();
+            bad_in[layout.word_range(SegId(0)).start + 3] ^= 1 << 5;
+            assert!(run_in::<BinExt192>(&co, &layout, &bad_in).is_err());
+
+            // Negative 3: wrong domain byte.
+            let other = KeccakSpongeIoCo { domain_byte: dom ^ 0x08, ..co };
+            assert!(run_in::<BinExt192>(&other, &layout, &words).is_err());
+
+            // Negative 4: tampered `input_val` fails immediately with `PadFinal`.
+            let mut rng = XofRng::from_seed([11; 32]);
+            let mut tp = BinTranscript::new(b"tamper");
+            let mut sp = SlabProver::commit(layout.clone(), words.clone(), BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tp)
+                .unwrap()
+                .over::<BinExt192>();
+            let mut proof: SpongeIoProof<BinExt192> = sp.run(&co, &mut rng, &mut tp).unwrap();
+            let opening = sp.open(&mut tp).unwrap();
+            proof.input_val ^= BinExt192::ONE;
+            let mut tv = BinTranscript::new(b"tamper");
+            let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Everyday80, dsig_binfield::Destination::Offchain, b"s", &mut tv)
+                .unwrap()
+                .over::<BinExt192>();
+            assert_eq!(sv.run(&co, &proof, &mut tv), Err(SlabError::Coprocessor(SpongeError::PadFinal)));
+
+            // Direct input prefix fallback matches algebraic identity even when denom == 0.
+            let mut in_pt = vec![BinExt192::ZERO; ROW_VARS + log];
+            in_pt[0] = BinExt192::ONE;
+            in_pt[9] = BinExt192::ONE; // denom = (1 + 1)(1 + 0) = 0
+            let direct = co.eval_input_prefix(&uwords[uncut.word_range(SegId(0))], &in_pt);
+            let bit0 = (ms[0][0] >> 1) & 1 == 1;
+            assert_eq!(direct, if bit0 { BinExt192::ONE } else { BinExt192::ZERO });
+        }
     }
 }

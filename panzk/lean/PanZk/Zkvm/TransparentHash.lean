@@ -4,24 +4,29 @@ import Dsig.Piop.KeccakRmfe
 
 /-! # The hash coprocessors' transparent verifiers
 
-Three families of `TransparentEmit.families`, each a `TransparentVm.VM` program that follows
+Four families of `TransparentEmit.families`, each a `TransparentVm.VM` program that follows
 one Rust verifier in the transparent mode:
 
-* `sponge`: `dsig_slab::keccak::KeccakSponge1BlockCo::verify`, the runs `companion` (one per
+* `sponge`: `dsig_slab::keccak::KeccakSponge1BlockCo::verify` (full 25-word state + pad check);
+* `sponge_io`: `dsig_slab::keccak::KeccakSpongeIoCo::verify`, the runs `companion` (one per
   aligned sponge port of an active region, `SemVmProgram::companion_co`) and `keccak`
-  (`SemVmProgram::sponge_co`, the same coprocessor on the sponge table of hash operations);
+  (`SemVmProgram::sponge_co`, the compact I/O-only 12-word sponge table of hash operations);
 * `perm`: `dsig_slab::keccak_in_place::KeccakInPlaceCo::verify_in`, the run `perm`
   (`SemVmProgram::perm_co`: every permutation port of every active region);
 * `aligned_link`: `dsig_slab::aligned_link::AlignedLinkCo::verify_in`, the run `aligned_link`
   (`SemVmProgram::aligned_co`: every aligned sponge port against its companion).
 
-The first two run `dsig_keccak_gkr::verify_with_r0` (`gkr`): twelve or twenty-four layers,
-each a product polynomial checked against the claim, sum-checks over the packs and the bit
+The first three run `dsig_keccak_gkr::verify_with_r0` (`gkr` / `gkrFrom`): twelve or twenty-four
+layers, each a product polynomial checked against the claim, sum-checks over the packs and the bit
 positions, and the round's linear map applied to the claim's weights.
 
 **What they check.** `sponge`: every instance's `Output` half is the permutation of its `Input`
 half (the GKR), and every bit of an `Input` from byte `msg_bytes` on is the public padding
 (`dsig_slab::keccak`'s pad check, one degree-2 sum-check over the instance and bit variables).
+`sponge_io`: each 16-word slot holds 8 input words (`0..8`) and 4 digest words (`8..12`); the
+digest-only GKR (`Row.top256`) checks the 4 digest words against `Keccak-p` of the virtual padded
+64-byte input, and `assertEq inV ((1 + w_3)(1 + w_4) inMsgV + padEvalIo dom)` ties the GKR input
+claim directly to words `0..8` with no pad sum-check (`Dsig.Piop.KeccakSpongeIoSound`).
 `perm`: in every lane of every host, the 25 output words of every port are the permutation of
 its 25 input words, the instances past the last block permuting the zero state; the GKR's two
 boundary claims are reduced to one claim per host by the ports-as-rows gather. `aligned_link`:
@@ -29,9 +34,10 @@ in every lane of every host, each port's words are the columns of the lane's ent
 companion.
 
 **What they export.** Their table claims and nothing else, in the order the native verifier
-returns them, each the table point followed by the value (`sponge` passes its claims' selector
-coordinates unread: the closing step checks them, `exportLifted`): `sponge` the GKR's `Output` and
-`Input` claims and the pad claim; `perm` per boundary (`Output`, then `Input`) one claim per
+returns them, each the table point followed by the value (`sponge` and `sponge_io` pass their
+claims' selector coordinates unread: the closing step checks them, `exportLifted`): `sponge` the
+GKR's `Output` and `Input` claims and the pad claim; `sponge_io` only the `Output` (words `8..12`)
+and `Input` (words `0..8`) claims; `perm` per boundary (`Output`, then `Input`) one claim per
 host; `aligned_link` per host the host's claim, then one per port on its companion. Whoever
 opens the child's table is responsible for those values.
 
@@ -226,21 +232,39 @@ def roundLanes (jLow : List V) (rcv : Nat) : VM F (List (Nat × V)) := do
     let t := rhoOff i + (if i % 5 == 4 then 1 else 0)
     return (i, ← sum (ks.map fun k => z.getD ((k + t) % 64) 0))
 
+/-- `verifier::eq_prefix_256`: `Σ_{j < 256} eq(a, j) eq(b, j) = eq(a[0..8], b[0..8]) (1+b_8)(1+b_9)(1+b_10)`
+for an 8-variable digest point `a` and an 11-variable row point `b`. -/
+def eqPrefix256 (a8 b : List V) : VM F V := do
+  let p8 ← eqEval a8 (b.take 8)
+  let tail ← prod (← (b.drop 8).mapM fun x => lin 1 [(x, 1)])
+  mul p8 tail
+
+/-- `verifier::top_iota_eval` for an 8-variable digest point (`j_8 = j_9 = j_10 = 0`):
+`(1 + j_6)(1 + j_7) Σ_{z ∈ rc} eq(j[0..6], z)`. -/
+def topIotaEval256 (j8 : List V) (rcv : Nat) : VM F V := do
+  let high ← prod (← (j8.drop 6).mapM fun x => lin 1 [(x, 1)])
+  let terms ← ((List.range 64).filter (rcv.testBit ·)).mapM fun z => do prod (← eqIndexFactors (j8.take 6) z)
+  mul high (← sum terms)
+
 /-- `verifier::Row`: the public weights of a claim's positions, before any `chi` reduction
-(`top`, the row part of the first point) and after one (`folded`: the previous layer's
-position point's bit part `jLow` and the lane weights `laneWeights j β`). -/
+(`top`, the row part of the first point; `top256`, the 8-variable digest-only first point) and
+after one (`folded`: the previous layer's position point's bit part `jLow` and the lane weights
+`laneWeights j β`). -/
 inductive Row where
   | top (j : List V)
+  | top256 (j8 : List V)
   | folded (jLow : List V) (w : List V)
 
 /-- `Row::at`: the weight at the position point `u`. -/
 def Row.at : Row → List V → VM F V
   | .top j, u => eqPrefix1600 j u
+  | .top256 j8, u => eqPrefix256 j8 u
   | .folded jLow w, u => do dot (← linearLanes u jLow) w
 
 /-- `Row::shift`: the weight of the round constant `rcv`. -/
 def Row.shift : Row → Nat → VM F V
   | .top j, rcv => topIotaEval j rcv
+  | .top256 j8, rcv => topIotaEval256 j8 rcv
   | .folded jLow w, rcv => do sum (← (← roundLanes jLow rcv).mapM fun (i, v) => mul v (w.getD i 0))
 
 /-! ## The GKR -/
@@ -295,6 +319,7 @@ def layer (sh : GkrShape) (claimV : V) (muIn point : List V) (row : Row) :
 /-- The registers a row's weights are read from. -/
 def Row.values : Row → List V
   | .top j => j
+  | .top256 j8 => j8
   | .folded jLow w => jLow ++ w
 
 /-- A layer and the row weights it leaves for the next (`laneWeights`), one structured operation: every layer after the first has
@@ -306,15 +331,14 @@ def layerBody (sh : GkrShape) (claimV : V) (muIn point : List V) (row : Row) :
       let (next, mu, rhoY, rhoX, beta) ← layer sh claimV muIn point row
       return (next, mu, rhoY, rhoX.take 6, ← laneWeights rhoX beta)
 
-/-- `dsig_keccak_gkr::verify_with_r0` in `Mode::Packed` for `2^log` instances of a variant
-without midpoints, from the drawn point `r0` (`11 + log` values): the `Output` claim's value
-(at `r0`), and the `Input` claim's point and value. -/
-def gkr (v : Variant) (log : Nat) (r0 : List V) : VM F (V × List V × V) := do
+/-- `dsig_keccak_gkr::verify_with_r0` in `Mode::Packed` starting from an arbitrary initial `Row`
+and instance point `rInst` (`log` values): shared by full-state `gkr` and digest-only `gkrIo`. -/
+def gkrFrom (v : Variant) (log : Nat) (initRow : Row) (rInst : List V) : VM F (V × List V × V) := do
   let sh := GkrShape.new log
   let topV ← recv1
-  let mut row : Row := .top (r0.take rowVars)
-  let mut mu ← eqTable ((r0.drop rowVars).take sh.packVars)
-  let mut point := r0.drop (rowVars + sh.packVars)
+  let mut row : Row := initRow
+  let mut mu ← eqTable (rInst.take sh.packVars)
+  let mut point := rInst.drop sh.packVars
   let mut claim := topV
   for i in List.range v.rounds do
     let l := v.rounds - i
@@ -338,6 +362,12 @@ def gkr (v : Variant) (log : Nat) (r0 : List V) : VM F (V × List V × V) := do
   let muAt ← mleEval mu (rho.drop rowVars)
   assertZero (← add claim (← mul below (← mul wAt muAt)))
   return (topV, rho ++ point, below)
+
+/-- `dsig_keccak_gkr::verify_with_r0` in `Mode::Packed` for `2^log` instances of a variant
+without midpoints, from the drawn point `r0` (`11 + log` values): the `Output` claim's value
+(at `r0`), and the `Input` claim's point and value. -/
+def gkr (v : Variant) (log : Nat) (r0 : List V) : VM F (V × List V × V) :=
+  gkrFrom v log (.top (r0.take rowVars)) (r0.drop rowVars)
 
 /-- `bind_params` and the draw of `r0` (`bind_and_draw_r0`) under the boundary statement `stmt`. -/
 def bindAndDraw (v : Variant) (log : Nat) (stmt : String) : VM F (List V) := do
@@ -454,6 +484,77 @@ def parseSponge : List Nat → Option Sponge
   | _ => none
 
 def spongeFamily (ps : List Nat) : Option (VM F Unit) := (parseSponge ps).map verifySponge
+
+/-! ## `sponge_io`: `KeccakSpongeIoCo` (I/O-only 64-byte -> 32-byte sponge) -/
+
+/-- `dsig_slab::keccak::IO_SLOT_VARS`: 16-word instance slot (words `0..8` input, `8..12` digest). -/
+def ioSlotVars : Nat := 10
+
+/-- `keccak::KeccakSpongeIoCo` on segment `seg` (index `segIndex` in the layout) of
+`2^(seg.vars - 10)` instances. -/
+structure SpongeIo where
+  bitVars : Nat
+  segIndex : Nat
+  seg : Seg
+  variant : Variant
+  domainByte : Nat
+  deriving Repr, Inhabited
+
+def SpongeIo.log (S : SpongeIo) : Nat := S.seg.vars - ioSlotVars
+
+/-- What `KeccakSpongeIoCo::new` and `check_layout` require of the shape. -/
+def SpongeIo.ok (S : SpongeIo) : Bool :=
+  S.variant.ok && 1 ≤ S.domainByte && S.domainByte ≤ 0x7F
+    && ioSlotVars ≤ S.seg.vars && S.seg.vars ≤ S.bitVars && S.log ≤ 40
+    && S.seg.sel < 2 ^ (S.bitVars - S.seg.vars)
+
+/-- `KeccakSpongeIoCo::pad_eval`: `Σ_{512 ≤ b < 1600, pad(b)} eq(rowPt, b)` for a 64-byte message
+with `dom` at byte 64 (word 8, bits `0..7`) and `0x80` at byte 135 (word 16, bit 63). -/
+def padEvalIo (dom : Nat) (rowPt : List V) : VM F V := do
+  let rB := rowPt.take 6
+  let rW := rowPt.drop 6
+  let wLow0 ← prod (← (rW.take 3).mapM fun x => lin 1 [(x, 1)])
+  let w3 := rW.getD 3 0
+  let w4 := rW.getD 4 0
+  let notW3 ← lin 1 [(w3, 1)]
+  let notW4 ← lin 1 [(w4, 1)]
+  let eqW8 ← mul wLow0 (← mul w3 notW4)
+  let bHi0 ← prod (← (rB.drop 3).mapM fun x => lin 1 [(x, 1)])
+  let eqB3 ← eqTable (rB.take 3)
+  let domSum ← sum (((List.range 8).filter (dom.testBit ·)).map fun k => eqB3.getD k 0)
+  let termDom ← mul (← mul eqW8 bHi0) domSum
+  let eqW16 ← mul wLow0 (← mul notW3 w4)
+  let eqB63 ← prod rB
+  add termDom (← mul eqW16 eqB63)
+
+/-- `KeccakSpongeIoCo::verify` after the run's counter word: binds `[tag, log, dom]` and pinned
+`segIndex`, draws 8 digest-row + `log` instance coordinates, runs the digest-only GKR, receives
+the committed input-prefix evaluation `inMsgV`, checks `inV = (1 + w3)(1 + w4) inMsgV + pad`, and
+exports the Output and Input claims on the `10 + log` segment. -/
+def verifySpongeIo (S : SpongeIo) : VM F Unit := do
+  absorbSmall [S.variant.tag, S.log, S.domainByte]
+  absorbPinned (BitVec.ofNat 64 S.segIndex)
+  let rOut ← challenges 8
+  let rInst ← challenges S.log
+  let (outV, inPt, inV) ← gkrFrom S.variant S.log (.top256 rOut) rInst
+  let inMsgV ← recv1
+  let denom ← mul (← lin 1 [(inPt.getD 9 0, 1)]) (← lin 1 [(inPt.getD 10 0, 1)])
+  let pad ← padEvalIo S.domainByte (inPt.take rowVars)
+  assertEq inV (← add (← mul denom inMsgV) pad)
+  let zero_ ← const 0
+  let one ← const 1
+  for (pt, value) in [(rOut ++ [zero_, one] ++ rInst, outV), (inPt.take 9 ++ [zero_] ++ inPt.drop rowVars, inMsgV)] do
+    exportLifted S.bitVars S.seg pt value
+
+/-- Parameters of a `sponge_io` run (`KeccakSpongeIoCo::transparent_shape`):
+`bit_vars seg_index seg_vars seg_sel variant_tag domain_byte`. -/
+def parseSpongeIo : List Nat → Option SpongeIo
+  | [bitVars, segIndex, vars, sel, tag, domainByte] =>
+    let S : SpongeIo := { bitVars, segIndex, seg := { vars, sel }, variant := { tag }, domainByte }
+    if S.ok then some S else none
+  | _ => none
+
+def spongeIoFamily (ps : List Nat) : Option (VM F Unit) := (parseSpongeIo ps).map verifySpongeIo
 
 /-! ## `perm`: `KeccakInPlaceCo` -/
 
