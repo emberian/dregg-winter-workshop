@@ -5,7 +5,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { Node, actionJson } from "../wallet-ext/src/node.ts";
 import { exp2NegQ62, log2CeilQ62 } from "../src/quoting.ts";
-import { Q62, dealerGrid, quoteDealer, splineBasis } from "../src/lib/q3_protocols.ts";
+import { Q62, dealerGrid, densityQ62, quoteDealer, splineBasis } from "../src/lib/q3_protocols.ts";
 import { MarketClient, signingRequest } from "../src/lib/node.ts";
 import { invoiceNameKey, namedInvoice } from "../src/lib/named_invoice.ts";
 import { followedHeads, gaugeAt, venueSnapshot, recoveryStatement } from "../src/lib/venue.ts";
@@ -262,4 +262,17 @@ test("the gauge rejects rounded numbers, wrong cohorts, stale tips and incorrect
   await assert.rejects(api.gauge(address, { tip: { feed: 0, block: 12n } }));
   await assert.rejects(api.gauge(address, { position: { epoch: 2n, shares: 3n } }));
   await assert.rejects(api.gauge(address, { position: { epoch: 2n, shares: 0n } }));
+});
+
+test("Q62 dealer prices use all forecast and loan rows and admit 64 legs", () => {
+  assert.equal(densityQ62([Q62/2n,Q62/2n], [1n,1n]), 1n);
+  const grid = shape => dealerGrid({ ...terms, q: "8", shape });
+  const f = grid({ forecast: { cells: 1, width: "4", degree: 1 } });
+  assert.equal(f.states.length, 6);
+  assert.deepEqual(f.states[1], [3n * Q62 / 4n, Q62 / 4n]);
+  const loan = grid({ loan: { unit: "1", owed: ["6"] } });
+  assert.deepEqual(loan.states.map(r => r[0]), [8n,6n,3n,2n,1n,4n].map(x => x * Q62 / 8n));
+  const wide = { ...terms, legs: Array(64).fill("leg"), shape: { ranges: { cuts: Array.from({length:63}, (_,i) => String(i+1)) } } };
+  assert.equal(dealerGrid(wide).states[63][63], Q62);
+  assert.throws(() => dealerGrid({ ...wide, legs: Array(65).fill("leg") }));
 });

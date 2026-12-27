@@ -16,7 +16,7 @@ export function uint(value: string | bigint, max = U64_MAX): bigint {
 
 export function splineBasis(knots: readonly bigint[], degree: number, x: bigint) {
   const k = knots.length - degree - 1;
-  if (!Number.isInteger(degree) || degree < 0 || degree > 3 || k <= degree || k > 32 ||
+  if (!Number.isInteger(degree) || degree < 0 || degree > 3 || k <= degree || k > 64 ||
       knots[degree]! >= knots[k]! || knots.some((n, i) => i > 0 && n < knots[i - 1]!))
     throw new Error("Invalid spline knots or degree.");
   return evalBSplineBasisQ62(knots, degree, x);
@@ -34,9 +34,26 @@ function apportion(weights: readonly bigint[], denom: bigint, target: bigint) {
   });
 }
 
-export function dealerGrid(of: ClaimMarket["of"]) {
+// Match partition_key::bumps, including the clipped end cell. Round into
+// integer collateral before lifting the payout back into Q62.
+function forecast(cells: number, width: bigint, degree: number, x: bigint, q: bigint) {
+  const cell = Math.min(Number(x / width), cells - 1), r = x - BigInt(cell) * width;
+  let w = [1n], mass = 1n;
+  for (let n = 0; n < degree; ++n) {
+    const next = Array<bigint>(w.length + 1).fill(0n);
+    w.forEach((a, i) => {
+      next[i] = next[i]! + (BigInt(i + 1) * width - r) * a;
+      next[i + 1] = next[i + 1]! + (r + BigInt(n - i) * width) * a;
+    });
+    w = next;
+    mass *= BigInt(n + 1) * width;
+  }
+  return apportion(Array.from({ length: cells + degree }, (_, i) => w[i - cell] ?? 0n), mass, q);
+}
+
+export function dealerGrid(of: ClaimMarket["of"], stateCount?: number) {
   const k = of.legs.length, q = uint(of.q);
-  if (!q || k < 2 || k > 32) throw new Error("Unsupported dealer terms.");
+  if (!q || k < 2 || k > 64) throw new Error("Unsupported dealer terms.");
   const states: bigint[][] = [], samples: { x: bigint; basis: bigint[]; payout: bigint[] }[] = [];
   let spline: { degree: number; knots: bigint[] } | undefined;
   if ("curve" in of.shape) {
@@ -53,8 +70,34 @@ export function dealerGrid(of: ClaimMarket["of"]) {
       states.push(apportion(payout, q, Q62));
     }
   } else {
-    // Ranges pay one leg in full. Other non-knot shapes use the categorical envelope.
-    for (let i = 0; i < k; i++) states.push(of.legs.map((_, j) => i === j ? Q62 : 0n));
+    if ("forecast" in of.shape) {
+      const { cells, degree, width } = of.shape.forecast, h = uint(width);
+      if (!Number.isInteger(cells) || !Number.isInteger(degree) || !h || cells < 1 || degree < 0 || degree > 4 || cells + degree !== k)
+        throw new Error("Invalid forecast grid.");
+      const end = BigInt(cells) * h;
+      if (end < 511n) for (let x = 0n; x <= end; ++x)
+        states.push(apportion(forecast(cells, h, degree, x, q), q, Q62));
+    } else if ("loan" in of.shape) {
+      const unit = uint(of.shape.loan.unit), debts = of.shape.loan.owed.map(s => uint(uint(s) * unit));
+      if (!unit || debts.length + 1 !== k || debts.some((n,i) => i > 0 && n < debts[i-1]!)) throw new Error("Invalid loan.");
+      let x = 0n;
+      for (;;) {
+        const ceil = (a: bigint, b: bigint) => (a + b - 1n) / b;
+        const ends = debts.map(n => !n ? 0n : !x || n >= q * x ? q : ceil(n, x));
+        const payout = [...ends, q].map((n,i) => n - (ends[i - 1] ?? 0n));
+        states.push(apportion(payout, q, Q62));
+        const jumps = ends.flatMap((n,i) => n > 1n ? [ceil(debts[i]!, n - 1n)] : []);
+        if (!jumps.length) break;
+        if (states.length >= 511) { states.length = 0; break; }
+        x = jumps.reduce((a,b) => a < b ? a : b);
+      }
+    }
+    // Previously seeded dealers, and domains too large to enumerate,
+    // use the complete categorical envelope, never a partial grid.
+    if (!states.length || (stateCount === k + 1 && states.length !== k)) {
+      states.length = 0;
+      for (let i = 0; i < k; i++) states.push(of.legs.map((_, j) => i === j ? Q62 : 0n));
+    }
   }
   const failure = apportion(of.legs.map(() => 1n), BigInt(k), q);
   states.push(apportion(failure, q, Q62));
@@ -68,7 +111,7 @@ export function foundingSubsidy(b: bigint, count: number) {
 
 export function densityQ62(basis: readonly bigint[], prices: readonly bigint[]) {
   if (basis.length !== prices.length) throw new Error("No projected prices for this curve.");
-  return basis.reduce((sum, w, i) => sum + ((w * prices[i]!) >> 62n), 0n);
+  return basis.reduce((sum, w, i) => sum + w * prices[i]!, 0n) >> 62n;
 }
 
 export type Fill = { receive: bigint[]; deliver: bigint[] };
@@ -83,7 +126,7 @@ const dot = (row: readonly bigint[], inv: readonly bigint[]) =>
 /** Validate the snapshot and compute its potential once per refresh, outside pointer events. */
 export function prepareDealer(d: ScoringDealer, states: readonly (readonly bigint[])[]) {
   const b = uint(d.b, Q62), inv = d.inventory.map(v => uint(v)), cash = uint(d.cash);
-  if (!b || !inv.length || inv.length > 32 || d.stateCount !== states.length ||
+  if (!b || inv.length < 2 || inv.length > 64 || d.stateCount !== states.length ||
       states.some(row => row.length !== inv.length || row.reduce((s, x) => s + uint(x, Q62), 0n) !== Q62))
     throw new Error("This dealer has a different payoff matrix.");
   if (foundingSubsidy(b, states.length) !== uint(d.subsidy)) throw new Error("The dealer subsidy does not match these terms.");

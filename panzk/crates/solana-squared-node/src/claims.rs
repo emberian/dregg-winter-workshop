@@ -39,8 +39,8 @@ use panzk_zkvm::solana_squared::polytope_margin::settlement::{Cover, Destination
 use panzk_zkvm::solana_squared::portfolio::{self, BandsCoverProof, CoverProof, Part};
 use panzk_zkvm::solana_squared::scoring_dealer::{
     DealerKey, DealerMove, NurbsSpec, ScoringDealerLeg, ScoringDealerState, dealer_commitment, quote_bearer_fill,
-    even_failure_state_q62, identity_states_q62, nurbs_states_q62, prices_of, project_and_certify_hull_prices,
-    read_dealer_state, subsidy_of, write_dealer_state, Q62_ONE,
+    even_failure_state_q62, identity_states_q62, nurbs_states_q62, prices_of, state_inventory, project_and_certify_hull_prices,
+    read_dealer_state, subsidy_of, write_dealer_state, Q62_ONE, MAX_DEALER_LEGS, MAX_DEALER_STATES,
 };
 use panzk_zkvm::solana_squared::shielded_amm::{Hash, NoteRecord, Opening, Spend};
 use panzk_zkvm::solana_squared::shielded_note::pay_binding;
@@ -310,7 +310,10 @@ pub fn basis_dealer_states(basis: &Basis) -> Result<(Vec<Vec<u64>>, Option<Nurbs
             let lo = spec.knots[d];
             let hi = spec.knots[spec.legs()];
             let step_i64 = i64::try_from(*step).map_err(|_| "step out of i64")?;
-            let count = ((hi - lo) / step_i64).min(256);
+            let count = (hi - lo) / step_i64;
+            if count >= 256 {
+                return Err("more than 256 distinct spline outcomes".into());
+            }
             let sample_states: Vec<i64> = (0..=count)
                 .map(|i| (i128::from(lo) + i128::from(i) * i128::from(step_i64)) as i64)
                 .collect();
@@ -321,13 +324,44 @@ pub fn basis_dealer_states(basis: &Basis) -> Result<(Vec<Vec<u64>>, Option<Nurbs
         // Use the categorical envelope for these and other non-knot bases.
         _ => {
             let k = basis.legs();
-            if !(2..=32).contains(&k) {
+            if !(2..=MAX_DEALER_LEGS).contains(&k) {
                 return Err("unsupported dealer leg count".into());
             }
             let mut states = identity_states_q62(k);
             states.push(even_failure_state_q62(k));
             Ok((states, None, vec![]))
         }
+    }
+}
+
+/// All distinct integer price intervals of a waterfall, or every integer
+/// sample of a clipped forecast. A large domain keeps the categorical
+/// envelope: using a truncated prefix would omit possible payouts.
+fn finite_prices(basis: &Basis, q: u64) -> Option<Vec<u64>> {
+    let cap = MAX_DEALER_STATES - 1; // leave a row for failure
+    match basis {
+        Basis::Spline { cells, width, .. } => {
+            let end = u64::from(*cells).checked_mul(*width)?;
+            (end < cap as u64).then(|| (0..=end).collect())
+        }
+        Basis::Waterfall { unit, owed } => {
+            if q == 0 || !basis.sound(q) { return None; }
+            let mut prices = vec![0];
+            loop {
+                let x = *prices.last()?;
+                // ceil(debt / x) first drops below n at ceil(debt / (n-1)).
+                let next = owed.iter().filter_map(|d| {
+                    let debt = d * unit;
+                    if debt == 0 { return None; }
+                    let n = if x == 0 { q } else { debt.div_ceil(x).min(q) };
+                    (n > 1).then(|| debt.div_ceil(n - 1))
+                }).min();
+                let Some(next) = next else { return Some(prices) };
+                if prices.len() >= cap { return None; }
+                prices.push(next);
+            }
+        }
+        _ => None,
     }
 }
 
@@ -355,11 +389,39 @@ pub(crate) fn key_dealer_states(key: &MarketKey) -> Result<(Vec<Vec<u64>>, Optio
     };
     if let Some(rows) = key.basis.outcomes(key.q) {
         states = rows.into_iter().map(lift).collect();
+    } else if let Some(prices) = finite_prices(&key.basis, key.q) {
+        states = prices.into_iter().map(Outcome::Valid).chain([Outcome::Failure])
+            .map(|o| key.pays(&o).map(lift).ok_or("missing dealer payout")).collect::<Result<Vec<_>, _>>()?;
     } else {
         let failure = key.pays(&Outcome::Failure).ok_or("missing failure payout")?;
         *states.last_mut().ok_or("empty dealer matrix")? = lift(failure);
     }
     Ok((states, spec, samples))
+}
+
+/// Marginals of the very matrix used for the quote. Project state
+/// probabilities back onto legs with cumulative rounding. The numerator
+/// of every leg is retained even when the Q62 quotient is inexact.
+fn matrix_prices(s: &ScoringDealerState) -> Option<(Vec<u64>, Vec<u128>, bool)> {
+    let values = s.states.iter().map(|r| state_inventory(r, &s.inventory).ok()).collect::<Option<Vec<_>>>()?;
+    let weights = prices_of(s.b, Q62_ONE, &values).ok()?;
+    let mut numerators = vec![0u128; s.inventory.len()];
+    for (row, weight) in s.states.iter().zip(weights) {
+        for (n, x) in numerators.iter_mut().zip(row) {
+            *n = n.checked_add(u128::from(*x) * u128::from(weight))?;
+        }
+    }
+    let (mut sum, mut last) = (0u128, 0u64);
+    let mut prices = Vec::with_capacity(numerators.len());
+    let mut exact = true;
+    for &n in &numerators {
+        sum = sum.checked_add(n)?;
+        let end = u64::try_from(sum >> 62).ok()?;
+        prices.push(end - last);
+        last = end;
+        exact &= n % u128::from(Q62_ONE) == 0;
+    }
+    (sum == 1u128 << 124).then_some((prices, numerators, exact))
 }
 
 /// Keyless Q62 hull-projected `ScoringDealer` vault bound to a claims market (zero operator signing key).
@@ -401,11 +463,7 @@ impl ScoringDealerVault {
                         let price_q62 = cert
                             .as_ref()
                             .map(|c| {
-                                basis
-                                    .iter()
-                                    .zip(&c.prices_q62)
-                                    .map(|(&bi, &pi)| ((u128::from(bi) * u128::from(pi)) >> 62) as u64)
-                                    .sum::<u64>()
+                                state_inventory(&basis, &c.prices_q62).unwrap_or(0)
                             })
                             .unwrap_or(0);
                         json!({
@@ -429,10 +487,11 @@ impl ScoringDealerVault {
                     None => (vec![], vec![], vec![], None, vec![], false, false, density),
                 }
             } else {
-                let p = prices_of(self.state.b, Q62_ONE, &self.state.inventory).unwrap_or_default();
-                let ps: Vec<String> = p.iter().map(|v| v.to_string()).collect();
-                let exact = !p.is_empty() && p.iter().map(|&v| u128::from(v)).sum::<u128>() == u128::from(Q62_ONE);
-                (ps.clone(), ps, vec![], None, vec![], exact, exact, vec![])
+                let raw = prices_of(self.state.b, Q62_ONE, &self.state.inventory).unwrap_or_default();
+                let (p, numerators, exact) = matrix_prices(&self.state).unwrap_or_default();
+                let show = |v: Vec<u64>| v.iter().map(u64::to_string).collect::<Vec<_>>();
+                let mass = (!p.is_empty()).then(|| Q62_ONE.to_string());
+                (show(p), show(raw), vec![], mass, numerators.iter().map(u128::to_string).collect(), exact, exact, vec![])
             };
         json!({
             "address": hex::encode(address_of(&self.address)),
@@ -2238,3 +2297,26 @@ pub fn notes<'a>(m: &Markets, at: &Root, records: impl Iterator<Item = &'a Shiel
 #[cfg(all(test, feature = "litesvm-backend"))]
 #[path = "claims_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod dealer_grid_tests {
+    use super::*;
+
+    #[test]
+    fn forecast_and_loan_grids_cover_every_payout() {
+        let loan = Basis::Waterfall { unit: 1, owed: vec![6] };
+        let forecast = Basis::Spline { cells: 1, width: 4, degree: 1 };
+        let points = finite_prices(&loan, 8).unwrap();
+        assert_eq!(points, [0, 1, 2, 3, 6]);
+        assert_eq!(finite_prices(&forecast, 8).unwrap(), [0,1,2,3,4]);
+        for basis in [loan, forecast, Basis::Waterfall { unit: 17, owed: vec![0,2,13,13,57] }] {
+            let prices = finite_prices(&basis,8).unwrap();
+            for x in (0..=1000).chain([u64::MAX]) {
+                let i = prices.partition_point(|&p| p <= x) - 1;
+                assert_eq!(basis.pays(8, prices[i]), basis.pays(8, x));
+            }
+        }
+        assert!(finite_prices(&Basis::Spline { cells: 1, width: 511, degree: 1 }, 8).is_none());
+        assert!(finite_prices(&Basis::Waterfall { unit: 1, owed: vec![1_000_000_000_000] }, 100_000_000).is_none());
+    }
+}

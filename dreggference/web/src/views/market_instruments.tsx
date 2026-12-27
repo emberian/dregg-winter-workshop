@@ -203,7 +203,7 @@ export function Dealer(p: { desk: Desk; market: ClaimMarket }) {
   const [leg, select] = createSignal(0), [buy, setBuy] = createSignal(false);
   const [qty, setQty] = createSignal(""), [depth, setDepth] = createSignal("");
   const m = () => p.market, d = () => m().dealer;
-  const grid = createMemo(() => dealerGrid(m().of));
+  const grid = createMemo(() => dealerGrid(m().of, d()?.stateCount));
   const calc = createMemo(() => d() ? attempt(() => prepareDealer(d()!, grid().states)) : undefined);
   const seed = createMemo(() => attempt(() => {
     if (m().outcome || m().dealer !== null) throw new Error("Funding is unavailable.");

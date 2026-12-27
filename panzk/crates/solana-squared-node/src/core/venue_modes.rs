@@ -97,13 +97,13 @@ impl ProofMode {
         }
     }
 
-    // The dealer circuit is of three legs, with the three pure payouts among the market's.
-    // Of any other market the members check the fill natively. A Mosaic-keyed 3-leg dealer
-    // on a `venues`-room proof vault discharges in L1 proof.
+    // The variable-width book checks a legacy dealer locally. The Mosaic
+    // key is specific to the old three-pure-payout statement.
     pub(crate) fn dealer(env: &Env, ledger: &Ledger, dealer: &ScoringDealerVault) -> Self {
         if !panzk_zkvm::solana_squared::venue_circuit::dealer_supported(&dealer.state) {
             CommitteeChecked
-        } else if is_mosaic_account(env, ledger, &dealer.address, mosaic::Venue::ScoringDealer) {
+        } else if is_mosaic_account(env, ledger, &dealer.address, mosaic::Venue::ScoringDealer)
+            && panzk_zkvm::solana_squared::venue_circuit::mosaic_dealer_supported(&dealer.state) {
             L1Proof
         } else {
             CircuitChecked
