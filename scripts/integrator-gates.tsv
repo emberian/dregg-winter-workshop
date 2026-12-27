@@ -1301,3 +1301,5 @@ rvcfg-ports	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::rv_c
 flow-zero-leak	panzk-zkvm	test:flow_zero_leak	-	-	light	-	--nocapture
 flow-zero-leak-node	solana-squared-node	lib	-	book::tests::zero_leak_clamped_dark_clearing_whales_and_owner_self_settle_end_to_end core::sequencer::tests::zero_leak_voter_isolation_roster_rotation_and_wal_conflict_guard	light	-	--nocapture
 certcall-quorum	panzk-zkvm	test:pqtlsn_quorum	-	-	light	-	--nocapture --test-threads=1
+ssq-kv	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::	light	-	-
+ssq-kv-guard	panzk-zkvm	lib	-	solana_squared::step::span::recursive::mosaic::kv::tests::kv_guest_refused_by_ordinary_emitters	heavy	SSQ_PROGRAM_EMITTER=/tank/lanes/dww-integ-loop/src/panzk/lean/.lake/build/bin/panzk-verifier-emit SSQ_RV_CFG_KEY=/tank/lanes/dww-integ-loop/src/rvlift/lean/.lake/build/bin/rv-cfg-key	--ignored --exact --nocapture
