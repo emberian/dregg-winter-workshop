@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.MeterRun
 import SolanaLift.Vault.CleanDispatch
-import SolanaLift.Vault.Carried
 import SolanaLift.Vault.InputOf
 
 /-! # Pricing the call tree and the account walk

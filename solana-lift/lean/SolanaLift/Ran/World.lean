@@ -2,7 +2,7 @@
 import SolanaLift.Ran.Others
 import SolanaLift.Ran.Defs
 import SolanaLift.Vault.InputOf
-import SolanaLift.Vault.ProgramWorld
+import SolanaLift.Vault.World
 
 /-!
 # All accounts of a chain, as the vault's proofs have them

@@ -44,9 +44,6 @@ theorem onVault_there : ∀ x ∈ onVault, ∃ s, (x.1, s) ∈ handlers := by
 /-- One instruction has its vault in one place. -/
 theorem one_vault : ∀ x ∈ onVault, ∀ y ∈ onVault, x.1 = y.1 → x.2 = y.2 := by decide
 
-/-- The runtime tells no other slot than this one. -/
-def Tells (S : Runtime) (now : Nat) : Prop := ∀ t, Clock S t → t = now
-
 /-- What is so of every port that this program's instructions lead to: its entries are of something, and what was shown of an account that holds for others is of accounts that came home. -/
 abbrev Mine (P : Port) : Prop := Some_ P ∧ Crossing.Shown P
 

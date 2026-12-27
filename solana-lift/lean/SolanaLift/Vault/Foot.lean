@@ -22,6 +22,9 @@ def vaultTag_ : UInt64 := Kit.word "SSQVAULT"
 /-- The instruction that runs is one of those on an account of claims. -/
 def ByClaims (g : GuestMem) : Prop := ∃ x ∈ Shown.handled, wd g tagAt = some (.ofNat x.1)
 
+/-- The runtime tells no other slot than this one. -/
+def Tells (S : Runtime) (now : Nat) : Prop := ∀ t, Clock S t → t = now
+
 section
 variable (S : Runtime) (Q : Asked) (T : Acc → Prop) (I V k : Dg)
 

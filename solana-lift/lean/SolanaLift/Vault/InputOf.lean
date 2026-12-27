@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Given
-import SolanaLift.Vault.ProgramWorld
+import SolanaLift.Vault.World
 
 /-!
 # The input that a transaction gives the program
 
 Who sends a transaction names accounts and gives data; the runtime lays out what it has of those accounts (`inputOf`). `input_laid`: the walk goes through it (`Given.starts`), and each account is there as it was
-(`AsWas`): its key, the two flags that the transaction gives it, its owner, lamports, length and data, and zeros where it may grow. An account named twice is laid out once.
+(`AsWas`): its key, the two flags that the transaction gives it, its owner, lamports, length and data, and zeros where it may grow. An account named twice is laid out once. Two walks over one input leave one memory (`walks_same`).
 -/
 
 namespace SolanaLift.Vault
@@ -319,5 +319,48 @@ theorem input_laid (N : Allowed W ns) (d : data.length < 2 ^ 20) : Flat (inputOf
   · have := p1; rw [bytes_dg] at this; exact dgB_inj this
 end
 
-#assert_std_axioms input_shows input_laid
+/-! ## The walk leaves one memory -/
+
+section
+variable {S : Runtime} {g0 g m m' : GuestMem} {c c' D D' l l' : Nat} {A A' L L' : Nat → Nat}
+
+/-- What two walks over one input leave is the same. -/
+theorem walks_same (h : Walks S g0 m) (h' : Walks S g0 m') : Keeps [] m m' := by
+  obtain ⟨n, u, t, e, v, k, w⟩ := h
+  obtain ⟨n', u', t', e', v', k', w'⟩ := h'
+  obtain rfl := Stm.eval_one e e'
+  cases v.symm.trans v'
+  refine ⟨k'.flat, k'.rd.trans k.rd.symm, k'.wr.trans k.wr.symm, fun a _ => ?_⟩
+  by_cases i : In [(tagAt, 8)] a.toNat
+  · obtain ⟨x, hx, i1, i2⟩ := i
+    cases List.mem_singleton.1 hx
+    have t0 : tagAt = 12884903064 := rfl
+    simp only at i1 i2
+    have b : ∀ {q : GuestMem}, Flat q → (at_ tagAt).val q = some t → (memOf q).byte a = (t >>> .ofNat (8 * (a.toNat - tagAt))).toUInt8 := fun {q} F hq => by
+      rw [at_val] at hq
+      have := word_byte (memOf q).byte (.ofNat tagAt) (k := a.toNat - tagAt) (by omega)
+      rw [show wordOf (memOf q).byte (.ofNat tagAt) .b8 = t from (load_some F hq).2.symm, ofNat_add, show tagAt + (a.toNat - tagAt) = a.toNat by omega, UInt64.ofNat_toNat] at this
+      exact this.symm
+    rw [b k'.flat w', b k.flat w]
+  · rw [k'.byte a i, k.byte a i]
+
+theorem Keeps.all (K : Keeps [] m m') (F : Flat m) (w : MemWidth) (p : UInt64) : m'.load w p = m.load w p := K.load F fun _ h => by cases h
+
+/-- And it is of the same accounts and data. -/
+theorem began_same (K : Keeps [] m m') (B : Began g0 m c A L D l) (B' : Began g0 m' c' A' L' D' l') : c' = c ∧ D' = D ∧ l' = l ∧ ∀ i, i < c → A' i = A i := by
+  have same : ∀ p, wd m' p = wd m p := fun p => K.all B.flat _ _
+  have few := B.walked.few; have few' := B'.walked.few
+  have hi := B.walked.high; have hi' := B'.walked.high
+  have one : ∀ {p a b : Nat}, a < 2 ^ 64 → b < 2 ^ 64 → wd m p = some (.ofNat a) → wd m' p = some (.ofNat b) → b = a := fun ha hb h h' => by
+    have := congrArg UInt64.toNat (Option.some.inj (h'.symm.trans ((same _).trans h)))
+    rwa [lit_toNat hb, lit_toNat ha] at this
+  obtain rfl := one (by omega) (by omega) B.walked.count B'.walked.count
+  obtain rfl := one (by omega) (by omega) B.walked.data B'.walked.data
+  obtain rfl := one (by omega) (by omega) B.walked.long B'.walked.long
+  refine ⟨rfl, rfl, rfl, fun i hi => ?_⟩
+  have := B.small hi; have := B'.small hi
+  exact one (by omega) (by omega) (B.walked.walk.table i hi) (B'.walked.walk.table i hi)
+end
+
+#assert_std_axioms input_shows input_laid walks_same began_same
 end SolanaLift.Vault

@@ -2,6 +2,7 @@
 import SolanaLift.Vault.RecordsKept
 import SolanaLift.Vault.Stages
 import SolanaLift.Vault.ToldKept
+import SolanaLift.Vault.World
 import Dsig.Tooth
 
 /-!
@@ -340,12 +341,6 @@ theorem dg_same {m m' : GuestMem} (F : Flat m) (F' : Flat m') {a a' : Nat} (h : 
     rw [ofNat_add, ofNat_add, wAt_load F h1, wAt_load F' h2]
 
 namespace Settle
-/-- **The header, whose data begin at `D`, is of a batch with the exits `es`**: its total is theirs, and its root that of the tree over them, for the vault at `a` and the number of its next batch. -/
-structure HeaderOf (K : List UInt8 → Nat → UInt64) (g : GuestMem) (a D : Nat) (es : List Exit) : Prop where
-  few : es.length ≤ 256
-  total : ∃ x, wd g (D + hTotal) = some x ∧ x.toNat = amt (Life.flows es)
-  root : dgOf g (.ofNat (D + hExits)) = treeRoot (nodeH K) 8 (leaves K (dgOf g (.ofNat (a + aKey))) (wAt g (.ofNat (a + (aData + vSeq)))) es)
-
 /-- **What a settlement pays**, `tot` lamports under the root `rt`, is the exits `es`, for the vault at `a` and the number of its next batch. -/
 structure PaysThese (K : List UInt8 → Nat → UInt64) (g : GuestMem) (a : Nat) (tot : UInt64) (rt : Nat → UInt64) (es : List Exit) : Prop where
   few : es.length ≤ 256
@@ -1090,11 +1085,6 @@ theorem runs_8e : legsIn ((((((shapes 6).drop 1).drop 40).drop 40).drop 40).take
 theorem runs_8f : legsIn ((((((shapes 6).drop 1).drop 40).drop 40).drop 40).drop 40) K8 8 settleJ allLegs says8 = true := by decide +kernel
 theorem runs_8 : legsIn (shapes K8.length) K8 8 settleJ allLegs says8 = true :=
   legsIn_cut 1 runs_8a (legsIn_cut 40 runs_8b (legsIn_cut 20 runs_8c1 (legsIn_cut 20 runs_8c2 (legsIn_cut 40 runs_8d (legsIn_cut 40 runs_8e runs_8f)))))
-
-/-- **What a vault that names no step ledger has for the exits of a batch**: the word of who certified it, that the header is of some exits. No check comes with such a settlement, so its accounts are
-seven. L1 compares nothing else with the root and the total that the header has. -/
-def HeaderSays (K : List UInt8 → Nat → UInt64) (g : GuestMem) (c : Nat) (A : Nat → Nat) (D : Nat) : Prop :=
-  c = 7 → (∀ j, j < 4 → dw g (A 1) (vExecution + 8 * j) = some 0) → ∃ es, HeaderOf K g (A 1) D es
 
 theorem or_none {a b c d : UInt64} (h : (a ||| b) ||| (c ||| d) = 0) : a = 0 ∧ b = 0 ∧ c = 0 ∧ d = 0 := by
   have h := congrArg UInt64.toNat h

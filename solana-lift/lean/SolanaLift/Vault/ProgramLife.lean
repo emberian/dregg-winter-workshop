@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.RecordsKept
 import SolanaLift.Vault.Lands
+import SolanaLift.Vault.World
 
 /-!
 # The program's other instructions, and which vault a run is of
@@ -338,12 +339,6 @@ theorem back_foot (T : Tidy' S) (Y : SystemDoes S) (B : Began g0 g c A L D l) (W
 
 /-- The account in place `r` was asked to be a vault of this program, of a vault's length. -/
 def asked_ (r : Nat) (o : Trail) : Bool := named r vaultTag_ o && ([⟨.eq, .old .b8 r aLen, .lit (.ofNat vaultLen), true⟩] : List Fact) ∈ o.at_.sym.facts
-
-/-- An account that is a vault of the program with the address `I`. -/
-structure IsVault (x : Acc) (I : Dg) : Prop where
-  own : x.own I
-  tag : x.w 0 = some vaultTag_
-  len : x.len = vaultLen
 
 theorem asked_ok (W : Whole g D l) (B : Began g0 g c A L D l) {o : Trail} (H : Holds ε U o.at_.sym g') (e0 : ε.g0 = g) (eb : ε.base = baseOf A D l) {j : Nat} (p : Place ε U g A D l c j) (h : asked_ (j + 1) o = true) :
     IsVault ⟨g, A j⟩ (progOf g D l) := by

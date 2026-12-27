@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import SolanaLift.Whole.Proof
-import SolanaLift.Vault.Clean
+import SolanaLift.Whole.Deployment
 import SolanaLift.Whole.Wallets
 import SolanaLift.Whole.Leaving
 import PanZk.Zkvm.Samasika.CertifiedRule
@@ -38,72 +37,6 @@ open PanZk.Zkvm.Samasika.Finality (Net Votes Statement SignsAhead certified_bloc
 open Dsig.Piop
 
 set_option autoImplicit false
-
-/-! ## A deployment, and what became of it -/
-
-/-- **The producers of blocks above a certified one**, with the facts that `CertifiedRun.theorem2_ssq_shown` counts by: that their blocks are chained and drawn as the rule says (`drawn`), that no two blocks
-hashed among them have one digest (`records`), and what the lottery gives with a probability that `MarginNumbers` counts, a pivot in every 22,118 slots and in each window fewer slots off the rules than isolated ones on
-them (`pivots`, `floor`). -/
-structure Producers where
-  name : List Block → Dg
-  seed : Dg
-  stakes : Dg
-  wins : PanZk.Zkvm.Samasika.Wins
-  upto : Nat
-  forks : Nat → List Block → List Block → PanZk.Zkvm.Samasika.ForkCert
-  Q : Asked
-  run : PanZk.Zkvm.Samasika.Finality.CertifiedRun Block.slot wins PanZk.Zkvm.Samasika.designDelay upto (PanZk.Zkvm.Samasika.betterShown ssqParams turbo name seed stakes forks)
-  drawn : PanZk.Zkvm.Samasika.Drawn ssqParams name run.cert run.after
-  records : PanZk.Zkvm.Samasika.Records ssqParams turbo Q name seed stakes run.cert forks run.after
-  start : Nat
-  late : PanZk.Zkvm.Samasika.label Block.slot run.cert ≤ start
-  soon : start ≤ PanZk.Zkvm.Samasika.label Block.slot run.cert + 49152
-  pivots : PanZk.Zkvm.Samasika.Pivots (wins.after (PanZk.Zkvm.Samasika.label Block.slot run.cert) run.from_) PanZk.Zkvm.Samasika.designDelay 22118 start upto
-  floor : PanZk.Zkvm.Samasika.ForkFloor ssqParams (wins.after (PanZk.Zkvm.Samasika.label Block.slot run.cert) run.from_) PanZk.Zkvm.Samasika.designDelay 22118 start upto
-
-/-- **A deployment of SolanaSquared, and all that happened since.** Data: what is asked of it is `Supposed`. Only the producers come with
-their facts, for the statement about them is of a run that has them. -/
-structure Setup (E ι M : Type) [LawfulIntegralDomain E] where
-  /-- The program: its file, its address, and the runtime on the day it was deployed. -/
-  file : Assembled
-  program : Dg
-  day : Runtime
-  /-- The addresses of the vaults that there are, and the one that this is about. -/
-  vaults : Dg → Prop
-  vault : Dg
-  /-- Every run of the program so far, the last first; the present slot; and all accounts of Solana. -/
-  runs : List Past_
-  now : Nat
-  world : World
-  /-- The runtime that there is at each slot from now on, the machine that asks it, and what a byte's place on the chain costs then. -/
-  later : Nat → Runtime
-  machine : Nat → SyscallHandler
-  rate : UInt64
-  years : UInt64
-  /-- Keccak, as the runtime has it, and the blocks that the ledger's own hash was asked of: in the runs so far, for the settled state, and for what holders may still show of it. -/
-  keccak : List UInt8 → Nat → UInt64
-  asked : Asked
-  /-- The ledger: the name it goes by in what is signed, and the entries of its queue. -/
-  instance_ : Dg
-  queue : List Deposit
-  /-- What L1 reads for a claim of a batch: of keys, and of the messages `M` that it carries out itself. -/
-  reads : Native M
-  /-- How the ledger names Solana's accounts, and what it keeps of one. -/
-  name : Svm.Pubkey → PanZk.Zkvm.SolanaSquared.Key
-  reading : Reading
-  /-- What the vault reads of the key of an account that leaves a frozen vault. It carries out no message there. -/
-  native : Native Unit
-  /-- The permutation of the closed step book's own hash. -/
-  perm : Permutation
-  /-- What L1 checks a last proof by, and the proofs that it took for this vault. -/
-  room : Room E
-  checks : List (Check E (Evident M))
-  /-- The stakers: their tables and signatures, who of them is off the rules, their votes; the state after each block; and the producers. -/
-  net : Net ι Block
-  off : ι → Bool
-  votes : Statement Block → Votes ι (List Block)
-  stateOf : List Block → Dg
-  producers : Dg → Producers
 
 section
 variable {E ι M : Type} [LawfulIntegralDomain E] [DecidableEq E] (s : Setup E ι M)
@@ -157,9 +90,6 @@ def Setup.Does (t : Nat) (ns : List Passed) (data : List UInt8) (after : World �
 /-- `to` has `n` lamports more among the accounts `W` than now, but for `cost`. -/
 def Setup.Gets (to : Dg) (n cost : Nat) (W : World) : Prop := ∃ a b, (s.world to).hw aLamports = some a ∧ (W to).hw aLamports = some b ∧ a.toNat + n ≤ b.toNat + cost
 
-/-- No vault has this address and no record of one's. -/
-abbrev Setup.Apart (k : Dg) : Prop := Nowhere s.day s.asked s.program s.vaults k
-
 /-- The record `R` names who paid for it, at the place `o` of its data. -/
 def Setup.PaidBy (R : Dg) (o : Nat) (who : Dg) : Prop := ∃ y : Nat → UInt64, (∀ j, j < 4 → (s.world R).w (o + 8 * j) = some (y j)) ∧ dg4 y = who
 
@@ -193,12 +123,6 @@ def Setup.Used (c : Check E (Evident M)) : Prop :=
 /-- **One of four things happened**, in what was hashed, in the proofs that were taken and among the addresses of these vaults. -/
 def Broke : Prop :=
   Broken turbo s.asked ∨ Met s.day s.keccak s.asked s.program s.runs ∨ (∃ c ∈ s.checks, s.Used c ∧ (c.Unlucky s.room ∨ c.Baseless turbo s.asked s.perm s.room)) ∨ s.OneAddress
-
-/-- A life of the seven-instruction program, on the runs and accounts
-of this same deployment. Its emitter is `SolanaLiftVaultNode`. -/
-structure Setup.CleanLife : Prop where
-  emitted : Clean.build = .ok s.file
-  life : Life s.day s.keccak s.asked s.program s.vaults s.file s.runs s.now s.world
 
 /-- Evidence accompanying each ledger movement. The receipt specialization
 in `Whole/Receipts` derives the `Shown` instance from a verifier trace and

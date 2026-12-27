@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Whole.Payment
+import SolanaLift.Whole.Deployment
 import SolanaLift.Refine.Run
 import SolanaLift.Ran.Run
 
@@ -110,24 +111,6 @@ theorem forward {c : Course} {prog : VerifiedProgram} {h : SyscallHandler} {n : 
   exact ⟨s, e, done, (rel.reg 0 (by decide)).symm.trans run.2, rel⟩
 
 end
-
-/-- An actual execution of this particular element of the vault history. -/
-def Machine (day : Runtime) (K : List UInt8 → Nat → UInt64) (Q : Asked) (I : Dg) (Vs : Dg → Prop)
-    (out : Assembled) (r : Past_) (h : SyscallHandler) (j v : VmState) : Prop :=
-  Host day r.runtime K I h r.slot ∧ Entry j ∧ j.mem = r.input ∧ (∃ k, Accepts out.prog h k j v) ∧
-    ∀ {m : GuestMem} {c D l : Nat} {A L : Nat → Nat}, Walks r.runtime r.input m →
-      Began r.input m c A L D l → Turn day r.runtime K I Vs Q r.before r.after m v.mem c A D l
-
-theorem machine_of_member {day K Q I Vs out rs now W r} (life : Life day K Q I Vs out rs now W)
-    (mem : r ∈ rs) : ∃ h j v, Machine day K Q I Vs out r h j v := by
-  induction life with
-  | deployed => cases mem
-  | other _ _ _ _ _ _ ih => exact ih mem
-  | ran _ _ host en _ ran turn _ ih =>
-    rcases List.mem_cons.mp mem with eq | later
-    · subst r
-      exact ⟨_, _, _, host, en, rfl, ⟨_, ran⟩, turn⟩
-    · exact ih later
 
 /-- Equality of the input region suffices for all header reads, even
 when the programs have different read-only data or stack images. -/

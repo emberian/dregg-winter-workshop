@@ -15,6 +15,8 @@ helper, including eleven trips. The schedule below is explicit since an
 external token program controls how many units its invocation consumes.
 -/
 
+assert_not_exists SolanaLift.Vault.StandsWith SolanaLift.Vault.asksFirst SolanaLift.Vault.Right SolanaLift.Vault.Settle.Telling SolanaLift.Vault.OurVault
+
 namespace SolanaLift.Vault.Clean.Budget
 open Trjitt Trjitt.Sbpf SolanaLift.Asm Kit Vault.Meter
 open PanZk.Zkvm.SolanaSquared.Book

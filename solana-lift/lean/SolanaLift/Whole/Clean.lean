@@ -3,7 +3,7 @@ import Dsig.Tooth
 import SolanaLift.Ran.Lives
 import SolanaLift.Ran.CleanFrames
 import SolanaLift.Ran.CleanReturn
-import SolanaLift.Whole.Solana
+import SolanaLift.Whole.Deployment
 import SolanaLift.Vault.CleanHistory
 
 /-!
@@ -13,6 +13,10 @@ The image is the one written by `SolanaLiftVaultNode`. The runtime supplies
 the account tables and the results of the invocations. The vault supplies
 the handler transitions and settlement checks.
 -/
+
+-- What is proved of the full image's handlers takes long to check, and nothing here rests on it: not `ProgramWorld`, `ProgramLife`, `RecordsKept`, `ToldKept` or `Accepted`,
+-- through one of which every sweep over those handlers comes.
+assert_not_exists SolanaLift.Vault.StandsWith SolanaLift.Vault.asksFirst SolanaLift.Vault.Right SolanaLift.Vault.Settle.Telling SolanaLift.Vault.OurVault
 
 namespace SolanaLift.Ran
 open SolanaLift.Asm SolanaLift.Vault SolanaLift.Layout

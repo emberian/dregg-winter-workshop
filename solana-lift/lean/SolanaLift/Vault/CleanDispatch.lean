@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Vault.Clean
-import SolanaLift.Vault.ProgramWorld
+import SolanaLift.Vault.World
 
 /-! # Which handler ran in the seven-instruction custody image
 

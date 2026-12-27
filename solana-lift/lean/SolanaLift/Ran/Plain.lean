@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Ran.Defs
-import SolanaLift.Vault.Table
+import SolanaLift.Vault.Foot
 
 /-!
 # The functions of the runtime that are not invocations

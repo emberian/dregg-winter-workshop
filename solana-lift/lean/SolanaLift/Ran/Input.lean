@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import SolanaLift.Ran.Defs
-import SolanaLift.Vault.Carried
+import SolanaLift.Vault.InputOf
 
 /-!
 # The input that the specification lays out

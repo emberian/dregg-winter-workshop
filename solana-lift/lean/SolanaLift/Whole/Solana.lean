@@ -81,23 +81,8 @@ theorem InstalledHistory.resident (h : InstalledHistory out Q I Vs xs clock B) :
 #assert_std_axioms InstalledHistory.history InstalledHistory.resident tooth_missing_program
 end
 
-/-- **A deployment of SolanaSquared, and what happened since**, in the words of the specification of Solana's runtime. -/
-structure Deployment (E ι M : Type) [LawfulIntegralDomain E] where
-  /-- All that is not about Solana, and Solana from now on. Its address, runs and accounts are not read. -/
-  base : Setup E ι M
-  address : Svm.Pubkey
-  /-- The runs of the program so far, the last first, and the account that there is at each address. -/
-  history : List Ran.Event
-  bank : Svm.Pubkey → Svm.Account
-
 section
-variable {E ι M : Type} [LawfulIntegralDomain E]
-
-/-- The same, as the program's proofs have it: Solana's own runtime as a function of what a program shows it, its Keccak-256, and each run and each account in their words. -/
-noncomputable def Deployment.setup (d : Deployment E ι M) : Setup E ι M :=
-  { d.base with program := Ran.dgK d.address, day := Ran.anyDay, keccak := Ran.keccak, runs := d.history.map Ran.Event.past, world := Ran.worldOf d.bank }
-
-variable [DecidableEq E] {d : Deployment E ι M}
+variable {E ι M : Type} [LawfulIntegralDomain E] [DecidableEq E] {d : Deployment E ι M}
 
 /-- **All that is taken for granted.** `happened` is a history of transactions, each run by the specification of Solana's runtime, in which the program's account holds the emitted file; what else is asked of it is in `Ran.Fair` and
 `Ran.History`, a field for each thing. The rest are the fields of `Grants`. -/

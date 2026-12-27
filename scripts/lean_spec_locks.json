@@ -493,7 +493,7 @@
     },
     {
       "name": "SolanaLift.SolanaSquared.Whole.Producers",
-      "file": "solana-lift/lean/SolanaLift/Whole/Statement.lean",
+      "file": "solana-lift/lean/SolanaLift/Whole/Deployment.lean",
       "fields": {
         "name": "run: data",
         "seed": "run: data",
