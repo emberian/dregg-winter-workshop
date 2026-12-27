@@ -592,7 +592,7 @@ impl Follower {
         let Some(seq) = self.at.next.checked_sub(1) else { return Ok(Value::Null) };
         let b = self.kept(seq).ok_or("the last batch is not on this follower's disk")?;
         let of = Headed { walk: self.walk(b.header.epoch), header: &b.header, cert: &b.cert, availability: &b.availability };
-        of.account(&self.anchor, &self.at.ledger, self.at.held.get(&address_of(key)), key)
+        of.account_with_mints(&self.anchor, &self.at.ledger, self.at.held.get(&address_of(key)), key, &self.m.bridged_mints)
     }
 
     /// How much of the notes' history is here, if the ledger has gone on since: what a server is asked for.

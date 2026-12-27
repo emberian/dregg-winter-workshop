@@ -479,6 +479,50 @@ pub(crate) fn unpacked_walk(b: &[u8]) -> Option<Vec<Step>> {
     r.is_empty().then_some(steps)
 }
 
+/// Bridged-token metadata and registry opening for `account` under `ledger`, when the account holds a registered L1 token.
+pub(crate) fn bridged_json(ledger: &Ledger, account: &panzk_zkvm::solana_squared::Account, bridged_mints: &[crate::config::BridgedMint]) -> Option<Value> {
+    use panzk_zkvm::solana_squared::Account;
+    let (asset, amount) = match account {
+        Account::Svm { token: Some((a, n)), .. } if *n > 0 => (*a, *n),
+        Account::Vk(v) => {
+            let &(a, n) = v.port.iter().find(|(a, n)| *a != NATIVE && *n > 0)?;
+            (a, u64::try_from(n).ok()?)
+        }
+        _ => return None,
+    };
+    if !panzk_zkvm::solana_squared::step::is_l1_asset(asset) {
+        return None;
+    }
+    let bm = bridged_mints.iter().find(|m| m.asset().ok() == Some(asset))?;
+    let mint_root = bm.root().ok()?;
+    let opening = ledger.bridge_opening(&mint_root, bm.decimals)?;
+    Some(json!({
+        "mint_hex": bm.mint_hex.to_ascii_lowercase(),
+        "decimals": bm.decimals,
+        "asset": asset.to_string(),
+        "amount": amount.to_string(),
+        "bridge_opening_hex": hex::encode(opening),
+    }))
+}
+
+/// Every registered bridged mint's registry opening in `ledger` (used by private-note escapes regardless of whether the primary account holds the token).
+pub(crate) fn bridge_openings_json(ledger: &Ledger, bridged_mints: &[crate::config::BridgedMint]) -> Vec<Value> {
+    bridged_mints
+        .iter()
+        .filter_map(|bm| {
+            let asset = bm.asset().ok()?;
+            let mint_root = bm.root().ok()?;
+            let opening = ledger.bridge_opening(&mint_root, bm.decimals)?;
+            Some(json!({
+                "mint_hex": bm.mint_hex.trim().to_ascii_lowercase(),
+                "decimals": bm.decimals,
+                "asset": asset.to_string(),
+                "bridge_opening_hex": hex::encode(opening),
+            }))
+        })
+        .collect()
+}
+
 /// A certified batch as a light client is shown it: the hand-offs from the entry that it pins to the header's, the header, its certificate, and the sample of its data.
 /// Whoever keeps a network's batches answers with these, a node of the network ([`Common`]) or a stranger ([`crate::follow`]).
 pub(crate) struct Headed<'a> {
@@ -515,15 +559,30 @@ impl Headed<'_> {
     /// The account at `key` of `ledger`, which is the one after the batch, with what shows it from `anchor` on. It has passed the light client's own check here. Null says that there is
     /// none, which nothing proves. `held`: what a Solana account that came down has.
     pub fn account(&self, anchor: &Handoff, ledger: &Ledger, held: Option<&crate::book::Held>, key: &Root) -> Result<Value, String> {
+        self.account_with_mints(anchor, ledger, held, key, &[])
+    }
+
+    pub fn account_with_mints(
+        &self,
+        anchor: &Handoff,
+        ledger: &Ledger,
+        held: Option<&crate::book::Held>,
+        key: &Root,
+        bridged_mints: &[crate::config::BridgedMint],
+    ) -> Result<Value, String> {
         let Some(account) = ledger.get(key) else { return Ok(Value::Null) };
         let p = LightProof { walk: self.walk.to_vec(), header: *self.header, cert: self.cert.clone(), availability: self.availability.clone(), opening: ledger.open(key) };
         light_verify(anchor, &p, key, account).map_err(why)?;
         let (vk, escape) = (account.as_vk(), |by| ledger.escape(key, by).map(hex::encode));
+        let bridged = bridged_json(ledger, account, bridged_mints);
+        let bridge_openings = bridge_openings_json(ledger, bridged_mints);
         Ok(json!({
             "key_hex": hex::encode(&wide(key)[..32]), "seq": self.header.seq.to_string(), "account_hex": hex::encode(account.to_bytes()),
             "opening_hex": hex::encode(p.opening.to_bytes()), "package_hex": hex::encode(self.package()?), "walk_hex": hex::encode(crate::terms::write_steps(self.walk)),
             "lamports": net(&account.holds(), NATIVE).to_string(), "nonce": vk.map(|v| v.nonce.to_string()),
             "commitment_hex": vk.map(|v| hex::encode(&v.commitment[..32])),
+            "bridged": bridged,
+            "bridge_openings": bridge_openings,
             // Of a Solana account that came down: whose it is, its data, and the number it left L1 under.
             "owner_hex": held.map(|h| hex::encode(h.owner)), "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
             // What takes the account's lamports out of a frozen vault, by who the program knows its holder by.
@@ -2138,7 +2197,13 @@ impl Common {
         }
         let Some(v) = self.view() else { return Ok(Value::Null) };
         let held = wide(key)[..32].try_into().ok().and_then(|k: [u8; 32]| v.state.svm.get(&k));
-        let mut proof = v.headed(self.walk(v.header.epoch)).account(&self.manifest.handoff()?, &v.state.ledger, held, key)?;
+        let mut proof = v.headed(self.walk(v.header.epoch)).account_with_mints(
+            &self.manifest.handoff()?,
+            &v.state.ledger,
+            held,
+            key,
+            &self.manifest.bridged_mints,
+        )?;
         crate::ops::shares::describe(&self.env, &v.state, key, &mut proof);
         Ok(proof)
     }

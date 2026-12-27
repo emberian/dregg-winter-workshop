@@ -101,6 +101,10 @@ pub struct By<'a> {
     pub recovery_code: Option<&'a Path>,
     /// Where the account was not made, the number that its address is of.
     pub number: u64,
+    /// Optional explicit bridged mint when withdrawing a dynamically registered L1 token.
+    pub mint: Option<Pubkey>,
+    /// Optional frozen outer ledger (from ZODA recovery) for resolving dynamic `--mint` bridge openings.
+    pub bridge_ledger: Option<&'a Ledger>,
     pub program_key: Option<&'a Path>,
     pub spl_account: Option<&'a Path>,
     pub home_below: Option<&'a Path>,
@@ -178,6 +182,8 @@ struct Settled {
     opening: Vec<u8>,
     lamports: u64,
     account: Option<Account>,
+    /// Bridged L1 token metadata and registry opening when the account holds a registered L1 token.
+    bridged: Option<escape_door::OwnedBridgedToken>,
     /// Of a program that came down: the number that it left L1 under, whose it is, and its bytes.
     program: Option<(u64, [u8; 32], Vec<u8>)>,
 }
@@ -200,6 +206,7 @@ impl Settled {
             opening,
             lamports: v["lamports"].as_str().and_then(|n| n.parse().ok()).ok_or("the light client says of no lamports there")?,
             account: Some(Account::read(&mut &held[..]).ok_or("invalid settled account")?),
+            bridged: escape_door::OwnedBridgedToken::from_json(v)?,
             program,
         })
     }
@@ -209,7 +216,7 @@ impl Settled {
         const NONE: &str = "that ledger has no such account";
         let account = l.get(key).ok_or(NONE)?.clone();
         let opening = l.escape(key, wind_out::SELF).ok_or(NONE)?.split_off(1);
-        Ok(Settled { opening, lamports: u64::try_from(net(&account.holds(), NATIVE)).unwrap_or(0), account: Some(account), program: None })
+        Ok(Settled { opening, lamports: u64::try_from(net(&account.holds(), NATIVE)).unwrap_or(0), account: Some(account), bridged: None, program: None })
     }
 
     /// The account of a key, or none where lamports wait for one.
@@ -314,7 +321,7 @@ fn updates(t: &Treasury, name: &[u8; 32], key: &Root, to: &[u8; 32], owner: &Sig
 #[allow(clippy::too_many_arguments)]
 pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey, to: Option<Pubkey>, by: By<'_>, inside: Option<&Inside>, v: Option<&Value>) -> Result<(), String> {
     let (at, key) = (address.to_bytes(), key_of(&address.to_bytes()));
-    let a = match (inside, v) {
+    let mut a = match (inside, v) {
         (Some(i), _) => Settled::of(i.last(), &key)?,
         (None, Some(v)) => Settled::shown(v)?,
         (None, None) => return Err("nobody shows the account".into()),
@@ -325,7 +332,32 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
     let head = l1.head()?;
     if !head.can_wind_out() { return Err("the vault still settles: leave by an exit".into()); }
     let rec = crate::l1::way_out::opened(&head.state, head.consumed, below.as_ref(), &key, &a.opening)?;
-    if crate::l1::way_out::amount(&rec)? != a.lamports || a.lamports == 0 {
+    let tok_bal = crate::l1::way_out::bridged::token_balance(&rec);
+    // Match bridged opening strictly to THIS account's own token asset (never blindly attach a parent holding account's token to a SOL-only child account!).
+    if let Some((asset, _)) = tok_bal {
+        let matches_asset = |bt: &escape_door::OwnedBridgedToken| {
+            panzk_zkvm::solana_squared::step::l1_asset(&dsig_solana_wire::claim_run::dg(&bt.mint), bt.decimals) == asset
+        };
+        if a.bridged.as_ref().is_none_or(|bt| !matches_asset(bt)) {
+            a.bridged = None;
+            if let Some(v_parent) = v
+                && let Some(bt) = escape_door::OwnedBridgedToken::from_json(v_parent)?
+                && matches_asset(&bt)
+            {
+                a.bridged = Some(bt);
+            }
+        }
+        if a.bridged.is_none()
+            && let Some(ledger) = by.bridge_ledger
+            && let Some(acc) = a.account.as_ref()
+        {
+            let dec = by.mint.and_then(|pm| l1.token_decimals(&pm.to_bytes()).ok());
+            a.bridged = escape_door::OwnedBridgedToken::from_ledger(ledger, acc, &m.bridged_mints, by.mint, dec);
+        }
+    } else {
+        a.bridged = None;
+    }
+    if crate::l1::way_out::amount(&rec)? != a.lamports || (a.lamports == 0 && tok_bal.is_none()) {
         return Err("the amount is zero or differs from the frozen opening".into());
     }
     if let Some(v) = a.keyed() {
@@ -350,7 +382,9 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
         went(a.lamports, &dest, out(dest, None, WayOutBy::Token(&pair, &raw))?);
         return Ok(());
     }
-    if rec[2][0] == 2 { return Err("for a live classic SPL account use --spl-account and its owner's --signer-key".into()); }
+    if rec[2][0] == 2 && rec[1] != dsig_solana_wire::ledger_run::EMPTY_DATA {
+        return Err("for a live classic SPL account use --spl-account and its owner's --signer-key".into());
+    }
     if rec[2][0] == 3 { return Err("there is no receipt for a mint".into()); }
     if let Some(f) = by.home_below {
         if to.is_some_and(|t| t != address) { return Err("a program account goes only to its own address".into()); }
@@ -391,9 +425,28 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
         let opening = wind_out::Escape { by: kind, key, vk: rec[1], commitment: rec[4], lamports: a.lamports, nonce: rec[2][1], slot: a.slot()?, bare: false };
         let consent = opening.asks(&name, &to, 0, &shows).map_err(|e| format!("the settled program or state does not match ({e:?})"))?;
         if !consent.of(&rec[1], &pk) { return Err("the program, circuit or signer differs from the settled key".into()); }
-        has_room(l1, &to, a.lamports)?;
+        if a.lamports > 0 {
+            has_room(l1, &to, a.lamports)?;
+        }
         let signature = owner.sign(&consent.message).to_bytes();
-        went(a.lamports, &to, out(to, None, WayOutBy::Program { kind, signature, pk, shows: &shows })?);
+        let tok_ref = a.bridged.as_ref().map(escape_door::OwnedBridgedToken::as_ref);
+        if a.lamports > 0 || tok_ref.is_some() {
+            let rep = l1.way_out_all(
+                m,
+                &WayOut { key, to, opening: &a.opening, unmade: None, holder: WayOutBy::Program { kind, signature, pk, shows: &shows } },
+                tok_ref.as_ref(),
+                below.as_ref().map_or(&[], |b| b.keys.as_slice()),
+                below.as_ref().map_or(&[], |b| b.way.as_slice()),
+            )?;
+            if rep.token_paid > 0 {
+                println!("{} lamports and {} bridged token units of {address} went to {} ({} units)", rep.sol_paid, rep.token_paid, Pubkey::new_from_array(to), rep.units);
+            } else {
+                went(rep.sol_paid, &to, rep.units);
+            }
+        }
+        if let Some((asset, bal)) = tok_bal && tok_ref.is_none() {
+            return Err(format!("account {address} still holds {bal} units of bridged asset {asset:#018x}, but no registry opening was supplied (pass --mint <PUBKEY> with ZODA recovery or a light client listing it)"));
+        }
         return Ok(());
     }
     if let Some(f) = by.treasury {
@@ -428,7 +481,9 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
     // A Solana key's own address, which is of nothing else.
     let own = own_key(&holder, &at);
     let recipient = to.or(own.is_some().then_some(address)).filter(|t| own.is_some() || *t != address).ok_or("name --to: the address of an account of a key is one where nobody signs on L1")?.to_bytes();
-    has_room(l1, &recipient, a.lamports)?;
+    if a.lamports > 0 {
+        has_room(l1, &recipient, a.lamports)?;
+    }
     let unmade = if own.is_none() && a.keyed().is_none() { Some(holder.unmade(&address, by.number)?) } else { None };
     let keys;
     let shown = match (&own, holder) {
@@ -439,7 +494,37 @@ pub fn leave<R: L1Rpc>(m: &NetworkManifest, l1: &VaultClient<R>, address: Pubkey
             WayOutBy::OneTime(&keys)
         }
     };
-    went(a.lamports, &recipient, out(recipient, unmade.as_ref(), shown)?);
+    let sol_id = if below.is_some() {
+        dsig_solana_wire::escape_item::below_id(&dsig_solana_wire::keccak::HostKeccak256, &name, &key)
+    } else {
+        dsig_solana_wire::escape_item::account_id(&dsig_solana_wire::keccak::HostKeccak256, &key)
+    };
+    let sol_already_paid = l1.has_paid(&sol_id)?;
+    let tok_ref = a.bridged.as_ref().map(escape_door::OwnedBridgedToken::as_ref);
+    if (a.lamports > 0 && !sol_already_paid) || tok_ref.is_some() {
+        let rep = l1.way_out_all(
+            m,
+            &WayOut { key, to: recipient, opening: &a.opening, unmade: unmade.as_ref(), holder: shown },
+            tok_ref.as_ref(),
+            below.as_ref().map_or(&[], |b| b.keys.as_slice()),
+            below.as_ref().map_or(&[], |b| b.way.as_slice()),
+        )?;
+        if rep.token_paid > 0 {
+            println!(
+                "{} lamports and {} bridged token units of {address} went to {} ({} units)",
+                rep.sol_paid, rep.token_paid, Pubkey::new_from_array(recipient), rep.units
+            );
+        } else {
+            went(rep.sol_paid, &recipient, rep.units);
+        }
+    } else if tok_bal.is_none() {
+        return Err("nothing unpaid remains for this account".into());
+    }
+    if let Some((asset, bal)) = tok_bal && tok_ref.is_none() {
+        return Err(format!(
+            "account {address} still holds {bal} units of bridged asset {asset:#018x}, but no registry opening was supplied (pass --mint <PUBKEY> with ZODA recovery or a light client listing it)"
+        ));
+    }
     Ok(())
 }
 

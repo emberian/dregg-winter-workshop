@@ -43,6 +43,8 @@ pub(crate) mod shares;
 pub(crate) mod leaving;
 #[path = "ops_program_escape.rs"]
 mod program_escape;
+#[path = "ops_escape_door.rs"]
+pub mod escape_door;
 
 #[derive(Debug, Subcommand)]
 pub enum Ops {
@@ -168,8 +170,20 @@ pub enum Ops {
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "below", "one_time_key", "recovery_code", "kept", "from", "below_state"])]
         right: Option<PathBuf>,
         /// The account's address in the network.
-        #[arg(long, value_parser = address, required_unless_present_any = ["notes", "flow_order"])]
+        #[arg(long, value_parser = address, required_unless_present_any = ["notes", "flow_order", "link", "bundle"])]
         address: Option<Pubkey>,
+        /// Rescue SOL and bridged tokens from an un-opened payment link (file path, '-' for stdin, 64-hex seed, or /take/<seed> URL) to `--to`.
+        #[arg(long, requires = "to", conflicts_with_all = ["address", "notes", "flow_order", "bundle", "below", "signer_key", "one_time_key", "recovery_code", "right", "partition", "share"])]
+        link: Option<String>,
+        /// Submit a signed frozen-escape bundle JSON exported from the web wallet (works for passkey and recovery-code wallets without exporting any secret key).
+        #[arg(long, conflicts_with_all = ["address", "notes", "flow_order", "link", "below", "signer_key", "one_time_key", "recovery_code", "right", "partition", "share"])]
+        bundle: Option<PathBuf>,
+        /// Explicit bridged SPL / Token-2022 mint pubkey when escaping a token registered dynamically after genesis.
+        #[arg(long, value_parser = address)]
+        mint: Option<Pubkey>,
+        /// Withdraw the bridged-token goods leg of `--flow-order` instead of the SOL money leg.
+        #[arg(long, requires = "flow_order")]
+        goods: bool,
         /// A public share of this account, e.g. maker:0 for the first order book slot.
         #[arg(long, requires_all = ["address", "to"], conflicts_with_all = ["notes", "partition", "right", "below", "one_time_key", "recovery_code"])]
         share: Option<String>,
@@ -479,29 +493,41 @@ pub fn run(ops: Ops) -> Result<(), String> {
         Ops::Escape { by, share: Some(which), address, to, signer_key, from, kept, .. } => {
             shares::take(&by, address.ok_or("--address")?, to.ok_or("--to")?, signer_key.as_deref(), &which, from, kept.as_deref())
         }
-        Ops::Escape { by, to, from, stripe_peer, flow_order: Some(file), .. } => {
+        Ops::Escape { by, link: Some(seed_or_url), to, from, kept, stripe_peer, mint, .. } => {
+            escape_door::escape_link(&by, &seed_or_url, to.ok_or("--to")?, from, kept.as_deref(), &stripe_peer, mint)
+        }
+        Ops::Escape { by, bundle: Some(path), from, stripe_peer, .. } => {
+            escape_door::escape_bundle(&by, &path, from, &stripe_peer)
+        }
+        Ops::Escape { by, to, from, stripe_peer, flow_order: Some(file), goods, .. } => {
             let (m, l1) = by.open()?;
             let vault = l1.observe_vault()?;
             if !vault.frozen {
                 return Err("the vault is not frozen: collect the order in a batch".into());
             }
             let pool = PoolEnv::of(&m)?.ok_or("no shielded pool")?;
-            let (notes, record, tier, custody) = if m.custody.is_some() {
-                if from.is_some() {
-                    return Err("use --stripe-peer for a custody vault".into());
-                }
-                let state = recovered(&m, &vault, &stripe_peer)?;
+            let (notes, record, tier, custody, bridged) = if m.custody.is_some() {
                 let pins = crate::l1::way_out::escape_pins(&m)?;
-                let (_, notes) = state.shielded(&pool, pins.instance)?;
-                let opening = state.ledger.escape(&pool.notes, 0).ok_or("no notes account")?;
-                (notes, opening[1..].to_vec(), pins.tier, Some(pins))
+                if from.is_some() && stripe_peer.is_empty() {
+                    let (_, notes, record, bridged) = light_notes(&asked_at(m.clone(), from), &pool)?;
+                    (notes, record, pins.tier, Some(pins), bridged)
+                } else {
+                    let state = recovered(&m, &vault, &stripe_peer)?;
+                    let (_, notes) = state.shielded(&pool, pins.instance)?;
+                    let opening = state.ledger.escape(&pool.notes, 0).ok_or("no notes account")?;
+                    let bridged = state.ledger.get(&pool.notes).and_then(|a| escape_door::OwnedBridgedToken::from_ledger(&state.ledger, a, &m.bridged_mints, None, None));
+                    (notes, opening[1..].to_vec(), pins.tier, Some(pins), bridged)
+                }
             } else {
                 if !stripe_peer.is_empty() {
                     return Err("use --from for a vault that reads the account itself".into());
                 }
+                if goods {
+                    return Err("bridged-token goods legs require a custody proof vault".into());
+                }
                 let out = pool.shielded.out.ok_or("notes that have no way out of this frozen vault")?;
-                let (_, notes, record) = light_notes(&asked_at(m.clone(), from), &pool)?;
-                (notes, record, out.tier, None)
+                let (_, notes, record, _) = light_notes(&asked_at(m.clone(), from), &pool)?;
+                (notes, record, out.tier, None, None)
             };
             // No server receives the file or a request identifying this order.
             let data = zeroize::Zeroizing::new(std::fs::read(file).map_err(|e| e.to_string())?);
@@ -509,15 +535,24 @@ pub fn run(ops: Ops) -> Result<(), String> {
             let (guard, data) = data.split_first_chunk::<32>().ok_or("missing guard")?;
             let cap = panzk_zkvm::solana_squared::flow_keeper::KeeperFillCap::from_bytes(data).map_err(|e| format!("order: {e:?}"))?;
             let to = to.ok_or("--to")?.to_bytes();
-            let item = notes.escape_leg(&cap, (key, guard), &to, tier, crate::cli::fresh_secret()?)?;
-            has_room(&l1, &to, item.amount)?;
-            let amount = item.amount;
-            if let Some(pins) = custody {
-                l1.pay_frozen_item(&pins, &notes, &record, item)?;
+            if goods {
+                let pins = custody.ok_or("bridged-token goods legs require a custody proof vault")?;
+                let bt = bridged.ok_or("no bridged mint registry opening found for this shielded pool")?;
+                let item = notes.escape_goods_leg(&cap, (key, guard), &bt.mint, bt.decimals, &to, tier, crate::cli::fresh_secret()?)?;
+                let amount = item.amount;
+                l1.pay_frozen_token_item(&pins, &notes, &record, &bt.bridge_opening, item, None)?;
+                println!("{amount} bridged token units paid from the cleared order");
             } else {
-                l1.pay_flow_leg(&m, &vault, &notes, &record, item)?;
+                let item = notes.escape_leg(&cap, (key, guard), &to, tier, crate::cli::fresh_secret()?)?;
+                has_room(&l1, &to, item.amount)?;
+                let amount = item.amount;
+                if let Some(pins) = custody {
+                    l1.pay_frozen_item(&pins, &notes, &record, item)?;
+                } else {
+                    l1.pay_flow_leg(&m, &vault, &notes, &record, item)?;
+                }
+                println!("{amount} lamports paid from the cleared order");
             }
-            println!("{amount} lamports paid from the cleared order");
             Ok(())
         }
         Ops::Escape { by, address: at, to, program: Some(spec), signer_key, one_time_key, recovery_code, from, kept, .. } => {
@@ -534,10 +569,10 @@ pub fn run(ops: Ops) -> Result<(), String> {
             )
         }
         Ops::Escape { by, notes: true, to, recovery_code, from, stripe_peer, .. } => escape_notes(&by, to.ok_or("--to")?, &recovery_code.ok_or("--recovery-code")?, from, &stripe_peer),
-        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, below, below_state, from, kept, program_key, spl_account, home_below, treasury, legs, lamports, step, leaves, notes: false, stripe_peer, flow_order: None, .. } => {
+        Ops::Escape { by, address: at, to, signer_key, one_time_key, recovery_code, number, mint, below, below_state, from, kept, program_key, spl_account, home_below, treasury, legs, lamports, step, leaves, notes: false, stripe_peer, flow_order: None, link: None, bundle: None, .. } => {
             let at = at.ok_or("--address")?;
             let way = below.split('/').filter(|_| !below.is_empty()).map(|p| address(p).map(|k| k.to_bytes())).collect::<Result<Vec<_>, _>>()?;
-            escape(&by, at, to, leaving::By { signer_key: signer_key.as_deref(), one_time_key: one_time_key.as_deref(), recovery_code: recovery_code.as_deref(), number, program_key: program_key.as_deref(), spl_account: spl_account.as_deref(), home_below: home_below.as_deref(), treasury: treasury.as_deref(), legs: legs.as_deref(), lamports, step, leaves }, &way, below_state.as_deref(), from, kept.as_deref(), &stripe_peer)
+            escape(&by, at, to, leaving::By { signer_key: signer_key.as_deref(), one_time_key: one_time_key.as_deref(), recovery_code: recovery_code.as_deref(), number, mint, bridge_ledger: None, program_key: program_key.as_deref(), spl_account: spl_account.as_deref(), home_below: home_below.as_deref(), treasury: treasury.as_deref(), legs: legs.as_deref(), lamports, step, leaves }, &way, below_state.as_deref(), from, kept.as_deref(), &stripe_peer)
         }
         Ops::StakeApprove { manifest, funder, signer_key, amount, out } => said(bond::approve(&manifest, funder, &signer_key, amount, &out)?),
         Ops::StakeSubmit { manifest, funder_key, staker, amount, approval } => said(bond::submit(&manifest, &funder_key, staker, amount, &approval)?),
@@ -1327,6 +1362,7 @@ fn escape(
     }
     if !peers.is_empty() || (m.custody.is_some() && vault.frozen && direct) {
         let recovered = recovered(&m, &vault, peers)?;
+        let holder = leaving::By { bridge_ledger: Some(&recovered.ledger), ..holder };
         let Some(first) = way.first() else {
             return leaving::leave(&m, &l1, address, to, holder, None, Some(&recovered.account(&key)?));
         };
@@ -1437,7 +1473,10 @@ fn escape(
 
 /// A follower supplies the entire public history and the account opening.
 /// No owner identifier is needed to reconstruct a frozen path.
-fn light_notes(m: &NetworkManifest, pool: &PoolEnv) -> Result<(History, panzk_zkvm::solana_squared::shielded_amm::Shielded, Vec<u8>), String> {
+fn light_notes(
+    m: &NetworkManifest,
+    pool: &PoolEnv,
+) -> Result<(History, panzk_zkvm::solana_squared::shielded_amm::Shielded, Vec<u8>, Option<escape_door::OwnedBridgedToken>), String> {
     let v = account(m, &pool.notes_address)?;
     let raw = |name: &Value| hex::decode(name.as_str().ok_or("the settled ledger has no account of private notes")?).map_err(|e| e.to_string());
     let held = raw(&v["account_hex"])?;
@@ -1448,14 +1487,53 @@ fn light_notes(m: &NetworkManifest, pool: &PoolEnv) -> Result<(History, panzk_zk
     let s = history.account(pool, m.step_chain()?.instance(), &commitment)?;
     // The opening after its kind, as every account's.
     let record = raw(&v["escape"]["one_time"])?.get(1..).ok_or("missing account opening")?.to_vec();
-    Ok((history, s, record))
+    let bridged = escape_door::OwnedBridgedToken::from_json(&v)?;
+    Ok((history, s, record, bridged))
 }
 
-/// The wallet’s unspent private notes, one at a time.
+/// Custody-vault core of `--notes`: withdraws EVERY unspent native SOL note AND every unspent
+/// bridged-token note owned by `keys` (dispatching per note by `o.note.asset_id`).
+pub(crate) fn escape_notes_custody<R: L1Rpc>(
+    l1: &VaultClient<R>,
+    pins: &panzk_zkvm::solana_squared::frozen_escape::Pins,
+    pool_asset: u64,
+    history: &History,
+    s: &panzk_zkvm::solana_squared::shielded_amm::Shielded,
+    record: &[u8],
+    bridged: Option<&escape_door::OwnedBridgedToken>,
+    keys: &note_history::Keys,
+    to: [u8; 32],
+) -> Result<(), String> {
+    let mine = history.unspent_for_escape(keys, s, pool_asset);
+    if mine.is_empty() {
+        return Err("no unspent private notes for this recovery code".into());
+    }
+    let native_id = panzk_zkvm::solana_squared::shielded_amm::note_asset(panzk_zkvm::solana_squared::NATIVE);
+    let bridged_id = panzk_zkvm::solana_squared::step::is_l1_asset(pool_asset)
+        .then(|| panzk_zkvm::solana_squared::shielded_amm::note_asset(pool_asset));
+    each(&mine, |o| {
+        if o.note.asset_id == native_id {
+            has_room(l1, &to, o.note.amount)?;
+            let item = s.escape_note(o, &to, pins.tier, crate::cli::fresh_secret()?)?;
+            let units = l1.pay_frozen_item(pins, s, record, item)?;
+            Ok(format!("a note of {} lamports paid ({units} units)", o.note.amount))
+        } else if bridged_id.is_some_and(|b| o.note.asset_id == b) {
+            let bt = bridged.ok_or("no bridged mint registry opening found for this shielded pool")?;
+            let item = s.escape_token_note(o, &bt.mint, bt.decimals, &to, pins.tier, crate::cli::fresh_secret()?)?;
+            let units = l1.pay_frozen_token_item(pins, s, record, &bt.bridge_opening, item, None)?;
+            Ok(format!("a bridged token note of {} units paid ({units} units)", o.note.amount))
+        } else {
+            Err("unsupported note asset for frozen escape".into())
+        }
+    })
+}
+
+/// The wallet’s unspent private notes (SOL and bridged token), one at a time.
 fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>, peers: &[String]) -> Result<(), String> {
     let secret = secrets_of(&std::fs::read_to_string(code).map_err(|e| format!("{}: {e}", code.display()))?)?;
     let keys = note_history::Keys::new(secret("drgpool5-spend"), &secret("drgpool5-view"));
     let (m, l1) = by.open()?;
+    let has_from = from.is_some();
     let m = asked_at(m, from);
     let vault = l1.observe_vault()?;
     if !vault.frozen {
@@ -1463,22 +1541,23 @@ fn escape_notes(by: &Payer, to: Pubkey, code: &Path, from: Option<String>, peers
     }
     let pool = PoolEnv::of(&m)?.ok_or("this network has no private notes")?;
     if m.custody.is_some() || !peers.is_empty() {
-        let state = recovered(&m, &vault, peers)?;
         let pins = crate::l1::way_out::escape_pins(&m)?;
-        let (history, s) = state.shielded(&pool, pins.instance)?;
-        let page = state.ledger.escape(&pool.notes, 0).ok_or("no frozen notes account")?;
-        let mine = history.unspent(&keys, &s, pool.shielded.asset);
-        if mine.is_empty() { return Err("no unspent SOL notes for this recovery code".into()) }
-        return each(&mine, |o| {
-            let to = to.to_bytes();
-            has_room(&l1, &to, o.note.amount)?;
-            let item = s.escape_note(o, &to, pins.tier, crate::cli::fresh_secret()?)?;
-            let units = l1.pay_frozen_item(&pins, &s, &page[1..], item)?;
-            Ok(format!("a note of {} lamports paid ({units} units)", o.note.amount))
-        })
+        let (history, s, record, bridged) = if has_from && peers.is_empty() {
+            light_notes(&m, &pool)?
+        } else {
+            let state = recovered(&m, &vault, peers)?;
+            let (history, s) = state.shielded(&pool, pins.instance)?;
+            let page = state.ledger.escape(&pool.notes, 0).ok_or("no frozen notes account")?;
+            let bridged = state
+                .ledger
+                .get(&pool.notes)
+                .and_then(|a| escape_door::OwnedBridgedToken::from_ledger(&state.ledger, a, &m.bridged_mints, None, None));
+            (history, s, page[1..].to_vec(), bridged)
+        };
+        return escape_notes_custody(&l1, &pins, pool.shielded.asset, &history, &s, &record, bridged.as_ref(), &keys, to.to_bytes());
     }
     sees_the_end(&m);
-    let (history, s, record) = light_notes(&m, &pool)?;
+    let (history, s, record, _) = light_notes(&m, &pool)?;
     let mine = history.unspent(&keys, &s, pool.shielded.asset);
     if mine.is_empty() {
         return Err(format!("no unspent note of lamports of this wallet is among the {} of the settled ledger", s.notes()));

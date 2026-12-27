@@ -46,6 +46,12 @@ pub(crate) fn token_balance(rec: &[Root; 6]) -> Option<(u64, u64)> {
 }
 
 impl<R: L1Rpc> VaultClient<R> {
+    /// Whether the vault has paid the item `id`, of a frozen ledger's.
+    pub(crate) fn has_paid(&self, id: &[u8; 32]) -> Result<bool, String> {
+        let used = self.pda(&[b"SSQESCAP", &self.vault_address, id]);
+        Ok(self.account(&used)?.is_some_and(|a| a.owner == self.program_id && a.data.starts_with(b"SSQESCAP")))
+    }
+
     /// Decimals of an initialized SPL Token or Token-2022 mint on L1.
     pub fn token_decimals(&self, mint: &Address) -> Result<u8, String> {
         Ok(self.token(mint)?.decimals)

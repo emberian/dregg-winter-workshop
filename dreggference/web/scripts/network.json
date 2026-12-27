@@ -54,5 +54,7 @@
     "room": "venues"
   },
   "oneTime": true,
-  "notes": true
+  "notes": true,
+  "bridgedMints": [],
+  "escape": null
 }

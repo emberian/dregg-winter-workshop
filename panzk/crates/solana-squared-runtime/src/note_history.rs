@@ -93,7 +93,7 @@ pub struct Told {
     pub spent: Vec<(String, u64)>,
     pub records: Vec<ShieldedRecordWire>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    flow: String,
+    pub(crate) flow: String,
 }
 
 /// The whole of it after one batch.
@@ -220,6 +220,21 @@ impl History {
         self.records.iter()
             .flat_map(|r| by.opens(r, asset))
             .filter(|o| o.note.asset_id == native && o.note.amount != 0)
+            .filter(|o| s.nullifier(o).is_some_and(|n| !spent.contains(&n)))
+            .filter(|o| seen.insert(o.note.commitment()))
+            .collect()
+    }
+
+    /// Unspent notes that can leave a frozen vault: always native SOL notes, plus notes of
+    /// `asset` when `asset` is a registered bridged L1 token (`is_l1_asset`).
+    pub fn unspent_for_escape(&self, by: &Keys, s: &Shielded, asset: u64) -> Vec<Owned> {
+        let spent: HashSet<_> = self.spent.iter().map(|(n, _)| *n).collect();
+        let mut seen = HashSet::new();
+        let native = note_asset(NATIVE);
+        let bridged = panzk_zkvm::solana_squared::step::is_l1_asset(asset).then(|| note_asset(asset));
+        self.records.iter()
+            .flat_map(|r| by.opens(r, asset))
+            .filter(|o| o.note.amount != 0 && (o.note.asset_id == native || bridged.is_some_and(|b| o.note.asset_id == b)))
             .filter(|o| s.nullifier(o).is_some_and(|n| !spent.contains(&n)))
             .filter(|o| seen.insert(o.note.commitment()))
             .collect()

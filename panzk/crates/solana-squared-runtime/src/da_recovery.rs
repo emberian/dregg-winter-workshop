@@ -116,6 +116,7 @@ pub struct Recovered {
     pub ledger: Ledger,
     pub below: Below,
     pub held: BTreeMap<[u8; 32], Held>,
+    pub bridged_mints: Vec<crate::config::BridgedMint>,
     notes: Option<Told>,
     pending: BTreeMap<[u8; 32], FlowClear>,
     reserve: [u64; 2],
@@ -172,10 +173,14 @@ impl Recovered {
         let a = self.ledger.get(key).ok_or("no such frozen account")?;
         let held = self.held.get(&address_of(key));
         let page = hex::encode(self.ledger.escape(key, 0).ok_or("no frozen opening")?);
+        let bridged = crate::core::bridged_json(&self.ledger, a, &self.bridged_mints);
+        let bridge_openings = crate::core::bridge_openings_json(&self.ledger, &self.bridged_mints);
         Ok(json!({
             "lamports": net(&a.holds(), NATIVE).to_string(), "nonce": a.as_vk().map(|v| v.nonce.to_string()),
             "account_hex": hex::encode(a.to_bytes()), "owner_hex": held.map(|h| hex::encode(h.owner)),
             "data_hex": held.map(|h| hex::encode(&h.data)), "number": held.map(|h| h.mark.to_string()),
+            "bridged": bridged,
+            "bridge_openings": bridge_openings,
             "escape": { "self": page, "one_time": page }
         }))
     }
@@ -256,6 +261,7 @@ pub fn reconstruct_escape_from_zoda_stripes(m: &NetworkManifest, vault: &L1Vault
     }
     let mut state = Recovered {
         ledger: m.genesis_ledger()?,
+        bridged_mints: m.bridged_mints.clone(),
         ..Default::default()
     };
     let runtime = tokio::runtime::Builder::new_current_thread()

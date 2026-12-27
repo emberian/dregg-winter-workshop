@@ -293,7 +293,8 @@ impl Unmade {
         out
     }
 
-    fn read(r: &mut Reader<'_>) -> Result<Self, Refused> {
+    /// The inverse of [`Self::bytes`].
+    pub fn read(r: &mut Reader<'_>) -> Result<Self, Refused> {
         let (floored, vk, floor, commitment, number) = (r.u8()?, r.dg()?, r.dg()?, r.dg()?, r.u64()?);
         let floor = match floored {
             0 if floor == ZERO => None,
