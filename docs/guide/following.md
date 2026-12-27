@@ -2,7 +2,7 @@
 
 A follower is a light client that you run. It takes a network's batches from whoever serves them, checks each one, keeps them all, and answers what the network's own light client answers. It has no key, and no node knows of it.
 
-**It does not have the ledgers inside a network.** If your money is in one, also save `GET /ledger/<the outer ledger>` after each batch that changes it.
+**It has the ledgers inside a network too**, as long as a server that it asks gives them: it checks each against the ledger above, keeps it, and answers `GET /ledger/<account>`. `below_count` in its `/status` says how many it has. The version that follows the public Devnet network does not, and that network has none.
 
 Run one if you have something on a network and do not want to depend on its operator to leave, if you want to watch what a network does with other people's money, or if you serve a wallet.
 
@@ -76,7 +76,7 @@ You still trust the manifest to be of the network you mean, and the RPC to tell 
 
 ## What it answers
 
-`GET /light/account/<address in hex>`, `/light/batch/<number>`, `/light/notes`, `/manifest`, `/network`, `/status`, `/ready` and `/health`, as in the [reference](http-api.md). A follower knows accounts and batches, and, in a network that has them, the public history of the private notes: every note's commitment, every nullifier and every sealed payment. It checks that history against the ledger, and an owner needs it to leave. It does not know what only the nodes keep beside the ledger, such as names and markets, and it takes no actions.
+`GET /light/account/<address in hex>`, `/light/batch/<number>`, `/light/notes`, `/ledger/<account>`, `/manifest`, `/network`, `/status`, `/ready` and `/health`, as in the [reference](http-api.md). A follower knows accounts and batches, and, in a network that has them, the public history of the private notes: every note's commitment, every nullifier and every sealed payment. It checks that history against the ledger, and an owner needs it to leave. It does not know what only the nodes keep beside the ledger, such as names and markets, and it takes no actions.
 
 ## Leave with what you kept
 

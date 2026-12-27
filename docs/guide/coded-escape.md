@@ -18,7 +18,8 @@ Omit all `--stripe-peer` options to use the member endpoints in the manifest.
 Each URL is a seat's base URL. For an ordinary balance use `--address` and
 `--signer-key` or `--one-time-key`. Add `--below parent/child` for a nested
 step ledger. For the SOL leg of a cleared order still awaiting settlement use
-`--flow-order file --to "$recipient"`. Protect that file like a key. It
+`--flow-order file --to "$recipient"`, and add `--goods` for its token leg.
+Protect that file like a key. It
 contains the 32-byte money owner's key, the 32-byte guard and the raw
 `KeeperFillCap::to_bytes()` of the order. The public clearing alone cannot
 authorize the withdrawal.

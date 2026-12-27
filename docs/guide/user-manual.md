@@ -87,7 +87,7 @@ The lamports wait in the vault's queue until a batch takes them in. If none does
 
 **Several devices for one account.** On a network that settles by quorum, several ML-DSA-65 devices can share a wallet and guardians can replace lost devices. **No command takes this wallet out of a frozen vault.** The [WalletBook program](architecture.md) can check a recovery and a payment in the VM. That path requires moving the wallet under the book's key while batches still settle. Keep another way to reach your funds.
 
-**From Ethereum, without SOL.** You would lock ETH in an escrow with one transaction. A solver makes your deposit on Solana and is paid the ETH, and your wallet moves what arrived into a private note. **This cannot be used.** No escrow is deployed on Ethereum or Base, there is no solver, and the escrow's gate has no verifier that knows finality on Solana. [Orders from Ethereum](ethereum-orders.md) has the contract and what is proved of it.
+**From Ethereum, without SOL.** You would lock ETH in an escrow with one transaction. A solver makes your deposit on Solana and is paid the ETH, and your wallet moves what arrived into a private note. **This cannot be used.** No escrow is deployed on Ethereum or Base, and no solver runs. The escrow's gate checks a certificate of Solana's validators, and takes the word of one authority for which orders were filled. [Orders from Ethereum](ethereum-orders.md) has the contract and what is proved of it.
 
 ## B. Hold SOL in private notes
 
@@ -125,7 +125,7 @@ The first relay sees your IP address. The node sees what you ask. Even a small l
 | Hall | A bundle of goods, all or nothing, at one price a good | The order |
 | Markets of claims | Loans, hedges and forecasts that nobody can liquidate | The order. Not who holds a claim |
 
-On a network that settles by a proof you can take from the concentrated pool and the house's book. Its plain pool takes orders under one-time keys from a program, and the web wallet sends none. You cannot rest an offer in a book, own a range, or use the hall and the markets of claims. [Trade from a program](trading.md) has every request, and [Markets of claims](markets.md) the last row.
+On a network that settles by a proof you can take from the concentrated pool and the house's book, and rest offers in a book of your own where `ownBookProofMode` in `GET /markets` is `l1_proof`. An offer that still rests when the network stops for good [has no way out](architecture.md#what-you-keep-when-everybody-is-gone), so take it back before. Its plain pool takes orders under one-time keys from a program, and the web wallet sends none. You cannot own a range, or use the hall and the markets of claims. [Trade from a program](trading.md) has every request, and [Markets of claims](markets.md) the last row.
 
 ### What a private order is
 
@@ -143,7 +143,7 @@ Leave **Let a keeper collect for me** unchecked for owner collection. You can cl
 
 **To stay offline**, check **Let a keeper collect for me** before approving. The receiving node can now read your side, size and limit and may trade on them. It can collect without you. It cannot redirect the payout. If it stops, you can collect a pending payout yourself. Some vaults require a keeper to pay both notes in the clearing batch. On those networks the producers receiving the opening can read the terms too. Decline and use another network if you want owner collection.
 
-If the vault freezes with a payout still pending, the [escape command](coded-escape.md) can withdraw the SOL owed to you. It needs a private order file and the account history. Keep the file on your device. The web wallet has no button for this withdrawal. The recipient and amount become public on Solana. This command cannot withdraw the token side of the order.
+If the vault freezes with a payout still pending, the [escape command](coded-escape.md) can withdraw the SOL owed to you. It needs a private order file and the account history. Keep the file on your device. The web wallet has no button for this withdrawal. The recipient and amount become public on Solana. Out of a vault beside a verifier the same command with `--goods` takes the token side, if the token is one of Solana's. No other vault pays that side.
 
 **If the order expires before clearing**, your note remains unspent. You can also spend the note yourself to withdraw a waiting order. If the venue cannot cover the balance after the sum opens, the batch leaves your note alone. Press **Take back** before you offer it again: no note goes into two sums, because [the difference of the two could be somebody else's order](consensus.md#what-a-sum-of-orders-tells). An order that clears with a zero fill is different. Collect it to get the input back, less any clearing fee. A buyer on a network with a reserve pays 5,000 lamports per submitted lot when the order clears.
 
@@ -159,7 +159,7 @@ On a [network you started](localnet.md#start-it), run `solana-squared journey --
 - **Your deposit and your exit are public.** A trade between them that nobody saw is still guessed if the two amounts match. Use other amounts and other times.
 - **One order has one limit.** The ciphertext has room for a curve of many steps, and the capability that settles an order has not: it holds one side, one size, one limit. For several prices send several orders, each from its own note.
 - **Cover traffic is a construction and no service.** Random orders of liquidity providers can hide a lone trade up to a bound (`PanZk.Pool.AmbientFlowPrivacy`). No node makes them.
-- **The Flow key is separate from the inbox epoch key.** It is made once, with the network, and is the same in every epoch. How the members deal a new one is not built. (Tickets are new in every epoch.) A committee of more than ten members has no key for private orders.
+- **The Flow key is separate from the inbox epoch key.** It is made once, with the network, and is the same in every epoch. The members can [deal new shares of it](operating.md#reshare-to-the-next-committee) among themselves, and the key stays. (Tickets are new in every epoch.)
 
 ## D. Seal an action until its place is fixed
 
@@ -174,9 +174,10 @@ For what somebody could copy or get ahead of: a name that is free, the certifica
 
 | What an envelope can hold | |
 |---|---|
-| A payment, a public order, a request to a market | Runs. The signature in it is good for one slot, so a payment that comes late is made anew |
+| A payment, a public order, a request to a market | Runs. A one-time signature is good up to the slot that it names. One under an Ed25519 key is good for one slot, so a payment that comes late is made anew |
 | A name with its proof | Runs |
-| A letter to an agent, an improvement of a contract | Read by the node; tested in its library, and no command sends one |
+| An improvement of a contract or of an agent's brain | Runs. [`hunt-bounties`](replaceable-verifiers.md#word64-kernel-bounties) finds them and sends them this way |
+| A letter to an agent | Read by the node; tested in its library, and no command sends one |
 | An order on several markets at once | Refused: no market here clears one |
 | A private order | Refused: it is encrypted as it is. Send it to `/swap` |
 

@@ -126,7 +126,7 @@ solana-squared escape --manifest network.toml --payer-key fees.json --address <y
   --below <outer>/<inner> --one-time-key you.key --to <a Solana address>
 ```
 
-The command asks a node for the ledgers' states. **Keep a copy**, for the day when no node answers: `curl https://<a node>/ledger/<outer> > outer.json` has the outer ledger and everything inside it, and `--below-state outer.json` reads it. A copy is good as long as nothing has settled after it.
+The command asks a node for the ledgers' states. A [follower](following.md) that ran while the network did has them as well: name it with `--from`. **Without one keep a copy**, for the day when no node answers: `curl https://<a node>/ledger/<outer> > outer.json` has the outer ledger and everything inside it, and `--below-state outer.json` reads it. A copy is good as long as nothing has settled after it.
 
 Lamports that were sent below to a Solana address, where nobody opened an account, leave by the same command with that address's own `--signer-key`, and go to that address. Those sent to a key whose account nobody made there do not leave. Each payment is counted at the account, and at every ledger that it is in, so nobody takes what is somebody else's.
 

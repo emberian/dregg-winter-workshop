@@ -47,7 +47,7 @@ A mint is registered with its decimals. The manifest can list mints from the sta
 * **Out.** `tokens_out` pays them from an account. Solana pays each exit from the vault's reserve of that mint.
 * **In private notes.** The network's private pool can be of the mint, and `shielded_tokens_out` pays from a note. This works on a vault that checks proofs itself, where L1 checks the spend claims beside the batch proof. The custody vault's proof has no check of a note's spend yet, so a network with that vault refuses private notes, of SOL too.
 
-No program of the ledger can issue such an asset, so no more tokens can leave than came in. A mint's own rules still hold on Solana: the issuer of a mint with a freeze authority or a permanent delegate can stop or take what the reserve has. The circuits for a frozen vault's `ESCAPE_FROZEN` cover SOL only so far: tokens that are still in accounts or notes when a vault freezes stay in the reserve until there is one for them.
+No program of the ledger can issue such an asset, so no more tokens can leave than came in. A mint's own rules still hold on Solana: the issuer of a mint with a freeze authority or a permanent delegate can stop or take what the reserve has. Out of a frozen vault beside a verifier the tokens leave [by the same commands as SOL](architecture.md#a-vault-beside-a-verifier). A vault that checks proofs itself pays SOL alone then: tokens that are still in accounts or notes when it freezes stay in its reserve, so take them out while batches settle.
 
 ## When the inbox falls behind
 
@@ -62,7 +62,7 @@ Permissionless self-proposal opens strictly after `last_inbox_progress_slot + fo
 Use a release host with Python 3.11 or newer, OpenSSL with Ed25519 support, the Solana CLI and user systemd. Install the matching node binary and built web release under `bin/<tag>/solana-squared` and `web/<tag>/` in the deployment directory. Keep the funder key and the Helius API key file private. Only the public, query-free RPC URL goes in the manifest.
 
 1. Prepare `vault_node.so` and `stake.so` with their matching opcode lists, `trampoline.so` and the circuit-bound `last_proof.so`. Set `VAULT_NODE_SO`, `SOLANA_SQUARED_STAKE_SO`, `SOLANA_SQUARED_TRAMPOLINE_SO` and `SOLANA_SQUARED_LAST_PROOF_SO` to their paths. Supply the actual batch and epoch-key digests as nonzero 32-byte hex values in `SOLANA_SQUARED_BATCH_CIRCUIT` and `SOLANA_SQUARED_EPOCH_KEY_HASH`. `escape_item.so`, emitted beside the vault or named by `SOLANA_SQUARED_ESCAPE_SO`, is deployed for accounts that leave the vault frozen, and with it `dsig_solana_sbf.so` (`DSIG_SOLANA_SBF_SO`; `cargo build-sbf` in `dsig-v2/crates/dsig-solana-sbf`), which checks the proof of a private note for it. `bootstrap` opens no such vault without that program: its address is in the notes' key for good, and whoever has no `keys/verifier.key` could not put it there later. Set `SOLANA_SQUARED_ESCAPE_CIRCUIT` only where your verifier writes those receipts itself. Keep the same settings across subcommands.
-   Until a verifier of your two circuits exists, choose the other vault: `--vault checks`. Its program `solana_squared_sbf.so` checks each batch's proof itself, `dsig_solana_sbf.so` checks the proofs of private notes that leave a frozen vault, and no digests are set. Build both with `scripts/build-programs.sh`, which gives the same bytes on every machine, so that others can compare what you deploy with the source, or name them in `SSQ_CHECKS_SO` and `DSIG_SOLANA_SBF_SO`. The kind is fixed when `network` makes the keys.
+   `scripts/emit-all solift/last-proof-custody` makes a `last_proof.so` and the name of its circuit, for a small batch: [which vault to choose](runbook.md#open-a-network). The other vault is `--vault checks`. Its program `solana_squared_sbf.so` checks each batch's proof itself, `dsig_solana_sbf.so` checks the proofs of private notes that leave a frozen vault, and no digests are set. Build both with `scripts/build-programs.sh`, which gives the same bytes on every machine, so that others can compare what you deploy with the source, or name them in `SSQ_CHECKS_SO` and `DSIG_SOLANA_SBF_SO`. The kind is fixed when `network` makes the keys.
 2. Preview the deployment. The script defaults to a dry run. In this example the release and web tags are both `trial1`.
 
 ```sh
@@ -153,7 +153,7 @@ A `FAIL` gives a nonzero exit. Use `status --manifest rollout/network.toml` for 
 
 ## Deal the Flow key on separate hosts
 
-For a pool with up to ten members, add `--defer-flow` to `keygen` before bootstrap. Give each operator its own committee identity and the same checked `network.toml`. The founder still provisions the other committee keys. Ordinary `keygen` runs all the Flow participants on the founder's machine for local rehearsals.
+For a pool with up to 128 members, add `--defer-flow` to `keygen` before bootstrap. Give each operator its own committee identity and the same checked `network.toml`. The founder still provisions the other committee keys. Ordinary `keygen` runs all the Flow participants on the founder's machine for local rehearsals.
 
 The following example uses four seats. Three can open an order sum. All four must finish setup. Use a private TCP network and agree on a fresh attempt name. One host runs a relay, which sees public proofs and encrypted shares.
 
@@ -281,7 +281,7 @@ In `sequencer.toml`:
 | `round_timeout_ms` | 1,500 | How long a round of votes may take. A batch that is locked with private orders or envelopes in it waits for the members' shares and keys as long as they take, and no batch is made on one that is not open |
 | `prover_keys` | none | Public keys of provers outside that the network waits for as for its own |
 | `prover_lamports` | 10,000 as `keygen` writes it, 0 without | [What provers outside are paid](provers.md#getting-paid) for the proof by which a batch settles alone. `payer.key` pays it |
-| `provers_share_fees` | true as `keygen` writes it, false without | Whether outside provers also share [the part of a batch's fees that is for its proving](provers.md#getting-paid). `payer.key` pays it, and the fees come back to whoever settles |
+| `provers_share_fees` | false | Whether outside provers also share [the part of a batch's fees that is for its proving](provers.md#getting-paid). `payer.key` pays it, and the fees come back to whoever settles |
 | `[purse]` `burst`, `every_ms`, `settle_lamports` | 50, 240,000, 1,750,000 | Batches that the operator settles for nothing |
 
 `any_prover = true` in `network.toml`, as `keygen` writes it, has the sequencer take proofs from [provers under any key](provers.md).
