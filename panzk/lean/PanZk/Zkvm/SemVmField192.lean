@@ -328,6 +328,34 @@ theorem lift_same {j : Nat} (h : moved r.src.slotBase (outs r) j = false) : lift
 theorem pinned_zero {j : Nat} (h : (pinned j).Sat w) : w j = 0#64 := by
   simpa [pinned, WordAndRow.Sat, WordLin.eval, ShiftOp.eval] using h
 
+/-- Replay the product triples emitted for a region on the actual words
+of a lane. Padding is checked on every allocated slot, including slots
+that appear in no product. -/
+def checkProducts192 (r : CompiledSemRegion) (w : Nat → BitVec 64) : Bool :=
+  let sb := r.src.slotBase
+  let read := fun s => low3 (ofW ((List.range 5).map fun k => w (slotWord sb s k)))
+  (prods r).all (fun p => decide (read p.1 * read p.2.1 = read p.2.2)) &&
+    (List.range r.blockSlots).all fun s =>
+      w (slotWord sb s 5) == 0#64 && w (slotWord sb s 6) == 0#64 && w (slotWord sb s 7) == 0#64
+
+/-- The region check ensures that conversion to triples loses no row. -/
+theorem fieldSat192_of_products (shape : over192 r = true) (ok : checkProducts192 r w = true) :
+    FieldSat192 r w := by
+  simp only [over192, Bool.and_eq_true] at shape
+  have all := List.all_eq_true.mp shape.1.1.1.1.1
+  simp only [checkProducts192, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  constructor
+  · intro row hrow
+    obtain ⟨p, hp⟩ := Option.isSome_iff_exists.mp (all row hrow)
+    obtain ⟨ha, hb, hc⟩ := prodOf_some hp
+    have eq := ok.1 p (List.mem_filterMap.mpr ⟨row, hrow, hp⟩)
+    rw [evalLin192_bare _ ha, evalLin192_bare _ hb, evalLin192_bare _ hc,
+      slot_val, slot_val, slot_val, eq]
+    exact bin192.add_self _
+  · intro s hs
+    obtain ⟨⟨a,b⟩,c⟩ := ok.2 s (List.mem_range.mpr hs)
+    exact (tailZero_laneSlots _ _ _).mpr ⟨a,b,c⟩
+
 /-- **A lane over `GF(2^192)` is one over `GF(2^320)`**, but for the limbs of its products, which nothing shows. -/
 theorem lift192 (h : over192 r = true) (hsat : r.circuit.Sat w) (hf : FieldSat192 r w) :
     r.circuit.Sat (lift r w) ∧ r.FieldSat (lift r w) ∧ ∀ j ∈ shown r, lift r w j = w j := by
@@ -523,8 +551,23 @@ theorem links_sound192 (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost 
   rw [hv]
   exact lanes m hm h0.symm
 
+/-- Replay the finite field checks for each committed lane before
+transporting its words to the ordinary book semantics. -/
+theorem checked_links_sound192 (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64) (T : SemVmLinks.Trace)
+    (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ checkProducts192 (compile l.1) l.2 = true)
+    (hOk : T.LinksOk b) :
+    (∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
+      BookSem b (SemVmLinks.heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
+    (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
+      BookSem b (SemVmLinks.heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry))) :=
+  links_sound192 b h192 hcost T (fun l hl =>
+    let ⟨src, sat, ok⟩ := hSat l hl
+    ⟨src, sat, fieldSat192_of_products (h192 _ src) ok⟩) hOk
+
 end Book
 
 #assert_std_axioms lift192 book_sound192 links_sound192
+
+#assert_std_axioms checked_links_sound192
 
 end PanZk.Zkvm.SemVmField192

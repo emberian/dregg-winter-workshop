@@ -631,6 +631,34 @@ theorem framesAt_push {mem : Heap} {loc : Loc} {numSlots w prev saved depth ret 
   rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt h0] at h4
   omega
 
+/-- A call links the new record to the running stack. The high half of
+the old link supplies the depth, and the low half of the new link is
+the address of the slot after this instruction. -/
+theorem call_frames {mem : Heap} {cfg : Cfg} {loc : Loc} {x : In} {s : SbpfWordSem.St}
+    (hs : StAt mem cfg loc x s) {new saved : BitVec 64}
+    (h0 : (mem 0#64).2.toNat < 2 ^ 32)
+    (hw : rec4 mem new = (x.regs 10, ((frame4 mem x).2.1 >>> 32 + 1#64) <<< 32 ^^^ (x.cell + 1#64), x.frame, saved))
+    (sv : rec4 mem saved = (x.regs 6, x.regs 7, x.regs 8, x.regs 9))
+    (limit : ((frame4 mem x).2.1 >>> 32 + 1#64).toNat < 64)
+    (next : loc.At (x.cell + 1#64) (s.pc + 1#64)) (hp : s.pc + 1#64 < cfg.numSlots) :
+    s.frames.length + 1 < SbpfWordSem.maxCallDepth ∧
+    FramesAt mem loc cfg.numSlots new
+      (⟨s.regs 6, s.regs 7, s.regs 8, s.regs 9, s.regs 10, s.pc + 1#64⟩ :: s.frames) := by
+  have hdep := framesAt_depth hs.frames
+  have hlt : ((frame4 mem x).2.1 >>> 32).toNat < 2 ^ 32 := by
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+    have := (frame4 mem x).2.1.isLt
+    omega
+  have hd : ((frame4 mem x).2.1 >>> 32 + 1#64).toNat = s.frames.length + 1 := by
+    rw [BitVec.toNat_add, ← hdep]
+    simp only [BitVec.toNat_ofNat]
+    omega
+  refine ⟨by unfold SbpfWordSem.maxCallDepth; omega,
+    framesAt_push (depth := (frame4 mem x).2.1 >>> 32 + 1#64) (ret := x.cell + 1#64)
+      (prev := x.frame) (saved := saved) h0 ?_ ?_ hd limit next (hs.bound _ _ next hp) hp hs.frames⟩
+  · rw [hw, hs.regs 10 (by decide)]
+  · rw [sv, hs.regs 6 (by decide), hs.regs 7 (by decide), hs.regs 8 (by decide), hs.regs 9 (by decide)]
+
 /-- **`R_3` runs the word machine's calls and returns.** From inputs that stand for `s`, at a slot
 that holds a call or an exit, a lane that does not trap takes `SbpfWordSem.exec`'s step: either it
 steps to inputs that stand for the next state, with the RAM cursor and the configuration cell
@@ -657,7 +685,6 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s :
   dsimp only
   generalize (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).ret = ret at hc ⊢
   generalize (evalSrc (src rCall name (callProgOf cellOf)) x.cell x.units fuel x.carry rs).log = log at hc ⊢
-  have hdep := framesAt_depth hs.frames
   have hb := hs.bound
   have hu : zext32 (x.units + tick) = s.cu + 1#64 := by rw [units_tick (by rw [hs.units]; exact hcu), hs.units]
   have hpc : s.pc.toNat < cfg.numSlots.toNat := hs.pc
@@ -675,17 +702,8 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s :
     simp only [Bool.false_eq_true, ↓reduceIte] at hc
     obtain ⟨_, hd64, saved, new, target, hsv, hnw, htc, hst⟩ := hc
     replace htc := htg _ htc
-    have hlt : ((frame4 mem x).2.1 >>> 32).toNat < 2 ^ 32 := by
-      rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
-      have := (frame4 mem x).2.1.isLt
-      omega
-    have hd : ((frame4 mem x).2.1 >>> 32 + 1#64).toNat = s.frames.length + 1 := by
-      rw [BitVec.toNat_add, ← hdep]
-      simp only [BitVec.toNat_ofNat]
-      omega
-    have hp1' : (s.pc + 1#64).toNat < cfg.numSlots.toNat := hp1
-    have hret := hnext hp1
-    refine ⟨by unfold SbpfWordSem.maxCallDepth; omega,
+    obtain ⟨room, frames⟩ := call_frames hs h0 hnw hsv hd64 (hnext hp1) hp1
+    refine ⟨room,
       { x with cell := target, units := x.units + tick, frame := new,
                regs := setHigh x.regs (x.regs 6, x.regs 7, x.regs 8, x.regs 9) (x.regs 10 + (mem (x.cfg + 1#64)).2) },
       ?_, rfl, rfl, rfl, hst⟩
@@ -697,11 +715,7 @@ theorem call_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s :
       match j, hj with
       | 0, _ | 1, _ | 2, _ | 3, _ | 4, _ | 5, _ | 6, _ | 7, _ | 8, _ | 9, _ | 10, _ => rfl
     · exact hu
-    · refine framesAt_push (depth := (frame4 mem x).2.1 >>> 32 + 1#64) (ret := x.cell + 1#64) (prev := x.frame)
-        (saved := saved) h0 ?_ ?_ hd hd64 hret ?_ hp1 hs.frames
-      · rw [hnw, hs.regs 10 (by decide)]
-      · rw [hsv, hs.regs 6 (by decide), hs.regs 7 (by decide), hs.regs 8 (by decide), hs.regs 9 (by decide)]
-      · exact hb _ _ hret hp1
+    · exact frames
   obtain ⟨hf14, hf15, hi⟩ := hi
   cases i with
   | callImm t =>

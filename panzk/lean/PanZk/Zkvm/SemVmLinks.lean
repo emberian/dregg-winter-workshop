@@ -535,20 +535,37 @@ theorem staticEntry_eq_port {tabs : List (SemSrc × List (Nat → BitVec 64))} {
   · obtain ⟨e, he, hne⟩ := portWords_head hh hen
     exact absurd (replicate_head h he) hne
 
+/-- Recover a static read at its shifted or fixed row. An enabled port
+cannot match the padded zero entry. -/
+theorem staticLink_look {b : SemBook} {tabs : List (SemSrc × List (Nat → BitVec 64))}
+    {t : SemSrc × List (Nat → BitVec 64)} {lp : LookPort}
+    (hlp : Effect.look lp ∈ (compile t.1).effects)
+    (h : (staticLink b tabs t (lp.src, lp.pos)).Ok) (i : Nat) (hi : i < t.2.length) :
+    LookOk tabs t.2[i] i lp := by
+  intro hen
+  have hmem : (⟨lp.en, none, lp.portVals⟩ : Port) ∈ staticGroup (compile t.1) (lp.src, lp.pos) :=
+    List.mem_filterMap.mpr ⟨_, hlp, by simp [staticPortOf]⟩
+  exact staticEntry_eq_port (p := ⟨lp.en, none, lp.portVals⟩) rfl rfl hen
+    (Link.static_ok h (H := ⟨t.2, staticGroup (compile t.1) (lp.src, lp.pos)⟩) hmem i hi hen)
+
+/-- A non-adjacent call with an anchor uses the callee's row zero,
+regardless of which row the caller occupies. -/
+theorem staticLink_callRow0 {b : SemBook} {tabs : List (SemSrc × List (Nat → BitVec 64))}
+    {t : SemSrc × List (Nat → BitVec 64)} {cp : CallPort} {target : Nat}
+    (hcp : Effect.call cp ∈ (compile t.1).effects) (ha : cp.adj = false) (hr : cp.row0 = some target)
+    (h : (staticLink b tabs t (target, StaticAt.row 0)).Ok) (i : Nat) (hi : i < t.2.length) :
+    CallRow0Ok tabs t.2[i] (cp, target) := by
+  intro hen
+  have hmem : (⟨cp.en, none, cp.vals⟩ : Port) ∈ staticGroup (compile t.1) (target, StaticAt.row 0) :=
+    List.mem_filterMap.mpr ⟨_, hcp, by simp [staticPortOf, ha, hr]⟩
+  exact staticEntry_eq_port (p := ⟨cp.en, none, cp.vals⟩) rfl rfl hen
+    (Link.static_ok h (H := ⟨t.2, staticGroup (compile t.1) (target, StaticAt.row 0)⟩) hmem i hi hen)
+
 /-- **The static links give `StaticFact`.** -/
 theorem static_gives_StaticFact (b : SemBook) (tabs : List (SemSrc × List (Nat → BitVec 64)))
-    (h : ∀ t ∈ tabs, ∀ key, (staticLink b tabs t key).Ok) : StaticFact tabs := by
-  refine ⟨fun t ht i hi lp hlp hen => ?_, fun t ht i hi cp target hcp ha hr hen => ?_⟩
-  · have hmem : (⟨lp.en, none, lp.portVals⟩ : Port) ∈ staticGroup (compile t.1) (lp.src, lp.pos) :=
-      List.mem_filterMap.mpr ⟨_, hlp, by simp [staticPortOf]⟩
-    have := Link.static_ok (h t ht (lp.src, lp.pos)) (H := ⟨t.2, staticGroup (compile t.1) (lp.src, lp.pos)⟩)
-      hmem i hi hen
-    exact staticEntry_eq_port (p := ⟨lp.en, none, lp.portVals⟩) rfl rfl hen this
-  · have hmem : (⟨cp.en, none, cp.vals⟩ : Port) ∈ staticGroup (compile t.1) (target, StaticAt.row 0) :=
-      List.mem_filterMap.mpr ⟨_, hcp, by simp [staticPortOf, ha, hr]⟩
-    have := Link.static_ok (h t ht (target, StaticAt.row 0))
-      (H := ⟨t.2, staticGroup (compile t.1) (target, StaticAt.row 0)⟩) hmem i hi hen
-    exact staticEntry_eq_port (p := ⟨cp.en, none, cp.vals⟩) rfl rfl hen this
+    (h : ∀ t ∈ tabs, ∀ key, (staticLink b tabs t key).Ok) : StaticFact tabs :=
+  ⟨fun t ht i hi lp hlp => staticLink_look hlp (h t ht _) i hi,
+   fun t ht i hi cp target hcp ha hr => staticLink_callRow0 hcp ha hr (h t ht _) i hi⟩
 
 /-! ## 8. The public-table links -/
 

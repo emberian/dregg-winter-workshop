@@ -475,6 +475,15 @@ def RamEventW.Matches (V : Nat → BitVec 64) (evW : RamEventW) (ev : RamEvent) 
   V evW.addrW.id = ev.addr ∧
   V evW.valW.id = ev.val
 
+/-- A read takes its value from the reply slot selected by the
+expression's load count, after all loads in its address. -/
+theorem load_event_matches {V : Nat → BitVec 64} {enW wr : W .mask} {addr : W .u64}
+    {live : Bool} {a : Word} {ws : List (W .u64)} {resps : Nat → Word}
+    (hen : V enW.id = maskOf live) (hr : V wr.id = maskOf false) (ha : V addr.id = a)
+    (values : ∀ j, j < ws.length → V (ws.getD j ⟨0⟩).id = resps j) (j : Nat) (hj : j < ws.length) :
+    RamEventW.Matches V ⟨enW, wr, addr, ws.getD j ⟨0⟩⟩ ⟨live, false, a, resps j⟩ :=
+  ⟨hen, hr, ha, values j hj⟩
+
 /-- Pairwise match between emitted `RamEventW` wires and `TwistRam.texec`'s `List RamEvent`. -/
 inductive EventsMatch (V : Nat → BitVec 64) : List RamEventW → List RamEvent → Prop where
   | nil : EventsMatch V [] []
@@ -864,7 +873,7 @@ theorem wp_compileFExp {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool}
       · simp only [List.mem_singleton] at h2; subst h2
         exact ⟨Nat.lt_of_lt_of_le hEnLt hle12, hisWrLt, Nat.lt_of_lt_of_le haddrLt hle₂, hrespLt⟩
     · exact EventsMatch.append hevsAMatch
-        (EventsMatch.cons ⟨hEnVal, hvisWr, hvAddr, hrespVal⟩ EventsMatch.nil)
+        (EventsMatch.cons (load_event_matches hEnVal hvisWr hvAddr hRespsVal _ hidx) EventsMatch.nil)
   | .op o a b, off, n, es, hwf, hbound, hRLt, hEnLt, hstLt => by
     unfold compileFExp
     simp only [FExp.loads] at hbound

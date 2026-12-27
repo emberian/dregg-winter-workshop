@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
+import PanZk.Zkvm.GuestRoutes
 import PanZk.Zkvm.SemVmRefine
 import Dsig.Tactics.KernelDecide
 
@@ -116,6 +117,32 @@ theorem tooth_book_sound_satisfiable :
     (callerSrc, wCaller) List.mem_cons_self rfl
   rw [caller_record] at h
   exact h
+
+/-- The real call to `id` starts exactly one chain. A second copy of
+its lane has no incoming call to account for the extra execution. -/
+theorem tiny_call_accounting :
+    BookSem tinyBook (fun _ => (0#64, 0#64)) (fun _ => True) ⟨0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64, []⟩ ∧
+    GuestRoutes.runCount [(callerSrc, wCaller), (idSrc, wId)] 0 ≤ 1 ∧
+    GuestRoutes.chainCount [(callerSrc, wCaller), (idSrc, wId)] 1 ≤ 1 ∧
+    GuestRoutes.checkCalls tinyBook [(callerSrc, wCaller), (idSrc, wId), (idSrc, wId)] = false := by
+  have pass : GuestRoutes.checkCalls tinyBook [(callerSrc, wCaller), (idSrc, wId)] = true := by
+    simp only [GuestRoutes.checkCalls, Bool.and_eq_true]
+    refine ⟨⟨⟨⟨by kernel_decide, ?_⟩, ?_⟩, by kernel_decide⟩, by kernel_decide⟩
+    · simp only [List.all_cons, List.all_nil, Bool.and_eq_true, List.contains_iff_mem]
+      exact ⟨⟨List.mem_cons_self, by kernel_decide⟩,
+        ⟨List.mem_cons_of_mem _ List.mem_cons_self, by kernel_decide⟩, True.intro⟩
+    · apply beq_iff_eq.mpr
+      apply congrArg (fun ids : List Nat => ids.mergeSort (fun a b => decide (a ≤ b)))
+      kernel_decide
+  have h := GuestRoutes.checked_binding_bound (owner := 0) (target := 1) pass (by kernel_decide)
+  refine ⟨tooth_book_sound_satisfiable, h.1, h.2, ?_⟩
+  apply Bool.eq_false_iff.mpr
+  intro bad
+  simp only [GuestRoutes.checkCalls, Bool.and_eq_true, beq_iff_eq] at bad
+  have len := congrArg List.length bad.1.1.2
+  rw [List.length_mergeSort, List.length_mergeSort] at len
+  revert len
+  kernel_decide
 
 /-- **`book_sound_ports`' hypotheses hold for a two-lane trace** (`tooth_book_sound_satisfiable` with
 the lanes in tables: the lookup call is certified by the lookup, and there is no adjacent or aligned

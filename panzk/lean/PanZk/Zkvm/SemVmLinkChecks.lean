@@ -336,6 +336,17 @@ theorem aligned_rejects (S : List R) (hS : S.Nodup) (T : Trace) (t : SemSrc × L
     (by rw [hcm]; exact (T.comp t.1 p i c).isLt)
     (by rw [hh, hcm]; exact fun h => hne (BitVec.eq_of_toNat_eq h))
 
+/-- Excluding the explicit small-pass alternative for each checked column
+identifies every host word with the corresponding companion word. -/
+theorem aligned_of_columns (S : List R) (hS : S.Nodup) (T : Trace)
+    (t : SemSrc × List (Nat → BitVec 64)) (p : Port)
+    (hc : ∀ c, c < p.vals.length → ¬ (alignedCheck (R := R) T t p c).Small S) :
+    AlignedOk T t p := by
+  apply Classical.byContradiction
+  intro bad
+  obtain ⟨c, lt, small⟩ := aligned_rejects S hS T t p bad
+  exact hc c lt small
+
 /-! ## 5b. Completeness: a link that holds passes its check at every coin
 
 So a check is not small for want of passing: on a trace whose links hold, the lookup and aligned
@@ -843,6 +854,14 @@ theorem exec_empty_bad (T : Trace) (W : Nat) (hemp : (execParts T.tabs W).isEmpt
 have, the arena and hash links, ONE group check per region with a static link (its adjacent link,
 its lookup call ports with no active target, its table reads and its static groups: the hosts of
 one segment of `AdjacentLinkCo`), and every column of its aligned sponge ports. -/
+def Trace.checksWithArena (T : Trace) (b : SemBook) (arena : Link) : List (CoinCheck R) :=
+  ((execWidths T).filter fun W => !(execParts T.tabs W).isEmpty).map (fun W => (execLink T W).pointerCheck) ++
+  ([arena.pointerCheck, (hashLink T).pointerCheck] ++
+  ((T.tabs.filter fun t => !(regionLinks b T t).isEmpty).map (fun t => regionCheck b T t) ++
+   T.tabs.flatMap (fun t => ((compile t.1).alignedPorts.filter fun p => ¬ isPerm p).flatMap fun p =>
+     (List.range p.vals.length).map fun c => alignedCheck T t p c)))
+
+/-- The ordinary entry uses the arena link selected by its ABI. -/
 def Trace.checks (T : Trace) (b : SemBook) : List (CoinCheck R) :=
   ((execWidths T).filter fun W => !(execParts T.tabs W).isEmpty).map (fun W => (execLink T W).pointerCheck) ++
   ([(arenaLink T).pointerCheck, (hashLink T).pointerCheck] ++
@@ -852,9 +871,9 @@ def Trace.checks (T : Trace) (b : SemBook) : List (CoinCheck R) :=
 
 /-- A region's static link that does not hold: the region's group check is a check of the trace
 and passes on few coins. -/
-theorem region_small (S : List R) (hS : S.Nodup) (b : SemBook) (T : Trace)
+theorem region_small_with_arena (arena : Link) (S : List R) (hS : S.Nodup) (b : SemBook) (T : Trace)
     (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs) (l : Link × Bool) (hl : l ∈ regionLinks b T t)
-    (hwf : l.1.WF) (hbad : ¬ l.1.Ok) : ∃ c ∈ T.checks (R := R) b, c.Small S := by
+    (hwf : l.1.WF) (hbad : ¬ l.1.Ok) : ∃ c ∈ T.checksWithArena (R := R) b arena, c.Small S := by
   refine ⟨regionCheck b T t, ?_, region_rejects S hS b T t ht l hl hwf hbad⟩
   have hne : (!(regionLinks b T t).isEmpty) = true := by
     cases hr : regionLinks b T t with
@@ -863,25 +882,31 @@ theorem region_small (S : List R) (hS : S.Nodup) (b : SemBook) (T : Trace)
   exact List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _
     (List.mem_map.mpr ⟨t, List.mem_filter.mpr ⟨ht, hne⟩, rfl⟩)))
 
+theorem region_small (S : List R) (hS : S.Nodup) (b : SemBook) (T : Trace)
+    (t : SemSrc × List (Nat → BitVec 64)) (ht : t ∈ T.tabs) (l : Link × Bool) (hl : l ∈ regionLinks b T t)
+    (hwf : l.1.WF) (hbad : ¬ l.1.Ok) : ∃ c ∈ T.checks (R := R) b, c.Small S :=
+  region_small_with_arena (arenaLink T) S hS b T t ht l hl hwf hbad
+
 /-- **Every link of a trace holds, or one of its checks passes on few coins.** -/
-theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : LinksWF b) (T : Trace)
+theorem links_with_arena_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : LinksWF b) (T : Trace)
+    (arena : Link) (wf : arena.WF) (reads : arena.Ok → (arenaLink T).Ok)
     (hSrc : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs) :
-    T.LinksOk b ∨ ∃ c ∈ T.checks (R := R) b, c.Small S := by
+    arena.Ok ∧ T.LinksOk b ∨ ∃ c ∈ T.checksWithArena (R := R) b arena, c.Small S := by
   by_cases h1 : ∀ W, (execLink T W).Ok
   case neg =>
     obtain ⟨W, hW⟩ := Classical.not_forall.mp h1
     have hmem : W ∈ execWidths T := Classical.byContradiction fun hn => hW (execLink_ok_of_not_width T W hn)
     by_cases hemp : (execParts T.tabs W).isEmpty = true
     · obtain ⟨t, ht, hWm, hwf', hbad'⟩ := exec_empty_bad T W hemp hW
-      exact Or.inr (region_small S hS b T t ht (emptyTargetLink t W, false)
+      exact Or.inr (region_small_with_arena arena S hS b T t ht (emptyTargetLink t W, false)
         (List.mem_append_right _ (List.mem_append_left _ (List.mem_map.mpr ⟨W, hWm, rfl⟩))) hwf' hbad')
     · exact Or.inr ⟨_, List.mem_append_left _ (List.mem_map.mpr ⟨W, List.mem_filter.mpr
           ⟨hmem, by simpa using hemp⟩, rfl⟩),
         Link.pointer_rejects S hS _ (execLink_wf T W) hW⟩
-  by_cases h2 : (arenaLink T).Ok
+  by_cases h2 : arena.Ok
   case neg =>
     exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_left _ List.mem_cons_self),
-      Link.pointer_rejects S hS _ (arenaLink_wf T) h2⟩
+      Link.pointer_rejects S hS _ wf h2⟩
   by_cases h3 : (hashLink T).Ok
   case neg =>
     exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_left _ (List.mem_cons_of_mem _ List.mem_cons_self)),
@@ -896,7 +921,7 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
       have hp' : p < (compile t.1).adjPorts.length := hp
       rw [List.isEmpty_iff.mp he] at hp'
       exact absurd hp' (Nat.not_lt_zero _)
-    exact Or.inr (region_small S hS b T t ht (adjLink t, chainOf b t.1)
+    exact Or.inr (region_small_with_arena arena S hS b T t ht (adjLink t, chainOf b t.1)
       (List.mem_append_left _ (by rw [ite_eq_right hports]; exact List.mem_singleton_self _))
       (adjLink_wf b hwf t (src_of_lanes hSrc ht)) hbad)
   by_cases h5 : ∀ t ∈ T.tabs, ∀ key, (staticLink b T.tabs t key).Ok
@@ -907,7 +932,7 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
     have hkey : key ∈ staticKeys (compile t.1) := Classical.byContradiction fun hn =>
       hbad (Link.static_ok_of_no_ports (staticGroup_nil _ key hn))
     obtain ⟨p, hp, u, hu, _, _⟩ := Link.static_not_ok hbad
-    exact Or.inr (region_small S hS b T t ht (staticLink b T.tabs t key, false)
+    exact Or.inr (region_small_with_arena arena S hS b T t ht (staticLink b T.tabs t key, false)
       (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
         (List.mem_map.mpr ⟨key, hkey, rfl⟩))))
       (staticLink_wf b hwf T.tabs hSrc t ht key (List.getElem_mem hp) (ne_nil_of_lt hu)) hbad)
@@ -918,23 +943,26 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
     obtain ⟨tp, htp⟩ := Classical.not_forall.mp hk
     obtain ⟨htp, hbad⟩ := Classical.not_imp.mp htp
     obtain ⟨p, hp, u, hu, _, _⟩ := Link.static_not_ok hbad
-    exact Or.inr (region_small S hS b T t ht (tableLink t tp, false)
+    exact Or.inr (region_small_with_arena arena S hS b T t ht (tableLink t tp, false)
       (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _
         (List.mem_map.mpr ⟨tp, List.mem_filterMap.mpr ⟨_, htp, rfl⟩, rfl⟩))))
       (tableLink_wf b hwf t (src_of_lanes hSrc ht (ne_nil_of_lt hu)) tp htp) hbad)
-  by_cases h7 : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → AlignedOk T t p
-  case neg =>
-    obtain ⟨t, ht⟩ := Classical.not_forall.mp h7
-    obtain ⟨ht, hk⟩ := Classical.not_imp.mp ht
-    obtain ⟨p, hp⟩ := Classical.not_forall.mp hk
-    obtain ⟨hp, hk⟩ := Classical.not_imp.mp hp
-    obtain ⟨hperm, hbad⟩ := Classical.not_imp.mp hk
-    obtain ⟨c, hc, hsmall⟩ := aligned_rejects (R := R) S hS T t p hbad
-    exact Or.inr ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
-        (List.mem_flatMap.mpr ⟨t, ht,
-          List.mem_flatMap.mpr ⟨p, List.mem_filter.mpr ⟨hp, by simpa using hperm⟩,
-            List.mem_map.mpr ⟨c, List.mem_range.mpr hc, rfl⟩⟩⟩))), hsmall⟩
-  exact Or.inl ⟨h1, h2, h3, h4, h5, h6, h7⟩
+  by_cases small : ∃ c ∈ T.checksWithArena (R := R) b arena, c.Small S
+  · exact .inr small
+  refine .inl ⟨h2, h1, reads h2, h3, h4, h5, h6, ?_⟩
+  intro t ht p hp hperm
+  apply aligned_of_columns S hS
+  intro c hc hsmall
+  exact small ⟨_, List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
+    (List.mem_flatMap.mpr ⟨t, ht,
+      List.mem_flatMap.mpr ⟨p, List.mem_filter.mpr ⟨hp, by simpa using hperm⟩,
+        List.mem_map.mpr ⟨c, List.mem_range.mpr hc, rfl⟩⟩⟩))), hsmall⟩
+
+/-- **Every link of a trace holds, or one of its checks passes on few coins.** -/
+theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : LinksWF b) (T : Trace)
+    (hSrc : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs) :
+    T.LinksOk b ∨ ∃ c ∈ T.checks (R := R) b, c.Small S :=
+  (links_with_arena_or_small S hS b hwf T (arenaLink T) (arenaLink_wf T) id hSrc).imp_left And.right
 
 /-- **A `sem_vm` trace is in the book's semantics, or a link check passes on few coins.**
 

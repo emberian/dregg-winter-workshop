@@ -2327,6 +2327,20 @@ theorem fieldSat_of_empty (r : CompiledSemRegion) (w : Nat → BitVec 64) (hn : 
     r.FieldSat w :=
   ⟨by simp [hb], fun s hs => by simp [CompiledSemRegion.blockSlots, hn] at hs⟩
 
+/-- Strip the seal and the epilogue. The paired fold keeps the word and field
+constraints of the same lane, and sealing leaves its effect stack in place. -/
+theorem compile_sat2 (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2 ^ 64)
+    (w : Nat → BitVec 64) (hsat : (compile src).circuit.Sat w) (hfield : (compile src).FieldSat w) :
+    Sat2 w src.slotBase (run2 src) ∧ (sealStatus (runOps src)).2.effects = (runOps src).effects := by
+  obtain ⟨_, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
+  have hrR : RowsSat (runOps src).rows w := RowsSat.mono hg hs
+  have hmR : MulsSat (runOps src).muls w := fun m hm =>
+    hsat.2 m (List.mem_reverse.mpr (by
+      show m ∈ (sealStatus (runOps src)).2.muls
+      rw [(sealStatus_keep (runOps src)).2]; exact hm))
+  have hbR : BxSat (run2 src).2.bx (laneSlots w src.slotBase) := hfield.1
+  exact ⟨⟨hrR, hmR, hbR⟩, hg.effects⟩
+
 /-- **Refinement.** For every source program and every assignment satisfying its compiled circuit
 with an enabled lane: run on the lane's `(arg0, arg1, fuel_in)` and on the replies its enabled ports
 hold, the evaluator returns the lane's `ret0`, `fuel_out` and `status` words, and its log of
@@ -2338,24 +2352,18 @@ theorem compile_refines (src : SemSrc) (h1 : 1 ≤ src.cost) (h64 : src.cost < 2
     evalSrc src (w wArg0) (w wArg1) (w wFuelIn) (carryOf src w) (((compile src).effects.filterMap (portQR w)).map Prod.snd) =
       { ret := w (compile src).ret0Word, fuelOut := w (compile src).fuelOutWord,
         status := w (compile src).statusWord, log := (compile src).effects.filterMap (portQR w) } := by
-  obtain ⟨_, hs, hg, _⟩ := compile_inv src h1 h64 w hsat
-  have hrR : RowsSat (runOps src).rows w := RowsSat.mono hg hs
-  have hmR : MulsSat (runOps src).muls w := fun m hm =>
-    hsat.2 m (List.mem_reverse.mpr (by
-      show m ∈ (sealStatus (runOps src)).2.muls
-      rw [(sealStatus_keep (runOps src)).2]; exact hm))
-  have hbR : BxSat (run2 src).2.bx (laneSlots w src.slotBase) := hfield.1
+  obtain ⟨hs2, heffects⟩ := compile_sat2 src h1 h64 w hsat hfield
   obtain ⟨hmono, hfold⟩ := fold_sim2 w src.slotBase hen (tight src) (initSt src.regionId src.cost src.ncarry, x0) (inv_init _ _ _ h1 h64)
-  obtain ⟨D, hD, hsim⟩ := hfold ⟨hrR, hmR, hbR⟩
+  obtain ⟨D, hD, hsim⟩ := hfold hs2
   have hce : (compile src).effects = (runOps src).effects.reverse := by
     show (sealStatus (runOps src)).2.effects.reverse = _
-    rw [hg.effects]
+    rw [heffects]
   have hDr : (runOps src).effects = D := by
     have : (runOps src).effects = D ++ [] := hD
     rw [this, List.append_nil]
   have hinit : Rel2 w src.slotBase (initSt src.regionId src.cost src.ncarry, x0)
       (einit src (w wArg0) (w wArg1) (w wFuelIn) (carryOf src w) (((compile src).effects.filterMap (portQR w)).map Prod.snd), []) :=
-    ⟨init_rel src h64 w (fun r h => hrR r (hmono.1.1 r h)) _, rfl⟩
+    ⟨init_rel src h64 w (fun r h => hs2.1 r (hmono.1.1 r h)) _, rfl⟩
   obtain ⟨hrel0, _⟩ := hsim _ [] hinit (by simp [einit, hce, hDr])
   have hrel : Rel w (runOps src) ((tight src).foldl estepCOp (einit src (w wArg0) (w wArg1) (w wFuelIn) (carryOf src w)
       (((compile src).effects.filterMap (portQR w)).map Prod.snd), [])).1 := hrel0.rel
@@ -3029,6 +3037,23 @@ def AlignedFact (sponge : List (BitVec 64) → Prop) (tabs : List (SemSrc × Lis
   (∀ t ∈ tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → ∀ i, i < t.2.length → sponge (comp t.1 p i)) ∧
   ∀ t ∈ tabs, ∀ (i : Nat) (hi : i < t.2.length), ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p →
     p.vals.map t.2[i] = comp t.1 p i
+
+/-- The two state vectors of an aligned permutation determine its port kind. -/
+theorem isPerm_hashAl {ins outs : List Nat} (hi : ins.length = 25) (ho : outs.length = 25) :
+    isPerm ⟨wEn, none, ins ++ outs⟩ := by
+  simp [isPerm, hi, ho]
+
+/-- An emitted permutation uses the host lane itself, even if the companion
+function returns a different entry at this position. -/
+theorem AlignedFact.permutation {sponge : List (BitVec 64) → Prop}
+    {tabs : List (SemSrc × List (Nat → BitVec 64))}
+    {comp : SemSrc → Port → Nat → List (BitVec 64)} (h : AlignedFact sponge tabs comp)
+    {t : SemSrc × List (Nat → BitVec 64)} (ht : t ∈ tabs) {i : Nat} (hi : i < t.2.length)
+    {ins outs : List Nat} (he : Effect.hashAl ins outs ∈ (compile t.1).effects)
+    (hin : ins.length = 25) (hout : outs.length = 25) :
+    sponge (ins.map t.2[i] ++ outs.map t.2[i]) := by
+  rw [← List.map_append]
+  exact h.1 t ht i hi _ (List.mem_flatMap.mpr ⟨_, he, List.mem_cons_self⟩) (isPerm_hashAl hin hout)
 
 /-- **The shift check gives `hExec` on the adjacent ports.** -/
 theorem adjacent_gives_hExec (tabs : List (SemSrc × List (Nat → BitVec 64))) (h : AdjFact tabs) :

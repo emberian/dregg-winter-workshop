@@ -33,6 +33,16 @@ set_option autoImplicit false
 def EntryCell (mem : Heap) (x : In) (t p : Word) : Prop :=
   ∃ rank : Word, rank.toNat < (mem pcsCell).2.toNat ∧ (mem ((mem pcsCell).1 + rank)).1 = p ∧ t = (mem x.cfg).1 + rank
 
+/-- The two zero tests in `entryCellW` compare the requested pc with
+the indexed table read and reject a rank beyond the table. -/
+theorem entryCell_of_zeros {mem : Heap} {x : In} {rank p : Word}
+    (pc : (mem ((mem pcsCell).1 + rank)).1 ^^^ p = 0#64)
+    (bound : maskOf (!decide (rank.toNat < (mem pcsCell).2.toNat)) = 0#64) :
+    EntryCell mem x ((mem x.cfg).1 + rank) p := by
+  have ok := off_of_zero bound
+  simp only [Bool.not_eq_false', decide_eq_true_eq] at ok
+  exact ⟨rank, ok, BitVec.xor_eq_zero_iff.mp pc, rfl⟩
+
 theorem entryCell_rule (mem : Heap) (sponge : SpongeRel) (x : In) : CellRule mem sponge x entryCellW (EntryCell mem x) := by
   intro V g n es isReg dec pc bb h hn h1 h2 h3 hv hd
   unfold entryCellW badBit
@@ -70,11 +80,10 @@ theorem entryCell_rule (mem : Heap) (sponge : SpongeRel) (x : In) : CellRule mem
   obtain ⟨y1, y2⟩ := hz
   obtain ⟨p1, p2⟩ := v7 hg
   rw [show V q6.toConsPtr.id = pcsCell from v6] at p1 p2
-  rw [v10, BitVec.xor_eq_zero_iff, (v9 hg).1, show V q8.toConsPtr.id = _ from v8, p1] at y1
+  rw [v10, (v9 hg).1, show V q8.toConsPtr.id = _ from v8, p1] at y1
   rw [show V (⟨z2.id⟩ : W .u64).id = _ from v12, v11, not_mask, p2] at y2
-  have y2 := off_of_zero y2
-  simp only [Bool.not_eq_false', decide_eq_true_eq] at y2
-  exact ⟨V rank.id, y2, y1, by rw [v14, hd]⟩
+  rw [v14, hd]
+  exact entryCell_of_zeros (rank := V rank.id) y1 y2
 
 /-! ## The book's regions -/
 

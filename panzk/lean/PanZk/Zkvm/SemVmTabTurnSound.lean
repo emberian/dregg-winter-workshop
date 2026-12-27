@@ -98,6 +98,49 @@ theorem tabCells_surj (cells : List (BitVec 64)) (h : cells.length = 8) : ∃ s,
   match cells, h with
   | [a, b, c, d, e, f, g, i], _ => exact ⟨⟨a, b, c, d, e, f, g, i⟩, rfl⟩
 
+/-- The status-zero state entry binds both roots, the argument carry and
+the output spine to the cells that the tab region opened and committed. -/
+theorem tab_cell_turn (sponge : SpongeRel) (obl : Bool)
+    (mem : Heap) (lanes : List (SemSrc × (Nat → BitVec 64)))
+    (hSat : ∀ l ∈ lanes, l.1 ∈ tabTurnBook.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
+    (hExec : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).execPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ m ∈ lanes, p.vals.map l.2 = (compile m.1).record.map m.2)
+    (hArena : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).arenaPorts, (l.2 p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map l.2 = [(mem (l.2 a)).1, (mem (l.2 a)).2])
+    (hHash : ∀ l ∈ lanes, ∀ p ∈ (compile l.1).hashPorts, (l.2 p.en).getLsbD 0 = true → sponge (p.vals.map l.2))
+    (hTable : ∀ l ∈ lanes, ∀ tp, Effect.tread tp ∈ (compile l.1).effects → (l.2 tp.en).getLsbD 0 = true →
+      ∃ j < tp.tbl.length, l.2 tp.key = BitVec.ofNat 64 j ∧ tp.vals.map l.2 = tp.tbl.getD j [])
+    (we : Nat → BitVec 64)
+    (hEntrySat : (stateEntryCircuit tabTurnAbi obl).Sat we)
+    (hwe : we entryWEn = BitVec.allOnes 64)
+    (hRoot : ∃ m ∈ lanes, (stateEntryRecord tabTurnAbi obl).map we = (compile m.1).record.map m.2)
+    (hEntryArena : ∀ p ∈ stateEntryArenaPorts tabTurnAbi obl, (we p.en).getLsbD 0 = true →
+      ∃ a, p.addr = some a ∧ p.vals.map we = [(mem (we a)).1, (mem (we a)).2])
+    (hEntryReg : we entryWRegion = 0#64)
+    (hOk : we entryWStatus = 0#64)
+    (c : AuthCtx) (o : TabOp)
+    (hargs : tabArgs c o = we entryWArg0 :: we entryWArg1 :: (stateEntryArgs tabTurnAbi obl).map we) :
+    CellTurn sponge tabStepW (entryPreRoots.map we) (tabArgs c o) (entrySettledRoots.map we)
+      ((stateEntryOuts tabTurnAbi obl).map we) := by
+  obtain ⟨hC, hSettled, hOuts⟩ := (state_entry_contract tabTurnBook tabTurnAbi 0 obl tabTurnBook_anchors_ok sponge
+    (tabTurnContracts sponge) (tabTurnBook_regions sponge) mem lanes hSat hExec hArena hHash hTable we
+    hEntrySat hwe hRoot hEntryArena hEntryReg).1 hOk
+  have hpre : (entryPreRoots.map we ++ (stateEntryArgs tabTurnAbi obl).map we).take 4 = entryPreRoots.map we := by
+    simp [entryPreRoots, List.range, List.range.loop]
+  have hdrop : (entryPreRoots.map we ++ (stateEntryArgs tabTurnAbi obl).map we).drop 4 =
+      (stateEntryArgs tabTurnAbi obl).map we := by
+    simp [entryPreRoots, List.range, List.range.loop]
+  have houts : (stateEntryOuts tabTurnAbi obl).map we =
+      (List.range 3).map (spineWord mem (mem (we entryWRet0)).2) := by
+    simp only [stateEntryOuts, tabTurnAbi, List.map_map]
+    apply List.map_congr_left
+    intro j hj
+    exact hOuts j (List.mem_range.mp hj)
+  simp only [tabTurnContracts, hpre, hdrop] at hC
+  rw [hSettled, houts]
+  rw [hargs]
+  exact hC
+
 /-- **An accepted tab turn is a transition of the escrow between two committed states.**
 
 Take an accepted proof of `tabTurnBook` under its state entry: lanes satisfying their compiled
@@ -131,26 +174,9 @@ theorem tab_turn_sound (sponge : SpongeRel) (obl : Bool)
     (hargs : tabArgs c o = we entryWArg0 :: we entryWArg1 :: (stateEntryArgs tabTurnAbi obl).map we) :
     Turn (tabCellStep.sys sponge) (entryPreRoots.map we) (c, o) (entrySettledRoots.map we)
       ((stateEntryOuts tabTurnAbi obl).map we) := by
-  obtain ⟨hC, hSettled, hOuts⟩ := (state_entry_contract tabTurnBook tabTurnAbi 0 obl tabTurnBook_anchors_ok sponge
-    (tabTurnContracts sponge) (tabTurnBook_regions sponge) mem lanes hSat hExec hArena hHash hTable we
-    hEntrySat hwe hRoot hEntryArena hEntryReg).1 hOk
-  apply cellTurn_gives_turn tabCellStep sponge (c, o) tabCells_surj
-  have hpre : (entryPreRoots.map we ++ (stateEntryArgs tabTurnAbi obl).map we).take 4 = entryPreRoots.map we := by
-    simp [entryPreRoots, List.range, List.range.loop]
-  have hdrop : (entryPreRoots.map we ++ (stateEntryArgs tabTurnAbi obl).map we).drop 4 =
-      (stateEntryArgs tabTurnAbi obl).map we := by
-    simp [entryPreRoots, List.range, List.range.loop]
-  have houts : (stateEntryOuts tabTurnAbi obl).map we =
-      (List.range 3).map (spineWord mem (mem (we entryWRet0)).2) := by
-    simp only [stateEntryOuts, tabTurnAbi, List.map_map]
-    apply List.map_congr_left
-    intro j hj
-    exact hOuts j (List.mem_range.mp hj)
-  simp only [tabTurnContracts, hpre, hdrop] at hC
-  rw [hSettled, houts]
-  show CellTurn sponge tabStepW _ (tabArgs c o) _ _
-  rw [hargs]
-  exact hC
+  exact cellTurn_gives_turn tabCellStep sponge (c, o) tabCells_surj
+    (tab_cell_turn sponge obl mem lanes hSat hExec hArena hHash hTable we hEntrySat hwe hRoot
+      hEntryArena hEntryReg hOk c o hargs)
 
 /-! ## The artifact -/
 

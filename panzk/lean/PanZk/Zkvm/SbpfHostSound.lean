@@ -235,6 +235,13 @@ theorem Last.record_cells (l : Last) (O : Dig) : (l.record O).cells = l.cells O 
 def Asks (H : Dig → Dig → Dig) (tape : List CallRecord) (O : Dig) : Prop :=
   ∃ (asks : List Ask) (l : Last), tape = asks.map (Ask.record H) ++ [l.record O] ∧ ∀ a ∈ asks, a.over.length < 2 ^ 31
 
+/-- The fuel bound on the ask walk bounds each chain in the tape it
+reconstructs, including when the final invocation is the only record. -/
+theorem asks_of_walk (H : Dig → Dig → Dig) (asks : List Ask) (l : Last) (O : Dig)
+    {k : Nat} (fuel : k < 2 ^ 31) (walk : ∀ a ∈ asks, a.over.length ≤ k) :
+    Asks H (asks.map (Ask.record H) ++ [l.record O]) O :=
+  ⟨asks, l, rfl, fun a ha => Nat.lt_of_le_of_lt (walk a ha) fuel⟩
+
 theorem Asks.small {tape : List CallRecord} {O : Dig} (h : Asks H tape O) : ∀ r ∈ tape, r.Small := by
   obtain ⟨asks, l, rfl, short⟩ := h
   intro r hr
@@ -286,12 +293,10 @@ structure Hosted (H : Dig → Dig → Dig) (sponge : SpongeRel) (prog regs run O
 set_option maxHeartbeats 8000000 in
 /-- **An execution of the host's book.** What it returns names a program, an entry state, a run's root and a digest: the run is of that program from that state, ended well, was answered
 by `H`, and published the digest. Or two blocks that were hashed collide. -/
-theorem hostBook_run_sound (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
-    (h : BookSem hostBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) {prog regs run O : Dig} (hroot : rec4 mem ret = hostRoot H prog regs run O) :
-    (∃ dict cu count salt tape, Hosted H sponge prog regs run O dict cu count salt tape) ∨ Clash H sponge (hostBlocks H prog regs run O) := by
-  by_cases hno : Clash H sponge (hostBlocks H prog regs run O)
-  · exact .inr hno
-  refine .inl ?_
+theorem hosted_of_run (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
+    (h : BookSem hostBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) {prog regs run O : Dig} (hroot : rec4 mem ret = hostRoot H prog regs run O)
+    (hno : ¬ Clash H sponge (hostBlocks H prog regs run O)) :
+    ∃ dict cu count salt tape, Hosted H sponge prog regs run O dict cu count salt tape := by
   have reg : ∀ {s : SemSrc} (i : Nat), hostBook.srcs[i]? = some s → IsRegion hostBook s := fun _ h => host_region (List.mem_of_getElem? h)
   obtain ⟨K, hK⟩ : ∃ K, K + 1 = 2 ^ 31 := ⟨2 ^ 31 - 1, by decide⟩
   have hrun : RunsTo hostBook mem sponge (K + 1) (BitVec.ofNat 64 0) a0 a1 [] ret := ⟨hostBook_plain, fi, fo, by omega, h⟩
@@ -355,12 +360,19 @@ theorem hostBook_run_sound (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfue
   have hn64 : (mem 7#64).2 = BitVec.ofNat 64 (tapeCells tape).length := by rw [len, BitVec.ofNat_toNat, BitVec.setWidth_eq]
   rw [c1, hn64] at qn u4 qr
   rw [u5, u6] at u4 qr
-  refine ⟨blockAt mem 4#64, (mem 6#64).1, (mem 6#64).2, blockAt mem 8#64, tape, ⟨asks, l, rfl, fun a ha => by have := w4 a ha; omega⟩, by omega, u4.symm, fun x hx => ?_, ⟨asks, l, rfl, w5⟩⟩
+  refine ⟨blockAt mem 4#64, (mem 6#64).1, (mem 6#64).2, blockAt mem 8#64, tape, asks_of_walk H asks l O (by omega : K < 2 ^ 31) w4, by omega, u4.symm, fun x hx => ?_, ⟨asks, l, rfl, w5⟩⟩
   rcases List.mem_append.1 hx with hx | hx
   · exact qr x hx
   · rcases List.mem_cons.1 hx with rfl | hx
     · exact qn
     · exact c2 x hx
+
+theorem hostBook_run_sound (hH : IsHash H sponge) {a0 a1 fi ret fo : Word} (hfuel : fi.toNat < 2 ^ 31)
+    (h : BookSem hostBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩) {prog regs run O : Dig} (hroot : rec4 mem ret = hostRoot H prog regs run O) :
+    (∃ dict cu count salt tape, Hosted H sponge prog regs run O dict cu count salt tape) ∨ Clash H sponge (hostBlocks H prog regs run O) := by
+  by_cases hno : Clash H sponge (hostBlocks H prog regs run O)
+  · exact .inr hno
+  exact .inl (hosted_of_run hH hfuel h hroot hno)
 
 /-! ## The run that was answered -/
 
@@ -529,6 +541,23 @@ theorem hosted_run_proves {other : SpongeRel} (hH : IsHash H sponge) {a0 a1 fi r
       · exact .inr (.inl (hosts _ (List.mem_append_right _ hx)))
   · exact .inr (.of bad fun x hx => .inr (.inl (hosted.hashed x (List.mem_append_left _ hx))))
 
+/-- Join successful executions by their common run root. Both heaps
+and both sponge relations may differ. Keep the host's collision
+alternative separate from the sparse run's failure. -/
+theorem checked_host_run {other : SpongeRel} {hostMem : Heap}
+    (hH : IsHash H sponge) (otherH : IsHash H other)
+    {a0 a1 fi ret fo b0 b1 gi result go : Word} (hfuel : fi.toNat < 2 ^ 31) (gfuel : gi.toNat < 2 ^ 31)
+    (h : BookSem sparseCallBook mem sponge ⟨0#64, a0, a1, fi, ret, fo, 0#64, []⟩)
+    (host : BookSem hostBook hostMem other ⟨0#64, b0, b1, gi, result, go, 0#64, []⟩)
+    (st : Stmt) (code : 0 < st.code.length ∧ st.code.length < 2 ^ 64) (ro : st.ro.length < 2 ^ 64)
+    {run O : Dig} (root : rec4 mem ret = run)
+    (bind : rec4 hostMem result = hostRoot H (sparseProgDigest st H) (st.regsD H) run O) :
+    (∃ tape cu rows, Asks H tape O ∧ (ranFrom st rows tape cu).Proves ∧ CleanRun (ranFrom st rows tape cu)) ∨
+      Clash H other (hostBlocks H (sparseProgDigest st H) (st.regsD H) run O) ∨ Crash H sponge other (startBlocks H st) := by
+  rcases hostBook_run_sound otherH gfuel host bind with ⟨_, cu, _, _, tape, checked⟩ | clash
+  · exact (hosted_run_proves hH hfuel h st code ro root checked).imp (fun ok => ⟨tape, cu, ok⟩) Or.inr
+  · exact .inr (.inl clash)
+
 section
 variable {R : Type}
 
@@ -572,6 +601,8 @@ theorem hostBook_layouts : BookLayoutsValid hostBook := layouts_of_ok hostBook_o
 #tooth tooth_other_invocation : ∀ {b : SemBook} {mem : Heap} {sponge : SpongeRel} {K : Nat} {at_ stop : Word},
     (mem at_).1 ≠ askNumber ∨ (mem (at_ + 3#64)).2 ≠ 0#64 → ¬ AskLane b mem sponge K at_ stop := fun h lane =>
   h.elim (fun h => h lane.number) (fun h => h lane.kind)
+
+#assert_std_axioms checked_host_run
 
 end PanZk.Zkvm.SbpfHost
 

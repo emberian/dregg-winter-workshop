@@ -381,6 +381,20 @@ theorem mem_lane {mem : Heap} {sponge : SpongeRel} (x : In) (w : MemWidth) (fuel
       (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).log :=
   lane_of_bwp (MemSpec mem x w) (fun _ _ h => mem_wp h h6 h10 hw hd) hok hlog
 
+/-- On the slow branch the lane's actual final read and call hand the
+unchanged machine state to the region selected by the address. -/
+theorem mem_lane_hands {mem : Heap} {sponge : SpongeRel} (x : In) (w : MemWidth)
+    (fuel : BitVec 64) (rs : List Reply)
+    (h6 : x.idx 6 ≤ 11) (h10 : x.idx 10 ≤ 11) (hw : WidthAt x.d w) (hd : x.d.getLsbD 17 = false → x.idx 10 ≤ 10)
+    (hok : (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).status = 0#64)
+    (hlog : ∀ q ∈ (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).log, ReplyOk mem sponge q)
+    (slow : memFast mem x = false) :
+    let out := evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs
+    HandsTo x (if memVa x >>> 33 = 0#64 then rRodata else rMemSplit) out.ret out.log := by
+  have h := mem_lane x w fuel rs h6 h10 hw hd hok hlog
+  rw [MemSpec, if_neg (by rw [slow]; decide)] at h
+  exact h
+
 /-! ## The word machine's loads and stores -/
 
 open PanZk.Zkvm.SbpfWordSem (Insn Cfg Bytes Sys zext32 sext16 sext32)
@@ -489,13 +503,13 @@ theorem mem_exec {mem : Heap} {sponge : SpongeRel} {cfg : Cfg} {loc : Loc} {s : 
     rw [f17]
     cases i <;> simp only [memKind, Option.some.injEq, Prod.mk.injEq, reduceCtorEq] at hk <;> obtain ⟨rfl, rfl⟩ := hk <;>
       refine ⟨by omega, by omega, fun h => ?_⟩ <;> first | exact absurd h (by decide) | omega
+  cases hfast : memFast mem x
+  · exact .inr (mem_lane_hands x w fuel rs hidx.1 hidx.2.1 hw hidx.2.2 hok hlog hfast)
   have hl := mem_lane x w fuel rs hidx.1 hidx.2.1 hw hidx.2.2 hok hlog
   dsimp only
   generalize (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).ret = ret at hl ⊢
   generalize (evalSrc (src rMem "sbpf_mem" memProg) x.cell x.units fuel x.carry rs).log = log at hl ⊢
   unfold MemSpec at hl
-  cases hfast : memFast mem x
-  · rw [hfast] at hl; exact .inr hl
   rw [hfast] at hl
   obtain ⟨old, hacc, hstep⟩ := hl
   obtain ⟨hram, hold⟩ := hmem _ _ hacc

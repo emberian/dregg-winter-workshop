@@ -230,6 +230,12 @@ theorem recover (h : Prepared r p base xs c) (ok : Accepted r c) :
       · exact .inr bad.earlier
     · exact .inr (Located.last prev g bad)
 
+/-- Outside the located failure branch, peeling the final receipt
+recovers native validity at every position of this exact suffix. -/
+theorem native_of_receipt (h : Prepared r p base xs c) (ok : Accepted r c)
+    (clean : ¬ Located r p base xs) : Accepted r base ∧ Native r xs :=
+  (recover h ok).resolve_right clean
+
 /-- A path keeps the receiver's exact ordered operation labels and the
 post-state at every step. It can continue an arbitrary earlier path. -/
 inductive Path (p : Policy S D A O) (a : A) : List (Entry S A O) → A → Prop where
@@ -373,8 +379,50 @@ theorem commit_path {pin : K → Cursor D A → P} {k k' : K}
     · exact .inr (.inr bad)
   · exact .inr (.inl bad)
 
+/-- A recursively proved suffix can be staged and then committed with
+the same pin check as the native route. A bad layer anywhere in the
+suffix, including a disagreement about endpoints, remains located. -/
+theorem commit_receipt {pin : K → Cursor D A → P} {k k' : K}
+    (sem : Realizes r p) (h : Prepared r p base xs c)
+    (ok : r.accepted c.count.toNat c.digest) (matchesPin : pin k d = pin k' base) :
+    (k = k' ∧ d = base ∧ Accepted r base ∧ Path p d.state xs c.state) ∨
+      PinClash pin k k' d base ∨ Located r p base xs := by
+  by_cases bad : Located r p base xs
+  · exact .inr (.inr bad)
+  obtain ⟨prior, valid⟩ := native_of_receipt h (.inr ok) bad
+  rcases commit_path sem h valid matchesPin with ⟨key, start, path⟩ | clash | pair
+  · exact .inl ⟨key, start, prior, path⟩
+  · exact .inr (.inl clash)
+  · obtain ⟨front, y, rest, a, eq, w, g, f⟩ := pair
+    exact .inr (.inr ⟨front, y, rest, a, eq, w, g, .endpoints f⟩)
+
+/-- Native validation for a machine journal replays each operation on
+the statement's own pre-state and compares its proposed successor. -/
+theorem machine_native [DecidableEq A] (step : A → O → Option A)
+    (statement : O × A × A → D) (join : D → D → D) (accepted : Nat → D → Prop)
+    {entries : List (Entry (O × A × A) A O)}
+    (ok : entries.all (fun e => decide (step e.statement.2.1 e.statement.1 = some e.statement.2.2)) = true) :
+    Native (machineRegistry step statement join accepted) entries := by
+  simp only [List.all_eq_true, decide_eq_true_eq] at ok
+  exact ok
+
+theorem commit_machine [DecidableEq A] {step : A → O → Option A}
+    {statement : O × A × A → D} {join pair : D → D → D} {accepted : Nat → D → Prop}
+    {commit : A → D} {cone : Nat} {entries : List (Entry (O × A × A) A O)}
+    {pin : K → Cursor D A → P} {k k' : K}
+    (h : Prepared (machineRegistry step statement join accepted) (machinePolicy step pair commit cone) base entries c)
+    (ok : entries.all (fun e => decide (step e.statement.2.1 e.statement.1 = some e.statement.2.2)) = true)
+    (matchesPin : pin k d = pin k' base) :
+    (k = k' ∧ d = base ∧ Path (machinePolicy step pair commit cone) d.state entries c.state) ∨
+      PinClash pin k k' d base ∨ Located (machineRegistry step statement join accepted)
+        (machinePolicy step pair commit cone) base entries (PairClash (machinePolicy step pair commit cone)) :=
+  commit_path (machine_realizes step statement join pair accepted commit cone) h
+    (machine_native step statement join accepted ok) matchesPin
+
 #assert_std_axioms Prepared.count Prepared.limit Prepared.compose Prepared.stale
   fork_refused recover native_path recursive_path Path.compose resume cone_count_limit
   preflight Prepared.anchor pinned Prepared.stale_pin commit_path
+
+#assert_std_axioms commit_receipt commit_machine
 
 end PanZk.Zkvm.JournalCheckpoint

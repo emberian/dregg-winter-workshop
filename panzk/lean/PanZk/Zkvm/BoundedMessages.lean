@@ -498,20 +498,31 @@ theorem shown_is_there {n i : Nat} {d r : Δ} {p : List Δ} {t : List (Δ × Δ)
         · omega
       · exact .inr (c.more (fun _ m => List.mem_cons_of_mem _ m) fun _ m => List.mem_append_right _ m)
 
+/-- At a disputed leaf the signed row and the path both lead to the
+same root. If the indexed digests differ, the disagreement must
+already occur on a pair checked along the path. -/
+theorem clash_of_disputed_row {l : List Δ} {i : Nat} {d r : Δ} {p : List Δ} {t t' : List (Δ × Δ)}
+    (signed : Top node l r t') (lt : i < l.length) (shown : Shows node l.length i d p r t)
+    (different : l[i]? ≠ some d) : Clash node t t' :=
+  (shown_is_there node shown l t' rfl lt signed).resolve_left different
+
 /-- **A part that its path shows is the state's part at that place**, whoever sent it. `parts` are the state's, whose root `r` the committee signed: each is hashed with its number. Otherwise two different
 inputs of a hash with one digest are named, one of what was sent and one of the state's own. -/
 theorem a_part_is_of_the_state {Part : Type} (leaf : Nat × Part → Δ) {parts : List Part} {i : Nat} {part : Part} {p : List Δ} {r : Δ} {t t' : List (Δ × Δ)}
     (signed : Top node (parts.mapIdx fun i x => leaf (i, x)) r t') (lt : i < parts.length) (shown : Shows node parts.length i (leaf (i, part)) p r t) :
     parts[i]? = some part ∨ Clash node t t' ∨ Clash leaf [(i, part)] (parts.mapIdx fun i x => (i, x)) := by
   classical
-  rcases shown_is_there node shown _ _ (by simp) lt signed with e | c
-  · rw [List.getElem?_mapIdx, List.getElem?_eq_getElem lt] at e
+  let row := parts.mapIdx fun j x => leaf (j, x)
+  by_cases e : row[i]? = some (leaf (i, part))
+  · unfold row at e
+    rw [List.getElem?_mapIdx, List.getElem?_eq_getElem lt] at e
     have same : leaf (i, parts[i]) = leaf (i, part) := Option.some.inj e
     by_cases eq : parts[i] = part
     · exact .inl (by rw [List.getElem?_eq_getElem lt, eq])
     · refine .inr (.inr ⟨(i, part), List.mem_singleton.2 rfl, (i, parts[i]), ?_, fun h => eq (Prod.mk.inj h).2.symm, same.symm⟩)
       exact List.mem_mapIdx.2 ⟨i, lt, rfl⟩
-  · exact .inr (.inl c)
+  · exact .inr (.inl (clash_of_disputed_row node (i := i) (p := p) (d := leaf (i, part)) signed (by simpa [row] using lt)
+      (by simpa [row] using shown) e))
 
 end Parts
 

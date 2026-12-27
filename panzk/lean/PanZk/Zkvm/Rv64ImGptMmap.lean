@@ -1507,6 +1507,31 @@ def ArenaHostsObj8 (arena : Heap) (objPtr : BitVec 64) (loQuad hiQuad : Hash256)
   arena (objPtr + 2#64) = (hiQuad.1, hiQuad.2.1) ∧
   arena (objPtr + 3#64) = (hiQuad.2.2.1, hiQuad.2.2.2)
 
+/-- The two cells read by `hashReadW`. -/
+def mmapQuad (arena : Heap) (p : BitVec 64) : Hash256 :=
+  ((arena p).1, (arena p).2, (arena (p ^^^ 1#64)).1, (arena (p ^^^ 1#64)).2)
+
+private theorem mmap_next (p : BitVec 64) (even : p.toNat % 2 = 0) : p ^^^ 1#64 = p + 1#64 := by
+  have hd : (p.toNat ^^^ 1) / 2 ^ 1 = p.toNat / 2 ^ 1 ^^^ 1 / 2 ^ 1 := Nat.xor_div_two_pow
+  have hm : (p.toNat ^^^ 1) % 2 ^ 1 = p.toNat % 2 ^ 1 ^^^ 1 % 2 ^ 1 := Nat.xor_mod_two_pow
+  rw [show 1 / 2 ^ 1 = 0 from rfl, Nat.xor_zero] at hd
+  rw [show p.toNat % 2 ^ 1 = 0 from even, Nat.zero_xor] at hm
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_xor, BitVec.toNat_add, show (1#64).toNat = 1 from rfl]
+  have := p.isLt
+  omega
+
+/-- The hash reader uses XOR for the second cell of each quad. Even
+alignment therefore matters for the sequential load interface. -/
+theorem arenaHosts_of_quads (arena : Heap) (p : BitVec 64) (even : p.toNat % 2 = 0) :
+    ArenaHostsObj8 arena p (mmapQuad arena p) (mmapQuad arena (p + 2#64)) := by
+  have e2 : (p + 2#64).toNat % 2 = 0 := by
+    rw [BitVec.toNat_add, show (2#64).toNat = 2 from rfl]
+    omega
+  unfold ArenaHostsObj8 mmapQuad
+  rw [mmap_next p even, mmap_next _ e2, BitVec.add_assoc]
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
 theorem readArenaWord64_of_hostsObj8 {arena : Heap} {objPtr : BitVec 64} {loQuad hiQuad : Hash256}
     (hHost : ArenaHostsObj8 arena objPtr loQuad hiQuad)
     (wIdx : BitVec 64) (hlt : wIdx.toNat < 8) :
@@ -1526,6 +1551,33 @@ theorem readArenaWord64_of_hostsObj8 {arena : Heap} {objPtr : BitVec 64} {loQuad
   · rw [hwEq 5 hk]; simp [readArenaWord64, proofObjWord8, h2]
   · rw [hwEq 6 hk]; simp [readArenaWord64, proofObjWord8, h3]
   · rw [hwEq 7 hk]; simp [readArenaWord64, proofObjWord8, h3]
+
+/-- The two active reads used to form the entry's object hash. For
+every in-range word the load and the hash see the same value. Alignment
+is a layout obligation of the supplied page, independent of its length. -/
+theorem mmap_object_reads {arena : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
+    {V : Nat → BitVec 64} {g : W .mask} {n : Nat} {es : ESt} {p : W .u64}
+    (hp : p.id < n) (even : (V p.id).toNat % 2 = 0) :
+    SemBWP arena sponge CallOk V g true n es
+      (do let lo ← hashReadW p.toHashPtr
+          let hi ← hashReadW (← addKW p 2#64).toHashPtr
+          pure (lo, hi))
+      (fun q _ _ => ∀ i : BitVec 64, i.toNat < 8 →
+        readArenaWord64 arena (V p.id) i =
+          proofObjWord8 (V q.1.1.id, V q.1.2.1.id, V q.1.2.2.1.id, V q.1.2.2.2.id)
+            (V q.2.1.id, V q.2.2.1.id, V q.2.2.2.1.id, V q.2.2.2.2.id) i.toNat) := by
+  refine (bwp_hashReadW (p := p.toHashPtr) hp).step ?_
+  intro lo n1 es1 _ ⟨a, _, _, _, _, hLo, _⟩
+  refine (SemBWP.of_semWP (wp_addKW (a := p) (k := 2#64) (by omega))).step ?_
+  intro base n2 es2 _ ⟨_, b, _, value⟩
+  refine (bwp_hashReadW (p := base.toHashPtr) b).step ?_
+  intro hi n3 es3 _ ⟨_, _, _, _, _, hHi, _⟩
+  refine SemBWP.pure fun _ _ _ i bound => ?_
+  obtain ⟨l0, l1, l2, l3⟩ := hLo rfl
+  obtain ⟨h0, h1, h2, h3⟩ := hHi rfl
+  dsimp only [W.toHashPtr] at l0 l1 l2 l3 h0 h1 h2 h3 ⊢
+  rw [l0, l1, l2, l3, h0, h1, h2, h3, value]
+  exact readArenaWord64_of_hostsObj8 (arenaHosts_of_quads arena (V p.id) even) i bound
 
 private theorem expr_lit_natVal_eq {a b : Nat}
     (h : PanZk.ZkLean.Expr.lit (.natVal a) = PanZk.ZkLean.Expr.lit (.natVal b)) : a = b := by
@@ -1933,6 +1985,8 @@ theorem tooth_sem_x0_overwrite_immune :
     out.log = [(.alloc [(readReg regsOut 10, readReg regsOut 11), (readReg regsOut 12, pcOut)], [200#64])] := by
   simp only [rv64StaticBbDemoSrc, SemM.region, region_eq_direct]
   decide +kernel
+
+#assert_std_axioms mmap_object_reads
 
 end PanZk.Zkvm.Rv64ImGptMmap
 

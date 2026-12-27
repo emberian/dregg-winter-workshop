@@ -306,6 +306,24 @@ def depth : Nat := 16
 
 theorem tallyBook_anchors_ok : checkBookAnchors (tallyBook depth) 0 = true := by decide +kernel
 
+/-- Specialize the verified region contracts to the root record. The
+recursive visit, including its returned hash pointer, is justified by
+the call derivation in the book. -/
+theorem tally_run {mem : Heap} {sponge : SpongeRel} {r : SRec}
+    (h : BookSem (tallyBook depth) mem sponge r) (entry : r.region = 0#64) (ok : r.status = 0#64) :
+    RunsDag sponge (tallyP depth) mem r.arg0 r.arg1 r.ret :=
+  prove_sembook_sound (tallyBook depth) 0 tallyBook_anchors_ok sponge (tallyContracts depth sponge)
+    (tallyBook_regions depth (by decide) sponge) mem r h entry ok
+
+/-- At the book boundary the two pointers name a transition of the
+tally program, with the blocks queried in this very execution. -/
+theorem tally_record_transition {mem : Heap} {sponge : SpongeRel} {r : SRec}
+    {H : Block → Dig} (hH : SpongeFn sponge H) (hlen : ∀ b, b.length = 8 → (H b).length = 4)
+    (h : BookSem (tallyBook depth) mem sponge r) (entry : r.region = 0#64) (ok : r.status = 0#64) :
+    RootTransition sponge H (tallyP depth) (hashRec mem r.arg0) r.arg1 (hashRec mem r.ret) := by
+  obtain ⟨_, run⟩ := tally_run h entry ok
+  exact runsDag_transition hH hlen run
+
 /-- **An accepted proof of the emitted book.** From the links and rows of a trace under the
 root-bound entry (`SemVmRootBound.root_bound_trace_sound`'s hypotheses): on status `0` the settled
 root is a `RootTransition` of `tallyP` from `pre_root`, and for every tree `t` that `pre_root`
@@ -339,12 +357,37 @@ theorem tally_sound (T : Trace) (rounds : Nat) (dom : UInt8)
     exact (transition_on_tree (spongeOf_fn _) hlen ht hr).imp_right (.of_broken asked)
   · exact Or.inr (.of_broken asked (hc.mono fun b hb => List.mem_append_left _ hb))
 
+theorem tally_linksWF : LinksWF (tallyBook depth) := by kernel_decide
+
+/-- The tally conclusion from the entry-specific link checks, outside
+their small-pass alternative. No link facts are supplied by the caller. -/
+theorem tally_of_checks {R : Type} [Dsig.Piop.LawfulIntegralDomain R] [DecidableEq R]
+    (S : List R) (hS : S.Nodup) (T : Trace) (rounds : Nat) (dom : UInt8)
+    (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ (tallyBook depth).srcs ∧ (SemReg.compile l.1).circuit.Sat l.2 ∧
+      (SemReg.compile l.1).FieldSat l.2)
+    (hEntrySat : (rootBoundEntryCircuit T.obl).Sat T.entry)
+    (good : ¬ ∃ c ∈ (regionTrace T).checksWithArena (R := R) (tallyBook depth) (rootBoundArenaLink T), c.Small S)
+    (hReal : ∀ io, T.spongeRel io → SpongeReal rounds dom io ∨ PermReal rounds io)
+    (hwe : T.entry entryWEn = BitVec.allOnes 64) (hcopy : T.RootCopy entryRecord)
+    (hReg : T.entry entryWRegion = 0#64) :
+    (T.entry entryWStatus = 0#64 →
+      RootTransition T.spongeRel (spongeOutOf rounds dom) (tallyP depth) (entryPreRoots.map T.entry)
+        (T.entry entryWArg1) (entrySettledRoots.map T.entry) ∧
+      ∀ t : Tree depth, WellSized depth t → root (spongeOutOf rounds dom) depth t = entryPreRoots.map T.entry →
+        entrySettledRoots.map T.entry = root (spongeOutOf rounds dom) depth (tally depth t (T.entry entryWArg1)) ∨
+          AskedAlike T.spongeRel (spongeOutOf rounds dom) (pathBlocks (spongeOutOf rounds dom) depth t (T.entry entryWArg1))) ∧
+    (T.entry entryWStatus ≠ 0#64 → entrySettledRoots.map T.entry = entryPreRoots.map T.entry) :=
+  tally_sound T rounds dom hSat hEntrySat
+    (rootBoundLinks_of_checks S hS T _ tally_linksWF (fun l hl => (hSat l hl).1) good) hReal hwe hcopy hReg
+
 /-- The `SVR1` bytes Rust loads. -/
 def tallyRootBook : ByteArray := encodeRootBoundBook (tallyBook depth)
 
 /-- The digest that names the book in a statement. -/
 def tallyDigest : List UInt8 :=
   Dsig.Emit.turboShake256List tallyRootBook.data.toList SemVmBookDigest.bookDomain SemVmBookDigest.digestBytes
+
+#assert_std_axioms tally_record_transition tally_of_checks
 
 end PanZk.Zkvm.SemVmDagTally
 

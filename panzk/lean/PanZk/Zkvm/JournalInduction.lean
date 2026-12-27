@@ -107,6 +107,20 @@ def Continuous (before after : S → State) : History S → Prop
   | .first _ => True
   | .append xs y => Continuous before after xs ∧ finish after xs = before y
 
+/-- Check adjacent endpoints on the caller's chosen history. The
+digest alone does not say that two successive statements compose. -/
+def checkBoundaries [DecidableEq State] : History S → Bool
+  | .first _ => true
+  | .append xs y => checkBoundaries xs && decide (finish after xs = before y)
+
+theorem continuous_of_boundaries [DecidableEq State] (xs : History S)
+    (ok : checkBoundaries before after xs = true) : Continuous before after xs := by
+  induction xs with
+  | first x => trivial
+  | append xs y ih =>
+    rw [checkBoundaries, Bool.and_eq_true, decide_eq_true_eq] at ok
+    exact ⟨ih ok.1, ok.2⟩
+
 inductive Run (legal : State → State → Prop) : Nat → State → State → Prop where
   | first {a b} : legal a b → Run legal 1 a b
   | append {n a b c} : Run legal n a b → legal b c → Run legal (n+1) a c
@@ -128,5 +142,16 @@ theorem application_sound (legal : State → State → Prop)
       exact .append (ih c valid.1) next
   · exact Or.inr bad
 
+/-- Digest acceptance and the client's endpoint scan together give a
+run, retaining all of the journal's local failure cases. -/
+theorem checked_application [DecidableEq State] (legal : State → State → Prop)
+    (realizes : ∀ x, r.valid x → legal (before x) (after x))
+    (xs : History S) (scan : checkBoundaries before after xs = true)
+    (ok : r.accepted xs.count (head r xs)) :
+    Run legal xs.count (start before xs) (finish after xs) ∨ Failure r xs :=
+  application_sound r before after legal realizes xs (continuous_of_boundaries before after xs scan) ok
+
 #assert_std_axioms journal_sound application_sound
+#assert_std_axioms checked_application
+
 end PanZk.Zkvm.JournalInduction

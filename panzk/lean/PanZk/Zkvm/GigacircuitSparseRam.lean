@@ -103,6 +103,52 @@ theorem tree_cancelled_sparse_ram_sound (T : RamPcdTree) (hver : T.TreeVerified)
   rw [hact, hact, List.length_map, List.length_map] at hsz
   exact hsz
 
+/-- Input to bottom-up verification. A leaf contains the actual
+dictionary and operation records. No intermediate boundary is trusted. -/
+inductive ShardTree where
+  | leaf (dict : List DictRec) (ops : List OpRec)
+  | merge (left right : ShardTree)
+
+def ShardTree.verify : ShardTree → Option RamPcdTree
+  | .leaf dict ops =>
+    if shardCheck dict ops then some (.leaf (dict.map (·.slot)) (ops.map OpRec.toOp)) else none
+  | .merge l r => do
+    let left ← l.verify
+    let right ← r.verify
+    let pair ← mergeBoundarySlots left.slots right.slots
+    return .merge left right pair.1 pair.2
+
+theorem ShardTree.verified {input : ShardTree} {t : RamPcdTree}
+    (ok : input.verify = some t) : t.TreeVerified := by
+  induction input generalizing t with
+  | leaf dict ops =>
+    rw [verify] at ok
+    split at ok
+    · rename_i pass
+      cases ok
+      exact shardCheck_sound dict ops pass
+    · cases ok
+  | merge l r ihl ihr =>
+    simp only [verify, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at ok
+    obtain ⟨left, hl, right, hr, ⟨s, c⟩, hm, rfl⟩ := ok
+    exact ⟨ihl hl, ihr hr, hm⟩
+
+/-- Verification supplies the entire premise of the composition theorem,
+including the cancelled entries and the order of the leaf operations. -/
+theorem ShardTree.sound {input : ShardTree} {T : RamPcdTree} (ok : input.verify = some T) :
+    ShardRefinesRam T.slots T.flattenOps ∧
+    T.slots.length ≤ T.sumLeafBoundaryLen ∧
+    (∀ (γ : BinExt320) (enc : RamEntry → BinExt320),
+      T.AllLeafPreNonzero γ enc →
+      evalRamDictProd γ enc (preDict T.slots) ≠ CommRingOps.zero ∧
+      sparseRamAcc γ enc T.slots = T.prodLeafAccs γ enc) ∧
+    (∀ (enc : RamEntry → BinExt320) (claimed actual : List RamEntry),
+      ¬ (claimed.map enc).Perm (actual.map enc) →
+      (BinExt320.elems.filter fun γ =>
+        decide (evalRamDictProd γ enc claimed = evalRamDictProd γ enc actual)).length ≤
+        max claimed.length actual.length) :=
+  tree_cancelled_sparse_ram_sound T (ShardTree.verified ok)
+
 /-- In-circuit merge row witness (`prov`: `1 = OnlyL`, `2 = OnlyR`, `3 = BothLR`). -/
 structure MergeRowWitness where
   addr : Nat
@@ -316,7 +362,7 @@ theorem tooth_stale_read_across_shards_fails_cancellation
     exact hsz
 
 #assert_std_axioms mergeBoundarySlots_cancel_perm mergeBoundarySlots_refines_seq
-#assert_std_axioms mergeBoundarySlots_acc_cancel tree_cancelled_sparse_ram_sound
+#assert_std_axioms mergeBoundarySlots_acc_cancel tree_cancelled_sparse_ram_sound ShardTree.sound
 #assert_std_axioms tooth_stale_read_across_shards_fails_cancellation
 
 /-! ## 4. Single-Source Lean-Authored `SemBook`s (`gigacircuitSparseRamShardBook` & `gigacircuitSparseRamMergeBook`) -/

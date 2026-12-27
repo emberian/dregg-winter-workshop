@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import PanZk.Zkvm.SemVmLinks
+import PanZk.Zkvm.SemVmLinkChecks
 import Dsig.Tactics.StdAxioms
 
 /-! # `PanZk.Zkvm.SemVmRootBound` — an entry that opens `pre_root`, and what a book reads through it
@@ -512,6 +512,31 @@ structure RootBoundLinksOk (T : Trace) (b : SemBook) : Prop where
   static : ∀ t ∈ T.tabs, ∀ key, (staticLink b T.tabs t key).Ok
   table : ∀ t ∈ T.tabs, ∀ tp, Effect.tread tp ∈ (compile t.1).effects → (tableLink t tp).Ok
   aligned : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, ¬ isPerm p → AlignedOk T t p
+
+/-- The four entry ports each contribute an address and two data words.
+Every other host is the corresponding host of the shifted region trace. -/
+theorem rootBoundArenaLink_wf (T : Trace) : (rootBoundArenaLink T).WF := by
+  have wf := arenaLink_wf (regionTrace T)
+  refine ⟨fun H hH hn p hp => ?_, wf.2⟩
+  rcases List.mem_cons.mp hH with rfl | hr
+  · change p ∈ rootBoundArenaPorts T.obl at hp
+    simp only [rootBoundArenaPorts, preRootPorts, entryArenaPorts, List.cons_append, List.nil_append,
+      List.mem_cons, List.not_mem_nil, or_false] at hp
+    rcases hp with rfl | rfl | rfl | rfl <;> rfl
+  · exact wf.1 H hr hn p hp
+
+/-- Run the same link checks with the root-bound arena host in position
+zero. In particular the pre-root reads share the regions' arena. -/
+theorem rootBoundLinks_of_checks {R : Type} [Dsig.Piop.LawfulIntegralDomain R] [DecidableEq R]
+    (S : List R) (hS : S.Nodup) (T : Trace) (b : SemBook) (hwf : LinksWF b)
+    (hSrc : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs)
+    (good : ¬ ∃ c ∈ (regionTrace T).checksWithArena (R := R) b (rootBoundArenaLink T), c.Small S) :
+    RootBoundLinksOk T b := by
+  have tail : (rootBoundArenaLink T).Ok → (arenaLink (regionTrace T)).Ok :=
+    fun h k hk p hp u hu hen => h (k + 1) (Nat.succ_lt_succ hk) p hp u hu hen
+  obtain ⟨arena, links⟩ := (links_with_arena_or_small S hS b hwf (regionTrace T)
+    (rootBoundArenaLink T) (rootBoundArenaLink_wf T) tail hSrc).resolve_right good
+  exact ⟨links.exec, arena, links.hash, links.adj, links.static, links.table, links.aligned⟩
 
 theorem regionTrace_linksOk {T : Trace} {b : SemBook} (h : RootBoundLinksOk T b) : (regionTrace T).LinksOk b where
   exec := h.exec

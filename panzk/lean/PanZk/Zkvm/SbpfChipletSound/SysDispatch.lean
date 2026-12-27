@@ -193,6 +193,14 @@ theorem recorded_not_served {h : BitVec 64} (hi : isRecordedN h = true) : (isMem
 section
 variable {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} {es : ESt}
 
+/-- The bad bit for a read-only slice tests both unsigned wraparound
+and the inclusive last byte against the end of the window. -/
+theorem placeOk_of_bad_clear {base size va len1 : BitVec 64}
+    (clear : (decide ((va - base + len1).toNat < (va - base).toNat) ||
+      !decide ((va - base + len1).toNat < size.toNat)) = false) : PlaceOk base size va len1 := by
+  rw [Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_false_iff_not, decide_eq_true_eq] at clear
+  exact ⟨Nat.le_of_not_lt clear.1, clear.2⟩
+
 theorem wp_placeW {roVaddr roLen va len1 : W .u64} (h1 : roVaddr.id < n) (h2 : roLen.id < n) (h3 : va.id < n)
     (h4 : len1.id < n) :
     SemWP V g gVal n es (placeW roVaddr roLen va len1) (fun p n' _ =>
@@ -223,9 +231,8 @@ theorem wp_placeW {roVaddr roLen va len1 : W .u64} (h1 : roVaddr.id < n) (h2 : r
   refine SemWP.pure fun _ _ _ => ⟨by omega, by dsimp only; omega, by dsimp only; omega, by dsimp only; omega, hr, ?_, _, v9, ?_⟩
   · dsimp only; rw [v5, hr, maskOf_getLsbD_zero, v3]; rfl
   · intro ht
-    rw [Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_false_iff_not, decide_eq_true_eq] at ht
     rw [v4, v3] at ht
-    exact ⟨by omega, ht.2⟩
+    exact placeOk_of_bad_clear ht
 
 private theorem wp_is {h : W .u64} {c : BitVec 64} (hh : h.id < n) :
     SemWP V g gVal n es (do let k ← constW c; eqW h k) (fun w n' _ =>

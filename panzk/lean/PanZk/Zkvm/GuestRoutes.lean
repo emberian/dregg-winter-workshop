@@ -180,6 +180,104 @@ theorem binding_bound {book : SemBook} {runs starts : Nat → Nat} (hb : CallBou
   rw [hi]
   simpa [hn] using hr
 
+/-! ## Counting calls on executed lanes
+
+Use an occurrence of a lane for each invocation, in the child's own
+region range before relocation. An active call contributes its actual
+callee word. A non-adjacent call starts a new chain, while an adjacent
+one only increases the number of runs. -/
+
+abbrev Lane := SemSrc × (Nat → BitVec 64)
+
+def destinations (adj : Bool) (l : Lane) : List Nat :=
+  (SemReg.compile l.1).effects.filterMap fun
+    | .call cp => if cp.adj == adj && l.2 cp.en == BitVec.allOnes 64 then
+        some (l.2 cp.callee).toNat else none
+    | _ => none
+
+def runCount (ls : List Lane) (id : Nat) : Nat :=
+  (ls.map fun l => l.1.regionId).count id
+
+def chainCount (ls : List Lane) (id : Nat) : Nat :=
+  (0 :: ls.flatMap (destinations false)).count id
+
+/-- Charge each invocation separately, before summing. Extensions need
+an adjacent site and (outside entry) a head that can take a first step.
+The sorted lists compare multiplicities, including the one external call. -/
+def checkCalls (book : SemBook) (ls : List Lane) : Bool :=
+  let sites := (sites? book).getD []
+  let starts := 0 :: ls.flatMap (destinations false)
+  let next := ls.flatMap (destinations true)
+  (sites? book).isSome &&
+    ls.all (fun l => book.srcs.contains l.1 && l.2 wEn == BitVec.allOnes 64) &&
+    (ls.map fun l => l.1.regionId).mergeSort == (starts ++ next).mergeSort &&
+    ls.all (fun l => (destinations false l).all fun id =>
+      decide ((destinations false l).count id ≤ ((headsFor sites id).map (·.owner)).count l.1.regionId)) &&
+    next.all fun id =>
+      (id == 0 && sites.any fun s => s.adj && s.target == id) ||
+      (headsFor sites id).any (mayLoop sites id)
+
+private theorem charges_cons (l : Lane) (ls : List Lane) (owners : List Nat) :
+    (owners.map (runCount (l :: ls))).sum = owners.count l.1.regionId + (owners.map (runCount ls)).sum := by
+  induction owners with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.map_cons, List.sum_cons, ih, List.count_cons, List.map_cons, List.sum_cons]
+    have step : runCount (l :: ls) x = runCount ls x + if l.1.regionId == x then 1 else 0 := by
+      simp only [runCount, List.map_cons, List.count_cons]
+    rw [step, Bool.beq_comm (a := x) (b := l.1.regionId)]
+    omega
+
+private theorem charges_bound (ls : List Lane) (id : Nat) (owners : List Nat)
+    (ok : ∀ l ∈ ls, id ∈ destinations false l → (destinations false l).count id ≤ owners.count l.1.regionId) :
+    (ls.flatMap (destinations false)).count id ≤ (owners.map (runCount ls)).sum := by
+  induction ls with
+  | nil =>
+    simp only [List.flatMap_nil, List.count_nil]
+    exact Nat.zero_le _
+  | cons l ls ih =>
+    rw [List.flatMap_cons, List.count_append, charges_cons]
+    apply Nat.add_le_add _ (ih fun a ha => ok a (List.mem_cons_of_mem _ ha))
+    by_cases m : id ∈ destinations false l
+    · exact ok l List.mem_cons_self m
+    · rw [List.count_eq_zero.mpr m]; exact Nat.zero_le _
+
+theorem callBounds_of_lanes {book : SemBook} {ls : List Lane} (ok : checkCalls book ls = true) :
+    CallBounds book (runCount ls) (chainCount ls) := by
+  simp only [checkCalls, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨⟨⟨_, _⟩, balance⟩, charge⟩, extend⟩ := ok
+  let ids := ls.map fun l => l.1.regionId
+  let starts := 0 :: ls.flatMap (destinations false)
+  let next := ls.flatMap (destinations true)
+  have perm : ids.Perm (starts ++ next) := by
+    have h := (List.mergeSort_perm ids (fun a b => decide (a ≤ b))).symm
+    change ids.mergeSort = (starts ++ next).mergeSort at balance
+    rw [balance] at h
+    exact h.trans (List.mergeSort_perm _ _)
+  intro id
+  constructor
+  · have bound := charges_bound ls id
+      ((headsFor ((sites? book).getD []) id).map (·.owner)) (fun l hl => charge l hl id)
+    unfold chainCount
+    rw [List.count_cons]
+    by_cases z : id = 0
+    · subst id
+      simpa [Nat.add_comm] using Nat.add_le_add_left bound 1
+    · simpa [z, Ne.symm z] using bound
+  · intro more
+    have count := (List.perm_iff_count.mp perm) id
+    rw [List.count_append] at count
+    change starts.count id < ids.count id at more
+    have pos : 0 < next.count id := by omega
+    have ex := extend id (List.count_pos_iff.mp pos)
+    simpa only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, List.any_eq_true] using ex
+
+/-- Physical invocation and chain counts of each selected binding. -/
+theorem checked_binding_bound {book : SemBook} {ls : List Lane}
+    (ok : checkCalls book ls = true) {owner target : Nat} (chosen : (owner, target) ∈ bindings book) :
+    runCount ls owner ≤ 1 ∧ chainCount ls target ≤ 1 :=
+  binding_bound (callBounds_of_lanes ok) chosen
+
 /- Regression: 0 → 1 → 2, where 2 loops and calls 3. Region 3 has
 a unique call site but its owner can execute that site repeatedly. -/
 private def fixture (extra : List SOp) : SemBook :=

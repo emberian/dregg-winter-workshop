@@ -310,6 +310,13 @@ def DictPart (mem : Heap) (st : Stmt) : Prop :=
     st.dict.length = (mem 9#64).1.toNat ∧ st.dict.Pairwise (fun s t => s.addr.toNat < t.addr.toNat) ∧
       ∀ k t, st.dict[k]? = some t → RowOk mem cfg (mem 9#64).2 ((mem 9#64).2 + (mem 9#64).1 <<< 1 + (mem 10#64).1 <<< 1) k t
 
+/-- The first execution call carries the zero frame pointer. Its stack
+therefore represents the frames of every allowed initial state. -/
+theorem entry_frames {st : Stmt} {m : Bytes} {s : SbpfWordSem.St} (start : st.Starts m s)
+    (mem : Heap) (loc : Loc) (slots : Word) : FramesAt mem loc slots 0#64 s.frames := by
+  rw [start.frames]
+  rfl
+
 /-- **A statement from what an entry shows of its header**, whatever digests it used for that. -/
 theorem proves_of_facts {b : SemBook} [ExecBook b] {mem : Heap} {sponge : SpongeRel} {st : Stmt} (sized : st.Sized) {K : Nat}
     (hK : K + 1 = 2 ^ 31) {first roBase roLen roVaddr c out : Word} (hok : HeaderCore mem) (xver : (mem 0#64).2 = st.ver.toWord)
@@ -383,7 +390,7 @@ theorem proves_of_facts {b : SemBook} [ExecBook b] {mem : Heap} {sponge : Sponge
     · rw [hstart.pc]
       show st.entry.toNat < st.numSlots.toNat
       rw [← xn, hN]; exact hent0
-    · rw [hstart.frames]; rfl
+    · exact entry_frames hstart mem loc cfg.numSlots
     · show mem c = _
       rw [c0, hdec]; exact congrArg _ xn
     · show mem (c + 1#64) = _

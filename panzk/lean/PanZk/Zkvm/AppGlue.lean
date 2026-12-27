@@ -362,6 +362,57 @@ def GlueProgram.WF (P : GlueProgram) : Prop :=
   P.firstResp + (P.body.map GlueStmt.respCount).sum ≤ P.nvars ∧
   ∀ st ∈ P.body, st.WF P.resultVar P.firstReq
 
+/-- The expression scan rejects loads. A store also reserves the
+request registers by bounding every variable in its value. -/
+def scanExpr (limit : Option Nat) : FExp → Bool
+  | .const _ => true
+  | .var i => match limit with | none => true | some n => decide (i < n)
+  | .load _ => false
+  | .op _ a b | .mul a b | .cmp _ a b => scanExpr limit a && scanExpr limit b
+  | .shift _ a _ => scanExpr limit a
+
+theorem scanExpr_free (e : FExp) : scanExpr none e = true ↔ MemFreeE e := by
+  induction e <;> simp [scanExpr, MemFreeE, *]
+
+theorem scanExpr_store (n : Nat) (e : FExp) :
+    scanExpr (some n) e = true ↔ MemFreeE e ∧ varsBelow n e := by
+  induction e <;> simp [scanExpr, MemFreeE, varsBelow, *, and_assoc, and_left_comm, and_comm]
+
+def scanPure (res : Nat) : FStmt → Bool
+  | .skip => true
+  | .assign i e => decide (i ≠ res) && scanExpr none e
+  | .store _ _ => false
+  | .seq a b => scanPure res a && scanPure res b
+  | .ite c a b => scanExpr none c && scanPure res a && scanPure res b
+  | .while _ c b => scanExpr none c && scanPure res b
+
+theorem scanPure_iff (res : Nat) (s : FStmt) :
+    scanPure res s = true ↔ MemFree s ∧ NoWrite res s := by
+  induction s <;> simp [scanPure, scanExpr_free, MemFree, NoWrite, *, and_assoc, and_left_comm, and_comm]
+
+def GlueStmt.check (res q : Nat) : GlueStmt → Bool
+  | .pure s => scanPure res s
+  | .load i _ => decide (i ≠ res ∧ i < q)
+  | .store _ v => scanExpr (some q) v
+  | .assertZero e | .witness _ e => scanExpr none e
+  | .assertEq a b | .assertLt a b => scanExpr none a && scanExpr none b
+  | .ffi kind ins outs => ins.length == kind.inWords && outs.length == kind.outWords
+
+theorem GlueStmt.checked {s : GlueStmt} {res q : Nat} (ok : s.check res q = true) :
+    s.WF res q := by
+  cases s <;> simpa [GlueStmt.check, GlueStmt.WF, scanExpr_free, scanExpr_store, scanPure_iff] using ok
+
+def GlueProgram.check (P : GlueProgram) : Bool :=
+  decide (P.baseVar < P.firstReq ∧ P.resultVar < P.firstReq ∧
+    P.firstReq + (P.body.map GlueStmt.reqCount).sum ≤ P.firstResp ∧
+    P.firstResp + (P.body.map GlueStmt.respCount).sum ≤ P.nvars) &&
+  P.body.all (GlueStmt.check P.resultVar P.firstReq)
+
+theorem GlueProgram.checked {P : GlueProgram} (h : P.check = true) : P.WF := by
+  rw [GlueProgram.check, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨base, result, req, resp⟩, body⟩ := h
+  exact ⟨base, result, req, resp, fun s hs => GlueStmt.checked (body s hs)⟩
+
 theorem lowerStmts_wf (baseVar resVar q0 : Nat) :
     ∀ (stmts : List GlueStmt) (q r : Nat),
       (∀ st ∈ stmts, st.WF resVar q0) → q0 ≤ q →
@@ -786,10 +837,8 @@ theorem guarded_angelic_witness_forces_exact_value (H : Nat → List Word → Li
     (hresOut : (mexec (extLayout ((witnessTestProg (.op .Xor (.var 2) (.const 42))).layout 0))
       (witnessTestProg (.op .Xor (.var 2) (.const 42))).externalize true sIn).vars.getD 1 0 = 0) :
     ∃ w_angelic : Nat → Word, w_angelic 2 = 42 := by
-  have hwf : (witnessTestProg (.op .Xor (.var 2) (.const 42))).WF := by
-    refine ⟨by decide, by decide, by simp [witnessTestProg, GlueStmt.reqCount],
-      by simp [witnessTestProg, GlueStmt.respCount], ?_⟩
-    intro st hst; simp [witnessTestProg] at hst; subst hst; exact ⟨trivial, trivial⟩
+  have hwf : (witnessTestProg (.op .Xor (.var 2) (.const 42))).WF :=
+    GlueProgram.checked (by decide)
   obtain ⟨w, hw, _, _, _, hall⟩ := angelic_witness_sound H _ hwf 0 sIn [] hlen hrun hokOut hresOut
   have hg : ((FExp.op .Xor (.var 2) (.const 42)).eval ((witnessTestProg _).layout 0) (setMem sIn [])).1 = 0 :=
     hall.1.1

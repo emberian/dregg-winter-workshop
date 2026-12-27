@@ -181,6 +181,63 @@ theorem answer_is_builtin (curve : ∀ h, sc.onCurve h = isPoint h) {r : CallRec
       cases e2
       rw [w1]; exact h
 
+/-- The witness supplies seed bytes and point-test witnesses. Neither
+the call's read set nor its result comes from this witness. -/
+inductive AddressProof where
+  | find (descs : ByteList) (parts : List ByteList) (pid : ByteList) (passed : List Nat) (took : Nat)
+  | create (descs : ByteList) (parts : List ByteList) (pid : ByteList) (on : Bool) (root : Nat)
+
+def checkSeeds (cfg : Cfg) (sc : SysCfg) (r : CallRecord) (limit : Nat)
+    (descs : ByteList) (parts : List ByteList) (pid : ByteList) : Bool :=
+  let n := r.args.getD 1 0#64
+  let ptr := r.args.getD 0 0#64
+  let slices := sliceDescs descs n.toNat
+  let reads := ((ptr, descs) :: (slices.map Prod.fst).zip parts ++ [(r.args.getD 2 0#64, pid)]).filter
+    fun c => !c.2.isEmpty
+  parts.all (fun part => decide (part.length ≤ 32)) &&
+    decide (n.toNat ≤ limit ∧ (n = 0#64 ∨ hostAligned cfg sc ptr (n * 16#64).toNat 8 = true) ∧
+      descs.length = (n * 16#64).toNat ∧ parts.map List.length = slices.map (·.2.toNat) ∧
+      pid.length = 32 ∧ r.reads = reads)
+
+theorem checkSeeds_sound {r : CallRecord} {limit : Nat} {descs pid : ByteList} {parts : List ByteList}
+    (ok : checkSeeds cfg sc r limit descs parts pid = true) : Given cfg sc r limit descs parts pid := by
+  simp only [checkSeeds, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨short, few, align, size, seeds, key, reads⟩ := ok
+  exact ⟨align, few, size, seeds, short, key, reads⟩
+
+def checkAddress (cfg : Cfg) (sc : SysCfg) (r : CallRecord) : AddressProof → Bool
+  | .find descs parts pid passed took =>
+    let digest := trial sc parts.flatten pid
+    checkSeeds cfg sc r 15 descs parts pid &&
+      (List.range passed.length).all (fun i => shows (digest i) true (passed.getD i 0)) &&
+      shows (digest passed.length) false took &&
+      pdaOutsApart cfg (r.args.getD 3 0#64) (r.args.getD 4 0#64) &&
+      decide (r.hash = sysTryFindProgramAddress ∧ passed.length < 255 ∧
+        r.units = pdaUnits * BitVec.ofNat 64 (passed.length + 1) ∧
+        r.writes = [(r.args.getD 3 0#64, digest passed.length),
+          (r.args.getD 4 0#64, [BitVec.ofNat 8 (255 - passed.length)])] ∧ r.r0 = 0#64)
+  | .create descs parts pid on root =>
+    let digest := sc.sha256 (parts.flatten ++ pid ++ pdaMarker)
+    checkSeeds cfg sc r 16 descs parts pid && shows digest on root &&
+      decide (r.hash = sysCreateProgramAddress ∧ r.units = pdaUnits ∧
+        r.writes = (if on then [] else [(r.args.getD 3 0#64, digest)]) ∧
+        r.r0 = (if on then 1#64 else 0#64))
+
+theorem checkAddress_sound {r : CallRecord} {proof : AddressProof}
+    (ok : checkAddress cfg sc r proof = true) : AnswersAddress cfg sc r := by
+  cases proof with
+  | find descs parts pid passed took =>
+    simp only [checkAddress, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+    obtain ⟨⟨⟨⟨seeds, points⟩, last⟩, apart⟩, hash, few, cost, writes, result⟩ := ok
+    refine .inl ⟨descs, parts, pid, passed, took, checkSeeds_sound seeds,
+      hash, few, ?_, last, cost, apart, writes, result⟩
+    intro i hi
+    simpa [List.getD_eq_getElem?_getD, hi] using points i (List.mem_range.mpr hi)
+  | create descs parts pid on root =>
+    simp only [checkAddress, Bool.and_eq_true, decide_eq_true_eq] at ok
+    obtain ⟨⟨seeds, shown⟩, hash, cost, writes, result⟩ := ok
+    exact .inr ⟨descs, parts, pid, on, root, checkSeeds_sound seeds, hash, shown, cost, writes, result⟩
+
 /-- What the runtime tells a program of itself: what rent is, and its addresses. -/
 def Answers (cfg : Cfg) (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Prop := AnswersRent cfg sc rent r ∨ AnswersAddress cfg sc r
 
@@ -192,6 +249,33 @@ theorem runRec_answers {code : Word → Word} {base : Sys} {rent : ByteList} (ta
     runRec cfg code ro isInvocation (withRuntime (builtinSys cfg sc ro) base) fuel s (tape.filter fun r => isInvocation r.hash) = some s' :=
   runRec_asks fuel s s' tape (fun r m => (good r m).imp_right fun a _ _ => a.elim
     (fun a => SbpfSysvarRecord.answer_is_builtin a table size) fun a => answer_is_builtin curve a) h
+
+/-- Check the very tape consumed by the recorded execution. A witness
+is needed only for address calls. The sysvar table, rent size and
+runtime's curve predicate remain configuration obligations. -/
+theorem runRec_checked_answers {code : Word → Word} {base : Sys} {rent : ByteList}
+    (table : sysvarFind sc.sysvars sysvarRentId = some rent) (size : rent.length = 17)
+    (curve : ∀ h, sc.onCurve h = isPoint h) {fuel : Nat} {s s' : St} {tape : List CallRecord}
+    (proof : CallRecord → Option AddressProof)
+    (ok : tape.all (fun r => isInvocation r.hash || checkRent cfg sc rent r ||
+      (proof r).any (checkAddress cfg sc r)) = true)
+    (h : runRec cfg code ro PanZk.Zkvm.SbpfChipletSound.isRecorded base fuel s tape = some s') :
+    runRec cfg code ro isInvocation (withRuntime (builtinSys cfg sc ro) base) fuel s
+      (tape.filter fun r => isInvocation r.hash) = some s' := by
+  refine runRec_answers table size curve ?_ h
+  intro r hr
+  have good := List.all_eq_true.mp ok r hr
+  simp only [Bool.or_eq_true] at good
+  rcases good with (inv | rentOk) | addr
+  · exact .inl inv
+  · exact .inr (.inl (checkRent_sound rentOk))
+  · cases hp : proof r with
+    | none => simp [hp] at addr
+    | some witness =>
+      rw [hp] at addr
+      exact .inr (.inr (checkAddress_sound (proof := witness) addr))
+
+#assert_std_axioms runRec_checked_answers
 
 end PanZk.Zkvm.SbpfAddressRecord
 

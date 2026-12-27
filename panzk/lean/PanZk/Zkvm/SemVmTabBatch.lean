@@ -230,6 +230,12 @@ def tabBatchContracts (sponge : SpongeRel) : BookContracts tabBatchBook
   | 1, mem, _, a1, carry, ret => LoopTurn sponge mem a1 carry ret
   | _, _, _, _, _, _ => True
 
+/-- Decode the successful nested OR of the three equality masks that
+`tabLaneM` requires on the operation it read. -/
+theorem knownTag_of_lane (mem : Heap) (p : BitVec 64)
+    (ok : ((mem p).1 = 0#64 ∨ (mem p).1 = 1#64) ∨ (mem p).1 = 2#64) :
+    KnownTag (mem p) := or_assoc.mp ok
+
 set_option maxHeartbeats 4000000 in
 /-- **A lane steps one call and passes on, or commits.** `tabLaneM` run on the operation pointer
 `p`, the calls left `n`, the context words, cells and totals it is handed and constants holding
@@ -264,11 +270,8 @@ theorem tabLaneM_bwp (sponge : SpongeRel) {mem : Heap} {V : Nat → BitVec 64} {
   intro o n1 es1 hle ⟨_, _, _, _, _, _, _, _, hacc, hstep⟩
   cases adjacent <;> (try simp only [Bool.false_eq_true, ↓reduceIte]) <;> sem_bvcgen
   all_goals
-    have hknown : KnownTag ((mem (V p.id)).1, (mem (V p.id)).2) := by
-      rcases ‹((mem (V p.id)).fst = 0#64 ∨ (mem (V p.id)).fst = 1#64) ∨ (mem (V p.id)).fst = 2#64› with (h | h) | h
-      · exact Or.inl h
-      · exact Or.inr (Or.inl h)
-      · exact Or.inr (Or.inr h)
+    have hknown := knownTag_of_lane mem (V p.id)
+      ‹((mem (V p.id)).fst = 0#64 ∨ (mem (V p.id)).fst = 1#64) ∨ (mem (V p.id)).fst = 2#64›
     intro hn0
     by_cases hm : (1#64).toNat < (V n.id).toNat
     · obtain ⟨-, -, hcall, -⟩ :=

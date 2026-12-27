@@ -59,6 +59,33 @@ structure Part (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Prop where
 
 def AnswersRent (cfg : Cfg) (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Prop := Whole cfg sc rent r ∨ Part sc rent r
 
+/-- Replay the two rent ABIs against the recorded argument registers.
+The memory checks themselves still run in `recordSys`. -/
+def checkRent (cfg : Cfg) (sc : SysCfg) (rent : ByteList) (r : CallRecord) : Bool :=
+  let addr := r.args.getD 0 0#64
+  let dest := r.args.getD 1 0#64
+  let off := (r.args.getD 2 0#64).toNat
+  let n := r.args.getD 3 0#64
+  if r.hash = sysGetRent then
+    hostAligned cfg sc addr 24 8 && sysvarOutOk sc addr &&
+      decide (r.units = 124#64 ∧ r.reads = [] ∧ r.writes = [(addr, rent ++ List.replicate 7 0#8)] ∧ r.r0 = 0#64)
+  else
+    sysvarOutOk sc dest &&
+      decide (r.hash = sysGetSysvar ∧ 0 < n.toNat ∧ off + n.toNat ≤ rent.length ∧
+        r.units = 100#64 + memOpCost n ∧ r.reads = [(addr, sysvarRentId)] ∧
+        r.writes = [(dest, (rent.drop off).take n.toNat)] ∧ r.r0 = 0#64)
+
+theorem checkRent_sound {cfg : Cfg} {sc : SysCfg} {rent : ByteList} {r : CallRecord}
+    (ok : checkRent cfg sc rent r = true) : AnswersRent cfg sc rent r := by
+  unfold checkRent at ok
+  dsimp only at ok
+  split at ok <;> simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+  · rename_i hash
+    obtain ⟨⟨align, out⟩, cost, reads, writes, result⟩ := ok
+    exact .inl ⟨hash, cost, reads, writes, result, align, out⟩
+  · obtain ⟨out, hash, pos, inside, cost, reads, writes, result⟩ := ok
+    exact .inr ⟨hash, cost, reads, inside, pos, writes, result, out⟩
+
 /-- `base`, and the questions to the runtime as `ask` computes them. -/
 def withRuntime (ask base : Sys) : Sys := fun h s => if asksRuntime h then ask h s else base h s
 
