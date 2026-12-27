@@ -120,6 +120,8 @@ variable (H : Hashing)
 
 /-- The transcript's calls and the sponges' are the rows' kinds, in a table of `2^k` rows whose rows after the programs' start at `base`. -/
 def ok (base k : Nat) : Bool :=
+  -- The start offsets are common to every sponge. Build the list once.
+  let offsets := H.spongeRows.1
   let ks := H.kinds
   let Q := kindAt ks base
   let s0 := base + H.lead
@@ -129,18 +131,19 @@ def ok (base k : Nat) : Bool :=
       decide (len ≤ 16) && decide (s0 + 27 * i + 25 < 2 ^ k)) &&
   (List.range H.sponges.length).all (fun t =>
     let p := H.sponges.getD t ([], 0)
-    let s := base + H.spongeRows.1.getD t 0
+    let s := base + offsets.getD t 0
     decide (0 < p.1.length) &&
       (List.range p.1.length).all (fun i => isCall Q (s + 27 * i) (p.1.getD i 0) (decide (i = 0))) &&
       (List.range (p.1.length - 1)).all (fun i => !(Q (s + 27 * i)).fin && decide (p.1.getD i 0 = 17)) &&
       (Q (s + 27 * (p.1.length - 1))).fin && decide (p.1.getD (p.1.length - 1) 0 ≤ 16) &&
       decide ((Q (s + 27 * (p.1.length - 1))).dom = UInt8.ofNat p.2) && decide (s + 27 * (p.1.length - 1) + 25 < 2 ^ k)) &&
-  H.kinds.all fun h => h.ok && decide (h.kappa < 2 ^ 64)
+  ks.all fun h => h.ok && decide (h.kappa < 2 ^ 64)
 
 /-- The rows that hash come after the programs', and the streams' words are the calls' words: stream 0 the transcript's blocks, stream 1
 the first 17 words of the last state of each call that is drawn from, stream 3 each sponge's blocks and then the first 17 words of its last
 state; stream 5 the words of stream 3 that its list names, and zero words. -/
 def placed (C : Circuit) : Bool :=
+  let offsets := H.spongeRows.1
   let s0 := C.base + H.lead
   let lens := H.calls.map (·.1)
   decide (C.rows.size ≤ C.base) &&
@@ -151,7 +154,7 @@ def placed (C : Circuit) : Bool :=
     (!(H.calls.getD i (0, false)).2 || (List.range 17).all fun j => C.wordAddr 1 (d + j) == 32 * (s0 + 27 * i + 25) + j)) &&
   (List.range H.sponges.length).all (fun t =>
     let p := H.sponges.getD t ([], 0)
-    let s := C.base + H.spongeRows.1.getD t 0
+    let s := C.base + offsets.getD t 0
     let a := spongeAt H.sponges t
     (List.range p.1.length).all (fun i =>
       let b := a + before p.1 i
