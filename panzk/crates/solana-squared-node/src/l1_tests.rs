@@ -2241,40 +2241,137 @@ fn a_vault_ends_only_at_a_time_it_named() {
     }
 }
 
-/// End-to-end 4-way fee & void-reserve conservation on a real LiteSVM vault:
-/// real 2D `(bytes, trace_bits)` metering + valid vs void blind orders -> L1 vault
-/// pays `SETTLER` strictly to the settlement carrier (refusing passive signers and
-/// double claims) -> `Till::pay` distributes dyadic prover, producer, stake-weighted
-/// committee, and excess void-refund shares on-chain, once, conserving every lamport.
+/// End-to-end 4-way fee & void-reserve conservation on a real proof-settled LiteSVM vault:
+/// explicit `L1ExecutionKind::in_room("open")` network (no `CommitteeFastPath` or `net()`),
+/// real 2D `(bytes, trace_bits)` metering + valid vs void blind orders settled by
+/// `L1Action::SettleTrustlessProof` (failing when proofs/claims are skipped or corrupted),
+/// vault pays `SETTLER` strictly to the proof carrier (refusing passive & committee signers
+/// and double claims), and `Till::pay` distributes dyadic prover, producer, stake-weighted
+/// committee, and excess void-refund shares on-chain across restarts, conserving every lamport.
 #[test]
 fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     use crate::book::{
-        DeskState, Env, PLAIN, PublicPart, Unsealed, address_of, assemble, blind_fee_message, transfer_bits,
+        Assembled, DeskState, Env, PLAIN, PublicPart, Unsealed, address_of, assemble, blind_fee_message, transfer_bits,
     };
     use crate::core::Task;
+    use crate::l1_proof::{Claimed, Takes, Words, check};
+    use crate::l1_shown::Shown;
     use crate::prover_market::{self, Event as ProofEvent};
     use crate::till::Till;
-    use crate::wire::MempoolAction;
+    use crate::wire::{MempoolAction, ProverJob, ProverOutput, encode_proving_tape};
+    use panzk_zkvm::solana_squared::NATIVE;
     use panzk_zkvm::solana_squared::batch::{claim_data_with_path, exit_tree};
     use panzk_zkvm::solana_squared::blind_seq::{Payload, SealedOrder};
     use panzk_zkvm::solana_squared::economics::{Prices, sealed_fees};
     use panzk_zkvm::solana_squared::evidence::VkDesc;
     use panzk_zkvm::solana_squared::slot_encrypt::SealedPayload;
-    use panzk_zkvm::solana_squared::step::claims::vk_of;
-    use panzk_zkvm::solana_squared::NATIVE;
-    use panzk_zkvm::solana_squared::step::home_of;
+    use panzk_zkvm::solana_squared::step::claims::{Claim, key_of, vk_of};
+    use dsig_solana_wire::ledger_run::Crossing;
+    use panzk_zkvm::solana_squared::step::{Keys, home_of};
 
     const ONE_SOL: u64 = 1_000_000_000;
 
-    let n = net();
-    let l = opened(&n);
+    // Explicit proof-settled network in the `open` room (zero dependency on `net()` or CommitteeFastPath).
+    let dir = tempfile::tempdir().unwrap();
+    let execution = L1ExecutionKind::in_room("open");
+    let options = KeygenOptions {
+        max_seqs: 8,
+        max_rounds: 1,
+        ticket_bits: 1,
+        slot_len: 1,
+        pool: false,
+        execution,
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let mut made = generate_cluster_configs(&options).unwrap();
+    made.manifest.custody = None;
+    made.manifest.bond_account_hex = hex::encode(associated_token_address(
+        &made.manifest.vault_address().unwrap(),
+        &made.manifest.dregg_mint().unwrap(),
+    ));
+    let committee_keys = (0..4)
+        .map(|i| load_ed25519_signing_key(made.keys_dir.join(format!("committee-{i}.ed25519.key"))).unwrap())
+        .collect();
+    let n = Net { _dir: dir, keys: made.keys_dir, manifest: made.manifest, committee: committee_keys };
+    let l = n.open();
     let vault_addr = n.manifest.vault_address().unwrap();
     let mut env = Env::new(&n.manifest, None, &n.keys).unwrap();
     env.key_set = 301;
     let mut state = DeskState::genesis(&env, &n.manifest).unwrap();
 
-    // Three users funded through real L1 vault deposits: Alice submits a valid
-    // blind order, while Bob and Carol submit two void blind orders sharing one key set.
+    let prove_and_settle = |client: &InMemoryLiteSvmL1,
+                            env: &mut Env,
+                            state: &mut DeskState,
+                            actions: Vec<MempoolAction>,
+                            blind: &[Unsealed],
+                            prices: [u64; 3],
+                            check_skip_fails: bool|
+     -> Assembled {
+        l.warp_slots(n.manifest.slot_len).unwrap();
+        let s = l.observe_vault().unwrap();
+        let public = PublicPart {
+            slot: s.slot_at(s.slot).unwrap(),
+            inbox: s.inbox,
+            deposits: s.pending_deposits.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect(),
+            items: actions.into_iter().map(Into::into).collect(),
+            prices,
+            ..PublicPart::default()
+        };
+        let a = assemble(env, state, &public, blind, true).unwrap();
+        assert!(a.results.iter().all(Result::is_ok), "{:?}", a.results);
+        let L1ExecutionKind::L1ZkProof { room, .. } = &n.manifest.execution else { unreachable!() };
+        let job = ProverJob::L1TransparentSpan {
+            job_id: 0,
+            first_seq: s.seq,
+            last_seq: s.seq,
+            room_name: room.clone(),
+            tape_wire_hex: hex::encode(encode_proving_tape(&a.tape)),
+        };
+        let made_proof = crate::core::execute_prover_job(&job, n.manifest.bin_profile(), 0, false).unwrap();
+        let ProverOutput::L1TransparentSpan { proof_words, .. } = made_proof else { unreachable!() };
+        let [vk_words, book_words] = crate::core::vault_key(&n.manifest).unwrap();
+        let shown = Shown::of(env, a.batch.claims(), &a.proofs).unwrap();
+        let of = Claimed {
+            header: &a.header,
+            place: &a.place,
+            pre: &a.header.prev_state,
+            inbox: a.inbox,
+            deposits: &a.tape.deposits,
+            exits: &a.tape.exits,
+            shown: shown.as_ref(),
+        };
+        check(&Takes::of(&n.manifest).unwrap(), Words { key: &vk_words, book: &book_words, proof: &proof_words }, &of).unwrap();
+        let make_action = |pw: Vec<u64>, sh: Option<Shown>| L1Action::SettleTrustlessProof {
+            header: a.header,
+            cert: n.certify(&a.header, &[0, 1, 2]).into(),
+            between: vec![],
+            vk_words: vk_words.clone(),
+            book_words: book_words.clone(),
+            proof_words: pw,
+            deposits: a.tape.deposits.clone(),
+            exits: a.tape.exits.clone(),
+            shown: sh,
+            keep: true,
+        };
+        if check_skip_fails {
+            assert!(!a.batch.claims().is_empty());
+            // Skipping claim proofs fails on-chain.
+            assert!(client.execute_action(&make_action(proof_words.clone(), None)).is_err());
+            assert_eq!(l.observe_vault().unwrap().seq, s.seq);
+            // Corrupting the batch proof fails on-chain.
+            let mut bad_words = proof_words.clone();
+            *bad_words.last_mut().unwrap() ^= 1;
+            assert!(client.execute_action(&make_action(bad_words, shown.clone())).is_err());
+            assert_eq!(l.observe_vault().unwrap().seq, s.seq);
+        }
+        client.execute_action(&make_action(proof_words, shown)).unwrap();
+        assert_eq!(l.observe_vault().unwrap().seq, s.seq + 1);
+        *state = a.after.clone();
+        a
+    };
+
+    // Three Ed25519 users (Alice valid blind, Bob & Carol void blind) plus a one-time-key drawer
+    // account funded through real proof-settled L1 vault deposits.
     let users = [0x31u8, 0x32, 0x33].map(|b| {
         let sk = SigningKey::from_bytes(&[b; 32]);
         let pk = sk.verifying_key().to_bytes();
@@ -2282,35 +2379,34 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         let key = home_of(&vk, None, &PLAIN, 0);
         (sk, pk, vk, key)
     });
-    let mut creates = Vec::new();
-    for (_, pk, vk, key) in &users {
-        l.deposit(20 * ONE_SOL, &solana_key(&address_of(key)), None).unwrap();
-        creates.push(MempoolAction::CreateAccount {
+    let drawer_keys = Keys::new([0x77; 32]);
+    let drawer = home_of(&drawer_keys.vk(), None, &PLAIN, 0);
+
+    let mut creates: Vec<MempoolAction> = users
+        .iter()
+        .map(|(_, pk, vk, _)| MempoolAction::CreateAccount {
             vk: *vk,
             commitment: PLAIN,
             number: 0,
             signer_pubkey_hex: Some(hex::encode(pk)),
-        });
+        })
+        .collect();
+    creates.push(MempoolAction::CreateAccount {
+        vk: drawer_keys.vk(),
+        commitment: PLAIN,
+        number: 0,
+        signer_pubkey_hex: None,
+    });
+    // Batch 0: create accounts; Batch 1: deposit into existing accounts via L1 proof settlement.
+    prove_and_settle(&l, &mut env, &mut state, creates, &[], [1, 1, 1_000], false);
+    for (_, _, _, key) in &users {
+        l.deposit(20 * ONE_SOL, &solana_key(&address_of(key)), None).unwrap();
     }
-    let pending = l.observe_vault().unwrap().pending_deposits;
-    assert_eq!(pending.len(), 3);
-    let public0 = PublicPart {
-        slot: state.ledger.slot + 1,
-        inbox: state.ledger.inbox,
-        deposits: pending.iter().map(|d| hex::encode(d.to_entry().unwrap().to_bytes())).collect(),
-        prices: [1, 1, 1_000],
-        items: creates.into_iter().map(Into::into).collect(),
-        ..PublicPart::default()
-    };
-    let a0 = assemble(&mut env, &state, &public0, &[], false).unwrap();
-    assert!(a0.results.iter().all(Result::is_ok));
-    let h0 = next(&l, vault_addr, a0.header.post_state, &[]);
-    l.execute_action(&settle(&h0, n.certify(&h0, &[0, 1, 2]))).unwrap();
-    state = a0.after;
+    l.deposit(20 * ONE_SOL, &panzk_zkvm::solana_squared::step::wide(&drawer), None).unwrap();
+    prove_and_settle(&l, &mut env, &mut state, vec![], &[], [1, 1, 1_000], false);
 
-    // Pick 2D prices so void_cost is odd (3_010_301 lamports -> canonical ticket-order
-    // split 1_505_151 / 1_505_150), every role payout exceeds Till's 1_000_000 floor,
-    // and prover_pool % 48 > 0 so prover division dust explicitly stays with the carrier.
+    // 2D prices: odd void_cost (3_010_301 -> canonical 1_505_151 / 1_505_150 split),
+    // every role payout >= Till's 1_000_000 floor, and non-zero prover division dust (% 48 > 0).
     let bits = transfer_bits(1, 0);
     let mut bit_price = 2_000_003u64.saturating_mul(1_000_000).div_ceil(bits);
     while (u128::from(bits) * u128::from(bit_price)).div_ceil(1_000_000) % 4 == 0 {
@@ -2332,7 +2428,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     .to_bytes();
     let payload = Payload { message: raw_payload, signatures: vec![] };
 
-    let [ann, ben, cat, check] = [0xC1u8, 0xC2, 0xC3, 0xC4].map(|b| [b; 32]);
+    let [ann, ben, cat, check_prover] = [0xC1u8, 0xC2, 0xC3, 0xC4].map(|b| [b; 32]);
     let committee = [0xD0u8, 0xD1, 0xD2, 0xD3].map(|b| [b; 32]);
     let producer = committee[0];
     let weights = [1u64, 3, 2, 2];
@@ -2376,14 +2472,8 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
             }
         };
         let before = users.each_ref().map(|u| bal(&state, &u.3));
-        let public = PublicPart {
-            slot,
-            inbox: state.ledger.inbox,
-            prices: [prices.byte, prices.bit, prices.margin],
-            ..PublicPart::default()
-        };
         let blind = [make(0, 1 << 31, false), make(1, (1 << 31) + 1, true), make(2, (1 << 31) + 2, true)];
-        let a = assemble(&mut env, &state, &public, &blind, false).unwrap();
+        let a = prove_and_settle(&l, &mut env, &mut state, vec![], &blind, [prices.byte, prices.bit, prices.margin], idx == 0);
 
         // Valid opened blind order pays `normal` alone (0 void reserve forfeited);
         // each void order authorizes `most` and shares one key set in canonical ticket order.
@@ -2405,8 +2495,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         carrier_kept += kept;
         total_collected += collected;
         events.extend(due);
-        events.push(ProofEvent::Proved { by: Some(check), task: Task::Committee(idx) });
-        state = a.after;
+        events.push(ProofEvent::Proved { by: Some(check_prover), task: Task::Committee(idx) });
     }
 
     // Complete the 4-batch dyadic prover tree: ann [0,2), ben [2,4), cat fold+root [0,4).
@@ -2419,30 +2508,59 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         events.push(ProofEvent::Proved { by: Some(cat), task });
     }
 
-    // Real L1 vault settlement carried by `carrier` (not a committee signer, not `rival`).
+    // Settle a proof-verified batch containing an exit to `vault::SETTLER` carried by `carrier`
+    // (distinct from all committee signers and from `rival`).
     let carrier_kp = Keypair::new_from_array([0xE1; 32]);
     let carrier = carrier_kp.pubkey().to_bytes();
     let rival_kp = Keypair::new_from_array([0xE2; 32]);
     let rival = rival_kp.pubkey().to_bytes();
     let c0_kp = Keypair::new_from_array(n.committee[0].to_bytes());
     let c0 = c0_kp.pubkey().to_bytes();
-    for who in [carrier, rival, c0] {
+    let settle_fund = l.needs_to_settle(&n.manifest.execution).unwrap();
+    l.airdrop(&carrier, settle_fund + 10 * ONE_SOL).unwrap();
+    for who in [rival, c0] {
         l.airdrop(&who, 10 * ONE_SOL).unwrap();
     }
     let carrier_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(carrier_kp)), None).unwrap();
     let rival_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(rival_kp)), None).unwrap();
     let c0_client = InMemoryLiteSvmL1::new(l.rpc.clone(), &n.manifest, Some(Arc::new(c0_kp)), None).unwrap();
 
-    l.warp_slots(n.manifest.slot_len).unwrap();
-    let exits = vec![Exit::pay(vault::SETTLER, total_collected)];
-    let h = next(&l, vault_addr, state.ledger.commitment(), &exits);
-    carrier_client.execute_action(&settle(&h, n.certify(&h, &[0, 1, 2]))).unwrap();
+    let drawer_slot = state.ledger.slot + 1;
+    let salt = [total_collected, drawer_slot, 0, 7];
+    let tx = tx_of(&salt, &[Crossing::value(key_of(&vault::SETTLER), total_collected)], std::iter::once(drawer));
+    let leg = Claim::Leg {
+        tx,
+        key: drawer,
+        commitment: PLAIN,
+        moves: Moves::lamports(-(total_collected as i64)),
+        before: PLAIN,
+        vk: drawer_keys.vk(),
+        nonce: 0,
+        slot: drawer_slot,
+    };
+    let exit_act = MempoolAction::TransferOrExit {
+        salt,
+        from: drawer,
+        from_new_commitment: PLAIN,
+        to: None,
+        to_new_commitment: None,
+        to_new_vk: None,
+        exit_recipient_hex: Some(hex::encode(vault::SETTLER)),
+        lamports: total_collected,
+        asset: NATIVE,
+        token_amount: 0,
+        fee: 0,
+        auth_hex: hex::encode(drawer_keys.sign(0, &leg.digest(&env.inst).unwrap()).unwrap().to_bytes()),
+        signer_pubkey_hex: None,
+    };
+    let settled = prove_and_settle(&carrier_client, &mut env, &mut state, vec![exit_act], &[], [1, 1, 1_000], false);
+    assert_eq!(settled.exits, vec![Exit::pay(vault::SETTLER, total_collected)]);
 
-    // SettlerPay: neither the passive claim signer (`rival`) nor a committee signer (`c0`)
-    // may divert the SETTLER exit to itself.
-    let (_, paths) = exit_tree(&vault_addr, h.seq, &exits);
-    let claim_bytes = [&[vault::CLAIM][..], &claim_data_with_path(h.seq, &exits[0], 0, &paths[0])].concat();
-    let record = l.record(vault::BATCH_SEED, h.seq);
+    // SettlerPay on a proof-settled vault: neither passive claim signer (`rival`) nor committee
+    // signer (`c0`) may divert the SETTLER exit to itself.
+    let (_, paths) = exit_tree(&vault_addr, settled.header.seq, &settled.exits);
+    let claim_bytes = [&[vault::CLAIM][..], &claim_data_with_path(settled.header.seq, &settled.exits[0], 0, &paths[0])].concat();
+    let record = l.record(vault::BATCH_SEED, settled.header.seq);
     for (thief_client, thief_addr) in [(&rival_client, rival), (&c0_client, c0)] {
         let bad_ix = thief_client.ix(
             vec![rw(l.vault()), rw(record), rw(Pubkey::new_from_array(thief_addr)), rw(Pubkey::new_from_array(carrier))],
@@ -2451,18 +2569,18 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
         assert!(thief_client.send(&[bad_ix], &[thief_client.payer().unwrap()], CALL_UNITS).is_err());
     }
 
-    // Honest claim submitted by `rival` pays `total_collected` strictly from the vault to `carrier`
+    // Honest claim submitted by `rival` pays `total_collected` strictly from vault to `carrier`
     // (plus returning the batch PDA rent that `carrier` fronted when closing the last exit), once.
     let vault_before = l.balance(&vault_addr).unwrap();
     let record_rent = l.balance(&record.to_bytes()).unwrap();
     let carrier_before = l.balance(&carrier).unwrap();
     let rival_before = l.balance(&rival).unwrap();
-    rival_client.execute_action(&L1Action::ClaimExit { first: h.seq, exits: exits.clone(), index: 0 }).unwrap();
+    rival_client.execute_action(&L1Action::ClaimExit { first: settled.header.seq, exits: settled.exits.clone(), index: 0 }).unwrap();
     assert_eq!(vault_before - l.balance(&vault_addr).unwrap(), total_collected);
     assert_eq!(l.balance(&record.to_bytes()).unwrap(), 0);
     assert_eq!(l.balance(&carrier).unwrap() - carrier_before, total_collected + record_rent);
     assert!(l.balance(&rival).unwrap() < rival_before);
-    refused(rival_client.execute_action(&L1Action::ClaimExit { first: h.seq, exits, index: 0 }), "all it pays is claimed");
+    refused(rival_client.execute_action(&L1Action::ClaimExit { first: settled.header.seq, exits: settled.exits, index: 0 }), "all it pays is claimed");
 
     // Persist events in Till across a disk restart, mature on settlement, and pay on-chain via Till::pay.
     let till_dir = tempfile::tempdir().unwrap();
@@ -2499,10 +2617,10 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     till.hears(ProofEvent::Settled { next: 4 }, 0).unwrap();
     assert_eq!(till.pay(&l).unwrap(), 0);
 
-    // Every single role (dyadic provers, producer+committee, committee seats, void refunds)
-    // received a real L1 payout above Till's floor, and carrier_retained + on_chain_paid == total_collected.
+    // Every role (dyadic provers, producer+committee, committee seats, void refunds) received a real
+    // L1 payout above Till's floor, and carrier_retained + on_chain_paid == total_collected.
     let recipients = [
-        ann, ben, cat, check,
+        ann, ben, cat, check_prover,
         committee[0], committee[1], committee[2], committee[3],
         users[1].1, users[2].1,
     ];
@@ -2513,7 +2631,7 @@ fn four_way_settlement_and_void_reserves_pay_every_lamport_once() {
     let unit = prover_pool / 48;
     let prover_dust = prover_pool % 48;
     assert!(prover_dust > 0, "prover division dust must be non-zero");
-    assert_eq!([ann, ben, cat, check].map(|k| l.balance(&k).unwrap()), [12 * unit, 12 * unit, 16 * unit, 8 * unit]);
+    assert_eq!([ann, ben, cat, check_prover].map(|k| l.balance(&k).unwrap()), [12 * unit, 12 * unit, 16 * unit, 8 * unit]);
     assert_eq!((l.balance(&users[1].1).unwrap(), l.balance(&users[2].1).unwrap()), (4 * 1_505_150, 4 * 1_505_151));
     let on_chain_paid: u64 = recipients.iter().map(|k| l.balance(k).unwrap()).sum();
     assert_eq!(on_chain_paid, till_paid);
