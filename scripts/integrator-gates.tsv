@@ -1362,3 +1362,4 @@ partition-hall	panzk-ledger	lib	-	venue_circuit::general::hall::tests::	heavy	GA
 wire-guards	dsig-solana-wire	test:wire_guards	-	crossing_find_refuses_mismatched_child_instance_and_accepts_matching_child claim_run_begin_refuses_duplicate_account_keys_in_message samasika_tip_block_refuses_same_and_earlier_slots	light	-	-
 rss-pcg	dsig-binfield	lib	-	rss_pcg::tests::	light	-	--nocapture
 cosnark-zoda-rss	dsig-binfield	lib	-	cosnark_zoda::rss_driver::tests::	light	-	--nocapture
+aurora-dealerless-48-orders	panzk-zkvm	test:aurora_dealerless_48_orders	-	aurora_dwwn_proved_bytes_accepted_by_flow_zero_leak_on_48_orders three_parties_clear_48_orders_dealerless_reserve_and_whale_blindness malicious_party_in_dealerless_trio_is_caught_before_and_during_clearing	light	-	--nocapture
