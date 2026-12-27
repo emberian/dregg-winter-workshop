@@ -470,6 +470,7 @@ ssq-closed	panzk-zkvm	test:solana_squared_e2e	-	closed::	light	-	--nocapture
 order-fill	dsig-solana-wire	lib	std	vault_order::	light	-	-
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	an_order_is_filled_once_or_expires	light	-	--nocapture
 order-fill	panzk-zkvm	test:solana_squared_e2e	-	the_escrow_settles_by_the_records	heavy	EVM_ORDER_ESCROW=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-escrow EVM_ORDER_GATE=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-order-gate	--ignored --nocapture
+return-sweep-wallet	path:dreggference/web/wallet-ext/wallet-wasm	test:interchain	-	reserve_intent_checks_both_strict_deadlines sweep_terms_are_part_of_the_exit_only	light	-	--exact
 order-fill	solana-squared-node	lib	-	crosschain_solver::admission::tests::stage_commits_to_the_exact_rebased_call	light	-	--exact
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
 order-fill	solana-squared-node	test:crosschain_solver	-	a_named_token_order_becomes_sol_and_pays_back_on_base	heavy	EVM_CROSSCHAIN_DEPLOY=/tank/lanes/dww-integ-loop/src/dreggference/lean/.lake/build/bin/evm-crosschain-deploy GATE_GB=24	--ignored --exact --nocapture
