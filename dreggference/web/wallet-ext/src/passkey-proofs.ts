@@ -20,7 +20,12 @@ const frame = (...fields: Uint8Array[]) => concat(fields.flatMap(b => [u32(b.len
 
 export class PasskeyProofs {
   #module: Promise<WebAssembly.Module> | undefined;
-  constructor(private url: string, private store: Store, private sign: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>) {}
+  private readonly url: string;
+  private readonly store: Store;
+  private readonly sign: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>;
+  constructor(url: string, store: Store, sign: (id: Uint8Array, challenge: Uint8Array) => Promise<SignedAssertion>) {
+    this.url = url; this.store = store; this.sign = sign;
+  }
   async #instance() {
     const m = this.#module ??= WebAssembly.compileStreaming(fetch(this.url)).catch(e => { this.#module = undefined; throw e; });
     const x = (await WebAssembly.instantiate(await m, {})).exports as unknown as Exports;

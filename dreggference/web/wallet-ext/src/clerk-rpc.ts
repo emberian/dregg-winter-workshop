@@ -16,7 +16,9 @@ export class ClerkRpc {
   #next = 0;
   #pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   #closed = false;
-  constructor(private port: MessagePort, handle: Handle) {
+  private readonly port: MessagePort;
+  constructor(port: MessagePort, handle: Handle) {
+    this.port = port;
     port.onmessageerror = () => this.close();
     port.onmessage = async ({ data }: MessageEvent<Message>) => {
       if ("reply" in data) {

@@ -598,7 +598,7 @@ export class Ledger {
       await this.#note(id, { status: "done", ...await run(id) });
       done = (await this.activity()).find(e => e.id === id)!;
     } catch (e) {
-      await this.#note(id, { status: unconfirmed(e) ? "unconfirmed" : "failed", detail: said(e) });
+      await this.#note(id, { status: unconfirmed(e) ? "unconfirmed" : "failed", detail: said(e) }).catch(() => {});
       throw e;
     } finally { this.#working.delete(id); if (!this.#working.size) this.#held = undefined; }
     return done;

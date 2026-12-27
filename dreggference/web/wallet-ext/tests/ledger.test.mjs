@@ -1688,3 +1688,33 @@ test("overview does not let failed link attempts spend the SHOWN_LINKS budget", 
   assert.equal(ov.links.find(l => l.id === "open-0")?.taken, true, "claimed first real link is detected despite prior failed attempts");
   assert.equal(ov.links.length, 5, "failed pre-chain attempts are not listed");
 });
+
+test("Ledger.#do preserves the action error when recording failure in activity throws", async () => {
+  const { wallet, ledger } = played({
+    batches: 4,
+    state: {
+      of: { account: h(32), asset: "1", pool: "00".repeat(50), slack: ["0", "0"], floor: "0", epochSlots: "100", profile: "everyday80",
+        exit: { verifier: h(32), key: h(32), tier: "1", legs: false }, proofMode: "l1_proof",
+        recordsWhole: true, leaves: [], spent: [], records: [] },
+      window: [], slot: "10",
+    },
+  });
+  wallet.network = async () => ({ ...network, flow: { keeper: "http://127.0.0.1:2", epochKey: h(32) } });
+  const baseLists = wallet.lists();
+  let failHistory = false;
+  wallet.lists = () => ({
+    get: async k => {
+      if (failHistory) throw new Error("The wallet is locked.");
+      return baseLists.get(k);
+    },
+    set: async (k, v) => {
+      if (failHistory) throw new Error("The wallet is locked.");
+      return baseLists.set(k, v);
+    },
+  });
+  wallet.approve = async () => {
+    failHistory = true;
+    throw new Error("The wallet worker has closed.");
+  };
+  await assert.rejects(ledger.swap(false, 5_000_000n, 1_000_000n), /The wallet worker has closed/);
+});

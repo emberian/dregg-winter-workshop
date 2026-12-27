@@ -451,12 +451,18 @@ export class Wallet {
     });
   }
 
+  /** Reopen a browser-kept (`v === 2`) wallet if no account is loaded in this worker yet. */
+  async reopenKept(): Promise<Account | undefined> {
+    if (this.#account) return this.#account;
+    const kept = await this.kept();
+    if (!kept) return undefined;
+    const seed = await openHere(kept);
+    try { this.#take(seed); } finally { seed.fill(0); }
+    return this.#account;
+  }
+
   async #unlocked(origin: string): Promise<Account> {
-    const kept = this.#account ? undefined : await this.kept();
-    if (kept) {
-      const seed = await openHere(kept);
-      try { this.#take(seed); } finally { seed.fill(0); }
-    }
+    await this.reopenKept();
     if (!this.#account) {
       if (!await this.exists()) throw new Error("Set the wallet up first: open it from the toolbar.");
       const attempt: Attempt = async x => {
