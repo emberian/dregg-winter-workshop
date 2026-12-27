@@ -573,6 +573,20 @@ fn sample(c: &Common, to: PeerId, seq: u64, full: bool) -> Effects {
 }
 
 // --- What every role has ---
+/// What a batch takes from L1, by its public part: all that is left to look at when the rest of it is good.
+struct Needs {
+    inbox: u64,
+    entries: Vec<crate::book::Entry>,
+    tables: BTreeMap<u64, panzk_zkvm::solana_squared::certified::Weights>,
+}
+
+/// A batch of megabytes, with a proof for each order in it, is read once if it is good. If it is not, this node may lack something yet: it is read again when what it goes by is another
+/// ([`Common::reads_by`]), or after a while.
+enum Reading {
+    Good(Needs),
+    Not { by: (u64, usize, u64), ms: u64 },
+}
+
 
 struct Common {
     manifest: NetworkManifest,
@@ -607,7 +621,14 @@ struct Common {
     chain: Option<Chain>,
     /// The batches of its blocks, in the nodes that vote on them or follow them, and when this one last asked for one that it lacks.
     bodies: Option<Bodies>,
-    bodies_ms: u64,
+    /// The batches that this node asked for and does not have yet, by their roots: when it asked last, and how often.
+    fetched: BTreeMap<Digest, (u64, u32)>,
+    /// What it asked each node of the chain last, and when. The same question gets the same answer.
+    chain_asked: BTreeMap<PeerId, (u64, u64, Vec<Root>)>,
+    /// What came of reading the batches of the blocks in doubt, by the blocks' roots.
+    read: BTreeMap<Root, Reading>,
+    /// How many batches it read.
+    reads: u64,
     /// What the stake certified of it, in the nodes that follow it, and when this one last sent or asked again.
     finals: Option<Finals>,
     finals_ms: u64,
@@ -1128,6 +1149,40 @@ impl Common {
         Some(WireMsg::FetchChain { from: k.lacks_from(), have: k.have(&after.unwrap_or_else(|| k.tip().root())) })
     }
 
+    /// The same question to the node `to`. While it has had no time to answer, it is not asked the same again: what it says would be what it said.
+    fn ask_chain_of(&mut self, to: PeerId, after: Option<Root>) -> Option<NodeEffect> {
+        let m = self.ask_chain(after)?;
+        let WireMsg::FetchChain { from, have } = &m else { return None };
+        if self.chain_asked.get(&to).is_some_and(|a| (a.1, &a.2) == (*from, have) && self.now_ms < a.0 + self.retry_ms()) {
+            return None;
+        }
+        self.chain_asked.insert(to, (self.now_ms, *from, have.clone()));
+        Some(send(to, m))
+    }
+
+    /// Ask for the batch with the root `root`: first the node `from`, that spoke of its block, and then every producer, each time after a longer while. It may be megabytes, and is on its way until then.
+    fn ask_body(&mut self, root: &Digest, from: Option<PeerId>) -> Option<NodeEffect> {
+        let (now, retry, most) = (self.now_ms, self.retry_ms(), (4 * self.round_ms).max(self.retry_ms()));
+        let wait = |n: u32| (retry << n.min(8)).min(most);
+        let m = WireMsg::FetchBody { batch_root_hex: hex::encode(root) };
+        let was = self.fetched.get(root).copied();
+        if was.is_some_and(|(ms, n)| now < ms + wait(n)) {
+            return None;
+        }
+        self.fetched.retain(|_, a| now < a.0 + 4 * most);
+        self.fetched.insert(*root, (now, was.map_or(0, |a| a.1 + 1)));
+        Some(match from.filter(|_| was.is_none()) {
+            Some(to) => send(to, m),
+            None => to_all(BroadcastTarget::AllProducers, m),
+        })
+    }
+
+    /// The batch of a block came from `from`: its lock, and the blocks after it, can be taken now.
+    fn ask_on(&mut self, from: PeerId) -> Option<NodeEffect> {
+        self.chain_asked.remove(&from);
+        self.ask_chain_of(from, None)
+    }
+
     /// Take the blocks and the locks that another node shows, and ask it for what is missing. `begins`: nobody has the blocks before the first any more.
     fn take(&mut self, from: PeerId, blocks: &[Block], locks: &[BlindCert], begins: bool) -> Result<Effects, String> {
         if blocks.len().max(locks.len()) > KEPT {
@@ -1140,7 +1195,7 @@ impl Common {
             }
             self.chain.as_mut().ok_or("this network has one sequencer")?.anchor(b.clone())?;
         }
-        let (mut out, mut last, mut wrong, mut lacks) = (vec![], None, None, false);
+        let (mut out, mut last, mut wrong, mut lacks, mut early) = (vec![], None, None, false, false);
         let Some(k) = &mut self.chain else { return Err("this network has one sequencer".into()) };
         let lock = |k: &mut Chain, c: &BlindCert| k.lock_by(c, &self.com, &self.roster);
         for c in locks {
@@ -1154,8 +1209,8 @@ impl Common {
                 out.push(to_all(BroadcastTarget::AllWatchtowers, WireMsg::TwoBlocks { blocks_hex: [was, b].map(|b| hex::encode(b.unproved().to_bytes())).into() }));
             }
             match k.consider(b, l1) {
-                Ok(Verdict::Apart | Verdict::Early) => {
-                    lacks = true;
+                Ok(v @ (Verdict::Apart | Verdict::Early)) => {
+                    (lacks, early) = (true, v == Verdict::Early);
                     break;
                 }
                 Ok(_) => last = Some(root),
@@ -1171,12 +1226,13 @@ impl Common {
         // A lock is of the block that its batch names, and only the batch says which that is.
         let unshown: Vec<Digest> = locks.iter().map(|c| c.ballot.batch).filter(|d| k.lacks_batch(d)).collect();
         k.choose(l1)?;
-        if lacks || blocks.len() == KEPT {
-            out.extend(self.ask_chain(last).map(|m| send(from, m)));
+        // A lock whose batch is not here yet is taken after that, and so is the next block with something in it: the batch asks for them when it comes ([`Self::ask_on`]).
+        if (lacks || blocks.len() == KEPT) && !(early && !unshown.is_empty()) {
+            out.extend(self.ask_chain_of(from, last));
         }
         // Who checks the batches asks for them below.
         if self.bodies.is_none() {
-            out.extend(unshown.iter().map(|d| send(from, WireMsg::FetchBody { batch_root_hex: hex::encode(d) })));
+            out.extend(unshown.iter().filter_map(|d| self.ask_body(d, Some(from))));
         }
         self.weigh();
         out.extend(self.check_bodies(Some(from)));
@@ -1191,23 +1247,30 @@ impl Common {
     fn check_bodies(&mut self, from: Option<PeerId>) -> Effects {
         let mut out = vec![];
         let doubts = self.chain.as_ref().map(Chain::doubts).unwrap_or_default();
-        for b in doubts {
-            let Some(bodies) = &self.bodies else { break };
-            match bodies.get(&b.batch) {
-                None => {
-                    if let Some(to) = from {
-                        out.push(send(to, WireMsg::FetchBody { batch_root_hex: hex::encode(b.batch) }));
-                    } else if self.now_ms >= self.bodies_ms + self.retry_ms() {
-                        self.bodies_ms = self.now_ms;
-                        out.push(to_all(BroadcastTarget::AllProducers, WireMsg::FetchBody { batch_root_hex: hex::encode(b.batch) }));
-                    }
-                }
-                // What this node cannot say yet, since it is behind L1, it says when it looks again.
-                Some(body) => {
-                    if let (Ok(()), Some(k)) = (self.may_vote(&b, &body), &mut self.chain) {
-                        k.vouch(&b.header.root());
-                    }
-                }
+        self.read.retain(|r, _| doubts.iter().any(|b| b.header.root() == *r));
+        let doubts = if self.bodies.is_some() { doubts } else { vec![] };
+        for b in &doubts {
+            let root = b.header.root();
+            let by = self.reads_by();
+            let again = match self.read.get(&root) {
+                Some(Reading::Good(_)) => false,
+                Some(Reading::Not { by: was, ms }) if *was == by && self.now_ms < ms + self.retry_ms() => continue,
+                _ => true,
+            };
+            if again {
+                let Some(body) = self.bodies.as_ref().and_then(|all| all.get(&b.batch)) else {
+                    out.extend(self.ask_body(&b.batch, from));
+                    continue;
+                };
+                let of = self.reading(b, &body);
+                drop(body);
+                self.reads += 1;
+                self.read.insert(root, of.map_or(Reading::Not { by, ms: self.now_ms }, Reading::Good));
+            }
+            // What this node cannot say yet, since it is behind L1, it says when it looks again.
+            let good = matches!(self.read.get(&root), Some(Reading::Good(n)) if self.on_l1(b.seq, n).is_ok());
+            if let Some(k) = self.chain.as_mut().filter(|_| good) {
+                k.vouch(&root);
             }
         }
         let l1 = self.l1_slot;
@@ -1218,8 +1281,25 @@ impl Common {
         out
     }
 
+    /// What the reading of a batch goes by besides the batch, and that may be another later: the newest state, the tickets, and the committee's epoch.
+    fn reads_by(&self) -> (u64, usize, u64) {
+        (self.newest().seq, self.tickets.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize), self.com.roster.epoch)
+    }
+
     /// Whether `body` is the batch of the block `b`, which goes on from the last locked one, and one that the members may vote for. Once it is locked it is too late.
+    #[cfg(test)]
     fn may_vote(&self, b: &Block, body: &Body) -> Result<(), String> {
+        self.on_l1(b.seq, &self.reading(b, body)?)
+    }
+
+    /// Whether L1 has what the batch of number `seq` takes from there, as this node sees it.
+    fn on_l1(&self, seq: u64, n: &Needs) -> Result<(), String> {
+        self.has_these(&n.tables)?;
+        self.queued_there(seq, n.inbox, &n.entries)
+    }
+
+    /// The same but for what L1 says, which the batch needs.
+    fn reading(&self, b: &Block, body: &Body) -> Result<Needs, String> {
         let said = PublicPart::from_bytes(&body.public)?;
         // The slot in the public part is the one that the header on L1 will have.
         if !b.names(&body.blind) || b.public != PublicPart::digest(&body.public) || said.slot != b.slot() {
@@ -1231,8 +1311,7 @@ impl Common {
         // Nothing in it is open, and what it has sealed is a set that the members would open ([`crate::inputs`]). A member looks at it once more with its own log and state before it votes.
         let (of, _) = sealed_of(&self.env, self.tickets.as_deref(), b.seq, &body.public)?;
         check_columns(self.tickets.as_deref(), &of, &body.shows)?;
-        self.has_tables(&said)?;
-        self.queued(b.seq, said.inbox, &said)
+        Ok(Needs { inbox: said.inbox, entries: said.entries()?, tables: said.tables()? })
     }
 
     /// Whose word a proof of batch `seq` carries to the vault. `None`: no committee's in this network.
@@ -1280,13 +1359,17 @@ impl Common {
     /// What a batch takes from L1's queue is there, as this node sees L1 itself: a message of the queue has no signatures here. L1 settles no
     /// batch of another queue, but whoever goes by the committee's word does not wait for L1. The sequencer asks again when a member was behind.
     fn queued(&self, seq: u64, inbox: u64, public: &PublicPart) -> Result<(), String> {
+        self.queued_there(seq, inbox, &public.entries()?)
+    }
+
+    fn queued_there(&self, seq: u64, inbox: u64, entries: &[crate::book::Entry]) -> Result<(), String> {
         let l1 = self.l1.as_ref().ok_or("this node has not seen L1 yet")?;
         if l1.seq > seq {
             return Ok(());
         }
-        for (index, e) in (inbox..).zip(public.entries()?) {
+        for (index, e) in (inbox..).zip(entries) {
             let there = l1.pending_deposits.iter().find(|d| d.index == index).map(|d| d.to_entry()).transpose()?;
-            if there != Some(e) {
+            if there.as_ref() != Some(e) {
                 return Err(format!("entry {index} is not in L1's queue as this node sees it"));
             }
         }
@@ -1294,14 +1377,18 @@ impl Common {
     }
 
     /// Keep the batch of a block that this node has. Nothing in it is open: what it has sealed its lock opens, and no node keeps a batch that says otherwise.
-    fn keep_body(&mut self, body: Body) -> Result<(), String> {
+    fn keep_body(&mut self, body: Body) -> Result<bool, String> {
         // Whose block a batch is, the batch says and nothing else does: every node that follows the chain looks, also one that keeps no batches.
-        let Some(k) = &mut self.chain else { return Ok(()) };
+        let Some(k) = &mut self.chain else { return Ok(false) };
+        let new = k.lacks_batch(&body.blind.root());
         let named = k.shown(&body.blind).ok_or("the batch of no block that this node has")?;
-        let (Some(k), Some(all)) = (&self.chain, &self.bodies) else { return Ok(()) };
+        self.fetched.remove(&body.blind.root());
+        let (Some(k), Some(all)) = (&self.chain, &self.bodies) else { return Ok(new) };
         let root = body.blind.root();
         let block = k.any(&named).ok_or("the batch of no block that this node has")?;
         if all.get(&root).is_none() {
+            // It may come with other keys of its tickets than one that was here.
+            self.read.remove(&named);
             if block.public != PublicPart::digest(&body.public) {
                 return Err("not the public part of this block's batch".into());
             }
@@ -1310,11 +1397,12 @@ impl Common {
                 return Err("a batch with something open in it before it is locked".into());
             }
         }
-        let (Some(k), Some(all)) = (&self.chain, &mut self.bodies) else { return Ok(()) };
+        let (Some(k), Some(all)) = (&self.chain, &mut self.bodies) else { return Ok(new) };
         // The others may still ask for those whose blocks it can show, and for none that was left behind.
         let from = k.proved_from();
         all.retain(|seq, root| seq >= from && (seq >= k.floor() || k.holds(seq, root)));
-        all.put(body)
+        all.put(body)?;
+        Ok(new)
     }
 
     /// The batch of number `seq` on the chain, with its public part and its opening, where it is here.
@@ -1627,8 +1715,12 @@ impl Common {
 
     /// Whether the tables of stakes in `public` are those that L1 has, as this node sees it.
     fn has_tables(&self, public: &PublicPart) -> Result<(), String> {
-        let has = |(e, t): (u64, _)| self.chain.as_ref().and_then(|k| k.weights(e)) == Some(t);
-        if public.tables()?.into_iter().all(has) { Ok(()) } else { Err("a table of stakes that this member does not see on L1".into()) }
+        self.has_these(&public.tables()?)
+    }
+
+    fn has_these(&self, tables: &BTreeMap<u64, panzk_zkvm::solana_squared::certified::Weights>) -> Result<(), String> {
+        let has = |(e, t): (&u64, &panzk_zkvm::solana_squared::certified::Weights)| self.chain.as_ref().and_then(|k| k.weights(*e)).as_ref() == Some(t);
+        if tables.iter().all(has) { Ok(()) } else { Err("a table of stakes that this member does not see on L1".into()) }
     }
 
     /// Answer a member that asks for a circuit's certificate.
@@ -2001,7 +2093,10 @@ impl NodeCore {
             slots,
             tickets: Tickets::of(manifest)?.map(Arc::new),
             bodies: (manifest.producers.is_some() && matches!(cfg.role, RoleKind::Sequencer | RoleKind::Committee)).then(|| Bodies::open(cfg.wal_dir.join("bodies"))).transpose()?,
-            bodies_ms: 0,
+            fetched: BTreeMap::new(),
+            chain_asked: BTreeMap::new(),
+            read: BTreeMap::new(),
+            reads: 0,
             finals: manifest.producers.as_ref().map(|_| Finals::open(handoff.instance, &genesis.ledger.commitment(), &cfg.wal_dir.join("statements"))).transpose()?,
             finals_ms: 0,
             weighed: None,
@@ -2266,8 +2361,9 @@ impl NodeCore {
                 Ok(of.map(|body| send(from, WireMsg::BatchBody { body })).into_iter().collect())
             }
             NodeIn::Net { from, msg: WireMsg::BatchBody { body } } => {
-                c.keep_body(Body::from_owned_wire(body)?)?;
-                let out = c.check_bodies(Some(from));
+                let new = c.keep_body(Body::from_owned_wire(body)?)?;
+                let mut out = c.check_bodies(Some(from));
+                out.extend(c.ask_on(from).filter(|_| new));
                 c.weigh();
                 self.stirred(out)
             }
@@ -2530,6 +2626,12 @@ impl NodeCore {
     /// Whether the member at place `i` has a vote in the epoch that this node is in.
     pub fn registered(&self, i: u32) -> bool {
         self.common.com.has(i)
+    }
+
+    /// How many batches this node has read to say whether the members may vote for them.
+    #[doc(hidden)]
+    pub fn batches_read(&self) -> u64 {
+        self.common.reads
     }
 
     pub fn env(&self) -> &Env {

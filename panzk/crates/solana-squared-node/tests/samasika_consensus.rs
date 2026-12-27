@@ -168,6 +168,8 @@ struct Sim {
     /// The longest delay of a message, if a scenario says it, and what else that does to the network.
     delay: Option<u64>,
     weather: Weather,
+    /// How often each node asked another for a batch, and for the chain.
+    questions: BTreeMap<PeerId, [u64; 2]>,
     /// The bytes of the longest message that was sent.
     longest: usize,
     /// Who does not follow the protocol, and how, beside the three above.
@@ -235,7 +237,7 @@ impl Sim {
         let mut s = Sim {
             made, manifest, dir, l1, nodes: BTreeMap::new(), apart: BTreeSet::new(), queue: BTreeMap::new(), count: 0, now: 0, replies: BTreeMap::new(), asked: 0,
             alerts: vec![], acts: vec![], proposed: BTreeMap::new(), rng: 1, lost: 0, twice: 0, jumps: None, doubles: None, sign_twice: None, split: BTreeSet::new(), locked: BTreeMap::new(), locks: BTreeMap::new(), cast: BTreeMap::new(), slot_proofs: vec![], hold: false, held: vec![], together: BTreeSet::new(),
-            keep: false, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], evidence_lost: 0, seals: private::Seals::default(),
+            keep: false, silent: BTreeSet::new(), letters: vec![], unread: None, heard: BTreeMap::new(), picks: vec![], frames: None, refused: vec![], questions: BTreeMap::new(), evidence_lost: 0, seals: private::Seals::default(),
             delay: None, weather: Weather::default(), longest: 0, wrong: BTreeMap::new(), hands: BTreeMap::new(), signed_two: BTreeSet::new(),
         };
         let t = Instant::now();
@@ -357,6 +359,9 @@ impl Sim {
     }
 
     fn send(&mut self, from: PeerId, to: PeerId, msg: WireMsg) {
+        let asked = self.questions.entry(from).or_default();
+        asked[0] += u64::from(matches!(msg, WireMsg::FetchBody { .. }));
+        asked[1] += u64::from(matches!(msg, WireMsg::FetchChain { .. }));
         if self.apart.contains(&from) || self.apart.contains(&to) || self.split.contains(&from) != self.split.contains(&to) || self.weather.parts(from, to) {
             return;
         }
@@ -1937,6 +1942,34 @@ fn whoever_was_away_for_long_comes_back() {
     }
     s.until("one chain", 60_000, Sim::agree);
     println!("{} batches away, and back at {n}; {} on L1", 70, s.settled());
+}
+
+/// A producer that was away while twenty batches with something in them were locked takes them one after another: the next only when it has the batch and the lock of the one before. It asks for each a
+/// few times and reads each a few times, however many messages come meanwhile: a batch may be megabytes, with a proof for each order in it.
+#[test]
+fn whoever_was_away_asks_for_each_batch_a_few_times() {
+    let mut s = Sim::of(1_024);
+    s.until("a batch", 60_000, |s| s.settled() >= 1);
+    let p = PeerId::Producer(4);
+    let full = |n: &NodeCore, from: u64| {
+        let k = n.chain().unwrap();
+        (from..k.locked()).filter(|q| k.empty_at(*q).is_none()).count() as u64
+    };
+    let from = s.producer(4).chain().unwrap().locked();
+    s.nodes.insert(p, None);
+    while full(s.producer(0), from) < 20 {
+        let n = full(s.producer(0), from);
+        s.l1.deposit(SOL, &solana_key(&address(&user(0))), None).unwrap();
+        s.until("one more batch with something in it", 400_000, |s| full(s.producer(0), from) > n);
+    }
+    s.questions.clear();
+    s.up(p);
+    let (begun, to) = (s.now, s.producer(0).chain().unwrap().locked());
+    s.until("the producer to be level", 60_000, |s| s.producer(4).chain().unwrap().locked() >= to && s.producer(4).head().unwrap().seq >= to);
+    let ([bodies, chain], read, n) = (s.questions[&p], s.producer(4).batches_read(), full(s.producer(0), from));
+    println!("level after {} ms: {n} batches with something in them, asked for {bodies} times, and {chain} times for the chain; {read} read", s.now - begun);
+    // Once each, a few that every producer is asked for together, and what a tick asks.
+    assert!(bodies <= 3 * n && chain <= 6 * n && read <= 2 * n + 4, "{n} batches: {bodies} questions for them, {chain} for the chain, and {read} read");
 }
 
 /// Whoever was away asks one producer for the batches that it lacks. Whichever that is has them, whoever made them, and after it started again too.
