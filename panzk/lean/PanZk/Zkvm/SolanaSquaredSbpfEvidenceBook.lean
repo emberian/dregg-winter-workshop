@@ -156,31 +156,24 @@ def dictionary (dict i : Wire) : SemM (Wire × Wire × Wire) := do
   let (_, new) ← consReadW (← dict +w (← shlW last 1)).toConsPtr
   return (← andW tagged (← constW (~~~7#64)), old, new)
 
-/-- Column `ver` of four. -/
-def columnAt (row : Words) (ver : Wire) : SemM Wire := do
-  let odd ← bit0W ver
-  let lo ← muxW odd (idx row 1) (idx row 0)
-  let hi ← muxW odd (idx row 3) (idx row 2)
-  muxW (← bit0W (← shrW ver 1)) hi lo
-
-/-- Check the opcode tables of the two versions of a stretch, in one pass: `opTable` is read by physical row, `0..255`. A stretch of one version
-names it twice. -/
+/-- Check the opcode tables of versions 0 and 3 once per stretch.
+`opTable` is read by physical row (`0..255`), so sharing one pass across all
+`1..64` runs avoids overflowing row 255 and removes 256 lanes per extra run. -/
 def opTabBoth : SemM Wire := do
   let i ← arg0W
-  let tabA ← arg1W
-  let tabB ← carryInW 0
-  let verA ← carryInW 1
-  let verB ← carryInW 2
+  let tabV0 ← arg1W
+  let tabV3 ← carryInW 0
   let row ← treadW i SbpfChiplets.opTable (.shift 0) 4
-  let (a, _) ← consReadW (← tabA +w i).toConsPtr
-  let (b, _) ← consReadW (← tabB +w i).toConsPtr
-  requireEqW a (← columnAt row verA)
-  requireEqW b (← columnAt row verB)
+  let z ← k 0
+  let (h0, _) ← consReadW (← tabV0 +w i).toConsPtr
+  let (h3, _) ← consReadW (← tabV3 +w i).toConsPtr
+  requireEqW h0 (row.getD 0 z)
+  requireEqW h3 (row.getD 3 z)
   let more ← i <w (← k 255)
   sem_if more then
-    callNextW (← k 29) (← atCell i 1) tabA [tabB, verA, verB]
+    callNextW (← k 29) (← atCell i 1) tabV0 [tabV3]
   else
-    k 0
+    pure z
 
 /-- Two lists of words are the same. Lists of two lengths are not, so no word of a layout is left out by a slip. -/
 def sameL : Words → Words → SemM Unit
@@ -546,7 +539,8 @@ def timesRent (len : Wire) : SemM Wire := do
   (← fifteen +w (← shlW len 9)) +w (← shlW len 11)
 
 /-- One address of the message, `arg0`; `arg1` is where the run's advice is. Carried: the chain of the transaction's digest, the chain of the claim's; what the lamports before are more than
-those after; the cells that differ; where the invoked program's address is.
+those after; the cells that differ; where the invoked program's address is; and a zero, which makes its calls wider than any that the machine's
+regions make to one named by a word of theirs.
 
 The first address pays and signs, and nobody else does. A program that the chain names, the System program and the bridge are no accounts of
 the ledger: a run sees them with one lamport and no data. -/
@@ -661,7 +655,7 @@ def account : SemM Wire := do
   let more' ← (← more_ +w lam) -w lam'
   let i' ← atCell i 1
   sem_if (← i' <w n) then
-    callNextW (← k 31) i' p (tx'.wires ++ claim'.wires ++ [more', counted, ← carryInW 10])
+    callNextW (← k 31) i' p (tx'.wires ++ claim'.wires ++ [more', counted, ← carryInW 10, z])
   else do
     let c1 ← consAllocW (← allocD tx').fromHashPtr (← allocD claim').fromHashPtr
     return (← consAllocW c1.fromConsPtr (← consAllocW more' counted).fromConsPtr).fromConsPtr
@@ -944,10 +938,8 @@ def runOne : SemM Wire := do
   -- Versions 1 and 2 begin with another frame pointer, of which nothing here is proved.
   let v0 ← isZeroW ver
   requireEqW ver (← muxW v0 z (← k 3))
-  let tabs ← cellsM (← k 14) 2
-  let isA ← ver === idx tabs 2
-  requireW (← isA ||w (← ver === idx tabs 3))
-  requireEqW (← base +w (idx hdr 25)) (← muxW isA (idx tabs 0) (idx tabs 1))
+  let tabs ← cellsM (← k 14) 1
+  requireEqW (← base +w (idx hdr 25)) (← muxW v0 (idx tabs 0) (idx tabs 1))
   let words := idx hdr 18
   let dict ← base +w (idx hdr 19)
   let roBase ← muxW v0 (← k 0x100000000) z
@@ -985,7 +977,7 @@ def runOne : SemM Wire := do
   let tx0 ← chainM zero [← hashD salt zero]
   let claim0 ← chainM zero [tx, ⟨← k 10,z,z,z⟩]
   let (did, sums) ← consReadW (← callW (← k 31) z p
-    (tx0.wires ++ claim0.wires ++ [z, z, (← allocD key).fromHashPtr])).toConsPtr
+    (tx0.wires ++ claim0.wires ++ [z, z, (← allocD key).fromHashPtr, z])).toConsPtr
   let (tx', claim') ← consReadW did.toConsPtr
   let (lost, differ) ← consReadW sums.toConsPtr
   sameD (← readD tx') tx
@@ -1000,9 +992,9 @@ def runOne : SemM Wire := do
     requireEqW next z
     return (← allocD after).fromHashPtr
 
-/-- The instance's opening, the programs of the chain and the opcode tables of at most two versions. The key is common to all vaults
+/-- The instance's opening, the programs of the chain and the opcode tables of versions 0 and 3. The key is common to all vaults
 and programs. Cell 11 on: `(profile, features)`, `(how many programs, where they are described)`, `(the directory, the text of the chain's name)`,
-the two tables, and their versions. -/
+the two tables. Advice begins at cell 16. -/
 def entry : SemM Wire := do
   let z ← k 0
   let (count,first) ← consReadW z.toConsPtr
@@ -1011,7 +1003,7 @@ def entry : SemM Wire := do
   let op ← k 1
   let _ ← hereM op (dwAt 6) z
   let opening ← cellsM op 7
-  let l ← cellsM (← k 11) 5
+  let l ← cellsM (← k 11) 4
   let profile := idx l 0
   let n := idx l 2
   let name := idx l 5
@@ -1041,9 +1033,7 @@ def entry : SemM Wire := do
   sameL (← cellsM (← entryAt (← atCell n 1)) 2) (List.replicate 4 ones)
   let _ ← callW (← k 37) (← k 1) z (List.replicate 4 z)
   let tabs := l.drop 6
-  requireLtW (idx tabs 2) (← k 4)
-  requireLtW (idx tabs 3) (← k 4)
-  let _ ← callW (← k 29) z (idx tabs 0) [idx tabs 1, idx tabs 2, idx tabs 3]
+  let _ ← callW (← k 29) z (idx tabs 0) [idx tabs 1]
   let post ← callW (← k 25) first count (dwAt 2).wires
   let out ← consAllocW count z
   return (← consAllocW post out.fromConsPtr).fromConsPtr
@@ -1053,9 +1043,9 @@ def runOneSrc : SemSrc := SemM.regionC 25 "run" 1 4 runOne
 def touchesSrc : SemSrc := SemM.regionC 26 "touches" 1 7 touches
 def dataHeadSrc : SemSrc := SemM.regionC 27 "data_head" 1 1 dataHead
 def dataBlockSrc : SemSrc := SemM.regionC 28 "data_block" 1 30 dataBlock
-def opTabBothSrc : SemSrc := SemM.regionC 29 "op_table_pair" 1 3 opTabBoth
+def opTabBothSrc : SemSrc := SemM.regionC 29 "op_table_pair" 1 1 opTabBoth
 def textSrc : SemSrc := SemM.regionC 30 "text" 1 28 text
-def accountSrc : SemSrc := SemM.regionC 31 "account" 1 11 account
+def accountSrc : SemSrc := SemM.regionC 31 "account" 1 12 account
 def positionSrc : SemSrc := SemM.regionC 32 "position" 1 2 position
 def distinctSrc : SemSrc := SemM.regionC 33 "distinct" 1 6 distinct
 def programSrc : SemSrc := SemM.regionC 34 "program" 1 4 program

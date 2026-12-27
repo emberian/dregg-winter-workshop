@@ -667,13 +667,7 @@ impl Stretch {
         entries.extend([u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0]);
         let entries = put(&mut arena, entries);
         let name = put(&mut arena, words(&chain.name_text()));
-        let one = runs[0].io.version;
-        let other = runs.iter().map(|r| r.io.version).find(|v| *v != one).unwrap_or(one);
-        if runs.iter().any(|r| ![one, other].contains(&r.io.version)) {
-            return Err(StepError::Shape("programs of more than two versions"));
-        }
         arena[22..28].copy_from_slice(&[u64::from(chain.profile.id()), 0, deployed.len() as u64, images, entries, name]);
-        arena[30..32].copy_from_slice(&[one.as_u64(), other.as_u64()]);
         let mut after = before;
         let mut link = 1;
         let mut bases: Vec<(usize, SbpfVersion)> = Vec::with_capacity(runs.len());
@@ -698,11 +692,10 @@ impl Stretch {
         }
         // The machine finds the table of its version behind its own cells.
         let mut table = |v| Ok::<_, StepError>(put(&mut arena, op_table(v)?.into_iter().flat_map(|c| [c, 0]).collect::<Vec<_>>()));
-        let first = table(one)?;
-        let second = if other == one { first } else { table(other)? };
-        arena[28..30].copy_from_slice(&[first, second]);
+        let tables = [table(SbpfVersion::V0)?, table(SbpfVersion::V3)?];
+        arena[28..30].copy_from_slice(&tables);
         for (base, version) in bases {
-            arena[2 * base + 25] = if version == one { first } else { second } - base as u64;
+            arena[2 * base + 25] = tables[usize::from(version == SbpfVersion::V3)] - base as u64;
         }
         // A lane reads a whole block, of which the last may be behind the end.
         arena.resize(arena.len() + 40, 0);

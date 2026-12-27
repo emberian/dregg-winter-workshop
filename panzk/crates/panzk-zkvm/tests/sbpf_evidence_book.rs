@@ -303,19 +303,18 @@ fn spliced(chain: &Chain, program: usize, msg: &[u8], images: &[Image], aside: &
     let (units, sparse) = forged.unwrap();
     let mut heap = good.arena_words.clone();
     let p = 2 * heap[1] as usize;
-    let table = 2 * heap[28] as usize;
-    let table = heap[table..table + 512].to_vec();
+    let tables: Vec<u64> = [28, 29].iter().flat_map(|&t| heap[2 * heap[t] as usize..][..512].to_vec()).collect();
     heap.resize(heap.len().next_multiple_of(4), 0);
     let base = heap.len();
     heap.extend(sparse);
     heap.resize(heap.len().next_multiple_of(4), 0);
     let at = heap.len() / 2;
-    heap.extend(table);
+    heap.extend(tables);
     heap.resize(heap.len() + 40, 0);
     heap[p] = base as u64 / 2;
     heap[p + 3] = units;
-    heap[28..30].fill(at as u64);
-    heap[base + 25] = (at - base / 2) as u64;
+    heap[28..30].copy_from_slice(&[at as u64, at as u64 + 256]);
+    heap[base + 25] = (at + 256 * usize::from(prog.version() == SbpfVersion::V3) - base / 2) as u64;
     heap
 }
 
