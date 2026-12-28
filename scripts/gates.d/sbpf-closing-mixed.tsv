@@ -1,0 +1,1 @@
+sbpf-closing-mixed	panzk-zkvm	test:sbpf_closing_mixed	-	executions_beside_another_claim_are_closed_and_it_stays	heavy	GATE_GB=32	--exact --nocapture

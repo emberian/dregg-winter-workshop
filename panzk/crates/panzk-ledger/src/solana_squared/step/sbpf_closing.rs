@@ -5,7 +5,7 @@
 //! trace, even one of the right ELF, is not a proof of any ledger claim.
 
 pub mod custody;
-pub mod posted;
+pub mod mixed;
 
 use super::{
     Root, StepError, ZERO,

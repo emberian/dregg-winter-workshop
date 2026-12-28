@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Mutation-sweep killer tests for the sBPF evidence book, sBPF closing book,
-//! CustodyWrap, close_posts, and FoldBook slot 6-7 exclusion (`3775fd8196`).
+//! CustodyWrap, close_runs, and FoldBook slot 6-7 exclusion (`3775fd8196`).
 //!
 //! Covers E03 to E08, E10 to E12 and E14 to E22.
 
@@ -29,7 +29,7 @@ use panzk_zkvm::{
             closing::{Shown, closing_book, descriptor},
             fold::{Child, Keys, ROOMS, fold_book},
             h,
-            sbpf_closing::{Engine, Executed, custody::CustodyWrap, posted::close_posts},
+            sbpf_closing::{Engine, Executed, custody::CustodyWrap, mixed::{Evidence, close_runs}},
             sbpf_evidence_book::{
                 PostedRun, ProgramEntry, Stretch, legacy_stack_len, room as ev_room,
                 sbpf_evidence_book,
@@ -530,10 +530,10 @@ fn e15_e16_e17_e18_e19_e21_custody_and_slot6_guards() {
 }
 
 /// Kills E14 (Executed::new ABI/outcome/args/pre_root/outs with matching settled_root),
-/// E20 (close_posts empty/mismatched/missing-sparse guards),
+/// E20 (what close_runs refuses),
 /// and E22 (ClosingBook::arena nonzero consumed offset + multi-claim Executed stride in prove_run).
 #[test]
-fn e14_e20_e22_executed_close_posts_and_multi_claim_offset() {
+fn e14_e20_e22_executed_close_runs_and_multi_claim_offset() {
     let vdir = verifier_dir();
     let keys = Keys::read(&vdir).expect("read 7-key registry");
     let keys_no_sparse = Keys::new(
@@ -585,82 +585,35 @@ fn e14_e20_e22_executed_close_posts_and_multi_claim_offset() {
     seed.deposit(dg(&COUNTER), init_counter.lamports).unwrap();
     let before_ledger = seed.ledger().clone();
 
-    // E20: close_posts positive control + empty runs, mismatched run count, and missing sparse key.
+    // E20: one run closes its claim; a run too many, a claim that the proof does not have, and keys without the execution slot are refused.
     {
         let mut one_batch = Batch::new(inst, &before_ledger);
         one_batch
             .call(dg(&h_key), 0, dg(&h_key), runs[0].transaction())
             .unwrap();
-        // Positive control: full 7-key registry + matched 1-claim batch & 1 run succeeds cleanly.
-        let (closed_ok, _) = close_posts(
-            &keys,
-            &chain,
-            sbpf_evidence_book(),
-            &ev_room(),
-            "open",
-            one_batch.clone(),
-            &runs[..1],
-            || [0x77; 32],
-        )
-        .expect("positive control: valid 1-run close_posts with sparse key must succeed");
-        assert!(closed_ok.claims.is_empty(), "closed batch must have zero residual claims");
+        let claims = one_batch.claims().to_vec();
+        let child = one_batch.proving_tape().prove_child("open", [0x77; 32]).unwrap();
+        let room = ev_room();
+        let evidence = Evidence { chain: &chain, program: sbpf_evidence_book(), room: &room };
+        let close = |keys: &Keys, claims: &[step::claims::Claim], runs: &[(usize, PostedRun)]| {
+            close_runs(keys, &evidence, &inst, claims, child.clone(), runs, || [0x78; 32])
+        };
+        let one = (0, runs[0].clone());
 
-        // Negative 1: empty runs on empty batch.
-        let empty_batch = Batch::new(inst, &before_ledger);
-        let err_empty = close_posts(
-            &keys,
-            &chain,
-            sbpf_evidence_book(),
-            &ev_room(),
-            "small",
-            empty_batch,
-            &[],
-            || [1; 32],
-        )
-        .unwrap_err();
-        assert!(
-            format!("{err_empty:?}").contains("no posted runs")
-                || format!("{err_empty:?}").contains("empty"),
-            "close_posts must refuse empty runs with empty-runs error, got: {err_empty:?}"
-        );
+        let (closed, left) = close(&keys, &claims, std::slice::from_ref(&one)).expect("one run of one claim");
+        assert!(closed.claims.is_empty() && left.is_empty());
 
-        // Negative 2: mismatched run count (1-claim batch with 2 valid runs, full 7-key registry).
-        let err_mismatch = close_posts(
-            &keys,
-            &chain,
-            sbpf_evidence_book(),
-            &ev_room(),
-            "open",
-            one_batch.clone(),
-            &runs[..2],
-            || [3; 32],
-        )
-        .unwrap_err();
-        assert!(
-            format!("{err_mismatch:?}").contains("claims")
-                || format!("{err_mismatch:?}").contains("count")
-                || format!("{err_mismatch:?}").contains("match"),
-            "close_posts must refuse mismatched claim/run count, got: {err_mismatch:?}"
-        );
+        // Without runs nothing is closed, and the claim is still named.
+        let (same, left) = close(&keys, &claims, &[]).unwrap();
+        assert_eq!((same.claims, left), (child.claims.clone(), vec![0]));
 
-        // Negative 3: identical 1-claim batch & 1 run with keys lacking sparse slot.
-        let err_no_sparse = close_posts(
-            &keys_no_sparse,
-            &chain,
-            sbpf_evidence_book(),
-            &ev_room(),
-            "open",
-            one_batch,
-            &runs[..1],
-            || [2; 32],
-        )
-        .unwrap_err();
-        assert!(
-            format!("{err_no_sparse:?}").contains("sparse")
-                || format!("{err_no_sparse:?}").contains("evidence")
-                || format!("{err_no_sparse:?}").contains("key"),
-            "close_posts must refuse keys without sparse slot, got: {err_no_sparse:?}"
-        );
+        let refused = |got: Result<(Child, Vec<usize>), StepError>, why: &str| match got {
+            Err(StepError::Shape(s)) => assert_eq!(s, why),
+            other => panic!("wanted {why:?}, got {:?}", other.map(|x| x.1)),
+        };
+        refused(close(&keys, &claims, &[one.clone(), (1, runs[1].clone())]), "an execution of no claim");
+        refused(close(&keys, &[], std::slice::from_ref(&one)), "executions out of the order of the batch's claims");
+        refused(close(&keys_no_sparse, &claims, &[one]), "no registered key of execution proofs");
     }
 
     // Build 3-claim batch in open room.
