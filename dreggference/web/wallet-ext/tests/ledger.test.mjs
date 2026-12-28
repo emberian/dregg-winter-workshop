@@ -1796,7 +1796,9 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
     return baseFetch(url, init);
   };
 
-  const ledger = new Ledger(wallet, { find: async () => foundResult });
+  // The first certified snapshot returned after the batch still lacks the lease.
+  let reads = 0;
+  const ledger = new Ledger(wallet, { find: async () => ++reads === 1 ? null : foundResult });
   const evaluation = { automatic: true, committee };
 
   // 1. Happy path: signs What::DirectoryLease with fee=0, submits atomic lease_payment, verifies resolved.owner === principalPin, remembers @alice.
@@ -1804,6 +1806,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   assert.equal(entry.status, "done");
   assert.equal(entry.moved, "-1000000");
   assert.equal(entry.detail, "Registered @alice.");
+  assert.equal(reads, 2, "read the certified record again without another payment");
   assert.equal(updateCalls.length, 1);
   assert.equal(updateCalls[0].lamports, 1_000_000n);
   assert.equal(updateCalls[0].fee, 0n);

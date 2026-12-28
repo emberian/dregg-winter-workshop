@@ -2847,7 +2847,9 @@ export class Ledger {
         }
         await this.#until(node, n, BigInt(seq));
         // W4: confirm owner === signed.principalPin before claiming registration or saving in wallet names.
-        const resolved = await failing(this.find(name));
+        // A batch can arrive before the certified directory snapshot.
+        // Retry only the read. The lease has already been paid.
+        const resolved = await failing(this.#appears(() => this.find(name)));
         if (!resolved || "error" in resolved) {
           return {
             seq: String(seq),
