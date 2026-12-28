@@ -256,7 +256,7 @@ function Rules(p: { a: Agent; chosen: bigint | undefined; choose: (tag: string) 
         <strong>{tag === null ? "On waking" : "Tag " + tag}</strong>{" · "}
         {r.odds >= 256n ? "Every draw" : String(r.odds) + " of 256 draws"}{" · "}
         {p.a.memory[i()] ?? "0"} of {r.times} uses
-        <For each={r.does}>{act => <p class="fine" style={{ "overflow-wrap": "anywhere" }}>{act}</p>}</For>
+        <For each={r.does}>{act => <p class="fine">{act}</p>}</For>
         {tag !== null && <button type="button" aria-pressed={tag === String(p.chosen)} onClick={() => p.choose(tag)}>Use tag {tag}</button>}
       </li>;
     }}</For></ol>

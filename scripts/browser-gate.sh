@@ -87,7 +87,7 @@ case "$1" in
   wallet-ext/passkey-check.mjs)
     node "$1" --wasm src/wasm
     echo 'passkey pass 1' ;;
-  scripts/order-integrity-check.mjs|scripts/shell-check.mjs)
+  scripts/flagship-desks-check.mjs|scripts/order-integrity-check.mjs|scripts/shell-check.mjs)
     exec node --test --test-reporter=spec "$1" ;;
   *) echo "Unknown browser gate $1" >&2; exit 2 ;;
 esac

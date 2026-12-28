@@ -3,6 +3,7 @@
 // Run against a built site via DIST. Live instruments require real reserves and are checked by the journey scripts.
 //   npm run build && node scripts/shell-check.mjs [<directory for pictures>]
 // Playwright is where $PLAYWRIGHT names it (its index.mjs), or installed.
+import { networkOf } from "../wallet-ext/src/wallet.ts";
 import { recordNode } from "./demo-checks.mjs";
 import { agentTerms, checkProtocolActions } from "./protocol-actions.mjs";
 import { createServer } from "node:http";
@@ -64,7 +65,7 @@ const TO_COME = { contracts: true };
 const OTHER_KIND = { solana: "00".repeat(50), notes: false };
 function fixture() {
   return {
-    "/network": { ...NETWORK, name: "Shell fixture", rpc: "http://127.0.0.1", bridge: word(1), instance: word(2), vault: word(3), provenContracts: false, provenTreasuries: false, ...OTHER_KIND, ...TO_COME },
+    "/network": { ...NETWORK, name: "Shell fixture", rpc: "http://127.0.0.1", instance: word(2), vault: word(3), provenContracts: false, provenTreasuries: false, ...OTHER_KIND, ...TO_COME },
     "/status": { certified_seq: null, settled_by: "proof", vault: null }, "/relays": { relays: 2 },
     "/state": { batches: "0", slot: "0", commitment: word(1), of: null, pool: null, window: [], contracts: [], agents: [], cells: [] },
     "/markets": null,
@@ -223,6 +224,11 @@ async function clearingChecks() {
 }
 
 try {
+  // The CLI shape check allows random keys. The wallet also checks their relationships.
+  for (const [name, said] of [["recording", NETWORK], ["shell fixture", fixture()["/network"]]]) {
+    const net = networkOf(said);
+    check(name + " pins its direct exit to the bridge", net.escape?.direct === true && net.escape.verifier === net.bridge);
+  }
   let page = await open("/");
   const primary = page.locator('nav[aria-label="Main"]');
   check("direct destinations", (await primary.locator("a").allInnerTexts()).join("/") === "Overview/You/Markets/Apps/Network/Docs");

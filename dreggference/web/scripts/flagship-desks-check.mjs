@@ -290,7 +290,7 @@ async function runE2e() {
       curveDealer,
       rangeDealer,
       gaugeOpening,
-      "/network": { ...NETWORK, name: provedDesks ? "Flagship L1-Proof Fixture" : "Staged Unproved Fixture", rpc: "http://127.0.0.1", bridge: word(1), instance: word(2), vault: word(3), settledBy: "proof", l1Proved: true },
+      "/network": { ...NETWORK, name: provedDesks ? "Flagship L1-Proof Fixture" : "Staged Unproved Fixture", rpc: "http://127.0.0.1", instance: word(2), vault: word(3), settledBy: "proof", l1Proved: true },
       "/status": { certified_seq: 1, settled_by: "proof", l1Proved: true, vault: { seq: 2, held_lamports: "1000000000", deposits_waiting: 0, frozen: false, solvent: true } },
       "/relays": { relays: 2 },
       "/state": { batches: "2", slot: "14", commitment: word(1), light: "", of: null, pool: null, window: [], venueProofs, l1Proved: true },
@@ -560,6 +560,9 @@ async function runE2e() {
       deposit: word(0x89), batch: "3", owner: ME, lamports: "40000000", legs: [{ leg: 0, amount: "1" }],
     }];
     let batchSeq = 4, slotNum = 14;
+    // Ledger verifies the new header before session.act returns, while the desk still
+    // shows the previous batch. Carry the recorded sequence in each mock proof.
+    const header = () => (batchSeq - 1).toString(16).padStart(2, "0");
     const submittedActs = [];
     await vite.listen();
     const viteOrigin = `http://127.0.0.1:${vite.httpServer.address().port}`;
@@ -575,12 +578,12 @@ async function runE2e() {
       const pathname = new URL(req.url()).pathname.slice("/mock-node".length);
       const reply = ok => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok }) });
       if (pathname === "/status") return reply({ ...fx["/status"], certified_seq: batchSeq - 1 });
-      if (pathname === "/state") return reply({ ...fx["/state"], light: "00", batches: String(batchSeq), slot: String(slotNum) });
+      if (pathname === "/state") return reply({ ...fx["/state"], light: header(), batches: String(batchSeq), slot: String(slotNum) });
       if (pathname === "/next") return reply({ seq: String(batchSeq), slot: String(slotNum + 1) });
       if (pathname === "/markets") return reply({ ...fx["/markets"], slot: String(slotNum) });
       if (pathname === "/chains") return reply(fx["/chains"]);
       if (pathname.startsWith("/light/account/")) {
-        return reply({ package_hex: "00", owner_hex: null, data_hex: null, number: "0", escape: { signer: "00" } });
+        return reply({ package_hex: header(), owner_hex: null, data_hex: null, number: "0", escape: { signer: "00" } });
       }
       if (pathname === "/markets/quote") {
         const body = JSON.parse(raw);
@@ -673,7 +676,7 @@ async function runE2e() {
         submittedActs.push(body);
         batchSeq += 1;
         slotNum += 1;
-        return reply({ home: VENUE_ADDR, escrow: VERIFIED_ESCROW, deposit: word(0x99), batch: "4" });
+        return reply({ home: VENUE_ADDR, escrow: VERIFIED_ESCROW, deposit: word(0x99), batch: String(batchSeq - 1) });
       }
       return route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not found: " + pathname }) });
     });
@@ -694,13 +697,17 @@ async function runE2e() {
           oneTime: true, notes: false, sealers: null, tickets: null, proved: true, settledBy: "proof",
         };
         const core = {
-          call(r) {
+          call(r, proof) {
+            if ((r.verifyLight || r.verifyAccount) &&
+                (proof?.length !== 1 || (proof[0] !== currentBatch - 1 && proof[0] !== currentBatch))) {
+              throw new Error("Unexpected recorded batch");
+            }
             if (r.signerKey) return "66".repeat(50);
             if (r.accountAt) return HERE;
             if (r.holding) return HERE;
             if (r.claimsKey) return "77".repeat(32);
-            if (r.verifyLight) return { seq: String(currentBatch - 1), postState: fx["/state"].commitment, signers: 3, soundnessBits: 80 };
-            if (r.verifyAccount) return { seq: String(currentBatch - 1), mine: true, held: null, plain: false, under: "77".repeat(32), commitment: "88".repeat(50), nonce: "1", lamports: "5000000000", asset: "7", tokens: "5000000000" };
+            if (r.verifyLight) return { seq: String(proof[0]), postState: fx["/state"].commitment, signers: 3, soundnessBits: 80 };
+            if (r.verifyAccount) return { seq: String(proof[0]), mine: true, held: null, plain: false, under: "77".repeat(32), commitment: "88".repeat(50), nonce: "1", lamports: "5000000000", asset: "7", tokens: "5000000000" };
             throw new Error("unhandled core call: " + JSON.stringify(r));
           },
         };
@@ -719,7 +726,8 @@ async function runE2e() {
           holdsKey: async () => true, madeOneTime: async () => {}, receive: async () => "",
           pieces: async () => [],
         };
-        const ledger = new Ledger(party, new Names(async () => { throw new Error("no names"); }));
+        const names = new Names(async () => { throw new Error("no names"); });
+        const ledger = new Ledger(party, names);
         const node = new Node(apiOrigin);
         const chain = {
           url: () => apiOrigin, node: () => node, network: () => network,
@@ -728,7 +736,7 @@ async function runE2e() {
           link: () => ({ is: "up" }), runs: () => ({ markets: true, proved: true }),
           settles: () => ({ done: true, seconds: 0 }),
         };
-        const session = {
+        const withLedger = ledger => ({
           me: () => ({ address: "ActsWallet", publicKey: ME }),
           elsewhere: () => undefined,
           view: () => ({ account: { mine: true, plain: false, lamports: "5000000000", asset: "7", tokens: "5000000000" }, activity: [] }),
@@ -746,7 +754,8 @@ async function runE2e() {
               throw e;
             }
           },
-        };
+        });
+        const session = withLedger(ledger);
         const makeDesk = () => ({ chain, session, all: { ...fx["/markets"], slot: String(currentSlot) }, claim: CURVE_MARKET, refresh: () => {} });
         const rootEl = document.querySelector("main");
         const mount = fn => { rootEl.innerHTML = ""; return render(fn, rootEl); };
@@ -786,9 +795,20 @@ async function runE2e() {
         // 2. B-Spline ScoringDealer: Buy basket + Fill complete set redeem (must NOT auto-submit; user clicks Sell this basket!)
         const curveMarket = fx["/markets"].claims.find(c => c.of.address === CURVE_MARKET);
         let dispose = mount(() => Dealer({ desk: makeDesk(), market: curveMarket }));
+        // A full basket is not one dealer leg. Verify that refusal with a one-time
+        // account, then exercise both signed basket actions with a bearer account.
+        const beforeBasket = actsCompleted;
+        (await waitFor(() => [...rootEl.querySelectorAll("button")].find(b => b.textContent?.trim() === "Buy this basket" && !b.disabled), "basket")).click();
+        await waitFor(() => rootEl.innerText.includes("Choose one leg per order"), "one-time multi-leg refusal");
+        if (actsCompleted !== beforeBasket) throw new Error("one-time multi-leg order submitted");
+        dispose();
+        const bearer = { ...network, oneTime: false };
+        const bearerSession = withLedger(new Ledger({ ...party, network: async () => bearer }, names));
+        const basketDesk = () => ({ ...makeDesk(), chain: { ...chain, network: () => bearer }, session: bearerSession });
+        dispose = mount(() => Dealer({ desk: basketDesk(), market: curveMarket }));
         await clickActBtn("Buy this basket");
         dispose();
-        dispose = mount(() => Dealer({ desk: makeDesk(), market: curveMarket }));
+        dispose = mount(() => Dealer({ desk: basketDesk(), market: curveMarket }));
         const beforeFill = actsCompleted;
         const fillBtn = await waitFor(() => [...rootEl.querySelectorAll("button")].find(b => b.textContent?.trim() === "Fill complete set redeem"), "fill redeem");
         fillBtn.click();
