@@ -101,7 +101,7 @@ theorem WebEntryFacts.lengths (f : WebEntryFacts sp H Q m pre cfg ret v) :
   · rw [f.srvLen, BitVec.toNat_add, show (w64 (kSrv.length + 33)).toNat = 46 by decide +kernel,
       Nat.mod_eq_of_lt (by omega)]
 
-private theorem const_zero (f : WebEntryFacts sp H Q m pre cfg ret v)
+theorem WebEntryFacts.const_zero (f : WebEntryFacts sp H Q m pre cfg ret v)
     (n : Nat) (small : n ≤ 134) :
     regionBytes m (w64 cConst) (w64 oZero) n = List.replicate n 0 := by
   have h := f.constant oZero 134 (List.replicate 134 0) (by decide +kernel) (by decide +kernel)
@@ -134,7 +134,7 @@ private theorem pad_keccak (f : WebEntryFacts sp H Q m pre cfg ret v)
     change msg ++ (regionBytes m (w64 cConst) (w64 oPadK) 1 ++
       (regionBytes m (w64 cConst) (w64 oZero) (136-1-msg.length%136-1) ++
       regionBytes m (w64 cConst) (w64 (oPadK+2)) 1)) = _
-    rw [start, const_zero f _ (by omega), stop]
+    rw [start, f.const_zero _ (by omega), stop]
     simp only [List.append_assoc]
 
 private theorem last_digest {p n : Word} (lo : 1 ≤ n.toNat) (hi : n.toNat ≤ 4) :
