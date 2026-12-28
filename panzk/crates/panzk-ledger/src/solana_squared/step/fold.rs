@@ -108,7 +108,7 @@ pub fn files() -> Vec<std::path::PathBuf> {
         autopoietic::SHAPE, hall::SHAPE, margin_plan::SHAPE, margin_plan::PARTITION_SHAPE, partition_feed::SHAPE,
         CRED_CHILD_SHAPE, WORD_SHAPE, ACT_SHAPE, PASS_SHAPE, AGENT_SHAPE, AGENT_FULFIL_SHAPE, WALLET_AUTHORITY, "directory_edit_child", "credential_gate_child", "move", "agate", "bloom", "weave",
         super::super::note_box::SHAPE, super::contract::PLAIN, super::contract::BETTER, super::closing::reverse_order::NAME,
-        "pool5", "payword", "payword_leg", "masp_leg", "masp_wrap",
+        "pool5", "payword", "payword_leg", "payword_wrap", "masp_leg", "masp_wrap",
     ]).chain(&BOUND_SHAPE_NAMES)
         .map(|r| std::path::Path::new("verifier").join(r).join("verifier.desc"))
         .chain(FINALITY_BOOKS.iter().flat_map(|name| [

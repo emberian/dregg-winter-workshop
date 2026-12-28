@@ -30,6 +30,7 @@ use crate::solana_squared::shielded_payword::{
     PayWordSettlement, payword_binding, payword_circuit,
 };
 use crate::solana_squared::shielded_spend::{Proven, Spend, spend_circuit};
+use crate::solana_squared::step::span::recursive::mosaic::portfolio_kv::RvCfgWrapper;
 use crate::solana_squared::step::{
     FUEL, LIMIT, Moves, Root, StepError, chain, short,
     last_wire::{LastOpening, LastWireProof, hiding},
@@ -114,14 +115,6 @@ impl PoolPayWordTerms {
             self.pool5_desc,
             self.payword_desc,
         ])
-    }
-
-    pub fn proven_key(&self, leg_shape: Root) -> ProvenKey {
-        ProvenKey {
-            terms: self.commitment(),
-            shapes: vec![leg_shape],
-            asset: self.asset,
-        }
     }
 }
 
@@ -396,26 +389,68 @@ impl PayWordLegCandidate {
         }
         Ok(LastWireProof::of(prog, exec, LastOpening::ROOM, &room, entropy)?)
     }
+}
 
-    pub fn proven_leg(
-        &self,
-        prog: &'static SemVmProgram,
-        leg_desc: Descriptor,
-        entropy: [u8; 32],
-    ) -> Result<ProvenLeg, StepError> {
-        let proof = self.prove(prog, entropy)?;
-        let key = self.terms.proven_key(leg_desc.digest());
-        Ok(ProvenLeg { key, shape: leg_desc, proof })
+/// What an account that keeps channels is registered with. The leg's own proof is longer than a node takes and than a closing has room for,
+/// so an account names the program that checks one such proof (`PanZk.Zkvm.RvCfgWrap`), and its terms name the leg's verifier and terms.
+/// The key has no `rights_proof::MARK`: a settlement's operation has the number of a payment of rights in the shielded account of many assets.
+pub struct PayWordAccount {
+    wrapper: RvCfgWrapper,
+    room: SemTileCounts,
+    shape: Descriptor,
+    key: ProvenKey,
+}
+
+impl PayWordAccount {
+    /// `leg` and `wrap` are the installed verifiers `payword_leg` and `payword_wrap`, `book` the program `masp_wrap.semstate`.
+    pub fn new(terms: &PoolPayWordTerms, book: &'static SemVmProgram, leg: &Descriptor, wrap: Descriptor) -> Result<Self, StepError> {
+        let (wrapper, room) = Self::wrapper(terms, book, leg)?;
+        let key = ProvenKey { shapes: vec![wrap.digest()], terms: wrapper.terms(), asset: terms.asset };
+        Ok(Self { wrapper, room, shape: wrap, key })
+    }
+
+    fn wrapper(terms: &PoolPayWordTerms, book: &'static SemVmProgram, leg: &Descriptor) -> Result<(RvCfgWrapper, SemTileCounts), StepError> {
+        let room = Self::room(leg).ok_or(StepError::Shape("payword_leg descriptor"))?;
+        Ok((RvCfgWrapper::bound(book, leg.clone(), terms.commitment(), terms.asset)?, room))
+    }
+
+    /// One verification by `leg` and the entry that publishes its roots and outputs. Four words are before the block, and 40 after it for the
+    /// root, the outputs and the return.
+    fn room(leg: &Descriptor) -> Option<SemTileCounts> {
+        let mut activations = super::program_call::lanes(leg)?.to_vec();
+        activations.push(1);
+        Some(SemTileCounts { activations, arena_words: 4 + leg.block_words() + 40, hash_ops: 2 })
+    }
+
+    pub fn vk(&self) -> Root {
+        self.key.bound_vk()
+    }
+
+    /// Prove the transition, and then that proof.
+    pub fn leg(&self, c: &PayWordLegCandidate, prog: &'static SemVmProgram, entropy: [u8; 32]) -> Result<ProvenLeg, StepError> {
+        let inner = c.prove(prog, entropy)?;
+        let seed = blake3::derive_key("solana-squared.payword-wrap/v1", &entropy);
+        let proof = self.wrapper.prove(&inner, &self.room, LastOpening::ROOM, seed)?;
+        Ok(ProvenLeg { key: self.key.clone(), shape: self.shape.clone(), proof })
     }
 }
 
-/// Produce `shape.txt`, `header.txt`, `cursors.txt`, `calls.txt`, `runs.txt` for `payword_leg`
-/// (consuming `pool5/verifier.desc` and `payword/verifier.desc`) so `panzk-verifier-emit` can emit
-/// `verifier/payword_leg/verifier.desc`.
-pub fn payword_leg_shape_files(
-    prog: &'static SemVmProgram,
-    verifier_dir: &Path,
-) -> Result<Vec<(&'static str, String)>, StepError> {
+/// The proofs that the verifiers `payword_leg` and `payword_wrap` are recorded from. Between the two `emit` writes the first verifier.
+pub fn record_payword_shapes(
+    prog: &'static SemVmProgram, book: &'static SemVmProgram, verifier_dir: &Path, emit: impl FnOnce(&LastWireProof) -> Descriptor,
+) -> Result<LastWireProof, StepError> {
+    let cand = sample(verifier_dir)?;
+    let inner = cand.prove(prog, [0x42; 32])?;
+    let (wrapper, room) = PayWordAccount::wrapper(&cand.terms, book, &emit(&inner))?;
+    let outer = wrapper.prove(&inner, &room, LastOpening::ROOM, [0x43; 32])?;
+    if outer.statement.outs != cand.expected_outs() {
+        return Err(StepError::Refused);
+    }
+    Ok(outer)
+}
+
+/// A note that is opened into another one of the same owner.
+fn sample(verifier_dir: &Path) -> Result<PayWordLegCandidate, StepError> {
     let pool5_desc = super::descriptor(verifier_dir, "pool5")
         .map_err(|_| StepError::Shape("missing pool5 descriptor"))?;
     let payword_desc = super::descriptor(verifier_dir, "payword")
@@ -450,17 +485,7 @@ pub fn payword_leg_shape_files(
     let (_, runs) = stage_open(&archive, &spend)?;
     let op = PayWordLegOp::OpenTab { spend: Box::new(spend), salt };
     let place = Place { tx: op.tx(acct), nonce: 0, slot: 1, key: acct, inst };
-    let cand = PayWordLegCandidate::prepare(
-        &view,
-        &key,
-        place,
-        &op,
-        &runs,
-        &pool5_desc,
-        &payword_desc,
-    )?;
-    let proof = cand.prove(prog, [0x42; 32])?;
-    Ok(proof.files()?)
+    PayWordLegCandidate::prepare(&view, &key, place, &op, &runs, &pool5_desc, &payword_desc)
 }
 
 /// Load an emitted `pool5_payword_leg.semstate` file at `path`.

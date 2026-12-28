@@ -1,25 +1,37 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Record `verifier/payword_leg/{shape,header,cursors,calls,runs}.txt` from the unified live-`View`
-//! `pool5_payword_leg.semstate` book and hiding child descriptors `verifier/{pool5,payword}/verifier.desc`.
+//! Record the shapes of `payword_leg`, a channel's leg on a shielded account, and of `payword_wrap`, the proof of that proof which a node
+//! takes. The second is made with the verifier of the first, which `panzk-verifier-emit` writes between them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use panzk_zkvm::solana_squared::step::closing::payword::{
-    load_payword_leg_from_path, payword_leg_shape_files,
+use panzk_zkvm::sem_vm::SemVmProgram;
+use panzk_zkvm::solana_squared::step::{
+    closing::{descriptor, payword::{load_payword_leg_from_path, record_payword_shapes}},
+    last_wire::LastWireProof,
 };
 
-fn main() {
-    let mut args = std::env::args().skip(1);
-    let sem_vm = PathBuf::from(args.next().expect("usage: record_payword_leg <sem_vm-dir>"));
-    let book_path = sem_vm.join("pool5_payword_leg.semstate");
-    let verifier_dir = sem_vm.join("verifier");
-    // A proof keeps its book for as long as the program runs.
-    let prog = Box::leak(Box::new(load_payword_leg_from_path(&book_path).expect("load pool5_payword_leg.semstate")));
-    let files = payword_leg_shape_files(prog, &verifier_dir).expect("record payword_leg shape");
-    let out = verifier_dir.join("payword_leg");
-    std::fs::create_dir_all(&out).expect("create payword_leg dir");
-    for (name, body) in files {
-        std::fs::write(out.join(name), body).expect("write shape file");
+fn record(dir: &Path, proof: &LastWireProof) {
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, body) in proof.files().unwrap() {
+        std::fs::write(dir.join(name), body).unwrap();
     }
-    eprintln!("recorded payword_leg shape files into {}", out.display());
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let dir = PathBuf::from(args.next().expect("record_payword_leg <sem_vm-dir> <panzk-verifier-emit>"));
+    let emit = args.next().expect("path to panzk-verifier-emit");
+    // A proof keeps its book for as long as the program runs.
+    let prog = Box::leak(Box::new(load_payword_leg_from_path(&dir.join("pool5_payword_leg.semstate")).unwrap()));
+    let wrap = SemVmProgram::from_lean_state_book_bytes(&std::fs::read(dir.join("masp_wrap.semstate")).unwrap()).unwrap();
+    let verifier = dir.join("verifier");
+    let outer = record_payword_shapes(prog, Box::leak(Box::new(wrap)), &verifier, |inner| {
+        let leg = verifier.join("payword_leg");
+        record(&leg, inner);
+        assert!(Command::new(emit).arg("--descriptor").arg(&leg).status().unwrap().success());
+        descriptor(&verifier, "payword_leg").unwrap()
+    })
+    .unwrap();
+    record(&verifier.join("payword_wrap"), &outer);
 }

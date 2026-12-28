@@ -15,7 +15,7 @@ use panzk_zkvm::solana_squared::{
         closing::{
             Place, ProgramCall, ProvenLeg,
             masp::{MaspLegCandidate, MaspSpendOp, MaspTerms, masp_leg_program_from_bytes},
-            payword::{PayWordLegCandidate, PayWordLegOp, payword_leg_program_from_bytes},
+            payword::{PayWordAccount, PayWordLegCandidate, PayWordLegOp, PoolPayWordTerms, payword_leg_program_from_bytes},
         },
         last_wire::LastOpening,
         span::recursive::mosaic::portfolio_kv::{RvCfgWrapper, WrappedRegistration},
@@ -46,6 +46,22 @@ fn across(account: Root, after: View, moves: Moves, leg: ProvenLeg) -> Result<(V
     Ok((after, next))
 }
 
+/// The program that checks one bound proof. The accounts of MASP and of PayWord pin it over different legs.
+fn wrap_book() -> Result<&'static SemVmProgram, String> {
+    static WRAP: Mutex<Option<&'static SemVmProgram>> = Mutex::new(None);
+    load(&WRAP, "masp_wrap.semstate", |bytes| Ok(SemVmProgram::from_lean_state_book_bytes(bytes)?))
+}
+
+fn payword_account(terms: &PoolPayWordTerms) -> Result<PayWordAccount, String> {
+    PayWordAccount::new(terms, wrap_book()?, &installed("payword_leg")?, installed("payword_wrap")?).map_err(super::why)
+}
+
+/// The key that an account which keeps channels has from its creation.
+pub fn payword_vk(key: &ShieldedKey) -> Result<Root, String> {
+    let terms = PoolPayWordTerms::new(key, &installed("pool5")?, &installed("payword")?).map_err(super::why)?;
+    Ok(payword_account(&terms)?.vk())
+}
+
 /// Pass the resulting leg to AcrossInstances with op.salt() and zero fee.
 /// Keep the returned view only after observing its commitment in the ledger.
 pub fn payword(
@@ -54,16 +70,14 @@ pub fn payword(
     static BOOK: Mutex<Option<&'static SemVmProgram>> = Mutex::new(None);
     let c = PayWordLegCandidate::prepare(before, key, place, op, runs, &installed("pool5")?, &installed("payword")?).map_err(super::why)?;
     let book = load(&BOOK, "pool5_payword_leg.semstate", payword_leg_program_from_bytes)?;
-    let leg = c.proven_leg(book, installed("payword_leg")?, entropy).map_err(super::why)?;
+    let leg = payword_account(&c.terms)?.leg(&c, book, entropy).map_err(super::why)?;
     across(c.place.key, c.after, c.moves, leg)
 }
 
 // The MASP proof itself is too large to share a closing with a batch. Pin
 // both installed shapes and the original MASP terms in one marked bound key.
 fn masp_registration(terms: &MaspTerms) -> Result<WrappedRegistration, String> {
-    static WRAP: Mutex<Option<&'static SemVmProgram>> = Mutex::new(None);
-    let book = load(&WRAP, "masp_wrap.semstate", |bytes| Ok(SemVmProgram::from_lean_state_book_bytes(bytes)?))?;
-    let wrapper = RvCfgWrapper::bound(book, installed("masp_leg")?, terms.commitment(), 0).map_err(super::why)?;
+    let wrapper = RvCfgWrapper::bound(wrap_book()?, installed("masp_leg")?, terms.commitment(), 0).map_err(super::why)?;
     Ok(wrapper.register(installed("masp_wrap")?, MaspLegCandidate::wrap_room(), LastOpening::ROOM))
 }
 
