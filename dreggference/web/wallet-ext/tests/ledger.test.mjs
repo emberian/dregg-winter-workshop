@@ -2206,6 +2206,11 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
   const halfPreview = { liabilityOwed: "40000", excessCollateralRefund: "60000", extraLamportsReturned: "0", accounts: [{ address: HERE, lamports: "40000" }] };
   const fullPreview = { liabilityOwed: "40000", excessCollateralRefund: "60000", extraLamportsReturned: "0", accounts: [{ address: HERE, lamports: "100000" }] };
 
+  // /state still has the other escrow. A newer /markets index alone must not enable a signature.
+  await assert.rejects(ledger.polytopeSettle(escrow.address, halfPreview, "claim"), /Refusing to submit to polytopeMargin/);
+  assert.equal(signedReqs.length, 1);
+  assert.equal(sent.length, 1);
+  net.state.venueProofs = venueProofs;
   const settledHalf = await ledger.polytopeSettle(escrow.address, halfPreview, "claim");
   assert.equal(settledHalf.status, "done");
   assert.equal(signedReqs[1].leg.tx.step.salt, polytopeHalfCommitment(escrow.commitment, 40_000n, 60_000n, "claim"));
