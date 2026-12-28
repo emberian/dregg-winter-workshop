@@ -2,6 +2,43 @@
 
 **Check the action before you trade.** A market can list a price, a dealer or a hall. A price alone gives you no trading rights. A registered dealer can fill a public bearer order when its own `proofMode` is `l1_proof`. The node still refuses the private claim trades and portfolio operations described below.
 
+## Open a public binary market
+
+Go to **Open a public binary market** on a claims page, or visit `#/markets/new`. A proof network needs an enrolled reporter feed with time left for orders. Check the three reporter accounts and the publication slot. Pick a positive integer cutoff, set price, order close and resolution deadline. **Review market** shows the two accounts that will be created. **Open public market** submits the terms. Share the hall link with a second participant who wants to bid.
+
+Opening creates an empty issuer and a single trading batch. It needs no key or funds and gives the opener no control over either account. The terms are permanent. A holder pays for complete sets at the issuer. The hall matches existing claims and takes up to eight orders. A funded one-time account can place a public bid. A bid can remain unfilled and collecting it takes a separate action.
+
+**What determines the payout.** Two of the three enrolled accounts must sign the same integer in the publication slot. They may report a wrong value. The proof checks their authorization and the ledger observation. It establishes no fact about another chain. Below the cutoff the first claim receives the whole set price. At or above it the second does. If publication is missing or the market is still unresolved when its deadline begins, each claim receives half, with the odd lamport going to the second. Markets on one feed can have different cutoffs and deadlines. Each needs its own resolution.
+
+### Through the gateway
+
+On a [local proof network](localnet.md) configured with `--bearer-feeds`, set `NODE` to the gateway URL including any mount. This example uses the first available enrolled feed and closes orders at publication. Use integers for request amounts, in lamports for `q`. Leave at least one full slot for orders after creation and at least five slots between publication and the deadline.
+
+```sh
+snapshot=$(curl -fsS "$NODE/markets" | jq -e '.ok')
+terms=$(printf '%s' "$snapshot" | jq -ce '
+  (.slot | tonumber) as $slot |
+  first(.bearerPartitions[] | select(.participantOpened == false and
+    .proofMode == "l1_proof" and .hall.proofMode == "l1_proof" and
+    .feed.rule == "two_of_three" and .feed.value == null and
+    (.publicationSlot | tonumber) >= $slot + 3)) |
+  (.publicationSlot | tonumber) as $time |
+  {feed: .feed.address, cut: 250, q: 1000001, closes: $time, deadline: ($time + 50)}')
+jq -cn --argjson terms "$terms" '{venue:"open_partition", terms:$terms}' |
+  curl -fsS -H 'Content-Type: application/json' -d @- "$NODE/markets/quote" | jq -e '.ok'
+```
+
+Check the feed, reporters, timestamps in slots, issuer `address`, `hall` and `failurePrices` in the quote. For this set the failure amounts are 500000 and 500001 lamports. To submit those same terms, run
+
+```sh
+jq -cn --argjson terms "$terms" '{act:"open_partition", terms:$terms}' |
+  curl -fsS -H 'Content-Type: application/json' -d @- "$NODE/market" | jq -e '.ok'
+```
+
+Check `GET /markets` again. Find the exact issuer in `bearerPartitions[].address` and the quoted hall in its `hall.address`. If a reply was lost, check both addresses before trying again. A listing confirms what the node reports. Check the account openings against a settled root for L1 evidence. The network keeps up to 64 bearer partitions, including the enrolled templates. A second opening with identical terms fails.
+
+Use the issuer for `venue_order` mint, merge and redeem actions, and the hall for bids, offers, clearing and collection. Both need the holder’s one-time signature. Use the issuer address when composing markets. The `basisOf` field identifies the template page. It has a separate account and payout rule.
+
 ## Read a Base price
 
 Open **WETH/USDC on Base** on a network that lists this feed. The observation is for one Base block. The opening slot and deadline are on Solana². The Ethereum checkpoint is the block hash the account pinned when it opened. Later changes to the network’s checkpoint list leave this account unchanged.
@@ -19,7 +56,7 @@ A market of claims takes money in and pays all of it out. Whoever puts in the pr
 | A loan | lenders first, out of the collateral, at the price on the day; the borrower has the rest |
 | A forecast | smooth bumps along a scale; those near the number share the set |
 
-## Nobody says the number
+## Rules that read chain state
 
 The number of a market is a function of the states of chains, and the function is in the market's key. Whoever can show those states settles the market, and nobody signs for it.
 
@@ -42,7 +79,7 @@ What that gives is proved in Lean:
 | `readings_agree`, `accounts_agree`, `words_agree` | One place of one root has one value, for ledgers, Solana and Ethereum, or two of the strings that were hashed on the way have one hash |
 | `MarketBridge.beacon_finalized_markets_agree` | Verified Ethereum Beacon light-client receipts (`receipt_to_market_evidence`, `ethStep_to_market_evidence`) bridge directly into `Solana.MarketAccount.Evidence`, so two receivers evaluating any multi-chain rule across `.evm`, `.solana`, and `.ledger` feeds settle on one 256-bit number, or exhibit an explicit collision |
 
-There is no other kind of rule (`Rule.signers` was removed). No key says what a market comes to, so these theorems hold of every market.
+The public binary markets above read a ledger account whose value comes from the named reporters. For those markets the evidence establishes what the reporters published.
 
 ## How the ledger evaluates a claim
 
@@ -57,7 +94,7 @@ A price that somebody can move for one batch is a poor number for a large market
 
 ## The legs trade in the market itself
 
-Every market on this network has a hall of its own, in the same account as its hoard. Orders for a leg, or for legs that are next to each other, meet there in batches of three slots, at one price a leg.
+The private claims design has a hall in the same account as its hoard. The public binary hall above has a separate account and a single batch. Orders for a leg, or for legs that are next to each other, meet there in batches of three slots, at one price a leg.
 
 * **Nobody has to sell.** What buyers of different legs pay together makes new sets. A lender and a borrower who never met each pay for their own leg, and the market makes the loan. Whoever sells every leg of a set gets the set's price, and the market takes the set back.
 * **The prices are a forecast.** The legs' prices of a batch add up to what a set costs (`PartitionHall.prices_add_up`), so each is the share of a set that people paid for that outcome.
