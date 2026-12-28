@@ -57,7 +57,7 @@ pub struct Recorded {
     /// The slot of the carried value.
     value: usize,
     /// The deferred map the carry claims (`Deferred::index`).
-    flat: usize,
+    pub(super) flat: usize,
 }
 
 impl Recorded {

@@ -1049,7 +1049,9 @@ impl<'a> UnifiedStepCo<'a> {
         let (rho, f_inner) = dsig_slab::hidden::verify_quad_rounds(a, t, LABEL_UNI_INNER, target, &proof.inner, layout.bit_vars())
             .ok_or(UnifiedError::Shape)?;
         let table_val = a.recv(t, LABEL_UNI_VAL, &[proof.table_val]).pop().ok_or(UnifiedError::Shape)?;
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         let w = weight(&rho);
+        phase.lap("uni/verify: linear query at the inner sumcheck point");
         if !a.zero(f_inner + table_val.clone() * w) {
             return Err(UnifiedError::InnerFinal);
         }

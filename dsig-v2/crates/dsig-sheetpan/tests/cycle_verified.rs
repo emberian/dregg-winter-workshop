@@ -15,6 +15,11 @@
 //! the carried value made to fit the rows (only the final receiver's evaluation can refuse it), and
 //! the final receiver's deferred evaluator another key's.
 //!
+//! The first leaf also feeds a single payment Step. Compare the terminal decision with the
+//! full Cycle verifier, including a Step over the coupled false leaf and an authentic Join of
+//! size one. For per-phase operation counts run the command below with DSIG_SLAB_TRACE=1
+//! and `--features dsig-slab/opcount` before `--`, in this test alone (process-wide counters).
+//!
 //! Prototype: nothing in the leaf yet checks the transcript's Keccak chain (`TranscriptHolds`), the
 //! binding of the flat statement to the leaf's stated state, the other blocks' weights (computed in
 //! the rows), or the word rows, claim batch and opening receivers.
@@ -27,7 +32,8 @@
 //! ```
 use dsig_binfield::{BinExt as E, BinTarget, Destination, GF2_64};
 use dsig_field::rng::XofRng;
-use dsig_sheetpan::transition::prefix::{Coord, Count, Cycle, Deferred, Program, Recorded, Start};
+use dsig_sheetpan::StepError;
+use dsig_sheetpan::transition::prefix::{Accepted, Coord, Count, Cycle, Deferred, Program, Recorded, Start};
 use dsig_slab::WiringWeight;
 use dsig_slab::blinded_port::{BUYER_LEG_SLBC, buyer_leg_fixture};
 use dsig_slab::slab_circuit::{
@@ -35,6 +41,7 @@ use dsig_slab::slab_circuit::{
     verify_slab_circuit_transparent,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 const PAYMENT: &[u8] = include_bytes!("../descriptors/cycle_payment.wprg");
@@ -132,21 +139,119 @@ fn slot_values(run: &ReceiverRun, point: &[Coord], weight: &WiringWeight) -> Vec
     let lay = Lay::of(run);
     let mut values: Vec<(usize, E)> = run.received.iter().enumerate().map(|(n, &x)| (1 + n, x)).collect();
     values.extend(run.drawn.iter().enumerate().map(|(d, &x)| (lay.draw(d), x)));
-    let w = weight.at(&point_values(point, &values)).expect("the weight evaluates");
+    let w = measured("initial flat weight", || weight.at(&point_values(point, &values))).expect("the weight evaluates");
     values.push((lay.value(), w));
     values
 }
 
-fn deferred(weight: Arc<WiringWeight>) -> Vec<Deferred> {
+fn deferred(weight: Arc<WiringWeight>, calls: Arc<AtomicUsize>) -> Vec<Deferred> {
     let k = weight.mu() + weight.table_vars();
     vec![Deferred {
         index: 0,
-        eval: Box::new(move |x: &[E]| weight.at(&x[..k]).ok_or_else(|| "wiring weight".to_string())),
+        eval: Box::new(move |x: &[E]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            weight.at(&x[..k]).ok_or_else(|| "wiring weight".to_string())
+        }),
     }]
 }
 
+// CyclePayment.callRows, with both single and double transfers. The second amount
+// is zero or one, so the prefix scan is zero or all ones.
+fn payment(tree: &Cycle, start: Book) -> (Vec<u64>, Accepted) {
+    let [mut payer, mut recipient, mut fees] = start;
+    let public = vec![17, 0, 19, 1, 23, 0, 29, 1];
+    let mut trace = start.to_vec();
+    trace.extend_from_slice(&public);
+    trace.push(1);
+    for pair in public.chunks_exact(2) {
+        let (x, y) = (pair[0], pair[1]);
+        payer -= x + 1;
+        recipient += x;
+        fees += 1;
+        trace.extend([x - 1, x + 1, payer, recipient, fees, y.wrapping_neg(), y, y + y]);
+        payer -= y + y;
+        recipient += y;
+        fees += y;
+        trace.extend([payer, recipient, fees]);
+    }
+    let state = vec![start[0] - 96, start[1] + 90, start[2] + 6];
+    let p = tree.program();
+    let digest = p.digest(p.leaf_digest(&start).unwrap(), &public, &state).unwrap();
+    (trace, Accepted { state, public, digest })
+}
+
+fn measured<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let before = dsig_field::traffic::snapshot();
+    let (result, tap) = dsig_field::duplex::with_duplex_tap(f);
+    let work = dsig_field::traffic::snapshot().since(before);
+    eprintln!("{name}: {} duplex calls, {} flushed words, {work}", tap.calls.len(), tap.absorbed.len());
+    result
+}
+
+fn map_calls(tree: &Cycle, flat: &AtomicUsize) -> [usize; 5] {
+    let mut calls = [0; 5];
+    for (kind, n) in calls[..4].iter_mut().enumerate() {
+        *n = tree.key_weight_work(kind).unwrap()[3];
+    }
+    calls[4] = flat.load(Ordering::Relaxed);
+    calls
+}
+
+fn terminal_step(
+    tree: &Cycle, base: &[u8], start: Book, flat: &AtomicUsize, weight: &WiringWeight,
+) -> (Vec<u8>, Accepted) {
+    let (trace, expected) = payment(tree, start);
+    let before = map_calls(tree, flat);
+    let step = tree.advance(count(0), base, &trace, [21; 32]).unwrap();
+    let after = map_calls(tree, flat);
+    // One fresh Base, then the degree-82 restriction: one endpoint apiece,
+    // both maps on each of the 81 interior points. No Step or Join tape.
+    assert_eq!(std::array::from_fn(|i| after[i] - before[i]), [83, 0, 0, 0, 82]);
+    eprintln!("Step {} bytes, issuance map calls {before:?} -> {after:?}", step.len());
+    assert_eq!(tree.verify(count(1), &step).unwrap(), expected);
+    let before = map_calls(tree, flat);
+    let got = measured("one-Step decision", || tree.verify_one_step(&step, &expected)).unwrap();
+    assert_eq!(got, expected);
+    let after = map_calls(tree, flat);
+    assert_eq!(std::array::from_fn(|i| after[i] - before[i]), [1, 0, 0, 0, 1]);
+
+    // Isolate this map at the actual accepted point. Count this replay separately:
+    // the carried equation above already paid for it, the Base tape and the blend.
+    let carry = tree.carry_words(count(1), &step).unwrap();
+    let point: Vec<_> = carry.chunks_exact(5).take(weight.mu() + weight.table_vars())
+        .map(|c| E(core::array::from_fn(|j| GF2_64(c[j])))).collect();
+    measured("terminal flat weight replay", || weight.at(&point)).unwrap();
+
+    for field in 0..3 {
+        let mut wrong = expected.clone();
+        match field {
+            0 => wrong.state[0] ^= 1,
+            1 => wrong.public[0] ^= 1,
+            _ => wrong.digest[0] ^= 1,
+        }
+        assert!(matches!(tree.verify_one_step(&step, &wrong), Err(StepError::BadStatement(_))));
+    }
+    // SCYC tag, five count words, kind, work, then 224 five-word carry slots.
+    let carry = (7 + tree.program().statement_words()) * 8;
+    // The last sibling ends before the nonce and empty canopy count.
+    for byte in [8, 48, carry + 220 * 40, carry + 221 * 40, carry + 223 * 40, step.len() - 17] {
+        let mut changed = step.clone();
+        changed[byte] ^= 1;
+        assert!(tree.verify_one_step(&changed, &expected).is_err(), "byte {byte}");
+        assert!(tree.verify(count(1), &changed).is_err(), "full verifier, byte {byte}");
+    }
+    assert!(tree.verify_one_step(base, &expected).is_err());
+    (step, expected)
+}
+
+fn refused_by_scalar(tree: &Cycle, bytes: &[u8], expected: &Accepted) {
+    for result in [tree.verify(count(1), bytes), tree.verify_one_step(bytes, expected)] {
+        assert!(matches!(result, Err(StepError::Verifier(ref why)) if why == "cycle terminal scalar"), "{result:?}");
+    }
+}
+
 #[test]
-#[ignore = "heavy: two tree registrations and six cycle nodes over 2^28-bit tables"]
+#[ignore = "heavy: two tree registrations and eight cycle nodes over 2^28-bit tables"]
 fn verified_leaves_join_and_the_receiver_decides_their_carries() {
     let circuit = LoadedSlabCircuit::from_slbc_bytes(BUYER_LEG_SLBC).unwrap();
     let plan = circuit.build_plan(&buyer_leg_fixture().0).unwrap();
@@ -179,11 +284,13 @@ fn verified_leaves_join_and_the_receiver_decides_their_carries() {
     let t = Instant::now();
     let step = Program::from_lean_wprg(PAYMENT).unwrap();
     let join = Program::join_from_lean_wprg(MERGE).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
     let tree =
-        Cycle::register_tree_deferred(step.clone(), join.clone(), Start::Verified(rec.clone()), 2, deferred(weight.clone()))
+        Cycle::register_tree_deferred(step.clone(), join.clone(), Start::Verified(rec.clone()), 2, deferred(weight.clone(), calls.clone()))
             .unwrap();
     eprintln!("registered in {:?}; table segments {:?}", t.elapsed(), tree.segments());
     for (name, kind) in [("leaf", 0), ("step", 1), ("join", 2), ("fourth", 3)] {
+        eprintln!("{name} tape [steps, products, registers, calls] {:?}", tree.key_weight_work(kind as usize).unwrap());
         eprintln!("{name} key Keccak rows [all, paths, transcript, program] {:?}", tree.hash_rows(kind).unwrap());
     }
 
@@ -200,11 +307,12 @@ fn verified_leaves_join_and_the_receiver_decides_their_carries() {
         let r = r.unwrap();
         eprintln!("verified leaf {i}: {} B, proved in {took:?}", r.len());
         let t = Instant::now();
-        let got = tree.verify(count(0), &r).unwrap();
+        let got = measured("Base decision", || tree.verify(count(0), &r)).unwrap();
         eprintln!("verified leaf {i} received in {:?}", t.elapsed());
         assert_eq!(got.state, book.to_vec());
         leaves.push(r);
     }
+    let (receipt, expected) = terminal_step(&tree, &leaves[0], books[0], &calls, &weight);
     let t = Instant::now();
     let joined = tree
         .join((count(0), &leaves[0]), (count(0), &leaves[1]), &merge_trace(books[0], books[1]), [20; 32])
@@ -218,6 +326,9 @@ fn verified_leaves_join_and_the_receiver_decides_their_carries() {
     weight.at(&x).unwrap();
     eprintln!("join received in {received:?}, of which one deferred evaluation {:?}", t.elapsed());
     assert_eq!(got.state, merge_trace(books[0], books[1])[6..].to_vec());
+
+    // Supply the Join's *own* accepted statement so the wrong-kind check is decisive.
+    assert!(matches!(tree.verify_one_step(&joined, &got), Err(StepError::BadStatement("expected a cycle Step"))));
 
     // A receipt a change must not get past: refused by the prover (the rows do not hold) or by
     // the receiver.
@@ -258,6 +369,9 @@ fn verified_leaves_join_and_the_receiver_decides_their_carries() {
     let (bad, _) = leaf(&books[1], &changed, 34);
     let bad = bad.expect("the rows hold for a value and weight that fit each other");
     let alone = tree.verify(count(0), &bad);
+    let (trace, bad_expected) = payment(&tree, books[1]);
+    let bad_step = tree.advance(count(0), &bad, &trace, [36; 32]).unwrap();
+    refused_by_scalar(&tree, &bad_step, &bad_expected);
     let bad_join =
         tree.join((count(0), &leaves[0]), (count(0), &bad), &merge_trace(books[0], books[1]), [35; 32]).unwrap();
     let joined_bad = tree.verify(count(1), &bad_join);
@@ -270,8 +384,11 @@ fn verified_leaves_join_and_the_receiver_decides_their_carries() {
     let (_, _, other_words) = other_plan.wiring.receiver_statement(&other_plan.layout);
     let other = Arc::new(WiringWeight::new(other_words).expect("the other wiring's weight"));
     let other_tree =
-        Cycle::register_tree_deferred(step, join, Start::Verified(rec), 2, deferred(other)).unwrap();
+        Cycle::register_tree_deferred(step, join, Start::Verified(rec), 2, deferred(other, Arc::default())).unwrap();
     assert_eq!(other_tree.key_digests(), tree.key_digests(), "the keys do not hold the deferred map");
+    assert_eq!(other_tree.join_key_digest(), tree.join_key_digest());
+    assert_eq!(other_tree.shared_key_digest(), tree.shared_key_digest());
+    refused_by_scalar(&other_tree, &receipt, &expected);
     let leaf_other = other_tree.verify(count(0), &leaves[0]);
     let joined_other = other_tree.verify(count(1), &joined);
     eprintln!("another key's evaluator: leaf {:?}, joined {:?}", leaf_other.as_ref().err(), joined_other.as_ref().err());

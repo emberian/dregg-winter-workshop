@@ -14,6 +14,7 @@ use crate::transcript_tape::WitnessElemKind;
 use dsig_binfield::{BinExt as E, GF2_64};
 use dsig_slab::Layout;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 unsafe extern "C" {
     fn sp_small(cx: u64) -> u64;
@@ -672,6 +673,7 @@ fn point_of(coords: &[E], ladders: &Ladders<'_>) -> Vec<E> {
 /// steps of its evaluation.
 pub(crate) struct Code {
     tape: Tape,
+    evaluations: AtomicUsize,
     nq: usize,
     zw: usize,
 }
@@ -747,7 +749,12 @@ impl Code {
         if tape.replay(&mut vec![], &point) != direct {
             return Err("the recorded evaluation differs from the compiled code".into());
         }
-        Ok(Self { tape, nq, zw })
+        Ok(Self { tape, nq, zw, evaluations: AtomicUsize::new(0) })
+    }
+
+    pub(crate) fn work(&self) -> [usize; 4] {
+        let products = self.tape.steps.iter().filter(|s| matches!(s, Step::Mul(..))).count();
+        [self.tape.steps.len(), products, self.tape.regs, self.evaluations.load(Ordering::Relaxed)]
     }
 
     /// `[correction, weight]` of the key at the query coordinates `coords` and the ladders:
@@ -757,6 +764,7 @@ impl Code {
         if coords.len() != self.nq || ladders.zeta.len() != self.zw {
             return Err("the query draws a different number of coordinates".into());
         }
+        self.evaluations.fetch_add(1, Ordering::Relaxed);
         Ok(self.tape.replay(regs, &point_of(coords, &ladders)))
     }
 }

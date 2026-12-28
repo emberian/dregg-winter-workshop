@@ -243,6 +243,63 @@ pub(super) fn verify(key: &Key, values: &[u64], packet: &[u8]) -> Result<(), Str
 }
 
 impl Cycle {
+    /// Decide an ordinary SCYC Step from one verified leaf (fan two, deferred slot zero).
+    /// The receiver supplies both the registration and the entire expected statement. In
+    /// particular, register the flat evaluator from the trusted statement: the four cycle
+    /// key digests alone do not identify it. Compute the expected digest with
+    /// [`Program::leaf_digest`] followed by [`Program::digest`].
+    ///
+    /// Like [`Cycle::verify`], this checks only what the registered rows and map establish.
+    /// It does not establish a binding absent from those rows, or make the receipt hiding.
+    pub fn verify_one_step(&self, bytes: &[u8], expected: &Accepted) -> Result<Accepted, StepError> {
+        const ONE: Count = [1, 0, 0, 0, 0];
+        if !matches!(&self.start, Start::Verified(r) if r.flat == 0)
+            || !matches!(self.maps.deferred.as_slice(), [d] if d.index == 0)
+            || self.shared_arity() != Some(2)
+            || self.program.copies() != 1
+            || self.program.ports().state_out.len() != self.program.state_words()
+        {
+            return Err(StepError::BadStatement("expected a verified tree with one map at slot zero"));
+        }
+        let frame = self.read(ONE, bytes)?;
+        // Both Join and Shared can also have size one.
+        if frame.kind != ck::STEP {
+            return Err(StepError::BadStatement("expected a cycle Step"));
+        }
+        // The flat endpoint at slot zero and the fresh Base endpoint have both bits zero.
+        // Check the restriction on the received point. The third selector remains a field
+        // element and the ordinary blend decides the full equation, including its endpoints.
+        let form = self.maps.form;
+        let hi = form.hi().ok_or(StepError::BadStatement("expected tree selectors"))?;
+        if frame.carry[form.lo()] != E::ZERO || frame.carry[hi] != E::ZERO {
+            return Err(StepError::BadStatement("unexpected cycle map selectors"));
+        }
+        let end = self.program.state_words() + self.program.public_words();
+        if frame.work[end..frame.work.len() - 4].iter().any(|&w| w != 0) {
+            return Err(StepError::BadStatement("nonzero cycle statement padding"));
+        }
+
+        // The same two checks as decide(Open). pins supplies the registered Step, Join and
+        // fourth digests. The Base digest is fixed in the Step key itself.
+        let (key, pins) = self.pins(&frame, ONE)?;
+        key.verify_values(&pins, frame.proof).map_err(StepError::Verifier)?;
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
+        let got = self.accept(frame)?;
+        phase.lap("cycle/decision: carried equation");
+        if &got != expected {
+            return Err(StepError::BadStatement("unexpected cycle Step statement"));
+        }
+        Ok(got)
+    }
+
+    /// For a registered kind (0 Base, 1 Step, 2 Join, 3 Shared), the recorded tape's
+    /// `[steps, explicit multiplication steps, registers, evaluations since registration]`.
+    /// A table step is one instruction. Use opcount to include products inside table steps.
+    /// Calls include the neutral carry check and concurrent users of this registration.
+    pub fn key_weight_work(&self, kind: usize) -> Option<[usize; 4]> {
+        Some(self.maps.codes.get(kind)?.as_ref()?.work())
+    }
+
     /// As [`Cycle::advance`], ending the history: the new receipt carries a
     /// lattice opening and cannot be advanced again.
     pub fn advance_terminal(

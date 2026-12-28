@@ -39,6 +39,7 @@ use dsig_binfield::{
 };
 use dsig_field::rng::XofRng;
 use dsig_slab::claim_batch::ClaimBatchProof;
+use dsig_slab::slab::{PhaseTimer, trace_enabled};
 use dsig_slab::{Deferred, PointerLinkProof, SlabProver, SlabVerifier, keccak::GkrProof};
 
 const BAD: &str = "invalid verifier proof packet";
@@ -317,6 +318,7 @@ impl Key {
         parts: &Parts<'_>,
         tx: &mut BinTranscript,
     ) -> Result<SlabVerifier, String> {
+        let mut phase = PhaseTimer::start();
         let mut sv = SlabVerifier::new_with_params(
             self.layout.clone(),
             root,
@@ -325,11 +327,14 @@ impl Key {
             tx,
         )
         .map_err(reason)?;
+        phase.lap("cycle/verify: statement and root");
         for (k, &wire) in self.keccak.iter().zip(&parts.keccak) {
             sv.run(k, &GkrProof::from_bytes(wire).ok_or(BAD)?, tx)
                 .map_err(reason)?;
         }
+        phase.lap("cycle/verify: Keccak argument");
         sv.run(&self.lookup, &parts.queries, tx).map_err(reason)?;
+        phase.lap("cycle/verify: lookup");
         let prior = sv.take_claims();
         let uni = UnifiedStepCo {
             spec: &self.spec,
@@ -339,6 +344,7 @@ impl Key {
             bound: true,
         };
         sv.run(&uni, &parts.unified, tx).map_err(reason)?;
+        phase.lap("cycle/verify: unified argument including linear query");
         Ok(sv)
     }
 
@@ -351,7 +357,18 @@ impl Key {
         let opening = SlabOpening::from_bytes(parts.last).ok_or(BAD)?;
         let mut tx = BinTranscript::new(self.label());
         let sv = self.replay(values, &opening.commitment, &parts, &mut tx)?;
-        sv.finish(&opening, &mut tx).map_err(reason)
+        let before = trace_enabled().then(dsig_field::duplex::duplex_tap_cursor);
+        let mut phase = PhaseTimer::start();
+        sv.finish(&opening, &mut tx).map_err(reason)?;
+        phase.lap("cycle/verify: opening");
+        if let Some((_, _, calls)) = before {
+            let total = dsig_field::duplex::duplex_tap_cursor().2;
+            if total > calls {
+                eprintln!("[cycle] duplex: {calls} before opening, {} in opening", total - calls);
+            }
+            trace_opening(&self.pcs, &opening, parts.last.len());
+        }
+        Ok(())
     }
 
     /// What a receiver computes from a held packet ([`Self::held_packet`])
@@ -383,5 +400,33 @@ impl Key {
             claims,
             end: *tx.state(),
         })
+    }
+}
+
+// An accepted merged multiproof authenticates each distinct fiber once. Its full
+// binary tree has (opened leaves + frontier siblings - 1) parents. In contrast,
+// pathdata::fill expands a child into one entire path per draw in the Step table.
+// These are permutations, not rows in a compiled Solana program.
+fn trace_opening(p: &BinPcsParams, opening: &SlabOpening, bytes: usize) {
+    use dsig_binfield::pcs::{OpenedCounts, OpeningEncoding};
+    let proof = &opening.pcs;
+    eprintln!(
+        "[cycle] opening {bytes} bytes, {:?} {:?}, {} draws, {} claims, {} sumcheck, {} folds, {} final coefficients",
+        p.encoding, p.merkle_hash(), p.queries, proof.lane_evals.len(),
+        proof.sumcheck.len(), proof.fold_terms.len(), proof.final_coeffs.len(),
+    );
+    if p.encoding != OpeningEncoding::Merged || p.uses_keccak_merkle() {
+        return;
+    }
+    let counts = OpenedCounts::of(p, proof);
+    for (stage, (count, height)) in counts.iter().zip(p.stage_leaf_bits()).enumerate() {
+        let words = (if stage == 0 { 1 } else { 5 }) << p.fold_schedule[stage];
+        // The addressed leaf appends one word. Two digests and an address fit in one call.
+        let leaf = dsig_field::keccak::permutations(8 * (words + 1));
+        let parents = count.fibers + count.siblings - 1;
+        eprintln!(
+            "[cycle] stage {stage}: {} fibers x {leaf} calls, {} siblings, {parents} parents, {} merged vs {} expanded Keccak-p12",
+            count.fibers, count.siblings, count.fibers * leaf + parents, p.queries * (leaf + height),
+        );
     }
 }
