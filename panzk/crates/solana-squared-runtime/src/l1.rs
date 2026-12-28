@@ -1695,7 +1695,7 @@ impl<R: L1Rpc> VaultClient<R> {
     fn custody_payout(
         &self, seq: u64, mut batch: impl FnMut(u64) -> Result<(Header, Vec<Exit>), String>,
     ) -> Result<Option<PreparedPayout<'_, R>>, String> {
-        const WIDTH: u64 = 1 << crate::quorum_seat::MOST_LEVEL;
+        const WIDTH: u64 = panzk_zkvm::solana_squared::step::closed::custody_span::MAX_BATCHES as u64;
         let h = self.head()?;
         if seq >= h.batch.saturating_mul(WIDTH) { return Err(format!("batch {seq} is not settled")); }
         let mut seen = BTreeMap::new();
@@ -1742,41 +1742,40 @@ impl<R: L1Rpc> VaultClient<R> {
                 // that do not contain the requested batch.
                 let mut found: Option<PreparedPayout<'_, R>> = None;
                 let mut other = false;
-                for level in 0..=crate::quorum_seat::MOST_LEVEL {
-                    let len = 1u64 << level;
-                    if len > extra + 1 { break; }
-                    let from = id;
-                    let to = id.saturating_mul(WIDTH).min(id + extra + 1 - len);
-                    for first in (from..=to).rev() {
-                        let last = first.checked_add(len - 1).ok_or("span overflow")?;
-                        let later = h.batch - id - 1;
-                        if last > last_header || !(later..=later.saturating_mul(WIDTH)).contains(&(last_header - last)) { continue }
-                        let mut all = Payout { first, last, outbox: id, own: 0..0, exits: vec![] };
-                        let mut prior: Option<Header> = None;
-                        for n in first..=last {
-                            let (b, exits) = get(n)?;
-                            if prior.is_some_and(|p| p.post_state != b.prev_state || p.epoch != b.epoch) { break }
-                            if n == seq { all.own = all.exits.len()..all.exits.len() + exits.len(); }
-                            all.exits.extend(exits);
-                            if all.exits.len() as u64 > r.exits_count { break }
-                            prior = Some(b);
-                        }
-                        if prior.is_none_or(|b| b.seq != last || id + 1 == h.batch && !at_head(&b))
-                            || all.exits.len() as u64 != r.exits_count { continue }
+                // The later proofs cover between one and WIDTH headers each.
+                // Extend each possible start once, including non-dyadic lengths.
+                let later = h.batch - id - 1;
+                let earliest = last_header.saturating_sub(later.saturating_mul(WIDTH));
+                let latest = last_header - later;
+                let from = id.max(earliest.saturating_sub(WIDTH - 1));
+                let to = id.saturating_mul(WIDTH).min(latest);
+                for first in (from..=to).rev() {
+                    let mut all = Payout { first, last: first, outbox: id, own: 0..0, exits: vec![] };
+                    let mut prior: Option<Header> = None;
+                    for n in first..=latest.min(first.saturating_add(WIDTH - 1)) {
+                        let (b, exits) = get(n)?;
+                        if prior.is_some_and(|p| p.post_state != b.prev_state || p.epoch != b.epoch) { break }
+                        if n == seq { all.own = all.exits.len()..all.exits.len() + exits.len(); }
+                        all.exits.extend(exits);
+                        if all.exits.len() as u64 > r.exits_count { break }
+                        prior = Some(b);
+                        if n < earliest || all.exits.len() as u64 != r.exits_count || later == 0 && !at_head(&b) { continue }
+                        // A longer placement can only add empty headers. The
+                        // requested header has exits, so neither inclusion nor
+                        // its bit can change. Keep the shortest matching end.
                         let tree = clean::payout_tree(&self.vault_address, id, &all.exits)?;
-                        if tree.root() != r.exits_merkle_root { continue }
+                        if tree.root() != r.exits_merkle_root { break }
+                        all.last = n;
                         if all.own.is_empty() {
                             other = true;
                         } else if let Some(p) = &mut found {
-                            // Empty neighbours can change the apparent range
-                            // without changing any claim. Keep only the common
-                            // headers. A different leaf index changes the bit.
                             other |= p.all.own != all.own || p.all.exits != all.exits;
                             p.all.first = p.all.first.max(first);
-                            p.all.last = p.all.last.min(last);
+                            p.all.last = p.all.last.min(n);
                         } else {
                             found = Some(PreparedPayout { client: self, all, tree: PayoutTree::Clean(tree) });
                         }
+                        break;
                     }
                 }
                 if found.is_some() {

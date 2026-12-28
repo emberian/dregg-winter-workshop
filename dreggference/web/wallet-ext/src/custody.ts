@@ -161,7 +161,7 @@ type Payout = { proof: ExitProof; claimed: boolean };
  * Inputs must come from checked headers and the pinned Solana accounts. */
 export async function locateTokenExit(vault: string, head: VaultHead, seq: bigint, index: number, mint: string,
   read: (seq: bigint) => Promise<PayoutHeader>, record: (id: bigint) => Promise<Uint8Array | undefined>): Promise<Payout | undefined> {
-  const count = BigInt(head.batchSeq), width = 64n; // quorum_seat::MOST_LEVEL = 6
+  const count = BigInt(head.batchSeq), width = 64n; // custody_span::MAX_BATCHES
   if (seq < 0n || seq >= count * width || !Number.isInteger(index) || index < 0) return;
   const atHead = (b: PayoutHeader) => b.postState.slice(0, 64) === head.stateRoot && b.inbox === head.consumedSeq;
   const seen = new Map<bigint, PayoutHeader>();
@@ -195,29 +195,31 @@ export async function locateTokenExit(vault: string, head: VaultHead, seq: bigin
     if (size === 0n || size > 2048n) throw new Error("Invalid outbox count.");
     const later = count - id - 1n;
     let includes = false, excludes = false;
-    for (let len = 1n; len <= width && len <= extra + 1n; len *= 2n) {
-      for (let first = id; first <= id * width && first + len <= id + extra + 1n; first++) {
-        const back = first + len - 1n;
-        if (last - back < later || last - back > later * width) continue;
-        const all: NodeBatch["exits"] = [];
-        let offset = -1, valid = true;
-        const epoch = (await get(first)).epoch;
-        for (let n = first; n <= back; n++) {
-          const b = await get(n);
-          if (b.epoch !== epoch || all.length + b.exits.length > Number(size)) { valid = false; break; }
-          if (n === seq) offset = all.length + index;
-          all.push(...b.exits);
-        }
-        if (!valid || all.length !== Number(size)) continue;
+    // Every following proof settles 1..64 headers. Grow each possible
+    // placement once and hash only when it reaches the outbox count.
+    const earliest = last - later * width, latest = last - later;
+    const from = id > earliest - width + 1n ? id : earliest - width + 1n;
+    for (let first = from; first <= id * width && first <= latest; first++) {
+      const all: NodeBatch["exits"] = [];
+      let offset = -1;
+      const epoch = (await get(first)).epoch;
+      for (let n = first; n < first + width && n <= latest; n++) {
+        const b = await get(n);
+        if (b.epoch !== epoch || all.length + b.exits.length > Number(size)) break;
+        if (n === seq) offset = all.length + index;
+        all.push(...b.exits);
+        if (n < earliest || all.length !== Number(size)) continue;
+        // Extra empty headers cannot include the requested token or move its bit.
         work += all.length + 11;
         if (work > 32768) return;
         const path = exitPath(vault, all, Math.max(0, offset));
-        if (path.root !== root) continue;
-        if (offset < 0) { excludes = true; continue; }
+        if (path.root !== root) break;
+        if (offset < 0) { excludes = true; break; }
         includes = true;
         if (exact && (exact.proof.batch !== id || exact.proof.index !== BigInt(offset))) return;
         const proof = valueExitProof(vault, id, all, offset, mint);
         exact = { proof, claimed: (data[88 + (offset >> 3)]! & (1 << (offset & 7))) !== 0 };
+        break;
       }
     }
     if (includes && excludes) return;

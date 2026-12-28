@@ -319,6 +319,12 @@ test("a token in header one can be leaf one of outbox zero", async () => {
   const result = await get();
   assert.deepEqual(result.proof, valueExitProof(hex(vault), 0n, [sol, token], 1, mint));
   assert.equal(result.claimed, false);
+  for (const n of [3n, 5n, 63n, 64n]) {
+    const tip = { batchSeq: "1", stateRoot: hex(key(Number(n))), consumedSeq: String(n) };
+    const load = async i => ({ ...await read(i), exits: i === 0n ? [sol] : i === n - 1n ? [token] : [] });
+    const paid = await locateTokenExit(hex(vault), tip, n - 1n, 0, mint, load, async () => data);
+    assert.deepEqual(paid, result, `one proof of ${n} headers`);
+  }
   data[88] = 2;
   assert.equal((await get()).claimed, true);
   assert.equal(await get(read, async () => undefined), undefined, "absence cannot prove payment");

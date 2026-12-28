@@ -784,6 +784,28 @@ fn archived_claim_after_two_batches_and_an_intervening_claim() {
         assert_eq!(paid.own, seq as usize..seq as usize + 1);
         assert_eq!(l.unclaimed(paid.outbox, paid.exits.len()).unwrap(), [0]);
     }
+    // The same outbox and tip with an empty header between the two
+    // payments. The final header must be reached in exactly three steps.
+    let three = |n: u64| {
+        let (mut h, mut exits) = read(n.min(1))?;
+        h.seq = n;
+        if n == 1 {
+            h.inbox = 1;
+            h.post_state.fill(0x36);
+            exits.clear();
+        } else if n == 2 {
+            h.prev_state.fill(0x36);
+        }
+        Ok((h, exits))
+    };
+    let paid = l.settled_with(2, three).unwrap().unwrap();
+    assert_eq!((paid.first, paid.last, paid.outbox, paid.own), (0, 2, 0, 1..2));
+    assert!(l.settled_with(1, three).unwrap().is_none());
+    assert!(l.settled_with(2, |n| {
+        let (mut h, exits) = three(n)?;
+        if n == 2 { h.epoch += 1; }
+        Ok((h, exits))
+    }).is_err());
     assert!(l.claim_exit(0, &exits, 1, Some(source)).is_err());
     let mut reversed = exits.clone();
     reversed.reverse();
