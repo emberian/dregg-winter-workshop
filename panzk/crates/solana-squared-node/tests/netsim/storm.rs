@@ -396,13 +396,16 @@ impl Storm {
         self.newest = batches;
         let spent: BTreeSet<String> = list(&v["of"]["spent"]).iter().map(text).collect();
         let window: BTreeMap<String, bool> = list(&v["window"]).iter().map(|w| (text(&w["intent"]), w["shut"].is_string())).collect();
-        self.follow(&spent, &window);
+        let opened: BTreeSet<[String; 2]> = list(&v["openedNotes"]).chunks_exact(2).map(|p| [text(&p[0]), text(&p[1])]).collect();
+        self.follow(&spent, &window, &opened);
         self.offer();
     }
 
     /// What became of each order that is not over. A good one is in a batch that opens its sum, or its owner is told why it is in none; and that does not take for ever, however slow the members are.
     /// Nobody is told that an order was opened and lost: it is in a locked batch that opens its sum, or it waits, or it ran out and spent nothing.
-    fn follow(&mut self, spent: &BTreeSet<String>, window: &BTreeMap<String, bool>) {
+    /// An order that waited alone keeps its first reply, that it waits. When a later sum of it opens without a match, the certified state has it in no window and its two nullifiers among `opened`,
+    /// which is what its owner's wallet reads.
+    fn follow(&mut self, spent: &BTreeSet<String>, window: &BTreeMap<String, bool>, opened: &BTreeSet<[String; 2]>) {
         let slot = self.s.sequencer().and_then(|q| q.head()).map_or(0, |h| h.ledger.slot);
         let mut waits = vec![];
         for i in 0..self.offers.len() {
@@ -411,9 +414,10 @@ impl Storm {
                 continue;
             }
             let (intent, lost) = (hex::encode(o.intent), o.asked.life != self.life && !self.s.replies.contains_key(&o.asked.id));
+            let told = !window.contains_key(&intent) && opened.contains(&o.nullifiers.map(hex::encode));
             let end = if o.nullifiers.iter().any(|n| spent.contains(&hex::encode(n))) {
                 Some("private orders paid")
-            } else if let Some(sum) = self.opened(&o.intent).filter(|_| window.get(&intent) == Some(&true) || matches!(&answer, Some(Ok(v)) if v["waits"] == false) || matches!(&answer, Some(Err(e)) if e.contains(SUMMED))).filter(|sum| !self.offers.iter().any(|x| x.sell != o.sell && sum.contains(&x.intent)) || answer.as_ref().is_some_and(Result::is_ok)) {
+            } else if let Some(sum) = self.opened(&o.intent).filter(|_| told || window.get(&intent) == Some(&true) || matches!(&answer, Some(Ok(v)) if v["waits"] == false) || matches!(&answer, Some(Err(e)) if e.contains(SUMMED))).filter(|sum| !self.offers.iter().any(|x| x.sell != o.sell && sum.contains(&x.intent)) || answer.as_ref().is_some_and(Result::is_ok)) {
                 // What people read is certified, and that comes after the opening. Until then the order waits.
                 // Every buyer here takes a higher price than any seller asks for.
                 assert!(!self.offers.iter().any(|x| x.sell != o.sell && sum.contains(&x.intent)), "a private order was in a sum with one of the other side that takes its price, and it is not paid: its owner heard {answer:?}");
@@ -1044,6 +1048,39 @@ impl World for Storm {
         *self.told.entry("rescues").or_default() += self.s.acts.iter().filter(|a| a.1 == "rescue" && a.2.is_ok()).count() as u64;
         self.told
     }
+}
+
+/// One buy waits alone in its batch. Another buy comes later. Their sum opens without a seller, so neither note is spent, and the first owner's
+/// request still says that it waits: the state tells it, by the order's leaving the window with its two nullifiers among the opened notes.
+#[test]
+fn a_resting_buy_hears_from_the_state_that_a_later_sum_had_no_seller() {
+    let buy = |user| Step::Order { user, sell: false, lasts: 0 };
+    let of = Scenario {
+        seed: 9, kind: Kind::Four, corrupt: 0, wrong: vec![],
+        drift: Kind::Four.nodes().into_iter().map(|p| (p, 0)).collect(),
+        storm: 0, steps: vec![], ends: false, proved: false,
+    };
+    let mut w = Storm::begin(&of, &Made::default());
+    let advance = |w: &mut Storm, until: fn(&Storm) -> bool| {
+        let end = w.now() + 200_000;
+        while !until(w) {
+            assert!(w.now() < end, "orders at {} ms: {:?}", w.now(), w.told);
+            w.pass(scenario::TICK);
+            w.watch();
+        }
+    };
+    let rests = |w: &Storm| w.offers.len() == 1 && matches!(w.answer(w.offers[0].asked), Some(Ok(v)) if v["waits"] == true);
+    advance(&mut w, |w| w.s.sequencer().is_some_and(|q| q.head().is_some_and(|h| h.ledger.get(&key_of(&address(&super::user(0)))).is_some())));
+    w.does(&buy(2));
+    advance(&mut w, rests);
+    assert_eq!(w.s.sequencer().unwrap().head().unwrap().window.iter().map(|r| r.intent).collect::<Vec<_>>(), [w.offers[0].intent]);
+    w.does(&buy(0));
+    advance(&mut w, |w| w.offers.len() == 2 && w.offers.iter().all(|o| o.over));
+    let head = w.s.sequencer().unwrap().head().unwrap();
+    assert!(head.window.is_empty());
+    assert!(w.offers.iter().all(|o| head.opened_notes.contains(&o.nullifiers)));
+    assert!(matches!(w.answer(w.offers[0].asked), Some(Ok(v)) if v["waits"] == true));
+    assert_eq!(w.told.get("private orders that met no price"), Some(&2), "{:?}", w.told);
 }
 
 /// What failed once.
