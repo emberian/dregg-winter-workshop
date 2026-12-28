@@ -2,17 +2,11 @@
 // The two single-observation binary issuers admitted by markets/margin.rs.
 // Rebuild the commitment locally, including the collateral system. No proof
 // or transaction digest supplied by the quote is an input to signing.
-import { compressStep as h, stepHomeOf } from "./polytope.ts";
+import { compressStep as h, stepHomeOf, stepWord as word, stepChain as chain, stepBoundKey } from "./polytope.ts";
 import { hex, unhex } from "./wire.ts";
 import { isKey, type PortfolioPlan } from "./portfolio.ts";
 
-const word = (...values: (bigint | number)[]) => {
-  const b = new Uint8Array(32), view = new DataView(b.buffer);
-  values.forEach((v, i) => view.setBigUint64(i * 8, BigInt(v), true));
-  return b;
-};
 const zero = word();
-const chain = (...xs: Uint8Array[]) => xs.reduce<Uint8Array>(h, zero);
 function root(s: string) {
   if (!isKey(s)) throw new Error("A portfolio account or commitment is missing.");
   return unhex(s);
@@ -70,8 +64,7 @@ export function opening(p: PortfolioPlan, payer: string, claimant: string, posit
     p.coef[i]!.forEach((v, j) => { scope = h(scope, word(j, v)); });
   });
   const terms = h(s, scope);
-  let vk = h(h(word(23), chain(root(shapeHex))), terms);
-  for (let i = 0; i < 10; i++) vk = h(vk, word(19));
+  const vk = stepBoundKey(root(shapeHex), terms, 0n);
   const address = hex(stepHomeOf(vk, h(terms, zero)));
   return { address, payer, claimant, markets, coef: p.coef.map(row => row.map(String)), positionSalt, shapeHex,
     systemHex: hex(s), termsHex: hex(terms), vkHex: hex(vk),

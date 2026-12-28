@@ -50,14 +50,26 @@ export function compressStep(a: Uint8Array, b: Uint8Array): Uint8Array {
   return turboshake256(concat([a, b]), { D: 0x1f, dkLen: 32 });
 }
 
+/** One step block of up to four little-endian words, including signed amounts modulo 2^64. */
+export const stepWord = (...values: (bigint | number)[]) => {
+  const b = new Uint8Array(32), view = new DataView(b.buffer);
+  values.forEach((v, i) => view.setBigUint64(i * 8, BigInt(v), true));
+  return b;
+};
+export const stepChain = (...xs: Uint8Array[]) => xs.reduce<Uint8Array>(compressStep, ZERO32);
+
+/** closing::ProvenKey::bound_vk for a single proof shape. */
+export function stepBoundKey(shape: Uint8Array, terms: Uint8Array, asset: bigint) {
+  let vk = compressStep(compressStep(stepWord(23, asset), stepChain(shape)), terms);
+  const tail = stepWord(19);
+  for (let i = 0; i < 10; i++) vk = compressStep(vk, tail);
+  return vk;
+}
+
 /** `dsig_solana_wire::ledger_run::home_of(vk, None, commitment, number)`. */
 export function stepHomeOf(vk: Uint8Array, commitment: Uint8Array, number = 0n): Uint8Array {
   const tagWord = concat([u64le(TAG_PLAIN), u64le(number), new Uint8Array(16)]);
-  let acc: Uint8Array = ZERO32;
-  for (const block of [vk, ZERO32, commitment, tagWord]) {
-    acc = compressStep(acc, block);
-  }
-  return acc;
+  return stepChain(vk, ZERO32, commitment, tagWord);
 }
 
 export type PolytopeCoverPreimage = {
