@@ -2423,6 +2423,81 @@ test("a missing Studio account cannot clear a previously verified wall on this n
   await assert.rejects(pieces.all(core, node, n), /omitted the certified Studio account/);
 });
 
+test("LP redemption checks the epoch and signed debit, then the exact payout in the right batch", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const venue = "e1".repeat(32), tx = "ab".repeat(32), digest = "bc".repeat(32);
+  const row = { venue: "autopoieticVenue", address: venue, proofMode: "l1_proof", l1Proved: true };
+  const net = { batches: 3, state: { slot: "9", venueProofs: [row] } };
+  const { ledger, wallet } = played(net);
+  const baseFetch = globalThis.fetch, approved = [], sent = [];
+  // The two-asset payout in the native venues journey, after the 5,000 fee.
+  const payout = { cash: 3_316_920n, asset: "7777", tokens: 6_300_050n };
+  const right = { kind: String((1n << 62n) + 3n), change: "-32", balance: "64", asset: "42" };
+  let rights = [right], quote = payout, fill = payout;
+  net.venueFill = seq => ({
+    venue, owner: HERE, nonce: 1n, issue: true, tx: seq === net.batches - 2 ? tx : h(32), ...fill,
+  });
+  wallet.approve = async ({ update }) => {
+    approved.push(update.what.venue);
+    return { auth: ["cd".repeat(64)], tx, uses: [{ nonce: "1", digest }], change: null, until: String(update.until) };
+  };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/markets") return Response.json({ ok: {
+      ...net.state, autopoieticVenues: [{ ...row, base: "7777" }],
+    } });
+    if (path === "/markets/quote") {
+      const { order } = JSON.parse(init.body);
+      return Response.json({ ok: {
+        proofMode: "l1_proof", tx, holder: HERE, home: venue, message_hex: digest, nonce: "1",
+        slot: String(Number(net.state.slot) + 1), until: String(order.until), rights,
+        lamports: String(quote.cash), asset: quote.asset, amount: String(quote.tokens),
+      } });
+    }
+    if (path === "/market") {
+      sent.push(JSON.parse(init.body));
+      net.batches += 2; // an unrelated batch follows before the wallet reads
+      net.state.slot = String(Number(net.state.slot) + 2);
+      return Response.json({ ok: { address: venue, tx, proofMode: "l1_proof" } });
+    }
+    return baseFetch(url, init);
+  };
+  const burn = (shares = 32n) => ledger.venueOrder("Exit these shares", venue, "autopoieticVenue", { do: "burn", epoch: 3n, shares });
+  for (const invalid of [[], [right, right], [{ ...right, kind: String((1n << 62n) + 4n) }], [{ ...right, change: "-31" }]]) {
+    rights = invalid;
+    await assert.rejects(burn(), /quoted rights/);
+  }
+  rights = [{ ...right, balance: "0" }];
+  await assert.rejects(burn(), /enough LP shares/);
+  rights = [right];
+  for (const invalid of [{ cash: -5001n }, { asset: "8" }]) {
+    quote = { ...payout, ...invalid };
+    await assert.rejects(burn(), /quoted payout/);
+  }
+  assert.equal(approved.length, 0);
+  assert.equal(sent.length, 0);
+
+  quote = payout;
+  const entry = await burn();
+  assert.deepEqual(approved[0].rights, [[(1n << 62n) + 3n, -32n]]);
+  assert.deepEqual(sent[0].order.action, { do: "burn", epoch: 3, shares: 32 });
+  assert.deepEqual([entry.status, entry.seq, entry.moved], ["done", "3", "3316920"]);
+  assert.equal(entry.detail, "Redeemed 32 LP shares from epoch 3. Net change of 3316920 lamports after a 5000-lamport fee. Received 6300050 units of asset 7777.");
+  for (const different of [{ cash: payout.cash - 1n }, { tokens: payout.tokens - 1n }, { fee: 4999n },
+    { asset: "8" }, { nonce: 2n }, { owner: ME }, { tx: h(32) }]) {
+    fill = { ...payout, ...different };
+    const count = sent.length;
+    await assert.rejects(burn(), different.tx ? /No checked batch/ : /approved venue payment/);
+    assert.equal((await ledger.activity())[0].status, "unconfirmed");
+    assert.equal(sent.length, count + 1, "never resubmit on a missing or different receipt");
+  }
+  rights = [{ ...right, change: "-1" }];
+  quote = fill = { cash: 355000n, asset: "0", tokens: 0n };
+  const single = await burn(1n);
+  assert.equal(single.detail, "Redeemed 1 LP share from epoch 3. Net change of 355000 lamports after a 5000-lamport fee.");
+});
+
 test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview check, and H1a venueOrder", async () => {
   const m1 = "a1".repeat(32), m2 = "a2".repeat(32), salt = "b1".repeat(32), certHex = "c1c2c3c4", posHex = "d1".repeat(32);
   const venueAddr = "e1".repeat(32), otherVenue = "e2".repeat(32);
@@ -2613,7 +2688,7 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
   assert.equal(signedReqs.length, beforeReqs);
 
   // H1a venueOrder: Lock (with rights) & Tick (pair, empty rights) + digest mismatch + unproved address refusal.
-  net.venueFill = () => ({ tx: venueTx, venue: venueAddr, owner: HERE, cash: -5000n, asset: "7", tokens: 0n, issue: true });
+  net.venueFill = () => ({ tx: venueTx, venue: venueAddr, nonce: 1n, owner: HERE, cash: -5000n, asset: "7", tokens: 0n, issue: true });
   const locked = await ledger.venueOrder("Locked LP shares", venueAddr, "autopoieticVenue", { do: "lock", shares: 2n, open_at: 1 });
   assert.equal(locked.status, "done");
   assert.equal(locked.detail, "Bought 2 LP shares in epoch 3.");
@@ -2648,7 +2723,7 @@ test("venueMode, polytopeCover proof-network refusal, polytopeSettle preview che
   assert.equal(signedReqs.length, approvals);
   assert.equal(sent.length, 5);
   otherUnits = false;
-  net.venueFill = () => ({ tx: venueTx, venue: venueAddr, owner: ME, cash: -5000n, asset: "7", tokens: 0n, issue: true });
+  net.venueFill = () => ({ tx: venueTx, venue: venueAddr, nonce: 1n, owner: ME, cash: -5000n, asset: "7", tokens: 0n, issue: true });
   await assert.rejects(lock(), /approved venue payment/);
   assert.equal((await ledger.activity())[0].status, "unconfirmed");
   assert.equal(sent.length, 6, "an unrelated holder never triggers resubmission");

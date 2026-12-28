@@ -2330,9 +2330,10 @@ export class Ledger {
 
   /** A later signed head alone says nothing about this order. Locate the wallet's
    * transaction on the checked tape and match the actual holder movement. For LP
-   * issuance the wallet also committed to the holder and epoch rights in tx. */
+   * locks and burns the transaction binds the holder and epoch rights. */
   async #venueFill(node: Node, n: Network, before: NodeState, tx: string, holder: string, venue: string,
-    cash: bigint, asset: string, tokens: bigint, issue: boolean): Promise<string> {
+    cash: bigint, asset: string, tokens: bigint, lpNonce?: bigint): Promise<string> {
+    const issue = lpNonce !== undefined;
     try {
       const last = await this.#at(node, n, before.slot);
       const seq = await this.#having(node, n, new Set([tx]), BigInt(before.batches), BigInt(last.seq) + 1n, (_, data, found) => {
@@ -2340,7 +2341,7 @@ export class Ledger {
         const matches = steps(data, key => this.wallet.core.call<string>({ accountAt: { key } })).filter(s => s.digest === tx);
         const items = matches[0]?.items ?? [], mine = items[issue ? 1 : 0], other = items[issue ? 0 : 1], fee = items.at(-1);
         if (matches.length !== 1 || venue === holder || mine?.is !== "leg" || mine.account !== holder || mine.signed === issue ||
-            mine.lamports !== cash || mine.asset !== asset || mine.amount !== tokens ||
+            (issue && mine.nonce !== lpNonce) || mine.lamports !== cash || mine.asset !== asset || mine.amount !== tokens ||
             other?.is !== "leg" || other.account !== venue || other.signed || other.lamports !== -cash - FEE ||
             other.amount !== -tokens || (tokens !== 0n && other.asset !== asset) ||
             fee?.is !== "fee" || fee.lamports !== FEE || items.length !== (issue ? 6 : 3))
@@ -2391,7 +2392,7 @@ export class Ledger {
           tx = digest;
         } },
       );
-      const seq = await this.#venueFill(node, n, before, tx, here, d.address, -net - FEE, d.asset, tokens, false);
+      const seq = await this.#venueFill(node, n, before, tx, here, d.address, -net - FEE, d.asset, tokens);
       return { seq, moved: String(-net - FEE), detail: `${buy ? "Got" : "Gave"} ${buy ? tokens : -tokens} units of asset ${d.asset}.` };
     });
   }
@@ -2634,6 +2635,15 @@ export class Ledger {
         const lp = 1n << 62n;
         if (action.do === "lock" && (rights.length !== 1 || rights[0]![0] < lp || rights[0]![0] >= 2n * lp || rights[0]![1] !== action.shares || action.shares <= 0n))
           throw new Error("The quoted rights do not match this LP deposit.");
+        if (action.do === "burn") {
+          if (action.shares <= 0n || action.epoch < 0n || action.epoch >= lp || q.rights.length !== 1 ||
+              rights.length !== 1 || rights[0]![0] !== lp + action.epoch || rights[0]![1] !== -action.shares)
+            throw new Error("The quoted rights do not match this LP redemption.");
+          if (BigInt(q.rights[0]!.balance) < action.shares)
+            throw new Error("This account does not hold enough LP shares in that epoch.");
+          if (!directVenue || cash < -FEE || tokens < 0n || (tokens !== 0n && q.asset !== directVenue.base))
+            throw new Error("The quoted payout does not match this LP venue.");
+        }
         const signed = await this.wallet.approve({
           update: {
             nonce: a.nonce, commitment: a.commitment, key: a.under, choice: String(choice),
@@ -2697,9 +2707,13 @@ export class Ledger {
             throw e;
           }
         }
-        if (action.do === "lock") {
-          const seq = await this.#venueFill(node, n, before, signed.tx, here, venueAddress, cash, q.asset, tokens, true);
-          return { seq, moved: q.lamports, detail: `Bought ${action.shares} LP share${action.shares === 1n ? "" : "s"} in epoch ${rights[0]![0] - lp}.` };
+        if (action.do === "lock" || action.do === "burn") {
+          const seq = await this.#venueFill(node, n, before, signed.tx, here, venueAddress, cash, q.asset, tokens, BigInt(a.nonce));
+          const shares = `${action.shares} LP share${action.shares === 1n ? "" : "s"}`;
+          const detail = action.do === "lock" ? `Bought ${shares} in epoch ${rights[0]![0] - lp}.`
+            : `Redeemed ${shares} from epoch ${action.epoch}. Net change of ${cash} lamports after a ${FEE}-lamport fee.` +
+              (tokens ? ` Received ${tokens} units of asset ${asset}.` : "");
+          return { seq, moved: q.lamports, detail };
         }
         const { seq } = await this.#at(node, n, before.slot);
         return { seq, moved: q.lamports, detail: "" };

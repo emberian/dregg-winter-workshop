@@ -583,9 +583,10 @@ async function runE2e() {
       if (pathname === "/next") return reply({ seq: String(batchSeq), slot: String(slotNum + 1) });
       if (pathname === "/markets") return reply({ ...fx["/markets"], slot: String(slotNum) });
       if (pathname.startsWith("/light/batch/")) {
-        assert.equal(submittedActs.at(-1)?.order?.action?.do, "lock");
-        return reply(venueBatch(batchSeq - 1, { tx: word(0x75), venue: VENUE_ADDR, owner: HERE,
-          cash: -5000n, asset: "7", tokens: 0n, issue: true }));
+        const action = submittedActs.at(-1)?.order?.action?.do;
+        assert.ok(action === "lock" || action === "burn");
+        return reply(venueBatch(batchSeq - 1, { tx: word(0x75), venue: VENUE_ADDR, owner: HERE, nonce: 1n,
+          cash: action === "burn" ? 12n - 5000n : -5000n, asset: "7", tokens: action === "burn" ? 3n : 0n, issue: true }));
       }
       if (pathname === "/chains") return reply(fx["/chains"]);
       if (pathname.startsWith("/light/account/")) {
