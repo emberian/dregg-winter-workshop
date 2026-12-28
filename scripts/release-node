@@ -46,15 +46,31 @@ cp "$WORK/src/dreggference/web/ops/network/devnet.toml" "$WORK/$name/"
 cat > "$WORK/$name/README" <<E
 solana-squared, of commit $rev of https://github.com/emberian/dregg-winter-workshop
 
-Follow the public Devnet network:  ./solana-squared follow --manifest devnet.toml --url https://solsqrd.dregg.pro/node --dir follower
-What that is, and the rest:        docs/guide/following.md there, or https://solsqrd.dregg.pro/#/docs/following
-A prover or a sequencer that settles by proof looks for the rooms' verifiers where SSQ_L1_DIR says:  export SSQ_L1_DIR=\$PWD/rooms
-What it folds the proofs of waiting batches with is beside rooms/ (verifier/, finality/, kernel_bounty/ and the .semstate files): keep all of it there.
+Use this build with a network running the same revision. From this directory,
+check the revision with ./solana-squared --version. Get the network's manifest
+from a trusted source, save it as network.toml and set URL to its public node
+address. Use a separate follower directory for each network.
+
+    ./solana-squared follow --manifest network.toml --url "\$URL" --dir follower
+
+The included devnet.toml describes the public Devnet network. That network
+has its own version of the ledger. For its compatible build and instructions,
+see https://github.com/emberian/dregg-winter-workshop/blob/$rev/docs/guide/following.md#a-build-for-the-public-devnet-network
+
+For a prover or sequencer, keep all the files together and run this first
+from the directory containing the program.
+
+    export SSQ_L1_DIR="\$PWD/rooms"
 E
+build=$(docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared --version)
+if [ "$build" != "solana-squared $rev" ]; then
+  echo "expected solana-squared $rev, got $build" >&2
+  exit 1
+fi
 docker run --rm -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared follow --help > /dev/null
 # Where the checkout is not, everything on that list is found in the archive.
 docker run --rm -e SSQ_L1_DIR=/here/rooms -v "$WORK/$name:/here:ro" debian:12 /here/solana-squared artifacts --out-dir /all
 tar -C "$WORK" -czf "$out/$name.tar.gz" "$name"
 ( cd "$out" && sha256sum "$name.tar.gz" | tee "$name.tar.gz.sha256" )
 [ -z "$tag" ] || gh release create "$tag" "$out/$name.tar.gz" "$out/$name.tar.gz.sha256" --target "$rev" --title "solana-squared $tag" \
-  --notes "\`solana-squared\` for Linux on x86-64, built from $rev by \`scripts/release-node\`. How to follow the public Devnet network with it: docs/guide/following.md. Nobody outside has audited any of this."
+  --notes "\`solana-squared\` for Linux on x86-64, built from $rev by \`scripts/release-node\`. Use this build with a network at that revision. For the public Devnet build, see [the follower guide](https://github.com/emberian/dregg-winter-workshop/blob/$rev/docs/guide/following.md#a-build-for-the-public-devnet-network). Nobody outside has audited any of this."
