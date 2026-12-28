@@ -163,6 +163,21 @@ solana-squared claim --manifest net/network.toml --payer-key me.key --seq <batch
 
 **An unprovable entry can hold the queue.** Every batch must account for the entries it consumes, including any refund. If the node can prove neither the run nor a refund, later entries wait too. Anyone who can pay for a transaction on an enabled network can post directly. Keep this configuration on your own local Solana. Check `unprovable` in the sequencer's `/status` when a message stops progressing.
 
+### Test two instructions in one paid message
+
+This Linux rehearsal starts a separate local proof network. The test builds a verifier for that network and leaves the installed verifier alone. The ordinary node and wallet still take one instruction per paid call.
+
+After [building the project](localnet.md#build-it), run the following from the repository root. Choose a new output directory each time. Keep it with the build because it refers to files there.
+
+```sh
+scripts/emit-all
+bash panzk/scripts/sbpf_pair_custody_span.sh --node "$PWD/target/paid-pair"
+```
+
+The user pays 10,000 lamports with one signed message. The first instruction initializes a counter and the second adds seven to it. The preview must report 458 compute units and one 5,000-lamport fee. It must refuse both a second initialization and a pair with zero credit. The test posts only the valid message, checks the committee certificate and the prover’s settlement transaction, then verifies the payer’s balance and the counter at the vault root.
+
+Both instructions must succeed, use the same program named at startup, preserve account owners and lengths, and make no calls to other programs. The test network takes one execution claim per batch. A pair that fails after payment can still hold up the queue. The [single-instruction refund](#find-and-collect-a-refund) does not cover it.
+
 ## Before you send anything but SOL
 
 **Do not send a program account to the default proof network.** The ledger runs no program that could use it. The batch that takes the entry gives the account back, and anybody can then land it on Solana (`LAND`) and, for a token account, fetch its tokens (`FETCH_TOKEN`). The nodes and the vault program change together for this: an older vault program refuses a batch that gives an account back, so nodes that do so over it settle nothing from the first account that somebody sends. A network that runs the older nodes and program holds the account until the vault is frozen. Check the network's manifest and its return path before sending anything but SOL.
