@@ -1,0 +1,1 @@
+directory-current-tick	panzk-ledger	lib	-	solana_squared::step::closing::directory::tests::paid_replacement_proves_only_the_current_tick	light	DSIG_PIN=0 DSIG_THREADS=4 RAYON_NUM_THREADS=4 RUST_MIN_STACK=33554432	--exact

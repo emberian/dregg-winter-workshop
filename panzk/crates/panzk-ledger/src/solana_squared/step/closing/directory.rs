@@ -1987,6 +1987,81 @@ mod tests {
         assert_eq!(lease_paid_tx(&stmt, lease, payer_key, dir_key, salt_seed), expected);
     }
 
+    // A directory action happens in its own slot. The small Step child
+    // includes only this block's tick. Execute earlier blocks separately.
+    fn at_slot(ledger: &crate::solana_squared::step::Ledger, slot: u64) -> Batch {
+        let mut b = Batch::new(AT.instance, ledger);
+        while b.ledger().slot < slot {
+            b.tick();
+            if b.ledger().slot < slot {
+                b.run().unwrap();
+                b = Batch::new(AT.instance, b.ledger());
+            }
+        }
+        assert_eq!(b.ledger().slot, slot);
+        b
+    }
+
+    fn lease_transaction(
+        batch: &Batch, payer_keys: &crate::solana_squared::step::Keys, payer_key: Root,
+        lease: &crate::solana_squared::oblivious_directory_account::LeasePolicy, salt: Root, post: Root,
+    ) -> Transaction {
+        use crate::solana_squared::step::Crossing;
+        let exits = vec![Crossing::value(lease.treasury, lease.price)];
+        let tx_root = tx_of(&salt, &exits, [payer_key, AT.account].into_iter());
+        let payer_moves = Moves::lamports(-(lease.price as i64));
+        let payer_sig = payer_keys
+            .sign(0, &batch.leg_digest(&tx_root, &payer_key, &ZERO, &payer_moves).unwrap())
+            .unwrap();
+        Transaction {
+            salt,
+            exits,
+            legs: vec![
+                StepLeg {
+                    key: payer_key,
+                    commitment: ZERO,
+                    moves: payer_moves,
+                    auth: Auth::Signed(payer_sig),
+                },
+                StepLeg {
+                    key: AT.account,
+                    commitment: post,
+                    moves: Moves::default(),
+                    auth: Auth::Claimed,
+                },
+            ],
+            ..Transaction::default()
+        }
+    }
+
+    #[test]
+    fn paid_replacement_proves_only_the_current_tick() {
+        use crate::solana_squared::oblivious_directory_account::LeasePolicy;
+        use crate::solana_squared::step::{Keys, Ledger, account, fold};
+        let lease = LeasePolicy { treasury: [55, 56, 57, 58], price: 1_000, max_term: 50, grace_slots: 3 };
+        let payer = [191, 192, 193, 194];
+        let signer = Keys::new([92; 32]);
+        let dir = account(&[77; 4], &META);
+        let before = funded(&Ledger::genesis(vec![(payer, account(&signer.vk(), &ZERO)), (AT.account, dir)], &[]).unwrap(), &[payer]);
+        let mut current = at_slot(&before, 9);
+        let mut accumulated = Batch::new(AT.instance, &before);
+        for _ in 0..9 { accumulated.tick(); }
+        let tx = lease_transaction(&current, &signer, payer, &lease, [18; 4], [21; 4]);
+        for b in [&mut current, &mut accumulated] {
+            b.transaction(&tx).unwrap();
+        }
+        assert_eq!(current.ledger().root(), accumulated.ledger().root());
+        assert_eq!(current.claims(), accumulated.claims());
+        let [claim] = current.claims() else { panic!("one directory claim") };
+        assert_eq!(Place::of(current.instance(), claim).unwrap().slot, 9);
+        let room = fold::room("small").unwrap().counts().unwrap();
+        assert!(!accumulated.tile_counts().unwrap().fits(&room));
+        assert!(current.tile_counts().unwrap().fits(&room));
+        let child = current.proving_tape().prove_child("small", [5; 32]).unwrap();
+        child.holds().unwrap();
+        assert_eq!(child.statement().settled_root, accumulated.ledger().root());
+    }
+
     #[test]
     fn directory_edit_child_proves_register_update_and_refusal_under_closing_book() {
         use crate::solana_squared::oblivious_directory_account::{
@@ -2054,9 +2129,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-            let mut b = Batch::new(AT.instance, &funded(&l, &[payer_key]));
-            for _ in 0..slot { b.tick(); }
-            b
+            at_slot(&funded(&l, &[payer_key]), slot)
         };
         let frame_of = |d: &Directory, m: &DirectoryMeta| Frame {
             directory: Frame::directory_leaf(d, m.commitment()),
@@ -2077,32 +2150,7 @@ mod tests {
             }
         };
         let append_paid_bound = |batch: &mut Batch, cand: &Candidate, stmt: &[u8; 50], seed: Root, proof: LastWireProof| {
-            let salt = lease_pay_salt(stmt, seed);
-            let exits = vec![Crossing::value(lease.treasury, lease.price)];
-            let tx_root = tx_of(&salt, &exits, [payer_key, AT.account].into_iter());
-            let payer_moves = Moves::lamports(-(lease.price as i64));
-            let payer_sig = payer_keys
-                .sign(0, &batch.leg_digest(&tx_root, &payer_key, &ZERO, &payer_moves).unwrap())
-                .unwrap();
-            let tx = Transaction {
-                salt,
-                exits,
-                legs: vec![
-                    StepLeg {
-                        key: payer_key,
-                        commitment: ZERO,
-                        moves: payer_moves,
-                        auth: Auth::Signed(payer_sig),
-                    },
-                    StepLeg {
-                        key: AT.account,
-                        commitment: cand.after().commitment(),
-                        moves: Moves::default(),
-                        auth: Auth::Claimed,
-                    },
-                ],
-                ..Transaction::default()
-            };
+            let tx = lease_transaction(batch, &payer_keys, payer_key, &lease, lease_pay_salt(stmt, seed), cand.after().commitment());
             batch.transaction(&tx).unwrap();
             let claim = batch.claims().last().unwrap();
             let leg = crate::solana_squared::step::closing::ProvenLeg {
@@ -2784,11 +2832,7 @@ mod tests {
         };
         let make_batch = |f: Frame, slot: u64| {
             let l = Ledger::genesis(vec![(AT.account, account(&registry.bound_vk(), &f.commitment()))], &[]).unwrap();
-            let mut b = Batch::new(AT.instance, &l);
-            for _ in 0..slot {
-                b.tick();
-            }
-            b
+            at_slot(&l, slot)
         };
         let mk_ssec = |seed: u8, fee: u8, lease_expiry: u64| {
             let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
