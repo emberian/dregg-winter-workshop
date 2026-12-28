@@ -25,7 +25,7 @@ On a proof network, open **Private bridge desk**, select **Pay @handle or @org/p
 
 The preview sends nothing. Obtain the separate billing signature and verify the deployment independently before funding. The private solver request contains the opening and discovery record. Keep it private and copy it before closing the preview if you need it for the solver.
 
-After reopening the same wallet, return to the drawer and expand **Check saved note**. Enter your independently trusted Solana RPC for the pinned network and the batch number the solver reported for `LandNote`. Choose **Check note credit**. The node sees which box you check. This requires a direct connection.
+After reopening the same wallet, return to the drawer and expand **Check saved note**. Enter your independently trusted Solana RPC for the pinned network. Leave **Landing batch** blank and choose **Check note credit**. The wallet searches up to 128 recent batches after the request, starting with the newest. You can also enter a specific batch to check only that payment. A successful check links to the batch and shows the transaction digest. The node sees the box and batches you read. This requires a direct connection.
 
 A verified credit means this wallet can open the exact native note from the first use of the box. The check requires the original handle, owner, record version, payment key and notes account. It checks both legs and the fee against the batch and opens the box under the finalized vault. A reused box, changed directory entry, missing record or unavailable history leaves the check inconclusive. Check promptly. The V3 reader follows up to 128 later headers and the earlier vault format keeps a limited digest history.
 

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { base58, hex } from "../wallet-ext/src/wire.ts";
 import { sealedIn, storeKey } from "../wallet-ext/src/vault.ts";
 import { firstLanding, namedInvoice } from "../src/lib/named_invoice.ts";
-import { checkBox, checkCredit, checkLanding, checkRoot, owned, published, remember, reopen, track, tracked } from "../src/lib/note_box_receipt.ts";
+import { checkBox, checkCredit, checkLanding, checkRoot, recentLanding, owned, published, remember, reopen, track, tracked } from "../src/lib/note_box_receipt.ts";
 
 const h = (n, len = 32) => n.toString(16).padStart(2, "0").repeat(len);
 const network = { instance: h(1), vault: h(2), bridge: h(3), anchor: h(4, 156), chain: h(5, 50), proved: true,
@@ -88,12 +88,15 @@ test("the wallet needs the finalized vault opening at the directory head, even w
   const header = { instance: network.vault, postState: h(37, 50), inbox: 8n };
   const tip = { seq: 10, digest: h(11), raw: { header_hex: "00" }, header, steps: [tx] };
   const personNow = { ...person, receipt: { batch: "10" } };
+  let direct = false;
+  const retained = new Map();
   const v = { stateRoot: h(37), consumedSeq: "8" };
   checkRoot(header, v);
   assert.throws(() => checkRoot(header, { ...v, consumedSeq: "9" }));
   const core = { call(r) {
     if (r.verifyLight) return { digest: tip.digest };
     if (r.verifyAccount) { assert.equal(r.verifyAccount.account.address, expected.box); return box; }
+    if (r.settledDigest) return retained.get(r.settledDigest.seq);
     if (r.vaultV3) return v;
     throw new Error("unexpected call");
   } };
@@ -108,12 +111,69 @@ test("the wallet needs the finalized vault opening at the directory head, even w
     const { method, params } = JSON.parse(opts.body);
     assert.equal(method, "getAccountInfo");
     assert.deepEqual(params, [base58(network.vault), { encoding: "base64", commitment: "finalized" }]);
-    const value = { lamports: 10000000, owner: base58(network.bridge), data: [Buffer.alloc(424).toString("base64"), "base64"] };
+    const value = { lamports: 10000000, owner: base58(network.bridge), data: [Buffer.alloc(direct ? 600 : 424).toString("base64"), "base64"] };
     return Response.json({ result: { value } });
   });
-  assert.deepEqual(await checkCredit(session, chain, saved, 10, network.rpc), expected);
+  const verified = { ...expected, seq: tip.seq, digest: tip.digest };
+  assert.deepEqual(await checkCredit(session, chain, saved, 10, network.rpc), verified);
+  assert.deepEqual(await checkCredit(session, chain, saved, undefined, network.rpc), verified);
+  const prior = { ...tip, digest: h(19), seq: 10, header: { ...header, postState: h(23, 50) } };
+  const newer = { ...tip, seq: 11, header: { ...header, prevState: prior.header.postState }, steps: [] };
+  const laterSession = { ...session, find: async () => ({ ...personNow, receipt: { batch: "11" } }),
+    checkReceipt: async () => ({ ...receipt, batch: "11" }) };
+  const later = { ...chain, status: () => ({ settled_by: "proof", batches: 12 }), batch: async i => i === 11 ? newer : prior,
+    node: () => ({ ...chain.node(), state: async () => ({ of, batches: "12", commitment: header.postState }) }) };
+  const hit = await checkCredit(laterSession, later, saved, undefined, network.rpc);
+  assert.deepEqual(hit, { ...expected, seq: prior.seq, digest: prior.digest });
+  await assert.rejects(checkCredit(laterSession, later, saved, 11, network.rpc), /does not show/);
+  await assert.rejects(checkCredit(laterSession, later, saved, 12, network.rpc), /Wrong landing header/);
+  direct = true;
+  retained.set("11", newer.digest);
+  await assert.rejects(checkCredit(laterSession, later, saved, undefined, network.rpc), /exact headers/);
+  retained.set("10", h(60));
+  await assert.rejects(checkCredit(laterSession, later, saved, undefined, network.rpc), /exact headers/);
+  retained.set("10", prior.digest);
+  assert.deepEqual(await checkCredit(laterSession, later, saved, undefined, network.rpc), hit);
+  assert.deepEqual(await checkCredit(laterSession, later, saved, 10, network.rpc), hit);
+  retained.delete("11");
+  await assert.rejects(checkCredit(laterSession, later, saved, undefined, network.rpc), /exact headers/);
+  direct = false;
+  let changed = false;
+  await assert.rejects(checkCredit({ ...laterSession, me: () => ({ address: changed ? "other" : holder }) },
+    { ...later, batch: async i => { if (i === 10) changed = true; return later.batch(i); } },
+    saved, undefined, network.rpc), /Wallet or network changed/);
+  newer.header.prevState = h(40, 50);
+  for (const i of [undefined, 10])
+    await assert.rejects(checkCredit(laterSession, later, saved, i, network.rpc), /different histories/);
+  await assert.rejects(checkCredit(session, chain, saved, undefined, network.rpc, () => false), /request changed/);
+  await assert.rejects(checkCredit(session, { ...chain, batch: async () => ({ ...tip, steps: [tx, tx] }) },
+    saved, undefined, network.rpc), /does not show/);
   await assert.rejects(checkCredit(session, chain, saved, 10, "https://wrong.invalid"), /independent/);
   await assert.rejects(checkCredit(session, { ...chain, status: () => ({ settled_by: "committee" }) }, saved, 10, network.rpc), /proof network/);
   v.stateRoot = h(50);
+  await assert.rejects(checkCredit(session, chain, saved, undefined, network.rpc), /finalized vault/);
   await assert.rejects(checkCredit(session, chain, saved, 10, network.rpc), /finalized vault/);
+});
+
+test("discovery stays inside the request and search window and refuses incomplete history", async () => {
+  const b = seq => ({ seq, steps: [], header: { instance: network.vault, prevState: seq - 1, postState: seq } });
+  const last = b(200), ids = [];
+  const read = async seq => { ids.push(seq); return b(seq); };
+  const seek = (after, get = read, check = () => {}) => recentLanding(last, after, expected, get, check);
+  await assert.rejects(seek(200n), /No newer/);
+  await assert.rejects(seek(198n), /199–200/);
+  assert.deepEqual(ids, [199]);
+  ids.length = 0;
+  await assert.rejects(seek(0n), /73–200/);
+  assert.deepEqual(ids, Array.from({ length: 127 }, (_, n) => 199 - n));
+  const hit = await seek(0n, async i => i === 73 ? { ...b(i), steps: [tx] } : b(i));
+  assert.equal(hit.seq, 73);
+  await assert.rejects(seek(0n, async () => b(198)), /different histories/);
+  await assert.rejects(seek(0n, async i => ({ ...b(i), header: { ...b(i).header, instance: h(55) } })), /different histories/);
+  await assert.rejects(seek(0n, async () => { throw Error("missing history"); }), /missing history/);
+  let current = true;
+  await assert.rejects(seek(0n, async i => {
+    current = false;
+    return { ...b(i), steps: [tx] };
+  }, () => assert.ok(current, "recipient changed")), /recipient changed/);
 });

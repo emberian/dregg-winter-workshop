@@ -4,7 +4,7 @@ import { address32, hex, unhex } from "../../wallet-ext/src/wire";
 import { checker, type Chain } from "../chain";
 import { base58, decimal, sol, units } from "../format";
 import { checkBillingSignature, fillIntent, firstLanding, intentJSON, namedInvoice, type DiscoveryRecord, type InvoiceRequest, type NamedCrosschainInvoice } from "../lib/named_invoice";
-import { checkCredit, owned, remember, reopen, track, tracked, type Tracked } from "../lib/note_box_receipt";
+import { RECENT_BATCHES, checkCredit, owned, remember, reopen, track, tracked, type Tracked } from "../lib/note_box_receipt";
 import type { Person } from "../lib/naming_book";
 import { parseNameLocator } from "../lib/zooko_resolver";
 import type { Session } from "../session";
@@ -200,7 +200,7 @@ function Keep(p: Props & { preview: Preview; refresh: () => void }) {
     });
     check();
     p.refresh();
-    return "Saved in this wallet. Return here with the landing batch to check the credit.";
+    return "Saved in this wallet. Open Check saved note to look for the credit.";
   });
   return <div class="form">
     <Facts of={[["Payment address digest", <Copy text={hex(p.preview.bill.addressDigest)} what="payment address digest" />],
@@ -219,11 +219,16 @@ function Keep(p: Props & { preview: Preview; refresh: () => void }) {
 function Receipt(p: Props & { row: Tracked }) {
   const t = p.row, r = t.request;
   const [batch, setBatch] = createSignal(""), [rpc, setRpc] = createSignal("");
+  const [verified, setVerified] = createSignal<{ seq: number; tx: string }>();
+  let revision = 0;
+  onCleanup(() => { revision++; });
   const check = doing(async () => {
-    const seq = batch(), trusted = rpc().trim();
-    if (!/^(0|[1-9]\d*)$/.test(seq)) throw new Error("Enter the landing batch number.");
-    await checkCredit(p.session, p.chain, t, Number(seq), trusted);
-    if (seq !== batch() || trusted !== rpc().trim()) throw new Error("Batch or RPC changed. Check again.");
+    setVerified(undefined);
+    const seq = batch().trim(), trusted = rpc().trim(), start = revision;
+    if (seq && !/^(0|[1-9]\d*)$/.test(seq)) throw new Error("Enter a batch number or leave it blank to search.");
+    const credit = await checkCredit(p.session, p.chain, t, seq ? Number(seq) : undefined, trusted, () => revision === start);
+    if (start !== revision) throw new Error("Batch or RPC changed. Check again.");
+    setVerified({ seq: credit.seq, tx: credit.tx });
     return "Verified one NoteBox credit of " + r.lamports + " lamports to this wallet. This check does not establish a current balance or any source-chain payment.";
   });
   return <details>
@@ -234,10 +239,15 @@ function Receipt(p: Props & { row: Tracked }) {
       ["Source expiry", new Date(Number(r.expiry) * 1000).toISOString()], ["Billing digest", <Copy text={t.message} what="billing digest" />],
       ["Vault", <Copy text={base58(t.network.vault)} what="vault" />], ["Program", <Copy text={base58(t.network.bridge)} what="vault program" />]]} />
     <p class="fine">Use an independently trusted RPC. This checks the first landing against the finalized vault. The node learns which box you check.</p>
-    <div class="form" onInput={check.clear}>
+    <div class="form" onInput={() => { revision++; setVerified(undefined); check.clear(); }}>
       <Field name="Trusted Solana RPC" value={rpc()} set={setRpc} help="Enter the independently verified RPC of your pinned network." />
-      <Field name="Landing batch" value={batch()} set={setBatch} numeric help="Ask the solver for the batch number." />
-      <Go of={check} name="Check note credit" busy="Checking the wallet and vault…" />
+      <Field name="Landing batch" value={batch()} set={setBatch} numeric
+        help={`Optional. Leave blank to search the last ${RECENT_BATCHES} batches since this request.`} />
+      <Go of={check} name="Check note credit" busy={batch().trim() ? "Checking the wallet and vault…" : "Searching recent batches…"} />
+      <Show when={check.state().is === "done" && verified()}>{credit =>
+        <Facts of={[["Payment", <a href={"#/network/batch/" + credit().seq}>Batch {credit().seq}</a>],
+          ["Transaction", <Copy text={credit().tx} what="landing transaction" />]]} />
+      }</Show>
     </div>
   </details>;
 }

@@ -101,14 +101,41 @@ export async function remember(store: Store, t: Tracked) {
   if (!(await tracked(store)).some(p => p.message === t.message)) throw new Error("Could not save this request.");
 }
 
-export async function checkCredit(session: Session, chain: Chain, t: Tracked, seq: number, trustedRpc: string) {
+export const RECENT_BATCHES = 128;
+
+// Read only public batches by number. Never send a billing digest, note
+// opening or transaction id to an index. A hit still needs the two legs,
+// the original recipient, box opening and the finalized vault below.
+export async function recentLanding(head: Checked, after: bigint, expected: Landing,
+  read: (seq: number) => Promise<Checked>, current: () => void) {
+  if (!Number.isSafeInteger(head.seq) || BigInt(head.seq) <= after)
+    throw new Error("No newer batch to check yet. Try again after the payment lands.");
+  const first = Math.max(head.seq - RECENT_BATCHES + 1, Number(after + 1n));
+  let batch = head;
+  for (;;) {
+    current();
+    if (batch.steps.some(step => step.digest === expected.tx)) return batch;
+    if (batch.seq === first) break;
+    const older = await read(batch.seq - 1);
+    if (older.seq !== batch.seq - 1 || older.header.instance !== head.header.instance ||
+        older.header.postState !== batch.header.prevState)
+      throw new Error("The landing and finalized state are on different histories.");
+    batch = older;
+  }
+  throw new Error("No matching credit found in batches " + first + "–" + head.seq +
+    ". Check again later or enter an earlier landing batch.");
+}
+
+export async function checkCredit(session: Session, chain: Chain, t: Tracked, selected: number | undefined,
+  trustedRpc: string, stillHere: () => boolean = () => true) {
   const ledger = session.ledger(), wallet = ledger.wallet, n = await wallet.network(), holder = session.me()?.address;
   const current = () => {
-    if (!n || session.elsewhere() || session.ledger() !== ledger || chain.network()?.anchor !== n.anchor ||
+    if (!stillHere()) throw new Error("The request changed. Check again.");
+    if (!n || session.elsewhere() || session.ledger() !== ledger || session.me()?.address !== holder || chain.network()?.anchor !== n.anchor ||
         chain.network()?.vault !== n.vault || holder !== t.holder) throw new Error("Wallet or network changed.");
   };
   current();
-  if (!n || !holder || !Number.isSafeInteger(seq) || BigInt(seq) <= BigInt(t.after))
+  if (!n || !holder || (selected !== undefined && (!Number.isSafeInteger(selected) || BigInt(selected) <= BigInt(t.after))))
     throw new Error("Enter the landing batch after the request was made.");
   if (trustedRpc.replace(/\/+$/, "") !== n.rpc || n.onionGateway || n.relays?.gateway || n.syncMirrors?.length || new URL(n.rpc).origin === new URL(chain.url()).origin ||
       new URL(n.rpc).origin === new URL(n.sequencer).origin || await behindRelays(chain.url()) || await behindRelays(n.sequencer))
@@ -118,8 +145,15 @@ export async function checkCredit(session: Session, chain: Chain, t: Tracked, se
   const head = await chain.batch(Number(person.receipt.batch));
   const receipt = await session.checkReceipt(head.raw.header_hex, person.receipt.bytes);
   const bill = reopen(t, n, holder, person, receipt, head.digest), expected = firstLanding(bill, n.instance);
-  const batch = await chain.batch(seq);
-  if (batch.header.instance !== n.vault || batch.seq !== seq || seq > head.seq) throw new Error("Wrong landing header.");
+  current();
+  if (head.header.instance !== n.vault || head.seq !== Number(person.receipt.batch) ||
+      (selected !== undefined && selected > head.seq)) throw new Error("Wrong landing header.");
+  const batch = selected === undefined
+    ? await recentLanding(head, BigInt(t.after), expected, seq => chain.batch(seq), current)
+    : selected === head.seq ? head : await chain.batch(selected);
+  current();
+  const seq = batch.seq;
+  if (batch.header.instance !== n.vault || (selected !== undefined && seq !== selected)) throw new Error("Wrong landing header.");
   checkLanding(batch.steps, expected, bill);
   const node = chain.node(), [state, account] = await Promise.all([node.state(), node.account(expected.box)]);
   if (snapshotMethod(n, chain.status(), state) !== "proof") throw new Error("Wait for a current proof network snapshot.");
@@ -143,15 +177,20 @@ export async function checkCredit(session: Session, chain: Chain, t: Tracked, se
   if (vault.data.length === 424) {
     // Check continuity to the finalized head, never compare a logical
     // sequence to the number of custody proofs.
-    let prior = batch;
-    if (head.seq - seq > 128) throw new Error("The landing is too far behind the finalized head to check here.");
-    for (let i = seq + 1; i <= head.seq; i++) {
-      const next = i === head.seq ? head : await chain.batch(i);
-      if (next.header.instance !== n.vault || next.seq !== i || next.header.prevState !== prior.header.postState)
-        throw new Error("The landing and finalized state are on different histories.");
-      prior = next;
+    // A search has already followed this same path backwards. An explicit
+    // batch still needs every intervening checked header.
+    if (selected !== undefined) {
+      let prior = batch;
+      if (head.seq - seq > 128) throw new Error("The landing is too far behind the finalized head to check here.");
+      for (let i = seq + 1; i <= head.seq; i++) {
+        current();
+        const next = i === head.seq ? head : await chain.batch(i);
+        if (next.header.instance !== n.vault || next.seq !== i || next.header.prevState !== prior.header.postState)
+          throw new Error("The landing and finalized state are on different histories.");
+        prior = next;
+      }
+      if (prior.digest !== head.digest) throw new Error("The landing header changed.");
     }
-    if (prior.digest !== head.digest) throw new Error("The landing header changed.");
     const v = core.call<{ stateRoot: string; consumedSeq: string }>({ vaultV3: { pins } }, vault.data);
     checkRoot(head.header, v);
   } else {
@@ -161,7 +200,7 @@ export async function checkCredit(session: Session, chain: Chain, t: Tracked, se
     }
   }
   current();
-  return expected;
+  return { ...expected, seq, digest: batch.digest };
 }
 
 export function checkBox(expected: Landing, box: { nonce: string; under: string; commitment: string; lamports: string }) {

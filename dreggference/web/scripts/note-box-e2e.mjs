@@ -201,7 +201,7 @@ try {
   await put("Trusted Solana RPC", rpc);
   const outcome = drawer.locator("details").filter({ hasText: /Check saved note/ }).locator(".outcome");
   const check = async seq => {
-    await put("Landing batch", String(seq));
+    await put("Landing batch", seq === undefined ? "" : String(seq));
     await click("Check note credit");
     await drawer.getByRole("button", { name: "Check note credit", exact: true }).waitFor({ timeout });
     const message = await outcome.innerText();
@@ -230,12 +230,20 @@ try {
       assert.match(earlier, /does not show the first landing|after the request was made/);
       depositRefused = true;
     }
-    answer = await check(result.seq);
+    // Reopen with no number supplied by the solver. Discovery must find
+    // the same verified first payment and expose its exact transaction.
+    answer = await check();
     if (!/Waiting for the finalized|Solana has not confirmed|moved during|Wait for a current|directory lookup failed|No verified recipient/i.test(answer)) break;
   } while (Date.now() < end);
   console.log("Finalized landing digest", await final(result.seq));
   assert.equal(registrations, 1);
   assert.match(answer, /^Verified one NoteBox credit of 2000001 lamports to this wallet\./);
+  const link = drawer.getByRole("link", { name: "Batch " + result.seq, exact: true });
+  assert.equal(await link.getAttribute("href"), "#/network/batch/" + result.seq);
+  assert.equal(await copy("landing transaction"), expected.tx);
+  assert.equal(registrations, 1);
+  await put("Landing batch", String(before.seq));
+  assert.equal(await link.count(), 0, "editing a receipt clears the verified batch");
   assert.deepEqual(errors, []);
   console.log("Reopened, deposit alone refused, exact first credit checked", { answer, seq: result.seq, tx: expected.tx });
 } finally {
