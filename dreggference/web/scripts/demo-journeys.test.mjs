@@ -670,7 +670,7 @@ row("request: one visitor asks for SOL by a link, another pays it from a Solana 
 row("spl_crossing: Solana SPL deposit, token link between two accounts and proof vault payout", async (t, visitor) => {
   if (!spl) return t.skip("run DEMO_ONLY=spl_crossing on a fresh localnet with its V3 custody verifier");
   const { issue } = await import("./spl-issuance.mjs");
-  const { tokenReceipt, signedAction } = await import("./settled-action.mjs");
+  const { custodyPoint, tokenReceipt, signedAction } = await import("./settled-action.mjs");
   const a = await visitor("sender"), b = await visitor("receiver");
   t.diagnostic(JSON.stringify({ time: new Date().toISOString(), site: SITE, rpc: net.rpc, vault: base58(net.vault), room: net.l1Proofs.room, mint: spl.address, chromium: browser.version() }));
   console.log("Opening the sender wallet", new Date().toISOString());
@@ -714,6 +714,9 @@ row("spl_crossing: Solana SPL deposit, token link between two accounts and proof
   await held(b, "0.300001");
   console.log("SPL in recipient account", (await ask("/state")).batches);
   assert.equal(await token.balance(), 299_999n);
+  const start = (await ask("/state")).batches;
+  await waitForSettlement(NODE, start, T);
+  const beforeExit = await custodyPoint(ask, net, start);
   await panel(b).getByLabel("Token amount").fill("0.200001");
   await panel(b).getByLabel("Solana recipient").fill(solana);
   const submitted = b.page.waitForResponse(r => {
@@ -724,18 +727,18 @@ row("spl_crossing: Solana SPL deposit, token link between two accounts and proof
   await press(b, "Withdraw tokens");
   const payment = signedAction(await submitted);
   await held(b, "0.1");
-  console.log("SPL exit in batch", BigInt((await ask("/state")).batches) - 1n);
-  await waitForSettlement(NODE, (await ask("/state")).batches, T);
+  const end = (await ask("/state")).batches;
+  await waitForSettlement(NODE, end, T);
+  const afterExit = await custodyPoint(ask, net, end);
   await until("the settled withdrawal reaches the original ATA", async () => { await b.noFailure(); return await token.balance() === 500_000n; });
   const receipt = await token.receipt(200_001n);
-  const settled = await ask("/light/batch/" + receipt.batch), exit = settled.exits[receipt.index];
-  assert.ok(settled.settled && exit);
-  assert.equal(exit.what_hex, spl.publicKey.toString("hex"));
-  assert.equal(exit.tokens, "200001");
-  assert.equal(exit.lamports, "0");
-  assert.equal(base58(exit.recipient_hex), solana);
-  const evidence = await tokenReceipt(ask, net, receipt, payment);
-  t.diagnostic(JSON.stringify({ ...receipt, ...evidence, afterClaim: "500000", delta: "200001", senderL2: "400000", receiverL2: "100000", time: new Date().toISOString() }));
+  assert.equal(payment.action.mint_hex, spl.publicKey.toString("hex"));
+  assert.equal(payment.action.amount, 200_001n);
+  assert.equal(payment.action.decimals, 6n);
+  assert.equal(base58(payment.action.to_hex), solana);
+  const evidence = await tokenReceipt(ask, net, receipt, payment, beforeExit, afterExit);
+  const { pathHex, ...claim } = receipt;
+  t.diagnostic(JSON.stringify({ ...claim, ...evidence, afterClaim: "500000", delta: "200001", senderL2: "400000", receiverL2: "100000", time: new Date().toISOString() }));
   await a.end(); await b.end();
 });
 

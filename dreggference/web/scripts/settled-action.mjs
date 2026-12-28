@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { steps } from "../src/batch.ts";
+import { valueExitProof } from "../wallet-ext/src/custody.ts";
 import { Core } from "../wallet-ext/src/core.ts";
 import { Solana } from "../wallet-ext/src/node.ts";
 import { evidence } from "../wallet-ext/src/tape.ts";
@@ -38,7 +39,7 @@ async function published(checker, anchor, ask, seq) {
   const head = checker.call({ verifyBatch: { anchor, light: light.length } }, concat([light, data]));
   assert.equal(BigInt(head.seq), seq);
   const tape = steps(b.data_hex, key => checker.call({ accountAt: { key } }));
-  return { head, light, tape };
+  return { head, light, tape, batch: b };
 }
 
 async function vault(net) {
@@ -97,20 +98,64 @@ export async function marketReceipt(ask, from, payment, venue, cost, tx) {
   assert.fail("no settled transaction has the venue, holder and signed nonce");
 }
 
-export async function tokenReceipt(ask, net, receipt, payment) {
-  const checker = await core(), seq = BigInt(receipt.batch), raw = await vault(net);
-  const pins = { bridge: net.bridge, vault: net.vault };
-  const v = checker.call({ vaultV3: { pins, seq } }, raw);
-  assert.ok(BigInt(v.batchSeq) > seq);
+// A V3 proof can close several ledger headers. Sample the real Solana account
+// on both sides of this isolated withdrawal. Never use its outbox index as a header number.
+export async function custodyPoint(ask, net, next) {
+  const checker = await core(), pins = { bridge: net.bridge, vault: net.vault };
+  const { head } = await published(checker, net.anchor, ask, BigInt(next) - 1n);
+  const v = checker.call({ vaultV3: { pins } }, await vault(net));
+  assert.equal(head.instance, net.vault);
+  assert.equal(head.postState.slice(0, 64), v.stateRoot, "vault and ledger roots differ at boundary");
+  assert.equal(head.inbox, v.consumedSeq, "vault and ledger inbox prefixes differ");
+  return { next: BigInt(next), proof: BigInt(v.batchSeq), root: head.postState, consumed: BigInt(head.inbox) };
+}
+
+export async function tokenReceipt(ask, net, receipt, payment, before, after) {
+  assert.equal(after.proof, before.proof + 1n, "ambiguous custody proof range");
+  assert.equal(BigInt(receipt.proofIndex), before.proof);
+  const width = after.next - before.next;
+  assert.ok(width > 0n && width <= 64n && (width & (width - 1n)) === 0n, "invalid custody span");
+  const checker = await core(), pins = { bridge: net.bridge, vault: net.vault };
+  const v = checker.call({ vaultV3: { pins, seq: before.proof } }, await vault(net));
   assert.equal(base58(v.outbox), receipt.outbox);
-  const { head, tape } = await published(checker, net.anchor, ask, seq);
   const { action, nonce, owner } = payment;
-  const t = tape.find(t => t.digest && t.items.some(i => i.is === "sent" && i.to === action.to_hex &&
-    i.mint === action.mint_hex && i.amount === action.amount && BigInt(i.decimals) === action.decimals));
-  const leg = t?.items.find(i => i.is === "leg" && i.account === owner);
-  assert.ok(leg?.signed, "no signed leg for the withdrawing account");
-  assert.equal(leg.nonce, nonce);
-  assert.equal(leg.lamports, -5000n);
-  assert.equal(leg.amount, -action.amount);
-  return { digest: head.digest, tx: t.digest, nonce: String(nonce), vaultNext: v.batchSeq };
+  const exits = [];
+  let root = before.root, inbox = before.consumed, matched, epoch;
+  for (let seq = before.next; seq < after.next; seq++) {
+    const { head, tape, batch } = await published(checker, net.anchor, ask, seq);
+    assert.equal(head.instance, net.vault);
+    assert.equal(head.prevState, root);
+    epoch ??= head.epoch;
+    assert.equal(head.epoch, epoch);
+    root = head.postState;
+    assert.ok(BigInt(head.inbox) >= inbox);
+    inbox = BigInt(head.inbox);
+    // Check the ordered exits against this header before using any of them
+    // to reconstruct the Solana outbox path.
+    const of = { header: batch.header_hex, exits: batch.exits.map(x => ({
+      to: x.recipient_hex, lamports: x.tokens ?? x.lamports, kind: String(x.kind), data: x.what_hex,
+    })) };
+    checker.call({ exits: { pins, of, to: action.to_hex } });
+    const position = receipt.index - exits.length;
+    exits.push(...batch.exits);
+    if (position < 0 || position >= batch.exits.length) continue;
+    const exit = batch.exits[position];
+    assert.deepEqual([exit.what_hex, exit.recipient_hex, exit.kind, exit.lamports, exit.tokens],
+      [action.mint_hex, action.to_hex, 5 + 256 * Number(action.decimals), "0", String(action.amount)]);
+    const sent = tape.filter(t => t.digest && t.items.some(i => i.is === "sent" && i.to === action.to_hex &&
+      i.mint === action.mint_hex && i.amount === action.amount && BigInt(i.decimals) === action.decimals));
+    assert.equal(sent.length, 1, "expected one matching withdrawal");
+    const leg = sent[0].items.find(i => i.is === "leg" && i.account === owner);
+    assert.ok(leg?.signed, "no signed leg for the withdrawing account");
+    assert.equal(leg.nonce, nonce);
+    assert.equal(leg.lamports, -5000n);
+    assert.equal(leg.amount, -action.amount);
+    matched = { batch: head.seq, digest: head.digest, tx: sent[0].digest, nonce: String(nonce) };
+  }
+  assert.ok(matched);
+  assert.equal(root, after.root);
+  assert.equal(inbox, after.consumed);
+  const branch = valueExitProof(net.vault, before.proof, exits, receipt.index, action.mint_hex);
+  assert.equal(branch.siblings.join(""), receipt.pathHex, "claim does not open the ordered exits of this span");
+  return { ...matched, first: String(before.next), last: String(after.next - 1n), vaultNextProof: String(after.proof) };
 }

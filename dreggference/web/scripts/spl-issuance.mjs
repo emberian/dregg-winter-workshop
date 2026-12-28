@@ -122,6 +122,11 @@ export async function issue(net, mint, address, supply) {
     assert.deepEqual(data.subarray(65, 97), owner);
     const settle = (await operations(keys[1])).find(i => i.data[0] === 3 && i.keys[1] === vault && i.keys[3] === keys[1]);
     assert.ok(settle, "OP_SETTLE opened the outbox that paid this SPL exit");
-    return { batch: String(data.readBigUInt64LE(1)), index: Number(data.readBigUInt64LE(9)), outbox: keys[1], settle: settle.signature, claim: claim.signature };
+    assert.equal(data.length, 481);
+    assert.equal(data.subarray(97, 129).some(x => x !== 0), false, "token payout has no call");
+    const index = data.readBigUInt64LE(9);
+    assert.ok(index < 2048n);
+    return { proofIndex: String(data.readBigUInt64LE(1)), index: Number(index), pathHex: data.subarray(129).toString("hex"),
+      outbox: keys[1], settle: settle.signature, claim: claim.signature };
   } };
 }
