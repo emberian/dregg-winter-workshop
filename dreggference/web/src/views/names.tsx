@@ -5,7 +5,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { concat, hex, unhex } from "../../wallet-ext/src/wire";
 import { Node } from "../../wallet-ext/src/node";
-import { namedV2 } from "../../wallet-ext/src/ledger";
+import { type Entry, namedV2 } from "../../wallet-ext/src/ledger";
 import type { Enqueued, Upload } from "../../wallet-ext/src/custody";
 import type { DirectoryQuote } from "../../wallet-ext/src/name-registration";
 import type { Chain } from "../chain";
@@ -59,7 +59,7 @@ export function Who(p: { session: Session; of: Somebody; changed: () => void; de
   </div>;
 }
 
-type Recovery = { vault: string; secret?: string; upload?: Upload; startSeq?: string; next?: number; last?: Enqueued; payer?: string };
+type Recovery = { vault: string; directId?: string; secret?: string; upload?: Upload; startSeq?: string; next?: number; last?: Enqueued; payer?: string };
 
 function registrationKind(text: string) {
   const value = text.trim().toLowerCase();
@@ -74,6 +74,24 @@ export function YourName(p: { chain: Chain; session: Session }) {
   const { session } = p, [name, setName] = createSignal(""), names = () => session.view()?.names ?? [];
   const [challenge, setChallenge] = createSignal(""), [progress, setProgress] = createSignal("");
   const [saved, setSaved] = createSignal<Recovery[]>([]);
+  // The sealed store also holds the original signed operation while a lease
+  // is pending. Only the wallet turns that operation into an inbox upload.
+  const visible = (entries: Recovery[]) => entries.filter(e => e.vault === p.chain.network()?.vault && (e.secret || e.upload));
+  const [latest, setLatest] = createSignal<Entry>();
+  const pending = () => {
+    const entries = session.view()?.activity ?? [], last = latest();
+    const leases = entries.filter(e => e.lease && e.status === "unconfirmed");
+    return last?.status === "unconfirmed" && !entries.some(e => e.id === last.id && e.status !== "working") ? [last, ...leases] : leases;
+  };
+  const [direct, setDirect] = createSignal<string>();
+  const check = doing(async () => {
+    const id = direct(), l = session.ledger();
+    if (!id) return;
+    const entry = await session.actEntry(x => x.checkName(id), true);
+    if (!active || session.ledger() !== l) return;
+    setLatest(entry);
+    if (entry.status === "done") return entry.detail;
+  });
   const [alternative, setAlternative] = createSignal<{ upload: Upload; vault: string }>();
   let active = true, resume: ((ok: boolean) => void) | undefined, again: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => { active = false; clearTimeout(again); resume?.(false); });
@@ -82,12 +100,12 @@ export function YourName(p: { chain: Chain; session: Session }) {
     () => session.me() && p.chain.network() ? session.me()!.address + "/" + p.chain.network()!.vault + "/" + p.chain.network()!.instance : undefined,
     async (_, { refetching }): Promise<DirectoryQuote | { error: string }> => {
       clearTimeout(again);
-      if (!refetching) { setSaved([]); setAlternative(undefined); }
+      if (!refetching) { setSaved([]); setAlternative(undefined); setLatest(undefined); setDirect(undefined); check.clear(); }
       let quotes = false;
       try {
         const l = session.ledger(), wallet = l.wallet;
         const history = await wallet.lists().get("name-registrations");
-        if (active && session.ledger() === l && Array.isArray(history)) setSaved(history);
+        if (active && session.ledger() === l && Array.isArray(history)) setSaved(visible(history));
         if (!wallet.directoryQuote) throw new Error("Open the embedded wallet to register a lease.");
         quotes = true;
         return await wallet.directoryQuote();
@@ -113,7 +131,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
       guard?.(); await store.set("name-registrations",entries); guard?.();
       const read = await store.get("name-registrations") as Recovery[] | undefined;
       if (JSON.stringify(read?.[0]) !== JSON.stringify(record)) throw new Error("Could not save recovery details.");
-      if (active && session.ledger() === target) setSaved(entries);
+      if (active && session.ledger() === target) setSaved(visible(entries));
     };
     if (navigator.locks) await navigator.locks.request("solana2/name-registrations",write);
     else await write();
@@ -126,22 +144,26 @@ export function YourName(p: { chain: Chain; session: Session }) {
       if (!active || session.ledger() !== l || p.chain.network() !== n || session.solana.outside() !== payer)
         throw new Error("The network or payer changed.");
     };
+    const id = packet?.directId ?? (!packet ? direct() : undefined);
+    const signed = id ? await l.nameInbox(id) : undefined;
     const custody = await l.custody();
     current();
+    if (packet && signed && signed.id !== packet.upload?.id) throw new Error("This is a different registration.");
     if (packet?.upload && packet.vault === n.vault && packet.payer === payer.publicKey) {
       let next = packet.next;
       if (!next) {
         const found = await custody.uploadProgress(packet.upload, packet.startSeq !== undefined ? BigInt(packet.startSeq) : undefined);
-        if (found.next === 0 && !found.consumed) throw new Error("The first part of this upload is not in the inbox. Look the name up, then register again.");
+        if (found.next === 0 && !found.consumed) throw new Error("The first part of this upload has not been confirmed. Check the registration and inbox again.");
         next = Math.max(1, found.next);
         await persist(l, { ...packet, next, ...(found.manifestSeq ? { last: { inbox: "", inboxSeq: found.manifestSeq, signature: "" } } : {}) });
         if (next >= packet.upload.parts.length) return "All parts are in the Solana inbox. The batch that takes the last one in says what came of it.";
       }
       await custody.resumeUpload(packet.upload, next, payer, current, (next, last) => persist(l, { ...packet, next, last }));
-    } else if (!packet && offer?.vault === n.vault) {
-      let pending: Recovery = { vault: n.vault, payer: payer.publicKey, upload: offer.upload };
+    } else if (!packet && (signed || offer?.vault === n.vault)) {
+      const upload = signed ?? offer!.upload;
+      let pending: Recovery = { vault: n.vault, payer: payer.publicKey, upload, ...(id ? { directId: id } : {}) };
       await persist(l, pending, current);
-      await custody.enqueueRegistration(offer.upload, payer, {
+      await custody.enqueueRegistration(upload, payer, {
         assertCurrent: current,
         beforeFirst(inboxSeq) { pending = { ...pending, startSeq: inboxSeq }; return persist(l, pending, current); },
         confirmed(next, last) { return persist(l, { ...pending, next, last }); },
@@ -188,14 +210,31 @@ export function YourName(p: { chain: Chain; session: Session }) {
           },
         }));
       }
-      const entry = await session.act(x => x.takeName(handle, { mode: kind, evaluation, offerInbox }));
+      const entry = await session.actEntry(x => x.takeName(handle, { mode: kind, evaluation }), true);
+      current();
+      setLatest(entry);
       setName("");
-      return entry;
+      if (entry.status === "done") return entry.detail;
     } finally { resume = undefined; setChallenge(""); setProgress(""); }
   });
-  const busy = () => run.state().is === "busy" || inbox.state().is === "busy";
+  const busy = () => run.state().is === "busy" || inbox.state().is === "busy" || check.state().is === "busy";
+  const alreadyPending = () => bare() && pending().some(e => e.name === name().trim().replace(/^@/, "").toLowerCase());
+  const payment = (name: string) => session.view()?.activity.find(e => e.name === name && e.lease && e.status === "done" && e.seq && e.moved);
   return <Panel title={names().length ? "Your name" : "Take a name"} note="Register a name for this wallet.">
-    <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Private payments to it are notes of this wallet</small></div></li>}</For></ul></Show>
+    <Show when={names().length}><ul class="rows"><For each={names()}>{n => <li><strong>@{n}</strong><div><small>Private payments to it are notes of this wallet</small>
+      <Show when={payment(n)}>{e => <p class="fine">Lease payment of {sol(-BigInt(e().moved!))} in batch {e().seq}.</p>}</Show>
+    </div></li>}</For></ul></Show>
+    <For each={pending()}>{e => <div class="form">
+      <p role="status" class="outcome" data-is="unconfirmed">{e.detail}</p>
+      <button type="button" disabled={busy()} onClick={() => { setDirect(e.id); void check.start(); }}>
+        {check.state().is === "busy" && direct() === e.id ? "Checking…" : "Check registration for @" + e.name}
+      </button>
+      <Show when={!e.seq && !e.lease?.occupied && !saved().some(x => x.directId === e.id)}>
+        <p class="fine">You can send the original signed registration through Solana’s inbox. The lease can run only once. Solana charges separate fees and refundable rent.</p>
+        <button type="button" disabled={busy()} onClick={() => { setDirect(e.id); setResuming(undefined); void inbox.start(); }}>Use the Solana inbox for @{e.name}</button>
+      </Show>
+    </div>}</For>
+    <Outcome of={check} />
     <div class="form">
       <fieldset disabled={busy()}>
         <Field name={names().length ? "Another name" : "Name"} value={name()} set={v => { setName(v); run.clear(); inbox.clear(); setAlternative(undefined); }}
@@ -205,7 +244,7 @@ export function YourName(p: { chain: Chain; session: Session }) {
         <Match when={bare() && ready()}>
           <p><strong>{sol(quote()!.lamports)}</strong> for up to {count(BigInt(quote()!.slots))} ledger slots{BigInt(quote()!.graceSlots) > 0n ? ` (plus ${count(BigInt(quote()!.graceSlots))} grace slots to renew)` : ""}. Paid directly from your Solana² account balance.</p>
           <p class="fine">Paying this global handle lease from your public Solana² account permanently links that public account to {name().trim() ? label() : "@name"} in the batch.</p>
-          <p class="fine">Registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If a submission goes unanswered, look the name up first and send again if it is not yours; your payment nonce lets it run once.</p>
+          <p class="fine">Registration charges nothing if somebody else took {name().trim() ? label() : "the name"} first. If the reply is lost, the wallet checks the signed payment and the directory. You can check again here without paying again.</p>
         </Match>
         <Match when={mode() === "scoped_public"}><p>This path belongs to your wallet’s public key. Share the full owner path after registration. No global lease fee.</p></Match>
         <Match when={mode() === "scoped_secret"}><p>Your wallet saves a private link. Anyone with the link can read the record. No global lease fee.</p></Match>
@@ -221,16 +260,16 @@ export function YourName(p: { chain: Chain; session: Session }) {
         <button type="button" onClick={() => resume?.(false)}>Cancel</button>
       </>}</Show>
       <Go of={run} name={mode() === "scoped_secret" ? "Create private link" : "Register " + (name().trim() ? label() : "a name")}
-        disabled={!name().trim() || !ready() || busy()} busy={progress() || "Registering…"} />
+        disabled={!name().trim() || !ready() || busy() || alreadyPending()} busy={progress() || "Registering…"} />
       <Show when={alternative()}>
-        <p>The node did not confirm this registration. Look the name up first. The same signed registration can go through Solana's inbox: that costs Solana fees and refundable rent, and it runs once, whichever way it arrives.</p>
-        <button type="button" disabled={busy()} onClick={() => { setResuming(undefined); void inbox.start(); }}>Use the Solana inbox</button>
+        <p>The node did not confirm this registration. Look the name up first. The same signed registration can go through Solana’s inbox for separate fees and refundable rent.</p>
+        <button type="button" disabled={busy()} onClick={() => { setDirect(undefined); setResuming(undefined); void inbox.start(); }}>Use the Solana inbox</button>
       </Show>
       <Outcome of={inbox} />
     </div>
     <Show when={saved().length}>
       <details><summary>Saved links and uploads</summary>
-        <p class="fine">Saved before submission. Look a name up before you send it again.</p>
+        <p class="fine">Check the registration before resuming an upload.</p>
         <For each={saved()}>{packet => <div>
           <Show when={packet.secret}>{text => <Copy text={text()} what="private link" />}</Show>
           <Show when={packet.upload}>{upload => <>

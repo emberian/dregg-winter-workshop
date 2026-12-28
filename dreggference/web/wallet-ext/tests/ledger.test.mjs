@@ -1842,36 +1842,64 @@ test("a confirmed SOL deposit without verified credit retains its signature and 
   assert.deepEqual([sends, last.signature, last.status], [1, "deposited", "unconfirmed"]);
 });
 
-test("a handle is leased from the Solana² balance, in the transaction that registers it", async () => {
+test("a handle is leased from the Solana² balance, in the transaction that registers it", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
   const dirKey = "ab".repeat(32), treasury = "47".repeat(32), committee = "55".repeat(50), statement = "ef".repeat(50), ownerPin = "11".repeat(32);
   const net = {
     batches: 2,
     state: { venueProofs: [{ venue: "directoryV2", address: dirKey, proofMode: "l1_proof" }] },
   };
   const { wallet, store } = played(net);
+  const tx = "cc".repeat(32), key = "42".repeat(50), digest = n => n.toString(16).padStart(64, "0");
+  const place = { key, mode: 2, owner: ownerPin, account: HERE, solana: ME, sequence: "1", expiry: "1009" };
+  let mismatch = {}, override = {}, readFailure = false, truncated = false, checked = 0, blind = 0, atSubmit;
+  let wire = {}, pins = {};
+  const leg = (who, amount, nonce, signed) => {
+    const data = Buffer.alloc(36 * 8);
+    Buffer.from(who, "hex").copy(data);
+    Buffer.from(wire.key ?? changeObj?.next ?? h(32), "hex").copy(data, 32);
+    data.writeBigUInt64LE(nonce, 9 * 8);
+    data.writeBigInt64LE(amount, 28 * 8);
+    data.writeBigUInt64LE(signed ? 1n + ((wire.until ?? 73n) << 11n) : 0n, 31 * 8);
+    return item(8, data.toString("hex"));
+  };
+  const body = () => word(0).repeat(20) + item(6, (wire.tx ?? tx) + word(0).repeat(8)) +
+    leg(HERE, -1000000n, wire.nonce ?? 5n, true) + leg(dirKey, 0n, 0n, false) +
+    item(9, (wire.treasury ?? treasury) + word(0).repeat(8) + word(1000000) + word(0).repeat(3)) +
+    item(10, word(0).repeat(4)) + item(3, "");
   let balance = "9000000", quoteLamports = "1000000", submitError = null, changeObj = null;
   let foundResult = { name: "alice", account: HERE, solana: ME, owner: ownerPin, changes: "1", petname: null, warning: null };
   const updateCalls = [], submitted = [], offered = [];
   let last;
-  wallet.network = async () => ({ ...network, oneTime: true, proved: true });
+  wallet.network = async () => ({ ...network, oneTime: true, proved: true, ...pins });
   wallet.directoryQuote = async () => ({
     committee, total: 3, threshold: 2, nextSlot: "7", slot: "9",
     web: false, treasury, lamports: quoteLamports, slots: "1000", graceSlots: "24",
   });
   const baseCall = wallet.core.call;
-  wallet.core.call = r => r.verifyAccount ? { mine: true, held: null, plain: false, nonce: "3", commitment: h(50), under: h(32), lamports: balance } : baseCall(r);
+  wallet.core.call = (r, blob) => {
+    if (r.verifyLight) return { ...baseCall(r), digest: digest(net.batches - 1), instance: network.instance };
+    if (r.verifyBatch) {
+      if (truncated) throw new Error("No verified batch");
+      checked++;
+      return { seq: String(blob[0]), digest: digest(blob[0]), instance: network.instance };
+    }
+    return r.verifyAccount ? { mine: true, held: null, plain: false, nonce: "3", commitment: h(50), under: h(32), lamports: balance } : baseCall(r);
+  };
   const header = Buffer.alloc(340);
   header[0] = 1; header[1] = 2; header.writeBigUInt64LE(7n, 4); header.writeBigUInt64LE(1n, 62); header.writeBigUInt64LE(1009n, 70);
-  header.fill(0x11, 78, 110);
+  header.fill(0x42, 12, 62); header.fill(0x11, 78, 110);
   const record = header.toString("hex"), signature = "02", attestation = "aa".repeat(16);
   wallet.approveEvaluatedName = async (request, ev) => {
+    blind++;
     assert.equal(ev.committee, committee);
     assert.equal(request.name.v2.expiry, "1009");
     assert.equal(request.name.v2.toprfKeyCommit, committee);
     return {
       v2: {
         record, signature, attestation, statement,
-        nameKey: "00".repeat(50), principalPin: ownerPin,
+        nameKey: key, principalPin: ownerPin,
       },
     };
   };
@@ -1883,7 +1911,7 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
       auth: ["bb".repeat(32)],
       change: changeObj,
       until: "73",
-      tx: "cc".repeat(32),
+      tx, uses: [{ account: HERE, nonce: "5" }],
     };
   };
   const baseFetch = globalThis.fetch;
@@ -1893,16 +1921,36 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
     if (p === "/names/v2/submit") {
       const parsed = JSON.parse(init.body);
       submitted.push(parsed); last = init.body;
+      atSubmit = structuredClone(store);
       if (submitError) return submitError();
       net.batches++;
       return Response.json({ ok: { seq: net.batches - 1, promised: true } });
+    }
+    if (p.startsWith("/light/batch/")) {
+      const seq = Number(p.split("/").pop());
+      return Response.json({ ok: { handoffs_hex: "", header_hex: seq.toString(16).padStart(2, "0"), cert_hex: "00".repeat(12),
+        availability_hex: "00".repeat(55), data_hex: body(), exits: [] } });
     }
     return baseFetch(url, init);
   };
 
   // The first certified snapshot returned after the batch still lacks the lease.
   let reads = 0;
-  const ledger = new Ledger(wallet, { find: async () => ++reads === 1 ? null : foundResult });
+  let query;
+  const reader = {
+    async find(name) {
+      query = name;
+      if (++reads === 1 || !foundResult) return null;
+      if (readFailure) { readFailure = false; throw new Error("snapshot refreshing"); }
+      return { ...foundResult, name, receipt: { batch: String(net.batches - 1), bytes: Uint8Array.of(1) } };
+    },
+    async check(header) {
+      const seq = parseInt(header, 16);
+      return { instance: network.instance, header: digest(seq), batch: String(seq), name: { handle: query },
+        path: [], slot: "", place: { ...place, owner: foundResult.owner, ...mismatch }, ...override };
+    },
+  };
+  const ledger = new Ledger(wallet, reader);
   const evaluation = { automatic: true, committee };
 
   // 1. Happy path: signs What::DirectoryLease with fee=0, submits atomic lease_payment, verifies resolved.owner === principalPin, remembers @alice.
@@ -1924,7 +1972,16 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   assert.deepEqual(submitted[0].lease_payment.auth, ["bb".repeat(32)]);
   assert.equal(submitted[0].lease_payment.change, undefined);
   assert.equal(submitted[0].lease_payment.until, 73);
-  assert.deepEqual(store.get("names"), ["alice"]);
+  const remembered = () => store.get("names").map(x => x.name);
+  assert.deepEqual(remembered(), ["alice"]);
+  assert.equal(entry.seq, "2");
+  assert.ok(checked > 0);
+  assert.equal(atSubmit.get("activity")[0].lease.tx, tx);
+  assert.equal(atSubmit.get("activity")[0].lease.nonce, "5", "the actual signed nonce may skip keys");
+  assert.equal(atSubmit.get("activity")[0].lease.principalPin, ownerPin);
+  assert.equal(atSubmit.get("name-registrations")[0].operation, last);
+  assert.deepEqual(store.get("name-registrations"), []);
+  assert.doesNotMatch(JSON.stringify(store.get("activity")), /pay_salt_seed|signature|auth|attestation|operation/);
   assert.equal(offered.length, 0);
 
   // 2. Key rollover: forwards change: { next, auth } inside lease_payment.
@@ -1936,30 +1993,73 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   // 3. P1 refusal (KeyTaken): rejects cleanly, never remembers handle, and offers no other way.
   submitError = () => Response.json({ error: "registration refused: KeyTaken" }, { status: 400 });
   await assert.rejects(ledger.takeName("taken", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }), /KeyTaken/);
-  assert.ok(!store.get("names").includes("taken"));
+  assert.ok(!remembered().includes("taken"));
   assert.equal(offered.length, 0);
 
-  // 4. Not taken, or not answered: the same signed operation, with its payment in it, is offered for Solana's inbox, and the user is told to look first.
-  for (const lost of [() => Response.json({ error: "sequencer overloaded" }, { status: 503 }), () => { throw new TypeError("fetch failed"); }]) {
+  assert.equal((await ledger.activity())[0].status, "failed");
+  assert.deepEqual(store.get("name-registrations"), []);
+  const sign = wallet.approve;
+  wallet.approve = async () => { throw new Error("Declined"); };
+  await assert.rejects(ledger.takeName("decline", { mode: "global_handle", evaluation }), /Declined/);
+  wallet.approve = sign;
+  assert.equal(submitted.length, 3);
+
+  const take = name => ledger.takeName(name, { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) });
+  // 4. Both overload and a lost request keep the original operation, never a new signature.
+  for (const [name, lost] of [["carol", () => Response.json({ error: "sequencer overloaded" }, { status: 503 })],
+    ["dawn", () => { throw new TypeError("fetch failed"); }]]) {
     submitError = lost; offered.length = 0;
-    const before = submitted.length;
-    await assert.rejects(ledger.takeName("carol", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) }), /Look the name up first; if it is not yours, send again/);
-    assert.equal(submitted.length, before + 1, "it is not sent again by itself");
+    const before = submitted.length, result = await take(name);
+    assert.equal(result.status, "unconfirmed");
+    assert.equal(result.moved, undefined);
     assert.deepEqual(offered.map(uploaded), ["DRGNAM02" + last]);
     assert.equal(JSON.parse(last).lease_payment.payer, HERE);
-    assert.equal((await ledger.activity()).at(0).status, "unconfirmed");
+    assert.equal(uploaded(await new Ledger(wallet, reader).nameInbox(result.id)), "DRGNAM02" + last);
+    const signs = [blind, updateCalls.length];
+    await assert.rejects(take(name), /saved registration/);
+    assert.deepEqual([blind, updateCalls.length], signs);
+    assert.equal(submitted.length, before + 1);
+    assert.ok(kept([...Array(40).fill({}), result]).includes(result));
   }
   submitError = null;
+  offered.length = 0;
 
-  // 5. W4 controls: missing/failed lookup returns "sent, not yet seen in the directory" without remembering; different owner throws!
+  // 5. An acknowledgement, an owner or an advance of the nonce alone is insufficient.
+  const alice = foundResult;
   foundResult = null;
-  const unseen = await ledger.takeName("unseen", { mode: "global_handle", evaluation });
-  assert.match(unseen.detail, /sent, not yet seen in the directory/);
-  assert.ok(!store.get("names").includes("unseen"));
-  foundResult = { name: "stolen", account: HERE, solana: ME, owner: "99".repeat(32), changes: "1", petname: null, warning: null };
-  await assert.rejects(ledger.takeName("stolen", { mode: "global_handle", evaluation }), /Somebody else took @stolen first/);
-  assert.ok(!store.get("names").includes("stolen"));
-  foundResult = { name: "alice", account: HERE, solana: ME, owner: ownerPin, changes: "1", petname: null, warning: null };
+  const unseen = await take("unseen");
+  assert.equal(unseen.status, "unconfirmed");
+  assert.equal(unseen.moved, "-1000000");
+  assert.ok(!remembered().includes("unseen"));
+  foundResult = { ...alice, owner: "99".repeat(32) };
+  const stolen = await take("stolen");
+  assert.equal(stolen.status, "unconfirmed");
+  assert.match(stolen.detail, /another owner/);
+  assert.ok(!remembered().includes("stolen"));
+  assert.equal(offered.length, 0);
+  foundResult = alice;
+  for (wire of [{ tx: ME }, { nonce: 3n }, { treasury: PAID }, { key: ME }, { until: 99n }]) {
+    const name = "other" + net.batches, other = await take(name);
+    assert.match(other.detail, /belongs to this wallet.*payment is unconfirmed/);
+    assert.deepEqual([other.status, other.seq, other.moved], ["unconfirmed", undefined, undefined]);
+    assert.ok(!remembered().includes(name));
+  }
+  wire = {};
+  // A checked receipt for the wrong instance, header, key, expiry or destination cannot prove ownership.
+  const verify = async () => {
+    const name = "wrong" + net.batches, wrong = await take(name);
+    assert.equal(wrong.status, "unconfirmed");
+    assert.ok(!remembered().includes(name));
+  };
+  for (override of [{ instance: ME }, { header: ME }, { name: { handle: "alice" } }]) await verify();
+  override = {};
+  for (mismatch of [{ key: h(50) }, { expiry: "999" }, { account: PAID }, { sequence: "2" }]) await verify();
+  mismatch = {};
+  truncated = true;
+  const missing = await take("truncated");
+  assert.equal(missing.moved, undefined);
+  assert.equal(missing.status, "unconfirmed");
+  truncated = false;
 
   // 6. Pre-flight controls: insufficient balance refuses before TOPRF; mismatched certified quote refuses before signing.
   balance = "500000";
@@ -1969,6 +2069,60 @@ test("a handle is leased from the Solana² balance, in the transaction that regi
   balance = "9000000";
   quoteLamports = "2000000";
   await assert.rejects(ledger.takeName("drift", { mode: "global_handle", evaluation }), /certified directory terms changed/);
+  quoteLamports = "1000000";
+
+  // Run the real Node POST and wallet sealing. The server applies it before losing its answer.
+  store.clear();
+  const reopen = db => {
+    const disk = { get: async k => structuredClone(db.get(k)), set: async (k, v) => db.set(k, structuredClone(v)) };
+    const core = { open() {}, lock() {}, call(r, bytes) {
+      if (r === "account") return wallet.account;
+      if (r === "storeKey") return h(32);
+      return wallet.core.call(r, bytes);
+    } };
+    const w = new Wallet(core, disk, assert.fail, assert.fail);
+    Object.assign(w, { network: wallet.network, pins: wallet.pins, oneTimeKey: wallet.oneTimeKey,
+      approve: wallet.approve, approveEvaluatedName: wallet.approveEvaluatedName, directoryQuote: wallet.directoryQuote });
+    return w;
+  };
+  const first = reopen(store), password = "temporary wallet passphrase";
+  await first.create(await backupOf(new Uint8Array(32).fill(9)), password);
+  const before = [blind, updateCalls.length, submitted.length];
+  submitError = () => { net.batches++; throw new TypeError("accepted but connection lost"); };
+  readFailure = true;
+  offered.length = 0;
+  const lost = await new Ledger(first, reader).takeName("recover", { mode: "global_handle", evaluation, offerInbox: u => offered.push(u) });
+  await first.lock();
+  assert.deepEqual([lost.status, lost.seq, lost.moved, lost.detail], ["done", String(net.batches - 1), "-1000000", "Registered @recover."]);
+  assert.equal(offered.length, 0);
+  assert.deepEqual([blind, updateCalls.length, submitted.length], before.map(n => n + 1));
+  assert.doesNotMatch(JSON.stringify([...atSubmit]), /recover|pay_salt_seed|principalPin/);
+  assert.ok(atSubmit.get("activity").ciphertext && atSubmit.get("name-registrations").ciphertext);
+
+  // Start from precisely what was on disk inside fetch, before any reply or cleanup.
+  const second = reopen(structuredClone(atSubmit)), fresh = () => new Ledger(second, reader);
+  await second.unlock(password);
+  const [pending] = await fresh().activity();
+  assert.equal(pending.status, "unconfirmed");
+  const seen = [blind, updateCalls.length, submitted.length, reads];
+  for (pins of [{ instance: ME }, { anchor: ME }, { chain: ME }, { vault: ME }, { bridge: ME }]) {
+    const other = fresh();
+    assert.deepEqual((await other.overview()).names, []);
+    await assert.rejects(other.nameInbox(pending.id), /original wallet/);
+    await assert.rejects(other.checkName(pending.id), /original wallet/);
+  }
+  assert.deepEqual([blind, updateCalls.length, submitted.length, reads], seen);
+  pins = {};
+  const recovered = await fresh().overview();
+  assert.deepEqual(recovered.names, ["recover"]);
+  assert.equal(recovered.activity.length, 1);
+  assert.deepEqual([recovered.activity[0].id, recovered.activity[0].status, recovered.activity[0].moved], [pending.id, "done", "-1000000"]);
+  assert.deepEqual(await second.lists().get("name-registrations"), []);
+  assert.deepEqual((await fresh().overview()).names, ["recover"]);
+  pins = { instance: ME };
+  assert.deepEqual((await fresh().overview()).names, []);
+  assert.deepEqual([blind, updateCalls.length, submitted.length], seen.slice(0, 3));
+  await second.lock();
 });
 
 test("a payment to a name is a private note: the payee's record is kept and the payer's change is the rest", async () => {

@@ -12,6 +12,7 @@ import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from
 import { CLEAN_VAULT_BYTES, CleanVault, inParts, registrationUpload, verifiedWindow, type Upload, type Enqueued, valueExitProof } from "./custody.ts";
 import type { Core } from "./core.ts";
 import { interchain, type Prove } from "./prover.ts";
+import { type Lease, leaseOwner, leasePacket, leaseScope, paidLease, saveLeasePacket } from "./name-receipt.ts";
 import type { Book, Found, Names, Pin } from "./names.ts";
 import type { Written } from "./name-tree.ts";
 import type { Held, Mine, Pieces, Proved, Secret } from "./pieces.ts";
@@ -103,7 +104,9 @@ const PLAIN = "01" + "00".repeat(31), PLAIN_STATE = PLAIN + "00".repeat(18);
 type TokenExit = { mint: string; amount: string; decimals: number };
 type LinkTokens = [asset: string, amount: string];
 type BeforeOrder = (account: string, venue: string, key: string, tx: string, nonce: string, until: string) => Promise<void>;
+type Remembered = string | { name: string; scope: string };
 export type Entry = {
+  lease?: Lease | undefined;
   venuePayment?: VenuePayment | undefined;
   id: string; at: number; title: string; status: "working" | "done" | "failed" | "unconfirmed"; detail: string;
   /** The batch that has it. */
@@ -296,7 +299,7 @@ const LOOKS = BigInt(AGAIN + 2) * SIGNED_FOR + 16n;
 /** What the list keeps: the last thirty, and before them whatever the wallet has to find again: an exit that nobody claimed or that no batch is known to have, a link that
  *  nobody opened, deposits in the hall, an offer that a batch may still fill, and lamports locked for a payment on another chain. */
 export const kept = (l: Entry[]): Entry[] =>
-  l.filter((e, i) => i < 30 || (e.venuePayment && !e.venuePayment.settled) || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
+  l.filter((e, i) => i < 30 || (e.lease && (e.status === "working" || e.status === "unconfirmed")) || (e.venuePayment && !e.venuePayment.settled) || (e.exit && !e.exit.claimed) || e.leaving || e.draft || (e.link && !e.link.taken) || (e.hall && !e.hall.taken) || (e.offer && !e.offer.gone) || (e.outbound && !e.outbound.closed && e.status !== "failed"));
 
 /** Lamports in the account of a link by what `payment` finds there: `null` where no batch ever paid them. Only the seed gets them back, so while nobody can say, they are there. */
 export async function stillIn(link: NonNullable<Entry["link"]>, payment: (seed: string) => Promise<string | null>): Promise<bigint | null> {
@@ -378,11 +381,11 @@ export class Ledger {
   /** What this instance is at. An entry of an earlier one that still says so was cut short. */
   readonly #working = new Set<string>();
   #writes: Promise<unknown> = Promise.resolve();
-  readonly #names: Names | Pick<Names, "find">;
+  readonly #names: Names | (Pick<Names, "find"> & Partial<Pick<Names, "check">>);
   readonly #options: LedgerOptions;
   /** The lists while something is under way: what became of it is noted also when the wallet is locked meanwhile. */
   #held: Store | undefined;
-  constructor(wallet: Party, names: Names | Pick<Names, "find">, options: LedgerOptions = {}) {
+  constructor(wallet: Party, names: Names | (Pick<Names, "find"> & Partial<Pick<Names, "check">>), options: LedgerOptions = {}) {
     this.wallet = wallet; this.#names = names; this.#options = options;
   }
   get #lists(): Store { return this.#held ?? this.wallet.lists(); }
@@ -509,7 +512,7 @@ export class Ledger {
   }
 
   async overview(options?: { checkLinks?: LinkCheck }): Promise<Overview> {
-    const { n, node, solana, address, here } = await this.#pinned();
+    const { n, node, solana, address, here, me } = await this.#pinned();
     // What the ledger has does not wait for Solana. A public RPC can take a quarter of a minute to let a call through.
     const l1Promise = Promise.race([failing(Promise.all([solana.balance(address), this.#settled(n, solana)]).then(([b, v]) => ({ balance: String(b), settled: v.settled, clean: v.data.length === CLEAN_VAULT_BYTES }))),
       wait(2_500).then(() => ({ error: "Solana has not answered yet." }))]);
@@ -610,8 +613,16 @@ export class Ledger {
       if (claimed && !a.exit!.claimed) { a.exit = { ...a.exit!, claimed }; await this.#note(a.id, { exit: a.exit }); }
       return { id: a.id, seq: a.seq!, ...(a.exit!.token && { token: a.exit!.token }), to: a.exit!.to, lamports: a.exit!.lamports, settled, claimed, ofNote: a.exit!.ofNote === true };
     }));
-    const [exits, links, names] = await Promise.all([exitsPromise, linksPromise, this.#lists.get("names").then(l => (l ?? []) as string[])]);
-    return { names, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity };
+    const scope = await leaseScope(n, here, me);
+    for (const a of activity) {
+      if (a.lease?.scope !== scope || a.status !== "unconfirmed" || this.#lookedForLease.has(a.id) || !batch || "error" in batch) continue;
+      this.#lookedForLease.add(a.id);
+      const next = await failing(this.checkName(a.id));
+      if (!("error" in next)) Object.assign(a, next);
+    }
+    const [exits, links, savedNames] = await Promise.all([exitsPromise, linksPromise, this.#lists.get("names")]);
+    const names = ((savedNames ?? []) as Remembered[]).flatMap(x => typeof x === "string" ? [x] : x.scope === scope ? [x.name] : []);
+    return { names, network: { name: n.name, node: node.url }, batch, notes, ...(recordsWhole === undefined ? {} : { recordsWhole }), asset: s.of?.asset ?? null, told: (s.of?.exit as { legs?: boolean } | null | undefined)?.legs === true, pool: s.pool, account, solana: l1, exits, links, waiting, activity: activity.filter(a => !a.lease || a.lease.scope === scope) };
   }
 
   async #links(activity: Entry[], mode: LinkCheck): Promise<Payment[]> {
@@ -682,13 +693,17 @@ export class Ledger {
 
   async activity(): Promise<Entry[]> {
     const l = (await this.#lists.get("activity") ?? []) as Entry[];
-    return l.map(e => e.status === "working" && !this.#working.has(e.id) ? { ...e, status: "unconfirmed", detail: "The page closed before the result arrived. Check the account before trying again." } : e);
+    return l.map(e => e.status === "working" && !this.#working.has(e.id) ? { ...e, status: "unconfirmed", detail: e.lease ? "Registration interrupted. Check the signed registration without paying again." : "The page closed before the result arrived. Check the account before trying again." } : e);
   }
 
   #note(id: string, change: Partial<Entry>, observedHeader?: string): Promise<void> {
     const write = async () => {
       const l = await this.activity(), at = l.findIndex(e => e.id === id);
       // A delayed read or failed POST in another tab cannot downgrade an exact receipt.
+      const prior = l[at];
+      if (prior?.lease && (prior.status === "done" || prior.status === "failed" ||
+          (prior.seq && !change.seq) || (change.lease && (change.lease.tx !== prior.lease.tx ||
+            (!change.seq && BigInt(change.lease.cursor ?? 0) < BigInt(prior.lease.cursor ?? 0)))))) return;
       const saved = l[at]?.venuePayment;
       if (saved?.settled || (saved?.header && saved.header !== observedHeader)) return;
       if (saved && change.venuePayment && (saved.tx !== change.venuePayment.tx || (!change.venuePayment.header && BigInt(saved.from) > BigInt(change.venuePayment.from)))) return;
@@ -1484,12 +1499,16 @@ export class Ledger {
 
   // --- Under one-time keys ---
 
+  #batchHeader(n: Network, b: NodeBatch): Checked {
+    const { package: light, data } = evidence(b);
+    return this.wallet.core.call<Checked>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
+  }
+
   /** The first batch from `from` to before `end` that has one of the transactions `txs`, by what the committee signed. */
   async #having(node: Node, n: Network, txs: ReadonlySet<string>, from: bigint, end: bigint,
     inspect?: (head: Checked, tape: string, found: boolean) => boolean | void): Promise<bigint | undefined> {
     for (let seq = from; seq < end; seq++) {
-      const b = await node.batch(seq), { package: light, data } = evidence(b);
-      const head = this.wallet.core.call<Checked>({ verifyBatch: { anchor: n.anchor, light: light.length } }, concat([light, data]));
+      const b = await node.batch(seq), head = this.#batchHeader(n, b);
       if (head.seq !== String(seq)) throw new Error("The node shows another batch.");
       const found = transactions(b.data_hex).some(t => txs.has(t));
       if (inspect?.(head, b.data_hex, found) !== false && found) return seq;
@@ -2974,11 +2993,90 @@ export class Ledger {
   save(petname: string, again = false): Promise<Pin[]> { return this.#keep(this.#book.pin(petname, again)); }
   forget(petname: string): Promise<Pin[]> { return this.#keep(this.#book.unpin(petname)); }
 
+  // On restart a working entry is an interrupted submission. Check it once
+  // on opening this wallet. The names page can request another read later.
+  readonly #lookedForLease = new Set<string>();
+
+  async #currentLease(n: Network, scope: string): Promise<void> {
+    const now = await this.#pinned();
+    if (!sameDeployment(n, now.n) || scope !== await leaseScope(now.n, now.here, now.me))
+      throw new Error("Return to the original wallet and network to check this registration.");
+  }
+
+  async #readLease(entry: Entry, retry: boolean): Promise<Partial<Entry>> {
+    const { n, node, here, me } = await this.#pinned(), p = entry.lease!, name = entry.name!;
+    await this.#currentLease(n, p.scope);
+    let seq = entry.seq, owner: ReturnType<typeof leaseOwner>, cursor = BigInt(p.cursor ?? p.from);
+    for (let attempt = 0; attempt < (retry ? 3 : 1); attempt++) {
+      if (attempt) await wait(500);
+      await this.#currentLease(n, p.scope);
+      try {
+        const head = this.#checked(n, await node.state());
+        if (!head || !/^[0-9a-f]{64}$/.test(head.digest) || BigInt(head.seq) < BigInt(p.from)) continue;
+        if (!seq) {
+          const end = BigInt(head.seq) + 1n, stop = end < cursor + 32n ? end : cursor + 32n;
+          const at = await this.#having(node, n, new Set([p.tx]), cursor, stop, (batch, data, found) => {
+            if (batch.seq === head.seq && batch.digest !== head.digest) throw new Error("The batch changed.");
+            return found && paidLease(p, here, data, key => this.wallet.core.call<string>({ accountAt: { key } }));
+          });
+          if (at !== undefined) { seq = String(at); owner = undefined; }
+          else if (stop > cursor) cursor = stop;
+        }
+        // Check the lookup's own opening and handle under the signed header.
+        // The node's sequence label alone cannot date a directory snapshot.
+        const found = await this.#names.find(name, this.wallet.core, node, n);
+        const r = found?.receipt;
+        if (!found || !r || !this.#names.check || BigInt(r.batch) < BigInt(seq ?? p.from)) continue;
+        const batch = await node.batch(BigInt(r.batch));
+        const checked = await this.#names.check(batch.header_hex, r.bytes);
+        const at = r.batch === head.seq ? head : this.#batchHeader(n, batch);
+        if (at.seq !== r.batch || checked.batch !== at.seq || checked.instance !== n.instance || checked.header !== at.digest) continue;
+        owner = leaseOwner(p, name, here, me, found, checked);
+        if (owner && (seq || cursor > BigInt(head.seq))) break;
+      } catch { /* A stale snapshot or unavailable batch leaves the signed receipt pending. */ }
+    }
+    await this.#currentLease(n, p.scope);
+    const payment = seq ? { seq, moved: String(-BigInt(p.price)) } : {};
+    if (owner === "ours" && seq) {
+      await this.#remember(name, p.scope);
+      return { status: "done", ...payment, detail: `Registered @${name}.` };
+    }
+    const record = owner === "another" ? `The directory shows another owner for @${name}.`
+      : owner === "changed" ? `The record for @${name} differs from the one you signed.`
+      : owner === "ours" ? `The directory shows @${name} belongs to this wallet.`
+      : `The directory has not confirmed @${name} for this wallet.`;
+    const paid = seq ? `Batch ${seq} includes your lease payment.` : "Your lease payment is unconfirmed.";
+    return { status: "unconfirmed", ...payment, lease: { ...p, cursor: String(cursor), occupied: !!owner || !!p.occupied },
+      detail: `${record} ${paid} Check the registration again without signing.` };
+  }
+
+  /** Read only. Never repeat the evaluation for signing, payment approval or submission. */
+  async checkName(id: string): Promise<Entry> {
+    const entry = (await this.activity()).find(x => x.id === id);
+    if (!entry?.lease || entry.status !== "unconfirmed") throw new Error("No pending registration.");
+    const next = await this.#readLease(entry, false);
+    await this.#note(id, next);
+    const saved = (await this.activity()).find(x => x.id === id)!;
+    if (saved.seq) await saveLeasePacket(this.#lists, id).catch(() => {});
+    return saved;
+  }
+
+  /** Only an explicit choice on the original network can use these same bytes. */
+  async nameInbox(id: string): Promise<Upload> {
+    const { n } = await this.#pinned(), entry = (await this.activity()).find(x => x.id === id);
+    if (!entry?.lease || entry.status !== "unconfirmed" || entry.seq || entry.lease.occupied)
+      throw new Error("Check the registration before using the inbox.");
+    const op = await leasePacket(this.#lists, id);
+    if (!op) throw new Error("No saved inbox packet.");
+    await this.#currentLease(n, entry.lease.scope);
+    return registrationUpload(op);
+  }
+
   /** Register a name for the wallet's account, or change its record. The owner signs it with ML-DSA-44 inside `names-wasm`, and a global handle's lease is paid by the same transaction. */
   takeName(text: string, opts: TakeNameV2Options): Promise<Entry> {
     const parsed = namedV2(text, opts), name = parsed.name;
     return this.#do("Directory registration", async id => {
-      const { node, n } = await this.#pinned(), address = await this.here();
+      const { node, n, here: address, me } = await this.#pinned(), scope = await leaseScope(n, address, me);
       const mode = opts.mode ?? "scoped_public";
       if (mode !== "scoped_secret") await this.#note(id, { name });
       const [info, s0, status] = await Promise.all([node.namesV2(), node.state(), node.status().catch(() => undefined)]);
@@ -2990,6 +3088,9 @@ export class Ledger {
       if (recordSeq < 1n) throw new Error("Directory v2 record sequence must be at least 1.");
       const global = mode === "global_handle" && recordSeq === 1n;
       const evaluation = opts.evaluation && parsed.origin && !opts.evaluation.origin ? { ...opts.evaluation, origin: parsed.origin } : opts.evaluation;
+      if (global && (await this.activity()).some(a => a.name === name && a.lease?.scope === scope &&
+          (a.status === "unconfirmed" || a.status === "working")))
+        throw new Error("Check the saved registration for this name before approving another payment.");
       if (global && !evaluation) throw new Error("Global handles require a blind committee evaluation.");
       if (evaluation && (opts.nameKey || opts.encKey || !["global_handle", "web_attested"].includes(mode) ||
           evaluation.committee !== info.v2.toprfKeyCommit || !this.wallet.approveEvaluatedName))
@@ -3056,66 +3157,67 @@ export class Ledger {
       if (directLease) {
         if (!signed.attestation || !/^[0-9a-f]+$/.test(signed.attestation)) throw new Error("The global handle attestation is missing.");
         if (!signed.statement || !/^[0-9a-f]{100}$/.test(signed.statement)) throw new Error("The directory statement for lease payment is missing.");
+        if (!/^[0-9a-f]{64}$/.test(signed.principalPin) || !/^[0-9a-f]{100}$/.test(signed.nameKey))
+          throw new Error("The signed directory identity is missing.");
+        await this.#currentLease(n, scope);
         const paySaltSeed = hex(crypto.getRandomValues(new Uint8Array(32)));
-        let seq: number;
-        for (let choice = 0; ; ) {
-          const a = await this.#mine();
-          if (BigInt(a.lamports) < directLease.lamports)
-            throw new Error(`Your Solana² account needs at least ${directLease.lamports} lamports to pay the directory lease.`);
-          const paid = await this.wallet.approve({
-            update: {
-              nonce: a.nonce,
-              commitment: a.commitment,
-              key: a.under,
-              choice: String(choice),
-              lamports: directLease.lamports,
-              fee: 0n,
-              maxFee: 0n,
-              what: { directoryLease: { directory: info.key_hex, treasury: directLease.treasury, statement: signed.statement } },
-              until: 0n,
-              salt: paySaltSeed,
-            },
-          }) as { auth: string[]; change: Change | null; from: string; until: string; tx: string };
-          if (!paid?.auth?.length || !paid.from || !paid.until)
-            throw new Error("The wallet did not sign the directory lease payment.");
-          const lease_payment: LeasePayment = {
-            payer: paid.from,
-            pay_salt_seed: paySaltSeed,
-            auth: paid.auth,
-            ...(paid.change ? { change: { next: paid.change.next, auth: paid.change.auth } } : {}),
-            until: new U64(paid.until),
-          };
-          const op: NameV2Op = { op: "register", record: signed.record, signature: signed.signature, attestation: signed.attestation, lease_payment };
-          try {
-            ({ seq } = await node.submitNameV2(op));
-            break;
-          } catch (error) {
-            if (paid.change !== null && TAKEN.test(said(error)) && ++choice < 3) continue;
-            // The payment counts on the payer's account, so the operation runs once, whether the node has it or the inbox brings it.
-            if (untaken(error)) {
-              opts.offerInbox?.(registrationUpload(actionJson(op)));
-              throw new Unconfirmed("The node did not confirm this registration. Look the name up first; if it is not yours, send again (your payment nonce lets it run once).");
-            }
-            throw error;
+        const a = await this.#mine();
+        if (BigInt(a.lamports) < directLease.lamports)
+          throw new Error(`Your Solana² account needs at least ${directLease.lamports} lamports to pay the directory lease.`);
+        await this.#currentLease(n, scope);
+        const paid = await this.wallet.approve({
+          update: {
+            nonce: a.nonce, commitment: a.commitment, key: a.under, choice: "0",
+            lamports: directLease.lamports, fee: 0n, maxFee: 0n,
+            what: { directoryLease: { directory: info.key_hex, treasury: directLease.treasury, statement: signed.statement } },
+            until: 0n, salt: paySaltSeed,
+          },
+        }) as { auth: string[]; change: Change | null; from: string; until: string; tx: string; uses?: { account: string; nonce: string }[] };
+        const use = paid?.uses?.at(-1), key = paid?.change?.next ?? a.under;
+        if (!paid?.auth?.[0] || paid.from !== address || !paid.until || !/^[0-9a-f]{64}$/.test(paid.tx) ||
+            use?.account !== address || !key || !/^\d+$/.test(use.nonce))
+          throw new Error("The wallet did not sign the directory lease payment.");
+        const lease_payment: LeasePayment = {
+          payer: paid.from, pay_salt_seed: paySaltSeed, auth: paid.auth,
+          ...(paid.change ? { change: { next: paid.change.next, auth: paid.change.auth } } : {}),
+          until: new U64(paid.until),
+        };
+        const op: NameV2Op = { op: "register", record: signed.record, signature: signed.signature, attestation: signed.attestation, lease_payment };
+        const prior = this.#checked(n, await node.state());
+        if (!prior) throw new Error("Wait for a checked batch before registering.");
+        const lease: Lease = { scope, principalPin: signed.principalPin, nameKey: signed.nameKey, expiry: String(expiry),
+          directory: info.key_hex, treasury: directLease.treasury, price: String(directLease.lamports),
+          tx: paid.tx, nonce: use.nonce, key, until: paid.until, from: String(BigInt(prior.seq) + 1n) };
+        await this.#currentLease(n, scope);
+        const operation = actionJson(op);
+        await saveLeasePacket(this.#lists, id, operation);
+        let entry: Entry | undefined;
+        try {
+          await this.#note(id, { lease });
+          const saved = (await this.activity()).find(x => x.id === id);
+          if (!saved || saved.name !== name || JSON.stringify(saved.lease) !== JSON.stringify(lease))
+            throw new Error("Could not save the signed lease receipt. Nothing was sent.");
+          await this.#currentLease(n, scope);
+          entry = saved;
+          // A reply is a hint only. Never repeat even a key rollover after an unanswered write.
+          await node.submitNameV2(op);
+        } catch (error) {
+          if (!entry || !untaken(error)) {
+            await saveLeasePacket(this.#lists, id).catch(() => {});
+            if (!entry) throw error;
+            throw new Error(/KeyTaken/.test(said(error)) ? `The node refused @${name} (KeyTaken).` : "The node refused this registration.");
           }
         }
-        await this.#until(node, n, BigInt(seq));
-        // W4: confirm owner === signed.principalPin before claiming registration or saving in wallet names.
-        // A batch can arrive before the certified directory snapshot.
-        // Retry only the read. The lease has already been paid.
-        const resolved = await failing(this.#appears(() => this.find(name)));
-        if (!resolved || "error" in resolved) {
-          return {
-            seq: String(seq),
-            moved: String(-directLease.lamports),
-            detail: `Registration for @${name} was sent, not yet seen in the directory.`,
-          };
+        this.#lookedForLease.add(id);
+        try {
+          const result = await this.#readLease(entry, true);
+          await this.#note(id, result);
+          if (result.seq) await saveLeasePacket(this.#lists, id).catch(() => {});
+          else if (!result.lease?.occupied && opts.offerInbox) opts.offerInbox(await this.nameInbox(id));
+          return result;
+        } catch {
+          return { status: "unconfirmed", detail: "Check this registration in the original wallet and network. No new payment is needed to check." };
         }
-        if (resolved.owner !== signed.principalPin) {
-          throw new Error(`Somebody else took @${name} first.`);
-        }
-        await this.#remember(name);
-        return { seq: String(seq), moved: String(-directLease.lamports), detail: `Registered @${name}.` };
       }
       let attestation = opts.proof ?? null;
       if (mode === "web_attested" && opts.proveWeb) {
@@ -3143,7 +3245,11 @@ export class Ledger {
     });
   }
 
-  async #remember(name: string): Promise<void> { await this.#lists.set("names", [...new Set([...(await this.#lists.get("names") ?? []) as string[], name])]); }
+  async #remember(name: string, scope?: string): Promise<void> {
+    const saved = (await this.#lists.get("names") ?? []) as Remembered[];
+    if (saved.some(x => typeof x === "string" ? x === name : x.name === name && x.scope === scope)) return;
+    await this.#lists.set("names", [...saved, scope ? { name, scope } : name]);
+  }
 
   /** Hand in what is for no batch in particular, until one has room for it. What may have run is not handed in again. */
   async #handIn(node: Node, action: Record<string, unknown>): Promise<{ seq: number }> {

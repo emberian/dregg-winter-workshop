@@ -170,10 +170,29 @@ try {
     const treasury = name58(Buffer.from(lease.treasury)), had = await lamports(treasury), price = BigInt(lease.lamports);
     await stranger.go("apps/names");
     assert.equal(await own.locator("input[type=file]").count(), 0, "a name takes no file");
-    await own.getByLabel("Name", { exact: true }).fill(name);
-    const register = own.getByRole("button", { name: "Register @" + name, exact: true }), out = own.locator(".go", { has: register }).locator(".outcome"), says = await out.elementHandle();
+    await own.locator("input:not([type=checkbox])").first().fill(name);
+    const register = own.getByRole("button", { name: "Register @" + name, exact: true });
+    const says = await register.locator("xpath=..").locator(".outcome").elementHandle();
     await until("the page can register the name", () => register.isEnabled());
-    await stranger.press(register, "the name is registered", async () => {
+    const { page } = stranger;
+    const interrupt = !!FAULT && ["localhost", "127.0.0.1"].includes(new URL(NODE).hostname);
+    let posts = 0;
+    page.on("request", r => { if (r.method() === "POST" && new URL(r.url()).pathname.endsWith("/names/v2/submit")) posts++; });
+    // On our local fault network, deliver the actual signed request. Withhold
+    // only its reply from the page, then discard the entire running wallet.
+    if (interrupt) await page.evaluate(() => {
+      const send = window.fetch.bind(window);
+      window.fetch = async (...args) => {
+        const response = await send(...args);
+        if (!new URL(response.url).pathname.endsWith("/names/v2/submit")) return response;
+        const reply = await response.clone().json();
+        if (!response.ok || !reply?.ok) return response;
+        window.leaseAccepted = true;
+        return new Promise(() => {});
+      };
+    });
+    await stranger.press(register, interrupt ? "the node accepted the registration" : "the name is registered", async () => {
+      if (interrupt) return page.evaluate(() => window.leaseAccepted === true);
       const now = await says.evaluate(e => ({ is: e.dataset.is, text: e.innerText.trim() }));
       if (now.is === "done") assert.ok(now.text.startsWith(`Registered @${name}.`), "the page says of the name: " + now.text);
       return now.is === "done";
@@ -181,6 +200,15 @@ try {
     const { waited } = stranger;
     await settled();
     await until("Solana pays the lease to the directory's treasury", async () => await lamports(treasury) === had + price);
+    if (interrupt) {
+      assert.equal(await stranger.panel("Your name").count(), 0, "the first wallet never received its reply");
+      await page.reload();
+      const row = stranger.panel("Your name").locator("li").filter({ hasText: "@" + name });
+      await row.getByText(/^Lease payment of .* in batch [0-9]+\.$/).waitFor({ timeout: T });
+      assert.equal(await row.locator("strong").innerText(), "@" + name);
+      assert.equal(await page.getByRole("button", { name: "Use the Solana inbox for @" + name }).count(), 0);
+      assert.equal(posts, 1, "reopening the wallet must not submit the lease again");
+    }
     // Somebody who has nothing finds the stranger by the name.
     const reader = await person("reader"), look = reader.panel("Look somebody up");
     await reader.go("apps/names");
@@ -189,7 +217,7 @@ try {
     await reader.page.locator(`button[title="${stranger.solana}"]`).first().waitFor({ timeout: T });
     await stranger.shot("3-name");
     await reader.shot("3-name-found");
-    step("name", { waited, name, lease: String(price), batches: await allSettled() });
+    step("name", { waited, name, posts, interrupted: interrupt, lease: String(price), batches: await allSettled() });
   }
 
   const house = first.books.find(b => b.house);
