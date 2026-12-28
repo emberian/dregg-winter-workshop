@@ -235,6 +235,8 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
             deposits,
             prices: [1, 1, 1_000],
             epoch_key_descriptor: Some(desc.clone()),
+            // Entry zero is a deposit. Only the sealed entry contributes a posting slot.
+            sealed_slots: vec![rec1.posted_slot],
             consumed_inbox: vec![rec0.clone(), rec1.clone()],
             ..PublicPart::default()
         };
@@ -455,6 +457,7 @@ fn replay_control_cold_restart_untimed_and_timed_across_atomic_settle_and_third_
             deposits: vec![entry0.to_bytes().into()],
             prices: [1, 1, 1_000],
             epoch_key_descriptor: Some(desc.clone()),
+            sealed_slots: vec![rec_posted.posted_slot],
             consumed_inbox: vec![ConsumedInboxRecord::from_record(&rec_posted)],
             ..PublicPart::default()
         };

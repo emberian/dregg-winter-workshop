@@ -67,7 +67,7 @@ fn epoch_hints_only_follow_finalized_inbox_records() {
     vault_data[40..72].copy_from_slice(&m.namespace().unwrap());
     vault_data[232..264].copy_from_slice(&w_epoch.key_hash());
     vault_data[312..320].copy_from_slice(&1u64.to_le_bytes());
-    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
+    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 6;
     let bank = account(&vault_data);
     let mut untimed_data = vault_data;
     untimed_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
@@ -211,7 +211,7 @@ fn epoch_hints_replay_across_closed_consumed_inbox() {
     vault_data[312..320].copy_from_slice(&1u64.to_le_bytes()); // inbox_seq = 1
     vault_data[320..352].copy_from_slice(&chain0);              // inbox_chain = chain0
     vault_data[352..360].copy_from_slice(&1u64.to_le_bytes()); // consumed_seq = 1 (PDA 0 closed!)
-    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 0;
+    vault_data[vault::V3_SEAL_WINDOW_LOG2] = 6;
     let bank = json!({
         "owner": base_client.program().to_string(), "lamports": 1, "executable": false,
         "data": [BASE64.encode(vault_data), "base64"]
