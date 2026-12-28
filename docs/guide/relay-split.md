@@ -21,10 +21,10 @@ The walk uses two fresh Chromium profiles. It prints the addresses, wallet and a
 
 ## Try it yourself
 
-With the same exports, from `dreggference/web`, run this instead. It prints a local URL and keeps the network open until you press Enter.
+With the same exports, from `dreggference/web`, run this instead. It prints a local URL and the path to the network manifest. It keeps the network open until you press Enter.
 
 ```sh
-node ../../scripts/browser-network.mjs sh -c 'echo "$DEMO_SITE"; read -r line'
+node ../../scripts/browser-network.mjs sh -c 'echo "$DEMO_SITE"; echo "$DEMO_NET_DIR/network.toml"; read -r line'
 ```
 
 1. Open the URL in two separate browser profiles. In each, choose **Open wallet** and **Open an account here**. Wait for 0.02 SOL. Copy each **Public account** address beside **History**. Use the Solana² addresses, distinct from the Solana addresses in the header.
@@ -35,3 +35,19 @@ node ../../scripts/browser-network.mjs sh -c 'echo "$DEMO_SITE"; read -r line'
 6. Alice cuts and runs the split the same way. The split pays its two fixed recipients. Bob opens the split, chooses **Find my payments** if shown and collects 0.001 SOL. Alice collects the remaining 0.001 SOL. Collect before the slot shown beside each payment.
 
 Each letter pays 5,000 lamports to the person running its episode. Bob earns Alice’s letter fee and Alice earns the relay’s. With both claims collected, Alice has **0.019 SOL**, Bob has **0.021 SOL** and neither agent holds anything. See [Agents](http-api.md#agents) for the wire format and keeper commands.
+
+## Deliver letters from a terminal
+
+You can replace the **Deliver letter** click in step 5. In the relay’s **Active rules**, expand **Deliver automatically from a terminal**. The page gives you a command scoped to that relay’s 64-digit hex address. Use the same network manifest that the launcher printed. In another terminal at the repository root, set the paths below. Then paste the copied command, or set the address and run the example directly.
+
+```sh
+export SOLANA_SQUARED_BIN="$PWD/target/release/solana-squared"
+export SSQ_NETWORK="/path/to/network.toml"
+relay=RELAY_ADDRESS_IN_HEX
+"$SOLANA_SQUARED_BIN" agent deliver --network "$SSQ_NETWORK" --agent "$relay" --rounds 30
+"$SOLANA_SQUARED_BIN" agent show --network "$SSQ_NETWORK"
+```
+
+No wallet key is needed for delivery. Each scan attempts at most one outgoing letter. Empty scans count. The default is one scan, the maximum is 3,600 and the delay between scans is two seconds. Leave out `--agent` to rotate among eligible senders. The command skips blocked inboxes, agents with pending program changes and sources that can send to Solana. It does not collect recipients’ payments.
+
+The split must still run an episode. You can use the page or run [the keeper command](http-api.md#agents) separately. If an answer goes missing, check the relay’s outgoing letters and the receiving inbox before starting a new delivery run. A letter may already have arrived or appeared in an episode.

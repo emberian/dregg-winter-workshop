@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { actionOf, compileRules, preview, reflexRequest, ruleOf, schedule, template } from "../src/lib/reflex.ts";
 import { relayBudget } from "../src/lib/relay_budget.ts";
-import { copyRules, draftFromAgent, relayTags } from "../src/lib/reflex_copy.ts";
+import { copyRules, deliveryCommand, draftFromAgent, relayTags } from "../src/lib/reflex_copy.ts";
 import { reflexHome } from "../src/lib/reflex_home.ts";
 import { base58 } from "../wallet-ext/src/wire.ts";
 
@@ -264,4 +265,24 @@ test("even one letter can leave too little for the final keeper until the next e
   assert.equal(run().rows.at(-1).step.balance, 20000000n - totals().sender);
   policy.cap = "0.000015";
   assert.equal(totals().spacing, 1n);
+});
+
+test("the command targets one public letter sender with bounded scans and no Solana payouts", () => {
+  const p = template("Relay");
+  p.rules[0].actions[0].to = root;
+  const { agent } = snapshot(p);
+  assert.equal(deliveryCommand(agent, "3600"),
+    '"${SOLANA_SQUARED_BIN:-solana-squared}" agent deliver --network "${SSQ_NETWORK:?Set SSQ_NETWORK to this network.toml}" --agent ' + addr + " --rounds 3600");
+  const run = env => spawnSync("/bin/sh", ["-c", deliveryCommand(agent, "30")], {
+    encoding: "utf8", env: { SOLANA_SQUARED_BIN: "/bin/echo", ...env },
+  });
+  assert.notEqual(run({}).status, 0);
+  assert.equal(run({ SSQ_NETWORK: "/own folder/demo.toml" }).stdout.trim(),
+    "agent deliver --network /own folder/demo.toml --agent " + addr + " --rounds 30");
+  for (const n of ["0", "3601", "30 extra", "-1", "01", "1.0", ""]) assert.equal(deliveryCommand(agent, n), undefined);
+  assert.equal(deliveryCommand({ ...agent, address: addr + " extra" }, "30"), undefined);
+  assert.equal(deliveryCommand({ ...agent, next_mind: {} }, "30"), undefined);
+  assert.equal(deliveryCommand(snapshot(template("Grants")).agent, "30"), undefined);
+  p.rules[0].actions.push({ kind: "send", to: root, amount: "0.001" });
+  assert.equal(deliveryCommand(snapshot(p).agent, "30"), undefined);
 });

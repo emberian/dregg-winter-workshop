@@ -84,3 +84,16 @@ export function draftFromAgent(path: string, state: NodeState, beacon: AgentBeac
   const target = fixedPayout(a, original, tag);
   return { id, policy: target ? timedDefaults(policy, target) : policy, tag, path, target };
 }
+
+/** A ready-to-copy command contains only the fixed executable and flags,
+ * a validated public address and a bounded scan count. The node address
+ * comes from the operator's own manifest. See agent.rs LetterKeeper. */
+export function deliveryCommand(a: Agent, rounds: string) {
+  if (!/^(?!0{64}$)[0-9a-f]{64}$/.test(a.address) ||
+      !/^[1-9][0-9]{0,3}$/.test(rounds) || Number(rounds) > 3600) return;
+  const view = reflexView(a);
+  if (!view?.simple || a.next_mind || a.dues.some(d => d.way === "above")) return;
+  const actions = view.rules.flatMap(r => r.actions);
+  if (actions.some(v => v.kind === "send") || !actions.some(v => v.kind === "write")) return;
+  return '"${SOLANA_SQUARED_BIN:-solana-squared}" agent deliver --network "${SSQ_NETWORK:?Set SSQ_NETWORK to this network.toml}" --agent ' + a.address + " --rounds " + rounds;
+}

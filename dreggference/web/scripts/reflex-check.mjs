@@ -167,9 +167,37 @@ try {
   await fit();
   await button("Review rules").click();
   await builder.getByText(/Write to .* with tag 9/).waitFor();
-  assert.equal(calls.length, 1, "inspecting, copying and scheduling did not submit anything");
+  const timed = template("Recurring payment");
+  timed.rules[1].actions[0] = { kind: "write", to: id, request: "0", tag: "9", fee: "0.000005" };
+  const programmed = reflexRequest(timed, net.agentBeacon, "88").draft;
+  const sender = reflexHome(programmed.terms_hex, programmed.mind_hex, 88n, net.agentShape);
+  const publicBytes = exposed(programmed);
+  const tail = Buffer.alloc(14 * 8); // two memory words
+  tail.writeBigUInt64LE(2n);
+  publicBytes.agent_hex = programmed.mind_hex + tail.toString("hex");
+  state.agents.push({ ...empty, ...publicBytes, address: sender, least_fee: "5000", memory: ["0", "0"],
+    mind: { is: "reflex", digest: "5a".repeat(50), rules: [
+      { tag: "1", odds: 256, times: "1", does: ["wake"] },
+      { tag: null, odds: 256, times: "10", does: ["write", "wake"] },
+    ] } });
+  state.venueProofs.push({ venue: "agent", address: sender, l1Proved: true, proofMode: "l1_proof" });
+  state.batches = "4"; status.certified_seq = 3;
+  await page.goto(origin + "/#/apps/agent/" + base58(sender));
+  await page.getByText("Deliver automatically from a terminal").click();
+  const command = page.locator("[data-delivery-command]");
+  assert.equal(await command.innerText(), '"${SOLANA_SQUARED_BIN:-solana-squared}" agent deliver --network "${SSQ_NETWORK:?Set SSQ_NETWORK to this network.toml}" --agent ' + sender + " --rounds 30");
+  await page.getByLabel(/Delivery scans/).fill("3601");
+  await page.getByText(/Choose 1 to 3,600/).waitFor();
+  assert.equal(await command.count(), 0);
+  await page.getByLabel(/Delivery scans/).fill("1");
+  assert.match(await command.innerText(), /--rounds 1$/);
+  await fit();
+  await page.getByRole("link", { name: "Follow a relay and a split" }).click();
+  await page.getByRole("heading", { name: "Send one letter and pay two wallets", exact: true }).waitFor();
+  await page.locator("article").getByRole("heading", { name: "Deliver letters from a terminal" }).waitFor();
+  assert.equal(calls.length, 1, "drafting and copying public commands did not submit anything");
   assert.deepEqual(errors, []);
-  console.log("PASS mobile + desktop rules, exact request, policy handoff, independent copy and scheduled relay");
+  console.log("PASS mobile + desktop rules, exact request, policy handoff, independent copy, scheduled relay and operator handoff");
 } catch (e) {
   console.error(errors, reads, (await page.locator("body").innerText()).slice(-1500));
   if (await page.getByText("Offline", { exact: true }).count()) {

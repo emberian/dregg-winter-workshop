@@ -4,12 +4,12 @@ import { For, type JSX, Show, createMemo, createSignal } from "solid-js";
 import { type Agent, type AgentAct, type AgentBeacon, type AgentLetter, U64 } from "../../wallet-ext/src/node";
 import { agentProof, describeAgentBeacon } from "../lib/agent_proof";
 import { TEXT, type Deposit, agentReady, collectPublic, collectionIssue, confirmDeposit, grantResults, letterOf, letterTag, readLetter, reviewDeposit } from "../lib/agent_actions";
-import { copyRules, relayTags } from "../lib/reflex_copy";
+import { copyRules, deliveryCommand, relayTags } from "../lib/reflex_copy";
 import { describeWords, dueWords, reflexView } from "../lib/agent_reflex_view";
 import type { Chain } from "../chain";
 import { base58, count, decimal, money, short, size, sol, some, units } from "../format";
 import type { Session } from "../session";
-import { AgentIntentHook, Bar, Copy, Facts, Field, Go, Outcome, Panel, TheoremChip, doing } from "../ui";
+import { AgentIntentHook, Bar, Copy, CopyButton, Facts, Field, Go, Outcome, Panel, TheoremChip, doing } from "../ui";
 import { Locked } from "./passkey";
 export { answers, letterOf, readLetter } from "../lib/agent_actions";
 
@@ -253,6 +253,8 @@ function Rules(p: { a: Agent; beacon: AgentBeacon | undefined; chosen: bigint | 
     return reflexView(p.a)?.rules ?? (m.is === "reflex" ? m.rules.map(r => ({ ...r, odds: BigInt(r.odds) })) : []);
   });
   const source = () => base58(p.a.address);
+  const [rounds, setRounds] = createSignal("30");
+  const command = createMemo(() => p.beacon && deliveryCommand(p.a, rounds()));
   const editable = createMemo(() => {
     if (!p.beacon) return;
     try { return relayTags(p.a, copyRules(p.a, p.beacon)); }
@@ -275,6 +277,21 @@ function Rules(p: { a: Agent; beacon: AgentBeacon | undefined; chosen: bigint | 
     <Show when={editable()}>
       <a href={"#/apps/agent/new/copy/" + source()}>Edit a copy of these rules</a>
       <p class="fine">Start a separate agent with the same limits and recipients. Its treasury starts empty.</p>
+    </Show>
+    <Show when={!!p.beacon && !!deliveryCommand(p.a, "1")}>
+      <details>
+        <summary>Deliver automatically from a terminal</summary>
+        <div class="form">
+          <p class="fine">This command checks only this agent. Each scan can deliver one outgoing letter without a key. Scans are two seconds apart and empty scans count. A keeper still needs to run each episode.</p>
+          <Field name="Delivery scans" numeric value={rounds()} set={setRounds} />
+          <Show when={command()} fallback={<p role="alert">Choose 1 to 3,600 whole scans.</p>}>{cmd => <>
+            <code class="code" data-delivery-command>{cmd()}</code>
+            <div class="actions"><CopyButton text={cmd()} name="Copy delivery command" /></div>
+          </>}</Show>
+          <p class="fine">Set SSQ_NETWORK to the path of your own network.toml. Use SOLANA_SQUARED_BIN for a local build. If an answer is lost, check both agents before restarting.</p>
+          <a href="#/docs/relay-split">Follow a relay and a split</a>
+        </div>
+      </details>
     </Show>
   </Panel>;
 }
