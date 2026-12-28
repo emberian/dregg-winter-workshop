@@ -8,7 +8,9 @@
 //! the owner tables, checks the SLBCs, and packs one Mosaic table. For a book
 //! whose regions only compute and read the registered tables,
 //! [`prove_skew_mosaic_book`] turns the checked witness into a proof and
-//! [`verify_skew_mosaic_book`] is its receiver.
+//! [`verify_skew_mosaic_book`] is its receiver. For public runs of direct
+//! word-AND books, [`prove_hotwire_book`] and [`verify_hotwire_book`] share
+//! one chronological state table and take exact public region counts.
 //!
 //! Integers, indices and vector lengths use the slab wire's LE u64, tags use one word as well.
 //! Memory keys are aligned byte addresses. An absent cell reads as zero.
@@ -25,7 +27,7 @@ use dsig_binfield::wire::{Reader, Writer};
 use std::collections::BTreeMap;
 
 mod hotwire;
-pub use hotwire::{HotwireBook, HotwireClaims, HotwirePlan, HotwireProof};
+pub use hotwire::{HotwireBook, HotwireClaims, HotwirePlan, HotwireProof, prove_hotwire_book, verify_hotwire_book};
 
 pub const KEY_MAGIC: &[u8; 8] = b"SKWMOSK1";
 pub const WITNESS_MAGIC: &[u8; 8] = b"SKWMOSW1";

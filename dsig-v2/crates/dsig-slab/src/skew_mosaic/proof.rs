@@ -119,37 +119,45 @@ fn fixed(
     table
 }
 
+// Shared receiver policy. A proof format can further restrict the supported
+// circuits and ports, but neither accepts effects it cannot check.
+pub(super) fn checked_steps(book: &SkewMosaicBook, s: &Statement) -> Result<u64> {
+    book.validate()?;
+    let arity = book.continuation_arity;
+    if s.entry.len() != arity || s.exit.len() != arity {
+        return Err(Error::Link);
+    }
+    for r in &book.regions {
+        if r.ports.iter().any(|p| !matches!(p, Port::Read { .. })) {
+            return Err(Error::Port);
+        }
+        if r.circuit.word_and_mul_rows().is_none() || r.circuit.word_system().num_rows() == 0 {
+            return Err(Error::Shape);
+        }
+    }
+    if s.initial
+        .keys()
+        .chain(s.final_memory.keys())
+        .any(|&k| k & 7 != 0 || cell(&s.initial, k) != cell(&s.final_memory, k))
+    {
+        return Err(Error::Memory);
+    }
+    if !s.tape.is_empty() {
+        return Err(Error::Tape);
+    }
+    let first = s.entry[book.clock];
+    s.exit[book.clock]
+        .checked_sub(first)
+        .filter(|&n| n > 0)
+        .ok_or(Error::Clock)
+}
+
 impl<'a> Plan<'a> {
     fn new(book: &'a SkewMosaicBook, s: &Statement, shape: &SkewShape, mode: SkewMode) -> Result<Self> {
-        book.validate()?;
+        let steps = checked_steps(book, s)?;
+        let first = s.entry[book.clock];
         let arity = book.continuation_arity;
         let hiding = matches!(mode, SkewMode::Hiding(_));
-        if s.entry.len() != arity || s.exit.len() != arity {
-            return Err(Error::Link);
-        }
-        for r in &book.regions {
-            if r.ports.iter().any(|p| !matches!(p, Port::Read { .. })) {
-                return Err(Error::Port);
-            }
-            if r.circuit.word_and_mul_rows().is_none() || r.circuit.word_system().num_rows() == 0 {
-                return Err(Error::Shape);
-            }
-        }
-        if s.initial
-            .keys()
-            .chain(s.final_memory.keys())
-            .any(|&k| k & 7 != 0 || cell(&s.initial, k) != cell(&s.final_memory, k))
-        {
-            return Err(Error::Memory);
-        }
-        if !s.tape.is_empty() {
-            return Err(Error::Tape);
-        }
-        let first = s.entry[book.clock];
-        let steps = s.exit[book.clock]
-            .checked_sub(first)
-            .filter(|&n| n > 0)
-            .ok_or(Error::Clock)?;
         if shape.lanes.len() != book.regions.len()
             || shape
                 .lanes
@@ -508,6 +516,11 @@ impl<'a> Plan<'a> {
 }
 
 impl SkewMosaicBook {
+    /// The ordinary whole-book receiver's physical layout for these public inputs.
+    pub fn proof_layout(&self, statement: &Statement, shape: &SkewShape, mode: SkewMode) -> Result<Layout> {
+        Ok(Plan::new(self, statement, shape, mode)?.book.layout)
+    }
+
     /// The least capacities that hold the run of `witness`. They disclose how
     /// often each region ran: for a transparent proof, not a hiding policy.
     pub fn exact_shape(&self, statement: &Statement, witness: &[u8]) -> Result<SkewShape> {

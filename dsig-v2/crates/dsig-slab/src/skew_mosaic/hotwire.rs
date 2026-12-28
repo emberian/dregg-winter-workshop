@@ -14,6 +14,9 @@ use crate::virtual_mosaic::OwnerClaim;
 use crate::{Axis, Bits};
 use dsig_binfield::{BinExt, BinTranscript, poly::mle_eval_bits};
 
+mod full;
+pub use full::{prove_hotwire_book, verify_hotwire_book};
+
 const POINTERS: SegId = SegId(0);
 const STATES: SegId = SegId(1);
 const BLOCKS: SegId = SegId(2);
@@ -535,23 +538,36 @@ impl HotwireBook {
         offsets: &[BlockRead],
         t: &mut BinTranscript,
     ) -> Result<(HotwireProof, HotwireClaims)> {
-        let plan = &self.plan;
+        self.plan.prove_links_on(&self.words, &self.logical, regional, offsets, t)
+    }
+}
+
+impl HotwirePlan {
+    // The whole proof borrows the same words back from the slab after commitment.
+    fn prove_links_on(
+        &self,
+        words: &[u64],
+        logical: &[Vec<u64>],
+        regional: &[(usize, Claim)],
+        offsets: &[BlockRead],
+        t: &mut BinTranscript,
+    ) -> Result<(HotwireProof, HotwireClaims)> {
         let mut values = Vec::new();
         for (i, (z, _)) in regional {
-            let l = &plan.regions.get(*i).ok_or(Error::Shape)?.split;
+            let l = &self.regions.get(*i).ok_or(Error::Shape)?.split;
             values.push(
-                l.values(self.logical.get(*i).ok_or(Error::Shape)?, z)
+                l.values(logical.get(*i).ok_or(Error::Shape)?, z)
                     .map_err(|_| Error::Shape)?,
             );
         }
         let mut bindings = Vec::new();
-        let mut req = plan.reduce(
+        let mut req = self.reduce(
             regional,
             &values,
             offsets,
             |wire, z| {
-                let l = &plan.regions[wire.region].split;
-                let words = self.logical.get(wire.region).ok_or(Error::Shape)?;
+                let l = &self.regions[wire.region].split;
+                let words = logical.get(wire.region).ok_or(Error::Shape)?;
                 if words.len() != l.logical().words() {
                     return Err(Error::Shape);
                 }
@@ -567,15 +583,15 @@ impl HotwireBook {
             t,
         )?;
         let table = Bits {
-            layout: &plan.layout,
-            words: &self.words,
+            layout: &self.layout,
+            words,
         };
-        let (cycles, claims) = plan
+        let (cycles, claims) = self
             .link
             .prove_with_flags(&table, &req.cycles, &req.continues, t)
             .map_err(|_| Error::Link)?;
         req.claims.table.extend(claims);
-        let blocks = if let Some(link) = &plan.blocks {
+        let blocks = if let Some(link) = &self.blocks {
             let (proof, claims) = link.prove(&table, &req.blocks, t).map_err(|_| Error::Memory)?;
             req.claims.table.extend(claims);
             Some(proof)
