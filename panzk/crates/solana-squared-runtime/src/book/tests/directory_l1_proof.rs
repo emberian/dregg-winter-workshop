@@ -101,6 +101,40 @@ fn fresh_directory_setup_fits_and_replays() {
     }
 }
 
+/// A setup can fit and replay yet stall at batch zero if verification runs
+/// the whole publication. Prove the tape and bind the setup beside it.
+#[test]
+fn directory_setup_verified_with_its_published_trailer() {
+    use panzk_zkvm::solana_squared::step::{claims::ClaimBundle, settle::Settled};
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = KeygenOptions {
+        max_seqs: 8, max_rounds: 1, ticket_bits: 0, slot_len: 1,
+        pool: false, tickets: 8, seats: 20, producers: vec![30, 25, 20, 15, 10],
+        execution: L1ExecutionKind::in_room(crate::cli::ROOM),
+        ..KeygenOptions::new(dir.path().join("net"))
+    };
+    let made = generate_cluster_configs(&opts).unwrap();
+    let mut t = Two::proof(&made.manifest, dir.path());
+    let (_, action) = configure(&t, &made.keys_dir);
+    let pre = t.state.ledger.commitment();
+    let a = t.batch(&[], vec![action], &[]);
+    assert!(a.results[0].is_ok(), "{:?}", a.results);
+    assert!(a.after.names.v2.setup.is_some());
+
+    let proved = a.tape.published().len();
+    assert!(a.data.len() > proved);
+    let batch = crate::core::prove_batch(&a.tape, t.member.profile(), false).unwrap();
+    let claims = ClaimBundle { proofs: a.proofs, pq: None };
+    let mut s = Settled::new(&a.place, a.inbox, &pre, batch, claims, a.deposits, a.exits, a.data).unwrap();
+    assert!(s.header == a.header);
+    t.member.prepare(s.batch.claims.iter().zip(&s.claims.proofs)).unwrap();
+    let verify = |s: &Settled| s.verify_with_trailer(&t.member.world, &t.member.of, &a.place, a.inbox, &pre, proved);
+    verify(&s).unwrap();
+    s.data[proved] ^= 1;
+    assert_eq!(verify(&s).unwrap_err(), "the header commits to other data");
+}
+
 /// Sign a direct L2 atomic 2-leg `LeasePayment` matching `wallet-wasm`'s `What::DirectoryLease`
 /// and `DirectoryEditChild::leasePaidTx` bit-for-bit.
 fn sign_lease_payment(

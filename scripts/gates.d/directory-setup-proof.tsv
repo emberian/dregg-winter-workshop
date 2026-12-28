@@ -1,0 +1,1 @@
+directory-setup-proof	solana-squared-runtime	lib	-	book::tests::directory_l1_proof::directory_setup_verified_with_its_published_trailer	light	-	--exact --nocapture
