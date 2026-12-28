@@ -50,6 +50,56 @@ include!("server.rs");
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The node can send exactly the same 429 that a local limit would.
+    /// Only the request that never left the front may get the retry marker.
+    #[tokio::test]
+    async fn only_a_renewal_refused_before_forwarding_can_be_sent_again() {
+        use http_body_util::BodyExt as _;
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}", upstream.local_addr().unwrap());
+        let forwarded = Arc::new(Mutex::new(Vec::new()));
+        let seen = forwarded.clone();
+        tokio::spawn(listen(upstream, 8, move |_, req| {
+            let seen = seen.clone();
+            async move {
+                assert_eq!(req.uri().path(), "/renew");
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                seen.lock().unwrap().push(body);
+                post_busy("/renew", "the network is busy: try again in a minute")
+            }
+        }));
+        let (_tx, stop) = watch::channel(false);
+        let mut cfg: Also = serde_json::from_value(serde_json::json!({"at":"", "node":node})).unwrap();
+        // One action per minute. The first request reaches the node.
+        cfg.limits.all_actions = 1;
+        let http = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let front = Arc::new(Front::new(&cfg, &[], http.clone(), stop));
+        let site = Arc::new(Site { apps: vec![], networks: [(String::new(), front)].into(), origin: None });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/node/renew", listener.local_addr().unwrap());
+        tokio::spawn(listen(listener, 8, move |from, req| site.clone().serve(from, req)));
+
+        let first = Bytes::from_static(br#"{ "spend":"01" }"#);
+        let second = Bytes::from_static(br#"{ "spend":"02" }"#);
+        let post = |body: Bytes| http.post(&url).header(header::CONTENT_TYPE, "application/json").body(body).send();
+        let r = post(first.clone()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let v: serde_json::Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+        assert!(v["error"].as_str().unwrap().starts_with(crate::core::MAY_HAVE_RUN));
+        assert!(v.get("renewal").is_none());
+        assert_eq!(*forwarded.lock().unwrap(), vec![first.clone()]);
+
+        let r = post(second).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()["retry-after"], "10");
+        let v: serde_json::Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({
+            "error":"the network is busy: try again in a minute",
+            "renewal":"notForwarded", "retryAfter":10
+        }));
+        assert_eq!(*forwarded.lock().unwrap(), vec![first]);
+    }
+
     #[tokio::test]
     async fn swap_front_preserves_body_pending_and_private_status() {
         use http_body_util::BodyExt as _;
