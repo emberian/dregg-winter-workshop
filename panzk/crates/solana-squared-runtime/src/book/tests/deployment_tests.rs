@@ -441,3 +441,110 @@ fn a_call_is_the_same_bytes_here_and_in_the_page() {
     m[at..at + 24].copy_from_slice(&bytes(&v["chain"])[..24]);
     assert_eq!(hex::encode(m), v["message"].as_str().unwrap());
 }
+
+#[path = "../../../../panzk-zkvm/tests/sbpf_evidence_book/maker.rs"]
+mod maker;
+
+/// The queue assigns a new account and a different payer asks the program to grow it.
+/// Both posted messages must be provable from their own batch's initial state.
+#[test]
+fn paid_inbox_uses_the_deployment_before_the_batch() {
+    use crate::config::ProgramEntry;
+    use crate::core::executions::checked_at;
+    use crate::l1::clean::{Kind, Record};
+    use panzk_zkvm::solana_slot::partial_zk::SPL_TOKEN_PROGRAM_ID as TOKEN;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut m = generate_cluster_configs(&KeygenOptions {
+        custody: true, pool: false, relays: Some(0), tickets: 0, ticket_bits: 0, max_seqs: 8, max_rounds: 4,
+        execution: crate::config::KeygenRoom::Pinned(L1ExecutionKind::custody_span_of(&hex::encode([1; 32])).unwrap()),
+        programs: vec![ProgramEntry { address_hex: hex::encode(TOKEN), elf_hex: hex::encode(token()) }],
+        ..KeygenOptions::new(dir.path().join("net"))
+    }).unwrap().manifest;
+    let mut t = Two::proof(&m, dir.path());
+    let genesis = m.programs_chain().unwrap();
+    let (elf, p) = (maker::elf(), Payer::new(0x28));
+    let key = quote(&elf, 0, None).unwrap().1.account;
+    let program = address_of(&key);
+    assert_ne!(program, TOKEN);
+    assert!(t.state.ledger.get(&key).is_none());
+    let [new, payer] = [0x62, 0x61].map(|b| SigningKey::from_bytes(&[b; 32]));
+    let [n, h] = [&new, &payer].map(|k| k.verifying_key().to_bytes());
+    let posted = |seq, recipient, amount, ix| Record {
+        seq, posted_slot: 1, mint: [0; 32], amount, refund: recipient, recipient, kind: Kind::Public, decimals: 0, chain: [0; 32],
+        payload: message(&genesis, seq, &recipient, &[ix]),
+    }.wire_in(true).to_entry().unwrap();
+    let assign = posted(1, n, 5_005_000, Instruction {
+        program: SYSTEM_PROGRAM_ID, accounts: vec![(n, true, true)], data: [&1u32.to_le_bytes()[..], &program].concat(),
+    });
+    let call = posted(2, h, 5_000_000, Instruction {
+        program, accounts: vec![(n, false, true), (h, true, false)], data: vec![9],
+    });
+    let ask = |env: &Env, s: &DeskState, e: &Entry| checked_at(env, s, &e.brings, e.of.amount);
+    let refuses = |env: &mut Env, s: &DeskState, e: &Entry| {
+        assert!(ask(env, s, e).is_err());
+        assert!(Draft::new(env, s, std::slice::from_ref(e)).is_err());
+    };
+
+    assert_eq!(why_not(&t.batch(&[(address_of(&p.at), SOL)], vec![p.opens()], &[])), [""]);
+    let before = t.state.clone();
+    refuses(&mut t.member, &before, &assign);
+    let deploy = p.deploys(&t, &elf, 0, deployed::price(elf.len()), None);
+    // Even after the deploy action succeeds on the draft's tape, its program cannot take this entry.
+    let mut draft = Draft::new(&mut t.member, &before, &[]).unwrap();
+    draft.offer(&mut t.member, deploy.clone().into()).unwrap();
+    assert!(draft.w.batch.ledger().get(&key).is_some());
+    assert!(draft.w.take_in(&mut t.member, before.ledger.inbox, &assign).is_err());
+    assert_eq!(draft.w.batch.ledger().inbox, before.ledger.inbox);
+    let installed = t.batch(&[], vec![deploy], &[]);
+    assert_eq!(programs_of(&installed.data).unwrap(), [(program, elf)]);
+    // The last draft predates the program. Sender preflight must use the *current* state.
+    let start = t.state.clone();
+    assert_eq!(ask(&t.member, &start, &assign).unwrap()["fee"], 5000);
+    let mut wrong = start.clone();
+    wrong.programs = Default::default();
+    refuses(&mut t.member, &wrong, &assign);
+    wrong.programs = start.programs.clone();
+    wrong.ledger = before.ledger.clone();
+    refuses(&mut t.member, &wrong, &assign);
+    wrong.ledger = Ledger::genesis(vec![(key, panzk_zkvm::solana_squared::step::account(&deployed::vk(), &[7; 4]))], &[deployed::vk()]).unwrap();
+    refuses(&mut t.member, &wrong, &assign);
+    let direct = signed(assign.brings.clone(), &new);
+    assert!(!t.member.takes_calls());
+    assert!(Draft::new(&mut t.member, &start, &[]).unwrap().offer(&mut t.member, direct.into()).unwrap_err().contains(POST_IT));
+    let given = t.take(vec![assign.clone()], vec![], &[]);
+    assert_eq!(given.tape.pre, start.ledger.root());
+    assert_eq!(t.state.svm[&n], Held { owner: program, data: vec![], mark: Held::BORN });
+    let first = t.state.clone();
+    let preview = ask(&t.member, &first, &call).unwrap();
+    assert_eq!(preview["fee"], 5000);
+    let mut expected = vec![0u8; 16];
+    expected[0] = 9;
+    assert_eq!(preview["accounts"][1]["data_hex"], hex::encode(&expected));
+    let mut poor = call.clone();
+    poor.of.amount = 1;
+    refuses(&mut t.member, &first, &poor);
+    let mut altered = call.clone();
+    altered.brings[0] ^= 1;
+    assert!(Draft::new(&mut t.member, &first, &[altered]).is_err());
+    let made = t.take(vec![call.clone()], vec![], &[]);
+    assert_eq!(made.tape.pre, first.ledger.root());
+    assert_eq!(t.state.svm[&n], Held { owner: program, data: expected, mark: Held::BORN });
+    assert_eq!(net(&t.state.ledger.get(&key_of(&h)).unwrap().holds(), NATIVE), 4_995_000);
+    assert_eq!(net(&t.state.ledger.get(&key_of(&n)).unwrap().holds(), NATIVE), 5_000_000);
+    assert!(ask(&t.member, &t.state, &call).is_err());
+    assert_eq!(t.member.solana.as_ref().unwrap().digest(), genesis.digest());
+    assert!(!t.member.solana.as_ref().unwrap().is_deployed_here(&program));
+    // A later check of this batch sees the programs of that batch, then restores the previous view.
+    t.member.runs(&before.programs);
+    for (a, pre) in [(&given, &start), (&made, &first)] {
+        let public = a.settlement_public().unwrap();
+        a.provable(&mut t.member, &public).unwrap();
+        assert!(!t.member.posted_chain().unwrap().is_deployed_here(&program));
+        a.replays(&mut t.sequencer, pre, &public, &[], NonZeroU64::new(1).unwrap()).unwrap();
+    }
+    m.custody.as_mut().unwrap().allow_forced_public_tx = false;
+    let mut disabled = Env::new(&m, None, dir.path()).unwrap();
+    refuses(&mut disabled, &start, &assign);
+    refuses(&mut disabled, &first, &call);
+}

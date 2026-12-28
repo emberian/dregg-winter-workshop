@@ -104,14 +104,37 @@ pub(super) fn is_not_given(vk: &Root) -> Result<(), String> {
     if *vk == deployed::vk() { Err("that is the key of a deployed program: send the program's file".into()) } else { Ok(()) }
 }
 
+fn with_programs(genesis: &Chain, all: &Deployments) -> Chain {
+    genesis.with_deployed(all.iter().map(|(k, p)| (*k, p.checked.program.clone())))
+}
+
 impl Env {
+    /// Posted claims are replayed by the ledger through World::chains. Use that same selection for execution and its evidence.
+    pub(super) fn posted_chain(&self) -> Option<&Chain> {
+        self.world.chains.get(self.of.solana.as_ref()?)
+    }
+
+    /// A wallet asks against the current state, even if our last draft began before its deployment.
+    pub(crate) fn posted_at(&self, all: &Deployments) -> Option<std::borrow::Cow<'_, Chain>> {
+        use std::borrow::Cow;
+        if !self.posted_deployments || Arc::ptr_eq(&self.deployed, all) {
+            return self.posted_chain().map(Cow::Borrowed);
+        }
+        Some(Cow::Owned(with_programs(self.solana.as_ref()?, all)))
+    }
+
     /// Run the programs that a state has, in the batch that begins with it.
     pub(super) fn runs(&mut self, all: &Deployments) {
         if Arc::ptr_eq(&self.deployed, all) {
             return;
         }
         if let Some(c) = &self.solana {
-            let c = c.with_deployed(all.iter().map(|(k, p)| (*k, p.checked.program.clone())));
+            let c = with_programs(c, all);
+            // This vault closes Posted claims inside the proof. Keep the genesis configuration for
+            // the stateless job and for networks where L1 must reproduce a call or its refusal.
+            if self.posted_deployments {
+                self.world.chains.insert(c.digest(), c.clone());
+            }
             self.world.deployed.insert(c.digest(), c.clone());
             self.solana_now = Some(c);
         }

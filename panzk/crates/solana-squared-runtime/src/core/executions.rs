@@ -45,10 +45,15 @@ pub(crate) fn provable(chain: &Chain, first: &Ledger, p: &SolanaProof, slot: u64
 /// What the message would do with `lamports` that come with it, if it were the next entry of the queue. Whoever is about to send one asks this first: one that has
 /// no proof is not taken in, and those behind it wait.
 pub(super) fn checked(c: &Common, message: &[u8], lamports: u64) -> Result<Value, String> {
-    if !c.env.proves_claims() {
+    checked_at(&c.env, c.state(), message, lamports)
+}
+
+pub(crate) fn checked_at(env: &crate::book::Env, s: &crate::book::DeskState, message: &[u8], lamports: u64) -> Result<Value, String> {
+    if !env.proves_claims() {
         return Err("this network runs no Solana programs".into());
     }
-    let (chain, s) = (c.env.solana.as_ref().ok_or("no Solana configuration")?, c.state());
+    let selected = env.posted_at(&s.programs).ok_or("no Solana configuration")?;
+    let chain = selected.as_ref();
     let Some([payer]) = message_signers(message) else { return Err("a message is of one signer, who pays for it".into()) };
     let (mut before, mut aside) = (Vec::new(), Aside::default());
     for k in ledger_accounts(chain, message, &[])? {
@@ -58,7 +63,7 @@ pub(super) fn checked(c: &Common, message: &[u8], lamports: u64) -> Result<Value
             a.lamports = a.lamports.checked_add(lamports).ok_or("an amount")?;
         }
         before.extend(a);
-        aside.marks.extend(s.svm.get(&k).map(|h| (k, h.mark)));
+        aside.marks.extend(s.svm.get(&k).and_then(|h| Some((k, h.came()?))));
     }
     let run = PostedRun::reexecute(chain, message, &before, &aside)?;
     if s.ledger.is_done(&run.transaction().digest()) {

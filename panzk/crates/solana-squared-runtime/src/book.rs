@@ -12,9 +12,8 @@
 //! is paid.
 //!
 //! A network whose manifest names Solana programs runs them, and one that has the configuration for it runs those that anybody deploys while it runs ([`deployments`]). Their accounts come down from L1 with their bytes, which the state keeps beside
-//! the ledger's digests of them ([`Held`]), and a message changes them as it would there. Nobody proves the run: whoever makes the batch again has
-//! the message and the accounts, and runs it. An entry of the queue that cannot be taken in goes back to who sent it, and that it cannot is a claim
-//! like the others ([`stuck`](panzk_zkvm::solana_squared::step::stuck)): who makes a batch does not choose which those are.
+//! the ledger's digests of them ([`Held`]). Members replay the message. On a message-enabled custody span the last proof must cover the run.
+//! Where L1 itself checks the claims, an entry that cannot be taken in goes back with a proof of why ([`stuck`](panzk_zkvm::solana_squared::step::stuck)).
 
 use solana_squared_book::book::flow_orders;
 pub use solana_squared_book::book::NoteLog;
@@ -218,8 +217,7 @@ pub struct Env {
     pub world: World,
     /// The Solana programs that run here, if any do.
     pub solana: Option<Chain>,
-    /// The same with the programs that were deployed here before the batch that is being made, and those ([`Self::runs`]). What L1's queue orders runs by [`Self::solana`] alone: L1 can show of a message for
-    /// a program that it has no copy of that it does not run, and of no other.
+    /// The same with the programs deployed before this batch ([`Self::runs`]). A legacy L1 replay or refund knows only [`Self::solana`].
     pub(crate) solana_now: Option<Chain>,
     pub(crate) deployed: Deployments,
     pub pool: Option<PoolEnv>,
@@ -238,6 +236,8 @@ pub struct Env {
     pub(crate) custody_room: bool,
     /// Whether the last proof takes in the runs of Solana programs ([`crate::core::executions`]).
     proves_runs: bool,
+    /// Only a local vault already taking posted messages can prove them against ledger deployments.
+    posted_deployments: bool,
     /// Whether L1 takes a batch that draws the ledger's fees ([`Self::draws`]): a proof's room has to have a draw slot (including custody vaults via `custody_room::ROOM`), and L1's own run knows no such item.
     drawable: bool,
     /// What a ledger inside this one, or inside one of those, is of; `None` where the vault takes no roots.
@@ -435,6 +435,8 @@ impl Env {
 
     pub fn new(m: &NetworkManifest, floors: Option<&Path>, dir: &Path) -> Result<Self, String> {
         let of = m.step_chain()?;
+        let proves_runs = m.execution.custody_span() && !m.programs.is_empty() && m.proof_programs().is_some_and(|p| p.allow_forced_public_tx);
+        let posted_deployments = proves_runs && crate::l1::is_local(&m.l1_rpc_url);
         let mut world = World::default();
         world.add_step(of);
         world.wallet_authority = Some(custody::verify);
@@ -537,7 +539,8 @@ impl Env {
             claimless: true,
             proved: true,
             custody_room: m.execution.custody_room(),
-            proves_runs: m.execution.custody_span() && !m.programs.is_empty(),
+            proves_runs,
+            posted_deployments,
             most_claims: crate::l1_shown::MOST_OF_CLAIMS,
             slot_ms: m.slot_len.saturating_mul(400),
             // Custody vaults always register `custody_room::ROOM` as their primary circuit (`core::custody::choose`, pinned by `last_proof.name` at genesis) and draw through its `draws: 1` slot; step-room vaults draw through `ROOMS`.
@@ -571,8 +574,7 @@ impl Env {
             room: match &m.execution {
                 // A posted call is proved by prove_child. Only the recursive open room
                 // includes its credit and account writes. Keep the standalone key unchanged.
-                _ if m.execution.custody_span() && !m.programs.is_empty() && crate::l1::is_local(&m.l1_rpc_url)
-                    && m.proof_programs().is_some_and(|p| p.allow_forced_public_tx) => {
+                _ if posted_deployments => {
                     let room = panzk_zkvm::solana_squared::step::fold::room(crate::core::SPAN_ROOM).ok_or("missing recursive room")?;
                     Some(room.counts().map_err(why)?)
                 }
@@ -3474,8 +3476,8 @@ impl Work {
     fn message_with(
         &mut self, env: &Env, message: &[u8], signatures: Vec<[u8; 64]>, paid: Option<([u8; 32], u64)>, below: Option<(StepLeg, Proof, BTreeMap<[u8; 32], Brought>)>, enter: impl FnOnce(&mut Batch, &Transaction) -> Result<(), StepError>,
     ) -> Result<(), String> {
-        // What the queue orders, whose payer is given its lamports with it, may be asked of L1.
-        let chain = if paid.is_some() { &env.solana } else { &env.solana_now }.as_ref().or(env.solana.as_ref()).ok_or("this network runs no Solana programs")?;
+        let chain = if paid.is_some() { env.posted_chain() } else { env.solana_now.as_ref().or(env.solana.as_ref()) }
+            .ok_or("this network runs no Solana programs")?;
         let (mut before, mut aside, mut legs) = (Vec::new(), Aside::default(), vec![]);
         if let Some((leg, shown, brought)) = below {
             (legs, aside.brought) = (vec![leg], brought);
@@ -3520,7 +3522,7 @@ impl Work {
         if !env.proves_runs || env.is_told() {
             return Ok(());
         }
-        let (Some(Some(Proof::Solana(p))), Some(chain)) = (self.proofs.last(), env.solana.as_ref()) else { return Err("a run without what shows it".into()) };
+        let (Some(Some(Proof::Solana(p))), Some(chain)) = (self.proofs.last(), env.posted_chain()) else { return Err("a run without what shows it".into()) };
         crate::core::executions::provable(chain, &self.state.ledger, p, self.slot()).map_err(|e| format!("nobody can prove this run: {e}"))
     }
 
@@ -3549,6 +3551,9 @@ impl Work {
         }
         match d.kind {
             CALL => {
+                if env.custody_room && !env.proves_runs {
+                    return Err("this vault takes no posted messages".into());
+                }
                 let salt = if env.proves_runs { dsig_solana_wire::claim_run::dg(&dsig_solana_wire::bridge_vault::inbox_payload_hash_v3(&HostKeccak256, brings)) } else { message_salt(brings) };
                 if salt != d.what {
                     return Err("another message than the entry's".into());
@@ -6845,18 +6850,24 @@ fn all_shown(env: &mut Env, claims: &[Claim], proofs: &[Proof]) -> Result<(), St
 /// batches are made, and by then the issuer may have spoken.
 #[derive(Clone)]
 struct Known {
+    programs: Deployments,
     doors: BTreeMap<Digest, Vec<OpenDoor>>,
     brains: BTreeMap<Digest, Arc<Brain>>,
     seen: panzk_zkvm::solana_squared::market_evidence::Seen,
 }
 
 impl Known {
-    fn of(world: &World) -> Self {
-        Known { doors: world.doors.clone(), brains: world.agents.brains.clone(), seen: world.seen.clone() }
+    fn of(env: &Env) -> Self {
+        let world = &env.world;
+        Known { programs: env.deployed.clone(), doors: world.doors.clone(), brains: world.agents.brains.clone(), seen: world.seen.clone() }
     }
 
-    fn put(self, world: &mut World) -> Self {
+    fn put(self, env: &mut Env) -> Self {
+        let programs = env.deployed.clone();
+        env.runs(&self.programs);
+        let world = &mut env.world;
         Known {
+            programs,
             doors: std::mem::replace(&mut world.doors, self.doors),
             brains: std::mem::replace(&mut world.agents.brains, self.brains),
             seen: std::mem::replace(&mut world.seen, self.seen),
@@ -6964,9 +6975,9 @@ impl Assembled {
     /// Do `f`, which checks what this batch of `public` leaves to be shown, with what the node knew when the batch was made, whatever it made since.
     pub(crate) fn as_made<R>(&self, env: &mut Env, public: &PublicPart, f: impl FnOnce(&mut Env) -> R) -> R {
         let Some(known) = &self.known else { return env.with_tables(public, f) };
-        let now = known.clone().put(&mut env.world);
+        let now = known.clone().put(env);
         let r = env.with_tables(public, f);
-        now.put(&mut env.world);
+        now.put(env);
         r
     }
 
@@ -7086,7 +7097,7 @@ pub(crate) fn assemble_coded(env: &mut Env, pre: &DeskState, public: &PublicPart
     let Run { idle, place, batch, tape, data, proofs, deposits, exits, state, results, ran, meter, flow_paid, flow_owed, flow, epoch_openings } = made;
     let script = Script { public: public_bytes, opened: blind.to_vec(), checks, epoch_openings };
     let after = after(env, pre, public, state, &header, &script, flow.as_ref(), &idle);
-    let known = (!batch.claims().is_empty()).then(|| Known::of(&env.world));
+    let known = (!batch.claims().is_empty()).then(|| Known::of(env));
     Ok((Assembled { known, original_inputs, place, inbox: pre.ledger.inbox, header, batch, tape, data, availability, proofs, deposits, exits, after, script, results, ran, meter, flow_paid, flow_owed }, coded))
 }
 
