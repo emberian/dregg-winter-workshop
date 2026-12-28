@@ -495,9 +495,9 @@ function App() {
         <Match when={place() === "markets" && ["pool", "proved", "notes"].includes(kind()) && chain.link().is === "down"}>
           <h1>Pool offline</h1><p role="status">Connect to a node to see current reserves and prices. <a href="#/network/node">Check connection</a></p>
         </Match>
-        <Match when={place() === "apps" && at() === "named-agent"}>
-          <NamedAgent chain={chain} session={session} />
-        </Match>
+        <Match when={place() === "apps" && kind() === "named-agent" && at()} keyed>{path =>
+          <NamedAgent chain={chain} session={session} base={PLACE} invite={path.slice("named-agent/".length)} />
+        }</Match>
         <Match when={place() === "apps" && (at() === "new" || ["agent", "identity", "contract", "treasury", "across"].includes(kind()) && address() === "new")}>
           <Show when={appEnabled(chain, "agents") && (at() === "new" || kind() === "agent") || appEnabled(chain, "contracts") && kind() !== "agent"}
             fallback={<><h1>App accounts are unavailable on this network</h1><a href="#/apps">View apps</a></>}>

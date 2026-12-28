@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentPath, findAgent, reviewLetter, sendLetter } from "../src/lib/named_agent.ts";
+import { agentPath, findAgent, followInvitation, invitation, readInvitation, reviewLetter, sendLetter } from "../src/lib/named_agent.ts";
 import { fixture, receiptBytes } from "./named-agent-fixture.mjs";
 
 const find = x => findAgent(x.chain, x.session, x.open, "@Org/team");
@@ -92,4 +92,36 @@ test("a top-level agent needs no delegated path and checks the handle lease", as
   assert.deepEqual(x.reads, ["@org/agent"]);
   x.place.expiry = "2";
   await assert.rejects(findAgent(x.chain, x.session, x.open, "@org"), /expired/);
+});
+
+test("an invitation commits to the deployment, path, rights and terms, with no draft or sender", async () => {
+  const x = fixture(), link = invitation(await find(x));
+  assert.equal(readInvitation(link).route, "@org/team/agent");
+  assert.ok(!link.includes(x.me.address) && !link.includes(x.of.root));
+  const use = y => followInvitation(y.chain, y.session, y.open, link);
+  const y = fixture();
+  y.me.address = "ce".repeat(32);
+  Object.assign(y.of.receipt, { batch: "8", bytes: receiptBytes(8) });
+  Object.assign(y.checked, { batch: "8", header: "digest8" });
+  Object.assign(y.opened, { seq: 8, digest: "digest8" });
+  assert.equal((await use(y)).seq, 8);
+  await assert.rejects(followInvitation(x.chain, x.session, x.open, invitation(await find(y))), /behind/);
+  for (const edit of [
+    a => a.mount.sequence = "2", a => a.place.expiry = "42", a => a.agent.least_fee = "1",
+    a => a.agent.mind.digest = a.end.verifier = "cc".repeat(50),
+    a => a.agent.address = a.end.agent = a.state.venueProofs[0].address = "99".repeat(32),
+    a => a.end.operations = a.end.allowed = "1",
+  ]) {
+    const changed = fixture();
+    edit(changed);
+    await assert.rejects(use(changed), /no longer matches/);
+    assert.equal(changed.writes.length, 0);
+  }
+  const other = fixture();
+  other.chain.network().vault = "elsewhere";
+  await assert.rejects(use(other), /different network/);
+  for (const path of [link + "/extra", link + "?tag=2", link.replace("@org", "@Org"), link.replace("/7/", "/07/"),
+    link.replace("@org", "secret:" + "09".repeat(32)), link.replace("team", "%74eam"), link.repeat(12)])
+    assert.equal(readInvitation(path), undefined);
+  assert.deepEqual(other.reads, []);
 });

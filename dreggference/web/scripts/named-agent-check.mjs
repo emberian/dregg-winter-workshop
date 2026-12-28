@@ -35,8 +35,13 @@ test("named agent review and fresh receipt in a browser", async t => {
   await page.evaluate(async () => {
     const { render, NamedAgent } = await import("/src/views/named_agent.tsx");
     const { fixture } = await import("/scripts/named-agent-fixture.mjs");
-    window.app = fixture();
-    render(() => NamedAgent(window.app), document.querySelector("main"));
+    window.mount = invite => {
+      window.unmount?.();
+      window.app = { ...fixture(), invite, base: location.origin + "/play/" };
+      window.unmount = render(() => NamedAgent(window.app), document.querySelector("main"));
+    };
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { window.shared = text; } } });
+    window.mount("");
   });
   const button = name => page.getByRole("button", { name, exact: true });
   const handle = page.getByLabel("Public name"), check = button("Check agent");
@@ -56,6 +61,10 @@ test("named agent review and fresh receipt in a browser", async t => {
   assert.ok(await handle.isDisabled());
   await page.evaluate(() => window.resume());
   await page.getByLabel("Message").fill("Hello");
+  await page.getByText("Invite someone to write", { exact: true }).click();
+  await button("Copy agent invitation").click();
+  const shared = await page.evaluate(() => window.shared);
+  assert.ok(shared.startsWith(origin + "/play/#/apps/named-agent/v1/") && !shared.includes("Hello"));
   await button("Review letter").click();
   await send.waitFor();
   await page.evaluate(() => window.app.mount.expiry = "1200");
@@ -74,5 +83,19 @@ test("named agent review and fresh receipt in a browser", async t => {
     const [r] = await receipts("i");
     return [window.app.writes.length, r.name, r.batch, r.seq, r.bytes[40]];
   }), [1, "@org/team/agent", "7", "9", 7]);
+  const path = new URL(shared).hash.slice("#/apps/named-agent/".length);
+  await page.evaluate(path => window.mount(path), path);
+  await page.getByText(/Invitation to/).waitFor();
+  assert.equal(await page.evaluate(() => window.app.reads.length), 0);
+  await check.click();
+  assert.equal(await page.getByLabel("Message").inputValue(), "");
+  await page.evaluate(() => window.app.agent.least_fee = "7000");
+  await check.click();
+  await page.getByText(/invitation no longer matches/).waitFor();
+  assert.equal(await button("Review letter").count(), 0);
+  assert.equal(await page.evaluate(() => window.app.writes.length), 0);
+  await page.evaluate(() => window.mount("v2/invalid"));
+  await page.getByText("Invalid agent invitation", { exact: true }).waitFor();
+  assert.equal(await check.count(), 0);
   assert.deepEqual(errors, []);
 });

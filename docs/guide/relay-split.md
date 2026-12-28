@@ -61,4 +61,6 @@ On a proof network with the directory enabled, a name owner can open **Apps → 
 3. Open your wallet on the same network. Enter a tag, a request in SOL and any public message. Choose **Review letter**. The request is part of the message. You pay the displayed fee even when no rule pays you.
 4. Confirm to check the path and the account again. A change of owner, record, agent, program or fee stops the send. The signed letter addresses the agent directly, so a later change of name cannot redirect it.
 
+To send someone a link, check the destination and choose **Invite someone to write → Copy agent invitation**. The public link includes the name, a batch number and checksums of the network and destination. It contains no draft letter. Opening it does not look up the name. After the reader chooses **Check agent**, a different network, changed delegation, renewed lease, changed program or changed fee stops the invitation. Anyone can create a link, so confirm the address independently.
+
 The name receipt saved under **Network → Receipts** discloses the lookup to anyone who receives a copy. Check the submission batch and the agent’s inbox or episodes separately for delivery. If the reply is lost, inspect wallet activity before sending again.

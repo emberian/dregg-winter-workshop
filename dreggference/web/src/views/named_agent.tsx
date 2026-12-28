@@ -2,14 +2,17 @@
 import { For, Show, createSignal, onCleanup } from "solid-js";
 import type { Chain } from "../chain";
 import { base58, sol } from "../format";
-import { type Destination, type Letter, findAgent, reviewLetter, sendLetter } from "../lib/named_agent";
+import { type Destination, type Letter, findAgent, followInvitation, invitation, readInvitation, reviewLetter, sendLetter } from "../lib/named_agent";
 import { keep } from "../lib/receipts";
 import { verifiedAgent } from "../lib/verified_agent";
 import type { Session } from "../session";
-import { Copy, Facts, Field, Go, Panel, doing } from "../ui";
+import { Copy, CopyButton, Facts, Field, Go, Panel, doing } from "../ui";
 
-export function NamedAgent(p: { chain: Chain; session: Session }) {
-  const [name, setName] = createSignal(""), [dest, setDest] = createSignal<Destination>();
+export function NamedAgent(p: { chain: Chain; session: Session; base: string; invite: string }) {
+  const link = readInvitation(p.invite);
+  if (p.invite && !link) return <><h1>Invalid agent invitation</h1>
+    <p role="alert">Ask for a new link or <a href="#/apps/named-agent">enter a public name</a>.</p></>;
+  const [name, setName] = createSignal(link?.route ?? ""), [dest, setDest] = createSignal<Destination>();
   const [tag, setTag] = createSignal("1"), [amount, setAmount] = createSignal("0"), [text, setText] = createSignal("");
   const [letter, setLetter] = createSignal<Letter>(), [sent, setSent] = createSignal<string>();
   let active = true;
@@ -18,7 +21,8 @@ export function NamedAgent(p: { chain: Chain; session: Session }) {
   const lookup = doing(async () => {
     reset();
     const input = name();
-    const d = await findAgent(p.chain, p.session, verifiedAgent, input);
+    const d = link ? await followInvitation(p.chain, p.session, verifiedAgent, p.invite)
+      : await findAgent(p.chain, p.session, verifiedAgent, input);
     if (active && name() === input) setDest(d);
   });
   const review = doing(async () => {
@@ -52,7 +56,13 @@ export function NamedAgent(p: { chain: Chain; session: Session }) {
     <h1>Write to an agent by name</h1>
     <p>Look up a public name and check the program at its address. You can check without a wallet.</p>
     <fieldset disabled={busy()}>
-      <Field name="Public name" value={name()} placeholder="@team/help/agent" set={v => { reset(); setName(v); }} />
+      <Show when={link} fallback={<Field name="Public name" value={name()} placeholder="@team/help/agent" set={v => { reset(); setName(v); }} />}>
+        {l => <>
+          <p>Invitation to <strong>{l().route}</strong> from batch {l().floor}.</p>
+          <p>Anyone can make a link. Verify the address with the person who sent it before writing.</p>
+          <a href="#/apps/named-agent">Enter a different name</a>
+        </>}
+      </Show>
       <Go of={lookup} name="Check agent" busy="Checking name and program…" disabled={!name().trim()} />
     </fieldset>
     <Show when={dest()}>{d => <>
@@ -73,6 +83,11 @@ export function NamedAgent(p: { chain: Chain; session: Session }) {
           <li>Tag {r.tag ?? "any"} · {r.does.join(", ") || "no action"}</li>
         }</For></ul>
         <p><a href={"#/apps/agent/" + base58(d().agent.address)}>Open agent and inspect rules</a></p>
+        <details>
+          <summary>Invite someone to write</summary>
+          <p>This public link includes the name and checks the same network, path, agent, program and fee. It leaves the letter and wallet out.</p>
+          <CopyButton text={new URL("#/apps/named-agent/" + invitation(d()), p.base).href} name="Copy agent invitation" />
+        </details>
         <button type="button" onClick={() => download(d())}>Download name receipt</button>
         <p>The receipt reveals the name and its route at that batch. It does not prove delivery.</p>
       </Panel>

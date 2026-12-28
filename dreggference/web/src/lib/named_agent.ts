@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { sha256 } from "@noble/hashes/sha2.js";
 import { isSlotName, OPERATIONS, RIGHTS, why } from "../../wallet-ext/src/name-tree.ts";
 import type { Agent } from "../../wallet-ext/src/node.ts";
-import { units } from "../../wallet-ext/src/wire.ts";
+import { hex, units } from "../../wallet-ext/src/wire.ts";
 import type { Chain } from "../chain";
 import type { Session } from "../session";
 import { agentReady, letterOf, letterTag } from "./agent_actions.ts";
@@ -36,13 +37,9 @@ const key = /^(?!0{64}$)[0-9a-f]{64}$/;
 export async function findAgent(chain: Chain, session: Session, open: Open, input: string, floor = 0) {
   const name = agentPath(input), route = "@" + name + "/agent";
   const network = chain.network(), url = chain.url(), start = tip(chain);
-  const pin = () => {
-    const n = chain.network();
-    return JSON.stringify([n?.vault, n?.instance, n?.anchor, n?.sequencer, n?.chain, n?.bridge]);
-  };
-  const deployment = pin();
+  const deployment = pin(network);
   function ensure() {
-    if (!network || network !== chain.network() || url !== chain.url() || deployment !== pin())
+    if (!network || network !== chain.network() || url !== chain.url() || deployment !== pin(chain.network()))
       throw new Error("Network changed. Check the name again.");
   }
   ensure();
@@ -99,11 +96,44 @@ export async function findAgent(chain: Chain, session: Session, open: Open, inpu
   if (fee < 0n || fee >= 1n << 62n) throw new Error("Agent fee outside the account limit.");
   const identity = JSON.stringify([deployment, route, got.of.root, grants, p.key, p.owner, p.sequence, p.expiry, p.authority,
     end.agent, end.verifier, end.operations, end.allowed, a.terms, a.least_fee, a.room, a.words]);
-  return { route, network, url, receipt, identity, agent: a, rules: a.mind.rules, seq: opened.seq, fee,
+  return { route, network, url, receipt, identity, deployment, agent: a, rules: a.mind.rules, seq: opened.seq, fee,
     root: got.of.root, owner: p.owner, expiry, unrestricted: allowed === OPERATIONS };
 }
 
 export type Destination = Awaited<ReturnType<typeof findAgent>>;
+
+function pin(n: ReturnType<Chain["network"]>) {
+  return JSON.stringify([n?.vault, n?.instance, n?.anchor, n?.sequencer, n?.chain, n?.bridge]);
+}
+
+// A consistency check, not a signature. Never import a URL, a letter, a
+// wallet identity or signing instructions from a shared invitation.
+const checksum = (...fields: unknown[]) => hex(sha256(new TextEncoder().encode(JSON.stringify(["named-agent/v1", ...fields]))));
+export function invitation(d: Destination) {
+  return ["v1", checksum(d.deployment), d.seq, checksum(d.seq, d.identity), d.route].join("/");
+}
+
+export function readInvitation(path: string) {
+  if (path.length > 1200) return;
+  const [version, network, batch, target, ...labels] = path.split("/");
+  const floor = Number(batch), route = labels.join("/");
+  if (version !== "v1" || !network || !key.test(network) || !Number.isSafeInteger(floor) ||
+      floor < 0 || String(floor) !== batch || !target || !key.test(target)) return;
+  try {
+    if ("@" + agentPath(route) + "/agent" === route) return { network, floor, target, route };
+  } catch { /* never echo unrecognized input */ }
+}
+
+export async function followInvitation(chain: Chain, session: Session, open: Open, path: string) {
+  const link = readInvitation(path);
+  if (!link) throw new Error("Invalid agent invitation.");
+  if (!chain.network() || checksum(pin(chain.network())) !== link.network)
+    throw new Error("This invitation is for a different network. Check your connection.");
+  const now = await findAgent(chain, session, open, link.route, link.floor);
+  if (checksum(link.floor, now.identity) !== link.target)
+    throw new Error("This invitation no longer matches the name, agent or terms. Ask for a fresh link.");
+  return now;
+}
 
 function canWrite(chain: Chain, session: Session, d: Destination, words: readonly bigint[]) {
   const owner = session.me()?.address;
