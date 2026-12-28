@@ -1,0 +1,1 @@
+flow-parent-consumption	solana-squared-runtime	lib	-	core::flow::successor::finality::tests::consumption::interrupted_use_requires_reopen_and_never_reuses_a_committed_parent	light	-	--exact

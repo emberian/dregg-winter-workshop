@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! One local verification at the paid fixture's register. No role, grant,
 //! pending queue, signing context or installation is created on the node.
-//! The parent is consumed in this History only. Restart rechecks the inputs
-//! against the bank. It cannot recover a durable one-shot grant from them.
+//! One local record guards the paid fixture against parent reuse after
+//! reopening. It can refuse another use, never authorize one.
 
 use super::*;
 use super::super::super::{Holding, Window, anchored_at, eligible};
@@ -97,6 +97,36 @@ impl<'a> Register<'a> {
         Ok((window, public))
     }
 
+    fn enrollment(&self) -> Result<Hash, String> {
+        let g = self.execution.candidate().claim();
+        consumption::enrolled(&g.policy, &g.parent, self.pinned)
+    }
+
+    // The candidate binds the ordered inputs through the last old header.
+    // Include the signed anchor itself and the checked state reached there.
+    fn receipt(&self, first: u64) -> Result<Hash, String> {
+        let x = self.execution;
+        let anchor = x.header(x.candidate().claim().boundary.next).ok_or("missing Flow anchor")?;
+        let mut h = blake3::Hasher::new_derive_key("solana-squared/local-flow-use/v1");
+        h.update(&x.candidate().commitment()).update(&anchor.to_bytes())
+            .update(&self.replay.head.made).update(&first.to_le_bytes());
+        Ok(h.finalize().into())
+    }
+
+    pub(super) fn check_record(&self) -> Result<(), String> {
+        let r = &self.replay;
+        let first = anchored_at(self.execution, self.pinned, &r.votes, &r.published).ok_or("missing Flow anchor")?;
+        consumption::recorded(self.files.root, self.enrollment()?, self.receipt(first)?)
+    }
+
+    pub(super) fn refuses_used(&self, made: &GeneratedCluster, dir: &Path) -> Result<(), String> {
+        let mut fresh = self.parent()?;
+        let err = fresh.reopen_local(self, made, dir).err().ok_or("reused Flow parent")?;
+        assert_eq!(err, consumption::CONSUMED);
+        assert!(fresh.previous.is_empty() && fresh.current.pin == self.files.parent);
+        Ok(())
+    }
+
     pub(super) fn into_replay(self) -> Reopened { self.replay }
 
     pub(super) fn recover(&self) -> Result<DeskState, String> {
@@ -165,6 +195,7 @@ impl History {
         {
             return Err("wrong local Flow schedule".into());
         }
+        let unused = consumption::Unused::open(read.files.root, read.enrollment()?)?;
         let out = read.files.next.parent().ok_or("missing staged operators")?;
         let operator = |i: usize| -> Result<Holding, String> {
             let role = RoleConfig::load(made.committee.get(i).ok_or("missing local Flow role")?)?;
@@ -181,7 +212,10 @@ impl History {
             verifier: window.verifier(m, &dir.join("verifier"))?,
             public,
         };
-        // Commit only after every verifier and complete local bundle checked.
+        for holding in &local.holdings { holding.check(&deal)?; }
+        // No local state change and no bundle handed to the caller until
+        // every check and the durable replacement have succeeded.
+        unused.commit(read.receipt(first)?)?;
         self.previous.push(std::mem::replace(&mut self.current, window));
         self.start = x.candidate().claim().boundary;
         Ok(local)

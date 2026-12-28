@@ -6,6 +6,8 @@
 //! The fixture retains its owner pin before preparing a successor.
 //! Enrollment and the checked ceremony cannot activate a running producer.
 
+#[path = "tests/consumption.rs"]
+mod consumption;
 #[path = "tests/reopen.rs"]
 mod reopen;
 use reopen::Register;
@@ -353,6 +355,11 @@ fn exercise(case: Scenario) -> Result<(), String> {
     let (made, m, old) = GeneratedCluster::weighted_flow_genesis(dir);
     let consent = dir.join("flow-owners");
     let (owner_pin, keys) = owners::enroll(&made, &m, &old, &consent)?;
+    let policy = Policy::of(&m, &PoolEnv::of(&m)?.ok_or("no pool")?)?;
+    let installation = owners::reopen(&policy, pin(&old), Some(&owner_pin), &consent)?;
+    if case == Scenario::Paid {
+        consumption::provision(dir, consumption::enrolled(&policy, &pin(&old), &installation)?)?;
+    }
     let (out, next, checked) = made.weighted_flow_successor(dir, &m, &old);
     let files = Archive { root: dir, next: &out.join("0"), parent: pin(&old), successor: pin(&next), checked: &checked };
     assert_eq!((files.parent.first, files.parent.end, files.successor.first), (0, 2, 2));
@@ -369,8 +376,6 @@ fn exercise(case: Scenario) -> Result<(), String> {
         NodeCore::open(&cfg, &m)
     }).collect::<Result<Vec<_>, _>>()?;
     let c = &mut observer.common;
-    let policy = Policy::of(&m, &PoolEnv::of(&m)?.ok_or("no pool")?)?;
-    let installation = owners::reopen(&policy, files.parent, Some(&owner_pin), &consent)?;
     let voters = Voters::new(&m, &old, &next, &checked, c, installation, keys)?;
     let mut head = (*c.genesis).clone();
     let mut headers = vec![];
@@ -578,7 +583,21 @@ fn exercise(case: Scenario) -> Result<(), String> {
         assert_eq!(funded.len(), 6);
         assert!(c.flow_at(first, false).is_err());
 
+        // Reopen before even certifying the payment. The same bank head
+        // still admits the same proposal, and all local seats are present.
+        // Only a recorded use of this parent can rule out a second release.
+        drop((complete, installation));
+        let mut complete = opened()?;
+        let c = &mut complete.common;
+        let checked = files.check(c)?;
         let grant = checked.claim();
+        let installation = owners::reopen(&grant.policy, grant.parent, Some(&owner_pin), &consent)?;
+        let receipt = settled(&checked, &rows, c, &l1, &image)?;
+        let fresh = Register::read(c, &l1, &files, &receipt, &installation)?;
+        fresh.check_record()?;
+        let other = tempfile::tempdir_in(dir).map_err(why)?;
+        fresh.refuses_used(&made, other.path())?;
+        eprintln!("Flow register: reopened at the still eligible anchor and refused a second release");
         assert!(crate::inputs::opens_sums_at(&env, first));
         assert!(!crate::inputs::opens_sums_at(&env, first + 1));
         assert_eq!(public.flow_items, [0, 1]);
@@ -632,6 +651,12 @@ fn exercise(case: Scenario) -> Result<(), String> {
         let history = settled(&checked, &restored, c, &l1, &image)?;
         let read = Register::read(c, &l1, &files, &history, &installation)?;
         read.refuses_fresh(&made, pay_env.path())?;
+        read.check_record()?;
+        // The marker governs local use only. Losing it must block release
+        // while preserving independent verification of a paid history.
+        let record = dir.join("flow-parent");
+        fs::rename(&record, dir.join("saved-parent")).map_err(why)?;
+        assert!(read.check_record().is_err());
         let recover = || read.recover();
         // A real, canonical earlier script cannot stand in for this payment.
         let script = dir.join("script-3");
@@ -661,7 +686,7 @@ fn exercise(case: Scenario) -> Result<(), String> {
         assert_eq!(recovered.leaves.len(), head.leaves.len() + 6);
         assert!(Cut::at(&recovered).settled(&l1.observe_vault()?));
         assert!(c.flow_at(first, false).is_err());
-        eprintln!("Flow register: recovered the paid state and all six note records after a second restart");
+        eprintln!("Flow register: recovered the paid state and all six note records after restart without the local consumption record");
         eprintln!("Flow register: two paid orders at {first}, four spends, four payouts and two change notes, finalized through {}, earlier authorization expired", historical.through().number);
     }
     Ok(())
