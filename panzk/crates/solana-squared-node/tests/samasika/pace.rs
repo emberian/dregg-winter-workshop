@@ -176,11 +176,12 @@ impl Sim {
 
     /// What the producers have, when L1 has given back what it holds for their checks.
     fn purses(&self) -> u64 {
-        let of = |l: &InMemoryLiteSvmL1| {
+        // A deposit record can repay a different payer. Finish every refund
+        // before reading even the first balance.
+        for l in &self.purses {
             l.execute_action(&L1Action::Tidy).unwrap();
-            l.payer_lamports().unwrap().unwrap()
-        };
-        self.purses.iter().map(of).sum()
+        }
+        self.purses.iter().map(|l| l.payer_lamports().unwrap().unwrap()).sum()
     }
 }
 
@@ -216,17 +217,30 @@ pub(super) fn paced(name: &str, batches: u64, every_ms: u64, pace: Pace, mut on_
     let mut s = Sim::with_prover(dir, o, None, true);
     s.fixed_link_ms = Some(50);
     s.l1_slot_ms = 400;
-    s.until("the first deposits are settled", 200_000, |s| !s.blocks().is_empty() && s.settled() == s.blocks().len() as u64);
+    // All locked blocks can be settled while some initial deposits are still
+    // waiting. Their record rent belongs to setup, as does their proving time.
+    let initial = s.l1.observe_vault().unwrap().deposits_total_count;
+    s.until("the first deposits are settled", 200_000, |s| {
+        let v = s.l1.observe_vault().unwrap();
+        v.inbox == initial && !s.blocks().is_empty() && v.seq == s.blocks().len() as u64
+    });
+    // The bootstrap client shares payer.key with producer zero. Use a
+    // separate depositor so the principal, transaction fees and record
+    // rent of deposits never enter the producers' settlement costs.
+    let depositor = user(30);
+    s.l1.airdrop(&address(&depositor), PURSE).unwrap();
+    let key = Arc::new(solana_keypair::Keypair::new_from_array(depositor.to_bytes()));
+    let deposits = InMemoryLiteSvmL1::new(s.l1.rpc.clone(), &s.manifest, Some(key), None).unwrap();
     let had = s.purses();
     s.pace = Some(pace);
     let first = s.settled();
     let (mut locked, mut settled) = (vec![], vec![]);
-    let (mut paid, began) = (0, s.now);
+    let (mut sent, began) = (0, s.now);
     let blocks = |s: &Sim| s.nodes.values().flatten().filter_map(|n| n.chain()).map(|k| k.locked()).max().unwrap_or(0);
-    while (settled.len() as u64) < batches {
-        if paid < batches && s.now >= began + paid * every_ms && blocks(&s) >= first + paid {
-            s.l1.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
-            paid += 1;
+    while (settled.len() as u64) < batches || s.l1.observe_vault().unwrap().inbox < initial + batches {
+        if sent < batches && s.now >= began + sent * every_ms && blocks(&s) >= first + sent {
+            deposits.deposit(1_000, &solana_key(&address(&user(3))), None).unwrap();
+            sent += 1;
         }
         on_the_way(&mut s);
         s.run(TICK);
@@ -236,7 +250,9 @@ pub(super) fn paced(name: &str, batches: u64, every_ms: u64, pace: Pace, mut on_
     }
     let waits: Vec<u64> = settled.iter().zip(&locked).map(|(a, b)| a - b).collect();
     let pace = s.pace.take().unwrap();
-    let paid = had - s.purses();
+    assert_eq!(sent, batches, "each timed deposit was sent");
+    let left = s.purses();
+    let paid = had.checked_sub(left).unwrap_or_else(|| panic!("{name}: producers gained {} lamports during a deposit-only run", left - had));
     let mut by = BTreeMap::new();
     pace.begun.iter().for_each(|b| *by.entry(b.0).or_default() += 1);
     let early = pace.begun.iter().filter(|b| b.4).count();
