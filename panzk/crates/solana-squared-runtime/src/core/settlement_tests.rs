@@ -504,7 +504,9 @@ mod custody {
     fn the_prover_settles_one_approved_batch_by_its_checked_receipt() {
         let book = panzk_zkvm::solana_squared::step::closed::custody::custody_book();
         let path = crate::core::custody::artifacts();
-        let plan = std::fs::read_to_string(path.join("wired-18.plan")).unwrap();
+        let rows = std::fs::read(path.join("last_proof.rows")).unwrap();
+        let k = dsig_lastproof::circuit::Circuit::read(&rows).unwrap().k;
+        let plan = std::fs::read_to_string(path.join(format!("wired-{k}.plan"))).unwrap();
         eprintln!("custody book {} regions {}, {}", hex::encode(book.book_digest()), book.regions().len(), plan.lines().nth(2).unwrap());
         let name = std::fs::read_to_string(path.join("last_proof.name")).unwrap();
         let circuit = crate::config::decode_hex_exact("last proof", name.trim()).unwrap();

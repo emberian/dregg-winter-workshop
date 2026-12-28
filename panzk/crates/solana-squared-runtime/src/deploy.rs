@@ -457,11 +457,17 @@ pub(crate) fn read_at_run_time(room: Option<&str>, roots: bool) -> Result<Vec<(P
     let mut files: Vec<(PathBuf, PathBuf)> = crate::book::STATEMENTS.iter().map(|f| (crate::book::statements_dir().join(f), f.into())).collect();
     let rooms = crate::core::rooms_dir();
     let of = |name: &str| Programs::files(name).into_iter().map(|f| (rooms.join(&f), Path::new("rooms").join(f)));
-    files.extend(room.into_iter().flat_map(of));
+    if room == Some("custody") {
+        files.extend(crate::core::custody_files()?);
+    } else if let Some(name) = room {
+        files.extend(of(name));
+    }
     if roots {
         files.extend(of(fold::ROOT));
         files.push((rooms.join(fold::ROOT).join(fold::KEY_FILE), Path::new("rooms").join(fold::ROOT).join(fold::KEY_FILE)));
-        // What folds are made with is beside the rooms, here as there ([`crate::core::folding`]).
+    }
+    if roots || room == Some("custody") {
+        // The directory and Studio also load descriptors from this set on a custody network without roots.
         let beside = rooms.parent().ok_or("no directory of the programs")?;
         files.extend(fold::files().into_iter().chain(fold::beside(beside)).map(|f| (beside.join(&f), f)));
     }
@@ -473,6 +479,14 @@ pub fn write_artifacts(room: &str, out: &Path) -> Result<Vec<PathBuf>, String> {
     let mut written = vec![];
     for (from, to) in read_at_run_time(Some(room), true)? {
         copy(&from, out.join(to), &mut written)?;
+    }
+    // The standalone archive carries the matching verifier too. A rollout already installs it via vault_program::beside.
+    if room == "custody" {
+        let path = out.join("rooms/custody/last_proof.so");
+        let source = crate::core::custody_dir().join("last_proof.so");
+        let verifier = crate::vault_program::last_proof_of(Some(&source))?.ok_or("emit solift/last-proof-custody before exporting its verifier")?;
+        fs::write(&path, verifier).map_err(|e| format!("{}: {e}", path.display()))?;
+        written.push(path);
     }
     Ok(written)
 }
@@ -879,6 +893,27 @@ mod tests {
         assert_eq!(fold::Keys::read(&dir.path().join("verifier")).unwrap().digest(), crate::core::tree_keys().unwrap().digest(), "the machine is of the same tree");
         crate::book::ProvenContractEnv::load_strict(dir.path()).unwrap();
         assert!(write_artifacts("no-such-room", dir.path()).is_err());
+    }
+
+    #[test]
+    fn custody_exports_the_plan_of_its_rows_and_the_directory_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = write_artifacts("custody", dir.path()).unwrap();
+        let room = dir.path().join("rooms/custody");
+        let verifier = room.join("last_proof.so");
+        assert!(written.contains(&verifier));
+        assert_eq!(fs::read(verifier).unwrap(), fs::read(crate::core::custody_dir().join("last_proof.so")).unwrap());
+        let rows = fs::read(room.join("last_proof.rows")).unwrap();
+        let k = dsig_lastproof::circuit::Circuit::read(&rows).unwrap().k;
+        let plan = fs::read_to_string(room.join(format!("wired-{k}.plan"))).unwrap();
+        assert_eq!(dsig_lastproof::prover::Plan::read(&plan).unwrap().k, k);
+        let name = fs::read_to_string(room.join("last_proof.name")).unwrap();
+        crate::config::decode_hex_exact::<32>("custody", name.trim()).unwrap();
+        assert!(!room.join("verifier.vops").exists());
+        // A rollout omits root keys here, but still needs the directory to construct genesis.
+        let deployment = read_at_run_time(Some("custody"), false).unwrap();
+        assert!(deployment.iter().any(|(_, p)| p == Path::new("verifier/directory_edit_child/verifier.desc")));
+        assert!(deployment.iter().all(|(_, p)| written.contains(&dir.path().join(p))));
     }
 
     /// Where everything is emitted already nobody sees that a job is not named. A fresh checkout emits what `scripts/emit-all --run` says for a node, and sends that.

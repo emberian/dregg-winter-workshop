@@ -29,6 +29,7 @@
 mod bodies;
 mod committee;
 mod custody;
+pub(crate) use custody::{artifacts as custody_dir, custody_files};
 pub(crate) mod executions;
 mod joint;
 pub(crate) mod rounds;
@@ -3278,8 +3279,12 @@ fn room_programs(name: &str) -> Result<Programs, String> {
 /// Names the directory of the rooms' verifiers, for a program that is not in the checkout it was built in.
 pub const ROOMS_DIR: &str = "SSQ_L1_DIR";
 
+fn checkout_rooms() -> std::path::PathBuf {
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into()
+}
+
 pub fn rooms_dir() -> std::path::PathBuf {
-    std::env::var_os(ROOMS_DIR).map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../panzk-zkvm/artifacts/sem_vm/solana_squared_l1").into(), std::path::PathBuf::from)
+    std::env::var_os(ROOMS_DIR).map_or_else(checkout_rooms, std::path::PathBuf::from)
 }
 
 /// The key under which L1 checks the proofs of `manifest`'s batches in the room `name`, and the rows of circuits it runs over. It is of the vault and not of a
