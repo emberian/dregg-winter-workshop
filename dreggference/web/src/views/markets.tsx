@@ -473,7 +473,7 @@ function BookStatus(p: { check: BookCheck; address: string; launch?: boolean }) 
     <Show when={result().review} fallback={<p>{result().issue} Shared orders are paused.</p>}>{r => <>
       <p>{p.launch ? "Checked the opening address, trading fee and minimum deposits. The first offer creates the account."
         : "Checked the offers, posting nonces and reserves against the signed state at slot " + r().slot + "."}</p>
-      <p>Shared book <span class="mono" style={{ "overflow-wrap": "anywhere" }}>{base58(r().address)}</span> · Asset {r().asset}</p>
+      <p>Shared book <span class="mono">{base58(r().address)}</span> · Asset {r().asset}</p>
     </>}</Show>
   </div>;
 }
@@ -798,7 +798,7 @@ function OfferReturn(p: { check: BookCheck; session: Session; slot: Offer; index
       ["Balance change", sol(amounts().cash - ORDER_FEE) + " + " + token(amounts().tokens)],
     ]} />
     <Show when={p.index === undefined}><BookStatus check={p.check} address={p.book} /></Show>
-    <p class="fine" style={{ "overflow-wrap": "anywhere" }}>Maker {base58(p.here)}</p>
+    <p class="fine">Maker {base58(p.here)}</p>
     <Go of={collect} name={p.slot.qty === "0" ? "Collect proceeds" : "Cancel and collect"} quiet disabled={!p.check(p.book).review || !p.slot.orderId || p.slot.orderId === "0"} />
   </li>;
 }
