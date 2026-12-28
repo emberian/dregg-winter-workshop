@@ -240,15 +240,59 @@ def NoteBoxRun (H : Comp) (P : Permutation) (mem : Heap) (ret : Word) (preD term
         (landTx H (shieldSalt P note nonce) account notes).words ++
         [nonce, slot] ++ account.words ++ inst.words ++ notes.words ++ [lamports]
 
+/-- The fields read by the installed entry, in the order of the 24 words
+of Rust's `NoteBox::arena`. The two amounts share a cell. -/
+structure Invoice where
+  notes : Dg
+  note : Dg
+  memo : Dg
+  account : Dg
+  inst : Dg
+  lamports : Word
+  fee : Word
+  nonce : Word
+  slot : Word
+
+def invoice (mem : Heap) : Invoice :=
+  ⟨recAt mem 0, recAt mem 2, recAt mem 4, recAt mem 6, recAt mem 8,
+    (mem 10).1, (mem 10).2, (mem 11).1, (mem 11).2⟩
+
+def Invoice.commit (x : Invoice) (P : Permutation) :=
+  stateCommit P x.notes x.note x.lamports x.fee x.memo
+
+def Invoice.tx (x : Invoice) (H : Comp) (P : Permutation) :=
+  landTx H (shieldSalt P x.note x.nonce) x.account x.notes
+
+def Invoice.outs (x : Invoice) (H : Comp) (P : Permutation) :=
+  [0#64, 0#64 - (x.lamports + x.fee), 0#64] ++ (x.tx H P).words ++
+    [x.nonce, x.slot] ++ x.account.words ++ x.inst.words ++ x.notes.words ++ [x.lamports]
+
+/-- Keep the original inputs through the run. An existential opening of
+the state digest alone would lose the link to the note and its memo. -/
+structure InvoiceRun (H : Comp) (P : Permutation) (mem : Heap) (ret : Word) (pre terms : Dg) : Prop where
+  zero : terms = Dg.zero
+  positive : 0 < (invoice mem).lamports.toNat
+  small : (invoice mem).lamports.toNat + (invoice mem).fee.toNat < lim
+  before : pre = (invoice mem).commit P
+  after : recAt mem (mem ret).1 = pre
+  outs : (List.range 22).map (spineWord mem (mem ret).2) = (invoice mem).outs H P
+
+theorem InvoiceRun.run {H : Comp} {P : Permutation} {mem : Heap} {ret : Word} {pre terms : Dg}
+    (h : InvoiceRun H P mem ret pre terms) : NoteBoxRun H P mem ret pre terms := by
+  have small := h.small
+  exact ⟨h.zero, (invoice mem).notes, (invoice mem).note, (invoice mem).memo, (invoice mem).account,
+    (invoice mem).inst, (invoice mem).lamports, (invoice mem).fee, (invoice mem).nonce,
+    (invoice mem).slot, h.positive, by omega, by omega, small, h.before, h.after, h.outs⟩
+
 private theorem dwAt_lt {k n : Nat} (hk : k + 3 < n) : (dwAt k).Lt n :=
   ⟨by dsimp [dwAt]; omega, by dsimp [dwAt]; omega, by dsimp [dwAt]; omega, by dsimp [dwAt]; omega⟩
 
 set_option maxHeartbeats 1500000 in
-theorem entryM_bwp {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge : SpongeRel}
+theorem entryM_invoice_bwp {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge : SpongeRel}
     {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
     (hH : IsComp H Q sponge) (hP : IsPerm P sponge) (hn : 10 ≤ n) :
     SemBWP mem sponge CallOk V g true n es entryM (fun r _ _ =>
-      NoteBoxRun H P mem (V r.id) ((dwAt 2).v V) ((dwAt 6).v V)) := by
+      InvoiceRun H P mem (V r.id) ((dwAt 2).v V) ((dwAt 6).v V)) := by
   unfold entryM
   refine (SemBWP.of_semWP (wp_constW 0#64)).step ?_
   intro zero n1 _ _ ⟨l1, hzero, _, hvzero⟩
@@ -263,31 +307,31 @@ theorem entryM_bwp {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge
   refine (SemBWP.of_semWP (wp_constW 0#64)).step ?_
   intro p0 n3 _ _ ⟨l3, hp0, _, hvp0⟩
   refine SemBWP.step (readD_bwp hp0) ?_
-  intro notes n4 _ _ ⟨l4, hnotes, _⟩
+  intro notes n4 _ _ ⟨l4, hnotes, read_notes⟩
   refine (SemBWP.of_semWP (wp_constW 2#64)).step ?_
-  intro p2 n5 _ _ ⟨l5, hp2, _, _⟩
+  intro p2 n5 _ _ ⟨l5, hp2, _, hvp2⟩
   refine SemBWP.step (readD_bwp hp2) ?_
-  intro note n6 _ _ ⟨l6, hnote, _⟩
+  intro note n6 _ _ ⟨l6, hnote, read_note⟩
   refine (SemBWP.of_semWP (wp_constW 4#64)).step ?_
-  intro p4 n7 _ _ ⟨l7, hp4, _, _⟩
+  intro p4 n7 _ _ ⟨l7, hp4, _, hvp4⟩
   refine SemBWP.step (readD_bwp hp4) ?_
-  intro memo n8 _ _ ⟨l8, hmemo, _⟩
+  intro memo n8 _ _ ⟨l8, hmemo, read_memo⟩
   refine (SemBWP.of_semWP (wp_constW 6#64)).step ?_
-  intro p6 n9 _ _ ⟨l9, hp6, _, _⟩
+  intro p6 n9 _ _ ⟨l9, hp6, _, hvp6⟩
   refine SemBWP.step (readD_bwp hp6) ?_
-  intro account n10 _ _ ⟨l10, haccount, _⟩
+  intro account n10 _ _ ⟨l10, haccount, read_account⟩
   refine (SemBWP.of_semWP (wp_constW 8#64)).step ?_
-  intro p8 n11 _ _ ⟨l11, hp8, _, _⟩
+  intro p8 n11 _ _ ⟨l11, hp8, _, hvp8⟩
   refine SemBWP.step (readD_bwp hp8) ?_
-  intro inst n12 _ _ ⟨l12, hinst, _⟩
+  intro inst n12 _ _ ⟨l12, hinst, read_inst⟩
   refine (SemBWP.of_semWP (wp_constW 10#64)).step ?_
-  intro p10 n13 _ _ ⟨l13, hp10, _, _⟩
+  intro p10 n13 _ _ ⟨l13, hp10, _, hvp10⟩
   refine SemBWP.step (bwp_consReadW (p := p10.toConsPtr) hp10) ?_
-  intro amtCell n14 _ _ ⟨l14, hlam, hfee, _⟩
+  intro amtCell n14 _ _ ⟨l14, hlam, hfee, amt, _⟩
   refine (SemBWP.of_semWP (wp_constW 11#64)).step ?_
-  intro p11 n15 _ _ ⟨l15, hp11, _, _⟩
+  intro p11 n15 _ _ ⟨l15, hp11, _, hvp11⟩
   refine SemBWP.step (bwp_consReadW (p := p11.toConsPtr) hp11) ?_
-  intro metaCell n16 _ _ ⟨l16, hnonce, hslot, _⟩
+  intro metaCell n16 _ _ ⟨l16, hnonce, hslot, metaRead, _⟩
   -- Amount checks
   refine (SemBWP.of_semWP (wp_constW limitWord)).step ?_
   intro limW n17 _ _ ⟨l17, hlimW, _, hvlimW⟩
@@ -489,31 +533,38 @@ theorem entryM_bwp {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge
     have hz0' : (⟨zero, zero, zero, zero⟩ : DW).v V = Dg.zero := by simp [DW.v, Dg.zero, hvzero]
     rw [h3, h2, h1, h0, hsalt_val, hz0']
     rfl
-  refine ⟨hterms0, notes.v V, note.v V, memo.v V, account.v V, inst.v V,
-    V amtCell.1.id, V amtCell.2.id, V metaCell.1.id, V metaCell.2.id,
-    hlamPos', hlamLim', hfeeLim', hsumLim', hpre_val, hpost, ?_⟩
-  rw [hspine, hvnegTakes, hvzero, hvtakes, htx_val]
+  obtain ⟨value, fee⟩ := amt rfl
+  obtain ⟨nonce, slot⟩ := metaRead rfl
+  simp only [W.toConsPtr, hvp10, hvp11] at value fee nonce slot
+  rw [hvnegTakes, hvzero, hvtakes, htx_val] at hspine
+  simp only [read_notes rfl, read_note rfl, read_memo rfl, read_account rfl, read_inst rfl,
+    hvp0, hvp2, hvp4, hvp6, hvp8, value, fee, nonce, slot] at hpre_val hspine hlamPos' hsumLim'
+  exact ⟨hterms0, hlamPos', hsumLim', hpre_val, hpost, hspine⟩
 
-/-- **Whole-book soundness of `noteBoxBook`**: any accepted `BookSem noteBoxBook` record
-satisfies `NoteBoxRun`. -/
-theorem noteBox_book_sound {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge : SpongeRel}
+theorem entryM_bwp {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge : SpongeRel}
+    {CallOk : SRec → Prop} {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
+    (hH : IsComp H Q sponge) (hP : IsPerm P sponge) (hn : 10 ≤ n) :
+    SemBWP mem sponge CallOk V g true n es entryM (fun r _ _ =>
+      NoteBoxRun H P mem (V r.id) ((dwAt 2).v V) ((dwAt 6).v V)) := by
+  exact (entryM_invoice_bwp hH hP hn).weaken fun _ _ _ _ h => h.run
+
+/-- Open the very invoice read by this book record. -/
+theorem noteBox_invoice {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge : SpongeRel}
     (hH : IsComp H Q sponge) (hP : IsPerm P sponge) {rec : SRec}
     (hbook : BookSem noteBoxBook mem sponge rec) (hst : rec.status = 0#64) :
-    NoteBoxRun H P mem rec.ret
-      ⟨rec.carry.getD 0 0#64, rec.carry.getD 1 0#64, rec.carry.getD 2 0#64, rec.carry.getD 3 0#64⟩
-      ⟨rec.carry.getD 4 0#64, rec.carry.getD 5 0#64, rec.carry.getD 6 0#64, rec.carry.getD 7 0#64⟩ := by
+    InvoiceRun H P mem rec.ret (dgAt rec.carry 0) (dgAt rec.carry 4) := by
   cases hbook with
   | mk _ calls hruns _ =>
     obtain ⟨src, hmem, _, hlen, rs, hret, _, hst', _, hlog⟩ := hruns
     simp only [noteBoxBook, List.mem_singleton] at hmem
     subst hmem
     have hmeet := meets_of_bwp (K := fun _ => True)
-      (P := fun _ _ cs ret => NoteBoxRun H P mem ret
+      (P := fun _ _ cs ret => InvoiceRun H P mem ret
         ⟨cs.getD 0 0#64, cs.getD 1 0#64, cs.getD 2 0#64, cs.getD 3 0#64⟩
         ⟨cs.getD 4 0#64, cs.getD 5 0#64, cs.getD 6 0#64, cs.getD 7 0#64⟩)
       entryId "ssq_note_box" 1 8 entryM
       (fun _ _ cs _ V _ _ _ hvc => by
-        refine (entryM_bwp hH hP (n := 11) (by decide)).weaken ?_
+        refine (entryM_invoice_bwp hH hP (n := 11) (by decide)).weaken ?_
         intro r _ _ _ hrun
         have hpre : (dwAt 2).v V = ⟨cs.getD 0 0#64, cs.getD 1 0#64, cs.getD 2 0#64, cs.getD 3 0#64⟩ := by
           simp [dwAt, DW.v, hvc 0 (by decide), hvc 1 (by decide), hvc 2 (by decide), hvc 3 (by decide)]
@@ -525,6 +576,16 @@ theorem noteBox_book_sound {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap}
       (fun qr hqr => ⟨hlog qr hqr, fun _ _ => trivial⟩)
     rw [← hret]
     exact hmeet
+
+/-- **Whole-book soundness of `noteBoxBook`**: any accepted `BookSem noteBoxBook` record
+satisfies `NoteBoxRun`. -/
+theorem noteBox_book_sound {H : Comp} {Q : Asked} {P : Permutation} {mem : Heap} {sponge : SpongeRel}
+    (hH : IsComp H Q sponge) (hP : IsPerm P sponge) {rec : SRec}
+    (hbook : BookSem noteBoxBook mem sponge rec) (hst : rec.status = 0#64) :
+    NoteBoxRun H P mem rec.ret
+      ⟨rec.carry.getD 0 0#64, rec.carry.getD 1 0#64, rec.carry.getD 2 0#64, rec.carry.getD 3 0#64⟩
+      ⟨rec.carry.getD 4 0#64, rec.carry.getD 5 0#64, rec.carry.getD 6 0#64, rec.carry.getD 7 0#64⟩ := by
+  exact (noteBox_invoice hH hP hbook hst).run
 
 /-! ## Composition with `ClosingBook` paired lane (`paired_leg` and `closingRun_paired_leaves_companion`) -/
 
@@ -611,6 +672,21 @@ private theorem noteBoxSays_extract {H : Comp} {P : Permutation} {S : Nat → Wo
     by rw [htx_eq, hnonce_eq, hkey_eq], hpeer_eq, hpaid_eq, mem, rec, hpost.trans hbefore, ?_⟩
   rw [hspine, ← hnonce_eq, ← hslot_eq, ← hkey_eq, ← hinst_eq]
 
+/-- The two native changes balance with precisely the invoice fee.
+The sum bound also rules out wrapping of the debit magnitude. -/
+theorem NoteBoxSays.payment {H : Comp} {P : Permutation} {S : Nat → Word}
+    {inst tx key com before peer : Dg} {d0 d1 nonce slot paid : Word}
+    (says : NoteBoxSays H P S) (gains : Gains S before com Dg.zero d0 d1)
+    (location : Where S tx key inst nonce slot) (paired : Paired S peer paid) :
+    ∃ note memo fee, 0 < paid.toNat ∧ paid.toNat + fee.toNat < lim ∧
+      before = stateCommit P peer note paid fee memo ∧ com = before ∧
+      d0 = 0#64 - (paid + fee) ∧ d1 = 0#64 ∧ tx = landTx H (shieldSalt P note nonce) key peer ∧
+      d0 + paid + fee = 0#64 := by
+  obtain ⟨_, note, memo, _, fee, pos, small, pre, post, debit, other, tid, rfl, rfl, _⟩ :=
+    noteBoxSays_extract says gains location paired
+  refine ⟨note, memo, fee, pos, small, pre, post, debit, other, tid, ?_⟩
+  rw [debit, BitVec.add_assoc, BitVec.sub_add_cancel]
+
 /-- **Backend soundness for `NoteBox` under `pairedKey`**:
 any leg accepted by `provenBackend` under `pairedKey H (chain H [shape]) Dg.zero 0#64` either hits a hash
 collision / constant, or leaves `before = com = stateCommit P notes note lamports fee memo`, debits
@@ -639,11 +715,58 @@ theorem noteBox_closing_sound {H : Comp} {Q : Asked} {P : Permutation}
   · exact .inl hcol
   · have hname : name = shape := List.mem_singleton.mp hmem
     subst hname
-    obtain ⟨notes, note, memo, lamports, fee, hpos, hsum, hpre, hcom, hd0, hd1, htx, hpeer, hpaid, _⟩ :=
-      noteBoxSays_extract (hshape S hsays) hgains hwhere hpaired
-    subst hpeer hpaid
+    obtain ⟨note, memo, fee, hpos, hsum, hpre, hcom, hd0, hd1, htx, _⟩ :=
+      (hshape S hsays).payment hgains hwhere hpaired
     exact .inr ⟨peer, note, memo, com₁, before₁, vk₁, paid, fee, nonce₁,
       hpos, hsum, hpre, hcom, by rw [hdeltas, hd0, hd1], htx, hq₁⟩
+
+/-- The exact verifier call, ordered claims and retained opening of the companion.
+The descriptor's meaning is independent of locating the call in the closing walk. -/
+structure Receipt (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
+    (shape inst tx key com before : Dg) (d0 a d1 nonce slot : Word) (cs ls : List Dg)
+    (base : Word) (peer : Dg) (paid : Word) : Prop where
+  checked : Checked C mem base shape
+  native : a = 0#64
+  gains : Gains (outOf mem base) before com Dg.zero d0 d1
+  location : Where (outOf mem base) tx key inst nonce slot
+  paired : Paired (outOf mem base) peer paid
+  kept : ∃ (post pre vk y : Dg) (n : Word) (l r : List Dg),
+    cs = l ++ chain H (legOf tx key com d0 a d1 before (pairedKey H (chain H [shape]) Dg.zero 0#64) inst nonce slot) :: y :: r ∧
+    y ∈ ls ∧ y = chain H (legOf tx peer post paid 0#64 0#64 pre vk inst n slot) ∧
+    ChainIn H Q Dg.zero (legOf tx peer post paid 0#64 0#64 pre vk inst n slot)
+
+theorem noteBox_closing_receipt {H : Comp} {Q : Asked}
+    (nb : ¬ Book.Broken H Q) {E : Type} {ev : Dg → Backend E} {Says : Dg → (Nat → Word) → Prop} {C : SRec → Prop} {mem : Heap}
+    (sound : ∀ base name, Checked C mem base name → Says name (outOf mem base))
+    {ns : List Dg} (hns : ChainIn H Q Dg.zero ns)
+    (signed : ∀ name, ns[ordersKey]? = some name → ∀ S, Says name S → OrdersSay H Q S)
+    (righted : ∀ name, ns[rightsKey]? = some name → ∀ S, Says name S → RightsSay H Q S)
+    (joined : Joined H Q ev Says ns)
+    {pre inst left : Dg} {r : Word} (run : ClosingRun H Q C mem pre inst (chain H ns) r left)
+    {cs ls : List Dg} (hcs : ChainIn H Q Dg.zero cs) (hcs_eq : chain H cs = (kidAt mem 0).claims)
+    (hls : ChainIn H Q Dg.zero ls) (hls_eq : chain H ls = left)
+    {shape tx key com before : Dg} {d0 a d1 nonce slot : Word}
+    (hl : ChainIn H Q Dg.zero [shape])
+    (hk : ChainIn H Q (pairedHead 0#64) (provenBlocks (chain H [shape]) Dg.zero))
+    (hy_q : ChainIn H Q Dg.zero (legOf tx key com d0 a d1 before (pairedKey H (chain H [shape]) Dg.zero 0#64) inst nonce slot))
+    (hmem : chain H (legOf tx key com d0 a d1 before (pairedKey H (chain H [shape]) Dg.zero 0#64) inst nonce slot) ∈ cs)
+    (hclosed : chain H (legOf tx key com d0 a d1 before (pairedKey H (chain H [shape]) Dg.zero 0#64) inst nonce slot) ∉ ls) :
+    (∃ x y, Q x y ∧ (H x y = provenTail ∨ H x y = pairedHead 0#64 ∨ (∃ j, H x y = genOf j) ∨ H x y = rightsKeyOf ∨ ∃ home kind, H x y = rightVk rightsPerm home kind)) ∨
+      ∃ base peer paid, Receipt H Q C mem shape inst tx key com before d0 a d1 nonce slot cs ls base peer paid := by
+  rcases closingRun_paired_leaves_companion nb sound hns signed righted joined run hcs hcs_eq hls hls_eq hk hy_q hmem hclosed with
+    hcol | ⟨y₁, preC, postC, hp, hcs_split, hy₁_ls⟩
+  · exact .inl hcol
+  · obtain ⟨tx', key', peer, com₁, before₁, vk₁, a', nonce', slot', paid, nonce₁, S,
+      ⟨com', d0', d1', before', l', terms', base, name, ey, hy', hc', hl', hnm, hchk, rfl, hgains⟩, hwhere, hpaired, hy₁_eq, peer_q⟩ := hp
+    have eqb := chain_eq nb hy_q hy' ey
+    simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, and_true] at eqb
+    obtain ⟨rfl, rfl, rfl, hd, rfl, evk, _, hm⟩ := eqb
+    cases hd; cases hm
+    obtain ⟨rfl, rfl, rfl⟩ := pairedKey_inj nb hl hl' hk hc' evk
+    have hname : name = shape := List.mem_singleton.mp hnm
+    subst hname
+    exact .inr ⟨base, peer, paid, hchk, rfl, hgains, hwhere, hpaired,
+      com₁, before₁, vk₁, y₁, nonce₁, preC, postC, hcs_split, hy₁_ls, hy₁_eq, peer_q⟩
 
 /-- **End-to-end 2-leg `ClosingRun` theorem for `NoteBox` (closes B1)**:
 whenever an accepted `closingBook` run discharges a `NoteBox` claim `y₀` from the batch's claims `cs`
@@ -686,23 +809,14 @@ theorem noteBox_closing_run_leaves_notes_leg {H : Comp} {Q : Asked} {P : Permuta
         cs = preC ++ chain H (legOf tx key com d0 a d1 before (pairedKey H (chain H [shape]) Dg.zero 0#64) inst nonce slot) :: y₁ :: postC ∧
         y₁ ∈ ls ∧
         y₁ = chain H (legOf tx notes com₁ lamports 0#64 0#64 before₁ vk₁ inst nonce₁ slot) := by
-  rcases closingRun_paired_leaves_companion nb sound hns signed righted joined run hcs hcs_eq hls hls_eq hk hy_q hmem hclosed with
-    hcol | ⟨y₁, preC, postC, hp, hcs_split, hy₁_ls⟩
-  · exact .inl hcol
-  · obtain ⟨tx', key', peer, com₁, before₁, vk₁, a', nonce', slot', paid, nonce₁, S,
-      ⟨com', d0', d1', before', l', terms', base, name, ey, hy', hc', hl', hnm, hchk, rfl, hgains⟩, hwhere, hpaired, hy₁_eq, _⟩ := hp
-    have eqb := chain_eq nb hy_q hy' ey
-    simp only [legOf, callOf, List.cons_append, List.nil_append, List.cons.injEq, and_true] at eqb
-    obtain ⟨rfl, rfl, rfl, hd, rfl, evk, _, hm⟩ := eqb
-    cases hd; cases hm
-    obtain ⟨rfl, rfl, rfl⟩ := pairedKey_inj nb hl hl' hk hc' evk
-    have hname : name = shape := List.mem_singleton.mp hnm
-    subst hname
-    obtain ⟨notes, note, memo, lamports, fee, hpos, hsum, hpre, hcom, hd0, hd1, htx, hpeer, hpaid, _⟩ :=
-      noteBoxSays_extract (hshape _ (sound base name hchk)) hgains hwhere hpaired
-    subst hpeer hpaid
-    exact .inr ⟨peer, note, memo, com₁, before₁, vk₁, y₁, paid, fee, nonce₁, preC, postC,
-      hpos, hsum, hpre, hcom, hd0, rfl, hd1, htx, hcs_split, hy₁_ls, hy₁_eq⟩
+  rcases noteBox_closing_receipt nb sound hns signed righted joined run hcs hcs_eq hls hls_eq hl hk hy_q hmem hclosed with
+    hit | ⟨base, peer, paid, receipt⟩
+  · exact .inl hit
+  obtain ⟨note, memo, fee, pos, small, pre, post, debit, other, tid, _⟩ :=
+    (hshape _ (sound _ _ receipt.checked)).payment receipt.gains receipt.location receipt.paired
+  obtain ⟨post₁, pre₁, vk₁, y, n, l, rest, split, kept, leg, _⟩ := receipt.kept
+  exact .inr ⟨peer, note, memo, post₁, pre₁, vk₁, y, paid, fee, n, l, rest,
+    pos, small, pre, post, debit, receipt.native, other, tid, split, kept, leg⟩
 
 /-! ## Negative / tooth refutation theorems -/
 
@@ -759,6 +873,7 @@ theorem tooth_noteBox_shield_block_inj {note note' : Dg} {nonce nonce' : Word}
   obtain ⟨h1, h2, h3, h4, h5⟩ := h
   exact ⟨by subst h1 h2 h3 h4; rfl, h5⟩
 
+#assert_std_axioms InvoiceRun.run entryM_invoice_bwp noteBox_invoice noteBox_closing_receipt NoteBoxSays.payment
 #assert_std_axioms resultM_bwp entryM_bwp noteBox_book_sound noteBox_closing_sound
   noteBox_closing_run_leaves_notes_leg tooth_noteBox_zero_lamports_refused
   tooth_noteBox_b1_pay_leg_rejected tooth_noteBox_state_blocks_inj tooth_noteBox_shield_block_inj
