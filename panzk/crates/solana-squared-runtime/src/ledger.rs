@@ -40,6 +40,9 @@ use crate::holder::Holder;
 use crate::net::{Reply, refuse, reply};
 use crate::wire::MempoolAction;
 
+#[path = "ledger_payment.rs"]
+mod payment;
+
 /// How long a holder has to sign what a batch needs of them, and a batch to be in the ledger above.
 const TO_SIGN: Duration = Duration::from_secs(90);
 const TO_SETTLE: Duration = Duration::from_secs(600);
@@ -751,6 +754,7 @@ pub struct At {
 
 /// A holder of accounts, with their secret.
 pub struct User {
+    manifest: NetworkManifest,
     net: Network,
     path: Vec<Root>,
     /// Who runs the ledger: the node for the network's own.
@@ -768,7 +772,7 @@ impl User {
             (_, true) => net.node.clone(),
             (None, false) => return Err("--to: where whoever runs that ledger listens".into()),
         };
-        Ok(User { by: Signer { net: net.clone(), file: key.to_path_buf() }, net, path, to })
+        Ok(User { manifest: m, by: Signer { net: net.clone(), file: key.to_path_buf() }, net, path, to })
     }
 
     /// The account in the ledger.
@@ -838,23 +842,14 @@ impl User {
     /// A payment of `lamports` to the account `to` of the ledger, signed by this key. Whoever has that account signs for what it gets ([`Self::accept`]), as every account of a key does here, and hands
     /// it in.
     pub fn pay(&self, to: Root, lamports: u64) -> Result<Act, String> {
-        let salt = salt()?;
-        let (h, now, has, slot) = self.by.ready(&self.path, &self.to)?;
-        let n = i64::try_from(lamports).ok().filter(|_| lamports <= has).ok_or_else(|| format!("the account has {has} lamports there"))?;
-        let (tx, inst) = (tx_of(&salt, &[], [h.account, to].into_iter()), self.net.chain(&self.path).instance());
-        let theirs = Word { account: to, new_commitment: PLAIN, lamports: n, auth_hex: String::new(), signer_pubkey_hex: None };
-        Ok(Act::Move { salt, legs: vec![word(&h, &inst, tx, &now, slot, -n)?, theirs], exits: vec![], fee: 0 })
+        let view = payment::View::open(&self.manifest, &self.net.node, &self.path)?;
+        view.offer(&self.by.at(&self.path)?, to, lamports)
     }
 
     /// Sign for what a payment gives this key's account, and hand it in.
     pub fn accept(&self, a: Act) -> Result<Value, String> {
-        let Act::Move { salt, mut legs, exits, fee } = a else { return Err("not a payment".into()) };
-        let me = self.home()?;
-        let tx = tx_of(&salt, &exits.iter().map(Out::crossing).collect::<Vec<_>>(), legs.iter().map(|l| l.account));
-        let mine = legs.iter_mut().find(|l| l.account == me).filter(|l| l.lamports > 0).ok_or("a payment to somebody else")?;
-        let (h, now, _, slot) = self.by.ready(&self.path, &self.to)?;
-        *mine = word(&h, &self.net.chain(&self.path).instance(), tx, &now, slot, mine.lamports)?;
-        self.act(&Act::Move { salt, legs, exits, fee })
+        let view = payment::View::open(&self.manifest, &self.net.node, &self.path)?;
+        self.act(&view.cosign(&self.by.at(&self.path)?, &a)?)
     }
 
     /// Send `lamports` out of the ledger to the Solana address `to`, through every ledger above it.
@@ -977,27 +972,70 @@ pub enum LedgerCmd {
         #[arg(long)]
         lamports: u64,
     },
-    /// Pay another account of the ledger: prints the payment, signed, for whoever is paid to sign as well (`accept`).
+    /// Sign the credit for an invoice and print a request to send to the payer.
+    Request {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        key: PathBuf,
+        /// The payer's account in this child ledger.
+        #[arg(long)]
+        payer: String,
+        /// The exact credit. The payer also pays the fee.
+        #[arg(long)]
+        lamports: u64,
+        #[arg(long, default_value_t = 0)]
+        fee: u64,
+        /// Invoice or order reference agreed with the payer.
+        #[arg(long)]
+        reference: String,
+    },
+    /// Verify the recipient's signed request and show the payment without signing.
+    Review {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Authorize the exact payment. Give the answer to whoever will submit it with accept.
     Pay {
         #[command(flatten)]
         at: At,
         #[arg(long)]
         key: PathBuf,
-        /// The account, as `open` printed it.
+        /// The expected child account, obtained independently of the request.
         #[arg(long)]
         payee: String,
         #[arg(long)]
         lamports: u64,
+        #[arg(long, requires = "reference")]
+        request: Option<PathBuf>,
+        #[arg(long, requires = "request")]
+        reference: Option<String>,
+        /// The most you will pay in fees on top of the requested amount.
+        #[arg(long, requires = "request")]
+        max_fee: Option<u64>,
     },
-    /// Sign for a payment that `pay` printed, and hand it in.
+    /// Submit both signatures. For a direct payment without a request, sign the credit first.
     Accept {
         #[command(flatten)]
         at: At,
         #[arg(long)]
         to: String,
+        #[arg(long, required_unless_present = "request", conflicts_with = "request")]
+        key: Option<PathBuf>,
+        /// The original signed request, kept by its maker.
         #[arg(long)]
-        key: PathBuf,
-        /// The file with it.
+        request: Option<PathBuf>,
+        #[arg(long)]
+        payment: PathBuf,
+    },
+    /// Check both signatures and the exact payment in the child under the finalized vault.
+    Receipt {
+        #[command(flatten)]
+        at: At,
+        #[arg(long)]
+        request: PathBuf,
         #[arg(long)]
         payment: PathBuf,
     },
@@ -1038,14 +1076,27 @@ pub fn ledger(c: LedgerCmd) -> Result<(), String> {
         LedgerCmd::Serve(o) => return crate::cli::runtime()?.block_on(run(o)),
         LedgerCmd::Open { at, to, key } => println!("{}", hex_of(&User::new(&at, to.as_deref(), &key)?.open()?)),
         LedgerCmd::Deposit { at, to, key, lamports } => println!("in batch {}", User::new(&at, Some(&to), &key)?.deposit(lamports)?),
-        LedgerCmd::Pay { at, key, payee, lamports } => {
-            let act = User::new(&at, Some(""), &key)?.pay(root_of("--payee", &payee)?, lamports)?;
-            println!("{}", serde_json::to_string(&act).map_err(|e| e.to_string())?);
+        LedgerCmd::Request { at, key, payer, lamports, fee, reference } => {
+            payment::View::load(&at)?.request(&key, root_of("--payer", &payer)?, lamports, fee, reference)?;
         }
-        LedgerCmd::Accept { at, to, key, payment } => {
-            let b = std::fs::read(&payment).map_err(|e| format!("{}: {e}", payment.display()))?;
-            println!("{}", User::new(&at, Some(&to), &key)?.accept(serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", payment.display()))?)?);
+        LedgerCmd::Review { at, request } => payment::View::load(&at)?.review(&request)?,
+        LedgerCmd::Pay { at, key, payee, lamports, request, reference, max_fee } => {
+            let payee = root_of("--payee", &payee)?;
+            if let Some(file) = request {
+                payment::View::load(&at)?.pay(&file, &key, payee, lamports, &reference.ok_or("--reference is required")?, max_fee.unwrap_or(0))?;
+            } else {
+                let act = User::new(&at, Some(""), &key)?.pay(payee, lamports)?;
+                println!("{}", serde_json::to_string(&act).map_err(|e| e.to_string())?);
+            }
         }
+        LedgerCmd::Accept { at, to, key, request, payment } => {
+            if let Some(file) = request {
+                payment::View::load(&at)?.finish(&file, &payment, Some(&to))?;
+            } else {
+                println!("{}", User::new(&at, Some(&to), &key.ok_or("--key is required")?)?.accept(payment::read(&payment)?)?);
+            }
+        }
+        LedgerCmd::Receipt { at, request, payment } => payment::View::load(&at)?.finish(&request, &payment, None)?,
         LedgerCmd::Withdraw { at, to, key, lamports, solana } => {
             let u = User::new(&at, Some(&to), &key)?;
             match solana {

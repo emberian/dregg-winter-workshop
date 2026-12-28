@@ -54,14 +54,50 @@ solana-squared ledger withdraw $L --key you.key --lamports 5000000 --solana <add
 
 One secret makes other keys in each ledger, so your account has another address in each: `open` prints it. Beside the secret's file the program keeps which keys have signed (`you.key.signed`). **Do not lose that file, and do not use the secret from two machines at once**: a key that signs twice gives itself away.
 
-A payment needs both holders, as everywhere in Solana²:
+### Pay an invoice on a child ledger
+
+Bob wants 50,000,000 lamports from Alice for order 14. Both have run `ledger open` in the same child. Each sets `CHILD` to the path printed by `ledger new`, such as `<outer>/<inner>`. They confirm each other's **child account addresses** independently and set `ALICE` and `BOB` to those addresses. Alice needs enough lamports there.
+
+Use a trusted local `network.toml` for a network with recursive proof roots and its matching verifier files. The node supplies account openings. The CLI checks them against the finalized vault through the Solana RPC in the manifest or your own `SOLANA_SQUARED_L1_RPC_URL`. Choose that RPC independently of the node and the invoice. Only the operator's address is needed to submit.
+
+1. Bob signs the exact credit and sends Alice the resulting file by any channel. He keeps his original.
+
+   ```sh
+   solana-squared ledger request $N --in "$CHILD" --key bob.key --payer "$ALICE" \
+     --lamports 50000000 --reference "order 14" > request.json
+   ```
+
+2. Alice verifies Bob's signature and reviews the recipient, reference, fee and total debit. She enters the agreed details herself when she pays. She sends Bob `answer.json`.
+
+   ```sh
+   solana-squared ledger review $N --in "$CHILD" --request request.json
+   solana-squared ledger pay $N --in "$CHILD" --key alice.key --request request.json \
+     --payee "$BOB" --lamports 50000000 --reference "order 14" --max-fee 0 > answer.json
+   ```
+
+3. Bob checks the answer against his original and sends the jointly signed payment to the child operator. Anyone with both files can do this. Neither file gives the operator a key.
+
+   ```sh
+   solana-squared ledger accept $N --in "$CHILD" --to "$OPERATOR" \
+     --request request.json --payment answer.json
+   ```
+
+4. Submission only puts the payment in line. After the operator proves the batch and the parent settles it, either party can check the receipt without contacting the operator.
+
+   ```sh
+   solana-squared ledger receipt $N --in "$CHILD" --request request.json --payment answer.json
+   ```
+
+The invoice and answer are public. Use a short, unique reference without private details. Both `--fee` on the request and `--max-fee` on payment default to zero. An agreed child fee comes out of Alice's account on top of the credit. The operator pays the parent proof fee separately.
+
+Each signature uses a one-time key. Once both have signed, the payment may settle even if nobody tells you. If a submission is interrupted, check the receipt and reuse the same two files. The ledger can take that transaction only once. If the node is ahead of the finalized vault, let it catch up. Check promptly, before either account is used again. The receipt checks the transaction and both resulting balances and nonces, so a later movement may make the exact effects impossible to confirm from the current state. A missing receipt alone is no reason to sign a replacement.
+
+For a direct payment without an invoice, Alice signs first and Bob signs the credit at acceptance.
 
 ```sh
-solana-squared ledger pay    $N --in <account> --key you.key --payee <account> --lamports 50000000 > payment.json
-solana-squared ledger accept $L --key them.key --payment payment.json
+solana-squared ledger pay $N --in "$CHILD" --key alice.key --payee "$BOB" --lamports 50000000 > payment.json
+solana-squared ledger accept $N --in "$CHILD" --to "$OPERATOR" --key bob.key --payment payment.json
 ```
-
-`pay` sends nothing: it prints the payment, for whoever is paid to sign as well and hand in.
 
 **What you sign.** A deposit, or a withdrawal to an account above, is part of one transaction above with the whole inner batch in its digest. Whoever runs the ledger makes and proves the batch first and then shows you what it is of. The program checks that it takes what you asked and no more, and signs. If the network has moved on by then, it asks again.
 

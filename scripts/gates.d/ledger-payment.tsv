@@ -1,0 +1,1 @@
+ledger-payment	solana-squared-node	test:ledger_payment	-	named_child_payment	light	-	--nocapture
