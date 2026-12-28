@@ -213,10 +213,11 @@ export class Names {
       if (!unblinded) throw new Error("Directory seats were busy or unavailable.");
 
       const got = await down();
-      if (path.length || "ended" in got) return got;
-      // The one record is asked for as well: the answer has its edge label, and is held against the snapshot's.
+      if (path.length) return got;
+      // The one record is asked for as well: the answer has its edge label, and is held against the snapshot's. It is asked for where there is none too, or the node would know that there is none.
       const query = (await m.call({ v2: { ask: { random: random() } } })).blob;
       const reply = await this.#octets(node, "/names/v2/ask/" + snapPin, query);
+      if ("ended" in got) return got;
       const opened = (await m.call<V2Opened>({ v2: "finish" }, reply)).ok;
       if (opened.step !== "opened" || !opened.pinned || opened.principal !== got.owner || opened.sequence !== got.changes) throw new Error("The directory reply did not verify.");
       return { ...got, petname: opened.petname ?? null, warning: opened.warning ?? null, ...(opened.edgeLabel != null ? { edge_label: opened.edgeLabel } : {}) };
