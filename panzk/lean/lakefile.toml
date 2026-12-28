@@ -122,6 +122,12 @@ root = "VerifierEmit"
 name = "hiding-leg-emit"
 root = "PanZk.Zkvm.HidingLegEmit"
 
+# scripts/check-flow-owner-parity.sh runs this test through the interpreter.
+# This avoids native initialization of unrelated compiled books.
+[[lean_lib]]
+name = "FlowOwnerReplay"
+roots = ["PanZk.Zkvm.SolanaSquaredPool5FlowClearParity"]
+
 [[lean_exe]]
 name = "panzk-transparent320-emit"
 root = "Transparent320Emit"
