@@ -66,7 +66,8 @@ try {
     const net = { flow: { size: "4096", base: "4096", step: "4096" }, rpc: "devnet", sealers: "aa" };
     const [batches, advance] = createSignal(1);
     const chain = {
-      state: () => ({ of: {}, batches: String(batches()) }), url: () => location.origin, network: () => net, status: () => ({}),
+      state: () => ({ of: {}, slot: "1", batches: String(batches()) }), url: () => location.origin, network: () => net,
+      link: () => ({ is: "up" }), status: () => ({ settled_by: "proof" }),
       runs: () => ({ markets: true }), settles: n => ({ done: n < 5, seconds: 1 }), transport: () => undefined,
     };
     const calls = [];
@@ -185,7 +186,7 @@ try {
       dispose();
     }
 
-    const hall = { address: "ab", stores: ["a1", "a2"], batch: "1", closes: "4", ended: [], resolved: [], waiting: [], quotes: [],
+    const hall = { address: "ab".repeat(32), proofMode: "l1_proof", stores: ["a1", "a2"], batch: "1", closes: "4", ended: [], resolved: [], waiting: [], quotes: [],
       market: { goods: [{ name: "First" }, { name: "Second" }], most: "10", levels: 100, level: "1000000" } };
     chain.node = () => ({ markets: async () => {
       if (batches() === 2) throw Error("offline");
@@ -210,6 +211,31 @@ try {
     }
     dispose();
 
+    // The URL, slot, batch and account can all be reused after a deployment changes.
+    {
+      const [network, change] = createSignal({ ...net, anchor: "first" });
+      const row = { venue: "hall", address: hall.address, proofMode: "l1_proof" };
+      const market = { hall, slot: "1", claims: [], books: [], gives: { to: [] } };
+      let delayed;
+      const changing = { ...chain, network, node: () => ({ markets: () => {
+        switch (network().anchor) {
+          case "first": return new Promise(resolve => { delayed = resolve; });
+          case "second": return Promise.resolve({ ...market, venueProofs: [row, { ...row, proofMode: "unproved" }] });
+          default: return Promise.resolve({ ...market, venueProofs: [row] });
+        }
+      } }) };
+      dispose = render(() => Markets({ chain: changing, session, kind: "hall", address: hall.address, at: "", tools: () => null }), root);
+      await tick();
+      change({ ...net, anchor: "second" }); await tick();
+      const readOnly = () => !form() && root.innerText.includes("Trading needs current proof support") && root.innerText.includes("Store accounts");
+      check("conflicting proof rows preserve only the market readout", readOnly());
+      delayed({ ...market, venueProofs: [row] }); await tick();
+      check("an old network reply cannot unlock the same address", readOnly());
+      change({ ...net, anchor: "third" }); await tick();
+      check("the exact account with a fresh proof has a real order form", !!form() && !form().closest("[inert]"));
+      dispose();
+    }
+
     // The house has placed nothing yet, and another visitor's order waits: the house's offers still meet the next one, as `MarketQuote::Hall` has it.
     advance(5);
     hall.quotes = [{ sell: true, basket: [0, 1], limit: "40000000", lots: "9" }];
@@ -221,13 +247,13 @@ try {
     hall.quotes = []; hall.waiting = [];
 
     // An extension that is set to another network has an address, and no ledger for this one: each of these throws before it makes a promise.
-    const claims = { name: "Two legs", notes: "n", sets: "0", outcome: null, now: "5", reads: "rule", hall: null,
+    const claims = { proofMode: "l1_proof", name: "Two legs", notes: "n", sets: "0", outcome: null, now: "5", reads: "rule", hall: null,
       watch: { asks: { of: "last" }, count: 1, from: "9", until: "9", every: "1", taken: 0, given: null },
-      of: { address: "cd", legs: ["No", "Yes"], q: "1000", shape: { ranges: { cuts: ["1"] } }, deadline: "9", hall: null } };
+      of: { address: "cd".repeat(32), legs: ["No", "Yes"], q: "1000", shape: { ranges: { cuts: ["1"] } }, deadline: "9", hall: null } };
     const markets = { hall, slot: "1", claims: [claims], books: [], clmm: { address: "ef", ticks: [], ranges: [] }, gives: { to: ["here"], lamports: "3", tokens: "4" } };
     chain.node = () => ({ markets: async () => markets, marketQuote: async ({ at }) => ({ pays: at.map(() => ["1", "2"]) }) });
     const apart = () => { throw Error("The wallet is pinned to another network."); };
-    for (const [kind, address, shows] of [["hall", hall.address, "Place an order"], ["claims", "cd", "Your claims"]]) {
+    for (const [kind, address, shows] of [["hall", hall.address, "Place an order"], ["claims", "cd".repeat(32), "Your claims"]]) {
       dispose = render(() => Markets({ chain, session: { ...session, elsewhere: () => "Other", view: () => undefined, accountKey: apart, ledger: apart }, kind, address, at: "", tools: () => null }), root);
       await tick(); await tick();
       check("a wallet on another network leaves the page of the " + kind, !!el(`[aria-label="${shows}"]`) && !root.innerText.includes("Get test money\n"));
@@ -237,7 +263,7 @@ try {
     const [who, become] = createSignal("a1");
     let answer;
     ledger = { ...ledger, claimsIn: () => who() === "a1" ? Promise.resolve([{ leg: 1, amount: "7" }]) : new Promise(resolve => { answer = resolve; }) };
-    dispose = render(() => Markets({ chain, session: { ...session, me: () => ({ address: who(), publicKey: who() }) }, kind: "claims", address: "cd", at: "", tools: () => null }), root);
+    dispose = render(() => Markets({ chain, session: { ...session, me: () => ({ address: who(), publicKey: who() }) }, kind: "claims", address: "cd".repeat(32), at: "", tools: () => null }), root);
     await tick(); await tick();
     const own = () => el('[aria-label="Your claims"]').innerText;
     check("claims of the open wallet", own().includes("7 of Yes"));
@@ -266,7 +292,7 @@ try {
       marketQuote: async ({ at }) => ({ pays: at.map(() => ["1000", "0"]) }),
     });
     dispose = render(() => Markets({ chain, session: { ...session, me: () => ({ address: "a1", publicKey: "a1" }) },
-      kind: "claims", address: "cd", at: "", tools: () => null }), root);
+      kind: "claims", address: "cd".repeat(32), at: "", tools: () => null }), root);
     await tick();
     const claimButton = prefix => [...root.querySelectorAll('[aria-label="Your claims"] button')].find(b => b.innerText.startsWith(prefix));
     for (let i = 0; i < 25; i++) {
@@ -283,8 +309,26 @@ try {
     check("unrelated batches do not starve Redeem", reads === started && !claimButton("Redeem").disabled);
     heldScan = false;
     claimButton("Redeem").click(); await tick();
-    check("redeem the remaining five of the winning leg once", paid?.join("/") === "cd/0/5/0" && !claimButton("Redeem") && own().includes("5 of Yes"));
+    check("redeem the remaining five of the winning leg once", paid?.join("/") === claims.of.address + "/0/5/0" && !claimButton("Redeem") && own().includes("5 of Yes"));
     dispose();
+
+    // A failed issuer read retains the old public data without retaining permission to write.
+    {
+      const { directory, directoryReadiness } = await import("/src/objects.ts");
+      const account = "11".repeat(32), rows = [{ venue: "credentials", address: account, proofMode: "l1_proof" }];
+      let silent = false;
+      const issuer = { ...chain, runs: () => ({ credentials: true }),
+        state: () => ({ ...chain.state(), of: null, venueProofs: rows }),
+        node: () => ({ credentials: async () => { if (silent) throw Error("offline"); return { account }; } }),
+      };
+      const dir = directory(issuer);
+      await tick();
+      check("the current issuer can enroll", directoryReadiness(issuer, "credentials") === "available");
+      silent = true;
+      await dir.refreshIssuer();
+      check("a stale issuer stays visible without enrollment", dir.issuer()?.account === account &&
+        directoryReadiness(issuer, "credentials") === "unknown");
+    }
 
     // Start with no indexed home so the test needs no external service.
     const { NetworkList } = await import("/src/views/ledger.tsx");
@@ -468,7 +512,7 @@ try {
     check("proof frontier links last settled batch", el('a[href="#/network/batch/3"]'));
     const { flowProof } = await import("/src/lib/settlement.ts");
     const row = { venue: "flowCurve", address: b, proofMode: "l1_proof" };
-    const hasFlow = (of, ...venueProofs) => flowProof({ of: { account: b, ...of }, venueProofs });
+    const hasFlow = (of, ...venueProofs) => flowProof({ of: { account: b, ...of }, ...(venueProofs.length ? { venueProofs } : {}) });
     check("only the notes account's private order proof enables swaps", hasFlow({}, row) && hasFlow({ proofMode: "l1_proof" }) &&
       !hasFlow({}, { ...row, address: a }) && !hasFlow({}, { ...row, venue: "swapClear" }) && !hasFlow({}, row, row) &&
       !hasFlow({ proofMode: "circuit_checked" }, row) && !hasFlow({ proofMode: "l1_proof" }, { ...row, proofMode: "committee_checked" }));

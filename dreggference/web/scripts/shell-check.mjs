@@ -141,6 +141,10 @@ async function clearingChecks() {
       !await page.getByRole("button", { name: /^(Post limit|Tap out|Tap out one|Exit all|Buy base|Sell base|Quote sweep|Buy these lots|Sell these lots|Submit signed action)$/ }).count() && await fit());
     data["/markets"].darkLadder.proofMode = "l1_proof";
     await page.reload();
+    await page.getByText(/requires an L1 proof/).first().waitFor();
+    check("a ladder ahead of the current state cannot trade", !await button("Quote sweep").count());
+    data["/state"].slot = data["/markets"].slot;
+    await page.reload();
     await button("Quote sweep").waitFor();
     check("proved darkLadder offers sweeps and withholds post/tap-out buttons",
       await button("Quote sweep").isVisible() &&
@@ -430,8 +434,8 @@ try {
       first: "00".repeat(8), circuit: "00".repeat(8), cost: "6", rows: "2", steps: "2", reads: "0", released: "20000000", principal: "10000000", bounty: "400",
       nonce: "3", lamports: "10000400" }];
     const provenPage = await open("/#/apps/contract", "light", { width: 390, height: 820 }, capture);
-    await provenPage.getByText(/Settled in L1 batch proof/).first().waitFor();
-    check("proven contract page shows L1 proof settlement", await provenPage.locator("main").innerText().then(t => t.includes("Settled in L1 batch proof")));
+    await provenPage.getByText(/Node reports L1 batch proof support/).first().waitFor();
+    check("proven contract page shows L1 proof settlement", await provenPage.locator("main").innerText().then(t => t.includes("Node reports L1 batch proof support")));
     await provenPage.context().close();
     Object.assign(data["/network"], { contracts: false, provenContracts: true, provenTreasuries: true });
     const treasury = await open("/#/apps/treasury/new", "light", { width: 390, height: 820 }, capture, true);

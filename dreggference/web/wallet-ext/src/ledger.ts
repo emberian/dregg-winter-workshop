@@ -5,7 +5,7 @@
 // The node is not believed: a state counts when the pinned committee signed its header, and an account when it opens under that header.
 // The list of notes is the node's word. One that is made up cannot be spent, and one kept back is missing here.
 import { type SavedTab, closeFields, nonce as tabNonce, readTick, request as tabRecipient } from "./payword.ts";
-import { actionReadiness, publicHallReady, registrationReadiness, sameDeployment, snapshotMethod, venueMode } from "./readiness.ts";
+import { actionReadiness, canOpenBook, publicHallReady, registrationReadiness, sameDeployment, snapshotMethod, venueMode } from "./readiness.ts";
 import { flowQuote } from "../../src/flow-order.ts";
 import { type ClaimsEnded, type Contract, type DarkLadder, type HallResult, type LadderClear, type LeasePayment, type Markets, type Agent, Node, type NodeAccount, type NodeBatch, type NameV2Op, type NodeNamesV2, type NodeState, NotTaken, type ProgramQuote, type PolytopeCover, type ProofMode, SIGNED_FOR, Solana, U64, Unanswered, Unconfirmed, unconfirmed, type VenueProof, type VenueSettlement, type VenueStatus, actionJson, behindRelays, privateNodeUrl, words } from "./node.ts";
 import { polytopeClosedCommitment, polytopeEscrow, polytopeHalfCommitment } from "./polytope.ts";
@@ -1727,7 +1727,7 @@ export class Ledger {
   fund(contract: string, principal: bigint, bounty: bigint): Promise<Entry> {
     return this.#do("Paid into a contract", async () => {
       const { contract: c, venueProofs } = await this.#contract(contract);
-      this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract));
+      this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract, "bounty"));
       const a = await this.#mine();
       const seq = await this.#update(a, principal + bounty, FEE, { fund: { contract } }, undefined,
         { kind: "bounty_fund", address_hex: contract, principal: new U64(principal), bounty: new U64(bounty), fee: new U64(FEE), from: words(await this.here()), from_new_commitment: words(PLAIN) });
@@ -1739,7 +1739,7 @@ export class Ledger {
   improve(contract: string, next: { circuit: string; cost: bigint; certificate: string }): Promise<Entry> {
     return this.#do("Offered a contract a circuit", async () => {
       const { contract: c, venueProofs } = await this.#contract(contract);
-      this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract));
+      this.#requireProofVenue("bounty", venueMode(c.proofMode, venueProofs, contract, "bounty"));
       const a = await this.#mine();
       const saved = BigInt(c.cost) > next.cost ? BigInt(c.cost) - next.cost : 0n, whole = saved * BigInt(c.reward), prize = whole < BigInt(c.bounty) ? whole : BigInt(c.bounty);
       const action = { kind: "bounty_improve", address_hex: contract, next_circuit_code_hex: next.circuit, zolean_cert_hex: next.certificate, to: words(await this.here()), to_new_commitment: words(PLAIN) };
@@ -2619,9 +2619,7 @@ export class Ledger {
       const address = shared ? shared.address : book ? book.address : (await node.marketQuote<{ address: string }>({ venue: "own_book", maker: here })).address;
       if (qty > 0n) {
         if (book) await this.#requireAction(n, node, before, "orderbook", address, book, m);
-        // A new book has no row yet. Its creation mode and quoted address are specific to this operation.
-        else if (mode !== "l1_proof" || !before.slot || before.slot !== m.slot || m.l1Proved === false ||
-          actionReadiness(await this.#actionMethod(n, node, before), "orderbook", address, { proofMode: mode }) !== "available")
+        else if (!canOpenBook(await this.#actionMethod(n, node, before), before, m, address, !!shared))
           throw new Error("Cannot open a book without current proof support.");
       }
       if (at < 0) throw new Error("Your book has eight offers, and room for no more. Take one out first.");

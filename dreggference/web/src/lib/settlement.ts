@@ -71,14 +71,14 @@ export function venueTakesActs(
 }
 
 const labels = {
-  l1_proof: "Settled in L1 batch proof",
-  circuit_checked: "Verified by venue circuit",
+  l1_proof: "Node reports L1 batch proof support",
+  circuit_checked: "Node reports a venue circuit check",
   unproved: "Outside the L1 batch proof",
 } satisfies Record<ProofMode, string>;
 
 const unprovedLabels = {
   l1_proof: "No L1 settlement proof",
-  circuit_checked: "Verified by venue circuit (no L1 settlement proof)",
+  circuit_checked: "Node reports a venue circuit check (no L1 settlement proof)",
   unproved: "No settlement proof",
 } satisfies Record<ProofMode, string>;
 
@@ -95,11 +95,12 @@ export function settlementLabel(mode: unknown, l1Proved?: boolean): string {
 
 /** Keep the mode with the exact snapshot used to display the position, including after a node switch. */
 export function venueSettlement(t: Thing, l1Proved?: boolean): string | undefined {
+  const reported = (v?: VenueStatus | null) => settlementLabel(v?.proofMode, l1Proved === false ? false : v?.l1Proved);
   switch (t.kind) {
-    case "pool": case "proved": return settlementLabel(t.holds?.proofMode, l1Proved ?? t.holds?.l1Proved);
+    case "pool": case "proved": return reported(t.holds);
     case "notes": case "clmm": case "book": case "hall": case "claims":
     case "dark-ladder": case "scoring-dealer": case "polytope-margin": case "autopoietic-venue":
-    case "contract": case "kernel": return settlementLabel(t.of.proofMode, l1Proved ?? (t.of as { l1Proved?: boolean }).l1Proved);
+    case "contract": case "kernel": return reported(t.of);
     default: return undefined;
   }
 }

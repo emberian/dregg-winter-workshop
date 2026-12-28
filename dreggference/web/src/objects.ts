@@ -236,13 +236,17 @@ function make(chain: Chain) {
     return { network, batches: s.batches, things, markets, house: markets?.house ?? null, silent };
   });
   // The issuer can be unavailable while the account index is complete.
+  type IssuerRead = { network: ReturnType<Chain["network"]>; batches: string | undefined; result: NodeDesk | { error: string } };
   const [desk, { refetch: refreshIssuer }] = createResource(
     () => chain.network() && chain.runs().credentials && chain.state() ? chain.url() + "/" + chain.state()!.batches : undefined,
-    async (_, { value }: { value: { network: ReturnType<Chain["network"]>; result: NodeDesk | { error: string } } | undefined }) => {
-      const network = chain.network();
-      // One reading that fails leaves what was read last: a page that is emptied for it loses the visitor's form, and what came of a vote or a claim.
-      try { return { network, result: await chain.node().credentials() }; }
-      catch (e) { return value?.network === network && value && !("error" in value.result) ? value : { network, result: { error: said(e) } }; }
+    async (_, { value }: { value: IssuerRead | undefined }): Promise<IssuerRead> => {
+      const network = chain.network(), batches = chain.state()?.batches;
+      try { return { network, batches, result: await chain.node().credentials() }; }
+      catch (e) {
+        // Keep the last read for display. It cannot authorize another enrollment, vote or claim.
+        const result = value && value.network === network && !("error" in value.result) ? value.result : { error: said(e) };
+        return { network, batches: undefined, result };
+      }
     },
   );
   const issuerResult = () => desk.latest?.network === chain.network() ? desk.latest?.result : undefined;
@@ -283,6 +287,7 @@ function make(chain: Chain) {
     /** Whether the list was read at all yet. */
     read: () => current() !== undefined,
     loading: () => got.loading,
+    issuerFresh: () => !desk.loading && !!issuer() && desk.latest?.batches === chain.state()?.batches,
     fresh: () => !got.loading && !!current() && current()?.batches === chain.state()?.batches,
     retry: () => void refetch(),
     /** What did not answer when it was asked: of those nothing is known, which is not that there is none. */
@@ -310,11 +315,13 @@ export function directoryReadiness(chain: Chain, venue: DirectoryService): Readi
   const method = actionMethod(chain);
   if (method !== "proof") return method;
   const dir = directory(chain), state = chain.state();
-  if (!state || !dir.fresh()) return "unknown";
+  if (!state) return "unknown";
+  if (venue === "credentials") return dir.issuerFresh()
+    ? actionReadiness(method, venue, dir.issuer()?.account, undefined, state) : "unknown";
+  if (!dir.fresh()) return "unknown";
   const account = dir.all().find(t => t.kind === "directory");
   if (venue === "directoryV2") return registrationReadiness(method, state, account?.names);
-  const key = venue === "credentials" ? dir.issuer()?.account : account?.studio?.key_hex;
-  return actionReadiness(method, venue, key, undefined, state);
+  return actionReadiness(method, venue, account?.studio?.key_hex, undefined, state);
 }
 
 export function directoryWrite(chain: Chain, venue: DirectoryService): boolean {

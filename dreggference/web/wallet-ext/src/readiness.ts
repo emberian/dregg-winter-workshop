@@ -33,11 +33,12 @@ export function snapshotMethod(network: Flags, status: Flags & {
   if (!status) return "unknown";
   const method = settlementMethod(network, status);
   if (method !== "proof") return method;
-  if (status?.vault?.frozen || (state.l1Proved !== undefined && state.l1Proved !== true)) return "unknown";
+  if (status.vault?.frozen || (state.l1Proved !== undefined && state.l1Proved !== true)) return "unknown";
+  if (typeof state.batches !== "string" || !/^(0|[1-9][0-9]*)$/.test(state.batches)) return "unknown";
   // New nodes report the exact state served to wallets, even when their
   // latest certified header has advanced beyond that snapshot.
-  const batches = status?.batches !== undefined ? status.batches :
-    status?.certified_seq === undefined ? undefined : (status.certified_seq ?? -1) + 1;
+  const batches = status.batches !== undefined ? status.batches :
+    status.certified_seq === undefined ? undefined : (status.certified_seq ?? -1) + 1;
   if (batches !== undefined && (!Number.isSafeInteger(batches) || state.batches !== String(batches))) return "unknown";
   return "proof";
 }
@@ -82,6 +83,19 @@ export function actionReadiness(method: Method, venue: string, address: string |
   return mode === "unproved" || mode === "circuit_checked" ? "unsupported" : "unknown";
 }
 
+/** A first offer opens an account. The node advertises the creation
+ * mode separately and only lists orderbook rows for existing books. */
+export function canOpenBook(method: Method, state: NodeState | undefined, markets: Markets, address: string, shared: boolean) {
+  const offer = shared ? markets.openSharedBook : { address, proofMode: markets.ownBookProofMode };
+  if (!state?.slot || state.slot !== markets.slot || !offer || offer.address !== address || offer.proofMode !== "l1_proof") return false;
+  if (markets.books.some(b => b.address === address)) return false;
+  for (const s of [state, markets]) {
+    if (s.l1Proved !== undefined && s.l1Proved !== true) return false;
+    if (s.venueProofs !== undefined && (!Array.isArray(s.venueProofs) || s.venueProofs.some(r => r?.address === address))) return false;
+  }
+  return actionReadiness(method, "orderbook", address, { address, proofMode: offer.proofMode }) === "available";
+}
+
 /** The bid goes to the public hall. Its issuer and the private market it
  * follows are different accounts and cannot supply the hall's row. */
 export function publicHallReady(method: Method, state: NodeState, markets: Markets, listing: BearerPartition): boolean {
@@ -94,7 +108,14 @@ export function publicHallReady(method: Method, state: NodeState, markets: Marke
 export function registrationReadiness(method: Method, state: Snapshot, names: Pick<NodeNames, "key_hex" | "v2"> | null | undefined): Readiness {
   if (method !== "proof") return method;
   if (names?.v2 === null) return "awaiting_setup";
-  if (!names?.v2 || typeof names.v2 !== "object" || Array.isArray(names.v2)) return "unknown";
+  const setup = names?.v2;
+  if (!names || !setup || typeof setup !== "object") return "unknown";
+  // The node uses a JSON number for nextSlot. Older clients serialize it as a decimal string.
+  const slot: unknown = setup.nextSlot;
+  if (typeof slot === "number" ? !Number.isSafeInteger(slot) || slot < 0 :
+      typeof slot !== "string" || !/^(0|[1-9][0-9]*)$/.test(slot)) return "unknown";
+  if (!/^[0-9a-f]{64}$/.test(setup.scope) || !/^[0-9a-f]{64}$/.test(setup.snapshot) ||
+      !/^[0-9a-f]{100}$/.test(setup.dirStateCommit)) return "unknown";
   return actionReadiness(method, "directoryV2", names.key_hex, undefined, state);
 }
 

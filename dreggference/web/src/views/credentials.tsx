@@ -4,8 +4,7 @@ import { For, Match, Show, Switch, createMemo, createResource, createSignal, onC
 import type { Review } from "../../wallet-ext/src/core";
 import { type Act, type Credential, type NodeDesk, type Policy, demoAttributes, policyOf } from "../../wallet-ext/src/credentials";
 import { partsOf } from "../admission";
-import { directoryProof } from "../lib/directory_proof";
-import { type Door, directory, doors as doorIds, recordLink } from "../objects";
+import { type Door, directory, directoryWrite, doors as doorIds, recordLink } from "../objects";
 import { RecordLink } from "./explorer/parts";
 import type { Chain } from "../chain";
 import { base58, count, said, size, sol, some } from "../format";
@@ -36,8 +35,7 @@ type Whole = Awaited<ReturnType<Session["credentials"]["whole"]>>;
 export function Credentials(p: { chain: Chain; session: Session; at: string }) {
   const { chain, session } = p;
   const { issuerResult: current, issuer: now, refreshIssuer: refetch, issuerLoading } = directory(chain);
-  const writable = () =>
-    chain.runs().proved && chain.status()?.settled_by === "proof" && directoryProof(chain.state(), now()?.account, "credentials");
+  const writable = () => directoryWrite(chain, "credentials");
   const [device, setDevice] = createSignal(false);
   const doors = () => doorIds.filter(d => now()?.venues[d] != null);
   const door = (): Door => doors().find(id => id === p.at) ?? "faucet";

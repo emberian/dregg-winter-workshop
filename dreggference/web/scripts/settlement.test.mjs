@@ -4,20 +4,21 @@ import assert from "node:assert/strict";
 import { isCoverVerified, settlementLabel, takesActs, unprovedNotice, venueProofMode, venueSettlement, venueTakesActs } from "../src/lib/settlement.ts";
 
 test("settlement badges distinguish L1 proofs, circuit checks and unproved routes", () => {
-  assert.equal(settlementLabel("l1_proof"), "Settled in L1 batch proof");
-  assert.equal(settlementLabel("circuit_checked"), "Verified by venue circuit");
+  assert.equal(settlementLabel("l1_proof"), "Node reports L1 batch proof support");
+  assert.equal(settlementLabel("circuit_checked"), "Node reports a venue circuit check");
   assert.equal(settlementLabel("unproved"), "Outside the L1 batch proof");
   assert.equal(settlementLabel("indicative_only"), "Settlement mode not reported by node");
 });
 
 test("unproved L1 vaults never present a venue as proof-settled", () => {
-  assert.equal(settlementLabel("circuit_checked", false), "Verified by venue circuit (no L1 settlement proof)");
+  assert.equal(settlementLabel("circuit_checked", false), "Node reports a venue circuit check (no L1 settlement proof)");
   assert.equal(settlementLabel("unproved", false), "No settlement proof");
+  assert.equal(venueSettlement({ kind: "clmm", of: { proofMode: "l1_proof", l1Proved: false } }, true), "No L1 settlement proof");
   // Even a contradictory l1_proof label on an unproved vault is downgraded.
   assert.equal(settlementLabel("l1_proof", false), "No L1 settlement proof");
   assert.equal(
     venueSettlement({ kind: "clmm", of: { proofMode: "circuit_checked", l1Proved: false } }),
-    "Verified by venue circuit (no L1 settlement proof)",
+    "Node reports a venue circuit check (no L1 settlement proof)",
   );
   assert.equal(
     venueSettlement({ kind: "pool", holds: { proofMode: "l1_proof", l1Proved: false } }),
@@ -25,7 +26,7 @@ test("unproved L1 vaults never present a venue as proof-settled", () => {
   );
   assert.equal(
     venueSettlement({ kind: "dark-ladder", of: { proofMode: "l1_proof", l1Proved: true } }),
-    "Settled in L1 batch proof",
+    "Node reports L1 batch proof support",
   );
 });
 
@@ -86,7 +87,7 @@ test("venueProofMode takes weaker mode on conflict, autopoietic-venue labels, an
   assert.equal(venueProofMode("l1_proof", rows, unprovedAddr, "autopoieticVenue"), "unproved");
   assert.equal(venueTakesActs(true, "l1_proof", rows, unprovedAddr, "autopoieticVenue", true), false);
   assert.equal(venueSettlement({ kind: "autopoietic-venue", of: { proofMode: "unproved", l1Proved: true } }), "Outside the L1 batch proof");
-  assert.equal(venueSettlement({ kind: "autopoietic-venue", of: { proofMode: "l1_proof", l1Proved: true } }), "Settled in L1 batch proof");
+  assert.equal(venueSettlement({ kind: "autopoietic-venue", of: { proofMode: "l1_proof", l1Proved: true } }), "Node reports L1 batch proof support");
   assert.equal(isCoverVerified("l1_proof", true), true);
   assert.equal(isCoverVerified("circuit_checked", true), true);
   assert.equal(isCoverVerified("circuit_checked", true, true), false, "circuit_checked is not verified on a proof network");

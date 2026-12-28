@@ -7,7 +7,8 @@ import { TOKEN, base58, count, decimal, ms, said, short, sol, some, token, units
 import { recordQuoteMs } from "../lens";
 import { matchingHallOrders, priceOf, quoteCombinatorialHallLocal } from "../quoting";
 import { ORDER_FEE, publicQuotes, type PublicQuote } from "../lib/public_quotes";
-import { marketReady, venueTakesActs } from "../lib/settlement";
+import { canOpenBook, publicHallReady } from "../../wallet-ext/src/readiness";
+import { actionMethod, marketReady } from "../lib/settlement";
 import type { Session } from "../session";
 import { checkResult } from "../../wallet-ext/src/ledger";
 import type { HallOrder, HallResult, Markets as All } from "../../wallet-ext/src/node";
@@ -66,26 +67,28 @@ export function Markets(p: {
       default: return false;
     }
   };
-  // The node takes no order there, so no form is shown that would send one.
-  const closed = (a: All) => {
-    const proved = chain.runs().proved || chain.status()?.settled_by === "proof";
-    const vp = a.venueProofs?.length ? a.venueProofs : chain.state()?.venueProofs;
-    if (kind === "new") return proved;
-    if (kind === "hall") return !venueTakesActs(proved, a.hall.proofMode, vp, a.hall.address, "hall", a.hall.l1Proved);
-    if (kind === "clmm") return !venueTakesActs(proved, a.clmm.proofMode, vp, a.clmm.address, "clmm", a.clmm.l1Proved);
-    if (kind === "book") {
-      const b = a.books.find(x => x.address === address);
-      return !venueTakesActs(proved, b?.proofMode, vp, b?.address ?? address, "orderbook", b?.l1Proved);
+  // During a refresh the old draft stays mounted inside the inert section.
+  // Only the current account and operation can reopen it after the reply.
+  const closed = createMemo((previous: boolean) => {
+    const a = m();
+    if (!a) return true;
+    if (refreshing()) return previous;
+    switch (kind) {
+      case "hall": return !marketReady(chain, a, "hall", address, a.hall);
+      case "clmm": return !marketReady(chain, a, "clmm", address, a.clmm);
+      case "book": return !marketReady(chain, a, "orderbook", address, a.books.find(b => b.address === address));
+      case "claims": return !marketReady(chain, a, "claims", address, a.claims.find(c => c.of.address === address));
+      default: return true;
     }
-    if (kind === "claims") {
-      const c = a.claims.find(x => x.of.address === address);
-      return !venueTakesActs(proved, c?.proofMode, vp, c?.of.address ?? address, "claims", c?.l1Proved);
-    }
-    return false;
+  }, true);
+  const publicHalls = (a: All) => {
+    const s = chain.state();
+    if (kind !== "claims" || !s || !chain.network()?.oneTime) return [];
+    return (a.bearerPartitions ?? []).filter(v => v.basisOf === address &&
+      publicHallReady(actionMethod(chain), s, a, v)).map(v => v.hall!.address);
   };
   const tools = (a: All) => kind !== "new" && (
-    !chain.runs().proved
-    || !!a.darkLadder
+    !!a.darkLadder
     || (a.autopoieticVenues?.length ?? 0) > 0
     || (a.polytopeCovers?.length ?? 0) > 0
     || a.claims.some(c => !!c.dealer)
@@ -145,28 +148,28 @@ export function Markets(p: {
           </Show>
           <WayOut session={session} into="trade" />
         </section></Show>
-        <For each={kind === "claims" ? (x().bearerPartitions ?? []).filter(v => v.basisOf === address && v.proofMode === "l1_proof" &&
-          v.hall?.proofMode === "l1_proof" && x().venueProofs?.some(a => a.venue === "hall" && a.address === v.hall!.address && a.proofMode === "l1_proof")
-        ).map(v => v.hall!.address) : []}>{id => <PublicBid session={session} all={x()} id={id} ready={!!ready()} />}</For>
-        <Show when={closed(x())}><p class="notice" role="status">
-          <Show when={kind === "claims" && x().claims.some(c => c.of.address === address && c.dealer?.proofMode === "l1_proof")}
-            fallback={<>{kind === "claims" ? "Private claims below are outside the L1 batch proof." : "This market is outside the L1 batch proof."} <a href="#/markets/notes">Trade where you can</a></>}>
+        <For each={publicHalls(x())}>{id => <PublicBid session={session} all={x()} id={id} ready={!!ready()} />}</For>
+        <Show when={closed()}><p class="notice" role="status">
+          <Show when={kind === "claims" && x().claims.some(c => c.of.address === address &&
+            marketReady(chain, x(), "scoringDealer", c.dealer?.address, c.dealer))}
+            fallback={<>{kind === "claims" ? "Private claim orders are unavailable here." : kind === "new" ?
+              "Opening a private claim market is unavailable here." : "Trading needs current proof support for this account."} <a href="#/markets/notes">Trade where you can</a></>}>
             Choose Dealer to buy or sell public bearer claims. Private claims and private orders are unavailable here.
           </Show>
         </p></Show>
         <MarketInstruments enabled={tools(x())} chain={chain} session={session} all={x()} claim={kind === "claims" ? address : undefined} refresh={() => void refetch()}>
         <Switch>
           <Match when={kind === "hall"}>
-            <HallView chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
+            <HallView chain={chain} session={session} of={x()} closed={closed()} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "clmm"}>
-            <PoolView fresh={!refreshing()} chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} at={at} />
+            <PoolView fresh={!refreshing()} chain={chain} session={session} of={x()} closed={closed()} ready={!!ready()} at={at} />
           </Match>
           <Match when={kind === "claims" || kind === "new"}>
-            <ClaimsView closed={closed(x())} refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
+            <ClaimsView closed={closed()} refresh={() => void refetch()} chain={chain} session={session} of={x()} ready={!!ready()} address={kind === "new" ? null : address} at={at} />
           </Match>
           <Match when={kind === "book"}>
-            <Offers fresh={!refreshing()} chain={chain} session={session} of={x()} closed={closed(x())} ready={!!ready()} here={here()} at={at}
+            <Offers fresh={!refreshing()} chain={chain} session={session} of={x()} closed={closed()} ready={!!ready()} here={here()} at={at}
               book={x().books.find(b => b.address === address)!} />
           </Match>
         </Switch>
@@ -574,7 +577,9 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
   const book = () => p.book;
   const own = () => p.of.books.find(b => !b.shared && p.here !== undefined && b.makers[0] === p.here);
   // The house's book is for takers alone where proofs settle. Books of the accounts' own are another circuit, and the node says whether it has it.
-  const posts = () => p.of.ownBookProofMode === "l1_proof" || !book().takersOnly;
+  const posts = () => book().shared || own()?.address === book().address
+    ? !book().takersOnly
+    : !!own() || p.of.ownBookProofMode === "l1_proof";
   const side = (ask: boolean) => book().slots.map((s, i) => ({ ...s, i })).filter(s => s.maker !== 0 && s.qty !== "0" && s.ask === ask).sort((a, b) => Number(BigInt(ask ? a.price : b.price) - BigInt(ask ? b.price : a.price)) || Number(a.seq) - Number(b.seq));
   const mid = () => { const a = side(true)[0], b = side(false)[0]; return a && b ? (BigInt(a.price) + BigInt(b.price)) / 2n : BigInt((a ?? b)?.price ?? priceOf(p.of.clmm.sqrtPrice)); };
   const offer = () => {
@@ -591,7 +596,8 @@ function Offers(p: { fresh: boolean; chain: Chain; session: Session; of: All; cl
         <Order chain={p.chain} session={p.session} ready={p.ready} fresh={p.fresh} all={p.of} book={book().address} offer={offer()} mid={mid()} />
       </Show>
     </Show>
-    <Show when={!p.closed && book().house && p.ready && p.of.openSharedBook}>{at =>
+    <Show when={!p.closed && book().house && p.ready && p.of.openSharedBook &&
+      canOpenBook(actionMethod(p.chain), p.chain.state(), p.of, p.of.openSharedBook.address, true) && p.of.openSharedBook}>{at =>
       <Panel title="Start the shared book" note="Your offer opens one book for everyone trading this pair.">
         <Rest session={p.session} ready={p.ready} own={undefined} mid={mid()} shared={at().address} here={p.here} minimum={p.of.sharedMinimum} />
       </Panel>}
