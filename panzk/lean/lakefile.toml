@@ -460,3 +460,7 @@ root = "SsqReverseOrderEmit"
 [[lean_exe]]
 name = "agent-fulfil-emit"
 root = "AgentFulfilEmit"
+
+[[lean_exe]]
+name = "agile-wrap-emit"
+root = "PanZk.Zkvm.AgileWrapEmit"
