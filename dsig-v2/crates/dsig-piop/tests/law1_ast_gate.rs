@@ -318,7 +318,7 @@ const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
     ("dsig-piop/src/zk.rs", &["zk_finish"], "descriptor interpreter (zero-knowledge path): evaluates the loaded descriptor's bus terms"),
     ("dsig-ring-switch/src/prover.rs", &["eval_stage2_point", "prove_with_aux_columns"], "fixed relation of the ring-switching protocol"),
     ("dsig-sheetpan/src/batch_replay.rs", &["BatchReplay::replay_of", "BatchReplay::segment_vars", "replays"], "lookups of Lean-emitted templates"),
-    ("dsig-sheetpan/src/lean_piece.rs", &["Ex", "Reader::ex", "Reader::item", "Reader::lane", "Reader::lin", "Reader::link", "Reader::list", "Reader::many", "Reader::opt", "Reader::pair", "Reader::row", "Reader::wlin", "Reader::wrow", "extend_with", "install_with"], "loader of Lean-emitted row templates (`Dsig.Sheetpan.Gen.Tmpl`): builds values only from their bytes"),
+    ("dsig-sheetpan/src/lean_piece.rs", &["Ex", "Reader::ex", "Reader::item", "Reader::lane", "Reader::lin", "Reader::link", "Reader::list", "Reader::many", "Reader::opt", "Reader::pair", "Reader::row", "Reader::wlin", "Reader::wrow", "extend_with", "install_with", "keccak_segment"], "loader of Lean-emitted row templates (`Dsig.Sheetpan.Gen.Tmpl`): builds values only from their bytes"),
     ("dsig-sheetpan/src/link_replay.rs", &["LinkReplay::replay_of", "LinkReplay::segment_vars", "Replay::decode", "shapes"], "lookups of Lean-emitted templates"),
     ("dsig-sheetpan/src/transition/prefix/cycle_key.rs", &["tests::tree_gates_select_among_four_digests_and_add_exactly"], "a test whose name says what the gates of Lean do"),
     ("dsig-sheetpan/src/transition/prefix/leaf_rows.rs", &["Recorded::new", "install"], "lays out a Lean-emitted template"),

@@ -48,7 +48,6 @@ const SLAB_LAW1_ALLOWLIST: &[(&str, usize, Does)] = &[
     ("dsig-v2/crates/dsig-sheetpan/src/gadgets.rs", 7, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber.rs", 1, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber/selector.rs", 4, Author),
-    ("dsig-v2/crates/dsig-sheetpan/src/keccak_gkr/packed.rs", 3, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/ring_frob_gkr.rs", 3, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/structured.rs", 1, Author),
     ("dsig-v2/crates/dsig-sheetpan/src/transition/prefix/cycle_key.rs", 1, Repeat),
