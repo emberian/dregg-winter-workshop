@@ -33,7 +33,14 @@ impl NetworkManifest {
     pub(crate) fn note_ledger_name(&self) -> Result<Vec<u8>, String> {
         let keys = self.execution.keys()?;
         let keys = [&[keys.len() as u8][..], keys.as_flattened()].concat();
-        let parts = self.step_chain()?.shown(&panzk_zkvm::solana_squared::evidence::World::default()).ok_or("a ledger of programs that are not here")?;
+        let of = self.step_chain()?;
+        // As in let_cross, the step chain names the Solana chain by digest.
+        // Its program commitments are part of the name checked by OPEN.
+        let mut world = panzk_zkvm::solana_squared::evidence::World::default();
+        if let Some(chain) = self.solana_chain()? {
+            world.chains.insert(chain.digest(), chain);
+        }
+        let parts = of.shown(&world).ok_or("a ledger of programs that are not here")?;
         Ok([keys, parts].concat())
     }
 }
@@ -191,4 +198,49 @@ fn frozen_flow_opening_is_bound_to_the_account_owner_and_recipient() {
     assert!(open(EscapeItem { to: [15; 32], ..x.clone() }, &state, 2).is_err());
     let wrong = Item::Leg { escrow, clear: FlowClear { price: clear.price + 1, ..clear } };
     assert!(open(EscapeItem { item: wrong, ..x }, &state, 2).is_err());
+}
+
+/// Read the bytes a browser saves with the vault's own OPEN reader.
+#[test]
+fn direct_note_ledger_name_includes_the_configured_programs() {
+    use crate::cli::{KeygenOptions, generate_cluster_configs};
+    use crate::config::ProgramEntry;
+    use dsig_solana_wire::{claim_run::Reader, ledger_name};
+    use panzk_zkvm::solana_squared::evidence::World;
+
+    let dir = tempfile::tempdir().unwrap();
+    let elf = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../dsig-v2/crates/crossing-counter-sbf/artifacts/crossing_counter.so"))
+        .expect("scripts/emit-all panzk/crossing-counter-sbf");
+    for programs in [vec![], vec![ProgramEntry { address_hex: hex::encode([0xc0; 32]), elf_hex: hex::encode(elf) }]] {
+        let has_program = !programs.is_empty();
+        let mut m = generate_cluster_configs(&KeygenOptions {
+            execution: L1ExecutionKind::in_room("open"),
+            program_id: Some([97; 32]),
+            programs,
+            ticket_bits: 0,
+            tickets: 0,
+            relays: Some(0),
+            ..KeygenOptions::new(dir.path().join(if has_program { "counter" } else { "plain" }))
+        }).unwrap().manifest;
+        let of = m.step_chain().unwrap();
+        assert_eq!(of.solana.is_some(), has_program);
+        let escape = &m.cipherclerk_network_json().unwrap()["escape"];
+        assert_eq!(escape["direct"], true);
+        let named = hex::decode(escape["named"].as_str().unwrap()).unwrap();
+        let vault = m.vault_address().unwrap();
+        let execution = execution_name(&m).unwrap();
+        let namespace = m.namespace().unwrap();
+        let mut reader = Reader(&named);
+        assert_eq!(ledger_name::instance(&HostKeccak256, &vault, &execution, &namespace, &mut reader).unwrap(), of.instance());
+        assert!(reader.0.is_empty());
+        if has_program {
+            assert!(of.shown(&World::default()).is_none());
+            m.programs.clear();
+            assert!(m.note_ledger_name().is_err());
+            assert!(m.as_named().unwrap()["escape"].is_null());
+        } else {
+            let keys = m.execution.keys().unwrap();
+            assert_eq!(named, [&[keys.len() as u8][..], keys.as_flattened(), &of.shown(&World::default()).unwrap()].concat());
+        }
+    }
 }
