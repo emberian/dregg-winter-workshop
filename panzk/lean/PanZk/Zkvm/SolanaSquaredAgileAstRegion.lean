@@ -61,6 +61,13 @@ local macro "costStep" : tactic => `(tactic| (
 private def Test (V : Nat → Word) (w : W .mask) (P : Prop) : Prop :=
   (V w.id).getLsbD 0 = true ↔ P
 
+/-- Read the actual comparison result against the constant tag wire. -/
+private theorem test_of_eq {tag code : W .u64} {w : W .mask} {x y : Word}
+    (hx : V tag.id = x) (hy : V code.id = y)
+    (cmp : V w.id = maskOf (decide (V tag.id = V code.id))) : Test V w (x = y) := by
+  unfold Test
+  rw [cmp, hx, hy, bit_mask, decide_eq_true_eq]
+
 private theorem test_bwp {tag : W .u64} {x : Word} (hx : V tag.id = x)
     (i : Nat) (ht : tag.id < n) :
     SemBWP mem sponge CallOk V g gVal n es
@@ -69,7 +76,7 @@ private theorem test_bwp {tag : W .u64} {x : Word} (hx : V tag.id = x)
   bstep k hk
   refine (SemBWP.of_semWP (wp_eqW (by wlt) (by wlt))).weaken ?_
   intro o _ _ _ ⟨_, ho, _, he⟩
-  exact ⟨by omega, ho, by unfold Test; rw [he, hk, hx, bit_mask, decide_eq_true_eq]⟩
+  exact ⟨by omega, ho, test_of_eq (tag := tag) (code := k) hx hk he⟩
 
 private theorem any_cons (a : W .mask) (xs : List (W .mask)) (P : W .mask → Prop) :
     (∃ x ∈ a :: xs, P x) ↔ P a ∨ ∃ x ∈ xs, P x := by simp
@@ -664,6 +671,6 @@ theorem ast_bwp (hs : IsComp (comp H) (asked Q) sponge)
   refine choose tPrtN uPrtN (Checked H Q mem (V p.id)) (fun h => ⟨_, .portsNil h, hPrtN d⟩) fun nPrtN => ?_
   exact ⟨_, .lblsNil (default_tag _ lim nLit nReg nExt nUn nBin nSig nPrtC nTt nTmsN nPrtN), hLblN d⟩
 
-#assert_std_axioms ast_bwp
+#assert_std_axioms test_of_eq ast_bwp
 
 end PanZk.Zkvm.SolanaSquared.Agile.Ast
