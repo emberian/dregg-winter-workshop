@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# In a built workspace, run the native owner test once. Its callback
-# replays the two captures while the Rust test still owns the directory.
+# In a built workspace, replay the prepared and funded cases. Each callback
+# checks the two captures while the Rust test still owns the directory.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 case $# in
@@ -14,7 +14,7 @@ case $# in
   0)
     cd "$root"
     export OWNER_PAIR_REPLAY="$root/scripts/${0##*/}"
-    export DSIG_PIN=0 RUST_MIN_STACK=33554432 RAYON_NUM_THREADS=4
+    export DSIG_PIN=0 RUST_MIN_STACK=67108864 RAYON_NUM_THREADS=4 DSIG_THREADS=4
     if [[ -n "${SWARM_LANE:-}" ]]; then
       export TMPDIR="$HOME/claude-tmp/$SWARM_LANE"
       mkdir -p "$TMPDIR"
@@ -25,13 +25,15 @@ case $# in
       cargo_runner=(scripts/cargo_unified.py)
     fi
     "${cargo_runner[@]}" test --locked -p solana-squared-runtime --lib -- \
-      --exact --nocapture inputs::owner_flow::tests::prepared_owner_orders 2>&1 |
+      --exact --nocapture --test-threads=1 \
+      inputs::owner_flow::tests::prepared_owner_orders \
+      inputs::owner_flow::tests::funded_owner_orders 2>&1 |
       awk '
         { print; fflush() }
         index($0, "Flow replay matched both account paths, clearing, collection and all 21 + 17 output words.") { seen++ }
         END {
-          if (seen != 1) {
-            print "Expected one successful Lean replay of the native owner test." > "/dev/stderr"
+          if (seen != 2) {
+            print "Expected a successful Lean replay for both prepared and funded orders." > "/dev/stderr"
             exit 1
           }
         }'
