@@ -17,7 +17,8 @@ opened `DirectoryMeta` commitments (`m0` -> `m1`):
   `blobDig`, `leaseExp`, `feeNf`, `payDig`, `enqSlot`, and on `Update` / replacement / refusal
   the opened `oldRecLeaf` fields) is hashed into the exact `DRGDIR/{REGISTER,UPDATE,CLOCK}`
   statement and `DRGDIR/EDIT/v1` digest `w[16..20]`; `EnqueueForced` shares registration checks
-  (`mode < 3`, canonical open-domain key, `w[3]=1, w[4]=1`, lease term & payment when `mode = 2`).
+  (`mode < 3` in the installed book, `mode < 4` in the web variant,
+  canonical open-domain key, `w[3]=1, w[4]=1`, lease term & payment when `mode = 2`).
 - F3 / F6 global-handle leases, paid renewal with grace, post-grace replacement, and disjoint
   refusals: `dirAuthority` pins `(treasury, leasePrice, maxTerm, graceSlots)`; paid mode-2
   actions bind `tx` (from `boundRoot`) to an atomic 2-leg `[payerKey, dirKey]` + 1-exit
@@ -1404,8 +1405,12 @@ theorem checkLeasePayM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
 
 /-! ## Complete Action, Tree, Record, Lease, Statement, and `DRGDIR/EDIT/v1` Verifier -/
 
-/-- Branch-specific cryptographic invariants proved by `checkActionTreesM`. -/
-structure ActionTreesOk (H : Comp) (Q : Asked) (P : Permutation)
+/-- A build-time choice. No heap or carry word selects the mode limit. -/
+def modeLimit (web : Bool) : Word := if web then 4#64 else 3#64
+
+/-- The tree checks alone do not authorize a registration. The edit receiver must
+also check its authorization and, for a web registration, bind the web claim. -/
+structure ActionTreesFor (web : Bool) (H : Comp) (Q : Asked) (P : Permutation)
     (home : D50) (cfg : LeaseCfgVal) (pay : PayVal) (w : Nat → Word)
     (sf0 sf1 : StateFields) (m0 m1 : DirectoryMeta)
     (a : ActionVal) (q : QueueVal) (stmt : D50)
@@ -1446,7 +1451,7 @@ structure ActionTreesOk (H : Comp) (Q : Asked) (P : Permutation)
     (⟨w 16, w 17, w 18, w 19⟩ : Dg) = hashEdit P home (w 0) stmt evCommit
   queueReceipts : QueueReceiptsOk P w sf0 sf1 a q qPath qNextPath
   onRegEnqDrain : (w 0 = 0#64 ∨ w 0 = 1#64 ∨ w 0 = 2#64) →
-    w 3 = 1#64 ∧ w 4 = 1#64 ∧ a.mode.toNat < 3 ∧
+    w 3 = 1#64 ∧ w 4 = 1#64 ∧ a.mode.toNat < (modeLimit web).toNat ∧
     w 7 = (if a.mode = 2#64 then 1#64 else 0#64) ∧ w 8 = a.leaseExp ∧
     0 < d50ToNat a.nameKey ∧ d50ToNat a.nameKey < d50ToNat d50Max400 ∧
     ((w 0 = 0#64 ∨ w 0 = 1#64) → a.mode = 2#64 →
@@ -1494,7 +1499,7 @@ structure ActionTreesOk (H : Comp) (Q : Asked) (P : Permutation)
     path P gapPath a.gapIdx (pair P 26 a.lo a.hi) = sf0.gapRoot ∧
     path P recPath a.gapIdx oldRec = sf0.recRoot ∧
     path P recPath a.gapIdx newRec = sf1.recRoot ∧
-    a.oldMode.toNat < 3 ∧ a.oldSeq.toNat < (0xffffffffffffffff#64 : Word).toNat ∧
+    a.oldMode.toNat < (modeLimit web).toNat ∧ a.oldSeq.toNat < (0xffffffffffffffff#64 : Word).toNat ∧
     (a.oldMode = 2#64 →
       (((w 1).toNat < a.oldLeaseExp.toNat ∧ a.leaseExp = a.oldLeaseExp) ∨
        ((w 1).toNat ≤ (satAdd64 a.oldLeaseExp cfg.graceSlots).toNat ∧
@@ -1542,6 +1547,8 @@ structure ActionTreesOk (H : Comp) (Q : Asked) (P : Permutation)
         path P recPath a.gapIdx oldRec = sf0.recRoot ∧
         LapsedGlobalPair cfg.graceSlots (w 1) a ∧ w 9 = a.oldSeq))
 
+/-- Current directory policy, including its strict refusal of mode 3. -/
+abbrev ActionTreesOk := ActionTreesFor false
 
 /-! ### Modular Branch Constraint Helpers for `checkActionTreesM` -/
 
@@ -1575,7 +1582,7 @@ private def checkReplaceUpdM
     (isReplaceAdd isUpd isPaidRenewal loEqKey loLtHi isLapsedPair oldModeEq2 : W .mask)
     (e : Nat → Wire) (sf0 sf1 : StateFieldsW) (m0 m1 : MetaW) (a : ActionW)
     (oldGapRoot oldRecRoot newRecRoot : Node) (nfOldRoot nfNewRoot : DW)
-    (graceEnd maxExp zero one three : Wire) : SemM Unit := do
+    (graceEnd maxExp zero one limit : Wire) : SemM Unit := do
   let oldClock := e 1
   let newClock := e 2
   -- `isReplaceAdd` (post-grace in-place replacement of a lapsed global handle, `w[9] ≠ 0`):
@@ -1614,7 +1621,7 @@ private def checkReplaceUpdM
   sameNodeWhenM isUpd oldGapRoot sf0.gapRoot
   sameNodeWhenM isUpd oldRecRoot sf0.recRoot
   sameNodeWhenM isUpd newRecRoot sf1.recRoot
-  requireLtWhenM isUpd a.oldMode three
+  requireLtWhenM isUpd a.oldMode limit
   requireLtWhenM isUpd a.oldSeq maxU
   requireLeWhenM isPaidRenewal oldClock graceEnd
   requireLtWhenM isPaidRenewal oldClock a.leaseExp
@@ -1760,7 +1767,7 @@ private theorem checkFreshAddM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec �
     by simpa [he14p1, e1] using hA17 ht⟩⟩
 
 set_option maxHeartbeats 1200000 in
-private theorem checkReplaceUpdM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
+private theorem checkReplaceUpdM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
     {g : W .mask} {n : Nat} {es : ESt}
     {isReplaceAdd isUpd isPaidRenewal loEqKey loLtHi isLapsedPair oldModeEq2 : W .mask}
     (hRA : isReplaceAdd.id < n) (hUpd : isUpd.id < n) (hPR : isPaidRenewal.id < n)
@@ -1771,12 +1778,12 @@ private theorem checkReplaceUpdM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec
     {oldGapRoot oldRecRoot newRecRoot : Node}
     (bogR : oldGapRoot.Lt n) (borR : oldRecRoot.Lt n) (bnrR : newRecRoot.Lt n)
     {nfOldRoot nfNewRoot : DW} (bnf0 : nfOldRoot.Lt n) (bnf1 : nfNewRoot.Lt n)
-    {graceEnd maxExp zero one three : Wire}
-    (hge : graceEnd.id < n) (hme : maxExp.id < n) (hz : zero.id < n) (ho : one.id < n) (h3 : three.id < n)
-    (e0 : V zero.id = 0#64) (e1 : V one.id = 1#64) (e3 : V three.id = 3#64) :
+    {graceEnd maxExp zero one limit : Wire}
+    (hge : graceEnd.id < n) (hme : maxExp.id < n) (hz : zero.id < n) (ho : one.id < n) (h3 : limit.id < n)
+    (e0 : V zero.id = 0#64) (e1 : V one.id = 1#64) (e3 : V limit.id = modeLimit web) :
     SemBWP mem sponge C V g true n es
       (checkReplaceUpdM isReplaceAdd isUpd isPaidRenewal loEqKey loLtHi isLapsedPair oldModeEq2
-        e sf0 sf1 m0 m1 a oldGapRoot oldRecRoot newRecRoot nfOldRoot nfNewRoot graceEnd maxExp zero one three)
+        e sf0 sf1 m0 m1 a oldGapRoot oldRecRoot newRecRoot nfOldRoot nfNewRoot graceEnd maxExp zero one limit)
       (fun _ m _ => n ≤ m ∧
         ((V isReplaceAdd.id).getLsbD 0 = true →
           sf1.gapRoot.val V = sf0.gapRoot.val V ∧
@@ -1809,7 +1816,7 @@ private theorem checkReplaceUpdM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec
           oldGapRoot.val V = sf0.gapRoot.val V ∧
           oldRecRoot.val V = sf0.recRoot.val V ∧
           newRecRoot.val V = sf1.recRoot.val V ∧
-          (V a.oldMode.id).toNat < 3 ∧
+          (V a.oldMode.id).toNat < (modeLimit web).toNat ∧
           (V a.oldSeq.id).toNat < (0xffffffffffffffff#64 : Word).toNat ∧
           V (e 1).id = V (e 2).id ∧ V (e 3).id = 1#64 ∧ V (e 5).id = 1#64 ∧
           V (e 7).id = (if (V oldModeEq2.id).getLsbD 0 = true then 1#64 else 0#64) ∧
@@ -2215,10 +2222,10 @@ private theorem computeStmtAndEditM_bwp {mem : Heap} {sponge : SpongeRel} {C : S
     · rw [← hEvEq]; exact (hEditSame rfl).symm.trans hedF
 
 private def checkRegEnqDrainM (isRegEnqDrain isRegOrEnqGlobal isDrainGlobal modeEq2 keyGt0 keyLtMax : W .mask)
-    (e : Nat → Wire) (a : ActionW) (maxExp enqMaxExp zero one three : Wire) : SemM Unit := do
+    (e : Nat → Wire) (a : ActionW) (maxExp enqMaxExp zero one limit : Wire) : SemM Unit := do
   requireEqWhenM isRegEnqDrain (e 3) one
   requireEqWhenM isRegEnqDrain (e 4) one
-  requireLtWhenM isRegEnqDrain a.mode three
+  requireLtWhenM isRegEnqDrain a.mode limit
   let expW7Reg ← muxW modeEq2 one zero
   requireEqWhenM isRegEnqDrain (e 7) expW7Reg
   requireEqWhenM isRegEnqDrain (e 8) a.leaseExp
@@ -2228,21 +2235,21 @@ private def checkRegEnqDrainM (isRegEnqDrain isRegOrEnqGlobal isDrainGlobal mode
   requireLeWhenM isRegOrEnqGlobal a.leaseExp maxExp
   requireLeWhenM isDrainGlobal a.leaseExp enqMaxExp
 
-private theorem checkRegEnqDrainM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
+private theorem checkRegEnqDrainM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
     {g : W .mask} {n : Nat} {es : ESt}
     {isRegEnqDrain isRegOrEnqGlobal isDrainGlobal modeEq2 keyGt0 keyLtMax : W .mask}
     (hRED : isRegEnqDrain.id < n) (hRoEG : isRegOrEnqGlobal.id < n) (hDG : isDrainGlobal.id < n)
     (hM2 : modeEq2.id < n) (hK0 : keyGt0.id < n) (hKM : keyLtMax.id < n)
     {e : Nat → Wire} (he : ∀ i, (e i).id < n) {a : ActionW} (ha : a.Lt n)
-    {maxExp enqMaxExp zero one three : Wire}
-    (hME : maxExp.id < n) (hEME : enqMaxExp.id < n) (hz : zero.id < n) (ho : one.id < n) (h3 : three.id < n)
-    (e0 : V zero.id = 0#64) (e1 : V one.id = 1#64) (hthree : V three.id = 3#64) :
+    {maxExp enqMaxExp zero one limit : Wire}
+    (hME : maxExp.id < n) (hEME : enqMaxExp.id < n) (hz : zero.id < n) (ho : one.id < n) (h3 : limit.id < n)
+    (e0 : V zero.id = 0#64) (e1 : V one.id = 1#64) (hlimit : V limit.id = modeLimit web) :
     SemBWP mem sponge C V g true n es
       (checkRegEnqDrainM isRegEnqDrain isRegOrEnqGlobal isDrainGlobal modeEq2 keyGt0 keyLtMax
-        e a maxExp enqMaxExp zero one three)
+        e a maxExp enqMaxExp zero one limit)
       (fun _ m _ => n ≤ m ∧
         ((V isRegEnqDrain.id).getLsbD 0 = true →
-          V (e 3).id = 1#64 ∧ V (e 4).id = 1#64 ∧ (V a.mode.id).toNat < 3 ∧
+          V (e 3).id = 1#64 ∧ V (e 4).id = 1#64 ∧ (V a.mode.id).toNat < (modeLimit web).toNat ∧
           V (e 7).id = (if (V modeEq2.id).getLsbD 0 then 1#64 else 0#64) ∧
           V (e 8).id = V a.leaseExp.id ∧
           (V keyGt0.id).getLsbD 0 = true ∧ (V keyLtMax.id).getLsbD 0 = true) ∧
@@ -2266,12 +2273,12 @@ private theorem checkRegEnqDrainM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRe
   refine (requireLeWhenM_bwp (by omega) (by omega) (by omega)).step ?_; intro _ _ _ _ ⟨_, hRD9⟩
   refine (requireLeWhenM_bwp (by omega) (by omega) (by omega)).weaken ?_; intro _ _ _ _ ⟨_, hRD10⟩
   refine ⟨by omega, fun ht => ⟨(hRD1 ht).trans e1, (hRD2 ht).trans e1,
-      by simpa [hthree] using hRD3 ht, by rw [hRD4 ht, heW7R, e1, e0], hRD5 ht, hRD6 ht, hRD7 ht⟩,
+      by simpa [hlimit] using hRD3 ht, by rw [hRD4 ht, heW7R, e1, e0], hRD5 ht, hRD6 ht, hRD7 ht⟩,
     fun ht => ⟨hRD8 ht, hRD9 ht⟩, hRD10⟩
 
 /-- Constant-shape verifier for all trees, queue, receipts, record leaves, lease policy &
 payment coupling, statements, and `DRGDIR/EDIT/v1` digest `w[16..20]`. Returns `stmt`. -/
-def checkActionTreesM (home : Node) (cfg : LeaseCfgW) (pay : PayW)
+def checkActionTreesForM (web : Bool) (home : Node) (cfg : LeaseCfgW) (pay : PayW)
     (e : Nat → Wire) (sf0 sf1 : StateFieldsW) (m0 m1 : MetaW)
     (a : ActionW) (q : QueueW)
     (gapPath freePath recPath qPath qNextPath : List Node) (nfSib : Nat → DW)
@@ -2345,17 +2352,19 @@ def checkActionTreesM (home : Node) (cfg : LeaseCfgW) (pay : PayW)
   let needsPay ← orW isRegOrEnqGlobal isPaidRenewal
   checkLeasePayM needsPay stmt cfg pay zero
   checkRegEnqDrainM isRegEnqDrain isRegOrEnqGlobal isDrainGlobal modeEq2 keyGt0 keyLtMax
-    e a maxExp enqMaxExp zero one three
+    e a maxExp enqMaxExp zero one (if web then four else three)
   checkFreshAddM isFreshAdd modeEq2 loLtKey keyLtHi e sf0 sf1 m0 m1 a
     oldGapRoot midGapRoot emptyGapRoot newGapRoot oldRecRoot newRecRoot nfOldRoot nfNewRoot zero one
   checkReplaceUpdM isReplaceAdd isUpd isPaidRenewal loEqKey loLtHi isLapsedPair oldModeEq2
-    e sf0 sf1 m0 m1 a oldGapRoot oldRecRoot newRecRoot nfOldRoot nfNewRoot graceEnd maxExp zero one three
+    e sf0 sf1 m0 m1 a oldGapRoot oldRecRoot newRecRoot nfOldRoot nfNewRoot graceEnd maxExp zero one (if web then four else three)
   checkIdleRefuseM isEnq isTick isRefuse w9Zero w9NonZero loLtKey keyLtHi loEqKey loLtHi isLapsedPair
     e sf0 sf1 m0 m1 a oldGapRoot oldRecRoot nfOldRoot nfNewRoot zero one two three four five
   return stmt
 
+abbrev checkActionTreesM := checkActionTreesForM false
+
 set_option maxHeartbeats 4000000 in
-theorem checkActionTreesM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
+theorem checkActionTreesM_bwp {web : Bool} {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop} {V : Nat → Word}
     {g : W .mask} {n : Nat} {es : ESt} {H : Comp} {Q : Asked} {P : Permutation}
     (hs : IsComp H Q sponge) (hp : Book.IsPerm P sponge)
     (hPlen : ∀ l, l.length = 25 → (P l).length = 25)
@@ -2383,10 +2392,10 @@ theorem checkActionTreesM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pr
     (hf1q : sf1.queueHead.val V = f1.queueHead) (hf1nf : sf1.nfRoot.v V = f1.nfRoot)
     (hf1rc : sf1.receiptsRoot.val V = f1.receiptsRoot) :
     SemBWP mem sponge C V g true n es
-      (checkActionTreesM home cfg pay e sf0 sf1 m0 m1 a q gapPath freePath recPath qPath qNextPath nfSib zero one)
+      (checkActionTreesForM web home cfg pay e sf0 sf1 m0 m1 a q gapPath freePath recPath qPath qNextPath nfSib zero one)
       (fun stmt m _ => n ≤ m ∧ stmt.Lt m ∧
         ∃ nfPath : List Dg,
-          ActionTreesOk H Q P (home.val V) (cfg.val V) (pay.val V) (fun i => V (e i).id) f0 f1
+          ActionTreesFor web H Q P (home.val V) (cfg.val V) (pay.val V) (fun i => V (e i).id) f0 f1
             (m0.val V) (m1.val V) (a.val V) (q.val V) (stmt.val V)
             (gapPath.map (Node.val V)) (freePath.map (Node.val V)) (recPath.map (Node.val V))
             (qPath.map (Node.val V)) (qNextPath.map (Node.val V)) nfPath) := by
@@ -2400,7 +2409,7 @@ theorem checkActionTreesM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pr
   have haGap := ha.2.2.2.2.2.2.2.2.2.2.2.1; have haOM := ha.2.2.2.2.2.2.2.2.2.2.2.2.1
   have haOS := ha.2.2.2.2.2.2.2.2.2.2.2.2.2.1; have haOLse := ha.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
   have hcLP := hcfg.2.1; have hcMT := hcfg.2.2.1; have hcGr := hcfg.2.2.2
-  unfold checkActionTreesM
+  unfold checkActionTreesForM
   refine (checkMetaAndBoundsM_bwp hsf0 hsf1 hm0 hm1 ho e1 hf0g hf0r hf0nf hf1g hf1r hf1nf).step ?_
   intro _ _ _ _ ⟨_, hMeta0, hMeta1, hnf0Bnd, hnf1Bnd⟩
   bstep two htwo; bstep three hthree; bstep four hfour; bstep five hfive
@@ -2507,10 +2516,14 @@ theorem checkActionTreesM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pr
   bstep notUnpaid hnUnp; bstep isPaidRenewal hisPR; bstep needsPay hneedsP
   refine (checkLeasePayM_bwp hs (by omega) (bstmt.mono (by omega)) (hcfg.mono (by omega))
     (hpay.mono (by omega)) (by omega) e0).step ?_; intro _ _ _ _ ⟨_, hLeasePay⟩
-  -- Common `Register`/`EnqueueForced`/`DrainForced`
+  -- Both registration and update use the same static policy.
+  have hlimit : V (if web then four else three).id = modeLimit web := by
+    cases web
+    · exact hthree
+    · exact hfour
   refine (checkRegEnqDrainM_bwp (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
     (fun i => Nat.lt_of_lt_of_le (he i) (by omega)) (ha.mono (by omega))
-    (by omega) (by omega) (by omega) (by omega) (by omega) e0 e1 hthree).step ?_
+    (by omega) (by omega) (by omega) (by omega) (by split <;> omega) e0 e1 hlimit).step ?_
   intro _ _ _ _ ⟨_, hRDF, hRoEGF, hDGF⟩
   -- Delegate the 3 modular constraint blocks
   refine (checkFreshAddM_bwp (by omega) (by omega) (by omega) (by omega)
@@ -2525,7 +2538,7 @@ theorem checkActionTreesM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pr
     (hsf0.mono (by omega)) (hsf1.mono (by omega)) (hm0.mono (by omega)) (hm1.mono (by omega))
     (ha.mono (by omega)) (bogR.mono (by omega)) (borR.mono (by omega)) (bnrR.mono (by omega))
     (bnf0.mono (by omega)) (bnf1.mono (by omega))
-    (by omega) (by omega) (by omega) (by omega) (by omega) e0 e1 hthree).step ?_
+    (by omega) (by omega) (by omega) (by omega) (by split <;> omega) e0 e1 hlimit).step ?_
   intro _ _ _ _ ⟨_, hReplF, hUpdF, hRenF⟩
   refine (checkIdleRefuseM_bwp (by omega) (by omega) (by omega) (by omega) (by omega)
     (by omega) (by omega) (by omega) (by omega) (by omega)
