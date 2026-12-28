@@ -136,7 +136,6 @@ premise never established	PanZk.WitnessedCall.ViewOk	run: decided on the templat
 premise never established	PanZk.ZkHol.HolBase.Extends	run
 premise never established	PanZk.ZkHol.HolBase.Over	run
 premise never established	PanZk.ZkLean.AgileVerifier.Distinct	run
-premise never established	PanZk.ZkLean.AgileVerifier.Signed	run
 premise never established	PanZk.ZkLean.KernelModel.CtxOk	run: decidable: each declaration fresh and closed over earlier ones
 premise never established	PanZk.ZkLean.KernelModel.Sat	meant: the valuation satisfies the context, the model the soundness theorem is stated in
 premise never established	PanZk.ZkLean.ReflectiveTacticBooks.HoldsCells	run: the heap holds the problem's cells from cell 2
