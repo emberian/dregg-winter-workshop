@@ -171,6 +171,12 @@ MAKER_LAMPORTS="${SSQ_MAKER_LAMPORTS:-100000000}"
 MAKER_LAMPORTS_A_DAY="${SSQ_MAKER_LAMPORTS_A_DAY:-300000000}"
 MAKER_ORDERS_A_DAY="${SSQ_MAKER_ORDERS_A_DAY:-200}"
 
+# The bounty (`seed-demo --bounty-only`): a treasury that pays whoever proves a cheaper circuit for its payments, out of the payer's purse. Its four rows weigh 12 and
+# fold to one row of weight 3, so a bounty of 9 times the reward is all that prizes can take out; what is put in beyond that stays there for good.
+BOUNTY_REWARD="${SSQ_BOUNTY_REWARD:-10000000}"
+BOUNTY_PRINCIPAL="${SSQ_BOUNTY_PRINCIPAL:-20000000}"
+BOUNTY_POOL="${SSQ_BOUNTY_POOL:-$((9 * BOUNTY_REWARD))}"
+
 # Busy hours of fees that `bootstrap` gives each producer, and that `refill` brings its purse back to. Empty: the program's own number.
 PRODUCER_HOURS="${SSQ_PRODUCER_HOURS:-}"
 # `refill`: what may leave its key for the purses in any 24 hours, in lamports, and what stays there. The first has no default: whose money it is says it, and without it there is no refill.
@@ -198,7 +204,7 @@ Usage:
 Subcommands:
   plan          Preview network, program, bootstrap, up and stage (default).
   deploy        From nothing to a staged network that passed its gates: files of the release, network,
-                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, journey, maker, visitor and acts. What is
+                bill (it ends here when the funder has less than all of it), program, bootstrap, up, stage, bounty, journey, maker, visitor and acts. What is
                 done is not done again, so after a break the same command goes on. It never swaps.
                 What follows `--` goes to `bootstrap`.
   teardown      All of it down again: every staged unit of this release. With `--sweep-to ADDRESS` all SOL
@@ -226,6 +232,9 @@ Subcommands:
   unstage       Stop `ssqnew-front`, `ssqnew-faucet`, `ssqnew-explorer`.
   seed          Seed supported demo features. Inspect each result. Proof mode
                 excludes agents and bounty contracts.
+  bounty        Open and fund a treasury that pays whoever proves a cheaper circuit for its payments, unless one with a bounty left is
+                there (SSQ_BOUNTY_REWARD a row saved, SSQ_BOUNTY_PRINCIPAL, SSQ_BOUNTY_POOL, out of the payer's purse). `deploy` does it;
+                on a network that runs, it opens the next once the last bounty was taken.
   maker         Start `ssqnew-maker`, which keeps a private order standing for visitors and
                 places the next after each fill, within SSQ_MAKER_LAMPORTS_A_DAY.
   refill        Bring the purse of everybody who settles back to what `bootstrap` gave it, out of the key
@@ -1528,6 +1537,19 @@ cmd_seed() {
   else
     printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${seed_args[@]}")"
   fi
+}
+
+cmd_bounty() {
+  local args=("$BIN" seed-demo --bounty-only --dir "$NET_DIR" --manifest "$NET_DIR/network.toml" --payer-key "$NET_DIR/keys/payer.key"
+    --bounty-reward "$BOUNTY_REWARD" --bounty-principal "$BOUNTY_PRINCIPAL" --bounty-pool "$BOUNTY_POOL")
+  if [[ "$EXECUTE" == 0 ]]; then printf '[dry-run] (set -a; source %s/node.env; set +a; %s)\n' "$NET_DIR" "$(quote_cmd "${args[@]}")"; return; fi
+  (
+    set -a
+    # shellcheck disable=SC1090
+    source "$NET_DIR/node.env"
+    set +a
+    "${args[@]}"
+  ) || die "the bounty was not seeded. What was paid is on the network: the same command goes on"
 }
 
 # NET: the arguments of the maker of the network in that directory, in `maker_args`.
@@ -3457,6 +3479,7 @@ cmd_deploy() {
   fi
   step up cmd_up
   step stage cmd_stage
+  step bounty cmd_bounty
   # Before the maker stands: the journey's two orders are each other's, and a third would be summed with them.
   if was_done journey; then note "== journey: done before"; else step journey cmd_journey; fi
   step maker cmd_maker
@@ -3656,6 +3679,7 @@ case "$SUBCMD" in
   unstage)    cmd_unstage ;;
   seed)       cmd_seed ;;
   maker)      cmd_maker ;;
+  bounty)     cmd_bounty ;;
   refill)     cmd_refill ;;
   journey)    cmd_journey ;;
   visitor)       cmd_visitor ;;

@@ -329,6 +329,24 @@ row("treasury: open through the public gateway and wait for L1", async (t, visit
   await v.end();
 });
 
+// A network is begun with a bounty in it (`seed-demo`, the `bounty` step of the staging script): a treasury whose payments run its circuit inside their
+// proofs, and which pays whoever proves a cheaper one.
+row("bounty: a new network pays whoever proves a cheaper circuit for its payments", async (t, visitor) => {
+  assert.equal(net.provenTreasuries, true);
+  const open = await until("a treasury with a bounty", async () => (await ask("/state")).provenContracts?.find(c => c.treasury && BigInt(c.bounty) > 0n));
+  assert.deepEqual(open.treasury, { cap: "20000000", flexible: false, unit: "1000000", share: "5", rows: "4" });
+  assert.equal(open.circuit, open.first);
+  assert.equal(open.cost, "12");
+  assert.equal(open.principal, open.treasury.cap);
+  // The four rows weigh 12 and fold to one of weight 3: the bounty is all that the prizes for it come to.
+  assert.equal(open.bounty, String(9n * BigInt(open.reward)));
+  assert.equal(open.proofMode, "l1_proof");
+  const v = await visitor("finder"), { page } = v;
+  await v.go("apps/optimize");
+  await page.getByRole("link", { name: open.address.slice(0, 12) + "…" }).waitFor();
+  await v.end();
+});
+
 row("apps: creation links and directory actions agree with this proof network", async (t, visitor) => {
   const v = await visitor("reader"), { page } = v;
   await v.go("apps");

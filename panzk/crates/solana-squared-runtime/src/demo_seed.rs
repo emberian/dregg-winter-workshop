@@ -120,6 +120,10 @@ pub struct SeedDemoArgs {
     /// Seed nothing else and do not end: keep the maker's order standing. When it was filled or ran out the next one is placed, on the other side if whoever came was on its own.
     #[arg(long)]
     pub keep: bool,
+    /// Seed the bounty alone and end: where contracts are moved by proofs, a funded treasury that pays whoever proves a cheaper circuit for its payments.
+    /// Run again once its bounty is taken, it opens the next.
+    #[arg(long, conflicts_with = "keep")]
+    pub bounty_only: bool,
     /// With `--keep`: lamports that it takes out of the payer's purse in a day (UTC), at most. Its sales take test tokens of the faucet and none of these.
     #[arg(long, default_value_t = 500_000_000)]
     pub most_lamports_a_day: u64,
@@ -150,6 +154,7 @@ impl SeedDemoArgs {
             seed_flow_maker: true,
             maker_lamports: DEFAULT_MAKER_LAMPORTS,
             keep: false,
+            bounty_only: false,
             most_lamports_a_day: 500_000_000,
             most_orders_a_day: 200,
             patience_s: 300,
@@ -1250,6 +1255,10 @@ impl Seeder {
         network: &Value,
     ) -> Result<BountySeedReport, String> {
         let state = self.ask("/state", None)?;
+        // Where contracts are moved by proofs, the bounty is a treasury's: its payments run the circuit in force.
+        if network["provenTreasuries"] == true {
+            return self.seed_treasury(args, &state);
+        }
         let contracts = state["contracts"].as_array().cloned().unwrap_or_default();
         if let Some(open) = contracts
             .iter()
@@ -1432,6 +1441,44 @@ impl Seeder {
             reason: None,
         })
     }
+
+    /// Open and fund a treasury whose bounty pays whoever proves a cheaper payment circuit for it, unless one with a bounty left is there. Its first circuit is
+    /// four rows that the bundled theorems of `treasury upgrade` fold to two and one, and `praod-hunt` folds to one at once. Once its bounty is taken, the next
+    /// run opens another, with the next number. It pays the faucet's purse (`keys/user-faucet-purse.key`), and the account `bounty-sponsor` funds it.
+    fn seed_treasury(&self, args: &SeedDemoArgs, state: &Value) -> Result<BountySeedReport, String> {
+        let rows: Vec<&Value> = state["provenContracts"].as_array().into_iter().flatten().filter(|c| !c["treasury"].is_null()).collect();
+        let report = |status: &str, address: Option<String>, bounty: u64, reason: Option<String>| BountySeedReport {
+            status: status.into(), contracts_total: rows.len(), contract_address: address, bounty_lamports: bounty, reason,
+        };
+        if let Some(open) = rows.iter().find(|c| json_u64(&c["bounty"]).is_ok_and(|b| b > 0)) {
+            return Ok(report("already_seeded", open["address"].as_str().map(str::to_owned), json_u64(&open["bounty"])?, None));
+        }
+        let owner = self.user(&args.dir, "faucet-purse")?;
+        let owner_hex = hex::encode(address_of(&owner.account()));
+        let mine: Vec<&&Value> = rows.iter().filter(|c| c["owner"] == owner_hex).collect();
+        // One that a run before this one opened and did not fund is funded now; else a new one.
+        let unfunded = mine.iter().find(|c| ["principal", "bounty", "released"].iter().all(|f| json_u64(&c[*f]).is_ok_and(|n| n == 0)));
+        let number = match unfunded {
+            Some(c) => json_u64(&c["number"])?,
+            None => mine.iter().map(|c| json_u64(&c["number"]).map(|n| n + 1)).try_fold(0, |a, n| n.map(|n| a.max(n)))?,
+        };
+        let policy = crate::treasury::Policy { owner: owner_hex, unit: 1_000_000, share: 5, rows: 4, flexible: false, reward: args.bounty_reward, number };
+        let artifacts = args.artifacts.clone().or_else(|| std::env::var_os("SSQ_FLOOR_DIR").map(PathBuf::from)).unwrap_or_else(crate::book::statements_dir);
+        let address = hex::encode(address_of(&crate::treasury::address_of_policy(&artifacts, &policy)?));
+        let row = |s: &Value| s["provenContracts"].as_array().into_iter().flatten().find(|c| c["address"] == address.as_str()).cloned();
+        self.made(&MempoolAction::TreasuryOpen(policy), || Ok(row(&self.ask("/state", None)?).is_some()))?;
+        let total = args.bounty_principal.checked_add(args.bounty_pool).ok_or("bounty total overflow")?;
+        let sponsor = self.user(&args.dir, "bounty-sponsor")?;
+        self.ensure_balance(&sponsor, total)?;
+        let manifest = args.manifest.clone().unwrap_or_else(|| args.dir.join("network.toml"));
+        let key = args.dir.join("keys/user-bounty-sponsor.key");
+        crate::treasury::fund_from(&manifest, &artifacts, &address, &key, args.bounty_principal, args.bounty_pool)?;
+        let funded = self.until("the treasury's bounty to be funded", || {
+            Ok(row(&self.ask("/state", None)?).filter(|c| json_u64(&c["bounty"]).is_ok_and(|b| b > 0)))
+        })?;
+        self.say(format_args!("seeded treasury {address} (principal={}, bounty={})", args.bounty_principal, args.bounty_pool));
+        Ok(report("seeded", Some(address), json_u64(&funded["bounty"])?, None))
+    }
 }
 
 /// A local demo cohort can run the markets alone, without the credential and order demos.
@@ -1489,6 +1536,13 @@ pub fn seed_demo(args: &SeedDemoArgs) -> Result<SeedReport, String> {
 pub fn run(args: &SeedDemoArgs) -> Result<(), String> {
     if args.keep {
         return maker::keep(args);
+    }
+    if args.bounty_only {
+        let seeder = Seeder::open(&args.manifest.clone().unwrap_or_else(|| args.dir.join("network.toml")), &args.payer_key, Duration::from_secs(args.patience_s))?;
+        seeder.certified()?;
+        let report = seeder.seed_bounty(args, &seeder.ask("/network", None)?)?;
+        println!("{}", serde_json::to_string_pretty(&report).expect("BountySeedReport serializes to JSON"));
+        return Ok(());
     }
     let report = seed_demo(args)?;
     println!(
