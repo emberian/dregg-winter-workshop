@@ -7,7 +7,7 @@ export interface NamesDesk {
   call<T>(request: string | Record<string, unknown>, blob?: Uint8Array): Answer<T> | Promise<Answer<T>>;
 }
 import { framedShare } from "./name-registration.ts";
-import { Changed, type Node, type NodeNames } from "./node.ts";
+import { Changed, type Node, type NodeNames, Unanswered } from "./node.ts";
 import type { Network } from "./wallet.ts";
 import { concat, hex, unhex } from "./wire.ts";
 import { type Asked, type CheckedReceipt, type Ended, type Place, type Shown, type Slot, type Walked, asked, frontAndPath, nameOf, why } from "./name-tree.ts";
@@ -157,11 +157,20 @@ export class Names {
    *  run a 1-round blind TOPRF evaluation across `threshold` seats, and execute a stateless 3-table vPIR
    *  query at `POST /names/v2/ask/<snapshot>`. */
   async #ask(m: NamesDesk, core: Core, node: Node, n: Network, what: Asked | string): Promise<Found | Nobody | undefined> {
-    const at = await node.names();
-    this.looks.push({ what: "GET /names", up: 0, down: JSON.stringify(at).length });
-    // Nothing proves that a directory is not set up. Nobody has a name in one that is not.
-    if (!at.account || !at.v2) return undefined;
-    const view = await node.nameParams();
+    // The params endpoint includes the full GetNames opening. Read it anew
+    // for every attempt, including after a snapshot change.
+    this.names = 0;
+    let view: Awaited<ReturnType<Node["nameParams"]>>;
+    try { view = await node.nameParams(); }
+    catch (error) {
+      if (error instanceof Unanswered) throw error;
+      // A node without the service may still report setup status. This
+      // diagnostic can never establish a name, absence or an owner.
+      const at = await node.names();
+      this.looks.push({ what: "GET /names", up: 0, down: JSON.stringify(at).length });
+      if (!at.account || !at.v2) return undefined;
+      throw error;
+    }
     this.looks.push({ what: "GET /names/v2/params", up: 0, down: JSON.stringify(view).length });
     if (!await this.#verifyAccountRoot(m, core, view, n) || !view.v2 || !view.account) throw new Error("This network has no certified directory.");
     if (typeof view.params !== "string" || view.params.length > 16 << 20) throw new Error("Invalid committee parameters.");

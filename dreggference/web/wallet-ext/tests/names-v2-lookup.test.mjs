@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { Desk } from "../src/module.ts";
 import { Names } from "../src/names.ts";
-import { Changed } from "../src/node.ts";
+import { Changed, Unanswered } from "../src/node.ts";
 import { concat, hex, unhex } from "../src/wire.ts";
 
 const INSTANCE = "11".repeat(32);
@@ -180,6 +180,8 @@ test("Names.find resolves a v2 GlobalHandle by a certified snapshot, one blind e
   });
   assert.deepEqual([found.receipt, found.root], [{ batch: "3", bytes: RECEIPT }, OWNER_PIN]);
   assert.equal(names.names, 1);
+  assert.deepEqual(f.calls.slice(0, 2), ["GET /names/v2/params", "GET /names/v2/snapshot"]);
+  assert.ok(!f.calls.includes("GET /names"));
   assert.ok(names.looks.some(l => l.what === "GET /names/v2/snapshot"));
   assert.ok(names.looks.some(l => l.what === "POST /names/v2/ask/" + f.snapPin));
   // The desk has the state that the wallet's module read, and what the node says that it opens to, before it is given the snapshot.
@@ -202,6 +204,8 @@ test("Names.find fails over across offline TOPRF seat and retries on stale snaps
   const res2 = await names2.find("alice", f2.core, f2.node, f2.net);
   assert.equal(res2.account, ACCOUNT_HEX);
   assert.equal(f2.calls.filter(c => c === "GET /names/v2/snapshot").length, 2);
+  assert.equal(f2.calls.filter(c => c === "GET /names/v2/params").length, 2);
+  assert.equal(f2.deskSeen.filter(x => x.root).length, 2);
 
   const f3 = makeFixture({ staleFirstAsk: true });
   const names3 = new Names(async () => f3.desk);
@@ -234,15 +238,30 @@ test("a name that nobody has is null, and a network without a directory or a cer
     assert.deepEqual(g.calls, there.calls, why);
   }
   for (const gone of ["v2", "account"]) {
-    const g = makeFixture(), node = { ...g.node, names: async () => ({ ...await g.node.names(), [gone]: null }) };
+    const g = makeFixture(), node = { ...g.node,
+      async nameParams() { g.calls.push("GET /names/v2/params"); throw new Error("no such directory service"); },
+      names: async () => ({ ...await g.node.names(), [gone]: null }) };
     assert.equal(await new Names(async () => g.desk).find("nobody", g.core, node, g.net), undefined);
-    assert.deepEqual(g.calls, ["GET /names"]);
+    assert.deepEqual(g.calls, ["GET /names/v2/params", "GET /names"]);
+    assert.deepEqual(g.deskSeen, []);
   }
+});
+
+test("the setup diagnostic cannot replace unavailable or invalid certified params", async () => {
+  for (const error of [new Error("no such directory service"), new Unanswered("offline")]) {
+    const f = makeFixture(), node = { ...f.node, async nameParams() { throw error; } };
+    await assert.rejects(new Names(async () => f.desk).find("alice", f.core, node, f.net), e => e === error);
+    assert.deepEqual(f.calls, error instanceof Unanswered ? [] : ["GET /names"]);
+    assert.deepEqual(f.deskSeen, []);
+  }
+  const f = makeFixture(), node = { ...f.node, nameParams: async () => ({ ...await f.node.nameParams(), account: null }) };
+  await assert.rejects(new Names(async () => f.desk).find("alice", f.core, node, f.net), /no certified directory/);
+  assert.deepEqual(f.calls, ["GET /names/v2/params"]);
 });
 
 test("a node that says the directory is empty is asked all the same", async () => {
   const f = makeFixture();
-  const node = { ...f.node, async names() { const v = await f.node.names(); return { ...v, v2: { ...v.v2, count: 0 } }; } };
+  const node = { ...f.node, async nameParams() { const v = await f.node.nameParams(); return { ...v, v2: { ...v.v2, count: 0 } }; } };
   assert.equal((await new Names(async () => f.desk).find("alice", f.core, node, f.net)).owner, OWNER_PIN);
   assert.ok(f.calls.includes("GET /names/v2/snapshot"));
 });
@@ -307,7 +326,7 @@ test("names.wasm takes a directory only under the account's state, and a snapsho
     async octets(path) { hits.push(path); return new Uint8Array(); },
   };
   await assert.rejects(new Names(loadDesk).find("alice", { call: () => ({ commitment: state }) }, node, { instance: INSTANCE, anchor: ANCHOR }), /does not check/);
-  assert.deepEqual(hits, ["names", "params"]);
+  assert.deepEqual(hits, ["params"]);
 });
 
 test("a padded lookup rejects nonzero trailing bytes before unblinding", async () => {
