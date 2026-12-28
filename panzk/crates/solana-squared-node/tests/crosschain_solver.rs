@@ -27,7 +27,7 @@ use solana_address::Address as Pubkey;
 use solana_squared_node::book::{PoolEnv, address_of};
 use solana_squared_node::chain_heads::{COMMITTEE, HEADER, PERIOD, committee_root, leaf, pair, signing_root, tree};
 use solana_squared_node::markets::NotePays;
-use solana_squared_node::cli::{LocalnetHandle, LocalnetOptions, localnet_up};
+use solana_squared_node::cli::{LocalnetHandle, LocalnetOptions, localnet_up_with_directory_limit};
 use solana_squared_node::crosschain_solver::service::{Config, Contract, Intent, Opening};
 use solana_squared_node::l1::{L1Adapter, L1Rpc, SolanaRpcL1Client};
 use solana_squared_node::wire::{MempoolAction, PaidNote, ShieldedRecordWire};
@@ -242,7 +242,9 @@ fn round_trip(token_order: bool) {
     let delivery = send(json!({"from":maker,"data":format!("0x{}",code("src/CrosschainOrders.sol", "OrderDelivery"))}))["contractAddress"].clone();
     let delivery = Contract { address: bytes(&delivery), code_hash: H.keccak256(&hex::decode(&rpc("eth_getCode", json!([delivery,"latest"])).as_str().unwrap()[2..]).unwrap()) };
     let (beacon_url, committee) = beacon(url.clone());
-    let net = Net(localnet_up(&LocalnetOptions {
+    // The local proof for directory setup can take longer than the whole
+    // ordinary startup allowance. Keep all order and payout waits separate.
+    let net = Net(localnet_up_with_directory_limit(&LocalnetOptions {
         base_port: base, binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_solana-squared"))),
         chains: serde_json::from_value(json!({"ethereum":[{"chain_id":8453,"light":{
             "slot":FIRST,"committee_root_hex":hex::encode(committee),"genesis_validators_root_hex":hex::encode(VALIDATORS),
@@ -250,7 +252,7 @@ fn round_trip(token_order: bool) {
         }}]})).unwrap(),
         relayer: Some(serde_json::from_value(json!({"ethereum":[{"chain_id":8453,"rpc_url":url,"beacon_url":beacon_url}],"poll_interval_ms":750})).unwrap()),
         ..LocalnetOptions::new(dir.join("net"))
-    }).unwrap());
+    }, Duration::from_secs(20 * 60)).unwrap());
     let m = &net.0.manifest;
     let l1 = SolanaRpcL1Client::from_manifest(m, None, None).unwrap();
     let (program, genesis, vault) = (m.program_id().unwrap(), m.namespace().unwrap(), m.vault_address().unwrap());

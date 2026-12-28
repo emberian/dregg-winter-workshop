@@ -42,6 +42,16 @@ export function checkSettlement(seq, execution, batch) {
   assert.ok([execution.room.split(":")[1], execution.root].includes(s.key_digest), "unexpected settlement key");
 }
 
+// Only the local proof observer gets this allowance, after the opening
+// and the exact proof policy have both been checked. The visitor and
+// the change to the directory still have the caller's original deadline.
+export function proofBudget(url, venue, remaining, env = process.env) {
+  if (remaining <= 0 || venue !== "directoryV2" || !env.DEMO_NET_DIR ||
+      env.DEMO_SITE !== "http://localhost:" + (Number(env.DEMO_BASE) + 90) ||
+      url !== env.DEMO_NODE || url !== env.DEMO_SITE + "/node") return remaining;
+  return Math.max(remaining, 1_200_000);
+}
+
 // Take the first snapshot immediately before a successful action. The
 // script checks its specific effect (piece, vote, etc.) in the page.
 export async function watchChange(url, venue, timeout = 300_000) {
@@ -61,7 +71,16 @@ export async function watchChange(url, venue, timeout = 300_000) {
       after = await look();
     }
     const seq = checkChange(venue, before, after, (await getJson(url + "/state")).venueProofs ?? []);
-    await waitForProof(url, seq, manifest.execution, end - Date.now());
+    const started = Date.now();
+    const budget = proofBudget(url, venue, end - started);
+    assert.ok(budget > 0, "the account change missed its deadline");
+    const timed = venue === "directoryV2" || venue === "credentials";
+    if (timed) console.log(venue, "waiting for proof settlement of batch", String(seq));
+    try {
+      await waitForProof(url, seq, manifest.execution, budget);
+    } finally {
+      if (timed) console.log(venue, "proof wait for batch", String(seq), Date.now() - started, "ms");
+    }
   };
 }
 

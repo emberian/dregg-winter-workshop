@@ -6,6 +6,20 @@ fn small(dir: PathBuf) -> KeygenOptions {
 }
 
 #[test]
+fn only_the_local_directory_proof_can_spend_the_extra_time() {
+    let secs = Duration::from_secs;
+    let cap = secs(1200);
+    assert_eq!(directory_budget(secs(500), None, None, cap), secs(360));
+    assert_eq!(directory_budget(secs(500), Some(secs(30)), None, secs(360)), secs(360));
+    // A long proof fits. A frozen cursor still expires at the total bound.
+    assert!(directory_budget(secs(601), Some(secs(30)), None, cap) >= secs(601));
+    assert_eq!(directory_budget(secs(1500), Some(secs(30)), None, cap), cap);
+    // A finished proof earns no further extension during replication.
+    assert_eq!(directory_budget(secs(1000), Some(secs(30)), Some(secs(600)), cap), secs(930));
+    assert_eq!(directory_budget(secs(1000), Some(secs(30)), Some(secs(20)), cap), secs(360));
+}
+
+#[test]
 fn keygen_makes_a_committee_its_nodes_can_be() {
     let tmp = tempfile::tempdir().unwrap();
     let o = small(tmp.path().join("net"));

@@ -2913,6 +2913,13 @@ fn end(dir: &Path, name: &str, signal: i32) -> Result<String, String> {
 /// Make a network in `o.dir`, unless `keygen` has, and start L1 and every node of it. On a cluster, the nodes that run already are left as they are. When this returns they all
 /// answer; on an error none that it started is left running.
 pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
+    localnet_up_with_directory_limit(o, DIRECTORY_TIMEOUT)
+}
+
+/// Like localnet_up, allowing a longer total directory startup only for
+/// time spent waiting on a known, certified setup batch to settle locally.
+/// The registration, replication and liveness checks are unchanged.
+pub fn localnet_up_with_directory_limit(o: &LocalnetOptions, limit: Duration) -> Result<LocalnetHandle, String> {
     // Validate an explicit `--program` path before creating any files or directories.
     let explicit_program = o.program.as_deref().map(canonical).transpose()?;
     let binary = match o.binary.clone().or_else(|| std::env::var_os("SOLANA_SQUARED_BIN").map(PathBuf::from)) {
@@ -3137,7 +3144,7 @@ pub fn localnet_up(o: &LocalnetOptions) -> Result<LocalnetHandle, String> {
         };
         wait_healthy(&layers)?;
         if net.manifest.directory_toprf_key_commit_hex.is_some() && net.manifest.execution.program_calls() {
-            await_directory(&net, &net.dir.join("keys/directory/setup.json"), provers, o.on_cluster, &layers)?;
+            await_directory(&net, &net.dir.join("keys/directory/setup.json"), provers, o.on_cluster, &layers, limit)?;
         }
         if !layers.is_empty() {
             layers.into_iter().try_for_each(|p| net.spawn(p))?;
@@ -3304,7 +3311,18 @@ fn deal_directory_committee(
     Ok(Some(DealtDirectory { seats, toprf_key_commit, lease, receipt_roster }))
 }
 
-fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_cluster: bool, pending_layers: &[&LocalProcess]) -> Result<(), String> {
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(360);
+
+// Grant only the actual wait for settlement, bounded from the start of
+// setup. Never restart a timer when /status changes or becomes unavailable.
+fn directory_budget(elapsed: Duration, start: Option<Duration>, settled: Option<Duration>, limit: Duration) -> Duration {
+    let wait = start.map_or(Duration::ZERO, |at| settled.unwrap_or(elapsed).saturating_sub(at));
+    DIRECTORY_TIMEOUT.saturating_add(wait).min(limit.max(DIRECTORY_TIMEOUT))
+}
+
+fn await_directory(
+    net: &LocalnetHandle, setup_path: &Path, provers: u32, on_cluster: bool, pending_layers: &[&LocalProcess], limit: Duration,
+) -> Result<(), String> {
     let raw = fs::read(setup_path).map_err(|e| format!("{}: {e}", setup_path.display()))?;
     let setup: crate::names::v2::Setup = serde_json::from_slice(&raw)
         .map_err(|e| format!("{}: {e}", setup_path.display()))?;
@@ -3323,7 +3341,7 @@ fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_clu
     }
     crate::names::v2::ManifestPins::from_manifest(&net.manifest)?.check(&setup)?;
     let poll_agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
-    let timeout = Duration::from_secs(360);
+    let (mut proof_start, mut settled) = (None, None);
     let begun = Instant::now();
     let check_alive = || -> Result<(), String> {
         for p in &net.processes {
@@ -3370,9 +3388,24 @@ fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_clu
         if configured.is_none() {
             configured = configured_at(seq_url)?;
         }
+        let target = configured.filter(|_| provers > 0 || on_cluster);
+        let next = target.and_then(|_| l1_next());
+        if !on_cluster && limit > DIRECTORY_TIMEOUT {
+            if let (Some(seq), Some(next)) = (target, next) {
+                let elapsed = begun.elapsed();
+                if next <= seq && proof_start.is_none() && elapsed <= DIRECTORY_TIMEOUT {
+                    eprintln!("directory ready by batch {seq} after {elapsed:.1?}, waiting for L1 from {next}");
+                    proof_start = Some(elapsed);
+                } else if next > seq && settled.is_none() {
+                    settled = Some(elapsed);
+                    eprintln!("directory batch {seq} settled after {elapsed:.1?}, L1 wait {:.1?}",
+                        elapsed.saturating_sub(proof_start.unwrap_or(elapsed)));
+                }
+            }
+        }
         let waiting_for = match configured {
             None => "the sequencer to certify setup",
-            Some(seq) if (provers > 0 || on_cluster) && l1_next().is_none_or(|next| next <= seq) => "L1 settlement",
+            Some(seq) if target.is_some() && next.is_none_or(|n| n <= seq) => "L1 settlement",
             Some(_) if configured_at(lc_url)?.is_none() => "light-client replication",
             Some(_) if !params_ready_at(lc_url) => "light-client directory parameters",
             Some(_) => {
@@ -3387,9 +3420,10 @@ fn await_directory(net: &LocalnetHandle, setup_path: &Path, provers: u32, on_clu
                 endpoint
             }
         };
-        if begun.elapsed() > timeout {
+        let elapsed = begun.elapsed();
+        if elapsed > directory_budget(elapsed, proof_start, settled, limit) {
             return Err(format!(
-                "timed out waiting for the directory's setup (by batch {configured:?}) at {waiting_for}:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
+                "timed out after {elapsed:.1?} waiting for the directory's setup (by batch {configured:?}) at {waiting_for}:\n--- sequencer ---\n{}\n--- light-client ---\n{}",
                 log_tail(&net.dir, "sequencer"),
                 log_tail(&net.dir, "light-client"),
             ));

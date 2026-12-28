@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkChange, checkSettlement, waitForProof, watchChange } from "./kept-settlement.mjs";
+import { checkChange, checkSettlement, proofBudget, waitForProof, watchChange } from "./kept-settlement.mjs";
 
 const key = "a".repeat(64), room = "b".repeat(64), root = "c".repeat(64);
 const execution = { room: "venues:" + room, root };
@@ -139,4 +139,17 @@ test("protocol_actions agent_create validates Cut 2 Terms with asks and beacon",
   const failed = [];
   checkProtocolActions((name, ok, why) => { if (!ok) failed.push(`${name}: ${why}`); });
   assert.deepEqual(failed, []);
+});
+
+test("only the local directory proof receives more time after the change", () => {
+  const node = "http://localhost:21990/node";
+  const env = { DEMO_NET_DIR: "test", DEMO_BASE: "21900", DEMO_SITE: "http://localhost:21990", DEMO_NODE: node };
+  const choose = (n, patch = {}) => proofBudget(node, "directoryV2", n, { ...env, ...patch });
+  assert.equal(choose(299999), 1200000);
+  assert.equal(choose(1400000), 1400000);
+  assert.equal(choose(0), 0);
+  assert.equal(choose(300, { DEMO_NET_DIR: "" }), 300);
+  assert.equal(choose(300, { DEMO_BASE: "21901" }), 300);
+  assert.equal(proofBudget(node, "credentials", 300, env), 300);
+  assert.equal(proofBudget(node + "/other", "directoryV2", 300, env), 300);
 });
