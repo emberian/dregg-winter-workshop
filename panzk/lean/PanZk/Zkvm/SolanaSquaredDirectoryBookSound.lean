@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Zkvm.SolanaSquaredDirectoryFrameSound
+import PanZk.Zkvm.SolanaSquaredDirectoryWebLeg
 import PanZk.Zkvm.SolanaSquaredBook.ClosedProgramWords
 import PanZk.Zkvm.ProofFission.Lane
 
@@ -944,6 +945,8 @@ private theorem requireNonsealChild_cont_bwp {mem : Heap} {sponge : SpongeRel} {
     (hzv : z.v V = Dg.zero) (hzeroV : V zero.id = 0#64)
     {α : Type} {cont : SemM α} {P : α → Nat → ESt → Prop}
     (hcont : ∀ m es', n ≤ m → shape.v V ≠ Dg.zero → 0 < (V base.id).toNat →
+      ChainIn H Q (pre.v V) [inst.v V, tx.v V, key.v V, ⟨V nonce.id, V slot.id, code, 0#64⟩] →
+      Q (post.v V) (fact.v V) →
       Answers C mem (V base.id) (shape.v V) (config.v V)
         (chainFrom H (pre.v V) [inst.v V, tx.v V, key.v V, ⟨V nonce.id, V slot.id, code, 0#64⟩])
         (H (post.v V) (fact.v V)) →
@@ -970,7 +973,7 @@ private theorem requireNonsealChild_cont_bwp {mem : Heap} {sponge : SpongeRel} {
       · exact ⟨Nat.lt_of_lt_of_le hnonce hle1, Nat.lt_of_lt_of_le hslot hle1, hcodeW,
           Nat.lt_of_lt_of_le hzero hle1⟩)) ?_
   intro bound n₂ _ _ ⟨l₂, hbound, hvb⟩
-  obtain ⟨hvbound, _⟩ := hvb rfl
+  obtain ⟨hvbound, hbasked⟩ := hvb rfl
   have hle2 : n ≤ n₂ := Nat.le_trans hle1 l₂
   refine neZeroD_cont_bwp (hshape.mono hle2) (hz.mono hle2) fun n₃ _ l₃ hneShape => ?_
   have hle3 : n ≤ n₃ := Nat.le_trans hle2 l₃
@@ -993,7 +996,8 @@ private theorem requireNonsealChild_cont_bwp {mem : Heap} {sponge : SpongeRel} {
   have hboundEq : bound.v V = chainFrom H (pre.v V) [inst.v V, tx.v V, key.v V, ⟨V nonce.id, V slot.id, code, 0#64⟩] := by
     simpa [List.map_cons, List.map_nil, DW.v, hvcodeW, hzeroV] using hvbound
   rw [hboundEq, hpfEq] at hans
-  exact hcont m es' (Nat.le_trans hle5 l₆) hneShape hbasePos hans
+  refine hcont m es' (Nat.le_trans hle5 l₆) hneShape hbasePos ?_ (hvpf rfl).2 hans
+  simpa [List.map_cons, List.map_nil, DW.v, hvcodeW, hzeroV] using hbasked
 
 private theorem sealBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
     {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
@@ -1118,67 +1122,161 @@ private theorem entryM_seal_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → 
     hcfg, hcfgA, hpc, hpoc, hst, hpre, hpreA, hpostA, hretP, hretO,
     w, metaDg, hand, hmul, hslot, hq0, hdir0, hq1, hdir1, hdrs⟩
 
-private theorem editBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
+/-- An opening of the directory authority down to the actual, nonzero
+descriptor name in its web policy. Blocks are numbered as in `editTrailerM`. -/
+def WebOpening (H : Comp) (Q : Asked) (authority : Dg) (b : Nat → Dg) : Prop :=
+  let web := [b 7, b 8, b 9, b 10, b 11, b 12]
+  let dir := [b 2, b 3, b 4, b 5, b 6, chain H web]
+  let auth := [chain H dir, b 1]
+  authority = chain H auth ∧ ChainIn H Q Dg.zero auth ∧
+    ChainIn H Q Dg.zero dir ∧ ChainIn H Q Dg.zero web ∧ b 12 ≠ Dg.zero
+
+def WebAnswer (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
+    (authority config due : Dg) : Prop :=
+  ∃ (b : Nat → Dg) (base : Word), WebOpening H Q authority b ∧ 0 < base.toNat ∧
+    Answers C mem base (b 12) config Dg.zero due
+
+def CheckedTrailer (web : Bool) (H : Comp) (Q : Asked) (C : SRec → Prop) (mem : Heap)
+    (authority config : Dg) (trailer : List Dg) : Prop :=
+  if web then ∃ due, trailer = [due] ∧ (due ≠ Dg.zero → WebAnswer H Q C mem authority config due)
+  else trailer = []
+
+private theorem whenActive_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
+    {V : Nat → Word} {g cond : W .mask} {n : Nat} {es : ESt} {body : SemM Unit} {P : Prop}
+    (hc : cond.id < n)
+    (onTrue : ∀ (g' : W .mask) (m : Nat) (es' : ESt), n < m →
+      SemBWP mem sponge C V g' true m es' body (fun _ k _ => m ≤ k ∧ P)) :
+    SemBWP mem sponge C V g true n es (whenW cond body)
+      (fun _ k _ => n ≤ k ∧ ((V cond.id).getLsbD 0 = true → P)) := by
+  refine bwp_whenW_tail hc fun g' m es' hm _ => ?_
+  cases h : (V cond.id).getLsbD 0
+  · exact ⟨fun _ _ _ _ _ _ => ⟨Nat.le_trans (Nat.le_of_lt hm) ((body g').wf m 0 []).2.2.2.2.1,
+      fun e => by cases e⟩⟩
+  · exact (onTrue g' m es' hm).weaken fun _ _ _ _ ⟨le, ok⟩ => ⟨by omega, fun _ => ok⟩
+
+private theorem editTrailerM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
+    (web : Bool) (start : Nat) (hs : IsComp H Q sponge)
+    {authority config : DW} {base zero : Wire}
+    (ha : authority.Lt n) (hc : config.Lt n) (hb : base.id < n) (hz : zero.id < n)
+    (ez : V zero.id = 0#64) :
+    SemBWP mem sponge C V g true n es (editTrailerM web start authority config base zero)
+      (fun tail m _ => n ≤ m ∧ (∀ d ∈ tail, d.Lt m) ∧
+        CheckedTrailer web H Q C mem (authority.v V) (config.v V) (tail.map (DW.v V))) := by
+  cases web
+  · exact .pure fun _ _ _ => ⟨Nat.le_refl _, fun _ h => absurd h List.not_mem_nil, rfl⟩
+  · simp only [editTrailerM, ↓reduceIte]
+    have zV : (⟨zero,zero,zero,zero⟩ : DW).v V = Dg.zero := Dg.ext ez ez ez ez
+    have zLt := dw_rep_lt hz
+    bstep ptr hptr
+    refine (cellsM_bwp 26 (by omega)).step ?_
+    intro more k _ _ ⟨_, _, hmore⟩
+    let y : Nat → Wire := fun i => more.toArray[i]?.getD zero
+    let b : Nat → DW := fun i => ⟨y (4*i), y (4*i+1), y (4*i+2), y (4*i+3)⟩
+    have blt : ∀ i, (b i).Lt k := fun i =>
+      dw_array_lt (arrayGetD_lt hmore (Nat.lt_of_lt_of_le hz (by omega))) (4*i)
+    refine (eqD_bwp (blt 0) (zLt.mono (by omega))).step ?_
+    intro eqz _ _ _ ⟨_, _, heq⟩
+    bstep active hact
+    refine (whenActive_bwp (P := WebAnswer H Q C mem (authority.v V) (config.v V) ((b 0).v V))
+      (by omega) ?_).step ?_
+    · intro g' m es' hm
+      refine (chainM_bwp hs _ (zLt.mono (by omega)) (by
+        intro a h
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl | rfl | rfl | rfl | rfl <;> exact (blt _).mono (by omega))).step ?_
+      intro policy _ _ _ ⟨_, bp, ep⟩
+      refine (chainM_bwp hs _ (zLt.mono (by omega)) (by
+        intro a h
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl | rfl | rfl | rfl | rfl
+        · exact (blt 2).mono (by omega)
+        · exact (blt 3).mono (by omega)
+        · exact (blt 4).mono (by omega)
+        · exact (blt 5).mono (by omega)
+        · exact (blt 6).mono (by omega)
+        · exact bp)).step ?_
+      intro dir _ _ _ ⟨_, bd, ed⟩
+      refine (chainM_bwp hs _ (zLt.mono (by omega)) (by
+        intro a h
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+        rcases h with rfl | rfl
+        · exact bd
+        · exact (blt 1).mono (by omega))).step ?_
+      intro auth _ _ _ ⟨_, ba, ea⟩
+      refine (sameD_bwp (ha.mono (by omega)) ba).step ?_
+      intro _ _ _ _ ⟨_, same⟩
+      refine neZeroD_cont_bwp ((blt 12).mono (by omega)) (zLt.mono (by omega)) fun _ _ _ nonzero => ?_
+      refine (SemBWP.of_semWP (wp_requireLtW (by omega) (by omega))).step ?_
+      intro _ _ _ _ ⟨_, _, positive⟩
+      refine (requireChildM_bwp (by omega) ((blt 12).mono (by omega)) (hc.mono (by omega))
+        (zLt.mono (by omega)) ((blt 0).mono (by omega))).weaken ?_
+      intro _ _ _ _ ⟨_, ans⟩
+      have hp := ep rfl
+      have hd := ed rfl
+      have hu := ea rfl
+      have pos := positive rfl
+      rw [ez] at pos
+      rw [zV] at hp hd hu nonzero ans
+      simp only [List.map_cons, List.map_nil, hp.1] at hd
+      simp only [List.map_cons, List.map_nil, hd.1] at hu
+      exact ⟨by omega, (fun i => (b i).v V), V base.id,
+        ⟨(same rfl).trans hu.1, hu.2, hd.2, hp.2, nonzero⟩, pos, ans⟩
+    · intro _ _ _ _ ⟨_, owed⟩
+      refine .pure fun _ _ _ => ⟨by omega, ?_, ?_⟩
+      · intro d hd
+        obtain rfl := List.mem_singleton.mp hd
+        exact (blt 0).mono (by omega)
+      · change ∃ due, [(b 0).v V] = [due] ∧
+          (due ≠ Dg.zero → WebAnswer H Q C mem (authority.v V) (config.v V) due)
+        refine ⟨_, rfl, fun ne => owed ?_⟩
+        rw [hact, BitVec.getLsbD_not, heq, zV]
+        simp [show (b 0).v V ≠ Dg.zero from ne]
+
+/-- The first ten blocks are identical in both versions. -/
+def editBlocks (keyC : SlabCircuit) (a b meta0 meta1 : Dg) (w : Nat → Word) : List Dg :=
+  [circuitVk keyC, a, b, meta0, meta1,
+    ⟨w 0, w 1, w 2, w 3⟩, ⟨w 4, w 5, w 6, w 7⟩, ⟨w 8, w 9, w 10, w 11⟩,
+    ⟨w 12, w 13, w 14, w 15⟩, ⟨w 16, w 17, w 18, w 19⟩]
+
+/-- A checked account edit, including the queries needed to open the two
+children's statements against the very same account and transaction. -/
+def EditLegRun (web : Bool) (H : Comp) (Q : Asked) (sponge : SpongeRel) (C : SRec → Prop)
+    (mem : Heap) (c keyC : SlabCircuit) (pre config : Dg) (ret : Word) : Prop :=
+  ∃ (tx key inst authority editPin gatePin studioPin : Dg) (nonce slot : Word)
+    (preF postF : Frame) (w : Nat → Word) (a b meta0 meta1 fact : Dg) (base : Word) (extra : List Dg),
+    config = chain H [authority, editPin, gatePin, studioPin] ∧
+    ChainIn H Q Dg.zero [authority, editPin, gatePin, studioPin] ∧
+    preF.config = config ∧ postF.config = config ∧
+    postF.studio = preF.studio ∧ postF.doors = preF.doors ∧
+    pre = preF.commit H ∧ preF.AskedIn H Q ∧ postF.AskedIn H Q ∧
+    recAt mem (mem ret).1 = postF.commit H ∧
+    (List.range 17).map (spineWord mem (mem ret).2) =
+      [0#64, 0#64, 0#64] ++ tx.words ++ [nonce, slot] ++ key.words ++ inst.words ∧
+    (∀ row ∈ c.allAndRows, row.Sat w) ∧ (∀ row ∈ c.mulRows, row.Sat w) ∧
+    SpongeEditDigest sponge w 20 (w 1) a ∧
+    SpongeEditDigest sponge w 70 (w 2) b ∧
+    slot = w 2 ∧
+    Q a meta0 ∧ preF.directory = H a meta0 ∧
+    Q b meta1 ∧ postF.directory = H b meta1 ∧
+    CheckedTrailer web H Q C mem authority config extra ∧
+    fact = chain H (editBlocks keyC a b meta0 meta1 w ++ extra) ∧
+    ChainIn H Q Dg.zero (editBlocks keyC a b meta0 meta1 w ++ extra) ∧
+    Q (postF.commit H) fact ∧
+    ChainIn H Q pre [inst, tx, key, ⟨nonce, slot, Kind.edit.code, 0#64⟩] ∧
+    editPin ≠ Dg.zero ∧ 0 < base.toNat ∧
+    Answers C mem base editPin config
+      (chainFrom H pre [inst, tx, key, ⟨nonce, slot, Kind.edit.code, 0#64⟩])
+      (H (postF.commit H) fact)
+
+private theorem editBody_bwp (web : Bool) {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
     {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
     (hs : IsComp H Q sponge) (c keyC : SlabCircuit) (hn : 11 ≤ n) :
     SemBWP mem sponge C V g true n es
-      (do
-        let zero ← constW 0#64
-        let z : DW := ⟨zero, zero, zero, zero⟩
-        let header := (← cellsM zero 26).toArray
-        let x := fun i => header[i]?.getD zero
-        let block := fun i => (⟨x (4 * i), x (4 * i + 1), x (4 * i + 2), x (4 * i + 3)⟩ : DW)
-        let tx := block 0
-        let key := block 1
-        let nonce := x 8
-        let slot := x 9
-        let config ← chainM z [block 3, block 4, block 5, block 6]
-        sameD config (dwAt 6)
-        let pre ← commitM (block 7) (block 8) (block 9) config
-        sameD pre (dwAt 2)
-        let data ← constW 26#64
-        let values := (← cellsM data ((c.numWords + 1) / 2)).toArray
-        let w := fun i => values[i]?.getD zero
-        let dg := fun i => (⟨w i, w (i + 1), w (i + 2), w (i + 3)⟩ : DW)
-        Mosaic.rows c w
-        requireEqW slot (w 2)
-        let a ← editDigestM w 20 (w 1) zero
-        let b ← editDigestM w 70 (w 2) zero
-        sameD (block 7) (← hashD a (block 10))
-        let directory ← hashD b (block 11)
-        let fact ← chainM z [← Mosaic.constantKey keyC, a, b, block 10, block 11,
-          dg 0, dg 4, dg 8, dg 12, dg 16]
-        let post ← commitM directory (block 8) (block 9) config
-        let code ← constW Kind.edit.code
-        let bound ← chainM pre [block 12, tx, key, ⟨nonce, slot, code, zero⟩]
-        requireW (← ~w (← eqD (block 4) z))
-        requireLtW zero (x 10)
-        requireChildM (x 10) (block 4) config bound (← hashD post fact)
-        resultM post tx key (block 12) nonce slot zero)
+      (editWithM web c keyC)
       (fun r m _ => n ≤ m ∧ r.id < m ∧
-        ∃ (tx key inst authority editPin gatePin studioPin : Dg) (nonce slot : Word)
-          (preF postF : Frame) (w : Nat → Word) (a b meta0 meta1 fact : Dg) (base : Word),
-          (dwAt 6).v V = chain H [authority, editPin, gatePin, studioPin] ∧
-          ChainIn H Q Dg.zero [authority, editPin, gatePin, studioPin] ∧
-          preF.config = (dwAt 6).v V ∧ postF.config = (dwAt 6).v V ∧
-          postF.studio = preF.studio ∧ postF.doors = preF.doors ∧
-          (dwAt 2).v V = preF.commit H ∧ preF.AskedIn H Q ∧ postF.AskedIn H Q ∧
-          recAt mem (mem (V r.id)).1 = postF.commit H ∧
-          (List.range 17).map (spineWord mem (mem (V r.id)).2) =
-            [0#64, 0#64, 0#64] ++ tx.words ++ [nonce, slot] ++ key.words ++ inst.words ∧
-          (∀ row ∈ c.allAndRows, row.Sat w) ∧ (∀ row ∈ c.mulRows, row.Sat w) ∧
-          SpongeEditDigest sponge w 20 (w 1) a ∧
-          SpongeEditDigest sponge w 70 (w 2) b ∧
-          slot = w 2 ∧
-          Q a meta0 ∧ preF.directory = H a meta0 ∧
-          Q b meta1 ∧ postF.directory = H b meta1 ∧
-          fact = chain H [circuitVk keyC, a, b, meta0, meta1,
-            ⟨w 0, w 1, w 2, w 3⟩, ⟨w 4, w 5, w 6, w 7⟩, ⟨w 8, w 9, w 10, w 11⟩,
-            ⟨w 12, w 13, w 14, w 15⟩, ⟨w 16, w 17, w 18, w 19⟩] ∧
-          editPin ≠ Dg.zero ∧ 0 < base.toNat ∧
-          Answers C mem base editPin ((dwAt 6).v V)
-            (chainFrom H ((dwAt 2).v V) [inst, tx, key, ⟨nonce, slot, Kind.edit.code, 0#64⟩])
-            (H (postF.commit H) fact)) := by
+        EditLegRun web H Q sponge C mem c keyC ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
+  unfold editWithM
   refine (SemBWP.of_semWP (wp_constW 0#64)).step ?_
   intro zero n₁ _ _ ⟨l₁, hzero, _, hvzero⟩
   have hzv : (⟨zero, zero, zero, zero⟩ : DW).v V = Dg.zero := Dg.ext hvzero hvzero hvzero hvzero
@@ -1229,12 +1327,18 @@ private theorem editBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pro
   refine SemBWP.step (hashD_bwp hs (hbLt.mono (by omega)) ((hblt 11).mono (by omega))) ?_
   intro dir1 n₁₃ _ _ ⟨l₁₃, hdir1, hvdir1⟩
   obtain ⟨dir1Eq, dir1Q⟩ := hvdir1 rfl
+  refine (editTrailerM_bwp web _ hs ((hblt 3).mono (by omega)) (hcfg.mono (by omega))
+    (Nat.lt_of_lt_of_le (hxlt 11) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hvzero).step ?_
+  intro extra _ _ _ ⟨_, bextra, hextra⟩
+  rw [hcfgDw] at hextra
   refine SemBWP.step (constantKey_bwp keyC) ?_
   intro ckey n₁₄ _ _ ⟨l₁₄, hckey, hvckey⟩
   have hle814 : n₈ ≤ n₁₄ := by omega
   have hle214 : n₂ ≤ n₁₄ := by omega
   refine SemBWP.step (chainM_bwp hs _ (dw_rep_lt (Nat.lt_of_lt_of_le hzero (by omega))) (by
     intro y hy
+    rcases List.mem_append.mp hy with hy | hy
+    case inr => exact (bextra y hy).mono (by omega)
     simp only [List.mem_cons, List.not_mem_nil, or_false] at hy
     rcases hy with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
     · exact hckey
@@ -1248,8 +1352,8 @@ private theorem editBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pro
     · exact (dw_array_lt hwlt 12).mono hle814
     · exact (dw_array_lt hwlt 16).mono hle814)) ?_
   intro fact n₁₅ _ _ ⟨l₁₅, hfact, hvfact⟩
-  obtain ⟨hfactEq, _⟩ := hvfact rfl
-  rw [hzv] at hfactEq
+  obtain ⟨hfactEq, hfactAsk⟩ := hvfact rfl
+  rw [hzv] at hfactEq hfactAsk
   refine SemBWP.step (commitM_bwp hs (hdir1.mono (by omega)) ((hblt 8).mono (by omega))
     ((hblt 9).mono (by omega)) (hcfg.mono (by omega))) ?_
   intro post n₁₆ _ _ ⟨l₁₆, hpost, hvpost, hpostAsk⟩
@@ -1259,7 +1363,7 @@ private theorem editBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pro
     (dw_rep_lt (Nat.lt_of_lt_of_le hzero (by omega)))
     (Nat.lt_of_lt_of_le (hxlt 8) (by omega)) (Nat.lt_of_lt_of_le (hxlt 9) (by omega))
     (Nat.lt_of_lt_of_le (hxlt 10) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hzv hvzero
-    fun n₁₇ _ l₁₇ hpinNe hbasePos hans => ?_
+    fun n₁₇ _ l₁₇ hpinNe hbasePos hboundQ hsetQ hans => ?_
   refine (resultM_bwp (hpost.mono l₁₇) ((hblt 0).mono (by omega)) ((hblt 1).mono (by omega))
     ((hblt 12).mono (by omega)) (Nat.lt_of_lt_of_le (hxlt 8) (by omega))
     (Nat.lt_of_lt_of_le (hxlt 9) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hvzero).weaken ?_
@@ -1267,24 +1371,68 @@ private theorem editBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pro
   have hpostCommit : post.v V = ({ directory := dir1.v V, studio := (blk 8).v V, doors := (blk 9).v V, config := (dwAt 6).v V } : Frame).commit H := by
     rw [← hcfgDw]; exact hvpost
   rw [hcfgDw, hpreDw, hpostCommit] at hans
-  have hfact' : fact.v V = chain H [circuitVk keyC, a.v V, b.v V, (blk 10).v V, (blk 11).v V,
-      ⟨V (wf 0).id, V (wf 1).id, V (wf 2).id, V (wf 3).id⟩, ⟨V (wf 4).id, V (wf 5).id, V (wf 6).id, V (wf 7).id⟩,
-      ⟨V (wf 8).id, V (wf 9).id, V (wf 10).id, V (wf 11).id⟩, ⟨V (wf 12).id, V (wf 13).id, V (wf 14).id, V (wf 15).id⟩,
-      ⟨V (wf 16).id, V (wf 17).id, V (wf 18).id, V (wf 19).id⟩] := by
-    rw [← hvckey]
-    simpa only [chain, List.map_cons, List.map_nil, DW.v, blk, wf, x] using hfactEq
+  rw [hpreDw] at hboundQ
+  rw [hpostCommit] at hsetQ
+  simp only [List.map_append, List.map_cons, List.map_nil, hvckey] at hfactEq hfactAsk
   refine ⟨by omega, hr, (blk 0).v V, (blk 1).v V, (blk 12).v V,
     (blk 3).v V, (blk 4).v V, (blk 5).v V, (blk 6).v V, V (x 8).id, V (x 9).id,
     ⟨(blk 7).v V, (blk 8).v V, (blk 9).v V, (dwAt 6).v V⟩,
     ⟨dir1.v V, (blk 8).v V, (blk 9).v V, (dwAt 6).v V⟩,
-    fun i => V (wf i).id, a.v V, b.v V, (blk 10).v V, (blk 11).v V, fact.v V, V (x 10).id,
+    fun i => V (wf i).id, a.v V, b.v V, (blk 10).v V, (blk 11).v V, fact.v V, V (x 10).id, extra.map (DW.v V),
     hcfgDw.symm.trans hcfgEq, hcfgAsk, rfl, rfl, rfl, rfl,
     hpreDw.symm.trans (by rw [← hcfgDw]; exact hvpre),
     by rw [← hcfgDw]; exact hpreAsk,
     by rw [← hcfgDw]; exact hpostAsk,
     hretPost.trans hpostCommit, hretOuts,
     hand, hmul, haSp, hbSp, hslotEq rfl, hd0Q, (hdirSame rfl).trans hd0Eq, dir1Q, dir1Eq,
-    hfact', hpinNe, hbasePos, hans⟩
+    hextra, hfactEq, hfactAsk, hsetQ, hboundQ, hpinNe, hbasePos, hans⟩
+
+-- Eliminate the pure trailer while both circuits are abstract. Reducing
+-- the whole compiled Mosaic circuit here exhausts the kernel's stack.
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 800000 in
+private theorem ordinaryBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
+    {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
+    (hs : IsComp H Q sponge) (c keyC : SlabCircuit) (hn : 11 ≤ n) :
+    SemBWP mem sponge C V g true n es
+      (do
+        let zero ← constW 0#64
+        let z : DW := ⟨zero, zero, zero, zero⟩
+        let header := (← cellsM zero 26).toArray
+        let x := fun i => header[i]?.getD zero
+        let block := fun i => (⟨x (4 * i), x (4 * i + 1), x (4 * i + 2), x (4 * i + 3)⟩ : DW)
+        let tx := block 0
+        let key := block 1
+        let nonce := x 8
+        let slot := x 9
+        let config ← chainM z [block 3, block 4, block 5, block 6]
+        sameD config (dwAt 6)
+        let pre ← commitM (block 7) (block 8) (block 9) config
+        sameD pre (dwAt 2)
+        let data ← constW 26#64
+        let values := (← cellsM data ((c.numWords + 1) / 2)).toArray
+        let w := fun i => values[i]?.getD zero
+        let dg := fun i => (⟨w i, w (i + 1), w (i + 2), w (i + 3)⟩ : DW)
+        Mosaic.rows c w
+        requireEqW slot (w 2)
+        let a ← editDigestM w 20 (w 1) zero
+        let b ← editDigestM w 70 (w 2) zero
+        sameD (block 7) (← hashD a (block 10))
+        let directory ← hashD b (block 11)
+        let fact ← chainM z [← Mosaic.constantKey keyC, a, b, block 10, block 11,
+          dg 0, dg 4, dg 8, dg 12, dg 16]
+        let post ← commitM directory (block 8) (block 9) config
+        let code ← constW Kind.edit.code
+        let bound ← chainM pre [block 12, tx, key, ⟨nonce, slot, code, zero⟩]
+        requireW (← ~w (← eqD (block 4) z))
+        requireLtW zero (x 10)
+        requireChildM (x 10) (block 4) config bound (← hashD post fact)
+        resultM post tx key (block 12) nonce slot zero)
+      (fun r m _ => n ≤ m ∧ r.id < m ∧
+        EditLegRun false H Q sponge C mem c keyC ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
+  have body := editBody_bwp false (mem := mem) (C := C) (V := V) (g := g) (es := es) hs c keyC hn
+  simp only [editWithM, editTrailerM, Bool.false_eq_true, ↓reduceIte, sem_pure_bind, List.append_nil] at body
+  exact body
 
 private theorem entryM_edit_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
     {V : Nat → Word} {g : W .mask} {n : Nat} {es : ESt}
@@ -1292,10 +1440,12 @@ private theorem entryM_edit_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → 
     SemBWP mem sponge C V g true n es (entryM .edit) (fun r m _ =>
       n ≤ m ∧ r.id < m ∧ DirectoryRun H Q sponge C mem .edit ((dwAt 2).v V) ((dwAt 6).v V) (V r.id)) := by
   unfold entryM
-  refine (editBody_bwp hs Edit.policyCircuit Edit.circuit hn).weaken ?_
+  refine (ordinaryBody_bwp hs Edit.policyCircuit Edit.circuit hn).weaken ?_
   intro r m _ _ ⟨le, hr, tx, key, inst, auth, editPin, gatePin, studioPin, nonce, slot,
-    preF, postF, w, a, b, meta0, meta1, fact, base, hcfg, hcfgA, hpc, hpoc, hst, hdrs, hpre, hpreA,
-    hpostA, hretP, hretO, hand, hmul, haSp, hbSp, hslot, hq0, hdir0, hq1, hdir1, hfact, hne, hpos, hans⟩
+    preF, postF, w, a, b, meta0, meta1, fact, base, extra, hcfg, hcfgA, hpc, hpoc, hst, hdrs, hpre, hpreA,
+    hpostA, hretP, hretO, hand, hmul, haSp, hbSp, hslot, hq0, hdir0, hq1, hdir1, hextra, hfact, _, _, _, hne, hpos, hans⟩
+  have emp : extra = [] := hextra
+  rw [emp, List.append_nil] at hfact
   exact ⟨le, hr, tx, key, inst, auth, editPin, gatePin, studioPin, nonce, slot, preF, postF,
     hcfg, hcfgA, hpc, hpoc, hst, hpre, hpreA, hpostA, hretP, hretO,
     w, a, b, meta0, meta1, fact, base, hand, hmul, haSp, hbSp, hslot, hq0, hdir0, hq1, hdir1, hdrs, hfact, hne, hpos, hans⟩
@@ -1444,7 +1594,7 @@ private theorem scopedBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → P
     (dw_rep_lt (Nat.lt_of_lt_of_le hzero (by omega)))
     (Nat.lt_of_lt_of_le (hxlt 8) (by omega)) (Nat.lt_of_lt_of_le (hxlt 9) (by omega))
     (Nat.lt_of_lt_of_le (hxlt 10) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hzv hvzero
-    fun n₂₁ _ l₂₁ hpinNe hbasePos hans => ?_
+    fun n₂₁ _ l₂₁ hpinNe hbasePos _ _ hans => ?_
   refine (resultM_bwp (hpost.mono l₂₁) ((hblt 0).mono (by omega)) ((hblt 1).mono (by omega))
     ((hblt 12).mono (by omega)) (Nat.lt_of_lt_of_le (hxlt 8) (by omega))
     (Nat.lt_of_lt_of_le (hxlt 9) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hvzero).weaken ?_
@@ -1643,7 +1793,7 @@ private theorem tradeBody_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Pr
     (dw_rep_lt (Nat.lt_of_lt_of_le hzero (by omega)))
     (Nat.lt_of_lt_of_le (hxlt 8) (by omega)) (Nat.lt_of_lt_of_le (hxlt 9) (by omega))
     (Nat.lt_of_lt_of_le (hxlt 10) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hzv hvzero
-    fun n₂₁ _ l₂₁ hpinNe hbasePos hans => ?_
+    fun n₂₁ _ l₂₁ hpinNe hbasePos _ _ hans => ?_
   refine (resultM_bwp (hpost.mono l₂₁) ((hblt 0).mono (by omega)) ((hblt 1).mono (by omega))
     ((hblt 12).mono (by omega)) (Nat.lt_of_lt_of_le (hxlt 8) (by omega))
     (Nat.lt_of_lt_of_le (hxlt 9) (by omega)) (Nat.lt_of_lt_of_le hzero (by omega)) hvzero).weaken ?_
@@ -1708,6 +1858,100 @@ theorem entryM_bwp {mem : Heap} {sponge : SpongeRel} {C : SRec → Prop}
 private theorem machineBook_srcs_len : machineBook.srcs.length = 9 := by
   have h := congrArg List.length ids
   simpa using h
+
+private theorem webEdit_ids : webEditBook.srcs.map (·.regionId) = List.range 10 := by
+  change (machineBook.srcs ++ [SemM.regionC 9 "directory_edit_web" 1 8 webEditEntryM]).map SemSrc.regionId = List.range 10
+  rw [List.map_append, ids]
+  simp only [List.map_cons, List.map_nil, regionC_id]
+  rfl
+
+theorem webEdit_is_machine : IsMachine webEditBook := by
+  have key := has_of webEditBook 10 (by decide) webEdit_ids
+  have at_ : ∀ i < 9, webEditBook.srcs[i]? = machineBook.srcs[i]? := fun i h => by
+    change (machineBook.srcs ++ [SemM.regionC 9 "directory_edit_web" 1 8 webEditEntryM])[i]? = _
+    rw [List.getElem?_append_left (by rw [machineBook_srcs_len]; exact h)]
+  exact ⟨key 0 _ (at_ 0 (by decide)), key 1 _ (at_ 1 (by decide)), key 2 _ (at_ 2 (by decide)),
+    key 3 _ (at_ 3 (by decide)), key 4 _ (at_ 4 (by decide)), key 5 _ (at_ 5 (by decide)),
+    key 6 _ (at_ 6 (by decide)), key 7 _ (at_ 7 (by decide)), key 8 _ (at_ 8 (by decide))⟩
+
+private theorem webEdit_entry {src : SemSrc} (m : src ∈ webEditBook.srcs)
+    (id : BitVec.ofNat 64 src.regionId = 9#64) :
+    src = SemM.regionC 9 "directory_edit_web" 1 8 webEditEntryM := by
+  have small : src.regionId < 10 := by
+    have := List.mem_map_of_mem (f := (·.regionId)) m
+    rwa [webEdit_ids, List.mem_range] at this
+  have nine : src.regionId = 9 := by
+    have e := congrArg BitVec.toNat id
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)] at e
+    exact e
+  have last : webEditBook.srcs[9]? = some (SemM.regionC 9 "directory_edit_web" 1 8 webEditEntryM) := by
+    change (machineBook.srcs ++ [SemM.regionC 9 "directory_edit_web" 1 8 webEditEntryM])[9]? = _
+    rw [List.getElem?_append_right (by rw [machineBook_srcs_len]; exact Nat.le_refl 9), machineBook_srcs_len]
+    rfl
+  exact has_of webEditBook 10 (by decide) webEdit_ids 9 _ last src m (by rw [nine])
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 800000 in
+/-- Every nonzero debt in the fact is answered by the actual verifier in
+this book, under this configuration and the receiver named by the policy. -/
+theorem webEdit_run {sponge : SpongeRel} (hs : IsComp H Q sponge)
+    (mem : Heap) (r : SRec) (d : BookSem webEditBook mem sponge r)
+    (reg : r.region = 9#64) (st : r.status = 0#64) :
+    EditLegRun true H Q sponge (BookSem webEditBook mem sponge) mem Edit.policyCircuit Edit.circuit
+      (dgAt r.carry 0) (dgAt r.carry 4) r.ret := by
+  cases d with
+  | mk _ calls runs called =>
+    obtain ⟨src, m, id, clen, rs, ret, _, status, filt, logOk⟩ := runs
+    have e := webEdit_entry m (id.trans reg)
+    rw [e] at clen ret status filt logOk
+    have log : ∀ qr ∈ (evalSrc (SemM.regionC 9 "directory_edit_web" 1 8 webEditEntryM)
+        r.arg0 r.arg1 r.fuelIn r.carry rs).log,
+        EnvLogOk mem sponge (BookSem webEditBook mem sponge) qr := fun qr h =>
+      ⟨logOk qr h, fun c hc => called c (by rw [← filt]; exact List.mem_filterMap.mpr ⟨qr, h, hc⟩)⟩
+    have res := meets_of_bwp (sponge := sponge) (K := BookSem webEditBook mem sponge) (mem := mem)
+      (P := fun _ _ cs out => EditLegRun true H Q sponge (BookSem webEditBook mem sponge) mem
+        Edit.policyCircuit Edit.circuit (dgAt cs 0) (dgAt cs 4) out)
+      9 "directory_edit_web" 1 8 webEditEntryM
+      (fun _ _ cs _ V es₁ _ _ hvc => by
+        have pre : (dwAt 2).v V = dgAt cs 0 := Dg.ext (hvc 0 (by decide)) (hvc 1 (by decide)) (hvc 2 (by decide)) (hvc 3 (by decide))
+        have cfg : (dwAt 6).v V = dgAt cs 4 := Dg.ext (hvc 4 (by decide)) (hvc 5 (by decide)) (hvc 6 (by decide)) (hvc 7 (by decide))
+        exact (editBody_bwp true hs Edit.policyCircuit Edit.circuit (Nat.le_refl 11)).weaken
+          fun _ _ _ _ ⟨_, _, hrun⟩ => by rwa [pre, cfg] at hrun)
+      r.arg0 r.arg1 r.fuelIn r.carry rs clen (status.trans st) log
+    rwa [ret] at res
+
+/-- Two valid openings of an authority fix the same policy, seats and receiver. -/
+theorem WebOpening.pinned {authority : Dg} {b b' : Nat → Dg} (nb : ¬ Book.Broken H Q)
+    (x : WebOpening H Q authority b) (y : WebOpening H Q authority b') :
+    [b 7, b 8, b 9, b 10, b 11, b 12] = [b' 7, b' 8, b' 9, b' 10, b' 11, b' 12] := by
+  obtain ⟨e, a, d, w, _⟩ := x
+  obtain ⟨e', a', d', w', _⟩ := y
+  have dir := (List.cons.inj (chain_eq nb a a' (e.symm.trans e'))).1
+  have pol := chain_eq nb d d' dir
+  simp only [List.cons.injEq, and_true] at pol
+  exact chain_eq nb w w' pol.2.2.2.2.2
+
+/-- Opening the policy to a particular descriptor obtains a proof of that
+descriptor on the exact debt or two different descriptors with the same name. -/
+theorem WebAnswer.proof {dom : UInt8} {mem : Heap} {authority config due : Dg}
+    {b : Nat → Dg} (nb : ¬ Book.Broken H Q)
+    (answer : WebAnswer H Q (BookSem webEditBook mem (realSponge 12 dom)) mem authority config due)
+    (pins : WebOpening H Q authority b)
+    (D : List Word) (c : Child) (desc : describes D c = true)
+    (pin : b 12 = dgS (fun j => (nameOf 12 D).getD j 0#64) 0) :
+    ∃ base : Word, 0 < base.toNat ∧
+      ((readBy mem base.toNat ≠ D ∧ nameOf 12 (readBy mem base.toNat) = nameOf 12 D) ∨
+        ∃ S : Streams, IsProof c S ∧
+          (∀ j w, c.stated[j]? = some w → Closing.outOf mem base (nameWords + j) = S 0 w) ∧
+          dgS (Closing.outOf mem base) (nameWords + instAt) = config ∧
+          dgS (Closing.outOf mem base) (nameWords + preAt) = Dg.zero ∧
+          dgS (Closing.outOf mem base) (nameWords + settledAt) = due) := by
+  obtain ⟨other, base, opening, pos, ans⟩ := answer
+  have eq := WebOpening.pinned nb opening pins
+  simp only [List.cons.injEq, and_true] at eq
+  exact ⟨base, pos, receiver_proof webEdit_is_machine ans D c desc (eq.2.2.2.2.2.trans pin)⟩
+
+#assert_std_axioms webEdit_is_machine webEdit_run WebOpening.pinned WebAnswer.proof
 
 theorem book_nonseal_ids {k : Kind} (hk : k ≠ .seal) :
     (book k).srcs.map (·.regionId) = List.range (if k == .scoped then 11 else 10) := by
